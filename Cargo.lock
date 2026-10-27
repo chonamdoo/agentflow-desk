@@ -42,7 +42,12 @@ version = "2.0.0-alpha.0"
 name = "af-install"
 version = "2.0.0-alpha.0"
 dependencies = [
+ "af-boundary",
+ "af-core",
+ "af-git",
  "include_dir",
+ "rustix",
+ "serde_json",
 ]
 
 [[package]]

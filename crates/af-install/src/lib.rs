@@ -1,12 +1,78 @@
-//! Project installation (packaging r1 §5.1) and the embedded kit assets
+//! Project installation (packaging r1 §4–§5) and the embedded kit assets
 //! (packaging r1 §6.3–§6.4).
 //!
 //! The whole `assets/` tree of the source repository is embedded in the
-//! binary; nothing outside it is. The installation transaction arrives in
-//! later stage-1 PRs.
+//! binary; nothing outside it is. `install` is the transaction of §5.1;
+//! `launcher` judges and verifies the installed binary for the origin
+//! relay (§4.2); `status` is the read-only report that also runs from the
+//! origin when the installation is missing or damaged.
 #![forbid(unsafe_code)]
 
+pub mod active;
+pub mod claude;
+pub mod exclude;
+pub mod frontmatter;
+pub mod fsutil;
+pub mod install;
+pub mod kitjson;
+pub mod launcher;
+pub mod skills;
+pub mod state_root;
+pub mod status;
+pub mod target;
+pub mod toolchain;
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
 use include_dir::{Dir, DirEntry, include_dir};
+
+use kitjson::{Installed, KitRecord, Layout};
+
+/// The installation this process is running from, when it is the
+/// recorded installed binary (`<common>/agent-flow/kit/bin/af`).
+pub fn installed_self() -> Option<KitRecord> {
+    let exe = std::fs::read_link("/proc/self/exe").ok()?;
+    let kit = exe.parent()?.parent()?;
+    if kit.file_name()? != "kit" {
+        return None;
+    }
+    let bytes = fsutil::read_regular(&kit.join("kit.json")).ok()??;
+    let record = KitRecord::parse(&bytes).ok()?;
+    launcher::running_installed(&record).then_some(record)
+}
+
+/// What the origin does with a command run in `cwd` (packaging r1 §4.2).
+pub enum Relay {
+    /// No installation to hand over to (or this process is it): run here.
+    Here,
+    /// Execute the verified installed binary through this fd.
+    Exec(File, PathBuf),
+    /// The installation is damaged or does not verify.
+    Unverified(String),
+}
+
+pub fn relay(cwd: &Path) -> Relay {
+    let Ok(common) = af_git::common_dir(cwd) else {
+        return Relay::Here;
+    };
+    let Some(leader) = target::leader_of(&common) else {
+        return Relay::Here;
+    };
+    match kitjson::read(&Layout::new(&leader, &common)) {
+        Installed::Missing => Relay::Here,
+        Installed::Damaged(why) => Relay::Unverified(why),
+        Installed::Present(record) => {
+            if launcher::running_installed(&record) {
+                return Relay::Here;
+            }
+            match launcher::verify_binary(&record) {
+                Ok(file) => Relay::Exec(file, record.binary_path()),
+                Err(why) => Relay::Unverified(why),
+            }
+        }
+    }
+}
 
 /// The embedded `assets/` tree.
 pub static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../../assets");
