@@ -84,6 +84,10 @@ pub enum Blocked {
         retry_after: Option<u64>,
         exhausted: bool,
     },
+    SchemaErrorCap {
+        count: u64,
+        max: u64,
+    },
     ExecUnavailable,
     CiRepairCap,
 }
@@ -119,6 +123,7 @@ pub const BLOCKED_REASONS: &[&str] = &[
     "revision_cap",
     "render_overflow",
     "provider_unavailable",
+    "schema_error_cap",
     "exec_unavailable",
     "ci_repair_cap",
 ];
@@ -181,6 +186,7 @@ mod tests {
                 }
                 "provider_unavailable" => json!({"reason": name, "category": "auth",
                                                   "retry_after": null, "exhausted": true}),
+                "schema_error_cap" => json!({"reason": name, "count": 11, "max": 10}),
                 _ => json!({"reason": name}),
             };
             let parsed = Blocked::from_payload(body.clone()).unwrap();

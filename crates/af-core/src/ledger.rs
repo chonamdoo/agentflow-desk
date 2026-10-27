@@ -96,6 +96,13 @@ fn read_line(bytes: &[u8], line: usize, run: &str, ledger: &Ledger) -> Result<Re
     let Value::Object(object) = &value else {
         return Err(corrupt(line, "record is not a JSON object"));
     };
+    // A newer schema may change the envelope, canonical form or hash rule:
+    // judge it before any of those (§5 "상위 버전 레코드 → schema_ahead").
+    if let Some(schema) = object.get("schema").and_then(Value::as_u64)
+        && schema > SCHEMA
+    {
+        return Err(ReadError::SchemaAhead { line, schema });
+    }
     if canonical(&value) != bytes {
         return Err(corrupt(line, "record is not in canonical form"));
     }
@@ -109,10 +116,8 @@ fn read_line(bytes: &[u8], line: usize, run: &str, ledger: &Ledger) -> Result<Re
     if object.get("hash").and_then(Value::as_str) != Some(record_hash(object).as_str()) {
         return Err(corrupt(line, "hash does not match the record"));
     }
-    match object.get("schema").and_then(Value::as_u64) {
-        Some(schema) if schema > SCHEMA => return Err(ReadError::SchemaAhead { line, schema }),
-        Some(SCHEMA) => {}
-        _ => return Err(corrupt(line, "schema is missing or unsupported")),
+    if object.get("schema").and_then(Value::as_u64) != Some(SCHEMA) {
+        return Err(corrupt(line, "schema is missing or unsupported"));
     }
     let envelope: Envelope = serde_json::from_value(value.clone())
         .map_err(|e| corrupt(line, alloc::format!("envelope: {e}")))?;
@@ -254,6 +259,17 @@ mod tests {
         let line = seal_next(&bytes, RUN, blocked()).unwrap();
         bytes.extend(line);
         bytes
+    }
+
+    #[test]
+    fn canonical_form_sorts_keys_bytewise_and_is_compact() {
+        // Fails if a dependency enables serde_json `preserve_order`.
+        let value: Value =
+            serde_json::from_str(r#"{"b": 1, "a": {"y": [1, 2], "x": "é"}}"#).unwrap();
+        assert_eq!(
+            canonical(&value),
+            r#"{"a":{"x":"é","y":[1,2]},"b":1}"#.as_bytes()
+        );
     }
 
     #[test]

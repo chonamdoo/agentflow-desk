@@ -264,6 +264,8 @@ pub struct SpecObserved {
     #[serde(default)]
     pub delta_digest: Option<String>,
     pub items: Vec<SpecDeltaItem>,
+    /// v2.10 §13(d): the artifact held a secret-shaped string; `items` is empty.
+    pub secret_shaped: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -355,6 +357,17 @@ pub enum WsKind {
 #[serde(deny_unknown_fields)]
 pub struct WsReleased {
     pub ws: String,
+}
+
+/// v2.10 §6 `continue --clear-stale-lock` audit fact.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WsLockCleared {
+    pub ws: String,
+    pub path: String,
+    pub mtime: u64,
+    pub age_s: u64,
+    pub attempt: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -734,7 +747,17 @@ pub struct TaskFailed {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TaskUnknown {
-    pub reason: String,
+    pub reason: UnknownReason,
+}
+
+/// `task.unknown.reason` (v2.10 §5: closed enum).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownReason {
+    ExitUnobserved,
+    OwnerDead,
+    LivenessUnavailable,
+    Cancelled,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -794,6 +817,7 @@ pub struct EdgeTaken {
     #[serde(default)]
     pub revision: Option<u64>,
     pub inputs: Map<Seq>,
+    pub kit_version: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -850,6 +874,10 @@ pub struct PolicyOverride {
     pub value: Value,
     pub source: OverrideSource,
     pub effective: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorized_by: Option<AuthorizedBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_by: Option<RecordedBy>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -952,6 +980,9 @@ pub struct ProfilePin {
     pub policy: ProfilePolicy,
     pub detect_rules_digest: String,
     pub stacks_declaration_digest: String,
+    /// v2.10: sha256 of the declaration projection `{stacks[].{id, profile,
+    /// digest, root, provision_root, depends_on, gates_always}, policy}`.
+    pub effective_digest: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1037,6 +1068,7 @@ pub struct RenderEmitted {
     pub skills: Vec<RenderedSkill>,
     pub budget: RenderBudget,
     pub truncated: Vec<String>,
+    pub kit_version: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1133,7 +1165,9 @@ pub enum ObservedFrom {
 pub struct CostCall {
     pub call_id: String,
     pub kind: CostKind,
-    pub model_requested: String,
+    /// `null` for host-session calls (the model is the user's, G-P11).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub model_requested: Option<String>,
     #[serde(default)]
     pub model_observed: Option<String>,
     #[serde(default)]
@@ -1291,6 +1325,7 @@ pub enum Payload {
     WsAllocated(WsAllocated),
     WsReleased(WsReleased),
     WsObserved(WsObserved),
+    WsLockCleared(WsLockCleared),
     AttemptReserved(AttemptReserved),
     AttemptCancelled(AttemptCancelled),
     WorkerStarted(WorkerStarted),
@@ -1364,6 +1399,7 @@ record_types! {
     "ws.allocated" => WsAllocated,
     "ws.released" => WsReleased,
     "ws.observed" => WsObserved,
+    "ws.lock_cleared" => WsLockCleared,
     "attempt.reserved" => AttemptReserved,
     "attempt.cancelled" => AttemptCancelled,
     "worker.started" => WorkerStarted,

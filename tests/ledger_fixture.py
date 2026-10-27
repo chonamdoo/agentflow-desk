@@ -147,6 +147,7 @@ def policy_pinned(**over) -> dict:
         "max_plan_submissions": 5,
         "max_revisions": 3,
         "max_revision_acks": 2,
+        "max_node_invocations": None,
         "provider_retry": {"max": 3, "backoff_s": [30, 120, 600]},
         "verify": {"rerun_on_fail": 1},
         "changed_paths_max": 4096,

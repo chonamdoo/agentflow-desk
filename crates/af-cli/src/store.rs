@@ -75,7 +75,8 @@ impl RunDir {
         let fd = match openat(
             &self.dir,
             LEDGER,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            // O_NONBLOCK: a FIFO must not wait for a writer before the type check.
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         ) {
             Ok(fd) => fd,
@@ -96,10 +97,17 @@ impl RunDir {
             let fd = openat(
                 &self.dir,
                 LOCK,
-                OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                OFlags::RDWR
+                    | OFlags::CREATE
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+                    | OFlags::CLOEXEC,
                 Mode::from_raw_mode(0o600),
             )?;
             let held = fstat(&fd)?;
+            if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
+                return Err(io::Error::other("run lock is not a regular file"));
+            }
             let file = File::from(fd);
             file.lock()?;
             // The lock binds to the inode the path names now; a replaced

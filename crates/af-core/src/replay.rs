@@ -9,7 +9,6 @@ use serde::Serialize;
 use crate::decision::{Blocked, Decision};
 use crate::ledger::{ReadError, read};
 use crate::next::{column, decide_read};
-use crate::policy::Policy;
 use crate::record::{Payload, Seq};
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -68,14 +67,21 @@ pub struct Report {
     pub final_decision: Decision,
     pub error: Option<ErrorInfo>,
     pub verdict: Verdict,
+    pub kit_version: KitVersions,
 }
 
-/// Replay the ledger bytes of `run`.
-pub fn replay(bytes: &[u8], run: &str) -> Report {
+/// The kit running the replay and the kit `run.created` pinned (§6, v2.10).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct KitVersions {
+    pub running: String,
+    pub pinned: Option<String>,
+}
+
+/// Replay the ledger bytes of `run` with the kit whose version is `running`.
+pub fn replay(bytes: &[u8], run: &str, running: &str) -> Report {
     let read = read(bytes, run);
-    let policy = Policy::pinned_in(&read.ledger);
     let records = &read.ledger.records;
-    let decisions = column(records, &policy);
+    let decisions = column(records);
 
     let rows = records
         .iter()
@@ -128,8 +134,15 @@ pub fn replay(bytes: &[u8], run: &str) -> Report {
         records: records.len(),
         rows,
         checked,
-        final_decision: decide_read(&read, &policy),
+        final_decision: decide_read(&read),
         error,
         verdict,
+        kit_version: KitVersions {
+            running: running.into(),
+            pinned: records.first().and_then(|r| match &r.payload {
+                Payload::RunCreated(created) => Some(created.kit_version.clone()),
+                _ => None,
+            }),
+        },
     }
 }

@@ -89,6 +89,7 @@ pub enum PlanRejectedReason {
     StaleSpecRev,
     NoChange,
     RenderBudget,
+    SecretShaped,
 }
 
 /// `blocked(leader_head_drift{kind})` (§7.2).

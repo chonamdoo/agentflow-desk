@@ -1,12 +1,17 @@
-//! `next(ledger, policy) -> Decision` (design §6; INV-1·INV-2).
+//! `next(ledger) -> Decision` (design §6; INV-1·INV-2).
 //!
 //! A pure fold of the validated records followed by a fixed-priority
-//! decision. This stage carries the skeleton the INV properties need — the
+//! decision. The policy is the ledger's own pins (`policy.pinned`,
+//! `bundle.pinned`, once each), so `next()` reads ledger bytes and nothing
+//! else; a missing or repeated pin is `blocked(bundle_invalid)`, never kit
+//! defaults. This stage carries the skeleton the INV properties need — the
 //! graph interpreter (§10: handler dispatch, collectors, fuel, `@blocked`)
 //! arrives with feat/1-cost-graph and replaces the `wait(no_handler)` arm.
 //!
-//! Inputs are the record payloads and the pinned policy only. `ts`, `actor`
-//! (host, session, user) and every observation label are never read.
+//! `ts`, `actor` (host, session, user) and every observation label are
+//! never read. Observations of a superseded attempt (`attempt` below the
+//! task's latest reserved attempt) are fenced out (§4.2, INV-4), and a
+//! receipt whose `tree_hash` is not its `sha` is never adopted (INV-5).
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
@@ -14,12 +19,13 @@ use alloc::vec::Vec;
 
 use crate::decision::{Blocked, Decision, WaitOn};
 use crate::ledger::{Read, ReadError, Record, read};
-use crate::policy::Policy;
-use crate::record::{AttemptCause, CostKind, CostStatus, Payload, VerifyResult};
+use crate::policy::{Limits, Policy};
+use crate::record::{AttemptCause, BundlePinned, CostKind, CostStatus, Payload, Seq, VerifyResult};
 use crate::stacks::affected;
 use crate::taxonomy::{ProviderCategory, ProviderKind, WorkerExitCause};
 
-/// `(invocation, provider kind, task)` — one provider-retry slot (G-P1).
+/// `(invocation, provider kind, task)` — one provider-retry slot (G-P1,
+/// v2.10 §32.2 (6)).
 type SlotKey = (Option<String>, ProviderKind, Option<String>);
 
 #[derive(Clone, Debug, Default)]
@@ -27,7 +33,8 @@ struct Slot {
     /// Non-consuming errors since the last successful observation: the
     /// count of the current recovery generation.
     errors: u32,
-    last_seq: u64,
+    last_seq: Seq,
+    last_attempt: Option<u64>,
     category: Option<ProviderCategory>,
     retry_after_s: Option<u64>,
     error_calls: BTreeSet<String>,
@@ -51,16 +58,16 @@ enum Terminal {
 #[derive(Clone, Debug, Default)]
 pub struct State {
     terminal: Option<Terminal>,
+    policy_pins: Vec<Limits>,
+    bundle_pins: Vec<BundlePinned>,
     invocation: Option<String>,
     slots: BTreeMap<SlotKey, Slot>,
+    /// `cost.call{status: incomplete}` pre-records: call id → first seq.
+    prerecorded: BTreeMap<String, Seq>,
     provider_retry_max: Option<u32>,
     tasks: BTreeMap<String, TaskAttempts>,
     tree: Option<(String, Vec<String>, bool)>,
     verified: BTreeSet<String>,
-}
-
-fn record_task(record: &Record) -> Option<String> {
-    record.task.clone()
 }
 
 fn success_slot_kind(kind: CostKind) -> ProviderKind {
@@ -71,17 +78,66 @@ fn success_slot_kind(kind: CostKind) -> ProviderKind {
     }
 }
 
+/// A successful observation that may close a slot's recovery generation.
+struct Success<'a> {
+    kind: ProviderKind,
+    invocation: Option<String>,
+    task: Option<String>,
+    call_id: Option<&'a str>,
+    attempt: Option<u64>,
+}
+
 impl State {
-    fn succeed(&mut self, kind: ProviderKind, task: Option<String>, call_id: Option<&str>) {
-        let key = (self.invocation.clone(), kind, task);
-        if let Some(slot) = self.slots.get_mut(&key) {
-            if call_id.is_some_and(|id| slot.error_calls.contains(id)) {
+    /// The pinned policy, if the ledger pins it exactly once.
+    fn policy(&self) -> Option<Policy> {
+        match (self.policy_pins.as_slice(), self.bundle_pins.as_slice()) {
+            ([limits], [bundle]) => Some(Policy {
+                limits: limits.clone(),
+                stacks: bundle.profile.stacks.clone(),
+                verify_stacks: bundle.profile.policy.verify.stacks,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Whether the record observes an attempt older than the task's latest
+    /// reserved one (fencing, §4.2).
+    fn superseded(&self, record: &Record) -> bool {
+        match (&record.task, record.attempt) {
+            (Some(task), Some(attempt)) => self
+                .tasks
+                .get(task)
+                .is_some_and(|t| attempt < t.latest_attempt),
+            _ => false,
+        }
+    }
+
+    fn succeed(&mut self, success: Success<'_>) {
+        let key = (success.invocation, success.kind, success.task);
+        let Some(slot) = self.slots.get_mut(&key) else {
+            return;
+        };
+        if let Some(id) = success.call_id {
+            if slot.error_calls.contains(id) {
                 return;
             }
-            slot.errors = 0;
-            slot.category = None;
-            slot.retry_after_s = None;
+            // A call spawned before the error is not its retry.
+            if self
+                .prerecorded
+                .get(id)
+                .is_some_and(|seq| *seq < slot.last_seq)
+            {
+                return;
+            }
         }
+        if let (Some(seen), Some(failed)) = (success.attempt, slot.last_attempt)
+            && seen != failed
+        {
+            return;
+        }
+        slot.errors = 0;
+        slot.category = None;
+        slot.retry_after_s = None;
     }
 
     /// Fold one record.
@@ -89,34 +145,55 @@ impl State {
         match &record.payload {
             Payload::RunDone(_) => self.terminal = Some(Terminal::Done),
             Payload::RunAborted(_) => self.terminal = Some(Terminal::Aborted),
+            Payload::PolicyPinned(limits) => self.policy_pins.push(limits.clone()),
+            Payload::BundlePinned(bundle) => self.bundle_pins.push(bundle.clone()),
             Payload::NodeEntered(entered) => self.invocation = Some(entered.invocation.clone()),
             Payload::EdgeTaken(edge) => self.invocation = Some(edge.to_invocation.clone()),
             Payload::ProviderError(error) => {
-                if error.category.consumes_attempt() {
+                if error.category.consumes_attempt() || self.superseded(record) {
                     return;
                 }
-                let key = (self.invocation.clone(), error.kind, record_task(record));
+                let key = (self.invocation.clone(), error.kind, record.task.clone());
                 let slot = self.slots.entry(key).or_default();
                 slot.errors = slot.errors.saturating_add(1);
                 slot.last_seq = record.seq;
+                slot.last_attempt = record.attempt;
                 slot.category = Some(error.category);
                 slot.retry_after_s = error.retry_after_s;
                 slot.error_calls.insert(error.call_id.clone());
             }
-            Payload::CostCall(call) => {
-                if matches!(
-                    call.status,
-                    CostStatus::Observed | CostStatus::ObservedFromTranscript
-                ) {
-                    self.succeed(
-                        success_slot_kind(call.kind),
-                        record_task(record),
-                        Some(&call.call_id),
-                    );
+            Payload::CostCall(call) => match call.status {
+                CostStatus::Incomplete => {
+                    self.prerecorded
+                        .entry(call.call_id.clone())
+                        .or_insert(record.seq);
                 }
-            }
-            Payload::WorkerExited(exited) if exited.cause == WorkerExitCause::Completed => {
-                self.succeed(ProviderKind::Worker, record_task(record), None);
+                CostStatus::Observed | CostStatus::ObservedFromTranscript
+                    if !self.superseded(record) =>
+                {
+                    self.succeed(Success {
+                        kind: success_slot_kind(call.kind),
+                        invocation: call
+                            .node_invocation
+                            .clone()
+                            .or_else(|| self.invocation.clone()),
+                        task: record.task.clone(),
+                        call_id: Some(&call.call_id),
+                        attempt: call.attempt.or(record.attempt),
+                    });
+                }
+                _ => {}
+            },
+            Payload::WorkerExited(exited)
+                if exited.cause == WorkerExitCause::Completed && !self.superseded(record) =>
+            {
+                self.succeed(Success {
+                    kind: ProviderKind::Worker,
+                    invocation: self.invocation.clone(),
+                    task: record.task.clone(),
+                    call_id: None,
+                    attempt: record.attempt,
+                });
             }
             Payload::PolicyOverride(over) if over.effective && over.key == "provider_retry.max" => {
                 if let Some(max) = over.value.as_u64() {
@@ -132,7 +209,7 @@ impl State {
                 if reserved.cause == AttemptCause::Retry {
                     entry.retries = entry.retries.saturating_add(1);
                 }
-                entry.latest_attempt = reserved.attempt;
+                entry.latest_attempt = entry.latest_attempt.max(reserved.attempt);
                 entry.failed = false;
             }
             Payload::TaskFailed(_) => {
@@ -143,14 +220,17 @@ impl State {
                     entry.failed = true;
                 }
             }
-            Payload::EvidenceTree(tree) => {
+            Payload::EvidenceTree(tree) if tree.sha == tree.diff.target_oid => {
                 self.tree = Some((
                     tree.diff.target_oid.clone(),
                     tree.changed_paths.clone(),
                     tree.changed_paths_truncated,
                 ));
             }
-            Payload::EvidenceVerify(verify) if verify.result != VerifyResult::Incomplete => {
+            Payload::EvidenceVerify(verify)
+                if verify.tree_hash == verify.sha
+                    && matches!(verify.result, VerifyResult::Green | VerifyResult::Fail) =>
+            {
                 self.verified.insert(verify.sha.clone());
             }
             _ => {}
@@ -158,7 +238,7 @@ impl State {
     }
 
     /// The Decision for the folded prefix.
-    pub fn decide(&self, policy: &Policy) -> Decision {
+    pub fn decide(&self) -> Decision {
         match self.terminal {
             Some(Terminal::Done) => return Decision::Done,
             Some(Terminal::Aborted) => {
@@ -168,10 +248,14 @@ impl State {
             }
             None => {}
         }
+        let Some(policy) = self.policy() else {
+            return Decision::Blocked(Blocked::BundleInvalid);
+        };
         if let Some(slot) = self
             .slots
-            .values()
-            .filter(|s| s.errors > 0)
+            .iter()
+            .filter(|((invocation, _, _), s)| *invocation == self.invocation && s.errors > 0)
+            .map(|(_, s)| s)
             .max_by_key(|s| s.last_seq)
         {
             let retry = &policy.limits.provider_retry;
@@ -207,7 +291,7 @@ impl State {
 
 /// The Decision of a read ledger: the read error wins (damage is never
 /// read as an empty or shorter run).
-pub fn decide_read(read: &Read, policy: &Policy) -> Decision {
+pub fn decide_read(read: &Read) -> Decision {
     match &read.error {
         Some(ReadError::Corrupt { .. }) => Decision::Blocked(Blocked::LedgerCorrupt),
         Some(ReadError::SchemaAhead { .. }) => Decision::Blocked(Blocked::SchemaAhead),
@@ -216,25 +300,25 @@ pub fn decide_read(read: &Read, policy: &Policy) -> Decision {
             for record in &read.ledger.records {
                 state.apply(record);
             }
-            state.decide(policy)
+            state.decide()
         }
     }
 }
 
-/// `next(ledger bytes, policy)`.
-pub fn next(bytes: &[u8], run: &str, policy: &Policy) -> Decision {
-    decide_read(&read(bytes, run), policy)
+/// `next(ledger bytes)` — the policy is the ledger's pins.
+pub fn next(bytes: &[u8], run: &str) -> Decision {
+    decide_read(&read(bytes, run))
 }
 
 /// The Decision after each record of the valid prefix (index i = after
 /// record i+1).
-pub fn column(records: &[Record], policy: &Policy) -> Vec<Decision> {
+pub fn column(records: &[Record]) -> Vec<Decision> {
     let mut state = State::default();
     records
         .iter()
         .map(|record| {
             state.apply(record);
-            state.decide(policy)
+            state.decide()
         })
         .collect()
 }

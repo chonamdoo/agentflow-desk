@@ -14,7 +14,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_core::{Decision, Policy, Verdict, column, decide_read, needs_blocked_record};
+use af_core::{Decision, Verdict, column, decide_read, needs_blocked_record};
 use serde_json::{Map, Value, json};
 
 use store::{AppendError, RunDir};
@@ -98,7 +98,7 @@ fn replay(run: &str) -> Outcome {
     let bytes = dir
         .read_ledger()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
-    let report = af_core::replay(&bytes, run);
+    let report = af_core::replay(&bytes, run, VERSION);
     let code = match report.verdict {
         Verdict::Reproduced => 0,
         Verdict::Diverged => 1,
@@ -165,8 +165,7 @@ fn continue_run(run: &str) -> Outcome {
             .read_ledger()
             .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
         let read = af_core::read(&bytes, run);
-        let policy = Policy::pinned_in(&read.ledger);
-        let decision = decide_read(&read, &policy);
+        let decision = decide_read(&read);
         let report = |appended: Vec<u64>| {
             line(&json!({"run": run, "decision": decision, "appended": appended}))
         };
@@ -174,7 +173,7 @@ fn continue_run(run: &str) -> Outcome {
             // Damage and newer schemas are reported, never written to.
             return Ok((report(vec![]), exit_code(&decision)));
         }
-        let decisions = column(&read.ledger.records, &policy);
+        let decisions = column(&read.ledger.records);
         if !needs_blocked_record(&read.ledger.records, &decisions, &decision) {
             return Ok((report(vec![]), exit_code(&decision)));
         }
