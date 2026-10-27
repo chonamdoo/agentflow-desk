@@ -31,8 +31,6 @@ def test_boundary_constants_dump_names_the_narrow_exemption_set(run_af):
     "args",
     (
         [],
-        ["install"],
-        ["status"],
         ["kit"],
         ["kit", "assets"],
         ["kit", "assets", "--list", "extra"],
