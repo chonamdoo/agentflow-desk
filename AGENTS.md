@@ -11,7 +11,7 @@
 - INV-1 `next()`는 ledger 바이트와 policy만 읽는다. 시계·env·git을 직접 읽지 않는다.
 - INV-2 같은 `(ledger, policy)` → 같은 Decision.
 - INV-3 v2 프로세스는 run 수명 동안 leader의 보호 집합(설계 §7.2에 열거; 예외는 run 전용 ref와 `.agent-flow/` 런타임 기록 경로)에 쓰지 않는다(DONE 후 단일 ff 제외). 사용자의 leader 변화는 세 축(HEAD·status·보안 digest)으로 분류하고 status 축만 승인 가능하다(#165·#169). Decision 입력은 INV-1 그대로다.
-- INV-4 task당 running attempt ≤ 1. 새 attempt 전 이전 token 폐기 + 프로세스 종료 확인.
+- INV-4 task당 running attempt ≤ 1. 새 attempt 전 이전 token 폐기 + 프로세스 종료 확인(제어기가 spawn한 attempt; 1단계 host 세션 attempt는 token 폐기만, 설계 §4.3).
 - INV-5 `tree_hash`가 대상 sha와 다른 evidence는 매핑에 쓰지 않는다.
 - INV-6 ledger는 append-only, `prev_hash` 체인.
 
