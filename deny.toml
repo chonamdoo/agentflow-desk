@@ -1,0 +1,53 @@
+# cargo deny check (packaging r1 §6.1, §6.5 `rust` job).
+# The product binary has no network, async or TLS stack; those crates are
+# banned outright. af-core's dependency allow-list (§6.2) is enforced by
+# tests/test_package.py::test_af_core_has_no_io_access, since cargo-deny has
+# no per-crate dependency allow-list.
+
+[graph]
+targets = ["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[licenses]
+allow = ["MIT", "Apache-2.0", "Unicode-3.0"]
+confidence-threshold = 0.93
+
+[licenses.private]
+ignore = true
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # network / async runtimes
+    { crate = "tokio", reason = "no async runtime in af" },
+    { crate = "async-std", reason = "no async runtime in af" },
+    { crate = "smol", reason = "no async runtime in af" },
+    { crate = "futures", reason = "no async runtime in af" },
+    { crate = "mio", reason = "no async runtime in af" },
+    { crate = "reqwest", reason = "af performs no network IO" },
+    { crate = "hyper", reason = "af performs no network IO" },
+    { crate = "h2", reason = "af performs no network IO" },
+    { crate = "ureq", reason = "af performs no network IO" },
+    { crate = "curl", reason = "af performs no network IO" },
+    { crate = "curl-sys", reason = "af performs no network IO" },
+    # TLS
+    { crate = "openssl", reason = "no TLS in af" },
+    { crate = "openssl-sys", reason = "no TLS in af" },
+    { crate = "native-tls", reason = "no TLS in af" },
+    { crate = "rustls", reason = "no TLS in af" },
+    { crate = "ring", reason = "no TLS in af" },
+    # unmaintained YAML crate (packaging r1 §0.1: archived 2024-03-25)
+    { crate = "serde_yaml", reason = "archived; YAML loader is decided in feat/1-profile-yaml" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

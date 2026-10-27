@@ -1,0 +1,15 @@
+[package]
+name = "af-install"
+description = "Project installation transaction and the embedded kit assets."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+repository.workspace = true
+
+[dependencies]
+include_dir.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,6 @@
+# Placeholder (stage 1a scaffold). The built-in core-stage1@1 graph is defined
+# by the graph-interpreter PR (design §10.3, §20 1a).
+id: core-stage1
+version: 1
+kind: graph
+description: placeholder for the stage-1 built-in composition
