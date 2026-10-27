@@ -162,7 +162,7 @@ def test_skill_declaration_files_follow_the_strict_yaml_rules(af_bin, tmp_path: 
     ("skills:\n  - {name: mine, source: kit}\n", 2, "skills[0].source: must be one of path"),
     ("skills:\n  - {name: mine, source: path, path: /home/me/skill}\n", 2,
      "skills[0].path: '/home/me/skill' must be a normalized relative path"),
-    ("detach:\n  core-stage1@1:\n    work: [tdd]\n    reviw: [x]\n", 4, "detach.core-stage1@1: unknown keys"),
+    ("detach:\n  core-stage1@1:\n    work: [tdd]\n    review: {x: 1}\n", 4, "detach.core-stage1@1.review: expected a list"),
     ("atach: {}\n", 1, "unknown keys: atach"),
 ])
 def test_personal_skill_overlay_follows_the_same_rules(af_bin, tmp_path: Path, body, line, expected):
