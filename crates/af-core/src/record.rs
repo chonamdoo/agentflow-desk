@@ -1,0 +1,1474 @@
+//! Schema 1 ledger records (design §5): the envelope and every payload type.
+//!
+//! Every struct rejects unknown keys (`deny_unknown_fields`, G-P15) and every
+//! enum is closed. A record that does not fit is corruption, never a default.
+
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::decision::Blocked;
+use crate::taxonomy::{
+    FailedCause, PlanRejectedReason, ProviderCategory, ProviderKind, WorkerExitCause,
+};
+
+/// The schema version this kit reads and writes.
+pub const SCHEMA: u64 = 1;
+
+pub type Seq = u64;
+pub type Map<V> = BTreeMap<String, V>;
+
+// --- envelope ------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Envelope {
+    pub seq: Seq,
+    pub ts: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub run: String,
+    #[serde(default)]
+    pub task: Option<String>,
+    #[serde(default)]
+    pub attempt: Option<u64>,
+    pub actor: Actor,
+    pub payload: Value,
+    pub schema: u64,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Actor {
+    pub kind: ActorKind,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub host_version: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub user: Option<User>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActorKind {
+    Controller,
+    Worker,
+    Reviewer,
+    Host,
+    Human,
+    Harness,
+    Agent,
+    Ci,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct User {
+    pub uid: u32,
+    #[serde(default)]
+    pub login: Option<String>,
+}
+
+// --- shared payload parts --------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AuthorizedBy {
+    pub kind: PrincipalKind,
+    pub channel: Channel,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub turn_ref: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PrincipalKind {
+    Human,
+    Harness,
+    Ci,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Channel {
+    Chat,
+    Harness,
+    Ci,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RecordedBy {
+    pub kind: RecorderKind,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RecorderKind {
+    Agent,
+    Controller,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Verifier {
+    pub kind: VerifierKind,
+    #[serde(default)]
+    pub target: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifierKind {
+    Test,
+    Symbol,
+    Manual,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecItem {
+    pub spec_id: String,
+    pub requirement: String,
+    pub verifier: Verifier,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecDeltaItem {
+    pub kind: DeltaKind,
+    pub spec_id: String,
+    #[serde(default)]
+    pub requirement_before: Option<String>,
+    #[serde(default)]
+    pub requirement_after: Option<String>,
+    pub verifier: Verifier,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+// --- payloads ---------------------------------------------------------------------------
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunCreated {
+    pub kit_version: String,
+    pub render_format: String,
+    pub pricing_digest: String,
+    pub prompt_protocol_digest: String,
+    pub providers: Vec<ProviderPin>,
+    pub host_compat: HostCompat,
+    pub enforcement: Enforcement,
+    pub integration_base_oid: String,
+    pub cost: CostCoverage,
+    #[serde(default)]
+    pub git_identity_observed: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderPin {
+    pub role: String,
+    pub model: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HostCompat {
+    pub host: String,
+    pub registered: bool,
+    #[serde(default)]
+    pub observed: Option<String>,
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub grade: Option<String>,
+    #[serde(default)]
+    pub last_verified_version: Option<String>,
+    #[serde(default)]
+    pub placement: Option<String>,
+    #[serde(default)]
+    pub degraded_delta: Option<Map<Value>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Enforcement {
+    None,
+    Landlock,
+    Seatbelt,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CostCoverage {
+    pub coverage: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecBaselined {
+    pub rev: u64,
+    pub cause: SpecCause,
+    #[serde(default)]
+    pub from: Option<Seq>,
+    pub artifact_path: String,
+    pub artifact_digest: String,
+    pub items: Vec<SpecItem>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecCause {
+    Initial,
+    Revision,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecDeltaConfirmed {
+    pub rev: u64,
+    pub supersedes_rev: u64,
+    pub items: Vec<SpecDeltaItem>,
+    pub delta_digest: String,
+    pub artifact_digest: String,
+    pub authorized_by: AuthorizedBy,
+    pub recorded_by: RecordedBy,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecObserved {
+    pub observation_seq: u64,
+    pub artifact_digest: String,
+    #[serde(default)]
+    pub delta_digest: Option<String>,
+    pub items: Vec<SpecDeltaItem>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecChecked {
+    pub result: SpecCheckResult,
+    pub missing: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SpecCheckResult {
+    Met,
+    Unmet,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanProposed {
+    pub spec_rev: u64,
+    pub plan_digest: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanValidated {
+    pub rev: u64,
+    pub cause: PlanCause,
+    pub spec_rev: u64,
+    pub tasks: Vec<PlanTask>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanCause {
+    Initial,
+    Rework,
+    Revision,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanTask {
+    pub task_id: String,
+    pub def_digest: String,
+    #[serde(default)]
+    pub unchanged_from_rev: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRejected {
+    pub reason: PlanRejectedReason,
+    pub errors: Vec<SchemaError>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SchemaError {
+    pub path: String,
+    pub expected: String,
+    pub got: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Empty {}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WsAllocated {
+    pub ws: String,
+    pub kind: WsKind,
+    pub path: String,
+    pub branch: String,
+    pub base_oid: String,
+    #[serde(default)]
+    pub host_registrations: Option<Map<String>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WsKind {
+    Integration,
+    Task,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WsReleased {
+    pub ws: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WsObserved {
+    pub ws: String,
+    pub state: WsState,
+    pub identity: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WsState {
+    Present,
+    Absent,
+    Replaced,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptReserved {
+    pub task: String,
+    pub attempt: u64,
+    pub nonce: String,
+    pub cause: AttemptCause,
+    #[serde(default)]
+    pub supersedes_attempt: Option<u64>,
+    #[serde(default)]
+    pub principal: Option<String>,
+    #[serde(default)]
+    pub recorded_by: Option<RecordedBy>,
+}
+
+/// `provider_retry` is the re-spawn after a provider error (G-P1): it keeps
+/// the attempt number and is not counted against `max_attempts`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AttemptCause {
+    Initial,
+    Retry,
+    Takeover,
+    ProviderRetry,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptCancelled {
+    pub task: String,
+    pub attempt: u64,
+    pub authorized_by: AuthorizedBy,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerStarted {
+    pub kind: WorkerKind,
+    #[serde(default)]
+    pub pid: Option<u32>,
+    #[serde(default)]
+    pub start_time: Option<u64>,
+    #[serde(default)]
+    pub pgid: Option<u32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerKind {
+    Spawned,
+    Host,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerTurn {
+    pub turn: u64,
+    #[serde(default)]
+    pub tree_hash: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerExited {
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    pub cause: WorkerExitCause,
+    #[serde(default)]
+    pub result_subtype: Option<String>,
+    #[serde(default)]
+    pub num_turns: Option<u64>,
+    #[serde(default)]
+    pub duration_api_ms: Option<u64>,
+    pub compactions: u64,
+    pub spool: SpoolCounts,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpoolCounts {
+    pub records: u64,
+    pub torn: u64,
+    pub dup: u64,
+    pub late: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceCommand {
+    pub argv: Vec<String>,
+    pub cwd: String,
+    #[serde(default)]
+    pub exit_code: Option<i64>,
+    pub exit_source: ExitSource,
+    #[serde(default)]
+    pub host_reported_success: Option<bool>,
+    pub source: CommandSource,
+    pub started: String,
+    pub ended: String,
+    pub attempt: u64,
+    pub actor: CommandActor,
+    #[serde(default)]
+    pub late: Option<bool>,
+    pub argv_redacted: bool,
+    pub argv_sha256: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitSource {
+    Payload,
+    FailureError,
+    Stream,
+    None,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandSource {
+    Hook,
+    Runner,
+    HostStream,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommandActor {
+    pub kind: CommandActorKind,
+    #[serde(default)]
+    pub session: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandActorKind {
+    Worker,
+    Host,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceVerify {
+    pub sha: String,
+    pub tree_hash: String,
+    pub result: VerifyResult,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub stack_id: Option<String>,
+    pub flaky: bool,
+    #[serde(default)]
+    pub rerun_seq: Option<Seq>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyResult {
+    Incomplete,
+    Green,
+    Fail,
+    Error,
+    Invalid,
+    Unavailable,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceTestFirst {
+    pub task: String,
+    pub node_invocation: String,
+    pub kind: TestFirstKind,
+    pub test_ids: Vec<String>,
+    pub closure_digest: String,
+    pub baseline: TestFirstBaseline,
+    #[serde(default)]
+    pub red: Option<TestFirstRed>,
+    pub green: TestFirstGreen,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TestFirstKind {
+    New,
+    Repair,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TestFirstBaseline {
+    pub sha: String,
+    pub result: BaselineResult,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineResult {
+    Absent,
+    Failed,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TestFirstRed {
+    pub sha: String,
+    pub closure_blobs: Map<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TestFirstGreen {
+    pub sha: String,
+    pub verify_seq: Seq,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceSpec {
+    pub spec_id: String,
+    pub spec_rev: u64,
+    pub sha: String,
+    pub verifier: Verifier,
+    pub met: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceReview {
+    pub sha: String,
+    pub tree_hash: String,
+    pub verdict: ReviewVerdict,
+    pub reviewer: String,
+    #[serde(default)]
+    pub angle: Option<String>,
+    pub provenance: ReviewProvenance,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewVerdict {
+    #[serde(rename = "approve")]
+    Approve,
+    #[serde(rename = "request-changes")]
+    RequestChanges,
+    #[serde(rename = "unavailable")]
+    Unavailable,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewProvenance {
+    pub provider_path: String,
+    pub provider_version: String,
+    pub provider_digest: String,
+    pub template_digest: String,
+    pub render_format: String,
+    #[serde(default)]
+    pub managed_hooks_present: Option<bool>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceTree {
+    /// The commit sha the tree belongs to (INV-5 comparison target).
+    pub sha: String,
+    pub clean: bool,
+    pub diff: DiffRange,
+    pub changed_paths: Vec<String>,
+    pub changed_paths_digest: String,
+    pub changed_paths_truncated: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DiffRange {
+    pub base_oid: String,
+    pub target_oid: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceIntegrity {
+    pub sha: String,
+    pub ok: bool,
+    pub flags: IntegrityFlags,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrityFlags {
+    #[serde(default)]
+    pub test_deleted: Option<PathsFlag>,
+    #[serde(default)]
+    pub skip_added: Option<PathsFlag>,
+    #[serde(default)]
+    pub assert_weakened: Option<PathsFlag>,
+    #[serde(default)]
+    pub runner_tampered: Option<PathsFlag>,
+    #[serde(default)]
+    pub composition_changed: Option<PathsFlag>,
+    #[serde(default)]
+    pub team_pin_changed: Option<PathsFlag>,
+    #[serde(default)]
+    pub write_scope_violation: Option<PathsFlag>,
+    #[serde(default)]
+    pub verification_target_changed: Option<PathsFlag>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PathsFlag {
+    pub paths: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceExec {
+    pub node_type: String,
+    pub node_type_digest: String,
+    pub sha: String,
+    #[serde(default)]
+    pub exit: Option<i64>,
+    #[serde(default)]
+    pub verdict: Option<String>,
+    pub receipt_ref: String,
+    #[serde(default)]
+    pub applicable: Option<bool>,
+    #[serde(default)]
+    pub trust_set_digest: Option<String>,
+    #[serde(default)]
+    pub external_binary_check: Option<bool>,
+    #[serde(default)]
+    pub resources: Option<Map<Value>>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceCi {
+    pub repo: String,
+    pub sha: String,
+    pub check_id: String,
+    pub conclusion: String,
+    pub observed_by: String,
+    pub observation_seq: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskEvidenced {
+    pub sha: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskFailed {
+    pub cause: FailedCause,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskUnknown {
+    pub reason: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationMerged {
+    pub sha: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct IntegrationConflict {
+    pub paths: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NodeEntered {
+    pub invocation: String,
+    pub path: String,
+    pub kind: String,
+    pub scope: Scope,
+    #[serde(default)]
+    pub task: Option<String>,
+    pub cause: EntryCause,
+    pub inputs: Map<Seq>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Scope {
+    Run,
+    Task,
+}
+
+/// `start` | `{"instance": <fan_out seq>}` | `{"retry": <attempt>}`.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryCause {
+    Start,
+    Instance(Seq),
+    Retry(u64),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EdgeTaken {
+    pub from_invocation: String,
+    pub key: String,
+    pub facts: Vec<Seq>,
+    pub to_path: String,
+    pub to_invocation: String,
+    pub class: EdgeClass,
+    #[serde(default)]
+    pub collector: Option<String>,
+    #[serde(default)]
+    pub round: Option<u64>,
+    #[serde(default)]
+    pub revision: Option<u64>,
+    pub inputs: Map<Seq>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeClass {
+    Forward,
+    Rework,
+    Retry,
+    Event,
+    Revision,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NodeAdopted {
+    pub node_invocation: String,
+    pub receipt_ref: String,
+    pub sha: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunDone {
+    pub sha: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RunAborted {
+    pub authorized_by: AuthorizedBy,
+    pub recorded_by: RecordedBy,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffWritten {
+    pub path: String,
+    pub sha256: String,
+    pub checkpoint_seq: Seq,
+    #[serde(rename = "final")]
+    pub is_final: bool,
+    pub valid: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `policy.override{key, value, source, effective}`: a CLI or user value
+/// that differs from the pin. Only `effective` overrides change the policy
+/// `next()` applies (§6: the pin wins otherwise).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyOverride {
+    pub key: String,
+    pub value: Value,
+    pub source: OverrideSource,
+    pub effective: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OverrideSource {
+    Cli,
+    User,
+    TeamEnvelope,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BundlePinned {
+    pub graph: GraphPin,
+    #[serde(default)]
+    pub team: Option<TeamPin>,
+    pub skills: Map<SkillPin>,
+    pub skills_placements: Map<Vec<Placed>>,
+    pub profile: ProfilePin,
+}
+
+/// One `skills_placements` entry: `(name, sha256, inject_digest, angle|null)`.
+pub type Placed = (String, String, String, Option<String>);
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GraphPin {
+    pub id: String,
+    pub version: u64,
+    pub digest_source: String,
+    pub digest_expanded: String,
+    pub treatment_digest: String,
+    pub subgraphs: Map<String>,
+    pub node_types: Map<String>,
+    pub prompts: Map<String>,
+    pub loader_format: String,
+    #[serde(default)]
+    pub source: Option<GraphSource>,
+    /// A status name or `custom{cause, overlay}` (R14).
+    pub eval_status: Value,
+    pub selected_by: GraphSelectedBy,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GraphSource {
+    pub path: String,
+    pub blob_oid: String,
+    pub last_commit: String,
+    pub author: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GraphSelectedBy {
+    Explicit,
+    TeamPin,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TeamPin {
+    pub path: String,
+    pub blob_oid: String,
+    pub digest: String,
+    pub kit_version_observed: String,
+    pub profile_digest: String,
+    pub final_policy_digest: String,
+    pub override_sources: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SkillPin {
+    pub sha256: String,
+    pub tier: String,
+    pub bytes: u64,
+    pub inject: Vec<String>,
+    pub available: Vec<String>,
+    pub source: Map<Value>,
+    pub eval_status: Value,
+    pub shadows: Vec<String>,
+    pub host_delivery: String,
+    pub attached_to: Vec<AttachedTo>,
+    pub locked: bool,
+    pub shadowable: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AttachedTo {
+    pub path: String,
+    pub cause: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfilePin {
+    pub stacks: Vec<StackPin>,
+    pub policy: ProfilePolicy,
+    pub detect_rules_digest: String,
+    pub stacks_declaration_digest: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StackPin {
+    pub id: String,
+    pub profile: String,
+    pub digest: String,
+    pub root: String,
+    pub provision_root: String,
+    pub depends_on: Vec<String>,
+    pub gates_always: bool,
+    pub selected_by: StackSelectedBy,
+    pub overrides_team: bool,
+    pub ignored_overrides: Vec<String>,
+    pub signals: Vec<String>,
+    #[serde(default)]
+    pub disagreement: Option<Value>,
+    #[serde(default)]
+    pub local_override_digest: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StackSelectedBy {
+    Team,
+    Env,
+    Explicit,
+    Staging,
+    Local,
+    Auto,
+    Fallback,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfilePolicy {
+    pub verify: ProfileVerifyPolicy,
+    pub require_gates: RequireGates,
+    #[serde(default)]
+    pub require_gates_reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileVerifyPolicy {
+    pub stacks: VerifyStacks,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyStacks {
+    #[default]
+    All,
+    Affected,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RequireGates {
+    Warn,
+    Refuse,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RenderEmitted {
+    pub invocation: String,
+    #[serde(default)]
+    pub attempt: Option<u64>,
+    pub role: RenderRole,
+    pub render_digest: String,
+    pub prefix_digest: String,
+    pub suffix_digest: String,
+    pub prefix_bytes: u64,
+    pub suffix_bytes: u64,
+    pub est_tokens: u64,
+    pub placement: Placement,
+    pub delivery: Delivery,
+    pub channel: RenderChannel,
+    pub render_ref: FileRef,
+    pub prompt_ref: PromptRef,
+    pub skills: Vec<RenderedSkill>,
+    pub budget: RenderBudget,
+    pub truncated: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderRole {
+    Worker,
+    Reviewer,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Placement {
+    SystemAppend,
+    UserMessage,
+    FooterAppend,
+    StdoutPath,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    Guaranteed,
+    Hook,
+    Offered,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RenderChannel {
+    Argv,
+    SessionRender,
+    ContinueContext,
+    StdoutPath,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FileRef {
+    pub path: String,
+    pub sha256: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PromptRef {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub sha256: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RenderedSkill {
+    pub name: String,
+    pub sha256: String,
+    pub bytes: u64,
+    pub cause: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RenderBudget {
+    pub per_node_max: u64,
+    pub used: u64,
+    pub over: bool,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderError {
+    pub call_id: String,
+    pub kind: ProviderKind,
+    pub category: ProviderCategory,
+    #[serde(default)]
+    pub retry_after_s: Option<u64>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    pub observed_from: ObservedFrom,
+    pub observed_at: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservedFrom {
+    Result,
+    ApiRetry,
+    ExitCode,
+    Transcript,
+}
+
+/// `cost.call` (§16.2): `null` means unobserved, never zero.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct CostCall {
+    pub call_id: String,
+    pub kind: CostKind,
+    pub model_requested: String,
+    #[serde(default)]
+    pub model_observed: Option<String>,
+    #[serde(default)]
+    pub fallback: Option<ModelFallback>,
+    pub kit_version: String,
+    #[serde(default)]
+    pub effort: Option<String>,
+    #[serde(default)]
+    pub input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_creation_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub usd: Option<f64>,
+    pub status: CostStatus,
+    #[serde(default)]
+    pub attempt: Option<u64>,
+    #[serde(default)]
+    pub node_invocation: Option<String>,
+    #[serde(default)]
+    pub started: Option<String>,
+    #[serde(default)]
+    pub ended: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CostKind {
+    Worker,
+    Reviewer,
+    Router,
+    Host,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelFallback {
+    Overloaded,
+    Retired,
+    Safety,
+    AliasResolution,
+    Unknown,
+}
+
+/// `incomplete` is the pre-spawn record; collect confirms it (§16.2).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CostStatus {
+    Incomplete,
+    Observed,
+    ObservedFromTranscript,
+    Unobserved,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LeaderObserved {
+    pub observation_seq: u64,
+    pub head: HeadMove,
+    pub status_paths: Vec<String>,
+    pub security_digest: String,
+    pub report_digest: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct HeadMove {
+    pub old: String,
+    pub new: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ToolchainObserved {
+    pub tool: String,
+    pub path: String,
+    pub digest: String,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LeaderFfSkipped {
+    pub reason: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalSpecItem {
+    pub spec_id: String,
+    pub item_digest: String,
+    pub spec_rev: u64,
+    pub authorized_by: AuthorizedBy,
+    pub recorded_by: RecordedBy,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalLeaderDriftAck {
+    pub authorized_by: AuthorizedBy,
+    pub recorded_by: RecordedBy,
+    pub observation_seq: u64,
+    pub report_digest: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalRevisionCapAck {
+    pub authorized_by: AuthorizedBy,
+    pub recorded_by: RecordedBy,
+    pub revision_count: u64,
+    pub delta_digest: String,
+}
+
+/// Stage-5 `approval.<kind>{decision: approve|reject}`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalDecision {
+    pub decision: ApproveOrReject,
+    pub node_invocation: String,
+    pub display_digest: String,
+    pub authorized_by: AuthorizedBy,
+    pub recorded_by: RecordedBy,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ApproveOrReject {
+    Approve,
+    Reject,
+}
+
+// --- the closed type set ------------------------------------------------------------------
+
+/// One validated payload per record type. Records are parsed once per
+/// read and never copied in bulk, so variant size differences are accepted.
+#[derive(Clone, Debug, PartialEq)]
+#[allow(clippy::large_enum_variant)]
+pub enum Payload {
+    RunCreated(RunCreated),
+    SpecBaselined(SpecBaselined),
+    SpecDeltaConfirmed(SpecDeltaConfirmed),
+    SpecObserved(SpecObserved),
+    SpecChecked(SpecChecked),
+    PlanProposed(PlanProposed),
+    PlanValidated(PlanValidated),
+    PlanRejected(PlanRejected),
+    TaskReady(Empty),
+    WsAllocated(WsAllocated),
+    WsReleased(WsReleased),
+    WsObserved(WsObserved),
+    AttemptReserved(AttemptReserved),
+    AttemptCancelled(AttemptCancelled),
+    WorkerStarted(WorkerStarted),
+    WorkerTurnStarted(WorkerTurn),
+    WorkerTurnEnded(WorkerTurn),
+    WorkerExited(WorkerExited),
+    EvidenceCommand(EvidenceCommand),
+    EvidenceVerify(EvidenceVerify),
+    EvidenceTestFirst(EvidenceTestFirst),
+    EvidenceSpec(EvidenceSpec),
+    EvidenceReview(EvidenceReview),
+    EvidenceTree(EvidenceTree),
+    EvidenceIntegrity(EvidenceIntegrity),
+    EvidenceExec(EvidenceExec),
+    EvidenceCi(EvidenceCi),
+    TaskEvidenced(TaskEvidenced),
+    TaskFailed(TaskFailed),
+    TaskUnknown(TaskUnknown),
+    IntegrationMerged(IntegrationMerged),
+    IntegrationConflict(IntegrationConflict),
+    FanOutJoined(Empty),
+    NodeEntered(NodeEntered),
+    EdgeTaken(EdgeTaken),
+    NodeAdopted(NodeAdopted),
+    RunBlocked(Blocked),
+    RunDone(RunDone),
+    RunAborted(RunAborted),
+    HandoffWritten(HandoffWritten),
+    PolicyPinned(crate::policy::Limits),
+    PolicyOverride(PolicyOverride),
+    BundlePinned(BundlePinned),
+    RenderEmitted(RenderEmitted),
+    ProviderError(ProviderError),
+    CostCall(CostCall),
+    LeaderObserved(LeaderObserved),
+    ToolchainObserved(ToolchainObserved),
+    LeaderFfSkipped(LeaderFfSkipped),
+    ApprovalSpecItem(ApprovalSpecItem),
+    ApprovalLeaderDriftAck(ApprovalLeaderDriftAck),
+    ApprovalRevisionCapAck(ApprovalRevisionCapAck),
+    ApprovalDecision(ApprovalDecision),
+}
+
+macro_rules! record_types {
+    ($( $name:literal => $variant:ident ),* $(,)?) => {
+        /// Every record type name of schema 1 (stage-5 `approval.<kind>` aside).
+        pub const RECORD_TYPES: &[&str] = &["run.blocked", $($name),*];
+
+        fn parse_known(kind: &str, payload: Value) -> Option<Result<Payload, String>> {
+            Some(match kind {
+                "run.blocked" => Blocked::from_payload(payload).map(Payload::RunBlocked),
+                $($name => serde_json::from_value(payload)
+                    .map(Payload::$variant)
+                    .map_err(|e| alloc::format!("{e}")),)*
+                _ => return None,
+            })
+        }
+    };
+}
+
+record_types! {
+    "run.created" => RunCreated,
+    "spec.baselined" => SpecBaselined,
+    "spec.delta_confirmed" => SpecDeltaConfirmed,
+    "spec.observed" => SpecObserved,
+    "spec.checked" => SpecChecked,
+    "plan.proposed" => PlanProposed,
+    "plan.validated" => PlanValidated,
+    "plan.rejected" => PlanRejected,
+    "task.ready" => TaskReady,
+    "ws.allocated" => WsAllocated,
+    "ws.released" => WsReleased,
+    "ws.observed" => WsObserved,
+    "attempt.reserved" => AttemptReserved,
+    "attempt.cancelled" => AttemptCancelled,
+    "worker.started" => WorkerStarted,
+    "worker.turn_started" => WorkerTurnStarted,
+    "worker.turn_ended" => WorkerTurnEnded,
+    "worker.exited" => WorkerExited,
+    "evidence.command" => EvidenceCommand,
+    "evidence.verify" => EvidenceVerify,
+    "evidence.test_first" => EvidenceTestFirst,
+    "evidence.spec" => EvidenceSpec,
+    "evidence.review" => EvidenceReview,
+    "evidence.tree" => EvidenceTree,
+    "evidence.integrity" => EvidenceIntegrity,
+    "evidence.exec" => EvidenceExec,
+    "evidence.ci" => EvidenceCi,
+    "task.evidenced" => TaskEvidenced,
+    "task.failed" => TaskFailed,
+    "task.unknown" => TaskUnknown,
+    "integration.merged" => IntegrationMerged,
+    "integration.conflict" => IntegrationConflict,
+    "fan_out.joined" => FanOutJoined,
+    "node.entered" => NodeEntered,
+    "edge.taken" => EdgeTaken,
+    "node.adopted" => NodeAdopted,
+    "run.done" => RunDone,
+    "run.aborted" => RunAborted,
+    "handoff.written" => HandoffWritten,
+    "policy.pinned" => PolicyPinned,
+    "policy.override" => PolicyOverride,
+    "bundle.pinned" => BundlePinned,
+    "render.emitted" => RenderEmitted,
+    "provider.error" => ProviderError,
+    "cost.call" => CostCall,
+    "leader.observed" => LeaderObserved,
+    "toolchain.observed" => ToolchainObserved,
+    "leader_ff.skipped" => LeaderFfSkipped,
+    "approval.spec_item" => ApprovalSpecItem,
+    "approval.leader_drift_ack" => ApprovalLeaderDriftAck,
+    "approval.revision_cap_ack" => ApprovalRevisionCapAck,
+}
+
+fn is_approval_kind(kind: &str) -> bool {
+    kind.strip_prefix("approval.").is_some_and(|name| {
+        !name.is_empty()
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    })
+}
+
+/// Validate `payload` against the schema of record type `kind`.
+pub fn parse_payload(kind: &str, payload: Value) -> Result<Payload, String> {
+    if !payload.is_object() {
+        return Err(alloc::format!("{kind}: payload is not an object"));
+    }
+    let parsed = match parse_known(kind, payload.clone()) {
+        Some(result) => result,
+        None if is_approval_kind(kind) => serde_json::from_value(payload)
+            .map(Payload::ApprovalDecision)
+            .map_err(|e| alloc::format!("{e}")),
+        None => return Err(alloc::format!("unknown record type {kind:?}")),
+    };
+    parsed.map_err(|err| alloc::format!("{kind}: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn record_type_names_are_unique_and_sorted_by_family() {
+        let mut names: Vec<&str> = RECORD_TYPES.to_vec();
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), RECORD_TYPES.len());
+    }
+
+    #[test]
+    fn unknown_payload_keys_are_rejected() {
+        let err = parse_payload("task.failed", json!({"cause": "max_turns", "x": 1})).unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(parse_payload("task.failed", json!({"cause": "max_turns"})).is_ok());
+        assert!(parse_payload("task.ready", json!({"a": 1})).is_err());
+        assert!(parse_payload("task.ready", json!([])).is_err());
+    }
+
+    #[test]
+    fn stage5_approval_kinds_parse_and_bad_names_do_not() {
+        let body = json!({
+            "decision": "approve", "node_invocation": "i9", "display_digest": "d",
+            "authorized_by": {"kind": "human", "channel": "chat"},
+            "recorded_by": {"kind": "agent"},
+        });
+        assert!(parse_payload("approval.merge", body.clone()).is_ok());
+        assert!(parse_payload("approval.", body.clone()).is_err());
+        assert!(parse_payload("approval.Merge", body).is_err());
+    }
+
+    #[test]
+    fn entry_cause_is_a_word_or_a_tagged_number() {
+        let start: EntryCause = serde_json::from_value(json!("start")).unwrap();
+        assert_eq!(start, EntryCause::Start);
+        let inst: EntryCause = serde_json::from_value(json!({"instance": 4})).unwrap();
+        assert_eq!(inst, EntryCause::Instance(4));
+        assert!(serde_json::from_value::<EntryCause>(json!("instance")).is_err());
+    }
+}

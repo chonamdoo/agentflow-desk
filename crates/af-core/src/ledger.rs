@@ -1,0 +1,306 @@
+//! Ledger bytes → validated records (design §5, INV-6).
+//!
+//! A ledger is UTF-8 JSON lines, each the canonical JSON of one record
+//! (object keys sorted bytewise, no insignificant whitespace, LF). `seq`
+//! starts at 1 and is contiguous; `prev_hash` of the first record is
+//! [`GENESIS`]; `hash` is the lowercase hex sha256 of the canonical JSON of
+//! the record without its `hash` key. The first record is `run.created` and
+//! every record names the same run.
+//!
+//! Reading never normalises damage: the result is the valid prefix plus the
+//! first error, and callers turn that error into `blocked(ledger_corrupt)` or
+//! `blocked(schema_ahead)` — never into an empty run.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+
+use crate::record::{Actor, Envelope, Payload, SCHEMA, Seq, parse_payload};
+
+/// `prev_hash` of the first record.
+pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// One validated record.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Record {
+    pub seq: Seq,
+    pub ts: String,
+    pub kind: String,
+    pub task: Option<String>,
+    pub attempt: Option<u64>,
+    pub actor: Actor,
+    pub payload: Payload,
+    pub hash: String,
+}
+
+/// The valid records of one run, in order.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Ledger {
+    pub records: Vec<Record>,
+}
+
+impl Ledger {
+    /// The hash a new record must name as `prev_hash`.
+    pub fn tail_hash(&self) -> &str {
+        self.records.last().map_or(GENESIS, |r| r.hash.as_str())
+    }
+}
+
+/// Why reading stopped.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadError {
+    /// The line (1-based) is damaged, out of chain or outside schema 1.
+    Corrupt { line: usize, detail: String },
+    /// The line carries a schema newer than this kit reads.
+    SchemaAhead { line: usize, schema: u64 },
+}
+
+/// The valid prefix and, if reading stopped early, why.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Read {
+    pub ledger: Ledger,
+    pub error: Option<ReadError>,
+}
+
+/// Lowercase hex sha256.
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Canonical JSON bytes of a value (keys sorted: `serde_json::Map` is
+/// ordered, compact output).
+pub fn canonical(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).expect("a JSON value always serialises")
+}
+
+fn record_hash(object: &Map<String, Value>) -> String {
+    let mut unsealed = object.clone();
+    unsealed.remove("hash");
+    sha256_hex(&canonical(&Value::Object(unsealed)))
+}
+
+fn corrupt(line: usize, detail: impl ToString) -> ReadError {
+    ReadError::Corrupt {
+        line,
+        detail: detail.to_string(),
+    }
+}
+
+fn read_line(bytes: &[u8], line: usize, run: &str, ledger: &Ledger) -> Result<Record, ReadError> {
+    if bytes.is_empty() {
+        return Err(corrupt(line, "blank line"));
+    }
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|e| corrupt(line, alloc::format!("not JSON: {e}")))?;
+    let Value::Object(object) = &value else {
+        return Err(corrupt(line, "record is not a JSON object"));
+    };
+    if canonical(&value) != bytes {
+        return Err(corrupt(line, "record is not in canonical form"));
+    }
+    let seq = object.get("seq").and_then(Value::as_u64);
+    if seq != Some(ledger.records.len() as u64 + 1) {
+        return Err(corrupt(line, "seq is not contiguous"));
+    }
+    if object.get("prev_hash").and_then(Value::as_str) != Some(ledger.tail_hash()) {
+        return Err(corrupt(line, "prev_hash does not name the previous record"));
+    }
+    if object.get("hash").and_then(Value::as_str) != Some(record_hash(object).as_str()) {
+        return Err(corrupt(line, "hash does not match the record"));
+    }
+    match object.get("schema").and_then(Value::as_u64) {
+        Some(schema) if schema > SCHEMA => return Err(ReadError::SchemaAhead { line, schema }),
+        Some(SCHEMA) => {}
+        _ => return Err(corrupt(line, "schema is missing or unsupported")),
+    }
+    let envelope: Envelope = serde_json::from_value(value.clone())
+        .map_err(|e| corrupt(line, alloc::format!("envelope: {e}")))?;
+    if envelope.run != run {
+        return Err(corrupt(line, "record names another run"));
+    }
+    let first = ledger.records.is_empty();
+    if first != (envelope.kind == "run.created") {
+        return Err(corrupt(
+            line,
+            "run.created must be the first record and only the first",
+        ));
+    }
+    let payload = parse_payload(&envelope.kind, envelope.payload).map_err(|e| corrupt(line, e))?;
+    Ok(Record {
+        seq: envelope.seq,
+        ts: envelope.ts,
+        kind: envelope.kind,
+        task: envelope.task,
+        attempt: envelope.attempt,
+        actor: envelope.actor,
+        payload,
+        hash: envelope.hash,
+    })
+}
+
+/// Validate the ledger bytes of `run`.
+pub fn read(bytes: &[u8], run: &str) -> Read {
+    let mut ledger = Ledger::default();
+    if bytes.is_empty() {
+        return Read {
+            ledger,
+            error: Some(corrupt(1, "empty ledger")),
+        };
+    }
+    let mut rest = bytes;
+    let mut line = 0;
+    while !rest.is_empty() {
+        line += 1;
+        let Some(end) = rest.iter().position(|b| *b == b'\n') else {
+            return Read {
+                ledger,
+                error: Some(corrupt(line, "last record has no line end")),
+            };
+        };
+        match read_line(&rest[..end], line, run, &ledger) {
+            Ok(record) => ledger.records.push(record),
+            Err(error) => {
+                return Read {
+                    ledger,
+                    error: Some(error),
+                };
+            }
+        }
+        rest = &rest[end + 1..];
+    }
+    Read {
+        ledger,
+        error: None,
+    }
+}
+
+/// Seal `unsealed` (an envelope without `seq`, `prev_hash` and `hash`) as the
+/// next record of the valid ledger `bytes` and return the line to append
+/// (with its LF). The result is re-read so a writer can never append a
+/// record this kit would itself reject.
+pub fn seal_next(bytes: &[u8], run: &str, unsealed: Map<String, Value>) -> Result<Vec<u8>, String> {
+    let current = read(bytes, run);
+    if let Some(error) = current.error {
+        return Err(alloc::format!("ledger is not appendable: {error:?}"));
+    }
+    let mut object = unsealed;
+    object.insert(
+        "seq".into(),
+        Value::from(current.ledger.records.len() as u64 + 1),
+    );
+    object.insert(
+        "prev_hash".into(),
+        Value::from(current.ledger.tail_hash().to_string()),
+    );
+    object.remove("hash");
+    let hash = record_hash(&object);
+    object.insert("hash".into(), Value::from(hash));
+    let mut line = canonical(&Value::Object(object));
+    line.push(b'\n');
+
+    let mut combined = Vec::with_capacity(bytes.len() + line.len());
+    combined.extend_from_slice(bytes);
+    combined.extend_from_slice(&line);
+    match read(&combined, run).error {
+        None => Ok(line),
+        Some(error) => Err(alloc::format!("sealed record is invalid: {error:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    const RUN: &str = "0192f3a4-5b6c-7000-8000-000000000001";
+
+    fn created() -> Map<String, Value> {
+        let value = json!({
+            "ts": "t", "type": "run.created", "run": RUN, "schema": 1,
+            "actor": {"kind": "human"},
+            "payload": {
+                "kit_version": "v", "render_format": "r", "pricing_digest": "p",
+                "prompt_protocol_digest": "q", "providers": [],
+                "host_compat": {"host": "generic", "registered": false, "roles": []},
+                "enforcement": "none", "integration_base_oid": "a",
+                "cost": {"coverage": "controller_spawned_only"}
+            }
+        });
+        value.as_object().unwrap().clone()
+    }
+
+    fn blocked() -> Map<String, Value> {
+        json!({"ts": "t", "type": "run.blocked", "run": RUN, "schema": 1,
+               "actor": {"kind": "controller"}, "payload": {"reason": "io"}})
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn two_records() -> Vec<u8> {
+        assert!(
+            seal_next(b"", RUN, created()).is_err(),
+            "an empty ledger is not appendable"
+        );
+        let mut bytes = Vec::new();
+        let mut first = created();
+        first.insert("seq".into(), Value::from(1u64));
+        first.insert("prev_hash".into(), Value::from(GENESIS));
+        let hash = record_hash(&first);
+        first.insert("hash".into(), Value::from(hash));
+        bytes.extend(canonical(&Value::Object(first)));
+        bytes.push(b'\n');
+        let line = seal_next(&bytes, RUN, blocked()).unwrap();
+        bytes.extend(line);
+        bytes
+    }
+
+    #[test]
+    fn sealed_records_read_back() {
+        let bytes = two_records();
+        let read = read(&bytes, RUN);
+        assert_eq!(read.error, None);
+        assert_eq!(read.ledger.records.len(), 2);
+        assert_eq!(read.ledger.records[1].seq, 2);
+    }
+
+    #[test]
+    fn empty_and_torn_ledgers_are_corrupt_not_empty() {
+        assert!(matches!(
+            read(b"", RUN).error,
+            Some(ReadError::Corrupt { line: 1, .. })
+        ));
+        let bytes = two_records();
+        let torn = &bytes[..bytes.len() - 1];
+        let read = read(torn, RUN);
+        assert_eq!(read.ledger.records.len(), 1);
+        assert!(matches!(
+            read.error,
+            Some(ReadError::Corrupt { line: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn a_flipped_byte_breaks_the_chain() {
+        let bytes = two_records();
+        let text = String::from_utf8(bytes)
+            .unwrap()
+            .replace("\"io\"", "\"timeout\"");
+        let read = read(text.as_bytes(), RUN);
+        assert_eq!(read.ledger.records.len(), 1);
+        assert!(matches!(
+            read.error,
+            Some(ReadError::Corrupt { line: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn another_runs_ledger_is_corrupt_here() {
+        let bytes = two_records();
+        assert!(matches!(
+            read(&bytes, "0192f3a4-5b6c-7000-8000-000000000002").error,
+            Some(ReadError::Corrupt { line: 1, .. })
+        ));
+    }
+}
