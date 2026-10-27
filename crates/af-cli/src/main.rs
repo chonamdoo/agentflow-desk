@@ -3,11 +3,14 @@
 //! Stage 1a so far: `--version`, `kit assets --list`, `boundary
 //! --dump-constants`, `replay --run <id>` and the ledger half of `continue
 //! --run <id>` (it records `run.blocked`; observation, render and
-//! approval arrive with later stage-1 PRs). Arguments match exactly; there
+//! approval arrive with later stage-1 PRs), and the read-only declaration
+//! views `af decl check|profile|stacks` (design §6 G-P15).
+//! Arguments match exactly; there
 //! is no prefix abbreviation. Anything else is a usage error (exit 2) that
 //! writes nothing to stdout.
 #![forbid(unsafe_code)]
 
+mod decl;
 mod store;
 
 use std::io::{self, Write};
@@ -22,7 +25,9 @@ use store::{AppendError, RunDir};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
-                     | af replay --run <uuidv7> | af continue --run <uuidv7>";
+                     | af replay --run <uuidv7> | af continue --run <uuidv7> \
+                     | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
+                     | af decl stacks";
 
 enum Command {
     Version,
@@ -30,6 +35,7 @@ enum Command {
     BoundaryDumpConstants,
     Replay(String),
     Continue(String),
+    Decl(decl::DeclCommand),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -52,6 +58,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["boundary", "--dump-constants"] => Some(Command::BoundaryDumpConstants),
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
         ["continue", "--run", id] if is_uuidv7(id) => Some(Command::Continue((*id).to_owned())),
+        ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         _ => None,
     }
 }
@@ -71,7 +78,9 @@ fn stub(command: &Command) -> String {
             out
         }
         Command::BoundaryDumpConstants => format!("{}\n", af_boundary::dump_constants_json()),
-        Command::Replay(_) | Command::Continue(_) => unreachable!("not a stub command"),
+        Command::Replay(_) | Command::Continue(_) | Command::Decl(_) => {
+            unreachable!("not a stub command")
+        }
     }
 }
 
@@ -190,6 +199,7 @@ fn run(command: &Command) -> Outcome {
     match command {
         Command::Replay(run) => replay(run),
         Command::Continue(run) => continue_run(run),
+        Command::Decl(command) => decl::run(command),
         other => Ok((stub(other), 0)),
     }
 }

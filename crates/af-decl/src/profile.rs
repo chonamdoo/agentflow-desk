@@ -1,0 +1,820 @@
+//! Profile YAML (design §7.1·§9, v1 profile schema + stage-1 keys) and its
+//! `.local.yaml` overrides (R15 D-P3).
+//!
+//! Closed at every level (#300·G-P15). Gate mappings take exactly the seven
+//! keys `id, command, required, phase, timeout_s, execution, ci_check` (#325);
+//! `phase ∈ {pre-commit, pre-push, post-merge}`, absent or blank =
+//! `pre-commit` (#130·#132). `bundle.pinned.profile.digest` is the digest of
+//! the profile file's raw bytes (#300). Overrides are merged in the order
+//! profile → `<id>.local.yaml` → `<id>@<stack>.local.yaml`: mappings merge
+//! key by key, lists and scalars are replaced, and the canonical digest of
+//! the merged profile is `local_override_digest`.
+
+use serde_json::Value as J;
+
+use crate::canonical_digest;
+use crate::error::DeclError;
+use crate::schema::{
+    Cx, R, boolean, index, mapping, obj, one_of, positive, rel_glob, seq, text, text_list, uint,
+};
+use crate::sha256_hex;
+use crate::yaml::{self, Node, Value};
+
+pub const PHASES: &[&str] = &["pre-commit", "pre-push", "post-merge"];
+pub const DEFAULT_PHASE: &str = "pre-commit";
+pub const GATE_KEYS: &[&str] = &[
+    "id",
+    "command",
+    "required",
+    "phase",
+    "timeout_s",
+    "execution",
+    "ci_check",
+];
+
+const TOP: &[&str] = &[
+    "id",
+    "capabilities",
+    "gate_variants",
+    "branching",
+    "gates",
+    "execution",
+    "review_angles",
+    "skills",
+    "architecture",
+    "artifacts",
+    "vocabulary",
+    "commit_convention",
+    "pr",
+    "skill_sources",
+    "test_paths",
+    "test_config_paths",
+    "provision",
+    "retention",
+];
+
+/// Sections a `.local.yaml` override may name.
+pub const OVERRIDABLE: &[&str] = &[
+    "architecture",
+    "branching",
+    "commit_convention",
+    "execution",
+    "gates",
+    "pr",
+    "review_angles",
+    "test_paths",
+    "test_config_paths",
+];
+
+fn list_of<'a>(
+    cx: &Cx,
+    node: &'a Node,
+    path: &str,
+    each: impl Fn(&Cx, &'a Node, &str) -> R<()>,
+) -> R<()> {
+    for (i, item) in seq(cx, node, path)?.iter().enumerate() {
+        each(cx, item, &index(path, i))?;
+    }
+    Ok(())
+}
+
+fn globs(cx: &Cx, node: &Node, path: &str) -> R<()> {
+    list_of(cx, node, path, |cx, n, p| rel_glob(cx, n, p).map(|_| ()))
+}
+
+fn texts(cx: &Cx, node: &Node, path: &str) -> R<()> {
+    text_list(cx, node, path).map(|_| ())
+}
+
+/// Check one gate mapping and return its normalized form.
+fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
+    mapping(cx, node, path)?;
+    let label = match node.get("id").and_then(Node::as_str) {
+        Some(gid) => format!("{path} ({pid}:{gid})"),
+        None => path.to_owned(),
+    };
+    let o = obj(cx, node, &label, GATE_KEYS)?;
+    let id = text(cx, o.req(cx, "id")?, &o.at("id"))?;
+    let command_node = o.req(cx, "command")?;
+    let command = text_list(cx, command_node, &o.at("command"))?;
+    if command.is_empty() {
+        return Err(cx.err(command_node, &o.at("command"), "must be a non-empty list"));
+    }
+    let required = match o.get("required") {
+        Some(n) => boolean(cx, n, &o.at("required"))?,
+        None => true,
+    };
+    let phase = match o.get("phase") {
+        None => DEFAULT_PHASE,
+        Some(n) => match &n.value {
+            Value::Null => DEFAULT_PHASE,
+            Value::Str(s) if s.trim().is_empty() => DEFAULT_PHASE,
+            _ => one_of(cx, n, &o.at("phase"), PHASES)?,
+        },
+    };
+    let execution = match o.get("execution") {
+        Some(n) => one_of(cx, n, &o.at("execution"), &["local", "ci"])?,
+        None => "local",
+    };
+    let mut out = serde_json::Map::new();
+    match (execution, o.get("ci_check")) {
+        ("ci", Some(n)) => {
+            out.insert("ci_check".into(), J::from(text(cx, n, &o.at("ci_check"))?));
+        }
+        ("ci", None) => {
+            return Err(cx.err(node, &o.at("ci_check"), "required when execution is ci"));
+        }
+        (_, Some(n)) => {
+            return Err(cx.err(n, &o.at("ci_check"), "only allowed when execution is ci"));
+        }
+        (_, None) => {}
+    }
+    if let Some(n) = o.get("timeout_s") {
+        out.insert(
+            "timeout_s".into(),
+            J::from(positive(cx, n, &o.at("timeout_s"))?),
+        );
+    }
+    out.insert("id".into(), J::from(id));
+    out.insert("command".into(), J::from(command));
+    out.insert("required".into(), J::from(required));
+    out.insert("phase".into(), J::from(phase));
+    out.insert("execution".into(), J::from(execution));
+    Ok((id.to_owned(), J::Object(out)))
+}
+
+fn gates(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<J> {
+    let mut seen: Vec<String> = Vec::new();
+    let mut out = Vec::new();
+    for (i, item) in seq(cx, node, path)?.iter().enumerate() {
+        let (id, normalized) = gate(cx, item, &index(path, i), pid)?;
+        if seen.contains(&id) {
+            let at = item.get("id").unwrap_or(item);
+            return Err(cx.err(
+                at,
+                &index(path, i),
+                format_args!("duplicate gate id '{id}'"),
+            ));
+        }
+        seen.push(id);
+        out.push(normalized);
+    }
+    Ok(J::Array(out))
+}
+
+fn gate_variants(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<J> {
+    let mut out = Vec::new();
+    for (i, item) in seq(cx, node, path)?.iter().enumerate() {
+        let p = index(path, i);
+        let o = obj(
+            cx,
+            item,
+            &p,
+            &["tool", "requires_files", "any_files", "gates"],
+        )?;
+        text(cx, o.req(cx, "tool")?, &o.at("tool"))?;
+        for key in ["requires_files", "any_files"] {
+            if let Some(n) = o.get(key) {
+                globs(cx, n, &o.at(key))?;
+            }
+        }
+        let normalized = gates(cx, o.req(cx, "gates")?, &o.at("gates"), pid)?;
+        let mut variant = item.to_json();
+        variant["gates"] = normalized;
+        out.push(variant);
+    }
+    Ok(J::Array(out))
+}
+
+fn branching(cx: &Cx, node: &Node, path: &str) -> R<()> {
+    let o = obj(
+        cx,
+        node,
+        path,
+        &[
+            "strategy",
+            "base",
+            "integration",
+            "worktree",
+            "leader_tripwire",
+            "naming",
+            "worktree_setup",
+        ],
+    )?;
+    if let Some(n) = o.get("strategy") {
+        one_of(
+            cx,
+            n,
+            &o.at("strategy"),
+            &["release-first", "trunk", "gitflow"],
+        )?;
+    }
+    for key in ["base", "integration"] {
+        if let Some(n) = o.get(key) {
+            text(cx, n, &o.at(key))?;
+        }
+    }
+    if let Some(n) = o.get("worktree") {
+        one_of(
+            cx,
+            n,
+            &o.at("worktree"),
+            &["required", "optional", "disabled"],
+        )?;
+    }
+    if let Some(n) = o.get("leader_tripwire") {
+        one_of(cx, n, &o.at("leader_tripwire"), &["all", "tracked-only"])?;
+    }
+    if let Some(n) = o.get("naming") {
+        let p = o.at("naming");
+        let naming = obj(
+            cx,
+            n,
+            &p,
+            &[
+                "prefix",
+                "slug_style",
+                "slug_source",
+                "max_slug_length",
+                "examples",
+                "slug_command",
+            ],
+        )?;
+        if let Some(v) = naming.get("prefix") {
+            crate::schema::string(cx, v, &naming.at("prefix"))?;
+        }
+        if let Some(v) = naming.get("slug_style") {
+            one_of(
+                cx,
+                v,
+                &naming.at("slug_style"),
+                &["kebab-case", "snake_case"],
+            )?;
+        }
+        if let Some(v) = naming.get("slug_source") {
+            text(cx, v, &naming.at("slug_source"))?;
+        }
+        if let Some(v) = naming.get("max_slug_length") {
+            positive(cx, v, &naming.at("max_slug_length"))?;
+        }
+        if let Some(v) = naming.get("examples") {
+            texts(cx, v, &naming.at("examples"))?;
+        }
+        if let Some(v) = naming.get("slug_command") {
+            let p = naming.at("slug_command");
+            let hosts = obj(cx, v, &p, &["claude", "codex", "omp"])?;
+            for entry in hosts.entries() {
+                let argv = text_list(cx, &entry.value, &hosts.at(&entry.key))?;
+                if argv.is_empty() {
+                    return Err(cx.err(
+                        &entry.value,
+                        &hosts.at(&entry.key),
+                        "must be a non-empty list",
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(n) = o.get("worktree_setup") {
+        let p = o.at("worktree_setup");
+        let setup = obj(cx, n, &p, &["copy", "link_node_modules"])?;
+        if let Some(v) = setup.get("copy") {
+            globs(cx, v, &setup.at("copy"))?;
+        }
+        if let Some(v) = setup.get("link_node_modules") {
+            boolean(cx, v, &setup.at("link_node_modules"))?;
+        }
+    }
+    Ok(())
+}
+
+fn execution(cx: &Cx, node: &Node, path: &str) -> R<()> {
+    let o = obj(cx, node, path, &["reviewers"])?;
+    let Some(reviewers) = o.get("reviewers") else {
+        return Ok(());
+    };
+    list_of(cx, reviewers, &o.at("reviewers"), |cx, rule, p| {
+        let r = obj(cx, rule, p, &["match", "candidates"])?;
+        if let Some(m) = r.get("match") {
+            let m = obj(cx, m, &r.at("match"), &["phase", "angle"])?;
+            for key in ["phase", "angle"] {
+                if let Some(v) = m.get(key) {
+                    text(cx, v, &m.at(key))?;
+                }
+            }
+        }
+        list_of(
+            cx,
+            r.req(cx, "candidates")?,
+            &r.at("candidates"),
+            |cx, c, p| {
+                let c = obj(cx, c, p, &["provider", "model", "effort"])?;
+                one_of(
+                    cx,
+                    c.req(cx, "provider")?,
+                    &c.at("provider"),
+                    &["claude", "codex"],
+                )?;
+                if let Some(v) = c.get("model") {
+                    text(cx, v, &c.at("model"))?;
+                }
+                if let Some(v) = c.get("effort") {
+                    one_of(cx, v, &c.at("effort"), &["low", "medium", "high", "xhigh"])?;
+                }
+                Ok(())
+            },
+        )
+    })
+}
+
+fn review_angles(cx: &Cx, node: &Node, path: &str) -> R<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    for (i, item) in seq(cx, node, path)?.iter().enumerate() {
+        let p = index(path, i);
+        let o = obj(
+            cx,
+            item,
+            &p,
+            &["id", "prompt", "requires", "task_terms", "path_globs"],
+        )?;
+        let id_node = o.req(cx, "id")?;
+        let id = text(cx, id_node, &o.at("id"))?;
+        if seen.contains(&id) {
+            return Err(cx.err(
+                id_node,
+                &o.at("id"),
+                format_args!("duplicate review angle id '{id}'"),
+            ));
+        }
+        seen.push(id);
+        text(cx, o.req(cx, "prompt")?, &o.at("prompt"))?;
+        if let Some(v) = o.get("requires") {
+            text(cx, v, &o.at("requires"))?;
+        }
+        if let Some(v) = o.get("task_terms") {
+            texts(cx, v, &o.at("task_terms"))?;
+        }
+        if let Some(v) = o.get("path_globs") {
+            texts(cx, v, &o.at("path_globs"))?;
+        }
+    }
+    Ok(())
+}
+
+fn skills(cx: &Cx, node: &Node, path: &str) -> R<()> {
+    let o = obj(cx, node, path, &["install", "required_review", "external"])?;
+    if let Some(v) = o.get("install") {
+        texts(cx, v, &o.at("install"))?;
+    }
+    if let Some(v) = o.get("required_review") {
+        list_of(cx, v, &o.at("required_review"), |cx, g, p| {
+            let g = obj(
+                cx,
+                g,
+                p,
+                &[
+                    "group",
+                    "skills",
+                    "when",
+                    "task_terms",
+                    "path_globs",
+                    "concerns",
+                    "missing",
+                ],
+            )?;
+            text(cx, g.req(cx, "group")?, &g.at("group"))?;
+            texts(cx, g.req(cx, "skills")?, &g.at("skills"))?;
+            for key in ["when", "missing"] {
+                if let Some(v) = g.get(key) {
+                    text(cx, v, &g.at(key))?;
+                }
+            }
+            for key in ["task_terms", "path_globs", "concerns"] {
+                if let Some(v) = g.get(key) {
+                    texts(cx, v, &g.at(key))?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(v) = o.get("external") {
+        let p = o.at("external");
+        let e = obj(
+            cx,
+            v,
+            &p,
+            &[
+                "enabled",
+                "required_max",
+                "offered_max",
+                "required_budget_bytes",
+                "pins",
+                "domains",
+            ],
+        )?;
+        if let Some(v) = e.get("enabled") {
+            boolean(cx, v, &e.at("enabled"))?;
+        }
+        for key in ["required_max", "offered_max", "required_budget_bytes"] {
+            if let Some(v) = e.get(key) {
+                uint(cx, v, &e.at(key))?;
+            }
+        }
+        if let Some(v) = e.get("pins") {
+            texts(cx, v, &e.at("pins"))?;
+        }
+        if let Some(v) = e.get("domains") {
+            list_of(cx, v, &e.at("domains"), |cx, d, p| {
+                let d = obj(cx, d, p, &["id", "terms", "path_globs", "phases"])?;
+                text(cx, d.req(cx, "id")?, &d.at("id"))?;
+                texts(cx, d.req(cx, "terms")?, &d.at("terms"))?;
+                if let Some(v) = d.get("path_globs") {
+                    texts(cx, v, &d.at("path_globs"))?;
+                }
+                if let Some(v) = d.get("phases") {
+                    list_of(cx, v, &d.at("phases"), |cx, n, p| {
+                        one_of(cx, n, p, &["implementation", "review"]).map(|_| ())
+                    })?;
+                }
+                Ok(())
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn architecture(cx: &Cx, node: &Node, path: &str) -> R<()> {
+    let o = obj(
+        cx,
+        node,
+        path,
+        &[
+            "contract",
+            "platform",
+            "strict_when_roots_present",
+            "activation_roots",
+            "roles",
+        ],
+    )?;
+    for key in ["contract", "platform"] {
+        if let Some(v) = o.get(key) {
+            text(cx, v, &o.at(key))?;
+        }
+    }
+    if let Some(v) = o.get("strict_when_roots_present") {
+        boolean(cx, v, &o.at("strict_when_roots_present"))?;
+    }
+    if let Some(v) = o.get("activation_roots") {
+        globs(cx, v, &o.at("activation_roots"))?;
+    }
+    if let Some(v) = o.get("roles") {
+        list_of(cx, v, &o.at("roles"), |cx, r, p| {
+            let r = obj(
+                cx,
+                r,
+                p,
+                &[
+                    "id",
+                    "paths",
+                    "modules",
+                    "package_suffix",
+                    "pair_with",
+                    "forbidden",
+                ],
+            )?;
+            text(cx, r.req(cx, "id")?, &r.at("id"))?;
+            texts(cx, r.req(cx, "paths")?, &r.at("paths"))?;
+            for key in ["modules", "forbidden"] {
+                if let Some(v) = r.get(key) {
+                    texts(cx, v, &r.at(key))?;
+                }
+            }
+            for key in ["package_suffix", "pair_with"] {
+                if let Some(v) = r.get(key) {
+                    text(cx, v, &r.at(key))?;
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn enum_fields(cx: &Cx, node: &Node, path: &str, fields: &[(&str, &[&str])]) -> R<()> {
+    let keys: Vec<&str> = fields.iter().map(|(k, _)| *k).collect();
+    let o = obj(cx, node, path, &keys)?;
+    for (key, allowed) in fields {
+        if let Some(v) = o.get(key) {
+            if allowed.is_empty() {
+                text(cx, v, &o.at(key))?;
+            } else {
+                one_of(cx, v, &o.at(key), allowed)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Check one top-level section; returns its normalized JSON.
+fn section(cx: &Cx, key: &str, node: &Node, pid: &str) -> R<J> {
+    let path = key;
+    match key {
+        "gates" => return gates(cx, node, path, pid),
+        "gate_variants" => return gate_variants(cx, node, path, pid),
+        "id" => {
+            text(cx, node, path)?;
+        }
+        "capabilities" => texts(cx, node, path)?,
+        "branching" => branching(cx, node, path)?,
+        "execution" => execution(cx, node, path)?,
+        "review_angles" => review_angles(cx, node, path)?,
+        "skills" => skills(cx, node, path)?,
+        "architecture" => architecture(cx, node, path)?,
+        "artifacts" => {
+            let levels: &[&str] = &["required", "optional", "skip"];
+            enum_fields(
+                cx,
+                node,
+                path,
+                &[("prd", levels), ("adr", levels), ("slice_plan", levels)],
+            )?;
+        }
+        "vocabulary" => enum_fields(cx, node, path, &[("prd", &[]), ("adr", &[])])?,
+        "commit_convention" => enum_fields(
+            cx,
+            node,
+            path,
+            &[
+                ("style", &["conventional", "tagged", "freeform"]),
+                ("co_author", &["include", "skip"]),
+            ],
+        )?,
+        "pr" => enum_fields(
+            cx,
+            node,
+            path,
+            &[
+                ("target_branch", &[]),
+                ("merge_strategy", &["squash", "rebase", "merge"]),
+            ],
+        )?,
+        "skill_sources" => list_of(cx, node, path, |cx, s, p| {
+            let s = obj(cx, s, p, &["id", "kind", "install_hint", "roots"])?;
+            text(cx, s.req(cx, "id")?, &s.at("id"))?;
+            one_of(cx, s.req(cx, "kind")?, &s.at("kind"), &["host-managed"])?;
+            if let Some(v) = s.get("install_hint") {
+                text(cx, v, &s.at("install_hint"))?;
+            }
+            if let Some(v) = s.get("roots") {
+                texts(cx, v, &s.at("roots"))?;
+            }
+            Ok(())
+        })?,
+        "test_paths" | "test_config_paths" => globs(cx, node, path)?,
+        "provision" => {
+            let o = obj(cx, node, path, &["packages"])?;
+            if let Some(v) = o.get("packages") {
+                texts(cx, v, &o.at("packages"))?;
+            }
+        }
+        "retention" => {
+            let o = obj(cx, node, path, &["runs_days", "transcripts_days"])?;
+            for key in ["runs_days", "transcripts_days"] {
+                if let Some(v) = o.get(key) {
+                    positive(cx, v, &o.at(key))?;
+                }
+            }
+        }
+        other => unreachable!("section {other} is not in the allow-list"),
+    }
+    Ok(node.to_json())
+}
+
+fn cross_checks(cx: &Cx, node: &Node) -> R<()> {
+    let integration = node.get("branching").and_then(|b| b.get("integration"));
+    let target = node.get("pr").and_then(|p| p.get("target_branch"));
+    if let (Some(i), Some(t)) = (integration, target)
+        && i.as_str() != t.as_str()
+    {
+        let (want, got) = (i.as_str().unwrap_or(""), t.as_str().unwrap_or(""));
+        return Err(cx.err(
+            t,
+            "pr.target_branch",
+            format_args!("'{got}' must equal branching.integration '{want}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// Check a whole profile and return its normalized JSON (gates with their
+/// defaults spelled out). `expect_id` is the id its file name implies.
+pub fn validate(cx: &Cx, node: &Node, expect_id: Option<&str>) -> R<J> {
+    let o = obj(cx, node, "", TOP)?;
+    let id_node = o.req(cx, "id")?;
+    let id = text(cx, id_node, "id")?;
+    if let Some(want) = expect_id
+        && id != want
+    {
+        return Err(cx.err(
+            id_node,
+            "id",
+            format_args!("'{id}' does not match the file name '{want}'"),
+        ));
+    }
+    let mut out = serde_json::Map::new();
+    for entry in o.entries() {
+        out.insert(
+            entry.key.clone(),
+            section(cx, &entry.key, &entry.value, id)?,
+        );
+    }
+    cross_checks(cx, node)?;
+    Ok(J::Object(out))
+}
+
+/// Check a `.local.yaml` override on its own: only overridable sections,
+/// each with the profile schema. `pid` labels gates.
+pub fn validate_override(cx: &Cx, node: &Node, pid: &str) -> R<J> {
+    let entries = mapping(cx, node, "")?;
+    for entry in entries {
+        if !OVERRIDABLE.contains(&entry.key.as_str()) {
+            return Err(cx.err_at(
+                node.src,
+                entry.line,
+                &entry.key,
+                "not overridable in a .local.yaml",
+            ));
+        }
+        section(cx, &entry.key, &entry.value, pid)?;
+    }
+    Ok(node.to_json())
+}
+
+/// Deep-merge `over` into `base`: mappings key by key, everything else
+/// replaced. Merged nodes keep their own source and line.
+pub fn merge(base: &mut Node, over: &Node) {
+    match (&mut base.value, &over.value) {
+        (Value::Map(entries), Value::Map(overs)) => {
+            for o in overs {
+                match entries.iter_mut().find(|e| e.key == o.key) {
+                    Some(e)
+                        if matches!(e.value.value, Value::Map(_))
+                            && matches!(o.value.value, Value::Map(_)) =>
+                    {
+                        merge(&mut e.value, &o.value);
+                    }
+                    Some(e) => {
+                        e.line = o.line;
+                        e.value = o.value.clone();
+                    }
+                    None => entries.push(o.clone()),
+                }
+            }
+        }
+        _ => *base = over.clone(),
+    }
+}
+
+/// The profile id a file name implies: `<id>.yaml`, `<id>.local.yaml`,
+/// `<id>@<stack>.local.yaml`.
+pub fn id_from_file_name(name: &str) -> &str {
+    let stem = name
+        .strip_suffix(".local.yaml")
+        .or_else(|| name.strip_suffix(".yaml"))
+        .or_else(|| name.strip_suffix(".yml"))
+        .unwrap_or(name);
+    stem.split('@').next().unwrap_or(stem)
+}
+
+/// One profile-family file: its label in diagnostics and its bytes.
+pub struct Source {
+    pub label: String,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resolved {
+    pub id: String,
+    /// `catalog` (embedded kit profile) or `custom` (`.agent-flow/profiles/<id>.yaml`).
+    pub source: &'static str,
+    pub path: String,
+    /// sha256 of the profile file's raw bytes.
+    pub digest: String,
+    pub overrides: Vec<String>,
+    pub local_override_digest: Option<String>,
+    pub profile: J,
+}
+
+pub fn no_such_profile(id: &str) -> String {
+    format!("no such profile '{id}' (catalog or .agent-flow/profiles/{id}.yaml)")
+}
+
+/// Resolve profile `id`: exactly one of the catalog or a custom file, then
+/// the overrides in order (`local`, then `stack_local`).
+pub fn resolve(
+    id: &str,
+    catalog: Option<Source>,
+    custom: Option<Source>,
+    local: Option<Source>,
+    stack_local: Option<Source>,
+) -> R<Resolved> {
+    let (source, base) = match (catalog, custom) {
+        (Some(_), Some(custom)) => {
+            return Err(DeclError::at(
+                &custom.label,
+                1,
+                "",
+                format_args!(
+                    "profile '{id}' is a catalog profile; a custom profile cannot shadow it \
+                     (use {id}.local.yaml to override it)"
+                ),
+            ));
+        }
+        (Some(c), None) => ("catalog", c),
+        (None, Some(c)) => ("custom", c),
+        (None, None) => return Err(DeclError::bare(no_such_profile(id))),
+    };
+    let mut cx = Cx::new();
+    let src = cx.add(base.label.clone());
+    let mut tree = yaml::load(&base.bytes, &base.label, src)?;
+    let plain = validate(&cx, &tree, Some(id))?;
+    let mut overrides = Vec::new();
+    for over in [local, stack_local].into_iter().flatten() {
+        let src = cx.add(over.label.clone());
+        let node = yaml::load(&over.bytes, &over.label, src)?;
+        validate_override(&cx, &node, id)?;
+        merge(&mut tree, &node);
+        overrides.push(over.label);
+    }
+    let (profile, local_override_digest) = if overrides.is_empty() {
+        (plain, None)
+    } else {
+        let merged = validate(&cx, &tree, Some(id))?;
+        let digest = canonical_digest(&merged);
+        (merged, Some(digest))
+    };
+    Ok(Resolved {
+        id: id.to_owned(),
+        source,
+        path: base.label,
+        digest: sha256_hex(&base.bytes),
+        overrides,
+        local_override_digest,
+        profile,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(text: &str) -> Result<J, String> {
+        let mut cx = Cx::new();
+        let src = cx.add("p.yaml");
+        let node = yaml::load(text.as_bytes(), "p.yaml", src).map_err(|e| e.to_string())?;
+        validate(&cx, &node, Some("p")).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn gate_defaults_are_spelled_out() {
+        let v = check("id: p\ngates:\n  - {id: t, command: [pytest]}\n").unwrap();
+        assert_eq!(
+            v["gates"][0],
+            serde_json::json!({"id": "t", "command": ["pytest"], "required": true,
+                               "phase": "pre-commit", "execution": "local"})
+        );
+    }
+
+    #[test]
+    fn overrides_merge_mappings_and_replace_lists() {
+        let src = |label: &str, text: &str| Source {
+            label: label.to_owned(),
+            bytes: text.as_bytes().to_vec(),
+        };
+        let resolved = resolve(
+            "p",
+            None,
+            Some(src("p.yaml", "id: p\nbranching: {base: main, integration: main}\ngates: [{id: a, command: [x]}]\n")),
+            Some(src("p.local.yaml", "branching: {base: dev}\ngates: [{id: b, command: [y]}]\n")),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            resolved.profile["branching"],
+            serde_json::json!({"base": "dev", "integration": "main"})
+        );
+        assert_eq!(resolved.profile["gates"][0]["id"], "b");
+        assert_eq!(resolved.profile["gates"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            resolved.local_override_digest,
+            Some(canonical_digest(&resolved.profile))
+        );
+    }
+
+    #[test]
+    fn file_names_imply_the_profile_id() {
+        assert_eq!(id_from_file_name("python.yaml"), "python");
+        assert_eq!(id_from_file_name("python.local.yaml"), "python");
+        assert_eq!(id_from_file_name("python@api.local.yaml"), "python");
+    }
+}

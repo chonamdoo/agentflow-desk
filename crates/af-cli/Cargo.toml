@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 af-boundary.workspace = true
 af-core.workspace = true
+af-decl.workspace = true
 af-git.workspace = true
 af-install.workspace = true
 rustix = { workspace = true, features = ["std", "fs", "process"] }
