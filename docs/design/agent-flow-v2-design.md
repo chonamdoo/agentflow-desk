@@ -1,7 +1,7 @@
 # Agent Flow v2 설계 — 결정론적 제어기 · 격리 작업 공간 · 플러그형 워크플로
 
 작성: 2026-10-27, Fable 5.1. 기준 커밋 b421c977. 선행: #468 적대적 리뷰 2라운드(코멘트 6430990463), #409 중간 결과(2026-10-26 23:05Z, 2026-10-27 01:20Z), taehwandev/moru-core 평가(§22, ce3dd56c), **설계 v2 적대적 리뷰 1라운드(agentFlow#1, `docs/reviews/design-v2-*.md`, 반영 기록 §23)**.
-상태: v2.1 설계 초안. 구현·채택 확정 아님. `[추정]` = 코드·문서에서 도출했으나 실행으로 확인하지 않음.
+상태: v2.2 설계 초안(v2.1 + §18 원장 전수 대응표·설계 공백 §18.2, 삭제 동사 잔여 참조 정정 §1·§2·§4.3·§14.1). 구현·채택 확정 아님. `[추정]` = 코드·문서에서 도출했으나 실행으로 확인하지 않음.
 
 ---
 
@@ -45,7 +45,7 @@ Temporal·LangGraph·메모리 엔진 도입, clone 기본값, 원격 VM provide
 ## 1. 원칙
 
 1. **전이는 fact로 계산한다.** `next(ledger, policy) → Decision`은 순수 함수. 입력 중 **harness/profile이 고정한 것**(verify 명령, hidden check, hook 기록)만 gate에 쓰고, **에이전트가 선언한 것**(criteria 문구, plan)은 라우팅에만 쓴다. 리뷰 verdict는 advisory + bounded fix round. (2라운드 T3·T4·D11)
-2. **단일 writer.** 상태 필드마다 writer는 하나. 제어기만 ledger를 쓰고, worker는 `af record`로 attempt token을 제시해 사실을 제출할 뿐이다. host 세션은 제어기가 아니다(1라운드 F3).
+2. **단일 writer.** 상태 필드마다 writer는 하나. 제어기만 ledger를 쓰고, worker 쪽 기록은 worktree spool(untrusted, §6)에 남을 뿐이며 제어기가 collect 때 옮긴다. host 세션은 제어기가 아니다(1라운드 F3).
 3. **ledger만으로 재진입.** 프롬프트는 `render(ledger, step)`. 대화 이력·프로세스 메모리에 의존하는 상태는 없다. 프로세스가 죽으면 `af next`를 다시 부르면 된다.
 4. **leader는 읽기 전용.** merge는 integration workspace에서 제어기만 수행하고, leader branch 갱신은 DONE 이후 단일 fast-forward다. 수십 개 병렬에서도 leader 쓰기 경로는 0개.
 5. **fail-closed, 단 복구 명령은 항상 통과.** 회귀 원장 #87·#89 계약. 사전 차단은 두 규칙만(#165).
@@ -63,7 +63,7 @@ graph TB
   end
   subgraph Control["Control plane (stateless CLI `af`)"]
     C1[next · render · verify-done] --> C2[plan validator]
-    C1 --> C3[dispatch / collect / reconcile]
+    C1 --> C3[dispatch / collect / observe]
   end
   subgraph State["State plane"]
     S1[(ledger.jsonl append-only, hash chain)] --> S2[projection: status.json]
@@ -93,7 +93,7 @@ graph TB
 
 계층 간 계약:
 - Host → Control: `af` 명령만. host는 ledger 파일을 직접 읽지 않는다(projection `status.json`만).
-- Control → Worker: spawn argv + attempt token + render 결과. worker → Control: `af record`(hook 경유) 또는 종료 코드.
+- Control → Worker: spawn argv + attempt token + render 결과. worker → Control: worktree spool(hook 경유, untrusted) 또는 종료 코드.
 - Control → Workspace: 생성·adopt·merge·remove. worker는 workspace를 만들거나 지우지 못한다.
 - Ext → Control: composition과 manifest는 run 시작 시 digest로 pin. 실행 중 교체 불가.
 
@@ -159,7 +159,7 @@ stateDiagram-v2
 - 이전 attempt의 제출은 token(nonce 포함) 불일치로 거부(fencing). 새 attempt 전 이전 pgid 종료 확인.
 
 ### 4.3 불변식 (테스트로 고정)
-- INV-1 `next()`는 ledger 바이트와 policy만 입력. 시계·env·git 상태를 직접 읽지 않는다. (git 상태는 `af reconcile`이 fact로 기록한 뒤 next가 읽는다.)
+- INV-1 `next()`는 ledger 바이트와 policy만 입력. 시계·env·git 상태를 직접 읽지 않는다. (git 상태는 `af continue`의 관측 단계가 fact로 기록한 뒤 next가 읽는다.)
 - INV-2 같은 `(ledger, policy)` → 같은 Decision. property test로 100회 재생.
 - INV-3 leader working tree와 refs는 run 수명 동안 바이트 동일(DONE의 단일 ff 제외). 기존 tripwire가 guard.
 - INV-4 한 task의 running attempt는 ≤1. 새 attempt 시작 전 이전 token 폐기 + 프로세스 종료 확인.
@@ -371,9 +371,9 @@ policy:
 |---|---|---|
 | 제어기 프로세스 사망(ledger append 전) | 마지막 레코드 hash 일치 | 다음 `af next`가 같은 Decision 재계산(INV-2) |
 | 제어기 사망(append 후, 외부 효과 전) | 레코드 있음, 효과 없음 | 효과는 멱등(`ws.allocated` 뒤 worktree 부재 → 재생성; `worker.started` 뒤 pid 부재 → attempt+1) |
-| worker 사망 | `(pid,start_time)` 불일치 | `task.unknown` → reconcile → HEAD/diff 대조 |
+| worker 사망 | `(pid,start_time)` 불일치 | `task.unknown` → `continue` 관측 → HEAD/diff 대조 |
 | worker 생존 + timeout | pgid 살아 있음 | SIGTERM→SIGKILL, token 폐기, attempt+1. 이전 token의 record 거부 |
-| 호스트 재부팅 | 모든 pid 부재 | `af reconcile`이 전부 unknown 처리 후 재배정 |
+| 호스트 재부팅 | 모든 pid 부재 | `af continue`의 관측이 전부 unknown 처리 후 재배정 |
 | 디스크 가득 | append 실패 | fail-closed: `blocked(io)`. 복구 명령 통과 |
 | git lock 경합 | `index.lock` | 관측은 `GIT_OPTIONAL_LOCKS=0`; 뮤테이션은 bounded retry(#112 규칙: lock 경합만) |
 | ledger 손상 | hash chain 불일치 | `blocked(ledger_corrupt)`, 복구 명령 통과, `af fsck`가 마지막 유효 지점 보고. 자동 truncate 없음 |
@@ -428,13 +428,17 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 
 ## 18. 회귀 원장 대조 (R10)
 
-`maintainer/regression-ledger/ledger.md` worktree-leader-isolation(32)·hooks-host(15)·approval-spec(8) 항목 중 이 설계가 건드리는 것과 처리:
+회귀 원장(`references/v1@b421c977/regression-ledger/ledger.md`) 고유 항목 **275건 전부**의 대응표는 [`docs/regression-ledger/v2-mapping.md`](../regression-ledger/v2-mapping.md)(기계 판독본 `v2-mapping.jsonl`)다. 처분 집계: 유지 237 · 변경 5 · v1잔류 19 · 비해당 12 · superseded 2. 유지·변경의 첫 단계: 1단계 181 · 3단계 17 · 5단계 40 · 6단계 4. 각 단계 PR은 그 단계 행의 black-box guard를 먼저 RED로 추가한다(§23 정정: v1 guard는 white-box라 같은 의미의 행동 테스트로 다시 쓴다).
+
+### 18.1 핵심 계약 요약
+
+대응표 중 설계 구조를 정하는 항목:
 
 | 원장 | 계약 | 설계에서 |
 |---|---|---|
 | #86, #65 | 경계 기준은 cwd가 아니라 binding; sibling/leader write 차단 | 유지. 새 명령은 bound 세션 자기 run만 |
-| #87, #89 | 복구 명령 항상 통과; 셸 파싱 write 사전 판정 부활 금지 | `reconcile`/`abort`/`status`는 모든 blocked 상태에서 통과. write target 표 없음 |
-| #111, #121, #126, #129 | git 실패는 fail-closed, 빈 사실 금지 | `af reconcile`의 git fact도 같은 `_git_fact` 사용 |
+| #87, #89 | 복구 명령 항상 통과; 셸 파싱 write 사전 판정 부활 금지 | `status`/`continue`/`abort`(그리고 v1 `worktree list`·`remove`)는 모든 blocked 상태에서 통과. write target 표 없음 |
+| #111, #121, #126, #129 | git 실패는 fail-closed, 빈 사실 금지 | `continue` 관측 단계의 git fact도 같은 fail-closed 규칙(빈 사실 금지) |
 | #112 | lock 경합만 bounded retry | 뮤테이션 retry 규칙 동일 |
 | #122, #123 | C locale, `GIT_OPTIONAL_LOCKS=0` 관측 전용 | 유지 + fsmonitor/hooksPath 무력화 추가 |
 | #124, #140 | lock은 common dir 단일 파일, inode 결속, PID 회수 금지, 생성이 정리를 막지 않음 | 기존 lock 구조 그대로. 새 lock은 run ledger 하나(inode 결속). team.py의 PID 회수 삭제 |
@@ -447,11 +451,34 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 | #165 | leader HEAD 완화 3조건, lifecycle 면제 확장 금지, 사전 차단 2규칙 | 유지. `policy.leader_ff: never`가 기본 |
 | #167, #180 | tripwire 캐시 탐지력, ambient GIT_DIR 무시, 손상 로그는 차단 | ledger 손상 = blocked, 자동 truncate 없음 |
 | #100 (hooks-host) | hook integrity가 snapshot보다 먼저, install이 hash 세탁 금지 | 새 hook도 MANAGED 목록 경유 |
-| #195 | command tool 이름 alternation 유지 | `af record` matcher 동일 규칙 |
+| #195 | command tool 이름 alternation 유지 | spool PostToolUse hook matcher 동일 규칙(Python/JS parity) |
 | #118, #291 | SPEC verifier 종류별 증거, approval token은 `approval_command`에만 | `approval.*` 레코드 + `status_json` 키 호환 |
 | #371, #372 | own-abort 특권, launcher = bare | `af abort` 동일 판정 함수 |
 
-추가 guard(신규): INV-1~6 property test, `test_new_commands_are_not_lifecycle_exempt`, `test_leader_is_byte_identical_across_parallel_run`(N=16), `test_stale_attempt_token_is_rejected`, `test_reconcile_never_guesses_exit_code`, `test_manual_remove_uses_cleanup_clean_check`, `test_observation_git_disables_fsmonitor_and_hooks`, `test_owner_liveness_detects_pid_reuse_on_darwin`, `test_ledger_corruption_never_reads_as_empty`, `test_no_unpinned_executable_in_gate_path`, `test_memory_like_state_dirs_have_single_writer`(tripwire 제외 디렉터리에 worker 쓰기 경로 없음), `test_verify_zero_tests_is_failure`, `test_stop_gate_cap_records_blocked_without_eval_status`.
+추가 guard(신규): INV-1~6 property test, `test_new_commands_are_not_lifecycle_exempt`, `test_leader_is_byte_identical_across_parallel_run`(N=16), `test_stale_attempt_token_is_rejected`, `test_continue_never_guesses_exit_code`, `test_manual_remove_uses_cleanup_clean_check`, `test_observation_git_disables_fsmonitor_and_hooks`, `test_owner_liveness_detects_pid_reuse_on_darwin`, `test_ledger_corruption_never_reads_as_empty`, `test_no_unpinned_executable_in_gate_path`, `test_memory_like_state_dirs_have_single_writer`(tripwire 제외 디렉터리에 worker 쓰기 경로 없음), `test_verify_zero_tests_is_failure`, `test_stop_gate_cap_records_blocked_without_eval_status`.
+
+
+### 18.2 대응표가 찾은 설계 공백·충돌 (대응표 `⚠` 24건)
+
+해당 단계 구현 PR 전에 이 절을 고쳐 닫는다. "1단계 차단"은 agentFlow#2·#3·#4 착수 전에 결정이 필요한 것.
+
+| # | 공백·충돌 | 원장 | 처분 방향(제안, 미확정) | 차단 |
+|---|---|---|---|---|
+| G1 | §4.3·§14.1·§18이 v2.1에서 삭제된 `reconcile`·`record` 동사를 참조 | #87·#88·#195·#222 | **이번 개정에서 정정**(`continue` 관측·spool hook). AGENTS.md 면제 목록의 `reconcile`도 같은 정정 대상 | 해결 |
+| G2 | INV-3 "leader 바이트 동일"이 사용자 leader pull(같은 브랜치 전진)·편집 허용, status 축 재기준선, profile `tracked-only` 좁힘과 충돌 | #89·#165·#169·#170 | INV-3를 "v2 프로세스는 leader에 쓰지 않는다 + leader 변화는 #165 귀속 판정(같은 브랜치·조상·reflog)으로 분류"로 재정의. HEAD 축 승인 금지 유지 | 1단계 |
+| G3 | hook spool이 gate가 아니므로(§9) RED/test-first·implement-fix의 "관측된 실패 실행" 증거 원천이 없음; CI 전용 gate(`execution`·`ci_check`) 처리 없음 | #102·#255·#326·#378 | RED도 제어기 재실행으로: 커밋 sha(테스트만 추가된 커밋)에서 verify를 돌려 실패 관측 → `evidence.verify(result=red)`. CI 전용 gate는 profile에 `ci_only`로 선언하고 v2 done에서 제외·표시 | 1단계 |
+| G4 | gate 경로 미pin 실행 금지(§13)가 프로젝트 테스트 도구 선택(`uv.lock`→`.venv`→PATH)과 충돌 | #286·#377 | 금지 대상은 **kit가 가져오는 실행 파일**(hook·판정기·vendored)로 한정. 프로젝트 테스트 도구는 profile 선언 + run 시작 시 resolved 경로·digest를 `policy.pinned`에 기록하고 run 중 변경은 drift | 1단계 |
+| G5 | 실행 불가 필수 gate의 `unavailable` 사유가 없어 attempt·fix round를 소비 | #378·#382 | `blocked(gate_unavailable)` 추가, attempt 비소비 | 1단계 |
+| G6 | done이 독립 reviewer 2+ approve를 요구(§4.1)하는데 1단계 산출물에 reviewer launcher·`evidence.review`가 없음 | #30 | 1단계 범위에 `multi_review` launcher 계약 이관 추가, 또는 1단계 done을 `verifying`에서 멈추는 것으로 명시 | 1단계 |
+| G7 | blocked 안내 `next_command`가 쓰기 동사 `continue`인지 읽기 전용 `status`인지 미기술 | #80 | drift·blocked 안내는 `status`(읽기 전용), 전진은 사용자가 `continue` | 1단계 |
+| G8 | profile 선택 규칙(env 우선·auto·unknown fallback·malformed 진단)이 `start` 시점에 미기술 | #236 | v1 선택 규칙을 `start`에서 1회 적용 후 `bundle.pinned`; 이후 env 재해석 없음(INV-1) | 1단계 |
+| G9 | `af` alias 설치 방식과 launcher digest·MANAGED 목록 포함 미기술 | #368 | `af`를 launcher 예약어·MANAGED 목록·digest에 같이 넣고 parity 테스트 | 1단계 |
+| G10 | 런타임 Python 하한(`>=3.11`)·3.11 CI job 미기술 | #329 | §16.1에 런타임 하한 3.11, 개발 3.12 병기 | 1단계 |
+| G11 | 리뷰 diff 기준이 §9에 없음(v1은 후보 merge-base) | #208 | `base_oid..HEAD`(task)·`integration_base_oid..int HEAD`(run) | 1단계 |
+| G12 | task worker가 unbound라 N=1·sandbox 없음에서 경계가 host cwd 기준 | #86 | N=1 무강제도 `require_write_enforcement`의 명시 opt-out 없이는 거부, 또는 tripwire 범위 명시 | 3단계 |
+| G13 | 수동 `worktree remove --allow-unmerged` 존폐 | #362 | 유지(사용자 명시 force, archive 먼저) — §7.5에 명시 | 3단계 |
+| G14 | `leader_ff: on_done`이 PR CI·피드백·관측 중 HEAD 불변 증명 없이 leader 갱신 | #225 | `on_done`은 #225 pre-merge 증명 통과 후에만, 기본 `never` 유지 | 3단계 |
+| G15 | composition·skill manifest YAML의 중복 키·비문자열 키·merge 키 거부 미기술 | #300 | §10 validator에 추가(파일·줄·키 오류) | 5단계 |
 
 ---
 
@@ -579,6 +606,6 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 - `evidence.command`를 gate에 — 위조 가능.
 
 ### 남은 것(2라운드 또는 구현에서 확정)
-- §18 커버리지: 원장 고유 항목 275 중 인용 ~40. installer(35)·gates(26)·skills-prompt(19)·review-independence(10)·workflow-pin(3)·evidence-recording(4)·hooks-host 미인용 13건·cleanup-archive(#110·#211)·#39·#228·#293·#314·#315를 1단계 구현 전에 항목별 대응표로 확장(agentFlow#2 선행 조건).
+- ~~§18 커버리지~~ → 전수 대응표 `docs/regression-ledger/v2-mapping.md`로 완료(§18). 남은 설계 공백은 §18.2. 원문: 원장 고유 항목 275 중 인용 ~40. installer(35)·gates(26)·skills-prompt(19)·review-independence(10)·workflow-pin(3)·evidence-recording(4)·hooks-host 미인용 13건·cleanup-archive(#110·#211)·#39·#228·#293·#314·#315를 1단계 구현 전에 항목별 대응표로 확장(agentFlow#2 선행 조건).
 - guard가 white-box(`W._cleanup_lease`, `_LIFECYCLE_COMMANDS` 직접 참조)라 v1 모듈 구조 없이는 통과 불가 → v2 guard는 행동(black-box)으로 다시 쓴다. "계약 테스트를 먼저 옮긴다"는 "같은 의미의 black-box 테스트를 먼저 쓴다"로 정정.
 - 미검증: Claude `-p` Stop/SessionStart hook 동작, Bash timeout, Codex headless hook, Landlock 실측, reflog 없이 ref 갱신 가능 여부, seatbelt `.lock` rename, shallow checkout에서 `--is-ancestor`.
