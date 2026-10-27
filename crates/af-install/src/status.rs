@@ -52,7 +52,8 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
     let leader = target::leader_of(&common)
         .ok_or_else(|| format!("{}: unsupported repository layout", common.display()))?;
     let layout = Layout::new(&leader, &common);
-    let (install, invocation) = match kitjson::read(&layout) {
+    let recovering = std::fs::symlink_metadata(leader.join(crate::install::RECOVER)).is_ok();
+    let (mut install, invocation) = match kitjson::read(&layout) {
         Installed::Missing => (
             json!({"state": "missing", "hook_integrity": null}),
             "origin",
@@ -107,6 +108,10 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
             (body, invocation)
         }
     };
+    if recovering {
+        install["state"] = json!("recovery_pending");
+        install["recover"] = json!(true);
+    }
     let state = match state_root::state_root(env) {
         Ok(path) => json!({"path": path.to_string_lossy()}),
         Err(error) => json!({"error": error}),

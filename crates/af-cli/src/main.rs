@@ -511,16 +511,50 @@ fn aborted_record(run: &str) -> Map<String, Value> {
     }
 }
 
+/// Whether `records` allocate the checkout `top` to their run as a live
+/// workspace (`ws.allocated{path}` without a later `ws.released`) — the
+/// checkout ↔ run projection of the ledger (design §5, INV-7·8).
+fn run_owns_checkout(records: &[af_core::ledger::Record], top: &Path) -> bool {
+    use af_core::record::Payload;
+    let mut live: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for record in records {
+        match &record.payload {
+            Payload::WsAllocated(ws) => {
+                let path =
+                    std::fs::canonicalize(&ws.path).unwrap_or_else(|_| ws.path.clone().into());
+                live.push((ws.ws.clone(), path));
+            }
+            Payload::WsReleased(ws) => live.retain(|(id, _)| *id != ws.ws),
+            _ => {}
+        }
+    }
+    live.iter().any(|(_, path)| path == top)
+}
+
+/// Release the claim; one that is already gone is released (concurrent
+/// aborts, #371 — multi r1: idempotent).
+fn release_claim(claim: &Path) -> Result<bool, (String, u8)> {
+    match std::fs::remove_file(claim) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err((format!("cannot release the claim: {e}"), 1)),
+    }
+}
+
 /// `abort --run <id>` (design §6·§14.1; the origin path of §20.2 PR 4).
 ///
-/// A readable ledger whose run has not ended gets `run.aborted` (CAS
-/// append). A damaged ledger is never modified (INV-6): its bytes are kept
-/// as `ledger.corrupt.jsonl` and the sidecar terminal marker
-/// `aborted.json{last_valid_hash}` is written under the run lock. The claim
-/// `.agent-flow/runs/<id>/active` is released in every case.
+/// From the leader any run of the repository may be aborted; from a linked
+/// checkout only the run the ledger allocates that checkout to (#371·#372,
+/// INV-8) — anything else is refused before any write. A readable ledger
+/// whose run has not ended gets `run.aborted`; a damaged ledger is never
+/// modified (INV-6): its bytes are kept as `ledger.corrupt.jsonl` and the
+/// sidecar terminal marker `aborted.json{last_valid_hash}` is written. All of
+/// it, including releasing the claim `.agent-flow/runs/<id>/active`, happens
+/// under the run lock, so concurrent aborts record once and both succeed.
 fn abort(run: &str) -> Outcome {
     let cwd = cwd()?;
-    let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
+    let location = af_git::locate(&cwd).map_err(|e| (format!("{e}"), 2))?;
+    let common = location.common.clone();
     let leader = af_install::target::leader_of(&common).ok_or_else(|| {
         (
             format!("{}: unsupported repository layout", common.display()),
@@ -532,80 +566,94 @@ fn abort(run: &str) -> Outcome {
         .join("runs")
         .join(run)
         .join("active");
-    let has_claim = std::fs::symlink_metadata(&claim).is_ok();
-    let mut appended = Vec::new();
-    let action = match RunDir::open(&common, run) {
+    let foreign = || {
+        Err((
+            format!(
+                "run {run} is not the run of this checkout ({}); abort it from the leader \
+                 checkout {} — nothing was written",
+                location.top.display(),
+                leader.display()
+            ),
+            2,
+        ))
+    };
+    let dir = match RunDir::open(&common, run) {
+        Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if !has_claim {
+            if location.linked {
+                return foreign();
+            }
+            if std::fs::symlink_metadata(&claim).is_err() {
                 return Err((format!("no such run: {run}"), 2));
             }
-            "claim_released"
+            let released = release_claim(&claim)?;
+            return Ok((
+                line(
+                    &json!({"run": run, "action": "claim_released", "appended": [], "claim_released": released}),
+                ),
+                0,
+            ));
         }
         Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
-        Ok(dir) => {
-            let mut action = "";
-            for _ in 0..64 {
-                let bytes = dir
-                    .read_ledger()
-                    .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
-                let read = af_core::read(&bytes, run);
-                if read.error.is_some() {
-                    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
-                    if dir.has("aborted.json") {
-                        action = "already_aborted";
-                        break;
-                    }
-                    let bytes = dir
-                        .read_ledger()
-                        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
-                    let read = af_core::read(&bytes, run);
-                    if !dir.has("ledger.corrupt.jsonl") {
-                        dir.write_sidecar(&lock, "ledger.corrupt.jsonl", &bytes)
-                            .map_err(|e| (format!("cannot archive the ledger: {e}"), 1))?;
-                    }
-                    let marker = json!({
-                        "run": run,
-                        "last_valid_hash": read.ledger.tail_hash(),
-                        "valid_records": read.ledger.records.len(),
-                        "corrupt": true,
-                        "archive": "ledger.corrupt.jsonl",
-                        "ts": now_rfc3339(),
-                    });
-                    dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
-                        .map_err(|e| (format!("cannot write aborted.json: {e}"), 1))?;
-                    action = "marker_written";
-                    break;
-                }
-                let ended = read
-                    .ledger
-                    .records
-                    .last()
-                    .is_some_and(|r| r.kind == "run.done" || r.kind == "run.aborted");
-                if ended {
-                    action = "already_ended";
-                    break;
-                }
-                match dir.append(aborted_record(run), read.ledger.tail_hash()) {
-                    Ok(seq) => {
-                        appended.push(seq);
-                        action = "recorded";
-                        break;
-                    }
-                    Err(AppendError::Conflict) => continue,
-                    Err(AppendError::Io(e)) => return Err((format!("cannot append: {e}"), 1)),
-                }
+    };
+    if location.linked {
+        let bytes = dir
+            .read_ledger()
+            .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+        if !run_owns_checkout(&af_core::read(&bytes, run).ledger.records, &location.top) {
+            return foreign();
+        }
+    }
+    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let bytes = dir
+        .read_ledger()
+        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+    let read = af_core::read(&bytes, run);
+    let mut appended = Vec::new();
+    let action = if read.error.is_some() {
+        if dir.has("aborted.json") {
+            "already_aborted"
+        } else {
+            if !dir.has("ledger.corrupt.jsonl") {
+                dir.write_sidecar(&lock, "ledger.corrupt.jsonl", &bytes)
+                    .map_err(|e| (format!("cannot archive the ledger: {e}"), 1))?;
             }
-            if action.is_empty() {
-                return Err(("ledger tail kept moving; nothing appended".to_owned(), 1));
+            let marker = json!({
+                "run": run,
+                "last_valid_hash": read.ledger.tail_hash(),
+                "valid_records": read.ledger.records.len(),
+                "corrupt": true,
+                "archive": "ledger.corrupt.jsonl",
+                "ts": now_rfc3339(),
+            });
+            dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
+                .map_err(|e| (format!("cannot write aborted.json: {e}"), 1))?;
+            "marker_written"
+        }
+    } else if read
+        .ledger
+        .records
+        .last()
+        .is_some_and(|r| r.kind == "run.done" || r.kind == "run.aborted")
+    {
+        "already_ended"
+    } else {
+        match dir.append_locked(&lock, aborted_record(run), read.ledger.tail_hash()) {
+            Ok(seq) => {
+                appended.push(seq);
+                "recorded"
             }
-            action
+            Err(AppendError::Conflict) => {
+                return Err((
+                    "the ledger changed under the run lock; nothing appended".to_owned(),
+                    1,
+                ));
+            }
+            Err(AppendError::Io(e)) => return Err((format!("cannot append: {e}"), 1)),
         }
     };
-    let mut released = false;
-    if has_claim {
-        std::fs::remove_file(&claim).map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
-        released = true;
-    }
+    let released = release_claim(&claim)?;
+    drop(lock);
     Ok((
         line(
             &json!({"run": run, "action": action, "appended": appended, "claim_released": released}),

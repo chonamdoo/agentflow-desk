@@ -28,6 +28,15 @@ pub fn running_installed(record: &KitRecord) -> bool {
         .is_ok_and(|m| m.dev() == exe.dev() && m.ino() == exe.ino())
 }
 
+/// Whether `file` (an fd that was verified) is the inode `/proc/self/exe` runs.
+pub fn is_running(file: &File) -> bool {
+    let Ok(exe) = fs::metadata("/proc/self/exe") else {
+        return false;
+    };
+    file.metadata()
+        .is_ok_and(|m| m.dev() == exe.dev() && m.ino() == exe.ino())
+}
+
 /// Open the recorded binary and check it is ours to execute: a regular
 /// file owned by this user, no group/other write bit, bytes matching
 /// `binary.sha256`. The returned fd is the verified inode.

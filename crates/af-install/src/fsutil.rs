@@ -71,6 +71,21 @@ pub fn unsafe_component(base: &Path, rel: &Path) -> Option<PathBuf> {
     None
 }
 
+/// `.<name>.af-staging.<pid>.<n>` — the only names [`Root`] stages under.
+pub fn is_staging_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some((stem, tail)) = rest.rsplit_once(".af-staging.") else {
+        return false;
+    };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    !stem.is_empty()
+        && tail
+            .split_once('.')
+            .is_some_and(|(pid, n)| digits(pid) && digits(n))
+}
+
 /// A write refused because the target is not what the plan read.
 pub const CHANGED: &str = "changed since the plan";
 
@@ -89,6 +104,20 @@ pub mod faults {
     }
     pub fn count() -> usize {
         COUNT.with(Cell::get)
+    }
+
+    thread_local! {
+        /// Runs after the staging file is written and fsynced, before the
+        /// final re-check and rename (the window a concurrent edit can hit).
+        pub static BEFORE_RENAME: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    pub fn before_rename() {
+        BEFORE_RENAME.with(|h| {
+            if let Some(hook) = h.borrow().as_ref() {
+                hook();
+            }
+        });
     }
 }
 
@@ -249,13 +278,17 @@ impl Root {
     ) -> io::Result<()> {
         let (parent, name) = name_of(rel)?;
         let dir = self.dir(&parent, Some(0o755))?;
-        if let Some(expected) = expect {
-            let current = Self::read_in(&dir, &name)?;
-            let digest = current.as_deref().map(sha256_hex);
-            if digest.as_deref() != expected {
-                return Err(io::Error::other(format!("{}: {CHANGED}", rel.display())));
+        let unchanged = || -> io::Result<()> {
+            if let Some(expected) = expect {
+                let current = Self::read_in(&dir, &name)?;
+                let digest = current.as_deref().map(sha256_hex);
+                if digest.as_deref() != expected {
+                    return Err(io::Error::other(format!("{}: {CHANGED}", rel.display())));
+                }
             }
-        }
+            Ok(())
+        };
+        unchanged()?;
         mutation()?;
         let (staging, fd) = Self::staging(&dir, &name, mode)?;
         let result = (|| -> io::Result<()> {
@@ -263,6 +296,11 @@ impl Root {
             file.write_all(bytes)?;
             fchmod(&file, Mode::from_raw_mode(mode))?;
             file.sync_all()?;
+            #[cfg(test)]
+            faults::before_rename();
+            // Again right before the rename, through the same dir fd: an
+            // edit made while the staging file was written is never replaced.
+            unchanged()?;
             renameat(&dir, staging.as_str(), &dir, name.as_str())?;
             fsync(&dir)?;
             Ok(())
@@ -294,6 +332,51 @@ impl Root {
         }
         fsync(&dir)?;
         Ok(())
+    }
+
+    /// Remove the file `rel` (absent = done).
+    pub fn remove(&self, rel: &Path) -> io::Result<()> {
+        let (parent, name) = name_of(rel)?;
+        let dir = match self.dir(&parent, None) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        mutation()?;
+        match unlinkat(&dir, name.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        fsync(&dir)?;
+        Ok(())
+    }
+
+    /// Remove the staging files a killed install left below `rel`
+    /// (`.<name>.af-staging.<pid>.<n>`, files and symlinks only; directories
+    /// are walked without following symlinks). Returns what was removed.
+    pub fn sweep_staging(&self, rel: &Path) -> io::Result<Vec<String>> {
+        let mut removed = Vec::new();
+        let entries = match fs::read_dir(self.path.join(rel)) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(removed),
+            Err(e) => return Err(e),
+        };
+        if unsafe_component(&self.path, rel).is_some() {
+            return Ok(removed);
+        }
+        for entry in entries {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let kind = entry.file_type()?;
+            let child = rel.join(&name);
+            if kind.is_dir() {
+                removed.extend(self.sweep_staging(&child)?);
+            } else if is_staging_name(&name) {
+                self.remove(&child)?;
+                removed.push(child.to_string_lossy().into_owned());
+            }
+        }
+        Ok(removed)
     }
 
     /// Move `from` to `to` (both below this root; `to`'s parent is created).
@@ -389,6 +472,32 @@ mod tests {
         assert!(error.to_string().contains(CHANGED));
         root.write_checked(Path::new("d/g"), b"two", 0o644, Some(None))
             .unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn an_edit_made_while_the_staging_file_is_written_is_never_replaced() {
+        let base = scratch("staging-window");
+        let root = Root::open(&base).unwrap();
+        root.write(Path::new("d/f"), b"one", 0o644).unwrap();
+        let planned = sha256_hex(b"one");
+        let target = base.join("d/f");
+        faults::BEFORE_RENAME.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                fs::write(&target, b"saved meanwhile").unwrap()
+            }));
+        });
+        let error = root
+            .write_checked(Path::new("d/f"), b"two", 0o644, Some(Some(&planned)))
+            .unwrap_err();
+        faults::BEFORE_RENAME.with(|h| *h.borrow_mut() = None);
+        assert!(error.to_string().contains(CHANGED), "{error}");
+        assert_eq!(fs::read(base.join("d/f")).unwrap(), b"saved meanwhile");
+        let names: Vec<String> = fs::read_dir(base.join("d"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["f".to_owned()]);
         fs::remove_dir_all(base).unwrap();
     }
 }

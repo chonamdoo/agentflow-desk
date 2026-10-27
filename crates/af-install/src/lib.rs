@@ -70,16 +70,15 @@ pub enum Relay {
 pub fn relay(cwd: &Path) -> Relay {
     if let Some(own) = self_installation() {
         return match own {
-            Installed::Present(record) => {
-                if !launcher::running_installed(&record) {
+            // One fd: the file verify_binary() opened and checked must be the
+            // inode this process executes (no second open in between).
+            Installed::Present(record) => match launcher::verify_binary(&record) {
+                Ok(file) if launcher::is_running(&file) => Relay::Here,
+                Ok(_) => {
                     Relay::Unverified("this binary is not the recorded installed binary".into())
-                } else {
-                    match launcher::verify_binary(&record) {
-                        Ok(_) => Relay::Here,
-                        Err(why) => Relay::Unverified(why),
-                    }
                 }
-            }
+                Err(why) => Relay::Unverified(why),
+            },
             Installed::Damaged(why) => Relay::Unverified(why),
             Installed::Missing => Relay::Unverified("kit.json is missing".into()),
         };

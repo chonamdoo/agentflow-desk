@@ -29,7 +29,9 @@ use serde_json::{Map, Value, json};
 use crate::fsutil::{CHANGED, Root};
 use crate::kitjson::{Installed, KitRecord, Layout};
 use crate::records::{Journal, Receipt, Step};
-use crate::{active, claude, exclude, fsutil, kitjson, skills, state_root, target, toolchain};
+use crate::{
+    active, claude, exclude, fsutil, kitjson, launcher, skills, state_root, target, toolchain,
+};
 
 pub const USAGE: &str = "\
 usage: af install [--root <dir>] [--profile <id>]... [--hosts claude|none|auto] [--no-hooks] [--ci]
@@ -71,6 +73,58 @@ pub const JOURNAL: &str = ".git/agent-flow/kit/install.journal.json";
 const GITCONFIG_PATH: &str = ".git/agent-flow/gitconfig";
 const EXCLUDE: &str = ".git/info/exclude";
 const ENTRY_TARGET: &str = "../../.agent-flow/skills/agent-flow";
+/// The write-ahead marker of an `install --recover` in progress.
+pub const RECOVER: &str = ".git/agent-flow/kit/recover.json";
+
+/// `recover.json`: the recovery generation and its archive, durable before
+/// the first record moves (§32.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub generation: u64,
+    pub archive: String,
+    pub started: String,
+}
+
+impl Recovery {
+    pub fn parse(bytes: &[u8]) -> Result<Recovery, String> {
+        let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
+        let map = value.as_object().ok_or("not a JSON object")?;
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        if keys != ["archive", "generation", "started", "unknown_origin"] {
+            return Err("unexpected keys".to_owned());
+        }
+        let generation = map["generation"]
+            .as_u64()
+            .filter(|g| *g >= 1)
+            .ok_or("`generation` is not a positive integer")?;
+        let archive = map["archive"]
+            .as_str()
+            .filter(|a| {
+                a.strip_prefix("corrupt-")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .ok_or("`archive` is not corrupt-<n>")?
+            .to_owned();
+        if map["unknown_origin"] != Value::Bool(true) {
+            return Err("`unknown_origin` must be true".to_owned());
+        }
+        let started = map["started"]
+            .as_str()
+            .ok_or("`started` is not a string")?
+            .to_owned();
+        Ok(Recovery {
+            generation,
+            archive,
+            started,
+        })
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({"generation": self.generation, "archive": self.archive,
+               "started": self.started, "unknown_origin": true})
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Options {
@@ -443,6 +497,26 @@ impl Writer<'_> {
         self.root.write_checked(Path::new(rel), bytes, mode, expect)
     }
 
+    /// Keep `bytes` under `rel` without overwriting an earlier backup: the
+    /// same bytes already there are reused, different bytes get `.<k>`.
+    fn backup(&mut self, rel: &str, bytes: &[u8], mode: u32) -> io::Result<String> {
+        let mut candidate = rel.to_owned();
+        let mut k = 1;
+        loop {
+            match self.root.read(Path::new(&candidate))? {
+                None => {
+                    self.write(&candidate, bytes, mode, Some(None))?;
+                    return Ok(candidate);
+                }
+                Some(existing) if existing == bytes => return Ok(candidate),
+                Some(_) => {
+                    candidate = format!("{rel}.{k}");
+                    k += 1;
+                }
+            }
+        }
+    }
+
     fn symlink(&mut self, target: &Path, rel: &str) -> io::Result<()> {
         self.journal.steps.push(Step {
             path: rel.to_owned(),
@@ -531,6 +605,28 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         return out.refuse("nothing was written");
     }
 
+    // Staging files of a killed install, under the lease (§32.6 v2.10.4):
+    // only `.<name>.af-staging.<pid>.<n>` below the directories install writes.
+    let mut swept = Vec::new();
+    for rel in [".agent-flow", ".claude", ".git/agent-flow/kit", ".git/info"] {
+        match root.sweep_staging(Path::new(rel)) {
+            Ok(names) => swept.extend(names),
+            Err(e) => return out.fail(format!("cannot clean staging leftovers under {rel}: {e}")),
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(layout.runtime()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if fsutil::is_staging_name(&name) && entry.file_type().is_ok_and(|t| !t.is_dir()) {
+                let rel = Path::new(".git/agent-flow").join(&name);
+                if let Err(e) = root.remove(&rel) {
+                    return out.fail(format!("cannot clean {}: {e}", rel.display()));
+                }
+                swept.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+
     // The existing installation records (strict; damage is never empty).
     let mut damaged: Vec<String> = Vec::new();
     let mut previous = match kitjson::read(&layout) {
@@ -549,52 +645,160 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         damaged.push(e);
         None
     });
-    let mut recovered_generation = None;
-    if !damaged.is_empty() {
-        if !opts.recover {
-            return out.refuse(format!(
-                "the installation records are damaged ({}) — nothing was written; run \
-                 `af install --recover` to keep them under kit/corrupt-<n>/ and reinstall \
-                 (abort active runs first)",
-                damaged.join("; ")
-            ));
-        }
-        let mut n = 1;
-        while std::fs::symlink_metadata(leader.join(format!("{KIT}/corrupt-{n}"))).is_ok() {
-            n += 1;
-        }
-        let known = [
-            previous.as_ref().map(KitRecord::generation),
-            journal.as_ref().map(|j| j.generation),
-            receipt.as_ref().map(|r| r.generation),
-        ];
-        recovered_generation = Some(known.iter().flatten().max().copied().unwrap_or(0) + 1);
-        for rel in [KIT_JSON, JOURNAL, RECEIPT] {
-            if std::fs::symlink_metadata(leader.join(rel)).is_ok() {
-                let name = Path::new(rel).file_name().expect("record names");
-                let to = Path::new(KIT).join(format!("corrupt-{n}")).join(name);
-                if let Err(e) = root.rename(Path::new(rel), &to) {
-                    return out.fail(format!("cannot move {rel} aside: {e}"));
-                }
-                out.say(format!("recovered: {rel} -> {}", to.display()));
+    // A recovery in progress (write-ahead marker, §32.6 v2.10.4).
+    let recovery = match root.read(Path::new(RECOVER)) {
+        Ok(None) => None,
+        Ok(Some(bytes)) => match Recovery::parse(&bytes) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                damaged.push(format!("recover.json: {e}"));
+                None
             }
+        },
+        Err(e) => {
+            damaged.push(format!("recover.json: {e}"));
+            None
+        }
+    };
+    // A recovery whose generation already committed only lacks its cleanup.
+    let recovery = recovery.filter(|r| {
+        let committed = previous
+            .as_ref()
+            .is_some_and(|p| p.generation() == r.generation)
+            && journal
+                .as_ref()
+                .is_some_and(|j| j.committed && j.generation == r.generation);
+        if committed {
+            let _ = root.remove(Path::new(RECOVER));
+        }
+        !committed
+    });
+    if !opts.recover && (recovery.is_some() || !damaged.is_empty()) {
+        let why = match &recovery {
+            Some(r) => format!("a recovery (generation {}) did not finish", r.generation),
+            None => format!(
+                "the installation records are damaged ({})",
+                damaged.join("; ")
+            ),
+        };
+        return out.refuse(format!(
+            "{why} — nothing was written; run `af install --recover` to keep damaged records under \
+             kit/corrupt-<n>/ and reinstall (abort active runs first)"
+        ));
+    }
+    let mut recovered_generation = None;
+    if opts.recover && (recovery.is_some() || !damaged.is_empty()) {
+        let recovery = match recovery {
+            Some(r) => r,
+            None => {
+                let mut n = 1;
+                while std::fs::symlink_metadata(leader.join(format!("{KIT}/corrupt-{n}"))).is_ok() {
+                    n += 1;
+                }
+                let known = [
+                    previous.as_ref().map(KitRecord::generation),
+                    journal.as_ref().map(|j| j.generation),
+                    receipt.as_ref().map(|r| r.generation),
+                ];
+                let r = Recovery {
+                    generation: known.iter().flatten().max().copied().unwrap_or(0) + 1,
+                    archive: format!("corrupt-{n}"),
+                    started: fsutil::now_rfc3339(),
+                };
+                // Write-ahead: the recovery context is durable before any move.
+                if let Err(e) = root.ensure_dir(Path::new(KIT), 0o700).and_then(|()| {
+                    root.write(
+                        Path::new(RECOVER),
+                        &fsutil::json_bytes(&r.to_value()),
+                        0o600,
+                    )
+                }) {
+                    return out.fail(format!("cannot record the recovery: {e}"));
+                }
+                r
+            }
+        };
+        // Damaged records still in place join the same archive (resume-safe).
+        let still_damaged = |rel: &str| match rel {
+            KIT_JSON => matches!(kitjson::read(&layout), Installed::Damaged(_)),
+            JOURNAL => read_journal(&layout).is_err(),
+            _ => read_receipt(&layout).is_err(),
+        };
+        let archive = Path::new(KIT).join(&recovery.archive);
+        for rel in [KIT_JSON, JOURNAL, RECEIPT] {
+            if std::fs::symlink_metadata(leader.join(rel)).is_err() {
+                continue;
+            }
+            // A record written by this recovery's own install is kept.
+            let ours = match rel {
+                KIT_JSON => false,
+                JOURNAL => journal
+                    .as_ref()
+                    .is_some_and(|j| !j.committed && j.generation == recovery.generation),
+                _ => receipt
+                    .as_ref()
+                    .is_some_and(|r| r.generation == recovery.generation),
+            };
+            if ours && !still_damaged(rel) {
+                continue;
+            }
+            let name = Path::new(rel)
+                .file_name()
+                .expect("record names")
+                .to_string_lossy();
+            let mut to = archive.join(name.as_ref());
+            let mut k = 1;
+            while std::fs::symlink_metadata(leader.join(&to)).is_ok() {
+                to = archive.join(format!("{name}.{k}"));
+                k += 1;
+            }
+            if let Err(e) = root.rename(Path::new(rel), &to) {
+                return out.fail(format!("cannot move {rel} aside: {e}"));
+            }
+            out.say(format!("recovered: {rel} -> {}", to.display()));
         }
         previous = None;
-        journal = None;
-        receipt = None;
+        if !journal
+            .as_ref()
+            .is_some_and(|j| !j.committed && j.generation == recovery.generation)
+        {
+            journal = None;
+        }
+        if !receipt
+            .as_ref()
+            .is_some_and(|r| r.generation == recovery.generation)
+        {
+            receipt = None;
+        }
+        recovered_generation = Some(recovery.generation);
     }
     let receipt = receipt.unwrap_or_default();
+    // The generation this install must have; an unfinished journal is a
+    // resumable intent only when it is that generation (§32.6: forged or
+    // stale intents never prove ownership).
+    let generation = match (recovered_generation, &previous) {
+        (Some(g), _) => g,
+        (None, Some(p)) => p.generation() + 1,
+        (None, None) => 1,
+    };
     let resumed = journal.filter(|j| !j.committed);
-    let accepted = |rel: &str, digest: Option<&str>| {
+    if let Some(j) = &resumed
+        && j.generation != generation
+    {
+        out.say(format!(
+            "ignoring an unfinished journal of generation {} (this install is generation \
+             {generation}); its intents prove nothing",
+            j.generation
+        ));
+    }
+    let resumed = resumed.filter(|j| j.generation == generation);
+    // Only the kit-owned binary uses intents as ownership proof; editable
+    // assets are judged by the receipt alone (an intent whose new bytes are
+    // this origin's asset is already `Same`).
+    let binary_intent = |digest: Option<&str>| {
         resumed
             .as_ref()
-            .is_some_and(|j| j.accepted(rel).iter().any(|d| d.as_deref() == digest))
-    };
-    let generation = match (&resumed, &previous, recovered_generation) {
-        (Some(j), _, _) => j.generation,
-        (None, _, Some(g)) => g,
-        (None, Some(p), None) => p.generation() + 1,
-        (None, None, None) => 1,
+            .is_some_and(|j| j.accepted(BINARY).iter().any(|d| d.as_deref() == digest))
     };
 
     // Plan: the executable asset first (G10 — stop before any write).
@@ -605,19 +809,25 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         Err(_) => (None, true),
     };
     let binary_planned = binary_current.as_deref().map(fsutil::sha256_hex);
+    // Owner and mode are part of the binary's integrity (verify_binary).
+    let binary_bad_meta = std::fs::symlink_metadata(layout.binary()).is_ok_and(|m| {
+        !m.is_file() || m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o022 != 0
+    });
     let mut binary_backup: Option<Vec<u8>> = None;
     if binary_unreadable || binary_current.is_some() {
         let recorded = previous.as_ref().map(|p| p.binary_sha256().to_owned());
         let digest = binary_planned.as_deref();
         let trusted = !binary_unreadable
+            && !binary_bad_meta
             && (recorded.as_deref() == digest
-                || accepted(BINARY, digest)
+                || binary_intent(digest)
                 || digest == Some(origin_digest.as_str()));
         if !trusted {
-            if !(opts.replace_binary || unknown_origin) {
+            if !(opts.replace_binary || opts.recover) {
                 return out.refuse(format!(
                     "managed binary differs from the record: {} — nothing was written \
-                     (pass --replace-managed-binary to back it up and restore the trusted bytes)",
+                     (pass --recover or --replace-managed-binary to back it up and restore the \
+                     trusted bytes and mode)",
                     layout.binary().display()
                 ));
             }
@@ -627,7 +837,9 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                     layout.binary().display()
                 ));
             }
-            binary_backup = binary_current.clone();
+            if binary_current.as_deref() != Some(origin.bytes) {
+                binary_backup = binary_current.clone();
+            }
         }
     }
 
@@ -695,15 +907,9 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                     let recorded = receipt.files.get(&rel);
                     if current == bytes {
                         Disposition::Same
-                    } else if recorded == Some(&digest) || accepted(&rel, Some(&digest)) {
-                        // Ours: recorded, or a state a resumed intent names.
-                        let backup = recorded.is_none()
-                            && resumed.as_ref().is_some_and(|j| {
-                                j.steps.iter().any(|s| {
-                                    s.path == rel && s.old_digest.as_deref() == Some(&digest)
-                                })
-                            });
-                        Disposition::Upgrade { backup }
+                    } else if recorded == Some(&digest) {
+                        // Ours: the receipt names exactly these bytes.
+                        Disposition::Upgrade { backup: false }
                     } else if recorded.is_some() {
                         Disposition::UserModified {
                             notify: receipt.notified.get(&rel) != Some(&digest),
@@ -842,7 +1048,10 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
     };
 
     // Writes (write-ahead journal; kit.json is the commit point).
-    let mut lines: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = swept
+        .iter()
+        .map(|p| format!("removed staging leftover: {p}"))
+        .collect();
     if resumed.is_some() {
         lines.push(format!("resuming install generation {generation}"));
     }
@@ -869,11 +1078,11 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         writer.save_journal()?;
 
         if let Some(old) = &binary_backup {
-            let rel = backup_path(generation, BINARY);
-            writer.write(&rel, old, 0o644, None)?;
+            let rel = writer.backup(&backup_path(generation, BINARY), old, 0o644)?;
             lines.push(format!("backup: {rel}"));
         }
-        if binary_current.as_deref() != Some(origin.bytes) {
+        // Same bytes but a wrong owner or mode is rewritten too (verify_binary).
+        if binary_current.as_deref() != Some(origin.bytes) || binary_bad_meta {
             writer.write(BINARY, origin.bytes, 0o755, Some(binary_planned.as_deref()))?;
         }
 
@@ -889,8 +1098,7 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 }
                 Ok(m) if m.is_file() => {
                     let old = root.read(Path::new(&rel))?.unwrap_or_default();
-                    let backup = backup_path(generation, &rel);
-                    writer.write(&backup, &old, 0o644, None)?;
+                    let backup = writer.backup(&backup_path(generation, &rel), &old, 0o644)?;
                     lines.push(format!("backup: {backup}"));
                     writer.symlink(&binary_path, &rel)?;
                 }
@@ -911,8 +1119,8 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                         if asset.planned.as_deref() != Some(fsutil::sha256_hex(&old).as_str()) {
                             return Err(io::Error::other(format!("{}: {CHANGED}", asset.rel)));
                         }
-                        let backup = backup_path(generation, &asset.rel);
-                        writer.write(&backup, &old, 0o644, None)?;
+                        let backup =
+                            writer.backup(&backup_path(generation, &asset.rel), &old, 0o644)?;
                         lines.push(format!("backup: {backup}"));
                     }
                     writer.write(
@@ -948,8 +1156,11 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         // Host registration and the entry link.
         if let Some((planned, bytes, backup)) = &settings_plan {
             if let Some(old) = backup {
-                let rel = format!(".agent-flow/backups/{generation}/host/{}", claude::SETTINGS);
-                writer.write(&rel, old, 0o600, None)?;
+                let rel = writer.backup(
+                    &format!(".agent-flow/backups/{generation}/host/{}", claude::SETTINGS),
+                    old,
+                    0o600,
+                )?;
                 lines.push(format!("backup: {rel}"));
             }
             if planned.as_deref() != Some(fsutil::sha256_hex(bytes).as_str()) {
@@ -1068,9 +1279,18 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
             "asset_pins": pins,
             "root_context": "opt-in",
         });
+        // The commit only records a binary that passes the same check every
+        // later relay and hook call makes (owner, mode, digest).
+        let parsed = KitRecord::parse(&fsutil::json_bytes(&record))
+            .map_err(|e| io::Error::other(format!("kit.json: {e}")))?;
+        launcher::verify_binary(&parsed)
+            .map_err(|e| io::Error::other(format!("the installed binary does not verify: {e}")))?;
         writer.write(KIT_JSON, &fsutil::json_bytes(&record), 0o600, None)?;
         writer.journal.committed = true;
         writer.save_journal()?;
+        if recovered_generation.is_some() {
+            root.remove(Path::new(RECOVER))?;
+        }
         Ok(())
     })();
     if let Err(e) = result {
@@ -1239,6 +1459,68 @@ mod tests {
                 fs::remove_dir_all(&leader).unwrap();
             }
             fs::remove_dir_all(&leader).ok();
+        }
+        fs::remove_dir_all(&reference).unwrap();
+    }
+
+    fn recover(leader: &Path, bytes: &[u8]) -> Outcome {
+        let origin = Origin {
+            path: Path::new("/opt/af-origin"),
+            bytes,
+            version: "2.0.0-alpha.0",
+        };
+        let opts = Options {
+            recover: true,
+            ..opts()
+        };
+        install(&opts, leader, &state_root::Env::default(), &origin)
+    }
+
+    /// `install --recover` interrupted before each durable mutation (from
+    /// the write-ahead marker to the commit) resumes the same recovery.
+    #[test]
+    fn every_recover_crash_point_resumes_the_same_recovery() {
+        let reference = repo("rec-reference");
+        faults::arm(None);
+        assert_eq!(run(&reference, b"origin-C").code, 0);
+        let expected = snapshot(&reference);
+        let damaged = b"{damaged".to_vec();
+        let setup = |name: &str| {
+            let leader = repo(name);
+            faults::arm(None);
+            assert_eq!(run(&leader, b"origin-A").code, 0);
+            fs::write(leader.join(KIT_JSON), &damaged).unwrap();
+            leader
+        };
+        let counting = setup("rec-count");
+        faults::arm(None);
+        assert_eq!(recover(&counting, b"origin-B").code, 0, "clean recover");
+        let total = faults::count();
+        fs::remove_dir_all(&counting).unwrap();
+        for n in 1..=total {
+            let leader = setup(&format!("rec-crash-{n}"));
+            faults::arm(Some(n));
+            assert_ne!(recover(&leader, b"origin-B").code, 0, "crash point {n}");
+            faults::arm(None);
+            let plain = run(&leader, b"origin-C");
+            let committed = !leader.join(RECOVER).exists()
+                && Journal::parse(&fs::read(leader.join(JOURNAL)).unwrap_or_default())
+                    .is_ok_and(|j| j.committed);
+            assert!(
+                committed || plain.code == 2,
+                "crash point {n}: plain install must not skip the recovery"
+            );
+            let resumed = recover(&leader, b"origin-C");
+            assert_eq!(resumed.code, 0, "crash point {n}: {}", resumed.stderr);
+            assert_eq!(snapshot(&leader), expected, "crash point {n}");
+            assert!(!leader.join(RECOVER).exists(), "crash point {n}");
+            let kept = fs::read(leader.join(format!("{KIT}/corrupt-1/kit.json"))).unwrap();
+            assert_eq!(kept, damaged, "crash point {n}");
+            assert!(
+                !leader.join(format!("{KIT}/corrupt-2")).exists(),
+                "crash point {n}"
+            );
+            fs::remove_dir_all(&leader).unwrap();
         }
         fs::remove_dir_all(&reference).unwrap();
     }

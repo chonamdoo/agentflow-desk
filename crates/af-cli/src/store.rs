@@ -252,6 +252,16 @@ impl RunDir {
         expected_prev_hash: &str,
     ) -> Result<u64, AppendError> {
         let lock = self.lock()?;
+        self.append_locked(&lock, unsealed, expected_prev_hash)
+    }
+
+    /// [`RunDir::append`] for a caller that already holds the run lock.
+    pub fn append_locked(
+        &self,
+        lock: &RunLock,
+        unsealed: Map<String, Value>,
+        expected_prev_hash: &str,
+    ) -> Result<u64, AppendError> {
         let current = self.read_ledger()?;
         let read = af_core::read(&current, &self.run);
         if read.error.is_some() || read.ledger.tail_hash() != expected_prev_hash {
@@ -261,7 +271,7 @@ impl RunDir {
             .map_err(|why| AppendError::Io(io::Error::other(why)))?;
         let mut next = current;
         next.extend_from_slice(&line);
-        self.replace_ledger(&lock, &next)?;
+        self.replace_ledger(lock, &next)?;
         Ok(read.ledger.records.len() as u64 + 1)
     }
 }
