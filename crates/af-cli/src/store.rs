@@ -2,7 +2,7 @@
 //! the pure `af-core`.
 //!
 //! Layout: `<common>/agent-flow/runs/<run>/ledger.jsonl` and the run lock
-//! `ledger.lock` next to it. Every path component below the common dir is
+//! `ledger.lock` (with its inode anchor `ledger.lock.anchor`) next to it. Every path component below the common dir is
 //! opened with `O_NOFOLLOW` relative to its parent directory fd. Writes go
 //! through the storage primitive — `O_EXCL` temporary file (0600), file
 //! fsync, `renameat` over the ledger, directory fsync — so a reader sees
@@ -17,11 +17,20 @@ use std::os::fd::OwnedFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, openat, renameat, statat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, linkat, openat, renameat, statat, unlinkat};
 use serde_json::{Map, Value};
 
 pub const LEDGER: &str = "ledger.jsonl";
 pub const LOCK: &str = "ledger.lock";
+/// A hard link to the lock file made when the lock is created: it pins the
+/// lock inode so a replaced lock file is detected (#140).
+pub const LOCK_ANCHOR: &str = "ledger.lock.anchor";
+
+fn replaced(what: &str) -> io::Error {
+    io::Error::other(format!(
+        "run lock {what}; refusing to write (lock replaced?)"
+    ))
+}
 
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
@@ -92,42 +101,99 @@ impl RunDir {
     }
 
     /// Take the run lock (blocking).
+    ///
+    /// The lock file's inode is pinned by its hard-link anchor
+    /// (`ledger.lock.anchor`), created together with it on first use. After
+    /// `flock`, the held fd, `ledger.lock` and the anchor must name one inode;
+    /// a lock that was deleted, recreated, renamed over, symlinked or whose
+    /// anchor was swapped is never trusted (#140: fail-closed, no write).
     pub fn lock(&self) -> io::Result<RunLock> {
-        for _ in 0..16 {
-            let fd = openat(
+        self.create_lock_once()?;
+        let mut attempts = 0;
+        let fd = loop {
+            match openat(
                 &self.dir,
                 LOCK,
-                OFlags::RDWR
-                    | OFlags::CREATE
-                    | OFlags::NOFOLLOW
-                    | OFlags::NONBLOCK
-                    | OFlags::CLOEXEC,
-                Mode::from_raw_mode(0o600),
-            )?;
-            let held = fstat(&fd)?;
-            if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
-                return Err(io::Error::other("run lock is not a regular file"));
-            }
-            let file = File::from(fd);
-            file.lock()?;
-            // The lock binds to the inode the path names now; a replaced
-            // lock file means another holder may be on the new inode.
-            match statat(&self.dir, LOCK, AtFlags::SYMLINK_NOFOLLOW) {
-                Ok(now) if now.st_dev == held.st_dev && now.st_ino == held.st_ino => {
-                    return Ok(RunLock { _file: file });
+                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => break fd,
+                // Another creator links the anchor first and the lock name
+                // right after; anything longer is a deleted lock.
+                Err(rustix::io::Errno::NOENT) if attempts < 200 => {
+                    attempts += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(5));
                 }
-                Ok(_) | Err(rustix::io::Errno::NOENT) => continue,
+                Err(rustix::io::Errno::NOENT) => return Err(replaced("is missing")),
+                Err(rustix::io::Errno::LOOP) => return Err(replaced("is a symlink")),
                 Err(errno) => return Err(errno.into()),
             }
+        };
+        let held = fstat(&fd)?;
+        if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
+            return Err(replaced("is not a regular file"));
         }
-        Err(io::Error::other("run lock file keeps being replaced"))
+        let same = |name: &str| {
+            statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|now| now.st_dev == held.st_dev && now.st_ino == held.st_ino)
+        };
+        // Judge before waiting (a replaced lock may be held forever) and
+        // again after acquiring (it may be replaced while we wait).
+        if !same(LOCK_ANCHOR) {
+            return Err(replaced("is not the inode its anchor pins"));
+        }
+        let file = File::from(fd);
+        file.lock()?;
+        if !(same(LOCK) && same(LOCK_ANCHOR)) {
+            return Err(replaced("was replaced while waiting for it"));
+        }
+        Ok(RunLock { _file: file })
     }
 
-    fn replace_ledger(&self, _lock: &RunLock, bytes: &[u8]) -> io::Result<()> {
+    /// Create `ledger.lock` and its anchor on the run's first lock. A lock
+    /// name without an anchor is refused; an existing anchor is judged after
+    /// `flock` in [`RunDir::lock`].
+    fn create_lock_once(&self) -> io::Result<()> {
+        match statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+        match statat(&self.dir, LOCK, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Err(replaced("exists without its anchor")),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+        let (name, fd) = self.exclusive_temp(LOCK)?;
+        let result = (|| -> io::Result<()> {
+            File::from(fd).sync_all()?;
+            match linkat(
+                &self.dir,
+                name.as_str(),
+                &self.dir,
+                LOCK_ANCHOR,
+                AtFlags::empty(),
+            ) {
+                Ok(()) => {}
+                // Another process created the lock first.
+                Err(rustix::io::Errno::EXIST) => return Ok(()),
+                Err(errno) => return Err(errno.into()),
+            }
+            linkat(&self.dir, name.as_str(), &self.dir, LOCK, AtFlags::empty())
+                .map_err(|_| replaced("appeared while its anchor was created"))?;
+            Ok(())
+        })();
+        let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
+        fsync(&self.dir)?;
+        result
+    }
+
+    /// A new `.<base>.tmp-<pid>-<n>` file (`O_EXCL`, 0600) in the run dir.
+    fn exclusive_temp(&self, base: &str) -> io::Result<(String, OwnedFd)> {
         static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let (name, fd) = loop {
+        loop {
             let name = format!(
-                ".{LEDGER}.tmp-{}-{}",
+                ".{base}.tmp-{}-{}",
                 std::process::id(),
                 COUNTER.fetch_add(1, Ordering::Relaxed)
             );
@@ -137,11 +203,15 @@ impl RunDir {
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
                 Mode::from_raw_mode(0o600),
             ) {
-                Ok(fd) => break (name, fd),
+                Ok(fd) => return Ok((name, fd)),
                 Err(rustix::io::Errno::EXIST) => continue,
                 Err(errno) => return Err(errno.into()),
             }
-        };
+        }
+    }
+
+    fn replace_ledger(&self, _lock: &RunLock, bytes: &[u8]) -> io::Result<()> {
+        let (name, fd) = self.exclusive_temp(LEDGER)?;
         let result = (|| -> io::Result<()> {
             let mut file = File::from(fd);
             file.write_all(bytes)?;
