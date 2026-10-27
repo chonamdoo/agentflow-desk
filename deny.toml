@@ -1,8 +1,9 @@
 # cargo deny check (packaging r1 §6.1, §6.5 `rust` job).
 # The product binary has no network, async or TLS stack; those crates are
-# banned outright. af-core's dependency allow-list (§6.2) is enforced by
-# tests/test_package.py::test_af_core_has_no_io_access, since cargo-deny has
-# no per-crate dependency allow-list.
+# banned outright. af-core is #![no_std] + alloc; its dependency allow-list
+# (§6.2, including target-specific tables, default features off) is enforced
+# by tests/test_package.py::test_af_core_has_no_io_access, since cargo-deny
+# has no per-crate dependency allow-list.
 
 [graph]
 targets = ["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"]

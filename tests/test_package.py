@@ -1,113 +1,101 @@
 from __future__ import annotations
 
-import re
-import tomllib
+import shutil
 from pathlib import Path
+
+import pytest
+
+import af_core_policy
 
 NON_DISTRIBUTED_TREES = ("references", "docs", "maintainer", "tools", "evals", "tests")
 NON_DISTRIBUTED_FILES = ("AGENTS.md",)
-
-AF_CORE_ALLOWED_DEPENDENCIES = {"serde", "serde_json", "sha2", "hex", "hmac"}
-
-# Paths the clippy configuration of af-core must disallow (packaging r1 §6.2).
-AF_CORE_DISALLOWED_METHODS = {
-    "std::env::var",
-    "std::env::var_os",
-    "std::env::vars",
-    "std::env::vars_os",
-    "std::env::args",
-    "std::env::args_os",
-    "std::env::current_dir",
-    "std::env::current_exe",
-    "std::env::home_dir",
-    "std::env::temp_dir",
-    "std::env::set_var",
-    "std::env::remove_var",
-    "std::env::set_current_dir",
-    "std::fs::read",
-    "std::fs::read_to_string",
-    "std::fs::read_dir",
-    "std::fs::write",
-    "std::fs::metadata",
-    "std::fs::symlink_metadata",
-    "std::fs::canonicalize",
-    "std::fs::create_dir",
-    "std::fs::create_dir_all",
-    "std::fs::remove_file",
-    "std::fs::remove_dir",
-    "std::fs::remove_dir_all",
-    "std::fs::rename",
-    "std::fs::copy",
-    "std::fs::hard_link",
-    "std::fs::read_link",
-    "std::fs::set_permissions",
-    "std::time::SystemTime::now",
-    "std::time::Instant::now",
-    "std::process::exit",
-    "std::process::abort",
-    "std::process::id",
-    "std::io::stdin",
-    "std::io::stdout",
-    "std::io::stderr",
-}
-AF_CORE_DISALLOWED_TYPES = {
-    "std::fs::File",
-    "std::fs::OpenOptions",
-    "std::fs::DirBuilder",
-    "std::process::Command",
-    "std::process::Child",
-    "std::time::SystemTime",
-    "std::time::Instant",
-    "std::net::TcpStream",
-    "std::net::TcpListener",
-    "std::net::UdpSocket",
-    "std::thread::Builder",
-}
-AF_CORE_FORBIDDEN_SOURCE = re.compile(
-    r"\bstd\s*::\s*(fs|env|process|net|thread)\b"
-    r"|\bstd\s*::\s*time\s*::\s*(SystemTime|Instant)\b"
-    r"|\bstd\s*::\s*io\s*::\s*(stdin|stdout|stderr)\b"
-    r"|\bextern\s+crate\b"
-    r"|\binclude(_str|_bytes)?\s*!"
-    r"|\b(option_)?env\s*!"
-)
-
-
-def _clippy_paths(entries: list) -> set[str]:
-    paths = set()
-    for entry in entries:
-        paths.add(entry if isinstance(entry, str) else entry["path"])
-    return paths
 
 
 def test_af_core_has_no_io_access(repo: Path):
     """원장 해당 없음 — 설계 §4.3 INV-1·packaging r1 §6.2(H1-7): `af-core`는 IO API를 쓰지 않는다.
 
-    Three layers: (1) af-core's clippy configuration disallows the IO entry
-    points and CI runs clippy with ``-D warnings``; (2) af-core may depend only
-    on the pure crates listed in §6.2 and has no build script; (3) a source
-    scan as a backstop.
+    af-core is ``#![no_std]`` + ``alloc`` so std IO is not in scope and the
+    compiler rejects it; dependencies (including target-specific tables) are
+    limited to pure crates without default features; no build script, no
+    std path, no file-reading macros.
     """
-    crate = repo / "crates" / "af-core"
-    clippy = tomllib.loads((crate / "clippy.toml").read_text("utf-8"))
-    assert AF_CORE_DISALLOWED_METHODS <= _clippy_paths(clippy.get("disallowed-methods", []))
-    assert AF_CORE_DISALLOWED_TYPES <= _clippy_paths(clippy.get("disallowed-types", []))
+    assert af_core_policy.violations(repo / "crates" / "af-core", repo / "Cargo.toml") == []
 
-    manifest = tomllib.loads((crate / "Cargo.toml").read_text("utf-8"))
-    dependencies = set(manifest.get("dependencies", {}))
-    assert dependencies <= AF_CORE_ALLOWED_DEPENDENCIES, dependencies
-    assert "build-dependencies" not in manifest
-    assert "build" not in manifest.get("package", {})
-    assert not (crate / "build.rs").exists()
 
-    lib = (crate / "src" / "lib.rs").read_text("utf-8")
-    assert "#![forbid(unsafe_code)]" in lib
-    sources = sorted((crate / "src").rglob("*.rs"))
-    assert sources
-    for source in sources:
-        text = source.read_text("utf-8")
-        match = AF_CORE_FORBIDDEN_SOURCE.search(text)
-        assert match is None, f"{source.relative_to(repo)}: {match.group(0) if match else ''}"
+LIB_APPEND = "src/lib.rs"
+MANIFEST_APPEND = "Cargo.toml"
+
+# Each case reproduces a bypass that the policy must catch. The first four are
+# the review's counter-examples against the previous clippy/grep guard.
+BYPASSES = {
+    "path_exists": (LIB_APPEND, 'use std::path::Path;\npub fn b() -> bool { Path::new("/etc").exists() }\n'),
+    "read_dir": (LIB_APPEND, 'pub fn c() -> bool { std::path::Path::new("/etc").read_dir().is_ok() }\n'),
+    "unix_epoch_elapsed": (
+        LIB_APPEND,
+        "use std::time::UNIX_EPOCH;\npub fn e() -> u64 { UNIX_EPOCH.elapsed().map(|d| d.as_secs()).unwrap_or(0) }\n",
+    ),
+    "metadata_ext": (
+        LIB_APPEND,
+        'pub fn f() -> Option<i64> { use std::os::unix::fs::MetadataExt; std::path::Path::new("/").metadata().ok().map(|m| m.mtime()) }\n',
+    ),
+    "target_dependency": (MANIFEST_APPEND, "\n[target.'cfg(unix)'.dependencies]\ninclude_dir = \"=0.7.4\"\n"),
+    "allowed_dependency_with_std_defaults": (MANIFEST_APPEND, '\n[dependencies]\nserde = "1"\n'),
+    "renamed_dependency": (
+        MANIFEST_APPEND,
+        '\n[dependencies]\nserde = { package = "libc", version = "0.2", default-features = false }\n',
+    ),
+    "build_dependencies": (MANIFEST_APPEND, '\n[build-dependencies]\nserde = { version = "1", default-features = false }\n'),
+    "extern_crate_std": (LIB_APPEND, "extern crate std;\n"),
+    "alloc_renamed_to_std": (LIB_APPEND, "extern crate alloc as std2;\n"),
+    "leading_colons_std": (LIB_APPEND, 'pub fn g() -> bool { ::std::env::var_os("X").is_some() }\n'),
+    "include_str": (LIB_APPEND, 'pub const P: &str = include_str!("/etc/hostname");\n'),
+    "env_macro": (LIB_APPEND, 'pub const H: Option<&str> = option_env!("HOME");\n'),
+    "path_attribute": (LIB_APPEND, '#[path = "../../af-cli/src/main.rs"]\nmod outside;\n'),
+}
+
+
+def _copy_af_core(repo: Path, tmp_path: Path) -> Path:
+    crate = tmp_path / "af-core"
+    shutil.copytree(repo / "crates" / "af-core", crate, ignore=shutil.ignore_patterns("target"))
+    return crate
+
+
+@pytest.mark.parametrize("case", sorted(BYPASSES))
+def test_af_core_policy_catches_known_bypasses(repo: Path, tmp_path: Path, case: str):
+    """원장 해당 없음 — 설계 §4.3 INV-1: 우회 반례(리뷰 지적 포함)가 하나씩 다시 RED가 된다."""
+    crate = _copy_af_core(repo, tmp_path)
+    relative, addition = BYPASSES[case]
+    target = crate / relative
+    target.write_text(target.read_text("utf-8") + addition, "utf-8")
+    assert af_core_policy.violations(crate, repo / "Cargo.toml") != []
+
+
+@pytest.mark.parametrize(
+    ("case", "mutate"),
+    (
+        ("no_std_removed", lambda text: text.replace("#![no_std]\n", "")),
+        ("no_std_conditional", lambda text: text.replace("#![no_std]", "#![cfg_attr(not(test), no_std)]")),
+        ("unsafe_allowed", lambda text: text.replace("#![forbid(unsafe_code)]\n", "")),
+    ),
+)
+def test_af_core_policy_requires_no_std_and_forbid_unsafe(repo: Path, tmp_path: Path, case, mutate):
+    """원장 해당 없음 — 설계 §4.3 INV-1: 무조건 `#![no_std]`·`#![forbid(unsafe_code)]`가 빠지면 RED."""
+    crate = _copy_af_core(repo, tmp_path)
+    lib = crate / "src" / "lib.rs"
+    lib.write_text(mutate(lib.read_text("utf-8")), "utf-8")
+    assert af_core_policy.violations(crate, repo / "Cargo.toml") != []
+
+
+def test_af_core_policy_accepts_a_pure_dependency_without_defaults(repo: Path, tmp_path: Path):
+    """원장 해당 없음 — packaging r1 §6.2: 허용 목록의 crate를 default features 없이 쓰는 것은 통과(대조군)."""
+    crate = _copy_af_core(repo, tmp_path)
+    manifest = crate / "Cargo.toml"
+    manifest.write_text(
+        manifest.read_text("utf-8")
+        + '\n[dependencies]\nserde = { version = "1", default-features = false, features = ["alloc"] }\n',
+        "utf-8",
+    )
+    assert af_core_policy.violations(crate, repo / "Cargo.toml") == []
 
 
 def _assets_tree(repo: Path) -> list[str]:
