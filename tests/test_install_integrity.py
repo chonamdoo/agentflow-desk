@@ -647,6 +647,10 @@ def test_a_damaged_binary_alone_is_restored_by_recover(af_bin: Path, leader: Pat
     elif damage == "mode":
         binary.chmod(0o775)
     else:
+        if os.geteuid() != 0:
+            # Giving a file away needs CAP_CHOWN; an unprivileged runner cannot
+            # stage this damage (the bytes and mode cases still run there).
+            pytest.skip("staging a foreign owner needs root (CAP_CHOWN)")
         os.chown(binary, 4242, -1)
     refused = ih.install(af_bin, leader, home)
     assert refused.returncode == 2 and "--recover" in refused.stderr
