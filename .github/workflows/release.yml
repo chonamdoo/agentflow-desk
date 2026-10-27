@@ -22,6 +22,7 @@ jobs:
       - name: Toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - run: cargo build --release --locked --target "$TARGET"
+      - run: sh tools/check-release-binary.sh "target/$TARGET/release/af"
       - name: Package (dry run)
         run: |
           SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"

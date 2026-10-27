@@ -142,3 +142,103 @@ def test_product_binary_needs_no_interpreter_or_shared_libraries(af_bin):
 def test_parallel_detection_rejects_known_parallel_flags(flag):
     """원장 #85 — 유지(검출기 자체가 병렬 옵션을 놓치지 않는다)."""
     assert _parallel_tokens([flag]) == [flag]
+
+
+def _elf_section_names(data: bytes) -> list[str]:
+    assert data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1
+    (shoff,) = struct.unpack_from("<Q", data, 0x28)
+    shentsize, shnum, shstrndx = struct.unpack_from("<HHH", data, 0x3A)
+    if shoff == 0 or shnum == 0:
+        return []
+    headers = [
+        struct.unpack_from("<IIQQQQIIQQ", data, shoff + index * shentsize) for index in range(shnum)
+    ]
+    strtab_offset, strtab_size = headers[shstrndx][4], headers[shstrndx][5]
+    strtab = data[strtab_offset : strtab_offset + strtab_size]
+    return [strtab[h[0] : strtab.index(b"\0", h[0])].decode() for h in headers]
+
+
+def _unstripped(names: list[str]) -> list[str]:
+    return [name for name in names if name == ".symtab" or name.startswith(".debug")]
+
+
+def _synthetic_elf(section_names: list[str]) -> bytes:
+    """A minimal ELF64 file with the given sections (plus null and .shstrtab)."""
+    names = ["", ".shstrtab", *section_names]
+    strtab = b"\0".join(name.encode() for name in names) + b"\0"
+    offsets, cursor = [], 0
+    for name in names:
+        offsets.append(cursor)
+        cursor += len(name) + 1
+    shoff = 64 + len(strtab)
+    header = b"\x7fELF" + bytes([2, 1, 1]) + bytes(9)
+    header += struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, shoff, 0, 64, 56, 0, 64, len(names), 1)
+    sections = b""
+    for index, offset in enumerate(offsets):
+        if index == 0:
+            sections += bytes(64)
+        elif index == 1:
+            sections += struct.pack("<IIQQQQIIQQ", offset, 3, 0, 0, 64, len(strtab), 0, 0, 1, 0)
+        else:
+            sections += struct.pack("<IIQQQQIIQQ", offset, 2, 0, 0, 0, 0, 0, 0, 8, 24)
+    return header + strtab + sections
+
+
+def test_product_binary_is_stripped(af_bin):
+    """원장 해당 없음 — packaging r1 §6.5 `build-linux-x64`(strip): 배포 바이너리에 `.symtab`·`.debug*` section이 없다."""
+    names = _elf_section_names(af_bin.read_bytes())
+    assert names, "section headers expected"
+    assert _unstripped(names) == []
+
+
+@pytest.mark.parametrize("extra", ([".symtab", ".strtab"], [".debug_info"]))
+def test_strip_detection_rejects_symbol_and_debug_sections(extra):
+    """원장 해당 없음 — packaging r1 §6.5: strip 판정기 자체가 `.symtab`·`.debug*`를 놓치지 않는다."""
+    names = _elf_section_names(_synthetic_elf([".text", *extra]))
+    assert _unstripped(names) != []
+    assert _unstripped(_elf_section_names(_synthetic_elf([".text"]))) == []
+
+
+def _check_release_binary(repo: Path, binary: Path, path: str):
+    import subprocess
+
+    return subprocess.run(
+        ["sh", str(repo / "tools" / "check-release-binary.sh"), str(binary)],
+        env={"PATH": path, "LC_ALL": "C"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+
+
+def test_ci_release_binary_check_accepts_the_product_binary(repo: Path, af_bin):
+    """원장 해당 없음 — packaging r1 §6.5: CI `build-linux-x64`가 쓰는 판정 스크립트가 실제 산출물을 통과시킨다."""
+    result = _check_release_binary(repo, af_bin, "/usr/bin:/bin")
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    ("description", "accepted"),
+    (
+        ("ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=ab, stripped", True),
+        ("ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=ab, not stripped", False),
+        ("ELF 64-bit LSB executable, x86-64, version 1 (SYSV), statically linked, with debug_info, not stripped", False),
+        ("ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), dynamically linked, interpreter /lib64/ld-linux-x86-64.so.2, stripped", False),
+        ("ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=ab", False),
+    ),
+    ids=("static-stripped", "not-stripped", "static-debug-not-stripped", "dynamic", "no-strip-info"),
+)
+def test_ci_release_binary_check_judges_file_output_exactly(
+    repo: Path, tmp_path: Path, description: str, accepted: bool
+):
+    """원장 해당 없음 — packaging r1 §6.5: `not stripped`·동적 링크·strip 정보 없음은 거부(부분 문자열 `stripped` 오판 방지)."""
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    shim = fake_bin / "file"
+    shim.write_text(f"#!/bin/sh\necho '{description}'\n")
+    shim.chmod(0o755)
+    target = tmp_path / "af"
+    target.write_bytes(b"\x7fELF")
+    result = _check_release_binary(repo, target, f"{fake_bin}:/usr/bin:/bin")
+    assert (result.returncode == 0) is accepted, result.stdout + result.stderr

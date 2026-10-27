@@ -48,8 +48,7 @@ jobs:
       - name: Check static, stripped, record size and startup
         run: |
           bin="target/$TARGET/release/af"
-          file "$bin" | tee /dev/stderr | grep -q 'static-pie linked\|statically linked'
-          file "$bin" | grep -q 'stripped'
+          sh tools/check-release-binary.sh "$bin"
           echo "size_bytes=$(stat -c %s "$bin")"
           start=$(date +%s%N); "$bin" --version; end=$(date +%s%N)
           echo "startup_ms=$(( (end - start) / 1000000 ))"
