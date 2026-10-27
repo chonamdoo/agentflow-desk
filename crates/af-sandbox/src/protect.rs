@@ -11,7 +11,12 @@
 //! - **inside**: a directory walked while resolving the name (the parents of
 //!   the name and of every intermediate link, and the target itself) is a
 //!   writable root or lies beneath one;
-//! - **contains**: a writable root lies beneath the existing target;
+//! - **contains**: a writable root lies beneath the existing target — by
+//!   filesystem path, or by namespace ancestry (`..` from the root's
+//!   descriptor across mount boundaries reaches the target), so a separate
+//!   filesystem mounted beneath a protected directory is not "separate";
+//! - a filesystem subtree mounted beneath a writable root holds a walked
+//!   directory or the target;
 //! - a writable root's descriptor is a deleted directory;
 //! - the path cannot be resolved, or its mount cannot be identified.
 //!
@@ -231,8 +236,32 @@ impl Facts {
     }
 }
 
-fn unescape_mountinfo(field: &str) -> PathBuf {
-    let bytes = field.as_bytes();
+/// A writable root as the check sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Root {
+    pub facts: Facts,
+    /// Namespace ancestors (`..` walked from the descriptor up to `/`,
+    /// across mount boundaries), nearest first, excluding the root itself.
+    pub ancestors: Vec<ObjectId>,
+    /// Filesystem subtrees mounted somewhere beneath the root in this
+    /// namespace: `(st_dev, mount root)`; writes through the root reach them.
+    pub mounted_below: Vec<(u64, PathBuf)>,
+}
+
+/// A writable root whose namespace ancestry reaches `target` lies beneath
+/// it, whatever the devices of the mounts in between.
+pub fn contains_by_ancestry(ancestors: &[ObjectId], target: ObjectId) -> bool {
+    ancestors.contains(&target)
+}
+
+/// `object` lies in a filesystem subtree mounted beneath a writable root.
+pub fn within_mounted(object: &Facts, mounted_below: &[(u64, PathBuf)]) -> bool {
+    mounted_below
+        .iter()
+        .any(|(dev, root)| object.id.0 == *dev && object.fs_path.starts_with(root))
+}
+
+fn unescape_mountinfo(bytes: &[u8]) -> PathBuf {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
@@ -255,52 +284,108 @@ fn unescape_mountinfo(field: &str) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(&out))
 }
 
-/// `(mount root, mount point)` of mount `mnt_id`.
-fn mount_of(mnt_id: &str) -> Result<(PathBuf, PathBuf), String> {
-    let table = std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|error| format!("/proc/self/mountinfo: {error}"))?;
+/// One `/proc/self/mountinfo` line: id, device, mount root, mount point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MountLine {
+    pub id: Vec<u8>,
+    pub dev: Option<u64>,
+    pub root: PathBuf,
+    pub point: PathBuf,
+}
+
+fn parse_dev(field: &[u8]) -> Option<u64> {
+    let text = std::str::from_utf8(field).ok()?;
+    let (major, minor) = text.split_once(':')?;
+    Some(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
+}
+
+/// Parse mountinfo as bytes: separators and ids are ASCII, path fields are
+/// restored as raw bytes, so a non-UTF-8 mount point elsewhere is harmless.
+pub fn parse_mountinfo(table: &[u8]) -> Vec<MountLine> {
     table
-        .lines()
-        .map(|line| line.split(' ').collect::<Vec<_>>())
-        .find(|fields| fields.first() == Some(&mnt_id) && fields.len() > 4)
-        .map(|fields| (unescape_mountinfo(fields[3]), unescape_mountinfo(fields[4])))
-        .ok_or_else(|| format!("mount {mnt_id} not in /proc/self/mountinfo"))
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let fields: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
+            (fields.len() > 4).then(|| MountLine {
+                id: fields[0].to_vec(),
+                dev: parse_dev(fields[2]),
+                root: unescape_mountinfo(fields[3]),
+                point: unescape_mountinfo(fields[4]),
+            })
+        })
+        .collect()
+}
+
+fn read_mountinfo() -> Result<Vec<MountLine>, String> {
+    let table = std::fs::read("/proc/self/mountinfo")
+        .map_err(|error| format!("/proc/self/mountinfo: {error}"))?;
+    Ok(parse_mountinfo(&table))
 }
 
 const DELETED_SUFFIX: &[u8] = b" (deleted)";
 
-/// Facts of an open descriptor, read now.
-pub fn facts_of(fd: BorrowedFd<'_>) -> Result<Facts, String> {
+fn metadata_of(fd: BorrowedFd<'_>) -> Result<std::fs::Metadata, String> {
     let raw = fd.as_raw_fd();
-    let shown = std::fs::read_link(format!("/proc/self/fd/{raw}"))
-        .map_err(|error| format!("fd {raw}: {error}"))?;
     let owned = fd
         .try_clone_to_owned()
         .map_err(|error| format!("fd {raw}: {error}"))?;
-    let meta = std::fs::File::from(owned)
+    std::fs::File::from(owned)
         .metadata()
+        .map_err(|error| format!("fd {raw}: {error}"))
+}
+
+fn open_path(path: &Path, flags: libc::c_int) -> Result<OwnedFd, String> {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_PATH | libc::O_CLOEXEC | flags)
+        .open(path)
+        .map(OwnedFd::from)
+        .map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// Deleted means `nlink == 0`, or a ` (deleted)` mark that the name does not
+/// back: a directory really named `… (deleted)` reopens to the same object.
+fn is_deleted(shown: &Path, meta: &std::fs::Metadata) -> bool {
+    if meta.nlink() == 0 {
+        return true;
+    }
+    if !shown.as_os_str().as_bytes().ends_with(DELETED_SUFFIX) {
+        return false;
+    }
+    std::fs::symlink_metadata(shown)
+        .map(|again| (again.dev(), again.ino()) != (meta.dev(), meta.ino()))
+        .unwrap_or(true)
+}
+
+/// Facts of an open descriptor, read now.
+pub fn facts_of(fd: BorrowedFd<'_>, mounts: &[MountLine]) -> Result<Facts, String> {
+    let raw = fd.as_raw_fd();
+    let shown = std::fs::read_link(format!("/proc/self/fd/{raw}"))
         .map_err(|error| format!("fd {raw}: {error}"))?;
-    let deleted = shown.as_os_str().as_bytes().ends_with(DELETED_SUFFIX) || meta.nlink() == 0;
-    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{raw}"))
+    let meta = metadata_of(fd)?;
+    let deleted = is_deleted(&shown, &meta);
+    let fdinfo = std::fs::read(format!("/proc/self/fdinfo/{raw}"))
         .map_err(|error| format!("fdinfo {raw}: {error}"))?;
     let mnt_id = fdinfo
-        .lines()
-        .find_map(|line| line.strip_prefix("mnt_id:"))
-        .map(str::trim)
-        .ok_or_else(|| format!("fdinfo {raw}: no mnt_id"))?
-        .to_owned();
-    let (mount_root, mount_point) = mount_of(&mnt_id)?;
+        .split(|byte| *byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"mnt_id:"))
+        .map(<[u8]>::trim_ascii)
+        .ok_or_else(|| format!("fdinfo {raw}: no mnt_id"))?;
+    let mount = mounts
+        .iter()
+        .find(|line| line.id == mnt_id)
+        .ok_or_else(|| format!("fd {raw}: mount not in /proc/self/mountinfo"))?;
     let fs_path = if deleted {
         PathBuf::new()
     } else {
-        let below = shown.strip_prefix(&mount_point).map_err(|_| {
+        let below = shown.strip_prefix(&mount.point).map_err(|_| {
             format!(
                 "{} is not below its mount point {}",
                 shown.display(),
-                mount_point.display()
+                mount.point.display()
             )
         })?;
-        mount_root.join(below)
+        mount.root.join(below)
     };
     Ok(Facts {
         id: (meta.dev(), meta.ino()),
@@ -312,14 +397,73 @@ pub fn facts_of(fd: BorrowedFd<'_>) -> Result<Facts, String> {
 }
 
 /// Facts of the object at a symlink-free path, read now.
-fn facts_at(path: &Path) -> Result<Facts, String> {
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    let fd = OwnedFd::from(file);
-    facts_of(std::os::fd::AsFd::as_fd(&fd))
+fn facts_at(path: &Path, mounts: &[MountLine]) -> Result<Facts, String> {
+    let fd = open_path(path, libc::O_NOFOLLOW)?;
+    facts_of(std::os::fd::AsFd::as_fd(&fd), mounts)
+}
+
+/// Bound on `..` steps (deeper than any real hierarchy).
+const MAX_ANCESTORS: usize = 4096;
+
+/// Walk `..` from the descriptor (from the parent path for a non-directory)
+/// to `/`, crossing mount boundaries as the kernel does.
+fn namespace_ancestors(fd: BorrowedFd<'_>, facts: &Facts) -> Result<Vec<ObjectId>, String> {
+    let mut current = if facts.is_dir {
+        open_path(
+            Path::new(&format!("/proc/self/fd/{}/..", fd.as_raw_fd())),
+            libc::O_DIRECTORY,
+        )?
+    } else {
+        let parent = facts
+            .shown
+            .parent()
+            .ok_or_else(|| format!("{} has no parent", facts.shown.display()))?;
+        open_path(parent, libc::O_DIRECTORY)?
+    };
+    let mut ancestors: Vec<ObjectId> = Vec::new();
+    for _ in 0..MAX_ANCESTORS {
+        let meta = metadata_of(std::os::fd::AsFd::as_fd(&current))?;
+        let id = (meta.dev(), meta.ino());
+        if ancestors.last() == Some(&id) {
+            return Ok(ancestors);
+        }
+        ancestors.push(id);
+        current = open_path(
+            Path::new(&format!("/proc/self/fd/{}/..", current.as_raw_fd())),
+            libc::O_DIRECTORY,
+        )?;
+    }
+    Err(format!("{}: too many ancestors", facts.shown.display()))
+}
+
+fn root_of(fd: &OwnedFd, mounts: &[MountLine]) -> Result<Root, Conflict> {
+    let borrowed = std::os::fd::AsFd::as_fd(fd);
+    let facts = facts_of(borrowed, mounts)
+        .map_err(|why| unresolvable(Path::new("<writable root>"), why))?;
+    if facts.deleted {
+        return Err(conflict(
+            Path::new(""),
+            Path::new(""),
+            &facts.shown,
+            Reason::DeletedWritable,
+        ));
+    }
+    let ancestors = namespace_ancestors(borrowed, &facts)
+        .map_err(|why| unresolvable(Path::new("<writable root>"), why))?;
+    let mounted_below = if facts.is_dir {
+        mounts
+            .iter()
+            .filter(|line| line.point != facts.shown && line.point.starts_with(&facts.shown))
+            .filter_map(|line| line.dev.map(|dev| (dev, line.root.clone())))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(Root {
+        facts,
+        ancestors,
+        mounted_below,
+    })
 }
 
 fn conflict(name: &Path, resolved: &Path, root: &Path, reason: Reason) -> Conflict {
@@ -335,31 +479,42 @@ fn unresolvable(name: &Path, why: String) -> Conflict {
     conflict(name, name, Path::new(""), Reason::Unresolvable(why))
 }
 
-fn check_name(name: &Path, writable: &[Facts]) -> Result<(), Conflict> {
+fn check_name(name: &Path, writable: &[Root], mounts: &[MountLine]) -> Result<(), Conflict> {
     let resolution = resolve(name).map_err(|why| unresolvable(name, why))?;
-    let mut walked = Vec::with_capacity(resolution.walked.len());
+    let mut walked = Vec::with_capacity(resolution.walked.len() + 1);
     for path in &resolution.walked {
-        walked.push(facts_at(path).map_err(|why| unresolvable(name, why))?);
+        walked.push(facts_at(path, mounts).map_err(|why| unresolvable(name, why))?);
     }
-    let target = if resolution.exists && resolution.walked.last() == Some(&resolution.path) {
-        walked.last()
+    // The final object is opened on its own: a target reached through `/`
+    // or a trailing `..` is not the last directory walked.
+    let target = if resolution.exists {
+        let facts = facts_at(&resolution.path, mounts).map_err(|why| unresolvable(name, why))?;
+        walked.push(facts.clone());
+        Some(facts)
     } else {
         None
     };
     for root in writable {
-        if walked.iter().any(|facts| facts.within(root)) {
+        if walked
+            .iter()
+            .any(|facts| facts.within(&root.facts) || within_mounted(facts, &root.mounted_below))
+        {
             return Err(conflict(
                 name,
                 &resolution.path,
-                &root.shown,
+                &root.facts.shown,
                 Reason::InsideWritable,
             ));
         }
-        if target.is_some_and(|target| target.is_dir && root.within(target)) {
+        let contains = |target: &Facts| {
+            target.is_dir
+                && (root.facts.within(target) || contains_by_ancestry(&root.ancestors, target.id))
+        };
+        if target.as_ref().is_some_and(contains) {
             return Err(conflict(
                 name,
                 &resolution.path,
-                &root.shown,
+                &root.facts.shown,
                 Reason::ContainsWritable,
             ));
         }
@@ -371,23 +526,14 @@ fn check_name(name: &Path, writable: &[Facts]) -> Result<(), Conflict> {
 /// shown separate from the writable set (see the module documentation).
 /// `writable` are the descriptors of every write rule actually granted.
 pub fn check(parents: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    let mounts = read_mountinfo().map_err(|why| unresolvable(Path::new("<mountinfo>"), why))?;
     let mut roots = Vec::with_capacity(writable.len());
     for fd in writable {
-        let facts = facts_of(std::os::fd::AsFd::as_fd(fd))
-            .map_err(|why| unresolvable(Path::new("<writable root>"), why))?;
-        if facts.deleted {
-            return Err(conflict(
-                Path::new(""),
-                Path::new(""),
-                &facts.shown,
-                Reason::DeletedWritable,
-            ));
-        }
-        roots.push(facts);
+        roots.push(root_of(fd, &mounts)?);
     }
     for parent in parents {
         for name in HOST_CONFIG_NAMES {
-            check_name(&parent.join(name), &roots)?;
+            check_name(&parent.join(name), &roots, &mounts)?;
         }
     }
     Ok(())
@@ -537,8 +683,9 @@ mod tests {
             )),
             Reason::InsideWritable
         );
-        let facts = facts_of(std::os::fd::AsFd::as_fd(&fd)).unwrap();
-        let again = facts_at(&home.join(".claude")).unwrap();
+        let mounts = read_mountinfo().unwrap();
+        let facts = facts_of(std::os::fd::AsFd::as_fd(&fd), &mounts).unwrap();
+        let again = facts_at(&home.join(".claude"), &mounts).unwrap();
         assert_eq!(facts.id, again.id);
         assert!(facts.within(&again) && again.within(&facts));
         let other = Facts {
@@ -580,11 +727,83 @@ mod tests {
     #[test]
     fn mountinfo_fields_are_unescaped() {
         assert_eq!(
-            unescape_mountinfo("/a\\040b\\011c\\134d"),
+            unescape_mountinfo(b"/a\\040b\\011c\\134d"),
             PathBuf::from("/a b\tc\\d")
         );
-        assert_eq!(unescape_mountinfo("/plain"), PathBuf::from("/plain"));
-        assert_eq!(unescape_mountinfo("/tail\\04"), PathBuf::from("/tail\\04"));
+        assert_eq!(unescape_mountinfo(b"/plain"), PathBuf::from("/plain"));
+        assert_eq!(unescape_mountinfo(b"/tail\\04"), PathBuf::from("/tail\\04"));
+    }
+
+    #[test]
+    fn mountinfo_is_parsed_as_bytes() {
+        let table = b"25 1 0:22 / / rw - overlay overlay rw\n\
+            26 25 0:23 / /mnt/\xff\xfe rw - tmpfs tmpfs rw\n\
+            27 25 0:24 /sub /data\\040x rw - ext4 /dev/x rw\n";
+        let lines = parse_mountinfo(table);
+        assert_eq!(
+            lines.len(),
+            3,
+            "a non-UTF-8 mount point does not spoil the table"
+        );
+        assert_eq!(
+            lines[1].point,
+            PathBuf::from(OsStr::from_bytes(b"/mnt/\xff\xfe"))
+        );
+        assert_eq!(lines[2].id, b"27");
+        assert_eq!(lines[2].dev, Some(libc::makedev(0, 24)));
+        assert_eq!(lines[2].root, PathBuf::from("/sub"));
+        assert_eq!(lines[2].point, PathBuf::from("/data x"));
+    }
+
+    #[test]
+    fn ancestry_and_mounted_subtrees_decide_containment_across_devices() {
+        let target = (7, 100);
+        assert!(contains_by_ancestry(&[(9, 2), target, (7, 1)], target));
+        assert!(!contains_by_ancestry(&[(9, 2), (7, 1)], target));
+        let tree = Tree::new("ancestry");
+        let mounts = read_mountinfo().unwrap();
+        let cache = tree.0.join("home/.claude/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let fd = open(&cache);
+        let facts = facts_of(std::os::fd::AsFd::as_fd(&fd), &mounts).unwrap();
+        let ancestors = namespace_ancestors(std::os::fd::AsFd::as_fd(&fd), &facts).unwrap();
+        let claude = facts_at(&tree.0.join("home/.claude"), &mounts).unwrap();
+        let root = facts_at(Path::new("/"), &mounts).unwrap();
+        assert_eq!(ancestors.first(), Some(&claude.id), "nearest first");
+        assert_eq!(ancestors.last(), Some(&root.id), "up to /");
+        let object = Facts {
+            id: (42, 1),
+            fs_path: PathBuf::from("/mounted/tree/x"),
+            ..claude.clone()
+        };
+        assert!(within_mounted(
+            &object,
+            &[(42, PathBuf::from("/mounted/tree"))]
+        ));
+        assert!(!within_mounted(
+            &object,
+            &[(43, PathBuf::from("/mounted/tree"))]
+        ));
+    }
+
+    #[test]
+    fn a_name_that_ends_like_a_deleted_mark_is_not_deleted() {
+        let tree = Tree::new("named-deleted");
+        let named = tree.0.join("outside/scratch (deleted)");
+        std::fs::create_dir(&named).unwrap();
+        let fd = open(&named);
+        let mounts = read_mountinfo().unwrap();
+        assert!(
+            !facts_of(std::os::fd::AsFd::as_fd(&fd), &mounts)
+                .unwrap()
+                .deleted
+        );
+        std::fs::remove_dir(&named).unwrap();
+        assert!(
+            facts_of(std::os::fd::AsFd::as_fd(&fd), &mounts)
+                .unwrap()
+                .deleted
+        );
     }
 
     #[test]
