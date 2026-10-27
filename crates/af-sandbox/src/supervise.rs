@@ -1,0 +1,388 @@
+//! Process supervision (design §6, §9; ledger #31·#186·#390).
+//!
+//! The child runs in its own process group (`pgid == pid`) and is named by
+//! `(pid, start_time)`. On timeout the whole group gets SIGTERM, then
+//! SIGKILL after the grace (5 s). When the child exits by itself the rest of
+//! its group is terminated the same way. The supervisor is a child
+//! subreaper, so orphaned descendants are re-parented to it and reaped
+//! before [`run`] returns: no member of the group is alive or a zombie when
+//! the outcome is reported. Output beyond the per-stream limit is drained
+//! and discarded; the truncation flag never changes the exit status or
+//! `timed_out`. A descendant that leaves the group (`setsid`/`setpgid`) is
+//! not waited for, and its pipe ends do not hold the supervisor.
+
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// SIGTERM → SIGKILL grace (§6).
+pub const KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// How long to wait for SIGKILLed members to be reaped before giving up.
+const KILL_REAP_LIMIT: Duration = Duration::from_secs(5);
+
+const POLL_INTERVAL_MS: libc::c_int = 20;
+
+/// Supervision limits.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    pub timeout: Duration,
+    pub grace: Duration,
+    /// Bytes kept per stream (stdout and stderr each).
+    pub output_limit: usize,
+}
+
+/// What happened to one supervised command.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Outcome {
+    pub pid: Option<u32>,
+    pub pgid: Option<u32>,
+    /// `/proc/<pid>/stat` field 22 (clock ticks after boot).
+    pub start_time: Option<u64>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+    pub output_truncated: bool,
+    /// errno of a failure before the program ran (exec or confinement).
+    pub spawn_errno: Option<i32>,
+    /// Group members still present after SIGKILL and the reap limit.
+    pub unreaped: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+/// Parse the start time (field 22) out of a `/proc/<pid>/stat` line. The
+/// command name (field 2) may contain spaces and parentheses, so fields are
+/// counted after the last `)`.
+pub fn parse_start_time(stat: &str) -> Option<u64> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The start time of a live (or not yet reaped) process.
+pub fn start_time_of(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_start_time(&stat)
+}
+
+/// Whether `(pid, start_time)` still names the same process (§6: liveness
+/// is decided by this pair only, never by the pid alone).
+pub fn same_process(pid: u32, start_time: u64) -> bool {
+    start_time_of(pid) == Some(start_time)
+}
+
+fn errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: fcntl on a descriptor this process owns.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn become_subreaper() -> io::Result<()> {
+    // SAFETY: prctl with constant integer arguments.
+    if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn signal_group(pgid: u32, signal: libc::c_int) {
+    let Ok(pgid) = libc::pid_t::try_from(pgid) else {
+        return;
+    };
+    // SAFETY: kill(2) on a negative pgid; the group was created for this child.
+    unsafe { libc::kill(-pgid, signal) };
+}
+
+/// One captured stream.
+struct Stream {
+    fd: Option<OwnedFd>,
+    kept: Vec<u8>,
+    truncated: bool,
+}
+
+impl Stream {
+    fn new(fd: Option<OwnedFd>) -> Stream {
+        Stream {
+            fd,
+            kept: Vec::new(),
+            truncated: false,
+        }
+    }
+
+    /// Read what is available without blocking. Closes the stream on EOF.
+    fn drain(&mut self, limit: usize) {
+        let Some(fd) = self.fd.as_ref().map(AsRawFd::as_raw_fd) else {
+            return;
+        };
+        let mut buf = [0u8; 65536];
+        loop {
+            // SAFETY: `buf` is a valid writable buffer of the given length.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                let n = usize::try_from(n).unwrap_or(0);
+                let room = limit.saturating_sub(self.kept.len());
+                let take = room.min(n);
+                self.kept.extend_from_slice(&buf[..take]);
+                if take < n {
+                    self.truncated = true;
+                }
+                continue;
+            }
+            if n == 0 {
+                self.fd = None;
+                return;
+            }
+            match errno() {
+                libc::EINTR => continue,
+                _ => return,
+            }
+        }
+    }
+}
+
+fn wait_readable(streams: &[&Stream], timeout_ms: libc::c_int) {
+    let mut fds: Vec<libc::pollfd> = streams
+        .iter()
+        .filter_map(|stream| stream.fd.as_ref())
+        .map(|fd| libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        })
+        .collect();
+    if fds.is_empty() {
+        std::thread::sleep(Duration::from_millis(
+            u64::try_from(timeout_ms).unwrap_or(0),
+        ));
+        return;
+    }
+    let count = libc::nfds_t::try_from(fds.len()).unwrap_or(0);
+    // SAFETY: `fds` is a valid array of `count` pollfd structures.
+    unsafe { libc::poll(fds.as_mut_ptr(), count, timeout_ms) };
+}
+
+/// The process group of the supervised child.
+struct Group {
+    pid: libc::pid_t,
+    pgid: u32,
+    status: Option<libc::c_int>,
+}
+
+impl Group {
+    /// Reap every exited member of the group (the child itself and
+    /// descendants re-parented to this subreaper).
+    fn reap(&mut self) {
+        let Ok(pgid) = libc::pid_t::try_from(self.pgid) else {
+            return;
+        };
+        if self.status.is_none() {
+            let mut status: libc::c_int = 0;
+            // SAFETY: waitpid on our own child with WNOHANG.
+            if unsafe { libc::waitpid(self.pid, &mut status, libc::WNOHANG) } == self.pid {
+                self.status = Some(status);
+            }
+        }
+        loop {
+            let mut status: libc::c_int = 0;
+            // SAFETY: waitpid on our own process group with WNOHANG.
+            let reaped = unsafe { libc::waitpid(-pgid, &mut status, libc::WNOHANG) };
+            if reaped > 0 {
+                if reaped == self.pid {
+                    self.status = Some(status);
+                }
+                continue;
+            }
+            if reaped < 0 && errno() == libc::EINTR {
+                continue;
+            }
+            return;
+        }
+    }
+
+    /// True once no process is left in the group.
+    fn empty(&self) -> bool {
+        let Ok(pgid) = libc::pid_t::try_from(self.pgid) else {
+            return true;
+        };
+        // SAFETY: signal 0 only checks for existence.
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        rc != 0 && errno() == libc::ESRCH
+    }
+}
+
+enum Phase {
+    Running,
+    Terminating {
+        term_at: Instant,
+        kill_at: Option<Instant>,
+    },
+}
+
+/// Spawn `command` in a new process group with captured output and
+/// supervise it to the end. `confine` runs in the child before `exec`.
+pub fn run<F>(mut command: Command, limits: Limits, confine: F) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    become_subreaper()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    // SAFETY: `confine` only issues system calls between fork and exec (see
+    // `backend::Prepared::confine_in_child`); it takes no locks and does not
+    // allocate on its success path.
+    unsafe { command.pre_exec(confine) };
+
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            return Ok(Outcome {
+                spawn_errno: Some(error.raw_os_error().unwrap_or(0)),
+                ..Outcome::default()
+            });
+        }
+    };
+    let started = Instant::now();
+    let pid = child.id();
+    // Read before any wait: the child is at worst an unreaped zombie here.
+    let start_time = start_time_of(pid);
+    let mut out = Stream::new(child.stdout.take().map(OwnedFd::from));
+    let mut err = Stream::new(child.stderr.take().map(OwnedFd::from));
+    for stream in [&out, &err] {
+        if let Some(fd) = &stream.fd {
+            set_nonblocking(fd.as_raw_fd())?;
+        }
+    }
+    let mut group = Group {
+        pid: libc::pid_t::try_from(pid).unwrap_or(libc::pid_t::MAX),
+        pgid: pid,
+        status: None,
+    };
+    let mut timed_out = false;
+    let mut unreaped = false;
+    let mut phase = Phase::Running;
+    loop {
+        out.drain(limits.output_limit);
+        err.drain(limits.output_limit);
+        group.reap();
+        let now = Instant::now();
+        match phase {
+            Phase::Running => {
+                if group.status.is_some() || now.duration_since(started) >= limits.timeout {
+                    timed_out = group.status.is_none();
+                    signal_group(group.pgid, libc::SIGTERM);
+                    phase = Phase::Terminating {
+                        term_at: now,
+                        kill_at: None,
+                    };
+                    continue;
+                }
+            }
+            Phase::Terminating { term_at, kill_at } => {
+                if group.status.is_some() && group.empty() {
+                    break;
+                }
+                match kill_at {
+                    None if now.duration_since(term_at) >= limits.grace => {
+                        signal_group(group.pgid, libc::SIGKILL);
+                        phase = Phase::Terminating {
+                            term_at,
+                            kill_at: Some(now),
+                        };
+                        continue;
+                    }
+                    Some(at) if now.duration_since(at) >= KILL_REAP_LIMIT => {
+                        unreaped = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        wait_readable(&[&out, &err], POLL_INTERVAL_MS);
+    }
+    out.drain(limits.output_limit);
+    err.drain(limits.output_limit);
+    // Never wait on the std handle: the child was reaped above.
+    drop(child);
+
+    let (exit_code, signal) = match group.status {
+        Some(status) if libc::WIFEXITED(status) => (Some(libc::WEXITSTATUS(status)), None),
+        Some(status) if libc::WIFSIGNALED(status) => (None, Some(libc::WTERMSIG(status))),
+        _ => (None, None),
+    };
+    Ok(Outcome {
+        pid: Some(pid),
+        pgid: Some(group.pgid),
+        start_time,
+        exit_code,
+        signal,
+        timed_out,
+        output_truncated: out.truncated || err.truncated,
+        spawn_errno: None,
+        unreaped,
+        stdout: out.kept,
+        stderr: err.kept,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_time_is_field_22_counted_after_the_command_name() {
+        let line = "4242 (fixture) odd) name) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
+        assert_eq!(parse_start_time(line), Some(987_654));
+        assert_eq!(parse_start_time("4242 (fixture) S 1"), None);
+        assert_eq!(parse_start_time("no parenthesis"), None);
+    }
+
+    #[test]
+    fn this_process_is_identified_by_pid_and_start_time() {
+        let pid = std::process::id();
+        let start = start_time_of(pid).expect("own stat");
+        assert!(same_process(pid, start));
+        assert!(!same_process(pid, start + 1));
+    }
+
+    #[test]
+    fn stream_keeps_at_most_the_limit_and_flags_truncation() {
+        use std::io::Write as _;
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        let fd = OwnedFd::from(reader);
+        set_nonblocking(fd.as_raw_fd()).expect("nonblocking");
+        writer.write_all(b"fixture-output").expect("write");
+        let mut stream = Stream::new(Some(fd));
+        stream.drain(7);
+        assert_eq!(stream.kept, b"fixture");
+        assert!(stream.truncated);
+        assert!(stream.fd.is_some(), "still open while the writer lives");
+        drop(writer);
+        stream.drain(7);
+        assert!(stream.fd.is_none(), "EOF closes the stream");
+
+        let (reader, mut writer) = std::io::pipe().expect("pipe");
+        writer.write_all(b"short").expect("write");
+        drop(writer);
+        let mut quiet = Stream::new(Some(OwnedFd::from(reader)));
+        quiet.drain(7);
+        assert_eq!(quiet.kept, b"short");
+        assert!(!quiet.truncated);
+    }
+}

@@ -1,17 +1,20 @@
 //! `af` — the single agentFlow binary (packaging r1 K1).
 //!
-//! Stage 1a scaffold: only `--version`, `kit assets --list` and
-//! `boundary --dump-constants` exist. Arguments match exactly; there is no
-//! prefix abbreviation. Anything else is a usage error (exit 2) that writes
-//! nothing to stdout.
+//! Stage 1a: `--version`, `kit assets --list`, `boundary --dump-constants`
+//! and `sandbox probe|exec` (PR 8) exist. Arguments match exactly; there is
+//! no prefix abbreviation. Anything else is a usage error (exit 2) that
+//! writes nothing to stdout.
 #![forbid(unsafe_code)]
 
+mod sandbox_cmd;
+
+use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants";
+const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants | af sandbox probe | af sandbox exec ...";
 
 enum Command {
     Version,
@@ -44,9 +47,32 @@ fn render(command: &Command) -> String {
     }
 }
 
+fn write_all(stdout: &str, stderr: &str, code: u8) -> ExitCode {
+    let _ = io::stderr().lock().write_all(stderr.as_bytes());
+    let mut out = io::stdout().lock();
+    match out.write_all(stdout.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::from(code),
+        Err(_) => ExitCode::from(1),
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
+    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if raw.first().is_some_and(|word| word == "sandbox") {
+        return match sandbox_cmd::parse(&raw[1..]) {
+            Ok(command) => {
+                let reply = sandbox_cmd::run(command);
+                write_all(&reply.stdout, &reply.stderr, reply.code)
+            }
+            Err(message) => write_all(
+                "",
+                &format!("af: {message}\nusage: {}\n", sandbox_cmd::USAGE),
+                2,
+            ),
+        };
+    }
+    let args: Vec<String> = raw
+        .iter()
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
     let Some(command) = parse(&args) else {

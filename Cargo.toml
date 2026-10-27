@@ -13,7 +13,10 @@ repository = "https://github.com/chonamdoo/agentFlow"
 [workspace.dependencies]
 af-boundary = { path = "crates/af-boundary" }
 af-install = { path = "crates/af-install" }
+af-sandbox = { path = "crates/af-sandbox" }
 include_dir = "=0.7.4"
+landlock = "=0.4.7"
+libc = "=0.2.186"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

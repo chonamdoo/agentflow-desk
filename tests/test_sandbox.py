@@ -148,7 +148,7 @@ def test_verify_cannot_read_credential_canaries_outside_the_enumerated_set(af_bi
     sibling = toolchain_root / "fixture-tool-other"
     pinned.mkdir(parents=True)
     sibling.mkdir(parents=True)
-    (pinned / "fixture-tool").write_text("fixture-pinned-tool", "utf-8")
+    (pinned / "fixture-tool").write_text("fixture-pinned-tool\n", "utf-8")
 
     canaries = {
         "ssh": layout.home / ".ssh" / "id_fixture",
