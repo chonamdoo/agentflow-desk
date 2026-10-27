@@ -58,7 +58,7 @@
 | L2 Landlock | `landlock` crate(ABI V1–V9 실측) + `pre_exec`(**unsafe**, fork 뒤 async-signal-safe 제약은 Python `preexec_fn`과 같음 — G14 수용) | ctypes syscall + `preexec_fn` | FFI | Rust 쪽 |
 | L3 제품 런타임 하한 | **없음**(static musl) | host Python ≥3.11 필요 | Node ≥22(Claude npm 요구와 동일) / Bun 바이너리 | Python 하한 잔존 |
 | L3 4등급 | (i) 파일 1(+생성 TS); (ii) 차단 요소 0 | (i) 런타임+launcher+hook; (ii) python integrity 예외 | (ii) node | (i) 2종 + (ii) python |
-| L4 `next()` 순수성 | crate 의존 그래프 + clippy `disallowed-*` | 규율 | 규율 | 경계 두 언어 |
+| L4 `next()` 순수성 | crate 의존 그래프 + af-core `#![no_std]`(IO가 컴파일되지 않음) | 규율 | 규율 | 경계 두 언어 |
 | L7 1단계 속도 | 느림(1a 수직 경로로 위험 조기 노출, §7) | 가장 빠름 | 빠름(저수준 막힘) | 두 툴체인·두 (i) 파일·API 버전·오류 전달·Python provisioning |
 | E4 구현 수 | 1 | 1 | 1 | 1(파서 중복은 **필연이 아님** — H1-3·G14 수용, r0 사유 철회) |
 
@@ -340,8 +340,7 @@ agentFlow/
   Cargo.toml                 # [workspace] members = crates/*, workspace.package.version = "2.0.0-alpha.0"
   Cargo.lock                 # 커밋
   rust-toolchain.toml        # channel = "stable" 고정 버전 (= MSRV)
-  deny.toml                  # cargo deny: licenses·advisories·bans(네트워크·async·tls crate 금지; af-core 의존 집합 제한)
-  clippy.toml                # disallowed-types/methods: af-core에 std::fs·std::env·std::time::SystemTime·std::process 금지
+  deny.toml                  # cargo deny: licenses·advisories·bans(네트워크·async·tls crate 전역 금지). crate별 의존 allow-list는 cargo deny가 표현 못 해 pytest 정책 guard가 담당
   crates/af-{core,git,boundary,sandbox,evidence,install,review,cli}/
   assets/                    # 바이너리 내장(include_dir): profiles/ skills/ templates/ compositions/{core-stage1/1.yaml,enabled.json,eval_status.json,registry.json} pricing.json host-templates/
   installer/install.sh       # Release 자산으로 배포(§3.2)
@@ -352,7 +351,7 @@ agentFlow/
 ```
 
 ### 6.2 crate 책임과 경계 guard
-- `af-core`: `next()`·ledger 레코드 타입(serde `deny_unknown_fields`)·hash chain·projection·render·그래프 해석기. **IO 금지**를 (1) `clippy.toml` `disallowed-types`/`disallowed-methods` + CI `clippy -D warnings`, (2) `deny.toml [bans]`로 `af-core`의 `[dependencies]`를 `serde·serde_json·sha2·hex·hmac`로 제한, (3) 보조 grep guard `test_package.py::test_af_core_has_no_io_access`(H1-7).
+- `af-core`: `next()`·ledger 레코드 타입(serde `deny_unknown_fields`)·hash chain·projection·render·그래프 해석기. **IO 금지**를 (1) `#![no_std]` + `extern crate alloc` + `#![forbid(unsafe_code)]`로 컴파일 단계에서 막고, (2) pytest 정책 guard `test_package.py::test_af_core_has_no_io_access`가 무조건 `#![no_std]`·`extern crate std` 부재·`include*!`/`env!`/`#[path]` 부재·build script 부재와, `[dependencies]` 및 모든 `target.*.dependencies` 테이블의 실제 패키지 이름이 allow-list(`serde·serde_json·sha2·hex·hmac`, `default-features = false`) 안인지 검사한다. (PR1 코드 리뷰에서 clippy `disallowed-*`·`deny.toml [bans]`·grep 안은 `Path::exists`·`UNIX_EPOCH.elapsed()`·`cfg(unix)` 의존으로 우회됨이 실측돼 대체.)
 - `af-git`(§7.2 env·관측 fail-closed·worktrees·보안 digest), `af-boundary`(셸 낱말 파서 #203·#373·2규칙·면제 집합 `{status,continue,run,start}`·이름 `{agent-flow,af}`·realpath bare 판정·own-abort·tripwire·stamp cache; `af boundary --dump-constants`로 black-box 열람), `af-sandbox`(landlock allow-list 2 profile·ABI probe·seatbelt·`pre_exec`·pgid·start_time), `af-evidence`(verify·test_first·spec·review·tree·integrity·provisioning), `af-install`(§5.1·relay·journal), `af-review`(launcher·pool·provenance), `af-cli`(서브커맨드·`hook <name>`·known subcommand 집합).
 
 ### 6.3 배포 자산 / 배포 제외
@@ -365,7 +364,7 @@ r0 표 그대로 + `installer/install.sh`는 Release 자산(바이너리 내장 
 ### 6.5 CI 잡
 | job | 내용 | required | 단계 |
 |---|---|---|---|
-| `rust` | `cargo fmt --check`·`clippy -D warnings`(clippy.toml)·`cargo deny check`·`cargo test`(unit·proptest) | 예 | 1a |
+| `rust` | `cargo fmt --check`·`clippy -D warnings`·`cargo deny check`·`cargo test`(unit·proptest) | 예 | 1a |
 | `build-linux-x64` | `x86_64-unknown-linux-musl` release 빌드, strip, 크기·기동 기록, 아티팩트 업로드 | 예 | 1a |
 | `python-minimum`(3.11)·`pytest-3.12`·`pytest-3.13` | pytest black-box guard 전체(`AF_BIN`=build 산출물), INV property 100 replay | 예(3.11) | 1a |
 | `landlock` | ubuntu-24.04 ABI probe + fixture reviewer `done` 경로(§20) | 예 | 1a |
