@@ -33,6 +33,18 @@ def make_repo(path: Path) -> Path:
     return lf.make_repo(path)
 
 
+def install_repo(af_bin: Path, path: Path, *args: str) -> Path:
+    """A fixture repository with an installation (design §14.1 v2.10.4: commands
+    other than the self-handled and recovery verbs need one). ``--ci`` registers
+    no host, so the checkout only gains ``.agent-flow/`` and the runtime root."""
+    repo = path if (path / ".git").exists() else make_repo(path)
+    result = subprocess.run([str(af_bin), "install", "--ci", *args], cwd=repo,
+                            env={"PATH": "/usr/bin:/bin", "HOME": str(repo.parent), "LC_ALL": "C"},
+                            capture_output=True, text=True, timeout=60, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return repo
+
+
 def common(leader: Path) -> Path:
     return leader / ".git"
 

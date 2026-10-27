@@ -21,6 +21,7 @@ from pathlib import Path
 
 import pytest
 
+import install_helpers as ih
 import ledger_fixture as lf
 
 
@@ -75,8 +76,9 @@ PROVIDER_BLOCKED = _blocked("provider_unavailable", category="overloaded", retry
 
 
 @pytest.fixture
-def repo(tmp_path: Path) -> Path:
-    return lf.make_repo(tmp_path / "repo")
+def repo(tmp_path: Path, af_bin: Path) -> Path:
+    # design §14.1 v2.10.4: replay/continue need an installation (fixture prep only).
+    return ih.install_repo(af_bin, tmp_path / "repo")
 
 
 # --- corruption never reads as empty ---------------------------------------------
@@ -334,7 +336,7 @@ def test_next_is_pure_under_conversation_records(af_bin: Path, tmp_path: Path):
     """
     run = lf.run_id(7)
     records = _purity_fixture()
-    first = lf.make_repo(tmp_path / "first")
+    first = ih.install_repo(af_bin, tmp_path / "first")
     (first / "sub" / "dir").mkdir(parents=True)
     lf.write_run(_common(first), run, records)
     linked = tmp_path / "linked"
@@ -342,6 +344,7 @@ def test_next_is_pure_under_conversation_records(af_bin: Path, tmp_path: Path):
 
     second = lf.make_repo(tmp_path / "second")
     lf.git(second, "-c", "user.name=x", "-c", "user.email=x@e", "commit", "-q", "--allow-empty", "-m", "other")
+    ih.install_repo(af_bin, second)
     lf.write_run(_common(second), run, records)
 
     fakebin = tmp_path / "fakebin"
@@ -702,11 +705,13 @@ def test_run_selector_accepts_only_a_full_uuidv7(af_bin: Path, repo: Path, args)
 def test_unknown_run_is_not_an_empty_run(af_bin: Path, repo: Path):
     """원장 #237 — 유지(없는 run을 빈·pre-entry 상태로 보고하지 않는다): 존재하지 않는 run은 rc 2·stdout 없음·생성 0."""
     run = lf.run_id(5)
+    before = _tree_state(_common(repo) / "agent-flow")
     for verb in ("replay", "continue"):
         result = _af(af_bin, repo, verb, "--run", run)
         assert result.returncode == 2
         assert result.stdout == ""
-    assert not (_common(repo) / "agent-flow").exists()
+    assert not lf.run_dir(_common(repo), run).exists()
+    assert _tree_state(_common(repo) / "agent-flow") == before
 
 
 # --- pure functions observed through replay ---------------------------------------

@@ -140,7 +140,9 @@ def test_install_writes_kit_json_schema_2_with_the_binary_copy_links_and_pins(
     assert kit["kit"]["version"] == workspace_version(repo)
     assert kit["kit"]["target"] == "x86_64-unknown-linux-musl"
     assert kit["kit"]["artifact_digest"] == sha256(af_bin)
-    assert kit["kit_origin"] == {"kind": "path", "path": str(af_bin.resolve()), "sha256": sha256(af_bin)}
+    assert kit["kit_origin"] == {"kind": "path", "path": str(af_bin.resolve()), "sha256": sha256(af_bin),
+                                 "version": workspace_version(repo)}
+    assert set(kit["kit"]["build"]) == {"commit", "rustc"}
     assert kit["root"] == {"leader": str(leader.resolve()), "common_dir": str(common)}
     binary = ih.installed_binary(leader)
     assert kit["binary"]["path"] == str(common / "agent-flow" / "kit" / "bin" / "af")
@@ -184,21 +186,27 @@ def test_install_pins_the_embedded_pricing_table_and_schema_digests(af_bin: Path
 
 
 @pytest.mark.parametrize("kind", ("plan", "handoff"))
-def test_plan_submit_schema_is_an_embedded_pinned_asset(repo: Path, run_af, tmp_path: Path, kind: str):
-    """원장 해당 없음 — product-gaps G-P5: `af plan|handoff schema`는 내장 schema와 digest를 출력하고 아무것도 쓰지 않는다."""
+def test_plan_submit_schema_is_an_embedded_pinned_asset(repo: Path, af_bin: Path, tmp_path: Path, kind: str):
+    """원장 해당 없음 — product-gaps G-P5: `af plan|handoff schema`는 내장 schema와 digest를 출력하고 아무것도 쓰지 않는다(설치본 없으면 rc 2, §14.1 v2.10.4)."""
     name = {"plan": "plan-submit", "handoff": "handoff"}[kind]
     path = repo / "assets" / "schemas" / f"{name}.schema.json"
-    result = run_af(kind, "schema")
+    bare = ih.make_repo(tmp_path / "bare")
+    missing = ih.run(af_bin, kind, "schema", cwd=bare, home=tmp_path)
+    assert missing.returncode == 2 and missing.stdout == ""
+    assert "installation could not be found" in missing.stderr
+    installed = ih.install_repo(af_bin, tmp_path / "installed")
+    before = ih.tree_state(tmp_path)
+    result = ih.run(af_bin, kind, "schema", cwd=installed, home=tmp_path)
     assert result.returncode == 0, result.stderr
     body = json.loads(result.stdout)
     assert body == {"name": name, "path": f"schemas/{name}.schema.json", "sha256": sha256(path),
                     "schema": json.loads(path.read_text("utf-8"))}
     schema = body["schema"]
     assert schema["type"] == "object" and schema["additionalProperties"] is False
-    assert list(tmp_path.iterdir()) == []
+    assert ih.tree_state(tmp_path) == before
     assert (repo / "assets" / "schemas" / "review-verdict.schema.json").is_file()
     for extra in (["schema", "x"], ["schemas"]):
-        assert run_af(kind, *extra).returncode == 2
+        assert ih.run(af_bin, kind, *extra, cwd=installed, home=tmp_path).returncode == 2
 
 
 def test_reinstall_updates_unedited_managed_files(af_bin: Path, leader: Path, home: Path):
@@ -235,16 +243,20 @@ def test_reinstall_upgrades_untouched_skill_and_keeps_user_edit(af_bin: Path, le
 
 
 def test_reinstall_never_launders_a_user_edit_into_the_record(af_bin: Path, leader: Path, home: Path):
-    """원장 #157 — 유지(기록과 다른 내용을 기록으로 승격하지 않고, 편집은 매 재설치 보존·1회 알림, 백업은 미러 트리 밖)."""
+    """원장 #157 — 유지(기록과 다른 내용을 기록으로 승격하지 않고, 편집은 매 재설치 보존·같은 편집은 1회만 알림(receipt 기록), 백업은 미러 트리 밖)."""
     ih.ok_install(af_bin, leader, home)
     target = leader / GENERIC
     recorded = ih.receipt(leader)["files"][GENERIC]
     target.write_bytes(b"id: generic\n# ours\n")
-    for _ in range(3):
+    for attempt in range(3):
         result = ih.ok_install(af_bin, leader, home)
         assert target.read_bytes() == b"id: generic\n# ours\n"
-        assert result.stdout.count(f"skipped (user-modified): {GENERIC}") == 1
+        assert result.stdout.count(f"skipped (user-modified): {GENERIC}") == (1 if attempt == 0 else 0)
         assert ih.receipt(leader)["files"][GENERIC] == recorded
+    target.write_bytes(b"id: generic\n# ours, again\n")
+    again = ih.ok_install(af_bin, leader, home)
+    assert again.stdout.count(f"skipped (user-modified): {GENERIC}") == 1
+    assert ih.receipt(leader)["files"][GENERIC] == recorded
     assert not list((leader / ".agent-flow" / "profiles").glob("*.bak*"))
     assert not (leader / ".agent-flow" / "backups").exists()
 
@@ -323,7 +335,8 @@ def test_install_keeps_full_runtime_profile_catalog_and_custom_profiles(af_bin: 
                                                                          run_af, repo: Path):
     """원장 #147 — 유지(내장 profile 카탈로그는 좁히지 않고 `generic`은 항상 깔린다; custom·local은 보존, 수정본 무백업 삭제 없음)."""
     catalog = sorted(p.stem for p in (repo / "assets" / "profiles").glob("*.yaml"))
-    listed = run_af("kit", "assets", "--list").stdout.splitlines()
+    other = ih.install_repo(af_bin, leader.parent / "other")
+    listed = ih.run(af_bin, "kit", "assets", "--list", cwd=other, home=home).stdout.splitlines()
     assert sorted(p[len("profiles/"):-len(".yaml")] for p in listed if p.startswith("profiles/")) == catalog
     assert {"generic", "python", "node", "typescript"} <= set(catalog)
 
@@ -672,6 +685,12 @@ def test_linked_worktree_hooks_resolve_only_the_leader_install(af_bin: Path, lea
 def test_run_start_refuses_when_home_cannot_be_determined(af_bin: Path, leader: Path, home: Path):
     """원장 #315 — 유지(HOME을 정할 수 없으면 상태 루트 없음; `status`는 runtime root만 읽어 통과·보고하고 install은 경고만 — `start` 정지는 PR 9).
 
+    Scope (PR 4): ``start`` does not exist yet, so this guard fixes the
+    judgement table and that the recovery and install paths never stop on
+    it. The half named in the guard's title — ``start`` stops before the
+    installation check with "home directory could not be determined" — is
+    handed to PR 9 (``feat/1-start-ws``), which must extend this test.
+
     packaging r1 §4.7: HOME unset or empty falls back to passwd; a relative
     HOME is "cannot be determined"; empty or relative XDG_STATE_HOME is
     ignored; a relative AGENT_FLOW_STATE_ROOT is an explicit error.
@@ -731,7 +750,11 @@ def test_active_run_blocks_install_before_any_project_write(af_bin: Path, leader
     assert result.returncode == 2 and f"active run {damaged}" in result.stderr
     assert f"active run {run}" not in result.stderr
     assert ih.tree_state(leader) == before
-    (lf.run_dir(common, damaged) / "aborted.json").write_text(json.dumps({"last_valid_hash": lf.GENESIS}))
+    damaged_bytes = ledger.read_bytes()
+    aborted = ih.run(af_bin, "abort", "--run", damaged, cwd=leader, home=home)
+    assert aborted.returncode == 0, aborted.stderr
+    assert json.loads(aborted.stdout)["action"] == "marker_written"
+    assert ledger.read_bytes() == damaged_bytes
     ih.ok_install(af_bin, leader, home)
 
 
@@ -753,9 +776,15 @@ def test_install_is_refused_while_any_run_is_active_and_stale_claims_do_not_coun
     assert claim.is_file()
 
     orphan = lf.run_id(4)
-    _active_claim(leader, orphan)
+    orphan_claim = _active_claim(leader, orphan)
     result = ih.install(af_bin, leader, home)
     assert result.returncode == 2 and f"active run {orphan}" in result.stderr
+    released = ih.run(af_bin, "abort", "--run", orphan, cwd=leader, home=home)
+    assert released.returncode == 0, released.stderr
+    assert json.loads(released.stdout) == {"run": orphan, "action": "claim_released", "appended": [],
+                                           "claim_released": True}
+    assert not orphan_claim.exists()
+    ih.ok_install(af_bin, leader, home)
 
 
 def test_v1_kit_json_is_refused_without_writes(af_bin: Path, leader: Path, home: Path):
@@ -779,6 +808,7 @@ def test_damaged_kit_json_stops_install_without_writes(af_bin: Path, leader: Pat
         before = ih.tree_state(leader)
         result = ih.install(af_bin, leader, home)
         assert result.returncode == 2 and "kit.json" in result.stderr
+        assert "af install --recover" in result.stderr
         assert ih.tree_state(leader) == before
         status = json.loads(ih.run(af_bin, "status", cwd=leader, home=home).stdout)
         assert status["install"]["state"] == "damaged"
@@ -869,8 +899,21 @@ def test_origin_and_wrapper_forward_argv_and_stdin_to_the_installed_binary(af_bi
     assert hooked.returncode == 0 and hooked.stderr == ""
     empty = ih.run(other, "hook", "spool-command-run", "--host", "claude", cwd=leader, home=home, stdin="")
     assert empty.returncode == 0 and "hook payload is not a JSON object" in empty.stderr
-    unknown = ih.run(other, "frobnicate", "--x", cwd=leader, home=home)
+    # argv contents and order reach the installed binary unchanged: the
+    # installed binary's usage error quotes them (the origin refuses rather
+    # than parse when there is no installation, so only a relay prints this).
+    unknown = ih.run(other, "frobnicate", "--x", "a b", "--", "-y", cwd=leader, home=home)
     assert unknown.returncode == 2 and unknown.stdout == ""
+    assert 'unknown or unsupported command: "frobnicate --x a b -- -y"' in unknown.stderr
+    run = lf.run_id(9)
+    lf.write_run(leader / ".git", run, lf.base_run())
+    relayed = ih.run(other, "replay", "--run", run, cwd=leader, home=home)
+    direct = ih.run(ih.installed_binary(leader), "replay", "--run", run, cwd=leader, home=home)
+    assert relayed.returncode == direct.returncode == 0, relayed.stderr
+    assert relayed.stdout == direct.stdout and json.loads(relayed.stdout)["run"] == run
+    bare = ih.make_repo(tmp_path / "bare")
+    refused = ih.run(other, "frobnicate", "--x", cwd=bare, home=home)
+    assert refused.returncode == 2 and "unknown or unsupported command" not in refused.stderr
 
 
 def test_installed_binary_delegates_install_to_the_recorded_kit_origin(af_bin: Path, leader: Path, home: Path,

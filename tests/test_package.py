@@ -109,6 +109,20 @@ def test_af_core_policy_accepts_a_pure_dependency_without_defaults(repo: Path, t
     assert af_core_policy.violations(crate, repo / "Cargo.toml") == []
 
 
+@pytest.fixture
+def run_af(af_bin: Path, tmp_path: Path):
+    """``af`` run inside an installed repository (design §14.1 v2.10.4: the
+    asset listing is not a self-handled command; fixture prep only)."""
+    import install_helpers as ih
+
+    installed = ih.install_repo(af_bin, tmp_path / "installed")
+
+    def run(*args: str):
+        return ih.run(af_bin, *args, cwd=installed, home=tmp_path)
+
+    return run
+
+
 def _assets_tree(repo: Path) -> list[str]:
     root = repo / "assets"
     return sorted(
