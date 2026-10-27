@@ -2,26 +2,33 @@
 //! §20.2 PR 8).
 //!
 //! - [`profile`]: the verify and reviewer profiles as pure data.
-//! - [`backend`]: the Landlock capability probe (ABI >= 2), ruleset
-//!   construction and the `pre_exec` confinement (`PR_SET_NO_NEW_PRIVS` +
-//!   `landlock_restrict_self`).
-//! - [`supervise`]: process group, `(pid, start_time)`, timeout SIGTERM ->
-//!   5 s -> SIGKILL, reap, output limit independent of the exit status.
+//! - [`backend`]: the Landlock capability probe (ABI >= 3, scope from 6),
+//!   ruleset construction and the `pre_exec` confinement (capability drop,
+//!   `PR_SET_NO_NEW_PRIVS`, `landlock_restrict_self`).
+//! - [`protect`]: pre-launch refusal of host configuration links into the
+//!   writable set (#321).
+//! - [`supervise`]: `setsid`, `(pid, start_time)`, timeout SIGTERM -> 5 s ->
+//!   SIGKILL, subreaper cleanup of descendants that left the group, output
+//!   limit independent of the exit status.
 //!
 //! There is no unconfined fallback: without a backend nothing is launched.
+//! The confinement bounds filesystem access (and, with ABI >= 6, signals
+//! and abstract sockets); see [`backend`] for what it does not mediate.
 
 pub mod backend;
 pub mod profile;
+pub mod protect;
 pub mod supervise;
 
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Command;
 
-pub use backend::{Backend, PrepareError, REQUIRED_ABI, launchable, probe};
+pub use backend::{Backend, PrepareError, REQUIRED_ABI, SCOPE_ABI, launchable, probe};
 pub use profile::{
     Profile, ProfileKind, ReviewerPaths, SystemView, VerifyPaths, reviewer_profile, verify_profile,
 };
+pub use protect::{Conflict, launchable_checked};
 pub use supervise::{KILL_GRACE, Limits, Outcome, same_process};
 
 /// Why a sandboxed execution did not start.
@@ -29,6 +36,8 @@ pub use supervise::{KILL_GRACE, Limits, Outcome, same_process};
 pub enum ExecError {
     /// No Landlock backend (or ABI below the minimum).
     Unavailable(Backend),
+    /// A protected host configuration name resolves into the writable set.
+    Protected(Conflict),
     Prepare(PrepareError),
     Io(std::io::Error),
 }
@@ -43,6 +52,7 @@ impl std::fmt::Display for ExecError {
                 ),
                 None => write!(f, "sandbox backend unavailable: landlock not supported"),
             },
+            ExecError::Protected(conflict) => write!(f, "{conflict}"),
             ExecError::Prepare(error) => write!(f, "{error}"),
             ExecError::Io(error) => write!(f, "sandbox supervision: {error}"),
         }
@@ -69,22 +79,29 @@ pub fn system_view() -> SystemView {
     }
 }
 
-/// Run `argv` confined by `profile` under supervision.
+/// Run `argv` confined by `profile` under supervision. `protected_parents`
+/// are the directories whose host configuration names must not resolve into
+/// the profile's writable set (refused before anything runs).
 pub fn execute(
     backend: Backend,
     profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
     argv: &[OsString],
     limits: Limits,
 ) -> Result<Outcome, ExecError> {
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
+    protect::check(protected_parents, &profile.writable_roots()).map_err(ExecError::Protected)?;
     let Some((program, args)) = argv.split_first() else {
         return Err(ExecError::Io(std::io::Error::other("empty argv")));
     };
-    let mut prepared = backend::prepare(profile).map_err(ExecError::Prepare)?;
+    let mut prepared = backend::prepare(backend, profile).map_err(ExecError::Prepare)?;
     let mut command = Command::new(program);
     command.args(args).current_dir(&profile.cwd);
+    for (key, value) in &profile.env {
+        command.env(key, value);
+    }
     supervise::run(command, limits, move || prepared.confine_in_child()).map_err(ExecError::Io)
 }
 
@@ -146,9 +163,10 @@ pub fn probe_json(backend: Backend) -> String {
         "null"
     };
     format!(
-        "{{\"abi\": {}, \"backend\": {name}, \"launchable_profiles\": [{}], \"required_abi\": {REQUIRED_ABI}}}",
+        "{{\"abi\": {}, \"backend\": {name}, \"launchable_profiles\": [{}], \"required_abi\": {REQUIRED_ABI}, \"scope\": {}}}",
         json_opt(backend.abi()),
         profiles.join(", "),
+        backend.scope(),
     )
 }
 
@@ -160,7 +178,7 @@ pub fn outcome_json(kind: ProfileKind, backend: Backend, outcome: &Outcome) -> S
     format!(
         concat!(
             "{{\"abi\": {}, \"exit_code\": {}, \"output_truncated\": {}, \"pgid\": {}, ",
-            "\"pid\": {}, \"profile\": \"{}\", \"signal\": {}, \"spawn_error\": {}, ",
+            "\"pid\": {}, \"profile\": \"{}\", \"scope\": {}, \"signal\": {}, \"spawn_error\": {}, ",
             "\"start_time\": {}, \"stderr\": {}, \"stdout\": {}, \"timed_out\": {}, \"unreaped\": {}}}"
         ),
         json_opt(backend.abi()),
@@ -169,6 +187,7 @@ pub fn outcome_json(kind: ProfileKind, backend: Backend, outcome: &Outcome) -> S
         json_opt(outcome.pgid),
         json_opt(outcome.pid),
         kind.name(),
+        backend.scope(),
         json_opt(outcome.signal),
         json_opt(spawn_error),
         json_opt(outcome.start_time),
@@ -186,16 +205,20 @@ mod tests {
     #[test]
     fn probe_without_backend_lists_no_launchable_profile() {
         assert_eq!(
-            probe_json(Backend::Unavailable { abi: None }),
-            "{\"abi\": null, \"backend\": null, \"launchable_profiles\": [], \"required_abi\": 2}"
+            probe_json(backend::classify_abi(0)),
+            "{\"abi\": null, \"backend\": null, \"launchable_profiles\": [], \"required_abi\": 3, \"scope\": false}"
         );
         assert_eq!(
-            probe_json(Backend::Unavailable { abi: Some(1) }),
-            "{\"abi\": 1, \"backend\": null, \"launchable_profiles\": [], \"required_abi\": 2}"
+            probe_json(backend::classify_abi(2)),
+            "{\"abi\": 2, \"backend\": null, \"launchable_profiles\": [], \"required_abi\": 3, \"scope\": false}"
         );
         assert_eq!(
-            probe_json(Backend::Landlock { abi: 7 }),
-            "{\"abi\": 7, \"backend\": \"landlock\", \"launchable_profiles\": [\"reviewer\", \"verify\"], \"required_abi\": 2}"
+            probe_json(backend::classify_abi(4)),
+            "{\"abi\": 4, \"backend\": \"landlock\", \"launchable_profiles\": [\"reviewer\", \"verify\"], \"required_abi\": 3, \"scope\": false}"
+        );
+        assert_eq!(
+            probe_json(backend::classify_abi(7)),
+            "{\"abi\": 7, \"backend\": \"landlock\", \"launchable_profiles\": [\"reviewer\", \"verify\"], \"required_abi\": 3, \"scope\": true}"
         );
     }
 
@@ -211,13 +234,10 @@ mod tests {
             grace: KILL_GRACE,
             output_limit: 16,
         };
-        let result = execute(
-            Backend::Unavailable { abi: None },
-            &profile,
-            &["/bin/true".into()],
-            limits,
-        );
-        assert!(matches!(result, Err(ExecError::Unavailable(_))));
+        for unavailable in [backend::classify_abi(0), backend::classify_abi(2)] {
+            let result = execute(unavailable, &profile, &[], &["/bin/true".into()], limits);
+            assert!(matches!(result, Err(ExecError::Unavailable(_))));
+        }
     }
 
     #[test]

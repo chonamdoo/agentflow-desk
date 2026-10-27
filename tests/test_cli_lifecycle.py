@@ -183,7 +183,7 @@ def test_descendants_that_left_the_process_group_are_killed_and_reaped(af_bin: P
     script = "\n".join(
         [
             f"setsid sleep 120 & printf '%s' \"$!\" > '{pids}/fixture-a'",
-            f"setsid sh -c \"sleep 1; printf fixture-leaked > '{late}'\" & printf '%s' \"$!\" > '{pids}/fixture-b'",
+            f"setsid sh -c \"sleep 2.5; printf fixture-leaked > '{late}'\" & printf '%s' \"$!\" > '{pids}/fixture-b'",
             f"/usr/bin/python3 -I -c '{ESCAPE_SETPGID}' & printf '%s' \"$!\" > '{pids}/fixture-c'",
             "sleep 0.3",
             "sleep 30" if ending == "timeout" else "exit 4",
@@ -198,5 +198,5 @@ def test_descendants_that_left_the_process_group_are_killed_and_reaped(af_bin: P
     for pid in escaped:
         assert _proc_entry_gone(pid), pid
     assert _session_or_group_members(escaped) == []
-    time.sleep(1.5)
+    time.sleep(3)
     assert not late.exists()

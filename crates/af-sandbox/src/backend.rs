@@ -3,9 +3,17 @@
 //!
 //! Everything that can fail or allocate (opening rule paths, creating the
 //! ruleset, adding rules) happens in the supervisor before `fork`. The child
-//! side between `fork` and `exec` only makes system calls: open `/proc/self`
-//! and add that one rule, `prctl(PR_SET_NO_NEW_PRIVS)`, and
-//! `landlock_restrict_self`.
+//! side between `fork` and `exec` only makes system calls: drop every
+//! capability, open `/proc/self` and add that one rule,
+//! `prctl(PR_SET_NO_NEW_PRIVS)`, and `landlock_restrict_self`.
+//!
+//! What the backend mediates (§9 v2.10.2): filesystem access beneath the
+//! profile's rules (ABI >= 3, including `truncate(2)`), and with ABI >= 6
+//! signals and abstract unix sockets towards processes outside the sandbox.
+//! It does **not** mediate pathname unix socket `connect` (a same-uid daemon
+//! socket stays reachable), network access, or — below ABI 6 — signals and
+//! abstract sockets; the probe shows that as `scope: false`. Claims about
+//! "no writes outside" are about filesystem writes only.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -13,14 +21,18 @@ use std::path::Path;
 
 use landlock::{
     ABI, Access as _, AccessFs, BitFlags, PathBeneath, PathFd, PathFdError, Ruleset,
-    RulesetAttr as _, RulesetCreated, RulesetCreatedAttr as _, RulesetError, RulesetStatus,
+    RulesetAttr as _, RulesetCreated, RulesetCreatedAttr as _, RulesetError, RulesetStatus, Scope,
 };
 
 use crate::profile::{Access, Profile};
 
-/// Minimum Landlock ABI (`[추정]` in §9: ABI 2 adds `REFER`, which closes
-/// rename and link across hierarchies).
-pub const REQUIRED_ABI: u32 = 2;
+/// Minimum Landlock ABI (§9 v2.10.2): ABI 3 adds `TRUNCATE`; below it a
+/// protected file can be emptied with `truncate(2)`, so ABI < 3 is the same
+/// as no backend.
+pub const REQUIRED_ABI: u32 = 3;
+
+/// First ABI with scopes (`Signal`, `AbstractUnixSocket`).
+pub const SCOPE_ABI: u32 = 6;
 
 /// The ABI whose filesystem rights the rulesets request. Rights newer than
 /// the running kernel are dropped by the crate's best-effort compatibility;
@@ -51,6 +63,12 @@ impl Backend {
             Backend::Landlock { abi } => Some(abi),
             Backend::Unavailable { abi } => abi,
         }
+    }
+
+    /// Whether signal and abstract-socket scoping is enforced. `false` is a
+    /// display only; it never makes the backend unavailable (§9 (b)).
+    pub fn scope(self) -> bool {
+        matches!(self, Backend::Landlock { abi } if abi >= SCOPE_ABI)
     }
 }
 
@@ -92,9 +110,15 @@ pub fn launchable<T>(backend: Backend, candidates: Vec<T>) -> Vec<T> {
     }
 }
 
+/// Rights never granted anywhere (§9 v2.10.2 (a)): creating character or
+/// block devices, and device ioctl (TIOCSTI and friends).
+fn never_granted() -> BitFlags<AccessFs> {
+    AccessFs::MakeChar | AccessFs::MakeBlock | AccessFs::IoctlDev
+}
+
 fn rights(access: Access, is_dir: bool) -> BitFlags<AccessFs> {
     let read = AccessFs::from_read(TARGET_ABI);
-    let all = AccessFs::from_all(TARGET_ABI);
+    let all = AccessFs::from_all(TARGET_ABI) & !never_granted();
     let wanted = match access {
         Access::Read => read,
         Access::ReadWrite => all,
@@ -152,12 +176,16 @@ fn absent_on_this_host(error: &io::Error) -> bool {
 }
 
 /// Open every rule path and build the ruleset (supervisor side).
-pub fn prepare(profile: &Profile) -> Result<Prepared, PrepareError> {
-    let mut ruleset = Ruleset::default()
+pub fn prepare(backend: Backend, profile: &Profile) -> Result<Prepared, PrepareError> {
+    let mut unscoped = Ruleset::default()
         .handle_access(AccessFs::from_all(TARGET_ABI))
-        .map_err(ruleset_error)?
-        .create()
         .map_err(ruleset_error)?;
+    if backend.scope() {
+        unscoped = unscoped
+            .scope(Scope::Signal | Scope::AbstractUnixSocket)
+            .map_err(ruleset_error)?;
+    }
+    let mut ruleset = unscoped.create().map_err(ruleset_error)?;
     for rule in &profile.rules {
         let shown = rule.path.display().to_string();
         let fd = match PathFd::new(&rule.path) {
@@ -239,11 +267,63 @@ fn add_proc_self_rule(ruleset_fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// `struct __user_cap_header_struct` / `__user_cap_data_struct`.
+#[repr(C)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+
+/// Drop every capability: bounding set (needs CAP_SETPCAP; skipped without
+/// it), ambient set, and the effective/permitted/inheritable sets.
+fn drop_capabilities() -> io::Result<()> {
+    for cap in 0..64 {
+        // SAFETY: prctl with integer arguments; EINVAL/EPERM are expected.
+        unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+    }
+    // SAFETY: as above.
+    unsafe {
+        libc::prctl(
+            libc::PR_CAP_AMBIENT,
+            libc::PR_CAP_AMBIENT_CLEAR_ALL,
+            0,
+            0,
+            0,
+        )
+    };
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: both structures live on this stack frame with the UAPI layout.
+    let rc = unsafe { libc::syscall(libc::SYS_capset, std::ptr::addr_of!(header), data.as_ptr()) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Prepared {
     /// Confine the calling process. Runs in the child between `fork` and
     /// `exec`: only system calls, no allocation on the success path.
     pub fn confine_in_child(&mut self) -> io::Result<()> {
         let failed = || io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO);
+        drop_capabilities().map_err(|_| failed())?;
         if self.proc_self {
             let raw = self.raw_ruleset.as_ref().ok_or_else(failed)?.as_raw_fd();
             add_proc_self_rule(raw).map_err(|_| failed())?;
@@ -270,19 +350,30 @@ mod tests {
         assert_eq!(classify_abi(-1), Backend::Unavailable { abi: None });
         assert_eq!(classify_abi(0), Backend::Unavailable { abi: None });
         assert_eq!(classify_abi(1), Backend::Unavailable { abi: Some(1) });
-        assert_eq!(classify_abi(2), Backend::Landlock { abi: 2 });
+        assert_eq!(classify_abi(2), Backend::Unavailable { abi: Some(2) });
+        assert_eq!(classify_abi(3), Backend::Landlock { abi: 3 });
         assert_eq!(classify_abi(7), Backend::Landlock { abi: 7 });
+    }
+
+    #[test]
+    fn scope_is_shown_from_abi_6_and_never_refuses() {
+        assert!(!classify_abi(3).scope());
+        assert!(!classify_abi(5).scope());
+        assert!(classify_abi(5).is_available());
+        assert!(classify_abi(6).scope());
+        assert!(!classify_abi(2).scope());
     }
 
     #[test]
     fn no_backend_means_an_empty_launchable_list() {
         let candidates = vec!["fixture-reviewer-a", "fixture-reviewer-b"];
         assert!(launchable(Backend::Unavailable { abi: None }, candidates.clone()).is_empty());
-        assert!(launchable(Backend::Unavailable { abi: Some(1) }, candidates.clone()).is_empty());
-        assert_eq!(
-            launchable(Backend::Landlock { abi: 2 }, candidates.clone()),
-            candidates
+        assert!(launchable(classify_abi(1), candidates.clone()).is_empty());
+        assert!(
+            launchable(classify_abi(2), candidates.clone()).is_empty(),
+            "ABI 2 cannot stop truncate(2)"
         );
+        assert_eq!(launchable(classify_abi(3), candidates.clone()), candidates);
     }
 
     #[test]
@@ -295,6 +386,12 @@ mod tests {
         assert!(device.contains(AccessFs::WriteFile) && device.contains(AccessFs::Truncate));
         let write = rights(Access::ReadWrite, true);
         assert!(write.contains(AccessFs::Refer) && write.contains(AccessFs::MakeSym));
+        for access in [Access::Read, Access::ReadWrite, Access::Device] {
+            for is_dir in [true, false] {
+                assert!((rights(access, is_dir) & never_granted()).is_empty());
+            }
+        }
+        assert!(AccessFs::from_all(TARGET_ABI).contains(never_granted()));
     }
 
     #[test]

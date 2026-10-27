@@ -1,15 +1,24 @@
 //! Process supervision (design §6, §9; ledger #31·#186·#390).
 //!
-//! The child runs in its own process group (`pgid == pid`) and is named by
-//! `(pid, start_time)`. On timeout the whole group gets SIGTERM, then
-//! SIGKILL after the grace (5 s). When the child exits by itself the rest of
-//! its group is terminated the same way. The supervisor is a child
-//! subreaper, so orphaned descendants are re-parented to it and reaped
-//! before [`run`] returns: no member of the group is alive or a zombie when
-//! the outcome is reported. Output beyond the per-stream limit is drained
-//! and discarded; the truncation flag never changes the exit status or
-//! `timed_out`. A descendant that leaves the group (`setsid`/`setpgid`) is
-//! not waited for, and its pipe ends do not hold the supervisor.
+//! The child calls `setsid()` before `exec`: it leads a new session and
+//! process group (`sid == pgid == pid`) and has no controlling terminal
+//! (§9 v2.10.2 (a)). It is named by `(pid, start_time)`. On timeout the
+//! whole group gets SIGTERM, then SIGKILL after the grace (5 s). When the
+//! child exits by itself the rest of its group is terminated the same way.
+//!
+//! The supervisor is a child subreaper (§9 (d)): orphaned descendants are
+//! re-parented to it. After the group is gone it enumerates its remaining
+//! children in `/proc` (`ppid == self`) — descendants that left the group
+//! with `setsid`/`setpgid`, re-parented once their parent died — and
+//! SIGKILLs and reaps them until none is left. If any process is still
+//! there after the reap limit the outcome says `unreaped: true`; cleanup is
+//! never reported as complete when it is not.
+//!
+//! Precondition: the supervising process has no other children while
+//! [`run`] is active (the `af` CLI supervises one command per process).
+//!
+//! Output beyond the per-stream limit is drained and discarded; the
+//! truncation flag never changes the exit status or `timed_out`.
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
@@ -59,6 +68,55 @@ pub struct Outcome {
 pub fn parse_start_time(stat: &str) -> Option<u64> {
     let rest = &stat[stat.rfind(')')? + 1..];
     rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Parse the parent pid (field 4) out of a `/proc/<pid>/stat` line.
+pub fn parse_ppid(stat: &str) -> Option<u32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// Pids whose parent is this process (including unreaped zombies).
+fn own_children() -> Vec<libc::pid_t> {
+    let me = std::process::id();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                .ok()
+                .and_then(|stat| parse_ppid(&stat))
+                == Some(me)
+        })
+        .filter_map(|pid| libc::pid_t::try_from(pid).ok())
+        .collect()
+}
+
+/// Kill and reap every remaining child (descendants that left the group
+/// and were re-parented here). Returns false if some are left at the limit.
+fn kill_remaining_children(limit: Duration) -> bool {
+    let deadline = Instant::now() + limit;
+    loop {
+        let children = own_children();
+        if children.is_empty() {
+            return true;
+        }
+        for pid in &children {
+            // SAFETY: kill/waitpid on our own children.
+            unsafe {
+                libc::kill(*pid, libc::SIGKILL);
+                let mut status: libc::c_int = 0;
+                libc::waitpid(*pid, &mut status, libc::WNOHANG);
+            }
+        }
+        if Instant::now() >= deadline {
+            return own_children().is_empty();
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// The start time of a live (or not yet reaped) process.
@@ -231,9 +289,9 @@ enum Phase {
     },
 }
 
-/// Spawn `command` in a new process group with captured output and
-/// supervise it to the end. `confine` runs in the child before `exec`.
-pub fn run<F>(mut command: Command, limits: Limits, confine: F) -> io::Result<Outcome>
+/// Spawn `command` in a new session with captured output and supervise it
+/// to the end. `confine` runs in the child after `setsid()`, before `exec`.
+pub fn run<F>(mut command: Command, limits: Limits, mut confine: F) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
@@ -241,12 +299,18 @@ where
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .process_group(0);
-    // SAFETY: `confine` only issues system calls between fork and exec (see
-    // `backend::Prepared::confine_in_child`); it takes no locks and does not
-    // allocate on its success path.
-    unsafe { command.pre_exec(confine) };
+        .stderr(Stdio::piped());
+    // SAFETY: between fork and exec this only issues system calls: setsid()
+    // and `confine` (see `backend::Prepared::confine_in_child`), which takes
+    // no locks and does not allocate on its success path.
+    unsafe {
+        command.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            confine()
+        })
+    };
 
     let mut child = match command.spawn() {
         Ok(child) => child,
@@ -316,6 +380,9 @@ where
         }
         wait_readable(&[&out, &err], POLL_INTERVAL_MS);
     }
+    if !kill_remaining_children(KILL_REAP_LIMIT) {
+        unreaped = true;
+    }
     out.drain(limits.output_limit);
     err.drain(limits.output_limit);
     // Never wait on the std handle: the child was reaped above.
@@ -351,6 +418,8 @@ mod tests {
         assert_eq!(parse_start_time(line), Some(987_654));
         assert_eq!(parse_start_time("4242 (fixture) S 1"), None);
         assert_eq!(parse_start_time("no parenthesis"), None);
+        assert_eq!(parse_ppid(line), Some(1));
+        assert_eq!(parse_ppid("7 (a) b) R 42 7"), Some(42));
     }
 
     #[test]

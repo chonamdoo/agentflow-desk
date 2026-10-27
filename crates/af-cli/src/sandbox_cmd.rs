@@ -14,7 +14,7 @@ use af_sandbox::{Limits, ProfileKind, ReviewerPaths, VerifyPaths};
 pub const DEFAULT_TIMEOUT_MS: u64 = 60_000;
 pub const DEFAULT_OUTPUT_LIMIT: usize = 1 << 20;
 
-pub const USAGE: &str = "af sandbox probe | af sandbox exec --profile verify|reviewer --checkout DIR --scratch DIR (--cache DIR [--toolchain-dir DIR]... | --provider-state DIR) [--timeout-ms N] [--output-limit BYTES] -- ARGV...";
+pub const USAGE: &str = "af sandbox probe | af sandbox exec --profile verify|reviewer --checkout DIR --scratch DIR (--cache DIR [--toolchain-dir DIR]... | --provider-state DIR) [--protect-parent DIR]... [--timeout-ms N] [--output-limit BYTES] -- ARGV...";
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum SandboxCommand {
@@ -30,6 +30,9 @@ pub struct ExecRequest {
     pub cache: Option<PathBuf>,
     pub provider_state: Option<PathBuf>,
     pub toolchain_dirs: Vec<PathBuf>,
+    /// Parents whose host configuration names must not resolve into the
+    /// writable set (HOME, leader, worktree; §9 v2.10.2 (e)).
+    pub protect_parents: Vec<PathBuf>,
     pub timeout_ms: u64,
     pub output_limit: usize,
     pub argv: Vec<OsString>,
@@ -86,6 +89,7 @@ fn parse_exec(args: &[OsString]) -> Result<ExecRequest, String> {
     let mut cache = None;
     let mut provider_state = None;
     let mut toolchain_dirs = Vec::new();
+    let mut protect_parents = Vec::new();
     let mut timeout_ms = None;
     let mut output_limit = None;
     let mut index = 0;
@@ -113,6 +117,7 @@ fn parse_exec(args: &[OsString]) -> Result<ExecRequest, String> {
             "--cache" => set_once(&mut cache, name, directory(value)?)?,
             "--provider-state" => set_once(&mut provider_state, name, directory(value)?)?,
             "--toolchain-dir" => toolchain_dirs.push(directory(value)?),
+            "--protect-parent" => protect_parents.push(directory(value)?),
             "--timeout-ms" => set_once(&mut timeout_ms, name, positive::<u64>(name, value)?)?,
             "--output-limit" => {
                 set_once(&mut output_limit, name, positive::<usize>(name, value)?)?;
@@ -152,6 +157,7 @@ fn parse_exec(args: &[OsString]) -> Result<ExecRequest, String> {
         cache,
         provider_state,
         toolchain_dirs,
+        protect_parents,
         timeout_ms: timeout_ms.unwrap_or(DEFAULT_TIMEOUT_MS),
         output_limit: output_limit.unwrap_or(DEFAULT_OUTPUT_LIMIT),
         argv,
@@ -189,6 +195,7 @@ pub fn run(command: SandboxCommand) -> Reply {
     run_dirs.extend(request.cache.iter());
     run_dirs.extend(request.provider_state.iter());
     run_dirs.extend(request.toolchain_dirs.iter());
+    run_dirs.extend(request.protect_parents.iter());
     if let Some(missing) = run_dirs.iter().find(|dir| !dir.is_dir()) {
         return usage_error(&format!("not a directory: {}", missing.display()));
     }
@@ -213,7 +220,13 @@ pub fn run(command: SandboxCommand) -> Reply {
         grace: af_sandbox::KILL_GRACE,
         output_limit: request.output_limit,
     };
-    match af_sandbox::execute(backend, &profile, &request.argv, limits) {
+    match af_sandbox::execute(
+        backend,
+        &profile,
+        &request.protect_parents,
+        &request.argv,
+        limits,
+    ) {
         Ok(outcome) => Reply {
             code: 0,
             stdout: format!(
@@ -258,12 +271,22 @@ mod tests {
     #[test]
     fn exec_parses_a_verify_request_with_defaults() {
         let mut args = VERIFY.to_vec();
-        args.extend(["--toolchain-dir", "/t", "--", "/bin/sh", "-c", "true"]);
+        args.extend([
+            "--toolchain-dir",
+            "/t",
+            "--protect-parent",
+            "/h",
+            "--",
+            "/bin/sh",
+            "-c",
+            "true",
+        ]);
         let Ok(SandboxCommand::Exec(request)) = parse(&words(&args)) else {
             panic!("expected exec");
         };
         assert_eq!(request.kind, ProfileKind::Verify);
         assert_eq!(request.toolchain_dirs, [PathBuf::from("/t")]);
+        assert_eq!(request.protect_parents, [PathBuf::from("/h")]);
         assert_eq!(request.timeout_ms, DEFAULT_TIMEOUT_MS);
         assert_eq!(request.output_limit, DEFAULT_OUTPUT_LIMIT);
         assert_eq!(request.argv, words(&["/bin/sh", "-c", "true"]));

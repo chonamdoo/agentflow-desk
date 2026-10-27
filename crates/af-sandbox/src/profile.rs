@@ -5,6 +5,9 @@
 //! unwritable, and a rule cannot carve a denial out of an allowed subtree
 //! (§9 "열거 밖 경로에만 성립"). Building a profile reads nothing; the caller
 //! supplies the names that exist under `/` and `/etc` ([`SystemView`]).
+//!
+//! The rules bound filesystem access only; what they do not cover (pathname
+//! unix socket `connect`, network) is listed in [`crate::backend`].
 
 use std::path::{Path, PathBuf};
 
@@ -66,6 +69,8 @@ pub struct Profile {
     pub proc_self: bool,
     /// Working directory of the child.
     pub cwd: PathBuf,
+    /// Environment variables the profile sets on top of the inherited ones.
+    pub env: Vec<(String, String)>,
 }
 
 /// Top-level names that exist under `/` and `/etc` on this host.
@@ -100,7 +105,8 @@ pub struct ReviewerPaths {
 pub const VERIFY_SYSTEM_DIRS: [&str; 3] = ["/bin", "/sbin", "/usr"];
 
 /// `/etc` entries of the verify read set (§9 v2.10 `[추정: 1a 실측으로 가감]`).
-/// `python3*` is expanded against [`SystemView::etc_entries`].
+/// `python3*` is expanded against [`SystemView::etc_entries`]. `gitconfig`
+/// stays out; verify sets [`VERIFY_ENV`] instead (§9 v2.10.2 (f)).
 pub const VERIFY_ETC_ENTRIES: [&str; 15] = [
     "alternatives",
     "ca-certificates",
@@ -118,6 +124,9 @@ pub const VERIFY_ETC_ENTRIES: [&str; 15] = [
     "ssl",
     "timezone",
 ];
+
+/// Environment the verify profile sets (§9 v2.10.2 (f)).
+pub const VERIFY_ENV: [(&str, &str); 1] = [("GIT_CONFIG_NOSYSTEM", "1")];
 
 /// Device files both profiles may read and write (file-level rules).
 pub const DEVICE_FILES: [&str; 6] = [
@@ -206,6 +215,10 @@ pub fn verify_profile(paths: &VerifyPaths, view: &SystemView) -> Profile {
         rules,
         proc_self: true,
         cwd: paths.checkout.clone(),
+        env: VERIFY_ENV
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect(),
     }
 }
 
@@ -222,6 +235,19 @@ pub fn reviewer_profile(paths: &ReviewerPaths) -> Profile {
         rules,
         proc_self: false,
         cwd: paths.checkout.clone(),
+        env: Vec::new(),
+    }
+}
+
+impl Profile {
+    /// The run paths this profile can write (read-write rules on required
+    /// paths; device files and `/dev/shm` are not run paths).
+    pub fn writable_roots(&self) -> Vec<PathBuf> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.required && rule.access == Access::ReadWrite)
+            .map(|rule| rule.path.clone())
+            .collect()
     }
 }
 
@@ -241,6 +267,7 @@ mod tests {
             ]),
             etc_entries: names(&[
                 "credstore",
+                "gitconfig",
                 "group",
                 "hostname",
                 "ld.so.cache",
@@ -306,6 +333,19 @@ mod tests {
         }
         assert!(profile.proc_self);
         assert_eq!(profile.cwd, PathBuf::from("/run/fixture/checkout"));
+        assert!(!paths.contains(&"/etc/gitconfig"));
+        assert_eq!(
+            profile.env,
+            [("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned())]
+        );
+        assert_eq!(
+            profile.writable_roots(),
+            [
+                PathBuf::from("/run/fixture/checkout"),
+                PathBuf::from("/run/fixture/cache"),
+                PathBuf::from("/run/fixture/scratch")
+            ]
+        );
     }
 
     #[test]
