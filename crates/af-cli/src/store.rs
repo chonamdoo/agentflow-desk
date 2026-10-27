@@ -210,13 +210,19 @@ impl RunDir {
         }
     }
 
-    fn replace_ledger(&self, _lock: &RunLock, bytes: &[u8]) -> io::Result<()> {
-        let (name, fd) = self.exclusive_temp(LEDGER)?;
+    fn replace_ledger(&self, lock: &RunLock, bytes: &[u8]) -> io::Result<()> {
+        self.replace_file(lock, LEDGER, bytes)
+    }
+
+    /// Replace the run-dir file `target` with `bytes` under the run lock
+    /// (staging + fsync + rename + dir fsync).
+    fn replace_file(&self, _lock: &RunLock, target: &str, bytes: &[u8]) -> io::Result<()> {
+        let (name, fd) = self.exclusive_temp(target)?;
         let result = (|| -> io::Result<()> {
             let mut file = File::from(fd);
             file.write_all(bytes)?;
             file.sync_all()?;
-            renameat(&self.dir, name.as_str(), &self.dir, LEDGER)?;
+            renameat(&self.dir, name.as_str(), &self.dir, target)?;
             fsync(&self.dir)?;
             Ok(())
         })();
@@ -224,6 +230,17 @@ impl RunDir {
             let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
         }
         result
+    }
+
+    /// Whether the run dir holds `name` (no symlink following).
+    pub fn has(&self, name: &str) -> bool {
+        statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+    }
+
+    /// Write a sidecar next to the ledger (never the ledger itself: INV-6).
+    pub fn write_sidecar(&self, lock: &RunLock, name: &str, bytes: &[u8]) -> io::Result<()> {
+        assert!(name != LEDGER && name != LOCK && name != LOCK_ANCHOR);
+        self.replace_file(lock, name, bytes)
     }
 
     /// `append(record, expected_prev_hash)`: seal `unsealed` as the next

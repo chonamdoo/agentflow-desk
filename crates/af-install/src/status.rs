@@ -1,18 +1,50 @@
 //! `af status` — read-only report of the installation and the runs
-//! (design §6 `status`: no writes, no observation facts; packaging r1 §4.2:
-//! it also runs from the origin when the installation is missing or
-//! damaged, reading only the runtime root).
+//! (design §6 `status`: no writes, no observation facts; §14.1: it also
+//! runs from the origin when the installation is missing or damaged,
+//! reading only the runtime root).
 //!
 //! The run projection of the start PR (claims, bindings, `next_command`)
-//! extends this report; this stage reports the install state, the state
-//! root judgement and each run's ledger Decision.
+//! extends this report; this stage reports the install state, the hook
+//! integrity surface (`hook_integrity`, §14.1 v2.10.4), the state root
+//! judgement and each run's ledger Decision.
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::kitjson::{Installed, Layout};
-use crate::{active, kitjson, launcher, state_root, target};
+use crate::kitjson::{Installed, KitRecord, Layout};
+use crate::{active, claude, kitjson, launcher, state_root, target};
+
+/// Why the registered hooks cannot be trusted (empty = ok).
+pub fn hook_integrity(layout: &Layout, record: &KitRecord) -> Vec<String> {
+    let mut problems = Vec::new();
+    if let Err(e) = launcher::verify_binary(record) {
+        problems.push(format!("binary: {e}"));
+    }
+    if let Some(reg) = record.value["host_registrations"].get("claude") {
+        let recorded = reg.get("digest").and_then(Value::as_str).unwrap_or("");
+        let settings = crate::fsutil::read_regular(&layout.leader.join(claude::SETTINGS))
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        match settings {
+            None => problems.push(format!("{} is missing or not JSON", claude::SETTINGS)),
+            Some(value) => {
+                let digest = claude::projection_digest(&claude::managed_projection(
+                    &value,
+                    &record.binary_path(),
+                ));
+                if digest != recorded {
+                    problems.push(format!(
+                        "{}: managed hook entries differ from the recorded registration",
+                        claude::SETTINGS
+                    ));
+                }
+            }
+        }
+    }
+    problems
+}
 
 pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
     let location = af_git::locate(cwd).map_err(|e| e.to_string())?;
@@ -21,8 +53,15 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
         .ok_or_else(|| format!("{}: unsupported repository layout", common.display()))?;
     let layout = Layout::new(&leader, &common);
     let (install, invocation) = match kitjson::read(&layout) {
-        Installed::Missing => (json!({"state": "missing"}), "origin"),
-        Installed::Damaged(detail) => (json!({"state": "damaged", "detail": detail}), "origin"),
+        Installed::Missing => (
+            json!({"state": "missing", "hook_integrity": null}),
+            "origin",
+        ),
+        Installed::Damaged(detail) => (
+            json!({"state": "damaged", "detail": detail,
+                   "hook_integrity": {"state": "failed", "detail": ["kit.json is damaged"]}}),
+            "origin",
+        ),
         Installed::Present(record) => {
             let binary = match launcher::verify_binary(&record) {
                 Ok(_) => "verified",
@@ -30,19 +69,35 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
                 Err(_) => "mismatch",
             };
             let journal = crate::install::read_journal(&layout);
-            let pending = match &journal {
-                Ok(Some(j)) => j.get("state").and_then(Value::as_str) != Some("committed"),
-                Ok(None) => false,
-                Err(_) => true,
+            let receipt = crate::install::read_receipt(&layout);
+            let pending = matches!(&journal, Ok(Some(j)) if !j.committed);
+            let damaged = journal.is_err() || receipt.is_err();
+            let state = if damaged {
+                "damaged"
+            } else if pending {
+                "recovery_pending"
+            } else {
+                "installed"
             };
+            let problems = hook_integrity(&layout, &record);
             let mut body = json!({
-                "state": if pending { "recovery_pending" } else { "installed" },
+                "state": state,
                 "generation": record.generation(),
                 "version": record.version(),
                 "binary": binary,
+                "hook_integrity": if problems.is_empty() {
+                    json!({"state": "ok"})
+                } else {
+                    json!({"state": "failed", "detail": problems})
+                },
             });
-            if pending && let Ok(Some(j)) = &journal {
-                body["pending_generation"] = j.get("generation").cloned().unwrap_or(Value::Null);
+            if let Ok(Some(j)) = &journal
+                && pending
+            {
+                body["pending_generation"] = json!(j.generation);
+            }
+            if let (Err(e), _) | (_, Err(e)) = (&journal, &receipt) {
+                body["detail"] = json!(e);
             }
             let invocation = if launcher::running_installed(&record) {
                 "installed"
@@ -66,6 +121,7 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
                 "claim": r.claim,
                 "stale_claim": r.stale_claim(),
                 "tail": r.tail,
+                "abort_marker": r.abort_marker,
                 "decision": r.decision.map(|d| serde_json::to_value(d).expect("Decision serialises")),
             })
         })

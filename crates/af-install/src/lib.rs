@@ -16,6 +16,7 @@ pub mod fsutil;
 pub mod install;
 pub mod kitjson;
 pub mod launcher;
+pub mod records;
 pub mod skills;
 pub mod state_root;
 pub mod status;
@@ -29,48 +30,77 @@ use include_dir::{Dir, DirEntry, include_dir};
 
 use kitjson::{Installed, KitRecord, Layout};
 
-/// The installation this process is running from, when it is the
-/// recorded installed binary (`<common>/agent-flow/kit/bin/af`).
-pub fn installed_self() -> Option<KitRecord> {
+/// The installation whose `kit/bin/af` this process runs, if any: the
+/// record next to the executable (`None` when this is not a kit binary).
+pub fn self_installation() -> Option<Installed> {
     let exe = std::fs::read_link("/proc/self/exe").ok()?;
-    let kit = exe.parent()?.parent()?;
-    if kit.file_name()? != "kit" {
+    let bin = exe.parent()?;
+    let kit = bin.parent()?;
+    if bin.file_name()? != "bin" || kit.file_name()? != "kit" || exe.file_name()? != "af" {
         return None;
     }
-    let bytes = fsutil::read_regular(&kit.join("kit.json")).ok()??;
-    let record = KitRecord::parse(&bytes).ok()?;
-    launcher::running_installed(&record).then_some(record)
+    let json = kit.join("kit.json");
+    match fsutil::read_regular(&json) {
+        Ok(None) => Some(Installed::Damaged(
+            "kit.json is missing next to the installed binary".into(),
+        )),
+        Ok(Some(bytes)) => Some(match KitRecord::parse(&bytes) {
+            Ok(record) => Installed::Present(record),
+            Err(e) => Installed::Damaged(format!("kit.json: {e}")),
+        }),
+        Err(e) => Some(Installed::Damaged(format!("kit.json: {e}"))),
+    }
 }
 
-/// What the origin does with a command run in `cwd` (packaging r1 §4.2).
+/// What a command other than the self-handled ones does (packaging r1
+/// §4.2, design §14.1 v2.10.4).
 pub enum Relay {
-    /// No installation to hand over to (or this process is it): run here.
+    /// This process is the installed binary and it verifies: run here.
     Here,
     /// Execute the verified installed binary through this fd.
     Exec(File, PathBuf),
-    /// The installation is damaged or does not verify.
+    /// No installation was found (outside a repository, or not installed).
+    NotFound(String),
+    /// The installation is damaged or does not verify — including the
+    /// installed binary called directly (same fd checks, never the inode
+    /// alone).
     Unverified(String),
 }
 
 pub fn relay(cwd: &Path) -> Relay {
-    let Ok(common) = af_git::common_dir(cwd) else {
-        return Relay::Here;
+    if let Some(own) = self_installation() {
+        return match own {
+            Installed::Present(record) => {
+                if !launcher::running_installed(&record) {
+                    Relay::Unverified("this binary is not the recorded installed binary".into())
+                } else {
+                    match launcher::verify_binary(&record) {
+                        Ok(_) => Relay::Here,
+                        Err(why) => Relay::Unverified(why),
+                    }
+                }
+            }
+            Installed::Damaged(why) => Relay::Unverified(why),
+            Installed::Missing => Relay::Unverified("kit.json is missing".into()),
+        };
+    }
+    let common = match af_git::common_dir(cwd) {
+        Ok(c) => c,
+        Err(e) => return Relay::NotFound(e.to_string()),
     };
     let Some(leader) = target::leader_of(&common) else {
-        return Relay::Here;
+        return Relay::NotFound(format!(
+            "{}: unsupported repository layout",
+            common.display()
+        ));
     };
     match kitjson::read(&Layout::new(&leader, &common)) {
-        Installed::Missing => Relay::Here,
+        Installed::Missing => Relay::NotFound(format!("no installation in {}", leader.display())),
         Installed::Damaged(why) => Relay::Unverified(why),
-        Installed::Present(record) => {
-            if launcher::running_installed(&record) {
-                return Relay::Here;
-            }
-            match launcher::verify_binary(&record) {
-                Ok(file) => Relay::Exec(file, record.binary_path()),
-                Err(why) => Relay::Unverified(why),
-            }
-        }
+        Installed::Present(record) => match launcher::verify_binary(&record) {
+            Ok(file) => Relay::Exec(file, record.binary_path()),
+            Err(why) => Relay::Unverified(why),
+        },
     }
 }
 

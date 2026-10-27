@@ -107,6 +107,7 @@ enum Command {
     LauncherAsBare(String),
     Replay(String),
     Continue(String),
+    Abort(String),
     Install(Vec<String>),
     Status,
     Schema(&'static str),
@@ -136,11 +137,16 @@ fn is_dir_shorthand(args: &[String]) -> bool {
         && (first == "." || first == ".." || first.contains('/') || Path::new(first).is_dir())
 }
 
+/// `hook <name> [--host <host>]`; `--host` only on the two recorders
+/// (packaging r1 §4.2: bind-host-worktree, spool-command-run).
 fn is_hook(words: &[&str]) -> bool {
     match words {
         ["hook", name] => HOOK_NAMES.contains(name),
         ["hook", name, "--host", host] => {
-            HOOK_NAMES.contains(name) && ["claude", "codex", "omp"].contains(host)
+            af_install::claude::HOOKS
+                .iter()
+                .any(|h| h.name == *name && h.host_flag)
+                && ["claude", "codex", "omp"].contains(host)
         }
         _ => false,
     }
@@ -162,6 +168,7 @@ fn parse(args: &[String]) -> Option<Command> {
         }
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
         ["continue", "--run", id] if is_uuidv7(id) => Some(Command::Continue((*id).to_owned())),
+        ["abort", "--run", id] if is_uuidv7(id) => Some(Command::Abort((*id).to_owned())),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
         ["status"] => Some(Command::Status),
@@ -287,10 +294,26 @@ fn delegate_install(record: &af_install::kitjson::KitRecord, args: &[String]) ->
     if kind == "ephemeral" {
         return unavailable("is an ephemeral (npx) copy");
     }
-    let file = match af_install::fsutil::open_nofollow(Path::new(path)) {
+    let mut file = match af_install::fsutil::open_nofollow(Path::new(path)) {
         Ok(file) => file,
         Err(_) => return unavailable("is not available"),
     };
+    // The origin is kit-owned: its bytes must still be the recorded ones and
+    // its version must not be below the installed kit (§4.2, §32.6).
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err()
+        || Some(af_core::ledger::sha256_hex(&bytes).as_str())
+            != record.str_at("kit_origin", "sha256")
+    {
+        return unavailable("no longer holds the recorded bytes");
+    }
+    let origin_version = record
+        .str_at("kit_origin", "version")
+        .and_then(inst::version_key);
+    let installed_version = inst::version_key(record.version());
+    if origin_version.is_none() || origin_version < installed_version {
+        return unavailable("is older than the installed kit (or has no recorded version)");
+    }
     let same = std::fs::metadata("/proc/self/exe")
         .ok()
         .zip(file.metadata().ok())
@@ -315,8 +338,22 @@ fn install(args: &[String]) -> Outcome {
         Ok(Parsed::Run(opts)) => opts,
         Err(e) => return Err((format!("install: {e}"), 2)),
     };
-    if let Some(record) = af_install::installed_self() {
-        return delegate_install(&record, args);
+    match af_install::self_installation() {
+        Some(af_install::kitjson::Installed::Present(record))
+            if af_install::launcher::running_installed(&record) =>
+        {
+            return delegate_install(&record, args);
+        }
+        Some(_) => {
+            return Err((
+                "install: this installed binary cannot read its installation record; run \
+                 `agent-flow-kit install --recover` from the origin (install.sh or npm) — nothing \
+                 was written"
+                    .to_owned(),
+                2,
+            ));
+        }
+        None => {}
     }
     let cwd = cwd()?;
     let exe =
@@ -450,10 +487,138 @@ fn continue_run(run: &str) -> Outcome {
     Err(("ledger tail kept moving; nothing appended".to_owned(), 1))
 }
 
+fn aborted_record(run: &str) -> Map<String, Value> {
+    let uid = rustix::process::getuid().as_raw();
+    // The principal derivation of design §13 arrives with the start PR; a CI
+    // environment is recorded as such, everything else as the human at the
+    // terminal (the CLI cannot see a chat session).
+    let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    let (kind, channel) = if ci { ("ci", "ci") } else { ("human", "chat") };
+    let record = json!({
+        "ts": now_rfc3339(),
+        "type": "run.aborted",
+        "run": run,
+        "actor": {"kind": "controller", "user": {"uid": uid}},
+        "payload": {
+            "authorized_by": {"kind": kind, "channel": channel},
+            "recorded_by": {"kind": "controller"},
+        },
+        "schema": af_core::record::SCHEMA,
+    });
+    match record {
+        Value::Object(map) => map,
+        _ => unreachable!("built as an object"),
+    }
+}
+
+/// `abort --run <id>` (design §6·§14.1; the origin path of §20.2 PR 4).
+///
+/// A readable ledger whose run has not ended gets `run.aborted` (CAS
+/// append). A damaged ledger is never modified (INV-6): its bytes are kept
+/// as `ledger.corrupt.jsonl` and the sidecar terminal marker
+/// `aborted.json{last_valid_hash}` is written under the run lock. The claim
+/// `.agent-flow/runs/<id>/active` is released in every case.
+fn abort(run: &str) -> Outcome {
+    let cwd = cwd()?;
+    let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
+    let leader = af_install::target::leader_of(&common).ok_or_else(|| {
+        (
+            format!("{}: unsupported repository layout", common.display()),
+            2,
+        )
+    })?;
+    let claim = leader
+        .join(".agent-flow")
+        .join("runs")
+        .join(run)
+        .join("active");
+    let has_claim = std::fs::symlink_metadata(&claim).is_ok();
+    let mut appended = Vec::new();
+    let action = match RunDir::open(&common, run) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if !has_claim {
+                return Err((format!("no such run: {run}"), 2));
+            }
+            "claim_released"
+        }
+        Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
+        Ok(dir) => {
+            let mut action = "";
+            for _ in 0..64 {
+                let bytes = dir
+                    .read_ledger()
+                    .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+                let read = af_core::read(&bytes, run);
+                if read.error.is_some() {
+                    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+                    if dir.has("aborted.json") {
+                        action = "already_aborted";
+                        break;
+                    }
+                    let bytes = dir
+                        .read_ledger()
+                        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+                    let read = af_core::read(&bytes, run);
+                    if !dir.has("ledger.corrupt.jsonl") {
+                        dir.write_sidecar(&lock, "ledger.corrupt.jsonl", &bytes)
+                            .map_err(|e| (format!("cannot archive the ledger: {e}"), 1))?;
+                    }
+                    let marker = json!({
+                        "run": run,
+                        "last_valid_hash": read.ledger.tail_hash(),
+                        "valid_records": read.ledger.records.len(),
+                        "corrupt": true,
+                        "archive": "ledger.corrupt.jsonl",
+                        "ts": now_rfc3339(),
+                    });
+                    dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
+                        .map_err(|e| (format!("cannot write aborted.json: {e}"), 1))?;
+                    action = "marker_written";
+                    break;
+                }
+                let ended = read
+                    .ledger
+                    .records
+                    .last()
+                    .is_some_and(|r| r.kind == "run.done" || r.kind == "run.aborted");
+                if ended {
+                    action = "already_ended";
+                    break;
+                }
+                match dir.append(aborted_record(run), read.ledger.tail_hash()) {
+                    Ok(seq) => {
+                        appended.push(seq);
+                        action = "recorded";
+                        break;
+                    }
+                    Err(AppendError::Conflict) => continue,
+                    Err(AppendError::Io(e)) => return Err((format!("cannot append: {e}"), 1)),
+                }
+            }
+            if action.is_empty() {
+                return Err(("ledger tail kept moving; nothing appended".to_owned(), 1));
+            }
+            action
+        }
+    };
+    let mut released = false;
+    if has_claim {
+        std::fs::remove_file(&claim).map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
+        released = true;
+    }
+    Ok((
+        line(
+            &json!({"run": run, "action": action, "appended": appended, "claim_released": released}),
+        ),
+        0,
+    ))
+}
+
 fn run(command: &Command) -> Outcome {
     match command {
         Command::Replay(run) => replay(run),
         Command::Continue(run) => continue_run(run),
+        Command::Abort(run) => abort(run),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
         Command::Status => status(),
@@ -471,11 +636,13 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
-    if relayable(&args)
-        && let Ok(cwd) = std::env::current_dir()
-    {
-        match af_install::relay(&cwd) {
-            af_install::Relay::Here => {}
+    if relayable(&args) {
+        let relay = match std::env::current_dir() {
+            Ok(cwd) => af_install::relay(&cwd),
+            Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
+        };
+        let (word, why) = match relay {
+            af_install::Relay::Here => ("", String::new()),
             af_install::Relay::Exec(file, path) => {
                 let error = exec_fd(&file, &argv0, &raw[1..]);
                 let _ = writeln!(
@@ -485,15 +652,26 @@ fn main() -> ExitCode {
                 );
                 return ExitCode::from(1);
             }
-            af_install::Relay::Unverified(why) => {
-                if !RECOVERY.contains(&args[0].as_str()) {
-                    let _ = writeln!(
-                        io::stderr().lock(),
-                        "af: installation could not be verified: {why} \
-                         (only `status` and `abort` run; repair with `agent-flow-kit install`)"
-                    );
-                    return ExitCode::from(2);
-                }
+            af_install::Relay::NotFound(why) => ("found", why),
+            af_install::Relay::Unverified(why) => ("verified", why),
+        };
+        if !word.is_empty() {
+            if args[0] == "hook" {
+                // A hook never blocks the host on an integrity failure (#203,
+                // §14.1 v2.10.4): no judgement, exit 0, one stderr line.
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af hook: installation could not be {word} ({why}); no judgement made — see `af status` (hook_integrity)"
+                );
+                return ExitCode::SUCCESS;
+            }
+            if !RECOVERY.contains(&args[0].as_str()) {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af: installation could not be {word}: {why} (only `status`, `abort` and \
+                     `install` run; repair with `af install` or `af install --recover`)"
+                );
+                return ExitCode::from(2);
             }
         }
     }

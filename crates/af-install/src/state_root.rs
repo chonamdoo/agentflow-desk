@@ -15,6 +15,8 @@ pub struct Env {
     pub home: Option<String>,
     pub xdg_state_home: Option<String>,
     pub state_root: Option<String>,
+    /// `PATH`, the toolchain and provider candidate search path.
+    pub path: Option<String>,
 }
 
 impl Env {
@@ -24,6 +26,7 @@ impl Env {
             home: var("HOME"),
             xdg_state_home: var("XDG_STATE_HOME"),
             state_root: var("AGENT_FLOW_STATE_ROOT"),
+            path: var("PATH"),
         }
     }
 }
@@ -92,6 +95,7 @@ mod tests {
             home: home.map(str::to_owned),
             xdg_state_home: xdg.map(str::to_owned),
             state_root: root.map(str::to_owned),
+            path: None,
         }
     }
 

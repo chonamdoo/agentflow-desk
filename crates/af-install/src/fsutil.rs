@@ -1,14 +1,25 @@
-//! Filesystem primitives of the install transaction (packaging r1 §5.1 (7)):
-//! staging file + rename + file and directory fsync, never through a
-//! symlink.
+//! Filesystem primitives of the install transaction (packaging r1 §5.1 (7),
+//! design §14.1 v2.10.4).
+//!
+//! Every write is bound to a directory fd: a [`Root`] is opened once and each
+//! path below it is walked component by component with
+//! `openat(O_DIRECTORY|O_NOFOLLOW)`, so a parent replaced by a symlink after
+//! the plan fails the walk instead of redirecting the write. Files are
+//! replaced by an `O_EXCL|O_NOFOLLOW` staging file, fsync, `renameat` in the
+//! same directory fd and a directory fsync. [`Root::write_checked`] re-reads
+//! the current bytes through the same directory fd right before the write
+//! and refuses when they are not the bytes the plan saw.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::OFlags;
+use rustix::fs::{
+    AtFlags, Mode, OFlags, fchmod, fstat, fsync, mkdirat, openat, renameat, symlinkat, unlinkat,
+};
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -39,58 +50,8 @@ pub fn read_regular(path: &Path) -> io::Result<Option<Vec<u8>>> {
     }
     let mut file = open_nofollow(path)?;
     let mut bytes = Vec::new();
-    io::Read::read_to_end(&mut file, &mut bytes)?;
+    file.read_to_end(&mut bytes)?;
     Ok(Some(bytes))
-}
-
-fn sync_dir(dir: &Path) -> io::Result<()> {
-    File::open(dir)?.sync_all()
-}
-
-fn staging_name(path: &Path) -> io::Result<PathBuf> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("path has no parent"))?;
-    let name = path
-        .file_name()
-        .ok_or_else(|| io::Error::other("path has no file name"))?
-        .to_string_lossy();
-    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
-    Ok(parent.join(format!(".{name}.af-staging.{}.{n}", std::process::id())))
-}
-
-/// Replace `path` with `bytes` atomically: `O_EXCL|O_NOFOLLOW` staging
-/// file, fsync, rename, directory fsync.
-pub fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
-    let staging = staging_name(path)?;
-    let result = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(mode)
-            .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
-            .open(&staging)?;
-        file.write_all(bytes)?;
-        file.set_permissions(fs::Permissions::from_mode(mode))?;
-        file.sync_all()?;
-        fs::rename(&staging, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&staging);
-    }
-    result?;
-    sync_dir(path.parent().expect("checked above"))
-}
-
-/// Replace `link` with a symlink to `target` atomically.
-pub fn symlink_atomic(target: &Path, link: &Path) -> io::Result<()> {
-    let staging = staging_name(link)?;
-    symlink(target, &staging)?;
-    if let Err(e) = fs::rename(&staging, link) {
-        let _ = fs::remove_file(&staging);
-        return Err(e);
-    }
-    sync_dir(link.parent().expect("checked above"))
 }
 
 /// The first existing component of `base/rel` (below `base`) that is a
@@ -110,31 +71,243 @@ pub fn unsafe_component(base: &Path, rel: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Create `base/rel` and its missing parents (each component must not be
-/// a symlink), mode `mode` for the ones created.
-pub fn ensure_dirs(base: &Path, rel: &Path, mode: u32) -> io::Result<()> {
-    let mut current = base.to_path_buf();
-    for part in rel.components() {
-        current.push(part.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => {
-                return Err(io::Error::other(format!(
-                    "{} is not a directory",
-                    current.display()
-                )));
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                fs::create_dir(&current)?;
-                fs::set_permissions(&current, fs::Permissions::from_mode(mode))?;
-                if let Some(parent) = current.parent() {
-                    sync_dir(parent)?;
-                }
-            }
-            Err(e) => return Err(e),
+/// A write refused because the target is not what the plan read.
+pub const CHANGED: &str = "changed since the plan";
+
+#[cfg(test)]
+pub mod faults {
+    //! Crash injection for unit tests: the Nth durable mutation (counted
+    //! from 1) fails before it happens, as if the process died there.
+    use std::cell::Cell;
+    thread_local! {
+        pub static FAIL_AT: Cell<Option<usize>> = const { Cell::new(None) };
+        pub static COUNT: Cell<usize> = const { Cell::new(0) };
+    }
+    pub fn arm(at: Option<usize>) {
+        FAIL_AT.with(|f| f.set(at));
+        COUNT.with(|c| c.set(0));
+    }
+    pub fn count() -> usize {
+        COUNT.with(Cell::get)
+    }
+}
+
+fn mutation() -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let n = faults::COUNT.with(|c| {
+            c.set(c.get() + 1);
+            c.get()
+        });
+        if faults::FAIL_AT.with(|f| f.get()) == Some(n) {
+            return Err(io::Error::other("injected crash"));
         }
     }
     Ok(())
+}
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+fn name_of(rel: &Path) -> io::Result<(PathBuf, String)> {
+    let parent = rel.parent().unwrap_or(Path::new("")).to_path_buf();
+    let name = rel
+        .file_name()
+        .ok_or_else(|| io::Error::other("path has no file name"))?
+        .to_string_lossy()
+        .into_owned();
+    Ok((parent, name))
+}
+
+fn symlinked(path: &Path) -> io::Error {
+    io::Error::other(format!(
+        "{} is a symlink or not a directory (refusing to write through it)",
+        path.display()
+    ))
+}
+
+/// A directory whose descendants are written only through fds.
+pub struct Root {
+    fd: OwnedFd,
+    path: PathBuf,
+}
+
+impl Root {
+    pub fn open(path: &Path) -> io::Result<Root> {
+        let fd = rustix::fs::open(path, DIR_FLAGS, Mode::empty())?;
+        Ok(Root {
+            fd,
+            path: path.to_path_buf(),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The fd of `rel` (a directory), walked without following symlinks;
+    /// missing components are created (`mode`) when `create`.
+    fn dir(&self, rel: &Path, create: Option<u32>) -> io::Result<OwnedFd> {
+        let mut fd = rustix::io::dup(&self.fd)?;
+        let mut walked = self.path.clone();
+        for part in rel.components() {
+            let Component::Normal(name) = part else {
+                return Err(io::Error::other("unexpected path component"));
+            };
+            walked.push(name);
+            let next = match openat(&fd, name, DIR_FLAGS, Mode::empty()) {
+                Ok(next) => next,
+                Err(rustix::io::Errno::NOENT) if create.is_some() => {
+                    mutation()?;
+                    match mkdirat(&fd, name, Mode::from_raw_mode(create.unwrap_or(0o755))) {
+                        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                    fsync(&fd)?;
+                    openat(&fd, name, DIR_FLAGS, Mode::empty()).map_err(|e| match e {
+                        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => symlinked(&walked),
+                        other => other.into(),
+                    })?
+                }
+                Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                    return Err(symlinked(&walked));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            fd = next;
+        }
+        Ok(fd)
+    }
+
+    pub fn ensure_dir(&self, rel: &Path, mode: u32) -> io::Result<()> {
+        self.dir(rel, Some(mode)).map(drop)
+    }
+
+    fn read_in(dir: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let fd = match openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP) => {
+                return Err(io::Error::other(format!("{name} is a symlink")));
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if !rustix::fs::FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
+            return Err(io::Error::other(format!("{name} is not a regular file")));
+        }
+        let mut bytes = Vec::new();
+        File::from(fd).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    /// The bytes of `rel` read through the walked directory fd.
+    pub fn read(&self, rel: &Path) -> io::Result<Option<Vec<u8>>> {
+        let (parent, name) = name_of(rel)?;
+        match self.dir(&parent, None) {
+            Ok(dir) => Self::read_in(&dir, &name),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn staging(dir: &OwnedFd, name: &str, mode: u32) -> io::Result<(String, OwnedFd)> {
+        loop {
+            let staging = format!(
+                ".{name}.af-staging.{}.{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            match openat(
+                dir,
+                staging.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(mode),
+            ) {
+                Ok(fd) => return Ok((staging, fd)),
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// Replace `rel` with `bytes`. `expect` is the digest the plan saw
+    /// (`Some(None)` = absent); a different current state refuses with
+    /// [`CHANGED`] and writes nothing.
+    pub fn write_checked(
+        &self,
+        rel: &Path,
+        bytes: &[u8],
+        mode: u32,
+        expect: Option<Option<&str>>,
+    ) -> io::Result<()> {
+        let (parent, name) = name_of(rel)?;
+        let dir = self.dir(&parent, Some(0o755))?;
+        if let Some(expected) = expect {
+            let current = Self::read_in(&dir, &name)?;
+            let digest = current.as_deref().map(sha256_hex);
+            if digest.as_deref() != expected {
+                return Err(io::Error::other(format!("{}: {CHANGED}", rel.display())));
+            }
+        }
+        mutation()?;
+        let (staging, fd) = Self::staging(&dir, &name, mode)?;
+        let result = (|| -> io::Result<()> {
+            let mut file = File::from(fd);
+            file.write_all(bytes)?;
+            fchmod(&file, Mode::from_raw_mode(mode))?;
+            file.sync_all()?;
+            renameat(&dir, staging.as_str(), &dir, name.as_str())?;
+            fsync(&dir)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = unlinkat(&dir, staging.as_str(), AtFlags::empty());
+        }
+        result
+    }
+
+    pub fn write(&self, rel: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+        self.write_checked(rel, bytes, mode, None)
+    }
+
+    /// Replace `rel` with a symlink to `target`.
+    pub fn symlink(&self, target: &Path, rel: &Path) -> io::Result<()> {
+        let (parent, name) = name_of(rel)?;
+        let dir = self.dir(&parent, Some(0o755))?;
+        mutation()?;
+        let staging = format!(
+            ".{name}.af-staging.{}.{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        symlinkat(target, &dir, staging.as_str())?;
+        if let Err(e) = renameat(&dir, staging.as_str(), &dir, name.as_str()) {
+            let _ = unlinkat(&dir, staging.as_str(), AtFlags::empty());
+            return Err(e.into());
+        }
+        fsync(&dir)?;
+        Ok(())
+    }
+
+    /// Move `from` to `to` (both below this root; `to`'s parent is created).
+    pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+        let (from_parent, from_name) = name_of(from)?;
+        let (to_parent, to_name) = name_of(to)?;
+        let from_dir = self.dir(&from_parent, None)?;
+        let to_dir = self.dir(&to_parent, Some(0o700))?;
+        mutation()?;
+        renameat(&from_dir, from_name.as_str(), &to_dir, to_name.as_str())?;
+        fsync(&to_dir)?;
+        fsync(&from_dir)?;
+        Ok(())
+    }
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` (UTC) — record metadata only.
@@ -166,4 +339,56 @@ pub fn json_bytes(value: &serde_json::Value) -> Vec<u8> {
     let mut out = serde_json::to_vec_pretty(value).expect("JSON values serialise");
     out.push(b'\n');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("af-fsutil-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_parent_replaced_by_a_symlink_is_never_written_through() {
+        let base = scratch("swap");
+        let inside = base.join("root");
+        fs::create_dir_all(inside.join("a/b")).unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let root = Root::open(&inside).unwrap();
+        // The plan saw a real directory; it is swapped for a symlink before the write.
+        fs::rename(inside.join("a/b"), inside.join("a/b.old")).unwrap();
+        symlink(&outside, inside.join("a/b")).unwrap();
+        let error = root.write(Path::new("a/b/f"), b"x", 0o644).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        assert!(root.read(Path::new("a/b/f")).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn write_checked_refuses_a_file_changed_since_the_plan() {
+        let base = scratch("checked");
+        let root = Root::open(&base).unwrap();
+        root.write(Path::new("d/f"), b"one", 0o644).unwrap();
+        let planned = sha256_hex(b"one");
+        fs::write(base.join("d/f"), b"user edit").unwrap();
+        let error = root
+            .write_checked(Path::new("d/f"), b"two", 0o644, Some(Some(&planned)))
+            .unwrap_err();
+        assert!(error.to_string().contains(CHANGED));
+        assert_eq!(fs::read(base.join("d/f")).unwrap(), b"user edit");
+        let error = root
+            .write_checked(Path::new("d/g"), b"two", 0o644, Some(Some(&planned)))
+            .unwrap_err();
+        assert!(error.to_string().contains(CHANGED));
+        root.write_checked(Path::new("d/g"), b"two", 0o644, Some(None))
+            .unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
 }

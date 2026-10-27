@@ -5,8 +5,9 @@
 //! A candidate whose realpath is inside the target checkout, a registered
 //! worktree, the runtime root, the central workspace root or any
 //! `node_modules/` is never a candidate and never runs. The surviving
-//! candidate runs `--version` only; the pin is path + version + digest and
-//! nothing blocks on it.
+//! candidate runs `--version` only, through the canonical path that was
+//! checked (the checked path is the executed and recorded path); the pin is
+//! path + version + digest and nothing blocks on it.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -136,7 +137,7 @@ pub fn probe(
                     choice.display()
                 ));
             }
-            out.insert((*name).to_owned(), pin(choice));
+            out.insert((*name).to_owned(), pin(&real));
             continue;
         }
         let mut found = Value::Null;
@@ -156,7 +157,7 @@ pub fn probe(
                 if excluded.contains(&real).is_some() {
                     continue;
                 }
-                found = pin(&candidate);
+                found = pin(&real);
                 break 'search;
             }
         }

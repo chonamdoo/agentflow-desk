@@ -144,12 +144,18 @@ pub fn is_managed(command: &str, binary: &Path) -> bool {
     words.len() >= 2 && words[1] == "hook" && Path::new(&words[0]) == binary
 }
 
-/// (event, command) of every managed entry in a settings object.
-pub fn managed_projection(settings: &Value, binary: &Path) -> Vec<(String, String)> {
+/// The normalised projection of every managed entry (design §32.6,
+/// v2.10.4): placement (file), event, the block's own keys (matcher and any
+/// other option) and the whole hook object (type, command, options), as
+/// sorted canonical JSON values. Anything that changes how a managed hook
+/// runs changes the projection; keys outside managed entries do not.
+pub fn managed_projection(settings: &Value, binary: &Path) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(hooks) = settings.get("hooks").and_then(Value::as_object) {
         for (event, blocks) in hooks {
             for block in blocks.as_array().into_iter().flatten() {
+                let mut block_keys = block.as_object().cloned().unwrap_or_default();
+                block_keys.remove("hooks");
                 for hook in block
                     .get("hooks")
                     .and_then(Value::as_array)
@@ -159,26 +165,45 @@ pub fn managed_projection(settings: &Value, binary: &Path) -> Vec<(String, Strin
                     if let Some(command) = hook.get("command").and_then(Value::as_str)
                         && is_managed(command, binary)
                     {
-                        out.push((event.clone(), command.to_owned()));
+                        out.push(json!({
+                            "file": SETTINGS,
+                            "event": event,
+                            "block": block_keys,
+                            "hook": hook,
+                        }));
                     }
                 }
             }
         }
     }
-    out.sort();
+    out.sort_by_key(af_core::ledger::canonical);
     out
 }
 
-/// The digest recorded in `host_registrations.claude.digest`: the managed
-/// projection only, so user edits elsewhere in the file do not change it.
-pub fn projection_digest(projection: &[(String, String)]) -> String {
-    let value = Value::Array(
-        projection
-            .iter()
-            .map(|(e, c)| json!({"event": e, "command": c}))
-            .collect(),
-    );
-    crate::fsutil::sha256_hex(&af_core::ledger::canonical(&value))
+/// The projection of a correct registration.
+pub fn expected_projection(binary: &Path, enabled: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    if enabled {
+        for hook in &HOOKS {
+            for event in hook.events {
+                out.push(json!({
+                    "file": SETTINGS,
+                    "event": event,
+                    "block": {},
+                    "hook": {"type": "command", "command": command(binary, hook)},
+                }));
+            }
+        }
+    }
+    out.sort_by_key(af_core::ledger::canonical);
+    out
+}
+
+/// The digest recorded in `host_registrations.claude.digest`.
+pub fn projection_digest(projection: &[Value]) -> String {
+    crate::fsutil::sha256_hex(&af_core::ledger::canonical(&Value::Array(
+        projection.to_vec(),
+    )))
 }
 
 /// Merge the managed entries into `existing` (a JSON object or absent).
@@ -243,17 +268,7 @@ pub fn merge(existing: Option<Value>, binary: &Path, enabled: bool) -> Result<Va
 /// managed hook is registered exactly once per event and nothing else is
 /// managed; with hooks disabled no managed entry remains.
 pub fn verify(settings: &Value, binary: &Path, enabled: bool) -> Vec<String> {
-    let projection = managed_projection(settings, binary);
-    let mut expected: Vec<(String, String)> = Vec::new();
-    if enabled {
-        for hook in &HOOKS {
-            for event in hook.events {
-                expected.push(((*event).to_owned(), command(binary, hook)));
-            }
-        }
-    }
-    expected.sort();
-    if projection == expected {
+    if managed_projection(settings, binary) == expected_projection(binary, enabled) {
         Vec::new()
     } else {
         vec![format!(
@@ -302,5 +317,22 @@ mod tests {
         assert!(managed_projection(&off, binary).is_empty());
         assert_eq!(off["hooks"]["PreToolUse"], custom["hooks"]["PreToolUse"]);
         assert!(off["hooks"].get("PostToolUse").is_none());
+    }
+
+    #[test]
+    fn a_matcher_added_to_a_managed_block_changes_the_projection() {
+        let binary = Path::new("/r/.git/agent-flow/kit/bin/af");
+        let mut settings = merge(None, binary, true).unwrap();
+        let before = projection_digest(&managed_projection(&settings, binary));
+        assert_eq!(
+            before,
+            projection_digest(&expected_projection(binary, true))
+        );
+        settings["hooks"]["PreToolUse"][0]["matcher"] = json!("Read");
+        assert_ne!(
+            projection_digest(&managed_projection(&settings, binary)),
+            before
+        );
+        assert!(!verify(&settings, binary, true).is_empty());
     }
 }
