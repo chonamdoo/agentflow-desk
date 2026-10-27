@@ -19,7 +19,11 @@ fn collect<'a>(dir: &'a Dir<'a>, out: &mut Vec<String>) {
                 let path = file.path();
                 let parts: Vec<&str> = path
                     .components()
-                    .map(|c| c.as_os_str().to_str().unwrap_or_default())
+                    .map(|c| {
+                        c.as_os_str()
+                            .to_str()
+                            .expect("embedded asset paths are UTF-8")
+                    })
                     .collect();
                 out.push(parts.join("/"));
             }

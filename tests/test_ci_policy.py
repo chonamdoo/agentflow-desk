@@ -8,6 +8,7 @@ import pytest
 import yaml
 
 FULL_SHA = re.compile(r"[0-9a-fA-F]{40}")
+DOCKER_DIGEST = re.compile(r"docker://[^@\s]+@sha256:[0-9a-f]{64}")
 
 
 def unpinned_refs(text: str) -> list[str]:
@@ -22,7 +23,11 @@ def unpinned_refs(text: str) -> list[str]:
             if not isinstance(uses, str):
                 unpinned.append(repr(uses))
                 continue
-            if uses.startswith(("./", "docker://")):
+            if uses.startswith("./"):
+                continue
+            if uses.startswith("docker://"):
+                if DOCKER_DIGEST.fullmatch(uses) is None:
+                    unpinned.append(uses)
                 continue
             _repository, _, ref = uses.partition("@")
             if FULL_SHA.fullmatch(ref) is None:
@@ -53,10 +58,14 @@ def test_repository_actions_use_full_commit_shas(repo: Path):
         "vendor/tool@" + "a" * 39 + "g",
         "vendor/tool",
         "actions-evil/tool/subdir@v1",
+        "docker://alpine:3.8",
+        "docker://alpine:latest",
+        "docker://alpine",
+        "docker://alpine@sha256:" + "a" * 63,
     ),
 )
 def test_policy_rejects_mutable_action_refs(reference):
-    """원장 #332 — 유지(tag·branch·길이·hex가 틀린 SHA·ref 없는 참조·유사 owner는 통과하지 않는다)."""
+    """원장 #332 — 유지(tag·branch·길이·hex가 틀린 SHA·ref 없는 참조·유사 owner, digest 없는 `docker://` 이미지는 통과하지 않는다)."""
     text = yaml.safe_dump({"jobs": {"check": {"steps": [{"uses": reference}]}}})
     assert unpinned_refs(text) == [reference]
 
