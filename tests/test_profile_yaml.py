@@ -71,7 +71,7 @@ def test_profile_digest_is_the_raw_bytes_and_overrides_merge_deep_with_list_repl
     base = dh.write(profiles / "probe.yaml", dh.PROFILE + "# trailing comment changes the digest\n")
     plain = dh.ok(dh.af(af_bin, "decl", "profile", "probe", cwd=root))
     assert plain["digest"] == hashlib.sha256(base.read_bytes()).hexdigest()
-    assert plain["source"] == "custom"
+    assert plain["source"] == "project"
     assert plain["local_override_digest"] is None and plain["overrides"] == []
 
     dh.write(profiles / "probe.local.yaml",
@@ -102,20 +102,40 @@ def test_override_target_branch_must_stay_the_integration_branch(af_bin, tmp_pat
     assert "branching.integration" in message
 
 
-def test_profile_id_must_match_its_file_and_catalog_names_are_not_shadowed(af_bin, tmp_path: Path):
-    """원장 #300 — 유지(profile 해석 경로가 하나: id ≠ 파일 이름은 오류, 내장 카탈로그 id와 같은 custom profile은 모호해서 거부)."""
+def test_profile_id_must_match_its_file_name(af_bin, tmp_path: Path):
+    """원장 #300 — 유지(profile 해석 경로가 하나: id ≠ 파일 이름은 오류, 없는 id는 빈 profile이 아니라 오류)."""
     path = dh.write(tmp_path / "probe.yaml", "id: other\n")
     assert dh.refused(dh.check(af_bin, "profile", path)) == (
         f"{path}:1: id: 'other' does not match the file name 'probe'"
     )
-    root = dh.checkout(tmp_path)
-    custom = _custom_profile(root, "generic")
-    message = dh.refused(dh.af(af_bin, "decl", "profile", "generic", cwd=root))
-    assert message.startswith(f"{custom}:1: ") and "catalog" in message
-    catalog = dh.ok(dh.af(af_bin, "decl", "profile", "generic", cwd=dh.checkout(tmp_path / "clean")))
-    assert catalog["source"] == "catalog"
-    unknown = dh.refused(dh.af(af_bin, "decl", "profile", "nope", cwd=root))
+    unknown = dh.refused(dh.af(af_bin, "decl", "profile", "nope", cwd=dh.checkout(tmp_path)))
     assert "no such profile 'nope'" in unknown
+
+
+def test_project_profile_copy_wins_over_the_catalog_and_falls_back_when_absent(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §6 `decl`·§32.7(v2.10.6 profile 해석 순서; #147 설치 사본과 같은 경로): 설치본 profile 사본은 프로젝트 정본 — `.agent-flow/profiles/<id>.yaml`이 있으면 그것, 없으면 내장 카탈로그; 같은 id는 shadow 오류가 아니다."""
+    root = dh.checkout(tmp_path)
+    catalog = dh.ok(dh.af(af_bin, "decl", "profile", "generic", cwd=root))
+    assert catalog["source"] == "catalog" and catalog["path"] == "kit:profiles/generic.yaml"
+
+    copy = dh.write(root / ".agent-flow" / "profiles" / "generic.yaml", "id: generic\ngates: []\n")
+    project = dh.ok(dh.af(af_bin, "decl", "profile", "generic", cwd=root))
+    assert project["source"] == "project" and project["path"] == str(copy)
+    assert project["digest"] == hashlib.sha256(copy.read_bytes()).hexdigest()
+
+    dh.write(copy, "id: generic\ngates:\n  - {id: lint, command: [ruff, check]}\n")
+    edited = dh.ok(dh.af(af_bin, "decl", "profile", "generic", cwd=root))
+    assert edited["digest"] != project["digest"]
+    assert [g["id"] for g in edited["profile"]["gates"]] == ["lint"]
+
+    dh.write(root / ".agent-flow" / "profiles" / "generic.local.yaml", "pr: {merge_strategy: rebase}\n")
+    merged = dh.ok(dh.af(af_bin, "decl", "profile", "generic", cwd=root))
+    assert merged["source"] == "project" and merged["profile"]["pr"] == {"merge_strategy": "rebase"}
+
+    copy.unlink()
+    fallback = dh.ok(dh.af(af_bin, "decl", "profile", "generic", cwd=root))
+    assert fallback["source"] == "catalog" and fallback["digest"] == catalog["digest"]
+    assert fallback["profile"]["pr"] == {"merge_strategy": "rebase"}
 
 
 # --- R14 V28 skill declarations -------------------------------------------------
