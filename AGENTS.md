@@ -20,7 +20,7 @@
 - 사전 차단 규칙을 두 개(보호 경로 리터럴, 파괴 명령 도달) 밖으로 늘리지 않는다. 명령별 write-target 표를 만들지 않는다.
 - lifecycle 면제(`status`/`continue`/`run`/`start`)에 새 명령을 넣지 않는다. `abort`는 면제가 아니라 own-abort 특권(#371·#372)이다.
 - 손상·미지원 스키마를 빈 상태로 읽지 않는다. 복구 명령은 모든 blocked 상태에서 통과한다.
-- gate·hook 경로의 실행 파일은 설계 §13의 네 등급(kit 소유: sha256 pin + 실행 전 검증 / host toolchain: install 시 경로 pin + digest 관측 / 프로젝트 도구: 대상 sha의 lockfile로 provisioning, lock 없는 필수 gate는 profile 선언 조건부 PATH + self-import / provider CLI: 경로 pin + 버전·digest 기록) 중 하나로 분류돼 있어야 한다. 미분류 PATH 탐색·`npx @latest`는 금지.
+- gate·hook 경로의 실행 파일은 설계 §13의 네 등급(kit 소유 — `af` 바이너리 하나와 그것이 생성한 host 실행 자산, 인터프리터 간접 없음: sha256 pin + 실행 전 검증 / host toolchain: install 시 경로 pin + digest 관측, 차단 없음(예외 없음) / 프로젝트 도구: 대상 sha의 lockfile로 provisioning, lock 없는 필수 gate는 profile 선언 조건부 PATH + self-import / provider CLI: 경로 pin + 버전·digest 기록) 중 하나로 분류돼 있어야 한다. 미분류 PATH 탐색·`npx @latest`는 금지.
 - 에이전트 자기 신고(marker, prose, `.finished` 마커)를 완료 증거로 쓰지 않는다.
 - 메모리 엔진·자동 승격·시작 시 recall을 코어에 넣지 않는다(`chonamdoo/agent-flow#316`).
 
@@ -31,5 +31,5 @@
 
 ## 환경
 
-- CI·개발은 Linux 컨테이너(Python 3.11–3.13, 런타임 하한 3.11; git ≥ 2.43(Ubuntu 24.04 apt, 2.45 필요 기능 없음); `unshare`; Landlock ABI ≥ 2 `[추정]`, 개발 컨테이너 실측 ABI 7). write_scope backend는 Landlock 1순위.
+- 구현은 Rust(stable, `rust-toolchain.toml` 고정, 타깃 musl static) 단일 바이너리 `af`이며 제품 런타임 하한이 없다(인터프리터·glibc 불요). guard는 pytest black-box(구현과 독립)다. CI·개발은 Linux 컨테이너(Rust toolchain + Python 3.11–3.13 — guard(pytest)·harness·대상 프로젝트 도구(설계 §13 (iii)) 용도, CI matrix 3.11 required; git ≥ 2.43(Ubuntu 24.04 apt, 2.45 필요 기능 없음); `unshare`; Landlock ABI ≥ 2 `[추정]`, 개발 컨테이너 실측 ABI 7). write_scope backend는 Landlock 1순위.
 - 브랜치: `main` 보호, `feat/<stage>-<slug>`, PR 필수.
