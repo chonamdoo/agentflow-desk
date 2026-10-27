@@ -428,7 +428,7 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 
 ## 18. 회귀 원장 대조 (R10)
 
-회귀 원장(`references/v1@b421c977/regression-ledger/ledger.md`) 고유 항목 **275건 전부**의 대응표는 [`docs/regression-ledger/v2-mapping.md`](../regression-ledger/v2-mapping.md)(기계 판독본 `v2-mapping.jsonl`)다. 처분 집계: 유지 237 · 변경 5 · v1잔류 19 · 비해당 12 · superseded 2. 유지·변경의 첫 단계: 1단계 181 · 3단계 17 · 5단계 40 · 6단계 4. 각 단계 PR은 그 단계 행의 black-box guard를 먼저 RED로 추가한다(§23 정정: v1 guard는 white-box라 같은 의미의 행동 테스트로 다시 쓴다).
+회귀 원장(`references/v1@b421c977/regression-ledger/ledger.md`) 고유 항목 **275건 전부**의 대응표는 [`docs/regression-ledger/v2-mapping.md`](../regression-ledger/v2-mapping.md)(기계 판독본 `v2-mapping.jsonl`)다. 처분 집계: 유지 239 · 변경 5 · v1잔류 17 · 비해당 12 · superseded 2. 유지·변경의 첫 단계: 1단계 194 · 3단계 10 · 5단계 36 · 6단계 4. 교차 리뷰(GPT-6.1-sol, `docs/reviews/v2-mapping-gpt61-sol.md`) 13건 반영. 각 단계 PR은 그 단계 행의 black-box guard를 먼저 RED로 추가한다(§23 정정: v1 guard는 white-box라 같은 의미의 행동 테스트로 다시 쓴다).
 
 ### 18.1 핵심 계약 요약
 
@@ -458,15 +458,15 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 추가 guard(신규): INV-1~6 property test, `test_new_commands_are_not_lifecycle_exempt`, `test_leader_is_byte_identical_across_parallel_run`(N=16), `test_stale_attempt_token_is_rejected`, `test_continue_never_guesses_exit_code`, `test_manual_remove_uses_cleanup_clean_check`, `test_observation_git_disables_fsmonitor_and_hooks`, `test_owner_liveness_detects_pid_reuse_on_darwin`, `test_ledger_corruption_never_reads_as_empty`, `test_no_unpinned_executable_in_gate_path`, `test_memory_like_state_dirs_have_single_writer`(tripwire 제외 디렉터리에 worker 쓰기 경로 없음), `test_verify_zero_tests_is_failure`, `test_stop_gate_cap_records_blocked_without_eval_status`.
 
 
-### 18.2 대응표가 찾은 설계 공백·충돌 (대응표 `⚠` 24건)
+### 18.2 대응표가 찾은 설계 공백·충돌 (대응표 `⚠` 25건 + 교차 리뷰)
 
 해당 단계 구현 PR 전에 이 절을 고쳐 닫는다. "1단계 차단"은 agentFlow#2·#3·#4 착수 전에 결정이 필요한 것.
 
 | # | 공백·충돌 | 원장 | 처분 방향(제안, 미확정) | 차단 |
 |---|---|---|---|---|
-| G1 | §4.3·§14.1·§18이 v2.1에서 삭제된 `reconcile`·`record` 동사를 참조 | #87·#88·#195·#222 | **이번 개정에서 정정**(`continue` 관측·spool hook). AGENTS.md 면제 목록의 `reconcile`도 같은 정정 대상 | 해결 |
-| G2 | INV-3 "leader 바이트 동일"이 사용자 leader pull(같은 브랜치 전진)·편집 허용, status 축 재기준선, profile `tracked-only` 좁힘과 충돌 | #89·#165·#169·#170 | INV-3를 "v2 프로세스는 leader에 쓰지 않는다 + leader 변화는 #165 귀속 판정(같은 브랜치·조상·reflog)으로 분류"로 재정의. HEAD 축 승인 금지 유지 | 1단계 |
-| G3 | hook spool이 gate가 아니므로(§9) RED/test-first·implement-fix의 "관측된 실패 실행" 증거 원천이 없음; CI 전용 gate(`execution`·`ci_check`) 처리 없음 | #102·#255·#326·#378 | RED도 제어기 재실행으로: 커밋 sha(테스트만 추가된 커밋)에서 verify를 돌려 실패 관측 → `evidence.verify(result=red)`. CI 전용 gate는 profile에 `ci_only`로 선언하고 v2 done에서 제외·표시 | 1단계 |
+| G1 | §4.3·§14.1·§18이 v2.1에서 삭제된 `reconcile`·`record` 동사를 참조 | #87·#88·#195·#222 | **이번 개정에서 동사 참조 정정**(`continue` 관측·spool hook). AGENTS.md 면제 목록의 `reconcile`도 같은 정정 대상. Codex bridge 결속은 G16으로 분리 | 문구 해결 |
+| G2 | INV-3 "leader 바이트 동일"(AGENTS.md 불변식)이 사용자 leader pull(같은 브랜치 전진)·편집 허용, status 축 재기준선, profile `tracked-only` 좁힘과 충돌 | #89·#165·#169·#170 | **사용자 결정 필요**: (a) INV-3 유지 → 사용자 leader 변경 시 run blocked(#165 퇴행), (b) INV-3를 "v2 무쓰기 + #165 귀속 판정"으로 약화 → AGENTS.md·§4.3·guard 동시 개정. 현 규칙 안에서 해결 불가 | 1단계 |
+| G3 | hook spool이 gate가 아니므로(§9) RED/test-first·implement-fix의 "관측된 실패 실행" 증거 원천이 없음; CI 유예 처리 없음 | #102·#255·#326·#378 | RED도 제어기 재실행으로 관측. 인정 조건: 정상 종료(signal·timeout·실행 실패는 RED 아님), 실제 exit≠0, 같은 테스트 식별자, 실행 전 baseline, run/task/attempt 결속 — 각각 거부 guard. CI 유예는 behavior-preserving·구체 regression test·필수 CI check일 때 **로컬 실행만** 유예, 필요한 CI 증거 없으면 done 불가 | 1단계 |
 | G4 | gate 경로 미pin 실행 금지(§13)가 프로젝트 테스트 도구 선택(`uv.lock`→`.venv`→PATH)과 충돌 | #286·#377 | 금지 대상은 **kit가 가져오는 실행 파일**(hook·판정기·vendored)로 한정. 프로젝트 테스트 도구는 profile 선언 + run 시작 시 resolved 경로·digest를 `policy.pinned`에 기록하고 run 중 변경은 drift | 1단계 |
 | G5 | 실행 불가 필수 gate의 `unavailable` 사유가 없어 attempt·fix round를 소비 | #378·#382 | `blocked(gate_unavailable)` 추가, attempt 비소비 | 1단계 |
 | G6 | done이 독립 reviewer 2+ approve를 요구(§4.1)하는데 1단계 산출물에 reviewer launcher·`evidence.review`가 없음 | #30 | 1단계 범위에 `multi_review` launcher 계약 이관 추가, 또는 1단계 done을 `verifying`에서 멈추는 것으로 명시 | 1단계 |
@@ -478,7 +478,10 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 | G12 | task worker가 unbound라 N=1·sandbox 없음에서 경계가 host cwd 기준 | #86 | N=1 무강제도 `require_write_enforcement`의 명시 opt-out 없이는 거부, 또는 tripwire 범위 명시 | 3단계 |
 | G13 | 수동 `worktree remove --allow-unmerged` 존폐 | #362 | 유지(사용자 명시 force, archive 먼저) — §7.5에 명시 | 3단계 |
 | G14 | `leader_ff: on_done`이 PR CI·피드백·관측 중 HEAD 불변 증명 없이 leader 갱신 | #225 | `on_done`은 #225 pre-merge 증명 통과 후에만, 기본 `never` 유지 | 3단계 |
-| G15 | composition·skill manifest YAML의 중복 키·비문자열 키·merge 키 거부 미기술 | #300 | §10 validator에 추가(파일·줄·키 오류) | 5단계 |
+| G15 | profile 계열 YAML(설치·배포·capability·`.local.yaml`·tripwire 선언)은 v1 거부 규칙 유지(1단계); composition·skill manifest로 확장하는 거부 규칙 미기술 | #300 | profile 계열은 1단계 guard, composition·manifest는 §10 validator에 추가(파일·줄·키 오류) | 1·5단계 |
+| G16 | Codex `run-command` bridge(§8.2 필수)는 v1에서 checkout·active run에 결속된 session 인증을 요구하는데 task worker는 unbound(§7.1) | #326 | bridge를 attempt token 기반 인증 + spool 귀속으로 재정의하거나, 진단용 비인증 관측으로 바꾸는 계약 변경을 명시. session 인증을 묵시 제거 금지 | 3단계 |
+| G17 | §20 표는 integration ws를 3단계에 두지만 1단계 산출물(v1 claim을 integration ws에)·§6 `start`가 이미 integration ws를 만든다 | #6·#126·#142·#153·#161·#323 | integration ws 생성은 1단계로, task ws·병렬·정리 확장만 3단계로 §20 정정 | 1단계 |
+| G18 | `leader_ff: on_done`·push-watch 재사용 범위가 미기술이라 pre-merge 관측의 읽기 전용·ACK 존중·새 댓글 재차단 계약이 따라오는지 불명 | #225·#243 | 재사용 범위를 §7.4에 명시하고 #243 guard를 3단계에 | 3단계 |
 
 ---
 
