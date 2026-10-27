@@ -13,6 +13,7 @@ dependencies = [
  "af-boundary",
  "af-core",
  "af-git",
+ "af-host",
  "af-install",
  "rustix",
  "serde",
@@ -37,6 +38,17 @@ version = "2.0.0-alpha.0"
 [[package]]
 name = "af-git"
 version = "2.0.0-alpha.0"
+
+[[package]]
+name = "af-host"
+version = "2.0.0-alpha.0"
+dependencies = [
+ "af-core",
+ "hex",
+ "serde",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "af-install"

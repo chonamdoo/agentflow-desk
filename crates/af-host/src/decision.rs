@@ -1,0 +1,143 @@
+//! `decision_out` — how a hook verdict reaches the host (design §8.2 "차단
+//! 신호"; R12 r1 §3.3 rules 5–6).
+//!
+//! Rule 5: a judge error is *allow* on PreToolUse (#203). Post hooks always
+//! exit 0 except a failed bind, which is exit 2 with the reason on stderr
+//! (v1 `bind-host-worktree`; PostToolUse exit 2 is feedback, not a block).
+//! Rule 6: no output ever rewrites the tool input (`updatedInput` 0, #327).
+
+use crate::Host;
+use crate::event::EventKind;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    Allow,
+    Block(String),
+    /// The judge itself failed (an exception, a timeout).
+    JudgeError,
+    /// The bind hook could not record the binding.
+    BindFailed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookOutput {
+    pub exit_code: u8,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+const fn silent() -> HookOutput {
+    HookOutput {
+        exit_code: 0,
+        stdout: String::new(),
+        stderr: String::new(),
+    }
+}
+
+fn reason_line(reason: &str) -> String {
+    let mut line = reason.replace('\n', " ");
+    line.push('\n');
+    line
+}
+
+/// The process outcome a hook returns to `host` for `verdict` on `event`.
+pub fn decision_out(host: Host, event: EventKind, verdict: &Verdict) -> HookOutput {
+    if host != Host::Claude {
+        // generic registers no hooks; nothing it could return is a signal.
+        return silent();
+    }
+    match (event, verdict) {
+        (EventKind::PreTool, Verdict::Block(reason)) => HookOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: reason_line(reason),
+        },
+        (EventKind::PostTool | EventKind::PostToolFailure, Verdict::BindFailed(reason)) => {
+            HookOutput {
+                exit_code: 2,
+                stdout: String::new(),
+                stderr: reason_line(reason),
+            }
+        }
+        _ => silent(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EVENTS: [EventKind; 9] = [
+        EventKind::PreTool,
+        EventKind::PostTool,
+        EventKind::PostToolFailure,
+        EventKind::Stop,
+        EventKind::SessionStart,
+        EventKind::PreCompact,
+        EventKind::PromptSubmit,
+        EventKind::SubagentStart,
+        EventKind::Unknown,
+    ];
+
+    fn verdicts() -> [Verdict; 4] {
+        [
+            Verdict::Allow,
+            Verdict::Block("leader write\nblocked".to_owned()),
+            Verdict::JudgeError,
+            Verdict::BindFailed("no claim".to_owned()),
+        ]
+    }
+
+    #[test]
+    fn judge_error_is_allow_and_only_pre_tool_blocks() {
+        for event in EVENTS {
+            let error = decision_out(Host::Claude, event, &Verdict::JudgeError);
+            assert_eq!(error, silent(), "{event:?}");
+        }
+        let block = decision_out(
+            Host::Claude,
+            EventKind::PreTool,
+            &Verdict::Block("a\nb".to_owned()),
+        );
+        assert_eq!(block.exit_code, 2);
+        assert_eq!(block.stderr, "a b\n");
+        for event in EVENTS
+            .into_iter()
+            .filter(|e| !matches!(e, EventKind::PreTool))
+        {
+            let out = decision_out(Host::Claude, event, &Verdict::Block("x".to_owned()));
+            assert_eq!(out, silent(), "{event:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_failed_bind_on_a_post_event_is_exit_2() {
+        for event in EVENTS {
+            let out = decision_out(Host::Claude, event, &Verdict::BindFailed("x".to_owned()));
+            let post = matches!(event, EventKind::PostTool | EventKind::PostToolFailure);
+            assert_eq!(out.exit_code == 2, post, "{event:?}");
+        }
+    }
+
+    #[test]
+    fn no_output_rewrites_tool_input() {
+        for host in [Host::Claude, Host::Generic] {
+            for event in EVENTS {
+                for verdict in verdicts() {
+                    let out = decision_out(host, event, &verdict);
+                    assert!(!out.stdout.contains("updatedInput"));
+                    assert!(out.stdout.is_empty(), "{host:?} {event:?} {verdict:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn generic_never_signals() {
+        for event in EVENTS {
+            for verdict in verdicts() {
+                assert_eq!(decision_out(Host::Generic, event, &verdict), silent());
+            }
+        }
+    }
+}

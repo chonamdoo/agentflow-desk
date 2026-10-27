@@ -17,6 +17,7 @@
 //! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
+mod host;
 mod store;
 
 use std::ffi::OsString;
@@ -38,11 +39,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
                      | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> \
                      | af continue --run <uuidv7> | af install [options] | af status \
-                     | af plan schema | af handoff schema | af hook <name> [--host <host>]";
+                     | af plan schema | af handoff schema | af hook <name> [--host <host>] \
+                     | af host normalize|capabilities --host <claude|generic> \
+                     | af host collect --host <h> [--exit-code N|--signal N] \
+                     | af host transcript --host <h> --transcript <path> --since <t> --until <t>";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 33] = [
+const KNOWN: [&str; 34] = [
     "abort",
     "boundary",
     "cancel",
@@ -55,6 +59,7 @@ const KNOWN: [&str; 33] = [
     "gc",
     "handoff",
     "hook",
+    "host",
     "install",
     "kit",
     "metrics",
@@ -78,14 +83,17 @@ const KNOWN: [&str; 33] = [
     "--version",
 ];
 
-/// Commands the origin runs itself (packaging r1 §4.2).
-const SELF_HANDLED: [&str; 6] = [
+/// Commands the origin runs itself (packaging r1 §4.2). `host` is the
+/// read-only adapter view (design §8.2): a pure function of its input, like
+/// `boundary`.
+const SELF_HANDLED: [&str; 7] = [
     "--version",
     "install",
     "uninstall",
     "doctor",
     "help",
     "boundary",
+    "host",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -112,6 +120,7 @@ enum Command {
     Status,
     Schema(&'static str),
     Hook,
+    Host(host::HostCommand),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -175,6 +184,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["plan", "schema"] => Some(Command::Schema("plan-submit")),
         ["handoff", "schema"] => Some(Command::Schema("handoff")),
         w if is_hook(w) => Some(Command::Hook),
+        ["host", rest @ ..] => host::parse(rest).map(Command::Host),
         _ => None,
     }
 }
@@ -672,6 +682,7 @@ fn run(command: &Command) -> Outcome {
         Command::Status => status(),
         Command::Schema(name) => schema(name),
         Command::Hook => hook(),
+        Command::Host(command) => host::run(command),
         other => Ok((stub(other), 0)),
     }
 }
