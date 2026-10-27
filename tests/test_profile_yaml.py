@@ -331,7 +331,7 @@ ENVELOPE = """policy_envelope:
     ("override_max: {provider_retry.max: 10, max_schema_errors: 30}", 23,
      "policy_envelope.override_max: unknown keys: render.max_tokens"),
     ("attempt: {max_turns: 60, budget_usd: null}", 15, "policy_envelope.attempt: unknown keys: max_turn"),
-    ("max_attempts: 3", 4, "policy_envelope.max_attempts: expected a non-negative integer"),
+    ("max_attempts: 3", 4, "policy_envelope.max_attempts: must be between 1 and 4294967295"),
     ("provider_retry: {max: 3, backoff_s: [30, 120, 600]}", 11, "policy_envelope.provider_retry: unknown keys: retries"),
 ])
 def test_policy_envelope_names_every_pinned_policy_key_and_nothing_else(af_bin, tmp_path: Path, replace, line, expected):

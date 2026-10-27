@@ -27,6 +27,11 @@ FIXTURES = {
     "anchor": ("id: probe\nbranching: &b\n  base: main\npr: *b\n", 2, "anchors and aliases are unsupported"),
     "tag": ("id: !!str probe\n", 1, "tags are unsupported"),
     "documents": ("id: probe\n---\nid: other\n", 2, "multiple YAML documents are unsupported"),
+    "nul": ("id: probe\n\x00\nid: dup\n", 2, "character U+0000 is not YAML c-printable"),
+    "bell": ("id: probe\ngates: []\nx: a\x07b\n", 3, "character U+0007 is not YAML c-printable"),
+    "del": ("id: probe\nx: a\x7fb\n", 2, "character U+007F is not YAML c-printable"),
+    "noncharacter": ("id: probe\nx: a\uffffb\n", 2, "character U+FFFF is not YAML c-printable"),
+    "inner-bom": ("id: probe\n\ufeffgates: []\n", 2, "character U+FEFF is not YAML c-printable"),
 }
 
 YAML_KINDS = {

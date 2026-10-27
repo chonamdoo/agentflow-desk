@@ -128,3 +128,14 @@ def test_gate_ids_are_unique_and_commands_are_non_empty_argv(af_bin, tmp_path: P
     for body, expected in bodies.items():
         path = dh.write(tmp_path / "probe.yaml", body)
         assert expected in dh.refused(dh.check(af_bin, "profile", path)), body
+
+
+def test_unused_gate_variant_with_unknown_keys_is_rejected_even_when_local_gates_replace_it(af_bin, tmp_path: Path):
+    """원장 #325 — 변경(G-P15 일반화, 설계 §32.7: v1은 local `gates`가 덮는 미사용 variant를 새로 검사하지 않았지만 v2는 선언 파일 전체가 strict — 미사용 variant의 오타도 거부)."""
+    root = dh.checkout(tmp_path)
+    profiles = root / ".agent-flow" / "profiles"
+    broken = dh.write(profiles / "probe.yaml", "id: probe\ngate_variants:\n  - tool: probe\n    gates:\n"
+                      "      - {id: unused, command: ['false'], phas: pre-push}\n")
+    dh.write(profiles / "probe.local.yaml", "gates:\n  - id: build\n    command: [./checks, custom]\n")
+    message = dh.refused(dh.af(af_bin, "decl", "profile", "probe", cwd=root))
+    assert message == f"{broken}:5: gate_variants[0].gates[0] (probe:unused): unknown keys: phas"
