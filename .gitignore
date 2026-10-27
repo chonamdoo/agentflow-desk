@@ -1,0 +1,9 @@
+.agent-flow/
+.claude/
+.codex/
+.Codex/
+.omp/
+__pycache__/
+*.pyc
+.venv/
+runs/
