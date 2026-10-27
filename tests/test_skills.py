@@ -134,7 +134,7 @@ def test_entry_skill_rules_fit_in_the_first_5000_tokens(repo: Path):
 def test_entry_skill_classifies_conversation_into_closed_verbs(repo: Path):
     """원장 해당 없음 — midrun r1 §2.1: entry skill에 대화 분류 C1–C11·닫힌 동사·금지 경로·"묻는다"·터미널 강요 금지 문장이 있다(존재 검사; 행동은 C-mid)."""
     rules = _rules(repo)
-    for label in [f"C{n}" for n in range(1, 12)] + ["C5a", "C5b"]:
+    for label in [f"C{n}" for n in range(1, 12) if n != 5] + ["C5a", "C5b"]:
         assert re.search(rf"\b{label}\b", rules), label
     for verb in ("af spec confirm", "af spec approve", "af plan submit", "af abort", "af status",
                  "af continue --approve"):
