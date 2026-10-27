@@ -669,7 +669,11 @@ def test_lock_path_is_one_file_and_never_guessed(af_bin: Path, repo: Path, tmp_p
     broken = tmp_path / "broken"
     broken.mkdir()
     (broken / ".git").write_text(f"gitdir: {tmp_path / 'missing'}\n")
-    for cwd in (outside, broken):
+    # A `.git` directory that is not a git dir but holds a well-formed run:
+    # using it would be a guess.
+    lookalike = tmp_path / "lookalike"
+    lf.write_run(lookalike / ".git", run, PROVIDER_BLOCKED_RUN)
+    for cwd in (outside, broken, lookalike):
         before = sorted(p.name for p in cwd.iterdir())
         for verb in ("replay", "continue"):
             result = _af(af_bin, cwd, verb, "--run", run)
