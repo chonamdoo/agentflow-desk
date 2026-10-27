@@ -103,31 +103,23 @@ impl RunDir {
     /// Take the run lock (blocking).
     ///
     /// The lock file's inode is pinned by its hard-link anchor
-    /// (`ledger.lock.anchor`), created together with it on first use. After
-    /// `flock`, the held fd, `ledger.lock` and the anchor must name one inode;
-    /// a lock that was deleted, recreated, renamed over, symlinked or whose
-    /// anchor was swapped is never trusted (#140: fail-closed, no write).
+    /// (`ledger.lock.anchor`). After `flock`, the held fd, `ledger.lock` and
+    /// the anchor must name one inode; two names on two inodes (a replaced
+    /// lock or anchor, a symlink) are never trusted (#140: fail-closed, no
+    /// write; G44). One missing name is an interrupted initialisation and is
+    /// repaired first (design §5 v2.10.2: resume-closed).
     pub fn lock(&self) -> io::Result<RunLock> {
-        self.create_lock_once()?;
-        let mut attempts = 0;
-        let fd = loop {
-            match openat(
-                &self.dir,
-                LOCK,
-                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(fd) => break fd,
-                // Another creator links the anchor first and the lock name
-                // right after; anything longer is a deleted lock.
-                Err(rustix::io::Errno::NOENT) if attempts < 200 => {
-                    attempts += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                }
-                Err(rustix::io::Errno::NOENT) => return Err(replaced("is missing")),
-                Err(rustix::io::Errno::LOOP) => return Err(replaced("is a symlink")),
-                Err(errno) => return Err(errno.into()),
-            }
+        self.ensure_lock_names(false)?;
+        let fd = match openat(
+            &self.dir,
+            LOCK,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Err(replaced("disappeared")),
+            Err(rustix::io::Errno::LOOP) => return Err(replaced("is a symlink")),
+            Err(errno) => return Err(errno.into()),
         };
         let held = fstat(&fd)?;
         if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
@@ -150,37 +142,74 @@ impl RunDir {
         Ok(RunLock { _file: file })
     }
 
-    /// Create `ledger.lock` and its anchor on the run's first lock. A lock
-    /// name without an anchor is refused; an existing anchor is judged after
-    /// `flock` in [`RunDir::lock`].
-    fn create_lock_once(&self) -> io::Result<()> {
-        match statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => return Ok(()),
-            Err(rustix::io::Errno::NOENT) => {}
+    fn present(&self, name: &str) -> io::Result<Option<rustix::fs::Stat>> {
+        match statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(stat)),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(errno) => Err(errno.into()),
+        }
+    }
+
+    /// Make both lock names exist. They are made by linking one `O_EXCL`
+    /// temporary file to both names; an interruption between the links
+    /// leaves one name, which is repaired by linking the survivor to the
+    /// missing name, in either order. Two names on two inodes are left for
+    /// [`RunDir::lock`] to refuse. `stop_after_first_link` lets tests
+    /// interrupt the initialisation.
+    fn ensure_lock_names(&self, stop_after_first_link: bool) -> io::Result<()> {
+        for _ in 0..8 {
+            match (self.present(LOCK_ANCHOR)?, self.present(LOCK)?) {
+                (Some(_), Some(_)) => return Ok(()),
+                (Some(anchor), None) => self.relink(LOCK_ANCHOR, &anchor, LOCK)?,
+                (None, Some(lock)) => self.relink(LOCK, &lock, LOCK_ANCHOR)?,
+                (None, None) => {
+                    self.create_lock_names(stop_after_first_link)?;
+                    if stop_after_first_link {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(io::Error::other("run lock names keep changing"))
+    }
+
+    fn relink(&self, from: &str, survivor: &rustix::fs::Stat, to: &str) -> io::Result<()> {
+        if !rustix::fs::FileType::from_raw_mode(survivor.st_mode).is_file() {
+            return Err(replaced(
+                "survivor of an interrupted initialisation is not a regular file",
+            ));
+        }
+        match linkat(&self.dir, from, &self.dir, to, AtFlags::empty()) {
+            // EXIST: another process repaired it; NOENT: the survivor went
+            // away. Either way the caller looks again.
+            Ok(()) | Err(rustix::io::Errno::EXIST) | Err(rustix::io::Errno::NOENT) => {}
             Err(errno) => return Err(errno.into()),
         }
-        match statat(&self.dir, LOCK, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => return Err(replaced("exists without its anchor")),
-            Err(rustix::io::Errno::NOENT) => {}
-            Err(errno) => return Err(errno.into()),
-        }
+        fsync(&self.dir)?;
+        Ok(())
+    }
+
+    fn create_lock_names(&self, stop_after_first_link: bool) -> io::Result<()> {
         let (name, fd) = self.exclusive_temp(LOCK)?;
         let result = (|| -> io::Result<()> {
             File::from(fd).sync_all()?;
-            match linkat(
-                &self.dir,
-                name.as_str(),
-                &self.dir,
-                LOCK_ANCHOR,
-                AtFlags::empty(),
-            ) {
-                Ok(()) => {}
-                // Another process created the lock first.
-                Err(rustix::io::Errno::EXIST) => return Ok(()),
-                Err(errno) => return Err(errno.into()),
+            for target in [LOCK_ANCHOR, LOCK] {
+                match linkat(
+                    &self.dir,
+                    name.as_str(),
+                    &self.dir,
+                    target,
+                    AtFlags::empty(),
+                ) {
+                    // Another process created this name first; the caller
+                    // looks again and repairs or judges what is there.
+                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Err(errno) => return Err(errno.into()),
+                }
+                if stop_after_first_link {
+                    break;
+                }
             }
-            linkat(&self.dir, name.as_str(), &self.dir, LOCK, AtFlags::empty())
-                .map_err(|_| replaced("appeared while its anchor was created"))?;
             Ok(())
         })();
         let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
@@ -246,5 +275,37 @@ impl RunDir {
         next.extend_from_slice(&line);
         self.replace_ledger(&lock, &next)?;
         Ok(read.ledger.records.len() as u64 + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_initialisation_interrupted_after_the_first_link_resumes() {
+        let root = std::env::temp_dir().join(format!("af-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000001";
+        let dir_path = root.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+
+        dir.ensure_lock_names(true).unwrap();
+        assert!(dir_path.join(LOCK_ANCHOR).is_file());
+        assert!(!dir_path.join(LOCK).exists());
+
+        drop(dir.lock().unwrap());
+        let anchor = std::fs::metadata(dir_path.join(LOCK_ANCHOR)).unwrap();
+        let lock = std::fs::metadata(dir_path.join(LOCK)).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(anchor.ino(), lock.ino());
+        assert_eq!(lock.nlink(), 2);
+        let names: Vec<_> = std::fs::read_dir(&dir_path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

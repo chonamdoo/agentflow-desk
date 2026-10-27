@@ -130,9 +130,10 @@ impl State {
                 return;
             }
         }
-        if let (Some(seen), Some(failed)) = (success.attempt, slot.last_attempt)
-            && seen != failed
-        {
+        // §32.2 (6): the whole Option must match — an observation whose
+        // attempt is missing (or differs) cannot be attributed to the
+        // failed call and is not a success.
+        if success.attempt != slot.last_attempt {
             return;
         }
         slot.errors = 0;

@@ -1151,8 +1151,6 @@ def _replace_lock(directory: Path, how: str) -> None:
     if how == "delete_and_recreate":
         lock.unlink()
         lock.write_bytes(b"")
-    elif how == "delete_only":
-        lock.unlink()
     elif how == "rename_over":
         fresh = directory / "fresh.tmp"
         fresh.write_bytes(b"")
@@ -1170,14 +1168,14 @@ def _replace_lock(directory: Path, how: str) -> None:
 
 
 @pytest.mark.parametrize("held", [False, True], ids=["idle", "old_inode_held"])
-@pytest.mark.parametrize("how", ["delete_and_recreate", "delete_only", "rename_over", "symlink", "anchor_replaced"])
+@pytest.mark.parametrize("how", ["delete_and_recreate", "rename_over", "symlink", "anchor_replaced"])
 def test_replaced_run_lock_is_never_trusted(af_bin: Path, repo: Path, how: str, held: bool):
     """원장 #140 — 유지(lease는 inode 결속·교체 시 fail-closed): run lock 파일이 다른 inode로 바뀌면 `continue`는 그 lock을 믿지 않고 rc 1·쓰기 0.
 
     The lock inode is pinned by its hard-link anchor (`ledger.lock.anchor`)
-    when `af` first creates it. After the lock is deleted, recreated,
+    when `af` first creates it. After the lock is deleted and recreated,
     renamed over, symlinked or its anchor swapped — whether or not a process
-    still holds the old inode — `continue` refuses to append.
+    still holds the old inode — `continue` refuses to append (two names on two inodes: G44, still rc 1).
     """
     run = lf.run_id(1)
     common = _common(repo)
@@ -1204,3 +1202,37 @@ def test_replaced_run_lock_is_never_trusted(af_bin: Path, repo: Path, how: str, 
     assert "lock" in result.stderr
     assert ledger.read_bytes() == before
     assert not [p.name for p in directory.iterdir() if p.name.startswith(".")]
+
+
+@pytest.mark.parametrize("left", ["anchor_only", "lock_only"])
+def test_interrupted_lock_initialization_is_resume_closed(af_bin: Path, repo: Path, left: str):
+    """원장 #140 — 유지(inode 결속; 초기화 중단은 교체가 아니다 — 설계 §5 v2.10.2·§32.4·INV-9): 두 이름 중 하나만 남은 lock은 `continue`가 남은 이름에서 다시 link해 사람 조치 없이 전진한다."""
+    run = lf.run_id(1)
+    ledger = lf.write_run(_common(repo), run, PROVIDER_BLOCKED_RUN)
+    directory = ledger.parent
+    lf.make_lock(directory)
+    os.unlink(directory / ("ledger.lock" if left == "anchor_only" else "ledger.lock.anchor"))
+    survivor = directory / ("ledger.lock.anchor" if left == "anchor_only" else "ledger.lock")
+    inode = survivor.stat().st_ino
+
+    result = _continue(af_bin, repo, run)
+    assert result.returncode == 2, result.stderr
+    assert json.loads(result.stdout)["appended"] == [len(PROVIDER_BLOCKED_RUN) + 1]
+    lock, anchor = directory / "ledger.lock", directory / "ledger.lock.anchor"
+    assert lock.stat().st_ino == anchor.stat().st_ino == inode
+    assert lock.stat().st_nlink == 2
+    assert sorted(p.name for p in directory.iterdir()) == ["ledger.jsonl", "ledger.lock", "ledger.lock.anchor"]
+    code, body, _ = _replay(af_bin, repo, run)
+    assert code == 0 and body["verdict"] == "reproduced"
+
+
+@pytest.mark.parametrize(("error_attempt", "success_attempt"), [(1, None), (None, 1), (1, 2)],
+                         ids=["some_none", "none_some", "different_some"])
+def test_success_with_an_unmatched_attempt_does_not_resolve_a_provider_error(
+        af_bin: Path, repo: Path, error_attempt, success_attempt):
+    """원장 해당 없음 — 설계 §32.2 (6)·§32.4(v2.10.2): 해소 관측의 attempt는 `Option` 전체로 비교 — 결측·불일치 관측은 성공이 아니다."""
+    blocked = lf.base_run() + [lf.provider_error("c1", attempt=error_attempt)]
+    _, body = _final(af_bin, repo, blocked + [lf.cost_call("c2", attempt=success_attempt)], 1)
+    assert body["final"] == PROVIDER_BLOCKED
+    _, body = _final(af_bin, repo, blocked + [lf.cost_call("c2", attempt=error_attempt)], 2)
+    assert body["final"]["decision"] != "blocked"
