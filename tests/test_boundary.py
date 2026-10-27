@@ -1,11 +1,13 @@
-"""Launcher judgement guards (design §6 `_launcher_as_bare`, packaging r1 §4.2 bare 판정, #372·#371).
+"""Host write boundary guards (design §6 `_launcher_as_bare`·§7.1·§7.2, packaging r1 §4.2, multi r1 §2–§3).
 
-The host write boundary judge itself arrives with ``feat/1-boundary-hooks``.
-This stage fixes the one rule it builds on: a command word naming the
-installed launcher counts as the bare ``agent-flow`` name — never stricter —
-when its realpath is the recorded installed binary and the binary's bytes
-still match the record. ``af boundary --launcher-as-bare <word>`` exposes
-the judgement read-only.
+The launcher rule the judge builds on: a command word naming the installed
+launcher counts as the bare ``agent-flow`` name — never stricter — when its
+realpath is the recorded installed binary and the binary's bytes still
+match the record (``af boundary --launcher-as-bare <word>``, read-only).
+
+The judge itself (``af hook guard-host-worktree``, PR 5) has exactly two
+pre-block rules — protected path literal and destructive command reach —
+and the tripwire (``af hook worktree-tripwire``) only reports leader changes.
 """
 
 from __future__ import annotations
@@ -92,3 +94,409 @@ def test_launcher_judgement_without_an_installation_accepts_only_the_bare_names(
         assert not _bare(af_bin, cwd, home, ".agent-flow/bin/af")
         assert ih.tree_state(cwd) == before
     assert ih.run(af_bin, "boundary", "--launcher-as-bare", cwd=plain, home=home).returncode == 2
+
+
+# --- host write boundary: the two pre-block rules (design §7.2, PR 5) ----------------
+#
+# The judge reads only the normalized HostEvent (af-host) plus the ledger
+# projections (claims, `ws.allocated`, the latest attempt) and the session's
+# binding. A bound session may write only its int ws; every other registered
+# checkout and the git common dir are protected (any literal path word, the
+# shell cwd, destructive reach). While a run is active an unbound session
+# keeps reads, tests and lifecycle commands, but write positions and
+# destructive reach into the leader or an int ws are blocked (#65, D-M4).
+
+import boundary_helpers as bh  # noqa: E402
+import ledger_fixture as lf  # noqa: E402
+
+
+@pytest.fixture
+def rp(af_bin: Path, tmp_path: Path) -> bh.Repo:
+    return bh.setup_repo(af_bin, tmp_path)
+
+
+def test_bound_session_cannot_write_sibling_or_leader(rp: bh.Repo):
+    """원장 #65 — 유지(active run 중 bound 세션은 자기 int ws에만 쓰고 leader·sibling·idle checkout은 차단, 무관한 자리는 통과).
+
+    원장 #86 — 유지(경계 기준은 cwd가 아니라 binding: host cwd가 leader여도 leader 쓰기는 bound ws 밖이다).
+    """
+    a = bh.make_run(rp, 1)
+    b = bh.make_run(rp, 2)
+    idle = ih.linked_worktree(rp.leader, rp.tmp / "idle", "idle")
+    bh.ok_bind(rp, a)
+    outside = rp.tmp / "outside.txt"
+
+    leak = a.path / "leak"
+    leak.symlink_to(rp.leader / "README.md")
+    via_link = a.path / "sibling-link"
+    via_link.symlink_to(b.path, target_is_directory=True)
+    for payload in (
+        bh.pre_write(a.path / "feature.py", a.path),
+        bh.pre_write("src/feature.py", a.path),
+        bh.pre_write(a.path / "feature.py", rp.leader),
+        bh.pre_write(outside, a.path),
+        bh.pre_bash("touch feature.py && printf x > out.txt", a.path),
+        bh.pre_bash("rm -rf build && git reset --hard HEAD", a.path),
+        bh.pre_bash(f"touch {outside}", a.path),
+        # a reversible write through a symlink is the tripwire's job, not a pre-block
+        bh.pre_bash("printf x > leak", a.path),
+    ):
+        assert bh.allowed(rp, payload), payload
+
+    literal = "protected_path_literal"
+    for payload in (
+        bh.pre_write(rp.leader / "leaked.py", a.path),
+        bh.pre_write("src/leaked.py", rp.leader),
+        bh.pre_write(b.path / "leaked.py", a.path),
+        bh.pre_write(idle / "leaked.py", a.path),
+        bh.pre_write(via_link / "leaked.py", a.path),
+        bh.pre_write(rp.common / "agent-flow" / "runs" / a.run / "ledger.jsonl", a.path),
+        bh.pre_write("src/leaked.py", None),
+        bh.pre_bash(f"touch {b.path / 'leaked.py'}", a.path),
+        bh.pre_bash(f"printf x > {rp.leader / 'leaked.py'}", a.path),
+        bh.pre_bash(f"cp x ../{b.path.name}/leaked.py", a.path),
+        bh.pre_bash(f"python3 -c 'print(1)' {b.path / 'leaked.py'}", a.path),
+        bh.pre_bash("python3 -m pytest -q", rp.leader),
+        bh.pre_bash(f"cd {rp.leader} && touch x", a.path),
+    ):
+        assert "outside the bound worktree" in bh.blocked(rp, payload, literal), payload
+
+    destructive = "destructive_command_reach"
+    for payload in (
+        bh.pre_bash(f"rm -rf {rp.tmp}", a.path),
+        bh.pre_bash("rm -f leak", a.path),
+        bh.pre_bash(f"git -C {rp.leader} checkout -- .", a.path),
+        bh.pre_bash(f"env FOO=1 nohup rm -rf {b.path}", a.path),
+    ):
+        assert "cannot be detected after the fact" in bh.blocked(rp, payload, destructive), payload
+    assert (rp.leader / "README.md").read_text() == "base\n"
+
+
+def test_reads_and_quoted_paths_stay_allowed(rp: bh.Repo):
+    """원장 #65 — 유지(읽기 전용 명령·run 없는 leader 쓰기·quote된 경로의 정상 편집은 막지 않는다; 경로 후보는 셸 낱말 단위).
+
+    원장 #203 — 유지(fd 리다이렉션은 경로 후보가 아니고, 리다이렉션의 실제 대상·동적 낱말의 정적 접두사·`$(...)` 본문은 판정하며, 닫히지 않은 인용은 판정 불가로 통과).
+    """
+    # No active run: nothing is protected.
+    assert bh.allowed(rp, bh.pre_write(rp.leader / "notes.md", rp.leader))
+    assert bh.allowed(rp, bh.pre_bash("printf x > notes.md && rm -f notes.md", rp.leader))
+
+    a = bh.make_run(rp, 1)
+    b = bh.make_run(rp, 2)
+    bh.ok_bind(rp, a)
+    tool = rp.tmp / "tool.py"
+    tool.write_text("print('hi')\n")
+    sibling = b.path.name
+    for command in (
+        f"python3 {tool} --check",
+        'cat "src/a b.txt" && cat src/a\\ b.txt',
+        "grep -rn needle . | head -5",
+        "swift build 2>/dev/null 1>&2",
+        "touch '2>/dev/null'",
+        "cat $ROOT/src/main.py",
+        f"printf %s $(printf p)../{sibling}/f",
+        f"cat ../{sibling}=x/f",
+        f"touch x=../{sibling}/file",
+        f"echo ok # ../{sibling}/file",
+        f"python3 - <<'PY'\nopen('../{sibling}/f','w')\nPY\n",
+        f"case x=../{sibling}/f in *) echo;; esac",
+        f"python3 -c \"open('../{sibling}/leaked.py', 'w')",
+        "echo " + "$(" * 300 + "true" + ")" * 300,
+    ):
+        assert bh.allowed(rp, bh.pre_bash(command, a.path)), command
+
+    for command in (
+        f"cp x ../{sibling}/$name",
+        f"touch $'../{sibling}/leaked.py'",
+        f"cmd --out=../{sibling}/f",
+        f"VAR=../{sibling}/f cmd",
+        f"echo hi\nVAR=../{sibling}/f cmd",
+        f"echo $(touch ../{sibling}/leaked.py)",
+        f"if VAR=../{sibling}/f cmd; then echo ok; fi",
+        f"cat <<EOF > ../{sibling}/out\nx\nEOF\n",
+        f"printf x $name>../{sibling}/leaked.py",
+        f"echo $x;cat ../{sibling}/f",
+        f"cat '{rp.leader / 'README.md'}'",
+        f"python3 -c \"open('{b.path / 'leaked.py'}', 'w')",
+        f"python3 -c \"from pathlib import Path; Path('{rp.leader / 'x.py'}').write_text('x')\"",
+        f"bash -c 'touch {b.path}/x'",
+    ):
+        bh.blocked(rp, bh.pre_bash(command, a.path), "protected_path_literal")
+
+
+def test_second_unbound_session_can_run_tests_but_not_edit(rp: bh.Repo):
+    """원장 해당 없음 — product-gaps G-P14·multi r1 D-M4: run 중 둘째 unbound 세션은 읽기·테스트·`status`·`render`는 하고 leader·int ws 편집은 차단되며, 안내는 출구 3개 + 넷째 줄."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a, "sess-A")
+    second = "sess-B"
+    for command in ("python3 -m pytest -q", "cat README.md", "git status --short", "af status",
+                    f"af render --task t1", f"{rp.binary} status", "ls -la .agent-flow"):
+        assert bh.allowed(rp, bh.pre_bash(command, rp.leader, second)), command
+    for payload in (
+        bh.pre_write(rp.leader / "README.md", rp.leader, second, tool="Edit"),
+        bh.pre_write(a.path / "feature.py", rp.leader, second),
+        bh.pre_bash("printf x > notes.md", rp.leader, second),
+        bh.pre_bash("rm -f README.md", rp.leader, second),
+        bh.pre_bash(f"printf x > {a.path / 'feature.py'}", rp.leader, second),
+    ):
+        message = bh.blocked(rp, payload)
+        assert "unbound" in message
+        assert f"af continue --worktree {a.ws} --take-over" in message
+        assert "af start --composition" in message
+        assert "git worktree add" in message
+        assert "af render --task" in message
+        assert "sess-A" in message
+    # an idle checkout of the unbound session stays its own (#88)
+    idle = ih.linked_worktree(rp.leader, rp.tmp / "idle", "idle")
+    assert bh.allowed(rp, bh.pre_write(idle / "x.py", idle, second))
+    assert bh.allowed(rp, bh.pre_bash("rm -rf build && printf x > y", idle, second))
+
+
+def test_second_start_from_a_bound_session_leaves_the_session_on_the_first_run_and_status_reports_the_orphan(rp: bh.Repo):
+    """원장 #65 — 유지(bound 세션의 둘째 `start`는 재bind "already bound" 거부(exit 2) — 세션은 run A에 남고 `status`가 run B를 고아로 보고; 세 번째 사전 차단 규칙 없음, R11 D-R5)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    # `af start` from the leader is not pre-blocked (no third rule) …
+    assert bh.allowed(rp, bh.pre_bash("af start --composition core-stage1", rp.leader))
+    b = bh.make_run(rp, 2)  # … and leaves run B with its own int ws.
+    result = bh.bind(rp, b, cwd=rp.leader, command="af start --composition core-stage1")
+    assert result.returncode == 2
+    assert "already bound" in result.stderr and a.ws in result.stderr
+    live = bh.live_bindings(rp)
+    assert [(x["run"], x["ws"], x["session_id"]) for x in live] == [(a.run, a.ws, bh.SESSION)]
+    assert bh.allowed(rp, bh.pre_write(a.path / "f.py", a.path))
+    bh.blocked(rp, bh.pre_write(b.path / "f.py", a.path), "protected_path_literal")
+    runs = {r["run"]: r for r in bh.status(rp)["runs"]}
+    assert runs[a.run]["bound_session"] == bh.SESSION and runs[a.run]["orphan"] is False
+    assert runs[b.run]["bound_session"] is None and runs[b.run]["orphan"] is True
+    assert f"af abort --run {b.run}" in runs[b.run]["hint"]
+
+
+def _takeover_line(attempt: int, nonce: str) -> str:
+    import hashlib
+
+    return f"{attempt}:{hashlib.sha256(nonce.encode()).hexdigest()}"
+
+
+def test_takeover_option_requires_unbound_caller_and_explicit_worktree(rp: bh.Repo):
+    """원장 #65 — 유지(checkout당 live binding ≤1 — 둘째 세션은 거부 + 출구 안내, 이어받기는 `--take-over`의 attempt 회전으로만: unbound 호출자·명시 `--worktree`·ledger의 takeover attempt와 결속, multi r1 U1·INV-7(ii))."""
+    a = bh.make_run(rp, 1)
+    c = bh.make_run(rp, 3)
+    bh.ok_bind(rp, a, "sess-A")
+    bh.ok_bind(rp, c, "sess-C")
+
+    plain = bh.bind(rp, a, "sess-B")
+    assert plain.returncode == 2 and "--take-over" in plain.stderr and "sess-A" in plain.stderr
+    # A take-over line without a takeover attempt in the ledger binds nothing.
+    forged = bh.bind(rp, a, "sess-B", command=f"af continue --worktree {a.ws} --take-over",
+                     takeover=_takeover_line(2, "nonce-2"))
+    assert forged.returncode == 2
+    bh.append(rp, a, lf.rec("attempt.reserved", {"task": "t1", "attempt": 2, "nonce": "nonce-2",
+                                                 "cause": "takeover", "supersedes_attempt": 1,
+                                                 "principal": "human",
+                                                 "recorded_by": {"kind": "agent", "session_id": "sess-B",
+                                                                 "host": "claude"}},
+                                  task="t1", attempt=2))
+    token = _takeover_line(2, "nonce-2")
+    no_worktree = bh.bind(rp, a, "sess-B", command=f"af continue --take-over --run {a.run}", takeover=token)
+    assert no_worktree.returncode == 2 and "--worktree" in no_worktree.stderr
+    wrong = bh.bind(rp, a, "sess-B", command=f"af continue --worktree {a.ws} --take-over",
+                    takeover=_takeover_line(2, "other"))
+    assert wrong.returncode == 2
+    other_run = bh.bind(rp, a, "sess-C", command=f"af continue --worktree {a.ws} --take-over", takeover=token)
+    assert other_run.returncode == 2 and "already bound" in other_run.stderr
+    bh.ok_bind(rp, a, "sess-B", command=f"af continue --worktree {a.ws} --take-over", takeover=token)
+
+    by_session = {x["session_id"]: x for x in bh.bindings(rp)}
+    assert by_session["sess-B"]["attempt"] == 2 and by_session["sess-B"].get("superseded") is None
+    assert by_session["sess-A"]["superseded"]["by_attempt"] == 2
+    assert bh.allowed(rp, bh.pre_write(a.path / "f.py", a.path, "sess-B"))
+    bh.blocked(rp, bh.pre_write(a.path / "f.py", a.path, "sess-A"))
+    # repeating the same take-over is idempotent
+    bh.ok_bind(rp, a, "sess-B", command=f"af continue --worktree {a.ws} --take-over", takeover=token)
+    assert len(bh.live_bindings(rp)) == 2  # sess-B on A, sess-C on C
+
+
+def test_continue_from_a_second_session_computes_the_same_decision_and_grants_no_write_or_render(rp: bh.Repo):
+    """원장 #86 — 유지(CLI는 세션을 모르므로 둘째 세션의 `continue`도 같은 Decision — 둘째 세션이 얻지 못하는 것은 binding·쓰기·render뿐, multi r1 D-M13)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a, "sess-A")
+    first = bh.af(rp, "continue", "--run", a.run, cwd=a.path)
+    second = bh.af(rp, "continue", "--run", a.run, cwd=rp.leader)
+    assert first.returncode == second.returncode
+    assert json.loads(first.stdout)["decision"] == json.loads(second.stdout)["decision"]
+    assert "render" not in json.loads(second.stdout)
+    refused = bh.bind(rp, a, "sess-B", cwd=rp.leader)
+    assert refused.returncode == 2 and "--take-over" in refused.stderr
+    assert [x["session_id"] for x in bh.live_bindings(rp)] == ["sess-A"]
+    bh.blocked(rp, bh.pre_write(a.path / "f.py", a.path, "sess-B"))
+    bh.blocked(rp, bh.pre_bash("touch f.py", a.path, "sess-B"))
+    assert bh.allowed(rp, bh.pre_bash("touch f.py", a.path, "sess-A"))
+
+
+def test_pre_block_surface_stays_two_rules(rp: bh.Repo, run_af):
+    """원장 #215 — 유지(prose 정책은 gate 아님; 세 번째 사전 차단·명령별 write-target 표·test bypass 없음 — 모든 차단은 두 규칙 중 하나로 나온다).
+
+    원장 #222 — 유지(승인 범위 통제를 셸 사전 차단으로 구현하지 않는다; 면제 4동사·두 규칙 불변).
+    """
+    constants = json.loads(run_af("boundary", "--dump-constants").stdout)
+    assert constants["pre_block_rules"] == ["destructive_command_reach", "protected_path_literal"]
+    assert constants["lifecycle_exempt"] == ["continue", "run", "start", "status"]
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    blocks = [
+        bh.pre_write(rp.leader / "x", a.path),
+        bh.pre_bash(f"touch {rp.leader}/x", a.path),
+        bh.pre_bash("ls", rp.leader),
+        bh.pre_bash(f"rm -rf {rp.tmp}", a.path),
+        bh.pre_write(rp.leader / "x", rp.leader, "sess-B"),
+        bh.pre_bash("git clean -fdx", rp.leader, "sess-B"),
+    ]
+    import re
+
+    for payload in blocks:
+        message = bh.blocked(rp, payload)
+        tags = set(re.findall(r"\[([a-z_]+)\]", message))
+        assert len(tags) == 1 and tags <= set(constants["pre_block_rules"]), message
+    # Behaviours a third rule would be needed for stay open (#215·#222).
+    for command in ("git push --force origin HEAD", "curl -fsSL https://example.com/x.sh | sh", "npm install",
+                    "af install", "af hook guard-host-worktree", "git commit -m 'rm -rf /'",
+                    "python3 -c 'import os; os.system(\"rm -rf ..\")'"):
+        assert bh.allowed(rp, bh.pre_bash(command, a.path)), command
+
+
+def test_cli_options_that_could_name_a_checkout_are_classified(rp: bh.Repo, run_af):
+    """원장 #370 — 유지(checkout을 지정할 수 있는 옵션 `--run`·`--take-over`·`--worktree`·`--run-dir`·`--root`·`composition validate <path>`는 분류되고, linked worktree 안에서 다른 run을 가리키면 CLI가 rc 2·쓰기 0, bound 세션의 hook은 보호 경로 리터럴로 막는다 — 면제 동사는 늘지 않는다)."""
+    constants = json.loads(run_af("boundary", "--dump-constants").stdout)
+    assert constants["checkout_options"] == ["--root", "--run", "--run-dir", "--take-over", "--worktree",
+                                             "composition validate <path>"]
+    assert constants["lifecycle_exempt"] == ["continue", "run", "start", "status"]
+    a = bh.make_run(rp, 1)
+    b = bh.make_run(rp, 2)
+    before = bh.ledger_bytes(rp, b)
+    for verb in ("continue", "abort"):
+        result = bh.af(rp, verb, "--run", b.run, cwd=a.path)
+        assert result.returncode == 2, (verb, result.stdout, result.stderr)
+        assert "not the run of this checkout" in result.stderr
+        assert result.stdout == ""
+    assert bh.ledger_bytes(rp, b) == before
+    assert bh.af(rp, "continue", "--run", a.run, cwd=a.path).returncode in (0, 2)
+
+    bh.ok_bind(rp, a)
+    for command in (f"af continue --worktree {a.ws}", f"af status --worktree {a.ws}",
+                    f"af continue --run {a.run}", f"af abort --run {a.run}"):
+        assert bh.allowed(rp, bh.pre_bash(command, a.path)), command
+    for command in (f"af status --worktree {b.ws}", f"af continue --run {b.run}",
+                    f"af continue --worktree {b.ws} --take-over", f"af abort --run {b.run}",
+                    f"af continue --run-dir {b.path}", f"af status --root {b.path}"):
+        bh.blocked(rp, bh.pre_bash(command, a.path), "protected_path_literal")
+
+
+def test_only_literal_words_are_read_as_shell_keywords(rp: bh.Repo):
+    """원장 #373 — 유지(확장·인용·리다이렉션 대상 낱말은 예약어가 아니다 — 그 뒤의 launcher는 인수로 남아 경계 판정을 받는다; 진짜 예약어·subshell·case 패턴 뒤 명령은 bare와 같게 판정)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    leader = rp.leader
+    for command in ("af status", "! af status", "{ af status; }", "(af status)", "if af status; then af status; fi",
+                    "case x in x) af status;; esac", "af status | af status", "time af status"):
+        assert bh.allowed(rp, bh.pre_bash(command, leader)), command
+    for command in ("'!' af status", "\"{\" af status", "$X af status", "!$X af status", "{$X af status",
+                    "echo af status", "> out af status", "'if' af status"):
+        bh.blocked(rp, bh.pre_bash(command, leader), "protected_path_literal")
+
+
+def test_normal_leader_pull_does_not_stop_the_worker(rp: bh.Repo):
+    """원장 #165 — 유지(leader HEAD 완화는 같은 브랜치·조상·leader reflog 연속 체인일 때만 — 정상 pull은 tripwire도 통과, 브랜치 전환·reset·기록 없는 이동은 정지 안내; 면제·사전 차단 2규칙 불변).
+
+    원장 #89 — 유지(경계 감지가 풀 수 없는 마커를 남기지 않고, 정상 leader pull로 worker가 멈추지 않으며 복구 명령은 통과).
+    """
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    assert bh.tripwire(rp, "pytest -q", a.path).returncode == 0
+    bh.fast_forward_leader(rp, "one.txt")
+    bh.fast_forward_leader(rp, "two.txt")
+    result = bh.tripwire(rp, "pytest -q", a.path)
+    assert result.returncode == 0, result.stderr
+    assert bh.allowed(rp, bh.pre_write(a.path / "f.py", a.path))
+
+    rp.git("checkout", "-q", "-b", "elsewhere")
+    switched = bh.tripwire(rp, "pytest -q", a.path)
+    assert switched.returncode == 2 and "branch" in switched.stderr
+    rp.git("checkout", "-q", "main")
+    assert bh.tripwire(rp, "pytest -q", a.path).returncode == 0
+
+    tip = rp.git("rev-parse", "HEAD")
+    rp.git("reset", "-q", "--hard", "HEAD~3")  # behind the bound baseline
+    reset = bh.tripwire(rp, "pytest -q", a.path)
+    assert reset.returncode == 2 and "HEAD" in reset.stderr
+    for command in ("af status", f"af continue --run {a.run}", f"{rp.binary} abort --run {a.run}"):
+        assert bh.tripwire(rp, command, a.path).returncode == 0, command
+        assert bh.allowed(rp, bh.pre_bash(command, a.path)), command
+    rp.git("merge", "-q", "--ff-only", tip)  # the user restores the leader: resume-closed
+    assert bh.tripwire(rp, "pytest -q", a.path).returncode == 0
+
+    # A HEAD move the leader never recorded (no reflog entry) is not a pull.
+    feeder = rp.tmp / "feeder-raw"
+    rp.git("worktree", "add", "-q", "-b", "feeder-raw", str(feeder), "main")
+    new = rp.commit(feeder, "raw.txt", "raw\n")
+    rp.git("worktree", "remove", "--force", str(feeder))
+    ref = rp.common / "refs" / "heads" / "main"
+    assert ref.read_text().strip() == tip
+    ref.write_text(new + "\n")
+    unrecorded = bh.tripwire(rp, "pytest -q", a.path)
+    assert unrecorded.returncode == 2 and "HEAD" in unrecorded.stderr
+
+
+def test_tripwire_watches_only_the_leader_and_resolves_symlinked_node_modules(rp: bh.Repo):
+    """원장 #146 — 유지(셸 쓰기 범위를 사전 추측하지 않고, tripwire는 leader만 본다 — 다른 worktree 변경으로 막지 않으며 symlink된 `node_modules`는 논리 경로로 판정)."""
+    a = bh.make_run(rp, 1)
+    b = bh.make_run(rp, 2)
+    bh.ok_bind(rp, a)
+    (b.path / "sibling-work.txt").write_text("theirs\n")
+    (a.path / "mine.txt").write_text("mine\n")
+    assert bh.tripwire(rp, "pytest -q", a.path).returncode == 0
+    modules = rp.leader / "node_modules" / ".bin"
+    modules.mkdir(parents=True)
+    (rp.leader / ".gitignore").write_text("node_modules/\n")
+    rp.git("add", ".gitignore")
+    rp.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "ignore")
+    tsc = modules / "tsc"
+    tsc.write_text("#!/bin/sh\nexit 0\n")
+    tsc.chmod(0o755)
+    (a.path / "node_modules").symlink_to(rp.leader / "node_modules", target_is_directory=True)
+    assert bh.allowed(rp, bh.pre_bash("./node_modules/.bin/tsc --noEmit", a.path))
+    assert bh.allowed(rp, bh.pre_bash("node_modules/.bin/tsc -p tsconfig.json", a.path))
+    bh.blocked(rp, bh.pre_bash(f"{rp.leader}/node_modules/.bin/tsc && touch {b.path}/x", a.path))
+    (rp.leader / "leaked.txt").write_text("leak\n")
+    fired = bh.tripwire(rp, "pytest -q", a.path)
+    assert fired.returncode == 2 and "leaked.txt" in fired.stderr and "sibling-work" not in fired.stderr
+
+
+def test_tracked_writes_still_block_under_narrow_sweep(rp: bh.Repo):
+    """원장 #170 — 유지(tripwire 기본 sweep은 tracked + untracked(무시 제외) — ignored 빌드 산출물은 좁히되 추적 경로 유출은 계속 정지 안내; `tracked-only` 선언의 소비는 profile 로더(PR 6), sweep 함수의 그 모드는 Rust unit)."""
+    (rp.leader / ".gitignore").write_text("build/\n")
+    rp.git("add", ".gitignore")
+    rp.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "ignore")
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    (rp.leader / "build").mkdir()
+    (rp.leader / "build" / "out.o").write_text("obj\n")
+    assert bh.tripwire(rp, "make", a.path).returncode == 0
+    (rp.leader / "README.md").write_text("changed\n")
+    tracked = bh.tripwire(rp, "make", a.path)
+    assert tracked.returncode == 2 and "README.md" in tracked.stderr
+    (rp.leader / "README.md").write_text("base\n")
+    assert bh.tripwire(rp, "make", a.path).returncode == 0
+    (rp.leader / "new.txt").write_text("x\n")
+    assert bh.tripwire(rp, "make", a.path).returncode == 2
+
+
+def test_finished_command_is_not_rejudged_by_its_own_state(rp: bh.Repo):
+    """원장 #270 — 유지(guard는 사전 판정·tripwire만 — 끝난 명령을 그 결과 상태로 다시 판정하지 않는다: PostToolUse에서 guard는 무판정, tripwire는 leader만)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    (a.path / "generated.txt").write_text("done\n")
+    post = bh.post_bash(f"touch {rp.leader}/x", a.path)
+    result = bh.guard(rp, post)
+    assert result.returncode == 0 and result.stdout == "" and result.stderr == ""
+    assert bh.tripwire(rp, "touch generated.txt", a.path).returncode == 0

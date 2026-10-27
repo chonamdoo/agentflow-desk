@@ -564,3 +564,391 @@ def test_output_lines_are_capped(af_bin: Path, tmp_path: Path):
     lines = hc.normalize(af_bin, tmp_path, "claude", payload)["output_lines"]
     assert len(lines) == cap
     assert lines[0] == {"prefix": "status_json", "text": "0"}
+
+
+# --- hook bodies: bind · tripwire · spool · protected branch (PR 5) -----------------
+
+import concurrent.futures  # noqa: E402
+import os  # noqa: E402
+
+import boundary_helpers as bh  # noqa: E402
+import ledger_fixture as lf  # noqa: E402
+
+
+@pytest.fixture
+def rp(af_bin: Path, tmp_path: Path) -> bh.Repo:
+    return bh.setup_repo(af_bin, tmp_path)
+
+
+def _cache_files(rp: bh.Repo) -> list[Path]:
+    directory = rp.leader / ".agent-flow" / "cache"
+    return sorted(directory.iterdir()) if directory.exists() else []
+
+
+def _parallel(n: int, call):
+    with concurrent.futures.ThreadPoolExecutor(max_workers=n) as pool:
+        return list(pool.map(lambda _: call(), range(n)))
+
+
+def test_parallel_tripwire_calls_yield_one_observation_and_one_token(rp: bh.Repo):
+    """원장 #165 — 유지(같은 세션의 병렬 tripwire ×6: 불변·정상 pull은 모두 통과, status 축 편집은 모두 정지 안내; hook은 fact를 만들지 않는다 — `leader.observed` 1건·token 1개는 다음 `continue`가 만든다(PR 9), multi r1 T4·K-M6)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    ledger = bh.ledger_bytes(rp, a)
+    for result in _parallel(6, lambda: bh.tripwire(rp, "pytest -q", a.path)):
+        assert result.returncode == 0, result.stderr
+    bh.fast_forward_leader(rp)
+    for result in _parallel(6, lambda: bh.tripwire(rp, "pytest -q", a.path)):
+        assert result.returncode == 0, result.stderr
+    (rp.leader / "edited.txt").write_text("by the user\n")
+    results = _parallel(6, lambda: bh.tripwire(rp, "pytest -q", a.path))
+    assert [r.returncode for r in results] == [2] * 6
+    assert all("edited.txt" in r.stderr and f"af continue --worktree {a.ws}" in r.stderr for r in results)
+    assert bh.ledger_bytes(rp, a) == ledger
+    files = _cache_files(rp)
+    assert [p.name for p in files] == ["tripwire-stamps.json"]
+    json.loads(files[0].read_text("utf-8"))
+
+
+def test_hook_exit_zero_never_deadlocks(rp: bh.Repo):
+    """원장 #203 — 유지(PreToolUse 판정기는 예외·판정 불가·손상 입력에서 exit 0으로 통과 — 도구 호출을 막는 데드락 0; 깊은 중첩·잘린 인용도 죽지 않는다)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    raw_inputs = [b"", b"not json", b"[]", b"{\"tool_input\": " * 2000, b"\xff\xfe", b"{}" * 10]
+    for raw in raw_inputs:
+        for name in ("guard-host-worktree", "guard-protected-branch", "worktree-tripwire", "spool-command-run"):
+            result = bh.hook(rp, name, None, raw=raw)
+            assert result.returncode == 0, (name, raw[:20], result.stderr)
+    deep = bh.pre_bash("echo " + "$(" * 5000 + "x" + ")" * 5000, a.path)
+    assert bh.guard(rp, deep).returncode == 0
+    nested = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": bh.SESSION}
+    inner = nested
+    for _ in range(3000):
+        inner["tool_input"] = {}
+        inner = inner["tool_input"]
+    assert bh.guard(rp, nested).returncode == 0
+    # A judge that cannot read its inputs allows (and says why on stderr).
+    bindings = rp.leader / ".agent-flow" / "bindings"
+    os.rename(bindings, rp.tmp / "bindings.moved")
+    bindings.write_text("not a directory\n")
+    result = bh.guard(rp, bh.pre_write(rp.leader / "x", a.path))
+    assert result.returncode == 0 and "no judgement" in result.stderr
+
+
+def test_bind_hook_reports_failure_with_exit_2(rp: bh.Repo):
+    """원장 #203 — 유지(PostToolUse bind 실패는 exit 2 + stderr — 판정기 예외 exit 0 원칙은 PreToolUse에만; 실패한 lifecycle 명령·복합 명령의 출력은 binding을 만들지 않는다)."""
+    a = bh.make_run(rp, 1)
+    forged = bh.post_bash(f"af continue --worktree {a.ws}", a.path,
+                          stdout=bh.lifecycle_stdout(a).replace(a.run, lf.run_id(99)))
+    result = bh.hook(rp, "bind-host-worktree", forged, cwd=a.path)
+    assert result.returncode == 2 and "not a verified active run" in result.stderr
+    assert bh.bindings(rp) == []
+    no_session = bh.post_bash(f"af continue --worktree {a.ws}", a.path, session=None,
+                              stdout=bh.lifecycle_stdout(a))
+    no_session.pop("session_id")
+    assert bh.hook(rp, "bind-host-worktree", no_session, cwd=a.path).returncode == 2
+    failed = bh.post_bash(f"af continue --worktree {a.ws}", a.path, stdout=bh.lifecycle_stdout(a), success=False)
+    assert bh.hook(rp, "bind-host-worktree", failed, cwd=a.path).returncode == 0
+    compound = bh.post_bash(f"af continue --worktree {a.ws}; printf forged", a.path, stdout=bh.lifecycle_stdout(a))
+    assert bh.hook(rp, "bind-host-worktree", compound, cwd=a.path).returncode == 0
+    lookalike = bh.post_bash(f"node /tmp/agent-flow.mjs continue --worktree {a.ws}", a.path,
+                             stdout=bh.lifecycle_stdout(a))
+    assert bh.hook(rp, "bind-host-worktree", lookalike, cwd=a.path).returncode == 0
+    assert bh.bindings(rp) == []
+    outside = rp.tmp / "outside-bindings"
+    outside.mkdir()
+    (rp.leader / ".agent-flow" / "bindings").symlink_to(outside, target_is_directory=True)
+    result = bh.bind(rp, a)
+    assert result.returncode == 2 and "bindings" in result.stderr
+    assert list(outside.iterdir()) == []
+
+
+def test_spool_redacts_credential_shaped_words_before_write(rp: bh.Repo):
+    """원장 해당 없음 — product-gaps G-P7(#381 사례): spool hook은 argv를 낱말 구조대로 redaction한 뒤에만 쓴다 — 원문 비밀은 파일 어디에도 없고 `argv_sha256`(원문)·`argv_redacted`만 남는다."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    secret_token = "ghp_" + "a1B2c3D4e5" * 4
+    commands = [
+        ("curl -H 'Authorization: Bearer abcdefghijklmnop1234' https://api.example.com",
+         ["curl", "-H", "<redacted:authorization>", "https://api.example.com"]),
+        ("mysql -uroot -phunter2 app", ["mysql", "-uroot", "-p<redacted:password>", "app"]),
+        (f"GITHUB_TOKEN={secret_token} gh pr list", ["GITHUB_TOKEN=<redacted:env_secret>", "gh", "pr", "list"]),
+        ("deploy --password hunter2 --token=abc", ["deploy", "--password", "<redacted:password>",
+                                                   "--token=<redacted:password>"]),
+        ("git clone https://user:s3cr3t@example.com/r.git", ["git", "clone", "<redacted:url_userinfo>"]),
+        ("pytest -q tests/test_login.py", ["pytest", "-q", "tests/test_login.py"]),
+    ]
+    for command, _ in commands:
+        result = bh.hook(rp, "spool-command-run", bh.post_bash(command, a.path), cwd=a.path)
+        assert result.returncode == 0 and result.stdout == "" and result.stderr == ""
+    records = bh.spool_records(a.path)
+    assert [r["argv"] for r in records] == [argv for _, argv in commands]
+    assert [r["argv_redacted"] for r in records] == [True] * 5 + [False]
+    import hashlib
+    import shlex
+
+    for record, (command, _) in zip(records, commands):
+        original = json.dumps(shlex.split(command), separators=(",", ":"), ensure_ascii=False)
+        assert record["argv_sha256"] == hashlib.sha256(original.encode()).hexdigest()
+    raw = bh.spool_path(a.path).read_bytes()
+    for secret in (b"hunter2", b"s3cr3t", b"abcdefghijklmnop1234", secret_token.encode(), b"abc\""):
+        assert secret not in raw
+    scratch = a.path / ".agent-flow-scratch"
+    assert (scratch / ".gitignore").read_text() == "*\n"
+    assert rp.git("status", "--porcelain", cwd=a.path) == ""
+
+
+def test_spool_writes_the_normalized_exit_code_and_null_when_absent(rp: bh.Repo):
+    """원장 #196 — 유지(spool은 `HostEvent.exit_code`를 그대로 쓴다: Claude 성공 이벤트는 `null` + `host_reported_success: true`, 실패의 `Exit code N`은 N(`failure_error`) — 0으로 채우지 않는다).
+
+    원장 #102 — 유지(관측 hook은 PostToolUse에서 항상 exit 0이고 spool은 라우팅 전용 untrusted 기록이다).
+    """
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    ok = bh.hook(rp, "spool-command-run", bh.post_bash("pytest -q", a.path), cwd=a.path)
+    bad = bh.hook(rp, "spool-command-run", bh.post_bash("pytest -q", a.path, success=False), cwd=a.path)
+    assert ok.returncode == 0 and bad.returncode == 0
+    first, second = bh.spool_records(a.path)
+    assert (first["exit_code"], first["exit_source"], first["host_reported_success"]) == (None, "none", True)
+    assert (second["exit_code"], second["exit_source"], second["host_reported_success"]) == (1, "failure_error", False)
+    for record in (first, second):
+        assert record["host"] == "claude" and record["session_id"] == bh.SESSION
+        assert record["cwd"] == str(a.path) and record["tool_use_id"] == "toolu_3"
+    # Outside a managed ws nothing is spooled, and a non-command tool is ignored.
+    assert bh.hook(rp, "spool-command-run", bh.post_bash("pytest -q", rp.leader, "sess-X"),
+                   cwd=rp.leader).returncode == 0
+    assert not bh.spool_path(rp.leader).exists()
+
+
+def test_spool_concurrent_appends_never_interleave(rp: bh.Repo):
+    """원장 해당 없음 — multi r1 T1·K-M5: spool은 ws당 1파일·`O_APPEND` 단일 write ≤ 4 KiB — 32개 동시 append는 교차 없이 32줄, 큰 argv는 절단 + 원문 sha256, `tool_use_id` null은 그대로(비dedup)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    long_arg = "x" * 10000
+
+    def call(i: int):
+        command = f"echo {i} {long_arg}" if i % 4 == 0 else f"echo {i}"
+        return bh.hook(rp, "spool-command-run", bh.post_bash(command, a.path, tool_use_id=None), cwd=a.path)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+        results = list(pool.map(call, range(32)))
+    assert all(r.returncode == 0 for r in results)
+    lines = bh.spool_path(a.path).read_bytes().splitlines()
+    assert len(lines) == 32
+    records = [json.loads(line) for line in lines]
+    assert all(len(line) <= 4096 for line in lines)
+    assert sorted(int(r["argv"][1]) for r in records) == list(range(32))
+    assert sum(1 for r in records if r["argv_truncated"]) == 8
+    assert all(r["tool_use_id"] is None for r in records)
+
+
+def test_subagent_payloads_keep_one_binding_and_their_actor(rp: bh.Repo):
+    """원장 해당 없음 — multi r1 T12·INV-7(iii): 같은 세션의 subagent(`agent_id` 3종) payload는 binding 1개(부모)만 남기고 둘째 binding을 만들지 못하며, spool에는 `agent_id`가 보존된다(귀속은 `(ws, attempt)`)."""
+    a = bh.make_run(rp, 1)
+    b = bh.make_run(rp, 2)
+    bh.ok_bind(rp, a)
+    for agent in ("agent-1", "agent-2", None):
+        bh.ok_bind(rp, a, agent_id=agent)
+        refused = bh.bind(rp, b, agent_id=agent)
+        assert refused.returncode == 2 and "already bound" in refused.stderr
+        payload = bh.post_bash("pytest -q", a.path, agent_id=agent)
+        assert bh.hook(rp, "spool-command-run", payload, cwd=a.path).returncode == 0
+    live = bh.live_bindings(rp)
+    assert len(live) == 1 and live[0]["run"] == a.run and live[0]["session_id"] == bh.SESSION
+    assert [r["agent_id"] for r in bh.spool_records(a.path)] == ["agent-1", "agent-2", None]
+
+
+def test_tripwire_unreadable_file_uses_stable_sentinel(rp: bh.Repo):
+    """원장 #125 — 유지(읽기 불가 파일은 빈 값이 아닌 안정 sentinel — 그 상태가 유지되는 동안 오탐이 없고, 내용 변화는 읽을 수 있게 되면 잡힌다)."""
+    if os.geteuid() == 0:
+        pytest.skip("root reads mode-000 files; the sentinel is covered by the af-boundary unit test")
+    secret = rp.leader / "private.txt"
+    secret.write_text("x\n")
+    secret.chmod(0)
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    for _ in range(3):
+        assert bh.tripwire(rp, "pytest -q", a.path).returncode == 0
+    secret.chmod(0o600)
+    secret.write_text("changed\n")
+    assert bh.tripwire(rp, "pytest -q", a.path).returncode == 2
+
+
+def test_tripwire_never_mutates_leader(rp: bh.Repo):
+    """원장 #97 — 유지(tripwire는 탐지 전용 — leader의 작업 트리·index·HEAD·ref를 바꾸지 않는다(`reset --hard`·`checkout --force`·rescue commit 금지))."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    (rp.leader / "README.md").write_text("user edit in progress\n")
+    (rp.leader / "scratch.txt").write_text("untracked\n")
+    before = bh.leader_state(rp)
+    for _ in range(3):
+        assert bh.tripwire(rp, "pytest -q", a.path).returncode == 2
+    assert bh.leader_state(rp) == before
+
+
+def test_tripwire_exempts_only_ds_store(rp: bh.Repo):
+    """원장 #163 — 유지(tripwire 예외는 `.DS_Store` 하나 — 그 밖의 tracked·untracked 쓰기와 실행 표면 변경은 정지 안내)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    (rp.leader / ".DS_Store").write_bytes(b"\x00\x01")
+    (rp.leader / "sub").mkdir()
+    (rp.leader / "sub" / ".DS_Store").write_bytes(b"\x00")
+    assert bh.tripwire(rp, "ls", a.path).returncode == 0
+    for change in ("._DS_Store", "DS_Store", ".DS_Store.bak"):
+        (rp.leader / change).write_text("x\n")
+        assert bh.tripwire(rp, "ls", a.path).returncode == 2, change
+        (rp.leader / change).unlink()
+    assert bh.tripwire(rp, "ls", a.path).returncode == 0
+    link = rp.leader / ".agent-flow" / "bin" / "af"
+    link.unlink()
+    link.symlink_to("/bin/true")
+    surface = bh.tripwire(rp, "ls", a.path)
+    assert surface.returncode == 2 and ".agent-flow/bin/af" in surface.stderr
+
+
+def test_tripwire_stamp_cache_never_reduces_detection(rp: bh.Repo):
+    """원장 #167 — 유지(성능 캐시는 탐지력을 줄이지 않는다 — mtime 복원 재작성은 ctime으로 드러나고, 다른 device·형식 불일치·모양이 틀린 digest의 캐시는 믿지 않는다)."""
+    import hashlib
+
+    a = bh.make_run(rp, 1)
+    draft = rp.leader / "draft.txt"
+    draft.write_text("v1\n")
+    bh.ok_bind(rp, a)
+    assert bh.tripwire(rp, "ls", a.path).returncode == 0
+    cache = rp.leader / ".agent-flow" / "cache" / "tripwire-stamps.json"
+    assert cache.exists() and oct(cache.parent.stat().st_mode & 0o777) == "0o700"
+    stat = draft.stat()
+    draft.write_text("v2\n")
+    os.utime(draft, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    assert bh.tripwire(rp, "ls", a.path).returncode == 2
+    draft.write_text("v1\n")
+    assert bh.tripwire(rp, "ls", a.path).returncode == 0
+
+    body = json.loads(cache.read_text())
+    assert body["format"] == 1 and set(body["entries"]) == {"draft.txt"}
+    draft.write_text("v3\n")
+    now = draft.stat()
+    claims_v1 = {"dev": now.st_dev, "ino": now.st_ino, "size": now.st_size, "mtime_ns": now.st_mtime_ns,
+                 "ctime_ns": now.st_ctime_ns, "sha256": hashlib.sha256(b"v1\n").hexdigest()}
+    for poison in ({**body, "format": 999, "entries": {"draft.txt": claims_v1}},
+                   {**body, "device": -1, "entries": {"draft.txt": claims_v1}},
+                   {**body, "entries": {"draft.txt": {**claims_v1, "sha256": claims_v1["sha256"].upper()}}},
+                   {**body, "entries": {"draft.txt": {**claims_v1, "dev": now.st_dev + 1}}}):
+        cache.write_text(json.dumps(poison))
+        assert bh.tripwire(rp, "ls", a.path).returncode == 2, poison
+    draft.write_text("v1\n")
+    cache.write_text("{broken")
+    assert bh.tripwire(rp, "ls", a.path).returncode == 0
+    json.loads(cache.read_text())
+
+
+def test_stamp_cache_concurrent_writers_keep_detection(rp: bh.Repo):
+    """원장 #167 — 유지(stamp cache 동시 writer(k=6)는 `O_EXCL`+rename으로 멱등 — 찢긴 캐시·남은 tmp가 없고 cold와 warm 판정이 같다, multi r1 T5)."""
+    a = bh.make_run(rp, 1)
+    for i in range(20):
+        (rp.leader / f"dirty-{i}.txt").write_text(f"{i}\n")
+    bh.ok_bind(rp, a)
+    cold = [r.returncode for r in _parallel(6, lambda: bh.tripwire(rp, "ls", a.path))]
+    warm = [r.returncode for r in _parallel(6, lambda: bh.tripwire(rp, "ls", a.path))]
+    assert cold == warm == [0] * 6
+    assert [p.name for p in _cache_files(rp)] == ["tripwire-stamps.json"]
+    (rp.leader / "dirty-3.txt").write_text("changed\n")
+    assert [r.returncode for r in _parallel(6, lambda: bh.tripwire(rp, "ls", a.path))] == [2] * 6
+    (rp.leader / ".agent-flow" / "cache" / "tripwire-stamps.json.tmp-crashed").write_text("{")
+    (rp.leader / "dirty-3.txt").write_text("3\n")
+    assert bh.tripwire(rp, "ls", a.path).returncode == 0
+
+
+def _tamper_registration(rp: bh.Repo) -> None:
+    settings = rp.leader / ".claude" / "settings.local.json"
+    body = json.loads(settings.read_text())
+    for blocks in body["hooks"].values():
+        for block in blocks:
+            for item in block["hooks"]:
+                if "guard-host-worktree" in item["command"]:
+                    item["command"] = item["command"].replace("guard-host-worktree", "spool-command-run")
+    settings.write_text(json.dumps(body))
+
+
+def test_hook_integrity_violation_is_judged_before_leader_snapshot(rp: bh.Repo):
+    """원장 #100 — 유지(hook 무결성은 leader snapshot보다 먼저 기록과의 차이(치환·삭제·추가)로 판정 — 위반이면 binding·snapshot 0, install hash 세탁 없음)."""
+    a = bh.make_run(rp, 1)
+    recorded = ih.kit_json(rp.leader)["host_registrations"]["claude"]["digest"]
+    _tamper_registration(rp)
+    result = bh.bind(rp, a)
+    assert result.returncode == 2 and "hook integrity" in result.stderr
+    assert bh.bindings(rp) == [] and _cache_files(rp) == []
+    assert ih.kit_json(rp.leader)["host_registrations"]["claude"]["digest"] == recorded
+    settings = rp.leader / ".claude" / "settings.local.json"
+    body = json.loads(settings.read_text())
+    body["hooks"]["PreToolUse"] = []
+    settings.write_text(json.dumps(body))
+    assert bh.bind(rp, a).returncode == 2 and bh.bindings(rp) == []
+
+
+def test_registration_file_committed_by_another_machine_is_not_an_integrity_violation(rp: bh.Repo):
+    """원장 #100 — 유지(비교 대상은 managed 항목의 정규화 형태 — 다른 기계의 절대 경로가 든 공유 등록 파일·비관리 키 변경은 진단이지 위반이 아니다, U2 (5))."""
+    shared = rp.leader / ".claude" / "settings.json"
+    shared.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+        {"type": "command", "command": "/home/colleague/repo/.git/agent-flow/kit/bin/af hook guard-host-worktree"}]}]},
+        "permissions": {"allow": ["Bash(ls:*)"]}}))
+    rp.git("add", "-f", ".claude/settings.json")
+    rp.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "colleague settings")
+    local = rp.leader / ".claude" / "settings.local.json"
+    body = json.loads(local.read_text())
+    body["permissions"] = {"allow": ["Bash(git status:*)"]}
+    local.write_text(json.dumps(body))
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    assert bh.status(rp)["install"]["hook_integrity"] == {"state": "ok"}
+
+
+def test_recovery_commands_survive_a_hook_integrity_violation(rp: bh.Repo):
+    """원장 #103 — 유지(hook 무결성은 '기록과 다르면 위반'이고 자동 복구하지 않으며, 그 상태에서도 복구 명령(`status`·`continue`·`abort`)은 hook과 CLI 양쪽에서 통과)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    _tamper_registration(rp)
+    for command in ("af status", f"af continue --run {a.run}", f"af abort --run {a.run}"):
+        assert bh.allowed(rp, bh.pre_bash(command, a.path)), command
+        assert bh.tripwire(rp, command, a.path).returncode == 0
+    report = bh.status(rp)
+    assert report["install"]["hook_integrity"]["state"] == "failed"
+    assert bh.af(rp, "continue", "--run", a.run, cwd=a.path).returncode in (0, 2)
+    assert bh.af(rp, "abort", "--run", a.run, cwd=a.path).returncode == 0
+    settings = json.loads((rp.leader / ".claude" / "settings.local.json").read_text())
+    assert "spool-command-run" in json.dumps(settings["hooks"]["PreToolUse"])
+
+
+def test_gate_rejects_project_without_valid_kit_metadata(rp: bh.Repo):
+    """원장 #64 — 유지(손상·부재 kit metadata는 fail-closed — binding을 만들지 않고 판정도 하지 않으며(hook은 exit 0 + stderr 1줄, §14.1), 전진 명령은 rc 2)."""
+    a = bh.make_run(rp, 1)
+    kit_json = rp.common / "agent-flow" / "kit" / "kit.json"
+    kit_json.write_text("{damaged")
+    result = bh.bind(rp, a)
+    assert result.returncode == 0 and "could not be verified" in result.stderr
+    assert bh.bindings(rp) == []
+    guard = bh.guard(rp, bh.pre_write(rp.leader / "x", a.path))
+    assert guard.returncode == 0 and "no judgement" in guard.stderr
+    assert bh.af(rp, "continue", "--run", a.run, cwd=a.path).returncode == 2
+    kit_json.unlink()
+    assert bh.bind(rp, a).returncode == 0 and bh.bindings(rp) == []
+
+
+def test_protected_branch_guard_blocks_paths_back_to_the_leader(rp: bh.Repo):
+    """원장 #169 — 유지(보호 브랜치 판정은 도구 호출의 cwd를 쓰되 leader로 되돌아오는 형태(`cd <leader>`·`git -C`·`--git-dir`·`--work-tree`)는 계속 차단)."""
+    a = bh.make_run(rp, 1)
+
+    def branch_guard(command: str, cwd: Path):
+        return bh.hook(rp, "guard-protected-branch", bh.pre_bash(command, cwd), cwd=cwd)
+
+    for command in ("git commit -m x", "git push origin HEAD", "git status && git commit -am y"):
+        assert branch_guard(command, a.path).returncode == 0, command
+    for command in (f"cd {rp.leader} && git commit -m x", f"git -C {rp.leader} commit -m x",
+                    f"git --git-dir={rp.common} commit -m x", f"git --work-tree={rp.leader} --git-dir {rp.common} push",
+                    f"(cd {rp.leader}; git push origin main)", "env FOO=1 git commit -m x"):
+        cwd = rp.leader if command.startswith("env") else a.path
+        result = branch_guard(command, cwd)
+        assert result.returncode == 2 and "main" in result.stderr, command
+    assert branch_guard("git commit -m x", rp.leader).returncode == 2
+    assert branch_guard("git log --oneline", rp.leader).returncode == 0
+    assert branch_guard(f"cd {a.path} && git commit -m ok", rp.leader).returncode == 0
