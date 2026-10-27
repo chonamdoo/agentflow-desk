@@ -953,3 +953,43 @@ def test_filtered_reinstall_keeps_local_and_project_skills(af_bin: Path, leader:
         tiers = {item["name"]: item["tier"] for item in index["skills"]}
         assert tiers["mine"] == "local" and tiers["team"] == "project" and tiers["agent-flow"] == "kit"
     assert not any("local-skills" in k or "project-skills" in k for k in ih.receipt(leader)["files"])
+
+
+ANDROID_DETECTION_CASES = {
+    "kts-application": ({"build.gradle.kts": 'plugins { id("com.android.application") version "8.9.0" }\n'}, True),
+    "groovy-library": ({"build.gradle": "plugins { id 'com.android.library' version '8.9.0' }\n"}, True),
+    "plugin-in-a-module": ({"settings.gradle.kts": 'include(":app")\n',
+                            "app/build.gradle.kts": 'plugins { id("com.android.application") }\n'}, True),
+    "settings-only": ({"settings.gradle.kts": 'rootProject.name = "probe"\n'}, False),
+    "kotlin-jvm-only": ({"build.gradle.kts": 'plugins { kotlin("jvm") }\n'}, False),
+    "ktor": ({"build.gradle.kts": 'plugins { id("io.ktor.plugin") version "3.2.0" }\n'}, False),
+    "spring": ({"build.gradle.kts": 'plugins { id("org.springframework.boot") version "3.5.0" }\n'}, False),
+    "commented-plugin": ({"build.gradle.kts": '// id("com.android.application")\nplugins { kotlin("jvm") }\n'}, False),
+}
+
+
+@pytest.mark.parametrize("name", sorted(ANDROID_DETECTION_CASES))
+def test_detect_profile_android_only_with_android_plugin(af_bin: Path, leader: Path, home: Path, name: str):
+    """원장 #10 — 유지(Android plugin이 있는 Kotlin/Groovy Gradle 프로젝트만 android; 모든 Gradle 프로젝트를 Android로 잡지 않는다).
+
+    v1 `test_detect_profile_reports_android_for_android_plugin` and
+    `..._for_groovy_android_plugin` carried over to `af stack detect` (design
+    §20.2 PR 7): the checkout root is an exact `android` candidate only when
+    a Gradle file of its build applies `com.android.application|library`;
+    any other Gradle build never yields an exact `android` candidate.
+    """
+    files, android = ANDROID_DETECTION_CASES[name]
+    ih.ok_install(af_bin, leader, home, "--ci")
+    for rel, text in files.items():
+        (leader / rel).parent.mkdir(parents=True, exist_ok=True)
+        (leader / rel).write_text(text, "utf-8")
+    result = ih.run(af_bin, "stack", "detect", "--json", cwd=leader, home=home)
+    assert result.returncode == 0, result.stdout + result.stderr
+    root = [c for c in json.loads(result.stdout)["candidates"] if c["root"] == "."]
+    exact = [(c["profile"], c["confidence"]) for c in root if c["confidence"] == "exact"]
+    if android:
+        assert exact == [("android", "exact")]
+        assert all(s["rule"] == "gradle:android-plugin" for s in root[0]["signals"])
+    else:
+        assert ("android", "exact") not in exact
+        assert root, "a Gradle build is always reported (exact or ambiguous), never dropped"
