@@ -39,10 +39,15 @@ def test_boundary_constants_dump_names_the_narrow_exemption_set(run_af):
         ["boundary"],
         ["--versio"],
         ["boundary", "--dump"],
+        ["sandbox"],
+        ["sandbox", "probe", "extra"],
+        ["sandbox", "exec"],
+        ["sandbox", "exec", "--profile", "verify"],
+        ["sandbox", "exec", "--profile", "none", "--", "/bin/true"],
     ),
 )
 def test_unknown_or_unimplemented_commands_are_usage_errors(run_af, tmp_path: Path, args):
-    """원장 해당 없음 — PR1 범위: 스텁 3개 밖의 명령은 rc 2, stdout 없음, 축약 인정 없음, 쓰기 0."""
+    """원장 해당 없음 — 구현된 명령(PR1 스텁 3개 + PR 8 `sandbox probe|exec`) 밖이거나 인자가 틀린 명령은 rc 2, stdout 없음, 축약 인정 없음, 쓰기 0."""
     result = run_af(*args)
     assert result.returncode == 2
     assert result.stdout == ""

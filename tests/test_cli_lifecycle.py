@@ -1,0 +1,102 @@
+from __future__ import annotations
+
+import re
+import time
+from pathlib import Path
+
+import pytest
+
+from sandbox_helpers import Layout, sandbox_exec, shell
+
+# Every name this module puts into a fixture (ledger #390: no real company,
+# package or application names in test data).
+FIXTURE_NAMES = ("fixture-descendant", "fixture-leaked", "fixture-pid")
+NEUTRAL_NAME = re.compile(r"^fixture-[a-z0-9-]+$")
+
+
+@pytest.fixture
+def layout(tmp_path: Path) -> Layout:
+    return Layout.create(tmp_path)
+
+
+def _proc_entry_gone(pid: int) -> bool:
+    return not Path(f"/proc/{pid}").exists()
+
+
+def test_command_timeout_kills_descendant_processes(af_bin: Path, layout: Layout):
+    """원장 #31 — 유지(외부 명령 timeout 시 자손 프로세스까지 종료; v2는 pgid 종료).
+
+    A background descendant that would write a marker after the timeout
+    never gets to write it: the whole process group dies with the timed-out
+    command.
+    """
+    marker = layout.scratch / "fixture-leaked"
+    script = f"( sleep 1; printf fixture-leaked > '{marker}' ) & sleep 30"
+    started = time.monotonic()
+    outcome = shell(af_bin, "reviewer", layout, script, timeout_ms=300)
+    assert time.monotonic() - started < 4.5, "a TERM-respecting group must not wait for the kill grace"
+    assert outcome["timed_out"] is True
+    assert outcome["exit_code"] is None
+    assert outcome["signal"] == 15
+    time.sleep(1.5)
+    assert not marker.exists()
+
+
+def test_worker_timeout_kills_descendants_and_fixtures_use_no_real_names(af_bin: Path, layout: Layout):
+    """원장 #390 — 유지(timeout으로 죽인 하위 프로세스는 reap된 뒤 확인; 테스트 fixture에 실제 회사·앱 이름 금지).
+
+    ``af`` returns only after the killed group is reaped, so the descendant's
+    ``/proc`` entry is gone the moment the outcome is printed (no polling).
+    The outcome names the supervised process by ``(pid, start_time)`` and its
+    own process group. Every fixture name in this module is neutral.
+    """
+    for name in FIXTURE_NAMES:
+        assert NEUTRAL_NAME.match(name), name
+    pid_file = layout.scratch / "fixture-pid"
+    script = f"sleep 120 & printf '%s' \"$!\" > '{pid_file}'; wait"
+    outcome = shell(af_bin, "reviewer", layout, script, timeout_ms=500)
+    assert outcome["timed_out"] is True
+    descendant = int(pid_file.read_text("utf-8"))
+    assert _proc_entry_gone(descendant), "descendant not reaped when af returned"
+    assert _proc_entry_gone(outcome["pid"])
+    assert outcome["pgid"] == outcome["pid"]
+    assert isinstance(outcome["start_time"], int) and outcome["start_time"] > 0
+
+
+def test_timeout_escalates_from_sigterm_to_sigkill_after_the_grace(af_bin: Path, layout: Layout):
+    """원장 해당 없음 — 설계 §6·§20.2 PR 8: timeout은 pgid SIGTERM → 5s → SIGKILL.
+
+    A group that ignores SIGTERM survives the first signal and is killed by
+    SIGKILL no earlier than the 5 s grace; its descendant is gone as well.
+    """
+    pid_file = layout.scratch / "fixture-pid"
+    script = f"trap '' TERM; sleep 60 & printf '%s' \"$!\" > '{pid_file}'; while :; do sleep 1; done"
+    started = time.monotonic()
+    outcome = shell(af_bin, "reviewer", layout, script, timeout_ms=300, outer_timeout=30)
+    elapsed = time.monotonic() - started
+    assert outcome["timed_out"] is True
+    assert outcome["signal"] == 9
+    assert outcome["exit_code"] is None
+    assert 5.0 <= elapsed < 9.0, elapsed
+    assert _proc_entry_gone(int(pid_file.read_text("utf-8")))
+
+
+def test_normal_exit_reports_the_exit_code_and_reaps_the_group(af_bin: Path, layout: Layout):
+    """원장 해당 없음 — 설계 §6·§20.2 PR 8: 정상 종료는 exit code 그대로, 남은 group 구성원은 종료·reap 뒤 반환."""
+    pid_file = layout.scratch / "fixture-pid"
+    script = f"sleep 60 & printf '%s' \"$!\" > '{pid_file}'; exit 7"
+    started = time.monotonic()
+    outcome = shell(af_bin, "reviewer", layout, script, timeout_ms=20000)
+    assert time.monotonic() - started < 10
+    assert outcome["exit_code"] == 7
+    assert outcome["signal"] is None
+    assert outcome["timed_out"] is False
+    assert _proc_entry_gone(int(pid_file.read_text("utf-8")))
+
+
+def test_exec_failure_is_reported_without_running_anything(af_bin: Path, layout: Layout):
+    """원장 해당 없음 — 설계 §9(`unavailable`의 관측 원천): exec 이전 실패는 exit code가 아니라 `spawn_error`로 보고된다."""
+    outcome = sandbox_exec(af_bin, "reviewer", layout, [str(layout.scratch / "fixture-missing")])
+    assert outcome["spawn_error"] == "ENOENT"
+    assert outcome["exit_code"] is None
+    assert outcome["timed_out"] is False
