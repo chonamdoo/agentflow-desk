@@ -408,3 +408,89 @@ def test_bind_mount_aliases_cannot_hide_overlap_with_the_writable_set(
     unrelated.mkdir()
     control = _run_with_bind(af_bin, layout, profile, unrelated, layout.leader, ["/bin/true"])
     assert control.returncode == 0, control.stderr
+
+
+
+@pytest.mark.parametrize("shape", ("root", "absolute_dotdot", "relative_dotdot"))
+@pytest.mark.parametrize("profile", PROFILES)
+def test_protected_target_reached_through_root_or_dotdot_still_checks_containment(
+    af_bin: Path, layout: Layout, profile: str, shape: str
+):
+    """원장 #321·#197 — 유지(최종 target이 `/`이거나 `…/..`로 끝나도 해석이 끝난 최종 객체로 역방향 포함을 판정 — 설계 §9 v2.10.3 (e)).
+
+    root: ``HOME/.claude -> /`` contains every writable root.
+    absolute_dotdot: ``HOME/.claude -> <outside>/fixture-child/..`` is
+    ``<outside>``, and scratch is ``<outside>/fixture-scratch``.
+    relative_dotdot: the same through a relative link
+    ``../fixture-outside/fixture-child/..``.
+    """
+    child = layout.outside / "fixture-child"
+    child.mkdir()
+    scratch = layout.outside / "fixture-scratch"
+    scratch.mkdir()
+    moved = dataclasses.replace(layout, scratch=scratch)
+    link = layout.home / ".claude"
+    if shape == "root":
+        link.symlink_to("/")
+    elif shape == "absolute_dotdot":
+        link.symlink_to(f"{child}/..")
+    else:
+        link.symlink_to(f"../{layout.outside.name}/{child.name}/..")
+    _assert_refused(af_bin, moved, profile, (layout.home,), shape)
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_writable_root_named_like_a_deleted_descriptor_is_allowed(af_bin: Path, layout: Layout, profile: str):
+    """원장 해당 없음 — 설계 §9 v2.10.3 (e): 삭제 판정은 `nlink == 0`·객체 동일성으로 하고, 이름이 ` (deleted)`로 끝나는 정상 디렉터리는 거부하지 않는다."""
+    scratch = layout.root / "fixture-scratch (deleted)"
+    scratch.mkdir()
+    moved = dataclasses.replace(layout, scratch=scratch)
+    result = sandbox_run(
+        af_bin, profile, moved, ["/bin/sh", "-c", f"printf ok > '{scratch}/fixture-written'"], protect_parents=(layout.home,)
+    )
+    assert result.returncode == 0, result.stderr
+    assert (scratch / "fixture-written").read_text("utf-8") == "ok"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_separate_filesystem_mounted_beneath_a_protected_directory_is_refused(
+    af_bin: Path, layout: Layout, profile: str
+):
+    """원장 #321·#197 — 유지(장치 번호가 달라도 namespace상 조상 관계로 판정: 보호 디렉터리 아래 마운트된 tmpfs를 scratch로 쓰면 거부 — 설계 §9 v2.10.3 (e)).
+
+    Inside ``unshare -Urm`` a tmpfs is mounted on ``HOME/.claude/fixture-cache``
+    and used as scratch: its ``st_dev`` differs from ``.claude``, but its
+    namespace ancestry reaches ``.claude``. A tmpfs mounted outside the
+    protected tree as scratch still launches (control).
+    """
+    reason = _user_namespace_mounts()
+    if reason is not None:
+        pytest.skip(reason)
+    claude = layout.home / ".claude"
+    cache = claude / "fixture-cache"
+    cache.mkdir(parents=True)
+    marker = layout.root / "fixture-ran"
+
+    def run(scratch: Path, argv: list[str]):
+        moved = dataclasses.replace(layout, scratch=scratch)
+        args = exec_args(af_bin, profile, moved, argv, protect_parents=(layout.home,))
+        script = f"mount -t tmpfs fixture-tmpfs {shlex.quote(str(scratch))} && exec {shlex.join(args)}"
+        return subprocess.run(
+            ["/usr/bin/unshare", "-Urm", "/bin/sh", "-c", script],
+            cwd=layout.root,
+            env=base_env(layout),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+
+    result = run(cache, ["/bin/sh", "-c", f"printf ran > '{marker}'"])
+    assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
+    assert "protected_target_writable" in result.stderr, result.stderr
+    assert not marker.exists()
+
+    elsewhere = layout.outside / "fixture-tmpfs-scratch"
+    elsewhere.mkdir()
+    control = run(elsewhere, ["/bin/true"])
+    assert control.returncode == 0, control.stderr
