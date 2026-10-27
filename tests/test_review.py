@@ -291,3 +291,65 @@ def test_oversized_stream_is_too_large_not_a_crash(af_bin: Path, tmp_path: Path)
     assert out["exited"]["cause"] == "unknown"
     small = hc.collect(af_bin, tmp_path, [_retry(429, "rate_limit")], "--exit-code", "1")
     assert small["too_large"] is False
+
+
+
+@pytest.mark.parametrize(
+    "subtype", ("error_max_turns", "error_max_budget_usd", "error_max_structured_output_retries")
+)
+@pytest.mark.parametrize(
+    "fields",
+    ({"error_status": 429}, {"error": "rate_limit"}, {"error_status": 529, "error": "overloaded_error"}),
+    ids=("status", "kind", "both"),
+)
+def test_limit_subtypes_never_make_a_provider_error(af_bin: Path, tmp_path: Path, subtype: str, fields: dict):
+    """원장 #318 — 유지(상한 subtype 3종은 구조화 필드가 붙어도 `provider.error`를 만들지 않는다 — 소비 상한 종료에 비소비 장애가 섞이지 않는다, 설계 §5 (ii) b37fa8c)."""
+    out = hc.collect(af_bin, tmp_path, [_result(subtype, True, None, **fields)], "--exit-code", "1")
+    assert out["provider_errors"] == []
+    assert out["exited"]["cause"] == {
+        "error_max_turns": "max_turns",
+        "error_max_budget_usd": "budget",
+        "error_max_structured_output_retries": "structured_output_missing",
+    }[subtype]
+
+
+@pytest.mark.parametrize(
+    ("lines", "tail"),
+    (
+        ([], '{"type": "user", "message": {"role": "user", "content": "assistant", "x":'),
+        ([], '{"type": "system", "subtype": "init", "note": "assistant", "x":'),
+        ([], '{"message": {"type": "assistant", "content": "assistant"}, "type": "us'),
+        ([], '{"type": "stream_event", "event": {"type": "ping", "x": "assistant'),
+        ([{"type": "stream_event", "event": {"type": "ping"}}], ""),
+        ([{"type": "stream_event", "event": {"type": "message_stop"}}], ""),
+        ([{"type": "user", "message": {"role": "user", "content": "assistant"}}], ""),
+        ([], '{"x": "{\\"type\\": \\"assistant\\"", "y":'),
+    ),
+    ids=(
+        "torn-user-with-assistant-text", "torn-system", "nested-type-only", "torn-ping",
+        "ping-only", "message-stop", "user-line", "type-inside-a-string",
+    ),
+)
+def test_response_start_is_structural_not_textual(af_bin: Path, tmp_path: Path, lines, tail):
+    """원장 #318 — 유지(부분 응답의 "응답 시작"은 최상위 `type`과 adapter 대응표의 `stream_event` 종류로만 판정 — 본문 문자열 "assistant"·`ping`은 근거가 아니다, 설계 §5 (iv)(v))."""
+    out = hc.collect(af_bin, tmp_path, lines, "--exit-code", "1", tail=tail)
+    assert out["provider_errors"] == []
+    assert out["exited"]["cause"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("lines", "tail"),
+    (
+        ([], '{"session_id": "s1", "type": "assistant", "message": {"id": "m'),
+        ([], '{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"te'),
+        ([{"type": "stream_event", "event": {"type": "message_start"}}], ""),
+        ([{"type": "stream_event", "event": {"type": "content_block_start"}}], ""),
+    ),
+    ids=("torn-assistant-type-not-first", "torn-delta", "message-start", "content-block-start"),
+)
+def test_structural_response_start_without_result_is_response_incomplete(af_bin: Path, tmp_path: Path, lines, tail):
+    """원장 해당 없음 — 설계 §5 (iv)(최상위 `type`이 첫 키가 아니어도 토큰 단위로 찾는다; 응답 시작 `stream_event` 종류는 adapter 대응표)."""
+    caps = hc.capabilities(af_bin, tmp_path, "claude")
+    assert caps["response_start_events"] == ["content_block_delta", "content_block_start", "message_start"]
+    out = hc.collect(af_bin, tmp_path, lines, "--exit-code", "1", tail=tail)
+    assert [e["category"] for e in out["provider_errors"]] == ["response_incomplete"]

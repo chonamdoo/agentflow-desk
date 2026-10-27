@@ -193,6 +193,21 @@ def test_window_boundaries_partition_messages_without_double_counting(af_bin: Pa
     assert parts == [1, 1, 2]
     assert sum(parts) == hc.transcript(af_bin, tmp_path, path, SINCE, UNTIL)["usage"]["messages"] == 4
 
+    # One message whose content blocks straddle a cut belongs to the window
+    # of its first timestamp only: the split sums equal the whole window.
+    straddle = [
+        _assistant("x", "2026-10-27T10:09:59Z", _usage(7, 0, 0, 1), model="claude-opus-5-5"),
+        _assistant("x", "2026-10-27T10:10:00Z", _usage(7, 0, 0, 3), model="claude-opus-5-5"),
+    ]
+    path = _write(tmp_path / "s.jsonl", straddle)
+    left = hc.transcript(af_bin, tmp_path, path, SINCE, "2026-10-27T10:10:00Z")["usage"]
+    right = hc.transcript(af_bin, tmp_path, path, "2026-10-27T10:10:00Z", UNTIL)["usage"]
+    whole = hc.transcript(af_bin, tmp_path, path, SINCE, UNTIL)["usage"]
+    assert (left["messages"], right["messages"], whole["messages"]) == (1, 0, 1)
+    assert left["output_tokens"] == whole["output_tokens"] == 3  # the last occurrence's usage
+    assert right["status"] == "unobserved" and right["usd"] is None
+    assert left["usd"] == pytest.approx(whole["usd"])
+
 
 def test_lone_surrogates_do_not_drop_transcript_usage(af_bin: Path, tmp_path: Path):
     """원장 #260 — 유지(짝 없는 surrogate가 든 assistant 줄도 usage에 들어간다 — 버리면 과소 집계가 완전 관측처럼 보인다, 설계 §5 (vi))."""
