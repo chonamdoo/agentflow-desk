@@ -26,6 +26,7 @@
 - gate·hook 경로의 실행 파일은 설계 §13의 네 등급(kit 소유 — `af` 바이너리 하나와 그것이 생성한 host 실행 자산, 인터프리터 간접 없음: sha256 pin + 실행 전 검증 / host toolchain: install 시 경로 pin + digest 관측, 차단 없음(예외 없음) / 프로젝트 도구: 대상 sha의 lockfile로 provisioning, lock 없는 필수 gate는 profile 선언 조건부 PATH + self-import / provider CLI: 경로 pin + 버전·digest 기록) 중 하나로 분류돼 있어야 한다. 미분류 PATH 탐색·`npx @latest`는 금지.
 - 에이전트 자기 신고(marker, prose, `.finished` 마커)를 완료 증거로 쓰지 않는다.
 - 메모리 엔진·자동 승격·시작 시 recall을 코어에 넣지 않는다(`chonamdoo/agent-flow#316`).
+- 스킬을 배치(폴더)·profile 기본값으로 암묵 활성하지 않는다. 노드에 붙은 스킬은 제어기가 `render` 산출(안정 prefix)에 반드시 넣고 `render.emitted`로 기록하되, 그 fact는 완료 증거가 아니고 1단계 host 세션의 모델 도달은 채널 등급(`guaranteed|hook|offered`)으로 표시한다(설계 §8.3·§11, R14).
 - host 종류·hook 유무에 따라 완료·경계 판정이 달라지는 코드 경로를 두지 않는다. host 보고값(exit code·usage·session id·`permission_mode`)과 호환 등급은 관측·표시이지 gate·run 허용의 입력이 아니다. hook·skill 등록은 host adapter가 정한 기계 로컬·untracked 위치에만 쓰고, 팀이 저장소로 공유하는 것은 host 무관 pin 파일 하나다(설계 §8.2·§13·§16).
 
 ## 측정
