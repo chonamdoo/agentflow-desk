@@ -249,8 +249,12 @@ pub fn collect_usage(
     if u64::try_from(transcript.len()).unwrap_or(u64::MAX) > input::MAX_TRANSCRIPT_BYTES {
         return TranscriptView::oversized();
     }
+    // Every message id is attributed to one instant — its earliest
+    // timestamp — *before* windows are applied, so a message whose content
+    // blocks straddle a cut belongs to exactly one window (the usage of its
+    // last occurrence is the one counted).
     let mut order: Vec<String> = Vec::new();
-    let mut messages: BTreeMap<String, Message> = BTreeMap::new();
+    let mut messages: BTreeMap<String, (Instant, Message)> = BTreeMap::new();
     let mut errors = Vec::new();
     let mut dropped: u64 = 0;
     for (index, line) in transcript.split(|b| *b == b'\n').enumerate() {
@@ -272,11 +276,10 @@ pub fn collect_usage(
             dropped += 1;
             continue;
         };
-        if !window.contains(at) {
-            continue;
-        }
         if let Some(error) = transcript_error(&entry) {
-            errors.push(error);
+            if window.contains(at) {
+                errors.push(error);
+            }
             continue;
         }
         let Some((id, message)) = message(&entry) else {
@@ -284,11 +287,16 @@ pub fn collect_usage(
         };
         // A message without an id cannot be deduplicated: it counts once.
         let key = id.map_or_else(|| format!("\0line-{index}"), |id| format!("id:{id}"));
-        if !messages.contains_key(&key) {
-            order.push(key.clone());
-        }
-        messages.insert(key, message);
+        let first = match messages.get(&key) {
+            Some((seen, _)) => (*seen).min(at),
+            None => {
+                order.push(key.clone());
+                at
+            }
+        };
+        messages.insert(key, (first, message));
     }
+    order.retain(|key| window.contains(messages[key].0));
     if order.is_empty() {
         return TranscriptView {
             usage: HostUsage::unobserved(),
@@ -297,7 +305,7 @@ pub fn collect_usage(
             too_large: false,
         };
     }
-    let counted: Vec<Message> = order.iter().map(|key| messages[key].clone()).collect();
+    let counted: Vec<Message> = order.iter().map(|key| messages[key].1.clone()).collect();
     let field = |i: usize| sum(counted.iter().map(|m| m.usage[i]));
     let first_model = counted[0].model.clone();
     let model_observed =

@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 
 use af_core::taxonomy::ProviderCategory;
 
-use crate::collect::error_kinds;
+use crate::collect::{error_kinds, response_start_events};
 use crate::event::{EventKind, vocabulary};
 use crate::input::{MAX_OUTPUT_LINES, MAX_PAYLOAD_BYTES, MAX_TRANSCRIPT_BYTES};
 use crate::{ADAPTERS_1A, Host, KNOWN_HOSTS};
@@ -114,6 +114,8 @@ pub struct Capabilities {
     pub degraded_delta: Vec<&'static str>,
     /// The adapter's host-value table for `provider.error.category` (§5 (iii)).
     pub provider_error_kinds: BTreeMap<&'static str, ProviderCategory>,
+    /// `stream_event` kinds that mean a response started (§5 (iv)).
+    pub response_start_events: Vec<&'static str>,
     pub limits: Limits,
 }
 
@@ -259,6 +261,7 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
         inject_render: inject,
         degraded_delta: delta,
         provider_error_kinds: error_kinds(host).iter().copied().collect(),
+        response_start_events: response_start_events(host).to_vec(),
         limits: Limits {
             payload_bytes: MAX_PAYLOAD_BYTES,
             transcript_bytes: MAX_TRANSCRIPT_BYTES,

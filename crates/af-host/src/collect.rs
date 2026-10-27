@@ -74,8 +74,39 @@ pub const RESULT_SUBTYPES: [&str; 5] = [
     "error_max_structured_output_retries",
 ];
 
-/// Limit subtypes: a cause of `worker.exited`, never a provider error (ii).
-const LIMIT_SUBTYPES: [&str; 2] = ["error_max_turns", "error_max_budget_usd"];
+/// Limit subtypes: a (consuming) cause of `worker.exited`, never a provider
+/// error even with structured fields attached (§5 (ii), b37fa8c).
+const LIMIT_SUBTYPES: [&str; 3] = [
+    "error_max_turns",
+    "error_max_budget_usd",
+    "error_max_structured_output_retries",
+];
+
+/// `stream_event` kinds that mean an assistant response has started (§5
+/// (iv)); others (`ping`, `message_stop`, ...) are not evidence. Adapter
+/// table, sorted; hand-written from documented shapes `[추정]`.
+pub const CLAUDE_RESPONSE_START_EVENTS: [&str; 3] = [
+    "content_block_delta",
+    "content_block_start",
+    "message_start",
+];
+
+/// The response-start table of a 1a adapter (empty for generic).
+pub fn response_start_events(host: Host) -> &'static [&'static str] {
+    match host {
+        Host::Claude => &CLAUDE_RESPONSE_START_EVENTS,
+        _ => &[],
+    }
+}
+
+/// Whether an event's structural types mean a response started.
+fn starts_response(top: Option<&str>, event: Option<&str>) -> bool {
+    match top {
+        Some("assistant") => true,
+        Some("stream_event") => event.is_some_and(|e| CLAUDE_RESPONSE_START_EVENTS.contains(&e)),
+        _ => false,
+    }
+}
 
 /// The Claude adapter's host-value table for structured `error` values
 /// (rule (iii)). Hand-written from documented shapes `[추정]` — refreshed
@@ -284,16 +315,19 @@ fn exit_cause(
     }
 }
 
-/// A torn last line (no trailing newline) that began an assistant event.
-fn torn_assistant_tail(stream: &[u8]) -> bool {
+/// A torn last line (no trailing newline) whose structural types — found by
+/// a token scan, never by searching the text — began a response.
+fn torn_response_tail(stream: &[u8]) -> bool {
     if stream.ends_with(b"\n") {
         return false;
     }
     let tail = stream.rsplit(|b| *b == b'\n').next().unwrap_or(&[]);
     let tail = tail.trim_ascii();
-    tail.starts_with(b"{")
-        && input::parse(tail).is_none()
-        && tail.windows(11).any(|w| w == b"\"assistant\"")
+    if input::parse(tail).is_some() {
+        return false; // complete: already read as an event
+    }
+    let types = crate::prefix::types(&input::replace_lone_surrogates(tail));
+    starts_response(types.top.as_deref(), types.event.as_deref())
 }
 
 /// The outcome when the stream was too large to read: process end only.
@@ -318,7 +352,13 @@ pub fn collect(host: Host, stream: &[u8], end: ProcessEnd) -> Collected {
                 (Some("system"), Some(Value::String(s))) if s == "api_retry" => {
                     errors.push(api_retry(&map));
                 }
-                (Some("assistant" | "stream_event"), _) => response_started = true,
+                (top @ Some("assistant" | "stream_event"), _) => {
+                    let event = map
+                        .get("event")
+                        .and_then(|e| e.get("type"))
+                        .and_then(Value::as_str);
+                    response_started |= starts_response(top, event);
+                }
                 (Some("result"), _) => {
                     errors.extend(result_error(&map));
                     result = Some(result_event(&map));
@@ -326,7 +366,7 @@ pub fn collect(host: Host, stream: &[u8], end: ProcessEnd) -> Collected {
                 _ => {}
             }
         }
-        response_started |= torn_assistant_tail(stream);
+        response_started |= torn_response_tail(stream);
         let abnormal = matches!(end, ProcessEnd::Exited(code) if code != 0);
         if response_started && result.is_none() && abnormal {
             errors.push(ProviderObservation {
