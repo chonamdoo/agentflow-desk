@@ -236,7 +236,7 @@ def _assert_corrupt_and_untouched(af_bin, repo, run, ledger, before):
 
 @pytest.mark.parametrize("case", sorted(_line_ops()))
 def test_ledger_corruption_never_reads_as_empty(af_bin: Path, repo: Path, case: str):
-    """원장 #237 — 유지(무효 상태를 pre-entry·빈 상태로 흡수하지 않고 쓰기 0; #239 동일 계약, 설계 §5 guard).
+    """원장 #237 — 유지(ledger 몫: 무효 상태를 pre-entry·빈 상태로 흡수하지 않고 쓰기 0; #239 동일; `status` 표면은 후속 PR, 설계 §5 guard).
 
     Byte-level damage to the ledger yields ``blocked(ledger_corrupt)`` from
     both ``replay`` and ``continue``; nothing is appended or created and the
@@ -324,7 +324,7 @@ def _purity_fixture() -> list[dict]:
 
 
 def test_next_is_pure_under_conversation_records(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §4.3 INV-1·INV-2(midrun r1 guard): 대화 레코드를 섞은 fixture를 100회 재생 → 같은 Decision 열.
+    """원장 #180 — 유지(ambient GIT_DIR 무시; 설계 §4.3 INV-1·INV-2 midrun r1 guard): 대화 레코드를 섞은 fixture를 100회 재생 → 같은 Decision 열.
 
     Every replay varies the environment (TZ, locale, HOME, random variables,
     a ``git`` on PATH that leaves a marker), the working directory (root,
@@ -549,7 +549,7 @@ def _assert_one_blocked_record(af_bin, repo, run, ledger, base_len, results):
 
 
 def test_two_continues_append_once_via_cas(af_bin: Path, repo: Path):
-    """원장 #210 — 유지(동시 전이는 하나만 커밋되고 낡은 전이는 커밋하지 않는다; `append(record, expected_prev_hash)` CAS, 설계 §5).
+    """원장 #124 — 유지(run ledger 쓰기는 run lock 하나로 직렬화; #226 동일 — PID 회수 없이 잠긴 fd만 인정, `append(record, expected_prev_hash)` CAS, 설계 §5). #38 — 유지(continue 출력 == replay 재계산; 진입점 판정 일치의 ledger 몫).
 
     Two simultaneous ``continue`` calls that compute the same blocked
     Decision append exactly one ``run.blocked``; the loser recomputes from the
@@ -610,7 +610,7 @@ def _waiting_on_lock(pid: int) -> bool:
 
 
 def test_continue_recomputes_after_losing_the_cas_race(af_bin: Path, repo: Path):
-    """원장 #210 — 유지(계획 뒤 tail이 바뀐 낡은 전이는 커밋하지 않는다): lock 대기 중 tail이 바뀌면 CAS 실패 → 새 tail로 재계산.
+    """원장 #226 — 유지(실제로 잠긴 fd만 인정, CAS 몫 — tail이 바뀐 낡은 전이는 커밋하지 않는다; #210의 동시 approval 보존 몫은 후속 PR): lock 대기 중 tail이 바뀌면 CAS 실패 → 새 tail로 재계산.
 
     The guard holds the run lock, lets ``continue`` compute its Decision from
     the current tail and block on the lock, appends a record that resolves the
@@ -647,7 +647,7 @@ def test_continue_recomputes_after_losing_the_cas_race(af_bin: Path, repo: Path)
 
 
 def test_lock_path_is_one_file_and_never_guessed(af_bin: Path, repo: Path, tmp_path: Path):
-    """원장 #124 — 유지(같은 저장소의 cross-process lock은 어디서 잡든 같은 파일, common dir 해석 실패는 다른 경로로 접지 않는다; PID 회수 없음).
+    """원장 #124 — 유지(같은 저장소의 cross-process lock은 어디서 잡든 같은 파일, common dir 해석 실패는 다른 경로로 접지 않는다; PID 회수 없음). #27·#121 — 유지(run 상태는 checkout 밖 git-private; non-repo는 `.git` 부재 증명으로만).
 
     ``continue`` from the leader and from a linked worktree serialise on the
     one run lock under the common dir; outside a repository or with a broken
@@ -740,7 +740,7 @@ def _stacks(spec):
 
 @pytest.mark.parametrize("case", sorted(AFFECTED_CASES))
 def test_affected_stacks_is_a_pure_function_of_pinned_stacks_and_changed_paths(af_bin: Path, repo: Path, case):
-    """원장 #130 — 유지(gate 적용 집합은 완전해야 한다 — `all` 폴백이 완전성 조건; #138 동일, 설계 §9 R15 K-P4·INV-1).
+    """원장 해당 없음 — 설계 §9 R15 K-P4·INV-1: 영향 스택 집합은 pin × `changed_paths`의 순수 함수(#130·#138 gate phase 계약은 PR 10).
 
     The verify stack set is ``affected(bundle.pinned.profile.stacks[],
     evidence.tree.changed_paths[])`` (reverse dependency closure; unclassified,
@@ -820,8 +820,7 @@ def test_provider_error_does_not_consume_attempt_or_round_and_generation_is_ledg
     resolved = base + errors + [lf.cost_call("ok1")]
     assert final(resolved, 7)["decision"] != "blocked"
 
-    override = base + errors + [lf.rec("policy.override", {"key": "provider_retry.max", "value": 5,
-                                                          "source": "user", "effective": True})]
+    override = base + errors + [lf.policy_override("provider_retry.max", 5)]
     assert final(override, 8)["exhausted"] is False
 
     # Provider retries keep attempt 1 and do not count toward max_attempts.
@@ -850,7 +849,7 @@ TAXONOMY = {
         "gate_unavailable", "leader_head_drift", "leader_status_drift", "repo_metadata_tampered",
         "hook_integrity", "claim_missing", "cross_repo_scope", "attempt_cap", "rework_cap", "graph_fuel",
         "graph_declared", "approval_unavailable", "done_unmet", "verify_invalid", "revision_cap",
-        "render_overflow", "provider_unavailable", "exec_unavailable", "ci_repair_cap",
+        "render_overflow", "provider_unavailable", "schema_error_cap", "exec_unavailable", "ci_repair_cap",
     ],
     "worker_exited_cause": [
         "completed", "max_turns", "budget", "signal", "provider_error", "context_limit",
@@ -862,8 +861,9 @@ TAXONOMY = {
     ],
     "plan_rejected_reason": [
         "schema_invalid", "unassigned_criteria", "bad_depends_on", "write_scope", "max_tasks",
-        "stale_spec_rev", "no_change", "render_budget",
+        "stale_spec_rev", "no_change", "render_budget", "secret_shaped",
     ],
+    "task_unknown_reason": ["exit_unobserved", "owner_dead", "liveness_unavailable", "cancelled"],
 }
 
 BLOCKED_DETAIL = {
@@ -872,6 +872,7 @@ BLOCKED_DETAIL = {
     "done_unmet": {"missing": ["S1"]},
     "render_overflow": {"sections": ["skills"], "est_tokens": 9000, "max": 8000},
     "provider_unavailable": {"category": "overloaded", "retry_after": None, "exhausted": False},
+    "schema_error_cap": {"count": 11, "max": 10},
 }
 
 
@@ -882,6 +883,8 @@ def _taxonomy_record(family: str, value: str) -> dict:
         return lf.worker_exited("t1", 1, value)
     if family == "provider_error_category":
         return lf.provider_error("cq", value)
+    if family == "task_unknown_reason":
+        return lf.task_unknown("t1", 1, value)
     return lf.rec("plan.rejected", {"reason": value, "errors": [{"path": "$.tasks", "expected": "array",
                                                                  "got": "object"}]})
 
@@ -900,3 +903,245 @@ def test_failure_taxonomy_enums_are_closed(af_bin: Path, repo: Path, family: str
         ledger = lf.write_run(common, run, lf.base_run() + [_taxonomy_record(family, bogus)])
         _assert_corrupt_and_untouched(af_bin, repo, run, ledger, ledger.read_bytes())
         shutil.rmtree(ledger.parent)
+
+
+# --- review fixes (PR 2 review: Opus H1·M1–M3, Codex 1–6; design v2.10 §32.2) ------------
+
+def _strip(records: list[dict], kind: str) -> list[dict]:
+    return [r for r in records if r["type"] != kind]
+
+
+def _final(af_bin: Path, repo: Path, records: list[dict], n: int = 1) -> tuple[int, dict]:
+    run = lf.run_id(n)
+    lf.write_run(_common(repo), run, records)
+    code, body, stdout = _replay(af_bin, repo, run)
+    assert body is not None, stdout
+    return code, body
+
+
+@pytest.mark.parametrize("case", ["no_policy_pin", "no_bundle_pin", "two_policy_pins", "two_bundle_pins"])
+def test_missing_or_duplicate_pins_block_as_bundle_invalid(af_bin: Path, repo: Path, case: str):
+    """원장 해당 없음 — 설계 §4.3 INV-1·INV-2(policy = ledger에 pin된 값): pin 0건·2건 이상은 `blocked(bundle_invalid)`이고 kit 기본값·빈 스택으로 채우지 않는다."""
+    records = lf.base_run() + [lf.evidence_tree(lf.SHA_B, ["a.py"])]
+    if case == "no_policy_pin":
+        records = _strip(records, "policy.pinned")
+    elif case == "no_bundle_pin":
+        records = _strip(records, "bundle.pinned")
+    elif case == "two_policy_pins":
+        records.insert(3, lf.policy_pinned(max_attempts=9))
+    else:
+        records.insert(3, lf.bundle_pinned([lf.stack("other", "other")]))
+    code, body = _final(af_bin, repo, records)
+    assert body["error"] is None
+    assert body["final"] == _blocked("bundle_invalid")
+    assert all(row["decision"].get("decision") != "verify" for row in body["rows"])
+
+
+@pytest.mark.parametrize("key", ["max_attempts", "provider_retry", "max_node_invocations", "changed_paths_max"])
+def test_policy_pin_without_a_required_key_is_corruption(af_bin: Path, repo: Path, key: str):
+    """원장 해당 없음 — 설계 §5 최소 payload `policy.pinned`(PR 2 키 10개는 필수; `x|null`은 키 필수): 빠진 키를 kit 기본값으로 읽지 않는다."""
+    records = lf.base_run()
+    pinned = lf.policy_pinned(max_node_invocations=None)
+    del pinned["payload"][key]
+    records[1] = pinned
+    code, body = _final(af_bin, repo, records)
+    assert code == 2
+    assert body["final"] == _blocked("ledger_corrupt")
+
+
+def test_policy_pin_accepts_the_later_policy_keys_without_changing_the_decision(af_bin: Path, repo: Path):
+    """원장 해당 없음 — 설계 §5 `policy.pinned`(나머지 키는 PR 6이 기록·적용): PR 6 키가 있는 pin도 이 kit에서 손상이 아니고 Decision은 같다."""
+    records = lf.base_run() + [lf.provider_error("c1")]
+    _, plain = _final(af_bin, repo, records, 1)
+    later = lf.policy_pinned(max_schema_errors=10, attempt={"max_turns": 60, "budget_usd": None},
+                             render={"max_tokens": 8000}, stale_run_days=14, stale_lock_min_age_s=30,
+                             model={"fallback": "refuse"})
+    records[1] = later
+    _, extended = _final(af_bin, repo, records, 2)
+    assert extended["error"] is None
+    assert extended["final"] == plain["final"] == PROVIDER_BLOCKED
+
+
+def test_schema_ahead_is_judged_before_the_hash_rules(af_bin: Path, repo: Path):
+    """원장 해당 없음 — 설계 §5 스키마 버전: 상위 schema 레코드는 hash·canonical 규칙이 달라도 `schema_ahead`(손상 아님)."""
+    run = lf.run_id(1)
+    sealed = lf.seal(run, PROVIDER_BLOCKED_RUN)
+    future = {"schema": 2, "seq": len(sealed) + 1, "run": run, "type": "x.y", "hash": "sha3:zz",
+              "prev_hash": "other-rule"}
+    ledger = lf.run_dir(_common(repo), run) / "ledger.jsonl"
+    ledger.parent.mkdir(parents=True, mode=0o700)
+    ledger.write_bytes(lf.ledger_bytes(sealed) + json.dumps(future, indent=1).replace("\n", " ").encode() + b"\n")
+    code, body, stdout = _replay(af_bin, repo, run)
+    assert code == 2, stdout
+    assert body["final"] == _blocked("schema_ahead")
+    assert body["error"]["kind"] == "schema_ahead"
+
+
+def test_verify_receipt_whose_tree_hash_differs_from_the_target_is_never_adopted(af_bin: Path, repo: Path):
+    """원장 해당 없음 — 설계 §4.3 INV-5: `tree_hash` ≠ 대상 sha인 evidence는 매핑에 쓰지 않는다(green·fail receipt만 결정 입력)."""
+    base = lf.base_run() + [lf.evidence_tree(lf.SHA_B, ["a.py"])]
+    want = {"decision": "verify", "sha": lf.SHA_B, "stacks": ["default"]}
+    for i, noise in enumerate([lf.evidence_verify(lf.SHA_B, tree_hash=lf.SHA_A),
+                               lf.evidence_verify(lf.SHA_A),
+                               lf.evidence_verify(lf.SHA_B, "incomplete"),
+                               lf.evidence_verify(lf.SHA_B, "invalid")]):
+        _, body = _final(af_bin, repo, base + [noise], 10 + i)
+        assert body["final"] == want, noise
+    _, body = _final(af_bin, repo, base + [lf.evidence_verify(lf.SHA_B)], 20)
+    assert body["final"]["decision"] != "verify"
+
+
+def _random_run(rng: random.Random) -> list[dict]:
+    records = lf.base_run()
+    attempt = 1
+    for _ in range(rng.randrange(3, 12)):
+        pick = rng.randrange(6)
+        if pick == 0:
+            records.append(lf.provider_error(f"e{rng.randrange(99)}", rng.choice(["overloaded", "rate_limit"]),
+                                             attempt=attempt))
+        elif pick == 1:
+            records.append(lf.cost_call(f"s{rng.randrange(99)}", attempt=attempt))
+        elif pick == 2:
+            records.append(lf.evidence_tree(rng.choice([lf.SHA_B, lf.SHA_C]), ["src/x.py"]))
+        elif pick == 3:
+            records.append(lf.evidence_verify(rng.choice([lf.SHA_B, lf.SHA_C])))
+        elif pick == 4:
+            records.append(lf.task_failed("t1", attempt))
+        else:
+            attempt += 1
+            records.append(lf.attempt_reserved("t1", attempt, cause="retry"))
+    return records
+
+
+def _noisy_column(af_bin, repo, records, noise, rng, n) -> tuple[list[dict], list[dict]]:
+    noisy, keep = [], []
+    for record in records:
+        noisy.append(record)
+        keep.append(True)
+        extra = noise(noisy)
+        if extra is not None and rng.random() < 0.5:
+            noisy.append(extra)
+            keep.append(False)
+    _, clean_body = _final(af_bin, repo, records, n)
+    _, noisy_body = _final(af_bin, repo, noisy, n + 1)
+    noisy_col = [d for d, k in zip(_decisions(noisy_body), keep) if k]
+    return _decisions(clean_body), noisy_col
+
+
+def test_mismatched_tree_hash_receipts_never_change_the_decision_column_property(af_bin: Path, repo: Path):
+    """원장 해당 없음 — 설계 §4.3 INV-5 property(무작위 ledger 100개): 대상과 다른 `tree_hash`의 receipt를 어디에 끼워도 Decision 열이 같다."""
+    rng = random.Random(5)
+    for i in range(100):
+        records = _random_run(rng)
+
+        def noise(_prefix):
+            return lf.evidence_verify(rng.choice([lf.SHA_B, lf.SHA_C]), "green", tree_hash=lf.SHA_A)
+
+        clean, noisy = _noisy_column(af_bin, repo, records, noise, rng, 100 + 2 * i)
+        assert noisy == clean, i
+
+
+def test_superseded_attempt_observations_never_change_the_decision_column_property(af_bin: Path, repo: Path):
+    """원장 해당 없음 — 설계 §4.3 INV-4·§4.2 fencing property(무작위 ledger 100개): 새 attempt 예약 뒤 도착한 이전 attempt의 장애·실패·종료·비용 관측은 Decision을 바꾸지 않는다."""
+    rng = random.Random(4)
+
+    def stale(prefix):
+        latest = max((r["payload"]["attempt"] for r in prefix if r["type"] == "attempt.reserved"), default=1)
+        if latest < 2:
+            return None
+        old = rng.randrange(1, latest)
+        return rng.choice([lf.provider_error(f"x{old}", "overloaded", attempt=old),
+                           lf.task_failed("t1", old), lf.worker_exited("t1", old),
+                           lf.cost_call(f"y{old}", attempt=old)])
+
+    for i in range(100):
+        records = _random_run(rng)
+        clean, noisy = _noisy_column(af_bin, repo, records, stale, rng, 400 + 2 * i)
+        assert noisy == clean, i
+
+
+def test_provider_error_of_a_left_invocation_does_not_block_the_next_one(af_bin: Path, repo: Path):
+    """원장 해당 없음 — 설계 §6 해소 표(v2.10 §32.2 (6)): slot은 `(활성 invocation, kind, task)` — 떠난 invocation의 장애는 다음 invocation을 막지 않는다."""
+    base = lf.base_run() + [lf.provider_error("c1"), lf.edge_taken("i3", "exited", "verify", "i4")]
+    _, body = _final(af_bin, repo, base, 1)
+    assert body["final"]["decision"] != "blocked"
+    _, body = _final(af_bin, repo, base + [lf.provider_error("r1", "rate_limit", kind="reviewer", task=None,
+                                                               attempt=None)], 2)
+    assert body["final"] == _blocked("provider_unavailable", category="rate_limit", retry_after=30,
+                                     exhausted=False)
+
+
+def test_only_an_observation_of_the_same_slot_after_the_error_resolves_it(af_bin: Path, repo: Path):
+    """원장 해당 없음 — 설계 §6 해소 표(v2.10 §32.2 (6))·G-P1: 다른 invocation·이전 attempt·장애 전에 spawn된 호출의 늦은 관측은 해소가 아니다."""
+    blocked = lf.base_run() + [lf.provider_error("c2")]
+    _, body = _final(af_bin, repo, blocked + [lf.cost_call("c1", node_invocation="i2")], 1)
+    assert body["final"] == PROVIDER_BLOCKED
+
+    before = lf.base_run() + [lf.cost_call("c1", status="incomplete"), lf.provider_error("c2"),
+                              lf.cost_call("c1")]
+    _, body = _final(af_bin, repo, before, 2)
+    assert body["final"] == PROVIDER_BLOCKED
+
+    older = lf.base_run() + [lf.attempt_reserved("t1", 2, cause="retry"),
+                             lf.provider_error("c3", attempt=2), lf.worker_exited("t1", 1)]
+    _, body = _final(af_bin, repo, older, 3)
+    assert body["final"] == PROVIDER_BLOCKED
+
+    retried = blocked + [lf.cost_call("c4", status="incomplete"), lf.cost_call("c4", node_invocation="i3")]
+    _, body = _final(af_bin, repo, retried, 4)
+    assert body["final"]["decision"] != "blocked"
+
+
+def test_v2_10_schema_additions_are_recorded_and_required(af_bin: Path, repo: Path):
+    """원장 해당 없음 — 설계 §5·§32.2(v2.10): `ws.lock_cleared`·`spec.observed.secret_shaped`·`effective_digest`·`policy.override{authorized_by?}`·`render.emitted`/`edge.taken`의 `kit_version`·host `cost.call{model_requested: null}`은 기록 가능하고 필수 필드 부재는 손상."""
+    good = lf.base_run() + lf.conversation_records() + [
+        lf.ws_lock_cleared(), lf.render_emitted(), lf.policy_override("provider_retry.max", 4),
+        lf.policy_override("provider_retry.max", 5, effective=False, authorized=False),
+        lf.cost_call("h1", kind="host", status="observed_from_transcript", model_requested=None),
+        lf.task_unknown("t1", 1, "owner_dead"),
+    ]
+    _, body = _final(af_bin, repo, good, 1)
+    assert body["error"] is None, body
+
+    def drop(kind, key, nested=None):
+        records = copy.deepcopy(good)
+        for record in records:
+            if record["type"] == kind:
+                target = record["payload"][nested] if nested else record["payload"]
+                del target[key]
+                return records
+        raise AssertionError(kind)
+
+    for i, records in enumerate([drop("spec.observed", "secret_shaped"), drop("render.emitted", "kit_version"),
+                                 drop("edge.taken", "kit_version"),
+                                 drop("bundle.pinned", "effective_digest", "profile"),
+                                 drop("ws.lock_cleared", "age_s")]):
+        _, body = _final(af_bin, repo, records, 10 + i)
+        assert body["final"] == _blocked("ledger_corrupt"), i
+
+
+def test_fifo_ledger_fails_fast_without_waiting_for_a_writer(af_bin: Path, repo: Path):
+    """원장 해당 없음 — 설계 §5 저장 primitive(regular file만 읽는다): writer 없는 FIFO ledger에서 `replay`·`continue`가 대기하지 않고 rc≠0으로 끝난다."""
+    run = lf.run_id(1)
+    directory = lf.run_dir(_common(repo), run)
+    directory.mkdir(parents=True, mode=0o700)
+    os.mkfifo(directory / "ledger.jsonl", 0o600)
+    for verb in ("replay", "continue"):
+        start = time.monotonic()
+        try:
+            result = subprocess.run([str(af_bin), verb, "--run", run], cwd=repo, env=_env(repo),
+                                    capture_output=True, text=True, timeout=5, check=False)
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"{verb} waited on a FIFO ledger")
+        assert time.monotonic() - start < 5
+        assert result.returncode != 0
+    assert sorted(p.name for p in directory.iterdir()) == ["ledger.jsonl"]
+
+
+def test_replay_names_the_running_and_the_pinned_kit_version(af_bin: Path, repo: Path):
+    """원장 해당 없음 — 설계 §6 `replay`(실행 kit과 pin `kit_version` 병기, v2.10)."""
+    from release_helpers import workspace_version
+
+    _, body = _final(af_bin, repo, lf.base_run())
+    root = Path(__file__).resolve().parent.parent
+    assert body["kit_version"] == {"running": workspace_version(root), "pinned": "2.0.0-alpha.0"}

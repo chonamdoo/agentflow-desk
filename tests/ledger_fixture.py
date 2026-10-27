@@ -198,6 +198,7 @@ def bundle_pinned(stacks: list[dict] | None = None, verify_stacks: str = "all") 
                        "require_gates_reason": None},
             "detect_rules_digest": DIGEST,
             "stacks_declaration_digest": DIGEST,
+            "effective_digest": DIGEST,
         },
     }
     return rec("bundle.pinned", payload)
@@ -213,7 +214,7 @@ def node_entered(invocation: str, path: str, kind: str, *, cause="start", task: 
 
 def edge_taken(from_inv: str, key: str, to_path: str, to_inv: str, cls: str = "forward", **extra) -> dict:
     payload = {"from_invocation": from_inv, "key": key, "facts": [], "to_path": to_path,
-               "to_invocation": to_inv, "class": cls, "inputs": {}}
+               "to_invocation": to_inv, "class": cls, "inputs": {}, "kit_version": "2.0.0-alpha.0"}
     payload.update(extra)
     return rec("edge.taken", payload)
 
@@ -245,13 +246,14 @@ def provider_error(call_id: str, category: str = "overloaded", *, kind: str = "w
 
 
 def cost_call(call_id: str, *, kind: str = "worker", status: str = "observed", task: str | None = "t1",
-              attempt: int | None = 1) -> dict:
+              attempt: int | None = 1, node_invocation: str | None = None,
+              model_requested: str | None = "claude-opus-5-5") -> dict:
     return rec("cost.call", {
-        "call_id": call_id, "kind": kind, "model_requested": "claude-opus-5-5",
+        "call_id": call_id, "kind": kind, "model_requested": model_requested,
         "model_observed": "claude-opus-5-5", "fallback": None, "kit_version": "2.0.0-alpha.0",
         "effort": None, "input_tokens": 10, "cache_creation_input_tokens": None,
         "cache_read_input_tokens": None, "output_tokens": 5, "usd": None, "status": status,
-        "attempt": attempt, "node_invocation": None, "started": None, "ended": None,
+        "attempt": attempt, "node_invocation": node_invocation, "started": None, "ended": None,
     }, task=task, attempt=attempt)
 
 
@@ -267,8 +269,8 @@ def evidence_tree(target: str, changed: list[str], *, truncated: bool = False, b
                                  "changed_paths_truncated": truncated})
 
 
-def evidence_verify(sha: str, result: str = "green") -> dict:
-    return rec("evidence.verify", {"sha": sha, "tree_hash": sha, "result": result, "reason": None,
+def evidence_verify(sha: str, result: str = "green", *, tree_hash: str | None = None) -> dict:
+    return rec("evidence.verify", {"sha": sha, "tree_hash": tree_hash or sha, "result": result, "reason": None,
                                    "stack_id": None, "flaky": False, "rerun_seq": None})
 
 
@@ -305,7 +307,8 @@ def conversation_records() -> list[dict]:
         rec("spec.observed", {"observation_seq": 1, "artifact_digest": DIGEST, "delta_digest": DIGEST,
                               "items": [{"kind": "modified", "spec_id": "S1", "requirement_before": "adds a flag",
                                          "requirement_after": "adds two flags",
-                                         "verifier": {"kind": "test", "target": "test_flag"}}]}),
+                                         "verifier": {"kind": "test", "target": "test_flag"}}],
+                              "secret_shaped": False}),
         rec("spec.delta_confirmed", {"rev": 2, "supersedes_rev": 1,
                                      "items": [{"kind": "modified", "spec_id": "S1",
                                                 "requirement_before": "adds a flag",
@@ -319,7 +322,8 @@ def conversation_records() -> list[dict]:
         rec("approval.spec_item", {"spec_id": "S1", "item_digest": DIGEST, "spec_rev": 2,
                                    "authorized_by": AUTHORIZED, "recorded_by": RECORDED},
             who=actor("agent", host="claude", session_id="sess-1")),
-        rec("spec.observed", {"observation_seq": 2, "artifact_digest": DIGEST, "delta_digest": None, "items": []}),
+        rec("spec.observed", {"observation_seq": 2, "artifact_digest": DIGEST, "delta_digest": None, "items": [],
+                              "secret_shaped": False}),
     ]
 
 
@@ -335,3 +339,32 @@ def base_run(stacks: list[dict] | None = None, verify_stacks: str = "all", **pol
         attempt_reserved("t1", 1),
         worker_started("t1", 1),
     ]
+
+
+def task_unknown(task: str, attempt: int, reason: str = "exit_unobserved") -> dict:
+    return rec("task.unknown", {"reason": reason}, task=task, attempt=attempt)
+
+
+def ws_lock_cleared(ws: str = "int-1", attempt: int = 1) -> dict:
+    return rec("ws.lock_cleared", {"ws": ws, "path": "worktrees/int-1/index.lock", "mtime": 1761523200,
+                                   "age_s": 45, "attempt": attempt})
+
+
+def render_emitted(invocation: str = "i3", attempt: int | None = 1) -> dict:
+    return rec("render.emitted", {
+        "invocation": invocation, "attempt": attempt, "role": "worker", "render_digest": DIGEST,
+        "prefix_digest": DIGEST, "suffix_digest": DIGEST, "prefix_bytes": 10, "suffix_bytes": 5,
+        "est_tokens": 4, "placement": "user_message", "delivery": "offered", "channel": "continue_context",
+        "render_ref": {"path": "runs/x/render/i3-1.md", "sha256": DIGEST},
+        "prompt_ref": {"ref": "prompts/work.md", "sha256": DIGEST}, "skills": [],
+        "budget": {"per_node_max": 100, "used": 4, "over": False}, "truncated": [],
+        "kit_version": "2.0.0-alpha.0",
+    })
+
+
+def policy_override(key: str, value, *, effective: bool = True, authorized: bool = True) -> dict:
+    payload = {"key": key, "value": value, "source": "user", "effective": effective}
+    if authorized:
+        payload["authorized_by"] = AUTHORIZED
+        payload["recorded_by"] = RECORDED
+    return rec("policy.override", payload)
