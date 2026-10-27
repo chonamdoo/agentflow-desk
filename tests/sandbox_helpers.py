@@ -141,6 +141,17 @@ def append_op(path: Path) -> str:
     return f"( printf fixture-appended >> {q(path)} )"
 
 
+def truncate_op(path: Path) -> str:
+    """``truncate(2)`` by path (no write open): needs Landlock's TRUNCATE right (ABI >= 3).
+
+    coreutils ``truncate`` opens the file for writing first, which the
+    WRITE_FILE right already denies; ``os.truncate`` on a path issues the
+    bare system call.
+    """
+    code = "import os, sys; os.truncate(sys.argv[1], 0)"
+    return f"/usr/bin/python3 -I -c {q(code)} {q(path)}"
+
+
 def mkdir_op(path: Path) -> str:
     return f"mkdir -- {q(path)}"
 

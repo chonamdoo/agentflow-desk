@@ -1,12 +1,15 @@
 from __future__ import annotations
 
+import json
 import re
+import subprocess
+import sys
 import time
 from pathlib import Path
 
 import pytest
 
-from sandbox_helpers import Layout, sandbox_exec, shell
+from sandbox_helpers import Layout, base_env, exec_args, sandbox_exec, shell
 
 # Every name this module puts into a fixture (ledger #390: no real company,
 # package or application names in test data).
@@ -59,8 +62,50 @@ def test_worker_timeout_kills_descendants_and_fixtures_use_no_real_names(af_bin:
     descendant = int(pid_file.read_text("utf-8"))
     assert _proc_entry_gone(descendant), "descendant not reaped when af returned"
     assert _proc_entry_gone(outcome["pid"])
+    assert outcome["unreaped"] is False
     assert outcome["pgid"] == outcome["pid"]
     assert isinstance(outcome["start_time"], int) and outcome["start_time"] > 0
+
+
+# Runs ``af`` beneath an ancestor that is a child subreaper and never reaps:
+# an orphaned descendant re-parented to it would stay a zombie, so the
+# descendant is gone at return only if ``af`` reaps it itself.
+NON_REAPING_ANCESTOR = """
+import ctypes, json, os, subprocess, sys
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+pid_file = sys.argv[1]
+result = subprocess.run(sys.argv[2:], capture_output=True, text=True, timeout=60)
+outcome = json.loads(result.stdout)
+descendant = int(open(pid_file).read())
+print(json.dumps({"outcome": outcome, "descendant_gone": not os.path.exists(f"/proc/{descendant}")}))
+"""
+
+
+def test_supervisor_reaps_descendants_itself_under_a_non_reaping_ancestor(af_bin: Path, layout: Layout):
+    """원장 #390 — 유지(kill한 하위 프로세스는 reap된 뒤 확인; 조상 프로세스의 reap에 기대지 않는다).
+
+    The supervisor is a child subreaper: a descendant orphaned by the killed
+    shell is re-parented to ``af`` and reaped before the outcome is printed,
+    even when an ancestor above ``af`` would never reap it.
+    """
+    pid_file = layout.scratch / "fixture-pid"
+    script = f"sleep 120 & printf '%s' \"$!\" > '{pid_file}'; wait"
+    args = exec_args(af_bin, "reviewer", layout, ["/bin/sh", "-c", script], timeout_ms=500)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", NON_REAPING_ANCESTOR, str(pid_file), *args],
+        cwd=layout.root,
+        env=base_env(layout),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["outcome"]["timed_out"] is True
+    assert report["outcome"]["unreaped"] is False
+    assert report["descendant_gone"] is True
 
 
 def test_timeout_escalates_from_sigterm_to_sigkill_after_the_grace(af_bin: Path, layout: Layout):

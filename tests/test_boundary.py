@@ -16,6 +16,7 @@ from sandbox_helpers import (
     run_ops,
     snapshot,
     symlink_op,
+    truncate_op,
     write_op,
 )
 
@@ -50,6 +51,7 @@ def test_worker_sandbox_denies_host_config_dirs_under_home_leader_and_worktree(a
                 (existing / "settings.json").write_text("{}", "utf-8")
                 ops += [
                     append_op(existing / "settings.json"),
+                    truncate_op(existing / "settings.json"),
                     write_op(existing / "fixture-hooks.json"),
                     rm_op(existing / "settings.json"),
                     mkdir_op(existing / "fixture-hooks"),
@@ -116,6 +118,7 @@ def test_provider_sandbox_protects_host_symlink_names_and_resolved_targets(
             ops += [
                 append_op(link / "settings.json"),
                 append_op(target / "settings.json"),
+                truncate_op(link / "settings.json"),
                 rm_op(link / "settings.json"),
                 hardlink_op(target / "settings.json", layout.scratch / f"fixture-hardlink-{index}"),
             ]

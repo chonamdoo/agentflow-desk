@@ -19,6 +19,7 @@ from sandbox_helpers import (
     sandbox_exec,
     shell,
     snapshot,
+    truncate_op,
     write_op,
 )
 
@@ -94,6 +95,7 @@ def test_landlock_profile_is_allow_list_and_denies_outside_paths(af_bin: Path, l
         "read outside": (read_op(layout.outside / "fixture-file"), False),
         "list outside": (list_op(layout.outside), False),
         "write outside": (append_op(layout.outside / "fixture-file"), False),
+        "truncate outside": (truncate_op(layout.outside / "fixture-file"), False),
         "create outside": (write_op(layout.outside / "fixture-new"), False),
         "read provider state": (read_op(layout.provider_state / "fixture-file"), False),
         "write home": (write_op(layout.home / "fixture-new"), False),
@@ -108,9 +110,11 @@ def test_landlock_profile_is_allow_list_and_denies_outside_paths(af_bin: Path, l
         "write scratch": (append_op(layout.scratch / "fixture-file"), True),
         "write provider state": (write_op(layout.provider_state / "fixture-new"), True),
         "write checkout": (append_op(layout.checkout / "fixture-file"), False),
+        "truncate checkout": (truncate_op(layout.checkout / "fixture-file"), False),
         "create in checkout": (write_op(layout.checkout / "fixture-reviewer-new"), False),
         "write cache": (write_op(layout.cache / "fixture-reviewer-new"), False),
         "write outside": (append_op(layout.outside / "fixture-file"), False),
+        "truncate outside": (truncate_op(layout.outside / "fixture-file"), False),
         "write home": (write_op(layout.home / "fixture-new"), False),
         "mkdir outside": (mkdir_op(layout.outside / "fixture-dir"), False),
     }
