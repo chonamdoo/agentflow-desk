@@ -5,8 +5,9 @@
 //! ledger half of `continue --run <id>` (it records `run.blocked`;
 //! observation, render and approval arrive with later stage-1 PRs),
 //! `install` (also `run install` and the `af <dir>` shorthand), `status`,
-//! `plan schema`, `handoff schema` and the registered `hook <name>` entry
-//! points (their bodies arrive with the boundary-hooks PR). Arguments match
+//! `plan schema`, `handoff schema`, `stack detect` and the registered
+//! `hook <name>` entry points (their bodies arrive with the boundary-hooks
+//! PR). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -17,6 +18,7 @@
 //! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
+mod stack;
 mod store;
 
 use std::ffi::OsString;
@@ -38,7 +40,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
                      | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> \
                      | af continue --run <uuidv7> | af install [options] | af status \
-                     | af plan schema | af handoff schema | af hook <name> [--host <host>]";
+                     | af plan schema | af handoff schema | af hook <name> [--host <host>] \
+                     | af stack detect [--json] [--max-depth N]";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
@@ -112,6 +115,7 @@ enum Command {
     Status,
     Schema(&'static str),
     Hook,
+    StackDetect(Vec<String>),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -174,6 +178,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["status"] => Some(Command::Status),
         ["plan", "schema"] => Some(Command::Schema("plan-submit")),
         ["handoff", "schema"] => Some(Command::Schema("handoff")),
+        ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
         w if is_hook(w) => Some(Command::Hook),
         _ => None,
     }
@@ -672,6 +677,7 @@ fn run(command: &Command) -> Outcome {
         Command::Status => status(),
         Command::Schema(name) => schema(name),
         Command::Hook => hook(),
+        Command::StackDetect(args) => stack::detect_command(args),
         other => Ok((stub(other), 0)),
     }
 }
