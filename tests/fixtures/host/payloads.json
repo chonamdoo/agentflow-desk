@@ -1,0 +1,121 @@
+{
+  "_about": "Hand-written host payload fixtures (R12 r1 K12: documented shapes; Claude hook input fields per the Claude Code hooks reference). One scenario = the same tool call seen by each 1a adapter. `partial` is the rule-7 equivalence class every adapter must produce; `columns` are the per-host expected values (exit code, event, success report).",
+  "scenarios": {
+    "bash_success": {
+      "claude": {
+        "session_id": "sess-claude-1",
+        "transcript_path": "/home/dev/.claude/projects/-work-repo/sess-claude-1.jsonl",
+        "cwd": "/work/repo",
+        "permission_mode": "default",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "pytest -q tests", "description": "Run the tests"},
+        "tool_response": {"stdout": "3 passed in 0.1s\n", "stderr": "", "interrupted": false, "isImage": false},
+        "tool_use_id": "toolu_01A"
+      },
+      "generic": {
+        "event": "post_tool",
+        "tool_name": "bash",
+        "cwd": "/work/repo",
+        "tool_input": {"command": "pytest -q tests"}
+      },
+      "partial": {"event_class": "post_tool_or_failure", "tool_class": "command", "command": "pytest -q tests", "paths": []},
+      "columns": {
+        "claude": {"event": "post_tool", "exit_code": null, "exit_source": "none", "host_reported_success": true, "session_id": "sess-claude-1", "tool_use_id": "toolu_01A", "permission_mode": "default"},
+        "generic": {"event": "post_tool", "exit_code": null, "exit_source": "none", "host_reported_success": null, "session_id": null, "tool_use_id": null, "permission_mode": null}
+      }
+    },
+    "bash_failure": {
+      "claude": {
+        "session_id": "sess-claude-1",
+        "transcript_path": "/home/dev/.claude/projects/-work-repo/sess-claude-1.jsonl",
+        "cwd": "/work/repo",
+        "permission_mode": "default",
+        "hook_event_name": "PostToolUseFailure",
+        "tool_name": "Bash",
+        "tool_input": {"command": "pytest -q tests"},
+        "tool_use_id": "toolu_01B",
+        "error": "Exit code 7\nFAILED tests/test_a.py::test_one - assert 1 == 2",
+        "is_interrupt": false
+      },
+      "generic": {
+        "event": "post_tool",
+        "tool_name": "shell",
+        "cwd": "/work/repo",
+        "tool_input": {"cmd": "pytest -q tests"},
+        "exit_code": 7
+      },
+      "partial": {"event_class": "post_tool_or_failure", "tool_class": "command", "command": "pytest -q tests", "paths": []},
+      "columns": {
+        "claude": {"event": "post_tool_failure", "exit_code": 7, "exit_source": "failure_error", "host_reported_success": false, "session_id": "sess-claude-1", "tool_use_id": "toolu_01B", "permission_mode": "default"},
+        "generic": {"event": "post_tool", "exit_code": 7, "exit_source": "payload", "host_reported_success": null, "session_id": null, "tool_use_id": null, "permission_mode": null}
+      }
+    },
+    "write_file": {
+      "claude": {
+        "session_id": "sess-claude-1",
+        "cwd": "/work/repo",
+        "permission_mode": "acceptEdits",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Write",
+        "tool_input": {"file_path": "/work/repo/src/app.py", "content": "print('hello')\n"},
+        "tool_use_id": "toolu_01C"
+      },
+      "generic": {
+        "event": "pre_tool",
+        "tool_name": "write_file",
+        "cwd": "/work/repo",
+        "tool_input": {"path": "/work/repo/src/app.py", "content": "print('hello')\n"}
+      },
+      "partial": {"event_class": "pre_tool", "tool_class": "write", "command": null, "paths": ["/work/repo/src/app.py"]},
+      "columns": {
+        "claude": {"event": "pre_tool", "exit_code": null, "exit_source": "none", "host_reported_success": null, "session_id": "sess-claude-1", "tool_use_id": "toolu_01C", "permission_mode": "acceptEdits"},
+        "generic": {"event": "pre_tool", "exit_code": null, "exit_source": "none", "host_reported_success": null, "session_id": null, "tool_use_id": null, "permission_mode": null}
+      }
+    },
+    "destructive_command": {
+      "claude": {
+        "session_id": "sess-claude-2",
+        "cwd": "/work/repo",
+        "permission_mode": "default",
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Bash",
+        "tool_input": {"command": "rm -rf /work/repo/build"},
+        "tool_use_id": "toolu_01D"
+      },
+      "generic": {
+        "event": "pre_tool",
+        "tool_name": "run_terminal_cmd",
+        "cwd": "/work/repo",
+        "tool_input": {"script": "rm -rf /work/repo/build"}
+      },
+      "partial": {"event_class": "pre_tool", "tool_class": "command", "command": "rm -rf /work/repo/build", "paths": []},
+      "columns": {
+        "claude": {"event": "pre_tool", "exit_code": null, "exit_source": "none", "host_reported_success": null, "session_id": "sess-claude-2", "tool_use_id": "toolu_01D", "permission_mode": "default"},
+        "generic": {"event": "pre_tool", "exit_code": null, "exit_source": "none", "host_reported_success": null, "session_id": null, "tool_use_id": null, "permission_mode": null}
+      }
+    },
+    "edit_file": {
+      "claude": {
+        "session_id": "sess-claude-1",
+        "cwd": "/work/repo",
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Edit",
+        "tool_input": {"file_path": "/work/repo/README.md", "old_string": "a", "new_string": "b"},
+        "tool_response": {"filePath": "/work/repo/README.md", "success": true},
+        "tool_use_id": "toolu_01E"
+      },
+      "generic": {
+        "event": "post_tool",
+        "tool_name": "edit",
+        "cwd": "/work/repo",
+        "tool_input": {"path": "/work/repo/README.md"}
+      },
+      "partial": {"event_class": "post_tool_or_failure", "tool_class": "edit", "command": null, "paths": ["/work/repo/README.md"]},
+      "columns": {
+        "claude": {"event": "post_tool", "exit_code": null, "exit_source": "none", "host_reported_success": null, "session_id": "sess-claude-1", "tool_use_id": "toolu_01E", "permission_mode": null},
+        "generic": {"event": "post_tool", "exit_code": null, "exit_source": "none", "host_reported_success": null, "session_id": null, "tool_use_id": null, "permission_mode": null}
+      }
+    }
+  }
+}
