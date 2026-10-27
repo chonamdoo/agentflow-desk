@@ -1,0 +1,178 @@
+id: python
+branching:
+  strategy: trunk
+  base: main
+  integration: main
+  worktree: required
+  naming:
+    prefix: "feat/"
+    slug_style: kebab-case
+    slug_source: feature title
+    max_slug_length: 60
+gates:
+  - id: architecture-lint
+    command: ["agent-flow", "architecture-lint", "--profile", "python"]
+    required: true
+    phase: pre-commit
+  - id: type
+    command: ["mypy", "."]
+    required: false
+    phase: pre-commit
+  - id: lint
+    command: ["ruff", "check", "."]
+    required: false
+    phase: pre-commit
+  - id: test
+    command: ["pytest", "-q"]
+    required: true
+    execution: ci
+    ci_check: pytest
+    phase: pre-push
+review_angles:
+  - id: architecture-design
+    prompt: templates/_shared/review/architecture-design.md
+  - id: types
+    prompt: templates/_shared/review/types.md
+  - id: io-safety
+    prompt: templates/_shared/review/io-safety.md
+skills:
+  install:
+    - python-api-clean-architecture
+    - python-development-guide
+    - backend-api-contract
+    - llm-tool-development
+  required_review:
+    # baseline과 architecture를 가른다. 한 group에 두면 문구·색상만 바꾸는 변경에도
+    # 계층 계약 문서가 required가 된다(실측: `.tsx` 한 줄 변경에 required 4개 /
+    # 15,746 B → 2개 / 5,220 B). architecture 문서는 계층 경계 경로가 실제로 바뀔 때만
+    # 요구한다 — 경로 목록은 이 profile의 `architecture.roles`에서 온다.
+    - group: profile
+      skills: [python-development-guide]
+      when: Python files change
+      missing: "missing local profile: <skill>"
+      path_globs: ["**/*.py", "**/*.pyi"]
+    - group: backend-api
+      skills: [backend-api-contract]
+      task_terms: ["backend API", "server API", "API server", "FastAPI server", "FastAPI endpoint", "FastAPI route", "Django API", "Django view", "Flask API", "Flask route", "Starlette endpoint", "Litestar route"]
+      concerns: [backend-api]
+      missing: "missing local backend API: <skill>"
+    # app-shell과 native host role은 여기서 뺀다. `app/**`는 App Router 프로젝트의
+    # 소스 대부분이고 Android의 `app` 모듈도 그렇다 — 넣으면 문구만 바꾸는 변경이 다시
+    # 계층 문서를 요구해 축소가 사라진다. 그 자리의 배선 검토는 `--concern`으로 지목한다.
+    # 자리표시자(`<context>`) 아래만 걸면 layer 루트의 파일이 빠지므로 layer 디렉터리
+    # 전체를 잡는다.
+    - group: architecture
+      skills: [python-api-clean-architecture]
+      when: Python profile architecture role paths change
+      missing: "missing local profile: <skill>"
+      # 배선 자리처럼 경로로 드러나지 않는 계층 검토를 지목하는 유일한 통로다.
+      # 주석이 `--concern`을 가리키므로 id가 여기 선언돼 있어야 오타로 거부되지 않는다.
+      concerns: [architecture]
+      path_globs: ["**/src/api/**", "**/src/core/domain/**", "**/src/domain/**", "**/src/core/data/**", "**/src/data/**", "**/src/features/**", "**/src/core/ui/**", "**/src/core/resources/**", "**/src/core/network/**", "**/src/core/platform/**", "**/src/core/permission/**", "**/src/core/navigation/api/**", "**/src/core/navigation/impl/**"]
+    - group: llm-tool-development
+      skills: [llm-tool-development]
+      task_terms: ["tool calling", "function calling", "mcp server", "mcp adapter", "툴콜", "mcp 서버", "툴콜 개발", "툴콜 리뷰", "도구 호출 구현", "도구 호출 리뷰", "MCP 서버 개발", "MCP 어댑터 개발", "MCP 서버 리뷰"]
+      path_globs: ["**/tool_dispatcher.py", "**/mcp_server.py"]
+      concerns: [llm-tool-development]
+      missing: "missing local LLM tool development: <skill>"
+  # 설치된 외부 skill 라우팅. 이름은 적지 않는다 — Python은 벤더 first-party skill이 사실상
+  # 없어(FastAPI·Pydantic 각 1개, Django/Flask/SQLAlchemy 0개) 이름 목록은 대부분 빈 칸이 되고,
+  # 실제 공급원인 커뮤니티 배포본은 이름이 더 자주 바뀐다. 대신 스택 어휘로 판정한다.
+  external:
+    enabled: true
+    domains:
+      - id: async-concurrency
+        terms: ["asyncio", "coroutine", "async def", "await", "event loop", "asgi", "uvicorn",
+                "celery", "background task", "blocking call", "thread pool", "task group",
+                "structured concurrency", "async context manager", "graceful shutdown"]
+        phases: [implementation, review]
+      # mypy(정적)와 pydantic(런타임)은 같은 계약을 다른 시점에 강제한다. 어휘가 겹쳐서
+      # 따로 두면 한 skill을 두 domain이 중복으로 끌어온다.
+      - id: typing-validation
+        terms: ["type hint", "type annotation", "type checker", "type checking", "static type",
+                "mypy", "typeddict", "protocol class", "generic type", "type stub", "py.typed",
+                "ruff", "pydantic", "basemodel", "field validator", "data validation",
+                "json schema", "dataclass", "serialization"]
+        phases: [implementation, review]
+      - id: orm-migrations
+        terms: ["sqlalchemy", "alembic", "database migration", "django orm", "session maker",
+                "n+1 query", "connection pool", "repository pattern"]
+        path_globs: ["**/migrations/**", "**/alembic/**"]
+        phases: [implementation, review]
+      - id: web-api-framework
+        terms: ["fastapi", "django", "flask", "litestar", "starlette", "rest endpoint", "openapi",
+                "dependency injection", "auth middleware", "rate limit", "pagination", "httpx"]
+        phases: [implementation, review]
+      - id: pytest-suite
+        terms: ["pytest", "conftest", "fixture", "monkeypatch", "mocking", "test double",
+                "parametrized test", "coverage report", "flaky test", "integration test"]
+        path_globs: ["**/tests/**", "**/conftest.py", "**/test_*.py"]
+        phases: [implementation, review]
+      # 아래 셋은 리뷰에서 요구할 이유가 없다. 심사 대상이 우리 코드가 아니라 도구와 산출물이다.
+      - id: packaging-tooling
+        terms: ["pyproject", "uv lock", "lock file", "poetry", "setuptools", "wheel build",
+                "editable install", "virtual environment", "dependency resolution"]
+        path_globs: ["pyproject.toml", "uv.lock", "requirements*.txt"]
+        phases: [implementation]
+      # `pdf`/`excel` 단독은 canvas-design·math-olympiad·code-review-excellence를 끌어온다(부분
+      # 문자열 실측). 문서 계열은 확장자와 구절로만 적는다. `presentation`은 이 repo의
+      # clean-architecture role 이름(`feature-presentation`)과 겹쳐 무관한 run에서 `pptx`를
+      # required로 올렸으므로 쓰지 않는다.
+      - id: document-generation
+        terms: ["spreadsheet", "excel file", "excel workbook", "xlsx", "docx", "pptx", "csv",
+                "pivot table", "slide deck", "word document", "powerpoint",
+                "document generation", "pdf form", "pdf file"]
+        phases: [implementation]
+      - id: mcp-server
+        terms: ["mcp server", "model context protocol", "tool schema", "stdio transport", "json-rpc"]
+        phases: [implementation]
+architecture:
+  contract: clean-architecture-core
+  platform: python
+  strict_when_roots_present: true
+  activation_roots: ["app", "src/app", "src/core", "src/domain", "src/data", "src/features"]
+  roles:
+    - id: app-shell
+      paths: ["src/app", "app"]
+    # API 서비스의 HTTP handler 자리다. core 계약의 `inbound-adapter`가 소유하고
+    # spring·ktor도 같은 role을 둔다. 빠져 있으면 승인된 slice-plan의 handler가
+    # 필수 gate에서 `outside profile architecture role mapping`으로 막힌다(#347).
+    - id: inbound-adapter
+      paths: ["src/api"]
+    - id: core-domain
+      paths: ["src/core/domain/<context>", "src/domain/<context>"]
+      pair_with: core-data
+      forbidden: ["ApiClient", "DTO", "View", "Router"]
+    - id: core-data
+      paths: ["src/core/data/<context>", "src/data/<context>"]
+      pair_with: core-domain
+      forbidden: ["View", "Router"]
+    - id: feature-api
+      paths: ["src/features/<feature>/api"]
+      pair_with: feature-presentation
+      forbidden: ["View", "RepositoryImpl", "ApiClient"]
+    - id: feature-presentation
+      paths: ["src/features/<feature>/presentation"]
+      pair_with: feature-api
+      forbidden: ["ApiClient", "DataSource", "DTO", "Entity"]
+    - id: core-ui
+      paths: ["src/core/ui", "src/core/resources"]
+    - id: core-network
+      paths: ["src/core/network", "src/core/platform", "src/core/permission"]
+    - id: navigation-api
+      paths: ["src/core/navigation/api"]
+    - id: navigation-impl
+      paths: ["src/core/navigation/impl"]
+artifacts:
+  prd: optional
+  adr: optional
+  slice_plan: required
+vocabulary:
+  prd: spec
+  adr: decision-log
+commit_convention:
+  style: conventional
+  co_author: skip
+pr:
+  target_branch: main
+  merge_strategy: squash

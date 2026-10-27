@@ -1,0 +1,46 @@
+# Project Instructions
+
+- Do not add refactors or documentation that was not requested.
+- Before every Agent Flow development task, read `maintainer/verification-policy.md` and select verification by change impact. This is repository-only guidance; keep it and this pointer out of installed templates and skills.
+
+## Architecture
+
+```text
+bin/agent-flow-kit.mjs  ← JS entry point (install, artifact validation, push-watch). It does no phase routing
+src/agent_flow/         ← Python CLI (runner, adapters, gates, multi-review, worktrees)
+src/agent_flow/workflows/  ← Source YAML (full-feature, bugfix, review, and so on). The source of truth is this one copy
+src/agent_flow/profiles/   ← Per-stack profiles (android, nextjs, python, and so on)
+skills/                 ← Source skills (install copies them into the target .agent-flow/skills/)
+templates/              ← Review angle templates (_shared/review/)
+bootstrap/              ← AGENTS/CLAUDE.md template
+scripts/hooks/          ← PreToolUse/PostToolUse/Stop hooks (guard-protected-branch, comment-checker, record-skill-read)
+.Codex/agents/          ← code-reviewer.md (review criteria)
+tools/skill-noop/       ← A/B harness that measures whether a skill line changes review outcomes. Not shipped
+```
+
+## Key Files
+
+- `src/agent_flow/workflows/*.yaml`: the single source of truth for phase order and routes. Do not keep a copy at the repo root — two copies mean a separate check to keep them equal. JS consumes the Python `workflow export` JSON (`bin/agent-flow-kit.mjs` `exportWorkflowDefinition()`).
+- `bin/agent-flow-kit.mjs`: the JS entry point for install and installed-asset sync. It hands `start`/`status`/`next`/`advance` to the Python CLI and never advances the run lifecycle. The only place it writes its own state is `push-watch`.
+- `src/agent_flow/core/phase_workflow.py`: the workflow YAML loader. `routes` parsing and route target validation live here.
+- `src/agent_flow/runner.py`: the Python runner. **It is the routing authority** — the decision of which route to take and the fix-loop round cap live here.
+- `src/agent_flow/profiles/_schema.yaml`: the profile field schema (gates, branching, worktree).
+- `skills/code-generation-discipline/SKILL.md`: the canonical source for code generation criteria.
+
+## Gotchas
+
+- In `full-feature`, a `gates` result of `request-changes`/`blocked`/`error`/`default` routes to `fix-loop` (`pending` and unreadable results block in place), and `fix-loop` re-enters `comment-authoring` → `multi-review` → `architecture-review` → `gates`. In `default`, gates are forced by the `implement` completion marker.
+- `multi-review` requires at least two installed Claude/Codex CLI reviewer subprocesses. OMP is host/controller only and is excluded from the reviewer provider pool; approve is impossible without 2+ independent reviewers.
+- `architecture-review` routes `approve` → `gates` and `request-changes` → `refactor`. It has no `blocked` route: a multi-review phase yields only `approve`/`request-changes` or an evidence failure, and anything else blocks the run in place.
+- `tools/skill-noop/` stays outside `scripts/`. `scripts/` is a shipped asset tree — it is in `package.json.files`, in `RECORDED_KIT_ASSET_TREES` (`lib/installer-shared.mjs`), and in `KIT_SOURCE_DIGEST_ROOTS` (`src/agent_flow/core/kit_digest.py`, `bin/agent-flow-kit.mjs`) — so a harness there installs its measurement corpus into every user project, and each run rewrites a digest root and makes `warn_if_installed_kit_is_stale` fire in every installed project. The harness writes `results-n<reps>-<providers>.jsonl` next to its own case, which is why its tree must not be one the installer reads.
+- Create worktrees with `agent-flow worktree create --name feat-<slug>`. Their default location is `~/.agent-flow/worktrees/<repo-id>/<name>` — put them inside the project folder and an IDE left open on the leader reacts to worktree work, touches leader caches such as `.gradle/`, and the leader tripwire reports that as contamination, blocking every remaining phase with exit 2. Checkouts at the former locations (`<repo>.worktrees/<name>`, `.agent-flow/worktrees/<name>`) are still recognized. Do not switch the leader worktree's branch with `git checkout`/`git switch`.
+- Any other linked worktree (Orca's `~/orca/workspaces/<repo>/<slug>`, for example) is recognized only after `agent-flow worktree adopt --path <checkout>`. Running `run`/`start` inside one before adoption is a blocker — authorizing on git registration alone lets a worker mint its own permission with `git worktree add`. Always install from the leader checkout (running it in a linked worktree is blocked).
+- The host write boundary (`scripts/hooks/guard-host-worktree.sh` → `core/host_write_boundary.py`) has **exactly two pre-blocks**: refuse when a protected path (the leader, a registered sibling checkout, runtime state) appears literally in the command text, and refuse when an irreversible command (`rm`/`rmdir`/`shred`/`mv`, `git checkout|restore|clean|reset`) can reach that path. Do not rebuild a per-command "write target" table — shell syntax is infinite and a list is finite, so that direction only grows exceptions and makes it impossible to say what is blocked (it breaks if `tests/test_host_write_boundary.py::test_pre_block_surface_stays_two_rules` comes back to life).
+- **Reversible** writes through dynamic paths (`$(...)`, variables) and through symlinks inside a worktree are not pre-blocked. On the leader side the PostToolUse tripwire (`scripts/hooks/worktree-tripwire.py`) catches them by comparing content after every command. Sibling checkouts and unbound sessions have no after-the-fact detection (`worktree-tripwire.py:65,68`) — that is why the literal block for those two is never relaxed.
+- Undecidable is not blocked. Let a failed shell parse or an undeclared cwd through (destructive commands are the only exception), and instead let lifecycle commands (`status`/`continue`/`run`/`start`) through **in every state**. When the command that clears a deadlock the boundary created sits behind that boundary, the number of ways out is zero. Do not widen that exemption list — an exempted path skips the literal block, the destructive list, and the tripwire all at once, so `eval --judge-command` becomes a channel for arbitrary argv execution and `worktree remove --name` deletes a sibling checkout (`tests/test_host_write_boundary.py::test_lifecycle_exemption_stays_narrow` guards this).
+- The installed launcher (`<leader>/.agent-flow/bin/agent-flow`) in a command's name position is judged exactly like bare `agent-flow` (`_launcher_as_bare`), so no command needs its own launcher exemption — do not add one. The only launcher privilege is the pre-drift own-run `abort` (`_is_bound_own_abort`). Targets the boundary cannot see as paths (`--worktree <name>`, `worktree --name`, `--run-dir`) are refused by the CLI inside a worktree (`cli._foreign_checkout_target`); a new option that can name a checkout must be classified in `tests/test_worktree_isolation.py::test_cli_options_that_could_name_a_checkout_are_classified`.
+- A leader that fast-forwards normally is not drift. The HEAD relaxation is granted only when **all three** hold: the same branch, an ancestor relationship, and the leader's own reflog record (`core/worktree_isolation.py:_head_drift_kind`). That is why there is no command to clear a stale baseline by hand — instead `reset --hard` (not an ancestor), a branch switch, and a ref pushed in from outside all still trip. A record whose snapshot **format** changed is recaptured instead of compared (`LeaderSnapshot.version`) — reporting a format difference as contamination would block every run in flight with no basis.
+
+## Context Economy
+
+- Keep answers short and in the language the user writes in; keep code, commands, paths, identifiers, and exact workflow markers verbatim.

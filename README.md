@@ -6,6 +6,7 @@
 - 원본 에픽(사본): [docs/epic/origin-agent-flow-468.md](docs/epic/origin-agent-flow-468.md)
 - 적대적 리뷰 12건: [docs/reviews/](docs/reviews/)
 - 실험 중간 결과: [docs/references/](docs/references/)
+- v1 참조 자산(회귀 원장·guard 923개·PR/이슈 인덱스·workflows·hooks·skills, b421c977 고정): [references/v1@b421c977/](references/v1@b421c977/)
 
 ## 원칙 (설계 §1)
 
