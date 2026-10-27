@@ -164,15 +164,10 @@ pub struct Prepared {
     /// Duplicate of the ruleset fd for the `/proc/self` rule in the child.
     raw_ruleset: Option<OwnedFd>,
     proc_self: bool,
-    /// Resolved paths of the descriptors every write rule was built from.
-    writable_roots: Vec<std::path::PathBuf>,
+    /// Duplicates of the descriptors every write rule was built from.
+    writable_roots: Vec<OwnedFd>,
     /// Highest capability number the kernel supports.
     cap_last: u32,
-}
-
-/// The path the kernel reports for an open descriptor.
-fn fd_path(fd: &impl AsFd) -> io::Result<std::path::PathBuf> {
-    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd()))
 }
 
 fn read_cap_last() -> Result<u32, PrepareError> {
@@ -226,12 +221,15 @@ pub fn prepare(backend: Backend, profile: &Profile) -> Result<Prepared, PrepareE
         };
         let is_dir = Path::new(&rule.path).is_dir();
         if rule.access != Access::Read {
-            // Bind the #321 pre-launch check to the object the rule is built
-            // from, not to a second lookup of the same name.
-            let bound = fd_path(&fd).map_err(|error| PrepareError::Path {
-                path: shown.clone(),
-                reason: error.to_string(),
-            })?;
+            // Keep the object the rule is built from: the #321 pre-launch
+            // check reads it, not a second lookup of the same name.
+            let bound = fd
+                .as_fd()
+                .try_clone_to_owned()
+                .map_err(|error| PrepareError::Path {
+                    path: shown.clone(),
+                    reason: error.to_string(),
+                })?;
             writable_roots.push(bound);
         }
         ruleset = ruleset
@@ -414,9 +412,9 @@ fn errno_now() -> i32 {
 }
 
 impl Prepared {
-    /// Resolved paths of every write rule actually granted (run paths and
-    /// system entries such as `/dev/shm`), taken from the rule descriptors.
-    pub fn writable_roots(&self) -> &[std::path::PathBuf] {
+    /// Descriptors of every write rule actually granted (run paths and
+    /// system entries such as `/dev/shm`), the objects the rules bind.
+    pub fn writable_roots(&self) -> &[OwnedFd] {
         &self.writable_roots
     }
 
