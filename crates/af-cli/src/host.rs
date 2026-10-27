@@ -13,6 +13,7 @@ use std::io::{self, Read};
 
 use af_host::Host;
 use af_host::collect::ProcessEnd;
+use af_host::input::{MAX_PAYLOAD_BYTES, MAX_TRANSCRIPT_BYTES};
 use af_host::usage::{TranscriptView, Window};
 
 pub enum HostCommand {
@@ -73,13 +74,32 @@ pub fn parse(words: &[&str]) -> Option<HostCommand> {
     })
 }
 
-fn stdin_bytes() -> Result<Vec<u8>, (String, u8)> {
+/// Stdin, bounded (`MAX_PAYLOAD_BYTES`); the digest covers the whole input.
+/// `Err(digest)` means the input was too large and was not kept.
+fn stdin_bytes() -> Result<Result<Vec<u8>, String>, (String, u8)> {
+    af_host::input::read_bounded(io::stdin().lock(), MAX_PAYLOAD_BYTES)
+        .map_err(|e| (format!("cannot read stdin: {e}"), 1))
+}
+
+/// A host transcript, bounded. `None` = unreadable (unobserved),
+/// `Some(Err(()))` = larger than `MAX_TRANSCRIPT_BYTES` (not read).
+fn transcript_bytes(path: &str) -> Option<Result<Vec<u8>, ()>> {
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    if meta.len() > MAX_TRANSCRIPT_BYTES {
+        return Some(Err(()));
+    }
     let mut bytes = Vec::new();
-    io::stdin()
-        .lock()
+    file.take(MAX_TRANSCRIPT_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| (format!("cannot read stdin: {e}"), 1))?;
-    Ok(bytes)
+        .ok()?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_TRANSCRIPT_BYTES {
+        return Some(Err(()));
+    }
+    Some(Ok(bytes))
 }
 
 fn json_line(value: &impl serde::Serialize) -> String {
@@ -97,21 +117,34 @@ fn pricing() -> Result<af_host::usage::Pricing, (String, u8)> {
 pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
     let text = match command {
         HostCommand::Normalize(host) => {
-            let raw = stdin_bytes()?;
-            let event = af_host::event::normalize(*host, &raw).expect("1a adapter");
-            json_line(&event)
+            let event = match stdin_bytes()? {
+                Ok(raw) => af_host::event::normalize(*host, &raw),
+                Err(digest) => af_host::event::oversized(*host, digest),
+            };
+            json_line(&event.expect("1a adapter"))
         }
         HostCommand::Collect(host, end) => {
-            let stream = stdin_bytes()?;
-            json_line(&af_host::collect::collect(*host, &stream, *end))
+            let collected = match stdin_bytes()? {
+                Ok(stream) => af_host::collect::collect(*host, &stream, *end),
+                Err(_) => af_host::collect::oversized(*end),
+            };
+            json_line(&collected)
         }
         HostCommand::Transcript { host, path, window } => {
             let pricing = pricing()?;
             // The transcript is host-owned: read only, never copied. Any
             // read failure is "unobserved", not an error and never zero.
-            let view = match std::fs::read(path) {
-                Ok(bytes) => af_host::usage::collect_usage(*host, &bytes, *window, &pricing),
-                Err(_) => TranscriptView::unobserved(),
+            let view = if *host == Host::Claude {
+                match transcript_bytes(path) {
+                    Some(Ok(bytes)) => {
+                        af_host::usage::collect_usage(*host, &bytes, *window, &pricing)
+                    }
+                    Some(Err(())) => TranscriptView::oversized(),
+                    None => TranscriptView::unobserved(),
+                }
+            } else {
+                // No usage source: the transcript is not even opened.
+                TranscriptView::unobserved()
             };
             json_line(&view)
         }

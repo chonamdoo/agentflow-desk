@@ -3,11 +3,14 @@
 //!
 //! The stage-1 worker is the user's host session; the controller does not
 //! spawn it, so its `cost.call(kind=host)` comes from the host transcript,
-//! read only (never copied). Assistant usage inside the attempt window is
-//! deduplicated by message id (the transcript repeats a message per content
-//! block; the last occurrence wins). Anything unobserved is `null`, never 0:
-//! a field missing on one counted message makes that sum `null`, an unpriced
-//! model makes `usd` `null`, and no counted message is `unobserved`.
+//! read only (never copied). Assistant usage inside the attempt window
+//! `[since, until)` (half-open, so adjacent attempts never count a boundary
+//! message twice) is deduplicated by message id (the transcript repeats a
+//! message per content block; the last occurrence wins). Anything
+//! unobserved is `null`, never 0: a field missing on one counted message
+//! makes that sum `null`, an unpriced model makes `usd` `null`, and no
+//! counted message is `unobserved`. Lines that could not be read are
+//! counted in `dropped_lines`. Subagent and session-switch files are PR 11.
 
 use std::collections::BTreeMap;
 
@@ -17,30 +20,35 @@ use serde_json::{Map, Value};
 
 use crate::Host;
 use crate::collect::{ProviderObservation, transcript_error};
+use crate::input;
 use crate::time::{Instant, parse_rfc3339};
 
-/// USD per million tokens of one model.
+/// USD per million tokens of one exact model id (§16.2 schema v1).
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelPrice {
     pub input_usd_per_mtok: f64,
     pub output_usd_per_mtok: f64,
-    pub cache_creation_usd_per_mtok: f64,
+    pub cache_write_5m_usd_per_mtok: f64,
+    pub cache_write_1h_usd_per_mtok: f64,
     pub cache_read_usd_per_mtok: f64,
 }
 
-/// The kit price table (`assets/pricing.json`, pinned by digest in PR 4).
+/// The kit price table (`assets/pricing.json`, pinned by digest in PR 4):
+/// first-party list prices, an *estimate* for subscription host sessions.
 #[derive(Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct Pricing {
     pub version: u64,
+    pub source: String,
+    pub as_of: String,
     pub models: BTreeMap<String, ModelPrice>,
 }
 
 pub const PRICING_VERSION: u64 = 1;
 
-/// Strict read: unknown keys, a different version or a negative or
-/// non-finite price are errors, never a default (G-P15).
+/// Strict read: unknown keys, a different version, an empty source or date,
+/// a negative or non-finite price are errors, never a default (G-P15).
 pub fn parse_pricing(bytes: &[u8]) -> Result<Pricing, String> {
     let pricing: Pricing = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if pricing.version != PRICING_VERSION {
@@ -49,11 +57,15 @@ pub fn parse_pricing(bytes: &[u8]) -> Result<Pricing, String> {
             pricing.version
         ));
     }
+    if pricing.source.is_empty() || pricing.as_of.is_empty() {
+        return Err("pricing source and as_of are required".to_owned());
+    }
     for (model, price) in &pricing.models {
         let all = [
             price.input_usd_per_mtok,
             price.output_usd_per_mtok,
-            price.cache_creation_usd_per_mtok,
+            price.cache_write_5m_usd_per_mtok,
+            price.cache_write_1h_usd_per_mtok,
             price.cache_read_usd_per_mtok,
         ];
         if all.iter().any(|p| !p.is_finite() || *p < 0.0) {
@@ -103,6 +115,11 @@ impl HostUsage {
 pub struct TranscriptView {
     pub usage: HostUsage,
     pub provider_errors: Vec<ProviderObservation>,
+    /// Non-empty lines that were not a JSON object, and assistant entries
+    /// without a readable timestamp.
+    pub dropped_lines: u64,
+    /// The transcript exceeded [`input::MAX_TRANSCRIPT_BYTES`] and was not read.
+    pub too_large: bool,
 }
 
 impl TranscriptView {
@@ -110,11 +127,20 @@ impl TranscriptView {
         Self {
             usage: HostUsage::unobserved(),
             provider_errors: Vec::new(),
+            dropped_lines: 0,
+            too_large: false,
+        }
+    }
+
+    pub fn oversized() -> Self {
+        Self {
+            too_large: true,
+            ..Self::unobserved()
         }
     }
 }
 
-/// The attribution window, inclusive at both ends.
+/// The attribution window `[since, until)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     pub since: Instant,
@@ -130,7 +156,7 @@ impl Window {
     }
 
     fn contains(self, at: Instant) -> bool {
-        self.since <= at && at <= self.until
+        self.since <= at && at < self.until
     }
 }
 
@@ -138,6 +164,8 @@ impl Window {
 struct Message {
     model: Option<String>,
     usage: [Option<u64>; 4],
+    /// `usage.cache_creation{ephemeral_5m_input_tokens, ephemeral_1h_input_tokens}`.
+    cache_split: Option<(u64, u64)>,
 }
 
 const USAGE_FIELDS: [&str; 4] = [
@@ -157,12 +185,22 @@ fn message(entry: &Map<String, Value>) -> Option<(Option<String>, Message)> {
     }
     let usage = body.get("usage").and_then(Value::as_object);
     let field = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
+    let split = usage
+        .and_then(|u| u.get("cache_creation"))
+        .and_then(Value::as_object)
+        .and_then(|c| {
+            Some((
+                c.get("ephemeral_5m_input_tokens")?.as_u64()?,
+                c.get("ephemeral_1h_input_tokens")?.as_u64()?,
+            ))
+        });
     let id = body.get("id").and_then(Value::as_str).map(str::to_owned);
     Some((
         id,
         Message {
             model,
             usage: USAGE_FIELDS.map(field),
+            cache_split: split,
         },
     ))
 }
@@ -172,18 +210,28 @@ fn sum(mut values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
 }
 
 fn usd(messages: &[Message], pricing: &Pricing) -> Option<f64> {
+    // Token counts stay far below 2^53, so the f64 conversion is exact.
+    let cost = |tokens: u64, rate: f64| tokens as f64 * rate / 1_000_000.0;
     let mut total = 0.0;
     for message in messages {
         let price = pricing.models.get(message.model.as_deref()?)?;
         let [input, creation, read, output] = message.usage;
-        let per = |tokens: Option<u64>, rate: f64| -> Option<f64> {
-            // Token counts stay far below 2^53; the conversion is exact.
-            Some(tokens? as f64 * rate / 1_000_000.0)
+        // Cache writes: when the transcript splits them by TTL the split is
+        // priced exactly; the flat `cache_creation_input_tokens` alone does
+        // not say the TTL, so it is priced at the 5-minute rate (the
+        // default TTL). This understates 1-hour writes reported without a
+        // split — a documented estimate, like the whole table (§16.2).
+        let writes = match message.cache_split {
+            Some((five_minutes, one_hour)) => {
+                cost(five_minutes, price.cache_write_5m_usd_per_mtok)
+                    + cost(one_hour, price.cache_write_1h_usd_per_mtok)
+            }
+            None => cost(creation?, price.cache_write_5m_usd_per_mtok),
         };
-        total += per(input, price.input_usd_per_mtok)?
-            + per(creation, price.cache_creation_usd_per_mtok)?
-            + per(read, price.cache_read_usd_per_mtok)?
-            + per(output, price.output_usd_per_mtok)?;
+        total += cost(input?, price.input_usd_per_mtok)
+            + writes
+            + cost(read?, price.cache_read_usd_per_mtok)
+            + cost(output?, price.output_usd_per_mtok);
     }
     Some(total)
 }
@@ -198,12 +246,20 @@ pub fn collect_usage(
     if host != Host::Claude {
         return TranscriptView::unobserved();
     }
+    if u64::try_from(transcript.len()).unwrap_or(u64::MAX) > input::MAX_TRANSCRIPT_BYTES {
+        return TranscriptView::oversized();
+    }
     let mut order: Vec<String> = Vec::new();
     let mut messages: BTreeMap<String, Message> = BTreeMap::new();
     let mut errors = Vec::new();
+    let mut dropped: u64 = 0;
     for (index, line) in transcript.split(|b| *b == b'\n').enumerate() {
-        let Ok(Value::Object(entry)) = serde_json::from_slice::<Value>(line) else {
-            continue; // torn or foreign line
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let Some(entry) = input::parse_object(line) else {
+            dropped += 1; // torn or foreign line
+            continue;
         };
         if entry.get("type").and_then(Value::as_str) != Some("assistant") {
             continue;
@@ -213,6 +269,7 @@ pub fn collect_usage(
             .and_then(Value::as_str)
             .and_then(parse_rfc3339)
         else {
+            dropped += 1;
             continue;
         };
         if !window.contains(at) {
@@ -236,6 +293,8 @@ pub fn collect_usage(
         return TranscriptView {
             usage: HostUsage::unobserved(),
             provider_errors: errors,
+            dropped_lines: dropped,
+            too_large: false,
         };
     }
     let counted: Vec<Message> = order.iter().map(|key| messages[key].clone()).collect();
@@ -257,6 +316,8 @@ pub fn collect_usage(
             messages: u64::try_from(counted.len()).unwrap_or(u64::MAX),
         },
         provider_errors: errors,
+        dropped_lines: dropped,
+        too_large: false,
     }
 }
 
@@ -280,8 +341,10 @@ mod tests {
 
     fn priced() -> Pricing {
         parse_pricing(
-            br#"{"version": 1, "models": {"m": {"input_usd_per_mtok": 3.0, "output_usd_per_mtok": 15.0,
-                 "cache_creation_usd_per_mtok": 3.75, "cache_read_usd_per_mtok": 0.3}}}"#,
+            br#"{"version": 1, "source": "test", "as_of": "2026-10-06", "models": {"m": {
+                 "input_usd_per_mtok": 3.0, "output_usd_per_mtok": 15.0,
+                 "cache_write_5m_usd_per_mtok": 3.75, "cache_write_1h_usd_per_mtok": 6.0,
+                 "cache_read_usd_per_mtok": 0.3}}}"#,
         )
         .unwrap()
     }
@@ -312,6 +375,30 @@ mod tests {
     }
 
     #[test]
+    fn cache_writes_use_the_ttl_split_or_the_five_minute_rate() {
+        let split = json!({"input_tokens": 0, "cache_creation_input_tokens": 2_000_000,
+                           "cache_read_input_tokens": 0, "output_tokens": 0,
+                           "cache_creation": {"ephemeral_5m_input_tokens": 1_000_000,
+                                              "ephemeral_1h_input_tokens": 1_000_000}});
+        let view = collect_usage(
+            Host::Claude,
+            entry("a", "m", split).as_bytes(),
+            window(),
+            &priced(),
+        );
+        assert!((view.usage.usd.unwrap() - (3.75 + 6.0)).abs() < 1e-9);
+        let flat = json!({"input_tokens": 0, "cache_creation_input_tokens": 2_000_000,
+                          "cache_read_input_tokens": 0, "output_tokens": 0});
+        let view = collect_usage(
+            Host::Claude,
+            entry("a", "m", flat).as_bytes(),
+            window(),
+            &priced(),
+        );
+        assert!((view.usage.usd.unwrap() - 7.5).abs() < 1e-9);
+    }
+
+    #[test]
     fn usage_fits_the_ledger_cost_call() {
         let view = collect_usage(
             Host::Claude,
@@ -336,23 +423,26 @@ mod tests {
 
     #[test]
     fn pricing_is_strict() {
+        let price = r#"{"input_usd_per_mtok": 1, "output_usd_per_mtok": 1, "cache_write_5m_usd_per_mtok": 1,
+                        "cache_write_1h_usd_per_mtok": 1, "cache_read_usd_per_mtok": 1}"#;
+        let good =
+            format!(r#"{{"version": 1, "source": "s", "as_of": "d", "models": {{"m": {price}}}}}"#);
+        assert_eq!(parse_pricing(good.as_bytes()).unwrap().models.len(), 1);
         for bad in [
-            r#"{"version": 2, "models": {}}"#,
-            r#"{"version": 1, "models": {}, "extra": 1}"#,
-            r#"{"version": 1}"#,
-            r#"{"version": 1, "models": {"m": {"input_usd_per_mtok": 1}}}"#,
-            r#"{"version": 1, "models": {"m": {"input_usd_per_mtok": -1, "output_usd_per_mtok": 1,
-                 "cache_creation_usd_per_mtok": 1, "cache_read_usd_per_mtok": 1}}}"#,
+            good.replace(r#""version": 1"#, r#""version": 2"#),
+            good.replace(r#""source": "s""#, r#""source": """#),
+            good.replace(r#""as_of": "d", "#, ""),
+            good.replace(r#""models""#, r#""extra": 1, "models""#),
+            good.replace(
+                r#""cache_read_usd_per_mtok": 1"#,
+                r#""cache_read_usd_per_mtok": 1, "x": 1"#,
+            ),
+            good.replace(r#""cache_write_1h_usd_per_mtok": 1, "#, ""),
+            good.replace(r#""input_usd_per_mtok": 1"#, r#""input_usd_per_mtok": -1"#),
+            r#"{"version": 1, "models": {}}"#.to_owned(),
         ] {
             assert!(parse_pricing(bad.as_bytes()).is_err(), "{bad}");
         }
-        assert_eq!(
-            parse_pricing(br#"{"version": 1, "models": {}}"#)
-                .unwrap()
-                .models
-                .len(),
-            0
-        );
     }
 
     #[test]

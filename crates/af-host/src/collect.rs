@@ -1,11 +1,23 @@
 //! Result and exit collection of a spawned host CLI (design §5
 //! `provider.error`·`worker.exited`; product-gaps G-P1·G-P3; ledger #318).
 //!
-//! A `provider.error` category comes from a diagnostic **source** — a
-//! structured field of an `api_retry` event, the result event, the
-//! transcript's error field — never from numbers inside a body (#318). An
-//! `is_error` result without a structured status is `unknown`, which is a
-//! non-consuming `provider_unavailable` (§32.2), not a guess.
+//! `provider.error` observation rules (§5, v2.10.3):
+//! (i) only structured fields classify — `error_status`, `error`, the result
+//!     `subtype`, the transcript `isApiErrorMessage` + `error`; never numbers
+//!     or prose in a body (#318);
+//! (ii) an error result (`is_error: true` or an `error_*` subtype) yields a
+//!     `provider.error` from its structured fields whatever the subtype; the
+//!     turn and budget limit subtypes are `worker.exited.cause` only;
+//! (iii) the consuming categories (`context_limit`, `max_output_tokens`,
+//!     `invalid_output`) are kept through the adapter's host-value table
+//!     ([`CLAUDE_ERROR_KINDS`]) and never fall to `unknown`;
+//! (iv) an assistant response that started but ended without a terminal
+//!     result (a torn last line included) on an abnormal exit that is not a
+//!     controller cancel or timeout (a signal) is `response_incomplete,
+//!     observed_from: exit_code`;
+//! (v) an exit code alone (no stream observation) makes no `provider.error`
+//!     — a crash is not misread as a non-consuming provider outage;
+//! (vi) unpaired surrogate escapes are repaired before parsing.
 
 use af_core::record::ObservedFrom;
 use af_core::taxonomy::{ProviderCategory, WorkerExitCause};
@@ -13,6 +25,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use crate::Host;
+use crate::input;
 
 /// The adapter-observed part of `provider.error` (the controller adds
 /// `call_id`, `kind` and `observed_at`).
@@ -38,9 +51,12 @@ pub struct Exited {
 pub struct Collected {
     pub provider_errors: Vec<ProviderObservation>,
     pub exited: Exited,
+    /// The stream exceeded [`input::MAX_PAYLOAD_BYTES`] and was not read.
+    pub too_large: bool,
 }
 
-/// How the process ended, as the supervisor saw it.
+/// How the process ended, as the supervisor saw it. A controller cancel or
+/// timeout ends the process group with a signal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessEnd {
     Exited(i64),
@@ -58,6 +74,43 @@ pub const RESULT_SUBTYPES: [&str; 5] = [
     "error_max_structured_output_retries",
 ];
 
+/// Limit subtypes: a cause of `worker.exited`, never a provider error (ii).
+const LIMIT_SUBTYPES: [&str; 2] = ["error_max_turns", "error_max_budget_usd"];
+
+/// The Claude adapter's host-value table for structured `error` values
+/// (rule (iii)). Hand-written from documented shapes `[추정]` — refreshed
+/// from captured fixtures in 1b (§32.5). Unlisted values are `unknown`.
+pub const CLAUDE_ERROR_KINDS: [(&str, ProviderCategory); 20] = [
+    ("api_error", ProviderCategory::ServerError),
+    ("authentication_error", ProviderCategory::Auth),
+    ("authentication_failed", ProviderCategory::Auth),
+    ("billing_error", ProviderCategory::SpendCap),
+    ("context_limit", ProviderCategory::ContextLimit),
+    ("invalid_output", ProviderCategory::InvalidOutput),
+    ("max_output_tokens", ProviderCategory::MaxOutputTokens),
+    ("model_not_found", ProviderCategory::ModelNotFound),
+    ("not_found_error", ProviderCategory::ModelNotFound),
+    ("overloaded", ProviderCategory::Overloaded),
+    ("overloaded_error", ProviderCategory::Overloaded),
+    ("permission_error", ProviderCategory::Auth),
+    ("prompt_too_long", ProviderCategory::ContextLimit),
+    ("rate_limit", ProviderCategory::RateLimit),
+    ("rate_limit_error", ProviderCategory::RateLimit),
+    ("response_incomplete", ProviderCategory::ResponseIncomplete),
+    ("server_error", ProviderCategory::ServerError),
+    ("spend_cap", ProviderCategory::SpendCap),
+    ("timeout", ProviderCategory::Timeout),
+    ("timeout_error", ProviderCategory::Timeout),
+];
+
+/// The host-value table of a 1a adapter (empty for generic: no stream).
+pub fn error_kinds(host: Host) -> &'static [(&'static str, ProviderCategory)] {
+    match host {
+        Host::Claude => &CLAUDE_ERROR_KINDS,
+        _ => &[],
+    }
+}
+
 /// Category from a structured HTTP status (an integer field, not text).
 pub fn category_from_status(status: i64) -> Option<ProviderCategory> {
     use ProviderCategory::*;
@@ -73,28 +126,27 @@ pub fn category_from_status(status: i64) -> Option<ProviderCategory> {
     })
 }
 
-/// Category from a structured error-kind field (an enum value, not text).
+/// Category from a structured error-kind value, exact match in the table.
 pub fn category_from_error_kind(kind: &str) -> Option<ProviderCategory> {
-    use ProviderCategory::*;
-    Some(match kind {
-        "rate_limit" | "rate_limit_error" => RateLimit,
-        "overloaded" | "overloaded_error" => Overloaded,
-        "server_error" | "api_error" => ServerError,
-        "authentication_failed" | "authentication_error" | "permission_error" => Auth,
-        "billing_error" => SpendCap,
-        "not_found_error" | "model_not_found" => ModelNotFound,
-        "timeout" | "timeout_error" => Timeout,
-        "max_output_tokens" => MaxOutputTokens,
-        _ => return None,
-    })
+    CLAUDE_ERROR_KINDS
+        .iter()
+        .find(|(value, _)| *value == kind)
+        .map(|(_, category)| *category)
 }
 
-fn structured_category(status: Option<&Value>, kind: Option<&Value>) -> ProviderCategory {
-    status
+/// Whether a map carries a structured diagnostic field (rule (i)).
+fn has_structured_fields(map: &Map<String, Value>) -> bool {
+    map.get("error_status").is_some_and(Value::is_i64)
+        || map.get("error").is_some_and(Value::is_string)
+}
+
+fn structured_category(map: &Map<String, Value>) -> ProviderCategory {
+    map.get("error_status")
         .and_then(Value::as_i64)
         .and_then(category_from_status)
         .or_else(|| {
-            kind.and_then(Value::as_str)
+            map.get("error")
+                .and_then(Value::as_str)
                 .and_then(category_from_error_kind)
         })
         .unwrap_or(ProviderCategory::Unknown)
@@ -113,10 +165,12 @@ fn u64_field(map: &Map<String, Value>, key: &str) -> Option<u64> {
     map.get(key).and_then(Value::as_u64)
 }
 
-/// One `api_retry` system event → an observation.
+/// One `api_retry` system event → an observation. `retry_delay_ms` is the
+/// CLI's backoff in milliseconds; `retry_after_s` is it rounded *up* to
+/// whole seconds (never the millisecond count read as seconds).
 fn api_retry(map: &Map<String, Value>) -> ProviderObservation {
     ProviderObservation {
-        category: structured_category(map.get("error_status"), map.get("error")),
+        category: structured_category(map),
         retry_after_s: u64_field(map, "retry_delay_ms").map(|ms| ms.div_ceil(1_000)),
         request_id: request_id(map),
         observed_from: ObservedFrom::ApiRetry,
@@ -130,7 +184,11 @@ pub fn transcript_error(map: &Map<String, Value>) -> Option<ProviderObservation>
         return None;
     }
     Some(ProviderObservation {
-        category: structured_category(None, map.get("error")),
+        category: map
+            .get("error")
+            .and_then(Value::as_str)
+            .and_then(category_from_error_kind)
+            .unwrap_or(ProviderCategory::Unknown),
         retry_after_s: None,
         request_id: request_id(map),
         observed_from: ObservedFrom::Transcript,
@@ -156,6 +214,34 @@ fn result_event(map: &Map<String, Value>) -> ResultEvent {
         num_turns: u64_field(map, "num_turns"),
         duration_api_ms: u64_field(map, "duration_api_ms"),
     }
+}
+
+/// Rule (ii): the observation an error result makes, if any.
+fn result_error(map: &Map<String, Value>) -> Option<ProviderObservation> {
+    let subtype = map.get("subtype").and_then(Value::as_str).unwrap_or("");
+    if LIMIT_SUBTYPES.contains(&subtype) {
+        return None;
+    }
+    let is_error = map.get("is_error") == Some(&Value::Bool(true));
+    if !(is_error || subtype.starts_with("error_")) {
+        return None;
+    }
+    let category = if has_structured_fields(map) {
+        structured_category(map)
+    } else if is_error && subtype == "success" {
+        // The host says the call failed and gives no cause: `unknown`, the
+        // non-consuming outage (§32.2), not a guess from the body.
+        ProviderCategory::Unknown
+    } else {
+        // `error_during_execution` without a diagnostic may be a crash (v).
+        return None;
+    };
+    Some(ProviderObservation {
+        category,
+        retry_after_s: None,
+        request_id: request_id(map),
+        observed_from: ObservedFrom::Result,
+    })
 }
 
 fn exit_cause(
@@ -184,16 +270,37 @@ fn exit_cause(
         };
     };
     match (result.subtype.as_deref(), result.is_error) {
-        (Some("success"), false) => WorkerExitCause::Completed,
-        (Some("success"), true) => provider(),
+        // The process observation outranks the host's own report: success
+        // is `completed` only with an observed exit 0 (v2.10.3).
+        (Some("success"), false) if end == ProcessEnd::Exited(0) => WorkerExitCause::Completed,
+        (Some("success"), false) => WorkerExitCause::Unknown,
         (Some("error_max_turns"), _) => WorkerExitCause::MaxTurns,
         (Some("error_max_budget_usd"), _) => WorkerExitCause::Budget,
         (Some("error_max_structured_output_retries"), _) => {
             WorkerExitCause::StructuredOutputMissing
         }
-        (Some("error_during_execution"), _) if !errors.is_empty() => provider(),
+        _ if !errors.is_empty() => provider(),
         _ => WorkerExitCause::Unknown,
     }
+}
+
+/// A torn last line (no trailing newline) that began an assistant event.
+fn torn_assistant_tail(stream: &[u8]) -> bool {
+    if stream.ends_with(b"\n") {
+        return false;
+    }
+    let tail = stream.rsplit(|b| *b == b'\n').next().unwrap_or(&[]);
+    let tail = tail.trim_ascii();
+    tail.starts_with(b"{")
+        && input::parse(tail).is_none()
+        && tail.windows(11).any(|w| w == b"\"assistant\"")
+}
+
+/// The outcome when the stream was too large to read: process end only.
+pub fn oversized(end: ProcessEnd) -> Collected {
+    let mut out = collect(Host::Generic, b"", end);
+    out.too_large = true;
+    out
 }
 
 /// Collect a spawned CLI's output stream (one JSON event per line; other
@@ -201,29 +308,33 @@ fn exit_cause(
 pub fn collect(host: Host, stream: &[u8], end: ProcessEnd) -> Collected {
     let mut errors = Vec::new();
     let mut result: Option<ResultEvent> = None;
+    let mut response_started = false;
     if host == Host::Claude {
         for line in stream.split(|b| *b == b'\n') {
-            let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(line) else {
+            let Some(map) = input::parse_object(line) else {
                 continue;
             };
             match (map.get("type").and_then(Value::as_str), map.get("subtype")) {
                 (Some("system"), Some(Value::String(s))) if s == "api_retry" => {
                     errors.push(api_retry(&map));
                 }
+                (Some("assistant" | "stream_event"), _) => response_started = true,
                 (Some("result"), _) => {
-                    let event = result_event(&map);
-                    if event.is_error && event.subtype.as_deref() == Some("success") {
-                        errors.push(ProviderObservation {
-                            category: ProviderCategory::Unknown,
-                            retry_after_s: None,
-                            request_id: request_id(&map),
-                            observed_from: ObservedFrom::Result,
-                        });
-                    }
-                    result = Some(event);
+                    errors.extend(result_error(&map));
+                    result = Some(result_event(&map));
                 }
                 _ => {}
             }
+        }
+        response_started |= torn_assistant_tail(stream);
+        let abnormal = matches!(end, ProcessEnd::Exited(code) if code != 0);
+        if response_started && result.is_none() && abnormal {
+            errors.push(ProviderObservation {
+                category: ProviderCategory::ResponseIncomplete,
+                retry_after_s: None,
+                request_id: None,
+                observed_from: ObservedFrom::ExitCode,
+            });
         }
     }
     let cause = exit_cause(end, result.as_ref(), &errors);
@@ -240,6 +351,7 @@ pub fn collect(host: Host, stream: &[u8], end: ProcessEnd) -> Collected {
             duration_api_ms: result.as_ref().and_then(|r| r.duration_api_ms),
         },
         provider_errors: errors,
+        too_large: false,
     }
 }
 
@@ -292,36 +404,36 @@ mod tests {
 
     #[test]
     fn status_wins_over_the_error_kind_and_unknown_statuses_fall_through() {
+        let category = |v: Value| structured_category(v.as_object().unwrap());
         assert_eq!(
-            structured_category(Some(&json!(529)), Some(&json!("rate_limit"))),
+            category(json!({"error_status": 529, "error": "rate_limit"})),
             ProviderCategory::Overloaded
         );
         assert_eq!(
-            structured_category(Some(&json!(400)), Some(&json!("rate_limit"))),
+            category(json!({"error_status": 400, "error": "rate_limit"})),
             ProviderCategory::RateLimit
         );
         assert_eq!(
-            structured_category(Some(&json!(400)), Some(&json!("invalid_request"))),
+            category(json!({"error_status": 400, "error": "invalid_request"})),
             ProviderCategory::Unknown
         );
         assert_eq!(
-            structured_category(Some(&json!(429.0)), None),
+            category(json!({"error_status": 429.0})),
             ProviderCategory::Unknown
         );
     }
 
     #[test]
-    fn a_context_limit_observation_names_the_exit_cause() {
-        let errors = [ProviderObservation {
-            category: ProviderCategory::ContextLimit,
-            retry_after_s: None,
-            request_id: None,
-            observed_from: ObservedFrom::Transcript,
-        }];
-        assert_eq!(
-            exit_cause(ProcessEnd::Exited(1), None, &errors),
-            WorkerExitCause::ContextLimit
-        );
+    fn every_consuming_category_has_a_host_value() {
+        for category in [
+            ProviderCategory::ContextLimit,
+            ProviderCategory::MaxOutputTokens,
+            ProviderCategory::InvalidOutput,
+        ] {
+            assert!(category.consumes_attempt());
+            assert!(CLAUDE_ERROR_KINDS.iter().any(|(_, c)| *c == category));
+        }
+        assert!(CLAUDE_ERROR_KINDS.windows(2).all(|w| w[0].0 < w[1].0));
     }
 
     #[test]
@@ -333,5 +445,12 @@ mod tests {
         );
         assert!(out.provider_errors.is_empty());
         assert_eq!(out.exited.cause, WorkerExitCause::Unknown);
+    }
+
+    #[test]
+    fn oversized_streams_keep_only_the_process_end() {
+        let out = oversized(ProcessEnd::Signaled(9));
+        assert!(out.too_large && out.provider_errors.is_empty());
+        assert_eq!(out.exited.cause, WorkerExitCause::Signal);
     }
 }

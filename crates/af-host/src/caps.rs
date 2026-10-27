@@ -8,7 +8,13 @@
 
 use serde::Serialize;
 
+use std::collections::BTreeMap;
+
+use af_core::taxonomy::ProviderCategory;
+
+use crate::collect::error_kinds;
 use crate::event::{EventKind, vocabulary};
+use crate::input::{MAX_OUTPUT_LINES, MAX_PAYLOAD_BYTES, MAX_TRANSCRIPT_BYTES};
 use crate::{ADAPTERS_1A, Host, KNOWN_HOSTS};
 
 /// Capability names (R12 r1 §3.4 plus the §8.2 rows 1a uses).
@@ -106,6 +112,17 @@ pub struct Capabilities {
     pub inject_render: InjectRender,
     /// What a degraded host loses (R12 r1 §2.3), empty for a full adapter.
     pub degraded_delta: Vec<&'static str>,
+    /// The adapter's host-value table for `provider.error.category` (§5 (iii)).
+    pub provider_error_kinds: BTreeMap<&'static str, ProviderCategory>,
+    pub limits: Limits,
+}
+
+/// Input size limits of the adapter entry points (§8.2).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Limits {
+    pub payload_bytes: u64,
+    pub transcript_bytes: u64,
+    pub output_lines: usize,
 }
 
 fn role(required: &[&'static str], optional: &[&'static str], provides: &[&'static str]) -> Role {
@@ -241,6 +258,12 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
         usage,
         inject_render: inject,
         degraded_delta: delta,
+        provider_error_kinds: error_kinds(host).iter().copied().collect(),
+        limits: Limits {
+            payload_bytes: MAX_PAYLOAD_BYTES,
+            transcript_bytes: MAX_TRANSCRIPT_BYTES,
+            output_lines: MAX_OUTPUT_LINES,
+        },
     })
 }
 

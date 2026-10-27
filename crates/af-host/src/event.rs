@@ -16,13 +16,18 @@
 //! 5. and 6. live in [`crate::decision`].
 //! 7. host payloads of one scenario agree on `(event class, tool.class,
 //!    command, paths)`; the other fields are per-host columns.
-//! 8. `output_lines` keeps only the known-prefix lines of the tool output;
-//!    no other payload text survives (only `raw_digest`).
+//! 8. `output_lines` keeps only the known-prefix lines of the tool output
+//!    (at most [`MAX_OUTPUT_LINES`]); no other payload text survives (only
+//!    `raw_digest` and the host-reported `transcript_path` string, §8.2).
+//!
+//! Input hygiene (§5 rule (vi)): unpaired surrogate escapes become U+FFFD
+//! before parsing; a payload over [`MAX_PAYLOAD_BYTES`] is `too_large`.
 
 use af_core::record::ExitSource;
 use serde::Serialize;
 use serde_json::{Map, Value};
 
+use crate::input::{self, MAX_OUTPUT_LINES, MAX_PAYLOAD_BYTES};
 use crate::{Host, UNKNOWN_HOST, sha256_hex};
 
 /// The `HostEvent` schema version (R12 r1 §3.3).
@@ -121,6 +126,7 @@ pub enum UnrecognizedReason {
     NotAnObject,
     UnknownEvent,
     UnknownTool,
+    TooLarge,
 }
 
 /// One top-level payload key: its name only when allow-listed (§12 — key
@@ -157,6 +163,9 @@ pub struct HostEvent {
     pub session_id: Option<String>,
     pub agent_id: Option<String>,
     pub permission_mode: Option<String>,
+    /// The host-reported transcript path, as a string only: the input of
+    /// `collect_usage`; its content is never read or copied here (§8.2).
+    pub transcript_path: Option<String>,
     pub attribution: Option<Attribution>,
     pub unrecognized_payload: Option<Unrecognized>,
     pub raw_digest: String,
@@ -347,9 +356,14 @@ fn string_field(map: &Map<String, Value>, key: &str) -> Option<String> {
     }
 }
 
+/// A POSIX exit status is 0–255; anything else is not an exit code (`null`).
+fn exit_status(code: i64) -> Option<i64> {
+    (0..=255).contains(&code).then_some(code)
+}
+
 fn integer(value: &Value) -> Option<i64> {
     match value {
-        Value::Number(n) => n.as_i64(),
+        Value::Number(n) => n.as_i64().and_then(exit_status),
         _ => None,
     }
 }
@@ -378,7 +392,7 @@ pub fn failure_exit_code(error: &str) -> Option<i64> {
     if number.is_empty() || number.len() > 10 || !number.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
-    number.parse().ok()
+    number.parse().ok().and_then(exit_status)
 }
 
 /// v1 `successful_tool_event`: a Claude PostToolUse of `Bash` whose
@@ -422,6 +436,9 @@ pub fn output_lines(text: &str) -> Vec<OutputLine> {
                 .strip_prefix(prefix)
                 .and_then(|rest| rest.strip_prefix(':'))
             {
+                if lines.len() == MAX_OUTPUT_LINES {
+                    return lines;
+                }
                 lines.push(OutputLine {
                     prefix,
                     text: rest.trim_start_matches([' ', '\t']).to_owned(),
@@ -441,7 +458,7 @@ fn nested_string<'a>(map: &'a Map<String, Value>, path: &[&str]) -> Option<&'a s
     current.get(*last)?.as_str()
 }
 
-fn empty_event(host: Host, raw: &[u8], reason: UnrecognizedReason) -> HostEvent {
+fn empty_event(host: Host, raw_digest: String, reason: UnrecognizedReason) -> HostEvent {
     HostEvent {
         schema: HOST_EVENT_SCHEMA,
         host: host.name().to_owned(),
@@ -462,13 +479,21 @@ fn empty_event(host: Host, raw: &[u8], reason: UnrecognizedReason) -> HostEvent 
         session_id: None,
         agent_id: None,
         permission_mode: None,
+        transcript_path: None,
         attribution: None,
         unrecognized_payload: Some(Unrecognized {
             reason,
             keys: Vec::new(),
         }),
-        raw_digest: sha256_hex(raw),
+        raw_digest,
     }
+}
+
+/// The event for a payload over [`MAX_PAYLOAD_BYTES`]: nothing is parsed;
+/// `raw_digest` is the digest of the whole input, computed by the reader.
+pub fn oversized(host: Host, raw_digest: String) -> Option<HostEvent> {
+    vocabulary(host)?;
+    Some(empty_event(host, raw_digest, UnrecognizedReason::TooLarge))
 }
 
 /// Normalize one raw hook payload for a 1a adapter. Never fails: input that
@@ -476,12 +501,22 @@ fn empty_event(host: Host, raw: &[u8], reason: UnrecognizedReason) -> HostEvent 
 /// Hosts without a 1a adapter are `None`.
 pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
     let vocab = vocabulary(host)?;
-    let parsed: Value = match serde_json::from_slice(raw) {
-        Ok(value) => value,
-        Err(_) => return Some(empty_event(host, raw, UnrecognizedReason::InvalidJson)),
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_PAYLOAD_BYTES {
+        return oversized(host, sha256_hex(raw));
+    }
+    let Some(parsed) = input::parse(raw) else {
+        return Some(empty_event(
+            host,
+            sha256_hex(raw),
+            UnrecognizedReason::InvalidJson,
+        ));
     };
     let Value::Object(map) = parsed else {
-        return Some(empty_event(host, raw, UnrecognizedReason::NotAnObject));
+        return Some(empty_event(
+            host,
+            sha256_hex(raw),
+            UnrecognizedReason::NotAnObject,
+        ));
     };
 
     let event = match first_present(&map, vocab.event_keys) {
@@ -607,6 +642,14 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
         session_id: session("session_id"),
         agent_id: session("agent_id"),
         permission_mode: session("permission_mode"),
+        transcript_path: if vocab.session_fields {
+            match map.get("transcript_path") {
+                Some(Value::String(s)) if s.starts_with('/') => Some(s.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        },
         attribution: None,
         unrecognized_payload: reason.map(|reason| Unrecognized {
             reason,

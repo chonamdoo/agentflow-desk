@@ -11,6 +11,7 @@ pub mod caps;
 pub mod collect;
 pub mod decision;
 pub mod event;
+pub mod input;
 pub mod time;
 pub mod usage;
 
