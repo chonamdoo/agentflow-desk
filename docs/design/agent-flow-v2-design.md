@@ -1,7 +1,7 @@
 # Agent Flow v2 설계 — 결정론적 제어기 · 격리 작업 공간 · 플러그형 워크플로
 
-작성: 2026-10-27, Fable 5.1. 기준 커밋 b421c977. 선행: #468 적대적 리뷰 2라운드(코멘트 6430990463), #409 중간 결과(2026-10-26 23:05Z, 2026-10-27 01:20Z), taehwandev/moru-core 평가(§22, ce3dd56c).
-상태: 설계 초안. 구현·채택 확정 아님. `[추정]` = 코드·문서에서 도출했으나 실행으로 확인하지 않음.
+작성: 2026-10-27, Fable 5.1. 기준 커밋 b421c977. 선행: #468 적대적 리뷰 2라운드(코멘트 6430990463), #409 중간 결과(2026-10-26 23:05Z, 2026-10-27 01:20Z), taehwandev/moru-core 평가(§22, ce3dd56c), **설계 v2 적대적 리뷰 1라운드(agentFlow#1, `docs/reviews/design-v2-*.md`, 반영 기록 §23)**.
+상태: v2.1 설계 초안. 구현·채택 확정 아님. `[추정]` = 코드·문서에서 도출했으나 실행으로 확인하지 않음.
 
 ---
 
@@ -122,27 +122,41 @@ graph TB
 ```mermaid
 stateDiagram-v2
   [*] --> created
-  created --> spec_pending: af start
-  spec_pending --> planned: spec.approved(by=human|harness) ∧ criteria≥1
+  created --> spec_pending: start
+  spec_pending --> planned: spec.baselined(initial, 승인 불필요 #162) ∧ criteria≥1 ∧ 각 criterion verifier 1개
   planned --> executing: plan.validated(rev)
   executing --> integrating: ∀task evidenced(rev)
+  integrating --> executing: integration.conflict → 충돌 task 새 ws(base=int HEAD)
   integrating --> verifying: integration.merged ∧ verify.rerun=0
-  verifying --> done: criteria⊆evidence ∧ review.rounds≤cap ∧ integrity.ok
-  verifying --> planned: unmet → plan_rev+1
-  executing --> blocked: budget|timeout|unknown_unresolved
-  blocked --> executing: af reconcile
-  spec_pending --> aborted: af abort
+  verifying --> done: ∀criterion spec-evidence ok ∧ review.approved(2+ 독립) ∧ integrity.ok
+  verifying --> planned: unmet ∧ plan_rev < max_plan_revs → plan_rev+1
+  verifying --> blocked: review_cap | verify_fail | plan_revs_exhausted
+  executing --> blocked: budget | budget_unknown | timeout | unknown_unresolved | schema_ahead | bundle_invalid | io
+  spec_pending --> blocked
+  planned --> blocked
+  integrating --> blocked
+  blocked --> resume_to: continue (fact 기록 후 next() 재계산, 진입 전 상태로)
+  created --> aborted: abort
+  spec_pending --> aborted
+  planned --> aborted
   executing --> aborted
+  integrating --> aborted
+  verifying --> aborted
+  blocked --> aborted
   done --> [*]
   aborted --> [*]
 ```
+- `blocked`는 `resume_to`(진입 전 상태)를 가진다. 출구는 `continue` 하나: 관측 fact(§4.2)를 기록한 뒤 `next()`가 재계산한다. 별도 `reconcile` 동사는 두지 않는다(§6, #87·#89·#165).
+- `review_cap`에 닿으면 **차단**이다(#178). cap은 통과 조건이 아니다.
+- `done`에는 독립 reviewer 2+의 approve가 필요하다(#25·#28·#30). advisory인 것은 "verdict가 fix round를 연다"는 점이지 "approve 없이 done"이 아니다.
 
 ### 4.2 Task
-`pending → ready(deps evidenced) → assigned(ws allocated) → running(worker connected) → evidenced | failed | unknown`
-- `unknown`: exit code 미수신. `af reconcile`이 `(pid, start_time, pgid)` 생존 확인 → 살아 있으면 running 유지, 죽었으면 workspace HEAD/diff·transcript 마지막 이벤트 대조 후 `failed`/`evidenced` 판정. 추측 금지. **시간 경과만으로 살아 있는 소유자를 실패 처리하지 않는다**(moru-core의 12h 강제 실패는 반례, §22). darwin의 `start_time`은 `proc_pidinfo(PROC_PIDTBSDINFO).pbi_start_tvsec`, Linux는 `/proc/<pid>/stat` 22번 필드. 둘 다 못 얻으면 capability 미충족으로 기록하고 `unknown`을 유지한다.
-- reconcile drift 분류(각각 fact로 기록): `head`(integration/task HEAD 이동), `task_worktree`(미커밋 변경), `bundle`(pin digest 불일치), `pending_command`(`evidence.command` started 있고 ended 없음), `unmeasured`(git 응답 불가). `unmeasured`는 `blocked(drift_unmeasured)`이며 "변경 없음"으로 해석하지 않는다. clean이 아니면 이전 `evidence.verify`는 매핑에서 제외.
-- `failed → ready`는 attempt+1, 상한 `policy.max_attempts`(기본 3).
-- 이전 attempt의 `af record`는 token 불일치로 거부(fencing).
+`pending → ready(deps evidenced) → assigned(ws allocated, attempt.reserved) → running(worker.started) → evidenced | failed | unknown`
+- **reserve-then-spawn**: `attempt.reserved {task, attempt, nonce}`를 CAS로 append한 **뒤** spawn하고, token = HMAC(run_secret, task, attempt, nonce). 제어기가 spawn 직후 죽어도 재시작은 같은 nonce의 reserved 레코드를 보고 `(pid 미기록)`→unknown으로 처리하지 재spawn하지 않는다(리뷰 D1).
+- `unknown`: exit code 미수신. `continue`의 관측 단계가 `(pid, start_time, pgid)` 생존 확인 → 살아 있으면 running 유지, 죽었으면 `failed` 또는 `unknown` 유지. **관측은 `evidenced`를 만들지 않는다**(#100·#103) — evidenced는 커밋 sha에 대한 제어기 verify 재실행(§9)으로만. 시간 경과만으로 살아 있는 소유자를 실패 처리하지 않는다(moru-core 반례, §22). darwin `start_time`은 `proc_pidinfo(PROC_PIDTBSDINFO).pbi_start_tvsec`, Linux는 `/proc/<pid>/stat` 22번 필드. 못 얻으면 capability 미충족으로 기록하고 `unknown` 유지.
+- drift 분류(각각 fact): `head`, `task_worktree`(미커밋), `bundle`(composition·skill digest 불일치 → `blocked(bundle_invalid)`, 새 승인 금지 #224), `pending_command`, `unmeasured`(git 응답 불가 → `blocked(drift_unmeasured)`). kit 바이너리 digest는 drift 대상이 아니다(#216로 install 자체를 막는다, §15).
+- `failed → ready`는 attempt+1, 상한 `policy.max_attempts`(기본 3). `verifying → planned`는 `policy.max_plan_revs`(기본 2).
+- 이전 attempt의 제출은 token(nonce 포함) 불일치로 거부(fencing). 새 attempt 전 이전 pgid 종료 확인.
 
 ### 4.3 불변식 (테스트로 고정)
 - INV-1 `next()`는 ledger 바이트와 policy만 입력. 시계·env·git 상태를 직접 읽지 않는다. (git 상태는 `af reconcile`이 fact로 기록한 뒤 next가 읽는다.)
@@ -156,16 +170,16 @@ stateDiagram-v2
 
 ## 5. Ledger
 
-위치: `<state_root>/<repo_id>/runs/<run_id>/ledger.jsonl` (git common dir 쪽, worker write scope 밖 — #27·#152 계약). checkout 안에는 두지 않는다. harness arm에서는 project 내 `.agent-flow/runs/<run_id>/`로 매핑(chain-next archive 규칙 준수, 2라운드 F8).
+위치: v1의 경로 해석기(`managed_worktree_context`: XDG·common dir 기반, #27·#29·#315)로 얻은 **leader 쪽 runtime root** `<runtime_root>/runs/<run_id>/ledger.jsonl`. `~/.agent-flow/...` 경로를 하드코딩하지 않는다. worker write scope 밖이며 checkout 안이 아니다. harness arm에서는 project 내 `.agent-flow/runs/<run_id>/`로 매핑(chain-next archive 규칙, 2라운드 F8).
 
 레코드:
 ```json
 {"seq":42,"ts":"…","type":"evidence.command","run":"…","task":"t1","attempt":2,
  "actor":{"kind":"worker","session":"…"},"payload":{…},"schema":1,"prev_hash":"…","hash":"…"}
 ```
-- 타입 집합(v1): `run.created|spec.approved|plan.proposed|plan.validated|plan.rejected|task.ready|ws.allocated|worker.started|worker.connected|worker.exited|evidence.command|evidence.verify|evidence.review|evidence.tree|task.evidenced|task.failed|task.unknown|integration.merged|run.blocked|run.done|run.aborted|handoff.written|policy.pinned|bundle.pinned|approval.*`
+- 타입 집합(v1): `run.created|spec.baselined|spec.delta_confirmed|plan.proposed|plan.validated|plan.rejected|task.ready|ws.allocated|ws.released|attempt.reserved|worker.started|worker.turn_started|worker.turn_ended|worker.exited|evidence.command(untrusted)|evidence.verify|evidence.spec|evidence.review|evidence.tree|evidence.integrity|task.evidenced|task.failed|task.unknown|integration.merged|integration.conflict|run.blocked|run.done|run.aborted|handoff.written|policy.pinned|policy.override|bundle.pinned|cost.call|approval.*`. run 시작 시 `schema`를 `run.created`에 고정하고 그 run은 그 schema로만 기록한다(다운그레이드 후 재개 가능, 리뷰 D11).
 - 쓰기: 단일 writer(제어기 프로세스)가 run별 `flock`(기존 `_cross_process_lock` 규약, PID 회수 금지 #124·`worktree_isolation.py:146-149`) 아래에서 append. API는 `append(record, expected_prev_hash)` — 긴 git 관측은 lock 밖에서 하고 commit 시점에 `expected_prev_hash`가 현재 tail과 같을 때만 쓴다(CAS). 실패는 Decision 재계산. 저장 primitive: `O_NOFOLLOW` 디렉터리 fd + `O_EXCL` 임시 파일 + file·dir fsync + 0600(기존 runner journal `runner.py:1403` 규약 확장). projection·index·derived events도 같은 primitive.
-- 읽기: 누구나. host는 projection `status.json`만(`run.status`, `next_command`, `approval_command`, `worktree` — 기존 `status_json` 호환 키 유지, #291 계약).
+- 읽기: 누구나. host가 소비하는 `status_json`은 **v1 emitter 바이트 호환**이다(`workflow_status.py` 키: `status, run, task, current_phase, reason, detail, required_artifact, report, next_command, approval_command`; stdout 줄 머리 `status_json:`과 `next_command:`; `next_command`에 `--worktree` selector 포함 — #291·#290·#216, binding은 여기서만 생긴다). token은 `approval_command = next_command + ' --approve <token>'`에만 나오고, token은 `(run, step attempt, 표시 artifact digest)`에 결속되어 artifact가 바뀌면 거부된다. `run.status`·`worktree` 같은 새 키를 만들지 않는다.
 - 스키마 버전: 레코드별 `schema`. 상위 버전 레코드를 만나면 `next()`는 `blocked(reason=schema_ahead)`를 반환하고 복구 명령은 통과. (binding `_BINDING_VERSION`과 같은 원칙) **손상·미지원 스키마를 빈 상태(`runs: []`)로 정규화하는 코드 경로는 금지**(guard `test_ledger_corruption_never_reads_as_empty`; moru-core 반례 §22).
 - 압축: 없음. run 종료 시 archive(`.tar.zst` + digest). 기존 cleanup journal·archive digest 봉인(`worktrees.py:811-944`) 재사용.
 - 보존: 기본 90일, profile `retention.runs_days`. transcript는 별도 `retention.transcripts_days`(기본 30). 삭제는 `af gc`만, 활성 run·미보관 evidence는 제외.
@@ -174,60 +188,65 @@ stateDiagram-v2
 
 ## 6. 제어기 (`af`)
 
-상태 없는 CLI. 명령은 모두 멱등.
+`af`는 **설치 launcher `agent-flow`의 alias**(같은 실행 파일, argv[0] 인식 집합에 추가)다 — 별도 바이너리면 lifecycle 인식(`host_write_boundary.py:2536-2539`)·own-abort(`:818`)·harness 승인 접두어(`arm_compare.py:2617`)·자기 승인 정규식(`:278`)이 전부 깨진다(#372). 이하 `af` = `agent-flow`.
 
 | 명령 | 입력 | 효과 | 경계 분류 |
 |---|---|---|---|
-| `af start --composition <id>` | 과제 텍스트 | run 생성, bundle·composition pin | lifecycle(기존 `start`와 동일 동사) |
-| `af status` | — | projection 출력 | lifecycle |
-| `af continue [--approve <token>]` | — | `next()` 계산 → 다음 step 렌더 또는 승인 처리 | lifecycle |
-| `af plan submit <json>` | plan 후보 | validator → `plan.validated`/`rejected` | 일반(bound 세션 자기 run만) |
-| `af run-tasks [--max-parallel N] [--until-idle]` | — | ready task에 ws 할당 + worker spawn, **foreground로 종료까지 대기**, 결과 수집 | 일반 |
-| `af record <fact>` | hook payload + attempt token | evidence append | hook 전용 |
-| `af verify-done` | — | criteria↔evidence 매핑 계산, 빠진 목록 반환 | 일반 |
-| `af reconcile` | — | unknown attempt·고아 프로세스·drift 판정 | 복구(항상 통과) |
-| `af abort` | — | run 종료, worker 종료, ws 보존 | 복구(항상 통과, `_is_bound_own_abort` 유지) |
-| `af gc` | — | 보존 정책 적용 | 관리(leader에서만) |
+| `start --composition <id>` | 과제 텍스트 | run 생성, integration ws 생성, bundle·composition pin | lifecycle(기존 동사) |
+| `status` | — | projection 출력 **+ 읽기 전용 관측**(pid 생존, drift) — 쓰기 없음 | lifecycle |
+| `continue [--approve <token>]` | — | 관측 fact 기록 → `next()` → 다음 step 렌더 / 승인 처리 / blocked 복귀. **복구 동사는 이것 하나** | lifecycle |
+| `run` | — | v1 동사 유지(호환) | lifecycle |
+| `abort` | — | **leader 또는 integration ws에서만** run 종료 + 전 worker 종료 + ws 보존. task ws에서 부르면 해당 attempt cancel로 한정(#371 특권 비확대) | 복구(`_is_bound_own_abort` 유지) |
+| `plan submit <json>` | plan 후보 | validator → `plan.validated`/`rejected` | 일반(bound 세션 자기 run만) |
+| `run-tasks [--max-parallel N] [--until-idle]` | — | ready task에 ws 할당 + attempt.reserved + spawn, **foreground 감독**, 수집 | 일반 |
+| `verify-done` | — | criteria↔evidence 매핑 계산, 빠진 목록 | 일반 |
+| `render --task <id>` | attempt token | `render(ledger, task)` 출력. **token 없으면 빈 출력**(reviewer 세션 주입 방지 #232) | 일반 |
+| `next` | — | `continue`의 계산 부분만(dry-run, 쓰기 없음) | 일반 |
+| `fsck` / `metrics` / `cost` / `export` | — | 진단·집계·아티팩트. 쓰기 없음 | 일반 |
+| `gc` | — | 보존 정책 적용 | 관리(leader에서만) |
+| `supervise` | — | `continue`+`run-tasks` 루프(선택, systemd/launchd) | 관리 |
 
-- **daemon 없음이 기본.** `af run-tasks`는 호출한 프로세스가 살아 있는 동안만 worker를 감독한다. harness(turn namespace)에서는 turn 안에 끝나야 하고, 제품에서는 사용자가 긴 명령을 띄우거나 CI job이 띄운다. 선택적 `af supervise`(systemd/launchd 단위)는 같은 코드를 루프로 돌릴 뿐이며 상태는 ledger에만 있다. supervise가 죽으면 다음 `af next`가 그 자리에서 잇는다.
-- worker spawn: `start_new_session=True`, `(pid, start_time, pgid)`를 `worker.started`로 기록. 종료 확인은 `(pid, start_time)` 일치로만(PID 재사용 방지). timeout 시 pgid SIGTERM → 5s → SIGKILL, 그 뒤 `task.unknown`. reconcile이 살아 있는 고아를 발견하면 **종료**한다(adopt 없음) — token이 이미 폐기됐으므로 그 결과는 어차피 거부된다.
-- 새 명령(`plan submit`, `run-tasks`, `record`, `verify-done`)은 `_LIFECYCLE_COMMANDS`에 **넣지 않는다**(`test_lifecycle_exemption_stays_narrow`). bound 세션은 자기 run에서만 호출 가능. `--run-dir`/`--worktree`를 받는 옵션은 `test_cli_options_that_could_name_a_checkout_are_classified`에 분류.
+- **`record` 동사는 없다.** hook은 state root에 쓸 수 없다(provider sandbox 기본 거부, `providers/subprocess.py:956-964`). hook은 worktree scratch의 **spool**(`<ws>/.agent-flow-scratch/commands.jsonl`)에 append하고 항상 exit 0. 제어기가 collect 때 spool을 읽어 `evidence.command(source=hook, trust=untrusted)`로 옮긴다. 이 레코드는 **라우팅·진단 전용**이며 gate 입력이 아니다(#102·#326·#181). gate는 §9의 제어기 관측 evidence만.
+- **daemon 없음이 기본.** `run-tasks`는 호출 프로세스가 살아 있는 동안만 감독한다. harness에서는 turn 안에 끝나야 하고(상한을 Bash timeout보다 작게), 제품에서는 사용자가 긴 명령을 띄우거나 CI job이 띄운다. `supervise`가 죽으면 다음 `continue`가 잇는다.
+- worker spawn: `attempt.reserved` 후 `start_new_session=True`, `(pid, start_time, pgid)`를 `worker.started`로 기록. 종료 확인은 `(pid, start_time)` 일치로만. timeout 시 pgid SIGTERM → 5s → SIGKILL → `task.unknown`. `continue`의 관측이 token 폐기된 고아를 발견하면 **종료**한다.
+- 새 명령(`plan submit`, `run-tasks`, `verify-done`, `render`, `next`, `fsck`, `metrics`, `cost`, `export`, `gc`, `supervise`)은 `_LIFECYCLE_COMMANDS`에 **넣지 않는다**(`test_lifecycle_exemption_stays_narrow`). bound 세션은 자기 run에서만. checkout을 지정할 수 있는 옵션(`--run <id>` 포함)은 `test_cli_options_that_could_name_a_checkout_are_classified`에 분류하고 linked worktree 안에서는 거부(`cli._foreign_checkout_target`).
+- CLI 인자(`--max-parallel`, `--budget`, `--no-approval`)와 pin된 policy가 다르면 `policy.override` fact를 남기고 **pin이 이긴다**. `--no-approval`은 TTY·host env가 없는 CI principal에서만 허용(리뷰 D10).
 
 ---
 
 ## 7. Workspace plane
 
 ### 7.1 배치
-- leader: 사용자 checkout. run 수명 동안 쓰기 0(INV-3).
-- integration worktree: run 시작 시 생성, `~/.agent-flow/worktrees/<repo_id>/int-<run_id>`. **유일한 run-state worktree** → harness `select_checkout`의 채점 대상이자 제품의 PR 소스 브랜치.
-- task worktree: `~/.agent-flow/worktrees/<repo_id>/t-<run_id>-<task_id>`, base = integration HEAD(merge-base 앵커 #142). 기존 `worktree create` 경로 재사용: 중앙 루트(#6·#153), 채택 기록(#152), machine config carry(#142, 덮어쓰기·symlink·`..` 금지), local skill copy(#362), 원자적 manifest(#323), `info/exclude` 등록.
+- leader: 사용자 checkout(common dir의 main worktree). run 수명 동안 쓰기 0(INV-3). `start`는 **leader에서만** 허용한다. linked·adopted cwd에서 `start`하면 rc 2 — 단, #116의 명시적 재사용(`--reuse-existing-worktree`)은 유지해 그 checkout을 integration ws로 쓴다(세 번째 checkout을 만들지 않음). dirty leader는 `--allow-dirty` 명시 시에만.
+- integration worktree: run 시작 시 생성, 경로는 v1 `plan_worktree`의 중앙 루트(`managed_worktree_context`, 하드코딩 없음, #6·#153), 이름 `int-<run_id>`. base = profile 선언 base의 **불변 OID** `integration_base_oid`(#159, 없는 base 거부). **v1 형식 active claim(`.agent-flow/runs/*/active` + meta `checkout_identity`)을 가진 유일한 checkout** → v1 host 경계·install 차단·adopt 거부·harness `select_checkout`이 그대로 이 run을 "활성 run 1개"로 본다(리뷰 L1 채택안). PR 소스 브랜치.
+- task worktree: 이름 `t-<run_id>-<task_id>-<gen>`, base = `base_oid`(생성 시 integration HEAD를 **pin**, 이후 int가 움직여도 불변 #142·#159). v1 `worktree create`에 `base_oid` 인자를 **신설**해야 한다(현행은 profile base 고정, `worktrees.py:180-197` — "그대로 재사용" 아님). 중앙 루트·채택 기록(#152)·machine config carry(#142)·local skill copy(#362)·원자적 manifest(#323)·`info/exclude`는 재사용. **task ws는 run-state claim을 갖지 않는다** — worker 세션은 의도적으로 **unbound**이며, unbound 규칙(등록된 checkout 전체 보호, `host_write_boundary.py:1061-1078`)이 적용된다. 충돌로 재작업할 때는 같은 ws를 재base하지 않고 `gen+1`의 새 ws를 만든다(옛 ws 보존).
 - 외부 checkout(Orca 등)은 `adopt` 후에만(#152). 활성 run 중 adopt 거부.
+- `run.created`에 `integration_base_oid`, `target_ref`(profile `pr.target_branch`)를 pin. task마다 `base_oid`를 `ws.allocated`에 기록.
 
 ### 7.2 쓰기 경계
-- 기존 두 규칙 유지(`host_write_boundary`): 보호 경로 리터럴 + 파괴 명령 도달. 명령별 write target 표를 만들지 않는다(AGENTS.md).
-- write_scope 강제는 **OS sandbox에서만**: macOS seatbelt(현행 `providers/subprocess.py`), Linux Landlock(#443, 기준 커밋에 없음 → 실험 브랜치 확인 필요). 둘 다 없으면 write_scope는 사후 탐지(tripwire)만 — capability로 선언하고 `policy.require_write_enforcement=true`면 run 거부(2라운드 F2: 탐지≠격리).
-- provider sandbox의 공유 git metadata 허용 범위를 좁힌다: worker는 `refs/heads/t-<run>-<task>` 하나와 objects만. `packed-refs`·다른 refs·`config` 쓰기 금지. 커밋 외 ref 조작(merge, branch -D, update-ref)은 제어기가 integration worktree에서만.
-- 관측용 git 호출 전부에 `-c core.fsmonitor=false -c core.hooksPath=/dev/null` + 기존 `GIT_OPTIONAL_LOCKS=0`·C locale(#122·#123). leader snapshot에 `refs/`·`config` digest 추가.
+- 기존 두 규칙 유지(`host_write_boundary`): 보호 경로 리터럴 + 파괴 명령 도달. 명령별 write target 표를 만들지 않는다(AGENTS.md). hook 판정기 예외는 v1처럼 exit 0(#203 데드락 방지) — "fail-closed"는 제어기 층의 성질이지 hook 층이 아니다.
+- write_scope 강제는 **OS sandbox에서만**: macOS seatbelt(현행 `providers/subprocess.py`), Linux Landlock(v1 #443, 기준 커밋에 없음). 둘 다 없으면 탐지뿐이며 그 탐지도 **leader만**(tripwire; unbound·sibling은 사후 탐지 없음 `worktree-tripwire.py:65-71`). 따라서 **N>1이고 enforcement가 없으면 기본 거부**(`policy.require_write_enforcement`의 기본값은 N>1일 때 true).
+- provider sandbox의 git metadata 허용 집합(backend별로 실현 가능한 형태로): worker worktree 전용 gitdir(`index`, `HEAD`, `logs/HEAD`, `ORIG_HEAD`) + `objects/` + **task 전용 ref 디렉터리** `refs/heads/af/<run>/<task>/`와 그 `logs/` — 디렉터리 단위 권한이라 Landlock에서도 표현 가능(리뷰 D5). `packed-refs`·다른 refs·`config`·`hooks/` 쓰기 금지. reftable·`extensions.worktreeConfig` 저장소는 감지해서 run 거부. stash·tag·notes는 worker에서 실패하는 것이 의도. merge·branch -D·update-ref는 제어기가 integration ws에서만.
+- git 호출 env: **관측·뮤테이션 모두** `-c core.fsmonitor=false -c core.hooksPath=/dev/null`(worker 코드가 hook으로 제어기 컨텍스트에서 실행되는 경로 차단, 리뷰 D3). 관측에는 추가로 `GIT_OPTIONAL_LOCKS=0`·C locale(#122·#123); 뮤테이션에는 `GIT_OPTIONAL_LOCKS=0`을 붙이지 않는다. 관측 재시도는 lock 경합만, 스냅샷 단위(#112 유지). leader snapshot에 `refs/`·`config` digest 추가.
 
 ### 7.3 수십 개 병렬에서의 확장성
 | 병목 | 현행 | 설계 |
 |---|---|---|
-| repo 단위 `_cross_process_lock` | 생성·삭제·run 시작이 한 flock | lock 범위를 (a) repo: create/remove/integrate, (b) run: ledger append, (c) task: 없음 으로 분리. worker 실행 중에는 repo lock을 쥐지 않는다 |
-| PreToolUse마다 checkout survey O(active runs) (`host_write_boundary.py:629-640`, 3 run에서 10.7–11.6s 실측 주석) | 매번 `git worktree list` + run 디렉터리 스캔 | 제어기가 `ws.allocated`/`ws.released` 때 `<state_root>/<repo_id>/index.json`(atomic replace)을 갱신, hook은 index만 읽음. index 부재·버전 불일치 시 기존 전수 survey로 fallback(fail-closed) |
+| 생성 `worktree-create.lock`(repo) + 정리는 checkout별 inode-bound lease(#140) | 이미 분리돼 있음(설계 초안의 "한 flock" 서술은 오류) | **그대로 둔다.** 새로 추가하는 lock은 run ledger 하나(`exclusive_file_lease`, inode 결속)뿐. create/remove/integrate를 하나의 repo lock으로 묶는 안은 #140 퇴행이라 기각 |
+| PreToolUse마다 checkout survey O(active runs) (`host_write_boundary.py:629-640`, 3 run에서 10.7–11.6s 실측 주석) | 매번 `git worktree list` + run 디렉터리 스캔 | 활성 run은 integration ws 1개뿐이므로 survey 비용은 N에 비례하지 않는다(task ws는 claim 없음). 등록 집합은 항상 git 등록부에서 읽는다(index 캐시는 권한 정본이 아님 — 두면 `ledger watermark`로 stale 판정, 불일치 시 survey). 목표 N=32에서 p95 < 2s, 3단계에서 측정 |
 | git object 경합 | 동일 objects dir | 허용. git은 object write가 원자적. `gc.auto=0`을 worker env로 고정해 worker가 gc를 돌리지 않게 |
 | 포트·DB·캐시 | 없음 | task manifest에 `resources: {ports: n}` 선언 → 제어기가 run 범위 포트 풀에서 할당해 env로 전달. 공유 DB는 profile에서 task별 schema prefix 규칙 선언(선언 없으면 병렬 금지) |
 | 디스크 | 없음 | `policy.max_parallel`(기본 8), `policy.min_free_disk_gb`. 초과 시 ready task 대기 |
 | hook 지연 예산 | 8s 제한 | index 경로로 N=32에서 <1s `[추정]`. M4에서 N=2/4/8/16/32 측정 |
 
 ### 7.4 통합
-- 모든 task evidenced → 제어기가 integration worktree에서 `depends_on` 위상 순서로 `git merge --no-ff`. 충돌 시 `integration.conflict` fact + 충돌 task를 `ready`로 되돌리고 base를 갱신(attempt+1). 자동 해결 없음.
+- 모든 task evidenced → 제어기가 integration worktree에서 `depends_on` 위상 순서로 `git merge --no-ff`(worker 브랜치 `refs/heads/af/<run>/<task>/head`). 충돌 시 `integration.conflict` fact + 충돌 task를 `ready`로 되돌리고 **새 ws(gen+1, base=int HEAD)** 에서 attempt+1(worker의 merge는 금지이므로 재작업은 제어기가 base를 바꾼 새 공간에서). 자동 해결 없음.
 - merge 후 통합 verify(profile `gates`) 재실행 → `evidence.verify(tree_hash=int HEAD)`.
 - DONE 후: 제품은 integration 브랜치를 PR 소스로 push(기존 push-watch). leader ff는 사용자 선택(`policy.leader_ff: never|on_done`). CI/harness는 never.
 
 ### 7.5 정리
-- task worktree: evidenced + merged 후 `af gc`가 삭제. 조건은 기존 cleanup 트랜잭션 그대로(통합 증명, archive digest, ignored 파일 소유 증명 `worktrees.py:2126-2176`). 추가: ledger에 `worker.exited`가 없는 ws는 삭제 금지.
-- 수동 `worktree remove`도 같은 판정 함수 사용(1라운드 F4 버그 수정).
-- pstack식 `--force`·ignored `rm -rf`는 채택하지 않는다.
+- **v2 정리 계약(신규, v1 트랜잭션 재사용 아님)**: 소유자는 ledger run, 통합 증명 대상은 `run.created`에 pin한 **integration 브랜치 OID**(leader HEAD가 아님 — `leader_ff: never`에서도 정리 가능). 조건: `worker.exited` 기록 + `evidence.tree`의 HEAD가 int 브랜치의 조상 + 미커밋 0 + ignored 파일 소유 증명(#142·`worktrees.py:2126-2176` 규칙 재사용) + archive digest 봉인. 미머지·미커밋·소유 미증명 ws는 보존(#91·#126·#129). 소유 증명된 빌드 산출물은 archive 뒤 삭제 경로 허용(`--force` 아님). 수동 `worktree remove`는 archive 먼저(#293) + 같은 판정 함수. integration ws와 verify용 임시 ws도 같은 계약으로 정리. v1 cleanup journal의 run identity 결속(#140)·abort 단조(#211) 유지.
+- pstack식 `--force`·ignored `rm -rf`·`discard_ignored`는 채택하지 않는다.
 
 ---
 
@@ -235,12 +254,13 @@ stateDiagram-v2
 
 ### 8.1 계약
 ```
-start(attempt, ws, render) → (pid, start_time, session_id)
-connect(session_id) → bound (hook이 첫 status 출력을 관측했을 때)
-observe() → hook 경유 evidence (push), 또는 transcript tail (pull)
+reserve(task) → attempt.reserved{nonce}                    (CAS, spawn 전)
+start(attempt, ws, render) → worker.started{pid, start_time, pgid, session_id}
+observe() → status의 읽기 전용 관측 / spool(untrusted) / transcript tail
 cancel(attempt) → pgid SIGTERM/SIGKILL, token 폐기
-collect(attempt) → exit_code | unknown, tree_hash, 미커밋 여부
+collect(attempt) → exit_code | unknown, HEAD sha, 미커밋 여부, spool 수집
 ```
+worker 세션에 "bound" 상태는 없다(§7.1). 연결 확인은 `worker.started` 후 첫 spool 레코드 또는 transcript 첫 이벤트로 `worker.turn_started`를 기록하는 것으로 대체한다.
 ### 8.2 host별 capability (M2에서 측정해 채움)
 | capability | Claude CLI 2.1.310 | Codex 0.164.0 | 비고 |
 |---|---|---|---|
@@ -249,23 +269,24 @@ collect(attempt) → exit_code | unknown, tree_hash, 미커밋 여부
 | PostToolUse exit code | 있음 | 없음 → `agent-flow run-command` bridge 필수 | `host_connection.py:195` |
 | resume | `--resume <id>` | `exec resume <id>`, #15538 회귀 이력 | resume은 attempt 동일 유지, 재실행은 attempt+1 |
 | 안전 모드 | `--safe-mode`는 hook 꺼짐 → worker에 금지 | `--ephemeral` 금지 | reviewer launcher와 worker launcher 분리(`multi_review.py:290-325`) |
-- capability가 `required`인데 없으면 그 host는 worker로 쓰지 않는다(reviewer로는 가능).
+- capability가 `required`인데 없으면 그 host는 worker로 쓰지 않는다(reviewer로는 가능). 이 probe는 v1 `host_connection` 상태 카드(#295, "표시만 하고 run을 막지 않음")와 **별도**다 — 카드는 그대로 두고 worker capability probe를 새로 둔다.
 
 ### 8.3 세션·압축 내성 (R2)
 - worker 프롬프트는 `render(ledger, task)`: 승인된 spec 원문 참조, 이 task의 criteria, write_scope, verify 명령, 지금까지 evidence 요약, 금지 사항. "한 화면" 보장은 하지 않고, 대신 `render` 출력 크기를 ledger에 기록해 측정한다.
-- SessionStart·PreCompact hook(지원 host)에서 `af render --task <id>`를 `additionalContext`로 재주입.
+- SessionStart·PreCompact hook(지원 host)에서 `af render --task <id>`를 `additionalContext`로 재주입. **attempt token이 env에 없으면 render는 빈 출력** — reviewer 세션·사용자 세션에 author 산출물이 주입되지 않는다(#232·#344, guard `test_render_is_empty_without_attempt_token`).
 - worker 종료 시 제어기가 `handoff.written`을 기록. 스키마(상한 16KiB, unknown field 거부): `objective`, `non_goals[]`, `decisions[] {text, status: accepted|rejected|superseded}`, `remaining_criteria[]`, `blockers[]`, `evidence_refs[] {type, sha256}`(≤8), `uncommitted_diff_digest`. 프롬프트 원문·비밀정보·transcript 경로는 금지. **검증 결과·권한·gate 위치는 handoff에서 상속하지 않는다** — 다음 attempt는 `render`가 ledger의 fact에서 다시 계산한다. chain(다음 과제)에는 자동 승계하지 않고 이전 spec만 read-only 첨부(2라운드 F8).
 
 ---
 
 ## 9. Evidence plane
 
-- `evidence.command`: hook이 기록. 필드 `argv, cwd, exit_code|null, started, ended, attempt_token, tree_hash_before, tree_hash_after`. 저장은 ledger(worker write scope 밖). 현행 `.agent-flow/commands-run.jsonl`(project 안, 위조 가능)은 호환용 미러로만. 같은 응답의 병렬 도구 호출은 `tree_hash_before/after`가 교차하므로, 제어기는 호출 단위가 아니라 **턴 단위**(`worker.turn_started`~`turn_ended`)로 tree hash를 귀속한다. host native subagent(Claude `agent_id`)의 쓰기는 부모 attempt에 귀속하되 `actor.agent_id`를 남긴다.
-- `evidence.verify`: **제어기가** 커밋된 sha를 임시 clean checkout(`git worktree add --detach`)에 꺼내 profile/case 고정 verify 명령을 재실행. 에이전트가 고른 명령은 gate가 아니다(2라운드 D5). 실행 조건: (1) 실행 전 `evidence.verify(result=incomplete)`를 선기록해 이전 성공을 덮는다, (2) runner가 보고한 실행 테스트 수 0은 실패, (3) 실행 전후 tree hash가 다르면 무효, (4) timeout·receipt 부재는 실패. 캐시를 두면 키는 `(sha, argv, toolchain digest, env allowlist digest, profile digest)`이며 cache hit은 `evidence.verify(cached_from=seq)`로 기록하고 integration verify는 캐시를 쓰지 않는다. 에이전트 선언 `input_paths`류 의존 목록은 성능 힌트일 뿐 증거 범위를 줄이지 못한다.
-- `evidence.tree`: evidenced 판정 시 `git status --porcelain` 빈 상태 + HEAD sha. 미커밋 변경은 evidenced 불가(integrity "uncommitted after complete" 원천 차단).
-- `evidence.review`: 리뷰어 subprocess(현행 `multi_review` 격리 그대로, 2+ 독립 reviewer 계약 유지). verdict는 fix round를 여는 신호. `policy.review_rounds_max`(기본 3). 판정 불능은 round 소비 없이 재시도 1회, 그래도 불능이면 `blocked(review_unavailable)`.
-- integrity: 테스트 파일 삭제·skip 추가·assert 약화는 diff 규칙으로 탐지해 `evidence.integrity(flags)`. `policy.integrity: block|warn`. test task가 아닌 task의 test 경로 쓰기는 write_scope로 금지.
-- 완료 의미: `done`은 "등록된 계약 통과"다. 외부 oracle(#409 hidden check) 통과를 보장한다고 쓰지 않는다. harness에서는 `EVAL-STATUS: complete`를 ledger `done`일 때만 출력(Stop hook).
+- `evidence.command(trust=untrusted)`: hook이 worktree spool에 기록하고 제어기가 collect 때 옮긴다(§6). 필드 `argv, cwd, exit_code|null, started, ended, attempt`. **gate 입력이 아니다**(#102·#326·#181). 용도: 라우팅("verify를 아예 안 돌렸다" 탐지), 진단, 비용 귀속. 현행 `.agent-flow/commands-run.jsonl`은 호환용. tree hash는 호출 단위가 아니라 **턴 단위**(`worker.turn_started/ended`)로 제어기가 계산해 귀속. host native subagent(Claude `agent_id`)의 쓰기는 부모 attempt에 귀속하되 `actor.agent_id`를 남긴다.
+- `evidence.verify`(gate): **제어기가** 커밋된 sha를 임시 clean checkout(`git worktree add --detach`)에 꺼내 profile/case 고정 verify 명령을 **worker와 같은 sandbox profile 안에서** 재실행(worker가 쓴 테스트·스크립트가 제어기 권한으로 실행되지 않게, 리뷰 D3). 에이전트가 고른 명령은 gate가 아니다. 조건: (1) 실행 전 `evidence.verify(result=incomplete)` 선기록, (2) 실행 테스트 수 0은 실패, (3) 실행 전후 tree hash 동일, (4) timeout·receipt 부재는 실패. 실행 시점은 Stop hook이 아니라 **`continue`**(Stop hook 시간 상한 #228과 충돌하므로 Stop hook은 ledger fact만 읽는다). 캐시 키 `(sha, argv, toolchain digest, env allowlist digest, profile digest)`, integration verify는 캐시 없음.
+- `evidence.spec`(gate, #118·#134): criterion마다 verifier **정확히 1개**. `kind=test` → 재실행 결과의 JUnit/TAP에서 **같은 이름의 테스트**가 통과했을 때만; `kind=symbol` → `base_oid..HEAD` diff에서 변경 파일의 추가 줄에 symbol·value가 있을 때만; `kind=manual` → 해당 SPEC revision에 대한 `approval.spec_item` 레코드(`authorized_by=human(chat)`, `recorded_by=agent`)가 있을 때만. `spec-items: none`은 비어 있지 않은 task에서 거부. **초기 SPEC은 별도 승인 없이 baseline**(#162), 이후 delta만 채팅 확인 → agent가 recorder 호출(`spec.delta_confirmed`). 사람이 터미널을 치게 하지 않는다.
+- `evidence.tree`: evidenced 판정 시 `git status --porcelain` 빈 상태 + HEAD sha(**commit sha**; INV-5의 비교 대상). 미커밋 변경은 evidenced 불가.
+- `evidence.review`: 리뷰어 subprocess(현행 `multi_review` 격리, `--safe-mode`/`--ephemeral` 유지). **done에는 독립 reviewer 2+의 approve 필요**(#25·#28·#30). request-changes는 fix round를 열고, `policy.review_rounds_max`(기본 3) 도달 시 `blocked(review_cap)`(#178). 판정 불능은 round 소비 없이 재시도 1회 → `blocked(review_unavailable)`. per-angle artifact·provenance·원문 argv 금지는 v1 `review_evidence` 스키마 유지(#180·#206·#232).
+- integrity: 테스트 파일 삭제·skip 추가·assert 약화는 `base_oid..HEAD` diff 규칙으로 `evidence.integrity(flags)`. `policy.integrity: block|warn`. test task가 아닌 task의 test 경로 쓰기는 write_scope로 금지.
+- 완료 의미: `done`은 "등록된 계약 통과"다. 외부 oracle(#409 hidden check) 통과를 보장한다고 쓰지 않는다. harness에서 `EVAL-STATUS`는 모델 최종 메시지에서 파싱되므로 Stop hook이 바꿀 수 없다(리뷰 D6) — §17 참조.
 
 ---
 
@@ -293,23 +314,23 @@ policy:
   require_write_enforcement: false
   integrity: warn
 ```
-- validator: requires/produces 그래프 충족, attach 지점 존재, 스킬 digest가 registry에 있고 `eval_status ∈ {default, optional}`(candidate 거부), policy 범위. 추가: manifest `skip_when[]`(배제 조건, 라우팅 전용), `requires_docs[]`(문서 의존 — 실행 `requires`와 별개 필드), 의존 그래프의 고아·순환·확장 상한 도달을 **명시적 오류**로 보고(조용히 충족된 것으로 취급 금지).
+- validator: requires/produces 그래프 충족, attach 지점 존재, 스킬 digest가 registry에 있고 `eval_status ∈ {default, optional}`(candidate 거부), policy 범위. 추가: manifest `skip_when[]`(배제 조건, 라우팅 전용), `requires_docs[]`(문서 의존 — 실행 `requires`와 별개 필드), 의존 그래프의 고아·순환·확장 상한 도달을 **명시적 오류**로 보고(조용히 충족된 것으로 취급 금지). **modifier gate와 profile 라우팅은 별개**: v1의 profile·계획 경로 기반 필수 skill 라우팅(#109·#95·#362·#135·#227·#273, local skill은 배치만으로 활성)은 그대로 두고, validator는 modifier로 *붙이는* 스킬만 본다.
 - run 시작 시 composition 전체(스킬 본문 포함)를 bundle로 복사해 digest pin(`bundle.pinned`). 실행 중 kit 업데이트는 다음 run부터.
 
 ### 10.2 #409 arm ↔ composition
 | arm | composition | 비고 |
 |---|---|---|
 | A | (없음) | kit 미설치 |
-| V | `verify-only`: core 중 SPEC·PLAN 생략 불가이므로 **core 축소형** `[SPEC(auto), EXECUTE, VERIFY]` + Stop gate | SPEC auto = 과제 텍스트를 criteria로 그대로 등록 |
-| VK | V + skills exposed(modifier 0, catalog만) | |
-| L1 | V + ledger gate | 이 설계의 첫 arm |
-| S\* | 축소 full-feature | `variants.py` 출력 → composition 변환기 |
-| B/C/D | 기존 YAML | 호환 로더가 YAML phase를 composition으로 1:1 변환(#409 종료 전 YAML 삭제 금지) |
+| V | Stop gate만(composition 없음, kit 미설치) | v2 코어가 아니다. L1의 기준선 |
+| VK | V + skills exposed | |
+| L1-min / L1-crit | §17 | 이 설계의 첫 arm. **ledger 불필요** |
+| S\* | 축소 full-feature | v1 runner |
+| B/C/D | v1 YAML·v1 runner **그대로** | "1:1 변환" 철회 — full-feature는 phase 24·routes 11·pause 3·pr-watch 루프라 core 5로 표현 불가(리뷰 D8). #409 종료 전까지 v1 고정 |
 | R | 라우터가 위 중 선택 | R 메뉴·sha 불변. 새 composition은 R2로 별도 사전등록 |
 
 ### 10.3 "이긴 것만 붙이기" (R8)
-- registry `compositions/<id>/<version>.yaml` + `enabled.json`(`default`, `optional[]`). 설치본은 `enabled`에 있는 것만 entry skill 메뉴에 노출. 나머지는 파일은 있되 `af start`가 거부.
-- #409 판정이 나오면 `enabled.json`만 바꾼다. 코드 변경 없음.
+- registry `src/agent_flow/compositions/<id>/<version>.yaml` + `enabled.json`(`default`, `optional[]`) + `eval_status.json` — **셋 다 배포 자산이며 `KIT_SOURCE_DIGEST_ROOTS`에 포함**. `maintainer/`는 배포되지 않아 설치본 validator가 읽을 수 없다(리뷰 D12). `af start`는 kit.json 기록 digest와 대조해 변조를 거부.
+- #409 판정이 나오면 `enabled.json`·`eval_status.json`을 바꾸는 **kit 릴리스**로 전환한다(설치본마다 stale 경고 → 재설치). "코드 변경 없음"은 철회.
 - YAML→composition 호환 로더는 #409 종료 후 제거(migration 항목).
 
 ---
@@ -317,7 +338,7 @@ policy:
 ## 11. 스킬 확장 (R6)
 
 - 추가: `skills/<name>/SKILL.md` + `manifest.yaml`(attach 후보, requires, produces, cost_hint, host 제약). 설치기가 digest에 포함(기존 `skills/` digest root 유지).
-- `eval_status`는 **`maintainer/improvement-history/skills.json`**에 둔다(설치 자산 밖, digest 영향 없음). 값: `candidate → measured → default | optional | retired | inconclusive`.
+- `eval_status`는 `src/agent_flow/compositions/eval_status.json`(배포 자산, §10.3). 측정 원자료·판정 근거는 `maintainer/improvement-history/`(비배포). 값: `candidate → measured → default | optional | retired | inconclusive`.
 - 평가 경로(유형별): 리뷰 각도 → `tools/skill-noop`(n≥12), 라우팅 어휘 → `evals/skill_routing.py`, 절차 modifier → #409 arm(사전등록 n·margin, `inconclusive` 허용). 비용 규칙 #429, 퇴역 #418. 모든 평가 산출물에 엔진·fixture·corpus sha256을 기록하고 `--engine-root`식 구버전 엔진 비교 모드를 둔다. **수리 검증(allowlist 명령 exit 0)·자기 선언·운영상 `applied`는 `measured`가 아니다.**
 - 실행 중 스킬 승격/퇴역은 진행 중 run에 영향 없음(bundle pin).
 
@@ -335,10 +356,11 @@ policy:
 ## 13. 보안·권한 (I4·I8)
 
 - 기본 거부: worker env는 profile `worker_env_allowlist`만 전달(현행 `sanitized_worker_env` 확장). 자격증명 파일 경로는 read-only mount(sandbox 있을 때).
-- hook integrity: 기존 MANAGED 목록·kit.json 기록 비교 유지(#100). 새 hook(`af record`용 PostToolUse, SessionStart render)은 Python/JS 두 목록·placement·digest·parity 동시 갱신.
-- 공급망: bundle pin에 kit digest(`KIT_SOURCE_DIGEST_ROOTS`) 포함. stale kit 경고는 유지. gate·hook 경로에서 실행하는 모든 외부·vendored 실행 파일은 sha256을 pin하고 실행 전 검증한다. `npx …@latest`·env로 지정한 실행 경로·PATH 탐색 binary는 gate 경로에서 금지(guard `test_no_unpinned_executable_in_gate_path`). run secret(attempt token HMAC 키)은 state root에 0600으로 두고 worker sandbox에서 읽기를 막는다. token은 단일 사용.
+- hook integrity: 기존 MANAGED 목록·kit.json 기록 비교 유지(#100). 새 hook(spool PostToolUse, SessionStart render)은 Python/JS 두 목록·placement·digest·parity 동시 갱신. **hook·launcher는 bundle이 아니라 leader 설치본에서 실행**되므로(`guard-host-worktree.sh:12-21`) 활성 run 중 install 차단(§15)이 이들을 고정한다.
+- 공급망: `bundle.pinned`에는 composition·skill·profile digest만 넣는다(kit 바이너리 digest는 §15의 install 차단이 담당 — drift 대상에 넣으면 업그레이드마다 전 run이 blocked, 리뷰 D11). gate·hook 경로의 모든 외부·vendored 실행 파일은 sha256 pin + 실행 전 검증. `npx …@latest`·env 지정 경로·PATH 탐색 binary는 gate 경로에서 금지(guard `test_no_unpinned_executable_in_gate_path`). run secret(token HMAC 키)은 runtime root에 0600, worker sandbox 읽기 금지. token은 attempt당 하나(spool에 여러 번 쓰는 건 허용 — "단일 사용" 문구 철회).
+- API 키: **worker에 전달된다**(CLI가 필요). v1 `claude_usage` wrapper는 usage 기록용이지 키 broker가 아니다(리뷰 D10). 키 broker는 별도 과제이며 이 설계는 "키 비전달"을 주장하지 않는다. env allowlist로 *다른* 비밀의 전파만 막는다.
 - 네트워크: worker sandbox가 지원하면 `policy.network: inherit|deny`. 미지원 시 capability 미충족으로 기록.
-- 권한 모델: 승인 권한은 host 세션 밖(사람 또는 harness). 에이전트는 `spec approve`/`spec confirm`/`manual` verifier 전환 불가(기존 계약).
+- 권한 모델: `authorized_by`(사람의 채팅 확인 / harness / CI principal)와 `recorded_by`(agent가 부른 recorder)를 분리해 `approval.*`에 둘 다 기록. 에이전트의 **독자** 승인(채팅 확인 없는 `spec confirm`, `manual` verifier로의 전환)은 거부하되, 채팅 확인 뒤 agent가 recorder를 호출하는 v1 흐름(#162·#370)은 유지. `actor.kind`는 자기 신고이므로 감사 근거는 `authorized_by`의 출처(세션 transcript 위치·harness approval id)다.
 
 ---
 
@@ -365,7 +387,7 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 ## 15. 업그레이드·migration (I1)
 
 - 진행 중 run은 `bundle.pinned` digest의 bundle 사본으로 끝까지 돈다. `af` 바이너리는 ledger `schema` 하위 호환 유지(N-1).
-- install은 활성 run이 있어도 가능(현행 `installation.py:71-82`의 차단을 "bundle 사본이 있는 run은 허용"으로 완화). binding `_BINDING_VERSION` 상승은 메이저 릴리스에서만.
+- **install은 활성 run이 있으면 차단**(현행 `installation.py:71-82` 유지, #216·#226·#368). hook·launcher·`af` 런타임은 bundle에 들어가지 않고 설치본에서 실행되므로 이 차단이 INV-2의 전제다. 완화 안은 철회. binding `_BINDING_VERSION` 상승은 메이저 릴리스에서만.
 - YAML 워크플로 → composition: 호환 로더로 시작, #409 종료 후 YAML·`phase_workflow.py`·marker gate 제거를 별도 PR. 168 unit gate·parity 검사를 composition 기준으로 이관한 뒤에만.
 - 롤백: bundle 사본이 있으므로 kit 다운그레이드 후에도 run 재개 가능. ledger schema 상위 레코드는 `blocked(schema_ahead)`.
 
@@ -373,8 +395,8 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 
 ## 16. 다중 repo·사용자·CI (I2)
 
-- 상태 루트 `~/.agent-flow/state/<repo_id>/`는 사용자별. 공유 머신은 `AGENT_FLOW_STATE_ROOT`로 분리. 공유 규칙은 repo별 install(digest pin)로만 전파한다 — 실시간 공유 root(`~/.moru/core`식)는 금지(원칙 6: 측정 없이 기본값 아님, I1). run은 단일 repo로 제한하고 다른 repo 쓰기가 필요하면 `blocked(cross_repo_scope)` 후 별도 run.
-- CI: `af start --composition X --no-approval --budget … && af run-tasks --until-idle && af verify-done`; 종료 코드 0=done, 2=blocked, 1=error. daemon 불필요.
+- 상태 루트는 v1 경로 해석기(XDG·`AGENT_FLOW_STATE_ROOT`·HOME 판정 #315)를 그대로 쓴다. 공유 규칙은 repo별 install(digest pin)로만 전파 — 실시간 공유 root(`~/.moru/core`식)는 금지(원칙 6, I1). run은 단일 repo로 제한, 다른 repo 쓰기는 `blocked(cross_repo_scope)`.
+- CI: `agent-flow start --composition X --no-approval --budget … && agent-flow run-tasks --until-idle && agent-flow verify-done`; 종료 코드 0=done, 2=blocked, 1=error. `--no-approval`은 CI principal(TTY 없음·host env 없음)에서만. CI checkout 전제: `fetch-depth: 0`(shallow에서는 `--is-ancestor` 증명 실패)·브랜치 checkout(detached는 #116으로 거부).
 - 모노레포: write_scope는 경로 기반이라 그대로. 패키지별 verify 명령은 profile.
 
 ### 16.1 클라우드 개발·실행 환경
@@ -394,9 +416,12 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 
 ## 17. #409 arm 매핑 (사전등록 초안)
 
-- **L1 = V + ledger gate (N=1, 단일 세션)**: project 직접 작업(채점 tree = V와 동일), Stop hook = (a) case 고정 verify를 커밋 sha 임시 checkout에서 재실행 (b) 미커밋 0 (c) criteria↔evidence(tree hash) (d) 리뷰 advisory, round≤3, (e) `EVAL-STATUS: complete`는 ledger done일 때만, (f) Stop 차단 상한 3회 — 넘으면 `run.blocked(stop_unresolved)`를 기록하고 `EVAL-STATUS`를 출력하지 않는다(moru-core의 "1회 차단 후 허용"은 반례). 비교군 V(1차)·A. 가설: S ≥ V, false complete ≤ V, false block 병기, 비용 ≤ 1.2×V. strata: 웹 체인 2단계·앱 체인·웹 L. `inconclusive` 조건 사전등록. R·B·C 불변.
-- 2026-10-27 01:20Z 관찰(판정 아님): 웹 체인 2단계에서 A/V/VK/R/S\* 전부 누락 1–3개, **C의 유일한 2단계 run만 누락 0**(비용 $17.7, 3–4배). arm 내 흔들림 ≈ arm 간 차이. `[추정]` C는 SPEC/design ledger 산출물이 kit archive로 2단계에 남아 criteria가 보존된 결과일 수 있다 — L1의 `spec.criteria`+`render` 재주입이 같은 효과를 V 비용으로 내는지가 L1의 핵심 가설이며, 반드시 2단계 strata에서 criteria recall 감사와 함께 측정한다.
-- **L2 = L1 + 분해·병렬·별도 공간**: harness 확장(worker 회계 `kind:"worker"`, run HOME transcript를 pins·integrity·오염 입력에, integration worktree = 유일 run-state worktree, turn 내 `af run-tasks --until-idle`, claude worker만, 승인은 `status_json.approval_command`로 `drive`가 처리). L1이 S/거짓 완료에서 V를 넘을 때만.
+리뷰 결론: N=1 단일 세션 L1은 hash chain·token·reconcile을 쓰지 않는다. 그래서 "L1 = V + ledger gate"를 철회하고 **최소 반증 delta** 두 개로 쪼갠다. 둘 다 Stop hook이 `EVAL-STATUS`를 바꿀 수 없다는 harness 사실(`arm_compare.py:2066-2067`)을 전제로 한다.
+- **L1-min = V + (a) + (b)**: (a) case 고정 verify를 **커밋된 sha의 임시 clean checkout**에서 재실행(worker 작업 트리가 아님), (b) 미커밋 변경이 있으면 차단. 리뷰·cap·차단 횟수는 V와 **동일**(V의 reviewer 1명, 3회 차단 후 통과). 측정하는 것: "clean-tree 재검증"이 false complete·S를 바꾸는가. harness 변경: `GATE_ARMS` 패턴 안에서 gate 스크립트만 교체.
+- **L1-crit = V + 2단계 프롬프트에 1단계 승인 SPEC을 read-only 첨부**: 2026-10-27 01:20Z 관찰(2단계에서 C만 누락 0, n=1, $17.7)의 `[추정]` 원인 "SPEC 산출물 보존"만 분리해 본다. chain-next에 1단계 `spec.md`를 `--seed-doc`으로 넘기는 harness 옵션 1개. 측정: 2단계 누락 수·criteria recall.
+- 공통: 비교군 V(1차)·A. 가설 S ≥ V, false complete ≤ V, false block 병기, 비용 ≤ 1.2×V. strata 웹 체인 2단계·앱 체인·웹 L. `inconclusive` 조건·n·margin 사전등록. R·B·C 불변.
+- 철회한 항목: (c) criteria↔evidence(auto-SPEC이라 (a)와 동일), (d) advisory review(V보다 약함), (e)(f) `EVAL-STATUS` 통제(Stop hook으로 불가; cap 초과 시 미출력은 평가기 변경이라 전 arm 공통으로 별도 사전등록).
+- **L2 = ledger + 분해·병렬·별도 공간**: ledger·token·integration ws가 처음 쓰이는 arm. harness 확장(worker 회계 `kind:"worker"`, run HOME transcript를 pins·integrity·오염 입력에, integration ws = `runner_worktrees` 1개, turn 내 `run-tasks --until-idle` 상한 < Bash timeout, claude worker만, 승인은 v1 `status_json.approval_command`로 `drive`가 처리). `runner_worktrees`·`select_checkout`은 공유 채점 코드이므로 정의 변경은 사전등록 개정 항목. L1-min·L1-crit 결과 뒤에만.
 - 설계와 별도 측정: 2단계 누락 분류, criteria recall 감사, 세션 kill 장애 주입 sub-arm, 하위 모델 축.
 
 ---
@@ -412,12 +437,12 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 | #111, #121, #126, #129 | git 실패는 fail-closed, 빈 사실 금지 | `af reconcile`의 git fact도 같은 `_git_fact` 사용 |
 | #112 | lock 경합만 bounded retry | 뮤테이션 retry 규칙 동일 |
 | #122, #123 | C locale, `GIT_OPTIONAL_LOCKS=0` 관측 전용 | 유지 + fsmonitor/hooksPath 무력화 추가 |
-| #124, #140 | lock은 common dir 단일 파일, inode 결속, PID 회수 금지 | run/repo lock 모두 같은 규약. team.py의 PID 회수 삭제 |
-| #116, #136 | 암묵 selector로 attach 금지, detached/protected 거부 | task ws는 제어기가 명시 생성. selector 없음 |
-| #6, #153, #152 | 중앙 루트, 외부는 adopt 기록으로만, 활성 run 중 adopt 거부 | integration·task ws 모두 중앙 루트 |
-| #19, #27, #29 | run 상태는 leader 쪽 git-private, managed worktree에서 install skip, 홈 마커 오인 금지 | ledger는 state root. install 경로 변경 없음 |
-| #142, #362, #323 | machine config carry 안전 규칙, local skill copy, 원자적 manifest | `worktree create` 경로 재사용 |
-| #159 | profile base/target override 존중 | integration target은 profile 값을 run에 pin |
+| #124, #140 | lock은 common dir 단일 파일, inode 결속, PID 회수 금지, 생성이 정리를 막지 않음 | 기존 lock 구조 그대로. 새 lock은 run ledger 하나(inode 결속). team.py의 PID 회수 삭제 |
+| #116, #136 | 암묵 selector로 attach 금지, 명시 재사용은 그 자리에서, detached/protected/dirty-leader 거부 | task ws는 제어기가 명시 생성. `--reuse-existing-worktree`는 integration ws로 유지. `start`는 leader에서만 |
+| #6, #153, #152 | 중앙 루트, 외부는 adopt 기록으로만, 활성 run 중 adopt 거부 | integration·task ws 모두 v1 `plan_worktree` 경로(하드코딩 없음). adopt 거부는 integration의 v1 claim을 본다 |
+| #19, #27, #29, #315 | run 상태는 leader 쪽 git-private, managed worktree에서 install skip, 홈 마커 오인 금지, HOME 판정 | ledger는 v1 경로 해석기의 runtime root. install 경로 변경 없음 |
+| #142, #362, #323 | machine config carry 안전 규칙, local skill copy, 원자적 manifest | 재사용. 단 `worktree create`에 `base_oid` 인자 **신설**(변경) |
+| #159 | profile base/target override 존중, base는 불변 OID | `integration_base_oid`·`target_ref` pin, task `base_oid` pin |
 | #163 | tripwire 예외는 `.DS_Store` 하나 | 유지 |
 | #165 | leader HEAD 완화 3조건, lifecycle 면제 확장 금지, 사전 차단 2규칙 | 유지. `policy.leader_ff: never`가 기본 |
 | #167, #180 | tripwire 캐시 탐지력, ambient GIT_DIR 무시, 손상 로그는 차단 | ledger 손상 = blocked, 자동 truncate 없음 |
@@ -447,10 +472,10 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 
 | 단계 | 산출물 | 종료 조건 |
 |---|---|---|
-| 0 | 버그 4건(#467 OMP 매핑, 수동 remove ignored, fsmonitor/hooksPath, comment-checker 옵션 4) | 기존 테스트 통과 |
-| 1 | ledger + `af next/record/verify-done` + Stop gate (N=1, 제품은 기존 runner와 병행) | INV 테스트, L1 harness smoke |
-| 2 | L1 arm 사전등록·측정 | S/거짓 완료/비용 vs V |
-| 3 | workspace index, lock 분리, worker launcher, `run-tasks`, integration worktree | N=16 동시성 테스트 |
+| 0 | v1 버그 3건(`agent-flow#469` 수동 remove ignored, `#470` fsmonitor/hooksPath, `#471` OMP 매핑). comment-checker 옵션 4(`#472`)는 **원장 #39 계약 변경**이므로 0단계에서 빼고 #409 종료 후 | 기존 테스트 통과 |
+| 1 | ledger + `continue/status/verify-done` + reserve-then-spawn + spool + INV 1–6 + cost ledger. 제품에서는 v1 runner와 병행하되 **v2 run은 v1 형식 claim을 integration ws에 둔다**(v1 경계·install 차단이 그대로 봄) | INV 테스트, guard 이관 |
+| 2 | L1-min·L1-crit arm 사전등록·측정 | S/거짓 완료/비용 vs V |
+| 3 | integration ws·task ws(`base_oid`)·sandbox ref 허용 집합·worker launcher·`run-tasks`·v2 정리 계약 | N=16 동시성, hook p95 |
 | 4 | L2 harness 확장 + arm | 측정 |
 | 5 | composition registry + YAML 호환 로더, `enabled.json` | #409 결과로 enabled 결정 |
 | 6 | YAML·marker·runner cursor 제거 migration | 168 gate·parity 이관 완료 후 |
@@ -504,3 +529,56 @@ budget(USD, per run), wall time, attempts, review rounds, parallel, disk, hook l
 | capability policy(`network: deny` 등 선언) | 선언 구조 | 측정·강제 없음, 실제 사용 필드 1개; 미지원 `ask`를 allow로 강등 | §8.2 | 반례 |
 
 회귀 위험으로 확인된 것(차용 금지 근거): 사전 차단 3번째 규칙·command-effect 분류기(#87·#165), checkpoint 선행을 복구 명령 조건으로(#89), 경로 해시 identity(#140), checkout 내부 상태·`trust_level` override(#27·#152), hook 예외 시 allow(#100·#180), `--force` remove·`discard_ignored`(§7.5).
+
+---
+
+## 23. 설계 v2 적대적 리뷰 1라운드 반영 기록 (agentFlow#1)
+
+리뷰 4건(Opus 5.5 ×2, GPT-6.1-sol ×2; state·workspace 슬라이스), 원장·guard 인덱스를 입력으로. 원문 `docs/reviews/design-v2-*.md`.
+
+### 반영(설계 변경)
+| 지적 | 원장/근거 | 변경 § |
+|---|---|---|
+| `reconcile`은 lifecycle 면제 밖이라 drift 상태에서 막히고, 면제에 넣으면 #165 위반 → 교착 | #87·#89·#165 | §4.1·§6: 관측은 `status`(읽기 전용), 기록+전진은 `continue`. `reconcile` 동사 삭제 |
+| `af`가 별도 바이너리면 lifecycle 인식·own-abort·harness 접두어 전부 깨짐 | #372, `arm_compare.py:2617,278` | §6: `af` = 설치 launcher alias |
+| task ws에서 abort하면 형제·integration까지 종료(특권 확대) | #371 | §6: run abort는 leader/integration에서만, task ws는 attempt cancel |
+| token이 결정적이라 spawn 전 append 순서에서 fencing 깨짐 | 리뷰 D1 ×4 | §4.2·§8.1: `attempt.reserved{nonce}` CAS 후 spawn, token에 nonce |
+| hook은 sandbox 안이라 state root에 쓸 수 없고, bearer token은 agent가 읽어 `exit_code=0` 위조 가능 | #102·#326·#181, 리뷰 D2·D4 | §6·§9: `record` 삭제, worktree spool(untrusted), `evidence.command`는 gate 입력 아님 |
+| 활성 run 판정 단일 원천: int만 claim, task는 unbound | #65·#86·#152, `select_checkout` | §7.1: 채택. `connect→bound` 삭제 |
+| `plan_worktree`는 base를 profile로 고정 → int HEAD base 인자 없음; 충돌 시 재base는 #142 위반 | #159·#142 | §7.1·§7.4: `base_oid` 인자 신설, 충돌은 gen+1 새 ws |
+| sandbox ref 허용 "own branch+objects"로는 `git add`부터 실패; Landlock은 디렉터리 단위 | `providers/subprocess.py:966-1001`, 리뷰 D5 | §7.2: worktree gitdir + `refs/heads/af/<run>/<task>/` 디렉터리 |
+| lock (a) create/remove/integrate 통합은 #140 퇴행; "한 flock" 서술 오류 | #140 | §7.3: 기존 구조 유지, 새 lock은 ledger만 |
+| v1 cleanup 트랜잭션은 checkout당 run 1개·leader HEAD 증명 전제 → task ws 영구 잔류 | #91·#126·#129·#140·#211·#293 | §7.5: v2 정리 계약 신설(int 브랜치 OID 증명) |
+| hooksPath/fsmonitor는 뮤테이션 쪽도 필요(제어기가 worker 코드 실행) | 리뷰 D3·L12 | §7.2·§9: 뮤테이션에도 적용, verify는 sandbox 안에서 |
+| 활성 run 중 install 허용은 hook·launcher가 bundle 밖이라 INV-2 깨짐 | #216·#226·#368 | §15: 차단 복원 |
+| bundle 불일치를 drift로 계속 진행 | #224·#265 | §4.2: `blocked(bundle_invalid)`, 새 승인 금지 |
+| kit digest를 drift 대상에 넣으면 업그레이드마다 전 run blocked; 상위 schema 1건으로 영구 blocked | 리뷰 D11 | §5·§13: run 시작 schema 고정, kit digest 제외 |
+| review cap 도달이 done 통과로 뒤집힘; 2+ approve 삭제 | #178·#25·#28·#30 | §4.1·§9: cap=차단, approve 필수 |
+| SPEC verifier 종류(`test:`/`symbol:`/`manual`) 소실 | #118·#134 | §9: `evidence.spec` 신설 |
+| 초기 SPEC에 사람 승인 요구는 #162 위반; `actor.kind` 자기 신고 | #162·#370 | §4.1·§13: baseline 무승인, `authorized_by`/`recorded_by` 분리 |
+| `status_json` 키가 v1과 다름(`run.status`, `worktree`), 줄 머리·selector 누락 | #291·#290·#216 | §5: v1 emitter 바이트 호환 |
+| Stop hook은 `EVAL-STATUS`를 못 바꿈; L1 (c)(d)(e)(f) 무의미/불가; ledger 미사용 | `arm_compare.py:2066`, 리뷰 D6·D13 | §17: L1-min·L1-crit로 재정의 |
+| "YAML 1:1 변환" 불가(phase 24·routes 11) | 리뷰 D8 | §10.2: 철회, B/C/D는 v1 |
+| `maintainer/`는 비배포라 validator가 eval_status를 못 읽음; `compositions/` digest root 밖 | #230·#317·#339, 리뷰 D12 | §10.3·§11: 배포 자산으로 이동, "코드 변경 없음" 철회 |
+| SessionStart render가 reviewer 세션에 author 산출물 주입 | #232·#344 | §8.3: token 없으면 빈 출력 |
+| Stop hook 시간 상한과 verify 재실행 충돌 | #228 | §9: verify는 `continue`에서 |
+| 상태 기계 간선 누락(blocked 진입/abort/conflict), plan_rev 상한, null 비용 | 리뷰 D3·D4 | §4.1·§14.2 |
+| `~/.agent-flow` 하드코딩, HOME 판정 없음 | #27·#315 | §5·§16 |
+| "API 키 비전달" 주장 틀림 | 리뷰 D10 | §13: 철회 |
+| comment-checker 옵션 4는 버그가 아니라 #39 계약 변경 | #39 | §20: 0단계에서 제외 |
+| N>1·enforcement 없음에서 탐지도 없음 | #197·#91 | §7.2: 기본 거부 |
+| `--no-approval`로 agent가 SPEC 건너뜀 | 리뷰 D10 | §6·§16: CI principal만 |
+| host_connection 카드를 gate로 재사용하면 #295 위반 | #295 | §8.2: 별도 probe |
+
+### 명시적 기각(이유)
+- "reconcile 항상 통과" — 복구 동사를 늘리지 않는다. `continue`로 흡수.
+- 호출 단위 `tree_hash_before/after` — 병렬 도구 호출에서 교차. 턴 단위로.
+- 활성 run 중 install 완화 — hook/launcher가 bundle 밖.
+- `eval_status`를 `maintainer/`에 — 설치본이 못 읽음.
+- L1 (e)(f) Stop hook 구현 — harness 파서가 최종 메시지를 읽음.
+- `evidence.command`를 gate에 — 위조 가능.
+
+### 남은 것(2라운드 또는 구현에서 확정)
+- §18 커버리지: 원장 고유 항목 275 중 인용 ~40. installer(35)·gates(26)·skills-prompt(19)·review-independence(10)·workflow-pin(3)·evidence-recording(4)·hooks-host 미인용 13건·cleanup-archive(#110·#211)·#39·#228·#293·#314·#315를 1단계 구현 전에 항목별 대응표로 확장(agentFlow#2 선행 조건).
+- guard가 white-box(`W._cleanup_lease`, `_LIFECYCLE_COMMANDS` 직접 참조)라 v1 모듈 구조 없이는 통과 불가 → v2 guard는 행동(black-box)으로 다시 쓴다. "계약 테스트를 먼저 옮긴다"는 "같은 의미의 black-box 테스트를 먼저 쓴다"로 정정.
+- 미검증: Claude `-p` Stop/SessionStart hook 동작, Bash timeout, Codex headless hook, Landlock 실측, reflog 없이 ref 갱신 가능 여부, seatbelt `.lock` rename, shallow checkout에서 `--is-ancestor`.
