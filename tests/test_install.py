@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import shutil
 import tarfile
 from pathlib import Path
+
+import pytest
 
 from release_helpers import build_release, read_sums, sha256, tarball_name, workspace_version
 
@@ -58,4 +61,34 @@ def test_release_dry_run_refuses_a_binary_of_another_version(repo: Path, tmp_pat
     out = tmp_path / "dist"
     result = build_release(repo, fake, out)
     assert result.returncode != 0
+    assert f"binary reports 'af 0.0.1', Cargo.toml says {workspace_version(repo)}" in result.stderr
     assert not out.exists() or list(out.iterdir()) == []
+
+
+@pytest.mark.parametrize("tool", ("tar", "gzip", "sha256sum", "cp"))
+def test_release_dry_run_fails_closed_when_a_packaging_step_fails(
+    repo: Path, af_bin: Path, tmp_path: Path, tool: str
+):
+    """원장 해당 없음 — packaging r1 §3.4: 묶기 단계(tar·gzip·sums·복사)가 실패하면 rc≠0이고 산출물을 공개하지 않는다.
+
+    The failing tool still writes partial output first, the way a tar that
+    hits an I/O error mid-stream does.
+    """
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    real = shutil.which(tool, path="/usr/bin:/bin")
+    assert real is not None
+    shim = fake_bin / tool
+    shim.write_text(
+        "#!/bin/sh\n"
+        f'"{real}" "$@" 2>/dev/null | head -c 64 2>/dev/null\n'
+        f'echo "{tool}: injected failure" >&2\n'
+        "exit 2\n"
+    )
+    shim.chmod(0o755)
+    out = tmp_path / "dist"
+    result = build_release(repo, af_bin, out, path_prefix=fake_bin)
+    assert result.returncode != 0, result.stdout
+    assert "release dry run:" not in result.stdout
+    assert not out.exists() or list(out.iterdir()) == []
+    assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
