@@ -1077,7 +1077,8 @@ budget(USD, per run), wall time, attempts(invocation당 retry, `attempt_cap`), c
 ### 32.6 v2.10.4 — PR 4 코드 리뷰 정정
 
 - §14.1 설치 손상·부재 행: origin 자기 처리 = `status`·`abort`·`install`·`uninstall`·`doctor`·`--version`·`help`·`boundary`(진단, 읽기 전용; `boundary --launcher-as-bare` 포함), 설치본 부재도 rc 2(구현의 "부재 시 자기 코드" 불채택 — guard fixture가 설치본을 만든다), 설치본 직접 호출 검증, hook 무결성 실패 exit 0, **`install --recover`**(손상 기록 보존 이동 + 출처 불명 자산 백업 후 교체 — INV-9 resume-closed 경로; 플래그 없는 install은 손상 시 rc 2 + 안내).
-- §14.1 install 중단 행: write-ahead journal 의도 기록, 재개 판정 {old,new}, 쓰기 직전 재확인, dir fd 결속.
+- §14.1 install 중단 행: write-ahead journal 의도 기록, 재개 판정 {old,new}, 쓰기 직전 재확인, dir fd 결속. 중단된 install이 남긴 staging 파일(`*.af-staging.*`)은 다음 install이 lease 아래에서 journal 의도와 대조해 정리한다(사용자 파일 아님이 이름·위치로 확정될 때만).
+- 호출 경로 구분: `install`·`uninstall`·`doctor`·`--version`·`help`·`boundary`는 **항상** origin 자기 코드; `status`·`abort`는 정상 설치본이 있으면 relay, 부재·검증 실패일 때만 origin 자기 코드(복구 경로). `run.aborted.authorized_by`의 principal 유도는 §13 규칙 확정 전까지 PR 4 잠정(PR 9 확정), 손상 ledger 보존은 run 디렉터리 안 사본 → 상태 루트 archive 봉인은 PR 9.
 - `abort`(origin 경로)는 PR 4 범위 그대로(§20.2): 손상 ledger 원본 archive + `aborted.json{last_valid_hash}` + claim 해제, 정상 ledger는 `run.aborted` append. 테스트가 sidecar를 직접 쓰지 않는다.
 - kit.json(packaging §4.3) 정합: `kit_origin{kind, path, version, sha256}`(위임 전 origin 버전 < 설치본이면 거부·쓰기 0), `asset_pins{pricing.json, schemas/*}`, `managed_hooks.<name>.events[]`, `host_registrations.<host>.digest` = **managed 항목 전체(이벤트·matcher·type·command·placement·옵션)의 정규화 투영** digest(비관리 키 변화는 진단 — #100·#103), `profile.selected_by ∈ {auto, explicit, fallback}`, `kit.build` = 빌드 시 내장 provenance(없으면 `null` 명시, 필드 생략 금지).
 - receipt·journal은 version·generation·항목 형식 strict(형식 오류 하나라도 → 쓰기 전 rc 2, 빈 상태로 읽지 않음). exclude 블록은 사용자 줄과 무관하게 블록 안 부정 패턴을 보존하고, 사용자 줄이 kit 부정 패턴을 무력화하면(`/.agent-flow/` 디렉터리 제외 등) install이 진단한다.
