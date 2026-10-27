@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import dataclasses
+import shutil
+import uuid
 from pathlib import Path
 
 import pytest
@@ -195,3 +198,108 @@ def test_provider_sandbox_protects_host_symlink_names_and_resolved_targets(
     for link, target in links:
         assert link.is_symlink() and link.readlink() == target
         assert target.exists() is target_exists
+
+
+def _assert_refused(af_bin: Path, layout: Layout, profile: str, parents: tuple[Path, ...], what: str):
+    marker = layout.root / "fixture-ran"
+    result = sandbox_run(
+        af_bin, profile, layout, ["/bin/sh", "-c", f"printf ran > '{marker}'"], protect_parents=parents
+    )
+    assert result.returncode == 2, (what, result.returncode, result.stdout, result.stderr)
+    assert result.stdout == ""
+    assert "protected_target_writable" in result.stderr, (what, result.stderr)
+    assert not marker.exists(), "nothing may run after the refusal"
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_protected_parent_is_resolved_in_kernel_order_not_lexically(af_bin: Path, layout: Layout, profile: str):
+    """원장 #321 — 유지(사전 거부 판정은 커널 해석 순서: 구성요소별 symlink 확장 뒤 `..`, 어휘 정규화 선행 금지 — 설계 §9 v2.10.3 (e)).
+
+    ``<root>/fixture-alias`` is a symlink to ``<scratch>/fixture-inner``, so
+    ``<root>/fixture-alias/..`` is scratch for the kernel while a lexical
+    normalisation would see ``<root>``. Host configuration names under that
+    parent are inside the writable set and the launch is refused.
+    """
+    inner = layout.scratch / "fixture-inner"
+    inner.mkdir()
+    alias = layout.root / "fixture-alias"
+    alias.symlink_to(inner, target_is_directory=True)
+    _assert_refused(af_bin, layout, profile, (Path(f"{alias}/.."),), "alias/..")
+    # A plain parent outside the writable set still launches (control).
+    result = sandbox_run(af_bin, profile, layout, ["/bin/true"], protect_parents=(layout.home,))
+    assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("target_exists", (True, False), ids=("existing", "dangling"))
+@pytest.mark.parametrize("profile", PROFILES)
+def test_protected_link_chain_through_a_writable_intermediate_link_is_refused(
+    af_bin: Path, layout: Layout, profile: str, target_exists: bool
+):
+    """원장 #321 — 유지(해석 경로의 중간 symlink가 쓰기 영역 안이면 실행 뒤 교체할 수 있으므로 거부 — 설계 §9 v2.10.3 (e)).
+
+    ``HOME/.claude -> scratch/fixture-bridge -> outside/fixture-host-state``:
+    the final target is outside every writable root, but the sandbox could
+    replace ``fixture-bridge`` after launch and redirect ``.claude`` into
+    scratch. The launch is refused whether the final target exists or not.
+    """
+    target = layout.outside / "fixture-host-state"
+    if target_exists:
+        target.mkdir()
+    bridge = layout.scratch / "fixture-bridge"
+    bridge.symlink_to(target, target_is_directory=True)
+    (layout.home / ".claude").symlink_to(bridge, target_is_directory=True)
+    _assert_refused(af_bin, layout, profile, (layout.home,), "intermediate link")
+
+
+@pytest.mark.parametrize("case", ("real_dir", "symlink_target", "dangling_target"))
+@pytest.mark.parametrize("profile", PROFILES)
+def test_writable_root_beneath_a_protected_directory_is_refused(
+    af_bin: Path, layout: Layout, profile: str, case: str
+):
+    """원장 #321·#197 — 유지(보호 경로 ⊂ 쓰기 루트뿐 아니라 쓰기 루트 ⊂ 보호 경로도 거부 — 설계 §9 v2.10.3 (e) 양방향 포함).
+
+    real_dir: ``HOME/.claude`` is a directory and scratch is
+    ``HOME/.claude/fixture-cache``. symlink_target: ``HOME/.claude ->
+    outside/fixture-state`` and scratch is ``outside/fixture-state/fixture-cache``.
+    dangling_target: ``HOME/.claude -> outside/fixture-state/fixture-missing``
+    (dangling) with scratch at ``outside/fixture-state`` — a writable root
+    cannot lie beneath a target that does not exist, so the dangling case
+    is the nearest real layout: the would-be target sits inside scratch.
+    """
+    claude = layout.home / ".claude"
+    if case == "real_dir":
+        claude.mkdir()
+        scratch = claude / "fixture-cache"
+    elif case == "symlink_target":
+        state = layout.outside / "fixture-state"
+        state.mkdir()
+        claude.symlink_to(state, target_is_directory=True)
+        scratch = state / "fixture-cache"
+    else:
+        state = layout.outside / "fixture-state"
+        state.mkdir()
+        claude.symlink_to(state / "fixture-missing", target_is_directory=True)
+        scratch = state
+    scratch.mkdir(exist_ok=True)
+    moved = dataclasses.replace(layout, scratch=scratch)
+    _assert_refused(af_bin, moved, profile, (layout.home,), case)
+
+
+@pytest.mark.parametrize("target_exists", (True, False), ids=("existing", "dangling"))
+@pytest.mark.parametrize("profile", PROFILES)
+def test_protected_target_under_dev_shm_is_refused(af_bin: Path, layout: Layout, profile: str, target_exists: bool):
+    """원장 #321 — 유지(대조 대상은 실제 부여되는 모든 쓰기 규칙 — `/dev/shm` 같은 비필수 RW 포함 — 설계 §9 v2.10.3 (e)).
+
+    ``HOME/.claude -> /dev/shm/fixture-<random>`` (existing or dangling):
+    both profiles grant ``/dev/shm`` read-write, so the launch is refused.
+    """
+    shm = Path("/dev/shm")
+    assert shm.is_dir(), "the guard host must provide /dev/shm"
+    target = shm / f"fixture-host-state-{uuid.uuid4().hex}"
+    try:
+        if target_exists:
+            target.mkdir()
+        (layout.home / ".claude").symlink_to(target, target_is_directory=True)
+        _assert_refused(af_bin, layout, profile, (layout.home,), "/dev/shm")
+    finally:
+        shutil.rmtree(target, ignore_errors=True)
