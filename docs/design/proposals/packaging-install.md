@@ -29,7 +29,7 @@
 | 항목 | 결과 | 리뷰 지적 |
 |---|---|---|
 | hook 모양 실행(stdin PreToolUse JSON + kit.json 읽기 + `git rev-parse --git-common-dir` + `git worktree list --porcelain`), N=40, warm | **Rust**(`rustc -O`, std만) k=1 **7.6ms**(p95 8.6) · k=2 8.1 · k=3 8.6 · k=6 13.7(p95 16.2). **Python 3.12** `-I -P -B` + guard 모듈 10종 import + 같은 일: k=1 **69.9ms**(p95 81) · k=2 77.8 · k=3 90.2 · k=6 136.4. `/bin/true` 1.9ms | G12·H1-1 — H의 수치(7.7 / 73.9, k=6 15.0 / 116)와 일치. 도구 호출당 = Pre 단계 max + Post 단계 max(병렬): Bash 호출(Pre 2·Post 3) Rust ≈ **17ms**, Python ≈ **170ms** |
-| Claude Code hooks 문서 | "When an event fires, its matching hooks run **in parallel**"; command hook 기본 timeout 600s; `${CLAUDE_PROJECT_DIR}`는 세션 시작 project root(worktree 세션에서도 main checkout) | H1-1 확인, P6 참고 |
+| Claude Code hooks 문서 | "When an event fires, its matching hooks run **in parallel**"; command hook 기본 timeout 600s; `${CLAUDE_PROJECT_DIR}`는 세션 시작 project root(worktree 세션에서도 main checkout). **multi r1 정정**: PostToolUse는 "After a tool call succeeds"에만 발화하고 실패는 `PostToolUseFailure{error: "Exit code N…"}` → §4.5의 PostToolUse hook 3종은 두 이벤트 모두 등록; `.claude/settings.local.json`은 hook 위치이자 Claude가 쓰면 gitignore(tracked·`.claude` symlink면 repository-supplied) — U2 로컬 등록의 Claude 예시 | H1-1 확인, P6 참고 |
 | Claude Code 설치 문서 | Native Install(`curl … \| bash`) **권장**; Homebrew·WinGet·apt/dnf/apk 병기; npm 경로는 Node **22+** 필요하나 "installs the same native binary… does not itself invoke Node", 플랫폼 패키지(`-linux-x64-musl` 등)는 `optionalDependencies` + postinstall 링크; macOS signed+notarized, Linux 바이너리는 code-sign 없음·`manifest.json` GPG 서명; **Windows native 지원** | G13·H1-2·H2-11·H§5 Windows 확인 |
 | Codex CLI README | `install.sh`·PowerShell·npm `@openai/codex`·brew cask·GitHub Releases `codex-x86_64-unknown-linux-musl.tar.gz` 등 5경로 | H1-2 확인 |
 | `std::env::current_exe()` | hardlink로 실행 → **실행에 쓴 경로**; symlink → target | G4·H2-4 확인 |
@@ -58,7 +58,7 @@
 | L2 Landlock | `landlock` crate(ABI V1–V9 실측) + `pre_exec`(**unsafe**, fork 뒤 async-signal-safe 제약은 Python `preexec_fn`과 같음 — G14 수용) | ctypes syscall + `preexec_fn` | FFI | Rust 쪽 |
 | L3 제품 런타임 하한 | **없음**(static musl) | host Python ≥3.11 필요 | Node ≥22(Claude npm 요구와 동일) / Bun 바이너리 | Python 하한 잔존 |
 | L3 4등급 | (i) 파일 1(+생성 TS); (ii) 차단 요소 0 | (i) 런타임+launcher+hook; (ii) python integrity 예외 | (ii) node | (i) 2종 + (ii) python |
-| L4 `next()` 순수성 | crate 의존 그래프 + clippy `disallowed-*` | 규율 | 규율 | 경계 두 언어 |
+| L4 `next()` 순수성 | crate 의존 그래프 + af-core `#![no_std]`(IO가 컴파일되지 않음) | 규율 | 규율 | 경계 두 언어 |
 | L7 1단계 속도 | 느림(1a 수직 경로로 위험 조기 노출, §7) | 가장 빠름 | 빠름(저수준 막힘) | 두 툴체인·두 (i) 파일·API 버전·오류 전달·Python provisioning |
 | E4 구현 수 | 1 | 1 | 1 | 1(파서 중복은 **필연이 아님** — H1-3·G14 수용, r0 사유 철회) |
 
@@ -160,7 +160,7 @@ r0 그대로(`Cargo.toml` 정본, `2.0.0-alpha.<n>` → `-beta` → `2.0.0`; led
     backups/                           # 백업(미러 트리 밖, #157)
     runs/<run_id>/{active,meta.json}   # v1 형식 claim — 런타임 기록 경로(보호 집합 제외)
     skills-read.jsonl, commands-run.jsonl(호환), tripwire stamp cache   # 런타임 기록 경로
-  .claude/settings.json                # managed 항목 merge(#42), custom 보존. 1a
+  .claude/settings.local.json          # managed 항목 merge(#42), custom 보존, 기계 로컬·untracked(multi r1 U2 — adapter register; tracked·.claude symlink면 rc 2). 1a. `.claude/settings.json`은 `--registration shared` opt-in(portable, 1b)
   .claude/skills/agent-flow            # entry 링크(host root symlink면 건너뜀 #4). 1a
   .codex/hooks.json, .Codex/agents/code-reviewer.md, .agents/skills/agent-flow     # 1b (#17·#354·#44)
   .omp/extensions/agent-flow-hooks.ts, .omp/skills/agent-flow                       # 1b, (i) 생성 실행 자산(G11)
@@ -244,15 +244,15 @@ $AGENT_FLOW_STATE_ROOT | $XDG_STATE_HOME/agent-flow | ~/.local/state/agent-flow/
 |---|---|---|---|
 | `guard-host-worktree` | PreToolUse(command tool alternation #195) | 사전 차단 2규칙·lifecycle 면제·own-abort; 판정기 예외 exit 0 | **1a** |
 | `guard-protected-branch` | PreToolUse | 보호 브랜치·leader 복귀 형태 차단(#169) | **1a** |
-| `bind-host-worktree` | PostToolUse | 세션↔checkout binding·continue 안내(#327·#328) | **1a** |
-| `worktree-tripwire` | PostToolUse | leader 사후 탐지(bound int ws); `.agent-flow/` 편집 자산 감시, 런타임 기록 경로 제외 | **1a** |
-| `spool-command-run` | PostToolUse | `<ws>/.agent-flow-scratch/commands.jsonl` append, exit 0(#196) | **1a** |
+| `bind-host-worktree` | PostToolUse + PostToolUseFailure(multi r1) | 세션↔checkout binding·continue 안내(#327·#328); take-over 줄(`binding_takeover:`) 소비; 실패는 exit 2 + stderr | **1a** |
+| `worktree-tripwire` | PostToolUse + PostToolUseFailure(multi r1) | leader 사후 탐지(bound int ws); `.agent-flow/` 편집 자산 감시, 런타임 기록 경로 제외 | **1a** |
+| `spool-command-run` | PostToolUse + PostToolUseFailure(multi r1) | `<ws>/.agent-flow-scratch/commands.jsonl` append, exit 0(#196; 실패 이벤트는 `exit_code: N, exit_source: failure_error`) | **1a** |
 | `comment-checker` | PostToolUse(Write/Edit/MultiEdit/apply_patch) | #39 | 1b |
 | `stop-gate` | Stop | projection만 읽어 안내, 시간 상한(#228) | 1b |
 | `session-render` | SessionStart·PreCompact | `af render --task` → `additionalContext`; token 없으면 빈 출력 | 1b |
 | `record-skill-read` | PostToolUse(Read) | #181 | 5 |
 
-- placement: Claude `.claude/settings.json`(1a); Codex `.codex/hooks.json`(v1 `JSON_REGISTRATION_FILES` 집합 그대로 — `.Codex/hooks.json`·`.codex/hooks.json` 둘 다, 실측 `test_custom_skill_install.py:2803`)·OMP TS 생성(1b). OMP TS는 **spawn shim**(resolver·matcher 로직 0, 바이너리 상수에서 생성, 설치 바이트 digest 기록).
+- placement(multi r1 U2 — adapter `register`가 정한 기계 로컬·untracked 위치만): Claude `.claude/settings.local.json`(1a; `.claude/settings.json`은 `--registration shared` opt-in 1b); Codex `.codex/hooks.json` + `info/exclude`(v1 `JSON_REGISTRATION_FILES` 집합 그대로 — `.Codex/hooks.json`·`.codex/hooks.json` 둘 다, 실측 `test_custom_skill_install.py:2803`)·OMP TS 생성(1b). OMP TS는 **spawn shim**(resolver·matcher 로직 0, 바이너리 상수에서 생성, 설치 바이트 digest 기록).
 
 ### 4.6 managed worktree 안 install (#15·#27·#29, G16 정정)
 `install`의 대상 판정: (1) git main worktree → 설치; (2) linked worktree(중앙 루트·adopted·int ws·legacy 위치·외부 `git worktree add`) → **leader 설치본이 있으면 rc 0 + "worktree install skipped: <leader>", 쓰기 0; 없으면 rc 2 + "install from the leader checkout: <leader>", 쓰기 0**(v1 `test_cli.py:2895`·`:3733` 그대로 — 부트스트랩 스크립트가 rc로 죽지 않게); (3) `<marker>/worktrees` 컨테이너·HOME·파일시스템 루트·symlink root·비디렉터리·**비git 디렉터리** → rc 2(#158·#200·#155, P12 기각: "git init 후 다시"). (2)의 `run`/`status`/`continue`는 leader 설치본·leader 쪽 runtime root(#19·#27).
@@ -276,7 +276,7 @@ $AGENT_FLOW_STATE_ROOT | $XDG_STATE_HOME/agent-flow | ~/.local/state/agent-flow/
 - linked worktree 안의 CLI·hook: leader 설치본만(common dir 유일성); submodule은 가장 바깥 superproject(#330).
 
 ### 4.8 git에 커밋되는 것 / ignore되는 것
-r0 표 그대로(`.agent-flow/**` exclude·tracked `.gitignore` 불변·host 등록은 기계 로컬 절대 경로(P6)·`AGENTS.md`/`CLAUDE.md` 무변경·runtime root·상태 루트는 git 밖). `<common>/agent-flow/kit/`는 `.git/` 안이라 커밋 대상이 아니다.
+r0 표 그대로(`.agent-flow/**` exclude·tracked `.gitignore` 불변·host 등록은 기계 로컬 절대 경로(P6)·`AGENTS.md`/`CLAUDE.md` 무변경·runtime root·상태 루트는 git 밖). **multi r1 정정(U2)**: exclude 관리 항목은 `/.agent-flow/*` + `!/.agent-flow/team.yaml` + `!/.agent-flow/spec.md` + `!/.agent-flow/compositions/` + `!/.agent-flow/node-types/`(기존 `/.agent-flow/` 항목 교체, 사용자 패턴 보존); host 등록 파일은 adapter가 정한 로컬 전용 파일 또는 `info/exclude` 보장(불가면 degraded); 팀이 커밋하는 것은 `.agent-flow/team.yaml` 하나. `<common>/agent-flow/kit/`는 `.git/` 안이라 커밋 대상이 아니다.
 
 ---
 
@@ -286,7 +286,7 @@ r0 표 그대로(`.agent-flow/**` exclude·tracked `.gitignore` 불변·host 등
 1. **인자**: `af install [--root <dir>] [--profile <id>…] [--hosts claude(,codex,omp: 1b)] [--no-hooks] [--ci] [--toolchain <name>=<abs>…] [--replace-managed-binary] [--force-managed(1b)] [--migrate-root-context(1b)] [--remove-v1-registrations(1b)]`; 지름길 `agent-flow-kit <dir>`(known subcommand 우선 #200). `--help`는 무기록, 모르는 인자 거부(#187). `--root`는 그 경로 또는 실패(#155).
 2. **대상 판정**(§4.6)·HOME 판정(§4.7; 상태 루트는 `start`에서만 필요하므로 install은 경고만).
 3. **origin 검증 없음**(P3 기각). origin의 `artifact_digest`는 기록한다. `--ci`는 "사용자가 적은 checksum을 install.sh/CI가 이미 대조했다"는 전제이며 install이 다시 검증하지 않는다.
-4. **lease·활성 run(G8·G9)**: `<common>/agent-flow/install.lock` inode 결속 lease(#140·#226; 상속 fd는 실제 잠긴 것만). lock 아래에서 **durable active-run 판정** = `.agent-flow/runs/*/active` claim **또는** `<common>/agent-flow/runs/*/ledger.jsonl`의 tail이 `run.done|run.aborted`가 아닌 run 존재 **또는** ledger 손상(`fsck` 실패). 어느 하나면 `rc 2 "active run … (claim missing → abort first)"`, **쓰기 0**(#216). run 생성과 상호배제.
+4. **lease·활성 run(G8·G9)**: `<common>/agent-flow/install.lock` inode 결속 lease(#140·#226; 상속 fd는 실제 잠긴 것만). lock 아래에서 **durable active-run 판정** = `.agent-flow/runs/*/active` claim **또는** `<common>/agent-flow/runs/*/ledger.jsonl`의 tail이 `run.done|run.aborted`가 아닌 run 존재 **또는** ledger 손상(`fsck` 실패). 어느 하나면 `rc 2 "active run … (claim missing → abort first)"`, **쓰기 0**(#216). run 생성과 상호배제. **multi r1 정정(D-M16)**: ledger tail이 종결된 run의 stale claim은 비활성(진단 + 제거 안내); ledger 손상은 종결 마커 `aborted.json`이 없을 때만 차단.
 5. **기존 설치본**: v1 kit.json(작업 트리 `.agent-flow/kit.json`에 `schema` 없음) → rc 2 + 쓰기 0 + 안내(P8; 1단계 지원 cohort = 새 clone·v1 미설치 프로젝트); schema 2 손상·필수 필드 부재 → 멈춤·보고; 미완료 journal(세대 N 진행 중) → **재개**(같은 세대, 사용자 사후 편집 보존 #226); `installed_at` 보존(#107).
 6. **계획(dry)**: receipt 대조로 파일별 처분(§4.4; 실행 자산 불일치면 여기서 중단); host 등록 파일은 일반 파일만(symlink/FIFO 거부 #226·#295); host skill root symlink 건너뜀(#4); profile 감지(#10)·`generic` 상시(#147); toolchain·provider 후보(§4.5); **v1 등록 잔재 감지**(1b, H2-3): 등록 파일에 `.agent-flow/bin/agent-flow-hook`·`.agent-flow/scripts/hooks/` 명령이 있으면 기본 **거부 + 안내**, `--remove-v1-registrations` 명시 시 그 항목만 byte-exact 백업 뒤 제거(#157 규칙 안; custom 항목은 보존 #42).
 7. **쓰기(트랜잭션, G7)**: journal `{generation: N, started, steps: []}` 기록(fsync) → `kit/bin/af` 사본(임시 + rename + fsync, 0755) → `.agent-flow/bin/{af,agent-flow}` symlink → `profiles/` → `skills/`·`templates/` → host 등록 merge(managed 항목만) → (1b) OMP extension 생성 → entry 링크 → `.git/info/exclude` → `<common>/agent-flow/gitconfig` → **receipt(gen N)** → **kit.json(gen N) rename = commit** → journal `committed`. 모든 파일은 staging + rename + file·dir fsync, symlink 경유 금지, 소유자 증명(#226·#176). **commit 전 crash**: `start`·`run`은 "install recovery pending (generation N)" rc 2(복구 명령 통과), 이전 세대 kit.json·등록은 계속 읽힌다(단일 파일 원자성); 재개가 사용자 변경을 보존(`test_interrupted_publish_keeps_the_previous_config_readable`·`test_recovery_preserves_post_crash_user_changes`·`test_interrupted_install_blocks_start_until_resumed`의 의미).
@@ -320,14 +320,14 @@ install·uninstall·root migration·provider 재pin은 설치 등급 쓰기이�
     curl -fsSLO "$AF_RELEASE/af-$AF_VER-x86_64-unknown-linux-musl.tar.gz"
     echo "$AF_SHA256  af-$AF_VER-x86_64-unknown-linux-musl.tar.gz" | sha256sum -c      # 사용자가 적은 digest = 외부 신뢰 경로(G2)
     tar xzf "af-$AF_VER-x86_64-unknown-linux-musl.tar.gz"
-    "$RUNNER_TEMP/af" install --root "$GITHUB_WORKSPACE" --ci --hosts claude
+    "$RUNNER_TEMP/af" install --root "$GITHUB_WORKSPACE" --ci        # --ci = --hosts none(generic degraded, multi r1 D-H12)
 - run: |
     cd "$GITHUB_WORKSPACE"
     .agent-flow/bin/af start --composition core-stage1 --no-approval --budget "$AF_RUN_BUDGET_USD" \
     && .agent-flow/bin/af run-tasks --until-idle && .agent-flow/bin/af verify-done   # 0=done 2=blocked 1=error
 - run: .agent-flow/bin/af export --run "$RUN_ID"     # 1b
 ```
-- `--ci`: TTY·host env 없는 principal 기록(`--no-approval` 허용 조건), worker host만 등록, root 문서 무변경, 기계 출력. `start` 뒤 checkout 무변경 전제(D13)이므로 install은 `start` 전.
+- `--ci`: TTY·host env 없는 principal 기록(`--no-approval` 허용 조건), host 등록 0(`--hosts none` 기본 — multi r1 D-H12; 1단계 `--budget`은 spawn 호출(reviewer)에만), root 문서 무변경, 기계 출력. `start` 뒤 checkout 무변경 전제(D13)이므로 install은 `start` 전.
 - pin과 4등급: 받은 tarball이 (i) 바이너리의 원천이고 CI 입구의 사용자 digest가 유일한 **외부** 진정성 경로다. `kit_origin.sha256`·`binary.sha256`을 기록해 `af export`가 싣는다. attestation 검증(`gh attestation verify`)은 2단계 `--verify-attestation`(P7).
 
 ---
@@ -340,8 +340,7 @@ agentFlow/
   Cargo.toml                 # [workspace] members = crates/*, workspace.package.version = "2.0.0-alpha.0"
   Cargo.lock                 # 커밋
   rust-toolchain.toml        # channel = "stable" 고정 버전 (= MSRV)
-  deny.toml                  # cargo deny: licenses·advisories·bans(네트워크·async·tls crate 금지; af-core 의존 집합 제한)
-  clippy.toml                # disallowed-types/methods: af-core에 std::fs·std::env·std::time::SystemTime·std::process 금지
+  deny.toml                  # cargo deny: licenses·advisories·bans(네트워크·async·tls crate 전역 금지). crate별 의존 allow-list는 cargo deny가 표현 못 해 pytest 정책 guard가 담당
   crates/af-{core,git,boundary,sandbox,evidence,install,review,cli}/
   assets/                    # 바이너리 내장(include_dir): profiles/ skills/ templates/ compositions/{core-stage1/1.yaml,enabled.json,eval_status.json,registry.json} pricing.json host-templates/
   installer/install.sh       # Release 자산으로 배포(§3.2)
@@ -352,7 +351,7 @@ agentFlow/
 ```
 
 ### 6.2 crate 책임과 경계 guard
-- `af-core`: `next()`·ledger 레코드 타입(serde `deny_unknown_fields`)·hash chain·projection·render·그래프 해석기. **IO 금지**를 (1) `clippy.toml` `disallowed-types`/`disallowed-methods` + CI `clippy -D warnings`, (2) `deny.toml [bans]`로 `af-core`의 `[dependencies]`를 `serde·serde_json·sha2·hex·hmac`로 제한, (3) 보조 grep guard `test_package.py::test_af_core_has_no_io_access`(H1-7).
+- `af-core`: `next()`·ledger 레코드 타입(serde `deny_unknown_fields`)·hash chain·projection·render·그래프 해석기. **IO 금지**를 (1) `#![no_std]` + `extern crate alloc` + `#![forbid(unsafe_code)]`로 컴파일 단계에서 막고, (2) pytest 정책 guard `test_package.py::test_af_core_has_no_io_access`가 무조건 `#![no_std]`·`extern crate std` 부재·`include*!`/`env!`/`#[path]` 부재·build script 부재와, `[dependencies]` 및 모든 `target.*.dependencies` 테이블의 실제 패키지 이름이 allow-list(`serde·serde_json·sha2·hex·hmac`, `default-features = false`) 안인지 검사한다. (PR1 코드 리뷰에서 clippy `disallowed-*`·`deny.toml [bans]`·grep 안은 `Path::exists`·`UNIX_EPOCH.elapsed()`·`cfg(unix)` 의존으로 우회됨이 실측돼 대체.)
 - `af-git`(§7.2 env·관측 fail-closed·worktrees·보안 digest), `af-boundary`(셸 낱말 파서 #203·#373·2규칙·면제 집합 `{status,continue,run,start}`·이름 `{agent-flow,af}`·realpath bare 판정·own-abort·tripwire·stamp cache; `af boundary --dump-constants`로 black-box 열람), `af-sandbox`(landlock allow-list 2 profile·ABI probe·seatbelt·`pre_exec`·pgid·start_time), `af-evidence`(verify·test_first·spec·review·tree·integrity·provisioning), `af-install`(§5.1·relay·journal), `af-review`(launcher·pool·provenance), `af-cli`(서브커맨드·`hook <name>`·known subcommand 집합).
 
 ### 6.3 배포 자산 / 배포 제외
@@ -365,7 +364,7 @@ r0 표 그대로 + `installer/install.sh`는 Release 자산(바이너리 내장 
 ### 6.5 CI 잡
 | job | 내용 | required | 단계 |
 |---|---|---|---|
-| `rust` | `cargo fmt --check`·`clippy -D warnings`(clippy.toml)·`cargo deny check`·`cargo test`(unit·proptest) | 예 | 1a |
+| `rust` | `cargo fmt --check`·`clippy -D warnings`·`cargo deny check`·`cargo test`(unit·proptest) | 예 | 1a |
 | `build-linux-x64` | `x86_64-unknown-linux-musl` release 빌드, strip, 크기·기동 기록, 아티팩트 업로드 | 예 | 1a |
 | `python-minimum`(3.11)·`pytest-3.12`·`pytest-3.13` | pytest black-box guard 전체(`AF_BIN`=build 산출물), INV property 100 replay | 예(3.11) | 1a |
 | `landlock` | ubuntu-24.04 ABI probe + fixture reviewer `done` 경로(§20) | 예 | 1a |
@@ -463,7 +462,7 @@ r0 표 그대로 + `installer/install.sh`는 Release 자산(바이너리 내장 
 | P3 | 바이너리 자기 digest 검증 | **기각 — 자기 검증 없음**; Release checksum + 기록만 | — |
 | P4 | macOS | 1b darwin-arm64 **빌드만**(미서명, ad-hoc); seatbelt profile·공증·x86_64는 2단계 | 잠정: 공증 비용(Apple ID) 2단계 결정 — **사용자 확인** |
 | P5 | 사용자 상태 루트 | **`AGENT_FLOW_STATE_ROOT`(신설) → `$XDG_STATE_HOME/agent-flow` → `~/.local/state/agent-flow`**; v1 위치 열거만; 복수 루트 활성 충돌 fail-closed | 잠정: 기본값 이동은 원장 변경이 아닌 설계 결정 — **사용자 확인**(대안: v1 경로 유지) |
-| P6 | host 등록 | **기계 로컬 절대 경로, shell-quoted** | `$CLAUDE_PROJECT_DIR` 팀 커밋형은 보류 |
+| P6 | host 등록 | **기계 로컬 절대 경로, shell-quoted, untracked 파일**(multi r1 U2: 위치·scope는 adapter `register`가 선언) | `$CLAUDE_PROJECT_DIR` 이식형은 `portable_registration` host의 `--registration shared` opt-in(1b) |
 | P7 | 공급망 검증 단계 | 1a checksum(외부 pin) + 기록; 2단계 `--verify-attestation`; PyPI 2단계 선택 | — |
 | P8 | v1 설치본 | **거부 + 쓰기 0**; 1단계 cohort = 새 clone; 1b 잔재 감지·`--remove-v1-registrations`·v1 재설치 가능 uninstall; migration 6단계 | — |
 | P9 | 바이너리 digest 대조 시점 | **`start` + 매 `continue`/`status`(stamp cache) + relay exec 전** | — |
