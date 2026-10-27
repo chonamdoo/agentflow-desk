@@ -92,11 +92,12 @@ pub fn execute(
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
-    protect::check(protected_parents, &profile.writable_roots()).map_err(ExecError::Protected)?;
     let Some((program, args)) = argv.split_first() else {
         return Err(ExecError::Io(std::io::Error::other("empty argv")));
     };
     let mut prepared = backend::prepare(backend, profile).map_err(ExecError::Prepare)?;
+    // Checked against the descriptors the rules are built from (§9 (e)).
+    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
     let mut command = Command::new(program);
     command.args(args).current_dir(&profile.cwd);
     for (key, value) in &profile.env {

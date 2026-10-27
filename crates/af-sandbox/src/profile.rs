@@ -240,12 +240,13 @@ pub fn reviewer_profile(paths: &ReviewerPaths) -> Profile {
 }
 
 impl Profile {
-    /// The run paths this profile can write (read-write rules on required
-    /// paths; device files and `/dev/shm` are not run paths).
+    /// Every path this profile grants a write right beneath: run paths,
+    /// `/dev/shm` and the device files (§9 (e) compares against all of them;
+    /// the launch uses the descriptor-bound form in `backend::Prepared`).
     pub fn writable_roots(&self) -> Vec<PathBuf> {
         self.rules
             .iter()
-            .filter(|rule| rule.required && rule.access == Access::ReadWrite)
+            .filter(|rule| rule.access != Access::Read)
             .map(|rule| rule.path.clone())
             .collect()
     }
@@ -338,14 +339,17 @@ mod tests {
             profile.env,
             [("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned())]
         );
-        assert_eq!(
-            profile.writable_roots(),
-            [
-                PathBuf::from("/run/fixture/checkout"),
-                PathBuf::from("/run/fixture/cache"),
-                PathBuf::from("/run/fixture/scratch")
-            ]
-        );
+        let roots = profile.writable_roots();
+        for expected in [
+            "/dev/shm",
+            "/dev/null",
+            "/run/fixture/checkout",
+            "/run/fixture/cache",
+            "/run/fixture/scratch",
+        ] {
+            assert!(roots.contains(&PathBuf::from(expected)), "{expected}");
+        }
+        assert!(!roots.iter().any(|root| root.starts_with("/usr")));
     }
 
     #[test]

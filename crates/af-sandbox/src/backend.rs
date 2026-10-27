@@ -16,7 +16,7 @@
 //! "no writes outside" are about filesystem writes only.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
 use landlock::{
@@ -164,6 +164,26 @@ pub struct Prepared {
     /// Duplicate of the ruleset fd for the `/proc/self` rule in the child.
     raw_ruleset: Option<OwnedFd>,
     proc_self: bool,
+    /// Resolved paths of the descriptors every write rule was built from.
+    writable_roots: Vec<std::path::PathBuf>,
+    /// Highest capability number the kernel supports.
+    cap_last: u32,
+}
+
+/// The path the kernel reports for an open descriptor.
+fn fd_path(fd: &impl AsFd) -> io::Result<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd()))
+}
+
+fn read_cap_last() -> Result<u32, PrepareError> {
+    let text = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap").map_err(|error| {
+        PrepareError::Ruleset(format!("/proc/sys/kernel/cap_last_cap: {error}"))
+    })?;
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|last| *last < 64)
+        .ok_or_else(|| PrepareError::Ruleset(format!("cap_last_cap unreadable: {text:?}")))
 }
 
 /// A system entry this host does not provide: missing, or a device node
@@ -186,6 +206,8 @@ pub fn prepare(backend: Backend, profile: &Profile) -> Result<Prepared, PrepareE
             .map_err(ruleset_error)?;
     }
     let mut ruleset = unscoped.create().map_err(ruleset_error)?;
+    let mut writable_roots = Vec::new();
+    let cap_last = read_cap_last()?;
     for rule in &profile.rules {
         let shown = rule.path.display().to_string();
         let fd = match PathFd::new(&rule.path) {
@@ -203,6 +225,15 @@ pub fn prepare(backend: Backend, profile: &Profile) -> Result<Prepared, PrepareE
             }
         };
         let is_dir = Path::new(&rule.path).is_dir();
+        if rule.access != Access::Read {
+            // Bind the #321 pre-launch check to the object the rule is built
+            // from, not to a second lookup of the same name.
+            let bound = fd_path(&fd).map_err(|error| PrepareError::Path {
+                path: shown.clone(),
+                reason: error.to_string(),
+            })?;
+            writable_roots.push(bound);
+        }
         ruleset = ruleset
             .add_rule(PathBeneath::new(fd, rights(rule.access, is_dir)))
             .map_err(ruleset_error)?;
@@ -220,6 +251,8 @@ pub fn prepare(backend: Backend, profile: &Profile) -> Result<Prepared, PrepareE
         ruleset: Some(ruleset),
         raw_ruleset,
         proc_self: profile.proc_self,
+        writable_roots,
+        cap_last,
     })
 }
 
@@ -284,15 +317,70 @@ struct CapData {
 
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
-/// Drop every capability: bounding set (needs CAP_SETPCAP; skipped without
-/// it), ambient set, and the effective/permitted/inheritable sets.
-fn drop_capabilities() -> io::Result<()> {
-    for cap in 0..64 {
-        // SAFETY: prctl with integer arguments; EINVAL/EPERM are expected.
-        unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+const CAP_SETPCAP: u32 = 8;
+
+/// Whether capability `cap` is in an effective set given as two words.
+fn has_cap(effective: [u32; 2], cap: u32) -> bool {
+    let word = usize::try_from(cap / 32).unwrap_or(2);
+    effective
+        .get(word)
+        .is_some_and(|bits| bits & (1 << (cap % 32)) != 0)
+}
+
+/// Whether one `PR_CAPBSET_DROP` result is acceptable. Without
+/// CAP_SETPCAP the bounding drop is skipped (the kernel would refuse it and
+/// the set cannot be used to regain capabilities after the capset below);
+/// with it, every supported capability must drop.
+fn bounding_drop_ok(has_setpcap: bool, rc: libc::c_int) -> bool {
+    !has_setpcap || rc == 0
+}
+
+/// Whether the ambient clear result is acceptable: success, or EINVAL from
+/// a kernel without ambient capabilities (nothing to clear).
+fn ambient_clear_ok(rc: libc::c_int, errno: i32) -> bool {
+    rc == 0 || errno == libc::EINVAL
+}
+
+fn current_effective() -> io::Result<[u32; 2]> {
+    let header = CapHeader {
+        version: LINUX_CAPABILITY_VERSION_3,
+        pid: 0,
+    };
+    let mut data = [CapData {
+        effective: 0,
+        permitted: 0,
+        inheritable: 0,
+    }; 2];
+    // SAFETY: both structures live on this stack frame with the UAPI layout.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_capget,
+            std::ptr::addr_of!(header),
+            data.as_mut_ptr(),
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok([data[0].effective, data[1].effective])
+}
+
+/// Drop every capability: bounding set (required when CAP_SETPCAP is held,
+/// skipped without it), ambient set, and the effective/permitted/inheritable
+/// sets. Any required step that fails fails the spawn.
+fn drop_capabilities(cap_last: u32) -> io::Result<()> {
+    let has_setpcap = has_cap(current_effective()?, CAP_SETPCAP);
+    if has_setpcap {
+        for cap in 0..=cap_last {
+            // SAFETY: prctl with integer arguments.
+            let rc = unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) };
+            if !bounding_drop_ok(has_setpcap, rc) {
+                return Err(io::Error::last_os_error());
+            }
+        }
     }
     // SAFETY: as above.
-    unsafe {
+    let rc = unsafe {
         libc::prctl(
             libc::PR_CAP_AMBIENT,
             libc::PR_CAP_AMBIENT_CLEAR_ALL,
@@ -301,6 +389,9 @@ fn drop_capabilities() -> io::Result<()> {
             0,
         )
     };
+    if !ambient_clear_ok(rc, if rc == 0 { 0 } else { errno_now() }) {
+        return Err(io::Error::last_os_error());
+    }
     let header = CapHeader {
         version: LINUX_CAPABILITY_VERSION_3,
         pid: 0,
@@ -318,12 +409,22 @@ fn drop_capabilities() -> io::Result<()> {
     Ok(())
 }
 
+fn errno_now() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(0)
+}
+
 impl Prepared {
+    /// Resolved paths of every write rule actually granted (run paths and
+    /// system entries such as `/dev/shm`), taken from the rule descriptors.
+    pub fn writable_roots(&self) -> &[std::path::PathBuf] {
+        &self.writable_roots
+    }
+
     /// Confine the calling process. Runs in the child between `fork` and
     /// `exec`: only system calls, no allocation on the success path.
     pub fn confine_in_child(&mut self) -> io::Result<()> {
         let failed = || io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO);
-        drop_capabilities().map_err(|_| failed())?;
+        drop_capabilities(self.cap_last).map_err(|_| failed())?;
         if self.proc_self {
             let raw = self.raw_ruleset.as_ref().ok_or_else(failed)?.as_raw_fd();
             add_proc_self_rule(raw).map_err(|_| failed())?;
@@ -392,6 +493,23 @@ mod tests {
             }
         }
         assert!(AccessFs::from_all(TARGET_ABI).contains(never_granted()));
+    }
+
+    #[test]
+    fn bounding_drop_is_required_only_with_setpcap() {
+        assert!(has_cap([1 << 8, 0], CAP_SETPCAP));
+        assert!(!has_cap([0xffff_feff, 0xffff_ffff], CAP_SETPCAP));
+        assert!(has_cap([0, 1], 32));
+        assert!(!has_cap([u32::MAX, u32::MAX], 64));
+        assert!(bounding_drop_ok(true, 0));
+        assert!(
+            !bounding_drop_ok(true, -1),
+            "held CAP_SETPCAP but the drop failed"
+        );
+        assert!(bounding_drop_ok(false, -1), "skipped without CAP_SETPCAP");
+        assert!(ambient_clear_ok(0, 0));
+        assert!(ambient_clear_ok(-1, libc::EINVAL));
+        assert!(!ambient_clear_ok(-1, libc::EPERM));
     }
 
     #[test]
