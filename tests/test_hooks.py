@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import random
+import itertools
 from pathlib import Path
 
 import pytest
@@ -76,10 +76,15 @@ def test_host_payload_fixtures_normalize_to_the_same_partial_fact(af_bin: Path, 
         ({"exitCode": 2}, (2, "payload")),
         ({"returncode": 3}, (3, "payload")),
         ({"tool_response": {"return_code": 4}}, (4, "payload")),
+        ({"exit_code": 255}, (255, "payload")),
+        ({"exit_code": 256}, (None, "none")),
+        ({"exit_code": -1}, (None, "none")),
+        ({"exit_code": 4294967296}, (None, "none")),
     ),
     ids=(
         "absent", "null", "true", "false", "string", "float", "list",
         "zero", "one", "exitCode", "returncode", "nested-return_code",
+        "255", "256", "negative", "2^32",
     ),
 )
 def test_spool_missing_exit_code_is_null_not_zero(af_bin: Path, tmp_path: Path, extra: dict, expected):
@@ -133,6 +138,8 @@ def test_claude_adapter_maps_post_tool_use_failure(af_bin: Path, tmp_path: Path)
         ("Error: Exit code 7", None, "none"),
         ("Exit code seven", None, "none"),
         ("Exit code 7 and more", None, "none"),
+        ("Exit code 256", None, "none"),
+        ("Exit code 4294967296", None, "none"),
         ("\nExit code 7", None, "none"),
     )
     for error, code, source in cases:
@@ -160,7 +167,7 @@ def test_host_event_is_the_only_entry_and_exit_code_is_untrusted(af_bin: Path, t
     canary = "CANARY-6f1d"
     payload = {
         "session_id": "s1",
-        "transcript_path": f"/home/dev/{canary}/t.jsonl",
+        "transcript_path": "/home/dev/.claude/projects/-work-repo/s1.jsonl",
         "cwd": "/work/repo",
         "permission_mode": "default",
         "hook_event_name": "PostToolUse",
@@ -184,6 +191,8 @@ def test_host_event_is_the_only_entry_and_exit_code_is_untrusted(af_bin: Path, t
     assert event["schema"] == 2
     assert event["raw_digest"] == hashlib.sha256(raw).hexdigest()
     assert canary not in result.stdout.decode()
+    # The transcript is referenced by path only (§8.2); its content is never read here.
+    assert event["transcript_path"] == "/home/dev/.claude/projects/-work-repo/s1.jsonl"
     assert event["output_lines"] == [
         {"prefix": "status_json", "text": "{\"status\": \"blocked\"}"},
         {"prefix": "next_command", "text": "af status --worktree int-x"},
@@ -251,22 +260,19 @@ PRIORITY_CASES = (
 
 @pytest.mark.parametrize("host", ADAPTERS_1A)
 def test_command_key_priority_is_independent_of_hash_seed(af_bin: Path, tmp_path: Path, host: str):
-    """원장 #319 — 유지(명령 키가 여럿이면 선언 우선순위 `command > cmd > script > shell_command`로 같은 명령, 해시 seed·키 순서 무관).
+    """원장 #319 — 유지(명령 키가 여럿이면 선언 우선순위 `command > cmd > script > shell_command`로 같은 명령, 입력 키 순서 무관).
 
-    Each case is fed with its keys in several orders and under several
-    ``PYTHONHASHSEED`` values; the extracted command never changes.
+    The v1 hazard was hash-seed-dependent iteration. The Rust binary has no
+    hash seed, so the meaningful counterpart is the *input* order: every
+    permutation of each case's keys yields the same command.
     """
     tool = "Bash" if host == "claude" else "bash"
     event_key = {"hook_event_name": "PreToolUse"} if host == "claude" else {"event": "pre_tool"}
-    rng = random.Random(319)
     for tool_input, expected in PRIORITY_CASES:
         seen = set()
-        for seed in ("0", "1", "random", "4242"):
-            items = list(tool_input.items())
-            rng.shuffle(items)
-            payload = {**event_key, "tool_name": tool, "tool_input": dict(items)}
-            event = hc.normalize(af_bin, tmp_path, host, payload, extra_env={"PYTHONHASHSEED": seed})
-            seen.add(event["command"])
+        for order in itertools.permutations(tool_input.items()):
+            payload = {**event_key, "tool_name": tool, "tool_input": dict(order)}
+            seen.add(hc.normalize(af_bin, tmp_path, host, payload)["command"])
         assert seen == {expected}, tool_input
 
 
@@ -330,3 +336,63 @@ def test_unrecognized_payload_keeps_structure_only(af_bin: Path, tmp_path: Path)
     assert "tool_name" in names and "tool_input" in names and "hook_event_name" in names
     assert all(set(key) == {"name", "type", "size"} for key in report["keys"])
     assert None in names  # the non-allowlisted key is counted but not named
+
+
+# --- input hygiene: lone surrogates, size limit (design §5 (vi)) -------------------------
+
+
+@pytest.mark.parametrize("host", ADAPTERS_1A)
+def test_lone_surrogate_escapes_are_replaced_not_fatal(af_bin: Path, tmp_path: Path, host: str):
+    """원장 해당 없음 — 설계 §5 provider.error 관측 규칙 (vi)(짝 없는 surrogate escape는 U+FFFD로 치환하고 payload 전체를 버리지 않는다 — host(Node) JSON이 받아들이는 입력을 잃으면 PR 5 사전 차단이 fail-open이 된다).
+
+    A command ending in ``\\udc00`` keeps its event, tool class and command
+    (with U+FFFD); a valid surrogate pair and an escaped backslash are left
+    as they are.
+    """
+    if host == "claude":
+        head = '{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": '
+    else:
+        head = '{"event": "pre_tool", "tool_name": "bash", "tool_input": {"command": '
+    cases = (
+        (r'"rm -rf /work/repo \udc00"', "rm -rf /work/repo \ufffd"),
+        (r'"a \ud800 b"', "a \ufffd b"),
+        (r'"a \ud800\u0041"', "a \ufffdA"),
+        (r'"\udfff\ud83d\ude00\ud83d"', "\ufffd\U0001f600\ufffd"),
+        (r'"keep \\udc00 literal"', "keep \\udc00 literal"),
+    )
+    for literal, expected in cases:
+        raw = (head + literal + "}}").encode()
+        event = hc.normalize(af_bin, tmp_path, host, raw)
+        assert event["event"] == "pre_tool", literal
+        assert event["tool"]["class"] == "command", literal
+        assert event["command"] == expected, literal
+        assert event["unrecognized_payload"] is None, literal
+        assert event["raw_digest"] == hashlib.sha256(raw).hexdigest()
+
+
+def test_oversized_payload_is_too_large_not_a_crash(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §8.2(입력 크기 상한: 초과 payload는 `unrecognized_payload{reason: too_large}`, rc 0, 패닉 없음; digest는 전체 입력)."""
+    limit = hc.capabilities(af_bin, tmp_path, "claude")["limits"]["payload_bytes"]
+    head = b'{"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "'
+    raw = head + b"x" * (limit + 1 - len(head) - 4) + b'"}}\n'
+    assert len(raw) == limit + 1
+    event = hc.normalize(af_bin, tmp_path, "claude", raw)
+    assert event["unrecognized_payload"] == {"reason": "too_large", "keys": []}
+    assert event["event"] == "unknown" and event["command"] is None
+    assert event["raw_digest"] == hashlib.sha256(raw).hexdigest()
+    at_limit = head + b"x" * (limit - len(head) - 4) + b'"}}\n'
+    assert len(at_limit) == limit
+    assert hc.normalize(af_bin, tmp_path, "claude", at_limit)["tool"]["class"] == "command"
+
+
+def test_output_lines_are_capped(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §2·R12 규칙 8(알려진 접두어 줄만, 개수 상한 — hook 출력이 무한히 커지지 않는다)."""
+    cap = hc.capabilities(af_bin, tmp_path, "claude")["limits"]["output_lines"]
+    stdout = "".join(f"status_json: {i}\n" for i in range(cap + 50))
+    payload = {
+        "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": "af status"},
+        "tool_response": {"stdout": stdout, "stderr": "", "interrupted": False, "isImage": False},
+    }
+    lines = hc.normalize(af_bin, tmp_path, "claude", payload)["output_lines"]
+    assert len(lines) == cap
+    assert lines[0] == {"prefix": "status_json", "text": "0"}

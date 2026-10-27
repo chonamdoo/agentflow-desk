@@ -144,3 +144,150 @@ def test_transcript_errors_classify_by_the_structured_error_field(af_bin: Path, 
         {"category": "server_error", "retry_after_s": None, "request_id": None, "observed_from": "transcript"},
         {"category": "unknown", "retry_after_s": None, "request_id": None, "observed_from": "transcript"},
     ]
+
+
+# --- §5 provider.error rules (ii)–(vi), v2.10.3 --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("result", "expected_error", "expected_cause"),
+    (
+        (_result("error_during_execution", True, None, error_status=429), "rate_limit", "provider_error"),
+        (_result("error_during_execution", True, None, error="rate_limit_error"), "rate_limit", "provider_error"),
+        (_result("success", True, "x", error="overloaded_error"), "overloaded", "provider_error"),
+        (_result("success", True, "x", error_status=529, error="rate_limit"), "overloaded", "provider_error"),
+        (_result("error_during_execution", True, None, error="context_limit"), "context_limit", "context_limit"),
+        (_result("error_max_turns", True, None, error_status=429), None, "max_turns"),
+        (_result("error_max_budget_usd", True, None, error="rate_limit"), None, "budget"),
+        (_result("error_during_execution", True, None), None, "unknown"),
+    ),
+    ids=(
+        "during-execution-429", "during-execution-kind", "success-error-kind", "status-wins",
+        "context-limit", "max-turns-is-a-cause", "budget-is-a-cause", "no-structured-field",
+    ),
+)
+def test_error_results_classify_by_structured_fields_regardless_of_subtype(
+    af_bin: Path, tmp_path: Path, result: dict, expected_error, expected_cause: str
+):
+    """원장 #318 — 유지(오류 result는 subtype과 무관하게 구조화 필드(`error_status`·`error`)로 `provider.error`를 만든다; 턴·예산 상한 subtype은 `worker.exited.cause`로만, 설계 §5 규칙 (ii))."""
+    out = hc.collect(af_bin, tmp_path, [result], "--exit-code", "1")
+    if expected_error is None:
+        assert out["provider_errors"] == []
+    else:
+        assert out["provider_errors"] == [
+            {"category": expected_error, "retry_after_s": None, "request_id": None, "observed_from": "result"}
+        ]
+    assert out["exited"]["cause"] == expected_cause
+
+
+def test_consuming_categories_never_fall_to_unknown(af_bin: Path, tmp_path: Path):
+    """원장 #318 — 유지(소비 범주 `context_limit`·`max_output_tokens`·`invalid_output`은 adapter 소유 host 값 대응표로 보존 — `unknown`(비소비)으로 떨어지면 attempt 처분이 바뀐다, 설계 §5 규칙 (iii)).
+
+    The adapter's declared table equals the fixture; every listed host value
+    maps the same way through ``api_retry``, error results and transcript
+    API-error entries; unlisted values are ``unknown``.
+    """
+    table = hc.fixture("claude_error_kinds.json")
+    kinds, unmapped = table["kinds"], table["unmapped"]
+    assert hc.capabilities(af_bin, tmp_path, "claude")["provider_error_kinds"] == kinds
+    assert {"context_limit", "max_output_tokens", "invalid_output"} <= set(kinds.values())
+
+    values = [*kinds, *unmapped]
+    expected = [kinds.get(value, "unknown") for value in values]
+    retries = hc.collect(af_bin, tmp_path, [_retry(None, value) for value in values] + [_result()], "--exit-code", "0")
+    assert [e["category"] for e in retries["provider_errors"]] == expected
+    for value, category in zip(values, expected):
+        out = hc.collect(
+            af_bin, tmp_path, [_result("error_during_execution", True, None, error=value)], "--exit-code", "1"
+        )
+        assert [e["category"] for e in out["provider_errors"]] == [category], value
+
+    entries = [
+        {"type": "assistant", "isApiErrorMessage": True, "error": value, "timestamp": f"2026-10-27T10:{i:02d}:00Z",
+         "message": {"id": f"e{i}", "model": "<synthetic>", "role": "assistant", "content": []}}
+        for i, value in enumerate(values)
+    ]
+    path = tmp_path / "t.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries), "utf-8")
+    out = hc.transcript(af_bin, tmp_path, path, "2026-10-27T10:00:00Z", "2026-10-27T11:00:00Z")
+    assert [e["category"] for e in out["provider_errors"]] == expected
+
+
+ASSISTANT = {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "par"}]}}
+TORN = '{"type": "assistant", "message": {"id": "m2", "role": "assistant", "content": [{"type": "te'
+
+
+@pytest.mark.parametrize(
+    ("lines", "tail", "flags"),
+    (
+        ([ASSISTANT], "", ["--exit-code", "1"]),
+        ([], TORN, ["--exit-code", "1"]),
+        ([{"type": "system", "subtype": "init"}, ASSISTANT], TORN, ["--exit-code", "137"]),
+    ),
+    ids=("assistant-then-exit", "torn-last-line", "torn-after-assistant"),
+)
+def test_partial_response_without_a_result_is_response_incomplete(af_bin: Path, tmp_path: Path, lines, tail, flags):
+    """원장 해당 없음 — 설계 §5 provider.error 규칙 (iv)(assistant 응답이 시작됐는데 terminal result 없이 비정상 종료 — 잘린 마지막 줄 포함 — 는 `response_incomplete, observed_from: exit_code`, 비소비)."""
+    out = hc.collect(af_bin, tmp_path, lines, *flags, tail=tail)
+    assert out["provider_errors"] == [
+        {"category": "response_incomplete", "retry_after_s": None, "request_id": None, "observed_from": "exit_code"}
+    ]
+    assert out["exited"]["cause"] == "provider_error"
+
+
+@pytest.mark.parametrize(
+    ("lines", "tail", "flags", "cause"),
+    (
+        ([ASSISTANT], TORN, ["--signal", "15"], "signal"),
+        ([ASSISTANT], "", ["--signal", "9"], "signal"),
+        ([], "", ["--exit-code", "0"], "unknown"),
+        ([], "", ["--exit-code", "1"], "unknown"),
+        (["plain text on stdout", "HTTP 429"], "", ["--exit-code", "1"], "unknown"),
+        ([ASSISTANT], "", [], "unknown"),
+        ([ASSISTANT], "", ["--exit-code", "0"], "unknown"),
+        ([ASSISTANT, _result()], "", ["--exit-code", "1"], "unknown"),
+    ),
+    ids=(
+        "cancel-signal-torn", "timeout-signal", "empty-exit-0", "exit-code-only", "text-only",
+        "exit-unobserved", "assistant-exit-0", "result-then-exit-1",
+    ),
+)
+def test_cancel_empty_output_and_bare_exit_codes_make_no_provider_error(
+    af_bin: Path, tmp_path: Path, lines, tail, flags, cause: str
+):
+    """원장 해당 없음 — 설계 §5 provider.error 규칙 (iv)(v)(제어기 cancel·timeout(signal)·정상 빈 출력·스트림 없는 exit code 단독은 `provider.error`를 만들지 않는다 — crash를 비소비로 오분류하지 않음)."""
+    out = hc.collect(af_bin, tmp_path, lines, *flags, tail=tail)
+    assert out["provider_errors"] == []
+    assert out["exited"]["cause"] == cause
+
+
+def test_lone_surrogates_do_not_drop_result_events(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §5 규칙 (vi)(collect 진입점도 짝 없는 surrogate를 U+FFFD로 치환 — `error_max_turns`의 cause·subtype이 보존된다)."""
+    line = '{"type": "result", "subtype": "error_max_turns", "is_error": true, "num_turns": 9, "result": "x \\udc00"}'
+    out = hc.collect(af_bin, tmp_path, [line], "--exit-code", "1")
+    assert out["exited"]["cause"] == "max_turns"
+    assert out["exited"]["result_subtype"] == "error_max_turns"
+    assert out["exited"]["num_turns"] == 9
+    retry = '{"type": "system", "subtype": "api_retry", "error_status": 429, "error": "rate_limit \\ud800"}'
+    out = hc.collect(af_bin, tmp_path, [retry], "--exit-code", "1")
+    assert [e["category"] for e in out["provider_errors"]] == ["rate_limit"]
+
+
+@pytest.mark.parametrize(("delay_ms", "seconds"), ((30000, 30), (999, 1), (1000, 1), (1001, 2), (0, 0)))
+def test_retry_delay_milliseconds_become_seconds(af_bin: Path, tmp_path: Path, delay_ms: int, seconds: int):
+    """원장 해당 없음 — 설계 §5 `provider.error.retry_after_s`(Claude `api_retry.retry_delay_ms`는 ms — 올림한 초로 변환, ms를 그대로 초로 쓰지 않는다)."""
+    out = hc.collect(af_bin, tmp_path, [_retry(429, "rate_limit", delay_ms)], "--exit-code", "1")
+    assert out["provider_errors"][0]["retry_after_s"] == seconds
+
+
+def test_oversized_stream_is_too_large_not_a_crash(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §8.2(입력 크기 상한: 초과 stream은 관측 없음 + `too_large`, 패닉 없음, 추측 0)."""
+    limit = hc.capabilities(af_bin, tmp_path, "claude")["limits"]["payload_bytes"]
+    raw = (json.dumps(_retry(429, "rate_limit")) + "\n").encode()
+    raw += b" " * (limit + 1 - len(raw))
+    out = hc.body(hc.af(af_bin, tmp_path, "host", "collect", "--host", "claude", "--exit-code", "1", stdin=raw))
+    assert out["too_large"] is True
+    assert out["provider_errors"] == []
+    assert out["exited"]["cause"] == "unknown"
+    small = hc.collect(af_bin, tmp_path, [_retry(429, "rate_limit")], "--exit-code", "1")
+    assert small["too_large"] is False

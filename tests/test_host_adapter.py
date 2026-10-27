@@ -61,6 +61,12 @@ def test_adapter_capabilities_are_declared_per_role(af_bin: Path, tmp_path: Path
     assert claude["block_signal"] == "exit_2_stderr"
     assert claude["roles"]["reviewer"]["available"] is True
     assert claude["degraded_delta"] == []
+    for caps in (claude, generic):
+        limits = caps["limits"]
+        assert set(limits) == {"payload_bytes", "transcript_bytes", "output_lines"}
+        assert all(type(v) is int and v > 0 for v in limits.values())
+    assert isinstance(claude["provider_error_kinds"], dict) and claude["provider_error_kinds"]
+    assert generic["provider_error_kinds"] == {}
 
     assert generic["host"] == "generic"
     assert generic["registration"] == []
@@ -133,14 +139,18 @@ def _result(subtype: str, is_error: bool = False) -> dict:
             (1, "provider_error", None, None, None),
         ),
         ([_result("a-new-subtype")], ["--exit-code", "0"], (0, "unknown", None, 4, 900)),
+        ([_result("success")], ["--exit-code", "1"], (1, "unknown", "success", 4, 900)),
+        ([_result("success")], [], (None, "unknown", "success", 4, 900)),
+        ([_result("success", True)], ["--exit-code", "0"], (0, "provider_error", "success", 4, 900)),
     ),
     ids=(
         "success", "max-turns", "budget", "structured", "during-execution", "signal-after-result",
         "signal", "no-result", "nothing", "provider", "unknown-subtype",
+        "success-but-exit-1", "success-exit-unobserved", "success-is-error",
     ),
 )
 def test_worker_exit_cause_is_normalized_from_result_subtype_and_signal(af_bin: Path, tmp_path: Path, lines, flags, expected):
-    """원장 해당 없음 — 설계 §5 `worker.exited`·product-gaps G-P3(종료 원인 정규화: result subtype·signal·provider 관측; exit code 0만으로 `completed`가 아니다)."""
+    """원장 해당 없음 — 설계 §5 `worker.exited`·product-gaps G-P3(종료 원인 정규화: result subtype·signal·provider 관측; `completed`는 result `success` ∧ 관측된 exit 0일 때만 — 어긋나거나 exit 미관측이면 `unknown`, v2.10.3)."""
     out = hc.collect(af_bin, tmp_path, lines, *flags)
     exited = out["exited"]
     assert set(exited) == {"exit_code", "cause", "result_subtype", "num_turns", "duration_api_ms"}

@@ -31,6 +31,7 @@ HOST_EVENT_KEYS = {
     "session_id",
     "agent_id",
     "permission_mode",
+    "transcript_path",
     "attribution",
     "unrecognized_payload",
     "raw_digest",
@@ -73,8 +74,8 @@ def normalize(af_bin: Path, cwd: Path, host: str, payload, *, extra_env: dict | 
     return body(af(af_bin, cwd, "host", "normalize", "--host", host, stdin=raw, extra_env=extra_env))
 
 
-def collect(af_bin: Path, cwd: Path, lines: list, *extra: str, host: str = "claude") -> dict:
-    raw = "".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines)
+def collect(af_bin: Path, cwd: Path, lines: list, *extra: str, host: str = "claude", tail: str = "") -> dict:
+    raw = "".join((line if isinstance(line, str) else json.dumps(line)) + "\n" for line in lines) + tail
     return body(af(af_bin, cwd, "host", "collect", "--host", host, *extra, stdin=raw.encode()))
 
 
