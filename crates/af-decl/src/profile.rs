@@ -695,7 +695,7 @@ pub struct Source {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Resolved {
     pub id: String,
-    /// `catalog` (embedded kit profile) or `custom` (`.agent-flow/profiles/<id>.yaml`).
+    /// `project` (`.agent-flow/profiles/<id>.yaml`) or `catalog` (embedded kit profile).
     pub source: &'static str,
     pub path: String,
     /// sha256 of the profile file's raw bytes.
@@ -709,29 +709,20 @@ pub fn no_such_profile(id: &str) -> String {
     format!("no such profile '{id}' (catalog or .agent-flow/profiles/{id}.yaml)")
 }
 
-/// Resolve profile `id`: exactly one of the catalog or a custom file, then
-/// the overrides in order (`local`, then `stack_local`).
+/// Resolve profile `id` (design §32.7): the project file
+/// `.agent-flow/profiles/<id>.yaml` when it exists (install's editable copy
+/// of the catalog, or a custom profile), otherwise the embedded catalog;
+/// then the overrides in order (`local`, then `stack_local`).
 pub fn resolve(
     id: &str,
     catalog: Option<Source>,
-    custom: Option<Source>,
+    project: Option<Source>,
     local: Option<Source>,
     stack_local: Option<Source>,
 ) -> R<Resolved> {
-    let (source, base) = match (catalog, custom) {
-        (Some(_), Some(custom)) => {
-            return Err(DeclError::at(
-                &custom.label,
-                1,
-                "",
-                format_args!(
-                    "profile '{id}' is a catalog profile; a custom profile cannot shadow it \
-                     (use {id}.local.yaml to override it)"
-                ),
-            ));
-        }
-        (Some(c), None) => ("catalog", c),
-        (None, Some(c)) => ("custom", c),
+    let (source, base) = match (project, catalog) {
+        (Some(p), _) => ("project", p),
+        (None, Some(c)) => ("catalog", c),
         (None, None) => return Err(DeclError::bare(no_such_profile(id))),
     };
     let mut cx = Cx::new();

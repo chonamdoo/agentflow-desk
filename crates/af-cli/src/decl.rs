@@ -6,8 +6,9 @@
 //! - `check <kind> <path>`: one file through the strict loader and its schema
 //!   (`profile`, `profile-local`, `team`, `skills-local`, `stacks-local`,
 //!   `skills-staging`, `stacks-staging`, or `yaml` for structure only).
-//! - `profile <id> [--stack <id>]`: the catalog or custom profile of the
-//!   checkout with its `.local.yaml` overrides merged.
+//! - `profile <id> [--stack <id>]`: the checkout's `.agent-flow/profiles/<id>.yaml`
+//!   (`project`) or else the embedded catalog (`catalog`), with its
+//!   `.local.yaml` overrides merged (§32.7).
 //! - `stacks`: the checkout's stack declaration (team ∪ `stacks.local.yaml`)
 //!   checked as a set, with the staging entry count and the declaration digest.
 
@@ -172,14 +173,14 @@ fn resolve_profile(root: &Path, id: &str, stack: Option<&str>) -> Result<Resolve
         bytes: bytes.to_vec(),
     });
     let dir = root.join(".agent-flow").join("profiles");
-    let custom = read_optional(&dir.join(format!("{id}.yaml")))?;
+    let project = read_optional(&dir.join(format!("{id}.yaml")))?;
     let local = read_optional(&dir.join(format!("{id}.local.yaml")))?;
     let stack_local = match stack {
         Some(s) if is_name(s) => read_optional(&dir.join(format!("{id}@{s}.local.yaml")))?,
         Some(s) => return Err(DeclError::bare(format_args!("'{s}' is not a stack id"))),
         None => None,
     };
-    profile::resolve(id, catalog, custom, local, stack_local)
+    profile::resolve(id, catalog, project, local, stack_local)
 }
 
 fn profile_view(id: &str, stack: Option<&str>) -> Outcome {
