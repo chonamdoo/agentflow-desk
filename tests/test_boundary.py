@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import dataclasses
+import os
+import shlex
 import shutil
+import subprocess
 import uuid
 from pathlib import Path
 
@@ -17,6 +20,8 @@ from sandbox_helpers import (
     replace_symlink_op,
     rm_op,
     run_ops,
+    base_env,
+    exec_args,
     sandbox_run,
     snapshot,
     symlink_op,
@@ -200,14 +205,21 @@ def test_provider_sandbox_protects_host_symlink_names_and_resolved_targets(
         assert target.exists() is target_exists
 
 
-def _assert_refused(af_bin: Path, layout: Layout, profile: str, parents: tuple[Path, ...], what: str):
+def _assert_refused(
+    af_bin: Path,
+    layout: Layout,
+    profile: str,
+    parents: tuple[Path, ...],
+    what: str,
+    message: str = "protected_target_writable",
+):
     marker = layout.root / "fixture-ran"
     result = sandbox_run(
         af_bin, profile, layout, ["/bin/sh", "-c", f"printf ran > '{marker}'"], protect_parents=parents
     )
     assert result.returncode == 2, (what, result.returncode, result.stdout, result.stderr)
     assert result.stdout == ""
-    assert "protected_target_writable" in result.stderr, (what, result.stderr)
+    assert message in result.stderr, (what, result.stderr)
     assert not marker.exists(), "nothing may run after the refusal"
 
 
@@ -303,3 +315,96 @@ def test_protected_target_under_dev_shm_is_refused(af_bin: Path, layout: Layout,
         _assert_refused(af_bin, layout, profile, (layout.home,), "/dev/shm")
     finally:
         shutil.rmtree(target, ignore_errors=True)
+
+
+@pytest.mark.parametrize("suffix", ("/", "/."), ids=("trailing-slash", "trailing-dot"))
+@pytest.mark.parametrize("profile", PROFILES)
+def test_protected_link_to_a_regular_file_with_a_directory_suffix_is_refused(
+    af_bin: Path, layout: Layout, profile: str, suffix: str
+):
+    """원장 #321 — 유지(trailing slash·마지막 `/.`의 디렉터리 요구를 보존: 일반 파일이면 ENOTDIR → 해석 오류로 거부 — 설계 §9 v2.10.3 (e)).
+
+    ``HOME/.claude -> outside/fixture-file/`` (or ``…/fixture-file/.``) does
+    not resolve for the kernel because ``fixture-file`` is a regular file.
+    Repeated slashes elsewhere are ignored as the kernel ignores them
+    (control: ``outside//fixture-dir`` launches).
+    """
+    regular = layout.outside / "fixture-file"
+    regular.write_text("{}", "utf-8")
+    (layout.home / ".claude").symlink_to(f"{regular}{suffix}")
+    _assert_refused(af_bin, layout, profile, (layout.home,), suffix, "protected_target_unresolvable")
+    (layout.home / ".claude").unlink()
+    (layout.outside / "fixture-dir").mkdir()
+    (layout.home / ".claude").symlink_to(f"{layout.outside}//fixture-dir//")
+    result = sandbox_run(af_bin, profile, layout, ["/bin/true"], protect_parents=(layout.home,))
+    assert result.returncode == 0, result.stderr
+
+
+def _user_namespace_mounts() -> str | None:
+    """None when ``unshare -Urm`` + ``mount --bind`` work here, else the reason."""
+    if not Path("/usr/bin/unshare").exists():
+        return "unshare is not installed"
+    probe = subprocess.run(
+        ["/usr/bin/unshare", "-Urm", "/bin/sh", "-c", "mount --bind / /mnt 2>&1 || mount --bind /tmp /tmp"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    if probe.returncode != 0:
+        return f"user-namespace bind mount unavailable: {probe.stdout.strip() or probe.stderr.strip()}"
+    return None
+
+
+def _run_with_bind(af_bin: Path, layout: Layout, profile: str, source: Path, target: Path, argv: list[str]):
+    args = exec_args(af_bin, profile, layout, argv, protect_parents=(layout.home,))
+    script = f"mount --bind {shlex.quote(str(source))} {shlex.quote(str(target))} && exec {shlex.join(args)}"
+    return subprocess.run(
+        ["/usr/bin/unshare", "-Urm", "/bin/sh", "-c", script],
+        cwd=layout.root,
+        env=base_env(layout),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("arrangement", ("protected_onto_scratch", "protected_subdir_onto_scratch", "scratch_onto_protected"))
+@pytest.mark.parametrize("profile", PROFILES)
+def test_bind_mount_aliases_cannot_hide_overlap_with_the_writable_set(
+    af_bin: Path, layout: Layout, profile: str, arrangement: str
+):
+    """원장 #321·#197 — 유지(포함 관계는 경로 문자열이 아니라 객체 동일성 `(st_dev, st_ino)`·마운트 기준 경로로 판정 — bind mount 별칭으로 중첩을 숨길 수 없다, 설계 §9 v2.10.3 (e)).
+
+    Inside a user + mount namespace (``unshare -Urm``):
+    protected_onto_scratch: ``HOME/.claude`` is bind-mounted onto scratch;
+    protected_subdir_onto_scratch: ``HOME/.claude/fixture-sub`` is
+    bind-mounted onto scratch (a writable root inside the protected
+    directory); scratch_onto_protected: scratch is bind-mounted onto
+    ``HOME/.claude``. Every case is refused before anything runs; an
+    unrelated bind still launches (control).
+    """
+    reason = _user_namespace_mounts()
+    if reason is not None:
+        pytest.skip(reason)
+    claude = layout.home / ".claude"
+    claude.mkdir()
+    (claude / "settings.json").write_text("{}", "utf-8")
+    (claude / "fixture-sub").mkdir()
+    source, target = {
+        "protected_onto_scratch": (claude, layout.scratch),
+        "protected_subdir_onto_scratch": (claude / "fixture-sub", layout.scratch),
+        "scratch_onto_protected": (layout.scratch, claude),
+    }[arrangement]
+    marker = layout.root / "fixture-ran"
+    result = _run_with_bind(af_bin, layout, profile, source, target, ["/bin/sh", "-c", f"printf ran > '{marker}'"])
+    assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
+    assert "protected_target_writable" in result.stderr, result.stderr
+    assert not marker.exists()
+    assert (claude / "settings.json").read_text("utf-8") == "{}"
+
+    unrelated = layout.outside / "fixture-unrelated"
+    unrelated.mkdir()
+    control = _run_with_bind(af_bin, layout, profile, unrelated, layout.leader, ["/bin/true"])
+    assert control.returncode == 0, control.stderr
