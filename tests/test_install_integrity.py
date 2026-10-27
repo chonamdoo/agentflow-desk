@@ -527,3 +527,174 @@ def test_kit_json_records_build_provenance_and_the_origin_version(af_bin: Path, 
     commit = kit["kit"]["build"]["commit"]
     assert commit is None or (len(commit) == 40 and all(c in "0123456789abcdef" for c in commit.lower()))
     assert kit["kit_origin"]["version"] == workspace_version(repo)
+
+
+# --- review round 2 (Codex re-review) -----------------------------------------------
+
+def _allocated(path: Path, ws: str) -> dict:
+    return lf.rec("ws.allocated", {"ws": ws, "kind": "integration", "path": str(path), "branch": f"af/{ws}",
+                                   "base_oid": lf.SHA_A})
+
+
+def test_abort_from_a_linked_checkout_reaches_only_the_run_of_that_checkout(af_bin: Path, leader: Path,
+                                                                            home: Path, tmp_path: Path):
+    """원장 #371 — 유지(linked checkout의 abort는 ledger가 그 checkout에 배정한 자기 run만; 다른 run·고아 claim은 쓰기 0 rc 2 — #372·INV-8; 저장소 전체 대상은 leader에서만)."""
+    ih.ok_install(af_bin, leader, home)
+    wt_a = ih.linked_worktree(leader, tmp_path / "int-a", "wt-a").resolve()
+    run_a, run_b, orphan = lf.run_id(11), lf.run_id(12), lf.run_id(13)
+    ledger_a = lf.write_run(leader / ".git", run_a, lf.base_run() + [_allocated(wt_a, "int-a")])
+    ledger_b = lf.write_run(leader / ".git", run_b, lf.base_run() + [_allocated(tmp_path / "int-b", "int-b")])
+    claims = {}
+    for run in (run_a, run_b, orphan):
+        claims[run] = leader / ".agent-flow" / "runs" / run / "active"
+        claims[run].parent.mkdir(parents=True)
+        claims[run].write_text("{}")
+    before = ih.tree_state(leader)
+    for run in (run_b, orphan):
+        refused = ih.run(af_bin, "abort", "--run", run, cwd=wt_a, home=home)
+        assert refused.returncode == 2, refused.stdout
+        assert "not the run of this checkout" in refused.stderr
+        assert ih.tree_state(leader) == before
+    own = ih.run(af_bin, "abort", "--run", run_a, cwd=wt_a, home=home)
+    assert own.returncode == 0, own.stderr
+    assert lf.read_records(ledger_a)[-1]["type"] == "run.aborted" and not claims[run_a].exists()
+    assert lf.read_records(ledger_b)[-1]["type"] != "run.aborted" and claims[run_b].exists()
+    for run in (run_b, orphan):
+        assert ih.run(af_bin, "abort", "--run", run, cwd=leader, home=home).returncode == 0
+        assert not claims[run].exists()
+
+
+def test_concurrent_aborts_record_once_and_both_succeed(af_bin: Path, leader: Path, home: Path):
+    """원장 해당 없음 — 설계 §6 `abort`(multi r1 멱등): claim 해제는 ledger lock 아래 run 종료와 직렬화 — 동시 abort 두 개는 레코드 1건·둘 다 rc 0."""
+    ih.ok_install(af_bin, leader, home)
+    for i in range(5):
+        run = lf.run_id(20 + i)
+        ledger = lf.write_run(leader / ".git", run, lf.base_run())
+        claim = leader / ".agent-flow" / "runs" / run / "active"
+        claim.parent.mkdir(parents=True)
+        claim.write_text("{}")
+        procs = [subprocess.Popen([str(af_bin), "abort", "--run", run], cwd=leader, env=ih.env(home),
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(2)]
+        results = [p.communicate(timeout=60) + (p.returncode,) for p in procs]
+        assert [r[2] for r in results] == [0, 0], results
+        actions = sorted(json.loads(r[0])["action"] for r in results)
+        assert actions == ["already_ended", "recorded"], actions
+        assert [r["type"] for r in lf.read_records(ledger)].count("run.aborted") == 1
+        assert not claim.exists()
+
+
+def _kill_install_at_plan_end(tmp_path: Path) -> str:
+    """A host tool that SIGKILLs the running install when its last plan step runs it."""
+    return _plan_hook(tmp_path, "kill -KILL $PPID")
+
+
+def test_recover_killed_after_moving_the_records_resumes_the_same_recovery(af_bin: Path, leader: Path,
+                                                                           home: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §14.1·§32.6(v2.10.4): recover는 첫 이동 전에 복구 세대·archive를 기록(write-ahead) — 이동 직후 실제 kill 뒤 일반 install은 rc 2, `--recover` 재실행이 같은 복구를 재개(같은 archive, 백업 덮어쓰기 없음)."""
+    ih.ok_install(af_bin, leader, home)
+    edited = b"---\nname: agent-flow\n---\n# edited before the damage\n"
+    (leader / SKILL_MD).write_bytes(edited)
+    earlier = leader / ".agent-flow" / "backups" / "2" / "skills" / "agent-flow" / "SKILL.md"
+    earlier.parent.mkdir(parents=True)
+    earlier.write_bytes(b"# an earlier backup of generation 2\n")
+    damaged = b"{damaged"
+    (ih.kit_dir(leader) / "kit.json").write_bytes(damaged)
+    killed = ih.install(af_bin, leader, home, "--recover", path=_kill_install_at_plan_end(tmp_path))
+    assert killed.returncode == -signal.SIGKILL, killed
+    assert (ih.kit_dir(leader) / "corrupt-1" / "kit.json").read_bytes() == damaged
+    assert (ih.kit_dir(leader) / "recover.json").is_file()
+    status = json.loads(ih.run(af_bin, "status", cwd=leader, home=home).stdout)
+    assert status["install"]["state"] == "recovery_pending"
+    plain = ih.install(af_bin, leader, home)
+    assert plain.returncode == 2 and "af install --recover" in plain.stderr
+    result = ih.install(af_bin, leader, home, "--recover")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (ih.kit_dir(leader) / "recover.json").exists()
+    assert not (ih.kit_dir(leader) / "corrupt-2").exists()
+    assert ih.kit_json(leader)["generation"] == 2
+    assert earlier.read_bytes() == b"# an earlier backup of generation 2\n"
+    backups = [p.read_bytes() for p in (leader / ".agent-flow" / "backups").rglob("*") if p.is_file()]
+    assert edited in backups
+    assert json.loads(ih.run(af_bin, "status", cwd=leader, home=home).stdout)["install"]["state"] == "installed"
+
+
+def test_recover_after_a_failed_toolchain_plan_resumes_the_same_recovery(af_bin: Path, leader: Path, home: Path):
+    """원장 해당 없음 — 설계 §32.6: 이동 뒤 계획 실패(toolchain 후보 거부)로 끝난 recover도 재실행이 같은 복구를 재개한다(세대·archive 유지)."""
+    ih.ok_install(af_bin, leader, home)
+    (ih.kit_dir(leader) / "kit-assets.json").write_bytes(b'{"version": 7}')
+    inside = leader / "tools" / "git"
+    inside.parent.mkdir()
+    inside.write_text("#!/bin/sh\necho fake\n")
+    inside.chmod(0o755)
+    failed = ih.install(af_bin, leader, home, "--recover", "--toolchain", f"git={inside}")
+    assert failed.returncode == 2 and "inside" in failed.stderr
+    recovery = json.loads((ih.kit_dir(leader) / "recover.json").read_text())
+    assert recovery["archive"] == "corrupt-1" and recovery["generation"] == 2
+    result = ih.install(af_bin, leader, home, "--recover")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ih.kit_json(leader)["generation"] == 2
+    assert (ih.kit_dir(leader) / "corrupt-1" / "kit-assets.json").read_bytes() == b'{"version": 7}'
+    assert not (ih.kit_dir(leader) / "corrupt-2").exists()
+
+
+@pytest.mark.parametrize("damage", ("bytes", "mode", "owner"))
+def test_a_damaged_binary_alone_is_restored_by_recover(af_bin: Path, leader: Path, home: Path, damage: str):
+    """원장 해당 없음 — 설계 §14.1·§32.6: 기록은 정상이고 설치 바이너리만 손상(digest·mode·owner)이어도 `--recover` 대상 — 같은 바이트라도 mode·owner를 복원하고, commit 전에 verify_binary와 같은 검증을 통과한다."""
+    ih.ok_install(af_bin, leader, home)
+    binary = ih.installed_binary(leader)
+    if damage == "bytes":
+        binary.write_bytes(binary.read_bytes() + b"\0")
+    elif damage == "mode":
+        binary.chmod(0o775)
+    else:
+        os.chown(binary, 4242, -1)
+    refused = ih.install(af_bin, leader, home)
+    assert refused.returncode == 2 and "--recover" in refused.stderr
+    ih.ok_install(af_bin, leader, home, "--recover")
+    status = json.loads(ih.run(af_bin, "status", cwd=leader, home=home).stdout)["install"]
+    assert status["binary"] == "verified" and status["hook_integrity"] == {"state": "ok"}
+    st = binary.stat()
+    assert st.st_mode & 0o777 == 0o755 and st.st_uid == os.geteuid()
+    assert binary.read_bytes() == af_bin.read_bytes()
+
+
+def test_a_forged_journal_intent_never_proves_ownership(af_bin: Path, leader: Path, home: Path):
+    """원장 #157 — 유지(세탁 금지: journal 의도는 허용 경로·세대 관계·이 origin의 내장 자산 digest일 때만 소유 증명 — 위조 의도로 사용자 편집을 백업 없이 덮지 않는다)."""
+    ih.ok_install(af_bin, leader, home)
+    edit = b"# the user's edit\n"
+    (leader / SKILL_MD).write_bytes(edit)
+    journal = ih.kit_dir(leader) / "install.journal.json"
+    receipt_digest = ih.receipt(leader)["files"][SKILL_MD]
+    journal.write_text(json.dumps({"generation": 2, "state": "started", "started": "t", "steps": [
+        {"path": SKILL_MD, "old_digest": receipt_digest, "new_digest": _digest(edit)}]}))
+    ih.ok_install(af_bin, leader, home)
+    backups_dir = leader / ".agent-flow" / "backups"
+    backups = [p.read_bytes() for p in backups_dir.rglob("*") if p.is_file()] if backups_dir.exists() else []
+    assert (leader / SKILL_MD).read_bytes() == edit or edit in backups
+
+    binary = ih.installed_binary(leader)
+    planted = binary.read_bytes() + b"\0planted"
+    binary.write_bytes(planted)
+    journal.write_text(json.dumps({"generation": 99, "state": "started", "started": "t", "steps": [
+        {"path": BINARY_REL, "old_digest": None, "new_digest": _digest(planted)}]}))
+    refused = ih.install(af_bin, leader, home)
+    assert refused.returncode == 2 and "managed binary differs from the record" in refused.stderr
+    assert "ignoring an unfinished journal of generation 99" in refused.stdout
+    assert binary.read_bytes() == planted
+
+
+def test_staging_leftovers_of_a_killed_install_are_removed_by_the_next_install(af_bin: Path, leader: Path,
+                                                                               home: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.6: 실제 kill(RLIMIT_FSIZE) 뒤 남은 `*.af-staging.*`는 다음 install이 lease 아래에서 정리한다(이름 패턴·위치로 확정되는 것만)."""
+    origin = _variant(af_bin, tmp_path / "b" / "af", b"B")
+    killed = subprocess.run([str(origin), "install"], cwd=leader, env=ih.env(home), capture_output=True,
+                            text=True, timeout=60, preexec_fn=_limited(1 << 20))
+    assert killed.returncode == -signal.SIGXFSZ
+    leftovers = [p for p in leader.rglob("*") if ".af-staging." in p.name]
+    assert leftovers
+    lookalike = leader / ".agent-flow" / "notes.af-staging.txt"
+    lookalike.parent.mkdir(parents=True, exist_ok=True)
+    lookalike.write_text("mine")
+    result = ih.ok_install(af_bin, leader, home)
+    assert [p for p in leader.rglob("*") if ".af-staging." in p.name] == [lookalike]
+    assert "removed staging leftover" in result.stdout
