@@ -86,14 +86,16 @@ def test_tests_requires_python_matches_ci_minimum_job(repo):
     assert "3.11" in supported
 
     ci = _workflows(repo)["ci.yml"]
-    jobs = ci["jobs"]
+    # Check names are the job display names (GitHub job ids cannot contain ".").
+    by_name = {job.get("name", key): job for key, job in ci["jobs"].items()}
     expected = {"python-minimum": "3.11", "pytest-3.12": "3.12", "pytest-3.13": "3.13"}
     for job_name, version in expected.items():
-        assert job_name in jobs, job_name
-        job = jobs[job_name]
+        assert job_name in by_name, job_name
+        job = by_name[job_name]
         assert _job_python(job) == [version], job_name
         assert _runs_pytest(job), job_name
         assert "build-linux-x64" in job.get("needs", []), job_name
+    assert "python-minimum" in ci["jobs"], "the required minimum job keeps its id"
 
 
 PT_INTERP = 3
