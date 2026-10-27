@@ -104,7 +104,10 @@ fi
 
 tarball="af-$version-$TARGET.tar.gz"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT INT TERM HUP
+trap 'rm -rf "$work"' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 curl -fsSL -o "$work/$tarball" "$base_url/$tarball" || die 1 "download failed: $base_url/$tarball"
 curl -fsSL -o "$work/SHA256SUMS" "$base_url/SHA256SUMS" || die 1 "download failed: $base_url/SHA256SUMS"
@@ -118,19 +121,37 @@ mkdir "$work/x"
 tar -xzf "$work/$tarball" -C "$work/x" af || die 1 "tarball does not contain af"
 [ -f "$work/x/af" ] && [ ! -h "$work/x/af" ] || die 1 "af in the tarball is not a regular file"
 
+# Verify the extracted binary before anything under the prefix changes.
+chmod 0755 "$work/x/af"
+reported=$("$work/x/af" --version) ||
+    die 1 "release binary failed to report its version (a noexec TMPDIR also causes this)"
+[ "$reported" = "af $version" ] || die 1 "release binary reports '$reported', expected 'af $version'"
+
 dest="$prefix/share/agent-flow/versions/$version"
 launcher="$prefix/bin/agent-flow-kit"
-if [ -e "$launcher" ] && [ ! -h "$launcher" ]; then
+if [ -h "$launcher" ] && [ -d "$launcher" ]; then
+    die 2 "refusing to replace a symlink to a directory at $launcher"
+elif [ -e "$launcher" ] && [ ! -h "$launcher" ]; then
     die 2 "refusing to replace a non-symlink at $launcher"
 fi
-mkdir -p "$dest" "$prefix/bin"
-cp "$work/x/af" "$dest/.af.$$"
-chmod 0755 "$dest/.af.$$"
-mv -f "$dest/.af.$$" "$dest/af"
-ln -sfn "$dest/af" "$launcher"
+if [ -h "$dest/af" ]; then
+    die 2 "refusing to use a symlink at $dest/af"
+elif [ -e "$dest/af" ]; then
+    # Release versions are immutable: an existing install must be byte-identical.
+    cmp -s "$work/x/af" "$dest/af" ||
+        die 1 "$dest/af already exists with different bytes; refusing to replace version $version"
+else
+    mkdir -p "$dest"
+    cp "$work/x/af" "$dest/.af.$$"
+    chmod 0755 "$dest/.af.$$"
+    cmp -s "$work/x/af" "$dest/.af.$$" || { rm -f "$dest/.af.$$"; die 1 "copy to $dest failed"; }
+    mv -f "$dest/.af.$$" "$dest/af"
+fi
 
-reported=$("$dest/af" --version) || die 1 "installed binary failed to report its version"
-[ "$reported" = "af $version" ] || die 1 "installed binary reports '$reported', expected 'af $version'"
+# Switch the launcher only after the versioned binary is in place.
+mkdir -p "$prefix/bin"
+ln -s "$dest/af" "$prefix/bin/.agent-flow-kit.$$"
+mv -f "$prefix/bin/.agent-flow-kit.$$" "$launcher"
 
 echo "installed agent-flow-kit $version: $launcher -> $dest/af"
 case ":${PATH:-}:" in
