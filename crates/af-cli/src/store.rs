@@ -201,9 +201,11 @@ impl RunDir {
                     target,
                     AtFlags::empty(),
                 ) {
-                    // Another process created this name first; the caller
-                    // looks again and repairs or judges what is there.
-                    Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                    Ok(()) => {}
+                    // Another process created this name first. Linking our
+                    // temporary to the other name would pin a second inode,
+                    // so stop: the caller looks again and links the survivor.
+                    Err(rustix::io::Errno::EXIST) => break,
                     Err(errno) => return Err(errno.into()),
                 }
                 if stop_after_first_link {
@@ -306,6 +308,27 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 2, "{names:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_creator_that_loses_the_anchor_race_does_not_pin_a_second_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("af-store-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000002";
+        let dir_path = root.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+
+        // The winner linked only the anchor so far; the loser saw no names
+        // and runs its own creation.
+        dir.create_lock_names(true).unwrap();
+        dir.create_lock_names(false).unwrap();
+        drop(dir.lock().unwrap());
+        let anchor = std::fs::metadata(dir_path.join(LOCK_ANCHOR)).unwrap();
+        let lock = std::fs::metadata(dir_path.join(LOCK)).unwrap();
+        assert_eq!(anchor.ino(), lock.ino());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
