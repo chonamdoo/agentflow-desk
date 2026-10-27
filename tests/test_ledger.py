@@ -511,8 +511,8 @@ def test_other_run_corruption_never_changes_this_runs_decision(af_bin: Path, rep
         assert body == reference, damage.__name__
         os.chmod(ledger_b.parent, 0o700)
 
-    lock_b = lf.run_dir(common, run_b) / "ledger.lock"
-    with open(lock_b, "a+b") as handle:
+    lock_b = lf.make_lock(lf.run_dir(common, run_b))
+    with open(lock_b, "r+b") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         result = _continue(af_bin, repo, run_a)
     assert result.returncode == 2, result.stderr
@@ -620,9 +620,8 @@ def test_continue_recomputes_after_losing_the_cas_race(af_bin: Path, repo: Path)
     run = lf.run_id(1)
     common = _common(repo)
     ledger = lf.write_run(common, run, PROVIDER_BLOCKED_RUN)
-    lock = lf.run_dir(common, run) / "ledger.lock"
-    with open(lock, "a+b") as handle:
-        os.chmod(lock, 0o600)
+    lock = lf.make_lock(lf.run_dir(common, run))
+    with open(lock, "r+b") as handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         proc = subprocess.Popen([str(af_bin), "continue", "--run", run], cwd=repo, env=_env(repo),
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1145,3 +1144,63 @@ def test_replay_names_the_running_and_the_pinned_kit_version(af_bin: Path, repo:
     _, body = _final(af_bin, repo, lf.base_run())
     root = Path(__file__).resolve().parent.parent
     assert body["kit_version"] == {"running": workspace_version(root), "pinned": "2.0.0-alpha.0"}
+
+
+def _replace_lock(directory: Path, how: str) -> None:
+    lock = directory / "ledger.lock"
+    if how == "delete_and_recreate":
+        lock.unlink()
+        lock.write_bytes(b"")
+    elif how == "delete_only":
+        lock.unlink()
+    elif how == "rename_over":
+        fresh = directory / "fresh.tmp"
+        fresh.write_bytes(b"")
+        os.replace(fresh, lock)
+    elif how == "symlink":
+        target = directory / "elsewhere.lock"
+        target.write_bytes(b"")
+        lock.unlink()
+        lock.symlink_to(target)
+    elif how == "anchor_replaced":
+        anchor = directory / "ledger.lock.anchor"
+        anchor.unlink()
+        anchor.write_bytes(b"")
+    os.chmod(directory, 0o700)
+
+
+@pytest.mark.parametrize("held", [False, True], ids=["idle", "old_inode_held"])
+@pytest.mark.parametrize("how", ["delete_and_recreate", "delete_only", "rename_over", "symlink", "anchor_replaced"])
+def test_replaced_run_lock_is_never_trusted(af_bin: Path, repo: Path, how: str, held: bool):
+    """원장 #140 — 유지(lease는 inode 결속·교체 시 fail-closed): run lock 파일이 다른 inode로 바뀌면 `continue`는 그 lock을 믿지 않고 rc 1·쓰기 0.
+
+    The lock inode is pinned by its hard-link anchor (`ledger.lock.anchor`)
+    when `af` first creates it. After the lock is deleted, recreated,
+    renamed over, symlinked or its anchor swapped — whether or not a process
+    still holds the old inode — `continue` refuses to append.
+    """
+    run = lf.run_id(1)
+    common = _common(repo)
+    ledger = lf.write_run(common, run, PROVIDER_BLOCKED_RUN)
+    directory = ledger.parent
+    first = _continue(af_bin, repo, run)
+    assert first.returncode == 2, first.stderr
+    assert (directory / "ledger.lock.anchor").samefile(directory / "ledger.lock")
+    base = [{k: v for k, v in r.items() if k not in ("seq", "prev_hash", "hash", "run")}
+            for r in lf.read_records(ledger)]
+    lf.write_run(common, run, base + [lf.cost_call("c2"), lf.provider_error("c3")])
+    before = ledger.read_bytes()
+
+    old = open(directory / "ledger.lock", "r+b")
+    try:
+        if held:
+            fcntl.flock(old, fcntl.LOCK_EX)
+        _replace_lock(directory, how)
+        result = _continue(af_bin, repo, run)
+    finally:
+        old.close()
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    assert result.stdout == ""
+    assert "lock" in result.stderr
+    assert ledger.read_bytes() == before
+    assert not [p.name for p in directory.iterdir() if p.name.startswith(".")]

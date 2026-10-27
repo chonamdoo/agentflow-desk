@@ -109,6 +109,15 @@ def write_run(common: Path, run: str, records: list[dict]) -> Path:
     return ledger
 
 
+def make_lock(directory: Path) -> Path:
+    """Create the run lock as `af` does: `ledger.lock` and its hard-link anchor `ledger.lock.anchor`."""
+    lock = directory / "ledger.lock"
+    fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(fd)
+    os.link(lock, directory / "ledger.lock.anchor")
+    return lock
+
+
 def read_records(ledger: Path) -> list[dict]:
     return [json.loads(line) for line in ledger.read_bytes().splitlines()]
 
