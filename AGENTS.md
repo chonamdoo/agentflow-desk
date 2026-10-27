@@ -25,6 +25,7 @@
 - 손상·미지원 스키마를 빈 상태로 읽지 않는다. 복구 명령은 모든 blocked 상태에서 통과한다.
 - gate·hook 경로의 실행 파일은 설계 §13의 네 등급(kit 소유 — `af` 바이너리 하나와 그것이 생성한 host 실행 자산, 인터프리터 간접 없음: sha256 pin + 실행 전 검증 / host toolchain: install 시 경로 pin + digest 관측, 차단 없음(예외 없음) / 프로젝트 도구: 대상 sha의 lockfile로 provisioning, lock 없는 필수 gate는 profile 선언 조건부 PATH + self-import / provider CLI: 경로 pin + 버전·digest 기록) 중 하나로 분류돼 있어야 한다. 미분류 PATH 탐색·`npx @latest`는 금지.
 - 에이전트 자기 신고(marker, prose, `.finished` 마커)를 완료 증거로 쓰지 않는다.
+- 자유 문자열(SPEC 항목·plan·handoff·argv)은 append 전 공통 비밀 검사(`secret_shaped()`, 설계 §5·§13(d)) 없이 ledger에 넣지 않고, 들어간 뒤 마스킹하지 않는다(원문도 마스킹본도 0). run 중 policy 변경은 열거 키의 recorder `af policy override` fact뿐이며 pin 레코드는 불변이다(설계 §6).
 - 메모리 엔진·자동 승격·시작 시 recall을 코어에 넣지 않는다(`chonamdoo/agent-flow#316`).
 - 스킬을 배치(폴더)·profile 기본값으로 암묵 활성하지 않는다. 노드에 붙은 스킬은 제어기가 `render` 산출(안정 prefix)에 반드시 넣고 `render.emitted`로 기록하되, 그 fact는 완료 증거가 아니고 1단계 host 세션의 모델 도달은 채널 등급(`guaranteed|hook|offered`)으로 표시한다(설계 §8.3·§11, R14).
 - 탐지 결과·env·task 산문으로 run 중 profile·gate 집합을 바꾸지 않는다. 스택 pin은 `start` 1회(`bundle.pinned.profile.stacks[]`)이고 팀 선언이 있으면 env는 진단이며, 어느 스택의 gate를 돌리는지는 pin + 제어기가 기록한 `evidence.tree.changed_paths[]`만의 순수 함수(기본 `all`)다. 탐지기는 제안이고 기록하지 않는다(설계 §7.1·§9, R15).
