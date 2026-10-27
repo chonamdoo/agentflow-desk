@@ -14,6 +14,9 @@
 - INV-4 task당 running attempt ≤ 1. 새 attempt 전 이전 token 폐기 + 프로세스 종료 확인(제어기가 spawn한 attempt; 1단계 host 세션 attempt는 token 폐기만, 설계 §4.3).
 - INV-5 `tree_hash`가 대상 sha와 다른 evidence는 매핑에 쓰지 않는다.
 - INV-6 ledger는 append-only, `prev_hash` 체인.
+- INV-7 단일 소유: ws당 running attempt ≤ 1, checkout당 live binding ≤ 1(binding은 ledger의 투영, 소유 이전은 `continue --take-over`의 attempt 회전으로만), 귀속은 `(ws, attempt)`에서 유도되고 payload 라벨(`session_id`·`agent_id`·`cwd`)로 바뀌지 않는다(설계 §4.3·§5).
+- INV-8 run 소유 가변 상태(ledger·lock·claim·ws·archive·secret·cache)는 run별로 분리되고, 다른 run의 동작·손상·lock 점유는 이 run의 Decision 입력과 자기 ws 쓰기 허용을 바꾸지 않는다. run 사이 공유 입력은 설계 §4.3에 열거된 것뿐이다.
+- INV-9 모든 blocked·장애 상태는 resume-closed(`status`·`continue`·자기 git 동작으로 같은 run이 전진) 또는 고정 열거된 abort-only 중 하나이고, 환경 조치는 명시 범주다. 어느 층에서도 `.agent-flow/`·runtime root·중앙 ws 루트·`.git/` 아래 파일을 사람이 고치는 단계는 0이다(설계 §4.3·§14.1).
 
 ## 하지 않을 것
 
@@ -23,6 +26,7 @@
 - gate·hook 경로의 실행 파일은 설계 §13의 네 등급(kit 소유 — `af` 바이너리 하나와 그것이 생성한 host 실행 자산, 인터프리터 간접 없음: sha256 pin + 실행 전 검증 / host toolchain: install 시 경로 pin + digest 관측, 차단 없음(예외 없음) / 프로젝트 도구: 대상 sha의 lockfile로 provisioning, lock 없는 필수 gate는 profile 선언 조건부 PATH + self-import / provider CLI: 경로 pin + 버전·digest 기록) 중 하나로 분류돼 있어야 한다. 미분류 PATH 탐색·`npx @latest`는 금지.
 - 에이전트 자기 신고(marker, prose, `.finished` 마커)를 완료 증거로 쓰지 않는다.
 - 메모리 엔진·자동 승격·시작 시 recall을 코어에 넣지 않는다(`chonamdoo/agent-flow#316`).
+- host 종류·hook 유무에 따라 완료·경계 판정이 달라지는 코드 경로를 두지 않는다. host 보고값(exit code·usage·session id·`permission_mode`)과 호환 등급은 관측·표시이지 gate·run 허용의 입력이 아니다. hook·skill 등록은 host adapter가 정한 기계 로컬·untracked 위치에만 쓰고, 팀이 저장소로 공유하는 것은 host 무관 pin 파일 하나다(설계 §8.2·§13·§16).
 
 ## 측정
 
