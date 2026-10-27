@@ -3,11 +3,14 @@
 //! Stage 1a so far: `--version`, `kit assets --list`, `boundary
 //! --dump-constants`, `replay --run <id>` and the ledger half of `continue
 //! --run <id>` (it records `run.blocked`; observation, render and
-//! approval arrive with later stage-1 PRs). Arguments match exactly; there
+//! approval arrive with later stage-1 PRs), and the read-only host adapter
+//! views `af host normalize|collect|transcript|capabilities` (design §8.2).
+//! Arguments match exactly; there
 //! is no prefix abbreviation. Anything else is a usage error (exit 2) that
 //! writes nothing to stdout.
 #![forbid(unsafe_code)]
 
+mod host;
 mod store;
 
 use std::io::{self, Write};
@@ -22,7 +25,10 @@ use store::{AppendError, RunDir};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
-                     | af replay --run <uuidv7> | af continue --run <uuidv7>";
+                     | af replay --run <uuidv7> | af continue --run <uuidv7> \
+                     | af host normalize|capabilities --host <claude|generic> \
+                     | af host collect --host <h> [--exit-code N|--signal N] \
+                     | af host transcript --host <h> --transcript <path> --since <t> --until <t>";
 
 enum Command {
     Version,
@@ -30,6 +36,7 @@ enum Command {
     BoundaryDumpConstants,
     Replay(String),
     Continue(String),
+    Host(host::HostCommand),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -52,6 +59,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["boundary", "--dump-constants"] => Some(Command::BoundaryDumpConstants),
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
         ["continue", "--run", id] if is_uuidv7(id) => Some(Command::Continue((*id).to_owned())),
+        ["host", rest @ ..] => host::parse(rest).map(Command::Host),
         _ => None,
     }
 }
@@ -71,7 +79,9 @@ fn stub(command: &Command) -> String {
             out
         }
         Command::BoundaryDumpConstants => format!("{}\n", af_boundary::dump_constants_json()),
-        Command::Replay(_) | Command::Continue(_) => unreachable!("not a stub command"),
+        Command::Replay(_) | Command::Continue(_) | Command::Host(_) => {
+            unreachable!("not a stub command")
+        }
     }
 }
 
@@ -190,6 +200,7 @@ fn run(command: &Command) -> Outcome {
     match command {
         Command::Replay(run) => replay(run),
         Command::Continue(run) => continue_run(run),
+        Command::Host(command) => host::run(command),
         other => Ok((stub(other), 0)),
     }
 }

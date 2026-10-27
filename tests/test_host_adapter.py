@@ -37,7 +37,7 @@ def test_adapter_capabilities_are_declared_per_role(af_bin: Path, tmp_path: Path
         assert caps["roles"]["session"]["available"] is True
         for role in caps["roles"].values():
             assert set(role) == {"required", "optional", "available"}
-            assert role["available"] == set(role["required"]) <= set(caps["provides"])
+            assert role["available"] == (set(role["required"]) <= set(caps["provides"]))
 
     assert claude["host"] == "claude"
     assert claude["registration"] == [
