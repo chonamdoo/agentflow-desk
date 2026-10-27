@@ -119,3 +119,34 @@ fn damaged_staging_or_invalid_entry_is_never_rewritten() {
     assert!(!file.exists());
     fs::remove_dir_all(common).unwrap();
 }
+
+#[test]
+fn append_refuses_a_fifo_or_symlinked_runtime_root_like_read_does() {
+    // 원장 해당 없음 — 설계 §5(INV-8)·§32.7: 읽기와 쓰기가 같은 열기 규칙 — FIFO staging은 막히지 않고 오류, symlink `agent-flow`는 양쪽 다 오류.
+    let any = "0".repeat(64);
+    let common = scratch("fifo");
+    let file = staging::path(&common, Kind::Stacks);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &file,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    assert!(staging::read(&common, Kind::Stacks).is_err());
+    let result = staging::append(&common, Kind::Stacks, entry("a"), &any, |_| Ok(any.clone()));
+    assert!(matches!(result, Err(AppendError::Invalid(_))), "{result:?}");
+    fs::remove_dir_all(&common).unwrap();
+
+    let common = scratch("linked-root");
+    let elsewhere = scratch("linked-root-target");
+    std::os::unix::fs::symlink(&elsewhere, common.join("agent-flow")).unwrap();
+    assert!(staging::read(&common, Kind::Stacks).is_err());
+    let result = staging::append(&common, Kind::Stacks, entry("a"), &any, |_| Ok(any.clone()));
+    assert!(result.is_err());
+    assert!(fs::read_dir(&elsewhere).unwrap().next().is_none());
+    fs::remove_dir_all(&common).unwrap();
+    fs::remove_dir_all(&elsewhere).unwrap();
+}

@@ -74,29 +74,41 @@ fn line(value: &J) -> String {
 }
 
 fn read_bytes(path: &Path) -> Result<Vec<u8>, DeclError> {
-    std::fs::read(path).map_err(|e| {
-        DeclError::at(
-            &path.display().to_string(),
-            1,
-            "",
-            format_args!("cannot read: {e}"),
-        )
-    })
+    match read_optional(path)? {
+        Some(source) => Ok(source.bytes),
+        None => Err(DeclError::file(&path.display().to_string(), "no such file")),
+    }
 }
 
+/// A declaration file that may be absent. Absent means no entry at the path
+/// and no dangling symlink on the way to it: a symlink whose target is gone
+/// is damage, reported with its path, never read as "not declared" (which
+/// would silently fall back to the catalog or drop the declaration).
 fn read_optional(path: &Path) -> Result<Option<Source>, DeclError> {
+    let label = path.display().to_string();
+    match std::fs::metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(DeclError::file(&label, "not a regular file"));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            for ancestor in path.ancestors() {
+                let link =
+                    std::fs::symlink_metadata(ancestor).is_ok_and(|m| m.file_type().is_symlink());
+                if link && std::fs::metadata(ancestor).is_err() {
+                    return Err(DeclError::file(
+                        &ancestor.display().to_string(),
+                        "dangling symlink (its target does not exist)",
+                    ));
+                }
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(DeclError::file(&label, format_args!("cannot read: {e}"))),
+    }
     match std::fs::read(path) {
-        Ok(bytes) => Ok(Some(Source {
-            label: path.display().to_string(),
-            bytes,
-        })),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(DeclError::at(
-            &path.display().to_string(),
-            1,
-            "",
-            format_args!("cannot read: {e}"),
-        )),
+        Ok(bytes) => Ok(Some(Source { label, bytes })),
+        Err(e) => Err(DeclError::file(&label, format_args!("cannot read: {e}"))),
     }
 }
 
@@ -218,7 +230,15 @@ fn lookup(cx: &Cx, root: &Path, s: &Stack) -> Result<Resolved, DeclError> {
                     ));
                 }
                 Ok(_) => {}
-                Err(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => {
+                    let (node, path) = s.field(key);
+                    return Err(cx.err(
+                        node,
+                        &path,
+                        format_args!("'{value}': cannot inspect '{prefix}': {e}"),
+                    ));
+                }
             }
         }
     }
@@ -271,16 +291,17 @@ fn stacks_view() -> Outcome {
         (None, Some(l)) => (stacks::merge(&cx, &[], l).map_err(refused)?, true, vec![]),
         (None, None) => (Vec::new(), false, vec![]),
     };
+    // One resolution per stack: what was checked is what is reported.
     let mut resolved = Vec::new();
-    stacks::check_set(&cx, &final_stacks, &|s| lookup(&cx, &root, s).map(|_| ()))
-        .map_err(refused)?;
-    for s in &final_stacks {
-        let r = lookup(&cx, &root, s).map_err(refused)?;
+    stacks::check_set(&cx, &final_stacks, &mut |s| {
+        let r = lookup(&cx, &root, s)?;
         let mut entry = s.to_json();
         entry["digest"] = J::from(r.digest);
         entry["local_override_digest"] = json!(r.local_override_digest);
         resolved.push(entry);
-    }
+        Ok(())
+    })
+    .map_err(refused)?;
     let digest = stacks::declaration_digest(
         declared.as_deref().map(|d| (d, allow.as_slice())),
         local.as_ref(),

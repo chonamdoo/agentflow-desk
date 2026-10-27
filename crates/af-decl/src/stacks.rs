@@ -120,8 +120,12 @@ pub fn stack(cx: &Cx, node: &Node, path: &str) -> R<Stack> {
 
 /// A `stacks:` list (ids unique within it).
 pub fn stack_list(cx: &Cx, node: &Node, path: &str) -> R<Vec<Stack>> {
+    let items = seq(cx, node, path)?;
+    if items.is_empty() {
+        return Err(cx.err(node, path, "must not be empty"));
+    }
     let mut out: Vec<Stack> = Vec::new();
-    for (i, item) in seq(cx, node, path)?.iter().enumerate() {
+    for (i, item) in items.iter().enumerate() {
         let s = stack(cx, item, &index(path, i))?;
         if out.iter().any(|o| o.id == s.id) {
             let (n, p) = s.field("id");
@@ -241,7 +245,7 @@ fn cycle(stacks: &[Stack]) -> Option<Vec<String>> {
 
 /// Rules over the final stack set; `lookup` checks one stack against the
 /// checkout (profile exists, no symlink path component).
-pub fn check_set(cx: &Cx, stacks: &[Stack], lookup: &dyn Fn(&Stack) -> R<()>) -> R<()> {
+pub fn check_set(cx: &Cx, stacks: &[Stack], lookup: &mut dyn FnMut(&Stack) -> R<()>) -> R<()> {
     for (i, s) in stacks.iter().enumerate() {
         if let Some(first) = stacks[..i]
             .iter()
@@ -330,14 +334,14 @@ mod tests {
         let (cx, s) = stacks(
             "- {id: a, profile: p, root: x, depends_on: [b]}\n- {id: b, profile: p, root: y, depends_on: [a]}\n",
         );
-        let err = check_set(&cx, &s, &|_| Ok(())).unwrap_err();
+        let err = check_set(&cx, &s, &mut |_| Ok(())).unwrap_err();
         assert_eq!(
             err.to_string(),
             "t.yaml:1: stacks: depends_on cycle a -> b -> a"
         );
         let (cx, s) = stacks("- {id: a, profile: p, root: x, depends_on: [a]}\n");
         assert!(
-            check_set(&cx, &s, &|_| Ok(()))
+            check_set(&cx, &s, &mut |_| Ok(()))
                 .unwrap_err()
                 .to_string()
                 .ends_with("a -> a")

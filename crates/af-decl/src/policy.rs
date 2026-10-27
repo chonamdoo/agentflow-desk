@@ -12,7 +12,7 @@ use af_core::policy::{
 };
 use serde_json::Value as J;
 
-use crate::schema::{Cx, R, index, obj, one_of, positive, seq, uint};
+use crate::schema::{Cx, R, index, int_range, obj, one_of, positive, seq};
 use crate::yaml::{Node, Value};
 
 /// Every `policy.pinned` key (design §5).
@@ -80,12 +80,44 @@ pub struct Envelope {
     pub json: J,
 }
 
-fn number_or_null(cx: &Cx, node: &Node, path: &str) -> R<()> {
+const U32: u64 = u32::MAX as u64;
+const U64: u64 = i64::MAX as u64; // the largest integer the loader reads
+
+/// `(minimum, maximum)` of each integer policy key: the maximum is the range
+/// of its field in `af_core::policy::Limits`, the minimum its meaningful
+/// floor (a limit of 0 attempts, rounds, tokens or days is not a policy).
+pub fn int_bounds(key: &str) -> (u64, u64) {
+    match key {
+        "max_attempts"
+        | "review_rounds_max"
+        | "max_plan_submissions"
+        | "changed_paths_max"
+        | "stale_run_days"
+        | "max_node_invocations" => (1, U32),
+        "max_plan_revs"
+        | "max_revisions"
+        | "max_revision_acks"
+        | "max_schema_errors"
+        | "provider_retry.max"
+        | "verify.rerun_on_fail" => (0, U32),
+        "attempt.max_turns" | "render.max_tokens" => (1, U64),
+        "provider_retry.backoff_s" | "stale_lock_min_age_s" => (0, U64),
+        "override_max" => (1, U32),
+        other => unreachable!("{other} is not an integer policy key"),
+    }
+}
+
+fn bounded(cx: &Cx, node: &Node, path: &str, key: &str) -> R<u64> {
+    let (min, max) = int_bounds(key);
+    int_range(cx, node, path, min, max)
+}
+
+fn budget(cx: &Cx, node: &Node, path: &str) -> R<()> {
     match node.value {
         Value::Null => Ok(()),
-        Value::Int(i) if i >= 0 => Ok(()),
-        Value::Float(f) if f >= 0.0 => Ok(()),
-        _ => Err(cx.err(node, path, "expected a non-negative number or null")),
+        Value::Int(i) if i > 0 => Ok(()),
+        Value::Float(f) if f > 0.0 && f.is_finite() => Ok(()),
+        _ => Err(cx.err(node, path, "expected a positive number or null")),
     }
 }
 
@@ -93,23 +125,28 @@ fn policy_key(cx: &Cx, key: &str, node: &Node, path: &str) -> R<()> {
     match key {
         "max_node_invocations" => {
             if node.value != Value::Null {
-                uint(cx, node, path)?;
+                bounded(cx, node, path, key)?;
             }
         }
         "provider_retry" => {
             let o = obj(cx, node, path, &["max", "backoff_s"])?;
-            uint(cx, o.req(cx, "max")?, &o.at("max"))?;
+            bounded(cx, o.req(cx, "max")?, &o.at("max"), "provider_retry.max")?;
             for (i, item) in seq(cx, o.req(cx, "backoff_s")?, &o.at("backoff_s"))?
                 .iter()
                 .enumerate()
             {
-                uint(cx, item, &index(&o.at("backoff_s"), i))?;
+                bounded(
+                    cx,
+                    item,
+                    &index(&o.at("backoff_s"), i),
+                    "provider_retry.backoff_s",
+                )?;
             }
         }
         "verify" => {
             let o = obj(cx, node, path, &["rerun_on_fail", "stacks"])?;
             if let Some(n) = o.get("rerun_on_fail") {
-                uint(cx, n, &o.at("rerun_on_fail"))?;
+                bounded(cx, n, &o.at("rerun_on_fail"), "verify.rerun_on_fail")?;
             }
             if let Some(n) = o.get("stacks") {
                 one_of(cx, n, &o.at("stacks"), &["all", "affected"])?;
@@ -117,19 +154,29 @@ fn policy_key(cx: &Cx, key: &str, node: &Node, path: &str) -> R<()> {
         }
         "attempt" => {
             let o = obj(cx, node, path, &["max_turns", "budget_usd"])?;
-            positive(cx, o.req(cx, "max_turns")?, &o.at("max_turns"))?;
-            number_or_null(cx, o.req(cx, "budget_usd")?, &o.at("budget_usd"))?;
+            bounded(
+                cx,
+                o.req(cx, "max_turns")?,
+                &o.at("max_turns"),
+                "attempt.max_turns",
+            )?;
+            budget(cx, o.req(cx, "budget_usd")?, &o.at("budget_usd"))?;
         }
         "render" => {
             let o = obj(cx, node, path, &["max_tokens"])?;
-            positive(cx, o.req(cx, "max_tokens")?, &o.at("max_tokens"))?;
+            bounded(
+                cx,
+                o.req(cx, "max_tokens")?,
+                &o.at("max_tokens"),
+                "render.max_tokens",
+            )?;
         }
         "model" => {
             let o = obj(cx, node, path, &["fallback"])?;
             one_of(cx, o.req(cx, "fallback")?, &o.at("fallback"), &["forbid"])?;
         }
         _ => {
-            uint(cx, node, path)?;
+            bounded(cx, node, path, key)?;
         }
     }
     Ok(())
@@ -177,12 +224,13 @@ pub fn envelope(cx: &Cx, node: &Node, path: &str) -> R<Envelope> {
                         }
                         allow_override.push(kind.to_owned());
                     }
+                    allow_override.sort_unstable();
                 }
             }
             "override_max" => {
                 let m = obj(cx, value, &p, OVERRIDE_MAX_KEYS)?;
                 for e in m.entries() {
-                    uint(cx, &e.value, &m.at(&e.key))?;
+                    bounded(cx, &e.value, &m.at(&e.key), "override_max")?;
                 }
             }
             key => policy_key(cx, key, value, &p)?,
@@ -213,6 +261,15 @@ mod tests {
         assert_eq!(keys, want);
         let back: Limits = serde_json::from_value(json).unwrap();
         assert_eq!(back, kit_defaults());
+    }
+
+    #[test]
+    fn kit_defaults_pass_the_envelope_bounds() {
+        let bytes = serde_json::to_vec(&kit_defaults()).unwrap();
+        let mut cx = Cx::new();
+        let src = cx.add("defaults");
+        let node = crate::yaml::load_json(&bytes, "defaults", src).unwrap();
+        envelope(&cx, &node, "policy_envelope").unwrap();
     }
 
     #[test]

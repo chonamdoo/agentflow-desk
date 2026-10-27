@@ -12,6 +12,26 @@ pub struct DeclError {
     pub message: String,
 }
 
+/// Escape control and invisible format characters so a diagnostic stays one
+/// printable line whatever a key or value contains (`\n`, ESC, BOM…).
+pub fn one_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control()
+                || matches!(c, '\u{feff}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}') =>
+            {
+                out.push_str(&format!("\\u{{{:04x}}}", u32::from(c)));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 impl DeclError {
     pub fn at(file: &str, line: usize, path: &str, message: impl fmt::Display) -> DeclError {
         let message = if path.is_empty() {
@@ -22,7 +42,16 @@ impl DeclError {
         DeclError {
             file: file.to_owned(),
             line,
-            message,
+            message: one_line(&message),
+        }
+    }
+
+    /// An error about a whole file (no line: e.g. a dangling symlink).
+    pub fn file(file: &str, message: impl fmt::Display) -> DeclError {
+        DeclError {
+            file: file.to_owned(),
+            line: 0,
+            message: one_line(&message.to_string()),
         }
     }
 
@@ -31,17 +60,20 @@ impl DeclError {
         DeclError {
             file: String::new(),
             line: 0,
-            message: message.to_string(),
+            message: one_line(&message.to_string()),
         }
     }
 }
 
 impl fmt::Display for DeclError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let file = one_line(&self.file);
         if self.file.is_empty() {
             write!(f, "{}", self.message)
+        } else if self.line == 0 {
+            write!(f, "{file}: {}", self.message)
         } else {
-            write!(f, "{}:{}: {}", self.file, self.line, self.message)
+            write!(f, "{file}:{}: {}", self.line, self.message)
         }
     }
 }

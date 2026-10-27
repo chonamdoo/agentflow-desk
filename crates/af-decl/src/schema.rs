@@ -83,11 +83,6 @@ impl<'a> Obj<'a> {
         })
     }
 
-    /// The value when present and not null.
-    pub fn opt(&self, key: &str) -> Option<&'a Node> {
-        self.get(key).filter(|n| n.value != Value::Null)
-    }
-
     pub fn at(&self, key: &str) -> String {
         join(&self.path, key)
     }
@@ -151,6 +146,15 @@ pub fn uint(cx: &Cx, node: &Node, path: &str) -> R<u64> {
     match node.value {
         Value::Int(i) if i >= 0 => Ok(i.unsigned_abs()),
         _ => Err(cx.err(node, path, "expected a non-negative integer")),
+    }
+}
+
+/// An integer in `min..=max` (the range of the type that will hold it).
+pub fn int_range(cx: &Cx, node: &Node, path: &str, min: u64, max: u64) -> R<u64> {
+    match node.value {
+        Value::Int(i) if i >= 0 && (min..=max).contains(&i.unsigned_abs()) => Ok(i.unsigned_abs()),
+        Value::Int(_) => Err(cx.err(node, path, format_args!("must be between {min} and {max}"))),
+        _ => Err(cx.err(node, path, "expected an integer")),
     }
 }
 

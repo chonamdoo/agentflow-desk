@@ -13,6 +13,8 @@
 //! JSON declarations (staging) are checked as JSON first and then loaded the
 //! same way, so their duplicate keys are refused with a line too.
 
+use std::collections::HashMap;
+
 use yaml_rust2::parser::{Event, Parser};
 use yaml_rust2::scanner::TScalarStyle;
 
@@ -21,6 +23,11 @@ use crate::error::DeclError;
 pub const KEY_RULE: &str = "YAML mapping keys must be strings; merges are unsupported";
 const ANCHORS: &str = "anchors and aliases are unsupported";
 const TAGS: &str = "tags are unsupported";
+
+/// Largest declaration file the loader reads (bytes).
+pub const MAX_BYTES: usize = 1024 * 1024;
+/// Deepest collection nesting the loader builds (declaration files need ~8).
+pub const MAX_DEPTH: usize = 64;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Value {
@@ -165,11 +172,14 @@ enum Frame {
         line: usize,
         entries: Vec<Entry>,
         key: Option<(String, usize)>,
+        /// Key -> line of its first occurrence (duplicate check in O(1)).
+        seen: HashMap<String, usize>,
     },
 }
 
 struct Builder<'a> {
     file: &'a str,
+    lines: Vec<&'a str>,
     src: usize,
     stack: Vec<Frame>,
     root: Option<Node>,
@@ -206,7 +216,40 @@ impl Builder<'_> {
         Ok(())
     }
 
-    fn push(&mut self, node: Node) -> Result<(), DeclError> {
+    /// The line of the indicator (`key:` or `-`) an empty plain scalar
+    /// belongs to: the last line at or before `line`/`col` with content
+    /// other than whitespace and comments (the parser marks empty scalars at
+    /// the next token).
+    fn empty_value_line(&self, line: usize, col: usize) -> usize {
+        let mut at = line;
+        while at >= 1 {
+            let full = self.lines.get(at - 1).copied().unwrap_or("");
+            let prefix: String = if at == line {
+                full.chars().take(col).collect()
+            } else {
+                full.to_owned()
+            };
+            let trimmed = prefix.trim_start();
+            let content = if trimmed.starts_with('#') {
+                ""
+            } else {
+                match trimmed.find(" #").or_else(|| trimmed.find("\t#")) {
+                    Some(i) => &trimmed[..i],
+                    None => trimmed,
+                }
+            };
+            // On the mark's own line, `- ` indicators before the mark belong
+            // to the next node (the parser marks an empty item there).
+            let own_indicators = at == line && content.chars().all(|c| c == '-' || c == ' ');
+            if !content.trim().is_empty() && !own_indicators {
+                return at;
+            }
+            at -= 1;
+        }
+        line
+    }
+
+    fn push(&mut self, node: Node) {
         match self.stack.last_mut() {
             None => self.root = Some(node),
             Some(Frame::Seq { items, .. }) => items.push(node),
@@ -219,28 +262,39 @@ impl Builder<'_> {
                 });
             }
         }
-        Ok(())
     }
 
     fn key(&mut self, text: String, style: TScalarStyle, line: usize) -> Result<(), DeclError> {
         if style == TScalarStyle::Plain && (text == "<<" || !matches!(resolve(&text), Plain::Str)) {
             return Err(self.err(line, KEY_RULE));
         }
-        let Some(Frame::Map { entries, key, .. }) = self.stack.last_mut() else {
+        let Some(Frame::Map { key, seen, .. }) = self.stack.last_mut() else {
             unreachable!("key position is a mapping");
         };
-        if let Some(first) = entries.iter().find(|e| e.key == text) {
-            let message = format!("duplicate key '{text}' (first at line {})", first.line);
+        if let Some(first) = seen.get(&text) {
+            let message = format!("duplicate key '{text}' (first at line {first})");
             return Err(DeclError::at(self.file, line, "", message));
         }
+        seen.insert(text.clone(), line);
         *key = Some((text, line));
         Ok(())
     }
 
-    fn scalar(&mut self, text: String, style: TScalarStyle, line: usize) -> Result<(), DeclError> {
+    fn scalar(
+        &mut self,
+        text: String,
+        style: TScalarStyle,
+        line: usize,
+        col: usize,
+    ) -> Result<(), DeclError> {
         if self.in_key_position() {
             return self.key(text, style, line);
         }
+        let line = if style == TScalarStyle::Plain && text.is_empty() {
+            self.empty_value_line(line, col)
+        } else {
+            line
+        };
         let value = if style == TScalarStyle::Plain {
             match resolve(&text) {
                 Plain::Null => Value::Null,
@@ -260,7 +314,8 @@ impl Builder<'_> {
             value,
             line,
             src: self.src,
-        })
+        });
+        Ok(())
     }
 }
 
@@ -277,12 +332,55 @@ fn utf8(bytes: &[u8], file: &str) -> Result<String, DeclError> {
     }
 }
 
+/// YAML 1.2 `c-printable` (tab, LF, CR, x20-x7E, x85, xA0-xD7FF,
+/// xE000-xFFFD, x10000+). U+FEFF is refused except as the one leading BOM,
+/// which [`decode`] strips.
+fn printable(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r' | '\u{20}'..='\u{7e}' | '\u{85}' | '\u{a0}'..='\u{d7ff}'
+        | '\u{e000}'..='\u{fffd}' | '\u{10000}'..)
+        && c != '\u{feff}'
+}
+
+/// Bytes -> parser input: size bound, UTF-8, one leading BOM stripped, then
+/// every character `c-printable` (yaml-rust2 ends the stream at NUL, so a
+/// NUL would otherwise hide the rest of the file).
+fn decode(bytes: &[u8], file: &str) -> Result<String, DeclError> {
+    if bytes.len() > MAX_BYTES {
+        return Err(DeclError::at(
+            file,
+            1,
+            "",
+            format_args!("file larger than {MAX_BYTES} bytes is unsupported"),
+        ));
+    }
+    let text = utf8(bytes, file)?;
+    let text = match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_owned(),
+        None => text,
+    };
+    let mut line = 1;
+    for c in text.chars() {
+        if c == '\n' {
+            line += 1;
+        } else if !printable(c) {
+            return Err(DeclError::at(
+                file,
+                line,
+                "",
+                format_args!("character U+{:04X} is not YAML c-printable", u32::from(c)),
+            ));
+        }
+    }
+    Ok(text)
+}
+
 /// Load one YAML document from `bytes`. `file` names the source in errors;
 /// `src` is recorded on every node.
 pub fn load(bytes: &[u8], file: &str, src: usize) -> Result<Node, DeclError> {
-    let text = utf8(bytes, file)?;
+    let text = decode(bytes, file)?;
     let mut parser = Parser::new_from_str(&text);
     let mut b = Builder {
+        lines: text.split('\n').collect(),
         file,
         src,
         stack: Vec::new(),
@@ -306,7 +404,7 @@ pub fn load(bytes: &[u8], file: &str, src: usize) -> Result<Node, DeclError> {
             Event::Alias(_) => return Err(b.err(b.owner_line(line), ANCHORS)),
             Event::Scalar(text, style, anchor, tag) => {
                 b.properties(anchor, tag.is_some(), line)?;
-                b.scalar(text, style, line)?;
+                b.scalar(text, style, line, mark.col())?;
             }
             Event::SequenceStart(anchor, ref tag) | Event::MappingStart(anchor, ref tag) => {
                 let is_map = matches!(event, Event::MappingStart(..));
@@ -314,11 +412,16 @@ pub fn load(bytes: &[u8], file: &str, src: usize) -> Result<Node, DeclError> {
                 if b.in_key_position() {
                     return Err(b.err(line, KEY_RULE));
                 }
+                if b.stack.len() >= MAX_DEPTH {
+                    let message = format!("nesting deeper than {MAX_DEPTH} levels is unsupported");
+                    return Err(b.err(line, &message));
+                }
                 b.stack.push(if is_map {
                     Frame::Map {
                         line,
                         entries: Vec::new(),
                         key: None,
+                        seen: HashMap::new(),
                     }
                 } else {
                     Frame::Seq {
@@ -340,7 +443,7 @@ pub fn load(bytes: &[u8], file: &str, src: usize) -> Result<Node, DeclError> {
                         src,
                     },
                 };
-                b.push(node)?;
+                b.push(node);
             }
         }
     }
@@ -351,7 +454,7 @@ pub fn load(bytes: &[u8], file: &str, src: usize) -> Result<Node, DeclError> {
 /// Load a JSON declaration: valid JSON first, then the strict loader (which
 /// refuses its duplicate keys with a line).
 pub fn load_json(bytes: &[u8], file: &str, src: usize) -> Result<Node, DeclError> {
-    let text = utf8(bytes, file)?;
+    let text = decode(bytes, file)?;
     if let Err(e) = serde_json::from_str::<serde_json::Value>(&text) {
         return Err(DeclError::at(
             file,
@@ -369,6 +472,17 @@ mod tests {
 
     fn err(text: &str) -> String {
         load(text.as_bytes(), "f.yaml", 0).unwrap_err().to_string()
+    }
+
+    #[test]
+    fn empty_values_take_the_line_of_their_indicator() {
+        let node = load(b"a:\n  -\n\n  - b\n  - ~\nc:\n\n# x\nd: 1\n", "f", 0).unwrap();
+        let a = node.get("a").unwrap();
+        let Value::Seq(items) = &a.value else {
+            panic!("seq")
+        };
+        assert_eq!((items[0].line, items[1].line, items[2].line), (2, 4, 5));
+        assert_eq!(node.get("c").unwrap().line, 6);
     }
 
     #[test]

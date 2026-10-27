@@ -190,23 +190,40 @@ pub fn path(common: &Path, kind: Kind) -> PathBuf {
 }
 
 fn io_err(label: &str, e: impl std::fmt::Display) -> DeclError {
-    DeclError::at(label, 1, "", format_args!("cannot read: {e}"))
+    DeclError::file(label, format_args!("cannot read: {e}"))
 }
 
 /// Read the staging of `kind` (absent = no pending entry).
+///
+/// Opened exactly as [`append`] opens it: the runtime root `agent-flow`
+/// through an `O_DIRECTORY|O_NOFOLLOW` fd (a symlink there, dangling or not,
+/// is an error) and the file with `O_NOFOLLOW|O_NONBLOCK` + `fstat` (only a
+/// regular file is staging). Only a genuinely absent directory or file is an
+/// empty staging.
 pub fn read(common: &Path, kind: Kind) -> R<Staging> {
-    let file = path(common, kind);
-    let label = file.display().to_string();
-    match std::fs::symlink_metadata(&file) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Staging::default()),
-        Err(e) => return Err(io_err(&label, e)),
-        Ok(meta) if !meta.is_file() => {
-            return Err(DeclError::at(&label, 1, "", "not a regular file"));
-        }
-        Ok(_) => {}
+    let runtime = common.join("agent-flow");
+    let label = path(common, kind).display().to_string();
+    let common_fd = rustix::fs::open(common, DIR_FLAGS, Mode::empty())
+        .map_err(|e| io_err(&common.display().to_string(), e))?;
+    let dir = match openat(&common_fd, "agent-flow", DIR_FLAGS, Mode::empty()) {
+        Ok(dir) => dir,
+        Err(rustix::io::Errno::NOENT) => return Ok(Staging::default()),
+        Err(e) => return Err(dir_err(&runtime, e)),
+    };
+    match read_regular(&dir, &kind.file_name(), &label)? {
+        Some(bytes) => parse(kind, &bytes, &label),
+        None => Ok(Staging::default()),
     }
-    let bytes = std::fs::read(&file).map_err(|e| io_err(&label, e))?;
-    parse(kind, &bytes, &label)
+}
+
+fn dir_err(runtime: &Path, e: rustix::io::Errno) -> DeclError {
+    let why = match e {
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => {
+            "not a directory (a symlink or another file); refusing to read staging".to_owned()
+        }
+        e => format!("cannot open: {e}"),
+    };
+    DeclError::file(&runtime.display().to_string(), why)
 }
 
 #[derive(Debug)]
@@ -247,21 +264,38 @@ fn open_dir(common: &Path) -> io::Result<OwnedFd> {
     Ok(openat(&common_fd, "agent-flow", DIR_FLAGS, Mode::empty())?)
 }
 
-fn read_at(dir: &OwnedFd, name: &str) -> io::Result<Option<Vec<u8>>> {
-    match openat(
+/// The bytes of `name` in `dir` when it is a regular file; `None` when it
+/// does not exist; an error for a symlink, FIFO, directory or other entry
+/// (`O_NONBLOCK` so a FIFO cannot block the open).
+fn read_regular(dir: &OwnedFd, name: &str, label: &str) -> R<Option<Vec<u8>>> {
+    let fd = match openat(
         dir,
         name,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
-        Ok(fd) => {
-            let mut bytes = Vec::new();
-            File::from(fd).read_to_end(&mut bytes)?;
-            Ok(Some(bytes))
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => {
+            return Err(DeclError::file(
+                label,
+                "is a symlink; refusing to read staging",
+            ));
         }
-        Err(rustix::io::Errno::NOENT) => Ok(None),
-        Err(e) => Err(e.into()),
+        Err(e) => return Err(io_err(label, e)),
+    };
+    let stat = rustix::fs::fstat(&fd).map_err(|e| io_err(label, e))?;
+    if rustix::fs::FileType::from_raw_mode(stat.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err(DeclError::file(
+            label,
+            "not a regular file; refusing to read staging",
+        ));
     }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io_err(label, e))?;
+    Ok(Some(bytes))
 }
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -311,7 +345,7 @@ pub fn append(
     flock(&lock, FlockOperation::LockExclusive)?;
     let label = path(common, kind).display().to_string();
     let file_name = kind.file_name();
-    let staging = match read_at(&dir, &file_name)? {
+    let staging = match read_regular(&dir, &file_name, &label).map_err(AppendError::Invalid)? {
         Some(bytes) => parse(kind, &bytes, &label).map_err(AppendError::Invalid)?,
         None => Staging::default(),
     };

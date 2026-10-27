@@ -596,12 +596,21 @@ fn cross_checks(cx: &Cx, node: &Node) -> R<()> {
     if let (Some(i), Some(t)) = (integration, target)
         && i.as_str() != t.as_str()
     {
-        let (want, got) = (i.as_str().unwrap_or(""), t.as_str().unwrap_or(""));
-        return Err(cx.err(
-            t,
-            "pr.target_branch",
-            format_args!("'{got}' must equal branching.integration '{want}'"),
-        ));
+        let (integ, target) = (i.as_str().unwrap_or(""), t.as_str().unwrap_or(""));
+        // Report in the file that made them differ: the later source.
+        return Err(if i.src > t.src {
+            cx.err(
+                i,
+                "branching.integration",
+                format_args!("'{integ}' must equal pr.target_branch '{target}'"),
+            )
+        } else {
+            cx.err(
+                t,
+                "pr.target_branch",
+                format_args!("'{target}' must equal branching.integration '{integ}'"),
+            )
+        });
     }
     Ok(())
 }
