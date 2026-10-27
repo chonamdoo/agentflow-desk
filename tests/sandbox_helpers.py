@@ -7,8 +7,10 @@ only observable effects: the JSON outcome line, the files on disk and
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import platform
 import shlex
 import subprocess
 from dataclasses import dataclass
@@ -59,6 +61,17 @@ class Layout:
         return cls(root=root.resolve(), **paths)
 
 
+SYS_LANDLOCK_CREATE_RULESET = {"x86_64": 444, "aarch64": 444}
+
+
+def kernel_landlock_abi() -> int:
+    """The kernel's answer to ``landlock_create_ruleset(NULL, 0, VERSION)``."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    number = SYS_LANDLOCK_CREATE_RULESET[platform.machine()]
+    return int(libc.syscall(ctypes.c_long(number), ctypes.c_void_p(None), ctypes.c_size_t(0), ctypes.c_uint32(1)))
+
+
 def base_env(layout: Layout) -> dict[str, str]:
     return {"PATH": "/usr/bin:/bin", "HOME": str(layout.home), "LC_ALL": "C"}
 
@@ -72,9 +85,12 @@ def exec_args(
     timeout_ms: int | None = None,
     output_limit: int | None = None,
     toolchain_dirs: tuple[Path, ...] = (),
+    protect_parents: tuple[Path, ...] = (),
 ) -> list[str]:
     args = [str(af_bin), "sandbox", "exec", "--profile", profile, "--checkout", str(layout.checkout)]
     args += ["--scratch", str(layout.scratch)]
+    for parent in protect_parents:
+        args += ["--protect-parent", str(parent)]
     if profile == "verify":
         args += ["--cache", str(layout.cache)]
         for directory in toolchain_dirs:
@@ -88,18 +104,24 @@ def exec_args(
     return [*args, "--", *argv]
 
 
-def sandbox_exec(af_bin: Path, profile: str, layout: Layout, argv: list[str], **options) -> dict:
-    """Run ``argv`` under ``profile`` and return the parsed outcome line."""
+def sandbox_run(af_bin: Path, profile: str, layout: Layout, argv: list[str], **options) -> subprocess.CompletedProcess[str]:
+    """Run ``af sandbox exec`` and return the raw completed process."""
     outer_timeout = options.pop("outer_timeout", 60)
-    result = subprocess.run(
+    env = options.pop("env", None) or base_env(layout)
+    return subprocess.run(
         exec_args(af_bin, profile, layout, argv, **options),
         cwd=layout.root,
-        env=base_env(layout),
+        env=env,
         capture_output=True,
         text=True,
         timeout=outer_timeout,
         check=False,
     )
+
+
+def sandbox_exec(af_bin: Path, profile: str, layout: Layout, argv: list[str], **options) -> dict:
+    """Run ``argv`` under ``profile`` and return the parsed outcome line."""
+    result = sandbox_run(af_bin, profile, layout, argv, **options)
     assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
     lines = result.stdout.splitlines()
     assert len(lines) == 1, result.stdout

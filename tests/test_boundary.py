@@ -14,6 +14,7 @@ from sandbox_helpers import (
     replace_symlink_op,
     rm_op,
     run_ops,
+    sandbox_run,
     snapshot,
     symlink_op,
     truncate_op,
@@ -86,20 +87,68 @@ def _host_state_links(layout: Layout, targets: Path, target_exists: bool, profil
     return links
 
 
-@pytest.mark.parametrize("target_exists", (True, False), ids=("existing", "dangling"))
-@pytest.mark.parametrize("profile", PROFILES)
-def test_provider_sandbox_protects_host_symlink_names_and_resolved_targets(
-    af_bin: Path, layout: Layout, tmp_path: Path, profile: str, target_exists: bool
-):
-    """원장 #321 — 유지(host 설정 symlink 이름과 resolved target을 모두 보호; Landlock inode 기준, rename/unlink·symlink·미존재 경로를 실제 subprocess로 검증).
+# Where a host configuration symlink's target lives. Outside the writable set
+# Landlock protects it by inode; inside the writable set an allow-list cannot
+# express the protection, so af refuses to launch (design §9 v2.10.2 (e)).
+TARGET_LOCATIONS = {
+    "verify": ("outside", "scratch", "cache", "checkout"),
+    "reviewer": ("outside", "scratch", "provider_state"),
+}
+CASES = [
+    (profile, location)
+    for profile in PROFILES
+    for location in TARGET_LOCATIONS[profile]
+]
 
-    Through a ``.claude`` symlink under HOME, the leader and the worktree
-    (and, for the reviewer, the reviewed checkout) the sandboxed process can
-    neither write the resolved target nor replace, rename or unlink the link
-    name, nor create a missing target. A link planted in writable scratch
-    that resolves to a protected target, a rename from scratch into a
-    protected parent and a hard link out of a protected target are denied too.
+
+def _protected(layout: Layout) -> tuple[Path, ...]:
+    return (layout.home, layout.leader, layout.worktree)
+
+
+def _refuses_writable_target(af_bin: Path, layout: Layout, profile: str, location: str, target_exists: bool):
+    writable = getattr(layout, location)
+    marker = layout.scratch / "fixture-ran"
+    for index, parent in enumerate((layout.home, layout.leader, layout.worktree)):
+        for name in (".claude", ".codex"):
+            target = writable / f"fixture-host-state-{index}{name}"
+            if target_exists:
+                target.mkdir()
+            link = parent / name
+            link.symlink_to(target, target_is_directory=True)
+            result = sandbox_run(
+                af_bin, profile, layout, ["/bin/sh", "-c", f"printf ran > '{marker}'"], protect_parents=_protected(layout)
+            )
+            assert result.returncode == 2, (location, link, result.stdout, result.stderr)
+            assert result.stdout == ""
+            assert "protected_target_writable" in result.stderr
+            assert str(link) in result.stderr
+            assert not marker.exists(), "nothing may run after the refusal"
+            assert link.is_symlink() and link.readlink() == target
+            link.unlink()
+
+
+@pytest.mark.parametrize("target_exists", (True, False), ids=("existing", "dangling"))
+@pytest.mark.parametrize(("profile", "location"), CASES, ids=[f"{p}-{loc}" for p, loc in CASES])
+def test_provider_sandbox_protects_host_symlink_names_and_resolved_targets(
+    af_bin: Path, layout: Layout, tmp_path: Path, profile: str, location: str, target_exists: bool
+):
+    """원장 #321 — 유지(host 설정 symlink 이름과 resolved target을 모두 보호; Landlock inode 기준, rename/unlink·symlink·미존재 경로를 실제 subprocess로 검증; target이 쓰기 허용 집합 안이면 실행 전 거부 — 설계 §9 v2.10.2 (e)).
+
+    Target outside the writable set: through a ``.claude`` symlink under
+    HOME, the leader and the worktree (and, for the reviewer, the reviewed
+    checkout) the sandboxed process can neither write the resolved target
+    nor replace, rename or unlink the link name, nor create a missing
+    target. A link planted in writable scratch that resolves to a protected
+    target, a rename from scratch into a protected parent and a hard link out
+    of a protected target are denied too.
+
+    Target inside the writable set (scratch, provider state, run cache or the
+    verify checkout; existing or dangling): ``af`` refuses before launching
+    anything (rc 2, ``protected_target_writable`` naming the link).
     """
+    if location != "outside":
+        _refuses_writable_target(af_bin, layout, profile, location, target_exists)
+        return
     targets = (tmp_path / "fixture-targets").resolve()
     targets.mkdir()
     links = _host_state_links(layout, targets, target_exists, profile)
@@ -134,7 +183,9 @@ def test_provider_sandbox_protects_host_symlink_names_and_resolved_targets(
     watched = [layout.home, layout.leader, layout.worktree, layout.checkout, targets]
     before = {path: snapshot(path) for path in watched}
 
-    verdicts = run_ops(af_bin, profile, layout, [*ops, write_op(layout.scratch / "fixture-control")])
+    verdicts = run_ops(
+        af_bin, profile, layout, [*ops, write_op(layout.scratch / "fixture-control")], protect_parents=_protected(layout)
+    )
 
     assert verdicts[-1] is True, "scratch must stay writable"
     allowed = [op for op, ok in zip(ops, verdicts[:-1]) if ok]

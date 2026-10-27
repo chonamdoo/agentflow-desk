@@ -145,3 +145,58 @@ def test_exec_failure_is_reported_without_running_anything(af_bin: Path, layout:
     assert outcome["spawn_error"] == "ENOENT"
     assert outcome["exit_code"] is None
     assert outcome["timed_out"] is False
+
+
+def _session_or_group_members(ids: set[int]) -> list[int]:
+    """Live pids whose session or process group is one of ``ids``."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        fields = stat[stat.rfind(")") + 2 :].split()
+        pgrp, session = int(fields[2]), int(fields[3])
+        if pgrp in ids or session in ids:
+            found.append(int(entry.name))
+    return found
+
+
+ESCAPE_SETPGID = "import os, time; os.setpgid(0, 0); time.sleep(120)"
+
+
+@pytest.mark.parametrize("ending", ("timeout", "exit"))
+def test_descendants_that_left_the_process_group_are_killed_and_reaped(af_bin: Path, layout: Layout, ending: str):
+    """원장 #390 — 유지(kill한 하위 프로세스는 reap된 뒤 확인; `setsid`·`setpgid`로 그룹을 벗어난 자손도 subreaper 열거로 kill·reap — 설계 §9 v2.10.2 (d)).
+
+    Three descendants leave the supervised group: ``setsid sleep``, a
+    ``setsid`` shell that writes into the checkout after a delay, and a
+    process that calls ``setpgid(0, 0)``. Whether the command times out or
+    exits by itself, none of them (nor anything in their sessions or groups)
+    is alive when ``af`` returns, ``unreaped`` is false, and the delayed
+    write never lands in the checkout.
+    """
+    late = layout.checkout / "fixture-late-write"
+    pids = layout.scratch
+    script = "\n".join(
+        [
+            f"setsid sleep 120 & printf '%s' \"$!\" > '{pids}/fixture-a'",
+            f"setsid sh -c \"sleep 1; printf fixture-leaked > '{late}'\" & printf '%s' \"$!\" > '{pids}/fixture-b'",
+            f"/usr/bin/python3 -I -c '{ESCAPE_SETPGID}' & printf '%s' \"$!\" > '{pids}/fixture-c'",
+            "sleep 0.3",
+            "sleep 30" if ending == "timeout" else "exit 4",
+        ]
+    )
+    outcome = shell(af_bin, "verify", layout, script, timeout_ms=1500)
+    escaped = {int((pids / name).read_text("utf-8")) for name in ("fixture-a", "fixture-b", "fixture-c")}
+    assert outcome["unreaped"] is False
+    assert outcome["timed_out"] is (ending == "timeout")
+    if ending == "exit":
+        assert outcome["exit_code"] == 4
+    for pid in escaped:
+        assert _proc_entry_gone(pid), pid
+    assert _session_or_group_members(escaped) == []
+    time.sleep(1.5)
+    assert not late.exists()

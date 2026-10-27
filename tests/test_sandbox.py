@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import ctypes
 import json
-import platform
 import subprocess
 from pathlib import Path
 
@@ -12,6 +10,7 @@ from sandbox_helpers import (
     Layout,
     append_op,
     base_env,
+    kernel_landlock_abi,
     list_op,
     mkdir_op,
     read_op,
@@ -23,27 +22,18 @@ from sandbox_helpers import (
     write_op,
 )
 
-SYS_LANDLOCK_CREATE_RULESET = {"x86_64": 444, "aarch64": 444}
-
-
-def _kernel_landlock_abi() -> int:
-    libc = ctypes.CDLL(None, use_errno=True)
-    libc.syscall.restype = ctypes.c_long
-    number = SYS_LANDLOCK_CREATE_RULESET[platform.machine()]
-    return int(libc.syscall(ctypes.c_long(number), ctypes.c_void_p(None), ctypes.c_size_t(0), ctypes.c_uint32(1)))
-
-
 @pytest.fixture
 def layout(tmp_path: Path) -> Layout:
     return Layout.create(tmp_path)
 
 
 def test_sandbox_probe_reports_landlock_abi_and_launchable_profiles(af_bin: Path, layout: Layout):
-    """원장 해당 없음 — 설계 §9·§20.2 PR 8: ABI probe(≥2)가 커널 ABI를 그대로 보고하고 backend가 있으면 두 profile이 launchable.
+    """원장 해당 없음 — 설계 §9(v2.10.2)·§20.2 PR 8: ABI probe(≥3)가 커널 ABI를 그대로 보고하고 backend가 있으면 두 profile이 launchable, scope는 ABI ≥ 6일 때만 true.
 
     The probe writes nothing and its ABI equals the kernel's answer to
     ``landlock_create_ruleset(NULL, 0, VERSION)``; this host is required to
     have the backend (a missing backend fails the guard, it never skips).
+    ``scope: false`` is a display only, never a refusal.
     """
     before = snapshot(layout.root)
     result = subprocess.run(
@@ -57,13 +47,14 @@ def test_sandbox_probe_reports_landlock_abi_and_launchable_profiles(af_bin: Path
     )
     assert result.returncode == 0, result.stderr
     probe = json.loads(result.stdout)
-    kernel = _kernel_landlock_abi()
-    assert kernel >= 2, "the guard host must provide Landlock ABI >= 2"
+    kernel = kernel_landlock_abi()
+    assert kernel >= 3, "the guard host must provide Landlock ABI >= 3"
     assert probe == {
         "abi": kernel,
         "backend": "landlock",
         "launchable_profiles": ["reviewer", "verify"],
-        "required_abi": 2,
+        "required_abi": 3,
+        "scope": kernel >= 6,
     }
     assert snapshot(layout.root) == before
 
