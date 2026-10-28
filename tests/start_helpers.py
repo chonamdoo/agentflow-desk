@@ -307,3 +307,37 @@ def git_log(log: Path) -> list[dict]:
 
 def mode(path: Path) -> int:
     return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+def attempt_token(repo: bh.Repo, run: str, task: str = "t1") -> str:
+    """The latest attempt token of a real run (design §4.2: HMAC(run secret, canonical[task, attempt, nonce]))."""
+    import hashlib
+    import hmac
+    import ledger_fixture as lf
+    reserved = [r["payload"] for r in of_type(repo, run, "attempt.reserved") if r["payload"]["task"] == task][-1]
+    secret = (lf.run_dir(repo.common, run) / "secret").read_bytes()
+    message = lf.canonical([task, reserved["attempt"], reserved["nonce"]])
+    return hmac.new(secret, message, hashlib.sha256).hexdigest()
+
+
+def handoff_binding(repo: bh.Repo, run: str, ws: Path) -> dict:
+    """The current `{invocation, attempt, spec_rev, plan_rev, sha}` a handoff binds to (design §8.3 G-P16)."""
+    invocation = ""
+    for r in records(repo, run):
+        if r["type"] == "node.entered":
+            invocation = r["payload"]["invocation"]
+        elif r["type"] == "edge.taken":
+            invocation = r["payload"]["to_invocation"]
+    attempt = of_type(repo, run, "attempt.reserved")[-1]["payload"]["attempt"]
+    plan_rev = of_type(repo, run, "plan.validated")[-1]["payload"]["rev"]
+    sha = repo.git("rev-parse", "HEAD", cwd=ws)
+    return {"invocation": invocation, "attempt": attempt, "spec_rev": 1, "plan_rev": plan_rev, "sha": sha}
+
+
+def handoff_doc(repo: bh.Repo, run: str, ws: Path, objective: str = "the work", **fields) -> dict:
+    """A design-shaped handoff (§8.3): objective, decisions, criteria, blockers, evidence refs, binding."""
+    doc = {"schema": 1, "binding": handoff_binding(repo, run, ws), "objective": objective, "non_goals": [],
+           "decisions": [], "remaining_criteria": [], "blockers": [], "evidence_refs": [],
+           "uncommitted_diff_digest": None}
+    doc.update(fields)
+    return doc

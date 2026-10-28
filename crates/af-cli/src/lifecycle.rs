@@ -898,7 +898,8 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         .filter(|(_, _, live, _)| *live)
         .map(|(_, p, _, _)| p.clone())
         .filter(|_| observed.get("ws") == Some(&json!(WsState::Present)));
-    crate::interp::collect(&mut wr, ws_live.as_deref(), &mut observed)?;
+    let run_root = w.common.join("agent-flow").join("runs").join(&run);
+    crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
 
     // Every block is the ledger's (INV-1·2): `replay` decides the same.
     let decide = |records: &[Record]| af_core::next::fold(records).decide();
@@ -935,7 +936,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let mut driven = if opts.take_over {
         crate::interp::Driven::default()
     } else {
-        crate::interp::advance(&mut wr, &dir, &root, &run, ws_live.as_deref())?
+        crate::interp::advance(&mut wr, &dir, &root, &run)?
     };
     decision = decide(&wr.records);
     let mut verify_block = false;
@@ -987,10 +988,12 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 let ran = ran?;
                 // Only this call's own appends (v2.10.13 job binding).
                 wr.appended.extend(&ran.appended);
+                if ran.cleanup_failed {
+                    observed.insert("verify_cleanup".into(), json!("failed"));
+                }
                 if ran.bundle_ok {
                     observed.insert("verify".into(), json!("ran"));
-                    let more =
-                        crate::interp::advance(&mut wr, &dir, &root, &run, ws_live.as_deref())?;
+                    let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                     driven.edges += more.edges;
                     if more.render.is_some() {
                         driven.render = more.render;
@@ -1054,7 +1057,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 let ran = ran?;
                 wr.appended.extend(&ran.appended);
                 observed.insert("review".into(), json!("ran"));
-                let more = crate::interp::advance(&mut wr, &dir, &root, &run, ws_live.as_deref())?;
+                let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                 driven.edges += more.edges;
                 if more.render.is_some() {
                     driven.render = more.render;
@@ -1091,30 +1094,19 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         "appended": appended,
         "observed": observed,
     });
-    // The render goes to the caller in the run's int ws (the bound session's
-    // checkout) or one presenting the attempt token; any other caller computes
-    // the same Decision without it (#86 D-M13, #232).
-    let in_ws = w.location.linked
-        && ws
-            .as_ref()
-            .is_some_and(|(_, path, _, _)| canonical(path) == canonical(&w.location.top));
+    // The render goes only to the bound session of the current attempt: a
+    // caller presenting that attempt's token (the bind hook hands it to the
+    // owner session). The int ws cwd alone is no credential — a second
+    // session in the same checkout computes the same Decision without it
+    // (#86 D-M13, #232, v2.10.14).
     let token_ok = std::env::var("AF_ATTEMPT_TOKEN").ok().is_some_and(|t| {
-        wr.records
-            .iter()
-            .rev()
-            .find_map(|r| match &r.payload {
-                Payload::AttemptReserved(a) => Some(a),
-                _ => None,
-            })
-            .is_some_and(|a| {
-                secret(&dir).is_some_and(|s| {
-                    af_core::token::token_matches(&s, &a.task, a.attempt, &a.nonce, t.trim())
-                })
-            })
+        latest_attempt(&wr.records).is_some_and(|(task, _)| {
+            crate::render_cmd::token_valid(&dir, &wr.records, &task, t.trim())
+        })
     });
     if let Some(render) = driven
         .render
-        .filter(|_| decision == Decision::Render && (in_ws || token_ok))
+        .filter(|_| decision == Decision::Render && token_ok)
     {
         body["render"] = render;
     }

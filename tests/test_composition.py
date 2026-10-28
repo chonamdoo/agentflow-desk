@@ -201,7 +201,7 @@ def _composition(tmp_path: Path, text: str) -> Path:
     return dh.write(tmp_path / "graph" / "core-stage1.yaml", text)
 
 
-def test_builtin_graph_passes_its_own_validator_and_pins_its_expansion(af_bin, tmp_path: Path):
+def test_builtin_graphs_pass_their_own_validator(af_bin, tmp_path: Path):
     """원장 #224 — 유지(로더 revision 의사 엣지는 pin된 전개본의 일부 — `digest_expanded`에 들어가고 `start`가 그 digest를 pin한다; midrun r1 D-R17) — 설계 §10.3·§10.5 V03–V07·V14(`test_builtin_graphs_pass_their_own_validator`).
 
     The shipped ``core-stage1@1`` validates; its expansion holds the 10
@@ -360,7 +360,7 @@ def test_no_handler_wait_is_unreachable_after_the_interpreter(af_bin, tmp_path: 
     sha = "e" * 40
     _to_verify(run, sha, "green")
     answers.append(run.decision())
-    run.add(gh.review(sha), gh.review(sha, reviewer="fixture-b"), gh.spec_met(sha))
+    run.add(gh.review(sha), gh.review(sha, reviewer="fixture-b"), gh.spec_met(sha), gh.integrity(sha))
     answers.append(run.decision())
     assert answers[-1] == {"decision": "done"}, answers
     no_handler = {"decision": "wait", "on": "no_handler"}
@@ -376,7 +376,8 @@ def test_replay_reproduces_the_edge_taken_column(af_bin, tmp_path: Path):
     run = gh.Run(af_bin, repo, 1, gh.at_work())
     _to_verify(run, lf.SHA_B, "green")
     last = run.decision()
-    run.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), gh.spec_met(lf.SHA_B))
+    run.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), gh.spec_met(lf.SHA_B),
+            gh.integrity(lf.SHA_B))
     last = run.decision()
     assert last == {"decision": "done"}
     assert run.types()[-1] == "run.done"

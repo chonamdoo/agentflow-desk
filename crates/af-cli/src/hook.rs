@@ -638,7 +638,8 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         binding::not_live(o, Some(&fresh), info.claim, &world.common, &all).is_none()
     });
     if owner.as_ref().is_some_and(|o| o.session_id == session_id) && owner_live {
-        return Verdict::Allow; // the owner's own call is idempotent
+        // The owner's own call is idempotent; it gets the current render.
+        return owner_context(&dir, &run, &fresh);
     }
     if let Some(token) = &takeover_line {
         if !lifecycle.take_over || lifecycle.worktree.as_deref() != Some(ws_name.as_str()) {
@@ -678,7 +679,7 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         schema: binding::SCHEMA,
         host: host.name().to_owned(),
         session_id,
-        run,
+        run: run.clone(),
         ws: ws_name,
         checkout: ws_path.to_string_lossy().into_owned(),
         registration,
@@ -687,11 +688,44 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         seq,
         bound_at: now,
         leader_snapshot: snapshot,
+        transcript_path: event.transcript_path.clone(),
     };
     match binding::append(&world.common, &new) {
-        Ok(()) => Verdict::Allow,
+        Ok(()) => owner_context(&dir, &run, &fresh),
         Err(e) => fail(e),
     }
+}
+
+/// The context the owner session of the latest attempt receives after its
+/// `continue` (design §8.3 R11 (1), v2.10.14): when the run renders, the
+/// recorded render bytes of that attempt and its attempt token (for
+/// `af render --task` and `af continue`). Nothing for any other state.
+fn owner_context(dir: &RunDir, run: &str, records: &[Record]) -> Verdict {
+    use af_core::record::Payload;
+    if af_core::next::fold(records).decide() != af_core::Decision::Render {
+        return Verdict::Allow;
+    }
+    let Some(reserved) = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) => Some(a.clone()),
+        _ => None,
+    }) else {
+        return Verdict::Allow;
+    };
+    let emitted = records.iter().any(
+        |r| matches!(&r.payload, Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt)),
+    );
+    let Some(secret) = crate::lifecycle::secret(dir).filter(|_| emitted) else {
+        return Verdict::Allow;
+    };
+    let Ok(Some(bytes)) = crate::render_cmd::reconstruct(dir, run, records, &reserved.task) else {
+        return Verdict::Allow;
+    };
+    let token =
+        af_core::token::attempt_token(&secret, &reserved.task, reserved.attempt, &reserved.nonce);
+    Verdict::Context(format!(
+        "{bytes}\n---\nAF_ATTEMPT_TOKEN={token}\n(this attempt's token: set it in the environment of `af continue` and `af render --task {}` to receive this render again; it ends with the attempt)\n",
+        reserved.task
+    ))
 }
 
 /// The recovery commands (`status`·`continue`·`run`·`start`·`abort`) never

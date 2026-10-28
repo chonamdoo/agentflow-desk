@@ -54,15 +54,6 @@ const PROVISION_TIMEOUT_S: u64 = 600;
 const OUTPUT_LIMIT: usize = 1 << 20;
 /// Bytes of each stream kept in the receipt.
 const RECEIPT_OUTPUT: usize = 64 * 1024;
-/// Directories the content bracket ignores (tool caches, `[추정]` §9 (3)).
-const CACHE_DIRS: [&str; 6] = [
-    ".venv",
-    "__pycache__",
-    ".pytest_cache",
-    ".mypy_cache",
-    ".ruff_cache",
-    ".tox",
-];
 /// Skill companion directories never run as gates (§13 R14).
 const SKILL_DIRS: [&str; 4] = [
     ".agent-flow/skills",
@@ -284,6 +275,7 @@ struct StackProfile {
     pin: StackPin,
     gates: Vec<Gate>,
     packages: Vec<String>,
+    test_paths: Vec<String>,
 }
 
 fn pinned_stacks(records: &[Record]) -> Vec<StackPin> {
@@ -362,6 +354,7 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
         pin: pin.clone(),
         gates,
         packages: strings(&p["provision"]["packages"]),
+        test_paths: strings(&p["test_paths"]),
     })
 }
 
@@ -704,15 +697,76 @@ fn rel_of(root: &str) -> String {
 
 // --- the checkout: materialize and bracket -------------------------------------------------
 
-/// Materialize `sha` into `layout.checkout` with a private index (no
-/// worktree registration, §7.1 v2.10.13).
-fn materialize(ctl: &Ctl, leader: &Path, layout: &Layout, sha: &str) -> Result<(), String> {
-    let _ = fs::remove_dir_all(&layout.checkout);
+/// The controller's private git directory for one checkout (`ctl/git`):
+/// a bare repository whose objects fall back to the leader's object store
+/// read-only. Every index and object write of the checkout lands here, never
+/// in the leader's git directory (v2.10.13 re-review: split index, objects,
+/// locks).
+fn private_git(ctl: &Ctl, common: &Path, layout: &Layout) -> Result<PathBuf, String> {
+    let git = layout.ctl.join("git");
+    if !git.join("HEAD").is_file() {
+        fs::create_dir_all(&layout.ctl).map_err(|e| e.to_string())?;
+        let target = path_str(&git);
+        let (code, _, err) = ctl
+            .run(
+                &layout.ctl,
+                Mode::Mutate,
+                &["init", "--bare", "-q", "--template=", &target],
+            )
+            .map_err(|e| e.to_string())?;
+        if code != 0 {
+            return Err(String::from_utf8_lossy(&err).trim().to_owned());
+        }
+    }
+    let _ = common;
+    Ok(git)
+}
+
+/// Run git against the private git directory with `index`.
+fn private_run(
+    ctl: &Ctl,
+    common: &Path,
+    layout: &Layout,
+    index: &Path,
+    work_tree: bool,
+    args: &[&str],
+) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+    let git = private_git(ctl, common, layout)?;
+    let alternate = common.join("objects");
+    let mut env: Vec<(&str, &Path)> = vec![
+        ("GIT_DIR", git.as_path()),
+        ("GIT_INDEX_FILE", index),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate.as_path()),
+    ];
+    if work_tree {
+        env.push(("GIT_WORK_TREE", layout.checkout.as_path()));
+    }
+    let mut full: Vec<&str> = vec![
+        "-c",
+        "core.splitIndex=false",
+        "-c",
+        "core.untrackedCache=false",
+        "-c",
+        "core.bare=false",
+    ];
+    full.extend_from_slice(args);
+    let cwd = if work_tree {
+        &layout.checkout
+    } else {
+        &layout.ctl
+    };
+    ctl.run_with(cwd, Mode::Observe, &full, &env)
+        .map_err(|e| e.to_string())
+}
+
+/// Materialize `sha` into `layout.checkout` with a private git directory and
+/// index (no worktree registration, §7.1 v2.10.13).
+fn materialize(ctl: &Ctl, common: &Path, layout: &Layout, sha: &str) -> Result<(), String> {
+    let _ = remove_tree(&layout.checkout);
     fs::create_dir_all(&layout.checkout).map_err(|e| e.to_string())?;
     fs::create_dir_all(&layout.ctl).map_err(|e| e.to_string())?;
     let index = layout.ctl.join("index-checkout");
     let _ = fs::remove_file(&index);
-    let env = [("GIT_INDEX_FILE", index.as_path())];
     let check = |(code, _, err): (i32, Vec<u8>, Vec<u8>)| {
         if code == 0 {
             Ok(())
@@ -720,68 +774,72 @@ fn materialize(ctl: &Ctl, leader: &Path, layout: &Layout, sha: &str) -> Result<(
             Err(String::from_utf8_lossy(&err).trim().to_owned())
         }
     };
-    check(
-        ctl.run_with(leader, Mode::Observe, &["read-tree", sha], &env)
-            .map_err(|e| e.to_string())?,
-    )?;
-    let prefix = format!("--prefix={}/", path_str(&layout.checkout));
-    check(
-        ctl.run_with(
-            leader,
-            Mode::Observe,
-            &["checkout-index", "-a", "-f", &prefix],
-            &env,
-        )
-        .map_err(|e| e.to_string())?,
-    )?;
+    check(private_run(
+        ctl,
+        common,
+        layout,
+        &index,
+        false,
+        &["read-tree", sha],
+    )?)?;
+    check(private_run(
+        ctl,
+        common,
+        layout,
+        &index,
+        true,
+        &["checkout-index", "-a", "-f"],
+    )?)?;
     let _ = fs::remove_file(&index);
     Ok(())
 }
 
 /// The content tree of the checkout: the sha's tree with every file of the
-/// checkout (tracked or not, ignored or not) added over it except the cache
-/// directories, as a tree oid — equal to the sha's tree exactly when the
-/// content is the sha's. New objects go to the controller's own object
-/// directory (the leader's object store is only read, as an alternate).
+/// checkout (tracked or not, ignored or not, caches included — no exclusion,
+/// v2.10.13 re-review) added over it, as a tree oid. It equals the sha's tree
+/// exactly when the content is the sha's.
 fn content_tree(ctl: &Ctl, common: &Path, layout: &Layout, sha: &str, n: &str) -> Option<String> {
+    tree_of(ctl, common, layout, sha, n, &["add", "-A", "-f", "--", "."])
+}
+
+/// The tree of the sha's tracked paths as they are in the checkout now
+/// (`add -u`: tracked content and deletions only — provisioning outputs such
+/// as `.venv` are not in it). Equal to the sha's tree exactly when no
+/// tracked file changed (PR #24 review: a build backend run by `uv sync`).
+fn tracked_tree(ctl: &Ctl, common: &Path, layout: &Layout, sha: &str, n: &str) -> Option<String> {
+    tree_of(ctl, common, layout, sha, n, &["add", "-u", "--", "."])
+}
+
+fn tree_of(
+    ctl: &Ctl,
+    common: &Path,
+    layout: &Layout,
+    sha: &str,
+    n: &str,
+    add: &[&str],
+) -> Option<String> {
     let index = layout.ctl.join(format!("index-{n}"));
-    let objects = layout.ctl.join("objects");
     let _ = fs::remove_file(&index);
-    fs::create_dir_all(&objects).ok()?;
-    let alternate = common.join("objects");
-    let env = [
-        ("GIT_DIR", common),
-        ("GIT_WORK_TREE", layout.checkout.as_path()),
-        ("GIT_INDEX_FILE", index.as_path()),
-        ("GIT_OBJECT_DIRECTORY", objects.as_path()),
-        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate.as_path()),
-    ];
-    let (code, _, _) = ctl
-        .run_with(&layout.checkout, Mode::Observe, &["read-tree", sha], &env)
-        .ok()?;
-    if code != 0 {
-        return None;
-    }
-    let mut args: Vec<String> = ["add", "-A", "-f", "--", "."]
-        .iter()
-        .map(|s| (*s).to_owned())
-        .collect();
-    for dir in CACHE_DIRS {
-        args.push(format!(":(exclude,glob)**/{dir}/**"));
-        args.push(format!(":(exclude,glob){dir}/**"));
-    }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let (code, _, _) = ctl
-        .run_with(&layout.checkout, Mode::Observe, &refs, &env)
-        .ok()?;
-    if code != 0 {
-        return None;
-    }
-    let (code, out, _) = ctl
-        .run_with(&layout.checkout, Mode::Observe, &["write-tree"], &env)
-        .ok()?;
+    let ok = |r: Result<(i32, Vec<u8>, Vec<u8>), String>| r.ok().filter(|(c, _, _)| *c == 0);
+    ok(private_run(
+        ctl,
+        common,
+        layout,
+        &index,
+        true,
+        &["read-tree", sha],
+    ))?;
+    ok(private_run(ctl, common, layout, &index, true, add))?;
+    let (_, out, _) = ok(private_run(
+        ctl,
+        common,
+        layout,
+        &index,
+        true,
+        &["write-tree"],
+    ))?;
     let _ = fs::remove_file(&index);
-    (code == 0).then(|| String::from_utf8_lossy(&out).trim().to_owned())
+    Some(String::from_utf8_lossy(&out).trim().to_owned())
 }
 
 // --- provisioning, gates -------------------------------------------------------------------
@@ -972,7 +1030,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     venv::put(
         &mut env,
         "PYTEST_ADDOPTS",
-        format!("--junitxml={}", path_str(&junit_path)),
+        format!("-p no:cacheprovider --junitxml={}", path_str(&junit_path)),
     );
     let mut argv: Vec<OsString> = vec![resolved.program.into_os_string()];
     argv.extend(g.argv[1..].iter().map(OsString::from));
@@ -1054,7 +1112,6 @@ struct StackRun {
 
 struct Job<'a> {
     ctl: &'a Ctl,
-    leader: &'a Path,
     common: &'a Path,
     sha: &'a str,
     expected_tree: String,
@@ -1076,8 +1133,8 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
         cases: vec![],
         tools_used: vec![],
     };
-    if let Err(e) = materialize(job.ctl, job.leader, layout, job.sha) {
-        let mut run = fail("checkout_failed", job.sha.to_owned());
+    if let Err(e) = materialize(job.ctl, job.common, layout, job.sha) {
+        let mut run = fail("checkout_failed", job.expected_tree.clone());
         run.receipt["detail"] = json!(relativize::scrub(&e, "", ""));
         return run;
     }
@@ -1095,7 +1152,16 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
         home: path_str(&layout.scratch),
         tmp: path_str(&layout.tmp),
     };
-    let base_env = venv::base(job.inherited, &scratch, &base_path);
+    let mut base_env = venv::base(job.inherited, &scratch, &base_path);
+    // Tools never write caches into the checkout (the bracket has no
+    // exclusions, §9 (3) v2.10.13 re-review; `[추정]` list).
+    venv::put(&mut base_env, "PYTHONDONTWRITEBYTECODE", "1".into());
+    venv::put(&mut base_env, "RUFF_NO_CACHE", "true".into());
+    venv::put(
+        &mut base_env,
+        "MYPY_CACHE_DIR",
+        path_str(&layout.scratch.join("mypy")),
+    );
     let security_before = af_boundary::snapshot::security_digest(job.common);
     let before = content_tree(job.ctl, job.common, layout, job.sha, &format!("{n}-before"));
     if before.as_deref() != Some(job.expected_tree.as_str()) {
@@ -1107,6 +1173,32 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
         return run;
     }
     let mut prov = provision(sb, stack, job.tools, &base_env);
+    // Provisioning (a build backend) must not have touched tracked content.
+    let tracked = tracked_tree(
+        job.ctl,
+        job.common,
+        layout,
+        job.sha,
+        &format!("{n}-tracked"),
+    );
+    if tracked.as_deref() != Some(job.expected_tree.as_str()) {
+        let mut run = fail("checkout_changed", job.expected_tree.clone());
+        run.result = "invalid";
+        run.receipt["result"] = json!("invalid");
+        run.receipt["provisioning"] = prov.receipt.clone();
+        run.receipt["observed_tree"] = json!(tracked);
+        run.receipt["changed_by"] = json!("provisioning");
+        return run;
+    }
+    // The baseline the gates must leave unchanged: the checkout as
+    // provisioning left it (its `.venv` is the controller's own output).
+    let baseline = content_tree(
+        job.ctl,
+        job.common,
+        layout,
+        job.sha,
+        &format!("{n}-baseline"),
+    );
     let cx = Ctx {
         sb,
         stack,
@@ -1127,7 +1219,7 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
     let (outcome, aggregate_reason) = gate::aggregate(&pairs);
     let (result, reason) = if security_before != security_after {
         ("invalid", Some("metadata_changed".to_owned()))
-    } else if after.as_deref() != Some(job.expected_tree.as_str()) {
+    } else if after.is_none() || after != baseline {
         ("invalid", Some("checkout_changed".to_owned()))
     } else {
         (outcome.name(), aggregate_reason.map(str::to_owned))
@@ -1197,6 +1289,8 @@ pub struct Ran {
     pub appended: Vec<u64>,
     /// `false`: a profile copy is missing or not the pinned one.
     pub bundle_ok: bool,
+    /// A verify directory could not be removed (left for the next sweep).
+    pub cleanup_failed: bool,
 }
 
 fn repo_id(records: &[Record]) -> String {
@@ -1230,6 +1324,46 @@ pub(crate) fn run_root(records: &[Record], run: &str) -> Result<PathBuf, Fail> {
     Ok(at)
 }
 
+/// At most this many entries get their permissions repaired per removal.
+const REPAIR_LIMIT: usize = 1_000_000;
+
+/// Remove a controller-owned tree: first give every directory back
+/// `u+rwx` (a gate may have made its outputs read-only or 000), never
+/// following symlinks, bounded; then delete. `Err` leaves the tree for the
+/// next sweep (`continue`·`abort` retry it).
+fn remove_tree(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if fs::symlink_metadata(root).is_err() {
+        return Ok(());
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(dir) = stack.pop() {
+        seen += 1;
+        if seen > REPAIR_LIMIT {
+            break;
+        }
+        let Ok(meta) = fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let mode = meta.permissions().mode();
+        if mode & 0o700 != 0o700 {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(mode | 0o700));
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    stack.push(entry.path());
+                }
+            }
+        }
+    }
+    fs::remove_dir_all(root)
+}
+
 fn owner_of(dir: &Path) -> Option<(u32, u64)> {
     let text = fs::read_to_string(dir.join("ctl").join("owner")).ok()?;
     let (pid, start) = text.trim().split_once(':')?;
@@ -1254,7 +1388,7 @@ pub(crate) fn sweep(root: &Path, all: bool) {
         let path = entry.path();
         let live = owner_of(&path).is_some_and(|(pid, start)| af_sandbox::same_process(pid, start));
         if all || !live {
-            let _ = fs::remove_dir_all(&path);
+            let _ = remove_tree(&path);
         }
     }
 }
@@ -1309,6 +1443,7 @@ pub fn control_unavailable(sha: &str, stacks: &[String]) -> Vec<Map<String, Valu
 
 pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> {
     let mut appended = Vec::new();
+    let mut cleanup_failed = false;
     let tools = Toolchain::of(cx.record);
     let inherited: Vec<(String, String)> = std::env::vars().collect();
     let inherited_path = std::env::var("PATH").unwrap_or_default();
@@ -1334,10 +1469,9 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
     excluded.roots.extend(cx.protect.iter().cloned());
     let job_cx = Job {
         ctl: cx.ctl,
-        leader: cx.leader,
         common: cx.common,
         sha,
-        expected_tree,
+        expected_tree: expected_tree.clone(),
         tools: &tools,
         excluded: &excluded,
         inherited: &inherited,
@@ -1351,7 +1485,15 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
             return Ok(Ran {
                 appended,
                 bundle_ok: true,
+                cleanup_failed,
             });
+        }
+        // Re-validate the job at its reservation (v2.10.13 re-review): the
+        // `(sha, stack)` must still be unsettled now, under the lock.
+        let still = af_core::next::verify_job(&records)
+            .is_some_and(|(now, unsettled)| now == sha && unsettled.contains(id));
+        if !still {
+            continue;
         }
         let pins = pinned_stacks(&records);
         let Some(stack) = pins
@@ -1362,6 +1504,7 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
             return Ok(Ran {
                 appended,
                 bundle_ok: false,
+                cleanup_failed,
             });
         };
         let root = run_root(&records, cx.run)?;
@@ -1379,7 +1522,7 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         let job = pre[0];
         appended.push(job);
         let base = root.join(job.to_string());
-        let _ = fs::remove_dir_all(&base);
+        let _ = remove_tree(&base);
         fs::create_dir_all(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
         own(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
         drop(lock);
@@ -1404,14 +1547,16 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
                 protect: cx.protect.clone(),
             };
             let one = verify_once(&job_cx, &sb, &stack, n);
-            let _ = fs::remove_dir_all(&layout.base);
-            let again = n == 0 && one.result == "fail";
+            let _ = remove_tree(&layout.base);
+            // Re-run while the result stays `fail`, up to `rerun_on_fail`
+            // times; a green or an environmental outcome ends the series.
+            let again = one.result == "fail";
             runs.push(one);
             if !again {
                 break;
             }
         }
-        let _ = fs::remove_dir_all(&base);
+        cleanup_failed |= remove_tree(&base).is_err();
 
         // Under the lock again: append only if the job still stands.
         let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
@@ -1509,10 +1654,210 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         }
         drop(lock);
     }
+    // The integrity receipt of the verified target (§9, v2.10.14): once per
+    // `(sha, tree_hash)`, from the diff against the integration base.
+    let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let records = read_locked(cx.dir, cx.run)?;
+    let recorded = records.iter().any(|r| {
+        matches!(&r.payload, Payload::EvidenceIntegrity(i)
+            if i.sha == sha && i.tree_hash.as_deref() == Some(expected_tree.as_str()))
+    });
+    if !ended(&records)
+        && !recorded
+        && let Some(fact) = integrity_fact(cx, &records, sha, &expected_tree)
+    {
+        appended.extend(append_held(cx.dir, &lock, cx.run, vec![fact], &[None])?);
+    }
+    drop(lock);
     Ok(Ran {
         appended,
         bundle_ok: true,
+        cleanup_failed,
     })
+}
+
+/// The kit's default test paths when no pinned profile declares
+/// `test_paths[]` (§32.14).
+const DEFAULT_TEST_PATHS: [&str; 5] = [
+    "tests/**",
+    "test/**",
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/conftest.py",
+];
+
+/// The markers that skip or expect-fail a test (§9 integrity `skip_added`).
+const SKIP_MARKERS: [&str; 6] = [
+    "pytest.mark.skip",
+    "pytest.mark.xfail",
+    "unittest.skip",
+    "pytest.skip(",
+    "pytest.xfail(",
+    "@skip",
+];
+
+/// `evidence.integrity` for `sha` (§9 integrity, v2.10.14): the diff
+/// `base_oid..sha` with fixed options — deleted test paths, skip/xfail
+/// markers added in test paths, assert lines lost in test paths, changed
+/// composition or team pin files, paths outside the plan's write_scope.
+fn integrity_fact(
+    cx: &Context<'_>,
+    records: &[Record],
+    sha: &str,
+    tree_hash: &str,
+) -> Option<Map<String, Value>> {
+    let base = base_oid(records)?;
+    let mut tests: Vec<String> = pinned_stacks(records)
+        .iter()
+        .filter_map(|p| stack_profile(cx.dir, p))
+        .flat_map(|s| s.test_paths)
+        .collect();
+    if tests.is_empty() {
+        tests = DEFAULT_TEST_PATHS.iter().map(|s| (*s).to_owned()).collect();
+    }
+    let status = cx
+        .ctl
+        .observe(
+            cx.leader,
+            &[
+                "diff",
+                "--name-status",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                &base,
+                sha,
+            ],
+        )
+        .ok()?;
+    let fields: Vec<String> = status
+        .split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .map(|f| String::from_utf8_lossy(f).into_owned())
+        .collect();
+    let mut changed = Vec::new();
+    let mut deleted = Vec::new();
+    for pair in fields.chunks(2) {
+        if let [kind, path] = pair {
+            if kind.starts_with('D') && af_evidence::glob::any(&tests, path) {
+                deleted.push(path.clone());
+            }
+            changed.push(path.clone());
+        }
+    }
+    let diff = cx
+        .ctl
+        .observe(
+            cx.leader,
+            &[
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                &base,
+                sha,
+            ],
+        )
+        .ok()?;
+    let mut skips: Vec<String> = Vec::new();
+    let mut asserts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    let (mut file, mut in_hunk) = (String::new(), false);
+    for line in String::from_utf8_lossy(&diff).lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            file.clear();
+            continue;
+        }
+        if !in_hunk {
+            if let Some(path) = line.strip_prefix("+++ b/") {
+                file = path.to_owned();
+            } else if line.starts_with("@@") {
+                in_hunk = true;
+            }
+            continue;
+        }
+        if line.starts_with("@@") || file.is_empty() || !af_evidence::glob::any(&tests, &file) {
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            if SKIP_MARKERS.iter().any(|m| added.contains(m)) && !skips.contains(&file) {
+                skips.push(file.clone());
+            }
+            if added.contains("assert") {
+                *asserts.entry(file.clone()).or_insert(0) += 1;
+            }
+        } else if let Some(removed) = line.strip_prefix('-')
+            && removed.contains("assert")
+        {
+            *asserts.entry(file.clone()).or_insert(0) -= 1;
+        }
+    }
+    let weakened: Vec<String> = asserts
+        .into_iter()
+        .filter(|(_, n)| *n < 0)
+        .map(|(f, _)| f)
+        .collect();
+    let compositions: Vec<String> = changed
+        .iter()
+        .filter(|p| {
+            af_evidence::glob::matches(".agent-flow/compositions/**", p)
+                || af_evidence::glob::matches(".agent-flow/node-types/**", p)
+        })
+        .cloned()
+        .collect();
+    let team: Vec<String> = changed
+        .iter()
+        .filter(|p| p.as_str() == ".agent-flow/team.yaml")
+        .cloned()
+        .collect();
+    let scope: Vec<String> = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::PlanValidated(p) => Some(p.rev),
+            _ => None,
+        })
+        .and_then(|rev| {
+            cx.dir
+                .read_in("plan", &format!("{rev}.json"))
+                .ok()
+                .flatten()
+        })
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .map(|plan| {
+            plan["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|t| t["write_scope"].as_array().cloned().unwrap_or_default())
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let outside = if scope.is_empty() {
+        Vec::new()
+    } else {
+        af_evidence::write_scope::violations(&changed, &scope)
+    };
+    let mut flags = Map::new();
+    for (name, paths) in [
+        ("test_deleted", deleted),
+        ("skip_added", skips),
+        ("assert_weakened", weakened),
+        ("composition_changed", compositions),
+        ("team_pin_changed", team),
+        ("write_scope_violation", outside),
+    ] {
+        if !paths.is_empty() {
+            flags.insert(name.to_owned(), json!({"paths": paths}));
+        }
+    }
+    Some(rec(
+        "evidence.integrity",
+        json!({"sha": sha, "tree_hash": tree_hash, "ok": flags.is_empty(), "flags": flags}),
+    ))
 }
 
 fn toolchain_facts(
