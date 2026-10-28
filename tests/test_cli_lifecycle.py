@@ -281,7 +281,9 @@ def test_leader_status_with_two_runs_emits_no_binding_line(af_bin: Path, tmp_pat
 def test_implicit_selector_never_attaches_registered_worktree(af_bin: Path, tmp_path: Path):
     """원장 #136 — 유지(이름에서 나온 암묵 selector는 등록된 worktree에 조용히 attach하지 않는다; 명시 selector는 run의 int ws만)."""
     rp, a, _ = _started(af_bin, tmp_path)
-    other = ih.linked_worktree(rp.leader, tmp_path / f"int-{a['run'][:-1]}f", "lookalike")
+    # A lookalike that differs from the run id in its last hex digit (never equal to it).
+    last = "e" if a["run"].endswith("f") else "f"
+    other = ih.linked_worktree(rp.leader, tmp_path / f"int-{a['run'][:-1]}{last}", "lookalike")
     before = sh.ledger_path(rp, a["run"]).read_bytes()
     for args, cwd in ((("status", "--worktree", other.name), rp.leader),
                       (("continue", "--worktree", other.name), rp.leader),
