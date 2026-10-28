@@ -6,6 +6,8 @@ from numbers in a body. The guards feed ``af host collect --host claude``
 the stream a spawned ``claude -p --output-format stream-json`` would print
 (hand-written in the documented shape) and ``af host transcript`` a session
 transcript.
+
+Also the sandbox output-limit guard (design §9, §20.2 PR 8, ledger #186).
 """
 
 from __future__ import annotations
@@ -16,6 +18,8 @@ from pathlib import Path
 import pytest
 
 import host_cli as hc
+from sandbox_helpers import Layout, installed_layout, shell
+
 
 ERROR_KEYS = {"category", "retry_after_s", "request_id", "observed_from"}
 
@@ -353,3 +357,43 @@ def test_structural_response_start_without_result_is_response_incomplete(af_bin:
     assert caps["response_start_events"] == ["content_block_delta", "content_block_start", "message_start"]
     out = hc.collect(af_bin, tmp_path, lines, "--exit-code", "1", tail=tail)
     assert [e["category"] for e in out["provider_errors"]] == ["response_incomplete"]
+
+
+LIMIT = 1024
+FLOOD = "i=0; while [ $i -lt 2000 ]; do printf 'fixture-output-line-%04d-padding-padding\\n' $i; i=$((i+1)); done"
+
+
+@pytest.fixture
+def layout(af_bin: Path, tmp_path: Path) -> Layout:
+    return installed_layout(af_bin, tmp_path)
+
+
+@pytest.mark.parametrize("profile", ("reviewer", "verify"))
+def test_output_limit_does_not_override_exit_status_or_timeout(af_bin: Path, layout: Layout, profile: str):
+    """원장 #186 — 유지(출력 한계 초과 표시는 대기 루프가 판정한 returncode·timed_out을 덮지 않는다; v1 guard 없음 → v2 신규).
+
+    Three runs with the same output limit: flood then exit 3, flood then hang
+    past the timeout, and a quiet exit 0. The truncation flag is independent
+    of the exit code and of ``timed_out``, captured output never exceeds the
+    limit per stream, and a flooding process is not killed for its output.
+    """
+    flood_exit = shell(af_bin, profile, layout, f"{FLOOD}; {FLOOD} >&2; exit 3", timeout_ms=20000, output_limit=LIMIT)
+    assert flood_exit["exit_code"] == 3
+    assert flood_exit["signal"] is None
+    assert flood_exit["timed_out"] is False
+    assert flood_exit["output_truncated"] is True
+    assert 0 < len(flood_exit["stdout"].encode()) <= LIMIT
+    assert 0 < len(flood_exit["stderr"].encode()) <= LIMIT
+    assert flood_exit["stdout"].startswith("fixture-output-line-0000")
+
+    flood_hang = shell(af_bin, profile, layout, f"{FLOOD}; sleep 30", timeout_ms=1500, output_limit=LIMIT)
+    assert flood_hang["timed_out"] is True
+    assert flood_hang["exit_code"] is None
+    assert flood_hang["signal"] == 15
+    assert flood_hang["output_truncated"] is True
+
+    quiet = shell(af_bin, profile, layout, "printf fixture-quiet; exit 0", timeout_ms=20000, output_limit=LIMIT)
+    assert quiet["exit_code"] == 0
+    assert quiet["timed_out"] is False
+    assert quiet["output_truncated"] is False
+    assert quiet["stdout"] == "fixture-quiet"

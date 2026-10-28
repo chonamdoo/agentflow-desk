@@ -55,3 +55,31 @@ def test_unknown_or_unimplemented_commands_are_usage_errors(af_bin: Path, tmp_pa
     assert result.stdout == ""
     assert "unknown or unsupported command" in result.stderr
     assert ih.tree_state(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    "args",
+    (
+        ["sandbox"],
+        ["sandbox", "probe", "extra"],
+        ["sandbox", "exec"],
+        ["sandbox", "exec", "--profile", "verify"],
+        ["sandbox", "exec", "--profile", "none", "--", "/bin/true"],
+    ),
+)
+def test_malformed_sandbox_commands_are_usage_errors(af_bin: Path, tmp_path: Path, args):
+    """원장 해당 없음 — PR 8 `sandbox probe|exec`: 인자가 틀린 sandbox 명령은 rc 2, stdout 없음, 축약 인정 없음, 쓰기 0.
+
+    ``sandbox`` is relayed like every non-self-handled command (design §14.1
+    v2.10.4), so it runs inside an installed repository (fixture prep only)
+    and the rc 2 here is the usage error of the installed binary.
+    """
+    import install_helpers as ih
+
+    repo = ih.install_repo(af_bin, tmp_path / "repo")
+    before = ih.tree_state(tmp_path)
+    result = ih.run(af_bin, *args, cwd=repo, home=tmp_path)
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert result.stderr != ""
+    assert ih.tree_state(tmp_path) == before

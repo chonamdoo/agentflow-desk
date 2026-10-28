@@ -17,7 +17,10 @@ af-decl = { path = "crates/af-decl" }
 af-git = { path = "crates/af-git" }
 af-host = { path = "crates/af-host" }
 af-install = { path = "crates/af-install" }
+af-sandbox = { path = "crates/af-sandbox" }
 include_dir = "=0.7.4"
+landlock = "=0.4.7"
+libc = "=0.2.186"
 # Pure crates; af-core takes them without default features (packaging r1 §6.2).
 hex = { version = "0.4.3", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
