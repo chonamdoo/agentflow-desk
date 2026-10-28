@@ -152,3 +152,54 @@ def test_initial_spec_is_baselined_without_separate_confirmation(af_bin: Path, t
     assert body["spec_rev"] == 1
     assert sh.status_json(result)["approval_command"] is None
     assert lf.read_records(sh.ledger_path(rp, body["run"]))[0]["type"] == "run.created"
+
+
+# --- the spec recorders (design §6 `spec approve`·`spec confirm`, R11 §4.1·§4.2, §20.2 PR 13) ---
+
+
+def _approve(rp, ws_name: str, spec_id: str, rev: int, cwd: Path, env=HOST):
+    return sh.af(rp, "spec", "approve", spec_id, "--worktree", ws_name, "--spec-rev", str(rev), cwd=cwd,
+                 extra_env=env)
+
+
+def test_spec_recorder_writes_only_the_active_run_of_its_checkout(af_bin: Path, tmp_path: Path):
+    """원장 #370 — 유지(spec approve/confirm은 자기 checkout의 active run에만 기록; leader·sibling·다른 run의 int ws cwd와 다른 run을 가리키는 `--worktree`는 거부·레코드 0)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    a, _ = sh.ok_start(rp, "--spec", str(sh.write(tmp_path / "a.md", sh.SPEC)))
+    b, _ = sh.ok_start(rp, "--spec", str(sh.write(tmp_path / "b.md", sh.SPEC)), "--allow-dirty")
+    sibling = tmp_path / "sibling"
+    rp.git("worktree", "add", "-q", "-b", "sibling", str(sibling))
+    ledgers = {r: sh.ledger_path(rp, r).read_bytes() for r in (a["run"], b["run"])}
+    for cwd in (rp.leader, sibling, sh.ws_of(b)):
+        refused = _approve(rp, a["ws"]["name"], "S1", 1, cwd)
+        assert refused.returncode == 2, (cwd, refused.stdout, refused.stderr)
+    assert _approve(rp, b["ws"]["name"], "S1", 1, sh.ws_of(a)).returncode == 2
+    assert {r: sh.ledger_path(rp, r).read_bytes() for r in ledgers} == ledgers
+    ok = _approve(rp, a["ws"]["name"], "S1", 1, sh.ws_of(a))
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    assert len(sh.of_type(rp, a["run"], "approval.spec_item")) == 1
+    assert sh.ledger_path(rp, b["run"]).read_bytes() == ledgers[b["run"]]
+
+
+def test_concurrent_manual_spec_approvals_are_all_preserved(af_bin: Path, tmp_path: Path):
+    """원장 #210 — 유지(서로 다른 manual 항목 16개의 동시 `spec approve`는 전부 보존 — 낡은 tail에 append하지 않고 lock 안에서 다시 읽는다; 같은 항목 중복은 no-op)."""
+    import subprocess
+
+    import install_helpers as ih
+
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    text = "".join(f"- S{i}: manual item {i} (verify: manual)\n" for i in range(16))
+    body, _ = sh.ok_start(rp, "--spec", str(sh.write(tmp_path / "spec.md", text)))
+    ws, name = sh.ws_of(body), body["ws"]["name"]
+    procs = [subprocess.Popen([str(rp.binary), "spec", "approve", f"S{i}", "--worktree", name, "--spec-rev", "1"],
+                              cwd=ws, env=ih.env(rp.home, HOST), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) for i in range(16)]
+    for proc in procs:
+        out, err = proc.communicate(timeout=120)
+        assert proc.returncode == 0, out + err
+    approvals = [r["payload"]["spec_id"] for r in sh.of_type(rp, body["run"], "approval.spec_item")]
+    assert sorted(approvals) == sorted(f"S{i}" for i in range(16))
+    lf.read_records(sh.ledger_path(rp, body["run"]))  # one valid chain
+    again = _approve(rp, name, "S3", 1, ws)
+    assert again.returncode == 0
+    assert len(sh.of_type(rp, body["run"], "approval.spec_item")) == 16
