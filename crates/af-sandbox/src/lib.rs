@@ -29,7 +29,7 @@ pub use profile::{
     Profile, ProfileKind, ReviewerPaths, SystemView, VerifyPaths, reviewer_profile, verify_profile,
 };
 pub use protect::{Conflict, launchable_checked};
-pub use supervise::{KILL_GRACE, Limits, Outcome, same_process};
+pub use supervise::{KILL_GRACE, Limits, Outcome, interrupt_handlers, interrupted, same_process};
 
 /// Why a sandboxed execution did not start.
 #[derive(Debug)]
@@ -89,6 +89,25 @@ pub fn execute(
     argv: &[OsString],
     limits: Limits,
 ) -> Result<Outcome, ExecError> {
+    execute_observed(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        &mut |_, _| {},
+    )
+}
+
+/// [`execute`], telling `on_start` the confined child's `(pid, start_time)`.
+pub fn execute_observed(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    on_start: &mut dyn FnMut(u32, Option<u64>),
+) -> Result<Outcome, ExecError> {
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
@@ -106,7 +125,13 @@ pub fn execute(
     for (key, value) in &profile.env {
         command.env(key, value);
     }
-    supervise::run(command, limits, move || prepared.confine_in_child()).map_err(ExecError::Io)
+    supervise::run_observed(
+        command,
+        limits,
+        move || prepared.confine_in_child(),
+        on_start,
+    )
+    .map_err(ExecError::Io)
 }
 
 /// Symbolic name of an errno reported by a failed spawn.

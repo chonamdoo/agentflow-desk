@@ -29,6 +29,9 @@ pub enum Unreadable {
     Binary,
     NoVerdict,
     MultipleVerdicts,
+    /// A fence- or verdict-shaped line that needs non-ASCII whitespace or a
+    /// non-ASCII lookalike to read as one (fail-closed, PR 12 review P1-4).
+    Ambiguous,
 }
 
 impl Unreadable {
@@ -38,6 +41,7 @@ impl Unreadable {
             Unreadable::Binary => "binary",
             Unreadable::NoVerdict => "no_verdict",
             Unreadable::MultipleVerdicts => "multiple_verdicts",
+            Unreadable::Ambiguous => "ambiguous",
         }
     }
 }
@@ -76,7 +80,24 @@ fn closes(line: &str, open: (u8, usize)) -> bool {
         return false;
     };
     let indent = line.bytes().take_while(|b| *b == b' ').count();
-    ch == open.0 && n >= open.1 && line[indent + n..].trim().is_empty()
+    ch == open.0 && n >= open.1 && line[indent + n..].bytes().all(|b| b == b' ' || b == b'\t')
+}
+
+/// A line that reads as a fence or a verdict only through non-ASCII
+/// whitespace, or a verdict-shaped line carrying non-ASCII characters.
+fn ambiguous(line: &str, fenced: bool) -> bool {
+    if line.is_ascii() {
+        return false;
+    }
+    let spaced: String = line
+        .chars()
+        .map(|c| if c.is_whitespace() { ' ' } else { c })
+        .collect();
+    let t = spaced.trim();
+    if t.starts_with("```") || t.starts_with("~~~") {
+        return true;
+    }
+    !fenced && t.to_lowercase().starts_with("verdict")
 }
 
 fn is_marker_key(key: &str) -> bool {
@@ -103,6 +124,9 @@ pub fn parse(output: &[u8]) -> Parsed {
     let mut fail_markers = Vec::new();
     for raw in text.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if ambiguous(line, fence.is_some()) {
+            return unreadable(Unreadable::Ambiguous);
+        }
         if let Some(open) = fence {
             if closes(line, open) {
                 fence = None;
@@ -193,6 +217,23 @@ mod tests {
         );
         // A marker never makes an unreadable output readable.
         assert_eq!(v("dependency-rule: fail\n"), Err(Unreadable::NoVerdict));
+    }
+
+    #[test]
+    fn non_ascii_whitespace_and_lookalikes_fail_closed() {
+        for text in [
+            "```\nx\n```\u{2003}\nverdict: approve\n",
+            "\u{a0}```\nverdict: request-changes\n\u{a0}```\nverdict: approve\n",
+            "verdict:\u{a0}approve\n",
+            "verdict: \u{430}pprove\nverdict: approve\n",
+        ] {
+            assert_eq!(v(text), Err(Unreadable::Ambiguous), "{text:?}");
+        }
+        // Non-ASCII prose is fine.
+        assert_eq!(
+            v("Ünïcode prose — fine.\nverdict: approve\n"),
+            Ok(Verdict::Approve)
+        );
     }
 
     #[test]

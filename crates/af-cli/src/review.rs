@@ -37,7 +37,7 @@ use std::time::Duration;
 
 use af_core::graph::Kind;
 use af_core::ledger::{Record, sha256_hex};
-use af_core::record::{Payload, StackPin, VerifierKind};
+use af_core::record::{BundleState, Payload, StackPin, VerifierKind};
 use af_install::kitjson::KitRecord;
 use af_review::launch::{self, Reviewer, Rule};
 use af_review::parse::{self, Verdict};
@@ -49,6 +49,13 @@ use crate::gitctl::{Ctl, Mode};
 use crate::store::RunDir;
 use crate::verify::{self, Context};
 use crate::{VERSION, decl};
+
+/// SIGKILL `pid` (through rustix; af-cli forbids `unsafe`).
+fn kill_pid(pid: u32) {
+    if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
+        let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+    }
+}
 
 type Fail = (String, u8);
 
@@ -137,9 +144,148 @@ pub fn available(record: &KitRecord, profile: &Value, backend: Backend) -> Vec<R
     if !backend.is_available() {
         return Vec::new();
     }
-    let pins = pinned(record);
+    let pins = distinct(pinned(record));
     let names: Vec<&str> = pins.iter().map(|p| p.name.as_str()).collect();
     launch::pool(&names, &rules(profile), PHASE, GENERALIST)
+}
+
+/// The pinned providers with distinct executables: a pin whose canonical
+/// path, `(st_dev, st_ino)` or pinned digest equals an earlier one's is the
+/// same reviewer and is dropped; an unresolvable pin is dropped (PR 12
+/// review P1-2: independence is the executable's identity, not its name).
+fn distinct(pins: Vec<Pinned>) -> Vec<Pinned> {
+    use std::os::unix::fs::MetadataExt;
+    let mut seen: Vec<(PathBuf, (u64, u64), String)> = Vec::new();
+    let mut out = Vec::new();
+    for pin in pins {
+        let Ok(real) = fs::canonicalize(&pin.path) else {
+            continue;
+        };
+        let Ok(meta) = fs::metadata(&real) else {
+            continue;
+        };
+        let inode = (meta.dev(), meta.ino());
+        if seen
+            .iter()
+            .any(|(p, i, d)| *p == real || *i == inode || *d == pin.sha256)
+        {
+            continue;
+        }
+        seen.push((real, inode, pin.sha256.clone()));
+        out.push(pin);
+    }
+    out
+}
+
+/// Every pinned skill's bundle copy against its pin (§8.3 V22): `None` when
+/// all are there with their digests, else `missing` or `mismatch`.
+pub fn skill_copies_state(dir: &RunDir, records: &[Record]) -> Option<BundleState> {
+    let bundle = records.iter().find_map(|r| match &r.payload {
+        Payload::BundlePinned(b) => Some(b),
+        _ => None,
+    })?;
+    for (name, pin) in &bundle.skills {
+        match dir.read_in("bundle", &format!("skill-{name}.md")) {
+            Ok(None) => return Some(BundleState::Missing),
+            Err(_) => return Some(BundleState::Mismatch),
+            Ok(Some(bytes)) if sha256_hex(&bytes) != pin.sha256 => {
+                return Some(BundleState::Mismatch);
+            }
+            Ok(Some(_)) => {}
+        }
+    }
+    None
+}
+
+/// `(pid, start_time)` of a reviewer an earlier job launched, from its job
+/// directory.
+fn recorded_reviewers(root: &Path) -> Vec<(PathBuf, u32, u64)> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let ctl = entry.path().join("ctl");
+        let Ok(files) = fs::read_dir(&ctl) else {
+            continue;
+        };
+        for f in files.flatten() {
+            if !f.file_name().to_string_lossy().starts_with("reviewer-") {
+                continue;
+            }
+            let Ok(text) = fs::read_to_string(f.path()) else {
+                continue;
+            };
+            if let Some((pid, start)) = text.trim().split_once(':')
+                && let (Ok(pid), Ok(start)) = (pid.parse(), start.parse())
+            {
+                out.push((f.path(), pid, start));
+            }
+        }
+    }
+    out
+}
+
+/// The processes of session `sid` (a reviewer leads its own session).
+fn session_members(sid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // state ppid pgrp session …
+        if fields.first() == Some(&"Z") {
+            continue;
+        }
+        if fields.get(3).and_then(|s| s.parse::<u32>().ok()) == Some(sid)
+            || fields.get(2).and_then(|s| s.parse::<u32>().ok()) == Some(sid)
+        {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// INV-4 for reviewers: before a job launches, every reviewer an earlier
+/// job recorded is confirmed gone — a survivor (its supervising `continue`
+/// was killed) and its session are killed first. `false`: something is
+/// still there after the wait.
+fn end_earlier_reviewers(root: &Path) -> bool {
+    let survivors = recorded_reviewers(root);
+    for (_, pid, start) in &survivors {
+        if af_sandbox::same_process(*pid, *start) {
+            for member in session_members(*pid) {
+                // The members of a reviewer session an earlier job launched.
+                kill_pid(member);
+            }
+        }
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let alive = survivors
+            .iter()
+            .any(|(_, pid, start)| af_sandbox::same_process(*pid, *start));
+        if !alive {
+            for (file, _, _) in &survivors {
+                let _ = fs::remove_file(file);
+            }
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// The resolved profile of the run's first pinned stack (1a pins one).
@@ -196,10 +342,10 @@ fn verifier_line(kind: &VerifierKind, target: Option<&str>) -> String {
     }
 }
 
-fn unavailable(sha: &str, reviewer: &str, prov: Value) -> Map<String, Value> {
+fn unavailable(sha: &str, tree_hash: &str, reviewer: &str, prov: Value) -> Map<String, Value> {
     verify::rec(
         "evidence.review",
-        json!({"sha": sha, "tree_hash": sha, "verdict": "unavailable", "reviewer": reviewer,
+        json!({"sha": sha, "tree_hash": tree_hash, "verdict": "unavailable", "reviewer": reviewer,
                "angle": GENERALIST, "provenance": prov}),
     )
 }
@@ -269,6 +415,17 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
         return Ok(Ran { appended });
     }
+    // The reviewed pair: the latest tree's `(sha, tree_hash)` (INV-5).
+    let tree_hash = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) if t.sha == sha => {
+                Some(t.tree_hash.clone().unwrap_or_else(|| sha.to_owned()))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| sha.to_owned());
     let profile = run_profile(cx.dir, &records);
     let pool = available(cx.record, &profile, backend());
     let pins = pinned(cx.record);
@@ -300,7 +457,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             "unavailable:pool_below_min"
         };
         let facts: Vec<_> = (0..min)
-            .map(|_| unavailable(sha, why, empty_provenance(&template_digest)))
+            .map(|_| unavailable(sha, &tree_hash, why, empty_provenance(&template_digest)))
             .collect();
         let n = facts.len();
         appended.extend(verify::append_held(
@@ -313,8 +470,16 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran { appended });
     }
 
-    // The checkout and the prompts, under the run's verify root.
+    // The checkout and the prompts, under the run's verify root. A reviewer
+    // of an earlier job is confirmed gone first (INV-4), then the abandoned
+    // job directories go.
     let root = verify::run_root(&records, cx.run)?;
+    if !end_earlier_reviewers(&root) {
+        return Err((
+            "a reviewer of an earlier review job is still running and could not be ended; nothing was launched".into(),
+            1,
+        ));
+    }
     verify::sweep(&root, false);
     let base_dir = root.join(format!("review-{}", records.len() + 1));
     let _ = fs::remove_dir_all(&base_dir);
@@ -345,18 +510,22 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         .map(|i| i.path.clone())
         .unwrap_or_else(|| "review".into());
     let mut skill_bodies: Vec<(String, String, Vec<u8>, String)> = Vec::new();
+    let mut damaged = false;
     if let Some(b) = &bundle {
         for key in [review_path.clone(), format!("{review_path}:{GENERALIST}")] {
             for (name, sha256, _, _) in b.skills_placements.get(&key).cloned().unwrap_or_default() {
                 if skill_bodies.iter().any(|s| s.0 == name) {
                     continue;
                 }
-                let body = cx
+                let Some(body) = cx
                     .dir
                     .read_in("bundle", &format!("skill-{name}.md"))
                     .ok()
                     .flatten()
-                    .unwrap_or_default();
+                else {
+                    damaged = true;
+                    continue;
+                };
                 let cause = b
                     .skills
                     .get(&name)
@@ -367,10 +536,54 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             .map(|a| a.cause.clone())
                     })
                     .unwrap_or_else(|| "graph".into());
+                if sha256_hex(&body) != sha256 {
+                    damaged = true;
+                }
                 skill_bodies.push((name, sha256, body, cause));
             }
         }
     }
+    // An attached skill that is not its pinned bytes is never delivered:
+    // the bundle fact blocks (`bundle_invalid`, §8.3 V22).
+    if damaged {
+        let _ = fs::remove_dir_all(&base_dir);
+        let state = skill_copies_state(cx.dir, &records).unwrap_or(BundleState::Mismatch);
+        appended.extend(verify::append_held(
+            cx.dir,
+            &lock,
+            cx.run,
+            vec![verify::rec(
+                "bundle.observed",
+                json!({"state": state, "digest": null}),
+            )],
+            &[None],
+        )?);
+        return Ok(Ran { appended });
+    }
+    // The diff the reviewers judge, computed here from the pinned OIDs
+    // (outside the sandbox; the checkout carries no git metadata).
+    let diff = cx.ctl.observe(
+        cx.leader,
+        &[
+            "-c",
+            "diff.renames=false",
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            &base,
+            sha,
+            "--",
+            ".",
+            &format!(":(exclude){SPEC_ARTIFACT}"),
+        ],
+    );
+    let diff_text = diff
+        .as_ref()
+        .map(|d| String::from_utf8_lossy(d).into_owned())
+        .unwrap_or_default();
     let render = prompt::render(&prompt::Inputs {
         angle: GENERALIST,
         template,
@@ -382,6 +595,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         base: &base,
         spec,
         spec_artifact: SPEC_ARTIFACT,
+        tree_hash: &tree_hash,
+        diff: &diff_text,
     });
     let bytes = render.bytes();
     let prefix_file = base_dir.join("prompt-prefix.md");
@@ -441,8 +656,10 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     drop(lock);
 
     // Outside the lock: each reviewer, one after the other (the supervisor
-    // supervises one command per process).
+    // supervises one command per process). An interrupt ends the running
+    // reviewer's group and descendants and launches no further one.
     let backend = backend();
+    af_sandbox::interrupt_handlers(true);
     let mut results: Vec<Collected> = Vec::new();
     for slot in &slots {
         let digest = file_sha(&slot.pin.path).unwrap_or_default();
@@ -452,8 +669,11 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             "render_format": af_core::render::RENDER_FORMAT, "managed_hooks_present": null,
         });
         let started = crate::now_rfc3339();
-        let outcome = match (&materialized, &written) {
-            (Ok(()), Ok(())) => {
+        if af_sandbox::interrupted() {
+            break;
+        }
+        let outcome = match (&materialized, &written, &diff) {
+            (Ok(()), Ok(()), Ok(_)) => {
                 let scratch = base_dir.join(format!("scratch-{}", slot.reviewer.provider));
                 let home = base_dir.join(format!("home-{}", slot.reviewer.provider));
                 let made = fs::create_dir_all(&scratch).and_then(|()| fs::create_dir_all(&home));
@@ -494,7 +714,21 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             grace: af_sandbox::KILL_GRACE,
                             output_limit: OUTPUT_LIMIT,
                         };
-                        af_sandbox::execute(backend, &profile, &cx.protect, &argv, limits).ok()
+                        let pidfile = base_dir
+                            .join("ctl")
+                            .join(format!("reviewer-{}", slot.reviewer.provider));
+                        let mut on_start = |pid: u32, start: Option<u64>| {
+                            let _ = fs::write(&pidfile, format!("{pid}:{}", start.unwrap_or(0)));
+                        };
+                        af_sandbox::execute_observed(
+                            backend,
+                            &profile,
+                            &cx.protect,
+                            &argv,
+                            limits,
+                            &mut on_start,
+                        )
+                        .ok()
                     }
                 }
             }
@@ -503,6 +737,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         let ended = crate::now_rfc3339();
         // Judged only when the process ended by itself, cleanly, with its
         // whole group gone and nothing left behind (#33·#244·#246).
+        if outcome.as_ref().is_some_and(|o| o.interrupted) {
+            break;
+        }
         let clean = outcome.as_ref().is_some_and(|o| {
             o.exit_code == Some(0)
                 && o.signal.is_none()
@@ -523,7 +760,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         };
         let fact = verify::rec(
             "evidence.review",
-            json!({"sha": sha, "tree_hash": sha, "verdict": verdict,
+            json!({"sha": sha, "tree_hash": tree_hash, "verdict": verdict,
                    "reviewer": slot.reviewer.provider, "angle": GENERALIST, "provenance": prov}),
         );
         let call = verify::rec(
@@ -540,6 +777,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         );
         results.push((fact, outcome.map(|o| o.stdout), call));
     }
+    af_sandbox::interrupt_handlers(false);
+    let interrupted = af_sandbox::interrupted();
     // The checkout and the scratch go; the provider homes stay with the
     // job directory until the next sweep (a dead owner) or `abort`.
     let _ = fs::remove_dir_all(&checkout);
@@ -547,6 +786,21 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         let _ = fs::remove_dir_all(base_dir.join(format!("scratch-{}", slot.reviewer.provider)));
     }
 
+    // Interrupted: every launched reviewer was ended and reaped by its
+    // supervisor; nothing is recorded (no approval evidence).
+    if interrupted {
+        for slot in &slots {
+            let _ = fs::remove_file(
+                base_dir
+                    .join("ctl")
+                    .join(format!("reviewer-{}", slot.reviewer.provider)),
+            );
+        }
+        return Err((
+            "interrupted; the reviewers were ended and nothing was recorded".into(),
+            130,
+        ));
+    }
     // Under the lock again: append only if the job still stands.
     let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let records = verify::read_locked(cx.dir, cx.run)?;
@@ -569,6 +823,13 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             vec![call],
             &[None],
         )?);
+    }
+    for slot in &slots {
+        let _ = fs::remove_file(
+            base_dir
+                .join("ctl")
+                .join(format!("reviewer-{}", slot.reviewer.provider)),
+        );
     }
     Ok(Ran { appended })
 }

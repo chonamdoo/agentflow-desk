@@ -69,6 +69,8 @@ for word in sys.argv[1:]:
                 files[token] = handle.read().decode("utf-8", "replace")
 seen = {"argv": sys.argv[1:], "cwd": os.getcwd(), "home": home, "files": files,
         "env_keys": sorted(os.environ), "pid": os.getpid()}
+if spec.get("child"):
+    subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
 n = 0
 while os.path.exists(os.path.join(home, "fixture-%s-%d.json" % (name, n))):
     n += 1
@@ -77,8 +79,6 @@ try:
         json.dump(seen, handle)
 except OSError as error:
     seen["log_error"] = str(error)
-if spec.get("child"):
-    subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
 if spec.get("exit", 0) < 0:
     sys.stdout.write(spec.get("stdout", ""))
     sys.stdout.flush()

@@ -506,7 +506,9 @@ def test_done_requires_two_independent_reviewer_approvals(af_bin: Path, tmp_path
     assert sorted(r["payload"]["reviewer"] for r in reviews) == ["claude", "codex"]
     for r in reviews:
         p = r["payload"]
-        assert p["verdict"] == "approve" and p["sha"] == sha and p["tree_hash"] == sha
+        tree = [t["payload"] for t in vh.records(rp, body) if t["type"] == "evidence.tree" and t["payload"]["sha"] == sha][-1]
+        # INV-5: the review binds the judged `(sha, tree_hash)` pair (v2.10.14).
+        assert p["verdict"] == "approve" and p["sha"] == sha and p["tree_hash"] == tree.get("tree_hash", sha)
         prov = p["provenance"]
         assert prov["provider_path"] == str(paths[p["reviewer"]])
         assert prov["provider_version"] == "fixture-reviewer 1.0.0"
@@ -946,7 +948,10 @@ def test_review_receipts_bind_by_the_sha_tree_hash_pair(af_bin: Path, tmp_path: 
     run.decision()
     assert any(e["key"] == "approve" for e in run.edges())
     adopted = {r["payload"]["receipt_ref"] for r in run.records() if r["type"] == "node.adopted"}
-    reviews = [r["seq"] for r in run.records() if r["type"] == "evidence.review"]
+    # (PR 12: the fixture repository pins no reviewer, so the review job's
+    # `unavailable` slots are in the ledger too — never adopted.)
+    reviews = [r["seq"] for r in run.records()
+               if r["type"] == "evidence.review" and r["payload"]["verdict"] != "unavailable"]
     assert f"seq:{reviews[0]}" not in adopted and {f"seq:{s}" for s in reviews[1:]} <= adopted
 
 
@@ -1082,12 +1087,16 @@ def test_an_interrupted_continue_kills_its_reviewers_and_the_next_job_confirms_t
     slow = rh.config(tmp_path, {"*": {"stdout": "verdict: approve\n", "sleep": 60, "child": True}}, name="slow.json")
     env = ih.env(rp.home, slow, path="/usr/bin:/bin")
     try:
+        def fresh(seen):
+            return [launch["pid"] for launch in rh.launches(rp) if launch["pid"] not in seen]
+
+        seen: set = set()
         for sig in (signal.SIGINT, signal.SIGTERM):
-            before = len(rh.launches(rp))
             proc = subprocess.Popen([str(rp.binary), "continue", "--run", body["run"]], cwd=rp.leader, env=env,
                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            assert _until(lambda: len(rh.launches(rp)) > before)
-            pids = [launch["pid"] for launch in rh.launches(rp)[before:]]
+            assert _until(lambda: bool(fresh(seen))), sig
+            pids = fresh(seen)
+            seen |= set(pids)
             proc.send_signal(sig)
             proc.wait(timeout=30)
             assert proc.returncode != 0
@@ -1096,11 +1105,10 @@ def test_an_interrupted_continue_kills_its_reviewers_and_the_next_job_confirms_t
             assert left.stdout.strip() == ""
             assert [r for r in rh.reviews(rp, body) if r["payload"]["verdict"] == "approve"] == []
         # SIGKILL: nothing in the supervisor runs; the next job ends the survivor first.
-        before = len(rh.launches(rp))
         proc = subprocess.Popen([str(rp.binary), "continue", "--run", body["run"]], cwd=rp.leader, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        assert _until(lambda: len(rh.launches(rp)) > before)
-        survivor = rh.launches(rp)[before]["pid"]
+        assert _until(lambda: bool(fresh(seen)))
+        survivor = fresh(seen)[0]
         proc.kill()
         proc.wait(timeout=30)
         assert _alive(survivor)
