@@ -193,6 +193,7 @@ def test_project_tool_runs_in_checkout_environment(af_bin, tmp_path: Path):
     pyproject = "[project]\nname = \"fixture\"\nversion = \"0\"\nrequires-python = \">=3.8\"\ndependencies = []\n"
     install_args = ("--toolchain", f"uv={vh.uv_path()}")
     rp = sh.setup(af_bin, tmp_path, files={"pyproject.toml": pyproject}, install_args=install_args)
+    (rp.leader / "uv.lock").unlink()  # the fixture placeholder; lock for real
     _uv_lock(rp)
     sh.commit_all(rp, "lock")
     fake = rp.leader / ".venv" / "bin" / "python"
