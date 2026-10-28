@@ -1186,5 +1186,6 @@ budget(USD, per run), wall time, attempts(invocation당 retry, `attempt_cap`), c
 - **가려진 staging 선언(§5 V29, Codex 2)**: env·팀 pin·비허용 override 때문에 이번 선택에 쓰이지 않는 staged 선언도 V29(profile 존재·경로·symlink·root 존재·`depends_on`·중복·순환)를 받는다 — staging 동사는 그 변경이 새 위반을 만들면 rc 2, `stack check`는 staged 선언의 위반을 오류로 보고한다. 이미 있던 위반은 그것을 고치는 `set`·`remove`를 막지 않는다.
 - **`--local` 범위(§6, Codex 4)**: no-op 판정은 내용과 `scope`를 함께 비교 — 같은 내용의 team↔local 전환은 새 entry.
 - **비밀(§5·§13(d), AGENTS.md)**: staging 동사의 자유 문자열(id·profile·root·provision_root·depends_on·`--select` 단어·remove id)은 `secret_shaped()`면 rc 2·쓰기 0이고 오류에 원문을 넣지 않는다. `StackPin.{id, profile, root, provision_root, depends_on}`은 §5 자유 문자열 열거에 들어가 ledger writer도 거부한다; `start`는 어느 층에서 온 선언이든 pin 전에 같은 검사로 rc 2 `declaration`(필드 이름만).
+- **2026-10-28 재리뷰 보강(Codex 1·2)**: 비밀 검사는 인수만이 아니라 staging 동사가 **만든 모든 op**(confirm이 기존 선언에서 유도한 remove id 포함)의 id·stack 문자열에 출력·append 전 적용(rc 2·쓰기 0·원문 출력 0). 가려진 staging 선언의 V29 개별 검사(비밀·symlink·root 존재·profile 존재)는 `stacks.local.yaml` 병합 **전**의 staged 선언에 하고, 집합 규칙(`depends_on`·중복·순환)은 local까지 적용한 최종 선언에 한다.
 - **CI principal(§6·§13)**: staging은 허용(`by: ci` 기록), 거부는 1b `apply`만.
 - **checkout 옵션(§4.3, #370)**: `--provision-root`를 `CHECKOUT_OPTIONS`에 분류(`--root`는 기존). `--select`·`--profile`의 `:<root>`는 비면제 동사의 단어로 경로 리터럴 판정을 받고 CLI가 checkout 상대 경로만 받는다.

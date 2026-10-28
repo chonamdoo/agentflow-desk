@@ -665,3 +665,33 @@ def test_confirm_detects_the_leader_and_reuses_the_id_of_an_equal_declaration(af
     preview = _json(_stack(t, "confirm", "--from-detect", "--dry-run"))
     assert preview["ops"] == []
     assert [s["id"] for s in preview["after"]["stacks"]] == ["api"]
+
+
+def test_confirm_never_stages_or_prints_a_secret_shaped_id_it_would_remove(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 v2.10.12 §32.12 비밀(재리뷰 Codex 1): `confirm --from-detect`가 기존 선언에서 만든 remove op의 id도 append·출력 전에 `secret_shaped()` — rc 2·쓰기 0·원문 출력 0."""
+    team = (f"schema: 1\nstacks:\n  - {{id: {SECRET_ID}, profile: generic, root: .}}\n"
+            "policy_envelope:\n  stacks:\n    allow_override: [staging]\n")
+    rp = sh.setup(af_bin, tmp_path, files={**PY, ".agent-flow/team.yaml": team})
+    before = _outside_staging(rp)
+    for dry in ([], ["--dry-run"]):
+        result = _stack(rp, "confirm", "--from-detect", *dry)
+        assert result.returncode == 2, (dry, result.stdout, result.stderr)
+        assert SECRET_ID not in result.stdout + result.stderr, dry
+        assert "secret" in (result.stdout + result.stderr).lower(), dry
+    assert _staging(rp) == [] and _outside_staging(rp) == before
+
+
+def test_staged_declarations_shadowed_by_a_local_declaration_still_pass_v29(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §5 V29·v2.10.12 §32.12 가려진 staging 선언(재리뷰 Codex 2): `stacks.local.yaml`이 같은 id를 덮어도 staged 선언 자체는 profile 존재·root 존재를 검사받는다(rc 2·쓰기 0); `stack check`는 그 위반을 오류로 보고한다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    sh.team(rp, "schema: 1\nprofile: python\n")
+    sh.write(rp.leader / ".agent-flow" / "stacks.local.yaml", "stacks:\n  - {id: default, profile: python, root: .}\n")
+    before = _outside_staging(rp)
+    for args in (["set", "default", "--profile", "cobol", "--root", "."],
+                 ["set", "default", "--profile", "python", "--root", "missing"]):
+        result = _stack(rp, *args)
+        assert result.returncode == 2, (args, result.stdout, result.stderr)
+    assert _staging(rp) == [] and _outside_staging(rp) == before
+    _write_staging(rp, [{"op": "set", "id": "default", "stack": {"id": "default", "profile": "cobol", "root": "."}}])
+    check = _json(_stack(rp, "check"), 2)
+    assert any("cobol" in e["message"] for e in check["errors"]), check
