@@ -1,0 +1,188 @@
+"""PR 9 third review guards (design v2.10.11 §32.11 "3차 리뷰"; Opus C1·C2, Codex 1–5).
+
+Fault seams (design §19 T3, `AF_TEST_START_FAULT=<step>`): `kill_after_spec`
+dies right after an adopting start wrote its SPEC, `kill_after_run_dir` right
+after the run directory exists (no genesis yet), `fail_before_claim_slow`
+fails after the genesis like `fail_before_claim` and holds the run lock for a
+while before undoing.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import subprocess
+import time
+from pathlib import Path
+
+import install_helpers as ih
+import ledger_fixture as lf
+import start_helpers as sh
+
+PY = {"pyproject.toml": "[project]\nname = \"x\"\n"}
+
+
+def _journals(rp) -> list[Path]:
+    directory = rp.common / "agent-flow" / "starts"
+    return sorted(directory.glob("*.json")) if directory.exists() else []
+
+
+def _interrupted(rp) -> list[dict]:
+    return sh.report(sh.af(rp, "status"))["interrupted_starts"]
+
+
+def _forge(rp, run: str, payload: dict) -> None:
+    directory = rp.common / "agent-flow" / "starts"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{run}.json").write_text(json.dumps({"run": run, **payload}))
+
+
+# --- A / C1 / Codex 1: other processes never delete ------------------------------------------
+
+
+def test_a_forged_reuse_journal_deletes_no_spec_of_another_run_or_of_the_user(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지(남의 것은 지우지 않음) — 설계 §6 v2.10.11 3차 리뷰·INV-8: 다른 프로세스는 중단 journal을 보고만 한다 — 위조 reuse journal 뒤 무관한 `start`·`abort --run`도 다른 run의 int ws·사용자 checkout의 `spec.md`를 바이트 그대로 둔다(C1·Codex 1)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    spec = sh.write(tmp_path / "spec.md", sh.SPEC)
+    owner, _ = sh.ok_start(rp, "--spec", str(spec))
+    theirs = sh.ws_of(owner) / ".agent-flow" / "spec.md"
+    mine = ih.linked_worktree(rp.leader, tmp_path / "mywt", "mywt")
+    (mine / ".agent-flow").mkdir()
+    own = mine / ".agent-flow" / "spec.md"
+    own.write_text("- U1: written by hand (verify: manual)\n")
+    forged = {}
+    for n, target in enumerate((theirs, own), start=1):
+        run = f"01a18000-0000-7000-8000-00000000000{n}"
+        forged[run] = target
+        _forge(rp, run, {"ws_name": f"int-{run}", "ws": str(target.parent.parent), "branch": "refs/heads/x",
+                         "base": rp.git("rev-parse", "HEAD"), "reuse": True, "agent_flow_dir": True,
+                         "spec_digest": hashlib.sha256(target.read_bytes()).hexdigest()})
+    before = {p: p.read_bytes() for p in (theirs, own)}
+    sh.ok_start(rp)
+    assert {p: p.read_bytes() for p in (theirs, own)} == before
+    rows = {r["run"]: r for r in _interrupted(rp)}
+    assert set(rows) == set(forged)
+    assert all("af abort --run" in r["recovery"] for r in rows.values())
+    for run in forged:
+        assert sh.af(rp, "abort", "--run", run).returncode == 0
+    assert {p: p.read_bytes() for p in (theirs, own)} == before
+    assert _journals(rp) == []
+
+
+def test_another_start_leaves_an_interrupted_start_to_abort(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지 — 설계 §6·§14.1 v2.10.11 3차 리뷰: 다른 `start`는 중단 start를 되돌리지 않는다(보고만) — orphan은 `abort --run`이 지운다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    killed = sh.start(rp, extra_env={"AF_TEST_START_FAULT": "kill_after_worktree"})
+    assert killed.returncode not in (0, 1, 2)
+    [row] = _interrupted(rp)
+    sh.ok_start(rp)
+    assert row["ws"] in sh.residue(rp)["worktrees"]
+    assert [r["run"] for r in _interrupted(rp)] == [row["run"]]
+
+
+def test_abort_leaves_the_spec_of_an_adopted_checkout_in_place(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지 — 설계 §6 v2.10.11 3차 리뷰: reuse·사용자 checkout 안은 지우지 않는다 — 중단된 채택 start의 SPEC도 남기고 보고한다(C1)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    wt = ih.linked_worktree(rp.leader, tmp_path / "feature", "feature")
+    spec = sh.write(tmp_path / "spec.md", sh.SPEC)
+    killed = sh.start(rp, "--reuse-existing-worktree", "--spec", str(spec), cwd=wt,
+                      extra_env={"AF_TEST_START_FAULT": "kill_after_spec"})
+    assert killed.returncode not in (0, 1, 2), killed.returncode
+    [row] = _interrupted(rp)
+    closed = sh.af(rp, "abort", "--run", row["run"])
+    assert closed.returncode == 0, closed.stdout + closed.stderr
+    assert (wt / ".agent-flow" / "spec.md").read_text() == sh.SPEC
+    assert str(wt / ".agent-flow" / "spec.md") in json.dumps(sh.report(closed)["left"])
+    assert _interrupted(rp) == []
+
+
+# --- Codex 2: the failing start undoes under the run lock -------------------------------------
+
+
+def test_the_failing_start_undoes_its_run_while_holding_the_run_lock(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지(잔류 0) — 설계 §6 v2.10.11 3차 리뷰·INV-6: genesis 뒤 실패한 start의 되돌림은 run lock을 쥔 채 — 그 사이 `continue`는 append하지 못하고, 끝나면 잔류 0(Codex 2)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    before = sh.residue(rp)
+    runs = lf.run_dir(rp.common, "x").parent
+    start = subprocess.Popen([str(rp.binary), "start", "--composition", "core-stage1"], cwd=rp.leader,
+                             env=ih.env(rp.home, {"AF_TEST_START_FAULT": "fail_before_claim_slow"}),
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 30
+    ledger = None
+    while time.monotonic() < deadline and ledger is None:
+        found = list(runs.glob("*/ledger.jsonl")) if runs.exists() else []
+        ledger = found[0] if found else None
+        time.sleep(0.02)
+    assert ledger is not None
+    raced = sh.af(rp, "continue", "--run", ledger.parent.name)
+    out, err = start.communicate(timeout=60)
+    assert start.returncode == 1, out + err
+    assert raced.returncode != 0, raced.stdout
+    assert sh.residue(rp) == before
+
+
+# --- Codex 3, Codex 4: abort closes every pre-genesis state, keeps what it cannot prove -------
+
+
+def test_abort_keeps_an_orphan_whose_registration_cannot_be_read(af_bin: Path, tmp_path: Path):
+    """원장 #91·#126 — 유지(관측 실패를 삭제로 강등하지 않음) — 설계 §6 v2.10.11 3차 리뷰: orphan ws의 등록을 판정할 수 없으면 보존·보고(Codex 3)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    killed = sh.start(rp, extra_env={"AF_TEST_START_FAULT": "kill_after_worktree"})
+    assert killed.returncode not in (0, 1, 2)
+    [row] = _interrupted(rp)
+    ws = Path(row["ws"])
+    (ws / ".git").write_text("gitdir: /nonexistent\n")
+    (ws / "notes.txt").write_text("user work\n")
+    closed = sh.af(rp, "abort", "--run", row["run"])
+    assert closed.returncode == 0, closed.stdout + closed.stderr
+    assert (ws / "notes.txt").read_text() == "user work\n"
+    assert str(ws) in json.dumps(sh.report(closed)["left"])
+
+
+def test_abort_closes_a_start_killed_after_its_run_dir_before_genesis(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지(잔류 0) — 설계 §6·§14.1 v2.10.11 3차 리뷰·INV-9: run 디렉터리만 있고 genesis 전에 죽은 start도 `abort --run`이 닫는다(Codex 4)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    before = sh.residue(rp)
+    killed = sh.start(rp, extra_env={"AF_TEST_START_FAULT": "kill_after_run_dir"})
+    assert killed.returncode not in (0, 1, 2), killed.returncode
+    [row] = _interrupted(rp)
+    assert row["run"] in sh.residue(rp)["runs"]
+    closed = sh.af(rp, "abort", "--run", row["run"])
+    assert closed.returncode == 0, closed.stdout + closed.stderr
+    after = sh.residue(rp)
+    assert {k: after[k] for k in ("runs", "claims", "worktrees", "branches")} == \
+        {k: before[k] for k in ("runs", "claims", "worktrees", "branches")}
+    assert _interrupted(rp) == []
+
+
+# --- C2 / Codex 5: repo-id restore counts active runs only --------------------------------------------
+
+
+def test_a_lost_repo_id_is_restored_from_the_active_run_not_reissued(af_bin: Path, tmp_path: Path):
+    """원장 #140 — 유지(registration identity 불변) — 설계 §3 v2.10.11 3차 리뷰: `repo-id` 파일이 없어도 활성 run이 기록한 id가 있으면 그 값 — 새 id를 발급하지 않는다(Codex 5)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    a, _ = sh.ok_start(rp)
+    recorded = sh.one(rp, a["run"], "run.created")["repo_id"]
+    (rp.common / "agent-flow" / "repo-id").unlink()
+    b, _ = sh.ok_start(rp)
+    assert sh.one(rp, b["run"], "run.created")["repo_id"] == recorded
+    assert sh.ws_of(b).parent.name == recorded
+
+
+def test_disagreeing_active_runs_block_start_until_they_are_aborted(af_bin: Path, tmp_path: Path):
+    """원장 #140 — 유지 — 설계 §3 v2.10.11 3차 리뷰·INV-9: 활성 run의 기록이 갈리면 `start` rc 2 — 갈린 run들의 `abort`(손상 ledger 포함)가 해소하고, 끝난 run의 기록은 세지 않는다(C2)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    ids = ["01a18000-0000-7000-8000-0000000000a1", "01a18000-0000-7000-8000-0000000000b2"]
+    runs = [lf.run_id(31), lf.run_id(32)]
+    for run, repo_id in zip(runs, ids):
+        records = lf.base_run()
+        records[0] = lf.run_created(repo_id=repo_id)
+        lf.write_run(rp.common, run, records)
+    damaged = sh.ledger_path(rp, runs[1])
+    damaged.write_bytes(damaged.read_bytes()[:-10])
+    (rp.common / "agent-flow" / "repo-id").write_text("garbage\n")
+    assert sh.refused(sh.start(rp))["refused"] == "repo_id"
+    for run in runs:
+        result = sh.af(rp, "abort", "--run", run)
+        assert result.returncode == 0, result.stdout + result.stderr
+    sh.ok_start(rp)
