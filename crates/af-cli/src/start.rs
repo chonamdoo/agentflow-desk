@@ -1318,8 +1318,27 @@ fn load_manifest(name: &str, home: &SkillHome<'_>) -> R<Manifest> {
             SkillHome::Kit => {
                 af_install::asset_bytes(&format!("skills/{name}/{path}")).map(<[u8]>::to_vec)
             }
-            SkillHome::Dir(dir) => af_install::fsutil::read_regular(&dir.join(rel))
-                .map_err(|e| manifest_refusal(name, format_args!("inject {path}: {e}")))?,
+            SkillHome::Dir(dir) => {
+                // Every intermediate component is a real directory inside the
+                // skill directory — no symlink anywhere on the way (Codex P2).
+                let parts: Vec<_> = rel.components().collect();
+                let mut walk = dir.to_path_buf();
+                for part in &parts[..parts.len().saturating_sub(1)] {
+                    walk.push(part);
+                    let real_dir =
+                        std::fs::symlink_metadata(&walk).is_ok_and(|m| m.file_type().is_dir());
+                    if !real_dir {
+                        return Err(manifest_refusal(
+                            name,
+                            format_args!(
+                                "inject path {path:?} goes through a symlink or a missing directory"
+                            ),
+                        ));
+                    }
+                }
+                af_install::fsutil::read_regular(&dir.join(rel))
+                    .map_err(|e| manifest_refusal(name, format_args!("inject {path}: {e}")))?
+            }
         };
         let Some(body) = body else {
             return Err(manifest_refusal(

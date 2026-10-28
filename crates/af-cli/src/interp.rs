@@ -452,23 +452,41 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
 /// session's generation at that point. Lines are untrusted routing data;
 /// each is taken once (`line` on both facts is the
 /// watermark — every fact records its spool line index).
-fn collect_submissions(l: &mut impl Ledger, ws: &Path) -> Result<usize, Fail> {
+fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<usize, Fail> {
     let path = ws.join(".agent-flow-scratch").join("renders.jsonl");
     let bytes = match af_install::fsutil::read_regular(&path) {
         Ok(Some(bytes)) => bytes,
         _ => return Ok(0),
     };
-    // The watermark: the spool line index every collected fact records.
-    let next_line = l
-        .records()
-        .iter()
-        .filter_map(|r| match &r.payload {
-            Payload::RenderSubmitted(s) => Some(s.line + 1),
-            Payload::SessionGeneration(g) => Some(g.line + 1),
-            _ => None,
-        })
-        .max()
-        .unwrap_or(0);
+    // One watermark per fact kind (Codex review P2): a line that yields a
+    // generation and a submission resumes the missing one after a crash
+    // between the two appends, without a second generation.
+    let watermark = |records: &[Record], generation: bool| -> u64 {
+        records
+            .iter()
+            .filter_map(|r| match &r.payload {
+                Payload::RenderSubmitted(s) if !generation => Some(s.line + 1),
+                Payload::SessionGeneration(g) if generation => Some(g.line + 1),
+                _ => None,
+            })
+            .max()
+            .unwrap_or(0)
+    };
+    let next_generation = watermark(l.records(), true);
+    let next_submission = watermark(l.records(), false);
+    let next_line = next_generation.min(next_submission);
+    // A spool session id is untrusted: only an id of this run's binding log
+    // that is not secret-shaped is ever written (AGENTS.md, Codex review P1).
+    let bound: Vec<String> = match (
+        root.parent().and_then(Path::parent).and_then(Path::parent),
+        root.file_name().and_then(|n| n.to_str()),
+    ) {
+        (Some(common), Some(run)) => af_boundary::binding::read_run(common, run)
+            .into_iter()
+            .map(|b| b.session_id)
+            .collect(),
+        _ => Vec::new(),
+    };
     let mut added = 0;
     for (index, text) in bytes.split(|b| *b == b'\n').enumerate() {
         let index = index as u64;
@@ -481,9 +499,9 @@ fn collect_submissions(l: &mut impl Ledger, ws: &Path) -> Result<usize, Fail> {
         if v["schema"] != 1 {
             continue;
         }
-        let session = v["session_id"]
-            .as_str()
-            .filter(|s| !s.is_empty() && s.len() <= 256);
+        let session = v["session_id"].as_str().filter(|s| {
+            bound.iter().any(|b| b == s) && af_core::secret::secret_shaped(s).is_none()
+        });
         let generation_of = |records: &[Record], session: Option<&str>| -> u64 {
             session.map_or(0, |id| {
                 records
@@ -497,7 +515,7 @@ fn collect_submissions(l: &mut impl Ledger, ws: &Path) -> Result<usize, Fail> {
             (Some("session_start"), Some("session_render")) => ("session_render", true),
             _ => continue,
         };
-        if start {
+        if start && index >= next_generation {
             let (Some(id), Some(cause)) = (
                 session,
                 v["cause"]
@@ -524,7 +542,8 @@ fn collect_submissions(l: &mut impl Ledger, ws: &Path) -> Result<usize, Fail> {
         ) else {
             continue;
         };
-        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if index < next_submission || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+        {
             continue;
         }
         let task = l.records().iter().find_map(|r| match &r.payload {
@@ -594,7 +613,7 @@ pub fn collect(
         observed.insert("cost_confirmed".into(), json!(confirmed));
     }
     if let Some(ws) = ws {
-        let submitted = collect_submissions(l, ws)?;
+        let submitted = collect_submissions(l, root, ws)?;
         if submitted > 0 {
             observed.insert("render_submitted".into(), json!(submitted));
         }

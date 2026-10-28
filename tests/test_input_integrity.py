@@ -311,3 +311,18 @@ def test_requires_skills_attach_the_dependency_closure_on_the_same_node(af_bin: 
     _skill_dir(rp, "mine", "# mine\n", manifest="name: mine\nrequires_skills: [nowhere]\n")
     _declare(rp, ["mine"], ["mine"])
     assert sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))["refused"] == "unknown_skill"
+
+
+def test_an_inject_path_through_a_symlinked_directory_is_refused(af_bin: Path, tmp_path: Path):
+    """원장 #223 — 유지 — 설계 §33.9(2026-10-28 Codex 리뷰 P2): inject 경로는 모든 요소가 스킬 디렉터리 안의 실제 디렉터리·정규 파일이어야 한다 — 중간 디렉터리가 바깥을 가리키는 심볼릭 링크면 rc 2(`unsupported_manifest`)이고 바깥 파일을 bundle에 넣지 않는다."""
+    rp = sh.setup(af_bin, tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "rules.md").write_text("outside secret rules\n", encoding="utf-8")
+    d = _skill_dir(rp, "mine", "# mine\n", manifest="name: mine\ninject: [SKILL.md, refs/rules.md]\n")
+    (d / "refs").symlink_to(outside, target_is_directory=True)
+    _declare(rp, ["mine"], ["mine"])
+    before = sh.residue(rp)
+    refusal = sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))
+    assert refusal["refused"] == "unsupported_manifest", refusal
+    assert sh.residue(rp) == before

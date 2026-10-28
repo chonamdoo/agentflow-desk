@@ -112,3 +112,43 @@ def test_a_taken_over_session_gets_nothing_on_compact(af_bin: Path, tmp_path: Pa
     assert take.returncode == 0, take.stdout + take.stderr
     result = _session_start(rp, ws, "sess-owner", "compact")
     assert (result.returncode, result.stdout) == (0, ""), result.stderr
+
+
+def _spool_line(ws: Path, **fields) -> None:
+    spool = ws / ".agent-flow-scratch" / "renders.jsonl"
+    line = {"schema": 1, "event": "session_start", "channel": "session_render", "cause": "compact",
+            "session_id": "sess-owner", "invocation": None, "attempt": None, "bytes": None,
+            "sha256": None, "generation": None}
+    line.update(fields)
+    spool.write_text(spool.read_text() + json.dumps(line) + "\n")
+
+
+@pytest.mark.parametrize("session", [
+    pytest.param("token=sk-ant-api03-" + "a" * 40, id="secret_shaped"),
+    pytest.param("sess-never-bound", id="not_a_bound_session"),
+])
+def test_a_spool_session_id_enters_the_ledger_only_as_a_bound_non_secret_id(af_bin: Path, tmp_path: Path, session: str):
+    """원장 해당 없음 — AGENTS.md(자유 문자열은 append 전 공통 비밀 검사)·설계 §5·§13(d)·§33.10(2026-10-28 Codex 리뷰 P1): spool은 신뢰하지 않는 입력이다 — `session.generation.session_id`는 이 run의 binding 로그에 있는 session id와 같고 `secret_shaped()`에 걸리지 않을 때만 기록된다; 그 밖의 줄은 fact를 만들지 않는다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    _spool_line(ws, session_id=session)
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert [r for r in sh.records(rp, run) if r["type"] == "session.generation"] == []
+    assert session not in (rp.common / "agent-flow" / "runs" / run / "ledger.jsonl").read_text()
+
+
+def test_a_partially_collected_session_start_line_resumes_without_a_duplicate_generation(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §33.10(2026-10-28 Codex 리뷰 P2): 한 spool 줄이 `session.generation`과 `render.submitted` 두 fact가 되므로 둘 사이에서 중단되면 다음 `continue`가 빠진 `render.submitted`만 마저 기록하고 세대를 다시 올리지 않는다(fact 종류별 watermark)."""
+    import graph_helpers as gh
+    import ledger_fixture as lf
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    assert _session_start(rp, ws, "sess-owner", "compact").returncode == 0
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    records = sh.records(rp, run)
+    last_sub = max(i for i, r in enumerate(records) if r["type"] == "render.submitted"
+                   and r["payload"]["channel"] == "session_render")
+    lf.write_run(rp.common, run, gh.strip(records[:last_sub] + records[last_sub + 1:]))  # the crash window
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    records = sh.records(rp, run)
+    assert [r["payload"]["generation"] for r in records if r["type"] == "session.generation"] == [1]
+    assert [r["payload"]["channel"] for r in records if r["type"] == "render.submitted"] == \
+        ["continue_context", "session_render"]
