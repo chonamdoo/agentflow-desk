@@ -16,6 +16,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+import install_helpers as ih
+
 SH = "/bin/sh"
 
 # Host configuration directory names protected under HOME, leader and
@@ -59,6 +61,14 @@ class Layout:
             path.mkdir(parents=True, exist_ok=True)
             paths[key] = path
         return cls(root=root.resolve(), **paths)
+
+
+def installed_layout(af_bin: Path, root: Path) -> Layout:
+    """``Layout.create`` inside an installed repository at ``root``."""
+    # design §14.1 v2.10.4: `sandbox` is relayed to the installed binary, so
+    # the guards need an installation (fixture prep only).
+    ih.install_repo(af_bin, root)
+    return Layout.create(root)
 
 
 SYS_LANDLOCK_CREATE_RULESET = {"x86_64": 444, "aarch64": 444}

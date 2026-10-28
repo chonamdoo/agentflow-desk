@@ -1,18 +1,371 @@
+"""Provider error observation guards (design §5 `provider.error`, product-gaps G-P1; ledger #318).
+
+``provider.error.category`` comes from a diagnostic *source* — the result
+event, an ``api_retry`` event, the transcript's structured error — and never
+from numbers in a body. The guards feed ``af host collect --host claude``
+the stream a spawned ``claude -p --output-format stream-json`` would print
+(hand-written in the documented shape) and ``af host transcript`` a session
+transcript.
+
+Also the sandbox output-limit guard (design §9, §20.2 PR 8, ledger #186).
+"""
+
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
 
-from sandbox_helpers import Layout, shell
+import host_cli as hc
+from sandbox_helpers import Layout, installed_layout, shell
+
+
+ERROR_KEYS = {"category", "retry_after_s", "request_id", "observed_from"}
+
+
+def _retry(status, error, delay_ms=None, **extra) -> dict:
+    event = {"type": "system", "subtype": "api_retry", "attempt": 1, "max_retries": 10, "session_id": "s1"}
+    event.update({"error_status": status, "error": error})
+    if delay_ms is not None:
+        event["retry_delay_ms"] = delay_ms
+    event.update(extra)
+    return event
+
+
+def _text(text: str) -> dict:
+    return {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": text}]}}
+
+
+def _tool_result(text: str) -> dict:
+    return {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": text}]}}
+
+
+def _result(subtype="success", is_error=False, text="done", **extra) -> dict:
+    event = {"type": "result", "subtype": subtype, "is_error": is_error, "num_turns": 3, "duration_api_ms": 1200,
+             "session_id": "s1"}
+    if text is not None:
+        event["result"] = text
+    event.update(extra)
+    return event
+
+
+BODY_NUMBERS = (
+    "429 too many requests; rate limit resets in 5 minutes",
+    "HTTP 429 Too Many Requests",
+    "API Error: 429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\"}}",
+    "API Error: 529 overloaded_error",
+    "status code: 503",
+    "You've hit your limit. Usage limit resets in 5 minutes.",
+    'Traceback ...\n  File "x.py", line 429, in main\nValueError: bad',
+    "unexpected status 429 of 500 cases",
+)
+
+
+@pytest.mark.parametrize("text", BODY_NUMBERS)
+def test_provider_error_category_requires_diagnostic_source_not_body_numbers(af_bin: Path, tmp_path: Path, text: str):
+    """원장 #318 — 유지(본문의 일반 숫자 429·529는 rate limit·overload가 아니다; category 원천은 result subtype·`api_retry`·exit code·transcript, G-P1).
+
+    The same words in assistant text, tool output, the result body or a
+    non-JSON line produce no ``provider.error``; the run exits ``completed``.
+    """
+    lines = [_text(text), _tool_result(text), text, _result(text=text)]
+    out = hc.collect(af_bin, tmp_path, lines, "--exit-code", "0")
+    assert out["provider_errors"] == []
+    assert out["exited"]["cause"] == "completed"
+
+
+@pytest.mark.parametrize(
+    ("event", "expected"),
+    (
+        (_retry(429, "rate_limit", 30000), ("rate_limit", 30)),
+        (_retry(429, None, 1500), ("rate_limit", 2)),
+        (_retry(529, "overloaded"), ("overloaded", None)),
+        (_retry(500, "server_error"), ("server_error", None)),
+        (_retry(503, None), ("server_error", None)),
+        (_retry(401, "authentication_failed"), ("auth", None)),
+        (_retry(None, "authentication_failed"), ("auth", None)),
+        (_retry(None, "billing_error"), ("spend_cap", None)),
+        (_retry(None, "rate_limit"), ("rate_limit", None)),
+        (_retry(404, None), ("model_not_found", None)),
+        (_retry(None, None), ("unknown", None)),
+        (_retry("429", "weird"), ("unknown", None)),
+    ),
+    ids=(
+        "429", "429-no-error", "529", "500", "503", "401", "auth-word", "billing", "rate-word",
+        "404", "bare", "string-status",
+    ),
+)
+def test_api_retry_events_classify_by_structured_fields(af_bin: Path, tmp_path: Path, event: dict, expected):
+    """원장 #318 — 유지(실제 진단은 식별한다: 구조화된 `error_status`·`error` 필드만 category 입력, G-P1)."""
+    out = hc.collect(af_bin, tmp_path, [event, _result()], "--exit-code", "0")
+    assert len(out["provider_errors"]) == 1
+    error = out["provider_errors"][0]
+    assert set(error) == ERROR_KEYS
+    assert (error["category"], error["retry_after_s"]) == expected
+    assert error["observed_from"] == "api_retry"
+
+
+def test_error_result_without_a_structured_status_is_unknown_not_guessed(af_bin: Path, tmp_path: Path):
+    """원장 #318 — 유지(`is_error` result의 본문 숫자로 category를 추측하지 않는다 — `unknown`은 비소비 `provider_unavailable`, §32.2)."""
+    out = hc.collect(
+        af_bin, tmp_path, [_result(is_error=True, text="API Error: 429 rate_limit_error")], "--exit-code", "1"
+    )
+    assert out["provider_errors"] == [
+        {"category": "unknown", "retry_after_s": None, "request_id": None, "observed_from": "result"}
+    ]
+    assert out["exited"]["cause"] == "provider_error"
+
+
+def test_transcript_errors_classify_by_the_structured_error_field(af_bin: Path, tmp_path: Path):
+    """원장 #318 — 유지(host 세션 transcript의 API 오류는 구조화된 `error` 필드로만 분류; 본문 숫자 무시, G-P1 host 세션 관측)."""
+    def api_error(ts: str, error, text: str, request_id=None) -> dict:
+        entry = {
+            "type": "assistant",
+            "isApiErrorMessage": True,
+            "timestamp": ts,
+            "message": {"id": f"x{ts}", "model": "<synthetic>", "role": "assistant",
+                        "content": [{"type": "text", "text": text}]},
+        }
+        if error is not None:
+            entry["error"] = error
+        if request_id is not None:
+            entry["requestId"] = request_id
+        return entry
+
+    entries = [
+        api_error("2026-10-27T10:01:00Z", "rate_limit", "API Error: 500", "req_1"),
+        api_error("2026-10-27T10:02:00Z", "server_error", "API Error: 429 Too Many Requests"),
+        api_error("2026-10-27T10:03:00Z", None, "API Error: 429"),
+        api_error("2026-10-27T11:03:00Z", "rate_limit", "outside the window"),
+        _text("HTTP 429 Too Many Requests") | {"timestamp": "2026-10-27T10:04:00Z"},
+    ]
+    path = tmp_path / "t.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries), "utf-8")
+    out = hc.transcript(af_bin, tmp_path, path, "2026-10-27T10:00:00Z", "2026-10-27T10:30:00Z")
+    assert out["provider_errors"] == [
+        {"category": "rate_limit", "retry_after_s": None, "request_id": "req_1", "observed_from": "transcript"},
+        {"category": "server_error", "retry_after_s": None, "request_id": None, "observed_from": "transcript"},
+        {"category": "unknown", "retry_after_s": None, "request_id": None, "observed_from": "transcript"},
+    ]
+
+
+# --- §5 provider.error rules (ii)–(vi), v2.10.3 --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("result", "expected_error", "expected_cause"),
+    (
+        (_result("error_during_execution", True, None, error_status=429), "rate_limit", "provider_error"),
+        (_result("error_during_execution", True, None, error="rate_limit_error"), "rate_limit", "provider_error"),
+        (_result("success", True, "x", error="overloaded_error"), "overloaded", "provider_error"),
+        (_result("success", True, "x", error_status=529, error="rate_limit"), "overloaded", "provider_error"),
+        (_result("error_during_execution", True, None, error="context_limit"), "context_limit", "context_limit"),
+        (_result("error_max_turns", True, None, error_status=429), None, "max_turns"),
+        (_result("error_max_budget_usd", True, None, error="rate_limit"), None, "budget"),
+        (_result("error_during_execution", True, None), None, "unknown"),
+    ),
+    ids=(
+        "during-execution-429", "during-execution-kind", "success-error-kind", "status-wins",
+        "context-limit", "max-turns-is-a-cause", "budget-is-a-cause", "no-structured-field",
+    ),
+)
+def test_error_results_classify_by_structured_fields_regardless_of_subtype(
+    af_bin: Path, tmp_path: Path, result: dict, expected_error, expected_cause: str
+):
+    """원장 #318 — 유지(오류 result는 subtype과 무관하게 구조화 필드(`error_status`·`error`)로 `provider.error`를 만든다; 턴·예산 상한 subtype은 `worker.exited.cause`로만, 설계 §5 규칙 (ii))."""
+    out = hc.collect(af_bin, tmp_path, [result], "--exit-code", "1")
+    if expected_error is None:
+        assert out["provider_errors"] == []
+    else:
+        assert out["provider_errors"] == [
+            {"category": expected_error, "retry_after_s": None, "request_id": None, "observed_from": "result"}
+        ]
+    assert out["exited"]["cause"] == expected_cause
+
+
+def test_consuming_categories_never_fall_to_unknown(af_bin: Path, tmp_path: Path):
+    """원장 #318 — 유지(소비 범주 `context_limit`·`max_output_tokens`·`invalid_output`은 adapter 소유 host 값 대응표로 보존 — `unknown`(비소비)으로 떨어지면 attempt 처분이 바뀐다, 설계 §5 규칙 (iii)).
+
+    The adapter's declared table equals the fixture; every listed host value
+    maps the same way through ``api_retry``, error results and transcript
+    API-error entries; unlisted values are ``unknown``.
+    """
+    table = hc.fixture("claude_error_kinds.json")
+    kinds, unmapped = table["kinds"], table["unmapped"]
+    assert hc.capabilities(af_bin, tmp_path, "claude")["provider_error_kinds"] == kinds
+    assert {"context_limit", "max_output_tokens", "invalid_output"} <= set(kinds.values())
+
+    values = [*kinds, *unmapped]
+    expected = [kinds.get(value, "unknown") for value in values]
+    retries = hc.collect(af_bin, tmp_path, [_retry(None, value) for value in values] + [_result()], "--exit-code", "0")
+    assert [e["category"] for e in retries["provider_errors"]] == expected
+    for value, category in zip(values, expected):
+        out = hc.collect(
+            af_bin, tmp_path, [_result("error_during_execution", True, None, error=value)], "--exit-code", "1"
+        )
+        assert [e["category"] for e in out["provider_errors"]] == [category], value
+
+    entries = [
+        {"type": "assistant", "isApiErrorMessage": True, "error": value, "timestamp": f"2026-10-27T10:{i:02d}:00Z",
+         "message": {"id": f"e{i}", "model": "<synthetic>", "role": "assistant", "content": []}}
+        for i, value in enumerate(values)
+    ]
+    path = tmp_path / "t.jsonl"
+    path.write_text("".join(json.dumps(e) + "\n" for e in entries), "utf-8")
+    out = hc.transcript(af_bin, tmp_path, path, "2026-10-27T10:00:00Z", "2026-10-27T11:00:00Z")
+    assert [e["category"] for e in out["provider_errors"]] == expected
+
+
+ASSISTANT = {"type": "assistant", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "par"}]}}
+TORN = '{"type": "assistant", "message": {"id": "m2", "role": "assistant", "content": [{"type": "te'
+
+
+@pytest.mark.parametrize(
+    ("lines", "tail", "flags"),
+    (
+        ([ASSISTANT], "", ["--exit-code", "1"]),
+        ([], TORN, ["--exit-code", "1"]),
+        ([{"type": "system", "subtype": "init"}, ASSISTANT], TORN, ["--exit-code", "137"]),
+    ),
+    ids=("assistant-then-exit", "torn-last-line", "torn-after-assistant"),
+)
+def test_partial_response_without_a_result_is_response_incomplete(af_bin: Path, tmp_path: Path, lines, tail, flags):
+    """원장 해당 없음 — 설계 §5 provider.error 규칙 (iv)(assistant 응답이 시작됐는데 terminal result 없이 비정상 종료 — 잘린 마지막 줄 포함 — 는 `response_incomplete, observed_from: exit_code`, 비소비)."""
+    out = hc.collect(af_bin, tmp_path, lines, *flags, tail=tail)
+    assert out["provider_errors"] == [
+        {"category": "response_incomplete", "retry_after_s": None, "request_id": None, "observed_from": "exit_code"}
+    ]
+    assert out["exited"]["cause"] == "provider_error"
+
+
+@pytest.mark.parametrize(
+    ("lines", "tail", "flags", "cause"),
+    (
+        ([ASSISTANT], TORN, ["--signal", "15"], "signal"),
+        ([ASSISTANT], "", ["--signal", "9"], "signal"),
+        ([], "", ["--exit-code", "0"], "unknown"),
+        ([], "", ["--exit-code", "1"], "unknown"),
+        (["plain text on stdout", "HTTP 429"], "", ["--exit-code", "1"], "unknown"),
+        ([ASSISTANT], "", [], "unknown"),
+        ([ASSISTANT], "", ["--exit-code", "0"], "unknown"),
+        ([ASSISTANT, _result()], "", ["--exit-code", "1"], "unknown"),
+    ),
+    ids=(
+        "cancel-signal-torn", "timeout-signal", "empty-exit-0", "exit-code-only", "text-only",
+        "exit-unobserved", "assistant-exit-0", "result-then-exit-1",
+    ),
+)
+def test_cancel_empty_output_and_bare_exit_codes_make_no_provider_error(
+    af_bin: Path, tmp_path: Path, lines, tail, flags, cause: str
+):
+    """원장 해당 없음 — 설계 §5 provider.error 규칙 (iv)(v)(제어기 cancel·timeout(signal)·정상 빈 출력·스트림 없는 exit code 단독은 `provider.error`를 만들지 않는다 — crash를 비소비로 오분류하지 않음)."""
+    out = hc.collect(af_bin, tmp_path, lines, *flags, tail=tail)
+    assert out["provider_errors"] == []
+    assert out["exited"]["cause"] == cause
+
+
+def test_lone_surrogates_do_not_drop_result_events(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §5 규칙 (vi)(collect 진입점도 짝 없는 surrogate를 U+FFFD로 치환 — `error_max_turns`의 cause·subtype이 보존된다)."""
+    line = '{"type": "result", "subtype": "error_max_turns", "is_error": true, "num_turns": 9, "result": "x \\udc00"}'
+    out = hc.collect(af_bin, tmp_path, [line], "--exit-code", "1")
+    assert out["exited"]["cause"] == "max_turns"
+    assert out["exited"]["result_subtype"] == "error_max_turns"
+    assert out["exited"]["num_turns"] == 9
+    retry = '{"type": "system", "subtype": "api_retry", "error_status": 429, "error": "rate_limit \\ud800"}'
+    out = hc.collect(af_bin, tmp_path, [retry], "--exit-code", "1")
+    assert [e["category"] for e in out["provider_errors"]] == ["rate_limit"]
+
+
+@pytest.mark.parametrize(("delay_ms", "seconds"), ((30000, 30), (999, 1), (1000, 1), (1001, 2), (0, 0)))
+def test_retry_delay_milliseconds_become_seconds(af_bin: Path, tmp_path: Path, delay_ms: int, seconds: int):
+    """원장 해당 없음 — 설계 §5 `provider.error.retry_after_s`(Claude `api_retry.retry_delay_ms`는 ms — 올림한 초로 변환, ms를 그대로 초로 쓰지 않는다)."""
+    out = hc.collect(af_bin, tmp_path, [_retry(429, "rate_limit", delay_ms)], "--exit-code", "1")
+    assert out["provider_errors"][0]["retry_after_s"] == seconds
+
+
+def test_oversized_stream_is_too_large_not_a_crash(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §8.2(입력 크기 상한: 초과 stream은 관측 없음 + `too_large`, 패닉 없음, 추측 0)."""
+    limit = hc.capabilities(af_bin, tmp_path, "claude")["limits"]["payload_bytes"]
+    raw = (json.dumps(_retry(429, "rate_limit")) + "\n").encode()
+    raw += b" " * (limit + 1 - len(raw))
+    out = hc.body(hc.af(af_bin, tmp_path, "host", "collect", "--host", "claude", "--exit-code", "1", stdin=raw))
+    assert out["too_large"] is True
+    assert out["provider_errors"] == []
+    assert out["exited"]["cause"] == "unknown"
+    small = hc.collect(af_bin, tmp_path, [_retry(429, "rate_limit")], "--exit-code", "1")
+    assert small["too_large"] is False
+
+
+
+@pytest.mark.parametrize(
+    "subtype", ("error_max_turns", "error_max_budget_usd", "error_max_structured_output_retries")
+)
+@pytest.mark.parametrize(
+    "fields",
+    ({"error_status": 429}, {"error": "rate_limit"}, {"error_status": 529, "error": "overloaded_error"}),
+    ids=("status", "kind", "both"),
+)
+def test_limit_subtypes_never_make_a_provider_error(af_bin: Path, tmp_path: Path, subtype: str, fields: dict):
+    """원장 #318 — 유지(상한 subtype 3종은 구조화 필드가 붙어도 `provider.error`를 만들지 않는다 — 소비 상한 종료에 비소비 장애가 섞이지 않는다, 설계 §5 (ii) b37fa8c)."""
+    out = hc.collect(af_bin, tmp_path, [_result(subtype, True, None, **fields)], "--exit-code", "1")
+    assert out["provider_errors"] == []
+    assert out["exited"]["cause"] == {
+        "error_max_turns": "max_turns",
+        "error_max_budget_usd": "budget",
+        "error_max_structured_output_retries": "structured_output_missing",
+    }[subtype]
+
+
+@pytest.mark.parametrize(
+    ("lines", "tail"),
+    (
+        ([], '{"type": "user", "message": {"role": "user", "content": "assistant", "x":'),
+        ([], '{"type": "system", "subtype": "init", "note": "assistant", "x":'),
+        ([], '{"message": {"type": "assistant", "content": "assistant"}, "type": "us'),
+        ([], '{"type": "stream_event", "event": {"type": "ping", "x": "assistant'),
+        ([{"type": "stream_event", "event": {"type": "ping"}}], ""),
+        ([{"type": "stream_event", "event": {"type": "message_stop"}}], ""),
+        ([{"type": "user", "message": {"role": "user", "content": "assistant"}}], ""),
+        ([], '{"x": "{\\"type\\": \\"assistant\\"", "y":'),
+    ),
+    ids=(
+        "torn-user-with-assistant-text", "torn-system", "nested-type-only", "torn-ping",
+        "ping-only", "message-stop", "user-line", "type-inside-a-string",
+    ),
+)
+def test_response_start_is_structural_not_textual(af_bin: Path, tmp_path: Path, lines, tail):
+    """원장 #318 — 유지(부분 응답의 "응답 시작"은 최상위 `type`과 adapter 대응표의 `stream_event` 종류로만 판정 — 본문 문자열 "assistant"·`ping`은 근거가 아니다, 설계 §5 (iv)(v))."""
+    out = hc.collect(af_bin, tmp_path, lines, "--exit-code", "1", tail=tail)
+    assert out["provider_errors"] == []
+    assert out["exited"]["cause"] == "unknown"
+
+
+@pytest.mark.parametrize(
+    ("lines", "tail"),
+    (
+        ([], '{"session_id": "s1", "type": "assistant", "message": {"id": "m'),
+        ([], '{"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"te'),
+        ([{"type": "stream_event", "event": {"type": "message_start"}}], ""),
+        ([{"type": "stream_event", "event": {"type": "content_block_start"}}], ""),
+    ),
+    ids=("torn-assistant-type-not-first", "torn-delta", "message-start", "content-block-start"),
+)
+def test_structural_response_start_without_result_is_response_incomplete(af_bin: Path, tmp_path: Path, lines, tail):
+    """원장 해당 없음 — 설계 §5 (iv)(최상위 `type`이 첫 키가 아니어도 토큰 단위로 찾는다; 응답 시작 `stream_event` 종류는 adapter 대응표)."""
+    caps = hc.capabilities(af_bin, tmp_path, "claude")
+    assert caps["response_start_events"] == ["content_block_delta", "content_block_start", "message_start"]
+    out = hc.collect(af_bin, tmp_path, lines, "--exit-code", "1", tail=tail)
+    assert [e["category"] for e in out["provider_errors"]] == ["response_incomplete"]
+
 
 LIMIT = 1024
 FLOOD = "i=0; while [ $i -lt 2000 ]; do printf 'fixture-output-line-%04d-padding-padding\\n' $i; i=$((i+1)); done"
 
 
 @pytest.fixture
-def layout(tmp_path: Path) -> Layout:
-    return Layout.create(tmp_path)
+def layout(af_bin: Path, tmp_path: Path) -> Layout:
+    return installed_layout(af_bin, tmp_path)
 
 
 @pytest.mark.parametrize("profile", ("reviewer", "verify"))

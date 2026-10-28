@@ -60,13 +60,22 @@ def _copy_af_core(repo: Path, tmp_path: Path) -> Path:
     return crate
 
 
+def _append(text: str, addition: str) -> str:
+    """Append to a copied file; an added ``[dependencies]`` table replaces the existing one."""
+    if "\n[dependencies]\n" in addition and "\n[dependencies]\n" in text:
+        head, _, rest = text.partition("\n[dependencies]\n")
+        _, sep, tail = rest.partition("\n[")
+        text = head + ("\n" + sep.lstrip("\n") + tail if sep else "\n")
+    return text + addition
+
+
 @pytest.mark.parametrize("case", sorted(BYPASSES))
 def test_af_core_policy_catches_known_bypasses(repo: Path, tmp_path: Path, case: str):
     """원장 해당 없음 — 설계 §4.3 INV-1: 우회 반례(리뷰 지적 포함)가 하나씩 다시 RED가 된다."""
     crate = _copy_af_core(repo, tmp_path)
     relative, addition = BYPASSES[case]
     target = crate / relative
-    target.write_text(target.read_text("utf-8") + addition, "utf-8")
+    target.write_text(_append(target.read_text("utf-8"), addition), "utf-8")
     assert af_core_policy.violations(crate, repo / "Cargo.toml") != []
 
 
@@ -91,11 +100,27 @@ def test_af_core_policy_accepts_a_pure_dependency_without_defaults(repo: Path, t
     crate = _copy_af_core(repo, tmp_path)
     manifest = crate / "Cargo.toml"
     manifest.write_text(
-        manifest.read_text("utf-8")
-        + '\n[dependencies]\nserde = { version = "1", default-features = false, features = ["alloc"] }\n',
+        _append(
+            manifest.read_text("utf-8"),
+            '\n[dependencies]\nserde = { version = "1", default-features = false, features = ["alloc"] }\n',
+        ),
         "utf-8",
     )
     assert af_core_policy.violations(crate, repo / "Cargo.toml") == []
+
+
+@pytest.fixture
+def run_af(af_bin: Path, tmp_path: Path):
+    """``af`` run inside an installed repository (design §14.1 v2.10.4: the
+    asset listing is not a self-handled command; fixture prep only)."""
+    import install_helpers as ih
+
+    installed = ih.install_repo(af_bin, tmp_path / "installed")
+
+    def run(*args: str):
+        return ih.run(af_bin, *args, cwd=installed, home=tmp_path)
+
+    return run
 
 
 def _assets_tree(repo: Path) -> list[str]:

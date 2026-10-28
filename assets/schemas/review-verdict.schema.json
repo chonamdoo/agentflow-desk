@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-flow/review-verdict/1",
+  "title": "agent-flow review verdict",
+  "description": "The structured output of one reviewer process. Exactly one verdict per output; findings cite the reviewed tree.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "verdict", "findings"],
+  "properties": {
+    "schema": {"const": 1},
+    "verdict": {"enum": ["approve", "request_changes"]},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["severity", "message"],
+        "properties": {
+          "severity": {"enum": ["blocker", "major", "minor", "nit"]},
+          "path": {"type": "string", "maxLength": 512},
+          "line": {"type": "integer", "minimum": 1},
+          "spec_id": {"type": "string", "maxLength": 64},
+          "message": {"type": "string", "minLength": 1, "maxLength": 2000}
+        }
+      }
+    }
+  }
+}

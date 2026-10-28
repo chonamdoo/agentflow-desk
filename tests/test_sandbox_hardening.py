@@ -18,15 +18,15 @@ from pathlib import Path
 
 import pytest
 
-from sandbox_helpers import Layout, base_env, exec_args, kernel_landlock_abi, sandbox_exec, shell
+from sandbox_helpers import Layout, base_env, exec_args, installed_layout, kernel_landlock_abi, sandbox_exec, shell
 
 PY = "/usr/bin/python3"
 PROFILES = ("verify", "reviewer")
 
 
 @pytest.fixture
-def layout(tmp_path: Path) -> Layout:
-    return Layout.create(tmp_path)
+def layout(af_bin: Path, tmp_path: Path) -> Layout:
+    return installed_layout(af_bin, tmp_path)
 
 
 def _inner_json(outcome: dict) -> dict:

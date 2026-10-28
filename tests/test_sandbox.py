@@ -10,6 +10,7 @@ from sandbox_helpers import (
     Layout,
     append_op,
     base_env,
+    installed_layout,
     kernel_landlock_abi,
     list_op,
     mkdir_op,
@@ -23,8 +24,8 @@ from sandbox_helpers import (
 )
 
 @pytest.fixture
-def layout(tmp_path: Path) -> Layout:
-    return Layout.create(tmp_path)
+def layout(af_bin: Path, tmp_path: Path) -> Layout:
+    return installed_layout(af_bin, tmp_path)
 
 
 def test_sandbox_probe_reports_landlock_abi_and_launchable_profiles(af_bin: Path, layout: Layout):

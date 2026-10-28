@@ -139,8 +139,8 @@ jobs:
         with:
           name: af-linux-x64
           path: ${{ runner.temp }}/af-bin
-      # Scaffold scope: release dry run -> install.sh -> installed launcher.
-      # `af install`/`af status`/kit.json checks join with the install PR.
+      # release dry run -> install.sh -> installed launcher -> `af install`
+      # into a tmp git repo (packaging r1 §6.5 install-smoke).
       - name: install.sh from a local release dry run
         run: |
           bin="$RUNNER_TEMP/af-bin/af"
@@ -153,4 +153,19 @@ jobs:
           launcher="$RUNNER_TEMP/prefix/bin/agent-flow-kit"
           test "$("$launcher" --version)" = "af $version"
           cmp "$bin" "$RUNNER_TEMP/prefix/share/agent-flow/versions/$version/af"
-          "$launcher" kit assets --list
+      - name: af install into a tmp git repo, status, kit.json digest, managed worktree skip
+        run: |
+          launcher="$RUNNER_TEMP/prefix/bin/agent-flow-kit"
+          repo="$RUNNER_TEMP/smoke-repo"
+          git init -q -b main "$repo"
+          git -C "$repo" -c user.name=ci -c user.email=ci@example.invalid commit -q --allow-empty -m init
+          "$launcher" install --root "$repo"
+          (cd "$repo" && "$launcher" kit assets --list > /dev/null)
+          (cd "$repo" && .agent-flow/bin/af status)
+          expected=$(sha256sum "$RUNNER_TEMP/af-bin/af" | cut -d ' ' -f 1)
+          recorded=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary"]["sha256"])' \
+            "$repo/.git/agent-flow/kit/kit.json")
+          test "$recorded" = "$expected"
+          git -C "$repo" worktree add -q -b smoke-wt "$RUNNER_TEMP/smoke-wt"
+          (cd "$RUNNER_TEMP/smoke-wt" && "$launcher" install) | grep -F "worktree install skipped: $repo"
+          test ! -e "$RUNNER_TEMP/smoke-wt/.agent-flow"

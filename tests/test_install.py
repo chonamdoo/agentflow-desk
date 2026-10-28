@@ -1,11 +1,21 @@
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import pwd
+import re
+import shlex
 import shutil
+import subprocess
 import tarfile
 from pathlib import Path
 
 import pytest
+import yaml
 
+import install_helpers as ih
+import ledger_fixture as lf
 from release_helpers import build_release, read_sums, sha256, tarball_name, workspace_version
 
 
@@ -92,3 +102,854 @@ def test_release_dry_run_fails_closed_when_a_packaging_step_fails(
     assert "release dry run:" not in result.stdout
     assert not out.exists() or list(out.iterdir()) == []
     assert [p.name for p in tmp_path.iterdir() if p.name.startswith(".")] == []
+
+
+# --- project installation (packaging r1 §4–§5, design §6·§15; §20.2 PR 4) ------
+
+SKILL_MD = ".agent-flow/skills/agent-flow/SKILL.md"
+GENERIC = ".agent-flow/profiles/generic.yaml"
+TEMPLATE = ".agent-flow/templates/_shared/review/correctness.md"
+HOOK_NAMES = ("bind-host-worktree", "guard-host-worktree", "guard-protected-branch",
+              "spool-command-run", "worktree-tripwire")
+
+
+@pytest.fixture
+def home(tmp_path: Path) -> Path:
+    path = tmp_path / "home"
+    path.mkdir()
+    return path
+
+
+@pytest.fixture
+def leader(tmp_path: Path) -> Path:
+    return ih.make_repo(tmp_path / "leader")
+
+
+def _write_receipt(leader: Path, record: dict) -> None:
+    (ih.kit_dir(leader) / "kit-assets.json").write_text(json.dumps(record), "utf-8")
+
+
+def test_install_writes_kit_json_schema_2_with_the_binary_copy_links_and_pins(
+        af_bin: Path, leader: Path, home: Path, repo: Path):
+    """원장 #164 — 유지(설치본은 repo-local `<common>/agent-flow/kit/`; packaging r1 §4.3 kit.json schema 2 필수 필드)."""
+    result = ih.ok_install(af_bin, leader, home)
+    common = (leader / ".git").resolve()
+    kit = ih.kit_json(leader)
+    assert kit["schema"] == 2 and kit["generation"] == 1
+    assert kit["kit"]["name"] == "agent-flow"
+    assert kit["kit"]["version"] == workspace_version(repo)
+    assert kit["kit"]["target"] == "x86_64-unknown-linux-musl"
+    assert kit["kit"]["artifact_digest"] == sha256(af_bin)
+    assert kit["kit_origin"] == {"kind": "path", "path": str(af_bin.resolve()), "sha256": sha256(af_bin),
+                                 "version": workspace_version(repo)}
+    assert set(kit["kit"]["build"]) == {"commit", "rustc"}
+    assert kit["root"] == {"leader": str(leader.resolve()), "common_dir": str(common)}
+    binary = ih.installed_binary(leader)
+    assert kit["binary"]["path"] == str(common / "agent-flow" / "kit" / "bin" / "af")
+    assert kit["binary"]["sha256"] == sha256(af_bin) == ih.sha256(binary)
+    assert kit["binary"]["size"] == binary.stat().st_size
+    assert binary.read_bytes() == af_bin.read_bytes()
+    assert binary.stat().st_mode & 0o777 == 0o755
+    links = [str(leader.resolve() / ".agent-flow" / "bin" / name) for name in ("af", "agent-flow")]
+    assert kit["binary"]["links"] == links
+    for link in links:
+        assert os.readlink(link) == kit["binary"]["path"]
+    assert kit["hooks"] == {"enabled": True, "hosts": ["claude"]}
+    assert sorted(kit["managed_hooks"]) == sorted(HOOK_NAMES)
+    assert kit["host_registrations"]["claude"]["file"] == ".claude/settings.local.json"
+    assert len(kit["host_registrations"]["claude"]["digest"]) == 64
+    gitconfig = common / "agent-flow" / "gitconfig"
+    assert kit["git_config_global_digest"] == ih.sha256(gitconfig)
+    assert kit["installed_at"] and kit["updated_at"] == kit["installed_at"]
+    assert kit["profile"] == {"selected": "generic", "selected_by": "fallback", "installed": ["generic"]}
+    assert set(kit["toolchain"]) == {"git", "uv", "python", "node"}
+    assert set(kit["providers"]) == {"claude", "codex", "omp"}
+    first = result.stdout.splitlines()[0]
+    assert "(generation 1)" in first and str(leader.resolve()) in first
+    journal = json.loads((ih.kit_dir(leader) / "install.journal.json").read_text("utf-8"))
+    assert journal["generation"] == 1 and journal["state"] == "committed"
+    assert ih.receipt(leader)["version"] == 1 and ih.receipt(leader)["generation"] == 1
+
+
+def test_install_pins_the_embedded_pricing_table_and_schema_digests(af_bin: Path, leader: Path, home: Path,
+                                                                      repo: Path):
+    """원장 해당 없음 — 설계 §16.2·product-gaps G-P5·G-P13: `pricing.json`·`schemas/*`는 내장 자산이고 install이 digest를 pin한다."""
+    ih.ok_install(af_bin, leader, home)
+    pins = ih.kit_json(leader)["asset_pins"]
+    expected = {"pricing.json"} | {
+        p.relative_to(repo / "assets").as_posix() for p in (repo / "assets" / "schemas").glob("*.json")
+    }
+    assert len(expected) == 4
+    assert set(pins) == expected
+    for rel, digest in pins.items():
+        assert digest == sha256(repo / "assets" / rel), rel
+
+
+@pytest.mark.parametrize("kind", ("plan", "handoff"))
+def test_plan_submit_schema_is_an_embedded_pinned_asset(repo: Path, af_bin: Path, tmp_path: Path, kind: str):
+    """원장 해당 없음 — product-gaps G-P5: `af plan|handoff schema`는 내장 schema와 digest를 출력하고 아무것도 쓰지 않는다(설치본 없으면 rc 2, §14.1 v2.10.4)."""
+    name = {"plan": "plan-submit", "handoff": "handoff"}[kind]
+    path = repo / "assets" / "schemas" / f"{name}.schema.json"
+    bare = ih.make_repo(tmp_path / "bare")
+    missing = ih.run(af_bin, kind, "schema", cwd=bare, home=tmp_path)
+    assert missing.returncode == 2 and missing.stdout == ""
+    assert "installation could not be found" in missing.stderr
+    installed = ih.install_repo(af_bin, tmp_path / "installed")
+    before = ih.tree_state(tmp_path)
+    result = ih.run(af_bin, kind, "schema", cwd=installed, home=tmp_path)
+    assert result.returncode == 0, result.stderr
+    body = json.loads(result.stdout)
+    assert body == {"name": name, "path": f"schemas/{name}.schema.json", "sha256": sha256(path),
+                    "schema": json.loads(path.read_text("utf-8"))}
+    schema = body["schema"]
+    assert schema["type"] == "object" and schema["additionalProperties"] is False
+    assert ih.tree_state(tmp_path) == before
+    assert (repo / "assets" / "schemas" / "review-verdict.schema.json").is_file()
+    for extra in (["schema", "x"], ["schemas"]):
+        assert ih.run(af_bin, kind, *extra, cwd=installed, home=tmp_path).returncode == 2
+
+
+def test_reinstall_updates_unedited_managed_files(af_bin: Path, leader: Path, home: Path):
+    """원장 #1 — 유지(재설치는 사용자가 편집하지 않은 kit 관리 파일을 최신으로 갱신한다; 판정 = receipt digest)."""
+    ih.ok_install(af_bin, leader, home)
+    for rel in (SKILL_MD, GENERIC, TEMPLATE):
+        target = leader / rel
+        shipped = target.read_bytes()
+        old = b"# what an older kit shipped\n"
+        target.write_bytes(old)
+        record = ih.receipt(leader)
+        record["files"][rel] = hashlib.sha256(old).hexdigest()
+        _write_receipt(leader, record)
+        result = ih.ok_install(af_bin, leader, home)
+        assert target.read_bytes() == shipped, rel
+        assert f"upgraded: {rel}" in result.stdout
+        assert "backup: " not in result.stdout
+        assert ih.receipt(leader)["files"][rel] == hashlib.sha256(shipped).hexdigest()
+
+
+def test_reinstall_upgrades_untouched_skill_and_keeps_user_edit(af_bin: Path, leader: Path, home: Path):
+    """원장 #156 — 유지(hash가 다른 사용자 편집 skill은 덮지 않고, 기록과 같은 파일만 갱신·보고한다)."""
+    ih.ok_install(af_bin, leader, home)
+    skill = leader / SKILL_MD
+    edited = b"---\nname: agent-flow\n---\n# our team rules\n"
+    skill.write_bytes(edited)
+    template = leader / TEMPLATE
+    shipped_template = template.read_bytes()
+    result = ih.ok_install(af_bin, leader, home)
+    assert skill.read_bytes() == edited
+    assert result.stdout.count(f"skipped (user-modified): {SKILL_MD}") == 1
+    assert template.read_bytes() == shipped_template
+    assert f"user-modified): {TEMPLATE}" not in result.stdout
+
+
+def test_reinstall_never_launders_a_user_edit_into_the_record(af_bin: Path, leader: Path, home: Path):
+    """원장 #157 — 유지(기록과 다른 내용을 기록으로 승격하지 않고, 편집은 매 재설치 보존·같은 편집은 1회만 알림(receipt 기록), 백업은 미러 트리 밖)."""
+    ih.ok_install(af_bin, leader, home)
+    target = leader / GENERIC
+    recorded = ih.receipt(leader)["files"][GENERIC]
+    target.write_bytes(b"id: generic\n# ours\n")
+    for attempt in range(3):
+        result = ih.ok_install(af_bin, leader, home)
+        assert target.read_bytes() == b"id: generic\n# ours\n"
+        assert result.stdout.count(f"skipped (user-modified): {GENERIC}") == (1 if attempt == 0 else 0)
+        assert ih.receipt(leader)["files"][GENERIC] == recorded
+    target.write_bytes(b"id: generic\n# ours, again\n")
+    again = ih.ok_install(af_bin, leader, home)
+    assert again.stdout.count(f"skipped (user-modified): {GENERIC}") == 1
+    assert ih.receipt(leader)["files"][GENERIC] == recorded
+    assert not list((leader / ".agent-flow" / "profiles").glob("*.bak*"))
+    assert not (leader / ".agent-flow" / "backups").exists()
+
+
+def test_unrecorded_assets_upgrade_once_inside_and_untouched_outside(af_bin: Path, leader: Path, home: Path):
+    """원장 #176 — 유지(`.agent-flow` 안 무기록 자산은 백업 뒤 1회 갱신, 밖은 미변경, symlink 경유 쓰기 금지)."""
+    ih.ok_install(af_bin, leader, home)
+    target = leader / TEMPLATE
+    shipped = target.read_bytes()
+    target.write_bytes(b"# stale copy\n")
+    (ih.kit_dir(leader) / "kit-assets.json").unlink()
+    result = ih.ok_install(af_bin, leader, home)
+    assert target.read_bytes() == shipped
+    assert f"upgraded: {TEMPLATE}" in result.stdout
+    backups = [p for p in (leader / ".agent-flow" / "backups").rglob("*") if p.is_file()]
+    assert [p.read_bytes() for p in backups] == [b"# stale copy\n"]
+    assert f"backup: {backups[0].relative_to(leader).as_posix()}" in result.stdout
+    assert not list(target.parent.glob("*.bak*"))
+    again = ih.ok_install(af_bin, leader, home)
+    assert f"upgraded: {TEMPLATE}" not in again.stdout
+
+    outside = home.parent / "shared-templates"
+    outside.mkdir()
+    (outside / "correctness.md").write_bytes(b"# shared\n")
+    review = leader / ".agent-flow" / "templates" / "_shared" / "review"
+    shutil.rmtree(review)
+    review.symlink_to(outside, target_is_directory=True)
+    result = ih.ok_install(af_bin, leader, home)
+    assert (outside / "correctness.md").read_bytes() == b"# shared\n"
+    assert f"skipped (symlinked path): {TEMPLATE}" in result.stdout
+
+
+def test_unrecorded_assets_outside_agent_flow_are_left_alone(af_bin: Path, leader: Path, home: Path):
+    """원장 #231 — 유지(경로·이름만으로 소유를 추정해 지우거나 덮지 않는다; 기록 없는 host 경로의 사용자 사본은 보존·무기록)."""
+    entry = leader / ".claude" / "skills" / "agent-flow"
+    entry.mkdir(parents=True)
+    (entry / "SKILL.md").write_bytes(b"# our own agent-flow notes\n")
+    result = ih.ok_install(af_bin, leader, home)
+    assert not entry.is_symlink()
+    assert (entry / "SKILL.md").read_bytes() == b"# our own agent-flow notes\n"
+    assert "skipped (not managed): .claude/skills/agent-flow" in result.stdout
+    assert not any(k.startswith(".claude/") for k in ih.receipt(leader)["files"])
+    again = ih.ok_install(af_bin, leader, home)
+    assert (entry / "SKILL.md").read_bytes() == b"# our own agent-flow notes\n"
+    assert "skipped (not managed): .claude/skills/agent-flow" in again.stdout
+
+
+def test_symlinked_host_skill_root_is_skipped_not_written_through(af_bin: Path, leader: Path, home: Path,
+                                                                    tmp_path: Path):
+    """원장 #4 — 유지(symlink된 host skill root 밖에 쓰지 않고 사용자 native skill을 묵시적으로 덮지 않는다)."""
+    shared = tmp_path / "shared-skills"
+    (shared / "other").mkdir(parents=True)
+    (leader / ".claude").mkdir()
+    (leader / ".claude" / "skills").symlink_to(shared, target_is_directory=True)
+    before = ih.tree_state(shared)
+    result = ih.ok_install(af_bin, leader, home)
+    assert ih.tree_state(shared) == before
+    assert "skipped (symlinked path): .claude/skills/agent-flow" in result.stdout
+
+
+def test_reinstall_keeps_installed_at_and_bumps_updated_at(af_bin: Path, leader: Path, home: Path):
+    """원장 #107 — 유지(재설치는 `installed_at` 보존, `updated_at`만 갱신; packaging r1 generation은 install마다 증가)."""
+    ih.ok_install(af_bin, leader, home)
+    first = ih.kit_json(leader)
+    ih.ok_install(af_bin, leader, home, "--no-hooks")
+    second = ih.kit_json(leader)
+    assert second["installed_at"] == first["installed_at"]
+    assert second["updated_at"] >= first["updated_at"]
+    assert second["generation"] == first["generation"] + 1
+    assert ih.receipt(leader)["generation"] == second["generation"]
+    assert second["hooks"]["enabled"] is False
+    assert ih.managed_commands(ih.claude_settings(leader)) == []
+
+
+def test_install_keeps_full_runtime_profile_catalog_and_custom_profiles(af_bin: Path, leader: Path, home: Path,
+                                                                         run_af, repo: Path):
+    """원장 #147 — 유지(내장 profile 카탈로그는 좁히지 않고 `generic`은 항상 깔린다; custom·local은 보존, 수정본 무백업 삭제 없음)."""
+    catalog = sorted(p.stem for p in (repo / "assets" / "profiles").glob("*.yaml"))
+    other = ih.install_repo(af_bin, leader.parent / "other")
+    listed = ih.run(af_bin, "kit", "assets", "--list", cwd=other, home=home).stdout.splitlines()
+    assert sorted(p[len("profiles/"):-len(".yaml")] for p in listed if p.startswith("profiles/")) == catalog
+    assert {"generic", "python", "node", "typescript"} <= set(catalog)
+
+    profiles = leader / ".agent-flow" / "profiles"
+    profiles.mkdir(parents=True)
+    (profiles / "house.yaml").write_bytes(b"id: house\n")
+    (profiles / "python.local.yaml").write_bytes(b"gates: []\n")
+    ih.ok_install(af_bin, leader, home, "--profile", "python")
+    assert ih.kit_json(leader)["profile"] == {"selected": "python", "selected_by": "explicit",
+                                              "installed": ["generic", "python"]}
+    for pid in ("generic", "python"):
+        assert (profiles / f"{pid}.yaml").read_bytes() == (repo / "assets" / "profiles" / f"{pid}.yaml").read_bytes()
+    ih.ok_install(af_bin, leader, home, "--profile", "node")
+    assert (profiles / "house.yaml").read_bytes() == b"id: house\n"
+    assert (profiles / "python.local.yaml").read_bytes() == b"gates: []\n"
+    assert (profiles / "python.yaml").is_file() and (profiles / "generic.yaml").is_file()
+    assert ih.kit_json(leader)["profile"]["installed"] == ["generic", "node", "python"]
+    bad = ih.install(af_bin, leader, home, "--profile", "cobol")
+    assert bad.returncode == 2 and "cobol" in bad.stderr
+
+
+def test_every_profile_declares_branching_contract_and_ignore_rules_once(af_bin: Path, leader: Path, home: Path,
+                                                                          repo: Path):
+    """원장 #20 — 유지(각 profile은 branching·PR target을 선언하고, install은 ignore 규칙을 중복 추가하지 않는다)."""
+    for path in sorted((repo / "assets" / "profiles").glob("*.yaml")):
+        profile = yaml.safe_load(path.read_text("utf-8"))
+        assert profile["id"] == path.stem
+        assert {"strategy", "base", "integration"} <= set(profile["branching"]), path.name
+        assert profile["pr"]["target_branch"], path.name
+        assert all(gate["id"] != "architecture-lint" for gate in profile.get("gates", [])), path.name
+        assert isinstance(profile.get("test_paths"), list), path.name
+        assert not {"reviewer", "model", "effort"} & set(profile), path.name
+    for _ in range(3):
+        ih.ok_install(af_bin, leader, home)
+    lines = [line for line in ih.exclude_lines(leader) if line and not line.startswith("#")]
+    assert lines and len(lines) == len(set(lines))
+
+
+def test_reinstall_preserves_local_reviewer_policy_without_shipped_pin(af_bin: Path, leader: Path, home: Path,
+                                                                        repo: Path):
+    """원장 #282 — 유지(배포 profile은 reviewer model·effort를 고정하지 않고, 고정은 local override로만 — 재설치에 보존)."""
+    for path in (repo / "assets" / "profiles").glob("*.yaml"):
+        text = path.read_text("utf-8")
+        assert not re.search(r"^\s*(model|effort|reviewer_model)\s*:", text, re.M), path.name
+    local = leader / ".agent-flow" / "profiles" / "python.local.yaml"
+    ih.ok_install(af_bin, leader, home, "--profile", "python")
+    local.write_bytes(b"review:\n  model: claude-opus-x\n  effort: high\n")
+    for _ in range(2):
+        ih.ok_install(af_bin, leader, home, "--profile", "python")
+        assert local.read_bytes() == b"review:\n  model: claude-opus-x\n  effort: high\n"
+    assert ".agent-flow/profiles/python.local.yaml" not in ih.receipt(leader)["files"]
+
+
+def test_generated_ignore_patterns_are_root_anchored(af_bin: Path, leader: Path, home: Path):
+    """원장 #22 — 유지(install이 쓰는 ignore 패턴은 루트 고정; 저장소의 다른 `skills/*/agents/` 같은 source를 숨기지 않는다)."""
+    ih.ok_install(af_bin, leader, home)
+    managed = [line for line in ih.exclude_lines(leader) if line and not line.startswith("#")]
+    assert managed and all(line.startswith(("/", "!/")) for line in managed)
+    for rel in ("skills/x/agents/a.md", "pkg/.agent-flow/notes.md", "pkg/.claude/settings.local.json"):
+        (leader / rel).parent.mkdir(parents=True, exist_ok=True)
+        (leader / rel).write_text("x\n")
+    status = ih.git(leader, "status", "--porcelain", "--untracked-files=all")
+    for rel in ("skills/x/agents/a.md", "pkg/.agent-flow/notes.md", "pkg/.claude/settings.local.json"):
+        assert rel in status, rel
+
+
+def test_exclude_keeps_team_pin_spec_compositions_and_project_skills_trackable(af_bin: Path, leader: Path,
+                                                                                home: Path):
+    """원장 #270 — 유지(tracked `.gitignore`는 고치지 않고 `info/exclude` 6패턴만 관리; team.yaml·spec.md·compositions·node-types·project-skills는 추적 가능)."""
+    (leader / ".gitignore").write_bytes(b"*.log\n")
+    ih.git(leader, "add", ".gitignore")
+    ih.git(leader, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "ignore")
+    exclude = leader / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(exist_ok=True)
+    exclude.write_text("# user rule\n*.tmp\n")
+    ih.ok_install(af_bin, leader, home)
+    assert (leader / ".gitignore").read_bytes() == b"*.log\n"
+    lines = ih.exclude_lines(leader)
+    assert lines[:2] == ["# user rule", "*.tmp"]
+    for pattern in ("/.agent-flow/*", "!/.agent-flow/team.yaml", "!/.agent-flow/spec.md",
+                    "!/.agent-flow/compositions/", "!/.agent-flow/node-types/", "!/.agent-flow/project-skills/"):
+        assert lines.count(pattern) == 1, pattern
+    tracked = [".agent-flow/team.yaml", ".agent-flow/spec.md", ".agent-flow/compositions/x/1.yaml",
+               ".agent-flow/node-types/n.yaml", ".agent-flow/project-skills/house/SKILL.md"]
+    for rel in tracked:
+        (leader / rel).parent.mkdir(parents=True, exist_ok=True)
+        (leader / rel).write_text("x\n")
+    status = ih.git(leader, "status", "--porcelain", "--untracked-files=all").splitlines()
+    assert sorted(line[3:] for line in status) == sorted(tracked)
+    ih.ok_install(af_bin, leader, home)
+    assert ih.exclude_lines(leader) == lines
+
+
+def test_reinstall_leaves_tracked_tree_clean(af_bin: Path, leader: Path, home: Path):
+    """원장 #83 — 유지(install이 다시 쓰는 관리 파일은 추적되지 않고 재설치가 tracked tree를 더럽히지 않는다)."""
+    ih.ok_install(af_bin, leader, home)
+    assert ih.git(leader, "status", "--porcelain", "--untracked-files=all") == ""
+    ih.ok_install(af_bin, leader, home, "--profile", "python")
+    assert ih.git(leader, "status", "--porcelain", "--untracked-files=all") == ""
+    assert not (leader / "AGENTS.md").exists() and not (leader / "CLAUDE.md").exists()
+
+
+def test_install_leaves_project_workflows_untouched(af_bin: Path, leader: Path, home: Path):
+    """원장 #242 — 유지(install은 `.agent-flow/workflows/`를 만들지 않고 기존 사본은 바이트 그대로 둔다)."""
+    ih.ok_install(af_bin, leader, home)
+    workflows = leader / ".agent-flow" / "workflows"
+    assert not workflows.exists()
+    workflows.mkdir()
+    (workflows / "default.yaml").write_bytes(b"name: default\n# ours\n")
+    ih.ok_install(af_bin, leader, home)
+    assert (workflows / "default.yaml").read_bytes() == b"name: default\n# ours\n"
+    assert [p.name for p in workflows.iterdir()] == ["default.yaml"]
+
+
+def test_install_never_creates_memory_dir_and_preserves_legacy_memory(af_bin: Path, leader: Path, home: Path):
+    """원장 #188 — 유지(install은 memory 디렉터리를 만들지 않고 미등록 lore·memory 명령을 안내하지 않는다)."""
+    ih.ok_install(af_bin, leader, home)
+    assert not (leader / ".agent-flow" / "memory").exists()
+    for path in (leader / ".agent-flow").rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            text = path.read_text("utf-8", errors="replace")
+            assert not re.search(r"\b(af|agent-flow) (memory|lore)\b", text), path
+
+
+def test_install_leaves_legacy_memory_untouched(af_bin: Path, leader: Path, home: Path):
+    """원장 #342 — 유지(은퇴 memory reader·빈 memory 생성 부활 금지; legacy memory·사용자 bytes는 설치·재설치에 보존)."""
+    memory = leader / ".agent-flow" / "memory"
+    memory.mkdir(parents=True)
+    (memory / "entities.jsonl").write_bytes(b'{"k": 1}\n')
+    for _ in range(2):
+        ih.ok_install(af_bin, leader, home)
+        assert [p.name for p in memory.iterdir()] == ["entities.jsonl"]
+        assert (memory / "entities.jsonl").read_bytes() == b'{"k": 1}\n'
+
+
+def test_install_never_installs_or_registers_graphify(af_bin: Path, leader: Path, home: Path):
+    """원장 #11 — 유지(기본 Graphify 설치·host 등록·초기 graph 생성은 retired, 복원 금지)."""
+    ih.ok_install(af_bin, leader, home)
+    assert not [p for p in leader.rglob("*") if "graphify" in p.name.lower()]
+    for path in [leader / ".claude" / "settings.local.json", *(leader / ".agent-flow").rglob("*")]:
+        if path.is_file() and not path.is_symlink():
+            assert b"graphify" not in path.read_bytes().lower(), path
+
+
+def test_install_removes_broad_codex_project_trust(af_bin: Path, leader: Path, home: Path):
+    """원장 #62 — 유지(reverted 설계 복원 금지: host 설정은 읽기 전용, Codex broad trust 자동 등록 없음 — HOME 아래 쓰기 0)."""
+    codex = home / ".codex"
+    codex.mkdir()
+    (codex / "config.toml").write_bytes(b'[projects."/"]\ntrust_level = "untrusted"\n')
+    before = ih.tree_state(home)
+    ih.ok_install(af_bin, leader, home)
+    assert ih.tree_state(home) == before
+    assert not (leader / ".codex").exists() and not (leader / ".omp").exists()
+
+
+def test_hook_runtime_stays_repo_local_not_user_global(af_bin: Path, leader: Path, home: Path, tmp_path: Path):
+    """원장 #164 — 유지(hook runtime·installer를 사용자 전역 공유 runtime으로 재중앙화하지 않는다)."""
+    xdg = tmp_path / "xdg"
+    xdg.mkdir()
+    before = ih.tree_state(home), ih.tree_state(xdg)
+    ih.ok_install(af_bin, leader, home, extra_env={"XDG_STATE_HOME": str(xdg), "XDG_CONFIG_HOME": str(xdg)})
+    assert (ih.tree_state(home), ih.tree_state(xdg)) == before
+    binary = ih.kit_json(leader)["binary"]["path"]
+    assert binary.startswith(str((leader / ".git").resolve()) + "/")
+    commands = ih.managed_commands(ih.claude_settings(leader))
+    assert commands
+    for _, command in commands:
+        assert shlex.split(command)[0] == binary
+
+
+def test_install_help_writes_nothing_and_unknown_args_are_rejected(af_bin: Path, leader: Path, home: Path):
+    """원장 #187 — 유지(`install --help`는 root 오류보다 먼저 usage만 출력·무기록; 모르는 인자·값 없는 옵션은 거부)."""
+    before = ih.tree_state(leader)
+    for args in (("--help",), ("-h",), ("--root", str(leader / "missing"), "--help")):
+        result = ih.install(af_bin, leader, home, *args)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.startswith("usage: af install")
+        assert ih.tree_state(leader) == before
+    for args in (("--bogus",), ("--profile",), ("--hosts",), ("--hosts", "vim"), ("--toolchain", "git"),
+                 ("--toolchain", "git=relative/git"), ("extra",), ("--force-managed",)):
+        result = ih.install(af_bin, leader, home, *args)
+        assert result.returncode == 2, (args, result.stdout)
+        assert result.stdout == ""
+        assert ih.tree_state(leader) == before, args
+
+
+@pytest.mark.parametrize("args", (("--root=",), ("--root", ""), ("--root", "--no-hooks")))
+def test_install_root_requires_a_real_value(af_bin: Path, leader: Path, home: Path, args):
+    """원장 #155 — 유지(빈 값·플래그 모양 값은 cwd로 접히지 않고 거부)."""
+    (leader / "--no-hooks").mkdir()
+    before = ih.tree_state(leader)
+    result = ih.install(af_bin, leader, home, *args)
+    assert result.returncode == 2
+    assert result.stderr.strip().endswith("--root requires a value")
+    assert ih.tree_state(leader) == before
+
+
+def test_install_root_option_targets_that_root_or_fails(af_bin: Path, tmp_path: Path, home: Path):
+    """원장 #155 — 유지(`--root`는 어느 진입점에서든 그 경로에 설치하거나 실패한다; cwd로 조용히 접히지 않는다)."""
+    caller = ih.make_repo(tmp_path / "caller")
+    target = ih.make_repo(tmp_path / "target")
+    ih.ok_install(af_bin, target, home, "--root", str(target), cwd=caller)
+    assert (target / ".agent-flow").is_dir() and not (caller / ".agent-flow").exists()
+    assert not (caller / ".git" / "agent-flow").exists()
+
+    rel = ih.make_repo(tmp_path / "rel" / "app")
+    ih.ok_install(af_bin, rel, home, "--root", "app", cwd=tmp_path / "rel")
+    assert (rel / ".agent-flow").is_dir()
+
+    sub = target / "packages" / "app"
+    sub.mkdir(parents=True)
+    result = ih.install(af_bin, target, home, "--root", str(sub), cwd=caller)
+    assert result.returncode == 2 and f"resolves to {target.resolve()}" in result.stderr
+    assert not (sub / ".agent-flow").exists()
+
+    plain = tmp_path / "plain.txt"
+    plain.write_text("x")
+    for bad in (plain, tmp_path / "missing", tmp_path):
+        result = ih.install(af_bin, caller, home, "--root", str(bad), cwd=caller)
+        assert result.returncode == 2, bad
+    alias = tmp_path / "alias"
+    alias.symlink_to(target, target_is_directory=True)
+    result = ih.install(af_bin, caller, home, "--root", str(alias), cwd=caller)
+    assert result.returncode == 2 and "symlink" in result.stderr
+
+
+def test_run_install_alias_keeps_root_option(af_bin: Path, tmp_path: Path, home: Path):
+    """원장 #16 — 유지(`run install` alias는 install로 동작하고 `--root`를 버리지 않는다)."""
+    caller = ih.make_repo(tmp_path / "caller")
+    target = ih.make_repo(tmp_path / "target")
+    result = ih.run(af_bin, "run", "install", "--root", str(target), cwd=caller, home=home)
+    assert result.returncode == 0, result.stderr
+    assert (target / ".agent-flow").is_dir() and not (caller / ".agent-flow").exists()
+    help_result = ih.run(af_bin, "run", "install", "--help", cwd=caller, home=home)
+    assert help_result.returncode == 0 and help_result.stdout.startswith("usage: af install")
+
+
+def test_worktrees_container_is_not_an_install_target(af_bin: Path, leader: Path, home: Path):
+    """원장 #158 — 변경(architecture-lint는 1단계 gate에서 제외(P15); `<marker>/worktrees` 컨테이너 설치 금지·단일 resolver는 유지)."""
+    for marker in (".claude", ".codex", ".omp", ".agent-flow"):
+        container = leader / marker / "worktrees"
+        container.mkdir(parents=True, exist_ok=True)
+        result = ih.install(af_bin, leader, home, "--root", str(container))
+        assert result.returncode == 2, marker
+        assert list(container.iterdir()) == []
+    outside = home / ".codex" / "worktrees"
+    outside.mkdir(parents=True)
+    result = ih.install(af_bin, leader, home, "--root", str(outside))
+    assert result.returncode == 2 and list(outside.iterdir()) == []
+    assert not (leader / ".git" / "agent-flow").exists()
+
+
+def test_home_worktree_markers_are_not_project_roots(af_bin: Path, tmp_path: Path, home: Path):
+    """원장 #29 — 유지(HOME의 worktree 마커는 프로젝트 루트가 아니고 leader는 common dir로 찾으며, 외부 checkout install은 leader를 덮지 않는다)."""
+    ih.git(home, "init", "-q", "-b", "main")
+    for bad in (home, home / ".codex" / "worktrees" / "x", Path("/")):
+        bad.mkdir(parents=True, exist_ok=True)
+        result = ih.install(af_bin, home, home, "--root", str(bad), cwd=home)
+        assert result.returncode == 2, bad
+    assert not (home / ".agent-flow").exists() and not (home / ".git" / "agent-flow").exists()
+    leader = ih.make_repo(tmp_path / "leader")
+    ih.ok_install(af_bin, leader, home)
+    before = ih.tree_state(leader, skip=(".git",))
+    kit_before = ih.tree_state(ih.kit_dir(leader))
+    external = ih.linked_worktree(leader, tmp_path / "ext-home" / ".codex" / "worktrees" / "feat")
+    result = ih.install(af_bin, leader, home, cwd=external)
+    assert result.returncode == 0, result.stderr
+    assert f"worktree install skipped: {leader.resolve()}" in result.stdout
+    assert ih.tree_state(leader, skip=(".git",)) == before
+    assert ih.tree_state(ih.kit_dir(leader)) == kit_before
+    assert not (external / ".agent-flow").exists()
+
+
+def test_install_inside_managed_worktree_uses_leader_install_or_blocks(af_bin: Path, leader: Path, home: Path):
+    """원장 #15 — 유지(managed worktree 안 install은 설치본·run 상태를 만들지 않는다: leader 설치본 있으면 rc 0 skip, 없으면 rc 2; 둘 다 쓰기 0)."""
+    wt = ih.linked_worktree(leader, leader.parent / "int-ws")
+    leader_before = ih.tree_state(leader)
+    wt_before = ih.tree_state(wt)
+    result = ih.install(af_bin, leader, home, cwd=wt)
+    assert result.returncode == 2
+    assert f"install from the leader checkout: {leader.resolve()}" in result.stderr
+    assert ih.tree_state(leader) == leader_before and ih.tree_state(wt) == wt_before
+
+    ih.ok_install(af_bin, leader, home)
+    leader_before = ih.tree_state(leader)
+    for args in ((), ("--root", str(wt))):
+        result = ih.install(af_bin, leader, home, *args, cwd=wt)
+        assert result.returncode == 0, result.stderr
+        assert f"worktree install skipped: {leader.resolve()}" in result.stdout
+        assert ih.tree_state(leader) == leader_before and ih.tree_state(wt) == wt_before
+
+
+def test_install_root_resolution_is_common_dir_based_and_omp_extension_has_no_resolver(
+        af_bin: Path, leader: Path, home: Path):
+    """원장 #314 — 유지(설치본 탐색은 common dir 해석 하나 — linked worktree 안 kit.json이 leader를 가리지 못한다; OMP extension은 1a에 없음)."""
+    sub = leader / "src" / "deep"
+    sub.mkdir(parents=True)
+    ih.ok_install(af_bin, leader, home, cwd=sub)
+    assert (leader / ".agent-flow").is_dir() and not (sub / ".agent-flow").exists()
+    wt = ih.linked_worktree(leader, leader.parent / "wt")
+    decoy = wt / ".agent-flow"
+    decoy.mkdir()
+    (decoy / "kit.json").write_text(json.dumps({"schema": 2, "binary": {"path": "/bin/false"}}))
+    result = ih.run(af_bin, "status", cwd=wt, home=home)
+    assert result.returncode == 0, result.stderr
+    body = json.loads(result.stdout)
+    assert body["root"]["leader"] == str(leader.resolve())
+    assert body["install"]["binary"] == "verified"
+    assert not (leader / ".omp").exists()
+
+
+def test_run_from_codex_worktree_uses_leader_install_and_runtime_root(af_bin: Path, leader: Path, home: Path):
+    """원장 #19 — 유지(프로젝트 안 `.codex` worktree의 실행은 leader 설치본·leader 쪽 runtime 상태를 쓰고 worktree에 상태를 만들지 않는다)."""
+    ih.ok_install(af_bin, leader, home)
+    wt = ih.linked_worktree(leader, leader / ".codex" / "worktrees" / "feat")
+    before = ih.tree_state(wt)
+    result = ih.run(af_bin, "status", cwd=wt, home=home)
+    assert result.returncode == 0, result.stderr
+    body = json.loads(result.stdout)
+    assert body["root"] == {"leader": str(leader.resolve()), "common_dir": str((leader / ".git").resolve())}
+    assert body["invocation"] == "installed"
+    assert ih.tree_state(wt) == before
+
+
+def test_linked_worktree_hooks_resolve_only_the_leader_install(af_bin: Path, leader: Path, home: Path,
+                                                                tmp_path: Path):
+    """원장 #330 — 유지(linked worktree의 hook·CLI는 HOME이 아닌 leader 설치본만 인정한다)."""
+    ih.ok_install(af_bin, leader, home)
+    home_kit = home / ".agent-flow"
+    home_kit.mkdir()
+    (home_kit / "kit.json").write_text("{}")
+    wt = ih.linked_worktree(leader, tmp_path / "elsewhere" / "wt")
+    binary = ih.kit_json(leader)["binary"]["path"]
+    commands = ih.managed_commands(ih.claude_settings(leader))
+    assert commands
+    for _, command in commands:
+        argv = shlex.split(command)
+        assert argv[0] == binary and argv[1] == "hook"
+        result = subprocess.run(command, shell=True, cwd=wt, env=ih.env(home), input="{}",
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode == 0, (command, result.stderr)
+    body = json.loads(ih.run(af_bin, "status", cwd=wt, home=home).stdout)
+    assert body["root"]["leader"] == str(leader.resolve())
+
+
+def test_run_start_refuses_when_home_cannot_be_determined(af_bin: Path, leader: Path, home: Path):
+    """원장 #315 — 유지(HOME을 정할 수 없으면 상태 루트 없음; `status`는 runtime root만 읽어 통과·보고하고 install은 경고만 — `start` 정지는 PR 9).
+
+    Scope (PR 4): ``start`` does not exist yet, so this guard fixes the
+    judgement table and that the recovery and install paths never stop on
+    it. The half named in the guard's title — ``start`` stops before the
+    installation check with "home directory could not be determined" — is
+    handed to PR 9 (``feat/1-start-ws``), which must extend this test.
+
+    packaging r1 §4.7: HOME unset or empty falls back to passwd; a relative
+    HOME is "cannot be determined"; empty or relative XDG_STATE_HOME is
+    ignored; a relative AGENT_FLOW_STATE_ROOT is an explicit error.
+    """
+    ih.ok_install(af_bin, leader, home)
+
+    def state_root(extra: dict) -> dict:
+        environ = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", **extra}
+        result = subprocess.run([str(af_bin), "status"], cwd=leader, env=environ, capture_output=True,
+                                text=True, timeout=30)
+        assert result.returncode == 0, result.stderr
+        return json.loads(result.stdout)["state_root"]
+
+    passwd_home = pwd.getpwuid(os.getuid()).pw_dir
+    assert state_root({"HOME": str(home)}) == {"path": f"{home}/.local/state/agent-flow"}
+    assert state_root({"HOME": ""}) == {"path": f"{passwd_home}/.local/state/agent-flow"}
+    assert state_root({}) == {"path": f"{passwd_home}/.local/state/agent-flow"}
+    assert state_root({"HOME": "rel/home"}) == {"error": "home directory could not be determined"}
+    assert state_root({"HOME": str(home), "XDG_STATE_HOME": ""}) == {"path": f"{home}/.local/state/agent-flow"}
+    assert state_root({"HOME": str(home), "XDG_STATE_HOME": "rel"}) == {"path": f"{home}/.local/state/agent-flow"}
+    assert state_root({"HOME": str(home), "XDG_STATE_HOME": "/x"}) == {"path": "/x/agent-flow"}
+    assert state_root({"HOME": "rel", "AGENT_FLOW_STATE_ROOT": "/s"}) == {"path": "/s"}
+    assert state_root({"HOME": str(home), "AGENT_FLOW_STATE_ROOT": ""}) == {"path": f"{home}/.local/state/agent-flow"}
+    assert state_root({"HOME": str(home), "AGENT_FLOW_STATE_ROOT": "rel"}) == {
+        "error": "AGENT_FLOW_STATE_ROOT must be an absolute path"}
+    result = subprocess.run([str(af_bin), "install"], cwd=leader, env={"PATH": "/usr/bin:/bin", "HOME": "rel"},
+                            capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    assert "home directory could not be determined" in result.stderr
+
+
+def _active_claim(leader: Path, run: str) -> Path:
+    claim = leader / ".agent-flow" / "runs" / run / "active"
+    claim.parent.mkdir(parents=True, exist_ok=True)
+    claim.write_text(json.dumps({"run": run}))
+    return claim
+
+
+def test_active_run_blocks_install_before_any_project_write(af_bin: Path, leader: Path, home: Path):
+    """원장 #216 — 유지(활성 run 중 install은 프로젝트 쓰기 전에 거부된다; durable 판정 = claim ∨ ledger tail 미종료 ∨ ledger 손상)."""
+    ih.ok_install(af_bin, leader, home)
+    common = leader / ".git"
+    run = lf.run_id(1)
+    lf.write_run(common, run, lf.base_run())
+    before = ih.tree_state(leader)
+    result = ih.install(af_bin, leader, home, "--profile", "python")
+    assert result.returncode == 2
+    assert f"active run {run}" in result.stderr and "abort" in result.stderr
+    assert ih.tree_state(leader) == before
+
+    damaged = lf.run_id(2)
+    ledger = lf.write_run(common, damaged, lf.base_run() + [lf.run_blocked("io")])
+    ledger.write_bytes(ledger.read_bytes()[:-20])
+    lf.write_run(common, run, lf.base_run() + [lf.rec("run.done", {"sha": lf.SHA_A})])
+    before = ih.tree_state(leader)
+    result = ih.install(af_bin, leader, home)
+    assert result.returncode == 2 and f"active run {damaged}" in result.stderr
+    assert f"active run {run}" not in result.stderr
+    assert ih.tree_state(leader) == before
+    damaged_bytes = ledger.read_bytes()
+    aborted = ih.run(af_bin, "abort", "--run", damaged, cwd=leader, home=home)
+    assert aborted.returncode == 0, aborted.stderr
+    assert json.loads(aborted.stdout)["action"] == "marker_written"
+    assert ledger.read_bytes() == damaged_bytes
+    ih.ok_install(af_bin, leader, home)
+
+
+def test_install_is_refused_while_any_run_is_active_and_stale_claims_do_not_count(af_bin: Path, leader: Path,
+                                                                                   home: Path):
+    """원장 #216 — 유지(claim 소실은 inactive가 아니다; ledger tail이 종결된 run의 stale claim은 비활성 — 진단만)."""
+    common = leader / ".git"
+    live = lf.run_id(3)
+    lf.write_run(common, live, lf.base_run())
+    result = ih.install(af_bin, leader, home)
+    assert result.returncode == 2 and f"active run {live}" in result.stderr
+    assert not (leader / ".agent-flow").exists()
+
+    lf.write_run(common, live, lf.base_run() + [
+        lf.rec("run.aborted", {"authorized_by": lf.AUTHORIZED, "recorded_by": lf.RECORDED})])
+    claim = _active_claim(leader, live)
+    result = ih.ok_install(af_bin, leader, home)
+    assert f"stale claim: .agent-flow/runs/{live}/active" in result.stdout
+    assert claim.is_file()
+
+    orphan = lf.run_id(4)
+    orphan_claim = _active_claim(leader, orphan)
+    result = ih.install(af_bin, leader, home)
+    assert result.returncode == 2 and f"active run {orphan}" in result.stderr
+    released = ih.run(af_bin, "abort", "--run", orphan, cwd=leader, home=home)
+    assert released.returncode == 0, released.stderr
+    assert json.loads(released.stdout) == {"run": orphan, "action": "claim_released", "appended": [],
+                                           "claim_released": True}
+    assert not orphan_claim.exists()
+    ih.ok_install(af_bin, leader, home)
+
+
+def test_v1_kit_json_is_refused_without_writes(af_bin: Path, leader: Path, home: Path):
+    """원장 해당 없음 — packaging r1 P8: v1 설치(`.agent-flow/kit.json`, `schema` 없음)는 거부 + 쓰기 0(1단계 cohort = 새 clone)."""
+    v1 = leader / ".agent-flow"
+    v1.mkdir()
+    (v1 / "kit.json").write_text(json.dumps({"project_launcher_digest": "x"}))
+    before = ih.tree_state(leader)
+    result = ih.install(af_bin, leader, home)
+    assert result.returncode == 2 and "v1" in result.stderr
+    assert ih.tree_state(leader) == before
+
+
+def test_damaged_kit_json_stops_install_without_writes(af_bin: Path, leader: Path, home: Path):
+    """원장 해당 없음 — packaging r1 §4.3·§5.1 (5): schema 2 손상·필수 필드 부재는 손상이다 — 멈춤·보고, 쓰기 0."""
+    ih.ok_install(af_bin, leader, home)
+    path = ih.kit_dir(leader) / "kit.json"
+    for damage in (b"{not json", json.dumps({**ih.kit_json(leader), "binary": None}).encode(),
+                   json.dumps({k: v for k, v in ih.kit_json(leader).items() if k != "managed_hooks"}).encode()):
+        path.write_bytes(damage)
+        before = ih.tree_state(leader)
+        result = ih.install(af_bin, leader, home)
+        assert result.returncode == 2 and "kit.json" in result.stderr
+        assert "af install --recover" in result.stderr
+        assert ih.tree_state(leader) == before
+        status = json.loads(ih.run(af_bin, "status", cwd=leader, home=home).stdout)
+        assert status["install"]["state"] == "damaged"
+
+
+def test_interrupted_install_is_resumed_in_the_same_generation_and_reported(af_bin: Path, leader: Path,
+                                                                             home: Path):
+    """원장 해당 없음 — packaging r1 §5.1 (5)·(7) G7: commit 전 중단된 journal은 `status`가 보고하고 다음 install이 같은 세대로 재개한다."""
+    ih.ok_install(af_bin, leader, home)
+    journal = ih.kit_dir(leader) / "install.journal.json"
+    body = json.loads(journal.read_text("utf-8"))
+    assert body["state"] == "committed" and body["generation"] == 1
+    body.update({"generation": 2, "state": "started", "steps": []})
+    journal.write_text(json.dumps(body))
+    status = json.loads(ih.run(af_bin, "status", cwd=leader, home=home).stdout)
+    assert status["install"]["state"] == "recovery_pending"
+    assert status["install"]["generation"] == 1
+    result = ih.ok_install(af_bin, leader, home)
+    assert "resuming install generation 2" in result.stdout
+    assert ih.kit_json(leader)["generation"] == 2
+    assert json.loads(journal.read_text("utf-8"))["state"] == "committed"
+
+
+def test_launcher_ignores_env_interpreter_and_detects_replacement(af_bin: Path, leader: Path, home: Path):
+    """원장 #151 — 유지(launcher는 env로 인터프리터를 바꿀 수 없다 — 인터프리터 없음; 내용 교체는 기록 대조로 탐지된다)."""
+    ih.ok_install(af_bin, leader, home)
+    link = leader / ".agent-flow" / "bin" / "agent-flow"
+    hostile = {"AGENT_FLOW_PYTHON": "/bin/false", "PYTHON": "/bin/false", "PYTHONPATH": "/nonexistent"}
+    result = ih.run(link, "--version", cwd=leader, home=home, extra_env=hostile, path="/nonexistent")
+    assert result.returncode == 0 and result.stdout.startswith("af ")
+    binary = ih.installed_binary(leader)
+    assert binary.read_bytes()[:4] == b"\x7fELF"
+    binary.write_bytes(binary.read_bytes() + b"\0")
+    before = ih.tree_state(leader)
+    result = ih.install(af_bin, leader, home, "--profile", "python")
+    assert result.returncode == 2
+    assert "managed binary differs from the record" in result.stderr
+    assert ih.tree_state(leader) == before
+    status = json.loads(ih.run(af_bin, "status", cwd=leader, home=home).stdout)
+    assert status["install"]["binary"] == "mismatch" and status["invocation"] == "origin"
+
+
+def test_toolchain_probe_never_picks_an_executable_inside_the_target_or_managed_roots(af_bin: Path, leader: Path,
+                                                                                       home: Path, tmp_path: Path):
+    """원장 #200 — 유지(installer는 대상 checkout·worktree·runtime root·node_modules 아래 실행 파일을 toolchain·provider 후보로도 고르지 않고 실행하지 않는다)."""
+    marker = tmp_path / "executed"
+    planted = []
+    for directory in (leader / "tools", tmp_path / "pkg" / "node_modules" / ".bin"):
+        directory.mkdir(parents=True)
+        for name in ("git", "uv", "python3", "node", "claude"):
+            tool = directory / name
+            tool.write_text(f"#!/bin/sh\necho {name} >> '{marker}'\necho fake\n")
+            tool.chmod(0o755)
+        planted.append(directory)
+    good = tmp_path / "good-bin"
+    good.mkdir()
+    real_claude = good / "claude"
+    real_claude.write_text("#!/bin/sh\necho '1.2.3 (Claude Code)'\n")
+    real_claude.chmod(0o755)
+    path = ":".join([*map(str, planted), str(good), "/usr/bin", "/bin"])
+    ih.ok_install(af_bin, leader, home, path=path)
+    assert not marker.exists()
+    kit = ih.kit_json(leader)
+    assert kit["toolchain"]["git"]["path"] == "/usr/bin/git"
+    assert kit["toolchain"]["git"]["version"].startswith("git version")
+    assert kit["toolchain"]["git"]["sha256"] == ih.sha256(Path("/usr/bin/git"))
+    assert kit["providers"]["claude"] == {"path": str(real_claude), "version": "1.2.3 (Claude Code)",
+                                          "sha256": ih.sha256(real_claude)}
+    inside = leader / "tools" / "git"
+    result = ih.install(af_bin, leader, home, "--toolchain", f"git={inside}", path=path)
+    assert result.returncode == 2 and "inside" in result.stderr
+    assert not marker.exists()
+
+
+def test_origin_and_wrapper_forward_argv_and_stdin_to_the_installed_binary(af_bin: Path, leader: Path,
+                                                                           home: Path, tmp_path: Path):
+    """원장 #137 — 유지(설치본 밖에서 부른 명령은 검증한 설치본으로 argv·stdin 그대로 전달된다; 모르는 명령도 usage가 아니라 설치본이 판정)."""
+    origin = ih.copy_binary(af_bin, tmp_path / "origin" / "agent-flow-kit")
+    ih.ok_install(origin, leader, home)
+    other = ih.copy_binary(af_bin, tmp_path / "global" / "agent-flow-kit")
+    status = ih.run(other, "status", cwd=leader, home=home)
+    assert status.returncode == 0, status.stderr
+    assert json.loads(status.stdout)["invocation"] == "installed"
+    outside = ih.run(other, "status", cwd=tmp_path, home=home)
+    assert outside.returncode == 2 and outside.stdout == ""
+    hooked = ih.run(other, "hook", "spool-command-run", "--host", "claude", cwd=leader, home=home,
+                    stdin=json.dumps({"hook_event_name": "PostToolUse"}))
+    assert hooked.returncode == 0 and hooked.stderr == ""
+    empty = ih.run(other, "hook", "spool-command-run", "--host", "claude", cwd=leader, home=home, stdin="")
+    assert empty.returncode == 0 and "hook payload is not a JSON object" in empty.stderr
+    # argv contents and order reach the installed binary unchanged: the
+    # installed binary's usage error quotes them (the origin refuses rather
+    # than parse when there is no installation, so only a relay prints this).
+    unknown = ih.run(other, "frobnicate", "--x", "a b", "--", "-y", cwd=leader, home=home)
+    assert unknown.returncode == 2 and unknown.stdout == ""
+    assert 'unknown or unsupported command: "frobnicate --x a b -- -y"' in unknown.stderr
+    run = lf.run_id(9)
+    lf.write_run(leader / ".git", run, lf.base_run())
+    relayed = ih.run(other, "replay", "--run", run, cwd=leader, home=home)
+    direct = ih.run(ih.installed_binary(leader), "replay", "--run", run, cwd=leader, home=home)
+    assert relayed.returncode == direct.returncode == 0, relayed.stderr
+    assert relayed.stdout == direct.stdout and json.loads(relayed.stdout)["run"] == run
+    bare = ih.make_repo(tmp_path / "bare")
+    refused = ih.run(other, "frobnicate", "--x", cwd=bare, home=home)
+    assert refused.returncode == 2 and "unknown or unsupported command" not in refused.stderr
+
+
+def test_installed_binary_delegates_install_to_the_recorded_kit_origin(af_bin: Path, leader: Path, home: Path,
+                                                                        tmp_path: Path):
+    """원장 #368 — 유지(설치본으로 부른 install은 기록된 신뢰 kit origin에 위임한다; origin 부재면 진단·쓰기 0)."""
+    origin = ih.copy_binary(af_bin, tmp_path / "share" / "agent-flow" / "versions" / "9.9.9" / "af")
+    ih.ok_install(origin, leader, home)
+    assert ih.kit_json(leader)["kit_origin"]["kind"] == "installer"
+    link = leader / ".agent-flow" / "bin" / "af"
+    helped = ih.run(link, "install", "--help", cwd=leader, home=home)
+    assert helped.returncode == 0 and helped.stdout.startswith("usage: af install")
+    again = ih.run(link, "install", cwd=leader, home=home)
+    assert again.returncode == 0, again.stderr
+    assert ih.kit_json(leader)["generation"] == 2
+    assert ih.kit_json(leader)["kit_origin"]["path"] == str(origin.resolve())
+    origin.unlink()
+    before = ih.tree_state(leader)
+    missing = ih.run(link, "install", cwd=leader, home=home)
+    assert missing.returncode == 2 and "agent-flow-kit install" in missing.stderr
+    assert ih.tree_state(leader) == before
+
+
+def test_filtered_reinstall_keeps_local_and_project_skills(af_bin: Path, leader: Path, home: Path):
+    """원장 #95 — 유지(profile 필터는 bundled만 거른다 — local·project skill은 filtered reinstall 뒤에도 설치·등록 유지)."""
+    local = leader / ".agent-flow" / "local-skills" / "mine"
+    local.mkdir(parents=True)
+    (local / "SKILL.md").write_bytes(b"---\nname: mine\n---\nlocal body\n")
+    project = leader / ".agent-flow" / "project-skills" / "team"
+    project.mkdir(parents=True)
+    (project / "SKILL.md").write_bytes(b"project body\n")
+    ih.ok_install(af_bin, leader, home)
+    for profile in ("python", "node"):
+        ih.ok_install(af_bin, leader, home, "--profile", profile)
+        assert (local / "SKILL.md").read_bytes() == b"---\nname: mine\n---\nlocal body\n"
+        assert (project / "SKILL.md").read_bytes() == b"project body\n"
+        index = json.loads((leader / ".agent-flow" / "skills" / "index.json").read_text("utf-8"))
+        tiers = {item["name"]: item["tier"] for item in index["skills"]}
+        assert tiers["mine"] == "local" and tiers["team"] == "project" and tiers["agent-flow"] == "kit"
+    assert not any("local-skills" in k or "project-skills" in k for k in ih.receipt(leader)["files"])
