@@ -604,6 +604,17 @@ pub fn run(opts: &PlanOpts) -> Outcome {
     if runsel::ended(&records) {
         return Err((format!("run {run} has ended — nothing was recorded"), 2));
     }
+    // A pending spec delta withholds `plan.validated` too (R11 §5.2): the
+    // plan binds to a SPEC rev the user has confirmed.
+    if let Some((since, _)) = af_core::specdelta::pending(&records) {
+        return Err((
+            format!(
+                "run {run}: the SPEC artifact changed (spec.observed seq {since}) and the delta is not confirmed — \
+                 confirm it first (`af status`); nothing was recorded"
+            ),
+            2,
+        ));
+    }
     let state = fold(&records);
     let at_plan = state
         .graph()

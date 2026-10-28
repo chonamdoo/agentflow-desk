@@ -215,6 +215,9 @@ enum Step {
 pub struct State {
     records: Vec<Record>,
     terminal: Option<Terminal>,
+    /// `run.created.principal == ci` (`--no-approval`, D10): a pending
+    /// spec delta has no one to confirm it (`approval_unavailable`).
+    ci_principal: bool,
     policy_pins: Vec<Limits>,
     bundle_pins: Vec<BundlePinned>,
     /// Every invocation in entry order; the last is the active one.
@@ -357,6 +360,7 @@ impl State {
         match &record.payload {
             Payload::RunCreated(created) => {
                 self.leader.pinned_security = created.security_digest.clone();
+                self.ci_principal = created.principal == Some(crate::record::PrincipalKind::Ci);
             }
             Payload::LeaderObserved(observed) => {
                 if self.leader.latest.is_none() {
@@ -545,10 +549,35 @@ impl State {
         if self.invocations.len() as u64 > fuel {
             return Next::just(Decision::Blocked(Blocked::GraphFuel));
         }
+        let pending = crate::specdelta::pending(&self.records).is_some();
+        let withheld = || {
+            if self.ci_principal {
+                Next::just(Decision::Blocked(Blocked::ApprovalUnavailable))
+            } else {
+                Next::just(Decision::Wait {
+                    on: WaitOn::SpecDeltaPending,
+                })
+            }
+        };
         match self.handle(&exp, &policy, &inv, &node) {
+            // The plan node asks for no plan while a delta is pending: its
+            // `plan.validated` is withheld too (R11 §5.2; `af plan submit`
+            // refuses it).
+            Step::Need(..) if node.kind == Kind::Plan && pending => withheld(),
             Step::Need(decision, effect) => Next { decision, effect },
             Step::Block(blocked) => Next::just(Decision::Blocked(blocked)),
             Step::Wait(on) => Next::just(Decision::Wait { on }),
+            // A pending spec delta withholds the run-scope forward edges
+            // (R11 §5.2: `wait`, or `approval_unavailable` for a CI run).
+            Step::Emit { key, .. }
+                if node.scope == graph::Scope::Run
+                    && exp
+                        .edge(&node.name, key)
+                        .is_some_and(|e| e.class == Class::Forward && e.to != BLOCKED)
+                    && pending =>
+            {
+                withheld()
+            }
             Step::Emit {
                 key,
                 facts,
@@ -1413,14 +1442,7 @@ impl State {
         if spec_rev.is_some() && plan_rev != spec_rev {
             missing.push("plan_rev".to_owned());
         }
-        if let Some(delta) = self.records.iter().rev().find_map(|r| match &r.payload {
-            Payload::SpecObserved(o) => Some(o.delta_digest.clone()),
-            _ => None,
-        }) && let Some(digest) = delta
-            && !self.records.iter().any(|r| {
-                matches!(&r.payload, Payload::SpecDeltaConfirmed(d) if d.delta_digest == digest)
-            })
-        {
+        if crate::specdelta::pending(&self.records).is_some() {
             missing.push("spec_delta_unconfirmed".to_owned());
         }
         if !missing.is_empty() {

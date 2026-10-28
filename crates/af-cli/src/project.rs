@@ -55,6 +55,9 @@ fn status_word(decision: &Decision) -> &'static str {
 
 fn reason_word(decision: &Decision) -> Option<String> {
     match decision {
+        Decision::Wait {
+            on: af_core::WaitOn::SpecDeltaPending,
+        } => Some("spec_delta_pending".to_owned()),
         Decision::Blocked(blocked) => serde_json::to_value(blocked)
             .ok()
             .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned)),
@@ -78,7 +81,10 @@ pub fn next_command(ws: &str, decision: &Decision) -> Option<String> {
         | Decision::Wait {
             on: af_core::WaitOn::RunAborted,
         } => None,
-        Decision::Blocked(_) => Some(format!("af status --worktree {ws}")),
+        Decision::Blocked(_)
+        | Decision::Wait {
+            on: af_core::WaitOn::SpecDeltaPending,
+        } => Some(format!("af status --worktree {ws}")),
         _ => Some(format!("af continue --worktree {ws}")),
     }
 }
@@ -101,10 +107,62 @@ pub fn latest_report(records: &[Record]) -> Option<(u64, String)> {
     })
 }
 
-fn detail(records: &[Record], decision: &Decision) -> Option<String> {
+/// The pending spec delta (R11 §5.2): since which seq, what changed and the
+/// agent-facing recorder command (never a token; the user is not asked to
+/// type it, #162).
+fn pending_detail(ws: &str, records: &[Record]) -> Option<String> {
+    let (seq, observed) = af_core::specdelta::pending(records)?;
+    if observed.secret_shaped {
+        return Some(format!(
+            "spec.md holds a secret-shaped string (observed at seq {seq}; none of its text was \
+             recorded) — remove it from .agent-flow/spec.md and run `af continue --worktree {ws}` again"
+        ));
+    }
+    if observed.items.is_empty() {
+        return Some(format!(
+            "spec.md does not parse as SPEC items (observed at seq {seq}) — fix .agent-flow/spec.md \
+             (`- <id>: <requirement> (verify: …)` lines) and run `af continue --worktree {ws}` again"
+        ));
+    }
+    let rev = af_core::next::spec_latest(records).map_or(0, |(rev, _)| rev);
+    let summary: Vec<String> = observed
+        .items
+        .iter()
+        .map(|i| {
+            let kind = serde_json::to_value(i.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("{kind} {}", i.spec_id)
+        })
+        .collect();
+    let since = records.iter().filter(|r| r.seq > seq).count();
+    Some(format!(
+        "spec delta pending since seq {seq} ({since} records since): {}; show it to the user and, once \
+         they confirm it in the chat, record it with `af spec confirm --worktree {ws} --spec-rev {rev} \
+         --delta {}` — or restore .agent-flow/spec.md, or abort the run",
+        summary.join(", "),
+        observed.delta_digest.as_deref().unwrap_or_default()
+    ))
+}
+
+fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
+    if let Decision::Wait {
+        on: af_core::WaitOn::SpecDeltaPending,
+    } = decision
+    {
+        return pending_detail(ws, records);
+    }
     let Decision::Blocked(blocked) = decision else {
         return None;
     };
+    if *blocked == Blocked::ApprovalUnavailable {
+        return pending_detail(ws, records).map(|d| {
+            format!(
+                "{d} (this run's principal is ci: nobody can confirm it here — restore or abort)"
+            )
+        });
+    }
     let latest = records.iter().rev().find_map(|r| match &r.payload {
         Payload::LeaderObserved(o) => Some(o),
         _ => None,
@@ -173,7 +231,7 @@ pub fn status_json(
         "task": task(records),
         "current_phase": phase(records, decision),
         "reason": reason_word(decision),
-        "detail": detail(records, decision),
+        "detail": detail(ws, records, decision),
         "required_artifact": null,
         "report": report(records, decision),
         "next_command": next_command(ws, decision),
@@ -241,6 +299,9 @@ pub fn waiting_on(decision: &Decision) -> &'static str {
         Decision::Blocked(Blocked::LeaderStatusDrift | Blocked::RevisionCap) | Decision::Pause => {
             "human_approval"
         }
+        Decision::Wait {
+            on: af_core::WaitOn::SpecDeltaPending,
+        } => "human_delta",
         Decision::Blocked(Blocked::Io | Blocked::GateUnavailable | Blocked::ExecUnavailable) => {
             "resources"
         }

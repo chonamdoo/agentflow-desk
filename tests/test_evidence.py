@@ -9,6 +9,7 @@ marker file, a hand-made "green" — changes the Decision.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -213,8 +214,12 @@ def test_spec_evidence_requires_kind_specific_proof_and_rejects_none(af_bin: Pat
     """원장 #118 — 유지(종류별 증거만 충족: `test`·`symbol`은 제어기 `evidence.spec`, `manual`은 `approval.spec_item`만; 다른 종류의 증거는 대체하지 않는다; 비어 있지 않은 task의 `none` 거부는 plan 스키마 몫)."""
     repo = gh.repo(af_bin, tmp_path)
     items = [lf.SPEC_ITEM, {"spec_id": "S2", "requirement": "documented", "verifier": {"kind": "manual"}}]
+    # `item_digest` binds the approval to the item's content (R11 D-R20, PR 13).
+    digest = {i["spec_id"]: hashlib.sha256(lf.canonical(
+        {"spec_id": i["spec_id"], "requirement": i["requirement"],
+         "verifier": {"target": None, **i["verifier"]}})).hexdigest() for i in items}
     approve = lambda sid: lf.rec("approval.spec_item", {  # noqa: E731
-        "spec_id": sid, "item_digest": lf.DIGEST, "spec_rev": 1,
+        "spec_id": sid, "item_digest": digest[sid], "spec_rev": 1,
         "authorized_by": lf.AUTHORIZED, "recorded_by": lf.RECORDED})
     crossed = _at_spec_check(af_bin, repo, 1, items,
                              gh.spec_met(lf.SHA_B, "S2", kind="manual", target=None), approve("S1"))

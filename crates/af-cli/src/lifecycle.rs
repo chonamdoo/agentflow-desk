@@ -757,6 +757,23 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         }
     }
 
+    // The int ws SPEC artifact (R11 D-R16): `spec.observed` on change only.
+    if let Some((_, path, true, _)) = ws.as_ref()
+        && observed.get("ws") == Some(&json!(WsState::Present))
+    {
+        let spec = crate::recorder::observe_spec(path, &wr.records);
+        let recorded = spec.is_some();
+        if let Some(payload) = spec {
+            wr.push(rec("spec.observed", payload, None, None))?;
+        }
+        if af_core::specdelta::latest_observed(&wr.records).is_some() || recorded {
+            observed.insert(
+                "spec".into(),
+                json!(if recorded { "recorded" } else { "unchanged" }),
+            );
+        }
+    }
+
     // --clear-stale-lock preconditions: a refusal writes nothing more.
     let mut clear: Option<StaleLock> = None;
     if opts.clear_stale_lock {

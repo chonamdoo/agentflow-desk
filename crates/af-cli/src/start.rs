@@ -908,6 +908,26 @@ fn envelope(decls: &Decls) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// `bundle.pinned.policy_envelope.override_max` (§6·§16): per enumerated
+/// key, the kit constant narrowed by the team's declaration
+/// (`policy_envelope.override_max.<key>`; `render.max_tokens` by
+/// `policy_envelope.render.max_tokens`). Pinned once; a later `team.yaml`
+/// does not move it.
+fn override_max(decls: &Decls) -> Value {
+    let env = envelope(decls);
+    let mut out = serde_json::Map::new();
+    for (key, kit) in crate::recorder::OVERRIDE_MAX {
+        let team = if *key == "render.max_tokens" {
+            env.get("render").and_then(|r| r.get("max_tokens"))
+        } else {
+            env.get("override_max").and_then(|m| m.get(*key))
+        }
+        .and_then(Value::as_u64);
+        out.insert((*key).to_owned(), json!(team.map_or(*kit, |t| t.min(*kit))));
+    }
+    Value::Object(out)
+}
+
 /// `policy.pinned` = the kit values with the team envelope's policy keys
 /// over them (§5: every key spelled out; never filled later).
 fn policy_pinned(decls: &Decls) -> R<Value> {
@@ -2320,6 +2340,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             "eval_status": eval_status, "selected_by": comp.selected_by,
         },
         "team": team_pin,
+        "policy_envelope": {"override_max": override_max(&decls)},
         "skills": overlay.skills,
         "skills_placements": overlay.placements,
         "profile": {
