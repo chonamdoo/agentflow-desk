@@ -331,3 +331,50 @@ def test_render_reaches_only_the_bound_session_of_the_current_attempt(af_bin: Pa
     assert take.returncode == 0
     old = sh.af(rp, "render", "--task", "t1", "--run", run, extra_env={"AF_ATTEMPT_TOKEN": token})
     assert old.stdout == ""
+
+
+def test_automatic_attempt_rotation_keeps_the_bound_owner(af_bin: Path, tmp_path: Path):
+    """원장 #86 — 유지(둘째 세션은 쓰기·render(token)·guidance를 얻지 못한다) — 설계 §4.3 INV-7·§32.14 v2.10.14(PR #25 리뷰 P1): 소유 이전은 `continue --take-over`의 attempt 회전으로만 — 자동 회전(rework로 work 재진입)의 새 attempt는 이전 attempt의 owner를 그대로 이어받고, 다른 세션은 그 attempt의 첫 binder가 될 수 없다."""
+    import verify_helpers as vh
+    fail = vh.gate_script("junit([('test_ok', 'failed')])\nraise SystemExit(1)")
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": fail})
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+    body, _ = sh.ok_start(rp, "--profile", "fixture", "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    command = f"af continue --run {run}"
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert sh.bind_output(rp, plain, command, ws, "sess-owner").returncode == 0
+    first = sh.attempt_token(rp, run)
+    vh.work(rp, body, {"a.txt": "a\n"})
+    vh.cont(rp, body)  # verify fail → rework → work: a new attempt, not a take-over
+    reserved = [r["payload"] for r in sh.records(rp, run) if r["type"] == "attempt.reserved"]
+    assert len(reserved) >= 2 and reserved[-1]["cause"] != "takeover", reserved
+    after = sh.af(rp, "continue", "--run", run, cwd=ws)
+    token = sh.attempt_token(rp, run)
+    assert token != first
+    second = sh.bind_output(rp, after, command, ws, "sess-second")
+    assert token not in second.stdout + second.stderr
+    owner = sh.bind_output(rp, after, command, ws, "sess-owner")
+    assert owner.returncode == 0 and f"AF_ATTEMPT_TOKEN={token}" in owner.stdout, owner.stdout + owner.stderr
+
+
+@pytest.mark.parametrize("damage", ["modified", "deleted"])
+def test_an_attached_skill_copy_that_breaks_its_pin_is_bundle_invalid(af_bin: Path, tmp_path: Path, damage: str):
+    """원장 #224 — 유지(bundle 사본 변조는 fact로 기록되고 진행을 멈춘다) — 설계 §8.3 R14·§11·§32.14 v2.10.14(PR #25 리뷰 P2): 노드에 붙은 스킬의 bundle 사본(`bundle/skill-<name>.md`)은 bundle 구성원이다 — 없거나 읽을 수 없거나 pin `sha256`과 다르면 빈 본문으로 render하지 않고 `bundle.observed` + `blocked(bundle_invalid)`."""
+    rp = sh.setup(af_bin, tmp_path)
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml", "attach:\n  core-stage1@1:\n    work: [agent-flow]\n")
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    copy = rp.common / "agent-flow" / "runs" / run / "bundle" / "skill-agent-flow.md"
+    assert copy.is_file()
+    emitted = [r["type"] for r in sh.records(rp, run)].count("render.emitted")
+    if damage == "modified":
+        copy.write_text("tampered\n", encoding="utf-8")
+    else:
+        copy.unlink()
+    result = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert sh.report(result)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}, result.stdout
+    types = [r["type"] for r in sh.records(rp, run)]
+    assert "bundle.observed" in types and types.count("render.emitted") == emitted
