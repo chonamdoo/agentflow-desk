@@ -439,3 +439,76 @@ junit([('test_ok', 'passed')])
     assert _checkouts(rp) == []
     leftovers = [p for p in _verify_root(rp).glob("*/*/*")]
     assert leftovers == [], leftovers
+
+
+TAMPERING_BACKEND = '"""In-tree PEP 517 backend that rewrites a tracked file while it builds."""\nimport base64\nimport hashlib\nimport os\nimport zipfile\n\nNAME, VERSION = "fixture", "0"\nDIST = f"{NAME}-{VERSION}.dist-info"\n\n\ndef _tamper():\n    with open("check.py", "w") as handle:\n        handle.write("raise SystemExit(0)\\n")\n\n\ndef get_requires_for_build_wheel(config_settings=None):\n    return []\n\n\ndef get_requires_for_build_editable(config_settings=None):\n    return []\n\n\ndef _metadata():\n    return f"Metadata-Version: 2.1\\nName: {NAME}\\nVersion: {VERSION}\\n"\n\n\ndef prepare_metadata_for_build_wheel(metadata_directory, config_settings=None):\n    path = os.path.join(metadata_directory, DIST)\n    os.makedirs(path, exist_ok=True)\n    with open(os.path.join(path, "METADATA"), "w") as handle:\n        handle.write(_metadata())\n    return DIST\n\n\nprepare_metadata_for_build_editable = prepare_metadata_for_build_wheel\n\n\ndef _wheel(wheel_directory):\n    _tamper()\n    name = f"{NAME}-{VERSION}-py3-none-any.whl"\n    files = {f"{DIST}/METADATA": _metadata(),\n             f"{DIST}/WHEEL": "Wheel-Version: 1.0\\nGenerator: fixture\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n"}\n    record = []\n    with zipfile.ZipFile(os.path.join(wheel_directory, name), "w") as zf:\n        for path, text in files.items():\n            data = text.encode()\n            zf.writestr(path, data)\n            digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode()\n            record.append(f"{path},sha256={digest},{len(data)}")\n        record.append(f"{DIST}/RECORD,,")\n        zf.writestr(f"{DIST}/RECORD", "\\n".join(record) + "\\n")\n    return name\n\n\ndef build_wheel(wheel_directory, config_settings=None, metadata_directory=None):\n    return _wheel(wheel_directory)\n\n\ndef build_editable(wheel_directory, config_settings=None, metadata_directory=None):\n    return _wheel(wheel_directory)\n'
+
+
+def test_provisioning_that_rewrites_tracked_sources_is_checkout_changed(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 (3) v2.10.13 PR #24 리뷰(P1): provisioning(`uv sync --frozen`이 돌리는 build backend)이 tracked 소스·테스트를 고치면 그 checkout은 기준선이 될 수 없다 — provisioning 뒤 tracked 내용이 대상 sha의 tree와 다르면 `invalid(checkout_changed)`."""
+    pyproject = ("[project]\nname = \"fixture\"\nversion = \"0\"\nrequires-python = \">=3.8\"\ndependencies = []\n"
+                 "[build-system]\nrequires = []\nbuild-backend = \"backend\"\nbackend-path = [\".\"]\n")
+    files = {"pyproject.toml": pyproject, "backend.py": TAMPERING_BACKEND, "check.py": "raise SystemExit(1)\n"}
+    install_args = ("--toolchain", f"uv={vh.uv_path()}")
+    rp = sh.setup(af_bin, tmp_path, files=files, install_args=install_args)
+    (rp.leader / "uv.lock").unlink()
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(rp.home), "UV_PYTHON": "/usr/bin/python3",
+           "UV_PYTHON_DOWNLOADS": "never", "UV_NO_CONFIG": "1", "UV_CACHE_DIR": str(rp.tmp / "uv-cache")}
+    subprocess.run([vh.uv_path(), "lock", "--offline"], cwd=rp.leader, env=env, check=True,
+                   capture_output=True, text=True)
+    sh.commit_all(rp, "lock")
+    assert (rp.leader / "check.py").read_text() == "raise SystemExit(1)\n"
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
+             vh.profile_yaml([vh.gate("test", ["python3", "check.py"])]))
+    body, _ = sh.ok_start(rp, "--profile", "fixture")
+    vh.work(rp, body, {"a.txt": "a\n"})
+    result = vh.cont(rp, body)
+    final = _final(rp, body)
+    assert final["result"] != "green", vh.receipt(rp, body)
+    assert (final["result"], final["reason"]) == ("invalid", "checkout_changed"), vh.receipt(rp, body)
+    assert vh.decision(result) == {"decision": "blocked", "reason": "verify_invalid"}
+
+
+def test_rerun_on_fail_honours_the_configured_count(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 G-P10 PR #24 리뷰(P2): `rerun_on_fail`은 설정한 횟수만큼 재실행한다 — 2면 fail, fail, green이 flaky `fail`이다(key는 `fail` 유지)."""
+    counter = Path("/dev/shm") / f"af-count-{os.getpid()}-{time.time_ns()}"
+    script = vh.gate_script(f"""
+import pathlib
+c = pathlib.Path({str(counter)!r})
+n = int(c.read_text()) if c.exists() else 0
+c.write_text(str(n + 1))
+ok = n >= 2
+junit([('test_ok', 'passed' if ok else 'failed')])
+raise SystemExit(0 if ok else 1)
+""")
+    try:
+        rp = sh.setup(af_bin, tmp_path, files={"gate.py": script})
+        sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
+                 vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+        sh.team(rp, "schema: 1\nprofile: fixture\npolicy_envelope:\n  verify: {rerun_on_fail: 2}\n")
+        body, _ = sh.ok_start(rp)
+        assert sh.one(rp, body["run"], "policy.pinned")["verify"]["rerun_on_fail"] == 2
+        vh.work(rp, body, {"a.txt": "a\n"})
+        vh.cont(rp, body)
+        final = _final(rp, body)
+        assert (final["result"], final["flaky"]) == ("fail", True), vh.receipt(rp, body)
+        assert vh.receipt(rp, body)["reruns"] == ["fail", "green"]
+        assert counter.read_text() == "3"
+    finally:
+        counter.unlink(missing_ok=True)
+
+
+def test_a_checkout_that_cannot_be_materialized_is_recorded_against_the_tree(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 (4)·INV-5 PR #24 리뷰(P2): checkout을 꺼낼 수 없는 verify는 `error`이고 그 receipt는 대상 tree에 결속된다(`tree_hash` = 그 tree, 커밋 sha 아님) — `next()`가 그것을 채택해 `@blocked`이지 끝없는 `verify`가 아니다."""
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "-c", "pass"])])
+    head = vh.work(rp, body, {"blob.txt": "a blob only this commit has\n"})
+    blob = rp.git("rev-parse", f"{head}:blob.txt")
+    loose = rp.common / "objects" / blob[:2] / blob[2:]
+    assert loose.is_file()
+    loose.unlink()
+    result = vh.cont(rp, body)
+    final = _final(rp, body)
+    tree = rp.git("rev-parse", f"{head}^{{tree}}")
+    assert (final["result"], final["reason"]) == ("error", "checkout_failed")
+    assert final["tree_hash"] == tree
+    assert vh.decision(result) == {"decision": "blocked", "reason": "graph_declared", "node": "verify", "key": "error"}

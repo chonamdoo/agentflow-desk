@@ -1213,6 +1213,7 @@ PR 10 리뷰(Opus B1–B4·M1–M6·m1–m9, Codex 1–9)와 조정자 결정을
 - **남은 한계**: 상태 루트는 `continue` 시점 env로 다시 계산한다(start와 env가 다르면 다른 곳에 추출 — 디렉터리는 run 범위라 섞이지 않음, Opus m9); 1단계 host 세션은 sandbox 밖이라 실행 중 checkout 변조는 탐지(bracket)만 한다.
 - **2026-10-28 재리뷰(Codex rr 1–5)**: (1) 추출·bracket의 git은 사적 `GIT_DIR`(`ctl/git`)에서 돌고 `core.splitIndex=false` — leader `.git/`(runtime root 제외)는 verify 전후 바이트 동일(split index가 켜진 저장소 포함 guard); (2) bracket 캐시 제외 철회 — 제외 없는 내용 tree, 기준선은 provisioning 뒤 재측정, gate 캐시 쓰기는 env로 끔(목록 `[추정]`); (3) job 예약 직전 lock 안에서 `verify_job()`을 다시 계산해 그 `(sha, stack)`이 아직 미결일 때만 예약; (4) JUnit은 태그 균형·단일 root(`testsuite|testsuites`)·root 밖 텍스트 없음을 검사하고 아니면 `Damaged → error`; (5) gate 산출물의 권한을 되돌린 뒤 삭제, 실패는 보고하고 다음 `continue`·`abort`가 재시도(누수 없음).
 - **1a 범위 한계(조정자 확정 2026-10-28)**: 1a provisioning은 `uv.lock`뿐이라 lock·선언 없는 필수 프로젝트 도구 gate를 가진 비Python catalog profile(node·nextjs·typescript·react-native `npm test`, flutter, ios `swift test`)은 `start`가 rc 2로 거부한다(메시지가 빠진 provisioning을 지목). 후속: node `package-lock.json` → `npm ci` provisioning(D19 개정 시), 그 밖 스택은 §13 등급 결정과 함께.
+- **2026-10-28 PR #24 리뷰(Codex P1·P2·P2)**: provisioning 뒤 tracked 내용(`add -u` tree)이 대상 sha의 tree와 다르면 `invalid(checkout_changed)`(build backend가 소스·테스트를 고친 checkout은 기준선이 아니다); `rerun_on_fail`은 결과가 `fail`인 동안 설정 횟수까지 재실행; checkout 추출 실패의 `error` receipt도 대상 tree에 결속(`tree_hash` = tree oid → `@blocked`).
 
 ### 32.14 v2.10.14 — PR 11(`feat/1-cost-graph`) 구현 확정
 
