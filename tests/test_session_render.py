@@ -152,3 +152,17 @@ def test_a_partially_collected_session_start_line_resumes_without_a_duplicate_ge
     assert [r["payload"]["generation"] for r in records if r["type"] == "session.generation"] == [1]
     assert [r["payload"]["channel"] for r in records if r["type"] == "render.submitted"] == \
         ["continue_context", "session_render"]
+
+
+def test_repeated_compacts_raise_the_generation_and_each_gets_the_current_render(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지 — 설계 §33.2 (1)(5)·§33.10(2026-10-28, #31 반복 compact): 같은 세션의 compact마다 세대가 1씩 오르고, 매번 현재 render 전문을 다시 받는다(한 번 전달했다는 사실로 생략하지 않는다); 각 제출은 그 세대로 기록된다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    first = _session_start(rp, ws, "sess-owner", "compact")
+    second = _session_start(rp, ws, "sess-owner", "compact")
+    assert first.stdout and first.stdout == second.stdout
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    records = sh.records(rp, run)
+    assert [r["payload"]["generation"] for r in records if r["type"] == "session.generation"] == [1, 2]
+    assert [r["payload"]["generation"] for r in records if r["type"] == "render.submitted"] == [0, 1, 2]
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    assert row["render"]["retention"] == "observed"
