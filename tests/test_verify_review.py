@@ -55,7 +55,8 @@ def _wait_for(predicate, timeout: float = 30.0) -> bool:
 
 
 SLOW_IMPORT = """
-import sys, time
+import pathlib, sys, time
+pathlib.Path(MARKER).write_text("running")
 time.sleep(3)
 sys.path.append("lib")
 import helper
@@ -66,11 +67,17 @@ sys.exit(helper.code())
 def test_untracked_content_injected_during_verify_is_checkout_changed(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §9 (3) v2.10.13(Opus B1·Codex 5): bracket은 status 문자열이 아니라 checkout 전체 내용(untracked 포함)의 tree hash다 — 실행 중 심은 그림자 모듈은 green이 아니라 `invalid(checkout_changed)` → `blocked(verify_invalid)`."""
     rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])])
-    vh.work(rp, body, {"gate.py": SLOW_IMPORT, "lib/helper.py": "def code():\n    return 1\n"})
+    # The gate announces itself outside the checkout, so the planting happens
+    # while it runs (after the pre-run bracket).
+    marker = Path("/dev/shm") / f"af-running-{os.getpid()}-{time.time_ns()}"
+    gate_py = f"MARKER = {str(marker)!r}\n" + SLOW_IMPORT
+    vh.work(rp, body, {"gate.py": gate_py, "lib/helper.py": "def code():\n    return 1\n"})
     planted = []
 
     def plant():
         def seen():
+            if not marker.exists():
+                return False
             for checkout in _checkouts(rp):
                 if (checkout / "gate.py").exists():
                     (checkout / "helper.py").write_text("def code():\n    return 0\n")
@@ -81,8 +88,11 @@ def test_untracked_content_injected_during_verify_is_checkout_changed(af_bin, tm
 
     thread = threading.Thread(target=plant)
     thread.start()
-    result = vh.cont(rp, body)
-    thread.join()
+    try:
+        result = vh.cont(rp, body)
+        thread.join()
+    finally:
+        marker.unlink(missing_ok=True)
     assert planted
     final = _final(rp, body)
     assert (final["result"], final["reason"]) == ("invalid", "checkout_changed")
