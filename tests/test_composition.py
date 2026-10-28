@@ -182,7 +182,9 @@ junit([('test_ok', 'passed')])
         marker.unlink()
         resumed = vh.cont(rp, body)
         assert vh.results(rp, body)[-1]["payload"]["result"] == "green"
-        assert vh.decision(resumed)["decision"] != "blocked"
+        # verify green → review: no reviewer is pinned here, so the review
+        # node blocks review_unavailable (§9, PR 12) — the verify block is gone.
+        assert vh.decision(resumed) == {"decision": "blocked", "reason": "review_unavailable"}
         assert vh.consuming(rp, body) == []
     finally:
         marker.unlink(missing_ok=True)

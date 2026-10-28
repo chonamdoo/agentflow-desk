@@ -37,6 +37,7 @@ mod plan;
 mod principal;
 mod project;
 mod render_cmd;
+mod review;
 mod runsel;
 mod sandbox_cmd;
 mod stack;

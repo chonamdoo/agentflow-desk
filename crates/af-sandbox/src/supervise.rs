@@ -58,6 +58,9 @@ pub struct Outcome {
     pub spawn_errno: Option<i32>,
     /// Group members still present after SIGKILL and the reap limit.
     pub unreaped: bool,
+    /// Descendants that had left the group were found (and killed) after it
+    /// was gone — the command did not end with its own process group.
+    pub escaped: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -97,13 +100,17 @@ fn own_children() -> Vec<libc::pid_t> {
 
 /// Kill and reap every remaining child (descendants that left the group
 /// and were re-parented here). Returns false if some are left at the limit.
-fn kill_remaining_children(limit: Duration) -> bool {
+/// `(all gone, any found)`: whether no child is left, and whether there
+/// was any to kill (a descendant that left the group).
+fn kill_remaining_children(limit: Duration) -> (bool, bool) {
     let deadline = Instant::now() + limit;
+    let mut found = false;
     loop {
         let children = own_children();
         if children.is_empty() {
-            return true;
+            return (true, found);
         }
+        found = true;
         for pid in &children {
             // SAFETY: kill/waitpid on our own children.
             unsafe {
@@ -113,7 +120,7 @@ fn kill_remaining_children(limit: Duration) -> bool {
             }
         }
         if Instant::now() >= deadline {
-            return own_children().is_empty();
+            return (own_children().is_empty(), found);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -380,7 +387,8 @@ where
         }
         wait_readable(&[&out, &err], POLL_INTERVAL_MS);
     }
-    if !kill_remaining_children(KILL_REAP_LIMIT) {
+    let (gone, escaped) = kill_remaining_children(KILL_REAP_LIMIT);
+    if !gone {
         unreaped = true;
     }
     out.drain(limits.output_limit);
@@ -403,6 +411,7 @@ where
         output_truncated: out.truncated || err.truncated,
         spawn_errno: None,
         unreaped,
+        escaped,
         stdout: out.kept,
         stderr: err.kept,
     })

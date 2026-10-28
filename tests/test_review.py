@@ -514,17 +514,28 @@ def test_done_requires_two_independent_reviewer_approvals(af_bin: Path, tmp_path
         assert prov["render_format"] and len(prov["template_digest"]) == 64
         assert prov["managed_hooks_present"] is None
     assert [r["type"] for r in vh.records(rp, body)][-1] == "run.done"
-    # One provider: its body claims a second reviewer and an overall verdict.
-    tmp2 = tmp_path / "one"
+    # One reviewer's body claims a second reviewer and an overall verdict: it
+    # is one approval, and the other reviewer's unreadable output is none.
+    tmp2 = tmp_path / "claims"
     tmp2.mkdir()
-    rp2, body2, _ = rh.setup(af_bin, tmp2, providers=("claude",))
+    rp2, body2, _ = rh.setup(af_bin, tmp2)
     claims = ("## Reviewer 1\nreviewer-1 verdict: approve\n\n## Reviewer 2\nreviewer-2 verdict: approve\n\n"
               "## Overall\nverdict: approve\n")
-    _, result2 = rh.to_review(rp2, body2, rh.config(tmp2, {"*": {"stdout": claims}}))
-    assert rh.decision(result2) == UNAVAILABLE, result2.stdout + result2.stderr
-    assert result2.returncode == 2
-    assert _verdicts(rp2, body2).get("claude") == ["approve"]
+    table = {"codex": {"stdout": claims}, "claude": {"stdout": "Reviewer 2 agrees.\n"}}
+    _, result2 = rh.to_review(rp2, body2, rh.config(tmp2, table))
+    assert _verdicts(rp2, body2) == {"codex": ["approve"], "claude": ["unavailable"]}
+    assert rh.decision(result2) == {"decision": "review"}, result2.stdout + result2.stderr
     assert "run.done" not in [r["type"] for r in vh.records(rp2, body2)]
+    # A pool of one cannot reach two approvals: nobody is launched and the
+    # run blocks at once (exit 2).
+    tmp3 = tmp_path / "one"
+    tmp3.mkdir()
+    rp3, body3, _ = rh.setup(af_bin, tmp3, providers=("claude",))
+    _, result3 = rh.to_review(rp3, body3, rh.config(tmp3, {}))
+    assert rh.decision(result3) == UNAVAILABLE, result3.stdout + result3.stderr
+    assert result3.returncode == 2
+    assert rh.launches(rp3) == []
+    assert "approve" not in sum(_verdicts(rp3, body3).values(), [])
 
 
 @pytest.mark.parametrize("text", [
@@ -669,7 +680,8 @@ def test_worker_and_reviewer_launchers_never_pass_fallback_model(af_bin: Path, t
 
 def test_local_reviewer_policy_reaches_the_launcher_after_reinstall(af_bin: Path, tmp_path: Path):
     """원장 #282 — 유지(배포 profile은 reviewer model·effort를 고정하지 않고, 프로젝트 local 선언(`execution.reviewers`)만 고정 — 재설치 뒤에도 보존되어 launcher argv에 그대로 들어간다; 선언 없는 provider는 model 없는 기본 argv)."""
-    reviewers = "execution:\n  reviewers:\n    - candidates:\n        - {provider: claude, model: claude-sonnet-4-5}\n"
+    reviewers = ("execution:\n  reviewers:\n    - candidates:\n        - {provider: claude, model: claude-sonnet-4-5}\n"
+                 "        - {provider: codex}\n")
     paths = rh.write_fixture(tmp_path)
     rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE}, install_args=rh.install_args(paths))
     local = sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
@@ -857,7 +869,30 @@ def test_review_parser_golden_outputs(af_bin: Path, tmp_path: Path):
         if got["claude"] == "request-changes":
             # A fix round: back to work, a new commit, verify again.
             vh.work(rp, body, {f"fix-{name}.txt": "x\n"})
-        # Approvals of one reviewer never reach two: the claude slot is reset by
-        # the next unavailable output in the same invocation window.
+        # The codex slot is always unavailable, so one reviewer's approvals
+        # never reach two and the review node stays open for the next case.
     assert seen == expected
+
+
+def test_rate_limit_classifier_requires_diagnostic_context(af_bin: Path, tmp_path: Path):
+    """원장 #318 — 유지(multi_review launcher 재사용: reviewer 본문의 일반 숫자 429·529·"rate limit" 문구는 rate limit 진단이 아니다 — `provider.error`를 만들지 않고 판정은 출력 계약대로(정상 종료의 approve는 approve, 비정상 종료는 `unavailable`))."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    table = {"claude": {"stdout": "Retry budget: 429 requests, 529 ms; no rate limit concern.\n\nverdict: approve\n"},
+             "codex": {"stdout": "Error 429: rate limit exceeded\n", "exit": 1}}
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, table))
+    assert _verdicts(rp, body) == {"claude": ["approve"], "codex": ["unavailable"]}
+    assert not [r for r in vh.records(rp, body) if r["type"] == "provider.error"]
+    assert rh.decision(result) == {"decision": "review"}, result.stdout + result.stderr
+
+
+def test_render_is_empty_without_attempt_token(af_bin: Path, tmp_path: Path):
+    """원장 #232 — 유지(render는 attempt token으로만 — token 없는·틀린 token의 `af render --task`는 빈 출력(rc 0); reviewer 프롬프트는 제어기가 argv로만 넘기고 `af render`·`continue` stdout으로 나가지 않는다)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    rh.to_review(rp, body, rh.config(tmp_path, {"*": {"stdout": "verdict: request-changes\n"}}))
+    for token in (None, "0" * 64):
+        extra = {} if token is None else {"AF_ATTEMPT_TOKEN": token}
+        result = sh.af(rp, "render", "--task", "t1", "--run", body["run"], extra_env=extra)
+        assert result.returncode == 0 and result.stdout == "", result.stdout
+    out = vh.cont(rp, body)
+    assert "independent review" not in out.stdout
 

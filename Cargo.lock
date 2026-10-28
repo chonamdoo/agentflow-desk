@@ -23,6 +23,7 @@ dependencies = [
  "af-git",
  "af-host",
  "af-install",
+ "af-review",
  "af-sandbox",
  "rustix",
  "serde",
@@ -87,6 +88,9 @@ dependencies = [
 [[package]]
 name = "af-review"
 version = "2.0.0-alpha.0"
+dependencies = [
+ "af-core",
+]
 
 [[package]]
 name = "af-sandbox"

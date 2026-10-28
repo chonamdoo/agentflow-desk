@@ -216,11 +216,11 @@ pub fn tree_is_new(records: &[Record], payload: &Value) -> bool {
 
 // --- appends -------------------------------------------------------------------------------
 
-fn rec(kind: &str, payload: Value) -> Map<String, Value> {
+pub(crate) fn rec(kind: &str, payload: Value) -> Map<String, Value> {
     start::record(kind, payload, start::controller_actor(), None, None)
 }
 
-fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
+pub(crate) fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
     let bytes = dir
         .read_ledger()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
@@ -233,7 +233,7 @@ fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
 
 /// Append `records` (lock held); `receipts[i]` is written as
 /// `verify/<seq>.json` of record `i` before it.
-fn append_held(
+pub(crate) fn append_held(
     dir: &RunDir,
     lock: &RunLock,
     run: &str,
@@ -1216,7 +1216,7 @@ fn state_root() -> Result<PathBuf, Fail> {
 
 /// `<state>/verify/<repo_id>/<run>/`, after the §5 checks of the central
 /// roots (no symlink, owned by us, not group/world-writable).
-fn run_root(records: &[Record], run: &str) -> Result<PathBuf, Fail> {
+pub(crate) fn run_root(records: &[Record], run: &str) -> Result<PathBuf, Fail> {
     let state = state_root()?;
     let repo = repo_id(records);
     let mut at = state.clone();
@@ -1236,7 +1236,7 @@ fn owner_of(dir: &Path) -> Option<(u32, u64)> {
     Some((pid.parse().ok()?, start.parse().ok()?))
 }
 
-fn own(dir: &Path) -> io::Result<()> {
+pub(crate) fn own(dir: &Path) -> io::Result<()> {
     let me = std::process::id();
     let stat = fs::read_to_string("/proc/self/stat")?;
     let start = af_sandbox::supervise::parse_start_time(&stat).unwrap_or(0);
@@ -1246,7 +1246,7 @@ fn own(dir: &Path) -> io::Result<()> {
 
 /// Remove the run's verify directories whose owner process is gone (all of
 /// them with `all`). Called under the run lock.
-fn sweep(root: &Path, all: bool) {
+pub(crate) fn sweep(root: &Path, all: bool) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -1269,7 +1269,7 @@ pub fn remove_run_dirs(records: &[Record], run: &str) {
     let _ = fs::remove_dir(&root);
 }
 
-fn ended(records: &[Record]) -> bool {
+pub(crate) fn ended(records: &[Record]) -> bool {
     records
         .iter()
         .any(|r| matches!(r.payload, Payload::RunDone(_) | Payload::RunAborted(_)))

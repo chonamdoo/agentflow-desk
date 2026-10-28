@@ -84,12 +84,38 @@ pub fn load(id: &str, version: u64, bytes: &[u8], limits: &Limits) -> Result<Loa
 }
 
 /// V25·V26 for the attach overlay: every attached node path names a node
-/// of the expanded graph whose kind takes skills (`agent_step`, `review`).
+/// of the expanded graph whose kind takes skills (`agent_step`, `review`);
+/// a `<path>:<angle>` target names a review node and an angle of `angles`
+/// (the pinned profile's `review_angles` ∪ the kit generalist, R14 §2.3).
 pub fn check_attach(
     exp: &Expanded,
     placements: &serde_json::Map<String, Value>,
+    angles: &[String],
 ) -> Result<(), Finding> {
-    for path in placements.keys() {
+    for target in placements.keys() {
+        let (path, angle) = match target.split_once(':') {
+            Some((p, a)) => (p.to_owned(), Some(a)),
+            None => (target.clone(), None),
+        };
+        if let Some(angle) = angle {
+            let review = exp
+                .node(&path)
+                .is_some_and(|n| n.kind == graph::Kind::Review);
+            if !review || !angles.iter().any(|a| a == angle) {
+                return Err(Finding {
+                    code: "V26".into(),
+                    path: target.clone(),
+                    message: format!(
+                        "skills attach to `<review node>:<angle>` only for a review node and an angle of the pinned profile's review_angles or the kit generalist ({}); {target:?} is not one",
+                        angles.join(", ")
+                    ),
+                    cycle: None,
+                    related: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let path = &path;
         match exp.node(path) {
             None => {
                 return Err(Finding {
