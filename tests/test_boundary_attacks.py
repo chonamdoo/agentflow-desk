@@ -18,7 +18,6 @@ import hashlib
 import json
 import os
 import re
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -65,15 +64,46 @@ def test_foreign_run_damage_never_changes_this_runs_judgement(rp: bh.Repo, damag
     assert bh.tripwire(rp, "ls", a.path).returncode == 2
 
 
-def test_an_unreadable_bindings_path_leaves_the_session_unbound_not_unjudged(rp: bh.Repo):
-    """원장 해당 없음 — 설계 §32.9 "판정기 내부 오류만 exit 0": bindings 경로가 디렉터리가 아니면 세션은 unbound로 판정된다(판정 생략 아님)."""
+def _binding_log(rp: bh.Repo, run: bh.Run) -> Path:
+    return rp.common / "agent-flow" / "runs" / run.run / "bindings.jsonl"
+
+
+def test_corrupt_or_forged_binding_line_does_not_move_ownership(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §32.9 binding 무결성(H6): binding은 ledger 투영이고 controller 상태라, 손상 줄은 건너뛰고(원래 세션 소유 유지) 위조 줄은 소유를 넘기지 못한다(최초 binder가 소유)."""
     a = bh.make_run(rp, 1)
-    bh.ok_bind(rp, a)
-    bindings = rp.leader / ".agent-flow" / "bindings"
-    os.rename(bindings, rp.tmp / "moved")
-    bindings.write_text("not a directory\n")
-    bh.blocked(rp, bh.pre_write(rp.leader / "README.md", a.path))
-    bh.blocked(rp, bh.pre_write(a.path / "f.py", a.path))
+    bh.ok_bind(rp, a, "sess-A")
+    log = _binding_log(rp, a)
+    assert log.exists()
+    owner = json.loads(log.read_text().splitlines()[0])
+
+    # A damaged line is skipped: the valid first binding keeps ownership.
+    with log.open("a") as handle:
+        handle.write("{not json\n\n")
+    assert [b["session_id"] for b in bh.live_bindings(rp)] == ["sess-A"]
+    assert bh.allowed(rp, bh.pre_write(a.path / "f.py", a.path, "sess-A"))
+
+    # A forged later line (another session, higher seq, same attempt) cannot
+    # steal: the first binder of the attempt owns it.
+    forged = {**owner, "session_id": "sess-U", "seq": owner["seq"] + 5}
+    with log.open("a") as handle:
+        handle.write(json.dumps(forged) + "\n")
+    assert [b["session_id"] for b in bh.live_bindings(rp)] == ["sess-A"]
+    bh.blocked(rp, bh.pre_write(a.path / "f.py", a.path, "sess-U"))
+    assert bh.allowed(rp, bh.pre_write(a.path / "f.py", a.path, "sess-A"))
+
+
+def test_a_worker_cannot_write_the_controller_binding_log(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §32.9 자기 runtime 쓰기(M2)·H6: binding 로그·ledger·lock은 controller 상태라 어느 세션도(bound·unbound) 쓸 수 없다 — cp·truncate·리다이렉션이 보호 경로 리터럴로 막힌다."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a, "sess-A")
+    log = _binding_log(rp, a)
+    ledger = rp.common / "agent-flow" / "runs" / a.run / "ledger.jsonl"
+    idle = _idle(rp)
+    for session, cwd in (("sess-A", a.path), ("sess-U", idle)):
+        for command in (f"cp /dev/null {log}", f"truncate -s0 {log}", f"printf x >> {log}",
+                        f"cp /dev/null {ledger}", f"sed -i '$d' {ledger}", f"tee -a {ledger} < /dev/null"):
+            bh.blocked(rp, bh.pre_bash(command, cwd, session), "protected_path_literal")
+        bh.blocked(rp, bh.pre_write(log, cwd, session), "protected_path_literal")
 
 
 # --- bind serialization (INV-7(ii)) ---------------------------------------------------
@@ -511,3 +541,180 @@ def test_every_free_string_field_of_the_schema_is_checked(run_af):
     assert {tuple(x) for x in constants["free_string_fields"]} == FREE
     assert fields == FREE | CONTROLLED, (
         f"classify new schema string fields as free text or controlled: {sorted(fields ^ (FREE | CONTROLLED))}")
+
+
+# --- cd recognition and semantics (H1·H2·H3) -----------------------------------------
+
+
+def test_cd_is_recognised_through_quotes_and_builtins(rp: bh.Repo):
+    """원장 #65 — 유지(cd는 예약어가 아니라 명령: `"cd"`·`\\cd`·`builtin cd`·`command cd`도 cwd를 바꾼다 — 그 뒤 상대 경로 쓰기·파괴 명령은 바뀐 cwd로 판정, 설계 §32.9 H1)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    leader = rp.leader
+    for cd in ('"cd"', "\\cd", "builtin cd", "command cd"):
+        bh.blocked(rp, bh.pre_bash(f"{cd} {leader} && echo pwned > README.md", a.path))
+        bh.blocked(rp, bh.pre_bash(f"{cd} {leader} && rm -rf src", a.path), "destructive_command_reach")
+
+        def branch(command, cwd=a.path):
+            return bh.hook(rp, "guard-protected-branch", bh.pre_bash(command, cwd), cwd=cwd)
+
+        assert branch(f"{cd} {leader} && git commit -m x").returncode == 2, cd
+    # a normal relative cd inside the ws stays allowed
+    (a.path / "sub").mkdir()
+    assert bh.allowed(rp, bh.pre_bash('"cd" sub && make', a.path))
+
+
+def test_cd_cdpath_relative_targets_are_undecidable(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §32.9 H2a: 같은 명령이 CDPATH를 설정·export하면 상대 경로 cd의 실제 자리가 판정 불가 → 거부."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    for command in ("export CDPATH=../..; cd leader; echo x > README.md",
+                    "CDPATH=.. cd leader && rm -rf src",
+                    "export CDPATH=..; cd leader; git reset --hard"):
+        bh.blocked(rp, bh.pre_bash(command, a.path))
+    # absolute / dotted targets are not CDPATH-relative, and stay judged exactly
+    assert bh.allowed(rp, bh.pre_bash("export CDPATH=..; cd ./sub; make", a.path))
+
+
+def test_cd_uses_the_logical_path(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §32.9 H2b: `cd`는 bash 기본 `-L`로 `..`를 symlink 확장 전에 어휘 처리한다 (`cd D/../../leader`는 leader로 간다)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    (a.path / "D").symlink_to(a.path / "x" / "y" / "z")
+    bh.blocked(rp, bh.pre_bash("cd D/../../.. ; echo x > README.md", a.path))
+    idle = _idle(rp)
+    rel = os.path.relpath(rp.leader, idle)
+    bh.blocked(rp, bh.pre_bash(f"cd {rel} && rm -rf README.md", idle, "sess-U"), "destructive_command_reach")
+
+
+def test_shell_options_before_c_still_expand_the_script(rp: bh.Repo):
+    """원장 #203 — 유지(`bash -o X -c`·`-O X -c` 등 값을 받는 옵션이 `-c` 앞에 와도 스크립트 본문을 펼쳐 판정, 설계 §32.9 H3)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    for command in ("bash -o pipefail -c 'rm -rf ../../leader/README.md'",
+                    "bash -O extglob -c 'echo x > ../../leader/README.md'",
+                    "sh -o errexit -c 'cd ../../leader && rm -rf src'"):
+        bh.blocked(rp, bh.pre_bash(command, a.path))
+    branch = bh.hook(rp, "guard-protected-branch",
+                     bh.pre_bash(f"bash -o pipefail -c 'cd {rp.leader} && git commit -m x'", a.path), cwd=a.path)
+    assert branch.returncode == 2
+    assert bh.allowed(rp, bh.pre_bash("bash -o pipefail -c 'pytest -q'", a.path))
+
+
+# --- NUL and brace obfuscation (H4·H5) and extglob (M4) ------------------------------
+
+
+def test_nul_in_ansi_c_quote_is_undecidable(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §32.9 H4: `$'…\\0…'`의 NUL은 bash가 낱말을 자르므로 재현하지 않고 판정 불가 = 거부."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    leader = str(rp.leader)
+    for esc in ("\\0", "\\x00", "\\u0000", "\\c@"):
+        bh.blocked(rp, bh.pre_bash(f"rm -rf $'{leader}{esc}x'/README.md", a.path))
+        bh.blocked(rp, bh.pre_bash(f"echo x > $'{leader}{esc}'/README.md", a.path))
+
+
+def test_quoted_brace_expansion_matches_protected_paths(rp: bh.Repo):
+    """원장 #65 — 유지(인용이 섞인 brace `{"leader",zz}`도 bash가 확장하므로 보호 경로로 판정, 설계 §32.9 H5)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    t = rp.tmp
+    for command in (f'rm -rf {t}/{{"leader",zz}}/README.md', f"cp x {t}/{{'leader',zz}}/f",
+                    f'rm -rf {t}/{{leader,"zz"}}'):
+        bh.blocked(rp, bh.pre_bash(command, a.path))
+
+
+def test_extglob_makes_risky_commands_undecidable(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §32.9 M4: `shopt -s extglob`이 있으면 `@(…)` 패턴을 재현하지 않고 위험 명령은 판정 불가 = 거부."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    t = rp.tmp
+    bh.blocked(rp, bh.pre_bash(f"shopt -s extglob\nrm -rf {t}/@(leader)/README.md", a.path))
+    bh.blocked(rp, bh.pre_bash(f"shopt -s extglob\necho x > {t}/@(leader)/f", a.path))
+    # extglob without a risky command is still allowed
+    assert bh.allowed(rp, bh.pre_bash("shopt -s extglob\nls @(a|b)", a.path))
+
+
+# --- internal commands behind wrappers (M1) ------------------------------------------
+
+
+def test_internal_commands_of_wrappers_are_judged(rp: bh.Repo):
+    """원장 #65 — 유지(xargs·find -exec·su -c·script -c·flock·env -S·exec -a·busybox·git -c alias 안의 내부 명령을 펼쳐 판정하고, stdin에서 대상이 오는 xargs 파괴 명령은 판정 불가 = 거부, 설계 §32.9 M1)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    idle = _idle(rp)
+    L = rp.leader
+    rel = os.path.relpath(L, idle)
+    for command, cwd, session in (
+        (f"echo {rel}/README.md | xargs rm -f", idle, "sess-U"),
+        (f"printf '%s\\0' {rel} | xargs -0 rm -rf", idle, "sess-U"),
+        ("echo x | xargs rm -rf", a.path, bh.SESSION),
+        (f"find {rel} -name README.md -exec env rm {{}} +", idle, "sess-U"),
+        (f"find {rel} -name x -exec sh -c 'rm \"$1\"' _ {{}} +", idle, "sess-U"),
+        (f"su -c 'rm -rf {L}/README.md' root", a.path, bh.SESSION),
+        (f"script -qc 'rm -rf {L}/README.md' /dev/null", a.path, bh.SESSION),
+        (f"flock /tmp/l rm -rf {L}/README.md", a.path, bh.SESSION),
+        (f"flock -x /tmp/l -c 'rm -rf {L}/README.md'", a.path, bh.SESSION),
+        (f"env -S 'rm -rf {L}/README.md'", a.path, bh.SESSION),
+        (f"exec -a x rm -rf {L}/README.md", a.path, bh.SESSION),
+        (f"busybox rm -rf {L}/README.md", a.path, bh.SESSION),
+        (f"git -c alias.z='!rm -rf {L}/README.md' z", a.path, bh.SESSION),
+    ):
+        bh.blocked(rp, bh.pre_bash(command, cwd, session), None)
+    # the same wrappers around a harmless command stay allowed
+    assert bh.allowed(rp, bh.pre_bash("find . -name '*.py' | xargs grep -l x", a.path))
+    assert bh.allowed(rp, bh.pre_bash("flock /tmp/l make", a.path))
+    assert bh.allowed(rp, bh.pre_bash("busybox ls -la", a.path))
+
+
+# --- hook input cap (M3) -------------------------------------------------------------
+
+
+def test_a_huge_foreign_ledger_does_not_change_this_runs_judgement(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §4.3 INV-8·§32.9 M3: 다른 run의 거대한 ledger는 상한 안에서만 읽혀 그 run의 손상으로 처리되고, 이 run의 판정은 바뀌지 않는다(느려지거나 fail-open 되지 않음)."""
+    import time
+
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    zz = rp.common / "agent-flow" / "runs" / "zz"
+    zz.mkdir(parents=True)
+    with (zz / "ledger.jsonl").open("wb") as handle:
+        handle.truncate(2 * 1024 * 1024 * 1024)  # 2 GiB sparse
+    start = time.monotonic()
+    bh.blocked(rp, bh.pre_write(rp.leader / "README.md", a.path), "protected_path_literal")
+    assert time.monotonic() - start < 10
+    assert bh.allowed(rp, bh.pre_write(a.path / "ok.py", a.path))
+
+
+# --- M2 render read exception ---------------------------------------------------------
+
+
+def test_bound_session_may_read_render_but_not_the_rest_of_its_runtime(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §32.9 M2: bound 세션의 controller 상태 읽기 예외는 `render/`뿐 — ledger·lock·binding은 읽기·쓰기 모두 보호 경로 리터럴."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    render = rp.common / "agent-flow" / "runs" / a.run / "render"
+    render.mkdir(parents=True)
+    (render / "i3-1.md").write_text("render\n")
+    assert bh.allowed(rp, bh.pre_bash(f"cat {render}/i3-1.md", a.path))
+    ledger = rp.common / "agent-flow" / "runs" / a.run / "ledger.jsonl"
+    bh.blocked(rp, bh.pre_bash(f"cat {ledger}", a.path), "protected_path_literal")
+
+
+# --- item 7: attached secret forms ---------------------------------------------------
+
+
+def test_attached_curl_and_docker_passwords_are_redacted(rp: bh.Repo):
+    """원장 해당 없음 — product-gaps G-P7·설계 §32.9 item7: `curl -uuser:pass`(붙인 형태)와 `docker login -p`가 redaction되고, `ssh -p2222`는 유지된다."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    commands = ["curl -uadmin:hunter2 https://x", "docker login -phunter2 registry.example.com",
+                "docker login -p hunter2 -u admin reg", "docker login --password=hunter2 reg"]
+    for command in [*commands, "ssh -p2222 host", "docker run -p 8080:80 img"]:
+        assert bh.hook(rp, "spool-command-run", bh.post_bash(command, a.path), cwd=a.path).returncode == 0
+    records = bh.spool_records(a.path)
+    raw = bh.spool_path(a.path).read_bytes()
+    assert b"hunter2" not in raw
+    assert [r["argv_redacted"] for r in records] == [True] * len(commands) + [False, False]
+    assert records[-2]["argv"] == ["ssh", "-p2222", "host"]
+    assert records[-1]["argv"] == ["docker", "run", "-p", "8080:80", "img"]

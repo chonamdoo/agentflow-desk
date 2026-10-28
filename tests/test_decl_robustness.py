@@ -5,12 +5,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import time
 from pathlib import Path
 
 import pytest
 
 import decl_helpers as dh
+import install_helpers as ih
 
 NOT_PRINTABLE = "is not YAML c-printable"
 
@@ -39,7 +41,7 @@ def test_deep_nesting_is_a_located_refusal_not_a_crash(af_bin, tmp_path: Path):
     dh.ok(dh.check(af_bin, "yaml", ok))
     over = dh.write(tmp_path / "over.yaml", _nested_maps(65))
     assert dh.refused(dh.check(af_bin, "yaml", over)) == f"{over}:65: nesting deeper than 64 levels is unsupported"
-    root = dh.checkout(tmp_path / "c")
+    root = dh.checkout(af_bin, tmp_path / "c")
     dh.write(root / ".agent-flow" / "profiles" / "probe.yaml", "id: probe\nx:\n" + "  - " * 20000 + "y\n")
     assert "nesting deeper than 64 levels is unsupported" in dh.refused(
         dh.af(af_bin, "decl", "profile", "probe", cwd=root))
@@ -109,8 +111,11 @@ def test_key_text_in_diagnostics_is_escaped_to_one_line(af_bin, tmp_path: Path):
 
 def test_dangling_profile_symlink_never_falls_back_to_the_catalog(af_bin, tmp_path: Path):
     """원장 #300 — 유지(손상은 빈 상태·기본값이 아니다: 끊어진 선언 symlink는 위치 오류, 카탈로그·생략으로 대체하지 않음)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     profiles = root / ".agent-flow" / "profiles"
+    # design §14.1 v2.10.4: the installed checkout carries install's project
+    # profile copies; this case needs none (fixture prep only).
+    shutil.rmtree(profiles)
     profiles.mkdir(parents=True)
     copy = profiles / "generic.yaml"
     os.symlink(tmp_path / "gone.yaml", copy)
@@ -129,7 +134,7 @@ def test_dangling_profile_symlink_never_falls_back_to_the_catalog(af_bin, tmp_pa
 @pytest.mark.parametrize("name", ["team.yaml", "stacks.local.yaml"])
 def test_dangling_team_or_local_symlink_is_not_an_absent_declaration(af_bin, tmp_path: Path, name):
     """원장 #300 — 유지(끊어진 `team.yaml`·`stacks.local.yaml` symlink는 "선언 없음"이 아니라 오류)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     link = root / ".agent-flow" / name
     os.symlink(tmp_path / "gone", link)
     message = dh.refused(_stacks(af_bin, root))
@@ -148,16 +153,28 @@ def _runtime(root: Path) -> Path:
 @pytest.mark.parametrize("case", ["dir-symlink", "dangling-dir-symlink", "file-symlink", "fifo", "directory"])
 def test_staging_parent_or_file_that_is_not_a_plain_entry_is_an_error(af_bin, tmp_path: Path, case):
     """원장 해당 없음 — 설계 §5(INV-8 공유 입력)·§32.7: staging 읽기도 dir fd `O_DIRECTORY|O_NOFOLLOW` — 부모 `agent-flow` symlink(끊어진 것 포함)·regular file 아닌 staging은 오류, 정상 부재만 빈 staging."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     _team(root, "profile: generic\n")
     elsewhere = dh.write(tmp_path / "elsewhere" / "stacks-staging.json", STAGING)
     runtime = _runtime(root)
+    # design §14.1 v2.10.4: the runtime root also holds this checkout's
+    # installation (`kit/`), which `decl` is relayed through (fixture prep only).
+    run = lambda: _stacks(af_bin, root)  # noqa: E731
     if case == "dir-symlink":
+        # The installation moves with the runtime root, so the relay still verifies.
+        for entry in runtime.iterdir():
+            entry.rename(elsewhere.parent / entry.name)
+        runtime.rmdir()
         os.symlink(elsewhere.parent, runtime)
     elif case == "dangling-dir-symlink":
+        # No installation can live behind a dangling runtime root: run the verb
+        # through another repository's verified installed binary, called
+        # directly (it runs itself, §14.1), from this checkout.
+        installed = ih.installed_binary(dh.installed_cwd(af_bin))
+        shutil.rmtree(runtime)
         os.symlink(tmp_path / "missing", runtime)
+        run = lambda: dh.af(installed, "decl", "stacks", cwd=root)  # noqa: E731
     else:
-        runtime.mkdir()
         target = runtime / "stacks-staging.json"
         if case == "file-symlink":
             os.symlink(elsewhere, target)
@@ -165,7 +182,7 @@ def test_staging_parent_or_file_that_is_not_a_plain_entry_is_an_error(af_bin, tm
             os.mkfifo(target)
         else:
             target.mkdir()
-    message = dh.refused(_stacks(af_bin, root))
+    message = dh.refused(run())
     assert "agent-flow" in message
 
 
@@ -205,7 +222,7 @@ def test_policy_envelope_values_stay_in_the_pinned_type_range(af_bin, tmp_path: 
 
 def test_declaration_digest_ignores_allow_override_order(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §32.7 `stacks_declaration_digest`(canonical, 표기 무관): `allow_override`는 집합."""
-    a, b = dh.checkout(tmp_path / "a"), dh.checkout(tmp_path / "b")
+    a, b = dh.checkout(af_bin, tmp_path / "a"), dh.checkout(af_bin, tmp_path / "b")
     _team(a, "profile: generic\npolicy_envelope:\n  stacks: {allow_override: [local, staging]}\n")
     _team(b, "profile: generic\npolicy_envelope:\n  stacks: {allow_override: [staging, local]}\n")
     assert dh.ok(_stacks(af_bin, a))["declaration_digest"] == dh.ok(_stacks(af_bin, b))["declaration_digest"]
@@ -213,7 +230,7 @@ def test_declaration_digest_ignores_allow_override_order(af_bin, tmp_path: Path)
 
 def test_empty_stack_list_is_an_error_not_an_empty_declaration(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §7.1·R15 D-P1: 팀 선언은 정본이므로 `stacks: []`(빈 선언)는 오류."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     team = _team(root, "stacks: []\n")
     assert dh.refused(_stacks(af_bin, root)) == f"{team}:2: stacks: must not be empty"
     team.unlink()
@@ -223,7 +240,7 @@ def test_empty_stack_list_is_an_error_not_an_empty_declaration(af_bin, tmp_path:
 
 def test_stack_root_under_a_regular_file_is_an_error_not_skipped(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §7.1 V29: root 경로 검사는 부재(NotFound)만 건너뛰고 그 밖의 오류(ENOTDIR 등)는 삼키지 않는다."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     (root / "api").write_text("not a directory\n")
     team = _team(root, "stacks: [{id: api, profile: generic, root: api/sub}]\n")
     message = dh.refused(_stacks(af_bin, root))
@@ -232,7 +249,7 @@ def test_stack_root_under_a_regular_file_is_an_error_not_skipped(af_bin, tmp_pat
 
 def test_override_that_moves_the_integration_branch_is_reported_in_the_override(af_bin, tmp_path: Path):
     """원장 #20 — 유지(override가 만든 `target_branch ≠ integration` 불일치는 override 파일의 줄로 보고)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     profiles = root / ".agent-flow" / "profiles"
     dh.write(profiles / "probe.yaml", dh.PROFILE)
     local = dh.write(profiles / "probe.local.yaml", "branching: {integration: dev}\n")

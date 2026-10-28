@@ -22,7 +22,7 @@
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use af_boundary::binding::{self, Binding, Lookup, Superseded};
+use af_boundary::binding::{self, Binding};
 use af_boundary::judge::{self, ActiveWs, Ctx, Mode, Protected};
 use af_boundary::shell::{self, Item};
 
@@ -35,6 +35,12 @@ use af_host::decision::{Verdict, decision_out};
 use af_host::event::{EventKind, HostEvent, ToolClass};
 use af_install::kitjson::{Installed, KitRecord, Layout};
 use serde_json::{Map, Value, json};
+
+/// §32.9 M3: the per-run ledger size a hook will read (a larger ledger is
+/// that run's damage, not a failure of this hook).
+const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
+/// §32.9 L1: how long bind waits for the run lock before refusing.
+const BIND_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
 
 struct RunInfo {
     run: String,
@@ -86,11 +92,20 @@ fn run_info(leader: &Path, common: &Path, run: &str) -> Option<RunInfo> {
         });
     }
     let marker = std::fs::symlink_metadata(dir.join("aborted.json")).is_ok();
-    let bytes = RunDir::open(common, run)
-        .and_then(|d| d.read_ledger())
-        .unwrap_or_default();
+    // §32.9 M3: read only within a size cap so one run's huge ledger cannot
+    // slow or OOM the hook and change another run's judgement. Over the cap
+    // the run is its own damage (records None), not a failure of the hook.
+    let oversized = std::fs::symlink_metadata(dir.join("ledger.jsonl"))
+        .is_ok_and(|m| m.len() > MAX_LEDGER_BYTES);
+    let bytes = if oversized {
+        Vec::new()
+    } else {
+        RunDir::open(common, run)
+            .and_then(|d| d.read_ledger())
+            .unwrap_or_default()
+    };
     let read = af_core::read(&bytes, run);
-    let damaged = read.error.is_some();
+    let damaged = oversized || read.error.is_some();
     let prefix = read.ledger.records;
     let active = if damaged {
         !marker
@@ -128,7 +143,7 @@ impl World {
             .iter()
             .filter_map(|run| run_info(&leader, &common, run))
             .collect();
-        let bindings = binding::read_all(&leader).unwrap_or_default();
+        let bindings = binding::read_all(&common, &ids);
         let checkouts = repo::checkouts(&leader, &common);
         Ok(World {
             record,
@@ -242,10 +257,13 @@ fn session(world: &World, host: Host, event: &HostEvent) -> Session {
     let Some(id) = event.session_id.as_deref() else {
         return Session::Unbound;
     };
-    match binding::read(&world.leader, host.name(), id) {
-        Ok(Lookup::Present(b)) if world.not_live(&b).is_none() => Session::Bound(b),
-        _ => Session::Unbound,
-    }
+    // Ownership is derived from the ledger-backed binding log; a forged or
+    // corrupt line never makes a session the owner (§32.9 binding integrity).
+    world
+        .live_bindings()
+        .into_iter()
+        .find(|b| b.host == host.name() && b.session_id == id)
+        .map_or(Session::Unbound, |b| Session::Bound(Box::new(b)))
 }
 
 /// The payload cwd, else — on every host — the hook process cwd (#169).
@@ -258,6 +276,11 @@ fn event_cwd(event: &HostEvent) -> Option<PathBuf> {
 
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Whether `CDPATH` is set in the hook environment (H2a).
+fn cdpath() -> bool {
+    std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty())
 }
 
 fn checkout_of(world: &World, path: &Path) -> Option<PathBuf> {
@@ -326,11 +349,20 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
                     ws: ws.clone(),
                 },
                 own: Some(ws.clone()),
-                own_runtime: Some(world.common.join("agent-flow").join("runs").join(&b.run)),
+                own_runtime: Some(
+                    world
+                        .common
+                        .join("agent-flow")
+                        .join("runs")
+                        .join(&b.run)
+                        .join("render"),
+                ),
+                controller: vec![world.common.join("agent-flow").join("runs")],
                 protected: all_protected(Some(&ws)),
                 active,
                 cwd,
                 home: home(),
+                cdpath: cdpath(),
                 launcher: &launcher,
             }
         }
@@ -347,9 +379,11 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 protected: all_protected(own.as_deref()),
                 own,
                 own_runtime: None,
+                controller: vec![world.common.join("agent-flow").join("runs")],
                 active,
                 cwd,
                 home: home(),
+                cdpath: cdpath(),
                 launcher: &launcher,
             }
         }
@@ -391,10 +425,12 @@ fn protected_branch(event: &HostEvent) -> Verdict {
         mode: Mode::Unbound,
         own: None,
         own_runtime: None,
+        controller: Vec::new(),
         protected: Vec::new(),
         active: Vec::new(),
         cwd: event_cwd(event),
         home: home(),
+        cdpath: cdpath(),
         launcher: &never,
     };
     match judge::protected_branch(&ctx, command, &branch_of) {
@@ -566,25 +602,24 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
             ws_path.display()
         ));
     };
-    let own = binding::read(&world.leader, host.name(), &session_id);
-    if let Ok(Lookup::Present(b)) = &own
-        && world.not_live(b).is_none()
-        && !(b.run == run && b.ws == ws_name)
-    {
+    if let Some(other) = world.live_bindings().into_iter().find(|b| {
+        b.host == host.name() && b.session_id == session_id && !(b.run == run && b.ws == ws_name)
+    }) {
         return fail(format!(
             "already bound — this session is bound to run {} ({}); run {run} belongs to a new session \
              (one session does not move between checkouts)",
-            b.run, b.ws
+            other.run, other.ws
         ));
     }
-    // Check the holder and publish under the run's ledger lock (§32.9).
+    // Re-check the holder and publish under the run's ledger lock (§32.9):
+    // the binding log is controller state, derived from the ledger here.
     let dir = match RunDir::open(&world.common, &run) {
         Ok(dir) => dir,
         Err(e) => return fail(format!("cannot open run {run}: {e}")),
     };
-    let _lock = match dir.lock() {
+    let _lock = match dir.lock_timeout(BIND_LOCK_TIMEOUT) {
         Ok(lock) => lock,
-        Err(e) => return fail(format!("cannot take the run lock of {run}: {e}")),
+        Err(e) => return fail(format!("could not take the run lock of {run}: {e}")),
     };
     let fresh = match dir.read_ledger().map(|b| af_core::read(&b, &run)) {
         Ok(read) if read.error.is_none() && !binding::ended(&read.ledger.records) => {
@@ -597,15 +632,12 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         }
     };
     let latest = binding::latest_attempt(&fresh);
-    let all = binding::read_all(&world.leader).unwrap_or_default();
-    let owner = binding::owner(&all, &run, &ws_name).cloned();
+    let all = binding::read_run(&world.common, &run);
+    let owner = binding::owner(&all, &run, &ws_name, latest.attempt).cloned();
     let owner_live = owner.as_ref().is_some_and(|o| {
         binding::not_live(o, Some(&fresh), info.claim, &world.common, &all).is_none()
     });
-    let mine = owner.as_ref().is_some_and(|o| {
-        o.session_id == session_id && o.attempt == latest.attempt && o.superseded.is_none()
-    });
-    if mine && owner_live {
+    if owner.as_ref().is_some_and(|o| o.session_id == session_id) && owner_live {
         return Verdict::Allow; // the owner's own call is idempotent
     }
     if let Some(token) = &takeover_line {
@@ -619,10 +651,8 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 "the binding_takeover line does not name the latest take-over attempt of run {run}"
             ));
         }
-        if owner
-            .as_ref()
-            .is_some_and(|o| o.attempt >= latest.attempt && o.session_id != session_id)
-        {
+        // The take-over attempt is owned by the first binder of that attempt.
+        if owner.as_ref().is_some_and(|o| o.session_id != session_id) {
             return fail(format!(
                 "attempt {} of run {run} was already taken over by another session — a take-over reply binds once",
                 latest.attempt
@@ -641,35 +671,9 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         ));
     }
     let now = crate::now_rfc3339();
-    // Integrity first (above), then the leader snapshot (#100).
+    // Integrity was checked above; the leader snapshot is taken now (#100).
     let snapshot = world.snapshot();
-    if takeover_line.is_some() {
-        for mut old in all
-            .iter()
-            .filter(|b| {
-                b.run == run
-                    && b.ws == ws_name
-                    && b.session_id != session_id
-                    && b.superseded.is_none()
-            })
-            .cloned()
-        {
-            old.superseded = Some(Superseded {
-                by_attempt: latest.attempt,
-                at: now.clone(),
-            });
-            if let Err(e) = binding::write(&world.leader, &old) {
-                return fail(e);
-            }
-        }
-    }
-    let seq = all
-        .iter()
-        .filter(|b| b.run == run && b.ws == ws_name)
-        .map(|b| b.seq)
-        .max()
-        .unwrap_or(0)
-        + 1;
+    let seq = binding::next_seq(&all, &run);
     let new = Binding {
         schema: binding::SCHEMA,
         host: host.name().to_owned(),
@@ -683,9 +687,8 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         seq,
         bound_at: now,
         leader_snapshot: snapshot,
-        superseded: None,
     };
-    match binding::write(&world.leader, &new) {
+    match binding::append(&world.common, &new) {
         Ok(()) => Verdict::Allow,
         Err(e) => fail(e),
     }

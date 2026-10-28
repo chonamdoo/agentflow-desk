@@ -116,9 +116,11 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
         Ok(path) => json!({"path": path.to_string_lossy()}),
         Err(error) => json!({"error": error}),
     };
-    let bindings = af_boundary::binding::read_all(&leader).unwrap_or_default();
-    let runs: Vec<Value> = active::runs(&leader, &layout.runtime())
-        .map_err(|e| format!("cannot read runs: {e}"))?
+    let states =
+        active::runs(&leader, &layout.runtime()).map_err(|e| format!("cannot read runs: {e}"))?;
+    let run_ids: Vec<String> = states.iter().map(|r| r.run.clone()).collect();
+    let bindings = af_boundary::binding::read_all(&common, &run_ids);
+    let runs: Vec<Value> = states
         .into_iter()
         .map(|r| {
             // D-R5: the session bound to the run (a live binding), or none.
@@ -129,10 +131,12 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
                 .map(|bytes| af_core::read(&bytes, &r.run))
                 .filter(|read| read.error.is_none())
                 .map(|read| read.ledger.records);
-            let bound = bindings
+            let run_bindings: Vec<_> = bindings.iter().filter(|b| b.run == r.run).cloned().collect();
+            let bound = run_bindings
                 .iter()
-                .filter(|b| b.run == r.run)
-                .find(|b| af_boundary::binding::not_live(b, records.as_deref(), r.claim, &common, &bindings).is_none())
+                .find(|b| {
+                    af_boundary::binding::not_live(b, records.as_deref(), r.claim, &common, &run_bindings).is_none()
+                })
                 .map(|b| b.session_id.clone());
             let orphan = r.active() && r.claim && bound.is_none();
             let hint = orphan.then(|| {

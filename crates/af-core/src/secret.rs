@@ -404,15 +404,37 @@ fn attached_passwords(argv: &[String]) -> Vec<(usize, bool)> {
 
 /// `-u user:pass` / `--user user:pass` / `--user=user:pass`.
 fn basic_auth(prev: Option<&str>, word: &str) -> bool {
-    let value = match word.strip_prefix("--user=") {
-        Some(v) => v,
-        None if matches!(prev, Some("-u" | "--user")) => word,
-        None => return false,
+    let value = match word
+        .strip_prefix("--user=")
+        .or_else(|| word.strip_prefix("-u"))
+    {
+        // attached `-u<user:pass>` / `--user=<user:pass>`
+        Some(v) if !v.is_empty() => v,
+        _ if matches!(prev, Some("-u" | "--user")) => word,
+        _ => return false,
     };
     let value = bare_word(value);
     value
         .split_once(':')
         .is_some_and(|(user, pass)| !user.is_empty() && !clean_value(pass))
+}
+
+/// `docker login … -p <x>` / `-p<x>` / `--password[=]<x>` (a bare `-p` is a
+/// password only in a docker login, not `docker run -p 8080`).
+fn docker_login_password(argv: &[String], index: usize) -> bool {
+    let is_docker = argv.first().map(|c| basename(c)) == Some("docker")
+        && argv.iter().any(|w| bare_word(w) == "login");
+    if !is_docker || index == 0 {
+        return false;
+    }
+    let word = bare_word(&argv[index]);
+    let prev = argv.get(index - 1).map(|w| bare_word(w));
+    if matches!(prev, Some("-p" | "--password")) {
+        return !clean_value(word);
+    }
+    word.strip_prefix("-p")
+        .or_else(|| word.strip_prefix("--password="))
+        .is_some_and(|v| !v.is_empty() && !clean_value(v))
 }
 
 /// The first secret-shaped argv element: `(index, kind)`.
@@ -424,6 +446,9 @@ pub fn argv_secret(argv: &[String]) -> Option<(usize, &'static str)> {
     for (index, word) in argv.iter().enumerate() {
         if basic_auth(prev, word) {
             return Some((index, "basic_auth"));
+        }
+        if docker_login_password(argv, index) {
+            return Some((index, "password"));
         }
         // An element may itself hold several words (`-H 'Authorization: …'`).
         if let Some(kind) = word_secret(prev, word) {
