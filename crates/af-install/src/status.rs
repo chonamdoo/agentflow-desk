@@ -116,11 +116,36 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
         Ok(path) => json!({"path": path.to_string_lossy()}),
         Err(error) => json!({"error": error}),
     };
+    let bindings = af_boundary::binding::read_all(&leader).unwrap_or_default();
     let runs: Vec<Value> = active::runs(&leader, &layout.runtime())
         .map_err(|e| format!("cannot read runs: {e}"))?
         .into_iter()
         .map(|r| {
+            // D-R5: the session bound to the run (a live binding), or none.
+            let ledger = layout.runtime().join("runs").join(&r.run).join("ledger.jsonl");
+            let records = crate::fsutil::read_regular(&ledger)
+                .ok()
+                .flatten()
+                .map(|bytes| af_core::read(&bytes, &r.run))
+                .filter(|read| read.error.is_none())
+                .map(|read| read.ledger.records);
+            let bound = bindings
+                .iter()
+                .filter(|b| b.run == r.run)
+                .find(|b| af_boundary::binding::not_live(b, records.as_deref(), r.claim, &common).is_none())
+                .map(|b| b.session_id.clone());
+            let orphan = r.active() && r.claim && bound.is_none();
+            let hint = orphan.then(|| {
+                format!(
+                    "no session is bound to this run — continue it from a new session \
+                     (`af continue --worktree int-{0}`) or end it: `af abort --run {0}`",
+                    r.run
+                )
+            });
             json!({
+                "bound_session": bound,
+                "orphan": orphan,
+                "hint": hint,
                 "run": r.run,
                 "active": r.active(),
                 "claim": r.claim,

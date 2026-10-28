@@ -3,7 +3,9 @@
 //!
 //! Rule 5: a judge error is *allow* on PreToolUse (#203). Post hooks always
 //! exit 0 except a failed bind, which is exit 2 with the reason on stderr
-//! (v1 `bind-host-worktree`; PostToolUse exit 2 is feedback, not a block).
+//! (v1 `bind-host-worktree`; PostToolUse exit 2 is feedback, not a block),
+//! and the tripwire's stop notice "the leader changed" (design §7.2·K-M6:
+//! exit 2 = the stop notice, never a fact — `continue` records the fact).
 //! Rule 6: no output ever rewrites the tool input (`updatedInput` 0, #327).
 
 use crate::Host;
@@ -17,6 +19,8 @@ pub enum Verdict {
     JudgeError,
     /// The bind hook could not record the binding.
     BindFailed(String),
+    /// The tripwire saw the leader change outside the bound worktree.
+    LeaderChanged(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,13 +56,14 @@ pub fn decision_out(host: Host, event: EventKind, verdict: &Verdict) -> HookOutp
             stdout: String::new(),
             stderr: reason_line(reason),
         },
-        (EventKind::PostTool | EventKind::PostToolFailure, Verdict::BindFailed(reason)) => {
-            HookOutput {
-                exit_code: 2,
-                stdout: String::new(),
-                stderr: reason_line(reason),
-            }
-        }
+        (
+            EventKind::PostTool | EventKind::PostToolFailure,
+            Verdict::BindFailed(reason) | Verdict::LeaderChanged(reason),
+        ) => HookOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: reason_line(reason),
+        },
         _ => silent(),
     }
 }
@@ -79,13 +84,23 @@ mod tests {
         EventKind::Unknown,
     ];
 
-    fn verdicts() -> [Verdict; 4] {
+    fn verdicts() -> [Verdict; 5] {
         [
             Verdict::Allow,
             Verdict::Block("leader write\nblocked".to_owned()),
             Verdict::JudgeError,
             Verdict::BindFailed("no claim".to_owned()),
+            Verdict::LeaderChanged("README.md".to_owned()),
         ]
+    }
+
+    #[test]
+    fn the_tripwire_notice_is_exit_2_on_post_events_only() {
+        for event in EVENTS {
+            let out = decision_out(Host::Claude, event, &Verdict::LeaderChanged("x".to_owned()));
+            let post = matches!(event, EventKind::PostTool | EventKind::PostToolFailure);
+            assert_eq!(out.exit_code == 2, post, "{event:?}");
+        }
     }
 
     #[test]

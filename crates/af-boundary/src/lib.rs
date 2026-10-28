@@ -1,10 +1,22 @@
-//! Host write boundary constants (design §6, §7.2; packaging r1 §6.2).
+//! Host write boundary (design §6, §7.1–§7.3; packaging r1 §6.2; multi r1 §2).
 //!
-//! The judge itself (shell word parser, realpath bare judgement, own-abort,
-//! tripwire) arrives in later stage-1 PRs. This crate already owns the
-//! constants so that `af boundary --dump-constants` exposes them to the
-//! black-box guards.
+//! - [`shell`]: POSIX shell words (static prefixes, redirections, nested
+//!   scripts) — path text, not shell semantics.
+//! - [`judge`]: the two pre-block rules over a normalized `HostEvent`.
+//! - [`binding`]: session bindings, the ledger projection of INV-7(ii).
+//! - [`snapshot`]: the leader's three axes and the tripwire comparison.
+//! - [`spool`]: the per-ws command spool (redacted argv).
+//! - [`repo`]: git on-disk pointers (no git process).
+//!
+//! The constants below are what `af boundary --dump-constants` exposes.
 #![forbid(unsafe_code)]
+
+pub mod binding;
+pub mod judge;
+pub mod repo;
+pub mod shell;
+pub mod snapshot;
+pub mod spool;
 
 /// Lifecycle verbs exempt from the pre-block rules. Must stay exactly these
 /// four (AGENTS.md: no new command joins the exemption).
@@ -19,6 +31,21 @@ pub const OWN_ABORT: &str = "abort";
 /// The only two pre-block rules (AGENTS.md: do not add a third).
 pub const PRE_BLOCK_RULES: [&str; 2] = ["destructive_command_reach", "protected_path_literal"];
 
+/// CLI options that can name a checkout (design §6, #370): classified, and
+/// judged as path literals by the hook / refused for another run inside a
+/// linked worktree by the CLI. Not lifecycle exemptions.
+pub const CHECKOUT_OPTIONS: [&str; 6] = [
+    "--root",
+    "--run",
+    "--run-dir",
+    "--take-over",
+    "--worktree",
+    "composition validate <path>",
+];
+
+/// Branches `guard-protected-branch` keeps commits and pushes off (#169).
+pub const PROTECTED_BRANCHES: [&str; 3] = ["develop", "main", "master"];
+
 fn json_string_array(items: &[&str]) -> String {
     let quoted: Vec<String> = items.iter().map(|item| format!("\"{item}\"")).collect();
     format!("[{}]", quoted.join(", "))
@@ -27,11 +54,13 @@ fn json_string_array(items: &[&str]) -> String {
 /// The constants as a JSON object with sorted keys and sorted arrays.
 pub fn dump_constants_json() -> String {
     format!(
-        "{{\"launcher_names\": {}, \"lifecycle_exempt\": {}, \"own_abort\": \"{}\", \"pre_block_rules\": {}}}",
+        "{{\"checkout_options\": {}, \"launcher_names\": {}, \"lifecycle_exempt\": {}, \"own_abort\": \"{}\", \"pre_block_rules\": {}, \"protected_branches\": {}}}",
+        json_string_array(&CHECKOUT_OPTIONS),
         json_string_array(&LAUNCHER_NAMES),
         json_string_array(&LIFECYCLE_EXEMPT),
         OWN_ABORT,
         json_string_array(&PRE_BLOCK_RULES),
+        json_string_array(&PROTECTED_BRANCHES),
     )
 }
 

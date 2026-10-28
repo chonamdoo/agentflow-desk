@@ -1,0 +1,719 @@
+//! The leader snapshot and the tripwire comparison (design §7.2 three axes,
+//! #165·#169·#97·#125·#146·#163·#167·#170).
+//!
+//! A snapshot has the three axes of the leader: HEAD (branch + oid, and the
+//! length of the leader's `logs/HEAD` when it was taken), status (every
+//! dirty path — tracked changes and untracked non-ignored files — with a
+//! content digest) and the security digest (`refs/replace/`, alternates,
+//! `shallow`, `config`, `hooks/`, `info/attributes`), plus the execution
+//! surface (`.agent-flow/bin/*`, the Claude registration, the kit binary).
+//!
+//! The tripwire never writes the leader: git runs with
+//! `GIT_OPTIONAL_LOCKS=0` (no index refresh) and the controller env of
+//! §7.2; the only file it writes is its own stamp cache in the runtime
+//! record path `.agent-flow/cache/`. A normal pull passes: HEAD may move
+//! along a chain of fast-forward entries the leader recorded in its own
+//! reflog after the snapshot (same branch, each hop an ancestor). `.DS_Store`
+//! is the only path exception. An unreadable file has the stable sentinel
+//! `unreadable`, distinct from an absent path, a directory or a symlink.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fs;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use crate::repo::{self, Head};
+
+pub const FORMAT: u64 = 1;
+pub const CACHE_FORMAT: u64 = 1;
+pub const CACHE_FILE: &str = "tripwire-stamps.json";
+const GIT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HOPS: usize = 64;
+
+/// Runtime record paths under the leader that v2 processes write (§7.2 (a)).
+pub const RUNTIME_RECORD_PREFIXES: [&str; 5] = [
+    ".agent-flow/bindings/",
+    ".agent-flow/cache/",
+    ".agent-flow/runs/",
+    ".agent-flow/spool/",
+    ".agent-flow-scratch/",
+];
+
+/// The only tripwire path exception (#163).
+pub const EXEMPT_NAME: &str = ".DS_Store";
+
+/// Execution-surface paths, relative to the leader.
+pub const SURFACE: [&str; 3] = [
+    ".agent-flow/bin/af",
+    ".agent-flow/bin/agent-flow",
+    ".claude/settings.local.json",
+];
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    pub format: u64,
+    pub head: Option<Head>,
+    pub reflog_len: u64,
+    /// `None` when git could not be asked (status axis unobserved).
+    pub status: Option<BTreeMap<String, String>>,
+    pub security: String,
+    pub surface: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sweep {
+    /// Tracked changes and untracked non-ignored files.
+    Default,
+    /// `leader_tripwire: tracked-only` (#170): ignored and untracked paths
+    /// narrowed away, tracked leaks still seen.
+    TrackedOnly,
+}
+
+/// The pinned git of the installation and the controller gitconfig.
+#[derive(Clone, Debug)]
+pub struct Git {
+    pub path: PathBuf,
+    pub gitconfig: PathBuf,
+}
+
+impl Git {
+    /// Run git in `dir` with the controller env (§7.2); `None` on spawn
+    /// failure or timeout.
+    pub fn run(&self, dir: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
+        let mut command = Command::new(&self.path);
+        command
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.commitGraph=false",
+                "-c",
+                "gc.auto=0",
+                "-c",
+                "gc.autoDetach=false",
+                "-c",
+                "maintenance.auto=false",
+                "-c",
+                "core.quotePath=false",
+                "-C",
+            ])
+            .arg(dir)
+            .args(args)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("LC_ALL", "C")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_NO_REPLACE_OBJECTS", "1")
+            .env("GIT_GRAFT_FILE", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if self.gitconfig.is_file() {
+            command.env("GIT_CONFIG_GLOBAL", &self.gitconfig);
+        } else {
+            command.env("GIT_CONFIG_GLOBAL", "/dev/null");
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            command.env("HOME", home);
+        }
+        let mut child = command.spawn().ok()?;
+        let mut stdout = child.stdout.take()?;
+        let reader = std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = stdout.read_to_end(&mut out);
+            out
+        });
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) if start.elapsed() < GIT_TIMEOUT => {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        };
+        let out = reader.join().ok()?;
+        Some((status.code().unwrap_or(-1), out))
+    }
+
+    pub fn is_ancestor(&self, dir: &Path, old: &str, new: &str) -> Option<bool> {
+        match self.run(dir, &["merge-base", "--is-ancestor", old, new])?.0 {
+            0 => Some(true),
+            1 => Some(false),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime_ns: i128,
+    ctime_ns: i128,
+    sha256: String,
+}
+
+#[derive(Serialize, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+struct CacheFile {
+    format: u64,
+    device: i128,
+    entries: BTreeMap<String, Stamp>,
+}
+
+/// The stamp cache: a performance aid that never reduces detection (#167).
+pub struct Cache {
+    path: Option<PathBuf>,
+    device: u64,
+    old: BTreeMap<String, Stamp>,
+    new: BTreeMap<String, Stamp>,
+}
+
+fn is_sha(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn ns(secs: i64, nsec: i64) -> i128 {
+    i128::from(secs) * 1_000_000_000 + i128::from(nsec)
+}
+
+fn real_dir(path: &Path) -> Option<bool> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Some(true),
+        _ => None,
+    }
+}
+
+impl Cache {
+    pub fn load(leader: &Path) -> Cache {
+        let device = fs::metadata(leader).map_or(0, |m| m.dev());
+        let dir = leader.join(".agent-flow").join("cache");
+        let usable =
+            real_dir(&leader.join(".agent-flow")) == Some(true) && real_dir(&dir).is_some();
+        let path = usable.then(|| dir.join(CACHE_FILE));
+        let mut old = BTreeMap::new();
+        if let Some(path) = &path
+            && let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_file()
+            && let Ok(bytes) = fs::read(path)
+            && let Ok(file) = serde_json::from_slice::<CacheFile>(&bytes)
+            && file.format == CACHE_FORMAT
+            && file.device == i128::from(device)
+        {
+            old = file.entries;
+        }
+        Cache {
+            path,
+            device,
+            old,
+            new: BTreeMap::new(),
+        }
+    }
+
+    /// The digest of one path (`key` = its cache key).
+    pub fn digest(&mut self, key: &str, path: &Path) -> String {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return "absent".into(),
+            Err(_) => return "unreadable".into(),
+            Ok(meta) => meta,
+        };
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            return match fs::read_link(path) {
+                Ok(target) => format!("symlink:{}", target.to_string_lossy()),
+                Err(_) => "unreadable".into(),
+            };
+        }
+        if kind.is_dir() {
+            return "dir".into();
+        }
+        if !kind.is_file() {
+            return "special".into();
+        }
+        let stamp = |sha256: String| Stamp {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime_ns: ns(meta.mtime(), meta.mtime_nsec()),
+            ctime_ns: ns(meta.ctime(), meta.ctime_nsec()),
+            sha256,
+        };
+        let probe = stamp(String::new());
+        if let Some(entry) = self.old.get(key)
+            && probe.ctime_ns != 0
+            && entry.dev == probe.dev
+            && entry.dev == self.device
+            && entry.ino == probe.ino
+            && entry.size == probe.size
+            && entry.mtime_ns == probe.mtime_ns
+            && entry.ctime_ns == probe.ctime_ns
+            && is_sha(&entry.sha256)
+        {
+            let entry = entry.clone();
+            let sha = entry.sha256.clone();
+            self.new.insert(key.to_owned(), entry);
+            return sha;
+        }
+        let digest = digest_content(|| fs::read(path));
+        if is_sha(&digest) && probe.ctime_ns != 0 {
+            self.new.insert(key.to_owned(), stamp(digest.clone()));
+        }
+        digest
+    }
+
+    /// Persist (`O_EXCL` tmp + rename) when the entries changed.
+    pub fn store(self) {
+        let Some(path) = self.path else { return };
+        if self.new == self.old {
+            return;
+        }
+        let Some(dir) = path.parent() else { return };
+        if real_dir(dir) == Some(false)
+            && fs::create_dir(dir).is_err()
+            && real_dir(dir) != Some(true)
+        {
+            return;
+        }
+        if real_dir(dir) != Some(true) {
+            return;
+        }
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let file = CacheFile {
+            format: CACHE_FORMAT,
+            device: i128::from(self.device),
+            entries: self.new,
+        };
+        let Ok(bytes) = serde_json::to_vec(&file) else {
+            return;
+        };
+        let tmp = dir.join(format!(
+            "{CACHE_FILE}.tmp-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let written = (|| -> io::Result<()> {
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .open(&tmp)?;
+            f.write_all(&bytes)?;
+            f.sync_all()?;
+            fs::rename(&tmp, &path)
+        })();
+        if written.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Content digest, or the stable sentinel `unreadable` (#125).
+pub fn digest_content(read: impl FnOnce() -> io::Result<Vec<u8>>) -> String {
+    match read() {
+        Ok(bytes) => af_core::ledger::sha256_hex(&bytes),
+        Err(_) => "unreadable".into(),
+    }
+}
+
+fn exempt(rel: &str) -> bool {
+    rel.rsplit('/').next() == Some(EXEMPT_NAME)
+        || RUNTIME_RECORD_PREFIXES
+            .iter()
+            .any(|p| rel.starts_with(p) || format!("{rel}/") == *p)
+}
+
+/// Parse `git status --porcelain=v1 -z --no-renames` output.
+pub fn parse_status(bytes: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for entry in bytes.split(|b| *b == 0) {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let xy = String::from_utf8_lossy(&entry[..2]).into_owned();
+        let path = String::from_utf8_lossy(&entry[3..]).into_owned();
+        out.push((xy, path));
+    }
+    out
+}
+
+fn walk(root: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => walk(&path, out, depth + 1),
+            Ok(_) => out.push(path),
+            Err(_) => {}
+        }
+    }
+}
+
+fn security_digest(common: &Path) -> String {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for dir in ["refs/replace", "hooks"] {
+        walk(&common.join(dir), &mut files, 0);
+    }
+    for file in [
+        "objects/info/alternates",
+        "shallow",
+        "config",
+        "info/attributes",
+    ] {
+        files.push(common.join(file));
+    }
+    files.sort();
+    let mut listing = String::new();
+    for file in files {
+        let rel = file
+            .strip_prefix(common)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .into_owned();
+        let digest = match fs::symlink_metadata(&file) {
+            Err(_) => "absent".to_owned(),
+            Ok(m) if m.file_type().is_symlink() => {
+                format!(
+                    "symlink:{}",
+                    fs::read_link(&file).unwrap_or_default().to_string_lossy()
+                )
+            }
+            Ok(_) => digest_content(|| fs::read(&file)),
+        };
+        listing.push_str(&format!("{rel}\t{digest}\n"));
+    }
+    af_core::ledger::sha256_hex(listing.as_bytes())
+}
+
+/// Take a snapshot of the leader. `kit` lists execution-surface files
+/// outside `.agent-flow/` (the kit binary, kit.json) by absolute path.
+pub fn capture(
+    leader: &Path,
+    common: &Path,
+    git: Option<&Git>,
+    sweep: Sweep,
+    kit: &[PathBuf],
+) -> Snapshot {
+    let mut cache = Cache::load(leader);
+    let head = repo::head(common, common);
+    let reflog_len = fs::metadata(common.join("logs").join("HEAD")).map_or(0, |m| m.len());
+    let untracked = match sweep {
+        Sweep::Default => "--untracked-files=all",
+        Sweep::TrackedOnly => "--untracked-files=no",
+    };
+    let status = git
+        .and_then(|git| {
+            git.run(
+                leader,
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    untracked,
+                    "--ignored=no",
+                    "--no-renames",
+                ],
+            )
+        })
+        .filter(|(code, _)| *code == 0)
+        .map(|(_, out)| {
+            let mut map = BTreeMap::new();
+            for (xy, rel) in parse_status(&out) {
+                if exempt(&rel) {
+                    continue;
+                }
+                let digest = cache.digest(&rel, &leader.join(&rel));
+                map.insert(rel, format!("{xy}:{digest}"));
+            }
+            map
+        });
+    let mut surface = BTreeMap::new();
+    for rel in SURFACE {
+        surface.insert(rel.to_owned(), cache.digest(rel, &leader.join(rel)));
+    }
+    for path in kit {
+        let key = path.strip_prefix(leader).map_or_else(
+            |_| path.to_string_lossy().into_owned(),
+            |p| p.to_string_lossy().into_owned(),
+        );
+        surface.insert(key.clone(), cache.digest(&key, path));
+    }
+    cache.store();
+    Snapshot {
+        format: FORMAT,
+        head,
+        reflog_len,
+        status,
+        security: security_digest(common),
+        surface,
+    }
+}
+
+/// Whether the leader HEAD moved from `old` to `new` along recorded
+/// fast-forward hops of its reflog (appended after `offset`).
+fn recorded_fast_forward(
+    common: &Path,
+    leader: &Path,
+    git: Option<&Git>,
+    offset: u64,
+    old: &str,
+    new: &str,
+) -> bool {
+    let Some(git) = git else { return false };
+    let Ok(bytes) = fs::read(common.join("logs").join("HEAD")) else {
+        return false;
+    };
+    let Ok(offset) = usize::try_from(offset) else {
+        return false;
+    };
+    if bytes.len() < offset {
+        return false; // the reflog was rewritten: unverifiable
+    }
+    let mut edges: Vec<(String, String)> = Vec::new();
+    for line in bytes[offset..].split(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let mut parts = text.split(' ');
+        if let (Some(a), Some(b)) = (parts.next(), parts.next())
+            && a != b
+            && a.len() >= 40
+            && b.len() >= 40
+        {
+            edges.push((a.to_owned(), b.to_owned()));
+        }
+    }
+    let mut checked: HashMap<(String, String), bool> = HashMap::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut queue = VecDeque::from([old.to_owned()]);
+    let mut calls = 0;
+    while let Some(node) = queue.pop_front() {
+        if node == new {
+            return true;
+        }
+        if !seen.insert(node.clone()) {
+            continue;
+        }
+        for (a, b) in edges.iter().filter(|(a, _)| *a == node) {
+            let ok = match checked.get(&(a.clone(), b.clone())) {
+                Some(ok) => *ok,
+                None => {
+                    calls += 1;
+                    if calls > MAX_HOPS {
+                        return false;
+                    }
+                    let ok = git.is_ancestor(leader, a, b) == Some(true);
+                    checked.insert((a.clone(), b.clone()), ok);
+                    ok
+                }
+            };
+            if ok {
+                queue.push_back(b.clone());
+            }
+        }
+    }
+    false
+}
+
+fn short(oid: Option<&String>) -> String {
+    oid.map_or_else(|| "none".to_owned(), |o| o.chars().take(12).collect())
+}
+
+fn listed(keys: &[String]) -> String {
+    let shown: Vec<&str> = keys.iter().take(8).map(String::as_str).collect();
+    let more = keys.len().saturating_sub(shown.len());
+    if more == 0 {
+        shown.join(", ")
+    } else {
+        format!("{} (+{more} more)", shown.join(", "))
+    }
+}
+
+/// What changed between the bound snapshot and now (empty = nothing).
+pub fn compare(
+    bound: &Snapshot,
+    now: &Snapshot,
+    leader: &Path,
+    common: &Path,
+    git: Option<&Git>,
+) -> Vec<String> {
+    let mut findings = Vec::new();
+    match (&bound.head, &now.head) {
+        (Some(a), Some(b)) if a != b => {
+            if a.branch != b.branch {
+                findings.push(format!(
+                    "HEAD: branch {} → {}",
+                    a.branch.as_deref().unwrap_or("(detached)"),
+                    b.branch.as_deref().unwrap_or("(detached)")
+                ));
+            } else {
+                let ff = match (&a.oid, &b.oid) {
+                    (Some(old), Some(new)) => {
+                        recorded_fast_forward(common, leader, git, bound.reflog_len, old, new)
+                    }
+                    _ => false,
+                };
+                if !ff {
+                    findings.push(format!(
+                        "HEAD: {} moved {} → {} without a fast-forward the leader recorded",
+                        b.branch.as_deref().unwrap_or("(detached)"),
+                        short(a.oid.as_ref()),
+                        short(b.oid.as_ref())
+                    ));
+                }
+            }
+        }
+        (a, b) if a != b => findings.push("HEAD: unreadable".to_owned()),
+        _ => {}
+    }
+    if let (Some(a), Some(b)) = (&bound.status, &now.status)
+        && a != b
+    {
+        let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+        let changed: Vec<String> = keys
+            .into_iter()
+            .filter(|k| a.get(*k) != b.get(*k))
+            .cloned()
+            .collect();
+        findings.push(format!("status: {}", listed(&changed)));
+    }
+    if bound.security != now.security {
+        findings.push(
+            "security: repository metadata (refs/replace, alternates, shallow, config, hooks, info/attributes) changed"
+                .to_owned(),
+        );
+    }
+    if bound.surface != now.surface {
+        let keys: BTreeSet<&String> = bound.surface.keys().chain(now.surface.keys()).collect();
+        let changed: Vec<String> = keys
+            .into_iter()
+            .filter(|k| bound.surface.get(*k) != now.surface.get(*k))
+            .cloned()
+            .collect();
+        findings.push(format!("execution surface: {}", listed(&changed)));
+    }
+    findings
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_files_get_a_stable_sentinel_distinct_from_other_states() {
+        let denied = || Err(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(digest_content(denied), "unreadable");
+        assert_eq!(digest_content(denied), digest_content(denied));
+        assert_ne!(digest_content(|| Ok(Vec::new())), "unreadable");
+        assert_ne!(digest_content(|| Ok(Vec::new())), "absent");
+    }
+
+    #[test]
+    fn only_ds_store_and_runtime_records_are_exempt() {
+        for rel in [
+            ".DS_Store",
+            "a/b/.DS_Store",
+            ".agent-flow/bindings/x.json",
+            ".agent-flow/cache/s.json",
+        ] {
+            assert!(exempt(rel), "{rel}");
+        }
+        for rel in [
+            "._DS_Store",
+            ".DS_Store.bak",
+            "DS_Store",
+            ".agent-flow/profiles/x.yaml",
+            "README.md",
+            ".agent-flow/bin/af",
+        ] {
+            assert!(!exempt(rel), "{rel}");
+        }
+    }
+
+    #[test]
+    fn porcelain_parsing_keeps_status_and_path() {
+        let out = b" M README.md\0?? new file.txt\0A  staged\0";
+        assert_eq!(
+            parse_status(out),
+            vec![
+                (" M".to_owned(), "README.md".to_owned()),
+                ("??".to_owned(), "new file.txt".to_owned()),
+                ("A ".to_owned(), "staged".to_owned()),
+            ]
+        );
+    }
+
+    /// The narrow sweep (#170) drops untracked paths and keeps tracked leaks.
+    #[test]
+    fn tracked_only_sweep_still_sees_tracked_changes() {
+        let git = std::env::var_os("AF_TEST_GIT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "/usr/bin/git".into());
+        if !git.is_file() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("af-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let g = Git {
+            path: git,
+            gitconfig: PathBuf::from("/dev/null"),
+        };
+        assert_eq!(g.run(&root, &["init", "-q"]).unwrap().0, 0);
+        fs::write(root.join("tracked.txt"), "a\n").unwrap();
+        g.run(&root, &["add", "tracked.txt"]).unwrap();
+        g.run(
+            &root,
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "commit",
+                "-q",
+                "-m",
+                "c",
+            ],
+        )
+        .unwrap();
+        let common = root.join(".git");
+        let base = capture(&root, &common, Some(&g), Sweep::TrackedOnly, &[]);
+        fs::write(root.join("untracked.txt"), "x\n").unwrap();
+        let after = capture(&root, &common, Some(&g), Sweep::TrackedOnly, &[]);
+        assert!(compare(&base, &after, &root, &common, Some(&g)).is_empty());
+        fs::write(root.join("tracked.txt"), "leak\n").unwrap();
+        let leaked = capture(&root, &common, Some(&g), Sweep::TrackedOnly, &[]);
+        let findings = compare(&base, &leaked, &root, &common, Some(&g));
+        assert!(
+            findings.iter().any(|f| f.contains("tracked.txt")),
+            "{findings:?}"
+        );
+        let full = capture(&root, &common, Some(&g), Sweep::Default, &[]);
+        assert!(full.status.as_ref().unwrap().contains_key("untracked.txt"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -330,8 +330,9 @@ def test_continue_from_a_second_session_computes_the_same_decision_and_grants_no
     assert refused.returncode == 2 and "--take-over" in refused.stderr
     assert [x["session_id"] for x in bh.live_bindings(rp)] == ["sess-A"]
     bh.blocked(rp, bh.pre_write(a.path / "f.py", a.path, "sess-B"))
-    bh.blocked(rp, bh.pre_bash("touch f.py", a.path, "sess-B"))
-    assert bh.allowed(rp, bh.pre_bash("touch f.py", a.path, "sess-A"))
+    # write positions only: without a per-command write-target table `touch f.py` is not one (#215)
+    bh.blocked(rp, bh.pre_bash("printf x > f.py", a.path, "sess-B"))
+    assert bh.allowed(rp, bh.pre_bash("printf x > f.py", a.path, "sess-A"))
 
 
 def test_pre_block_surface_stays_two_rules(rp: bh.Repo, run_af):

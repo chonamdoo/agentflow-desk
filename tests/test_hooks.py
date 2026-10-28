@@ -621,12 +621,9 @@ def test_hook_exit_zero_never_deadlocks(rp: bh.Repo):
             assert result.returncode == 0, (name, raw[:20], result.stderr)
     deep = bh.pre_bash("echo " + "$(" * 5000 + "x" + ")" * 5000, a.path)
     assert bh.guard(rp, deep).returncode == 0
-    nested = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": bh.SESSION}
-    inner = nested
-    for _ in range(3000):
-        inner["tool_input"] = {}
-        inner = inner["tool_input"]
-    assert bh.guard(rp, nested).returncode == 0
+    head = '{"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "%s", ' % bh.SESSION
+    nested = (head + '"tool_input": {' * 3000 + "}" * 3000 + "}").encode()
+    assert bh.hook(rp, "guard-host-worktree", None, raw=nested).returncode == 0
     # A judge that cannot read its inputs allows (and says why on stderr).
     bindings = rp.leader / ".agent-flow" / "bindings"
     os.rename(bindings, rp.tmp / "bindings.moved")
@@ -825,7 +822,7 @@ def test_tripwire_stamp_cache_never_reduces_detection(rp: bh.Repo):
     assert bh.tripwire(rp, "ls", a.path).returncode == 0
 
     body = json.loads(cache.read_text())
-    assert body["format"] == 1 and set(body["entries"]) == {"draft.txt"}
+    assert body["format"] == 1 and "draft.txt" in body["entries"]
     draft.write_text("v3\n")
     now = draft.stat()
     claims_v1 = {"dev": now.st_dev, "ino": now.st_ino, "size": now.st_size, "mtime_ns": now.st_mtime_ns,

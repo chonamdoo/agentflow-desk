@@ -189,6 +189,11 @@ pub fn seal_next(bytes: &[u8], run: &str, unsealed: Map<String, Value>) -> Resul
     if let Some(error) = current.error {
         return Err(alloc::format!("ledger is not appendable: {error:?}"));
     }
+    // §5·§13(d): an enumerated free-string field that is secret-shaped
+    // refuses the whole record — no original and no masked copy is sealed.
+    if let Some(path) = crate::secret::secret_field(&unsealed) {
+        return Err(alloc::format!("{}{path}", crate::secret::SECRET_REFUSAL));
+    }
     let mut object = unsealed;
     object.insert(
         "seq".into(),
@@ -259,6 +264,65 @@ mod tests {
         let line = seal_next(&bytes, RUN, blocked()).unwrap();
         bytes.extend(line);
         bytes
+    }
+
+    /// Guard `test_ledger_writer_refuses_secret_shaped_free_strings_in_every_enumerated_field`
+    /// (design §5·§13(d), v2.10 high 1): every enumerated free-string field
+    /// with a secret-shaped value makes `seal_next` refuse the record; the
+    /// error names the field path and never the text.
+    #[test]
+    fn test_ledger_writer_refuses_secret_shaped_free_strings_in_every_enumerated_field() {
+        let bytes = two_records();
+        let verifier = json!({"kind": "test", "target": "t"});
+        let secret = "deploy with password=hunter2";
+        let cases = [
+            (
+                "spec.baselined",
+                json!({"rev": 1, "cause": "initial", "artifact_path": "s", "artifact_digest": "d",
+                "items": [{"spec_id": "S1", "requirement": secret, "verifier": verifier}]}),
+            ),
+            (
+                "spec.delta_confirmed",
+                json!({"rev": 2, "supersedes_rev": 1, "delta_digest": "d", "artifact_digest": "d",
+                "items": [{"kind": "added", "spec_id": "S2", "requirement_after": secret, "verifier": verifier}],
+                "authorized_by": {"kind": "human", "channel": "chat"}, "recorded_by": {"kind": "agent"}}),
+            ),
+            (
+                "spec.observed",
+                json!({"observation_seq": 1, "artifact_digest": "d", "delta_digest": "d",
+                "secret_shaped": false,
+                "items": [{"kind": "deleted", "spec_id": "S1", "requirement_before": secret, "verifier": verifier}]}),
+            ),
+            (
+                "plan.rejected",
+                json!({"reason": "schema_invalid",
+                "errors": [{"path": "/x", "expected": "string", "got": secret}]}),
+            ),
+            (
+                "evidence.command",
+                json!({"argv": ["mysql", "-phunter2"], "argv_redacted": false}),
+            ),
+            (
+                "evidence.verify",
+                json!({"sha": "a", "tree_hash": "b", "result": "error", "reason": secret,
+                "flaky": false}),
+            ),
+            (
+                "handoff.written",
+                json!({"path": "h", "sha256": "d", "checkpoint_seq": 1, "final": true,
+                "valid": false, "reason": secret}),
+            ),
+        ];
+        for (kind, payload) in cases {
+            let record = json!({"ts": "t", "type": kind, "run": RUN, "schema": 1,
+                                "actor": {"kind": "controller"}, "payload": payload});
+            let error = seal_next(&bytes, RUN, record.as_object().unwrap().clone()).unwrap_err();
+            assert!(
+                error.starts_with(crate::secret::SECRET_REFUSAL),
+                "{kind}: {error}"
+            );
+            assert!(!error.contains("hunter2"), "{kind}: {error}");
+        }
     }
 
     #[test]

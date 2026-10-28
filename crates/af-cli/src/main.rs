@@ -5,8 +5,9 @@
 //! ledger half of `continue --run <id>` (it records `run.blocked`;
 //! observation, render and approval arrive with later stage-1 PRs),
 //! `install` (also `run install` and the `af <dir>` shorthand), `status`,
-//! `plan schema`, `handoff schema` and the registered `hook <name>` entry
-//! points (their bodies arrive with the boundary-hooks PR). Arguments match
+//! `plan schema`, `handoff schema`, the five registered `hook <name>` entry
+//! points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
+//! read-only host adapter views `af host …` (design §8.2). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -17,6 +18,7 @@
 //! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
+mod hook;
 mod host;
 mod store;
 
@@ -119,7 +121,7 @@ enum Command {
     Install(Vec<String>),
     Status,
     Schema(&'static str),
-    Hook,
+    Hook(String, Option<String>),
     Host(host::HostCommand),
 }
 
@@ -183,7 +185,10 @@ fn parse(args: &[String]) -> Option<Command> {
         ["status"] => Some(Command::Status),
         ["plan", "schema"] => Some(Command::Schema("plan-submit")),
         ["handoff", "schema"] => Some(Command::Schema("handoff")),
-        w if is_hook(w) => Some(Command::Hook),
+        w if is_hook(w) => Some(Command::Hook(
+            (*w.get(1)?).to_owned(),
+            w.get(3).map(|h| (*h).to_owned()),
+        )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
         _ => None,
     }
@@ -268,23 +273,6 @@ fn schema(name: &str) -> Outcome {
         })),
         0,
     ))
-}
-
-/// The registered hook entry point. The hook bodies (adapter normalize →
-/// judge → decision_out) arrive with the boundary-hooks PR; until then a
-/// hook reads its payload and allows (exit 0 — a hook never deadlocks the
-/// host, #203).
-fn hook() -> Outcome {
-    let mut payload = Vec::new();
-    let _ = io::stdin().lock().take(16 << 20).read_to_end(&mut payload);
-    let is_object = serde_json::from_slice::<Value>(&payload).is_ok_and(|v| v.is_object());
-    if !is_object {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "af hook: hook payload is not a JSON object"
-        );
-    }
-    Ok((String::new(), 0))
 }
 
 /// `install` run by the installed binary is handed to the recorded kit
@@ -419,7 +407,7 @@ fn replay(run: &str) -> Outcome {
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` (UTC). Record metadata only; `next()` never reads it.
-fn now_rfc3339() -> String {
+pub(crate) fn now_rfc3339() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -470,6 +458,7 @@ fn exit_code(decision: &Decision) -> u8 {
 /// it blocks with a Decision the ledger does not already record, CAS-append
 /// `run.blocked`; a lost race recomputes from the new tail.
 fn continue_run(run: &str) -> Outcome {
+    refuse_foreign_checkout(run)?;
     let dir = open_run(run)?;
     for _ in 0..64 {
         let bytes = dir
@@ -539,6 +528,52 @@ fn run_owns_checkout(records: &[af_core::ledger::Record], top: &Path) -> bool {
         }
     }
     live.iter().any(|(_, path)| path == top)
+}
+
+/// `_foreign_checkout_target` (design §6, #370·#371): inside an int ws
+/// (a linked checkout some run's ledger allocates), `--run` may only name
+/// that run; anything else is rc 2 before any write. A linked checkout no
+/// run owns is not pinned to a run.
+fn refuse_foreign_checkout(run: &str) -> Result<(), (String, u8)> {
+    let cwd = cwd()?;
+    let Ok(location) = af_git::locate(&cwd) else {
+        return Ok(());
+    };
+    if !location.linked {
+        return Ok(());
+    }
+    let owns = match RunDir::open(&location.common, run) {
+        Ok(dir) => dir.read_ledger().is_ok_and(|bytes| {
+            run_owns_checkout(&af_core::read(&bytes, run).ledger.records, &location.top)
+        }),
+        Err(_) => false,
+    };
+    if owns {
+        return Ok(());
+    }
+    let owned_by_another = std::fs::read_dir(location.common.join("agent-flow").join("runs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|other| other != run)
+        .any(|other| {
+            RunDir::open(&location.common, &other)
+                .and_then(|dir| dir.read_ledger())
+                .is_ok_and(|bytes| {
+                    run_owns_checkout(&af_core::read(&bytes, &other).ledger.records, &location.top)
+                })
+        });
+    if !owned_by_another {
+        return Ok(());
+    }
+    Err((
+        format!(
+            "run {run} is not the run of this checkout ({}); name it from the leader checkout — nothing was written",
+            location.top.display()
+        ),
+        2,
+    ))
 }
 
 /// Release the claim; one that is already gone is released (concurrent
@@ -681,7 +716,7 @@ fn run(command: &Command) -> Outcome {
         Command::Install(args) => install(args),
         Command::Status => status(),
         Command::Schema(name) => schema(name),
-        Command::Hook => hook(),
+        Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
         Command::Host(command) => host::run(command),
         other => Ok((stub(other), 0)),
     }
