@@ -408,3 +408,89 @@ def test_pending_spec_delta_blocks_done_as_done_unmet(af_bin: Path, tmp_path: Pa
     decision = at_done.decision()
     assert decision["reason"] == "done_unmet" and "spec_delta_unconfirmed" in decision["missing"]
     assert "run.done" not in at_done.types()
+
+
+def _pending_digest(rp, body) -> tuple[int, str]:
+    status = sh.af(rp, "status", "--worktree", body["ws"]["name"], cwd=sh.ws_of(body), extra_env=HOST)
+    m = CONFIRM.search(status.stdout)
+    assert m, status.stdout
+    return int(m.group(2)), m.group(3)
+
+
+def test_a_past_confirmation_does_not_resolve_a_new_observation_of_the_same_delta(af_bin: Path, tmp_path: Path):
+    """원장 #162 — 유지(확정은 그것이 확정하는 pending 관측의 `delta_digest`에 결속) — R11 §5.2 "최신 관측 **뒤** 같은 digest의 확정": A→B 확정·B→A 확정 뒤 다시 A→B로 편집한 관측은 첫 A→B 확정의 digest와 같아도 pending이다(run-scope 전진·DONE 우회 없음)."""
+    rp, body = _started(af_bin, tmp_path)
+    a, b = SPEC, SPEC.replace("a --flag option", "a --flag switch")
+    first = None
+    for text in (b, a):
+        _artifact(body).write_text(text, encoding="utf-8")
+        assert _decision(_cont(rp, body)) == PENDING
+        rev, digest = _pending_digest(rp, body)
+        first = first or digest
+        confirmed = _confirm(rp, body, rev, digest)
+        assert confirmed.returncode == 0, confirmed.stdout + confirmed.stderr
+    _artifact(body).write_text(b, encoding="utf-8")
+    again = _cont(rp, body)
+    assert _decision(again) == PENDING, again.stdout
+    assert _pending_digest(rp, body)[1] == first  # the same delta, observed after both confirmations
+
+
+def test_override_cap_is_the_envelope_pinned_at_start(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §6·§16 `policy_envelope.override_max`: `start`가 `team.yaml` ∩ kit 상수를 `bundle.pinned.policy_envelope.override_max`에 pin하고 recorder는 그 pin만 읽는다 — 팀 상한 4를 넘는 값은 rc 2·레코드 0, run 중 `team.yaml`을 올려도 상한은 그대로."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    sh.team(rp, "schema: 1\npolicy_envelope:\n  override_max: {provider_retry.max: 4}\n")
+    body, _ = sh.ok_start(rp, "--spec", str(sh.write(tmp_path / "spec-in.md", SPEC)))
+    run, ws = body["run"], body["ws"]["name"]
+    [pinned] = sh.of_type(rp, run, "bundle.pinned")
+    assert pinned["payload"]["policy_envelope"]["override_max"] == {
+        "provider_retry.max": 4, "max_schema_errors": 30, "render.max_tokens": 32000}
+
+    def override(key, value):
+        return _af_ws(rp, body, "policy", "override", key, str(value), "--worktree", ws)
+
+    ledger = _ledger(rp, run)
+    assert override("provider_retry.max", 5).returncode == 2
+    assert _ledger(rp, run) == ledger
+    sh.team(rp, "schema: 1\npolicy_envelope:\n  override_max: {provider_retry.max: 10}\n")
+    assert override("provider_retry.max", 6).returncode == 2
+    assert _ledger(rp, run) == ledger
+    ok = override("provider_retry.max", 4)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+
+
+def test_a_deleted_or_unreadable_spec_artifact_is_a_fail_closed_pending_observation(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §5 관측(R11 §5.2, fail-closed): baseline 뒤 artifact를 지우면 `continue`가 원문 없는 `spec.observed`(pending)를 남기고 전진을 보류하며 `spec confirm`은 거부한다; 읽을 수 없는 경로(디렉터리)도 같다; 되돌리면 같은 run이 재개한다."""
+    rp, body = _started(af_bin, tmp_path)
+    run = body["run"]
+    path = _artifact(body)
+    path.unlink()
+    gone = _cont(rp, body)
+    assert gone.returncode == 0, gone.stdout + gone.stderr
+    assert _decision(gone) == PENDING
+    [obs] = _observed(rp, run)
+    assert obs["items"] == [] and re.fullmatch(r"[0-9a-f]{64}", obs["delta_digest"])
+    ledger = _ledger(rp, run)
+    assert _confirm(rp, body, 1, obs["delta_digest"]).returncode == 2
+    assert _ledger(rp, run) == ledger
+    path.mkdir()
+    assert _decision(_cont(rp, body)) == PENDING
+    path.rmdir()
+    path.write_text(SPEC, encoding="utf-8")
+    resumed = _cont(rp, body)
+    assert _decision(resumed) != PENDING, resumed.stdout
+    assert sh.of_type(rp, run, "edge.taken")
+
+
+def test_plan_submit_is_refused_while_a_spec_delta_is_pending(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — R11 §5.2 보류 대상 `plan.validated`: plan 노드에서 SPEC이 바뀌어 pending이면 `af plan submit`은 rc 2이고 `plan.proposed`·`plan.validated`를 포함해 아무것도 기록하지 않는다(ledger 바이트 불변)."""
+    rp, body = _started(af_bin, tmp_path)
+    run = body["run"]
+    sh.commit_spec(rp, sh.ws_of(body))
+    assert _cont(rp, body).returncode == 0
+    _artifact(body).write_text(SPEC + "- S3: logs the flag (verify: test test_log)\n", encoding="utf-8")
+    assert _decision(_cont(rp, body)) == PENDING
+    ledger = _ledger(rp, run)
+    refused = sh.submit_plan(rp, run, sh.plan_body(("S1", "S2")), extra_env=HOST)
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert _ledger(rp, run) == ledger
+    assert not sh.of_type(rp, run, "plan.validated")
