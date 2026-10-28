@@ -41,8 +41,9 @@ use crate::{VERSION, line, runsel, start};
 
 type Outcome = Result<(String, u8), (String, u8)>;
 
-/// `policy_envelope.override_max` of the kit (잠정 §31): the largest value
-/// `af policy override` records per key.
+/// The kit's `policy_envelope.override_max` (잠정 §31): the enumerated keys
+/// and their largest value. `start` narrows it by the team declaration and
+/// pins it (`bundle.pinned.policy_envelope`); the recorder reads the pin.
 pub const OVERRIDE_MAX: &[(&str, u64)] = &[
     ("provider_retry.max", 10),
     ("max_schema_errors", 30),
@@ -172,8 +173,10 @@ fn read_artifact(ws: &Path, rel: &str) -> Artifact {
     };
     let Some(bytes) = bytes else {
         return Artifact {
-            digest: sha256_hex(b""),
-            items: Err(format!("{rel} is missing or not a regular file")),
+            // Not the digest of any content: a missing or unreadable artifact
+            // is its own observation (fail closed, never "no change").
+            digest: sha256_hex(format!("unreadable\0{rel}").as_bytes()),
+            items: Err(format!("{rel} is missing or not a readable regular file")),
             raw_secret: false,
         };
     };
@@ -212,16 +215,12 @@ fn delta_secret(items: &[af_core::record::SpecDeltaItem]) -> bool {
 /// or `None` when `(artifact_digest, delta_digest)` is the previous
 /// observation's (D-M17: on change only). An artifact with a secret-shaped
 /// string is observed without its text (`items: []`, `secret_shaped`,
-/// §13(d)); one that does not parse is pending until it parses (its delta
+/// §13(d)); one that is missing, unreadable or does not parse is pending
+/// until it is a parsable regular file again (its delta
 /// digest is derived from the artifact digest — fail closed).
 pub fn observe_spec(ws: &Path, records: &[Record]) -> Option<Value> {
     let rel = artifact_path(records)?;
     let (_, latest) = spec_latest(records)?;
-    // No artifact at all (nothing at the path, not even a symlink): nothing
-    // to observe — `spec confirm` refuses it and the last observation stands.
-    if std::fs::symlink_metadata(ws.join(&rel)).is_err() {
-        return None;
-    }
     let artifact = read_artifact(ws, &rel);
     let (items, digest, secret) = match &artifact.items {
         Ok(now) => {
@@ -528,7 +527,7 @@ fn approve(spec_id: &str, worktree: &str, rev: u64) -> Outcome {
 }
 
 fn policy_override(key: &str, value: &str, worktree: &str, run: Option<&str>) -> Outcome {
-    let Some((_, max)) = OVERRIDE_MAX.iter().find(|(k, _)| *k == key) else {
+    let Some((_, kit_max)) = OVERRIDE_MAX.iter().find(|(k, _)| *k == key) else {
         return Err(refuse(format!(
             "{key:?} cannot be overridden during a run; the keys are {}",
             OVERRIDE_MAX
@@ -542,15 +541,33 @@ fn policy_override(key: &str, value: &str, worktree: &str, run: Option<&str>) ->
     let Some(n) = value
         .parse::<u64>()
         .ok()
-        .filter(|n| (min..=*max).contains(n))
+        .filter(|n| (min..=*kit_max).contains(n))
     else {
         return Err(refuse(format!(
-            "{key} takes an integer in {min}..={max} (policy_envelope.override_max), got {value:?}"
+            "{key} takes an integer in {min}..={kit_max} (policy_envelope.override_max), got {value:?}"
         )));
     };
     let f = frame(worktree, run, true)?;
     let lock = f.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let (records, principal) = locked_records(&f)?;
+    // Only the envelope the run pinned at `start` (§6·§16): never the
+    // current `team.yaml`, which the leader may change mid-run.
+    let pinned = records.iter().find_map(|r| match &r.payload {
+        Payload::BundlePinned(b) => b.policy_envelope.as_ref(),
+        _ => None,
+    });
+    let Some(max) = pinned.and_then(|e| e.override_max.get(key)) else {
+        return Err(refuse(format!(
+            "run {} pins no policy_envelope.override_max for {key}; it takes no override",
+            f.run
+        )));
+    };
+    if n > *max {
+        return Err(refuse(format!(
+            "{key} takes at most {max} in run {} (its pinned policy_envelope.override_max), got {n}",
+            f.run
+        )));
+    }
     let state = fold(&records);
     let Some(policy) = state.policy() else {
         return Err(refuse(format!("run {} pins no single policy", f.run)));

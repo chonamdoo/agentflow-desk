@@ -986,6 +986,16 @@ pub struct BundlePinned {
     pub skills: Map<SkillPin>,
     pub skills_placements: Map<Vec<Placed>>,
     pub profile: ProfilePin,
+    /// The run's override envelope (§6·§16): `team.yaml` ∩ kit constants,
+    /// pinned at `start`; `af policy override` reads only this.
+    #[serde(default)]
+    pub policy_envelope: Option<EnvelopePin>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopePin {
+    pub override_max: Map<u64>,
 }
 
 /// One `skills_placements` entry: `(name, sha256, inject_digest, angle|null)`.

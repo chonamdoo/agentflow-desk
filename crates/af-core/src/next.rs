@@ -549,7 +549,21 @@ impl State {
         if self.invocations.len() as u64 > fuel {
             return Next::just(Decision::Blocked(Blocked::GraphFuel));
         }
+        let pending = crate::specdelta::pending(&self.records).is_some();
+        let withheld = || {
+            if self.ci_principal {
+                Next::just(Decision::Blocked(Blocked::ApprovalUnavailable))
+            } else {
+                Next::just(Decision::Wait {
+                    on: WaitOn::SpecDeltaPending,
+                })
+            }
+        };
         match self.handle(&exp, &policy, &inv, &node) {
+            // The plan node asks for no plan while a delta is pending: its
+            // `plan.validated` is withheld too (R11 §5.2; `af plan submit`
+            // refuses it).
+            Step::Need(..) if node.kind == Kind::Plan && pending => withheld(),
             Step::Need(decision, effect) => Next { decision, effect },
             Step::Block(blocked) => Next::just(Decision::Blocked(blocked)),
             Step::Wait(on) => Next::just(Decision::Wait { on }),
@@ -560,15 +574,9 @@ impl State {
                     && exp
                         .edge(&node.name, key)
                         .is_some_and(|e| e.class == Class::Forward && e.to != BLOCKED)
-                    && crate::specdelta::pending(&self.records).is_some() =>
+                    && pending =>
             {
-                if self.ci_principal {
-                    Next::just(Decision::Blocked(Blocked::ApprovalUnavailable))
-                } else {
-                    Next::just(Decision::Wait {
-                        on: WaitOn::SpecDeltaPending,
-                    })
-                }
+                withheld()
             }
             Step::Emit {
                 key,
@@ -1377,14 +1385,7 @@ impl State {
         if spec_rev.is_some() && plan_rev != spec_rev {
             missing.push("plan_rev".to_owned());
         }
-        if let Some(delta) = self.records.iter().rev().find_map(|r| match &r.payload {
-            Payload::SpecObserved(o) => Some(o.delta_digest.clone()),
-            _ => None,
-        }) && let Some(digest) = delta
-            && !self.records.iter().any(|r| {
-                matches!(&r.payload, Payload::SpecDeltaConfirmed(d) if d.delta_digest == digest)
-            })
-        {
+        if crate::specdelta::pending(&self.records).is_some() {
             missing.push("spec_delta_unconfirmed".to_owned());
         }
         if !missing.is_empty() {
