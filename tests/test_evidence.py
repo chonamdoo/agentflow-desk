@@ -22,7 +22,7 @@ def test_agent_written_gate_result_never_routes_green(af_bin: Path, tmp_path: Pa
     bh.ok_bind(rp, a)
     before = bh.af(rp, "continue", "--run", a.run, cwd=a.path)
     ledger = bh.ledger_bytes(rp, a)
-    decision = json.loads(before.stdout)["decision"]
+    decision = json.loads(before.stdout.splitlines()[0])["decision"]
 
     scratch = a.path / ".agent-flow-scratch"
     scratch.mkdir(exist_ok=True)
@@ -39,7 +39,7 @@ def test_agent_written_gate_result_never_routes_green(af_bin: Path, tmp_path: Pa
         assert result.returncode == 0 and result.stdout == ""
 
     after = bh.af(rp, "continue", "--run", a.run, cwd=a.path)
-    assert json.loads(after.stdout)["decision"] == decision
+    assert json.loads(after.stdout.splitlines()[0])["decision"] == decision
     assert after.returncode == before.returncode
     records = [json.loads(line) for line in bh.ledger_bytes(rp, a).splitlines()]
     assert not any(r["type"].startswith("evidence.") for r in records)

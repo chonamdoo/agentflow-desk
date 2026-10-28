@@ -353,8 +353,9 @@ def test_continue_from_a_second_session_computes_the_same_decision_and_grants_no
     first = bh.af(rp, "continue", "--run", a.run, cwd=a.path)
     second = bh.af(rp, "continue", "--run", a.run, cwd=rp.leader)
     assert first.returncode == second.returncode
-    assert json.loads(first.stdout)["decision"] == json.loads(second.stdout)["decision"]
-    assert "render" not in json.loads(second.stdout)
+    report = lambda r: json.loads(r.stdout.splitlines()[0])  # noqa: E731 — the report line; v1 lines follow (§5)
+    assert report(first)["decision"] == report(second)["decision"]
+    assert "render" not in report(second)
     refused = bh.bind(rp, a, "sess-B", cwd=rp.leader)
     assert refused.returncode == 2 and "--take-over" in refused.stderr
     assert [x["session_id"] for x in bh.live_bindings(rp)] == ["sess-A"]
@@ -542,6 +543,26 @@ def test_finished_command_is_not_rejudged_by_its_own_state(rp: bh.Repo):
     assert bh.tripwire(rp, "touch generated.txt", a.path).returncode == 0
 
 
+# --- adoption while a run is active (PR 9; #152) -------------------------------------------------
+
+import start_helpers as sh  # noqa: E402
+
+
+def test_adoption_is_refused_while_a_run_is_active(af_bin: Path, tmp_path: Path):
+    """원장 #152 — 유지(경로·등록만으로 checkout을 신뢰하지 않고, 채택 기록은 worker가 쓸 수 없는 곳(runtime root ledger `ws.allocated`)에 두며, 활성 run 중 채택은 거절 — M개 run 중 하나라도 활성이면)."""
+    rp = sh.setup(af_bin, tmp_path, files={"pyproject.toml": "[project]\nname = \"x\"\n"})
+    external = ih.linked_worktree(rp.leader, tmp_path / "orca", "orca")
+    body, _ = sh.ok_start(rp)
+    before = sh.residue(rp)
+    refused = sh.refused(sh.start(rp, "--reuse-existing-worktree", cwd=external))
+    assert refused["refused"] == "active_run" and body["run"] in refused["message"]
+    assert sh.residue(rp) == before
+    assert sh.af(rp, "abort", "--run", body["run"]).returncode == 0
+    adopted, _ = sh.ok_start(rp, "--reuse-existing-worktree", cwd=external)
+    allocated = sh.one(rp, adopted["run"], "ws.allocated")
+    assert allocated["path"] == str(external.resolve())
+    # The adoption record lives in the runtime root, outside every checkout.
+    assert not (external / ".agent-flow" / "runs").exists()
 PROFILES = ("verify", "reviewer")
 
 

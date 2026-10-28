@@ -216,7 +216,7 @@ impl World {
     }
 
     fn snapshot(&self) -> snapshot::Snapshot {
-        snapshot::capture(
+        snapshot::capture_retrying(
             &self.leader,
             &self.common,
             self.git().as_ref(),
@@ -744,13 +744,34 @@ fn tripwire(world: &World, host: Host, event: &HostEvent) -> Verdict {
         return Verdict::Allow;
     };
     let now = world.snapshot();
-    let findings = snapshot::compare(
-        &b.leader_snapshot,
+    // The status report the latest `approval.leader_drift_ack` approved is
+    // the status baseline; once an ack exists the binding's original
+    // snapshot no longer passes (§7.2 v2.10.10, #169).
+    let mut baseline = b.leader_snapshot.clone();
+    let mut unapproved = None;
+    if let Some(acked) = world
+        .run(&b.run)
+        .and_then(|r| r.records.as_deref())
+        .and_then(latest_ack)
+        && let Some(digest) = snapshot::status_report_digest(&now)
+    {
+        baseline.status = now.status.clone();
+        if digest != acked {
+            unapproved = Some(
+                "status: the leader status is not the report the run approved \
+                 (approval.leader_drift_ack)"
+                    .to_owned(),
+            );
+        }
+    }
+    let mut findings = snapshot::compare(
+        &baseline,
         &now,
         &world.leader,
         &world.common,
         world.git().as_ref(),
     );
+    findings.extend(unapproved);
     if findings.is_empty() {
         return Verdict::Allow;
     }
@@ -761,6 +782,28 @@ fn tripwire(world: &World, host: Host, event: &HostEvent) -> Verdict {
         b.checkout,
         b.ws
     ))
+}
+
+/// The report digest the latest valid status-axis approval of the run
+/// approved (the ack names a recorded observation with that report).
+fn latest_ack(records: &[Record]) -> Option<String> {
+    use af_core::record::Payload;
+    let mut reports = std::collections::BTreeMap::new();
+    let mut acked: Option<String> = None;
+    for record in records {
+        match &record.payload {
+            Payload::LeaderObserved(o) => {
+                reports.insert(o.observation_seq, o.report_digest.clone());
+            }
+            Payload::ApprovalLeaderDriftAck(a)
+                if reports.get(&a.observation_seq) == Some(&a.report_digest) =>
+            {
+                acked = Some(a.report_digest.clone());
+            }
+            _ => {}
+        }
+    }
+    acked
 }
 
 fn spool_hook(world: &World, host: Host, event: &HostEvent) -> Result<(), String> {

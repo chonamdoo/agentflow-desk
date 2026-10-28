@@ -1,0 +1,245 @@
+"""Helpers for the `start`/`status`/`continue` guards (design §5·§6·§7.1, §20.2 PR 9).
+
+They drive the installed `af` (the binary `install` copied into
+`<common>/agent-flow/kit/bin/af`) the way a user or a host session does and
+read only what it leaves on disk: the ledger, the claim
+`<leader>/.agent-flow/runs/<run>/active`, the registered worktrees and the
+central workspace root under the user state root
+(`$HOME/.local/state/agent-flow/worktrees/<repo_id>/int-<run>`).
+
+Output contract read here (design §5 `status_json` v1 byte compatibility):
+the first stdout line of `start`/`status`/`continue` is the command's JSON
+report; the following lines carry the v1 prefixes `status_json:`,
+`next_command:`, `approval_command:` and `binding_takeover:` — the lines a
+host session binds from. Nothing here imports the implementation.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+from pathlib import Path
+
+import boundary_helpers as bh
+import install_helpers as ih
+import ledger_fixture as lf
+
+COMPOSITION = "core-stage1"
+PREFIXES = ("status_json", "next_command", "approval_command", "binding_takeover")
+
+
+def setup(af_bin: Path, tmp_path: Path, *, files: dict[str, str] | None = None,
+          install_args: tuple[str, ...] = ()) -> bh.Repo:
+    """An installed leader (Claude hooks registered) with one commit holding ``files``."""
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    leader = lf.make_repo(tmp_path / "leader")
+    repo = bh.Repo(tmp=tmp_path, home=home, leader=leader, af_bin=af_bin)
+    for rel, text in {"README.md": "base\n", **(files or {})}.items():
+        path = leader / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        repo.git("add", rel)
+    repo.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "files")
+    ih.ok_install(af_bin, leader, home, *install_args)
+    return repo
+
+
+def af(repo: bh.Repo, *args: str, cwd: Path | None = None, extra_env: dict | None = None,
+       binary: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return ih.run(binary or repo.binary, *args, cwd=cwd or repo.leader, home=repo.home,
+                  extra_env=extra_env)
+
+
+def report(result: subprocess.CompletedProcess[str]) -> dict:
+    """The JSON report: the first stdout line."""
+    first = result.stdout.splitlines()[0] if result.stdout else ""
+    return json.loads(first)
+
+
+def lines(result: subprocess.CompletedProcess[str]) -> dict[str, str]:
+    """The v1 prefixed lines (`status_json:` …) of an output, by prefix (last wins)."""
+    out: dict[str, str] = {}
+    for line in result.stdout.splitlines()[1:]:
+        prefix, sep, rest = line.partition(": ")
+        assert sep and prefix in PREFIXES, line
+        out[prefix] = rest
+    return out
+
+
+def status_json(result: subprocess.CompletedProcess[str]) -> dict | None:
+    text = lines(result).get("status_json")
+    return None if text is None else json.loads(text)
+
+
+def start(repo: bh.Repo, *args: str, composition: str | None = COMPOSITION, **kw) -> subprocess.CompletedProcess[str]:
+    words = ["start"]
+    if composition is not None:
+        words += ["--composition", composition]
+    return af(repo, *words, *args, **kw)
+
+
+def ok_start(repo: bh.Repo, *args: str, **kw) -> tuple[dict, subprocess.CompletedProcess[str]]:
+    result = start(repo, *args, **kw)
+    assert result.returncode == 0, result.stdout + result.stderr
+    return report(result), result
+
+
+def refused(result: subprocess.CompletedProcess[str], code: int = 2) -> dict:
+    """A refused `start`: rc ``code``, a one-line JSON `{refused, message, …}`, a stderr line."""
+    assert result.returncode == code, result.stdout + result.stderr
+    body = report(result)
+    assert body["refused"], body
+    assert result.stderr.startswith("af: start: "), result.stderr
+    return body
+
+
+def ledger_path(repo: bh.Repo, run: str) -> Path:
+    return lf.run_dir(repo.common, run) / "ledger.jsonl"
+
+
+def records(repo: bh.Repo, run: str) -> list[dict]:
+    return lf.read_records(ledger_path(repo, run))
+
+
+def of_type(repo: bh.Repo, run: str, kind: str) -> list[dict]:
+    return [r for r in records(repo, run) if r["type"] == kind]
+
+
+def one(repo: bh.Repo, run: str, kind: str) -> dict:
+    found = of_type(repo, run, kind)
+    assert len(found) == 1, (kind, [r["type"] for r in records(repo, run)])
+    return found[0]["payload"]
+
+
+def claim(repo: bh.Repo, run: str) -> Path:
+    return repo.leader / ".agent-flow" / "runs" / run / "active"
+
+
+def state_root(repo: bh.Repo) -> Path:
+    return repo.home / ".local" / "state" / "agent-flow"
+
+
+def worktree_list(repo: bh.Repo) -> list[str]:
+    out = repo.git("worktree", "list", "--porcelain")
+    return [line.split(" ", 1)[1] for line in out.splitlines() if line.startswith("worktree ")]
+
+
+def branches(repo: bh.Repo) -> list[str]:
+    return repo.git("for-each-ref", "--format=%(refname)", "refs/heads").splitlines()
+
+
+def residue(repo: bh.Repo) -> dict:
+    """What a run leaves behind: run directories, claims, worktrees, branches, central ws dirs."""
+    runs = lf.run_dir(repo.common, "x").parent
+    claims = repo.leader / ".agent-flow" / "runs"
+    central = state_root(repo) / "worktrees"
+    return {
+        "runs": sorted(p.name for p in runs.iterdir()) if runs.exists() else [],
+        "claims": sorted(p.name for p in claims.iterdir()) if claims.exists() else [],
+        "worktrees": worktree_list(repo),
+        "branches": branches(repo),
+        "central": sorted(str(p.relative_to(central)) for p in central.rglob("*")) if central.exists() else [],
+        "bindings": [b["run"] for b in bh.bindings(repo)],
+    }
+
+
+def ws_of(body: dict) -> Path:
+    return Path(body["ws"]["path"])
+
+
+def as_run(repo: bh.Repo, body: dict) -> bh.Run:
+    """A started run in the shape the boundary helpers take."""
+    return bh.Run(run=body["run"], ws=body["ws"]["name"], path=ws_of(body), records=records(repo, body["run"]))
+
+
+def bind_output(repo: bh.Repo, result: subprocess.CompletedProcess[str], command: str, cwd: Path,
+                session: str = bh.SESSION) -> subprocess.CompletedProcess[str]:
+    """Run the bind hook on a real lifecycle command's output (PostToolUse)."""
+    payload = bh.post_bash(command, cwd, session, stdout=result.stdout)
+    return bh.hook(repo, "bind-host-worktree", payload, cwd=cwd)
+
+
+def write(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def commit_all(repo: bh.Repo, message: str = "update") -> None:
+    """Commit every tracked change of the leader (`start` refuses a dirty leader)."""
+    repo.git("add", "-A")
+    repo.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", message)
+
+
+def team(repo: bh.Repo, text: str) -> Path:
+    """Write and commit the team pin file `.agent-flow/team.yaml` (tracked)."""
+    path = write(repo.leader / ".agent-flow" / "team.yaml", text)
+    commit_all(repo, "team pin")
+    return path
+
+
+SPEC = (
+    "# SPEC\n\n"
+    "- S1: adds a --flag option (verify: test test_flag)\n"
+    "- S2: documents the flag in the README (verify: manual)\n"
+)
+
+
+def git_wrapper(tmp_path: Path, *, fail: str | None = None, fail_times: int = 0,
+                stderr: str = "") -> tuple[Path, Path]:
+    """A git that logs every call (argv + selected env) and execs /usr/bin/git.
+
+    ``fail``: a git subcommand (first non-option word) that exits 128 with
+    ``stderr`` for its first ``fail_times`` calls (all calls when 0).
+    Returns (wrapper path, log path).
+    """
+    directory = tmp_path / "toolbin"
+    directory.mkdir(parents=True, exist_ok=True)
+    log = directory / "git.log"
+    counter = directory / "git.count"
+    wrapper = directory / "git"
+    script = f"""#!/bin/sh
+sub=""
+skip=0
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in
+    -c|-C) skip=1 ;;
+    -*) ;;
+    *) sub="$a"; break ;;
+  esac
+done
+printf '%s\\t%s\\t%s\\t%s\\t%s\\n' "$sub" "${{GIT_OPTIONAL_LOCKS-unset}}" "${{LC_ALL-unset}}" "${{LANG-unset}}" "$*" >> {log}
+if [ -n "{fail or ''}" ] && [ "$sub" = "{fail or ''}" ]; then
+  n=$(cat {counter} 2>/dev/null || echo 0)
+  n=$((n+1))
+  echo $n > {counter}
+  if [ {fail_times} = 0 ] || [ $n -le {fail_times} ]; then
+    printf '%s\\n' "{stderr}" >&2
+    exit 128
+  fi
+fi
+if [ "$sub" = "status" ] && [ -e {directory}/slow ]; then sleep 3; fi
+exec /usr/bin/git "$@"
+"""
+    counter.unlink(missing_ok=True)
+    wrapper.write_text(script, encoding="utf-8")
+    wrapper.chmod(0o755)
+    return wrapper, log
+
+
+def git_log(log: Path) -> list[dict]:
+    if not log.exists():
+        return []
+    out = []
+    for line in log.read_text("utf-8").splitlines():
+        sub, locks, lc_all, lang, argv = line.split("\t", 4)
+        out.append({"sub": sub, "optional_locks": locks, "lc_all": lc_all, "lang": lang, "argv": argv})
+    return out
+
+
+def mode(path: Path) -> int:
+    return stat.S_IMODE(os.lstat(path).st_mode)

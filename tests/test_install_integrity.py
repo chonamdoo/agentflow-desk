@@ -130,7 +130,8 @@ def test_abort_ends_a_live_run_with_run_aborted_and_releases_the_claim(af_bin: P
     claim.parent.mkdir(parents=True)
     claim.write_text("{}")
     assert ih.install(af_bin, leader, home).returncode == 2
-    result = ih.run(af_bin, "abort", "--run", run, cwd=leader, home=home)
+    result = ih.run(af_bin, "abort", "--run", run, cwd=leader, home=home,
+                    extra_env={"CLAUDECODE": "1"})  # a host session: the human at the chat (§13 D-R15)
     assert result.returncode == 0, result.stderr
     body = json.loads(result.stdout)
     records = lf.read_records(ledger)

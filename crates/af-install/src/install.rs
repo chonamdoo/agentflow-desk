@@ -362,7 +362,16 @@ pub fn controller_git_command(git: impl AsRef<std::ffi::OsStr>, leader: &Path) -
     };
     let mut command = Command::new(git);
     command
-        .args(["-c", "core.fsmonitor=false"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "gc.autoDetach=false",
+            "-c",
+            "maintenance.auto=false",
+        ])
         .current_dir(leader)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
@@ -1320,6 +1329,10 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
 
     // Self-verification (§5.1 (8)): violations are reported, not rolled back.
     let mut violations = Vec::new();
+    // The repository id (§3 v2.10.11): created, or a damaged one restored.
+    if let Err(e) = crate::repoid::ensure_for_install(&layout.common) {
+        violations.push(format!("repo-id: {e}"));
+    }
     match root.read(Path::new(BINARY)) {
         Ok(Some(bytes)) if bytes == origin.bytes => {}
         _ => violations.push(format!(

@@ -35,7 +35,16 @@ pub const POLICY_KEYS: &[&str] = &[
     "model",
 ];
 
-const ENVELOPE_ONLY: &[&str] = &["skills", "require_gates", "stacks", "override_max"];
+const ENVELOPE_ONLY: &[&str] = &[
+    "skills",
+    "require_gates",
+    "stacks",
+    "override_max",
+    "detect",
+];
+
+/// `policy.detect.max_depth` bounds (§32.8: kit default 3, `--max-depth` ≤ 64).
+pub const DETECT_MAX_DEPTH: u64 = 64;
 
 /// Kinds of personal override a team declaration may allow (R15 D-P1).
 pub const ALLOW_OVERRIDE: &[&str] = &["explicit", "local", "staging"];
@@ -208,6 +217,12 @@ pub fn envelope(cx: &Cx, node: &Node, path: &str) -> R<Envelope> {
             }
             "require_gates" => {
                 one_of(cx, value, &p, &["warn", "refuse"])?;
+            }
+            "detect" => {
+                let d = obj(cx, value, &p, &["max_depth"])?;
+                if let Some(n) = d.get("max_depth") {
+                    int_range(cx, n, &d.at("max_depth"), 0, DETECT_MAX_DEPTH)?;
+                }
             }
             "stacks" => {
                 let s = obj(cx, value, &p, &["allow_override"])?;

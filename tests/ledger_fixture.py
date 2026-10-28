@@ -31,6 +31,9 @@ SHA_A = "a" * 40
 SHA_B = "b" * 40
 SHA_C = "c" * 40
 DIGEST = "d" * 64
+# The bundle copy of a fixture run (`runs/<id>/bundle/composition.yaml`, design §5 v2.10.10).
+FIXTURE_COMPOSITION = b"id: fixture\nversion: 1\n"
+FIXTURE_COMPOSITION_DIGEST = hashlib.sha256(FIXTURE_COMPOSITION).hexdigest()
 
 
 def canonical(obj) -> bytes:
@@ -112,6 +115,12 @@ def write_run(common: Path, run: str, records: list[dict]) -> Path:
     ledger = directory / "ledger.jsonl"
     ledger.write_bytes(ledger_bytes(seal(run, records)))
     os.chmod(ledger, 0o600)
+    # A run that pinned a bundle has its copy (`start` writes it; design §5
+    # v2.10.10: an absent copy is `bundle.observed{missing}`, not "none").
+    bundle = directory / "bundle"
+    if any(r.get("type") == "bundle.pinned" for r in records) and not bundle.exists():
+        bundle.mkdir(mode=0o700)
+        (bundle / "composition.yaml").write_bytes(FIXTURE_COMPOSITION)
     return ledger
 
 
@@ -194,7 +203,7 @@ def bundle_pinned(stacks: list[dict] | None = None, verify_stacks: str = "all") 
         "graph": {
             "id": "core-stage1",
             "version": 1,
-            "digest_source": DIGEST,
+            "digest_source": FIXTURE_COMPOSITION_DIGEST,
             "digest_expanded": DIGEST,
             "treatment_digest": DIGEST,
             "subgraphs": {},

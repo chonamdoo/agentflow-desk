@@ -184,6 +184,29 @@ pub struct RunCreated {
     pub cost: CostCoverage,
     #[serde(default)]
     pub git_identity_observed: Option<String>,
+    /// §7.1: the profile's PR target as a full ref (`refs/heads/<b>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
+    /// §7.1 (3)·§7.2: the security digest set pinned at `start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_digest: Option<String>,
+    /// §7.1 r2 G11: `profile` (new int ws) or `reuse_merge_base`
+    /// (`--reuse-existing-worktree`, the v1 #208 rule applied once).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_selected_by: Option<BaseSelectedBy>,
+    /// v2.10.10: the CLI principal of `start` (`ci` with `--no-approval`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<PrincipalKind>,
+    /// v2.10.11: the repository id the run was started under (§3 restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseSelectedBy {
+    Profile,
+    ReuseMergeBase,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -344,6 +367,53 @@ pub struct WsAllocated {
     pub base_oid: String,
     #[serde(default)]
     pub host_registrations: Option<Map<String>>,
+    /// v2.10.10: the git registration identity of the int ws checkout
+    /// (`<common>/worktrees/<entry>` dev/ino) — the claim projects it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<WsIdentity>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WsIdentity {
+    pub entry: String,
+    pub dev: u64,
+    pub ino: u64,
+    /// The entry's birth time (ns) where the filesystem reports one: an
+    /// inode number reused by a re-created entry is still a new checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btime_ns: Option<u64>,
+}
+
+/// v2.10.10 `bundle.observed`: the state of a run's bundle copy.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BundleObserved {
+    pub state: BundleState,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub digest: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleState {
+    Same,
+    Mismatch,
+    Missing,
+}
+
+/// v2.10.10 `leader.unmeasured`: the leader observation did not answer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LeaderUnmeasured {
+    pub reason: UnmeasuredReason,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnmeasuredReason {
+    GitFailed,
+    GitUnpinned,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1232,7 +1302,13 @@ pub struct LeaderObserved {
     pub head: HeadMove,
     pub status_paths: Vec<String>,
     pub security_digest: String,
+    /// The digest of the reported leader status (the status-axis report an
+    /// `approval.leader_drift_ack` approves).
     pub report_digest: String,
+    /// The HEAD-axis classification the observation computed against the
+    /// last accepted observation (§7.2 (a)–(d)); absent = an allowed move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_drift: Option<crate::taxonomy::HeadDriftKind>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1339,6 +1415,8 @@ pub enum Payload {
     WsReleased(WsReleased),
     WsObserved(WsObserved),
     WsLockCleared(WsLockCleared),
+    BundleObserved(BundleObserved),
+    LeaderUnmeasured(LeaderUnmeasured),
     AttemptReserved(AttemptReserved),
     AttemptCancelled(AttemptCancelled),
     WorkerStarted(WorkerStarted),
@@ -1413,6 +1491,8 @@ record_types! {
     "ws.released" => WsReleased,
     "ws.observed" => WsObserved,
     "ws.lock_cleared" => WsLockCleared,
+    "bundle.observed" => BundleObserved,
+    "leader.unmeasured" => LeaderUnmeasured,
     "attempt.reserved" => AttemptReserved,
     "attempt.cancelled" => AttemptCancelled,
     "worker.started" => WorkerStarted,

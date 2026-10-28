@@ -437,3 +437,35 @@ def test_missing_git_pin_is_exit_2_and_path_is_never_searched(af_bin: Path, tmp_
     assert result.stdout == ""
     assert "toolchain.git" in result.stderr
     assert not marker.exists()
+
+
+# --- `start` consumes the detection (PR 9) --------------------------------------------------
+
+import start_helpers as sh  # noqa: E402
+
+
+def test_ambiguous_detection_without_confirmation_exits_2_with_candidates_and_no_residue(af_bin: Path,
+                                                                                         tmp_path: Path):
+    """원장 #81 — 유지(run 시작 실패는 binding·active 표식·ws를 남기지 않는다 — R15: 모호 탐지 rc 2 + 후보 + `af stack confirm --from-detect --select`, 잔류 0)."""
+    rp = sh.setup(af_bin, tmp_path, files={"build.gradle": "apply plugin: 'java'\n"})
+    before = sh.residue(rp)
+    body = sh.refused(sh.start(rp))
+    assert body["refused"] == "ambiguous_stacks"
+    assert {c["profile"] for c in body["candidates"]} >= {"android", "spring"}
+    assert all(c["confidence"] == "ambiguous" for c in body["candidates"])
+    assert all(c["signals"] == [{"path": "build.gradle", "rule": "gradle:unclassified"}] for c in body["candidates"])
+    assert "af stack confirm --from-detect --select" in body["message"]
+    assert sh.residue(rp) == before
+
+
+def test_start_reads_the_detection_depth_from_the_team_envelope(af_bin: Path, tmp_path: Path):
+    """원장 #10 — 유지(탐지 결과는 v1 분류 규칙 그대로) — 설계 §32.8: 탐지 깊이는 kit 기본 3, 팀 `policy_envelope.detect.max_depth`가 공급원(PR 9가 소비)."""
+    deep = {"a/b/c/d/pyproject.toml": "[project]\nname = \"x\"\n"}
+    rp = sh.setup(af_bin, tmp_path, files=deep)
+    body, _ = sh.ok_start(rp)
+    assert sh.one(rp, body["run"], "bundle.pinned")["profile"]["stacks"][0]["selected_by"] == "fallback"
+    sh.af(rp, "abort", "--run", body["run"])
+    sh.team(rp, "schema: 1\npolicy_envelope:\n  detect:\n    max_depth: 5\n")
+    body, _ = sh.ok_start(rp)
+    [stack] = sh.one(rp, body["run"], "bundle.pinned")["profile"]["stacks"]
+    assert (stack["profile"], stack["root"], stack["selected_by"]) == ("python", "a/b/c/d", "auto")

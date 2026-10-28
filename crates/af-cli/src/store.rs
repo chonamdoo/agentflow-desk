@@ -78,6 +78,130 @@ impl RunDir {
         })
     }
 
+    /// Create `<common>/agent-flow/runs/<run>/` (0700; `runs/` is created
+    /// when missing). An existing run directory is an error (`AlreadyExists`):
+    /// a run id names one run.
+    pub fn create(common: &Path, run: &str) -> io::Result<RunDir> {
+        let base = rustix::fs::open(
+            common,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let root = openat(&base, "agent-flow", DIR_FLAGS, Mode::empty())?;
+        match rustix::fs::mkdirat(&root, "runs", Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+        let runs = openat(&root, "runs", DIR_FLAGS, Mode::empty())?;
+        rustix::fs::mkdirat(&runs, run, Mode::from_raw_mode(0o700))?;
+        fsync(&runs)?;
+        let dir = openat(&runs, run, DIR_FLAGS, Mode::empty())?;
+        Ok(RunDir {
+            dir,
+            run: run.to_owned(),
+        })
+    }
+
+    /// Write the first ledger of a new run (the run lock held; the run
+    /// directory has no ledger yet). `bytes` were sealed by `seal_next`.
+    pub fn write_genesis(&self, lock: &RunLock, bytes: &[u8]) -> io::Result<()> {
+        if self.has(LEDGER) {
+            return Err(io::Error::other("the run already has a ledger"));
+        }
+        let read = af_core::read(bytes, &self.run);
+        if read.error.is_some() {
+            return Err(io::Error::other("the genesis ledger does not read back"));
+        }
+        self.replace_ledger(lock, bytes)
+    }
+
+    /// Write `bytes` as `<subdir>/<name>` of the run directory (0700 dir,
+    /// 0600 file; staging + fsync + rename). Never the ledger (INV-6).
+    pub fn write_in(
+        &self,
+        _lock: &RunLock,
+        subdir: &str,
+        name: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        match rustix::fs::mkdirat(&self.dir, subdir, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+        let sub = openat(&self.dir, subdir, DIR_FLAGS, Mode::empty())?;
+        let tmp = format!(".{name}.tmp-{}", std::process::id());
+        let fd = openat(
+            &sub,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        )?;
+        let result = (|| -> io::Result<()> {
+            let mut file = File::from(fd);
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            renameat(&sub, tmp.as_str(), &sub, name)?;
+            fsync(&sub)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = unlinkat(&sub, tmp.as_str(), AtFlags::empty());
+        }
+        result
+    }
+
+    /// The bytes of `<subdir>/<name>` (`None` when absent; never follows a
+    /// symlink and never reads a non-regular file).
+    pub fn read_in(&self, subdir: &str, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let sub = match openat(&self.dir, subdir, DIR_FLAGS, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(errno) => return Err(errno.into()),
+        };
+        let fd = match openat(
+            &sub,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(errno) => return Err(errno.into()),
+        };
+        if !rustix::fs::FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
+            return Err(io::Error::other(format!(
+                "{subdir}/{name} is not a regular file"
+            )));
+        }
+        let mut bytes = Vec::new();
+        File::from(fd).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    /// The bytes of a top-level sidecar (`None` when absent).
+    pub fn read_sidecar(&self, name: &str) -> io::Result<Option<Vec<u8>>> {
+        let fd = match openat(
+            &self.dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(errno) => return Err(errno.into()),
+        };
+        if !rustix::fs::FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
+            return Err(io::Error::other(format!("{name} is not a regular file")));
+        }
+        let mut bytes = Vec::new();
+        File::from(fd).read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    }
+
+    pub fn run(&self) -> &str {
+        &self.run
+    }
+
     /// The ledger bytes; a missing ledger file reads as no bytes (which
     /// `af-core` reports as corruption, never as an empty run).
     pub fn read_ledger(&self) -> io::Result<Vec<u8>> {
@@ -324,19 +448,9 @@ impl RunDir {
         self.replace_file(lock, name, bytes)
     }
 
-    /// `append(record, expected_prev_hash)`: seal `unsealed` as the next
-    /// record if the tail hash is still `expected_prev_hash`, under the run
-    /// lock. Returns the new record's `seq`.
-    pub fn append(
-        &self,
-        unsealed: Map<String, Value>,
-        expected_prev_hash: &str,
-    ) -> Result<u64, AppendError> {
-        let lock = self.lock()?;
-        self.append_locked(&lock, unsealed, expected_prev_hash)
-    }
-
-    /// [`RunDir::append`] for a caller that already holds the run lock.
+    /// `append(record, expected_prev_hash)` for a caller that holds the run
+    /// lock: seal `unsealed` as the next record if the tail hash is still
+    /// `expected_prev_hash`. Returns the new record's `seq`.
     pub fn append_locked(
         &self,
         lock: &RunLock,

@@ -1,10 +1,12 @@
 //! `af` — the single agentFlow binary (packaging r1 K1).
 //!
 //! Stage 1a so far: `--version`, `kit assets --list`, `boundary
-//! --dump-constants | --launcher-as-bare <word>`, `replay --run <id>`, the
-//! ledger half of `continue --run <id>` (it records `run.blocked`;
-//! observation, render and approval arrive with later stage-1 PRs),
-//! `install` (also `run install` and the `af <dir>` shorthand), `status`,
+//! --dump-constants | --launcher-as-bare <word>`, `replay --run <id>`,
+//! `start` (design §6·§7.1: the run, its int ws, claim and pins),
+//! `status [--run|--worktree]` (the run projection and v1 `status_json:`
+//! lines), `continue` (observation, take-over, approval, stale lock — render
+//! arrives with the interpreter PR), `abort`,
+//! `install` (also `run install` and the `af <dir>` shorthand),
 //! `plan schema`, `handoff schema`, `stack detect`, the read-only declaration views
 //! `af decl check|profile|stacks` (design §6 G-P15), the five registered `hook <name>`
 //! entry points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
@@ -20,11 +22,20 @@
 //! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
+mod claim;
 mod decl;
+mod gitctl;
 mod hook;
 mod host;
+mod journal;
+mod lifecycle;
+mod observe;
+mod principal;
+mod project;
+mod runsel;
 mod sandbox_cmd;
 mod stack;
+mod start;
 mod store;
 
 use std::ffi::OsString;
@@ -35,17 +46,21 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use af_core::{Decision, Verdict, column, decide_read, needs_blocked_record};
+use af_core::{Decision, Verdict};
 use af_install::install::{self as inst, Parsed};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-use store::{AppendError, RunDir};
+use store::RunDir;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
                      | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> \
-                     | af continue --run <uuidv7> | af install [options] | af status \
+                     | af start --composition <id> [options] \
+                     | af status [--run <uuidv7> | --worktree int-<run>] \
+                     | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
+                     [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
+                     | af install [options] \
                      | af plan schema | af handoff schema | af hook <name> [--host <host>] \
                      | af host normalize|capabilities --host <claude|generic> \
                      | af host collect --host <h> [--exit-code N|--signal N] \
@@ -126,11 +141,12 @@ enum Command {
     BoundaryDumpConstants,
     LauncherAsBare(String),
     Replay(String),
-    Continue(String),
+    Start(Vec<String>),
+    Continue(lifecycle::ContinueOpts),
     Decl(decl::DeclCommand),
-    Abort(String),
+    Abort(lifecycle::Select),
     Install(Vec<String>),
-    Status,
+    Status(lifecycle::Select),
     Schema(&'static str),
     Hook(String, Option<String>),
     StackDetect(Vec<String>),
@@ -190,12 +206,13 @@ fn parse(args: &[String]) -> Option<Command> {
             Some(Command::LauncherAsBare((*word).to_owned()))
         }
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
-        ["continue", "--run", id] if is_uuidv7(id) => Some(Command::Continue((*id).to_owned())),
+        ["start", ..] => Some(Command::Start(args[1..].to_vec())),
+        ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
         ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
-        ["abort", "--run", id] if is_uuidv7(id) => Some(Command::Abort((*id).to_owned())),
+        ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
-        ["status"] => Some(Command::Status),
+        ["status", rest @ ..] => lifecycle::parse_status(rest).map(Command::Status),
         ["plan", "schema"] => Some(Command::Schema("plan-submit")),
         ["handoff", "schema"] => Some(Command::Schema("handoff")),
         ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
@@ -262,15 +279,6 @@ fn launcher_as_bare(word: &str) -> Outcome {
     });
     let bare = af_install::launcher::launcher_as_bare(word, Some(&cwd), record.as_ref());
     Ok((line(&json!({"word": word, "bare": bare})), 0))
-}
-
-fn status() -> Outcome {
-    let cwd = cwd()?;
-    let env = af_install::state_root::Env::from_process();
-    match af_install::status::report(&cwd, &env) {
-        Ok(body) => Ok((line(&body), 0)),
-        Err(e) => Err((e, 2)),
-    }
 }
 
 fn schema(name: &str) -> Outcome {
@@ -400,7 +408,7 @@ fn open_run(run: &str) -> Result<RunDir, (String, u8)> {
     }
 }
 
-fn line(value: &impl serde::Serialize) -> String {
+pub(crate) fn line(value: &impl serde::Serialize) -> String {
     let mut text = serde_json::to_string(value).expect("output serialises");
     text.push('\n');
     text
@@ -445,291 +453,20 @@ pub(crate) fn now_rfc3339() -> String {
     )
 }
 
-fn blocked_record(run: &str, decision: &Decision) -> Map<String, Value> {
-    let Decision::Blocked(blocked) = decision else {
-        unreachable!("only blocked Decisions are recorded");
-    };
-    let uid = rustix::process::getuid().as_raw();
-    let record = json!({
-        "ts": now_rfc3339(),
-        "type": "run.blocked",
-        "run": run,
-        "actor": {"kind": "controller", "user": {"uid": uid}},
-        "payload": blocked,
-        "schema": af_core::record::SCHEMA,
-    });
-    match record {
-        Value::Object(map) => map,
-        _ => unreachable!("built as an object"),
-    }
-}
-
-fn exit_code(decision: &Decision) -> u8 {
+pub(crate) fn exit_code(decision: &Decision) -> u8 {
     if decision.is_blocked() { 2 } else { 0 }
-}
-
-/// The ledger half of `continue`: compute `next()` from the tail, and when
-/// it blocks with a Decision the ledger does not already record, CAS-append
-/// `run.blocked`; a lost race recomputes from the new tail.
-fn continue_run(run: &str) -> Outcome {
-    refuse_foreign_checkout(run)?;
-    let dir = open_run(run)?;
-    for _ in 0..64 {
-        let bytes = dir
-            .read_ledger()
-            .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
-        let read = af_core::read(&bytes, run);
-        let decision = decide_read(&read);
-        let report = |appended: Vec<u64>| {
-            line(&json!({"run": run, "decision": decision, "appended": appended}))
-        };
-        if read.error.is_some() {
-            // Damage and newer schemas are reported, never written to.
-            return Ok((report(vec![]), exit_code(&decision)));
-        }
-        let decisions = column(&read.ledger.records);
-        if !needs_blocked_record(&read.ledger.records, &decisions, &decision) {
-            return Ok((report(vec![]), exit_code(&decision)));
-        }
-        match dir.append(blocked_record(run, &decision), read.ledger.tail_hash()) {
-            Ok(seq) => return Ok((report(vec![seq]), exit_code(&decision))),
-            Err(AppendError::Conflict) => continue,
-            Err(AppendError::Io(e)) => return Err((format!("cannot append: {e}"), 1)),
-        }
-    }
-    Err(("ledger tail kept moving; nothing appended".to_owned(), 1))
-}
-
-fn aborted_record(run: &str) -> Map<String, Value> {
-    let uid = rustix::process::getuid().as_raw();
-    // The principal derivation of design §13 arrives with the start PR; a CI
-    // environment is recorded as such, everything else as the human at the
-    // terminal (the CLI cannot see a chat session).
-    let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
-    let (kind, channel) = if ci { ("ci", "ci") } else { ("human", "chat") };
-    let record = json!({
-        "ts": now_rfc3339(),
-        "type": "run.aborted",
-        "run": run,
-        "actor": {"kind": "controller", "user": {"uid": uid}},
-        "payload": {
-            "authorized_by": {"kind": kind, "channel": channel},
-            "recorded_by": {"kind": "controller"},
-        },
-        "schema": af_core::record::SCHEMA,
-    });
-    match record {
-        Value::Object(map) => map,
-        _ => unreachable!("built as an object"),
-    }
-}
-
-/// Whether `records` allocate the checkout `top` to their run as a live
-/// workspace (`ws.allocated{path}` without a later `ws.released`) — the
-/// checkout ↔ run projection of the ledger (design §5, INV-7·8).
-fn run_owns_checkout(records: &[af_core::ledger::Record], top: &Path) -> bool {
-    use af_core::record::Payload;
-    let mut live: Vec<(String, std::path::PathBuf)> = Vec::new();
-    for record in records {
-        match &record.payload {
-            Payload::WsAllocated(ws) => {
-                let path =
-                    std::fs::canonicalize(&ws.path).unwrap_or_else(|_| ws.path.clone().into());
-                live.push((ws.ws.clone(), path));
-            }
-            Payload::WsReleased(ws) => live.retain(|(id, _)| *id != ws.ws),
-            _ => {}
-        }
-    }
-    live.iter().any(|(_, path)| path == top)
-}
-
-/// `_foreign_checkout_target` (design §6, #370·#371): inside an int ws
-/// (a linked checkout some run's ledger allocates), `--run` may only name
-/// that run; anything else is rc 2 before any write. A linked checkout no
-/// run owns is not pinned to a run.
-fn refuse_foreign_checkout(run: &str) -> Result<(), (String, u8)> {
-    let cwd = cwd()?;
-    let Ok(location) = af_git::locate(&cwd) else {
-        return Ok(());
-    };
-    if !location.linked {
-        return Ok(());
-    }
-    let owns = match RunDir::open(&location.common, run) {
-        Ok(dir) => dir.read_ledger().is_ok_and(|bytes| {
-            run_owns_checkout(&af_core::read(&bytes, run).ledger.records, &location.top)
-        }),
-        Err(_) => false,
-    };
-    if owns {
-        return Ok(());
-    }
-    let owned_by_another = std::fs::read_dir(location.common.join("agent-flow").join("runs"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|other| other != run)
-        .any(|other| {
-            RunDir::open(&location.common, &other)
-                .and_then(|dir| dir.read_ledger())
-                .is_ok_and(|bytes| {
-                    run_owns_checkout(&af_core::read(&bytes, &other).ledger.records, &location.top)
-                })
-        });
-    if !owned_by_another {
-        return Ok(());
-    }
-    Err((
-        format!(
-            "run {run} is not the run of this checkout ({}); name it from the leader checkout — nothing was written",
-            location.top.display()
-        ),
-        2,
-    ))
-}
-
-/// Release the claim; one that is already gone is released (concurrent
-/// aborts, #371 — multi r1: idempotent).
-fn release_claim(claim: &Path) -> Result<bool, (String, u8)> {
-    match std::fs::remove_file(claim) {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err((format!("cannot release the claim: {e}"), 1)),
-    }
-}
-
-/// `abort --run <id>` (design §6·§14.1; the origin path of §20.2 PR 4).
-///
-/// From the leader any run of the repository may be aborted; from a linked
-/// checkout only the run the ledger allocates that checkout to (#371·#372,
-/// INV-8) — anything else is refused before any write. A readable ledger
-/// whose run has not ended gets `run.aborted`; a damaged ledger is never
-/// modified (INV-6): its bytes are kept as `ledger.corrupt.jsonl` and the
-/// sidecar terminal marker `aborted.json{last_valid_hash}` is written. All of
-/// it, including releasing the claim `.agent-flow/runs/<id>/active`, happens
-/// under the run lock, so concurrent aborts record once and both succeed.
-fn abort(run: &str) -> Outcome {
-    let cwd = cwd()?;
-    let location = af_git::locate(&cwd).map_err(|e| (format!("{e}"), 2))?;
-    let common = location.common.clone();
-    let leader = af_install::target::leader_of(&common).ok_or_else(|| {
-        (
-            format!("{}: unsupported repository layout", common.display()),
-            2,
-        )
-    })?;
-    let claim = leader
-        .join(".agent-flow")
-        .join("runs")
-        .join(run)
-        .join("active");
-    let foreign = || {
-        Err((
-            format!(
-                "run {run} is not the run of this checkout ({}); abort it from the leader \
-                 checkout {} — nothing was written",
-                location.top.display(),
-                leader.display()
-            ),
-            2,
-        ))
-    };
-    let dir = match RunDir::open(&common, run) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if location.linked {
-                return foreign();
-            }
-            if std::fs::symlink_metadata(&claim).is_err() {
-                return Err((format!("no such run: {run}"), 2));
-            }
-            let released = release_claim(&claim)?;
-            return Ok((
-                line(
-                    &json!({"run": run, "action": "claim_released", "appended": [], "claim_released": released}),
-                ),
-                0,
-            ));
-        }
-        Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
-    };
-    if location.linked {
-        let bytes = dir
-            .read_ledger()
-            .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
-        if !run_owns_checkout(&af_core::read(&bytes, run).ledger.records, &location.top) {
-            return foreign();
-        }
-    }
-    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
-    let bytes = dir
-        .read_ledger()
-        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
-    let read = af_core::read(&bytes, run);
-    let mut appended = Vec::new();
-    let action = if read.error.is_some() {
-        if dir.has("aborted.json") {
-            "already_aborted"
-        } else {
-            if !dir.has("ledger.corrupt.jsonl") {
-                dir.write_sidecar(&lock, "ledger.corrupt.jsonl", &bytes)
-                    .map_err(|e| (format!("cannot archive the ledger: {e}"), 1))?;
-            }
-            let marker = json!({
-                "run": run,
-                "last_valid_hash": read.ledger.tail_hash(),
-                "valid_records": read.ledger.records.len(),
-                "corrupt": true,
-                "archive": "ledger.corrupt.jsonl",
-                "ts": now_rfc3339(),
-            });
-            dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
-                .map_err(|e| (format!("cannot write aborted.json: {e}"), 1))?;
-            "marker_written"
-        }
-    } else if read
-        .ledger
-        .records
-        .last()
-        .is_some_and(|r| r.kind == "run.done" || r.kind == "run.aborted")
-    {
-        "already_ended"
-    } else {
-        match dir.append_locked(&lock, aborted_record(run), read.ledger.tail_hash()) {
-            Ok(seq) => {
-                appended.push(seq);
-                "recorded"
-            }
-            Err(AppendError::Conflict) => {
-                return Err((
-                    "the ledger changed under the run lock; nothing appended".to_owned(),
-                    1,
-                ));
-            }
-            Err(AppendError::Io(e)) => return Err((format!("cannot append: {e}"), 1)),
-        }
-    };
-    let released = release_claim(&claim)?;
-    drop(lock);
-    Ok((
-        line(
-            &json!({"run": run, "action": action, "appended": appended, "claim_released": released}),
-        ),
-        0,
-    ))
 }
 
 fn run(command: &Command) -> Outcome {
     match command {
         Command::Replay(run) => replay(run),
-        Command::Continue(run) => continue_run(run),
+        Command::Start(args) => start::run(args),
+        Command::Continue(opts) => lifecycle::continue_cmd(opts),
         Command::Decl(command) => decl::run(command),
-        Command::Abort(run) => abort(run),
+        Command::Abort(sel) => lifecycle::abort_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
-        Command::Status => status(),
+        Command::Status(sel) => lifecycle::status_cmd(sel),
         Command::Schema(name) => schema(name),
         Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
         Command::StackDetect(args) => stack::detect_command(args),
@@ -876,7 +613,6 @@ mod tests {
             &["hook", "unknown-hook"][..],
             &["hook", "spool-command-run", "--host", "vim"][..],
             &["plan", "schema", "x"][..],
-            &["start"][..],
             &["replay"][..],
             &["replay", "--run"][..],
             &["continue", "--run", "0192F3A4-5B6C-7000-8000-000000000001"][..],
@@ -899,7 +635,10 @@ mod tests {
         assert!(
             matches!(parse(&words(&["./p", "--ci"])), Some(Command::Install(a)) if a == ["--root", "./p", "--ci"])
         );
-        assert!(matches!(parse(&words(&["status"])), Some(Command::Status)));
+        assert!(matches!(
+            parse(&words(&["status"])),
+            Some(Command::Status(_))
+        ));
         assert!(!relayable(&words(&["install"])));
         assert!(!relayable(&words(&["run", "install"])));
         assert!(!relayable(&words(&["--version"])));

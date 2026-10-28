@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import decl_helpers as dh
+import install_helpers as ih
 
 KEY_RULE = "YAML mapping keys must be strings; merges are unsupported"
 
@@ -99,3 +100,47 @@ def test_shipped_yaml_passes_the_strict_loader(af_bin, repo: Path, tmp_path: Pat
         kind = "profile" if rel.startswith("profiles/") and not Path(rel).name.startswith("_") else "yaml"
         result = dh.check(af_bin, kind, path)
         assert result.returncode == 0, (rel, result.stderr)
+
+
+# --- the bundle pin of a run (PR 9) -------------------------------------------------------------
+
+import start_helpers as sh  # noqa: E402
+import ledger_fixture as lf  # noqa: E402
+
+
+def test_bundle_digest_mismatch_blocks_and_refuses_new_approval(af_bin, tmp_path: Path):
+    """원장 #224 — 유지(run은 생성 때 pin한 정의로만 재개 — pin 사본 digest 불일치는 `blocked(bundle_invalid)`, 최신 정의로 대체하지 않고 새 승인을 받지 못한다)."""
+    rp = sh.setup(af_bin, tmp_path, files={"pyproject.toml": "[project]\nname = \"x\"\n"})
+    body, _ = sh.ok_start(rp)
+    run, ws = body["run"], sh.ws_of(body)
+    graph = sh.one(rp, run, "bundle.pinned")["graph"]
+    copy = lf.run_dir(rp.common, run) / "bundle" / "composition.yaml"
+    assert sh.records and copy.is_file()
+    import hashlib
+    assert hashlib.sha256(copy.read_bytes()).hexdigest() == graph["digest_source"]
+    host = {"CLAUDECODE": "1"}
+    (rp.leader / "README.md").write_text("drift\n")
+    drifted = sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=host)
+    token = sh.lines(drifted)["approval_command"].rsplit(" ", 1)[1]
+    copy.write_text(copy.read_text() + "# edited\n")
+    import json
+    result = sh.af(rp, "continue", "--run", run, "--approve", token, cwd=ws, extra_env=host)
+    assert result.returncode == 2
+    assert sh.report(result)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}
+    assert "approval_command" not in sh.lines(result)
+    # The block is a ledger fact (v2.10.10 §5 `bundle.observed`): replay reproduces it (INV-2).
+    assert sh.of_type(rp, run, "bundle.observed")[-1]["payload"]["state"] == "mismatch"
+    replay = json.loads(sh.af(rp, "replay", "--run", run).stdout)
+    assert replay["final"] == sh.report(result)["decision"]
+    assert not sh.of_type(rp, run, "approval.leader_drift_ack")
+    status = sh.af(rp, "status", "--run", run)
+    assert {r["run"]: r for r in sh.report(status)["runs"]}[run]["observed_now"]["bundle"] == "mismatch"
+    # A repeated pin in the ledger is the same block from next() itself.
+    records = [{k: v for k, v in r.items() if k not in ("seq", "prev_hash", "hash", "run")}
+               for r in sh.records(rp, run)]
+    records.append(next(r for r in records if r["type"] == "bundle.pinned"))
+    lf.write_run(rp.common, run, records)
+    copy.write_text(copy.read_text().replace("# edited\n", ""))
+    twice = sh.af(rp, "continue", "--run", run, "--approve", token, cwd=ws, extra_env=host)
+    assert sh.report(twice)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}
+    assert not sh.of_type(rp, run, "approval.leader_drift_ack")

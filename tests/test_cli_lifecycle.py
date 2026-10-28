@@ -142,6 +142,441 @@ def test_bound_own_abort_recovers_only_its_run(af_bin: Path, tmp_path: Path):
     assert bh.allowed(rp, bh.pre_write(b.path / "f.py", b.path, "sess-B"))
 
 
+# --- start · status · continue (PR 9) ---------------------------------------------------
+
+import hashlib  # noqa: E402
+import os  # noqa: E402
+
+import start_helpers as sh  # noqa: E402
+
+PY = {"pyproject.toml": "[project]\nname = \"x\"\n"}
+
+
+def _started(af_bin: Path, tmp_path: Path, *args: str, **kw):
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    body, result = sh.ok_start(rp, *args, **kw)
+    return rp, body, result
+
+
+def _row(result, run: str) -> dict:
+    return {r["run"]: r for r in sh.report(result)["runs"]}[run]
+
+
+def test_start_output_binds_the_session_to_the_new_int_ws(af_bin: Path, tmp_path: Path):
+    """원장 #291 — 유지(binding은 줄 머리 `next_command:`만 읽는다) — 설계 §5: `start`의 v1 호환 출력(`status_json:`·`next_command: af continue --worktree int-<run>`)으로 bind hook이 그 int ws에 결속한다."""
+    rp, body, result = _started(af_bin, tmp_path)
+    run, ws = body["run"], f"int-{body['run']}"
+    status = sh.status_json(result)
+    assert set(status) == {"status", "run", "task", "current_phase", "reason", "detail", "required_artifact",
+                           "report", "next_command", "approval_command"}
+    assert status["run"] == run and status["current_phase"] == "spec_pending"
+    assert sh.lines(result)["next_command"] == f"af continue --worktree {ws}" == status["next_command"]
+    assert status["approval_command"] is None
+    bound = sh.bind_output(rp, result, f"af start --composition {sh.COMPOSITION}", rp.leader)
+    assert bound.returncode == 0, bound.stderr
+    [binding] = bh.bindings(rp)
+    assert (binding["run"], binding["ws"], binding["checkout"]) == (run, ws, str(sh.ws_of(body)))
+    assert binding["attempt"] == 1
+
+
+def test_failed_start_leaves_no_claim_or_binding(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지(run 시작에 실패하면 binding·active 표식·ws·브랜치가 남지 않고, 실패 출력은 binding을 만들지 않는다)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    before = sh.residue(rp)
+    failures = [
+        sh.start(rp, composition="no-such-graph"),
+        sh.start(rp, "--profile", "no-such-profile"),
+        sh.start(rp, "--model", "worker=nope"),
+        sh.start(rp, "--spec", str(tmp_path / "missing.md")),
+    ]
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "python.local.yaml", "branching:\n  base: nope\n")
+    failures.append(sh.start(rp))
+    for result in failures:
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert sh.lines(result) == {}
+        assert sh.bind_output(rp, result, "af start --composition core-stage1", rp.leader).returncode == 0
+    assert sh.residue(rp) == before
+    # A failure after the workspace exists is rolled back: the claim cannot be
+    # published (`.agent-flow/runs` is a file), so the new ws, branch and run go.
+    (rp.leader / ".agent-flow" / "profiles" / "python.local.yaml").unlink()
+    (rp.leader / ".agent-flow" / "runs").write_text("blocked\n")
+    late = sh.start(rp)
+    assert late.returncode == 1, late.stdout + late.stderr
+    (rp.leader / ".agent-flow" / "runs").unlink()
+    assert sh.residue(rp) == before
+
+
+def test_start_pins_profile_base_oid_and_rejects_missing_base(af_bin: Path, tmp_path: Path):
+    """원장 #159 — 유지(profile이 선언한 base와 PR target은 ws 생성에 그대로 쓰이고 존재하지 않는 base는 거부; `run.created`에 `integration_base_oid`·`target_ref` pin)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    main = rp.git("rev-parse", "HEAD")
+    rp.git("branch", "release")
+    rp.commit(rp.leader, "on-main.txt", "x\n")
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "python.local.yaml",
+             "branching:\n  base: release\n  integration: release\npr:\n  target_branch: release\n")
+    body, _ = sh.ok_start(rp)
+    created = sh.one(rp, body["run"], "run.created")
+    assert created["integration_base_oid"] == main
+    assert created["target_ref"] == "refs/heads/release"
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == main
+    # A tag with the base's name does not stand in for a missing branch.
+    rp.git("tag", "gone")
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "python.local.yaml", "branching:\n  base: gone\n")
+    before = sh.residue(rp)
+    assert sh.refused(sh.start(rp))["refused"] == "missing_base"
+    assert sh.residue(rp) == before
+
+
+def test_start_from_linked_worktree_reuses_only_with_explicit_flag(af_bin: Path, tmp_path: Path):
+    """원장 #116 — 유지(linked worktree에서 시작한 run은 몰래 새 worktree·브랜치를 만들지 않고, detached·protected branch는 rc 2; 명시 `--reuse-existing-worktree`만 그 checkout을 int ws로 쓴다)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    wt = ih.linked_worktree(rp.leader, tmp_path / "work", "feature")
+    before = sh.residue(rp)
+    body = sh.refused(sh.start(rp, cwd=wt))
+    assert body["refused"] == "linked_checkout" and "--reuse-existing-worktree" in body["message"]
+    assert sh.residue(rp) == before
+    detached = ih.linked_worktree(rp.leader, tmp_path / "det", "det")
+    ih.git(detached, "checkout", "-q", "--detach")
+    assert sh.refused(sh.start(rp, "--reuse-existing-worktree", cwd=detached))["refused"] == "detached_head"
+    protected = tmp_path / "prot"
+    rp.git("worktree", "add", "-q", "-b", "develop", str(protected))
+    assert sh.refused(sh.start(rp, "--reuse-existing-worktree", cwd=protected))["refused"] == "protected_branch"
+    assert sh.residue(rp)["runs"] == []
+    listed = sh.worktree_list(rp)
+    reused, _ = sh.ok_start(rp, "--reuse-existing-worktree", cwd=wt)
+    assert sh.ws_of(reused) == wt.resolve()
+    allocated = sh.one(rp, reused["run"], "ws.allocated")
+    assert allocated["path"] == str(wt.resolve()) and allocated["branch"] == "refs/heads/feature"
+    assert sh.worktree_list(rp) == listed  # no third checkout
+
+
+def test_adoption_of_a_checkout_owned_by_another_run_is_refused(af_bin: Path, tmp_path: Path):
+    """원장 #152 — 유지(경로·등록만으로 checkout을 신뢰하지 않고 활성 run 중 채택은 거절 — 다른 run의 int ws를 `--reuse-existing-worktree`로 가로채지 못한다)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    before = sh.residue(rp)
+    body = sh.refused(sh.start(rp, "--reuse-existing-worktree", cwd=sh.ws_of(a)))
+    assert body["refused"] in ("owned_by_run", "active_run")
+    assert sh.residue(rp) == before
+
+
+def test_leader_status_with_two_runs_emits_no_binding_line(af_bin: Path, tmp_path: Path):
+    """원장 #136 — 유지(암묵 selector는 attach 금지 — leader에서 활성 run ≥2면 `status`는 `status_json:`·`next_command:` 줄 없는 목록, `continue`·`abort`는 `--run` 필수; multi r1 D-M12)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    b, _ = sh.ok_start(rp)
+    status = sh.af(rp, "status")
+    assert status.returncode == 0 and sh.lines(status) == {}
+    for body in (a, b):
+        assert _row(status, body["run"])["next_command"] == f"af status --worktree int-{body['run']}"
+    cont = sh.af(rp, "continue")
+    assert cont.returncode == 2 and cont.stdout == ""
+    assert a["run"] in cont.stderr and b["run"] in cont.stderr
+    assert sh.af(rp, "abort").returncode == 2
+    one = sh.af(rp, "status", "--run", a["run"])
+    assert sh.status_json(one)["run"] == a["run"]
+    assert sh.lines(one)["next_command"] == f"af continue --worktree int-{a['run']}"
+    inside = sh.af(rp, "status", cwd=sh.ws_of(b))
+    assert sh.status_json(inside)["run"] == b["run"]
+
+
+def test_implicit_selector_never_attaches_registered_worktree(af_bin: Path, tmp_path: Path):
+    """원장 #136 — 유지(이름에서 나온 암묵 selector는 등록된 worktree에 조용히 attach하지 않는다; 명시 selector는 run의 int ws만)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    # A lookalike that differs from the run id in its last hex digit (never equal to it).
+    last = "e" if a["run"].endswith("f") else "f"
+    other = ih.linked_worktree(rp.leader, tmp_path / f"int-{a['run'][:-1]}{last}", "lookalike")
+    before = sh.ledger_path(rp, a["run"]).read_bytes()
+    for args, cwd in ((("status", "--worktree", other.name), rp.leader),
+                      (("continue", "--worktree", other.name), rp.leader),
+                      (("continue",), other)):
+        result = sh.af(rp, *args, cwd=cwd)
+        assert result.returncode == 2, (args, result.stdout, result.stderr)
+        assert result.stdout == ""
+    inside = sh.af(rp, "status", cwd=other)
+    assert inside.returncode == 0 and sh.lines(inside) == {}
+    assert sh.ledger_path(rp, a["run"]).read_bytes() == before
+    assert bh.bindings(rp) == []
+
+
+def test_continue_without_run_at_leader_selects_the_single_active_run(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §6 `continue`(`--run` 생략은 활성 run M=1일 때만) / #237 — 유지(없는 run을 빈 run으로 보고하지 않음)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    result = sh.af(rp, "continue")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sh.report(result)["run"] == a["run"]
+    sh.af(rp, "abort", "--run", a["run"])
+    none = sh.af(rp, "continue")
+    assert none.returncode == 2 and none.stdout == "" and "no active run" in none.stderr
+
+
+def test_status_and_continue_use_the_pinned_profile(af_bin: Path, tmp_path: Path):
+    """원장 #238 — 유지(status·완료 판정은 runner와 같은 런타임 profile — v2: start가 pin한 profile; 이후 env·profile 파일 변경이 선택을 바꾸지 않는다)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    pinned = sh.one(rp, a["run"], "bundle.pinned")["profile"]["stacks"][0]
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "python.local.yaml", "pr:\n  merge_strategy: rebase\n")
+    for env in ({"AGENT_FLOW_PROFILE": "node"}, None):
+        row = _row(sh.af(rp, "status", "--run", a["run"], extra_env=env), a["run"])
+        assert row["stacks"] == [{k: pinned[k] for k in ("id", "profile", "root", "selected_by")}]
+        assert row["profile_digests"] == {"default": pinned["digest"]}
+        sh.af(rp, "continue", "--run", a["run"], extra_env=env)
+    assert sh.one(rp, a["run"], "bundle.pinned")["profile"]["stacks"][0] == pinned
+
+
+def test_status_and_verify_done_use_the_profile_pinned_at_start(af_bin: Path, tmp_path: Path):
+    """원장 #236 — 변경(runner·status·완료 판정이 단일 선택 규칙을 공유 → v2: start 1회 선택의 pin만 읽는다; `verify-done`은 PR 10 — 이 PR은 status·continue 표면)."""
+    rp, a, _ = _started(af_bin, tmp_path, extra_env={"AGENT_FLOW_PROFILE": "node"})
+    [stack] = sh.one(rp, a["run"], "bundle.pinned")["profile"]["stacks"]
+    assert (stack["profile"], stack["selected_by"]) == ("node", "env")
+    row = _row(sh.af(rp, "status", "--run", a["run"]), a["run"])  # no env now
+    assert row["stacks"][0]["profile"] == "node"
+
+
+def test_status_never_creates_or_restores_a_checkout(af_bin: Path, tmp_path: Path):
+    """원장 #218 — 유지(status 경로 표시는 read-only, missing·stale·foreign 대상을 생성·복원하지 않고 legacy·memory 폴더를 선생성하지 않는다)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    ws = sh.ws_of(a)
+    ih.git(rp.leader, "worktree", "remove", "--force", str(ws))
+    common_before = ih.tree_state(rp.common, skip=("agent-flow/cache",))
+    leader_before = ih.tree_state(rp.leader, skip=(".git", ".agent-flow/cache"))
+    for args in (("status",), ("status", "--run", a["run"]), ("status", "--worktree", f"int-{a['run']}")):
+        result = sh.af(rp, *args)
+        assert result.returncode == 0, result.stderr
+        assert _row(result, a["run"])["ws"]["present"] is False
+    assert sh.af(rp, "status", "--worktree", "int-nope").returncode == 2
+    assert not ws.exists()
+    assert not (rp.leader / ".agent-flow" / "worktrees").exists()
+    assert not (rp.leader / ".agent-flow" / "memory").exists()
+    assert ih.tree_state(rp.common, skip=("agent-flow/cache",)) == common_before
+    assert ih.tree_state(rp.leader, skip=(".git", ".agent-flow/cache")) == leader_before
+
+
+def test_status_shows_last_progress_waiting_on_and_stale_without_writing(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 product-gaps G-P12·G-P14: `status` run 행은 사실에서 유도한 `last_progress_at`·`waiting_on`·`stale`·라벨·`block_count`를 쓰기 없이 보인다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    requirement = "adds a very long requirement title that goes past forty characters"
+    spec = sh.write(tmp_path / "spec.md", f"- S1: {requirement} (verify: manual)\n")
+    a, _ = sh.ok_start(rp, "--spec", str(spec))
+    run = a["run"]
+    common_before = ih.tree_state(rp.common, skip=("agent-flow/cache",))
+    row = _row(sh.af(rp, "status"), run)
+    assert row["label"] == f"{requirement[:40]} · core-stage1"
+    assert row["last_progress_at"] == sh.records(rp, run)[0]["ts"]
+    assert row["waiting_on"] == "none" and row["stale"] is False and row["block_count"] == {}
+    assert ih.tree_state(rp.common, skip=("agent-flow/cache",)) == common_before
+    # Age the run (rewrite the ledger timestamps): beyond `stale_run_days` it is stale.
+    old = [{**{k: v for k, v in r.items() if k not in ("seq", "prev_hash", "hash", "run")},
+            "ts": "2020-01-01T00:00:00Z"} for r in sh.records(rp, run)]
+    old.append(lf.run_blocked("leader_status_drift"))
+    old.append(lf.run_blocked("provider_unavailable", category="overloaded", retry_after=None, exhausted=False))
+    lf.write_run(rp.common, run, old)
+    row = _row(sh.af(rp, "status"), run)
+    assert row["stale"] is True and row["last_progress_at"] == "2020-01-01T00:00:00Z"
+    assert row["block_count"] == {"leader_status_drift": 1, "provider_unavailable": 1}
+    assert row["idle_for_s"] > 86400 * 365
+
+
+def test_continue_refuses_a_kit_whose_version_differs_from_the_run_pin(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §15 실행 kit 고정(v2.10 high 5): `continue`는 `kit_version ≠ run.created.kit_version`이면 rc 2·기록 0, `status`·`abort`·`replay`는 어느 kit에서도."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    run = a["run"]
+    records = [{k: v for k, v in r.items() if k not in ("seq", "prev_hash", "hash", "run")}
+               for r in sh.records(rp, run)]
+    records[0]["payload"]["kit_version"] = "1.9.0"
+    lf.write_run(rp.common, run, records)
+    before = sh.ledger_path(rp, run).read_bytes()
+    result = sh.af(rp, "continue", "--run", run, cwd=sh.ws_of(a))
+    assert result.returncode == 2 and result.stdout == ""
+    assert "1.9.0" in result.stderr and "kit" in result.stderr
+    assert sh.ledger_path(rp, run).read_bytes() == before
+    row = _row(sh.af(rp, "status", "--run", run), run)
+    assert row["kit_version"]["pinned"] == "1.9.0" and row["kit_version"]["running"] != "1.9.0"
+    assert sh.af(rp, "replay", "--run", run).returncode in (0, 1)
+    assert sh.af(rp, "abort", "--run", run).returncode == 0
+
+
+def test_clear_stale_lock_removes_only_this_runs_index_lock_under_the_ledger_lock_and_records_a_fact(
+        af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §6 `continue --clear-stale-lock`(v2.10 high 10·D-M11): 이 run int ws gitdir의 `index.lock` 한 파일만, `stale_lock_min_age_s` 경과 뒤, `ws.lock_cleared` fact; leader·다른 run·젊은 lock은 거부(INV-9 — 사람이 `.git` 아래 파일을 지우는 단계 0)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    b, _ = sh.ok_start(rp)
+    gitdir = lambda body: rp.common / "worktrees" / f"int-{body['run']}"  # noqa: E731
+    lock_a, lock_b, leader_lock = gitdir(a) / "index.lock", gitdir(b) / "index.lock", rp.common / "index.lock"
+    for lock in (lock_a, lock_b, leader_lock):
+        lock.write_text("")
+    row = _row(sh.af(rp, "status", "--run", a["run"]), a["run"])
+    assert row["stale_index_lock"]["path"] == str(lock_a)
+    # v2.10.11: the hint is run from the int ws (the call-site rule of §6).
+    assert row["stale_index_lock"]["command"] == "af continue --clear-stale-lock"
+    assert row["stale_index_lock"]["cwd"] == str(sh.ws_of(a))
+    young = sh.af(rp, "continue", "--run", a["run"], "--clear-stale-lock", cwd=sh.ws_of(a))
+    assert young.returncode == 2 and lock_a.exists() and "younger" in young.stderr
+    old = 1_700_000_000
+    for lock in (lock_a, lock_b, leader_lock):
+        os.utime(lock, (old, old))
+    foreign = sh.af(rp, "continue", "--run", b["run"], "--clear-stale-lock", cwd=sh.ws_of(a))
+    assert foreign.returncode == 2 and lock_b.exists()
+    before = len(sh.records(rp, a["run"]))
+    result = sh.af(rp, "continue", "--run", a["run"], "--clear-stale-lock", cwd=sh.ws_of(a))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not lock_a.exists() and lock_b.exists() and leader_lock.exists()
+    cleared = sh.of_type(rp, a["run"], "ws.lock_cleared")
+    assert len(cleared) == 1 and cleared[0]["seq"] > before
+    fact = cleared[0]["payload"]
+    assert fact["ws"] == f"int-{a['run']}" and fact["path"] == f"worktrees/int-{a['run']}/index.lock"
+    assert fact["mtime"] == old and fact["age_s"] > 30 and fact["attempt"] == 1
+    again = sh.af(rp, "continue", "--run", a["run"], "--clear-stale-lock", cwd=sh.ws_of(a))
+    assert again.returncode == 0 and len(sh.of_type(rp, a["run"], "ws.lock_cleared")) == 1
+
+
+def test_takeover_is_an_attempt_rotation_with_a_single_commit_point(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지(take-over는 `attempt.reserved{cause: takeover}` CAS append가 유일 commit 지점 — 티켓·receipt 파일 없음, binding은 투영; multi r1 U1)."""
+    rp, a, result = _started(af_bin, tmp_path)
+    run, ws = a["run"], f"int-{a['run']}"
+    assert sh.bind_output(rp, result, "af start --composition core-stage1", rp.leader, "sess-A").returncode == 0
+    assert sh.af(rp, "continue", "--take-over", cwd=rp.leader).returncode == 2  # explicit --worktree only
+    before = len(sh.records(rp, run))
+    take = sh.af(rp, "continue", "--worktree", ws, "--take-over", cwd=rp.leader)
+    assert take.returncode == 0, take.stdout + take.stderr
+    added = sh.records(rp, run)[before:]
+    assert [r["type"] for r in added] == ["attempt.reserved", "cost.call"]
+    reserved = added[0]["payload"]
+    assert reserved["cause"] == "takeover" and reserved["attempt"] == 2 and reserved["supersedes_attempt"] == 1
+    assert reserved["principal"] == "ci" and reserved["recorded_by"]["kind"] == "agent"
+    assert added[1]["payload"]["kind"] == "host" and added[1]["payload"]["status"] == "incomplete"
+    nonce_digest = hashlib.sha256(reserved["nonce"].encode()).hexdigest()
+    assert sh.lines(take)["binding_takeover"] == f"2:{nonce_digest}"
+    assert sh.lines(take)["next_command"] == f"af continue --worktree {ws}"
+    rebind = sh.bind_output(rp, take, f"af continue --worktree {ws} --take-over", rp.leader, "sess-B")
+    assert rebind.returncode == 0, rebind.stderr
+    assert {b["session_id"] for b in bh.live_bindings(rp)} >= {"sess-B"}
+    again = sh.af(rp, "continue", "--worktree", ws, "--take-over", cwd=rp.leader)
+    assert again.returncode == 0
+    assert sh.of_type(rp, run, "attempt.reserved")[-1]["payload"]["attempt"] == 3
+    files = sorted(p.name for p in lf.run_dir(rp.common, run).iterdir())
+    assert not any("ticket" in f or "takeover" in f for f in files), files
+
+
+def test_blocked_guidance_command_is_runnable_where_it_points(af_bin: Path, tmp_path: Path):
+    """원장 #73 — 유지(차단 메시지가 안내하는 복구 명령은 그 경계 밖에서 실제로 실행할 수 있다 — `next_command`의 `--worktree` selector가 leader·int ws 어디서나 같은 run을 가리킨다)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    (rp.leader / "README.md").write_text("user edit\n")
+    blocked = sh.af(rp, "continue", "--run", a["run"], cwd=sh.ws_of(a))
+    assert blocked.returncode == 2
+    command = sh.lines(blocked)["next_command"]
+    assert command == f"af status --worktree int-{a['run']}"
+    for cwd in (rp.leader, sh.ws_of(a)):
+        result = sh.af(rp, *command.split()[1:], cwd=cwd)
+        assert result.returncode == 0, (cwd, result.stderr)
+        assert sh.status_json(result)["run"] == a["run"]
+
+
+def test_drift_refresh_guidance_points_to_read_only_status(af_bin: Path, tmp_path: Path):
+    """원장 #80 — 유지(복구 안내 명령은 run 상태를 바꾸지 않는 read-only — blocked·drift의 `next_command`는 `af status --worktree`, 관측 fact 기록 없음)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    (rp.leader / "README.md").write_text("user edit\n")
+    blocked = sh.af(rp, "continue", "--run", a["run"], cwd=sh.ws_of(a))
+    assert sh.report(blocked)["decision"]["reason"] == "leader_status_drift"
+    ledger = sh.ledger_path(rp, a["run"]).read_bytes()
+    argv = sh.lines(blocked)["next_command"].split()[1:]
+    assert argv[0] == "status"
+    for _ in range(3):
+        result = sh.af(rp, *argv)
+        assert result.returncode == 0
+        assert _row(result, a["run"])["observed_now"]["leader"] == "same"
+    (rp.leader / "README.md").write_text("another edit\n")
+    row = _row(sh.af(rp, *argv), a["run"])
+    assert row["observed_now"]["leader"] == "changed"
+    assert "continue" in row["observed_now"]["hint"]
+    assert sh.ledger_path(rp, a["run"]).read_bytes() == ledger
+
+
+def test_continue_classifies_leader_changes_on_three_axes(af_bin: Path, tmp_path: Path):
+    """원장 #165 — 유지(정상 pull은 정지 사유가 아니고 leader 변화는 HEAD·status·보안 digest 세 축으로 분류) / #169 — 유지(HEAD·보안 축은 승인 불가, status 축만 승인 가능)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    run, ws = a["run"], sh.ws_of(a)
+    cont = lambda: sh.af(rp, "continue", "--run", run, cwd=ws)  # noqa: E731
+    first = cont()
+    assert first.returncode == 0 and sh.report(first)["appended"] == []
+    baseline = rp.git("rev-parse", "HEAD")
+    # (d) the run's own commit merged into the leader before DONE.
+    ih.git(ws, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "run work")
+    rp.git("merge", "-q", "--ff-only", f"int-{run}")
+    merged = cont()
+    assert sh.report(merged)["decision"] == {"decision": "blocked", "reason": "leader_head_drift",
+                                              "kind": "run_commits"}
+    assert "approval_command" not in sh.lines(merged)
+    rp.git("reset", "-q", "--hard", baseline)  # back to the accepted HEAD: unchanged
+    assert sh.report(cont())["decision"].get("reason") != "leader_head_drift"
+    # A normal pull (recorded same-branch fast-forward) is not a stop reason.
+    bh.fast_forward_leader(rp)
+    pulled = cont()
+    assert pulled.returncode == 0, pulled.stdout
+    assert sh.of_type(rp, run, "leader.observed")[-1]["payload"].get("head_drift") is None
+    (rp.common / "info" / "attributes").write_text("* filter=evil\n")
+    tampered = cont()
+    assert sh.report(tampered)["decision"] == {"decision": "blocked", "reason": "repo_metadata_tampered"}
+    assert "approval_command" not in sh.lines(tampered)
+    (rp.common / "info" / "attributes").unlink()
+    assert sh.report(cont())["decision"].get("reason") != "repo_metadata_tampered"
+
+
+def test_continue_regenerates_a_lost_claim_and_int_ws_loss_is_claim_missing(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §7.1 D-M16: claim은 ledger `ws.allocated`의 투영 — 소실되면 `continue`가 멱등 재생성하고, int ws 자체 부재·교체만 `blocked(claim_missing)`(`ws.observed` fact)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    run, ws = a["run"], sh.ws_of(a)
+    claim = sh.claim(rp, run)
+    original = claim.read_bytes()
+    claim.unlink()
+    result = sh.af(rp, "continue", "--run", run)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert claim.read_bytes() == original
+    ih.git(rp.leader, "worktree", "remove", "--force", str(ws))
+    gone = sh.af(rp, "continue", "--run", run)
+    assert gone.returncode == 2
+    assert sh.report(gone)["decision"] == {"decision": "blocked", "reason": "claim_missing"}
+    assert sh.of_type(rp, run, "ws.observed")[-1]["payload"]["state"] == "absent"
+    sh.af(rp, "continue", "--run", run)
+    assert len(sh.of_type(rp, run, "ws.observed")) == 1  # recorded on change only
+
+
+def test_ended_run_stale_claim_is_removed_by_continue_and_abort(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §7.1·multi r1 D-M16: ledger tail이 종결된 run의 stale claim은 `status`가 안내하고 `continue`/`abort` 재실행이 멱등 제거."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    run = a["run"]
+    claim = sh.claim(rp, run)
+    saved = claim.read_bytes()
+    assert sh.af(rp, "abort", "--run", run).returncode == 0
+    claim.parent.mkdir(parents=True, exist_ok=True)
+    claim.write_bytes(saved)  # the claim survived (death between append and release)
+    row = _row(sh.af(rp, "status"), run)
+    assert row["stale_claim"] is True and f"af continue --run {run}" in row["hint"]
+    result = sh.af(rp, "continue", "--run", run)
+    assert result.returncode == 0 and not claim.exists()
+    assert sh.report(result)["claim_released"] is True
+
+
+def test_abort_records_the_principal_and_seals_damaged_ledgers_in_the_state_root(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §6 `abort`·§13 principal 유도(PR 4 이월): `run.aborted.authorized_by`는 CLI principal(CI env·TTY·host env 없음 → `ci`, host 세션 → `human/chat`), 손상 ledger는 원본을 상태 루트 archive에 digest 봉인(v2.10.10 `seal.json{kind: corrupt, files}`)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    b, _ = sh.ok_start(rp)
+    result = sh.af(rp, "abort", "--run", a["run"], extra_env={"CLAUDECODE": "1"})
+    assert result.returncode == 0, result.stderr
+    aborted = sh.one(rp, a["run"], "run.aborted")
+    assert aborted["authorized_by"]["kind"] == "human" and aborted["authorized_by"]["channel"] == "chat"
+    ledger = sh.ledger_path(rp, b["run"])
+    damaged = ledger.read_bytes()[:-10]
+    ledger.write_bytes(damaged)
+    result = sh.af(rp, "abort", "--run", b["run"])
+    assert result.returncode == 0, result.stderr
+    out = json.loads(result.stdout.splitlines()[0])
+    archive = Path(out["archive"])
+    assert archive.is_relative_to(sh.state_root(rp) / "archive")
+    seal = json.loads((archive / "seal.json").read_text())
+    assert seal["kind"] == "corrupt" and seal["run"] == b["run"]  # v2.10.10 §5 directory archive
+    assert (archive / "ledger.jsonl").read_bytes() == damaged
+    assert seal["files"] == [{"path": "ledger.jsonl", "sha256": hashlib.sha256(damaged).hexdigest(),
+                              "bytes": len(damaged)}]
+    assert ledger.read_bytes() == damaged  # never modified (INV-6)
+    assert (lf.run_dir(rp.common, b["run"]) / "aborted.json").exists()
 # Every name this module puts into a fixture (ledger #390: no real company,
 # package or application names in test data).
 FIXTURE_NAMES = ("fixture-descendant", "fixture-leaked", "fixture-pid")
