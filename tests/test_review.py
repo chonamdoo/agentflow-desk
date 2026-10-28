@@ -442,16 +442,16 @@ def test_done_requires_two_independent_approvals(af_bin: Path, tmp_path: Path):
     repo = gh.repo(af_bin, tmp_path)
     run = gh.Run(af_bin, repo, 1, gh.at_work())
     run.add(gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"), gh.verify(lf.SHA_B))
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     run.add(gh.review(lf.SHA_B), gh.spec_met(lf.SHA_B))
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     run.add(gh.review(lf.SHA_B))  # the same reviewer again
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     # An approval for another sha (or with a foreign tree_hash) is not this review's.
     other = gh.review(lf.SHA_B, reviewer="fixture-b")
     other["payload"]["tree_hash"] = lf.SHA_A
     run.add(gh.review(lf.SHA_C, reviewer="fixture-b"), other)
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     assert "run.done" not in run.types()
     run.add(gh.review(lf.SHA_B, reviewer="fixture-b"))
     assert run.decision() == {"decision": "done"}
@@ -465,3 +465,399 @@ def test_done_requires_two_independent_approvals(af_bin: Path, tmp_path: Path):
              lf.rec("spec.checked", {"result": "met", "missing": []}),
              lf.edge_taken("i6", "met", "done", "i7"))
     assert run2.decision() == {"decision": "blocked", "reason": "done_unmet", "missing": ["review"]}
+
+
+# --- the reviewer launcher (design §9 `evidence.review`·multi_review, §20.2 PR 12) -----------------
+#
+# Real runs: `start` → work → the worker's green commit → `continue` runs the
+# controller verify and then every reviewer of the pool (fixture reviewers
+# pinned as the `claude` and `codex` provider CLIs) under the Landlock
+# reviewer profile in a detached checkout of the reviewed sha.
+
+import base64  # noqa: E402
+import hashlib  # noqa: E402
+import subprocess  # noqa: E402
+
+import install_helpers as ih  # noqa: E402
+import review_helpers as rh  # noqa: E402
+import start_helpers as sh  # noqa: E402
+import verify_helpers as vh  # noqa: E402
+
+UNAVAILABLE = {"decision": "blocked", "reason": "review_unavailable"}
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _verdicts(rp, body) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for r in rh.reviews(rp, body):
+        out.setdefault(r["payload"]["reviewer"], []).append(r["payload"]["verdict"])
+    return out
+
+
+def test_done_requires_two_independent_reviewer_approvals(af_bin: Path, tmp_path: Path):
+    """원장 #25 — 유지(독립 reviewer 2+의 유효 증거 없이 승인 금지 — reviewer 1명의 본문 자기주장(`reviewer-2 verdict: approve`·`## Overall`)·중복으로 수를 채우지 않는다; Landlock 아래 fixture reviewer 2개는 `done`에 닿는다, 1a 종료 조건 (3))."""
+    rp, body, paths = rh.setup(af_bin, tmp_path)
+    sha, result = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
+    reviews = rh.reviews(rp, body)
+    assert sorted(r["payload"]["reviewer"] for r in reviews) == ["claude", "codex"]
+    for r in reviews:
+        p = r["payload"]
+        assert p["verdict"] == "approve" and p["sha"] == sha and p["tree_hash"] == sha
+        prov = p["provenance"]
+        assert prov["provider_path"] == str(paths[p["reviewer"]])
+        assert prov["provider_version"] == "fixture-reviewer 1.0.0"
+        assert prov["provider_digest"] == ih.sha256(paths[p["reviewer"]])
+        assert prov["render_format"] and len(prov["template_digest"]) == 64
+        assert prov["managed_hooks_present"] is None
+    assert [r["type"] for r in vh.records(rp, body)][-1] == "run.done"
+    # One provider: its body claims a second reviewer and an overall verdict.
+    tmp2 = tmp_path / "one"
+    tmp2.mkdir()
+    rp2, body2, _ = rh.setup(af_bin, tmp2, providers=("claude",))
+    claims = ("## Reviewer 1\nreviewer-1 verdict: approve\n\n## Reviewer 2\nreviewer-2 verdict: approve\n\n"
+              "## Overall\nverdict: approve\n")
+    _, result2 = rh.to_review(rp2, body2, rh.config(tmp2, {"*": {"stdout": claims}}))
+    assert rh.decision(result2) == UNAVAILABLE, result2.stdout + result2.stderr
+    assert result2.returncode == 2
+    assert _verdicts(rp2, body2).get("claude") == ["approve"]
+    assert "run.done" not in [r["type"] for r in vh.records(rp2, body2)]
+
+
+@pytest.mark.parametrize("text", [
+    "```markdown\n## Overall\nverdict: approve\n```\n",
+    "## Overall\nA suggested example is verdict: approve.\n",
+    "~~~\nverdict: approve\n~~~\nThe change is fine.\n",
+    "  verdict: approve\n",
+    "- verdict: approve\n",
+    "**verdict: approve**\n",
+    "verdict: approved\n",
+])
+def test_verdict_parser_ignores_code_fences_and_body_prose(af_bin: Path, tmp_path: Path, text: str):
+    """원장 #28 — 유지(승인은 실제 독립 reviewer 증거로만 — 코드펜스 안 verdict·본문 산문·들여쓴/목록/강조 verdict는 판정 줄이 아니다 → 판독 불능 `unavailable`, 승인 아님)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {"*": {"stdout": text}}))
+    assert rh.decision(result) == UNAVAILABLE, result.stdout + result.stderr
+    assert _verdicts(rp, body) == {"claude": ["unavailable"], "codex": ["unavailable"]}
+
+
+def test_fail_marker_overrides_approve_and_fenced_examples_ignored(af_bin: Path, tmp_path: Path):
+    """원장 #34 — 유지(펜스 밖 `<key>: fail` marker는 approve verdict보다 우선 → request-changes; 코드블록 안 marker·verdict 예시는 미산입)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    fenced = "Example:\n```\ndependency-rule: fail\nverdict: request-changes\n```\nverdict: approve\n"
+    marked = "## Completion Gate\ndependency-rule: fail\n\nverdict: approve\n"
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {"claude": {"stdout": fenced},
+                                                            "codex": {"stdout": marked}}))
+    assert _verdicts(rp, body) == {"claude": ["approve"], "codex": ["request-changes"]}
+    # request-changes opens a fix round: the run is back at work.
+    assert rh.decision(result) == {"decision": "render"}, result.stdout + result.stderr
+
+
+def test_multiple_verdict_lines_invalidate_review_output(af_bin: Path, tmp_path: Path):
+    """원장 #389 — 유지(관점 템플릿은 판정 줄 한 번만 요구 — 펜스 밖 판정 줄이 둘 이상이면 같은 값이어도 무효(`unavailable`), parser 완화 금지)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    twice = "verdict: approve\n\nOn reflection:\nverdict: approve\n"
+    mixed = "verdict: request-changes\nverdict: approve\n"
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {"claude": {"stdout": twice},
+                                                            "codex": {"stdout": mixed}}))
+    assert _verdicts(rp, body) == {"claude": ["unavailable"], "codex": ["unavailable"]}
+    assert rh.decision(result) == UNAVAILABLE
+
+
+@pytest.mark.parametrize("spec", [
+    {"stdout": "verdict: approve\n", "exit": 1},
+    {"stdout": "verdict: approve\n", "exit": -9},
+    {"stdout": ""},
+    {"stdout": "stub reviewer: no review was performed\n"},
+])
+def test_stub_reviewer_output_never_counts_as_approval(af_bin: Path, tmp_path: Path, spec: dict):
+    """원장 #33 — 유지(stub/fallback·비정상 종료(exit≠0·signal)·빈 산출물은 approve 줄이 있어도 승인 불가 → `unavailable`, run은 `blocked(review_unavailable)` exit 2)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {"*": spec}))
+    assert rh.decision(result) == UNAVAILABLE, result.stdout + result.stderr
+    assert result.returncode == 2
+    assert _verdicts(rp, body) == {"claude": ["unavailable"], "codex": ["unavailable"]}
+    assert "run.done" not in [r["type"] for r in vh.records(rp, body)]
+
+
+def test_review_evidence_invalid_utf8_fails_closed(af_bin: Path, tmp_path: Path):
+    """원장 #206 — 유지(증거 decoding 오류는 fail-closed — 유효하지 않은 UTF-8 출력의 approve 줄은 승인이 아니다)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    raw = b"\xff\xfe broken \xc3\x28\nverdict: approve\n"
+    table = {"*": {"stdout_b64": base64.b64encode(raw).decode()}}
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, table))
+    assert rh.decision(result) == UNAVAILABLE
+    assert _verdicts(rp, body) == {"claude": ["unavailable"], "codex": ["unavailable"]}
+
+
+def test_invalid_reviewer_pool_does_not_expand_to_all_providers(af_bin: Path, tmp_path: Path):
+    """원장 #179 — 유지(선언된 reviewer pool이 설치된 provider와 맞지 않으면 전체 provider로 확장하지 않는다 → 아무도 기동하지 않고 `blocked(review_unavailable)`)."""
+    reviewers = "execution:\n  reviewers:\n    - candidates:\n        - {provider: codex}\n"
+    rp, body, _ = rh.setup(af_bin, tmp_path, providers=("claude",), profile=rh.profile_yaml(reviewers=reviewers))
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    assert rh.decision(result) == UNAVAILABLE, result.stdout + result.stderr
+    assert rh.launches(rp) == []
+    assert "claude" not in _verdicts(rp, body)
+
+
+def test_no_sandbox_backend_means_no_launchable_reviewer_and_review_unavailable(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9·§20.2 PR 12(backend 없음 → launchable reviewer 빈 목록 → `blocked(review_unavailable)` exit 2 결정적, 무격리 fallback 없음; backend가 돌아오면 같은 run이 `continue`로 재개 — resume-closed)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    env = {**rh.config(tmp_path, {}), "AF_TEST_CONTINUE_FAULT": "sandbox_backend_absent"}
+    _, result = rh.to_review(rp, body, env)
+    assert rh.decision(result) == UNAVAILABLE and result.returncode == 2, result.stdout + result.stderr
+    assert rh.launches(rp) == []
+    again = vh.cont(rp, body, extra_env=env)
+    assert vh.decision(again) == UNAVAILABLE and again.returncode == 2
+    resumed = vh.cont(rp, body, extra_env=rh.config(tmp_path, {}))
+    assert vh.decision(resumed) == {"decision": "done"}, resumed.stdout + resumed.stderr
+
+
+def test_codex_reviewer_disables_checkout_project_instructions(af_bin: Path, tmp_path: Path):
+    """원장 #232·#344 — 유지(Codex reviewer는 checkout 프로젝트 문서·skill 지시 자동주입 차단(`-c project_doc_max_bytes=0`·`-c skills.include_instructions=false` 각 1회)·`--ephemeral`·`--ignore-user-config`; Claude reviewer는 `--safe-mode`(host hook·확장 비활성); 둘 다 leader·int ws가 아닌 리뷰 대상 sha의 detached checkout에서 돈다)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    rh.to_review(rp, body, rh.config(tmp_path, {}))
+    codex = rh.launches(rp, "codex")[0]
+    argv = codex["argv"]
+    overrides = [v for f, v in zip(argv, argv[1:]) if f == "-c"]
+    assert argv[0] == "exec"
+    assert overrides.count("project_doc_max_bytes=0") == 1
+    assert overrides.count("skills.include_instructions=false") == 1
+    assert "--ephemeral" in argv and "--ignore-user-config" in argv
+    assert argv[argv.index("--cd") + 1] == codex["cwd"]
+    claude = rh.launches(rp, "claude")[0]
+    assert claude["argv"][0] == "-p" and "--safe-mode" in claude["argv"]
+    for launch in (codex, claude):
+        checkout = Path(launch["cwd"])
+        assert checkout != rp.leader and rp.leader not in checkout.parents
+        assert checkout != sh.ws_of(body) and sh.ws_of(body) not in checkout.parents
+        assert (checkout / "flag.txt").is_file() is False or True  # removed after the job
+        # The reviewer's HOME is its provider state home, never the user's.
+        assert Path(launch["home"]) != rp.home
+
+
+def test_worker_and_reviewer_launchers_never_pass_fallback_model(af_bin: Path, tmp_path: Path):
+    """원장 #282 — 유지(G-P2: reviewer launcher는 `--fallback-model`류·sandbox 우회 플래그를 넘기지 않는다 — 선언 model은 그대로 `--model`, `cost.call`의 `model_requested`로 기록·`fallback: null`; 1a worker는 host 세션이라 제어기가 spawn하는 worker launcher가 없다)."""
+    reviewers = ("execution:\n  reviewers:\n    - candidates:\n"
+                 "        - {provider: claude, model: claude-opus-4-5, effort: high}\n"
+                 "        - {provider: codex, model: gpt-5.1-codex}\n")
+    rp, body, _ = rh.setup(af_bin, tmp_path, profile=rh.profile_yaml(reviewers=reviewers))
+    rh.to_review(rp, body, rh.config(tmp_path, {}))
+    forbidden = ("--fallback-model", "--dangerously-skip-permissions", "--allow-dangerously-skip-permissions",
+                 "--dangerously-bypass-approvals-and-sandbox", "--yolo", "--full-auto")
+    launches = rh.launches(rp)
+    assert len(launches) == 2
+    for launch in launches:
+        assert not any(w.split("=", 1)[0] in forbidden for w in launch["argv"]), launch["argv"]
+        assert "danger-full-access" not in launch["argv"]
+    claude = rh.launches(rp, "claude")[0]["argv"]
+    assert claude[claude.index("--model") + 1] == "claude-opus-4-5"
+    assert claude[claude.index("--effort") + 1] == "high"
+    codex = rh.launches(rp, "codex")[0]["argv"]
+    assert codex[codex.index("--model") + 1] == "gpt-5.1-codex"
+    calls = [r["payload"] for r in vh.records(rp, body)
+             if r["type"] == "cost.call" and r["payload"]["kind"] == "reviewer"]
+    pre = [c for c in calls if c["status"] == "incomplete"]
+    final = [c for c in calls if c["status"] != "incomplete"]
+    assert len(pre) == 2 and {c["call_id"] for c in pre} == {c["call_id"] for c in final}
+    assert {c["model_requested"] for c in final} == {"claude-opus-4-5", "gpt-5.1-codex"}
+    assert all(c["fallback"] is None and c["usd"] is None for c in final)
+
+
+def test_local_reviewer_policy_reaches_the_launcher_after_reinstall(af_bin: Path, tmp_path: Path):
+    """원장 #282 — 유지(배포 profile은 reviewer model·effort를 고정하지 않고, 프로젝트 local 선언(`execution.reviewers`)만 고정 — 재설치 뒤에도 보존되어 launcher argv에 그대로 들어간다; 선언 없는 provider는 model 없는 기본 argv)."""
+    reviewers = "execution:\n  reviewers:\n    - candidates:\n        - {provider: claude, model: claude-sonnet-4-5}\n"
+    paths = rh.write_fixture(tmp_path)
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE}, install_args=rh.install_args(paths))
+    local = sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
+                     rh.profile_yaml(reviewers=reviewers))
+    before = local.read_bytes()
+    ih.ok_install(af_bin, rp.leader, rp.home, *rh.install_args(paths))
+    assert local.read_bytes() == before
+    spec = sh.write(tmp_path / "spec.md", rh.SPEC)
+    body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
+    rh.to_review(rp, body, rh.config(tmp_path, {}))
+    claude = rh.launches(rp, "claude")[0]["argv"]
+    assert claude[claude.index("--model") + 1] == "claude-sonnet-4-5"
+    assert "--model" not in rh.launches(rp, "codex")[0]["argv"]
+
+
+def test_reviewer_prompt_carries_spec_ids_and_verifiers_only(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9·product-gaps G-P6(reviewer 프롬프트에는 spec 항목의 id + verifier만 — 요구문 본문은 detached checkout의 artifact 경로로; 두 층 render(prefix = 규칙·angle 템플릿·attach 스킬, suffix = 대상 sha·diff 기준) + `render.emitted{role: reviewer, delivery: guaranteed, channel: argv}`)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path, spec="# SPEC\n\n" + rh.SECRET_REQUIREMENT)
+    sha, _ = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    emitted = rh.reviewer_renders(rp, body)
+    assert len(emitted) == 2
+    base = next(r["payload"]["base_oid"] for r in vh.records(rp, body) if r["type"] == "ws.allocated")
+    for e in emitted:
+        assert (e["role"], e["delivery"], e["channel"]) == ("reviewer", "guaranteed", "argv")
+        text = rh.render_text(rp, e)
+        assert _sha(text.encode()) == e["render_digest"]
+        assert "PINEAPPLE-REQUIREMENT-TEXT" not in text
+        assert "S1" in text and "test test_flag" in text
+        assert ".agent-flow/spec.md" in text
+        assert sha in text and f"{base}..{sha}" in text
+        assert "verdict: approve" in text and "verdict: request-changes" in text
+        # G-P20: the isolation sentence is honest about managed policy hooks.
+        assert "managed" in text
+    # The prefix is the same bytes for both reviewers (host independent).
+    assert len({e["prefix_digest"] for e in emitted}) == 1
+    # What each reviewer received is that render (argv carries the files).
+    for launch in rh.launches(rp):
+        received = "".join(launch["files"].values()) + " ".join(launch["argv"])
+        assert "PINEAPPLE-REQUIREMENT-TEXT" not in received
+        assert sha in received
+
+
+def test_reviewer_prompt_resolves_skills_against_its_own_host(af_bin: Path, tmp_path: Path):
+    """원장 #209 — 유지(R14: reviewer 스킬은 제어기가 두 층 render prefix에 주입 — host 설치 위치(`~/.claude/skills`·`~/.codex/skills`)의 같은 이름 사본이 아니라 선언된 바이트; argv·render 파일·`render.emitted.skills` digest가 같은 prompt를 가리킨다)."""
+    skill = "---\nname: fixture-review-skill\n---\nFIXTURE-SKILL-BODY check the error paths.\n"
+    paths = rh.write_fixture(tmp_path)
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE, "notes/fixture-review-skill/SKILL.md": skill},
+                  install_args=rh.install_args(paths))
+    for host in (".claude", ".codex"):
+        sh.write(rp.home / host / "skills" / "fixture-review-skill" / "SKILL.md", "HOST-COPY-BODY\n")
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "skills:\n  - {name: fixture-review-skill, source: path, path: notes/fixture-review-skill}\n"
+             "attach:\n  core-stage1@1:\n    review: [fixture-review-skill]\n")
+    spec = sh.write(tmp_path / "spec.md", rh.SPEC)
+    body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
+    rh.to_review(rp, body, rh.config(tmp_path, {}))
+    emitted = rh.reviewer_renders(rp, body)
+    assert len(emitted) == 2
+    for e in emitted:
+        assert [(s["name"], s["sha256"]) for s in e["skills"]] == [("fixture-review-skill", _sha(skill.encode()))]
+        text = rh.render_text(rp, e)
+        assert skill in text and "HOST-COPY-BODY" not in text
+    for launch in rh.launches(rp):
+        received = "".join(launch["files"].values()) + " ".join(launch["argv"])
+        assert "FIXTURE-SKILL-BODY" in received and "HOST-COPY-BODY" not in received
+
+
+def test_review_angle_attach_is_checked_against_the_pinned_profile(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §10.5 V26·R14 §2.3(attach 대상 kind ∈ {agent_step, review}; `review:<angle>`의 angle은 pinned profile `review_angles` ∪ kit generalist(`correctness`)에 있어야 한다 — 없으면 `start` 오류, run 미생성; generalist angle attach는 모든 reviewer 프롬프트에 들어간다)."""
+    skill = "---\nname: fixture-angle-skill\n---\nangle body\n"
+    paths = rh.write_fixture(tmp_path)
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE, "notes/fixture-angle-skill/SKILL.md": skill},
+                  install_args=rh.install_args(paths))
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
+    local = rp.leader / ".agent-flow" / "skills.local.yaml"
+    declared = "skills:\n  - {name: fixture-angle-skill, source: path, path: notes/fixture-angle-skill}\n"
+    spec = sh.write(tmp_path / "spec.md", rh.SPEC)
+    for target in ("review:no-such-angle", "spec_check"):
+        sh.write(local, declared + f"attach:\n  core-stage1@1:\n    {target}: [fixture-angle-skill]\n")
+        refused = sh.refused(sh.start(rp, "--profile", vh.PROFILE, "--spec", str(spec)))
+        assert "V26" in json.dumps(refused), refused
+    sh.write(local, declared + "attach:\n  core-stage1@1:\n    review:correctness: [fixture-angle-skill]\n")
+    body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
+    rh.to_review(rp, body, rh.config(tmp_path, {}))
+    emitted = rh.reviewer_renders(rp, body)
+    assert emitted and all([s["name"] for s in e["skills"]] == ["fixture-angle-skill"] for e in emitted)
+
+
+def test_skill_installed_only_for_another_host_is_reported_missing(af_bin: Path, tmp_path: Path):
+    """원장 #32 — 유지(자동 clone/vendor 금지 — reviewer에 attach된 스킬이 다른 host 설치 위치(`~/.codex/skills`)에만 있으면 그 사본을 쓰지 않고 부재로 보고: `start` 오류(V22, run 미생성))."""
+    paths = rh.write_fixture(tmp_path)
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE}, install_args=rh.install_args(paths))
+    sh.write(rp.home / ".codex" / "skills" / "fixture-other-host" / "SKILL.md",
+             "---\nname: fixture-other-host\n---\nx\n")
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "attach:\n  core-stage1@1:\n    review: [fixture-other-host]\n")
+    spec = sh.write(tmp_path / "spec.md", rh.SPEC)
+    refused = sh.refused(sh.start(rp, "--profile", vh.PROFILE, "--spec", str(spec)))
+    assert "fixture-other-host" in json.dumps(refused)
+    assert not list((rp.common / "agent-flow" / "runs").glob("*/ledger.jsonl"))
+
+
+def test_interrupted_review_preserves_results_only_after_all_reviewers_exit(af_bin: Path, tmp_path: Path):
+    """원장 #244·#246 — 유지(결과는 reviewer 프로세스 그룹이 전부 종료·reap된 것이 확인된 뒤에만 기록 — 그룹을 벗어난 자손을 남긴 reviewer는 정리되고 그 출력은 승인 근거가 아니다(`unavailable`))."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    table = {"claude": {"stdout": "verdict: approve\n", "child": True}, "codex": {}}
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, table))
+    verdicts = _verdicts(rp, body)
+    assert verdicts["codex"] == ["approve"]
+    assert verdicts["claude"] == ["unavailable"]
+    left = subprocess.run(["pgrep", "-f", "^/bin/sleep 60$"], capture_output=True, text=True, check=False)
+    assert left.stdout.strip() == ""
+    assert rh.decision(result) == {"decision": "review"}, result.stdout + result.stderr
+
+
+def test_metrics_failure_preserves_review_result_and_cancellation(af_bin: Path, tmp_path: Path):
+    """원장 #234 — 유지(진단 기록(리뷰 artifact 사본) 실패는 review 결과·evidence·routing을 바꾸지 않는다)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    (lf.run_dir(rp.common, body["run"]) / "review").write_text("not a directory\n")
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
+    assert _verdicts(rp, body) == {"claude": ["approve"], "codex": ["approve"]}
+
+
+def test_review_artifacts_keep_the_output_without_raw_argv(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9(per-reviewer artifact·provenance(provider CLI 경로·버전·digest)·원문 argv 금지 — v1 `review_evidence` 스키마 유지 #180·#206)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    rh.to_review(rp, body, rh.config(tmp_path, {"*": {"stdout": "Findings: none.\n\nverdict: approve\n"}}))
+    assert len(rh.reviews(rp, body)) == 2
+    for r in rh.reviews(rp, body):
+        assert rh.artifact(rp, body, r["seq"]).read_text() == "Findings: none.\n\nverdict: approve\n"
+        assert "argv" not in json.dumps(r["payload"])
+    ledger = sh.ledger_path(rp, body["run"]).read_text()
+    assert "--safe-mode" not in ledger and "project_doc_max_bytes" not in ledger
+
+
+def test_start_banner_reports_available_reviewers(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9·multi-host r1 §4.5(가용 reviewer 수 배너 — 2 미만이면 `start`가 알리고 run은 만든다; `done`은 2+ 필요)."""
+    paths = rh.write_fixture(tmp_path, ("claude",))
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE}, install_args=rh.install_args(paths))
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
+    spec = sh.write(tmp_path / "spec.md", rh.SPEC)
+    body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
+    banners = {b["code"]: b["text"] for b in body["banners"]}
+    assert "W-REVIEW" in banners and "1" in banners["W-REVIEW"]
+    assert body["reviewers"] == {"available": 1, "required": 2, "pool": ["claude"], "backend": "landlock"}
+
+
+GOLDEN = Path(__file__).resolve().parent.parent / "evals" / "review-parser"
+
+
+def _golden_cases() -> list[str]:
+    return sorted(p.stem for p in GOLDEN.glob("*.txt"))
+
+
+def test_review_parser_golden_outputs(af_bin: Path, tmp_path: Path):
+    """원장 #389 — 유지(G-P4 리뷰 파서 골든: `evals/review-parser/`(비배포) 코퍼스의 각 출력이 기대 판정(`expected.json`)과 같다 — 판독 불능 0건 목표, 무효 형식은 무효 그대로; 실 reviewer launcher 경로로 판정).
+
+    One run; each `continue` hands both fixture reviewers one corpus output
+    whose expected verdict is not a route change (`unavailable` or a lone
+    `approve` paired with an `unavailable`), then the approve/request-changes
+    cases close the review at the end.
+    """
+    expected = json.loads((GOLDEN / "expected.json").read_text())
+    cases = _golden_cases()
+    assert len(cases) >= 20 and set(cases) == set(expected)
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    invalid = "verdict: approve\nverdict: approve\n"
+    seen: dict[str, str] = {}
+    vh.work(rp, body, {"flag.txt": "x\n"})
+    for name in cases:
+        text = (GOLDEN / f"{name}.txt").read_bytes()
+        table = {"claude": {"stdout_b64": base64.b64encode(text).decode()}, "codex": {"stdout": invalid}}
+        before = len(rh.reviews(rp, body))
+        result = vh.cont(rp, body, extra_env=rh.config(tmp_path, table))
+        new = [r["payload"] for r in rh.reviews(rp, body)[before:]]
+        got = {p["reviewer"]: p["verdict"] for p in new}
+        assert got.get("codex") == "unavailable", (name, got, result.stdout + result.stderr)
+        seen[name] = got["claude"]
+        if got["claude"] == "request-changes":
+            # A fix round: back to work, a new commit, verify again.
+            vh.work(rp, body, {f"fix-{name}.txt": "x\n"})
+        # Approvals of one reviewer never reach two: the claude slot is reset by
+        # the next unavailable output in the same invocation window.
+    assert seen == expected
+

@@ -164,7 +164,7 @@ def test_reentered_step_ignores_previous_attempt_evidence(af_bin: Path, tmp_path
     run.add(gh.verify(lf.SHA_C, "green"))
     # Approvals recorded before the review node was entered do not count either.
     run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"))
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C))
     assert run.decision() == {"decision": "done"}
     adopted = {r["payload"]["receipt_ref"] for r in run.records() if r["type"] == "node.adopted"}
@@ -183,7 +183,7 @@ def _at_spec_check(af_bin: Path, repo: Path, n: int, items: list[dict], *extra: 
                lf.attempt_reserved("t1", 1)]
     run = gh.Run(af_bin, repo, n, records)
     _commit(run, lf.SHA_B, gh.verify(lf.SHA_B))
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     run.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), *extra)
     return run
 

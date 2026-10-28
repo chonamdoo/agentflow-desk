@@ -303,11 +303,11 @@ def test_rework_cycles_are_bounded(af_bin, tmp_path: Path):
     for i, sha in enumerate(shas[:3]):
         _to_verify(run2, sha, "green" if i else "fail")
         if i:
-            assert run2.decision() == {"decision": "review"}
+            assert run2.decision() == gh.AT_REVIEW
             run2.add(gh.review(sha, "request-changes"))
         assert run2.decision() == {"decision": "render"}
     _to_verify(run2, shas[3], "green")
-    assert run2.decision() == {"decision": "review"}
+    assert run2.decision() == gh.AT_REVIEW
     run2.add(gh.review(shas[3], "request-changes"))
     assert run2.decision() == {"decision": "blocked", "reason": "review_cap"}
 
