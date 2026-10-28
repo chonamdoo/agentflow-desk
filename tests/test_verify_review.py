@@ -329,7 +329,8 @@ def test_verify_never_writes_the_leader_git_directory_even_with_split_index(af_b
     rp.git("config", "core.splitIndex", "true")
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
              vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
-    body, _ = sh.ok_start(rp, "--profile", "fixture")
+    body, _ = sh.ok_start(rp, "--profile", "fixture", "--spec", str(sh.spec_file(rp)))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))  # the interpreter (§10.3): spec → plan → work
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)  # records the tree and verifies
     vh.work(rp, body, {"b.txt": "b\n"})

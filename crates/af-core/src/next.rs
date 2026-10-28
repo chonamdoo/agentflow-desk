@@ -1712,6 +1712,69 @@ mod tests {
         }
     }
 
+    fn tf_tree(sha: &str) -> Map<String, Value> {
+        rec(
+            "evidence.tree",
+            json!({"sha": sha, "clean": true, "diff": {"base_oid": "a", "target_oid": sha},
+                   "changed_paths": ["tests/t.py"], "changed_paths_digest": "d",
+                   "changed_paths_truncated": false}),
+        )
+    }
+
+    fn tf_evidence(invocation: &str, kind: &str, red: bool, green: &str) -> Map<String, Value> {
+        let red = red.then(|| json!({"sha": "r", "closure_blobs": {}}));
+        rec(
+            "evidence.test_first",
+            json!({"task": "t1", "node_invocation": invocation, "kind": kind, "test_ids": ["t"],
+                   "closure_digest": "d", "baseline": {"sha": "a", "result": "absent"},
+                   "red": red, "green": {"sha": green, "verify_seq": 1}}),
+        )
+    }
+
+    fn tf_step(extra: Vec<Map<String, Value>>) -> Option<&'static str> {
+        let read = read(&ledger(extra), RUN);
+        assert!(read.error.is_none(), "{:?}", read.error);
+        let state = fold(&read.ledger.records);
+        let inv = Invocation {
+            id: "i9".into(),
+            path: "tf".into(),
+            entered: 0,
+            inputs: BTreeMap::new(),
+        };
+        match state.test_first_step(&inv) {
+            Step::Emit { key, .. } => Some(key),
+            Step::Wait(WaitOn::NoHandler) => None,
+            _ => panic!("unexpected step"),
+        }
+    }
+
+    #[test]
+    fn test_first_takes_green_only_from_a_bound_controller_receipt() {
+        // No controller receipt: no step (the probe runner is not wired, §32.14).
+        assert_eq!(tf_step(vec![tf_tree("g")]), None);
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "new", true, "g")]),
+            Some("green")
+        );
+        // `new` without RED, GREEN at another sha, another invocation's receipt.
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "new", false, "g")]),
+            Some("missing")
+        );
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "new", true, "x")]),
+            Some("missing")
+        );
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i8", "new", true, "g")]),
+            None
+        );
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "repair", false, "g")]),
+            Some("green")
+        );
+    }
+
     #[test]
     fn the_three_leader_axes_come_from_recorded_observations_only() {
         assert_eq!(blocked(&ledger(vec![])), None);
