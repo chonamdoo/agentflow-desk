@@ -394,3 +394,18 @@ def test_replay_reproduces_the_edge_taken_column(af_bin, tmp_path: Path):
     code, body = run.replay()
     assert code == 1 and body["verdict"] == "diverged"
     assert [e["match"] for e in body["edges"]].count(False) >= 1
+
+
+def test_done_does_not_depend_on_render_emitted_or_submitted(af_bin, tmp_path: Path):
+    """원장 #181 — 유지(열람·전달 관측을 완료 gate로 쓰지 않는다) — 설계 §33.1·§33.6(2026-10-28): `render.emitted`·`render.submitted`는 산출·제출 관측이지 완료 전제가 아니다 — done에 닿은 ledger에서 그 레코드를 모두 지워도 replay final은 같은 `done`이다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, gh.at_work())
+    _to_verify(run, lf.SHA_B, "green")
+    run.decision()
+    run.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), gh.spec_met(lf.SHA_B),
+            gh.integrity(lf.SHA_B))
+    assert run.decision() == {"decision": "done"}
+    kept = [r for r in gh.strip(run.records()) if r["type"] not in ("render.emitted", "render.submitted")]
+    stripped = gh.Run(af_bin, repo, 2, kept)
+    code, body = stripped.replay()
+    assert body["final"] == {"decision": "done"}, body["final"]

@@ -406,3 +406,52 @@ def test_a_submitted_render_is_recorded_only_after_the_hook_wrote_it(af_bin: Pat
     assert [r["type"] for r in sh.records(rp, run)].count("render.submitted") == 1  # collected once
     row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
     assert row["render"] == {"delivery": "offered", "submitted": "continue_context", "retention": "unknown"}
+
+
+def test_render_prefix_is_identical_across_runs_with_the_same_treatment_and_spec_rev(af_bin: Path, tmp_path: Path):
+    """원장 #346 — 유지(안정 prefix는 프롬프트 캐시 단위) — 설계 §8.3 R14 두 층·§33.3(2026-10-28 재현 범위): 두 clone이 같은 effective inputs(같은 local 스킬·SPEC·composition·node)로 각자 run을 시작하면 work render의 `prefix_digest`가 같고(run id·seq·ts는 prefix에 없다), 가변 suffix는 run마다 다르다 — 같은 팀 pin만으로 suffix까지 같다고 주장하지 않는다."""
+    digests = []
+    for name in ("a", "b"):
+        rp = sh.setup(af_bin, tmp_path / name)
+        skill = rp.leader / ".agent-flow" / "local-skills" / "mine"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# mine\nrule R1\n", encoding="utf-8")
+        sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+                 "skills:\n  - name: mine\n    source: path\n    path: .agent-flow/local-skills/mine\n"
+                 "attach:\n  core-stage1@1:\n    work: [mine]\n")
+        body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+        run, ws = body["run"], sh.ws_of(body)
+        sh.to_work(rp, run, ws=ws)
+        sh.af(rp, "continue", "--run", run, cwd=ws)
+        emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+        digests.append((emitted["prefix_digest"], emitted["suffix_digest"]))
+    assert digests[0][0] == digests[1][0]
+    assert digests[0][1] != digests[1][1]
+
+
+def test_render_prefix_is_byte_stable_within_a_node_invocation_family(af_bin: Path, tmp_path: Path):
+    """원장 #346 — 유지 — 설계 §8.3 R14: 같은 `(treatment, spec rev, node path)` 안에서 prefix는 바이트 동일하다 — verify fail rework로 work에 다시 들어온 새 attempt의 render도 첫 attempt와 같은 `prefix_digest`이고, attempt·round가 든 suffix만 다르다."""
+    import verify_helpers as vh
+    fail = vh.gate_script("junit([('test_ok', 'failed')])\nraise SystemExit(1)")
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": fail})
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+    body, _ = sh.ok_start(rp, "--profile", "fixture", "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    vh.work(rp, body, {"a.txt": "a\n"})
+    vh.cont(rp, body)  # verify fail → rework → work (attempt 2)
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    records = sh.records(rp, run)
+    # The invocations of the work node: entered through `edge.taken{to_path: work}`.
+    work = {r["payload"]["to_invocation"] for r in records
+            if r["type"] == "edge.taken" and r["payload"]["to_path"] == "work"}
+    by_attempt = {}
+    for r in records:
+        if r["type"] == "render.emitted" and r["payload"]["invocation"] in work:
+            by_attempt.setdefault(r["payload"]["attempt"], r["payload"])
+    assert len(by_attempt) >= 2, sorted(by_attempt)
+    first, second = by_attempt[min(by_attempt)], by_attempt[max(by_attempt)]
+    assert first["prefix_digest"] == second["prefix_digest"]
+    assert first["suffix_digest"] != second["suffix_digest"]
