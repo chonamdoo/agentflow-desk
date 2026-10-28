@@ -441,6 +441,7 @@ FREE = {
     ("SpecItem", "spec_id"), ("SpecDeltaItem", "spec_id"),  # v2.10.11 §5
     ("StackPin", "id"), ("StackPin", "profile"), ("StackPin", "root"), ("StackPin", "provision_root"),
     ("StackPin", "depends_on"),  # v2.10.12 §5
+    ("SchemaError", "expected"), ("SchemaError", "path"),  # v2.10.14 §32.14 (plan.rejected key names)
 }
 
 
@@ -466,7 +467,7 @@ CONTROLLED = {
     ("EvidenceCi", "sha"), ("EvidenceCommand", "argv_sha256"), ("EvidenceCommand", "cwd"),
     ("EvidenceCommand", "ended"), ("EvidenceCommand", "started"), ("EvidenceExec", "node_type"),
     ("EvidenceExec", "node_type_digest"), ("EvidenceExec", "receipt_ref"), ("EvidenceExec", "sha"),
-    ("EvidenceExec", "trust_set_digest"), ("EvidenceExec", "verdict"), ("EvidenceIntegrity", "sha"),
+    ("EvidenceExec", "trust_set_digest"), ("EvidenceExec", "verdict"), ("EvidenceIntegrity", "sha"), ("EvidenceIntegrity", "tree_hash"),
     ("EvidenceReview", "angle"), ("EvidenceReview", "reviewer"), ("EvidenceReview", "sha"),
     ("EvidenceReview", "tree_hash"), ("EvidenceSpec", "sha"), ("EvidenceSpec", "spec_id"),
     ("EvidenceTestFirst", "closure_digest"), ("EvidenceTestFirst", "node_invocation"),
@@ -499,7 +500,7 @@ CONTROLLED = {
     ("RunCreated", "integration_base_oid"), ("RunCreated", "kit_version"), ("RunCreated", "pricing_digest"),
     ("RunCreated", "prompt_protocol_digest"), ("RunCreated", "render_format"), ("RunCreated", "security_digest"),
     ("RunCreated", "target_ref"), ("RunCreated", "repo_id"), ("RunDone", "sha"),
-    ("SchemaError", "expected"), ("SchemaError", "path"), ("SkillPin", "available"),
+    ("SkillPin", "available"),
     ("SkillPin", "host_delivery"), ("SkillPin", "inject"), ("SkillPin", "sha256"), ("SkillPin", "shadows"),
     ("SkillPin", "tier"), ("SpecBaselined", "artifact_digest"), ("SpecBaselined", "artifact_path"),
     ("SpecChecked", "missing"), ("SpecDeltaConfirmed", "artifact_digest"),

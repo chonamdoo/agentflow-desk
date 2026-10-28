@@ -132,7 +132,7 @@ def review(sha: str, verdict: str = "approve", reviewer: str = "fixture-a") -> d
         "sha": sha, "tree_hash": sha, "verdict": verdict, "reviewer": reviewer, "angle": None,
         "provenance": {"provider_path": "/usr/bin/fixture-reviewer", "provider_version": "1",
                        "provider_digest": lf.DIGEST, "template_digest": lf.DIGEST,
-                       "render_format": "two-layer/1", "managed_hooks_present": None},
+                       "render_format": "two-layer/2", "managed_hooks_present": None},
     })
 
 
@@ -140,6 +140,27 @@ def spec_met(sha: str, spec_id: str = "S1", met: bool = True, rev: int = 1, kind
              target: str | None = "test_flag") -> dict:
     return lf.rec("evidence.spec", {"spec_id": spec_id, "spec_rev": rev, "sha": sha,
                                     "verifier": {"kind": kind, "target": target}, "met": met})
+
+
+def integrity(sha: str, ok: bool = True, flags: dict | None = None, tree_hash: str | None = None) -> dict:
+    """The controller's integrity receipt for a target (design §9, v2.10.14: a required done premise)."""
+    payload = {"sha": sha, "ok": ok, "flags": flags or {}}
+    if tree_hash is not None:
+        payload["tree_hash"] = tree_hash
+    return lf.rec("evidence.integrity", payload)
+
+
+def item_digest(item: dict) -> str:
+    """`approval.spec_item.item_digest` = sha256(canonical{spec_id, requirement, verifier}) (v2.10.14)."""
+    verifier = {"kind": item["verifier"]["kind"], "target": item["verifier"].get("target")}
+    return hashlib.sha256(lf.canonical({"spec_id": item["spec_id"], "requirement": item["requirement"],
+                                        "verifier": verifier})).hexdigest()
+
+
+def approve(item: dict, rev: int = 1, digest: str | None = None) -> dict:
+    return lf.rec("approval.spec_item", {"spec_id": item["spec_id"], "item_digest": digest or item_digest(item),
+                                         "spec_rev": rev, "authorized_by": lf.AUTHORIZED,
+                                         "recorded_by": lf.RECORDED})
 
 
 def at_work() -> list[dict]:

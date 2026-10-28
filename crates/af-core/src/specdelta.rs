@@ -12,7 +12,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use serde_json::json;
 
 use crate::ledger::{Record, canonical, sha256_hex};
 use crate::record::{DeltaKind, Payload, Seq, SpecDeltaItem, SpecItem, SpecObserved};
@@ -25,9 +24,7 @@ pub const ITEMS_MAX: usize = 200;
 /// The content digest of one item: `sha256(canonical {spec_id,
 /// requirement, verifier})`.
 pub fn item_digest(item: &SpecItem) -> String {
-    let value = json!({"spec_id": item.spec_id, "requirement": item.requirement,
-                       "verifier": item.verifier});
-    sha256_hex(&canonical(&value))
+    crate::next::item_digest(item)
 }
 
 /// The delta of `artifact` against `latest`, ordered by `spec_id`.

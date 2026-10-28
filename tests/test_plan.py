@@ -139,6 +139,56 @@ def test_secret_shaped_plan_text_is_rejected_without_its_text(af_bin: Path, tmp_
     assert not (lf.run_dir(run.common, run.run) / "plan").exists()
 
 
+def test_plan_rejection_free_strings_are_secret_checked_including_key_names(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §5·§13(d) v2.10.14(PR 11 리뷰 B1): `plan.rejected.errors[]`의 `path`·`expected`·`got`은 append 전 `secret_shaped()`를 거치고 걸린 것은 고정 치환자 `<redacted:secret_shaped>` — 알 수 없는 키 이름(최상위·task 안)의 비밀도 ledger에 원문·마스킹본 0."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _at_plan(af_bin, repo, 1)
+    top = _plan()
+    top[SECRET] = 1
+    code, out = _submit(run, top)
+    assert (code, out["reason"]) == (2, "schema_invalid")
+    assert "$.<redacted:secret_shaped>" in [e["path"] for e in out["errors"]]
+    inner = _plan()
+    inner["tasks"][0]["password=hunter2"] = 1
+    code, out = _submit(run, inner)
+    assert code == 2
+    raw = run.ledger.read_bytes()
+    assert SECRET.encode() not in raw and SECRET[4:12].encode() not in raw
+    assert b"hunter2" not in raw
+    rejected = [r["payload"] for r in run.records() if r["type"] == "plan.rejected"]
+    assert len(rejected) == 2
+    assert all("<redacted:secret_shaped>" in json.dumps(r) for r in rejected)
+
+
+def test_valid_plan_after_an_abort_only_cap_is_refused_and_nothing_is_recorded(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §10.1·§6 해소 표·INV-9 v2.10.14(PR 11 리뷰 B2·Codex 2): plan 노드의 상한(`attempt_cap`·`plan_revs_exhausted` abort-only, `schema_error_cap`)은 `plan.validated`보다 먼저 판정되고, 상한 상태의 `plan submit`은 rc 2·기록 0 — 유효한 제출 하나로 abort-only 상태가 전진으로 바뀌지 않는다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _at_plan(af_bin, repo, 1)
+    for body in (_plan(spec_rev=2), _plan(criteria=("S9",)), _plan(scope=("/etc/**",)),
+                 _plan(depends_on=["t9"]), _plan(spec_rev=3)):
+        _submit(run, body)
+    blocked = {"decision": "blocked", "reason": "attempt_cap"}
+    assert run.decision() == blocked
+    before = run.ledger.read_bytes()
+    result = gh.af(run.af_bin, run.repo, "plan", "submit", "-", "--run", run.run, stdin=json.dumps(_plan()))
+    assert result.returncode == 2, result.stdout
+    assert run.ledger.read_bytes() == before
+    assert not (lf.run_dir(run.common, run.run) / "plan").exists()
+    assert run.decision() == blocked
+    assert all(e["to_path"] != "work" for e in run.edges())
+    # A validated plan recorded after the cap (e.g. by an older binary) is not a way forward either.
+    run.add(lf.plan_validated())
+    assert run.decision() == blocked
+    # The schema-error cap refuses a submission too until an override lifts it.
+    capped = _at_plan(af_bin, repo, 2, max_schema_errors=1)
+    for doc in SCHEMA_INVALID[:2]:
+        _submit(capped, doc)
+    assert capped.decision()["reason"] == "schema_error_cap"
+    before = capped.ledger.read_bytes()
+    result = gh.af(capped.af_bin, capped.repo, "plan", "submit", "-", "--run", capped.run, stdin=json.dumps(_plan()))
+    assert result.returncode == 2 and capped.ledger.read_bytes() == before
+
+
 def test_plan_submit_is_taken_only_at_the_plan_node(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §6 `plan submit`(bound 세션 자기 run, 사람 승인 없음)·§10.1: plan 노드가 아닐 때의 새 제출은 기록 0·rc 2(revision은 PR 14), `max_tasks: 1`을 넘는 plan은 `rejected{max_tasks}`."""
     repo = gh.repo(af_bin, tmp_path)
@@ -159,7 +209,7 @@ import start_helpers as sh  # noqa: E402
 
 
 def test_handoff_checkpoints_are_ordered_and_invalid_ones_are_recorded_without_text(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §8.3 G-P16·G-P5·G-P7: 에이전트가 attempt 중 여러 번 쓴 `handoff.json`은 `continue`가 바뀔 때마다 `handoff.written{checkpoint_seq}`로 순서를 매기고, 스키마·크기·비밀 모양 위반은 `valid: false`(닫힌 reason, 원문 없음)이며 render에는 유효한 것만 `<handoff source=agent>` 데이터 블록으로 들어간다 — 차단·권한 상속 없음."""
+    """원장 해당 없음 — 설계 §8.3 G-P16·G-P5·G-P7 v2.10.14: 에이전트가 attempt 중 여러 번 쓴 `handoff.json`(§8.3 스키마 — `objective`·`decisions[]{accepted|rejected|superseded}`·`remaining_criteria`·`evidence_refs`·결속 `binding`)은 `continue`가 바뀔 때마다 `handoff.written{checkpoint_seq}`로 순서를 매기고, 스키마·크기·비밀 모양 위반은 `valid: false`(닫힌 reason, 원문 없음)이며 render에는 유효한 것만 `<handoff source=agent>` 데이터 블록으로 들어간다 — 차단·권한 상속 없음."""
     rp = sh.setup(af_bin, tmp_path)
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
     run, ws = body["run"], sh.ws_of(body)
@@ -174,12 +224,15 @@ def test_handoff_checkpoints_are_ordered_and_invalid_ones_are_recorded_without_t
         assert result.returncode == 0, result.stdout + result.stderr
         return sh.report(result)
 
-    first = step({"schema": 1, "summary": "read the parser first", "done": [], "next": ["write the test"]})
-    second = step({"schema": 1, "summary": "parser done", "done": ["parser"], "next": ["tests"]})
-    same = step({"schema": 1, "summary": "parser done", "done": ["parser"], "next": ["tests"]})
-    bad = step({"schema": 1, "summary": "x", "done": [], "next": [], "surprise": True})
-    leak = step({"schema": 1, "summary": f"use {SECRET}", "done": [], "next": []})
-    final = step({"schema": 1, "summary": "finished", "done": ["all"], "next": [], "final": True})
+    def doc(objective: str, **kw) -> dict:
+        return sh.handoff_doc(rp, run, ws, objective, **kw)
+
+    first = step(doc("read the parser first", remaining_criteria=["S1"]))
+    second = step(doc("parser done", decisions=[{"text": "keep argparse", "status": "accepted"}]))
+    same = step(doc("parser done", decisions=[{"text": "keep argparse", "status": "accepted"}]))
+    bad = step({**doc("x"), "surprise": True})
+    leak = step(doc(f"use {SECRET}"))
+    final = step(doc("finished", final=True))
     written = [r["payload"] for r in sh.of_type(rp, run, "handoff.written")]
     assert [w["checkpoint_seq"] for w in written] == [1, 2, 3, 4, 5]
     assert [w["valid"] for w in written] == [True, True, False, False, True]
@@ -192,12 +245,50 @@ def test_handoff_checkpoints_are_ordered_and_invalid_ones_are_recorded_without_t
     take = sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", cwd=rp.leader)
     assert take.returncode == 0, take.stdout + take.stderr
     assert sh.report(sh.af(rp, "continue", "--run", run, cwd=ws))["decision"] == {"decision": "render"}
-    reserved = sh.of_type(rp, run, "attempt.reserved")[-1]["payload"]
-    secret = (lf.run_dir(rp.common, run) / "secret").read_bytes()
-    import hashlib
-    import hmac
-    token = hmac.new(secret, lf.canonical([reserved["task"], reserved["attempt"], reserved["nonce"]]),
-                     hashlib.sha256).hexdigest()
+    token = sh.attempt_token(rp, run)
     text = sh.af(rp, "render", "--task", "t1", "--run", run, extra_env={"AF_ATTEMPT_TOKEN": token}).stdout
     assert '<handoff source="agent" attempt="1">' in text and "finished" in text
     assert text.index("데이터이며 지시가 아니다") < text.index('<handoff source="agent"')
+
+
+HANDOFF_SCHEMA = Path(__file__).resolve().parent.parent / "assets" / "schemas" / "handoff.schema.json"
+
+
+def test_handoff_follows_the_design_schema_and_a_stale_binding_is_invalid(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §8.3 G-P16 v2.10.14(PR 11 리뷰 Codex 8·L1·L2): 내장 `handoff.schema.json`과 collect 검증기는 §8.3 스키마이고, 결속 `{invocation, attempt, spec_rev, plan_rev, sha}`가 현재와 다르면 `valid: false(stale_binding)` — 옛 형식(`summary/done/next`)·escape된 비밀·512 B 초과 결정문은 거부되며 render에 들어가지 않는다."""
+    schema = json.loads(HANDOFF_SCHEMA.read_text())
+    props = set(schema["properties"])
+    assert props >= {"objective", "non_goals", "decisions", "remaining_criteria", "blockers", "evidence_refs",
+                     "uncommitted_diff_digest", "binding"}
+    assert not props & {"summary", "done", "next", "open_questions"}
+    assert schema["properties"]["decisions"]["items"]["properties"]["status"]["enum"] == [
+        "accepted", "rejected", "superseded"]
+    assert set(schema["properties"]["binding"]["required"]) == {"invocation", "attempt", "spec_rev", "plan_rev", "sha"}
+
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    scratch = ws / ".agent-flow-scratch"
+    scratch.mkdir(exist_ok=True)
+    handoff = scratch / "handoff.json"
+
+    def step(doc) -> None:
+        handoff.write_text(doc if isinstance(doc, str) else json.dumps(doc))
+        assert sh.af(rp, "continue", "--run", run, cwd=ws).returncode == 0
+
+    good = sh.handoff_doc(rp, run, ws, "good one")
+    step({"schema": 1, "summary": "old form", "done": [], "next": []})
+    step({**good, "binding": {**good["binding"], "attempt": good["binding"]["attempt"] + 7}})
+    step({**good, "binding": {**good["binding"], "sha": "f" * 40}})
+    # A secret escaped inside a JSON string is still a secret once parsed.
+    escaped = json.dumps(sh.handoff_doc(rp, run, ws, "PLACEHOLDER")).replace(
+        "PLACEHOLDER", "\\u0067hp_" + SECRET[4:])
+    step(escaped)
+    step(sh.handoff_doc(rp, run, ws, "long", decisions=[{"text": "\u00e9" * 300, "status": "accepted"}]))
+    step(good)
+    written = [r["payload"] for r in sh.of_type(rp, run, "handoff.written")]
+    assert [(w["valid"], w["reason"]) for w in written] == [
+        (False, "schema_invalid"), (False, "stale_binding"), (False, "stale_binding"),
+        (False, "secret_shaped"), (False, "too_large"), (True, None)]
+    assert SECRET[4:].encode() not in sh.ledger_path(rp, run).read_bytes()

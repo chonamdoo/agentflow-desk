@@ -682,11 +682,43 @@ impl State {
             Kind::Plan => self.plan_step(policy, inv),
             Kind::AgentStep => self.agent_step(exp, policy, inv),
             Kind::Verify => self.verify_step(policy, inv),
-            Kind::Review => self.review_step(inv, node),
+            Kind::Review => self.review_step(policy, inv, node),
             Kind::SpecCheck => self.spec_check_step(),
             Kind::Done => self.done_step(policy, inv),
+            Kind::TestFirst => self.test_first_step(inv),
             // No stage-1 handler (V12·V19 keep these out of a stage-1 bundle).
             _ => Step::Wait(WaitOn::NoHandler),
+        }
+    }
+
+    /// `test_first` (§9, v2.10.14): the controller's `evidence.test_first`
+    /// bound to this invocation and the latest tree decides `green` (RED
+    /// recorded for `new`, GREEN at the latest sha) or `missing`; without
+    /// one there is no step yet — the probe runner arrives with the first
+    /// composition that attaches the node (V12·V19 keep it out of a
+    /// stage-1 bundle until then).
+    fn test_first_step(&self, inv: &Invocation) -> Step {
+        let sha = self.latest_tree().map(|(_, s)| s);
+        let found = self.window(inv).rev().find_map(|r| match &r.payload {
+            Payload::EvidenceTestFirst(e) if e.node_invocation == inv.id => Some((r.seq, e)),
+            _ => None,
+        });
+        match found {
+            None => Step::Wait(WaitOn::NoHandler),
+            Some((seq, e)) => {
+                let bound = sha.as_deref() == Some(e.green.sha.as_str())
+                    && (e.kind == crate::record::TestFirstKind::Repair || e.red.is_some());
+                Step::Emit {
+                    key: if bound { "green" } else { "missing" },
+                    facts: vec![seq],
+                    adopted: if bound {
+                        vec![(seq, e.green.sha.clone())]
+                    } else {
+                        Vec::new()
+                    },
+                    spec_checked: None,
+                }
+            }
         }
     }
 
@@ -816,14 +848,7 @@ impl State {
                 _ => None,
             })
             .max();
-        if let Some(seq) = validated {
-            return Step::Emit {
-                key: "validated",
-                facts: vec![seq],
-                adopted: Vec::new(),
-                spec_checked: None,
-            };
-        }
+        // Caps first (v2.10.14): a plan validated after a cap is no way forward.
         let (mut schema, mut semantic) = (0u64, 0u64);
         for r in self.window(inv) {
             if let Payload::PlanRejected(p) = &r.payload {
@@ -841,6 +866,14 @@ impl State {
         }
         if semantic >= u64::from(policy.limits.max_plan_submissions) {
             return Step::Block(Blocked::AttemptCap);
+        }
+        if let Some(seq) = validated {
+            return Step::Emit {
+                key: "validated",
+                facts: vec![seq],
+                adopted: Vec::new(),
+                spec_checked: None,
+            };
         }
         self.render_step(policy, inv, self.session_attempt())
     }
@@ -955,6 +988,21 @@ impl State {
 
     /// The latest `evidence.tree`, if it is clean and names its own target:
     /// `(seq, sha)`. A dirty latest observation is no tree (§9).
+    /// The entry seq of the latest invocation of a `kind` node entered
+    /// before `before` (0 when there is none).
+    fn last_entry_of(&self, kind: Kind, before: Seq) -> Seq {
+        let Some(exp) = self.graph() else {
+            return 0;
+        };
+        self.invocations
+            .iter()
+            .filter(|i| i.entered < before)
+            .filter(|i| exp.node(&i.path).is_some_and(|n| n.kind == kind))
+            .map(|i| i.entered)
+            .max()
+            .unwrap_or(0)
+    }
+
     fn latest_tree(&self) -> Option<(Seq, String)> {
         self.records
             .iter()
@@ -1118,17 +1166,46 @@ impl State {
         }
     }
 
-    fn review_step(&self, inv: &Invocation, node: &graph::Node) -> Step {
+    fn review_step(&self, policy: &Policy, inv: &Invocation, node: &graph::Node) -> Step {
         let Some((_, sha)) = self.latest_tree() else {
             return Step::Need(Decision::Review, Effect::None);
         };
+        // A review judges only a verified `(sha, tree_hash)` (v2.10.14): the
+        // receipts since the verify invocation that led here, or written for
+        // a later commit while the review ran.
+        let from = self.last_entry_of(Kind::Verify, inv.entered);
+        let Some(st) = self.verify_state(policy, from) else {
+            return Step::Need(Decision::Review, Effect::None);
+        };
+        if let Some(blocked) = st.blocked {
+            return Step::Block(blocked);
+        }
+        if !st.unsettled.is_empty() {
+            return Step::Need(
+                Decision::Verify {
+                    sha: st.sha,
+                    stacks: st.unsettled,
+                },
+                Effect::None,
+            );
+        }
+        if st.keys.contains("fail") {
+            let adopted = st.receipts.iter().map(|s| (*s, sha.clone())).collect();
+            return Step::Emit {
+                key: "request-changes",
+                facts: st.receipts,
+                adopted,
+                spec_checked: None,
+            };
+        }
+        let tree_hash = self.observed_tree_hash().unwrap_or_else(|| sha.clone());
         let min = node.param_u64("min_approvals").unwrap_or(2).max(2);
         let mut latest: BTreeMap<String, (Seq, ReviewVerdict)> = BTreeMap::new();
         let mut unavailable = 0u64;
         for r in self.window(inv) {
             if let Payload::EvidenceReview(v) = &r.payload
                 && v.sha == sha
-                && v.tree_hash == v.sha
+                && v.tree_hash == tree_hash
             {
                 if v.verdict == ReviewVerdict::Unavailable {
                     unavailable += 1;
@@ -1178,27 +1255,7 @@ impl State {
         let mut met = Vec::new();
         let mut missing = Vec::new();
         for item in &items {
-            let found = self.records.iter().rev().find_map(|r| match &r.payload {
-                Payload::EvidenceSpec(e)
-                    if item.verifier.kind != VerifierKind::Manual
-                        && e.spec_id == item.spec_id
-                        && e.spec_rev == rev
-                        && e.sha == sha =>
-                {
-                    Some((r.seq, e.met))
-                }
-                // Bound to the item's content (R11 D-R20): a `modified`
-                // item needs a new approval, an unchanged one keeps it.
-                Payload::ApprovalSpecItem(a)
-                    if item.verifier.kind == VerifierKind::Manual
-                        && a.spec_id == item.spec_id
-                        && a.spec_rev <= rev
-                        && a.item_digest == crate::specdelta::item_digest(item) =>
-                {
-                    Some((r.seq, true))
-                }
-                _ => None,
-            });
+            let found = criterion_receipt(&self.records, item, rev, Some(sha));
             match found {
                 Some((seq, true)) => met.push(seq),
                 _ => missing.push(item.spec_id.clone()),
@@ -1259,11 +1316,12 @@ impl State {
         let (met, spec_missing) = self.spec_evidence(&sha);
         missing.extend(spec_missing.into_iter().map(|id| format!("spec:{id}")));
         adopted.extend(met.iter().map(|s| (*s, sha.clone())));
+        let tree_hash = self.observed_tree_hash().unwrap_or_else(|| sha.clone());
         let mut reviewers: BTreeMap<&str, (Seq, ReviewVerdict)> = BTreeMap::new();
         for r in &self.records {
             if let Payload::EvidenceReview(v) = &r.payload
                 && v.sha == sha
-                && v.tree_hash == v.sha
+                && v.tree_hash == tree_hash
                 && v.verdict != ReviewVerdict::Unavailable
             {
                 reviewers.insert(v.reviewer.as_str(), (r.seq, v.verdict));
@@ -1278,20 +1336,36 @@ impl State {
             missing.push("review".to_owned());
         }
         adopted.extend(approvals.iter().map(|s| (*s, sha.clone())));
-        let integrity_blocks = self.records.iter().any(|r| match &r.payload {
-            Payload::EvidenceIntegrity(i) if i.sha == sha && !i.ok => {
-                let f = &i.flags;
-                // write_scope_violation warns in stage 1 (enforcement none, §9).
-                f.test_deleted.is_some()
-                    || f.skip_added.is_some()
-                    || f.assert_weakened.is_some()
-                    || f.runner_tampered.is_some()
-                    || f.composition_changed.is_some()
-                    || f.team_pin_changed.is_some()
-                    || f.verification_target_changed.is_some()
+        // The controller's integrity receipt for the target is required
+        // (v2.10.14, fail-closed). `policy.integrity` is no 1a pin key: the
+        // kit rule is warn for `write_scope_violation` (stage 1
+        // `enforcement: none`, §9) and block for every other flag.
+        let integrity = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceIntegrity(i)
+                if i.sha == sha && i.tree_hash.as_deref().unwrap_or(&i.sha) == tree_hash =>
+            {
+                Some((r.seq, i))
             }
-            _ => false,
+            _ => None,
         });
+        let integrity_blocks = match integrity {
+            None => true,
+            Some((seq, i)) => {
+                let f = &i.flags;
+                let blocks = !i.ok
+                    && (f.test_deleted.is_some()
+                        || f.skip_added.is_some()
+                        || f.assert_weakened.is_some()
+                        || f.runner_tampered.is_some()
+                        || f.composition_changed.is_some()
+                        || f.team_pin_changed.is_some()
+                        || f.verification_target_changed.is_some());
+                if !blocks {
+                    adopted.push((seq, sha.clone()));
+                }
+                blocks
+            }
+        };
         if integrity_blocks {
             missing.push("integrity".to_owned());
         }
@@ -1336,10 +1410,13 @@ impl State {
         let policy = self.policy()?;
         let exp = self.graph()?;
         let inv = self.active()?;
-        if exp.node(&inv.path)?.kind != Kind::Verify {
-            return None;
-        }
-        let st = self.verify_state(&policy, inv.entered)?;
+        let from = match exp.node(&inv.path)?.kind {
+            Kind::Verify => inv.entered,
+            // A review waits for the verify of the sha it judges (v2.10.14).
+            Kind::Review => self.last_entry_of(Kind::Verify, inv.entered),
+            _ => return None,
+        };
+        let st = self.verify_state(&policy, from)?;
         (!st.unsettled.is_empty()).then_some((st.sha, st.unsettled))
     }
 }
@@ -1380,6 +1457,45 @@ fn latest_seq(records: &[Record], pred: impl Fn(&Payload) -> bool) -> Option<Seq
         .rev()
         .find(|r| pred(&r.payload))
         .map(|r| r.seq)
+}
+
+/// `approval.spec_item.item_digest` = `sha256(canonical{spec_id,
+/// requirement, verifier})` (v2.10.14): an approval holds while the item's
+/// content is the approved one.
+pub fn item_digest(item: &SpecItem) -> String {
+    let value = serde_json::to_value(item).unwrap_or(Value::Null);
+    crate::ledger::sha256_hex(&crate::ledger::canonical(&value))
+}
+
+/// The latest receipt that settles `item` at `rev` (`(seq, met)`): a
+/// controller `evidence.spec` of the current rev with the item's verifier
+/// (at `sha` when given), or a manual approval of the item's digest.
+pub fn criterion_receipt(
+    records: &[Record],
+    item: &SpecItem,
+    rev: u64,
+    sha: Option<&str>,
+) -> Option<(Seq, bool)> {
+    let digest = (item.verifier.kind == VerifierKind::Manual).then(|| item_digest(item));
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::EvidenceSpec(e)
+            if item.verifier.kind != VerifierKind::Manual
+                && e.spec_id == item.spec_id
+                && e.spec_rev == rev
+                && e.verifier == item.verifier
+                && sha.is_none_or(|s| e.sha == s) =>
+        {
+            Some((r.seq, e.met))
+        }
+        Payload::ApprovalSpecItem(a)
+            if digest.as_deref() == Some(a.item_digest.as_str())
+                && a.spec_id == item.spec_id
+                && a.spec_rev <= rev =>
+        {
+            Some((r.seq, true))
+        }
+        _ => None,
+    })
 }
 
 /// `(rev, items)` of the latest spec revision: rev 1 items with every
@@ -1615,6 +1731,69 @@ mod tests {
             Decision::Blocked(b) => Some(b),
             _ => None,
         }
+    }
+
+    fn tf_tree(sha: &str) -> Map<String, Value> {
+        rec(
+            "evidence.tree",
+            json!({"sha": sha, "clean": true, "diff": {"base_oid": "a", "target_oid": sha},
+                   "changed_paths": ["tests/t.py"], "changed_paths_digest": "d",
+                   "changed_paths_truncated": false}),
+        )
+    }
+
+    fn tf_evidence(invocation: &str, kind: &str, red: bool, green: &str) -> Map<String, Value> {
+        let red = red.then(|| json!({"sha": "r", "closure_blobs": {}}));
+        rec(
+            "evidence.test_first",
+            json!({"task": "t1", "node_invocation": invocation, "kind": kind, "test_ids": ["t"],
+                   "closure_digest": "d", "baseline": {"sha": "a", "result": "absent"},
+                   "red": red, "green": {"sha": green, "verify_seq": 1}}),
+        )
+    }
+
+    fn tf_step(extra: Vec<Map<String, Value>>) -> Option<&'static str> {
+        let read = read(&ledger(extra), RUN);
+        assert!(read.error.is_none(), "{:?}", read.error);
+        let state = fold(&read.ledger.records);
+        let inv = Invocation {
+            id: "i9".into(),
+            path: "tf".into(),
+            entered: 0,
+            inputs: BTreeMap::new(),
+        };
+        match state.test_first_step(&inv) {
+            Step::Emit { key, .. } => Some(key),
+            Step::Wait(WaitOn::NoHandler) => None,
+            _ => panic!("unexpected step"),
+        }
+    }
+
+    #[test]
+    fn test_first_takes_green_only_from_a_bound_controller_receipt() {
+        // No controller receipt: no step (the probe runner is not wired, §32.14).
+        assert_eq!(tf_step(vec![tf_tree("g")]), None);
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "new", true, "g")]),
+            Some("green")
+        );
+        // `new` without RED, GREEN at another sha, another invocation's receipt.
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "new", false, "g")]),
+            Some("missing")
+        );
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "new", true, "x")]),
+            Some("missing")
+        );
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i8", "new", true, "g")]),
+            None
+        );
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "repair", false, "g")]),
+            Some("green")
+        );
     }
 
     #[test]

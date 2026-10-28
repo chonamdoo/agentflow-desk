@@ -83,7 +83,7 @@ fn stdin_bytes() -> Result<Result<Vec<u8>, String>, (String, u8)> {
 
 /// A host transcript, bounded. `None` = unreadable (unobserved),
 /// `Some(Err(()))` = larger than `MAX_TRANSCRIPT_BYTES` (not read).
-fn transcript_bytes(path: &str) -> Option<Result<Vec<u8>, ()>> {
+pub(crate) fn transcript_bytes(path: &str) -> Option<Result<Vec<u8>, ()>> {
     let file = std::fs::File::open(path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() {
@@ -108,7 +108,7 @@ fn json_line(value: &impl serde::Serialize) -> String {
     text
 }
 
-fn pricing() -> Result<af_host::usage::Pricing, (String, u8)> {
+pub(crate) fn pricing() -> Result<af_host::usage::Pricing, (String, u8)> {
     let bytes = af_install::asset_bytes("pricing.json")
         .ok_or_else(|| ("embedded pricing.json is missing".to_owned(), 1))?;
     af_host::usage::parse_pricing(bytes).map_err(|e| (format!("embedded pricing.json: {e}"), 1))

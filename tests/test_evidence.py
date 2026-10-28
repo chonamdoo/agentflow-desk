@@ -166,7 +166,8 @@ def test_reentered_step_ignores_previous_attempt_evidence(af_bin: Path, tmp_path
     # Approvals recorded before the review node was entered do not count either.
     run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"))
     assert run.decision() == {"decision": "review"}
-    run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C))
+    run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C),
+            gh.integrity(lf.SHA_C))
     assert run.decision() == {"decision": "done"}
     adopted = {r["payload"]["receipt_ref"] for r in run.records() if r["type"] == "node.adopted"}
     greens = [r["seq"] for r in run.records()
@@ -205,7 +206,7 @@ def test_unmet_spec_blocks_done_despite_reviewer_approvals(af_bin: Path, tmp_pat
     run2.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"))
     run2.add(lf.rec("spec.checked", {"result": "met", "missing": []}),
              lf.edge_taken(run2.active(), "met", "done", run2.next_invocation()))
-    assert run2.decision() == {"decision": "blocked", "reason": "done_unmet", "missing": ["spec:S1"]}
+    assert run2.decision() == {"decision": "blocked", "reason": "done_unmet", "missing": ["spec:S1", "integrity"]}
     assert "run.done" not in run2.types()
 
 
@@ -225,7 +226,8 @@ def test_spec_evidence_requires_kind_specific_proof_and_rejects_none(af_bin: Pat
     assert crossed.decision() == {"decision": "render"}
     assert [r["payload"] for r in crossed.records() if r["type"] == "spec.checked"] == [
         {"result": "unmet", "missing": ["S1", "S2"]}]
-    proper = _at_spec_check(af_bin, repo, 2, items, gh.spec_met(lf.SHA_B, "S1"), approve("S2"))
+    proper = _at_spec_check(af_bin, repo, 2, items, gh.spec_met(lf.SHA_B, "S1"), gh.approve(items[1]),
+                            gh.integrity(lf.SHA_B))
     assert proper.decision() == {"decision": "done"}
     # A task with no criterion is not a plan (plan-submit schema: criteria minItems 1).
     at_plan = gh.Run(af_bin, repo, 3, [lf.run_created(), lf.policy_pinned(), lf.bundle_pinned(),
@@ -236,3 +238,60 @@ def test_spec_evidence_requires_kind_specific_proof_and_rejects_none(af_bin: Pat
     result = gh.af(af_bin, repo, "plan", "submit", "-", "--run", at_plan.run, stdin=json.dumps(plan))
     assert result.returncode == 2
     assert json.loads(result.stdout)["reason"] == "schema_invalid"
+
+
+
+def test_done_requires_the_controller_integrity_receipt_for_its_target(af_bin: Path, tmp_path: Path):
+    """원장 #134 — 유지(완료 계약은 fail-closed) — 설계 §9 완료 의미·§10.1 v2.10.14(PR 11 리뷰 B3·Codex 1): `done`은 대상 `(sha, tree_hash)`의 제어기 `evidence.integrity`를 요구한다 — 없으면 `done_unmet{integrity}`, 다른 sha의 receipt는 무관, block flag(`test_deleted` 등)는 차단, `write_scope_violation`만은 1단계 warn(`policy.integrity`는 1a pin 키가 아니다)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _at_spec_check(af_bin, repo, 1, [lf.SPEC_ITEM], gh.spec_met(lf.SHA_B))
+    unmet = {"decision": "blocked", "reason": "done_unmet", "missing": ["integrity"]}
+    assert run.decision() == unmet
+    run.add(gh.integrity(lf.SHA_C))
+    assert run.decision() == unmet
+    run.add(gh.integrity(lf.SHA_B, ok=False, flags={"test_deleted": {"paths": ["tests/test_a.py"]}}))
+    assert run.decision() == unmet
+    assert "run.done" not in run.types()
+    run.add(gh.integrity(lf.SHA_B, ok=False, flags={"write_scope_violation": {"paths": ["README.md"]}}))
+    assert run.decision() == {"decision": "done"}
+
+
+def test_spec_evidence_binds_the_items_verifier_rev_and_approval_digest(af_bin: Path, tmp_path: Path):
+    """원장 #118 — 유지 / #134 — 유지 — 설계 §5·§9 v2.10.14(PR 11 리뷰 M7·Codex 5): 비manual 항목은 현재 rev·같은 `verifier{kind, target}`의 `evidence.spec`만, manual 항목은 `item_digest`가 현재 항목 내용(`sha256(canonical{spec_id, requirement, verifier})`)과 같은 `approval.spec_item`만 충족으로 읽는다."""
+    repo = gh.repo(af_bin, tmp_path)
+    manual = {"spec_id": "S2", "requirement": "documented", "verifier": {"kind": "manual"}}
+    items = [lf.SPEC_ITEM, manual]
+    wrong = _at_spec_check(af_bin, repo, 1, items, gh.spec_met(lf.SHA_B, "S1", target="test_other"),
+                           gh.spec_met(lf.SHA_B, "S1", rev=2),
+                           gh.approve(manual, digest=gh.item_digest({**manual, "requirement": "changed"})),
+                           gh.integrity(lf.SHA_B))
+    assert wrong.decision() == {"decision": "render"}
+    assert [r["payload"] for r in wrong.records() if r["type"] == "spec.checked"] == [
+        {"result": "unmet", "missing": ["S1", "S2"]}]
+    right = _at_spec_check(af_bin, repo, 2, items, gh.spec_met(lf.SHA_B, "S1"), gh.approve(manual),
+                           gh.integrity(lf.SHA_B))
+    assert right.decision() == {"decision": "done"}
+
+
+import verify_helpers as vh  # noqa: E402
+
+
+def test_verify_records_integrity_flags_from_the_diff_against_base(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 integrity v2.10.14(PR 11 리뷰 B3): 제어기는 verify한 `(sha, tree_hash)`마다 `base_oid..sha` diff로 `evidence.integrity`를 1회 기록한다 — 삭제된 테스트 경로는 `test_deleted`, 테스트 경로에 추가된 skip/xfail 표지는 `skip_added`(worker 산출물·자기 신고는 입력이 아니다)."""
+    files = {"tests/test_a.py": "def test_a():\n    assert 1\n",
+             "tests/test_b.py": "def test_b():\n    assert 1\n", "src/x.py": "x = 1\n"}
+    rp, body = vh.setup(af_bin, tmp_path, [], files=files)
+    root = vh.ws(body)
+    rp.git("rm", "-q", "tests/test_a.py", cwd=root)
+    head = vh.work(rp, body, {"tests/test_b.py": "import pytest\n\n@pytest.mark.skip\ndef test_b():\n    assert 1\n",
+                              "integrity.json": json.dumps({"ok": True})})
+    vh.cont(rp, body)
+    found = [r["payload"] for r in vh.of_type(rp, body, "evidence.integrity") if r["payload"]["sha"] == head]
+    assert len(found) == 1, vh.of_type(rp, body, "evidence.integrity")
+    tree = [r["payload"] for r in vh.of_type(rp, body, "evidence.tree") if r["payload"]["sha"] == head][-1]
+    assert found[0]["tree_hash"] == tree["tree_hash"]
+    assert found[0]["ok"] is False
+    assert found[0]["flags"]["test_deleted"] == {"paths": ["tests/test_a.py"]}
+    assert found[0]["flags"]["skip_added"] == {"paths": ["tests/test_b.py"]}
+    vh.cont(rp, body)
+    assert len([r for r in vh.of_type(rp, body, "evidence.integrity") if r["payload"]["sha"] == head]) == 1
