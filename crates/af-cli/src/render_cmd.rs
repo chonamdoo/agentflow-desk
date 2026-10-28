@@ -2,9 +2,11 @@
 //! `render`, §8.3: the reconstruction path of a render).
 //!
 //! The attempt token is read from `AF_ATTEMPT_TOKEN` (`HMAC(run secret,
-//! task, attempt, nonce)` of the task's latest attempt, §4.2). Without a
-//! valid token the output is empty and the exit code 0 — a reviewer's or
-//! another session's context never receives the author's render (#232).
+//! task, attempt, nonce)` of the task's latest attempt, §4.2; the bound
+//! session receives it from the bind hook, §32.14). Without a valid token
+//! the output is empty and the exit code 0 — a reviewer's or another
+//! session's context never receives the author's render (#232). While the
+//! run is blocked by `render_overflow` the command is refused (rc 2).
 //! With one it prints the bytes of the latest `render.emitted` of that
 //! attempt, recomputed from the ledger prefix before that record and the
 //! bundle copy (byte-identical to the render file), or the render of the
@@ -85,27 +87,56 @@ pub fn run(opts: &RenderOpts) -> Outcome {
         ));
     }
     let presented = std::env::var("AF_ATTEMPT_TOKEN").unwrap_or_default();
-    let valid = latest_attempt(&records, &opts.task).is_some_and(|a| {
-        lifecycle::secret(&dir).is_some_and(|secret| {
-            af_core::token::token_matches(&secret, &a.task, a.attempt, &a.nonce, presented.trim())
-        })
-    });
-    if !valid {
+    if !token_valid(&dir, &records, &opts.task, presented.trim()) {
         return Ok((String::new(), 0));
     }
-    let attempt = latest_attempt(&records, &opts.task).map(|a| a.attempt);
+    // Blocked means blocked on the reconstruction path too (§8.3·§14.2:
+    // never truncated, never delivered over the budget; v2.10.14).
+    if let af_core::Decision::Blocked(af_core::Blocked::RenderOverflow { .. }) = fold(&records).decide() {
+        return Err((
+            format!(
+                "run {run} is blocked by render_overflow: the render is not delivered (`af status`; recovery: `af policy override render.max_tokens`)"
+            ),
+            2,
+        ));
+    }
+    match reconstruct(&dir, &run, &records, &opts.task)? {
+        Some(bytes) => Ok((bytes, 0)),
+        None => Ok((String::new(), 0)),
+    }
+}
+
+/// Whether `presented` is the attempt token of the task's latest attempt.
+pub fn token_valid(dir: &crate::store::RunDir, records: &[Record], task: &str, presented: &str) -> bool {
+    latest_attempt(records, task).is_some_and(|a| {
+        lifecycle::secret(dir).is_some_and(|secret| {
+            af_core::token::token_matches(&secret, &a.task, a.attempt, &a.nonce, presented)
+        })
+    })
+}
+
+/// The bytes of the latest `render.emitted` of the task's latest attempt,
+/// recomputed from the ledger prefix before it, the bundle copy and the
+/// controller's snapshots only (§8.3 v2.10.14), or the render of the
+/// current state when that attempt has none yet.
+pub fn reconstruct(
+    dir: &crate::store::RunDir,
+    run: &str,
+    records: &[Record],
+    task: &str,
+) -> Result<Option<String>, (String, u8)> {
+    let attempt = latest_attempt(records, task).map(|a| a.attempt);
     let emitted = records.iter().rev().find_map(|r| match &r.payload {
         Payload::RenderEmitted(e) if e.attempt == attempt => Some((r.seq, e.render_digest.clone())),
         _ => None,
     });
     let prefix: Vec<Record> = match &emitted {
         Some((seq, _)) => records.iter().filter(|r| r.seq < *seq).cloned().collect(),
-        None => records.clone(),
+        None => records.to_vec(),
     };
-    let ws = runsel::integration_ws(&records).map(|(_, p, _, _)| p);
     let state = fold(&prefix);
-    let Some(render) = interp::render_now(&dir, &run, &state, ws.as_deref()) else {
-        return Ok((String::new(), 0));
+    let Some(render) = interp::render_now(dir, run, &state) else {
+        return Ok(None);
     };
     if let Some((_, digest)) = &emitted
         && *digest != render.digest()
@@ -117,5 +148,5 @@ pub fn run(opts: &RenderOpts) -> Outcome {
             1,
         ));
     }
-    Ok((render.bytes(), 0))
+    Ok(Some(render.bytes()))
 }

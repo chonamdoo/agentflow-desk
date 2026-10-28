@@ -47,6 +47,11 @@ pub struct Binding {
     pub seq: u64,
     pub bound_at: String,
     pub leader_snapshot: Snapshot,
+    /// The host-reported transcript path of the bound session (v2.10.14,
+    /// §16.2): host-owned, only read when the attempt's host cost is
+    /// confirmed, never copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
 }
 
 /// The controller-owned binding log of a run.

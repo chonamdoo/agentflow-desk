@@ -82,6 +82,19 @@ pub fn parse(args: &[&str]) -> Option<PlanOpts> {
 
 struct Errors(Vec<Value>);
 
+/// The fixed placeholder for a secret-shaped free string in a rejection
+/// payload (v2.10.14): it is not derived from the text it replaces.
+const REDACTED: &str = "<redacted:secret_shaped>";
+
+/// A free string of a rejection payload, secret-checked before append.
+fn scrub(text: &str) -> String {
+    if af_core::secret::secret_shaped(text).is_some() {
+        REDACTED.to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
 impl Errors {
     fn push(&mut self, path: &str, expected: &str, got: impl Into<String>) {
         self.0
@@ -163,7 +176,7 @@ fn schema_errors(v: &Value) -> Vec<Value> {
     };
     for key in top.keys() {
         if !["schema", "spec_rev", "tasks"].contains(&key.as_str()) {
-            e.push(&format!("$.{key}"), "no such key", "unknown key");
+            e.push(&format!("$.{}", scrub(key)), "no such key", "unknown key");
         }
     }
     if top.get("schema") != Some(&json!(1)) {
@@ -197,7 +210,7 @@ fn schema_errors(v: &Value) -> Vec<Value> {
                     ]
                     .contains(&key.as_str())
                     {
-                        e.push(&format!("{path}.{key}"), "no such key", "unknown key");
+                        e.push(&format!("{path}.{}", scrub(key)), "no such key", "unknown key");
                     }
                 }
                 match t.get("task_id").and_then(Value::as_str) {
@@ -280,6 +293,23 @@ fn free_strings(v: &Value, path: &str, out: &mut Vec<(String, String)>) {
 }
 
 fn reject(reason: &str, errors: Vec<Value>) -> Map<String, Value> {
+    let errors: Vec<Value> = errors
+        .into_iter()
+        .map(|mut error| {
+            if let Some(map) = error.as_object_mut() {
+                for key in ["path", "expected", "got"] {
+                    if let Some(Value::String(text)) = map.get(key)
+                        && text != REDACTED
+                        && !(key == "got" && text.starts_with("<redacted:"))
+                    {
+                        let clean = scrub(text);
+                        map.insert(key.to_owned(), Value::String(clean));
+                    }
+                }
+            }
+            error
+        })
+        .collect();
     start::record(
         "plan.rejected",
         json!({"reason": reason, "errors": errors}),
@@ -576,6 +606,21 @@ pub fn run(opts: &PlanOpts) -> Outcome {
         .zip(state.active())
         .and_then(|(g, inv)| g.node(&inv.path).map(|n| n.kind == Kind::Plan))
         .unwrap_or(false);
+    // Caps first (v2.10.14): a capped plan node takes no submission.
+    if at_plan
+        && let af_core::Decision::Blocked(
+            af_core::Blocked::AttemptCap
+            | af_core::Blocked::PlanRevsExhausted
+            | af_core::Blocked::SchemaErrorCap { .. },
+        ) = state.decide()
+    {
+        return Err((
+            format!(
+                "run {run}: the plan node is at its cap (`af status`) — a submission does not lift it; nothing was recorded"
+            ),
+            2,
+        ));
+    }
     let judged = judge(&bytes, &records);
     if !at_plan && !matches!(judged, Judged::Unchanged(_)) {
         return Err((
