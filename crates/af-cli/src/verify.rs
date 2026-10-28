@@ -776,6 +776,25 @@ fn materialize(ctl: &Ctl, common: &Path, layout: &Layout, sha: &str) -> Result<(
 /// v2.10.13 re-review) added over it, as a tree oid. It equals the sha's tree
 /// exactly when the content is the sha's.
 fn content_tree(ctl: &Ctl, common: &Path, layout: &Layout, sha: &str, n: &str) -> Option<String> {
+    tree_of(ctl, common, layout, sha, n, &["add", "-A", "-f", "--", "."])
+}
+
+/// The tree of the sha's tracked paths as they are in the checkout now
+/// (`add -u`: tracked content and deletions only — provisioning outputs such
+/// as `.venv` are not in it). Equal to the sha's tree exactly when no
+/// tracked file changed (PR #24 review: a build backend run by `uv sync`).
+fn tracked_tree(ctl: &Ctl, common: &Path, layout: &Layout, sha: &str, n: &str) -> Option<String> {
+    tree_of(ctl, common, layout, sha, n, &["add", "-u", "--", "."])
+}
+
+fn tree_of(
+    ctl: &Ctl,
+    common: &Path,
+    layout: &Layout,
+    sha: &str,
+    n: &str,
+    add: &[&str],
+) -> Option<String> {
     let index = layout.ctl.join(format!("index-{n}"));
     let _ = fs::remove_file(&index);
     let ok = |r: Result<(i32, Vec<u8>, Vec<u8>), String>| r.ok().filter(|(c, _, _)| *c == 0);
@@ -787,14 +806,7 @@ fn content_tree(ctl: &Ctl, common: &Path, layout: &Layout, sha: &str, n: &str) -
         true,
         &["read-tree", sha],
     ))?;
-    ok(private_run(
-        ctl,
-        common,
-        layout,
-        &index,
-        true,
-        &["add", "-A", "-f", "--", "."],
-    ))?;
+    ok(private_run(ctl, common, layout, &index, true, add))?;
     let (_, out, _) = ok(private_run(
         ctl,
         common,
@@ -1099,7 +1111,7 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
         tools_used: vec![],
     };
     if let Err(e) = materialize(job.ctl, job.common, layout, job.sha) {
-        let mut run = fail("checkout_failed", job.sha.to_owned());
+        let mut run = fail("checkout_failed", job.expected_tree.clone());
         run.receipt["detail"] = json!(relativize::scrub(&e, "", ""));
         return run;
     }
@@ -1138,6 +1150,23 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
         return run;
     }
     let mut prov = provision(sb, stack, job.tools, &base_env);
+    // Provisioning (a build backend) must not have touched tracked content.
+    let tracked = tracked_tree(
+        job.ctl,
+        job.common,
+        layout,
+        job.sha,
+        &format!("{n}-tracked"),
+    );
+    if tracked.as_deref() != Some(job.expected_tree.as_str()) {
+        let mut run = fail("checkout_changed", job.expected_tree.clone());
+        run.result = "invalid";
+        run.receipt["result"] = json!("invalid");
+        run.receipt["provisioning"] = prov.receipt.clone();
+        run.receipt["observed_tree"] = json!(tracked);
+        run.receipt["changed_by"] = json!("provisioning");
+        return run;
+    }
     // The baseline the gates must leave unchanged: the checkout as
     // provisioning left it (its `.venv` is the controller's own output).
     let baseline = content_tree(
@@ -1496,7 +1525,9 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
             };
             let one = verify_once(&job_cx, &sb, &stack, n);
             let _ = remove_tree(&layout.base);
-            let again = n == 0 && one.result == "fail";
+            // Re-run while the result stays `fail`, up to `rerun_on_fail`
+            // times; a green or an environmental outcome ends the series.
+            let again = one.result == "fail";
             runs.push(one);
             if !again {
                 break;
