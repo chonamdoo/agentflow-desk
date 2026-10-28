@@ -420,12 +420,6 @@ def test_normal_leader_pull_does_not_stop_the_worker(rp: bh.Repo):
     assert result.returncode == 0, result.stderr
     assert bh.allowed(rp, bh.pre_write(a.path / "f.py", a.path))
 
-    rp.git("checkout", "-q", "-b", "elsewhere")
-    switched = bh.tripwire(rp, "pytest -q", a.path)
-    assert switched.returncode == 2 and "branch" in switched.stderr
-    rp.git("checkout", "-q", "main")
-    assert bh.tripwire(rp, "pytest -q", a.path).returncode == 0
-
     tip = rp.git("rev-parse", "HEAD")
     rp.git("reset", "-q", "--hard", "HEAD~3")  # behind the bound baseline
     reset = bh.tripwire(rp, "pytest -q", a.path)
@@ -433,10 +427,20 @@ def test_normal_leader_pull_does_not_stop_the_worker(rp: bh.Repo):
     for command in ("af status", f"af continue --run {a.run}", f"{rp.binary} abort --run {a.run}"):
         assert bh.tripwire(rp, command, a.path).returncode == 0, command
         assert bh.allowed(rp, bh.pre_bash(command, a.path)), command
-    rp.git("merge", "-q", "--ff-only", tip)  # the user restores the leader: resume-closed
-    assert bh.tripwire(rp, "pytest -q", a.path).returncode == 0
+    # Every hop since the snapshot is checked (§32.9): the reset stays visible.
+    rp.git("merge", "-q", "--ff-only", tip)
+    assert bh.tripwire(rp, "pytest -q", a.path).returncode == 2
+
+    c = bh.make_run(rp, 3)
+    bh.ok_bind(rp, c, "sess-C")
+    rp.git("checkout", "-q", "-b", "elsewhere")
+    switched = bh.tripwire(rp, "pytest -q", c.path, "sess-C")
+    assert switched.returncode == 2 and "branch" in switched.stderr
 
     # A HEAD move the leader never recorded (no reflog entry) is not a pull.
+    rp.git("checkout", "-q", "main")
+    d = bh.make_run(rp, 4)
+    bh.ok_bind(rp, d, "sess-D")
     feeder = rp.tmp / "feeder-raw"
     rp.git("worktree", "add", "-q", "-b", "feeder-raw", str(feeder), "main")
     new = rp.commit(feeder, "raw.txt", "raw\n")
@@ -444,7 +448,7 @@ def test_normal_leader_pull_does_not_stop_the_worker(rp: bh.Repo):
     ref = rp.common / "refs" / "heads" / "main"
     assert ref.read_text().strip() == tip
     ref.write_text(new + "\n")
-    unrecorded = bh.tripwire(rp, "pytest -q", a.path)
+    unrecorded = bh.tripwire(rp, "pytest -q", d.path, "sess-D")
     assert unrecorded.returncode == 2 and "HEAD" in unrecorded.stderr
 
 

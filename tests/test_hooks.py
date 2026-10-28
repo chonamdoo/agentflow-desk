@@ -624,12 +624,8 @@ def test_hook_exit_zero_never_deadlocks(rp: bh.Repo):
     head = '{"hook_event_name": "PreToolUse", "tool_name": "Bash", "session_id": "%s", ' % bh.SESSION
     nested = (head + '"tool_input": {' * 3000 + "}" * 3000 + "}").encode()
     assert bh.hook(rp, "guard-host-worktree", None, raw=nested).returncode == 0
-    # A judge that cannot read its inputs allows (and says why on stderr).
-    bindings = rp.leader / ".agent-flow" / "bindings"
-    os.rename(bindings, rp.tmp / "bindings.moved")
-    bindings.write_text("not a directory\n")
-    result = bh.guard(rp, bh.pre_write(rp.leader / "x", a.path))
-    assert result.returncode == 0 and "no judgement" in result.stderr
+    # Unreadable boundary inputs are not "no judgement" (§32.9): see
+    # test_boundary_attacks.py::test_an_unreadable_bindings_path_leaves_the_session_unbound_not_unjudged.
 
 
 def test_bind_hook_reports_failure_with_exit_2(rp: bh.Repo):
