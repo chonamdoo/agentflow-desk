@@ -999,11 +999,41 @@ def test_verify_receipt_whose_tree_hash_differs_from_the_target_is_never_adopted
     want = {"decision": "verify", "sha": lf.SHA_B, "stacks": ["default"]}
     for i, noise in enumerate([lf.evidence_verify(lf.SHA_B, tree_hash=lf.SHA_A),
                                lf.evidence_verify(lf.SHA_A),
-                               lf.evidence_verify(lf.SHA_B, "incomplete"),
-                               lf.evidence_verify(lf.SHA_B, "invalid")]):
+                               lf.evidence_verify(lf.SHA_B, "incomplete")]):
         _, body = _final(af_bin, repo, base + [noise], 10 + i)
         assert body["final"] == want, noise
     _, body = _final(af_bin, repo, base + [lf.evidence_verify(lf.SHA_B)], 20)
+    assert body["final"]["decision"] != "verify"
+
+
+def test_verify_outcomes_that_are_not_route_keys_block_without_consuming(af_bin: Path, repo: Path):
+    """원장 #382 — 유지(실행 불가 필수 gate는 `blocked(gate_unavailable)`) + 설계 §9 bracket·G-P10: `invalid(checkout_changed)` → `blocked(verify_invalid)`, `invalid(metadata_changed)` → `blocked(repo_metadata_tampered)`, `error` → `core-stage1` `@blocked`(`graph_declared{verify, error}`) — 전부 next()가 ledger에서만 계산하고 attempt를 소비하지 않는다."""
+    base = lf.base_run() + [lf.evidence_tree(lf.SHA_B, ["a.py"])]
+
+    def outcome(result, reason=None, sha=lf.SHA_B):
+        record = lf.evidence_verify(sha, result)
+        record["payload"]["reason"] = reason
+        record["payload"]["stack_id"] = "default"
+        return record
+
+    cases = [
+        (outcome("unavailable", "gate_unavailable"), _blocked("gate_unavailable")),
+        (outcome("invalid", "checkout_changed"), _blocked("verify_invalid")),
+        (outcome("invalid", "metadata_changed"), _blocked("repo_metadata_tampered")),
+        (outcome("error", "timeout"), _blocked("graph_declared", node="verify", key="error")),
+    ]
+    for i, (record, want) in enumerate(cases):
+        _, body = _final(af_bin, repo, base + [record], 30 + i)
+        assert body["final"] == want, record
+        # A later green for the same sha settles it; a pre-record re-opens the verify.
+        _, settled = _final(af_bin, repo, base + [record, outcome("green")], 40 + i)
+        assert settled["final"]["decision"] != "blocked"
+        _, reopened = _final(af_bin, repo, base + [record, outcome("incomplete")], 50 + i)
+        assert reopened["final"]["decision"] == "verify"
+    # A dirty tree is never verified.
+    dirty = lf.evidence_tree(lf.SHA_C, ["a.py"])
+    dirty["payload"]["clean"] = False
+    _, body = _final(af_bin, repo, lf.base_run() + [dirty], 60)
     assert body["final"]["decision"] != "verify"
 
 
