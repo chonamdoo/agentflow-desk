@@ -431,14 +431,17 @@ fn owns_job(root: &Path) -> bool {
     me().is_some_and(|m| job_owner(root) == Some(m))
 }
 
-/// Releases the review job on every way out of [`run`] (an owner killed
-/// with SIGKILL leaves a dead record, which the next job takes over).
+/// Releases the review job on every way out of [`run`] by removing its
+/// directory (an owner killed with SIGKILL leaves a dead record, which the
+/// next job takes over and `sweep`/`abort` remove).
 struct JobClaim(PathBuf);
 
 impl Drop for JobClaim {
     fn drop(&mut self) {
         if owns_job(&self.0) {
-            let _ = fs::remove_file(self.0.join(JOB_DIR).join("ctl").join("owner"));
+            // The whole record goes with the job: like a verify job
+            // directory it never outlives its owner (§7.1·§14.1).
+            let _ = fs::remove_dir_all(self.0.join(JOB_DIR));
         }
     }
 }
