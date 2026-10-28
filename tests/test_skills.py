@@ -159,6 +159,9 @@ def test_entry_skill_has_stack_confirm_preview_and_confirm_rules(repo: Path):
     section = rules[rules.index("C11"):]
     for needle in ("af stack detect --json", "af stack list", "af stack set", "--dry-run", "af stack confirm"):
         assert needle in section, needle
+    # PR 17: the wording follows the staging CLI (selection by profile[:root], check, next start only).
+    for needle in ("--select <profile>[:<root>]", "af stack check", "next `af start`", "af stack remove"):
+        assert needle in section, needle
 
 
 def test_entry_skill_names_the_repeated_failure_data_block_and_stale_lock_rules(repo: Path):
