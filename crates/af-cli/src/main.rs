@@ -1,23 +1,37 @@
 //! `af` — the single agentFlow binary (packaging r1 K1).
 //!
 //! Stage 1a so far: `--version`, `kit assets --list`, `boundary
-//! --dump-constants`, `replay --run <id>` and the ledger half of `continue
-//! --run <id>` (it records `run.blocked`; observation, render and
-//! approval arrive with later stage-1 PRs), and the read-only declaration
-//! views `af decl check|profile|stacks` (design §6 G-P15).
-//! Arguments match exactly; there
-//! is no prefix abbreviation. Anything else is a usage error (exit 2) that
-//! writes nothing to stdout.
+//! --dump-constants | --launcher-as-bare <word>`, `replay --run <id>`, the
+//! ledger half of `continue --run <id>` (it records `run.blocked`;
+//! observation, render and approval arrive with later stage-1 PRs),
+//! `install` (also `run install` and the `af <dir>` shorthand), `status`,
+//! `plan schema`, `handoff schema`, the read-only declaration views
+//! `af decl check|profile|stacks` (design §6 G-P15) and the registered `hook <name>` entry
+//! points (their bodies arrive with the boundary-hooks PR). Arguments match
+//! exactly; there is no prefix abbreviation. Anything else is a usage
+//! error (exit 2) that writes nothing to stdout.
+//!
+//! Origin relay (packaging r1 §4.2): outside the installed binary, every
+//! command except `install`·`--version`·`boundary` is handed to the
+//! verified installed binary of the working directory's repository (exec of
+//! the verified fd, argv and stdin unchanged). A damaged or unverified
+//! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
 mod decl;
+mod host;
 mod store;
 
-use std::io::{self, Write};
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_core::{Decision, Verdict, column, decide_read, needs_blocked_record};
+use af_install::install::{self as inst, Parsed};
 use serde_json::{Map, Value, json};
 
 use store::{AppendError, RunDir};
@@ -25,17 +39,94 @@ use store::{AppendError, RunDir};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
-                     | af replay --run <uuidv7> | af continue --run <uuidv7> \
+                     | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> \
+                     | af continue --run <uuidv7> | af install [options] | af status \
+                     | af plan schema | af handoff schema | af hook <name> [--host <host>] \
+                     | af host normalize|capabilities --host <claude|generic> \
+                     | af host collect --host <h> [--exit-code N|--signal N] \
+                     | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
                      | af decl stacks";
+
+/// Every verb of design §6 (and the v1 compatibility verbs): a directory
+/// with one of these names never shadows the command (#200).
+const KNOWN: [&str; 35] = [
+    "abort",
+    "boundary",
+    "cancel",
+    "composition",
+    "continue",
+    "cost",
+    "decl",
+    "doctor",
+    "export",
+    "fsck",
+    "gc",
+    "handoff",
+    "hook",
+    "host",
+    "install",
+    "kit",
+    "metrics",
+    "next",
+    "plan",
+    "policy",
+    "render",
+    "replay",
+    "run",
+    "run-tasks",
+    "skill",
+    "spec",
+    "stack",
+    "start",
+    "status",
+    "supervise",
+    "uninstall",
+    "verify-done",
+    "worktree",
+    "help",
+    "--version",
+];
+
+/// Commands the origin runs itself (packaging r1 §4.2). `host` is the
+/// read-only adapter view (design §8.2): a pure function of its input, like
+/// `boundary`.
+const SELF_HANDLED: [&str; 7] = [
+    "--version",
+    "install",
+    "uninstall",
+    "doctor",
+    "help",
+    "boundary",
+    "host",
+];
+
+/// Commands that still run here when the installation does not verify.
+const RECOVERY: [&str; 2] = ["status", "abort"];
+
+/// The hook names registered by `install` (packaging r1 §4.5, 1a).
+const HOOK_NAMES: [&str; 5] = [
+    "bind-host-worktree",
+    "guard-host-worktree",
+    "guard-protected-branch",
+    "spool-command-run",
+    "worktree-tripwire",
+];
 
 enum Command {
     Version,
     KitAssetsList,
     BoundaryDumpConstants,
+    LauncherAsBare(String),
     Replay(String),
     Continue(String),
     Decl(decl::DeclCommand),
+    Abort(String),
+    Install(Vec<String>),
+    Status,
+    Schema(&'static str),
+    Hook,
+    Host(host::HostCommand),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -50,17 +141,79 @@ fn is_uuidv7(id: &str) -> bool {
         && matches!(bytes[19], b'8' | b'9' | b'a' | b'b')
 }
 
+/// `af <dir> [install options]`: a first word that is no known command and
+/// names a directory is the install shorthand (#200).
+fn is_dir_shorthand(args: &[String]) -> bool {
+    let Some(first) = args.first() else {
+        return false;
+    };
+    !KNOWN.contains(&first.as_str())
+        && !first.starts_with('-')
+        && (first == "." || first == ".." || first.contains('/') || Path::new(first).is_dir())
+}
+
+/// `hook <name> [--host <host>]`; `--host` only on the two recorders
+/// (packaging r1 §4.2: bind-host-worktree, spool-command-run).
+fn is_hook(words: &[&str]) -> bool {
+    match words {
+        ["hook", name] => HOOK_NAMES.contains(name),
+        ["hook", name, "--host", host] => {
+            af_install::claude::HOOKS
+                .iter()
+                .any(|h| h.name == *name && h.host_flag)
+                && ["claude", "codex", "omp"].contains(host)
+        }
+        _ => false,
+    }
+}
+
 fn parse(args: &[String]) -> Option<Command> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    if is_dir_shorthand(args) {
+        let mut rest = vec!["--root".to_owned(), args[0].clone()];
+        rest.extend_from_slice(&args[1..]);
+        return Some(Command::Install(rest));
+    }
     match words.as_slice() {
         ["--version"] => Some(Command::Version),
         ["kit", "assets", "--list"] => Some(Command::KitAssetsList),
         ["boundary", "--dump-constants"] => Some(Command::BoundaryDumpConstants),
+        ["boundary", "--launcher-as-bare", word] => {
+            Some(Command::LauncherAsBare((*word).to_owned()))
+        }
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
         ["continue", "--run", id] if is_uuidv7(id) => Some(Command::Continue((*id).to_owned())),
         ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
+        ["abort", "--run", id] if is_uuidv7(id) => Some(Command::Abort((*id).to_owned())),
+        ["install", ..] => Some(Command::Install(args[1..].to_vec())),
+        ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
+        ["status"] => Some(Command::Status),
+        ["plan", "schema"] => Some(Command::Schema("plan-submit")),
+        ["handoff", "schema"] => Some(Command::Schema("handoff")),
+        w if is_hook(w) => Some(Command::Hook),
+        ["host", rest @ ..] => host::parse(rest).map(Command::Host),
         _ => None,
     }
+}
+
+/// Whether the origin hands `args` to the installed binary.
+fn relayable(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        None => false,
+        Some(first) if SELF_HANDLED.contains(&first) => false,
+        Some("run") if args.get(1).is_some_and(|a| a == "install") => false,
+        Some(_) => !is_dir_shorthand(args),
+    }
+}
+
+/// Replace this process with `file` (a verified fd): argv and stdin are
+/// passed unchanged (#137). Returns only on failure.
+fn exec_fd(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Error {
+    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    std::process::Command::new(path)
+        .arg0(argv0)
+        .args(args)
+        .exec()
 }
 
 /// A command's outcome: stdout text and exit code, or an error for stderr.
@@ -78,9 +231,165 @@ fn stub(command: &Command) -> String {
             out
         }
         Command::BoundaryDumpConstants => format!("{}\n", af_boundary::dump_constants_json()),
-        Command::Replay(_) | Command::Continue(_) | Command::Decl(_) => {
-            unreachable!("not a stub command")
+        _ => unreachable!("not a stub command"),
+    }
+}
+
+fn cwd() -> Result<std::path::PathBuf, (String, u8)> {
+    std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))
+}
+
+fn launcher_as_bare(word: &str) -> Outcome {
+    let cwd = cwd()?;
+    let record = af_git::common_dir(&cwd).ok().and_then(|common| {
+        let leader = af_install::target::leader_of(&common)?;
+        match af_install::kitjson::read(&af_install::kitjson::Layout::new(&leader, &common)) {
+            af_install::kitjson::Installed::Present(record) => Some(record),
+            _ => None,
         }
+    });
+    let bare = af_install::launcher::launcher_as_bare(word, Some(&cwd), record.as_ref());
+    Ok((line(&json!({"word": word, "bare": bare})), 0))
+}
+
+fn status() -> Outcome {
+    let cwd = cwd()?;
+    let env = af_install::state_root::Env::from_process();
+    match af_install::status::report(&cwd, &env) {
+        Ok(body) => Ok((line(&body), 0)),
+        Err(e) => Err((e, 2)),
+    }
+}
+
+fn schema(name: &str) -> Outcome {
+    let path = format!("schemas/{name}.schema.json");
+    let bytes =
+        af_install::asset_bytes(&path).ok_or_else(|| (format!("{path} is not embedded"), 1))?;
+    let schema: Value = serde_json::from_slice(bytes).map_err(|e| (format!("{path}: {e}"), 1))?;
+    Ok((
+        line(&json!({
+            "name": name,
+            "path": path,
+            "sha256": af_core::ledger::sha256_hex(bytes),
+            "schema": schema,
+        })),
+        0,
+    ))
+}
+
+/// The registered hook entry point. The hook bodies (adapter normalize →
+/// judge → decision_out) arrive with the boundary-hooks PR; until then a
+/// hook reads its payload and allows (exit 0 — a hook never deadlocks the
+/// host, #203).
+fn hook() -> Outcome {
+    let mut payload = Vec::new();
+    let _ = io::stdin().lock().take(16 << 20).read_to_end(&mut payload);
+    let is_object = serde_json::from_slice::<Value>(&payload).is_ok_and(|v| v.is_object());
+    if !is_object {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "af hook: hook payload is not a JSON object"
+        );
+    }
+    Ok((String::new(), 0))
+}
+
+/// `install` run by the installed binary is handed to the recorded kit
+/// origin (#368): an installation never reinstalls itself.
+fn delegate_install(record: &af_install::kitjson::KitRecord, args: &[String]) -> Outcome {
+    let kind = record.str_at("kit_origin", "kind").unwrap_or("");
+    let path = record.str_at("kit_origin", "path").unwrap_or("");
+    let unavailable = |why: &str| {
+        Err((
+            format!(
+                "the recorded kit origin {path:?} {why}; run `agent-flow-kit install` from the \
+                 origin (install.sh or npm) again — nothing was written"
+            ),
+            2,
+        ))
+    };
+    if kind == "ephemeral" {
+        return unavailable("is an ephemeral (npx) copy");
+    }
+    let mut file = match af_install::fsutil::open_nofollow(Path::new(path)) {
+        Ok(file) => file,
+        Err(_) => return unavailable("is not available"),
+    };
+    // The origin is kit-owned: its bytes must still be the recorded ones and
+    // its version must not be below the installed kit (§4.2, §32.6).
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err()
+        || Some(af_core::ledger::sha256_hex(&bytes).as_str())
+            != record.str_at("kit_origin", "sha256")
+    {
+        return unavailable("no longer holds the recorded bytes");
+    }
+    let origin_version = record
+        .str_at("kit_origin", "version")
+        .and_then(inst::version_key);
+    let installed_version = inst::version_key(record.version());
+    if origin_version.is_none() || origin_version < installed_version {
+        return unavailable("is older than the installed kit (or has no recorded version)");
+    }
+    let same = std::fs::metadata("/proc/self/exe")
+        .ok()
+        .zip(file.metadata().ok())
+        .is_some_and(|(a, b)| {
+            use std::os::unix::fs::MetadataExt;
+            a.dev() == b.dev() && a.ino() == b.ino()
+        });
+    if same || !file.metadata().is_ok_and(|m| m.is_file()) {
+        return unavailable("is not a separate origin binary");
+    }
+    let mut argv: Vec<OsString> = vec!["install".into()];
+    argv.extend(args.iter().map(OsString::from));
+    let error = exec_fd(&file, &OsString::from(path), &argv);
+    Err((format!("cannot run the kit origin {path}: {error}"), 1))
+}
+
+/// `af install` (packaging r1 §5.1). Its stdout/stderr come from the
+/// transaction report.
+fn install(args: &[String]) -> Outcome {
+    let opts = match inst::parse(args) {
+        Ok(Parsed::Help) => return Ok((inst::USAGE.to_owned(), 0)),
+        Ok(Parsed::Run(opts)) => opts,
+        Err(e) => return Err((format!("install: {e}"), 2)),
+    };
+    match af_install::self_installation() {
+        Some(af_install::kitjson::Installed::Present(record))
+            if af_install::launcher::running_installed(&record) =>
+        {
+            return delegate_install(&record, args);
+        }
+        Some(_) => {
+            return Err((
+                "install: this installed binary cannot read its installation record; run \
+                 `agent-flow-kit install --recover` from the origin (install.sh or npm) — nothing \
+                 was written"
+                    .to_owned(),
+                2,
+            ));
+        }
+        None => {}
+    }
+    let cwd = cwd()?;
+    let exe =
+        std::fs::read_link("/proc/self/exe").map_err(|e| (format!("/proc/self/exe: {e}"), 1))?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let bytes = std::fs::read("/proc/self/exe").map_err(|e| (format!("/proc/self/exe: {e}"), 1))?;
+    let origin = inst::Origin {
+        path: &exe,
+        bytes: &bytes,
+        version: VERSION,
+    };
+    let env = af_install::state_root::Env::from_process();
+    let outcome = inst::install(&opts, &cwd, &env, &origin);
+    let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
+    if outcome.code == 0 {
+        Ok((outcome.stdout, 0))
+    } else {
+        let _ = io::stdout().lock().write_all(outcome.stdout.as_bytes());
+        Err((String::new(), outcome.code))
     }
 }
 
@@ -195,20 +504,244 @@ fn continue_run(run: &str) -> Outcome {
     Err(("ledger tail kept moving; nothing appended".to_owned(), 1))
 }
 
+fn aborted_record(run: &str) -> Map<String, Value> {
+    let uid = rustix::process::getuid().as_raw();
+    // The principal derivation of design §13 arrives with the start PR; a CI
+    // environment is recorded as such, everything else as the human at the
+    // terminal (the CLI cannot see a chat session).
+    let ci = std::env::var_os("CI").is_some_and(|v| !v.is_empty());
+    let (kind, channel) = if ci { ("ci", "ci") } else { ("human", "chat") };
+    let record = json!({
+        "ts": now_rfc3339(),
+        "type": "run.aborted",
+        "run": run,
+        "actor": {"kind": "controller", "user": {"uid": uid}},
+        "payload": {
+            "authorized_by": {"kind": kind, "channel": channel},
+            "recorded_by": {"kind": "controller"},
+        },
+        "schema": af_core::record::SCHEMA,
+    });
+    match record {
+        Value::Object(map) => map,
+        _ => unreachable!("built as an object"),
+    }
+}
+
+/// Whether `records` allocate the checkout `top` to their run as a live
+/// workspace (`ws.allocated{path}` without a later `ws.released`) — the
+/// checkout ↔ run projection of the ledger (design §5, INV-7·8).
+fn run_owns_checkout(records: &[af_core::ledger::Record], top: &Path) -> bool {
+    use af_core::record::Payload;
+    let mut live: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for record in records {
+        match &record.payload {
+            Payload::WsAllocated(ws) => {
+                let path =
+                    std::fs::canonicalize(&ws.path).unwrap_or_else(|_| ws.path.clone().into());
+                live.push((ws.ws.clone(), path));
+            }
+            Payload::WsReleased(ws) => live.retain(|(id, _)| *id != ws.ws),
+            _ => {}
+        }
+    }
+    live.iter().any(|(_, path)| path == top)
+}
+
+/// Release the claim; one that is already gone is released (concurrent
+/// aborts, #371 — multi r1: idempotent).
+fn release_claim(claim: &Path) -> Result<bool, (String, u8)> {
+    match std::fs::remove_file(claim) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err((format!("cannot release the claim: {e}"), 1)),
+    }
+}
+
+/// `abort --run <id>` (design §6·§14.1; the origin path of §20.2 PR 4).
+///
+/// From the leader any run of the repository may be aborted; from a linked
+/// checkout only the run the ledger allocates that checkout to (#371·#372,
+/// INV-8) — anything else is refused before any write. A readable ledger
+/// whose run has not ended gets `run.aborted`; a damaged ledger is never
+/// modified (INV-6): its bytes are kept as `ledger.corrupt.jsonl` and the
+/// sidecar terminal marker `aborted.json{last_valid_hash}` is written. All of
+/// it, including releasing the claim `.agent-flow/runs/<id>/active`, happens
+/// under the run lock, so concurrent aborts record once and both succeed.
+fn abort(run: &str) -> Outcome {
+    let cwd = cwd()?;
+    let location = af_git::locate(&cwd).map_err(|e| (format!("{e}"), 2))?;
+    let common = location.common.clone();
+    let leader = af_install::target::leader_of(&common).ok_or_else(|| {
+        (
+            format!("{}: unsupported repository layout", common.display()),
+            2,
+        )
+    })?;
+    let claim = leader
+        .join(".agent-flow")
+        .join("runs")
+        .join(run)
+        .join("active");
+    let foreign = || {
+        Err((
+            format!(
+                "run {run} is not the run of this checkout ({}); abort it from the leader \
+                 checkout {} — nothing was written",
+                location.top.display(),
+                leader.display()
+            ),
+            2,
+        ))
+    };
+    let dir = match RunDir::open(&common, run) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if location.linked {
+                return foreign();
+            }
+            if std::fs::symlink_metadata(&claim).is_err() {
+                return Err((format!("no such run: {run}"), 2));
+            }
+            let released = release_claim(&claim)?;
+            return Ok((
+                line(
+                    &json!({"run": run, "action": "claim_released", "appended": [], "claim_released": released}),
+                ),
+                0,
+            ));
+        }
+        Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
+    };
+    if location.linked {
+        let bytes = dir
+            .read_ledger()
+            .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+        if !run_owns_checkout(&af_core::read(&bytes, run).ledger.records, &location.top) {
+            return foreign();
+        }
+    }
+    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let bytes = dir
+        .read_ledger()
+        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+    let read = af_core::read(&bytes, run);
+    let mut appended = Vec::new();
+    let action = if read.error.is_some() {
+        if dir.has("aborted.json") {
+            "already_aborted"
+        } else {
+            if !dir.has("ledger.corrupt.jsonl") {
+                dir.write_sidecar(&lock, "ledger.corrupt.jsonl", &bytes)
+                    .map_err(|e| (format!("cannot archive the ledger: {e}"), 1))?;
+            }
+            let marker = json!({
+                "run": run,
+                "last_valid_hash": read.ledger.tail_hash(),
+                "valid_records": read.ledger.records.len(),
+                "corrupt": true,
+                "archive": "ledger.corrupt.jsonl",
+                "ts": now_rfc3339(),
+            });
+            dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
+                .map_err(|e| (format!("cannot write aborted.json: {e}"), 1))?;
+            "marker_written"
+        }
+    } else if read
+        .ledger
+        .records
+        .last()
+        .is_some_and(|r| r.kind == "run.done" || r.kind == "run.aborted")
+    {
+        "already_ended"
+    } else {
+        match dir.append_locked(&lock, aborted_record(run), read.ledger.tail_hash()) {
+            Ok(seq) => {
+                appended.push(seq);
+                "recorded"
+            }
+            Err(AppendError::Conflict) => {
+                return Err((
+                    "the ledger changed under the run lock; nothing appended".to_owned(),
+                    1,
+                ));
+            }
+            Err(AppendError::Io(e)) => return Err((format!("cannot append: {e}"), 1)),
+        }
+    };
+    let released = release_claim(&claim)?;
+    drop(lock);
+    Ok((
+        line(
+            &json!({"run": run, "action": action, "appended": appended, "claim_released": released}),
+        ),
+        0,
+    ))
+}
+
 fn run(command: &Command) -> Outcome {
     match command {
         Command::Replay(run) => replay(run),
         Command::Continue(run) => continue_run(run),
         Command::Decl(command) => decl::run(command),
+        Command::Abort(run) => abort(run),
+        Command::LauncherAsBare(word) => launcher_as_bare(word),
+        Command::Install(args) => install(args),
+        Command::Status => status(),
+        Command::Schema(name) => schema(name),
+        Command::Hook => hook(),
+        Command::Host(command) => host::run(command),
         other => Ok((stub(other), 0)),
     }
 }
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args_os()
+    let raw: Vec<OsString> = std::env::args_os().collect();
+    let argv0 = raw.first().cloned().unwrap_or_else(|| OsString::from("af"));
+    let args: Vec<String> = raw
+        .iter()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    if relayable(&args) {
+        let relay = match std::env::current_dir() {
+            Ok(cwd) => af_install::relay(&cwd),
+            Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
+        };
+        let (word, why) = match relay {
+            af_install::Relay::Here => ("", String::new()),
+            af_install::Relay::Exec(file, path) => {
+                let error = exec_fd(&file, &argv0, &raw[1..]);
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af: cannot run {}: {error}",
+                    path.display()
+                );
+                return ExitCode::from(1);
+            }
+            af_install::Relay::NotFound(why) => ("found", why),
+            af_install::Relay::Unverified(why) => ("verified", why),
+        };
+        if !word.is_empty() {
+            if args[0] == "hook" {
+                // A hook never blocks the host on an integrity failure (#203,
+                // §14.1 v2.10.4): no judgement, exit 0, one stderr line.
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af hook: installation could not be {word} ({why}); no judgement made — see `af status` (hook_integrity)"
+                );
+                return ExitCode::SUCCESS;
+            }
+            if !RECOVERY.contains(&args[0].as_str()) {
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af: installation could not be {word}: {why} (only `status`, `abort` and \
+                     `install` run; repair with `af install` or `af install --recover`)"
+                );
+                return ExitCode::from(2);
+            }
+        }
+    }
     let Some(command) = parse(&args) else {
         let mut stderr = io::stderr().lock();
         let shown = args.join(" ");
@@ -228,7 +761,9 @@ fn main() -> ExitCode {
             }
         }
         Err((message, code)) => {
-            let _ = writeln!(io::stderr().lock(), "af: {message}");
+            if !message.is_empty() {
+                let _ = writeln!(io::stderr().lock(), "af: {message}");
+            }
             ExitCode::from(code)
         }
     }
@@ -272,8 +807,11 @@ mod tests {
             &["-V"][..],
             &["kit", "assets"][..],
             &["boundary", "--dump"][..],
-            &["install"][..],
-            &["status"][..],
+            &["status", "--all"][..],
+            &["hook", "unknown-hook"][..],
+            &["hook", "spool-command-run", "--host", "vim"][..],
+            &["plan", "schema", "x"][..],
+            &["start"][..],
             &["replay"][..],
             &["replay", "--run"][..],
             &["continue", "--run", "0192F3A4-5B6C-7000-8000-000000000001"][..],
@@ -282,6 +820,32 @@ mod tests {
             &["replay", "--run", ID, "--run", ID][..],
         ] {
             assert!(parse(&words(rejected)).is_none(), "{rejected:?}");
+        }
+    }
+
+    #[test]
+    fn install_entry_points_and_relay_classes() {
+        assert!(
+            matches!(parse(&words(&["install", "--ci"])), Some(Command::Install(a)) if a == ["--ci"])
+        );
+        assert!(
+            matches!(parse(&words(&["run", "install", "--root", "x"])), Some(Command::Install(a)) if a == ["--root", "x"])
+        );
+        assert!(
+            matches!(parse(&words(&["./p", "--ci"])), Some(Command::Install(a)) if a == ["--root", "./p", "--ci"])
+        );
+        assert!(matches!(parse(&words(&["status"])), Some(Command::Status)));
+        assert!(!relayable(&words(&["install"])));
+        assert!(!relayable(&words(&["run", "install"])));
+        assert!(!relayable(&words(&["--version"])));
+        assert!(relayable(&words(&["status"])));
+        assert!(relayable(&words(&["frobnicate"])));
+        assert_eq!(HOOK_NAMES.len(), af_install::claude::HOOKS.len());
+        for (name, hook) in HOOK_NAMES.iter().zip(af_install::claude::HOOKS.iter()) {
+            assert_eq!(*name, hook.name);
+        }
+        for verb in af_boundary::LIFECYCLE_EXEMPT {
+            assert!(KNOWN.contains(&verb));
         }
     }
 

@@ -1,0 +1,145 @@
+//! HOME and the user state root (packaging r1 §4.7 판정표, #315).
+//!
+//! Install-root discovery never needs HOME (it is the git common dir);
+//! HOME only locates the user state root used by `start` and refuses
+//! HOME itself as a project.
+
+use std::path::{Path, PathBuf};
+
+pub const HOME_UNDETERMINED: &str = "home directory could not be determined";
+pub const STATE_ROOT_RELATIVE: &str = "AGENT_FLOW_STATE_ROOT must be an absolute path";
+
+/// The environment inputs of the judgement (read once by the caller).
+#[derive(Clone, Debug, Default)]
+pub struct Env {
+    pub home: Option<String>,
+    pub xdg_state_home: Option<String>,
+    pub state_root: Option<String>,
+    /// `PATH`, the toolchain and provider candidate search path.
+    pub path: Option<String>,
+}
+
+impl Env {
+    pub fn from_process() -> Env {
+        let var = |name: &str| std::env::var_os(name).map(|v| v.to_string_lossy().into_owned());
+        Env {
+            home: var("HOME"),
+            xdg_state_home: var("XDG_STATE_HOME"),
+            state_root: var("AGENT_FLOW_STATE_ROOT"),
+            path: var("PATH"),
+        }
+    }
+}
+
+/// The passwd home of `uid` from `passwd` text (`/etc/passwd` format).
+pub fn passwd_home(passwd: &str, uid: u32) -> Option<PathBuf> {
+    passwd.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split(':').collect();
+        (fields.len() >= 7 && fields[2].parse::<u32>().ok() == Some(uid))
+            .then(|| PathBuf::from(fields[5]))
+            .filter(|p| p.is_absolute())
+    })
+}
+
+fn process_passwd_home() -> Option<PathBuf> {
+    let text = std::fs::read_to_string("/etc/passwd").ok()?;
+    passwd_home(&text, rustix::process::getuid().as_raw())
+}
+
+/// HOME: `HOME` when absolute, the passwd home when unset or empty, and
+/// "cannot be determined" for a relative value or a failed lookup.
+pub fn home_with(env: &Env, passwd: impl FnOnce() -> Option<PathBuf>) -> Result<PathBuf, String> {
+    match env.home.as_deref() {
+        None | Some("") => passwd().ok_or_else(|| HOME_UNDETERMINED.to_owned()),
+        Some(value) if Path::new(value).is_absolute() => Ok(PathBuf::from(value)),
+        Some(_) => Err(HOME_UNDETERMINED.to_owned()),
+    }
+}
+
+pub fn home(env: &Env) -> Result<PathBuf, String> {
+    home_with(env, process_passwd_home)
+}
+
+/// `AGENT_FLOW_STATE_ROOT` → `$XDG_STATE_HOME/agent-flow` → `$HOME/.local/state/agent-flow`.
+pub fn state_root_with(
+    env: &Env,
+    passwd: impl FnOnce() -> Option<PathBuf>,
+) -> Result<PathBuf, String> {
+    if let Some(value) = env.state_root.as_deref().filter(|v| !v.is_empty()) {
+        return if Path::new(value).is_absolute() {
+            Ok(PathBuf::from(value))
+        } else {
+            Err(STATE_ROOT_RELATIVE.to_owned())
+        };
+    }
+    if let Some(value) = env
+        .xdg_state_home
+        .as_deref()
+        .filter(|v| Path::new(v).is_absolute())
+    {
+        return Ok(Path::new(value).join("agent-flow"));
+    }
+    Ok(home_with(env, passwd)?.join(".local/state/agent-flow"))
+}
+
+pub fn state_root(env: &Env) -> Result<PathBuf, String> {
+    state_root_with(env, process_passwd_home)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(home: Option<&str>, xdg: Option<&str>, root: Option<&str>) -> Env {
+        Env {
+            home: home.map(str::to_owned),
+            xdg_state_home: xdg.map(str::to_owned),
+            state_root: root.map(str::to_owned),
+            path: None,
+        }
+    }
+
+    #[test]
+    fn judgement_table() {
+        let pw = || Some(PathBuf::from("/pw"));
+        let none = || None;
+        let root = |e: Env, p: fn() -> Option<PathBuf>| state_root_with(&e, p);
+        assert_eq!(
+            root(env(Some("/h"), None, None), pw),
+            Ok("/h/.local/state/agent-flow".into())
+        );
+        assert_eq!(
+            root(env(Some(""), None, None), pw),
+            Ok("/pw/.local/state/agent-flow".into())
+        );
+        assert_eq!(
+            root(env(None, None, None), none),
+            Err(HOME_UNDETERMINED.into())
+        );
+        assert_eq!(
+            root(env(Some("rel"), None, None), pw),
+            Err(HOME_UNDETERMINED.into())
+        );
+        assert_eq!(
+            root(env(Some("/h"), Some("rel"), None), pw),
+            Ok("/h/.local/state/agent-flow".into())
+        );
+        assert_eq!(
+            root(env(Some("/h"), Some("/x"), None), pw),
+            Ok("/x/agent-flow".into())
+        );
+        assert_eq!(
+            root(env(None, None, Some("rel")), pw),
+            Err(STATE_ROOT_RELATIVE.into())
+        );
+        assert_eq!(root(env(None, None, Some("/s")), none), Ok("/s".into()));
+    }
+
+    #[test]
+    fn passwd_lookup_by_uid() {
+        let text = "root:x:0:0:root:/root:/bin/sh\nu:x:1000:1000::/home/u:/bin/sh\nbad:x:7:7::rel:/bin/sh\n";
+        assert_eq!(passwd_home(text, 1000), Some("/home/u".into()));
+        assert_eq!(passwd_home(text, 7), None);
+        assert_eq!(passwd_home(text, 42), None);
+    }
+}

@@ -1,0 +1,22 @@
+# Built-in profile `spring` (stage 1a catalogue; packaging r1 §4.5, P15: no
+# architecture-lint gate). Project-specific values go in
+# `.agent-flow/profiles/spring.local.yaml`, never in this file: install
+# refreshes it. Reviewer model and effort are not pinned here (#282).
+id: spring
+description: "Spring Boot service (Gradle wrapper)."
+branching:
+  strategy: trunk
+  base: main
+  integration: main
+  naming:
+    prefix: "feat/"
+pr:
+  target_branch: main
+  merge_strategy: squash
+gates:
+  - id: test
+    command: ["./gradlew", test]
+    required: true
+    phase: pre-push
+test_paths:
+  - "**/src/test/**"

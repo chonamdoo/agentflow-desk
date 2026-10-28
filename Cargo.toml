@@ -15,6 +15,7 @@ af-boundary = { path = "crates/af-boundary" }
 af-core = { path = "crates/af-core" }
 af-decl = { path = "crates/af-decl" }
 af-git = { path = "crates/af-git" }
+af-host = { path = "crates/af-host" }
 af-install = { path = "crates/af-install" }
 include_dir = "=0.7.4"
 # Pure crates; af-core takes them without default features (packaging r1 §6.2).

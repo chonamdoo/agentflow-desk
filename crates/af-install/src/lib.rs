@@ -1,12 +1,107 @@
-//! Project installation (packaging r1 §5.1) and the embedded kit assets
+//! Project installation (packaging r1 §4–§5) and the embedded kit assets
 //! (packaging r1 §6.3–§6.4).
 //!
 //! The whole `assets/` tree of the source repository is embedded in the
-//! binary; nothing outside it is. The installation transaction arrives in
-//! later stage-1 PRs.
+//! binary; nothing outside it is. `install` is the transaction of §5.1;
+//! `launcher` judges and verifies the installed binary for the origin
+//! relay (§4.2); `status` is the read-only report that also runs from the
+//! origin when the installation is missing or damaged.
 #![forbid(unsafe_code)]
 
+pub mod active;
+pub mod claude;
+pub mod exclude;
+pub mod frontmatter;
+pub mod fsutil;
+pub mod install;
+pub mod kitjson;
+pub mod launcher;
+pub mod records;
+pub mod skills;
+pub mod state_root;
+pub mod status;
+pub mod target;
+pub mod toolchain;
+
+use std::fs::File;
+use std::path::{Path, PathBuf};
+
 use include_dir::{Dir, DirEntry, include_dir};
+
+use kitjson::{Installed, KitRecord, Layout};
+
+/// The installation whose `kit/bin/af` this process runs, if any: the
+/// record next to the executable (`None` when this is not a kit binary).
+pub fn self_installation() -> Option<Installed> {
+    let exe = std::fs::read_link("/proc/self/exe").ok()?;
+    let bin = exe.parent()?;
+    let kit = bin.parent()?;
+    if bin.file_name()? != "bin" || kit.file_name()? != "kit" || exe.file_name()? != "af" {
+        return None;
+    }
+    let json = kit.join("kit.json");
+    match fsutil::read_regular(&json) {
+        Ok(None) => Some(Installed::Damaged(
+            "kit.json is missing next to the installed binary".into(),
+        )),
+        Ok(Some(bytes)) => Some(match KitRecord::parse(&bytes) {
+            Ok(record) => Installed::Present(record),
+            Err(e) => Installed::Damaged(format!("kit.json: {e}")),
+        }),
+        Err(e) => Some(Installed::Damaged(format!("kit.json: {e}"))),
+    }
+}
+
+/// What a command other than the self-handled ones does (packaging r1
+/// §4.2, design §14.1 v2.10.4).
+pub enum Relay {
+    /// This process is the installed binary and it verifies: run here.
+    Here,
+    /// Execute the verified installed binary through this fd.
+    Exec(File, PathBuf),
+    /// No installation was found (outside a repository, or not installed).
+    NotFound(String),
+    /// The installation is damaged or does not verify — including the
+    /// installed binary called directly (same fd checks, never the inode
+    /// alone).
+    Unverified(String),
+}
+
+pub fn relay(cwd: &Path) -> Relay {
+    if let Some(own) = self_installation() {
+        return match own {
+            // One fd: the file verify_binary() opened and checked must be the
+            // inode this process executes (no second open in between).
+            Installed::Present(record) => match launcher::verify_binary(&record) {
+                Ok(file) if launcher::is_running(&file) => Relay::Here,
+                Ok(_) => {
+                    Relay::Unverified("this binary is not the recorded installed binary".into())
+                }
+                Err(why) => Relay::Unverified(why),
+            },
+            Installed::Damaged(why) => Relay::Unverified(why),
+            Installed::Missing => Relay::Unverified("kit.json is missing".into()),
+        };
+    }
+    let common = match af_git::common_dir(cwd) {
+        Ok(c) => c,
+        Err(e) => return Relay::NotFound(e.to_string()),
+    };
+    let Some(leader) = target::leader_of(&common) else {
+        return Relay::NotFound(format!(
+            "{}: unsupported repository layout",
+            common.display()
+        ));
+    };
+    match kitjson::read(&Layout::new(&leader, &common)) {
+        Installed::Missing => Relay::NotFound(format!("no installation in {}", leader.display())),
+        Installed::Damaged(why) => Relay::Unverified(why),
+        Installed::Present(record) => match launcher::verify_binary(&record) {
+            Ok(file) => Relay::Exec(file, record.binary_path()),
+            Err(why) => Relay::Unverified(why),
+        },
+    }
+}
 
 /// The embedded `assets/` tree.
 pub static ASSETS: Dir<'static> = include_dir!("$CARGO_MANIFEST_DIR/../../assets");

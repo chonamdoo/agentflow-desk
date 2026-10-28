@@ -9,7 +9,12 @@ publish.workspace = true
 repository.workspace = true
 
 [dependencies]
+af-boundary.workspace = true
+af-core.workspace = true
+af-git.workspace = true
 include_dir.workspace = true
+rustix = { workspace = true, features = ["std", "fs", "process"] }
+serde_json = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "agent-flow/handoff/1",
+  "title": "agent-flow handoff",
+  "description": "The handoff an attempt leaves for the next session or attempt. It is advice for the next reader, never evidence of completion.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "summary", "done", "next"],
+  "properties": {
+    "schema": {"const": 1},
+    "summary": {"type": "string", "minLength": 1, "maxLength": 2000},
+    "done": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "maxLength": 500}
+    },
+    "next": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "maxLength": 500}
+    },
+    "open_questions": {
+      "type": "array",
+      "items": {"type": "string", "minLength": 1, "maxLength": 500}
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["text", "status"],
+        "properties": {
+          "text": {"type": "string", "minLength": 1, "maxLength": 500},
+          "status": {"enum": ["active", "superseded"]}
+        }
+      }
+    },
+    "final": {"type": "boolean"}
+  }
+}
