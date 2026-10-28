@@ -319,7 +319,8 @@ def test_cost_call_is_prerecorded_before_spawn_and_null_when_unobserved(af_bin: 
     run.add(gh.tree(lf.SHA_B), lf.edge_taken(run.active(), "exited", "verify", run.next_invocation()),
             gh.verify(lf.SHA_B))
     run.decision()
-    run.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), gh.spec_met(lf.SHA_B))
+    run.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), gh.spec_met(lf.SHA_B),
+            gh.integrity(lf.SHA_B))
     assert run.decision() == {"decision": "done"}
     calls = [r["payload"] for r in run.records() if r["type"] == "cost.call"]
     closed = {c["call_id"] for c in calls if c["status"] != "incomplete"}
@@ -328,3 +329,37 @@ def test_cost_call_is_prerecorded_before_spawn_and_null_when_unobserved(af_bin: 
     assert last.index("run.done") > max(i for i, r in enumerate(run.records())
                                         if r["type"] == "cost.call" and r["payload"]["status"] == "unobserved")
     assert all(c[k] is None for c in calls if c["status"] == "unobserved" for k in USAGE_FIELDS)
+
+
+
+def test_host_call_of_a_bound_attempt_is_observed_from_its_transcript(af_bin: Path, tmp_path: Path):
+    """원장 #260 — 유지(미관측은 null, 관측 가능하면 transcript로 채운다) — 설계 §16.2 v2.10.14(PR 11 리뷰 M8·Codex 6): bind hook이 받은 host `transcript_path`가 그 attempt의 binding에 있으면 attempt 종료 시 `cost.call(kind=host)`를 창 `[attempt.reserved.ts, 확정 시각)`의 transcript usage로 `observed_from_transcript` 확정한다(읽기만·복사 없음); 경로가 없으면 `unobserved`·null."""
+    import datetime
+    import boundary_helpers as bh
+    import start_helpers as sh
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    reserved = sh.of_type(rp, run, "attempt.reserved")[-1]
+    at = datetime.datetime.strptime(reserved["ts"][:19], "%Y-%m-%dT%H:%M:%S") + datetime.timedelta(milliseconds=1)
+    stamp = at.strftime("%Y-%m-%dT%H:%M:%S.001Z")
+    transcript = _write(tmp_path / "session.jsonl", [_assistant("msg_w", stamp, _usage(11, 22, 33, 44))])
+    before = transcript.read_bytes()
+    payload = bh.post_bash(f"af continue --run {run}", ws, "sess-cost", stdout=plain.stdout)
+    payload["transcript_path"] = str(transcript)
+    assert bh.hook(rp, "bind-host-worktree", payload, cwd=ws).returncode == 0
+    take = sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", cwd=rp.leader)
+    assert take.returncode == 0, take.stdout + take.stderr
+    calls = [r["payload"] for r in sh.of_type(rp, run, "cost.call")
+             if r["payload"]["kind"] == "host" and r["payload"]["attempt"] == reserved["payload"]["attempt"]
+             and r["payload"]["status"] != "incomplete"]
+    assert len(calls) == 1, calls
+    call = calls[0]
+    assert call["status"] == "observed_from_transcript"
+    assert call["model_observed"] == "claude-opus-4-1" and call["model_requested"] is None
+    assert (call["input_tokens"], call["cache_creation_input_tokens"], call["cache_read_input_tokens"],
+            call["output_tokens"]) == (11, 22, 33, 44)
+    assert transcript.read_bytes() == before
+    assert str(transcript).encode() not in sh.ledger_path(rp, run).read_bytes()
