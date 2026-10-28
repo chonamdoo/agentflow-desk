@@ -135,7 +135,7 @@ def test_project_profile_copy_wins_over_the_catalog_and_falls_back_when_absent(a
     copy.unlink()
     fallback = dh.ok(dh.af(af_bin, "decl", "profile", "generic", cwd=root))
     assert fallback["source"] == "catalog" and fallback["digest"] == catalog["digest"]
-    assert fallback["profile"]["pr"] == {"merge_strategy": "rebase"}
+    assert fallback["profile"]["pr"] == {**catalog["profile"].get("pr", {}), "merge_strategy": "rebase"}
 
 
 # --- R14 V28 skill declarations -------------------------------------------------

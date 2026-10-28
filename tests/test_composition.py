@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 import decl_helpers as dh
+import install_helpers as ih
 
 KEY_RULE = "YAML mapping keys must be strings; merges are unsupported"
 
@@ -89,7 +90,8 @@ def test_shipped_yaml_passes_the_strict_loader(af_bin, repo: Path, tmp_path: Pat
     Every embedded ``*.yaml``/``*.yml`` asset loads through the strict loader,
     and every catalog profile also passes the profile schema.
     """
-    listing = dh.af(af_bin, "kit", "assets", "--list", cwd=tmp_path)
+    # `kit assets --list` is relayed to the installation (design §14.1 v2.10.4).
+    listing = dh.af(af_bin, "kit", "assets", "--list", cwd=ih.install_repo(af_bin, tmp_path / "leader"))
     assert listing.returncode == 0, listing.stderr
     shipped = [p for p in listing.stdout.splitlines() if p.endswith((".yaml", ".yml"))]
     assert "profiles/generic.yaml" in shipped

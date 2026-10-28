@@ -148,6 +148,16 @@ impl KitRecord {
     pub fn str_at(&self, outer: &str, key: &str) -> Option<&str> {
         self.value.get(outer)?.get(key)?.as_str()
     }
+    /// The pinned absolute path of host toolchain entry `name` (§13 (ii)).
+    pub fn toolchain_path(&self, name: &str) -> Option<PathBuf> {
+        let path = self
+            .value
+            .get("toolchain")?
+            .get(name)?
+            .get("path")?
+            .as_str()?;
+        Path::new(path).is_absolute().then(|| PathBuf::from(path))
+    }
 }
 
 /// How the install state of a repository reads.

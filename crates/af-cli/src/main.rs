@@ -7,8 +7,9 @@
 //! `install` (also `run install` and the `af <dir>` shorthand), `status`,
 //! `plan schema`, `handoff schema`, the five registered `hook <name>` entry
 //! points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
-//! read-only host adapter views `af host …` (design §8.2) and declaration
-//! views `af decl check|profile|stacks` (design §6 G-P15). Arguments match
+//! read-only host adapter views `af host …` (design §8.2), declaration
+//! views `af decl check|profile|stacks` (design §6 G-P15) and `stack detect`
+//! (design §7.1). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -22,6 +23,7 @@
 mod decl;
 mod hook;
 mod host;
+mod stack;
 mod store;
 
 use std::ffi::OsString;
@@ -48,7 +50,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af host collect --host <h> [--exit-code N|--signal N] \
                      | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
-                     | af decl stacks";
+                     | af decl stacks | af stack detect [--json] [--max-depth N]";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
@@ -130,6 +132,7 @@ enum Command {
     Hook(String, Option<String>),
     Host(host::HostCommand),
     Decl(decl::DeclCommand),
+    StackDetect(Vec<String>),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -197,6 +200,7 @@ fn parse(args: &[String]) -> Option<Command> {
             w.get(3).map(|h| (*h).to_owned()),
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
+        ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
         ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         _ => None,
     }
@@ -727,6 +731,7 @@ fn run(command: &Command) -> Outcome {
         Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
         Command::Host(command) => host::run(command),
         Command::Decl(command) => decl::run(command),
+        Command::StackDetect(args) => stack::detect_command(args),
         other => Ok((stub(other), 0)),
     }
 }
