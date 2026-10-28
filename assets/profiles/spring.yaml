@@ -3,7 +3,6 @@
 # `.agent-flow/profiles/spring.local.yaml`, never in this file: install
 # refreshes it. Reviewer model and effort are not pinned here (#282).
 id: spring
-description: "Spring Boot service (Gradle wrapper)."
 branching:
   strategy: trunk
   base: main

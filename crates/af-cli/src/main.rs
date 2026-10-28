@@ -5,7 +5,8 @@
 //! ledger half of `continue --run <id>` (it records `run.blocked`;
 //! observation, render and approval arrive with later stage-1 PRs),
 //! `install` (also `run install` and the `af <dir>` shorthand), `status`,
-//! `plan schema`, `handoff schema`, the registered `hook <name>` entry
+//! `plan schema`, `handoff schema`, the read-only declaration views
+//! `af decl check|profile|stacks` (design §6 G-P15), the registered `hook <name>` entry
 //! points (their bodies arrive with the boundary-hooks PR) and `sandbox
 //! probe|exec` (PR 8, relayed like every non-self-handled command). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
@@ -18,6 +19,7 @@
 //! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
+mod decl;
 mod host;
 mod sandbox_cmd;
 mod store;
@@ -45,17 +47,19 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af host normalize|capabilities --host <claude|generic> \
                      | af host collect --host <h> [--exit-code N|--signal N] \
                      | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
-                     | af sandbox probe | af sandbox exec ...";
+                     | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
+                     | af decl stacks | af sandbox probe | af sandbox exec ...";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 35] = [
+const KNOWN: [&str; 36] = [
     "abort",
     "boundary",
     "cancel",
     "composition",
     "continue",
     "cost",
+    "decl",
     "doctor",
     "export",
     "fsck",
@@ -119,6 +123,7 @@ enum Command {
     LauncherAsBare(String),
     Replay(String),
     Continue(String),
+    Decl(decl::DeclCommand),
     Abort(String),
     Install(Vec<String>),
     Status,
@@ -181,6 +186,7 @@ fn parse(args: &[String]) -> Option<Command> {
         }
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
         ["continue", "--run", id] if is_uuidv7(id) => Some(Command::Continue((*id).to_owned())),
+        ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         ["abort", "--run", id] if is_uuidv7(id) => Some(Command::Abort((*id).to_owned())),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
@@ -680,6 +686,7 @@ fn run(command: &Command) -> Outcome {
     match command {
         Command::Replay(run) => replay(run),
         Command::Continue(run) => continue_run(run),
+        Command::Decl(command) => decl::run(command),
         Command::Abort(run) => abort(run),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
