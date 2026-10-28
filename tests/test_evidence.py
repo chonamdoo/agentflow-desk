@@ -309,7 +309,7 @@ def test_a_new_commit_at_done_unmet_routes_back_through_verify(af_bin: Path, tmp
     assert run.replay()[1]["final"] == {"decision": "verify", "sha": lf.SHA_C, "stacks": ["default"]}
     assert run.replay()[0] == 0, run.replay()
     run.add(gh.verify(lf.SHA_C))
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C),
             gh.integrity(lf.SHA_C))
     assert run.decision() == {"decision": "done"}
