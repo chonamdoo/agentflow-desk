@@ -69,7 +69,7 @@ def test_gate_mapping_rejects_unknown_keys(af_bin, tmp_path: Path, source, extra
     The installed profile, its ``.local.yaml`` override and a
     ``gate_variants[i]`` entry follow the same rule.
     """
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     profiles = root / ".agent-flow" / "profiles"
     gate = "".join(f"    {k}: {v}\n" for k, v in extra.items())
     one = "  - id: verify\n    command: [pytest, -q]\n" + gate
@@ -102,7 +102,7 @@ def test_gate_mapping_rejects_non_string_keys(af_bin, tmp_path: Path, key):
 @pytest.mark.parametrize("source", ["installed", "override"])
 def test_gate_mappings_preserve_supported_fields(af_bin, tmp_path: Path, source):
     """원장 #325 — 유지(지원 7개 키의 값은 그대로 반영)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     profiles = root / ".agent-flow" / "profiles"
     gate = ("gates:\n  - id: verify\n    command: [pytest, -q]\n    required: false\n    phase: pre-push\n"
             "    timeout_s: 1800\n    execution: ci\n    ci_check: pytest\n")
@@ -132,7 +132,7 @@ def test_gate_ids_are_unique_and_commands_are_non_empty_argv(af_bin, tmp_path: P
 
 def test_unused_gate_variant_with_unknown_keys_is_rejected_even_when_local_gates_replace_it(af_bin, tmp_path: Path):
     """원장 #325 — 변경(G-P15 일반화, 설계 §32.7: v1은 local `gates`가 덮는 미사용 variant를 새로 검사하지 않았지만 v2는 선언 파일 전체가 strict — 미사용 variant의 오타도 거부)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     profiles = root / ".agent-flow" / "profiles"
     broken = dh.write(profiles / "probe.yaml", "id: probe\ngate_variants:\n  - tool: probe\n    gates:\n"
                       "      - {id: unused, command: ['false'], phas: pre-push}\n")

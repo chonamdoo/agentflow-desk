@@ -19,6 +19,7 @@ af-decl.workspace = true
 af-git.workspace = true
 af-host.workspace = true
 af-install.workspace = true
+af-sandbox.workspace = true
 rustix = { workspace = true, features = ["std", "fs", "process"] }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }

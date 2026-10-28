@@ -11,7 +11,8 @@
 //! points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
 //! read-only host adapter views `af host …` (design §8.2), declaration
 //! views `af decl check|profile|stacks` (design §6 G-P15) and `stack detect`
-//! (design §7.1). Arguments match
+//! (design §7.1), and `sandbox probe|exec` (PR 8, relayed like every
+//! non-self-handled command). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -32,6 +33,7 @@ mod observe;
 mod principal;
 mod project;
 mod runsel;
+mod sandbox_cmd;
 mod stack;
 mod start;
 mod store;
@@ -64,11 +66,12 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af host collect --host <h> [--exit-code N|--signal N] \
                      | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
-                     | af decl stacks | af stack detect [--json] [--max-depth N]";
+                     | af decl stacks | af stack detect [--json] [--max-depth N] \
+                     | af sandbox probe | af sandbox exec ...";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 35] = [
+const KNOWN: [&str; 36] = [
     "abort",
     "boundary",
     "cancel",
@@ -93,6 +96,7 @@ const KNOWN: [&str; 35] = [
     "replay",
     "run",
     "run-tasks",
+    "sandbox",
     "skill",
     "spec",
     "stack",
@@ -472,6 +476,15 @@ fn run(command: &Command) -> Outcome {
     }
 }
 
+fn write_all(stdout: &str, stderr: &str, code: u8) -> ExitCode {
+    let _ = io::stderr().lock().write_all(stderr.as_bytes());
+    let mut out = io::stdout().lock();
+    match out.write_all(stdout.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::from(code),
+        Err(_) => ExitCode::from(1),
+    }
+}
+
 fn main() -> ExitCode {
     let raw: Vec<OsString> = std::env::args_os().collect();
     let argv0 = raw.first().cloned().unwrap_or_else(|| OsString::from("af"));
@@ -518,6 +531,19 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+    if args.first().is_some_and(|word| word == "sandbox") {
+        return match sandbox_cmd::parse(&raw[2..]) {
+            Ok(command) => {
+                let reply = sandbox_cmd::run(command);
+                write_all(&reply.stdout, &reply.stderr, reply.code)
+            }
+            Err(message) => write_all(
+                "",
+                &format!("af: {message}\nusage: {}\n", sandbox_cmd::USAGE),
+                2,
+            ),
+        };
     }
     let Some(command) = parse(&args) else {
         let mut stderr = io::stderr().lock();
@@ -619,6 +645,8 @@ mod tests {
         assert!(!relayable(&words(&["--version"])));
         assert!(relayable(&words(&["status"])));
         assert!(relayable(&words(&["frobnicate"])));
+        assert!(relayable(&words(&["sandbox", "probe"])));
+        assert!(KNOWN.contains(&"sandbox"));
         assert_eq!(HOOK_NAMES.len(), af_install::claude::HOOKS.len());
         for (name, hook) in HOOK_NAMES.iter().zip(af_install::claude::HOOKS.iter()) {
             assert_eq!(*name, hook.name);

@@ -30,6 +30,11 @@ ignore = true
 multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true
+# landlock 0.4.7 → enumflags2_derive 0.7.12 (latest) still builds on syn 2 while
+# serde_derive is on syn 3; proc-macro only, nothing of it reaches the binary.
+skip = [
+    { crate = "syn@2", reason = "enumflags2_derive (via landlock) has no syn 3 release" },
+]
 deny = [
     # network / async runtimes
     { crate = "tokio", reason = "no async runtime in af" },
