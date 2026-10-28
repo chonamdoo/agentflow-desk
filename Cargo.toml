@@ -14,6 +14,7 @@ repository = "https://github.com/chonamdoo/agentFlow"
 af-boundary = { path = "crates/af-boundary" }
 af-core = { path = "crates/af-core" }
 af-decl = { path = "crates/af-decl" }
+af-evidence = { path = "crates/af-evidence" }
 af-git = { path = "crates/af-git" }
 af-host = { path = "crates/af-host" }
 af-install = { path = "crates/af-install" }

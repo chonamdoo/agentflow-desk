@@ -6,10 +6,13 @@ use alloc::vec::Vec;
 
 use crate::record::{StackPin, VerifyStacks};
 
-/// `p ⊆ root`: the path is the root itself or below it. Roots are compared
-/// as written in the pin, without a trailing `/`.
+/// `p ⊆ root`: the path is the root itself or below it. `path` is a ledger
+/// path string (§9 v2.10 escape form); the pinned root is encoded the same
+/// way before the comparison (YAML roots are UTF-8, so only `%` changes),
+/// without a trailing `/`.
 fn under(path: &str, root: &str) -> bool {
-    let root = root.trim_end_matches('/');
+    let encoded = crate::paths::encode(root.trim_end_matches('/').as_bytes());
+    let root = encoded.as_str();
     path == root
         || path
             .strip_prefix(root)
@@ -119,6 +122,26 @@ mod tests {
             VerifyStacks::Affected,
         );
         assert_eq!(got, paths(&["app", "web", "shared"]));
+    }
+
+    #[test]
+    fn a_root_with_a_percent_matches_its_encoded_paths_only() {
+        let stacks = vec![stack("p", "100%", &[], false), stack("q", "q", &[], false)];
+        let encoded = crate::paths::encode(b"100%/a.txt");
+        assert_eq!(
+            affected(&stacks, &[encoded], false, VerifyStacks::Affected),
+            paths(&["p"])
+        );
+        // The raw (unencoded) spelling is not a ledger path of that root.
+        assert_eq!(
+            affected(
+                &stacks,
+                &paths(&["100%/a.txt"]),
+                false,
+                VerifyStacks::Affected
+            ),
+            paths(&["p", "q"])
+        );
     }
 
     #[test]

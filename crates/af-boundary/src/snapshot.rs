@@ -510,7 +510,9 @@ fn config_includes(config: &Path, depth: usize) -> Vec<PathBuf> {
     out
 }
 
-fn security_digest(common: &Path) -> String {
+/// The security digest of `<common>` (design §7.2 보안 digest 축; also the
+/// verify bracket, §9 (3)).
+pub fn security_digest(common: &Path) -> String {
     let mut files: Vec<PathBuf> = Vec::new();
     for dir in ["refs/replace", "hooks"] {
         walk(&common.join(dir), &mut files, 0);

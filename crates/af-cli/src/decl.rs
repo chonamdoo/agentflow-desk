@@ -176,11 +176,20 @@ fn cwd() -> Result<PathBuf, (String, u8)> {
     std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))
 }
 
-pub(crate) fn resolve_profile(
+/// The files profile `id` resolves from: `(catalog, project, local,
+/// stack_local)` (design §32.7).
+pub(crate) type ProfileSources = (
+    Option<Source>,
+    Option<Source>,
+    Option<Source>,
+    Option<Source>,
+);
+
+pub(crate) fn profile_sources(
     root: &Path,
     id: &str,
     stack: Option<&str>,
-) -> Result<Resolved, DeclError> {
+) -> Result<ProfileSources, DeclError> {
     if !is_name(id) {
         return Err(DeclError::bare(profile::no_such_profile(id)));
     }
@@ -196,7 +205,54 @@ pub(crate) fn resolve_profile(
         Some(s) => return Err(DeclError::bare(format_args!("'{s}' is not a stack id"))),
         None => None,
     };
+    Ok((catalog, project, local, stack_local))
+}
+
+pub(crate) fn resolve_profile(
+    root: &Path,
+    id: &str,
+    stack: Option<&str>,
+) -> Result<Resolved, DeclError> {
+    let (catalog, project, local, stack_local) = profile_sources(root, id, stack)?;
     profile::resolve(id, catalog, project, local, stack_local)
+}
+
+fn source_json(source: Option<&Source>) -> J {
+    source.map_or(
+        J::Null,
+        |s| json!({"label": s.label, "text": String::from_utf8_lossy(&s.bytes)}),
+    )
+}
+
+fn source_of(value: &J) -> Option<Source> {
+    Some(Source {
+        label: value.get("label")?.as_str()?.to_owned(),
+        bytes: value.get("text")?.as_str()?.as_bytes().to_vec(),
+    })
+}
+
+/// The run's bundle copy of a pinned profile (design §9 "pin된 profile의
+/// gate"): the exact bytes `start` resolved, so `continue` re-resolves the
+/// same profile without reading the leader again.
+pub(crate) fn profile_copy(sources: &ProfileSources) -> J {
+    let (catalog, project, local, stack_local) = sources;
+    json!({
+        "base": source_json(project.as_ref().or(catalog.as_ref())),
+        "local": source_json(local.as_ref()),
+        "stack_local": source_json(stack_local.as_ref()),
+    })
+}
+
+/// Re-resolve a bundle copy written by [`profile_copy`].
+pub(crate) fn resolve_copy(id: &str, copy: &J) -> Result<Resolved, DeclError> {
+    let base = source_of(&copy["base"]);
+    profile::resolve(
+        id,
+        None,
+        base,
+        source_of(&copy["local"]),
+        source_of(&copy["stack_local"]),
+    )
 }
 
 fn profile_view(id: &str, stack: Option<&str>) -> Outcome {

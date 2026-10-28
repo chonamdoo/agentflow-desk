@@ -194,6 +194,18 @@ pub struct RunCreated {
     /// (`--reuse-existing-worktree`, the v1 #208 rule applied once).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_selected_by: Option<BaseSelectedBy>,
+    /// §9 G-P8: whether verify gate execution had its network removed. 1a
+    /// records `inherit` (not enforced); `none_enforced` only for a run
+    /// whose gates really ran under `unshare -n` (1b).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_network: Option<VerifyNetwork>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyNetwork {
+    Inherit,
+    NoneEnforced,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

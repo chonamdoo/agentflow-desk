@@ -45,9 +45,9 @@ def _tree(rp, body) -> dict:
 def test_evidence_tree_records_controller_computed_changed_paths_with_fixed_git_options(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §9 R15 K-P4·D-P13(A#6): `evidence.tree`는 제어기가 고정 옵션 `diff-tree -r --name-only -z --no-renames <base> <target>`으로 계산한 `changed_paths`(rename은 양쪽, raw 바이트순·dedup, digest = sha256(NUL join))를 기록한다 — 사용자 git 설정(`diff.renames`·`core.quotePath`)·worker 산출물·미커밋 변경은 입력이 아니다."""
     rp, body = vh.setup(af_bin, tmp_path, [], files={"old name.txt": "x\n", "keep.txt": "k\n"})
-    # User and repository settings that would change a naive `git diff` listing.
+    # User settings that would change a naive `git diff` listing (the repository
+    # config is a security-digest input, so it is not touched here).
     (rp.home / ".gitconfig").write_text("[diff]\n\trenames = copies\n[core]\n\tquotePath = true\n")
-    rp.git("config", "diff.renames", "copies")
     root = vh.ws(body)
     rp.git("mv", "old name.txt", "new name.txt", cwd=root)
     head = vh.work(rp, body, {"ü/b.txt": "b\n", "a.txt": "a\n",
@@ -193,8 +193,10 @@ junit([('test_env', 'passed')])
         if value != "C.UTF-8":
             assert value not in out
     home = env["HOME"]
-    assert home != str(rp.home) and not home.startswith(str(rp.home) + "/")
-    assert not home.startswith(str(rp.leader) + "/") or "/.git/agent-flow/" in home
+    # The scratch is a per-verify directory (under the user state root), never
+    # the user's HOME itself nor anything below the leader.
+    assert home != str(rp.home) and "/agent-flow/verify/" in home
+    assert not home.startswith(str(rp.leader) + "/")
     for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "TMPDIR"):
         assert env[key].startswith(home), key
     assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_OPTIONAL_LOCKS"] == "0"
@@ -219,7 +221,7 @@ def test_verify_cannot_read_credential_canaries_outside_the_enumerated_set(af_bi
         path.write_text("CANARY-SECRET\n")
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
              vh.profile_yaml([vh.gate("probe", ["python3", "probe.py"])]))
-    body, _ = sh.ok_start(rp, "--profile", "fixture")
+    body, _ = sh.ok_start(rp, "--profile", "fixture", "--allow-dirty")
     canaries["ledger"] = sh.ledger_path(rp, body["run"])
     canaries["int_ws"] = vh.ws(body) / "README.md"
     probe = vh.gate_script(f"""

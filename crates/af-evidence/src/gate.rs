@@ -1,0 +1,152 @@
+//! Gate outcomes and the stack result (design §9 (1)–(4), `unavailable` r2
+//! G5, #119·#127·#382).
+//!
+//! One gate: an exec failure before the program ran (`ENOENT`, `EACCES`,
+//! `ENOEXEC`, …) or exit 126/127 is `unavailable` (neither failure nor RED);
+//! a timeout or a missing supervision receipt (group not reaped) is `error`;
+//! exit ≠ 0 or a JUnit receipt with zero tests is `fail`; exit 0 is `green`.
+//!
+//! The stack: a required `unavailable` blocks (`gate_unavailable`); any
+//! `error` — optional gates included, a timed-out gate is never green —
+//! makes the result `error`; a required `fail` makes it `fail`; otherwise
+//! `green`. Optional `unavailable`/`fail` gates are recorded only.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Green,
+    Fail,
+    Error,
+    Unavailable,
+}
+
+impl Outcome {
+    pub fn name(self) -> &'static str {
+        match self {
+            Outcome::Green => "green",
+            Outcome::Fail => "fail",
+            Outcome::Error => "error",
+            Outcome::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// What the supervisor observed of one gate run.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Observed {
+    /// The symbolic errno of a failure before the program ran.
+    pub spawn_error: Option<String>,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub timed_out: bool,
+    pub unreaped: bool,
+    /// Test cases in the gate's JUnit receipt, when it wrote one.
+    pub tests: Option<usize>,
+}
+
+/// Exec failures that mean "could not start" (§9 `unavailable`).
+pub const EXEC_UNAVAILABLE: [&str; 5] = ["ENOENT", "EACCES", "ENOEXEC", "ENOTDIR", "ELOOP"];
+
+/// The outcome of one gate and its reason.
+pub fn classify(o: &Observed) -> (Outcome, String) {
+    if let Some(errno) = &o.spawn_error {
+        if EXEC_UNAVAILABLE.contains(&errno.as_str()) {
+            return (
+                Outcome::Unavailable,
+                format!("exec_{}", errno.to_lowercase()),
+            );
+        }
+        return (Outcome::Error, format!("spawn_{}", errno.to_lowercase()));
+    }
+    if o.timed_out {
+        return (Outcome::Error, "timeout".to_owned());
+    }
+    if o.unreaped {
+        return (Outcome::Error, "unreaped".to_owned());
+    }
+    match (o.exit_code, o.signal) {
+        (Some(126), _) => (Outcome::Unavailable, "exit_126".to_owned()),
+        (Some(127), _) => (Outcome::Unavailable, "exit_127".to_owned()),
+        (Some(0), _) if o.tests == Some(0) => (Outcome::Fail, "no_tests".to_owned()),
+        (Some(0), _) => (Outcome::Green, "exit_0".to_owned()),
+        (Some(code), _) => (Outcome::Fail, format!("exit_{code}")),
+        (None, Some(sig)) => (Outcome::Fail, format!("signal_{sig}")),
+        (None, None) => (Outcome::Error, "no_receipt".to_owned()),
+    }
+}
+
+/// The stack result over `(required, outcome)` of every gate, with the
+/// reason recorded in `evidence.verify.reason`.
+pub fn aggregate(gates: &[(bool, Outcome)]) -> (Outcome, Option<&'static str>) {
+    if gates
+        .iter()
+        .any(|(required, o)| *required && *o == Outcome::Unavailable)
+    {
+        return (Outcome::Unavailable, Some("gate_unavailable"));
+    }
+    if gates.iter().any(|(_, o)| *o == Outcome::Error) {
+        return (Outcome::Error, Some("gate_error"));
+    }
+    if gates
+        .iter()
+        .any(|(required, o)| *required && *o == Outcome::Fail)
+    {
+        return (Outcome::Fail, None);
+    }
+    (Outcome::Green, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn exited(code: i32) -> Observed {
+        Observed {
+            exit_code: Some(code),
+            ..Observed::default()
+        }
+    }
+
+    #[test]
+    fn exec_failures_and_126_127_are_unavailable_not_red() {
+        let missing = Observed {
+            spawn_error: Some("ENOENT".into()),
+            ..Observed::default()
+        };
+        assert_eq!(classify(&missing).0, Outcome::Unavailable);
+        assert_eq!(classify(&exited(127)).0, Outcome::Unavailable);
+        assert_eq!(classify(&exited(126)).0, Outcome::Unavailable);
+        assert_eq!(classify(&exited(1)).0, Outcome::Fail);
+        assert_eq!(classify(&exited(0)).0, Outcome::Green);
+    }
+
+    #[test]
+    fn timeout_and_missing_receipt_are_errors_and_zero_tests_fail() {
+        let slow = Observed {
+            timed_out: true,
+            exit_code: Some(0),
+            ..Observed::default()
+        };
+        assert_eq!(classify(&slow), (Outcome::Error, "timeout".into()));
+        assert_eq!(classify(&Observed::default()).0, Outcome::Error);
+        let empty = Observed {
+            tests: Some(0),
+            ..exited(0)
+        };
+        assert_eq!(classify(&empty), (Outcome::Fail, "no_tests".into()));
+    }
+
+    #[test]
+    fn optional_gates_only_count_when_they_time_out() {
+        use Outcome::*;
+        assert_eq!(aggregate(&[(true, Green), (false, Unavailable)]).0, Green);
+        assert_eq!(aggregate(&[(true, Green), (false, Fail)]).0, Green);
+        assert_eq!(aggregate(&[(true, Green), (false, Error)]).0, Error);
+        assert_eq!(
+            aggregate(&[(true, Fail), (true, Unavailable)]).0,
+            Unavailable
+        );
+        assert_eq!(aggregate(&[(true, Fail), (false, Error)]).0, Error);
+        assert_eq!(aggregate(&[(true, Fail)]).0, Fail);
+        assert_eq!(aggregate(&[]).0, Green);
+    }
+}

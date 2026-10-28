@@ -15,6 +15,7 @@ pub mod decision;
 pub mod detect;
 pub mod ledger;
 pub mod next;
+pub mod paths;
 pub mod policy;
 pub mod record;
 pub mod replay;

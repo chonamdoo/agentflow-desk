@@ -33,7 +33,7 @@ use crate::principal::{self, Principal};
 use crate::project;
 use crate::runsel::{self, Implicit, RunView};
 use crate::store::{AppendError, RunDir, RunLock};
-use crate::{VERSION, claim, line, start};
+use crate::{VERSION, claim, line, start, verify};
 
 type Outcome = Result<(String, u8), (String, u8)>;
 
@@ -289,13 +289,28 @@ pub fn parse_continue(args: &[&str]) -> Option<ContinueOpts> {
 
 struct Writer<'a> {
     dir: &'a RunDir,
-    lock: &'a RunLock,
+    /// The run lock; released only around the controller verify (PR 10),
+    /// whose long work runs outside it.
+    lock: Option<RunLock>,
     run: String,
     records: Vec<Record>,
     appended: Vec<u64>,
 }
 
 impl Writer<'_> {
+    fn lock(&self) -> &RunLock {
+        self.lock.as_ref().expect("the run lock is held")
+    }
+
+    fn release(&mut self) {
+        self.lock = None;
+    }
+
+    fn acquire(&mut self) -> Result<(), (String, u8)> {
+        self.lock = Some(self.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?);
+        self.reload()
+    }
+
     fn reload(&mut self) -> Result<(), (String, u8)> {
         let read = read_records(self.dir)?;
         if read.error.is_some() {
@@ -314,7 +329,7 @@ impl Writer<'_> {
             .records
             .last()
             .map_or(af_core::GENESIS.to_owned(), |r| r.hash.clone());
-        match self.dir.append_locked(self.lock, record, &tail) {
+        match self.dir.append_locked(self.lock(), record, &tail) {
             Ok(seq) => {
                 self.appended.push(seq);
                 self.reload()?;
@@ -406,7 +421,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let mut wr = Writer {
         dir: &dir,
-        lock: &lock,
+        lock: Some(lock),
         run: run.clone(),
         records: Vec::new(),
         appended: Vec::new(),
@@ -500,6 +515,28 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         }
     }
 
+    // The int ws tree (§9 evidence.tree): controller-computed changed paths.
+    if let (Some((_, path, true, _)), Some(ctl)) = (ws.as_ref(), ctl.as_ref())
+        && observed.get("ws") == Some(&json!(WsState::Present))
+    {
+        match verify::observe_tree(ctl, path, &wr.records) {
+            Ok(Some(tree)) => {
+                if verify::tree_is_new(&wr.records, &tree) {
+                    wr.push(rec("evidence.tree", tree, None, None))?;
+                    observed.insert("tree".into(), json!("recorded"));
+                } else {
+                    observed.insert("tree".into(), json!("unchanged"));
+                }
+            }
+            Ok(None) => {
+                observed.insert("tree".into(), json!("none"));
+            }
+            Err(_) => {
+                observed.insert("tree".into(), json!("unmeasured"));
+            }
+        }
+    }
+
     // The bundle copy (#224).
     let bundle = bundle_state(&dir, &wr.records);
     observed.insert("bundle".into(), json!(bundle));
@@ -544,10 +581,13 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                         let n = observe::observations(&wr.records).len() as u64 + 1;
                         if drift.is_none() {
                             let bytes = serde_json::to_vec(&m.snapshot).expect("serialises");
-                            dir.write_in(&lock, observe::SIDECAR_DIR, &format!("{n}.json"), &bytes)
-                                .map_err(|e| {
-                                    (format!("cannot keep the leader snapshot: {e}"), 1)
-                                })?;
+                            dir.write_in(
+                                wr.lock(),
+                                observe::SIDECAR_DIR,
+                                &format!("{n}.json"),
+                                &bytes,
+                            )
+                            .map_err(|e| (format!("cannot keep the leader snapshot: {e}"), 1))?;
                         }
                         let old = latest
                             .as_ref()
@@ -658,9 +698,74 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             _ => approval_refused = true,
         }
     }
-    if obs_block.is_none() {
+    let mut verify_block = false;
+    // A blocked verify outcome the ledger already records: re-running it
+    // with the same outcome is the same blocked episode (§6: the same
+    // Decision repeated is not re-recorded), although the re-run's
+    // pre-record briefly reads as `verify` in the column.
+    let standing = decision.is_blocked()
+        && !af_core::needs_blocked_record(&wr.records, &af_core::column(&wr.records), &decision);
+    let before_verify = decision.clone();
+    // The controller verify (§9): a `verify` Decision, or a verify outcome
+    // that blocks and is re-evaluated by re-running (§6 재평가형).
+    let reevaluate = matches!(
+        &decision,
+        Decision::Verify { .. }
+            | Decision::Blocked(
+                Blocked::GateUnavailable | Blocked::VerifyInvalid | Blocked::RepoMetadataTampered
+            )
+    ) || matches!(&decision, Decision::Blocked(Blocked::GraphDeclared { node, key })
+        if node == "verify" && key == "error");
+    if obs_block.is_none()
+        && reevaluate
+        && let (Some((sha, stacks)), Some(ctl), Some(Installed::Present(record))) = (
+            af_core::next::verify_job(&wr.records),
+            ctl.as_ref(),
+            af_install::self_installation(),
+        )
+    {
+        let records = wr.records.clone();
+        wr.release();
+        let mut protect: Vec<PathBuf> = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .into_iter()
+            .collect();
+        protect.push(w.leader.clone());
+        if let Some((_, path, _, _)) = &ws {
+            protect.push(path.clone());
+        }
+        let cx = verify::Context {
+            dir: &dir,
+            run: &run,
+            leader: &w.leader,
+            common: &w.common,
+            ctl,
+            record: &record,
+            protect,
+        };
+        let ran = verify::run(&cx, &records, &sha, &stacks);
+        wr.acquire()?;
+        let after: Vec<u64> = wr
+            .records
+            .iter()
+            .skip(records.len())
+            .map(|r| r.seq)
+            .collect();
+        wr.appended.extend(after);
+        if ran? {
+            observed.insert("verify".into(), json!("ran"));
+            decision = decide(&wr.records);
+        } else {
+            // The pinned profile copy is missing or not the pinned profile.
+            observed.insert("verify".into(), json!("profile_copy_invalid"));
+            verify_block = true;
+            decision = Decision::Blocked(Blocked::BundleInvalid);
+        }
+    }
+    if obs_block.is_none() && !verify_block {
         let column = af_core::column(&wr.records);
-        if af_core::needs_blocked_record(&wr.records, &column, &decision) {
+        let repeated = standing && decision == before_verify;
+        if !repeated && af_core::needs_blocked_record(&wr.records, &column, &decision) {
             let blocked = match &decision {
                 Decision::Blocked(b) => b.clone(),
                 _ => unreachable!("blocked"),
@@ -675,7 +780,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     }
     let records = wr.records.clone();
     let appended = wr.appended.clone();
-    drop(lock);
+    wr.release();
     let mut out = line(&json!({
         "run": run,
         "decision": decision,

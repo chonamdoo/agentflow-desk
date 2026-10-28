@@ -100,6 +100,9 @@ pub fn execute(
     protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
     let mut command = Command::new(program);
     command.args(args).current_dir(&profile.cwd);
+    if !profile.inherit_env {
+        command.env_clear();
+    }
     for (key, value) in &profile.env {
         command.env(key, value);
     }

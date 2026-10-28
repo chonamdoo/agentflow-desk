@@ -619,6 +619,8 @@ fn select(opts: &Options, decls: &Decls, report: &Report) -> R<Selection> {
 struct Pinned {
     stack: Chosen,
     resolved: Resolved,
+    /// The bundle copy of the resolved profile files (PR 10 verify reads it).
+    copy: Value,
 }
 
 fn symlink_component(root: &Path, rel: &str) -> Option<String> {
@@ -643,17 +645,23 @@ fn resolve_stacks(ctx: &Ctx, stacks: &[Chosen]) -> R<Vec<Pinned>> {
                 ));
             }
         }
-        let resolved =
-            decl::resolve_profile(&ctx.leader, &s.profile, Some(&s.id)).map_err(|e| {
-                if e.file.is_empty() {
-                    refuse("unknown_profile", e.to_string())
-                } else {
-                    decl_refusal(e)
-                }
-            })?;
+        let classify = |e: DeclError| {
+            if e.file.is_empty() {
+                refuse("unknown_profile", e.to_string())
+            } else {
+                decl_refusal(e)
+            }
+        };
+        let sources =
+            decl::profile_sources(&ctx.leader, &s.profile, Some(&s.id)).map_err(classify)?;
+        let copy = decl::profile_copy(&sources);
+        let (catalog, project, local, stack_local) = sources;
+        let resolved = af_decl::profile::resolve(&s.profile, catalog, project, local, stack_local)
+            .map_err(classify)?;
         out.push(Pinned {
             stack: s.clone(),
             resolved,
+            copy,
         });
     }
     Ok(out)
@@ -1495,6 +1503,7 @@ struct Plan {
     secret: String,
     composition: &'static [u8],
     skill_copies: Vec<(String, Vec<u8>)>,
+    profile_copies: Vec<(String, Vec<u8>)>,
     baseline: Snapshot,
     spec: Option<Vec<u8>>,
     carry: Vec<String>,
@@ -1936,6 +1945,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "target_ref": format!("refs/heads/{target_name}"),
         "security_digest": measured.snapshot.security,
         "base_selected_by": base.selected_by,
+        "verify_network": "inherit",
     });
     if created["providers"].is_null() {
         created["providers"] = json!([]);
@@ -2049,6 +2059,15 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         secret,
         composition: comp.bytes,
         skill_copies: overlay.copies,
+        profile_copies: pinned
+            .iter()
+            .map(|p| {
+                (
+                    crate::verify::profile_copy_name(&p.stack.id),
+                    af_core::ledger::canonical(&p.copy),
+                )
+            })
+            .collect(),
         baseline: measured.snapshot,
         spec: spec_bytes,
         carry,
@@ -2216,7 +2235,7 @@ fn write(ctx: &Ctx, plan: &Plan, made: &mut Made) -> R<Value> {
         .map_err(|e| io_fail("run secret", e))?;
     dir.write_in(&run_lock, "bundle", "composition.yaml", plan.composition)
         .map_err(|e| io_fail("bundle copy", e))?;
-    for (name, bytes) in &plan.skill_copies {
+    for (name, bytes) in plan.skill_copies.iter().chain(&plan.profile_copies) {
         dir.write_in(&run_lock, "bundle", name, bytes)
             .map_err(|e| io_fail("bundle copy", e))?;
     }

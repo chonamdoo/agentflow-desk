@@ -37,6 +37,7 @@ mod sandbox_cmd;
 mod stack;
 mod start;
 mod store;
+mod verify;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};

@@ -370,7 +370,7 @@ def test_profile_gate_resolves_to_installed_kit_path(af_bin, tmp_path: Path):
 
 def test_verify_results_with_different_fingerprints_are_not_combined(af_bin, tmp_path: Path):
     """원장 #66 — 유지(서로 다른 fingerprint의 gate 결과를 합쳐 full 통과로 보지 않는다 — receipt는 (sha, stack) 단위 하나의 전체 결과이고 다른 sha·다른 tree_hash·다른 스택의 green은 이 스택을 채우지 않는다)."""
-    leader = lf.make_repo(tmp_path / "leader")
+    leader = ih.install_repo(af_bin, tmp_path / "leader")
     common = leader / ".git"
     stacks = [lf.stack("api", "api"), lf.stack("web", "web")]
     base = lf.base_run(stacks=stacks) + [lf.evidence_tree(lf.SHA_B, ["api/x", "web/y"])]
@@ -420,10 +420,13 @@ def test_gate_runtime_never_resolves_from_worker_copy_or_ancestor(af_bin, tmp_pa
     for directory in (home_bin, tmp_path):
         (directory / "python3").write_text(planted)
         (directory / "python3").chmod(0o755)
-    vh.work(rp, body, {"python3": planted, "bin/python3": planted, ".venv/bin/python3": planted})
-    for rel in ("python3", "bin/python3", ".venv/bin/python3"):
-        os.chmod(vh.ws(body) / rel, 0o755)
-    vh.work(rp, body, {"mode.txt": "exec bits\n"})
+    copies = ("python3", "bin/python3", ".venv/bin/python3")
+    for rel in copies:
+        target = vh.ws(body) / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(planted)
+        target.chmod(0o755)
+    vh.work(rp, body, {rel: planted for rel in copies})
     vh.cont(rp, body, path=f"{home_bin}:{tmp_path}:/usr/bin:/bin")
     rec = vh.receipt(rp, body)
     out = vh.gate_of(rec, "rt")["stdout"]
