@@ -407,6 +407,7 @@ FREE = {
     ("SpecItem", "requirement"), ("SpecDeltaItem", "requirement_before"), ("SpecDeltaItem", "requirement_after"),
     ("SchemaError", "got"), ("EvidenceCommand", "argv"), ("EvidenceVerify", "reason"),
     ("HandoffWritten", "reason"), ("ProfilePolicy", "require_gates_reason"),
+    ("Verifier", "target"),  # v2.10.10 §5
 }
 
 
@@ -479,7 +480,7 @@ CONTROLLED = {
     ("TestFirstBaseline", "sha"), ("TestFirstGreen", "sha"), ("TestFirstRed", "closure_blobs"),
     ("TestFirstRed", "sha"), ("ToolchainObserved", "digest"), ("ToolchainObserved", "path"),
     ("ToolchainObserved", "tool"), ("ToolchainObserved", "version"), ("User", "login"),
-    ("Verifier", "target"), ("WorkerExited", "result_subtype"), ("WorkerTurn", "tree_hash"),
+    ("BundleObserved", "digest"), ("WsIdentity", "entry"), ("WorkerExited", "result_subtype"), ("WorkerTurn", "tree_hash"),
     ("WsLockCleared", "path"), ("WsLockCleared", "ws"), ("WsObserved", "identity"), ("WsObserved", "ws"),
     ("WsReleased", "ws"),
 }

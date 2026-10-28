@@ -27,6 +27,7 @@ mod decl;
 mod gitctl;
 mod hook;
 mod host;
+mod journal;
 mod lifecycle;
 mod observe;
 mod principal;

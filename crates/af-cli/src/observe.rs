@@ -12,10 +12,9 @@
 //!
 //! `continue` records `leader.observed` only when the observation differs
 //! from the latest recorded one (D-M17); `status` compares without writing.
-//! The accepted snapshot itself (with the reflog offset the chain check
-//! needs) is a runtime sidecar `leader/<observation_seq>.json` of the run
-//! directory, written before the record — an observation helper, never a
-//! Decision input.
+//! The accepted baseline lives in the ledger only (v2.10.10): its
+//! `head.new`·`head.branch`·security digest, and the hop chain starts after
+//! the last reflog line whose new OID is that `head.new` — no sidecar.
 
 use std::path::Path;
 
@@ -26,9 +25,6 @@ use af_core::taxonomy::HeadDriftKind;
 use serde_json::{Value, json};
 
 use crate::gitctl::Ctl;
-use crate::store::RunDir;
-
-pub const SIDECAR_DIR: &str = "leader";
 
 /// A measured leader.
 #[derive(Clone, Debug)]
@@ -83,37 +79,26 @@ pub fn observations(records: &[Record]) -> Vec<&LeaderObserved> {
         .collect()
 }
 
-/// The accepted snapshot: the sidecar of the latest observation without a
-/// HEAD drift. A missing or mismatching sidecar is a synthesized snapshot
-/// whose reflog chain cannot be verified (only "same HEAD" passes).
-pub fn accepted(dir: &RunDir, records: &[Record]) -> Option<Snapshot> {
+/// The accepted snapshot of the ledger: the latest observation without a
+/// HEAD drift, its hop chain starting after the last reflog line that
+/// moved HEAD to its `head.new` (v2.10.10 §5·§7.2).
+pub fn accepted(common: &Path, records: &[Record]) -> Option<Snapshot> {
     let observed = observations(records)
         .into_iter()
         .rev()
         .find(|o| o.head_drift.is_none())?;
-    let name = format!("{}.json", observed.observation_seq);
-    let stored = dir
-        .read_in(SIDECAR_DIR, &name)
-        .ok()
-        .flatten()
-        .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok())
-        .filter(|s| {
-            head_oid(s) == observed.head.new
-                && head_branch(s) == observed.head.branch
-                && s.security == observed.security_digest
-        });
-    Some(stored.unwrap_or_else(|| Snapshot {
+    Some(Snapshot {
         format: snapshot::FORMAT,
         head: Some(af_boundary::repo::Head {
             branch: observed.head.branch.clone(),
             oid: Some(observed.head.new.clone()).filter(|o| !o.is_empty()),
         }),
-        reflog_len: u64::MAX,
+        reflog_len: snapshot::reflog_offset_after(common, &observed.head.new),
         status: None,
         security: observed.security_digest.clone(),
         surface: Default::default(),
         failure: None,
-    }))
+    })
 }
 
 /// The HEAD axis of `now` (§7.2 (a)–(d)). `run_branch` is the run's int ws

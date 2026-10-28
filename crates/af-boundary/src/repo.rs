@@ -9,13 +9,30 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// The registration of a linked worktree: `<common>/worktrees/<entry>`
-/// (its inode — a checkout re-created at the same path gets a new one).
+/// (its inode and birth time — a checkout re-created at the same path is a
+/// new entry even when the filesystem reuses the inode number).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Registration {
     pub entry: String,
     pub dev: u64,
     pub ino: u64,
+    /// The entry's birth time in ns (`statx` `STATX_BTIME`); `None` where
+    /// the filesystem does not report one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btime_ns: Option<u64>,
+}
+
+/// The birth time of `path` in nanoseconds, when the filesystem reports it.
+pub fn btime_ns(path: &Path) -> Option<u64> {
+    use rustix::fs::{AtFlags, CWD, StatxFlags};
+    let st = rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?;
+    if st.stx_mask & StatxFlags::BTIME.bits() == 0 {
+        return None;
+    }
+    let secs = u64::try_from(st.stx_btime.tv_sec).ok()?;
+    secs.checked_mul(1_000_000_000)?
+        .checked_add(u64::from(st.stx_btime.tv_nsec))
 }
 
 fn canonical(path: &Path) -> Option<PathBuf> {
@@ -51,6 +68,7 @@ pub fn registration(common: &Path, checkout: &Path) -> Option<Registration> {
         entry: gitdir.file_name()?.to_string_lossy().into_owned(),
         dev: entry_meta.dev(),
         ino: entry_meta.ino(),
+        btime_ns: btime_ns(&gitdir),
     })
 }
 

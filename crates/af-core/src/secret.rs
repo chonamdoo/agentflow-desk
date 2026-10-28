@@ -28,7 +28,7 @@ pub const SECRET_REFUSAL: &str = "secret_shaped: ";
 /// Every free-text field of schema 1, as `(struct, field)` — the fields
 /// [`secret_field`] checks (design §5 enumeration, v2.10.8 all free
 /// `reason`s). A guard compares this list with the schema's String fields.
-pub const FREE_STRING_FIELDS: [(&str, &str); 8] = [
+pub const FREE_STRING_FIELDS: [(&str, &str); 9] = [
     ("EvidenceCommand", "argv"),
     ("EvidenceVerify", "reason"),
     ("HandoffWritten", "reason"),
@@ -37,6 +37,7 @@ pub const FREE_STRING_FIELDS: [(&str, &str); 8] = [
     ("SpecDeltaItem", "requirement_after"),
     ("SpecDeltaItem", "requirement_before"),
     ("SpecItem", "requirement"),
+    ("Verifier", "target"),
 ];
 
 /// The redaction marker prefix; a value starting with it is clean.
@@ -508,6 +509,13 @@ fn items<'a>(payload: &'a Value, key: &str) -> impl Iterator<Item = (usize, &'a 
         .enumerate()
 }
 
+/// `items[i].verifier.target` is a free string (v2.10.10 §5).
+fn verifier_target<'a>(out: &mut Vec<(String, &'a str)>, i: usize, item: &'a Value) {
+    if let Some(text) = item.get("verifier").and_then(|v| field(v, "target")) {
+        out.push((format!("payload.items[{i}].verifier.target"), text));
+    }
+}
+
 /// The enumerated free-string fields of design §5 for one record type, as
 /// `(field path, text)`. Everything else in schema 1 is an enum, a digest,
 /// a number or a controller-chosen path.
@@ -519,6 +527,7 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                 if let Some(text) = field(item, "requirement") {
                     out.push((format!("payload.items[{i}].requirement"), text));
                 }
+                verifier_target(&mut out, i, item);
             }
         }
         "spec.delta_confirmed" | "spec.observed" => {
@@ -528,6 +537,7 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                         out.push((format!("payload.items[{i}].{key}"), text));
                     }
                 }
+                verifier_target(&mut out, i, item);
             }
         }
         "plan.rejected" => {
@@ -744,6 +754,15 @@ mod tests {
                      "verifier": verifier}]}),
                 ),
                 "payload.items[0].requirement_before",
+            ),
+            (
+                record(
+                    "spec.baselined",
+                    json!({"items": [
+                    {"spec_id": "S1", "requirement": "ok",
+                     "verifier": {"kind": "test", "target": secret}}]}),
+                ),
+                "payload.items[0].verifier.target",
             ),
             (
                 record(

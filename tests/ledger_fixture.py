@@ -109,6 +109,12 @@ def write_run(common: Path, run: str, records: list[dict]) -> Path:
     ledger = directory / "ledger.jsonl"
     ledger.write_bytes(ledger_bytes(seal(run, records)))
     os.chmod(ledger, 0o600)
+    # A run that pinned a bundle has its copy (`start` writes it; design §5
+    # v2.10.10: an absent copy is `bundle.observed{missing}`, not "none").
+    bundle = directory / "bundle"
+    if any(r.get("type") == "bundle.pinned" for r in records) and not bundle.exists():
+        bundle.mkdir(mode=0o700)
+        (bundle / "composition.yaml").write_bytes(FIXTURE_COMPOSITION)
     return ledger
 
 

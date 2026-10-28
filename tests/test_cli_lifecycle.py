@@ -542,7 +542,7 @@ def test_ended_run_stale_claim_is_removed_by_continue_and_abort(af_bin: Path, tm
 
 
 def test_abort_records_the_principal_and_seals_damaged_ledgers_in_the_state_root(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §6 `abort`·§13 principal 유도(PR 4 이월): `run.aborted.authorized_by`는 CLI principal(CI env·TTY·host env 없음 → `ci`, host 세션 → `human/chat`), 손상 ledger는 원본을 상태 루트 archive에 digest 봉인(`corrupt: true`)."""
+    """원장 해당 없음 — 설계 §6 `abort`·§13 principal 유도(PR 4 이월): `run.aborted.authorized_by`는 CLI principal(CI env·TTY·host env 없음 → `ci`, host 세션 → `human/chat`), 손상 ledger는 원본을 상태 루트 archive에 digest 봉인(v2.10.10 `seal.json{kind: corrupt, files}`)."""
     rp, a, _ = _started(af_bin, tmp_path)
     b, _ = sh.ok_start(rp)
     result = sh.af(rp, "abort", "--run", a["run"], extra_env={"CLAUDECODE": "1"})
@@ -558,8 +558,9 @@ def test_abort_records_the_principal_and_seals_damaged_ledgers_in_the_state_root
     archive = Path(out["archive"])
     assert archive.is_relative_to(sh.state_root(rp) / "archive")
     seal = json.loads((archive / "seal.json").read_text())
-    assert seal["corrupt"] is True and seal["run"] == b["run"]
+    assert seal["kind"] == "corrupt" and seal["run"] == b["run"]  # v2.10.10 §5 directory archive
     assert (archive / "ledger.jsonl").read_bytes() == damaged
-    assert seal["sha256"] == hashlib.sha256(damaged).hexdigest()
+    assert seal["files"] == [{"path": "ledger.jsonl", "sha256": hashlib.sha256(damaged).hexdigest(),
+                              "bytes": len(damaged)}]
     assert ledger.read_bytes() == damaged  # never modified (INV-6)
     assert (lf.run_dir(rp.common, b["run"]) / "aborted.json").exists()
