@@ -438,6 +438,7 @@ FREE = {
     ("SchemaError", "got"), ("EvidenceCommand", "argv"), ("EvidenceVerify", "reason"),
     ("HandoffWritten", "reason"), ("ProfilePolicy", "require_gates_reason"),
     ("Verifier", "target"),  # v2.10.10 §5
+    ("SpecItem", "spec_id"), ("SpecDeltaItem", "spec_id"),  # v2.10.11 §5
 }
 
 
@@ -495,12 +496,12 @@ CONTROLLED = {
     ("ReviewProvenance", "template_digest"), ("RunCreated", "git_identity_observed"),
     ("RunCreated", "integration_base_oid"), ("RunCreated", "kit_version"), ("RunCreated", "pricing_digest"),
     ("RunCreated", "prompt_protocol_digest"), ("RunCreated", "render_format"), ("RunCreated", "security_digest"),
-    ("RunCreated", "target_ref"), ("RunDone", "sha"),
+    ("RunCreated", "target_ref"), ("RunCreated", "repo_id"), ("RunDone", "sha"),
     ("SchemaError", "expected"), ("SchemaError", "path"), ("SkillPin", "available"),
     ("SkillPin", "host_delivery"), ("SkillPin", "inject"), ("SkillPin", "sha256"), ("SkillPin", "shadows"),
     ("SkillPin", "tier"), ("SpecBaselined", "artifact_digest"), ("SpecBaselined", "artifact_path"),
     ("SpecChecked", "missing"), ("SpecDeltaConfirmed", "artifact_digest"),
-    ("SpecDeltaConfirmed", "delta_digest"), ("SpecDeltaItem", "spec_id"), ("SpecItem", "spec_id"),
+    ("SpecDeltaConfirmed", "delta_digest"),
     ("SpecObserved", "artifact_digest"), ("SpecObserved", "delta_digest"), ("StackPin", "depends_on"),
     ("StackPin", "digest"), ("StackPin", "id"), ("StackPin", "ignored_overrides"),
     ("StackPin", "local_override_digest"), ("StackPin", "profile"), ("StackPin", "provision_root"),
