@@ -70,11 +70,13 @@ def validate(data: dict) -> None:
             raise ManifestError(f"{key} must be a sha256 hex digest")
 
 
-def drift(manifest: dict, observed: dict) -> list[str]:
+def drift(manifest: dict, observed: dict, *, arm: str = "on") -> list[str]:
     """What a run observed that differs from the pin (empty = none).
 
     `observed` carries `host_version`, `host_binary_sha256`,
-    `model_observed`, `treatment_digest`, `fallback_used`."""
+    `model_observed`, `treatment_digest` (the digest the on arm's af run
+    really pinned; a missing one is drift), `fallback_used`. Only the on
+    arm has a treatment to compare."""
     out = []
     if observed.get("host_version") != manifest["host"]["version"]:
         out.append("host_version")
@@ -82,7 +84,7 @@ def drift(manifest: dict, observed: dict) -> list[str]:
         out.append("host_binary_sha256")
     if observed.get("model_observed") != manifest["model"]["requested"]:
         out.append("model_observed")
-    if observed.get("treatment_digest") != manifest["treatment_digest"]:
+    if arm == "on" and observed.get("treatment_digest") != manifest["treatment_digest"]:
         out.append("treatment_digest")
     if observed.get("fallback_used"):
         out.append("fallback_used")

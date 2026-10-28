@@ -87,6 +87,13 @@ def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path)
         raise RuntimeError(f"af start failed: {started.stdout} {started.stderr}")
     body = json.loads(started.stdout.splitlines()[0])
     facts.update(run=body["run"], ws=body["ws"]["path"], af=str(binary))
+    # The on arm's observed treatment is what its own af run pinned (Codex
+    # review P2): never the manifest pin itself.
+    ledger = repo / ".git" / "agent-flow" / "runs" / body["run"] / "ledger.jsonl"
+    for line in ledger.read_text(encoding="utf-8").splitlines():
+        record = json.loads(line)
+        if record.get("type") == "bundle.pinned":
+            facts["treatment_digest"] = record["payload"]["graph"]["treatment_digest"]
     return home, Path(body["ws"]["path"]), facts
 
 
@@ -119,7 +126,8 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
         observed = host.run(task, arm, home, checkout, split)
         wall = time.monotonic() - started
         verdict = oracle.judge(task, checkout, split)
-        drift = manifest.drift(pins, {**observed, "treatment_digest": pins["treatment_digest"]}) if pins else []
+        observed = {**observed, "treatment_digest": facts.get("treatment_digest")}
+        drift = manifest.drift(pins, observed, arm=arm) if pins else []
         return RunResult(task=task, stratum=stratum, arm=arm, completed=observed["completed"],
                          success=verdict.success, rules=verdict.rules, usd=observed["usd"],
                          tokens=observed["tokens"], wall_s=wall, drift=drift)

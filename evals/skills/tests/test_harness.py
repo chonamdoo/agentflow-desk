@@ -156,6 +156,8 @@ def test_any_pin_drift_or_fallback_is_reported():
     same = {"host_version": "2.1.312", "host_binary_sha256": HEX, "model_observed": "claude-opus-5-5",
             "treatment_digest": HEX, "fallback_used": False}
     assert manifest.drift(m, same) == []
+    assert manifest.drift(m, {**same, "treatment_digest": None}) == ["treatment_digest"]  # unobserved = drift
+    assert manifest.drift(m, {**same, "treatment_digest": None}, arm="off") == []
     assert manifest.drift(m, {**same, "model_observed": "claude-sonnet-5-5"}) == ["model_observed"]
     assert manifest.drift(m, {**same, "fallback_used": True}) == ["fallback_used"]
 

@@ -8,11 +8,14 @@ from . import decide
 from .runner import ARMS, RunResult
 
 
-def triples(results: list[RunResult]) -> tuple[dict[tuple[str, str], dict[str, RunResult]], list[str]]:
+def triples(results: list[RunResult], plan: list[tuple[str, str]]) -> tuple[dict[tuple[str, str], dict[str, RunResult]], list[str]]:
     """Complete, valid (task, stratum) triples and the strata left
     incomplete or invalid (those are `inconclusive`, never analysed on the
-    part that finished)."""
+    part that finished). Every planned entry counts — one that never ran
+    (a budget stop between triples) breaks its stratum (Codex review P2)."""
     grouped: dict[tuple[str, str], dict[str, RunResult]] = defaultdict(dict)
+    for key in plan:
+        grouped[key]
     for r in results:
         grouped[(r.task, r.stratum)][r.arm] = r
     complete, broken = {}, set()
@@ -24,8 +27,8 @@ def triples(results: list[RunResult]) -> tuple[dict[tuple[str, str], dict[str, R
     return complete, sorted(broken)
 
 
-def verdict(results: list[RunResult]) -> dict:
-    complete, broken = triples(results)
+def verdict(results: list[RunResult], plan: list[tuple[str, str]]) -> dict:
+    complete, broken = triples(results, plan)
     if broken or not complete:
         return {"overall": decide.INCONCLUSIVE, "reason": "incomplete_or_invalid_strata", "strata": broken}
     compliance = [(t["on"].rules and all(t["on"].rules.values()), t["native"].rules and all(t["native"].rules.values()))
