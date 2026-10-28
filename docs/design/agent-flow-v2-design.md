@@ -1114,5 +1114,5 @@ budget(USD, per run), wall time, attempts(invocation당 retry, `attempt_cap`), c
   - **run 격리(INV-8)**: hook의 상태 적재는 판정에 필요한 run만 읽고, 다른 run의 ledger 손상·비정규 파일은 그 run의 손상으로만 표시한다 — 이 run의 판정 입력을 바꾸지 않는다.
   - **binding 게시는 run ledger lock 아래 직렬화**: holder 재확인 → 게시; checkout당 live binding은 **그 checkout의 최신 binding 1개**(§5 정의 그대로 — 같은 attempt의 다른 세션 재사용은 거부, 최초 소유 세션 재호출만 멱등).
   - **payload에 cwd가 없으면** 모든 host에서 hook 프로세스 cwd로 대체(host 종류로 판정이 갈리지 않음, #169).
-  - **tripwire**: reflog는 시간순 **연속 hop 전부** 검증(중간 reset·branch 왕복 포함); `assume-unchanged`·`skip-worktree` tracked 파일은 별도 관측(#165); 보안 digest는 config `include`·`includeIf` 실제 대상 내용 포함; git 부재·timeout은 "관측 불가 = 변화"로 정지 안내(조용한 비활성 0). HEAD 축 (d)(run 커밋 미포함)는 PR 9.
+  - **tripwire**: 현재 leader HEAD(ref·OID)가 기준선과 **같으면** HEAD 축은 불변(중간 왕복·reset 후 복원은 결과가 같아 정지 사유 아님 — status·보안 축은 별도 판정); 다르면 reflog를 시간순 **연속 hop 전부** 검증(중간 reset·branch 전환 포함 — 하나라도 ff가 아니면 정지); `assume-unchanged`·`skip-worktree` tracked 파일은 별도 관측(#165); 보안 digest는 config `include`·`includeIf` 실제 대상 내용 포함; git 부재·timeout은 "관측 불가 = 변화"로 정지 안내(조용한 비활성 0). HEAD 축 (d)(run 커밋 미포함)는 PR 9.
   - **비밀**: spool 절단은 생략 부호 포함 길이로 엄격 감소; 스키마상 자유 문자열 `reason`은 전수 검사(`require_gates_reason` 포함), `leader_ff.skipped.reason`은 스키마를 닫힌 enum으로; `PGPASSWORD`·`MYSQL_PWD`·`curl -u user:pass`·v1 #381 사례 포함. `af host …`는 origin 자기 처리 목록에 추가(읽기 전용 adapter 뷰).
