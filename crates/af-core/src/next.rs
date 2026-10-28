@@ -215,6 +215,9 @@ enum Step {
 pub struct State {
     records: Vec<Record>,
     terminal: Option<Terminal>,
+    /// `run.created.principal == ci` (`--no-approval`, D10): a pending
+    /// spec delta has no one to confirm it (`approval_unavailable`).
+    ci_principal: bool,
     policy_pins: Vec<Limits>,
     bundle_pins: Vec<BundlePinned>,
     /// Every invocation in entry order; the last is the active one.
@@ -357,6 +360,7 @@ impl State {
         match &record.payload {
             Payload::RunCreated(created) => {
                 self.leader.pinned_security = created.security_digest.clone();
+                self.ci_principal = created.principal == Some(crate::record::PrincipalKind::Ci);
             }
             Payload::LeaderObserved(observed) => {
                 if self.leader.latest.is_none() {
@@ -549,6 +553,23 @@ impl State {
             Step::Need(decision, effect) => Next { decision, effect },
             Step::Block(blocked) => Next::just(Decision::Blocked(blocked)),
             Step::Wait(on) => Next::just(Decision::Wait { on }),
+            // A pending spec delta withholds the run-scope forward edges
+            // (R11 §5.2: `wait`, or `approval_unavailable` for a CI run).
+            Step::Emit { key, .. }
+                if node.scope == graph::Scope::Run
+                    && exp
+                        .edge(&node.name, key)
+                        .is_some_and(|e| e.class == Class::Forward && e.to != BLOCKED)
+                    && crate::specdelta::pending(&self.records).is_some() =>
+            {
+                if self.ci_principal {
+                    Next::just(Decision::Blocked(Blocked::ApprovalUnavailable))
+                } else {
+                    Next::just(Decision::Wait {
+                        on: WaitOn::SpecDeltaPending,
+                    })
+                }
+            }
             Step::Emit {
                 key,
                 facts,
@@ -1166,10 +1187,13 @@ impl State {
                 {
                     Some((r.seq, e.met))
                 }
+                // Bound to the item's content (R11 D-R20): a `modified`
+                // item needs a new approval, an unchanged one keeps it.
                 Payload::ApprovalSpecItem(a)
                     if item.verifier.kind == VerifierKind::Manual
                         && a.spec_id == item.spec_id
-                        && a.spec_rev <= rev =>
+                        && a.spec_rev <= rev
+                        && a.item_digest == crate::specdelta::item_digest(item) =>
                 {
                     Some((r.seq, true))
                 }

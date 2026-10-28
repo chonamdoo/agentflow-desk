@@ -39,6 +39,9 @@ pub enum Decision {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitOn {
+    /// A spec delta was observed and is not confirmed (R11 §5.2): the
+    /// run-scope forward edges wait for `spec confirm` or a restored artifact.
+    SpecDeltaPending,
     /// The run ended with `run.aborted`; nothing further is decided.
     RunAborted,
     /// No handler of this stage computes a step for the current state

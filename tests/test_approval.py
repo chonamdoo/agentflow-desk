@@ -171,11 +171,11 @@ def test_spec_recorder_writes_only_the_active_run_of_its_checkout(af_bin: Path, 
     rp.git("worktree", "add", "-q", "-b", "sibling", str(sibling))
     ledgers = {r: sh.ledger_path(rp, r).read_bytes() for r in (a["run"], b["run"])}
     for cwd in (rp.leader, sibling, sh.ws_of(b)):
-        refused = _approve(rp, a["ws"]["name"], "S1", 1, cwd)
+        refused = _approve(rp, a["ws"]["name"], "S2", 1, cwd)
         assert refused.returncode == 2, (cwd, refused.stdout, refused.stderr)
-    assert _approve(rp, b["ws"]["name"], "S1", 1, sh.ws_of(a)).returncode == 2
+    assert _approve(rp, b["ws"]["name"], "S2", 1, sh.ws_of(a)).returncode == 2
     assert {r: sh.ledger_path(rp, r).read_bytes() for r in ledgers} == ledgers
-    ok = _approve(rp, a["ws"]["name"], "S1", 1, sh.ws_of(a))
+    ok = _approve(rp, a["ws"]["name"], "S2", 1, sh.ws_of(a))
     assert ok.returncode == 0, ok.stdout + ok.stderr
     assert len(sh.of_type(rp, a["run"], "approval.spec_item")) == 1
     assert sh.ledger_path(rp, b["run"]).read_bytes() == ledgers[b["run"]]
