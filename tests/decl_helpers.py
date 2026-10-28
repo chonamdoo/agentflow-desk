@@ -6,11 +6,14 @@ and never import the implementation.
 
 from __future__ import annotations
 
+import atexit
 import json
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
-import ledger_fixture as lf
+import install_helpers as ih
 
 
 def af(af_bin: Path, *args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -37,8 +40,34 @@ def refused(result: subprocess.CompletedProcess[str]) -> str:
     return lines[0][len("af: "):]
 
 
+_INSTALLED: dict[Path, Path] = {}
+
+
+def _installed_root(start: Path) -> Path | None:
+    """The enclosing checkout of ``start`` when that checkout has an installation."""
+    for candidate in (start, *start.parents):
+        if (candidate / ".git").exists():
+            return candidate if (ih.kit_dir(candidate) / "kit.json").is_file() else None
+    return None
+
+
+def installed_cwd(af_bin: Path) -> Path:
+    """A shared installed repository to run relayed verbs from when the file
+    under test lives outside any checkout (design §14.1 v2.10.4: commands other
+    than the self-handled and recovery verbs need an installation; fixture prep
+    only — ``decl check`` reads the file named by its argument)."""
+    if af_bin not in _INSTALLED:
+        base = Path(tempfile.mkdtemp(prefix="af-decl-"))
+        atexit.register(shutil.rmtree, base, True)
+        _INSTALLED[af_bin] = ih.install_repo(af_bin, base / "repo")
+    return _INSTALLED[af_bin]
+
+
 def check(af_bin: Path, kind: str, path: Path) -> subprocess.CompletedProcess[str]:
-    return af(af_bin, "decl", "check", kind, str(path), cwd=path.parent)
+    # The file is passed by path; the cwd only has to be inside an installed
+    # repository (its own checkout when it lives in one).
+    cwd = path.parent if _installed_root(path.parent) else installed_cwd(af_bin)
+    return af(af_bin, "decl", "check", kind, str(path), cwd=cwd)
 
 
 def write(path: Path, text: str) -> Path:
@@ -47,11 +76,15 @@ def write(path: Path, text: str) -> Path:
     return path
 
 
-def checkout(tmp_path: Path) -> Path:
-    """A git checkout (leader) with an empty ``.agent-flow/``."""
-    root = lf.make_repo(tmp_path / "repo")
-    (root / ".agent-flow").mkdir()
-    return root
+def checkout(af_bin: Path, tmp_path: Path) -> Path:
+    """A git checkout (leader) with an installation.
+
+    design §14.1 v2.10.4: ``decl`` is relayed to the installed binary, so the
+    checkout needs an installation (fixture prep only). ``install --ci`` leaves
+    ``.agent-flow/`` with the receipt-tracked project copies (``profiles/``,
+    ``skills/``, ``templates/``, ``bin/``) and the runtime root ``.git/agent-flow/``.
+    """
+    return ih.install_repo(af_bin, tmp_path / "repo")
 
 
 def staging_file(root: Path, kind: str) -> Path:

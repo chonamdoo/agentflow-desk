@@ -55,7 +55,7 @@ def test_profile_yaml_rejects_unknown_keys_with_path_and_line(af_bin, tmp_path: 
 
 def test_profile_override_may_only_name_the_overridable_sections(af_bin, tmp_path: Path):
     """원장 #300 — 유지(`.local.yaml` override도 같은 규칙; 덮을 수 없는 키(`id` 등)는 무시가 아니라 거부)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     profiles = root / ".agent-flow" / "profiles"
     dh.write(profiles / "probe.yaml", dh.PROFILE)
     local = dh.write(profiles / "probe.local.yaml", "pr:\n  merge_strategy: rebase\nid: other\n")
@@ -66,7 +66,7 @@ def test_profile_override_may_only_name_the_overridable_sections(af_bin, tmp_pat
 
 def test_profile_digest_is_the_raw_bytes_and_overrides_merge_deep_with_list_replacement(af_bin, tmp_path: Path):
     """원장 #300 — 유지(`bundle.pinned.profile.digest`는 원문 바이트; override 병합은 dict 깊게·리스트 치환, 최종 canonical digest는 `local_override_digest` — R15 D-P3)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     profiles = root / ".agent-flow" / "profiles"
     base = dh.write(profiles / "probe.yaml", dh.PROFILE + "# trailing comment changes the digest\n")
     plain = dh.ok(dh.af(af_bin, "decl", "profile", "probe", cwd=root))
@@ -93,7 +93,7 @@ def test_profile_digest_is_the_raw_bytes_and_overrides_merge_deep_with_list_repl
 
 def test_override_target_branch_must_stay_the_integration_branch(af_bin, tmp_path: Path):
     """원장 #20 — 유지(profile이 선언한 branching·PR target 계약을 override가 어긋나게 만들 수 없다; `pr.target_branch`는 `run.created.target_ref`로 pin될 값)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     profiles = root / ".agent-flow" / "profiles"
     dh.write(profiles / "probe.yaml", dh.PROFILE)
     local = dh.write(profiles / "probe.local.yaml", "pr:\n  target_branch: develop\n")
@@ -108,13 +108,16 @@ def test_profile_id_must_match_its_file_name(af_bin, tmp_path: Path):
     assert dh.refused(dh.check(af_bin, "profile", path)) == (
         f"{path}:1: id: 'other' does not match the file name 'probe'"
     )
-    unknown = dh.refused(dh.af(af_bin, "decl", "profile", "nope", cwd=dh.checkout(tmp_path)))
+    unknown = dh.refused(dh.af(af_bin, "decl", "profile", "nope", cwd=dh.checkout(af_bin, tmp_path)))
     assert "no such profile 'nope'" in unknown
 
 
 def test_project_profile_copy_wins_over_the_catalog_and_falls_back_when_absent(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §6 `decl`·§32.7(v2.10.6 profile 해석 순서; #147 설치 사본과 같은 경로): 설치본 profile 사본은 프로젝트 정본 — `.agent-flow/profiles/<id>.yaml`이 있으면 그것, 없으면 내장 카탈로그; 같은 id는 shadow 오류가 아니다."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
+    # design §14.1 v2.10.4: install leaves a project copy of `generic`; the
+    # catalog case starts without it (fixture prep only).
+    (root / ".agent-flow" / "profiles" / "generic.yaml").unlink()
     catalog = dh.ok(dh.af(af_bin, "decl", "profile", "generic", cwd=root))
     assert catalog["source"] == "catalog" and catalog["path"] == "kit:profiles/generic.yaml"
 
@@ -135,7 +138,9 @@ def test_project_profile_copy_wins_over_the_catalog_and_falls_back_when_absent(a
     copy.unlink()
     fallback = dh.ok(dh.af(af_bin, "decl", "profile", "generic", cwd=root))
     assert fallback["source"] == "catalog" and fallback["digest"] == catalog["digest"]
-    assert fallback["profile"]["pr"] == {"merge_strategy": "rebase"}
+    # The catalog `generic` declares its own `pr` section since install-min:
+    # the override still merges deep onto whatever the catalog declares.
+    assert fallback["profile"]["pr"] == {**(catalog["profile"].get("pr") or {}), "merge_strategy": "rebase"}
 
 
 # --- R14 V28 skill declarations -------------------------------------------------
@@ -219,7 +224,7 @@ def test_personal_skill_overlay_follows_the_same_rules(af_bin, tmp_path: Path, b
 ])
 def test_stacks_schema_follows_strict_yaml_rules_and_rejects_escaping_roots(af_bin, tmp_path: Path, stacks, expected):
     """원장 #300 — 유지(R15 V29: `stacks[]` strict — id 규칙·유일, `root`/`provision_root`는 checkout 상대 정규화 경로(절대·`..`·symlink 구성요소 거부), `(profile, root)` 중복·`depends_on` 미지·순환 거부, profile은 카탈로그 또는 custom)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     os.symlink(tmp_path, root / "link")
     team = _team(root, f"stacks: {stacks}\n")
     message = _stacks_refused(af_bin, root)
@@ -229,7 +234,7 @@ def test_stacks_schema_follows_strict_yaml_rules_and_rejects_escaping_roots(af_b
 
 def test_stack_defaults_are_explicit_in_the_normalized_declaration(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §7.1·R15 §2.3: `provision_root` 기본 = `root`(상위 자동 탐색 없음), `depends_on: []`, `gates_always: false` — 각 스택은 profile 원문 digest를 가진다."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     custom = _custom_profile(root, "web")
     _team(root, "stacks:\n  - {id: web, profile: web, root: apps/web}\n"
           "  - {id: lib, profile: generic, root: libs/lib, provision_root: ., depends_on: [web], gates_always: true}\n")
@@ -246,9 +251,9 @@ def test_stack_defaults_are_explicit_in_the_normalized_declaration(af_bin, tmp_p
 
 def test_profile_sugar_line_equals_single_default_stack(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §3·§7.1·R15 §2.3: `profile: <id>` 한 줄은 `stacks: [{id: default, profile: <id>, root: .}]`와 같은 선언(정규화·declaration digest 동일); 둘을 같이 쓰면 오류."""
-    sugar_root = dh.checkout(tmp_path / "sugar")
+    sugar_root = dh.checkout(af_bin, tmp_path / "sugar")
     _team(sugar_root, "profile: generic\n")
-    long_root = dh.checkout(tmp_path / "long")
+    long_root = dh.checkout(af_bin, tmp_path / "long")
     _team(long_root, "stacks:\n  - id: default\n    profile: generic\n    root: .\n")
     sugar, long = _stacks(af_bin, sugar_root), _stacks(af_bin, long_root)
     assert sugar["stacks"] == long["stacks"]
@@ -261,7 +266,7 @@ def test_profile_sugar_line_equals_single_default_stack(af_bin, tmp_path: Path):
 
 def test_stack_local_override_merges_by_id_and_restores_team_on_delete(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §7.1·R15 D-P4: `stacks.local.yaml`은 stack id 단위 병합(같은 id 치환·새 id 추가·`remove: [id]`), 파일 삭제 = 팀 선언 복원; 팀 선언이 있으면 `allow_override`에 `local`이 있을 때만 적용(없으면 무시 + `ignored_overrides`)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     _custom_profile(root, "web")
     team_body = ("stacks:\n  - {id: default, profile: generic, root: .}\n  - {id: web, profile: web, root: apps/web}\n"
                  "  - {id: docs, profile: generic, root: docs}\n")
@@ -415,7 +420,7 @@ def test_every_declaration_file_rejects_unknown_keys_with_path_and_line(af_bin, 
 @pytest.mark.parametrize("kind", ["skills", "stacks"])
 def test_staging_is_read_strictly_and_never_as_empty(af_bin, tmp_path: Path, kind):
     """원장 해당 없음 — 설계 §3·§5(INV-8 공유 입력)·R14 §2.2·R15 §4.1: `<common>/agent-flow/<kind>-staging.json`의 부재는 pending 0이지만 손상·미지원 schema·seq 불연속은 오류(빈 상태로 읽지 않음)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     _team(root, "profile: generic\n")
     empty = _stacks(af_bin, root)
     assert empty["staging_entries"] == 0
@@ -438,7 +443,7 @@ def test_staging_is_read_strictly_and_never_as_empty(af_bin, tmp_path: Path, kin
 
 def test_declaration_digest_covers_team_local_and_staging(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §5 `stacks_declaration_digest`(선언 입력 team ∪ local ∪ staging의 canonical digest, staging CAS 입력)."""
-    root = dh.checkout(tmp_path)
+    root = dh.checkout(af_bin, tmp_path)
     _team(root, "profile: generic\npolicy_envelope:\n  stacks: {allow_override: [local, staging]}\n")
     first = _stacks(af_bin, root)["declaration_digest"]
     dh.write(dh.staging_file(root, "stacks"), _staging("stacks", _entry("stacks")))
