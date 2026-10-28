@@ -909,6 +909,8 @@ fn providers(opts: &Options) -> R<Vec<Value>> {
 
 // --- spec (#162, §13(d)) --------------------------------------------------------------------
 
+const SPEC_ID_MAX: usize = 64;
+
 pub fn parse_spec(text: &str) -> Result<Vec<Value>, String> {
     let mut items: Vec<Value> = Vec::new();
     for (n, line) in text.lines().enumerate() {
@@ -928,7 +930,9 @@ pub fn parse_spec(text: &str) -> Result<Vec<Value>, String> {
             )
         };
         let (id, rest) = rest.split_once(": ").ok_or_else(bad)?;
+        // §6 v2.10.11: at most 64 characters (and a free string, §5).
         if id.is_empty()
+            || id.len() > SPEC_ID_MAX
             || !id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
@@ -1230,7 +1234,11 @@ fn repository_checks(ctx: &Ctx) -> R<()> {
             k if k.starts_with("include.") || k.starts_with("includeif.") => {
                 Some("the repository config includes another config file")
             }
-            k if EXECUTABLE_KEYS.contains(&k) => Some("the repository config names an executable"),
+            k if EXECUTABLE_KEYS.contains(&k)
+                || (k.starts_with("credential.") && k.ends_with(".helper")) =>
+            {
+                Some("the repository config names an executable")
+            }
             k if (k.starts_with("filter.")
                 && (k.ends_with(".clean")
                     || k.ends_with(".smudge")
@@ -1332,63 +1340,11 @@ fn check_state_root(state: &Path, repo_id: &str) -> R<()> {
     Ok(())
 }
 
-/// The repository id (§3 v2.10.10, #140): a UUIDv7 created once in
-/// `<common>/agent-flow/repo-id` (`O_EXCL` temporary + hard link: the first
-/// writer wins, a crash leaves either nothing or the whole id) and never
-/// derived from a path or an inode. A malformed id is an error
-/// (`InvalidData`), never replaced.
+/// The repository id (§3 v2.10.10·v2.10.11, #140): `af_install::repoid` —
+/// created once, restored from the runs' `run.created.repo_id` when damaged,
+/// `InvalidData` when damaged with nothing recorded.
 pub fn repo_id(common: &Path) -> io::Result<String> {
-    let runtime = common.join("agent-flow");
-    let path = runtime.join("repo-id");
-    let read = |path: &Path| -> io::Result<String> {
-        let bytes = af_install::fsutil::read_regular(path)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "repo-id vanished"))?;
-        let text = String::from_utf8(bytes).unwrap_or_default();
-        let id = text.strip_suffix('\n').unwrap_or(&text);
-        if crate::runsel::is_uuidv7(id) {
-            Ok(id.to_owned())
-        } else {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("{} is not a UUIDv7 repository id", path.display()),
-            ))
-        }
-    };
-    match fs::symlink_metadata(&path) {
-        Ok(_) => return read(&path),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    match fs::create_dir(&runtime) {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e),
-    }
-    let id = uuidv7()?;
-    let tmp = runtime.join(format!(".repo-id.tmp-{}-{}", std::process::id(), nonce()?));
-    let result = (|| -> io::Result<()> {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o644)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
-            .open(&tmp)?;
-        file.write_all(format!("{id}\n").as_bytes())?;
-        file.sync_all()?;
-        match fs::hard_link(&tmp, &path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        if let Ok(d) = fs::File::open(&runtime) {
-            let _ = d.sync_all();
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_file(&tmp);
-    result?;
-    read(&path)
+    af_install::repoid::resolve(common)
 }
 
 // --- ids, records ------------------------------------------------------------------------------
@@ -2202,6 +2158,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "target_ref": format!("refs/heads/{target_name}"),
         "security_digest": measured.snapshot.security,
         "base_selected_by": base.selected_by,
+        "repo_id": repo_id,
     });
     if opts.no_approval {
         // D10: the run's principal is pinned; no later session approves for it.
@@ -2495,7 +2452,9 @@ fn write(ctx: &Ctx, plan: &Plan) -> R<(Value, Vec<u8>)> {
         .map_err(|e| io_fail("worktree-create.lock", e))?;
     lock.lock()
         .map_err(|e| io_fail("worktree-create.lock", e))?;
-    journal::recover(&ctx.ctl, &ctx.leader, &ctx.common).map_err(|e| fail("start_journal", e))?;
+    // Interrupted starts of dead processes: undone when safe, otherwise kept
+    // as their own run's report item — never a reason to stop this start.
+    journal::recover(&ctx.ctl, &ctx.leader, &ctx.common);
     recheck_adoption(ctx, plan)?;
     let mut j = Journal {
         run: plan.run.clone(),
@@ -2510,9 +2469,15 @@ fn write(ctx: &Ctx, plan: &Plan) -> R<(Value, Vec<u8>)> {
         .map_err(|e| io_fail("start journal", e))?;
     let result = write_journaled(ctx, plan, &mut j);
     if result.is_err() {
-        // Undo exactly what the journal names; a partial undo keeps the
-        // journal for the next start (resume-closed).
-        let _ = j.undo(&ctx.ctl, &ctx.leader, &ctx.common);
+        // Undo exactly what the journal names; what this process cannot undo
+        // stays journaled for the next start or `abort --run` (resume-closed).
+        let done = j.undo(&ctx.ctl, &ctx.leader, &ctx.common, journal::Mode::InProcess);
+        if done.committed || done.left.is_empty() {
+            let _ = j.finish(&ctx.common);
+        } else {
+            j.last_error = Some(done.left.join("; "));
+            let _ = j.save(&ctx.common);
+        }
     } else {
         j.finish(&ctx.common)
             .map_err(|e| io_fail("start journal", e))?;
@@ -2602,6 +2567,17 @@ fn write_journaled(ctx: &Ctx, plan: &Plan, j: &mut Journal) -> R<(Value, Vec<u8>
     } else {
         carry(&ctx.leader, &plan.ws_path, &plan.carry)
     };
+    // The carried files are start's own (not work) for a later undo.
+    j.carried = setup["copied"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    j.save(common).map_err(|e| io_fail("start journal", e))?;
     if let Some(spec) = &plan.spec {
         write_spec(&plan.ws_path, spec, j, common)?;
     }
@@ -2620,6 +2596,12 @@ fn write_journaled(ctx: &Ctx, plan: &Plan, j: &mut Journal) -> R<(Value, Vec<u8>
     }
     dir.write_genesis(&run_lock, &genesis)
         .map_err(|e| io_fail("ledger", e))?;
+    // The commit point (§6 v2.10.11): from here the run exists.
+    if fault("kill_after_genesis") {
+        std::process::abort();
+    }
+    j.genesis_digest = Some(af_core::ledger::sha256_hex(&genesis));
+    j.save(common).map_err(|e| io_fail("start journal", e))?;
     if fault("fail_before_claim") {
         return Err(injected("fail_before_claim"));
     }
