@@ -43,8 +43,51 @@ pub fn token_matches(
         .is_ok()
 }
 
+fn approval_mac(run_secret: &[u8], run: &str, report_digest: &str) -> HmacSha256 {
+    let mut mac = HmacSha256::new_from_slice(run_secret).expect("HMAC accepts any key length");
+    mac.update(&canonical(&json!(["leader_drift_ack", run, report_digest])));
+    mac
+}
+
+/// The approval token of a leader status-axis report (design §5: bound to
+/// `(run, report_digest)` — one token per report, whichever `continue`
+/// computed it).
+pub fn approval_token(run_secret: &[u8], run: &str, report_digest: &str) -> String {
+    hex::encode(
+        approval_mac(run_secret, run, report_digest)
+            .finalize()
+            .into_bytes(),
+    )
+}
+
+/// Whether `presented` approves exactly that report (constant time).
+pub fn approval_matches(
+    run_secret: &[u8],
+    run: &str,
+    report_digest: &str,
+    presented: &str,
+) -> bool {
+    let Ok(bytes) = hex::decode(presented) else {
+        return false;
+    };
+    approval_mac(run_secret, run, report_digest)
+        .verify_slice(&bytes)
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_approval_token_names_one_report_of_one_run() {
+        let secret = b"run-secret";
+        let token = approval_token(secret, "r1", "d1");
+        assert!(approval_matches(secret, "r1", "d1", &token));
+        assert!(!approval_matches(secret, "r1", "d2", &token));
+        assert!(!approval_matches(secret, "r2", "d1", &token));
+        assert!(!approval_matches(b"other", "r1", "d1", &token));
+        assert_ne!(token, attempt_token(secret, "r1", 0, "d1"));
+    }
+
     use super::*;
 
     #[test]

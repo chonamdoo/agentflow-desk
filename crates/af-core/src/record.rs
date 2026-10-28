@@ -184,6 +184,23 @@ pub struct RunCreated {
     pub cost: CostCoverage,
     #[serde(default)]
     pub git_identity_observed: Option<String>,
+    /// §7.1: the profile's PR target as a full ref (`refs/heads/<b>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_ref: Option<String>,
+    /// §7.1 (3)·§7.2: the security digest set pinned at `start`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_digest: Option<String>,
+    /// §7.1 r2 G11: `profile` (new int ws) or `reuse_merge_base`
+    /// (`--reuse-existing-worktree`, the v1 #208 rule applied once).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_selected_by: Option<BaseSelectedBy>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BaseSelectedBy {
+    Profile,
+    ReuseMergeBase,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1232,7 +1249,13 @@ pub struct LeaderObserved {
     pub head: HeadMove,
     pub status_paths: Vec<String>,
     pub security_digest: String,
+    /// The digest of the reported leader status (the status-axis report an
+    /// `approval.leader_drift_ack` approves).
     pub report_digest: String,
+    /// The HEAD-axis classification the observation computed against the
+    /// last accepted observation (§7.2 (a)–(d)); absent = an allowed move.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head_drift: Option<crate::taxonomy::HeadDriftKind>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

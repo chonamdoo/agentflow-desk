@@ -185,7 +185,29 @@ pub fn read(bytes: &[u8], run: &str) -> Read {
 /// (with its LF). The result is re-read so a writer can never append a
 /// record this kit would itself reject.
 pub fn seal_next(bytes: &[u8], run: &str, unsealed: Map<String, Value>) -> Result<Vec<u8>, String> {
-    let current = read(bytes, run);
+    seal(bytes, read(bytes, run), run, unsealed)
+}
+
+/// Seal the first record of a new run (`start`): `run.created` against
+/// [`GENESIS`], re-read like any other. [`seal_next`] keeps refusing an
+/// empty ledger — no bytes is never an appendable (or empty) run.
+pub fn seal_genesis(run: &str, unsealed: Map<String, Value>) -> Result<Vec<u8>, String> {
+    if unsealed.get("type").and_then(Value::as_str) != Some("run.created") {
+        return Err("the first record of a run is run.created".into());
+    }
+    let empty = Read {
+        ledger: Ledger::default(),
+        error: None,
+    };
+    seal(b"", empty, run, unsealed)
+}
+
+fn seal(
+    bytes: &[u8],
+    current: Read,
+    run: &str,
+    unsealed: Map<String, Value>,
+) -> Result<Vec<u8>, String> {
     if let Some(error) = current.error {
         return Err(alloc::format!("ledger is not appendable: {error:?}"));
     }

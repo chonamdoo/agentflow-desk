@@ -68,6 +68,45 @@ pub struct State {
     tasks: BTreeMap<String, TaskAttempts>,
     tree: Option<(String, Vec<String>, bool)>,
     verified: BTreeSet<String>,
+    leader: LeaderAxes,
+    /// Integration workspaces whose latest `ws.observed` is `absent` or
+    /// `replaced` (§7.1 D-M16: the int ws itself is gone).
+    lost_ws: BTreeSet<String>,
+    integration_ws: BTreeSet<String>,
+}
+
+/// The three leader axes as the ledger records them (§7.2): the baseline is
+/// the first `leader.observed` (written by `start`) and the security digest
+/// `run.created` pins; an `approval.leader_drift_ack` of a recorded report
+/// re-baselines the status axis to exactly that report (#169).
+#[derive(Clone, Debug, Default)]
+struct LeaderAxes {
+    pinned_security: Option<String>,
+    baseline_security: Option<String>,
+    baseline_report: Option<String>,
+    /// `observation_seq → report_digest` of every recorded observation.
+    reports: BTreeMap<u64, String>,
+    latest: Option<crate::record::LeaderObserved>,
+}
+
+impl LeaderAxes {
+    fn blocked(&self) -> Option<Blocked> {
+        let latest = self.latest.as_ref()?;
+        let security = self
+            .pinned_security
+            .as_ref()
+            .or(self.baseline_security.as_ref())?;
+        if latest.security_digest != *security {
+            return Some(Blocked::RepoMetadataTampered);
+        }
+        if let Some(kind) = latest.head_drift {
+            return Some(Blocked::LeaderHeadDrift { kind });
+        }
+        if self.baseline_report.as_ref() != Some(&latest.report_digest) {
+            return Some(Blocked::LeaderStatusDrift);
+        }
+        None
+    }
 }
 
 fn success_slot_kind(kind: CostKind) -> ProviderKind {
@@ -144,6 +183,42 @@ impl State {
     /// Fold one record.
     pub fn apply(&mut self, record: &Record) {
         match &record.payload {
+            Payload::RunCreated(created) => {
+                self.leader.pinned_security = created.security_digest.clone();
+            }
+            Payload::LeaderObserved(observed) => {
+                if self.leader.latest.is_none() {
+                    self.leader.baseline_security = Some(observed.security_digest.clone());
+                    self.leader.baseline_report = Some(observed.report_digest.clone());
+                }
+                self.leader
+                    .reports
+                    .insert(observed.observation_seq, observed.report_digest.clone());
+                self.leader.latest = Some(observed.clone());
+            }
+            Payload::ApprovalLeaderDriftAck(ack) => {
+                if self.leader.reports.get(&ack.observation_seq) == Some(&ack.report_digest) {
+                    self.leader.baseline_report = Some(ack.report_digest.clone());
+                }
+            }
+            Payload::WsAllocated(ws) if ws.kind == crate::record::WsKind::Integration => {
+                self.integration_ws.insert(ws.ws.clone());
+                self.lost_ws.remove(&ws.ws);
+            }
+            Payload::WsReleased(ws) => {
+                self.integration_ws.remove(&ws.ws);
+                self.lost_ws.remove(&ws.ws);
+            }
+            Payload::WsObserved(observed) if self.integration_ws.contains(&observed.ws) => {
+                match observed.state {
+                    crate::record::WsState::Present => {
+                        self.lost_ws.remove(&observed.ws);
+                    }
+                    crate::record::WsState::Absent | crate::record::WsState::Replaced => {
+                        self.lost_ws.insert(observed.ws.clone());
+                    }
+                }
+            }
             Payload::RunDone(_) => self.terminal = Some(Terminal::Done),
             Payload::RunAborted(_) => self.terminal = Some(Terminal::Aborted),
             Payload::PolicyPinned(limits) => self.policy_pins.push(limits.clone()),
@@ -252,6 +327,12 @@ impl State {
         let Some(policy) = self.policy() else {
             return Decision::Blocked(Blocked::BundleInvalid);
         };
+        if !self.lost_ws.is_empty() {
+            return Decision::Blocked(Blocked::ClaimMissing);
+        }
+        if let Some(blocked) = self.leader.blocked() {
+            return Decision::Blocked(blocked);
+        }
         if let Some(slot) = self
             .slots
             .iter()
@@ -343,5 +424,164 @@ pub fn needs_blocked_record(records: &[Record], column: &[Decision], decision: &
             };
             recorded != blocked || column[index..].iter().any(|d| d != decision)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ledger::seal_genesis;
+    use crate::seal_next;
+    use alloc::vec;
+    use serde_json::{Map, Value, json};
+
+    const RUN: &str = "0192f3a4-5b6c-7000-8000-000000000001";
+
+    fn rec(kind: &str, payload: Value) -> Map<String, Value> {
+        json!({"ts": "t", "type": kind, "run": RUN, "schema": 1,
+               "actor": {"kind": "controller"}, "payload": payload})
+        .as_object()
+        .unwrap()
+        .clone()
+    }
+
+    fn observed(
+        n: u64,
+        head: &str,
+        report: &str,
+        security: &str,
+        drift: Option<&str>,
+    ) -> Map<String, Value> {
+        let mut p = json!({"observation_seq": n, "head": {"old": "a", "new": head, "branch": "refs/heads/main"},
+                           "status_paths": [], "security_digest": security, "report_digest": report});
+        if let Some(d) = drift {
+            p["head_drift"] = json!(d);
+        }
+        rec("leader.observed", p)
+    }
+
+    fn ledger(extra: Vec<Map<String, Value>>) -> Vec<u8> {
+        let created = rec(
+            "run.created",
+            json!({
+            "kit_version": "x", "render_format": "r", "pricing_digest": "d", "prompt_protocol_digest": "d",
+            "providers": [], "host_compat": {"host": "claude", "registered": true, "roles": []},
+            "enforcement": "none", "integration_base_oid": "a", "cost": {"coverage": "c"},
+            "security_digest": "S"}),
+        );
+        let limits = rec(
+            "policy.pinned",
+            json!({
+            "max_attempts": 3, "max_plan_revs": 2, "review_rounds_max": 3, "max_plan_submissions": 5,
+            "max_revisions": 3, "max_revision_acks": 2, "max_node_invocations": null,
+            "provider_retry": {"max": 3, "backoff_s": [1]}, "verify": {"rerun_on_fail": 1},
+            "changed_paths_max": 10}),
+        );
+        let bundle = rec(
+            "bundle.pinned",
+            json!({
+            "graph": {"id": "g", "version": 1, "digest_source": "d", "digest_expanded": "d",
+                      "treatment_digest": "d", "subgraphs": {}, "node_types": {}, "prompts": {},
+                      "loader_format": "1", "source": null, "eval_status": "candidate", "selected_by": "explicit"},
+            "team": null, "skills": {}, "skills_placements": {},
+            "profile": {"stacks": [], "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                        "detect_rules_digest": "d", "stacks_declaration_digest": "d", "effective_digest": "d"}}),
+        );
+        let mut bytes = seal_genesis(RUN, created).unwrap();
+        for r in [
+            vec![limits, bundle, observed(1, "h1", "R1", "S", None)],
+            extra,
+        ]
+        .concat()
+        {
+            let line = seal_next(&bytes, RUN, r).unwrap();
+            bytes.extend_from_slice(&line);
+        }
+        bytes
+    }
+
+    fn blocked(bytes: &[u8]) -> Option<Blocked> {
+        match next(bytes, RUN) {
+            Decision::Blocked(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_three_leader_axes_come_from_recorded_observations_only() {
+        assert_eq!(blocked(&ledger(vec![])), None);
+        // A recorded fast-forward (no drift) moves nothing.
+        assert_eq!(
+            blocked(&ledger(vec![observed(2, "h2", "R1", "S", None)])),
+            None
+        );
+        assert_eq!(
+            blocked(&ledger(vec![observed(2, "h2", "R2", "S", None)])),
+            Some(Blocked::LeaderStatusDrift)
+        );
+        assert_eq!(
+            blocked(&ledger(vec![observed(2, "h2", "R1", "S", Some("non_ff"))])),
+            Some(Blocked::LeaderHeadDrift {
+                kind: crate::taxonomy::HeadDriftKind::NonFf
+            })
+        );
+        assert_eq!(
+            blocked(&ledger(vec![observed(2, "h1", "R2", "T", None)])),
+            Some(Blocked::RepoMetadataTampered)
+        );
+        // Restoring the reported state resolves the axis.
+        assert_eq!(
+            blocked(&ledger(vec![
+                observed(2, "h1", "R2", "S", None),
+                observed(3, "h1", "R1", "S", None)
+            ])),
+            None
+        );
+    }
+
+    #[test]
+    fn an_ack_rebaselines_exactly_the_reported_status() {
+        let ack = |n: u64, digest: &str| {
+            rec(
+                "approval.leader_drift_ack",
+                json!({
+                "authorized_by": {"kind": "human", "channel": "chat"}, "recorded_by": {"kind": "agent"},
+                "observation_seq": n, "report_digest": digest}),
+            )
+        };
+        let acked = ledger(vec![observed(2, "h1", "R2", "S", None), ack(2, "R2")]);
+        assert_eq!(blocked(&acked), None);
+        // An ack naming a report that was never recorded approves nothing.
+        let forged = ledger(vec![observed(2, "h1", "R2", "S", None), ack(2, "R9")]);
+        assert_eq!(blocked(&forged), Some(Blocked::LeaderStatusDrift));
+        // A later change after the ack is drift again.
+        let later = ledger(vec![
+            observed(2, "h1", "R2", "S", None),
+            ack(2, "R2"),
+            observed(3, "h1", "R3", "S", None),
+        ]);
+        assert_eq!(blocked(&later), Some(Blocked::LeaderStatusDrift));
+    }
+
+    #[test]
+    fn a_lost_int_ws_is_claim_missing() {
+        let ws = rec(
+            "ws.allocated",
+            json!({"ws": "int-x", "kind": "integration", "path": "/p",
+                                            "branch": "refs/heads/int-x", "base_oid": "a", "host_registrations": null}),
+        );
+        let gone = rec(
+            "ws.observed",
+            json!({"ws": "int-x", "state": "absent", "identity": ""}),
+        );
+        let back = rec(
+            "ws.observed",
+            json!({"ws": "int-x", "state": "present", "identity": "e"}),
+        );
+        assert_eq!(
+            blocked(&ledger(vec![ws.clone(), gone.clone()])),
+            Some(Blocked::ClaimMissing)
+        );
+        assert_eq!(blocked(&ledger(vec![ws, gone, back])), None);
     }
 }

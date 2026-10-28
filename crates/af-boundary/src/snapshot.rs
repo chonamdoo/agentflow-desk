@@ -27,6 +27,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use af_core::taxonomy::HeadDriftKind;
+
 use crate::repo::{self, Head};
 
 pub const FORMAT: u64 = 1;
@@ -64,7 +66,82 @@ pub struct Snapshot {
     pub status: Option<BTreeMap<String, String>>,
     pub security: String,
     pub surface: BTreeMap<String, String>,
+    /// Why the status axis is unobserved (never serialized: a binding
+    /// stores the observation, not the failure).
+    #[serde(skip)]
+    pub failure: Option<GitFailure>,
 }
+
+/// A git call of the snapshot that did not answer (#111): a spawn failure,
+/// a timeout or a non-zero exit, with whether it was lock contention (#112).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct GitFailure {
+    pub contended: bool,
+    pub detail: String,
+}
+
+/// Whether git's stderr reports a lock held by someone else (the only
+/// failure a snapshot retries, #112).
+pub fn lock_contention(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr);
+    (text.contains(".lock") && (text.contains("File exists") || text.contains("Unable to create")))
+        || text.contains("cannot lock ref")
+}
+
+fn failure_of(answer: &Option<(i32, Vec<u8>, Vec<u8>)>, what: &str) -> Option<GitFailure> {
+    match answer {
+        Some((0, _, _)) => None,
+        Some((code, _, err)) => Some(GitFailure {
+            contended: lock_contention(err),
+            detail: format!(
+                "git {what} exited {code}: {}",
+                String::from_utf8_lossy(err)
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+            ),
+        }),
+        None => Some(GitFailure {
+            contended: false,
+            detail: format!("git {what} could not run or timed out"),
+        }),
+    }
+}
+
+/// The digest of the status axis report (`leader.observed.report_digest`,
+/// §7.2): the dirty paths with their porcelain codes and content digests.
+/// `None` when the status axis is unobserved.
+pub fn status_report_digest(snapshot: &Snapshot) -> Option<String> {
+    let status = snapshot.status.as_ref()?;
+    let value = serde_json::to_value(status).ok()?;
+    Some(af_core::ledger::sha256_hex(&af_core::ledger::canonical(
+        &value,
+    )))
+}
+
+/// [`capture`] repeated while the only failure is lock contention, a whole
+/// snapshot at a time (#112: bounded, never a mix of partial observations).
+pub fn capture_retrying(
+    leader: &Path,
+    common: &Path,
+    git: Option<&Git>,
+    sweep: Sweep,
+    kit: &[PathBuf],
+) -> Snapshot {
+    let mut snapshot = capture(leader, common, git, sweep, kit);
+    for attempt in 1..=CONTENTION_RETRIES {
+        if !snapshot.failure.as_ref().is_some_and(|f| f.contended) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20 * u64::from(attempt)));
+        snapshot = capture(leader, common, git, sweep, kit);
+    }
+    snapshot
+}
+
+/// Snapshots retaken after lock contention (#112).
+pub const CONTENTION_RETRIES: u32 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sweep {
@@ -86,6 +163,11 @@ impl Git {
     /// Run git in `dir` with the controller env (§7.2); `None` on spawn
     /// failure or timeout.
     pub fn run(&self, dir: &Path, args: &[&str]) -> Option<(i32, Vec<u8>)> {
+        self.run_full(dir, args).map(|(code, out, _)| (code, out))
+    }
+
+    /// [`Git::run`] with stderr (bounded) for failure classification.
+    pub fn run_full(&self, dir: &Path, args: &[&str]) -> Option<(i32, Vec<u8>, Vec<u8>)> {
         let mut command = Command::new(&self.path);
         command
             .args([
@@ -117,7 +199,7 @@ impl Git {
             .env("GIT_TERMINAL_PROMPT", "0")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         if self.gitconfig.is_file() {
             command.env("GIT_CONFIG_GLOBAL", &self.gitconfig);
         } else {
@@ -128,10 +210,16 @@ impl Git {
         }
         let mut child = command.spawn().ok()?;
         let mut stdout = child.stdout.take()?;
+        let stderr = child.stderr.take()?;
         let reader = std::thread::spawn(move || {
             let mut out = Vec::new();
             let _ = stdout.read_to_end(&mut out);
             out
+        });
+        let err_reader = std::thread::spawn(move || {
+            let mut err = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut err);
+            err
         });
         let start = Instant::now();
         let status = loop {
@@ -148,7 +236,8 @@ impl Git {
             }
         };
         let out = reader.join().ok()?;
-        Some((status.code().unwrap_or(-1), out))
+        let err = err_reader.join().unwrap_or_default();
+        Some((status.code().unwrap_or(-1), out, err))
     }
 
     pub fn is_ancestor(&self, dir: &Path, old: &str, new: &str) -> Option<bool> {
@@ -480,9 +569,17 @@ pub fn capture(
         Sweep::Default => "--untracked-files=all",
         Sweep::TrackedOnly => "--untracked-files=no",
     };
-    let status = git
-        .and_then(|git| {
-            git.run(
+    let mut failure: Option<GitFailure>;
+    let status = match git {
+        None => {
+            failure = Some(GitFailure {
+                contended: false,
+                detail: "git is not pinned".to_owned(),
+            });
+            None
+        }
+        Some(git) => {
+            let answer = git.run_full(
                 leader,
                 &[
                     "status",
@@ -492,48 +589,58 @@ pub fn capture(
                     "--ignored=no",
                     "--no-renames",
                 ],
-            )
-        })
-        .filter(|(code, _)| *code == 0)
-        .map(|(_, out)| {
-            let mut map = BTreeMap::new();
-            for (xy, rel) in parse_status(&out) {
-                if exempt(&rel) {
-                    continue;
+            );
+            failure = failure_of(&answer, "status");
+            match answer {
+                Some((0, out, _)) => {
+                    let mut map = BTreeMap::new();
+                    for (xy, rel) in parse_status(&out) {
+                        if exempt(&rel) {
+                            continue;
+                        }
+                        let digest = cache.digest(&rel, &leader.join(&rel));
+                        map.insert(rel, format!("{xy}:{digest}"));
+                    }
+                    Some(map)
                 }
-                let digest = cache.digest(&rel, &leader.join(&rel));
-                map.insert(rel, format!("{xy}:{digest}"));
+                _ => None,
             }
-            map
-        });
+        }
+    };
     // `assume-unchanged`/`skip-worktree` silence status and diff: watch the
     // flagged tracked files that exist on disk (#165; sparse-excluded absent
     // files are not watched).
     let status = match (status, git) {
-        (Some(mut map), Some(git)) => match git.run(leader, &["ls-files", "-v", "-z"]) {
-            Some((0, out)) => {
-                for entry in out.split(|b| *b == 0) {
-                    if entry.len() < 3 || entry[1] != b' ' {
-                        continue;
-                    }
-                    let tag = entry[0];
-                    if !(tag.is_ascii_lowercase() || tag == b'S') {
-                        continue;
-                    }
-                    let rel = String::from_utf8_lossy(&entry[2..]).into_owned();
-                    if exempt(&rel)
-                        || map.contains_key(&rel)
-                        || fs::symlink_metadata(leader.join(&rel)).is_err()
-                    {
-                        continue;
-                    }
-                    let digest = cache.digest(&rel, &leader.join(&rel));
-                    map.insert(rel, format!("flag-{}:{digest}", tag as char));
-                }
-                Some(map)
+        (Some(mut map), Some(git)) => {
+            let answer = git.run_full(leader, &["ls-files", "-v", "-z"]);
+            if failure.is_none() {
+                failure = failure_of(&answer, "ls-files");
             }
-            _ => None,
-        },
+            match answer {
+                Some((0, out, _)) => {
+                    for entry in out.split(|b| *b == 0) {
+                        if entry.len() < 3 || entry[1] != b' ' {
+                            continue;
+                        }
+                        let tag = entry[0];
+                        if !(tag.is_ascii_lowercase() || tag == b'S') {
+                            continue;
+                        }
+                        let rel = String::from_utf8_lossy(&entry[2..]).into_owned();
+                        if exempt(&rel)
+                            || map.contains_key(&rel)
+                            || fs::symlink_metadata(leader.join(&rel)).is_err()
+                        {
+                            continue;
+                        }
+                        let digest = cache.digest(&rel, &leader.join(&rel));
+                        map.insert(rel, format!("flag-{}:{digest}", tag as char));
+                    }
+                    Some(map)
+                }
+                _ => None,
+            }
+        }
         (status, _) => status,
     };
     let mut surface = BTreeMap::new();
@@ -555,6 +662,7 @@ pub fn capture(
         status,
         security: security_digest(common),
         surface,
+        failure,
     }
 }
 
@@ -570,16 +678,17 @@ fn verify_hops(
     offset: u64,
     old: &str,
     new: &str,
-) -> Option<String> {
+) -> Option<(HeadDriftKind, String)> {
     let Ok(bytes) = fs::read(common.join("logs").join("HEAD")) else {
-        return (old != new).then(|| "the leader reflog is unreadable".to_owned());
+        return (old != new).then(|| (U, "the leader reflog is unreadable".to_owned()));
     };
     let Ok(offset) = usize::try_from(offset) else {
-        return Some("the reflog offset is invalid".to_owned());
+        return Some((U, "the reflog offset is invalid".to_owned()));
     };
     if bytes.len() < offset {
-        return Some("the leader reflog was rewritten".to_owned());
+        return Some((U, "the leader reflog was rewritten".to_owned()));
     }
+    const U: HeadDriftKind = HeadDriftKind::Unrecorded;
     let mut at = old.to_owned();
     let mut hops = 0;
     for line in bytes[offset..].split(|b| *b == b'\n') {
@@ -590,38 +699,52 @@ fn verify_hops(
         let message = text.split_once('\t').map_or("", |(_, m)| m);
         let mut parts = text.split(' ');
         let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
-            return Some("an unreadable reflog entry".to_owned());
+            return Some((U, "an unreadable reflog entry".to_owned()));
         };
         if a != at {
-            return Some(format!(
-                "the reflog hop {} → {} does not continue from {}",
-                short_str(a),
-                short_str(b),
-                short_str(&at)
+            return Some((
+                U,
+                format!(
+                    "the reflog hop {} → {} does not continue from {}",
+                    short_str(a),
+                    short_str(b),
+                    short_str(&at)
+                ),
             ));
         }
         if message.starts_with("checkout:") {
-            return Some(format!("a branch switch in the leader ({message})"));
+            return Some((
+                HeadDriftKind::Branch,
+                format!("a branch switch in the leader ({message})"),
+            ));
         }
         if a != b {
             hops += 1;
             if hops > MAX_HOPS {
-                return Some("too many reflog hops to verify".to_owned());
+                return Some((U, "too many reflog hops to verify".to_owned()));
             }
             let Some(git) = git else {
-                return Some("git is unavailable to verify the hop".to_owned());
+                return Some((U, "git is unavailable to verify the hop".to_owned()));
             };
             if git.is_ancestor(leader, a, b) != Some(true) {
-                return Some(format!(
-                    "{} → {} is not a fast-forward ({message})",
-                    short_str(a),
-                    short_str(b)
+                return Some((
+                    HeadDriftKind::NonFf,
+                    format!(
+                        "{} → {} is not a fast-forward ({message})",
+                        short_str(a),
+                        short_str(b)
+                    ),
                 ));
             }
         }
         at = b.to_owned();
     }
-    (at != new).then(|| "the move was not recorded in the leader reflog".to_owned())
+    (at != new).then(|| {
+        (
+            U,
+            "the move was not recorded in the leader reflog".to_owned(),
+        )
+    })
 }
 
 fn short_str(oid: &str) -> String {
@@ -639,6 +762,40 @@ fn listed(keys: &[String]) -> String {
         shown.join(", ")
     } else {
         format!("{} (+{more} more)", shown.join(", "))
+    }
+}
+
+/// The HEAD axis of `now` against an accepted snapshot (§7.2 (a)–(c),
+/// §32.9): `None` when HEAD is the accepted ref and OID or moved along a
+/// recorded chain of same-branch fast-forwards; otherwise the drift kind
+/// and why. Condition (d) (run commits) is the controller's, not this.
+pub fn head_axis(
+    accepted: &Snapshot,
+    now: &Snapshot,
+    leader: &Path,
+    common: &Path,
+    git: Option<&Git>,
+) -> Option<(HeadDriftKind, String)> {
+    match (&accepted.head, &now.head) {
+        (Some(a), Some(b)) if a.branch != b.branch => Some((
+            HeadDriftKind::Branch,
+            format!(
+                "branch {} → {}",
+                a.branch.as_deref().unwrap_or("(detached)"),
+                b.branch.as_deref().unwrap_or("(detached)")
+            ),
+        )),
+        (Some(a), Some(b)) if a.oid != b.oid => match (&a.oid, &b.oid) {
+            (Some(old), Some(new)) => {
+                verify_hops(common, leader, git, accepted.reflog_len, old, new)
+            }
+            _ => Some((
+                HeadDriftKind::Unrecorded,
+                "an unborn or unreadable HEAD".to_owned(),
+            )),
+        },
+        (a, b) if a != b => Some((HeadDriftKind::Unrecorded, "HEAD is unreadable".to_owned())),
+        _ => None,
     }
 }
 
@@ -662,7 +819,7 @@ pub fn compare(
         (Some(a), Some(b)) if a.oid != b.oid => {
             let why = match (&a.oid, &b.oid) {
                 (Some(old), Some(new)) => {
-                    verify_hops(common, leader, git, bound.reflog_len, old, new)
+                    verify_hops(common, leader, git, bound.reflog_len, old, new).map(|(_, why)| why)
                 }
                 _ => Some("an unborn or unreadable HEAD".to_owned()),
             };
