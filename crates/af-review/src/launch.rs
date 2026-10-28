@@ -37,8 +37,11 @@ const CLAUDE_ISOLATION: [&str; 7] = [
     "text",
 ];
 
-const CODEX_ISOLATION: [&str; 9] = [
+const CODEX_ISOLATION: [&str; 10] = [
     "exec",
+    // The checkout is a metadata-free extraction (no `.git`): without this
+    // codex refuses to run in it (PR 12 GitHub review P1).
+    "--skip-git-repo-check",
     "--ephemeral",
     "--ignore-user-config",
     "-c",

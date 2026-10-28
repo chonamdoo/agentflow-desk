@@ -206,6 +206,14 @@ fn recorded_reviewers(root: &Path) -> Vec<(PathBuf, u32, u64)> {
     };
     for entry in entries.flatten() {
         let ctl = entry.path().join("ctl");
+        // Only a dead job's reviewers: a live owner's are its own business.
+        if let Ok(text) = fs::read_to_string(ctl.join("owner"))
+            && let Some((pid, start)) = text.trim().split_once(':')
+            && let (Ok(pid), Ok(start)) = (pid.parse(), start.parse())
+            && af_sandbox::same_process(pid, start)
+        {
+            continue;
+        }
         let Ok(files) = fs::read_dir(&ctl) else {
             continue;
         };
@@ -396,6 +404,43 @@ fn materialize(
 /// What [`run`] appended.
 pub struct Ran {
     pub appended: Vec<u64>,
+    /// Another live `continue` owns the review job: nothing was launched,
+    /// ended or recorded.
+    pub busy: bool,
+}
+
+/// The run's review-job owner directory (`ctl/owner` = `(pid, start_time)`).
+const JOB_DIR: &str = "review-job";
+
+fn me() -> Option<(u32, u64)> {
+    let stat = fs::read_to_string("/proc/self/stat").ok()?;
+    Some((
+        std::process::id(),
+        af_sandbox::supervise::parse_start_time(&stat)?,
+    ))
+}
+
+fn job_owner(root: &Path) -> Option<(u32, u64)> {
+    let text = fs::read_to_string(root.join(JOB_DIR).join("ctl").join("owner")).ok()?;
+    let (pid, start) = text.trim().split_once(':')?;
+    Some((pid.parse().ok()?, start.parse().ok()?))
+}
+
+/// Whether this process still owns the review job.
+fn owns_job(root: &Path) -> bool {
+    me().is_some_and(|m| job_owner(root) == Some(m))
+}
+
+/// Releases the review job on every way out of [`run`] (an owner killed
+/// with SIGKILL leaves a dead record, which the next job takes over).
+struct JobClaim(PathBuf);
+
+impl Drop for JobClaim {
+    fn drop(&mut self) {
+        if owns_job(&self.0) {
+            let _ = fs::remove_file(self.0.join(JOB_DIR).join("ctl").join("owner"));
+        }
+    }
 }
 
 struct Slot {
@@ -413,7 +458,10 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let records = verify::read_locked(cx.dir, cx.run)?;
     if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
-        return Ok(Ran { appended });
+        return Ok(Ran {
+            appended,
+            busy: false,
+        });
     }
     // The reviewed pair: the latest tree's `(sha, tree_hash)` (INV-5).
     let tree_hash = records
@@ -426,6 +474,19 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             _ => None,
         })
         .unwrap_or_else(|| sha.to_owned());
+    // One review job per run at a time (INV-4): a live owner means another
+    // `continue` is running it — launch, end and record nothing.
+    let root = verify::run_root(&records, cx.run)?;
+    if let Some((pid, start)) = job_owner(&root)
+        && af_sandbox::same_process(pid, start)
+    {
+        return Ok(Ran {
+            appended,
+            busy: true,
+        });
+    }
+    verify::own(&root.join(JOB_DIR)).map_err(|e| (format!("review job: {e}"), 1))?;
+    let _claim = JobClaim(root.clone());
     let profile = run_profile(cx.dir, &records);
     let pool = available(cx.record, &profile, backend());
     let pins = pinned(cx.record);
@@ -467,13 +528,15 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             facts,
             &vec![None; n],
         )?);
-        return Ok(Ran { appended });
+        return Ok(Ran {
+            appended,
+            busy: false,
+        });
     }
 
     // The checkout and the prompts, under the run's verify root. A reviewer
     // of an earlier job is confirmed gone first (INV-4), then the abandoned
     // job directories go.
-    let root = verify::run_root(&records, cx.run)?;
     if !end_earlier_reviewers(&root) {
         return Err((
             "a reviewer of an earlier review job is still running and could not be ended; nothing was launched".into(),
@@ -558,7 +621,10 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             )],
             &[None],
         )?);
-        return Ok(Ran { appended });
+        return Ok(Ran {
+            appended,
+            busy: false,
+        });
     }
     // The diff the reviewers judge, computed here from the pinned OIDs
     // (outside the sandbox; the checkout carries no git metadata).
@@ -661,6 +727,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let backend = backend();
     af_sandbox::interrupt_handlers(true);
     let mut results: Vec<Collected> = Vec::new();
+    let mut superseded = false;
     for slot in &slots {
         let digest = file_sha(&slot.pin.path).unwrap_or_default();
         let prov = json!({
@@ -670,6 +737,10 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         });
         let started = crate::now_rfc3339();
         if af_sandbox::interrupted() {
+            break;
+        }
+        if !owns_job(&root) {
+            superseded = true;
             break;
         }
         let outcome = match (&materialized, &written, &diff) {
@@ -801,11 +872,22 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             130,
         ));
     }
+    // Superseded (the job record is no longer this process's): launch no
+    // further slot and record nothing.
+    if superseded {
+        return Ok(Ran {
+            appended,
+            busy: true,
+        });
+    }
     // Under the lock again: append only if the job still stands.
     let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let records = verify::read_locked(cx.dir, cx.run)?;
     if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
-        return Ok(Ran { appended });
+        return Ok(Ran {
+            appended,
+            busy: false,
+        });
     }
     for (fact, output, call) in results {
         let seq = verify::append_held(cx.dir, &lock, cx.run, vec![fact], &[None])?;
@@ -831,5 +913,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 .join(format!("reviewer-{}", slot.reviewer.provider)),
         );
     }
-    Ok(Ran { appended })
+    Ok(Ran {
+        appended,
+        busy: false,
+    })
 }

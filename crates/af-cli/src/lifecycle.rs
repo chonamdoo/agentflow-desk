@@ -1059,7 +1059,8 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 wr.acquire()?;
                 let ran = ran?;
                 wr.appended.extend(&ran.appended);
-                observed.insert("review".into(), json!("ran"));
+                let seen = if ran.busy { "in_progress" } else { "ran" };
+                observed.insert("review".into(), json!(seen));
                 let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                 driven.edges += more.edges;
                 if more.render.is_some() {
