@@ -135,3 +135,98 @@ def test_verify_commands_come_from_pinned_profile_gates_only(af_bin: Path, tmp_p
     assert [(g["id"], g["argv"], g["required"]) for g in rec["gates"]] == [
         ("test", ["python3", "gate.py"], True), ("lint", ["python3", "-c", "pass"], False)]
     assert vh.results(rp, body)[-1]["payload"]["result"] == "fail"
+
+
+# --- receipts, adoption and the done premise (design §9·§10, §20.2 PR 11) -------------------
+
+import graph_helpers as gh  # noqa: E402
+import ledger_fixture as lf  # noqa: E402
+
+
+def _commit(run: gh.Run, sha: str, *extra: dict) -> None:
+    """The worker's commit and the work → verify edge as `continue` takes it."""
+    run.add(gh.tree(sha), lf.edge_taken(run.active(), "exited", "verify", run.next_invocation()), *extra)
+
+
+def test_reentered_step_ignores_previous_attempt_evidence(af_bin: Path, tmp_path: Path):
+    """원장 #3 — 유지(루프 재진입·같은 phase 재진입 시 이전 라운드 증거는 무효 — 새 invocation의 창 안에서 다시 쓴 receipt만 노드가 채택한다; receipt는 sha 결속 캐시로 남는다) — 설계 §9 G23·§10.1."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, gh.at_work())
+    _commit(run, lf.SHA_B, gh.verify(lf.SHA_B, "fail"))
+    assert run.decision() == {"decision": "render"}  # verify.fail → work
+    # A green receipt for the next commit recorded before its verify node was
+    # entered (e.g. left from earlier) is not adopted by the new invocation.
+    run.add(gh.verify(lf.SHA_C, "green"))
+    _commit(run, lf.SHA_C)
+    run.cont()  # takes work → verify; the fixture has no profile copy to run gates with
+    assert run.replay()[1]["final"] == {"decision": "verify", "sha": lf.SHA_C, "stacks": ["default"]}
+    run.add(gh.verify(lf.SHA_C, "green"))
+    # Approvals recorded before the review node was entered do not count either.
+    run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"))
+    assert run.decision() == {"decision": "review"}
+    run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C))
+    assert run.decision() == {"decision": "done"}
+    adopted = {r["payload"]["receipt_ref"] for r in run.records() if r["type"] == "node.adopted"}
+    greens = [r["seq"] for r in run.records()
+              if r["type"] == "evidence.verify" and r["payload"]["sha"] == lf.SHA_C]
+    assert f"seq:{greens[0]}" not in adopted and f"seq:{greens[1]}" in adopted
+    early = [r["seq"] for r in run.records()
+             if r["type"] == "evidence.review" and r["payload"]["sha"] == lf.SHA_C][:2]
+    assert not adopted & {f"seq:{s}" for s in early}
+    # The receipts of the first round stay in the ledger (sha-bound cache).
+    assert any(r["type"] == "evidence.verify" and r["payload"]["sha"] == lf.SHA_B for r in run.records())
+
+
+def _at_spec_check(af_bin: Path, repo: Path, n: int, items: list[dict], *extra: dict) -> gh.Run:
+    records = [lf.run_created(), lf.policy_pinned(), lf.bundle_pinned(), *lf.to_work(items),
+               lf.attempt_reserved("t1", 1)]
+    run = gh.Run(af_bin, repo, n, records)
+    _commit(run, lf.SHA_B, gh.verify(lf.SHA_B))
+    assert run.decision() == {"decision": "review"}
+    run.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), *extra)
+    return run
+
+
+def test_unmet_spec_blocks_done_despite_reviewer_approvals(af_bin: Path, tmp_path: Path):
+    """원장 #134 — 유지(SPEC 증거 미충족이면 approve 2건이어도 완료 불가 — `spec_check.unmet`은 plan으로 rework, 원장 어긋남은 fail-closed) / #118 — 유지(verdict 무관 완료 차단) — 설계 §9 완료 의미·§10.1 `spec_check`."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _at_spec_check(af_bin, repo, 1, [lf.SPEC_ITEM], gh.spec_met(lf.SHA_B, met=False))
+    assert run.decision() == {"decision": "render"}  # spec_check.unmet → plan renders
+    checked = [r["payload"] for r in run.records() if r["type"] == "spec.checked"]
+    assert checked == [{"result": "unmet", "missing": ["S1"]}]
+    assert run.edges()[-1]["to_path"] == "plan" and run.edges()[-1]["class"] == "rework"
+    assert "run.done" not in run.types()
+    # A done node reached without the spec evidence is done_unmet, never done.
+    run2 = gh.Run(af_bin, repo, 2, gh.at_work())
+    _commit(run2, lf.SHA_B, gh.verify(lf.SHA_B))
+    run2.decision()
+    run2.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"))
+    run2.add(lf.rec("spec.checked", {"result": "met", "missing": []}),
+             lf.edge_taken(run2.active(), "met", "done", run2.next_invocation()))
+    assert run2.decision() == {"decision": "blocked", "reason": "done_unmet", "missing": ["spec:S1"]}
+    assert "run.done" not in run2.types()
+
+
+def test_spec_evidence_requires_kind_specific_proof_and_rejects_none(af_bin: Path, tmp_path: Path):
+    """원장 #118 — 유지(종류별 증거만 충족: `test`·`symbol`은 제어기 `evidence.spec`, `manual`은 `approval.spec_item`만; 다른 종류의 증거는 대체하지 않는다; 비어 있지 않은 task의 `none` 거부는 plan 스키마 몫)."""
+    repo = gh.repo(af_bin, tmp_path)
+    items = [lf.SPEC_ITEM, {"spec_id": "S2", "requirement": "documented", "verifier": {"kind": "manual"}}]
+    approve = lambda sid: lf.rec("approval.spec_item", {  # noqa: E731
+        "spec_id": sid, "item_digest": lf.DIGEST, "spec_rev": 1,
+        "authorized_by": lf.AUTHORIZED, "recorded_by": lf.RECORDED})
+    crossed = _at_spec_check(af_bin, repo, 1, items,
+                             gh.spec_met(lf.SHA_B, "S2", kind="manual", target=None), approve("S1"))
+    assert crossed.decision() == {"decision": "render"}
+    assert [r["payload"] for r in crossed.records() if r["type"] == "spec.checked"] == [
+        {"result": "unmet", "missing": ["S1", "S2"]}]
+    proper = _at_spec_check(af_bin, repo, 2, items, gh.spec_met(lf.SHA_B, "S1"), approve("S2"))
+    assert proper.decision() == {"decision": "done"}
+    # A task with no criterion is not a plan (plan-submit schema: criteria minItems 1).
+    at_plan = gh.Run(af_bin, repo, 3, [lf.run_created(), lf.policy_pinned(), lf.bundle_pinned(),
+                                       lf.node_entered("i1", "spec", "spec"), lf.spec_baselined()])
+    at_plan.decision()
+    plan = {"schema": 1, "spec_rev": 1, "tasks": [{"task_id": "t1", "title": "x", "criteria": [],
+                                                   "write_scope": ["src/**"]}]}
+    result = gh.af(af_bin, repo, "plan", "submit", "-", "--run", at_plan.run, stdin=json.dumps(plan))
+    assert result.returncode == 2
+    assert json.loads(result.stdout)["reason"] == "schema_invalid"

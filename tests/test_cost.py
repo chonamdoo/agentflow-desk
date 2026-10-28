@@ -279,3 +279,52 @@ def test_oversized_transcript_is_too_large_and_unobserved(af_bin: Path, tmp_path
     out = hc.transcript(af_bin, tmp_path, path, SINCE, UNTIL)
     assert out["too_large"] is True
     _unobserved(out["usage"])
+
+
+# --- the cost.call lifecycle in `continue` (design §16.2, §20.2 PR 11) -----------------------
+
+import graph_helpers as gh  # noqa: E402
+import ledger_fixture as lf  # noqa: E402
+
+USAGE_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens", "usd")
+
+
+def _host_call(attempt: int) -> dict:
+    return lf.rec("cost.call", {"call_id": f"h{attempt}", "kind": "host", "model_requested": None,
+                                "kit_version": "2.0.0-alpha.0", "status": "incomplete", "attempt": attempt},
+                  task="t1", attempt=attempt)
+
+
+def test_cost_call_is_prerecorded_before_spawn_and_null_when_unobserved(af_bin: Path, tmp_path: Path):
+    """원장 #260 — 유지(후속: provider 오류·미관측 usage를 0으로 집계하지 않는다 — `cost.call`은 attempt 시작 전 `incomplete`로 선기록되고, 끝난 attempt의 관측 불가 호출은 `unobserved`·usage `null`로 확정되며 0이 아니다; budget 입력 아님) — 설계 §16.2 생명주기."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, gh.at_work() + [_host_call(1), lf.task_failed("t1", 1, "crash")])
+    before = len(run.records())
+    assert run.decision() == {"decision": "render"}
+    added = run.records()[before:]
+    assert [r["type"] for r in added] == ["attempt.reserved", "cost.call", "cost.call", "render.emitted"]
+    reserved, pre, confirmed = added[0], added[1], added[2]
+    assert reserved["payload"]["cause"] == "retry" and reserved["payload"]["attempt"] == 2
+    # The new attempt's call is pre-recorded right after the reservation, before anything it does.
+    assert pre["payload"]["status"] == "incomplete" and pre["payload"]["attempt"] == 2
+    assert pre["payload"]["kind"] == "host" and pre["payload"]["model_requested"] is None
+    # The finished attempt's open call is confirmed unobserved: null, never zero.
+    assert confirmed["payload"]["call_id"] == "h1" and confirmed["payload"]["status"] == "unobserved"
+    assert all(confirmed["payload"][k] is None for k in USAGE_FIELDS)
+    # Confirmations are not repeated.
+    count = run.types().count("cost.call")
+    run.decision()
+    assert run.types().count("cost.call") == count
+    # The run's end confirms the last attempt's call before `run.done`.
+    run.add(gh.tree(lf.SHA_B), lf.edge_taken(run.active(), "exited", "verify", run.next_invocation()),
+            gh.verify(lf.SHA_B))
+    run.decision()
+    run.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), gh.spec_met(lf.SHA_B))
+    assert run.decision() == {"decision": "done"}
+    calls = [r["payload"] for r in run.records() if r["type"] == "cost.call"]
+    closed = {c["call_id"] for c in calls if c["status"] != "incomplete"}
+    assert {c["call_id"] for c in calls if c["status"] == "incomplete"} <= closed
+    last = [r["type"] for r in run.records()]
+    assert last.index("run.done") > max(i for i, r in enumerate(run.records())
+                                        if r["type"] == "cost.call" and r["payload"]["status"] == "unobserved")
+    assert all(c[k] is None for c in calls if c["status"] == "unobserved" for k in USAGE_FIELDS)

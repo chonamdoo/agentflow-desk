@@ -87,7 +87,11 @@ def setup(af_bin: Path, tmp_path: Path, gates: list[dict], *, files: dict[str, s
     install_args = ("--toolchain", f"uv={uv_path()}") if uv else ()
     rp = sh.setup(af_bin, tmp_path, files=files, install_args=install_args)
     sh.write(rp.leader / ".agent-flow" / "profiles" / f"{PROFILE}.yaml", profile_yaml(gates, provision=provision))
+    if "--spec" not in start_args:
+        start_args = (*start_args, "--spec", str(sh.spec_file(rp)))
     body, _ = sh.ok_start(rp, "--profile", PROFILE, *start_args, extra_env=extra_env)
+    # The interpreter (§10.3): spec → plan → work before the worker commits.
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body), extra_env=extra_env)
     return rp, body
 
 
@@ -157,7 +161,10 @@ def consuming(rp: bh.Repo, body: dict) -> list[str]:
     """Records that consume an attempt, a round or a plan submission (design §6 비소비 표)."""
     out = []
     for r in records(rp, body):
-        if r["type"] in {"task.failed", "edge.taken", "plan.rejected"}:
+        if r["type"] in {"task.failed", "plan.rejected"}:
+            out.append(r["type"])
+        elif r["type"] == "edge.taken" and r["payload"]["class"] != "forward":
+            # A forward edge consumes nothing; rework/retry edges count rounds.
             out.append(r["type"])
         elif r["type"] == "attempt.reserved" and r["payload"]["cause"] != "initial":
             out.append(r["type"])

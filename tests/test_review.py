@@ -429,3 +429,39 @@ def test_output_limit_does_not_override_exit_status_or_timeout(af_bin: Path, lay
     assert quiet["timed_out"] is False
     assert quiet["output_truncated"] is False
     assert quiet["stdout"] == "fixture-quiet"
+
+
+# --- two independent approvals (design §4.1·§9 완료 의미, §20.2 PR 11 — fixture ledger) -------
+
+import graph_helpers as gh  # noqa: E402
+import ledger_fixture as lf  # noqa: E402
+
+
+def test_done_requires_two_independent_approvals(af_bin: Path, tmp_path: Path):
+    """원장 #30 — 유지(review·done 승인에는 독립 reviewer verdict 2개 이상 — reviewer 1명의 approve·같은 reviewer의 반복 approve로는 진행하지 않는다; V10 `min_approvals < 2` 선언 거부는 validator 몫) — fixture ledger(실 reviewer launcher는 PR 12)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, gh.at_work())
+    run.add(gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"), gh.verify(lf.SHA_B))
+    assert run.decision() == {"decision": "review"}
+    run.add(gh.review(lf.SHA_B), gh.spec_met(lf.SHA_B))
+    assert run.decision() == {"decision": "review"}
+    run.add(gh.review(lf.SHA_B))  # the same reviewer again
+    assert run.decision() == {"decision": "review"}
+    # An approval for another sha (or with a foreign tree_hash) is not this review's.
+    other = gh.review(lf.SHA_B, reviewer="fixture-b")
+    other["payload"]["tree_hash"] = lf.SHA_A
+    run.add(gh.review(lf.SHA_C, reviewer="fixture-b"), other)
+    assert run.decision() == {"decision": "review"}
+    assert "run.done" not in run.types()
+    run.add(gh.review(lf.SHA_B, reviewer="fixture-b"))
+    assert run.decision() == {"decision": "done"}
+    assert run.types()[-1] == "run.done"
+    # A done node with one approval is done_unmet{review}.
+    run2 = gh.Run(af_bin, repo, 2, gh.at_work())
+    run2.add(gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"), gh.verify(lf.SHA_B))
+    run2.decision()
+    run2.add(gh.review(lf.SHA_B), gh.spec_met(lf.SHA_B),
+             lf.edge_taken("i5", "approve", "spec_check", "i6"),
+             lf.rec("spec.checked", {"result": "met", "missing": []}),
+             lf.edge_taken("i6", "met", "done", "i7"))
+    assert run2.decision() == {"decision": "blocked", "reason": "done_unmet", "missing": ["review"]}

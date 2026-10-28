@@ -34,6 +34,11 @@ DIGEST = "d" * 64
 # The bundle copy of a fixture run (`runs/<id>/bundle/composition.yaml`, design §5 v2.10.10).
 FIXTURE_COMPOSITION = b"id: fixture\nversion: 1\n"
 FIXTURE_COMPOSITION_DIGEST = hashlib.sha256(FIXTURE_COMPOSITION).hexdigest()
+# The golden `digest_expanded` of the built-in core-stage1@1 (design §10.3·§10.4:
+# `next()` interprets only a pinned expansion the kit reproduces, #224). A kit
+# whose expansion differs reads every fixture as `blocked(bundle_invalid)`;
+# `test_composition.py` holds `af start` and `af decl check composition` to it.
+CORE_STAGE1_EXPANDED = "f4227b36f42f26f8dba6a687bfb2944d1ceefc7e5ee91a810a344104ff300642"
 
 
 def canonical(obj) -> bytes:
@@ -204,7 +209,7 @@ def bundle_pinned(stacks: list[dict] | None = None, verify_stacks: str = "all") 
             "id": "core-stage1",
             "version": 1,
             "digest_source": FIXTURE_COMPOSITION_DIGEST,
-            "digest_expanded": DIGEST,
+            "digest_expanded": CORE_STAGE1_EXPANDED,
             "treatment_digest": DIGEST,
             "subgraphs": {},
             "node_types": {},
@@ -352,18 +357,45 @@ def conversation_records() -> list[dict]:
     ]
 
 
+SPEC_ITEM = {"spec_id": "S1", "requirement": "adds a flag", "verifier": {"kind": "test", "target": "test_flag"}}
+
+
+def spec_baselined(items: list[dict] | None = None, rev: int = 1) -> dict:
+    return rec("spec.baselined", {"rev": rev, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
+                                  "artifact_digest": DIGEST, "items": items if items is not None else [SPEC_ITEM]})
+
+
+def plan_validated(rev: int = 1, spec_rev: int = 1, cause: str = "initial") -> dict:
+    return rec("plan.validated", {"rev": rev, "cause": cause, "spec_rev": spec_rev,
+                                  "tasks": [{"task_id": "t1", "def_digest": DIGEST, "unchanged_from_rev": None}]})
+
+
+def to_work(items: list[dict] | None = None) -> list[dict]:
+    """The core-stage1 transitions spec → plan → work as the interpreter takes them."""
+    return [
+        node_entered("i1", "spec", "spec"),
+        spec_baselined(items),
+        edge_taken("i1", "baselined", "plan", "i2"),
+        plan_validated(),
+        edge_taken("i2", "validated", "work", "i3"),
+    ]
+
+
 def base_run(stacks: list[dict] | None = None, verify_stacks: str = "all", **policy) -> list[dict]:
-    """run.created + pins + the first two node invocations of core-stage1 and attempt 1 of t1."""
+    """run.created + pins + spec → plan → work of core-stage1 and attempt 1 of t1 (at `work`, i3)."""
     return [
         run_created(),
         policy_pinned(**policy),
         bundle_pinned(stacks, verify_stacks),
-        node_entered("i1", "spec", "spec"),
-        edge_taken("i1", "baselined", "plan", "i2"),
-        edge_taken("i2", "validated", "work", "i3"),
+        *to_work(),
         attempt_reserved("t1", 1),
         worker_started("t1", 1),
     ]
+
+
+def to_verify(sha: str, changed: list[str], *, truncated: bool = False) -> list[dict]:
+    """The worker's committed tree and the work → verify edge (i3 → i4)."""
+    return [evidence_tree(sha, changed, truncated=truncated), edge_taken("i3", "exited", "verify", "i4")]
 
 
 def task_unknown(task: str, attempt: int, reason: str = "exit_unobserved") -> dict:

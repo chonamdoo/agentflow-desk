@@ -433,7 +433,11 @@ def test_takeover_is_an_attempt_rotation_with_a_single_commit_point(af_bin: Path
     take = sh.af(rp, "continue", "--worktree", ws, "--take-over", cwd=rp.leader)
     assert take.returncode == 0, take.stdout + take.stderr
     added = sh.records(rp, run)[before:]
-    assert [r["type"] for r in added] == ["attempt.reserved", "cost.call"]
+    # The rotation, the new attempt's pre-record, and the old attempt's call
+    # confirmed unobserved (design §16.2: null, never zero) — no advance.
+    assert [r["type"] for r in added] == ["attempt.reserved", "cost.call", "cost.call"]
+    assert added[2]["payload"]["status"] == "unobserved" and added[2]["payload"]["usd"] is None
+    assert added[2]["payload"]["attempt"] == 1
     reserved = added[0]["payload"]
     assert reserved["cause"] == "takeover" and reserved["attempt"] == 2 and reserved["supersedes_attempt"] == 1
     assert reserved["principal"] == "ci" and reserved["recorded_by"]["kind"] == "agent"
@@ -491,7 +495,10 @@ def test_continue_classifies_leader_changes_on_three_axes(af_bin: Path, tmp_path
     run, ws = a["run"], sh.ws_of(a)
     cont = lambda: sh.af(rp, "continue", "--run", run, cwd=ws)  # noqa: E731
     first = cont()
-    assert first.returncode == 0 and sh.report(first)["appended"] == []
+    # Nothing about the leader is recorded (the spec node renders once).
+    assert first.returncode == 0
+    assert [r["type"] for r in sh.records(rp, run) if r["seq"] in sh.report(first)["appended"]] in (
+        [], ["render.emitted"])
     baseline = rp.git("rev-parse", "HEAD")
     # (d) the run's own commit merged into the leader before DONE.
     ih.git(ws, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "run work")

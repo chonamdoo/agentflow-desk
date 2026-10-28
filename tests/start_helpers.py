@@ -114,6 +114,63 @@ def one(repo: bh.Repo, run: str, kind: str) -> dict:
     return found[0]["payload"]
 
 
+# --- reaching the work node (design §10.3 core-stage1: spec → plan → work) ---------
+
+SPEC = "- S1: the change works (verify: manual)\n"
+
+
+def spec_file(repo: bh.Repo, text: str = SPEC, name: str = "spec.md") -> Path:
+    path = repo.tmp / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def plan_body(criteria=("S1",), *, spec_rev: int = 1, task: str = "t1", write_scope=("**",)) -> dict:
+    """An `af plan submit` document (assets/schemas/plan-submit.schema.json)."""
+    return {"schema": 1, "spec_rev": spec_rev,
+            "tasks": [{"task_id": task, "title": "the work", "criteria": list(criteria),
+                       "write_scope": list(write_scope)}]}
+
+
+def submit_plan(repo: bh.Repo, run: str, plan: dict | None = None, *, cwd: Path | None = None,
+                extra_env: dict | None = None, name: str | None = None) -> subprocess.CompletedProcess[str]:
+    path = repo.tmp / (name or f"plan-{run}.json")
+    path.write_text(json.dumps(plan if plan is not None else plan_body()), encoding="utf-8")
+    return af(repo, "plan", "submit", str(path), "--run", run, cwd=cwd, extra_env=extra_env)
+
+
+def cont(repo: bh.Repo, run: str, *args: str, extra_env: dict | None = None) -> subprocess.CompletedProcess[str]:
+    return af(repo, "continue", "--run", run, *args, extra_env=extra_env)
+
+
+SPEC_PATH = ".agent-flow/spec.md"
+
+
+def commit_spec(repo: bh.Repo, ws: Path) -> None:
+    """The worker commits the run's spec artifact (design §9: `.agent-flow/spec.md` is a tracked artifact)."""
+    if (ws / SPEC_PATH).is_file():
+        repo.git("add", "-f", "--", SPEC_PATH, cwd=ws)
+        repo.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "spec", cwd=ws)
+
+
+def to_work(repo: bh.Repo, run: str, plan: dict | None = None, *, ws: Path | None = None,
+            extra_env: dict | None = None) -> subprocess.CompletedProcess[str]:
+    """`continue` (spec → plan), `plan submit`, `continue` (plan → work): the run renders its work node.
+
+    With ``ws``, the spec artifact is committed first (so the work node starts
+    from a clean tree that holds it)."""
+    if ws is not None:
+        commit_spec(repo, ws)
+    first = cont(repo, run, extra_env=extra_env)
+    assert first.returncode == 0, first.stdout + first.stderr
+    submitted = submit_plan(repo, run, plan, extra_env=extra_env)
+    assert submitted.returncode == 0, submitted.stdout + submitted.stderr
+    last = cont(repo, run, extra_env=extra_env)
+    assert last.returncode == 0, last.stdout + last.stderr
+    assert report(last)["decision"] == {"decision": "render"}, last.stdout
+    return last
+
+
 def claim(repo: bh.Repo, run: str) -> Path:
     return repo.leader / ".agent-flow" / "runs" / run / "active"
 

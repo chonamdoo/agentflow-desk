@@ -139,13 +139,13 @@ def _record_ops():
         records[2]["extra"] = 1
 
     def unknown_payload_field(records):
-        records[6]["payload"]["surprise"] = True
+        records[8]["payload"]["surprise"] = True
 
     def missing_payload_field(records):
-        del records[6]["payload"]["nonce"]
+        del records[8]["payload"]["nonce"]
 
     def wrong_type(records):
-        records[6]["payload"]["attempt"] = "1"
+        records[8]["payload"]["attempt"] = "1"
 
     def first_is_not_run_created(records):
         records.insert(0, records.pop(1))
@@ -166,7 +166,7 @@ def _record_ops():
         records[5]["payload"] = []
 
     def unknown_enum_value(records):
-        records[6]["payload"]["cause"] = "magic"
+        records[8]["payload"]["cause"] = "magic"
 
     return {fn.__name__: fn for fn in (
         unknown_type, unknown_envelope_field, unknown_payload_field, missing_payload_field, wrong_type,
@@ -468,7 +468,7 @@ def test_decision_is_independent_of_host_adapter(af_bin: Path, repo: Path):
     """원장 해당 없음 — 설계 §4.3 INV-2 부기(R12 multi r1): `actor.host*`·`host_compat`·`worker.started.host*`·`evidence.command(source=hook)`를 치환해도 같은 Decision 열."""
     base = (lf.base_run(stacks=[lf.stack("api", "api"), lf.stack("web", "web")], verify_stacks="affected")
             + [lf.evidence_command(["pytest", "-q"], None), lf.evidence_command(["pytest"], 1),
-               lf.provider_error("c1"), lf.cost_call("c2"), lf.evidence_tree(lf.SHA_B, ["web/x.ts"]),
+               lf.provider_error("c1"), lf.cost_call("c2"), *lf.to_verify(lf.SHA_B, ["web/x.ts"]),
                lf.task_failed("t1", 1, "max_turns")])
     columns = {}
     for i, (name, variant) in enumerate(sorted(_host_variants().items())):
@@ -599,7 +599,10 @@ def test_continue_does_not_rerecord_the_same_blocked_decision(af_bin: Path, repo
     lf.write_run(_common(repo), run, base + unblocked)
     third = _continue(af_bin, repo, run)
     assert third.returncode == 0
-    assert json.loads(third.stdout)["appended"] == []
+    # Unblocked, the work node renders once (design §8.3 render.emitted) and
+    # nothing is recorded as blocked.
+    types = [r["type"] for r in lf.read_records(ledger)[len(base) + 1:]]
+    assert types == ["render.emitted"], types
     lf.write_run(_common(repo), run, base + unblocked + [lf.provider_error("c3")])
     fourth = _continue(af_bin, repo, run)
     assert json.loads(fourth.stdout)["appended"] == [len(base) + 3]
@@ -644,9 +647,12 @@ def test_continue_recomputes_after_losing_the_cas_race(af_bin: Path, repo: Path)
         out, err = proc.communicate(timeout=60)
     assert proc.returncode == 0, err
     body = json.loads(out)
-    assert body["appended"] == []
-    assert body["decision"] == {"decision": "wait", "on": "no_handler"}
-    assert [r["type"] for r in lf.read_records(ledger)][-1] == "cost.call"
+    # Recomputed on the new tail: no stale run.blocked — the work node renders.
+    assert body["decision"] == {"decision": "render"}
+    types = [r["type"] for r in lf.read_records(ledger)]
+    assert "run.blocked" not in types
+    assert types[-2:] == ["cost.call", "render.emitted"]
+    assert body["appended"] == [len(types)]
 
 
 def test_lock_path_is_one_file_and_never_guessed(af_bin: Path, repo: Path, tmp_path: Path):
@@ -762,8 +768,8 @@ def test_affected_stacks_is_a_pure_function_of_pinned_stacks_and_changed_paths(a
     """
     spec, verify_stacks, changed, truncated, expected = AFFECTED_CASES[case]
     pinned = _stacks(spec)
-    records = lf.base_run(stacks=pinned, verify_stacks=verify_stacks) + [
-        lf.evidence_tree(lf.SHA_B, changed, truncated=truncated)]
+    records = lf.base_run(stacks=pinned, verify_stacks=verify_stacks) + lf.to_verify(
+        lf.SHA_B, changed, truncated=truncated)
     run = lf.run_id(1)
     lf.write_run(_common(repo), run, records)
     _, body, _ = _replay(af_bin, repo, run)
@@ -935,7 +941,7 @@ def _final(af_bin: Path, repo: Path, records: list[dict], n: int = 1) -> tuple[i
 @pytest.mark.parametrize("case", ["no_policy_pin", "no_bundle_pin", "two_policy_pins", "two_bundle_pins"])
 def test_missing_or_duplicate_pins_block_as_bundle_invalid(af_bin: Path, repo: Path, case: str):
     """원장 해당 없음 — 설계 §4.3 INV-1·INV-2(policy = ledger에 pin된 값): pin 0건·2건 이상은 `blocked(bundle_invalid)`이고 kit 기본값·빈 스택으로 채우지 않는다."""
-    records = lf.base_run() + [lf.evidence_tree(lf.SHA_B, ["a.py"])]
+    records = lf.base_run() + lf.to_verify(lf.SHA_B, ["a.py"])
     if case == "no_policy_pin":
         records = _strip(records, "policy.pinned")
     elif case == "no_bundle_pin":
@@ -1004,7 +1010,7 @@ def test_schema_ahead_is_judged_before_the_hash_rules(af_bin: Path, repo: Path):
 
 def test_verify_receipt_whose_tree_hash_differs_from_the_target_is_never_adopted(af_bin: Path, repo: Path):
     """원장 해당 없음 — 설계 §4.3 INV-5: `tree_hash` ≠ 대상 sha인 evidence는 매핑에 쓰지 않는다(green·fail receipt만 결정 입력)."""
-    base = lf.base_run() + [lf.evidence_tree(lf.SHA_B, ["a.py"])]
+    base = lf.base_run() + lf.to_verify(lf.SHA_B, ["a.py"])
     want = {"decision": "verify", "sha": lf.SHA_B, "stacks": ["default"]}
     for i, noise in enumerate([lf.evidence_verify(lf.SHA_B, tree_hash=lf.SHA_A),
                                lf.evidence_verify(lf.SHA_A),
@@ -1017,7 +1023,7 @@ def test_verify_receipt_whose_tree_hash_differs_from_the_target_is_never_adopted
 
 def test_verify_outcomes_that_are_not_route_keys_block_without_consuming(af_bin: Path, repo: Path):
     """원장 #382 — 유지(실행 불가 필수 gate는 `blocked(gate_unavailable)`) + 설계 §9 bracket·G-P10: `invalid(checkout_changed)` → `blocked(verify_invalid)`, `invalid(metadata_changed)` → `blocked(repo_metadata_tampered)`, `error` → `core-stage1` `@blocked`(`graph_declared{verify, error}`) — 전부 next()가 ledger에서만 계산하고 attempt를 소비하지 않는다."""
-    base = lf.base_run() + [lf.evidence_tree(lf.SHA_B, ["a.py"])]
+    base = lf.base_run() + lf.to_verify(lf.SHA_B, ["a.py"])
 
     def outcome(result, reason=None, sha=lf.SHA_B):
         record = lf.evidence_verify(sha, result)
