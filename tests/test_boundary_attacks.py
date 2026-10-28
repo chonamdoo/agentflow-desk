@@ -471,7 +471,7 @@ CONTROLLED = {
     ("EvidenceReview", "tree_hash"), ("EvidenceSpec", "sha"), ("EvidenceSpec", "spec_id"),
     ("EvidenceTestFirst", "closure_digest"), ("EvidenceTestFirst", "node_invocation"),
     ("EvidenceTestFirst", "task"), ("EvidenceTestFirst", "test_ids"), ("EvidenceTree", "changed_paths"),
-    ("EvidenceTree", "changed_paths_digest"), ("EvidenceTree", "sha"), ("EvidenceVerify", "sha"),
+    ("EvidenceTree", "changed_paths_digest"), ("EvidenceTree", "sha"), ("EvidenceTree", "tree_hash"), ("EvidenceVerify", "sha"),
     ("EvidenceVerify", "stack_id"), ("EvidenceVerify", "tree_hash"), ("FileRef", "path"),
     ("FileRef", "sha256"), ("GraphPin", "digest_expanded"), ("GraphPin", "digest_source"), ("GraphPin", "id"),
     ("GraphPin", "loader_format"), ("GraphPin", "node_types"), ("GraphPin", "prompts"),

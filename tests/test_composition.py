@@ -144,3 +144,44 @@ def test_bundle_digest_mismatch_blocks_and_refuses_new_approval(af_bin, tmp_path
     twice = sh.af(rp, "continue", "--run", run, "--approve", token, cwd=ws, extra_env=host)
     assert sh.report(twice)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}
     assert not sh.of_type(rp, run, "approval.leader_drift_ack")
+
+
+# --- core-stage1 verify.error → @blocked (design §9·§10.3 G-P10, PR 10) ------------------------
+
+import uuid  # noqa: E402
+
+import verify_helpers as vh  # noqa: E402
+
+
+def test_verify_error_in_core_stage1_is_blocked_not_rework(af_bin, tmp_path: Path):
+    """원장 #119 — 유지(timeout된 gate는 error로 라우팅된다 — product-gaps G-P10: 환경 사유이므로 `core-stage1`도 `verify.error → @blocked`(`blocked(graph_declared{node: verify, key: error})`), attempt·round 비소비, rework(`work` 재진입) 없음; 같은 run이 `continue`로 재실행해 전진한다(resume-closed))."""
+    marker = Path("/dev/shm") / f"af-slow-{uuid.uuid4().hex}"
+    script = vh.gate_script(f"""
+import pathlib, time
+if pathlib.Path({str(marker)!r}).exists():
+    time.sleep(30)
+junit([('test_ok', 'passed')])
+""")
+    marker.write_text("environment is slow\n")
+    try:
+        rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"], timeout_s=1)],
+                            files={"gate.py": script})
+        vh.work(rp, body, {"a.txt": "a\n"})
+        first = vh.cont(rp, body)
+        assert first.returncode == 2
+        blocked = {"decision": "blocked", "reason": "graph_declared", "node": "verify", "key": "error"}
+        assert vh.decision(first) == blocked
+        assert vh.results(rp, body)[-1]["payload"]["result"] == "error"
+        assert vh.consuming(rp, body) == []
+        assert [r["payload"]["reason"] for r in vh.of_type(rp, body, "run.blocked")] == ["graph_declared"]
+        again = vh.cont(rp, body)
+        assert vh.decision(again) == blocked
+        assert len(vh.of_type(rp, body, "run.blocked")) == 1
+        assert vh.consuming(rp, body) == []
+        marker.unlink()
+        resumed = vh.cont(rp, body)
+        assert vh.results(rp, body)[-1]["payload"]["result"] == "green"
+        assert vh.decision(resumed)["decision"] != "blocked"
+        assert vh.consuming(rp, body) == []
+    finally:
+        marker.unlink(missing_ok=True)

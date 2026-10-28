@@ -509,7 +509,10 @@ def test_continue_classifies_leader_changes_on_three_axes(af_bin: Path, tmp_path
     # A normal pull (recorded same-branch fast-forward) is not a stop reason.
     bh.fast_forward_leader(rp)
     pulled = cont()
-    assert pulled.returncode == 0, pulled.stdout
+    # (PR 10: the run commit is now verified — the python profile's `pytest` gate
+    # without a lock is `gate_unavailable`; that is not a leader axis.)
+    assert sh.report(pulled)["decision"].get("reason") not in {
+        "leader_head_drift", "leader_status_drift", "repo_metadata_tampered"}, pulled.stdout
     assert sh.of_type(rp, run, "leader.observed")[-1]["payload"].get("head_drift") is None
     (rp.common / "info" / "attributes").write_text("* filter=evil\n")
     tampered = cont()

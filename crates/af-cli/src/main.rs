@@ -39,6 +39,7 @@ mod stack;
 mod stack_staging;
 mod start;
 mod store;
+mod verify;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};

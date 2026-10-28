@@ -54,6 +54,12 @@ enum Terminal {
     Aborted,
 }
 
+/// `(sha, stack_id)` of an `evidence.verify` receipt.
+/// `(sha, stack_id, tree_hash)` of an `evidence.verify` receipt.
+type VerifyKey = (String, Option<String>, String);
+/// `(seq, result, reason)` of the latest receipt for a [`VerifyKey`].
+type VerifySeen = (Seq, VerifyResult, Option<String>);
+
 /// The fold state of a ledger prefix.
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -66,8 +72,16 @@ pub struct State {
     prerecorded: BTreeMap<String, Seq>,
     provider_retry_max: Option<u32>,
     tasks: BTreeMap<String, TaskAttempts>,
-    tree: Option<(String, Vec<String>, bool)>,
-    verified: BTreeSet<String>,
+    /// The latest clean `evidence.tree`: `(sha, changed_paths, truncated)`.
+    /// A dirty latest observation clears it (an uncommitted change is
+    /// never evidenced, §9).
+    /// `(sha, changed_paths, truncated, tree_hash)`; a tree at the base
+    /// (HEAD back at `integration_base_oid`) clears it too (v2.10.13).
+    tree: Option<(String, Vec<String>, bool, Option<String>)>,
+    /// The latest `evidence.verify` per `(sha, stack_id)` whose `tree_hash`
+    /// is its `sha` (INV-5): `(seq, result, reason)`. `stack_id: null` is a
+    /// receipt for every stack of the pin.
+    verify: BTreeMap<VerifyKey, VerifySeen>,
     leader: LeaderAxes,
     /// Integration workspaces whose latest `ws.observed` is `absent` or
     /// `replaced` (§7.1 D-M16: the int ws itself is gone).
@@ -306,17 +320,25 @@ impl State {
                 }
             }
             Payload::EvidenceTree(tree) if tree.sha == tree.diff.target_oid => {
-                self.tree = Some((
-                    tree.diff.target_oid.clone(),
-                    tree.changed_paths.clone(),
-                    tree.changed_paths_truncated,
-                ));
+                let pending = tree.clean && tree.diff.target_oid != tree.diff.base_oid;
+                self.tree = pending.then(|| {
+                    (
+                        tree.diff.target_oid.clone(),
+                        tree.changed_paths.clone(),
+                        tree.changed_paths_truncated,
+                        tree.tree_hash.clone(),
+                    )
+                });
             }
-            Payload::EvidenceVerify(verify)
-                if verify.tree_hash == verify.sha
-                    && matches!(verify.result, VerifyResult::Green | VerifyResult::Fail) =>
-            {
-                self.verified.insert(verify.sha.clone());
+            Payload::EvidenceVerify(verify) => {
+                self.verify.insert(
+                    (
+                        verify.sha.clone(),
+                        verify.stack_id.clone(),
+                        verify.tree_hash.clone(),
+                    ),
+                    (record.seq, verify.result, verify.reason.clone()),
+                );
             }
             _ => {}
         }
@@ -372,18 +394,96 @@ impl State {
         {
             return Decision::Blocked(Blocked::AttemptCap);
         }
-        if let Some((sha, paths, truncated)) = &self.tree
-            && !self.verified.contains(sha)
-        {
-            return Decision::Verify {
-                sha: sha.clone(),
-                stacks: affected(&policy.stacks, paths, *truncated, policy.verify_stacks),
-            };
+        if let Some((sha, unsettled, blocked)) = self.verify_state(&policy) {
+            if let Some(blocked) = blocked {
+                return Decision::Blocked(blocked);
+            }
+            if !unsettled.is_empty() {
+                return Decision::Verify {
+                    sha,
+                    stacks: unsettled,
+                };
+            }
         }
         Decision::Wait {
             on: WaitOn::NoHandler,
         }
     }
+
+    /// The verify state of the latest clean tree: `(sha, stacks without a
+    /// route-key result, the blocked reason a non-key result holds)`.
+    ///
+    /// `green`·`fail` are route keys (settled; a flaky `fail` stays `fail`,
+    /// §9 G-P10). Everything else is re-evaluated by `continue` and never
+    /// consumes an attempt: no result or `incomplete` → verify;
+    /// `unavailable` → `gate_unavailable` (#382); `invalid(checkout_changed)`
+    /// → `verify_invalid`, `invalid(metadata_changed)` →
+    /// `repo_metadata_tampered` (§9 bracket); `error` → the `core-stage1`
+    /// `verify.error → @blocked` route, `graph_declared{verify, error}`
+    /// (§10.3 G-P10).
+    fn verify_state(&self, policy: &Policy) -> Option<(String, Vec<String>, Option<Blocked>)> {
+        let (sha, paths, truncated, tree_hash) = self.tree.as_ref()?;
+        // INV-5: a receipt counts only for the tree it observed — the tree's
+        // own `tree_hash` (v2.10.13), or `sha` for a tree recorded without one.
+        let observed = tree_hash.clone().unwrap_or_else(|| sha.clone());
+        let stacks = affected(&policy.stacks, paths, *truncated, policy.verify_stacks);
+        let mut unsettled = Vec::new();
+        let mut blocked: Option<(u8, Blocked)> = None;
+        for id in stacks {
+            let own = self
+                .verify
+                .get(&(sha.clone(), Some(id.clone()), observed.clone()));
+            let any = self.verify.get(&(sha.clone(), None, observed.clone()));
+            let latest = match (own, any) {
+                (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+                (a, b) => a.or(b),
+            };
+            let held = match latest {
+                Some((_, VerifyResult::Green | VerifyResult::Fail, _)) => continue,
+                None | Some((_, VerifyResult::Incomplete, _)) => {
+                    unsettled.push(id);
+                    continue;
+                }
+                Some((_, VerifyResult::Invalid, reason))
+                    if reason.as_deref() == Some("metadata_changed") =>
+                {
+                    (0, Blocked::RepoMetadataTampered)
+                }
+                Some((_, VerifyResult::Unavailable, _)) => (1, Blocked::GateUnavailable),
+                Some((_, VerifyResult::Invalid, _)) => (2, Blocked::VerifyInvalid),
+                Some((_, VerifyResult::Error, _)) => (
+                    3,
+                    Blocked::GraphDeclared {
+                        node: String::from("verify"),
+                        key: String::from("error"),
+                    },
+                ),
+            };
+            unsettled.push(id);
+            if blocked.as_ref().is_none_or(|(rank, _)| held.0 < *rank) {
+                blocked = Some(held);
+            }
+        }
+        Some((sha.clone(), unsettled, blocked.map(|(_, b)| b)))
+    }
+
+    /// The verify `continue` should run now: the latest clean tree's sha and
+    /// its stacks without a route-key result (also when a non-key result
+    /// blocks: those are re-evaluated by re-running, §6 재평가형).
+    pub fn verify_job(&self) -> Option<(String, Vec<String>)> {
+        let policy = self.policy()?;
+        let (sha, unsettled, _) = self.verify_state(&policy)?;
+        (!unsettled.is_empty()).then_some((sha, unsettled))
+    }
+}
+
+/// The verify `continue` should run for `records` (see [`State::verify_job`]).
+pub fn verify_job(records: &[Record]) -> Option<(String, Vec<String>)> {
+    let mut state = State::default();
+    for record in records {
+        state.apply(record);
+    }
+    state.verify_job()
 }
 
 /// The Decision of a read ledger: the read error wins (damage is never

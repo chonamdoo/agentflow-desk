@@ -655,6 +655,8 @@ fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection>
 pub(crate) struct Pinned {
     stack: Chosen,
     resolved: Resolved,
+    /// The bundle copy of the resolved profile files (PR 10 verify reads it).
+    copy: Value,
 }
 
 impl Pinned {
@@ -825,16 +827,22 @@ fn resolve_one(top: &Path, leader: &Path, s: &Chosen) -> R<Pinned> {
             ));
         }
     }
-    let resolved = decl::resolve_profile(leader, &s.profile, Some(&s.id)).map_err(|e| {
+    let classify = |e: DeclError| {
         if e.file.is_empty() {
             refuse("unknown_profile", e.to_string())
         } else {
             decl_refusal(e)
         }
-    })?;
+    };
+    let sources = decl::profile_sources(leader, &s.profile, Some(&s.id)).map_err(classify)?;
+    let copy = decl::profile_copy(&sources);
+    let (catalog, project, local, stack_local) = sources;
+    let resolved = af_decl::profile::resolve(&s.profile, catalog, project, local, stack_local)
+        .map_err(classify)?;
     Ok(Pinned {
         stack: s.clone(),
         resolved,
+        copy,
     })
 }
 
@@ -1386,7 +1394,7 @@ fn state_root() -> R<PathBuf> {
         .map_err(|e| refuse("state_root", e))
 }
 
-fn unsafe_dir(path: &Path) -> Option<String> {
+pub(crate) fn unsafe_dir(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
         return Some(format!("{} is a symlink", path.display()));
@@ -1740,6 +1748,7 @@ struct Plan {
     secret: String,
     composition: &'static [u8],
     skill_copies: Vec<(String, Vec<u8>)>,
+    profile_copies: Vec<(String, Vec<u8>)>,
     spec: Option<Vec<u8>>,
     carry: Vec<String>,
     report: Value,
@@ -2097,6 +2106,61 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         },
     };
 
+    // §9: a required project-tool gate needs `uv.lock`@base at the stack's
+    // provision root or a profile `provision.packages` declaration.
+    for p in &pinned {
+        let declared = p.resolved.profile["provision"]["packages"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        let lock_rel = match p.stack.provision_root.trim_end_matches('/') {
+            "." | "" => "uv.lock".to_owned(),
+            root => format!("{root}/uv.lock"),
+        };
+        let locked = || {
+            ctx.ctl
+                .run(
+                    &ctx.leader,
+                    gitctl::Mode::Observe,
+                    &["cat-file", "-e", &format!("{}:{lock_rel}", base.oid)],
+                )
+                .is_ok_and(|(code, _, _)| code == 0)
+        };
+        let undeclared: Vec<String> = p.resolved.profile["gates"]
+            .as_array()
+            .map(|gates| {
+                gates
+                    .iter()
+                    .filter(|g| g["required"].as_bool().unwrap_or(true))
+                    .filter(|g| {
+                        let argv: Vec<String> = g["command"]
+                            .as_array()
+                            .map(|c| {
+                                c.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        crate::verify::is_project_tool(&argv)
+                    })
+                    .filter_map(|g| g["id"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !undeclared.is_empty() && !declared && !locked() {
+            return Err(refuse(
+                "undeclared_project_tool",
+                format!(
+                    "stack {}: required gate(s) {} run a project tool, but {lock_rel} is not in the base \
+                     commit and the profile declares no provision.packages — commit a lock or declare the \
+                     packages (design §9)",
+                    p.stack.id,
+                    undeclared.join(", ")
+                ),
+            ));
+        }
+    }
+
     // Spec, models, skills.
     let spec = match &opts.spec {
         None => None,
@@ -2252,6 +2316,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "target_ref": format!("refs/heads/{target_name}"),
         "security_digest": measured.snapshot.security,
         "base_selected_by": base.selected_by,
+        "verify_network": "inherit",
         "repo_id": repo_id,
     });
     if opts.no_approval {
@@ -2370,6 +2435,15 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         secret,
         composition: comp.bytes,
         skill_copies: overlay.copies,
+        profile_copies: pinned
+            .iter()
+            .map(|p| {
+                (
+                    crate::verify::profile_copy_name(&p.stack.id),
+                    af_core::ledger::canonical(&p.copy),
+                )
+            })
+            .collect(),
         spec: spec_bytes,
         carry,
         report,
@@ -2728,7 +2802,7 @@ fn write_journaled(
         .map_err(|e| io_fail("run secret", e))?;
     dir.write_in(run_lock, "bundle", "composition.yaml", plan.composition)
         .map_err(|e| io_fail("bundle copy", e))?;
-    for (name, bytes) in &plan.skill_copies {
+    for (name, bytes) in plan.skill_copies.iter().chain(&plan.profile_copies) {
         dir.write_in(run_lock, "bundle", name, bytes)
             .map_err(|e| io_fail("bundle copy", e))?;
     }

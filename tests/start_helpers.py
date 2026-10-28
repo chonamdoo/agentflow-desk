@@ -37,7 +37,14 @@ def setup(af_bin: Path, tmp_path: Path, *, files: dict[str, str] | None = None,
     home.mkdir(parents=True, exist_ok=True)
     leader = lf.make_repo(tmp_path / "leader")
     repo = bh.Repo(tmp=tmp_path, home=home, leader=leader, af_bin=af_bin)
-    for rel, text in {"README.md": "base\n", **(files or {})}.items():
+    files = dict(files or {})
+    # Fixture prep (design §9 v2.10.13): a Python project starts only with a
+    # lock at its provision root (the catalog `python` profile's required
+    # `pytest` gate is a project tool); these guards are not about provisioning.
+    for rel in list(files):
+        if rel.endswith("pyproject.toml"):
+            files.setdefault(rel[: -len("pyproject.toml")] + "uv.lock", "version = 1\n")
+    for rel, text in {"README.md": "base\n", **files}.items():
         path = leader / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")

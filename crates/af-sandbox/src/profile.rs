@@ -71,6 +71,10 @@ pub struct Profile {
     pub cwd: PathBuf,
     /// Environment variables the profile sets on top of the inherited ones.
     pub env: Vec<(String, String)>,
+    /// Whether the child inherits the supervisor's environment before
+    /// `env` is applied (`false`: the child sees exactly `env` — the
+    /// controller verify path, §9 G-P8).
+    pub inherit_env: bool,
 }
 
 /// Top-level names that exist under `/` and `/etc` on this host.
@@ -219,6 +223,7 @@ pub fn verify_profile(paths: &VerifyPaths, view: &SystemView) -> Profile {
             .iter()
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect(),
+        inherit_env: true,
     }
 }
 
@@ -236,6 +241,7 @@ pub fn reviewer_profile(paths: &ReviewerPaths) -> Profile {
         proc_self: false,
         cwd: paths.checkout.clone(),
         env: Vec::new(),
+        inherit_env: true,
     }
 }
 

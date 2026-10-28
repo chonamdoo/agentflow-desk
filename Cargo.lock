@@ -19,6 +19,7 @@ dependencies = [
  "af-boundary",
  "af-core",
  "af-decl",
+ "af-evidence",
  "af-git",
  "af-host",
  "af-install",
@@ -52,6 +53,9 @@ dependencies = [
 [[package]]
 name = "af-evidence"
 version = "2.0.0-alpha.0"
+dependencies = [
+ "af-core",
+]
 
 [[package]]
 name = "af-git"
