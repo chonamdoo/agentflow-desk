@@ -659,3 +659,36 @@ def test_unreadable_manifest_is_an_error_never_an_empty_dependency_closure(af_bi
     (outer / "manifest.yaml").unlink()
     (outer / "manifest.yaml").mkdir()
     assert "V28" in _codes(_check(rp, 2)["errors"])
+
+
+# --- PR #27 GitHub review (2026-10-28) -----------------------------------------------------
+
+
+def test_a_staged_add_keeps_its_content_digest_when_skills_local_registers_the_same_path(af_bin: Path,
+                                                                                       tmp_path: Path):
+    """원장 해당 없음 — 설계 skill-sources r1 §3.1·§5(B M-9 `add`의 내용 digest와 다르면 `start` 거부) · PR #27 review: `skills.local.yaml`이 같은 경로를 등록해도 staged `add`의 digest 검사는 사라지지 않는다(V22)."""
+    rp = sh.setup(af_bin, tmp_path)
+    directory = rp.leader / "tools" / "skills" / "linting"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("# lint\n", encoding="utf-8")
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "skills:\n  - {name: linting, source: path, path: tools/skills/linting}\n")
+    _json(_skill(rp, "add", "tools/skills/linting", "--node", "work"))
+    assert _check(rp)["ok"] is True
+    (directory / "SKILL.md").write_text("# lint changed\n", encoding="utf-8")
+    assert "V22" in _codes(_check(rp, 2)["errors"])
+    assert sh.refused(sh.start(rp))["refused"] in ("declaration", "unknown_skill")
+
+
+def test_a_local_detach_of_a_dependency_only_skill_is_refused_not_silently_reattached(af_bin: Path,
+                                                                                   tmp_path: Path):
+    """원장 해당 없음 — 설계 skill-sources r1 §2.3 detach 규칙 (b)(남은 스킬이 요구하는 이름의 detach는 명시 거부, 조용한 재부착 없음) · PR #27 review: 직접 부착되지 않은 의존성만의 스킬을 `skills.local.yaml.detach`로 떼면 V25."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "outer", "# outer\n", manifest="requires_skills: [base]\n")
+    _local(rp, "base", "# base\n")
+    _json(_skill(rp, "attach", "outer", "--node", "work"))
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "detach:\n  core-stage1@1:\n    work: [base]\n")
+    checked = _check(rp, 2)
+    assert "V25" in _codes(checked["errors"]) and "outer" in json.dumps(checked["errors"])
+    assert sh.refused(sh.start(rp))["refused"] == "declaration"
