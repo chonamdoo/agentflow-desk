@@ -12,7 +12,6 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
-use serde_json::json;
 
 use crate::ledger::{Record, canonical, sha256_hex};
 use crate::record::{DeltaKind, Payload, Seq, SpecDeltaItem, SpecItem, SpecObserved};
@@ -25,9 +24,7 @@ pub const ITEMS_MAX: usize = 200;
 /// The content digest of one item: `sha256(canonical {spec_id,
 /// requirement, verifier})`.
 pub fn item_digest(item: &SpecItem) -> String {
-    let value = json!({"spec_id": item.spec_id, "requirement": item.requirement,
-                       "verifier": item.verifier});
-    sha256_hex(&canonical(&value))
+    crate::next::item_digest(item)
 }
 
 /// The delta of `artifact` against `latest`, ordered by `spec_id`.
@@ -85,13 +82,16 @@ pub fn latest_observed(records: &[Record]) -> Option<(Seq, &SpecObserved)> {
 }
 
 /// The pending observation: the latest `spec.observed` has a delta and no
-/// `spec.delta_confirmed` carries that digest.
+/// `spec.delta_confirmed` **after it** carries that digest (R11 §5.2: a
+/// confirmation binds to the observation it confirms — an earlier
+/// confirmation of an equal delta does not settle a new observation).
 pub fn pending(records: &[Record]) -> Option<(Seq, &SpecObserved)> {
     let (seq, observed) = latest_observed(records)?;
     let digest = observed.delta_digest.as_deref()?;
-    let confirmed = records
-        .iter()
-        .any(|r| matches!(&r.payload, Payload::SpecDeltaConfirmed(d) if d.delta_digest == digest));
+    let confirmed = records.iter().any(|r| {
+        r.seq > seq
+            && matches!(&r.payload, Payload::SpecDeltaConfirmed(d) if d.delta_digest == digest)
+    });
     (!confirmed).then_some((seq, observed))
 }
 

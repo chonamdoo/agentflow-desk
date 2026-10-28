@@ -16,8 +16,9 @@
 //! - `done` with its premise met → `node.adopted` and `run.done`.
 //!
 //! [`collect`] confirms every host `cost.call` pre-record whose attempt is
-//! over (superseded or the run done) as `unobserved` with `null` usage —
-//! never zero — and records the agent's advisory handoff checkpoints.
+//! over (superseded or the run done) — from the owner session's transcript
+//! when the host reported one, else `unobserved` with `null` usage, never
+//! zero — and records the agent's advisory handoff checkpoints.
 
 use std::path::Path;
 
@@ -98,10 +99,42 @@ fn latest_attempt(records: &[Record], task: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The usage of a finished host attempt (§16.2, v2.10.14): read from the
+/// transcript its owner binding carries, inside `[attempt.reserved ts,
+/// now)`; `None` when there is no path or nothing could be read.
+fn host_usage(
+    records: &[Record],
+    root: &Path,
+    attempt: Option<u64>,
+) -> Option<af_host::usage::HostUsage> {
+    let attempt = attempt?;
+    let run = root.file_name()?.to_str()?;
+    let common = root.ancestors().nth(3)?;
+    let binding = af_boundary::binding::read_run(common, run)
+        .into_iter()
+        .filter(|b| b.attempt == attempt && b.transcript_path.is_some())
+        .min_by_key(|b| b.seq)?;
+    let host = af_host::Host::parse(&binding.host)?;
+    let since = records.iter().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) if a.attempt == attempt => Some(r.ts.clone()),
+        _ => None,
+    })?;
+    let until = crate::now_rfc3339();
+    let window = af_host::usage::Window::parse(&since, &until)?;
+    let bytes = match crate::host::transcript_bytes(binding.transcript_path.as_deref()?)? {
+        Ok(bytes) => bytes,
+        Err(()) => return None,
+    };
+    let pricing = crate::host::pricing().ok()?;
+    let view = af_host::usage::collect_usage(host, &bytes, window, &pricing);
+    (view.usage.status == CostStatus::ObservedFromTranscript).then_some(view.usage)
+}
+
 /// Confirm the open host calls of finished attempts (`all`: the run is
-/// ending) as `unobserved`: the host transcript is not reachable from the
-/// controller in 1a, and an unobserved call is `null`, never zero (§16.2).
-fn confirm_host_calls(l: &mut impl Ledger, all: bool) -> Result<usize, Fail> {
+/// ending): from the owner binding's transcript when the host reported one
+/// (`observed_from_transcript`), else `unobserved` with `null` usage —
+/// never zero (§16.2, v2.10.14).
+fn confirm_host_calls(l: &mut impl Ledger, root: &Path, all: bool) -> Result<usize, Fail> {
     let open = open_calls(l.records());
     let mut n = 0;
     for (call_id, kind, task, attempt, invocation) in open {
@@ -115,18 +148,25 @@ fn confirm_host_calls(l: &mut impl Ledger, all: bool) -> Result<usize, Fail> {
         if !over {
             continue;
         }
-        l.push(rec(
-            "cost.call",
-            json!({
+        let payload = match host_usage(l.records(), root, attempt) {
+            Some(u) => json!({
+                "call_id": call_id, "kind": "host", "model_requested": null,
+                "model_observed": u.model_observed, "fallback": null, "kit_version": VERSION,
+                "effort": null, "input_tokens": u.input_tokens,
+                "cache_creation_input_tokens": u.cache_creation_input_tokens,
+                "cache_read_input_tokens": u.cache_read_input_tokens,
+                "output_tokens": u.output_tokens, "usd": u.usd, "status": "observed_from_transcript",
+                "attempt": attempt, "node_invocation": invocation,
+            }),
+            None => json!({
                 "call_id": call_id, "kind": "host", "model_requested": null, "model_observed": null,
                 "fallback": null, "kit_version": VERSION, "effort": null, "input_tokens": null,
                 "cache_creation_input_tokens": null, "cache_read_input_tokens": null,
                 "output_tokens": null, "usd": null, "status": "unobserved", "attempt": attempt,
                 "node_invocation": invocation,
             }),
-            task.as_deref(),
-            attempt,
-        ))?;
+        };
+        l.push(rec("cost.call", payload, task.as_deref(), attempt))?;
         n += 1;
     }
     Ok(n)
@@ -136,59 +176,95 @@ fn confirm_host_calls(l: &mut impl Ledger, all: bool) -> Result<usize, Fail> {
 
 /// Largest handoff file collect reads (§8.3: 16 KiB).
 const HANDOFF_MAX: usize = 16 * 1024;
+/// §8.3 G-P6 field caps: decision text ≤ 512 B, ≤ 32 decisions, ≤ 8 refs.
 const DECISION_TEXT_MAX: usize = 512;
 const DECISIONS_MAX: usize = 32;
+const LIST_MAX: usize = 32;
+const LINE_MAX: usize = 500;
+const OBJECTIVE_MAX: usize = 2000;
+const REFS_MAX: usize = 8;
 
-/// Why a handoff is invalid (closed words: `handoff.written.reason` is
-/// checked like every free string, and these carry no agent text).
-fn handoff_invalid(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.len() > HANDOFF_MAX {
-        return Some("too_large");
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn all_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(items) => items.iter().for_each(|i| all_strings(i, out)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| {
+            out.push(k);
+            all_strings(v, out);
+        }),
+        _ => {}
     }
-    let Ok(text) = std::str::from_utf8(bytes) else {
-        return Some("schema_invalid");
-    };
-    if af_core::secret::secret_shaped(text).is_some() {
-        return Some("secret_shaped");
-    }
-    let Ok(value) = serde_json::from_str::<Value>(text) else {
-        return Some("schema_invalid");
-    };
-    let Some(map) = value.as_object() else {
-        return Some("schema_invalid");
-    };
-    let allowed = [
+}
+
+/// The schema check of a parsed handoff (§8.3, `assets/schemas/handoff.schema.json`):
+/// `Some(reason)` when invalid.
+fn handoff_schema(map: &Map<String, Value>) -> Option<&'static str> {
+    const ALLOWED: [&str; 10] = [
         "schema",
-        "summary",
-        "done",
-        "next",
-        "open_questions",
+        "binding",
+        "objective",
+        "non_goals",
         "decisions",
+        "remaining_criteria",
+        "blockers",
+        "evidence_refs",
+        "uncommitted_diff_digest",
         "final",
     ];
-    if map.keys().any(|k| !allowed.contains(&k.as_str())) || map.get("schema") != Some(&json!(1)) {
+    if map.keys().any(|k| !ALLOWED.contains(&k.as_str())) || map.get("schema") != Some(&json!(1)) {
         return Some("schema_invalid");
     }
-    let strings = |key: &str, max: usize| -> bool {
-        match map.get(key) {
-            None => !matches!(key, "done" | "next"),
-            Some(Value::Array(items)) => items.iter().all(|i| {
-                i.as_str()
-                    .is_some_and(|s| !s.is_empty() && s.chars().count() <= max)
-            }),
-            _ => false,
-        }
+    let Some(binding) = map.get("binding").and_then(Value::as_object) else {
+        return Some("schema_invalid");
     };
-    let summary_ok = map
-        .get("summary")
-        .and_then(Value::as_str)
-        .is_some_and(|s| !s.is_empty() && s.chars().count() <= 2000);
-    if !summary_ok
-        || !strings("done", 500)
-        || !strings("next", 500)
-        || !strings("open_questions", 500)
+    let rev = |key: &str| {
+        binding
+            .get(key)
+            .is_some_and(|v| v.is_null() || v.as_u64().is_some())
+    };
+    if binding.len() != 5
+        || !binding
+            .get("invocation")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s.len() <= 64)
+        || binding.get("attempt").and_then(Value::as_u64).is_none()
+        || !rev("spec_rev")
+        || !rev("plan_rev")
+        || !binding
+            .get("sha")
+            .and_then(Value::as_str)
+            .is_some_and(|s| is_hex(s, 40) || is_hex(s, 64))
     {
         return Some("schema_invalid");
+    }
+    match map.get("objective").and_then(Value::as_str) {
+        Some(s) if !s.is_empty() && s.len() <= OBJECTIVE_MAX => {}
+        Some(s) if s.len() > OBJECTIVE_MAX => return Some("too_large"),
+        _ => return Some("schema_invalid"),
+    }
+    for key in ["non_goals", "remaining_criteria", "blockers"] {
+        match map.get(key) {
+            None => {}
+            Some(Value::Array(items)) => {
+                if items.len() > LIST_MAX {
+                    return Some("too_large");
+                }
+                for item in items {
+                    match item.as_str() {
+                        Some(s) if !s.is_empty() && s.len() <= LINE_MAX => {}
+                        Some(s) if s.len() > LINE_MAX => return Some("too_large"),
+                        _ => return Some("schema_invalid"),
+                    }
+                }
+            }
+            Some(_) => return Some("schema_invalid"),
+        }
     }
     if let Some(decisions) = map.get("decisions") {
         let Some(items) = decisions.as_array() else {
@@ -204,7 +280,7 @@ fn handoff_invalid(bytes: &[u8]) -> Option<&'static str> {
             if d.keys().any(|k| k != "text" && k != "status")
                 || !matches!(
                     d.get("status").and_then(Value::as_str),
-                    Some("active" | "superseded")
+                    Some("accepted" | "rejected" | "superseded")
                 )
             {
                 return Some("schema_invalid");
@@ -216,14 +292,109 @@ fn handoff_invalid(bytes: &[u8]) -> Option<&'static str> {
             }
         }
     }
+    if let Some(refs) = map.get("evidence_refs") {
+        let Some(items) = refs.as_array() else {
+            return Some("schema_invalid");
+        };
+        if items.len() > REFS_MAX {
+            return Some("too_large");
+        }
+        for item in items {
+            let ok = item.as_object().is_some_and(|r| {
+                r.len() == 2
+                    && r.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 64)
+                    && r.get("sha256")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| is_hex(s, 64))
+            });
+            if !ok {
+                return Some("schema_invalid");
+            }
+        }
+    }
+    match map.get("uncommitted_diff_digest") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if is_hex(s, 64) => {}
+        Some(_) => return Some("schema_invalid"),
+    }
     if map.get("final").is_some_and(|f| !f.is_boolean()) {
         return Some("schema_invalid");
     }
     None
 }
 
+/// The binding a handoff written now must name (§8.3 G-P16):
+/// `{invocation, attempt, spec_rev, plan_rev, sha}` of the active
+/// invocation, the latest attempt, the latest spec and plan revs and the
+/// latest clean tree (the integration base before any commit).
+fn current_binding(records: &[Record], attempt: u64) -> Value {
+    let state = fold(records);
+    let invocation = state.active().map(|i| i.id.clone());
+    let spec_rev = af_core::next::spec_latest(records).map(|(rev, _)| rev);
+    let plan_rev = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::PlanValidated(p) => Some(p.rev),
+        _ => None,
+    });
+    let base = records.iter().find_map(|r| match &r.payload {
+        Payload::RunCreated(c) => Some(c.integration_base_oid.clone()),
+        _ => None,
+    });
+    let sha = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) => Some(t),
+            _ => None,
+        })
+        .filter(|t| t.clean && t.sha == t.diff.target_oid && t.diff.target_oid != t.diff.base_oid)
+        .map(|t| t.sha.clone())
+        .or(base);
+    json!({"invocation": invocation, "attempt": attempt, "spec_rev": spec_rev,
+           "plan_rev": plan_rev, "sha": sha})
+}
+
+/// Why a handoff is invalid (closed words: `handoff.written.reason` is
+/// checked like every free string, and these carry no agent text).
+fn handoff_invalid(bytes: &[u8], binding: &Value) -> Option<&'static str> {
+    if bytes.len() > HANDOFF_MAX {
+        return Some("too_large");
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Some("schema_invalid");
+    };
+    if af_core::secret::secret_shaped(text).is_some() {
+        return Some("secret_shaped");
+    }
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Some("schema_invalid");
+    };
+    // The parsed strings too: an escaped secret is still a secret (L2).
+    let mut strings = Vec::new();
+    all_strings(&value, &mut strings);
+    if strings
+        .iter()
+        .any(|s| af_core::secret::secret_shaped(s).is_some())
+    {
+        return Some("secret_shaped");
+    }
+    let Some(map) = value.as_object() else {
+        return Some("schema_invalid");
+    };
+    if let Some(reason) = handoff_schema(map) {
+        return Some(reason);
+    }
+    if map.get("binding") != Some(binding) {
+        return Some("stale_binding");
+    }
+    None
+}
+
 /// Record a new checkpoint of `<ws>/.agent-flow-scratch/handoff.json` when
-/// its bytes changed since the attempt's last `handoff.written`.
+/// its bytes changed since the last `handoff.written`; a valid one is
+/// copied to `runs/<run>/handoff/<sha256>.json` (the render input, §8.3
+/// v2.10.14 — the worktree file is never read at render time).
 fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail> {
     let path = ws.join(".agent-flow-scratch").join("handoff.json");
     let bytes = match af_install::fsutil::read_regular(&path) {
@@ -251,12 +422,16 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
     if latest.as_deref() == Some(digest.as_str()) {
         return Ok(None);
     }
-    let reason = handoff_invalid(&bytes);
+    let binding = current_binding(l.records(), attempt);
+    let reason = handoff_invalid(&bytes, &binding);
     let is_final = reason.is_none()
         && serde_json::from_slice::<Value>(&bytes)
             .ok()
             .and_then(|v| v.get("final").and_then(Value::as_bool))
             .unwrap_or(false);
+    if reason.is_none() {
+        l.write("handoff", &format!("{digest}.json"), &bytes)?;
+    }
     let payload = json!({
         "path": ".agent-flow-scratch/handoff.json", "sha256": digest,
         "checkpoint_seq": mine.len() + 1, "final": is_final, "valid": reason.is_none(), "reason": reason,
@@ -270,39 +445,45 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
     Ok(Some(payload))
 }
 
-/// The latest valid handoff of the current attempt: `(attempt, summary, next)`.
-fn handoff_excerpt(records: &[Record], ws: Option<&Path>) -> Option<(u64, String, Vec<String>)> {
+type Excerpt = render::HandoffExcerpt;
+
+/// The latest valid handoff from its run-dir snapshot: `(attempt,
+/// objective, [(label, text)])` — remaining criteria and accepted decisions.
+fn handoff_excerpt(records: &[Record], dir: &RunDir) -> Option<Excerpt> {
     let (attempt, digest) = records.iter().rev().find_map(|r| match &r.payload {
         Payload::HandoffWritten(h) if h.valid => Some((r.attempt?, h.sha256.clone())),
         _ => None,
     })?;
-    let bytes =
-        af_install::fsutil::read_regular(&ws?.join(".agent-flow-scratch").join("handoff.json"))
-            .ok()??;
+    let bytes = dir.read_in("handoff", &format!("{digest}.json")).ok()??;
     if sha256_hex(&bytes) != digest {
         return None;
     }
     let value: Value = serde_json::from_slice(&bytes).ok()?;
-    let summary = value["summary"].as_str()?.to_owned();
-    let next = value["next"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
-    Some((attempt, summary, next))
+    let objective = value["objective"].as_str()?.to_owned();
+    let mut lines = Vec::new();
+    for item in value["remaining_criteria"].as_array().into_iter().flatten() {
+        if let Some(s) = item.as_str() {
+            lines.push(("remaining", s.to_owned()));
+        }
+    }
+    for d in value["decisions"].as_array().into_iter().flatten() {
+        if d["status"] == "accepted"
+            && let Some(s) = d["text"].as_str()
+        {
+            lines.push(("decision", s.to_owned()));
+        }
+    }
+    Some((attempt, objective, lines))
 }
 
 /// The observation half: cost confirmations and handoff checkpoints.
 pub fn collect(
     l: &mut impl Ledger,
+    root: &Path,
     ws: Option<&Path>,
     observed: &mut Map<String, Value>,
 ) -> Result<(), Fail> {
-    let confirmed = confirm_host_calls(l, false)?;
+    let confirmed = confirm_host_calls(l, root, false)?;
     if confirmed > 0 {
         observed.insert("cost_confirmed".into(), json!(confirmed));
     }
@@ -320,12 +501,7 @@ pub fn collect(
 // --- render -------------------------------------------------------------------------------
 
 /// The render bytes of the active invocation from the bundle copy.
-pub fn render_now(
-    dir: &RunDir,
-    run: &str,
-    state: &State,
-    ws: Option<&Path>,
-) -> Option<render::Render> {
+pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Render> {
     let exp = state.graph()?;
     let inv = state.active()?;
     let node = exp.node(&inv.path)?;
@@ -400,7 +576,7 @@ pub fn render_now(
         skills,
         gates: crate::verify::gate_lines(dir, state.records()),
         files,
-        handoff: handoff_excerpt(state.records(), ws),
+        handoff: handoff_excerpt(state.records(), dir),
         delivery: "offered",
     };
     render::render(state, &inputs)
@@ -424,7 +600,6 @@ fn emit_render(
     dir: &RunDir,
     root: &Path,
     run: &str,
-    ws: Option<&Path>,
     invocation: &str,
     attempt: Option<u64>,
 ) -> Result<Option<Value>, Fail> {
@@ -444,7 +619,7 @@ fn emit_render(
             "summary": summary(text.split_once("\n---\n").map_or(text.as_str(), |(_, s)| s)),
         })));
     }
-    let Some(r) = render_now(dir, run, &state, ws) else {
+    let Some(r) = render_now(dir, run, &state) else {
         return Ok(None);
     };
     let bytes = r.bytes();
@@ -528,13 +703,7 @@ pub struct Driven {
 
 /// Carry out the Decision's effects until it needs something this
 /// `continue` cannot do itself (verify, review, a person) or is settled.
-pub fn advance(
-    l: &mut impl Ledger,
-    dir: &RunDir,
-    root: &Path,
-    run: &str,
-    ws: Option<&Path>,
-) -> Result<Driven, Fail> {
+pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Result<Driven, Fail> {
     let mut out = Driven::default();
     // Bounded: one transition per round; the graph's fuel bounds the rest.
     for _ in 0..64 {
@@ -588,7 +757,7 @@ pub fn advance(
                     Some(&task),
                     Some(attempt),
                 ))?;
-                confirm_host_calls(l, false)?;
+                confirm_host_calls(l, root, false)?;
             }
             Effect::Render {
                 invocation,
@@ -596,7 +765,7 @@ pub fn advance(
                 ..
             } => {
                 let n = attempt.as_ref().map(|a| a.1);
-                out.render = emit_render(l, dir, root, run, ws, &invocation, n)?;
+                out.render = emit_render(l, dir, root, run, &invocation, n)?;
                 // The recorded render may overflow the budget: decide again
                 // once, then stop.
                 if fold(l.records()).decide() != Decision::Render {
@@ -635,7 +804,7 @@ pub fn advance(
                         None,
                     ))?;
                 }
-                confirm_host_calls(l, true)?;
+                confirm_host_calls(l, root, true)?;
                 l.push(rec("run.done", json!({"sha": sha}), None, None))?;
                 break;
             }

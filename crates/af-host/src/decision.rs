@@ -21,6 +21,10 @@ pub enum Verdict {
     BindFailed(String),
     /// The tripwire saw the leader change outside the bound worktree.
     LeaderChanged(String),
+    /// Allow, with context for the model of the bound owner session
+    /// (Claude `additionalContext` on PostToolUse; design §8.3 R11 (1),
+    /// v2.10.14: the render and the attempt token of the current attempt).
+    Context(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +59,18 @@ pub fn decision_out(host: Host, event: EventKind, verdict: &Verdict) -> HookOutp
             exit_code: 2,
             stdout: String::new(),
             stderr: reason_line(reason),
+        },
+        (EventKind::PostTool, Verdict::Context(text)) => HookOutput {
+            exit_code: 0,
+            stdout: {
+                let mut line = serde_json::to_string(&serde_json::json!({
+                    "hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": text}
+                }))
+                .expect("serialises");
+                line.push('\n');
+                line
+            },
+            stderr: String::new(),
         },
         (
             EventKind::PostTool | EventKind::PostToolFailure,
@@ -145,6 +161,31 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn context_is_additional_context_on_post_tool_only() {
+        let verdict = Verdict::Context("render\nAF_ATTEMPT_TOKEN=x".to_owned());
+        let out = decision_out(Host::Claude, EventKind::PostTool, &verdict);
+        assert_eq!(out.exit_code, 0);
+        let value: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
+        assert_eq!(value["hookSpecificOutput"]["hookEventName"], "PostToolUse");
+        assert_eq!(
+            value["hookSpecificOutput"]["additionalContext"],
+            "render\nAF_ATTEMPT_TOKEN=x"
+        );
+        assert!(!out.stdout.contains("updatedInput"));
+        for event in EVENTS.into_iter().filter(|e| *e != EventKind::PostTool) {
+            assert_eq!(
+                decision_out(Host::Claude, event, &verdict),
+                silent(),
+                "{event:?}"
+            );
+        }
+        assert_eq!(
+            decision_out(Host::Generic, EventKind::PostTool, &verdict),
+            silent()
+        );
     }
 
     #[test]

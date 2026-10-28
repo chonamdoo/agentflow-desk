@@ -754,6 +754,10 @@ pub struct DiffRange {
 #[serde(deny_unknown_fields)]
 pub struct EvidenceIntegrity {
     pub sha: String,
+    /// v2.10.14: the target's tree oid (the receipt binds to `(sha,
+    /// tree_hash)`; an older record without it binds to `tree_hash == sha`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_hash: Option<String>,
     pub ok: bool,
     pub flags: IntegrityFlags,
 }
@@ -982,6 +986,16 @@ pub struct BundlePinned {
     pub skills: Map<SkillPin>,
     pub skills_placements: Map<Vec<Placed>>,
     pub profile: ProfilePin,
+    /// The run's override envelope (§6·§16): `team.yaml` ∩ kit constants,
+    /// pinned at `start`; `af policy override` reads only this.
+    #[serde(default)]
+    pub policy_envelope: Option<EnvelopePin>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopePin {
+    pub override_max: Map<u64>,
 }
 
 /// One `skills_placements` entry: `(name, sha256, inject_digest, angle|null)`.

@@ -667,7 +667,16 @@ def test_lock_path_is_one_file_and_never_guessed(af_bin: Path, repo: Path, tmp_p
     run = lf.run_id(1)
     linked = tmp_path / "linked"
     lf.git(repo, "worktree", "add", "-q", "--detach", str(linked))
-    records = PROVIDER_BLOCKED_RUN[:-1] + [
+    # The int ws holds the run's pinned SPEC artifact (a missing one is a
+    # pending observation, design §5 — not what this guard is about).
+    spec = b"- S1: adds a flag (verify: test test_flag)\n"
+    (linked / ".agent-flow").mkdir()
+    (linked / ".agent-flow" / "spec.md").write_bytes(spec)
+    base = copy.deepcopy(PROVIDER_BLOCKED_RUN[:-1])
+    for r in base:
+        if r["type"] == "spec.baselined":
+            r["payload"]["artifact_digest"] = hashlib.sha256(spec).hexdigest()
+    records = base + [
         lf.rec("ws.allocated", {"ws": f"int-{run}", "kind": "integration", "path": str(linked.resolve()),
                                 "branch": f"refs/heads/int-{run}", "base_oid": lf.SHA_A,
                                 "host_registrations": None}),
@@ -679,7 +688,8 @@ def test_lock_path_is_one_file_and_never_guessed(af_bin: Path, repo: Path, tmp_p
     lock = lf.run_dir(_common(repo), run) / "ledger.lock"
     assert lock.is_file() and lock.stat().st_mode & 0o777 == 0o600
     assert not (linked / ".git").is_dir()
-    assert sorted(p.name for p in linked.iterdir()) == [".git"]
+    assert sorted(p.name for p in linked.iterdir()) == [".agent-flow", ".git"]
+    assert sorted(p.name for p in (linked / ".agent-flow").iterdir()) == ["spec.md"]
 
     outside = tmp_path / "outside"
     outside.mkdir()

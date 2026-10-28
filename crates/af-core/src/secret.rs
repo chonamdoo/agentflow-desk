@@ -28,12 +28,14 @@ pub const SECRET_REFUSAL: &str = "secret_shaped: ";
 /// Every free-text field of schema 1, as `(struct, field)` — the fields
 /// [`secret_field`] checks (design §5 enumeration, v2.10.8 all free
 /// `reason`s). A guard compares this list with the schema's String fields.
-pub const FREE_STRING_FIELDS: [(&str, &str); 16] = [
+pub const FREE_STRING_FIELDS: [(&str, &str); 18] = [
     ("EvidenceCommand", "argv"),
     ("EvidenceVerify", "reason"),
     ("HandoffWritten", "reason"),
     ("ProfilePolicy", "require_gates_reason"),
+    ("SchemaError", "expected"),
     ("SchemaError", "got"),
+    ("SchemaError", "path"),
     ("SpecDeltaItem", "requirement_after"),
     ("SpecDeltaItem", "requirement_before"),
     ("SpecDeltaItem", "spec_id"),
@@ -583,8 +585,10 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
         }
         "plan.rejected" => {
             for (i, error) in items(payload, "errors") {
-                if let Some(text) = field(error, "got") {
-                    out.push((format!("payload.errors[{i}].got"), text));
+                for key in ["path", "expected", "got"] {
+                    if let Some(text) = field(error, key) {
+                        out.push((format!("payload.errors[{i}].{key}"), text));
+                    }
                 }
             }
         }
