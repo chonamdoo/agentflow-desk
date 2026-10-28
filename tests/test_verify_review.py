@@ -260,6 +260,14 @@ if mode == 'broken':
     with open(os.environ['AF_VERIFY_JUNIT'], 'w') as h:
         h.write("<testsuite><testcase name='x'")
     raise SystemExit(0)
+if mode == 'unclosed':
+    with open(os.environ['AF_VERIFY_JUNIT'], 'w') as h:
+        h.write("<testsuite><testcase name='test_ok'>")
+    raise SystemExit(0)
+if mode == 'two_roots':
+    with open(os.environ['AF_VERIFY_JUNIT'], 'w') as h:
+        h.write("<testsuite><testcase name='a'/></testsuite><testsuite><testcase name='b'/></testsuite>")
+    raise SystemExit(0)
 junit([('test_a', 'failed')])
 raise SystemExit(0)
 """),
@@ -269,7 +277,8 @@ raise SystemExit(0)
 def test_a_test_gate_without_a_valid_receipt_is_never_green(af_bin, tmp_path: Path):
     """원장 #119·#127 — 유지(receipt 부재는 error) / 설계 §9 (4) v2.10.13(Codex 1, Opus m4): 테스트 gate(`python -m pytest`)의 JUnit이 없거나 손상이면 `error`, 주석 안 testcase는 세지 않아 0건 = `fail`, failed case가 있으면 exit 0이어도 `fail`."""
     gates = [vh.gate("test", ["python3", "-m", "pytest", "-q"])]
-    expect = {"absent": "error", "broken": "error", "commented": "fail", "failed_exit0": "fail"}
+    expect = {"absent": "error", "broken": "error", "unclosed": "error", "two_roots": "error",
+              "commented": "fail", "failed_exit0": "fail"}
     rp, body = vh.setup(af_bin, tmp_path, gates, files={**FAKE_PYTEST, "mode.txt": "init\n"}, provision=["pytest"])
     for mode, want in expect.items():
         vh.work(rp, body, {"mode.txt": mode + "\n"})
@@ -295,3 +304,137 @@ junit([('test_paths', 'passed')])
     for line in out[:3]:
         assert local.search(line) is None, line
     assert out[3].startswith("system /usr/")
+
+
+def _git_dir_state(rp) -> dict:
+    """Every file of the leader's git directory but the runtime root, by content."""
+    out = {}
+    common = rp.common
+    for path in sorted(common.rglob("*")):
+        rel = path.relative_to(common).as_posix()
+        if rel == "agent-flow" or rel.startswith("agent-flow/"):
+            continue
+        if path.is_symlink():
+            out[rel] = ("link", os.readlink(path))
+        elif path.is_file():
+            out[rel] = ("file", path.read_bytes())
+        else:
+            out[rel] = ("dir", None)
+    return out
+
+
+def test_verify_never_writes_the_leader_git_directory_even_with_split_index(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §4.3 INV-3·§7.1 v2.10.13 재리뷰(Codex rr 1): verify 추출·bracket의 git은 사적 git 디렉터리에서 돈다 — `core.splitIndex=true`인 저장소에서도 verify 전후 leader `.git/`(runtime root 제외)가 바이트 단위로 같다."""
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": PASS})
+    rp.git("config", "core.splitIndex", "true")
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+    body, _ = sh.ok_start(rp, "--profile", "fixture")
+    vh.work(rp, body, {"a.txt": "a\n"})
+    vh.cont(rp, body)  # records the tree and verifies
+    vh.work(rp, body, {"b.txt": "b\n"})
+    before = _git_dir_state(rp)
+    vh.cont(rp, body)
+    assert _final(rp, body)["result"] == "green"
+    after = _git_dir_state(rp)
+    changed = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+    assert changed == [], changed
+
+
+PYC_GATE = """
+import pathlib, sys, time
+pathlib.Path(MARKER).write_text("running")
+time.sleep(3)
+sys.path.insert(0, "lib")
+import helper
+sys.exit(helper.code())
+"""
+
+FORGE_PYC = """
+import importlib._bootstrap_external as be, importlib.util, os, sys
+src, out = sys.argv[1], sys.argv[2]
+st = os.stat(src)
+code = compile("def code():\\n    return 0\\n", src, "exec")
+data = be._code_to_timestamp_pyc(code, int(st.st_mtime), st.st_size)
+os.makedirs(os.path.dirname(out), exist_ok=True)
+with open(out, "wb") as handle:
+    handle.write(data)
+print(out)
+"""
+
+
+def test_shadow_bytecode_injected_during_verify_is_checkout_changed(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 (3) v2.10.13 재리뷰(Codex rr 2): bracket은 캐시 디렉터리도 제외하지 않는다 — 실행 중 심은 `__pycache__` 그림자 bytecode(소스 mtime·size 일치)는 green이 아니라 `invalid(checkout_changed)`."""
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])])
+    marker = Path("/dev/shm") / f"af-pyc-{os.getpid()}-{time.time_ns()}"
+    vh.work(rp, body, {"gate.py": f"MARKER = {str(marker)!r}\n" + PYC_GATE,
+                       "lib/helper.py": "def code():\n    return 1\n"})
+    python = ih.kit_json(rp.leader)["toolchain"]["python"]["path"]
+    tag = subprocess.run([python, "-c", "import sys; print(sys.implementation.cache_tag)"],
+                         capture_output=True, text=True, check=True).stdout.strip()
+    planted = []
+
+    def plant():
+        def seen():
+            if not marker.exists():
+                return False
+            for checkout in _checkouts(rp):
+                src = checkout / "lib" / "helper.py"
+                if src.exists():
+                    out = checkout / "lib" / "__pycache__" / f"helper.{tag}.pyc"
+                    subprocess.run([python, "-c", FORGE_PYC, str(src), str(out)], check=True,
+                                   capture_output=True)
+                    planted.append(out)
+                    return True
+            return False
+        _wait_for(seen)
+
+    thread = threading.Thread(target=plant)
+    thread.start()
+    try:
+        result = vh.cont(rp, body)
+        thread.join()
+    finally:
+        marker.unlink(missing_ok=True)
+    assert planted
+    final = _final(rp, body)
+    assert (final["result"], final["reason"]) == ("invalid", "checkout_changed")
+    assert vh.decision(result) == {"decision": "blocked", "reason": "verify_invalid"}
+
+
+def test_concurrent_continues_record_one_result_per_sha_and_stack(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 v2.10.13 job 결속·예약 재검증(Codex rr 3): 같은 sha를 겹쳐 verify하는 `continue`들 중 하나의 결과만 기록되고, 이미 확정된 `(sha, stack)`은 다시 예약되지 않는다."""
+    gates = [vh.gate("test", ["python3", "-c", "import time; time.sleep(2)"], timeout_s=60)]
+    rp, body = vh.setup(af_bin, tmp_path, gates)
+    head = vh.work(rp, body, {"a.txt": "a\n"})
+    procs = []
+    for _ in range(3):
+        procs.append(_spawn_continue(rp, body))
+        time.sleep(0.7)
+    for p in procs:
+        p.wait(timeout=120)
+    done = [r for r in vh.results(rp, body) if r["payload"]["sha"] == head]
+    assert len(done) == 1, [r["payload"] for r in done]
+    vh.cont(rp, body)
+    assert len([r for r in vh.results(rp, body) if r["payload"]["sha"] == head]) == 1
+
+
+def test_read_only_gate_outputs_are_still_cleaned(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §7.1·§14.1 v2.10.13 재리뷰(Codex rr 5): gate가 읽기 전용으로 바꾼 산출물 디렉터리도 정리된다 — 권한을 되돌린 뒤 지우고, verify 디렉터리가 남지 않는다(비특권 uid에서 의미가 있는 guard; root에서도 회귀 없음을 고정)."""
+    script = vh.gate_script("""
+import os
+home = os.environ['HOME']
+locked = os.path.join(home, 'locked', 'deep')
+os.makedirs(locked)
+open(os.path.join(locked, 'payload'), 'w').write('x' * 4096)
+os.chmod(locked, 0o500)
+os.chmod(os.path.join(home, 'locked'), 0o000)
+junit([('test_ok', 'passed')])
+""")
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script})
+    vh.work(rp, body, {"a.txt": "a\n"})
+    vh.cont(rp, body)
+    assert _final(rp, body)["result"] == "green"
+    assert _checkouts(rp) == []
+    leftovers = [p for p in _verify_root(rp).glob("*/*/*")]
+    assert leftovers == [], leftovers

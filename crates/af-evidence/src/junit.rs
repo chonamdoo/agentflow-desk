@@ -144,12 +144,65 @@ fn strip(xml: &str) -> Option<String> {
     }
 }
 
+/// Whether `xml` (comments and CDATA stripped) is one balanced element
+/// tree with a `testsuite`/`testsuites` root and no text outside it — a
+/// truncated or concatenated report is not a receipt (v2.10.13 re-review).
+fn well_formed(xml: &str) -> bool {
+    let mut stack: Vec<&str> = Vec::new();
+    let mut roots = 0;
+    let mut i = 0;
+    while i < xml.len() {
+        let Some(open) = xml[i..].find('<').map(|o| i + o) else {
+            return stack.is_empty() && roots == 1 && xml[i..].trim().is_empty();
+        };
+        if stack.is_empty() && !xml[i..open].trim().is_empty() {
+            return false;
+        }
+        let Some(end) = tag_end(xml, open) else {
+            return false;
+        };
+        let tag = &xml[open + 1..end];
+        i = end + 1;
+        if tag.starts_with('?') || tag.starts_with('!') {
+            // A declaration (`<!DOCTYPE …>`) only before the root.
+            if tag.starts_with('!') && (!stack.is_empty() || roots > 0) {
+                return false;
+            }
+            continue;
+        }
+        if let Some(name) = tag.strip_prefix('/') {
+            if stack.pop() != Some(name.trim()) {
+                return false;
+            }
+            continue;
+        }
+        let name = tag
+            .split(|c: char| c.is_ascii_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if name.is_empty() {
+            return false;
+        }
+        if stack.is_empty() {
+            roots += 1;
+            if roots > 1 || !matches!(name, "testsuite" | "testsuites") {
+                return false;
+            }
+        }
+        if !tag.trim_end().ends_with('/') {
+            stack.push(name);
+        }
+    }
+    stack.is_empty() && roots == 1
+}
+
 /// The test cases of a JUnit XML document (`None`: not a JUnit document —
-/// no suite element, an unterminated tag or comment).
+/// no suite root, an unterminated or unbalanced tag, an unterminated
+/// comment, more than one root).
 pub fn parse(xml: &str) -> Option<Vec<Case>> {
     let stripped = strip(xml)?;
     let xml = stripped.as_str();
-    if !xml.contains("<testsuite") {
+    if !xml.contains("<testsuite") || !well_formed(xml) {
         return None;
     }
     let mut cases = Vec::new();
@@ -226,6 +279,21 @@ mod tests {
         );
         assert_eq!(parse("<testsuite><testcase name='x'"), None);
         assert_eq!(parse("<testsuite><!-- open"), None);
+        assert_eq!(parse("<testsuite><testcase name='test_ok'>"), None);
+        assert_eq!(
+            parse("<testsuite><testcase name='a'/></testsuite><testsuite/>"),
+            None
+        );
+        assert_eq!(
+            parse("<testsuite><testcase name='a'></testsuite></testcase>"),
+            None
+        );
+        assert_eq!(parse("<other><testsuite/></other>"), None);
+        assert_eq!(
+            parse("<?xml version='1.0'?>\n<testsuites><testsuite tests='1'><testcase name='a'/></testsuite></testsuites>\n")
+                .map(|c| c.len()),
+            Some(1)
+        );
     }
 
     #[test]
