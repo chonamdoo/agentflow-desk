@@ -2009,6 +2009,7 @@ mod tests {
             path: "tf".into(),
             entered: 0,
             inputs: BTreeMap::new(),
+            via: None,
         };
         match state.test_first_step(&inv) {
             Step::Emit { key, .. } => Some(key),
