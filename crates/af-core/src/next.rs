@@ -54,6 +54,11 @@ enum Terminal {
     Aborted,
 }
 
+/// `(sha, stack_id)` of an `evidence.verify` receipt.
+type VerifyKey = (String, Option<String>);
+/// `(seq, result, reason)` of the latest receipt for a [`VerifyKey`].
+type VerifySeen = (Seq, VerifyResult, Option<String>);
+
 /// The fold state of a ledger prefix.
 #[derive(Clone, Debug, Default)]
 pub struct State {
@@ -73,7 +78,7 @@ pub struct State {
     /// The latest `evidence.verify` per `(sha, stack_id)` whose `tree_hash`
     /// is its `sha` (INV-5): `(seq, result, reason)`. `stack_id: null` is a
     /// receipt for every stack of the pin.
-    verify: BTreeMap<(String, Option<String>), (Seq, VerifyResult, Option<String>)>,
+    verify: BTreeMap<VerifyKey, VerifySeen>,
     leader: LeaderAxes,
     /// Integration workspaces whose latest `ws.observed` is `absent` or
     /// `replaced` (§7.1 D-M16: the int ws itself is gone).

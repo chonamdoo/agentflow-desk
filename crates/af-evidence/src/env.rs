@@ -2,8 +2,8 @@
 //!
 //! `env = worker_env_allowlist ∩ 비밀 제외 + HOME=<scratch> + XDG_*=<scratch>`,
 //! no provider API key. The allowlist is a kit constant (locale, timezone,
-//! terminal, reproducibility); a profile key for it does not exist in stage
-//! 1. An allowlisted variable whose `NAME=value` is secret-shaped is dropped
+//! terminal, reproducibility); stage 1 has no profile key for it. An
+//! allowlisted variable whose `NAME=value` is secret-shaped is dropped
 //! too. The child environment is exactly this list — nothing is inherited.
 
 use af_core::secret::secret_shaped;

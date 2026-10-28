@@ -188,7 +188,7 @@ fn append(
             dir.write_in(&lock, "verify", &format!("{next}.json"), body)
                 .map_err(|e| (format!("cannot keep the verify receipt: {e}"), 1))?;
         }
-        match dir.append_locked(&lock, record, &read.ledger.tail_hash()) {
+        match dir.append_locked(&lock, record, read.ledger.tail_hash()) {
             Ok(seq) => seqs.push(seq),
             Err(AppendError::Conflict) => {
                 return Err((
