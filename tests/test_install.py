@@ -1002,3 +1002,27 @@ def test_detect_profile_android_only_with_android_plugin(af_bin: Path, leader: P
     else:
         assert ("android", "exact") not in exact
         assert root, "a Gradle build is always reported (exact or ambiguous), never dropped"
+
+
+# --- PR 9 rows of the mapping (#152·#128 install halves) ------------------------------------------
+
+
+def test_linked_worktree_install_without_leader_install_is_blocked(af_bin: Path, leader: Path, home: Path):
+    """원장 #152 — 유지(linked worktree에서 돌린 install은 leader 설치본 없이 leader 파일을 덮지 않고, hook 스크립트를 checkout에 복사하지 않는다)."""
+    wt = ih.linked_worktree(leader, leader.parent / "orca-ws")
+    leader_before = ih.tree_state(leader)
+    result = ih.install(af_bin, leader, home, cwd=wt)
+    assert result.returncode == 2
+    assert ih.tree_state(leader) == leader_before
+    assert not (wt / ".agent-flow").exists() and not (wt / ".claude").exists()
+    ih.ok_install(af_bin, leader, home)
+    assert not any(p.name in ("af", "agent-flow") for p in wt.rglob("*") if ".git" not in p.parts)
+
+
+def test_installed_at_is_first_install_time(af_bin: Path, leader: Path, home: Path):
+    """원장 #128 — 유지(`installed_at`은 최초 설치 시각으로 보존된다 — 재설치·복구가 바꾸지 않는다)."""
+    ih.ok_install(af_bin, leader, home)
+    first = ih.kit_json(leader)["installed_at"]
+    for args in ((), ("--recover",)):
+        ih.install(af_bin, leader, home, *args)
+        assert ih.kit_json(leader)["installed_at"] == first

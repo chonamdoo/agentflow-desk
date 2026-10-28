@@ -1,0 +1,154 @@
+"""Approval token and SPEC baseline guards (design §5 `status_json` 합성 규칙·§6 `continue --approve`·§7.2 status 축, §20.2 PR 9).
+
+A token appears only in `approval_command` (the `approval_command:` line
+and `status_json.approval_command`), never in `next_command`; it is bound to
+the run and the reported leader status (`report_digest` of the recorded
+`leader.observed`), so it approves exactly the displayed report. The
+initial SPEC is a baseline without confirmation (#162).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+
+import boundary_helpers as bh
+import ledger_fixture as lf
+import start_helpers as sh
+
+PY = {"pyproject.toml": "[project]\nname = \"x\"\n"}
+HOST = {"CLAUDECODE": "1"}  # a host session: the principal is the human at the chat
+
+
+def _drifted(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    body, _ = sh.ok_start(rp)
+    (rp.leader / "README.md").write_text("the user edits the leader\n")
+    blocked = sh.af(rp, "continue", "--run", body["run"], cwd=sh.ws_of(body), extra_env=HOST)
+    assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+    return rp, body, blocked
+
+
+def _token(command: str) -> str:
+    match = re.fullmatch(r"af continue --worktree int-\S+ --approve ([0-9a-f]{64})", command)
+    assert match, command
+    return match.group(1)
+
+
+def test_next_command_never_carries_the_approve_token(af_bin: Path, tmp_path: Path):
+    """원장 #290 — 유지(승인 token은 표시 artifact에 결속되고 `next_command`에 `--approve`가 없다 — pending·drift·다중 run·take-over 출력 전부)."""
+    rp, body, blocked = _drifted(af_bin, tmp_path)
+    run = body["run"]
+    outputs = [blocked, sh.af(rp, "status", "--run", run), sh.af(rp, "status", cwd=sh.ws_of(body)),
+               sh.af(rp, "continue", "--run", run, cwd=sh.ws_of(body), extra_env=HOST),
+               sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", extra_env=HOST)]
+    second, _ = sh.ok_start(rp, "--allow-dirty")
+    outputs.append(sh.af(rp, "status"))
+    for result in outputs:
+        assert "--approve" not in sh.lines(result).get("next_command", "")
+        status = sh.status_json(result)
+        if status is not None:
+            assert "--approve" not in (status["next_command"] or "")
+        for row in sh.report(result).get("runs", []):
+            assert "--approve" not in (row.get("next_command") or "")
+    approval = sh.lines(blocked)["approval_command"]
+    token = _token(approval)
+    assert sh.status_json(blocked)["approval_command"] == approval
+    assert token not in sh.lines(blocked)["next_command"]
+    assert token not in sh.report(blocked).__repr__().replace(approval, "")
+
+
+def test_next_command_can_approve_only_the_displayed_artifact(af_bin: Path, tmp_path: Path):
+    """원장 #291 — 유지(pause 중 `next_command`에는 token이 없어 실행해도 같은 pause·같은 token으로 막히고 승인 기록이 없으며, token은 `approval_command`에만 있고 표시된 보고만 승인한다)."""
+    rp, body, blocked = _drifted(af_bin, tmp_path)
+    run, ws = body["run"], sh.ws_of(body)
+    token = _token(sh.lines(blocked)["approval_command"])
+    # Running next_command keeps the same block and the same token, records nothing.
+    ledger = sh.ledger_path(rp, run).read_bytes()
+    again = sh.af(rp, *sh.lines(blocked)["next_command"].split()[1:], extra_env=HOST)
+    assert again.returncode == 0
+    assert _token(sh.lines(again)["approval_command"]) == token
+    repeat = sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=HOST)
+    assert repeat.returncode == 2 and _token(sh.lines(repeat)["approval_command"]) == token
+    assert sh.ledger_path(rp, run).read_bytes() == ledger
+    assert not sh.of_type(rp, run, "approval.leader_drift_ack")
+    # The leader changes again: the displayed report is stale, its token is refused.
+    (rp.leader / "README.md").write_text("a second edit\n")
+    stale = sh.af(rp, "continue", "--run", run, "--approve", token, cwd=ws, extra_env=HOST)
+    assert stale.returncode == 2
+    assert not sh.of_type(rp, run, "approval.leader_drift_ack")
+    fresh = _token(sh.lines(stale)["approval_command"])
+    assert fresh != token
+    forged = sh.af(rp, "continue", "--run", run, "--approve", "0" * 64, cwd=ws, extra_env=HOST)
+    assert forged.returncode == 2 and not sh.of_type(rp, run, "approval.leader_drift_ack")
+    # The CI principal cannot approve.
+    ci = sh.af(rp, "continue", "--run", run, "--approve", fresh, cwd=ws, extra_env={"CI": "true"})
+    assert ci.returncode == 2 and not sh.of_type(rp, run, "approval.leader_drift_ack")
+    ok = sh.af(rp, "continue", "--run", run, "--approve", fresh, cwd=ws, extra_env=HOST)
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    [ack] = [r["payload"] for r in sh.of_type(rp, run, "approval.leader_drift_ack")]
+    observed = sh.of_type(rp, run, "leader.observed")[-1]["payload"]
+    assert ack["report_digest"] == observed["report_digest"]
+    assert ack["observation_seq"] == observed["observation_seq"]
+    assert ack["authorized_by"]["kind"] == "human" and ack["recorded_by"]["kind"] == "agent"
+    assert "approval_command" not in sh.lines(ok)
+    # The token is single-report: replaying it after the ack records nothing more.
+    sh.af(rp, "continue", "--run", run, "--approve", fresh, cwd=ws, extra_env=HOST)
+    assert len(sh.of_type(rp, run, "approval.leader_drift_ack")) == 1
+
+
+def test_parallel_continues_yield_one_valid_token_for_one_report(af_bin: Path, tmp_path: Path):
+    """원장 #165 — 유지(병렬 호출이 같은 status 축 변화를 보면 fact는 `leader.observed` 1건·token 1개 — multi r1 K-M6)."""
+    rp, body, blocked = _drifted(af_bin, tmp_path)
+    run, ws = body["run"], sh.ws_of(body)
+    import subprocess
+    procs = [subprocess.Popen([str(rp.binary), "continue", "--run", run], cwd=ws,
+                              env=__import__("install_helpers").env(rp.home, HOST),
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) for _ in range(3)]
+    tokens = set()
+    for proc in procs:
+        out, _ = proc.communicate(timeout=60)
+        line = [l for l in out.splitlines() if l.startswith("approval_command: ")]
+        tokens.add(_token(line[0].split(": ", 1)[1]))
+    assert tokens == {_token(sh.lines(blocked)["approval_command"])}
+    assert len(sh.of_type(rp, run, "leader.observed")) == 2  # baseline + the one change
+
+
+def test_tripwire_passes_once_the_reported_status_is_approved(af_bin: Path, tmp_path: Path):
+    """원장 #169 — 유지(status 축만 승인 가능하고 승인은 보고된 상태만 재기준선 — bound 세션의 tripwire도 승인 뒤 통과)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    body, result = sh.ok_start(rp)
+    run, ws = body["run"], sh.ws_of(body)
+    assert sh.bind_output(rp, result, "af start --composition core-stage1", rp.leader).returncode == 0
+    (rp.leader / "README.md").write_text("the user edits the leader\n")
+    assert bh.tripwire(rp, "ls", ws).returncode == 2
+    blocked = sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=HOST)
+    token = _token(sh.lines(blocked)["approval_command"])
+    assert sh.af(rp, "continue", "--run", run, "--approve", token, cwd=ws, extra_env=HOST).returncode == 0
+    for _ in range(3):
+        assert bh.tripwire(rp, "ls", ws).returncode == 0
+    (rp.leader / "README.md").write_text("an unreported edit\n")
+    assert bh.tripwire(rp, "ls", ws).returncode == 2
+
+
+def test_initial_spec_is_baselined_without_separate_confirmation(af_bin: Path, tmp_path: Path):
+    """원장 #162 — 유지(초기 SPEC은 별도 승인 없이 rev 1 baseline; 사용자 터미널 실행·특정 승인 문구를 요구하지 않는다)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    spec = sh.write(tmp_path / "spec.md", sh.SPEC)
+    body, result = sh.ok_start(rp, "--spec", str(spec))
+    baselined = sh.one(rp, body["run"], "spec.baselined")
+    assert baselined["rev"] == 1 and baselined["cause"] == "initial"
+    assert baselined["artifact_path"] == ".agent-flow/spec.md"
+    assert [i["spec_id"] for i in baselined["items"]] == ["S1", "S2"]
+    assert baselined["items"][0] == {"spec_id": "S1", "requirement": "adds a --flag option",
+                                     "verifier": {"kind": "test", "target": "test_flag"}}
+    assert baselined["items"][1]["verifier"] == {"kind": "manual", "target": None}
+    artifact = sh.ws_of(body) / ".agent-flow" / "spec.md"
+    assert artifact.read_bytes() == spec.read_bytes()
+    assert baselined["artifact_digest"] == hashlib.sha256(spec.read_bytes()).hexdigest()
+    kinds = [r["type"] for r in sh.records(rp, body["run"])]
+    assert not any(k.startswith("approval.") or k == "spec.delta_confirmed" for k in kinds)
+    assert body["spec_rev"] == 1
+    assert sh.status_json(result)["approval_command"] is None
+    assert lf.read_records(sh.ledger_path(rp, body["run"]))[0]["type"] == "run.created"

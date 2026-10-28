@@ -1,0 +1,254 @@
+"""Integration workspace creation and git observation guards (design §7.1 ws 생성 규칙, §7.2 제어기 git env, §20.2 PR 9).
+
+`start` creates the run's integration workspace `int-<run>` as a linked
+worktree in the central root of the user state root
+(`<state>/worktrees/<repo_id>/int-<run>`), from the profile's base pinned as
+an OID, with `git worktree add -b <name> --no-track <path> <base_oid>`. The
+controller's git observations run with `GIT_OPTIONAL_LOCKS=0` and the C
+locale; its mutations never carry `GIT_OPTIONAL_LOCKS`. A git that cannot
+answer is never an empty fact.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+import install_helpers as ih
+import start_helpers as sh
+
+PY = {"pyproject.toml": "[project]\nname = \"x\"\n"}
+
+
+def _wrapped(af_bin: Path, tmp_path: Path, **kw):
+    """An installation whose pinned git is the logging wrapper; ``kw`` makes it fail after install."""
+    wrapper, log = sh.git_wrapper(tmp_path)
+    rp = sh.setup(af_bin, tmp_path, files=PY, install_args=("--toolchain", f"git={wrapper}"))
+    if kw:
+        sh.git_wrapper(tmp_path, **kw)
+    open(log, "w").close()
+    return rp, log
+
+
+def test_workspaces_land_in_central_root_not_leader_parent(af_bin: Path, tmp_path: Path):
+    """원장 #6 — 유지(agent-flow worktree는 관리 루트(사용자 상태 루트 아래 repo별 디렉터리)에만 생기고 leader 부모에 형제 폴더를 늘리지 않는다)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    parent_before = sorted(p.name for p in rp.leader.parent.iterdir())
+    body, _ = sh.ok_start(rp)
+    second, _ = sh.ok_start(rp)
+    for b in (body, second):
+        ws = sh.ws_of(b)
+        assert ws.name == f"int-{b['run']}"
+        assert ws.parent.parent == sh.state_root(rp) / "worktrees"
+        assert not ws.is_relative_to(rp.leader)
+        assert str(ws) in sh.worktree_list(rp)
+    assert sh.ws_of(body).parent == sh.ws_of(second).parent  # one repo directory
+    assert sorted(p.name for p in rp.leader.parent.iterdir()) == parent_before
+    assert sh.mode(sh.state_root(rp)) == 0o700
+
+
+def test_worktree_add_uses_full_ref_names_no_track_and_rejects_option_shaped_refs(af_bin: Path, tmp_path: Path):
+    """원장 #142 — 유지(ws 생성은 `git worktree add -b <branch> --no-track <path> <base_oid>`, ref 인자는 옵션 모양 거부 + `check-ref-format --branch` 뒤에만; multi r1)."""
+    rp, log = _wrapped(af_bin, tmp_path)
+    base = rp.git("rev-parse", "HEAD")
+    body, _ = sh.ok_start(rp)
+    [add] = [c for c in sh.git_log(log) if c["sub"] == "worktree" and " add " in f" {c['argv']} "]
+    assert f"-b int-{body['run']} --no-track {sh.ws_of(body)} {base}" in add["argv"]
+    ws = sh.ws_of(body)
+    assert sh.one(rp, body["run"], "ws.allocated") == {
+        "ws": f"int-{body['run']}", "kind": "integration", "path": str(ws),
+        "branch": f"refs/heads/int-{body['run']}", "base_oid": base, "host_registrations": None}
+    upstream = ih.git(ws, "for-each-ref", "--format=%(upstream)", f"refs/heads/int-{body['run']}")
+    assert upstream == ""
+    for bad in ("--orphan", "-x", "a b", "a..b", "main~1"):
+        sh.write(rp.leader / ".agent-flow" / "profiles" / "python.local.yaml", f"branching:\n  base: '{bad}'\n")
+        before = sh.residue(rp)
+        assert sh.refused(sh.start(rp))["refused"] == "bad_ref", bad
+        assert sh.residue(rp) == before
+
+
+def test_base_oid_survives_base_branch_moving(af_bin: Path, tmp_path: Path):
+    """원장 #142 — 유지(base 앵커는 움직이는 브랜치 tip이 아니라 생성 시 커밋) / #159 — 유지(base는 OID pin)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    base = rp.git("rev-parse", "HEAD")
+    body, _ = sh.ok_start(rp)
+    rp.commit(rp.leader, "later.txt", "later\n")
+    assert sh.one(rp, body["run"], "run.created")["integration_base_oid"] == base
+    assert sh.one(rp, body["run"], "ws.allocated")["base_oid"] == base
+    sh.af(rp, "continue", "--run", body["run"], cwd=sh.ws_of(body))
+    assert sh.one(rp, body["run"], "run.created")["integration_base_oid"] == base
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == base
+
+
+def test_machine_config_copy_never_overwrites_or_escapes(af_bin: Path, tmp_path: Path):
+    """원장 #142 — 유지(선언 복사는 기존 파일을 덮거나 symlink·`..`를 따라가지 않고, 셋업 실패가 checkout을 지우지 않는다)."""
+    rp = sh.setup(af_bin, tmp_path, files={**PY, ".gitignore": "local.properties\nsecret.cfg\nlinked.cfg\n",
+                                           "tracked.cfg": "tracked\n"})
+    (rp.leader / "local.properties").write_text("sdk.dir=/opt/sdk\n", encoding="utf-8")
+    outside = sh.write(tmp_path / "outside.cfg", "outside\n")
+    (rp.leader / "linked.cfg").symlink_to(outside)
+    (rp.leader / "tracked.cfg").write_text("leader edit\n", encoding="utf-8")
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "python.local.yaml",
+             "branching:\n  worktree_setup:\n    copy: [local.properties, linked.cfg, tracked.cfg, missing.cfg]\n")
+    body, _ = sh.ok_start(rp, "--allow-dirty")
+    ws = sh.ws_of(body)
+    assert (ws / "local.properties").read_text() == "sdk.dir=/opt/sdk\n"
+    assert not (ws / "linked.cfg").exists() and not (ws / "linked.cfg").is_symlink()
+    assert (ws / "tracked.cfg").read_text() == "tracked\n"  # never overwritten
+    copied = body["setup"]["copied"]
+    assert copied == ["local.properties"]
+    assert {s["path"] for s in body["setup"]["skipped"]} == {"linked.cfg", "tracked.cfg", "missing.cfg"}
+    assert ws.is_dir()
+
+
+def test_git_failure_is_fail_closed_not_an_empty_fact(af_bin: Path, tmp_path: Path):
+    """원장 #111 — 유지(git이 대답하지 못하면 빈 사실을 지어내지 않고 fail closed, 정상 빈 stdout(detached HEAD)은 유지).
+
+    원장 #128 — 유지(git 실패 fail-closed·lock 경합만 재시도).
+    """
+    rp, log = _wrapped(af_bin, tmp_path, fail="status", stderr="fatal: bad object HEAD")
+    before = sh.residue(rp)
+    body = sh.refused(sh.start(rp), code=1)
+    assert body["refused"] == "git_unavailable"
+    assert sh.residue(rp) == before
+
+    second = tmp_path / "second"
+    rp2, _ = _wrapped(af_bin, second)
+    body, _ = sh.ok_start(rp2)
+    run, ws = body["run"], sh.ws_of(body)
+    sh.git_wrapper(second, fail="status", stderr="fatal: bad object HEAD")
+    seen = len(sh.of_type(rp2, run, "leader.observed"))
+    result = sh.af(rp2, "continue", "--run", run, cwd=ws)
+    assert result.returncode == 2, result.stdout + result.stderr
+    out = sh.report(result)
+    assert out["decision"] == {"decision": "blocked", "reason": "drift_unmeasured"}
+    assert len(sh.of_type(rp2, run, "leader.observed")) == seen
+    status = sh.report(sh.af(rp2, "status", "--run", run))
+    row = {r["run"]: r for r in status["runs"]}[run]
+    assert row["observed_now"]["leader"] == "unmeasured"
+    sh.git_wrapper(second)
+
+    # A detached leader HEAD is a valid (empty-branch) answer, not a failure.
+    rp2.git("checkout", "-q", "--detach")
+    result = sh.af(rp2, "continue", "--run", run, cwd=ws)
+    out = sh.report(result)
+    assert out["decision"] == {"decision": "blocked", "reason": "leader_head_drift", "kind": "branch"}
+    assert sh.of_type(rp2, run, "leader.observed")[-1]["payload"]["head"]["branch"] is None
+
+
+def test_only_lock_contention_is_retried_per_snapshot(af_bin: Path, tmp_path: Path):
+    """원장 #112 — 유지(lock 경합만 스냅샷 단위로 bounded 재시도; 비경합 오류·실제 leader diff는 재시도하지 않는다)."""
+    lock = "fatal: Unable to create '/x/.git/index.lock': File exists."
+    rp, log = _wrapped(af_bin, tmp_path, fail="status", fail_times=2, stderr=lock)
+    body, _ = sh.ok_start(rp)
+    statuses = [c for c in sh.git_log(log) if c["sub"] == "status"]
+    assert len(statuses) == 3  # two contended snapshots, then one clean
+    persistent, plog = _wrapped(af_bin, tmp_path / "p", fail="status", stderr=lock)
+    assert sh.refused(sh.start(persistent), code=1)["refused"] == "git_unavailable"
+    tries = len([c for c in sh.git_log(plog) if c["sub"] == "status"])
+    assert 2 <= tries <= 10
+    other, olog = _wrapped(af_bin, tmp_path / "o", fail="status", stderr="fatal: not a git repository")
+    assert sh.refused(sh.start(other), code=1)["refused"] == "git_unavailable"
+    assert len([c for c in sh.git_log(olog) if c["sub"] == "status"]) == 1
+
+
+def test_git_observation_locale_is_pinned_and_not_leaked_to_workers(af_bin: Path, tmp_path: Path):
+    """원장 #122 — 유지(agent-flow가 읽는 git 출력은 C 로케일 고정, 그 로케일은 worker env로 새지 않는다)."""
+    rp, log = _wrapped(af_bin, tmp_path)
+    open(log, "w").close()
+    body, _ = sh.ok_start(rp, extra_env={"LANG": "ko_KR.UTF-8", "LC_ALL": "ko_KR.UTF-8"})
+    sh.af(rp, "continue", "--run", body["run"], cwd=sh.ws_of(body), extra_env={"LANG": "de_DE.UTF-8"})
+    calls = sh.git_log(log)
+    assert calls
+    assert all(c["lc_all"] == "C" for c in calls), calls
+    assert all(c["lang"] == "unset" for c in calls), calls
+    ws = sh.ws_of(body)
+    for path in [p for p in ws.rglob("*") if p.is_file() and ".git" not in p.parts]:
+        assert b"LC_ALL" not in path.read_bytes(), path
+
+
+def test_observation_disables_optional_locks_and_mutation_does_not(af_bin: Path, tmp_path: Path):
+    """원장 #123 — 유지(관측 git은 `GIT_OPTIONAL_LOCKS=0`, 뮤테이션 호출에는 절대 붙이지 않는다)."""
+    rp, log = _wrapped(af_bin, tmp_path)
+    open(log, "w").close()
+    body, _ = sh.ok_start(rp)
+    sh.af(rp, "continue", "--run", body["run"], cwd=sh.ws_of(body))
+    sh.af(rp, "status")
+    calls = sh.git_log(log)
+    mutations = [c for c in calls if c["sub"] in ("worktree",) and " add " in f" {c['argv']} "]
+    observations = [c for c in calls if c["sub"] in ("status", "rev-parse", "check-ignore", "merge-base",
+                                                     "ls-files", "rev-list", "check-ref-format")]
+    assert mutations and observations
+    assert all(c["optional_locks"] == "unset" for c in mutations), mutations
+    assert all(c["optional_locks"] == "0" for c in observations), observations
+    assert not (rp.common / "index.lock").exists()
+
+
+def test_creation_refuses_symlinked_or_shared_write_state_root(af_bin: Path, tmp_path: Path):
+    """원장 #161 — 유지(새 checkout은 중앙 상태 루트, 경로 모양만으로 소유 인정 금지, symlink·공유 쓰기 상태 루트 거부)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    state = sh.state_root(rp)
+    state.parent.mkdir(parents=True, exist_ok=True)
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    state.symlink_to(real)
+    before = sh.residue(rp)
+    assert sh.refused(sh.start(rp))["refused"] == "state_root"
+    assert sh.residue(rp) == before and list(real.iterdir()) == []
+    state.unlink()
+    state.mkdir(mode=0o700)
+    os.chmod(state.parent, 0o777)
+    assert sh.refused(sh.start(rp))["refused"] == "state_root"
+    os.chmod(state.parent, 0o755)
+    (state / "worktrees").mkdir(mode=0o700)
+    os.chmod(state / "worktrees", 0o777)
+    assert sh.refused(sh.start(rp))["refused"] == "state_root"
+    os.chmod(state / "worktrees", 0o700)
+    sh.ok_start(rp)
+
+
+def test_external_layout_requires_adoption_record_and_old_layouts_enumerated(af_bin: Path, tmp_path: Path):
+    """원장 #153 — 유지(새 worktree는 leader 안 금지(중앙 루트), 외부 layout은 경로 모양이 아니라 채택 기록으로만 관리형, 옛 layout은 계속 열거)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    body, _ = sh.ok_start(rp)
+    lookalike = tmp_path / "central-copy" / f"int-{body['run'][:-1]}0"
+    ih.linked_worktree(rp.leader, lookalike, "lookalike")
+    legacy = rp.leader / ".agent-flow" / "worktrees" / "old-task"
+    ih.linked_worktree(rp.leader, legacy, "legacy")
+    status = sh.report(sh.af(rp, "status"))
+    layouts = {c["path"]: c for c in status["checkouts"]}
+    assert layouts[str(sh.ws_of(body))]["layout"] == "central"
+    assert layouts[str(sh.ws_of(body))]["run"] == body["run"]
+    assert layouts[str(lookalike)]["layout"] == "external" and layouts[str(lookalike)]["run"] is None
+    assert layouts[str(legacy)]["layout"] == "legacy-leader" and layouts[str(legacy)]["run"] is None
+
+
+def test_manifest_publish_failure_preserves_ownership_and_base(af_bin: Path, tmp_path: Path):
+    """원장 #323 — 유지(새 manifest 게시가 실패하면 기존 ownership·base를 보존하고 부분 쓰기가 소유 정보를 손상시키지 않는다)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    body, _ = sh.ok_start(rp)
+    claim = sh.claim(rp, body["run"])
+    original = claim.read_bytes()
+    meta = json.loads(original)
+    assert meta["run"] == body["run"] and meta["ws"] == f"int-{body['run']}"
+    assert meta["checkout_identity"]["path"] == str(sh.ws_of(body))
+    assert isinstance(meta["checkout_identity"]["ino"], int)
+    assert meta["ws_allocated_seq"] == sh.of_type(rp, body["run"], "ws.allocated")[0]["seq"]
+    # The claim lost: continue re-creates it from the ledger (D-M16), atomically.
+    directory = claim.parent
+    claim.unlink()
+    directory.rmdir()
+    directory.write_text("not a directory\n", encoding="utf-8")  # the publish fails
+    result = sh.af(rp, "continue", "--run", body["run"], cwd=sh.ws_of(body))
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert directory.read_text() == "not a directory\n"
+    directory.unlink()
+    result = sh.af(rp, "continue", "--run", body["run"], cwd=sh.ws_of(body))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert claim.read_bytes() == original
+    # A torn write never replaces the claim: staging files are not the claim.
+    leftovers = [p.name for p in claim.parent.iterdir()]
+    assert leftovers == ["active"]

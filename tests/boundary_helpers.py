@@ -252,7 +252,8 @@ def spool_records(ws: Path) -> list[dict]:
 def status(repo: Repo, cwd: Path | None = None) -> dict:
     result = ih.run(repo.af_bin, "status", cwd=cwd or repo.leader, home=repo.home)
     assert result.returncode == 0, result.stderr
-    return json.loads(result.stdout)
+    # The first line is the report; v1 `status_json:`/`next_command:` lines may follow (§5).
+    return json.loads(result.stdout.splitlines()[0])
 
 
 def af(repo: Repo, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:

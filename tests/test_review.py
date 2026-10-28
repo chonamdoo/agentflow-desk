@@ -353,3 +353,37 @@ def test_structural_response_start_without_result_is_response_incomplete(af_bin:
     assert caps["response_start_events"] == ["content_block_delta", "content_block_start", "message_start"]
     out = hc.collect(af_bin, tmp_path, lines, "--exit-code", "1", tail=tail)
     assert [e["category"] for e in out["provider_errors"]] == ["response_incomplete"]
+
+
+# --- review diff base pinned at start (PR 9; #208) ---------------------------------------------
+
+import install_helpers as ih  # noqa: E402
+import start_helpers as sh  # noqa: E402
+
+
+def test_review_diff_base_is_pinned_base_oid_not_stale_local_base(af_bin, tmp_path: Path):
+    """원장 #208 — 변경(r2 G11: 새 int ws는 profile base OID; `--reuse-existing-worktree` 채택 시에만 v1 규칙(선언 base와 그 upstream 후보 중 가장 descendant인 merge-base)을 start에서 1회 적용해 OID·`base_selected_by` pin, 이후 live 재해석 없음)."""
+    rp = sh.setup(af_bin, tmp_path, files={"pyproject.toml": "[project]\nname = \"x\"\n"})
+    c1 = rp.git("rev-parse", "HEAD")
+    fresh, _ = sh.ok_start(rp)
+    created = sh.one(rp, fresh["run"], "run.created")
+    assert (created["integration_base_oid"], created["base_selected_by"]) == (c1, "profile")
+    sh.af(rp, "abort", "--run", fresh["run"])
+
+    # The upstream moved ahead of the stale local base; the feature branch started from it.
+    feeder = ih.linked_worktree(rp.leader, tmp_path / "feeder", "feeder")
+    c2 = rp.commit(feeder, "upstream.txt", "u\n", "upstream")
+    rp.git("update-ref", "refs/remotes/origin/main", c2)
+    rp.git("config", "branch.main.remote", "origin")
+    rp.git("config", "branch.main.merge", "refs/heads/main")
+    feature = tmp_path / "feature"
+    rp.git("worktree", "add", "-q", "-b", "feature", str(feature), c2)
+    rp.commit(feature, "work.txt", "w\n", "work")
+    reused, _ = sh.ok_start(rp, "--reuse-existing-worktree", cwd=feature)
+    created = sh.one(rp, reused["run"], "run.created")
+    assert (created["integration_base_oid"], created["base_selected_by"]) == (c2, "reuse_merge_base")
+    # Later moves of either candidate never re-resolve the pinned base.
+    c3 = rp.commit(feeder, "more.txt", "m\n", "more")
+    rp.git("update-ref", "refs/remotes/origin/main", c3)
+    sh.af(rp, "continue", "--run", reused["run"], cwd=feature)
+    assert sh.one(rp, reused["run"], "run.created")["integration_base_oid"] == c2
