@@ -134,7 +134,7 @@ def test_undecidable_targets_and_cwds_are_refused(rp: bh.Repo):
         "echo \"x > ../../leader/README.md",
     ):
         bh.blocked(rp, bh.pre_bash(command, a.path))
-    for command in ("cd build && make", "echo $(true)", "cat $ROOT/x", "cd ~ && ls", "rm -rf build/$name",
+    for command in ("cd build && make", "echo $(true)", "cat $ROOT/x", "rm -rf build/$name",
                     "eval 'echo hi'", "bash <<< 'echo hi'"):
         assert bh.allowed(rp, bh.pre_bash(command, a.path)), command
     idle = _idle(rp)
@@ -245,8 +245,11 @@ def test_missing_payload_cwd_falls_back_to_the_hook_process_cwd(rp: bh.Repo):
 
     assert branch("git commit -m x", None, rp.leader).returncode == 2
     assert branch("git commit -m x", None, a.path).returncode == 0
-    for command in ("nice git commit -m x", "timeout 5 git commit -m x", f"GIT_DIR={rp.common} git commit -m x",
-                    f"env -C {rp.leader} git commit -m x", f"git --git-dir {rp.common} commit -m x"):
+    for command in ("nice git commit -m x", "timeout 5 git commit -m x", "command nohup git push"):
+        assert branch(command, rp.leader, a.path).returncode == 2, command
+        assert branch(command, a.path, a.path).returncode == 0, command
+    for command in (f"GIT_DIR={rp.common} git commit -m x", f"env -C {rp.leader} git commit -m x",
+                    f"git --git-dir {rp.common} commit -m x", f"git --git-dir={rp.common} commit -m x"):
         assert branch(command, a.path, a.path).returncode == 2, command
 
 

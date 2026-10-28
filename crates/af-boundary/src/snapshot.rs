@@ -17,7 +17,7 @@
 //! is the only path exception. An unreadable file has the stable sentinel
 //! `unreadable`, distinct from an absent path, a directory or a symlink.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -375,6 +375,52 @@ fn walk(root: &Path, out: &mut Vec<PathBuf>, depth: usize) {
     }
 }
 
+/// The files `include.path` / `includeIf.*.path` of a git config name,
+/// nested up to 5 levels (§7.2 "`config`(+ `include`/`includeIf` 대상 파일)").
+fn config_includes(config: &Path, depth: usize) -> Vec<PathBuf> {
+    if depth > 5 {
+        return Vec::new();
+    }
+    let Ok(text) = fs::read_to_string(config) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut in_include = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            let header = line.trim_start_matches('[').to_ascii_lowercase();
+            in_include = header.starts_with("include]") || header.starts_with("includeif ");
+            continue;
+        }
+        if !in_include {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("path") {
+            continue;
+        }
+        let value = value.trim().trim_matches('"');
+        let path = if let Some(rest) = value.strip_prefix("~/") {
+            match std::env::var_os("HOME") {
+                Some(home) => PathBuf::from(home).join(rest),
+                None => continue,
+            }
+        } else if Path::new(value).is_absolute() {
+            PathBuf::from(value)
+        } else {
+            config
+                .parent()
+                .map_or_else(|| PathBuf::from(value), |d| d.join(value))
+        };
+        out.extend(config_includes(&path, depth + 1));
+        out.push(path);
+    }
+    out
+}
+
 fn security_digest(common: &Path) -> String {
     let mut files: Vec<PathBuf> = Vec::new();
     for dir in ["refs/replace", "hooks"] {
@@ -390,6 +436,13 @@ fn security_digest(common: &Path) -> String {
     }
     files.sort();
     let mut listing = String::new();
+    for include in config_includes(&common.join("config"), 0) {
+        listing.push_str(&format!(
+            "include:{}\t{}\n",
+            include.display(),
+            digest_content(|| fs::read(&include))
+        ));
+    }
     for file in files {
         let rel = file
             .strip_prefix(common)
@@ -453,6 +506,36 @@ pub fn capture(
             }
             map
         });
+    // `assume-unchanged`/`skip-worktree` silence status and diff: watch the
+    // flagged tracked files that exist on disk (#165; sparse-excluded absent
+    // files are not watched).
+    let status = match (status, git) {
+        (Some(mut map), Some(git)) => match git.run(leader, &["ls-files", "-v", "-z"]) {
+            Some((0, out)) => {
+                for entry in out.split(|b| *b == 0) {
+                    if entry.len() < 3 || entry[1] != b' ' {
+                        continue;
+                    }
+                    let tag = entry[0];
+                    if !(tag.is_ascii_lowercase() || tag == b'S') {
+                        continue;
+                    }
+                    let rel = String::from_utf8_lossy(&entry[2..]).into_owned();
+                    if exempt(&rel)
+                        || map.contains_key(&rel)
+                        || fs::symlink_metadata(leader.join(&rel)).is_err()
+                    {
+                        continue;
+                    }
+                    let digest = cache.digest(&rel, &leader.join(&rel));
+                    map.insert(rel, format!("flag-{}:{digest}", tag as char));
+                }
+                Some(map)
+            }
+            _ => None,
+        },
+        (status, _) => status,
+    };
     let mut surface = BTreeMap::new();
     for rel in SURFACE {
         surface.insert(rel.to_owned(), cache.digest(rel, &leader.join(rel)));
@@ -475,68 +558,74 @@ pub fn capture(
     }
 }
 
-/// Whether the leader HEAD moved from `old` to `new` along recorded
-/// fast-forward hops of its reflog (appended after `offset`).
-fn recorded_fast_forward(
+/// Every reflog hop of the leader since the snapshot, in time order, from
+/// `old` to `new` (§7.2 (a)–(c), §32.9): hops are contiguous, a hop that
+/// moves HEAD must be a fast-forward on the same branch, and a branch switch
+/// (`checkout:`) anywhere in the chain is not a pull. `None` = verified,
+/// `Some(why)` = not a recorded fast-forward.
+fn verify_hops(
     common: &Path,
     leader: &Path,
     git: Option<&Git>,
     offset: u64,
     old: &str,
     new: &str,
-) -> bool {
-    let Some(git) = git else { return false };
+) -> Option<String> {
     let Ok(bytes) = fs::read(common.join("logs").join("HEAD")) else {
-        return false;
+        return (old != new).then(|| "the leader reflog is unreadable".to_owned());
     };
     let Ok(offset) = usize::try_from(offset) else {
-        return false;
+        return Some("the reflog offset is invalid".to_owned());
     };
     if bytes.len() < offset {
-        return false; // the reflog was rewritten: unverifiable
+        return Some("the leader reflog was rewritten".to_owned());
     }
-    let mut edges: Vec<(String, String)> = Vec::new();
+    let mut at = old.to_owned();
+    let mut hops = 0;
     for line in bytes[offset..].split(|b| *b == b'\n') {
-        let text = String::from_utf8_lossy(line);
-        let mut parts = text.split(' ');
-        if let (Some(a), Some(b)) = (parts.next(), parts.next())
-            && a != b
-            && a.len() >= 40
-            && b.len() >= 40
-        {
-            edges.push((a.to_owned(), b.to_owned()));
-        }
-    }
-    let mut checked: HashMap<(String, String), bool> = HashMap::new();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut queue = VecDeque::from([old.to_owned()]);
-    let mut calls = 0;
-    while let Some(node) = queue.pop_front() {
-        if node == new {
-            return true;
-        }
-        if !seen.insert(node.clone()) {
+        if line.is_empty() {
             continue;
         }
-        for (a, b) in edges.iter().filter(|(a, _)| *a == node) {
-            let ok = match checked.get(&(a.clone(), b.clone())) {
-                Some(ok) => *ok,
-                None => {
-                    calls += 1;
-                    if calls > MAX_HOPS {
-                        return false;
-                    }
-                    let ok = git.is_ancestor(leader, a, b) == Some(true);
-                    checked.insert((a.clone(), b.clone()), ok);
-                    ok
-                }
+        let text = String::from_utf8_lossy(line);
+        let message = text.split_once('\t').map_or("", |(_, m)| m);
+        let mut parts = text.split(' ');
+        let (Some(a), Some(b)) = (parts.next(), parts.next()) else {
+            return Some("an unreadable reflog entry".to_owned());
+        };
+        if a != at {
+            return Some(format!(
+                "the reflog hop {} → {} does not continue from {}",
+                short_str(a),
+                short_str(b),
+                short_str(&at)
+            ));
+        }
+        if message.starts_with("checkout:") {
+            return Some(format!("a branch switch in the leader ({message})"));
+        }
+        if a != b {
+            hops += 1;
+            if hops > MAX_HOPS {
+                return Some("too many reflog hops to verify".to_owned());
+            }
+            let Some(git) = git else {
+                return Some("git is unavailable to verify the hop".to_owned());
             };
-            if ok {
-                queue.push_back(b.clone());
+            if git.is_ancestor(leader, a, b) != Some(true) {
+                return Some(format!(
+                    "{} → {} is not a fast-forward ({message})",
+                    short_str(a),
+                    short_str(b)
+                ));
             }
         }
+        at = b.to_owned();
     }
-    false
+    (at != new).then(|| "the move was not recorded in the leader reflog".to_owned())
+}
+
+fn short_str(oid: &str) -> String {
+    oid.chars().take(12).collect()
 }
 
 fn short(oid: Option<&String>) -> String {
@@ -562,33 +651,37 @@ pub fn compare(
     git: Option<&Git>,
 ) -> Vec<String> {
     let mut findings = Vec::new();
+    let reflog_grew =
+        fs::metadata(common.join("logs").join("HEAD")).map_or(0, |m| m.len()) != bound.reflog_len;
     match (&bound.head, &now.head) {
-        (Some(a), Some(b)) if a != b => {
-            if a.branch != b.branch {
-                findings.push(format!(
-                    "HEAD: branch {} → {}",
-                    a.branch.as_deref().unwrap_or("(detached)"),
-                    b.branch.as_deref().unwrap_or("(detached)")
-                ));
-            } else {
-                let ff = match (&a.oid, &b.oid) {
-                    (Some(old), Some(new)) => {
-                        recorded_fast_forward(common, leader, git, bound.reflog_len, old, new)
-                    }
-                    _ => false,
-                };
-                if !ff {
-                    findings.push(format!(
-                        "HEAD: {} moved {} → {} without a fast-forward the leader recorded",
-                        b.branch.as_deref().unwrap_or("(detached)"),
-                        short(a.oid.as_ref()),
-                        short(b.oid.as_ref())
-                    ));
+        (Some(a), Some(b)) if a.branch != b.branch => findings.push(format!(
+            "HEAD: branch {} → {}",
+            a.branch.as_deref().unwrap_or("(detached)"),
+            b.branch.as_deref().unwrap_or("(detached)")
+        )),
+        (Some(a), Some(b)) if a.oid != b.oid || reflog_grew => {
+            let why = match (&a.oid, &b.oid) {
+                (Some(old), Some(new)) => {
+                    verify_hops(common, leader, git, bound.reflog_len, old, new)
                 }
+                _ => Some("an unborn or unreadable HEAD".to_owned()),
+            };
+            if let Some(why) = why {
+                findings.push(format!(
+                    "HEAD: {} moved {} → {} — {why}",
+                    b.branch.as_deref().unwrap_or("(detached)"),
+                    short(a.oid.as_ref()),
+                    short(b.oid.as_ref())
+                ));
             }
         }
         (a, b) if a != b => findings.push("HEAD: unreadable".to_owned()),
         _ => {}
+    }
+    if bound.status.is_none() || now.status.is_none() {
+        findings.push(
+            "status: unobserved (git is unavailable or timed out) — treated as a change".to_owned(),
+        );
     }
     if let (Some(a), Some(b)) = (&bound.status, &now.status)
         && a != b

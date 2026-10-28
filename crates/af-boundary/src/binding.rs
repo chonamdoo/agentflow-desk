@@ -2,11 +2,13 @@
 //!
 //! A binding `(session, checkout, run, attempt)` is a *projection* of the
 //! ledger the bind hook records in the leader's runtime record directory
-//! `.agent-flow/bindings/<key>.json` (`O_EXCL` tmp + rename). It is live
+//! `.agent-flow/bindings/<key>.json` (`O_EXCL` tmp + rename), published
+//! under the run's ledger lock with a per-checkout sequence. It is live
 //! only while: the run's claim exists, its ledger reads clean and has not
 //! ended, the latest `attempt.reserved` is the bound attempt (same nonce),
-//! the checkout's registration identity is unchanged and the binding has
-//! not been superseded by a take-over. Nothing else — no `session_id`,
+//! the checkout's registration identity is unchanged, it has not been
+//! superseded by a take-over **and it is the checkout's latest binding**
+//! (§5: "이 checkout의 최신 binding이 이 세션", v2.10.8). Nothing else — no `session_id`,
 //! `agent_id` or cwd label — makes a binding live (INV-7(iii)).
 
 use std::fs;
@@ -42,6 +44,8 @@ pub struct Binding {
     pub registration: Registration,
     pub attempt: u64,
     pub nonce_digest: String,
+    /// The publication order of bindings of one `(run, ws)` (lock-serialized).
+    pub seq: u64,
     pub bound_at: String,
     pub leader_snapshot: Snapshot,
     pub superseded: Option<Superseded>,
@@ -265,14 +269,27 @@ pub fn ended(records: &[Record]) -> bool {
 
 /// Why `binding` is not live (`None` = live). `records` is `None` when the
 /// run's ledger is absent or damaged (never read as an empty run).
+/// The latest published binding of `(run, ws)` among `all`.
+pub fn owner<'a>(all: &'a [Binding], run: &str, ws: &str) -> Option<&'a Binding> {
+    all.iter()
+        .filter(|b| b.run == run && b.ws == ws)
+        .max_by_key(|b| b.seq)
+}
+
 pub fn not_live(
     binding: &Binding,
     records: Option<&[Record]>,
     claim: bool,
     common: &Path,
+    all: &[Binding],
 ) -> Option<String> {
     if binding.superseded.is_some() {
         return Some("the binding was superseded by a take-over".into());
+    }
+    if owner(all, &binding.run, &binding.ws)
+        .is_some_and(|o| o.session_id != binding.session_id || o.seq != binding.seq)
+    {
+        return Some(format!("a later binding owns {}", binding.ws));
     }
     if !claim {
         return Some(format!("run {} has no claim", binding.run));

@@ -275,44 +275,67 @@ mod tests {
         let bytes = two_records();
         let verifier = json!({"kind": "test", "target": "t"});
         let secret = "deploy with password=hunter2";
-        let cases = [
+        let ok = "adds a flag";
+        let item = |requirement: &str| json!({"spec_id": "S", "requirement": requirement, "verifier": verifier});
+        let delta = |before: &str, after: &str| {
+            json!({"kind": "modified", "spec_id": "S",
+            "requirement_before": before, "requirement_after": after, "verifier": verifier})
+        };
+        let confirmed = |items: Value| {
+            json!({"rev": 2, "supersedes_rev": 1, "delta_digest": "d",
+            "artifact_digest": "d", "items": items,
+            "authorized_by": {"kind": "human", "channel": "chat"}, "recorded_by": {"kind": "agent"}})
+        };
+        let observed = |items: Value| {
+            json!({"observation_seq": 1, "artifact_digest": "d", "delta_digest": "d",
+            "secret_shaped": false, "items": items})
+        };
+        let rejected = |errors: Value| json!({"reason": "schema_invalid", "errors": errors});
+        let error = |got: &str| json!({"path": "/x", "expected": "string", "got": got});
+        let mut bundle = json!({"profile": {"policy": {"verify": {"stacks": "all"}, "require_gates": "warn",
+            "require_gates_reason": secret}}});
+        bundle["graph"] = json!({});
+        let mut cases = alloc::vec![
+            ("bundle.pinned", bundle),
             (
-                "spec.baselined",
-                json!({"rev": 1, "cause": "initial", "artifact_path": "s", "artifact_digest": "d",
-                "items": [{"spec_id": "S1", "requirement": secret, "verifier": verifier}]}),
-            ),
-            (
-                "spec.delta_confirmed",
-                json!({"rev": 2, "supersedes_rev": 1, "delta_digest": "d", "artifact_digest": "d",
-                "items": [{"kind": "added", "spec_id": "S2", "requirement_after": secret, "verifier": verifier}],
-                "authorized_by": {"kind": "human", "channel": "chat"}, "recorded_by": {"kind": "agent"}}),
-            ),
-            (
-                "spec.observed",
-                json!({"observation_seq": 1, "artifact_digest": "d", "delta_digest": "d",
-                "secret_shaped": false,
-                "items": [{"kind": "deleted", "spec_id": "S1", "requirement_before": secret, "verifier": verifier}]}),
-            ),
-            (
-                "plan.rejected",
-                json!({"reason": "schema_invalid",
-                "errors": [{"path": "/x", "expected": "string", "got": secret}]}),
+                "evidence.command",
+                json!({"argv": ["mysql", "-phunter2"], "argv_redacted": false})
             ),
             (
                 "evidence.command",
-                json!({"argv": ["mysql", "-phunter2"], "argv_redacted": false}),
+                json!({"argv": ["env", "MYSQL_PWD=hunter2", "mysql"], "argv_redacted": false})
             ),
             (
                 "evidence.verify",
                 json!({"sha": "a", "tree_hash": "b", "result": "error", "reason": secret,
-                "flaky": false}),
+                "flaky": false})
             ),
             (
                 "handoff.written",
                 json!({"path": "h", "sha256": "d", "checkpoint_seq": 1, "final": true,
-                "valid": false, "reason": secret}),
+                "valid": false, "reason": secret})
             ),
         ];
+        // every enumerated field, in the first and in a later position
+        for items in [json!([item(secret)]), json!([item(ok), item(secret)])] {
+            cases.push((
+                "spec.baselined",
+                json!({"rev": 1, "cause": "initial", "artifact_path": "s",
+                "artifact_digest": "d", "items": items}),
+            ));
+        }
+        for items in [
+            json!([delta(secret, ok)]),
+            json!([delta(ok, secret)]),
+            json!([delta(ok, ok), delta(ok, secret)]),
+            json!([delta(ok, ok), delta(secret, ok)]),
+        ] {
+            cases.push(("spec.delta_confirmed", confirmed(items.clone())));
+            cases.push(("spec.observed", observed(items)));
+        }
+        for errors in [json!([error(secret)]), json!([error(ok), error(secret)])] {
+            cases.push(("plan.rejected", rejected(errors)));
+        }
         for (kind, payload) in cases {
             let record = json!({"ts": "t", "type": kind, "run": RUN, "schema": 1,
                                 "actor": {"kind": "controller"}, "payload": payload});

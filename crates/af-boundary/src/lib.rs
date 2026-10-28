@@ -51,11 +51,21 @@ fn json_string_array(items: &[&str]) -> String {
     format!("[{}]", quoted.join(", "))
 }
 
+/// `af_core::secret::FREE_STRING_FIELDS` as `[["Struct", "field"], …]`.
+fn free_string_fields_json() -> String {
+    let pairs: Vec<String> = af_core::secret::FREE_STRING_FIELDS
+        .iter()
+        .map(|(s, f)| format!("[\"{s}\", \"{f}\"]"))
+        .collect();
+    format!("[{}]", pairs.join(", "))
+}
+
 /// The constants as a JSON object with sorted keys and sorted arrays.
 pub fn dump_constants_json() -> String {
     format!(
-        "{{\"checkout_options\": {}, \"launcher_names\": {}, \"lifecycle_exempt\": {}, \"own_abort\": \"{}\", \"pre_block_rules\": {}, \"protected_branches\": {}}}",
+        "{{\"checkout_options\": {}, \"free_string_fields\": {}, \"launcher_names\": {}, \"lifecycle_exempt\": {}, \"own_abort\": \"{}\", \"pre_block_rules\": {}, \"protected_branches\": {}}}",
         json_string_array(&CHECKOUT_OPTIONS),
+        free_string_fields_json(),
         json_string_array(&LAUNCHER_NAMES),
         json_string_array(&LIFECYCLE_EXEMPT),
         OWN_ABORT,

@@ -1,25 +1,38 @@
-//! The PreToolUse judge (design §7.2): exactly two pre-block rules.
+//! The PreToolUse judge (design §7.2, §32.9): exactly two pre-block rules.
 //!
 //! - **protected path literal**: a path written in the command (a word's
 //!   static prefix, an assignment or `--flag=` value, a redirection target,
 //!   an absolute path embedded in a word, a Write/Edit tool path) that lands
 //!   in a protected zone. For a bound session every literal counts and the
 //!   shell cwd itself must be its int ws; for an unbound session during an
-//!   active run only write positions (redirection targets, Write/Edit tool
-//!   paths) count — reads, tests and lifecycle commands stay open (D-M4,
-//!   G-P14).
+//!   active run only write positions count — reads, tests and lifecycle
+//!   commands stay open (D-M4, G-P14).
 //! - **destructive command reach**: a destructive command (`rm`, `git reset
-//!   --hard`, `git clean`, `find -delete`, `chmod -R`, `mv` sources, …, also
-//!   behind `env`/`nohup`/`sudo`/`sh -c` wrappers) whose targets or working
-//!   directory reach into — or contain — a protected zone, symlinks
-//!   resolved: tripwire cannot undo those after the fact.
+//!   --hard`, `git clean`, `find -delete`, `chmod -R`, `mv` sources, …)
+//!   whose targets or working directory reach into — or contain — a
+//!   protected zone.
+//!
+//! What each rule sees is exact (v2.10.8):
+//! - **undecidable is a decision**: a write position or destructive target
+//!   whose path or cwd cannot be fixed statically (`$X`, `cd -`, `cd ""`, an
+//!   unterminated quote, `eval "$X"`, a shell reading its script from stdin)
+//!   is refused. Only an internal judge error is exit 0 (in `af-cli`).
+//! - **expandable syntax is expanded**: `sh -c`, `eval` with static text,
+//!   `bash <<< '…'`, `env -C`/`--chdir`, `nice`/`command`/`sudo`/`timeout`…
+//!   wrappers (nested, with their cwd), process substitutions, ANSI-C quotes.
+//! - **glob/brace components**: a pattern component that can match a
+//!   protected path (or one of its ancestors) is treated as that path.
+//! - **kernel-order resolution** (each component's symlink before `..`) for
+//!   write positions, destructive targets and tool paths; references a
+//!   bound session only reads keep their logical path (#146 node_modules).
 //!
 //! There is no per-command write-target table and no third rule. Lifecycle
 //! commands (`status`·`continue`·`run`·`start` by the launcher) skip the cwd
 //! and destructive checks; their checkout-naming options (`--worktree`,
-//! `--run`, `--root`, `--run-dir`) are still path literals (#370). The judge
-//! reads only the normalized event, the zones and the launcher judgement.
+//! `--run`, `--root`, `--run-dir`) are still path literals (#370).
 
+use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 
 use crate::shell::{self, Command, Item, RedirectKind, Script, Word};
@@ -27,6 +40,8 @@ use crate::{LIFECYCLE_EXEMPT, PRE_BLOCK_RULES};
 
 pub const RULE_LITERAL: &str = PRE_BLOCK_RULES[1];
 pub const RULE_DESTRUCTIVE: &str = PRE_BLOCK_RULES[0];
+/// The tag of a `guard-protected-branch` refusal (a separate v1 hook, #169).
+pub const PROTECTED_BRANCH: &str = "protected_branch";
 
 #[derive(Clone, Debug)]
 pub struct Protected {
@@ -60,7 +75,7 @@ pub struct Ctx<'a> {
     pub own_runtime: Option<PathBuf>,
     pub protected: Vec<Protected>,
     pub active: Vec<ActiveWs>,
-    /// The payload cwd, canonical.
+    /// The payload cwd (or the hook process cwd), canonical.
     pub cwd: Option<PathBuf>,
     pub home: Option<PathBuf>,
     /// `_launcher_as_bare(word, cwd)`.
@@ -100,7 +115,7 @@ pub fn normalize(path: &Path) -> PathBuf {
     out
 }
 
-/// `text` against `base`: absolute as is, relative only with a base.
+/// `text` against `base`, lexically: absolute as is, relative only with a base.
 pub fn lexical(base: Option<&Path>, text: &str) -> Option<PathBuf> {
     if text.is_empty() {
         return None;
@@ -113,34 +128,97 @@ pub fn lexical(base: Option<&Path>, text: &str) -> Option<PathBuf> {
     }
 }
 
-/// The longest existing prefix canonicalised, the rest appended; with
-/// `follow_final` an existing final symlink is resolved too.
-pub fn real(path: &Path, follow_final: bool) -> PathBuf {
-    if follow_final && let Ok(c) = std::fs::canonicalize(path) {
-        return c;
+/// Kernel-order resolution: components left to right, each symlink
+/// expanded before a following `..` is applied (§32.9). Missing components
+/// are appended as written. `follow_final` resolves a final symlink too.
+pub fn resolve(base: Option<&Path>, text: &str, follow_final: bool) -> Option<PathBuf> {
+    if text.is_empty() {
+        return None;
     }
-    let mut rest: Vec<std::ffi::OsString> = Vec::new();
-    let mut current = path.to_path_buf();
-    if !follow_final && let Some(name) = current.file_name() {
-        rest.push(name.to_owned());
-        current.pop();
-    }
-    loop {
-        if let Ok(c) = std::fs::canonicalize(&current) {
-            let mut out = c;
-            for part in rest.iter().rev() {
-                out.push(part);
-            }
-            return normalize(&out);
-        }
-        match current.file_name() {
-            Some(name) => {
-                rest.push(name.to_owned());
-                current.pop();
-            }
-            None => return path.to_path_buf(),
+    let path = Path::new(text);
+    let mut cur = if path.is_absolute() {
+        PathBuf::from("/")
+    } else {
+        let base = base?;
+        std::fs::canonicalize(base).unwrap_or_else(|_| normalize(base))
+    };
+    let mut queue: VecDeque<OsString> = VecDeque::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(c) => queue.push_back(c.to_owned()),
+            Component::ParentDir => queue.push_back("..".into()),
+            _ => {}
         }
     }
+    let mut budget = 40;
+    let mut missing = false;
+    while let Some(comp) = queue.pop_front() {
+        if comp == ".." {
+            cur.pop();
+            continue;
+        }
+        if comp == "." {
+            continue;
+        }
+        let candidate = cur.join(&comp);
+        let last = queue.is_empty();
+        if missing || (last && !follow_final) {
+            cur = candidate;
+            continue;
+        }
+        match std::fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() && budget > 0 => {
+                budget -= 1;
+                let Ok(target) = std::fs::read_link(&candidate) else {
+                    cur = candidate;
+                    continue;
+                };
+                let mut front: Vec<OsString> = Vec::new();
+                if target.is_absolute() {
+                    cur = PathBuf::from("/");
+                }
+                for c in target.components() {
+                    match c {
+                        Component::Normal(c) => front.push(c.to_owned()),
+                        Component::ParentDir => front.push("..".into()),
+                        _ => {}
+                    }
+                }
+                for c in front.into_iter().rev() {
+                    queue.push_front(c);
+                }
+            }
+            Ok(_) => cur = candidate,
+            Err(_) => {
+                missing = true;
+                cur = candidate;
+            }
+        }
+    }
+    Some(cur)
+}
+
+/// What a target word denotes.
+enum Eval {
+    /// Logical and kernel-resolved forms.
+    Path(PathBuf, PathBuf),
+    /// A glob/brace/dynamic component: `parent` + a name prefix.
+    Pattern { parent: PathBuf, partial: String },
+    /// Cannot be fixed statically.
+    Undecidable(String),
+}
+
+const WRAPPERS_SIMPLE: [&str; 7] = [
+    "nohup", "setsid", "builtin", "exec", "command", "time", "unbuffer",
+];
+const SHELLS: [&str; 6] = ["sh", "bash", "zsh", "dash", "ksh", "mksh"];
+const DESTRUCTIVE_WORDS: [&str; 12] = [
+    "rm", "rmdir", "shred", "unlink", "mv", "chmod", "chown", "chgrp", "find", "git", "eval",
+    "xargs",
+];
+
+fn basename(text: &str) -> &str {
+    text.rsplit('/').next().unwrap_or(text)
 }
 
 impl Ctx<'_> {
@@ -166,6 +244,25 @@ impl Ctx<'_> {
         best.1
     }
 
+    /// A pattern component under `parent` that can name a protected path or
+    /// one of its ancestors.
+    fn pattern_hit(&self, parent: &Path, partial: &str) -> Option<Class> {
+        match self.classify(parent) {
+            c @ (Class::Protected(_) | Class::OwnRuntime) => return Some(c),
+            Class::Own => return None,
+            Class::Free => {}
+        }
+        for (i, p) in self.protected.iter().enumerate() {
+            if let Ok(rest) = p.root.strip_prefix(parent)
+                && let Some(Component::Normal(first)) = rest.components().next()
+                && first.to_string_lossy().starts_with(partial)
+            {
+                return Some(Class::Protected(i));
+            }
+        }
+        None
+    }
+
     fn bound(&self) -> bool {
         matches!(self.mode, Mode::Bound { .. })
     }
@@ -178,17 +275,15 @@ impl Ctx<'_> {
         }
     }
 
-    fn literal_block(&self, path: &Path, class: Class) -> Block {
+    fn literal_block(&self, shown: &str, class: Class) -> Block {
         let detail = match &self.mode {
             Mode::Bound { ws, .. } => format!(
-                "{} ({}) is outside the bound worktree {}",
-                path.display(),
+                "{shown} ({}) is outside the bound worktree {}",
                 self.describe(class),
                 ws.display()
             ),
             Mode::Unbound => format!(
-                "{} ({}) is protected while a run is active",
-                path.display(),
+                "{shown} ({}) is protected while a run is active",
                 self.describe(class)
             ),
         };
@@ -198,63 +293,173 @@ impl Ctx<'_> {
         }
     }
 
-    /// A non-write path reference (any literal for a bound session).
-    fn check_ref(&self, path: &Path) -> Option<Block> {
+    fn undecidable(&self, rule: &'static str, why: &str) -> Block {
+        Block {
+            rule,
+            detail: format!(
+                "cannot be judged statically: {why} — write the target as a literal path"
+            ),
+        }
+    }
+
+    /// `~` / `~/…` words resolve against HOME.
+    fn tilde(&self, w: &Word) -> Option<String> {
+        let rest = w.raw.strip_prefix('~')?;
+        if !(rest.is_empty() || rest.starts_with('/')) {
+            return None;
+        }
+        let home = self.home.as_ref()?;
+        let tail = shell::lex_word(rest, 0).ok()?;
+        tail.complete
+            .then(|| format!("{}{}", home.display(), tail.value))
+    }
+
+    fn eval(&self, cwd: Option<&Path>, w: &Word, follow_final: bool) -> Eval {
+        let text = match self.tilde(w) {
+            Some(t) => t,
+            None if w.complete => w.value.clone(),
+            None => {
+                let prefix = &w.value;
+                if prefix.is_empty() {
+                    return Eval::Undecidable(format!("`{}` is computed at run time", w.raw));
+                }
+                let (parent, partial) = match prefix.rfind('/') {
+                    Some(i) => (&prefix[..=i], &prefix[i + 1..]),
+                    None => ("", prefix.as_str()),
+                };
+                let parent = if parent.is_empty() {
+                    match cwd {
+                        Some(c) => c.to_path_buf(),
+                        None => return Eval::Undecidable("the shell cwd is unknown".into()),
+                    }
+                } else {
+                    match resolve(cwd, parent, true) {
+                        Some(p) => p,
+                        None => return Eval::Undecidable("the shell cwd is unknown".into()),
+                    }
+                };
+                return Eval::Pattern {
+                    parent,
+                    partial: partial.to_owned(),
+                };
+            }
+        };
+        if text.is_empty() {
+            return Eval::Undecidable("an empty path".into());
+        }
+        match (lexical(cwd, &text), resolve(cwd, &text, follow_final)) {
+            (Some(l), Some(r)) => Eval::Path(l, r),
+            _ => Eval::Undecidable(format!("`{text}` is relative and the shell cwd is unknown")),
+        }
+    }
+
+    /// A non-write reference (any literal for a bound session; logical path).
+    fn check_ref(&self, cwd: Option<&Path>, w: &Word) -> Option<Block> {
+        if !self.bound() {
+            return None;
+        }
+        if w.complete || self.tilde(w).is_some() {
+            let text = self.tilde(w).unwrap_or_else(|| w.value.clone());
+            let path = lexical(cwd, &text)?;
+            return match self.classify(&path) {
+                c @ Class::Protected(_) => Some(self.literal_block(&path.display().to_string(), c)),
+                _ => None,
+            };
+        }
+        if w.value.is_empty() {
+            return None;
+        }
+        let i = w.value.rfind('/')?;
+        let (parent, partial) = (&w.value[..=i], &w.value[i + 1..]);
+        let parent = lexical(cwd, parent)?;
+        match self.pattern_hit(&parent, partial) {
+            Some(c @ Class::Protected(_)) => Some(self.literal_block(&w.value, c)),
+            _ => None,
+        }
+    }
+
+    fn check_ref_path(&self, path: &Path) -> Option<Block> {
         if !self.bound() {
             return None;
         }
         match self.classify(path) {
-            c @ Class::Protected(_) => Some(self.literal_block(path, c)),
+            c @ Class::Protected(_) => Some(self.literal_block(&path.display().to_string(), c)),
             _ => None,
         }
     }
 
     /// A write position.
-    fn check_write(&self, path: &Path) -> Option<Block> {
-        match self.classify(path) {
-            c @ (Class::Protected(_) | Class::OwnRuntime) => Some(self.literal_block(path, c)),
-            _ => None,
-        }
-    }
-
-    /// Destructive reach: into or containing a protected zone.
-    fn check_reach(&self, what: &str, path: &Path) -> Option<Block> {
-        for form in [path.to_path_buf(), real(path, true)] {
-            let class = self.classify(&form);
-            let contains = self
-                .protected
-                .iter()
-                .position(|p| p.root != form && p.root.starts_with(&form));
-            let hit = match class {
-                Class::Protected(_) | Class::OwnRuntime => Some(class),
-                _ => contains.map(Class::Protected),
-            };
-            if let Some(hit) = hit {
-                let allowed = match (&self.mode, &self.own) {
-                    (Mode::Bound { ws, .. }, _) => {
-                        format!("inside the bound worktree {}", ws.display())
-                    }
-                    (Mode::Unbound, Some(own)) => format!("inside {}", own.display()),
-                    (Mode::Unbound, None) => "outside the protected checkouts".to_owned(),
-                };
-                return Some(Block {
-                    rule: RULE_DESTRUCTIVE,
-                    detail: format!(
-                        "`{what}` reaches {} ({}) — a destructive command there cannot be detected after the fact; run it only {allowed}",
-                        form.display(),
-                        self.describe(hit)
-                    ),
-                });
+    fn check_write(&self, cwd: Option<&Path>, w: &Word) -> Option<Block> {
+        match self.eval(cwd, w, false) {
+            Eval::Path(l, r) => [l, r].into_iter().find_map(|p| match self.classify(&p) {
+                c @ (Class::Protected(_) | Class::OwnRuntime) => {
+                    Some(self.literal_block(&p.display().to_string(), c))
+                }
+                _ => None,
+            }),
+            Eval::Pattern { parent, partial } => self
+                .pattern_hit(&parent, &partial)
+                .map(|c| self.literal_block(&format!("{}/{partial}…", parent.display()), c)),
+            Eval::Undecidable(why) => {
+                Some(self.undecidable(RULE_LITERAL, &format!("write target {why}")))
             }
         }
-        None
     }
 
-    fn word_path(&self, cwd: Option<&Path>, w: &Word) -> Option<PathBuf> {
-        if w.value.is_empty() {
-            return None;
+    fn reach_block(&self, what: &str, shown: &str, class: Class) -> Block {
+        let allowed = match (&self.mode, &self.own) {
+            (Mode::Bound { ws, .. }, _) => format!("inside the bound worktree {}", ws.display()),
+            (Mode::Unbound, Some(own)) => format!("inside {}", own.display()),
+            (Mode::Unbound, None) => "outside the protected checkouts".to_owned(),
+        };
+        Block {
+            rule: RULE_DESTRUCTIVE,
+            detail: format!(
+                "`{what}` reaches {shown} ({}) — a destructive command there cannot be detected after the fact; run it only {allowed}",
+                self.describe(class)
+            ),
         }
-        lexical(cwd, &w.value)
+    }
+
+    fn reach_path(&self, what: &str, path: &Path) -> Option<Block> {
+        let class = self.classify(path);
+        let contains = self
+            .protected
+            .iter()
+            .position(|p| p.root.as_path() != path && p.root.starts_with(path));
+        let hit = match class {
+            Class::Protected(_) | Class::OwnRuntime => Some(class),
+            _ => contains.map(Class::Protected),
+        };
+        hit.map(|c| self.reach_block(what, &path.display().to_string(), c))
+    }
+
+    /// Destructive reach of one target.
+    fn check_reach(&self, what: &str, target: &Eval) -> Option<Block> {
+        match target {
+            Eval::Path(l, r) => {
+                let full = std::fs::canonicalize(r).unwrap_or_else(|_| r.clone());
+                [l, r, &full]
+                    .into_iter()
+                    .find_map(|p| self.reach_path(what, p))
+            }
+            Eval::Pattern { parent, partial } => {
+                let hit = self.pattern_hit(parent, partial).or_else(|| {
+                    // a pattern directly in an ancestor of a protected root
+                    self.protected
+                        .iter()
+                        .position(|p| {
+                            p.root.starts_with(parent) && p.root.as_path() != parent.as_path()
+                        })
+                        .filter(|_| partial.is_empty())
+                        .map(Class::Protected)
+                });
+                hit.map(|c| self.reach_block(what, &format!("{}/{partial}…", parent.display()), c))
+            }
+            Eval::Undecidable(why) => {
+                Some(self.undecidable(RULE_DESTRUCTIVE, &format!("`{what}` target {why}")))
+            }
+        }
     }
 
     /// Absolute paths embedded in a word's text (`-c` code, URLs aside).
@@ -274,7 +479,7 @@ impl Ctx<'_> {
                     j += 1;
                 }
                 let token: String = chars[i..j].iter().collect();
-                if let Some(block) = self.check_ref(&normalize(Path::new(&token))) {
+                if let Some(block) = self.check_ref_path(&normalize(Path::new(&token))) {
                     return Some(block);
                 }
                 i = j;
@@ -289,14 +494,11 @@ impl Ctx<'_> {
         if !self.bound() {
             return None;
         }
-        if let Some(path) = self.word_path(cwd, w)
-            && let Some(block) = self.check_ref(&path)
-        {
+        if let Some(block) = self.check_ref(cwd, w) {
             return Some(block);
         }
         if let Some(value) = shell::flag_value(w)
-            && let Some(path) = self.word_path(cwd, &value)
-            && let Some(block) = self.check_ref(&path)
+            && let Some(block) = self.check_ref(cwd, &value)
         {
             return Some(block);
         }
@@ -312,31 +514,65 @@ impl Ctx<'_> {
     }
 }
 
-/// The index of the command name behind wrappers, and a `sh -c` script
-/// (its word index and text).
-fn unwrap(words: &[Word]) -> (usize, Option<(usize, String)>) {
-    let mut i = 0;
+/// The command behind its wrappers.
+#[derive(Default)]
+struct Head {
+    index: usize,
+    /// `env -C`/`--chdir` values, applied in order.
+    chdirs: Vec<Word>,
+    /// `NAME=value` given to `env`.
+    env: Vec<(String, Word)>,
+    /// `sh -c '<script>'`: the script word index and text.
+    script: Option<(usize, String)>,
+    /// A shell reading its script from stdin.
+    stdin_shell: bool,
+}
+
+fn word_of(text: &str) -> Word {
+    shell::lex_word(text, 0).unwrap_or_default()
+}
+
+fn unwrap(words: &[Word]) -> Head {
+    let mut head = Head::default();
     let text = |i: usize| words.get(i).and_then(|w| w.text()).unwrap_or("");
+    let mut i = 0;
     let mut guard = 0;
     while i < words.len() && guard < 64 {
         guard += 1;
         let name = text(i);
-        let base = name.rsplit('/').next().unwrap_or(name);
+        let base = basename(name);
         match base {
             "env" => {
                 i += 1;
                 while i < words.len() {
                     let t = text(i);
-                    if t == "-u" || t == "--unset" || t == "-C" || t == "--chdir" || t == "-S" {
+                    if t == "-C" || t == "--chdir" {
+                        if let Some(w) = words.get(i + 1) {
+                            head.chdirs.push(w.clone());
+                        }
                         i += 2;
-                    } else if t.starts_with('-') || (t.contains('=') && !t.starts_with('=')) {
+                    } else if let Some(v) = t.strip_prefix("--chdir=") {
+                        head.chdirs.push(word_of(v));
+                        i += 1;
+                    } else if t.starts_with("-C") && t.len() > 2 {
+                        head.chdirs.push(word_of(&t[2..]));
+                        i += 1;
+                    } else if t == "-u" || t == "--unset" || t == "-S" {
+                        i += 2;
+                    } else if t.starts_with('-') {
+                        i += 1;
+                    } else if let Some((n, v)) = words[i].raw.split_once('=')
+                        && !n.is_empty()
+                        && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        head.env.push((n.to_owned(), word_of(v)));
                         i += 1;
                     } else {
                         break;
                     }
                 }
             }
-            "nohup" | "setsid" | "builtin" | "exec" | "command" | "time" | "unbuffer" => {
+            b if WRAPPERS_SIMPLE.contains(&b) => {
                 i += 1;
                 while text(i).starts_with('-') {
                     i += 1;
@@ -346,7 +582,7 @@ fn unwrap(words: &[Word]) -> (usize, Option<(usize, String)>) {
                 i += 1;
                 while text(i).starts_with('-') {
                     let t = text(i);
-                    i += if matches!(t, "-n" | "-c" | "-p" | "-i" | "-o" | "-e") {
+                    i += if matches!(t, "-n" | "-c" | "-p" | "-i" | "-o" | "-e" | "--adjustment") {
                         2
                     } else {
                         1
@@ -393,40 +629,45 @@ fn unwrap(words: &[Word]) -> (usize, Option<(usize, String)>) {
                     };
                 }
             }
-            "sh" | "bash" | "zsh" | "dash" | "ksh" => {
+            b if SHELLS.contains(&b) => {
+                head.index = i;
                 let mut j = i + 1;
                 while j < words.len() {
                     let t = text(j);
                     if t.starts_with('-') && !t.starts_with("--") && t.contains('c') {
-                        return (
-                            i,
-                            words
-                                .get(j + 1)
-                                .and_then(|w| w.text())
-                                .map(|t| (j + 1, t.to_owned())),
-                        );
+                        head.script = words
+                            .get(j + 1)
+                            .and_then(|w| w.text())
+                            .map(|t| (j + 1, t.to_owned()));
+                        if head.script.is_none() {
+                            head.stdin_shell = true; // `-c` with a computed script
+                        }
+                        return head;
                     }
-                    if !t.starts_with('-') {
-                        break;
+                    if !t.starts_with('-') || t == "-s" {
+                        if t == "-s" {
+                            head.stdin_shell = true;
+                        }
+                        return head;
                     }
                     j += 1;
                 }
-                return (i, None);
+                head.stdin_shell = true;
+                return head;
             }
-            _ => return (i, None),
+            _ => {
+                head.index = i;
+                return head;
+            }
         }
     }
-    (i.min(words.len()), None)
+    head.index = i.min(words.len());
+    head
 }
 
-fn basename(text: &str) -> &str {
-    text.rsplit('/').next().unwrap_or(text)
-}
-
-/// Destructive targets of a command (from its name onwards): the label and
-/// the target words; `cwd` stands for "the working tree it runs in".
 enum Target<'a> {
     Word(&'a Word),
+    Owned(Word),
     Cwd,
 }
 
@@ -447,15 +688,85 @@ fn non_options(words: &[Word]) -> Vec<&Word> {
     out
 }
 
-/// `(label, effective cwd change for git, targets)`.
-fn destructive<'a>(words: &'a [Word]) -> Option<(String, Vec<Target<'a>>, Option<&'a Word>)> {
+/// git's targets: global options (`-C`, `--work-tree[=]`, `--git-dir[=]`)
+/// and the `GIT_WORK_TREE`/`GIT_DIR` env.
+struct GitCall<'a> {
+    chdirs: Vec<Word>,
+    work_tree: Option<Word>,
+    git_dir: Option<Word>,
+    sub: String,
+    rest: &'a [Word],
+}
+
+fn git_call<'a>(words: &'a [Word], env: &[(String, Word)]) -> GitCall<'a> {
+    let text = |w: &Word| w.text().unwrap_or("").to_owned();
+    let mut call = GitCall {
+        chdirs: Vec::new(),
+        work_tree: env
+            .iter()
+            .rev()
+            .find(|(n, _)| n == "GIT_WORK_TREE")
+            .map(|(_, w)| w.clone()),
+        git_dir: env
+            .iter()
+            .rev()
+            .find(|(n, _)| n == "GIT_DIR")
+            .map(|(_, w)| w.clone()),
+        sub: String::new(),
+        rest: &[],
+    };
+    let args = &words[1.min(words.len())..];
+    let mut idx = 0;
+    while idx < args.len() {
+        let t = text(&args[idx]);
+        let (opt, inline) = match t.split_once('=') {
+            Some((o, v)) if o.starts_with("--") => (o.to_owned(), Some(word_of(v))),
+            _ => (t.clone(), None),
+        };
+        match opt.as_str() {
+            "-C" => {
+                if let Some(w) = args.get(idx + 1) {
+                    call.chdirs.push(w.clone());
+                }
+                idx += 2;
+            }
+            "--work-tree" | "--git-dir" => {
+                let value = match inline {
+                    Some(v) => v,
+                    None => {
+                        idx += 1;
+                        args.get(idx).cloned().unwrap_or_default()
+                    }
+                };
+                if opt == "--work-tree" {
+                    call.work_tree = Some(value);
+                } else {
+                    call.git_dir = Some(value);
+                }
+                idx += 1;
+            }
+            "-c" | "--namespace" | "--exec-path" | "--config-env" if inline.is_none() => idx += 2,
+            _ if t.starts_with('-') => idx += 1,
+            _ => break,
+        }
+    }
+    call.sub = args.get(idx).map(text).unwrap_or_default();
+    call.rest = &args[(idx + 1).min(args.len())..];
+    call
+}
+
+/// `(label, targets, git chdirs)` of a destructive command (from its name).
+fn destructive<'a>(
+    words: &'a [Word],
+    env: &[(String, Word)],
+) -> Option<(String, Vec<Target<'a>>, Vec<Word>)> {
     let name = basename(words.first()?.text()?);
     let args = &words[1..];
     let text = |w: &Word| w.text().unwrap_or("").to_owned();
     match name {
         "rm" | "rmdir" | "shred" | "unlink" => {
             let targets: Vec<Target> = non_options(args).into_iter().map(Target::Word).collect();
-            (!targets.is_empty()).then(|| (name.to_owned(), targets, None))
+            (!targets.is_empty()).then(|| (name.to_owned(), targets, Vec::new()))
         }
         "mv" => {
             let rest = non_options(args);
@@ -473,7 +784,7 @@ fn destructive<'a>(words: &'a [Word]) -> Option<(String, Vec<Target<'a>>, Option
             } else {
                 Vec::new()
             };
-            (!sources.is_empty()).then(|| ("mv".to_owned(), sources, None))
+            (!sources.is_empty()).then(|| ("mv".to_owned(), sources, Vec::new()))
         }
         "chmod" | "chown" | "chgrp" => {
             let recursive = args.iter().any(|w| {
@@ -484,16 +795,19 @@ fn destructive<'a>(words: &'a [Word]) -> Option<(String, Vec<Target<'a>>, Option
             if !recursive {
                 return None;
             }
-            let rest = non_options(args);
-            let targets: Vec<Target> = rest.into_iter().skip(1).map(Target::Word).collect();
-            (!targets.is_empty()).then(|| (format!("{name} -R"), targets, None))
+            let targets: Vec<Target> = non_options(args)
+                .into_iter()
+                .skip(1)
+                .map(Target::Word)
+                .collect();
+            (!targets.is_empty()).then(|| (format!("{name} -R"), targets, Vec::new()))
         }
         "find" => {
             let mut starts = Vec::new();
             let mut idx = 0;
             while idx < args.len() {
                 let t = text(&args[idx]);
-                if t.starts_with('-') || t == "(" || t == "!" {
+                if args[idx].complete && (t.starts_with('-') || t == "(" || t == "!") {
                     break;
                 }
                 starts.push(Target::Word(&args[idx]));
@@ -513,56 +827,42 @@ fn destructive<'a>(words: &'a [Word]) -> Option<(String, Vec<Target<'a>>, Option
             if starts.is_empty() {
                 starts.push(Target::Cwd);
             }
-            Some(("find -delete".to_owned(), starts, None))
+            Some(("find -delete".to_owned(), starts, Vec::new()))
         }
         "git" => {
-            let mut idx = 0;
-            let mut chdir: Option<&Word> = None;
-            let mut work_tree: Option<&Word> = None;
-            while idx < args.len() {
-                let t = text(&args[idx]);
-                if t == "-C" {
-                    chdir = args.get(idx + 1);
-                    idx += 2;
-                } else if t == "--work-tree" || t == "--git-dir" || t == "-c" || t == "--namespace"
-                {
-                    if t == "--work-tree" {
-                        work_tree = args.get(idx + 1);
-                    }
-                    idx += 2;
-                } else if t.starts_with('-') {
-                    idx += 1;
-                } else {
-                    break;
-                }
-            }
-            let sub = args.get(idx).map(text).unwrap_or_default();
-            let rest = &args[(idx + 1).min(args.len())..];
-            let flags: Vec<String> = rest.iter().map(text).collect();
+            let call = git_call(words, env);
+            let flags: Vec<String> = call.rest.iter().map(text).collect();
             let has = |f: &str| flags.iter().any(|x| x == f);
-            let label = format!("git {sub}");
-            let tree = || match work_tree {
-                Some(w) => vec![Target::Word(w)],
+            let label = format!("git {}", call.sub);
+            let mut tree: Vec<Target> = match &call.work_tree {
+                Some(w) => vec![Target::Owned(w.clone())],
                 None => vec![Target::Cwd],
             };
-            let pathspecs = || {
+            if let Some(g) = &call.git_dir {
+                tree.push(Target::Owned(g.clone()));
+            }
+            let pathspecs = |tree: Vec<Target<'a>>| -> Vec<Target<'a>> {
                 let mut out: Vec<Target> = match flags.iter().position(|f| f == "--") {
-                    Some(k) => rest[k + 1..].iter().map(Target::Word).collect(),
+                    Some(k) => call.rest[k + 1..].iter().map(Target::Word).collect(),
                     None => Vec::new(),
                 };
                 if out.is_empty() {
-                    out = tree();
+                    out = tree;
                 }
                 out
             };
-            let out = match sub.as_str() {
-                "reset" if has("--hard") || has("--merge") || has("--keep") => tree(),
-                "clean" => tree(),
-                "checkout" if has("--") || has("-f") || has("--force") || has(".") => pathspecs(),
-                "restore" if !(has("--staged") && !has("--worktree") && !has("-W")) => pathspecs(),
+            let out = match call.sub.as_str() {
+                "reset" if has("--hard") || has("--merge") || has("--keep") => tree,
+                "clean" => tree,
+                "checkout" if has("--") || has("-f") || has("--force") || has(".") => {
+                    pathspecs(tree)
+                }
+                "restore" if !(has("--staged") && !has("--worktree") && !has("-W")) => {
+                    pathspecs(tree)
+                }
                 "worktree" => match flags.first().map(String::as_str) {
                     Some("remove" | "move") => {
-                        let targets: Vec<Target> = non_options(&rest[1..])
+                        let targets: Vec<Target> = non_options(&call.rest[1..])
                             .into_iter()
                             .map(Target::Word)
                             .collect();
@@ -575,19 +875,57 @@ fn destructive<'a>(words: &'a [Word]) -> Option<(String, Vec<Target<'a>>, Option
                 },
                 _ => return None,
             };
-            Some((label, out, chdir))
+            Some((label, out, call.chdirs))
         }
         _ => None,
     }
 }
 
-/// One step of the walk.
-struct Walk<'c, 'a> {
-    ctx: &'c Ctx<'a>,
+/// What a walk judges.
+pub enum Purpose<'f> {
+    /// The two pre-block rules.
+    Boundary,
+    /// `git commit|push` on a protected branch: `branch_of(work dir, git dir)`.
+    Branch(&'f dyn Fn(&Path, Option<&Path>) -> Option<String>),
 }
 
-impl Walk<'_, '_> {
+struct Walk<'c, 'a, 'f> {
+    ctx: &'c Ctx<'a>,
+    purpose: &'c Purpose<'f>,
+}
+
+/// The cwd after `cd`/`pushd`/`popd`; `None` = unknown.
+fn cd_target(ctx: &Ctx, cmd: &Command, cwd: Option<&Path>) -> Option<PathBuf> {
+    let name = cmd.words.first().and_then(|w| w.text()).unwrap_or("");
+    if name == "popd" {
+        return None;
+    }
+    let target = cmd.words[1..]
+        .iter()
+        .find(|w| !(w.complete && w.value.starts_with('-') && w.value.len() > 1));
+    match target {
+        None => ctx.home.clone(),
+        Some(w) => {
+            if let Some(t) = ctx.tilde(w) {
+                return resolve(cwd, &t, true);
+            }
+            if !w.complete || w.value.is_empty() || w.value == "-" {
+                return None;
+            }
+            resolve(cwd, &w.value, true)
+        }
+    }
+}
+
+impl Walk<'_, '_, '_> {
+    fn boundary(&self) -> bool {
+        matches!(self.purpose, Purpose::Boundary)
+    }
+
     fn script(&self, script: &Script, cwd: Option<PathBuf>, depth: usize) -> Result<(), Block> {
+        if depth > shell::MAX_DEPTH {
+            return Ok(());
+        }
         let mut stack = vec![cwd];
         for item in &script.items {
             match item {
@@ -602,7 +940,7 @@ impl Walk<'_, '_> {
                 }
                 Item::Cmd(cmd) => {
                     let cwd = stack.last().cloned().flatten();
-                    if let Some(next) = self.command_inner(cmd, cwd.as_deref(), depth)? {
+                    if let Some(next) = self.command(cmd, cwd.as_deref(), depth)? {
                         *stack.last_mut().expect("non-empty") = next;
                     }
                 }
@@ -611,40 +949,106 @@ impl Walk<'_, '_> {
         Ok(())
     }
 
-    fn command_inner(
+    fn nested_text(&self, text: &str, cwd: Option<&Path>, depth: usize) -> Result<(), Block> {
+        match shell::parse_nested(text, depth + 1) {
+            Ok(inner) => self.script(&inner, cwd.map(Path::to_path_buf), depth + 1),
+            Err(_) => match unparsable(self.ctx, self.purpose, text) {
+                Some(block) => Err(block),
+                None => Ok(()),
+            },
+        }
+    }
+
+    /// Judge one command; `Ok(Some(cwd))` when it changes the cwd.
+    fn command(
         &self,
         cmd: &Command,
         cwd: Option<&Path>,
         depth: usize,
     ) -> Result<Option<Option<PathBuf>>, Block> {
         let ctx = self.ctx;
-        let owned_cwd = cwd.map(Path::to_path_buf);
         // Substitutions execute first, in a subshell of this cwd.
-        let all_words = cmd
+        for w in cmd
             .assignments
             .iter()
             .chain(cmd.words.iter())
-            .chain(cmd.redirects.iter().map(|r| &r.target));
-        for w in all_words {
+            .chain(cmd.redirects.iter().map(|r| &r.target))
+        {
             for sub in &w.subs {
-                self.nested(sub, owned_cwd.clone(), depth)?;
+                self.script(sub, cwd.map(Path::to_path_buf), depth + 1)?;
             }
         }
-        for r in &cmd.redirects {
-            match r.kind {
-                RedirectKind::Write => {
-                    if let Some(path) = ctx.word_path(cwd, &r.target)
-                        && let Some(block) = ctx.check_write(&path)
+        if cmd
+            .words
+            .first()
+            .and_then(|w| w.bare())
+            .is_some_and(|n| matches!(n, "cd" | "pushd" | "popd"))
+        {
+            return Ok(Some(cd_target(ctx, cmd, cwd)));
+        }
+        let head = if cmd.keyword || cmd.words.is_empty() {
+            Head::default()
+        } else {
+            unwrap(&cmd.words)
+        };
+        // The cwd the command really runs in (`env -C`, nested).
+        let mut run_cwd = cwd.map(Path::to_path_buf);
+        for dir in &head.chdirs {
+            run_cwd = match ctx.tilde(dir).or_else(|| dir.text().map(str::to_owned)) {
+                Some(t) if !t.is_empty() => resolve(run_cwd.as_deref(), &t, true),
+                _ => None,
+            };
+        }
+        let run_cwd = run_cwd.as_deref();
+        let mut env: Vec<(String, Word)> = cmd
+            .assignment_names
+            .iter()
+            .cloned()
+            .zip(cmd.assignments.iter().cloned())
+            .collect();
+        env.extend(head.env.iter().cloned());
+
+        if let Purpose::Branch(branch_of) = self.purpose {
+            if let Some(words) = cmd.words.get(head.index..)
+                && words.first().and_then(|w| w.text()).map(basename) == Some("git")
+            {
+                let call = git_call(words, &env);
+                if matches!(call.sub.as_str(), "commit" | "push") {
+                    let mut dir = run_cwd.map(Path::to_path_buf);
+                    for c in &call.chdirs {
+                        dir = c.text().and_then(|t| resolve(dir.as_deref(), t, true));
+                    }
+                    if let Some(w) = &call.work_tree {
+                        dir = w.text().and_then(|t| resolve(dir.as_deref(), t, true));
+                    }
+                    let git_dir = call
+                        .git_dir
+                        .as_ref()
+                        .and_then(|w| w.text())
+                        .and_then(|t| resolve(dir.as_deref(), t, true));
+                    if let Some(dir) = dir
+                        && let Some(branch) = branch_of(&dir, git_dir.as_deref())
                     {
-                        return Err(block);
+                        return Err(Block {
+                            rule: PROTECTED_BRANCH,
+                            detail: branch,
+                        });
                     }
                 }
-                RedirectKind::Read => {
-                    if let Some(block) = ctx.check_word(cwd, &r.target) {
-                        return Err(block);
-                    }
-                }
-                _ => {}
+            }
+            return self.expand(cmd, &head, run_cwd, depth).map(|()| None);
+        }
+
+        for r in &cmd.redirects {
+            if r.kind == RedirectKind::Write
+                && let Some(block) = ctx.check_write(cwd, &r.target)
+            {
+                return Err(block);
+            }
+            if r.kind == RedirectKind::Read
+                && let Some(block) = ctx.check_word(cwd, &r.target)
+            {
+                return Err(block);
             }
         }
         for value in &cmd.assignments {
@@ -653,8 +1057,7 @@ impl Walk<'_, '_> {
             }
         }
         if cmd.keyword {
-            // data words (`for … in`, a `case` subject, `[[ … ]]`): path
-            // text only when it looks like a path
+            // data words (`for … in`, a `case` subject, `[[ … ]]`)
             for w in cmd.words.iter().filter(|w| w.value.contains('/')) {
                 if let Some(block) = ctx.check_word(cwd, w) {
                     return Err(block);
@@ -662,87 +1065,105 @@ impl Walk<'_, '_> {
             }
             return Ok(None);
         }
-        if cmd.words.is_empty() {
-            return Ok(None);
-        }
-        let (head, script) = unwrap(&cmd.words);
-        let Some(head_word) = cmd.words.get(head) else {
+        let Some(head_word) = cmd.words.get(head.index) else {
             return Ok(None);
         };
         let name = head_word.text().unwrap_or("");
-        // `cd`/`pushd`/`popd` change the cwd of what follows.
-        if matches!(name, "cd" | "pushd" | "popd") && head == 0 {
-            let target = cmd.words[1..]
-                .iter()
-                .find(|w| !w.text().is_some_and(|t| t.starts_with('-') && t.len() > 1));
-            let next = match (name, target) {
-                ("popd", _) => None,
-                (_, None) => ctx.home.clone(),
-                (_, Some(w)) if w.complete && w.value != "-" => {
-                    lexical(cwd, &w.value).map(|p| real(&p, true))
-                }
-                _ => None,
-            };
-            return Ok(Some(next));
-        }
-        let is_launcher = (ctx.launcher)(name, cwd);
-        let verb = cmd.words.get(head + 1).and_then(|w| w.text()).unwrap_or("");
+        let is_launcher = (ctx.launcher)(name, run_cwd);
+        let verb = cmd
+            .words
+            .get(head.index + 1)
+            .and_then(|w| w.text())
+            .unwrap_or("");
         let lifecycle = is_launcher && LIFECYCLE_EXEMPT.contains(&verb);
 
         // Rule 2: destructive reach (lifecycle commands never are).
-        if !lifecycle && let Some((label, targets, chdir)) = destructive(&cmd.words[head..]) {
-            let base = match chdir {
-                Some(w) if w.complete => lexical(cwd, &w.value),
-                Some(_) => None,
-                None => owned_cwd.clone(),
-            };
+        if !lifecycle
+            && let Some((label, targets, chdirs)) = destructive(&cmd.words[head.index..], &env)
+        {
+            let mut base = run_cwd.map(Path::to_path_buf);
+            let mut undecidable_base = false;
+            for c in &chdirs {
+                match ctx.eval(base.as_deref(), c, true) {
+                    Eval::Path(_, r) => base = Some(r),
+                    Eval::Pattern { parent, partial } => {
+                        if let Some(block) =
+                            ctx.check_reach(&label, &Eval::Pattern { parent, partial })
+                        {
+                            return Err(block);
+                        }
+                        undecidable_base = true;
+                    }
+                    Eval::Undecidable(why) => {
+                        return Err(ctx
+                            .undecidable(RULE_DESTRUCTIVE, &format!("`{label}` directory {why}")));
+                    }
+                }
+            }
             for target in targets {
-                let path = match target {
-                    Target::Cwd => base.clone(),
-                    Target::Word(w) => ctx.word_path(base.as_deref(), w),
+                let eval = match &target {
+                    Target::Cwd => match &base {
+                        Some(b) if !undecidable_base => Eval::Path(b.clone(), b.clone()),
+                        _ if undecidable_base => continue,
+                        _ => Eval::Undecidable("the shell cwd is unknown".into()),
+                    },
+                    Target::Word(w) => ctx.eval(base.as_deref(), w, true),
+                    Target::Owned(w) => ctx.eval(base.as_deref(), w, true),
                 };
-                if let Some(path) = path
-                    && let Some(block) = ctx.check_reach(&label, &path)
-                {
+                if let Some(block) = ctx.check_reach(&label, &eval) {
                     return Err(block);
                 }
             }
         }
 
-        // Rule 1: protected path literals.
+        // Rule 1: protected path literals of a bound session.
         if let Mode::Bound { ws, .. } = &ctx.mode {
-            if !lifecycle
-                && let Some(cwd) = cwd
-                && ctx.classify(cwd) != Class::Own
-            {
-                return Err(Block {
-                    rule: RULE_LITERAL,
-                    detail: format!(
-                        "shell cwd {} is outside the bound worktree {}; run the command from it (or `cd {}` first)",
-                        cwd.display(),
-                        ws.display(),
-                        ws.display()
-                    ),
-                });
+            if !lifecycle {
+                match run_cwd {
+                    Some(c) if ctx.classify(c) == Class::Own => {}
+                    Some(c) => {
+                        return Err(Block {
+                            rule: RULE_LITERAL,
+                            detail: format!(
+                                "shell cwd {} is outside the bound worktree {}; run the command from it (or `cd {}` first)",
+                                c.display(),
+                                ws.display(),
+                                ws.display()
+                            ),
+                        });
+                    }
+                    None => {
+                        return Err(ctx.undecidable(
+                            RULE_LITERAL,
+                            &format!(
+                                "the shell cwd is unknown — it must be the bound worktree {}",
+                                ws.display()
+                            ),
+                        ));
+                    }
+                }
             }
             let mut skip = vec![lifecycle; cmd.words.len()];
-            if let Some((k, _)) = &script
+            if let Some((k, _)) = &head.script
                 && *k < skip.len()
             {
                 skip[*k] = true;
             }
             if is_launcher {
-                skip[head] = true;
-                let mut k = head + 1;
+                skip[head.index] = true;
+                let mut k = head.index + 1;
                 while k < cmd.words.len() {
                     let t = cmd.words[k].text().unwrap_or("");
-                    let (opt, value_word) = match t.split_once('=') {
-                        Some((o, _)) if o.starts_with("--") => (o, None),
-                        _ => (t, cmd.words.get(k + 1)),
+                    let (opt, inline) = match t.split_once('=') {
+                        Some((o, v)) if o.starts_with("--") => (o, Some(v.to_owned())),
+                        _ => (t, None),
                     };
-                    let inline = t.split_once('=').map(|(_, v)| v.to_owned());
-                    let value =
-                        inline.or_else(|| value_word.and_then(|w| w.text()).map(str::to_owned));
+                    let value = inline.clone().or_else(|| {
+                        cmd.words
+                            .get(k + 1)
+                            .and_then(|w| w.text())
+                            .map(str::to_owned)
+                    });
                     let mapped = match opt {
                         "--worktree" => value
                             .as_deref()
@@ -754,86 +1175,156 @@ impl Walk<'_, '_> {
                             .map(|a| a.path.clone()),
                         _ => None,
                     };
+                    let value_index = if inline.is_some() { k } else { k + 1 };
                     if let Some(path) = mapped {
-                        if let Some(block) = ctx.check_ref(&path) {
+                        if let Some(block) = ctx.check_ref_path(&path) {
                             return Err(block);
                         }
-                        if t.contains('=') {
-                            skip[k] = true;
-                        } else if k + 1 < skip.len() {
-                            skip[k + 1] = true;
+                        if value_index < skip.len() {
+                            skip[value_index] = true;
                         }
-                    } else if matches!(opt, "--root" | "--run-dir" | "--worktree") {
-                        // a path-valued checkout option: judged as a path even
-                        // on a lifecycle command (#370)
-                        let target = if t.contains('=') {
-                            Some(k)
-                        } else {
-                            Some(k + 1)
-                        };
-                        if let Some(idx) = target.filter(|i| *i < skip.len()) {
-                            skip[idx] = false;
-                        }
+                    } else if matches!(opt, "--root" | "--run-dir" | "--worktree")
+                        && value_index < skip.len()
+                    {
+                        skip[value_index] = false;
                     }
                     k += 1;
                 }
             }
             for (k, w) in cmd.words.iter().enumerate() {
-                if skip[k] {
-                    continue;
-                }
-                if let Some(block) = ctx.check_word(cwd, w) {
+                if !skip[k]
+                    && let Some(block) = ctx.check_word(run_cwd, w)
+                {
                     return Err(block);
                 }
             }
         }
-        if let Some((_, text)) = script {
-            match shell::parse_nested(&text, depth + 1) {
-                Ok(inner) => self.nested(&inner, owned_cwd.clone(), depth)?,
-                Err(_) => {
-                    if let Some(block) = ctx.embedded(&text) {
-                        return Err(block);
-                    }
-                }
-            }
-        }
-        Ok(None)
+        self.expand(cmd, &head, run_cwd, depth).map(|()| None)
     }
 
-    fn nested(&self, script: &Script, cwd: Option<PathBuf>, depth: usize) -> Result<(), Block> {
-        if depth > shell::MAX_DEPTH {
+    /// Scripts a command runs from text: `sh -c`, `eval`, `bash <<< '…'`.
+    fn expand(
+        &self,
+        cmd: &Command,
+        head: &Head,
+        cwd: Option<&Path>,
+        depth: usize,
+    ) -> Result<(), Block> {
+        let name = cmd
+            .words
+            .get(head.index)
+            .and_then(|w| w.text())
+            .map(basename);
+        if name == Some("eval") {
+            let args = &cmd.words[head.index + 1..];
+            if args.iter().all(|w| w.complete) {
+                let text: Vec<&str> = args.iter().map(|w| w.value.as_str()).collect();
+                return self.nested_text(&text.join(" "), cwd, depth);
+            }
+            return self.refuse_execution("`eval` of text computed at run time");
+        }
+        if let Some((_, text)) = &head.script {
+            return self.nested_text(text, cwd, depth);
+        }
+        if head.stdin_shell {
+            let herestring = cmd
+                .redirects
+                .iter()
+                .find(|r| r.kind == RedirectKind::HereString);
+            return match herestring {
+                Some(r) if r.target.complete => self.nested_text(&r.target.value, cwd, depth),
+                _ => {
+                    self.refuse_execution("a shell reading its script from stdin cannot be judged")
+                }
+            };
+        }
+        Ok(())
+    }
+
+    fn refuse_execution(&self, why: &str) -> Result<(), Block> {
+        if !self.boundary() {
             return Ok(());
         }
-        self.script(script, cwd, depth + 1)
+        if !self.ctx.bound() && self.ctx.active.is_empty() {
+            return Ok(());
+        }
+        Err(self.ctx.undecidable(RULE_LITERAL, why))
     }
 }
 
-/// Judge a shell command.
-pub fn judge_command(ctx: &Ctx, command: &str) -> Option<Block> {
+/// A command the parser cannot read (unterminated quote, nesting too deep):
+/// refused when it may write or destroy, else judged on its raw text.
+fn unparsable(ctx: &Ctx, purpose: &Purpose, text: &str) -> Option<Block> {
+    let words: Vec<&str> = text
+        .split(|c: char| c.is_whitespace() || ";|&()`$\"'".contains(c))
+        .collect();
+    match purpose {
+        Purpose::Boundary => {
+            let risky = text.contains('>')
+                || words
+                    .iter()
+                    .any(|w| DESTRUCTIVE_WORDS.contains(&basename(w)));
+            if risky {
+                return Some(ctx.undecidable(
+                    RULE_LITERAL,
+                    "the command does not parse (unterminated quote or nesting)",
+                ));
+            }
+            ctx.embedded(text)
+        }
+        Purpose::Branch(_) => (words.contains(&"git")
+            && (words.contains(&"commit") || words.contains(&"push")))
+        .then(|| Block {
+            rule: PROTECTED_BRANCH,
+            detail: "(undecidable)".to_owned(),
+        }),
+    }
+}
+
+fn walk(ctx: &Ctx, purpose: &Purpose, command: &str) -> Option<Block> {
     match shell::parse(command) {
-        Ok(script) => Walk { ctx }.script(&script, ctx.cwd.clone(), 0).err(),
-        // Cannot judge the words: only absolute literals in the raw text.
-        Err(_) => ctx.embedded(command),
+        Ok(script) => Walk { ctx, purpose }
+            .script(&script, ctx.cwd.clone(), 0)
+            .err(),
+        Err(_) => unparsable(ctx, purpose, command),
     }
 }
 
-/// Judge Write/Edit tool paths (write positions, symlinks resolved).
+/// Judge a shell command against the two rules.
+pub fn judge_command(ctx: &Ctx, command: &str) -> Option<Block> {
+    walk(ctx, &Purpose::Boundary, command)
+}
+
+/// The protected branch a `git commit|push` in `command` would land on
+/// (same wrapper and `cd` reading as the boundary judge).
+pub fn protected_branch(
+    ctx: &Ctx,
+    command: &str,
+    branch_of: &dyn Fn(&Path, Option<&Path>) -> Option<String>,
+) -> Option<String> {
+    walk(ctx, &Purpose::Branch(branch_of), command).map(|b| b.detail)
+}
+
+/// Judge Write/Edit tool paths (write positions, kernel-order resolution).
 pub fn judge_paths(ctx: &Ctx, paths: &[String]) -> Option<Block> {
     for text in paths {
-        let Some(path) = lexical(ctx.cwd.as_deref(), text) else {
+        let (Some(logical), Some(real)) = (
+            lexical(ctx.cwd.as_deref(), text),
+            resolve(ctx.cwd.as_deref(), text, true),
+        ) else {
             if ctx.bound() || !ctx.active.is_empty() {
                 return Some(Block {
                     rule: RULE_LITERAL,
                     detail: format!(
-                        "relative path {text:?} has no trusted host cwd — it may be outside the bound worktree"
+                        "relative path {text:?} has no trusted cwd — it may be outside the bound worktree"
                     ),
                 });
             }
             continue;
         };
-        for form in [path.clone(), real(&path, true)] {
-            if let Some(block) = ctx.check_write(&form) {
-                return Some(block);
+        for form in [logical, real] {
+            if let c @ (Class::Protected(_) | Class::OwnRuntime) = ctx.classify(&form) {
+                return Some(ctx.literal_block(&form.display().to_string(), c));
             }
         }
     }
@@ -876,7 +1367,7 @@ mod tests {
                 },
             ],
             cwd: Some(PathBuf::from("/w/int-r1")),
-            home: None,
+            home: Some(PathBuf::from("/home/u")),
             launcher,
         }
     }
@@ -901,6 +1392,9 @@ mod tests {
             "sudo -u root rm -r /l",
             "bash -c 'rm -rf /l'",
             "mv /w/int-r2/a /tmp/b",
+            "env -C /l rm -rf src",
+            "rm -rf /w/int-r?",
+            "git --work-tree=/l --git-dir=/l/.git reset --hard",
         ] {
             let block = judge_command(&c, cmd).unwrap_or_else(|| panic!("{cmd}"));
             assert_eq!(block.rule, RULE_DESTRUCTIVE, "{cmd}: {block:?}");
@@ -916,6 +1410,31 @@ mod tests {
             "cp a b",
             "git commit -m 'rm -rf /'",
             "find . -name '*.kt' -exec grep -l x {} +",
+            "rm -rf build/*",
+        ] {
+            assert_eq!(judge_command(&c, cmd), None, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn undecidable_targets_are_refused() {
+        let c = ctx(&launcher);
+        for cmd in [
+            "rm -rf $X",
+            "printf x > $OUT",
+            "cd -; ls",
+            "cd \"\"; ls",
+            "eval \"$X\"",
+            "echo x | sh",
+            "echo \"x > f",
+        ] {
+            assert!(judge_command(&c, cmd).is_some(), "{cmd}");
+        }
+        for cmd in [
+            "cat $X",
+            "eval 'echo hi'",
+            "bash <<< 'echo hi'",
+            "echo $(true)",
         ] {
             assert_eq!(judge_command(&c, cmd), None, "{cmd}");
         }

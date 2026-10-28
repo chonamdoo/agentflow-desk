@@ -132,7 +132,7 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
             let bound = bindings
                 .iter()
                 .filter(|b| b.run == r.run)
-                .find(|b| af_boundary::binding::not_live(b, records.as_deref(), r.claim, &common).is_none())
+                .find(|b| af_boundary::binding::not_live(b, records.as_deref(), r.claim, &common, &bindings).is_none())
                 .map(|b| b.session_id.clone());
             let orphan = r.active() && r.claim && bound.is_none();
             let hint = orphan.then(|| {

@@ -25,6 +25,20 @@ use serde_json::{Map, Value};
 /// the message is the field path only.
 pub const SECRET_REFUSAL: &str = "secret_shaped: ";
 
+/// Every free-text field of schema 1, as `(struct, field)` — the fields
+/// [`secret_field`] checks (design §5 enumeration, v2.10.8 all free
+/// `reason`s). A guard compares this list with the schema's String fields.
+pub const FREE_STRING_FIELDS: [(&str, &str); 8] = [
+    ("EvidenceCommand", "argv"),
+    ("EvidenceVerify", "reason"),
+    ("HandoffWritten", "reason"),
+    ("ProfilePolicy", "require_gates_reason"),
+    ("SchemaError", "got"),
+    ("SpecDeltaItem", "requirement_after"),
+    ("SpecDeltaItem", "requirement_before"),
+    ("SpecItem", "requirement"),
+];
+
 /// The redaction marker prefix; a value starting with it is clean.
 pub const REDACTED_PREFIX: &str = "<redacted:";
 
@@ -56,6 +70,15 @@ const SECRET_KEYS: [&str; 12] = [
     "client_secret",
     "private_token",
     "refresh_token",
+];
+
+/// Credential env names without a suffix rule (case-insensitive).
+const SECRET_ENV_NAMES: [&str; 5] = [
+    "pgpassword",
+    "mysql_pwd",
+    "rediscli_auth",
+    "sshpass",
+    "pgpass",
 ];
 
 /// `NAME=value` suffixes (case-insensitive) of credential env names.
@@ -114,7 +137,7 @@ fn token_pattern(text: &str) -> Option<&'static str> {
         return Some("private_key");
     }
     let prefixes: [Prefix; 14] = [
-        ("sk-ant-", alnum_dash_underscore, 20),
+        ("sk-ant-", alnum_dash_underscore, 10),
         ("sk-proj-", alnum_dash_underscore, 20),
         ("sk-", alnum, 20),
         ("ghp_", alnum, 30),
@@ -233,7 +256,9 @@ fn assignment(word: &str) -> Option<(&'static str, usize)> {
                 eq + 1,
             ));
         }
-        if SECRET_NAME_SUFFIXES.iter().any(|s| lower.ends_with(s)) && lower.len() > 4 {
+        if SECRET_ENV_NAMES.contains(&lower.as_str())
+            || (SECRET_NAME_SUFFIXES.iter().any(|s| lower.ends_with(s)) && lower.len() > 4)
+        {
             return Some(("env_secret", eq + 1));
         }
     }
@@ -326,33 +351,94 @@ fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-fn attached_password(argv: &[String], index: usize) -> bool {
-    let word = &argv[index];
-    index > 0
-        && argv
-            .first()
-            .is_some_and(|c| ATTACHED_PASSWORD_COMMANDS.contains(&basename(c)))
-        && word.len() > 2
-        && word.starts_with("-p")
-        && !word.starts_with("--")
-        && !redacted(&word[2..])
+const SEPARATORS: [&str; 6] = [";", "&&", "||", "|", "&", "|&"];
+
+fn bare_word(word: &str) -> &str {
+    word.trim_matches(|c| matches!(c, '\'' | '"' | '(' | ')'))
+}
+
+/// `(word index, inner index)` of every word in execution order: an element
+/// holding whitespace (`bash -c 'mysql -p…'`) contributes its inner words.
+fn flat(argv: &[String]) -> Vec<(usize, Option<usize>, &str)> {
+    let mut out = Vec::new();
+    for (i, word) in argv.iter().enumerate() {
+        if word.contains(char::is_whitespace) {
+            for (k, inner) in word.split_whitespace().enumerate() {
+                out.push((i, Some(k), inner));
+            }
+        } else {
+            out.push((i, None, word.as_str()));
+        }
+    }
+    out
+}
+
+/// Indices of argv elements carrying a MySQL-family attached `-p<x>`: the
+/// command is found behind wrappers and inside `sh -c` text — any word whose
+/// basename is a MySQL client opens the context, a separator closes it.
+fn attached_passwords(argv: &[String]) -> Vec<(usize, bool)> {
+    let mut out = Vec::new();
+    let mut in_mysql = false;
+    for (index, inner, word) in flat(argv) {
+        let word = bare_word(word);
+        if SEPARATORS.contains(&word) || word.ends_with(';') {
+            in_mysql = false;
+            continue;
+        }
+        if ATTACHED_PASSWORD_COMMANDS.contains(&basename(word)) {
+            in_mysql = true;
+            continue;
+        }
+        if in_mysql
+            && word.len() > 2
+            && word.starts_with("-p")
+            && !word.starts_with("--")
+            && !redacted(&word[2..])
+        {
+            out.push((index, inner.is_none()));
+        }
+    }
+    out
+}
+
+/// `-u user:pass` / `--user user:pass` / `--user=user:pass`.
+fn basic_auth(prev: Option<&str>, word: &str) -> bool {
+    let value = match word.strip_prefix("--user=") {
+        Some(v) => v,
+        None if matches!(prev, Some("-u" | "--user")) => word,
+        None => return false,
+    };
+    let value = bare_word(value);
+    value
+        .split_once(':')
+        .is_some_and(|(user, pass)| !user.is_empty() && !clean_value(pass))
 }
 
 /// The first secret-shaped argv element: `(index, kind)`.
 pub fn argv_secret(argv: &[String]) -> Option<(usize, &'static str)> {
+    if let Some((index, _)) = attached_passwords(argv).first() {
+        return Some((*index, "password"));
+    }
     let mut prev: Option<&str> = None;
     for (index, word) in argv.iter().enumerate() {
-        if attached_password(argv, index) {
-            return Some((index, "password"));
+        if basic_auth(prev, word) {
+            return Some((index, "basic_auth"));
         }
         // An element may itself hold several words (`-H 'Authorization: …'`).
         if let Some(kind) = word_secret(prev, word) {
             return Some((index, kind));
         }
-        if let Some((_, kind)) = words_secret(word.split_whitespace())
-            && word.contains(char::is_whitespace)
-        {
-            return Some((index, kind));
+        if word.contains(char::is_whitespace) {
+            let mut inner_prev: Option<&str> = None;
+            for inner in word.split_whitespace() {
+                if basic_auth(inner_prev, inner) {
+                    return Some((index, "basic_auth"));
+                }
+                inner_prev = Some(inner);
+            }
+            if let Some((_, kind)) = words_secret(word.split_whitespace()) {
+                return Some((index, kind));
+            }
         }
         prev = Some(word.as_str());
     }
@@ -369,24 +455,42 @@ fn marker(kind: &str) -> String {
 pub fn redact_argv(argv: &[String]) -> (Vec<String>, bool) {
     let mut out: Vec<String> = argv.to_vec();
     let mut changed = false;
-    // Bounded: every pass redacts at least one element.
-    for _ in 0..=out.len() {
+    // A partial redaction may leave a second secret in the same element, so
+    // the structure-preserving passes are bounded at two per element; any
+    // secret still left after them takes the whole element (never returned).
+    for _ in 0..(2 * out.len() + 2) {
         let Some((index, kind)) = argv_secret(&out) else {
             return (out, changed);
         };
         changed = true;
         let word = out[index].clone();
-        out[index] = if attached_password(&out, index) {
-            format!("-p{}", marker("password"))
-        } else if let Some((akind, value_at)) = assignment(&word)
-            && !word.contains(char::is_whitespace)
-            && word[..value_at].bytes().all(|b| b != b'?' && b != b'&')
-            && !word[..value_at].contains("://")
-        {
-            format!("{}{}", &word[..value_at], marker(akind))
-        } else {
-            marker(kind)
+        let attached = attached_passwords(&out)
+            .iter()
+            .find(|(i, _)| *i == index)
+            .map(|(_, whole)| *whole);
+        out[index] = match attached {
+            Some(true) => format!("-p{}", marker("password")),
+            Some(false) => marker("password"),
+            None => match assignment(&word) {
+                Some((akind, value_at))
+                    if !word.contains(char::is_whitespace)
+                        && word[..value_at].bytes().all(|b| b != b'?' && b != b'&')
+                        && !word[..value_at].contains("://")
+                        && token_pattern(&word[..value_at]).is_none()
+                        && kind != "basic_auth" =>
+                {
+                    format!("{}{}", &word[..value_at], marker(akind))
+                }
+                _ => marker(kind),
+            },
         };
+    }
+    while let Some((index, kind)) = argv_secret(&out) {
+        let whole = marker(kind);
+        if out[index] == whole {
+            break;
+        }
+        out[index] = whole;
     }
     (out, changed)
 }
@@ -431,6 +535,18 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                 if let Some(text) = field(error, "got") {
                     out.push((format!("payload.errors[{i}].got"), text));
                 }
+            }
+        }
+        "bundle.pinned" => {
+            if let Some(text) = payload
+                .get("profile")
+                .and_then(|p| p.get("policy"))
+                .and_then(|p| field(p, "require_gates_reason"))
+            {
+                out.push((
+                    "payload.profile.policy.require_gates_reason".to_string(),
+                    text,
+                ));
             }
         }
         "evidence.verify" | "handoff.written" => {

@@ -87,8 +87,10 @@ pub fn record_line(argv: &[String], fields: Map<String, Value>) -> Vec<u8> {
             return line;
         }
         truncated = true;
+        // A cut word is MAX_WORD chars with its ellipsis, so it never
+        // qualifies again: every pass strictly shrinks the line.
         if let Some(long) = words.iter().position(|w| w.chars().count() > MAX_WORD) {
-            let cut: String = words[long].chars().take(MAX_WORD).collect();
+            let cut: String = words[long].chars().take(MAX_WORD - 1).collect();
             words[long] = format!("{cut}…");
         } else if words.len() > 1 {
             words.pop();
@@ -144,5 +146,18 @@ mod tests {
         assert!(!String::from_utf8_lossy(&line).contains("hunter2"));
         let sha = af_core::ledger::sha256_hex(&serde_json::to_vec(&argv).unwrap());
         assert_eq!(value["argv_sha256"], json!(sha));
+    }
+
+    #[test]
+    fn several_long_words_terminate() {
+        let argv: Vec<String> = vec![
+            "echo".into(),
+            "a".repeat(5000),
+            "b".repeat(5000),
+            "c".repeat(5000),
+        ];
+        let line = record_line(&argv, Map::new());
+        assert!(line.len() <= MAX_LINE);
+        assert!(serde_json::from_slice::<Value>(&line).is_ok());
     }
 }

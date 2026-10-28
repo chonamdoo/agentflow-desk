@@ -71,6 +71,8 @@ pub struct Redirect {
 pub struct Command {
     /// The values of `NAME=value` prefix assignments.
     pub assignments: Vec<Word>,
+    /// Their names, in the same order.
+    pub assignment_names: Vec<String>,
     /// Command name and arguments.
     pub words: Vec<Word>,
     pub redirects: Vec<Redirect>,
@@ -218,6 +220,22 @@ impl<'a> Parser<'a> {
                 return self.next_tok_op();
             }
         }
+        if matches!(c, '<' | '>') && self.peek(1) == Some('(') {
+            // `<(…)` / `>(…)`: a process substitution is a word whose body runs.
+            let start = self.pos;
+            self.pos += 2;
+            let sub = self.sub_script()?;
+            let raw: String = self.chars[start..self.pos.min(self.chars.len())]
+                .iter()
+                .collect();
+            return Ok(Tok::Word(Word {
+                raw,
+                value: String::new(),
+                complete: false,
+                quoted: false,
+                subs: vec![sub],
+            }));
+        }
         if is_op_char(c) {
             return self.next_tok_op();
         }
@@ -363,17 +381,11 @@ impl<'a> Parser<'a> {
                             break;
                         }
                         Some('\\') => {
-                            let n = self.peek(1).unwrap_or('\\');
-                            let decoded = match n {
-                                'n' => '\n',
-                                't' => '\t',
-                                'r' => '\r',
-                                other => other,
-                            };
+                            self.pos += 1;
+                            let decoded = self.ansi_escape()?;
                             if !*dynamic {
-                                out.push(decoded);
+                                out.push_str(&decoded);
                             }
-                            self.pos += 2;
                         }
                         Some(c) => {
                             if !*dynamic {
@@ -424,6 +436,66 @@ impl<'a> Parser<'a> {
             }
         }
         Ok(())
+    }
+
+    /// One `$'…'` escape after its backslash, decoded as bash does.
+    fn ansi_escape(&mut self) -> Result<String, ParseError> {
+        let Some(c) = self.peek(0) else {
+            return Err(ParseError::Unterminated);
+        };
+        self.pos += 1;
+        let hex = |p: &mut Self, max: usize| {
+            let mut value: u32 = 0;
+            let mut n = 0;
+            while n < max
+                && let Some(d) = p.peek(0).and_then(|c| c.to_digit(16))
+            {
+                value = value * 16 + d;
+                p.pos += 1;
+                n += 1;
+            }
+            (n > 0).then_some(value)
+        };
+        let simple = |c: char| -> String { c.to_string() };
+        Ok(match c {
+            'a' => simple('\u{7}'),
+            'b' => simple('\u{8}'),
+            'e' | 'E' => simple('\u{1b}'),
+            'f' => simple('\u{c}'),
+            'n' => simple('\n'),
+            'r' => simple('\r'),
+            't' => simple('\t'),
+            'v' => simple('\u{b}'),
+            '\\' | '\'' | '"' | '?' => simple(c),
+            '0'..='7' => {
+                let mut value = c.to_digit(8).unwrap_or(0);
+                let mut n = 1;
+                while n < 3
+                    && let Some(d) = self.peek(0).and_then(|c| c.to_digit(8))
+                {
+                    value = value * 8 + d;
+                    self.pos += 1;
+                    n += 1;
+                }
+                simple(char::from_u32(value & 0xff).unwrap_or('\u{fffd}'))
+            }
+            'x' => match hex(self, 2) {
+                Some(v) => simple(char::from_u32(v).unwrap_or('\u{fffd}')),
+                None => "\\x".to_owned(),
+            },
+            'u' | 'U' => match hex(self, if c == 'u' { 4 } else { 8 }) {
+                Some(v) => simple(char::from_u32(v).unwrap_or('\u{fffd}')),
+                None => format!("\\{c}"),
+            },
+            'c' => match self.peek(0) {
+                Some(x) => {
+                    self.pos += 1;
+                    simple(char::from_u32(u32::from(x) & 0x1f).unwrap_or('\u{fffd}'))
+                }
+                None => return Err(ParseError::Unterminated),
+            },
+            other => format!("\\{other}"),
+        })
     }
 
     fn dquote(&mut self, word: &mut Word, dynamic: &mut bool) -> Result<(), ParseError> {
@@ -480,6 +552,30 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `{a,b}` / `{a..b}` from the cursor (an unquoted `{`).
+    fn brace_expansion(&self) -> bool {
+        let mut depth = 0;
+        let mut k = 0;
+        let mut seen = false;
+        while let Some(c) = self.peek(k) {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        let body: String = self.chars[self.pos..self.pos + k].iter().collect();
+                        return seen || body.contains("..");
+                    }
+                }
+                ',' if depth == 1 => seen = true,
+                c if c.is_whitespace() || is_op_char(c) || c == '\'' || c == '"' => return false,
+                _ => {}
+            }
+            k += 1;
+        }
+        false
+    }
+
     fn word(&mut self) -> Result<Word, ParseError> {
         let start = self.pos;
         let mut word = Word::default();
@@ -523,6 +619,10 @@ impl<'a> Parser<'a> {
                     dynamic = true;
                 }
                 '*' | '?' | '[' => {
+                    dynamic = true;
+                    self.pos += 1;
+                }
+                '{' if self.brace_expansion() => {
                     dynamic = true;
                     self.pos += 1;
                 }
@@ -656,6 +756,9 @@ impl<'a> Parser<'a> {
                     }
                     if cmd_pos && current.words.is_empty() && is_assignment(&w) {
                         current.assignments.push(assignment_value(&w, self.depth)?);
+                        current
+                            .assignment_names
+                            .push(w.raw[..w.raw.find('=').unwrap_or(0)].to_owned());
                         continue;
                     }
                     current.words.push(w);
@@ -942,6 +1045,24 @@ mod tests {
         assert_eq!(cmds("cat ${x:-\"}\"} && touch f").len(), 2);
         assert_eq!(cmds("echo ok # x y").len(), 1);
         assert_eq!(cmds("echo ok # x y")[0].words.len(), 2);
+    }
+
+    #[test]
+    fn ansi_c_quoting_decodes_like_bash() {
+        let c = &cmds(r"rm $'\x2ftmp\057x' $'\u0041\t\cA'")[0];
+        assert_eq!(c.words[1].value, "/tmp/x");
+        assert!(c.words[1].complete);
+        assert_eq!(c.words[2].value, "A\t\u{1}");
+    }
+
+    #[test]
+    fn process_substitutions_and_braces_are_dynamic_words() {
+        let c = &cmds("diff <(rm -rf x) >(cat) {a,b}/f a{1..3} {x}")[0];
+        assert_eq!(c.words[1].subs.len(), 1);
+        assert_eq!(c.words[2].subs.len(), 1);
+        assert!(!c.words[3].complete && c.words[3].value.is_empty());
+        assert_eq!(c.words[4].value, "a");
+        assert!(c.words[5].complete);
     }
 
     #[test]

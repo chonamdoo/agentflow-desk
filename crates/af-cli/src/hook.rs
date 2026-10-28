@@ -14,8 +14,10 @@
 //!   binding's snapshot; a change is the exit-2 stop notice (K-M6).
 //! - `spool-command-run` (PostToolUse/Failure): one redacted spool line.
 //!
-//! A PreToolUse judge that cannot read its inputs allows (exit 0 + one
-//! stderr line, #203); hooks never write the ledger.
+//! Only an internal judge error allows (exit 0 + one stderr line, #203);
+//! unreadable or damaged inputs are judged — another run's damage is that
+//! run's damage (INV-8), an unreadable binding leaves the session unbound,
+//! an undecidable target is refused (§32.9). Hooks never write the ledger.
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -23,8 +25,10 @@ use std::path::{Path, PathBuf};
 use af_boundary::binding::{self, Binding, Lookup, Superseded};
 use af_boundary::judge::{self, ActiveWs, Ctx, Mode, Protected};
 use af_boundary::shell::{self, Item};
+
+use crate::store::RunDir;
 use af_boundary::snapshot::{self, Git, Sweep};
-use af_boundary::{LIFECYCLE_EXEMPT, PROTECTED_BRANCHES, repo, spool};
+use af_boundary::{LIFECYCLE_EXEMPT, OWN_ABORT, PROTECTED_BRANCHES, repo, spool};
 use af_core::ledger::Record;
 use af_host::Host;
 use af_host::decision::{Verdict, decision_out};
@@ -47,6 +51,63 @@ struct World {
     common: PathBuf,
     runs: Vec<RunInfo>,
     checkouts: Vec<PathBuf>,
+    bindings: Vec<Binding>,
+}
+
+/// Directory entry names (an unreadable directory lists nothing).
+fn names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect()
+}
+
+/// One run's state, read on its own: its damage stays its own (INV-8).
+fn run_info(leader: &Path, common: &Path, run: &str) -> Option<RunInfo> {
+    let claim = std::fs::symlink_metadata(
+        leader
+            .join(".agent-flow")
+            .join("runs")
+            .join(run)
+            .join("active"),
+    )
+    .is_ok();
+    let dir = common.join("agent-flow").join("runs").join(run);
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return claim.then(|| RunInfo {
+            run: run.to_owned(),
+            claim,
+            active: true,
+            records: None,
+            ws: Vec::new(),
+        });
+    }
+    let marker = std::fs::symlink_metadata(dir.join("aborted.json")).is_ok();
+    let bytes = RunDir::open(common, run)
+        .and_then(|d| d.read_ledger())
+        .unwrap_or_default();
+    let read = af_core::read(&bytes, run);
+    let damaged = read.error.is_some();
+    let prefix = read.ledger.records;
+    let active = if damaged {
+        !marker
+    } else {
+        !binding::ended(&prefix)
+    };
+    let ws = binding::live_ws(&prefix)
+        .into_iter()
+        .map(|(name, path)| (name, canonical(Path::new(&path))))
+        .collect();
+    Some(RunInfo {
+        run: run.to_owned(),
+        claim,
+        active,
+        records: (!damaged).then_some(prefix),
+        ws,
+    })
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -59,41 +120,15 @@ impl World {
         let common = PathBuf::from(record.str_at("root", "common_dir").unwrap_or(""));
         let leader = canonical(&leader);
         let common = canonical(&common);
-        let layout = Layout::new(&leader, &common);
-        let states = af_install::active::runs(&leader, &layout.runtime())
-            .map_err(|e| format!("cannot read the runs: {e}"))?;
-        let mut runs = Vec::new();
-        for state in states {
-            let ledger = layout
-                .runtime()
-                .join("runs")
-                .join(&state.run)
-                .join("ledger.jsonl");
-            let read = match af_install::fsutil::read_regular(&ledger) {
-                Ok(Some(bytes)) => Some(af_core::read(&bytes, &state.run)),
-                Ok(None) => None,
-                Err(e) => return Err(format!("cannot read {}: {e}", ledger.display())),
-            };
-            let (records, prefix) = match read {
-                Some(read) => {
-                    let clean = read.error.is_none();
-                    let records = read.ledger.records;
-                    (clean.then(|| records.clone()), records)
-                }
-                None => (None, Vec::new()),
-            };
-            let ws = binding::live_ws(&prefix)
-                .into_iter()
-                .map(|(name, path)| (name, canonical(Path::new(&path))))
-                .collect();
-            runs.push(RunInfo {
-                active: state.active(),
-                claim: state.claim,
-                run: state.run,
-                records,
-                ws,
-            });
-        }
+        let mut ids = names(&leader.join(".agent-flow").join("runs"));
+        ids.extend(names(&common.join("agent-flow").join("runs")));
+        ids.sort();
+        ids.dedup();
+        let runs = ids
+            .iter()
+            .filter_map(|run| run_info(&leader, &common, run))
+            .collect();
+        let bindings = binding::read_all(&leader).unwrap_or_default();
         let checkouts = repo::checkouts(&leader, &common);
         Ok(World {
             record,
@@ -101,6 +136,7 @@ impl World {
             common,
             runs,
             checkouts,
+            bindings,
         })
     }
 
@@ -125,15 +161,21 @@ impl World {
     fn not_live(&self, b: &Binding) -> Option<String> {
         match self.run(&b.run) {
             None => Some(format!("run {} does not exist", b.run)),
-            Some(info) => binding::not_live(b, info.records.as_deref(), info.claim, &self.common),
+            Some(info) => binding::not_live(
+                b,
+                info.records.as_deref(),
+                info.claim,
+                &self.common,
+                &self.bindings,
+            ),
         }
     }
 
     fn live_bindings(&self) -> Vec<Binding> {
-        binding::read_all(&self.leader)
-            .unwrap_or_default()
-            .into_iter()
+        self.bindings
+            .iter()
             .filter(|b| self.not_live(b).is_none())
+            .cloned()
             .collect()
     }
 
@@ -194,19 +236,28 @@ enum Session {
     Unbound,
 }
 
-fn session(world: &World, host: Host, event: &HostEvent) -> Result<Session, String> {
+/// The session's state. An unreadable or untrusted binding is *unbound*
+/// (the protective state), never "no judgement" (§32.9).
+fn session(world: &World, host: Host, event: &HostEvent) -> Session {
     let Some(id) = event.session_id.as_deref() else {
-        return Ok(Session::Unbound);
+        return Session::Unbound;
     };
     match binding::read(&world.leader, host.name(), id) {
-        Err(e) => Err(format!("cannot read the session binding: {e}")),
-        Ok(Lookup::Present(b)) if world.not_live(&b).is_none() => Ok(Session::Bound(b)),
-        Ok(_) => Ok(Session::Unbound),
+        Ok(Lookup::Present(b)) if world.not_live(&b).is_none() => Session::Bound(b),
+        _ => Session::Unbound,
     }
 }
 
+/// The payload cwd, else — on every host — the hook process cwd (#169).
 fn event_cwd(event: &HostEvent) -> Option<PathBuf> {
-    event.cwd.as_deref().map(|c| canonical(Path::new(c)))
+    match event.cwd.as_deref() {
+        Some(c) => Some(canonical(Path::new(c))),
+        None => std::env::current_dir().ok().map(|c| canonical(&c)),
+    }
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
 }
 
 fn checkout_of(world: &World, path: &Path) -> Option<PathBuf> {
@@ -244,10 +295,7 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
     if event.event != EventKind::PreTool {
         return Verdict::Allow;
     }
-    let state = match session(world, host, event) {
-        Ok(s) => s,
-        Err(_) => return Verdict::JudgeError,
-    };
+    let state = session(world, host, event);
     let active = world.active_ws();
     let any_active = world.runs.iter().any(|r| r.active);
     let cwd = event_cwd(event);
@@ -282,7 +330,7 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 protected: all_protected(Some(&ws)),
                 active,
                 cwd,
-                home: std::env::var_os("HOME").map(PathBuf::from),
+                home: home(),
                 launcher: &launcher,
             }
         }
@@ -301,7 +349,7 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 own_runtime: None,
                 active,
                 cwd,
-                home: std::env::var_os("HOME").map(PathBuf::from),
+                home: home(),
                 launcher: &launcher,
             }
         }
@@ -329,20 +377,27 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
     }
 }
 
-/// `git commit|push` on a protected branch of the checkout it really runs in.
-fn protected_branch(world: Option<&World>, event: &HostEvent) -> Verdict {
+/// `git commit|push` on a protected branch of the checkout it really runs in
+/// (the same wrapper/`cd` reading as the boundary judge, #169).
+fn protected_branch(event: &HostEvent) -> Verdict {
     if event.event != EventKind::PreTool || event.tool.class != ToolClass::Command {
         return Verdict::Allow;
     }
     let Some(command) = event.command.as_deref() else {
         return Verdict::Allow;
     };
-    let Ok(script) = shell::parse(command) else {
-        return Verdict::Allow;
+    let never = |_: &str, _: Option<&Path>| false;
+    let ctx = Ctx {
+        mode: Mode::Unbound,
+        own: None,
+        own_runtime: None,
+        protected: Vec::new(),
+        active: Vec::new(),
+        cwd: event_cwd(event),
+        home: home(),
+        launcher: &never,
     };
-    let _ = world;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    match branch_walk(&script, event_cwd(event), home.as_deref(), 0) {
+    match judge::protected_branch(&ctx, command, &branch_of) {
         Some(branch) => Verdict::Block(format!(
             "BLOCKED: 보호 브랜치 '{branch}'에서 직접 커밋/푸시하지 마세요. 작업 worktree(af continue --worktree <int>)에서 하세요."
         )),
@@ -350,9 +405,9 @@ fn protected_branch(world: Option<&World>, event: &HostEvent) -> Verdict {
     }
 }
 
-fn branch_of(dir: &Path, git_dir: Option<PathBuf>) -> Option<String> {
+fn branch_of(dir: &Path, git_dir: Option<&Path>) -> Option<String> {
     let gd = match git_dir {
-        Some(g) => g,
+        Some(g) => g.to_path_buf(),
         None => {
             let top = dir.ancestors().find(|d| d.join(".git").exists())?;
             repo::git_dir(top)?
@@ -361,119 +416,11 @@ fn branch_of(dir: &Path, git_dir: Option<PathBuf>) -> Option<String> {
     let common = repo::common_of(&gd);
     let head = repo::head(&gd, &common)?;
     let name = head.branch?.strip_prefix("refs/heads/")?.to_owned();
-    PROTECTED_BRANCHES.contains(&name.as_str()).then_some(name)
-}
-
-fn branch_walk(
-    script: &shell::Script,
-    cwd: Option<PathBuf>,
-    home: Option<&Path>,
-    depth: usize,
-) -> Option<String> {
-    if depth > shell::MAX_DEPTH {
-        return None;
+    if PROTECTED_BRANCHES.contains(&name.as_str()) {
+        Some(name)
+    } else {
+        None
     }
-    let mut stack = vec![cwd];
-    for item in &script.items {
-        match item {
-            Item::Push => {
-                let top = stack.last().cloned().flatten();
-                stack.push(top);
-            }
-            Item::Pop => {
-                if stack.len() > 1 {
-                    stack.pop();
-                }
-            }
-            Item::Cmd(cmd) => {
-                let cwd = stack.last().cloned().flatten();
-                for w in cmd.words.iter().chain(cmd.assignments.iter()) {
-                    for sub in &w.subs {
-                        if let Some(b) = branch_walk(sub, cwd.clone(), home, depth + 1) {
-                            return Some(b);
-                        }
-                    }
-                }
-                let words: Vec<&str> = cmd
-                    .words
-                    .iter()
-                    .map(|w| w.text().unwrap_or("\u{0}"))
-                    .collect();
-                let mut i = 0;
-                while i < words.len() {
-                    match words[i] {
-                        "env" => {
-                            i += 1;
-                            while i < words.len()
-                                && (words[i].contains('=') || words[i].starts_with('-'))
-                            {
-                                i += 1;
-                            }
-                        }
-                        "command" | "nohup" | "time" | "exec" | "sudo" => i += 1,
-                        _ => break,
-                    }
-                }
-                match words.get(i).copied() {
-                    Some("cd" | "pushd") if i == 0 => {
-                        let next = match cmd.words.get(1) {
-                            None => home.map(Path::to_path_buf),
-                            Some(w) if w.complete => judge::lexical(cwd.as_deref(), &w.value)
-                                .map(|p| canonical(&p))
-                                .filter(|p| p.is_dir()),
-                            _ => None,
-                        };
-                        if let Some(next) = next {
-                            *stack.last_mut().expect("non-empty") = Some(next);
-                        }
-                    }
-                    Some("git") => {
-                        let mut dir = cwd.clone();
-                        let mut git_dir: Option<PathBuf> = None;
-                        let mut k = i + 1;
-                        while k < words.len() {
-                            let t = words[k];
-                            let (opt, inline) = match t.split_once('=') {
-                                Some((o, v)) if o.starts_with("--") => (o, Some(v.to_owned())),
-                                _ => (t, None),
-                            };
-                            match opt {
-                                "-C" | "--git-dir" | "--work-tree" => {
-                                    let value = inline.or_else(|| {
-                                        k += 1;
-                                        words.get(k).map(|s| (*s).to_owned())
-                                    });
-                                    let resolved = value
-                                        .and_then(|v| judge::lexical(dir.as_deref(), &v))
-                                        .map(|p| canonical(&p));
-                                    match opt {
-                                        "-C" | "--work-tree" => {
-                                            if resolved.is_some() {
-                                                dir = resolved;
-                                            }
-                                        }
-                                        _ => git_dir = resolved,
-                                    }
-                                }
-                                "-c" | "--namespace" | "--exec-path" => k += 1,
-                                _ if t.starts_with('-') => {}
-                                _ => break,
-                            }
-                            k += 1;
-                        }
-                        if matches!(words.get(k).copied(), Some("commit" | "push"))
-                            && let Some(dir) = dir
-                            && let Some(branch) = branch_of(&dir, git_dir)
-                        {
-                            return Some(branch);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    None
 }
 
 /// A single simple lifecycle command and its options.
@@ -619,28 +566,48 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
             ws_path.display()
         ));
     };
-    let latest = binding::latest_attempt(records);
-    let own = match binding::read(&world.leader, host.name(), &session_id) {
-        Ok(lookup) => lookup,
-        Err(e) => return fail(format!("cannot read the binding: {e}")),
-    };
-    if let Lookup::Present(b) = &own
+    let own = binding::read(&world.leader, host.name(), &session_id);
+    if let Ok(Lookup::Present(b)) = &own
         && world.not_live(b).is_none()
+        && !(b.run == run && b.ws == ws_name)
     {
-        if b.run == run && b.ws == ws_name {
-            return Verdict::Allow; // idempotent
-        }
         return fail(format!(
             "already bound — this session is bound to run {} ({}); run {run} belongs to a new session \
              (one session does not move between checkouts)",
             b.run, b.ws
         ));
     }
-    let holders: Vec<Binding> = world
-        .live_bindings()
-        .into_iter()
-        .filter(|b| b.run == run && b.ws == ws_name && b.session_id != session_id)
-        .collect();
+    // Check the holder and publish under the run's ledger lock (§32.9).
+    let dir = match RunDir::open(&world.common, &run) {
+        Ok(dir) => dir,
+        Err(e) => return fail(format!("cannot open run {run}: {e}")),
+    };
+    let _lock = match dir.lock() {
+        Ok(lock) => lock,
+        Err(e) => return fail(format!("cannot take the run lock of {run}: {e}")),
+    };
+    let fresh = match dir.read_ledger().map(|b| af_core::read(&b, &run)) {
+        Ok(read) if read.error.is_none() && !binding::ended(&read.ledger.records) => {
+            read.ledger.records
+        }
+        _ => {
+            return fail(format!(
+                "run {run} is not a verified active run of this repository"
+            ));
+        }
+    };
+    let latest = binding::latest_attempt(&fresh);
+    let all = binding::read_all(&world.leader).unwrap_or_default();
+    let owner = binding::owner(&all, &run, &ws_name).cloned();
+    let owner_live = owner.as_ref().is_some_and(|o| {
+        binding::not_live(o, Some(&fresh), info.claim, &world.common, &all).is_none()
+    });
+    let mine = owner.as_ref().is_some_and(|o| {
+        o.session_id == session_id && o.attempt == latest.attempt && o.superseded.is_none()
+    });
+    if mine && owner_live {
+        return Verdict::Allow; // the owner's own call is idempotent
+    }
     if let Some(token) = &takeover_line {
         if !lifecycle.take_over || lifecycle.worktree.as_deref() != Some(ws_name.as_str()) {
             return fail(format!(
@@ -652,20 +619,41 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 "the binding_takeover line does not name the latest take-over attempt of run {run}"
             ));
         }
-    } else if !holders.is_empty() || latest.takeover {
+        if owner
+            .as_ref()
+            .is_some_and(|o| o.attempt >= latest.attempt && o.session_id != session_id)
+        {
+            return fail(format!(
+                "attempt {} of run {run} was already taken over by another session — a take-over reply binds once",
+                latest.attempt
+            ));
+        }
+    } else if latest.takeover {
+        return fail(format!(
+            "attempt {} of run {run} was reserved by a take-over; bind it with the `binding_takeover:` line of that \
+             `continue --take-over`",
+            latest.attempt
+        ));
+    } else if owner_live {
         let lines = unbound_lines(world);
         return fail(format!(
             "{ws_name} is bound to another session — this session stays unbound.{lines}"
         ));
     }
     let now = crate::now_rfc3339();
-    // Integrity first, then the leader snapshot (#100).
+    // Integrity first (above), then the leader snapshot (#100).
     let snapshot = world.snapshot();
-    let all = binding::read_all(&world.leader).unwrap_or_default();
-    for mut old in all.into_iter().filter(|b| {
-        b.run == run && b.ws == ws_name && b.session_id != session_id && b.superseded.is_none()
-    }) {
-        if takeover_line.is_some() && old.attempt < latest.attempt {
+    if takeover_line.is_some() {
+        for mut old in all
+            .iter()
+            .filter(|b| {
+                b.run == run
+                    && b.ws == ws_name
+                    && b.session_id != session_id
+                    && b.superseded.is_none()
+            })
+            .cloned()
+        {
             old.superseded = Some(Superseded {
                 by_attempt: latest.attempt,
                 at: now.clone(),
@@ -675,6 +663,13 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
             }
         }
     }
+    let seq = all
+        .iter()
+        .filter(|b| b.run == run && b.ws == ws_name)
+        .map(|b| b.seq)
+        .max()
+        .unwrap_or(0)
+        + 1;
     let new = Binding {
         schema: binding::SCHEMA,
         host: host.name().to_owned(),
@@ -685,6 +680,7 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         registration,
         attempt: latest.attempt,
         nonce_digest: latest.nonce_digest,
+        seq,
         bound_at: now,
         leader_snapshot: snapshot,
         superseded: None,
@@ -703,15 +699,21 @@ fn is_recovery(world: &World, command: &str, cwd: Option<&Path>) -> bool {
     };
     let launcher = world.launcher();
     let mut any = false;
-    for cmd in script.commands() {
+    for item in &script.items {
+        let Item::Cmd(cmd) = item else { return false };
+        if !cmd.redirects.is_empty()
+            || !cmd.assignments.is_empty()
+            || cmd.keyword
+            || cmd.words.iter().any(|w| !w.complete || !w.subs.is_empty())
+        {
+            return false;
+        }
         let words: Vec<&str> = cmd.words.iter().map(|w| w.value.as_str()).collect();
         let Some(first) = words.first() else {
             return false;
         };
         let verb = words.get(1).copied().unwrap_or("");
-        if !(launcher(first, cwd)
-            && (LIFECYCLE_EXEMPT.contains(&verb) || verb == af_boundary::OWN_ABORT))
-        {
+        if !(launcher(first, cwd) && (LIFECYCLE_EXEMPT.contains(&verb) || verb == OWN_ABORT)) {
             return false;
         }
         any = true;
@@ -735,10 +737,8 @@ fn tripwire(world: &World, host: Host, event: &HostEvent) -> Verdict {
     {
         return Verdict::Allow;
     }
-    let b = match session(world, host, event) {
-        Ok(Session::Bound(b)) => b,
-        Ok(Session::Unbound) => return Verdict::Allow,
-        Err(_) => return Verdict::JudgeError,
+    let Session::Bound(b) = session(world, host, event) else {
+        return Verdict::Allow;
     };
     let now = world.snapshot();
     let findings = snapshot::compare(
@@ -771,21 +771,13 @@ fn spool_hook(world: &World, host: Host, event: &HostEvent) -> Result<(), String
     let Some(command) = event.command.as_deref() else {
         return Ok(());
     };
-    let bound = match session(world, host, event)? {
-        Session::Bound(b) => Some(b),
-        Session::Unbound => None,
+    // Attribution is the binding projection (INV-7(iii)): an unbound session's
+    // command is never written into a ws spool, whatever its cwd says.
+    let Session::Bound(b) = session(world, host, event) else {
+        return Ok(());
     };
-    let ws = match &bound {
-        Some(b) => Some(canonical(Path::new(&b.checkout))),
-        None => event_cwd(event).and_then(|cwd| {
-            world
-                .active_ws()
-                .into_iter()
-                .find(|a| cwd.starts_with(&a.path))
-                .map(|a| a.path)
-        }),
-    };
-    let Some(ws) = ws else { return Ok(()) };
+    let bound = Some(b);
+    let ws = canonical(Path::new(&bound.as_ref().expect("bound").checkout));
     let argv = shell::argv_words(command).unwrap_or_else(|| vec![command.to_owned()]);
     let mut fields = Map::new();
     fields.insert("schema".into(), json!(1));
@@ -886,7 +878,7 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         return (String::new(), 0);
     }
     if name == "guard-protected-branch" {
-        let out = decision_out(host, event.event, &protected_branch(None, &event));
+        let out = decision_out(host, event.event, &protected_branch(&event));
         let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
         return (out.stdout, out.exit_code);
     }
