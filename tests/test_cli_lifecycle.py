@@ -810,3 +810,22 @@ def test_a_wrapped_lifecycle_command_never_leaves_the_session_silently_unbound(a
     status = sh.af(rp, "status", cwd=sh.ws_of(body))
     piped = sh.bind_output(rp, status, "af status | head -5", sh.ws_of(body), "sess-wrapped")
     assert piped.returncode == 0 and piped.stderr == "", piped.stderr
+
+
+def test_continue_and_status_project_whether_the_current_attempt_has_a_bound_session(af_bin: Path, tmp_path: Path):
+    """원장 #291 — 유지(binding은 직접 호출의 출력에서만) / #181 — 유지(차단 0, 표시만) — 설계 §33.8 (2)(2026-10-28, G46): 결속 여부는 binding 로그의 투영이다 — 현재 attempt에 live owner binding이 없으면 `continue`의 `observed.binding`은 `unbound`이고 stderr `binding_hint:` 줄이 감싸지 않은 직접 호출을 안내하며(stdout v1 줄 집합은 닫힌 그대로) `status` run 행도 `binding: unbound`다; 직접 호출로 결속한 뒤에는 `bound`이고 안내 줄이 없다. Decision은 두 경우 같다."""
+    rp, body, result = _started(af_bin, tmp_path)
+    run, ws = body["run"], sh.ws_of(body)
+    before = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert sh.report(before)["observed"]["binding"] == "unbound"
+    hint = [l for l in before.stderr.splitlines() if l.startswith("binding_hint: ")]
+    assert len(hint) == 1 and f"af continue --worktree int-{run}" in hint[0], before.stderr
+    sh.lines(before)  # the v1 stdout line set stays closed (#291)
+    assert _row(sh.af(rp, "status", cwd=rp.leader), run)["binding"] == "unbound"
+    bound = sh.bind_output(rp, result, f"af start --composition {sh.COMPOSITION}", rp.leader, "sess-owner")
+    assert bound.returncode == 0, bound.stderr
+    after = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert sh.report(after)["observed"]["binding"] == "bound"
+    assert not any(l.startswith("binding_hint: ") for l in after.stderr.splitlines())
+    assert _row(sh.af(rp, "status", cwd=rp.leader), run)["binding"] == "bound"
+    assert sh.report(after)["decision"] == sh.report(before)["decision"]

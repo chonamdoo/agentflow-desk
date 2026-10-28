@@ -1057,6 +1057,8 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let records = wr.records.clone();
     let appended = wr.appended.clone();
     wr.release();
+    let binding = binding_state(&w.common, &w.leader, &run, &records);
+    observed.insert("binding".into(), json!(binding));
     let mut body = json!({
         "run": run,
         "decision": decision,
@@ -1086,6 +1088,16 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             .flatten();
         let status = project::status_json(&run, name, &records, &decision, token.as_deref());
         out.push_str(&project::v1_lines(&status));
+        if binding == "unbound" {
+            // §33.8 (2): a session left unbound (no hook, or a wrapped call)
+            // is told here too — this needs no hook to reach it. stderr keeps
+            // the v1 stdout line set closed (#291).
+            eprintln!(
+                "binding_hint: unbound — no session is bound to the current attempt of run {run} \
+                 (hooks not registered, or the lifecycle command was wrapped in a pipe, redirect \
+                 or command list); run `af continue --worktree {name}` as a single direct command"
+            );
+        }
         if let Some(t) = takeover_line {
             out.push_str(&format!("binding_takeover: {t}\n"));
         }
@@ -1146,6 +1158,21 @@ fn layout(path: &Path, leader: &Path, state: Option<&Path>) -> &'static str {
         return "legacy-state";
     }
     "external"
+}
+
+/// Whether the run's current attempt has a live owner binding (§33.8 (2),
+/// G46): a projection of the binding log under the hook's own liveness
+/// rule. Display only — never a `next()` input (INV-1).
+fn binding_state(common: &Path, leader: &Path, run: &str, records: &[Record]) -> &'static str {
+    let all = af_boundary::binding::read_run(common, run);
+    let claim = claim::exists(leader, run);
+    let attempt = af_boundary::binding::latest_attempt(records).attempt;
+    let bound = all.iter().any(|b| {
+        b.run == run
+            && b.attempt == attempt
+            && af_boundary::binding::not_live(b, Some(records), claim, common, &all).is_none()
+    });
+    if bound { "bound" } else { "unbound" }
 }
 
 fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
@@ -1217,6 +1244,7 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         _ => false,
     });
     row["block_count"] = json!(project::block_count(records));
+    row["binding"] = json!(binding_state(&w.common, &w.leader, &view.run, records));
     row["elapsed"] = project::elapsed(records);
     row["kit_version"] = json!({"running": VERSION, "pinned": pinned_kit(records)});
     if view.claim && !view.active {

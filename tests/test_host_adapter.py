@@ -51,9 +51,10 @@ def test_adapter_capabilities_are_declared_per_role(af_bin: Path, tmp_path: Path
         }
     ]
     assert {"pre_tool", "post_tool", "post_tool_failure", "stop", "session_start", "pre_compact"} <= set(
-        claude["events"]
+        claude["events"]["declared"]
     )
-    assert "prompt_submit" not in claude["events"]  # 1b, conditional (R11 D-R19)
+    assert set(claude["events"]["registered"]) <= set(claude["events"]["declared"])
+    assert "prompt_submit" not in claude["events"]["declared"]  # 1b, conditional (R11 D-R19)
     assert claude["command_tools"] == ["Bash"]
     assert claude["inject_render"]["placement"] == "user_message"
     assert claude["usage"] == "transcript"
@@ -70,7 +71,7 @@ def test_adapter_capabilities_are_declared_per_role(af_bin: Path, tmp_path: Path
 
     assert generic["host"] == "generic"
     assert generic["registration"] == []
-    assert generic["events"] == []
+    assert generic["events"] == {"registered": [], "declared": []}
     assert generic["inject_render"]["placement"] == "stdout_path"
     assert generic["usage"] is None
     assert generic["session_id"] is None
@@ -161,3 +162,36 @@ def test_worker_exit_cause_is_normalized_from_result_subtype_and_signal(af_bin: 
         exited["num_turns"],
         exited["duration_api_ms"],
     ) == expected
+
+
+# --- §33.8 hook policy: declarations equal what is registered (G46) -------------------------
+
+import json  # noqa: E402
+
+import start_helpers as sh  # noqa: E402
+
+CLAUDE_EVENT = {"PreToolUse": "pre_tool", "PostToolUse": "post_tool", "PostToolUseFailure": "post_tool_failure",
+                "Stop": "stop", "SessionStart": "session_start", "PreCompact": "pre_compact",
+                "SubagentStart": "subagent_start", "UserPromptSubmit": "prompt_submit"}
+
+
+def test_registered_capability_events_are_exactly_the_installed_hooks(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(등록·선언만으로 관측·전달을 주장하지 않는다) — 설계 §33.8 (3)·§33.1(2026-10-28, G46): `af host capabilities`의 `events.registered`는 설치기가 `.claude/settings.local.json`에 실제로 등록하는 이벤트 집합과 같고, 1a `inject_render.reinject_on`은 빈 목록이다(SessionStart 재주입은 1b `session-render`가 등록할 때 채운다)."""
+    rp = sh.setup(af_bin, tmp_path)
+    settings = json.loads((rp.leader / ".claude" / "settings.local.json").read_text())
+    installed = sorted(CLAUDE_EVENT[e] for e in settings["hooks"])
+    (tmp_path / "caps").mkdir()
+    claude = hc.capabilities(af_bin, tmp_path / "caps", "claude")
+    assert sorted(claude["events"]["registered"]) == installed
+    assert claude["inject_render"]["reinject_on"] == []
+
+
+def test_binding_capabilities_gate_only_the_worker_role(af_bin: Path, tmp_path: Path):
+    """원장 #295 — 유지(session host를 거부하는 등급은 없다) / #291 — 유지(binding은 PostToolUse 출력의 줄 머리에서만) — 설계 §33.8 (1)(2026-10-28, G46): 결속에는 PostToolUse 페이로드의 도구 출력(`post_tool_output`)과 session id(`session_id`)가 필요하므로 둘은 worker 역할의 required다 — 없으면 worker `available: false`; session 역할 required는 빈 목록 그대로다."""
+    claude = hc.capabilities(af_bin, tmp_path, "claude")
+    generic = hc.capabilities(af_bin, tmp_path, "generic")
+    assert {"post_tool_output", "session_id"} <= set(claude["roles"]["worker"]["required"])
+    assert {"post_tool_output", "session_id"} <= set(claude["provides"])
+    assert claude["roles"]["worker"]["available"] is True
+    assert generic["roles"]["worker"]["available"] is False
+    assert claude["roles"]["session"]["required"] == generic["roles"]["session"]["required"] == []
