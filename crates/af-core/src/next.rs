@@ -581,8 +581,38 @@ impl State {
         spec_checked: Option<(SpecCheckResult, Vec<String>)>,
         fuel: u64,
     ) -> Next {
-        let Some(edge) = exp.edge(&node.name, key) else {
-            return Next::just(Decision::Blocked(Blocked::BundleInvalid));
+        let synthetic;
+        let edge = if node.kind == Kind::Done && key == "stale" {
+            // The kind-fixed way back from done (v2.10.14): to the latest
+            // run-scope verify, counted in the round of its `fail` rework.
+            let Some(to) = self
+                .invocations
+                .iter()
+                .rev()
+                .find(|i| exp.node(&i.path).is_some_and(|n| n.kind == Kind::Verify))
+                .map(|i| i.path.clone())
+            else {
+                return Next::just(Decision::Blocked(Blocked::BundleInvalid));
+            };
+            let collector = exp
+                .edges
+                .iter()
+                .find(|e| e.from == to && e.class == Class::Rework)
+                .and_then(|e| e.collector.clone());
+            synthetic = graph::ExpandedEdge {
+                from: node.name.clone(),
+                key: key.to_owned(),
+                to,
+                class: Class::Rework,
+                collector,
+                generated: true,
+            };
+            &synthetic
+        } else {
+            let Some(edge) = exp.edge(&node.name, key) else {
+                return Next::just(Decision::Blocked(Blocked::BundleInvalid));
+            };
+            edge
         };
         if edge.to == BLOCKED {
             return Next::just(Decision::Blocked(Blocked::GraphDeclared {
@@ -1276,6 +1306,33 @@ impl State {
     /// approvals at that sha, integrity, a clean tree, current spec/plan
     /// revs and no pending spec delta.
     fn done_step(&self, policy: &Policy, inv: &Invocation) -> Step {
+        // A new clean commit recorded after done was entered re-enters the
+        // run-scope verify (`stale`, a kind rule like the done premise):
+        // `done_unmet` is re-evaluated, never a dead end (§6·INV-9, v2.10.14
+        // PR #25 review).
+        if let Some((tree_seq, _)) = self.latest_tree()
+            && tree_seq > inv.entered
+        {
+            let tree_key = |r: &Record| match &r.payload {
+                Payload::EvidenceTree(t) => Some((t.sha.clone(), t.tree_hash.clone())),
+                _ => None,
+            };
+            let at_entry = self
+                .records
+                .iter()
+                .filter(|r| r.seq < inv.entered)
+                .rev()
+                .find_map(tree_key);
+            let now = self.records.iter().rev().find_map(tree_key);
+            if at_entry != now {
+                return Step::Emit {
+                    key: "stale",
+                    facts: vec![tree_seq],
+                    adopted: Vec::new(),
+                    spec_checked: None,
+                };
+            }
+        }
         let mut missing: Vec<String> = Vec::new();
         let Some((tree_seq, sha)) = self.latest_tree() else {
             return Step::Block(Blocked::DoneUnmet {
