@@ -150,3 +150,55 @@ fn append_refuses_a_fifo_or_symlinked_runtime_root_like_read_does() {
     fs::remove_dir_all(&common).unwrap();
     fs::remove_dir_all(&elsewhere).unwrap();
 }
+
+#[test]
+fn test_append_all_is_one_cas_for_the_whole_change() {
+    // 원장 해당 없음 — 설계 §6 `stack confirm`(PR 17): 한 미리보기의 여러 op는 한 CAS — 전부 또는 0, 같은 미리보기 digest를 담는다.
+    let common = scratch("append-all");
+    let file = staging::path(&common, Kind::Stacks);
+    let d0 = preview(&common);
+    assert_eq!(
+        staging::append_all(&common, Kind::Stacks, Vec::new(), &d0, digest).unwrap(),
+        Vec::<u64>::new()
+    );
+    assert!(!file.exists());
+    assert_eq!(
+        staging::append_all(
+            &common,
+            Kind::Stacks,
+            vec![entry("a"), entry("b")],
+            &d0,
+            digest
+        )
+        .unwrap(),
+        vec![1, 2]
+    );
+    let read = staging::read(&common, Kind::Stacks).unwrap();
+    assert!(
+        read.entries
+            .iter()
+            .all(|e| e["expected_declaration_digest"] == json!(d0))
+    );
+    let before = fs::read(&file).unwrap();
+    // Stale preview: nothing of the batch lands.
+    assert!(matches!(
+        staging::append_all(
+            &common,
+            Kind::Stacks,
+            vec![entry("c"), entry("d")],
+            &d0,
+            digest
+        ),
+        Err(AppendError::Conflict { .. })
+    ));
+    // One invalid entry: nothing of the batch lands.
+    let mut bad = entry("e");
+    bad.insert("op".into(), json!("apply"));
+    let d1 = preview(&common);
+    assert!(matches!(
+        staging::append_all(&common, Kind::Stacks, vec![entry("c"), bad], &d1, digest),
+        Err(AppendError::Invalid(_))
+    ));
+    assert_eq!(fs::read(&file).unwrap(), before);
+    fs::remove_dir_all(&common).unwrap();
+}

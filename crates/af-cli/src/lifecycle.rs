@@ -986,6 +986,8 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
             .map(|s| (s.id.clone(), json!(s.digest)))
             .collect();
         row["profile_digests"] = Value::Object(digests);
+        // The card line (R15 §2.6, PR 17): pin and ledger facts only.
+        row["stacks_card"] = json!(crate::stack_staging::card(records));
     }
     if let Some((name, path)) = &view.ws {
         let present = af_boundary::repo::registration(&w.common, path).is_some();

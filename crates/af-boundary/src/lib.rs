@@ -34,7 +34,8 @@ pub const PRE_BLOCK_RULES: [&str; 2] = ["destructive_command_reach", "protected_
 /// CLI options that can name a checkout (design §6, #370): classified, and
 /// judged as path literals by the hook / refused for another run inside a
 /// linked worktree by the CLI. Not lifecycle exemptions.
-pub const CHECKOUT_OPTIONS: [&str; 6] = [
+pub const CHECKOUT_OPTIONS: [&str; 7] = [
+    "--provision-root",
     "--root",
     "--run",
     "--run-dir",

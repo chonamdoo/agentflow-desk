@@ -84,12 +84,15 @@ verb. Any other route to the same effect is forbidden.
   `af skill list --node <node>`. Forbidden: editing `team.yaml` or
   `skills.local.yaml` yourself.
 - **C11 confirm or correct the project's stacks**: (1) `af stack detect --json`
-  and `af stack list`; (2) preview with `af stack set <id> --profile <p> --root <path> --dry-run`
-  or `af stack confirm --from-detect --dry-run` and show it as one line;
-  (3) an explicit, reversible request is the approval: run it without
-  `--dry-run` (staged; the current run keeps its pinned stacks); ask the user
-  when a team-wide change or a new custom profile is involved; (4) report
-  with `af stack list`. Forbidden: editing `team.yaml` stacks yourself.
+  and `af stack list`; (2) preview with `af stack set <id> --profile <p> --root <path> --dry-run`,
+  `af stack confirm --from-detect --select <profile>[:<root>] --dry-run` or
+  `af stack remove <id> --dry-run` and show it as one line (stacks before and
+  after, gates), plus warning lines only when there are warnings; (3) an
+  explicit, reversible request is the approval: run it without `--dry-run`
+  (staged; the current run keeps its pinned stacks, the next `af start` pins
+  the change); ask the user when a team-wide change or a new custom profile
+  is involved; (4) report with `af stack list` and `af stack check`.
+  Forbidden: editing `team.yaml` or `stacks.local.yaml` stacks yourself.
 
 When one message carries two classes, record the spec delta first, then the
 plan.
