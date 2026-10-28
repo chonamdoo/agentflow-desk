@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -80,8 +81,13 @@ def test_another_start_leaves_an_interrupted_start_to_abort(af_bin: Path, tmp_pa
     assert [r["run"] for r in _interrupted(rp)] == [row["run"]]
 
 
-def test_abort_leaves_the_spec_of_an_adopted_checkout_in_place(af_bin: Path, tmp_path: Path):
-    """원장 #81 — 유지 — 설계 §6 v2.10.11 3차 리뷰: reuse·사용자 checkout 안은 지우지 않는다 — 중단된 채택 start의 SPEC도 남기고 보고한다(C1)."""
+def _no_rm_hint(body) -> None:
+    text = body if isinstance(body, str) else json.dumps(body)
+    assert not re.search(r"(^|[\s`'\"])rm\s", text), text
+
+
+def test_abort_quarantines_the_spec_of_an_adopted_checkout_and_start_spec_works_again(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지 — 설계 §6·§14.1 v2.10.11 격리 개정·INV-9: 중단된 채택 start의 자기 SPEC(생성 후 digest 일치)은 `abort --run`이 dir-fd rename으로 `.agent-flow/spec.aborted-<run>.md`에 격리 — 그 checkout의 다음 `start --spec`이 통과하고 `rm` 안내는 없다(C1)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
     wt = ih.linked_worktree(rp.leader, tmp_path / "feature", "feature")
     spec = sh.write(tmp_path / "spec.md", sh.SPEC)
@@ -91,8 +97,53 @@ def test_abort_leaves_the_spec_of_an_adopted_checkout_in_place(af_bin: Path, tmp
     [row] = _interrupted(rp)
     closed = sh.af(rp, "abort", "--run", row["run"])
     assert closed.returncode == 0, closed.stdout + closed.stderr
-    assert (wt / ".agent-flow" / "spec.md").read_text() == sh.SPEC
-    assert str(wt / ".agent-flow" / "spec.md") in json.dumps(sh.report(closed)["left"])
+    quarantined = wt / ".agent-flow" / f"spec.aborted-{row['run']}.md"
+    assert not (wt / ".agent-flow" / "spec.md").exists()
+    assert quarantined.read_text() == sh.SPEC
+    assert str(quarantined) in json.dumps(sh.report(closed))
+    _no_rm_hint(sh.report(closed))
+    assert _interrupted(rp) == []
+    sh.ok_start(rp, "--reuse-existing-worktree", "--spec", str(spec), cwd=wt)
+
+
+def test_an_edited_spec_is_kept_and_start_spec_names_a_product_way_forward(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지 — 설계 §6 v2.10.11 격리 개정: 사용자가 고친 SPEC(digest 불일치)은 그대로 두고, 그 checkout의 `start --spec`은 `rm` 없이 제품 경로를 안내한다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    wt = ih.linked_worktree(rp.leader, tmp_path / "feature", "feature")
+    spec = sh.write(tmp_path / "spec.md", sh.SPEC)
+    killed = sh.start(rp, "--reuse-existing-worktree", "--spec", str(spec), cwd=wt,
+                      extra_env={"AF_TEST_START_FAULT": "kill_after_spec"})
+    assert killed.returncode not in (0, 1, 2), killed.returncode
+    [row] = _interrupted(rp)
+    edited = sh.SPEC + "- S9: added by the user (verify: manual)\n"
+    (wt / ".agent-flow" / "spec.md").write_text(edited)
+    closed = sh.af(rp, "abort", "--run", row["run"])
+    assert closed.returncode == 0, closed.stdout + closed.stderr
+    assert (wt / ".agent-flow" / "spec.md").read_text() == edited
+    _no_rm_hint(sh.report(closed))
+    again = sh.start(rp, "--reuse-existing-worktree", "--spec", str(spec), cwd=wt)
+    assert again.returncode in (1, 2)
+    _no_rm_hint(again.stdout + again.stderr)
+    assert "without `--spec`" in again.stdout + again.stderr
+
+
+def test_abort_quarantines_an_unregistered_central_ws_dir(af_bin: Path, tmp_path: Path):
+    """원장 #91·#126 — 유지(작업 보존) — 설계 §6·§14.1 v2.10.11 격리 개정·INV-9: 등록이 없는 비어 있지 않은 자기 central ws 디렉터리는 `<central>/.aborted/<run>-<n>/`로 rename 격리 — 삭제·`rm` 안내 없음."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    killed = sh.start(rp, extra_env={"AF_TEST_START_FAULT": "kill_after_worktree"})
+    assert killed.returncode not in (0, 1, 2)
+    [row] = _interrupted(rp)
+    ws = Path(row["ws"])
+    (ws / ".git").unlink()
+    rp.git("worktree", "prune")
+    (ws / "notes.txt").write_text("user work\n")
+    closed = sh.af(rp, "abort", "--run", row["run"])
+    assert closed.returncode == 0, closed.stdout + closed.stderr
+    assert not ws.exists()
+    [moved] = list((ws.parent / ".aborted").iterdir())
+    assert moved.name.startswith(f"{row['run']}-") and (moved / "notes.txt").read_text() == "user work\n"
+    assert str(moved) in json.dumps(sh.report(closed))
+    _no_rm_hint(sh.report(closed))
     assert _interrupted(rp) == []
 
 
