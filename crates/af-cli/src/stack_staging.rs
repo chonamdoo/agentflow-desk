@@ -877,7 +877,7 @@ fn now_entry(o: &Op, scope: &str) -> Map<String, Value> {
     m.insert("scope".into(), json!(scope));
     m.insert("id".into(), json!(o.id));
     m.insert("stack".into(), o.stack.clone());
-    m.insert("by".into(), json!(principal::derive(false).kind()));
+    m.insert("by".into(), json!(principal::derive().kind()));
     m.insert("ts".into(), json!(crate::now_rfc3339()));
     m
 }

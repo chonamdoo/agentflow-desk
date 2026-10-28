@@ -90,8 +90,8 @@ def test_shipped_yaml_passes_the_strict_loader(af_bin, repo: Path, tmp_path: Pat
     Every embedded ``*.yaml``/``*.yml`` asset loads through the strict loader,
     and every catalog profile also passes the profile schema.
     """
-    # `kit assets --list` is relayed to the installation (design §14.1 v2.10.4).
-    listing = dh.af(af_bin, "kit", "assets", "--list", cwd=ih.install_repo(af_bin, tmp_path / "leader"))
+    # design §14.1 v2.10.4: `kit` is relayed and needs an installation (fixture prep only).
+    listing = dh.af(af_bin, "kit", "assets", "--list", cwd=dh.installed_cwd(af_bin))
     assert listing.returncode == 0, listing.stderr
     shipped = [p for p in listing.stdout.splitlines() if p.endswith((".yaml", ".yml"))]
     assert "profiles/generic.yaml" in shipped

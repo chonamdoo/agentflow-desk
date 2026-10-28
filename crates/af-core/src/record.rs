@@ -376,6 +376,10 @@ pub struct WsIdentity {
     pub entry: String,
     pub dev: u64,
     pub ino: u64,
+    /// The entry's birth time (ns) where the filesystem reports one: an
+    /// inode number reused by a re-created entry is still a new checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btime_ns: Option<u64>,
 }
 
 /// v2.10.10 `bundle.observed`: the state of a run's bundle copy.

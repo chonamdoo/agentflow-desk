@@ -33,6 +33,9 @@ pub struct Word {
     pub quoted: bool,
     /// Command substitutions inside the word (they execute).
     pub subs: Vec<Script>,
+    /// A deliberately obfuscated construct the parser does not reproduce
+    /// (a `$'…\0…'` NUL truncation): the judge treats it as undecidable.
+    pub undecidable: bool,
 }
 
 impl Word {
@@ -234,6 +237,7 @@ impl<'a> Parser<'a> {
                 complete: false,
                 quoted: false,
                 subs: vec![sub],
+                undecidable: false,
             }));
         }
         if is_op_char(c) {
@@ -382,9 +386,15 @@ impl<'a> Parser<'a> {
                         }
                         Some('\\') => {
                             self.pos += 1;
-                            let decoded = self.ansi_escape()?;
-                            if !*dynamic {
-                                out.push_str(&decoded);
+                            match self.ansi_escape()? {
+                                Some(decoded) if !*dynamic => out.push_str(&decoded),
+                                Some(_) => {}
+                                // A NUL escape (bash truncates the word here):
+                                // do not reproduce it — the word is undecidable.
+                                None => {
+                                    word.undecidable = true;
+                                    *dynamic = true;
+                                }
                             }
                         }
                         Some(c) => {
@@ -439,7 +449,8 @@ impl<'a> Parser<'a> {
     }
 
     /// One `$'…'` escape after its backslash, decoded as bash does.
-    fn ansi_escape(&mut self) -> Result<String, ParseError> {
+    /// `Ok(None)` for a NUL escape (bash truncates the word there).
+    fn ansi_escape(&mut self) -> Result<Option<String>, ParseError> {
         let Some(c) = self.peek(0) else {
             return Err(ParseError::Unterminated);
         };
@@ -457,7 +468,7 @@ impl<'a> Parser<'a> {
             (n > 0).then_some(value)
         };
         let simple = |c: char| -> String { c.to_string() };
-        Ok(match c {
+        let decoded = match c {
             'a' => simple('\u{7}'),
             'b' => simple('\u{8}'),
             'e' | 'E' => simple('\u{1b}'),
@@ -495,7 +506,8 @@ impl<'a> Parser<'a> {
                 None => return Err(ParseError::Unterminated),
             },
             other => format!("\\{other}"),
-        })
+        };
+        Ok((decoded != "\u{0}").then_some(decoded))
     }
 
     fn dquote(&mut self, word: &mut Word, dynamic: &mut bool) -> Result<(), ParseError> {
@@ -552,13 +564,25 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// `{a,b}` / `{a..b}` from the cursor (an unquoted `{`).
+    /// `{a,b}` / `{a..b}` from the cursor (a `{`): bash expands it even when
+    /// an element is quoted (`{"a",b}`), so quoted spans are skipped, not a
+    /// stop (#H5). A separator or opener outside a quote ends the scan.
     fn brace_expansion(&self) -> bool {
         let mut depth = 0;
         let mut k = 0;
         let mut seen = false;
         while let Some(c) = self.peek(k) {
             match c {
+                '\'' | '"' => {
+                    k += 1;
+                    while let Some(q) = self.peek(k) {
+                        k += 1;
+                        if q == c {
+                            break;
+                        }
+                    }
+                    continue;
+                }
                 '{' => depth += 1,
                 '}' => {
                     depth -= 1;
@@ -568,7 +592,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 ',' if depth == 1 => seen = true,
-                c if c.is_whitespace() || is_op_char(c) || c == '\'' || c == '"' => return false,
+                c if c.is_whitespace() || is_op_char(c) => return false,
                 _ => {}
             }
             k += 1;

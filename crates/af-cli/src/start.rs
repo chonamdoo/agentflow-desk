@@ -8,20 +8,22 @@
 //! genesis ledger in memory (sealed record by record, so the common secret
 //! check runs before anything exists). Every refusal happens there and
 //! writes nothing (#81). The **write phase** runs under the repository's
-//! `worktree-create.lock`: it creates the int ws in the central root with
-//! `git worktree add -b int-<run> --no-track <path> <base_oid>`, the run
-//! directory (lock, secret, bundle copy, accepted leader snapshot, ledger)
-//! and finally the claim; a failure there rolls back what this call
-//! created and nothing else (a reused checkout is never removed).
+//! `worktree-create.lock`: it undoes interrupted starts, re-checks the
+//! adoption, journals every effect before taking it (`journal`), creates
+//! the int ws in the central root with `git worktree add -b int-<run>
+//! --no-track <path> <base_oid>` (#142), seals the
+//! genesis with the checkout identity, writes the SPEC through directory
+//! fds, the run directory (lock, secret, bundle copy, ledger) and finally
+//! the claim; a failure undoes exactly what the journal names (a reused
+//! checkout is never removed).
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use af_boundary::PROTECTED_BRANCHES;
-use af_boundary::snapshot::Snapshot;
 use af_core::detect::{Confidence, Report};
 use af_decl::profile::Resolved;
 use af_decl::schema::Cx;
@@ -32,6 +34,7 @@ use af_install::kitjson::{Installed, KitRecord};
 use serde_json::{Map, Value, json};
 
 use crate::gitctl::{self, Ctl};
+use crate::journal::{self, Journal};
 use crate::observe;
 use crate::principal::{self, Principal};
 use crate::store::RunDir;
@@ -148,6 +151,20 @@ fn context(opts: &Options) -> R<Ctx> {
             ));
         }
     };
+    // D10 (§13 v2.10.10): `--no-approval` is for a CI principal only.
+    let derived = principal::derive();
+    if opts.no_approval && derived == Principal::Human {
+        return Err(refuse(
+            "no_approval",
+            "--no-approval is for a CI principal (D10); this call comes from a host session or a terminal \
+             — start without it (the human approves at the chat)",
+        ));
+    }
+    let principal = if opts.no_approval {
+        Principal::Ci
+    } else {
+        derived
+    };
     let ctl = Ctl::from_record(&record, &location.common).ok_or_else(|| {
         refuse(
             "installation",
@@ -162,7 +179,7 @@ fn context(opts: &Options) -> R<Ctx> {
         common: location.common,
         record,
         ctl,
-        principal: principal::derive(opts.no_approval),
+        principal,
     })
 }
 
@@ -895,10 +912,16 @@ fn providers(opts: &Options) -> R<Vec<Value>> {
 pub fn parse_spec(text: &str) -> Result<Vec<Value>, String> {
     let mut items: Vec<Value> = Vec::new();
     for (n, line) in text.lines().enumerate() {
-        let Some(rest) = line.strip_prefix("- ") else {
-            continue;
-        };
         let at = n + 1;
+        // §6 v2.10.10: item lines, blank lines and `#` lines only.
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("- ") else {
+            return Err(format!(
+                "line {at}: not a SPEC item (`- <id>: <requirement> (verify: …)`), a blank line or a `#` line"
+            ));
+        };
         let bad = || {
             format!(
                 "line {at}: a SPEC item is `- <id>: <requirement> (verify: test|symbol <target> | manual)`"
@@ -1175,7 +1198,14 @@ fn repository_checks(ctx: &Ctx) -> R<()> {
         .ctl
         .observe(
             &ctx.leader,
-            &["config", "--file", &config_arg, "--list", "-z"],
+            &[
+                "config",
+                "--file",
+                &config_arg,
+                "--includes",
+                "--list",
+                "-z",
+            ],
         )
         .map_err(git_refusal)?;
     for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -1194,6 +1224,11 @@ fn repository_checks(ctx: &Ctx) -> R<()> {
             }
             "core.fsmonitor" if !falsy(value) && !value.eq_ignore_ascii_case("true") => {
                 Some("core.fsmonitor names an executable")
+            }
+            // §7.1 (2) v2.10.10: an include brings config the check did not
+            // read as the repository's own — refused outright (B1).
+            k if k.starts_with("include.") || k.starts_with("includeif.") => {
+                Some("the repository config includes another config file")
             }
             k if EXECUTABLE_KEYS.contains(&k) => Some("the repository config names an executable"),
             k if (k.starts_with("filter.")
@@ -1297,14 +1332,63 @@ fn check_state_root(state: &Path, repo_id: &str) -> R<()> {
     Ok(())
 }
 
-/// The repository id: the identity of the common dir (its inode and path),
-/// not a name (#140).
-pub fn repo_id(common: &Path) -> String {
-    let (dev, ino) = fs::metadata(common).map_or((0, 0), |m| (m.dev(), m.ino()));
-    let digest = af_core::ledger::sha256_hex(
-        format!("{}\0{dev}\0{ino}", common.to_string_lossy()).as_bytes(),
-    );
-    digest[..16].to_owned()
+/// The repository id (§3 v2.10.10, #140): a UUIDv7 created once in
+/// `<common>/agent-flow/repo-id` (`O_EXCL` temporary + hard link: the first
+/// writer wins, a crash leaves either nothing or the whole id) and never
+/// derived from a path or an inode. A malformed id is an error
+/// (`InvalidData`), never replaced.
+pub fn repo_id(common: &Path) -> io::Result<String> {
+    let runtime = common.join("agent-flow");
+    let path = runtime.join("repo-id");
+    let read = |path: &Path| -> io::Result<String> {
+        let bytes = af_install::fsutil::read_regular(path)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "repo-id vanished"))?;
+        let text = String::from_utf8(bytes).unwrap_or_default();
+        let id = text.strip_suffix('\n').unwrap_or(&text);
+        if crate::runsel::is_uuidv7(id) {
+            Ok(id.to_owned())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} is not a UUIDv7 repository id", path.display()),
+            ))
+        }
+    };
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return read(&path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    match fs::create_dir(&runtime) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let id = uuidv7()?;
+    let tmp = runtime.join(format!(".repo-id.tmp-{}-{}", std::process::id(), nonce()?));
+    let result = (|| -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o644)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+            .open(&tmp)?;
+        file.write_all(format!("{id}\n").as_bytes())?;
+        file.sync_all()?;
+        match fs::hard_link(&tmp, &path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        if let Ok(d) = fs::File::open(&runtime) {
+            let _ = d.sync_all();
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&tmp);
+    result?;
+    read(&path)
 }
 
 // --- ids, records ------------------------------------------------------------------------------
@@ -1603,11 +1687,10 @@ struct Plan {
     branch: String,
     state: PathBuf,
     repo_id: String,
-    genesis: Vec<u8>,
+    records: Vec<Map<String, Value>>,
     secret: String,
     composition: &'static [u8],
     skill_copies: Vec<(String, Vec<u8>)>,
-    baseline: Snapshot,
     spec: Option<Vec<u8>>,
     carry: Vec<String>,
     report: Value,
@@ -1996,7 +2079,16 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
 
     // The state root and the workspace path.
     let state = state_root()?;
-    let repo_id = repo_id(&ctx.common);
+    let repo_id = repo_id(&ctx.common).map_err(|e| Refusal {
+        rc: if e.kind() == io::ErrorKind::InvalidData {
+            2
+        } else {
+            1
+        },
+        code: "repo_id",
+        message: format!("the repository id: {e} (it is created once and never replaced)"),
+        extra: Map::new(),
+    })?;
     check_state_root(&state, &repo_id)?;
     let run = uuidv7().map_err(|e| fail("io", format!("random: {e}")))?;
     let ws_name = format!("int-{run}");
@@ -2111,6 +2203,10 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "security_digest": measured.snapshot.security,
         "base_selected_by": base.selected_by,
     });
+    if opts.no_approval {
+        // D10: the run's principal is pinned; no later session approves for it.
+        created["principal"] = json!("ci");
+    }
     if created["providers"].is_null() {
         created["providers"] = json!([]);
     }
@@ -2176,7 +2272,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         Some(TASK),
         Some(1),
     ));
-    let genesis = seal_all(&run, records).map_err(|why| {
+    let genesis = seal_all(&run, records.clone()).map_err(|why| {
         if why.starts_with(af_core::secret::SECRET_REFUSAL) {
             refuse("secret_shaped", format!("{why} — nothing was recorded"))
         } else {
@@ -2219,11 +2315,10 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         branch,
         state,
         repo_id,
-        genesis,
+        records,
         secret,
         composition: comp.bytes,
         skill_copies: overlay.copies,
-        baseline: measured.snapshot,
         spec: spec_bytes,
         carry,
         report,
@@ -2265,78 +2360,182 @@ pub fn host_cost_call(attempt: u64) -> Value {
     })
 }
 
-/// What the write phase created, for the rollback.
-#[derive(Default)]
-struct Made {
-    dirs: Vec<PathBuf>,
-    worktree: bool,
-    run_dir: bool,
-    claim: bool,
+/// The fault seam of the write phase (design §19 T3 kill-injection seam):
+/// `AF_TEST_START_FAULT=<step>` makes `start` fail or die at that step.
+fn fault(step: &str) -> bool {
+    std::env::var("AF_TEST_START_FAULT").is_ok_and(|v| v == step)
 }
 
-fn make_dir(path: &Path, made: &mut Made) -> io::Result<()> {
+fn injected(step: &str) -> Refusal {
+    fail("injected", format!("AF_TEST_START_FAULT={step}"))
+}
+
+fn make_dir(path: &Path, journal: &mut Journal, common: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(()),
         Err(_) => {
+            journal.dirs.push(path.to_string_lossy().into_owned());
+            journal.save(common)?;
             fs::create_dir(path)?;
-            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
-            made.dirs.push(path.to_path_buf());
-            Ok(())
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))
         }
     }
 }
 
-fn rollback(ctx: &Ctx, plan: &Plan, made: &Made) {
-    if made.claim {
-        let _ = claim::release(&ctx.leader, &plan.run);
-    }
-    if made.run_dir {
-        let _ = fs::remove_dir_all(ctx.common.join("agent-flow").join("runs").join(&plan.run));
-    }
-    if made.worktree && !plan.reuse {
-        // Only the checkout this call registered, by its registry path (#129).
-        let registered = gitctl::worktrees(&ctx.ctl, &ctx.leader)
-            .map(|list| {
-                list.iter()
-                    .any(|r| canonical(&r.path) == canonical(&plan.ws_path))
-            })
-            .unwrap_or(false);
-        if registered {
-            let path = plan.ws_path.to_string_lossy().into_owned();
-            let _ = ctx
-                .ctl
-                .mutate(&ctx.leader, &["worktree", "remove", "--force", "--", &path]);
-            let short = plan.branch.trim_start_matches("refs/heads/").to_owned();
-            let _ = ctx.ctl.mutate(&ctx.leader, &["branch", "-D", "--", &short]);
-        }
-    }
-    for dir in made.dirs.iter().rev() {
-        let _ = fs::remove_dir(dir);
-    }
-}
-
-fn write(ctx: &Ctx, plan: &Plan, made: &mut Made) -> R<Value> {
+/// Write the SPEC into the int ws through directory fds (§6 v2.10.10,
+/// Codex 1): `<ws>/.agent-flow` opened `O_NOFOLLOW|O_DIRECTORY` (made when
+/// absent), `spec.md` created `O_EXCL|O_NOFOLLOW` — a symlinked component
+/// is refused, never followed (INV-3).
+fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, common: &Path) -> R<()> {
+    use rustix::fs::{Mode, OFlags};
     let io_fail = |what: &str, e: io::Error| fail("io", format!("{what}: {e}"));
+    let dir_flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+    let root = rustix::fs::open(ws, dir_flags, Mode::empty())
+        .map_err(|e| io_fail(&ws.display().to_string(), e.into()))?;
+    let unsafe_dir = |e: rustix::io::Errno| {
+        refuse(
+            "unsafe_path",
+            format!(
+                "{}/.agent-flow is not a real directory ({e}); the SPEC is never written through a symlink",
+                ws.display()
+            ),
+        )
+    };
+    let agent_flow = match rustix::fs::openat(&root, ".agent-flow", dir_flags, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => {
+            journal.agent_flow_dir = true;
+            journal
+                .save(common)
+                .map_err(|e| io_fail("start journal", e))?;
+            rustix::fs::mkdirat(&root, ".agent-flow", Mode::from_raw_mode(0o755))
+                .map_err(|e| io_fail(".agent-flow", e.into()))?;
+            rustix::fs::openat(&root, ".agent-flow", dir_flags, Mode::empty())
+                .map_err(unsafe_dir)?
+        }
+        Err(e) => return Err(unsafe_dir(e)),
+    };
+    journal.spec_digest = Some(af_core::ledger::sha256_hex(spec));
+    journal
+        .save(common)
+        .map_err(|e| io_fail("start journal", e))?;
+    let fd = match rustix::fs::openat(
+        &agent_flow,
+        "spec.md",
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o644),
+    ) {
+        Ok(fd) => fd,
+        Err(e) => {
+            // Not ours: the undo must not remove it.
+            journal.spec_digest = None;
+            journal
+                .save(common)
+                .map_err(|e| io_fail("start journal", e))?;
+            return Err(if e == rustix::io::Errno::EXIST {
+                fail(
+                    "io",
+                    format!("{}/.agent-flow/spec.md already exists", ws.display()),
+                )
+            } else {
+                unsafe_dir(e)
+            });
+        }
+    };
+    let mut file = fs::File::from(fd);
+    file.write_all(spec)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| io_fail(".agent-flow/spec.md", e))
+}
+
+/// The adoption check again, under the creation lock (Codex 3): two starts
+/// racing for one checkout adopt it once.
+fn recheck_adoption(ctx: &Ctx, plan: &Plan) -> R<()> {
+    if !plan.reuse {
+        return Ok(());
+    }
+    let views = crate::runsel::all(&ctx.leader, &ctx.common);
+    if let Some(owner) = crate::runsel::by_checkout(&views, &plan.ws_path) {
+        return Err(refuse(
+            "owned_by_run",
+            format!(
+                "{} is the integration workspace of run {}",
+                plan.ws_path.display(),
+                owner.run
+            ),
+        ));
+    }
+    if let Some(active) = views.iter().find(|v| v.active) {
+        return Err(refuse(
+            "active_run",
+            format!(
+                "a checkout is not adopted while a run is active (#152): {} — end it first (`af abort --run <id>`)",
+                active.run
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// The write phase: under the creation lock, interrupted starts are undone,
+/// the adoption is re-checked, and every effect is journaled before it is
+/// taken. Returns the setup report and the sealed genesis ledger.
+fn write(ctx: &Ctx, plan: &Plan) -> R<(Value, Vec<u8>)> {
+    let io_fail = |what: &str, e: io::Error| fail("io", format!("{what}: {e}"));
+    if fault("delay_before_write") {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
     // Serialize workspace creation of the repository (T6).
-    let lock_path = ctx.common.join("agent-flow").join("worktree-create.lock");
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&lock_path)
+        .open(journal::lock_path(&ctx.common))
         .map_err(|e| io_fail("worktree-create.lock", e))?;
     lock.lock()
         .map_err(|e| io_fail("worktree-create.lock", e))?;
+    journal::recover(&ctx.ctl, &ctx.leader, &ctx.common).map_err(|e| fail("start_journal", e))?;
+    recheck_adoption(ctx, plan)?;
+    let mut j = Journal {
+        run: plan.run.clone(),
+        ws_name: plan.ws_name.clone(),
+        ws: plan.ws_path.to_string_lossy().into_owned(),
+        branch: plan.branch.clone(),
+        base: plan.base.clone(),
+        reuse: plan.reuse,
+        ..Journal::default()
+    };
+    j.save(&ctx.common)
+        .map_err(|e| io_fail("start journal", e))?;
+    let result = write_journaled(ctx, plan, &mut j);
+    if result.is_err() {
+        // Undo exactly what the journal names; a partial undo keeps the
+        // journal for the next start (resume-closed).
+        let _ = j.undo(&ctx.ctl, &ctx.leader, &ctx.common);
+    } else {
+        j.finish(&ctx.common)
+            .map_err(|e| io_fail("start journal", e))?;
+    }
+    drop(lock);
+    result
+}
+
+fn write_journaled(ctx: &Ctx, plan: &Plan, j: &mut Journal) -> R<(Value, Vec<u8>)> {
+    let io_fail = |what: &str, e: io::Error| fail("io", format!("{what}: {e}"));
+    let common = &ctx.common;
     if !plan.reuse {
         // The state root's ancestors are the user's (`~/.local/state`), made like XDG does.
         if let Some(parent) = plan.state.parent() {
             fs::create_dir_all(parent).map_err(|e| io_fail("state root", e))?;
         }
-        make_dir(&plan.state, made).map_err(|e| io_fail("state root", e))?;
-        make_dir(&plan.state.join("worktrees"), made).map_err(|e| io_fail("state root", e))?;
-        make_dir(&plan.state.join("worktrees").join(&plan.repo_id), made)
-            .map_err(|e| io_fail("state root", e))?;
+        for d in [
+            plan.state.clone(),
+            plan.state.join("worktrees"),
+            plan.state.join("worktrees").join(&plan.repo_id),
+        ] {
+            make_dir(&d, j, common).map_err(|e| io_fail("state root", e))?;
+        }
         check_state_root(&plan.state, &plan.repo_id)?;
         if fs::symlink_metadata(&plan.ws_path).is_ok() {
             return Err(fail(
@@ -2344,8 +2543,13 @@ fn write(ctx: &Ctx, plan: &Plan, made: &mut Made) -> R<Value> {
                 format!("{} already exists", plan.ws_path.display()),
             ));
         }
+        // `git worktree add -b` makes the branch and the checkout (#142);
+        // both intents are journaled first, so the undo deletes the branch
+        // whether or not a checkout got registered (B5).
         let path = plan.ws_path.to_string_lossy().into_owned();
-        made.worktree = true;
+        j.branch_created = true;
+        j.worktree_added = true;
+        j.save(common).map_err(|e| io_fail("start journal", e))?;
         ctx.ctl
             .mutate(
                 &ctx.leader,
@@ -2360,31 +2564,51 @@ fn write(ctx: &Ctx, plan: &Plan, made: &mut Made) -> R<Value> {
                 ],
             )
             .map_err(|e| fail("git_unavailable", format!("git worktree add: {e}")))?;
+        if fault("fail_after_branch") {
+            return Err(injected("fail_after_branch"));
+        }
+        if fault("kill_after_worktree") {
+            std::process::abort();
+        }
     }
-    let registration =
-        af_boundary::repo::registration(&ctx.common, &plan.ws_path).ok_or_else(|| {
-            fail(
-                "io",
-                format!("{} is not a registered worktree", plan.ws_path.display()),
-            )
-        })?;
+    let registration = af_boundary::repo::registration(common, &plan.ws_path).ok_or_else(|| {
+        fail(
+            "io",
+            format!("{} is not a registered worktree", plan.ws_path.display()),
+        )
+    })?;
+    // The genesis ledger, with the checkout identity `ws.allocated` records
+    // (v2.10.10 §5: the claim projects it).
+    let mut records = plan.records.clone();
+    for r in &mut records {
+        if r.get("type") == Some(&json!("ws.allocated")) {
+            let mut identity = json!({
+                "entry": registration.entry, "dev": registration.dev, "ino": registration.ino,
+            });
+            if let Some(btime) = registration.btime_ns {
+                identity["btime_ns"] = json!(btime);
+            }
+            r["payload"]["identity"] = identity;
+        }
+    }
+    let genesis = seal_all(&plan.run, records).map_err(|why| {
+        fail(
+            "internal",
+            format!("the genesis ledger does not seal: {why}"),
+        )
+    })?;
     let setup = if plan.reuse {
         json!({"copied": [], "skipped": []})
     } else {
         carry(&ctx.leader, &plan.ws_path, &plan.carry)
     };
     if let Some(spec) = &plan.spec {
-        let dir = plan.ws_path.join(".agent-flow");
-        fs::create_dir_all(&dir).map_err(|e| io_fail(".agent-flow/spec.md", e))?;
-        let target = dir.join("spec.md");
-        if fs::symlink_metadata(&target).is_ok() {
-            return Err(fail("io", format!("{} already exists", target.display())));
-        }
-        fs::write(&target, spec).map_err(|e| io_fail(".agent-flow/spec.md", e))?;
+        write_spec(&plan.ws_path, spec, j, common)?;
     }
-    // The run directory: lock, secret, bundle copy, accepted snapshot, ledger.
-    let dir = RunDir::create(&ctx.common, &plan.run).map_err(|e| io_fail("run directory", e))?;
-    made.run_dir = true;
+    // The run directory: lock, secret, bundle copy, ledger.
+    j.run_dir = true;
+    j.save(common).map_err(|e| io_fail("start journal", e))?;
+    let dir = RunDir::create(common, &plan.run).map_err(|e| io_fail("run directory", e))?;
     let run_lock = dir.lock().map_err(|e| io_fail("run lock", e))?;
     dir.write_sidecar(&run_lock, "secret", plan.secret.as_bytes())
         .map_err(|e| io_fail("run secret", e))?;
@@ -2394,23 +2618,23 @@ fn write(ctx: &Ctx, plan: &Plan, made: &mut Made) -> R<Value> {
         dir.write_in(&run_lock, "bundle", name, bytes)
             .map_err(|e| io_fail("bundle copy", e))?;
     }
-    let baseline = serde_json::to_vec(&plan.baseline).expect("snapshot serialises");
-    dir.write_in(&run_lock, observe::SIDECAR_DIR, "1.json", &baseline)
-        .map_err(|e| io_fail("leader snapshot", e))?;
-    dir.write_genesis(&run_lock, &plan.genesis)
+    dir.write_genesis(&run_lock, &genesis)
         .map_err(|e| io_fail("ledger", e))?;
-    let seq = af_core::read(&plan.genesis, &plan.run)
+    if fault("fail_before_claim") {
+        return Err(injected("fail_before_claim"));
+    }
+    let seq = af_core::read(&genesis, &plan.run)
         .ledger
         .records
         .iter()
         .find(|r| r.kind == "ws.allocated")
         .map_or(0, |r| r.seq);
     let bytes = claim::body(&plan.run, &plan.ws_name, &plan.ws_path, &registration, seq);
-    made.claim = true;
+    j.claim = true;
+    j.save(common).map_err(|e| io_fail("start journal", e))?;
     claim::publish(&ctx.leader, &plan.run, &bytes).map_err(|e| io_fail("claim", e))?;
     drop(run_lock);
-    drop(lock);
-    Ok(setup)
+    Ok((setup, genesis))
 }
 
 pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
@@ -2418,17 +2642,10 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     let outcome = (|| -> R<(String, u8)> {
         let ctx = context(&opts)?;
         let plan = plan(&opts, &ctx)?;
-        let mut made = Made::default();
-        let setup = match write(&ctx, &plan, &mut made) {
-            Ok(setup) => setup,
-            Err(e) => {
-                rollback(&ctx, &plan, &made);
-                return Err(e);
-            }
-        };
+        let (setup, genesis) = write(&ctx, &plan)?;
         let mut report = plan.report.clone();
         report["setup"] = setup;
-        let read = af_core::read(&plan.genesis, &plan.run);
+        let read = af_core::read(&genesis, &plan.run);
         let decision = af_core::decide_read(&read);
         report["decision"] = serde_json::to_value(&decision).expect("serialises");
         let status = project::status_json(
@@ -2479,6 +2696,8 @@ mod tests {
             "- S1: a (verify: oracle x)\n",
             "- S1: a (verify: manual)\n- S1: b (verify: manual)\n",
             "",
+            "prose\n- S1: a (verify: manual)\n",
+            "- S1: a (verify: manual)\n  - S2: b (verify: manual)\n",
         ] {
             assert!(parse_spec(bad).is_err(), "{bad:?}");
         }

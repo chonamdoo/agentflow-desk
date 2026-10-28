@@ -7,11 +7,12 @@
 //! lines), `continue` (observation, take-over, approval, stale lock — render
 //! arrives with the interpreter PR), `abort`,
 //! `install` (also `run install` and the `af <dir>` shorthand),
-//! `plan schema`, `handoff schema`, the five registered `hook <name>` entry
-//! points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
-//! read-only host adapter views `af host …` (design §8.2), declaration
-//! views `af decl check|profile|stacks` (design §6 G-P15), `stack detect`
-//! (design §7.1) and `stack list|check|confirm|set|remove` (PR 17). Arguments match
+//! `plan schema`, `handoff schema`, `stack detect`, the read-only declaration views
+//! `af decl check|profile|stacks` (design §6 G-P15), the five registered `hook <name>`
+//! entry points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
+//! read-only host adapter views `af host …` (design §8.2) and `sandbox
+//! probe|exec` (PR 8, relayed like every non-self-handled command), and
+//! `stack list|check|confirm|set|remove` (PR 17). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -27,11 +28,13 @@ mod decl;
 mod gitctl;
 mod hook;
 mod host;
+mod journal;
 mod lifecycle;
 mod observe;
 mod principal;
 mod project;
 mod runsel;
+mod sandbox_cmd;
 mod stack;
 mod stack_staging;
 mod start;
@@ -66,12 +69,13 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
                      | af decl stacks | af stack detect [--json] [--max-depth N] \
+                     | af sandbox probe | af sandbox exec ... \
                      | af stack list [--run <uuidv7>] [--json] | af stack check \
                      | af stack confirm|set|remove … [--dry-run]";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 35] = [
+const KNOWN: [&str; 36] = [
     "abort",
     "boundary",
     "cancel",
@@ -96,6 +100,7 @@ const KNOWN: [&str; 35] = [
     "replay",
     "run",
     "run-tasks",
+    "sandbox",
     "skill",
     "spec",
     "stack",
@@ -110,9 +115,9 @@ const KNOWN: [&str; 35] = [
 ];
 
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
-/// read-only adapter view (design §8.2) and `decl` the read-only declaration
-/// view (design §6 G-P15): pure functions of their input, like `boundary`.
-const SELF_HANDLED: [&str; 8] = [
+/// read-only adapter view (design §8.2): a pure function of its input, like
+/// `boundary`.
+const SELF_HANDLED: [&str; 7] = [
     "--version",
     "install",
     "uninstall",
@@ -120,7 +125,6 @@ const SELF_HANDLED: [&str; 8] = [
     "help",
     "boundary",
     "host",
-    "decl",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -143,14 +147,14 @@ enum Command {
     Replay(String),
     Start(Vec<String>),
     Continue(lifecycle::ContinueOpts),
+    Decl(decl::DeclCommand),
     Abort(lifecycle::Select),
     Install(Vec<String>),
     Status(lifecycle::Select),
     Schema(&'static str),
     Hook(String, Option<String>),
-    Host(host::HostCommand),
-    Decl(decl::DeclCommand),
     StackDetect(Vec<String>),
+    Host(host::HostCommand),
     Stack(Vec<String>),
 }
 
@@ -209,20 +213,20 @@ fn parse(args: &[String]) -> Option<Command> {
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
         ["start", ..] => Some(Command::Start(args[1..].to_vec())),
         ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
+        ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
         ["status", rest @ ..] => lifecycle::parse_status(rest).map(Command::Status),
         ["plan", "schema"] => Some(Command::Schema("plan-submit")),
         ["handoff", "schema"] => Some(Command::Schema("handoff")),
+        ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
         w if is_hook(w) => Some(Command::Hook(
             (*w.get(1)?).to_owned(),
             w.get(3).map(|h| (*h).to_owned()),
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
-        ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
         ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
-        ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         _ => None,
     }
 }
@@ -464,17 +468,26 @@ fn run(command: &Command) -> Outcome {
         Command::Replay(run) => replay(run),
         Command::Start(args) => start::run(args),
         Command::Continue(opts) => lifecycle::continue_cmd(opts),
+        Command::Decl(command) => decl::run(command),
         Command::Abort(sel) => lifecycle::abort_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
         Command::Status(sel) => lifecycle::status_cmd(sel),
         Command::Schema(name) => schema(name),
         Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
-        Command::Host(command) => host::run(command),
-        Command::Decl(command) => decl::run(command),
         Command::StackDetect(args) => stack::detect_command(args),
+        Command::Host(command) => host::run(command),
         Command::Stack(args) => stack_staging::run(args),
         other => Ok((stub(other), 0)),
+    }
+}
+
+fn write_all(stdout: &str, stderr: &str, code: u8) -> ExitCode {
+    let _ = io::stderr().lock().write_all(stderr.as_bytes());
+    let mut out = io::stdout().lock();
+    match out.write_all(stdout.as_bytes()).and_then(|()| out.flush()) {
+        Ok(()) => ExitCode::from(code),
+        Err(_) => ExitCode::from(1),
     }
 }
 
@@ -524,6 +537,19 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+    }
+    if args.first().is_some_and(|word| word == "sandbox") {
+        return match sandbox_cmd::parse(&raw[2..]) {
+            Ok(command) => {
+                let reply = sandbox_cmd::run(command);
+                write_all(&reply.stdout, &reply.stderr, reply.code)
+            }
+            Err(message) => write_all(
+                "",
+                &format!("af: {message}\nusage: {}\n", sandbox_cmd::USAGE),
+                2,
+            ),
+        };
     }
     let Some(command) = parse(&args) else {
         let mut stderr = io::stderr().lock();
@@ -625,6 +651,8 @@ mod tests {
         assert!(!relayable(&words(&["--version"])));
         assert!(relayable(&words(&["status"])));
         assert!(relayable(&words(&["frobnicate"])));
+        assert!(relayable(&words(&["sandbox", "probe"])));
+        assert!(KNOWN.contains(&"sandbox"));
         assert_eq!(HOOK_NAMES.len(), af_install::claude::HOOKS.len());
         for (name, hook) in HOOK_NAMES.iter().zip(af_install::claude::HOOKS.iter()) {
             assert_eq!(*name, hook.name);
