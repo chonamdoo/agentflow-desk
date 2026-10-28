@@ -175,7 +175,10 @@ junit([('test_env', 'passed')])
 """)
     secrets = {"ANTHROPIC_API_KEY": "sk-ant-api03-" + "a" * 40, "OPENAI_API_KEY": "sk-proj-" + "b" * 40,
                "GH_TOKEN": "ghp_" + "c" * 36, "AWS_SECRET_ACCESS_KEY": "d" * 40, "MY_SERVICE_PASSWORD": "hunter2",
-               "LANG": "C.UTF-8"}
+               "LANG": "C.UTF-8",
+               # Not secret-shaped, still outside the allowlist: provider routing and leaked env.
+               "ANTHROPIC_BASE_URL": "https://proxy.invalid", "PYTHONPATH": "/leader/src",
+               "AF_FIXTURE_UNLISTED": "plain"}
     rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script})
     created = sh.one(rp, body["run"], "run.created")
     assert created["cost"] == {"coverage": "controller_spawned_only"}
@@ -187,10 +190,11 @@ junit([('test_env', 'passed')])
     rec = vh.receipt(rp, body)
     out = vh.gate_of(rec, "test")["stdout"]
     env = json.loads(out.split("ENV=", 1)[1].splitlines()[0])
-    for key in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "MY_SERVICE_PASSWORD"):
-        assert key not in env, key
-    for value in secrets.values():
-        if value != "C.UTF-8":
+    for key in secrets:
+        if key != "LANG":
+            assert key not in env, key
+    for key, value in secrets.items():
+        if key != "LANG":
             assert value not in out
     home = env["HOME"]
     # The scratch is a per-verify directory (under the user state root), never
