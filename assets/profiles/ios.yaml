@@ -3,7 +3,6 @@
 # `.agent-flow/profiles/ios.local.yaml`, never in this file: install
 # refreshes it. Reviewer model and effort are not pinned here (#282).
 id: ios
-description: "iOS / Swift package (SwiftPM)."
 branching:
   strategy: trunk
   base: main
