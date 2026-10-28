@@ -7,7 +7,8 @@
 //! `install` (also `run install` and the `af <dir>` shorthand), `status`,
 //! `plan schema`, `handoff schema`, the five registered `hook <name>` entry
 //! points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
-//! read-only host adapter views `af host …` (design §8.2). Arguments match
+//! read-only host adapter views `af host …` (design §8.2) and declaration
+//! views `af decl check|profile|stacks` (design §6 G-P15). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -18,6 +19,7 @@
 //! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
+mod decl;
 mod hook;
 mod host;
 mod store;
@@ -44,17 +46,20 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af plan schema | af handoff schema | af hook <name> [--host <host>] \
                      | af host normalize|capabilities --host <claude|generic> \
                      | af host collect --host <h> [--exit-code N|--signal N] \
-                     | af host transcript --host <h> --transcript <path> --since <t> --until <t>";
+                     | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
+                     | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
+                     | af decl stacks";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 34] = [
+const KNOWN: [&str; 35] = [
     "abort",
     "boundary",
     "cancel",
     "composition",
     "continue",
     "cost",
+    "decl",
     "doctor",
     "export",
     "fsck",
@@ -86,9 +91,9 @@ const KNOWN: [&str; 34] = [
 ];
 
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
-/// read-only adapter view (design §8.2): a pure function of its input, like
-/// `boundary`.
-const SELF_HANDLED: [&str; 7] = [
+/// read-only adapter view (design §8.2) and `decl` the read-only declaration
+/// view (design §6 G-P15): pure functions of their input, like `boundary`.
+const SELF_HANDLED: [&str; 8] = [
     "--version",
     "install",
     "uninstall",
@@ -96,6 +101,7 @@ const SELF_HANDLED: [&str; 7] = [
     "help",
     "boundary",
     "host",
+    "decl",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -123,6 +129,7 @@ enum Command {
     Schema(&'static str),
     Hook(String, Option<String>),
     Host(host::HostCommand),
+    Decl(decl::DeclCommand),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -190,6 +197,7 @@ fn parse(args: &[String]) -> Option<Command> {
             w.get(3).map(|h| (*h).to_owned()),
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
+        ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         _ => None,
     }
 }
@@ -718,6 +726,7 @@ fn run(command: &Command) -> Outcome {
         Command::Schema(name) => schema(name),
         Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
         Command::Host(command) => host::run(command),
+        Command::Decl(command) => decl::run(command),
         other => Ok((stub(other), 0)),
     }
 }

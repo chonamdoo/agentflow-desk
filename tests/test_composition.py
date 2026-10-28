@@ -1,0 +1,100 @@
+"""#300 — the strict YAML loader shared by every declaration file (design §7.1·§10.4, G-P15)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+import decl_helpers as dh
+
+KEY_RULE = "YAML mapping keys must be strings; merges are unsupported"
+
+# (file body, line, message) — the #300 fixture set: duplicate keys at the top
+# and nested, merge, non-string keys (int, null, bool, complex), anchors and
+# aliases, tags, several documents.
+FIXTURES = {
+    "duplicate-top": ("id: probe\ngates: []\nid: probe\n", 3, "duplicate key 'id' (first at line 1)"),
+    "duplicate-nested": (
+        "id: probe\npr:\n  merge_strategy: squash\n  merge_strategy: merge\n", 4,
+        "duplicate key 'merge_strategy' (first at line 3)",
+    ),
+    "merge": ("id: probe\npr:\n  <<: {merge_strategy: squash}\n", 3, KEY_RULE),
+    "int-key": ("id: probe\n1: x\n", 2, KEY_RULE),
+    "null-key": ("id: probe\n~: x\n", 2, KEY_RULE),
+    "bool-key": ("id: probe\ntrue: x\n", 2, KEY_RULE),
+    "complex-key": ("id: probe\n? [a, b]\n: x\n", 2, KEY_RULE),
+    "anchor": ("id: probe\nbranching: &b\n  base: main\npr: *b\n", 2, "anchors and aliases are unsupported"),
+    "tag": ("id: !!str probe\n", 1, "tags are unsupported"),
+    "documents": ("id: probe\n---\nid: other\n", 2, "multiple YAML documents are unsupported"),
+    "nul": ("id: probe\n\x00\nid: dup\n", 2, "character U+0000 is not YAML c-printable"),
+    "bell": ("id: probe\ngates: []\nx: a\x07b\n", 3, "character U+0007 is not YAML c-printable"),
+    "del": ("id: probe\nx: a\x7fb\n", 2, "character U+007F is not YAML c-printable"),
+    "noncharacter": ("id: probe\nx: a\uffffb\n", 2, "character U+FFFF is not YAML c-printable"),
+    "inner-bom": ("id: probe\n\ufeffgates: []\n", 2, "character U+FEFF is not YAML c-printable"),
+}
+
+YAML_KINDS = {
+    "profile": "probe.yaml",
+    "profile-local": "probe.local.yaml",
+    "team": "team.yaml",
+    "skills-local": "skills.local.yaml",
+    "stacks-local": "stacks.local.yaml",
+    "yaml": "any.yaml",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(YAML_KINDS))
+@pytest.mark.parametrize("fixture", sorted(FIXTURES))
+def test_yaml_with_duplicate_or_merge_keys_is_rejected_with_location(af_bin, tmp_path: Path, kind, fixture):
+    """원장 #300 — 유지(중복 키·비문자열 키·merge는 파일·줄·키를 담은 오류로 중단; G-P15로 모든 선언 파일에 같은 원문 로더).
+
+    Anchors, aliases, tags and multi-document streams are refused by the same
+    loader: each hides which value applies outside the line a person reads.
+    """
+    body, line, message = FIXTURES[fixture]
+    path = dh.write(tmp_path / YAML_KINDS[kind], body)
+    assert dh.refused(dh.check(af_bin, kind, path)) == f"{path}:{line}: {message}"
+
+
+def test_duplicate_key_in_a_json_declaration_names_file_line_and_key(af_bin, tmp_path: Path):
+    """원장 #300 — 유지(staging JSON도 같은 규칙: 뒤엣것이 이기지 않는다; R14 V28·R15 V29)."""
+    path = dh.write(tmp_path / "skills-staging.json", '{"schema": 1,\n "entries": [],\n "schema": 1}\n')
+    assert dh.refused(dh.check(af_bin, "skills-staging", path)) == (
+        f"{path}:3: duplicate key 'schema' (first at line 1)"
+    )
+
+
+@pytest.mark.parametrize("kind", ["profile", "team", "yaml"])
+def test_non_utf8_or_empty_declaration_is_an_error_not_an_empty_file(af_bin, tmp_path: Path, kind):
+    """원장 #300 — 유지(손상 선언은 빈 선언이 아니다; AGENTS.md "손상·미지원 스키마를 빈 상태로 읽지 않는다")."""
+    name = YAML_KINDS[kind]
+    broken = tmp_path / "broken" / name
+    broken.parent.mkdir()
+    broken.write_bytes(b"id: probe\nbranching:\n  base: m\xffain\n")
+    assert dh.refused(dh.check(af_bin, kind, broken)).startswith(f"{broken}:3: ")
+    empty = dh.write(tmp_path / "empty" / name, "# only a comment\n")
+    assert dh.refused(dh.check(af_bin, kind, empty)).startswith(f"{empty}:")
+
+
+def test_yaml_syntax_error_names_file_and_line(af_bin, tmp_path: Path):
+    """원장 #300 — 유지(구문 오류도 파일·줄)."""
+    path = dh.write(tmp_path / "probe.yaml", "id: probe\ngates:\n  - id: [unclosed\n")
+    assert dh.refused(dh.check(af_bin, "profile", path)).startswith(f"{path}:")
+
+
+def test_shipped_yaml_passes_the_strict_loader(af_bin, repo: Path, tmp_path: Path):
+    """원장 #300 — 유지(배포 YAML의 중복 키 등은 CI가 검사; 내장 자산 목록 전부를 같은 로더로).
+
+    Every embedded ``*.yaml``/``*.yml`` asset loads through the strict loader,
+    and every catalog profile also passes the profile schema.
+    """
+    listing = dh.af(af_bin, "kit", "assets", "--list", cwd=tmp_path)
+    assert listing.returncode == 0, listing.stderr
+    shipped = [p for p in listing.stdout.splitlines() if p.endswith((".yaml", ".yml"))]
+    assert "profiles/generic.yaml" in shipped
+    for rel in shipped:
+        path = repo / "assets" / rel
+        kind = "profile" if rel.startswith("profiles/") and not Path(rel).name.startswith("_") else "yaml"
+        result = dh.check(af_bin, kind, path)
+        assert result.returncode == 0, (rel, result.stderr)
