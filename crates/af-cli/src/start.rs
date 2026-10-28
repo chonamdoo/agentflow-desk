@@ -492,6 +492,17 @@ fn candidates_value(report: &Report) -> Value {
     serde_json::to_value(&report.candidates).expect("candidates serialise")
 }
 
+/// The refusal of a declaration that selects no stack (v2.10.12 §32.12,
+/// INV-9): `af stack set` runs in that state and is the recovery verb.
+pub(crate) fn no_stacks() -> Refusal {
+    refuse(
+        "no_stacks",
+        "the stack declarations select no stack (team.yaml ∪ staging ∪ stacks.local.yaml removed \
+         every declared stack); declare one with `af stack set <id> --profile <p> --root <path>` \
+         (or in .agent-flow/team.yaml / stacks.local.yaml) and start again — nothing was created",
+    )
+}
+
 fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection> {
     let env = std::env::var("AGENT_FLOW_PROFILE")
         .ok()
@@ -535,6 +546,9 @@ fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection>
             }
         }
         let out = mark_overrides(&base, out);
+        if out.is_empty() {
+            return Err(no_stacks());
+        }
         ignored.sort();
         // Detection is comparison only (W-P2, #295): never a block.
         let unpinned: Vec<String> = report
@@ -601,7 +615,7 @@ fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection>
             "ambiguous_stacks",
             format!(
                 "stack detection is ambiguous ({}); confirm one with `af stack confirm --from-detect \
-                 --select <id>` (or declare it in .agent-flow/stacks.local.yaml) and start again — \
+                 --select <profile>[:<root>]` (or declare it in .agent-flow/stacks.local.yaml) and start again — \
                  nothing was created",
                 unsure
                     .iter()
@@ -701,6 +715,40 @@ pub(crate) fn previous_stack_pin(views: &[crate::runsel::RunView]) -> Option<Val
         .map(|(_, key)| key)
 }
 
+/// No declared string of a stack is secret-shaped (§5·§13(d), v2.10.12):
+/// the refusal names the field, never the text.
+fn secret_free(stacks: &[Chosen]) -> R<()> {
+    for (i, s) in stacks.iter().enumerate() {
+        let fields = [
+            ("id", &s.id),
+            ("profile", &s.profile),
+            ("root", &s.root),
+            ("provision_root", &s.provision_root),
+        ];
+        let deps = s
+            .depends_on
+            .iter()
+            .enumerate()
+            .map(|(j, d)| (format!("depends_on[{j}]"), d));
+        let all = fields
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .chain(deps);
+        for (field, value) in all {
+            if af_core::secret::secret_shaped(value).is_some() {
+                return Err(refuse(
+                    "declaration",
+                    format!(
+                        "stacks[{i}].{field} is secret-shaped (value not shown); a stack declaration \
+                         never carries a credential"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Set rules over the selected stacks (V29: `depends_on` names a selected
 /// id, no cycle, no duplicate `(profile, root)`), whatever layer they came
 /// from.
@@ -761,31 +809,72 @@ fn symlink_component(root: &Path, rel: &str) -> Option<String> {
     None
 }
 
-fn resolve_stacks(top: &Path, leader: &Path, stacks: &[Chosen]) -> R<Vec<Pinned>> {
-    check_selection(stacks)?;
-    let mut out = Vec::new();
-    for s in stacks {
-        for rel in [&s.root, &s.provision_root] {
-            if let Some(part) = symlink_component(top, rel) {
-                return Err(refuse(
-                    "declaration",
-                    format!("stack {}: {rel:?} has a symlink component {part:?}", s.id),
-                ));
-            }
+fn resolve_one(top: &Path, leader: &Path, s: &Chosen) -> R<Pinned> {
+    for rel in [&s.root, &s.provision_root] {
+        if let Some(part) = symlink_component(top, rel) {
+            return Err(refuse(
+                "declaration",
+                format!("stack {}: {rel:?} has a symlink component {part:?}", s.id),
+            ));
         }
-        let resolved = decl::resolve_profile(leader, &s.profile, Some(&s.id)).map_err(|e| {
-            if e.file.is_empty() {
-                refuse("unknown_profile", e.to_string())
-            } else {
-                decl_refusal(e)
-            }
-        })?;
-        out.push(Pinned {
-            stack: s.clone(),
-            resolved,
-        });
+        // V29 "inside the checkout" is a directory of it (v2.10.12 §32.12).
+        if !top.join(rel).is_dir() {
+            return Err(refuse(
+                "declaration",
+                format!("stack {}: {rel:?} is not a directory of the checkout", s.id),
+            ));
+        }
     }
-    Ok(out)
+    let resolved = decl::resolve_profile(leader, &s.profile, Some(&s.id)).map_err(|e| {
+        if e.file.is_empty() {
+            refuse("unknown_profile", e.to_string())
+        } else {
+            decl_refusal(e)
+        }
+    })?;
+    Ok(Pinned {
+        stack: s.clone(),
+        resolved,
+    })
+}
+
+fn resolve_stacks(top: &Path, leader: &Path, stacks: &[Chosen]) -> R<Vec<Pinned>> {
+    secret_free(stacks)?;
+    check_selection(stacks)?;
+    stacks.iter().map(|s| resolve_one(top, leader, s)).collect()
+}
+
+/// V29 over the staged declaration as it would apply — the team's stacks
+/// (if any) with every staged entry, whether or not this selection uses
+/// staging (env, a team pin that does not allow it): the messages of what
+/// a staged stack breaks (v2.10.12 §32.12, Codex 2), with `stacks.local.yaml`
+/// applied the same way. Empty = clean.
+pub(crate) fn staged_violations(top: &Path, leader: &Path, decls: &Decls) -> Vec<String> {
+    let base: Vec<Chosen> = decls
+        .team
+        .as_ref()
+        .and_then(|t| t.stacks.as_ref())
+        .map(|s| s.iter().map(|s| Chosen::of(s, "team")).collect())
+        .unwrap_or_default();
+    let mut staged = apply_staging(&base, &decls.staging);
+    if let Some(local) = &decls.local
+        && let Ok(merged) = apply_local(&decls.cx, &staged, local)
+    {
+        staged = merged;
+    }
+    if let Err(r) = secret_free(&staged) {
+        return vec![r.message];
+    }
+    let mut out = Vec::new();
+    if let Err(r) = check_selection(&staged) {
+        out.push(r.message);
+    }
+    for s in staged.iter().filter(|s| s.selected_by == "staging") {
+        if let Err(r) = resolve_one(top, leader, s) {
+            out.push(r.message);
+        }
+    }
+    out
 }
 
 fn required_gates(profile: &Value) -> usize {
@@ -1675,6 +1764,7 @@ pub(crate) fn pin_stacks(
     let report = stack::detect_at(top, leader, tool, depth)
         .map_err(|e| fail("git_unavailable", format!("stack detection: {e}")))?;
     let selection = select(profile, decls, &report)?;
+    secret_free(&selection.stacks)?;
     if selection.stacks.len() >= 2 {
         let mut r = refuse(
             "multi_stack",
@@ -1695,7 +1785,7 @@ pub(crate) fn pin_stacks(
         return Err(r);
     }
     let pinned = resolve_stacks(top, leader, &selection.stacks)?;
-    let first = pinned.first().expect("one stack");
+    let first = pinned.first().ok_or_else(no_stacks)?;
     let required = required_gates(&first.resolved.profile);
     let require = envelope(decls)
         .get("require_gates")
@@ -1968,7 +2058,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         &decls,
         previous.as_ref(),
     )?;
-    let first = pinned.first().expect("one stack");
+    let first = pinned.first().ok_or_else(no_stacks)?;
 
     // Base and target (#159; #208 on reuse).
     let profile = &first.resolved.profile;

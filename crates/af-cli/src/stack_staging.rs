@@ -18,7 +18,11 @@
 //!   `<common>/agent-flow/stacks-staging.json`. Nothing else is written: not
 //!   the leader, not the installation, not a run. A change the next `start`
 //!   would refuse (V29 declaration rules, 1a single stack, the team's
-//!   `require_gates: refuse`) is refused here, rc 2, nothing written.
+//!   `require_gates: refuse`, no stack at all) is refused here, rc 2, nothing
+//!   written; `remove` refuses only the last stack and warns otherwise. A
+//!   staged declaration this selection does not use (env, a team pin that
+//!   does not allow staging) still passes V29, and every free string passes
+//!   `secret_shaped()` before it is staged (v2.10.12 §32.12).
 //!
 //! The status card line (`card`) is a function of a run's pin and ledger
 //! facts only.
@@ -99,15 +103,33 @@ fn id_arg(what: &str, value: &str) -> Result<String, String> {
     }
 }
 
+/// A free string the staging layer would store: never a secret-shaped one
+/// (§5·§13(d), v2.10.12) — the error names the argument, never the text.
+fn clean(what: &str, value: &str) -> Result<(), String> {
+    match af_core::secret::secret_shaped(value) {
+        Some(_) => Err(format!(
+            "{what} is secret-shaped (value not shown); nothing was staged"
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Exact options, each at most once (`--depends-on`/`--select` repeat), no
 /// abbreviation.
 pub fn parse(args: &[String]) -> Result<Verb, String> {
     let (verb, rest) = args.split_first().ok_or("missing verb")?;
     let mut it = rest.iter();
     let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| -> Result<String, String> {
-        it.next()
+        let v = it
+            .next()
             .cloned()
-            .ok_or_else(|| format!("{flag} needs a value"))
+            .ok_or_else(|| format!("{flag} needs a value"))?;
+        clean(flag, &v)?;
+        Ok(v)
+    };
+    let positional = |id: &str| -> Result<String, String> {
+        clean("the stack id", id)?;
+        id_arg("the stack id", id)
     };
     match verb.as_str() {
         "list" => {
@@ -154,7 +176,7 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
         }
         "set" => {
             let id = match it.next() {
-                Some(id) if !id.starts_with('-') => id_arg("the stack id", id)?,
+                Some(id) if !id.starts_with('-') => positional(id)?,
                 _ => return Err("set needs a stack id".to_owned()),
             };
             let (mut profile, mut root, mut provision) = (None, None, None);
@@ -202,7 +224,7 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
         }
         "remove" => {
             let id = match it.next() {
-                Some(id) if !id.starts_with('-') => id_arg("the stack id", id)?,
+                Some(id) if !id.starts_with('-') => positional(id)?,
                 _ => return Err("remove needs a stack id".to_owned()),
             };
             let mut dry_run = false;
@@ -673,7 +695,7 @@ fn check() -> Outcome {
     let views = runsel::all(&h.leader, &h.common);
     let decls = declarations(&h)?;
     let digest = declaration_digest(&decls);
-    let out = match preview(&h, &decls, &views) {
+    let mut out = match preview(&h, &decls, &views) {
         Ok(pins) => json!({
             "ok": true, "errors": [], "warnings": pins.banners, "stacks": rows(&pins),
             "policy": pins.policy, "declaration_digest": digest, "pending": decls.staging.len(),
@@ -683,7 +705,16 @@ fn check() -> Outcome {
             "policy": null, "declaration_digest": digest, "pending": decls.staging.len(),
         }),
     };
-    let code = if out["ok"] == json!(true) { 0 } else { 2 };
+    // Staged declarations this selection does not use still pass V29.
+    for message in start::staged_violations(&h.leader, &h.leader, &decls) {
+        let errors = out["errors"].as_array_mut().expect("errors is an array");
+        if !errors.iter().any(|e| e["message"] == json!(message)) {
+            errors.push(json!({"code": "declaration", "message": message}));
+        }
+    }
+    let ok = out["errors"].as_array().is_some_and(Vec::is_empty);
+    out["ok"] = json!(ok);
+    let code = if ok { 0 } else { 2 };
     Ok((line(&out), code))
 }
 
@@ -704,30 +735,44 @@ fn declaration_digest(decls: &Decls) -> String {
     )
 }
 
-/// The declared stacks staging applies over: the team's (if any), then the
-/// staged entries in order — by id, normalized.
-fn staged_view(decls: &Decls) -> Vec<Value> {
-    let mut out: Vec<Value> = decls
+/// The declared stacks staging applies over: the team's (if any, scope
+/// `team`), then the staged entries in order — by id, normalized, with the
+/// scope of the entry that declared it last.
+fn staged_view(decls: &Decls) -> Vec<(Value, String)> {
+    let mut out: Vec<(Value, String)> = decls
         .team
         .as_ref()
         .and_then(|t| t.stacks.as_ref())
-        .map(|s| s.iter().map(|s| normalized(&s.to_json())).collect())
+        .map(|s| {
+            s.iter()
+                .map(|s| (normalized(&s.to_json()), "team".to_owned()))
+                .collect()
+        })
         .unwrap_or_default();
     for e in &decls.staging {
         let id = &e["id"];
+        let scope = e["scope"].as_str().unwrap_or("team").to_owned();
         match e["op"].as_str() {
             Some("set") => {
-                let n = normalized(&e["stack"]);
-                match out.iter_mut().find(|s| s["id"] == *id) {
+                let n = (normalized(&e["stack"]), scope);
+                match out.iter_mut().find(|(s, _)| s["id"] == *id) {
                     Some(slot) => *slot = n,
                     None => out.push(n),
                 }
             }
-            Some("remove") => out.retain(|s| s["id"] != *id),
+            Some("remove") => out.retain(|(s, _)| s["id"] != *id),
             _ => {}
         }
     }
     out
+}
+
+fn team_declared(decls: &Decls) -> bool {
+    decls
+        .team
+        .as_ref()
+        .and_then(|t| t.stacks.as_ref())
+        .is_some()
 }
 
 struct Op {
@@ -754,7 +799,7 @@ fn confirm_ops(
         .and_then(|d| d.get("max_depth"))
         .and_then(Value::as_u64)
         .map_or(af_core::detect::DEFAULT_MAX_DEPTH, |d| d as u32);
-    let report = stack::detect_at(&h.top, &h.leader, &h.tool, depth).map_err(|e| {
+    let report = stack::detect_at(&h.leader, &h.leader, &h.tool, depth).map_err(|e| {
         (
             json!({"code": "detection", "message": format!("stack detection: {e}")}),
             None,
@@ -836,16 +881,32 @@ fn confirm_ops(
         out
     };
     let single = chosen.len() == 1;
-    let mut ids: Vec<String> = Vec::new();
+    let current = staged_view(decls);
+    // A candidate already declared with the same (profile, root) keeps its
+    // id and needs no op: confirming what the team pins changes nothing
+    // (same effective digest on every clone, v2.10.12 §32.12).
+    let declared = |c: &af_core::detect::Candidate| {
+        current
+            .iter()
+            .find(|(s, scope)| {
+                scope == "team"
+                    && s["root"].as_str() == Some(c.root.as_str())
+                    && s["profile"].as_str() == c.profile.as_deref()
+            })
+            .and_then(|(s, _)| s["id"].as_str().map(str::to_owned))
+    };
+    let mut ids: Vec<String> = chosen.iter().filter_map(|c| declared(c)).collect();
     let mut targets: Vec<Value> = Vec::new();
     for c in &chosen {
+        if declared(c).is_some() {
+            continue;
+        }
         let id = candidate_id(&c.root, single, &ids);
         ids.push(id.clone());
         targets.push(json!({"id": id, "profile": c.profile, "root": c.root}));
     }
-    let current = staged_view(decls);
     let mut ops = Vec::new();
-    for s in &current {
+    for (s, _) in &current {
         let id = s["id"].as_str().unwrap_or("");
         if !ids.iter().any(|i| i == id) {
             ops.push(Op {
@@ -859,7 +920,7 @@ fn confirm_ops(
         let id = t["id"].as_str().unwrap_or("").to_owned();
         let same = current
             .iter()
-            .any(|s| s["id"] == t["id"] && *s == normalized(&t));
+            .any(|(s, scope)| scope == "team" && s["id"] == t["id"] && *s == normalized(&t));
         if !same {
             ops.push(Op {
                 op: "set",
@@ -909,7 +970,9 @@ fn staging_verb(verb: &Verb) -> Outcome {
         Verb::Set { stack, .. } => {
             let id = stack["id"].as_str().unwrap_or("").to_owned();
             let current = staged_view(&decls);
-            let same = current.iter().any(|s| *s == normalized(stack));
+            let same = current
+                .iter()
+                .any(|(s, sc)| *s == normalized(stack) && sc == scope);
             if same {
                 Vec::new()
             } else {
@@ -921,7 +984,10 @@ fn staging_verb(verb: &Verb) -> Outcome {
             }
         }
         Verb::Remove { id, .. } => {
-            if staged_view(&decls).iter().any(|s| s["id"] == json!(id)) {
+            if staged_view(&decls)
+                .iter()
+                .any(|(s, _)| s["id"] == json!(id))
+            {
                 vec![Op {
                     op: "remove",
                     id: id.clone(),
@@ -942,6 +1008,7 @@ fn staging_verb(verb: &Verb) -> Outcome {
     let mut after_pins: Option<StackPins> = None;
     let mut after_error: Option<Value> = None;
     if errors.is_empty() {
+        let violations_before = start::staged_violations(&h.leader, &h.leader, &decls);
         let base = decls.staging.len() as u64;
         for (i, o) in ops.iter().enumerate() {
             let mut entry = now_entry(o, scope);
@@ -949,17 +1016,35 @@ fn staging_verb(verb: &Verb) -> Outcome {
             entry.insert("expected_declaration_digest".into(), json!(expected));
             decls.staging.push(Value::Object(entry));
         }
+        // Zero stacks once the team allows staging (or now): refused even
+        // while the team ignores staging, so the state never arises.
+        if team_declared(&decls) && staged_view(&decls).is_empty() {
+            errors.push(refusal_value(&start::no_stacks()));
+        }
         match preview(&h, &decls, &views) {
             Ok(pins) => {
                 warnings.extend(pins.banners.iter().cloned());
                 after_pins = Some(pins);
+                // V29 over staged declarations this selection does not use.
+                for message in start::staged_violations(&h.leader, &h.leader, &decls) {
+                    if violations_before.contains(&message) {
+                        continue;
+                    }
+                    let v = json!({"code": "declaration", "message": message});
+                    if name == "remove" {
+                        warnings.push(v);
+                    } else {
+                        errors.push(v);
+                    }
+                }
             }
             Err(r) => {
                 let v = refusal_value(&r);
-                if name == "remove" {
-                    // Withdrawing a declaration never blocks; the next start decides again.
+                if name == "remove" && r.code != "no_stacks" {
+                    // Withdrawing a declaration never blocks — except the last
+                    // stack; the next start decides again.
                     warnings.push(v.clone());
-                } else {
+                } else if !errors.contains(&v) {
                     errors.push(v.clone());
                 }
                 after_error = Some(v);
@@ -1017,6 +1102,9 @@ fn staging_verb(verb: &Verb) -> Outcome {
     });
     if let Some(c) = candidates {
         out["candidates"] = c;
+    }
+    if name == "confirm" {
+        out["source_checkout"] = json!(h.leader);
     }
     if !out["errors"].as_array().is_some_and(Vec::is_empty) {
         return Ok((line(&out), 2));
@@ -1138,6 +1226,42 @@ mod tests {
             &[],
         ] {
             assert!(parse(&words(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn secret_shaped_arguments_are_refused_without_echoing_them() {
+        let secret = "sk-ant-api03abcdefghijkl";
+        for args in [
+            &["set", secret, "--profile", "p", "--root", "."][..],
+            &["set", "a", "--profile", secret, "--root", "."],
+            &["set", "a", "--profile", "p", "--root", secret],
+            &[
+                "set",
+                "a",
+                "--profile",
+                "p",
+                "--root",
+                ".",
+                "--provision-root",
+                secret,
+            ],
+            &[
+                "set",
+                "a",
+                "--profile",
+                "p",
+                "--root",
+                ".",
+                "--depends-on",
+                secret,
+            ],
+            &["confirm", "--from-detect", "--select", secret],
+            &["remove", secret],
+        ] {
+            let error = parse(&words(args)).expect_err("refused");
+            assert!(error.contains("secret-shaped"), "{args:?}: {error}");
+            assert!(!error.contains(secret), "{args:?}: {error}");
         }
     }
 
