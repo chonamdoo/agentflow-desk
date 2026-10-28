@@ -1,0 +1,28 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "2.0.0-alpha.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+repository = "https://github.com/chonamdoo/agentFlow"
+
+[workspace.dependencies]
+af-boundary = { path = "crates/af-boundary" }
+af-install = { path = "crates/af-install" }
+include_dir = "=0.7.4"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,37 @@
+# Release dry run (packaging r1 §3.2, §3.4). Builds the linux-x64-musl binary
+# and produces the tarball, SHA256SUMS and install.sh as a workflow artifact.
+# Nothing is published: there is no release, tag push or npm step here.
+name: release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  release-dry-run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - run: cargo build --release --locked --target "$TARGET"
+      - run: sh tools/check-release-binary.sh "target/$TARGET/release/af"
+      - name: Package (dry run)
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export SOURCE_DATE_EPOCH
+          sh tools/release-dry-run.sh --bin "target/$TARGET/release/af" --out dist
+          (cd dist && sha256sum -c SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-dry-run
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7

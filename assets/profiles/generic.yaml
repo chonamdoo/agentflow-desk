@@ -1,0 +1,4 @@
+# Placeholder (stage 1a scaffold). Built-in profile catalogue arrives with
+# the profile PR (packaging r1 §4.5, P14).
+id: generic
+gates: []
