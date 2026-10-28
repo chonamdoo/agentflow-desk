@@ -80,8 +80,14 @@ def ledger_bytes(sealed: list[dict]) -> bytes:
 
 
 def git(cwd: Path, *args: str) -> str:
+    # Fixture git never starts detached auto-maintenance (git >= 2.4x commit runs
+    # `maintenance run --auto --detach`): its transient `objects/maintenance.lock`
+    # would race the tree snapshots the guards compare.
     env = {"PATH": "/usr/bin:/bin", "HOME": str(cwd), "LC_ALL": "C",
-           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+           "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+           "GIT_CONFIG_COUNT": "2",
+           "GIT_CONFIG_KEY_0": "maintenance.auto", "GIT_CONFIG_VALUE_0": "false",
+           "GIT_CONFIG_KEY_1": "gc.auto", "GIT_CONFIG_VALUE_1": "0"}
     result = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True)
     return result.stdout.strip()
 

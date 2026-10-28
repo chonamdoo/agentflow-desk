@@ -1,13 +1,22 @@
-"""Command dispatch guards (design §6, packaging r1 §5.1 (1) `agent-flow-kit <dir>` shorthand, #200)."""
+"""Command dispatch guards (design §6, packaging r1 §5.1 (1) `agent-flow-kit <dir>` shorthand, #200).
+
+Also the sandbox process-lifecycle guards (design §9, §20.2 PR 8): timeouts,
+descendant kill and reaping under ``af sandbox exec``.
+"""
 
 from __future__ import annotations
 
 import json
+import re
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
 import install_helpers as ih
+from sandbox_helpers import Layout, base_env, exec_args, installed_layout, sandbox_exec, shell
 
 
 @pytest.fixture
@@ -131,3 +140,194 @@ def test_bound_own_abort_recovers_only_its_run(af_bin: Path, tmp_path: Path):
     runs = {r["run"]: r for r in bh.status(rp)["runs"]}
     assert runs[a.run]["active"] is False and runs[b.run]["active"] is True
     assert bh.allowed(rp, bh.pre_write(b.path / "f.py", b.path, "sess-B"))
+
+
+# Every name this module puts into a fixture (ledger #390: no real company,
+# package or application names in test data).
+FIXTURE_NAMES = ("fixture-descendant", "fixture-leaked", "fixture-pid")
+NEUTRAL_NAME = re.compile(r"^fixture-[a-z0-9-]+$")
+
+
+@pytest.fixture
+def layout(af_bin: Path, tmp_path: Path) -> Layout:
+    return installed_layout(af_bin, tmp_path)
+
+
+def _proc_entry_gone(pid: int) -> bool:
+    return not Path(f"/proc/{pid}").exists()
+
+
+def test_command_timeout_kills_descendant_processes(af_bin: Path, layout: Layout):
+    """원장 #31 — 유지(외부 명령 timeout 시 자손 프로세스까지 종료; v2는 pgid 종료).
+
+    A background descendant that would write a marker after the timeout
+    never gets to write it: the whole process group dies with the timed-out
+    command.
+    """
+    marker = layout.scratch / "fixture-leaked"
+    script = f"( sleep 1; printf fixture-leaked > '{marker}' ) & sleep 30"
+    started = time.monotonic()
+    outcome = shell(af_bin, "reviewer", layout, script, timeout_ms=300)
+    assert time.monotonic() - started < 4.5, "a TERM-respecting group must not wait for the kill grace"
+    assert outcome["timed_out"] is True
+    assert outcome["exit_code"] is None
+    assert outcome["signal"] == 15
+    time.sleep(1.5)
+    assert not marker.exists()
+
+
+def test_worker_timeout_kills_descendants_and_fixtures_use_no_real_names(af_bin: Path, layout: Layout):
+    """원장 #390 — 유지(timeout으로 죽인 하위 프로세스는 reap된 뒤 확인; 테스트 fixture에 실제 회사·앱 이름 금지).
+
+    ``af`` returns only after the killed group is reaped, so the descendant's
+    ``/proc`` entry is gone the moment the outcome is printed (no polling).
+    The outcome names the supervised process by ``(pid, start_time)`` and its
+    own process group. Every fixture name in this module is neutral.
+    """
+    for name in FIXTURE_NAMES:
+        assert NEUTRAL_NAME.match(name), name
+    pid_file = layout.scratch / "fixture-pid"
+    script = f"sleep 120 & printf '%s' \"$!\" > '{pid_file}'; wait"
+    outcome = shell(af_bin, "reviewer", layout, script, timeout_ms=500)
+    assert outcome["timed_out"] is True
+    descendant = int(pid_file.read_text("utf-8"))
+    assert _proc_entry_gone(descendant), "descendant not reaped when af returned"
+    assert _proc_entry_gone(outcome["pid"])
+    assert outcome["unreaped"] is False
+    assert outcome["pgid"] == outcome["pid"]
+    assert isinstance(outcome["start_time"], int) and outcome["start_time"] > 0
+
+
+# Runs ``af`` beneath an ancestor that is a child subreaper and never reaps:
+# an orphaned descendant re-parented to it would stay a zombie, so the
+# descendant is gone at return only if ``af`` reaps it itself.
+NON_REAPING_ANCESTOR = """
+import ctypes, json, os, subprocess, sys
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.prctl(36, 1, 0, 0, 0) == 0  # PR_SET_CHILD_SUBREAPER
+pid_file = sys.argv[1]
+result = subprocess.run(sys.argv[2:], capture_output=True, text=True, timeout=60)
+outcome = json.loads(result.stdout)
+descendant = int(open(pid_file).read())
+print(json.dumps({"outcome": outcome, "descendant_gone": not os.path.exists(f"/proc/{descendant}")}))
+"""
+
+
+def test_supervisor_reaps_descendants_itself_under_a_non_reaping_ancestor(af_bin: Path, layout: Layout):
+    """원장 #390 — 유지(kill한 하위 프로세스는 reap된 뒤 확인; 조상 프로세스의 reap에 기대지 않는다).
+
+    The supervisor is a child subreaper: a descendant orphaned by the killed
+    shell is re-parented to ``af`` and reaped before the outcome is printed,
+    even when an ancestor above ``af`` would never reap it.
+    """
+    pid_file = layout.scratch / "fixture-pid"
+    script = f"sleep 120 & printf '%s' \"$!\" > '{pid_file}'; wait"
+    args = exec_args(af_bin, "reviewer", layout, ["/bin/sh", "-c", script], timeout_ms=500)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", NON_REAPING_ANCESTOR, str(pid_file), *args],
+        cwd=layout.root,
+        env=base_env(layout),
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["outcome"]["timed_out"] is True
+    assert report["outcome"]["unreaped"] is False
+    assert report["descendant_gone"] is True
+
+
+def test_timeout_escalates_from_sigterm_to_sigkill_after_the_grace(af_bin: Path, layout: Layout):
+    """원장 해당 없음 — 설계 §6·§20.2 PR 8: timeout은 pgid SIGTERM → 5s → SIGKILL.
+
+    A group that ignores SIGTERM survives the first signal and is killed by
+    SIGKILL no earlier than the 5 s grace; its descendant is gone as well.
+    """
+    pid_file = layout.scratch / "fixture-pid"
+    script = f"trap '' TERM; sleep 60 & printf '%s' \"$!\" > '{pid_file}'; while :; do sleep 1; done"
+    started = time.monotonic()
+    outcome = shell(af_bin, "reviewer", layout, script, timeout_ms=300, outer_timeout=30)
+    elapsed = time.monotonic() - started
+    assert outcome["timed_out"] is True
+    assert outcome["signal"] == 9
+    assert outcome["exit_code"] is None
+    assert 5.0 <= elapsed < 9.0, elapsed
+    assert _proc_entry_gone(int(pid_file.read_text("utf-8")))
+
+
+def test_normal_exit_reports_the_exit_code_and_reaps_the_group(af_bin: Path, layout: Layout):
+    """원장 해당 없음 — 설계 §6·§20.2 PR 8: 정상 종료는 exit code 그대로, 남은 group 구성원은 종료·reap 뒤 반환."""
+    pid_file = layout.scratch / "fixture-pid"
+    script = f"sleep 60 & printf '%s' \"$!\" > '{pid_file}'; exit 7"
+    started = time.monotonic()
+    outcome = shell(af_bin, "reviewer", layout, script, timeout_ms=20000)
+    assert time.monotonic() - started < 10
+    assert outcome["exit_code"] == 7
+    assert outcome["signal"] is None
+    assert outcome["timed_out"] is False
+    assert _proc_entry_gone(int(pid_file.read_text("utf-8")))
+
+
+def test_exec_failure_is_reported_without_running_anything(af_bin: Path, layout: Layout):
+    """원장 해당 없음 — 설계 §9(`unavailable`의 관측 원천): exec 이전 실패는 exit code가 아니라 `spawn_error`로 보고된다."""
+    outcome = sandbox_exec(af_bin, "reviewer", layout, [str(layout.scratch / "fixture-missing")])
+    assert outcome["spawn_error"] == "ENOENT"
+    assert outcome["exit_code"] is None
+    assert outcome["timed_out"] is False
+
+
+def _session_or_group_members(ids: set[int]) -> list[int]:
+    """Live pids whose session or process group is one of ``ids``."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        fields = stat[stat.rfind(")") + 2 :].split()
+        pgrp, session = int(fields[2]), int(fields[3])
+        if pgrp in ids or session in ids:
+            found.append(int(entry.name))
+    return found
+
+
+ESCAPE_SETPGID = "import os, time; os.setpgid(0, 0); time.sleep(120)"
+
+
+@pytest.mark.parametrize("ending", ("timeout", "exit"))
+def test_descendants_that_left_the_process_group_are_killed_and_reaped(af_bin: Path, layout: Layout, ending: str):
+    """원장 #390 — 유지(kill한 하위 프로세스는 reap된 뒤 확인; `setsid`·`setpgid`로 그룹을 벗어난 자손도 subreaper 열거로 kill·reap — 설계 §9 v2.10.2 (d)).
+
+    Three descendants leave the supervised group: ``setsid sleep``, a
+    ``setsid`` shell that writes into the checkout after a delay, and a
+    process that calls ``setpgid(0, 0)``. Whether the command times out or
+    exits by itself, none of them (nor anything in their sessions or groups)
+    is alive when ``af`` returns, ``unreaped`` is false, and the delayed
+    write never lands in the checkout.
+    """
+    late = layout.checkout / "fixture-late-write"
+    pids = layout.scratch
+    script = "\n".join(
+        [
+            f"setsid sleep 120 & printf '%s' \"$!\" > '{pids}/fixture-a'",
+            f"setsid sh -c \"sleep 2.5; printf fixture-leaked > '{late}'\" & printf '%s' \"$!\" > '{pids}/fixture-b'",
+            f"/usr/bin/python3 -I -c '{ESCAPE_SETPGID}' & printf '%s' \"$!\" > '{pids}/fixture-c'",
+            "sleep 0.3",
+            "sleep 30" if ending == "timeout" else "exit 4",
+        ]
+    )
+    outcome = shell(af_bin, "verify", layout, script, timeout_ms=1500)
+    escaped = {int((pids / name).read_text("utf-8")) for name in ("fixture-a", "fixture-b", "fixture-c")}
+    assert outcome["unreaped"] is False
+    assert outcome["timed_out"] is (ending == "timeout")
+    if ending == "exit":
+        assert outcome["exit_code"] == 4
+    for pid in escaped:
+        assert _proc_entry_gone(pid), pid
+    assert _session_or_group_members(escaped) == []
+    time.sleep(3)
+    assert not late.exists()
