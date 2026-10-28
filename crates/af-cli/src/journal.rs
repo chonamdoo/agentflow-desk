@@ -1,27 +1,27 @@
 //! The start journal `<common>/agent-flow/starts/<run>.json` (design §6·§14.1
-//! v2.10.10·v2.10.11, Codex 4·B5, re-review X1·X2·X4).
+//! v2.10.10·v2.10.11 incl. the third-review amendment).
 //!
 //! `start` writes its journal under the workspace-creation lock before any
 //! external effect and records each effect's *intent* before taking it (the
 //! branch, the checkout, the central dirs, the adopted checkout's
-//! `.agent-flow/` and SPEC, the run directory, the claim).
+//! `.agent-flow/`, the SPEC digest *after* its `O_EXCL` create, the run
+//! directory, the genesis digest, the claim).
 //!
-//! - **Commit point (X1)**: the durable genesis ledger. Before it, a failed
-//!   or killed start is undone from its journal. After it the run exists
-//!   (INV-6, `continue` re-creates the claim, D-M16): another process never
-//!   removes its ledger, run directory or ws — it only closes the journal.
-//!   Only the failing `start` itself undoes a run whose ledger is still its
-//!   genesis bytes, under the run lock.
-//! - **Validation (X2)**: every field is checked against what the run id,
-//!   the state root and the repo id derive before anything is acted on; a
-//!   journal that does not verify is `damaged` and never acted on.
-//! - **Safety (X4)**: another process's undo removes an orphan ws only while
-//!   it is at its base with no change beyond the files `start` carried, and
-//!   the branch only while it points at the base; what it keeps is reported.
-//! - **Isolation and closing (X4, INV-8·INV-9)**: a journal that could not
-//!   be undone, or is damaged, is a report item of its own run only — it
-//!   never stops another `start`; `af abort --run <id>` closes it (undoing
-//!   what is safe, reporting what it left).
+//! - **Commit point**: the durable genesis ledger. After it the run exists
+//!   (INV-6): its own `continue`/`abort` close the journal under the run lock.
+//! - **Who undoes**: only (i) the failing `start` itself, holding the run lock
+//!   from the genesis check through the run directory removal, and (ii)
+//!   `af abort --run <id>`, under the creation lock and the run's lock.
+//!   Every other process only *reports* a journal (`status.interrupted_starts`)
+//!   — no cross-process undo.
+//! - **Validation**: every field against what the run id, the state root and
+//!   the repo id derive; a reused checkout another run owns is `damaged`. A
+//!   journal that does not verify is never acted on.
+//! - **What `abort` deletes**: only what the run provably created — the
+//!   `int-<run>` branch while at its base, its own central ws while unchanged
+//!   beyond the files it carried and its own SPEC, a run directory without a
+//!   ledger. Nothing inside a reused checkout; an observation failure keeps.
+//!   What is kept is reported with the exact command.
 
 use std::fs;
 use std::io::{self, Write};
@@ -81,12 +81,9 @@ pub fn lock_path(common: &Path) -> PathBuf {
 /// Who undoes a journal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// The failing `start` itself (it alone may undo a genesis-only run).
+    /// The failing `start` itself, holding the run lock.
     InProcess,
-    /// Another `start` recovering a dead one: undo what is safe, keep the
-    /// journal when something is kept.
-    Recovery,
-    /// `af abort --run <id>`: undo what is safe, then close the journal.
+    /// `af abort --run <id>`, holding the creation lock and the run lock.
     Abort,
 }
 
@@ -169,6 +166,15 @@ impl Journal {
             if ws == canonical(&expect.leader) || !registered.contains(&ws) {
                 return Err("ws is not a linked checkout of this repository".into());
             }
+            let views = crate::runsel::all(&expect.leader, &expect.common);
+            if let Some(owner) = crate::runsel::by_checkout(&views, &ws)
+                && owner.run != run
+            {
+                return Err(format!(
+                    "ws is the integration workspace of run {}",
+                    owner.run
+                ));
+            }
             return Ok(());
         }
         if self.branch != format!("refs/heads/int-{run}") {
@@ -249,7 +255,7 @@ impl Journal {
     }
 
     /// Whether the orphan ws has work: HEAD off its base, or any change
-    /// beyond the files `start` carried into it.
+    /// beyond the files `start` carried and its own SPEC (same bytes).
     fn has_work(&self, ctl: &Ctl, ws: &Path) -> Result<bool, String> {
         let head = ctl.commit_of(ws, "HEAD").map_err(|e| format!("git: {e}"))?;
         if head.as_deref() != Some(self.base.as_str()) {
@@ -261,6 +267,12 @@ impl Journal {
                 &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
             )
             .map_err(|e| format!("git status: {e}"))?;
+        let own_spec = self.spec_digest.as_ref().is_some_and(|d| {
+            af_install::fsutil::read_regular(&ws.join(".agent-flow").join("spec.md"))
+                .ok()
+                .flatten()
+                .is_some_and(|b| af_core::ledger::sha256_hex(&b) == *d)
+        });
         let mut entries = out.split(|b| *b == 0).filter(|e| !e.is_empty());
         let mut changed = false;
         while let Some(entry) = entries.next() {
@@ -269,20 +281,27 @@ impl Journal {
             if code.starts_with('R') || code.starts_with('C') {
                 entries.next(); // the rename source
             }
-            if !(code == "?? " && self.carried.iter().any(|c| c == rel)) {
+            let ours = code == "?? "
+                && (self.carried.iter().any(|c| c == rel)
+                    || (own_spec && rel == ".agent-flow/spec.md"));
+            if !ours {
                 changed = true;
             }
         }
         Ok(changed)
     }
 
-    /// Undo what the journal names (newest first) as `mode` allows.
+    /// Undo what the journal names (newest first). The caller holds the
+    /// run's lock (and, for `Abort`, the creation lock).
     pub fn undo(&self, ctl: &Ctl, leader: &Path, common: &Path, mode: Mode) -> Undone {
         let mut report = Undone::default();
         let ws = Path::new(&self.ws);
         let runs = common.join("agent-flow").join("runs").join(&self.run);
         let ledger = runs.join("ledger.jsonl");
-        // The commit point (X1): another process never undoes a run.
+        // The commit point: a run with a ledger is never undone from a
+        // journal — except by the failing start itself while the ledger is
+        // still its genesis bytes (nobody else could have used it: the run
+        // lock has been held throughout).
         if fs::symlink_metadata(&ledger).is_ok() {
             let ours = mode == Mode::InProcess
                 && self.genesis_digest.as_ref().is_some_and(|d| {
@@ -319,27 +338,37 @@ impl Journal {
                 Err(e) => report.left.push(format!("run directory: {e}")),
             }
         }
-        if let Some(digest) = &self.spec_digest {
-            let spec = ws.join(".agent-flow").join("spec.md");
-            // Only the SPEC this start wrote (same bytes), never through a symlink.
-            if fs::symlink_metadata(ws.join(".agent-flow")).is_ok_and(|m| m.is_dir())
-                && let Ok(Some(bytes)) = af_install::fsutil::read_regular(&spec)
-                && af_core::ledger::sha256_hex(&bytes) == *digest
-            {
-                match fs::remove_file(&spec) {
-                    Ok(()) => report.undone.push(format!("{}", spec.display())),
-                    Err(e) => report.left.push(format!("spec: {e}")),
-                }
-            }
-        }
-        if self.agent_flow_dir {
-            let _ = fs::remove_dir(ws.join(".agent-flow"));
-        }
         if self.reuse {
+            // Nothing inside a reused checkout is deleted (3차 리뷰): the
+            // failing start alone removes the SPEC it just created.
+            let spec = ws.join(".agent-flow").join("spec.md");
+            let ours = self.spec_digest.as_ref().is_some_and(|d| {
+                af_install::fsutil::read_regular(&spec)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|b| af_core::ledger::sha256_hex(&b) == *d)
+            });
+            if ours && mode == Mode::InProcess {
+                match fs::remove_file(&spec) {
+                    Ok(()) => report.undone.push(spec.display().to_string()),
+                    Err(e) => report.left.push(format!("{}: {e}", spec.display())),
+                }
+                if self.agent_flow_dir {
+                    let _ = fs::remove_dir(ws.join(".agent-flow"));
+                }
+            } else if ours {
+                report.left.push(format!(
+                    "{} (the SPEC this start wrote into your checkout) — kept; `rm {}` removes it",
+                    spec.display(),
+                    spec.display()
+                ));
+            }
             return report;
         }
+        let remove_cmd = format!("`git worktree remove --force {}`", ws.display());
         let mut keep_branch = false;
         if self.worktree_added {
+            let entry = common.join("worktrees").join(&self.ws_name);
             match af_boundary::repo::registration(common, ws) {
                 Some(reg) if reg.entry != self.ws_name => {
                     keep_branch = true;
@@ -359,16 +388,19 @@ impl Journal {
                         Ok(true) => {
                             keep_branch = true;
                             report.left.push(format!(
-                                "{} has work (commits or changes) — kept with its branch {}; remove it \
-                                 with `git worktree remove {}` when it is no longer needed",
+                                "{} has work (commits or changes) — kept with its branch {}; {remove_cmd} \
+                                 and `git branch -D int-{}` remove them",
                                 ws.display(),
                                 self.branch,
-                                ws.display()
+                                self.run
                             ));
                         }
                         Err(e) => {
                             keep_branch = true;
-                            report.left.push(format!("{}: {e} — kept", ws.display()));
+                            report.left.push(format!(
+                                "{}: {e} — kept; {remove_cmd} removes it",
+                                ws.display()
+                            ));
                         }
                         Ok(false) => match ctl
                             .mutate(leader, &["worktree", "remove", "--force", "--", &self.ws])
@@ -377,7 +409,8 @@ impl Journal {
                             Err(e) => {
                                 keep_branch = true;
                                 report.left.push(format!(
-                                    "{}: git worktree remove: {e} — kept (e.g. `git worktree unlock {}`)",
+                                    "{}: git worktree remove: {e} — kept (`git worktree unlock {}`, then \
+                                     {remove_cmd})",
                                     ws.display(),
                                     ws.display()
                                 ));
@@ -385,15 +418,35 @@ impl Journal {
                         },
                     }
                 }
-                None => {
-                    if fs::symlink_metadata(ws).is_ok_and(|m| m.is_dir()) {
-                        // A checkout directory git did not register (killed mid-add).
-                        match fs::remove_dir_all(ws) {
-                            Ok(()) => report.undone.push(format!("{}", ws.display())),
-                            Err(e) => report.left.push(format!("{}: {e}", ws.display())),
+                None if fs::symlink_metadata(&entry).is_ok() => {
+                    // git has an entry but the checkout does not verify:
+                    // an observation failure keeps (Codex 3).
+                    keep_branch = true;
+                    report.left.push(format!(
+                        "{}: its registration does not verify — kept; {remove_cmd} removes it",
+                        ws.display()
+                    ));
+                }
+                None => match fs::symlink_metadata(ws) {
+                    Err(_) => {}
+                    Ok(_) if mode == Mode::InProcess => match fs::remove_dir_all(ws) {
+                        // A checkout directory this process's git did not register.
+                        Ok(()) => report.undone.push(ws.display().to_string()),
+                        Err(e) => report.left.push(format!("{}: {e}", ws.display())),
+                    },
+                    Ok(_) => {
+                        if fs::remove_dir(ws).is_ok() {
+                            report.undone.push(ws.display().to_string());
+                        } else {
+                            keep_branch = true;
+                            report.left.push(format!(
+                                "{}: not a registered checkout and not empty — kept; `rm -r {}` removes it",
+                                ws.display(),
+                                ws.display()
+                            ));
                         }
                     }
-                }
+                },
             }
         }
         if self.branch_created && !keep_branch {
@@ -405,7 +458,7 @@ impl Journal {
                     }
                 }
                 Ok(Some(_)) => report.left.push(format!(
-                    "{} moved off its base — kept (`git branch -D {}` removes it)",
+                    "{} moved off its base — kept; `git branch -D {}` removes it",
                     self.branch,
                     self.branch.trim_start_matches("refs/heads/")
                 )),
@@ -469,7 +522,8 @@ pub fn list(leader: &Path, common: &Path) -> Vec<(String, Found)> {
 }
 
 /// `status.interrupted_starts`: the journals no live `start` holds (the
-/// creation lock is free), as `{run, ws, state, reason, recovery}`.
+/// creation lock is free), as `{run, ws, state, reason, recovery}`. Report
+/// only: nothing here or in any other run's verb acts on them.
 pub fn interrupted(leader: &Path, common: &Path) -> Value {
     let journals = list(leader, common);
     if journals.is_empty() {
@@ -497,19 +551,16 @@ pub fn interrupted(leader: &Path, common: &Path) -> Value {
                         (
                             "committed",
                             format!(
-                                "the run exists — `af continue --run {run}` resumes it; the next `af start` \
-                                 or {abort} closes this journal"
+                                "the run exists — `af continue --run {run}` resumes it (and closes this \
+                                 journal), {abort} ends it"
                             ),
-                        )
-                    } else if j.last_error.is_some() {
-                        (
-                            "stuck",
-                            format!("{abort} closes it, undoing what is safe and reporting what it keeps"),
                         )
                     } else {
                         (
                             "pending",
-                            format!("the next `af start` undoes it, or {abort}"),
+                            format!(
+                                "{abort} undoes what this start provably created and reports the rest"
+                            ),
                         )
                     };
                     json!({"run": run, "ws": j.ws, "state": state, "reason": j.last_error,
@@ -526,38 +577,31 @@ pub fn interrupted(leader: &Path, common: &Path) -> Value {
     json!(rows)
 }
 
-/// Undo every interrupted start another process left (called by `start`
-/// under the creation lock). Never fails the caller: a journal that keeps
-/// something stays as its own run's report item (INV-8).
-pub fn recover(ctl: &Ctl, leader: &Path, common: &Path) {
-    for (_, found) in list(leader, common) {
-        let Found::Valid(mut j) = found else {
-            continue; // damaged: reported, never acted on
-        };
-        let done = j.undo(ctl, leader, common, Mode::Recovery);
-        if done.committed || done.left.is_empty() {
-            let _ = j.finish(common);
-        } else {
-            j.last_error = Some(done.left.join("; "));
-            let _ = j.save(common);
-        }
-    }
-}
-
-/// `af abort --run <run>` for an interrupted start (under the creation
-/// lock): undo what is safe and close the journal. A damaged journal is
-/// replaced by the names the run id derives (central ws `int-<run>`, branch
-/// `refs/heads/int-<run>` at the base its reflog was created at).
-pub fn close(ctl: &Ctl, leader: &Path, common: &Path, run: &str) -> Option<Value> {
-    let found = list(leader, common).into_iter().find(|(r, _)| r == run)?.1;
+/// `af abort --run <run>` for an interrupted start (the caller holds the
+/// creation lock; the run's lock is taken here when its directory exists):
+/// undo what the run provably created and close the journal. A damaged
+/// journal is replaced by the names the run id derives (central ws
+/// `int-<run>`, branch `refs/heads/int-<run>` at the base its reflog was
+/// created at).
+pub fn close(ctl: &Ctl, leader: &Path, common: &Path, run: &str) -> Result<Value, String> {
+    let found = list(leader, common).into_iter().find(|(r, _)| r == run);
     let (journal, damaged) = match found {
-        Found::Valid(j) => (Some(*j), None),
-        Found::Damaged(why) => (derived(leader, common, run), Some(why)),
+        Some((_, Found::Valid(j))) => (Some(*j), None),
+        Some((_, Found::Damaged(why))) => (derived(leader, common, run), Some(why)),
+        None => (None, None),
+    };
+    // The run's lock (§6 3차 리뷰): a run directory without a ledger is
+    // removed only under it.
+    let run_lock = match crate::store::RunDir::open(common, run) {
+        Ok(dir) => Some(dir.lock().map_err(|e| format!("run lock: {e}"))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot open run {run}: {e}")),
     };
     let done = match &journal {
         Some(j) => j.undo(ctl, leader, common, Mode::Abort),
         None => Undone::default(),
     };
+    drop(run_lock);
     let closed = remove(common, run);
     let mut body = json!({
         "run": run,
@@ -571,7 +615,7 @@ pub fn close(ctl: &Ctl, leader: &Path, common: &Path, run: &str) -> Option<Value
     if let Err(e) = closed {
         body["error"] = json!(format!("the journal could not be removed: {e}"));
     }
-    Some(body)
+    Ok(body)
 }
 
 /// The journal a damaged one stands for, from what the run id derives.
@@ -608,4 +652,10 @@ fn derived(leader: &Path, common: &Path, run: &str) -> Option<Journal> {
 /// Whether `run` has a start journal.
 pub fn exists(common: &Path, run: &str) -> bool {
     fs::symlink_metadata(path(common, run)).is_ok()
+}
+
+/// Close the journal of a committed run (its ledger exists; the caller holds
+/// the run lock): nothing is undone.
+pub fn close_committed(common: &Path, run: &str) -> io::Result<()> {
+    remove(common, run)
 }

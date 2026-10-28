@@ -633,6 +633,12 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     };
     wr.reload()?;
     let mut observed = Map::new();
+    // A start that died after its commit point left its journal: the run's
+    // own `continue` closes it under the run lock (§6 3차 리뷰).
+    if crate::journal::exists(&w.common, &run) {
+        crate::journal::close_committed(&w.common, &run)
+            .map_err(|e| (format!("cannot close the start journal: {e}"), 1))?;
+    }
     if opts.take_over && latest_attempt(&wr.records) != read_attempt {
         // Another take-over rotated first (§6 v2.10.11): one rotation per race.
         return Err((
@@ -1272,9 +1278,7 @@ fn close_start_journal(w: &Where, run: &str) -> Result<Value, (String, u8)> {
         .map_err(|e| (format!("worktree-create.lock: {e}"), 1))?;
     lock.lock()
         .map_err(|e| (format!("worktree-create.lock: {e}"), 1))?;
-    let body = crate::journal::close(&ctl, &w.leader, &w.common, run).unwrap_or_else(
-        || json!({"run": run, "action": "start_journal_closed", "undone": [], "left": [], "appended": []}),
-    );
+    let body = crate::journal::close(&ctl, &w.leader, &w.common, run).map_err(|e| (e, 1))?;
     drop(lock);
     Ok(body)
 }
@@ -1299,16 +1303,26 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
             2,
         ))
     };
+    // An interrupted start before its genesis (§6·§14.1 v2.10.11, also a run
+    // directory without a ledger — Codex 4): abort closes its journal.
+    let ledger = w
+        .common
+        .join("agent-flow")
+        .join("runs")
+        .join(&run)
+        .join("ledger.jsonl");
+    if crate::journal::exists(&w.common, &run) && std::fs::symlink_metadata(&ledger).is_err() {
+        if w.location.linked {
+            return foreign();
+        }
+        let body = close_start_journal(&w, &run)?;
+        return Ok((line(&body), 0));
+    }
     let dir = match RunDir::open(&w.common, &run) {
         Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if w.location.linked {
                 return foreign();
-            }
-            // An interrupted start (§6·§14.1 v2.10.11): abort closes its journal.
-            if crate::journal::exists(&w.common, &run) {
-                let body = close_start_journal(&w, &run)?;
-                return Ok((line(&body), 0));
             }
             if !claim::exists(&w.leader, &run) {
                 return Err((format!("no such run: {run}"), 2));
