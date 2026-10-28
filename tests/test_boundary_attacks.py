@@ -257,7 +257,7 @@ def test_missing_payload_cwd_falls_back_to_the_hook_process_cwd(rp: bh.Repo):
 
 
 def test_tripwire_checks_every_reflog_hop(rp: bh.Repo):
-    """원장 #165 — 유지(reflog는 시간순 연속 hop 전부를 검증 — `A→B(ff)→A(reset)→C(ff)`와 branch 왕복은 정상 pull이 아니다)."""
+    """원장 #165 — 유지(leader HEAD의 ref·OID가 기준선과 같으면 HEAD 축 불변 — branch 왕복·reset 뒤 같은 OID로 복원은 정지 사유 아님; 다르면 reflog 연속 hop 전부 검증 — `A→B(ff)→A(reset)→C(ff)`는 정지, 설계 §32.9)."""
     a = bh.make_run(rp, 1)
     bh.ok_bind(rp, a)
     base = rp.git("rev-parse", "HEAD")
@@ -269,14 +269,23 @@ def test_tripwire_checks_every_reflog_hop(rp: bh.Repo):
     c = bh.make_run(rp, 3)
     bh.ok_bind(rp, c, "sess-C")
     rp.git("checkout", "-q", "-b", "away")
-    rp.git("checkout", "-q", "main")
     assert bh.tripwire(rp, "ls", c.path, "sess-C").returncode == 2
+    rp.git("checkout", "-q", "main")
+    assert bh.tripwire(rp, "ls", c.path, "sess-C").returncode == 0
 
     d = bh.make_run(rp, 4)
     bh.ok_bind(rp, d, "sess-D")
-    bh.fast_forward_leader(rp, "d1.txt")
-    bh.fast_forward_leader(rp, "d2.txt")
+    tip = rp.git("rev-parse", "HEAD")
+    rp.git("reset", "-q", "--hard", "HEAD~1")
+    assert bh.tripwire(rp, "ls", d.path, "sess-D").returncode == 2
+    rp.git("reset", "-q", "--hard", tip)
     assert bh.tripwire(rp, "ls", d.path, "sess-D").returncode == 0
+
+    e = bh.make_run(rp, 5)
+    bh.ok_bind(rp, e, "sess-E")
+    bh.fast_forward_leader(rp, "e1.txt")
+    bh.fast_forward_leader(rp, "e2.txt")
+    assert bh.tripwire(rp, "ls", e.path, "sess-E").returncode == 0
 
 
 def test_tripwire_watches_paths_git_was_told_to_ignore(rp: bh.Repo):

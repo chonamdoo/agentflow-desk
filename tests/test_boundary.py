@@ -424,22 +424,24 @@ def test_normal_leader_pull_does_not_stop_the_worker(rp: bh.Repo):
     assert result.returncode == 0, result.stderr
     assert bh.allowed(rp, bh.pre_write(a.path / "f.py", a.path))
 
-    tip = rp.git("rev-parse", "HEAD")
-    rp.git("reset", "-q", "--hard", "HEAD~3")  # behind the bound baseline
-    reset = bh.tripwire(rp, "pytest -q", a.path)
-    assert reset.returncode == 2 and "HEAD" in reset.stderr
-    for command in ("af status", f"af continue --run {a.run}", f"{rp.binary} abort --run {a.run}"):
-        assert bh.tripwire(rp, command, a.path).returncode == 0, command
-        assert bh.allowed(rp, bh.pre_bash(command, a.path)), command
-    # Every hop since the snapshot is checked (§32.9): the reset stays visible.
-    rp.git("merge", "-q", "--ff-only", tip)
-    assert bh.tripwire(rp, "pytest -q", a.path).returncode == 2
-
+    # A run bound now has this tip as its baseline.
     c = bh.make_run(rp, 3)
     bh.ok_bind(rp, c, "sess-C")
     rp.git("checkout", "-q", "-b", "elsewhere")
     switched = bh.tripwire(rp, "pytest -q", c.path, "sess-C")
     assert switched.returncode == 2 and "branch" in switched.stderr
+    rp.git("checkout", "-q", "main")  # back on the baseline ref and OID: unchanged (§32.9)
+    assert bh.tripwire(rp, "pytest -q", c.path, "sess-C").returncode == 0
+
+    tip = rp.git("rev-parse", "HEAD")
+    rp.git("reset", "-q", "--hard", "HEAD~3")  # behind the bound baseline
+    reset = bh.tripwire(rp, "pytest -q", c.path, "sess-C")
+    assert reset.returncode == 2 and "HEAD" in reset.stderr
+    for command in ("af status", f"af continue --run {c.run}", f"{rp.binary} abort --run {c.run}"):
+        assert bh.tripwire(rp, command, c.path, "sess-C").returncode == 0, command
+        assert bh.allowed(rp, bh.pre_bash(command, c.path, "sess-C")), command
+    rp.git("merge", "-q", "--ff-only", tip)  # the user restores the leader: resume-closed
+    assert bh.tripwire(rp, "pytest -q", c.path, "sess-C").returncode == 0
 
     # A HEAD move the leader never recorded (no reflog entry) is not a pull.
     rp.git("checkout", "-q", "main")
