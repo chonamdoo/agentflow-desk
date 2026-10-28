@@ -204,14 +204,37 @@ def ok_bind(repo: Repo, run: Run, session: str = SESSION, **kw) -> None:
 
 
 def bindings(repo: Repo) -> list[dict]:
-    directory = repo.leader / ".agent-flow" / "bindings"
-    if not directory.exists():
-        return []
-    return [json.loads(p.read_text("utf-8")) for p in sorted(directory.glob("*.json"))]
+    """Every well-formed binding record in the controller runtime logs (any run).
+
+    A damaged line is skipped, the same way the implementation skips it; the
+    binding is a projection of the valid records, not of the file verbatim.
+    """
+    runs_dir = repo.common / "agent-flow" / "runs"
+    out: list[dict] = []
+    if runs_dir.exists():
+        for log in sorted(runs_dir.glob("*/bindings.jsonl")):
+            for line in log.read_text("utf-8").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    out.append(json.loads(line))
+                except json.JSONDecodeError:
+                    continue
+    return out
 
 
 def live_bindings(repo: Repo) -> list[dict]:
-    return [b for b in bindings(repo) if b.get("superseded") is None]
+    """The live owner binding of each bound run (per `af status`)."""
+    allb = bindings(repo)
+    live: list[dict] = []
+    for r in status(repo)["runs"]:
+        s = r.get("bound_session")
+        if not s:
+            continue
+        recs = [b for b in allb if b["run"] == r["run"] and b["session_id"] == s]
+        if recs:
+            live.append(max(recs, key=lambda b: b["seq"]))
+    return live
 
 
 def guard(repo: Repo, payload: dict, **kw) -> subprocess.CompletedProcess[str]:

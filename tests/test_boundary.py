@@ -307,9 +307,11 @@ def test_takeover_option_requires_unbound_caller_and_explicit_worktree(rp: bh.Re
     assert other_run.returncode == 2 and "already bound" in other_run.stderr
     bh.ok_bind(rp, a, "sess-B", command=f"af continue --worktree {a.ws} --take-over", takeover=token)
 
+    # The old attempt's record stays in the log but is no longer live; the
+    # new owner is the take-over session at the latest attempt.
     by_session = {x["session_id"]: x for x in bh.bindings(rp)}
-    assert by_session["sess-B"]["attempt"] == 2 and by_session["sess-B"].get("superseded") is None
-    assert by_session["sess-A"]["superseded"]["by_attempt"] == 2
+    assert by_session["sess-B"]["attempt"] == 2 and by_session["sess-A"]["attempt"] == 1
+    assert [x["session_id"] for x in bh.live_bindings(rp) if x["run"] == a.run] == ["sess-B"]
     assert bh.allowed(rp, bh.pre_write(a.path / "f.py", a.path, "sess-B"))
     bh.blocked(rp, bh.pre_write(a.path / "f.py", a.path, "sess-A"))
     # repeating the same take-over is idempotent

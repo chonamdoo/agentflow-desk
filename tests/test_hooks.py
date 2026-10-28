@@ -648,12 +648,6 @@ def test_bind_hook_reports_failure_with_exit_2(rp: bh.Repo):
                              stdout=bh.lifecycle_stdout(a))
     assert bh.hook(rp, "bind-host-worktree", lookalike, cwd=a.path).returncode == 0
     assert bh.bindings(rp) == []
-    outside = rp.tmp / "outside-bindings"
-    outside.mkdir()
-    (rp.leader / ".agent-flow" / "bindings").symlink_to(outside, target_is_directory=True)
-    result = bh.bind(rp, a)
-    assert result.returncode == 2 and "bindings" in result.stderr
-    assert list(outside.iterdir()) == []
 
 
 def test_spool_redacts_credential_shaped_words_before_write(rp: bh.Repo):
