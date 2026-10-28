@@ -665,6 +665,15 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
              `continue --take-over`",
             latest.attempt
         ));
+    } else if owner.is_none()
+        && let Some(carried) = binding::carried_owner(&all, &fresh, &run, &ws_name)
+        && carried.session_id != session_id
+    {
+        return fail(format!(
+            "attempt {} of run {run} carries the owner of attempt {} — this session stays unbound; only \
+             `af continue --worktree {ws_name} --take-over` transfers ownership",
+            latest.attempt, carried.attempt
+        ));
     } else if owner_live {
         let lines = unbound_lines(world);
         return fail(format!(

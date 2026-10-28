@@ -290,3 +290,26 @@ def test_verify_records_integrity_flags_from_the_diff_against_base(af_bin: Path,
     assert found[0]["flags"]["skip_added"] == {"paths": ["tests/test_b.py"]}
     vh.cont(rp, body)
     assert len([r for r in vh.of_type(rp, body, "evidence.integrity") if r["payload"]["sha"] == head]) == 1
+
+
+def test_a_new_commit_at_done_unmet_routes_back_through_verify(af_bin: Path, tmp_path: Path):
+    """원장 #134 — 유지(완료 계약은 fail-closed) — 설계 §6·§32.14 v2.10.14(PR #25 리뷰 P1): `done_unmet`은 재평가형(resume-closed, INV-9)이다 — done invocation 진입 뒤 기록된 새 commit tree는 kind 고정 `stale` rework로 run-scope verify에 돌아가(verify → review → spec_check) 새 sha에서 다시 판정한다. 같은 tree의 재평가는 `done_unmet` 그대로."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _at_spec_check(af_bin, repo, 1, [lf.SPEC_ITEM], gh.spec_met(lf.SHA_B),
+                         gh.integrity(lf.SHA_B, ok=False, flags={"test_deleted": {"paths": ["tests/test_a.py"]}}))
+    unmet = {"decision": "blocked", "reason": "done_unmet", "missing": ["integrity"]}
+    assert run.decision() == unmet
+    assert run.decision() == unmet  # re-evaluating the same tree changes nothing
+    done_inv = run.active()
+    run.add(gh.tree(lf.SHA_C))
+    assert run.replay()[1]["final"] == {"decision": "advance", "node": "done", "key": "stale", "to": "verify"}
+    # `continue` takes it (and would then run the verify of the new sha).
+    run.add(lf.edge_taken(done_inv, "stale", "verify", run.next_invocation(), "rework",
+                          facts=[len(run.records())], collector="work", round=1))
+    assert run.replay()[1]["final"] == {"decision": "verify", "sha": lf.SHA_C, "stacks": ["default"]}
+    assert run.replay()[0] == 0, run.replay()
+    run.add(gh.verify(lf.SHA_C))
+    assert run.decision() == {"decision": "review"}
+    run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C),
+            gh.integrity(lf.SHA_C))
+    assert run.decision() == {"decision": "done"}
