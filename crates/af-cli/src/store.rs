@@ -1,0 +1,334 @@
+//! Run ledger storage (design §5 "쓰기"): the IO half of the ledger, outside
+//! the pure `af-core`.
+//!
+//! Layout: `<common>/agent-flow/runs/<run>/ledger.jsonl` and the run lock
+//! `ledger.lock` (with its inode anchor `ledger.lock.anchor`) next to it. Every path component below the common dir is
+//! opened with `O_NOFOLLOW` relative to its parent directory fd. Writes go
+//! through the storage primitive — `O_EXCL` temporary file (0600), file
+//! fsync, `renameat` over the ledger, directory fsync — so a reader sees
+//! the old or the new ledger, never a torn line. Appends happen only under
+//! the run's `flock`, bound to the lock file's inode (no PID is recorded
+//! or reclaimed, #124·#226), and only when the tail still has the hash the
+//! caller computed its Decision from (`append(record, expected_prev_hash)`).
+
+use std::fs::File;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, linkat, openat, renameat, statat, unlinkat};
+use serde_json::{Map, Value};
+
+pub const LEDGER: &str = "ledger.jsonl";
+pub const LOCK: &str = "ledger.lock";
+/// A hard link to the lock file made when the lock is created: it pins the
+/// lock inode so a replaced lock file is detected (#140).
+pub const LOCK_ANCHOR: &str = "ledger.lock.anchor";
+
+fn replaced(what: &str) -> io::Error {
+    io::Error::other(format!(
+        "run lock {what}; refusing to write (lock replaced?)"
+    ))
+}
+
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// An open run directory.
+pub struct RunDir {
+    dir: OwnedFd,
+    run: String,
+}
+
+/// The held run lock. Dropping it releases the lock.
+pub struct RunLock {
+    _file: File,
+}
+
+pub enum AppendError {
+    /// The tail moved since the caller read it (or no longer reads as a
+    /// valid ledger): recompute the Decision.
+    Conflict,
+    Io(io::Error),
+}
+
+impl From<io::Error> for AppendError {
+    fn from(error: io::Error) -> Self {
+        AppendError::Io(error)
+    }
+}
+
+impl RunDir {
+    /// Open `<common>/agent-flow/runs/<run>/`. `NotFound` means no such run.
+    pub fn open(common: &Path, run: &str) -> io::Result<RunDir> {
+        let base = rustix::fs::open(
+            common,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let root = openat(&base, "agent-flow", DIR_FLAGS, Mode::empty())?;
+        let runs = openat(&root, "runs", DIR_FLAGS, Mode::empty())?;
+        let dir = openat(&runs, run, DIR_FLAGS, Mode::empty())?;
+        Ok(RunDir {
+            dir,
+            run: run.to_owned(),
+        })
+    }
+
+    /// The ledger bytes; a missing ledger file reads as no bytes (which
+    /// `af-core` reports as corruption, never as an empty run).
+    pub fn read_ledger(&self) -> io::Result<Vec<u8>> {
+        let fd = match openat(
+            &self.dir,
+            LEDGER,
+            // O_NONBLOCK: a FIFO must not wait for a writer before the type check.
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+            Err(errno) => return Err(errno.into()),
+        };
+        if !rustix::fs::FileType::from_raw_mode(fstat(&fd)?.st_mode).is_file() {
+            return Err(io::Error::other("ledger is not a regular file"));
+        }
+        let mut bytes = Vec::new();
+        File::from(fd).read_to_end(&mut bytes)?;
+        Ok(bytes)
+    }
+
+    /// Take the run lock (blocking).
+    ///
+    /// The lock file's inode is pinned by its hard-link anchor
+    /// (`ledger.lock.anchor`). After `flock`, the held fd, `ledger.lock` and
+    /// the anchor must name one inode; two names on two inodes (a replaced
+    /// lock or anchor, a symlink) are never trusted (#140: fail-closed, no
+    /// write; G44). One missing name is an interrupted initialisation and is
+    /// repaired first (design §5 v2.10.2: resume-closed).
+    pub fn lock(&self) -> io::Result<RunLock> {
+        self.ensure_lock_names(false)?;
+        let fd = match openat(
+            &self.dir,
+            LOCK,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Err(replaced("disappeared")),
+            Err(rustix::io::Errno::LOOP) => return Err(replaced("is a symlink")),
+            Err(errno) => return Err(errno.into()),
+        };
+        let held = fstat(&fd)?;
+        if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
+            return Err(replaced("is not a regular file"));
+        }
+        let same = |name: &str| {
+            statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|now| now.st_dev == held.st_dev && now.st_ino == held.st_ino)
+        };
+        // Judge before waiting (a replaced lock may be held forever) and
+        // again after acquiring (it may be replaced while we wait).
+        if !same(LOCK_ANCHOR) {
+            return Err(replaced("is not the inode its anchor pins"));
+        }
+        let file = File::from(fd);
+        file.lock()?;
+        if !(same(LOCK) && same(LOCK_ANCHOR)) {
+            return Err(replaced("was replaced while waiting for it"));
+        }
+        Ok(RunLock { _file: file })
+    }
+
+    fn present(&self, name: &str) -> io::Result<Option<rustix::fs::Stat>> {
+        match statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => Ok(Some(stat)),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(errno) => Err(errno.into()),
+        }
+    }
+
+    /// Make both lock names exist. They are made by linking one `O_EXCL`
+    /// temporary file to both names; an interruption between the links
+    /// leaves one name, which is repaired by linking the survivor to the
+    /// missing name, in either order. Two names on two inodes are left for
+    /// [`RunDir::lock`] to refuse. `stop_after_first_link` lets tests
+    /// interrupt the initialisation.
+    fn ensure_lock_names(&self, stop_after_first_link: bool) -> io::Result<()> {
+        for _ in 0..8 {
+            match (self.present(LOCK_ANCHOR)?, self.present(LOCK)?) {
+                (Some(_), Some(_)) => return Ok(()),
+                (Some(anchor), None) => self.relink(LOCK_ANCHOR, &anchor, LOCK)?,
+                (None, Some(lock)) => self.relink(LOCK, &lock, LOCK_ANCHOR)?,
+                (None, None) => {
+                    self.create_lock_names(stop_after_first_link)?;
+                    if stop_after_first_link {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Err(io::Error::other("run lock names keep changing"))
+    }
+
+    fn relink(&self, from: &str, survivor: &rustix::fs::Stat, to: &str) -> io::Result<()> {
+        if !rustix::fs::FileType::from_raw_mode(survivor.st_mode).is_file() {
+            return Err(replaced(
+                "survivor of an interrupted initialisation is not a regular file",
+            ));
+        }
+        match linkat(&self.dir, from, &self.dir, to, AtFlags::empty()) {
+            // EXIST: another process repaired it; NOENT: the survivor went
+            // away. Either way the caller looks again.
+            Ok(()) | Err(rustix::io::Errno::EXIST) | Err(rustix::io::Errno::NOENT) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+        fsync(&self.dir)?;
+        Ok(())
+    }
+
+    fn create_lock_names(&self, stop_after_first_link: bool) -> io::Result<()> {
+        let (name, fd) = self.exclusive_temp(LOCK)?;
+        let result = (|| -> io::Result<()> {
+            File::from(fd).sync_all()?;
+            for target in [LOCK_ANCHOR, LOCK] {
+                match linkat(
+                    &self.dir,
+                    name.as_str(),
+                    &self.dir,
+                    target,
+                    AtFlags::empty(),
+                ) {
+                    Ok(()) => {}
+                    // Another process created this name first. Linking our
+                    // temporary to the other name would pin a second inode,
+                    // so stop: the caller looks again and links the survivor.
+                    Err(rustix::io::Errno::EXIST) => break,
+                    Err(errno) => return Err(errno.into()),
+                }
+                if stop_after_first_link {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
+        fsync(&self.dir)?;
+        result
+    }
+
+    /// A new `.<base>.tmp-<pid>-<n>` file (`O_EXCL`, 0600) in the run dir.
+    fn exclusive_temp(&self, base: &str) -> io::Result<(String, OwnedFd)> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        loop {
+            let name = format!(
+                ".{base}.tmp-{}-{}",
+                std::process::id(),
+                COUNTER.fetch_add(1, Ordering::Relaxed)
+            );
+            match openat(
+                &self.dir,
+                name.as_str(),
+                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            ) {
+                Ok(fd) => return Ok((name, fd)),
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(errno) => return Err(errno.into()),
+            }
+        }
+    }
+
+    fn replace_ledger(&self, _lock: &RunLock, bytes: &[u8]) -> io::Result<()> {
+        let (name, fd) = self.exclusive_temp(LEDGER)?;
+        let result = (|| -> io::Result<()> {
+            let mut file = File::from(fd);
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            renameat(&self.dir, name.as_str(), &self.dir, LEDGER)?;
+            fsync(&self.dir)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
+        }
+        result
+    }
+
+    /// `append(record, expected_prev_hash)`: seal `unsealed` as the next
+    /// record if the tail hash is still `expected_prev_hash`, under the run
+    /// lock. Returns the new record's `seq`.
+    pub fn append(
+        &self,
+        unsealed: Map<String, Value>,
+        expected_prev_hash: &str,
+    ) -> Result<u64, AppendError> {
+        let lock = self.lock()?;
+        let current = self.read_ledger()?;
+        let read = af_core::read(&current, &self.run);
+        if read.error.is_some() || read.ledger.tail_hash() != expected_prev_hash {
+            return Err(AppendError::Conflict);
+        }
+        let line = af_core::seal_next(&current, &self.run, unsealed)
+            .map_err(|why| AppendError::Io(io::Error::other(why)))?;
+        let mut next = current;
+        next.extend_from_slice(&line);
+        self.replace_ledger(&lock, &next)?;
+        Ok(read.ledger.records.len() as u64 + 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lock_initialisation_interrupted_after_the_first_link_resumes() {
+        let root = std::env::temp_dir().join(format!("af-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000001";
+        let dir_path = root.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+
+        dir.ensure_lock_names(true).unwrap();
+        assert!(dir_path.join(LOCK_ANCHOR).is_file());
+        assert!(!dir_path.join(LOCK).exists());
+
+        drop(dir.lock().unwrap());
+        let anchor = std::fs::metadata(dir_path.join(LOCK_ANCHOR)).unwrap();
+        let lock = std::fs::metadata(dir_path.join(LOCK)).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(anchor.ino(), lock.ino());
+        assert_eq!(lock.nlink(), 2);
+        let names: Vec<_> = std::fs::read_dir(&dir_path)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_creator_that_loses_the_anchor_race_does_not_pin_a_second_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let root = std::env::temp_dir().join(format!("af-store-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000002";
+        let dir_path = root.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+
+        // The winner linked only the anchor so far; the loser saw no names
+        // and runs its own creation.
+        dir.create_lock_names(true).unwrap();
+        dir.create_lock_names(false).unwrap();
+        drop(dir.lock().unwrap());
+        let anchor = std::fs::metadata(dir_path.join(LOCK_ANCHOR)).unwrap();
+        let lock = std::fs::metadata(dir_path.join(LOCK)).unwrap();
+        assert_eq!(anchor.ino(), lock.ino());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
