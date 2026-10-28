@@ -110,7 +110,7 @@ graph TB
 
 | 개념 | 키 | 설명 |
 |---|---|---|
-| Repository | `repo_id` = git common dir의 registration identity(#140 계약, 유도값 금지) — **v2.10.10**: `<common>/agent-flow/repo-id`에 기록된 UUIDv7(install 또는 첫 `start`가 `O_EXCL` 임시 파일 + link로 1회 생성, 이후 불변; 경로·inode 해시 유도 금지; 형식 오류·읽기 실패는 오류이지 새 id가 아니다). **v2.10.11**: 각 run은 `run.created.repo_id`에 그 값을 기록한다; 형식 오류인 `repo-id`는 `start`가 rc 2(`repo_id`)로 거부하고 **`af install`이 복원**한다 — 읽히는 ledger들의 `run.created.repo_id`가 하나로 일치하면 그 값, 기록한 run이 없으면 새 id, 둘 이상이면 rc 2(그 run들을 `abort`하면 풀린다); 사람 파일 편집 0(INV-9) | runtime root `<git common dir>/agent-flow/`(ledger·설치본 `kit/`·lock·gitconfig, git-private) + 사용자 상태 루트 `$AGENT_FLOW_STATE_ROOT` → `$XDG_STATE_HOME/agent-flow` → `~/.local/state/agent-flow/`(중앙 ws `worktrees/<repo_id>/`·archive, §16) |
+| Repository | `repo_id` = git common dir의 registration identity(#140 계약, 유도값 금지) — **v2.10.10**: `<common>/agent-flow/repo-id`에 기록된 UUIDv7(install 또는 첫 `start`가 `O_EXCL` 임시 파일 + link로 1회 생성, 이후 불변; 경로·inode 해시 유도 금지; 형식 오류·읽기 실패는 오류이지 새 id가 아니다). **v2.10.11**: 각 run은 `run.created.repo_id`에 그 값을 기록한다; 형식 오류인 `repo-id`는 읽히는 ledger들의 `run.created.repo_id`가 하나로 일치하면 그 값으로 **복원**한다(`start`·`abort`·`install` 누구든, 원자 교체 — 기록된 값이지 새 id가 아니다); 기록한 run이 없으면 `start`는 rc 2(`repo_id`)이고 `af install`이 새 id를 만든다; 기록이 둘 이상으로 갈리면 rc 2(그 run들을 `abort`하면 풀린다); 사람 파일 편집 0(INV-9) | runtime root `<git common dir>/agent-flow/`(ledger·설치본 `kit/`·lock·gitconfig, git-private) + 사용자 상태 루트 `$AGENT_FLOW_STATE_ROOT` → `$XDG_STATE_HOME/agent-flow` → `~/.local/state/agent-flow/`(중앙 ws `worktrees/<repo_id>/`·archive, §16) |
 | Run | `run_id` = UUIDv7(소문자·hyphen 전체 형식만 — 대문자·축약·다른 version은 selector 거부 rc 2, PR 2 확정) | 사용자 요청 하나. composition·bundle digest·integration target을 pin |
 | Spec revision | `(run_id, spec_rev)` 단조 증가 | 초기 SPEC은 무승인 baseline(rev 1, #162), 이후 사용자 채팅 확인 → `spec.delta_confirmed(rev+1)`. 항목 집합 = rev 1 items + delta 순차 적용. 변경은 활성 invocation을 `stale(spec)`으로 만들어 `revision` 엣지로 `spec` 노드 재진입(R11 §10.2) |
 | Plan revision | `(run_id, plan_rev)` 단조 증가 | 분해 결과. `cause: initial\|rework\|revision`·결속 `spec_rev`·task별 `def_digest`(criterion 내용 digest 포함) 기록. 변경은 새 rev + 정의가 바뀐 task와 그 하류 무효화(1단계 `max_tasks: 1`은 전체) |
@@ -1162,7 +1162,7 @@ budget(USD, per run), wall time, attempts(invocation당 retry, `attempt_cap`), c
 - **journal 격리·종결(§6·§14.1, INV-8·INV-9, X4)**: 실패·손상 journal은 그 run만의 보고 항목, 다른 start를 막지 않음; `abort --run <id>`가 종결(안전한 것만 되돌리고 남긴 것을 보고); 다른 프로세스의 되돌림은 작업 있는 ws·움직인 브랜치를 보존.
 - **`spec_id`(§5·§6, X3)**: 64자 상한 + 열거 자유 문자열(`secret_shaped()`).
 - **reflog 앵커 만료(§5, X5)**: `new == 기준선`인 줄이 없으면 `old == 기준선`인 첫 줄부터.
-- **`repo-id`(§3, X6)**: install도 생성; `run.created.repo_id` 기록; 형식 오류는 `af install`이 기록된 값으로 복원(일치할 때), 불일치는 rc 2.
+- **`repo-id`(§3, X6)**: install도 생성; `run.created.repo_id` 기록; 형식 오류는 기록이 일치하면 그 값으로 복원(`start`·`abort`·`install`), 기록 없음은 `start` rc 2 → `af install`이 새 id, 불일치는 rc 2.
 - **archive 경계(§5, 설계 정합 4)**: 상태 루트 미정·`repo-id` 손상 → run 디렉터리 안 `archive/`(성공); 상태 루트 아래 쓰기 실패 → rc 1·marker 없음·claim 유지.
 - **관측 경합(§5, X8)**: 5회 재측정에도 tail이 움직이면 쓰기 0·rc 1.
 - **stale lock 안내(§6, X7)**: `stale_index_lock{command, cwd}`, 안내대로 실행하면 통과.
