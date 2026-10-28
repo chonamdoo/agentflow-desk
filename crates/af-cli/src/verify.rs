@@ -279,6 +279,27 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
     })
 }
 
+/// The pinned gates, one render line each (`<stack>: <gate> <argv>`; the
+/// render's S2, design §8.3). A stack whose copy is missing shows nothing.
+pub fn gate_lines(dir: &RunDir, records: &[Record]) -> Vec<String> {
+    let mut out = Vec::new();
+    for pin in pinned_stacks(records) {
+        let Some(profile) = stack_profile(dir, &pin) else {
+            continue;
+        };
+        for gate in &profile.gates {
+            out.push(format!(
+                "{}: {} `{}`{}",
+                pin.id,
+                gate.id,
+                gate.argv.join(" "),
+                if gate.required { "" } else { " (optional)" }
+            ));
+        }
+    }
+    out
+}
+
 // --- the sandboxed execution ---------------------------------------------------------------
 
 /// Host toolchain pins (§13 (ii)): name → canonical path.

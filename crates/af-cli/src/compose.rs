@@ -1,0 +1,154 @@
+//! Loading a kit composition for `start` and `decl check composition`
+//! (design §10.4·§10.5, V19; §20.2 PR 11).
+//!
+//! The YAML goes through the strict declaration loader (#300), then the
+//! graph model ([`af_core::graph::from_value`], V01·V02), the loader's
+//! expansion and the stage-1 validator (V03–V10·V12·V14·V20·V21). A
+//! stage-1 bundle loads only a built-in graph, and the asset must be that
+//! graph exactly (V19) — the interpreter runs the built-in data.
+
+use af_core::graph::{self, Expanded, Finding};
+use af_core::policy::Limits;
+use af_decl::schema::Cx;
+use af_decl::yaml;
+use serde_json::{Value, json};
+
+/// A loaded, validated composition.
+pub struct Loaded {
+    pub expanded: Expanded,
+    /// `(prompt_ref, bytes)` of every node prompt, from the kit assets.
+    pub prompts: Vec<(String, &'static [u8])>,
+}
+
+/// The findings of `bytes` as a composition (empty: valid). `limits` adds
+/// V14's fuel check against a pinned policy.
+pub fn check(
+    bytes: &[u8],
+    label: &str,
+    limits: Option<&Limits>,
+) -> Result<(Expanded, Vec<Finding>), String> {
+    let mut cx = Cx::new();
+    let src = cx.add(label);
+    let node = yaml::load(bytes, label, src).map_err(|e| e.to_string())?;
+    match graph::from_value(&node.to_json()) {
+        Ok(g) => {
+            let exp = graph::expand(&g);
+            let findings = graph::validate(&exp, limits);
+            Ok((exp, findings))
+        }
+        Err(findings) => Ok((
+            graph::expand(&graph::Graph {
+                id: String::new(),
+                version: 0,
+                kind: String::new(),
+                entry: String::new(),
+                nodes: Vec::new(),
+                edges: Vec::new(),
+            }),
+            findings,
+        )),
+    }
+}
+
+/// Load the kit composition `id@version` for a run (V19).
+pub fn load(id: &str, version: u64, bytes: &[u8], limits: &Limits) -> Result<Loaded, String> {
+    let label = format!("kit:compositions/{id}/{version}.yaml");
+    let (expanded, findings) = check(bytes, &label, Some(limits))?;
+    if !findings.is_empty() {
+        return Err(format!(
+            "{label} does not validate: {}",
+            serde_json::to_string(&findings).unwrap_or_default()
+        ));
+    }
+    let Some(builtin) = graph::builtin(id, version) else {
+        return Err(format!(
+            "{id}@{version} is not a graph this stage-1 kit runs (V19)"
+        ));
+    };
+    if expanded != graph::expand(&builtin) {
+        return Err(format!(
+            "{label} is not the built-in {id}@{version} graph (V19)"
+        ));
+    }
+    let mut prompts = Vec::new();
+    for node in &expanded.graph.nodes {
+        if let Some(reference) = node.param_str("prompt_ref") {
+            let path = format!("compositions/{id}/{reference}");
+            let Some(body) = af_install::asset_bytes(&path) else {
+                return Err(format!("{label}: prompt {reference} is not embedded"));
+            };
+            prompts.push((reference.to_owned(), body));
+        }
+    }
+    Ok(Loaded { expanded, prompts })
+}
+
+/// V25·V26 for the attach overlay: every attached node path names a node
+/// of the expanded graph whose kind takes skills (`agent_step`, `review`).
+pub fn check_attach(
+    exp: &Expanded,
+    placements: &serde_json::Map<String, Value>,
+) -> Result<(), Finding> {
+    for path in placements.keys() {
+        match exp.node(path) {
+            None => {
+                return Err(Finding {
+                    code: "V25".into(),
+                    path: path.clone(),
+                    message: format!(
+                        "skills are attached to {path:?}, which is not a node of {}@{}",
+                        exp.graph.id, exp.graph.version
+                    ),
+                    cycle: None,
+                    related: Vec::new(),
+                });
+            }
+            Some(node) if !matches!(node.kind, graph::Kind::AgentStep | graph::Kind::Review) => {
+                return Err(Finding {
+                    code: "V26".into(),
+                    path: path.clone(),
+                    message: format!(
+                        "skills attach to agent_step or review nodes; {path} is {}",
+                        node.kind.name()
+                    ),
+                    cycle: None,
+                    related: Vec::new(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// The `decl check composition` report fields.
+pub fn report(exp: &Expanded, findings: &[Finding], limits: Option<&Limits>) -> Value {
+    let mut out = json!({
+        "ok": findings.is_empty(),
+        "errors": findings,
+    });
+    if findings.is_empty() {
+        out["digest_expanded"] = json!(exp.digest());
+        out["expanded"] = exp.to_value();
+        if let Some(l) = limits {
+            out["fuel_bound"] = json!(exp.fuel_bound(l));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_shipped_core_stage1_asset_is_the_builtin_graph() {
+        let bytes = af_install::asset_bytes("compositions/core-stage1/1.yaml").expect("embedded");
+        let limits = af_decl::policy::kit_defaults();
+        let loaded = load("core-stage1", 1, bytes, &limits).expect("loads");
+        let builtin = graph::builtin("core-stage1", 1).expect("built in");
+        assert_eq!(loaded.expanded, graph::expand(&builtin));
+        assert_eq!(loaded.prompts.len(), 1);
+        assert_eq!(loaded.expanded.fuel_bound(&limits), 110);
+    }
+}

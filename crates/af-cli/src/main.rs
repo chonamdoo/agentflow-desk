@@ -7,7 +7,7 @@
 //! lines), `continue` (observation, take-over, approval, stale lock — render
 //! arrives with the interpreter PR), `abort`,
 //! `install` (also `run install` and the `af <dir>` shorthand),
-//! `plan schema`, `handoff schema`, `stack detect`, the read-only declaration views
+//! `plan schema`, `plan submit`, `handoff schema`, `render --task`, `stack detect`, the read-only declaration views
 //! `af decl check|profile|stacks` (design §6 G-P15), the five registered `hook <name>`
 //! entry points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
 //! read-only host adapter views `af host …` (design §8.2) and `sandbox
@@ -23,15 +23,19 @@
 #![forbid(unsafe_code)]
 
 mod claim;
+mod compose;
 mod decl;
 mod gitctl;
 mod hook;
 mod host;
+mod interp;
 mod journal;
 mod lifecycle;
 mod observe;
+mod plan;
 mod principal;
 mod project;
+mod render_cmd;
 mod runsel;
 mod sandbox_cmd;
 mod stack;
@@ -62,7 +66,9 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
                      | af install [options] \
-                     | af plan schema | af handoff schema | af hook <name> [--host <host>] \
+                     | af plan schema | af plan submit <file|-> [--run <uuidv7>|--worktree int-<run>] \
+                     | af handoff schema | af render --task <id> [--run <uuidv7>|--worktree int-<run>] \
+                     | af hook <name> [--host <host>] \
                      | af host normalize|capabilities --host <claude|generic> \
                      | af host collect --host <h> [--exit-code N|--signal N] \
                      | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
@@ -149,6 +155,8 @@ enum Command {
     Install(Vec<String>),
     Status(lifecycle::Select),
     Schema(&'static str),
+    PlanSubmit(plan::PlanOpts),
+    Render(render_cmd::RenderOpts),
     Hook(String, Option<String>),
     StackDetect(Vec<String>),
     Host(host::HostCommand),
@@ -215,6 +223,8 @@ fn parse(args: &[String]) -> Option<Command> {
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
         ["status", rest @ ..] => lifecycle::parse_status(rest).map(Command::Status),
         ["plan", "schema"] => Some(Command::Schema("plan-submit")),
+        ["plan", rest @ ..] => plan::parse(rest).map(Command::PlanSubmit),
+        ["render", rest @ ..] => render_cmd::parse(rest).map(Command::Render),
         ["handoff", "schema"] => Some(Command::Schema("handoff")),
         ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
         w if is_hook(w) => Some(Command::Hook(
@@ -469,6 +479,8 @@ fn run(command: &Command) -> Outcome {
         Command::Install(args) => install(args),
         Command::Status(sel) => lifecycle::status_cmd(sel),
         Command::Schema(name) => schema(name),
+        Command::PlanSubmit(opts) => plan::run(opts),
+        Command::Render(opts) => render_cmd::run(opts),
         Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
         Command::StackDetect(args) => stack::detect_command(args),
         Command::Host(command) => host::run(command),

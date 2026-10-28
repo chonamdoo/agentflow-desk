@@ -5,7 +5,8 @@
 //!
 //! - `check <kind> <path>`: one file through the strict loader and its schema
 //!   (`profile`, `profile-local`, `team`, `skills-local`, `stacks-local`,
-//!   `skills-staging`, `stacks-staging`, or `yaml` for structure only).
+//!   `skills-staging`, `stacks-staging`, `composition` — the graph loader
+//!   and the stage-1 validator, §10.5 — or `yaml` for structure only).
 //! - `profile <id> [--stack <id>]`: the checkout's `.agent-flow/profiles/<id>.yaml`
 //!   (`project`) or else the embedded catalog (`catalog`), with its
 //!   `.local.yaml` overrides merged (§32.7).
@@ -32,6 +33,7 @@ const KINDS: &[&str] = &[
     "stacks-local",
     "skills-staging",
     "stacks-staging",
+    "composition",
     "yaml",
 ];
 
@@ -115,6 +117,18 @@ pub(crate) fn read_optional(path: &Path) -> Result<Option<Source>, DeclError> {
 fn check(kind: &str, path: &str) -> Outcome {
     let file = Path::new(path);
     let bytes = read_bytes(file).map_err(refused)?;
+    if kind == "composition" {
+        // §10.5 error format on stdout; rc 2 when there is any finding.
+        let limits = af_decl::policy::kit_defaults();
+        let (exp, findings) =
+            crate::compose::check(&bytes, path, Some(&limits)).map_err(|e| (e, 2))?;
+        let mut out = json!({"kind": kind, "path": path, "digest": af_decl::sha256_hex(&bytes)});
+        let report = crate::compose::report(&exp, &findings, Some(&limits));
+        for (k, v) in report.as_object().into_iter().flatten() {
+            out[k] = v.clone();
+        }
+        return Ok((line(&out), if findings.is_empty() { 0 } else { 2 }));
+    }
     let mut cx = Cx::new();
     let src = cx.add(path);
     let file_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
