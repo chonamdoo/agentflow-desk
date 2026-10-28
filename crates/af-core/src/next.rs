@@ -2034,4 +2034,80 @@ mod tests {
         let at_plan = state(vec![rec("edge.taken", edge_payload(&edge, "x"))]);
         assert_eq!(at_plan.decision, Decision::Render);
     }
+
+    /// Drive `next_step` to a fixed point the way `continue` does (edges and
+    /// the revision baseline only), returning the final step and the records.
+    fn drive(mut records: Vec<Map<String, Value>>) -> (Next, Vec<Map<String, Value>>) {
+        for _ in 0..16 {
+            let bytes = ledger(records.clone());
+            let r = read(&bytes, RUN);
+            let step = fold(&r.ledger.records).next_step();
+            match &step.effect {
+                Effect::Edge { edge, .. } => {
+                    records.push(rec("edge.taken", edge_payload(edge, "x")))
+                }
+                Effect::Baseline {
+                    rev,
+                    from,
+                    artifact_path,
+                    artifact_digest,
+                    items,
+                } => {
+                    records.push(rec(
+                        "spec.baselined",
+                        json!({"rev": rev, "cause": "revision", "from": from,
+                               "artifact_path": artifact_path, "artifact_digest": artifact_digest,
+                               "items": items}),
+                    ));
+                }
+                _ => return (step, records),
+            }
+        }
+        panic!("no fixed point")
+    }
+
+    #[test]
+    fn a_confirmed_delta_takes_one_revision_and_the_reentered_plan_asks_again() {
+        let item = json!({"spec_id": "S1", "requirement": "r", "verifier": {"kind": "manual"}});
+        let changed = json!({"kind": "modified", "spec_id": "S1", "requirement_before": "r",
+                             "requirement_after": "r2", "verifier": {"kind": "manual", "target": null}});
+        let actor =
+            json!({"kind": "human", "channel": "chat", "session_id": null, "turn_ref": null});
+        let mut records = vec![
+            rec(
+                "node.entered",
+                json!({"invocation": "i1", "path": "spec", "kind": "spec", "scope": "run",
+                                       "cause": "start", "inputs": {}}),
+            ),
+            rec(
+                "spec.baselined",
+                json!({"rev": 1, "cause": "initial", "artifact_path": "s",
+                                         "artifact_digest": "d", "items": [item]}),
+            ),
+        ];
+        let (step, r) = drive(records);
+        assert_eq!(step.decision, Decision::Render);
+        records = r;
+        records.push(rec(
+            "plan.validated",
+            json!({"rev": 1, "cause": "initial", "spec_rev": 1,
+                                                  "tasks": [{"task_id": "t1", "def_digest": "d"}]}),
+        ));
+        let (_, r) = drive(records);
+        records = r;
+        records.push(rec("spec.delta_confirmed", json!({
+            "rev": 2, "supersedes_rev": 1, "items": [changed], "delta_digest": "D", "artifact_digest": "A",
+            "authorized_by": actor, "recorded_by": {"kind": "agent"}})));
+        let (step, r) = drive(records.clone());
+        assert_eq!(step.decision, Decision::Render);
+        let bytes = ledger(r.clone());
+        let read = read(&bytes, RUN);
+        let state = fold(&read.ledger.records);
+        assert_eq!(state.revisions(), 1);
+        assert_eq!(state.active().map(|i| i.path.as_str()), Some("plan"));
+        // INV-2: the same prefix decides the same; replaying it again takes no second revision.
+        let (again, r2) = drive(r.clone());
+        assert_eq!(again.decision, step.decision);
+        assert_eq!(r2.len(), r.len());
+    }
 }
