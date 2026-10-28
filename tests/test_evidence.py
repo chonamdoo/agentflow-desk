@@ -302,11 +302,12 @@ def test_a_new_commit_at_done_unmet_routes_back_through_verify(af_bin: Path, tmp
     assert run.decision() == unmet  # re-evaluating the same tree changes nothing
     done_inv = run.active()
     run.add(gh.tree(lf.SHA_C))
+    assert run.replay()[1]["final"] == {"decision": "advance", "node": "done", "key": "stale", "to": "verify"}
+    # `continue` takes it (and would then run the verify of the new sha).
+    run.add(lf.edge_taken(done_inv, "stale", "verify", run.next_invocation(), "rework",
+                          facts=[len(run.records())], collector="work", round=1))
     assert run.replay()[1]["final"] == {"decision": "verify", "sha": lf.SHA_C, "stacks": ["default"]}
-    run.decision()
-    back = run.edges()[-1]
-    assert (back["from_invocation"], back["key"], back["to_path"], back["class"]) == (
-        done_inv, "stale", "verify", "rework")
+    assert run.replay()[0] == 0, run.replay()
     run.add(gh.verify(lf.SHA_C))
     assert run.decision() == {"decision": "review"}
     run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C),
