@@ -350,23 +350,33 @@ struct Asset {
     disposition: Disposition,
 }
 
-/// `git <args>` in the leader under the controller git environment.
-fn controller_git(git: &str, leader: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+/// `git` (the pinned binary) in the leader under the controller git
+/// environment (§7.2): no inherited env, no system config, the kit
+/// gitconfig as global, no optional locks, no fsmonitor. Callers add arguments, stdio and, for a linked checkout, its directory.
+pub fn controller_git_command(git: impl AsRef<std::ffi::OsStr>, leader: &Path) -> Command {
     let gitconfig = leader.join(GITCONFIG_PATH);
     let global = if gitconfig.is_file() {
-        gitconfig.to_string_lossy().into_owned()
+        gitconfig.into_os_string()
     } else {
-        "/dev/null".to_owned()
+        "/dev/null".into()
     };
-    Command::new(git)
-        .args(args)
+    let mut command = Command::new(git);
+    command
+        .args(["-c", "core.fsmonitor=false"])
         .current_dir(leader)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("LC_ALL", "C")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", global)
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    command
+}
+
+/// `git <args>` in the leader under the controller git environment.
+fn controller_git(git: &str, leader: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+    controller_git_command(git, leader)
+        .args(args)
         .stdin(Stdio::null())
         .output()
 }

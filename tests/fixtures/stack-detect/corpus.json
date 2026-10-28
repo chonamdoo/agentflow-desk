@@ -1,6 +1,6 @@
 {
  "about": "Stack detection fixture corpus (design §20.2 PR 7, R15 r1 §2.3·§4.4·D-P8; ledger #10). Each case is a checkout tree; `expect` is the full `af stack detect --json` answer for it besides `.agent-flow` (always skipped as fixed, added by the guard). `origin` names the v1 assertion a case carries over (read from references/v1@b421c977/tests, never imported) or the R15 class it covers. `detect_rules_digest` pins the built-in rules: a rules change must update it and these cases together.",
- "detect_rules_digest": "TBD",
+ "detect_rules_digest": "73f35d9cab4aef3409515181fbb6f904601d4e6c113b6c521991bcf5c985c4ed",
  "default_max_depth": 3,
  "cases": [
   {

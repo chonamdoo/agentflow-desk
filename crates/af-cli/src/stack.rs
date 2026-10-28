@@ -5,18 +5,18 @@
 //! Read-only: it opens directories and manifest files without following
 //! symlinks and asks git which paths are ignored (`git check-ignore`, the
 //! git pinned at install, under the controller git environment of §7.2 —
-//! `GIT_OPTIONAL_LOCKS=0`, no system config, the kit gitconfig as global).
+//! shared with install: no optional locks, no system config, no fsmonitor,
+//! the kit gitconfig as global).
 //! It writes nothing, records nothing and uses no network.
 
-use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use af_core::detect::{
-    self, Content, DEFAULT_MAX_DEPTH, Dir, File, MANIFESTS, MAX_DEPTH_LIMIT, MAX_MANIFEST_BYTES,
+    self, Content, DEFAULT_MAX_DEPTH, Dir, File, MAX_DEPTH_LIMIT, MAX_MANIFEST_BYTES, RULES,
     Report, Tree,
 };
 
@@ -110,10 +110,11 @@ fn abs(top: &Path, raw: &[u8]) -> PathBuf {
     }
 }
 
-/// Which of `paths` (raw, relative to `top`) git ignores.
+/// Which of `paths` (raw, relative to `top`) git ignores: `check-ignore`
+/// under the shared controller git environment (§7.2).
 struct Git {
     binary: PathBuf,
-    gitconfig: PathBuf,
+    leader: PathBuf,
 }
 
 impl Git {
@@ -121,33 +122,24 @@ impl Git {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let global = if self.gitconfig.is_file() {
-            self.gitconfig.clone().into_os_string()
-        } else {
-            OsString::from("/dev/null")
-        };
-        let mut child = Command::new(&self.binary)
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "check-ignore",
-                "-z",
-                "--stdin",
-            ])
+        let mut child = af_install::install::controller_git_command(&self.binary, &self.leader)
+            .args(["check-ignore", "-z", "--stdin"])
             .current_dir(top)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .env("LC_ALL", "C")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", global)
-            .env("GIT_OPTIONAL_LOCKS", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("cannot run {}: {e}", self.binary.display()))?;
+        // Every path goes in as `./<path>`: a name such as `:x`, `:!y` or
+        // `:(glob)z` is then never read as pathspec magic. (`check-ignore`
+        // refuses `GIT_LITERAL_PATHSPECS=1` — "magic not supported:
+        // 'literal'", git 2.43.) The answer echoes each path as given.
+        let quoted: Vec<Vec<u8>> = paths
+            .iter()
+            .map(|p| [b"./", p.as_slice()].concat())
+            .collect();
         let mut input = Vec::new();
-        for path in paths {
+        for path in &quoted {
             input.extend_from_slice(path);
             input.push(0);
         }
@@ -171,7 +163,7 @@ impl Git {
             .split(|b| *b == 0)
             .filter(|p| !p.is_empty())
             .collect();
-        Ok(paths
+        Ok(quoted
             .iter()
             .map(|p| listed.contains(p.as_slice()))
             .collect())
@@ -195,23 +187,27 @@ fn read_manifest(path: &Path) -> Content {
     Content::Bytes(bytes)
 }
 
+/// A child directory found while reading `level[parent]`.
+struct Child {
+    parent: usize,
+    scan: Scan,
+}
+
 /// Breadth-first scan of `top` down to `max_depth`; one `check-ignore` per
-/// level. Directories that `detect::skip_reason` excludes are named in the
-/// tree but never opened.
+/// level. Directories that `detect::skip_reason` excludes — including the
+/// platform folders an app root owns, decided from the parent's manifests —
+/// are named in the tree but never opened.
 fn scan(top: &Path, max_depth: u32, git: &Git) -> Result<Tree, String> {
     let mut tree = Tree::default();
     let mut level = vec![Scan {
         raw: Vec::new(),
         node: Dir {
             path: ".".to_owned(),
-            depth: 0,
-            ignored: false,
-            nested_checkout: false,
-            files: Vec::new(),
+            ..Dir::default()
         },
     }];
     while !level.is_empty() {
-        let mut children: Vec<Scan> = Vec::new();
+        let mut children: Vec<Child> = Vec::new();
         let mut file_slots: Vec<(usize, usize)> = Vec::new();
         let mut queries: Vec<Vec<u8>> = Vec::new();
         for (index, dir) in level.iter_mut().enumerate() {
@@ -226,33 +222,42 @@ fn scan(top: &Path, max_depth: u32, git: &Git) -> Result<Tree, String> {
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             for (name, kind) in entries {
-                if name == b".git" {
+                if name == RULES.nested_checkout.as_bytes() {
                     continue;
                 }
                 let raw = join_raw(&dir.raw, &name);
-                if kind.is_dir() {
-                    let nested = fs::symlink_metadata(abs(top, &raw).join(".git")).is_ok();
-                    children.push(Scan {
-                        raw,
-                        node: Dir {
-                            path: join_shown(&dir.node.path, &encode(&name)),
-                            depth: dir.node.depth + 1,
-                            ignored: false,
-                            nested_checkout: nested,
-                            files: Vec::new(),
+                let manifest = RULES.manifests.iter().find(|m| m.name.as_bytes() == name);
+                // A symlink to a directory is reported, never followed (the
+                // target is only stat'ed).
+                let symlinked_dir = kind.is_symlink()
+                    && manifest.is_none()
+                    && fs::metadata(abs(top, &raw)).is_ok_and(|m| m.is_dir());
+                if kind.is_dir() || symlinked_dir {
+                    let nested = kind.is_dir()
+                        && fs::symlink_metadata(abs(top, &raw).join(RULES.nested_checkout)).is_ok();
+                    children.push(Child {
+                        parent: index,
+                        scan: Scan {
+                            raw,
+                            node: Dir {
+                                path: join_shown(&dir.node.path, &encode(&name)),
+                                depth: dir.node.depth + 1,
+                                symlink: symlinked_dir,
+                                nested_checkout: nested,
+                                ..Dir::default()
+                            },
                         },
                     });
                     continue;
                 }
-                let Some((manifest, read)) = MANIFESTS.iter().find(|(m, _)| m.as_bytes() == name)
-                else {
+                let Some(manifest) = manifest else {
                     continue;
                 };
                 let content = if kind.is_symlink() {
                     Content::Symlink
                 } else if !kind.is_file() {
-                    Content::Unreadable("is not a regular file".to_owned())
-                } else if *read {
+                    Content::Unreadable(RULES.not_regular_error.to_owned())
+                } else if manifest.read {
                     read_manifest(&abs(top, &raw))
                 } else {
                     Content::Present
@@ -260,18 +265,20 @@ fn scan(top: &Path, max_depth: u32, git: &Git) -> Result<Tree, String> {
                 file_slots.push((index, dir.node.files.len()));
                 queries.push(raw);
                 dir.node.files.push(File {
-                    name: (*manifest).to_owned(),
+                    name: manifest.name.to_owned(),
                     content,
                 });
             }
         }
-        let dir_queries: Vec<usize> = children
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| detect::skip_reason(&c.node, max_depth).is_none())
-            .map(|(i, _)| i)
+        // Ignore status first (the parent's manifests decide ownership), then
+        // the full skip decision.
+        let unskipped = |c: &Child, level: &[Scan]| {
+            detect::skip_reason(&c.scan.node, Some(&level[c.parent].node), max_depth).is_none()
+        };
+        let dir_queries: Vec<usize> = (0..children.len())
+            .filter(|i| unskipped(&children[*i], &level))
             .collect();
-        queries.extend(dir_queries.iter().map(|i| children[*i].raw.clone()));
+        queries.extend(dir_queries.iter().map(|i| children[*i].scan.raw.clone()));
         let ignored = git.ignored(top, &queries)?;
         for (slot, flag) in file_slots.iter().zip(&ignored) {
             if *flag {
@@ -279,14 +286,19 @@ fn scan(top: &Path, max_depth: u32, git: &Git) -> Result<Tree, String> {
             }
         }
         for (i, flag) in dir_queries.iter().zip(&ignored[file_slots.len()..]) {
-            children[*i].node.ignored = *flag;
+            children[*i].scan.node.ignored = *flag;
         }
+        let walk: Vec<bool> = children.iter().map(|c| unskipped(c, &level)).collect();
         tree.dirs.extend(level.into_iter().map(|s| s.node));
-        let (walk, stop): (Vec<Scan>, Vec<Scan>) = children
-            .into_iter()
-            .partition(|c| detect::skip_reason(&c.node, max_depth).is_none());
-        tree.dirs.extend(stop.into_iter().map(|s| s.node));
-        level = walk;
+        let mut next = Vec::new();
+        for (child, walk) in children.into_iter().zip(walk) {
+            if walk {
+                next.push(child.scan);
+            } else {
+                tree.dirs.push(child.scan.node);
+            }
+        }
+        level = next;
     }
     Ok(tree)
 }
@@ -364,11 +376,7 @@ pub fn detect_command(args: &[String]) -> Result<(String, u8), (String, u8)> {
             2,
         )
     })?;
-    let layout = af_install::kitjson::Layout::new(&leader, &location.common);
-    let git = Git {
-        binary,
-        gitconfig: layout.gitconfig(),
-    };
+    let git = Git { binary, leader };
     let tree = scan(&location.top, opts.max_depth, &git).map_err(|e| (e, 1))?;
     let report = detect::detect(&tree, opts.max_depth);
     let text = if opts.json {
@@ -429,7 +437,7 @@ mod tests {
     #[test]
     fn every_profile_the_rules_name_is_in_the_builtin_catalog() {
         let catalog = af_install::install::catalog_profiles();
-        for profile in detect::PROFILES {
+        for profile in detect::profiles() {
             assert!(catalog.iter().any(|c| c == profile), "{profile}");
         }
     }
