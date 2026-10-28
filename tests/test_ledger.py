@@ -959,11 +959,23 @@ def test_policy_pin_accepts_the_later_policy_keys_without_changing_the_decision(
     _, plain = _final(af_bin, repo, records, 1)
     later = lf.policy_pinned(max_schema_errors=10, attempt={"max_turns": 60, "budget_usd": None},
                              render={"max_tokens": 8000}, stale_run_days=14, stale_lock_min_age_s=30,
-                             model={"fallback": "refuse"})
+                             model={"fallback": "forbid"})
     records[1] = later
     _, extended = _final(af_bin, repo, records, 2)
     assert extended["error"] is None
     assert extended["final"] == plain["final"] == PROVIDER_BLOCKED
+
+
+@pytest.mark.parametrize("pin", [{"model": {"fallback": "refuse"}}, {"model": {"fallback": None}},
+                                 {"model": {}}, {"attempt": {"max_turns": 60}},
+                                 {"verify": {"rerun_on_fail": 1, "stacks": "all"}}])
+def test_policy_pin_later_keys_are_closed(af_bin: Path, repo: Path, pin: dict):
+    """원장 해당 없음 — 설계 §5 `policy.pinned` 키 전수(PR 6)·§31 `policy.model.fallback: forbid`(1a 유일값): 닫힌 enum 밖 값·부분 객체·미지 키는 손상."""
+    records = lf.base_run()
+    records[1] = lf.policy_pinned(**pin)
+    code, body = _final(af_bin, repo, records)
+    assert code == 2
+    assert body["final"] == _blocked("ledger_corrupt")
 
 
 def test_schema_ahead_is_judged_before_the_hash_rules(af_bin: Path, repo: Path):
