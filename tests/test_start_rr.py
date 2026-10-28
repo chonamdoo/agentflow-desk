@@ -105,14 +105,14 @@ def test_secret_shaped_and_overlong_spec_ids_are_refused(af_bin: Path, tmp_path:
 
 
 def test_a_journal_that_cannot_be_undone_blocks_no_other_start_and_abort_closes_it(af_bin: Path, tmp_path: Path):
-    """원장 #81 — 유지 — 설계 §6·§14.1 v2.10.11·INV-8·INV-9: 되돌리지 못한 journal(잠긴 orphan worktree)은 그 run만의 `stuck` 항목 — 다른 start는 rc 0, `abort --run`이 journal을 닫고 남긴 것을 보고(X4)."""
+    """원장 #81 — 유지 — 설계 §6·§14.1 v2.10.11(3차 리뷰)·INV-8·INV-9: 중단 journal(잠긴 orphan worktree)은 그 run만의 `pending` 항목 — 다른 start는 rc 0, `abort --run`이 journal을 닫고 남긴 것을 보고(X4)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
     orphan = _kill_after_worktree(rp)
     rp.git("worktree", "lock", orphan["ws"])
     for _ in range(2):
         sh.ok_start(rp)
     [row] = _interrupted(rp)
-    assert row["run"] == orphan["run"] and row["state"] == "stuck" and row["reason"], row
+    assert row["run"] == orphan["run"] and row["state"] == "pending", row
     assert f"af abort --run {orphan['run']}" in row["recovery"]
     closed = sh.af(rp, "abort", "--run", orphan["run"])
     assert closed.returncode == 0, closed.stdout + closed.stderr
@@ -121,7 +121,7 @@ def test_a_journal_that_cannot_be_undone_blocks_no_other_start_and_abort_closes_
 
 
 def test_recovery_keeps_an_orphan_ws_that_has_work(af_bin: Path, tmp_path: Path):
-    """원장 #91·#126 — 유지(미커밋·커밋 작업이 있는 ws는 지우지 않음) — 설계 §6 v2.10.11: 다른 start의 되돌림은 base 그대로인 ws만 지운다(X4)."""
+    """원장 #91·#126 — 유지(미커밋·커밋 작업이 있는 ws는 지우지 않음) — 설계 §6 v2.10.11(3차 리뷰): 다른 start는 손대지 않고, `abort --run`은 base 그대로인 ws만 지운다(X4)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
     orphan = _kill_after_worktree(rp)
     ws = Path(orphan["ws"])
@@ -130,9 +130,13 @@ def test_recovery_keeps_an_orphan_ws_that_has_work(af_bin: Path, tmp_path: Path)
     assert ws.is_dir() and rp.git("rev-parse", "HEAD", cwd=ws) == head
     assert f"refs/heads/int-{orphan['run']}" in sh.branches(rp)
     [row] = _interrupted(rp)
-    assert row["state"] == "stuck"
+    assert row["state"] == "pending"
     assert sh.af(rp, "abort", "--run", orphan["run"]).returncode == 0
-    assert ws.is_dir() and _interrupted(rp) == []
+    # 최종 리뷰 개정: the ws with work is moved aside (never deleted), its commits stay on the branch.
+    [moved] = list((ws.parent / ".aborted").iterdir())
+    assert (moved / "x.txt").read_text() == "x\n" and _interrupted(rp) == []
+    assert f"refs/heads/int-{orphan['run']}" in sh.branches(rp)
+    assert rp.git("rev-parse", f"refs/heads/int-{orphan['run']}") == head
 
 
 def test_a_damaged_journal_is_reported_and_closed_by_abort(af_bin: Path, tmp_path: Path):
@@ -177,7 +181,7 @@ def test_an_expired_reflog_anchor_still_accepts_a_fast_forward(af_bin: Path, tmp
 
 
 def test_install_creates_the_repo_id_and_a_damaged_one_is_restored_from_the_runs(af_bin: Path, tmp_path: Path):
-    """원장 #140 — 유지(registration identity, 유도값 금지) — 설계 §3 v2.10.11: install이 `repo-id`를 만들고 run은 `run.created.repo_id`로 기록한다; 손상된 id는 기록이 일치하면 그 값으로 복원(새 id 아님), 기록이 없으면 `start` rc 2 → `af install`이 만든다 — 사람 파일 편집 0(X6)."""
+    """원장 #140 — 유지(registration identity, 유도값 금지) — 설계 §3 v2.10.11: install이 `repo-id`를 만들고 run은 `run.created.repo_id`로 기록한다; 손상된 id는 활성 run의 기록이 일치하면 그 값으로 복원(새 id 아님), 활성 run의 기록이 없으면 `start`가 새 id를 만든다(3차 리뷰) — 사람 파일 편집 0(X6)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
     path = rp.common / "agent-flow" / "repo-id"
     recorded = path.read_text().strip()
@@ -186,26 +190,29 @@ def test_install_creates_the_repo_id_and_a_damaged_one_is_restored_from_the_runs
     path.write_text("garbage\n")
     again, _ = sh.ok_start(rp)
     assert path.read_text().strip() == recorded and sh.ws_of(again).parent.name == recorded
-    # No run records an id: start refuses, install makes one.
+    # No active run records an id: start makes a fresh one (3차 리뷰).
     fresh = sh.setup(af_bin, tmp_path / "fresh", files=PY)
     (fresh.common / "agent-flow" / "repo-id").write_text("garbage\n")
-    assert sh.refused(sh.start(fresh))["refused"] == "repo_id"
-    ih.ok_install(af_bin, fresh.leader, fresh.home)
-    sh.ok_start(fresh)
+    made, _ = sh.ok_start(fresh)
+    new = (fresh.common / "agent-flow" / "repo-id").read_text().strip()
+    assert new != "garbage" and sh.ws_of(made).parent.name == new
 
 
 def test_abort_seals_into_the_run_dir_when_the_repo_id_is_unusable(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §5 v2.10.11 archive 경계: `repo-id`를 쓸 수 없으면 run 디렉터리 안 `archive/`에 같은 형식으로 봉인하고 abort는 성공(X6·설계 정합 4)."""
+    """원장 해당 없음 — 설계 §5 v2.10.11 archive 경계: `repo-id`를 쓸 수 없으면(손상 + 활성 run 기록이 갈림) run 디렉터리 안 `archive/`에 같은 형식으로 봉인하고 abort는 성공(X6·설계 정합 4)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
-    path = rp.common / "agent-flow" / "repo-id"
-    path.write_text("garbage\n")  # before any run records it: nothing to restore from
-    body = {"run": lf.run_id(7)}
-    ledger = lf.write_run(rp.common, body["run"], lf.base_run())
+    runs = [lf.run_id(7), lf.run_id(8)]
+    for run, repo_id in zip(runs, ("01a18000-0000-7000-8000-0000000000a1", "01a18000-0000-7000-8000-0000000000b2")):
+        records = lf.base_run()
+        records[0] = lf.run_created(repo_id=repo_id)
+        lf.write_run(rp.common, run, records)
+    (rp.common / "agent-flow" / "repo-id").write_text("garbage\n")
+    ledger = sh.ledger_path(rp, runs[0])
     ledger.write_bytes(ledger.read_bytes()[:-10])
-    result = sh.af(rp, "abort", "--run", body["run"])
+    result = sh.af(rp, "abort", "--run", runs[0])
     assert result.returncode == 0, result.stderr
     archive = Path(sh.report(result)["archive"])
-    assert archive.is_relative_to(lf.run_dir(rp.common, body["run"]))
+    assert archive.is_relative_to(lf.run_dir(rp.common, runs[0]))
     assert json.loads((archive / "seal.json").read_text())["kind"] == "corrupt"
 
 

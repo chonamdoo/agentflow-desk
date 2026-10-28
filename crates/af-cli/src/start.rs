@@ -2466,10 +2466,6 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, common: &Path) -> R
         }
         Err(e) => return Err(unsafe_dir(e)),
     };
-    journal.spec_digest = Some(af_core::ledger::sha256_hex(spec));
-    journal
-        .save(common)
-        .map_err(|e| io_fail("start journal", e))?;
     let fd = match rustix::fs::openat(
         &agent_flow,
         "spec.md",
@@ -2478,15 +2474,14 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, common: &Path) -> R
     ) {
         Ok(fd) => fd,
         Err(e) => {
-            // Not ours: the undo must not remove it.
-            journal.spec_digest = None;
-            journal
-                .save(common)
-                .map_err(|e| io_fail("start journal", e))?;
             return Err(if e == rustix::io::Errno::EXIST {
                 fail(
                     "io",
-                    format!("{}/.agent-flow/spec.md already exists", ws.display()),
+                    format!(
+                        "{}/.agent-flow/spec.md already exists and is never overwritten — start this \
+                         checkout without `--spec`, or adopt another checkout",
+                        ws.display()
+                    ),
                 )
             } else {
                 unsafe_dir(e)
@@ -2494,9 +2489,21 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, common: &Path) -> R
         }
     };
     let mut file = fs::File::from(fd);
-    file.write_all(spec)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| io_fail(".agent-flow/spec.md", e))
+    if let Err(e) = file.write_all(spec).and_then(|()| file.sync_all()) {
+        // This process created it (`O_EXCL`): a partial SPEC goes with it.
+        let _ = rustix::fs::unlinkat(&agent_flow, "spec.md", rustix::fs::AtFlags::empty());
+        return Err(io_fail(".agent-flow/spec.md", e));
+    }
+    // The digest is journaled only after the `O_EXCL` create and the write
+    // (3차 리뷰): a journal never claims a file this start did not make.
+    journal.spec_digest = Some(af_core::ledger::sha256_hex(spec));
+    journal
+        .save(common)
+        .map_err(|e| io_fail("start journal", e))?;
+    if fault("kill_after_spec") {
+        std::process::abort();
+    }
+    Ok(())
 }
 
 /// The adoption check again, under the creation lock (Codex 3): two starts
@@ -2546,10 +2553,17 @@ fn write(ctx: &Ctx, plan: &Plan) -> R<(Value, Vec<u8>)> {
         .map_err(|e| io_fail("worktree-create.lock", e))?;
     lock.lock()
         .map_err(|e| io_fail("worktree-create.lock", e))?;
-    // Interrupted starts of dead processes: undone when safe, otherwise kept
-    // as their own run's report item — never a reason to stop this start.
-    journal::recover(&ctx.ctl, &ctx.leader, &ctx.common);
+    // Interrupted starts of other processes are only reported (§6 3차 리뷰):
+    // `af abort --run <id>` undoes them.
     recheck_adoption(ctx, plan)?;
+    // The repository id this start planned with is still the repository's
+    // (최종 리뷰 개정, Codex 2).
+    if af_install::repoid::read(&ctx.common).ok().as_deref() != Some(plan.repo_id.as_str()) {
+        return Err(fail(
+            "repo_id",
+            "the repository id changed while this start was planning — nothing was written; run it again",
+        ));
+    }
     let mut j = Journal {
         run: plan.run.clone(),
         ws_name: plan.ws_name.clone(),
@@ -2561,10 +2575,15 @@ fn write(ctx: &Ctx, plan: &Plan) -> R<(Value, Vec<u8>)> {
     };
     j.save(&ctx.common)
         .map_err(|e| io_fail("start journal", e))?;
-    let result = write_journaled(ctx, plan, &mut j);
+    let mut held = None;
+    let result = write_journaled(ctx, plan, &mut j, &mut held);
     if result.is_err() {
-        // Undo exactly what the journal names; what this process cannot undo
-        // stays journaled for the next start or `abort --run` (resume-closed).
+        if fault("fail_before_claim_slow") {
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+        // Undo exactly what the journal names while still holding the run
+        // lock (§6 3차 리뷰); what this process cannot undo stays journaled
+        // for `abort --run` (resume-closed).
         let done = j.undo(&ctx.ctl, &ctx.leader, &ctx.common, journal::Mode::InProcess);
         if done.committed || done.left.is_empty() {
             let _ = j.finish(&ctx.common);
@@ -2572,7 +2591,9 @@ fn write(ctx: &Ctx, plan: &Plan) -> R<(Value, Vec<u8>)> {
             j.last_error = Some(done.left.join("; "));
             let _ = j.save(&ctx.common);
         }
+        drop(held);
     } else {
+        drop(held);
         j.finish(&ctx.common)
             .map_err(|e| io_fail("start journal", e))?;
     }
@@ -2580,7 +2601,12 @@ fn write(ctx: &Ctx, plan: &Plan) -> R<(Value, Vec<u8>)> {
     result
 }
 
-fn write_journaled(ctx: &Ctx, plan: &Plan, j: &mut Journal) -> R<(Value, Vec<u8>)> {
+fn write_journaled(
+    ctx: &Ctx,
+    plan: &Plan,
+    j: &mut Journal,
+    held: &mut Option<crate::store::RunLock>,
+) -> R<(Value, Vec<u8>)> {
     let io_fail = |what: &str, e: io::Error| fail("io", format!("{what}: {e}"));
     let common = &ctx.common;
     if !plan.reuse {
@@ -2671,24 +2697,42 @@ fn write_journaled(ctx: &Ctx, plan: &Plan, j: &mut Journal) -> R<(Value, Vec<u8>
                 .collect()
         })
         .unwrap_or_default();
+    j.carried_digests = j
+        .carried
+        .iter()
+        .filter_map(|rel| {
+            af_install::fsutil::read_regular(&plan.ws_path.join(rel))
+                .ok()
+                .flatten()
+                .map(|b| (rel.clone(), af_core::ledger::sha256_hex(&b)))
+        })
+        .collect();
     j.save(common).map_err(|e| io_fail("start journal", e))?;
     if let Some(spec) = &plan.spec {
         write_spec(&plan.ws_path, spec, j, common)?;
+    }
+    if fault("delay_before_genesis") {
+        std::thread::sleep(std::time::Duration::from_millis(2000));
     }
     // The run directory: lock, secret, bundle copy, ledger.
     j.run_dir = true;
     j.save(common).map_err(|e| io_fail("start journal", e))?;
     let dir = RunDir::create(common, &plan.run).map_err(|e| io_fail("run directory", e))?;
-    let run_lock = dir.lock().map_err(|e| io_fail("run lock", e))?;
-    dir.write_sidecar(&run_lock, "secret", plan.secret.as_bytes())
+    if fault("kill_after_run_dir") {
+        std::process::abort();
+    }
+    // The run lock is held by the caller until the write phase (or its
+    // undo) is over.
+    let run_lock = &*held.insert(dir.lock().map_err(|e| io_fail("run lock", e))?);
+    dir.write_sidecar(run_lock, "secret", plan.secret.as_bytes())
         .map_err(|e| io_fail("run secret", e))?;
-    dir.write_in(&run_lock, "bundle", "composition.yaml", plan.composition)
+    dir.write_in(run_lock, "bundle", "composition.yaml", plan.composition)
         .map_err(|e| io_fail("bundle copy", e))?;
     for (name, bytes) in &plan.skill_copies {
-        dir.write_in(&run_lock, "bundle", name, bytes)
+        dir.write_in(run_lock, "bundle", name, bytes)
             .map_err(|e| io_fail("bundle copy", e))?;
     }
-    dir.write_genesis(&run_lock, &genesis)
+    dir.write_genesis(run_lock, &genesis)
         .map_err(|e| io_fail("ledger", e))?;
     // The commit point (§6 v2.10.11): from here the run exists.
     if fault("kill_after_genesis") {
@@ -2696,7 +2740,7 @@ fn write_journaled(ctx: &Ctx, plan: &Plan, j: &mut Journal) -> R<(Value, Vec<u8>
     }
     j.genesis_digest = Some(af_core::ledger::sha256_hex(&genesis));
     j.save(common).map_err(|e| io_fail("start journal", e))?;
-    if fault("fail_before_claim") {
+    if fault("fail_before_claim") || fault("fail_before_claim_slow") {
         return Err(injected("fail_before_claim"));
     }
     let seq = af_core::read(&genesis, &plan.run)
@@ -2709,7 +2753,6 @@ fn write_journaled(ctx: &Ctx, plan: &Plan, j: &mut Journal) -> R<(Value, Vec<u8>
     j.claim = true;
     j.save(common).map_err(|e| io_fail("start journal", e))?;
     claim::publish(&ctx.leader, &plan.run, &bytes).map_err(|e| io_fail("claim", e))?;
-    drop(run_lock);
     Ok((setup, genesis))
 }
 

@@ -633,6 +633,12 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     };
     wr.reload()?;
     let mut observed = Map::new();
+    // A start that died after its commit point left its journal: the run's
+    // own `continue` closes it under the run lock (§6 3차 리뷰).
+    if crate::journal::exists(&w.common, &run) {
+        crate::journal::close_committed(&w.common, &run)
+            .map_err(|e| (format!("cannot close the start journal: {e}"), 1))?;
+    }
     if opts.take_over && latest_attempt(&wr.records) != read_attempt {
         // Another take-over rotated first (§6 v2.10.11): one rotation per race.
         return Err((
@@ -1257,8 +1263,10 @@ fn seal_archive(
 }
 
 /// Close the start journal of `run` under the workspace-creation lock
-/// (§6·§14.1 v2.10.11): undo what is safe, report what is left.
-fn close_start_journal(w: &Where, run: &str) -> Result<Value, (String, u8)> {
+/// (§6·§14.1 v2.10.11): undo what is safe, report what is left. `None` when,
+/// re-checked under the lock, the start is no longer pre-genesis (it
+/// finished or committed meanwhile).
+fn close_start_journal(w: &Where, run: &str) -> Result<Option<Value>, (String, u8)> {
     let ctl = ctl(&w.common).ok_or_else(|| {
         (
             "git is not pinned in kit.json (toolchain.git) — rerun `af install`".to_owned(),
@@ -1274,11 +1282,18 @@ fn close_start_journal(w: &Where, run: &str) -> Result<Value, (String, u8)> {
         .map_err(|e| (format!("worktree-create.lock: {e}"), 1))?;
     lock.lock()
         .map_err(|e| (format!("worktree-create.lock: {e}"), 1))?;
-    let body = crate::journal::close(&ctl, &w.leader, &w.common, run).unwrap_or_else(
-        || json!({"run": run, "action": "start_journal_closed", "undone": [], "left": [], "appended": []}),
-    );
+    let ledger = w
+        .common
+        .join("agent-flow")
+        .join("runs")
+        .join(run)
+        .join("ledger.jsonl");
+    if !crate::journal::exists(&w.common, run) || std::fs::symlink_metadata(&ledger).is_ok() {
+        return Ok(None);
+    }
+    let body = crate::journal::close(&ctl, &w.leader, &w.common, run).map_err(|e| (e, 1))?;
     drop(lock);
-    Ok(body)
+    Ok(Some(body))
 }
 
 /// `abort [--run <id>]` (design §6·§14.1). From the leader any run of the
@@ -1301,16 +1316,30 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
             2,
         ))
     };
+    // An interrupted start before its genesis (§6·§14.1 v2.10.11, also a run
+    // directory without a ledger — Codex 4): abort closes its journal.
+    let ledger = w
+        .common
+        .join("agent-flow")
+        .join("runs")
+        .join(&run)
+        .join("ledger.jsonl");
+    if crate::journal::exists(&w.common, &run) && std::fs::symlink_metadata(&ledger).is_err() {
+        if w.location.linked {
+            return foreign();
+        }
+        // Decided again under the creation lock (Codex 3): a start of this
+        // run still writing finishes first; if it committed, the run is
+        // aborted below like any other.
+        if let Some(body) = close_start_journal(&w, &run)? {
+            return Ok((line(&body), 0));
+        }
+    }
     let dir = match RunDir::open(&w.common, &run) {
         Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             if w.location.linked {
                 return foreign();
-            }
-            // An interrupted start (§6·§14.1 v2.10.11): abort closes its journal.
-            if crate::journal::exists(&w.common, &run) {
-                let body = close_start_journal(&w, &run)?;
-                return Ok((line(&body), 0));
             }
             if !claim::exists(&w.leader, &run) {
                 return Err((format!("no such run: {run}"), 2));
@@ -1413,7 +1442,9 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         json!({"run": run, "action": action, "appended": appended, "claim_released": released});
     // A start that died after its commit point left its journal: closed here.
     if crate::journal::exists(&w.common, &run) {
-        body["start_journal"] = close_start_journal(&w, &run)?;
+        crate::journal::close_committed(&w.common, &run)
+            .map_err(|e| (format!("cannot close the start journal: {e}"), 1))?;
+        body["start_journal"] = json!("closed");
     }
     if action == "marker_written" {
         // The sealed archive of a damaged ledger (`null`: no state root).
