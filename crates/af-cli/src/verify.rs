@@ -1,46 +1,51 @@
 //! The controller verify (design §9 `evidence.verify`·`evidence.tree`·
-//! `evidence.spec`, §7.1 verify checkout, §7.2 controller git env, §13
-//! executable grades; §20.2 PR 10).
+//! `evidence.spec`, §5·§7.1 verify checkout, §7.2 controller git env, §13
+//! executable grades, §14.1 interruption; §20.2 PR 10, v2.10.13 §32.13).
 //!
-//! `continue` calls two things here:
+//! `continue` calls three things here:
 //!
-//! - [`observe_tree`]: the int ws HEAD, cleanliness and the controller-
-//!   computed `changed_paths` (fixed git options) → `evidence.tree` when the
-//!   `(sha, clean)` pair changed. HEAD at the integration base is no tree.
+//! - [`observe_tree`]: the int ws HEAD, cleanliness, its tree oid and the
+//!   controller-computed `changed_paths` (fixed git options) →
+//!   `evidence.tree` when `(sha, clean, tree_hash)` changed. HEAD back at the
+//!   integration base is recorded as a base tree once a tree exists.
 //! - [`run`]: for a `verify` Decision (or a blocked verify outcome being
-//!   re-evaluated) and each unsettled stack: pre-record
-//!   `evidence.verify(incomplete)`, check out the sha detached under the
-//!   runtime root (`<common>/agent-flow/verify/<run>/<seq>/`, no kit assets),
-//!   provision it from the target sha (`uv.lock` → `uv sync --frozen`, or
-//!   the profile's declared packages with the self-import check), run every
-//!   pinned gate of the stack (all phases) under the Landlock verify profile
-//!   with a scratch HOME and the env allowlist, bracket the run with the
-//!   checkout's HEAD/tracked status and the security digest, re-run a `fail`
-//!   `rerun_on_fail` times (flaky = a differing result, key stays `fail`),
-//!   keep the receipt `verify/<seq>.json` and append the result. Then
-//!   `evidence.spec` for the `test`/`symbol` criteria of the latest spec
-//!   revision and `toolchain.observed` for the tools it ran.
+//!   re-evaluated) and each unsettled stack. Under the run lock: remove the
+//!   run's abandoned verify directories (their owner process is gone),
+//!   pre-record `evidence.verify(incomplete)` — the job. Outside it:
+//!   materialize the sha without registering a worktree (private index,
+//!   `read-tree` + `checkout-index`) under the user state root
+//!   `verify/<repo_id>/<run>/<seq>/`, check that the checkout's content tree
+//!   is the sha's tree, provision it from the target sha (`uv.lock` → `uv
+//!   sync --frozen`, or the profile's declared packages with a per-gate
+//!   self-import check), run every pinned gate of the stack (all phases)
+//!   under the Landlock verify profile with a scratch HOME and the env
+//!   allowlist, then compare the content tree and the security digest again.
+//!   A `fail` is re-run `rerun_on_fail` times on a fresh checkout. Under the
+//!   lock again: the results are appended only when the run did not end and
+//!   no other result for `(sha, stack)` arrived after the job — otherwise
+//!   they are discarded. Receipts are `runs/<run>/verify/<seq>.json`.
+//! - [`remove_run_dirs`]: `abort` removes the run's verify directories.
 //!
 //! Gates come from the profile copy `start` put in the bundle — never from
-//! the leader or the checkout (#57·#96). Nothing an agent wrote is an
-//! input (#193·#378). Long work runs outside the run lock; every append is
-//! taken under it against the tail it read.
+//! the leader or the checkout (#57·#96). Executables resolve only within
+//! §13's four grades (#320). Nothing an agent wrote is an input (#193·#378).
 
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use af_core::ledger::{Record, sha256_hex};
-use af_core::record::{Payload, StackPin};
-use af_evidence::gate::{self, Observed, Outcome};
+use af_core::record::{Payload, StackPin, VerifyResult};
+use af_evidence::gate::{self, Observed, Outcome, Receipt};
 use af_evidence::{changed, env as venv, junit, relativize, spec};
 use af_install::kitjson::KitRecord;
 use af_sandbox::{Backend, Limits, SystemView, VerifyPaths};
 use serde_json::{Map, Value, json};
 
-use crate::gitctl::Ctl;
-use crate::store::{AppendError, RunDir};
+use crate::gitctl::{Ctl, Mode};
+use crate::store::{AppendError, RunDir, RunLock};
 use crate::{decl, start};
 
 /// A gate's timeout when the profile declares none (`[추정]`).
@@ -49,12 +54,58 @@ const PROVISION_TIMEOUT_S: u64 = 600;
 const OUTPUT_LIMIT: usize = 1 << 20;
 /// Bytes of each stream kept in the receipt.
 const RECEIPT_OUTPUT: usize = 64 * 1024;
+/// Directories the content bracket ignores (tool caches, `[추정]` §9 (3)).
+const CACHE_DIRS: [&str; 6] = [
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".tox",
+];
+/// Skill companion directories never run as gates (§13 R14).
+const SKILL_DIRS: [&str; 4] = [
+    ".agent-flow/skills",
+    ".agent-flow/team-skills",
+    ".agent-flow/local-skills",
+    ".agent-flow/project-skills",
+];
+/// The host toolchain words (§13 (ii)).
+const TOOLCHAIN_WORDS: [&str; 5] = ["python", "python3", "git", "uv", "node"];
 
 pub fn profile_copy_name(stack: &str) -> String {
     format!("profile.{stack}.json")
 }
 
 type Fail = (String, u8);
+
+// --- gate classification (shared with `start`) -------------------------------------------
+
+/// Whether a gate's command is a project tool (§13 (iii)): a bare word that
+/// is not a host toolchain word, or `python -m <module>`.
+pub fn is_project_tool(argv: &[String]) -> bool {
+    let Some(word) = argv.first() else {
+        return false;
+    };
+    if word.contains('/') {
+        return false;
+    }
+    if matches!(word.as_str(), "python" | "python3") {
+        return argv.get(1).is_some_and(|a| a == "-m");
+    }
+    !TOOLCHAIN_WORDS.contains(&word.as_str())
+}
+
+/// Whether a gate is a test gate whose JUnit receipt is required (§9 (4)).
+pub fn is_test_gate(argv: &[String]) -> bool {
+    match argv.first().map(String::as_str) {
+        Some("pytest" | "py.test") => true,
+        Some("python" | "python3") => {
+            argv.get(1).is_some_and(|a| a == "-m") && argv.get(2).is_some_and(|m| m == "pytest")
+        }
+        _ => false,
+    }
+}
 
 // --- evidence.tree -----------------------------------------------------------------------
 
@@ -76,8 +127,8 @@ fn changed_paths_max(records: &[Record]) -> usize {
         .unwrap_or(4096)
 }
 
-/// Whether `git status --porcelain -z` output shows a change other than the
-/// runtime record paths v2 itself writes (`.agent-flow-scratch/` spool).
+/// Whether `git status --porcelain -z` output shows a change other than an
+/// untracked runtime record v2 itself writes (`.agent-flow-scratch/` spool).
 fn dirty(status: &[u8]) -> bool {
     let mut items = status.split(|b| *b == 0).filter(|i| !i.is_empty());
     while let Some(item) = items.next() {
@@ -88,9 +139,10 @@ fn dirty(status: &[u8]) -> bool {
         if matches!(item[0], b'R' | b'C') {
             items.next();
         }
-        let runtime = af_boundary::snapshot::RUNTIME_RECORD_PREFIXES
-            .iter()
-            .any(|p| path.starts_with(p));
+        let runtime = item.starts_with(b"??")
+            && af_boundary::snapshot::RUNTIME_RECORD_PREFIXES
+                .iter()
+                .any(|p| path.starts_with(p));
         if !runtime {
             return true;
         }
@@ -98,8 +150,7 @@ fn dirty(status: &[u8]) -> bool {
     false
 }
 
-/// The `evidence.tree` payload of the int ws now, `None` when HEAD is the
-/// integration base (nothing to evidence yet) or unborn.
+/// The `evidence.tree` payload of the int ws now (`None`: unborn HEAD).
 pub fn observe_tree(ctl: &Ctl, ws: &Path, records: &[Record]) -> Result<Option<Value>, String> {
     let Some(base) = base_oid(records) else {
         return Ok(None);
@@ -107,15 +158,16 @@ pub fn observe_tree(ctl: &Ctl, ws: &Path, records: &[Record]) -> Result<Option<V
     let Some(head) = ctl.commit_of(ws, "HEAD").map_err(|e| e.to_string())? else {
         return Ok(None);
     };
-    if head == base {
-        return Ok(None);
-    }
     let status = ctl
         .observe(
             ws,
             &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
         )
         .map_err(|e| e.to_string())?;
+    let tree = ctl
+        .observe(ws, &["rev-parse", "--verify", &format!("{head}^{{tree}}")])
+        .map_err(|e| e.to_string())?;
+    let tree = String::from_utf8_lossy(&tree).trim().to_owned();
     let diff = ctl
         .observe(
             ws,
@@ -139,20 +191,26 @@ pub fn observe_tree(ctl: &Ctl, ws: &Path, records: &[Record]) -> Result<Option<V
         "sha": head, "clean": !dirty(&status),
         "diff": {"base_oid": base, "target_oid": head},
         "changed_paths": c.paths, "changed_paths_digest": c.digest,
-        "changed_paths_truncated": c.truncated,
+        "changed_paths_truncated": c.truncated, "tree_hash": tree,
     })))
 }
 
-/// Whether `payload` differs from the latest recorded tree in `(sha, clean)`.
+/// Whether `payload` is worth recording: it differs from the latest tree in
+/// `(sha, clean, tree_hash)`; a base tree only replaces an earlier tree.
 pub fn tree_is_new(records: &[Record], payload: &Value) -> bool {
     let latest = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::EvidenceTree(t) => Some((t.sha.clone(), t.clean)),
+        Payload::EvidenceTree(t) => Some((t.sha.clone(), t.clean, t.tree_hash.clone())),
         _ => None,
     });
+    let at_base = payload["sha"] == payload["diff"]["base_oid"];
+    if at_base && latest.is_none() {
+        return false;
+    }
     latest
         != Some((
             payload["sha"].as_str().unwrap_or("").to_owned(),
             payload["clean"].as_bool().unwrap_or(false),
+            payload["tree_hash"].as_str().map(str::to_owned),
         ))
 }
 
@@ -162,15 +220,26 @@ fn rec(kind: &str, payload: Value) -> Map<String, Value> {
     start::record(kind, payload, start::controller_actor(), None, None)
 }
 
-/// Append `records` under the run lock; the receipt (if any) is written as
-/// `verify/<seq>.json` of the record at index `receipt.0` before it.
-fn append(
+fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
+    let bytes = dir
+        .read_ledger()
+        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+    let read = af_core::read(&bytes, run);
+    if read.error.is_some() {
+        return Err(("the ledger became unreadable under the run lock".into(), 1));
+    }
+    Ok(read.ledger.records)
+}
+
+/// Append `records` (lock held); `receipts[i]` is written as
+/// `verify/<seq>.json` of record `i` before it.
+fn append_held(
     dir: &RunDir,
+    lock: &RunLock,
     run: &str,
     records: Vec<Map<String, Value>>,
-    receipt: Option<(usize, Vec<u8>)>,
+    receipts: &[Option<Vec<u8>>],
 ) -> Result<Vec<u64>, Fail> {
-    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let mut seqs = Vec::new();
     for (i, mut record) in records.into_iter().enumerate() {
         record.insert("run".into(), json!(run));
@@ -182,13 +251,11 @@ fn append(
             return Err(("the ledger became unreadable under the run lock".into(), 1));
         }
         let next = read.ledger.records.len() as u64 + 1;
-        if let Some((at, body)) = &receipt
-            && *at == i
-        {
-            dir.write_in(&lock, "verify", &format!("{next}.json"), body)
+        if let Some(Some(body)) = receipts.get(i) {
+            dir.write_in(lock, "verify", &format!("{next}.json"), body)
                 .map_err(|e| (format!("cannot keep the verify receipt: {e}"), 1))?;
         }
-        match dir.append_locked(&lock, record, read.ledger.tail_hash()) {
+        match dir.append_locked(lock, record, read.ledger.tail_hash()) {
             Ok(seq) => seqs.push(seq),
             Err(AppendError::Conflict) => {
                 return Err((
@@ -229,6 +296,32 @@ fn pinned_stacks(records: &[Record]) -> Vec<StackPin> {
         .unwrap_or_default()
 }
 
+/// Whether the run's `start` wrote profile copies into the bundle (PR 10+
+/// kits mark the run with `run.created.verify_network`, §32.13).
+pub fn has_profile_copies(records: &[Record]) -> bool {
+    records.iter().any(|r| match &r.payload {
+        Payload::RunCreated(c) => c.verify_network.is_some(),
+        _ => false,
+    })
+}
+
+/// The bundle state of the profile copies: `None` when they all resolve to
+/// their pins, else `Some(missing)`.
+pub fn profile_copies_state(dir: &RunDir, records: &[Record]) -> Option<bool> {
+    if !has_profile_copies(records) {
+        return None;
+    }
+    for pin in pinned_stacks(records) {
+        match dir.read_in("bundle", &profile_copy_name(&pin.id)) {
+            Ok(None) => return Some(true),
+            Err(_) => return Some(false),
+            Ok(Some(_)) if stack_profile(dir, &pin).is_none() => return Some(false),
+            Ok(Some(_)) => {}
+        }
+    }
+    None
+}
+
 /// The stack's profile from the bundle copy, re-resolved and checked
 /// against the pin's digests (`None`: missing or not the pinned profile).
 fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
@@ -240,21 +333,23 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
         return None;
     }
     let p = &resolved.profile;
+    let strings = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     let gates = p["gates"]
         .as_array()
         .map(|a| {
             a.iter()
                 .map(|g| Gate {
                     id: g["id"].as_str().unwrap_or("").to_owned(),
-                    argv: g["command"]
-                        .as_array()
-                        .map(|c| {
-                            c.iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect()
-                        })
-                        .unwrap_or_default(),
+                    argv: strings(&g["command"]),
                     required: g["required"].as_bool().unwrap_or(true),
                     phase: g["phase"].as_str().unwrap_or("pre-commit").to_owned(),
                     execution: g["execution"].as_str().unwrap_or("local").to_owned(),
@@ -263,23 +358,14 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
                 .collect()
         })
         .unwrap_or_default();
-    let packages = p["provision"]["packages"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
     Some(StackProfile {
         pin: pin.clone(),
         gates,
-        packages,
+        packages: strings(&p["provision"]["packages"]),
     })
 }
 
-// --- the sandboxed execution ---------------------------------------------------------------
+// --- toolchain and executable grades ------------------------------------------------------
 
 /// Host toolchain pins (§13 (ii)): name → canonical path.
 struct Toolchain {
@@ -304,14 +390,16 @@ impl Toolchain {
             .map(|(_, p)| p.as_path())
     }
 
-    /// The pin a bare command word names (`python3` and `python` are the
-    /// python pin).
     fn for_word(&self, word: &str) -> Option<&Path> {
         match word {
             "python" | "python3" => self.get("python"),
             "git" | "uv" | "node" => self.get(word),
             _ => None,
         }
+    }
+
+    fn is_pin(&self, path: &Path) -> bool {
+        self.pins.iter().any(|(_, p)| p == path)
     }
 
     fn dirs(&self) -> Vec<PathBuf> {
@@ -327,13 +415,193 @@ impl Toolchain {
     }
 }
 
+/// Whether `path` lies in the verify read set's system directories or a
+/// toolchain pin directory (a PATH command must not widen the set, §9).
+fn in_read_set(path: &Path, tools: &Toolchain) -> bool {
+    let system = ["/usr", "/bin", "/sbin"]
+        .iter()
+        .any(|d| path.starts_with(d))
+        || path
+            .components()
+            .nth(1)
+            .is_some_and(|c| c.as_os_str().to_string_lossy().starts_with("lib"));
+    system
+        || tools
+            .dirs()
+            .iter()
+            .any(|d| path.parent() == Some(d.as_path()))
+}
+
+/// `path` without `.`/`..` (lexical; `None` when `..` climbs above the root).
+fn normalized(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    Some(out)
+}
+
+/// Roots no PATH candidate may live under (§13 (ii) exclusions).
+struct Excluded {
+    roots: Vec<PathBuf>,
+}
+
+impl Excluded {
+    fn contains(&self, path: &Path) -> bool {
+        path.components().any(|c| c.as_os_str() == "node_modules")
+            || self.roots.iter().any(|r| path.starts_with(r))
+    }
+}
+
+struct Resolved {
+    program: PathBuf,
+    /// The interpreter and `sys.path[0]` a self-import check runs with.
+    python: Option<(PathBuf, PathBuf)>,
+}
+
+/// Where a gate's first word resolves (§13 grades, §9 v2.10.13); `Err` is
+/// `unavailable` with its reason, nothing runs.
+#[allow(clippy::too_many_arguments)]
+fn resolve_word(
+    argv: &[String],
+    cwd: &Path,
+    checkout: &Path,
+    venv_bin: Option<&Path>,
+    declared: bool,
+    tools: &Toolchain,
+    excluded: &Excluded,
+    inherited_path: &str,
+) -> Result<Resolved, String> {
+    let word = argv.first().ok_or("empty_command")?;
+    let unclassified = || "unclassified_executable".to_owned();
+    if word.contains('/') {
+        let lexical = normalized(&cwd.join(word)).ok_or_else(unclassified)?;
+        let real = fs::canonicalize(&lexical).unwrap_or_else(|_| lexical.clone());
+        let inside = |p: &Path| {
+            p.starts_with(checkout) && !SKILL_DIRS.iter().any(|d| p.starts_with(checkout.join(d)))
+        };
+        if !inside(&lexical) || !inside(&real) {
+            return Err(unclassified());
+        }
+        let python = script_python(&real, tools);
+        return Ok(Resolved {
+            program: lexical,
+            python,
+        });
+    }
+    let project = is_project_tool(argv);
+    if let Some(bin) = venv_bin {
+        let candidate = bin.join(word);
+        if candidate.exists() {
+            let real = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+            if !(real.starts_with(checkout) || tools.is_pin(&real)) {
+                return Err(unclassified());
+            }
+            return Ok(Resolved {
+                program: candidate,
+                python: None,
+            });
+        }
+    }
+    if let Some(pin) = tools.for_word(word) {
+        if project && venv_bin.is_none() && !declared {
+            return Err("undeclared_project_tool".into());
+        }
+        let python = matches!(word.as_str(), "python" | "python3")
+            .then(|| (pin.to_path_buf(), cwd.to_path_buf()));
+        return Ok(Resolved {
+            program: pin.to_path_buf(),
+            python,
+        });
+    }
+    if !declared {
+        return Err(if venv_bin.is_some() {
+            unclassified()
+        } else {
+            "undeclared_project_tool".into()
+        });
+    }
+    for dir in inherited_path.split(':').filter(|d| d.starts_with('/')) {
+        let candidate = Path::new(dir).join(word);
+        if !candidate.is_file() {
+            continue;
+        }
+        let real = fs::canonicalize(&candidate).unwrap_or(candidate.clone());
+        if excluded.contains(Path::new(dir))
+            || excluded.contains(&real)
+            || !in_read_set(&real, tools)
+        {
+            continue;
+        }
+        let python = script_python(&real, tools);
+        return Ok(Resolved {
+            program: real,
+            python,
+        });
+    }
+    Err(unclassified())
+}
+
+/// The python a script runs with (its shebang; `env python3` and the python
+/// pin are the pin) and the `sys.path[0]` it gets (the script's directory).
+fn script_python(script: &Path, tools: &Toolchain) -> Option<(PathBuf, PathBuf)> {
+    let head = fs::read(script).ok()?;
+    let first = head.split(|b| *b == b'\n').next()?;
+    let line = String::from_utf8_lossy(first.strip_prefix(b"#!")?).into_owned();
+    let mut words = line.split_whitespace();
+    let interp = words.next()?;
+    let name = Path::new(interp)
+        .file_name()?
+        .to_string_lossy()
+        .into_owned();
+    let python = if name == "env" {
+        let target = words.next()?;
+        target
+            .starts_with("python")
+            .then(|| tools.get("python"))??
+            .to_path_buf()
+    } else if name.starts_with("python") {
+        fs::canonicalize(interp).ok()?
+    } else {
+        return None;
+    };
+    Some((python, script.parent()?.to_path_buf()))
+}
+
+// --- the sandboxed execution ---------------------------------------------------------------
+
+#[derive(Clone)]
 struct Layout {
+    base: PathBuf,
     checkout: PathBuf,
     scratch: PathBuf,
-    home: PathBuf,
     tmp: PathBuf,
-    cache: PathBuf,
     junit: PathBuf,
+    ctl: PathBuf,
+    cache: PathBuf,
+}
+
+impl Layout {
+    fn new(base: PathBuf, cache: PathBuf) -> Layout {
+        let scratch = base.join("scratch");
+        Layout {
+            checkout: base.join("checkout"),
+            tmp: scratch.join("tmp"),
+            junit: scratch.join("junit"),
+            ctl: base.join("ctl"),
+            scratch,
+            cache,
+            base,
+        }
+    }
 }
 
 struct Sandbox<'a> {
@@ -341,7 +609,6 @@ struct Sandbox<'a> {
     view: SystemView,
     layout: &'a Layout,
     protect: Vec<PathBuf>,
-    inherited: Vec<(String, String)>,
 }
 
 enum Exec {
@@ -393,24 +660,17 @@ impl Sandbox<'_> {
     }
 }
 
-fn observed_of(outcome: &af_sandbox::Outcome, tests: Option<usize>) -> Observed {
-    Observed {
-        spawn_error: outcome.spawn_errno.map(af_sandbox::errno_name),
-        exit_code: outcome.exit_code,
-        signal: outcome.signal,
-        timed_out: outcome.timed_out,
-        unreaped: outcome.unreaped,
-        tests,
-    }
-}
-
 fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn kept(bytes: &[u8], root: &str) -> String {
+fn kept(bytes: &[u8], layout: &Layout) -> String {
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(RECEIPT_OUTPUT)]);
-    relativize::relativize(&text, root)
+    relativize::scrub(
+        &text,
+        &path_str(&layout.checkout),
+        &path_str(&layout.scratch),
+    )
 }
 
 fn rel_of(root: &str) -> String {
@@ -421,81 +681,95 @@ fn rel_of(root: &str) -> String {
     }
 }
 
-/// Where a gate's first word resolves (§13 grades): a path inside the
-/// checkout, the provisioned venv, a toolchain pin, or — for a declared
-/// (no-lock) or optional gate — the caller's PATH. `Err(reason)` is
-/// `unavailable` without running anything.
-fn resolve_word(
-    word: &str,
-    cwd: &Path,
-    checkout: &Path,
-    venv_bin: Option<&Path>,
-    tools: &Toolchain,
-    path_fallback: bool,
-    inherited_path: &str,
-) -> Result<(PathBuf, Option<PathBuf>), String> {
-    if word.contains('/') {
-        let p = if Path::new(word).is_absolute() {
-            PathBuf::from(word)
+// --- the checkout: materialize and bracket -------------------------------------------------
+
+/// Materialize `sha` into `layout.checkout` with a private index (no
+/// worktree registration, §7.1 v2.10.13).
+fn materialize(ctl: &Ctl, leader: &Path, layout: &Layout, sha: &str) -> Result<(), String> {
+    let _ = fs::remove_dir_all(&layout.checkout);
+    fs::create_dir_all(&layout.checkout).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&layout.ctl).map_err(|e| e.to_string())?;
+    let index = layout.ctl.join("index-checkout");
+    let _ = fs::remove_file(&index);
+    let env = [("GIT_INDEX_FILE", index.as_path())];
+    let check = |(code, _, err): (i32, Vec<u8>, Vec<u8>)| {
+        if code == 0 {
+            Ok(())
         } else {
-            cwd.join(word)
-        };
-        if Path::new(word).is_absolute() && !p.starts_with(checkout) {
-            return Err("unclassified_executable".into());
+            Err(String::from_utf8_lossy(&err).trim().to_owned())
         }
-        return Ok((p, None));
-    }
-    if let Some(bin) = venv_bin {
-        let candidate = bin.join(word);
-        if candidate.exists() {
-            return Ok((candidate, None));
-        }
-    }
-    if let Some(pin) = tools.for_word(word) {
-        return Ok((pin.to_path_buf(), None));
-    }
-    if path_fallback {
-        for dir in inherited_path.split(':').filter(|d| d.starts_with('/')) {
-            let candidate = Path::new(dir).join(word);
-            if candidate.is_file() && !candidate.starts_with(checkout) {
-                let real = fs::canonicalize(&candidate).unwrap_or(candidate);
-                let parent = real.parent().map(Path::to_path_buf);
-                return Ok((real, parent));
-            }
-        }
-        return Err("not_found".into());
-    }
-    Err("undeclared_project_tool".into())
-}
-
-// --- one verify ----------------------------------------------------------------------------
-
-struct Bracket {
-    head: String,
-    tracked: String,
-    security: String,
-}
-
-fn bracket(ctl: &Ctl, checkout: &Path, common: &Path) -> Option<Bracket> {
-    let head = ctl.commit_of(checkout, "HEAD").ok()??;
-    let status = ctl
-        .observe(
-            checkout,
-            &["status", "--porcelain=v1", "-z", "--untracked-files=no"],
+    };
+    check(
+        ctl.run_with(leader, Mode::Observe, &["read-tree", sha], &env)
+            .map_err(|e| e.to_string())?,
+    )?;
+    let prefix = format!("--prefix={}/", path_str(&layout.checkout));
+    check(
+        ctl.run_with(
+            leader,
+            Mode::Observe,
+            &["checkout-index", "-a", "-f", &prefix],
+            &env,
         )
-        .ok()?;
-    Some(Bracket {
-        head,
-        tracked: sha256_hex(&status),
-        security: af_boundary::snapshot::security_digest(common),
-    })
+        .map_err(|e| e.to_string())?,
+    )?;
+    let _ = fs::remove_file(&index);
+    Ok(())
 }
+
+/// The content tree of the checkout: the sha's tree with every file of the
+/// checkout (tracked or not, ignored or not) added over it except the cache
+/// directories, as a tree oid — equal to the sha's tree exactly when the
+/// content is the sha's. New objects go to the controller's own object
+/// directory (the leader's object store is only read, as an alternate).
+fn content_tree(ctl: &Ctl, common: &Path, layout: &Layout, sha: &str, n: &str) -> Option<String> {
+    let index = layout.ctl.join(format!("index-{n}"));
+    let objects = layout.ctl.join("objects");
+    let _ = fs::remove_file(&index);
+    fs::create_dir_all(&objects).ok()?;
+    let alternate = common.join("objects");
+    let env = [
+        ("GIT_DIR", common),
+        ("GIT_WORK_TREE", layout.checkout.as_path()),
+        ("GIT_INDEX_FILE", index.as_path()),
+        ("GIT_OBJECT_DIRECTORY", objects.as_path()),
+        ("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate.as_path()),
+    ];
+    let (code, _, _) = ctl
+        .run_with(&layout.checkout, Mode::Observe, &["read-tree", sha], &env)
+        .ok()?;
+    if code != 0 {
+        return None;
+    }
+    let mut args: Vec<String> = ["add", "-A", "-f", "--", "."]
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect();
+    for dir in CACHE_DIRS {
+        args.push(format!(":(exclude,glob)**/{dir}/**"));
+        args.push(format!(":(exclude,glob){dir}/**"));
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let (code, _, _) = ctl
+        .run_with(&layout.checkout, Mode::Observe, &refs, &env)
+        .ok()?;
+    if code != 0 {
+        return None;
+    }
+    let (code, out, _) = ctl
+        .run_with(&layout.checkout, Mode::Observe, &["write-tree"], &env)
+        .ok()?;
+    let _ = fs::remove_file(&index);
+    (code == 0).then(|| String::from_utf8_lossy(&out).trim().to_owned())
+}
+
+// --- provisioning, gates -------------------------------------------------------------------
 
 struct Provisioned {
     receipt: Value,
     ok: bool,
     venv_bin: Option<PathBuf>,
-    path_fallback: bool,
+    declared: bool,
     tools_used: Vec<&'static str>,
 }
 
@@ -514,7 +788,7 @@ fn provision(
                 receipt: json!({"kind": "uv_lock", "result": "failed", "detail": "uv_or_python_unpinned"}),
                 ok: false,
                 venv_bin: None,
-                path_fallback: false,
+                declared: false,
                 tools_used: vec![],
             };
         };
@@ -535,7 +809,7 @@ fn provision(
                 "uv sync exited {:?}{}: {}",
                 o.exit_code,
                 if o.timed_out { " (timed out)" } else { "" },
-                kept(&o.stderr, &path_str(checkout)).trim()
+                kept(&o.stderr, sb.layout).trim()
             )),
             Exec::Unavailable(r) => Some(r),
         };
@@ -545,58 +819,52 @@ fn provision(
                             "detail": detail}),
             ok,
             venv_bin: ok.then(|| root.join(".venv").join("bin")),
-            path_fallback: false,
+            declared: false,
             tools_used: vec!["uv", "python"],
         };
     }
-    if !stack.packages.is_empty() {
-        let Some(python) = tools.get("python") else {
-            return Provisioned {
-                receipt: json!({"kind": "declared", "result": "failed", "detail": "python_unpinned"}),
-                ok: false,
-                venv_bin: None,
-                path_fallback: true,
-                tools_used: vec![],
-            };
-        };
-        let cwd = checkout.join(&stack.pin.root);
-        let prefix = format!("{}/", path_str(checkout));
-        let mut outside = Vec::new();
-        for package in &stack.packages {
-            let argv: Vec<OsString> = vec![
-                python.into(),
-                "-c".into(),
-                "import importlib, sys; m = importlib.import_module(sys.argv[1]); print(getattr(m, '__file__', None) or '')".into(),
-                package.into(),
-            ];
-            let here = match sb.run(&argv, &cwd, base_env.to_vec(), tools.dirs(), 60) {
-                Exec::Ran(o) if o.exit_code == Some(0) => {
-                    let file = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-                    file.starts_with(&prefix)
-                }
-                _ => false,
-            };
-            if !here {
-                outside.push(package.clone());
-            }
-        }
-        let ok = outside.is_empty();
-        return Provisioned {
-            receipt: json!({"kind": "declared", "result": if ok { "ok" } else { "failed" },
-                            "detail": if ok { Value::Null } else { json!({"not_in_checkout": outside}) }}),
-            ok,
-            venv_bin: None,
-            path_fallback: true,
-            tools_used: vec!["python"],
-        };
-    }
+    let declared = !stack.packages.is_empty();
     Provisioned {
-        receipt: json!({"kind": "none", "result": "ok", "detail": null}),
+        receipt: json!({"kind": if declared { "declared" } else { "none" }, "result": "ok",
+                        "detail": null}),
         ok: true,
         venv_bin: None,
-        path_fallback: false,
-        tools_used: vec![],
+        declared,
+        tools_used: if declared { vec!["python"] } else { vec![] },
     }
+}
+
+/// The declared packages that do not import from the checkout under the
+/// gate's own interpreter and `sys.path[0]` (§9 self-import, M6).
+fn self_import(
+    sb: &Sandbox<'_>,
+    stack: &StackProfile,
+    python: &(PathBuf, PathBuf),
+    base_env: &[(String, String)],
+    tools: &Toolchain,
+) -> Vec<String> {
+    let prefix = format!("{}/", path_str(&sb.layout.checkout));
+    let (interp, path0) = python;
+    let mut outside = Vec::new();
+    for package in &stack.packages {
+        let argv: Vec<OsString> = vec![
+            interp.into(),
+            "-c".into(),
+            "import importlib, sys; sys.path[0] = sys.argv[2]; m = importlib.import_module(sys.argv[1]); print(getattr(m, '__file__', None) or '')".into(),
+            package.into(),
+            path0.into(),
+        ];
+        let here = match sb.run(&argv, path0, base_env.to_vec(), tools.dirs(), 60) {
+            Exec::Ran(o) if o.exit_code == Some(0) => String::from_utf8_lossy(&o.stdout)
+                .trim()
+                .starts_with(&prefix),
+            _ => false,
+        };
+        if !here {
+            outside.push(package.clone());
+        }
+    }
+    outside
 }
 
 struct GateRun {
@@ -606,77 +874,77 @@ struct GateRun {
     cases: Vec<junit::Case>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_gate(
-    sb: &Sandbox<'_>,
-    stack: &StackProfile,
-    g: &Gate,
-    prov: &Provisioned,
-    tools: &Toolchain,
-    base_env: &[(String, String)],
-    inherited_path: &str,
-    index: usize,
-) -> GateRun {
-    let checkout = &sb.layout.checkout;
-    let root_text = path_str(checkout);
-    let cwd = checkout.join(&stack.pin.root);
+struct Ctx<'a> {
+    sb: &'a Sandbox<'a>,
+    stack: &'a StackProfile,
+    tools: &'a Toolchain,
+    excluded: &'a Excluded,
+    base_env: &'a [(String, String)],
+    inherited_path: &'a str,
+}
+
+fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> GateRun {
+    let layout = cx.sb.layout;
+    let checkout = &layout.checkout;
+    let cwd = checkout.join(&cx.stack.pin.root);
     let mut receipt = json!({
         "id": g.id, "argv": g.argv, "required": g.required, "phase": g.phase,
-        "execution": g.execution, "cwd": rel_of(&stack.pin.root),
+        "execution": g.execution, "cwd": rel_of(&cx.stack.pin.root),
         "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
         "stdout": "", "stderr": "",
     });
-    let unavailable = |receipt: &mut Value, reason: &str| {
+    let unavailable = |mut receipt: Value, reason: &str| {
         receipt["outcome"] = json!("unavailable");
         receipt["reason"] = json!(reason);
+        GateRun {
+            receipt,
+            required: g.required,
+            outcome: Outcome::Unavailable,
+            cases: vec![],
+        }
     };
     if !prov.ok {
-        unavailable(&mut receipt, "provisioning_failed");
-        return GateRun {
-            receipt,
-            required: g.required,
-            outcome: Outcome::Unavailable,
-            cases: vec![],
-        };
+        return unavailable(receipt, "provisioning_failed");
     }
-    let Some(word) = g.argv.first() else {
-        unavailable(&mut receipt, "empty_command");
-        return GateRun {
-            receipt,
-            required: g.required,
-            outcome: Outcome::Unavailable,
-            cases: vec![],
-        };
-    };
-    let fallback = prov.path_fallback || !g.required;
-    let (program, extra) = match resolve_word(
-        word,
+    let resolved = match resolve_word(
+        &g.argv,
         &cwd,
         checkout,
         prov.venv_bin.as_deref(),
-        tools,
-        fallback,
-        inherited_path,
+        prov.declared,
+        cx.tools,
+        cx.excluded,
+        cx.inherited_path,
     ) {
-        Ok(found) => found,
-        Err(reason) => {
-            unavailable(&mut receipt, &reason);
-            return GateRun {
-                receipt,
-                required: g.required,
-                outcome: Outcome::Unavailable,
-                cases: vec![],
-            };
-        }
+        Ok(r) => r,
+        Err(reason) => return unavailable(receipt, &reason),
     };
-    let junit_path = sb.layout.junit.join(format!("{index}.xml"));
+    if prov.declared {
+        let python = resolved.python.clone().or_else(|| {
+            cx.tools
+                .get("python")
+                .map(|p| (p.to_path_buf(), cwd.clone()))
+        });
+        let outside = match &python {
+            Some(py) => self_import(cx.sb, cx.stack, py, cx.base_env, cx.tools),
+            None => cx.stack.packages.clone(),
+        };
+        if !outside.is_empty() {
+            prov.ok = false;
+            prov.receipt["result"] = json!("failed");
+            prov.receipt["detail"] = json!({"not_in_checkout": outside});
+            return unavailable(receipt, "self_import");
+        }
+    }
+    let junit_path = layout.junit.join(format!("{index}.xml"));
     let _ = fs::remove_file(&junit_path);
-    let mut env = base_env.to_vec();
+    let mut env = cx.base_env.to_vec();
     if let Some(bin) = &prov.venv_bin {
-        let path = venv_path(bin, tools);
-        venv::put(&mut env, "PATH", path);
-        if let Some(venv) = bin.parent() {
-            venv::put(&mut env, "VIRTUAL_ENV", path_str(venv));
+        let mut parts = vec![path_str(bin)];
+        parts.extend(cx.tools.dirs().iter().map(|d| path_str(d)));
+        venv::put(&mut env, "PATH", parts.join(":"));
+        if let Some(root) = bin.parent() {
+            venv::put(&mut env, "VIRTUAL_ENV", path_str(root));
         }
     }
     venv::put(&mut env, "AF_VERIFY_JUNIT", path_str(&junit_path));
@@ -685,168 +953,211 @@ fn run_gate(
         "PYTEST_ADDOPTS",
         format!("--junitxml={}", path_str(&junit_path)),
     );
-    let mut dirs = tools.dirs();
-    if let Some(dir) = extra {
-        dirs.push(dir);
-    }
-    let mut argv: Vec<OsString> = vec![program.into_os_string()];
+    let mut argv: Vec<OsString> = vec![resolved.program.into_os_string()];
     argv.extend(g.argv[1..].iter().map(OsString::from));
     receipt["env_keys"] = json!(env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
-    match sb.run(&argv, &cwd, env, dirs, g.timeout_s) {
-        Exec::Unavailable(reason) => {
-            unavailable(&mut receipt, &reason);
-            GateRun {
-                receipt,
-                required: g.required,
-                outcome: Outcome::Unavailable,
-                cases: vec![],
-            }
-        }
-        Exec::Ran(o) => {
-            let cases = fs::read(&junit_path)
-                .ok()
-                .and_then(|b| junit::parse(&String::from_utf8_lossy(&b)));
-            let (outcome, reason) = gate::classify(&observed_of(&o, cases.as_ref().map(Vec::len)));
-            let cases = cases.unwrap_or_default();
-            receipt["outcome"] = json!(outcome.name());
-            receipt["reason"] = json!(reason);
-            receipt["exit_code"] = json!(o.exit_code);
-            receipt["signal"] = json!(o.signal);
-            receipt["timed_out"] = json!(o.timed_out);
-            receipt["tests"] = json!(fs::metadata(&junit_path).is_ok().then_some(cases.len()));
-            receipt["cases"] = json!(
-                cases
+    let o = match cx.sb.run(&argv, &cwd, env, cx.tools.dirs(), g.timeout_s) {
+        Exec::Unavailable(reason) => return unavailable(receipt, &reason),
+        Exec::Ran(o) => o,
+    };
+    let (state, cases) = match fs::read(&junit_path) {
+        Err(_) if is_test_gate(&g.argv) => (Receipt::Absent, vec![]),
+        Err(_) => (Receipt::NotRequired, vec![]),
+        Ok(bytes) => match junit::parse(&String::from_utf8_lossy(&bytes)) {
+            None => (Receipt::Damaged, vec![]),
+            Some(cases) => {
+                let failing = cases
                     .iter()
-                    .map(|c| json!({"name": c.name, "classname": c.classname, "outcome": c.outcome.name()}))
-                    .collect::<Vec<_>>()
-            );
-            receipt["stdout"] = json!(kept(&o.stdout, &root_text));
-            receipt["stderr"] = json!(kept(&o.stderr, &root_text));
-            GateRun {
-                receipt,
-                required: g.required,
-                outcome,
-                cases,
+                    .filter(|c| {
+                        matches!(
+                            c.outcome,
+                            junit::CaseOutcome::Failed | junit::CaseOutcome::Error
+                        )
+                    })
+                    .count();
+                (
+                    Receipt::Parsed {
+                        tests: cases.len(),
+                        failing,
+                    },
+                    cases,
+                )
             }
-        }
+        },
+    };
+    let tests = match state {
+        Receipt::Parsed { tests, .. } => Some(tests),
+        _ => None,
+    };
+    let observed = Observed {
+        spawn_error: o.spawn_errno.map(af_sandbox::errno_name),
+        exit_code: o.exit_code,
+        signal: o.signal,
+        timed_out: o.timed_out,
+        unreaped: o.unreaped,
+        receipt: state,
+    };
+    let (outcome, reason) = gate::classify(&observed);
+    receipt["outcome"] = json!(outcome.name());
+    receipt["reason"] = json!(reason);
+    receipt["exit_code"] = json!(o.exit_code);
+    receipt["signal"] = json!(o.signal);
+    receipt["timed_out"] = json!(o.timed_out);
+    receipt["tests"] = json!(tests);
+    receipt["cases"] = json!(
+        cases
+            .iter()
+            .map(|c| json!({"name": c.name, "classname": c.classname, "outcome": c.outcome.name()}))
+            .collect::<Vec<_>>()
+    );
+    receipt["stdout"] = json!(kept(&o.stdout, layout));
+    receipt["stderr"] = json!(kept(&o.stderr, layout));
+    GateRun {
+        receipt,
+        required: g.required,
+        outcome,
+        cases,
     }
-}
-
-fn venv_path(bin: &Path, tools: &Toolchain) -> String {
-    let mut parts = vec![path_str(bin)];
-    parts.extend(tools.dirs().iter().map(|d| path_str(d)));
-    parts.join(":")
 }
 
 struct StackRun {
-    result: Outcome,
+    /// `green|fail|error|unavailable|invalid`.
+    result: &'static str,
     reason: Option<String>,
+    tree_hash: String,
     receipt: Value,
+    /// The JUnit cases of the required gates that ran (spec `test`, m3).
     cases: Vec<junit::Case>,
+    tools_used: Vec<&'static str>,
 }
 
-fn verify_once(
-    sb: &Sandbox<'_>,
-    ctl: &Ctl,
-    common: &Path,
-    sha: &str,
-    stack: &StackProfile,
-    tools: &Toolchain,
-    inherited_path: &str,
-) -> (StackRun, Vec<&'static str>) {
+struct Job<'a> {
+    ctl: &'a Ctl,
+    leader: &'a Path,
+    common: &'a Path,
+    sha: &'a str,
+    expected_tree: String,
+    tools: &'a Toolchain,
+    excluded: &'a Excluded,
+    inherited: &'a [(String, String)],
+    inherited_path: &'a str,
+}
+
+fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) -> StackRun {
     let layout = sb.layout;
-    for dir in [&layout.home, &layout.tmp, &layout.junit] {
+    let fail = |reason: &str, tree: String| StackRun {
+        result: "error",
+        reason: Some(reason.to_owned()),
+        tree_hash: tree,
+        receipt: json!({"sha": job.sha, "stack_id": stack.pin.id, "root": rel_of(&stack.pin.root),
+                        "provisioning": null, "env_keys": [], "result": "error", "reason": reason,
+                        "gates": []}),
+        cases: vec![],
+        tools_used: vec![],
+    };
+    if let Err(e) = materialize(job.ctl, job.leader, layout, job.sha) {
+        let mut run = fail("checkout_failed", job.sha.to_owned());
+        run.receipt["detail"] = json!(relativize::scrub(&e, "", ""));
+        return run;
+    }
+    for dir in [&layout.tmp, &layout.junit] {
         let _ = fs::create_dir_all(dir);
     }
-    let base_path = tools
+    let base_path = job
+        .tools
         .dirs()
         .iter()
         .map(|d| path_str(d))
         .collect::<Vec<_>>()
         .join(":");
     let scratch = venv::Scratch {
-        home: path_str(&layout.home),
+        home: path_str(&layout.scratch),
         tmp: path_str(&layout.tmp),
     };
-    let base_env = venv::base(&sb.inherited, &scratch, &base_path);
-    let before = bracket(ctl, &layout.checkout, common);
-    let prov = provision(sb, stack, tools, &base_env);
+    let base_env = venv::base(job.inherited, &scratch, &base_path);
+    let security_before = af_boundary::snapshot::security_digest(job.common);
+    let before = content_tree(job.ctl, job.common, layout, job.sha, &format!("{n}-before"));
+    if before.as_deref() != Some(job.expected_tree.as_str()) {
+        // The record binds to the job's tree; the observed one is in the receipt.
+        let mut run = fail("checkout_changed", job.expected_tree.clone());
+        run.result = "invalid";
+        run.receipt["result"] = json!("invalid");
+        run.receipt["observed_tree"] = json!(before);
+        return run;
+    }
+    let mut prov = provision(sb, stack, job.tools, &base_env);
+    let cx = Ctx {
+        sb,
+        stack,
+        tools: job.tools,
+        excluded: job.excluded,
+        base_env: &base_env,
+        inherited_path: job.inherited_path,
+    };
     let gates: Vec<GateRun> = stack
         .gates
         .iter()
         .enumerate()
-        .map(|(i, g)| run_gate(sb, stack, g, &prov, tools, &base_env, inherited_path, i))
+        .map(|(i, g)| run_gate(&cx, &mut prov, g, i))
         .collect();
-    let after = bracket(ctl, &layout.checkout, common);
+    let after = content_tree(job.ctl, job.common, layout, job.sha, &format!("{n}-after"));
+    let security_after = af_boundary::snapshot::security_digest(job.common);
     let pairs: Vec<(bool, Outcome)> = gates.iter().map(|g| (g.required, g.outcome)).collect();
-    let (mut result, reason) = gate::aggregate(&pairs);
-    let mut reason = reason.map(str::to_owned);
-    match (&before, &after) {
-        (Some(b), Some(a)) => {
-            if b.security != a.security {
-                result = Outcome::Error;
-                reason = Some("metadata_changed".into());
-            } else if b.head != sha || a.head != sha || b.tracked != a.tracked {
-                result = Outcome::Error;
-                reason = Some("checkout_changed".into());
-            }
-        }
-        _ => {
-            result = Outcome::Error;
-            reason = Some("checkout_unobservable".into());
-        }
-    }
-    let invalid = matches!(
-        reason.as_deref(),
-        Some("metadata_changed" | "checkout_changed")
-    );
-    let cases: Vec<junit::Case> = gates.iter().flat_map(|g| g.cases.clone()).collect();
+    let (outcome, aggregate_reason) = gate::aggregate(&pairs);
+    let (result, reason) = if security_before != security_after {
+        ("invalid", Some("metadata_changed".to_owned()))
+    } else if after.as_deref() != Some(job.expected_tree.as_str()) {
+        ("invalid", Some("checkout_changed".to_owned()))
+    } else {
+        (outcome.name(), aggregate_reason.map(str::to_owned))
+    };
+    let cases: Vec<junit::Case> = gates
+        .iter()
+        .filter(|g| g.required && g.outcome != Outcome::Unavailable)
+        .flat_map(|g| g.cases.clone())
+        .collect();
     let env_keys = gates
         .iter()
         .find_map(|g| g.receipt.get("env_keys").cloned())
         .unwrap_or_else(|| json!(base_env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()));
     let receipt = json!({
-        "sha": sha, "stack_id": stack.pin.id, "root": rel_of(&stack.pin.root),
-        "provisioning": prov.receipt, "env_keys": env_keys,
-        "result": if invalid { "invalid" } else { result.name() }, "reason": reason,
+        "sha": job.sha, "stack_id": stack.pin.id, "root": rel_of(&stack.pin.root),
+        "provisioning": prov.receipt, "env_keys": env_keys, "tree_hash": after,
+        "result": result, "reason": reason,
         "gates": gates.iter().map(|g| {
             let mut r = g.receipt.clone();
             if let Some(o) = r.as_object_mut() { o.remove("env_keys"); }
             r
         }).collect::<Vec<_>>(),
     });
-    let tools_used = prov.tools_used.clone();
-    (
-        StackRun {
-            result,
-            reason,
-            receipt,
-            cases,
-        },
-        tools_used,
-    )
-}
-
-fn result_name(run: &StackRun) -> &'static str {
-    match run.reason.as_deref() {
-        Some("metadata_changed" | "checkout_changed") => "invalid",
-        _ => run.result.name(),
+    StackRun {
+        result,
+        reason,
+        // A green/fail run observed exactly the job's tree; an invalid one is
+        // recorded against the job's tree (the observed tree is in the receipt).
+        tree_hash: job.expected_tree.clone(),
+        receipt,
+        cases,
+        tools_used: prov.tools_used.clone(),
     }
 }
 
 fn verify_payload(
     sha: &str,
+    tree_hash: &str,
     stack: &str,
     result: &str,
     reason: Option<&str>,
     flaky: bool,
     rerun: Option<u64>,
 ) -> Value {
-    json!({"sha": sha, "tree_hash": sha, "result": result, "reason": reason,
+    json!({"sha": sha, "tree_hash": tree_hash, "result": result, "reason": reason,
            "stack_id": stack, "flaky": flaky, "rerun_seq": rerun})
 }
 
-/// What `continue` needs back.
+// --- the run --------------------------------------------------------------------------------
+
+/// What `continue` hands to [`run`].
 pub struct Context<'a> {
     pub dir: &'a RunDir,
     pub run: &'a str,
@@ -859,213 +1170,328 @@ pub struct Context<'a> {
     pub protect: Vec<PathBuf>,
 }
 
-/// `Ok(false)`: the pinned profile copy is missing or not the pinned one
-/// (`bundle_invalid`); nothing was recorded.
-pub fn run(
-    cx: &Context<'_>,
-    records: &[Record],
-    sha: &str,
-    stacks: &[String],
-) -> Result<bool, Fail> {
-    let pins = pinned_stacks(records);
-    let mut profiles = Vec::new();
-    for id in stacks {
-        let Some(pin) = pins.iter().find(|p| &p.id == id) else {
-            return Ok(false);
-        };
-        let Some(profile) = stack_profile(cx.dir, pin) else {
-            return Ok(false);
-        };
-        profiles.push(profile);
-    }
-    let rerun_on_fail = records
+/// What [`run`] did.
+pub struct Ran {
+    /// The seqs this call appended.
+    pub appended: Vec<u64>,
+    /// `false`: a profile copy is missing or not the pinned one.
+    pub bundle_ok: bool,
+}
+
+fn repo_id(records: &[Record]) -> String {
+    records
         .iter()
         .find_map(|r| match &r.payload {
-            Payload::PolicyPinned(l) => Some(l.verify.rerun_on_fail),
+            Payload::RunCreated(c) => c.repo_id.clone(),
             _ => None,
         })
-        .unwrap_or(0);
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn state_root() -> Result<PathBuf, Fail> {
+    af_install::state_root::state_root(&af_install::state_root::Env::from_process())
+        .map_err(|e| (format!("state root: {e}"), 1))
+}
+
+/// `<state>/verify/<repo_id>/<run>/`, after the §5 checks of the central
+/// roots (no symlink, owned by us, not group/world-writable).
+fn run_root(records: &[Record], run: &str) -> Result<PathBuf, Fail> {
+    let state = state_root()?;
+    let repo = repo_id(records);
+    let mut at = state.clone();
+    for part in ["verify", repo.as_str(), run] {
+        at = at.join(part);
+        fs::create_dir_all(&at).map_err(|e| (format!("verify root: {e}"), 1))?;
+        if let Some(why) = start::unsafe_dir(&at) {
+            return Err((format!("unsafe verify root: {why}"), 1));
+        }
+    }
+    Ok(at)
+}
+
+fn owner_of(dir: &Path) -> Option<(u32, u64)> {
+    let text = fs::read_to_string(dir.join("ctl").join("owner")).ok()?;
+    let (pid, start) = text.trim().split_once(':')?;
+    Some((pid.parse().ok()?, start.parse().ok()?))
+}
+
+fn own(dir: &Path) -> io::Result<()> {
+    let me = std::process::id();
+    let stat = fs::read_to_string("/proc/self/stat")?;
+    let start = af_sandbox::supervise::parse_start_time(&stat).unwrap_or(0);
+    fs::create_dir_all(dir.join("ctl"))?;
+    fs::write(dir.join("ctl").join("owner"), format!("{me}:{start}"))
+}
+
+/// Remove the run's verify directories whose owner process is gone (all of
+/// them with `all`). Called under the run lock.
+fn sweep(root: &Path, all: bool) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let live = owner_of(&path).is_some_and(|(pid, start)| af_sandbox::same_process(pid, start));
+        if all || !live {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// `abort`: remove every verify directory of the run (§14.1 v2.10.13).
+pub fn remove_run_dirs(records: &[Record], run: &str) {
+    let Ok(state) = state_root() else {
+        return;
+    };
+    let root = state.join("verify").join(repo_id(records)).join(run);
+    sweep(&root, true);
+    let _ = fs::remove_dir(&root);
+}
+
+fn ended(records: &[Record]) -> bool {
+    records
+        .iter()
+        .any(|r| matches!(r.payload, Payload::RunDone(_) | Payload::RunAborted(_)))
+}
+
+/// A completed result for `(sha, stack)` after `job` (another call won).
+fn superseded(records: &[Record], job: u64, sha: &str, stack: &str) -> bool {
+    records.iter().any(|r| {
+        r.seq > job
+            && matches!(&r.payload, Payload::EvidenceVerify(v)
+                if v.sha == sha && v.stack_id.as_deref() == Some(stack)
+                    && v.result != VerifyResult::Incomplete)
+    })
+}
+
+/// `evidence.verify{unavailable, control_unavailable}` for the stacks when
+/// the installation or its pinned git is missing (§9 v2.10.13, M2).
+pub fn control_unavailable(sha: &str, stacks: &[String]) -> Vec<Map<String, Value>> {
+    stacks
+        .iter()
+        .map(|s| {
+            rec(
+                "evidence.verify",
+                verify_payload(
+                    sha,
+                    sha,
+                    s,
+                    "unavailable",
+                    Some("control_unavailable"),
+                    false,
+                    None,
+                ),
+            )
+        })
+        .collect()
+}
+
+pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> {
+    let mut appended = Vec::new();
     let tools = Toolchain::of(cx.record);
     let inherited: Vec<(String, String)> = std::env::vars().collect();
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let backend = af_sandbox::probe();
     let view = af_sandbox::system_view();
-    let state_root =
-        af_install::state_root::state_root(&af_install::state_root::Env::from_process())
-            .map_err(|e| (format!("state root: {e}"), 1))?;
-    for stack in &profiles {
-        let pre = append(
+    let expected_tree = cx
+        .ctl
+        .observe(
+            cx.leader,
+            &["rev-parse", "--verify", &format!("{sha}^{{tree}}")],
+        )
+        .map(|o| String::from_utf8_lossy(&o).trim().to_owned())
+        .map_err(|e| (format!("cannot read the tree of {sha}: {e}"), 1))?;
+    let state = state_root()?;
+    let mut excluded = Excluded {
+        roots: af_install::toolchain::registered_worktrees(cx.common),
+    };
+    excluded.roots.extend([
+        cx.leader.to_path_buf(),
+        cx.common.to_path_buf(),
+        state.clone(),
+    ]);
+    excluded.roots.extend(cx.protect.iter().cloned());
+    let job_cx = Job {
+        ctl: cx.ctl,
+        leader: cx.leader,
+        common: cx.common,
+        sha,
+        expected_tree,
+        tools: &tools,
+        excluded: &excluded,
+        inherited: &inherited,
+        inherited_path: &inherited_path,
+    };
+    for id in stacks {
+        // Under the lock: sweep abandoned directories, re-check, pre-record.
+        let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+        let records = read_locked(cx.dir, cx.run)?;
+        if ended(&records) {
+            return Ok(Ran {
+                appended,
+                bundle_ok: true,
+            });
+        }
+        let pins = pinned_stacks(&records);
+        let Some(stack) = pins
+            .iter()
+            .find(|p| &p.id == id)
+            .and_then(|p| stack_profile(cx.dir, p))
+        else {
+            return Ok(Ran {
+                appended,
+                bundle_ok: false,
+            });
+        };
+        let root = run_root(&records, cx.run)?;
+        sweep(&root, false);
+        let pre = append_held(
             cx.dir,
+            &lock,
             cx.run,
             vec![rec(
                 "evidence.verify",
-                verify_payload(sha, &stack.pin.id, "incomplete", None, false, None),
+                verify_payload(sha, sha, id, "incomplete", None, false, None),
             )],
-            None,
+            &[None],
         )?;
-        let seq = pre[0];
-        // The checkout lives under the user state root, not under
-        // `<common>/agent-flow/`: below the leader every ancestor-walking
-        // tool (uv workspace discovery, pytest rootdir) would reach the
-        // leader's own project files (#320; reported as a §7.1 deviation).
-        let base = state_root.join("verify").join(cx.run).join(seq.to_string());
-        let layout = Layout {
-            checkout: base.join(format!("v{seq}")),
-            scratch: base.join("scratch"),
-            home: base.join("scratch"),
-            tmp: base.join("scratch").join("tmp"),
-            cache: cx.common.join("agent-flow").join("cache").join(cx.run),
-            junit: base.join("scratch").join("junit"),
-        };
+        let job = pre[0];
+        appended.push(job);
+        let base = root.join(job.to_string());
         let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&layout.scratch)
-            .and_then(|()| fs::create_dir_all(&layout.cache))
-            .map_err(|e| (format!("cannot prepare the verify directory: {e}"), 1))?;
-        let checkout_text = path_str(&layout.checkout);
-        let added = cx.ctl.mutate(
-            cx.leader,
-            &["worktree", "add", "--detach", &checkout_text, sha],
-        );
-        let canonical = fs::canonicalize(&layout.checkout).unwrap_or(layout.checkout.clone());
-        let layout = Layout {
-            checkout: canonical,
-            ..layout
-        };
-        let sb = Sandbox {
-            backend,
-            view: view.clone(),
-            layout: &layout,
-            protect: cx.protect.clone(),
-            inherited: inherited.clone(),
-        };
-        let outcome = match added {
-            Err(e) => {
-                let receipt = json!({"sha": sha, "stack_id": stack.pin.id, "root": rel_of(&stack.pin.root),
-                                     "provisioning": null, "env_keys": [], "result": "error",
-                                     "reason": "checkout_failed", "detail": e.to_string(), "gates": []});
-                let body = af_core::ledger::canonical(&receipt);
-                append(
-                    cx.dir,
-                    cx.run,
-                    vec![rec(
-                        "evidence.verify",
-                        verify_payload(
-                            sha,
-                            &stack.pin.id,
-                            "error",
-                            Some("checkout_failed"),
-                            false,
-                            None,
-                        ),
-                    )],
-                    Some((0, body)),
-                )?;
-                let _ = fs::remove_dir_all(&base);
-                continue;
+        fs::create_dir_all(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
+        own(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
+        drop(lock);
+
+        // Outside the lock: the verify itself.
+        let cache = cx.common.join("agent-flow").join("cache").join(cx.run);
+        fs::create_dir_all(&cache).map_err(|e| (format!("verify cache: {e}"), 1))?;
+        let rerun_on_fail = records
+            .iter()
+            .find_map(|r| match &r.payload {
+                Payload::PolicyPinned(l) => Some(l.verify.rerun_on_fail),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let mut runs = Vec::new();
+        for n in 0..=rerun_on_fail as usize {
+            let layout = Layout::new(base.join(format!("r{n}")), cache.clone());
+            let sb = Sandbox {
+                backend,
+                view: view.clone(),
+                layout: &layout,
+                protect: cx.protect.clone(),
+            };
+            let one = verify_once(&job_cx, &sb, &stack, n);
+            let _ = fs::remove_dir_all(&layout.base);
+            let again = n == 0 && one.result == "fail";
+            runs.push(one);
+            if !again {
+                break;
             }
-            Ok(_) => {
-                let (first, mut used) =
-                    verify_once(&sb, cx.ctl, cx.common, sha, stack, &tools, &inherited_path);
-                let mut out = vec![first];
-                if out[0].result == Outcome::Fail && result_name(&out[0]) == "fail" {
-                    for _ in 0..rerun_on_fail {
-                        let (again, more) = verify_once(
-                            &sb,
-                            cx.ctl,
-                            cx.common,
-                            sha,
-                            stack,
-                            &tools,
-                            &inherited_path,
-                        );
-                        used.extend(more);
-                        out.push(again);
-                    }
-                }
-                (out, used)
-            }
-        };
-        let (runs, used) = outcome;
-        let _ = cx.ctl.mutate(
-            cx.leader,
-            &["worktree", "remove", "--force", &path_str(&layout.checkout)],
-        );
+        }
         let _ = fs::remove_dir_all(&base);
+
+        // Under the lock again: append only if the job still stands.
+        let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+        let records = read_locked(cx.dir, cx.run)?;
+        if ended(&records) || superseded(&records, job, sha, id) {
+            continue;
+        }
         let first = &runs[0];
-        let first_name = result_name(first);
+        let first_receipt = af_core::ledger::canonical(&first.receipt);
         let mut cases = first.cases.clone();
         if runs.len() == 1 {
-            append(
+            let payload = verify_payload(
+                sha,
+                &first.tree_hash,
+                id,
+                first.result,
+                first.reason.as_deref(),
+                false,
+                None,
+            );
+            appended.extend(append_held(
                 cx.dir,
+                &lock,
                 cx.run,
-                vec![rec(
-                    "evidence.verify",
-                    verify_payload(
-                        sha,
-                        &stack.pin.id,
-                        first_name,
-                        first.reason.as_deref(),
-                        false,
-                        None,
-                    ),
-                )],
-                Some((0, af_core::ledger::canonical(&first.receipt))),
-            )?;
+                vec![rec("evidence.verify", payload)],
+                &[Some(first_receipt)],
+            )?);
         } else {
-            // A `fail` re-run: the first result, then the final record; a
-            // differing re-run makes it flaky and the key stays `fail`.
-            let seqs = append(
+            // The first `fail`, then the final record bound to it. A re-run
+            // that errs is an environment outcome (`@blocked`), not
+            // flakiness; any other differing re-run makes the `fail` flaky.
+            let payload = verify_payload(
+                sha,
+                &first.tree_hash,
+                id,
+                "fail",
+                first.reason.as_deref(),
+                false,
+                None,
+            );
+            let firsts = append_held(
                 cx.dir,
+                &lock,
                 cx.run,
-                vec![rec(
-                    "evidence.verify",
-                    verify_payload(
-                        sha,
-                        &stack.pin.id,
-                        "fail",
-                        first.reason.as_deref(),
-                        false,
-                        None,
-                    ),
-                )],
-                Some((0, af_core::ledger::canonical(&first.receipt))),
+                vec![rec("evidence.verify", payload)],
+                &[Some(first_receipt)],
             )?;
-            let flaky = runs[1..].iter().any(|r| result_name(r) != "fail");
-            let last = runs.last().expect("re-run");
-            let mut receipt = last.receipt.clone();
-            receipt["result"] = json!("fail");
-            receipt["flaky"] = json!(flaky);
-            receipt["reruns"] = json!(runs[1..].iter().map(result_name).collect::<Vec<_>>());
-            if !flaky {
+            appended.extend(&firsts);
+            let reruns = &runs[1..];
+            let last = reruns.last().expect("a re-run");
+            let (result, reason, flaky) = match reruns
+                .iter()
+                .find(|r| !matches!(r.result, "fail" | "green"))
+            {
+                Some(odd) => (odd.result, odd.reason.clone(), false),
+                None => (
+                    "fail",
+                    first.reason.clone(),
+                    reruns.iter().any(|r| r.result != "fail"),
+                ),
+            };
+            if !flaky && result == "fail" {
                 cases = last.cases.clone();
             }
-            append(
+            let mut receipt = last.receipt.clone();
+            receipt["result"] = json!(result);
+            receipt["flaky"] = json!(flaky);
+            receipt["reruns"] = json!(reruns.iter().map(|r| r.result).collect::<Vec<_>>());
+            let payload = verify_payload(
+                sha,
+                &last.tree_hash,
+                id,
+                result,
+                reason.as_deref(),
+                flaky,
+                Some(firsts[0]),
+            );
+            appended.extend(append_held(
                 cx.dir,
+                &lock,
                 cx.run,
-                vec![rec(
-                    "evidence.verify",
-                    verify_payload(
-                        sha,
-                        &stack.pin.id,
-                        "fail",
-                        first.reason.as_deref(),
-                        flaky,
-                        Some(seqs[0]),
-                    ),
-                )],
-                Some((0, af_core::ledger::canonical(&receipt))),
-            )?;
+                vec![rec("evidence.verify", payload)],
+                &[Some(af_core::ledger::canonical(&receipt))],
+            )?);
         }
-        let settled = matches!(first_name, "green" | "fail");
-        let mut facts = toolchain_facts(records, &tools, &used);
-        if settled {
-            facts.extend(spec_facts(cx, records, sha, &cases));
+        let records = read_locked(cx.dir, cx.run)?;
+        let used: Vec<&'static str> = runs.iter().flat_map(|r| r.tools_used.clone()).collect();
+        let mut facts = toolchain_facts(&records, &tools, &used);
+        if matches!(first.result, "green" | "fail") {
+            facts.extend(spec_facts(cx, &records, sha, &cases));
         }
         if !facts.is_empty() {
-            append(cx.dir, cx.run, facts, None)?;
+            let n = facts.len();
+            appended.extend(append_held(cx.dir, &lock, cx.run, facts, &vec![None; n])?);
         }
+        drop(lock);
     }
-    Ok(true)
+    Ok(Ran {
+        appended,
+        bundle_ok: true,
+    })
 }
 
 fn toolchain_facts(

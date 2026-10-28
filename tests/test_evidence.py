@@ -116,7 +116,7 @@ junit([('test_rel', 'passed')])
     vh.cont(rp, body)
     out = vh.gate_of(vh.receipt(rp, body), "rel")["stdout"].splitlines()
     # A sibling sharing the prefix is not made checkout-relative (it is a local path: dropped).
-    assert not out[0].startswith(("-sibling", "x.py")) and out[0].endswith("-sibling/x.py")
+    assert not out[0].startswith(("-sibling", "x.py"))
     assert out[1] == "deep/y.py"
     assert out[2] == 'quoted "."'
     assert out[3].startswith("/nonexistent/")

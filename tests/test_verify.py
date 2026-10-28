@@ -197,9 +197,9 @@ junit([('test_env', 'passed')])
         if key != "LANG":
             assert value not in out
     home = env["HOME"]
-    # The scratch is the per-verify directory; the receipt writes it as `<scratch>`
+    # The scratch is the per-verify directory; the receipt writes it as `$VERIFY_SCRATCH`
     # (§9 v2.10.13 output paths) — never the user's HOME.
-    assert home == "<scratch>"
+    assert home == "$VERIFY_SCRATCH"
     for key in ("XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "TMPDIR"):
         assert env[key].startswith(home), key
     assert env["GIT_CONFIG_NOSYSTEM"] == "1" and env["GIT_OPTIONAL_LOCKS"] == "0"

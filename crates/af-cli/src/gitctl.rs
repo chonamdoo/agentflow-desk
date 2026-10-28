@@ -94,6 +94,18 @@ impl Ctl {
         mode: Mode,
         args: &[&str],
     ) -> Result<(i32, Vec<u8>, Vec<u8>), Failure> {
+        self.run_with(dir, mode, args, &[])
+    }
+
+    /// [`Ctl::run`] with extra environment (the verify checkout's private
+    /// `GIT_INDEX_FILE`, design §7.1 v2.10.13).
+    pub fn run_with(
+        &self,
+        dir: &Path,
+        mode: Mode,
+        args: &[&str],
+        extra: &[(&str, &Path)],
+    ) -> Result<(i32, Vec<u8>, Vec<u8>), Failure> {
         let mut command = Command::new(&self.path);
         command
             .args(CONFIG)
@@ -111,6 +123,9 @@ impl Ctl {
             .stderr(Stdio::piped());
         if mode == Mode::Observe {
             command.env("GIT_OPTIONAL_LOCKS", "0");
+        }
+        for (key, value) in extra {
+            command.env(key, value);
         }
         if self.gitconfig.is_file() {
             command.env("GIT_CONFIG_GLOBAL", &self.gitconfig);

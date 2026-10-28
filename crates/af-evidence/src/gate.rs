@@ -4,7 +4,9 @@
 //! One gate: an exec failure before the program ran (`ENOENT`, `EACCES`,
 //! `ENOEXEC`, …) or exit 126/127 is `unavailable` (neither failure nor RED);
 //! a timeout or a missing supervision receipt (group not reaped) is `error`;
-//! exit ≠ 0 or a JUnit receipt with zero tests is `fail`; exit 0 is `green`.
+//! a test gate's missing or damaged JUnit receipt is `error` (v2.10.13); exit
+//! ≠ 0, a JUnit receipt with zero tests or with a failed/error case is
+//! `fail`; exit 0 otherwise is `green`.
 //!
 //! The stack: a required `unavailable` blocks (`gate_unavailable`); any
 //! `error` — optional gates included, a timed-out gate is never green —
@@ -39,8 +41,23 @@ pub struct Observed {
     pub signal: Option<i32>,
     pub timed_out: bool,
     pub unreaped: bool,
-    /// Test cases in the gate's JUnit receipt, when it wrote one.
-    pub tests: Option<usize>,
+    pub receipt: Receipt,
+}
+
+/// The gate's JUnit receipt as the controller found it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Receipt {
+    /// Not a test gate and it wrote none.
+    #[default]
+    NotRequired,
+    /// A test gate (or a gate that started one) wrote none.
+    Absent,
+    /// Present but not a JUnit document.
+    Damaged,
+    Parsed {
+        tests: usize,
+        failing: usize,
+    },
 }
 
 /// Exec failures that mean "could not start" (§9 `unavailable`).
@@ -66,8 +83,15 @@ pub fn classify(o: &Observed) -> (Outcome, String) {
     match (o.exit_code, o.signal) {
         (Some(126), _) => (Outcome::Unavailable, "exit_126".to_owned()),
         (Some(127), _) => (Outcome::Unavailable, "exit_127".to_owned()),
-        (Some(0), _) if o.tests == Some(0) => (Outcome::Fail, "no_tests".to_owned()),
-        (Some(0), _) => (Outcome::Green, "exit_0".to_owned()),
+        (Some(0), _) => match o.receipt {
+            Receipt::Absent => (Outcome::Error, "no_receipt".to_owned()),
+            Receipt::Damaged => (Outcome::Error, "receipt_damaged".to_owned()),
+            Receipt::Parsed { tests: 0, .. } => (Outcome::Fail, "no_tests".to_owned()),
+            Receipt::Parsed { failing, .. } if failing > 0 => {
+                (Outcome::Fail, "failed_cases".to_owned())
+            }
+            _ => (Outcome::Green, "exit_0".to_owned()),
+        },
         (Some(code), _) => (Outcome::Fail, format!("exit_{code}")),
         (None, Some(sig)) => (Outcome::Fail, format!("signal_{sig}")),
         (None, None) => (Outcome::Error, "no_receipt".to_owned()),
@@ -129,10 +153,28 @@ mod tests {
         assert_eq!(classify(&slow), (Outcome::Error, "timeout".into()));
         assert_eq!(classify(&Observed::default()).0, Outcome::Error);
         let empty = Observed {
-            tests: Some(0),
+            receipt: Receipt::Parsed {
+                tests: 0,
+                failing: 0,
+            },
             ..exited(0)
         };
         assert_eq!(classify(&empty), (Outcome::Fail, "no_tests".into()));
+        let failing = Observed {
+            receipt: Receipt::Parsed {
+                tests: 2,
+                failing: 1,
+            },
+            ..exited(0)
+        };
+        assert_eq!(classify(&failing).0, Outcome::Fail);
+        for receipt in [Receipt::Absent, Receipt::Damaged] {
+            let missing = Observed {
+                receipt,
+                ..exited(0)
+            };
+            assert_eq!(classify(&missing).0, Outcome::Error);
+        }
     }
 
     #[test]

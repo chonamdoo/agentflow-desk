@@ -55,7 +55,8 @@ enum Terminal {
 }
 
 /// `(sha, stack_id)` of an `evidence.verify` receipt.
-type VerifyKey = (String, Option<String>);
+/// `(sha, stack_id, tree_hash)` of an `evidence.verify` receipt.
+type VerifyKey = (String, Option<String>, String);
 /// `(seq, result, reason)` of the latest receipt for a [`VerifyKey`].
 type VerifySeen = (Seq, VerifyResult, Option<String>);
 
@@ -74,7 +75,9 @@ pub struct State {
     /// The latest clean `evidence.tree`: `(sha, changed_paths, truncated)`.
     /// A dirty latest observation clears it (an uncommitted change is
     /// never evidenced, §9).
-    tree: Option<(String, Vec<String>, bool)>,
+    /// `(sha, changed_paths, truncated, tree_hash)`; a tree at the base
+    /// (HEAD back at `integration_base_oid`) clears it too (v2.10.13).
+    tree: Option<(String, Vec<String>, bool, Option<String>)>,
     /// The latest `evidence.verify` per `(sha, stack_id)` whose `tree_hash`
     /// is its `sha` (INV-5): `(seq, result, reason)`. `stack_id: null` is a
     /// receipt for every stack of the pin.
@@ -317,17 +320,23 @@ impl State {
                 }
             }
             Payload::EvidenceTree(tree) if tree.sha == tree.diff.target_oid => {
-                self.tree = tree.clean.then(|| {
+                let pending = tree.clean && tree.diff.target_oid != tree.diff.base_oid;
+                self.tree = pending.then(|| {
                     (
                         tree.diff.target_oid.clone(),
                         tree.changed_paths.clone(),
                         tree.changed_paths_truncated,
+                        tree.tree_hash.clone(),
                     )
                 });
             }
-            Payload::EvidenceVerify(verify) if verify.tree_hash == verify.sha => {
+            Payload::EvidenceVerify(verify) => {
                 self.verify.insert(
-                    (verify.sha.clone(), verify.stack_id.clone()),
+                    (
+                        verify.sha.clone(),
+                        verify.stack_id.clone(),
+                        verify.tree_hash.clone(),
+                    ),
                     (record.seq, verify.result, verify.reason.clone()),
                 );
             }
@@ -413,13 +422,18 @@ impl State {
     /// `verify.error → @blocked` route, `graph_declared{verify, error}`
     /// (§10.3 G-P10).
     fn verify_state(&self, policy: &Policy) -> Option<(String, Vec<String>, Option<Blocked>)> {
-        let (sha, paths, truncated) = self.tree.as_ref()?;
+        let (sha, paths, truncated, tree_hash) = self.tree.as_ref()?;
+        // INV-5: a receipt counts only for the tree it observed — the tree's
+        // own `tree_hash` (v2.10.13), or `sha` for a tree recorded without one.
+        let observed = tree_hash.clone().unwrap_or_else(|| sha.clone());
         let stacks = affected(&policy.stacks, paths, *truncated, policy.verify_stacks);
         let mut unsettled = Vec::new();
         let mut blocked: Option<(u8, Blocked)> = None;
         for id in stacks {
-            let own = self.verify.get(&(sha.clone(), Some(id.clone())));
-            let any = self.verify.get(&(sha.clone(), None));
+            let own = self
+                .verify
+                .get(&(sha.clone(), Some(id.clone()), observed.clone()));
+            let any = self.verify.get(&(sha.clone(), None, observed.clone()));
             let latest = match (own, any) {
                 (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
                 (a, b) => a.or(b),

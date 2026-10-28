@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import subprocess
 import threading
@@ -35,7 +36,7 @@ def _verify_root(rp) -> Path:
 
 
 def _checkouts(rp) -> list[Path]:
-    return sorted(_verify_root(rp).glob("*/*/*/checkout"))
+    return sorted(_verify_root(rp).glob("*/*/*/r*/checkout"))
 
 
 def _spawn_continue(rp, body) -> subprocess.Popen:
@@ -145,8 +146,10 @@ def test_no_unpinned_executable_in_gate_path(af_bin, tmp_path: Path):
     rec = vh.receipt(rp, body)
     reasons = {g["id"]: (g["outcome"], g.get("reason")) for g in rec["gates"]}
     assert reasons["ok"][0] == "green"
-    for gid in ("escape", "absolute", "skill", "home_tool"):
+    for gid in ("escape", "absolute", "skill"):
         assert reasons[gid] == ("unavailable", "unclassified_executable"), (gid, reasons[gid])
+    # An undeclared bare project tool never falls back to the caller's PATH.
+    assert reasons["home_tool"] == ("unavailable", "undeclared_project_tool")
     assert "RAN-" not in json.dumps(rec) and "CANARY" not in json.dumps(rec)
 
 
@@ -257,7 +260,7 @@ def test_a_test_gate_without_a_valid_receipt_is_never_green(af_bin, tmp_path: Pa
     """원장 #119·#127 — 유지(receipt 부재는 error) / 설계 §9 (4) v2.10.13(Codex 1, Opus m4): 테스트 gate(`python -m pytest`)의 JUnit이 없거나 손상이면 `error`, 주석 안 testcase는 세지 않아 0건 = `fail`, failed case가 있으면 exit 0이어도 `fail`."""
     gates = [vh.gate("test", ["python3", "-m", "pytest", "-q"])]
     expect = {"absent": "error", "broken": "error", "commented": "fail", "failed_exit0": "fail"}
-    rp, body = vh.setup(af_bin, tmp_path, gates, files={**FAKE_PYTEST, "mode.txt": "absent\n"}, provision=["pytest"])
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={**FAKE_PYTEST, "mode.txt": "init\n"}, provision=["pytest"])
     for mode, want in expect.items():
         vh.work(rp, body, {"mode.txt": mode + "\n"})
         vh.cont(rp, body)
@@ -278,7 +281,7 @@ junit([('test_paths', 'passed')])
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body)
     out = vh.gate_of(vh.receipt(rp, body), "paths")["stdout"].splitlines()
+    local = re.compile(r"(?<![\w.-])(?:/Users/|/home/|/private/|/workspace/|/tmp/|/var/|/opt/|/mnt/)")
     for line in out[:3]:
-        for prefix in ("/tmp/", "/home/", "/var/"):
-            assert prefix not in line, line
+        assert local.search(line) is None, line
     assert out[3].startswith("system /usr/")

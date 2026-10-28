@@ -1189,7 +1189,7 @@ fn state_root() -> R<PathBuf> {
         .map_err(|e| refuse("state_root", e))
 }
 
-fn unsafe_dir(path: &Path) -> Option<String> {
+pub(crate) fn unsafe_dir(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink() {
         return Some(format!("{} is a symlink", path.display()));
@@ -1837,6 +1837,61 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             }
         },
     };
+
+    // §9: a required project-tool gate needs `uv.lock`@base at the stack's
+    // provision root or a profile `provision.packages` declaration.
+    for p in &pinned {
+        let declared = p.resolved.profile["provision"]["packages"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        let lock_rel = match p.stack.provision_root.trim_end_matches('/') {
+            "." | "" => "uv.lock".to_owned(),
+            root => format!("{root}/uv.lock"),
+        };
+        let locked = || {
+            ctx.ctl
+                .run(
+                    &ctx.leader,
+                    gitctl::Mode::Observe,
+                    &["cat-file", "-e", &format!("{}:{lock_rel}", base.oid)],
+                )
+                .is_ok_and(|(code, _, _)| code == 0)
+        };
+        let undeclared: Vec<String> = p.resolved.profile["gates"]
+            .as_array()
+            .map(|gates| {
+                gates
+                    .iter()
+                    .filter(|g| g["required"].as_bool().unwrap_or(true))
+                    .filter(|g| {
+                        let argv: Vec<String> = g["command"]
+                            .as_array()
+                            .map(|c| {
+                                c.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        crate::verify::is_project_tool(&argv)
+                    })
+                    .filter_map(|g| g["id"].as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !undeclared.is_empty() && !declared && !locked() {
+            return Err(refuse(
+                "undeclared_project_tool",
+                format!(
+                    "stack {}: required gate(s) {} run a project tool, but {lock_rel} is not in the base \
+                     commit and the profile declares no provision.packages — commit a lock or declare the \
+                     packages (design §9)",
+                    p.stack.id,
+                    undeclared.join(", ")
+                ),
+            ));
+        }
+    }
 
     // Spec, models, skills.
     let spec = match &opts.spec {
