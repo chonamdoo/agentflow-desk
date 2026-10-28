@@ -1,0 +1,70 @@
+"""The external oracle (design §17 C-skill 코퍼스): hidden tests and a rule
+checker run on a copy of the final tree, outside the worker checkout.
+
+Inputs are the final tree and the task's base repo only. The agent's prose,
+markers, canary recitals and the af ledger are never inputs.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+EVALS = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class Verdict:
+    success: bool                 # hidden tests pass
+    rules: dict[str, bool]        # rule id → followed
+
+    @property
+    def compliance(self) -> float:
+        return sum(self.rules.values()) / len(self.rules) if self.rules else 0.0
+
+    @property
+    def all_rules(self) -> bool:
+        return bool(self.rules) and all(self.rules.values())
+
+
+def _rules_module(task: str):
+    path = EVALS / "oracle" / task / "rules.py"
+    spec = importlib.util.spec_from_file_location(f"oracle_rules_{task.replace('-', '_')}", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def task_dir(task: str, split: str = "dev") -> Path:
+    return EVALS / "corpus" / split / task
+
+
+def overlay(task: str, solution: str, split: str = "dev") -> Path:
+    """A temp tree = base repo + the solution overlay (oracle validation)."""
+    base = task_dir(task, split) / "repo"
+    out = Path(tempfile.mkdtemp(prefix=f"cskill-{task}-{solution}-"))
+    shutil.copytree(base, out, dirs_exist_ok=True)
+    shutil.copytree(task_dir(task, split) / "solutions" / solution, out, dirs_exist_ok=True)
+    return out
+
+
+def judge(task: str, tree: Path, split: str = "dev", rules_module=None) -> Verdict:
+    base = task_dir(task, split) / "repo"
+    rules = (rules_module or _rules_module(task)).check(tree, base)
+    with tempfile.TemporaryDirectory(prefix="cskill-verify-") as tmp:
+        work = Path(tmp) / "tree"
+        shutil.copytree(tree, work, ignore=shutil.ignore_patterns(".git"))
+        shutil.copytree(EVALS / "oracle" / task / "tests", work / "_oracle_tests")
+        result = subprocess.run(
+            # `-m` puts the copied tree (cwd) on sys.path so the hidden tests
+            # import the artifact; `-s` drops the user site; the env is minimal.
+            [sys.executable, "-s", "-m", "pytest", "-q", "-p", "no:cacheprovider", "_oracle_tests"],
+            cwd=work, capture_output=True, text=True, timeout=300,
+            env={"PATH": "/usr/bin:/bin", "HOME": tmp, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+    return Verdict(success=result.returncode == 0, rules=rules)
