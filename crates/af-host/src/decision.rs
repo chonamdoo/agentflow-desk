@@ -170,12 +170,22 @@ mod tests {
         assert_eq!(out.exit_code, 0);
         let value: serde_json::Value = serde_json::from_str(&out.stdout).expect("json");
         assert_eq!(value["hookSpecificOutput"]["hookEventName"], "PostToolUse");
-        assert_eq!(value["hookSpecificOutput"]["additionalContext"], "render\nAF_ATTEMPT_TOKEN=x");
+        assert_eq!(
+            value["hookSpecificOutput"]["additionalContext"],
+            "render\nAF_ATTEMPT_TOKEN=x"
+        );
         assert!(!out.stdout.contains("updatedInput"));
         for event in EVENTS.into_iter().filter(|e| *e != EventKind::PostTool) {
-            assert_eq!(decision_out(Host::Claude, event, &verdict), silent(), "{event:?}");
+            assert_eq!(
+                decision_out(Host::Claude, event, &verdict),
+                silent(),
+                "{event:?}"
+            );
         }
-        assert_eq!(decision_out(Host::Generic, EventKind::PostTool, &verdict), silent());
+        assert_eq!(
+            decision_out(Host::Generic, EventKind::PostTool, &verdict),
+            silent()
+        );
     }
 
     #[test]

@@ -55,7 +55,10 @@ pub struct SkillBody<'a> {
     pub tier: &'a str,
 }
 
-/// What the caller read from the bundle and the workspace.
+/// `(attempt, objective, [(label, text)])` of the latest valid agent handoff.
+pub type HandoffExcerpt = (u64, String, Vec<(&'static str, String)>);
+
+/// What the caller read from the bundle and the controller's snapshots.
 pub struct Inputs<'a> {
     pub run: &'a str,
     /// `(prompt_ref, body)` of the node.
@@ -67,7 +70,7 @@ pub struct Inputs<'a> {
     pub files: Vec<(String, String, Option<u64>)>,
     /// The latest valid agent handoff: `(attempt, objective, [(label,
     /// text)])` — remaining criteria and accepted decisions (§8.3).
-    pub handoff: Option<(u64, String, Vec<(&'static str, String)>)>,
+    pub handoff: Option<HandoffExcerpt>,
     /// The delivery grade of the channel this render goes through.
     pub delivery: &'a str,
 }

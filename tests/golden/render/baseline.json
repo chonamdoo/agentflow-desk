@@ -1,6 +1,6 @@
 {
   "measured": true,
-  "est_tokens": 3786,
+  "est_tokens": 3844,
   "source": "golden render corpus + entry skill + review angle templates (est_tokens = ceil(bytes/4))",
-  "render_format": "two-layer/1"
+  "render_format": "two-layer/2"
 }

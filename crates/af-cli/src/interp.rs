@@ -185,7 +185,9 @@ const OBJECTIVE_MAX: usize = 2000;
 const REFS_MAX: usize = 8;
 
 fn is_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn all_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
@@ -203,7 +205,7 @@ fn all_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 /// The schema check of a parsed handoff (§8.3, `assets/schemas/handoff.schema.json`):
 /// `Some(reason)` when invalid.
 fn handoff_schema(map: &Map<String, Value>) -> Option<&'static str> {
-    const ALLOWED: [&str; 11] = [
+    const ALLOWED: [&str; 10] = [
         "schema",
         "binding",
         "objective",
@@ -214,7 +216,6 @@ fn handoff_schema(map: &Map<String, Value>) -> Option<&'static str> {
         "evidence_refs",
         "uncommitted_diff_digest",
         "final",
-        "$schema",
     ];
     if map.keys().any(|k| !ALLOWED.contains(&k.as_str())) || map.get("schema") != Some(&json!(1)) {
         return Some("schema_invalid");
@@ -444,7 +445,7 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
     Ok(Some(payload))
 }
 
-type Excerpt = (u64, String, Vec<(&'static str, String)>);
+type Excerpt = render::HandoffExcerpt;
 
 /// The latest valid handoff from its run-dir snapshot: `(attempt,
 /// objective, [(label, text)])` — remaining criteria and accepted decisions.
@@ -500,11 +501,7 @@ pub fn collect(
 // --- render -------------------------------------------------------------------------------
 
 /// The render bytes of the active invocation from the bundle copy.
-pub fn render_now(
-    dir: &RunDir,
-    run: &str,
-    state: &State,
-) -> Option<render::Render> {
+pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Render> {
     let exp = state.graph()?;
     let inv = state.active()?;
     let node = exp.node(&inv.path)?;
@@ -706,12 +703,7 @@ pub struct Driven {
 
 /// Carry out the Decision's effects until it needs something this
 /// `continue` cannot do itself (verify, review, a person) or is settled.
-pub fn advance(
-    l: &mut impl Ledger,
-    dir: &RunDir,
-    root: &Path,
-    run: &str,
-) -> Result<Driven, Fail> {
+pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Result<Driven, Fail> {
     let mut out = Driven::default();
     // Bounded: one transition per round; the graph's fuel bounds the rest.
     for _ in 0..64 {

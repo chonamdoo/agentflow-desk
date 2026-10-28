@@ -210,7 +210,11 @@ fn schema_errors(v: &Value) -> Vec<Value> {
                     ]
                     .contains(&key.as_str())
                     {
-                        e.push(&format!("{path}.{}", scrub(key)), "no such key", "unknown key");
+                        e.push(
+                            &format!("{path}.{}", scrub(key)),
+                            "no such key",
+                            "unknown key",
+                        );
                     }
                 }
                 match t.get("task_id").and_then(Value::as_str) {

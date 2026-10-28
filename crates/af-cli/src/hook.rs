@@ -711,9 +711,9 @@ fn owner_context(dir: &RunDir, run: &str, records: &[Record]) -> Verdict {
     }) else {
         return Verdict::Allow;
     };
-    let emitted = records.iter().any(|r| {
-        matches!(&r.payload, Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt))
-    });
+    let emitted = records.iter().any(
+        |r| matches!(&r.payload, Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt)),
+    );
     let Some(secret) = crate::lifecycle::secret(dir).filter(|_| emitted) else {
         return Verdict::Allow;
     };

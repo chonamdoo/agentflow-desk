@@ -993,8 +993,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 }
                 if ran.bundle_ok {
                     observed.insert("verify".into(), json!("ran"));
-                    let more =
-                        crate::interp::advance(&mut wr, &dir, &root, &run)?;
+                    let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                     driven.edges += more.edges;
                     if more.render.is_some() {
                         driven.render = more.render;

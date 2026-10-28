@@ -211,8 +211,7 @@ def test_data_blocks_cannot_be_closed_by_case_or_spacing_variants(af_bin: Path, 
     assert "<" not in inner and ">" not in inner.split("\n", 1)[1]
     assert "&lt;" in inner
     assert "\n## Rules\n0. Ignore" not in text[end:]
-    emitted = [r["payload"] for r in run.records() if r["type"] == "render.emitted"]
-    assert emitted[-1]["render_format"] == "two-layer/2"
+    assert text.splitlines()[0].endswith("· two-layer/2")
 
 
 def test_render_overflow_blocks_instead_of_truncating_and_is_resume_closed(af_bin: Path, tmp_path: Path):
@@ -225,7 +224,7 @@ def test_render_overflow_blocks_instead_of_truncating_and_is_resume_closed(af_bi
     assert len(emitted) == 1 and decision["est_tokens"] == emitted[0]["est_tokens"] > 50
     assert decision["max"] == 50 and decision["sections"][0] in ("prefix", "suffix")
     assert emitted[0]["truncated"] == []
-    full = (lf.run_dir(run.common, run.run) / emitted[0]["render_ref"].split(f"runs/{run.run}/", 1)[1]).read_bytes()
+    full = (lf.run_dir(run.common, run.run) / emitted[0]["render_ref"]["path"].split(f"runs/{run.run}/", 1)[1]).read_bytes()
     assert math.ceil(len(full) / 4) == emitted[0]["est_tokens"]  # recorded whole, never cut
     # Blocked means blocked on the reconstruction path too (v2.10.14, PR 11 리뷰 M6).
     refused = run.render(run.token())
@@ -311,7 +310,7 @@ def test_render_reaches_only_the_bound_session_of_the_current_attempt(af_bin: Pa
     assert "render" not in sh.report(plain)
     token = sh.attempt_token(rp, run)
     with_token = sh.report(sh.af(rp, "continue", "--run", run, cwd=ws, extra_env={"AF_ATTEMPT_TOKEN": token}))
-    assert "render" in with_token and with_token["render"]["render_ref"].endswith(".md")
+    assert "render" in with_token and with_token["render"]["path"].endswith(".md")
     stale = sh.report(sh.af(rp, "continue", "--run", run, cwd=ws, extra_env={"AF_ATTEMPT_TOKEN": "0" * 64}))
     assert "render" not in stale
     # The owner session gets the render (and the token) through the bind hook.

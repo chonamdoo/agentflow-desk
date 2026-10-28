@@ -92,7 +92,9 @@ pub fn run(opts: &RenderOpts) -> Outcome {
     }
     // Blocked means blocked on the reconstruction path too (§8.3·§14.2:
     // never truncated, never delivered over the budget; v2.10.14).
-    if let af_core::Decision::Blocked(af_core::Blocked::RenderOverflow { .. }) = fold(&records).decide() {
+    if let af_core::Decision::Blocked(af_core::Blocked::RenderOverflow { .. }) =
+        fold(&records).decide()
+    {
         return Err((
             format!(
                 "run {run} is blocked by render_overflow: the render is not delivered (`af status`; recovery: `af policy override render.max_tokens`)"
@@ -107,7 +109,12 @@ pub fn run(opts: &RenderOpts) -> Outcome {
 }
 
 /// Whether `presented` is the attempt token of the task's latest attempt.
-pub fn token_valid(dir: &crate::store::RunDir, records: &[Record], task: &str, presented: &str) -> bool {
+pub fn token_valid(
+    dir: &crate::store::RunDir,
+    records: &[Record],
+    task: &str,
+    presented: &str,
+) -> bool {
     latest_attempt(records, task).is_some_and(|a| {
         lifecycle::secret(dir).is_some_and(|secret| {
             af_core::token::token_matches(&secret, &a.task, a.attempt, &a.nonce, presented)
