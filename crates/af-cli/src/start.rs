@@ -2209,7 +2209,11 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, common: &Path) -> R
             return Err(if e == rustix::io::Errno::EXIST {
                 fail(
                     "io",
-                    format!("{}/.agent-flow/spec.md already exists", ws.display()),
+                    format!(
+                        "{}/.agent-flow/spec.md already exists and is never overwritten — start this \
+                         checkout without `--spec`, or adopt another checkout",
+                        ws.display()
+                    ),
                 )
             } else {
                 unsafe_dir(e)

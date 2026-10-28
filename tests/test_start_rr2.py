@@ -66,7 +66,13 @@ def test_a_forged_reuse_journal_deletes_no_spec_of_another_run_or_of_the_user(af
     assert all("af abort --run" in r["recovery"] for r in rows.values())
     for run in forged:
         assert sh.af(rp, "abort", "--run", run).returncode == 0
-    assert {p: p.read_bytes() for p in (theirs, own)} == before
+    # Another run's int ws: the journal is damaged, nothing is touched.
+    assert theirs.read_bytes() == before[theirs]
+    # A plain checkout: `abort` never deletes — at most it moves the matching
+    # SPEC aside (격리 개정), bytes intact.
+    [mine_run] = [r for r, t in forged.items() if t == own]
+    aside = own.parent / f"spec.aborted-{mine_run}.md"
+    assert (own if own.exists() else aside).read_bytes() == before[own]
     assert _journals(rp) == []
 
 

@@ -357,9 +357,20 @@ impl Journal {
                     let _ = fs::remove_dir(ws.join(".agent-flow"));
                 }
             } else if ours {
+                // Quarantine by rename (격리 개정): never deleted, never `rm`.
+                match quarantine_spec(ws, &self.run, self.spec_digest.as_deref().unwrap_or("")) {
+                    Ok(Some(to)) => report.undone.push(format!(
+                        "{} moved aside to {} (this start's SPEC; the checkout takes a new `--spec`)",
+                        spec.display(),
+                        to.display()
+                    )),
+                    Ok(None) => {}
+                    Err(e) => report.left.push(format!("{}: {e} — kept", spec.display())),
+                }
+            } else if self.spec_digest.is_some() && fs::symlink_metadata(&spec).is_ok() {
                 report.left.push(format!(
-                    "{} (the SPEC this start wrote into your checkout) — kept; `rm {}` removes it",
-                    spec.display(),
+                    "{} changed after this start wrote it — kept as yours; start this checkout without \
+                     `--spec`, or adopt another checkout",
                     spec.display()
                 ));
             }
@@ -438,12 +449,19 @@ impl Journal {
                         if fs::remove_dir(ws).is_ok() {
                             report.undone.push(ws.display().to_string());
                         } else {
-                            keep_branch = true;
-                            report.left.push(format!(
-                                "{}: not a registered checkout and not empty — kept; `rm -r {}` removes it",
-                                ws.display(),
-                                ws.display()
-                            ));
+                            // Not registered, not empty: moved aside inside the
+                            // central root (격리 개정), never deleted.
+                            match quarantine_dir(ws, &self.run) {
+                                Ok(to) => report.undone.push(format!(
+                                    "{} (not a registered checkout) moved aside to {}",
+                                    ws.display(),
+                                    to.display()
+                                )),
+                                Err(e) => {
+                                    keep_branch = true;
+                                    report.left.push(format!("{}: {e} — kept", ws.display()));
+                                }
+                            }
                         }
                     }
                 },
@@ -471,6 +489,71 @@ impl Journal {
         }
         report
     }
+}
+
+/// Rename `<ws>/.agent-flow/spec.md` to `spec.aborted-<run>.md` through
+/// directory fds (`O_NOFOLLOW`), only while its bytes are `digest`.
+fn quarantine_spec(ws: &Path, run: &str, digest: &str) -> io::Result<Option<PathBuf>> {
+    use rustix::fs::{Mode, OFlags, RenameFlags};
+    use std::io::Read as _;
+    let dir_flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY;
+    let root = rustix::fs::open(ws, dir_flags, Mode::empty())?;
+    let agent_flow = rustix::fs::openat(&root, ".agent-flow", dir_flags, Mode::empty())?;
+    let fd = rustix::fs::openat(
+        &agent_flow,
+        "spec.md",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    )?;
+    let mut bytes = Vec::new();
+    fs::File::from(fd).read_to_end(&mut bytes)?;
+    if af_core::ledger::sha256_hex(&bytes) != digest {
+        return Ok(None);
+    }
+    let name = format!("spec.aborted-{run}.md");
+    rustix::fs::renameat_with(
+        &agent_flow,
+        "spec.md",
+        &agent_flow,
+        name.as_str(),
+        RenameFlags::NOREPLACE,
+    )?;
+    Ok(Some(ws.join(".agent-flow").join(name)))
+}
+
+/// Move an unregistered central ws directory to `<central>/.aborted/<run>-<n>/`.
+fn quarantine_dir(ws: &Path, run: &str) -> io::Result<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let central = ws
+        .parent()
+        .ok_or_else(|| io::Error::other("the workspace has no parent"))?;
+    let aside = central.join(".aborted");
+    match fs::create_dir(&aside) {
+        Ok(()) => fs::set_permissions(&aside, fs::Permissions::from_mode(0o700))?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    if !fs::symlink_metadata(&aside)?.is_dir() {
+        return Err(io::Error::other(format!(
+            "{} is not a directory",
+            aside.display()
+        )));
+    }
+    for n in 1..1000 {
+        let to = aside.join(format!("{run}-{n}"));
+        match rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            ws,
+            rustix::fs::CWD,
+            &to,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => return Ok(to),
+            Err(rustix::io::Errno::EXIST) | Err(rustix::io::Errno::NOTEMPTY) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(io::Error::other("no free quarantine name"))
 }
 
 fn remove(common: &Path, run: &str) -> io::Result<()> {
