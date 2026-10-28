@@ -331,10 +331,24 @@ fn write_at(dir: &OwnedFd, name: &str, bytes: &[u8]) -> io::Result<()> {
 pub fn append(
     common: &Path,
     kind: Kind,
-    mut entry: Map<String, J>,
+    entry: Map<String, J>,
     expected: &str,
     current_digest: impl FnOnce(&Staging) -> R<String>,
 ) -> Result<u64, AppendError> {
+    let seqs = append_all(common, kind, vec![entry], expected, current_digest)?;
+    Ok(seqs[0])
+}
+
+/// Append several entries in one CAS (one previewed change, e.g.
+/// `af stack confirm` replacing the staged set): all or nothing. Returns
+/// their `seq`s; an empty `entries` writes nothing and returns none.
+pub fn append_all(
+    common: &Path,
+    kind: Kind,
+    entries: Vec<Map<String, J>>,
+    expected: &str,
+    current_digest: impl FnOnce(&Staging) -> R<String>,
+) -> Result<Vec<u64>, AppendError> {
     let dir = open_dir(common)?;
     let lock = openat(
         &dir,
@@ -353,16 +367,23 @@ pub fn append(
     if current != expected {
         return Err(AppendError::Conflict { current });
     }
-    let seq = staging.entries.len() as u64 + 1;
-    entry.insert("seq".into(), J::from(seq));
-    entry.insert("expected_declaration_digest".into(), J::from(expected));
-    let mut entries = staging.entries;
-    entries.push(J::Object(entry));
-    let doc = json!({"schema": 1, "entries": entries});
+    if entries.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut all = staging.entries;
+    let mut seqs = Vec::new();
+    for mut entry in entries {
+        let seq = all.len() as u64 + 1;
+        entry.insert("seq".into(), J::from(seq));
+        entry.insert("expected_declaration_digest".into(), J::from(expected));
+        all.push(J::Object(entry));
+        seqs.push(seq);
+    }
+    let doc = json!({"schema": 1, "entries": all});
     let mut bytes = af_core::ledger::canonical(&doc);
     bytes.push(b'\n');
     parse(kind, &bytes, &label).map_err(AppendError::Invalid)?;
     write_at(&dir, &file_name, &bytes)?;
     drop(lock);
-    Ok(seq)
+    Ok(seqs)
 }

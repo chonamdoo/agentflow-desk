@@ -358,6 +358,27 @@ mod tests {
         for errors in [json!([error(secret)]), json!([error(ok), error(secret)])] {
             cases.push(("plan.rejected", rejected(errors)));
         }
+        // v2.10.12 §5: every declared string of a stack pin, in a later stack.
+        let stack = |key: &str, value: Value| {
+            let mut s = json!({"id": "a", "profile": "python", "root": ".", "provision_root": ".",
+                "depends_on": []});
+            s[key] = value;
+            s
+        };
+        for (key, value) in [
+            ("id", json!(secret)),
+            ("profile", json!(secret)),
+            ("root", json!(secret)),
+            ("provision_root", json!(secret)),
+            ("depends_on", json!(["a", secret])),
+        ] {
+            let stacks = json!([stack("depends_on", json!([])), stack(key, value)]);
+            cases.push((
+                "bundle.pinned",
+                json!({"graph": {}, "profile": {"stacks": stacks,
+                    "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"}}}),
+            ));
+        }
         for (kind, payload) in cases {
             let record = json!({"ts": "t", "type": kind, "run": RUN, "schema": 1,
                                 "actor": {"kind": "controller"}, "payload": payload});

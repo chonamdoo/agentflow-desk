@@ -1482,8 +1482,10 @@ impl Walk<'_, '_, '_> {
                         if value_index < skip.len() {
                             skip[value_index] = true;
                         }
-                    } else if matches!(opt, "--root" | "--run-dir" | "--worktree")
-                        && value_index < skip.len()
+                    } else if matches!(
+                        opt,
+                        "--provision-root" | "--root" | "--run-dir" | "--worktree"
+                    ) && value_index < skip.len()
                     {
                         skip[value_index] = false;
                     }

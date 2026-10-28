@@ -122,8 +122,33 @@ fn is_tag(text: &str, at: usize, name: &str) -> bool {
             .is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/')
 }
 
-/// The test cases of a JUnit XML document.
+/// `xml` without comments and CDATA sections (their text is never markup).
+fn strip(xml: &str) -> Option<String> {
+    let mut out = String::with_capacity(xml.len());
+    let mut rest = xml;
+    loop {
+        let comment = rest.find("<!--");
+        let cdata = rest.find("<![CDATA[");
+        let (at, close) = match (comment, cdata) {
+            (Some(a), Some(b)) if b < a => (b, "]]>"),
+            (Some(a), _) => (a, "-->"),
+            (None, Some(b)) => (b, "]]>"),
+            (None, None) => {
+                out.push_str(rest);
+                return Some(out);
+            }
+        };
+        out.push_str(&rest[..at]);
+        let end = rest[at..].find(close)?;
+        rest = &rest[at + end + close.len()..];
+    }
+}
+
+/// The test cases of a JUnit XML document (`None`: not a JUnit document —
+/// no suite element, an unterminated tag or comment).
 pub fn parse(xml: &str) -> Option<Vec<Case>> {
+    let stripped = strip(xml)?;
+    let xml = stripped.as_str();
     if !xml.contains("<testsuite") {
         return None;
     }
@@ -191,6 +216,16 @@ mod tests {
                 ("m", "test_d", CaseOutcome::Skipped),
             ]
         );
+    }
+
+    #[test]
+    fn commented_and_unterminated_cases_do_not_count() {
+        assert_eq!(
+            parse("<testsuite><!-- <testcase name='x'/> --></testsuite>"),
+            Some(vec![])
+        );
+        assert_eq!(parse("<testsuite><testcase name='x'"), None);
+        assert_eq!(parse("<testsuite><!-- open"), None);
     }
 
     #[test]

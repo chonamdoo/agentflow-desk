@@ -17,6 +17,7 @@ pub mod install;
 pub mod kitjson;
 pub mod launcher;
 pub mod records;
+pub mod repoid;
 pub mod skills;
 pub mod state_root;
 pub mod status;

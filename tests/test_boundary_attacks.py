@@ -438,6 +438,9 @@ FREE = {
     ("SchemaError", "got"), ("EvidenceCommand", "argv"), ("EvidenceVerify", "reason"),
     ("HandoffWritten", "reason"), ("ProfilePolicy", "require_gates_reason"),
     ("Verifier", "target"),  # v2.10.10 §5
+    ("SpecItem", "spec_id"), ("SpecDeltaItem", "spec_id"),  # v2.10.11 §5
+    ("StackPin", "id"), ("StackPin", "profile"), ("StackPin", "root"), ("StackPin", "provision_root"),
+    ("StackPin", "depends_on"),  # v2.10.12 §5
 }
 
 
@@ -468,7 +471,7 @@ CONTROLLED = {
     ("EvidenceReview", "tree_hash"), ("EvidenceSpec", "sha"), ("EvidenceSpec", "spec_id"),
     ("EvidenceTestFirst", "closure_digest"), ("EvidenceTestFirst", "node_invocation"),
     ("EvidenceTestFirst", "task"), ("EvidenceTestFirst", "test_ids"), ("EvidenceTree", "changed_paths"),
-    ("EvidenceTree", "changed_paths_digest"), ("EvidenceTree", "sha"), ("EvidenceVerify", "sha"),
+    ("EvidenceTree", "changed_paths_digest"), ("EvidenceTree", "sha"), ("EvidenceTree", "tree_hash"), ("EvidenceVerify", "sha"),
     ("EvidenceVerify", "stack_id"), ("EvidenceVerify", "tree_hash"), ("FileRef", "path"),
     ("FileRef", "sha256"), ("GraphPin", "digest_expanded"), ("GraphPin", "digest_source"), ("GraphPin", "id"),
     ("GraphPin", "loader_format"), ("GraphPin", "node_types"), ("GraphPin", "prompts"),
@@ -495,16 +498,16 @@ CONTROLLED = {
     ("ReviewProvenance", "template_digest"), ("RunCreated", "git_identity_observed"),
     ("RunCreated", "integration_base_oid"), ("RunCreated", "kit_version"), ("RunCreated", "pricing_digest"),
     ("RunCreated", "prompt_protocol_digest"), ("RunCreated", "render_format"), ("RunCreated", "security_digest"),
-    ("RunCreated", "target_ref"), ("RunDone", "sha"),
+    ("RunCreated", "target_ref"), ("RunCreated", "repo_id"), ("RunDone", "sha"),
     ("SchemaError", "expected"), ("SchemaError", "path"), ("SkillPin", "available"),
     ("SkillPin", "host_delivery"), ("SkillPin", "inject"), ("SkillPin", "sha256"), ("SkillPin", "shadows"),
     ("SkillPin", "tier"), ("SpecBaselined", "artifact_digest"), ("SpecBaselined", "artifact_path"),
     ("SpecChecked", "missing"), ("SpecDeltaConfirmed", "artifact_digest"),
-    ("SpecDeltaConfirmed", "delta_digest"), ("SpecDeltaItem", "spec_id"), ("SpecItem", "spec_id"),
-    ("SpecObserved", "artifact_digest"), ("SpecObserved", "delta_digest"), ("StackPin", "depends_on"),
-    ("StackPin", "digest"), ("StackPin", "id"), ("StackPin", "ignored_overrides"),
-    ("StackPin", "local_override_digest"), ("StackPin", "profile"), ("StackPin", "provision_root"),
-    ("StackPin", "root"), ("StackPin", "signals"), ("TaskEvidenced", "sha"), ("TeamPin", "blob_oid"),
+    ("SpecDeltaConfirmed", "delta_digest"),
+    ("SpecObserved", "artifact_digest"), ("SpecObserved", "delta_digest"), 
+    ("StackPin", "digest"), ("StackPin", "ignored_overrides"),
+    ("StackPin", "local_override_digest"), 
+    ("StackPin", "signals"), ("TaskEvidenced", "sha"), ("TeamPin", "blob_oid"),
     ("TeamPin", "digest"), ("TeamPin", "final_policy_digest"), ("TeamPin", "kit_version_observed"),
     ("TeamPin", "override_sources"), ("TeamPin", "path"), ("TeamPin", "profile_digest"),
     ("TestFirstBaseline", "sha"), ("TestFirstGreen", "sha"), ("TestFirstRed", "closure_blobs"),

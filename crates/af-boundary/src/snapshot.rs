@@ -670,23 +670,33 @@ pub fn capture(
 
 /// The reflog byte offset just after the last `logs/HEAD` line whose new
 /// OID is `oid` (v2.10.10 §5·§7.2): where the hop chain of an accepted
-/// observation recorded only in the ledger starts. `u64::MAX` (no such
-/// line, or an unreadable reflog) makes every move `unrecorded`.
+/// observation recorded only in the ledger starts. When that line expired
+/// (`gc.reflogExpire` drops the oldest lines first), the chain starts at the
+/// first line whose *old* OID is `oid` (v2.10.11, X5). `u64::MAX` (neither,
+/// or an unreadable reflog) makes every move `unrecorded`.
 pub fn reflog_offset_after(common: &Path, oid: &str) -> u64 {
     let Ok(bytes) = fs::read(common.join("logs").join("HEAD")) else {
         return u64::MAX;
     };
+    if oid.is_empty() {
+        return u64::MAX;
+    }
     let mut at = 0usize;
-    let mut found = None;
+    let mut after_new = None;
+    let mut first_old = None;
     for line in bytes.split_inclusive(|b| *b == b'\n') {
+        let start = at;
         at += line.len();
         let mut parts = line.split(|b| *b == b' ');
-        let _old = parts.next();
-        if !oid.is_empty() && parts.next() == Some(oid.as_bytes()) {
-            found = Some(at);
+        let old = parts.next();
+        if parts.next() == Some(oid.as_bytes()) {
+            after_new = Some(at);
+        }
+        if first_old.is_none() && old == Some(oid.as_bytes()) {
+            first_old = Some(start);
         }
     }
-    found.map_or(u64::MAX, |n| n as u64)
+    after_new.or(first_old).map_or(u64::MAX, |n| n as u64)
 }
 
 /// Every reflog hop of the leader since the snapshot, in time order, from

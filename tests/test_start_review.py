@@ -148,8 +148,8 @@ def test_rollback_of_an_adopting_start_removes_the_spec_it_wrote(af_bin: Path, t
     sh.ok_start(rp, "--reuse-existing-worktree", "--spec", str(spec), cwd=wt)
 
 
-def test_a_start_killed_mid_write_is_reported_and_cleaned_by_the_next_start(af_bin: Path, tmp_path: Path):
-    """원장 #81 — 유지(잔류 0) — 설계 §6·§14.1 v2.10.10: 외부 효과 전 journal; SIGKILL된 start는 `status`가 `interrupted_starts`로 보고하고 다음 `start`가 되돌린다 — 사람 파일 편집 0(INV-9, Codex 4·B5)."""
+def test_a_start_killed_mid_write_is_reported_and_closed_by_abort(af_bin: Path, tmp_path: Path):
+    """원장 #81 — 유지(잔류 0) — 설계 §6·§14.1 v2.10.11(3차 리뷰): 외부 효과 전 journal; SIGKILL된 start는 `status`가 `interrupted_starts`로 보고하고, 다른 `start`는 보고만 하며, `abort --run`이 되돌린다 — 사람 파일 편집 0(INV-9, Codex 4·B5)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
     before = sh.residue(rp)
     killed = sh.start(rp, extra_env={"AF_TEST_START_FAULT": "kill_after_worktree"})
@@ -160,6 +160,8 @@ def test_a_start_killed_mid_write_is_reported_and_cleaned_by_the_next_start(af_b
     [orphan] = status["interrupted_starts"]
     assert orphan["ws"] in leftover["worktrees"]
     body, _ = sh.ok_start(rp)
+    assert orphan["ws"] in sh.residue(rp)["worktrees"]  # another start only reports it
+    assert sh.af(rp, "abort", "--run", orphan["run"]).returncode == 0
     after = sh.residue(rp)
     assert orphan["ws"] not in after["worktrees"]
     assert f"refs/heads/int-{orphan['run']}" not in after["branches"]
@@ -298,7 +300,7 @@ def test_archive_seal_failure_is_not_success_and_rerun_completes(af_bin: Path, t
 
 
 def test_repo_id_is_a_recorded_registration_identity_not_a_path_hash(af_bin: Path, tmp_path: Path):
-    """원장 #140 — 유지(registration identity, 유도값 금지) — 설계 §3 v2.10.10: `<common>/agent-flow/repo-id` UUIDv7을 1회 생성해 쓰고, 손상된 id는 새 id가 아니라 rc 2(Codex 10)."""
+    """원장 #140 — 유지(registration identity, 유도값 금지) — 설계 §3 v2.10.10: `<common>/agent-flow/repo-id` UUIDv7을 1회 생성해 쓰고, 손상된 id는 새 id가 아니다(v2.10.11: 기록된 값으로 복원)(Codex 10)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
     body, _ = sh.ok_start(rp)
     recorded = (rp.common / "agent-flow" / "repo-id").read_text().strip()
@@ -306,10 +308,12 @@ def test_repo_id_is_a_recorded_registration_identity_not_a_path_hash(af_bin: Pat
     assert sh.ws_of(body).parent.name == recorded
     second, _ = sh.ok_start(rp)
     assert sh.ws_of(second).parent.name == recorded
+    # v2.10.11: a damaged id is restored from the runs' `run.created.repo_id`, never a new id
+    # (no recorded run: rc 2 — tests/test_start_rr.py).
     (rp.common / "agent-flow" / "repo-id").write_text("garbage\n")
-    before = sh.residue(rp)
-    assert sh.refused(sh.start(rp))["refused"] == "repo_id"
-    assert sh.residue(rp) == before
+    third, _ = sh.ok_start(rp)
+    assert sh.ws_of(third).parent.name == recorded
+    assert (rp.common / "agent-flow" / "repo-id").read_text().strip() == recorded
 
 
 # --- N1, N2 -------------------------------------------------------------------------------------------

@@ -185,7 +185,17 @@ fn base_oid(records: &[Record]) -> String {
 /// The bundle copy against its pin (#224, v2.10.10): `same`, `mismatch`
 /// (other bytes, or unreadable) or `missing` (no copy — never "none": the
 /// ledger pinned a bundle), with the digest of the bytes found.
-fn bundle_now(dir: &RunDir, pinned: &str) -> (BundleState, Option<String>) {
+fn bundle_now(dir: &RunDir, pinned: &str, records: &[Record]) -> (BundleState, Option<String>) {
+    let (state, digest) = composition_now(dir, pinned);
+    // v2.10.13: the pinned profile copies are bundle members too (PR 10+ start).
+    match (state, verify::profile_copies_state(dir, records)) {
+        (BundleState::Same, Some(true)) => (BundleState::Missing, digest),
+        (BundleState::Same, Some(false)) => (BundleState::Mismatch, digest),
+        _ => (state, digest),
+    }
+}
+
+fn composition_now(dir: &RunDir, pinned: &str) -> (BundleState, Option<String>) {
     match dir.read_in("bundle", "composition.yaml") {
         Ok(Some(bytes)) => {
             let digest = af_core::ledger::sha256_hex(&bytes);
@@ -204,7 +214,7 @@ fn bundle_now(dir: &RunDir, pinned: &str) -> (BundleState, Option<String>) {
 fn bundle_label(dir: &RunDir, records: &[Record]) -> Value {
     match bundle_digest(records) {
         None => json!("none"),
-        Some(pinned) => json!(bundle_now(dir, &pinned).0),
+        Some(pinned) => json!(bundle_now(dir, &pinned, records).0),
     }
 }
 
@@ -424,6 +434,11 @@ fn index_lock(common: &Path, ws_name: &str, ws_path: &Path) -> (String, PathBuf)
     (entry, path)
 }
 
+/// The fault seam of `continue` (design §19 T3): `AF_TEST_CONTINUE_FAULT=<step>`.
+fn continue_fault(step: &str) -> bool {
+    std::env::var("AF_TEST_CONTINUE_FAULT").is_ok_and(|v| v == step)
+}
+
 /// How many times `continue` re-measures the leader when the ledger tail
 /// moved between its measurement and the run lock (§5 "쓰기" v2.10.10 CAS).
 const OBSERVE_ROUNDS: usize = 5;
@@ -621,18 +636,29 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     // another call appended meanwhile, measure again (bounded).
     let mut tail = read.ledger.tail_hash().to_owned();
     let mut measured = measure_leader(&w, ctl.as_ref(), wanted);
-    let mut contended = false;
     let mut rounds = 1;
+    // The attempt this call read: a take-over rotates only that one (N7).
+    let read_attempt = latest_attempt(&read.ledger.records);
+    if continue_fault("delay_before_lock") {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+    }
     let lock = loop {
         let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
         let now = read_records(&dir)?;
         let now_tail = now.ledger.tail_hash().to_owned();
-        if !wanted || now.error.is_some() || now_tail == tail {
+        let moved = now_tail != tail || continue_fault("contended");
+        if !wanted || now.error.is_some() || !moved {
             break lock;
         }
         if rounds == OBSERVE_ROUNDS {
-            contended = true;
-            break lock;
+            // Fail closed (§5 v2.10.11): no observation, no step — rerun it.
+            return Err((
+                format!(
+                    "run {run}: the ledger kept changing while the leader was observed ({OBSERVE_ROUNDS} rounds) \
+                     — nothing was written; run the command again"
+                ),
+                1,
+            ));
         }
         drop(lock);
         tail = now_tail;
@@ -648,6 +674,23 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     };
     wr.reload()?;
     let mut observed = Map::new();
+    // A start that died after its commit point left its journal: the run's
+    // own `continue` closes it under the run lock (§6 3차 리뷰).
+    if crate::journal::exists(&w.common, &run) {
+        crate::journal::close_committed(&w.common, &run)
+            .map_err(|e| (format!("cannot close the start journal: {e}"), 1))?;
+    }
+    if opts.take_over && latest_attempt(&wr.records) != read_attempt {
+        // Another take-over rotated first (§6 v2.10.11): one rotation per race.
+        return Err((
+            format!(
+                "run {run}: another call already took over (attempt {}) — nothing was written; \
+                 `af status --run {run}` shows the current attempt",
+                latest_attempt(&wr.records).map_or(0, |(_, a)| a)
+            ),
+            2,
+        ));
+    }
     if runsel::ended(&wr.records) {
         let released = claim::release(&w.leader, &run)
             .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
@@ -730,7 +773,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
 
     // The bundle copy (#224): a ledger fact on change (v2.10.10).
     if let Some(pinned) = bundle_digest(&wr.records) {
-        let (state, digest) = bundle_now(&dir, &pinned);
+        let (state, digest) = bundle_now(&dir, &pinned, &wr.records);
         if state != latest_bundle_state(&wr.records) {
             wr.push(rec(
                 "bundle.observed",
@@ -745,15 +788,12 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     // The leader's three axes; an unanswered git is a ledger fact (#111).
     let was_unmeasured = leader_unmeasured(&wr.records);
     let mut unmeasured: Option<UnmeasuredReason> = None;
-    match (&measured, contended) {
-        (_, true) => {
-            observed.insert("leader".into(), json!("contended"));
-        }
-        (None, _) => {
+    match &measured {
+        None => {
             observed.insert("leader".into(), json!("none"));
         }
-        (Some(Err((reason, _))), _) => unmeasured = Some(*reason),
-        (Some(Ok(m)), _) => {
+        Some(Err((reason, _))) => unmeasured = Some(*reason),
+        Some(Ok(m)) => {
             let ctl = ctl.as_ref().expect("measured with the pinned git");
             let latest = observe::observations(&wr.records).last().copied().cloned();
             let accepted = observe::accepted(&w.common, &wr.records);
@@ -916,54 +956,62 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             )
     ) || matches!(&decision, Decision::Blocked(Blocked::GraphDeclared { node, key })
         if node == "verify" && key == "error");
-    if reevaluate
-        && let (Some((sha, stacks)), Some(ctl), Some(Installed::Present(record))) = (
-            af_core::next::verify_job(&wr.records),
-            ctl.as_ref(),
-            af_install::self_installation(),
-        )
-    {
-        let records = wr.records.clone();
-        wr.release();
-        let mut protect: Vec<PathBuf> = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .into_iter()
-            .collect();
-        protect.push(w.leader.clone());
-        if let Some((_, path, _, _)) = &ws {
-            protect.push(path.clone());
-        }
-        let cx = verify::Context {
-            dir: &dir,
-            run: &run,
-            leader: &w.leader,
-            common: &w.common,
-            ctl,
-            record: &record,
-            protect,
-        };
-        let ran = verify::run(&cx, &records, &sha, &stacks);
-        wr.acquire()?;
-        let after: Vec<u64> = wr
-            .records
-            .iter()
-            .skip(records.len())
-            .map(|r| r.seq)
-            .collect();
-        wr.appended.extend(after);
-        if ran? {
-            observed.insert("verify".into(), json!("ran"));
-            let more = crate::interp::advance(&mut wr, &dir, &root, &run, ws_live.as_deref())?;
-            driven.edges += more.edges;
-            if more.render.is_some() {
-                driven.render = more.render;
+    let job = if reevaluate {
+        af_core::next::verify_job(&wr.records)
+    } else {
+        None
+    };
+    if let Some((sha, stacks)) = job {
+        match (ctl.as_ref(), af_install::self_installation()) {
+            (Some(ctl), Some(Installed::Present(record))) => {
+                wr.release();
+                let mut protect: Vec<PathBuf> = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .into_iter()
+                    .collect();
+                protect.push(w.leader.clone());
+                if let Some((_, path, _, _)) = &ws {
+                    protect.push(path.clone());
+                }
+                let cx = verify::Context {
+                    dir: &dir,
+                    run: &run,
+                    leader: &w.leader,
+                    common: &w.common,
+                    ctl,
+                    record: &record,
+                    protect,
+                };
+                let ran = verify::run(&cx, &sha, &stacks);
+                wr.acquire()?;
+                let ran = ran?;
+                // Only this call's own appends (v2.10.13 job binding).
+                wr.appended.extend(&ran.appended);
+                if ran.bundle_ok {
+                    observed.insert("verify".into(), json!("ran"));
+                    let more =
+                        crate::interp::advance(&mut wr, &dir, &root, &run, ws_live.as_deref())?;
+                    driven.edges += more.edges;
+                    if more.render.is_some() {
+                        driven.render = more.render;
+                    }
+                    decision = decide(&wr.records);
+                } else {
+                    // A profile copy broke between the observation and the
+                    // job (the next observation records it as a fact).
+                    observed.insert("verify".into(), json!("profile_copy_invalid"));
+                    verify_block = true;
+                    decision = Decision::Blocked(Blocked::BundleInvalid);
+                }
             }
-            decision = decide(&wr.records);
-        } else {
-            // The pinned profile copy is missing or not the pinned profile.
-            observed.insert("verify".into(), json!("profile_copy_invalid"));
-            verify_block = true;
-            decision = Decision::Blocked(Blocked::BundleInvalid);
+            _ => {
+                // No installation or pinned git: never a silent skip (§9 v2.10.13).
+                for record in verify::control_unavailable(&sha, &stacks) {
+                    wr.push(record)?;
+                }
+                observed.insert("verify".into(), json!("control_unavailable"));
+                decision = decide(&wr.records);
+            }
         }
     }
     let column = af_core::column(&wr.records);
@@ -1117,6 +1165,8 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
             .map(|s| (s.id.clone(), json!(s.digest)))
             .collect();
         row["profile_digests"] = Value::Object(digests);
+        // The card line (R15 §2.6, PR 17): pin and ledger facts only.
+        row["stacks_card"] = json!(crate::stack_staging::card(records));
     }
     if let Some((name, path)) = &view.ws {
         let present = af_boundary::repo::registration(&w.common, path).is_some();
@@ -1131,7 +1181,9 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
                 json!({
                     "path": lock.to_string_lossy(),
                     "age_s": now.saturating_sub(meta.mtime()).max(0),
-                    "command": format!("af continue --worktree {name} --clear-stale-lock"),
+                    // §6 v2.10.11: run from the int ws itself (the call-site rule).
+                    "command": "af continue --clear-stale-lock",
+                    "cwd": path.to_string_lossy(),
                 })
             }
             Err(_) => Value::Null,
@@ -1202,7 +1254,7 @@ pub fn status_cmd(sel: &Select) -> Outcome {
         .collect();
     report["checkouts"] = json!(checkouts);
     // Starts killed mid-write (§14.1 v2.10.10): the next `start` undoes them.
-    report["interrupted_starts"] = crate::journal::interrupted(&w.common);
+    report["interrupted_starts"] = crate::journal::interrupted(&w.leader, &w.common);
     report["selected"] = json!(selected);
     let mut tail = String::new();
     if let Some(run) = &selected
@@ -1311,23 +1363,38 @@ fn seal_archive(
     last_valid: &str,
     valid: usize,
 ) -> io::Result<PathBuf> {
-    let state = af_install::state_root::state_root(&af_install::state_root::Env::from_process())
-        .map_err(io::Error::other)?;
-    let repo = start::repo_id(common)?;
-    let parent = state.join("archive").join(&repo);
-    // The state root's ancestors are the user's (`~/.local/state`), made like XDG does.
-    if let Some(up) = state.parent() {
-        std::fs::create_dir_all(up)?;
-    }
-    for d in [state.clone(), state.join("archive"), parent.clone()] {
-        real_dir(&d)?;
-    }
+    // §5 v2.10.11 boundary: an undeterminable state root or an unusable
+    // (malformed, unrestorable) repo-id seals into the run directory's own
+    // `archive/`; a failure to write below a determined state root is an error.
+    let state = af_install::state_root::state_root(&af_install::state_root::Env::from_process());
+    let repo = match start::repo_id(common) {
+        Ok(id) => Some(id),
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => None,
+        Err(e) => return Err(e),
+    };
+    let (parent, name) = match (state, repo) {
+        (Ok(state), Some(repo)) => {
+            let parent = state.join("archive").join(&repo);
+            // The state root's ancestors are the user's (`~/.local/state`), made like XDG does.
+            if let Some(up) = state.parent() {
+                std::fs::create_dir_all(up)?;
+            }
+            for d in [state.clone(), state.join("archive"), parent.clone()] {
+                real_dir(&d)?;
+            }
+            (parent, run.to_owned())
+        }
+        _ => (
+            common.join("agent-flow").join("runs").join(run),
+            "archive".to_owned(),
+        ),
+    };
     let files = json!([{
         "path": "ledger.jsonl",
         "sha256": af_core::ledger::sha256_hex(bytes),
         "bytes": bytes.len(),
     }]);
-    let dir = parent.join(run);
+    let dir = parent.join(&name);
     if std::fs::symlink_metadata(&dir).is_ok() {
         let existing = af_install::fsutil::read_regular(&dir.join("seal.json"))?
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -1347,7 +1414,7 @@ fn seal_archive(
         "valid_records": valid,
         "ts": crate::now_rfc3339(),
     });
-    let tmp = parent.join(format!(".{run}.tmp-{}", std::process::id()));
+    let tmp = parent.join(format!(".{name}.tmp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let result = (|| -> io::Result<()> {
         use std::io::Write;
@@ -1375,6 +1442,40 @@ fn seal_archive(
     result.map(|()| dir)
 }
 
+/// Close the start journal of `run` under the workspace-creation lock
+/// (§6·§14.1 v2.10.11): undo what is safe, report what is left. `None` when,
+/// re-checked under the lock, the start is no longer pre-genesis (it
+/// finished or committed meanwhile).
+fn close_start_journal(w: &Where, run: &str) -> Result<Option<Value>, (String, u8)> {
+    let ctl = ctl(&w.common).ok_or_else(|| {
+        (
+            "git is not pinned in kit.json (toolchain.git) — rerun `af install`".to_owned(),
+            2,
+        )
+    })?;
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(crate::journal::lock_path(&w.common))
+        .map_err(|e| (format!("worktree-create.lock: {e}"), 1))?;
+    lock.lock()
+        .map_err(|e| (format!("worktree-create.lock: {e}"), 1))?;
+    let ledger = w
+        .common
+        .join("agent-flow")
+        .join("runs")
+        .join(run)
+        .join("ledger.jsonl");
+    if !crate::journal::exists(&w.common, run) || std::fs::symlink_metadata(&ledger).is_ok() {
+        return Ok(None);
+    }
+    let body = crate::journal::close(&ctl, &w.leader, &w.common, run).map_err(|e| (e, 1))?;
+    drop(lock);
+    Ok(Some(body))
+}
+
 /// `abort [--run <id>]` (design §6·§14.1). From the leader any run of the
 /// repository; from a linked checkout only the run its ledger allocates
 /// (#371·#372, INV-8). A damaged ledger is never modified (INV-6): its bytes
@@ -1395,6 +1496,25 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
             2,
         ))
     };
+    // An interrupted start before its genesis (§6·§14.1 v2.10.11, also a run
+    // directory without a ledger — Codex 4): abort closes its journal.
+    let ledger = w
+        .common
+        .join("agent-flow")
+        .join("runs")
+        .join(&run)
+        .join("ledger.jsonl");
+    if crate::journal::exists(&w.common, &run) && std::fs::symlink_metadata(&ledger).is_err() {
+        if w.location.linked {
+            return foreign();
+        }
+        // Decided again under the creation lock (Codex 3): a start of this
+        // run still writing finishes first; if it committed, the run is
+        // aborted below like any other.
+        if let Some(body) = close_start_journal(&w, &run)? {
+            return Ok((line(&body), 0));
+        }
+    }
     let dir = match RunDir::open(&w.common, &run) {
         Ok(dir) => dir,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -1497,9 +1617,17 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     };
     let released = claim::release(&w.leader, &run)
         .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
+    // The run's verify directories go with it (§14.1 v2.10.13).
+    verify::remove_run_dirs(&read.ledger.records, &run);
     drop(lock);
     let mut body =
         json!({"run": run, "action": action, "appended": appended, "claim_released": released});
+    // A start that died after its commit point left its journal: closed here.
+    if crate::journal::exists(&w.common, &run) {
+        crate::journal::close_committed(&w.common, &run)
+            .map_err(|e| (format!("cannot close the start journal: {e}"), 1))?;
+        body["start_journal"] = json!("closed");
+    }
     if action == "marker_written" {
         // The sealed archive of a damaged ledger (`null`: no state root).
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));

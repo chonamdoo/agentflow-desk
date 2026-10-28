@@ -281,7 +281,9 @@ def test_leader_status_with_two_runs_emits_no_binding_line(af_bin: Path, tmp_pat
 def test_implicit_selector_never_attaches_registered_worktree(af_bin: Path, tmp_path: Path):
     """원장 #136 — 유지(이름에서 나온 암묵 selector는 등록된 worktree에 조용히 attach하지 않는다; 명시 selector는 run의 int ws만)."""
     rp, a, _ = _started(af_bin, tmp_path)
-    other = ih.linked_worktree(rp.leader, tmp_path / f"int-{a['run'][:-1]}f", "lookalike")
+    # A lookalike that differs from the run id in its last hex digit (never equal to it).
+    last = "e" if a["run"].endswith("f") else "f"
+    other = ih.linked_worktree(rp.leader, tmp_path / f"int-{a['run'][:-1]}{last}", "lookalike")
     before = sh.ledger_path(rp, a["run"]).read_bytes()
     for args, cwd in ((("status", "--worktree", other.name), rp.leader),
                       (("continue", "--worktree", other.name), rp.leader),
@@ -402,7 +404,9 @@ def test_clear_stale_lock_removes_only_this_runs_index_lock_under_the_ledger_loc
         lock.write_text("")
     row = _row(sh.af(rp, "status", "--run", a["run"]), a["run"])
     assert row["stale_index_lock"]["path"] == str(lock_a)
-    assert f"af continue --worktree int-{a['run']} --clear-stale-lock" in row["stale_index_lock"]["command"]
+    # v2.10.11: the hint is run from the int ws (the call-site rule of §6).
+    assert row["stale_index_lock"]["command"] == "af continue --clear-stale-lock"
+    assert row["stale_index_lock"]["cwd"] == str(sh.ws_of(a))
     young = sh.af(rp, "continue", "--run", a["run"], "--clear-stale-lock", cwd=sh.ws_of(a))
     assert young.returncode == 2 and lock_a.exists() and "younger" in young.stderr
     old = 1_700_000_000

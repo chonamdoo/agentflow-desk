@@ -943,8 +943,20 @@ impl State {
                 _ => None,
             })
             .and_then(|(seq, t)| {
-                (t.clean && t.sha == t.diff.target_oid).then(|| (seq, t.sha.clone()))
+                // A tree back at the integration base is no commit (v2.10.13).
+                (t.clean && t.sha == t.diff.target_oid && t.diff.target_oid != t.diff.base_oid)
+                    .then(|| (seq, t.sha.clone()))
             })
+    }
+
+    /// The tree hash a verify receipt must name for the latest tree (INV-5,
+    /// v2.10.13): the tree's own `tree_hash`, or its sha for a tree recorded
+    /// without one.
+    fn observed_tree_hash(&self) -> Option<String> {
+        self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) => Some(t.tree_hash.clone().unwrap_or_else(|| t.sha.clone())),
+            _ => None,
+        })
     }
 
     fn latest_tree_paths(&self) -> Option<(Vec<String>, bool)> {
@@ -970,13 +982,14 @@ impl State {
     fn verify_state(&self, policy: &Policy, window_from: Seq) -> Option<VerifyState> {
         let (_, sha) = self.latest_tree()?;
         let (paths, truncated) = self.latest_tree_paths().unwrap_or((Vec::new(), true));
+        let observed = self.observed_tree_hash();
         let stacks = affected(&policy.stacks, &paths, truncated, policy.verify_stacks);
         let mut latest: BTreeMap<Option<String>, (Seq, VerifyResult, Option<String>)> =
             BTreeMap::new();
         for r in self.records.iter().filter(|r| r.seq > window_from) {
             if let Payload::EvidenceVerify(v) = &r.payload
                 && v.sha == sha
-                && v.tree_hash == v.sha
+                && Some(&v.tree_hash) == observed.as_ref()
             {
                 latest.insert(v.stack_id.clone(), (r.seq, v.result, v.reason.clone()));
             }

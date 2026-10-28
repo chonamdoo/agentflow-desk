@@ -61,13 +61,22 @@ pub fn test_met(target: &str, cases: &[Case]) -> bool {
     !named.is_empty() && named.iter().all(|c| c.outcome == CaseOutcome::Passed)
 }
 
-/// The added lines of a unified diff (`+` lines, not the `+++` headers).
+/// The added lines of a unified diff: `+` lines inside a hunk (after `@@`,
+/// until the next file header), so added content starting with `++` is not
+/// mistaken for a `+++` header.
 pub fn added_lines(diff: &[u8]) -> Vec<String> {
-    String::from_utf8_lossy(diff)
-        .lines()
-        .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-        .map(|l| l[1..].to_owned())
-        .collect()
+    let mut in_hunk = false;
+    let mut out = Vec::new();
+    for line in String::from_utf8_lossy(diff).lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+        } else if line.starts_with("@@") {
+            in_hunk = true;
+        } else if in_hunk && let Some(added) = line.strip_prefix('+') {
+            out.push(added.to_owned());
+        }
+    }
+    out
 }
 
 /// `kind=symbol`: an added line contains the target.
@@ -138,9 +147,9 @@ mod tests {
 
     #[test]
     fn symbols_come_from_added_lines_only() {
-        let diff = b"--- a/x\n+++ b/x\n@@ -1 +1 @@\n-OLD = '--old'\n+NEW = '--flag'\n";
+        let diff = b"diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1,2 @@\n-OLD = '--old'\n+NEW = '--flag'\n+++i;\n";
         let added = added_lines(diff);
-        assert_eq!(added, vec!["NEW = '--flag'"]);
+        assert_eq!(added, vec!["NEW = '--flag'", "++i;"]);
         assert!(symbol_met("--flag", &added));
         assert!(!symbol_met("--old", &added));
         assert!(!symbol_met("", &added));

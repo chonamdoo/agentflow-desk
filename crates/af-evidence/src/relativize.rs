@@ -5,6 +5,11 @@
 //! alone → `.`, while `<root>-sibling/x` (another directory sharing the
 //! prefix) and paths outside the checkout stay as they are. The function
 //! never fails: text without the root is returned unchanged.
+//!
+//! [`scrub`] is the receipt rule (v2.10.13, v1 #14·#133): checkout paths
+//! become relative, the scratch becomes `$VERIFY_SCRATCH`, and any other local
+//! absolute path (`/home/`·`/tmp/`·`/Users/`·`/private/`·`/workspace/`·
+//! `/var/`·`/opt/`·`/mnt/`) becomes `<local>`; system paths (`/usr/`…) stay.
 
 fn path_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'~' | b'+' | b'@' | b'/')
@@ -12,6 +17,56 @@ fn path_byte(b: u8) -> bool {
 
 /// `text` with `root` (absolute, no trailing `/`) made relative.
 pub fn relativize(text: &str, root: &str) -> String {
+    substitute(text, root, "", ".")
+}
+
+/// Local path prefixes that never stay in a receipt (v1 #14·#133 list).
+pub const LOCAL_PREFIXES: [&str; 8] = [
+    "/home/",
+    "/tmp/",
+    "/Users/",
+    "/private/",
+    "/workspace/",
+    "/var/",
+    "/opt/",
+    "/mnt/",
+];
+
+/// The receipt form of gate output (module doc).
+pub fn scrub(text: &str, checkout: &str, scratch: &str) -> String {
+    let text = relativize(text, checkout);
+    let text = substitute(&text, scratch, "$VERIFY_SCRATCH/", "$VERIFY_SCRATCH");
+    drop_local(&text)
+}
+
+fn drop_local(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let boundary = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric()
+                || matches!(bytes[i - 1], b'.' | b'_' | b'-' | b'/' | b'>'));
+        if bytes[i] == b'/' && boundary && LOCAL_PREFIXES.iter().any(|p| text[i..].starts_with(p)) {
+            let mut end = i;
+            while end < bytes.len()
+                && (path_byte(bytes[end]) || bytes[end] >= 0x80 || bytes[end] == b'%')
+            {
+                end += 1;
+            }
+            out.push_str("<local>");
+            i = end;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("char boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// `<root>/x` → `joined` + `x`, `<root>` alone → `alone`, on segment boundaries.
+fn substitute(text: &str, root: &str, joined: &str, alone: &str) -> String {
     let root = root.trim_end_matches('/');
     if root.is_empty() || !root.starts_with('/') {
         return text.to_owned();
@@ -26,9 +81,9 @@ pub fn relativize(text: &str, root: &str) -> String {
         let before_ok = at == 0 || !path_byte(bytes[at - 1]);
         let next = bytes.get(end).copied();
         let (replacement, consumed) = match next {
-            Some(b'/') => ("", end + 1),
-            None => (".", end),
-            Some(b) if !path_byte(b) => (".", end),
+            Some(b'/') => (joined, end + 1),
+            None => (alone, end),
+            Some(b) if !path_byte(b) => (alone, end),
             Some(_) => {
                 from = at + 1;
                 continue;
@@ -69,6 +124,15 @@ mod tests {
             "/rt/verify/co-sibling/x y"
         );
         assert_eq!(relativize("/rt/verify/cox", ROOT), "/rt/verify/cox");
+    }
+
+    #[test]
+    fn scratch_and_other_local_paths_never_stay() {
+        let text = "/rt/verify/co/a.py /rt/verify/s/tmp/x /tmp/pytest-of-u/case0 /home/u/y.py:3 /usr/bin/python3";
+        assert_eq!(
+            scrub(text, ROOT, "/rt/verify/s"),
+            "a.py $VERIFY_SCRATCH/tmp/x <local> <local>:3 /usr/bin/python3"
+        );
     }
 
     #[test]

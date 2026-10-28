@@ -28,7 +28,7 @@ pub const SECRET_REFUSAL: &str = "secret_shaped: ";
 /// Every free-text field of schema 1, as `(struct, field)` — the fields
 /// [`secret_field`] checks (design §5 enumeration, v2.10.8 all free
 /// `reason`s). A guard compares this list with the schema's String fields.
-pub const FREE_STRING_FIELDS: [(&str, &str); 9] = [
+pub const FREE_STRING_FIELDS: [(&str, &str); 16] = [
     ("EvidenceCommand", "argv"),
     ("EvidenceVerify", "reason"),
     ("HandoffWritten", "reason"),
@@ -36,7 +36,14 @@ pub const FREE_STRING_FIELDS: [(&str, &str); 9] = [
     ("SchemaError", "got"),
     ("SpecDeltaItem", "requirement_after"),
     ("SpecDeltaItem", "requirement_before"),
+    ("SpecDeltaItem", "spec_id"),
     ("SpecItem", "requirement"),
+    ("SpecItem", "spec_id"),
+    ("StackPin", "depends_on"),
+    ("StackPin", "id"),
+    ("StackPin", "profile"),
+    ("StackPin", "provision_root"),
+    ("StackPin", "root"),
     ("Verifier", "target"),
 ];
 
@@ -534,6 +541,13 @@ fn items<'a>(payload: &'a Value, key: &str) -> impl Iterator<Item = (usize, &'a 
         .enumerate()
 }
 
+/// `items[i].spec_id` is a free string (v2.10.11 §5: the SPEC author names it).
+fn spec_id<'a>(out: &mut Vec<(String, &'a str)>, i: usize, item: &'a Value) {
+    if let Some(text) = field(item, "spec_id") {
+        out.push((format!("payload.items[{i}].spec_id"), text));
+    }
+}
+
 /// `items[i].verifier.target` is a free string (v2.10.10 §5).
 fn verifier_target<'a>(out: &mut Vec<(String, &'a str)>, i: usize, item: &'a Value) {
     if let Some(text) = item.get("verifier").and_then(|v| field(v, "target")) {
@@ -552,6 +566,7 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                 if let Some(text) = field(item, "requirement") {
                     out.push((format!("payload.items[{i}].requirement"), text));
                 }
+                spec_id(&mut out, i, item);
                 verifier_target(&mut out, i, item);
             }
         }
@@ -562,6 +577,7 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                         out.push((format!("payload.items[{i}].{key}"), text));
                     }
                 }
+                spec_id(&mut out, i, item);
                 verifier_target(&mut out, i, item);
             }
         }
@@ -582,6 +598,21 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                     "payload.profile.policy.require_gates_reason".to_string(),
                     text,
                 ));
+            }
+            // The declared strings of each stack pin (v2.10.12 §5): a team,
+            // local or staged declaration names them.
+            let stacks = payload.get("profile").unwrap_or(&Value::Null);
+            for (i, stack) in items(stacks, "stacks") {
+                for key in ["id", "profile", "root", "provision_root"] {
+                    if let Some(text) = field(stack, key) {
+                        out.push((format!("payload.profile.stacks[{i}].{key}"), text));
+                    }
+                }
+                for (j, dep) in items(stack, "depends_on") {
+                    if let Some(text) = dep.as_str() {
+                        out.push((format!("payload.profile.stacks[{i}].depends_on[{j}]"), text));
+                    }
+                }
             }
         }
         "evidence.verify" | "handoff.written" => {
