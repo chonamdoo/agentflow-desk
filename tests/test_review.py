@@ -612,6 +612,15 @@ def test_invalid_reviewer_pool_does_not_expand_to_all_providers(af_bin: Path, tm
     assert rh.decision(result) == UNAVAILABLE, result.stdout + result.stderr
     assert rh.launches(rp) == []
     assert "claude" not in _verdicts(rp, body)
+    # Both installed: the declaration still narrows to codex alone — a pool of
+    # one, never widened back to claude.
+    tmp2 = tmp_path / "both"
+    tmp2.mkdir()
+    rp2, body2, _ = rh.setup(af_bin, tmp2, profile=rh.profile_yaml(reviewers=reviewers))
+    _, result2 = rh.to_review(rp2, body2, rh.config(tmp2, {}))
+    assert rh.decision(result2) == UNAVAILABLE, result2.stdout + result2.stderr
+    assert rh.launches(rp2, "claude") == []
+    assert "claude" not in _verdicts(rp2, body2)
 
 
 def test_no_sandbox_backend_means_no_launchable_reviewer_and_review_unavailable(af_bin: Path, tmp_path: Path):
