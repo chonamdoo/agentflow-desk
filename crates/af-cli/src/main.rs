@@ -5,9 +5,9 @@
 //! ledger half of `continue --run <id>` (it records `run.blocked`;
 //! observation, render and approval arrive with later stage-1 PRs),
 //! `install` (also `run install` and the `af <dir>` shorthand), `status`,
-//! `plan schema`, `handoff schema`, `stack detect` and the registered
-//! `hook <name>` entry points (their bodies arrive with the boundary-hooks
-//! PR). Arguments match
+//! `plan schema`, `handoff schema`, `stack detect`, the read-only declaration views
+//! `af decl check|profile|stacks` (design §6 G-P15) and the registered `hook <name>` entry
+//! points (their bodies arrive with the boundary-hooks PR). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -18,6 +18,8 @@
 //! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
+mod decl;
+mod host;
 mod stack;
 mod store;
 
@@ -41,23 +43,29 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> \
                      | af continue --run <uuidv7> | af install [options] | af status \
                      | af plan schema | af handoff schema | af hook <name> [--host <host>] \
-                     | af stack detect [--json] [--max-depth N]";
+                     | af host normalize|capabilities --host <claude|generic> \
+                     | af host collect --host <h> [--exit-code N|--signal N] \
+                     | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
+                     | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
+                     | af decl stacks | af stack detect [--json] [--max-depth N]";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 33] = [
+const KNOWN: [&str; 35] = [
     "abort",
     "boundary",
     "cancel",
     "composition",
     "continue",
     "cost",
+    "decl",
     "doctor",
     "export",
     "fsck",
     "gc",
     "handoff",
     "hook",
+    "host",
     "install",
     "kit",
     "metrics",
@@ -81,14 +89,17 @@ const KNOWN: [&str; 33] = [
     "--version",
 ];
 
-/// Commands the origin runs itself (packaging r1 §4.2).
-const SELF_HANDLED: [&str; 6] = [
+/// Commands the origin runs itself (packaging r1 §4.2). `host` is the
+/// read-only adapter view (design §8.2): a pure function of its input, like
+/// `boundary`.
+const SELF_HANDLED: [&str; 7] = [
     "--version",
     "install",
     "uninstall",
     "doctor",
     "help",
     "boundary",
+    "host",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -110,12 +121,14 @@ enum Command {
     LauncherAsBare(String),
     Replay(String),
     Continue(String),
+    Decl(decl::DeclCommand),
     Abort(String),
     Install(Vec<String>),
     Status,
     Schema(&'static str),
     Hook,
     StackDetect(Vec<String>),
+    Host(host::HostCommand),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -172,6 +185,7 @@ fn parse(args: &[String]) -> Option<Command> {
         }
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
         ["continue", "--run", id] if is_uuidv7(id) => Some(Command::Continue((*id).to_owned())),
+        ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         ["abort", "--run", id] if is_uuidv7(id) => Some(Command::Abort((*id).to_owned())),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
@@ -180,6 +194,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["handoff", "schema"] => Some(Command::Schema("handoff")),
         ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
         w if is_hook(w) => Some(Command::Hook),
+        ["host", rest @ ..] => host::parse(rest).map(Command::Host),
         _ => None,
     }
 }
@@ -671,6 +686,7 @@ fn run(command: &Command) -> Outcome {
     match command {
         Command::Replay(run) => replay(run),
         Command::Continue(run) => continue_run(run),
+        Command::Decl(command) => decl::run(command),
         Command::Abort(run) => abort(run),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
@@ -678,6 +694,7 @@ fn run(command: &Command) -> Outcome {
         Command::Schema(name) => schema(name),
         Command::Hook => hook(),
         Command::StackDetect(args) => stack::detect_command(args),
+        Command::Host(command) => host::run(command),
         other => Ok((stub(other), 0)),
     }
 }
