@@ -651,15 +651,15 @@ pub fn compare(
     git: Option<&Git>,
 ) -> Vec<String> {
     let mut findings = Vec::new();
-    let reflog_grew =
-        fs::metadata(common.join("logs").join("HEAD")).map_or(0, |m| m.len()) != bound.reflog_len;
+    // HEAD axis (§32.9): the same ref and OID as the baseline is unchanged,
+    // whatever happened in between; otherwise every reflog hop is verified.
     match (&bound.head, &now.head) {
         (Some(a), Some(b)) if a.branch != b.branch => findings.push(format!(
             "HEAD: branch {} → {}",
             a.branch.as_deref().unwrap_or("(detached)"),
             b.branch.as_deref().unwrap_or("(detached)")
         )),
-        (Some(a), Some(b)) if a.oid != b.oid || reflog_grew => {
+        (Some(a), Some(b)) if a.oid != b.oid => {
             let why = match (&a.oid, &b.oid) {
                 (Some(old), Some(new)) => {
                     verify_hops(common, leader, git, bound.reflog_len, old, new)
