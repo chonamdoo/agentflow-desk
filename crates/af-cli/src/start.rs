@@ -189,12 +189,12 @@ fn canonical(path: &Path) -> PathBuf {
 
 pub(crate) struct Decls {
     pub(crate) team: Option<team::Team>,
-    team_bytes: Option<Vec<u8>>,
+    pub(crate) team_bytes: Option<Vec<u8>>,
     pub(crate) local: Option<LocalStacks>,
     pub(crate) staging: Vec<Value>,
-    skills_local: Option<Value>,
-    skills_local_bytes: Option<Vec<u8>>,
-    skills_staging: Vec<Value>,
+    pub(crate) skills_local: Option<Value>,
+    pub(crate) skills_local_bytes: Option<Vec<u8>>,
+    pub(crate) skills_staging: Vec<Value>,
     cx: Cx,
 }
 
@@ -246,14 +246,14 @@ pub(crate) fn declarations_at(leader: &Path, common: &Path) -> Result<Decls, Dec
 
 // --- composition -------------------------------------------------------------------------
 
-struct Composition {
-    id: String,
-    version: u64,
-    bytes: &'static [u8],
-    selected_by: &'static str,
+pub(crate) struct Composition {
+    pub(crate) id: String,
+    pub(crate) version: u64,
+    pub(crate) bytes: &'static [u8],
+    pub(crate) selected_by: &'static str,
 }
 
-fn kit_compositions() -> BTreeMap<String, Vec<u64>> {
+pub(crate) fn kit_compositions() -> BTreeMap<String, Vec<u64>> {
     let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for path in af_install::asset_paths() {
         let parts: Vec<&str> = path.split('/').collect();
@@ -269,7 +269,7 @@ fn kit_compositions() -> BTreeMap<String, Vec<u64>> {
     out
 }
 
-fn composition(opts: &Options, decls: &Decls) -> R<Composition> {
+pub(crate) fn composition(opts: &Options, decls: &Decls) -> R<Composition> {
     let kit = kit_compositions();
     let team_pin = decls
         .team
@@ -900,7 +900,7 @@ fn required_gates(profile: &Value) -> usize {
         .unwrap_or(0)
 }
 
-fn envelope(decls: &Decls) -> Value {
+pub(crate) fn envelope(decls: &Decls) -> Value {
     decls
         .team
         .as_ref()
@@ -910,7 +910,7 @@ fn envelope(decls: &Decls) -> Value {
 
 /// `policy.pinned` = the kit values with the team envelope's policy keys
 /// over them (§5: every key spelled out; never filled later).
-fn policy_pinned(decls: &Decls) -> R<Value> {
+pub(crate) fn policy_pinned(decls: &Decls) -> R<Value> {
     let mut limits = serde_json::to_value(af_decl::policy::kit_defaults()).expect("serialises");
     let env = envelope(decls);
     for key in af_decl::policy::POLICY_KEYS {
@@ -1082,190 +1082,89 @@ struct Overlay {
     placements: Map<String, Value>,
     eval_custom: Option<Value>,
     copies: Vec<(String, Vec<u8>)>,
+    banners: Vec<Value>,
 }
 
-fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<(&'static str, Vec<u8>, Value)> {
-    let read = |path: &Path| -> R<Vec<u8>> {
-        let mut bytes = Vec::new();
-        af_install::fsutil::open_nofollow(path)
-            .and_then(|mut f| f.read_to_end(&mut bytes))
-            .map_err(|e| {
-                refuse(
-                    "unknown_skill",
-                    format!("skill {name}: {}: {e}", path.display()),
-                )
-            })?;
-        Ok(bytes)
-    };
-    if let Some(local) = &decls.skills_local
-        && let Some(entry) = local["skills"]
-            .as_array()
-            .and_then(|a| a.iter().find(|s| s["name"] == name))
-    {
-        let path = ctx
-            .leader
-            .join(entry["path"].as_str().unwrap_or(""))
-            .join("SKILL.md");
-        return Ok((
-            "local",
-            read(&path)?,
-            json!({"kind": "local", "path": entry["path"]}),
-        ));
-    }
-    if let Some(team) = &decls.team
-        && let Some(entry) = team.skills["skills"]
-            .as_array()
-            .and_then(|a| a.iter().find(|s| s["name"] == name))
-        && entry["source"] != "kit"
-    {
-        let path = ctx
-            .leader
-            .join(entry["path"].as_str().unwrap_or(""))
-            .join("SKILL.md");
-        let tier = if entry["source"] == "repo" {
-            "project"
-        } else {
-            "team"
-        };
-        return Ok((
-            tier,
-            read(&path)?,
-            json!({"kind": tier, "path": entry["path"]}),
-        ));
-    }
-    match af_install::asset_bytes(&format!("skills/{name}/SKILL.md")) {
-        Some(bytes) => Ok(("kit", bytes.to_vec(), json!({"kind": "kit"}))),
-        None => Err(refuse(
-            "unknown_skill",
-            format!(
-                "skill {name:?} is attached but registered nowhere (kit, team.yaml, skills.local.yaml)"
-            ),
-        )),
-    }
-}
-
+/// The attach overlay of `comp` (the resolver `af skill` shares,
+/// `crate::skillset`): V22–V25 errors refuse the start, warnings are banners.
 fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
     let key = format!("{}@{}", comp.id, comp.version);
-    // node path → [(name, cause)] in injection order.
-    let mut nodes: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
-    fn add(
-        nodes: &mut BTreeMap<String, Vec<(String, &'static str)>>,
-        node: &str,
-        name: &str,
-        cause: &'static str,
-    ) {
-        let list = nodes.entry(node.to_owned()).or_default();
-        if !list.iter().any(|(n, _)| n == name) {
-            list.push((name.to_owned(), cause));
-        }
+    let set = crate::skillset::overlay(&ctx.leader, decls, &decls.skills_staging, &key);
+    if let Some(first) = set.errors.first() {
+        let mut r = refuse(
+            "declaration",
+            format!("{}: {} — nothing was written", first.code, first.message),
+        );
+        r.extra.insert(
+            "errors".into(),
+            Value::Array(
+                set.errors
+                    .iter()
+                    .map(crate::skillset::Finding::value)
+                    .collect(),
+            ),
+        );
+        return Err(r);
     }
-    let team_attach = decls
-        .team
-        .as_ref()
-        .map(|t| t.skills["attach"][&key].clone());
-    let local_attach = decls
-        .skills_local
-        .as_ref()
-        .map(|l| l["attach"][&key].clone());
-    for (attach, cause) in [
-        (&team_attach, "attached:team"),
-        (&local_attach, "attached:local"),
-    ] {
-        if let Some(Value::Object(map)) = attach {
-            for (node, names) in map {
-                for name in names
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    add(&mut nodes, node, name, cause);
-                }
-            }
-        }
-    }
-    let mut staged: Vec<&Value> = decls.skills_staging.iter().collect();
-    staged.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
-    for entry in &staged {
-        let (Some(name), Some(node)) = (entry["name"].as_str(), entry["node"].as_str()) else {
-            continue;
-        };
-        match entry["op"].as_str() {
-            Some("attach" | "add") => add(&mut nodes, node, name, "attached:local"),
-            Some("detach") => {
-                if let Some(list) = nodes.get_mut(node) {
-                    list.retain(|(n, _)| n != name);
-                }
-            }
-            _ => {}
-        }
-    }
-    if let Some(Value::Object(map)) = decls
-        .skills_local
-        .as_ref()
-        .map(|l| l["detach"][&key].clone())
-    {
-        for (node, names) in map {
-            if let Some(list) = nodes.get_mut(&node) {
-                for name in names
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                {
-                    list.retain(|(n, _)| n != name);
-                }
-            }
-        }
-    }
-    nodes.retain(|_, list| !list.is_empty());
     let mut skills = Map::new();
-    let mut placements = Map::new();
     let mut copies = Vec::new();
-    let empty_inject = af_core::ledger::sha256_hex(b"");
-    for (node, list) in &nodes {
-        let mut placed = Vec::new();
+    for (node, list) in &set.nodes {
         for (name, cause) in list {
+            let s = &set.skills[name];
             if !skills.contains_key(name) {
-                let (tier, bytes, source) = skill_source(ctx, decls, name)?;
-                let sha = af_core::ledger::sha256_hex(&bytes);
                 skills.insert(
                     name.clone(),
                     json!({
-                        "sha256": sha, "tier": tier, "bytes": bytes.len(), "inject": [],
-                        "available": [], "source": source,
-                        "eval_status": if tier == "kit" { "candidate" } else { "custom" },
-                        "shadows": [], "host_delivery": "offered", "attached_to": [],
-                        "locked": false, "shadowable": false,
+                        "sha256": s.sha256, "tier": s.tier, "bytes": s.bytes.len(), "inject": [],
+                        "available": [], "source": s.source,
+                        "eval_status": if s.tier == "kit" { "candidate" } else { "custom" },
+                        "shadows": s.shadows, "host_delivery": "offered", "attached_to": [],
+                        "locked": s.locked, "shadowable": s.shadowable,
                     }),
                 );
-                copies.push((format!("skill-{name}.md"), bytes));
+                copies.push((format!("skill-{name}.md"), s.bytes.clone()));
             }
-            let entry = skills.get_mut(name).expect("inserted");
-            entry["attached_to"]
+            skills[name]["attached_to"]
                 .as_array_mut()
                 .expect("array")
                 .push(json!({"path": node, "cause": cause}));
-            placed.push(json!([name, entry["sha256"], empty_inject, null]));
         }
-        placements.insert(node.clone(), Value::Array(placed));
     }
-    let eval_custom = (!nodes.is_empty()).then(|| {
+    let placements = set.placements();
+    let team_attach = decls
+        .team
+        .as_ref()
+        .is_some_and(|t| t.skills["attach"][&key].is_object());
+    let eval_custom = (!set.nodes.is_empty()).then(|| {
         json!({"custom": {
             "cause": "attach_overlay",
             "overlay": {
-                "team": decls.team_bytes.as_ref().filter(|_| team_attach.as_ref().is_some_and(|a| a.is_object()))
+                "team": decls.team_bytes.as_ref().filter(|_| team_attach)
                     .map(|b| json!({"path": ".agent-flow/team.yaml", "sha256": af_core::ledger::sha256_hex(b)})),
                 "local": decls.skills_local_bytes.as_ref().map(|b| json!({"sha256": af_core::ledger::sha256_hex(b)})),
-                "staging": staged.last().map(|e| json!({"seq_max": e["seq"]})),
+                "staging": set.staged_seq_max.map(|seq| json!({"seq_max": seq})),
             },
         }})
     });
+    let mut banners: Vec<Value> = set
+        .warnings
+        .iter()
+        .map(crate::skillset::Finding::banner)
+        .collect();
+    if let Some(seq) = set.staged_seq_max {
+        banners.push(banner(
+            "W-SKILL-STAGED",
+            format!(
+                "staging 선언 적용(이 run의 bundle만): 스킬 staging seq ≤ {seq} — pending — `af skill apply`(1b)로 선언 파일에 반영"
+            ),
+        ));
+    }
     Ok(Overlay {
         skills,
         placements,
         eval_custom,
         copies,
+        banners,
     })
 }
 
@@ -2194,6 +2093,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     };
     let providers = providers(opts)?;
     let overlay = overlay(ctx, &decls, &comp)?;
+    banners.extend(overlay.banners.iter().cloned());
     // The graph (V01–V21 on the kit asset, V19 built-in only) and the attach
     // overlay's node paths (V25·V26), before anything is written.
     let limits: af_core::policy::Limits = serde_json::from_value(policy_pinned(&decls)?)
@@ -2271,12 +2171,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "last_verified_version": null,
     });
     let digest_source = af_core::ledger::sha256_hex(comp.bytes);
-    let treatment = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&json!({
-        "graph": digest_source, "subgraphs": {}, "node_types": {}, "prompts": prompts,
-        "skills": overlay.placements, "skill_rules_digest": null, "loader_format": LOADER_FORMAT,
-        "render_format": RENDER_FORMAT, "prompt_protocol_digest": protocol,
-        "policy_envelope": envelope(&decls),
-    })));
+    let treatment = treatment_digest(&digest_source, &prompts, &overlay.placements, &decls);
     let eval_status: Value = af_install::asset_bytes("compositions/eval_status.json")
         .and_then(|b| serde_json::from_slice::<Value>(b).ok())
         .and_then(|v| v.get(&treatment).and_then(|e| e.get("status")).cloned())
@@ -2472,6 +2367,21 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         carry,
         report,
     })
+}
+
+/// The treatment digest T (§10.6, R14 K-S6: placements are its skills input).
+pub(crate) fn treatment_digest(
+    digest_source: &str,
+    prompts: &Map<String, Value>,
+    placements: &Map<String, Value>,
+    decls: &Decls,
+) -> String {
+    af_core::ledger::sha256_hex(&af_core::ledger::canonical(&json!({
+        "graph": digest_source, "subgraphs": {}, "node_types": {}, "prompts": prompts,
+        "skills": placements, "skill_rules_digest": null, "loader_format": LOADER_FORMAT,
+        "render_format": RENDER_FORMAT, "prompt_protocol_digest": prompt_protocol_digest(),
+        "policy_envelope": envelope(decls),
+    })))
 }
 
 fn eval_status_value(genesis: &[u8], run: &str) -> Value {

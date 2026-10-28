@@ -1,0 +1,1005 @@
+//! `af skill attach|detach|add|list|show|check` (design §6 `skill`, §11 R14;
+//! skill-sources r1 §3.1·§5·§8; §20.2 PR 16).
+//!
+//! * `attach <name> --node <path> [--composition <id@ver>] [--local]
+//!   [--dry-run]`, `detach …` and `add <path> [--node <path>] [--dry-run]`
+//!   are the staging layer: one `SkillChange` (ops, warnings, errors, the
+//!   resolved node sets, budget and treatment before/after, a one-line
+//!   preview) computed on the declaration digest it previews; without
+//!   `--dry-run` its entries are appended to
+//!   `<common>/agent-flow/skills-staging.json` in one CAS. Nothing else is
+//!   written — not the leader, not the installation, not a run — and nothing
+//!   is fetched. A change that adds an error the next `start` would refuse
+//!   with (V22–V26) is refused here, rc 2, nothing written.
+//! * `list [--node <path>] [--composition <id@ver>] [--run <id>] [--json]`,
+//!   `show <name>`, `check [--composition <id@ver>]` read the declarations
+//!   with the resolver `start` runs (`crate::skillset`); `list --run` reads
+//!   that run's pin and `render.emitted` only (never re-resolved). They write
+//!   nothing.
+//!
+//! The status card line (`card`) is a function of a run's pin and ledger
+//! facts only (plus the pending staging count the caller passes).
+
+use std::path::{Path, PathBuf};
+
+use af_core::ledger::Record;
+use af_core::record::{BundlePinned, Payload};
+use af_decl::DeclError;
+use af_decl::staging::{self, AppendError, Kind};
+use serde_json::{Map, Value, json};
+
+use crate::skillset::{self, Finding, Set};
+use crate::start::{self, Decls};
+use crate::store::RunDir;
+use crate::{principal, runsel};
+
+pub const USAGE: &str = "usage: af skill attach|detach <name> --node <path> [--composition <id@ver>] \
+                         [--local] [--dry-run] | af skill add <path> [--node <path>] [--dry-run] \
+                         | af skill list [--node <path>] [--composition <id@ver>] [--run <uuidv7>] [--json] \
+                         | af skill show <name> | af skill check [--composition <id@ver>]";
+
+type Outcome = Result<(String, u8), (String, u8)>;
+
+fn line(v: &Value) -> String {
+    let mut s = serde_json::to_string(v).expect("serialises");
+    s.push('\n');
+    s
+}
+
+fn usage(why: impl std::fmt::Display) -> (String, u8) {
+    (format!("skill: {why}\n{USAGE}"), 2)
+}
+
+/// Host skill roots: a path below one is never registered in place (copy
+/// promotion is 1b, r1 §4.1 B H-5).
+const HOST_ROOTS: [&str; 5] = [
+    ".claude/skills",
+    ".agents/skills",
+    ".omp/skills",
+    ".pi/skills",
+    ".codex/skills",
+];
+
+// --- arguments ------------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Verb {
+    Attach {
+        name: String,
+        node: String,
+        composition: Option<String>,
+        local: bool,
+        dry_run: bool,
+        detach: bool,
+    },
+    Add {
+        path: String,
+        node: Option<String>,
+        dry_run: bool,
+    },
+    List {
+        node: Option<String>,
+        composition: Option<String>,
+        run: Option<String>,
+        json: bool,
+    },
+    Show {
+        name: String,
+    },
+    Check {
+        composition: Option<String>,
+    },
+}
+
+/// A free string the staging layer would store: never a secret-shaped one
+/// (§5·§13(d)) — the error names the argument, never the text.
+fn clean(what: &str, value: &str) -> Result<(), String> {
+    match af_core::secret::secret_shaped(value) {
+        Some(_) => Err(format!(
+            "{what} is secret-shaped (value not shown); nothing was staged"
+        )),
+        None => Ok(()),
+    }
+}
+
+fn name_arg(value: &str) -> Result<String, String> {
+    clean("the skill name", value)?;
+    if af_decl::schema::is_name(value) {
+        Ok(value.to_owned())
+    } else {
+        Err(format!(
+            "a skill name must match [a-z0-9-]{{1,64}}, got {value:?}"
+        ))
+    }
+}
+
+fn node_arg(value: &str) -> Result<String, String> {
+    clean("--node", value)?;
+    if af_decl::skills::is_node_path(value) {
+        Ok(value.to_owned())
+    } else {
+        Err(format!("--node takes a node path, got {value:?}"))
+    }
+}
+
+fn composition_arg(value: &str) -> Result<String, String> {
+    clean("--composition", value)?;
+    let ok = value.split_once('@').is_some_and(|(id, v)| {
+        af_decl::schema::is_name(id)
+            && !v.is_empty()
+            && !v.starts_with('0')
+            && v.bytes().all(|b| b.is_ascii_digit())
+    });
+    if ok {
+        Ok(value.to_owned())
+    } else {
+        Err(format!("--composition takes <id>@<version>, got {value:?}"))
+    }
+}
+
+/// Exact options, each at most once, no abbreviation.
+pub fn parse(args: &[String]) -> Result<Verb, String> {
+    let (verb, rest) = args.split_first().ok_or("missing verb")?;
+    let mut it = rest.iter();
+    let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| -> Result<String, String> {
+        it.next()
+            .cloned()
+            .ok_or_else(|| format!("{flag} needs a value"))
+    };
+    match verb.as_str() {
+        "attach" | "detach" => {
+            let name = match it.next() {
+                Some(n) if !n.starts_with('-') => name_arg(n)?,
+                _ => return Err(format!("{verb} needs a skill name")),
+            };
+            let (mut node, mut composition, mut local, mut dry_run) = (None, None, false, false);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--node" if node.is_none() => node = Some(node_arg(&value(&mut it, a)?)?),
+                    "--composition" if composition.is_none() => {
+                        composition = Some(composition_arg(&value(&mut it, a)?)?);
+                    }
+                    "--local" if !local => local = true,
+                    "--dry-run" if !dry_run => dry_run = true,
+                    other => return Err(format!("unexpected argument {other:?}")),
+                }
+            }
+            Ok(Verb::Attach {
+                name,
+                node: node.ok_or_else(|| format!("{verb} needs --node <path>"))?,
+                composition,
+                local,
+                dry_run,
+                detach: verb == "detach",
+            })
+        }
+        "add" => {
+            let path = match it.next() {
+                Some(p) if !p.starts_with('-') => {
+                    clean("the skill path", p)?;
+                    if !af_decl::schema::is_rel_path(p) {
+                        return Err(format!(
+                            "add takes a normalized checkout-relative directory (no `..`, no absolute path; a skill outside the repository is 1b), got {p:?}"
+                        ));
+                    }
+                    p.clone()
+                }
+                _ => return Err("add needs a skill directory".to_owned()),
+            };
+            let (mut node, mut dry_run) = (None, false);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--node" if node.is_none() => node = Some(node_arg(&value(&mut it, a)?)?),
+                    "--dry-run" if !dry_run => dry_run = true,
+                    other => return Err(format!("unexpected argument {other:?}")),
+                }
+            }
+            Ok(Verb::Add {
+                path,
+                node,
+                dry_run,
+            })
+        }
+        "list" => {
+            let (mut node, mut composition, mut run, mut json) = (None, None, None, false);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--json" if !json => json = true,
+                    "--node" if node.is_none() => node = Some(node_arg(&value(&mut it, a)?)?),
+                    "--composition" if composition.is_none() => {
+                        composition = Some(composition_arg(&value(&mut it, a)?)?);
+                    }
+                    "--run" if run.is_none() => {
+                        let id = value(&mut it, a)?;
+                        if !runsel::is_uuidv7(&id) {
+                            return Err(format!("--run takes a full UUIDv7, got {id:?}"));
+                        }
+                        run = Some(id);
+                    }
+                    other => return Err(format!("unexpected argument {other:?}")),
+                }
+            }
+            Ok(Verb::List {
+                node,
+                composition,
+                run,
+                json,
+            })
+        }
+        "show" => match rest {
+            [n] if !n.starts_with('-') => Ok(Verb::Show { name: name_arg(n)? }),
+            _ => Err("show takes exactly one skill name".to_owned()),
+        },
+        "check" => {
+            let mut composition = None;
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--composition" if composition.is_none() => {
+                        composition = Some(composition_arg(&value(&mut it, a)?)?);
+                    }
+                    other => return Err(format!("unexpected argument {other:?}")),
+                }
+            }
+            Ok(Verb::Check { composition })
+        }
+        other => Err(format!("unknown verb {other:?}")),
+    }
+}
+
+// --- where ----------------------------------------------------------------------------------
+
+struct Here {
+    top: PathBuf,
+    linked: bool,
+    leader: PathBuf,
+    common: PathBuf,
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn here() -> Result<Here, (String, u8)> {
+    let cwd = std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
+    let location = af_git::locate(&cwd).map_err(|e| (format!("{e}"), 2))?;
+    let leader = af_install::target::leader_of(&location.common).ok_or_else(|| {
+        (
+            format!("{}: no leader checkout", location.common.display()),
+            2,
+        )
+    })?;
+    Ok(Here {
+        top: canonical(&location.top),
+        linked: location.linked,
+        leader: canonical(&leader),
+        common: location.common,
+    })
+}
+
+fn declarations(h: &Here) -> Result<Decls, (String, u8)> {
+    start::declarations_at(&h.leader, &h.common).map_err(|e| (e.to_string(), 2))
+}
+
+/// The composition the change targets: `--composition`, else the team's
+/// pin, else the kit's only composition.
+struct Target {
+    key: String,
+    loaded: crate::compose::Loaded,
+    digest_source: String,
+}
+
+fn target(decls: &Decls, wanted: Option<&str>) -> Result<Target, (String, u8)> {
+    let opts = match wanted {
+        Some(c) => start::parse(&["--composition".to_owned(), c.to_owned()]).map_err(usage)?,
+        None => start::Options::default(),
+    };
+    let comp = match start::composition(&opts, decls) {
+        Ok(c) => c,
+        Err(r) if r.code == "composition_required" => {
+            let kit = start::kit_compositions();
+            let only = match kit.keys().collect::<Vec<_>>().as_slice() {
+                [one] => (*one).clone(),
+                _ => return Err((format!("{}; name one with --composition", r.message), 2)),
+            };
+            let opts = start::parse(&["--composition".to_owned(), only]).map_err(usage)?;
+            start::composition(&opts, decls).map_err(|r| (r.message, 2))?
+        }
+        Err(r) => return Err((r.message, 2)),
+    };
+    let limits: af_core::policy::Limits =
+        start::policy_pinned(decls)
+            .map_err(|r| (r.message, 2))
+            .and_then(|v| serde_json::from_value(v).map_err(|e| (format!("policy: {e}"), 1)))?;
+    let loaded =
+        crate::compose::load(&comp.id, comp.version, comp.bytes, &limits).map_err(|e| (e, 2))?;
+    Ok(Target {
+        key: format!("{}@{}", comp.id, comp.version),
+        digest_source: af_core::ledger::sha256_hex(comp.bytes),
+        loaded,
+    })
+}
+
+fn node_finding(t: &Target, node: &str) -> Option<Finding> {
+    let mut map = Map::new();
+    map.insert(node.to_owned(), json!([]));
+    crate::compose::check_attach(&t.loaded.expanded, &map)
+        .err()
+        .map(|f| Finding {
+            code: if f.code == "V26" { "V26" } else { "V25" },
+            message: f.message,
+        })
+}
+
+fn treatment(t: &Target, decls: &Decls, set: &Set) -> String {
+    let prompts: Map<String, Value> = t
+        .loaded
+        .prompts
+        .iter()
+        .map(|(r, b)| (r.clone(), json!(af_core::ledger::sha256_hex(b))))
+        .collect();
+    start::treatment_digest(&t.digest_source, &prompts, &set.placements(), decls)
+}
+
+/// The skills declaration digest of `decls` with `staging` (the CAS input).
+fn declaration_digest(decls: &Decls, staging: &[Value]) -> String {
+    af_decl::skills::declaration_digest(
+        decls.team.as_ref().map(|t| &t.skills),
+        decls.skills_local.as_ref(),
+        staging,
+    )
+}
+
+/// The overlay plus the node-path findings of every attached node.
+fn full(h: &Here, decls: &Decls, t: &Target, staging: &[Value]) -> Set {
+    let mut set = skillset::overlay(&h.leader, decls, staging, &t.key);
+    for node in set.nodes.keys().cloned().collect::<Vec<_>>() {
+        if let Some(f) = node_finding(t, &node) {
+            set.errors.push(f);
+        }
+    }
+    set
+}
+
+fn values(items: &[Finding]) -> Vec<Value> {
+    items.iter().map(Finding::value).collect()
+}
+
+// --- staging verbs --------------------------------------------------------------------------
+
+fn entry(op: &str, scope: &str, name: &str, node: Option<&str>) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("op".into(), json!(op));
+    m.insert("scope".into(), json!(scope));
+    m.insert("name".into(), json!(name));
+    m.insert("node".into(), json!(node));
+    m.insert("content_digest".into(), Value::Null);
+    m.insert("by".into(), json!(principal::derive().kind()));
+    m.insert("ts".into(), json!(crate::now_rfc3339()));
+    m
+}
+
+fn under_host_root(path: &str) -> bool {
+    HOST_ROOTS
+        .iter()
+        .any(|root| path == *root || path.starts_with(&format!("{root}/")))
+}
+
+fn short(sha: &str) -> &str {
+    &sha[..sha.len().min(8)]
+}
+
+fn staging_verb(verb: &Verb) -> Outcome {
+    let h = here()?;
+    let views = runsel::all(&h.leader, &h.common);
+    let decls = declarations(&h)?;
+    let (composition, dry_run) = match verb {
+        Verb::Attach {
+            composition,
+            dry_run,
+            ..
+        } => (composition.as_deref(), *dry_run),
+        Verb::Add { dry_run, .. } => (None, *dry_run),
+        _ => unreachable!("not a staging verb"),
+    };
+    let t = target(&decls, composition)?;
+    let staging_now = decls.skills_staging.clone();
+    let expected = declaration_digest(&decls, &staging_now);
+    let before = full(&h, &decls, &t, &staging_now);
+    let mut errors: Vec<Finding> = Vec::new();
+    let mut ops: Vec<Map<String, Value>> = Vec::new();
+    let (verb_name, scope, subject, node) = match verb {
+        Verb::Attach {
+            name,
+            node,
+            local,
+            detach,
+            ..
+        } => (
+            if *detach { "detach" } else { "attach" },
+            if *local { "local" } else { "team" },
+            name.clone(),
+            Some(node.clone()),
+        ),
+        Verb::Add { path, node, .. } => (
+            "add",
+            "local",
+            path.rsplit('/').next().unwrap_or(path).to_owned(),
+            node.clone(),
+        ),
+        _ => unreachable!(),
+    };
+    if let Some(node) = &node
+        && let Some(f) = node_finding(&t, node)
+    {
+        errors.push(f);
+    }
+    let effective = |set: &Set, node: &str| -> Option<String> {
+        set.nodes.get(node).and_then(|l| {
+            l.iter()
+                .find(|(n, _)| *n == subject)
+                .map(|(_, c)| c.clone())
+        })
+    };
+    if errors.is_empty() {
+        match verb {
+            Verb::Attach { detach: false, .. } => {
+                let node = node.as_deref().unwrap_or("");
+                match effective(&before, node) {
+                    Some(cause) => errors.push(Finding {
+                        code: "V25",
+                        message: format!("{subject:?} is already attached to {node:?} ({cause})"),
+                    }),
+                    None => ops.push(entry("attach", scope, &subject, Some(node))),
+                }
+            }
+            Verb::Attach { detach: true, .. } => {
+                let node = node.as_deref().unwrap_or("");
+                match effective(&before, node) {
+                    None => errors.push(Finding {
+                        code: "V25",
+                        message: format!(
+                            "{subject:?} is not attached to {node:?}; nothing to detach"
+                        ),
+                    }),
+                    Some(cause) if cause.starts_with("dependency_of:") => {
+                        let requirer = cause.trim_start_matches("dependency_of:");
+                        let locked = before.skills.get(&subject).is_some_and(|s| s.locked);
+                        errors.push(Finding {
+                            code: "V25",
+                            message: if locked {
+                                format!("{subject:?} is locked by the team (a dependency of a locked skill) and cannot be detached from {node:?}")
+                            } else {
+                                format!("{subject:?} is a dependency of {requirer:?} on {node:?} — detach {requirer:?} too or change its requires_skills")
+                            },
+                        });
+                    }
+                    Some(_) => ops.push(entry("detach", scope, &subject, Some(node))),
+                }
+            }
+            Verb::Add { path, .. } => {
+                let skill_md = h.leader.join(path).join("SKILL.md");
+                if under_host_root(path) {
+                    errors.push(Finding {
+                        code: "V23",
+                        message: format!("{path} is under a host skill root: it is not registered in place (copy promotion is 1b)"),
+                    });
+                } else if !af_decl::schema::is_name(&subject) {
+                    errors.push(Finding {
+                        code: "V28",
+                        message: format!(
+                            "the directory name {subject:?} is not a skill name ([a-z0-9-]{{1,64}})"
+                        ),
+                    });
+                } else {
+                    match af_install::fsutil::read_regular(&skill_md) {
+                        Ok(Some(bytes)) => {
+                            if let Some(node) = node.as_deref()
+                                && let Some(cause) = effective(&before, node)
+                            {
+                                errors.push(Finding {
+                                    code: "V25",
+                                    message: format!(
+                                        "{subject:?} is already attached to {node:?} ({cause})"
+                                    ),
+                                });
+                            }
+                            let mut e = entry("add", scope, &subject, node.as_deref());
+                            e.insert(
+                                "content_digest".into(),
+                                json!(af_core::ledger::sha256_hex(&bytes)),
+                            );
+                            e.insert("path".into(), json!(path));
+                            ops.push(e);
+                        }
+                        _ => errors.push(Finding {
+                            code: "V22",
+                            message: format!(
+                                "{path}/SKILL.md is not a regular file in the leader checkout"
+                            ),
+                        }),
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    let mut staged_after = staging_now.clone();
+    let base = staged_after.len() as u64;
+    for (i, op) in ops.iter().enumerate() {
+        let mut e = op.clone();
+        e.insert("seq".into(), json!(base + i as u64 + 1));
+        e.insert("expected_declaration_digest".into(), json!(expected));
+        staged_after.push(Value::Object(e));
+    }
+    let after = full(&h, &decls, &t, &staged_after);
+    if errors.is_empty() {
+        for f in &after.errors {
+            if !before.errors.contains(f) && !errors.contains(f) {
+                errors.push(f.clone());
+            }
+        }
+    }
+    let warnings: Vec<Finding> = after
+        .warnings
+        .iter()
+        .filter(|w| !before.warnings.contains(w))
+        .cloned()
+        .collect();
+    if !errors.is_empty() {
+        ops.clear();
+    }
+    let preview = match ops.first() {
+        Some(op) => {
+            let name = op["name"].as_str().unwrap_or("");
+            let target_node = op["node"].as_str().unwrap_or("-");
+            let s = after.skills.get(name).or_else(|| before.skills.get(name));
+            let what = s.map_or_else(String::new, |s| {
+                format!("@{}({}, {} B)", short(&s.sha256), s.tier, s.bytes.len())
+            });
+            let action = match verb_name {
+                "detach" => "제거",
+                "add" if op["node"].is_null() => "등록",
+                _ => "추가",
+            };
+            let mut text = format!(
+                "{target_node}에 {name}{what} {action} — 다음 run부터; {}",
+                if dry_run { "preview" } else { "staged" }
+            );
+            for w in &warnings {
+                text.push_str(&format!(" · {} {}", w.code, w.message));
+            }
+            text
+        }
+        None if errors.is_empty() => "변경 없음".to_owned(),
+        None => format!("거부: {}", errors[0].message),
+    };
+    let mut out = json!({
+        "change": "skill",
+        "verb": verb_name,
+        "dry_run": dry_run,
+        "applies": if dry_run { "preview" } else { "staged" },
+        "composition": t.key,
+        "ops": ops.iter().map(|o| Value::Object(o.clone())).collect::<Vec<_>>(),
+        "resolved": {"before": before.rows(), "after": after.rows()},
+        "budget": {"before": before.budget(), "after": after.budget(),
+                   "per_skill": after.per_skill, "per_node": after.per_node},
+        "treatment": {"before": treatment(&t, &decls, &before), "after": treatment(&t, &decls, &after)},
+        "warnings": values(&warnings),
+        "errors": values(&errors),
+        "expected_declaration_digest": expected,
+        "active_runs": views.iter().filter(|v| v.active).map(|v| v.run.clone()).collect::<Vec<_>>(),
+        "note": "진행 중 run의 pin은 불변 — 다음 `af start`부터(staged)",
+        "preview": preview,
+    });
+    if !errors.is_empty() {
+        return Ok((line(&out), 2));
+    }
+    if dry_run {
+        return Ok((line(&out), 0));
+    }
+    let (leader, common) = (h.leader.clone(), h.common.clone());
+    let current = move |locked: &staging::Staging| -> Result<String, DeclError> {
+        let now = start::declarations_at(&leader, &common)?;
+        Ok(declaration_digest(&now, &locked.entries))
+    };
+    match staging::append_all(&h.common, Kind::Skills, ops, &expected, current) {
+        Ok(seqs) => {
+            out["staged"] = json!(seqs);
+            Ok((line(&out), 0))
+        }
+        Err(AppendError::Conflict { current }) => {
+            out["errors"] = json!([{
+                "code": "changed_since_preview",
+                "message": format!(
+                    "the skill declaration changed since preview (expected {expected}, now {current}); preview again — nothing was written"
+                ),
+            }]);
+            Ok((line(&out), 2))
+        }
+        Err(AppendError::Invalid(e)) => Err((e.to_string(), 2)),
+        Err(AppendError::Io(e)) => Err((
+            format!("{}: {e}", staging::path(&h.common, Kind::Skills).display()),
+            1,
+        )),
+    }
+}
+
+// --- read verbs -----------------------------------------------------------------------------
+
+fn check(composition: Option<&str>) -> Outcome {
+    let h = here()?;
+    let decls = declarations(&h)?;
+    let t = target(&decls, composition)?;
+    let set = full(&h, &decls, &t, &decls.skills_staging);
+    let ok = set.errors.is_empty();
+    let out = json!({
+        "ok": ok,
+        "composition": t.key,
+        "errors": values(&set.errors),
+        "warnings": values(&set.warnings),
+        "nodes": set.rows(),
+        "budget": set.budget(),
+        "per_skill": set.per_skill,
+        "per_node": set.per_node,
+        "declaration_digest": declaration_digest(&decls, &decls.skills_staging),
+        "pending": decls.skills_staging.len(),
+    });
+    Ok((line(&out), if ok { 0 } else { 2 }))
+}
+
+fn show(name: &str) -> Outcome {
+    let h = here()?;
+    let decls = declarations(&h)?;
+    let t = target(&decls, None)?;
+    let set = full(&h, &decls, &t, &decls.skills_staging);
+    let mut warnings = Vec::new();
+    let skill = match set.skills.get(name) {
+        Some(s) => s.clone(),
+        None => skillset::resolve(
+            &h.leader,
+            &decls,
+            &decls.skills_staging,
+            name,
+            false,
+            &mut warnings,
+        )
+        .map_err(|f| (format!("{}: {}", f.code, f.message), 2))?,
+    };
+    let attached: Vec<Value> = set
+        .nodes
+        .iter()
+        .filter_map(|(node, list)| {
+            list.iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, cause)| json!({"composition": t.key, "node": node, "cause": cause}))
+        })
+        .collect();
+    let out = json!({
+        "name": skill.name,
+        "tier": skill.tier,
+        "path": skill.path,
+        "sha256": skill.sha256,
+        "bytes": skill.bytes.len(),
+        "inject": skill.inject,
+        "requires_skills": skill.requires,
+        "source": skill.source,
+        "attached_to": attached,
+        "locked": skill.locked,
+        "shadowable": skill.shadowable,
+        "shadows": skill.shadows,
+        "eval_status": if skill.tier == "kit" { "candidate" } else { "custom" },
+        "warnings": values(&warnings),
+    });
+    Ok((line(&out), 0))
+}
+
+/// The run `list` shows: `--run`, else the run whose live int ws is this
+/// checkout. Inside a linked checkout only its own run may be named.
+fn listed_run(
+    h: &Here,
+    views: &[runsel::RunView],
+    run: Option<&str>,
+) -> Result<Option<String>, (String, u8)> {
+    let owner = h
+        .linked
+        .then(|| runsel::by_checkout(views, &h.top))
+        .flatten();
+    match (run, owner) {
+        (Some(run), Some(owner)) if owner.run != run => Err((
+            format!("run {run} is not the run of this checkout; name it from the leader checkout"),
+            2,
+        )),
+        (Some(run), None) if h.linked => Err((
+            format!(
+                "run {run} is not the run of this checkout (no run's integration workspace); name it from the leader checkout"
+            ),
+            2,
+        )),
+        (Some(run), _) => Ok(Some(run.to_owned())),
+        (None, Some(owner)) => Ok(Some(owner.run.clone())),
+        (None, None) => Ok(None),
+    }
+}
+
+fn bundle(records: &[Record]) -> Option<&BundlePinned> {
+    records.iter().find_map(|r| match &r.payload {
+        Payload::BundlePinned(b) => Some(b),
+        _ => None,
+    })
+}
+
+/// The delivery grade of the latest `render.emitted` that carried `name`.
+fn delivery_of(records: &[Record], name: &str) -> Value {
+    records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::RenderEmitted(e) if e.skills.iter().any(|s| s.name == name) => {
+                serde_json::to_value(&e.delivery).ok()
+            }
+            _ => None,
+        })
+        .unwrap_or(Value::Null)
+}
+
+fn run_rows(records: &[Record], b: &BundlePinned) -> Value {
+    let mut out = Map::new();
+    for (node, placed) in &b.skills_placements {
+        let rows: Vec<Value> = placed
+            .iter()
+            .map(|(name, sha, _, angle)| {
+                let pin = b.skills.get(name);
+                json!({
+                    "name": name, "sha256": sha, "angle": angle,
+                    "tier": pin.map(|p| p.tier.clone()),
+                    "bytes": pin.map(|p| p.bytes),
+                    "cause": pin.and_then(|p| p.attached_to.iter().find(|a| a.path == *node).map(|a| a.cause.clone())),
+                    "delivery": delivery_of(records, name),
+                })
+            })
+            .collect();
+        out.insert(node.clone(), Value::Array(rows));
+    }
+    Value::Object(out)
+}
+
+fn text_nodes(nodes: &Value) -> String {
+    let mut text = String::new();
+    for (node, rows) in nodes.as_object().into_iter().flatten() {
+        text.push_str(&format!("  {node}:\n"));
+        for r in rows.as_array().into_iter().flatten() {
+            text.push_str(&format!(
+                "    {}@{}  {}  {} B  {}{}\n",
+                r["name"].as_str().unwrap_or(""),
+                short(r["sha256"].as_str().unwrap_or("")),
+                r["tier"].as_str().unwrap_or("-"),
+                r["bytes"].as_u64().unwrap_or(0),
+                r["cause"].as_str().unwrap_or("-"),
+                r["delivery"]
+                    .as_str()
+                    .map_or_else(String::new, |d| format!("  delivery: {d}")),
+            ));
+        }
+    }
+    text
+}
+
+fn filter_node(nodes: Value, node: Option<&str>) -> Value {
+    match (nodes, node) {
+        (Value::Object(m), Some(n)) => {
+            Value::Object(m.into_iter().filter(|(k, _)| k == n).collect())
+        }
+        (v, _) => v,
+    }
+}
+
+fn list(
+    node: Option<&str>,
+    composition: Option<&str>,
+    run: Option<&str>,
+    as_json: bool,
+) -> Outcome {
+    let h = here()?;
+    let views = runsel::all(&h.leader, &h.common);
+    if let Some(run) = listed_run(&h, &views, run)? {
+        let dir = match RunDir::open(&h.common, &run) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err((format!("no such run: {run}"), 2));
+            }
+            Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
+        };
+        let bytes = dir
+            .read_ledger()
+            .map_err(|e| (format!("run {run}: cannot read the ledger: {e}"), 1))?;
+        let read = af_core::read(&bytes, &run);
+        if let Some(error) = &read.error {
+            return Err((
+                format!(
+                    "run {run}: the ledger does not read ({error:?}); never shown as an empty run"
+                ),
+                2,
+            ));
+        }
+        let records = read.ledger.records;
+        let b = bundle(&records).ok_or_else(|| (format!("run {run} pinned no bundle"), 2))?;
+        let nodes = filter_node(run_rows(&records, b), node);
+        let out = json!({
+            "source": "run", "run": run,
+            "composition": format!("{}@{}", b.graph.id, b.graph.version),
+            "nodes": nodes, "card": card(&records, None),
+        });
+        if as_json {
+            return Ok((line(&out), 0));
+        }
+        let mut text = format!("skills of run {run}:\n");
+        text.push_str(&text_nodes(&out["nodes"]));
+        return Ok((text, 0));
+    }
+    let decls = declarations(&h)?;
+    let t = target(&decls, composition)?;
+    let set = full(&h, &decls, &t, &decls.skills_staging);
+    let attached: Vec<&String> = set.nodes.values().flatten().map(|(n, _)| n).collect();
+    let registered: Vec<Value> = skillset::registered(&h.leader, &decls, &decls.skills_staging)
+        .into_iter()
+        .map(|(name, tier, path)| {
+            let on = attached.contains(&&name);
+            json!({"name": name, "tier": tier, "path": path, "attached": on})
+        })
+        .collect();
+    let unattached = registered
+        .iter()
+        .filter(|r| r["attached"] == json!(false) && r["tier"] != "kit")
+        .count();
+    let out = json!({
+        "source": "next_start",
+        "run": null,
+        "composition": t.key,
+        "nodes": filter_node(set.rows(), node),
+        "registered": registered,
+        "unattached": unattached,
+        "pending": decls.skills_staging.len(),
+        "errors": values(&set.errors),
+        "warnings": values(&set.warnings),
+        "index": "recomputed",
+    });
+    if as_json {
+        return Ok((line(&out), 0));
+    }
+    let mut text = format!("skills the next `af start` pins ({}):\n", t.key);
+    text.push_str(&text_nodes(&out["nodes"]));
+    text.push_str(&format!(
+        "  pending {} · unattached {}\n",
+        decls.skills_staging.len(),
+        unattached
+    ));
+    for f in set.errors.iter().chain(&set.warnings) {
+        text.push_str(&format!("  {} {}\n", f.code, f.message));
+    }
+    text.push_str("  변경: `af skill attach|detach <name> --node <path>`, 되돌리기: 반대 동사\n");
+    Ok((text, 0))
+}
+
+// --- the status card ------------------------------------------------------------------------
+
+/// The `status` card line of a run's pinned skills (r1 §3.5): pin and
+/// ledger facts only; `pending` is the caller's staging count.
+pub fn card(records: &[Record], pending: Option<usize>) -> Option<String> {
+    let b = bundle(records)?;
+    let mut parts: Vec<String> = Vec::new();
+    for (node, placed) in &b.skills_placements {
+        let names: Vec<String> = placed
+            .iter()
+            .map(|(name, sha, _, _)| format!("{name}@{}", short(sha)))
+            .collect();
+        parts.push(format!("{node} {}({})", placed.len(), names.join(", ")));
+    }
+    let mut text = if parts.is_empty() {
+        "skills: none".to_owned()
+    } else {
+        format!("skills: {}", parts.join(" · "))
+    };
+    if let Some(n) = pending.filter(|n| *n > 0) {
+        text.push_str(&format!(" · pending {n}"));
+    }
+    let delivery = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) if !e.skills.is_empty() => serde_json::to_value(&e.delivery)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned)),
+        _ => None,
+    });
+    if let Some(d) = delivery {
+        text.push_str(&format!(" · delivery: {d}"));
+    }
+    Some(text)
+}
+
+/// The pending skill staging entries of `common` (`None` when unreadable).
+pub fn pending(common: &Path) -> Option<usize> {
+    staging::read(common, Kind::Skills)
+        .ok()
+        .map(|s| s.entries.len())
+}
+
+/// `af skill <verb> …`.
+pub fn run(args: &[String]) -> Outcome {
+    let verb = parse(args).map_err(usage)?;
+    match &verb {
+        Verb::List {
+            node,
+            composition,
+            run,
+            json,
+        } => list(
+            node.as_deref(),
+            composition.as_deref(),
+            run.as_deref(),
+            *json,
+        ),
+        Verb::Show { name } => show(name),
+        Verb::Check { composition } => check(composition.as_deref()),
+        _ => staging_verb(&verb),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn options_are_exact() {
+        assert_eq!(
+            parse(&words(&["attach", "x", "--node", "work", "--dry-run"])),
+            Ok(Verb::Attach {
+                name: "x".into(),
+                node: "work".into(),
+                composition: None,
+                local: false,
+                dry_run: true,
+                detach: false
+            })
+        );
+        assert!(matches!(
+            parse(&words(&["add", "a/b", "--node", "work"])),
+            Ok(Verb::Add { .. })
+        ));
+        for bad in [
+            &["attach", "x"][..],
+            &["attach", "X", "--node", "work"],
+            &["attach", "x", "--node", "work", "--node", "plan"],
+            &["attach", "x", "--node", "work", "--composition", "core"],
+            &["detach", "--node", "work"],
+            &["add", "/abs"],
+            &["add", "../x"],
+            &["show"],
+            &["show", "a", "b"],
+            &["list", "--run", "x"],
+            &["check", "--json"],
+            &["apply"],
+            &[],
+        ] {
+            assert!(parse(&words(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn secret_shaped_arguments_are_refused_without_echoing_them() {
+        let secret = "sk-ant-api03abcdefghijkl";
+        for args in [&["attach", secret, "--node", "work"][..], &["add", secret]] {
+            let error = parse(&words(args)).expect_err("refused");
+            assert!(error.contains("secret-shaped"), "{args:?}: {error}");
+            assert!(!error.contains(secret));
+        }
+    }
+
+    #[test]
+    fn host_roots_are_never_registered_in_place() {
+        assert!(under_host_root(".claude/skills/x"));
+        assert!(under_host_root(".agents/skills"));
+        assert!(!under_host_root(".agent-flow/local-skills/x"));
+    }
+}

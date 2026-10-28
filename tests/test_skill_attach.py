@@ -315,13 +315,17 @@ def test_unresolved_or_duplicate_attach_is_a_check_error_not_a_silent_skip(af_bi
     assert "ghost" in json.dumps(checked["errors"])
     assert sh.refused(sh.start(rp))["refused"] in ("unknown_skill", "declaration")
     # The same name attached to the same node by two declaration layers is V25.
+    sh.team(rp, "schema: 1\nattach:\n  core-stage1@1:\n    work: [house-rules]\n")
     sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
              "attach:\n  core-stage1@1:\n    work: [house-rules]\n")
     dup = _check(rp, 2)
     assert "V25" in _codes(dup["errors"])
     assert sh.refused(sh.start(rp))["refused"] == "declaration"
     (rp.leader / ".agent-flow" / "skills.local.yaml").unlink()
-    assert _check(rp)["ok"] is True
+    # A staged entry that no longer changes anything is a warning, never a block
+    # (it is withdrawn by staging its opposite — no runtime-root edit, INV-9).
+    stale = _check(rp)
+    assert stale["ok"] is True and "W-S7" in _codes(stale["warnings"])
 
 
 def test_per_skill_budget_overflow_is_an_error_and_per_node_is_a_recorded_warning(af_bin: Path, tmp_path: Path):
@@ -496,10 +500,11 @@ def test_local_skill_staged_attach_run_reaches_done_with_digest_delivery_and_sta
     """원장 해당 없음 — 설계 §20.2 PR 16·1a 종료 조건 (6)(R14): `core-stage1` `work`에 local 스킬 1개를 staging 층으로 attach한 run이 `done`에 닿고, `render.emitted`가 그 digest와 `delivery` 등급을 담으며, 같은 node family의 모든 attempt에서 `prefix_digest`가 동일하다.
 
     The run is started for real (staging attach → `start` pin → `continue`
-    renders `work`, a take-over rotates the attempt). Its ledger and bundle
-    then continue as a fixture run (the reviewer launcher is PR 12): the
-    facts a real run would observe are appended and `af continue` carries
-    out every decision until `run.done`; `af replay` reproduces it.
+    renders `work`, a take-over rotates the attempt). Its `bundle.pinned` and
+    bundle then continue as a fixture run (the reviewer launcher is PR 12):
+    the facts a real run would observe are appended and `af continue` carries
+    out every decision until `run.done` — a retry and a rework re-enter the
+    `work` family with the same prefix; `af replay` reproduces it.
     """
     rp = sh.setup(af_bin, tmp_path)
     _local(rp, "house-rules")
@@ -509,6 +514,7 @@ def test_local_skill_staged_attach_run_reaches_done_with_digest_delivery_and_sta
     sh.to_work(rp, run, ws=ws)
     take = sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", cwd=rp.leader)
     assert take.returncode == 0, take.stdout + take.stderr
+    assert sh.report(sh.af(rp, "continue", "--run", run, cwd=ws))["decision"] == {"decision": "render"}
     sha = hashlib.sha256(BODY.encode()).hexdigest()
     real = sh.records(rp, run)
     emitted = [r["payload"] for r in real if r["type"] == "render.emitted"]
@@ -519,11 +525,16 @@ def test_local_skill_staged_attach_run_reaches_done_with_digest_delivery_and_sta
         assert e["delivery"] in ("guaranteed", "hook", "offered")
     assert len({e["prefix_digest"] for e in work}) == 1
 
-    # The same ledger and bundle continue as a fixture run up to done.
+    # The run's pins and bundle continue as a fixture run up to done.
+    pinned = [r for r in gh.strip(real) if r["type"] == "bundle.pinned"]
     repo = gh.repo(af_bin, tmp_path / "fixture")
-    fixture = gh.Run(af_bin, repo, 1, gh.strip(real))
+    fixture = gh.Run(af_bin, repo, 1, [lf.run_created(), lf.policy_pinned(), *pinned, *lf.to_work(),
+                                       lf.attempt_reserved("t1", 1), lf.worker_started("t1", 1)])
     shutil.copytree(lf.run_dir(rp.common, run) / "bundle", lf.run_dir(repo / ".git", fixture.run) / "bundle",
                     dirs_exist_ok=True)
+    assert fixture.decision() == {"decision": "render"}
+    fixture.add(lf.task_failed("t1", 1, "crash"))
+    assert fixture.decision() == {"decision": "render"}  # attempt 2 of the same invocation
     fixture.add(gh.tree(lf.SHA_B), lf.edge_taken(fixture.active(), "exited", "verify", fixture.next_invocation()),
                 gh.verify(lf.SHA_B, "fail"))
     assert fixture.decision() == {"decision": "render"}  # verify fail → work again (same family)
@@ -536,7 +547,7 @@ def test_local_skill_staged_attach_run_reaches_done_with_digest_delivery_and_sta
     assert fixture.types()[-1] == "run.done"
     all_work = [r["payload"] for r in fixture.records() if r["type"] == "render.emitted"
                 and any(s["name"] == "house-rules" for s in r["payload"]["skills"])]
-    assert len(all_work) > len(work)
+    assert len(all_work) >= 3 and len({(e["invocation"], e["attempt"]) for e in all_work}) >= 3
     assert len({e["prefix_digest"] for e in all_work}) == 1
     assert all([(s["name"], s["sha256"]) for s in e["skills"]] == [("house-rules", sha)] for e in all_work)
     code, replayed = fixture.replay()

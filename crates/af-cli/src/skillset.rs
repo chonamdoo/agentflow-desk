@@ -1,0 +1,736 @@
+//! The skill resolver `start` and `af skill list|show|check|attach|detach|add`
+//! share (design §11 R14; skill-sources r1 §2.1·§2.3·§8.1; §20.2 PR 16).
+//!
+//! Input: the declarations (`team.yaml` `skills[]`·`attach{}`, the personal
+//! `skills.local.yaml`, the staged entries in `seq` order) and the placement
+//! of skill directories under the leader (`.agent-flow/local-skills/`,
+//! `.agent-flow/project-skills/` — placement registers, it never attaches,
+//! #109) plus the kit's embedded skills. Output: the node sets in injection
+//! order with their causes, the resolved skill bytes, and the V22–V25
+//! findings. Nothing is written and nothing is fetched.
+//!
+//! * Overlay order (r1 §2.3): `team.yaml.attach` (`attached:team`) →
+//!   `skills.local.yaml.attach` (`attached:local`) → the staged entries
+//!   (`attached:local`) → `skills.local.yaml.detach` → the `requires_skills`
+//!   closure appended per node (`dependency_of:<attached name>`, a diamond
+//!   once, first requirer order; a cycle is V25).
+//! * The same name on the same node from two declaration layers is V25. A
+//!   staged entry that no longer changes anything (attach of a name already
+//!   there, detach of an absent one) is a warning: a staged entry is
+//!   withdrawn by staging its opposite, never by editing the runtime root.
+//! * Resolution (D-S1): a team-declared name is its declaration; a local copy
+//!   of it is V23 unless the team marked it `shadowable` (W-S2, `shadows`) —
+//!   never for a `lock`ed name or a name in a locked skill's dependency
+//!   closure. An undeclared name resolves `local > project > kit` (W-S2 when
+//!   one hides another). Unregistered is V22, so is a staged `add` whose
+//!   bytes no longer have the recorded content digest.
+//! * Detach: a locked name, a team attach under `local_detach: refuse`, or a
+//!   name a remaining skill requires is V25 with the reason.
+//! * Budget (V24): a skill's injected bytes over `per_skill` is an error, a
+//!   node's sum over `per_node` a warning (`policy_envelope.skills.max_bytes`,
+//!   kit defaults 32 KiB / 128 KiB `[추정]` D-S5).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::start::Decls;
+
+pub const PER_SKILL_DEFAULT: u64 = 32 * 1024;
+pub const PER_NODE_DEFAULT: u64 = 128 * 1024;
+
+pub const LOCAL_DIR: &str = ".agent-flow/local-skills";
+pub const PROJECT_DIR: &str = ".agent-flow/project-skills";
+
+/// A V-code finding (`code` is the validator id or a W-code).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl Finding {
+    pub fn value(&self) -> Value {
+        json!({"code": self.code, "message": self.message})
+    }
+    pub fn banner(&self) -> Value {
+        json!({"code": self.code, "text": self.message})
+    }
+}
+
+fn finding(code: &'static str, message: impl Into<String>) -> Finding {
+    Finding {
+        code,
+        message: message.into(),
+    }
+}
+
+/// One resolved skill.
+#[derive(Clone, Debug)]
+pub struct Skill {
+    pub name: String,
+    pub tier: &'static str,
+    /// The checkout-relative directory (`None` for a kit skill).
+    pub path: Option<String>,
+    pub bytes: Vec<u8>,
+    pub sha256: String,
+    pub source: Value,
+    pub requires: Vec<String>,
+    pub inject: Vec<String>,
+    pub locked: bool,
+    pub shadowable: bool,
+    pub shadows: Vec<String>,
+}
+
+/// The resolved overlay of one composition.
+#[derive(Debug, Default)]
+pub struct Set {
+    /// node path → `[(name, cause)]` in injection order (closure included).
+    pub nodes: BTreeMap<String, Vec<(String, String)>>,
+    pub skills: BTreeMap<String, Skill>,
+    pub errors: Vec<Finding>,
+    pub warnings: Vec<Finding>,
+    /// The largest staged `seq` this overlay read.
+    pub staged_seq_max: Option<u64>,
+    pub per_skill: u64,
+    pub per_node: u64,
+}
+
+impl Set {
+    /// The injected bytes of each node.
+    pub fn budget(&self) -> BTreeMap<String, u64> {
+        self.nodes
+            .iter()
+            .map(|(node, list)| {
+                let used = list
+                    .iter()
+                    .filter_map(|(n, _)| self.skills.get(n))
+                    .map(|s| s.bytes.len() as u64)
+                    .sum();
+                (node.clone(), used)
+            })
+            .collect()
+    }
+
+    /// `skills_placements` (T input): `[name, sha256, inject_digest, angle]`.
+    pub fn placements(&self) -> serde_json::Map<String, Value> {
+        let empty_inject = af_core::ledger::sha256_hex(b"");
+        self.nodes
+            .iter()
+            .map(|(node, list)| {
+                let placed: Vec<Value> = list
+                    .iter()
+                    .filter_map(|(n, _)| self.skills.get(n))
+                    .map(|s| json!([s.name, s.sha256, empty_inject, null]))
+                    .collect();
+                (node.clone(), Value::Array(placed))
+            })
+            .collect()
+    }
+
+    /// The node sets as JSON rows.
+    pub fn rows(&self) -> Value {
+        let mut out = serde_json::Map::new();
+        for (node, list) in &self.nodes {
+            let rows: Vec<Value> = list
+                .iter()
+                .map(|(n, cause)| {
+                    let s = self.skills.get(n);
+                    json!({
+                        "name": n, "cause": cause,
+                        "tier": s.map(|s| s.tier),
+                        "sha256": s.map(|s| s.sha256.clone()),
+                        "bytes": s.map(|s| s.bytes.len()),
+                    })
+                })
+                .collect();
+            out.insert(node.clone(), Value::Array(rows));
+        }
+        Value::Object(out)
+    }
+}
+
+fn read(path: &Path) -> Option<Vec<u8>> {
+    af_install::fsutil::read_regular(path).ok().flatten()
+}
+
+fn team_skills(decls: &Decls) -> Vec<Value> {
+    decls
+        .team
+        .as_ref()
+        .and_then(|t| t.skills["skills"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn team_decl(decls: &Decls, name: &str) -> Option<Value> {
+    team_skills(decls).into_iter().find(|s| s["name"] == name)
+}
+
+/// The latest staged `add` of `name`: `(path, content_digest)`.
+fn staged_add<'a>(staging: &'a [Value], name: &str) -> Option<(&'a str, &'a str)> {
+    staging.iter().rev().find_map(|e| {
+        (e["op"] == "add" && e["name"] == name)
+            .then(|| Some((e["path"].as_str()?, e["content_digest"].as_str()?)))
+            .flatten()
+    })
+}
+
+/// A directory-based candidate: `(tier, rel dir, origin, expected digest)`.
+type Candidate = (&'static str, String, &'static str, Option<String>);
+
+fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str) -> Vec<Candidate> {
+    let mut out: Vec<Candidate> = Vec::new();
+    if let Some(entry) = decls.skills_local.as_ref().and_then(|l| {
+        l["skills"]
+            .as_array()
+            .and_then(|a| a.iter().find(|s| s["name"] == name))
+    }) && let Some(path) = entry["path"].as_str()
+    {
+        out.push(("local", path.to_owned(), "skills.local.yaml", None));
+    }
+    if let Some((path, digest)) = staged_add(staging, name)
+        && !out.iter().any(|c| c.1 == path)
+    {
+        let tier = if path.starts_with(&format!("{PROJECT_DIR}/")) {
+            "project"
+        } else {
+            "local"
+        };
+        out.push((tier, path.to_owned(), "staging", Some(digest.to_owned())));
+    }
+    let placed = format!("{LOCAL_DIR}/{name}");
+    if leader.join(&placed).join("SKILL.md").is_file() && !out.iter().any(|c| c.1 == placed) {
+        out.push(("local", placed, "placement", None));
+    }
+    out
+}
+
+fn manifest_of(leader: &Path, rel: &str) -> Result<(Vec<String>, Vec<String>), Finding> {
+    let path = leader.join(rel).join("manifest.yaml");
+    let Some(bytes) = read(&path) else {
+        return Ok((Vec::new(), vec!["SKILL.md".to_owned()]));
+    };
+    let label = format!("{rel}/manifest.yaml");
+    let mut cx = af_decl::schema::Cx::new();
+    let src = cx.add(label.clone());
+    let parsed = af_decl::yaml::load(&bytes, &label, src)
+        .and_then(|node| af_decl::skills::manifest(&cx, &node))
+        .map_err(|e| finding("V28", e.to_string()))?;
+    let requires = parsed["requires_skills"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    let inject = parsed["inject"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_else(|| vec!["SKILL.md".to_owned()]);
+    Ok((requires, inject))
+}
+
+fn from_dir(
+    leader: &Path,
+    name: &str,
+    tier: &'static str,
+    rel: &str,
+    source: Value,
+    expected: Option<&str>,
+) -> Result<Skill, Finding> {
+    let bytes = read(&leader.join(rel).join("SKILL.md")).ok_or_else(|| {
+        finding(
+            "V22",
+            format!("skill {name:?}: {rel}/SKILL.md is not a regular file"),
+        )
+    })?;
+    let sha256 = af_core::ledger::sha256_hex(&bytes);
+    if let Some(expected) = expected
+        && expected != sha256
+    {
+        return Err(finding(
+            "V22",
+            format!(
+                "skill {name:?}: {rel}/SKILL.md changed since `af skill add` (recorded {}, now {}); run `af skill add {rel}` again",
+                &expected[..expected.len().min(12)],
+                &sha256[..12]
+            ),
+        ));
+    }
+    let (requires, inject) = manifest_of(leader, rel)?;
+    Ok(Skill {
+        name: name.to_owned(),
+        tier,
+        path: Some(rel.to_owned()),
+        bytes,
+        sha256,
+        source,
+        requires,
+        inject,
+        locked: false,
+        shadowable: false,
+        shadows: Vec::new(),
+    })
+}
+
+fn kit(name: &str) -> Option<Skill> {
+    let bytes = af_install::asset_bytes(&format!("skills/{name}/SKILL.md"))?.to_vec();
+    Some(Skill {
+        name: name.to_owned(),
+        tier: "kit",
+        path: None,
+        sha256: af_core::ledger::sha256_hex(&bytes),
+        bytes,
+        source: json!({"kind": "kit"}),
+        requires: Vec::new(),
+        inject: vec!["SKILL.md".to_owned()],
+        locked: false,
+        shadowable: false,
+        shadows: Vec::new(),
+    })
+}
+
+/// Resolve one name (D-S1). `locked` = the name is locked by the team
+/// (directly or as a locked skill's dependency).
+pub fn resolve(
+    leader: &Path,
+    decls: &Decls,
+    staging: &[Value],
+    name: &str,
+    locked: bool,
+    warnings: &mut Vec<Finding>,
+) -> Result<Skill, Finding> {
+    let locals = local_candidates(leader, decls, staging, name);
+    let candidate = |c: &Candidate| -> Result<Skill, Finding> {
+        let source = json!({"kind": c.0, "path": c.1, "origin": c.2});
+        from_dir(leader, name, c.0, &c.1, source, c.3.as_deref())
+    };
+    if let Some(decl) = team_decl(decls, name) {
+        let shadowable = decl["shadowable"].as_bool().unwrap_or(false);
+        let locked = locked || decl["lock"].as_bool().unwrap_or(false);
+        let declared = decl["path"].as_str().map(str::to_owned);
+        let shadowing: Vec<&Candidate> = locals
+            .iter()
+            .filter(|c| Some(&c.1) != declared.as_ref())
+            .collect();
+        let canonical = || -> Result<Skill, Finding> {
+            match (decl["source"].as_str(), declared.as_deref()) {
+                (Some("kit"), _) => kit(name).ok_or_else(|| {
+                    finding(
+                        "V22",
+                        format!(
+                            "skill {name:?} is declared `source: kit` but the kit has no such skill"
+                        ),
+                    )
+                }),
+                (Some(src), Some(path)) => {
+                    let tier = if src == "repo" { "project" } else { "team" };
+                    from_dir(
+                        leader,
+                        name,
+                        tier,
+                        path,
+                        json!({"kind": tier, "path": path}),
+                        None,
+                    )
+                }
+                _ => Err(finding("V22", format!("skill {name:?}: no path to read"))),
+            }
+        };
+        let mut skill = match shadowing.first() {
+            None => canonical()?,
+            Some(c) if locked => {
+                return Err(finding(
+                    "V23",
+                    format!(
+                        "skill {name:?} is locked by the team (`lock`, or a dependency of a locked skill); {} ({}) may not shadow it — remove the local copy",
+                        c.1, c.2
+                    ),
+                ));
+            }
+            Some(c) if !shadowable => {
+                return Err(finding(
+                    "V23",
+                    format!(
+                        "skill {name:?} is declared in .agent-flow/team.yaml; {} ({}) shadows it — write `shadowable: true` in the team declaration or remove the local copy",
+                        c.1, c.2
+                    ),
+                ));
+            }
+            Some(c) => {
+                let mut s = candidate(c)?;
+                s.shadows = vec![declared.clone().unwrap_or_else(|| "kit".to_owned())];
+                warnings.push(finding(
+                    "W-S2",
+                    format!(
+                        "skill {name:?}: {} shadows the team declaration (shadowable)",
+                        c.1
+                    ),
+                ));
+                s
+            }
+        };
+        skill.locked = locked;
+        skill.shadowable = shadowable;
+        return Ok(skill);
+    }
+    let project = format!("{PROJECT_DIR}/{name}");
+    let mut all: Vec<Candidate> = locals;
+    if leader.join(&project).join("SKILL.md").is_file() && !all.iter().any(|c| c.1 == project) {
+        all.push(("project", project, "placement", None));
+    }
+    let mut skill = match all.first() {
+        Some(c) => candidate(c)?,
+        None => kit(name).ok_or_else(|| {
+            finding(
+                "V22",
+                format!(
+                    "skill {name:?} is attached but registered nowhere (kit, .agent-flow/team.yaml, skills.local.yaml, {LOCAL_DIR}/, {PROJECT_DIR}/, `af skill add`)"
+                ),
+            )
+        })?,
+    };
+    let mut hidden: Vec<String> = all.iter().skip(1).map(|c| c.1.clone()).collect();
+    if skill.tier != "kit" && kit(name).is_some() {
+        hidden.push("kit".to_owned());
+    }
+    if !hidden.is_empty() {
+        warnings.push(finding(
+            "W-S2",
+            format!(
+                "skill {name:?}: {} hides {}",
+                skill.path.as_deref().unwrap_or("kit"),
+                hidden.join(", ")
+            ),
+        ));
+        skill.shadows = hidden;
+    }
+    Ok(skill)
+}
+
+fn names_of(v: &Value) -> Vec<String> {
+    v.as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
+}
+
+fn layer(attach: Option<&Value>) -> Vec<(String, Vec<String>)> {
+    attach
+        .and_then(Value::as_object)
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), names_of(v))).collect())
+        .unwrap_or_default()
+}
+
+/// The overlay of composition `key` (`<id>@<version>`) over `staging`.
+pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Set {
+    let envelope = decls
+        .team
+        .as_ref()
+        .map(|t| t.envelope.json.clone())
+        .unwrap_or(Value::Null);
+    let max = &envelope["skills"]["max_bytes"];
+    let mut set = Set {
+        per_skill: max["per_skill"].as_u64().unwrap_or(PER_SKILL_DEFAULT),
+        per_node: max["per_node"].as_u64().unwrap_or(PER_NODE_DEFAULT),
+        ..Set::default()
+    };
+    let local_detach_refused = envelope["skills"]["local_detach"] == "refuse";
+    // node → [(name, cause)] (direct attachments).
+    let mut direct: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    let team_attach = decls.team.as_ref().map(|t| t.skills["attach"][key].clone());
+    let local_attach = decls
+        .skills_local
+        .as_ref()
+        .map(|l| l["attach"][key].clone());
+    for (attach, cause) in [
+        (team_attach.as_ref(), "attached:team"),
+        (local_attach.as_ref(), "attached:local"),
+    ] {
+        for (node, names) in layer(attach) {
+            let list = direct.entry(node.clone()).or_default();
+            for name in names {
+                if let Some((_, c)) = list.iter().find(|(n, _)| *n == name) {
+                    set.errors.push(finding(
+                        "V25",
+                        format!(
+                            "skill {name:?} is attached to {node:?} twice ({c} and {cause}); remove one declaration"
+                        ),
+                    ));
+                    continue;
+                }
+                list.push((name, cause.to_owned()));
+            }
+        }
+    }
+    // Detach requests, checked against the closure afterwards: (node, name, origin).
+    let mut detached: Vec<(String, String, &'static str)> = Vec::new();
+    let mut staged: Vec<&Value> = staging.iter().collect();
+    staged.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
+    set.staged_seq_max = staged.last().and_then(|e| e["seq"].as_u64());
+    for e in &staged {
+        let (Some(name), Some(node)) = (e["name"].as_str(), e["node"].as_str()) else {
+            continue;
+        };
+        let seq = e["seq"].as_u64().unwrap_or(0);
+        let list = direct.entry(node.to_owned()).or_default();
+        match e["op"].as_str() {
+            Some("attach" | "add") => {
+                if list.iter().any(|(n, _)| n == name) {
+                    set.warnings.push(finding(
+                        "W-S7",
+                        format!(
+                            "staged seq {seq}: {name:?} is already attached to {node:?} (no change)"
+                        ),
+                    ));
+                } else {
+                    list.push((name.to_owned(), "attached:local".to_owned()));
+                }
+            }
+            Some("detach") => {
+                if list.iter().any(|(n, _)| n == name) {
+                    detached.push((node.to_owned(), name.to_owned(), "staging"));
+                    list.retain(|(n, _)| n != name);
+                } else {
+                    set.warnings.push(finding(
+                        "W-S7",
+                        format!(
+                            "staged seq {seq}: {name:?} is not attached to {node:?} (no change)"
+                        ),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (node, names) in layer(
+        decls
+            .skills_local
+            .as_ref()
+            .map(|l| l["detach"][key].clone())
+            .as_ref(),
+    ) {
+        if let Some(list) = direct.get_mut(&node) {
+            for name in names {
+                if list.iter().any(|(n, _)| *n == name) {
+                    detached.push((node.clone(), name.clone(), "skills.local.yaml"));
+                    list.retain(|(n, _)| *n != name);
+                }
+            }
+        }
+    }
+    direct.retain(|_, list| !list.is_empty());
+
+    // Locked names: the team's `lock: true` and their dependency closure.
+    let mut locked: Vec<String> = team_skills(decls)
+        .iter()
+        .filter(|s| s["lock"].as_bool().unwrap_or(false))
+        .filter_map(|s| s["name"].as_str().map(str::to_owned))
+        .collect();
+    let mut cursor = 0;
+    let mut scratch = Vec::new();
+    while cursor < locked.len() {
+        let name = locked[cursor].clone();
+        cursor += 1;
+        if let Ok(s) = resolve(leader, decls, staging, &name, true, &mut scratch) {
+            for dep in s.requires {
+                if !locked.contains(&dep) {
+                    locked.push(dep);
+                }
+            }
+        }
+    }
+
+    // Resolve every name the overlay and the closures reach.
+    let mut failed: Vec<String> = Vec::new();
+    let mut get = |set: &mut Set, name: &str| -> Option<Vec<String>> {
+        if let Some(s) = set.skills.get(name) {
+            return Some(s.requires.clone());
+        }
+        if failed.iter().any(|f| f == name) {
+            return None;
+        }
+        let lock = locked.iter().any(|l| l == name);
+        match resolve(leader, decls, staging, name, lock, &mut set.warnings) {
+            Ok(s) => {
+                let req = s.requires.clone();
+                set.skills.insert(name.to_owned(), s);
+                Some(req)
+            }
+            Err(f) => {
+                set.errors.push(f);
+                failed.push(name.to_owned());
+                None
+            }
+        }
+    };
+    for (node, list) in &direct {
+        let mut out: Vec<(String, String)> = list.clone();
+        for (root, _) in list {
+            // Depth-first, first requirer order; `path` detects cycles.
+            fn walk(
+                set: &mut Set,
+                get: &mut dyn FnMut(&mut Set, &str) -> Option<Vec<String>>,
+                name: &str,
+                root: &str,
+                path: &mut Vec<String>,
+                out: &mut Vec<(String, String)>,
+            ) {
+                let Some(requires) = get(set, name) else {
+                    return;
+                };
+                for dep in requires {
+                    if path.contains(&dep) {
+                        let mut cycle = path.clone();
+                        cycle.push(dep.clone());
+                        set.errors.push(finding(
+                            "V25",
+                            format!("requires_skills cycle: {}", cycle.join(" → ")),
+                        ));
+                        continue;
+                    }
+                    if !out.iter().any(|(n, _)| *n == dep) {
+                        out.push((dep.clone(), format!("dependency_of:{root}")));
+                    }
+                    path.push(dep.clone());
+                    walk(set, get, &dep, root, path, out);
+                    path.pop();
+                }
+            }
+            let mut path = vec![root.clone()];
+            walk(&mut set, &mut get, root, root, &mut path, &mut out);
+        }
+        set.nodes.insert(node.clone(), out);
+    }
+    set.errors.dedup();
+
+    // Detach rules (r1 §2.3 (b)·(c), local_detach).
+    for (node, name, origin) in &detached {
+        if locked.iter().any(|l| l == name) {
+            set.errors.push(finding(
+                "V25",
+                format!(
+                    "{origin}: {name:?} is locked by the team (`lock`, or a dependency of a locked skill) and cannot be detached from {node:?}"
+                ),
+            ));
+            continue;
+        }
+        let team_attached = layer(team_attach.as_ref())
+            .iter()
+            .any(|(n, names)| n == node && names.iter().any(|x| x == name));
+        if team_attached && local_detach_refused {
+            set.errors.push(finding(
+                "V25",
+                format!(
+                    "{origin}: the team's policy_envelope.skills.local_detach is refuse; {name:?} stays attached to {node:?}"
+                ),
+            ));
+            continue;
+        }
+        if let Some(list) = set.nodes.get(node)
+            && let Some((_, cause)) = list.iter().find(|(n, _)| n == name)
+        {
+            let requirer = cause.strip_prefix("dependency_of:").unwrap_or(cause);
+            set.errors.push(finding(
+                "V25",
+                format!(
+                    "{origin}: {name:?} is a dependency of {requirer:?} on {node:?} — detach {requirer:?} too or change its requires_skills"
+                ),
+            ));
+        }
+    }
+
+    // Budget (V24).
+    for s in set.skills.values() {
+        if s.bytes.len() as u64 > set.per_skill {
+            set.errors.push(finding(
+                "V24",
+                format!(
+                    "skill {:?} injects {} bytes, over per_skill {} (policy_envelope.skills.max_bytes.per_skill)",
+                    s.name,
+                    s.bytes.len(),
+                    set.per_skill
+                ),
+            ));
+        }
+    }
+    for (node, used) in set.budget() {
+        if used > set.per_node {
+            set.warnings.push(finding(
+                "V24",
+                format!(
+                    "node {node:?} injects {used} bytes, over per_node {} (recorded; render.emitted.budget.over)",
+                    set.per_node
+                ),
+            ));
+        }
+    }
+    set
+}
+
+/// Every registered skill directory and declaration name (for `list`):
+/// `(name, tier, path|None)` — placement, `skills.local.yaml`, staged
+/// `add`s and the team's declarations.
+pub fn registered(
+    leader: &Path,
+    decls: &Decls,
+    staging: &[Value],
+) -> Vec<(String, String, Option<String>)> {
+    let mut out: Vec<(String, String, Option<String>)> = Vec::new();
+    let mut push = |name: String, tier: &str, path: Option<String>| {
+        if !out.iter().any(|(n, _, _)| *n == name) {
+            out.push((name, tier.to_owned(), path));
+        }
+    };
+    for s in team_skills(decls) {
+        if let Some(name) = s["name"].as_str() {
+            let tier = match s["source"].as_str() {
+                Some("kit") => "kit",
+                Some("repo") => "project",
+                _ => "team",
+            };
+            push(name.to_owned(), tier, s["path"].as_str().map(str::to_owned));
+        }
+    }
+    if let Some(l) = &decls.skills_local {
+        for s in l["skills"].as_array().into_iter().flatten() {
+            if let Some(name) = s["name"].as_str() {
+                push(
+                    name.to_owned(),
+                    "local",
+                    s["path"].as_str().map(str::to_owned),
+                );
+            }
+        }
+    }
+    for e in staging.iter().filter(|e| e["op"] == "add") {
+        if let (Some(name), Some(path)) = (e["name"].as_str(), e["path"].as_str()) {
+            push(name.to_owned(), "local", Some(path.to_owned()));
+        }
+    }
+    for (tier, dir) in [("local", LOCAL_DIR), ("project", PROJECT_DIR)] {
+        let Ok(entries) = std::fs::read_dir(leader.join(dir)) else {
+            continue;
+        };
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .filter(|n| af_decl::schema::is_name(n))
+            .collect();
+        names.sort();
+        for name in names {
+            let rel = format!("{dir}/{name}");
+            push(name, tier, Some(rel));
+        }
+    }
+    out
+}
