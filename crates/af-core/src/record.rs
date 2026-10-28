@@ -197,6 +197,9 @@ pub struct RunCreated {
     /// v2.10.10: the CLI principal of `start` (`ci` with `--no-approval`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<PrincipalKind>,
+    /// v2.10.11: the repository id the run was started under (§3 restore).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_id: Option<String>,
     /// §9 G-P8: whether verify gate execution had its network removed. 1a
     /// records `inherit` (not enforced); `none_enforced` only for a run
     /// whose gates really ran under `unshare -n` (1b).
