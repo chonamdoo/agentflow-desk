@@ -242,3 +242,119 @@ def test_ci_release_binary_check_judges_file_output_exactly(
     target.write_bytes(b"\x7fELF")
     result = _check_release_binary(repo, target, f"{fake_bin}:/usr/bin:/bin")
     assert (result.returncode == 0) is accepted, result.stdout + result.stderr
+
+
+
+MAPPING_PR_COUNT = 17  # design §20.2: the 1a plan has 17 PRs
+MAPPING_1A_ROWS = 166  # design §20.2 / 1a exit condition (2)
+MAPPING_DIR = Path("docs") / "regression-ledger"
+
+
+def _expected_pr_cell(row: dict) -> str:
+    if "first_pr" not in row:
+        return "—"
+    later = row.get("later_prs", [])
+    return f"{row['first_pr']}" + (f" (+{'·'.join(str(pr) for pr in later)})" if later else "")
+
+
+def _mapping_violations(directory: Path) -> list[str]:
+    """Every way the 1a PR assignment (jsonl + md column) breaks §20.2."""
+    import json
+    import re
+
+    rows = [
+        json.loads(line)
+        for line in (directory / "v2-mapping.jsonl").read_text("utf-8").splitlines()
+        if line.strip()
+    ]
+    found: list[str] = []
+    numbers = [row["n"] for row in rows]
+    if len(numbers) != len(set(numbers)):
+        found.append("duplicate ledger numbers")
+    stage_1a = [row for row in rows if row.get("sub") == "1a"]
+    if len(stage_1a) != MAPPING_1A_ROWS:
+        found.append(f"{len(stage_1a)} 1a rows, expected {MAPPING_1A_ROWS}")
+    for row in rows:
+        first, later = row.get("first_pr"), row.get("later_prs", [])
+        if row.get("sub") != "1a":
+            if first is not None or later != []:
+                found.append(f"#{row['n']}: PR assigned outside 1a")
+            continue
+        if not (type(first) is int and 1 <= first <= MAPPING_PR_COUNT):
+            found.append(f"#{row['n']}: first_pr {first!r}")
+            continue
+        if not (
+            isinstance(later, list)
+            and all(type(pr) is int and first < pr <= MAPPING_PR_COUNT for pr in later)
+            and later == sorted(set(later))
+        ):
+            found.append(f"#{row['n']}: later_prs {later!r}")
+        if not row.get("guard"):
+            found.append(f"#{row['n']}: no guard")
+    text = (directory / "v2-mapping.md").read_text("utf-8")
+    cells = re.findall(r"^\| \[#(\d+)\]\([^)]*\) \|(?:[^|]*\|){3} ([^|]*) \|", text, re.M)
+    column: dict[int, str] = {}
+    for number, cell in cells:
+        if int(number) in column:
+            found.append(f"#{number}: listed twice in the md table")
+        column[int(number)] = cell.strip()
+    if sorted(column) != sorted(numbers):
+        found.append("md table rows differ from the jsonl rows")
+    for row in rows:
+        if row["n"] in column and column[row["n"]] != _expected_pr_cell(row):
+            found.append(f"#{row['n']}: md PR column {column[row['n']]!r}")
+    return found
+
+
+def test_every_1a_mapping_row_names_its_first_guard_pr(repo: Path):
+    """원장 해당 없음 — 설계 §20.2 전수 배정 검증(v2.10 high 6): 1a 166행 전부 `first_pr ∈ 1..17`, `later_prs`는 더 큰 번호, 다른 단계 행은 비어 있고 `v2-mapping.md` "최초 PR" 열이 jsonl과 같다."""
+    assert _mapping_violations(repo / MAPPING_DIR) == []
+
+
+def _mutate_row(rows: list[dict], number: int, change) -> None:
+    for row in rows:
+        if row["n"] == number:
+            change(row)
+            return
+    raise AssertionError(number)
+
+
+MAPPING_REGRESSIONS = {
+    "first_pr_removed": lambda rows: _mutate_row(rows, 196, lambda r: r.pop("first_pr")),
+    "first_pr_out_of_range": lambda rows: _mutate_row(rows, 196, lambda r: r.update(first_pr=18)),
+    "first_pr_as_string": lambda rows: _mutate_row(rows, 196, lambda r: r.update(first_pr="3")),
+    "later_not_greater": lambda rows: _mutate_row(rows, 196, lambda r: r.update(later_prs=[3])),
+    "later_unsorted": lambda rows: _mutate_row(rows, 140, lambda r: r.update(later_prs=[9, 4])),
+    "assigned_outside_1a": lambda rows: _mutate_row(
+        rows, next(r["n"] for r in rows if r.get("sub") != "1a"), lambda r: r.update(first_pr=3)
+    ),
+    "row_moved_out_of_1a": lambda rows: _mutate_row(rows, 196, lambda r: r.update(sub="1b")),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MAPPING_REGRESSIONS))
+def test_mapping_assignment_check_catches_regressions(repo: Path, tmp_path: Path, case: str):
+    """원장 해당 없음 — 설계 §20.2: 배정 검증기 자체가 미배정·범위 밖·역순·md 불일치를 놓치지 않는다(대조군 포함)."""
+    import json
+    import shutil
+
+    shutil.copytree(repo / MAPPING_DIR, tmp_path / "m")
+    jsonl = tmp_path / "m" / "v2-mapping.jsonl"
+    rows = [json.loads(line) for line in jsonl.read_text("utf-8").splitlines() if line.strip()]
+    assert _mapping_violations(tmp_path / "m") == []
+    MAPPING_REGRESSIONS[case](rows)
+    jsonl.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), "utf-8")
+    assert _mapping_violations(tmp_path / "m") != []
+
+
+def test_mapping_md_column_drift_is_caught(repo: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §20.2: md "최초 PR" 열이 jsonl과 달라지면 RED."""
+    import shutil
+
+    shutil.copytree(repo / MAPPING_DIR, tmp_path / "m")
+    md = tmp_path / "m" / "v2-mapping.md"
+    text = md.read_text("utf-8")
+    marker = "| 유지 | 1a | 3 (+5) |"
+    assert marker in text
+    md.write_text(text.replace(marker, "| 유지 | 1a | 4 (+5) |", 1), "utf-8")
+    assert _mapping_violations(tmp_path / "m") != []
