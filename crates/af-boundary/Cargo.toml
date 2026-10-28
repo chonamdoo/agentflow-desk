@@ -8,5 +8,11 @@ license.workspace = true
 publish.workspace = true
 repository.workspace = true
 
+[dependencies]
+af-core.workspace = true
+rustix = { workspace = true, features = ["std", "fs"] }
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true, features = ["std"] }
+
 [lints]
 workspace = true

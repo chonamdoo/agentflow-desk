@@ -1257,7 +1257,20 @@ pub struct ToolchainObserved {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LeaderFfSkipped {
-    pub reason: String,
+    pub reason: LeaderFfSkipReason,
+}
+
+/// Why `leader_ff: on_done` skipped the fast-forward (design §7.4, closed
+/// enum since v2.10.8 — no free text reaches the ledger here).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LeaderFfSkipReason {
+    /// The leader HEAD is no longer the run's `integration_base_oid`.
+    LeaderMoved,
+    /// The fast-forward would carry another run's commits.
+    OtherRunCommits,
+    /// The `update-ref` old-OID CAS lost.
+    CasLost,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

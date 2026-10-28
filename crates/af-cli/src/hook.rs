@@ -1,0 +1,916 @@
+//! `af hook <name> [--host h]` — the five 1a hooks (design §6 `hook`,
+//! §7.1–§7.3, §8.2; packaging r1 §4.5; multi r1 §2–§3).
+//!
+//! Every hook is `normalize` (af-host) → judge → `decision_out` (af-host):
+//! the judgement reads only the normalized `HostEvent`, never host-specific
+//! payload keys, so no code path depends on the host kind (AGENTS.md).
+//!
+//! - `guard-host-worktree` (PreToolUse): the two pre-block rules.
+//! - `guard-protected-branch` (PreToolUse): no commit/push on main/master/
+//!   develop of the checkout the command really runs in (#169).
+//! - `bind-host-worktree` (PostToolUse/Failure): binds the session from the
+//!   lifecycle output; a failed bind is exit 2 + stderr (#203).
+//! - `worktree-tripwire` (PostToolUse/Failure): the leader against the
+//!   binding's snapshot; a change is the exit-2 stop notice (K-M6).
+//! - `spool-command-run` (PostToolUse/Failure): one redacted spool line.
+//!
+//! Only an internal judge error allows (exit 0 + one stderr line, #203);
+//! unreadable or damaged inputs are judged — another run's damage is that
+//! run's damage (INV-8), an unreadable binding leaves the session unbound,
+//! an undecidable target is refused (§32.9). Hooks never write the ledger.
+
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use af_boundary::binding::{self, Binding};
+use af_boundary::judge::{self, ActiveWs, Ctx, Mode, Protected};
+use af_boundary::shell::{self, Item};
+
+use crate::store::RunDir;
+use af_boundary::snapshot::{self, Git, Sweep};
+use af_boundary::{LIFECYCLE_EXEMPT, OWN_ABORT, PROTECTED_BRANCHES, repo, spool};
+use af_core::ledger::Record;
+use af_host::Host;
+use af_host::decision::{Verdict, decision_out};
+use af_host::event::{EventKind, HostEvent, ToolClass};
+use af_install::kitjson::{Installed, KitRecord, Layout};
+use serde_json::{Map, Value, json};
+
+/// §32.9 M3: the per-run ledger size a hook will read (a larger ledger is
+/// that run's damage, not a failure of this hook).
+const MAX_LEDGER_BYTES: u64 = 16 * 1024 * 1024;
+/// §32.9 L1: how long bind waits for the run lock before refusing.
+const BIND_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
+struct RunInfo {
+    run: String,
+    claim: bool,
+    active: bool,
+    /// The valid records; `None` when the ledger is absent or damaged.
+    records: Option<Vec<Record>>,
+    ws: Vec<(String, PathBuf)>,
+}
+
+struct World {
+    record: KitRecord,
+    leader: PathBuf,
+    common: PathBuf,
+    runs: Vec<RunInfo>,
+    checkouts: Vec<PathBuf>,
+    bindings: Vec<Binding>,
+}
+
+/// Directory entry names (an unreadable directory lists nothing).
+fn names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect()
+}
+
+/// One run's state, read on its own: its damage stays its own (INV-8).
+fn run_info(leader: &Path, common: &Path, run: &str) -> Option<RunInfo> {
+    let claim = std::fs::symlink_metadata(
+        leader
+            .join(".agent-flow")
+            .join("runs")
+            .join(run)
+            .join("active"),
+    )
+    .is_ok();
+    let dir = common.join("agent-flow").join("runs").join(run);
+    if !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        return claim.then(|| RunInfo {
+            run: run.to_owned(),
+            claim,
+            active: true,
+            records: None,
+            ws: Vec::new(),
+        });
+    }
+    let marker = std::fs::symlink_metadata(dir.join("aborted.json")).is_ok();
+    // §32.9 M3: read only within a size cap so one run's huge ledger cannot
+    // slow or OOM the hook and change another run's judgement. Over the cap
+    // the run is its own damage (records None), not a failure of the hook.
+    let oversized = std::fs::symlink_metadata(dir.join("ledger.jsonl"))
+        .is_ok_and(|m| m.len() > MAX_LEDGER_BYTES);
+    let bytes = if oversized {
+        Vec::new()
+    } else {
+        RunDir::open(common, run)
+            .and_then(|d| d.read_ledger())
+            .unwrap_or_default()
+    };
+    let read = af_core::read(&bytes, run);
+    let damaged = oversized || read.error.is_some();
+    let prefix = read.ledger.records;
+    let active = if damaged {
+        !marker
+    } else {
+        !binding::ended(&prefix)
+    };
+    let ws = binding::live_ws(&prefix)
+        .into_iter()
+        .map(|(name, path)| (name, canonical(Path::new(&path))))
+        .collect();
+    Some(RunInfo {
+        run: run.to_owned(),
+        claim,
+        active,
+        records: (!damaged).then_some(prefix),
+        ws,
+    })
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+impl World {
+    fn load(record: KitRecord) -> Result<World, String> {
+        let leader = PathBuf::from(record.str_at("root", "leader").unwrap_or(""));
+        let common = PathBuf::from(record.str_at("root", "common_dir").unwrap_or(""));
+        let leader = canonical(&leader);
+        let common = canonical(&common);
+        let mut ids = names(&leader.join(".agent-flow").join("runs"));
+        ids.extend(names(&common.join("agent-flow").join("runs")));
+        ids.sort();
+        ids.dedup();
+        let runs = ids
+            .iter()
+            .filter_map(|run| run_info(&leader, &common, run))
+            .collect();
+        let bindings = binding::read_all(&common, &ids);
+        let checkouts = repo::checkouts(&leader, &common);
+        Ok(World {
+            record,
+            leader,
+            common,
+            runs,
+            checkouts,
+            bindings,
+        })
+    }
+
+    fn run(&self, id: &str) -> Option<&RunInfo> {
+        self.runs.iter().find(|r| r.run == id)
+    }
+
+    fn active_ws(&self) -> Vec<ActiveWs> {
+        self.runs
+            .iter()
+            .filter(|r| r.active)
+            .flat_map(|r| {
+                r.ws.iter().map(|(name, path)| ActiveWs {
+                    run: r.run.clone(),
+                    name: name.clone(),
+                    path: path.clone(),
+                })
+            })
+            .collect()
+    }
+
+    fn not_live(&self, b: &Binding) -> Option<String> {
+        match self.run(&b.run) {
+            None => Some(format!("run {} does not exist", b.run)),
+            Some(info) => binding::not_live(
+                b,
+                info.records.as_deref(),
+                info.claim,
+                &self.common,
+                &self.bindings,
+            ),
+        }
+    }
+
+    fn live_bindings(&self) -> Vec<Binding> {
+        self.bindings
+            .iter()
+            .filter(|b| self.not_live(b).is_none())
+            .cloned()
+            .collect()
+    }
+
+    fn git(&self) -> Option<Git> {
+        let path = self
+            .record
+            .value
+            .get("toolchain")?
+            .get("git")?
+            .get("path")?
+            .as_str()?;
+        Some(Git {
+            path: PathBuf::from(path),
+            gitconfig: self.common.join("agent-flow").join("gitconfig"),
+        })
+    }
+
+    fn kit_surface(&self) -> Vec<PathBuf> {
+        vec![
+            self.record.binary_path(),
+            self.common.join("agent-flow").join("kit").join("kit.json"),
+        ]
+    }
+
+    fn snapshot(&self) -> snapshot::Snapshot {
+        snapshot::capture(
+            &self.leader,
+            &self.common,
+            self.git().as_ref(),
+            Sweep::Default,
+            &self.kit_surface(),
+        )
+    }
+
+    fn describe(&self, root: &Path) -> String {
+        if root == self.leader {
+            return "the leader checkout".to_owned();
+        }
+        for info in &self.runs {
+            for (name, path) in &info.ws {
+                if path == root {
+                    return format!("{name} of run {}", info.run);
+                }
+            }
+        }
+        format!("registered checkout {}", root.display())
+    }
+
+    fn launcher(&self) -> impl Fn(&str, Option<&Path>) -> bool + '_ {
+        move |word: &str, cwd: Option<&Path>| {
+            af_install::launcher::launcher_as_bare(word, cwd, Some(&self.record))
+        }
+    }
+}
+
+enum Session {
+    Bound(Box<Binding>),
+    Unbound,
+}
+
+/// The session's state. An unreadable or untrusted binding is *unbound*
+/// (the protective state), never "no judgement" (§32.9).
+fn session(world: &World, host: Host, event: &HostEvent) -> Session {
+    let Some(id) = event.session_id.as_deref() else {
+        return Session::Unbound;
+    };
+    // Ownership is derived from the ledger-backed binding log; a forged or
+    // corrupt line never makes a session the owner (§32.9 binding integrity).
+    world
+        .live_bindings()
+        .into_iter()
+        .find(|b| b.host == host.name() && b.session_id == id)
+        .map_or(Session::Unbound, |b| Session::Bound(Box::new(b)))
+}
+
+/// The payload cwd, else — on every host — the hook process cwd (#169).
+fn event_cwd(event: &HostEvent) -> Option<PathBuf> {
+    match event.cwd.as_deref() {
+        Some(c) => Some(canonical(Path::new(c))),
+        None => std::env::current_dir().ok().map(|c| canonical(&c)),
+    }
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(PathBuf::from)
+}
+
+/// Whether `CDPATH` is set in the hook environment (H2a).
+fn cdpath() -> bool {
+    std::env::var_os("CDPATH").is_some_and(|v| !v.is_empty())
+}
+
+fn checkout_of(world: &World, path: &Path) -> Option<PathBuf> {
+    world
+        .checkouts
+        .iter()
+        .filter(|c| path.starts_with(c))
+        .max_by_key(|c| c.components().count())
+        .cloned()
+}
+
+fn unbound_lines(world: &World) -> String {
+    let holders = world.live_bindings();
+    let mut out = String::new();
+    let active: Vec<ActiveWs> = world.active_ws();
+    for ws in &active {
+        match holders.iter().find(|b| b.run == ws.run && b.ws == ws.name) {
+            Some(b) => out.push_str(&format!(
+                "\nunbound — {}은 세션 {}(bind {})에 결속.",
+                ws.name, b.session_id, b.bound_at
+            )),
+            None => out.push_str(&format!("\nunbound — {}에 결속된 세션이 없음.", ws.name)),
+        }
+    }
+    let first = active.first().map_or("int-<run>", |w| w.name.as_str());
+    out.push_str(&format!(
+        "\n(1) 이어받기: af continue --worktree {first} --take-over (2) 새 run: af start --composition <id> \
+         (3) 무관한 작업: 별도 checkout(git worktree add <path>)에서 — leader 직접 편집은 run 중 차단\
+         \n이 세션에서 지금 가능한 것: 읽기·질문·`af status`·`af render --task`·쓰기 없는 명령(테스트 실행 포함)"
+    ));
+    out
+}
+
+fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
+    if event.event != EventKind::PreTool {
+        return Verdict::Allow;
+    }
+    let state = session(world, host, event);
+    let active = world.active_ws();
+    let any_active = world.runs.iter().any(|r| r.active);
+    let cwd = event_cwd(event);
+    let launcher = world.launcher();
+    let all_protected = |except: Option<&Path>| -> Vec<Protected> {
+        let mut out: Vec<Protected> = world
+            .checkouts
+            .iter()
+            .filter(|c| Some(c.as_path()) != except)
+            .map(|c| Protected {
+                root: c.clone(),
+                what: world.describe(c),
+            })
+            .collect();
+        out.push(Protected {
+            root: world.common.clone(),
+            what: "the git common dir".to_owned(),
+        });
+        out
+    };
+    let ctx = match &state {
+        Session::Bound(b) => {
+            let ws = canonical(Path::new(&b.checkout));
+            Ctx {
+                mode: Mode::Bound {
+                    run: b.run.clone(),
+                    ws_name: b.ws.clone(),
+                    ws: ws.clone(),
+                },
+                own: Some(ws.clone()),
+                own_runtime: Some(
+                    world
+                        .common
+                        .join("agent-flow")
+                        .join("runs")
+                        .join(&b.run)
+                        .join("render"),
+                ),
+                controller: vec![world.common.join("agent-flow").join("runs")],
+                protected: all_protected(Some(&ws)),
+                active,
+                cwd,
+                home: home(),
+                cdpath: cdpath(),
+                launcher: &launcher,
+            }
+        }
+        Session::Unbound => {
+            if !any_active {
+                return Verdict::Allow;
+            }
+            let own = cwd
+                .as_deref()
+                .and_then(|c| checkout_of(world, c))
+                .filter(|c| *c != world.leader && !active.iter().any(|a| a.path == *c));
+            Ctx {
+                mode: Mode::Unbound,
+                protected: all_protected(own.as_deref()),
+                own,
+                own_runtime: None,
+                controller: vec![world.common.join("agent-flow").join("runs")],
+                active,
+                cwd,
+                home: home(),
+                cdpath: cdpath(),
+                launcher: &launcher,
+            }
+        }
+    };
+    let block = match event.tool.class {
+        ToolClass::Command => event
+            .command
+            .as_deref()
+            .and_then(|c| judge::judge_command(&ctx, c)),
+        ToolClass::Write | ToolClass::Edit => judge::judge_paths(&ctx, &event.paths),
+        _ => None,
+    };
+    match block {
+        None => Verdict::Allow,
+        Some(block) => {
+            let tail = match &state {
+                Session::Bound(b) => format!(
+                    "\nresume from the bound worktree {}: `af continue --worktree {}`",
+                    b.checkout, b.ws
+                ),
+                Session::Unbound => unbound_lines(world),
+            };
+            Verdict::Block(format!("af guard [{}]: {}{tail}", block.rule, block.detail))
+        }
+    }
+}
+
+/// `git commit|push` on a protected branch of the checkout it really runs in
+/// (the same wrapper/`cd` reading as the boundary judge, #169).
+fn protected_branch(event: &HostEvent) -> Verdict {
+    if event.event != EventKind::PreTool || event.tool.class != ToolClass::Command {
+        return Verdict::Allow;
+    }
+    let Some(command) = event.command.as_deref() else {
+        return Verdict::Allow;
+    };
+    let never = |_: &str, _: Option<&Path>| false;
+    let ctx = Ctx {
+        mode: Mode::Unbound,
+        own: None,
+        own_runtime: None,
+        controller: Vec::new(),
+        protected: Vec::new(),
+        active: Vec::new(),
+        cwd: event_cwd(event),
+        home: home(),
+        cdpath: cdpath(),
+        launcher: &never,
+    };
+    match judge::protected_branch(&ctx, command, &branch_of) {
+        Some(branch) => Verdict::Block(format!(
+            "BLOCKED: 보호 브랜치 '{branch}'에서 직접 커밋/푸시하지 마세요. 작업 worktree(af continue --worktree <int>)에서 하세요."
+        )),
+        None => Verdict::Allow,
+    }
+}
+
+fn branch_of(dir: &Path, git_dir: Option<&Path>) -> Option<String> {
+    let gd = match git_dir {
+        Some(g) => g.to_path_buf(),
+        None => {
+            let top = dir.ancestors().find(|d| d.join(".git").exists())?;
+            repo::git_dir(top)?
+        }
+    };
+    let common = repo::common_of(&gd);
+    let head = repo::head(&gd, &common)?;
+    let name = head.branch?.strip_prefix("refs/heads/")?.to_owned();
+    if PROTECTED_BRANCHES.contains(&name.as_str()) {
+        Some(name)
+    } else {
+        None
+    }
+}
+
+/// A single simple lifecycle command and its options.
+struct Lifecycle {
+    worktree: Option<String>,
+    take_over: bool,
+}
+
+fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<Lifecycle> {
+    let script = shell::parse(command).ok()?;
+    let mut cmds = script.items.iter().filter_map(|i| match i {
+        Item::Cmd(c) => Some(c),
+        _ => None,
+    });
+    let cmd = cmds.next()?;
+    if cmds.next().is_some()
+        || script.items.len() != 1
+        || !cmd.redirects.is_empty()
+        || !cmd.assignments.is_empty()
+        || cmd.keyword
+        || cmd.words.iter().any(|w| !w.complete || !w.subs.is_empty())
+    {
+        return None;
+    }
+    let words: Vec<&str> = cmd.words.iter().map(|w| w.value.as_str()).collect();
+    if !(world.launcher())(words.first()?, cwd) || !LIFECYCLE_EXEMPT.contains(words.get(1)?) {
+        return None;
+    }
+    let mut out = Lifecycle {
+        worktree: None,
+        take_over: false,
+    };
+    let mut k = 2;
+    while k < words.len() {
+        match words[k] {
+            "--worktree" => {
+                out.worktree = words.get(k + 1).map(|s| (*s).to_owned());
+                k += 1;
+            }
+            "--take-over" => out.take_over = true,
+            w if w.starts_with("--worktree=") => {
+                out.worktree = Some(w["--worktree=".len()..].to_owned())
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    Some(out)
+}
+
+fn worktree_of(next_command: &str) -> Option<String> {
+    let words = shell::argv_words(next_command)?;
+    let k = words.iter().position(|w| w == "--worktree")?;
+    words.get(k + 1).cloned()
+}
+
+fn is_uuidv7(id: &str) -> bool {
+    let b = id.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(c),
+        })
+        && b[14] == b'7'
+        && matches!(b[19], b'8' | b'9' | b'a' | b'b')
+}
+
+fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
+    if !matches!(
+        event.event,
+        EventKind::PostTool | EventKind::PostToolFailure
+    ) || event.tool.class != ToolClass::Command
+    {
+        return Verdict::Allow;
+    }
+    if event.event == EventKind::PostToolFailure || event.exit_code.is_some_and(|c| c != 0) {
+        return Verdict::Allow;
+    }
+    let Some(command) = event.command.as_deref() else {
+        return Verdict::Allow;
+    };
+    let cwd = event_cwd(event);
+    let Some(lifecycle) = single_lifecycle(world, command, cwd.as_deref()) else {
+        return Verdict::Allow;
+    };
+    let line = |prefix: &str| {
+        event
+            .output_lines
+            .iter()
+            .rev()
+            .find(|l| l.prefix == prefix)
+            .map(|l| l.text.clone())
+    };
+    let status: Option<Value> = line("status_json").and_then(|t| serde_json::from_str(&t).ok());
+    let next = status
+        .as_ref()
+        .and_then(|s| s.get("next_command"))
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| line("next_command"));
+    let Some(ws_name) = next.as_deref().and_then(worktree_of) else {
+        return Verdict::Allow;
+    };
+    let takeover_line = line("binding_takeover");
+    let fail = |why: String| Verdict::BindFailed(format!("af hook bind-host-worktree: {why}"));
+    let run = match status
+        .as_ref()
+        .and_then(|s| s.get("run"))
+        .and_then(Value::as_str)
+    {
+        Some(run) => run.to_owned(),
+        None => ws_name.strip_prefix("int-").unwrap_or("").to_owned(),
+    };
+    let Some(session_id) = event.session_id.clone() else {
+        return fail("the payload has no host session id — nothing can be bound".into());
+    };
+    let layout = Layout::new(&world.leader, &world.common);
+    let problems = af_install::status::hook_integrity(&layout, &world.record);
+    if !problems.is_empty() {
+        return fail(format!(
+            "hook integrity: {} — no binding was recorded (see `af status`)",
+            problems.join("; ")
+        ));
+    }
+    let info = world.run(&run).filter(|r| r.active && is_uuidv7(&run));
+    let Some((info, records)) = info.and_then(|i| i.records.as_deref().map(|r| (i, r))) else {
+        return fail(format!(
+            "run {run:?} is not a verified active run of this repository"
+        ));
+    };
+    if !info.claim || binding::ended(records) {
+        return fail(format!(
+            "run {run} is not a verified active run of this repository"
+        ));
+    }
+    let Some(ws_path) = binding::allocated_ws(records, &ws_name) else {
+        return fail(format!("{ws_name} is not an int ws of run {run}"));
+    };
+    let ws_path = canonical(Path::new(&ws_path));
+    let Some(registration) = repo::registration(&world.common, &ws_path) else {
+        return fail(format!(
+            "{} is not a registered worktree of this repository",
+            ws_path.display()
+        ));
+    };
+    if let Some(other) = world.live_bindings().into_iter().find(|b| {
+        b.host == host.name() && b.session_id == session_id && !(b.run == run && b.ws == ws_name)
+    }) {
+        return fail(format!(
+            "already bound — this session is bound to run {} ({}); run {run} belongs to a new session \
+             (one session does not move between checkouts)",
+            other.run, other.ws
+        ));
+    }
+    // Re-check the holder and publish under the run's ledger lock (§32.9):
+    // the binding log is controller state, derived from the ledger here.
+    let dir = match RunDir::open(&world.common, &run) {
+        Ok(dir) => dir,
+        Err(e) => return fail(format!("cannot open run {run}: {e}")),
+    };
+    let _lock = match dir.lock_timeout(BIND_LOCK_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(e) => return fail(format!("could not take the run lock of {run}: {e}")),
+    };
+    let fresh = match dir.read_ledger().map(|b| af_core::read(&b, &run)) {
+        Ok(read) if read.error.is_none() && !binding::ended(&read.ledger.records) => {
+            read.ledger.records
+        }
+        _ => {
+            return fail(format!(
+                "run {run} is not a verified active run of this repository"
+            ));
+        }
+    };
+    let latest = binding::latest_attempt(&fresh);
+    let all = binding::read_run(&world.common, &run);
+    let owner = binding::owner(&all, &run, &ws_name, latest.attempt).cloned();
+    let owner_live = owner.as_ref().is_some_and(|o| {
+        binding::not_live(o, Some(&fresh), info.claim, &world.common, &all).is_none()
+    });
+    if owner.as_ref().is_some_and(|o| o.session_id == session_id) && owner_live {
+        return Verdict::Allow; // the owner's own call is idempotent
+    }
+    if let Some(token) = &takeover_line {
+        if !lifecycle.take_over || lifecycle.worktree.as_deref() != Some(ws_name.as_str()) {
+            return fail(format!(
+                "a take-over binds only `af continue --worktree {ws_name} --take-over` (explicit --worktree)"
+            ));
+        }
+        if !latest.takeover || *token != format!("{}:{}", latest.attempt, latest.nonce_digest) {
+            return fail(format!(
+                "the binding_takeover line does not name the latest take-over attempt of run {run}"
+            ));
+        }
+        // The take-over attempt is owned by the first binder of that attempt.
+        if owner.as_ref().is_some_and(|o| o.session_id != session_id) {
+            return fail(format!(
+                "attempt {} of run {run} was already taken over by another session — a take-over reply binds once",
+                latest.attempt
+            ));
+        }
+    } else if latest.takeover {
+        return fail(format!(
+            "attempt {} of run {run} was reserved by a take-over; bind it with the `binding_takeover:` line of that \
+             `continue --take-over`",
+            latest.attempt
+        ));
+    } else if owner_live {
+        let lines = unbound_lines(world);
+        return fail(format!(
+            "{ws_name} is bound to another session — this session stays unbound.{lines}"
+        ));
+    }
+    let now = crate::now_rfc3339();
+    // Integrity was checked above; the leader snapshot is taken now (#100).
+    let snapshot = world.snapshot();
+    let seq = binding::next_seq(&all, &run);
+    let new = Binding {
+        schema: binding::SCHEMA,
+        host: host.name().to_owned(),
+        session_id,
+        run,
+        ws: ws_name,
+        checkout: ws_path.to_string_lossy().into_owned(),
+        registration,
+        attempt: latest.attempt,
+        nonce_digest: latest.nonce_digest,
+        seq,
+        bound_at: now,
+        leader_snapshot: snapshot,
+    };
+    match binding::append(&world.common, &new) {
+        Ok(()) => Verdict::Allow,
+        Err(e) => fail(e),
+    }
+}
+
+/// The recovery commands (`status`·`continue`·`run`·`start`·`abort`) never
+/// trip the wire (#87·#89·#371).
+fn is_recovery(world: &World, command: &str, cwd: Option<&Path>) -> bool {
+    let Ok(script) = shell::parse(command) else {
+        return false;
+    };
+    let launcher = world.launcher();
+    let mut any = false;
+    for item in &script.items {
+        let Item::Cmd(cmd) = item else { return false };
+        if !cmd.redirects.is_empty()
+            || !cmd.assignments.is_empty()
+            || cmd.keyword
+            || cmd.words.iter().any(|w| !w.complete || !w.subs.is_empty())
+        {
+            return false;
+        }
+        let words: Vec<&str> = cmd.words.iter().map(|w| w.value.as_str()).collect();
+        let Some(first) = words.first() else {
+            return false;
+        };
+        let verb = words.get(1).copied().unwrap_or("");
+        if !(launcher(first, cwd) && (LIFECYCLE_EXEMPT.contains(&verb) || verb == OWN_ABORT)) {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
+fn tripwire(world: &World, host: Host, event: &HostEvent) -> Verdict {
+    if !matches!(
+        event.event,
+        EventKind::PostTool | EventKind::PostToolFailure
+    ) || event.tool.class != ToolClass::Command
+    {
+        return Verdict::Allow;
+    }
+    let cwd = event_cwd(event);
+    if event
+        .command
+        .as_deref()
+        .is_some_and(|c| is_recovery(world, c, cwd.as_deref()))
+    {
+        return Verdict::Allow;
+    }
+    let Session::Bound(b) = session(world, host, event) else {
+        return Verdict::Allow;
+    };
+    let now = world.snapshot();
+    let findings = snapshot::compare(
+        &b.leader_snapshot,
+        &now,
+        &world.leader,
+        &world.common,
+        world.git().as_ref(),
+    );
+    if findings.is_empty() {
+        return Verdict::Allow;
+    }
+    Verdict::LeaderChanged(format!(
+        "worktree-tripwire: the leader changed outside the bound worktree — {}. Stop and resume from the bound \
+         worktree {}: run `af continue --worktree {}` to report it (a status-axis change can be approved there)",
+        findings.join("; "),
+        b.checkout,
+        b.ws
+    ))
+}
+
+fn spool_hook(world: &World, host: Host, event: &HostEvent) -> Result<(), String> {
+    if !matches!(
+        event.event,
+        EventKind::PostTool | EventKind::PostToolFailure
+    ) || event.tool.class != ToolClass::Command
+    {
+        return Ok(());
+    }
+    let Some(command) = event.command.as_deref() else {
+        return Ok(());
+    };
+    // Attribution is the binding projection (INV-7(iii)): an unbound session's
+    // command is never written into a ws spool, whatever its cwd says.
+    let Session::Bound(b) = session(world, host, event) else {
+        return Ok(());
+    };
+    let bound = Some(b);
+    let ws = canonical(Path::new(&bound.as_ref().expect("bound").checkout));
+    let argv = shell::argv_words(command).unwrap_or_else(|| vec![command.to_owned()]);
+    let mut fields = Map::new();
+    fields.insert("schema".into(), json!(1));
+    fields.insert("cwd".into(), json!(event.cwd));
+    fields.insert("exit_code".into(), json!(event.exit_code));
+    fields.insert(
+        "exit_source".into(),
+        serde_json::to_value(event.exit_source).unwrap_or(Value::Null),
+    );
+    fields.insert(
+        "host_reported_success".into(),
+        json!(event.host_reported_success),
+    );
+    fields.insert("started".into(), Value::Null);
+    fields.insert("ended".into(), json!(crate::now_rfc3339()));
+    fields.insert("host".into(), json!(event.host));
+    fields.insert("session_id".into(), json!(event.session_id));
+    fields.insert("agent_id".into(), json!(event.agent_id));
+    fields.insert("tool_use_id".into(), json!(event.tool_use_id));
+    fields.insert(
+        "attempt_hint".into(),
+        json!(bound.as_ref().map(|b| b.attempt)),
+    );
+    let line = spool::record_line(&argv, fields);
+    spool::append(&ws, &line)
+        .map_err(|e| format!("cannot append to the spool of {}: {e}", ws.display()))
+}
+
+fn registered_host(record: &KitRecord, name: &str) -> Host {
+    let hosts: Vec<Host> = record
+        .value
+        .get("managed_hooks")
+        .and_then(|m| m.get(name))
+        .and_then(|h| h.get("hosts"))
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter_map(Host::parse)
+                .collect()
+        })
+        .unwrap_or_default();
+    match hosts.as_slice() {
+        [one] => *one,
+        _ => Host::Generic,
+    }
+}
+
+fn note(name: &str, why: &str) {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "af hook {name}: no judgement made — {why}"
+    );
+}
+
+/// Run one hook; returns (stdout, exit code). Never fails.
+pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
+    let raw =
+        match af_host::input::read_bounded(io::stdin().lock(), af_host::input::MAX_PAYLOAD_BYTES) {
+            Ok(raw) => raw,
+            Err(e) => {
+                note(name, &format!("cannot read the payload: {e}"));
+                return (String::new(), 0);
+            }
+        };
+    let record = match af_install::self_installation() {
+        Some(Installed::Present(record)) => record,
+        _ => {
+            note(name, "this binary is not a verified installation");
+            return (String::new(), 0);
+        }
+    };
+    let host = match host_flag {
+        Some(h) => Host::parse(h).unwrap_or(Host::Generic),
+        None => registered_host(&record, name),
+    };
+    if !host.has_1a_adapter() {
+        return (String::new(), 0);
+    }
+    let event = match &raw {
+        Ok(bytes) => af_host::event::normalize(host, bytes),
+        Err(digest) => af_host::event::oversized(host, digest.clone()),
+    };
+    let Some(event) = event else {
+        return (String::new(), 0);
+    };
+    if let Some(unrecognized) = &event.unrecognized_payload
+        && matches!(
+            unrecognized.reason,
+            af_host::event::UnrecognizedReason::InvalidJson
+                | af_host::event::UnrecognizedReason::NotAnObject
+        )
+    {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "af hook {name}: hook payload is not a JSON object"
+        );
+        return (String::new(), 0);
+    }
+    if name == "guard-protected-branch" {
+        let out = decision_out(host, event.event, &protected_branch(&event));
+        let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
+        return (out.stdout, out.exit_code);
+    }
+    if matches!(event.event, EventKind::Unknown) {
+        return (String::new(), 0);
+    }
+    let world = match World::load(record) {
+        Ok(world) => world,
+        Err(why) => {
+            note(name, &why);
+            return (String::new(), 0);
+        }
+    };
+    let verdict = match name {
+        "guard-host-worktree" => guard(&world, host, &event),
+        "bind-host-worktree" => bind(&world, host, &event),
+        "worktree-tripwire" => tripwire(&world, host, &event),
+        "spool-command-run" => {
+            if let Err(why) = spool_hook(&world, host, &event) {
+                let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");
+            }
+            Verdict::Allow
+        }
+        _ => Verdict::Allow,
+    };
+    if verdict == Verdict::JudgeError {
+        note(name, "the boundary inputs could not be read");
+    }
+    let out = decision_out(host, event.event, &verdict);
+    let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
+    (out.stdout, out.exit_code)
+}

@@ -5,6 +5,12 @@ version = 4
 [[package]]
 name = "af-boundary"
 version = "2.0.0-alpha.0"
+dependencies = [
+ "af-core",
+ "rustix",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "af-cli"

@@ -18,6 +18,7 @@ pub mod next;
 pub mod policy;
 pub mod record;
 pub mod replay;
+pub mod secret;
 pub mod stacks;
 pub mod taxonomy;
 pub mod token;
