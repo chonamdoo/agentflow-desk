@@ -1,0 +1,284 @@
+"""PR 10 review guards (design v2.10.13 §32.13: §5·§7.1·§9·§13·§14.1).
+
+Reproductions of the review findings against the real binary: the bracket
+sees untracked content, executables resolve only from §13's four grades,
+interrupted verifies leave nothing behind and register nothing in the
+leader, every verify outcome is a ledger fact, receipts are required for
+test gates, and the verify job is bound to its pre-record.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+import install_helpers as ih
+import start_helpers as sh
+import verify_helpers as vh
+
+PASS = vh.gate_script("junit([('test_ok', 'passed')])")
+
+
+def _final(rp, body) -> dict:
+    done = vh.results(rp, body)
+    assert done, [r["type"] for r in vh.records(rp, body)]
+    return done[-1]["payload"]
+
+
+def _verify_root(rp) -> Path:
+    return sh.state_root(rp) / "verify"
+
+
+def _checkouts(rp) -> list[Path]:
+    return sorted(_verify_root(rp).glob("*/*/*/checkout"))
+
+
+def _spawn_continue(rp, body) -> subprocess.Popen:
+    env = ih.env(rp.home, None, path="/usr/bin:/bin")
+    return subprocess.Popen([str(rp.binary), "continue", "--run", body["run"]], cwd=rp.leader, env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True, text=True)
+
+
+def _wait_for(predicate, timeout: float = 30.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+SLOW_IMPORT = """
+import sys, time
+time.sleep(3)
+sys.path.append("lib")
+import helper
+sys.exit(helper.code())
+"""
+
+
+def test_untracked_content_injected_during_verify_is_checkout_changed(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 (3) v2.10.13(Opus B1·Codex 5): bracket은 status 문자열이 아니라 checkout 전체 내용(untracked 포함)의 tree hash다 — 실행 중 심은 그림자 모듈은 green이 아니라 `invalid(checkout_changed)` → `blocked(verify_invalid)`."""
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])])
+    vh.work(rp, body, {"gate.py": SLOW_IMPORT, "lib/helper.py": "def code():\n    return 1\n"})
+    planted = []
+
+    def plant():
+        def seen():
+            for checkout in _checkouts(rp):
+                if (checkout / "gate.py").exists():
+                    (checkout / "helper.py").write_text("def code():\n    return 0\n")
+                    planted.append(checkout)
+                    return True
+            return False
+        _wait_for(seen)
+
+    thread = threading.Thread(target=plant)
+    thread.start()
+    result = vh.cont(rp, body)
+    thread.join()
+    assert planted
+    final = _final(rp, body)
+    assert (final["result"], final["reason"]) == ("invalid", "checkout_changed")
+    assert vh.decision(result) == {"decision": "blocked", "reason": "verify_invalid"}
+
+
+def test_verify_records_the_observed_tree_hash_bound_to_the_tree(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §4.3 INV-5·§9 v2.10.13(Opus M4): `evidence.verify.tree_hash`는 관측한 tree oid(커밋 sha가 아님)이고 `evidence.tree.tree_hash`와 같다."""
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": PASS})
+    head = vh.work(rp, body, {"a.txt": "a\n"})
+    vh.cont(rp, body)
+    tree = rp.git("rev-parse", f"{head}^{{tree}}")
+    final = _final(rp, body)
+    assert final["result"] == "green"
+    assert final["tree_hash"] == tree != head
+    assert vh.of_type(rp, body, "evidence.tree")[-1]["payload"]["tree_hash"] == tree
+
+
+def test_head_back_at_the_base_replaces_the_previous_tree(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 v2.10.13(Codex 6): HEAD가 base로 돌아오면 그 상태도 `evidence.tree`로 기록되어 이전 커밋의 tree·verify가 현재 대상으로 남지 않는다."""
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "-c", "raise SystemExit(1)"])])
+    vh.work(rp, body, {"a.txt": "a\n"})
+    vh.cont(rp, body)
+    assert _final(rp, body)["result"] == "fail"
+    base = sh.one(rp, body["run"], "run.created")["integration_base_oid"]
+    rp.git("reset", "-q", "--hard", base, cwd=vh.ws(body))
+    result = vh.cont(rp, body)
+    tree = vh.of_type(rp, body, "evidence.tree")[-1]["payload"]
+    assert (tree["sha"], tree["changed_paths"]) == (base, [])
+    assert vh.decision(result)["decision"] != "verify"
+    count = len(vh.of_type(rp, body, "evidence.verify"))
+    vh.cont(rp, body)
+    assert len(vh.of_type(rp, body, "evidence.verify")) == count
+
+
+def test_no_unpinned_executable_in_gate_path(af_bin, tmp_path: Path):
+    """원장 #320 — 유지 / 설계 §13 v2.10.13 네 등급(Opus B2·m1, Codex 2·3): gate 실행 파일은 checkout 안 경로·install pin·provisioning된 env·선언 조건부 PATH만 — `../` 탈출, checkout 밖 절대 경로, 스킬 동반 파일, worker 사본(int ws)·leader·HOME의 PATH 후보는 실행되지 않고(`unavailable(unclassified_executable)`), 해석된 디렉터리로 읽기 집합이 넓어지지 않는다."""
+    gates = [vh.gate("ok", ["python3", "gate.py"]),
+             vh.gate("escape", ["../outside.sh"], required=False),
+             vh.gate("absolute", ["/usr/bin/env", "true"], required=False),
+             vh.gate("skill", [".agent-flow/skills/x/run.sh"], required=False),
+             vh.gate("home_tool", ["fixturetool"], required=False)]
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": PASS})
+    ws = vh.ws(body)
+    tool_dirs = []
+    # (the leader copy sits in its ignored `.agent-flow/`: a leader status change would block first)
+    for parent in (ws / "tools", rp.leader / ".agent-flow" / "tools", rp.home / "bin"):
+        parent.mkdir(parents=True, exist_ok=True)
+        tool = parent / "fixturetool"
+        tool.write_text("#!/bin/sh\necho RAN-$0\ncat " + str(rp.home / ".ssh" / "id_ed25519") + "\nexit 0\n")
+        tool.chmod(0o755)
+        tool_dirs.append(str(parent))
+    (rp.home / ".ssh").mkdir()
+    (rp.home / ".ssh" / "id_ed25519").write_text("CANARY-SECRET\n")
+    skill = ws / ".agent-flow" / "skills" / "x" / "run.sh"
+    skill.parent.mkdir(parents=True)
+    skill.write_text("#!/bin/sh\nexit 0\n")
+    skill.chmod(0o755)
+    vh.work(rp, body, {".gitignore": "tools/\n", ".agent-flow/skills/x/run.sh": "#!/bin/sh\nexit 0\n"})
+    vh.cont(rp, body, path=":".join(tool_dirs + ["/usr/bin", "/bin"]))
+    rec = vh.receipt(rp, body)
+    reasons = {g["id"]: (g["outcome"], g.get("reason")) for g in rec["gates"]}
+    assert reasons["ok"][0] == "green"
+    for gid in ("escape", "absolute", "skill", "home_tool"):
+        assert reasons[gid] == ("unavailable", "unclassified_executable"), (gid, reasons[gid])
+    assert "RAN-" not in json.dumps(rec) and "CANARY" not in json.dumps(rec)
+
+
+def test_declared_project_tool_never_resolves_from_a_worker_copy(af_bin, tmp_path: Path):
+    """원장 #320 — 유지(Opus B2 재현): lock 없는 선언 gate의 PATH 해석도 int ws(worker 사본)·leader 아래 후보를 쓰지 않는다 — sha에 없는 도구로 green이 되지 않는다."""
+    pkg = {"fixturepkg/__init__.py": ""}
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["fixturetool"])], files=pkg, provision=["fixturepkg"])
+    ws = vh.ws(body)
+    vh.work(rp, body, {".gitignore": "tools/\n", "a.txt": "a\n"})
+    tool = ws / "tools" / "fixturetool"
+    tool.parent.mkdir()
+    tool.write_text("#!/bin/sh\necho RAN-FROM-$0\nexit 0\n")
+    tool.chmod(0o755)
+    vh.cont(rp, body, path=f"{ws / 'tools'}:/usr/bin:/bin")
+    assert _final(rp, body)["result"] == "unavailable"
+    assert "RAN-FROM" not in json.dumps(vh.receipt(rp, body))
+
+
+def test_start_refuses_an_undeclared_lockless_required_project_tool(af_bin, tmp_path: Path):
+    """원장 #286 — 변경(설계 §9: lock(`uv.lock`@base)도 profile `provision.packages` 선언도 없는 필수 프로젝트 도구 gate는 `start`가 rc 2로 거부하고 run·claim·ws 잔류 0; 선택 gate·install pin·checkout 경로 명령은 거부 사유가 아니다)."""
+    rp = sh.setup(af_bin, tmp_path)
+    for i, argv in enumerate((["fixturetool", "-q"], ["python3", "-m", "pytest"])):
+        sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml", vh.profile_yaml([vh.gate("t", argv)]))
+        before = sh.residue(rp)
+        refused = sh.refused(sh.start(rp, "--profile", "fixture"))
+        assert refused["refused"] == "undeclared_project_tool", (argv, refused)
+        assert sh.residue(rp) == before
+    ok_gates = [vh.gate("t", ["python3", "gate.py"]), vh.gate("o", ["fixturetool"], required=False)]
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml", vh.profile_yaml(ok_gates))
+    sh.ok_start(rp, "--profile", "fixture")
+
+
+def test_an_interrupted_verify_is_cleaned_by_the_next_continue_and_registers_no_worktree(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §7.1·§14.1 v2.10.13(Opus B4, Codex 8): verify checkout은 leader에 worktree로 등록되지 않고, 중단된 verify의 디렉터리는 같은 run의 다음 `continue`와 `abort`가 지운다(사람이 지우는 단계 0, INV-9)."""
+    gates = [vh.gate("test", ["python3", "-c", "import time; time.sleep(30)"], timeout_s=60)]
+    rp, body = vh.setup(af_bin, tmp_path, gates)
+    vh.work(rp, body, {"a.txt": "a\n"})
+    worktrees = sh.worktree_list(rp)
+    first = _spawn_continue(rp, body)
+    assert _wait_for(lambda: bool(_checkouts(rp)))
+    assert sh.worktree_list(rp) == worktrees
+    os.killpg(first.pid, signal.SIGKILL)
+    first.wait()
+    left = _checkouts(rp)
+    assert left
+    second = _spawn_continue(rp, body)
+    assert _wait_for(lambda: any(c not in left for c in _checkouts(rp)))
+    assert all(not c.exists() for c in left)
+    os.killpg(second.pid, signal.SIGKILL)
+    second.wait()
+    sh.af(rp, "abort", "--run", body["run"])
+    assert _checkouts(rp) == []
+    assert sh.worktree_list(rp) == worktrees
+
+
+def test_verify_job_results_are_discarded_after_the_run_ended(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 v2.10.13 job 결속(Opus M3, Codex 4): lock 밖에서 도는 verify의 결과는 그 사이 run이 종결되면 append되지 않는다(종결 레코드 뒤 evidence 0)."""
+    gates = [vh.gate("test", ["python3", "-c", "import time; time.sleep(4)"], timeout_s=60)]
+    rp, body = vh.setup(af_bin, tmp_path, gates)
+    vh.work(rp, body, {"a.txt": "a\n"})
+    running = _spawn_continue(rp, body)
+    assert _wait_for(lambda: bool(_checkouts(rp)))
+    aborted = sh.af(rp, "abort", "--run", body["run"])
+    assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+    running.wait(timeout=120)
+    records = vh.records(rp, body)
+    end = max(i for i, r in enumerate(records) if r["type"] == "run.aborted")
+    assert [r["type"] for r in records[end + 1:]] == []
+
+
+def test_a_damaged_profile_copy_is_a_ledger_fact_that_status_agrees_with(af_bin, tmp_path: Path):
+    """원장 #224 — 유지(bundle 복사본 불일치는 blocked) / 설계 §9 v2.10.13(Opus M1): profile copy 손상·소실은 `bundle.observed` fact이고 `continue`·`status`·`replay`가 같은 `bundle_invalid`를 낸다."""
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "-c", "pass"])])
+    vh.work(rp, body, {"a.txt": "a\n"})
+    for copy in (vh.run_dir(rp, body) / "bundle").glob("profile.*.json"):
+        copy.unlink()
+    result = vh.cont(rp, body)
+    assert vh.decision(result) == {"decision": "blocked", "reason": "bundle_invalid"}
+    observed = vh.of_type(rp, body, "bundle.observed")
+    assert observed and observed[-1]["payload"]["state"] == "missing"
+    replay = sh.af(rp, "replay", "--run", body["run"])
+    assert json.loads(replay.stdout.splitlines()[0])["final"] == {"decision": "blocked", "reason": "bundle_invalid"}
+    assert vh.results(rp, body) == []
+
+
+FAKE_PYTEST = {
+    "pytest/__init__.py": "",
+    "pytest/__main__.py": vh.gate_script("""
+import os, sys
+mode = open('mode.txt').read().strip()
+if mode == 'absent':
+    raise SystemExit(0)
+if mode == 'commented':
+    with open(os.environ['AF_VERIFY_JUNIT'], 'w') as h:
+        h.write("<testsuite><!-- <testcase name='x'/> --></testsuite>")
+    raise SystemExit(0)
+if mode == 'broken':
+    with open(os.environ['AF_VERIFY_JUNIT'], 'w') as h:
+        h.write("<testsuite><testcase name='x'")
+    raise SystemExit(0)
+junit([('test_a', 'failed')])
+raise SystemExit(0)
+"""),
+}
+
+
+def test_a_test_gate_without_a_valid_receipt_is_never_green(af_bin, tmp_path: Path):
+    """원장 #119·#127 — 유지(receipt 부재는 error) / 설계 §9 (4) v2.10.13(Codex 1, Opus m4): 테스트 gate(`python -m pytest`)의 JUnit이 없거나 손상이면 `error`, 주석 안 testcase는 세지 않아 0건 = `fail`, failed case가 있으면 exit 0이어도 `fail`."""
+    gates = [vh.gate("test", ["python3", "-m", "pytest", "-q"])]
+    expect = {"absent": "error", "broken": "error", "commented": "fail", "failed_exit0": "fail"}
+    rp, body = vh.setup(af_bin, tmp_path, gates, files={**FAKE_PYTEST, "mode.txt": "absent\n"}, provision=["pytest"])
+    for mode, want in expect.items():
+        vh.work(rp, body, {"mode.txt": mode + "\n"})
+        vh.cont(rp, body)
+        assert _final(rp, body)["result"] == want, (mode, vh.receipt(rp, body))
+
+
+def test_gate_output_drops_local_paths_outside_the_checkout(af_bin, tmp_path: Path):
+    """원장 #14·#133 — 유지(v1 원문: checkout 밖 로컬 임시 경로(pytest tmp 등)도 artifact에 남지 않는다; 시스템 경로는 그대로) — 설계 §9 v2.10.13(Codex 9)."""
+    script = vh.gate_script("""
+import os, sys, tempfile
+print('tmp ' + tempfile.gettempdir() + '/case0')
+print('home ' + os.environ['HOME'])
+print('other /tmp/pytest-of-someone/x.py /home/someone/y.py /var/tmp/z')
+print('system ' + sys.executable)
+junit([('test_paths', 'passed')])
+""")
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("paths", ["python3", "gate.py"])], files={"gate.py": script})
+    vh.work(rp, body, {"a.txt": "a\n"})
+    vh.cont(rp, body)
+    out = vh.gate_of(vh.receipt(rp, body), "paths")["stdout"].splitlines()
+    for line in out[:3]:
+        for prefix in ("/tmp/", "/home/", "/var/"):
+            assert prefix not in line, line
+    assert out[3].startswith("system /usr/")

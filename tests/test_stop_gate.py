@@ -218,14 +218,13 @@ def test_project_tool_runs_in_checkout_environment(af_bin, tmp_path: Path):
 def test_no_lock_required_gate_needs_profile_declaration_and_self_import(af_bin, tmp_path: Path):
     """원장 #286 — 변경(r2 G4: lock 없는 필수 gate의 프로젝트 도구는 profile `provision.packages[]` 선언이 있을 때만 쓰이고, 선언 패키지 전부의 `__file__`이 checkout 아래여야 한다(self-import) — 아니면 `unavailable` → `blocked(gate_unavailable)`, 비소비).
 
-    `start` 거부(설계 §9 "선언이 없으면 start가 거부")는 PR 9 fixture 영향으로 이 PR에서 보류 — verify 시점 `unavailable`로 고정한다(보고 참조).
+    `start` 거부(설계 §9 "선언이 없으면 start가 거부")가 첫 방어선, verify 시점 `unavailable`이 둘째(v2.10.13).
     """
-    # (a) A bare project tool, no lock, no declaration: unavailable, never a PATH guess.
-    rp, body = vh.setup(af_bin, tmp_path / "a", [vh.gate("test", ["fixturetool", "-q"])])
-    vh.work(rp, body, {"a.txt": "a\n"})
-    vh.cont(rp, body)
-    assert _result(rp, body)["result"] == "unavailable"
-    assert vh.gate_of(vh.receipt(rp, body), "test")["reason"] == "undeclared_project_tool"
+    # (a) A bare project tool, no lock, no declaration: `start` refuses (v2.10.13 §9).
+    rp = sh.setup(af_bin, tmp_path / "a")
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
+             vh.profile_yaml([vh.gate("test", ["fixturetool", "-q"])]))
+    assert sh.refused(sh.start(rp, "--profile", "fixture"))["refused"] == "undeclared_project_tool"
 
     # (b) Declared packages that import from the checkout run.
     pkg = {"fixturepkg/__init__.py": "", "fixturepkg/__main__.py": PASS}
