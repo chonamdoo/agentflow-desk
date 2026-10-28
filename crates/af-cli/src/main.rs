@@ -5,7 +5,7 @@
 //! ledger half of `continue --run <id>` (it records `run.blocked`;
 //! observation, render and approval arrive with later stage-1 PRs),
 //! `install` (also `run install` and the `af <dir>` shorthand), `status`,
-//! `plan schema`, `handoff schema`, the read-only declaration views
+//! `plan schema`, `handoff schema`, `stack detect`, the read-only declaration views
 //! `af decl check|profile|stacks` (design §6 G-P15) and the registered `hook <name>` entry
 //! points (their bodies arrive with the boundary-hooks PR). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
@@ -20,6 +20,7 @@
 
 mod decl;
 mod host;
+mod stack;
 mod store;
 
 use std::ffi::OsString;
@@ -46,7 +47,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af host collect --host <h> [--exit-code N|--signal N] \
                      | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
-                     | af decl stacks";
+                     | af decl stacks | af stack detect [--json] [--max-depth N]";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
@@ -126,6 +127,7 @@ enum Command {
     Status,
     Schema(&'static str),
     Hook,
+    StackDetect(Vec<String>),
     Host(host::HostCommand),
 }
 
@@ -190,6 +192,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["status"] => Some(Command::Status),
         ["plan", "schema"] => Some(Command::Schema("plan-submit")),
         ["handoff", "schema"] => Some(Command::Schema("handoff")),
+        ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
         w if is_hook(w) => Some(Command::Hook),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
         _ => None,
@@ -690,6 +693,7 @@ fn run(command: &Command) -> Outcome {
         Command::Status => status(),
         Command::Schema(name) => schema(name),
         Command::Hook => hook(),
+        Command::StackDetect(args) => stack::detect_command(args),
         Command::Host(command) => host::run(command),
         other => Ok((stub(other), 0)),
     }
