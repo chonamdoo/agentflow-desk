@@ -176,14 +176,16 @@ CLAUDE_EVENT = {"PreToolUse": "pre_tool", "PostToolUse": "post_tool", "PostToolU
 
 
 def test_registered_capability_events_are_exactly_the_installed_hooks(af_bin: Path, tmp_path: Path):
-    """원장 #181 — 유지(등록·선언만으로 관측·전달을 주장하지 않는다) — 설계 §33.8 (3)·§33.1(2026-10-28, G46): `af host capabilities`의 `events.registered`는 설치기가 `.claude/settings.local.json`에 실제로 등록하는 이벤트 집합과 같고, 1a `inject_render.reinject_on`은 빈 목록이다(SessionStart 재주입은 1b `session-render`가 등록할 때 채운다)."""
+    """원장 #181 — 유지(등록·선언만으로 관측·전달을 주장하지 않는다) — 설계 §33.8 (3)·§33.1(2026-10-28, G46): `af host capabilities`의 `events.registered`는 설치기가 `.claude/settings.local.json`에 실제로 등록하는 이벤트 집합과 같고, `inject_render.reinject_on`은 등록된 SessionStart matcher와 같다(1a는 빈 목록, 1b `session-render`가 `compact|resume`을 등록하며 채운다, §33.10)."""
     rp = sh.setup(af_bin, tmp_path)
     settings = json.loads((rp.leader / ".claude" / "settings.local.json").read_text())
     installed = sorted(CLAUDE_EVENT[e] for e in settings["hooks"])
     (tmp_path / "caps").mkdir()
     claude = hc.capabilities(af_bin, tmp_path / "caps", "claude")
     assert sorted(claude["events"]["registered"]) == installed
-    assert claude["inject_render"]["reinject_on"] == []
+    # 1b `session-render` registers SessionStart compact|resume (§33.10).
+    [block] = settings["hooks"]["SessionStart"]
+    assert claude["inject_render"]["reinject_on"] == block["matcher"].split("|") == ["compact", "resume"]
 
 
 def test_binding_capabilities_gate_only_the_worker_role(af_bin: Path, tmp_path: Path):

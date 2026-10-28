@@ -381,7 +381,7 @@ def test_an_attached_skill_copy_that_breaks_its_pin_is_bundle_invalid(af_bin: Pa
 
 
 def test_a_submitted_render_is_recorded_only_after_the_hook_wrote_it(af_bin: Path, tmp_path: Path):
-    """원장 #181 — 유지(제출 관측은 완료 증거가 아니다) / #232 — 유지(owner 세션에만) — 설계 §33.1·§33.2(5)(2026-10-28): bind hook이 owner 세션에 render를 `additionalContext`로 실제로 써 낸 뒤에만 `.agent-flow-scratch/renders.jsonl`에 제출을 남기고, `continue`가 그것을 `render.submitted{invocation, attempt, channel: continue_context, bytes, sha256}` fact로 옮긴다 — `sha256`은 그 attempt `render.emitted.render_digest`와 같다; owner가 아닌 세션은 아무것도 내지 않으므로 제출도 0; `status` run 행 `render`는 `delivery`(산출 계획)·`submitted`(최신 제출 채널, 없으면 `none`)·`retention: unknown`을 투영한다."""
+    """원장 #181 — 유지(제출 관측은 완료 증거가 아니다) / #232 — 유지(owner 세션에만) — 설계 §33.1·§33.2(5)(2026-10-28): bind hook이 owner 세션에 render를 `additionalContext`로 실제로 써 낸 뒤에만 `.agent-flow-scratch/renders.jsonl`에 제출을 남기고, `continue`가 그것을 `render.submitted{invocation, attempt, channel: continue_context, bytes, sha256}` fact로 옮긴다 — `sha256`은 그 attempt `render.emitted.render_digest`와 같다; owner가 아닌 세션은 아무것도 내지 않으므로 제출도 0; `status` run 행 `render`는 `delivery`(산출 계획)·`submitted`(최신 제출 채널, 없으면 `none`)·`retention`(§33.10 — 제출 전 `unknown`, session-render 등록 설치에서 현재 세대 제출 뒤 `observed`)을 투영한다."""
     rp, run, ws = _real_work(af_bin, tmp_path)
     plain = sh.af(rp, "continue", "--run", run, cwd=ws)
     row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
@@ -405,7 +405,8 @@ def test_a_submitted_render_is_recorded_only_after_the_hook_wrote_it(af_bin: Pat
     sh.af(rp, "continue", "--run", run, cwd=ws)
     assert [r["type"] for r in sh.records(rp, run)].count("render.submitted") == 1  # collected once
     row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
-    assert row["render"] == {"delivery": "offered", "submitted": "continue_context", "retention": "unknown"}
+    # session-render is registered (§33.10): the submission of generation 0 is observed.
+    assert row["render"] == {"delivery": "offered", "submitted": "continue_context", "retention": "observed"}
 
 
 def test_render_prefix_is_identical_across_runs_with_the_same_treatment_and_spec_rev(af_bin: Path, tmp_path: Path):

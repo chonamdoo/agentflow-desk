@@ -1370,3 +1370,14 @@ v1 agent-flow 0.3.21 실사용에서 에이전트가 `agent-flow continue 2>&1 |
 - **bundle 사본**: SKILL.md는 `skill-<name>.md`, 추가 파일은 `skill-<name>.inject-<k>.md`(k = 1부터, 선언 순서)이고 prompt·SKILL.md와 같은 구성원 검사(`missing|mismatch → bundle_invalid`, `unreadable → io`)를 받는다.
 - **render P3**: 스킬 블록 안에서 SKILL.md 본문 뒤에 각 파일을 `<<<inject <name>/<path> <sha256> <bytes>>>` … `<<<end inject <name>/<path>>>` 블록으로 넣는다(바이트 그대로). inject가 없는 스킬의 출력 바이트는 바뀌지 않으므로 기존 golden render 코퍼스와 `render_format`(`two-layer/2`)은 그대로다.
 - **`requires_skills` 폐쇄**: 노드에 붙은 각 스킬의 `requires_skills`를 전이적으로 같은 노드에 붙인다(`attached_to.cause: dependency_of`, 이미 붙어 있으면 그대로; 순환은 한 번만). 의존 이름은 같은 해석 규칙(팀 선언·local·kit, shadow·lock)을 따른다. 개인 detach(`skills.local.yaml`·staging)가 뗀 이름이 폐쇄로 다시 붙는다면 조용히 무시하지 않고 rc 2 `skill_dependency`("<dep>는 <parent>가 요구한다")이고 아무것도 쓰지 않는다.
+
+### 33.10 1b `session-render` 구현 계약 (2026-10-28, #31)
+
+§20 1b의 hook 3종 중 `session-render`를 먼저 넣는다(comment-checker·stop-gate는 별도 PR). 1a의 hook 5종에 여섯째로 더해지며, 설치·무결성·capability가 같은 사실을 말한다.
+
+- **등록**: Claude `SessionStart`에 matcher `compact|resume` 한 block(`{"matcher": "compact|resume", "hooks": [session-render]}`). 등록 projection의 block에 matcher가 들어가며 hook integrity(P17)·receipt는 6종 기준이다. capability `events.registered`에 `session_start`가 들고 `inject_render.reinject_on = ["compact", "resume"]`이다(§33.8 (3)).
+- **HostEvent**: Claude `SessionStart` 페이로드의 `source`를 닫힌 값 `session_source ∈ {startup, resume, clear, compact}`(그 밖은 `null`)로 정규화한다. 표시·라우팅 전용이다.
+- **출력**: `session_source ∈ {compact, resume}`이고 호출 session_id가 활성 run 최신 attempt의 live owner binding이며 그 run이 `render`를 낼 상태일 때만, `af render --task`와 같은 재구성 바이트(현재 attempt·SPEC rev·plan rev — 옛 파일·토큰 재사용 없음)와 token 표지(§33.3)를 `hookSpecificOutput{hookEventName: "SessionStart", additionalContext}`로 낸다. 그 밖(`startup`·`clear`·`fork`·비owner·render 아닌 상태)은 출력 0이다. exit은 항상 0(post 계열 원칙)이다.
+- **기록**: stdout 쓰기 성공 뒤에만(§33.2 (5)) owner ws spool `renders.jsonl`에 `{event: "session_start", cause, session_id, render 필드|null}` 한 줄을 남긴다. render가 없어도 세대 사건은 남긴다. `continue`가 줄 순서대로 수집해 `session.generation{session_id, generation, cause, source: hook, line}`(그 session의 직전 세대 + 1; `line`은 `render.submitted.line`과 함께 수집 watermark)과, render가 있으면 `render.submitted{channel: session_render, generation}`을 기록한다. bind hook 제출(`continue_context`)의 `generation`은 수집 시점의 그 session 세대다.
+- **retention 투영**: `status` run 행 `render.retention`은 owner 세션의 현재 세대 g(그 session의 `session.generation` 개수)에 `generation == g`인 그 attempt의 `render.submitted`가 있고 `session-render`가 등록된 설치일 때만 `observed`, 그 밖은 `unknown`이다. "관측 시점까지"의 사실이며 이후 관측되지 않은 압축을 배제하지 않는다(§33.2 (1) 한계 그대로).
+- **비범위**: PreCompact 관측 hook·Codex/OMP 매핑·conformance 실측은 같은 1b의 후속 PR이다(#31). 새 사전 차단·Decision 입력·완료 조건은 없다.

@@ -681,7 +681,7 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     });
     if owner.as_ref().is_some_and(|o| o.session_id == session_id) && owner_live {
         // The owner's own call is idempotent; it gets the current render.
-        return owner_context(&dir, &run, &fresh, &ws_path);
+        return with_session(owner_context(&dir, &run, &fresh, &ws_path), &session_id);
     }
     if let Some(token) = &takeover_line {
         if !lifecycle.take_over || lifecycle.worktree.as_deref() != Some(ws_name.as_str()) {
@@ -742,7 +742,7 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         transcript_path: event.transcript_path.clone(),
     };
     match binding::append(&world.common, &new) {
-        Ok(()) => owner_context(&dir, &run, &fresh, &ws_path),
+        Ok(()) => with_session(owner_context(&dir, &run, &fresh, &ws_path), &new.session_id),
         Err(e) => fail(e),
     }
 }
@@ -751,10 +751,40 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
 /// in the ws spool only after the stdout write succeeded (§33.1·§33.2 (5)).
 struct Submission {
     ws: PathBuf,
-    invocation: String,
-    attempt: u64,
-    sha256: String,
-    bytes: u64,
+    /// `bind` (a `continue` PostToolUse) or `session_start` (§33.10).
+    event: &'static str,
+    channel: &'static str,
+    cause: Option<String>,
+    session_id: Option<String>,
+    /// `(invocation, attempt, sha256, bytes)` of the handed render; `None`
+    /// for a SessionStart that rendered nothing (the generation still counts).
+    render: Option<(String, u64, String, u64)>,
+}
+
+impl Submission {
+    fn line(&self) -> Vec<u8> {
+        let (invocation, attempt, sha256, bytes) = match &self.render {
+            Some((i, a, s, b)) => (json!(i), json!(a), json!(s), json!(b)),
+            None => (Value::Null, Value::Null, Value::Null, Value::Null),
+        };
+        let mut out = serde_json::to_vec(&json!({
+            "schema": 1, "event": self.event, "channel": self.channel, "cause": self.cause,
+            "session_id": self.session_id, "invocation": invocation, "attempt": attempt,
+            "bytes": bytes, "sha256": sha256, "generation": null,
+        }))
+        .expect("serialises");
+        out.push(b'\n');
+        out
+    }
+
+    fn record(&self) {
+        if let Err(e) = spool::append_named(&self.ws, spool::RENDERS, &self.line()) {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "af hook: render submission not recorded: {e}"
+            );
+        }
+    }
 }
 
 thread_local! {
@@ -775,19 +805,77 @@ fn emit_submitted(stdout: &str) -> bool {
     {
         return true; // written nothing we can vouch for: no submission
     }
-    let line = serde_json::json!({
-        "schema": 1, "channel": "continue_context", "invocation": sub.invocation,
-        "attempt": sub.attempt, "bytes": sub.bytes, "sha256": sub.sha256, "generation": null,
-    });
-    let mut bytes = serde_json::to_vec(&line).expect("serialises");
-    bytes.push(b'\n');
-    if let Err(e) = spool::append_named(&sub.ws, spool::RENDERS, &bytes) {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "af hook bind-host-worktree: render submission not recorded: {e}"
-        );
-    }
+    sub.record();
     true
+}
+
+/// Name the session a pending bind submission belongs to (its context
+/// generation is counted per session, §33.10).
+fn with_session(verdict: Verdict, session_id: &str) -> Verdict {
+    SUBMISSION.with(|s| {
+        if let Some(sub) = s.borrow_mut().as_mut() {
+            sub.session_id = Some(session_id.to_owned());
+        }
+    });
+    verdict
+}
+
+/// 1b `session-render` (§33.2 (3)·§33.10): SessionStart `compact|resume` of
+/// the live owner session of the latest attempt re-injects the render of
+/// the current state; every other source or session gets nothing. The
+/// generation event is recorded whether or not a render was handed over.
+fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
+    if event.event != EventKind::SessionStart {
+        return Verdict::Allow;
+    }
+    let Some(cause) = event
+        .session_source
+        .as_deref()
+        .filter(|s| matches!(*s, "compact" | "resume"))
+    else {
+        return Verdict::Allow;
+    };
+    let Session::Bound(b) = session(world, host, event) else {
+        return Verdict::Allow;
+    };
+    let Ok(dir) = RunDir::open(&world.common, &b.run) else {
+        return Verdict::Allow;
+    };
+    let Ok(read) = dir.read_ledger().map(|bytes| af_core::read(&bytes, &b.run)) else {
+        return Verdict::Allow;
+    };
+    if read.error.is_some() || binding::ended(&read.ledger.records) {
+        return Verdict::Allow;
+    }
+    let records = read.ledger.records;
+    if binding::latest_attempt(&records).attempt != b.attempt {
+        return Verdict::Allow;
+    }
+    let ws = canonical(Path::new(&b.checkout));
+    let verdict = owner_context(&dir, &b.run, &records, &ws);
+    let pending = SUBMISSION.with(|s| match s.borrow_mut().as_mut() {
+        Some(sub) => {
+            sub.event = "session_start";
+            sub.channel = "session_render";
+            sub.cause = Some(cause.to_owned());
+            sub.session_id = Some(b.session_id.clone());
+            true
+        }
+        None => false,
+    });
+    if !pending {
+        // Nothing to hand over (not a render state): the generation still rose.
+        Submission {
+            ws,
+            event: "session_start",
+            channel: "session_render",
+            cause: Some(cause.to_owned()),
+            session_id: Some(b.session_id.clone()),
+            render: None,
+        }
+        .record();
+    }
+    verdict
 }
 
 /// The marker pair around the attempt-token line after the render bytes
@@ -831,10 +919,16 @@ fn owner_context(dir: &RunDir, run: &str, records: &[Record], ws: &Path) -> Verd
         SUBMISSION.with(|s| {
             *s.borrow_mut() = Some(Submission {
                 ws: ws.to_path_buf(),
-                invocation,
-                attempt: reserved.attempt,
-                sha256: af_core::ledger::sha256_hex(bytes.as_bytes()),
-                bytes: bytes.len() as u64,
+                event: "bind",
+                channel: "continue_context",
+                cause: None,
+                session_id: None,
+                render: Some((
+                    invocation,
+                    reserved.attempt,
+                    af_core::ledger::sha256_hex(bytes.as_bytes()),
+                    bytes.len() as u64,
+                )),
             });
         });
     }
@@ -1092,6 +1186,7 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         "guard-host-worktree" => guard(&world, host, &event),
         "bind-host-worktree" => bind(&world, host, &event),
         "worktree-tripwire" => tripwire(&world, host, &event),
+        "session-render" => session_render(&world, host, &event),
         "spool-command-run" => {
             if let Err(why) = spool_hook(&world, host, &event) {
                 let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");

@@ -19,41 +19,61 @@ pub struct ManagedHook {
     pub events: &'static [&'static str],
     /// The hook takes `--host claude` (the recorders bound to a host, #328).
     pub host_flag: bool,
+    /// The block `matcher` (SessionStart sources, §33.10); `None` = none.
+    pub matcher: Option<&'static str>,
 }
 
 const PRE: &[&str] = &["PreToolUse"];
 const POST: &[&str] = &["PostToolUse", "PostToolUseFailure"];
+const SESSION_START: &[&str] = &["SessionStart"];
 
-/// The five 1a hooks (packaging r1 §4.5), sorted by name.
-pub const HOOKS: [ManagedHook; 5] = [
+/// The five 1a hooks (packaging r1 §4.5) and 1b `session-render` (§33.10),
+/// sorted by name.
+pub const HOOKS: [ManagedHook; 6] = [
     ManagedHook {
         name: "bind-host-worktree",
         events: POST,
         host_flag: true,
+        matcher: None,
     },
     ManagedHook {
         name: "guard-host-worktree",
         events: PRE,
         host_flag: false,
+        matcher: None,
     },
     ManagedHook {
         name: "guard-protected-branch",
         events: PRE,
         host_flag: false,
+        matcher: None,
+    },
+    ManagedHook {
+        name: "session-render",
+        events: SESSION_START,
+        host_flag: true,
+        matcher: Some("compact|resume"),
     },
     ManagedHook {
         name: "spool-command-run",
         events: POST,
         host_flag: true,
+        matcher: None,
     },
     ManagedHook {
         name: "worktree-tripwire",
         events: POST,
         host_flag: false,
+        matcher: None,
     },
 ];
 
-const EVENT_ORDER: [&str; 3] = ["PreToolUse", "PostToolUse", "PostToolUseFailure"];
+const EVENT_ORDER: [&str; 4] = [
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "SessionStart",
+];
 
 /// POSIX shell quoting (the same output as Python's `shlex.quote`).
 pub fn shell_quote(word: &str) -> String {
@@ -186,10 +206,14 @@ pub fn expected_projection(binary: &Path, enabled: bool) -> Vec<Value> {
     if enabled {
         for hook in &HOOKS {
             for event in hook.events {
+                let block = match hook.matcher {
+                    Some(m) => json!({"matcher": m}),
+                    None => json!({}),
+                };
                 out.push(json!({
                     "file": SETTINGS,
                     "event": event,
-                    "block": {},
+                    "block": block,
                     "hook": {"type": "command", "command": command(binary, hook)},
                 }));
             }
@@ -253,9 +277,16 @@ pub fn merge(existing: Option<Value>, binary: &Path, enabled: bool) -> Result<Va
             let list = hooks
                 .entry(event.to_owned())
                 .or_insert_with(|| Value::Array(Vec::new()));
-            list.as_array_mut()
-                .expect("checked above")
-                .push(json!({"hooks": entries}));
+            // One block per event; a SessionStart block carries its matcher.
+            let matcher = HOOKS
+                .iter()
+                .find(|h| h.events.contains(&event))
+                .and_then(|h| h.matcher);
+            let block = match matcher {
+                Some(m) => json!({"matcher": m, "hooks": entries}),
+                None => json!({"hooks": entries}),
+            };
+            list.as_array_mut().expect("checked above").push(block);
         }
     }
     if had_hooks || !hooks.is_empty() {

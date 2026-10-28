@@ -445,21 +445,26 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
     Ok(Some(payload))
 }
 
-/// Move the bind hook's render submissions (`<ws>/.agent-flow-scratch/
-/// renders.jsonl`, §33.1) into `render.submitted` facts. Lines are
-/// untrusted routing data: only one naming a recorded `render.emitted` of
-/// its attempt is kept, each line once (`line` is the watermark).
+/// Move the hook spool `<ws>/.agent-flow-scratch/renders.jsonl` into facts
+/// (§33.1·§33.10): a SessionStart line is a `session.generation` (the
+/// session's previous generation + 1), and any line naming a recorded
+/// `render.emitted` of its attempt is a `render.submitted` stamped with the
+/// session's generation at that point. Lines are untrusted routing data;
+/// each is taken once (`line` on both facts is the
+/// watermark — every fact records its spool line index).
 fn collect_submissions(l: &mut impl Ledger, ws: &Path) -> Result<usize, Fail> {
     let path = ws.join(".agent-flow-scratch").join("renders.jsonl");
     let bytes = match af_install::fsutil::read_regular(&path) {
         Ok(Some(bytes)) => bytes,
         _ => return Ok(0),
     };
+    // The watermark: the spool line index every collected fact records.
     let next_line = l
         .records()
         .iter()
         .filter_map(|r| match &r.payload {
             Payload::RenderSubmitted(s) => Some(s.line + 1),
+            Payload::SessionGeneration(g) => Some(g.line + 1),
             _ => None,
         })
         .max()
@@ -473,7 +478,45 @@ fn collect_submissions(l: &mut impl Ledger, ws: &Path) -> Result<usize, Fail> {
         let Ok(v) = serde_json::from_slice::<Value>(text) else {
             continue;
         };
-        let (Some(invocation), Some(attempt), Some(bytes), Some(sha)) = (
+        if v["schema"] != 1 {
+            continue;
+        }
+        let session = v["session_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256);
+        let generation_of = |records: &[Record], session: Option<&str>| -> u64 {
+            session.map_or(0, |id| {
+                records
+                    .iter()
+                    .filter(|r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == id))
+                    .count() as u64
+            })
+        };
+        let (channel, start) = match (v["event"].as_str(), v["channel"].as_str()) {
+            (None | Some("bind"), Some("continue_context")) => ("continue_context", false),
+            (Some("session_start"), Some("session_render")) => ("session_render", true),
+            _ => continue,
+        };
+        if start {
+            let (Some(id), Some(cause)) = (
+                session,
+                v["cause"]
+                    .as_str()
+                    .filter(|c| matches!(*c, "compact" | "resume")),
+            ) else {
+                continue;
+            };
+            let generation = generation_of(l.records(), Some(id)) + 1;
+            l.push(rec(
+                "session.generation",
+                json!({"session_id": id, "generation": generation, "cause": cause, "source": "hook",
+                       "line": index}),
+                None,
+                None,
+            ))?;
+            added += 1;
+        }
+        let (Some(invocation), Some(attempt), Some(size), Some(sha)) = (
             v["invocation"].as_str(),
             v["attempt"].as_u64(),
             v["bytes"].as_u64(),
@@ -481,11 +524,7 @@ fn collect_submissions(l: &mut impl Ledger, ws: &Path) -> Result<usize, Fail> {
         ) else {
             continue;
         };
-        if v["schema"] != 1
-            || v["channel"] != "continue_context"
-            || sha.len() != 64
-            || !sha.bytes().all(|b| b.is_ascii_hexdigit())
-        {
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
             continue;
         }
         let task = l.records().iter().find_map(|r| match &r.payload {
@@ -499,10 +538,11 @@ fn collect_submissions(l: &mut impl Ledger, ws: &Path) -> Result<usize, Fail> {
         let Some(task) = task else {
             continue;
         };
+        let generation = generation_of(l.records(), session);
         l.push(rec(
             "render.submitted",
-            json!({"invocation": invocation, "attempt": attempt, "channel": "continue_context",
-                   "bytes": bytes, "sha256": sha, "generation": null, "line": index}),
+            json!({"invocation": invocation, "attempt": attempt, "channel": channel,
+                   "bytes": size, "sha256": sha, "generation": generation, "line": index}),
             Some(&task),
             Some(attempt),
         ))?;

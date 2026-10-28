@@ -1164,15 +1164,49 @@ fn layout(path: &Path, leader: &Path, state: Option<&Path>) -> &'static str {
 /// G46): a projection of the binding log under the hook's own liveness
 /// rule. Display only — never a `next()` input (INV-1).
 fn binding_state(common: &Path, leader: &Path, run: &str, records: &[Record]) -> &'static str {
+    if owner_session(common, leader, run, records).is_some() {
+        "bound"
+    } else {
+        "unbound"
+    }
+}
+
+/// The session id of the live owner binding of the run's current attempt.
+fn owner_session(common: &Path, leader: &Path, run: &str, records: &[Record]) -> Option<String> {
     let all = af_boundary::binding::read_run(common, run);
     let claim = claim::exists(leader, run);
     let attempt = af_boundary::binding::latest_attempt(records).attempt;
-    let bound = all.iter().any(|b| {
-        b.run == run
-            && b.attempt == attempt
-            && af_boundary::binding::not_live(b, Some(records), claim, common, &all).is_none()
+    all.iter()
+        .find(|b| {
+            b.run == run
+                && b.attempt == attempt
+                && af_boundary::binding::not_live(b, Some(records), claim, common, &all).is_none()
+        })
+        .map(|b| b.session_id.clone())
+}
+
+/// `render.retention` (§33.10): `observed` only when `session-render` is
+/// registered and the current attempt has a submission in the owner
+/// session's current context generation; `unknown` otherwise. A snapshot
+/// of what was observed — an unobserved later compaction is not excluded.
+fn retention(common: &Path, leader: &Path, run: &str, records: &[Record]) -> &'static str {
+    let registered = matches!(
+        af_install::self_installation(),
+        Some(af_install::kitjson::Installed::Present(r)) if r.value["managed_hooks"].get("session-render").is_some()
+    );
+    let Some(owner) = owner_session(common, leader, run, records).filter(|_| registered) else {
+        return "unknown";
+    };
+    let generation = records
+        .iter()
+        .filter(|r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == owner))
+        .count() as u64;
+    let attempt = af_boundary::binding::latest_attempt(records).attempt;
+    let observed = records.iter().any(|r| {
+        matches!(&r.payload, Payload::RenderSubmitted(s)
+            if s.attempt == Some(attempt) && s.generation == Some(generation))
     });
-    if bound { "bound" } else { "unbound" }
+    if observed { "observed" } else { "unknown" }
 }
 
 fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
@@ -1260,7 +1294,7 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         Some(delivery) => json!({
             "delivery": delivery,
             "submitted": submitted.unwrap_or_else(|| json!("none")),
-            "retention": "unknown",
+            "retention": retention(&w.common, &w.leader, &view.run, records),
         }),
     };
     row["elapsed"] = project::elapsed(records);

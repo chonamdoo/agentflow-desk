@@ -142,11 +142,13 @@ const SELF_HANDLED: [&str; 7] = [
 /// Commands that still run here when the installation does not verify.
 const RECOVERY: [&str; 2] = ["status", "abort"];
 
-/// The hook names registered by `install` (packaging r1 §4.5, 1a).
-const HOOK_NAMES: [&str; 5] = [
+/// The hook names registered by `install` (packaging r1 §4.5, 1a; 1b
+/// `session-render`, §33.10).
+const HOOK_NAMES: [&str; 6] = [
     "bind-host-worktree",
     "guard-host-worktree",
     "guard-protected-branch",
+    "session-render",
     "spool-command-run",
     "worktree-tripwire",
 ];

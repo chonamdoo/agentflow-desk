@@ -110,7 +110,7 @@ SKILL_MD = ".agent-flow/skills/agent-flow/SKILL.md"
 GENERIC = ".agent-flow/profiles/generic.yaml"
 TEMPLATE = ".agent-flow/templates/_shared/review/correctness.md"
 HOOK_NAMES = ("bind-host-worktree", "guard-host-worktree", "guard-protected-branch",
-              "spool-command-run", "worktree-tripwire")
+              "session-render", "spool-command-run", "worktree-tripwire")  # + 1b session-render (§33.10)
 
 
 @pytest.fixture

@@ -1,0 +1,114 @@
+"""1b `session-render` (design §33.2 (3)·§33.10, agentFlow#31).
+
+SessionStart `compact|resume` of the owner session re-injects the current
+render, rebuilt from pin bundle + ledger + controller snapshots; every other
+source and every other session gets nothing. The submission and the context
+generation are recorded only after the hook wrote its output.
+"""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+import boundary_helpers as bh
+import start_helpers as sh
+
+
+def _session_start(rp, ws: Path, session: str, source: str):
+    payload = {"session_id": session, "cwd": str(ws), "hook_event_name": "SessionStart",
+               "source": source, "transcript_path": str(rp.tmp / "transcript.jsonl")}
+    return bh.hook(rp, "session-render", payload, cwd=ws)
+
+
+def _owned_work(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
+    assert owner.returncode == 0, owner.stderr
+    return rp, run, ws
+
+
+def test_session_render_is_registered_for_compact_and_resume_only(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(등록 사실과 선언이 같다) — 설계 §33.10·§33.8 (3)(2026-10-28): 설치기는 Claude `SessionStart`에 matcher `compact|resume`로 `session-render`를 등록하고, capability `events.registered`에 `session_start`, `inject_render.reinject_on == ["compact", "resume"]`이다."""
+    rp = sh.setup(af_bin, tmp_path)
+    settings = json.loads((rp.leader / ".claude" / "settings.local.json").read_text())
+    [block] = settings["hooks"]["SessionStart"]
+    assert block["matcher"] == "compact|resume"
+    assert [h["command"].split()[2] for h in block["hooks"]] == ["session-render"]
+    import host_cli as hc
+    (tmp_path / "caps").mkdir()
+    caps = hc.capabilities(af_bin, tmp_path / "caps", "claude")
+    assert "session_start" in caps["events"]["registered"]
+    assert caps["inject_render"]["reinject_on"] == ["compact", "resume"]
+
+
+@pytest.mark.parametrize("source", ["compact", "resume"])
+def test_the_owner_session_gets_the_current_render_after_compact_or_resume(af_bin: Path, tmp_path: Path, source: str):
+    """원장 #232 — 유지(token·render는 최신 attempt의 owner 세션에만) / #223 — 유지(필수 내용 전달) — 설계 §33.2 (2)(3)·§33.10(2026-10-28): owner 세션의 SessionStart `compact|resume`은 `af render --task`와 같은 재구성 바이트와 token 표지를 `SessionStart` `additionalContext`로 받는다; 쓰기 뒤 spool에 남은 사건을 `continue`가 `session.generation{generation: 1, cause}`와 `render.submitted{channel: session_render, generation: 1}`로 옮기고, `status` `render.retention`은 `observed`다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    token = sh.attempt_token(rp, run)
+    expected = sh.af(rp, "render", "--task", "t1", "--run", run, extra_env={"AF_ATTEMPT_TOKEN": token}).stdout
+    result = _session_start(rp, ws, "sess-owner", source)
+    assert result.returncode == 0, result.stderr
+    output = json.loads(result.stdout)["hookSpecificOutput"]
+    assert output["hookEventName"] == "SessionStart"
+    context = output["additionalContext"]
+    assert context.startswith(expected) and f"AF_ATTEMPT_TOKEN={token}" in context
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    records = sh.records(rp, run)
+    [generation] = [r["payload"] for r in records if r["type"] == "session.generation"]
+    line = generation.pop("line")
+    assert generation == {"session_id": "sess-owner", "generation": 1, "cause": source, "source": "hook"}
+    assert line == 1  # the bind submission is line 0
+    submitted = [r["payload"] for r in records if r["type"] == "render.submitted"]
+    assert [s["channel"] for s in submitted] == ["continue_context", "session_render"]
+    assert [s["generation"] for s in submitted] == [0, 1]
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    assert row["render"]["retention"] == "observed" and row["render"]["submitted"] == "session_render"
+
+
+def test_retention_is_unknown_after_a_generation_without_a_submission(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지 — 설계 §33.1·§33.2 (1)(2026-10-28): 세대가 올랐는데 그 세대의 제출이 없으면 `retention`은 `unknown`이다 — render가 아닌 상태의 compact는 세대만 올리고 제출을 남기지 않는다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    assert row["render"]["retention"] == "observed"  # the bind submission is generation 0
+    spool = ws / ".agent-flow-scratch" / "renders.jsonl"
+    spool.write_text(spool.read_text() + json.dumps({"schema": 1, "event": "session_start", "channel": "session_render",
+                                                    "cause": "compact", "session_id": "sess-owner",
+                                                    "invocation": None, "attempt": None, "bytes": None,
+                                                    "sha256": None, "generation": None}) + "\n")
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    assert row["render"]["retention"] == "unknown"
+
+
+@pytest.mark.parametrize(("session", "source"), [
+    pytest.param("sess-owner", "startup", id="startup"),
+    pytest.param("sess-owner", "clear", id="clear"),
+    pytest.param("sess-other", "compact", id="other_session"),
+    pytest.param("sess-owner", "bogus", id="unknown_source"),
+])
+def test_no_render_for_startup_clear_or_another_session(af_bin: Path, tmp_path: Path, session: str, source: str):
+    """원장 #232·#344 — 유지(owner가 아닌 세션·새 세션에 author render 없음) — 설계 §33.2 (3)·§33.10(2026-10-28): `startup`·`clear`(새 session_id라 binding·token이 없다)·다른 세션·모르는 source는 출력 0·exit 0이고 spool에 아무것도 남기지 않는다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    spool = ws / ".agent-flow-scratch" / "renders.jsonl"
+    before = spool.read_text()
+    result = _session_start(rp, ws, session, source)
+    assert (result.returncode, result.stdout) == (0, ""), result.stderr
+    assert spool.read_text() == before
+
+
+def test_a_taken_over_session_gets_nothing_on_compact(af_bin: Path, tmp_path: Path):
+    """원장 #86 — 유지(소유 이전은 take-over 회전으로만, 옛 세션은 render·token을 얻지 못한다) — 설계 §33.2 (2)(2026-10-28): take-over 뒤 옛 owner 세션의 compact에는 옛 attempt의 본문·token을 다시 내지 않는다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    take = sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", cwd=rp.leader)
+    assert take.returncode == 0, take.stdout + take.stderr
+    result = _session_start(rp, ws, "sess-owner", "compact")
+    assert (result.returncode, result.stdout) == (0, ""), result.stderr

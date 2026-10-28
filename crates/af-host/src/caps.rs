@@ -227,11 +227,13 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
                         skill_links: Vec::new(),
                     }],
                     Events {
-                        // 1a install-min: the five hooks on these three events.
+                        // install: the five 1a hooks on these three events
+                        // plus 1b `session-render` on SessionStart (§33.10).
                         registered: vec![
                             EventKind::PreTool,
                             EventKind::PostTool,
                             EventKind::PostToolFailure,
+                            EventKind::SessionStart,
                         ],
                         declared: vec![
                             EventKind::PreTool,
@@ -249,9 +251,8 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
                     InjectRender {
                         placement: Placement::UserMessage,
                         max_bytes: None,
-                        // 1b `session-render` registers SessionStart
-                        // `compact|resume` and fills this (§33.2 (3)).
-                        reinject_on: Vec::new(),
+                        // 1b `session-render` on SessionStart (§33.2 (3)).
+                        reinject_on: vec!["compact", "resume"],
                     },
                     Vec::new(),
                 )

@@ -1207,6 +1207,34 @@ pub enum Delivery {
     Offered,
 }
 
+/// §33.2 (1)·§33.10 `session.generation`: a host session's context was
+/// rebuilt (SessionStart `compact|resume` observed by `session-render`).
+/// Ownership and task state never follow from it; never a `next()` input.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGeneration {
+    pub session_id: String,
+    pub generation: u64,
+    pub cause: GenerationCause,
+    pub source: GenerationSource,
+    /// The ws spool line it was collected from (the collection watermark).
+    pub line: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationCause {
+    Compact,
+    Resume,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationSource {
+    Hook,
+    Transcript,
+}
+
 /// §33.1 (2026-10-28) `render.submitted`: a channel handed the render
 /// bytes of an attempt to the host (the bind hook after its stdout write,
 /// a launcher after its argv/stdin write). Collected by `continue` from the
@@ -1511,6 +1539,7 @@ pub enum Payload {
     BundlePinned(BundlePinned),
     RenderEmitted(RenderEmitted),
     RenderSubmitted(RenderSubmitted),
+    SessionGeneration(SessionGeneration),
     ProviderError(ProviderError),
     CostCall(CostCall),
     LeaderObserved(LeaderObserved),
@@ -1587,6 +1616,7 @@ record_types! {
     "bundle.pinned" => BundlePinned,
     "render.emitted" => RenderEmitted,
     "render.submitted" => RenderSubmitted,
+    "session.generation" => SessionGeneration,
     "provider.error" => ProviderError,
     "cost.call" => CostCall,
     "leader.observed" => LeaderObserved,

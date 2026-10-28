@@ -72,6 +72,18 @@ pub fn decision_out(host: Host, event: EventKind, verdict: &Verdict) -> HookOutp
             },
             stderr: String::new(),
         },
+        (EventKind::SessionStart, Verdict::Context(text)) => HookOutput {
+            exit_code: 0,
+            stdout: {
+                let mut line = serde_json::to_string(&serde_json::json!({
+                    "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}
+                }))
+                .expect("serialises");
+                line.push('\n');
+                line
+            },
+            stderr: String::new(),
+        },
         (
             EventKind::PostTool | EventKind::PostToolFailure,
             Verdict::BindFailed(reason) | Verdict::LeaderChanged(reason),
@@ -164,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn context_is_additional_context_on_post_tool_only() {
+    fn context_is_additional_context_on_post_tool_and_session_start_only() {
         let verdict = Verdict::Context("render\nAF_ATTEMPT_TOKEN=x".to_owned());
         let out = decision_out(Host::Claude, EventKind::PostTool, &verdict);
         assert_eq!(out.exit_code, 0);
@@ -175,7 +187,15 @@ mod tests {
             "render\nAF_ATTEMPT_TOKEN=x"
         );
         assert!(!out.stdout.contains("updatedInput"));
-        for event in EVENTS.into_iter().filter(|e| *e != EventKind::PostTool) {
+        // §33.10: SessionStart carries the same context under its own name.
+        let start = decision_out(Host::Claude, EventKind::SessionStart, &verdict);
+        let value: serde_json::Value = serde_json::from_str(&start.stdout).expect("json");
+        assert_eq!(value["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert_eq!(start.exit_code, 0);
+        for event in EVENTS
+            .into_iter()
+            .filter(|e| !matches!(e, EventKind::PostTool | EventKind::SessionStart))
+        {
             assert_eq!(
                 decision_out(Host::Claude, event, &verdict),
                 silent(),
