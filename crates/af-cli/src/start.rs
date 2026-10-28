@@ -1113,6 +1113,7 @@ struct Source {
     locked: bool,
     shadowable: bool,
     shadows: Vec<String>,
+    manifest: Manifest,
 }
 
 fn team_entry<'a>(decls: &'a Decls, name: &str) -> Option<&'a Value> {
@@ -1184,7 +1185,7 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<Source> {
             });
         }
         let dir = ctx.leader.join(entry["path"].as_str().unwrap_or(""));
-        manifest_supported(name, &dir)?;
+        let manifest = load_manifest(name, &SkillHome::Dir(&dir))?;
         return Ok(Source {
             tier: "local",
             bytes: read(&dir.join("SKILL.md"))?,
@@ -1192,6 +1193,7 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<Source> {
             locked,
             shadowable,
             shadows,
+            manifest,
         });
     }
     if let Some(entry) = team
@@ -1211,7 +1213,7 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<Source> {
             ));
         }
         let dir = ctx.leader.join(entry["path"].as_str().unwrap_or(""));
-        manifest_supported(name, &dir)?;
+        let manifest = load_manifest(name, &SkillHome::Dir(&dir))?;
         return Ok(Source {
             tier: "project",
             bytes: read(&dir.join("SKILL.md"))?,
@@ -1219,6 +1221,7 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<Source> {
             locked,
             shadowable,
             shadows: Vec::new(),
+            manifest,
         });
     }
     match af_install::asset_bytes(&format!("skills/{name}/SKILL.md")) {
@@ -1229,6 +1232,7 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<Source> {
             locked,
             shadowable,
             shadows: Vec::new(),
+            manifest: load_manifest(name, &SkillHome::Kit)?,
         }),
         None => Err(refuse(
             "unknown_skill",
@@ -1239,63 +1243,110 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<Source> {
     }
 }
 
-/// A skill's `manifest.yaml` may only declare what this stage applies
-/// (§11 R14, §33.3 2026-10-28): an `inject` list beyond `SKILL.md` or any
-/// `requires_skills` would be attached without its files or dependencies,
-/// so it is refused instead of silently dropped.
-fn manifest_supported(name: &str, dir: &Path) -> R<()> {
-    let path = dir.join("manifest.yaml");
-    let mut bytes = Vec::new();
-    match af_install::fsutil::open_nofollow(&path) {
-        Ok(mut f) => {
-            f.read_to_end(&mut bytes).map_err(|e| {
-                refuse(
-                    "unsupported_manifest",
-                    format!("skill {name}: {}: {e}", path.display()),
-                )
-            })?;
+/// What a skill's `manifest.yaml` asks of the render (§11 R14, §33.9):
+/// the `inject` files beyond SKILL.md, as read now, and `requires_skills`.
+#[derive(Default)]
+struct Manifest {
+    inject: Vec<(String, Vec<u8>)>,
+    requires: Vec<String>,
+}
+
+/// Where a skill's files are: a leader directory or the kit assets.
+enum SkillHome<'a> {
+    Dir(&'a Path),
+    Kit,
+}
+
+fn manifest_refusal(name: &str, why: impl std::fmt::Display) -> Refusal {
+    refuse(
+        "unsupported_manifest",
+        format!("skill {name}: manifest.yaml {why} — nothing was written"),
+    )
+}
+
+/// The manifest of skill `name` (absent = nothing to inject or require).
+/// Every `inject` path stays inside the skill directory and names a
+/// regular file; a manifest this stage cannot apply exactly is refused
+/// before genesis, never dropped (§33.3·§33.9).
+fn load_manifest(name: &str, home: &SkillHome<'_>) -> R<Manifest> {
+    let bytes = match home {
+        SkillHome::Kit => match af_install::asset_bytes(&format!("skills/{name}/manifest.yaml")) {
+            Some(b) => b.to_vec(),
+            None => return Ok(Manifest::default()),
+        },
+        SkillHome::Dir(dir) => match af_install::fsutil::read_regular(&dir.join("manifest.yaml")) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(Manifest::default()),
+            Err(e) => return Err(manifest_refusal(name, e)),
+        },
+    };
+    let doc = af_decl::yaml::load(&bytes, &format!("skill {name} manifest.yaml"), 0)
+        .map_err(|e| manifest_refusal(name, e))?
+        .to_json();
+    let strings = |key: &str| -> R<Vec<String>> {
+        match &doc[key] {
+            Value::Null => Ok(Vec::new()),
+            Value::Array(items) => items
+                .iter()
+                .map(|v| {
+                    v.as_str().map(str::to_owned).ok_or_else(|| {
+                        manifest_refusal(name, format_args!("{key} has a non-string entry"))
+                    })
+                })
+                .collect(),
+            _ => Err(manifest_refusal(name, format_args!("{key} is not a list"))),
         }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => {
-            return Err(refuse(
-                "unsupported_manifest",
-                format!("skill {name}: {}: {e}", path.display()),
+    };
+    let mut manifest = Manifest::default();
+    for path in strings("inject")? {
+        if path == "SKILL.md" || manifest.inject.iter().any(|(p, _)| *p == path) {
+            continue;
+        }
+        let rel = Path::new(&path);
+        if path.is_empty()
+            || rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(manifest_refusal(
+                name,
+                format_args!("inject path {path:?} leaves the skill directory"),
             ));
         }
+        let body = match home {
+            SkillHome::Kit => {
+                af_install::asset_bytes(&format!("skills/{name}/{path}")).map(<[u8]>::to_vec)
+            }
+            SkillHome::Dir(dir) => af_install::fsutil::read_regular(&dir.join(rel))
+                .map_err(|e| manifest_refusal(name, format_args!("inject {path}: {e}")))?,
+        };
+        let Some(body) = body else {
+            return Err(manifest_refusal(
+                name,
+                format_args!("inject file {path:?} does not exist (or is not a regular file)"),
+            ));
+        };
+        plain_text(&format!("skill {name} inject {path}"), &body)?;
+        manifest.inject.push((path, body));
     }
-    let label = path.display().to_string();
-    let doc = af_decl::yaml::load(&bytes, &label, 0)
-        .map_err(|e| refuse("unsupported_manifest", format!("skill {name}: {e}")))?
-        .to_json();
-    let inject_ok = match &doc["inject"] {
-        Value::Null => true,
-        Value::Array(a) => a.is_empty() || (a.len() == 1 && a[0] == "SKILL.md"),
-        _ => false,
-    };
-    let requires_ok = match &doc["requires_skills"] {
-        Value::Null => true,
-        Value::Array(a) => a.is_empty(),
-        _ => false,
-    };
-    if inject_ok && requires_ok {
-        return Ok(());
+    for dep in strings("requires_skills")? {
+        let ok = !dep.is_empty()
+            && dep.len() <= 64
+            && dep
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !ok {
+            return Err(manifest_refusal(
+                name,
+                format_args!("requires_skills name {dep:?} must match [a-z0-9-]{{1,64}}"),
+            ));
+        }
+        if !manifest.requires.contains(&dep) {
+            manifest.requires.push(dep);
+        }
     }
-    Err(refuse(
-        "unsupported_manifest",
-        format!(
-            "skill {name}: manifest.yaml declares {} — this stage injects SKILL.md only and does not \
-             attach dependent skills, so the skill would reach the model without them; nothing was \
-             written",
-            [
-                (!inject_ok).then_some("inject"),
-                (!requires_ok).then_some("requires_skills")
-            ]
-            .into_iter()
-            .flatten()
-            .collect::<Vec<_>>()
-            .join(" and ")
-        ),
-    ))
+    Ok(manifest)
 }
 
 /// A render input is plain UTF-8 text (§33.3, 2026-10-28): no invalid
@@ -1398,6 +1449,10 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
             }
         }
     }
+    // Personal detaches, by (node, name): a dependency closure that would
+    // re-attach one of them is refused, not silently overridden (§33.9).
+    let mut detached: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
     let mut staged: Vec<&Value> = decls.skills_staging.iter().collect();
     staged.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
     for entry in &staged {
@@ -1411,6 +1466,7 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
                     personal_detach(decls, list, name)?;
                     list.retain(|(n, _)| n != name);
                 }
+                detached.insert((node.to_owned(), name.to_owned()));
             }
             _ => {}
         }
@@ -1430,40 +1486,86 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
                 {
                     personal_detach(decls, list, name)?;
                     list.retain(|(n, _)| n != name);
+                    detached.insert((node.clone(), name.to_owned()));
                 }
             }
         }
     }
     nodes.retain(|_, list| !list.is_empty());
+    // Resolve every attached skill once, then close each node over
+    // `requires_skills` (§33.9): dependencies join the same node, in order.
+    let mut sources: BTreeMap<String, Source> = BTreeMap::new();
+    for (node, list) in nodes.iter_mut() {
+        let mut i = 0;
+        while i < list.len() {
+            let name = list[i].0.clone();
+            if !sources.contains_key(&name) {
+                let src = skill_source(ctx, decls, &name)?;
+                plain_text(&format!("skill {name}"), &src.bytes)?;
+                sources.insert(name.clone(), src);
+            }
+            for dep in sources[&name].manifest.requires.clone() {
+                if list.iter().any(|(n, _)| *n == dep) {
+                    continue;
+                }
+                if detached.contains(&(node.clone(), dep.clone())) {
+                    return Err(refuse(
+                        "skill_dependency",
+                        format!(
+                            "skill {dep} is required by {name} (manifest requires_skills) on node {node}: \
+                             a personal detach of it is refused; detach {name} too or keep {dep} — \
+                             nothing was written"
+                        ),
+                    ));
+                }
+                list.push((dep, "dependency_of"));
+            }
+            i += 1;
+        }
+    }
     let mut skills = Map::new();
     let mut placements = Map::new();
     let mut copies = Vec::new();
-    let empty_inject = af_core::ledger::sha256_hex(b"");
     for (node, list) in &nodes {
         let mut placed = Vec::new();
         for (name, cause) in list {
+            let src = &sources[name];
+            let inject: Vec<Value> = src
+                .manifest
+                .inject
+                .iter()
+                .map(|(path, bytes)| {
+                    json!({"path": path, "sha256": af_core::ledger::sha256_hex(bytes), "bytes": bytes.len()})
+                })
+                .collect();
+            let inject_digest = if inject.is_empty() {
+                af_core::ledger::sha256_hex(b"")
+            } else {
+                af_core::ledger::sha256_hex(&af_core::ledger::canonical(&json!(inject)))
+            };
             if !skills.contains_key(name) {
-                let src = skill_source(ctx, decls, name)?;
-                plain_text(&format!("skill {name}"), &src.bytes)?;
                 let sha = af_core::ledger::sha256_hex(&src.bytes);
                 skills.insert(
                     name.clone(),
                     json!({
-                        "sha256": sha, "tier": src.tier, "bytes": src.bytes.len(), "inject": [],
+                        "sha256": sha, "tier": src.tier, "bytes": src.bytes.len(), "inject": inject,
                         "available": [], "source": src.source,
                         "eval_status": if src.tier == "kit" { "candidate" } else { "custom" },
                         "shadows": src.shadows, "host_delivery": "offered", "attached_to": [],
                         "locked": src.locked, "shadowable": src.shadowable,
                     }),
                 );
-                copies.push((format!("skill-{name}.md"), src.bytes));
+                copies.push((format!("skill-{name}.md"), src.bytes.clone()));
+                for (k, (_, bytes)) in src.manifest.inject.iter().enumerate() {
+                    copies.push((crate::interp::inject_copy(name, k), bytes.clone()));
+                }
             }
             let entry = skills.get_mut(name).expect("inserted");
             entry["attached_to"]
                 .as_array_mut()
                 .expect("array")
                 .push(json!({"path": node, "cause": cause}));
-            placed.push(json!([name, entry["sha256"], empty_inject, null]));
+            placed.push(json!([name, entry["sha256"], inject_digest, null]));
         }
         placements.insert(node.clone(), Value::Array(placed));
     }

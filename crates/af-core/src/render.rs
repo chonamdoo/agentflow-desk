@@ -53,6 +53,9 @@ pub struct SkillBody<'a> {
     pub body: &'a [u8],
     pub cause: &'a str,
     pub tier: &'a str,
+    /// Manifest `inject` files beyond SKILL.md: `(path, sha256, body)`
+    /// (§33.9); empty leaves the skill block's bytes as before.
+    pub inject: Vec<(&'a str, &'a str, &'a [u8])>,
 }
 
 /// `(attempt, objective, [(label, text)])` of the latest valid agent handoff.
@@ -232,6 +235,18 @@ pub fn render(state: &State, inputs: &Inputs<'_>) -> Option<Render> {
             prefix.push_str(core::str::from_utf8(skill.body).ok()?);
             if !skill.body.ends_with(b"\n") {
                 prefix.push('\n');
+            }
+            for (path, sha, body) in &skill.inject {
+                prefix.push_str(&format!(
+                    "<<<inject {}/{path} {sha} {}>>>\n",
+                    skill.name,
+                    body.len()
+                ));
+                prefix.push_str(core::str::from_utf8(body).ok()?);
+                if !body.ends_with(b"\n") {
+                    prefix.push('\n');
+                }
+                prefix.push_str(&format!("<<<end inject {}/{path}>>>\n", skill.name));
             }
             prefix.push_str(&skill_close(skill.name, skill.sha256));
             prefix.push('\n');

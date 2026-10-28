@@ -1057,7 +1057,7 @@ pub struct SkillPin {
     pub sha256: String,
     pub tier: String,
     pub bytes: u64,
-    pub inject: Vec<String>,
+    pub inject: Vec<InjectFile>,
     pub available: Vec<String>,
     pub source: Map<Value>,
     pub eval_status: Value,
@@ -1066,6 +1066,16 @@ pub struct SkillPin {
     pub attached_to: Vec<AttachedTo>,
     pub locked: bool,
     pub shadowable: bool,
+}
+
+/// One manifest `inject` file beyond SKILL.md (§33.9, 2026-10-28): its
+/// path in the skill directory and its pinned bytes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InjectFile {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

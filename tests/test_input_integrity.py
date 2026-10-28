@@ -213,17 +213,101 @@ def test_a_team_skill_from_an_external_source_is_refused_not_replaced_by_a_local
     assert sh.residue(rp) == before
 
 
-@pytest.mark.parametrize("manifest", [
-    pytest.param("inject: [SKILL.md, rules.md]\n", id="inject"),
-    pytest.param("requires_skills: [other]\n", id="requires_skills"),
-])
-def test_a_skill_manifest_meaning_the_stage_does_not_apply_is_refused(af_bin: Path, tmp_path: Path, manifest: str):
-    """원장 #223 — 유지(필수 reference를 빠뜨린 채 진행하지 않는다) — 설계 §11 R14 manifest `inject`·`requires_skills`·§33.3(2026-10-28 미지원 의미의 조용한 수용 금지): 이 단계가 적용하지 않는 manifest 의미를 선언한 스킬은 `inject` 파일·의존 스킬 없이 attach되지 않고 rc 2(`unsupported_manifest`)다."""
+def _skill_dir(rp, name: str, body: str, *, manifest: str | None = None, files: dict | None = None) -> Path:
+    d = rp.leader / ".agent-flow" / "local-skills" / name
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "SKILL.md").write_text(body, encoding="utf-8")
+    for rel, text in (files or {}).items():
+        (d / rel).write_text(text, encoding="utf-8")
+    if manifest is not None:
+        (d / "manifest.yaml").write_text(manifest, encoding="utf-8")
+    return d
+
+
+def _declare(rp, names: list[str], attach: list[str], detach: list[str] | None = None) -> None:
+    text = "skills:\n" + "".join(
+        f"  - name: {n}\n    source: path\n    path: .agent-flow/local-skills/{n}\n" for n in names)
+    text += "attach:\n  core-stage1@1:\n    work: [" + ", ".join(attach) + "]\n"
+    if detach:
+        text += "detach:\n  core-stage1@1:\n    work: [" + ", ".join(detach) + "]\n"
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml", text)
+
+
+def _sha(text: str) -> str:
+    import hashlib
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def _owner_render(rp, run: str, ws: Path) -> str:
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
+    assert owner.returncode == 0, owner.stderr
+    return json.loads(owner.stdout)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_manifest_inject_files_are_pinned_bundled_and_rendered_byte_exact(af_bin: Path, tmp_path: Path):
+    """원장 #223 — 유지(manifest가 요구한 reference는 반드시 전달된다; v1 `requires_docs` → `inject`) / #224 — 유지(pin 불일치는 다른 정의로 대체하지 않는다) — 설계 §11 R14·§33.9(2026-10-28): `inject`의 SKILL.md 외 파일은 `bundle.pinned.skills[name].inject[{path, sha256, bytes}]`로 pin되고 `inject_digest`가 그 목록의 digest이며, bundle 사본 `skill-<name>.inject-<k>.md`로 복사되어 render P3의 스킬 블록 안에 `<<<inject …>>>` 블록으로 바이트 그대로 들어간다; 사본이 바뀌면 `bundle_invalid`."""
+    rules = "# rules\nmust follow rule R1\n"
     rp = sh.setup(af_bin, tmp_path)
-    _local_skill(rp, b"# mine\n")
-    (rp.leader / SKILL_DIR / "rules.md").write_text("must follow\n", encoding="utf-8")
-    (rp.leader / SKILL_DIR / "manifest.yaml").write_text("name: mine\n" + manifest, encoding="utf-8")
+    _skill_dir(rp, "mine", "# mine\n", manifest="name: mine\ninject: [SKILL.md, rules.md]\n", files={"rules.md": rules})
+    _declare(rp, ["mine"], ["mine"])
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    bundle = sh.one(rp, run, "bundle.pinned")
+    inject = [{"path": "rules.md", "sha256": _sha(rules), "bytes": len(rules.encode())}]
+    assert bundle["skills"]["mine"]["inject"] == inject
+    placed = bundle["skills_placements"]["work"][0]
+    assert placed[0] == "mine" and placed[2] != _sha("")
+    copy = _bundle(rp, run) / "skill-mine.inject-1.md"
+    assert copy.read_text() == rules
+    sh.to_work(rp, run, ws=ws)
+    context = _owner_render(rp, run, ws)
+    block = f"<<<inject mine/rules.md {_sha(rules)} {len(rules.encode())}>>>\n{rules}<<<end inject mine/rules.md>>>"
+    assert block in context
+    emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+    assert emitted["skills"][0]["bytes"] == len("# mine\n") + len(rules.encode())  # §11 budget counts inject
+    copy.write_text("tampered\n", encoding="utf-8")
+    result = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert sh.report(result)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}
+
+
+@pytest.mark.parametrize(("manifest", "files"), [
+    pytest.param("inject: [SKILL.md, missing.md]\n", {}, id="missing_file"),
+    pytest.param("inject: [../outside.md]\n", {}, id="parent_path"),
+    pytest.param("inject: [/etc/hostname]\n", {}, id="absolute_path"),
+    pytest.param("inject: rules.md\n", {"rules.md": "x\n"}, id="not_a_list"),
+    pytest.param("requires_skills: [Bad_Name]\n", {}, id="bad_dependency_name"),
+])
+def test_a_manifest_the_stage_cannot_apply_exactly_is_refused_before_genesis(af_bin: Path, tmp_path: Path,
+                                                                            manifest: str, files: dict):
+    """원장 #223 — 유지(필수 reference를 빠뜨린 채 진행하지 않는다) — 설계 §33.9(2026-10-28): `inject` 파일이 없거나 스킬 디렉터리 밖을 가리키거나 목록이 아니거나 의존 이름이 규칙에 맞지 않으면 rc 2(`unsupported_manifest`)이고 run이 생기지 않는다."""
+    rp = sh.setup(af_bin, tmp_path)
+    (rp.leader / ".agent-flow").mkdir(exist_ok=True)
+    (rp.leader / ".agent-flow" / "outside.md").write_text("outside\n", encoding="utf-8")
+    _skill_dir(rp, "mine", "# mine\n", manifest="name: mine\n" + manifest, files=files)
+    _declare(rp, ["mine"], ["mine"])
     before = sh.residue(rp)
     refusal = sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))
     assert refusal["refused"] == "unsupported_manifest", refusal
     assert sh.residue(rp) == before
+
+
+def test_requires_skills_attach_the_dependency_closure_on_the_same_node(af_bin: Path, tmp_path: Path):
+    """원장 #223 — 유지 — 설계 §11 R14 `requires_skills[]`·§33.9(2026-10-28): 붙은 스킬의 `requires_skills`는 전이적으로 같은 노드에 `cause: dependency_of`로 붙고(순환은 한 번만) render에 들어간다; 개인 detach가 그 의존을 떼면 rc 2(`skill_dependency`), 해석할 수 없는 의존 이름은 rc 2(`unknown_skill`)."""
+    rp = sh.setup(af_bin, tmp_path)
+    _skill_dir(rp, "mine", "# mine\n", manifest="name: mine\nrequires_skills: [helper]\n")
+    _skill_dir(rp, "helper", "# helper HELPER-BODY\n", manifest="name: helper\nrequires_skills: [mine]\n")
+    _declare(rp, ["mine", "helper"], ["mine"])
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    bundle = sh.one(rp, run, "bundle.pinned")
+    assert [p[0] for p in bundle["skills_placements"]["work"]] == ["mine", "helper"]
+    assert {"path": "work", "cause": "dependency_of"} in bundle["skills"]["helper"]["attached_to"]
+    sh.to_work(rp, run, ws=ws)
+    assert "HELPER-BODY" in _owner_render(rp, run, ws)
+    sh.af(rp, "abort", "--run", run)
+    _declare(rp, ["mine", "helper"], ["mine"], detach=["helper"])
+    assert sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))["refused"] == "skill_dependency"
+    _skill_dir(rp, "mine", "# mine\n", manifest="name: mine\nrequires_skills: [nowhere]\n")
+    _declare(rp, ["mine"], ["mine"])
+    assert sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))["refused"] == "unknown_skill"

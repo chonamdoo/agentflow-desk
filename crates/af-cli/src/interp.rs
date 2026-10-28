@@ -621,9 +621,24 @@ pub fn skill_copies_state(dir: &RunDir, records: &[Record]) -> BundleState {
         for (name, sha, _, _) in placed {
             let read = dir.read_in("bundle", &format!("skill-{name}.md"));
             state = worse(state, member_state(read, sha));
+            let files = bundle
+                .skills
+                .get(name)
+                .map(|p| p.inject.as_slice())
+                .unwrap_or_default();
+            for (k, file) in files.iter().enumerate() {
+                let read = dir.read_in("bundle", &inject_copy(name, k));
+                state = worse(state, member_state(read, &file.sha256));
+            }
         }
     }
     state
+}
+
+/// The bundle copy of the `k`-th (0-based) inject file of skill `name`
+/// (§33.9: `skill-<name>.inject-<k+1>.md`).
+pub fn inject_copy(name: &str, k: usize) -> String {
+    format!("skill-{name}.inject-{}.md", k + 1)
 }
 
 /// The node prompt copies against `bundle.graph.prompts` (§33.3,
@@ -681,7 +696,8 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Rend
         .get(&inv.path)
         .cloned()
         .unwrap_or_default();
-    let mut bodies: Vec<(String, String, Vec<u8>, String, String)> = Vec::new();
+    type Inject = Vec<(String, String, Vec<u8>)>;
+    let mut bodies: Vec<(String, String, Vec<u8>, String, String, Inject)> = Vec::new();
     for (name, sha, _, _) in &placed {
         // Never an empty or altered body under the pinned digest.
         let body = dir
@@ -699,16 +715,35 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Rend
             })
             .unwrap_or_else(|| "graph".to_owned());
         let tier = pin.map_or_else(|| "kit".to_owned(), |p| p.tier.clone());
-        bodies.push((name.clone(), sha.clone(), body, cause, tier));
+        // §33.9: every pinned inject file, from its bundle copy, under its pin.
+        let mut inject = Vec::new();
+        for (k, file) in pin
+            .map(|p| p.inject.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let bytes = dir
+                .read_in("bundle", &inject_copy(name, k))
+                .ok()
+                .flatten()
+                .filter(|b| sha256_hex(b) == file.sha256)?;
+            inject.push((file.path.clone(), file.sha256.clone(), bytes));
+        }
+        bodies.push((name.clone(), sha.clone(), body, cause, tier, inject));
     }
     let skills = bodies
         .iter()
-        .map(|(name, sha, body, cause, tier)| SkillBody {
+        .map(|(name, sha, body, cause, tier, inject)| SkillBody {
             name,
             sha256: sha,
             body,
             cause,
             tier,
+            inject: inject
+                .iter()
+                .map(|(path, sha, bytes)| (path.as_str(), sha.as_str(), bytes.as_slice()))
+                .collect(),
         })
         .collect();
     let plan = state.records().iter().rev().find_map(|r| match &r.payload {
@@ -809,7 +844,9 @@ fn emit_render(
         .map(|(name, sha, _, _)| {
             let pin = bundle.as_ref().and_then(|b| b.skills.get(name));
             json!({
-                "name": name, "sha256": sha, "bytes": pin.map_or(0, |p| p.bytes),
+                // §11: inject files count against the byte budget (§33.9).
+                "name": name, "sha256": sha,
+                "bytes": pin.map_or(0, |p| p.bytes + p.inject.iter().map(|f| f.bytes).sum::<u64>()),
                 "cause": pin.and_then(|p| p.attached_to.iter().find(|a| a.path == inv_path).map(|a| a.cause.clone()))
                     .unwrap_or_else(|| "graph".to_owned()),
             })
