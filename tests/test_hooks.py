@@ -625,7 +625,7 @@ def test_hook_exit_zero_never_deadlocks(rp: bh.Repo):
     nested = (head + '"tool_input": {' * 3000 + "}" * 3000 + "}").encode()
     assert bh.hook(rp, "guard-host-worktree", None, raw=nested).returncode == 0
     # Unreadable boundary inputs are not "no judgement" (§32.9): see
-    # test_boundary_attacks.py::test_an_unreadable_bindings_path_leaves_the_session_unbound_not_unjudged.
+    # test_boundary_attacks.py::test_corrupt_or_forged_binding_line_does_not_move_ownership.
 
 
 def test_bind_hook_reports_failure_with_exit_2(rp: bh.Repo):

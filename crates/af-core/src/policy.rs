@@ -6,15 +6,15 @@
 
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::record::{StackPin, VerifyStacks};
 
 /// `policy.pinned` payload (§5). The ten keys this stage reads are required
 /// (`max_node_invocations` is `x|null`: the key is required, null allowed).
-/// The keys feat/1-profile-yaml records and later PRs apply are accepted
-/// so their ledgers stay readable here; this stage never reads them, so no
-/// value is supplied for them.
+/// The remaining keys (feat/1-profile-yaml declares all of them; later PRs
+/// apply them) are optional: a pin without one has that policy off for the
+/// run, and `next()` never fills it from a kit constant. Every key's shape is
+/// closed (`model.fallback` is the enum `forbid`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -70,10 +70,18 @@ pub struct RenderLimits {
     pub max_tokens: u64,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelPolicy {
-    pub fallback: Value,
+    pub fallback: PolicyFallback,
+}
+
+/// `policy.model.fallback` (§16.2 G-P2, §31): `forbid` is the only stage-1
+/// value; anything else is corruption, not a default.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyFallback {
+    Forbid,
 }
 
 /// Everything `next()` reads besides the ledger's state records.
