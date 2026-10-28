@@ -324,8 +324,9 @@ def test_continue_from_a_second_session_computes_the_same_decision_and_grants_no
     first = bh.af(rp, "continue", "--run", a.run, cwd=a.path)
     second = bh.af(rp, "continue", "--run", a.run, cwd=rp.leader)
     assert first.returncode == second.returncode
-    assert json.loads(first.stdout)["decision"] == json.loads(second.stdout)["decision"]
-    assert "render" not in json.loads(second.stdout)
+    report = lambda r: json.loads(r.stdout.splitlines()[0])  # noqa: E731 — the report line; v1 lines follow (§5)
+    assert report(first)["decision"] == report(second)["decision"]
+    assert "render" not in report(second)
     refused = bh.bind(rp, a, "sess-B", cwd=rp.leader)
     assert refused.returncode == 2 and "--take-over" in refused.stderr
     assert [x["session_id"] for x in bh.live_bindings(rp)] == ["sess-A"]

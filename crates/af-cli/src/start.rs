@@ -1,0 +1,2325 @@
+//! `af start` (design §6 `start`, §7.1 "start가 1회 하는 것", §5 pins; R15
+//! r1 §2.3 선택 순서·V30·W-P1–W-P5; multi r1 ws 생성 규칙; §20.2 PR 9).
+//!
+//! One pass, two phases. The **read phase** reads every input once — the
+//! team pin and the personal and staged declarations (strict, G-P15), the
+//! detection proposal, the profile, the repository configuration, the
+//! registered worktrees and the leader's three axes — and builds the whole
+//! genesis ledger in memory (sealed record by record, so the common secret
+//! check runs before anything exists). Every refusal happens there and
+//! writes nothing (#81). The **write phase** runs under the repository's
+//! `worktree-create.lock`: it creates the int ws in the central root with
+//! `git worktree add -b int-<run> --no-track <path> <base_oid>`, the run
+//! directory (lock, secret, bundle copy, accepted leader snapshot, ledger)
+//! and finally the claim; a failure there rolls back what this call
+//! created and nothing else (a reused checkout is never removed).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use af_boundary::PROTECTED_BRANCHES;
+use af_boundary::snapshot::Snapshot;
+use af_core::detect::{Confidence, Report};
+use af_decl::profile::Resolved;
+use af_decl::schema::Cx;
+use af_decl::stacks::{self, LocalStacks, Stack};
+use af_decl::staging::{self, Kind};
+use af_decl::{DeclError, team, yaml};
+use af_install::kitjson::{Installed, KitRecord};
+use serde_json::{Map, Value, json};
+
+use crate::gitctl::{self, Ctl};
+use crate::observe;
+use crate::principal::{self, Principal};
+use crate::store::RunDir;
+use crate::{VERSION, claim, decl, project, stack};
+
+pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--spec <file>] \
+                         [--profile <id>[:<root>]] [--model <role>=<name>]… [--allow-dirty] \
+                         [--reuse-existing-worktree] [--no-approval]";
+
+pub const RENDER_FORMAT: &str = "two-layer/1";
+const LOADER_FORMAT: &str = "1";
+const TASK: &str = "t1";
+
+#[derive(Debug, Default)]
+pub struct Options {
+    composition: Option<String>,
+    spec: Option<String>,
+    profile: Option<String>,
+    models: Vec<String>,
+    allow_dirty: bool,
+    reuse: bool,
+    no_approval: bool,
+}
+
+pub fn parse(args: &[String]) -> Result<Options, String> {
+    let mut o = Options::default();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let mut value = |flag: &str| -> Result<String, String> {
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match arg.as_str() {
+            "--composition" if o.composition.is_none() => o.composition = Some(value(arg)?),
+            "--spec" if o.spec.is_none() => o.spec = Some(value(arg)?),
+            "--profile" if o.profile.is_none() => o.profile = Some(value(arg)?),
+            "--model" => o.models.push(value(arg)?),
+            "--allow-dirty" if !o.allow_dirty => o.allow_dirty = true,
+            "--reuse-existing-worktree" if !o.reuse => o.reuse = true,
+            "--no-approval" if !o.no_approval => o.no_approval = true,
+            other => return Err(format!("unexpected argument {other:?}")),
+        }
+    }
+    Ok(o)
+}
+
+/// A refusal: rc, stable code, one-line message and extra report keys.
+#[derive(Debug)]
+pub struct Refusal {
+    pub rc: u8,
+    pub code: &'static str,
+    pub message: String,
+    pub extra: Map<String, Value>,
+}
+
+fn refuse(code: &'static str, message: impl Into<String>) -> Refusal {
+    Refusal {
+        rc: 2,
+        code,
+        message: message.into(),
+        extra: Map::new(),
+    }
+}
+
+fn fail(code: &'static str, message: impl Into<String>) -> Refusal {
+    Refusal {
+        rc: 1,
+        code,
+        message: message.into(),
+        extra: Map::new(),
+    }
+}
+
+fn decl_refusal(e: DeclError) -> Refusal {
+    refuse("declaration", e.to_string())
+}
+
+fn git_refusal(e: gitctl::Failure) -> Refusal {
+    fail("git_unavailable", e.detail)
+}
+
+type R<T> = Result<T, Refusal>;
+
+// --- inputs ------------------------------------------------------------------------------
+
+struct Ctx {
+    cwd: PathBuf,
+    top: PathBuf,
+    linked: bool,
+    leader: PathBuf,
+    common: PathBuf,
+    record: KitRecord,
+    ctl: Ctl,
+    principal: Principal,
+}
+
+fn context(opts: &Options) -> R<Ctx> {
+    let cwd =
+        std::env::current_dir().map_err(|e| refuse("cwd", format!("working directory: {e}")))?;
+    let location = af_git::locate(&cwd).map_err(|e| refuse("repository", e.to_string()))?;
+    let leader = af_install::target::leader_of(&location.common).ok_or_else(|| {
+        refuse(
+            "repository",
+            "unsupported repository layout (no leader checkout)",
+        )
+    })?;
+    let record = match af_install::self_installation() {
+        Some(Installed::Present(record)) => record,
+        _ => {
+            return Err(refuse(
+                "installation",
+                "start runs from the installed kit binary; run `af install` first",
+            ));
+        }
+    };
+    let ctl = Ctl::from_record(&record, &location.common).ok_or_else(|| {
+        refuse(
+            "installation",
+            "git is not pinned in kit.json (toolchain.git); rerun `af install` with git on PATH",
+        )
+    })?;
+    Ok(Ctx {
+        cwd,
+        top: canonical(&location.top),
+        linked: location.linked,
+        leader: canonical(&leader),
+        common: location.common,
+        record,
+        ctl,
+        principal: principal::derive(opts.no_approval),
+    })
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+struct Decls {
+    team: Option<team::Team>,
+    team_bytes: Option<Vec<u8>>,
+    local: Option<LocalStacks>,
+    staging: Vec<Value>,
+    skills_local: Option<Value>,
+    skills_local_bytes: Option<Vec<u8>>,
+    skills_staging: Vec<Value>,
+    cx: Cx,
+}
+
+fn load(cx: &mut Cx, path: &Path) -> Result<Option<(yaml::Node, Vec<u8>)>, DeclError> {
+    let Some(source) = decl::read_optional(path)? else {
+        return Ok(None);
+    };
+    let src = cx.add(source.label.clone());
+    let node = yaml::load(&source.bytes, &source.label, src)?;
+    Ok(Some((node, source.bytes)))
+}
+
+fn declarations(ctx: &Ctx) -> Result<Decls, DeclError> {
+    let mut cx = Cx::new();
+    let dir = ctx.leader.join(".agent-flow");
+    let team_file = load(&mut cx, &dir.join("team.yaml"))?;
+    let local_file = load(&mut cx, &dir.join("stacks.local.yaml"))?;
+    let skills_file = load(&mut cx, &dir.join("skills.local.yaml"))?;
+    let team = match &team_file {
+        Some((node, _)) => Some(team::validate(&cx, node)?),
+        None => None,
+    };
+    let local = match &local_file {
+        Some((node, _)) => Some(stacks::local(&cx, node)?),
+        None => None,
+    };
+    let skills_local = match &skills_file {
+        Some((node, _)) => Some(af_decl::skills::local(&cx, node)?),
+        None => None,
+    };
+    let staging = staging::read(&ctx.common, Kind::Stacks)?.entries;
+    let skills_staging = staging::read(&ctx.common, Kind::Skills)?.entries;
+    Ok(Decls {
+        team,
+        team_bytes: team_file.map(|(_, b)| b),
+        local,
+        staging,
+        skills_local,
+        skills_local_bytes: skills_file.map(|(_, b)| b),
+        skills_staging,
+        cx,
+    })
+}
+
+// --- composition -------------------------------------------------------------------------
+
+struct Composition {
+    id: String,
+    version: u64,
+    bytes: &'static [u8],
+    selected_by: &'static str,
+}
+
+fn kit_compositions() -> BTreeMap<String, Vec<u64>> {
+    let mut out: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for path in af_install::asset_paths() {
+        let parts: Vec<&str> = path.split('/').collect();
+        if let ["compositions", id, file] = parts.as_slice()
+            && let Some(Ok(version)) = file.strip_suffix(".yaml").map(str::parse::<u64>)
+        {
+            out.entry((*id).to_owned()).or_default().push(version);
+        }
+    }
+    for versions in out.values_mut() {
+        versions.sort_unstable();
+    }
+    out
+}
+
+fn composition(opts: &Options, decls: &Decls) -> R<Composition> {
+    let kit = kit_compositions();
+    let team_pin = decls
+        .team
+        .as_ref()
+        .and_then(|t| t.json.get("composition"))
+        .filter(|c| c.get("id").is_some());
+    let (wanted, selected_by) = match (&opts.composition, team_pin) {
+        (Some(c), _) => (c.clone(), "explicit"),
+        (None, Some(pin)) => (
+            format!(
+                "{}@{}",
+                pin["id"].as_str().unwrap_or(""),
+                pin["version"].as_u64().unwrap_or(0)
+            ),
+            "team_pin",
+        ),
+        (None, None) => {
+            let mut r = refuse(
+                "composition_required",
+                format!(
+                    "--composition is required while no composition is the default (§10.6); \
+                     available: {}",
+                    kit.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            );
+            r.extra
+                .insert("available".into(), json!(kit.keys().collect::<Vec<_>>()));
+            return Err(r);
+        }
+    };
+    let (id, version) = match wanted.split_once('@') {
+        Some((id, v)) => (id.to_owned(), v.parse::<u64>().ok()),
+        None => (wanted.clone(), None),
+    };
+    let Some(versions) = kit.get(&id) else {
+        let mut r = refuse("unknown_composition", format!("no composition {wanted:?}"));
+        r.extra
+            .insert("available".into(), json!(kit.keys().collect::<Vec<_>>()));
+        return Err(r);
+    };
+    let version = match version {
+        Some(v) if versions.contains(&v) => v,
+        Some(_) => {
+            return Err(refuse(
+                "unknown_composition",
+                format!("no composition {wanted:?}"),
+            ));
+        }
+        None => *versions.last().expect("listed"),
+    };
+    let bytes = af_install::asset_bytes(&format!("compositions/{id}/{version}.yaml"))
+        .expect("listed asset");
+    Ok(Composition {
+        id,
+        version,
+        bytes,
+        selected_by,
+    })
+}
+
+// --- stacks (R15 selection order) ---------------------------------------------------------
+
+#[derive(Clone, Debug)]
+struct Chosen {
+    id: String,
+    profile: String,
+    root: String,
+    provision_root: String,
+    depends_on: Vec<String>,
+    gates_always: bool,
+    selected_by: &'static str,
+    overrides_team: bool,
+    signals: Vec<String>,
+}
+
+impl Chosen {
+    fn of(s: &Stack, by: &'static str) -> Chosen {
+        Chosen {
+            id: s.id.clone(),
+            profile: s.profile.clone(),
+            root: s.root.clone(),
+            provision_root: s.provision_root.clone(),
+            depends_on: s.depends_on.clone(),
+            gates_always: s.gates_always,
+            selected_by: by,
+            overrides_team: false,
+            signals: Vec::new(),
+        }
+    }
+
+    fn single(profile: &str, root: &str, by: &'static str) -> Chosen {
+        Chosen {
+            id: "default".to_owned(),
+            profile: profile.to_owned(),
+            root: root.to_owned(),
+            provision_root: root.to_owned(),
+            depends_on: Vec::new(),
+            gates_always: false,
+            selected_by: by,
+            overrides_team: false,
+            signals: Vec::new(),
+        }
+    }
+}
+
+fn explicit_stack(value: &str) -> R<Chosen> {
+    let (profile, root) = value.split_once(':').unwrap_or((value, "."));
+    if !af_decl::schema::is_name(profile) || !(root == "." || af_decl::schema::is_rel_path(root)) {
+        return Err(refuse(
+            "unknown_profile",
+            format!("--profile takes <id>[:<root>], got {value:?}"),
+        ));
+    }
+    Ok(Chosen::single(profile, root, "explicit"))
+}
+
+/// The staged stack declaration applied over `base` in seq order.
+fn apply_staging(base: &[Chosen], entries: &[Value]) -> Vec<Chosen> {
+    let mut out = base.to_vec();
+    let mut sorted: Vec<&Value> = entries.iter().collect();
+    sorted.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
+    for entry in sorted {
+        let id = entry["id"].as_str().unwrap_or("").to_owned();
+        match entry["op"].as_str() {
+            Some("set") => {
+                let s = &entry["stack"];
+                let root = s["root"].as_str().unwrap_or(".").to_owned();
+                let chosen = Chosen {
+                    id: id.clone(),
+                    profile: s["profile"].as_str().unwrap_or("").to_owned(),
+                    provision_root: s["provision_root"].as_str().unwrap_or(&root).to_owned(),
+                    root,
+                    depends_on: s["depends_on"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    gates_always: s["gates_always"].as_bool().unwrap_or(false),
+                    selected_by: "staging",
+                    overrides_team: false,
+                    signals: Vec::new(),
+                };
+                match out.iter_mut().find(|c| c.id == id) {
+                    Some(slot) => *slot = chosen,
+                    None => out.push(chosen),
+                }
+            }
+            Some("remove") => out.retain(|c| c.id != id),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn apply_local(cx: &Cx, base: &[Chosen], local: &LocalStacks) -> R<Vec<Chosen>> {
+    // Merge through the declaration module (same id replaces, remove drops).
+    let as_stacks: Vec<Stack> = base
+        .iter()
+        .map(|c| Stack {
+            id: c.id.clone(),
+            profile: c.profile.clone(),
+            root: c.root.clone(),
+            provision_root: c.provision_root.clone(),
+            depends_on: c.depends_on.clone(),
+            gates_always: c.gates_always,
+            node: local.node.clone(),
+            path: String::new(),
+            sugar: false,
+        })
+        .collect();
+    let merged = stacks::merge(cx, &as_stacks, local).map_err(decl_refusal)?;
+    Ok(merged
+        .iter()
+        .map(|s| {
+            let was = base.iter().find(|c| {
+                c.id == s.id
+                    && c.profile == s.profile
+                    && c.root == s.root
+                    && c.provision_root == s.provision_root
+            });
+            match was {
+                Some(c) => c.clone(),
+                None => Chosen::of(s, "local"),
+            }
+        })
+        .collect())
+}
+
+fn mark_overrides(before: &[Chosen], after: Vec<Chosen>) -> Vec<Chosen> {
+    after
+        .into_iter()
+        .map(|mut c| {
+            let same = before.iter().any(|b| {
+                b.id == c.id
+                    && b.profile == c.profile
+                    && b.root == c.root
+                    && b.provision_root == c.provision_root
+            });
+            if !same {
+                c.overrides_team = true;
+            }
+            c
+        })
+        .collect()
+}
+
+struct Selection {
+    stacks: Vec<Chosen>,
+    ignored: Vec<String>,
+    disagreement: Option<Value>,
+    fallback: bool,
+    team_declared: bool,
+}
+
+fn candidates_value(report: &Report) -> Value {
+    serde_json::to_value(&report.candidates).expect("candidates serialise")
+}
+
+fn select(opts: &Options, decls: &Decls, report: &Report) -> R<Selection> {
+    let env = std::env::var("AGENT_FLOW_PROFILE")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let explicit = opts.profile.as_deref().map(explicit_stack).transpose()?;
+    let team_stacks = decls.team.as_ref().and_then(|t| t.stacks.clone());
+    if let Some(team) = &team_stacks {
+        let allow: Vec<String> = decls
+            .team
+            .as_ref()
+            .map(|t| t.envelope.allow_override.clone())
+            .unwrap_or_default();
+        let base: Vec<Chosen> = team.iter().map(|s| Chosen::of(s, "team")).collect();
+        let mut out = base.clone();
+        let mut ignored = Vec::new();
+        if env.is_some() {
+            ignored.push("env".to_owned());
+        }
+        if !decls.staging.is_empty() {
+            if allow.iter().any(|a| a == "staging") {
+                out = apply_staging(&out, &decls.staging);
+            } else {
+                ignored.push("staging".to_owned());
+            }
+        }
+        if let Some(local) = &decls.local {
+            if allow.iter().any(|a| a == "local") {
+                out = apply_local(&decls.cx, &out, local)?;
+            } else {
+                ignored.push("local".to_owned());
+            }
+        }
+        if let Some(explicit) = explicit {
+            if allow.iter().any(|a| a == "explicit") {
+                match out.iter_mut().find(|c| c.id == explicit.id) {
+                    Some(slot) => *slot = explicit,
+                    None => out.push(explicit),
+                }
+            } else {
+                ignored.push("explicit".to_owned());
+            }
+        }
+        let out = mark_overrides(&base, out);
+        ignored.sort();
+        // Detection is comparison only (W-P2, #295): never a block.
+        let unpinned: Vec<String> = report
+            .candidates
+            .iter()
+            .filter(|c| c.confidence == Confidence::Exact)
+            .filter(|c| {
+                !out.iter()
+                    .any(|s| s.root == c.root && Some(&s.profile) == c.profile.as_ref())
+            })
+            .map(|c| c.root.clone())
+            .collect();
+        let missing: Vec<String> = out
+            .iter()
+            .filter(|s| !report.candidates.iter().any(|c| c.root == s.root))
+            .map(|s| s.id.clone())
+            .collect();
+        let disagreement = (!unpinned.is_empty())
+            .then(|| json!({"unpinned": unpinned, "missing_signals": missing}));
+        return Ok(Selection {
+            stacks: out,
+            ignored,
+            disagreement,
+            fallback: false,
+            team_declared: true,
+        });
+    }
+    let plain = |stacks: Vec<Chosen>| Selection {
+        stacks,
+        ignored: Vec::new(),
+        disagreement: None,
+        fallback: false,
+        team_declared: false,
+    };
+    if let Some(env) = env {
+        if !af_decl::schema::is_name(&env) {
+            return Err(refuse(
+                "unknown_profile",
+                format!("AGENT_FLOW_PROFILE={env:?} is not a profile id"),
+            ));
+        }
+        return Ok(plain(vec![Chosen::single(&env, ".", "env")]));
+    }
+    if let Some(explicit) = explicit {
+        return Ok(plain(vec![explicit]));
+    }
+    let staged = apply_staging(&[], &decls.staging);
+    if !staged.is_empty() {
+        return Ok(plain(staged));
+    }
+    if let Some(local) = &decls.local {
+        let merged = apply_local(&decls.cx, &[], local)?;
+        if !merged.is_empty() {
+            return Ok(plain(merged));
+        }
+    }
+    let unsure: Vec<_> = report
+        .candidates
+        .iter()
+        .filter(|c| c.confidence != Confidence::Exact)
+        .collect();
+    if !unsure.is_empty() {
+        let mut r = refuse(
+            "ambiguous_stacks",
+            format!(
+                "stack detection is ambiguous ({}); confirm one with `af stack confirm --from-detect \
+                 --select <id>` (or declare it in .agent-flow/stacks.local.yaml) and start again — \
+                 nothing was created",
+                unsure
+                    .iter()
+                    .map(|c| format!("{}:{}", c.root, c.profile.as_deref().unwrap_or("?")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+        r.extra
+            .insert("candidates".into(), candidates_value(report));
+        return Err(r);
+    }
+    let exact: Vec<Chosen> = report
+        .candidates
+        .iter()
+        .map(|c| {
+            let mut chosen =
+                Chosen::single(c.profile.as_deref().unwrap_or("generic"), &c.root, "auto");
+            chosen.signals = c
+                .signals
+                .iter()
+                .map(|s| format!("{}:{}", s.rule, s.path))
+                .collect();
+            chosen
+        })
+        .collect();
+    if exact.is_empty() {
+        let mut s = plain(vec![Chosen::single("generic", ".", "fallback")]);
+        s.fallback = true;
+        return Ok(s);
+    }
+    Ok(plain(exact))
+}
+
+// --- profile and policy -------------------------------------------------------------------
+
+struct Pinned {
+    stack: Chosen,
+    resolved: Resolved,
+}
+
+fn symlink_component(root: &Path, rel: &str) -> Option<String> {
+    let mut at = root.to_path_buf();
+    for part in rel.split('/').filter(|p| !p.is_empty() && *p != ".") {
+        at.push(part);
+        if fs::symlink_metadata(&at).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Some(part.to_owned());
+        }
+    }
+    None
+}
+
+fn resolve_stacks(ctx: &Ctx, stacks: &[Chosen]) -> R<Vec<Pinned>> {
+    let mut out = Vec::new();
+    for s in stacks {
+        for rel in [&s.root, &s.provision_root] {
+            if let Some(part) = symlink_component(&ctx.top, rel) {
+                return Err(refuse(
+                    "declaration",
+                    format!("stack {}: {rel:?} has a symlink component {part:?}", s.id),
+                ));
+            }
+        }
+        let resolved =
+            decl::resolve_profile(&ctx.leader, &s.profile, Some(&s.id)).map_err(|e| {
+                if e.file.is_empty() {
+                    refuse("unknown_profile", e.to_string())
+                } else {
+                    decl_refusal(e)
+                }
+            })?;
+        out.push(Pinned {
+            stack: s.clone(),
+            resolved,
+        });
+    }
+    Ok(out)
+}
+
+fn required_gates(profile: &Value) -> usize {
+    profile["gates"]
+        .as_array()
+        .map(|g| {
+            g.iter()
+                .filter(|gate| gate["required"].as_bool().unwrap_or(true))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn envelope(decls: &Decls) -> Value {
+    decls
+        .team
+        .as_ref()
+        .map(|t| t.envelope.json.clone())
+        .unwrap_or(Value::Null)
+}
+
+/// `policy.pinned` = the kit values with the team envelope's policy keys
+/// over them (§5: every key spelled out; never filled later).
+fn policy_pinned(decls: &Decls) -> R<Value> {
+    let mut limits = serde_json::to_value(af_decl::policy::kit_defaults()).expect("serialises");
+    let env = envelope(decls);
+    for key in af_decl::policy::POLICY_KEYS {
+        let Some(value) = env.get(*key) else { continue };
+        match (key, value) {
+            (&"verify", Value::Object(v)) => {
+                if let Some(n) = v.get("rerun_on_fail") {
+                    limits["verify"]["rerun_on_fail"] = n.clone();
+                }
+            }
+            (_, Value::Object(v)) if limits[*key].is_object() => {
+                for (k, item) in v {
+                    limits[*key][k] = item.clone();
+                }
+            }
+            _ => limits[*key] = value.clone(),
+        }
+    }
+    serde_json::from_value::<af_core::policy::Limits>(limits.clone())
+        .map_err(|e| refuse("declaration", format!("policy_envelope: {e}")))?;
+    Ok(limits)
+}
+
+// --- models (G-P2) --------------------------------------------------------------------------
+
+fn models_table() -> (Vec<String>, BTreeMap<String, String>) {
+    let pricing: Value = af_install::asset_bytes("pricing.json")
+        .and_then(|b| serde_json::from_slice(b).ok())
+        .unwrap_or(Value::Null);
+    let names: Vec<String> = pricing["models"]
+        .as_object()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    let mut families: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for name in &names {
+        if let Some(family) = name
+            .strip_prefix("claude-")
+            .and_then(|r| r.split('-').next())
+        {
+            families
+                .entry(family.to_owned())
+                .or_default()
+                .push(name.clone());
+        }
+    }
+    let aliases = families
+        .into_iter()
+        .filter_map(|(family, mut full)| {
+            full.sort();
+            full.pop().map(|latest| (family, latest))
+        })
+        .collect();
+    (names, aliases)
+}
+
+fn providers(opts: &Options) -> R<Vec<Value>> {
+    let (names, aliases) = models_table();
+    let mut out: Vec<Value> = Vec::new();
+    for spec in &opts.models {
+        let Some((role, name)) = spec.split_once('=') else {
+            return Err(refuse(
+                "unknown_model",
+                format!("--model takes <role>=<name>, got {spec:?}"),
+            ));
+        };
+        if !matches!(role, "worker" | "reviewer") {
+            return Err(refuse(
+                "unknown_model",
+                format!("--model role must be worker or reviewer, got {role:?}"),
+            ));
+        }
+        if out.iter().any(|p| p["role"] == role) {
+            return Err(refuse(
+                "unknown_model",
+                format!("--model {role} given twice"),
+            ));
+        }
+        let full = if names.iter().any(|n| n == name) {
+            name.to_owned()
+        } else if let Some(full) = aliases.get(name) {
+            full.clone()
+        } else {
+            return Err(refuse(
+                "unknown_model",
+                format!(
+                    "unknown model {name:?} (full names: {}; aliases: {})",
+                    names.join(", "),
+                    aliases.keys().cloned().collect::<Vec<_>>().join(", ")
+                ),
+            ));
+        };
+        out.push(json!({"role": role, "model": full}));
+    }
+    out.sort_by(|a, b| a["role"].as_str().cmp(&b["role"].as_str()));
+    Ok(out)
+}
+
+// --- spec (#162, §13(d)) --------------------------------------------------------------------
+
+pub fn parse_spec(text: &str) -> Result<Vec<Value>, String> {
+    let mut items: Vec<Value> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let Some(rest) = line.strip_prefix("- ") else {
+            continue;
+        };
+        let at = n + 1;
+        let bad = || {
+            format!(
+                "line {at}: a SPEC item is `- <id>: <requirement> (verify: test|symbol <target> | manual)`"
+            )
+        };
+        let (id, rest) = rest.split_once(": ").ok_or_else(bad)?;
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+        {
+            return Err(bad());
+        }
+        let rest = rest.trim_end();
+        let open = rest.rfind(" (verify: ").ok_or_else(bad)?;
+        let requirement = rest[..open].trim();
+        let verifier = rest[open + " (verify: ".len()..]
+            .strip_suffix(')')
+            .ok_or_else(bad)?;
+        let (kind, target) = match verifier.split_once(' ') {
+            Some((k, t)) => (k, Some(t.trim())),
+            None => (verifier, None),
+        };
+        let verifier = match (kind, target) {
+            ("test" | "symbol", Some(t)) if !t.is_empty() && !t.contains(' ') => {
+                json!({"kind": kind, "target": t})
+            }
+            ("manual", None) => json!({"kind": "manual", "target": null}),
+            _ => {
+                return Err(format!(
+                    "line {at}: verifier must be `test <name>`, `symbol <name>` or `manual`"
+                ));
+            }
+        };
+        if requirement.is_empty() {
+            return Err(bad());
+        }
+        if items.iter().any(|i| i["spec_id"] == id) {
+            return Err(format!("line {at}: duplicate spec id {id:?}"));
+        }
+        items.push(json!({"spec_id": id, "requirement": requirement, "verifier": verifier}));
+    }
+    if items.is_empty() {
+        return Err("the SPEC has no item (`- <id>: <requirement> (verify: …)`)".to_owned());
+    }
+    Ok(items)
+}
+
+// --- skills overlay (R14, §7.1 (6)) -----------------------------------------------------------
+
+struct Overlay {
+    skills: Map<String, Value>,
+    placements: Map<String, Value>,
+    eval_custom: Option<Value>,
+    copies: Vec<(String, Vec<u8>)>,
+}
+
+fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<(&'static str, Vec<u8>, Value)> {
+    let read = |path: &Path| -> R<Vec<u8>> {
+        let mut bytes = Vec::new();
+        af_install::fsutil::open_nofollow(path)
+            .and_then(|mut f| f.read_to_end(&mut bytes))
+            .map_err(|e| {
+                refuse(
+                    "unknown_skill",
+                    format!("skill {name}: {}: {e}", path.display()),
+                )
+            })?;
+        Ok(bytes)
+    };
+    if let Some(local) = &decls.skills_local
+        && let Some(entry) = local["skills"]
+            .as_array()
+            .and_then(|a| a.iter().find(|s| s["name"] == name))
+    {
+        let path = ctx
+            .leader
+            .join(entry["path"].as_str().unwrap_or(""))
+            .join("SKILL.md");
+        return Ok((
+            "local",
+            read(&path)?,
+            json!({"kind": "local", "path": entry["path"]}),
+        ));
+    }
+    if let Some(team) = &decls.team
+        && let Some(entry) = team.skills["skills"]
+            .as_array()
+            .and_then(|a| a.iter().find(|s| s["name"] == name))
+        && entry["source"] != "kit"
+    {
+        let path = ctx
+            .leader
+            .join(entry["path"].as_str().unwrap_or(""))
+            .join("SKILL.md");
+        let tier = if entry["source"] == "repo" {
+            "project"
+        } else {
+            "team"
+        };
+        return Ok((
+            tier,
+            read(&path)?,
+            json!({"kind": tier, "path": entry["path"]}),
+        ));
+    }
+    match af_install::asset_bytes(&format!("skills/{name}/SKILL.md")) {
+        Some(bytes) => Ok(("kit", bytes.to_vec(), json!({"kind": "kit"}))),
+        None => Err(refuse(
+            "unknown_skill",
+            format!(
+                "skill {name:?} is attached but registered nowhere (kit, team.yaml, skills.local.yaml)"
+            ),
+        )),
+    }
+}
+
+fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
+    let key = format!("{}@{}", comp.id, comp.version);
+    // node path → [(name, cause)] in injection order.
+    let mut nodes: BTreeMap<String, Vec<(String, &'static str)>> = BTreeMap::new();
+    fn add(
+        nodes: &mut BTreeMap<String, Vec<(String, &'static str)>>,
+        node: &str,
+        name: &str,
+        cause: &'static str,
+    ) {
+        let list = nodes.entry(node.to_owned()).or_default();
+        if !list.iter().any(|(n, _)| n == name) {
+            list.push((name.to_owned(), cause));
+        }
+    }
+    let team_attach = decls
+        .team
+        .as_ref()
+        .map(|t| t.skills["attach"][&key].clone());
+    let local_attach = decls
+        .skills_local
+        .as_ref()
+        .map(|l| l["attach"][&key].clone());
+    for (attach, cause) in [
+        (&team_attach, "attached:team"),
+        (&local_attach, "attached:local"),
+    ] {
+        if let Some(Value::Object(map)) = attach {
+            for (node, names) in map {
+                for name in names
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    add(&mut nodes, node, name, cause);
+                }
+            }
+        }
+    }
+    let mut staged: Vec<&Value> = decls.skills_staging.iter().collect();
+    staged.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
+    for entry in &staged {
+        let (Some(name), Some(node)) = (entry["name"].as_str(), entry["node"].as_str()) else {
+            continue;
+        };
+        match entry["op"].as_str() {
+            Some("attach" | "add") => add(&mut nodes, node, name, "attached:local"),
+            Some("detach") => {
+                if let Some(list) = nodes.get_mut(node) {
+                    list.retain(|(n, _)| n != name);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(Value::Object(map)) = decls
+        .skills_local
+        .as_ref()
+        .map(|l| l["detach"][&key].clone())
+    {
+        for (node, names) in map {
+            if let Some(list) = nodes.get_mut(&node) {
+                for name in names
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                {
+                    list.retain(|(n, _)| n != name);
+                }
+            }
+        }
+    }
+    nodes.retain(|_, list| !list.is_empty());
+    let mut skills = Map::new();
+    let mut placements = Map::new();
+    let mut copies = Vec::new();
+    let empty_inject = af_core::ledger::sha256_hex(b"");
+    for (node, list) in &nodes {
+        let mut placed = Vec::new();
+        for (name, cause) in list {
+            if !skills.contains_key(name) {
+                let (tier, bytes, source) = skill_source(ctx, decls, name)?;
+                let sha = af_core::ledger::sha256_hex(&bytes);
+                skills.insert(
+                    name.clone(),
+                    json!({
+                        "sha256": sha, "tier": tier, "bytes": bytes.len(), "inject": [],
+                        "available": [], "source": source,
+                        "eval_status": if tier == "kit" { "candidate" } else { "custom" },
+                        "shadows": [], "host_delivery": "offered", "attached_to": [],
+                        "locked": false, "shadowable": false,
+                    }),
+                );
+                copies.push((format!("skill-{name}.md"), bytes));
+            }
+            let entry = skills.get_mut(name).expect("inserted");
+            entry["attached_to"]
+                .as_array_mut()
+                .expect("array")
+                .push(json!({"path": node, "cause": cause}));
+            placed.push(json!([name, entry["sha256"], empty_inject, null]));
+        }
+        placements.insert(node.clone(), Value::Array(placed));
+    }
+    let eval_custom = (!nodes.is_empty()).then(|| {
+        json!({"custom": {
+            "cause": "attach_overlay",
+            "overlay": {
+                "team": decls.team_bytes.as_ref().filter(|_| team_attach.as_ref().is_some_and(|a| a.is_object()))
+                    .map(|b| json!({"path": ".agent-flow/team.yaml", "sha256": af_core::ledger::sha256_hex(b)})),
+                "local": decls.skills_local_bytes.as_ref().map(|b| json!({"sha256": af_core::ledger::sha256_hex(b)})),
+                "staging": staged.last().map(|e| json!({"seq_max": e["seq"]})),
+            },
+        }})
+    });
+    Ok(Overlay {
+        skills,
+        placements,
+        eval_custom,
+        copies,
+    })
+}
+
+// --- repository checks (§7.1 (2)) ------------------------------------------------------------
+
+const EXECUTABLE_KEYS: [&str; 9] = [
+    "core.hookspath",
+    "core.sshcommand",
+    "core.pager",
+    "core.editor",
+    "core.askpass",
+    "sequence.editor",
+    "credential.helper",
+    "gpg.program",
+    "core.gitproxy",
+];
+
+fn falsy(v: &str) -> bool {
+    matches!(
+        v.to_ascii_lowercase().as_str(),
+        "false" | "no" | "off" | "0" | ""
+    )
+}
+
+fn repository_checks(ctx: &Ctx) -> R<()> {
+    if fs::symlink_metadata(ctx.common.join("shallow")).is_ok() {
+        return Err(refuse(
+            "repository",
+            "a shallow repository cannot prove ancestry (`--is-ancestor`); unshallow it first",
+        ));
+    }
+    let config = ctx.common.join("config");
+    let config_arg = config.to_string_lossy().into_owned();
+    let out = ctx
+        .ctl
+        .observe(
+            &ctx.leader,
+            &["config", "--file", &config_arg, "--list", "-z"],
+        )
+        .map_err(git_refusal)?;
+    for entry in out.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let text = String::from_utf8_lossy(entry);
+        let (key, value) = text.split_once('\n').unwrap_or((&text, ""));
+        let key = key.to_ascii_lowercase();
+        let why = match key.as_str() {
+            "extensions.worktreeconfig" if !falsy(value) => {
+                Some("extensions.worktreeConfig is set")
+            }
+            "extensions.refstorage" if value.eq_ignore_ascii_case("reftable") => {
+                Some("reftable ref storage")
+            }
+            "core.logallrefupdates" if falsy(value) => {
+                Some("core.logAllRefUpdates=false (no ff could be recorded)")
+            }
+            "core.fsmonitor" if !falsy(value) && !value.eq_ignore_ascii_case("true") => {
+                Some("core.fsmonitor names an executable")
+            }
+            k if EXECUTABLE_KEYS.contains(&k) => Some("the repository config names an executable"),
+            k if (k.starts_with("filter.")
+                && (k.ends_with(".clean")
+                    || k.ends_with(".smudge")
+                    || k.ends_with(".process")))
+                || (k.starts_with("diff.")
+                    && (k.ends_with(".textconv") || k.ends_with(".command")))
+                || (k.starts_with("merge.") && k.ends_with(".driver"))
+                || (k.starts_with("gpg.") && k.ends_with(".program")) =>
+            {
+                Some("the repository config names an executable")
+            }
+            _ => None,
+        };
+        if let Some(why) = why {
+            return Err(refuse(
+                "repository",
+                format!(
+                    "{why} ({key}); the run cannot observe this repository safely \
+                     (policy.repo_config_executables: refuse)"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A ref name an untrusted repository could make into a git option or a
+/// revision expression is refused before it reaches git (multi r1 rule (2)).
+fn check_branch_name(ctx: &Ctx, name: &str, what: &str) -> R<()> {
+    let bad = name.is_empty()
+        || name.starts_with('-')
+        || name.contains(char::is_whitespace)
+        || name.contains("..");
+    if bad
+        || ctx
+            .ctl
+            .observe(&ctx.leader, &["check-ref-format", "--branch", name])
+            .is_err()
+    {
+        return Err(refuse(
+            "bad_ref",
+            format!("{what} {name:?} is not a branch name git accepts as a ref"),
+        ));
+    }
+    Ok(())
+}
+
+// --- state root (#6·#161, packaging r1 P5) ------------------------------------------------------
+
+fn state_root() -> R<PathBuf> {
+    af_install::state_root::state_root(&af_install::state_root::Env::from_process())
+        .map_err(|e| refuse("state_root", e))
+}
+
+fn unsafe_dir(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return Some(format!("{} is a symlink", path.display()));
+    }
+    if !meta.is_dir() {
+        return Some(format!("{} is not a directory", path.display()));
+    }
+    if meta.uid() != rustix::process::getuid().as_raw() {
+        return Some(format!("{} is owned by another user", path.display()));
+    }
+    if meta.permissions().mode() & 0o022 != 0 {
+        return Some(format!("{} is writable by group or others", path.display()));
+    }
+    None
+}
+
+fn check_state_root(state: &Path, repo_id: &str) -> R<()> {
+    if let Some(parent) = state.parent()
+        && let Ok(meta) = fs::metadata(parent)
+    {
+        let mode = meta.permissions().mode();
+        if mode & 0o002 != 0 && mode & 0o1000 == 0 {
+            return Err(refuse(
+                "state_root",
+                format!(
+                    "{} is world-writable without the sticky bit",
+                    parent.display()
+                ),
+            ));
+        }
+    }
+    for path in [
+        state.to_path_buf(),
+        state.join("worktrees"),
+        state.join("worktrees").join(repo_id),
+    ] {
+        if let Some(why) = unsafe_dir(&path) {
+            return Err(refuse(
+                "state_root",
+                format!("unsafe state root: {why} (the central workspace root is never shared)"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The repository id: the identity of the common dir (its inode and path),
+/// not a name (#140).
+pub fn repo_id(common: &Path) -> String {
+    let (dev, ino) = fs::metadata(common).map_or((0, 0), |m| (m.dev(), m.ino()));
+    let digest = af_core::ledger::sha256_hex(
+        format!("{}\0{dev}\0{ino}", common.to_string_lossy()).as_bytes(),
+    );
+    digest[..16].to_owned()
+}
+
+// --- ids, records ------------------------------------------------------------------------------
+
+fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
+    let mut buf = vec![0u8; n];
+    fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+/// A UUIDv7 (ms timestamp, version 7, variant 10), lowercase.
+pub fn uuidv7() -> io::Result<String> {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let mut b = random_bytes(16)?;
+    b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
+    b[6] = 0x70 | (b[6] & 0x0f);
+    b[8] = 0x80 | (b[8] & 0x3f);
+    let h = hex_string(&b);
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    ))
+}
+
+fn hex_string(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn nonce() -> io::Result<String> {
+    random_bytes(16).map(|b| hex_string(&b))
+}
+
+pub fn record(
+    kind: &str,
+    payload: Value,
+    actor: Value,
+    task: Option<&str>,
+    attempt: Option<u64>,
+) -> Map<String, Value> {
+    let mut map = Map::new();
+    map.insert("ts".into(), json!(crate::now_rfc3339()));
+    map.insert("type".into(), json!(kind));
+    map.insert("actor".into(), actor);
+    map.insert("payload".into(), payload);
+    map.insert("schema".into(), json!(af_core::record::SCHEMA));
+    if let Some(task) = task {
+        map.insert("task".into(), json!(task));
+    }
+    if let Some(attempt) = attempt {
+        map.insert("attempt".into(), json!(attempt));
+    }
+    map
+}
+
+pub fn controller_actor() -> Value {
+    json!({"kind": "controller", "user": {"uid": rustix::process::getuid().as_raw()}})
+}
+
+fn principal_actor(p: Principal) -> Value {
+    let mut actor = json!({"kind": p.kind(), "user": {"uid": rustix::process::getuid().as_raw()}});
+    if let Some(host) = p.host() {
+        actor["host"] = json!(host);
+    }
+    actor
+}
+
+/// Seal `records` into a genesis ledger (the common secret check of §5 runs here).
+fn seal_all(run: &str, records: Vec<Map<String, Value>>) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    for mut r in records {
+        r.insert("run".into(), json!(run));
+        let line = if bytes.is_empty() {
+            af_core::ledger::seal_genesis(run, r)?
+        } else {
+            af_core::seal_next(&bytes, run, r)?
+        };
+        bytes.extend_from_slice(&line);
+    }
+    Ok(bytes)
+}
+
+fn prompt_protocol_digest() -> String {
+    let mut parts = Map::new();
+    for path in af_install::asset_paths() {
+        if path == "skills/agent-flow/SKILL.md" || path.starts_with("templates/") {
+            let bytes = af_install::asset_bytes(&path).expect("listed");
+            parts.insert(path.clone(), json!(af_core::ledger::sha256_hex(bytes)));
+        }
+    }
+    af_core::ledger::sha256_hex(&af_core::ledger::canonical(
+        &json!({"render_format": RENDER_FORMAT, "assets": parts}),
+    ))
+}
+
+// --- the base (#159·#208) ------------------------------------------------------------------------
+
+struct Base {
+    oid: String,
+    selected_by: &'static str,
+}
+
+fn upstream_candidates(ctx: &Ctx, base: &str) -> R<Vec<String>> {
+    let mut out = vec![format!("refs/heads/{base}")];
+    let remote = ctx
+        .ctl
+        .run(
+            &ctx.leader,
+            gitctl::Mode::Observe,
+            &["config", "--get", &format!("branch.{base}.remote")],
+        )
+        .map_err(git_refusal)?;
+    let merge = ctx
+        .ctl
+        .run(
+            &ctx.leader,
+            gitctl::Mode::Observe,
+            &["config", "--get", &format!("branch.{base}.merge")],
+        )
+        .map_err(git_refusal)?;
+    let value = |a: &(i32, Vec<u8>, Vec<u8>)| -> Option<String> {
+        (a.0 == 0).then(|| String::from_utf8_lossy(&a.1).trim().to_owned())
+    };
+    if let (Some(remote), Some(merge)) = (value(&remote), value(&merge))
+        && let Some(branch) = merge.strip_prefix("refs/heads/")
+        && !remote.starts_with('-')
+        && remote != "."
+    {
+        out.push(format!("refs/remotes/{remote}/{branch}"));
+    }
+    let origin = format!("refs/remotes/origin/{base}");
+    if !out.contains(&origin) {
+        out.push(origin);
+    }
+    Ok(out)
+}
+
+/// v1 #208 on `--reuse-existing-worktree`: of the merge-bases of the
+/// checkout with the declared base and its upstream candidates, the most
+/// descendant; when no order is provable, the remote's (already integrated).
+fn reuse_base(ctx: &Ctx, base: &str, head: &str) -> R<Base> {
+    let mut bases: Vec<(String, bool)> = Vec::new();
+    for candidate in upstream_candidates(ctx, base)? {
+        if ctx
+            .ctl
+            .commit_of(&ctx.leader, &candidate)
+            .map_err(git_refusal)?
+            .is_none()
+        {
+            continue;
+        }
+        let out = ctx
+            .ctl
+            .observe(
+                &ctx.leader,
+                &["merge-base", "--end-of-options", head, &candidate],
+            )
+            .map_err(git_refusal)?;
+        let oid = String::from_utf8_lossy(&out).trim().to_owned();
+        if !oid.is_empty() && !bases.iter().any(|(b, _)| *b == oid) {
+            bases.push((oid, candidate.starts_with("refs/remotes/")));
+        }
+    }
+    if bases.is_empty() {
+        return Err(refuse(
+            "missing_base",
+            format!("the declared base {base:?} does not exist"),
+        ));
+    }
+    for (oid, _) in &bases {
+        let mut descendant = true;
+        for (other, _) in &bases {
+            if other != oid
+                && !ctx
+                    .ctl
+                    .is_ancestor(&ctx.leader, other, oid)
+                    .map_err(git_refusal)?
+            {
+                descendant = false;
+                break;
+            }
+        }
+        if descendant {
+            return Ok(Base {
+                oid: oid.clone(),
+                selected_by: "reuse_merge_base",
+            });
+        }
+    }
+    let remote = bases
+        .iter()
+        .find(|(_, remote)| *remote)
+        .unwrap_or(&bases[0]);
+    Ok(Base {
+        oid: remote.0.clone(),
+        selected_by: "reuse_merge_base",
+    })
+}
+
+// --- machine config carry (#142) -----------------------------------------------------------------
+
+fn matches_glob(pattern: &str, name: &str) -> bool {
+    fn go(p: &[u8], n: &[u8]) -> bool {
+        match (p.first(), n.first()) {
+            (None, None) => true,
+            (Some(b'*'), _) => go(&p[1..], n) || (!n.is_empty() && go(p, &n[1..])),
+            (Some(b'?'), Some(_)) => go(&p[1..], &n[1..]),
+            (Some(a), Some(b)) if a == b => go(&p[1..], &n[1..]),
+            _ => false,
+        }
+    }
+    go(pattern.as_bytes(), name.as_bytes())
+}
+
+fn carry(leader: &Path, ws: &Path, patterns: &[String]) -> Value {
+    let mut copied = Vec::new();
+    let mut skipped = Vec::new();
+    for pattern in patterns {
+        let (dir, last) = pattern.rsplit_once('/').unwrap_or(("", pattern.as_str()));
+        let names: Vec<String> = if last.contains(['*', '?']) {
+            fs::read_dir(leader.join(dir))
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| matches_glob(last, n))
+                .map(|n| {
+                    if dir.is_empty() {
+                        n
+                    } else {
+                        format!("{dir}/{n}")
+                    }
+                })
+                .collect()
+        } else {
+            vec![pattern.clone()]
+        };
+        if names.is_empty() {
+            skipped.push(json!({"path": pattern, "why": "missing"}));
+        }
+        for rel in names {
+            let why = if rel.split('/').any(|p| p == ".." || p.is_empty()) {
+                Some("escapes")
+            } else if symlink_component(leader, &rel).is_some()
+                || symlink_component(ws, &rel).is_some()
+            {
+                Some("symlink")
+            } else if fs::symlink_metadata(ws.join(&rel)).is_ok() {
+                Some("exists")
+            } else if !fs::metadata(leader.join(&rel)).is_ok_and(|m| m.is_file()) {
+                Some("missing")
+            } else {
+                None
+            };
+            if let Some(why) = why {
+                skipped.push(json!({"path": rel, "why": why}));
+                continue;
+            }
+            let result = (|| -> io::Result<()> {
+                let bytes = fs::read(leader.join(&rel))?;
+                let target = ws.join(&rel);
+                if let Some(parent) = target.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                let mode = fs::metadata(leader.join(&rel))?.permissions().mode() & 0o777;
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&target)?;
+                std::io::Write::write_all(&mut file, &bytes)?;
+                fs::set_permissions(&target, fs::Permissions::from_mode(mode))?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => copied.push(json!(rel)),
+                Err(e) => skipped.push(json!({"path": rel, "why": format!("copy failed: {e}")})),
+            }
+        }
+    }
+    json!({"copied": copied, "skipped": skipped})
+}
+
+// --- the command ---------------------------------------------------------------------------------
+
+struct Plan {
+    run: String,
+    ws_name: String,
+    ws_path: PathBuf,
+    reuse: bool,
+    base: String,
+    branch: String,
+    state: PathBuf,
+    repo_id: String,
+    genesis: Vec<u8>,
+    secret: String,
+    composition: &'static [u8],
+    skill_copies: Vec<(String, Vec<u8>)>,
+    baseline: Snapshot,
+    spec: Option<Vec<u8>>,
+    carry: Vec<String>,
+    report: Value,
+}
+
+fn banner(code: &str, text: impl Into<String>) -> Value {
+    json!({"code": code, "text": text.into()})
+}
+
+fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
+    // Composition and declarations.
+    let decls = declarations(ctx).map_err(decl_refusal)?;
+    let comp = composition(opts, &decls)?;
+    if let Some(min) = decls
+        .team
+        .as_ref()
+        .and_then(|t| t.json.get("kit"))
+        .and_then(|k| k.get("min_version"))
+        .and_then(Value::as_str)
+    {
+        let have = af_install::install::version_key(VERSION);
+        let want = af_install::install::version_key(min);
+        if want.is_none() || have < want {
+            return Err(refuse(
+                "kit_too_old",
+                format!("team.yaml needs kit {min} or newer; this kit is {VERSION}"),
+            ));
+        }
+    }
+
+    // The checkout the run will work in.
+    let registry = gitctl::worktrees(&ctx.ctl, &ctx.leader).map_err(|e| {
+        fail(
+            "git_unavailable",
+            format!("cannot list the registered worktrees: {e}"),
+        )
+    })?;
+    let views = crate::runsel::all(&ctx.leader, &ctx.common);
+    let mut reused: Option<(PathBuf, String, String)> = None;
+    if ctx.linked {
+        if !opts.reuse {
+            return Err(refuse(
+                "linked_checkout",
+                format!(
+                    "start runs from the leader checkout {}; to make this linked checkout the run's \
+                     integration workspace pass --reuse-existing-worktree",
+                    ctx.leader.display()
+                ),
+            ));
+        }
+        let entry = registry
+            .iter()
+            .find(|r| canonical(&r.path) == ctx.top)
+            .ok_or_else(|| {
+                refuse(
+                    "unregistered",
+                    format!("{} is not a registered worktree", ctx.top.display()),
+                )
+            })?;
+        let Some(branch) = entry.branch.clone() else {
+            return Err(refuse(
+                "detached_head",
+                "the checkout has a detached HEAD; check out a branch first",
+            ));
+        };
+        if let Some(name) = branch.strip_prefix("refs/heads/")
+            && PROTECTED_BRANCHES.contains(&name)
+        {
+            return Err(refuse(
+                "protected_branch",
+                format!("the checkout is on the protected branch {name}; use a work branch"),
+            ));
+        }
+        if let Some(owner) = crate::runsel::by_checkout(&views, &ctx.top) {
+            return Err(refuse(
+                "owned_by_run",
+                format!(
+                    "{} is the integration workspace of run {}",
+                    ctx.top.display(),
+                    owner.run
+                ),
+            ));
+        }
+        let head = entry.head.clone().unwrap_or_default();
+        reused = Some((ctx.top.clone(), branch, head));
+    } else if opts.reuse {
+        return Err(refuse(
+            "not_linked",
+            "--reuse-existing-worktree names a linked checkout; run it there",
+        ));
+    }
+    if reused.is_some() {
+        let active: Vec<&crate::runsel::RunView> = views.iter().filter(|v| v.active).collect();
+        if !active.is_empty() {
+            return Err(refuse(
+                "active_run",
+                format!(
+                    "a checkout is not adopted while a run is active (#152): {} — end it first (`af abort --run <id>`)",
+                    active
+                        .iter()
+                        .map(|v| v.run.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+    }
+
+    repository_checks(ctx)?;
+
+    // The leader's three axes (one snapshot: dirty check and baseline).
+    let measured = observe::measure(&ctx.leader, &ctx.common, &ctx.ctl).map_err(|e| {
+        fail(
+            "git_unavailable",
+            format!("the leader could not be observed: {e}"),
+        )
+    })?;
+    if !measured.status_paths.is_empty() && !opts.allow_dirty {
+        return Err(refuse(
+            "dirty_leader",
+            format!(
+                "the leader has uncommitted changes ({}); commit or stash them, or pass --allow-dirty",
+                measured.status_paths.join(", ")
+            ),
+        ));
+    }
+
+    // Stacks: detection (a proposal), then the selection order.
+    let depth = envelope(&decls)
+        .get("detect")
+        .and_then(|d| d.get("max_depth"))
+        .and_then(Value::as_u64)
+        .map_or(af_core::detect::DEFAULT_MAX_DEPTH, |d| d as u32);
+    let report = stack::detect_at(&ctx.top, &ctx.leader, &ctx.ctl.path, depth)
+        .map_err(|e| fail("git_unavailable", format!("stack detection: {e}")))?;
+    let selection = select(opts, &decls, &report)?;
+    if selection.stacks.len() >= 2 {
+        let mut r = refuse(
+            "multi_stack",
+            format!(
+                "{} stacks were selected ({}); multi-stack verify is stage 1b — declare one stack \
+                 (team.yaml stacks[] or stacks.local.yaml) for this run",
+                selection.stacks.len(),
+                selection
+                    .stacks
+                    .iter()
+                    .map(|s| format!("{}:{}@{}", s.id, s.profile, s.root))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+        r.extra
+            .insert("candidates".into(), candidates_value(&report));
+        return Err(r);
+    }
+    let pinned = resolve_stacks(ctx, &selection.stacks)?;
+    let first = pinned.first().expect("one stack");
+    let required = required_gates(&first.resolved.profile);
+    let require = envelope(&decls)
+        .get("require_gates")
+        .and_then(Value::as_str)
+        .unwrap_or("warn")
+        .to_owned();
+    let mut banners: Vec<Value> = Vec::new();
+    let require_reason = (required == 0).then_some(if selection.fallback {
+        "unsupported_stack"
+    } else {
+        "declared_no_gates"
+    });
+    if let Some(reason) = require_reason {
+        if require == "refuse" {
+            return Err(refuse(
+                "require_gates",
+                format!(
+                    "the pinned profile {} has no required gate ({reason}) and the team envelope \
+                     requires gates; declare a gate or change the team envelope",
+                    first.stack.profile
+                ),
+            ));
+        }
+        banners.push(banner(
+            "W-P3",
+            format!("필수 gate 0: verify가 아무것도 증명하지 않음 ({reason})"),
+        ));
+    }
+    let verify_stacks = if selection.team_declared {
+        envelope(&decls)
+            .get("verify")
+            .and_then(|v| v.get("stacks"))
+            .and_then(Value::as_str)
+            .unwrap_or("all")
+            .to_owned()
+    } else {
+        "all".to_owned()
+    };
+    let policy = json!({
+        "verify": {"stacks": verify_stacks},
+        "require_gates": require,
+        "require_gates_reason": require_reason,
+    });
+    let projection: Vec<Value> = pinned
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.stack.id, "profile": p.stack.profile, "digest": p.resolved.digest,
+                "root": p.stack.root, "provision_root": p.stack.provision_root,
+                "depends_on": p.stack.depends_on, "gates_always": p.stack.gates_always,
+            })
+        })
+        .collect();
+    let effective_digest = af_core::ledger::sha256_hex(&af_core::ledger::canonical(
+        &json!({"stacks": projection, "policy": policy}),
+    ));
+    let stack_pins: Vec<Value> = pinned
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            json!({
+                "id": p.stack.id, "profile": p.stack.profile, "digest": p.resolved.digest,
+                "root": p.stack.root, "provision_root": p.stack.provision_root,
+                "depends_on": p.stack.depends_on, "gates_always": p.stack.gates_always,
+                "selected_by": p.stack.selected_by, "overrides_team": p.stack.overrides_team,
+                "ignored_overrides": selection.ignored, "signals": p.stack.signals,
+                "disagreement": if i == 0 { selection.disagreement.clone().unwrap_or(Value::Null) } else { Value::Null },
+                "local_override_digest": p.resolved.local_override_digest,
+            })
+        })
+        .collect();
+    let team_stacks = decls.team.as_ref().and_then(|t| t.stacks.clone());
+    let allow: Vec<String> = decls
+        .team
+        .as_ref()
+        .map(|t| t.envelope.allow_override.clone())
+        .unwrap_or_default();
+    let declaration_digest = stacks::declaration_digest(
+        team_stacks.as_deref().map(|s| (s, allow.as_slice())),
+        decls.local.as_ref(),
+        &decls.staging,
+    );
+    if pinned.iter().any(|p| p.stack.selected_by == "auto") {
+        banners.push(banner(
+            "W-P1",
+            "확정되지 않은 스택(auto) — `af stack confirm --from-detect`로 확정",
+        ));
+    }
+    if selection.disagreement.is_some() {
+        banners.push(banner(
+            "W-P2",
+            "팀 pin과 탐지가 다름 — 차단 아님, 다음 확인 때 반영",
+        ));
+    }
+    if !selection.ignored.is_empty() {
+        banners.push(banner(
+            "W-P5",
+            format!(
+                "팀 pin이 정본 — 무시한 override: {}",
+                selection.ignored.join(", ")
+            ),
+        ));
+    }
+
+    // Base and target (#159; #208 on reuse).
+    let profile = &first.resolved.profile;
+    let base_name = profile["branching"]["base"]
+        .as_str()
+        .unwrap_or("main")
+        .to_owned();
+    check_branch_name(ctx, &base_name, "branching.base")?;
+    let target_name = profile["pr"]["target_branch"]
+        .as_str()
+        .map_or_else(|| base_name.clone(), str::to_owned);
+    check_branch_name(ctx, &target_name, "pr.target_branch")?;
+    let base = match &reused {
+        Some((_, _, head)) => reuse_base(ctx, &base_name, head)?,
+        None => match ctx
+            .ctl
+            .commit_of(&ctx.leader, &format!("refs/heads/{base_name}"))
+            .map_err(git_refusal)?
+        {
+            Some(oid) => Base {
+                oid,
+                selected_by: "profile",
+            },
+            None => {
+                return Err(refuse(
+                    "missing_base",
+                    format!(
+                        "the profile's base branch {base_name:?} does not exist (refs/heads/{base_name})"
+                    ),
+                ));
+            }
+        },
+    };
+
+    // Spec, models, skills.
+    let spec = match &opts.spec {
+        None => None,
+        Some(path) => {
+            let path = ctx.cwd.join(path);
+            let bytes = fs::read(&path)
+                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+            let text = String::from_utf8(bytes.clone())
+                .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
+            let items = parse_spec(&text)
+                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+            for (i, item) in items.iter().enumerate() {
+                if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or(""))
+                    .is_some()
+                {
+                    return Err(refuse(
+                        "secret_shaped",
+                        format!(
+                            "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove \
+                             the credential from the SPEC and start again — nothing was recorded"
+                        ),
+                    ));
+                }
+            }
+            Some((bytes, items))
+        }
+    };
+    let providers = providers(opts)?;
+    let overlay = overlay(ctx, &decls, &comp)?;
+
+    // The state root and the workspace path.
+    let state = state_root()?;
+    let repo_id = repo_id(&ctx.common);
+    check_state_root(&state, &repo_id)?;
+    let run = uuidv7().map_err(|e| fail("io", format!("random: {e}")))?;
+    let ws_name = format!("int-{run}");
+    let (ws_path, branch, reuse) = match &reused {
+        Some((path, branch, _)) => (path.clone(), branch.clone(), true),
+        None => (
+            state.join("worktrees").join(&repo_id).join(&ws_name),
+            format!("refs/heads/{ws_name}"),
+            false,
+        ),
+    };
+    let carry: Vec<String> = profile["branching"]["worktree_setup"]["copy"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    // The genesis ledger.
+    let policy_pinned = policy_pinned(&decls)?;
+    let pricing =
+        af_core::ledger::sha256_hex(af_install::asset_bytes("pricing.json").unwrap_or(b""));
+    let protocol = prompt_protocol_digest();
+    let hosts: Vec<String> = ctx.record.value["hooks"]["hosts"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    let registered = hosts.iter().any(|h| h == "claude");
+    let host_compat = json!({
+        "host": if registered { "claude" } else { "generic" },
+        "registered": registered,
+        "observed": ctx.principal.host(),
+        "roles": ["worker"],
+        "grade": null,
+        "last_verified_version": null,
+    });
+    let digest_source = af_core::ledger::sha256_hex(comp.bytes);
+    let treatment = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&json!({
+        "graph": digest_source, "subgraphs": {}, "node_types": {}, "prompts": {},
+        "skills": overlay.placements, "skill_rules_digest": null, "loader_format": LOADER_FORMAT,
+        "render_format": RENDER_FORMAT, "prompt_protocol_digest": protocol,
+        "policy_envelope": envelope(&decls),
+    })));
+    let eval_status: Value = af_install::asset_bytes("compositions/eval_status.json")
+        .and_then(|b| serde_json::from_slice::<Value>(b).ok())
+        .and_then(|v| v.get(&treatment).and_then(|e| e.get("status")).cloned())
+        .unwrap_or_else(|| json!("candidate"));
+    if eval_status == "retired" {
+        return Err(refuse(
+            "unknown_composition",
+            format!("{}@{} is retired", comp.id, comp.version),
+        ));
+    }
+    let eval_status = overlay.eval_custom.clone().unwrap_or(eval_status);
+    let team_pin = match &decls.team_bytes {
+        None => Value::Null,
+        Some(bytes) => {
+            let rel = ".agent-flow/team.yaml";
+            let blob = ctx
+                .ctl
+                .observe(&ctx.leader, &["hash-object", "--no-filters", "--", rel])
+                .map_err(git_refusal)?;
+            json!({
+                "path": rel,
+                "blob_oid": String::from_utf8_lossy(&blob).trim(),
+                "digest": af_core::ledger::sha256_hex(bytes),
+                "kit_version_observed": VERSION,
+                "profile_digest": first.resolved.digest,
+                "final_policy_digest": af_core::ledger::sha256_hex(&af_core::ledger::canonical(&policy_pinned)),
+                "override_sources": pinned.iter().filter(|p| p.stack.overrides_team)
+                    .map(|p| p.stack.selected_by).collect::<Vec<_>>(),
+            })
+        }
+    };
+    let bundle = json!({
+        "graph": {
+            "id": comp.id, "version": comp.version, "digest_source": digest_source,
+            "digest_expanded": digest_source, "treatment_digest": treatment, "subgraphs": {},
+            "node_types": {}, "prompts": {}, "loader_format": LOADER_FORMAT, "source": null,
+            "eval_status": eval_status, "selected_by": comp.selected_by,
+        },
+        "team": team_pin,
+        "skills": overlay.skills,
+        "skills_placements": overlay.placements,
+        "profile": {
+            "stacks": stack_pins,
+            "policy": policy,
+            "detect_rules_digest": report.detect_rules_digest,
+            "stacks_declaration_digest": declaration_digest,
+            "effective_digest": effective_digest,
+        },
+    });
+    let mut created = json!({
+        "kit_version": VERSION,
+        "render_format": RENDER_FORMAT,
+        "pricing_digest": pricing,
+        "prompt_protocol_digest": protocol,
+        "providers": providers,
+        "host_compat": host_compat,
+        "enforcement": "none",
+        "integration_base_oid": base.oid,
+        "cost": {"coverage": "controller_spawned_only"},
+        "target_ref": format!("refs/heads/{target_name}"),
+        "security_digest": measured.snapshot.security,
+        "base_selected_by": base.selected_by,
+    });
+    if created["providers"].is_null() {
+        created["providers"] = json!([]);
+    }
+    let head = observe::head_oid(&measured.snapshot);
+    let nonce = nonce().map_err(|e| fail("io", format!("random: {e}")))?;
+    let actor = controller_actor();
+    let mut records = vec![
+        record(
+            "run.created",
+            created,
+            principal_actor(ctx.principal),
+            None,
+            None,
+        ),
+        record("policy.pinned", policy_pinned, actor.clone(), None, None),
+        record("bundle.pinned", bundle, actor.clone(), None, None),
+        record(
+            "leader.observed",
+            observe::payload(1, &head, &measured, None),
+            actor.clone(),
+            None,
+            None,
+        ),
+        record(
+            "ws.allocated",
+            json!({"ws": ws_name, "kind": "integration", "path": ws_path.to_string_lossy(),
+                   "branch": branch, "base_oid": base.oid, "host_registrations": null}),
+            actor.clone(),
+            None,
+            None,
+        ),
+    ];
+    let mut spec_bytes = None;
+    if let Some((bytes, items)) = spec {
+        records.push(record(
+            "spec.baselined",
+            json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
+                   "artifact_digest": af_core::ledger::sha256_hex(&bytes), "items": items}),
+            actor.clone(),
+            None,
+            None,
+        ));
+        spec_bytes = Some(bytes);
+    }
+    records.push(record(
+        "node.entered",
+        json!({"invocation": "i1", "path": "spec", "kind": "spec", "scope": "run", "cause": "start", "inputs": {}}),
+        actor.clone(),
+        None,
+        None,
+    ));
+    records.push(record(
+        "attempt.reserved",
+        json!({"task": TASK, "attempt": 1, "nonce": nonce, "cause": "initial"}),
+        actor.clone(),
+        Some(TASK),
+        Some(1),
+    ));
+    records.push(record(
+        "cost.call",
+        host_cost_call(1),
+        actor,
+        Some(TASK),
+        Some(1),
+    ));
+    let genesis = seal_all(&run, records).map_err(|why| {
+        if why.starts_with(af_core::secret::SECRET_REFUSAL) {
+            refuse("secret_shaped", format!("{why} — nothing was recorded"))
+        } else {
+            fail(
+                "internal",
+                format!("the genesis ledger does not seal: {why}"),
+            )
+        }
+    })?;
+    let secret = nonce_secret()?;
+    banners.push(banner(
+        "W-ENF",
+        "격리 미보장(v1 경계 강도) — enforcement: none",
+    ));
+    if eval_status_is_candidate(&json!(eval_status_value(&genesis, &run))) {
+        banners.push(banner(
+            "W-EVAL",
+            format!("{}@{}: 미측정(candidate)", comp.id, comp.version),
+        ));
+    }
+    banners.push(banner(
+        "W-WRITE",
+        "쓰기 분담은 subagent에 맡기지 말 것(읽기·분석·검증 분담만) — 한 int ws 동시 쓰기는 막지 않는다",
+    ));
+    let report = json!({
+        "run": run,
+        "ws": {"name": ws_name, "path": ws_path.to_string_lossy(), "branch": branch, "base_oid": base.oid},
+        "composition": {"id": comp.id, "version": comp.version, "selected_by": comp.selected_by},
+        "stacks": pinned.iter().map(|p| json!({"id": p.stack.id, "profile": p.stack.profile,
+            "root": p.stack.root, "selected_by": p.stack.selected_by})).collect::<Vec<_>>(),
+        "banners": banners,
+        "spec_rev": spec_bytes.as_ref().map(|_| 1),
+    });
+    Ok(Plan {
+        run,
+        ws_name,
+        ws_path,
+        reuse,
+        base: base.oid,
+        branch,
+        state,
+        repo_id,
+        genesis,
+        secret,
+        composition: comp.bytes,
+        skill_copies: overlay.copies,
+        baseline: measured.snapshot,
+        spec: spec_bytes,
+        carry,
+        report,
+    })
+}
+
+fn eval_status_value(genesis: &[u8], run: &str) -> Value {
+    let read = af_core::read(genesis, run);
+    read.ledger
+        .records
+        .iter()
+        .find_map(|r| match &r.payload {
+            af_core::record::Payload::BundlePinned(b) => Some(b.graph.eval_status.clone()),
+            _ => None,
+        })
+        .unwrap_or(Value::Null)
+}
+
+fn eval_status_is_candidate(v: &Value) -> bool {
+    v == "candidate"
+}
+
+fn nonce_secret() -> R<String> {
+    random_bytes(32)
+        .map(|b| hex_string(&b))
+        .map_err(|e| fail("io", format!("random: {e}")))
+}
+
+/// The pre-record of a host-session attempt (`cost.call{kind: host,
+/// incomplete}`, §16.2: the usage is observed from the transcript later).
+pub fn host_cost_call(attempt: u64) -> Value {
+    json!({
+        "call_id": nonce().unwrap_or_default(),
+        "kind": "host",
+        "model_requested": null,
+        "kit_version": VERSION,
+        "status": "incomplete",
+        "attempt": attempt,
+    })
+}
+
+/// What the write phase created, for the rollback.
+#[derive(Default)]
+struct Made {
+    dirs: Vec<PathBuf>,
+    worktree: bool,
+    run_dir: bool,
+    claim: bool,
+}
+
+fn make_dir(path: &Path, made: &mut Made) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(()),
+        Err(_) => {
+            fs::create_dir(path)?;
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            made.dirs.push(path.to_path_buf());
+            Ok(())
+        }
+    }
+}
+
+fn rollback(ctx: &Ctx, plan: &Plan, made: &Made) {
+    if made.claim {
+        let _ = claim::release(&ctx.leader, &plan.run);
+    }
+    if made.run_dir {
+        let _ = fs::remove_dir_all(ctx.common.join("agent-flow").join("runs").join(&plan.run));
+    }
+    if made.worktree && !plan.reuse {
+        // Only the checkout this call registered, by its registry path (#129).
+        let registered = gitctl::worktrees(&ctx.ctl, &ctx.leader)
+            .map(|list| {
+                list.iter()
+                    .any(|r| canonical(&r.path) == canonical(&plan.ws_path))
+            })
+            .unwrap_or(false);
+        if registered {
+            let path = plan.ws_path.to_string_lossy().into_owned();
+            let _ = ctx
+                .ctl
+                .mutate(&ctx.leader, &["worktree", "remove", "--force", "--", &path]);
+            let short = plan.branch.trim_start_matches("refs/heads/").to_owned();
+            let _ = ctx.ctl.mutate(&ctx.leader, &["branch", "-D", "--", &short]);
+        }
+    }
+    for dir in made.dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+fn write(ctx: &Ctx, plan: &Plan, made: &mut Made) -> R<Value> {
+    let io_fail = |what: &str, e: io::Error| fail("io", format!("{what}: {e}"));
+    // Serialize workspace creation of the repository (T6).
+    let lock_path = ctx.common.join("agent-flow").join("worktree-create.lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| io_fail("worktree-create.lock", e))?;
+    lock.lock()
+        .map_err(|e| io_fail("worktree-create.lock", e))?;
+    if !plan.reuse {
+        // The state root's ancestors are the user's (`~/.local/state`), made like XDG does.
+        if let Some(parent) = plan.state.parent() {
+            fs::create_dir_all(parent).map_err(|e| io_fail("state root", e))?;
+        }
+        make_dir(&plan.state, made).map_err(|e| io_fail("state root", e))?;
+        make_dir(&plan.state.join("worktrees"), made).map_err(|e| io_fail("state root", e))?;
+        make_dir(&plan.state.join("worktrees").join(&plan.repo_id), made)
+            .map_err(|e| io_fail("state root", e))?;
+        check_state_root(&plan.state, &plan.repo_id)?;
+        if fs::symlink_metadata(&plan.ws_path).is_ok() {
+            return Err(fail(
+                "io",
+                format!("{} already exists", plan.ws_path.display()),
+            ));
+        }
+        let path = plan.ws_path.to_string_lossy().into_owned();
+        made.worktree = true;
+        ctx.ctl
+            .mutate(
+                &ctx.leader,
+                &[
+                    "worktree",
+                    "add",
+                    "-b",
+                    &plan.ws_name,
+                    "--no-track",
+                    &path,
+                    &plan.base,
+                ],
+            )
+            .map_err(|e| fail("git_unavailable", format!("git worktree add: {e}")))?;
+    }
+    let registration =
+        af_boundary::repo::registration(&ctx.common, &plan.ws_path).ok_or_else(|| {
+            fail(
+                "io",
+                format!("{} is not a registered worktree", plan.ws_path.display()),
+            )
+        })?;
+    let setup = if plan.reuse {
+        json!({"copied": [], "skipped": []})
+    } else {
+        carry(&ctx.leader, &plan.ws_path, &plan.carry)
+    };
+    if let Some(spec) = &plan.spec {
+        let dir = plan.ws_path.join(".agent-flow");
+        fs::create_dir_all(&dir).map_err(|e| io_fail(".agent-flow/spec.md", e))?;
+        let target = dir.join("spec.md");
+        if fs::symlink_metadata(&target).is_ok() {
+            return Err(fail("io", format!("{} already exists", target.display())));
+        }
+        fs::write(&target, spec).map_err(|e| io_fail(".agent-flow/spec.md", e))?;
+    }
+    // The run directory: lock, secret, bundle copy, accepted snapshot, ledger.
+    let dir = RunDir::create(&ctx.common, &plan.run).map_err(|e| io_fail("run directory", e))?;
+    made.run_dir = true;
+    let run_lock = dir.lock().map_err(|e| io_fail("run lock", e))?;
+    dir.write_sidecar(&run_lock, "secret", plan.secret.as_bytes())
+        .map_err(|e| io_fail("run secret", e))?;
+    dir.write_in(&run_lock, "bundle", "composition.yaml", plan.composition)
+        .map_err(|e| io_fail("bundle copy", e))?;
+    for (name, bytes) in &plan.skill_copies {
+        dir.write_in(&run_lock, "bundle", name, bytes)
+            .map_err(|e| io_fail("bundle copy", e))?;
+    }
+    let baseline = serde_json::to_vec(&plan.baseline).expect("snapshot serialises");
+    dir.write_in(&run_lock, observe::SIDECAR_DIR, "1.json", &baseline)
+        .map_err(|e| io_fail("leader snapshot", e))?;
+    dir.write_genesis(&run_lock, &plan.genesis)
+        .map_err(|e| io_fail("ledger", e))?;
+    let seq = af_core::read(&plan.genesis, &plan.run)
+        .ledger
+        .records
+        .iter()
+        .find(|r| r.kind == "ws.allocated")
+        .map_or(0, |r| r.seq);
+    let bytes = claim::body(&plan.run, &plan.ws_name, &plan.ws_path, &registration, seq);
+    made.claim = true;
+    claim::publish(&ctx.leader, &plan.run, &bytes).map_err(|e| io_fail("claim", e))?;
+    drop(run_lock);
+    drop(lock);
+    Ok(setup)
+}
+
+pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
+    let opts = parse(args).map_err(|e| (format!("start: {e}\n{USAGE}"), 2))?;
+    let outcome = (|| -> R<(String, u8)> {
+        let ctx = context(&opts)?;
+        let plan = plan(&opts, &ctx)?;
+        let mut made = Made::default();
+        let setup = match write(&ctx, &plan, &mut made) {
+            Ok(setup) => setup,
+            Err(e) => {
+                rollback(&ctx, &plan, &made);
+                return Err(e);
+            }
+        };
+        let mut report = plan.report.clone();
+        report["setup"] = setup;
+        let read = af_core::read(&plan.genesis, &plan.run);
+        let decision = af_core::decide_read(&read);
+        report["decision"] = serde_json::to_value(&decision).expect("serialises");
+        let status = project::status_json(
+            &plan.run,
+            &plan.ws_name,
+            &read.ledger.records,
+            &decision,
+            None,
+        );
+        let mut out = crate::line(&report);
+        out.push_str(&project::v1_lines(&status));
+        Ok((out, crate::exit_code(&decision)))
+    })();
+    match outcome {
+        Ok(out) => Ok(out),
+        Err(r) => {
+            let mut body = Map::new();
+            body.insert("refused".into(), json!(r.code));
+            body.insert("message".into(), json!(r.message));
+            for (k, v) in r.extra {
+                body.insert(k, v);
+            }
+            // The report goes to stdout (one JSON line, no v1 lines: nothing
+            // to bind), the reason to stderr.
+            let _ = std::io::Write::write_all(
+                &mut std::io::stdout().lock(),
+                crate::line(&Value::Object(body)).as_bytes(),
+            );
+            Err((format!("start: {}", r.message), r.rc))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_items_are_strict() {
+        let items =
+            parse_spec("# x\n- S1: a b (verify: test t)\n- S2: c (verify: manual)\n").unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["verifier"], json!({"kind": "test", "target": "t"}));
+        for bad in [
+            "- S1: no verifier\n",
+            "- S1: a (verify: manual x)\n",
+            "- S1: a (verify: test)\n",
+            "- S1: a (verify: oracle x)\n",
+            "- S1: a (verify: manual)\n- S1: b (verify: manual)\n",
+            "",
+        ] {
+            assert!(parse_spec(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn uuidv7_is_well_formed() {
+        let id = uuidv7().unwrap();
+        assert!(crate::runsel::is_uuidv7(&id), "{id}");
+    }
+
+    #[test]
+    fn globs_match_one_component() {
+        assert!(matches_glob("*.properties", "local.properties"));
+        assert!(!matches_glob("*.properties", "local.cfg"));
+        assert!(matches_glob("a?c", "abc"));
+    }
+}

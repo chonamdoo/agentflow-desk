@@ -201,7 +201,7 @@ impl World {
     }
 
     fn snapshot(&self) -> snapshot::Snapshot {
-        snapshot::capture(
+        snapshot::capture_retrying(
             &self.leader,
             &self.common,
             self.git().as_ref(),
@@ -741,8 +741,20 @@ fn tripwire(world: &World, host: Host, event: &HostEvent) -> Verdict {
         return Verdict::Allow;
     };
     let now = world.snapshot();
+    // A status-axis report the run approved (`approval.leader_drift_ack` of
+    // the recorded `leader.observed`) is the new status baseline (§7.2: the
+    // ack re-baselines exactly the reported state, #169).
+    let mut baseline = b.leader_snapshot.clone();
+    if let Some(digest) = snapshot::status_report_digest(&now)
+        && world
+            .run(&b.run)
+            .and_then(|r| r.records.as_deref())
+            .is_some_and(|records| acknowledged(records, &digest))
+    {
+        baseline.status = now.status.clone();
+    }
     let findings = snapshot::compare(
-        &b.leader_snapshot,
+        &baseline,
         &now,
         &world.leader,
         &world.common,
@@ -758,6 +770,28 @@ fn tripwire(world: &World, host: Host, event: &HostEvent) -> Verdict {
         b.checkout,
         b.ws
     ))
+}
+
+/// Whether the latest status-axis approval of the run approves `digest`
+/// (the ack names a recorded observation with that report).
+fn acknowledged(records: &[Record], digest: &str) -> bool {
+    use af_core::record::Payload;
+    let mut reports = std::collections::BTreeMap::new();
+    let mut acked: Option<String> = None;
+    for record in records {
+        match &record.payload {
+            Payload::LeaderObserved(o) => {
+                reports.insert(o.observation_seq, o.report_digest.clone());
+            }
+            Payload::ApprovalLeaderDriftAck(a)
+                if reports.get(&a.observation_seq) == Some(&a.report_digest) =>
+            {
+                acked = Some(a.report_digest.clone());
+            }
+            _ => {}
+        }
+    }
+    acked.as_deref() == Some(digest)
 }
 
 fn spool_hook(world: &World, host: Host, event: &HostEvent) -> Result<(), String> {

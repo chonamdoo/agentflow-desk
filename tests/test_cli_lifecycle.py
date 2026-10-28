@@ -204,7 +204,7 @@ def test_start_pins_profile_base_oid_and_rejects_missing_base(af_bin: Path, tmp_
     rp.git("branch", "release")
     rp.commit(rp.leader, "on-main.txt", "x\n")
     sh.write(rp.leader / ".agent-flow" / "profiles" / "python.local.yaml",
-             "branching:\n  base: release\npr:\n  target_branch: release\n")
+             "branching:\n  base: release\n  integration: release\npr:\n  target_branch: release\n")
     body, _ = sh.ok_start(rp)
     created = sh.one(rp, body["run"], "run.created")
     assert created["integration_base_oid"] == main
@@ -483,10 +483,7 @@ def test_continue_classifies_leader_changes_on_three_axes(af_bin: Path, tmp_path
     cont = lambda: sh.af(rp, "continue", "--run", run, cwd=ws)  # noqa: E731
     first = cont()
     assert first.returncode == 0 and sh.report(first)["appended"] == []
-    bh.fast_forward_leader(rp)
-    pulled = cont()
-    assert pulled.returncode == 0, pulled.stdout
-    assert sh.of_type(rp, run, "leader.observed")[-1]["payload"].get("head_drift") is None
+    baseline = rp.git("rev-parse", "HEAD")
     # (d) the run's own commit merged into the leader before DONE.
     ih.git(ws, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "run work")
     rp.git("merge", "-q", "--ff-only", f"int-{run}")
@@ -494,8 +491,13 @@ def test_continue_classifies_leader_changes_on_three_axes(af_bin: Path, tmp_path
     assert sh.report(merged)["decision"] == {"decision": "blocked", "reason": "leader_head_drift",
                                               "kind": "run_commits"}
     assert "approval_command" not in sh.lines(merged)
-    rp.git("reset", "-q", "--hard", "HEAD~1")
+    rp.git("reset", "-q", "--hard", baseline)  # back to the accepted HEAD: unchanged
     assert sh.report(cont())["decision"].get("reason") != "leader_head_drift"
+    # A normal pull (recorded same-branch fast-forward) is not a stop reason.
+    bh.fast_forward_leader(rp)
+    pulled = cont()
+    assert pulled.returncode == 0, pulled.stdout
+    assert sh.of_type(rp, run, "leader.observed")[-1]["payload"].get("head_drift") is None
     (rp.common / "info" / "attributes").write_text("* filter=evil\n")
     tampered = cont()
     assert sh.report(tampered)["decision"] == {"decision": "blocked", "reason": "repo_metadata_tampered"}

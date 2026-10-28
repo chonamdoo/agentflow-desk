@@ -84,7 +84,7 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>, DeclError> {
 /// and no dangling symlink on the way to it: a symlink whose target is gone
 /// is damage, reported with its path, never read as "not declared" (which
 /// would silently fall back to the catalog or drop the declaration).
-fn read_optional(path: &Path) -> Result<Option<Source>, DeclError> {
+pub(crate) fn read_optional(path: &Path) -> Result<Option<Source>, DeclError> {
     let label = path.display().to_string();
     match std::fs::metadata(path) {
         Ok(meta) if !meta.is_file() => {
@@ -176,7 +176,11 @@ fn cwd() -> Result<PathBuf, (String, u8)> {
     std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))
 }
 
-fn resolve_profile(root: &Path, id: &str, stack: Option<&str>) -> Result<Resolved, DeclError> {
+pub(crate) fn resolve_profile(
+    root: &Path,
+    id: &str,
+    stack: Option<&str>,
+) -> Result<Resolved, DeclError> {
     if !is_name(id) {
         return Err(DeclError::bare(profile::no_such_profile(id)));
     }

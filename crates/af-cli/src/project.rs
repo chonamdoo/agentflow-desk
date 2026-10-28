@@ -1,0 +1,289 @@
+//! The run projection of `start`/`status`/`continue` output (design §5
+//! `status_json` 합성 규칙, §6 `status`, product-gaps G-P12·G-P14).
+//!
+//! Everything here is a pure function of the ledger records (and, for the
+//! token, the run secret): the v1 `status_json` object with exactly the v1
+//! keys, `next_command` (pause → `continue`, blocked/drift → read-only
+//! `status`, both with the `--worktree` selector; never a token, #290·#291),
+//! `approval_command` (only the status-axis drift, token bound to the
+//! recorded `report_digest`), and the status row facts (`last_progress_at`,
+//! `waiting_on`, `stale`, label, `block_count`).
+
+use std::collections::BTreeMap;
+
+use af_core::ledger::Record;
+use af_core::record::Payload;
+use af_core::{Blocked, Decision};
+use serde_json::{Value, json};
+
+/// The phase label of the run (§4.1 projection): the active run-scope
+/// node's path, `blocked`/`aborted` as overlays.
+pub fn phase(records: &[Record], decision: &Decision) -> &'static str {
+    let path = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::EdgeTaken(e) => Some(e.to_path.as_str()),
+        Payload::NodeEntered(n) => Some(n.path.as_str()),
+        _ => None,
+    });
+    match decision {
+        Decision::Done => return "done",
+        Decision::Wait {
+            on: af_core::WaitOn::RunAborted,
+        } => return "aborted",
+        _ => {}
+    }
+    match path.and_then(|p| p.rsplit('/').next()) {
+        Some("spec") => "spec_pending",
+        Some("plan") => "planned",
+        Some("work" | "fan_out") => "executing",
+        Some("integrate") => "integrating",
+        Some(_) => "verifying",
+        None => "created",
+    }
+}
+
+fn status_word(decision: &Decision) -> &'static str {
+    match decision {
+        Decision::Done => "done",
+        Decision::Wait {
+            on: af_core::WaitOn::RunAborted,
+        } => "aborted",
+        Decision::Blocked(_) => "blocked",
+        Decision::Pause => "paused",
+        _ => "running",
+    }
+}
+
+fn reason_word(decision: &Decision) -> Option<String> {
+    match decision {
+        Decision::Blocked(blocked) => serde_json::to_value(blocked)
+            .ok()
+            .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned)),
+        _ => None,
+    }
+}
+
+/// The latest attempt's task (`status_json.task`).
+pub fn task(records: &[Record]) -> Option<String> {
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) => Some(a.task.clone()),
+        _ => None,
+    })
+}
+
+/// `next_command` (§5: pause/running → `continue`, blocked·drift → read-only
+/// `status`; terminal runs have none).
+pub fn next_command(ws: &str, decision: &Decision) -> Option<String> {
+    match decision {
+        Decision::Done
+        | Decision::Wait {
+            on: af_core::WaitOn::RunAborted,
+        } => None,
+        Decision::Blocked(_) => Some(format!("af status --worktree {ws}")),
+        _ => Some(format!("af continue --worktree {ws}")),
+    }
+}
+
+/// `approval_command` with the token of the recorded status report (only
+/// `blocked(leader_status_drift)` has one in 1a).
+pub fn approval_command(ws: &str, decision: &Decision, token: Option<&str>) -> Option<String> {
+    match (decision, token) {
+        (Decision::Blocked(Blocked::LeaderStatusDrift), Some(token)) => {
+            Some(format!("af continue --worktree {ws} --approve {token}"))
+        }
+        _ => None,
+    }
+}
+
+pub fn latest_report(records: &[Record]) -> Option<(u64, String)> {
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::LeaderObserved(o) => Some((o.observation_seq, o.report_digest.clone())),
+        _ => None,
+    })
+}
+
+fn detail(records: &[Record], decision: &Decision) -> Option<String> {
+    let Decision::Blocked(blocked) = decision else {
+        return None;
+    };
+    let latest = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::LeaderObserved(o) => Some(o),
+        _ => None,
+    });
+    Some(match (blocked, latest) {
+        (Blocked::LeaderStatusDrift, Some(o)) => format!(
+            "the leader working tree changed outside the run ({}); approve this report with \
+             approval_command, or restore the leader",
+            o.status_paths.join(", ")
+        ),
+        (Blocked::LeaderHeadDrift { .. }, Some(o)) => format!(
+            "the leader HEAD moved {} → {} in a way the run cannot accept; move it back or abort the run",
+            short(&o.head.old),
+            short(&o.head.new)
+        ),
+        (Blocked::RepoMetadataTampered, _) => {
+            "repository metadata (refs/replace, alternates, shallow, config, hooks, info/attributes) \
+             changed; restore it or abort the run"
+                .to_owned()
+        }
+        (Blocked::ClaimMissing, _) => {
+            "the integration workspace is gone or was replaced; abort the run".to_owned()
+        }
+        _ => return None,
+    })
+}
+
+fn short(oid: &str) -> String {
+    oid.chars().take(12).collect()
+}
+
+fn report(records: &[Record], decision: &Decision) -> Value {
+    match decision {
+        Decision::Blocked(
+            Blocked::LeaderStatusDrift
+            | Blocked::LeaderHeadDrift { .. }
+            | Blocked::RepoMetadataTampered,
+        ) => records
+            .iter()
+            .rev()
+            .find_map(|r| match &r.payload {
+                Payload::LeaderObserved(o) => Some(json!({
+                    "observation_seq": o.observation_seq,
+                    "head": {"old": o.head.old, "new": o.head.new, "branch": o.head.branch},
+                    "status_paths": o.status_paths,
+                    "report_digest": o.report_digest,
+                })),
+                _ => None,
+            })
+            .unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+/// The v1 `status_json` object (exactly the v1 keys, §5).
+pub fn status_json(
+    run: &str,
+    ws: &str,
+    records: &[Record],
+    decision: &Decision,
+    token: Option<&str>,
+) -> Value {
+    json!({
+        "status": status_word(decision),
+        "run": run,
+        "task": task(records),
+        "current_phase": phase(records, decision),
+        "reason": reason_word(decision),
+        "detail": detail(records, decision),
+        "required_artifact": null,
+        "report": report(records, decision),
+        "next_command": next_command(ws, decision),
+        "approval_command": approval_command(ws, decision, token),
+    })
+}
+
+/// The v1 lines after the report: `status_json:`, `next_command:` and,
+/// when there is one, `approval_command:`.
+pub fn v1_lines(status: &Value) -> String {
+    let mut out = format!(
+        "status_json: {}\n",
+        serde_json::to_string(status).expect("serialises")
+    );
+    if let Some(next) = status["next_command"].as_str() {
+        out.push_str(&format!("next_command: {next}\n"));
+    }
+    if let Some(approval) = status["approval_command"].as_str() {
+        out.push_str(&format!("approval_command: {approval}\n"));
+    }
+    out
+}
+
+// --- the status row (G-P12·G-P14) ---------------------------------------------------
+
+/// Seconds since the epoch of a ledger timestamp `YYYY-MM-DDTHH:MM:SSZ`.
+pub fn epoch_seconds(ts: &str) -> Option<i64> {
+    let b = ts.as_bytes();
+    if b.len() != 20 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[19] != b'Z' {
+        return None;
+    }
+    let num = |r: std::ops::Range<usize>| ts.get(r)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hh, mm, ss) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    // Days from civil (Howard Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3_600 + mm * 60 + ss)
+}
+
+/// The last progress fact (`edge.taken`·`approval.*`·`spec.delta_confirmed`·
+/// `evidence.*`), else the run's creation.
+pub fn last_progress_at(records: &[Record]) -> Option<String> {
+    records
+        .iter()
+        .rev()
+        .find(|r| {
+            r.kind == "edge.taken"
+                || r.kind.starts_with("approval.")
+                || r.kind == "spec.delta_confirmed"
+                || r.kind.starts_with("evidence.")
+        })
+        .or_else(|| records.first())
+        .map(|r| r.ts.clone())
+}
+
+pub fn waiting_on(decision: &Decision) -> &'static str {
+    match decision {
+        Decision::Blocked(Blocked::ProviderUnavailable { .. }) => "provider",
+        Decision::Blocked(Blocked::LeaderStatusDrift | Blocked::RevisionCap) | Decision::Pause => {
+            "human_approval"
+        }
+        Decision::Blocked(Blocked::Io | Blocked::GateUnavailable | Blocked::ExecUnavailable) => {
+            "resources"
+        }
+        _ => "none",
+    }
+}
+
+pub fn block_count(records: &[Record]) -> BTreeMap<String, u64> {
+    let mut out = BTreeMap::new();
+    for record in records {
+        if let Payload::RunBlocked(blocked) = &record.payload
+            && let Some(reason) = serde_json::to_value(blocked)
+                .ok()
+                .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned))
+        {
+            *out.entry(reason).or_insert(0) += 1;
+        }
+    }
+    out
+}
+
+/// `<first line of the first SPEC requirement, 40 chars> · <composition>`.
+pub fn label(records: &[Record]) -> Option<String> {
+    let composition = records.iter().find_map(|r| match &r.payload {
+        Payload::BundlePinned(b) => Some(b.graph.id.clone()),
+        _ => None,
+    })?;
+    let task = records.iter().find_map(|r| match &r.payload {
+        Payload::SpecBaselined(s) => s.items.first().map(|i| i.requirement.clone()),
+        _ => None,
+    });
+    Some(match task {
+        Some(text) => {
+            let first: String = text.lines().next().unwrap_or("").chars().take(40).collect();
+            format!("{first} · {composition}")
+        }
+        None => composition,
+    })
+}
+
+pub fn stale_run_days(records: &[Record]) -> Option<u32> {
+    records.iter().find_map(|r| match &r.payload {
+        Payload::PolicyPinned(limits) => limits.stale_run_days,
+        _ => None,
+    })
+}

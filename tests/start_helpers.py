@@ -34,7 +34,7 @@ def setup(af_bin: Path, tmp_path: Path, *, files: dict[str, str] | None = None,
           install_args: tuple[str, ...] = ()) -> bh.Repo:
     """An installed leader (Claude hooks registered) with one commit holding ``files``."""
     home = tmp_path / "home"
-    home.mkdir(exist_ok=True)
+    home.mkdir(parents=True, exist_ok=True)
     leader = lf.make_repo(tmp_path / "leader")
     repo = bh.Repo(tmp=tmp_path, home=home, leader=leader, af_bin=af_bin)
     for rel, text in {"README.md": "base\n", **(files or {})}.items():
@@ -168,6 +168,19 @@ def write(path: Path, text: str) -> Path:
     return path
 
 
+def commit_all(repo: bh.Repo, message: str = "update") -> None:
+    """Commit every tracked change of the leader (`start` refuses a dirty leader)."""
+    repo.git("add", "-A")
+    repo.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", message)
+
+
+def team(repo: bh.Repo, text: str) -> Path:
+    """Write and commit the team pin file `.agent-flow/team.yaml` (tracked)."""
+    path = write(repo.leader / ".agent-flow" / "team.yaml", text)
+    commit_all(repo, "team pin")
+    return path
+
+
 SPEC = (
     "# SPEC\n\n"
     "- S1: adds a --flag option (verify: test test_flag)\n"
@@ -184,7 +197,7 @@ def git_wrapper(tmp_path: Path, *, fail: str | None = None, fail_times: int = 0,
     Returns (wrapper path, log path).
     """
     directory = tmp_path / "toolbin"
-    directory.mkdir(exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True)
     log = directory / "git.log"
     counter = directory / "git.count"
     wrapper = directory / "git"

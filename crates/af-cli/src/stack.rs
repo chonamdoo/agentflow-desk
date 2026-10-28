@@ -348,6 +348,17 @@ fn text_report(report: &Report) -> String {
     out
 }
 
+/// The detection report of the checkout `top` (the same scan and rules as
+/// `af stack detect`; `start` consumes it as a proposal, §7.1).
+pub fn detect_at(top: &Path, leader: &Path, git: &Path, max_depth: u32) -> Result<Report, String> {
+    let git = Git {
+        binary: git.to_path_buf(),
+        leader: leader.to_path_buf(),
+    };
+    let tree = scan(top, max_depth, &git)?;
+    Ok(detect::detect(&tree, max_depth))
+}
+
 /// `af stack detect …`: (stdout, exit code) or (stderr message, exit code).
 pub fn detect_command(args: &[String]) -> Result<(String, u8), (String, u8)> {
     let opts = parse(args).map_err(|e| (format!("stack detect: {e}\n{USAGE}"), 2))?;

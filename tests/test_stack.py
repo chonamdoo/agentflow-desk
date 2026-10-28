@@ -465,7 +465,7 @@ def test_start_reads_the_detection_depth_from_the_team_envelope(af_bin: Path, tm
     body, _ = sh.ok_start(rp)
     assert sh.one(rp, body["run"], "bundle.pinned")["profile"]["stacks"][0]["selected_by"] == "fallback"
     sh.af(rp, "abort", "--run", body["run"])
-    sh.write(rp.leader / ".agent-flow" / "team.yaml", "schema: 1\npolicy_envelope:\n  detect:\n    max_depth: 5\n")
+    sh.team(rp, "schema: 1\npolicy_envelope:\n  detect:\n    max_depth: 5\n")
     body, _ = sh.ok_start(rp)
     [stack] = sh.one(rp, body["run"], "bundle.pinned")["profile"]["stacks"]
     assert (stack["profile"], stack["root"], stack["selected_by"]) == ("python", "a/b/c/d", "auto")

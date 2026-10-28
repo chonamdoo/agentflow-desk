@@ -26,7 +26,7 @@ GRADLE = {"build.gradle": "apply plugin: 'java'\n"}
 
 
 def _team(repo, text: str) -> None:
-    sh.write(repo.leader / ".agent-flow" / "team.yaml", text)
+    sh.team(repo, text)
 
 
 # --- stack selection (R15 r1 §2.3) ---------------------------------------------------
@@ -88,7 +88,7 @@ def test_start_selection_order_without_team_is_env_explicit_staging_local_auto_f
     auto = pinned()
     assert (auto["profile"], auto["selected_by"]) == ("python", "auto")
     (rp.leader / "pyproject.toml").unlink()
-    rp.git("commit", "-qam", "rm")
+    sh.commit_all(rp, "rm")
     fallback = pinned()
     assert (fallback["profile"], fallback["selected_by"]) == ("generic", "fallback")
 
@@ -264,6 +264,8 @@ def test_malformed_declarations_stop_start_with_their_path_and_line(af_bin: Path
     body = sh.refused(sh.start(rp))
     assert body["refused"] == "declaration" and "team.yaml:2" in body["message"]
     (rp.leader / ".agent-flow" / "team.yaml").unlink()
+    sh.commit_all(rp, "drop the team pin")
+    before = sh.residue(rp)
     staging = rp.common / "agent-flow" / "stacks-staging.json"
     staging.write_text("{not json", encoding="utf-8")
     assert sh.refused(sh.start(rp))["refused"] == "declaration"
