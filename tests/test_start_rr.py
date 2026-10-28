@@ -132,8 +132,11 @@ def test_recovery_keeps_an_orphan_ws_that_has_work(af_bin: Path, tmp_path: Path)
     [row] = _interrupted(rp)
     assert row["state"] == "pending"
     assert sh.af(rp, "abort", "--run", orphan["run"]).returncode == 0
-    assert ws.is_dir() and rp.git("rev-parse", "HEAD", cwd=ws) == head and _interrupted(rp) == []
+    # 최종 리뷰 개정: the ws with work is moved aside (never deleted), its commits stay on the branch.
+    [moved] = list((ws.parent / ".aborted").iterdir())
+    assert (moved / "x.txt").read_text() == "x\n" and _interrupted(rp) == []
     assert f"refs/heads/int-{orphan['run']}" in sh.branches(rp)
+    assert rp.git("rev-parse", f"refs/heads/int-{orphan['run']}") == head
 
 
 def test_a_damaged_journal_is_reported_and_closed_by_abort(af_bin: Path, tmp_path: Path):

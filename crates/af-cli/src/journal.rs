@@ -50,6 +50,10 @@ pub struct Journal {
     pub worktree_added: bool,
     #[serde(default)]
     pub carried: Vec<String>,
+    /// `sha256` of each carried file as copied (최종 리뷰 개정: a carried
+    /// file is start's own only while its bytes are these).
+    #[serde(default)]
+    pub carried_digests: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub agent_flow_dir: bool,
     #[serde(default)]
@@ -202,6 +206,7 @@ impl Journal {
         if self
             .carried
             .iter()
+            .chain(self.carried_digests.keys())
             .any(|c| c.starts_with('/') || c.split('/').any(|p| p == ".." || p.is_empty()))
         {
             return Err("carried names a path outside the workspace".into());
@@ -254,41 +259,54 @@ impl Journal {
         remove(common, &self.run)
     }
 
-    /// Whether the orphan ws has work: HEAD off its base, or any change
-    /// beyond the files `start` carried and its own SPEC (same bytes).
-    fn has_work(&self, ctl: &Ctl, ws: &Path) -> Result<bool, String> {
+    /// Whether the orphan ws holds anything that is not provably start's own
+    /// (최종 리뷰 개정, F1): `None` when it is clean — HEAD at its base, and
+    /// `git status --ignored --untracked-files=all` shows only carried files
+    /// whose bytes are the digests journaled at copy time and its own SPEC;
+    /// `Some(commits)` otherwise (`commits`: HEAD moved off the base).
+    fn user_data(&self, ctl: &Ctl, ws: &Path) -> Result<Option<bool>, String> {
         let head = ctl.commit_of(ws, "HEAD").map_err(|e| format!("git: {e}"))?;
         if head.as_deref() != Some(self.base.as_str()) {
-            return Ok(true);
+            return Ok(Some(true));
         }
         let out = ctl
             .observe(
                 ws,
-                &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                &[
+                    "status",
+                    "--porcelain=v1",
+                    "-z",
+                    "--ignored=matching",
+                    "--untracked-files=all",
+                ],
             )
             .map_err(|e| format!("git status: {e}"))?;
-        let own_spec = self.spec_digest.as_ref().is_some_and(|d| {
-            af_install::fsutil::read_regular(&ws.join(".agent-flow").join("spec.md"))
+        let same = |rel: &str, digest: &str| {
+            af_install::fsutil::read_regular(&ws.join(rel))
                 .ok()
                 .flatten()
-                .is_some_and(|b| af_core::ledger::sha256_hex(&b) == *d)
-        });
+                .is_some_and(|b| af_core::ledger::sha256_hex(&b) == digest)
+        };
+        let own_spec = self
+            .spec_digest
+            .as_ref()
+            .is_some_and(|d| same(".agent-flow/spec.md", d));
         let mut entries = out.split(|b| *b == 0).filter(|e| !e.is_empty());
-        let mut changed = false;
         while let Some(entry) = entries.next() {
             let text = String::from_utf8_lossy(entry);
             let (code, rel) = text.split_at(text.len().min(3));
             if code.starts_with('R') || code.starts_with('C') {
                 entries.next(); // the rename source
             }
-            let ours = code == "?? "
-                && (self.carried.iter().any(|c| c == rel)
+            let new_file = code == "?? " || code == "!! ";
+            let ours = new_file
+                && (self.carried_digests.get(rel).is_some_and(|d| same(rel, d))
                     || (own_spec && rel == ".agent-flow/spec.md"));
             if !ours {
-                changed = true;
+                return Ok(Some(false));
             }
         }
-        Ok(changed)
+        Ok(None)
     }
 
     /// Undo what the journal names (newest first). The caller holds the
@@ -391,20 +409,35 @@ impl Journal {
                 }
                 Some(_) => {
                     let work = if mode == Mode::InProcess {
-                        Ok(false)
+                        Ok(None)
                     } else {
-                        self.has_work(ctl, ws)
+                        self.user_data(ctl, ws)
                     };
                     match work {
-                        Ok(true) => {
-                            keep_branch = true;
-                            report.left.push(format!(
-                                "{} has work (commits or changes) — kept with its branch {}; {remove_cmd} \
-                                 and `git branch -D int-{}` remove them",
-                                ws.display(),
-                                self.branch,
-                                self.run
-                            ));
+                        Ok(Some(commits)) => {
+                            // User data: the whole directory is moved aside and
+                            // only its registration pruned — nothing deleted.
+                            keep_branch = commits;
+                            match quarantine_dir(ws, &self.run) {
+                                Ok(to) => {
+                                    let _ = ctl.mutate(leader, &["worktree", "prune"]);
+                                    report.undone.push(format!(
+                                        "{} holds data this start did not make — moved aside to {} \
+                                         (its worktree registration pruned){}",
+                                        ws.display(),
+                                        to.display(),
+                                        if commits {
+                                            format!("; its commits stay on {}", self.branch)
+                                        } else {
+                                            String::new()
+                                        }
+                                    ));
+                                }
+                                Err(e) => {
+                                    keep_branch = true;
+                                    report.left.push(format!("{}: {e} — kept", ws.display()));
+                                }
+                            }
                         }
                         Err(e) => {
                             keep_branch = true;
@@ -413,7 +446,7 @@ impl Journal {
                                 ws.display()
                             ));
                         }
-                        Ok(false) => match ctl
+                        Ok(None) => match ctl
                             .mutate(leader, &["worktree", "remove", "--force", "--", &self.ws])
                         {
                             Ok(_) => report.undone.push(format!("worktree {}", ws.display())),

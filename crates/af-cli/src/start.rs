@@ -2288,6 +2288,14 @@ fn write(ctx: &Ctx, plan: &Plan) -> R<(Value, Vec<u8>)> {
     // Interrupted starts of other processes are only reported (§6 3차 리뷰):
     // `af abort --run <id>` undoes them.
     recheck_adoption(ctx, plan)?;
+    // The repository id this start planned with is still the repository's
+    // (최종 리뷰 개정, Codex 2).
+    if af_install::repoid::read(&ctx.common).ok().as_deref() != Some(plan.repo_id.as_str()) {
+        return Err(fail(
+            "repo_id",
+            "the repository id changed while this start was planning — nothing was written; run it again",
+        ));
+    }
     let mut j = Journal {
         run: plan.run.clone(),
         ws_name: plan.ws_name.clone(),
@@ -2421,9 +2429,22 @@ fn write_journaled(
                 .collect()
         })
         .unwrap_or_default();
+    j.carried_digests = j
+        .carried
+        .iter()
+        .filter_map(|rel| {
+            af_install::fsutil::read_regular(&plan.ws_path.join(rel))
+                .ok()
+                .flatten()
+                .map(|b| (rel.clone(), af_core::ledger::sha256_hex(&b)))
+        })
+        .collect();
     j.save(common).map_err(|e| io_fail("start journal", e))?;
     if let Some(spec) = &plan.spec {
         write_spec(&plan.ws_path, spec, j, common)?;
+    }
+    if fault("delay_before_genesis") {
+        std::thread::sleep(std::time::Duration::from_millis(2000));
     }
     // The run directory: lock, secret, bundle copy, ledger.
     j.run_dir = true;

@@ -157,6 +157,24 @@ pub fn recorded(common: &Path) -> BTreeSet<String> {
 /// atomically), or a fresh id when no active run records one;
 /// `InvalidData` when the active runs disagree.
 pub fn resolve(common: &Path) -> io::Result<String> {
+    if let Ok(id) = read(common) {
+        return Ok(id);
+    }
+    // Restore or replace only under the repository lock, re-reading after it
+    // is held (최종 리뷰 개정, Codex 2): concurrent callers converge on one id.
+    let runtime = common.join("agent-flow");
+    match fs::create_dir(&runtime) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(runtime.join("worktree-create.lock"))?;
+    lock.lock()?;
     let damaged = match read(common) {
         Ok(id) => return Ok(id),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
