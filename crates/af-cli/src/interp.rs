@@ -445,6 +445,72 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
     Ok(Some(payload))
 }
 
+/// Move the bind hook's render submissions (`<ws>/.agent-flow-scratch/
+/// renders.jsonl`, §33.1) into `render.submitted` facts. Lines are
+/// untrusted routing data: only one naming a recorded `render.emitted` of
+/// its attempt is kept, each line once (`line` is the watermark).
+fn collect_submissions(l: &mut impl Ledger, ws: &Path) -> Result<usize, Fail> {
+    let path = ws.join(".agent-flow-scratch").join("renders.jsonl");
+    let bytes = match af_install::fsutil::read_regular(&path) {
+        Ok(Some(bytes)) => bytes,
+        _ => return Ok(0),
+    };
+    let next_line = l
+        .records()
+        .iter()
+        .filter_map(|r| match &r.payload {
+            Payload::RenderSubmitted(s) => Some(s.line + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let mut added = 0;
+    for (index, text) in bytes.split(|b| *b == b'\n').enumerate() {
+        let index = index as u64;
+        if index < next_line || text.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(text) else {
+            continue;
+        };
+        let (Some(invocation), Some(attempt), Some(bytes), Some(sha)) = (
+            v["invocation"].as_str(),
+            v["attempt"].as_u64(),
+            v["bytes"].as_u64(),
+            v["sha256"].as_str(),
+        ) else {
+            continue;
+        };
+        if v["schema"] != 1
+            || v["channel"] != "continue_context"
+            || sha.len() != 64
+            || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let task = l.records().iter().find_map(|r| match &r.payload {
+            Payload::RenderEmitted(e)
+                if e.invocation == invocation && e.attempt == Some(attempt) =>
+            {
+                r.task.clone()
+            }
+            _ => None,
+        });
+        let Some(task) = task else {
+            continue;
+        };
+        l.push(rec(
+            "render.submitted",
+            json!({"invocation": invocation, "attempt": attempt, "channel": "continue_context",
+                   "bytes": bytes, "sha256": sha, "generation": null, "line": index}),
+            Some(&task),
+            Some(attempt),
+        ))?;
+        added += 1;
+    }
+    Ok(added)
+}
+
 type Excerpt = render::HandoffExcerpt;
 
 /// The latest valid handoff from its run-dir snapshot: `(attempt,
@@ -486,6 +552,12 @@ pub fn collect(
     let confirmed = confirm_host_calls(l, root, false)?;
     if confirmed > 0 {
         observed.insert("cost_confirmed".into(), json!(confirmed));
+    }
+    if let Some(ws) = ws {
+        let submitted = collect_submissions(l, ws)?;
+        if submitted > 0 {
+            observed.insert("render_submitted".into(), json!(submitted));
+        }
     }
     if let Some(ws) = ws
         && let Some(h) = collect_handoff(l, ws)?

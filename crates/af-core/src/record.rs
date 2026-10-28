@@ -1197,6 +1197,25 @@ pub enum Delivery {
     Offered,
 }
 
+/// §33.1 (2026-10-28) `render.submitted`: a channel handed the render
+/// bytes of an attempt to the host (the bind hook after its stdout write,
+/// a launcher after its argv/stdin write). Collected by `continue` from the
+/// ws spool `renders.jsonl` (`line` = its line index). An observation, never
+/// a completion proof (#181) and never a `next()` input.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RenderSubmitted {
+    pub invocation: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub attempt: Option<u64>,
+    pub channel: RenderChannel,
+    pub bytes: u64,
+    pub sha256: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub generation: Option<u64>,
+    pub line: u64,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderChannel {
@@ -1481,6 +1500,7 @@ pub enum Payload {
     PolicyOverride(PolicyOverride),
     BundlePinned(BundlePinned),
     RenderEmitted(RenderEmitted),
+    RenderSubmitted(RenderSubmitted),
     ProviderError(ProviderError),
     CostCall(CostCall),
     LeaderObserved(LeaderObserved),
@@ -1556,6 +1576,7 @@ record_types! {
     "policy.override" => PolicyOverride,
     "bundle.pinned" => BundlePinned,
     "render.emitted" => RenderEmitted,
+    "render.submitted" => RenderSubmitted,
     "provider.error" => ProviderError,
     "cost.call" => CostCall,
     "leader.observed" => LeaderObserved,

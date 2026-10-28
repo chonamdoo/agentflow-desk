@@ -681,7 +681,7 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     });
     if owner.as_ref().is_some_and(|o| o.session_id == session_id) && owner_live {
         // The owner's own call is idempotent; it gets the current render.
-        return owner_context(&dir, &run, &fresh);
+        return owner_context(&dir, &run, &fresh, &ws_path);
     }
     if let Some(token) = &takeover_line {
         if !lifecycle.take_over || lifecycle.worktree.as_deref() != Some(ws_name.as_str()) {
@@ -742,9 +742,52 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         transcript_path: event.transcript_path.clone(),
     };
     match binding::append(&world.common, &new) {
-        Ok(()) => owner_context(&dir, &run, &fresh),
+        Ok(()) => owner_context(&dir, &run, &fresh, &ws_path),
         Err(e) => fail(e),
     }
+}
+
+/// A render the bind hook is about to hand to the owner session; recorded
+/// in the ws spool only after the stdout write succeeded (§33.1·§33.2 (5)).
+struct Submission {
+    ws: PathBuf,
+    invocation: String,
+    attempt: u64,
+    sha256: String,
+    bytes: u64,
+}
+
+thread_local! {
+    static SUBMISSION: std::cell::RefCell<Option<Submission>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Write the hook's stdout, then — only when that write and its flush
+/// succeeded — the pending render submission (`renders.jsonl`).
+fn emit_submitted(stdout: &str) -> bool {
+    let Some(sub) = SUBMISSION.with(|s| s.borrow_mut().take()) else {
+        return false;
+    };
+    let mut out = io::stdout().lock();
+    if out
+        .write_all(stdout.as_bytes())
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        return true; // written nothing we can vouch for: no submission
+    }
+    let line = serde_json::json!({
+        "schema": 1, "channel": "continue_context", "invocation": sub.invocation,
+        "attempt": sub.attempt, "bytes": sub.bytes, "sha256": sub.sha256, "generation": null,
+    });
+    let mut bytes = serde_json::to_vec(&line).expect("serialises");
+    bytes.push(b'\n');
+    if let Err(e) = spool::append_named(&sub.ws, spool::RENDERS, &bytes) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "af hook bind-host-worktree: render submission not recorded: {e}"
+        );
+    }
+    true
 }
 
 /// The marker pair around the attempt-token line after the render bytes
@@ -756,7 +799,7 @@ const TOKEN_CLOSE: &str = "<<<end af attempt-token>>>";
 /// `continue` (design §8.3 R11 (1), v2.10.14): when the run renders, the
 /// recorded render bytes of that attempt and its attempt token (for
 /// `af render --task` and `af continue`). Nothing for any other state.
-fn owner_context(dir: &RunDir, run: &str, records: &[Record]) -> Verdict {
+fn owner_context(dir: &RunDir, run: &str, records: &[Record], ws: &Path) -> Verdict {
     use af_core::record::Payload;
     if af_core::next::fold(records).decide() != af_core::Decision::Render {
         return Verdict::Allow;
@@ -778,6 +821,23 @@ fn owner_context(dir: &RunDir, run: &str, records: &[Record]) -> Verdict {
     };
     let token =
         af_core::token::attempt_token(&secret, &reserved.task, reserved.attempt, &reserved.nonce);
+    let invocation = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt) => {
+            Some(e.invocation.clone())
+        }
+        _ => None,
+    });
+    if let Some(invocation) = invocation {
+        SUBMISSION.with(|s| {
+            *s.borrow_mut() = Some(Submission {
+                ws: ws.to_path_buf(),
+                invocation,
+                attempt: reserved.attempt,
+                sha256: af_core::ledger::sha256_hex(bytes.as_bytes()),
+                bytes: bytes.len() as u64,
+            });
+        });
+    }
     Verdict::Context(format!(
         "{bytes}\n{TOKEN_OPEN}\nAF_ATTEMPT_TOKEN={token}\n(this attempt's token: set it in the environment of `af continue` and `af render --task {}` to receive this render again; it ends with the attempt)\n{TOKEN_CLOSE}\n",
         reserved.task
@@ -1045,5 +1105,9 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
     }
     let out = decision_out(host, event.event, &verdict);
     let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
+    if out.exit_code == 0 && !out.stdout.is_empty() && emit_submitted(&out.stdout) {
+        return (String::new(), out.exit_code);
+    }
+    SUBMISSION.with(|s| s.borrow_mut().take());
     (out.stdout, out.exit_code)
 }

@@ -492,6 +492,8 @@ CONTROLLED = {
     ("ProviderError", "call_id"), ("ProviderError", "observed_at"), ("ProviderError", "request_id"),
     ("ProviderPin", "model"), ("ProviderPin", "role"), ("RecordedBy", "host"), ("RecordedBy", "session_id"),
     ("RenderEmitted", "invocation"), ("RenderEmitted", "kit_version"), ("RenderEmitted", "prefix_digest"),
+    # §33.1: a controller invocation id (matched against `render.emitted`) and a hex digest.
+    ("RenderSubmitted", "invocation"), ("RenderSubmitted", "sha256"),
     ("RenderEmitted", "render_digest"), ("RenderEmitted", "suffix_digest"), ("RenderEmitted", "truncated"),
     ("RenderedSkill", "cause"), ("RenderedSkill", "name"), ("RenderedSkill", "sha256"),
     ("ReviewProvenance", "provider_digest"), ("ReviewProvenance", "provider_path"),

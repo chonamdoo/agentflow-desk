@@ -378,3 +378,31 @@ def test_an_attached_skill_copy_that_breaks_its_pin_is_bundle_invalid(af_bin: Pa
     assert sh.report(result)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}, result.stdout
     types = [r["type"] for r in sh.records(rp, run)]
     assert "bundle.observed" in types and types.count("render.emitted") == emitted
+
+
+def test_a_submitted_render_is_recorded_only_after_the_hook_wrote_it(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(제출 관측은 완료 증거가 아니다) / #232 — 유지(owner 세션에만) — 설계 §33.1·§33.2(5)(2026-10-28): bind hook이 owner 세션에 render를 `additionalContext`로 실제로 써 낸 뒤에만 `.agent-flow-scratch/renders.jsonl`에 제출을 남기고, `continue`가 그것을 `render.submitted{invocation, attempt, channel: continue_context, bytes, sha256}` fact로 옮긴다 — `sha256`은 그 attempt `render.emitted.render_digest`와 같다; owner가 아닌 세션은 아무것도 내지 않으므로 제출도 0; `status` run 행 `render`는 `delivery`(산출 계획)·`submitted`(최신 제출 채널, 없으면 `none`)·`retention: unknown`을 투영한다."""
+    rp, run, ws = _real_work(af_bin, tmp_path)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    assert row["render"] == {"delivery": "offered", "submitted": "none", "retention": "unknown"}
+    owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
+    assert owner.returncode == 0 and owner.stdout, owner.stderr
+    second = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-second")
+    assert second.stdout == ""
+    spool = ws / ".agent-flow-scratch" / "renders.jsonl"
+    assert len(spool.read_text().splitlines()) == 1
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    submitted = [r for r in sh.records(rp, run) if r["type"] == "render.submitted"]
+    emitted = [r for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+    assert len(submitted) == 1, submitted
+    payload = submitted[0]["payload"]
+    assert payload["channel"] == "continue_context"
+    assert payload["attempt"] == emitted["payload"]["attempt"] and submitted[0]["attempt"] == emitted["attempt"]
+    assert payload["invocation"] == emitted["payload"]["invocation"]
+    assert payload["sha256"] == emitted["payload"]["render_digest"]
+    assert payload["bytes"] == emitted["payload"]["prefix_bytes"] + emitted["payload"]["suffix_bytes"]
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert [r["type"] for r in sh.records(rp, run)].count("render.submitted") == 1  # collected once
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    assert row["render"] == {"delivery": "offered", "submitted": "continue_context", "retention": "unknown"}

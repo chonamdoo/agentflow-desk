@@ -1245,6 +1245,24 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
     });
     row["block_count"] = json!(project::block_count(records));
     row["binding"] = json!(binding_state(&w.common, &w.leader, &view.run, records));
+    // §33.1: `delivery` is the channel plan at emit time; `submitted` the
+    // latest observed submission; `retention` is never claimed in 1a.
+    let delivery = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) => Some(json!(e.delivery)),
+        _ => None,
+    });
+    let submitted = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderSubmitted(s) => Some(json!(s.channel)),
+        _ => None,
+    });
+    row["render"] = match delivery {
+        None => Value::Null,
+        Some(delivery) => json!({
+            "delivery": delivery,
+            "submitted": submitted.unwrap_or_else(|| json!("none")),
+            "retention": "unknown",
+        }),
+    };
     row["elapsed"] = project::elapsed(records);
     row["kit_version"] = json!({"running": VERSION, "pinned": pinned_kit(records)});
     if view.claim && !view.active {
