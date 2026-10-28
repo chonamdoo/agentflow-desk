@@ -151,8 +151,55 @@ impl Set {
     }
 }
 
-fn read(path: &Path) -> Option<Vec<u8>> {
-    af_install::fsutil::read_regular(path).ok().flatten()
+/// `leader/rel` read through directory fds without following any symlink
+/// (every component `O_NOFOLLOW`, PR 16 review): `Ok(None)` only when it
+/// is absent; a symlinked component, a non-regular file, `..`, an absolute
+/// path or an I/O error is `Err` — never treated as absent.
+pub fn read_under(leader: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
+    let rel_path = Path::new(rel);
+    if rel.is_empty()
+        || !rel_path
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(format!("{rel}: not a plain checkout-relative path"));
+    }
+    let root = af_install::fsutil::Root::open(leader).map_err(|e| format!("{rel}: {e}"))?;
+    root.read(rel_path).map_err(|e| format!("{rel}: {e}"))
+}
+
+/// The injected bytes of a skill (`(bytes, requires, [(file, sha256, len)])`).
+pub type Injected = (Vec<u8>, Vec<String>, Vec<(String, String, usize)>);
+
+/// The injected bytes of the skill directory `rel` (PR 16 review): every
+/// `inject[]` file of its manifest (default `[SKILL.md]`) concatenated in
+/// order, each read through [`read_under`]. The digest of the bytes is the
+/// skill's `sha256`, the staged `add`'s `content_digest` and the bundle
+/// copy's pin, so budget, digest and render use one byte set.
+pub fn injected(leader: &Path, name: &str, rel: &str) -> Result<Injected, Finding> {
+    let (requires, inject) = manifest_of(leader, rel)?;
+    let mut bytes = Vec::new();
+    let mut files = Vec::new();
+    for file in &inject {
+        let part = match read_under(leader, &format!("{rel}/{file}")) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                return Err(finding(
+                    "V22",
+                    format!("skill {name:?}: {rel}/{file} (inject) does not exist"),
+                ));
+            }
+            Err(e) => {
+                return Err(finding(
+                    "V22",
+                    format!("skill {name:?}: {e} (read without following symlinks)"),
+                ));
+            }
+        };
+        files.push((file.clone(), af_core::ledger::sha256_hex(&part), part.len()));
+        bytes.extend_from_slice(&part);
+    }
+    Ok((bytes, requires, files))
 }
 
 fn team_skills(decls: &Decls) -> Vec<Value> {
@@ -207,11 +254,14 @@ fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str)
 }
 
 fn manifest_of(leader: &Path, rel: &str) -> Result<(Vec<String>, Vec<String>), Finding> {
-    let path = leader.join(rel).join("manifest.yaml");
-    let Some(bytes) = read(&path) else {
-        return Ok((Vec::new(), vec!["SKILL.md".to_owned()]));
-    };
     let label = format!("{rel}/manifest.yaml");
+    // Only absence means "no manifest"; any read failure is an error
+    // (fail-closed, PR 16 review) — never an empty dependency closure.
+    let bytes = match read_under(leader, &label) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Ok((Vec::new(), vec!["SKILL.md".to_owned()])),
+        Err(e) => return Err(finding("V28", format!("{e}: manifest.yaml cannot be read"))),
+    };
     let mut cx = af_decl::schema::Cx::new();
     let src = cx.add(label.clone());
     let parsed = af_decl::yaml::load(&bytes, &label, src)
@@ -244,12 +294,8 @@ fn from_dir(
     source: Value,
     expected: Option<&str>,
 ) -> Result<Skill, Finding> {
-    let bytes = read(&leader.join(rel).join("SKILL.md")).ok_or_else(|| {
-        finding(
-            "V22",
-            format!("skill {name:?}: {rel}/SKILL.md is not a regular file"),
-        )
-    })?;
+    let (bytes, requires, files) = injected(leader, name, rel)?;
+    let inject: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
     let sha256 = af_core::ledger::sha256_hex(&bytes);
     if let Some(expected) = expected
         && expected != sha256
@@ -263,7 +309,6 @@ fn from_dir(
             ),
         ));
     }
-    let (requires, inject) = manifest_of(leader, rel)?;
     Ok(Skill {
         name: name.to_owned(),
         tier,
@@ -385,6 +430,20 @@ pub fn resolve(
     if leader.join(&project).join("SKILL.md").is_file() && !all.iter().any(|c| c.1 == project) {
         all.push(("project", project, "placement", None));
     }
+    let kit_has = kit(name).is_some();
+    if locked && all.len() + usize::from(kit_has) > 1 {
+        // A locked name (a locked skill's dependency the team does not
+        // declare itself) is never shadowed either (PR 16 review).
+        return Err(finding(
+            "V23",
+            format!(
+                "skill {name:?} is locked by the team (a dependency of a locked skill); {} ({}) may not shadow {} — remove the local copy",
+                all[0].1,
+                all[0].2,
+                all.get(1).map_or("kit", |c| c.1.as_str())
+            ),
+        ));
+    }
     let mut skill = match all.first() {
         Some(c) => candidate(c)?,
         None => kit(name).ok_or_else(|| {
@@ -397,9 +456,10 @@ pub fn resolve(
         })?,
     };
     let mut hidden: Vec<String> = all.iter().skip(1).map(|c| c.1.clone()).collect();
-    if skill.tier != "kit" && kit(name).is_some() {
+    if skill.tier != "kit" && kit_has {
         hidden.push("kit".to_owned());
     }
+    skill.locked = locked;
     if !hidden.is_empty() {
         warnings.push(finding(
             "W-S2",
@@ -473,6 +533,9 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
     }
     // Detach requests, checked against the closure afterwards: (node, name, origin).
     let mut detached: Vec<(String, String, &'static str)> = Vec::new();
+    // The cause a staged detach removed, so a later staged attach of the
+    // same (name, node) withdraws that detach (PR 16 review, INV-9).
+    let mut withdrawn: Vec<(String, String, String)> = Vec::new();
     let mut staged: Vec<&Value> = staging.iter().collect();
     staged.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
     set.staged_seq_max = staged.last().and_then(|e| e["seq"].as_u64());
@@ -484,7 +547,14 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
         let list = direct.entry(node.to_owned()).or_default();
         match e["op"].as_str() {
             Some("attach" | "add") => {
-                if list.iter().any(|(n, _)| n == name) {
+                if let Some(i) = withdrawn
+                    .iter()
+                    .position(|(n, nm, _)| n == node && nm == name)
+                {
+                    let (_, _, cause) = withdrawn.remove(i);
+                    detached.retain(|(n, nm, o)| !(n == node && nm == name && *o == "staging"));
+                    list.push((name.to_owned(), cause));
+                } else if list.iter().any(|(n, _)| n == name) {
                     set.warnings.push(finding(
                         "W-S7",
                         format!(
@@ -496,9 +566,10 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
                 }
             }
             Some("detach") => {
-                if list.iter().any(|(n, _)| n == name) {
+                if let Some(i) = list.iter().position(|(n, _)| n == name) {
+                    let (_, cause) = list.remove(i);
                     detached.push((node.to_owned(), name.to_owned(), "staging"));
-                    list.retain(|(n, _)| n != name);
+                    withdrawn.push((node.to_owned(), name.to_owned(), cause));
                 } else {
                     set.warnings.push(finding(
                         "W-S7",
@@ -540,7 +611,9 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
     while cursor < locked.len() {
         let name = locked[cursor].clone();
         cursor += 1;
-        if let Ok(s) = resolve(leader, decls, staging, &name, true, &mut scratch) {
+        if let Ok(s) = resolve(leader, decls, staging, &name, true, &mut scratch)
+            .or_else(|_| resolve(leader, decls, staging, &name, false, &mut scratch))
+        {
             for dep in s.requires {
                 if !locked.contains(&dep) {
                     locked.push(dep);

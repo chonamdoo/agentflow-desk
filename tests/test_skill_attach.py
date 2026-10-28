@@ -554,12 +554,12 @@ def test_local_skill_staged_attach_run_reaches_done_with_digest_delivery_and_sta
     assert code == 0 and replayed["verdict"] == "reproduced", replayed
 
 
-# --- PR #26 review (2026-10-28) -----------------------------------------------------------
+# --- PR 16 review (2026-10-28) -----------------------------------------------------------
 
 
 def test_add_never_follows_a_symlinked_parent_out_of_the_checkout_or_into_a_host_root(af_bin: Path,
                                                                                      tmp_path: Path):
-    """원장 해당 없음 — 설계 skill-sources r1 §3.1(`add`는 checkout 안 경로만, host root 제자리 등록 불가) · PR #26 review: 경로의 모든 구성요소를 dir fd + `O_NOFOLLOW`로 열어, 부모 symlink로 checkout 밖·host 스킬 디렉터리에 닿는 `add`는 rc 2·staging 0."""
+    """원장 해당 없음 — 설계 skill-sources r1 §3.1(`add`는 checkout 안 경로만, host root 제자리 등록 불가) · PR 16 review: 경로의 모든 구성요소를 dir fd + `O_NOFOLLOW`로 열어, 부모 symlink로 checkout 밖·host 스킬 디렉터리에 닿는 `add`는 rc 2·staging 0."""
     rp = sh.setup(af_bin, tmp_path)
     outside = tmp_path / "outside" / "foo"
     outside.mkdir(parents=True)
@@ -583,7 +583,7 @@ def test_add_never_follows_a_symlinked_parent_out_of_the_checkout_or_into_a_host
 
 
 def test_lock_covers_a_dependency_the_team_does_not_declare_itself(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 skill-sources r1 §2.1 D-S1 · `lock` = 의존 폐포 전체 가림 불가(B M-11) · PR #26 review: 팀 `skills[]`에 개별 선언 없는 의존성도 local 가림은 V23, pin `locked: true`."""
+    """원장 해당 없음 — 설계 skill-sources r1 §2.1 D-S1 · `lock` = 의존 폐포 전체 가림 불가(B M-11) · PR 16 review: 팀 `skills[]`에 개별 선언 없는 의존성도 local 가림은 V23, pin `locked: true`."""
     rp = sh.setup(af_bin, tmp_path)
     _local(rp, "house-rules", "# house\n", tier="project-skills", manifest="requires_skills: [base]\n")
     _local(rp, "base", "# base\n", tier="project-skills")
@@ -602,7 +602,7 @@ def test_lock_covers_a_dependency_the_team_does_not_declare_itself(af_bin: Path,
 
 
 def test_manifest_inject_files_are_pinned_budgeted_and_copied(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 skill-sources r1 §2.8 manifest `inject[]` · §8.1 V24 · PR #26 review: inject 파일 전체가 같은 바이트 집합으로 예산·digest·bundle 사본·pin에 들어간다(조용한 누락 없음)."""
+    """원장 해당 없음 — 설계 skill-sources r1 §2.8 manifest `inject[]` · §8.1 V24 · PR 16 review: inject 파일 전체가 같은 바이트 집합으로 예산·digest·bundle 사본·pin에 들어간다(조용한 누락 없음)."""
     rp = sh.setup(af_bin, tmp_path)
     manifest = "inject: [SKILL.md, references/rules.md]\n"
     big = _local(rp, "big-rules", "# small\n", manifest=manifest)
@@ -628,7 +628,7 @@ def test_manifest_inject_files_are_pinned_budgeted_and_copied(af_bin: Path, tmp_
 
 
 def test_a_later_staged_attach_withdraws_an_earlier_staged_detach(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — INV-9(runtime root 수작업 0) · 설계 §32.x(staged entry는 반대 op로 철회) · PR #26 review: 같은 (name,node)의 attach → detach → attach는 모두 rc 0이고 최종 부착."""
+    """원장 해당 없음 — INV-9(runtime root 수작업 0) · 설계 §32.x(staged entry는 반대 op로 철회) · PR 16 review: 같은 (name,node)의 attach → detach → attach는 모두 rc 0이고 최종 부착."""
     rp = sh.setup(af_bin, tmp_path)
     _local(rp, "house-rules")
     for verb in ("attach", "detach", "attach"):
@@ -644,7 +644,7 @@ def test_a_later_staged_attach_withdraws_an_earlier_staged_detach(af_bin: Path, 
 
 
 def test_unreadable_manifest_is_an_error_never_an_empty_dependency_closure(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — AGENTS.md "손상·미지원 스키마를 빈 상태로 읽지 않는다" · PR #26 review: manifest.yaml이 symlink·디렉터리면 `check`·`attach`·`start` 모두 rc 2(부재만 기본 manifest)."""
+    """원장 해당 없음 — AGENTS.md "손상·미지원 스키마를 빈 상태로 읽지 않는다" · PR 16 review: manifest.yaml이 symlink·디렉터리면 `check`·`attach`·`start` 모두 rc 2(부재만 기본 manifest)."""
     rp = sh.setup(af_bin, tmp_path)
     _local(rp, "base", "# base\n")
     outer = _local(rp, "outer", "# outer\n")

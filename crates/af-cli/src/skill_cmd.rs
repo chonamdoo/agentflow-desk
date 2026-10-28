@@ -477,7 +477,6 @@ fn staging_verb(verb: &Verb) -> Outcome {
                 }
             }
             Verb::Add { path, .. } => {
-                let skill_md = h.leader.join(path).join("SKILL.md");
                 if under_host_root(path) {
                     errors.push(Finding {
                         code: "V23",
@@ -491,8 +490,11 @@ fn staging_verb(verb: &Verb) -> Outcome {
                         ),
                     });
                 } else {
-                    match af_install::fsutil::read_regular(&skill_md) {
-                        Ok(Some(bytes)) => {
+                    // Every component read through dir fds with O_NOFOLLOW:
+                    // a symlinked parent (out of the checkout or into a host
+                    // skill root) is refused (PR 16 review).
+                    match crate::skillset::injected(&h.leader, &subject, path) {
+                        Ok((bytes, _, _)) => {
                             if let Some(node) = node.as_deref()
                                 && let Some(cause) = effective(&before, node)
                             {
@@ -511,12 +513,7 @@ fn staging_verb(verb: &Verb) -> Outcome {
                             e.insert("path".into(), json!(path));
                             ops.push(e);
                         }
-                        _ => errors.push(Finding {
-                            code: "V22",
-                            message: format!(
-                                "{path}/SKILL.md is not a regular file in the leader checkout"
-                            ),
-                        }),
+                        Err(f) => errors.push(f),
                     }
                 }
             }

@@ -1122,7 +1122,7 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
                 skills.insert(
                     name.clone(),
                     json!({
-                        "sha256": s.sha256, "tier": s.tier, "bytes": s.bytes.len(), "inject": [],
+                        "sha256": s.sha256, "tier": s.tier, "bytes": s.bytes.len(), "inject": s.inject,
                         "available": [], "source": s.source,
                         "eval_status": if s.tier == "kit" { "candidate" } else { "custom" },
                         "shadows": s.shadows, "host_delivery": "offered", "attached_to": [],
