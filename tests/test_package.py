@@ -186,6 +186,10 @@ def test_harness_references_and_docs_are_not_embedded(repo: Path, af_bin: Path, 
     for path in files:
         if "__pycache__" in path.parts or path.name == "uv.lock":
             continue
+        # The golden render corpus is the binary's own output (it quotes the
+        # embedded node prompt by construction, design §19 G-P4).
+        if path.is_relative_to(repo / "tests" / "golden" / "render"):
+            continue
         for needle in _needles(path):
             checked += 1
             assert needle not in binary, path.relative_to(repo).as_posix()

@@ -275,6 +275,7 @@ struct StackProfile {
     pin: StackPin,
     gates: Vec<Gate>,
     packages: Vec<String>,
+    test_paths: Vec<String>,
 }
 
 fn pinned_stacks(records: &[Record]) -> Vec<StackPin> {
@@ -353,7 +354,29 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
         pin: pin.clone(),
         gates,
         packages: strings(&p["provision"]["packages"]),
+        test_paths: strings(&p["test_paths"]),
     })
+}
+
+/// The pinned gates, one render line each (`<stack>: <gate> <argv>`; the
+/// render's S2, design §8.3). A stack whose copy is missing shows nothing.
+pub fn gate_lines(dir: &RunDir, records: &[Record]) -> Vec<String> {
+    let mut out = Vec::new();
+    for pin in pinned_stacks(records) {
+        let Some(profile) = stack_profile(dir, &pin) else {
+            continue;
+        };
+        for gate in &profile.gates {
+            out.push(format!(
+                "{}: {} `{}`{}",
+                pin.id,
+                gate.id,
+                gate.argv.join(" "),
+                if gate.required { "" } else { " (optional)" }
+            ));
+        }
+    }
+    out
 }
 
 // --- toolchain and executable grades ------------------------------------------------------
@@ -1448,7 +1471,7 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         ctl: cx.ctl,
         common: cx.common,
         sha,
-        expected_tree,
+        expected_tree: expected_tree.clone(),
         tools: &tools,
         excluded: &excluded,
         inherited: &inherited,
@@ -1631,11 +1654,210 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         }
         drop(lock);
     }
+    // The integrity receipt of the verified target (§9, v2.10.14): once per
+    // `(sha, tree_hash)`, from the diff against the integration base.
+    let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let records = read_locked(cx.dir, cx.run)?;
+    let recorded = records.iter().any(|r| {
+        matches!(&r.payload, Payload::EvidenceIntegrity(i)
+            if i.sha == sha && i.tree_hash.as_deref() == Some(expected_tree.as_str()))
+    });
+    if !ended(&records)
+        && !recorded
+        && let Some(fact) = integrity_fact(cx, &records, sha, &expected_tree)
+    {
+        appended.extend(append_held(cx.dir, &lock, cx.run, vec![fact], &[None])?);
+    }
+    drop(lock);
     Ok(Ran {
         appended,
         bundle_ok: true,
         cleanup_failed,
     })
+}
+
+/// The kit's default test paths when no pinned profile declares
+/// `test_paths[]` (§32.14).
+const DEFAULT_TEST_PATHS: [&str; 5] = [
+    "tests/**",
+    "test/**",
+    "**/test_*.py",
+    "**/*_test.py",
+    "**/conftest.py",
+];
+
+/// The markers that skip or expect-fail a test (§9 integrity `skip_added`).
+const SKIP_MARKERS: [&str; 6] = [
+    "pytest.mark.skip",
+    "pytest.mark.xfail",
+    "unittest.skip",
+    "pytest.skip(",
+    "pytest.xfail(",
+    "@skip",
+];
+
+/// `evidence.integrity` for `sha` (§9 integrity, v2.10.14): the diff
+/// `base_oid..sha` with fixed options — deleted test paths, skip/xfail
+/// markers added in test paths, assert lines lost in test paths, changed
+/// composition or team pin files, paths outside the plan's write_scope.
+fn integrity_fact(
+    cx: &Context<'_>,
+    records: &[Record],
+    sha: &str,
+    tree_hash: &str,
+) -> Option<Map<String, Value>> {
+    let base = base_oid(records)?;
+    let mut tests: Vec<String> = pinned_stacks(records)
+        .iter()
+        .filter_map(|p| stack_profile(cx.dir, p))
+        .flat_map(|s| s.test_paths)
+        .collect();
+    if tests.is_empty() {
+        tests = DEFAULT_TEST_PATHS.iter().map(|s| (*s).to_owned()).collect();
+    }
+    let status = cx
+        .ctl
+        .observe(
+            cx.leader,
+            &[
+                "diff",
+                "--name-status",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                &base,
+                sha,
+            ],
+        )
+        .ok()?;
+    let fields: Vec<String> = status
+        .split(|b| *b == 0)
+        .filter(|f| !f.is_empty())
+        .map(|f| String::from_utf8_lossy(f).into_owned())
+        .collect();
+    let mut changed = Vec::new();
+    let mut deleted = Vec::new();
+    for pair in fields.chunks(2) {
+        if let [kind, path] = pair {
+            if kind.starts_with('D') && af_evidence::glob::any(&tests, path) {
+                deleted.push(path.clone());
+            }
+            changed.push(path.clone());
+        }
+    }
+    let diff = cx
+        .ctl
+        .observe(
+            cx.leader,
+            &[
+                "diff",
+                "-U0",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                &base,
+                sha,
+            ],
+        )
+        .ok()?;
+    let mut skips: Vec<String> = Vec::new();
+    let mut asserts: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+    let (mut file, mut in_hunk) = (String::new(), false);
+    for line in String::from_utf8_lossy(&diff).lines() {
+        if line.starts_with("diff --git ") {
+            in_hunk = false;
+            file.clear();
+            continue;
+        }
+        if !in_hunk {
+            if let Some(path) = line.strip_prefix("+++ b/") {
+                file = path.to_owned();
+            } else if line.starts_with("@@") {
+                in_hunk = true;
+            }
+            continue;
+        }
+        if line.starts_with("@@") || file.is_empty() || !af_evidence::glob::any(&tests, &file) {
+            continue;
+        }
+        if let Some(added) = line.strip_prefix('+') {
+            if SKIP_MARKERS.iter().any(|m| added.contains(m)) && !skips.contains(&file) {
+                skips.push(file.clone());
+            }
+            if added.contains("assert") {
+                *asserts.entry(file.clone()).or_insert(0) += 1;
+            }
+        } else if let Some(removed) = line.strip_prefix('-')
+            && removed.contains("assert")
+        {
+            *asserts.entry(file.clone()).or_insert(0) -= 1;
+        }
+    }
+    let weakened: Vec<String> = asserts
+        .into_iter()
+        .filter(|(_, n)| *n < 0)
+        .map(|(f, _)| f)
+        .collect();
+    let compositions: Vec<String> = changed
+        .iter()
+        .filter(|p| {
+            af_evidence::glob::matches(".agent-flow/compositions/**", p)
+                || af_evidence::glob::matches(".agent-flow/node-types/**", p)
+        })
+        .cloned()
+        .collect();
+    let team: Vec<String> = changed
+        .iter()
+        .filter(|p| p.as_str() == ".agent-flow/team.yaml")
+        .cloned()
+        .collect();
+    let scope: Vec<String> = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::PlanValidated(p) => Some(p.rev),
+            _ => None,
+        })
+        .and_then(|rev| {
+            cx.dir
+                .read_in("plan", &format!("{rev}.json"))
+                .ok()
+                .flatten()
+        })
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .map(|plan| {
+            plan["tasks"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|t| t["write_scope"].as_array().cloned().unwrap_or_default())
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    let outside = if scope.is_empty() {
+        Vec::new()
+    } else {
+        af_evidence::write_scope::violations(&changed, &scope)
+    };
+    let mut flags = Map::new();
+    for (name, paths) in [
+        ("test_deleted", deleted),
+        ("skip_added", skips),
+        ("assert_weakened", weakened),
+        ("composition_changed", compositions),
+        ("team_pin_changed", team),
+        ("write_scope_violation", outside),
+    ] {
+        if !paths.is_empty() {
+            flags.insert(name.to_owned(), json!({"paths": paths}));
+        }
+    }
+    Some(rec(
+        "evidence.integrity",
+        json!({"sha": sha, "tree_hash": tree_hash, "ok": flags.is_empty(), "flags": flags}),
+    ))
 }
 
 fn toolchain_facts(

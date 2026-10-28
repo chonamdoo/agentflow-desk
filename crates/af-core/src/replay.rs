@@ -1,6 +1,7 @@
 //! `af replay --run <id>` (design §6, product-gaps G-P10): recompute the
 //! Decision column from the first record and compare it with the recorded
-//! `run.blocked` rows. Pure: ledger bytes in, report out.
+//! `run.blocked` and `edge.taken` columns (INV-2's user surface). Pure:
+//! ledger bytes in, report out.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -8,7 +9,7 @@ use serde::Serialize;
 
 use crate::decision::{Blocked, Decision};
 use crate::ledger::{ReadError, read};
-use crate::next::{column, decide_read};
+use crate::next::{EdgePlan, Effect, State, column, decide_read, recorded_edge, same_edge};
 use crate::record::{Payload, Seq};
 
 #[derive(Serialize, Clone, Debug, PartialEq)]
@@ -27,6 +28,19 @@ pub struct Check {
     pub recorded: Decision,
     /// The Decision of the prefix before that record.
     pub recomputed: Decision,
+    #[serde(rename = "match")]
+    pub matches: bool,
+}
+
+/// One `edge.taken` row: the recorded transition against the one the
+/// interpreter plans for the prefix before it.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct EdgeCheck {
+    pub seq: Seq,
+    pub recorded: EdgePlan,
+    /// `null`: the prefix's Decision was not `advance`.
+    pub recomputed: Option<EdgePlan>,
+    pub decision: Decision,
     #[serde(rename = "match")]
     pub matches: bool,
 }
@@ -63,6 +77,8 @@ pub struct Report {
     pub records: usize,
     pub rows: Vec<Row>,
     pub checked: Vec<Check>,
+    /// The `edge.taken` column.
+    pub edges: Vec<EdgeCheck>,
     #[serde(rename = "final")]
     pub final_decision: Decision,
     pub error: Option<ErrorInfo>,
@@ -110,6 +126,28 @@ pub fn replay(bytes: &[u8], run: &str, running: &str) -> Report {
         }
     }
 
+    let mut edges = Vec::new();
+    let mut state = State::default();
+    for record in records {
+        if let Payload::EdgeTaken(_) = &record.payload {
+            let from = state.active().map(|i| i.path.clone()).unwrap_or_default();
+            let recorded = recorded_edge(record, &from).expect("an edge.taken record");
+            let next = state.next_step();
+            let recomputed = match next.effect {
+                Effect::Edge { edge, .. } => Some(edge),
+                _ => None,
+            };
+            edges.push(EdgeCheck {
+                seq: record.seq,
+                matches: recomputed.as_ref().is_some_and(|p| same_edge(p, &recorded)),
+                recorded,
+                recomputed,
+                decision: next.decision,
+            });
+        }
+        state.apply(record);
+    }
+
     let error = read.error.as_ref().map(|error| match error {
         ReadError::Corrupt { line, detail } => ErrorInfo {
             line: *line,
@@ -122,7 +160,7 @@ pub fn replay(bytes: &[u8], run: &str, running: &str) -> Report {
             detail: alloc::format!("schema {schema}"),
         },
     });
-    let verdict = if checked.iter().any(|c| !c.matches) {
+    let verdict = if checked.iter().any(|c| !c.matches) || edges.iter().any(|e| !e.matches) {
         Verdict::Diverged
     } else if error.is_some() {
         Verdict::Unverifiable
@@ -134,6 +172,7 @@ pub fn replay(bytes: &[u8], run: &str, running: &str) -> Report {
         records: records.len(),
         rows,
         checked,
+        edges,
         final_decision: decide_read(&read),
         error,
         verdict,

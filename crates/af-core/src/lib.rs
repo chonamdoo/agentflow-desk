@@ -13,11 +13,13 @@ extern crate alloc;
 
 pub mod decision;
 pub mod detect;
+pub mod graph;
 pub mod ledger;
 pub mod next;
 pub mod paths;
 pub mod policy;
 pub mod record;
+pub mod render;
 pub mod replay;
 pub mod secret;
 pub mod stacks;

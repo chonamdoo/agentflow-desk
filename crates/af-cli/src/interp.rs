@@ -1,0 +1,848 @@
+//! The interpreter's effects in `continue` (design §6 `continue` 전체, §10
+//! `edge.taken`·`node.adopted`, §8.3 render, §16.2 cost lifecycle, G-P16
+//! handoff checkpoints; §20.2 PR 11).
+//!
+//! `next()` is pure; this module carries out what its Decision asks, one
+//! ledger record at a time under the caller's run lock and always against
+//! the tail it read:
+//!
+//! - `advance` → `spec.checked` (a `spec_check` node), `node.adopted` for
+//!   the receipts the node used, then the single `edge.taken`;
+//! - `spawn` of the bound host session's `agent_step` → `attempt.reserved`
+//!   and the `cost.call{kind: host, incomplete}` pre-record;
+//! - `render` → the render file `runs/<run>/render/<invocation>-<attempt>.md`
+//!   written durably, then `render.emitted` (once per invocation, attempt
+//!   and role);
+//! - `done` with its premise met → `node.adopted` and `run.done`.
+//!
+//! [`collect`] confirms every host `cost.call` pre-record whose attempt is
+//! over (superseded or the run done) — from the owner session's transcript
+//! when the host reported one, else `unobserved` with `null` usage, never
+//! zero — and records the agent's advisory handoff checkpoints.
+
+use std::path::Path;
+
+use af_core::Decision;
+use af_core::ledger::{Record, sha256_hex};
+use af_core::next::{Effect, State, fold};
+use af_core::record::{CostKind, CostStatus, Payload};
+use af_core::render::{self, Inputs, SkillBody};
+use serde_json::{Map, Value, json};
+
+use crate::store::RunDir;
+use crate::{VERSION, start};
+
+pub type Fail = (String, u8);
+
+/// The run ledger as the caller holds it under the run lock.
+pub trait Ledger {
+    fn records(&self) -> &[Record];
+    /// Append one record against the current tail; returns its seq.
+    fn push(&mut self, record: Map<String, Value>) -> Result<u64, Fail>;
+    /// Write `runs/<run>/<subdir>/<name>` durably (under the run lock).
+    fn write(&self, subdir: &str, name: &str, bytes: &[u8]) -> Result<(), Fail>;
+}
+
+fn rec(kind: &str, payload: Value, task: Option<&str>, attempt: Option<u64>) -> Map<String, Value> {
+    start::record(kind, payload, start::controller_actor(), task, attempt)
+}
+
+/// The host pre-record of attempt `attempt` (§16.2: confirmed later).
+pub fn host_call(attempt: u64, invocation: Option<&str>) -> Value {
+    let mut call = start::host_cost_call(attempt);
+    if let Some(inv) = invocation {
+        call["node_invocation"] = json!(inv);
+    }
+    call
+}
+
+/// The pre-records of `cost.call` still open: `(call_id, kind, task,
+/// attempt, node_invocation)`.
+type OpenCall = (
+    String,
+    CostKind,
+    Option<String>,
+    Option<u64>,
+    Option<String>,
+);
+
+fn open_calls(records: &[Record]) -> Vec<OpenCall> {
+    let mut open: Vec<OpenCall> = Vec::new();
+    for r in records {
+        if let Payload::CostCall(c) = &r.payload {
+            if c.status == CostStatus::Incomplete {
+                if !open.iter().any(|o| o.0 == c.call_id) {
+                    open.push((
+                        c.call_id.clone(),
+                        c.kind,
+                        r.task.clone(),
+                        c.attempt.or(r.attempt),
+                        c.node_invocation.clone(),
+                    ));
+                }
+            } else {
+                open.retain(|o| o.0 != c.call_id);
+            }
+        }
+    }
+    open
+}
+
+fn latest_attempt(records: &[Record], task: &str) -> u64 {
+    records
+        .iter()
+        .filter_map(|r| match &r.payload {
+            Payload::AttemptReserved(a) if a.task == task => Some(a.attempt),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// The usage of a finished host attempt (§16.2, v2.10.14): read from the
+/// transcript its owner binding carries, inside `[attempt.reserved ts,
+/// now)`; `None` when there is no path or nothing could be read.
+fn host_usage(
+    records: &[Record],
+    root: &Path,
+    attempt: Option<u64>,
+) -> Option<af_host::usage::HostUsage> {
+    let attempt = attempt?;
+    let run = root.file_name()?.to_str()?;
+    let common = root.ancestors().nth(3)?;
+    let binding = af_boundary::binding::read_run(common, run)
+        .into_iter()
+        .filter(|b| b.attempt == attempt && b.transcript_path.is_some())
+        .min_by_key(|b| b.seq)?;
+    let host = af_host::Host::parse(&binding.host)?;
+    let since = records.iter().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) if a.attempt == attempt => Some(r.ts.clone()),
+        _ => None,
+    })?;
+    let until = crate::now_rfc3339();
+    let window = af_host::usage::Window::parse(&since, &until)?;
+    let bytes = match crate::host::transcript_bytes(binding.transcript_path.as_deref()?)? {
+        Ok(bytes) => bytes,
+        Err(()) => return None,
+    };
+    let pricing = crate::host::pricing().ok()?;
+    let view = af_host::usage::collect_usage(host, &bytes, window, &pricing);
+    (view.usage.status == CostStatus::ObservedFromTranscript).then_some(view.usage)
+}
+
+/// Confirm the open host calls of finished attempts (`all`: the run is
+/// ending): from the owner binding's transcript when the host reported one
+/// (`observed_from_transcript`), else `unobserved` with `null` usage —
+/// never zero (§16.2, v2.10.14).
+fn confirm_host_calls(l: &mut impl Ledger, root: &Path, all: bool) -> Result<usize, Fail> {
+    let open = open_calls(l.records());
+    let mut n = 0;
+    for (call_id, kind, task, attempt, invocation) in open {
+        if kind != CostKind::Host {
+            continue;
+        }
+        let over = all
+            || task
+                .as_deref()
+                .is_some_and(|t| attempt.is_some_and(|a| a < latest_attempt(l.records(), t)));
+        if !over {
+            continue;
+        }
+        let payload = match host_usage(l.records(), root, attempt) {
+            Some(u) => json!({
+                "call_id": call_id, "kind": "host", "model_requested": null,
+                "model_observed": u.model_observed, "fallback": null, "kit_version": VERSION,
+                "effort": null, "input_tokens": u.input_tokens,
+                "cache_creation_input_tokens": u.cache_creation_input_tokens,
+                "cache_read_input_tokens": u.cache_read_input_tokens,
+                "output_tokens": u.output_tokens, "usd": u.usd, "status": "observed_from_transcript",
+                "attempt": attempt, "node_invocation": invocation,
+            }),
+            None => json!({
+                "call_id": call_id, "kind": "host", "model_requested": null, "model_observed": null,
+                "fallback": null, "kit_version": VERSION, "effort": null, "input_tokens": null,
+                "cache_creation_input_tokens": null, "cache_read_input_tokens": null,
+                "output_tokens": null, "usd": null, "status": "unobserved", "attempt": attempt,
+                "node_invocation": invocation,
+            }),
+        };
+        l.push(rec("cost.call", payload, task.as_deref(), attempt))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+// --- handoff checkpoints (G-P5·G-P16) ------------------------------------------------------
+
+/// Largest handoff file collect reads (§8.3: 16 KiB).
+const HANDOFF_MAX: usize = 16 * 1024;
+/// §8.3 G-P6 field caps: decision text ≤ 512 B, ≤ 32 decisions, ≤ 8 refs.
+const DECISION_TEXT_MAX: usize = 512;
+const DECISIONS_MAX: usize = 32;
+const LIST_MAX: usize = 32;
+const LINE_MAX: usize = 500;
+const OBJECTIVE_MAX: usize = 2000;
+const REFS_MAX: usize = 8;
+
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn all_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
+    match v {
+        Value::String(s) => out.push(s),
+        Value::Array(items) => items.iter().for_each(|i| all_strings(i, out)),
+        Value::Object(map) => map.iter().for_each(|(k, v)| {
+            out.push(k);
+            all_strings(v, out);
+        }),
+        _ => {}
+    }
+}
+
+/// The schema check of a parsed handoff (§8.3, `assets/schemas/handoff.schema.json`):
+/// `Some(reason)` when invalid.
+fn handoff_schema(map: &Map<String, Value>) -> Option<&'static str> {
+    const ALLOWED: [&str; 10] = [
+        "schema",
+        "binding",
+        "objective",
+        "non_goals",
+        "decisions",
+        "remaining_criteria",
+        "blockers",
+        "evidence_refs",
+        "uncommitted_diff_digest",
+        "final",
+    ];
+    if map.keys().any(|k| !ALLOWED.contains(&k.as_str())) || map.get("schema") != Some(&json!(1)) {
+        return Some("schema_invalid");
+    }
+    let Some(binding) = map.get("binding").and_then(Value::as_object) else {
+        return Some("schema_invalid");
+    };
+    let rev = |key: &str| {
+        binding
+            .get(key)
+            .is_some_and(|v| v.is_null() || v.as_u64().is_some())
+    };
+    if binding.len() != 5
+        || !binding
+            .get("invocation")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.is_empty() && s.len() <= 64)
+        || binding.get("attempt").and_then(Value::as_u64).is_none()
+        || !rev("spec_rev")
+        || !rev("plan_rev")
+        || !binding
+            .get("sha")
+            .and_then(Value::as_str)
+            .is_some_and(|s| is_hex(s, 40) || is_hex(s, 64))
+    {
+        return Some("schema_invalid");
+    }
+    match map.get("objective").and_then(Value::as_str) {
+        Some(s) if !s.is_empty() && s.len() <= OBJECTIVE_MAX => {}
+        Some(s) if s.len() > OBJECTIVE_MAX => return Some("too_large"),
+        _ => return Some("schema_invalid"),
+    }
+    for key in ["non_goals", "remaining_criteria", "blockers"] {
+        match map.get(key) {
+            None => {}
+            Some(Value::Array(items)) => {
+                if items.len() > LIST_MAX {
+                    return Some("too_large");
+                }
+                for item in items {
+                    match item.as_str() {
+                        Some(s) if !s.is_empty() && s.len() <= LINE_MAX => {}
+                        Some(s) if s.len() > LINE_MAX => return Some("too_large"),
+                        _ => return Some("schema_invalid"),
+                    }
+                }
+            }
+            Some(_) => return Some("schema_invalid"),
+        }
+    }
+    if let Some(decisions) = map.get("decisions") {
+        let Some(items) = decisions.as_array() else {
+            return Some("schema_invalid");
+        };
+        if items.len() > DECISIONS_MAX {
+            return Some("too_large");
+        }
+        for item in items {
+            let Some(d) = item.as_object() else {
+                return Some("schema_invalid");
+            };
+            if d.keys().any(|k| k != "text" && k != "status")
+                || !matches!(
+                    d.get("status").and_then(Value::as_str),
+                    Some("accepted" | "rejected" | "superseded")
+                )
+            {
+                return Some("schema_invalid");
+            }
+            match d.get("text").and_then(Value::as_str) {
+                Some(t) if !t.is_empty() && t.len() <= DECISION_TEXT_MAX => {}
+                Some(t) if t.len() > DECISION_TEXT_MAX => return Some("too_large"),
+                _ => return Some("schema_invalid"),
+            }
+        }
+    }
+    if let Some(refs) = map.get("evidence_refs") {
+        let Some(items) = refs.as_array() else {
+            return Some("schema_invalid");
+        };
+        if items.len() > REFS_MAX {
+            return Some("too_large");
+        }
+        for item in items {
+            let ok = item.as_object().is_some_and(|r| {
+                r.len() == 2
+                    && r.get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| !s.is_empty() && s.len() <= 64)
+                    && r.get("sha256")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| is_hex(s, 64))
+            });
+            if !ok {
+                return Some("schema_invalid");
+            }
+        }
+    }
+    match map.get("uncommitted_diff_digest") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if is_hex(s, 64) => {}
+        Some(_) => return Some("schema_invalid"),
+    }
+    if map.get("final").is_some_and(|f| !f.is_boolean()) {
+        return Some("schema_invalid");
+    }
+    None
+}
+
+/// The binding a handoff written now must name (§8.3 G-P16):
+/// `{invocation, attempt, spec_rev, plan_rev, sha}` of the active
+/// invocation, the latest attempt, the latest spec and plan revs and the
+/// latest clean tree (the integration base before any commit).
+fn current_binding(records: &[Record], attempt: u64) -> Value {
+    let state = fold(records);
+    let invocation = state.active().map(|i| i.id.clone());
+    let spec_rev = af_core::next::spec_latest(records).map(|(rev, _)| rev);
+    let plan_rev = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::PlanValidated(p) => Some(p.rev),
+        _ => None,
+    });
+    let base = records.iter().find_map(|r| match &r.payload {
+        Payload::RunCreated(c) => Some(c.integration_base_oid.clone()),
+        _ => None,
+    });
+    let sha = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) => Some(t),
+            _ => None,
+        })
+        .filter(|t| t.clean && t.sha == t.diff.target_oid && t.diff.target_oid != t.diff.base_oid)
+        .map(|t| t.sha.clone())
+        .or(base);
+    json!({"invocation": invocation, "attempt": attempt, "spec_rev": spec_rev,
+           "plan_rev": plan_rev, "sha": sha})
+}
+
+/// Why a handoff is invalid (closed words: `handoff.written.reason` is
+/// checked like every free string, and these carry no agent text).
+fn handoff_invalid(bytes: &[u8], binding: &Value) -> Option<&'static str> {
+    if bytes.len() > HANDOFF_MAX {
+        return Some("too_large");
+    }
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Some("schema_invalid");
+    };
+    if af_core::secret::secret_shaped(text).is_some() {
+        return Some("secret_shaped");
+    }
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Some("schema_invalid");
+    };
+    // The parsed strings too: an escaped secret is still a secret (L2).
+    let mut strings = Vec::new();
+    all_strings(&value, &mut strings);
+    if strings
+        .iter()
+        .any(|s| af_core::secret::secret_shaped(s).is_some())
+    {
+        return Some("secret_shaped");
+    }
+    let Some(map) = value.as_object() else {
+        return Some("schema_invalid");
+    };
+    if let Some(reason) = handoff_schema(map) {
+        return Some(reason);
+    }
+    if map.get("binding") != Some(binding) {
+        return Some("stale_binding");
+    }
+    None
+}
+
+/// Record a new checkpoint of `<ws>/.agent-flow-scratch/handoff.json` when
+/// its bytes changed since the last `handoff.written`; a valid one is
+/// copied to `runs/<run>/handoff/<sha256>.json` (the render input, §8.3
+/// v2.10.14 — the worktree file is never read at render time).
+fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail> {
+    let path = ws.join(".agent-flow-scratch").join("handoff.json");
+    let bytes = match af_install::fsutil::read_regular(&path) {
+        Ok(Some(bytes)) => bytes,
+        _ => return Ok(None),
+    };
+    let Some((task, attempt)) = l.records().iter().rev().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) => Some((a.task.clone(), a.attempt)),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    let digest = sha256_hex(&bytes);
+    let mine: Vec<&Record> = l
+        .records()
+        .iter()
+        .filter(|r| matches!(r.payload, Payload::HandoffWritten(_)) && r.attempt == Some(attempt))
+        .collect();
+    // Unchanged since the last checkpoint (of any attempt: a file an earlier
+    // attempt left is that attempt's handoff, not a new one).
+    let latest = l.records().iter().rev().find_map(|r| match &r.payload {
+        Payload::HandoffWritten(h) => Some(h.sha256.clone()),
+        _ => None,
+    });
+    if latest.as_deref() == Some(digest.as_str()) {
+        return Ok(None);
+    }
+    let binding = current_binding(l.records(), attempt);
+    let reason = handoff_invalid(&bytes, &binding);
+    let is_final = reason.is_none()
+        && serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|v| v.get("final").and_then(Value::as_bool))
+            .unwrap_or(false);
+    if reason.is_none() {
+        l.write("handoff", &format!("{digest}.json"), &bytes)?;
+    }
+    let payload = json!({
+        "path": ".agent-flow-scratch/handoff.json", "sha256": digest,
+        "checkpoint_seq": mine.len() + 1, "final": is_final, "valid": reason.is_none(), "reason": reason,
+    });
+    l.push(rec(
+        "handoff.written",
+        payload.clone(),
+        Some(&task),
+        Some(attempt),
+    ))?;
+    Ok(Some(payload))
+}
+
+type Excerpt = render::HandoffExcerpt;
+
+/// The latest valid handoff from its run-dir snapshot: `(attempt,
+/// objective, [(label, text)])` — remaining criteria and accepted decisions.
+fn handoff_excerpt(records: &[Record], dir: &RunDir) -> Option<Excerpt> {
+    let (attempt, digest) = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::HandoffWritten(h) if h.valid => Some((r.attempt?, h.sha256.clone())),
+        _ => None,
+    })?;
+    let bytes = dir.read_in("handoff", &format!("{digest}.json")).ok()??;
+    if sha256_hex(&bytes) != digest {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let objective = value["objective"].as_str()?.to_owned();
+    let mut lines = Vec::new();
+    for item in value["remaining_criteria"].as_array().into_iter().flatten() {
+        if let Some(s) = item.as_str() {
+            lines.push(("remaining", s.to_owned()));
+        }
+    }
+    for d in value["decisions"].as_array().into_iter().flatten() {
+        if d["status"] == "accepted"
+            && let Some(s) = d["text"].as_str()
+        {
+            lines.push(("decision", s.to_owned()));
+        }
+    }
+    Some((attempt, objective, lines))
+}
+
+/// The observation half: cost confirmations and handoff checkpoints.
+pub fn collect(
+    l: &mut impl Ledger,
+    root: &Path,
+    ws: Option<&Path>,
+    observed: &mut Map<String, Value>,
+) -> Result<(), Fail> {
+    let confirmed = confirm_host_calls(l, root, false)?;
+    if confirmed > 0 {
+        observed.insert("cost_confirmed".into(), json!(confirmed));
+    }
+    if let Some(ws) = ws
+        && let Some(h) = collect_handoff(l, ws)?
+    {
+        observed.insert(
+            "handoff".into(),
+            json!({"valid": h["valid"], "checkpoint_seq": h["checkpoint_seq"]}),
+        );
+    }
+    Ok(())
+}
+
+// --- render -------------------------------------------------------------------------------
+
+/// The attached skills' bundle copies against their pins (v2.10.14 PR #25
+/// review): `None` when every attached copy matches its `sha256`,
+/// `Some(true)` when one is missing, `Some(false)` when one is unreadable
+/// or differs. Attached copies are bundle members (`bundle_invalid`).
+pub fn skill_copies_state(dir: &RunDir, records: &[Record]) -> Option<bool> {
+    let bundle = records.iter().find_map(|r| match &r.payload {
+        Payload::BundlePinned(b) => Some(b),
+        _ => None,
+    })?;
+    let mut state = None;
+    for placed in bundle.skills_placements.values() {
+        for (name, sha, _, _) in placed {
+            match dir.read_in("bundle", &format!("skill-{name}.md")) {
+                Ok(Some(bytes)) if sha256_hex(&bytes) == *sha => {}
+                Ok(None) => return Some(true),
+                _ => state = Some(false),
+            }
+        }
+    }
+    state
+}
+
+/// The render bytes of the active invocation from the bundle copy.
+pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Render> {
+    let exp = state.graph()?;
+    let inv = state.active()?;
+    let node = exp.node(&inv.path)?;
+    let bundle = state.records().iter().find_map(|r| match &r.payload {
+        Payload::BundlePinned(b) => Some(b.clone()),
+        _ => None,
+    })?;
+    let prompt_ref = node.param_str("prompt_ref").map(str::to_owned);
+    let prompt = prompt_ref.as_ref().and_then(|reference| {
+        let (sub, name) = reference.rsplit_once('/').unwrap_or(("", reference));
+        let subdir = if sub.is_empty() {
+            "bundle".to_owned()
+        } else {
+            format!("bundle/{sub}")
+        };
+        dir.read_in(&subdir, name).ok().flatten()
+    });
+    let placed = bundle
+        .skills_placements
+        .get(&inv.path)
+        .cloned()
+        .unwrap_or_default();
+    let mut bodies: Vec<(String, String, Vec<u8>, String, String)> = Vec::new();
+    for (name, sha, _, _) in &placed {
+        // Never an empty or altered body under the pinned digest.
+        let body = dir
+            .read_in("bundle", &format!("skill-{name}.md"))
+            .ok()
+            .flatten()
+            .filter(|b| sha256_hex(b) == *sha)?;
+        let pin = bundle.skills.get(name);
+        let cause = pin
+            .and_then(|p| {
+                p.attached_to
+                    .iter()
+                    .find(|a| a.path == inv.path)
+                    .map(|a| a.cause.clone())
+            })
+            .unwrap_or_else(|| "graph".to_owned());
+        let tier = pin.map_or_else(|| "kit".to_owned(), |p| p.tier.clone());
+        bodies.push((name.clone(), sha.clone(), body, cause, tier));
+    }
+    let skills = bodies
+        .iter()
+        .map(|(name, sha, body, cause, tier)| SkillBody {
+            name,
+            sha256: sha,
+            body,
+            cause,
+            tier,
+        })
+        .collect();
+    let plan = state.records().iter().rev().find_map(|r| match &r.payload {
+        Payload::PlanValidated(p) => Some(p.rev),
+        _ => None,
+    });
+    let mut files = Vec::new();
+    if let Some(rev) = plan
+        && let Ok(Some(bytes)) = dir.read_in("plan", &format!("{rev}.json"))
+    {
+        files.push((
+            format!("runs/{run}/plan/{rev}.json"),
+            sha256_hex(&bytes),
+            Some(bytes.len() as u64),
+        ));
+    }
+    let inputs = Inputs {
+        run,
+        prompt: match (&prompt_ref, &prompt) {
+            (Some(r), Some(b)) => Some((r.as_str(), b.as_slice())),
+            _ => None,
+        },
+        skills,
+        gates: crate::verify::gate_lines(dir, state.records()),
+        files,
+        handoff: handoff_excerpt(state.records(), dir),
+        delivery: "offered",
+    };
+    render::render(state, &inputs)
+}
+
+fn render_name(invocation: &str, attempt: Option<u64>) -> String {
+    format!("{invocation}-{}.md", attempt.unwrap_or(0))
+}
+
+/// The render summary `continue` prints (≤ 2 KiB of the variable layer).
+fn summary(text: &str) -> String {
+    let mut end = text.len().min(2048);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn emit_render(
+    l: &mut impl Ledger,
+    dir: &RunDir,
+    root: &Path,
+    run: &str,
+    invocation: &str,
+    attempt: Option<u64>,
+) -> Result<Option<Value>, Fail> {
+    let state = fold(l.records());
+    let already = l.records().iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) if e.invocation == invocation && e.attempt == attempt => {
+            Some(e.clone())
+        }
+        _ => None,
+    });
+    if let Some(e) = already {
+        let path = dir_path(root, &e.render_ref.path);
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        return Ok(Some(json!({
+            "path": path.to_string_lossy(), "sha256": e.render_digest, "est_tokens": e.est_tokens,
+            "prefix_digest": e.prefix_digest, "delivery": e.delivery,
+            "summary": summary(text.split_once("\n---\n").map_or(text.as_str(), |(_, s)| s)),
+        })));
+    }
+    let Some(r) = render_now(dir, run, &state) else {
+        return Ok(None);
+    };
+    let bytes = r.bytes();
+    let name = render_name(invocation, attempt);
+    l.write("render", &name, bytes.as_bytes())?;
+    let bundle = state.records().iter().find_map(|x| match &x.payload {
+        Payload::BundlePinned(b) => Some(b.clone()),
+        _ => None,
+    });
+    let inv_path = state.active().map(|i| i.path.clone()).unwrap_or_default();
+    let exp = state.graph();
+    let prompt_ref = exp
+        .as_ref()
+        .and_then(|e| e.node(&inv_path))
+        .and_then(|n| n.param_str("prompt_ref"))
+        .unwrap_or("")
+        .to_owned();
+    let prompt_sha = bundle
+        .as_ref()
+        .and_then(|b| b.graph.prompts.get(&prompt_ref).cloned())
+        .unwrap_or_default();
+    let skills: Vec<Value> = bundle
+        .as_ref()
+        .and_then(|b| b.skills_placements.get(&inv_path).cloned())
+        .unwrap_or_default()
+        .iter()
+        .map(|(name, sha, _, _)| {
+            let pin = bundle.as_ref().and_then(|b| b.skills.get(name));
+            json!({
+                "name": name, "sha256": sha, "bytes": pin.map_or(0, |p| p.bytes),
+                "cause": pin.and_then(|p| p.attached_to.iter().find(|a| a.path == inv_path).map(|a| a.cause.clone()))
+                    .unwrap_or_else(|| "graph".to_owned()),
+            })
+        })
+        .collect();
+    let used: u64 = skills.iter().filter_map(|s| s["bytes"].as_u64()).sum();
+    let per_node_max = 128 * 1024;
+    let rel = format!("runs/{run}/render/{name}");
+    let payload = json!({
+        "invocation": invocation, "attempt": attempt, "role": "worker",
+        "render_digest": r.digest(), "prefix_digest": r.prefix_digest(), "suffix_digest": r.suffix_digest(),
+        "prefix_bytes": r.prefix.len(), "suffix_bytes": r.suffix.len(), "est_tokens": r.est_tokens(),
+        "placement": "stdout_path", "delivery": "offered", "channel": "stdout_path",
+        "render_ref": {"path": rel, "sha256": r.digest()},
+        "prompt_ref": {"ref": prompt_ref, "sha256": prompt_sha},
+        "skills": skills,
+        "budget": {"per_node_max": per_node_max, "used": used, "over": used > per_node_max},
+        "truncated": [], "kit_version": VERSION,
+    });
+    let task = state.records().iter().rev().find_map(|x| match &x.payload {
+        Payload::AttemptReserved(a) => Some(a.task.clone()),
+        _ => None,
+    });
+    l.push(rec(
+        "render.emitted",
+        payload,
+        task.as_deref().filter(|_| attempt.is_some()),
+        attempt,
+    ))?;
+    let path = dir_path(root, &rel);
+    Ok(Some(json!({
+        "path": path.to_string_lossy(), "sha256": r.digest(), "est_tokens": r.est_tokens(),
+        "prefix_digest": r.prefix_digest(), "delivery": "offered", "summary": summary(&r.suffix),
+    })))
+}
+
+fn dir_path(root: &Path, rel: &str) -> std::path::PathBuf {
+    // `rel` is `runs/<run>/…`; `root` is `<common>/agent-flow/runs/<run>`.
+    let tail = rel.splitn(3, '/').nth(2).unwrap_or("");
+    root.join(tail)
+}
+
+// --- the drive loop ---------------------------------------------------------------------------
+
+/// What `advance` did.
+#[derive(Default)]
+pub struct Driven {
+    pub render: Option<Value>,
+    pub edges: usize,
+}
+
+/// An automatic attempt rotation keeps the bound owner (INV-7, v2.10.14
+/// PR #25 review): the previous attempt's owner binding continues on the
+/// new attempt, written under the run lock right after the reservation.
+/// The bind hook refuses any other first binder of such an attempt, so a
+/// failed write here never opens the ownership.
+fn carry_owner(root: &Path, run: &str, previous: u64, attempt: u64, nonce: &str) {
+    use af_boundary::binding;
+    let Some(common) = root.parent().and_then(Path::parent).and_then(Path::parent) else {
+        return;
+    };
+    let all = binding::read_run(common, run);
+    let Some(owner) = all
+        .iter()
+        .filter(|b| b.run == run && b.attempt == previous && previous > 0)
+        .min_by_key(|b| b.seq)
+    else {
+        return;
+    };
+    let mut carried = owner.clone();
+    carried.attempt = attempt;
+    carried.nonce_digest = sha256_hex(nonce.as_bytes());
+    carried.seq = binding::next_seq(&all, run);
+    carried.bound_at = crate::now_rfc3339();
+    let _ = binding::append(common, &carried);
+}
+
+/// Carry out the Decision's effects until it needs something this
+/// `continue` cannot do itself (verify, review, a person) or is settled.
+pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Result<Driven, Fail> {
+    let mut out = Driven::default();
+    // Bounded: one transition per round; the graph's fuel bounds the rest.
+    for _ in 0..64 {
+        let next = fold(l.records()).next_step();
+        match next.effect {
+            Effect::Edge {
+                edge,
+                spec_checked,
+                adopted,
+            } => {
+                if let Some((result, missing)) = spec_checked {
+                    l.push(rec(
+                        "spec.checked",
+                        json!({"result": result, "missing": missing}),
+                        None,
+                        None,
+                    ))?;
+                }
+                for (seq, sha) in adopted {
+                    l.push(rec(
+                        "node.adopted",
+                        json!({"node_invocation": edge.from_invocation, "receipt_ref": format!("seq:{seq}"), "sha": sha}),
+                        None,
+                        None,
+                    ))?;
+                }
+                l.push(rec(
+                    "edge.taken",
+                    af_core::next::edge_payload(&edge, VERSION),
+                    None,
+                    None,
+                ))?;
+                out.edges += 1;
+            }
+            Effect::Reserve {
+                task,
+                attempt,
+                cause,
+                invocation,
+            } => {
+                let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
+                let previous = af_boundary::binding::latest_attempt(l.records()).attempt;
+                l.push(rec(
+                    "attempt.reserved",
+                    json!({"task": task, "attempt": attempt, "nonce": nonce, "cause": cause}),
+                    Some(&task),
+                    Some(attempt),
+                ))?;
+                carry_owner(root, run, previous, attempt, &nonce);
+                l.push(rec(
+                    "cost.call",
+                    host_call(attempt, Some(&invocation)),
+                    Some(&task),
+                    Some(attempt),
+                ))?;
+                confirm_host_calls(l, root, false)?;
+            }
+            Effect::Render {
+                invocation,
+                attempt,
+                ..
+            } => {
+                let n = attempt.as_ref().map(|a| a.1);
+                out.render = emit_render(l, dir, root, run, &invocation, n)?;
+                // The recorded render may overflow the budget: decide again
+                // once, then stop.
+                if fold(l.records()).decide() != Decision::Render {
+                    out.render = None;
+                }
+                break;
+            }
+            Effect::Done {
+                invocation,
+                sha,
+                adopted,
+            } => {
+                for (seq, sha) in adopted {
+                    l.push(rec(
+                        "node.adopted",
+                        json!({"node_invocation": invocation, "receipt_ref": format!("seq:{seq}"), "sha": sha}),
+                        None,
+                        None,
+                    ))?;
+                }
+                confirm_host_calls(l, root, true)?;
+                l.push(rec("run.done", json!({"sha": sha}), None, None))?;
+                break;
+            }
+            Effect::None => break,
+        }
+    }
+    Ok(out)
+}

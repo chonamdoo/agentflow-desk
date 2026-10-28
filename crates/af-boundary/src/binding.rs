@@ -47,6 +47,11 @@ pub struct Binding {
     pub seq: u64,
     pub bound_at: String,
     pub leader_snapshot: Snapshot,
+    /// The host-reported transcript path of the bound session (v2.10.14,
+    /// §16.2): host-owned, only read when the attempt's host cost is
+    /// confirmed, never copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
 }
 
 /// The controller-owned binding log of a run.
@@ -154,6 +159,33 @@ pub fn latest_attempt(records: &[Record]) -> Latest {
             nonce_digest: String::new(),
             takeover: false,
         })
+}
+
+/// The attempt reserved before the latest one, if any.
+pub fn previous_attempt(records: &[Record]) -> Option<u64> {
+    records
+        .iter()
+        .rev()
+        .filter_map(|r| match &r.payload {
+            Payload::AttemptReserved(a) => Some(a.attempt),
+            _ => None,
+        })
+        .nth(1)
+}
+
+/// The owner the latest attempt inherits when it is an automatic rotation
+/// (not a take-over): the owner of the attempt it rotated from (INV-7,
+/// v2.10.14 PR #25 review — only `--take-over` transfers ownership).
+pub fn carried_owner<'a>(
+    all: &'a [Binding],
+    records: &[Record],
+    run: &str,
+    ws: &str,
+) -> Option<&'a Binding> {
+    if latest_attempt(records).takeover {
+        return None;
+    }
+    owner(all, run, ws, previous_attempt(records)?)
 }
 
 /// The live `ws.allocated` of `name` in `records` (path), if any.

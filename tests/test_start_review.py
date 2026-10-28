@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import os
 import re
 import subprocess
@@ -71,9 +72,7 @@ def test_bundle_copy_mismatch_and_absence_are_ledger_facts_that_replay_reproduce
     copy.write_bytes(original)
     restored = sh.af(rp, "continue", "--run", run, cwd=ws)
     assert restored.returncode == 0 and sh.of_type(rp, run, "bundle.observed")[-1]["payload"]["state"] == "same"
-    for path in sorted(bundle.iterdir()):
-        path.unlink()
-    bundle.rmdir()
+    shutil.rmtree(bundle)
     gone = sh.af(rp, "continue", "--run", run, cwd=ws)
     assert sh.report(gone)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}
     assert sh.of_type(rp, run, "bundle.observed")[-1]["payload"]["state"] == "missing"

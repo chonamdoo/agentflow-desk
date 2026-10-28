@@ -45,13 +45,13 @@ pub struct Select {
     pub worktree: Option<String>,
 }
 
-struct Where {
-    location: af_git::Location,
-    leader: PathBuf,
-    common: PathBuf,
+pub(crate) struct Where {
+    pub(crate) location: af_git::Location,
+    pub(crate) leader: PathBuf,
+    pub(crate) common: PathBuf,
 }
 
-fn here() -> Result<Where, (String, u8)> {
+pub(crate) fn here() -> Result<Where, (String, u8)> {
     let cwd = std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
     let location = af_git::locate(&cwd).map_err(|e| (format!("{e}"), 2))?;
     let leader = af_install::target::leader_of(&location.common).ok_or_else(|| {
@@ -72,7 +72,7 @@ fn here() -> Result<Where, (String, u8)> {
 }
 
 /// The selected run, or `None` (status only: nothing implicit to select).
-fn resolve(
+pub(crate) fn resolve(
     w: &Where,
     views: &[RunView],
     sel: &Select,
@@ -127,7 +127,7 @@ fn resolve(
 /// `_foreign_checkout_target` (§6, #370·#371, v2.10.10): inside a linked
 /// checkout only the run whose ledger allocates that checkout may be named —
 /// a checkout that is no run's ws names none (`status`·`continue`·`abort`).
-fn refuse_foreign(w: &Where, views: &[RunView], run: &str) -> Result<(), (String, u8)> {
+pub(crate) fn refuse_foreign(w: &Where, views: &[RunView], run: &str) -> Result<(), (String, u8)> {
     if !w.location.linked {
         return Ok(());
     }
@@ -143,7 +143,7 @@ fn refuse_foreign(w: &Where, views: &[RunView], run: &str) -> Result<(), (String
     }
 }
 
-fn open_run(common: &Path, run: &str) -> Result<RunDir, (String, u8)> {
+pub(crate) fn open_run(common: &Path, run: &str) -> Result<RunDir, (String, u8)> {
     match RunDir::open(common, run) {
         Ok(dir) => Ok(dir),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err((format!("no such run: {run}"), 2)),
@@ -158,7 +158,7 @@ fn ctl(common: &Path) -> Option<Ctl> {
     }
 }
 
-fn pinned_kit(records: &[Record]) -> Option<String> {
+pub(crate) fn pinned_kit(records: &[Record]) -> Option<String> {
     records.iter().find_map(|r| match &r.payload {
         Payload::RunCreated(c) => Some(c.kit_version.clone()),
         _ => None,
@@ -188,7 +188,10 @@ fn base_oid(records: &[Record]) -> String {
 fn bundle_now(dir: &RunDir, pinned: &str, records: &[Record]) -> (BundleState, Option<String>) {
     let (state, digest) = composition_now(dir, pinned);
     // v2.10.13: the pinned profile copies are bundle members too (PR 10+ start).
-    match (state, verify::profile_copies_state(dir, records)) {
+    // v2.10.14 (PR #25 review): so are the attached skills' copies.
+    let members = verify::profile_copies_state(dir, records)
+        .or_else(|| crate::interp::skill_copies_state(dir, records));
+    match (state, members) {
         (BundleState::Same, Some(true)) => (BundleState::Missing, digest),
         (BundleState::Same, Some(false)) => (BundleState::Mismatch, digest),
         _ => (state, digest),
@@ -273,14 +276,14 @@ fn ws_now(
     (WsState::Present, Some(reg))
 }
 
-fn read_records(dir: &RunDir) -> Result<af_core::Read, (String, u8)> {
+pub(crate) fn read_records(dir: &RunDir) -> Result<af_core::Read, (String, u8)> {
     let bytes = dir
         .read_ledger()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
     Ok(af_core::read(&bytes, dir.run()))
 }
 
-fn secret(dir: &RunDir) -> Option<Vec<u8>> {
+pub(crate) fn secret(dir: &RunDir) -> Option<Vec<u8>> {
     dir.read_sidecar("secret").ok().flatten()
 }
 
@@ -337,6 +340,22 @@ struct Writer<'a> {
     run: String,
     records: Vec<Record>,
     appended: Vec<u64>,
+}
+
+impl crate::interp::Ledger for Writer<'_> {
+    fn records(&self) -> &[Record] {
+        &self.records
+    }
+
+    fn push(&mut self, record: Map<String, Value>) -> Result<u64, (String, u8)> {
+        Writer::push(self, record)
+    }
+
+    fn write(&self, subdir: &str, name: &str, bytes: &[u8]) -> Result<(), (String, u8)> {
+        self.dir
+            .write_in(self.lock(), subdir, name, bytes)
+            .map_err(|e| (format!("cannot write {subdir}/{name}: {e}"), 1))
+    }
 }
 
 impl Writer<'_> {
@@ -876,14 +895,17 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         ));
     }
 
+    // The collect half (§16.2 cost confirmation, G-P16 handoff checkpoints).
+    let ws_live = ws
+        .as_ref()
+        .filter(|(_, _, live, _)| *live)
+        .map(|(_, p, _, _)| p.clone())
+        .filter(|_| observed.get("ws") == Some(&json!(WsState::Present)));
+    let run_root = w.common.join("agent-flow").join("runs").join(&run);
+    crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
+
     // Every block is the ledger's (INV-1·2): `replay` decides the same.
-    let decide = |records: &[Record]| {
-        let mut state = af_core::next::State::default();
-        for r in records {
-            state.apply(r);
-        }
-        state.decide()
-    };
+    let decide = |records: &[Record]| af_core::next::fold(records).decide();
     let mut decision = decide(&wr.records);
     let mut approval_refused = false;
     if let Some(token) = &opts.approve {
@@ -906,11 +928,20 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                     None,
                     None,
                 ))?;
-                decision = decide(&wr.records);
             }
             _ => approval_refused = true,
         }
     }
+    // The interpreter's effects (§6 continue 전체): edges, the host
+    // attempt, render, done — until it needs a verify, a reviewer or a person.
+    let root = w.common.join("agent-flow").join("runs").join(&run);
+    // A take-over is the attempt rotation only: no advance (§6 U1 "전진 0").
+    let mut driven = if opts.take_over {
+        crate::interp::Driven::default()
+    } else {
+        crate::interp::advance(&mut wr, &dir, &root, &run)?
+    };
+    decision = decide(&wr.records);
     let mut verify_block = false;
     // A blocked verify outcome the ledger already records: re-running it
     // with the same outcome is the same blocked episode (§6: the same
@@ -965,6 +996,11 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 }
                 if ran.bundle_ok {
                     observed.insert("verify".into(), json!("ran"));
+                    let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
+                    driven.edges += more.edges;
+                    if more.render.is_some() {
+                        driven.render = more.render;
+                    }
                     decision = decide(&wr.records);
                 } else {
                     // A profile copy broke between the observation and the
@@ -1001,12 +1037,29 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let records = wr.records.clone();
     let appended = wr.appended.clone();
     wr.release();
-    let mut out = line(&json!({
+    let mut body = json!({
         "run": run,
         "decision": decision,
         "appended": appended,
         "observed": observed,
-    }));
+    });
+    // The render goes only to the bound session of the current attempt: a
+    // caller presenting that attempt's token (the bind hook hands it to the
+    // owner session). The int ws cwd alone is no credential — a second
+    // session in the same checkout computes the same Decision without it
+    // (#86 D-M13, #232, v2.10.14).
+    let token_ok = std::env::var("AF_ATTEMPT_TOKEN").ok().is_some_and(|t| {
+        latest_attempt(&wr.records).is_some_and(|(task, _)| {
+            crate::render_cmd::token_valid(&dir, &wr.records, &task, t.trim())
+        })
+    });
+    if let Some(render) = driven
+        .render
+        .filter(|_| decision == Decision::Render && token_ok)
+    {
+        body["render"] = render;
+    }
+    let mut out = line(&body);
     if let Some((name, _, _, _)) = &ws {
         let token = (principal == Principal::Human)
             .then(|| token_of(&dir, &run, &records))
@@ -1144,6 +1197,7 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         _ => false,
     });
     row["block_count"] = json!(project::block_count(records));
+    row["elapsed"] = project::elapsed(records);
     row["kit_version"] = json!({"running": VERSION, "pinned": pinned_kit(records)});
     if view.claim && !view.active {
         row["hint"] = json!(format!(

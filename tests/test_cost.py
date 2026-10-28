@@ -279,3 +279,89 @@ def test_oversized_transcript_is_too_large_and_unobserved(af_bin: Path, tmp_path
     out = hc.transcript(af_bin, tmp_path, path, SINCE, UNTIL)
     assert out["too_large"] is True
     _unobserved(out["usage"])
+
+
+# --- the cost.call lifecycle in `continue` (design §16.2, §20.2 PR 11) -----------------------
+
+import graph_helpers as gh  # noqa: E402
+import ledger_fixture as lf  # noqa: E402
+
+USAGE_FIELDS = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens", "usd")
+
+
+def _host_call(attempt: int) -> dict:
+    return lf.rec("cost.call", {"call_id": f"h{attempt}", "kind": "host", "model_requested": None,
+                                "kit_version": "2.0.0-alpha.0", "status": "incomplete", "attempt": attempt},
+                  task="t1", attempt=attempt)
+
+
+def test_cost_call_is_prerecorded_before_spawn_and_null_when_unobserved(af_bin: Path, tmp_path: Path):
+    """원장 #260 — 유지(후속: provider 오류·미관측 usage를 0으로 집계하지 않는다 — `cost.call`은 attempt 시작 전 `incomplete`로 선기록되고, 끝난 attempt의 관측 불가 호출은 `unobserved`·usage `null`로 확정되며 0이 아니다; budget 입력 아님) — 설계 §16.2 생명주기."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, gh.at_work() + [_host_call(1), lf.task_failed("t1", 1, "crash")])
+    before = len(run.records())
+    assert run.decision() == {"decision": "render"}
+    added = run.records()[before:]
+    assert [r["type"] for r in added] == ["attempt.reserved", "cost.call", "cost.call", "render.emitted"]
+    reserved, pre, confirmed = added[0], added[1], added[2]
+    assert reserved["payload"]["cause"] == "retry" and reserved["payload"]["attempt"] == 2
+    # The new attempt's call is pre-recorded right after the reservation, before anything it does.
+    assert pre["payload"]["status"] == "incomplete" and pre["payload"]["attempt"] == 2
+    assert pre["payload"]["kind"] == "host" and pre["payload"]["model_requested"] is None
+    # The finished attempt's open call is confirmed unobserved: null, never zero.
+    assert confirmed["payload"]["call_id"] == "h1" and confirmed["payload"]["status"] == "unobserved"
+    assert all(confirmed["payload"][k] is None for k in USAGE_FIELDS)
+    # Confirmations are not repeated.
+    count = run.types().count("cost.call")
+    run.decision()
+    assert run.types().count("cost.call") == count
+    # The run's end confirms the last attempt's call before `run.done`.
+    run.add(gh.tree(lf.SHA_B), lf.edge_taken(run.active(), "exited", "verify", run.next_invocation()),
+            gh.verify(lf.SHA_B))
+    run.decision()
+    run.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), gh.spec_met(lf.SHA_B),
+            gh.integrity(lf.SHA_B))
+    assert run.decision() == {"decision": "done"}
+    calls = [r["payload"] for r in run.records() if r["type"] == "cost.call"]
+    closed = {c["call_id"] for c in calls if c["status"] != "incomplete"}
+    assert {c["call_id"] for c in calls if c["status"] == "incomplete"} <= closed
+    last = [r["type"] for r in run.records()]
+    assert last.index("run.done") > max(i for i, r in enumerate(run.records())
+                                        if r["type"] == "cost.call" and r["payload"]["status"] == "unobserved")
+    assert all(c[k] is None for c in calls if c["status"] == "unobserved" for k in USAGE_FIELDS)
+
+
+
+def test_host_call_of_a_bound_attempt_is_observed_from_its_transcript(af_bin: Path, tmp_path: Path):
+    """원장 #260 — 유지(미관측은 null, 관측 가능하면 transcript로 채운다) — 설계 §16.2 v2.10.14(PR 11 리뷰 M8·Codex 6): bind hook이 받은 host `transcript_path`가 그 attempt의 binding에 있으면 attempt 종료 시 `cost.call(kind=host)`를 창 `[attempt.reserved.ts, 확정 시각)`의 transcript usage로 `observed_from_transcript` 확정한다(읽기만·복사 없음); 경로가 없으면 `unobserved`·null."""
+    import datetime
+    import time
+    import boundary_helpers as bh
+    import start_helpers as sh
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    reserved = sh.of_type(rp, run, "attempt.reserved")[-1]
+    at = datetime.datetime.fromisoformat(reserved["ts"].replace("Z", "+00:00")) + datetime.timedelta(milliseconds=1)
+    stamp = at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.microsecond // 1000:03d}Z"
+    transcript = _write(tmp_path / "session.jsonl", [_assistant("msg_w", stamp, _usage(11, 22, 33, 44))])
+    before = transcript.read_bytes()
+    payload = bh.post_bash(f"af continue --run {run}", ws, "sess-cost", stdout=plain.stdout)
+    payload["transcript_path"] = str(transcript)
+    assert bh.hook(rp, "bind-host-worktree", payload, cwd=ws).returncode == 0
+    time.sleep(1.1)  # ledger timestamps are whole seconds: the window [reserved, confirmed) must hold the entry
+    take = sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", cwd=rp.leader)
+    assert take.returncode == 0, take.stdout + take.stderr
+    calls = [r["payload"] for r in sh.of_type(rp, run, "cost.call")
+             if r["payload"]["kind"] == "host" and r["payload"]["attempt"] == reserved["payload"]["attempt"]
+             and r["payload"]["status"] != "incomplete"]
+    assert len(calls) == 1, calls
+    call = calls[0]
+    assert call["status"] == "observed_from_transcript"
+    assert call["model_observed"] == "claude-opus-4-1" and call["model_requested"] is None
+    assert (call["input_tokens"], call["cache_creation_input_tokens"], call["cache_read_input_tokens"],
+            call["output_tokens"]) == (11, 22, 33, 44)
+    assert transcript.read_bytes() == before
+    assert str(transcript).encode() not in sh.ledger_path(rp, run).read_bytes()

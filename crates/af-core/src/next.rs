@@ -1,28 +1,53 @@
-//! `next(ledger) -> Decision` (design §6; INV-1·INV-2).
+//! `next(ledger) -> Decision` — the graph interpreter (design §6, §10;
+//! INV-1·INV-2).
 //!
 //! A pure fold of the validated records followed by a fixed-priority
 //! decision. The policy is the ledger's own pins (`policy.pinned`,
-//! `bundle.pinned`, once each), so `next()` reads ledger bytes and nothing
-//! else; a missing or repeated pin is `blocked(bundle_invalid)`, never kit
-//! defaults. This stage carries the skeleton the INV properties need — the
-//! graph interpreter (§10: handler dispatch, collectors, fuel, `@blocked`)
-//! arrives with feat/1-cost-graph and replaces the `wait(no_handler)` arm.
+//! `bundle.pinned`, once each) and the pinned expanded graph: the kit's
+//! built-in graph named by `bundle.pinned.graph.{id, version}` whose
+//! expansion digest is the pinned `digest_expanded` (V19, #224 — any other
+//! pin is `blocked(bundle_invalid)`, never a kit default or the latest
+//! definition). `next()` reads ledger bytes and nothing else.
 //!
-//! `ts`, `actor` (host, session, user) and every observation label are
-//! never read. Observations of a superseded attempt (`attempt` below the
-//! task's latest reserved attempt) are fenced out (§4.2, INV-4), and a
-//! receipt whose `tree_hash` is not its `sha` is never adopted (INV-5).
+//! Order: terminal (`run.done` → `done`, `run.aborted` → `wait{run_aborted}`)
+//! → the observation blocks the ledger records (bundle copy, int ws, leader
+//! axes, #224·#111·§7.2) → `provider_unavailable` of the active invocation
+//! (G-P1) → `graph_fuel` → the active invocation's kind handler, which
+//! answers `need(action)`, `block(reason)`, `wait` or `emit(key)`. An emitted
+//! key takes the one edge `(node, key)` of the expansion: `@blocked` →
+//! `graph_declared{node, key}`, a rework edge past its collector's
+//! `rounds_max` → the cap of the from kind (`review_cap`·
+//! `plan_revs_exhausted`·`rework_cap`, #178), anything else → `advance`
+//! (`continue` appends the one `edge.taken`). `blocked` is never a stored
+//! flag: every handler recomputes it from the facts (§10.1).
+//!
+//! State facts bind at entry (`inputs{}`); receipts (`evidence.*`) count only
+//! inside the invocation's window (after its entry) — a re-entered node never
+//! reads the previous round's receipts (#3); observations are read by the
+//! active handler. `ts`, `actor` (host, session, user) and every observation
+//! label are never read. Observations of a superseded attempt are fenced out
+//! (§4.2, INV-4), and a receipt whose `tree_hash` is not its `sha` is never
+//! adopted (INV-5).
 
+use alloc::borrow::ToOwned;
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
+use serde::Serialize;
+use serde_json::Value;
 
 use crate::decision::{Blocked, Decision, WaitOn};
+use crate::graph::{self, BLOCKED, Class, Expanded, Kind};
 use crate::ledger::{Read, ReadError, Record, read};
 use crate::policy::{Limits, Policy};
-use crate::record::{AttemptCause, BundlePinned, CostKind, CostStatus, Payload, Seq, VerifyResult};
+use crate::record::{
+    AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, Payload, ReviewVerdict, Seq,
+    SpecCheckResult, SpecItem, VerifierKind, VerifyResult,
+};
 use crate::stacks::affected;
-use crate::taxonomy::{ProviderCategory, ProviderKind, WorkerExitCause};
+use crate::taxonomy::{PlanRejectedReason, ProviderCategory, ProviderKind, WorkerExitCause};
 
 /// `(invocation, provider kind, task)` — one provider-retry slot (G-P1,
 /// v2.10 §32.2 (6)).
@@ -40,57 +65,10 @@ struct Slot {
     error_calls: BTreeSet<String>,
 }
 
-#[derive(Clone, Debug, Default)]
-struct TaskAttempts {
-    invocation: Option<String>,
-    retries: u32,
-    latest_attempt: u64,
-    failed: bool,
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Terminal {
     Done,
     Aborted,
-}
-
-/// `(sha, stack_id)` of an `evidence.verify` receipt.
-/// `(sha, stack_id, tree_hash)` of an `evidence.verify` receipt.
-type VerifyKey = (String, Option<String>, String);
-/// `(seq, result, reason)` of the latest receipt for a [`VerifyKey`].
-type VerifySeen = (Seq, VerifyResult, Option<String>);
-
-/// The fold state of a ledger prefix.
-#[derive(Clone, Debug, Default)]
-pub struct State {
-    terminal: Option<Terminal>,
-    policy_pins: Vec<Limits>,
-    bundle_pins: Vec<BundlePinned>,
-    invocation: Option<String>,
-    slots: BTreeMap<SlotKey, Slot>,
-    /// `cost.call{status: incomplete}` pre-records: call id → first seq.
-    prerecorded: BTreeMap<String, Seq>,
-    provider_retry_max: Option<u32>,
-    tasks: BTreeMap<String, TaskAttempts>,
-    /// The latest clean `evidence.tree`: `(sha, changed_paths, truncated)`.
-    /// A dirty latest observation clears it (an uncommitted change is
-    /// never evidenced, §9).
-    /// `(sha, changed_paths, truncated, tree_hash)`; a tree at the base
-    /// (HEAD back at `integration_base_oid`) clears it too (v2.10.13).
-    tree: Option<(String, Vec<String>, bool, Option<String>)>,
-    /// The latest `evidence.verify` per `(sha, stack_id)` whose `tree_hash`
-    /// is its `sha` (INV-5): `(seq, result, reason)`. `stack_id: null` is a
-    /// receipt for every stack of the pin.
-    verify: BTreeMap<VerifyKey, VerifySeen>,
-    leader: LeaderAxes,
-    /// Integration workspaces whose latest `ws.observed` is `absent` or
-    /// `replaced` (§7.1 D-M16: the int ws itself is gone).
-    lost_ws: BTreeSet<String>,
-    integration_ws: BTreeSet<String>,
-    /// The latest `bundle.observed` is not `same` (#224, v2.10.10).
-    bundle_bad: bool,
-    /// The latest leader fact is `leader.unmeasured` (#111, v2.10.10).
-    leader_unmeasured: bool,
 }
 
 /// The three leader axes as the ledger records them (§7.2): the baseline is
@@ -144,9 +122,132 @@ struct Success<'a> {
     attempt: Option<u64>,
 }
 
+/// One node invocation: entered by `node.entered` or as the target of an
+/// `edge.taken` (§5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Invocation {
+    pub id: String,
+    pub path: String,
+    /// The seq of the record that entered it (its window starts after).
+    pub entered: Seq,
+    /// The state facts bound at entry (`inputs{type: seq}`).
+    pub inputs: BTreeMap<String, Seq>,
+}
+
+/// The `edge.taken` `continue` appends for an `advance` Decision.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct EdgePlan {
+    pub from_invocation: String,
+    pub from_path: String,
+    pub key: String,
+    pub facts: Vec<Seq>,
+    pub to_path: String,
+    pub to_invocation: String,
+    pub class: Class,
+    pub collector: Option<String>,
+    pub round: Option<u64>,
+    pub inputs: BTreeMap<String, Seq>,
+}
+
+/// What the active handler needs `continue` to do besides appending an edge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Effect {
+    None,
+    /// `advance`: append the edge (after `spec.checked` for a `spec_check`
+    /// node and `node.adopted` for the receipts it used).
+    Edge {
+        edge: EdgePlan,
+        spec_checked: Option<(SpecCheckResult, Vec<String>)>,
+        adopted: Vec<(Seq, String)>,
+    },
+    /// `spawn` of an `agent_step` invocation: reserve this attempt.
+    Reserve {
+        task: String,
+        attempt: u64,
+        cause: AttemptCause,
+        invocation: String,
+    },
+    /// `render` for `(invocation, attempt)`.
+    Render {
+        invocation: String,
+        path: String,
+        attempt: Option<(String, u64)>,
+    },
+    /// `done` with its premise met: adopt the receipts and append `run.done`.
+    Done {
+        invocation: String,
+        sha: String,
+        adopted: Vec<(Seq, String)>,
+    },
+}
+
+/// The Decision and the effect `continue` carries out for it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Next {
+    pub decision: Decision,
+    pub effect: Effect,
+}
+
+impl Next {
+    fn just(decision: Decision) -> Next {
+        Next {
+            decision,
+            effect: Effect::None,
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum Step {
+    Need(Decision, Effect),
+    Block(Blocked),
+    Wait(WaitOn),
+    Emit {
+        key: &'static str,
+        facts: Vec<Seq>,
+        adopted: Vec<(Seq, String)>,
+        spec_checked: Option<(SpecCheckResult, Vec<String>)>,
+    },
+}
+
+/// The fold state of a ledger prefix.
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    records: Vec<Record>,
+    terminal: Option<Terminal>,
+    policy_pins: Vec<Limits>,
+    bundle_pins: Vec<BundlePinned>,
+    /// Every invocation in entry order; the last is the active one.
+    invocations: Vec<Invocation>,
+    slots: BTreeMap<SlotKey, Slot>,
+    /// `cost.call{status: incomplete}` pre-records: call id → first seq.
+    prerecorded: BTreeMap<String, Seq>,
+    /// Effective `policy.override` values by key (§6: the latest
+    /// `effective: true` per enumerated key wins over the pin).
+    overrides: BTreeMap<String, u64>,
+    /// The latest reserved attempt per task (fencing, §4.2).
+    latest_attempt: BTreeMap<String, u64>,
+    leader: LeaderAxes,
+    /// Integration workspaces whose latest `ws.observed` is `absent` or
+    /// `replaced` (§7.1 D-M16: the int ws itself is gone).
+    lost_ws: BTreeSet<String>,
+    integration_ws: BTreeSet<String>,
+    /// The latest `bundle.observed` is not `same` (#224, v2.10.10).
+    bundle_bad: bool,
+    /// The latest leader fact is `leader.unmeasured` (#111, v2.10.10).
+    leader_unmeasured: bool,
+}
+
+/// The keys `af policy override` may raise during a run (§6, 1a).
+pub const OVERRIDE_KEYS: &[&str] = &[
+    "provider_retry.max",
+    "max_schema_errors",
+    "render.max_tokens",
+];
+
 impl State {
     /// The pinned policy, if the ledger pins it exactly once.
-    fn policy(&self) -> Option<Policy> {
+    pub fn policy(&self) -> Option<Policy> {
         match (self.policy_pins.as_slice(), self.bundle_pins.as_slice()) {
             ([limits], [bundle]) => Some(Policy {
                 limits: limits.clone(),
@@ -157,14 +258,48 @@ impl State {
         }
     }
 
+    /// The pinned expanded graph: a built-in graph whose expansion is the
+    /// pinned `digest_expanded`.
+    pub fn graph(&self) -> Option<Expanded> {
+        let [bundle] = self.bundle_pins.as_slice() else {
+            return None;
+        };
+        let g = graph::builtin(&bundle.graph.id, bundle.graph.version)?;
+        let exp = graph::expand(&g);
+        (exp.digest() == bundle.graph.digest_expanded).then_some(exp)
+    }
+
+    pub fn records(&self) -> &[Record] {
+        &self.records
+    }
+
+    /// The active invocation (the last entered one).
+    pub fn active(&self) -> Option<&Invocation> {
+        self.invocations.last()
+    }
+
+    /// The effective value of an overridable key: the latest effective
+    /// `policy.override`, else the pin (`None`: the policy is off).
+    pub fn effective(&self, key: &str, limits: &Limits) -> Option<u64> {
+        if let Some(v) = self.overrides.get(key) {
+            return Some(*v);
+        }
+        match key {
+            "provider_retry.max" => Some(u64::from(limits.provider_retry.max)),
+            "max_schema_errors" => limits.max_schema_errors.map(u64::from),
+            "render.max_tokens" => limits.render.as_ref().map(|r| r.max_tokens),
+            _ => None,
+        }
+    }
+
     /// Whether the record observes an attempt older than the task's latest
     /// reserved one (fencing, §4.2).
     fn superseded(&self, record: &Record) -> bool {
         match (&record.task, record.attempt) {
             (Some(task), Some(attempt)) => self
-                .tasks
+                .latest_attempt
                 .get(task)
-                .is_some_and(|t| attempt < t.latest_attempt),
+                .is_some_and(|latest| attempt < *latest),
             _ => false,
         }
     }
@@ -196,6 +331,25 @@ impl State {
         slot.errors = 0;
         slot.category = None;
         slot.retry_after_s = None;
+    }
+
+    fn active_id(&self) -> Option<String> {
+        self.active().map(|i| i.id.clone())
+    }
+
+    /// The latest valid seq of each bound state fact type (§5 `inputs{}`).
+    fn bound_inputs(&self) -> BTreeMap<String, Seq> {
+        let mut out = BTreeMap::new();
+        for r in &self.records {
+            let kind = match &r.payload {
+                Payload::SpecBaselined(_) => "spec.baselined",
+                Payload::SpecDeltaConfirmed(_) => "spec.delta_confirmed",
+                Payload::PlanValidated(_) => "plan.validated",
+                _ => continue,
+            };
+            out.insert(kind.to_owned(), r.seq);
+        }
+        out
     }
 
     /// Fold one record.
@@ -246,20 +400,29 @@ impl State {
             Payload::RunAborted(_) => self.terminal = Some(Terminal::Aborted),
             Payload::PolicyPinned(limits) => self.policy_pins.push(limits.clone()),
             Payload::BundlePinned(bundle) => self.bundle_pins.push(bundle.clone()),
-            Payload::NodeEntered(entered) => self.invocation = Some(entered.invocation.clone()),
-            Payload::EdgeTaken(edge) => self.invocation = Some(edge.to_invocation.clone()),
+            Payload::NodeEntered(entered) => self.invocations.push(Invocation {
+                id: entered.invocation.clone(),
+                path: entered.path.clone(),
+                entered: record.seq,
+                inputs: entered.inputs.clone().into_iter().collect(),
+            }),
+            Payload::EdgeTaken(edge) => self.invocations.push(Invocation {
+                id: edge.to_invocation.clone(),
+                path: edge.to_path.clone(),
+                entered: record.seq,
+                inputs: edge.inputs.clone().into_iter().collect(),
+            }),
             Payload::ProviderError(error) => {
-                if error.category.consumes_attempt() || self.superseded(record) {
-                    return;
+                if !error.category.consumes_attempt() && !self.superseded(record) {
+                    let key = (self.active_id(), error.kind, record.task.clone());
+                    let slot = self.slots.entry(key).or_default();
+                    slot.errors = slot.errors.saturating_add(1);
+                    slot.last_seq = record.seq;
+                    slot.last_attempt = record.attempt;
+                    slot.category = Some(error.category);
+                    slot.retry_after_s = error.retry_after_s;
+                    slot.error_calls.insert(error.call_id.clone());
                 }
-                let key = (self.invocation.clone(), error.kind, record.task.clone());
-                let slot = self.slots.entry(key).or_default();
-                slot.errors = slot.errors.saturating_add(1);
-                slot.last_seq = record.seq;
-                slot.last_attempt = record.attempt;
-                slot.category = Some(error.category);
-                slot.retry_after_s = error.retry_after_s;
-                slot.error_calls.insert(error.call_id.clone());
             }
             Payload::CostCall(call) => match call.status {
                 CostStatus::Incomplete => {
@@ -270,12 +433,10 @@ impl State {
                 CostStatus::Observed | CostStatus::ObservedFromTranscript
                     if !self.superseded(record) =>
                 {
+                    let invocation = call.node_invocation.clone().or_else(|| self.active_id());
                     self.succeed(Success {
                         kind: success_slot_kind(call.kind),
-                        invocation: call
-                            .node_invocation
-                            .clone()
-                            .or_else(|| self.invocation.clone()),
+                        invocation,
                         task: record.task.clone(),
                         call_id: Some(&call.call_id),
                         attempt: call.attempt.or(record.attempt),
@@ -286,162 +447,665 @@ impl State {
             Payload::WorkerExited(exited)
                 if exited.cause == WorkerExitCause::Completed && !self.superseded(record) =>
             {
+                let invocation = self.active_id();
                 self.succeed(Success {
                     kind: ProviderKind::Worker,
-                    invocation: self.invocation.clone(),
+                    invocation,
                     task: record.task.clone(),
                     call_id: None,
                     attempt: record.attempt,
                 });
             }
-            Payload::PolicyOverride(over) if over.effective && over.key == "provider_retry.max" => {
-                if let Some(max) = over.value.as_u64() {
-                    self.provider_retry_max = Some(u32::try_from(max).unwrap_or(u32::MAX));
+            Payload::PolicyOverride(over)
+                if over.effective && OVERRIDE_KEYS.contains(&over.key.as_str()) =>
+            {
+                if let Some(value) = over.value.as_u64() {
+                    self.overrides.insert(over.key.clone(), value);
                 }
             }
             Payload::AttemptReserved(reserved) => {
-                let entry = self.tasks.entry(reserved.task.clone()).or_default();
-                if entry.invocation != self.invocation {
-                    entry.invocation = self.invocation.clone();
-                    entry.retries = 0;
-                }
-                if reserved.cause == AttemptCause::Retry {
-                    entry.retries = entry.retries.saturating_add(1);
-                }
-                entry.latest_attempt = entry.latest_attempt.max(reserved.attempt);
-                entry.failed = false;
-            }
-            Payload::TaskFailed(_) => {
-                if let Some(task) = &record.task
-                    && let Some(entry) = self.tasks.get_mut(task)
-                    && record.attempt.is_none_or(|a| a == entry.latest_attempt)
-                {
-                    entry.failed = true;
-                }
-            }
-            Payload::EvidenceTree(tree) if tree.sha == tree.diff.target_oid => {
-                let pending = tree.clean && tree.diff.target_oid != tree.diff.base_oid;
-                self.tree = pending.then(|| {
-                    (
-                        tree.diff.target_oid.clone(),
-                        tree.changed_paths.clone(),
-                        tree.changed_paths_truncated,
-                        tree.tree_hash.clone(),
-                    )
-                });
-            }
-            Payload::EvidenceVerify(verify) => {
-                self.verify.insert(
-                    (
-                        verify.sha.clone(),
-                        verify.stack_id.clone(),
-                        verify.tree_hash.clone(),
-                    ),
-                    (record.seq, verify.result, verify.reason.clone()),
-                );
+                let latest = self
+                    .latest_attempt
+                    .entry(reserved.task.clone())
+                    .or_insert(0);
+                *latest = (*latest).max(reserved.attempt);
             }
             _ => {}
         }
+        self.records.push(record.clone());
     }
+
+    // --- the Decision ---------------------------------------------------------------------
 
     /// The Decision for the folded prefix.
     pub fn decide(&self) -> Decision {
+        self.next_step().decision
+    }
+
+    /// The Decision and the effect `continue` performs for it.
+    pub fn next_step(&self) -> Next {
         match self.terminal {
-            Some(Terminal::Done) => return Decision::Done,
+            Some(Terminal::Done) => return Next::just(Decision::Done),
             Some(Terminal::Aborted) => {
-                return Decision::Wait {
+                return Next::just(Decision::Wait {
                     on: WaitOn::RunAborted,
-                };
+                });
             }
             None => {}
         }
-        let Some(policy) = self.policy() else {
-            return Decision::Blocked(Blocked::BundleInvalid);
+        let (Some(policy), Some(exp)) = (self.policy(), self.graph()) else {
+            return Next::just(Decision::Blocked(Blocked::BundleInvalid));
         };
         if self.bundle_bad {
-            return Decision::Blocked(Blocked::BundleInvalid);
+            return Next::just(Decision::Blocked(Blocked::BundleInvalid));
         }
         if !self.lost_ws.is_empty() {
-            return Decision::Blocked(Blocked::ClaimMissing);
+            return Next::just(Decision::Blocked(Blocked::ClaimMissing));
         }
         if self.leader_unmeasured {
-            return Decision::Blocked(Blocked::DriftUnmeasured);
+            return Next::just(Decision::Blocked(Blocked::DriftUnmeasured));
         }
         if let Some(blocked) = self.leader.blocked() {
-            return Decision::Blocked(blocked);
+            return Next::just(Decision::Blocked(blocked));
         }
+        let active = self.active_id();
         if let Some(slot) = self
             .slots
             .iter()
-            .filter(|((invocation, _, _), s)| *invocation == self.invocation && s.errors > 0)
+            .filter(|((invocation, _, _), s)| *invocation == active && s.errors > 0)
             .map(|(_, s)| s)
             .max_by_key(|s| s.last_seq)
         {
             let retry = &policy.limits.provider_retry;
-            let max = self.provider_retry_max.unwrap_or(retry.max);
+            let max = self
+                .effective("provider_retry.max", &policy.limits)
+                .unwrap_or(u64::from(retry.max));
             let index = (slot.errors as usize - 1).min(retry.backoff_s.len().saturating_sub(1));
             let backoff = retry.backoff_s.get(index).copied();
-            return Decision::Blocked(Blocked::ProviderUnavailable {
+            return Next::just(Decision::Blocked(Blocked::ProviderUnavailable {
                 category: slot.category.unwrap_or(ProviderCategory::Unknown),
                 retry_after: slot.retry_after_s.or(backoff),
-                exhausted: slot.errors > max,
-            });
+                exhausted: u64::from(slot.errors) > max,
+            }));
         }
-        if self
-            .tasks
-            .values()
-            .any(|t| t.failed && t.retries >= policy.limits.max_attempts)
-        {
-            return Decision::Blocked(Blocked::AttemptCap);
+        let entry = Invocation {
+            id: String::new(),
+            path: exp.graph.entry.clone(),
+            entered: 0,
+            inputs: BTreeMap::new(),
+        };
+        let inv = self.active().cloned().unwrap_or(entry);
+        let Some(node) = exp.node(&inv.path).cloned() else {
+            return Next::just(Decision::Blocked(Blocked::BundleInvalid));
+        };
+        let fuel = policy
+            .limits
+            .max_node_invocations
+            .map_or_else(|| exp.fuel_bound(&policy.limits), u64::from);
+        if self.invocations.len() as u64 > fuel {
+            return Next::just(Decision::Blocked(Blocked::GraphFuel));
         }
-        if let Some((sha, unsettled, blocked)) = self.verify_state(&policy) {
-            if let Some(blocked) = blocked {
-                return Decision::Blocked(blocked);
-            }
-            if !unsettled.is_empty() {
-                return Decision::Verify {
-                    sha,
-                    stacks: unsettled,
-                };
-            }
-        }
-        Decision::Wait {
-            on: WaitOn::NoHandler,
+        match self.handle(&exp, &policy, &inv, &node) {
+            Step::Need(decision, effect) => Next { decision, effect },
+            Step::Block(blocked) => Next::just(Decision::Blocked(blocked)),
+            Step::Wait(on) => Next::just(Decision::Wait { on }),
+            Step::Emit {
+                key,
+                facts,
+                adopted,
+                spec_checked,
+            } => self.take(
+                &exp,
+                &policy,
+                &inv,
+                &node,
+                key,
+                facts,
+                adopted,
+                spec_checked,
+                fuel,
+            ),
         }
     }
 
-    /// The verify state of the latest clean tree: `(sha, stacks without a
-    /// route-key result, the blocked reason a non-key result holds)`.
+    #[allow(clippy::too_many_arguments)]
+    fn take(
+        &self,
+        exp: &Expanded,
+        policy: &Policy,
+        inv: &Invocation,
+        node: &graph::Node,
+        key: &str,
+        facts: Vec<Seq>,
+        adopted: Vec<(Seq, String)>,
+        spec_checked: Option<(SpecCheckResult, Vec<String>)>,
+        fuel: u64,
+    ) -> Next {
+        let synthetic;
+        let edge = if node.kind == Kind::Done && key == "stale" {
+            // The kind-fixed way back from done (v2.10.14): to the latest
+            // run-scope verify, counted in the round of its `fail` rework.
+            let Some(to) = self
+                .invocations
+                .iter()
+                .rev()
+                .find(|i| exp.node(&i.path).is_some_and(|n| n.kind == Kind::Verify))
+                .map(|i| i.path.clone())
+            else {
+                return Next::just(Decision::Blocked(Blocked::BundleInvalid));
+            };
+            let collector = exp
+                .edges
+                .iter()
+                .find(|e| e.from == to && e.class == Class::Rework)
+                .and_then(|e| e.collector.clone());
+            synthetic = graph::ExpandedEdge {
+                from: node.name.clone(),
+                key: key.to_owned(),
+                to,
+                class: Class::Rework,
+                collector,
+                generated: true,
+            };
+            &synthetic
+        } else {
+            let Some(edge) = exp.edge(&node.name, key) else {
+                return Next::just(Decision::Blocked(Blocked::BundleInvalid));
+            };
+            edge
+        };
+        if edge.to == BLOCKED {
+            return Next::just(Decision::Blocked(Blocked::GraphDeclared {
+                node: node.name.clone(),
+                key: key.to_owned(),
+            }));
+        }
+        let mut round = None;
+        if edge.class == Class::Rework {
+            let collector = edge.collector.clone().unwrap_or_default();
+            let taken = self
+                .records
+                .iter()
+                .filter(|r| match &r.payload {
+                    Payload::EdgeTaken(e) => {
+                        e.class == crate::record::EdgeClass::Rework
+                            && e.collector.as_deref() == Some(collector.as_str())
+                    }
+                    _ => false,
+                })
+                .count() as u64;
+            let max = exp
+                .node(&collector)
+                .and_then(|c| c.rounds_max.as_ref())
+                .and_then(|r| r.resolve(&policy.limits))
+                .unwrap_or(0);
+            if taken + 1 > max {
+                return Next::just(Decision::Blocked(match node.kind {
+                    Kind::Review => Blocked::ReviewCap,
+                    Kind::SpecCheck => Blocked::PlanRevsExhausted,
+                    _ => Blocked::ReworkCap,
+                }));
+            }
+            round = Some(taken + 1);
+        }
+        if self.invocations.len() as u64 + 1 > fuel {
+            return Next::just(Decision::Blocked(Blocked::GraphFuel));
+        }
+        let plan = EdgePlan {
+            from_invocation: inv.id.clone(),
+            from_path: node.name.clone(),
+            key: key.to_owned(),
+            facts,
+            to_path: edge.to.clone(),
+            to_invocation: format!("i{}", self.invocations.len() + 1),
+            class: edge.class,
+            collector: edge.collector.clone(),
+            round,
+            inputs: self.bound_inputs(),
+        };
+        Next {
+            decision: Decision::Advance {
+                node: node.name.clone(),
+                key: key.to_owned(),
+                to: edge.to.clone(),
+            },
+            effect: Effect::Edge {
+                edge: plan,
+                spec_checked,
+                adopted,
+            },
+        }
+    }
+
+    // --- handlers ---------------------------------------------------------------------------
+
+    fn handle(
+        &self,
+        exp: &Expanded,
+        policy: &Policy,
+        inv: &Invocation,
+        node: &graph::Node,
+    ) -> Step {
+        match node.kind {
+            Kind::Spec => self.spec_step(inv),
+            Kind::Plan => self.plan_step(policy, inv),
+            Kind::AgentStep => self.agent_step(exp, policy, inv),
+            Kind::Verify => self.verify_step(policy, inv),
+            Kind::Review => self.review_step(policy, inv, node),
+            Kind::SpecCheck => self.spec_check_step(),
+            Kind::Done => self.done_step(policy, inv),
+            Kind::TestFirst => self.test_first_step(inv),
+            // No stage-1 handler (V12·V19 keep these out of a stage-1 bundle).
+            _ => Step::Wait(WaitOn::NoHandler),
+        }
+    }
+
+    /// `test_first` (§9, v2.10.14): the controller's `evidence.test_first`
+    /// bound to this invocation and the latest tree decides `green` (RED
+    /// recorded for `new`, GREEN at the latest sha) or `missing`; without
+    /// one there is no step yet — the probe runner arrives with the first
+    /// composition that attaches the node (V12·V19 keep it out of a
+    /// stage-1 bundle until then).
+    fn test_first_step(&self, inv: &Invocation) -> Step {
+        let sha = self.latest_tree().map(|(_, s)| s);
+        let found = self.window(inv).rev().find_map(|r| match &r.payload {
+            Payload::EvidenceTestFirst(e) if e.node_invocation == inv.id => Some((r.seq, e)),
+            _ => None,
+        });
+        match found {
+            None => Step::Wait(WaitOn::NoHandler),
+            Some((seq, e)) => {
+                let bound = sha.as_deref() == Some(e.green.sha.as_str())
+                    && (e.kind == crate::record::TestFirstKind::Repair || e.red.is_some());
+                Step::Emit {
+                    key: if bound { "green" } else { "missing" },
+                    facts: vec![seq],
+                    adopted: if bound {
+                        vec![(seq, e.green.sha.clone())]
+                    } else {
+                        Vec::new()
+                    },
+                    spec_checked: None,
+                }
+            }
+        }
+    }
+
+    fn window<'a>(&'a self, inv: &Invocation) -> impl DoubleEndedIterator<Item = &'a Record> + 'a {
+        let entered = inv.entered;
+        self.records.iter().filter(move |r| r.seq > entered)
+    }
+
+    /// `render` for this invocation, unless its recorded render overflows
+    /// the token budget (§8.3 R14: never truncated — `render_overflow`).
+    fn render_step(
+        &self,
+        policy: &Policy,
+        inv: &Invocation,
+        attempt: Option<(String, u64)>,
+    ) -> Step {
+        if let Some(max) = self.effective("render.max_tokens", &policy.limits) {
+            let emitted = self.window(inv).rev().find_map(|r| match &r.payload {
+                Payload::RenderEmitted(e)
+                    if e.invocation == inv.id && e.attempt == attempt.as_ref().map(|a| a.1) =>
+                {
+                    Some(e)
+                }
+                _ => None,
+            });
+            if let Some(e) = emitted
+                && e.est_tokens > max
+            {
+                let mut sections: Vec<(u64, &str)> =
+                    vec![(e.prefix_bytes, "prefix"), (e.suffix_bytes, "suffix")];
+                sections.retain(|(b, _)| *b > 0);
+                sections.sort_by_key(|s| core::cmp::Reverse(s.0));
+                return Step::Block(Blocked::RenderOverflow {
+                    sections: sections.into_iter().map(|(_, s)| s.to_owned()).collect(),
+                    est_tokens: e.est_tokens,
+                    max,
+                });
+            }
+        }
+        Step::Need(
+            Decision::Render,
+            Effect::Render {
+                invocation: inv.id.clone(),
+                path: inv.path.clone(),
+                attempt,
+            },
+        )
+    }
+
+    /// The session's current attempt `(task, n)` (the latest reserved).
+    fn session_attempt(&self) -> Option<(String, u64)> {
+        self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::AttemptReserved(a) => Some((a.task.clone(), a.attempt)),
+            _ => None,
+        })
+    }
+
+    fn spec_step(&self, inv: &Invocation) -> Step {
+        match latest_seq(&self.records, |p| matches!(p, Payload::SpecBaselined(_))) {
+            Some(seq) => Step::Emit {
+                key: "baselined",
+                facts: vec![seq],
+                adopted: Vec::new(),
+                spec_checked: None,
+            },
+            // No baseline: the session is shown the spec node (a run started
+            // without `--spec` has no other baseline path in 1a).
+            None => Step::Need(
+                Decision::Render,
+                Effect::Render {
+                    invocation: inv.id.clone(),
+                    path: inv.path.clone(),
+                    attempt: self.session_attempt(),
+                },
+            ),
+        }
+    }
+
+    /// The spec rev the invocation is bound to (its `inputs`, else the
+    /// latest baseline before it entered, else the latest).
+    fn bound_spec_rev(&self, inv: &Invocation) -> Option<u64> {
+        let rev_at = |seq: Seq| {
+            self.records
+                .iter()
+                .find(|r| r.seq == seq)
+                .and_then(|r| match &r.payload {
+                    Payload::SpecBaselined(b) => Some(b.rev),
+                    Payload::SpecDeltaConfirmed(d) => Some(d.rev),
+                    _ => None,
+                })
+        };
+        let bound = [
+            inv.inputs.get("spec.delta_confirmed"),
+            inv.inputs.get("spec.baselined"),
+        ]
+        .into_iter()
+        .flatten()
+        .filter_map(|s| rev_at(*s))
+        .max();
+        bound.or_else(|| spec_latest(&self.records).map(|(rev, _)| rev))
+    }
+
+    fn plan_step(&self, policy: &Policy, inv: &Invocation) -> Step {
+        let spec_rev = self.bound_spec_rev(inv);
+        // The plan the invocation is bound to: its `inputs`, else the latest
+        // validated plan before it entered.
+        let bound_plan = inv
+            .inputs
+            .get("plan.validated")
+            .copied()
+            .unwrap_or_else(|| {
+                self.records
+                    .iter()
+                    .filter(|r| {
+                        r.seq < inv.entered && matches!(r.payload, Payload::PlanValidated(_))
+                    })
+                    .map(|r| r.seq)
+                    .max()
+                    .unwrap_or(0)
+            });
+        let validated = self
+            .records
+            .iter()
+            .filter(|r| r.seq > bound_plan)
+            .filter_map(|r| match &r.payload {
+                Payload::PlanValidated(p) if Some(p.spec_rev) == spec_rev => Some(r.seq),
+                _ => None,
+            })
+            .max();
+        // Caps first (v2.10.14): a plan validated after a cap is no way forward.
+        let (mut schema, mut semantic) = (0u64, 0u64);
+        for r in self.window(inv) {
+            if let Payload::PlanRejected(p) = &r.payload {
+                if p.reason == PlanRejectedReason::SchemaInvalid {
+                    schema += 1;
+                } else {
+                    semantic += 1;
+                }
+            }
+        }
+        if let Some(max) = self.effective("max_schema_errors", &policy.limits)
+            && schema > max
+        {
+            return Step::Block(Blocked::SchemaErrorCap { count: schema, max });
+        }
+        if semantic >= u64::from(policy.limits.max_plan_submissions) {
+            return Step::Block(Blocked::AttemptCap);
+        }
+        if let Some(seq) = validated {
+            return Step::Emit {
+                key: "validated",
+                facts: vec![seq],
+                adopted: Vec::new(),
+                spec_checked: None,
+            };
+        }
+        self.render_step(policy, inv, self.session_attempt())
+    }
+
+    /// Attempts owned by agent_step invocations: an attempt reserved while an
+    /// agent_step invocation is active is its; one reserved before any (the
+    /// bound session's attempt `start` reserves) is the next one's.
+    fn owned_attempts(
+        &self,
+        exp: &Expanded,
+        inv: &Invocation,
+    ) -> Vec<(Seq, crate::record::AttemptReserved)> {
+        let mut owner: Option<String> = None;
+        let mut pending: Vec<(Seq, crate::record::AttemptReserved)> = Vec::new();
+        let mut mine = Vec::new();
+        for r in &self.records {
+            match &r.payload {
+                Payload::NodeEntered(e) => {
+                    owner = enter(exp, &e.path, &e.invocation, &mut pending, inv, &mut mine);
+                }
+                Payload::EdgeTaken(e) => {
+                    owner = enter(
+                        exp,
+                        &e.to_path,
+                        &e.to_invocation,
+                        &mut pending,
+                        inv,
+                        &mut mine,
+                    );
+                }
+                Payload::AttemptReserved(a) => match &owner {
+                    Some(id) if *id == inv.id => mine.push((r.seq, a.clone())),
+                    Some(_) => {}
+                    None => pending.push((r.seq, a.clone())),
+                },
+                _ => {}
+            }
+        }
+        if inv.id.is_empty() {
+            mine.extend(pending);
+        }
+        mine
+    }
+
+    fn agent_step(&self, exp: &Expanded, policy: &Policy, inv: &Invocation) -> Step {
+        let owned = self.owned_attempts(exp, inv);
+        let next_attempt = |task: &str| self.latest_attempt.get(task).copied().unwrap_or(0) + 1;
+        let Some((seq, latest)) = owned.last().cloned() else {
+            let task = self
+                .session_attempt()
+                .map_or_else(|| "t1".to_owned(), |(t, _)| t);
+            return Step::Need(
+                Decision::Spawn,
+                Effect::Reserve {
+                    attempt: next_attempt(&task),
+                    task,
+                    cause: AttemptCause::Initial,
+                    invocation: inv.id.clone(),
+                },
+            );
+        };
+        let failed = self.records.iter().any(|r| {
+            r.seq > seq
+                && matches!(r.payload, Payload::TaskFailed(_))
+                && r.task.as_deref() == Some(latest.task.as_str())
+                && r.attempt.is_none_or(|a| a == latest.attempt)
+        });
+        if failed {
+            let retries = owned
+                .iter()
+                .filter(|(_, a)| a.cause == AttemptCause::Retry)
+                .count() as u32;
+            if retries >= policy.limits.max_attempts {
+                return Step::Block(Blocked::AttemptCap);
+            }
+            return Step::Need(
+                Decision::Spawn,
+                Effect::Reserve {
+                    attempt: next_attempt(&latest.task),
+                    task: latest.task.clone(),
+                    cause: AttemptCause::Retry,
+                    invocation: inv.id.clone(),
+                },
+            );
+        }
+        // exited: a clean tree recorded in this invocation whose commit is
+        // not the one it started from (the session committed and called
+        // `continue`; a dirty tree is never evidenced, §9).
+        let start = self
+            .records
+            .iter()
+            .rev()
+            .filter(|r| r.seq <= inv.entered)
+            .filter_map(|r| match &r.payload {
+                Payload::EvidenceTree(t) if t.clean => Some(t.sha.clone()),
+                _ => None,
+            })
+            .next();
+        if let Some((tree_seq, sha)) = self.latest_tree()
+            && tree_seq > inv.entered
+            && Some(&sha) != start.as_ref()
+        {
+            return Step::Emit {
+                key: "exited",
+                facts: vec![tree_seq],
+                adopted: Vec::new(),
+                spec_checked: None,
+            };
+        }
+        self.render_step(policy, inv, Some((latest.task.clone(), latest.attempt)))
+    }
+
+    /// The latest `evidence.tree`, if it is clean and names its own target:
+    /// `(seq, sha)`. A dirty latest observation is no tree (§9).
+    /// The entry seq of the latest invocation of a `kind` node entered
+    /// before `before` (0 when there is none).
+    fn last_entry_of(&self, kind: Kind, before: Seq) -> Seq {
+        let Some(exp) = self.graph() else {
+            return 0;
+        };
+        self.invocations
+            .iter()
+            .filter(|i| i.entered < before)
+            .filter(|i| exp.node(&i.path).is_some_and(|n| n.kind == kind))
+            .map(|i| i.entered)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn latest_tree(&self) -> Option<(Seq, String)> {
+        self.records
+            .iter()
+            .rev()
+            .find_map(|r| match &r.payload {
+                Payload::EvidenceTree(t) => Some((r.seq, t)),
+                _ => None,
+            })
+            .and_then(|(seq, t)| {
+                // A tree back at the integration base is no commit (v2.10.13).
+                (t.clean && t.sha == t.diff.target_oid && t.diff.target_oid != t.diff.base_oid)
+                    .then(|| (seq, t.sha.clone()))
+            })
+    }
+
+    /// The tree hash a verify receipt must name for the latest tree (INV-5,
+    /// v2.10.13): the tree's own `tree_hash`, or its sha for a tree recorded
+    /// without one.
+    fn observed_tree_hash(&self) -> Option<String> {
+        self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) => Some(t.tree_hash.clone().unwrap_or_else(|| t.sha.clone())),
+            _ => None,
+        })
+    }
+
+    fn latest_tree_paths(&self) -> Option<(Vec<String>, bool)> {
+        self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) if t.clean && t.sha == t.diff.target_oid => {
+                Some((t.changed_paths.clone(), t.changed_paths_truncated))
+            }
+            Payload::EvidenceTree(_) => Some((Vec::new(), true)),
+            _ => None,
+        })
+    }
+
+    /// The verify state of the latest clean tree within `window_from`:
+    /// `(sha, stacks without a route-key result, the blocked reason a
+    /// non-key result holds, the keys, receipt seqs)`.
     ///
-    /// `green`·`fail` are route keys (settled; a flaky `fail` stays `fail`,
-    /// §9 G-P10). Everything else is re-evaluated by `continue` and never
-    /// consumes an attempt: no result or `incomplete` → verify;
+    /// `green`·`fail`·`error` are route keys; `error` routes to `@blocked`
+    /// in `core-stage1` (§10.3 G-P10). No result or `incomplete` → verify;
     /// `unavailable` → `gate_unavailable` (#382); `invalid(checkout_changed)`
     /// → `verify_invalid`, `invalid(metadata_changed)` →
-    /// `repo_metadata_tampered` (§9 bracket); `error` → the `core-stage1`
-    /// `verify.error → @blocked` route, `graph_declared{verify, error}`
-    /// (§10.3 G-P10).
-    fn verify_state(&self, policy: &Policy) -> Option<(String, Vec<String>, Option<Blocked>)> {
-        let (sha, paths, truncated, tree_hash) = self.tree.as_ref()?;
-        // INV-5: a receipt counts only for the tree it observed — the tree's
-        // own `tree_hash` (v2.10.13), or `sha` for a tree recorded without one.
-        let observed = tree_hash.clone().unwrap_or_else(|| sha.clone());
-        let stacks = affected(&policy.stacks, paths, *truncated, policy.verify_stacks);
-        let mut unsettled = Vec::new();
-        let mut blocked: Option<(u8, Blocked)> = None;
+    /// `repo_metadata_tampered` (§9 bracket). None of them consumes an
+    /// attempt.
+    fn verify_state(&self, policy: &Policy, window_from: Seq) -> Option<VerifyState> {
+        let (_, sha) = self.latest_tree()?;
+        let (paths, truncated) = self.latest_tree_paths().unwrap_or((Vec::new(), true));
+        let observed = self.observed_tree_hash();
+        let stacks = affected(&policy.stacks, &paths, truncated, policy.verify_stacks);
+        let mut latest: BTreeMap<Option<String>, (Seq, VerifyResult, Option<String>)> =
+            BTreeMap::new();
+        for r in self.records.iter().filter(|r| r.seq > window_from) {
+            if let Payload::EvidenceVerify(v) = &r.payload
+                && v.sha == sha
+                && Some(&v.tree_hash) == observed.as_ref()
+            {
+                latest.insert(v.stack_id.clone(), (r.seq, v.result, v.reason.clone()));
+            }
+        }
+        let mut st = VerifyState {
+            sha: sha.clone(),
+            unsettled: Vec::new(),
+            blocked: None,
+            keys: BTreeSet::new(),
+            receipts: Vec::new(),
+        };
+        let mut rank: Option<u8> = None;
         for id in stacks {
-            let own = self
-                .verify
-                .get(&(sha.clone(), Some(id.clone()), observed.clone()));
-            let any = self.verify.get(&(sha.clone(), None, observed.clone()));
-            let latest = match (own, any) {
+            let own = latest.get(&Some(id.clone()));
+            let any = latest.get(&None);
+            let found = match (own, any) {
                 (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
                 (a, b) => a.or(b),
             };
-            let held = match latest {
-                Some((_, VerifyResult::Green | VerifyResult::Fail, _)) => continue,
+            let held = match found {
+                Some((seq, VerifyResult::Green, _)) => {
+                    st.keys.insert("green");
+                    st.receipts.push(*seq);
+                    continue;
+                }
+                Some((seq, VerifyResult::Fail, _)) => {
+                    st.keys.insert("fail");
+                    st.receipts.push(*seq);
+                    continue;
+                }
                 None | Some((_, VerifyResult::Incomplete, _)) => {
-                    unsettled.push(id);
+                    st.unsettled.push(id);
+                    continue;
+                }
+                Some((seq, VerifyResult::Error, _)) => {
+                    st.keys.insert("error");
+                    st.receipts.push(*seq);
+                    st.unsettled.push(id);
                     continue;
                 }
                 Some((_, VerifyResult::Invalid, reason))
@@ -451,39 +1115,468 @@ impl State {
                 }
                 Some((_, VerifyResult::Unavailable, _)) => (1, Blocked::GateUnavailable),
                 Some((_, VerifyResult::Invalid, _)) => (2, Blocked::VerifyInvalid),
-                Some((_, VerifyResult::Error, _)) => (
-                    3,
-                    Blocked::GraphDeclared {
-                        node: String::from("verify"),
-                        key: String::from("error"),
-                    },
-                ),
             };
-            unsettled.push(id);
-            if blocked.as_ref().is_none_or(|(rank, _)| held.0 < *rank) {
-                blocked = Some(held);
+            st.unsettled.push(id);
+            if rank.is_none_or(|r| held.0 < r) {
+                rank = Some(held.0);
+                st.blocked = Some(held.1);
             }
         }
-        Some((sha.clone(), unsettled, blocked.map(|(_, b)| b)))
+        Some(st)
     }
 
-    /// The verify `continue` should run now: the latest clean tree's sha and
-    /// its stacks without a route-key result (also when a non-key result
-    /// blocks: those are re-evaluated by re-running, §6 재평가형).
+    fn verify_step(&self, policy: &Policy, inv: &Invocation) -> Step {
+        // The integration verify has no cache (§9): only this invocation's
+        // receipts count (#3).
+        let Some(st) = self.verify_state(policy, inv.entered) else {
+            return self.render_step(policy, inv, self.session_attempt());
+        };
+        if let Some(blocked) = st.blocked {
+            return Step::Block(blocked);
+        }
+        let pending: Vec<String> = st
+            .unsettled
+            .iter()
+            .filter(|_| !st.keys.contains("error"))
+            .cloned()
+            .collect();
+        if !pending.is_empty() {
+            return Step::Need(
+                Decision::Verify {
+                    sha: st.sha,
+                    stacks: pending,
+                },
+                Effect::None,
+            );
+        }
+        let key = if st.keys.contains("error") {
+            // A missing receipt next to an error is still the error: the
+            // environment failed (G-P10) and `continue` re-runs it.
+            "error"
+        } else if st.keys.contains("fail") {
+            "fail"
+        } else if st.unsettled.is_empty() {
+            "green"
+        } else {
+            return Step::Need(
+                Decision::Verify {
+                    sha: st.sha,
+                    stacks: st.unsettled,
+                },
+                Effect::None,
+            );
+        };
+        let adopted = st.receipts.iter().map(|s| (*s, st.sha.clone())).collect();
+        Step::Emit {
+            key,
+            facts: st.receipts,
+            adopted,
+            spec_checked: None,
+        }
+    }
+
+    fn review_step(&self, policy: &Policy, inv: &Invocation, node: &graph::Node) -> Step {
+        let Some((_, sha)) = self.latest_tree() else {
+            return Step::Need(Decision::Review, Effect::None);
+        };
+        // A review judges only a verified `(sha, tree_hash)` (v2.10.14): the
+        // receipts since the verify invocation that led here, or written for
+        // a later commit while the review ran.
+        let from = self.last_entry_of(Kind::Verify, inv.entered);
+        let Some(st) = self.verify_state(policy, from) else {
+            return Step::Need(Decision::Review, Effect::None);
+        };
+        if let Some(blocked) = st.blocked {
+            return Step::Block(blocked);
+        }
+        if !st.unsettled.is_empty() {
+            return Step::Need(
+                Decision::Verify {
+                    sha: st.sha,
+                    stacks: st.unsettled,
+                },
+                Effect::None,
+            );
+        }
+        if st.keys.contains("fail") {
+            let adopted = st.receipts.iter().map(|s| (*s, sha.clone())).collect();
+            return Step::Emit {
+                key: "request-changes",
+                facts: st.receipts,
+                adopted,
+                spec_checked: None,
+            };
+        }
+        let tree_hash = self.observed_tree_hash().unwrap_or_else(|| sha.clone());
+        let min = node.param_u64("min_approvals").unwrap_or(2).max(2);
+        let mut latest: BTreeMap<String, (Seq, ReviewVerdict)> = BTreeMap::new();
+        let mut unavailable = 0u64;
+        for r in self.window(inv) {
+            if let Payload::EvidenceReview(v) = &r.payload
+                && v.sha == sha
+                && v.tree_hash == tree_hash
+            {
+                if v.verdict == ReviewVerdict::Unavailable {
+                    unavailable += 1;
+                } else {
+                    latest.insert(v.reviewer.clone(), (r.seq, v.verdict));
+                }
+            }
+        }
+        if let Some((seq, _)) = latest
+            .values()
+            .find(|(_, v)| *v == ReviewVerdict::RequestChanges)
+        {
+            return Step::Emit {
+                key: "request-changes",
+                facts: vec![*seq],
+                adopted: vec![(*seq, sha)],
+                spec_checked: None,
+            };
+        }
+        let approvals: Vec<Seq> = latest
+            .values()
+            .filter(|(_, v)| *v == ReviewVerdict::Approve)
+            .map(|(s, _)| *s)
+            .collect();
+        if approvals.len() as u64 >= min {
+            let adopted = approvals.iter().map(|s| (*s, sha.clone())).collect();
+            return Step::Emit {
+                key: "approve",
+                facts: approvals,
+                adopted,
+                spec_checked: None,
+            };
+        }
+        // An unusable verdict is retried once without consuming a round.
+        if unavailable >= 2 {
+            return Step::Block(Blocked::ReviewUnavailable);
+        }
+        Step::Need(Decision::Review, Effect::None)
+    }
+
+    /// `evidence.spec`/`approval.spec_item` for every criterion of the
+    /// latest spec rev at `sha`: `(met seqs, missing ids)`.
+    fn spec_evidence(&self, sha: &str) -> (Vec<Seq>, Vec<String>) {
+        let Some((rev, items)) = spec_latest(&self.records) else {
+            return (Vec::new(), vec!["spec".to_owned()]);
+        };
+        let mut met = Vec::new();
+        let mut missing = Vec::new();
+        for item in &items {
+            let found = criterion_receipt(&self.records, item, rev, Some(sha));
+            match found {
+                Some((seq, true)) => met.push(seq),
+                _ => missing.push(item.spec_id.clone()),
+            }
+        }
+        (met, missing)
+    }
+
+    fn spec_check_step(&self) -> Step {
+        let Some((_, sha)) = self.latest_tree() else {
+            return Step::Emit {
+                key: "unmet",
+                facts: Vec::new(),
+                adopted: Vec::new(),
+                spec_checked: Some((SpecCheckResult::Unmet, vec!["tree".to_owned()])),
+            };
+        };
+        let (met, missing) = self.spec_evidence(&sha);
+        let adopted = met.iter().map(|s| (*s, sha.clone())).collect();
+        if missing.is_empty() {
+            Step::Emit {
+                key: "met",
+                facts: met,
+                adopted,
+                spec_checked: Some((SpecCheckResult::Met, Vec::new())),
+            }
+        } else {
+            Step::Emit {
+                key: "unmet",
+                facts: met,
+                adopted,
+                spec_checked: Some((SpecCheckResult::Unmet, missing)),
+            }
+        }
+    }
+
+    /// The fixed `done` premise (§9 완료 의미, V10): every affected stack
+    /// green at int HEAD, every criterion's evidence, two independent
+    /// approvals at that sha, integrity, a clean tree, current spec/plan
+    /// revs and no pending spec delta.
+    fn done_step(&self, policy: &Policy, inv: &Invocation) -> Step {
+        // A new clean commit recorded after done was entered re-enters the
+        // run-scope verify (`stale`, a kind rule like the done premise):
+        // `done_unmet` is re-evaluated, never a dead end (§6·INV-9, v2.10.14
+        // PR #25 review).
+        if let Some((tree_seq, _)) = self.latest_tree()
+            && tree_seq > inv.entered
+        {
+            let tree_key = |r: &Record| match &r.payload {
+                Payload::EvidenceTree(t) => Some((t.sha.clone(), t.tree_hash.clone())),
+                _ => None,
+            };
+            let at_entry = self
+                .records
+                .iter()
+                .filter(|r| r.seq < inv.entered)
+                .rev()
+                .find_map(tree_key);
+            let now = self.records.iter().rev().find_map(tree_key);
+            if at_entry != now {
+                return Step::Emit {
+                    key: "stale",
+                    facts: vec![tree_seq],
+                    adopted: Vec::new(),
+                    spec_checked: None,
+                };
+            }
+        }
+        let mut missing: Vec<String> = Vec::new();
+        let Some((tree_seq, sha)) = self.latest_tree() else {
+            return Step::Block(Blocked::DoneUnmet {
+                missing: vec!["tree".to_owned()],
+            });
+        };
+        let mut adopted = vec![(tree_seq, sha.clone())];
+        if let Some(st) = self.verify_state(policy, 0) {
+            for id in &st.unsettled {
+                missing.push(format!("verify:{id}"));
+            }
+            if st.keys.contains("fail") || st.keys.contains("error") {
+                missing.push("verify".to_owned());
+            }
+            adopted.extend(st.receipts.iter().map(|s| (*s, sha.clone())));
+        }
+        let (met, spec_missing) = self.spec_evidence(&sha);
+        missing.extend(spec_missing.into_iter().map(|id| format!("spec:{id}")));
+        adopted.extend(met.iter().map(|s| (*s, sha.clone())));
+        let tree_hash = self.observed_tree_hash().unwrap_or_else(|| sha.clone());
+        let mut reviewers: BTreeMap<&str, (Seq, ReviewVerdict)> = BTreeMap::new();
+        for r in &self.records {
+            if let Payload::EvidenceReview(v) = &r.payload
+                && v.sha == sha
+                && v.tree_hash == tree_hash
+                && v.verdict != ReviewVerdict::Unavailable
+            {
+                reviewers.insert(v.reviewer.as_str(), (r.seq, v.verdict));
+            }
+        }
+        let approvals: Vec<Seq> = reviewers
+            .values()
+            .filter(|(_, v)| *v == ReviewVerdict::Approve)
+            .map(|(s, _)| *s)
+            .collect();
+        if approvals.len() < 2 {
+            missing.push("review".to_owned());
+        }
+        adopted.extend(approvals.iter().map(|s| (*s, sha.clone())));
+        // The controller's integrity receipt for the target is required
+        // (v2.10.14, fail-closed). `policy.integrity` is no 1a pin key: the
+        // kit rule is warn for `write_scope_violation` (stage 1
+        // `enforcement: none`, §9) and block for every other flag.
+        let integrity = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceIntegrity(i)
+                if i.sha == sha && i.tree_hash.as_deref().unwrap_or(&i.sha) == tree_hash =>
+            {
+                Some((r.seq, i))
+            }
+            _ => None,
+        });
+        let integrity_blocks = match integrity {
+            None => true,
+            Some((seq, i)) => {
+                let f = &i.flags;
+                let blocks = !i.ok
+                    && (f.test_deleted.is_some()
+                        || f.skip_added.is_some()
+                        || f.assert_weakened.is_some()
+                        || f.runner_tampered.is_some()
+                        || f.composition_changed.is_some()
+                        || f.team_pin_changed.is_some()
+                        || f.verification_target_changed.is_some());
+                if !blocks {
+                    adopted.push((seq, sha.clone()));
+                }
+                blocks
+            }
+        };
+        if integrity_blocks {
+            missing.push("integrity".to_owned());
+        }
+        let spec_rev = spec_latest(&self.records).map(|(rev, _)| rev);
+        let plan_rev = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::PlanValidated(p) => Some(p.spec_rev),
+            _ => None,
+        });
+        if spec_rev.is_some() && plan_rev != spec_rev {
+            missing.push("plan_rev".to_owned());
+        }
+        if let Some(delta) = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::SpecObserved(o) => Some(o.delta_digest.clone()),
+            _ => None,
+        }) && let Some(digest) = delta
+            && !self.records.iter().any(|r| {
+                matches!(&r.payload, Payload::SpecDeltaConfirmed(d) if d.delta_digest == digest)
+            })
+        {
+            missing.push("spec_delta_unconfirmed".to_owned());
+        }
+        if !missing.is_empty() {
+            return Step::Block(Blocked::DoneUnmet { missing });
+        }
+        adopted.sort();
+        adopted.dedup();
+        Step::Need(
+            Decision::Done,
+            Effect::Done {
+                invocation: inv.id.clone(),
+                sha,
+                adopted,
+            },
+        )
+    }
+
+    /// The verify `continue` should run now: the active verify invocation's
+    /// sha and its stacks without a route-key result (also when a non-key
+    /// result blocks or an `error` routed to `@blocked`: those are
+    /// re-evaluated by re-running, §6 재평가형).
     pub fn verify_job(&self) -> Option<(String, Vec<String>)> {
         let policy = self.policy()?;
-        let (sha, unsettled, _) = self.verify_state(&policy)?;
-        (!unsettled.is_empty()).then_some((sha, unsettled))
+        let exp = self.graph()?;
+        let inv = self.active()?;
+        let from = match exp.node(&inv.path)?.kind {
+            Kind::Verify => inv.entered,
+            // A review waits for the verify of the sha it judges (v2.10.14).
+            Kind::Review => self.last_entry_of(Kind::Verify, inv.entered),
+            _ => return None,
+        };
+        let st = self.verify_state(&policy, from)?;
+        (!st.unsettled.is_empty()).then_some((st.sha, st.unsettled))
     }
 }
 
-/// The verify `continue` should run for `records` (see [`State::verify_job`]).
-pub fn verify_job(records: &[Record]) -> Option<(String, Vec<String>)> {
+/// Attach the pending (pre-agent_step) attempts to the agent_step
+/// invocation entered at `path`; returns the new owner.
+fn enter(
+    exp: &Expanded,
+    path: &str,
+    id: &str,
+    pending: &mut Vec<(Seq, crate::record::AttemptReserved)>,
+    inv: &Invocation,
+    mine: &mut Vec<(Seq, crate::record::AttemptReserved)>,
+) -> Option<String> {
+    if exp.node(path).is_some_and(|n| n.kind == Kind::AgentStep) {
+        if id == inv.id {
+            mine.append(pending);
+        } else {
+            pending.clear();
+        }
+        Some(id.to_owned())
+    } else {
+        None
+    }
+}
+
+struct VerifyState {
+    sha: String,
+    unsettled: Vec<String>,
+    blocked: Option<Blocked>,
+    keys: BTreeSet<&'static str>,
+    receipts: Vec<Seq>,
+}
+
+fn latest_seq(records: &[Record], pred: impl Fn(&Payload) -> bool) -> Option<Seq> {
+    records
+        .iter()
+        .rev()
+        .find(|r| pred(&r.payload))
+        .map(|r| r.seq)
+}
+
+/// `approval.spec_item.item_digest` = `sha256(canonical{spec_id,
+/// requirement, verifier})` (v2.10.14): an approval holds while the item's
+/// content is the approved one.
+pub fn item_digest(item: &SpecItem) -> String {
+    let value = serde_json::to_value(item).unwrap_or(Value::Null);
+    crate::ledger::sha256_hex(&crate::ledger::canonical(&value))
+}
+
+/// The latest receipt that settles `item` at `rev` (`(seq, met)`): a
+/// controller `evidence.spec` of the current rev with the item's verifier
+/// (at `sha` when given), or a manual approval of the item's digest.
+pub fn criterion_receipt(
+    records: &[Record],
+    item: &SpecItem,
+    rev: u64,
+    sha: Option<&str>,
+) -> Option<(Seq, bool)> {
+    let digest = (item.verifier.kind == VerifierKind::Manual).then(|| item_digest(item));
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::EvidenceSpec(e)
+            if item.verifier.kind != VerifierKind::Manual
+                && e.spec_id == item.spec_id
+                && e.spec_rev == rev
+                && e.verifier == item.verifier
+                && sha.is_none_or(|s| e.sha == s) =>
+        {
+            Some((r.seq, e.met))
+        }
+        Payload::ApprovalSpecItem(a)
+            if digest.as_deref() == Some(a.item_digest.as_str())
+                && a.spec_id == item.spec_id
+                && a.spec_rev <= rev =>
+        {
+            Some((r.seq, true))
+        }
+        _ => None,
+    })
+}
+
+/// `(rev, items)` of the latest spec revision: rev 1 items with every
+/// `spec.delta_confirmed` applied in order (§9).
+pub fn spec_latest(records: &[Record]) -> Option<(u64, Vec<SpecItem>)> {
+    let mut current: Option<(u64, Vec<SpecItem>)> = None;
+    for record in records {
+        match &record.payload {
+            Payload::SpecBaselined(b) if current.is_none() => {
+                current = Some((b.rev, b.items.clone()));
+            }
+            Payload::SpecDeltaConfirmed(d) => {
+                let Some((rev, items)) = current.as_mut() else {
+                    continue;
+                };
+                for change in &d.items {
+                    items.retain(|i| i.spec_id != change.spec_id);
+                    if change.kind != DeltaKind::Deleted {
+                        items.push(SpecItem {
+                            spec_id: change.spec_id.clone(),
+                            requirement: change.requirement_after.clone().unwrap_or_default(),
+                            verifier: change.verifier.clone(),
+                        });
+                    }
+                }
+                *rev = d.rev;
+            }
+            _ => {}
+        }
+    }
+    current
+}
+
+/// Fold `records` into a state.
+pub fn fold(records: &[Record]) -> State {
     let mut state = State::default();
     for record in records {
         state.apply(record);
     }
-    state.verify_job()
+    state
+}
+
+/// The verify `continue` should run for `records` (see [`State::verify_job`]).
+pub fn verify_job(records: &[Record]) -> Option<(String, Vec<String>)> {
+    fold(records).verify_job()
 }
 
 /// The Decision of a read ledger: the read error wins (damage is never
@@ -492,13 +1585,7 @@ pub fn decide_read(read: &Read) -> Decision {
     match &read.error {
         Some(ReadError::Corrupt { .. }) => Decision::Blocked(Blocked::LedgerCorrupt),
         Some(ReadError::SchemaAhead { .. }) => Decision::Blocked(Blocked::SchemaAhead),
-        None => {
-            let mut state = State::default();
-            for record in &read.ledger.records {
-                state.apply(record);
-            }
-            state.decide()
-        }
+        None => fold(&read.ledger.records).decide(),
     }
 }
 
@@ -540,6 +1627,65 @@ pub fn needs_blocked_record(records: &[Record], column: &[Decision], decision: &
             recorded != blocked || column[index..].iter().any(|d| d != decision)
         }
     }
+}
+
+/// The plan of the edge an `edge.taken` record took, in the shape
+/// [`EdgePlan`] compares (`facts`/`inputs` are audit data, not compared).
+pub fn recorded_edge(record: &Record, from_path: &str) -> Option<EdgePlan> {
+    let Payload::EdgeTaken(e) = &record.payload else {
+        return None;
+    };
+    let class = match e.class {
+        crate::record::EdgeClass::Forward => Class::Forward,
+        crate::record::EdgeClass::Rework => Class::Rework,
+        crate::record::EdgeClass::Retry => Class::Retry,
+        crate::record::EdgeClass::Event => Class::Event,
+        crate::record::EdgeClass::Revision => Class::Revision,
+    };
+    Some(EdgePlan {
+        from_invocation: e.from_invocation.clone(),
+        from_path: from_path.to_owned(),
+        key: e.key.clone(),
+        facts: e.facts.clone(),
+        to_path: e.to_path.clone(),
+        to_invocation: e.to_invocation.clone(),
+        class,
+        collector: e.collector.clone(),
+        round: e.round,
+        inputs: e.inputs.clone().into_iter().collect(),
+    })
+}
+
+/// Whether two edges are the same transition (the replay comparison).
+pub fn same_edge(a: &EdgePlan, b: &EdgePlan) -> bool {
+    a.from_invocation == b.from_invocation
+        && a.key == b.key
+        && a.to_path == b.to_path
+        && a.to_invocation == b.to_invocation
+        && a.class == b.class
+        && a.collector == b.collector
+        && a.round == b.round
+}
+
+/// The `edge.taken` payload of a plan (kit version stamped by the caller).
+pub fn edge_payload(plan: &EdgePlan, kit_version: &str) -> Value {
+    let mut payload = serde_json::json!({
+        "from_invocation": plan.from_invocation,
+        "key": plan.key,
+        "facts": plan.facts,
+        "to_path": plan.to_path,
+        "to_invocation": plan.to_invocation,
+        "class": plan.class,
+        "inputs": plan.inputs,
+        "kit_version": kit_version,
+    });
+    if let Some(c) = &plan.collector {
+        payload["collector"] = serde_json::json!(c);
+    }
+    if let Some(r) = plan.round {
+        payload["round"] = serde_json::json!(r);
+    }
+    payload
 }
 
 #[cfg(test)]
@@ -592,10 +1738,11 @@ mod tests {
             "provider_retry": {"max": 3, "backoff_s": [1]}, "verify": {"rerun_on_fail": 1},
             "changed_paths_max": 10}),
         );
+        let digest = graph::expand(&graph::core_stage1()).digest();
         let bundle = rec(
             "bundle.pinned",
             json!({
-            "graph": {"id": "g", "version": 1, "digest_source": "d", "digest_expanded": "d",
+            "graph": {"id": "core-stage1", "version": 1, "digest_source": "d", "digest_expanded": digest,
                       "treatment_digest": "d", "subgraphs": {}, "node_types": {}, "prompts": {},
                       "loader_format": "1", "source": null, "eval_status": "candidate", "selected_by": "explicit"},
             "team": null, "skills": {}, "skills_placements": {},
@@ -620,6 +1767,69 @@ mod tests {
             Decision::Blocked(b) => Some(b),
             _ => None,
         }
+    }
+
+    fn tf_tree(sha: &str) -> Map<String, Value> {
+        rec(
+            "evidence.tree",
+            json!({"sha": sha, "clean": true, "diff": {"base_oid": "a", "target_oid": sha},
+                   "changed_paths": ["tests/t.py"], "changed_paths_digest": "d",
+                   "changed_paths_truncated": false}),
+        )
+    }
+
+    fn tf_evidence(invocation: &str, kind: &str, red: bool, green: &str) -> Map<String, Value> {
+        let red = red.then(|| json!({"sha": "r", "closure_blobs": {}}));
+        rec(
+            "evidence.test_first",
+            json!({"task": "t1", "node_invocation": invocation, "kind": kind, "test_ids": ["t"],
+                   "closure_digest": "d", "baseline": {"sha": "a", "result": "absent"},
+                   "red": red, "green": {"sha": green, "verify_seq": 1}}),
+        )
+    }
+
+    fn tf_step(extra: Vec<Map<String, Value>>) -> Option<&'static str> {
+        let read = read(&ledger(extra), RUN);
+        assert!(read.error.is_none(), "{:?}", read.error);
+        let state = fold(&read.ledger.records);
+        let inv = Invocation {
+            id: "i9".into(),
+            path: "tf".into(),
+            entered: 0,
+            inputs: BTreeMap::new(),
+        };
+        match state.test_first_step(&inv) {
+            Step::Emit { key, .. } => Some(key),
+            Step::Wait(WaitOn::NoHandler) => None,
+            _ => panic!("unexpected step"),
+        }
+    }
+
+    #[test]
+    fn test_first_takes_green_only_from_a_bound_controller_receipt() {
+        // No controller receipt: no step (the probe runner is not wired, §32.14).
+        assert_eq!(tf_step(vec![tf_tree("g")]), None);
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "new", true, "g")]),
+            Some("green")
+        );
+        // `new` without RED, GREEN at another sha, another invocation's receipt.
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "new", false, "g")]),
+            Some("missing")
+        );
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "new", true, "x")]),
+            Some("missing")
+        );
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i8", "new", true, "g")]),
+            None
+        );
+        assert_eq!(
+            tf_step(vec![tf_tree("g"), tf_evidence("i9", "repair", false, "g")]),
+            Some("green")
+        );
     }
 
     #[test]
@@ -727,5 +1937,69 @@ mod tests {
             ])),
             None
         );
+    }
+
+    #[test]
+    fn a_pin_the_kit_cannot_reproduce_is_bundle_invalid() {
+        let bytes = ledger(vec![]);
+        let text = String::from_utf8(bytes).unwrap();
+        let digest = graph::expand(&graph::core_stage1()).digest();
+        // Re-seal with a different expanded digest.
+        let mut out = Vec::new();
+        for (i, line) in text.lines().enumerate() {
+            let mut v: Value = serde_json::from_str(line).unwrap();
+            if v["type"] == "bundle.pinned" {
+                v["payload"]["graph"]["digest_expanded"] = json!("0".repeat(64));
+            }
+            let mut m = v.as_object().unwrap().clone();
+            for k in ["seq", "prev_hash", "hash"] {
+                m.remove(k);
+            }
+            if i == 0 {
+                out = seal_genesis(RUN, m).unwrap();
+            } else {
+                let line = seal_next(&out, RUN, m).unwrap();
+                out.extend_from_slice(&line);
+            }
+        }
+        assert_ne!(digest, "0".repeat(64));
+        assert_eq!(blocked(&out), Some(Blocked::BundleInvalid));
+    }
+
+    #[test]
+    fn spec_then_plan_then_render_at_work() {
+        let item = json!({"spec_id": "S1", "requirement": "r", "verifier": {"kind": "manual"}});
+        let base = vec![
+            rec(
+                "node.entered",
+                json!({"invocation": "i1", "path": "spec", "kind": "spec", "scope": "run",
+                                       "cause": "start", "inputs": {}}),
+            ),
+            rec(
+                "spec.baselined",
+                json!({"rev": 1, "cause": "initial", "artifact_path": "s",
+                                         "artifact_digest": "d", "items": [item]}),
+            ),
+        ];
+        let state = |extra: Vec<Map<String, Value>>| {
+            let bytes = ledger([base.clone(), extra].concat());
+            let r = read(&bytes, RUN);
+            fold(&r.ledger.records).next_step()
+        };
+        let first = state(vec![]);
+        assert_eq!(
+            first.decision,
+            Decision::Advance {
+                node: "spec".into(),
+                key: "baselined".into(),
+                to: "plan".into()
+            }
+        );
+        let Effect::Edge { edge, .. } = first.effect else {
+            panic!()
+        };
+        assert_eq!(edge.to_invocation, "i2");
+        let at_plan = state(vec![rec("edge.taken", edge_payload(&edge, "x"))]);
+        assert_eq!(at_plan.decision, Decision::Render);
     }
 }

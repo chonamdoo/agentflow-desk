@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -185,3 +186,211 @@ junit([('test_ok', 'passed')])
         assert vh.consuming(rp, body) == []
     finally:
         marker.unlink(missing_ok=True)
+
+
+# --- the graph interpreter (design §10, §20.2 PR 11) ---------------------------------------
+
+import graph_helpers as gh  # noqa: E402
+
+CORE = Path(__file__).resolve().parent.parent / "assets" / "compositions" / "core-stage1" / "1.yaml"
+
+
+def _composition(tmp_path: Path, text: str) -> Path:
+    return dh.write(tmp_path / "graph" / "core-stage1.yaml", text)
+
+
+def test_builtin_graphs_pass_their_own_validator(af_bin, tmp_path: Path):
+    """원장 #224 — 유지(로더 revision 의사 엣지는 pin된 전개본의 일부 — `digest_expanded`에 들어가고 `start`가 그 digest를 pin한다; midrun r1 D-R17) — 설계 §10.3·§10.5 V03–V07·V14(`test_builtin_graphs_pass_their_own_validator`).
+
+    The shipped ``core-stage1@1`` validates; its expansion holds the 10
+    declared edges and the 11 loader-generated ``stale(*)`` revision edges,
+    its structural fuel bound is 110, and ``start`` pins exactly that
+    expansion digest (the one the fixtures use).
+    """
+    body = json.loads(dh.check(af_bin, "composition", CORE).stdout)
+    assert body["ok"] is True and body["errors"] == [], body["errors"]
+    assert body["digest_expanded"] == lf.CORE_STAGE1_EXPANDED
+    assert body["fuel_bound"] == 110
+    edges = body["expanded"]["edges"]
+    generated = sorted((e["from"], e["key"], e["to"]) for e in edges if e["generated"])
+    assert len([e for e in edges if not e["generated"]]) == 10
+    assert generated == sorted(
+        [(n, "stale(spec)", "spec") for n in ("plan", "work", "verify", "review", "spec_check", "done")]
+        + [(n, "stale(plan)", "plan") for n in ("work", "verify", "review", "spec_check", "done")])
+    assert all(e["class"] == "revision" for e in edges if e["generated"])
+    rp = sh.setup(af_bin, tmp_path / "start", files={"pyproject.toml": "[project]\nname = \"x\"\n"})
+    started, _ = sh.ok_start(rp)
+    assert sh.one(rp, started["run"], "bundle.pinned")["graph"]["digest_expanded"] == lf.CORE_STAGE1_EXPANDED
+
+
+def test_rework_key_edge_on_a_cycle_requires_a_collector_target(af_bin, tmp_path: Path):
+    """원장 #182 — 유지(graph-invariant: rework key 엣지가 순환 위에 있으면 target은 collector여야 한다 — 아니면 V07이 순환과 collector 아닌 target을 이름으로 보고) — 설계 §10.2 V07(#178·#287·#406)."""
+    text = CORE.read_text().replace(
+        "prompt_ref: prompts/work.md, collector: true, rounds_max: policy.review_rounds_max}",
+        "prompt_ref: prompts/work.md}")
+    result = dh.check(af_bin, "composition", _composition(tmp_path, text))
+    assert result.returncode == 2, result.stdout + result.stderr
+    errors = json.loads(result.stdout)["errors"]
+    v07 = [e for e in errors if e["code"] == "V07"]
+    assert v07, errors
+    assert "verify.fail → work (not a collector)" in v07[0]["message"]
+    assert "review.request-changes → work (not a collector)" in v07[0]["message"]
+    assert set(v07[0]["cycle"]) >= {"work", "verify"}
+    assert "#182" in v07[0]["related"] and "#178" in v07[0]["related"]
+    # Forward keys alone closing a cycle are the same error.
+    forward = CORE.read_text().replace("review:     {approve: spec_check, request-changes: work}",
+                                       "review:     {approve: work, request-changes: work}")
+    result = dh.check(af_bin, "composition", _composition(tmp_path / "f", forward))
+    assert result.returncode == 2
+    assert any(e["code"] == "V07" for e in json.loads(result.stdout)["errors"])
+
+
+@pytest.mark.parametrize("case,code", [
+    ("missing_edge", "V04"), ("foreign_key", "V03"), ("declared_stale", "V03"),
+    ("one_approval", "V10"), ("no_rounds", "V14"), ("stage3_kind", "V12"),
+])
+def test_composition_validator_reports_each_violation_with_its_code(af_bin, tmp_path: Path, case, code):
+    """원장 해당 없음 — 설계 §10.5 V03·V04·V10·V12·V14: 오류는 `{code, path, message, related}` 목록·rc 2이고 조용히 충족된 것으로 취급하지 않는다."""
+    base = CORE.read_text()
+    edits = {
+        "missing_edge": ("verify:     {green: review, fail: work, error: '@blocked'}",
+                         "verify:     {green: review, fail: work}"),
+        "foreign_key": ("work:       {exited: verify}", "work:       {exited: verify, green: verify}"),
+        "declared_stale": ("work:       {exited: verify}", "work:       {exited: verify, 'stale(spec)': spec}"),
+        "one_approval": ("min_approvals: 2", "min_approvals: 1"),
+        "no_rounds": ("max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}",
+                      "max_tasks: 1, collector: true}"),
+        "stage3_kind": ("spec_check: {kind: spec_check, phase: verifying}",
+                        "spec_check: {kind: spec_check, phase: verifying}\n  fan:        {kind: fan_out}"),
+    }
+    old, new = edits[case]
+    assert old in base
+    result = dh.check(af_bin, "composition", _composition(tmp_path, base.replace(old, new)))
+    assert result.returncode == 2, result.stdout
+    errors = json.loads(result.stdout)["errors"]
+    assert any(e["code"] == code for e in errors), errors
+    assert all(set(e) >= {"code", "path", "message", "related"} for e in errors)
+
+
+def _to_verify(run: gh.Run, sha: str, result: str) -> None:
+    """The worker's commit, the work → verify edge (as `continue` would take it)
+    and the controller's receipt — the controller verify itself is PR 10's."""
+    frm, to = run.active(), run.next_invocation()
+    run.add(gh.tree(sha), lf.edge_taken(frm, "exited", "verify", to), gh.verify(sha, result))
+
+
+def test_rework_cycles_are_bounded(af_bin, tmp_path: Path):
+    """원장 #178 — 유지(모든 rejection collector는 target별 `rounds_max`에서 차단 — cap은 통과 조건이 아니다; verify `fail`·review `request-changes`가 같은 `work` collector의 round를 함께 센다, round 리셋 없음) — 설계 §10.2."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, gh.at_work())
+    shas = [f"{i:x}" * 40 for i in range(1, 6)]
+    for round_no, sha in enumerate(shas[:3], start=1):
+        _to_verify(run, sha, "fail")
+        assert run.decision() == {"decision": "render"}  # verify.fail → work (rework), the work node renders
+        edge = run.edges()[-1]
+        assert (edge["key"], edge["to_path"], edge["class"], edge.get("collector"), edge.get("round")) == (
+            "fail", "work", "rework", "work", round_no)
+    # The fourth rework into `work` is blocked, not taken.
+    _to_verify(run, shas[3], "fail")
+    assert run.decision() == {"decision": "blocked", "reason": "rework_cap"}
+    assert [e["round"] for e in run.edges() if e["class"] == "rework"] == [1, 2, 3]
+    assert run.decision() == {"decision": "blocked", "reason": "rework_cap"}  # resume never passes a cap
+    code, body = run.replay()
+    assert code == 0 and body["verdict"] == "reproduced", body["edges"]
+
+    # review request-changes counts against the same collector (review_cap).
+    run2 = gh.Run(af_bin, repo, 2, gh.at_work())
+    for i, sha in enumerate(shas[:3]):
+        _to_verify(run2, sha, "green" if i else "fail")
+        if i:
+            assert run2.decision() == {"decision": "review"}
+            run2.add(gh.review(sha, "request-changes"))
+        assert run2.decision() == {"decision": "render"}
+    _to_verify(run2, shas[3], "green")
+    assert run2.decision() == {"decision": "review"}
+    run2.add(gh.review(shas[3], "request-changes"))
+    assert run2.decision() == {"decision": "blocked", "reason": "review_cap"}
+
+
+def test_forward_key_entry_into_collector_is_not_a_round(af_bin, tmp_path: Path):
+    """원장 #406 — 유지(F13: forward key로 collector에 들어가는 순차 진입은 fix 라운드가 아니다; 명시 rework key 진입만 센다) — 설계 §10.2."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, [lf.run_created(), lf.policy_pinned(), lf.bundle_pinned(),
+                                   lf.node_entered("i1", "spec", "spec"), lf.spec_baselined()])
+    assert run.decision() == {"decision": "render"}  # spec → plan taken by `continue`, plan renders
+    run.add(lf.plan_validated())
+    # plan.validated → work: a forward key into the `work` collector — no
+    # round; the session's first attempt is reserved and the node renders.
+    assert run.decision() == {"decision": "render"}
+    plan_to_work = [e for e in run.edges() if e["to_path"] == "work"]
+    assert [(e["key"], e["class"], e.get("round")) for e in plan_to_work] == [("validated", "forward", None)]
+    assert [r["payload"]["cause"] for r in run.records() if r["type"] == "attempt.reserved"] == ["initial"]
+    _to_verify(run, lf.SHA_B, "fail")
+    run.decision()
+    rework = run.edges()[-1]
+    assert (rework["class"], rework["round"]) == ("rework", 1)  # the first counted round
+    code, body = run.replay()
+    assert code == 0, body["edges"]
+
+
+def test_no_handler_wait_is_unreachable_after_the_interpreter(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §6 v2.10: `wait{no_handler}`는 해석기 전(PR 2–10) 과도기 값이고 `core-stage1`의 모든 도달 가능 상태에서 나오지 않는다.
+
+    A run is driven through every node of core-stage1 (spec, plan, work,
+    verify fail → work, verify, review, spec_check unmet → plan, done) with
+    every intermediate state recorded; no row of the replayed Decision column
+    and no `continue` answer is `wait{no_handler}`.
+    """
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, [lf.run_created(), lf.policy_pinned(), lf.bundle_pinned(),
+                                   lf.node_entered("i1", "spec", "spec"), lf.spec_baselined()])
+    answers = [run.decision()]
+    run.add(lf.plan_validated())
+    answers.append(run.decision())
+    _to_verify(run, lf.SHA_B, "fail")
+    answers.append(run.decision())
+    _to_verify(run, lf.SHA_C, "green")
+    answers.append(run.decision())
+    run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"))
+    answers.append(run.decision())  # spec_check unmet (no evidence) → plan
+    run.add(lf.plan_validated(rev=2, cause="rework"))
+    answers.append(run.decision())
+    sha = "e" * 40
+    _to_verify(run, sha, "green")
+    answers.append(run.decision())
+    run.add(gh.review(sha), gh.review(sha, reviewer="fixture-b"), gh.spec_met(sha), gh.integrity(sha))
+    answers.append(run.decision())
+    assert answers[-1] == {"decision": "done"}, answers
+    no_handler = {"decision": "wait", "on": "no_handler"}
+    assert no_handler not in answers
+    code, body = run.replay()
+    assert code == 0, body
+    assert no_handler not in [row["decision"] for row in body["rows"]]
+
+
+def test_replay_reproduces_the_edge_taken_column(af_bin, tmp_path: Path):
+    """원장 #38 — 유지(모든 진입점이 같은 해석기 — `continue`의 Decision과 `replay`의 final이 같다) — 설계 §6 `replay`(product-gaps G-P10): `edge.taken` 열을 재계산해 기록과 같음을 보이고, 바꾼 전이는 `diverged`(rc 1)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, gh.at_work())
+    _to_verify(run, lf.SHA_B, "green")
+    last = run.decision()
+    run.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), gh.spec_met(lf.SHA_B),
+            gh.integrity(lf.SHA_B))
+    last = run.decision()
+    assert last == {"decision": "done"}
+    assert run.types()[-1] == "run.done"
+    code, body = run.replay()
+    assert code == 0 and body["verdict"] == "reproduced"
+    assert body["final"] == last
+    assert len(body["edges"]) == len(run.edges()) and all(e["match"] for e in body["edges"])
+    assert [e["recorded"]["to_path"] for e in body["edges"]] == [
+        "plan", "work", "verify", "review", "spec_check", "done"]
+    # A transition the interpreter would not take diverges.
+    records = gh.strip(run.records())
+    for record in records:
+        if record["type"] == "edge.taken" and record["payload"]["to_path"] == "review":
+            record["payload"]["to_path"] = "spec_check"
+    run.ledger.write_bytes(lf.ledger_bytes(lf.seal(run.run, records)))
+    code, body = run.replay()
+    assert code == 1 and body["verdict"] == "diverged"
+    assert [e["match"] for e in body["edges"]].count(False) >= 1

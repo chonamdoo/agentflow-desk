@@ -202,7 +202,8 @@ def test_project_tool_runs_in_checkout_environment(af_bin, tmp_path: Path):
     fake.chmod(0o755)
     gates = [vh.gate("env", ["python", "-c", "import sys; print('PREFIX=' + sys.prefix)"])]
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml", vh.profile_yaml(gates))
-    body, _ = sh.ok_start(rp, "--profile", "fixture", "--allow-dirty")
+    body, _ = sh.ok_start(rp, "--profile", "fixture", "--allow-dirty", "--spec", str(sh.spec_file(rp)))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
     vh.work(rp, body, {"src/a.py": "a = 1\n"})
     vh.cont(rp, body)
     assert _result(rp, body)["result"] == "green", vh.receipt(rp, body)
@@ -342,7 +343,8 @@ def test_verify_runs_installed_gate_rooted_at_checkout(af_bin, tmp_path: Path):
     gates = [vh.gate("cwd", ["python3", "probe.py"])]
     rp = sh.setup(af_bin, tmp_path, files={"svc/probe.py": probe, "probe.py": probe})
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml", vh.profile_yaml(gates))
-    body, _ = sh.ok_start(rp, "--profile", "fixture:svc")
+    body, _ = sh.ok_start(rp, "--profile", "fixture:svc", "--spec", str(sh.spec_file(rp)))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
     vh.work(rp, body, {"svc/a.txt": "a\n"})
     vh.cont(rp, body)
     assert _result(rp, body)["result"] == "green"
@@ -373,7 +375,7 @@ def test_verify_results_with_different_fingerprints_are_not_combined(af_bin, tmp
     leader = ih.install_repo(af_bin, tmp_path / "leader")
     common = leader / ".git"
     stacks = [lf.stack("api", "api"), lf.stack("web", "web")]
-    base = lf.base_run(stacks=stacks) + [lf.evidence_tree(lf.SHA_B, ["api/x", "web/y"])]
+    base = lf.base_run(stacks=stacks) + lf.to_verify(lf.SHA_B, ["api/x", "web/y"])
 
     def green(sha, stack, tree_hash=None):
         record = lf.evidence_verify(sha, tree_hash=tree_hash)

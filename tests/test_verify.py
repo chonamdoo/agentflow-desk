@@ -55,7 +55,8 @@ def test_evidence_tree_records_controller_computed_changed_paths_with_fixed_git_
     result = vh.cont(rp, body)
     tree = _tree(rp, body)
     created = sh.one(rp, body["run"], "run.created")
-    expected = sorted({"a.txt", "changed_paths.json", "new name.txt", "old name.txt", "ü/b.txt"},
+    # `.agent-flow/spec.md` is the run's committed spec artifact (design §9).
+    expected = sorted({"a.txt", "changed_paths.json", "new name.txt", "old name.txt", "ü/b.txt", sh.SPEC_PATH},
                       key=lambda p: p.encode("utf-8"))
     assert tree["sha"] == head
     assert tree["clean"] is True
@@ -84,6 +85,7 @@ def test_changed_paths_escape_non_utf8_bytes_and_percent_bijectively(af_bin, tmp
     rp, body = vh.setup(af_bin, tmp_path, [])
     root = vh.ws(body)
     raw = [b"bad\xff\xfe.txt", b"100%.txt", b"%41.txt", "é.txt".encode("utf-8"), b"plain.txt"]
+    spec = sh.SPEC_PATH.encode()  # the committed spec artifact (design §9)
     for name in raw:
         with open(os.path.join(os.fsencode(root), name), "wb") as handle:
             handle.write(b"x\n")
@@ -91,10 +93,10 @@ def test_changed_paths_escape_non_utf8_bytes_and_percent_bijectively(af_bin, tmp
     rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "bytes", cwd=root)
     vh.cont(rp, body)
     tree = _tree(rp, body)
-    want_raw = sorted(raw)
-    assert tree["changed_paths"] == ["%2541.txt", "100%25.txt", "bad%FF%FE.txt", "plain.txt", "é.txt"]
+    want_raw = sorted([*raw, spec])
+    assert tree["changed_paths"] == ["%2541.txt", sh.SPEC_PATH, "100%25.txt", "bad%FF%FE.txt", "plain.txt", "é.txt"]
     assert [_decode(p) for p in tree["changed_paths"]] == want_raw
-    assert len(set(tree["changed_paths"])) == len(raw)
+    assert len(set(tree["changed_paths"])) == len(raw) + 1
     assert tree["changed_paths_digest"] == hashlib.sha256(b"\0".join(want_raw)).hexdigest()
 
 
@@ -118,7 +120,8 @@ def test_default_verify_stacks_is_all_and_affected_requires_team_declaration(af_
     sh.write(rp2.leader / ".agent-flow" / "profiles" / "fixture.yaml", vh.profile_yaml(gates))
     sh.team(rp2, "schema: 1\nstacks:\n  - {id: svc, profile: fixture, root: svc}\n"
                  "policy_envelope:\n  verify: {stacks: affected}\n")
-    body2, _ = sh.ok_start(rp2)
+    body2, _ = sh.ok_start(rp2, "--spec", str(sh.spec_file(rp2)))
+    sh.to_work(rp2, body2["run"], ws=sh.ws_of(body2))
     pinned2 = sh.one(rp2, body2["run"], "bundle.pinned")["profile"]
     assert pinned2["policy"]["verify"]["stacks"] == "affected"
     assert [s["id"] for s in pinned2["stacks"]] == ["svc"]
@@ -224,7 +227,8 @@ def test_verify_cannot_read_credential_canaries_outside_the_enumerated_set(af_bi
         path.write_text("CANARY-SECRET\n")
     sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
              vh.profile_yaml([vh.gate("probe", ["python3", "probe.py"])]))
-    body, _ = sh.ok_start(rp, "--profile", "fixture", "--allow-dirty")
+    body, _ = sh.ok_start(rp, "--profile", "fixture", "--allow-dirty", "--spec", str(sh.spec_file(rp)))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
     canaries["ledger"] = sh.ledger_path(rp, body["run"])
     canaries["int_ws"] = vh.ws(body) / "README.md"
     probe = vh.gate_script(f"""
@@ -271,6 +275,7 @@ raise SystemExit(0 if ok else 1)
                     "- S2: the option string exists (verify: symbol --flag)\n"
                     "- S3: documented (verify: manual)\n")
     body, _ = sh.ok_start(rp, "--profile", "fixture", "--spec", str(spec))
+    sh.to_work(rp, body["run"], sh.plan_body(("S1", "S2", "S3")))
     # First commit: the symbol is added, the test still fails.
     first = vh.work(rp, body, {".agent-flow/spec.md": spec.read_text(), "cli.py": "OPTION = '--flag'\n"})
     vh.cont(rp, body)

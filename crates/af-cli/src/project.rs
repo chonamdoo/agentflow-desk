@@ -287,3 +287,43 @@ pub fn stale_run_days(records: &[Record]) -> Option<u32> {
         _ => None,
     })
 }
+
+/// `elapsed_wall = active_execution + human_wait + provider_wait +
+/// resource_wait` from the ledger timestamps (product-gaps G-P12): each
+/// interval between two records is attributed by the Decision after the
+/// earlier one (`waiting_on`). A run wall-time cap applies to
+/// `active_execution` only; the time to the last record is counted (the
+/// projection reads no clock).
+pub fn elapsed(records: &[Record]) -> Value {
+    let column = af_core::column(records);
+    let mut split: BTreeMap<&'static str, i64> = BTreeMap::new();
+    for key in [
+        "active_execution",
+        "human_wait",
+        "provider_wait",
+        "resource_wait",
+    ] {
+        split.insert(key, 0);
+    }
+    for (i, pair) in records.windows(2).enumerate() {
+        let (Some(a), Some(b)) = (epoch_seconds(&pair[0].ts), epoch_seconds(&pair[1].ts)) else {
+            continue;
+        };
+        let span = (b - a).max(0);
+        let key = match waiting_on(&column[i]) {
+            "provider" => "provider_wait",
+            "human_approval" | "human_delta" => "human_wait",
+            "resources" => "resource_wait",
+            _ => "active_execution",
+        };
+        *split.get_mut(key).expect("listed") += span;
+    }
+    let wall: i64 = split.values().sum();
+    json!({
+        "elapsed_wall_s": wall,
+        "active_execution_s": split["active_execution"],
+        "human_wait_s": split["human_wait"],
+        "provider_wait_s": split["provider_wait"],
+        "resource_wait_s": split["resource_wait"],
+    })
+}

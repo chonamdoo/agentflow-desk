@@ -44,8 +44,8 @@ pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--spec 
                          [--profile <id>[:<root>]] [--model <role>=<name>]… [--allow-dirty] \
                          [--reuse-existing-worktree] [--no-approval]";
 
-pub const RENDER_FORMAT: &str = "two-layer/1";
-const LOADER_FORMAT: &str = "1";
+pub const RENDER_FORMAT: &str = af_core::render::RENDER_FORMAT;
+const LOADER_FORMAT: &str = af_core::graph::LOADER_FORMAT;
 const TASK: &str = "t1";
 
 #[derive(Debug, Default)]
@@ -1541,9 +1541,11 @@ fn prompt_protocol_digest() -> String {
             parts.insert(path.clone(), json!(af_core::ledger::sha256_hex(bytes)));
         }
     }
-    af_core::ledger::sha256_hex(&af_core::ledger::canonical(
-        &json!({"render_format": RENDER_FORMAT, "assets": parts}),
-    ))
+    af_core::ledger::sha256_hex(&af_core::ledger::canonical(&json!({
+        "render_format": RENDER_FORMAT,
+        "assets": parts,
+        "render": af_core::ledger::sha256_hex(af_core::render::protocol_text().as_bytes()),
+    })))
 }
 
 // --- the base (#159·#208) ------------------------------------------------------------------------
@@ -1747,6 +1749,8 @@ struct Plan {
     records: Vec<Map<String, Value>>,
     secret: String,
     composition: &'static [u8],
+    /// `(prompt_ref, bytes)`: copied to `bundle/<prompt_ref>`.
+    prompt_copies: Vec<(String, &'static [u8])>,
     skill_copies: Vec<(String, Vec<u8>)>,
     profile_copies: Vec<(String, Vec<u8>)>,
     spec: Option<Vec<u8>>,
@@ -2190,6 +2194,25 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     };
     let providers = providers(opts)?;
     let overlay = overlay(ctx, &decls, &comp)?;
+    // The graph (V01–V21 on the kit asset, V19 built-in only) and the attach
+    // overlay's node paths (V25·V26), before anything is written.
+    let limits: af_core::policy::Limits = serde_json::from_value(policy_pinned(&decls)?)
+        .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
+    let loaded = crate::compose::load(&comp.id, comp.version, comp.bytes, &limits)
+        .map_err(|e| refuse("bundle_invalid", e))?;
+    if let Err(f) = crate::compose::check_attach(&loaded.expanded, &overlay.placements) {
+        let mut r = refuse(
+            "declaration",
+            format!("{}: {} — nothing was written", f.code, f.message),
+        );
+        r.extra.insert("errors".into(), json!([f]));
+        return Err(r);
+    }
+    let prompts: Map<String, Value> = loaded
+        .prompts
+        .iter()
+        .map(|(r, b)| (r.clone(), json!(af_core::ledger::sha256_hex(b))))
+        .collect();
 
     // The state root and the workspace path.
     let state = state_root()?;
@@ -2249,7 +2272,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     });
     let digest_source = af_core::ledger::sha256_hex(comp.bytes);
     let treatment = af_core::ledger::sha256_hex(&af_core::ledger::canonical(&json!({
-        "graph": digest_source, "subgraphs": {}, "node_types": {}, "prompts": {},
+        "graph": digest_source, "subgraphs": {}, "node_types": {}, "prompts": prompts,
         "skills": overlay.placements, "skill_rules_digest": null, "loader_format": LOADER_FORMAT,
         "render_format": RENDER_FORMAT, "prompt_protocol_digest": protocol,
         "policy_envelope": envelope(&decls),
@@ -2288,8 +2311,8 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     let bundle = json!({
         "graph": {
             "id": comp.id, "version": comp.version, "digest_source": digest_source,
-            "digest_expanded": digest_source, "treatment_digest": treatment, "subgraphs": {},
-            "node_types": {}, "prompts": {}, "loader_format": LOADER_FORMAT, "source": null,
+            "digest_expanded": loaded.expanded.digest(), "treatment_digest": treatment, "subgraphs": {},
+            "node_types": {}, "prompts": prompts, "loader_format": LOADER_FORMAT, "source": null,
             "eval_status": eval_status, "selected_by": comp.selected_by,
         },
         "team": team_pin,
@@ -2434,6 +2457,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         records,
         secret,
         composition: comp.bytes,
+        prompt_copies: loaded.prompts,
         skill_copies: overlay.copies,
         profile_copies: pinned
             .iter()
@@ -2802,6 +2826,16 @@ fn write_journaled(
         .map_err(|e| io_fail("run secret", e))?;
     dir.write_in(run_lock, "bundle", "composition.yaml", plan.composition)
         .map_err(|e| io_fail("bundle copy", e))?;
+    for (reference, bytes) in &plan.prompt_copies {
+        let (sub, name) = reference.rsplit_once('/').unwrap_or(("", reference));
+        let subdir = if sub.is_empty() {
+            "bundle".to_owned()
+        } else {
+            format!("bundle/{sub}")
+        };
+        dir.write_in(run_lock, &subdir, name, bytes)
+            .map_err(|e| io_fail("bundle copy", e))?;
+    }
     for (name, bytes) in plan.skill_copies.iter().chain(&plan.profile_copies) {
         dir.write_in(run_lock, "bundle", name, bytes)
             .map_err(|e| io_fail("bundle copy", e))?;

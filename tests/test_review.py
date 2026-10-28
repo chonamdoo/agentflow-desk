@@ -429,3 +429,83 @@ def test_output_limit_does_not_override_exit_status_or_timeout(af_bin: Path, lay
     assert quiet["timed_out"] is False
     assert quiet["output_truncated"] is False
     assert quiet["stdout"] == "fixture-quiet"
+
+
+# --- two independent approvals (design §4.1·§9 완료 의미, §20.2 PR 11 — fixture ledger) -------
+
+import graph_helpers as gh  # noqa: E402
+import ledger_fixture as lf  # noqa: E402
+
+
+def test_done_requires_two_independent_approvals(af_bin: Path, tmp_path: Path):
+    """원장 #30 — 유지(review·done 승인에는 독립 reviewer verdict 2개 이상 — reviewer 1명의 approve·같은 reviewer의 반복 approve로는 진행하지 않는다; V10 `min_approvals < 2` 선언 거부는 validator 몫) — fixture ledger(실 reviewer launcher는 PR 12)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, gh.at_work())
+    run.add(gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"), gh.verify(lf.SHA_B))
+    assert run.decision() == {"decision": "review"}
+    run.add(gh.review(lf.SHA_B), gh.spec_met(lf.SHA_B), gh.integrity(lf.SHA_B))
+    assert run.decision() == {"decision": "review"}
+    run.add(gh.review(lf.SHA_B))  # the same reviewer again
+    assert run.decision() == {"decision": "review"}
+    # An approval for another sha (or with a foreign tree_hash) is not this review's.
+    other = gh.review(lf.SHA_B, reviewer="fixture-b")
+    other["payload"]["tree_hash"] = lf.SHA_A
+    run.add(gh.review(lf.SHA_C, reviewer="fixture-b"), other)
+    assert run.decision() == {"decision": "review"}
+    assert "run.done" not in run.types()
+    run.add(gh.review(lf.SHA_B, reviewer="fixture-b"))
+    assert run.decision() == {"decision": "done"}
+    assert run.types()[-1] == "run.done"
+    # A done node with one approval is done_unmet{review}.
+    run2 = gh.Run(af_bin, repo, 2, gh.at_work())
+    run2.add(gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"), gh.verify(lf.SHA_B))
+    run2.decision()
+    run2.add(gh.review(lf.SHA_B), gh.spec_met(lf.SHA_B),
+             lf.edge_taken("i5", "approve", "spec_check", "i6"),
+             lf.rec("spec.checked", {"result": "met", "missing": []}),
+             lf.edge_taken("i6", "met", "done", "i7"))
+    assert run2.decision() == {"decision": "blocked", "reason": "done_unmet", "missing": ["review", "integrity"]}
+
+
+
+def test_review_judges_only_a_verified_sha_and_waits_for_its_verify(af_bin: Path, tmp_path: Path):
+    """원장 #30 — 유지 — 설계 §10.1 review requires v2.10.14(PR 11 리뷰 M1): review는 최신 tree `(sha, tree_hash)`의 green verify가 있을 때만 판정한다 — review 중 새 commit이면 그 sha의 verify를 기다리고(plan·review round 소비 0), 새 sha의 verify가 `fail`이면 `request-changes`(→ work)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, gh.at_work())
+    run.add(gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"), gh.verify(lf.SHA_B))
+    assert run.decision() == {"decision": "review"}
+    run.add(gh.tree(lf.SHA_C), gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"))
+    run.cont()
+    assert run.replay()[1]["final"] == {"decision": "verify", "sha": lf.SHA_C, "stacks": ["default"]}
+    assert not any(e["key"] == "approve" for e in run.edges())
+    assert "spec.checked" not in run.types()
+    run.add(gh.verify(lf.SHA_C))
+    run.decision()
+    assert any(e["key"] == "approve" for e in run.edges())
+    # A failing verify of the late commit sends the review back to work.
+    failing = gh.Run(af_bin, repo, 2, gh.at_work())
+    failing.add(gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"), gh.verify(lf.SHA_B))
+    assert failing.decision() == {"decision": "review"}
+    failing.add(gh.tree(lf.SHA_C), gh.verify(lf.SHA_C, "fail"))
+    assert failing.decision() == {"decision": "render"}
+    assert (failing.edges()[-1]["key"], failing.edges()[-1]["to_path"]) == ("request-changes", "work")
+
+
+def test_review_receipts_bind_by_the_sha_tree_hash_pair(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9·INV-5 v2.10.13·v2.10.14(PR 11 리뷰 M4): tree에 `tree_hash`가 있으면 review·done도 verify와 같이 `(sha, tree_hash)` 쌍으로만 receipt를 채택한다."""
+    repo = gh.repo(af_bin, tmp_path)
+    tree_hash = "e" * 40
+    run = gh.Run(af_bin, repo, 1, gh.at_work())
+    tree = gh.tree(lf.SHA_B)
+    tree["payload"]["tree_hash"] = tree_hash
+    run.add(tree, lf.edge_taken("i3", "exited", "verify", "i4"), lf.evidence_verify(lf.SHA_B, tree_hash=tree_hash))
+    assert run.decision() == {"decision": "review"}
+    pair = [gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b")]
+    for r in pair:
+        r["payload"]["tree_hash"] = tree_hash
+    run.add(gh.review(lf.SHA_B, reviewer="fixture-c"), *pair)  # fixture-c binds to sha, not the pair
+    run.decision()
+    assert any(e["key"] == "approve" for e in run.edges())
+    adopted = {r["payload"]["receipt_ref"] for r in run.records() if r["type"] == "node.adopted"}
+    reviews = [r["seq"] for r in run.records() if r["type"] == "evidence.review"]
+    assert f"seq:{reviews[0]}" not in adopted and {f"seq:{s}" for s in reviews[1:]} <= adopted

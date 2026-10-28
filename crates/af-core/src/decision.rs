@@ -12,14 +12,25 @@ use crate::taxonomy::{HeadDriftKind, ProviderCategory};
 #[serde(tag = "decision", rename_all = "snake_case")]
 pub enum Decision {
     Spawn,
-    Verify { sha: String, stacks: Vec<String> },
+    Verify {
+        sha: String,
+        stacks: Vec<String>,
+    },
     Probe,
     Review,
     Merge,
     Render,
     Pause,
-    Advance,
-    Wait { on: WaitOn },
+    /// `emit(key)` of the active node: `continue` takes the edge `node.key
+    /// → to` (one `edge.taken`).
+    Advance {
+        node: String,
+        key: String,
+        to: String,
+    },
+    Wait {
+        on: WaitOn,
+    },
     Done,
     Blocked(Blocked),
 }
