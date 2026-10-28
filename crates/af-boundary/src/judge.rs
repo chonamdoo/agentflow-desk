@@ -71,13 +71,20 @@ pub struct Ctx<'a> {
     pub mode: Mode,
     /// Bound: the int ws. Unbound: the session's own idle checkout, if any.
     pub own: Option<PathBuf>,
-    /// Bound: `<common>/agent-flow/runs/<run>` (readable, not writable).
+    /// The run's render dir `<common>/agent-flow/runs/<run>/render`, the one
+    /// controller-state path a bound session may read (§32.9 M2).
     pub own_runtime: Option<PathBuf>,
+    /// Controller state (`<common>/agent-flow`): ledger, lock, binding log,
+    /// sidecars. Off-limits to any worker command, bound or not, except the
+    /// render dir above (§32.9 self-runtime writes, binding integrity).
+    pub controller: Vec<PathBuf>,
     pub protected: Vec<Protected>,
     pub active: Vec<ActiveWs>,
     /// The payload cwd (or the hook process cwd), canonical.
     pub cwd: Option<PathBuf>,
     pub home: Option<PathBuf>,
+    /// `CDPATH` is present in the hook environment (H2a).
+    pub cdpath: bool,
     /// `_launcher_as_bare(word, cwd)`.
     pub launcher: &'a dyn Fn(&str, Option<&Path>) -> bool,
 }
@@ -92,6 +99,7 @@ pub struct Block {
 enum Class {
     Own,
     OwnRuntime,
+    Controller,
     Protected(usize),
     Free,
 }
@@ -235,6 +243,9 @@ impl Ctx<'_> {
         for (i, p) in self.protected.iter().enumerate() {
             consider(&p.root, Class::Protected(i));
         }
+        for c in &self.controller {
+            consider(c, Class::Controller);
+        }
         if let Some(own) = &self.own {
             consider(own, Class::Own);
         }
@@ -244,11 +255,29 @@ impl Ctx<'_> {
         best.1
     }
 
+    /// A reference (any position, any mode) into controller state that is not
+    /// the readable render dir (§32.9). `None` = not controller state.
+    fn controller_ref(&self, cwd: Option<&Path>, w: &Word) -> Option<Block> {
+        let check = |text: &str| -> Option<Block> {
+            let path = lexical(cwd, text)?;
+            matches!(self.classify(&path), Class::Controller)
+                .then(|| self.literal_block(&path.display().to_string(), Class::Controller))
+        };
+        let direct = if let Some(t) = self.tilde(w) {
+            check(&t)
+        } else if w.complete {
+            check(&w.value)
+        } else {
+            None
+        };
+        direct.or_else(|| shell::flag_value(w).and_then(|v| self.controller_ref(cwd, &v)))
+    }
+
     /// A pattern component under `parent` that can name a protected path or
     /// one of its ancestors.
     fn pattern_hit(&self, parent: &Path, partial: &str) -> Option<Class> {
         match self.classify(parent) {
-            c @ (Class::Protected(_) | Class::OwnRuntime) => return Some(c),
+            c @ (Class::Protected(_) | Class::OwnRuntime | Class::Controller) => return Some(c),
             Class::Own => return None,
             Class::Free => {}
         }
@@ -270,7 +299,8 @@ impl Ctx<'_> {
     fn describe(&self, class: Class) -> String {
         match class {
             Class::Protected(i) => self.protected[i].what.clone(),
-            Class::OwnRuntime => "this run's controller state".to_owned(),
+            Class::OwnRuntime => "this run's render output".to_owned(),
+            Class::Controller => "this run's controller state (ledger, lock, binding)".to_owned(),
             _ => String::new(),
         }
     }
@@ -315,6 +345,9 @@ impl Ctx<'_> {
     }
 
     fn eval(&self, cwd: Option<&Path>, w: &Word, follow_final: bool) -> Eval {
+        if w.undecidable {
+            return Eval::Undecidable("a NUL-truncated or obfuscated word".into());
+        }
         let text = match self.tilde(w) {
             Some(t) => t,
             None if w.complete => w.value.clone(),
@@ -392,7 +425,7 @@ impl Ctx<'_> {
     fn check_write(&self, cwd: Option<&Path>, w: &Word) -> Option<Block> {
         match self.eval(cwd, w, false) {
             Eval::Path(l, r) => [l, r].into_iter().find_map(|p| match self.classify(&p) {
-                c @ (Class::Protected(_) | Class::OwnRuntime) => {
+                c @ (Class::Protected(_) | Class::OwnRuntime | Class::Controller) => {
                     Some(self.literal_block(&p.display().to_string(), c))
                 }
                 _ => None,
@@ -428,7 +461,7 @@ impl Ctx<'_> {
             .iter()
             .position(|p| p.root.as_path() != path && p.root.starts_with(path));
         let hit = match class {
-            Class::Protected(_) | Class::OwnRuntime => Some(class),
+            Class::Protected(_) | Class::OwnRuntime | Class::Controller => Some(class),
             _ => contains.map(Class::Protected),
         };
         hit.map(|c| self.reach_block(what, &path.display().to_string(), c))
@@ -526,6 +559,9 @@ struct Head {
     script: Option<(usize, String)>,
     /// A shell reading its script from stdin.
     stdin_shell: bool,
+    /// The command was reached through `xargs`: its targets come (also) from
+    /// stdin, so a destructive command behind it is undecidable (M1).
+    from_xargs: bool,
 }
 
 fn word_of(text: &str) -> Word {
@@ -557,7 +593,21 @@ fn unwrap(words: &[Word]) -> Head {
                     } else if t.starts_with("-C") && t.len() > 2 {
                         head.chdirs.push(word_of(&t[2..]));
                         i += 1;
-                    } else if t == "-u" || t == "--unset" || t == "-S" {
+                    } else if t == "-S" || t == "--split-string" {
+                        // `env -S '<string>'`: the string is a command line.
+                        if let Some(w) = words.get(i + 1) {
+                            head.script = w.text().map(|t| (i + 1, t.to_owned()));
+                            if head.script.is_none() {
+                                head.stdin_shell = true;
+                            }
+                        }
+                        head.index = i;
+                        return head;
+                    } else if let Some(v) = t.strip_prefix("-S") {
+                        head.script = Some((i, v.to_owned()));
+                        head.index = i;
+                        return head;
+                    } else if t == "-u" || t == "--unset" {
                         i += 2;
                     } else if t.starts_with('-') {
                         i += 1;
@@ -571,6 +621,68 @@ fn unwrap(words: &[Word]) -> Head {
                         break;
                     }
                 }
+            }
+            "exec" => {
+                i += 1;
+                while text(i).starts_with('-') {
+                    // `exec -a NAME` takes a value.
+                    i += if text(i) == "-a" { 2 } else { 1 };
+                }
+            }
+            "busybox" | "toybox" => {
+                // `busybox <applet> …`: the applet is the real command.
+                i += 1;
+            }
+            "flock" => {
+                i += 1;
+                let mut saw_file = false;
+                while i < words.len() {
+                    let t = text(i);
+                    if t == "-c" || t == "--command" {
+                        head.script = words
+                            .get(i + 1)
+                            .and_then(|w| w.text())
+                            .map(|t| (i + 1, t.to_owned()));
+                        if head.script.is_none() {
+                            head.stdin_shell = true;
+                        }
+                        head.index = i;
+                        return head;
+                    }
+                    if matches!(t, "-w" | "--timeout" | "-E" | "--conflict-exit-code") {
+                        i += 2;
+                    } else if t.starts_with('-') {
+                        i += 1;
+                    } else if !saw_file {
+                        // the lock file or fd operand
+                        saw_file = true;
+                        i += 1;
+                    } else {
+                        break; // the command follows
+                    }
+                }
+            }
+            "su" | "runuser" | "script" => {
+                let mut j = i + 1;
+                while j < words.len() {
+                    let t = text(j);
+                    if t == "-c"
+                        || t == "--command"
+                        || (t.starts_with('-') && !t.starts_with("--") && t.contains('c'))
+                    {
+                        head.script = words
+                            .get(j + 1)
+                            .and_then(|w| w.text())
+                            .map(|t| (j + 1, t.to_owned()));
+                        if head.script.is_none() {
+                            head.stdin_shell = true;
+                        }
+                        break;
+                    }
+                    j += 1;
+                }
+                head.index = i;
+                return head;
             }
             b if WRAPPERS_SIMPLE.contains(&b) => {
                 i += 1;
@@ -619,6 +731,7 @@ fn unwrap(words: &[Word]) -> Head {
                 i += 1;
             }
             "xargs" => {
+                head.from_xargs = true;
                 i += 1;
                 while text(i).starts_with('-') {
                     let t = text(i);
@@ -634,6 +747,11 @@ fn unwrap(words: &[Word]) -> Head {
                 let mut j = i + 1;
                 while j < words.len() {
                     let t = text(j);
+                    // Options that take a value, before `-c` (`bash -o pipefail -c …`).
+                    if matches!(t, "-o" | "+o" | "-O" | "+O" | "--rcfile" | "--init-file") {
+                        j += 2;
+                        continue;
+                    }
                     if t.starts_with('-') && !t.starts_with("--") && t.contains('c') {
                         head.script = words
                             .get(j + 1)
@@ -642,6 +760,10 @@ fn unwrap(words: &[Word]) -> Head {
                         if head.script.is_none() {
                             head.stdin_shell = true; // `-c` with a computed script
                         }
+                        return head;
+                    }
+                    if let Some(rest) = t.strip_prefix("--command=") {
+                        head.script = Some((j, rest.to_owned()));
                         return head;
                     }
                     if !t.starts_with('-') || t == "-s" {
@@ -813,13 +935,26 @@ fn destructive<'a>(
                 starts.push(Target::Word(&args[idx]));
                 idx += 1;
             }
-            let expr: Vec<String> = args[idx..].iter().map(text).collect();
-            let deletes = expr.iter().enumerate().any(|(k, t)| {
-                t == "-delete"
-                    || (matches!(t.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir")
-                        && expr.get(k + 1).is_some_and(|c| {
-                            matches!(basename(c), "rm" | "rmdir" | "shred" | "unlink")
-                        }))
+            let expr = &args[idx..];
+            // `-delete`, or any `-exec*`/`-ok*` whose command (until `;`/`+`,
+            // through wrappers and `sh -c`) names a destructive command.
+            let deletes = expr.iter().enumerate().any(|(k, w)| {
+                let t = text(w);
+                if t == "-delete" {
+                    return true;
+                }
+                if !matches!(t.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    return false;
+                }
+                let run: Vec<Word> = expr[k + 1..]
+                    .iter()
+                    .take_while(|c| {
+                        let s = text(c);
+                        s != ";" && s != "+"
+                    })
+                    .cloned()
+                    .collect();
+                exec_runs_destructive(&run)
             });
             if !deletes {
                 return None;
@@ -881,6 +1016,65 @@ fn destructive<'a>(
     }
 }
 
+/// The destructive-command label a command carries by verb and flags, ignoring
+/// whether its file targets are present as literal arguments. Used for the
+/// `xargs <cmd>` case, where the targets come from stdin (M1).
+fn destructive_label(words: &[Word]) -> Option<String> {
+    let name = basename(words.first()?.text()?);
+    let text = |w: &Word| w.text().unwrap_or("").to_owned();
+    let args = &words[1..];
+    match name {
+        "rm" | "rmdir" | "shred" | "unlink" => Some(name.to_owned()),
+        "mv" => Some("mv".to_owned()),
+        "chmod" | "chown" | "chgrp" => {
+            let recursive = args.iter().any(|w| {
+                let t = text(w);
+                t == "--recursive"
+                    || (t.starts_with('-') && !t.starts_with("--") && t.contains('R'))
+            });
+            recursive.then(|| format!("{name} -R"))
+        }
+        _ => None,
+    }
+}
+
+/// The command run by `find -exec`/`-execdir` (through wrappers and `sh -c`,
+/// one nesting level at a time) names a destructive command (M1).
+fn exec_runs_destructive(words: &[Word]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    let head = unwrap(words);
+    if let Some((_, script)) = &head.script {
+        return script_runs_destructive(script, 0);
+    }
+    let name = words.get(head.index).and_then(|w| w.text()).unwrap_or("");
+    matches!(basename(name), "rm" | "rmdir" | "shred" | "unlink")
+}
+
+/// A shell script (an `-exec sh -c '…'` body) runs a destructive command. An
+/// unparseable body is treated as destructive (undecidable = deny).
+fn script_runs_destructive(src: &str, depth: usize) -> bool {
+    if depth >= 8 {
+        return true;
+    }
+    match shell::parse(src) {
+        Ok(script) => script.commands().any(|cmd| {
+            let head = unwrap(&cmd.words);
+            if let Some((_, inner)) = &head.script {
+                return script_runs_destructive(inner, depth + 1);
+            }
+            let name = cmd
+                .words
+                .get(head.index)
+                .and_then(|w| w.text())
+                .unwrap_or("");
+            matches!(basename(name), "rm" | "rmdir" | "shred" | "unlink")
+        }),
+        Err(_) => true,
+    }
+}
+
 /// What a walk judges.
 pub enum Purpose<'f> {
     /// The two pre-block rules.
@@ -892,32 +1086,103 @@ pub enum Purpose<'f> {
 struct Walk<'c, 'a, 'f> {
     ctx: &'c Ctx<'a>,
     purpose: &'c Purpose<'f>,
+    /// `CDPATH` is set in the hook env or somewhere in this command — a
+    /// relative `cd` target may resolve under it, so it is undecidable (H2a).
+    cdpath: bool,
+    /// `shopt -s extglob` appears in this command — its `@(…)` patterns are
+    /// not reproduced, so a risky command is undecidable (M4).
+    extglob: bool,
 }
 
-/// The cwd after `cd`/`pushd`/`popd`; `None` = unknown.
-fn cd_target(ctx: &Ctx, cmd: &Command, cwd: Option<&Path>) -> Option<PathBuf> {
-    let name = cmd.words.first().and_then(|w| w.text()).unwrap_or("");
-    if name == "popd" {
-        return None;
-    }
-    let target = cmd.words[1..]
-        .iter()
-        .find(|w| !(w.complete && w.value.starts_with('-') && w.value.len() > 1));
-    match target {
-        None => ctx.home.clone(),
-        Some(w) => {
-            if let Some(t) = ctx.tilde(w) {
-                return resolve(cwd, &t, true);
-            }
-            if !w.complete || w.value.is_empty() || w.value == "-" {
-                return None;
-            }
-            resolve(cwd, &w.value, true)
-        }
-    }
+/// Does the parsed script set `CDPATH` (`export`/`declare -x`/a standalone
+/// assignment)? A prefix assignment on the `cd` itself is handled per command.
+fn script_sets_cdpath(script: &Script) -> bool {
+    script.commands().any(|cmd| {
+        let names = || cmd.assignment_names.iter().any(|n| n == "CDPATH");
+        let exported = cmd
+            .words
+            .first()
+            .and_then(|w| w.text())
+            .is_some_and(|w| matches!(basename(w), "export" | "declare" | "typeset" | "local"))
+            && cmd.words.iter().any(|w| w.raw.starts_with("CDPATH="));
+        // A standalone `CDPATH=…` (no command word) persists for the shell.
+        (cmd.words.is_empty() && names()) || exported
+    })
+}
+
+fn script_sets_extglob(script: &Script) -> bool {
+    script.commands().any(|cmd| {
+        cmd.words.first().and_then(|w| w.text()).map(basename) == Some("shopt")
+            && cmd.words.iter().any(|w| w.text() == Some("extglob"))
+    })
 }
 
 impl Walk<'_, '_, '_> {
+    /// The cwd after `cd`/`pushd` (`popd` keeps it — the pushd stack is not
+    /// tracked, which only narrows, never widens). `Some(None)` = unknown.
+    /// `cd` is bash-default logical (`-L`): the target is normalised
+    /// lexically before symlinks, unless `-P` is given (§32.9, H2b).
+    fn cd_target(&self, cmd: &Command, head: &Head, cwd: Option<&Path>) -> Option<PathBuf> {
+        let args = &cmd.words[(head.index + 1).min(cmd.words.len())..];
+        let verb = cmd
+            .words
+            .get(head.index)
+            .and_then(|w| w.text())
+            .unwrap_or("");
+        if verb == "popd" {
+            return cwd.map(Path::to_path_buf);
+        }
+        let physical = args
+            .iter()
+            .take_while(|w| w.text() != Some("--"))
+            .any(|w| w.text() == Some("-P"));
+        let target = args
+            .iter()
+            .find(|w| !(w.complete && w.value.starts_with('-') && w.value.len() > 1));
+        let ctx = self.ctx;
+        match target {
+            None if verb == "cd" => ctx.home.clone(),
+            None => None,
+            Some(w) => {
+                if let Some(t) = ctx.tilde(w) {
+                    return resolve(cwd, &t, !physical);
+                }
+                if !w.complete || w.value.is_empty() || w.value == "-" {
+                    return None;
+                }
+                // CDPATH + a relative target: the real cwd is undecidable.
+                let rel = !matches!(w.value.as_str(), s if s.starts_with('/') || s.starts_with("./") || s.starts_with("../") || s == "." || s == "..");
+                let cdpath = self.cdpath || cmd.assignment_names.iter().any(|n| n == "CDPATH");
+                if cdpath && rel {
+                    return None;
+                }
+                if physical {
+                    return resolve(cwd, &w.value, true);
+                }
+                // bash -L: normalise `..` lexically, then make it real.
+                let joined = if Path::new(&w.value).is_absolute() {
+                    PathBuf::from(&w.value)
+                } else {
+                    cwd?.join(&w.value)
+                };
+                let lexical = normalize(&joined);
+                Some(std::fs::canonicalize(&lexical).unwrap_or(lexical))
+            }
+        }
+    }
+
+    fn boundary_undecidable(&self, cmd: &Command) -> bool {
+        // A risky command (write redirection or a destructive word) whose
+        // meaning we deliberately do not reproduce.
+        self.boundary()
+            && (cmd.redirects.iter().any(|r| r.kind == RedirectKind::Write)
+                || cmd
+                    .words
+                    .iter()
+                    .filter_map(|w| w.text())
+                    .any(|w| DESTRUCTIVE_WORDS.contains(&basename(w))))
+    }
+
     fn boundary(&self) -> bool {
         matches!(self.purpose, Purpose::Boundary)
     }
@@ -978,19 +1243,29 @@ impl Walk<'_, '_, '_> {
                 self.script(sub, cwd.map(Path::to_path_buf), depth + 1)?;
             }
         }
-        if cmd
-            .words
-            .first()
-            .and_then(|w| w.bare())
-            .is_some_and(|n| matches!(n, "cd" | "pushd" | "popd"))
-        {
-            return Ok(Some(cd_target(ctx, cmd, cwd)));
-        }
         let head = if cmd.keyword || cmd.words.is_empty() {
             Head::default()
         } else {
             unwrap(&cmd.words)
         };
+        // cd / pushd / popd, recognised after builtin/command and regardless
+        // of quoting (`"cd"`, `builtin cd`, `command cd`) — it is the command,
+        // not a reserved word (H1).
+        if head.script.is_none()
+            && cmd
+                .words
+                .get(head.index)
+                .and_then(|w| w.text())
+                .is_some_and(|n| matches!(n, "cd" | "pushd" | "popd"))
+        {
+            return Ok(Some(self.cd_target(cmd, &head, cwd)));
+        }
+        if self.extglob && self.boundary_undecidable(cmd) {
+            return Err(ctx.undecidable(
+                RULE_LITERAL,
+                "`shopt -s extglob` makes the targets undecidable",
+            ));
+        }
         // The cwd the command really runs in (`env -C`, nested).
         let mut run_cwd = cwd.map(Path::to_path_buf);
         for dir in &head.chdirs {
@@ -1000,6 +1275,18 @@ impl Walk<'_, '_, '_> {
             };
         }
         let run_cwd = run_cwd.as_deref();
+        // Controller state is off-limits to any worker command, bound or not
+        // (every position, not only write positions) — §32.9.
+        for w in cmd
+            .words
+            .iter()
+            .chain(cmd.assignments.iter())
+            .chain(cmd.redirects.iter().map(|r| &r.target))
+        {
+            if let Some(block) = self.ctx.controller_ref(run_cwd, w) {
+                return Err(block);
+            }
+        }
         let mut env: Vec<(String, Word)> = cmd
             .assignment_names
             .iter()
@@ -1076,6 +1363,18 @@ impl Walk<'_, '_, '_> {
             .and_then(|w| w.text())
             .unwrap_or("");
         let lifecycle = is_launcher && LIFECYCLE_EXEMPT.contains(&verb);
+
+        // A destructive command fed by xargs takes its targets from stdin, so
+        // reach is undecidable even when no target is spelled in the argv (M1).
+        if !lifecycle
+            && head.from_xargs
+            && let Some(label) = destructive_label(&cmd.words[head.index..])
+        {
+            return Err(ctx.undecidable(
+                RULE_DESTRUCTIVE,
+                &format!("`{label}` reads its targets from xargs stdin"),
+            ));
+        }
 
         // Rule 2: destructive reach (lifecycle commands never are).
         if !lifecycle
@@ -1223,6 +1522,20 @@ impl Walk<'_, '_, '_> {
             }
             return self.refuse_execution("`eval` of text computed at run time");
         }
+        // `git -c alias.x='!cmd'` / `-c core.pager='!cmd'`: git runs the `!`
+        // value through the shell, so expand it (M1).
+        if name == Some("git") {
+            for w in &cmd.words[head.index + 1..] {
+                let Some(t) = w.text() else { continue };
+                if let Some(value) = t.strip_prefix("-c").filter(|v| !v.is_empty()).or(Some(t))
+                    && let Some((_key, val)) = value.split_once('=')
+                    && let Some(script) = val.strip_prefix('!')
+                    && !script.is_empty()
+                {
+                    self.nested_text(script, cwd, depth)?;
+                }
+            }
+        }
         if let Some((_, text)) = &head.script {
             return self.nested_text(text, cwd, depth);
         }
@@ -1283,9 +1596,18 @@ fn unparsable(ctx: &Ctx, purpose: &Purpose, text: &str) -> Option<Block> {
 
 fn walk(ctx: &Ctx, purpose: &Purpose, command: &str) -> Option<Block> {
     match shell::parse(command) {
-        Ok(script) => Walk { ctx, purpose }
+        Ok(script) => {
+            let cdpath = ctx.cdpath || script_sets_cdpath(&script);
+            let extglob = script_sets_extglob(&script);
+            Walk {
+                ctx,
+                purpose,
+                cdpath,
+                extglob,
+            }
             .script(&script, ctx.cwd.clone(), 0)
-            .err(),
+            .err()
+        }
         Err(_) => unparsable(ctx, purpose, command),
     }
 }
@@ -1323,7 +1645,9 @@ pub fn judge_paths(ctx: &Ctx, paths: &[String]) -> Option<Block> {
             continue;
         };
         for form in [logical, real] {
-            if let c @ (Class::Protected(_) | Class::OwnRuntime) = ctx.classify(&form) {
+            if let c @ (Class::Protected(_) | Class::OwnRuntime | Class::Controller) =
+                ctx.classify(&form)
+            {
                 return Some(ctx.literal_block(&form.display().to_string(), c));
             }
         }
@@ -1343,7 +1667,8 @@ mod tests {
                 ws: PathBuf::from("/w/int-r1"),
             },
             own: Some(PathBuf::from("/w/int-r1")),
-            own_runtime: Some(PathBuf::from("/l/.git/agent-flow/runs/r1")),
+            own_runtime: Some(PathBuf::from("/l/.git/agent-flow/runs/r1/render")),
+            controller: vec![PathBuf::from("/l/.git/agent-flow")],
             protected: vec![
                 Protected {
                     root: PathBuf::from("/l"),
@@ -1368,6 +1693,7 @@ mod tests {
             ],
             cwd: Some(PathBuf::from("/w/int-r1")),
             home: Some(PathBuf::from("/home/u")),
+            cdpath: false,
             launcher,
         }
     }
