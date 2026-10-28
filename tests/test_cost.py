@@ -335,6 +335,7 @@ def test_cost_call_is_prerecorded_before_spawn_and_null_when_unobserved(af_bin: 
 def test_host_call_of_a_bound_attempt_is_observed_from_its_transcript(af_bin: Path, tmp_path: Path):
     """원장 #260 — 유지(미관측은 null, 관측 가능하면 transcript로 채운다) — 설계 §16.2 v2.10.14(PR 11 리뷰 M8·Codex 6): bind hook이 받은 host `transcript_path`가 그 attempt의 binding에 있으면 attempt 종료 시 `cost.call(kind=host)`를 창 `[attempt.reserved.ts, 확정 시각)`의 transcript usage로 `observed_from_transcript` 확정한다(읽기만·복사 없음); 경로가 없으면 `unobserved`·null."""
     import datetime
+    import time
     import boundary_helpers as bh
     import start_helpers as sh
     rp = sh.setup(af_bin, tmp_path)
@@ -343,13 +344,14 @@ def test_host_call_of_a_bound_attempt_is_observed_from_its_transcript(af_bin: Pa
     sh.to_work(rp, run, ws=ws)
     plain = sh.af(rp, "continue", "--run", run, cwd=ws)
     reserved = sh.of_type(rp, run, "attempt.reserved")[-1]
-    at = datetime.datetime.strptime(reserved["ts"][:19], "%Y-%m-%dT%H:%M:%S") + datetime.timedelta(milliseconds=1)
-    stamp = at.strftime("%Y-%m-%dT%H:%M:%S.001Z")
+    at = datetime.datetime.fromisoformat(reserved["ts"].replace("Z", "+00:00")) + datetime.timedelta(milliseconds=1)
+    stamp = at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.microsecond // 1000:03d}Z"
     transcript = _write(tmp_path / "session.jsonl", [_assistant("msg_w", stamp, _usage(11, 22, 33, 44))])
     before = transcript.read_bytes()
     payload = bh.post_bash(f"af continue --run {run}", ws, "sess-cost", stdout=plain.stdout)
     payload["transcript_path"] = str(transcript)
     assert bh.hook(rp, "bind-host-worktree", payload, cwd=ws).returncode == 0
+    time.sleep(1.1)  # ledger timestamps are whole seconds: the window [reserved, confirmed) must hold the entry
     take = sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", cwd=rp.leader)
     assert take.returncode == 0, take.stdout + take.stderr
     calls = [r["payload"] for r in sh.of_type(rp, run, "cost.call")
