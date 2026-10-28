@@ -370,3 +370,41 @@ def test_exhausted_provider_retry_resumes_only_after_an_effective_override_fact(
     done = _cont(rp, body)
     assert done.returncode == 0, done.stdout + done.stderr
     assert _decision(done)["decision"] != "blocked"
+
+
+def _observed_pending(digest: str = lf.DIGEST) -> dict:
+    return lf.rec("spec.observed", {"observation_seq": 1, "artifact_digest": lf.DIGEST, "delta_digest": digest,
+                                    "items": [{"kind": "added", "spec_id": "S9", "requirement_before": None,
+                                               "requirement_after": "one more",
+                                               "verifier": {"kind": "manual", "target": None}}],
+                                    "secret_shaped": False})
+
+
+def test_pending_spec_delta_blocks_done_as_done_unmet(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 완료 의미·R11 §5.2(fixture ledger): pending delta는 run-scope forward 전이(`review.approve`)를 `wait`로 보류하고(`replay`도 같은 Decision), 이미 `done` 노드에 있으면 `done_unmet{spec_delta_unconfirmed}`이다."""
+    import graph_helpers as gh
+
+    repo = gh.repo(af_bin, tmp_path)
+
+    def at_review(n: int) -> gh.Run:
+        run = gh.Run(af_bin, repo, n, [lf.run_created(), lf.policy_pinned(), lf.bundle_pinned(), *lf.to_work(),
+                                       lf.attempt_reserved("t1", 1)])
+        run.add(gh.tree(lf.SHA_B), lf.edge_taken(run.active(), "exited", "verify", run.next_invocation()),
+                gh.verify(lf.SHA_B))
+        assert run.decision() == {"decision": "review"}
+        return run
+
+    waiting = at_review(1)
+    waiting.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), gh.spec_met(lf.SHA_B),
+                _observed_pending())
+    assert waiting.decision() == PENDING
+    assert waiting.replay()[1]["final"] == PENDING  # the ledger's Decision (INV-1·2)
+    assert "run.done" not in waiting.types()
+
+    at_done = at_review(2)
+    at_done.add(gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"), gh.spec_met(lf.SHA_B),
+                lf.rec("spec.checked", {"result": "met", "missing": []}),
+                lf.edge_taken(at_done.active(), "met", "done", at_done.next_invocation()), _observed_pending())
+    decision = at_done.decision()
+    assert decision["reason"] == "done_unmet" and "spec_delta_unconfirmed" in decision["missing"]
+    assert "run.done" not in at_done.types()

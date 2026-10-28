@@ -217,6 +217,11 @@ fn delta_secret(items: &[af_core::record::SpecDeltaItem]) -> bool {
 pub fn observe_spec(ws: &Path, records: &[Record]) -> Option<Value> {
     let rel = artifact_path(records)?;
     let (_, latest) = spec_latest(records)?;
+    // No artifact at all (nothing at the path, not even a symlink): nothing
+    // to observe — `spec confirm` refuses it and the last observation stands.
+    if std::fs::symlink_metadata(ws.join(&rel)).is_err() {
+        return None;
+    }
     let artifact = read_artifact(ws, &rel);
     let (items, digest, secret) = match &artifact.items {
         Ok(now) => {
