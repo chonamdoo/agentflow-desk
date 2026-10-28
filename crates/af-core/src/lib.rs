@@ -22,6 +22,7 @@ pub mod record;
 pub mod render;
 pub mod replay;
 pub mod secret;
+pub mod specdelta;
 pub mod stacks;
 pub mod taxonomy;
 pub mod token;

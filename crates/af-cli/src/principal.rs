@@ -20,6 +20,9 @@ use serde_json::{Value, json};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Principal {
     Human,
+    /// The scenario harness (`run.created.principal == harness`, R11
+    /// D-R15): recorded as `harness`, distinct from a human approval.
+    Harness,
     Ci,
 }
 
@@ -48,16 +51,22 @@ pub fn derive() -> Principal {
 
 /// The principal of a call on a run (step 1, then [`derive`]).
 pub fn of_run(records: &[Record]) -> Principal {
-    let pinned_ci = records.iter().any(
-        |r| matches!(&r.payload, Payload::RunCreated(c) if c.principal == Some(PrincipalKind::Ci)),
-    );
-    if pinned_ci { Principal::Ci } else { derive() }
+    let pinned = records.iter().find_map(|r| match &r.payload {
+        Payload::RunCreated(c) => c.principal,
+        _ => None,
+    });
+    match pinned {
+        Some(PrincipalKind::Ci) => Principal::Ci,
+        Some(PrincipalKind::Harness) => Principal::Harness,
+        _ => derive(),
+    }
 }
 
 impl Principal {
     pub fn kind(self) -> &'static str {
         match self {
             Principal::Human => "human",
+            Principal::Harness => "harness",
             Principal::Ci => "ci",
         }
     }
@@ -66,6 +75,7 @@ impl Principal {
     pub fn authorized_by(self) -> Value {
         let channel = match self {
             Principal::Human => "chat",
+            Principal::Harness => "harness",
             Principal::Ci => "ci",
         };
         json!({"kind": self.kind(), "channel": channel, "session_id": null, "turn_ref": null})
