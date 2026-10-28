@@ -1118,3 +1118,31 @@ def test_an_interrupted_continue_kills_its_reviewers_and_the_next_job_confirms_t
     finally:
         subprocess.run(["pkill", "-f", str(rh.fixture_dir(tmp_path))], check=False)
         subprocess.run(["pkill", "-f", "^/bin/sleep 60$"], check=False)
+
+
+def test_two_concurrent_continues_run_one_review_job(af_bin: Path, tmp_path: Path):
+    """원장 #244·#246 — 유지(PR 12 GitHub 리뷰 P1·INV-4: review job은 run 단위로 직렬화된다 — job 소유 기록 `(pid, start_time)`이 살아 있으면 두 번째 `continue`는 reviewer를 띄우지도 죽이지도 않고 기록 없이 rc 0(`review: in_progress`)으로 끝난다; 첫 job의 reviewer는 살아남아 끝까지 판정하고 spurious `unavailable`은 없다)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    vh.work(rp, body, {"flag.txt": "x\n"})
+    slow = rh.config(tmp_path, {"*": {"stdout": "verdict: approve\n", "sleep": 8}}, name="slow.json")
+    env = ih.env(rp.home, slow, path="/usr/bin:/bin")
+    first = subprocess.Popen([str(rp.binary), "continue", "--run", body["run"]], cwd=rp.leader, env=env,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert _until(lambda: len(rh.launches(rp)) >= 1)
+        live = rh.launches(rp)[0]["pid"]
+        seqs = len(vh.records(rp, body))
+        second = vh.cont(rp, body, extra_env=slow)
+        assert second.returncode == 0, second.stdout + second.stderr
+        report = sh.report(second)
+        assert report["observed"].get("review") == "in_progress", report
+        assert len(vh.records(rp, body)) == seqs
+        assert _alive(live)
+        out, err = first.communicate(timeout=120)
+        assert first.returncode == 0, out + err
+    finally:
+        if first.poll() is None:
+            first.kill()
+    verdicts = [r["payload"]["verdict"] for r in rh.reviews(rp, body)]
+    assert sorted(verdicts) == ["approve", "approve"], verdicts
+    assert len(rh.launches(rp)) == 2

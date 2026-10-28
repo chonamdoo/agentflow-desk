@@ -199,6 +199,26 @@ mod tests {
         );
         let cd = args.iter().position(|a| a == "--cd").expect("--cd");
         assert_eq!(args[cd + 1], "/c");
+        // The checkout carries no `.git` (PR 12 GitHub review P1): codex
+        // must not refuse it, and stays read-only.
+        assert_eq!(
+            args.iter()
+                .filter(|a| *a == "--skip-git-repo-check")
+                .count(),
+            1
+        );
+        let sb = args
+            .iter()
+            .position(|a| a == "--sandbox")
+            .expect("--sandbox");
+        assert_eq!(args[sb + 1], "read-only");
+        let ask = args.len() - 1;
+        assert!(
+            args.iter()
+                .position(|a| a == "--skip-git-repo-check")
+                .unwrap()
+                < ask
+        );
     }
 
     #[test]
