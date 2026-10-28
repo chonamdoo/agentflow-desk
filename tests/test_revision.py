@@ -163,7 +163,8 @@ def test_producing_node_is_never_stale_on_its_own_output(af_bin, tmp_path: Path)
 
 def test_plan_submitted_before_reentry_is_consumed_by_the_reentered_plan_node(af_bin, tmp_path: Path):
     """원장 해당 없음 — R11 §5.1·§5.6 C2(J M8): `work` 활성 중 `af plan submit` → `plan.validated{rev 2, cause: revision, spec_rev 1}` → `continue`가 `stale(plan)` revision으로 plan에 들어가고 재진입한 plan#2가 그 rev를 소비해 즉시 emit(spec 미재진입, 새 attempt 회전)."""
-    run = gh.Run(af_bin, gh.repo(af_bin, tmp_path), 1, gh.at_work())
+    run = gh.Run(af_bin, gh.repo(af_bin, tmp_path), 1,
+                 [*gh.at_work(), lf.cost_call("host-1", kind="host", status="incomplete", attempt=1)])
     plan = {"schema": 1, "spec_rev": 1, "tasks": [{"task_id": "t1", "title": "the work", "criteria": ["S1"],
                                                     "write_scope": ["src/**", "docs/**"]}]}
     submitted = gh.af(af_bin, run.repo, "plan", "submit", "-", "--run", run.run, stdin=json.dumps(plan))
@@ -281,7 +282,8 @@ def test_revision_invalidates_downstream_adoptions_but_keeps_receipts(af_bin, tm
     # The new work invocation does not exit on the tree the old one evidenced.
     assert run.decision() == {"decision": "render"}
     _to_verify(run, lf.SHA_C)
-    assert run.decision() == {"decision": "verify", "sha": lf.SHA_C, "stacks": ["default"]}
+    run.cont()  # the fixture has no profile copy to run gates with
+    assert run.replay()[1]["final"] == {"decision": "verify", "sha": lf.SHA_C, "stacks": ["default"]}
     run.add(gh.verify(lf.SHA_C, "green"))
     assert run.decision() == {"decision": "review"}
     run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"))
@@ -333,7 +335,6 @@ def test_two_deltas_in_sequence_bump_rev_twice_and_bind_latest(af_bin, tmp_path:
 
 PY = {"pyproject.toml": "[project]\nname = \"x\"\n"}
 SPEC = "- S1: adds a --flag option (verify: test test_flag)\n"
-CONFIRM = re.compile(r"--delta ([0-9a-f]{64})")
 
 
 class _Started:
@@ -358,10 +359,11 @@ class _Started:
         artifact = self.path / sh.SPEC_PATH
         artifact.write_text(artifact.read_text(encoding="utf-8") + f"- S{n}: logs case {n} (verify: test test_{n})\n",
                             encoding="utf-8")
-        pending = self.cont()
-        detail = sh.status_json(pending)["detail"]
-        digest = CONFIRM.search(detail).group(1)
-        rev = int(re.search(r"--spec-rev (\d+)", detail).group(1))
+        # At `work` the session keeps working while the delta is pending
+        # (only forward edges wait): the observation is in the ledger.
+        assert sh.report(self.cont())["decision"] == {"decision": "render"}
+        digest = sh.of_type(self.rp, self.run, "spec.observed")[-1]["payload"]["delta_digest"]
+        rev = 1 + len(sh.of_type(self.rp, self.run, "spec.delta_confirmed"))
         confirmed = sh.af(self.rp, "spec", "confirm", "--worktree", self.ws, "--spec-rev", str(rev),
                           "--delta", digest, cwd=self.path, extra_env=HOST)
         assert confirmed.returncode == 0, confirmed.stdout + confirmed.stderr
@@ -446,8 +448,9 @@ def test_recovery_matrix_revision_cap_row(af_bin, tmp_path: Path):
                  [lf.run_created(), lf.policy_pinned(max_revisions=1, max_revision_acks=1), lf.bundle_pinned(),
                   *lf.to_work(), lf.attempt_reserved("t1", 1)])
     run.add(_pending(7))
-    for _ in range(3):
-        assert run.decision() == {"decision": "wait", "on": "spec_delta_pending"}  # waiting consumes nothing
+    for _ in range(3):  # a pending delta consumes neither a revision nor an attempt
+        assert run.decision() == {"decision": "render"}
+    assert not _revisions(run) and len([r for r in run.records() if r["type"] == "attempt.reserved"]) == 1
     run.add(*_delta(2, 7, spec_id="S9", kind="added")[1:])
     assert run.decision() == {"decision": "render"}
     run.add(lf.plan_validated(rev=2, spec_rev=2, cause="revision"))

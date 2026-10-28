@@ -504,7 +504,8 @@ fn judge(bytes: &[u8], records: &[Record]) -> Judged {
             });
         if same {
             // Not consumed yet (the plan node would take it): a re-send.
-            let pending = matches!(state.next_step().effect, Effect::Edge { ref edge, .. } if edge.key == "validated");
+            let pending = matches!(state.next_step().effect, Effect::Edge { ref edge, .. }
+                if edge.key == "validated" || edge.key == af_core::graph::STALE_PLAN);
             return if pending {
                 Judged::Unchanged(prev.rev)
             } else {
@@ -571,13 +572,21 @@ pub fn run(opts: &PlanOpts) -> Outcome {
         return Err((format!("run {run} has ended — nothing was recorded"), 2));
     }
     let state = fold(&records);
-    let at_plan = state
-        .graph()
-        .zip(state.active())
-        .and_then(|(g, inv)| g.node(&inv.path).map(|n| n.kind == Kind::Plan))
-        .unwrap_or(false);
+    // The active node: a plan submitted at the plan node is its input; one
+    // submitted while a later run-scope node is active is a revision that
+    // node consumes (R11 §5.1 C2). At the spec node, or in a graph without
+    // a plan node, there is no plan to replace (V21).
+    let active = state.graph().zip(state.active()).and_then(|(g, inv)| {
+        let node = g.node(&inv.path)?;
+        let has_plan = g.graph.nodes.iter().any(|n| n.kind == Kind::Plan);
+        Some((node.kind, node.scope, inv.via, has_plan))
+    });
+    let at_plan = active.is_some_and(|(kind, _, _, _)| kind == Kind::Plan);
+    let after_plan = active.is_some_and(|(kind, scope, _, has_plan)| {
+        has_plan && scope == af_core::graph::Scope::Run && !matches!(kind, Kind::Spec | Kind::Plan)
+    });
     let judged = judge(&bytes, &records);
-    if !at_plan && !matches!(judged, Judged::Unchanged(_)) {
+    if !at_plan && !after_plan && !matches!(judged, Judged::Unchanged(_)) {
         return Err((
             format!(
                 "run {run} is not at its plan node: a plan is submitted when the run asks for one (`af status`) — nothing was recorded"
@@ -639,7 +648,16 @@ pub fn run(opts: &PlanOpts) -> Outcome {
                 .max()
                 .unwrap_or(0)
                 + 1;
-            let cause = if rev == 1 { "initial" } else { "rework" };
+            // A plan node entered by a rework edge revises for that rework;
+            // any other new rev replaces a plan the run already used.
+            let reworked = active.is_some_and(|(kind, _, via, _)| {
+                kind == Kind::Plan && via == Some(af_core::record::EdgeClass::Rework)
+            });
+            let cause = match rev {
+                1 => "initial",
+                _ if reworked => "rework",
+                _ => "revision",
+            };
             let body = canonical(&value);
             dir.write_in(&lock, "plan", &format!("{rev}.json"), &body)
                 .map_err(|e| (format!("cannot write the plan file: {e}"), 1))?;

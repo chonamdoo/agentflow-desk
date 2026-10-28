@@ -132,6 +132,8 @@ pub struct Invocation {
     pub entered: Seq,
     /// The state facts bound at entry (`inputs{type: seq}`).
     pub inputs: BTreeMap<String, Seq>,
+    /// The class of the edge that entered it (`None`: `node.entered`).
+    pub via: Option<crate::record::EdgeClass>,
 }
 
 /// The `edge.taken` `continue` appends for an `advance` Decision.
@@ -146,6 +148,8 @@ pub struct EdgePlan {
     pub class: Class,
     pub collector: Option<String>,
     pub round: Option<u64>,
+    /// The run's revision count this edge makes (`class: revision` only).
+    pub revision: Option<u64>,
     pub inputs: BTreeMap<String, Seq>,
 }
 
@@ -172,6 +176,16 @@ pub enum Effect {
         invocation: String,
         path: String,
         attempt: Option<(String, u64)>,
+    },
+    /// A `spec` invocation entered by a revision edge (R11 §5.1): append
+    /// `spec.baselined{rev, cause: revision, from, artifact_path,
+    /// artifact_digest, items}` for the confirmed rev, then emit.
+    Baseline {
+        rev: u64,
+        from: Seq,
+        artifact_path: String,
+        artifact_digest: String,
+        items: Vec<SpecItem>,
     },
     /// `done` with its premise met: adopt the receipts and append `run.done`.
     Done {
@@ -230,6 +244,8 @@ pub struct State {
     overrides: BTreeMap<String, u64>,
     /// The latest reserved attempt per task (fencing, §4.2).
     latest_attempt: BTreeMap<String, u64>,
+    /// `approval.revision_cap_ack` records: `(revision_count, delta_digest)`.
+    revision_acks: Vec<(u64, String)>,
     leader: LeaderAxes,
     /// Integration workspaces whose latest `ws.observed` is `absent` or
     /// `replaced` (§7.1 D-M16: the int ws itself is gone).
@@ -377,6 +393,10 @@ impl State {
             Payload::BundleObserved(observed) => {
                 self.bundle_bad = observed.state != crate::record::BundleState::Same;
             }
+            Payload::ApprovalRevisionCapAck(ack) => {
+                self.revision_acks
+                    .push((ack.revision_count, ack.delta_digest.clone()));
+            }
             Payload::ApprovalLeaderDriftAck(ack) => {
                 if self.leader.reports.get(&ack.observation_seq) == Some(&ack.report_digest) {
                     self.leader.baseline_report = Some(ack.report_digest.clone());
@@ -409,12 +429,14 @@ impl State {
                 path: entered.path.clone(),
                 entered: record.seq,
                 inputs: entered.inputs.clone().into_iter().collect(),
+                via: None,
             }),
             Payload::EdgeTaken(edge) => self.invocations.push(Invocation {
                 id: edge.to_invocation.clone(),
                 path: edge.to_path.clone(),
                 entered: record.seq,
                 inputs: edge.inputs.clone().into_iter().collect(),
+                via: Some(edge.class),
             }),
             Payload::ProviderError(error) => {
                 if !error.category.consumes_attempt() && !self.superseded(record) {
@@ -537,6 +559,7 @@ impl State {
             path: exp.graph.entry.clone(),
             entered: 0,
             inputs: BTreeMap::new(),
+            via: None,
         };
         let inv = self.active().cloned().unwrap_or(entry);
         let Some(node) = exp.node(&inv.path).cloned() else {
@@ -548,6 +571,13 @@ impl State {
             .map_or_else(|| exp.fuel_bound(&policy.limits), u64::from);
         if self.invocations.len() as u64 > fuel {
             return Next::just(Decision::Blocked(Blocked::GraphFuel));
+        }
+        // Handler priority stale > block > wait > emit (R11 §5.1): a run-scope
+        // invocation whose consumed state fact was replaced re-enters first.
+        if node.scope == graph::Scope::Run
+            && let Some((key, facts)) = self.stale(&exp, &inv, &node)
+        {
+            return self.revise(&exp, &policy, &inv, &node, key, facts, fuel);
         }
         match self.handle(&exp, &policy, &inv, &node) {
             Step::Need(decision, effect) => Next { decision, effect },
@@ -652,7 +682,8 @@ impl State {
             class: edge.class,
             collector: edge.collector.clone(),
             round,
-            inputs: self.bound_inputs(),
+            revision: None,
+            inputs: self.edge_inputs(exp, inv, &edge.to),
         };
         Next {
             decision: Decision::Advance {
@@ -666,6 +697,194 @@ impl State {
                 adopted,
             },
         }
+    }
+
+    // --- staleness and revision (R11 §5.1, §10.2) ------------------------------------------
+
+    /// The seq of the latest `kind` fact the invocation bound: its `inputs`,
+    /// else the latest one before it entered (`node.entered` binds none).
+    fn bound_of(&self, inv: &Invocation, kind: &str) -> Seq {
+        if let Some(seq) = inv.inputs.get(kind) {
+            return *seq;
+        }
+        self.records
+            .iter()
+            .filter(|r| r.seq < inv.entered && r.kind == kind)
+            .map(|r| r.seq)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The spec fact the invocation bound (either spec state fact type).
+    fn bound_spec(&self, inv: &Invocation) -> Seq {
+        let bound = [
+            inv.inputs.get("spec.baselined"),
+            inv.inputs.get("spec.delta_confirmed"),
+        ]
+        .into_iter()
+        .flatten()
+        .copied()
+        .max();
+        bound.unwrap_or_else(|| {
+            self.bound_of(inv, "spec.baselined")
+                .max(self.bound_of(inv, "spec.delta_confirmed"))
+        })
+    }
+
+    /// `stale(spec)` / `stale(plan)` of a run-scope invocation: a newer
+    /// valid state fact of a type its kind consumes (not one it produces)
+    /// than the one it bound — `(key, trigger seqs)`; spec wins.
+    fn stale(
+        &self,
+        exp: &Expanded,
+        inv: &Invocation,
+        node: &graph::Node,
+    ) -> Option<(&'static str, Vec<Seq>)> {
+        if inv.id.is_empty() {
+            return None;
+        }
+        if node.kind != Kind::Spec && exp.edge(&node.name, graph::STALE_SPEC).is_some() {
+            let bound = self.bound_spec(inv);
+            let newer: Vec<Seq> = self
+                .records
+                .iter()
+                .filter(|r| r.seq > bound && matches!(r.payload, Payload::SpecDeltaConfirmed(_)))
+                .map(|r| r.seq)
+                .collect();
+            if !newer.is_empty() {
+                return Some((graph::STALE_SPEC, newer));
+            }
+        }
+        if !matches!(node.kind, Kind::Spec | Kind::Plan)
+            && exp.edge(&node.name, graph::STALE_PLAN).is_some()
+        {
+            let bound = self.bound_of(inv, "plan.validated");
+            let newer: Vec<Seq> = self
+                .records
+                .iter()
+                .filter(|r| r.seq > bound && matches!(r.payload, Payload::PlanValidated(_)))
+                .map(|r| r.seq)
+                .collect();
+            if !newer.is_empty() {
+                return Some((graph::STALE_PLAN, newer));
+            }
+        }
+        None
+    }
+
+    /// The revision edges the run took.
+    pub fn revisions(&self) -> u64 {
+        self.records
+            .iter()
+            .filter(|r| {
+                matches!(&r.payload, Payload::EdgeTaken(e)
+                    if e.class == crate::record::EdgeClass::Revision)
+            })
+            .count() as u64
+    }
+
+    /// The acks that raised the revision cap: one per distinct revision
+    /// count at or past `max_revisions`, at most `max_revision_acks`.
+    fn revision_acks_used(&self, limits: &Limits) -> u64 {
+        let mut counts: Vec<u64> = self.revision_acks.iter().map(|(c, _)| *c).collect();
+        counts.sort_unstable();
+        counts.dedup();
+        let max = u64::from(limits.max_revisions);
+        (counts.iter().filter(|c| **c >= max).count() as u64)
+            .min(u64::from(limits.max_revision_acks))
+    }
+
+    /// The digest an ack of the current cap is bound to: the latest
+    /// confirmed delta (`""` when the run has none — a plan revision).
+    pub fn revision_digest(&self) -> String {
+        self.records
+            .iter()
+            .rev()
+            .find_map(|r| match &r.payload {
+                Payload::SpecDeltaConfirmed(d) => Some(d.delta_digest.clone()),
+                _ => None,
+            })
+            .unwrap_or_default()
+    }
+
+    /// `(revision count, delta digest)` an ack approves now: the run is
+    /// `blocked(revision_cap)` and `max_revision_acks` are left (§10.2).
+    pub fn revision_ack_due(&self) -> Option<(u64, String)> {
+        if self.decide() != Decision::Blocked(Blocked::RevisionCap) {
+            return None;
+        }
+        let policy = self.policy()?;
+        let used = self.revision_acks_used(&policy.limits);
+        (used < u64::from(policy.limits.max_revision_acks))
+            .then(|| (self.revisions(), self.revision_digest()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn revise(
+        &self,
+        exp: &Expanded,
+        policy: &Policy,
+        inv: &Invocation,
+        node: &graph::Node,
+        key: &'static str,
+        facts: Vec<Seq>,
+        fuel: u64,
+    ) -> Next {
+        let Some(edge) = exp.edge(&node.name, key) else {
+            return Next::just(Decision::Blocked(Blocked::BundleInvalid));
+        };
+        let taken = self.revisions();
+        let cap = u64::from(policy.limits.max_revisions) + self.revision_acks_used(&policy.limits);
+        if taken + 1 > cap {
+            return Next::just(Decision::Blocked(Blocked::RevisionCap));
+        }
+        if self.invocations.len() as u64 + 1 > fuel {
+            return Next::just(Decision::Blocked(Blocked::GraphFuel));
+        }
+        let plan = EdgePlan {
+            from_invocation: inv.id.clone(),
+            from_path: node.name.clone(),
+            key: key.to_owned(),
+            facts,
+            to_path: edge.to.clone(),
+            to_invocation: format!("i{}", self.invocations.len() + 1),
+            class: Class::Revision,
+            collector: None,
+            round: None,
+            revision: Some(taken + 1),
+            inputs: self.edge_inputs(exp, inv, &edge.to),
+        };
+        Next {
+            decision: Decision::Advance {
+                node: node.name.clone(),
+                key: key.to_owned(),
+                to: edge.to.clone(),
+            },
+            effect: Effect::Edge {
+                edge: plan,
+                spec_checked: None,
+                adopted: Vec::new(),
+            },
+        }
+    }
+
+    /// The `inputs` of an edge into `to`: the latest valid seq of each state
+    /// fact type, except a type the target produces, which stays what the
+    /// from invocation bound — the target derives its own output again (a
+    /// re-entered plan consumes a plan submitted after that, J M8).
+    fn edge_inputs(&self, exp: &Expanded, from: &Invocation, to: &str) -> BTreeMap<String, Seq> {
+        let mut inputs = self.bound_inputs();
+        if let Some(target) = exp.node(to) {
+            for kind in target.kind.produces() {
+                if inputs.contains_key(*kind) {
+                    match self.bound_of(from, kind) {
+                        0 => inputs.remove(*kind),
+                        seq => inputs.insert((*kind).to_owned(), seq),
+                    };
+                }
+            }
+        }
+        inputs
     }
 
     // --- handlers ---------------------------------------------------------------------------
@@ -745,6 +964,42 @@ impl State {
     }
 
     fn spec_step(&self, inv: &Invocation) -> Step {
+        // Re-entered by a revision: baseline the confirmed rev once (§5.1).
+        if inv.via == Some(crate::record::EdgeClass::Revision)
+            && !self
+                .window(inv)
+                .any(|r| matches!(r.payload, Payload::SpecBaselined(_)))
+            && let Some((rev, items)) = spec_latest(&self.records)
+            && let Some((from, digest)) = self.records.iter().rev().find_map(|r| match &r.payload {
+                Payload::SpecDeltaConfirmed(d) if d.rev == rev => {
+                    Some((r.seq, d.artifact_digest.clone()))
+                }
+                _ => None,
+            })
+        {
+            let artifact_path = self
+                .records
+                .iter()
+                .find_map(|r| match &r.payload {
+                    Payload::SpecBaselined(b) => Some(b.artifact_path.clone()),
+                    _ => None,
+                })
+                .unwrap_or_else(|| ".agent-flow/spec.md".to_owned());
+            return Step::Need(
+                Decision::Advance {
+                    node: inv.path.clone(),
+                    key: "baselined".to_owned(),
+                    to: String::new(),
+                },
+                Effect::Baseline {
+                    rev,
+                    from,
+                    artifact_path,
+                    artifact_digest: digest,
+                    items,
+                },
+            );
+        }
         match latest_seq(&self.records, |p| matches!(p, Payload::SpecBaselined(_))) {
             Some(seq) => Step::Emit {
                 key: "baselined",
@@ -793,20 +1048,7 @@ impl State {
         let spec_rev = self.bound_spec_rev(inv);
         // The plan the invocation is bound to: its `inputs`, else the latest
         // validated plan before it entered.
-        let bound_plan = inv
-            .inputs
-            .get("plan.validated")
-            .copied()
-            .unwrap_or_else(|| {
-                self.records
-                    .iter()
-                    .filter(|r| {
-                        r.seq < inv.entered && matches!(r.payload, Payload::PlanValidated(_))
-                    })
-                    .map(|r| r.seq)
-                    .max()
-                    .unwrap_or(0)
-            });
+        let bound_plan = self.bound_of(inv, "plan.validated");
         let validated = self
             .records
             .iter()
@@ -1500,6 +1742,7 @@ pub fn recorded_edge(record: &Record, from_path: &str) -> Option<EdgePlan> {
         class,
         collector: e.collector.clone(),
         round: e.round,
+        revision: e.revision,
         inputs: e.inputs.clone().into_iter().collect(),
     })
 }
@@ -1513,6 +1756,7 @@ pub fn same_edge(a: &EdgePlan, b: &EdgePlan) -> bool {
         && a.class == b.class
         && a.collector == b.collector
         && a.round == b.round
+        && a.revision == b.revision
 }
 
 /// The `edge.taken` payload of a plan (kit version stamped by the caller).
@@ -1532,6 +1776,9 @@ pub fn edge_payload(plan: &EdgePlan, kit_version: &str) -> Value {
     }
     if let Some(r) = plan.round {
         payload["round"] = serde_json::json!(r);
+    }
+    if let Some(k) = plan.revision {
+        payload["revision"] = serde_json::json!(k);
     }
     payload
 }

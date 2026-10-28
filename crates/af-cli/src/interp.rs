@@ -604,6 +604,24 @@ pub fn advance(
                 }
                 break;
             }
+            Effect::Baseline {
+                rev,
+                from,
+                artifact_path,
+                artifact_digest,
+                items,
+            } => {
+                // The re-entered spec node's baseline of the confirmed rev
+                // (R11 §5.1): the state fact `plan.requires` reads.
+                l.push(rec(
+                    "spec.baselined",
+                    json!({"rev": rev, "cause": "revision", "from": from,
+                           "artifact_path": artifact_path, "artifact_digest": artifact_digest,
+                           "items": items}),
+                    None,
+                    None,
+                ))?;
+            }
             Effect::Done {
                 invocation,
                 sha,
