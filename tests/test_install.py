@@ -965,6 +965,15 @@ ANDROID_DETECTION_CASES = {
     "ktor": ({"build.gradle.kts": 'plugins { id("io.ktor.plugin") version "3.2.0" }\n'}, False),
     "spring": ({"build.gradle.kts": 'plugins { id("org.springframework.boot") version "3.5.0" }\n'}, False),
     "commented-plugin": ({"build.gradle.kts": '// id("com.android.application")\nplugins { kotlin("jvm") }\n'}, False),
+    "block-commented-plugin": ({"build.gradle.kts": '/* id("com.android.application") */\nplugins { kotlin("jvm") }\n'}, False),
+    "trailing-comment": ({"build.gradle.kts": 'plugins { kotlin("jvm") } // com.android.application\n'}, False),
+    "plain-string": ({"build.gradle.kts": 'val note = "com.android.application"\nplugins { kotlin("jvm") }\n'}, False),
+    "id-suffix": ({"build.gradle.kts": 'plugins { id("com.android.applicationx") }\n'}, False),
+    "groovy-apply-plugin": ({"build.gradle": "apply plugin: 'com.android.library'\n"}, True),
+    "version-catalog-alias": ({"settings.gradle.kts": 'include(":app")\n',
+                               "app/build.gradle.kts": "plugins {\n    alias(libs.plugins.android.application)\n}\n",
+                               "gradle/libs.versions.toml": '[plugins]\nandroid-application = { id = "com.android.application", version.ref = "agp" }\n'},
+                              True),
 }
 
 

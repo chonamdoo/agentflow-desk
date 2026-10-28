@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -49,6 +51,7 @@ def _write_case(leader: Path, case: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(bytes.fromhex(hexed))
     for rel, target in case.get("symlinks", {}).items():
+        (leader / rel).parent.mkdir(parents=True, exist_ok=True)
         (leader / rel).symlink_to(target)
     if "exclude" in case:
         exclude = ih.common(leader) / "info" / "exclude"
@@ -67,6 +70,11 @@ def _detect(af_bin: Path, cwd: Path, home: Path, *args: str, extra_env: dict | N
 def _json(result: subprocess.CompletedProcess[str]) -> dict:
     assert result.returncode == 0, result.stdout + result.stderr
     return json.loads(result.stdout)
+
+
+def _expected_candidates(case: dict) -> list[dict]:
+    """The corpus leaves `error: null` implicit; the answer always carries the key (§32.8)."""
+    return [{"error": None, **c} for c in case["expect"]["candidates"]]
 
 
 def _expected_skipped(case: dict) -> list[dict]:
@@ -99,7 +107,8 @@ def test_stack_detect_writes_nothing_and_reports_signals_and_confidence(af_bin: 
     assert int(body["detect_rules_digest"], 16) >= 0
     by_root: dict[str, list[dict]] = {}
     for cand in body["candidates"]:
-        assert set(cand) - {"error"} == {"root", "profile", "signals", "confidence"}
+        assert set(cand) == {"root", "profile", "signals", "confidence", "error"}
+        assert (cand["error"] is None) == (cand["confidence"] != "error")
         assert cand["confidence"] in CONFIDENCE
         assert cand["signals"], cand
         for signal in cand["signals"]:
@@ -165,7 +174,8 @@ def test_stack_detect_fixture_corpus_matches_rules_digest(af_bin: Path, tmp_path
     body = _json(_detect(af_bin, leader, home, *args))
     assert body["detect_rules_digest"] == CORPUS["detect_rules_digest"]
     assert body["max_depth"] == case.get("max_depth", CORPUS["default_max_depth"])
-    assert body["candidates"] == case["expect"]["candidates"]
+    assert all("error" in c for c in body["candidates"]), "the `error` key is always present"
+    assert body["candidates"] == _expected_candidates(case)
     assert body["skipped"] == _expected_skipped(case)
 
 
@@ -253,7 +263,7 @@ def test_stack_detect_walks_the_checkout_of_the_working_directory(af_bin: Path, 
     (linked / "Package.swift").write_text("", "utf-8")
     body = _json(_detect(af_bin, linked, home, "--json"))
     assert body["candidates"] == [
-        {"root": ".", "profile": "ios", "confidence": "exact", "signals": [{"path": "Package.swift", "rule": "Package.swift"}]}
+        {"root": ".", "profile": "ios", "confidence": "exact", "signals": [{"path": "Package.swift", "rule": "Package.swift"}], "error": None}
     ]
 
 
@@ -293,3 +303,137 @@ def test_stack_detection_is_independent_of_host_adapter(af_bin: Path, tmp_path: 
         varied = _detect(af_bin, ci, home, "--json", extra_env={key: value})
         assert varied.returncode == 0, varied.stderr
         assert json.loads(varied.stdout) == plain, key
+
+
+DAMAGE_MANIFESTS = {
+    "Package.swift": ("Package.swift", {}),
+    "pyproject.toml": ("pyproject.toml", {}),
+    "tsconfig.json": ("tsconfig.json", {"package.json": "{}"}),
+    "package.json": ("package.json", {}),
+    "pubspec.yaml": ("pubspec.yaml", {}),
+    "build.gradle": ("gradle", {}),
+    "build.gradle.kts": ("gradle", {}),
+    "settings.gradle": ("gradle", {}),
+    "settings.gradle.kts": ("gradle", {}),
+    "pom.xml": ("pom.xml", {}),
+    "gradle/libs.versions.toml": ("gradle", {"build.gradle.kts": "plugins { alias(libs.plugins.android.application) }\n"}),
+}
+DAMAGE_KINDS = {
+    "dangling-symlink": "is a symbolic link (not followed)",
+    "symlink-to-a-regular-file": "is a symbolic link (not followed)",
+    "fifo": "is not a regular file",
+}
+
+
+@pytest.mark.parametrize("kind", sorted(DAMAGE_KINDS))
+@pytest.mark.parametrize("name", sorted(DAMAGE_MANIFESTS))
+def test_every_manifest_distinguishes_regular_absent_and_damaged(af_bin: Path, tmp_path: Path, name: str, kind: str):
+    """원장 해당 없음 — 설계 §32.8·R15 r1 §2.3(손상 신호 파일은 `error` 후보, 빈 결과·정상 신호 아님): presence 신호 포함 모든 매니페스트가 symlink·비정규 파일을 손상으로 낸다."""
+    rule, context = DAMAGE_MANIFESTS[name]
+    leader, home = _installed(af_bin, tmp_path)
+    _write_case(leader, {"files": {**context, "real-target": "{}\n"}})
+    target = leader / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if kind == "dangling-symlink":
+        target.symlink_to("missing-target")
+    elif kind == "symlink-to-a-regular-file":
+        target.symlink_to(os.path.relpath(leader / "real-target", target.parent))
+    else:
+        os.mkfifo(target)
+    body = _json(_detect(af_bin, leader, home, "--json"))
+    assert body["candidates"] == [{
+        "root": ".", "profile": None, "confidence": "error",
+        "signals": [{"path": name, "rule": rule}],
+        "error": f"{name}: {DAMAGE_KINDS[kind]}",
+    }]
+
+
+NOBODY = 65534
+
+
+def _drop_to_nobody() -> None:
+    os.setgroups([])
+    os.setgid(NOBODY)
+    os.setuid(NOBODY)
+
+
+def test_owned_platform_folders_are_excluded_before_the_walk(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.8(flutter·RN app root 소유 플랫폼 폴더는 `fixed`): 소유 폴더는 순회 전에 제외되어, 읽을 수 없어도 정상 후보와 `fixed` 보고가 나온다.
+
+    Root reads any directory, so as root the scenario runs as `nobody`
+    (uid 65534) in a world-readable scratch directory.
+    """
+    as_root = os.geteuid() == 0
+    base = Path(tempfile.mkdtemp(prefix="af-owned-", dir="/tmp")) if as_root else tmp_path
+    leader = base / "leader"
+    try:
+        base.chmod(0o755)
+        binary = ih.copy_binary(af_bin, base / "bin" / "af")
+        home = base / "home"
+        home.mkdir()
+        _write_case(leader, {"files": {
+            "pubspec.yaml": "name: app\ndependencies:\n  flutter:\n    sdk: flutter\n",
+            "android/app/build.gradle": "plugins { id 'com.android.application' }\n",
+            "ios/Runner/Info.plist": "<plist/>\n",
+        }})
+        if as_root:
+            for path in [base, *base.rglob("*")]:
+                os.lchown(path, NOBODY, NOBODY)
+        env = {**ih.env(home), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+
+        def run(*argv) -> subprocess.CompletedProcess[str]:
+            return subprocess.run([str(a) for a in argv], cwd=leader, env=env, capture_output=True, text=True,
+                                  timeout=60, check=False, preexec_fn=_drop_to_nobody if as_root else None)
+
+        for argv in (("git", "init", "-q", "-b", "main"),
+                     ("git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "--allow-empty", "-m", "i"),
+                     (binary, "install", "--ci")):
+            done = run(*argv)
+            assert done.returncode == 0, done.stdout + done.stderr
+        (leader / "android").chmod(0)
+        assert run("ls", leader / "android").returncode != 0, "the owned folder must be unreadable here"
+        result = run(binary, "stack", "detect", "--json")
+        assert result.returncode == 0, result.stdout + result.stderr
+        body = json.loads(result.stdout)
+        assert body["candidates"] == [{
+            "root": ".", "profile": "flutter", "confidence": "exact",
+            "signals": [{"path": "pubspec.yaml", "rule": "pubspec.yaml:flutter-sdk"}], "error": None,
+        }]
+        assert body["skipped"] == [AGENT_FLOW_SKIP, {"path": "android", "reason": "fixed"},
+                                   {"path": "ios", "reason": "fixed"}]
+    finally:
+        if (leader / "android").exists():
+            (leader / "android").chmod(0o755)
+        if as_root:
+            shutil.rmtree(base, ignore_errors=True)
+
+
+def test_a_failing_check_ignore_is_exit_1_never_an_empty_answer(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.8(IO·git 실패 rc 1): `git check-ignore`가 실패하면(손상 index) 빈 ignore 집합으로 읽지 않고 rc 1, stdout 없음."""
+    leader, home = _installed(af_bin, tmp_path)
+    _write_case(leader, {"files": {"pyproject.toml": "[project]\n", "web/package.json": "{}"}})
+    (ih.common(leader) / "index").write_bytes(b"not an index")
+    result = _detect(af_bin, leader, home, "--json")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert "check-ignore" in result.stderr
+
+
+def test_missing_git_pin_is_exit_2_and_path_is_never_searched(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.8·§13 (ii)(kit.json `toolchain.git` pin, PATH 탐색 없음 — pin 없으면 rc 2)."""
+    leader, home = _installed(af_bin, tmp_path)
+    _write_case(leader, {"files": {"pyproject.toml": "[project]\n"}})
+    kit = ih.kit_dir(leader) / "kit.json"
+    record = json.loads(kit.read_text("utf-8"))
+    record["toolchain"]["git"] = None
+    kit.write_text(json.dumps(record), "utf-8")
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    marker = tmp_path / "path-git-ran"
+    (fake / "git").write_text(f"#!/bin/sh\ntouch {marker}\nexit 0\n", "utf-8")
+    (fake / "git").chmod(0o755)
+    result = ih.run(af_bin, "stack", "detect", "--json", cwd=leader, home=home, path=f"{fake}:/usr/bin:/bin")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert result.stdout == ""
+    assert "toolchain.git" in result.stderr
+    assert not marker.exists()
