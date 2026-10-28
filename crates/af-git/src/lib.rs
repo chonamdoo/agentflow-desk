@@ -72,6 +72,31 @@ fn is_dir(path: &Path) -> bool {
     fs::metadata(path).is_ok_and(|m| m.is_dir())
 }
 
+/// Where a working directory sits in a repository: the checkout top (the
+/// directory holding `.git`), whether that checkout is a linked worktree
+/// (`.git` is a `gitdir:` file) and the canonical common dir.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Location {
+    pub top: PathBuf,
+    pub linked: bool,
+    pub common: PathBuf,
+}
+
+/// [`common_dir`] plus the checkout that holds `start`.
+pub fn locate(start: &Path) -> Result<Location, CommonDirError> {
+    let common = common_dir(start)?;
+    for dir in start.ancestors() {
+        if let Ok(meta) = fs::symlink_metadata(dir.join(".git")) {
+            return Ok(Location {
+                top: dir.to_path_buf(),
+                linked: meta.is_file(),
+                common,
+            });
+        }
+    }
+    Err(CommonDirError::NotARepository)
+}
+
 /// The git common dir for a process whose working directory is `start`
 /// (absolute), canonicalised.
 pub fn common_dir(start: &Path) -> Result<PathBuf, CommonDirError> {
@@ -148,6 +173,10 @@ mod tests {
         let expected = fs::canonicalize(leader.join(".git")).unwrap();
         assert_eq!(common_dir(&leader).unwrap(), expected);
         assert_eq!(common_dir(&linked.join("sub")).unwrap(), expected);
+        let at_leader = locate(&leader).unwrap();
+        assert!(!at_leader.linked && at_leader.top == leader);
+        let at_linked = locate(&linked.join("sub")).unwrap();
+        assert!(at_linked.linked && at_linked.top == linked && at_linked.common == expected);
         fs::remove_dir_all(root).unwrap();
     }
 

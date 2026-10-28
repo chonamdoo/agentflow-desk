@@ -31,8 +31,6 @@ def test_boundary_constants_dump_names_the_narrow_exemption_set(run_af):
     "args",
     (
         [],
-        ["install"],
-        ["status"],
         ["kit"],
         ["kit", "assets"],
         ["kit", "assets", "--list", "extra"],
@@ -41,10 +39,19 @@ def test_boundary_constants_dump_names_the_narrow_exemption_set(run_af):
         ["boundary", "--dump"],
     ),
 )
-def test_unknown_or_unimplemented_commands_are_usage_errors(run_af, tmp_path: Path, args):
-    """원장 해당 없음 — PR1 범위: 스텁 3개 밖의 명령은 rc 2, stdout 없음, 축약 인정 없음, 쓰기 0."""
-    result = run_af(*args)
+def test_unknown_or_unimplemented_commands_are_usage_errors(af_bin: Path, tmp_path: Path, args):
+    """원장 해당 없음 — PR1 범위: 스텁 3개 밖의 명령은 rc 2, stdout 없음, 축약 인정 없음, 쓰기 0.
+
+    Run inside an installed repository (design §14.1 v2.10.4: without one,
+    every non-recovery command is rc 2 before parsing), so the rc 2 here is
+    the usage error of the installed binary.
+    """
+    import install_helpers as ih
+
+    repo = ih.install_repo(af_bin, tmp_path / "repo")
+    before = ih.tree_state(tmp_path)
+    result = ih.run(af_bin, *args, cwd=repo, home=tmp_path)
     assert result.returncode == 2
     assert result.stdout == ""
-    assert result.stderr != ""
-    assert list(tmp_path.iterdir()) == []
+    assert "unknown or unsupported command" in result.stderr
+    assert ih.tree_state(tmp_path) == before

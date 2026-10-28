@@ -1,0 +1,1534 @@
+//! `af install` — the install transaction (packaging r1 §5.1; design §14.1
+//! and §32.6, v2.10.4; the order of the steps is the contract).
+//!
+//! 1 arguments → 2 target (§4.6) → lease + durable active-run judgement →
+//! existing installation (v1 refused; a damaged kit.json, journal or
+//! receipt stops with rc 2 unless `--recover` moves the damaged records to
+//! `kit/corrupt-<n>/` and reinstalls with every asset of unknown origin
+//! backed up first; an unfinished journal resumes the same generation) →
+//! plan (receipt dispositions, host registration merge, exclude rewrite —
+//! all validated before any write; an executable asset that differs from
+//! its record stops here; the toolchain probe runs last) → writes, each one
+//! preceded by a fsynced journal intent `{path, old_digest, new_digest}` and
+//! re-checked against the digest the plan read, through directory fds that
+//! never follow a symlink (journal → binary → links → profiles/skills/
+//! templates → host registration → entry link → exclude → gitconfig →
+//! receipt → kit.json = commit → journal `committed`) → self-verification →
+//! report.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use rustix::fs::{FlockOperation, OFlags, flock};
+use serde_json::{Map, Value, json};
+
+use crate::fsutil::{CHANGED, Root};
+use crate::kitjson::{Installed, KitRecord, Layout};
+use crate::records::{Journal, Receipt, Step};
+use crate::{
+    active, claude, exclude, fsutil, kitjson, launcher, skills, state_root, target, toolchain,
+};
+
+pub const USAGE: &str = "\
+usage: af install [--root <dir>] [--profile <id>]... [--hosts claude|none|auto] [--no-hooks] [--ci]
+                  [--toolchain <name>=<abs path>]... [--replace-managed-binary] [--recover]
+       af run install [same options]        af <dir> [same options]
+
+Installs agent-flow into the git checkout <dir> (default: the checkout of the
+working directory). A linked worktree is never installed: the leader
+installation is reused. Nothing is written while a run is active.
+--recover keeps damaged installation records under kit/corrupt-<n>/ and
+reinstalls, backing up every managed file of unknown origin first.
+";
+
+/// The stage-1b options: recognised, refused in this release.
+const LATER_OPTIONS: [&str; 4] = [
+    "--force-managed",
+    "--migrate-root-context",
+    "--remove-v1-registrations",
+    "--registration",
+];
+
+/// The controller-owned `GIT_CONFIG_GLOBAL` (design §7.2; #470).
+pub const GITCONFIG: &str = "\
+# agent-flow controller git configuration (managed by `af install`).
+# Used as GIT_CONFIG_GLOBAL for the controller's own git calls.
+[core]
+\tfsmonitor = false
+\thooksPath = /dev/null
+[advice]
+\tdetachedHead = false
+";
+
+/// Paths below the leader (the runtime root is `<leader>/.git/agent-flow`).
+pub const BINARY: &str = ".git/agent-flow/kit/bin/af";
+const KIT: &str = ".git/agent-flow/kit";
+const KIT_JSON: &str = ".git/agent-flow/kit/kit.json";
+const RECEIPT: &str = ".git/agent-flow/kit/kit-assets.json";
+pub const JOURNAL: &str = ".git/agent-flow/kit/install.journal.json";
+const GITCONFIG_PATH: &str = ".git/agent-flow/gitconfig";
+const EXCLUDE: &str = ".git/info/exclude";
+const ENTRY_TARGET: &str = "../../.agent-flow/skills/agent-flow";
+/// The write-ahead marker of an `install --recover` in progress.
+pub const RECOVER: &str = ".git/agent-flow/kit/recover.json";
+
+/// `recover.json`: the recovery generation and its archive, durable before
+/// the first record moves (§32.6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub generation: u64,
+    pub archive: String,
+    pub started: String,
+}
+
+impl Recovery {
+    pub fn parse(bytes: &[u8]) -> Result<Recovery, String> {
+        let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
+        let map = value.as_object().ok_or("not a JSON object")?;
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        if keys != ["archive", "generation", "started", "unknown_origin"] {
+            return Err("unexpected keys".to_owned());
+        }
+        let generation = map["generation"]
+            .as_u64()
+            .filter(|g| *g >= 1)
+            .ok_or("`generation` is not a positive integer")?;
+        let archive = map["archive"]
+            .as_str()
+            .filter(|a| {
+                a.strip_prefix("corrupt-")
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            })
+            .ok_or("`archive` is not corrupt-<n>")?
+            .to_owned();
+        if map["unknown_origin"] != Value::Bool(true) {
+            return Err("`unknown_origin` must be true".to_owned());
+        }
+        let started = map["started"]
+            .as_str()
+            .ok_or("`started` is not a string")?
+            .to_owned();
+        Ok(Recovery {
+            generation,
+            archive,
+            started,
+        })
+    }
+
+    pub fn to_value(&self) -> Value {
+        json!({"generation": self.generation, "archive": self.archive,
+               "started": self.started, "unknown_origin": true})
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Options {
+    pub root: Option<String>,
+    pub profiles: Vec<String>,
+    pub claude: bool,
+    pub hooks: bool,
+    pub ci: bool,
+    pub toolchain: BTreeMap<String, PathBuf>,
+    pub replace_binary: bool,
+    pub recover: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Parsed {
+    Help,
+    Run(Options),
+}
+
+fn value_of(
+    flag: &str,
+    inline: Option<&str>,
+    rest: &mut std::slice::Iter<'_, String>,
+) -> Result<String, String> {
+    let value = match inline {
+        Some(v) => Some(v.to_owned()),
+        None => rest.next().cloned(),
+    };
+    match value {
+        Some(v) if !v.is_empty() && !v.starts_with('-') => Ok(v),
+        _ => Err(format!("{flag} requires a value")),
+    }
+}
+
+/// Parse `install` arguments. `--help`/`-h` anywhere is a question, never
+/// an install, and wins over every other error (#187).
+pub fn parse(args: &[String]) -> Result<Parsed, String> {
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        return Ok(Parsed::Help);
+    }
+    let mut opts = Options {
+        claude: true,
+        hooks: true,
+        ..Options::default()
+    };
+    let mut hosts_given = false;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v)),
+            _ => (arg.as_str(), None),
+        };
+        match flag {
+            "--root" => {
+                if opts.root.is_some() {
+                    return Err("--root given twice".to_owned());
+                }
+                opts.root = Some(value_of(flag, inline, &mut iter)?);
+            }
+            "--profile" => opts.profiles.push(value_of(flag, inline, &mut iter)?),
+            "--hosts" => {
+                hosts_given = true;
+                opts.claude = match value_of(flag, inline, &mut iter)?.as_str() {
+                    "claude" | "auto" => true,
+                    "none" => false,
+                    other => {
+                        return Err(format!(
+                            "--hosts {other}: stage 1a supports `claude` and `none`"
+                        ));
+                    }
+                };
+            }
+            "--toolchain" => {
+                let value = value_of(flag, inline, &mut iter)?;
+                let (name, path) = value
+                    .split_once('=')
+                    .ok_or_else(|| format!("--toolchain {value}: expected <name>=<abs path>"))?;
+                let known = toolchain::TOOLCHAIN
+                    .iter()
+                    .chain(toolchain::PROVIDERS.iter())
+                    .any(|(n, _)| *n == name);
+                if !known {
+                    return Err(format!("--toolchain {name}: unknown tool"));
+                }
+                if !Path::new(path).is_absolute() {
+                    return Err(format!(
+                        "--toolchain {name}={path}: the path must be absolute"
+                    ));
+                }
+                opts.toolchain.insert(name.to_owned(), PathBuf::from(path));
+            }
+            "--no-hooks" if inline.is_none() => opts.hooks = false,
+            "--ci" if inline.is_none() => opts.ci = true,
+            "--replace-managed-binary" if inline.is_none() => opts.replace_binary = true,
+            "--recover" if inline.is_none() => opts.recover = true,
+            f if LATER_OPTIONS.contains(&f) => {
+                return Err(format!("{f} is not available in this release (stage 1b)"));
+            }
+            _ => return Err(format!("unknown argument: {arg}")),
+        }
+    }
+    if opts.ci && !hosts_given {
+        opts.claude = false;
+    }
+    Ok(Parsed::Run(opts))
+}
+
+/// stdout, stderr and the exit code of one install.
+#[derive(Debug, Default)]
+pub struct Outcome {
+    pub stdout: String,
+    pub stderr: String,
+    pub code: u8,
+}
+
+impl Outcome {
+    fn refuse(mut self, message: impl Into<String>) -> Outcome {
+        self.stderr
+            .push_str(&format!("af install: {}\n", message.into()));
+        self.code = 2;
+        self
+    }
+    fn fail(mut self, message: impl Into<String>) -> Outcome {
+        self.stderr
+            .push_str(&format!("af install: {}\n", message.into()));
+        self.code = 1;
+        self
+    }
+    fn say(&mut self, line: impl AsRef<str>) {
+        self.stdout.push_str(line.as_ref());
+        self.stdout.push('\n');
+    }
+    fn warn(&mut self, line: impl AsRef<str>) {
+        self.stderr
+            .push_str(&format!("af install: warning: {}\n", line.as_ref()));
+    }
+}
+
+/// What runs the install: the origin binary.
+pub struct Origin<'a> {
+    pub path: &'a Path,
+    pub bytes: &'a [u8],
+    pub version: &'a str,
+}
+
+pub fn target_triple() -> String {
+    let env = if cfg!(target_env = "musl") {
+        "musl"
+    } else {
+        "gnu"
+    };
+    format!(
+        "{}-unknown-{}-{env}",
+        std::env::consts::ARCH,
+        std::env::consts::OS
+    )
+}
+
+/// Build provenance embedded at build time (`build.rs`); absent = `null`.
+pub fn build_provenance() -> Value {
+    json!({
+        "commit": option_env!("AF_BUILD_COMMIT"),
+        "rustc": option_env!("AF_BUILD_RUSTC"),
+    })
+}
+
+/// The install lease: `<common>/agent-flow/install.lock`, created once and
+/// never unlinked; the held fd must still be the file at that path (G8).
+pub struct Lease {
+    _file: File,
+}
+
+fn take_lease(root: &Root, layout: &Layout) -> Result<Lease, String> {
+    root.ensure_dir(Path::new(".git/agent-flow"), 0o700)
+        .map_err(|e| format!("runtime root: {e}"))?;
+    let path = layout.lock();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::CLOEXEC).bits() as i32)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let held = file.metadata().map_err(|e| e.to_string())?;
+    if !held.is_file() || held.uid() != rustix::process::geteuid().as_raw() {
+        return Err(format!(
+            "{} is not a lock file owned by this user",
+            path.display()
+        ));
+    }
+    flock(&file, FlockOperation::NonBlockingLockExclusive).map_err(|_| {
+        "another install or run creation holds the install lease; retry when it finishes".to_owned()
+    })?;
+    let now = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+    if now.ino() != held.ino() || now.dev() != held.dev() {
+        return Err(format!(
+            "{} was replaced; refusing to install",
+            path.display()
+        ));
+    }
+    Ok(Lease { _file: file })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Disposition {
+    Write,
+    Upgrade { backup: bool },
+    Same,
+    UserModified { notify: bool },
+    Skip(String),
+}
+
+/// (digest the plan read, bytes to write, backup of unknown-origin bytes).
+type SettingsPlan = (Option<String>, Vec<u8>, Option<Vec<u8>>);
+
+struct Asset {
+    rel: String,
+    bytes: &'static [u8],
+    /// The digest the plan read (`None` = absent).
+    planned: Option<String>,
+    disposition: Disposition,
+}
+
+/// `git <args>` in the leader under the controller git environment.
+fn controller_git(git: &str, leader: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+    let gitconfig = leader.join(GITCONFIG_PATH);
+    let global = if gitconfig.is_file() {
+        gitconfig.to_string_lossy().into_owned()
+    } else {
+        "/dev/null".to_owned()
+    };
+    Command::new(git)
+        .args(args)
+        .current_dir(leader)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("LC_ALL", "C")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", global)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .output()
+}
+
+/// Backups live outside the mirrored trees (#157): `.agent-flow/backups/<generation>/…`.
+fn backup_path(generation: u64, rel: &str) -> String {
+    let inner = rel
+        .strip_prefix(".agent-flow/")
+        .or_else(|| rel.strip_prefix(".git/agent-flow/"))
+        .unwrap_or(rel);
+    format!(".agent-flow/backups/{generation}/{inner}")
+}
+
+/// The kit assets this install extracts below `.agent-flow/`.
+fn asset_set(profiles: &BTreeSet<String>) -> Vec<(String, &'static [u8])> {
+    let mut out = Vec::new();
+    for path in crate::asset_paths() {
+        let include = if let Some(rest) = path.strip_prefix("profiles/") {
+            rest.strip_suffix(".yaml")
+                .is_some_and(|id| profiles.contains(id))
+        } else {
+            path.starts_with("skills/") || path.starts_with("templates/")
+        };
+        if include {
+            let bytes = crate::asset_bytes(&path).expect("listed asset");
+            out.push((format!(".agent-flow/{path}"), bytes));
+        }
+    }
+    out
+}
+
+pub fn catalog_profiles() -> Vec<String> {
+    crate::asset_paths()
+        .iter()
+        .filter_map(|p| {
+            p.strip_prefix("profiles/")?
+                .strip_suffix(".yaml")
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+fn kit_skill_names() -> Vec<String> {
+    let mut names: Vec<String> = crate::asset_paths()
+        .iter()
+        .filter_map(|p| {
+            p.strip_prefix("skills/")?
+                .split('/')
+                .next()
+                .map(str::to_owned)
+        })
+        .collect();
+    names.dedup();
+    names
+}
+
+/// The install journal (`kit/install.journal.json`), strictly parsed.
+pub fn read_journal(layout: &Layout) -> Result<Option<Journal>, String> {
+    match fsutil::read_regular(&layout.journal()) {
+        Ok(None) => Ok(None),
+        Ok(Some(bytes)) => Journal::parse(&bytes)
+            .map(Some)
+            .map_err(|e| format!("install.journal.json: {e}")),
+        Err(e) => Err(format!("install.journal.json: {e}")),
+    }
+}
+
+/// The receipt (`kit/kit-assets.json`), strictly parsed.
+pub fn read_receipt(layout: &Layout) -> Result<Option<Receipt>, String> {
+    match fsutil::read_regular(&layout.receipt()) {
+        Ok(None) => Ok(None),
+        Ok(Some(bytes)) => Receipt::parse(&bytes)
+            .map(Some)
+            .map_err(|e| format!("kit-assets.json: {e}")),
+        Err(e) => Err(format!("kit-assets.json: {e}")),
+    }
+}
+
+/// Semver-ish ordering of `a.b.c[-pre]` (a pre-release sorts below its release).
+pub fn version_key(version: &str) -> Option<(Vec<u64>, bool, String)> {
+    let (core, pre) = match version.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (version, None),
+    };
+    let numbers: Option<Vec<u64>> = core.split('.').map(|n| n.parse().ok()).collect();
+    let numbers = numbers.filter(|n| n.len() == 3)?;
+    Some((numbers, pre.is_none(), pre.unwrap_or("").to_owned()))
+}
+
+struct Writer<'a> {
+    root: &'a Root,
+    journal: Journal,
+}
+
+impl Writer<'_> {
+    fn save_journal(&self) -> io::Result<()> {
+        self.root.write(
+            Path::new(JOURNAL),
+            &fsutil::json_bytes(&self.journal.to_value()),
+            0o600,
+        )
+    }
+
+    /// Write-ahead: the intent is fsynced before the write; the write
+    /// re-checks the bytes the plan read (`expect`).
+    fn write(
+        &mut self,
+        rel: &str,
+        bytes: &[u8],
+        mode: u32,
+        expect: Option<Option<&str>>,
+    ) -> io::Result<()> {
+        let old = match expect {
+            Some(planned) => planned.map(str::to_owned),
+            None => self
+                .root
+                .read(Path::new(rel))
+                .ok()
+                .flatten()
+                .map(|b| fsutil::sha256_hex(&b)),
+        };
+        self.journal.steps.push(Step {
+            path: rel.to_owned(),
+            old_digest: old,
+            new_digest: fsutil::sha256_hex(bytes),
+        });
+        self.save_journal()?;
+        self.root.write_checked(Path::new(rel), bytes, mode, expect)
+    }
+
+    /// Keep `bytes` under `rel` without overwriting an earlier backup: the
+    /// same bytes already there are reused, different bytes get `.<k>`.
+    fn backup(&mut self, rel: &str, bytes: &[u8], mode: u32) -> io::Result<String> {
+        let mut candidate = rel.to_owned();
+        let mut k = 1;
+        loop {
+            match self.root.read(Path::new(&candidate))? {
+                None => {
+                    self.write(&candidate, bytes, mode, Some(None))?;
+                    return Ok(candidate);
+                }
+                Some(existing) if existing == bytes => return Ok(candidate),
+                Some(_) => {
+                    candidate = format!("{rel}.{k}");
+                    k += 1;
+                }
+            }
+        }
+    }
+
+    fn symlink(&mut self, target: &Path, rel: &str) -> io::Result<()> {
+        self.journal.steps.push(Step {
+            path: rel.to_owned(),
+            old_digest: None,
+            new_digest: fsutil::sha256_hex(target.as_os_str().as_encoded_bytes()),
+        });
+        self.save_journal()?;
+        self.root.symlink(target, Path::new(rel))
+    }
+}
+
+/// Run one install. `cwd` is the caller's working directory.
+pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origin<'_>) -> Outcome {
+    let mut out = Outcome::default();
+    let home = state_root::home(env);
+    if let Err(e) = state_root::state_root(env) {
+        out.warn(format!("{e} (needed by `af start`, not by install)"));
+    }
+    let target = match target::resolve(opts.root.as_deref(), cwd, home.as_deref().ok()) {
+        Ok(t) => t,
+        Err(e) => return out.refuse(e),
+    };
+    let (leader, common) = match target {
+        target::Target::Linked { leader, common, .. } => {
+            return match kitjson::read(&Layout::new(&leader, &common)) {
+                Installed::Present(_) => {
+                    out.say(format!("worktree install skipped: {}", leader.display()));
+                    out
+                }
+                _ => out.refuse(format!(
+                    "install from the leader checkout: {}",
+                    leader.display()
+                )),
+            };
+        }
+        target::Target::Leader { leader, common } => (leader, common),
+    };
+    let layout = Layout::new(&leader, &common);
+    match std::fs::symlink_metadata(layout.agent_flow()) {
+        Ok(m) if !m.is_dir() => {
+            return out.refuse(".agent-flow is not a directory (symlink or file)");
+        }
+        _ => {}
+    }
+    if std::fs::symlink_metadata(layout.v1_kit_json()).is_ok() {
+        return out.refuse(
+            "a v1 installation (.agent-flow/kit.json) is present; this release installs only into \
+             projects without a v1 kit — nothing was written",
+        );
+    }
+    let catalog = catalog_profiles();
+    for id in &opts.profiles {
+        if !catalog.contains(id) {
+            return out.refuse(format!(
+                "unknown profile `{id}`; built-in profiles: {}",
+                catalog.join(", ")
+            ));
+        }
+    }
+    let root = match Root::open(&leader) {
+        Ok(r) => r,
+        Err(e) => return out.refuse(format!("{}: {e}", leader.display())),
+    };
+
+    // Lease and durable active-run judgement (G8·G9).
+    let _lease = match take_lease(&root, &layout) {
+        Ok(l) => l,
+        Err(e) => return out.refuse(e),
+    };
+    let runs = match active::runs(&leader, &layout.runtime()) {
+        Ok(r) => r,
+        Err(e) => return out.refuse(format!("cannot judge active runs: {e}")),
+    };
+    let busy: Vec<&active::RunState> = runs.iter().filter(|r| r.active()).collect();
+    if !busy.is_empty() {
+        let mut out = out;
+        for run in &busy {
+            out.stderr.push_str(&format!(
+                "af install: active run {} ({}) — let it finish or `af abort --run {}` first \
+                 (a lost claim is not an ended run)\n",
+                run.run,
+                run.why(),
+                run.run
+            ));
+        }
+        return out.refuse("nothing was written");
+    }
+
+    // Staging files of a killed install, under the lease (§32.6 v2.10.4):
+    // only `.<name>.af-staging.<pid>.<n>` below the directories install writes.
+    let mut swept = Vec::new();
+    for rel in [".agent-flow", ".claude", ".git/agent-flow/kit", ".git/info"] {
+        match root.sweep_staging(Path::new(rel)) {
+            Ok(names) => swept.extend(names),
+            Err(e) => return out.fail(format!("cannot clean staging leftovers under {rel}: {e}")),
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(layout.runtime()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if fsutil::is_staging_name(&name) && entry.file_type().is_ok_and(|t| !t.is_dir()) {
+                let rel = Path::new(".git/agent-flow").join(&name);
+                if let Err(e) = root.remove(&rel) {
+                    return out.fail(format!("cannot clean {}: {e}", rel.display()));
+                }
+                swept.push(rel.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    // The existing installation records (strict; damage is never empty).
+    let mut damaged: Vec<String> = Vec::new();
+    let mut previous = match kitjson::read(&layout) {
+        Installed::Missing => None,
+        Installed::Present(record) => Some(record),
+        Installed::Damaged(e) => {
+            damaged.push(e);
+            None
+        }
+    };
+    let mut journal = read_journal(&layout).unwrap_or_else(|e| {
+        damaged.push(e);
+        None
+    });
+    let mut receipt = read_receipt(&layout).unwrap_or_else(|e| {
+        damaged.push(e);
+        None
+    });
+    // A recovery in progress (write-ahead marker, §32.6 v2.10.4).
+    let recovery = match root.read(Path::new(RECOVER)) {
+        Ok(None) => None,
+        Ok(Some(bytes)) => match Recovery::parse(&bytes) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                damaged.push(format!("recover.json: {e}"));
+                None
+            }
+        },
+        Err(e) => {
+            damaged.push(format!("recover.json: {e}"));
+            None
+        }
+    };
+    // A recovery whose generation already committed only lacks its cleanup.
+    let recovery = recovery.filter(|r| {
+        let committed = previous
+            .as_ref()
+            .is_some_and(|p| p.generation() == r.generation)
+            && journal
+                .as_ref()
+                .is_some_and(|j| j.committed && j.generation == r.generation);
+        if committed {
+            let _ = root.remove(Path::new(RECOVER));
+        }
+        !committed
+    });
+    if !opts.recover && (recovery.is_some() || !damaged.is_empty()) {
+        let why = match &recovery {
+            Some(r) => format!("a recovery (generation {}) did not finish", r.generation),
+            None => format!(
+                "the installation records are damaged ({})",
+                damaged.join("; ")
+            ),
+        };
+        return out.refuse(format!(
+            "{why} — nothing was written; run `af install --recover` to keep damaged records under \
+             kit/corrupt-<n>/ and reinstall (abort active runs first)"
+        ));
+    }
+    let mut recovered_generation = None;
+    if opts.recover && (recovery.is_some() || !damaged.is_empty()) {
+        let recovery = match recovery {
+            Some(r) => r,
+            None => {
+                let mut n = 1;
+                while std::fs::symlink_metadata(leader.join(format!("{KIT}/corrupt-{n}"))).is_ok() {
+                    n += 1;
+                }
+                let known = [
+                    previous.as_ref().map(KitRecord::generation),
+                    journal.as_ref().map(|j| j.generation),
+                    receipt.as_ref().map(|r| r.generation),
+                ];
+                let r = Recovery {
+                    generation: known.iter().flatten().max().copied().unwrap_or(0) + 1,
+                    archive: format!("corrupt-{n}"),
+                    started: fsutil::now_rfc3339(),
+                };
+                // Write-ahead: the recovery context is durable before any move.
+                if let Err(e) = root.ensure_dir(Path::new(KIT), 0o700).and_then(|()| {
+                    root.write(
+                        Path::new(RECOVER),
+                        &fsutil::json_bytes(&r.to_value()),
+                        0o600,
+                    )
+                }) {
+                    return out.fail(format!("cannot record the recovery: {e}"));
+                }
+                r
+            }
+        };
+        // Damaged records still in place join the same archive (resume-safe).
+        let still_damaged = |rel: &str| match rel {
+            KIT_JSON => matches!(kitjson::read(&layout), Installed::Damaged(_)),
+            JOURNAL => read_journal(&layout).is_err(),
+            _ => read_receipt(&layout).is_err(),
+        };
+        let archive = Path::new(KIT).join(&recovery.archive);
+        for rel in [KIT_JSON, JOURNAL, RECEIPT] {
+            if std::fs::symlink_metadata(leader.join(rel)).is_err() {
+                continue;
+            }
+            // A record written by this recovery's own install is kept.
+            let ours = match rel {
+                KIT_JSON => false,
+                JOURNAL => journal
+                    .as_ref()
+                    .is_some_and(|j| !j.committed && j.generation == recovery.generation),
+                _ => receipt
+                    .as_ref()
+                    .is_some_and(|r| r.generation == recovery.generation),
+            };
+            if ours && !still_damaged(rel) {
+                continue;
+            }
+            let name = Path::new(rel)
+                .file_name()
+                .expect("record names")
+                .to_string_lossy();
+            let mut to = archive.join(name.as_ref());
+            let mut k = 1;
+            while std::fs::symlink_metadata(leader.join(&to)).is_ok() {
+                to = archive.join(format!("{name}.{k}"));
+                k += 1;
+            }
+            if let Err(e) = root.rename(Path::new(rel), &to) {
+                return out.fail(format!("cannot move {rel} aside: {e}"));
+            }
+            out.say(format!("recovered: {rel} -> {}", to.display()));
+        }
+        previous = None;
+        if !journal
+            .as_ref()
+            .is_some_and(|j| !j.committed && j.generation == recovery.generation)
+        {
+            journal = None;
+        }
+        if !receipt
+            .as_ref()
+            .is_some_and(|r| r.generation == recovery.generation)
+        {
+            receipt = None;
+        }
+        recovered_generation = Some(recovery.generation);
+    }
+    let receipt = receipt.unwrap_or_default();
+    // The generation this install must have; an unfinished journal is a
+    // resumable intent only when it is that generation (§32.6: forged or
+    // stale intents never prove ownership).
+    let generation = match (recovered_generation, &previous) {
+        (Some(g), _) => g,
+        (None, Some(p)) => p.generation() + 1,
+        (None, None) => 1,
+    };
+    let resumed = journal.filter(|j| !j.committed);
+    if let Some(j) = &resumed
+        && j.generation != generation
+    {
+        out.say(format!(
+            "ignoring an unfinished journal of generation {} (this install is generation \
+             {generation}); its intents prove nothing",
+            j.generation
+        ));
+    }
+    let resumed = resumed.filter(|j| j.generation == generation);
+    // Only the kit-owned binary uses intents as ownership proof; editable
+    // assets are judged by the receipt alone (an intent whose new bytes are
+    // this origin's asset is already `Same`).
+    let binary_intent = |digest: Option<&str>| {
+        resumed
+            .as_ref()
+            .is_some_and(|j| j.accepted(BINARY).iter().any(|d| d.as_deref() == digest))
+    };
+
+    // Plan: the executable asset first (G10 — stop before any write).
+    let origin_digest = fsutil::sha256_hex(origin.bytes);
+    let unknown_origin = opts.recover && recovered_generation.is_some();
+    let (binary_current, binary_unreadable) = match root.read(Path::new(BINARY)) {
+        Ok(b) => (b, false),
+        Err(_) => (None, true),
+    };
+    let binary_planned = binary_current.as_deref().map(fsutil::sha256_hex);
+    // Owner and mode are part of the binary's integrity (verify_binary).
+    let binary_bad_meta = std::fs::symlink_metadata(layout.binary()).is_ok_and(|m| {
+        !m.is_file() || m.uid() != rustix::process::geteuid().as_raw() || m.mode() & 0o022 != 0
+    });
+    let mut binary_backup: Option<Vec<u8>> = None;
+    if binary_unreadable || binary_current.is_some() {
+        let recorded = previous.as_ref().map(|p| p.binary_sha256().to_owned());
+        let digest = binary_planned.as_deref();
+        let trusted = !binary_unreadable
+            && !binary_bad_meta
+            && (recorded.as_deref() == digest
+                || binary_intent(digest)
+                || digest == Some(origin_digest.as_str()));
+        if !trusted {
+            if !(opts.replace_binary || opts.recover) {
+                return out.refuse(format!(
+                    "managed binary differs from the record: {} — nothing was written \
+                     (pass --recover or --replace-managed-binary to back it up and restore the \
+                     trusted bytes and mode)",
+                    layout.binary().display()
+                ));
+            }
+            if binary_unreadable {
+                return out.refuse(format!(
+                    "{} is not a regular file; nothing was written",
+                    layout.binary().display()
+                ));
+            }
+            if binary_current.as_deref() != Some(origin.bytes) {
+                binary_backup = binary_current.clone();
+            }
+        }
+    }
+
+    // The controller git (host toolchain) for the tracked-file check.
+    let mut roots = vec![leader.clone(), layout.runtime()];
+    roots.extend(toolchain::registered_worktrees(&common));
+    if let Ok(state) = state_root::state_root(env) {
+        let worktrees = state.join("worktrees");
+        roots.push(std::fs::canonicalize(&worktrees).unwrap_or(worktrees));
+    }
+    let excluded = toolchain::Excluded { roots };
+    let path_var = env.path.clone();
+    let git_pin = match toolchain::probe(
+        &toolchain::TOOLCHAIN[..1],
+        path_var.as_deref(),
+        &opts.toolchain,
+        &excluded,
+    ) {
+        Ok(v) => v,
+        Err(e) => return out.refuse(e),
+    };
+    let git = git_pin
+        .get("git")
+        .and_then(|g| g.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+
+    // Profiles: generic always, the requested ones, and those installed before.
+    let mut profiles: BTreeSet<String> = ["generic".to_owned()].into();
+    profiles.extend(opts.profiles.iter().cloned());
+    for rel in receipt.files.keys() {
+        if let Some(id) = rel
+            .strip_prefix(".agent-flow/profiles/")
+            .and_then(|r| r.strip_suffix(".yaml"))
+            && catalog.iter().any(|c| c == id)
+        {
+            profiles.insert(id.to_owned());
+        }
+    }
+    let (selected, selected_by) = match (opts.profiles.first(), &previous) {
+        (Some(p), _) => (p.clone(), "explicit".to_owned()),
+        (None, Some(prev)) => (
+            prev.str_at("profile", "selected")
+                .unwrap_or("generic")
+                .to_owned(),
+            prev.str_at("profile", "selected_by")
+                .unwrap_or("fallback")
+                .to_owned(),
+        ),
+        (None, None) => ("generic".to_owned(), "fallback".to_owned()),
+    };
+
+    let mut assets: Vec<Asset> = Vec::new();
+    for (rel, bytes) in asset_set(&profiles) {
+        let mut planned = None;
+        let disposition = if fsutil::unsafe_component(&leader, Path::new(&rel)).is_some() {
+            Disposition::Skip("symlinked path".to_owned())
+        } else {
+            match root.read(Path::new(&rel)) {
+                Err(_) => Disposition::Skip("not a regular file".to_owned()),
+                Ok(None) => Disposition::Write,
+                Ok(Some(current)) => {
+                    let digest = fsutil::sha256_hex(&current);
+                    planned = Some(digest.clone());
+                    let recorded = receipt.files.get(&rel);
+                    if current == bytes {
+                        Disposition::Same
+                    } else if recorded == Some(&digest) {
+                        // Ours: the receipt names exactly these bytes.
+                        Disposition::Upgrade { backup: false }
+                    } else if recorded.is_some() {
+                        Disposition::UserModified {
+                            notify: receipt.notified.get(&rel) != Some(&digest),
+                        }
+                    } else {
+                        Disposition::Upgrade { backup: true }
+                    }
+                }
+            }
+        };
+        assets.push(Asset {
+            rel,
+            bytes,
+            planned,
+            disposition,
+        });
+    }
+
+    // Host registration plan (U2: machine-local, untracked regular file).
+    let binary_path = layout.binary();
+    let mut settings_plan: Option<SettingsPlan> = None;
+    let mut entry_plan: Option<bool> = None;
+    let mut host_patterns: Vec<&str> = Vec::new();
+    if opts.claude {
+        if std::fs::symlink_metadata(leader.join(".claude")).is_ok_and(|m| !m.is_dir()) {
+            return out.refuse(
+                ".claude is a symlink or not a directory; host registration must stay machine-local",
+            );
+        }
+        let existing_bytes = match root.read(Path::new(claude::SETTINGS)) {
+            Ok(b) => b,
+            Err(e) => {
+                return out.refuse(format!(
+                    "{}: {e} (symlink or special file); nothing was written",
+                    claude::SETTINGS
+                ));
+            }
+        };
+        let existing = match &existing_bytes {
+            None => None,
+            Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    return out.refuse(format!(
+                        "{}: not JSON ({e}); nothing was written",
+                        claude::SETTINGS
+                    ));
+                }
+            },
+        };
+        if existing_bytes.is_some() {
+            let Some(git) = git.as_deref() else {
+                return out.refuse("git was not found; cannot check that host files are untracked");
+            };
+            match controller_git(
+                git,
+                &leader,
+                &["ls-files", "--error-unmatch", "--", claude::SETTINGS],
+            ) {
+                Ok(o) if o.status.success() => {
+                    return out.refuse(format!(
+                        "{} is tracked by git; host registration must stay machine-local",
+                        claude::SETTINGS
+                    ));
+                }
+                Ok(_) => {}
+                Err(e) => return out.refuse(format!("git: {e}")),
+            }
+        }
+        let merged = match claude::merge(existing, &binary_path, opts.hooks) {
+            Ok(v) => v,
+            Err(e) => return out.refuse(format!("{e}; nothing was written")),
+        };
+        let mut bytes = serde_json::to_vec_pretty(&merged).expect("JSON serialises");
+        bytes.push(b'\n');
+        let planned = existing_bytes.as_deref().map(fsutil::sha256_hex);
+        let backup = (unknown_origin
+            && existing_bytes
+                .as_deref()
+                .is_some_and(|b| b != bytes.as_slice()))
+        .then(|| existing_bytes.clone().unwrap_or_default());
+        settings_plan = Some((planned, bytes, backup));
+        host_patterns.push("/.claude/settings.local.json");
+        if fsutil::unsafe_component(&leader, Path::new(".claude/skills")).is_some() {
+            entry_plan = None;
+        } else {
+            let entry = leader.join(claude::ENTRY_LINK);
+            match std::fs::symlink_metadata(&entry) {
+                Ok(m)
+                    if m.file_type().is_symlink()
+                        && std::fs::read_link(&entry).ok().as_deref()
+                            == Some(Path::new(ENTRY_TARGET)) =>
+                {
+                    entry_plan = Some(false);
+                    host_patterns.push("/.claude/skills/agent-flow");
+                }
+                Ok(_) => entry_plan = None,
+                Err(_) => {
+                    entry_plan = Some(true);
+                    host_patterns.push("/.claude/skills/agent-flow");
+                }
+            }
+        }
+    }
+    let exclude_existing = match root.read(Path::new(EXCLUDE)) {
+        Ok(b) => b,
+        Err(e) => return out.refuse(format!("{EXCLUDE}: {e}; nothing was written")),
+    };
+    let exclude_planned = exclude_existing.as_deref().map(fsutil::sha256_hex);
+    let exclude_new = match exclude::rewrite(
+        exclude_existing.as_deref().unwrap_or_default(),
+        &host_patterns,
+    ) {
+        Ok(b) => b,
+        Err(e) => return out.refuse(format!("{e}; nothing was written")),
+    };
+
+    // The rest of the toolchain and the providers (the last plan step).
+    let tools = match toolchain::probe(
+        &toolchain::TOOLCHAIN,
+        path_var.as_deref(),
+        &opts.toolchain,
+        &excluded,
+    ) {
+        Ok(v) => v,
+        Err(e) => return out.refuse(e),
+    };
+    let providers = match toolchain::probe(
+        &toolchain::PROVIDERS,
+        path_var.as_deref(),
+        &opts.toolchain,
+        &excluded,
+    ) {
+        Ok(v) => v,
+        Err(e) => return out.refuse(e),
+    };
+
+    // Writes (write-ahead journal; kit.json is the commit point).
+    let mut lines: Vec<String> = swept
+        .iter()
+        .map(|p| format!("removed staging leftover: {p}"))
+        .collect();
+    if resumed.is_some() {
+        lines.push(format!("resuming install generation {generation}"));
+    }
+    let now = fsutil::now_rfc3339();
+    let mut writer = Writer {
+        root: &root,
+        journal: Journal {
+            generation,
+            committed: false,
+            started: resumed
+                .as_ref()
+                .map_or_else(|| now.clone(), |j| j.started.clone()),
+            steps: resumed
+                .as_ref()
+                .map(|j| j.steps.clone())
+                .unwrap_or_default(),
+        },
+    };
+    let mut notified = BTreeMap::new();
+    let mut links = Vec::new();
+    let mut registrations = Map::new();
+    let result = (|| -> io::Result<()> {
+        root.ensure_dir(Path::new(".git/agent-flow/kit/bin"), 0o700)?;
+        writer.save_journal()?;
+
+        if let Some(old) = &binary_backup {
+            let rel = writer.backup(&backup_path(generation, BINARY), old, 0o644)?;
+            lines.push(format!("backup: {rel}"));
+        }
+        // Same bytes but a wrong owner or mode is rewritten too (verify_binary).
+        if binary_current.as_deref() != Some(origin.bytes) || binary_bad_meta {
+            writer.write(BINARY, origin.bytes, 0o755, Some(binary_planned.as_deref()))?;
+        }
+
+        root.ensure_dir(Path::new(".agent-flow/bin"), 0o755)?;
+        for name in ["af", "agent-flow"] {
+            let rel = format!(".agent-flow/bin/{name}");
+            let link = leader.join(&rel);
+            match std::fs::symlink_metadata(&link) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    if std::fs::read_link(&link).ok().as_deref() != Some(binary_path.as_path()) {
+                        writer.symlink(&binary_path, &rel)?;
+                    }
+                }
+                Ok(m) if m.is_file() => {
+                    let old = root.read(Path::new(&rel))?.unwrap_or_default();
+                    let backup = writer.backup(&backup_path(generation, &rel), &old, 0o644)?;
+                    lines.push(format!("backup: {backup}"));
+                    writer.symlink(&binary_path, &rel)?;
+                }
+                Ok(_) => {
+                    lines.push(format!("skipped (not managed): {rel}"));
+                    continue;
+                }
+                Err(_) => writer.symlink(&binary_path, &rel)?,
+            }
+            links.push(link.to_string_lossy().into_owned());
+        }
+
+        for asset in &assets {
+            match &asset.disposition {
+                Disposition::Write | Disposition::Upgrade { .. } => {
+                    if let Disposition::Upgrade { backup: true } = asset.disposition {
+                        let old = root.read(Path::new(&asset.rel))?.unwrap_or_default();
+                        if asset.planned.as_deref() != Some(fsutil::sha256_hex(&old).as_str()) {
+                            return Err(io::Error::other(format!("{}: {CHANGED}", asset.rel)));
+                        }
+                        let backup =
+                            writer.backup(&backup_path(generation, &asset.rel), &old, 0o644)?;
+                        lines.push(format!("backup: {backup}"));
+                    }
+                    writer.write(
+                        &asset.rel,
+                        asset.bytes,
+                        0o644,
+                        Some(asset.planned.as_deref()),
+                    )?;
+                    lines.push(match asset.disposition {
+                        Disposition::Write => format!("wrote: {}", asset.rel),
+                        _ => format!("upgraded: {}", asset.rel),
+                    });
+                }
+                Disposition::Same => {}
+                Disposition::UserModified { notify } => {
+                    let digest = asset.planned.clone().unwrap_or_default();
+                    if *notify {
+                        lines.push(format!("skipped (user-modified): {}", asset.rel));
+                    }
+                    notified.insert(asset.rel.clone(), digest);
+                }
+                Disposition::Skip(why) => lines.push(format!("skipped ({why}): {}", asset.rel)),
+            }
+        }
+        if fsutil::unsafe_component(&leader, Path::new(skills::INDEX)).is_none()
+            && std::fs::symlink_metadata(leader.join(".agent-flow/skills"))
+                .is_ok_and(|m| m.is_dir())
+        {
+            let index = skills::build(&leader, &kit_skill_names());
+            writer.write(skills::INDEX, &fsutil::json_bytes(&index), 0o644, None)?;
+        }
+
+        // Host registration and the entry link.
+        if let Some((planned, bytes, backup)) = &settings_plan {
+            if let Some(old) = backup {
+                let rel = writer.backup(
+                    &format!(".agent-flow/backups/{generation}/host/{}", claude::SETTINGS),
+                    old,
+                    0o600,
+                )?;
+                lines.push(format!("backup: {rel}"));
+            }
+            if planned.as_deref() != Some(fsutil::sha256_hex(bytes).as_str()) {
+                root.ensure_dir(Path::new(".claude"), 0o755)?;
+                writer.write(claude::SETTINGS, bytes, 0o644, Some(planned.as_deref()))?;
+            }
+            let merged: Value = serde_json::from_slice(bytes).expect("planned JSON");
+            let projection = claude::managed_projection(&merged, &binary_path);
+            registrations.insert(
+                "claude".to_owned(),
+                json!({"file": claude::SETTINGS, "digest": claude::projection_digest(&projection)}),
+            );
+            match entry_plan {
+                Some(true) => writer.symlink(Path::new(ENTRY_TARGET), claude::ENTRY_LINK)?,
+                Some(false) => {}
+                None if fsutil::unsafe_component(&leader, Path::new(".claude/skills"))
+                    .is_some() =>
+                {
+                    lines.push(format!("skipped (symlinked path): {}", claude::ENTRY_LINK));
+                }
+                None => lines.push(format!("skipped (not managed): {}", claude::ENTRY_LINK)),
+            }
+        }
+
+        // Exclude block and the controller gitconfig.
+        if exclude_existing.as_deref() != Some(exclude_new.as_slice()) {
+            root.ensure_dir(Path::new(".git/info"), 0o755)?;
+            writer.write(
+                EXCLUDE,
+                &exclude_new,
+                0o644,
+                Some(exclude_planned.as_deref()),
+            )?;
+        }
+        writer.write(GITCONFIG_PATH, GITCONFIG.as_bytes(), 0o600, None)?;
+
+        // Receipt (gen N), then kit.json (gen N) = commit.
+        let mut files = receipt.files.clone();
+        for asset in &assets {
+            match asset.disposition {
+                Disposition::Write | Disposition::Upgrade { .. } | Disposition::Same => {
+                    files.insert(asset.rel.clone(), fsutil::sha256_hex(asset.bytes));
+                }
+                Disposition::UserModified { .. } | Disposition::Skip(_) => {}
+            }
+        }
+        let next_receipt = Receipt {
+            generation,
+            files,
+            notified: notified.clone(),
+        };
+        writer.write(
+            RECEIPT,
+            &fsutil::json_bytes(&next_receipt.to_value()),
+            0o600,
+            None,
+        )?;
+
+        let installed_at = previous
+            .as_ref()
+            .and_then(|p| {
+                p.value
+                    .get("installed_at")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| now.clone());
+        let installed: Vec<String> = profiles
+            .iter()
+            .filter(|id| {
+                leader
+                    .join(format!(".agent-flow/profiles/{id}.yaml"))
+                    .is_file()
+            })
+            .cloned()
+            .collect();
+        let mut pins = Map::new();
+        for path in crate::asset_paths() {
+            if path == "pricing.json" || path.starts_with("schemas/") {
+                let bytes = crate::asset_bytes(&path).expect("listed asset");
+                pins.insert(path.clone(), Value::String(fsutil::sha256_hex(bytes)));
+            }
+        }
+        let record = json!({
+            "schema": kitjson::SCHEMA,
+            "generation": generation,
+            "kit": {
+                "name": "agent-flow",
+                "version": origin.version,
+                "target": target_triple(),
+                "artifact_digest": origin_digest,
+                "build": build_provenance(),
+            },
+            "kit_origin": {
+                "kind": kitjson::origin_kind(origin.path),
+                "path": origin.path.to_string_lossy(),
+                "version": origin.version,
+                "sha256": origin_digest,
+            },
+            "root": {"leader": leader.to_string_lossy(), "common_dir": common.to_string_lossy()},
+            "installed_at": installed_at,
+            "updated_at": now,
+            "profile": {"selected": selected, "selected_by": selected_by, "installed": installed},
+            "hooks": {"enabled": opts.hooks && opts.claude, "hosts": if opts.claude { vec!["claude"] } else { vec![] }},
+            "managed_hooks": claude::managed_hooks_record(opts.hooks && opts.claude),
+            "host_registrations": Value::Object(registrations.clone()),
+            "binary": {
+                "path": binary_path.to_string_lossy(),
+                "sha256": origin_digest,
+                "size": origin.bytes.len(),
+                "links": links,
+            },
+            "git_config_global_digest": fsutil::sha256_hex(GITCONFIG.as_bytes()),
+            "toolchain": tools,
+            "providers": providers,
+            "asset_pins": pins,
+            "root_context": "opt-in",
+        });
+        // The commit only records a binary that passes the same check every
+        // later relay and hook call makes (owner, mode, digest).
+        let parsed = KitRecord::parse(&fsutil::json_bytes(&record))
+            .map_err(|e| io::Error::other(format!("kit.json: {e}")))?;
+        launcher::verify_binary(&parsed)
+            .map_err(|e| io::Error::other(format!("the installed binary does not verify: {e}")))?;
+        writer.write(KIT_JSON, &fsutil::json_bytes(&record), 0o600, None)?;
+        writer.journal.committed = true;
+        writer.save_journal()?;
+        if recovered_generation.is_some() {
+            root.remove(Path::new(RECOVER))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = result {
+        let message = e.to_string();
+        if message.contains(CHANGED) {
+            return out.refuse(format!(
+                "{message}: a file this install planned to write was edited meanwhile; it was \
+                 not written and nothing after it was — run `af install` again to re-plan \
+                 (generation {generation} resumes)"
+            ));
+        }
+        return out.fail(format!(
+            "install generation {generation} stopped before its commit: {message} \
+             (the previous record stays readable; run `af install` again to resume)"
+        ));
+    }
+
+    // Self-verification (§5.1 (8)): violations are reported, not rolled back.
+    let mut violations = Vec::new();
+    match root.read(Path::new(BINARY)) {
+        Ok(Some(bytes)) if bytes == origin.bytes => {}
+        _ => violations.push(format!(
+            "{} does not hold the installed bytes",
+            binary_path.display()
+        )),
+    }
+    if opts.claude {
+        match root
+            .read(Path::new(claude::SETTINGS))
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        {
+            Some(value) => violations.extend(claude::verify(&value, &binary_path, opts.hooks)),
+            None => violations.push(format!("{} cannot be read back", claude::SETTINGS)),
+        }
+    }
+
+    out.say(format!(
+        "installed agent-flow {} into {} (generation {generation})",
+        origin.version,
+        leader.display()
+    ));
+    for line in lines {
+        out.say(line);
+    }
+    for run in runs.iter().filter(|r| r.stale_claim()) {
+        out.say(format!(
+            "stale claim: .agent-flow/runs/{}/active (the run has ended; not counted as active)",
+            run.run
+        ));
+    }
+    // A user line that hides a team-tracked file is a diagnosis, not a block.
+    if let Some(git) = git.as_deref() {
+        let mut args = vec!["check-ignore", "--no-index", "-v", "--"];
+        args.extend(exclude::TRACKABLE);
+        if let Ok(o) = controller_git(git, &leader, &args) {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                out.say(format!(
+                    "warning: exclude hides a team-tracked path — {line} (remove or narrow that \
+                     line; the kit block keeps it trackable only when nothing else ignores its \
+                     parent)"
+                ));
+            }
+        }
+    }
+    if !violations.is_empty() {
+        for v in violations {
+            out.stderr
+                .push_str(&format!("af install: verification: {v}\n"));
+        }
+        out.code = 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsutil::faults;
+    use std::fs;
+
+    fn repo(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("af-install-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git/objects")).unwrap();
+        fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::canonicalize(&dir).unwrap()
+    }
+
+    fn opts() -> Options {
+        Options {
+            claude: false,
+            hooks: true,
+            ci: true,
+            ..Options::default()
+        }
+    }
+
+    fn run(leader: &Path, bytes: &[u8]) -> Outcome {
+        let origin = Origin {
+            path: Path::new("/opt/af-origin"),
+            bytes,
+            version: "2.0.0-alpha.0",
+        };
+        install(&opts(), leader, &state_root::Env::default(), &origin)
+    }
+
+    fn snapshot(leader: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for rel in [
+            BINARY,
+            ".agent-flow/skills/agent-flow/SKILL.md",
+            ".agent-flow/profiles/generic.yaml",
+            EXCLUDE,
+        ] {
+            out.insert(
+                rel.to_owned(),
+                fs::read(leader.join(rel)).unwrap_or_default(),
+            );
+        }
+        out
+    }
+
+    /// A crash before each durable mutation, first install and upgrade:
+    /// the next install (by a different origin) resumes and converges.
+    #[test]
+    fn every_crash_point_resumes_on_the_next_install() {
+        let reference = repo("reference");
+        faults::arm(None);
+        assert_eq!(run(&reference, b"origin-C").code, 0);
+        let expected = snapshot(&reference);
+        for upgrade in [false, true] {
+            let leader = repo(if upgrade { "count-up" } else { "count-first" });
+            if upgrade {
+                assert_eq!(run(&leader, b"origin-A").code, 0);
+            }
+            faults::arm(None);
+            assert_eq!(run(&leader, b"origin-B").code, 0);
+            let total = faults::count();
+            assert!(total > 10);
+            for n in 1..=total {
+                let leader = repo(&format!("crash-{upgrade}-{n}"));
+                faults::arm(None);
+                if upgrade {
+                    assert_eq!(run(&leader, b"origin-A").code, 0);
+                }
+                faults::arm(Some(n));
+                let crashed = run(&leader, b"origin-B");
+                assert_ne!(crashed.code, 0, "crash point {n} did not interrupt");
+                faults::arm(None);
+                let resumed = run(&leader, b"origin-C");
+                assert_eq!(
+                    resumed.code, 0,
+                    "upgrade={upgrade} crash point {n}: {}",
+                    resumed.stderr
+                );
+                assert!(!resumed.stdout.contains("user-modified"), "crash point {n}");
+                assert_eq!(
+                    snapshot(&leader),
+                    expected,
+                    "upgrade={upgrade} crash point {n}"
+                );
+                let journal = Journal::parse(&fs::read(leader.join(JOURNAL)).unwrap()).unwrap();
+                assert!(journal.committed);
+                fs::remove_dir_all(&leader).unwrap();
+            }
+            fs::remove_dir_all(&leader).ok();
+        }
+        fs::remove_dir_all(&reference).unwrap();
+    }
+
+    fn recover(leader: &Path, bytes: &[u8]) -> Outcome {
+        let origin = Origin {
+            path: Path::new("/opt/af-origin"),
+            bytes,
+            version: "2.0.0-alpha.0",
+        };
+        let opts = Options {
+            recover: true,
+            ..opts()
+        };
+        install(&opts, leader, &state_root::Env::default(), &origin)
+    }
+
+    /// `install --recover` interrupted before each durable mutation (from
+    /// the write-ahead marker to the commit) resumes the same recovery.
+    #[test]
+    fn every_recover_crash_point_resumes_the_same_recovery() {
+        let reference = repo("rec-reference");
+        faults::arm(None);
+        assert_eq!(run(&reference, b"origin-C").code, 0);
+        let expected = snapshot(&reference);
+        let damaged = b"{damaged".to_vec();
+        let setup = |name: &str| {
+            let leader = repo(name);
+            faults::arm(None);
+            assert_eq!(run(&leader, b"origin-A").code, 0);
+            fs::write(leader.join(KIT_JSON), &damaged).unwrap();
+            leader
+        };
+        let counting = setup("rec-count");
+        faults::arm(None);
+        assert_eq!(recover(&counting, b"origin-B").code, 0, "clean recover");
+        let total = faults::count();
+        fs::remove_dir_all(&counting).unwrap();
+        for n in 1..=total {
+            let leader = setup(&format!("rec-crash-{n}"));
+            faults::arm(Some(n));
+            assert_ne!(recover(&leader, b"origin-B").code, 0, "crash point {n}");
+            faults::arm(None);
+            let plain = run(&leader, b"origin-C");
+            let committed = !leader.join(RECOVER).exists()
+                && Journal::parse(&fs::read(leader.join(JOURNAL)).unwrap_or_default())
+                    .is_ok_and(|j| j.committed);
+            assert!(
+                committed || plain.code == 2,
+                "crash point {n}: plain install must not skip the recovery"
+            );
+            let resumed = recover(&leader, b"origin-C");
+            assert_eq!(resumed.code, 0, "crash point {n}: {}", resumed.stderr);
+            assert_eq!(snapshot(&leader), expected, "crash point {n}");
+            assert!(!leader.join(RECOVER).exists(), "crash point {n}");
+            let kept = fs::read(leader.join(format!("{KIT}/corrupt-1/kit.json"))).unwrap();
+            assert_eq!(kept, damaged, "crash point {n}");
+            assert!(
+                !leader.join(format!("{KIT}/corrupt-2")).exists(),
+                "crash point {n}"
+            );
+            fs::remove_dir_all(&leader).unwrap();
+        }
+        fs::remove_dir_all(&reference).unwrap();
+    }
+
+    #[test]
+    fn versions_order_pre_releases_below_releases() {
+        assert!(version_key("2.0.0-alpha.0") < version_key("2.0.0"));
+        assert!(version_key("1.9.9") < version_key("2.0.0-alpha.0"));
+        assert!(version_key("x").is_none());
+    }
+}

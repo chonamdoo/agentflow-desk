@@ -241,13 +241,19 @@ impl RunDir {
         }
     }
 
-    fn replace_ledger(&self, _lock: &RunLock, bytes: &[u8]) -> io::Result<()> {
-        let (name, fd) = self.exclusive_temp(LEDGER)?;
+    fn replace_ledger(&self, lock: &RunLock, bytes: &[u8]) -> io::Result<()> {
+        self.replace_file(lock, LEDGER, bytes)
+    }
+
+    /// Replace the run-dir file `target` with `bytes` under the run lock
+    /// (staging + fsync + rename + dir fsync).
+    fn replace_file(&self, _lock: &RunLock, target: &str, bytes: &[u8]) -> io::Result<()> {
+        let (name, fd) = self.exclusive_temp(target)?;
         let result = (|| -> io::Result<()> {
             let mut file = File::from(fd);
             file.write_all(bytes)?;
             file.sync_all()?;
-            renameat(&self.dir, name.as_str(), &self.dir, LEDGER)?;
+            renameat(&self.dir, name.as_str(), &self.dir, target)?;
             fsync(&self.dir)?;
             Ok(())
         })();
@@ -255,6 +261,17 @@ impl RunDir {
             let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
         }
         result
+    }
+
+    /// Whether the run dir holds `name` (no symlink following).
+    pub fn has(&self, name: &str) -> bool {
+        statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
+    }
+
+    /// Write a sidecar next to the ledger (never the ledger itself: INV-6).
+    pub fn write_sidecar(&self, lock: &RunLock, name: &str, bytes: &[u8]) -> io::Result<()> {
+        assert!(name != LEDGER && name != LOCK && name != LOCK_ANCHOR);
+        self.replace_file(lock, name, bytes)
     }
 
     /// `append(record, expected_prev_hash)`: seal `unsealed` as the next
@@ -266,6 +283,16 @@ impl RunDir {
         expected_prev_hash: &str,
     ) -> Result<u64, AppendError> {
         let lock = self.lock()?;
+        self.append_locked(&lock, unsealed, expected_prev_hash)
+    }
+
+    /// [`RunDir::append`] for a caller that already holds the run lock.
+    pub fn append_locked(
+        &self,
+        lock: &RunLock,
+        unsealed: Map<String, Value>,
+        expected_prev_hash: &str,
+    ) -> Result<u64, AppendError> {
         let current = self.read_ledger()?;
         let read = af_core::read(&current, &self.run);
         if read.error.is_some() || read.ledger.tail_hash() != expected_prev_hash {
@@ -275,7 +302,7 @@ impl RunDir {
             .map_err(|why| AppendError::Io(io::Error::other(why)))?;
         let mut next = current;
         next.extend_from_slice(&line);
-        self.replace_ledger(&lock, &next)?;
+        self.replace_ledger(lock, &next)?;
         Ok(read.ledger.records.len() as u64 + 1)
     }
 }
