@@ -401,9 +401,9 @@ def test_pre_block_surface_stays_two_rules(rp: bh.Repo, run_af):
 
 
 def test_cli_options_that_could_name_a_checkout_are_classified(rp: bh.Repo, run_af):
-    """원장 #370 — 유지(checkout을 지정할 수 있는 옵션 `--run`·`--take-over`·`--worktree`·`--run-dir`·`--root`·`composition validate <path>`는 분류되고, linked worktree 안에서 다른 run을 가리키면 CLI가 rc 2·쓰기 0, bound 세션의 hook은 보호 경로 리터럴로 막는다 — 면제 동사는 늘지 않는다)."""
+    """원장 #370 — 유지(checkout을 지정할 수 있는 옵션 `--run`·`--take-over`·`--worktree`·`--run-dir`·`--root`·`--provision-root`(v2.10.12)·`composition validate <path>`는 분류되고, linked worktree 안에서 다른 run을 가리키면 CLI가 rc 2·쓰기 0, bound 세션의 hook은 보호 경로 리터럴로 막는다 — 면제 동사는 늘지 않는다)."""
     constants = json.loads(run_af("boundary", "--dump-constants").stdout)
-    assert constants["checkout_options"] == ["--root", "--run", "--run-dir", "--take-over", "--worktree",
+    assert constants["checkout_options"] == ["--provision-root", "--root", "--run", "--run-dir", "--take-over", "--worktree",
                                              "composition validate <path>"]
     assert constants["lifecycle_exempt"] == ["continue", "run", "start", "status"]
     a = bh.make_run(rp, 1)

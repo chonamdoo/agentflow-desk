@@ -439,6 +439,8 @@ FREE = {
     ("HandoffWritten", "reason"), ("ProfilePolicy", "require_gates_reason"),
     ("Verifier", "target"),  # v2.10.10 §5
     ("SpecItem", "spec_id"), ("SpecDeltaItem", "spec_id"),  # v2.10.11 §5
+    ("StackPin", "id"), ("StackPin", "profile"), ("StackPin", "root"), ("StackPin", "provision_root"),
+    ("StackPin", "depends_on"),  # v2.10.12 §5
 }
 
 
@@ -502,10 +504,10 @@ CONTROLLED = {
     ("SkillPin", "tier"), ("SpecBaselined", "artifact_digest"), ("SpecBaselined", "artifact_path"),
     ("SpecChecked", "missing"), ("SpecDeltaConfirmed", "artifact_digest"),
     ("SpecDeltaConfirmed", "delta_digest"),
-    ("SpecObserved", "artifact_digest"), ("SpecObserved", "delta_digest"), ("StackPin", "depends_on"),
-    ("StackPin", "digest"), ("StackPin", "id"), ("StackPin", "ignored_overrides"),
-    ("StackPin", "local_override_digest"), ("StackPin", "profile"), ("StackPin", "provision_root"),
-    ("StackPin", "root"), ("StackPin", "signals"), ("TaskEvidenced", "sha"), ("TeamPin", "blob_oid"),
+    ("SpecObserved", "artifact_digest"), ("SpecObserved", "delta_digest"), 
+    ("StackPin", "digest"), ("StackPin", "ignored_overrides"),
+    ("StackPin", "local_override_digest"), 
+    ("StackPin", "signals"), ("TaskEvidenced", "sha"), ("TeamPin", "blob_oid"),
     ("TeamPin", "digest"), ("TeamPin", "final_policy_digest"), ("TeamPin", "kit_version_observed"),
     ("TeamPin", "override_sources"), ("TeamPin", "path"), ("TeamPin", "profile_digest"),
     ("TestFirstBaseline", "sha"), ("TestFirstGreen", "sha"), ("TestFirstRed", "closure_blobs"),

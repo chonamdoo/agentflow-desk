@@ -423,7 +423,7 @@ def test_stack_banners_are_full_on_a_new_pin_and_a_badge_when_repeated(af_bin: P
     path = sh.ledger_path(rp, second["run"])
     path.write_bytes(path.read_bytes()[:-20])
     third, _ = sh.ok_start(rp)
-    assert wp1(third)["size"] in ("full", "badge")
+    assert wp1(third)["size"] == "badge"  # the damaged run is skipped; the first run's pin repeats
     _abort(rp, third["run"])
     _json(_stack(rp, "set", "default", "--profile", "node", "--root", "."))
     fourth, _ = sh.ok_start(rp)
@@ -469,7 +469,7 @@ def test_stack_flows_first_install_ambiguous_colleague_clone_and_added_stack(af_
     amb = sh.setup(af_bin, tmp_path / "amb", files={**PY, **NEXT_ROOT})
     refused = sh.refused(sh.start(amb))
     assert refused["refused"] == "ambiguous_stacks"
-    assert "af stack confirm --from-detect --select" in refused["message"]
+    assert "af stack confirm --from-detect --select <profile>[:<root>]" in refused["message"]
     _json(_stack(amb, "confirm", "--from-detect", "--select", "nextjs"))
     body, _ = sh.ok_start(amb)
     [stack] = _pin(amb, body["run"])["stacks"]
@@ -484,6 +484,184 @@ def test_stack_flows_first_install_ambiguous_colleague_clone_and_added_stack(af_
     body_b, _ = sh.ok_start(b, extra_env={"AGENT_FLOW_PROFILE": "node"})
     pin_a, pin_b = _pin(a, body_a["run"]), _pin(b, body_b["run"])
     assert pin_a["effective_digest"] == pin_b["effective_digest"]
+    c = sh.setup(af_bin, tmp_path / "c", files={**PY, ".agent-flow/team.yaml": team})
+    body_c, _ = sh.ok_start(c)
+    assert lf.canonical(_pin(c, body_c["run"])["stacks"]) == lf.canonical(pin_a["stacks"])
     assert [c for c in _codes(body_a) if c.startswith("W-P")] == []
     assert [c for c in _codes(body_b) if c.startswith("W-P")] == ["W-P5"]
     assert "ignored env" in _row(b, body_b["run"])["stacks_card"]
+
+
+# --- fix round 1 (v2.10.12 §32.12) ---------------------------------------------------------------
+
+SECRET_ID = "sk-ant-api03abcdefghijkl"
+SECRET_PATH = "ghp_" + "a" * 36
+ALLOW_STAGING = "schema: 1\nprofile: python\npolicy_envelope:\n  stacks:\n    allow_override: [staging]\n"
+
+
+def _no_panic(result: subprocess.CompletedProcess[str]) -> None:
+    assert result.returncode >= 0 and "panicked" not in result.stderr, result.stdout + result.stderr
+
+
+def _write_staging(rp: bh.Repo, entries: list[dict]) -> None:
+    """A staging document as an earlier kit could have left it (the fixture, not a recovery step)."""
+    full = []
+    for i, e in enumerate(entries):
+        full.append({"seq": i + 1, "scope": "team", "by": "human", "ts": "2026-10-28T00:00:00Z",
+                     "expected_declaration_digest": "0" * 64, **e})
+    sh.write(_staging_path(rp), (lf.canonical({"schema": 1, "entries": full}) + b"\n").decode("utf-8"))
+
+
+def test_staging_that_selects_no_stack_is_refused_and_a_zero_state_recovers_with_stack_set(af_bin: Path,
+                                                                                         tmp_path: Path):
+    """원장 해당 없음 — 설계 v2.10.12 §32.12 스택 0개·INV-9·AGENTS.md "복구 명령은 모든 blocked 상태에서 통과": 마지막 스택을 지우는 staging은 (팀이 staging을 아직 열지 않아도) rc 2 `no_stacks`·쓰기 0; 이미 0개인 선언은 `start`·`check` rc 2 `no_stacks`, `list`는 그 거부를 보고(panic 없음), `af stack set`이 그 상태에서 통과해 복구한다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    sh.team(rp, ALLOW_STAGING)
+    before = _outside_staging(rp)
+    for args in (["remove", "default", "--dry-run"], ["remove", "default"]):
+        result = _stack(rp, *args)
+        _no_panic(result)
+        body = _json(result, 2)
+        assert [e["code"] for e in body["errors"]] == ["no_stacks"], args
+    assert _staging(rp) == [] and _outside_staging(rp) == before
+
+    # A team that does not allow staging yet: the remove would select nothing once it opens.
+    sh.team(rp, "schema: 1\nprofile: python\n")
+    before = _outside_staging(rp)
+    body = _json(_stack(rp, "remove", "default"), 2)
+    assert [e["code"] for e in body["errors"]] == ["no_stacks"]
+    assert _staging(rp) == [] and _outside_staging(rp) == before
+
+    # The zero state an earlier kit could stage: every surface reports it, nothing panics.
+    _write_staging(rp, [{"op": "remove", "id": "default", "stack": None}])
+    sh.team(rp, ALLOW_STAGING)
+    residue = sh.residue(rp)
+    started = sh.start(rp)
+    _no_panic(started)
+    refused = sh.refused(started)
+    assert refused["refused"] == "no_stacks" and "af stack set" in refused["message"]
+    assert sh.residue(rp) == residue
+    check = _stack(rp, "check")
+    _no_panic(check)
+    assert [e["code"] for e in _json(check, 2)["errors"]] == ["no_stacks"]
+    listed = _stack(rp, "list", "--json")
+    _no_panic(listed)
+    assert _json(listed)["error"]["code"] == "no_stacks"
+    # The recovery verb runs in that state and the next start pins its stack.
+    recovered = _json(_stack(rp, "set", "default", "--profile", "python", "--root", "."))
+    assert recovered["before"]["error"]["code"] == "no_stacks" and recovered["errors"] == []
+    body, _ = sh.ok_start(rp)
+    [stack] = _pin(rp, body["run"])["stacks"]
+    assert (stack["profile"], stack["selected_by"]) == ("python", "staging")
+
+
+def test_local_declarations_that_remove_every_stack_are_a_refusal_not_a_panic(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 v2.10.12 §32.12 스택 0개: `stacks.local.yaml`의 remove가 팀의 유일한 스택을 지우면 `start`·`check`는 rc 2 `no_stacks`(panic 없음), `af stack set`이 복구한다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    sh.team(rp, "schema: 1\nprofile: python\npolicy_envelope:\n  stacks:\n    allow_override: [local, staging]\n")
+    sh.write(rp.leader / ".agent-flow" / "stacks.local.yaml", "remove: [default]\n")
+    started = sh.start(rp)
+    _no_panic(started)
+    assert sh.refused(started)["refused"] == "no_stacks"
+    check = _stack(rp, "check")
+    _no_panic(check)
+    assert [e["code"] for e in _json(check, 2)["errors"]] == ["no_stacks"]
+    _json(_stack(rp, "set", "api", "--profile", "python", "--root", "."))
+    body, _ = sh.ok_start(rp)
+    assert [s["id"] for s in _pin(rp, body["run"])["stacks"]] == ["api"]
+
+
+def test_staging_refuses_secret_shaped_free_strings_and_start_never_pins_them(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — AGENTS.md 자유 문자열 append 전 `secret_shaped()`·설계 §5·§13(d)·v2.10.12 §32.12: staging 동사의 id·profile·root·provision_root·depends_on·`--select`·remove id가 비밀 모양이면 rc 2·쓰기 0·출력에 원문 없음; 팀 선언의 비밀 모양 id는 `start`가 pin 전에 rc 2(ledger 0)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    sh.write(rp.leader / SECRET_PATH / "pyproject.toml", "[project]\nname='s'\n")
+    sh.commit_all(rp, "secret-shaped dir")
+    before = _outside_staging(rp)
+    cases = {
+        "id": ["set", SECRET_ID, "--profile", "python", "--root", "."],
+        "profile": ["set", "default", "--profile", SECRET_ID, "--root", "."],
+        "root": ["set", "default", "--profile", "python", "--root", SECRET_PATH],
+        "provision root": ["set", "default", "--profile", "python", "--root", ".", "--provision-root", SECRET_PATH],
+        "depends on": ["set", "default", "--profile", "python", "--root", ".", "--depends-on", SECRET_ID],
+        "selector": ["confirm", "--from-detect", "--select", f"python:{SECRET_PATH}"],
+        "remove id": ["remove", SECRET_ID],
+    }
+    for why, args in cases.items():
+        for dry in ([], ["--dry-run"]):
+            result = _stack(rp, *args, *dry)
+            assert result.returncode == 2, (why, result.stdout, result.stderr)
+            assert SECRET_ID not in result.stdout + result.stderr, why
+            assert SECRET_PATH not in result.stdout + result.stderr, why
+            assert "secret" in (result.stdout + result.stderr).lower(), why
+    assert _staging(rp) == [] and _outside_staging(rp) == before
+
+    team = sh.setup(af_bin, tmp_path / "team", files={
+        **PY, ".agent-flow/team.yaml": f"schema: 1\nstacks:\n  - {{id: {SECRET_ID}, profile: python, root: .}}\n"})
+    residue = sh.residue(team)
+    refused = sh.start(team)
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert SECRET_ID not in refused.stdout + refused.stderr
+    assert sh.residue(team) == residue
+
+
+def test_staged_declarations_shadowed_by_env_or_a_team_pin_still_pass_v29(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §5 V29·v2.10.12 §32.12 가려진 staging 선언(Codex 2): env·팀 pin 때문에 이번 선택에 쓰이지 않는 staged 선언도 profile 존재·root 존재·`depends_on`을 검사받는다(rc 2·쓰기 0); `stack check`는 이미 staged된 위반을 오류로 보고하고, 그것을 고치는 `set`은 막히지 않는다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    env = {"AGENT_FLOW_PROFILE": "python"}
+    before = _outside_staging(rp)
+    for args in (["set", "default", "--profile", "cobol", "--root", "."],
+                 ["set", "default", "--profile", "python", "--root", "missing"],
+                 ["set", "default", "--profile", "python", "--root", ".", "--depends-on", "web"]):
+        result = _stack(rp, *args, extra_env=env)
+        assert result.returncode == 2, (args, result.stdout, result.stderr)
+    assert _staging(rp) == [] and _outside_staging(rp) == before
+
+    team = sh.setup(af_bin, tmp_path / "team", files={**PY, ".agent-flow/team.yaml": "schema: 1\nprofile: python\n"})
+    result = _stack(team, "set", "default", "--profile", "cobol", "--root", ".")
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert _staging(team) == []
+
+    # An invalid declaration an earlier kit staged under the env: check reports it; a fixing set passes.
+    _write_staging(rp, [{"op": "set", "id": "default", "stack": {"id": "default", "profile": "cobol", "root": "."}}])
+    check = _json(_stack(rp, "check", extra_env=env), 2)
+    assert any("cobol" in e["message"] for e in check["errors"]), check
+    fixed = _json(_stack(rp, "set", "default", "--profile", "python", "--root", ".", extra_env=env))
+    assert fixed["staged"] == [2]
+    assert _json(_stack(rp, "check", extra_env=env))["ok"] is True
+
+
+def test_local_scope_switch_of_an_equal_declaration_is_a_new_entry(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — R15 §2.6 `--local → scope: local`·v2.10.12 §32.12(Codex 4): no-op 판정은 내용과 `scope`를 함께 본다 — 같은 내용의 team↔local 전환은 새 entry, 같은 scope의 반복만 no-op."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    args = ["set", "default", "--profile", "python", "--root", "."]
+    assert _json(_stack(rp, *args))["staged"] == [1]
+    local = _json(_stack(rp, *args, "--local"))
+    assert [(o["op"], o["scope"]) for o in local["ops"]] == [("set", "local")] and local["staged"] == [2]
+    assert _json(_stack(rp, *args, "--local"))["ops"] == []
+    back = _json(_stack(rp, *args))
+    assert [(o["op"], o["scope"]) for o in back["ops"]] == [("set", "team")]
+    assert [e["scope"] for e in _staging(rp)] == ["team", "local", "team"]
+
+
+def test_confirm_detects_the_leader_and_reuses_the_id_of_an_equal_declaration(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 v2.10.12 §32.12(Opus N1·N2): `confirm --from-detect`는 `list`·`check`와 같은 leader 트리를 탐지한다(int ws의 미커밋 매니페스트는 후보 아님, `source_checkout`); root는 checkout의 디렉터리여야 한다; 팀 pin과 탐지가 같으면 확정은 op 0 — id를 바꾸지 않아 `effective_digest`가 동료 clone과 같다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    body, _ = sh.ok_start(rp)
+    ws = sh.ws_of(body)
+    sh.write(ws / "web" / "package.json", NEXT_WEB["web/package.json"])
+    from_ws = _json(_stack(rp, "confirm", "--from-detect", "--select", "nextjs:web", cwd=ws), 2)
+    assert from_ws["errors"][0]["code"] == "selector"
+    assert from_ws["source_checkout"] == str(rp.leader.resolve())
+    assert _staging(rp) == []
+    ok = _json(_stack(rp, "confirm", "--from-detect", "--select", "python", "--dry-run", cwd=ws))
+    assert ok["source_checkout"] == str(rp.leader.resolve())
+    missing = _json(_stack(rp, "set", "default", "--profile", "python", "--root", "nowhere"), 2)
+    assert "nowhere" in json.dumps(missing["errors"])
+    assert _staging(rp) == []
+
+    team = ("schema: 1\nstacks:\n  - {id: api, profile: python, root: .}\n"
+            "policy_envelope:\n  stacks:\n    allow_override: [staging]\n")
+    t = sh.setup(af_bin, tmp_path / "team", files={**PY, ".agent-flow/team.yaml": team})
+    preview = _json(_stack(t, "confirm", "--from-detect", "--dry-run"))
+    assert preview["ops"] == []
+    assert [s["id"] for s in preview["after"]["stacks"]] == ["api"]
