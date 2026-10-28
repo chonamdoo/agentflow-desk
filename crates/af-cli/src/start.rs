@@ -856,23 +856,27 @@ pub(crate) fn staged_violations(top: &Path, leader: &Path, decls: &Decls) -> Vec
         .and_then(|t| t.stacks.as_ref())
         .map(|s| s.iter().map(|s| Chosen::of(s, "team")).collect())
         .unwrap_or_default();
-    let mut staged = apply_staging(&base, &decls.staging);
-    if let Some(local) = &decls.local
-        && let Ok(merged) = apply_local(&decls.cx, &staged, local)
-    {
-        staged = merged;
-    }
+    // Each staged declaration on its own, before a local declaration can
+    // replace it (re-review Codex 2).
+    let staged = apply_staging(&base, &decls.staging);
     if let Err(r) = secret_free(&staged) {
         return vec![r.message];
     }
     let mut out = Vec::new();
-    if let Err(r) = check_selection(&staged) {
-        out.push(r.message);
-    }
     for s in staged.iter().filter(|s| s.selected_by == "staging") {
         if let Err(r) = resolve_one(top, leader, s) {
             out.push(r.message);
         }
+    }
+    // Set rules over the declaration as it applies, local included.
+    let mut merged = staged;
+    if let Some(local) = &decls.local
+        && let Ok(m) = apply_local(&decls.cx, &merged, local)
+    {
+        merged = m;
+    }
+    if let Err(r) = secret_free(&merged).and_then(|()| check_selection(&merged)) {
+        out.push(r.message);
     }
     out
 }

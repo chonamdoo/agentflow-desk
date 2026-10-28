@@ -932,6 +932,27 @@ fn confirm_ops(
     Ok(ops)
 }
 
+/// The first secret-shaped string of an op (`None` = clean): its id and
+/// every string of its stack.
+fn secret_op(o: &Op) -> Option<&'static str> {
+    let shaped = |v: &str| af_core::secret::secret_shaped(v).is_some();
+    if shaped(&o.id) {
+        return Some("stack id");
+    }
+    for key in ["id", "profile", "root", "provision_root"] {
+        if o.stack[key].as_str().is_some_and(shaped) {
+            return Some("stack field");
+        }
+    }
+    o.stack["depends_on"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .any(shaped)
+        .then_some("stack dependency")
+}
+
 fn now_entry(o: &Op, scope: &str) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("op".into(), json!(o.op));
@@ -1003,6 +1024,17 @@ fn staging_verb(verb: &Verb) -> Outcome {
         }
         _ => unreachable!(),
     };
+    // Every op the verb made — not only its arguments: `confirm` derives
+    // remove ids from existing declarations (re-review Codex 1).
+    if let Some(field) = ops.iter().find_map(secret_op) {
+        let out = json!({
+            "change": "stack", "verb": name, "dry_run": dry_run, "ops": [],
+            "errors": [{"code": "secret_shaped", "message": format!(
+                "a {field} of this change is secret-shaped (value not shown); nothing was staged")}],
+            "warnings": [],
+        });
+        return Ok((line(&out), 2));
+    }
     let before = preview(&h, &decls, &views);
     let mut warnings: Vec<Value> = Vec::new();
     let mut after_pins: Option<StackPins> = None;
