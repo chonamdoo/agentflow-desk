@@ -817,6 +817,8 @@ budget(USD, per run), wall time, attempts(invocation당 retry, `attempt_cap`), c
 
 ## 21. 미해결·미검증
 
+- **L4 커널이 다시 쓰는 경로(v2.10.10, PR 5 한계)**: 1단계 사전 차단은 `/proc/self/cwd`·`/proc/<pid>/root`·`$PWD`처럼 커널·셸이 실행 시점에 다시 쓰는 경로를 정적으로 풀지 않는다 — 판정 불가 형태는 거부하되 남는 우회는 tripwire(사후 탐지)와 3단계 Landlock write_scope가 담당한다.
+- **L5 git·셸 설정 include 미해석(v2.10.10, PR 5 한계)**: 사전 차단 판정기는 git config `include`/`includeIf`·셸 rc의 include를 파싱하지 않는다(판정 입력은 명령 문자열뿐) — 방어는 sandbox write_scope와 제어기 쪽 repo config include 거부(§7.1 (2) v2.10.10)다.
 - **runtime 상태 롤백(v2.10.9, G44)**: run 수명 중 runtime root(run 디렉터리·lock)를 백업에서 복원하거나 교체하면 같은 run의 전진을 보장하지 않는다. anchor·부모 경로 결속 불일치는 abort-only `runtime_replaced`로 검출되지만, hash chain이 정상인 **과거 prefix로의 복원**은 run 밖 최신성 기준이 없어 검출되지 않는다(사용자 안내로만 막음).
 - `-p` 모드에서 SessionStart/PreCompact hook 실행 여부, 중첩 `claude -p` 권한, Bash 최대 timeout.
 - Linux Landlock: v1 #443은 merged이나 기준 커밋 밖(코드 복사 금지라 재작성). 개발 컨테이너 실측 ABI 7·`unshare -r/-rm` 가능(r2). 미검증: GitHub `ubuntu-24.04` runner의 ABI(kernel 6.8 → ABI 4 `[추정]`), write_scope를 glob 단위로 표현 가능한지(allow-list라 디렉터리 단위; 3단계), uv provisioning이 verify profile 안에서 `UV_PYTHON_DOWNLOADS=never`로 충분한지(`UV_PYTHON_INSTALL_DIR` `[추정]`).
