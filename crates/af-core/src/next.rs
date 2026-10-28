@@ -79,6 +79,10 @@ pub struct State {
     /// `replaced` (§7.1 D-M16: the int ws itself is gone).
     lost_ws: BTreeSet<String>,
     integration_ws: BTreeSet<String>,
+    /// The latest `bundle.observed` is not `same` (#224, v2.10.10).
+    bundle_bad: bool,
+    /// The latest leader fact is `leader.unmeasured` (#111, v2.10.10).
+    leader_unmeasured: bool,
 }
 
 /// The three leader axes as the ledger records them (§7.2): the baseline is
@@ -201,6 +205,11 @@ impl State {
                     .reports
                     .insert(observed.observation_seq, observed.report_digest.clone());
                 self.leader.latest = Some(observed.clone());
+                self.leader_unmeasured = false;
+            }
+            Payload::LeaderUnmeasured(_) => self.leader_unmeasured = true,
+            Payload::BundleObserved(observed) => {
+                self.bundle_bad = observed.state != crate::record::BundleState::Same;
             }
             Payload::ApprovalLeaderDriftAck(ack) => {
                 if self.leader.reports.get(&ack.observation_seq) == Some(&ack.report_digest) {
@@ -335,8 +344,14 @@ impl State {
         let Some(policy) = self.policy() else {
             return Decision::Blocked(Blocked::BundleInvalid);
         };
+        if self.bundle_bad {
+            return Decision::Blocked(Blocked::BundleInvalid);
+        }
         if !self.lost_ws.is_empty() {
             return Decision::Blocked(Blocked::ClaimMissing);
+        }
+        if self.leader_unmeasured {
+            return Decision::Blocked(Blocked::DriftUnmeasured);
         }
         if let Some(blocked) = self.leader.blocked() {
             return Decision::Blocked(blocked);
@@ -664,5 +679,34 @@ mod tests {
             Some(Blocked::ClaimMissing)
         );
         assert_eq!(blocked(&ledger(vec![ws, gone, back])), None);
+    }
+
+    #[test]
+    fn observation_facts_block_from_the_ledger() {
+        let bundle = |state: &str| rec("bundle.observed", json!({"state": state, "digest": null}));
+        assert_eq!(
+            blocked(&ledger(vec![bundle("mismatch")])),
+            Some(Blocked::BundleInvalid)
+        );
+        assert_eq!(
+            blocked(&ledger(vec![bundle("missing")])),
+            Some(Blocked::BundleInvalid)
+        );
+        assert_eq!(
+            blocked(&ledger(vec![bundle("missing"), bundle("same")])),
+            None
+        );
+        let unmeasured = rec("leader.unmeasured", json!({"reason": "git_failed"}));
+        assert_eq!(
+            blocked(&ledger(vec![unmeasured.clone()])),
+            Some(Blocked::DriftUnmeasured)
+        );
+        assert_eq!(
+            blocked(&ledger(vec![
+                unmeasured,
+                observed(2, "h1", "R1", "S", None)
+            ])),
+            None
+        );
     }
 }

@@ -668,6 +668,27 @@ pub fn capture(
     }
 }
 
+/// The reflog byte offset just after the last `logs/HEAD` line whose new
+/// OID is `oid` (v2.10.10 §5·§7.2): where the hop chain of an accepted
+/// observation recorded only in the ledger starts. `u64::MAX` (no such
+/// line, or an unreadable reflog) makes every move `unrecorded`.
+pub fn reflog_offset_after(common: &Path, oid: &str) -> u64 {
+    let Ok(bytes) = fs::read(common.join("logs").join("HEAD")) else {
+        return u64::MAX;
+    };
+    let mut at = 0usize;
+    let mut found = None;
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        at += line.len();
+        let mut parts = line.split(|b| *b == b' ');
+        let _old = parts.next();
+        if !oid.is_empty() && parts.next() == Some(oid.as_bytes()) {
+            found = Some(at);
+        }
+    }
+    found.map_or(u64::MAX, |n| n as u64)
+}
+
 /// Every reflog hop of the leader since the snapshot, in time order, from
 /// `old` to `new` (§7.2 (a)–(c), §32.9): hops are contiguous, a hop that
 /// moves HEAD must be a fast-forward on the same branch, and a branch switch

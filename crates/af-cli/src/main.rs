@@ -7,12 +7,11 @@
 //! lines), `continue` (observation, take-over, approval, stale lock — render
 //! arrives with the interpreter PR), `abort`,
 //! `install` (also `run install` and the `af <dir>` shorthand),
-//! `plan schema`, `handoff schema`, the five registered `hook <name>` entry
-//! points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
-//! read-only host adapter views `af host …` (design §8.2), declaration
-//! views `af decl check|profile|stacks` (design §6 G-P15) and `stack detect`
-//! (design §7.1), and `sandbox probe|exec` (PR 8, relayed like every
-//! non-self-handled command). Arguments match
+//! `plan schema`, `handoff schema`, `stack detect`, the read-only declaration views
+//! `af decl check|profile|stacks` (design §6 G-P15), the five registered `hook <name>`
+//! entry points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
+//! read-only host adapter views `af host …` (design §8.2) and `sandbox
+//! probe|exec` (PR 8, relayed like every non-self-handled command). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -28,6 +27,7 @@ mod decl;
 mod gitctl;
 mod hook;
 mod host;
+mod journal;
 mod lifecycle;
 mod observe;
 mod principal;
@@ -112,9 +112,9 @@ const KNOWN: [&str; 36] = [
 ];
 
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
-/// read-only adapter view (design §8.2) and `decl` the read-only declaration
-/// view (design §6 G-P15): pure functions of their input, like `boundary`.
-const SELF_HANDLED: [&str; 8] = [
+/// read-only adapter view (design §8.2): a pure function of its input, like
+/// `boundary`.
+const SELF_HANDLED: [&str; 7] = [
     "--version",
     "install",
     "uninstall",
@@ -122,7 +122,6 @@ const SELF_HANDLED: [&str; 8] = [
     "help",
     "boundary",
     "host",
-    "decl",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -145,14 +144,14 @@ enum Command {
     Replay(String),
     Start(Vec<String>),
     Continue(lifecycle::ContinueOpts),
+    Decl(decl::DeclCommand),
     Abort(lifecycle::Select),
     Install(Vec<String>),
     Status(lifecycle::Select),
     Schema(&'static str),
     Hook(String, Option<String>),
-    Host(host::HostCommand),
-    Decl(decl::DeclCommand),
     StackDetect(Vec<String>),
+    Host(host::HostCommand),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -210,19 +209,19 @@ fn parse(args: &[String]) -> Option<Command> {
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
         ["start", ..] => Some(Command::Start(args[1..].to_vec())),
         ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
+        ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
         ["status", rest @ ..] => lifecycle::parse_status(rest).map(Command::Status),
         ["plan", "schema"] => Some(Command::Schema("plan-submit")),
         ["handoff", "schema"] => Some(Command::Schema("handoff")),
+        ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
         w if is_hook(w) => Some(Command::Hook(
             (*w.get(1)?).to_owned(),
             w.get(3).map(|h| (*h).to_owned()),
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
-        ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
-        ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         _ => None,
     }
 }
@@ -464,15 +463,15 @@ fn run(command: &Command) -> Outcome {
         Command::Replay(run) => replay(run),
         Command::Start(args) => start::run(args),
         Command::Continue(opts) => lifecycle::continue_cmd(opts),
+        Command::Decl(command) => decl::run(command),
         Command::Abort(sel) => lifecycle::abort_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
         Command::Status(sel) => lifecycle::status_cmd(sel),
         Command::Schema(name) => schema(name),
         Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
-        Command::Host(command) => host::run(command),
-        Command::Decl(command) => decl::run(command),
         Command::StackDetect(args) => stack::detect_command(args),
+        Command::Host(command) => host::run(command),
         other => Ok((stub(other), 0)),
     }
 }

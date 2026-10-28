@@ -43,9 +43,11 @@ impl std::fmt::Display for Failure {
     }
 }
 
-const CONFIG: [&str; 22] = [
+const CONFIG: [&str; 24] = [
     "-c",
     "core.fsmonitor=false",
+    "-c",
+    "advice.graftFileDeprecated=false",
     "-c",
     "core.hooksPath=/dev/null",
     "-c",
@@ -165,9 +167,10 @@ impl Ctl {
         Err(Failure {
             detail: format!(
                 "git {what} exited {code}: {}",
+                // The first diagnostic line: `hint:` lines are advice (N8).
                 String::from_utf8_lossy(&err)
                     .lines()
-                    .next()
+                    .find(|l| !l.starts_with("hint:"))
                     .unwrap_or("")
                     .trim()
             ),

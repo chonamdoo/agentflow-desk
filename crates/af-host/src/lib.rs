@@ -64,6 +64,25 @@ impl Host {
     pub fn has_1a_adapter(self) -> bool {
         ADAPTERS_1A.contains(&self)
     }
+
+    /// The environment variables the host exports to the tool calls of its
+    /// session (design §13 v2.10.10): a non-empty one makes the CLI
+    /// principal the human at the chat. Hosts without a 1a adapter declare
+    /// none (no guessed markers).
+    pub fn session_markers(self) -> &'static [&'static str] {
+        match self {
+            Self::Claude => &["CLAUDECODE"],
+            Self::Generic => &["AF_HOST_SESSION"],
+            Self::Codex | Self::Omp | Self::Pi => &[],
+        }
+    }
+}
+
+/// The 1a host whose session marker is set in `is_set`'s environment.
+pub fn session_host(is_set: impl Fn(&str) -> bool) -> Option<Host> {
+    ADAPTERS_1A
+        .into_iter()
+        .find(|host| host.session_markers().iter().any(|name| is_set(name)))
 }
 
 /// The validation table for the string host fields of core records

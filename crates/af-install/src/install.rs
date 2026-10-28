@@ -362,7 +362,16 @@ pub fn controller_git_command(git: impl AsRef<std::ffi::OsStr>, leader: &Path) -
     };
     let mut command = Command::new(git);
     command
-        .args(["-c", "core.fsmonitor=false"])
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "gc.autoDetach=false",
+            "-c",
+            "maintenance.auto=false",
+        ])
         .current_dir(leader)
         .env_clear()
         .env("PATH", "/usr/bin:/bin")

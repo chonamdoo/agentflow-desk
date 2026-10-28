@@ -266,6 +266,56 @@ impl RunDir {
         Ok(RunLock { _file: file })
     }
 
+    /// [`RunDir::lock`] but giving up after `timeout` (design §32.9 L1): the
+    /// bind hook must not wait on the lock without bound. `TimedOut` names
+    /// the holder's pid when it can be read.
+    pub fn lock_timeout(&self, timeout: std::time::Duration) -> io::Result<RunLock> {
+        self.ensure_lock_names(false)?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            let fd = match openat(
+                &self.dir,
+                LOCK,
+                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(rustix::io::Errno::NOENT) => return Err(replaced("disappeared")),
+                Err(rustix::io::Errno::LOOP) => return Err(replaced("is a symlink")),
+                Err(errno) => return Err(errno.into()),
+            };
+            let held = fstat(&fd)?;
+            if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
+                return Err(replaced("is not a regular file"));
+            }
+            let same = |name: &str| {
+                statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|now| now.st_dev == held.st_dev && now.st_ino == held.st_ino)
+            };
+            if !same(LOCK_ANCHOR) {
+                return Err(replaced("is not the inode its anchor pins"));
+            }
+            let file = File::from(fd);
+            match file.try_lock() {
+                Ok(()) => {
+                    if !(same(LOCK) && same(LOCK_ANCHOR)) {
+                        return Err(replaced("was replaced while waiting for it"));
+                    }
+                    return Ok(RunLock { _file: file });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {}
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the run lock is held; try again",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     fn present(&self, name: &str) -> io::Result<Option<rustix::fs::Stat>> {
         match statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(stat) => Ok(Some(stat)),

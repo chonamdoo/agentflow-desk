@@ -246,12 +246,13 @@ def test_after_an_ack_the_original_baseline_no_longer_passes_the_tripwire(af_bin
 
 
 def test_a_checkout_recreated_at_the_same_path_after_the_claim_is_lost_is_claim_missing(af_bin: Path, tmp_path: Path):
-    """원장 #323 — 유지(소유 정보는 부분 손상으로 바뀌지 않음) — 설계 §5 v2.10.10: `ws.allocated.identity` 기준 — claim 소실 뒤 같은 경로의 새 checkout은 `replaced` → `claim_missing`, claim 재발급 없음(Codex 7·Opus N3)."""
+    """원장 #323 — 유지(소유 정보는 부분 손상으로 바뀌지 않음) — 설계 §5 v2.10.10: `ws.allocated.identity{entry, dev, ino, btime_ns?}` 기준 — claim 소실 뒤 같은 경로의 새 checkout은 `replaced` → `claim_missing`, claim 재발급 없음(Codex 7·Opus N3)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
     body, _ = sh.ok_start(rp)
     run, ws = body["run"], sh.ws_of(body)
     identity = sh.one(rp, run, "ws.allocated")["identity"]
-    assert set(identity) == {"entry", "dev", "ino"}
+    # `btime_ns` where the filesystem reports a birth time (ext4 reuses inode numbers).
+    assert {"entry", "dev", "ino"} <= set(identity) <= {"entry", "dev", "ino", "btime_ns"}
     sh.claim(rp, run).unlink()
     rp.git("worktree", "remove", "--force", str(ws))
     rp.git("worktree", "add", "-q", "--detach", str(ws))

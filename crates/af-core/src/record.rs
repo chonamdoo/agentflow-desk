@@ -194,6 +194,9 @@ pub struct RunCreated {
     /// (`--reuse-existing-worktree`, the v1 #208 rule applied once).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_selected_by: Option<BaseSelectedBy>,
+    /// v2.10.10: the CLI principal of `start` (`ci` with `--no-approval`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub principal: Option<PrincipalKind>,
     /// §9 G-P8: whether verify gate execution had its network removed. 1a
     /// records `inherit` (not enforced); `none_enforced` only for a run
     /// whose gates really ran under `unshare -n` (1b).
@@ -373,6 +376,53 @@ pub struct WsAllocated {
     pub base_oid: String,
     #[serde(default)]
     pub host_registrations: Option<Map<String>>,
+    /// v2.10.10: the git registration identity of the int ws checkout
+    /// (`<common>/worktrees/<entry>` dev/ino) — the claim projects it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<WsIdentity>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WsIdentity {
+    pub entry: String,
+    pub dev: u64,
+    pub ino: u64,
+    /// The entry's birth time (ns) where the filesystem reports one: an
+    /// inode number reused by a re-created entry is still a new checkout.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub btime_ns: Option<u64>,
+}
+
+/// v2.10.10 `bundle.observed`: the state of a run's bundle copy.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct BundleObserved {
+    pub state: BundleState,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub digest: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleState {
+    Same,
+    Mismatch,
+    Missing,
+}
+
+/// v2.10.10 `leader.unmeasured`: the leader observation did not answer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LeaderUnmeasured {
+    pub reason: UnmeasuredReason,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UnmeasuredReason {
+    GitFailed,
+    GitUnpinned,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1374,6 +1424,8 @@ pub enum Payload {
     WsReleased(WsReleased),
     WsObserved(WsObserved),
     WsLockCleared(WsLockCleared),
+    BundleObserved(BundleObserved),
+    LeaderUnmeasured(LeaderUnmeasured),
     AttemptReserved(AttemptReserved),
     AttemptCancelled(AttemptCancelled),
     WorkerStarted(WorkerStarted),
@@ -1448,6 +1500,8 @@ record_types! {
     "ws.released" => WsReleased,
     "ws.observed" => WsObserved,
     "ws.lock_cleared" => WsLockCleared,
+    "bundle.observed" => BundleObserved,
+    "leader.unmeasured" => LeaderUnmeasured,
     "attempt.reserved" => AttemptReserved,
     "attempt.cancelled" => AttemptCancelled,
     "worker.started" => WorkerStarted,

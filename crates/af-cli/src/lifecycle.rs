@@ -22,7 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use af_core::ledger::Record;
-use af_core::record::{Payload, WsState};
+use af_core::record::{BundleState, Payload, UnmeasuredReason, WsState};
 use af_core::{Blocked, Decision};
 use af_install::kitjson::Installed;
 use serde_json::{Map, Value, json};
@@ -124,21 +124,22 @@ fn resolve(
     }
 }
 
-/// `_foreign_checkout_target` (§6, #370·#371): inside a linked checkout a
-/// run's ledger allocates, only that run may be named.
+/// `_foreign_checkout_target` (§6, #370·#371, v2.10.10): inside a linked
+/// checkout only the run whose ledger allocates that checkout may be named —
+/// a checkout that is no run's ws names none (`status`·`continue`·`abort`).
 fn refuse_foreign(w: &Where, views: &[RunView], run: &str) -> Result<(), (String, u8)> {
     if !w.location.linked {
         return Ok(());
     }
     match runsel::by_checkout(views, &w.location.top) {
-        Some(owner) if owner.run != run => Err((
+        Some(owner) if owner.run == run => Ok(()),
+        _ => Err((
             format!(
                 "run {run} is not the run of this checkout ({}); name it from the leader checkout — nothing was written",
                 w.location.top.display()
             ),
             2,
         )),
-        _ => Ok(()),
     }
 }
 
@@ -181,16 +182,29 @@ fn base_oid(records: &[Record]) -> String {
         .unwrap_or_default()
 }
 
-/// `same | mismatch | none` of the bundle copy against its pin (#224).
-fn bundle_state(dir: &RunDir, records: &[Record]) -> &'static str {
-    let Some(pinned) = bundle_digest(records) else {
-        return "none";
-    };
+/// The bundle copy against its pin (#224, v2.10.10): `same`, `mismatch`
+/// (other bytes, or unreadable) or `missing` (no copy — never "none": the
+/// ledger pinned a bundle), with the digest of the bytes found.
+fn bundle_now(dir: &RunDir, pinned: &str) -> (BundleState, Option<String>) {
     match dir.read_in("bundle", "composition.yaml") {
-        Ok(Some(bytes)) if af_core::ledger::sha256_hex(&bytes) == pinned => "same",
-        Ok(Some(_)) | Err(_) => "mismatch",
-        Ok(None) if dir.has("bundle") => "mismatch",
-        Ok(None) => "none",
+        Ok(Some(bytes)) => {
+            let digest = af_core::ledger::sha256_hex(&bytes);
+            let state = if digest == pinned {
+                BundleState::Same
+            } else {
+                BundleState::Mismatch
+            };
+            (state, Some(digest))
+        }
+        Ok(None) => (BundleState::Missing, None),
+        Err(_) => (BundleState::Mismatch, None),
+    }
+}
+
+fn bundle_label(dir: &RunDir, records: &[Record]) -> Value {
+    match bundle_digest(records) {
+        None => json!("none"),
+        Some(pinned) => json!(bundle_now(dir, &pinned).0),
     }
 }
 
@@ -207,16 +221,34 @@ fn latest_ws_state(records: &[Record], ws: &str) -> WsState {
 }
 
 /// The int ws as it is now: present (with its registration), absent, or
-/// replaced (registered again under a different identity than the claim).
+/// replaced (registered under a different identity than `ws.allocated`
+/// recorded — v2.10.10; a ledger without one falls back to the claim).
 fn ws_now(
     common: &Path,
     leader: &Path,
     run: &str,
     path: &Path,
+    records: &[Record],
 ) -> (WsState, Option<af_boundary::repo::Registration>) {
     let Some(reg) = af_boundary::repo::registration(common, path) else {
         return (WsState::Absent, None);
     };
+    let recorded = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::WsAllocated(a) if Path::new(&a.path) == path => Some(a.identity.clone()),
+        _ => None,
+    });
+    if let Some(Some(id)) = recorded {
+        let same = id.entry == reg.entry
+            && id.dev == reg.dev
+            && id.ino == reg.ino
+            && id.btime_ns == reg.btime_ns;
+        let state = if same {
+            WsState::Present
+        } else {
+            WsState::Replaced
+        };
+        return (state, Some(reg));
+    }
     let claimed = std::fs::read(claim::path(leader, run))
         .ok()
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
@@ -376,6 +408,140 @@ fn index_lock(common: &Path, ws_name: &str, ws_path: &Path) -> (String, PathBuf)
     (entry, path)
 }
 
+/// How many times `continue` re-measures the leader when the ledger tail
+/// moved between its measurement and the run lock (§5 "쓰기" v2.10.10 CAS).
+const OBSERVE_ROUNDS: usize = 5;
+
+type LeaderMeasure = Option<Result<observe::Measured, (UnmeasuredReason, String)>>;
+
+fn measure_leader(w: &Where, ctl: Option<&Ctl>, wanted: bool) -> LeaderMeasure {
+    if !wanted {
+        return None;
+    }
+    Some(match ctl {
+        None => Err((
+            UnmeasuredReason::GitUnpinned,
+            "git is not pinned".to_owned(),
+        )),
+        Some(ctl) => observe::measure(&w.leader, &w.common, ctl)
+            .map_err(|e| (UnmeasuredReason::GitFailed, e)),
+    })
+}
+
+/// Whether the latest leader fact of the ledger is `leader.unmeasured`.
+fn leader_unmeasured(records: &[Record]) -> bool {
+    records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::LeaderObserved(_) => Some(false),
+            Payload::LeaderUnmeasured(_) => Some(true),
+            _ => None,
+        })
+        .unwrap_or(false)
+}
+
+/// The latest recorded `bundle.observed` state (`same` until one says otherwise:
+/// `start` wrote the copy it pinned).
+fn latest_bundle_state(records: &[Record]) -> BundleState {
+    records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::BundleObserved(b) => Some(b.state),
+            _ => None,
+        })
+        .unwrap_or(BundleState::Same)
+}
+
+/// The stale `index.lock` `--clear-stale-lock` removes: the entry dir fd,
+/// the ledger path, and the identity it was judged by.
+struct StaleLock {
+    entry_dir: std::os::fd::OwnedFd,
+    rel: String,
+    display: PathBuf,
+    dev: u64,
+    ino: u64,
+    mtime: i64,
+    age: u64,
+}
+
+fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (String, u8)> {
+    use rustix::fs::{AtFlags, Mode, OFlags};
+    let entry_path = w.common.join("worktrees").join(entry);
+    let display = entry_path.join("index.lock");
+    let fd = rustix::fs::open(
+        &entry_path,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY,
+        Mode::empty(),
+    )
+    .map_err(|e| (format!("{}: {e}", entry_path.display()), 1))?;
+    let st = match rustix::fs::statat(&fd, "index.lock", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err((format!("{}: {e}", display.display()), 1)),
+    };
+    if rustix::fs::FileType::from_raw_mode(st.st_mode) != rustix::fs::FileType::RegularFile {
+        return Err((
+            format!("{} is not a regular file — not removed", display.display()),
+            2,
+        ));
+    }
+    let mtime = st.st_mtime;
+    let age = now_secs().saturating_sub(u64::try_from(mtime).unwrap_or(0));
+    if age < min {
+        return Err((
+            format!(
+                "{} is younger than policy.stale_lock_min_age_s ({age}s < {min}s): a git process may \
+                 still hold it — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    Ok(Some(StaleLock {
+        entry_dir: fd,
+        rel: format!("worktrees/{entry}/index.lock"),
+        display,
+        dev: st.st_dev,
+        ino: st.st_ino,
+        mtime,
+        age,
+    }))
+}
+
+impl StaleLock {
+    /// Remove the lock if it is still the file judged stale (identity
+    /// re-checked through the entry dir fd right before the unlink).
+    fn remove(&self) -> Result<(), (String, u8)> {
+        use rustix::fs::AtFlags;
+        match rustix::fs::statat(&self.entry_dir, "index.lock", AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(e) => return Err((format!("{}: {e}", self.display.display()), 1)),
+            Ok(st)
+                if st.st_dev != self.dev || st.st_ino != self.ino || st.st_mtime != self.mtime =>
+            {
+                return Err((
+                    format!(
+                        "{} changed while it was judged — not removed (a git process holds it)",
+                        self.display.display()
+                    ),
+                    2,
+                ));
+            }
+            Ok(_) => {}
+        }
+        match rustix::fs::unlinkat(&self.entry_dir, "index.lock", AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err((format!("cannot remove {}: {e}", self.display.display()), 1)),
+        }
+    }
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let w = here()?;
     let views = runsel::all(&w.leader, &w.common);
@@ -408,17 +574,55 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             2,
         ));
     }
-    let principal = principal::derive(false);
+    let principal = principal::of_run(&read.ledger.records);
     let ctl = ctl(&w.common);
     let ws = runsel::integration_ws(&read.ledger.records);
-    let has_baseline = !observe::observations(&read.ledger.records).is_empty();
-    // The long git observation happens outside the run lock (§5 "쓰기").
-    let measured = match (&ctl, has_baseline && !runsel::ended(&read.ledger.records)) {
-        (Some(ctl), true) => Some(observe::measure(&w.leader, &w.common, ctl)),
-        (None, true) => Some(Err("git is not pinned".to_owned())),
-        _ => None,
+    // --clear-stale-lock is called from the run's int ws (or with
+    // --take-over, which names it), never from the leader or another
+    // checkout (§6 v2.10.10).
+    if opts.clear_stale_lock && !opts.take_over {
+        let here_is_ws = w.location.linked
+            && ws
+                .as_ref()
+                .is_some_and(|(_, path, _, _)| canonical(path) == canonical(&w.location.top));
+        if !here_is_ws {
+            return Err((
+                format!(
+                    "--clear-stale-lock runs inside the run's integration workspace{} (or with --take-over) \
+                     — nothing was written",
+                    ws.as_ref()
+                        .map(|(_, p, _, _)| format!(" {}", p.display()))
+                        .unwrap_or_default()
+                ),
+                2,
+            ));
+        }
+    }
+    let wanted = !observe::observations(&read.ledger.records).is_empty()
+        && !runsel::ended(&read.ledger.records);
+    // The long git observation happens outside the run lock; under the lock
+    // the tail it was measured against is re-checked (§5 "쓰기" CAS): if
+    // another call appended meanwhile, measure again (bounded).
+    let mut tail = read.ledger.tail_hash().to_owned();
+    let mut measured = measure_leader(&w, ctl.as_ref(), wanted);
+    let mut contended = false;
+    let mut rounds = 1;
+    let lock = loop {
+        let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+        let now = read_records(&dir)?;
+        let now_tail = now.ledger.tail_hash().to_owned();
+        if !wanted || now.error.is_some() || now_tail == tail {
+            break lock;
+        }
+        if rounds == OBSERVE_ROUNDS {
+            contended = true;
+            break lock;
+        }
+        drop(lock);
+        tail = now_tail;
+        measured = measure_leader(&w, ctl.as_ref(), wanted);
+        rounds += 1;
     };
-    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let mut wr = Writer {
         dir: &dir,
         lock: Some(lock),
@@ -427,7 +631,6 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         appended: Vec::new(),
     };
     wr.reload()?;
-    let _ = &wr.run;
     let mut observed = Map::new();
     if runsel::ended(&wr.records) {
         let released = claim::release(&w.leader, &run)
@@ -440,58 +643,13 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             crate::exit_code(&decision),
         ));
     }
-    let mut obs_block: Option<Blocked> = None;
 
-    // --clear-stale-lock preconditions first: a refusal writes nothing.
-    let mut clear: Option<(String, PathBuf, u64, u64)> = None;
-    if opts.clear_stale_lock {
-        let Some((name, path, true, _)) = ws.clone() else {
-            return Err((format!("run {run} has no live integration workspace"), 2));
-        };
-        let (entry, lock_path) = index_lock(&w.common, &name, &path);
-        if let Ok(meta) = std::fs::symlink_metadata(&lock_path) {
-            if !meta.is_file() {
-                return Err((
-                    format!(
-                        "{} is not a regular file — not removed",
-                        lock_path.display()
-                    ),
-                    2,
-                ));
-            }
-            let Some(min) = stale_lock_min_age(&wr.records) else {
-                return Err((
-                    format!(
-                        "run {run} pins no policy.stale_lock_min_age_s: --clear-stale-lock is off for it"
-                    ),
-                    2,
-                ));
-            };
-            use std::os::unix::fs::MetadataExt;
-            let mtime = u64::try_from(meta.mtime()).unwrap_or(0);
-            let age = now_secs().saturating_sub(mtime);
-            if age < min {
-                return Err((
-                    format!(
-                        "{} is younger than policy.stale_lock_min_age_s ({age}s < {min}s): a git process may \
-                         still hold it — not removed",
-                        lock_path.display()
-                    ),
-                    2,
-                ));
-            }
-            clear = Some((
-                format!("worktrees/{entry}/index.lock"),
-                lock_path,
-                mtime,
-                age,
-            ));
-        }
-    }
-
-    // The int ws and its claim (D-M16: the claim is the ledger's projection).
+    // The int ws and its claim (D-M16: the claim is the ledger's projection;
+    // the checkout identity is the one `ws.allocated` recorded).
+    let mut ws_state = None;
     if let Some((name, path, true, seq)) = ws.clone() {
-        let (state, reg) = ws_now(&w.common, &w.leader, &run, &path);
+        let (state, reg) = ws_now(&w.common, &w.leader, &run, &path, &wr.records);
+        ws_state = Some((state, reg.clone()));
         if state != latest_ws_state(&wr.records, &name) {
             let identity = reg
                 .as_ref()
@@ -537,18 +695,52 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         }
     }
 
-    // The bundle copy (#224).
-    let bundle = bundle_state(&dir, &wr.records);
-    observed.insert("bundle".into(), json!(bundle));
-    if bundle == "mismatch" {
-        obs_block = Some(Blocked::BundleInvalid);
+    // --clear-stale-lock preconditions: a refusal writes nothing more.
+    let mut clear: Option<StaleLock> = None;
+    if opts.clear_stale_lock {
+        let Some((WsState::Present, Some(reg))) = ws_state.clone() else {
+            return Err((format!("run {run} has no live integration workspace"), 2));
+        };
+        let Some(min) = stale_lock_min_age(&wr.records) else {
+            return Err((
+                format!(
+                    "run {run} pins no policy.stale_lock_min_age_s: --clear-stale-lock is off for it"
+                ),
+                2,
+            ));
+        };
+        clear = stale_lock(&w, &reg.entry, min)?;
     }
 
-    // The leader's three axes.
-    match (&measured, &ctl) {
-        (Some(Ok(m)), Some(ctl)) => {
+    // The bundle copy (#224): a ledger fact on change (v2.10.10).
+    if let Some(pinned) = bundle_digest(&wr.records) {
+        let (state, digest) = bundle_now(&dir, &pinned);
+        if state != latest_bundle_state(&wr.records) {
+            wr.push(rec(
+                "bundle.observed",
+                json!({"state": state, "digest": digest}),
+                None,
+                None,
+            ))?;
+        }
+        observed.insert("bundle".into(), json!(state));
+    }
+
+    // The leader's three axes; an unanswered git is a ledger fact (#111).
+    let was_unmeasured = leader_unmeasured(&wr.records);
+    let mut unmeasured: Option<UnmeasuredReason> = None;
+    match (&measured, contended) {
+        (_, true) => {
+            observed.insert("leader".into(), json!("contended"));
+        }
+        (None, _) => {
+            observed.insert("leader".into(), json!("none"));
+        }
+        (Some(Err((reason, _))), _) => unmeasured = Some(*reason),
+        (Some(Ok(m)), _) => {
+            let ctl = ctl.as_ref().expect("measured with the pinned git");
             let latest = observe::observations(&wr.records).last().copied().cloned();
-            let accepted = observe::accepted(&dir, &wr.records);
+            let accepted = observe::accepted(&w.common, &wr.records);
             let branch = ws.as_ref().map(|_| {
                 wr.records
                     .iter()
@@ -572,23 +764,10 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 None => Ok(None),
             };
             match drift {
-                Err(_) => {
-                    obs_block.get_or_insert(Blocked::DriftUnmeasured);
-                    observed.insert("leader".into(), json!("unmeasured"));
-                }
+                Err(_) => unmeasured = Some(UnmeasuredReason::GitFailed),
                 Ok(drift) => {
-                    if observe::differs(latest.as_ref(), m, drift) {
+                    if was_unmeasured || observe::differs(latest.as_ref(), m, drift) {
                         let n = observe::observations(&wr.records).len() as u64 + 1;
-                        if drift.is_none() {
-                            let bytes = serde_json::to_vec(&m.snapshot).expect("serialises");
-                            dir.write_in(
-                                wr.lock(),
-                                observe::SIDECAR_DIR,
-                                &format!("{n}.json"),
-                                &bytes,
-                            )
-                            .map_err(|e| (format!("cannot keep the leader snapshot: {e}"), 1))?;
-                        }
                         let old = latest
                             .as_ref()
                             .map_or_else(String::new, |l| l.head.new.clone());
@@ -605,27 +784,27 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 }
             }
         }
-        (Some(_), _) => {
-            obs_block.get_or_insert(Blocked::DriftUnmeasured);
-            observed.insert("leader".into(), json!("unmeasured"));
+    }
+    if let Some(reason) = unmeasured {
+        if !was_unmeasured {
+            wr.push(rec(
+                "leader.unmeasured",
+                json!({"reason": reason}),
+                None,
+                None,
+            ))?;
         }
-        (None, _) => {
-            observed.insert("leader".into(), json!("none"));
-        }
+        observed.insert("leader".into(), json!("unmeasured"));
     }
 
     // --clear-stale-lock (v2.10 high 10): one file, under the ledger lock.
-    if let Some((rel, lock_path, mtime, age)) = clear {
-        match std::fs::remove_file(&lock_path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err((format!("cannot remove {}: {e}", lock_path.display()), 1)),
-        }
+    if let Some(stale) = clear {
+        stale.remove()?;
         let attempt = latest_attempt(&wr.records).map_or(0, |(_, a)| a);
         let name = ws.as_ref().map(|w| w.0.clone()).unwrap_or_default();
         wr.push(rec(
             "ws.lock_cleared",
-            json!({"ws": name, "path": rel, "mtime": mtime, "age_s": age, "attempt": attempt}),
+            json!({"ws": name, "path": stale.rel, "mtime": stale.mtime, "age_s": stale.age, "attempt": attempt}),
             None,
             None,
         ))?;
@@ -657,18 +836,13 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         ));
     }
 
+    // Every block is the ledger's (INV-1·2): `replay` decides the same.
     let decide = |records: &[Record]| {
-        let ledger = {
-            let mut state = af_core::next::State::default();
-            for r in records {
-                state.apply(r);
-            }
-            state.decide()
-        };
-        match &obs_block {
-            Some(b) => Decision::Blocked(b.clone()),
-            None => ledger,
+        let mut state = af_core::next::State::default();
+        for r in records {
+            state.apply(r);
         }
+        state.decide()
     };
     let mut decision = decide(&wr.records);
     let mut approval_refused = false;
@@ -676,8 +850,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         // The token approves exactly the recorded report it was issued for,
         // only while that report blocks, only for a human principal (§5·§7.2).
         let report = project::latest_report(&wr.records);
-        let valid = obs_block.is_none()
-            && decision == Decision::Blocked(Blocked::LeaderStatusDrift)
+        let valid = decision == Decision::Blocked(Blocked::LeaderStatusDrift)
             && principal == Principal::Human
             && report.as_ref().is_some_and(|(_, digest)| {
                 secret(&dir)
@@ -716,8 +889,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             )
     ) || matches!(&decision, Decision::Blocked(Blocked::GraphDeclared { node, key })
         if node == "verify" && key == "error");
-    if obs_block.is_none()
-        && reevaluate
+    if reevaluate
         && let (Some((sha, stacks)), Some(ctl), Some(Installed::Present(record))) = (
             af_core::next::verify_job(&wr.records),
             ctl.as_ref(),
@@ -762,21 +934,19 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             decision = Decision::Blocked(Blocked::BundleInvalid);
         }
     }
-    if obs_block.is_none() && !verify_block {
-        let column = af_core::column(&wr.records);
-        let repeated = standing && decision == before_verify;
-        if !repeated && af_core::needs_blocked_record(&wr.records, &column, &decision) {
-            let blocked = match &decision {
-                Decision::Blocked(b) => b.clone(),
-                _ => unreachable!("blocked"),
-            };
-            wr.push(rec(
-                "run.blocked",
-                serde_json::to_value(&blocked).expect("serialises"),
-                None,
-                None,
-            ))?;
-        }
+    let column = af_core::column(&wr.records);
+    let repeated = verify_block || (standing && decision == before_verify);
+    if !repeated && af_core::needs_blocked_record(&wr.records, &column, &decision) {
+        let blocked = match &decision {
+            Decision::Blocked(b) => b.clone(),
+            _ => unreachable!("blocked"),
+        };
+        wr.push(rec(
+            "run.blocked",
+            serde_json::to_value(&blocked).expect("serialises"),
+            None,
+            None,
+        ))?;
     }
     let records = wr.records.clone();
     let appended = wr.appended.clone();
@@ -970,6 +1140,8 @@ pub fn status_cmd(sel: &Select) -> Outcome {
         })
         .collect();
     report["checkouts"] = json!(checkouts);
+    // Starts killed mid-write (§14.1 v2.10.10): the next `start` undoes them.
+    report["interrupted_starts"] = crate::journal::interrupted(&w.common);
     report["selected"] = json!(selected);
     let mut tail = String::new();
     if let Some(run) = &selected
@@ -985,7 +1157,7 @@ pub fn status_cmd(sel: &Select) -> Outcome {
         // observed_now: a read-only observation (no record, §6 status).
         let mut now_obs = Map::new();
         if let Ok(dir) = RunDir::open(&w.common, run) {
-            now_obs.insert("bundle".into(), json!(bundle_state(&dir, records)));
+            now_obs.insert("bundle".into(), bundle_label(&dir, records));
             let latest = observe::observations(records).last().copied().cloned();
             let leader = match (latest.as_ref(), ctl(&w.common), runsel::ended(records)) {
                 (None, _, _) | (_, _, true) => "none",
@@ -1004,7 +1176,7 @@ pub fn status_cmd(sel: &Select) -> Outcome {
                     )),
                 );
             }
-            let principal = principal::derive(false);
+            let principal = principal::of_run(records);
             let token = (principal == Principal::Human)
                 .then(|| token_of(&dir, run, records))
                 .flatten();
@@ -1049,47 +1221,97 @@ fn aborted_record(run: &str, principal: Principal) -> Map<String, Value> {
     record
 }
 
-/// Seal the damaged ledger into the user state root archive
-/// (`archive/<repo_id>/<run>/{ledger.jsonl, seal.json}`, digest-sealed,
-/// `corrupt: true`); `None` when the state root cannot be determined.
+fn real_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(io::Error::other(format!(
+            "{} is not a directory",
+            path.display()
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            std::fs::create_dir(path)?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Seal a damaged ledger into the user state root archive (§5 v2.10.10):
+/// the directory `archive/<repo_id>/<run>/` holding `ledger.jsonl` and
+/// `seal.json{run, kind, files[{path, sha256, bytes}], last_valid_hash}`,
+/// assembled in a temporary directory and published by one rename. An
+/// archive already there is reused only when its file list is the same.
 fn seal_archive(
     common: &Path,
     run: &str,
     bytes: &[u8],
+    kind: &str,
     last_valid: &str,
     valid: usize,
-) -> Option<PathBuf> {
-    let state =
-        af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok()?;
-    let dir = state.join("archive").join(start::repo_id(common)).join(run);
+) -> io::Result<PathBuf> {
+    let state = af_install::state_root::state_root(&af_install::state_root::Env::from_process())
+        .map_err(io::Error::other)?;
+    let repo = start::repo_id(common)?;
+    let parent = state.join("archive").join(&repo);
+    // The state root's ancestors are the user's (`~/.local/state`), made like XDG does.
+    if let Some(up) = state.parent() {
+        std::fs::create_dir_all(up)?;
+    }
+    for d in [state.clone(), state.join("archive"), parent.clone()] {
+        real_dir(&d)?;
+    }
+    let files = json!([{
+        "path": "ledger.jsonl",
+        "sha256": af_core::ledger::sha256_hex(bytes),
+        "bytes": bytes.len(),
+    }]);
+    let dir = parent.join(run);
+    if std::fs::symlink_metadata(&dir).is_ok() {
+        let existing = af_install::fsutil::read_regular(&dir.join("seal.json"))?
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+        return match existing {
+            Some(seal) if seal["files"] == files => Ok(dir),
+            _ => Err(io::Error::other(format!(
+                "{} exists with other contents — not overwritten",
+                dir.display()
+            ))),
+        };
+    }
     let seal = json!({
         "run": run,
-        "corrupt": true,
-        "sha256": af_core::ledger::sha256_hex(bytes),
+        "kind": kind,
+        "files": files,
         "last_valid_hash": last_valid,
         "valid_records": valid,
         "ts": crate::now_rfc3339(),
     });
+    let tmp = parent.join(format!(".{run}.tmp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
     let result = (|| -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        for d in [
-            state.clone(),
-            state.join("archive"),
-            state.join("archive").join(start::repo_id(common)),
-            dir.clone(),
+        use std::io::Write;
+        real_dir(&tmp)?;
+        for (name, content) in [
+            ("ledger.jsonl", bytes.to_vec()),
+            ("seal.json", line(&seal).into_bytes()),
         ] {
-            if std::fs::symlink_metadata(&d).is_err() {
-                std::fs::create_dir(&d)?;
-                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))?;
-            }
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(tmp.join(name))?;
+            file.write_all(&content)?;
+            file.sync_all()?;
         }
-        if !dir.join("ledger.jsonl").exists() {
-            std::fs::write(dir.join("ledger.jsonl"), bytes)?;
+        std::fs::rename(&tmp, &dir)?;
+        if let Ok(d) = std::fs::File::open(&parent) {
+            let _ = d.sync_all();
         }
-        std::fs::write(dir.join("seal.json"), line(&seal))?;
         Ok(())
     })();
-    result.ok().map(|()| dir)
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    result.map(|()| dir)
 }
 
 /// `abort [--run <id>]` (design §6·§14.1). From the leader any run of the
@@ -1137,12 +1359,12 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     {
         return foreign();
     }
-    let principal = principal::derive(false);
     let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let bytes = dir
         .read_ledger()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
     let read = af_core::read(&bytes, &run);
+    let principal = principal::of_run(&read.ledger.records);
     let mut appended = Vec::new();
     let mut archive = None;
     let action = if read.error.is_some() {
@@ -1153,22 +1375,40 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
                 dir.write_sidecar(&lock, "ledger.corrupt.jsonl", &bytes)
                     .map_err(|e| (format!("cannot archive the ledger: {e}"), 1))?;
             }
-            archive = seal_archive(
+            let kind = match read.error {
+                Some(af_core::ReadError::SchemaAhead { .. }) => "schema_ahead",
+                _ => "corrupt",
+            };
+            // A seal that fails is not an abort: no marker, the claim stays,
+            // and the same command completes it (resume-closed, v2.10.10).
+            let sealed = seal_archive(
                 &w.common,
                 &run,
                 &bytes,
+                kind,
                 read.ledger.tail_hash(),
                 read.ledger.records.len(),
-            );
+            )
+            .map_err(|e| {
+                (
+                    format!(
+                        "cannot seal the archive of run {run}: {e} — nothing was aborted; fix the state root \
+                         and run `af abort --run {run}` again"
+                    ),
+                    1,
+                )
+            })?;
             let marker = json!({
                 "run": run,
                 "last_valid_hash": read.ledger.tail_hash(),
                 "valid_records": read.ledger.records.len(),
-                "corrupt": true,
+                "kind": kind,
+                "corrupt": kind == "corrupt",
                 "archive": "ledger.corrupt.jsonl",
-                "sealed": archive.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                "sealed": sealed.to_string_lossy(),
                 "ts": crate::now_rfc3339(),
             });
+            archive = Some(sealed);
             dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
                 .map_err(|e| (format!("cannot write aborted.json: {e}"), 1))?;
             "marker_written"

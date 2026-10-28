@@ -233,7 +233,8 @@ def _assert_corrupt_and_untouched(af_bin, repo, run, ledger, before):
     assert out["decision"] == _blocked("ledger_corrupt")
     assert out["appended"] == []
     assert ledger.read_bytes() == before
-    assert sorted(p.name for p in ledger.parent.iterdir()) == ["ledger.jsonl"]
+    # nothing af made (a bundle copy, when the fixture pinned one, is the fixture's)
+    assert sorted(p.name for p in ledger.parent.iterdir() if p.name != "bundle") == ["ledger.jsonl"]
 
 
 @pytest.mark.parametrize("case", sorted(_line_ops()))
@@ -542,13 +543,13 @@ def _assert_one_blocked_record(af_bin, repo, run, ledger, base_len, results):
     assert len(records) == base_len + 1
     assert records[-1]["type"] == "run.blocked"
     assert {"decision": "blocked", **records[-1]["payload"]} == PROVIDER_BLOCKED
-    appended = [json.loads(r.stdout)["appended"] for r in results]
+    appended = [json.loads(r.stdout.splitlines()[0])["appended"] for r in results]
     assert sorted(appended, key=len) == [[]] * (len(results) - 1) + [[base_len + 1]]
     code, body, _ = _replay(af_bin, repo, run)
     assert code == 0 and body["verdict"] == "reproduced"
     for result in results:
         assert result.returncode == 2, result.stderr
-        assert json.loads(result.stdout)["decision"] == body["final"]
+        assert json.loads(result.stdout.splitlines()[0])["decision"] == body["final"]
 
 
 def test_two_continues_append_once_via_cas(af_bin: Path, repo: Path):
@@ -653,14 +654,22 @@ def test_lock_path_is_one_file_and_never_guessed(af_bin: Path, repo: Path, tmp_p
 
     ``continue`` from the leader and from a linked worktree serialise on the
     one run lock under the common dir; outside a repository or with a broken
-    ``.git`` pointer the commands stop with rc 2 and create nothing.
+    ``.git`` pointer the commands stop with rc 2 and create nothing. The
+    linked worktree is the run's int ws (design §6 v2.10.10: a linked
+    checkout that is no run's ws names no run).
     """
     run = lf.run_id(1)
-    ledger = lf.write_run(_common(repo), run, PROVIDER_BLOCKED_RUN)
     linked = tmp_path / "linked"
     lf.git(repo, "worktree", "add", "-q", "--detach", str(linked))
+    records = PROVIDER_BLOCKED_RUN[:-1] + [
+        lf.rec("ws.allocated", {"ws": f"int-{run}", "kind": "integration", "path": str(linked.resolve()),
+                                "branch": f"refs/heads/int-{run}", "base_oid": lf.SHA_A,
+                                "host_registrations": None}),
+        PROVIDER_BLOCKED_RUN[-1],
+    ]
+    ledger = lf.write_run(_common(repo), run, records)
     results = _spawn_continues(af_bin, [repo, linked, repo, linked], run)
-    _assert_one_blocked_record(af_bin, repo, run, ledger, len(PROVIDER_BLOCKED_RUN), results)
+    _assert_one_blocked_record(af_bin, repo, run, ledger, len(records), results)
     lock = lf.run_dir(_common(repo), run) / "ledger.lock"
     assert lock.is_file() and lock.stat().st_mode & 0o777 == 0o600
     assert not (linked / ".git").is_dir()
@@ -1268,7 +1277,7 @@ def test_interrupted_lock_initialization_is_resume_closed(af_bin: Path, repo: Pa
     lock, anchor = directory / "ledger.lock", directory / "ledger.lock.anchor"
     assert lock.stat().st_ino == anchor.stat().st_ino == inode
     assert lock.stat().st_nlink == 2
-    assert sorted(p.name for p in directory.iterdir()) == ["ledger.jsonl", "ledger.lock", "ledger.lock.anchor"]
+    assert sorted(p.name for p in directory.iterdir()) == ["bundle", "ledger.jsonl", "ledger.lock", "ledger.lock.anchor"]
     code, body, _ = _replay(af_bin, repo, run)
     assert code == 0 and body["verdict"] == "reproduced"
 
