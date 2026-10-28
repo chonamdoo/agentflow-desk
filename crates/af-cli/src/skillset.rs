@@ -237,8 +237,12 @@ fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str)
         out.push(("local", path.to_owned(), "skills.local.yaml", None));
     }
     if let Some((path, digest)) = staged_add(staging, name)
-        && !out.iter().any(|c| c.1 == path)
+        && let Some(same) = out.iter_mut().find(|c| c.1 == path)
     {
+        // The same path declared and staged: the staged content digest still
+        // binds (PR #27 review) — never dropped by the merge.
+        same.3 = Some(digest.to_owned());
+    } else if let Some((path, digest)) = staged_add(staging, name) {
         let tier = if path.starts_with(&format!("{PROJECT_DIR}/")) {
             "project"
         } else {
@@ -533,6 +537,8 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
     }
     // Detach requests, checked against the closure afterwards: (node, name, origin).
     let mut detached: Vec<(String, String, &'static str)> = Vec::new();
+    // Declared detaches whose name was not attached directly: (node, name).
+    let mut not_direct: Vec<(String, String)> = Vec::new();
     // The cause a staged detach removed, so a later staged attach of the
     // same (name, node) withdraws that detach (PR 16 review, INV-9).
     let mut withdrawn: Vec<(String, String, String)> = Vec::new();
@@ -589,13 +595,19 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
             .map(|l| l["detach"][key].clone())
             .as_ref(),
     ) {
-        if let Some(list) = direct.get_mut(&node) {
-            for name in names {
-                if list.iter().any(|(n, _)| *n == name) {
-                    detached.push((node.clone(), name.clone(), "skills.local.yaml"));
-                    list.retain(|(n, _)| *n != name);
-                }
+        // Every declared detach is recorded, attached directly or not: one
+        // naming a dependency-only skill is checked against the expanded
+        // closure below (V25), never silently re-attached (PR #27 review).
+        for name in names {
+            let removed = direct.get_mut(&node).is_some_and(|list| {
+                let before = list.len();
+                list.retain(|(n, _)| *n != name);
+                list.len() != before
+            });
+            if !removed {
+                not_direct.push((node.clone(), name.clone()));
             }
+            detached.push((node.clone(), name.clone(), "skills.local.yaml"));
         }
     }
     direct.retain(|_, list| !list.is_empty());
@@ -687,6 +699,16 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
 
     // Detach rules (r1 §2.3 (b)·(c), local_detach).
     for (node, name, origin) in &detached {
+        // A declared detach of a name that is neither attached directly nor
+        // reached by the closure changes nothing.
+        if not_direct.iter().any(|(n, nm)| n == node && nm == name)
+            && !set
+                .nodes
+                .get(node)
+                .is_some_and(|l| l.iter().any(|(n, _)| n == name))
+        {
+            continue;
+        }
         if locked.iter().any(|l| l == name) {
             set.errors.push(finding(
                 "V25",
