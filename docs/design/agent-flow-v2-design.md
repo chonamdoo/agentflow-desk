@@ -1331,3 +1331,12 @@ PR 11 리뷰(Opus B1–B4·M1–M8·L1–L9, Codex 1–8)와 조정자 결정을
 반드시 추가할 부정 대조: 첫 render 전 node prompt 삭제/변조; 필수 reference/의존 스킬 누락; 팀 잠금 우회; invalid UTF-8; 본문 내부 `---`; hook submit 전/후 종료; marker만 있고 출력 없음; compact 직전·직후 SPEC 변경; 같은 session의 반복 compact; clear/fork/resume와 takeover; 큰 본문의 끝부분 절단; 오래된 receipt/토큰 재사용; 읽었다는 산문과 nonce 복창만 있고 작업 결과는 틀린 경우. 실제 host conformance는 합성 fixture와 별도 집계한다.
 
 원장 #181 — 유지(열람 관측을 완료 gate로 부활시키지 않음), #223 — 유지(필수 reference 전달), #224 — 유지(pin 불일치 시 다른 정의로 대체 금지), #232·#344 — 유지(author/reviewer 분리), #327·#328 — 유지(status만으로 guidance 금지), #346·#365·#401 — 유지(측정한 토큰 회귀·중복 비용), #331 — 유지(유효한 기준 없이 통과 금지). 새로운 host-dependent 완료 조건·memory store·자동 스킬 승격은 추가하지 않는다.
+
+### 33.7 감싼 lifecycle 명령의 binding 안내 (2026-10-28, v1 실사용 교착 재현)
+
+v1 agent-flow 0.3.21 실사용에서 에이전트가 `agent-flow continue 2>&1 | head -80`처럼 lifecycle 명령을 파이프·리다이렉트로 감싸 실행했고, 명령은 돌고 출력도 나왔지만 bind hook이 직접 호출이 아니라는 이유로 **아무 말 없이** binding을 만들지 않았다. 세션은 진행되는 것처럼 보이다가 뒤의 쓰기에서 "not bound to an active worktree"로 막혔고, 원인을 worktree로 오인해 worktree 정리·run 재시작까지 갔다. v2 bind hook(`single_lifecycle`)도 같은 조건에서 같은 조용한 통과를 했다(재현 guard `test_a_wrapped_lifecycle_command_never_leaves_the_session_silently_unbound`).
+
+- **binding 조건은 그대로다(원장 #291 유지)**: binding은 감싸지 않은 단일 직접 호출(`af start|continue|status|run`, 리다이렉트·대입·파이프·명령 목록 없음)의 줄 머리 `status_json:`/`next_command:`에서만 만든다. 파이프 뒤 프로그램은 출력을 바꿀 수 있으므로 감싼 호출의 출력으로 결속하지 않는다.
+- **조용한 통과를 없앤다**: 명령 안 어느 단순 명령이든 launcher + lifecycle 동사인데 직접 호출 조건을 못 갖췄고, 호출 세션이 live binding을 갖지 않으면 bind hook은 기존 bind 실패 경로(PostToolUse exit 2 + stderr, §8.2 "bind 실패만 exit 2")로 "no binding was recorded — 감싸지 않은 단일 직접 호출로 다시 실행"과 출력에서 읽은 `next_command`(없으면 `af continue`)를 그대로 낸다. 이미 결속된 세션의 감싼 `status`·`continue`에는 내지 않는다(잡음 0). 이것은 안내이지 차단이 아니다 — 사전 차단 규칙(보호 경로 리터럴·파괴 명령 도달) 두 개는 그대로이고 lifecycle 면제 목록도 바뀌지 않는다.
+- **거부 메시지도 원인을 말한다**: unbound 세션의 쓰기 거부(D-M4 출구 3개 + 넷째 줄) 뒤에 "결속은 감싸지 않은 직접 호출만 만든다"는 한 줄을 덧붙인다. 두 채널(PostToolUse exit 2 stderr, 다음 PreToolUse 거부 본문)을 함께 쓰는 이유는 host마다 post hook stderr가 모델에 보이는지가 `[추정]`(Codex)·미지원(OMP `tool_result`)이기 때문이다 — PreToolUse 차단 본문은 모든 1단계 host가 모델에 보이는 유일한 채널이다(§8.2 차단 신호 행).
+- **단계 완료 파일을 요구하지 않는다**: v1의 같은 사고는 runner가 `.agent-flow/runs/<run>/implement.md`를 에이전트가 쓰라고 요구한 데서 막혔다. v2는 어떤 상태에서도 `status_json.required_artifact`가 `null`이고 `next_command`는 `af` 동사뿐이다(guard `test_recovery_command_passes_in_every_blocked_state`가 32개 blocked 상태 전부에서 고정). 단계 진행은 제어기 관측(`evidence.tree`)과 `af` 동사(`plan submit`·`spec confirm` 등)로만 일어난다.

@@ -118,3 +118,112 @@ def test_the_bind_hook_wraps_the_attempt_token_in_its_own_marker(af_bin: Path, t
     assert "\n---\nAF_ATTEMPT_TOKEN=" + token not in context
     emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
     assert len(head.encode()) == emitted["prefix_bytes"] + emitted["suffix_bytes"]
+
+
+# --- team policy over the personal overlay (§11 R14, §33.3) ---------------------------------
+
+PROJECT = ".agent-flow/project-skills/house-rules"
+COMMIT = "c" * 40
+DIGEST = "d" * 64
+
+
+def _team_repo(af_bin: Path, tmp_path: Path, team_skill: str, *, envelope: str = "",
+               attach: str = "    work: [house-rules]\n"):
+    team = (
+        "schema: 1\n"
+        f"{envelope}"
+        "skill_sources:\n  - {id: sec, kind: git, url: 'git@example.com:org/skills.git', ref: main}\n"
+        f"skills:\n  - {team_skill}\n"
+        f"attach:\n  core-stage1@1:\n{attach}"
+    )
+    files = {".agent-flow/team.yaml": team, f"{PROJECT}/SKILL.md": "# house rules (team)\n"}
+    return sh.setup(af_bin, tmp_path, files=files)
+
+
+def _local_same_name(rp, *, attach: bool = False, detach: bool = False) -> None:
+    local = rp.leader / ".agent-flow" / "local-skills" / "house-rules"
+    local.mkdir(parents=True, exist_ok=True)
+    (local / "SKILL.md").write_text("# house rules (mine)\n", encoding="utf-8")
+    text = "skills:\n  - name: house-rules\n    source: path\n    path: .agent-flow/local-skills/house-rules\n"
+    if attach:
+        text += "attach:\n  core-stage1@1:\n    work: [house-rules]\n"
+    if detach:
+        text += "detach:\n  core-stage1@1:\n    work: [house-rules]\n"
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml", text)
+
+
+def _detach_only(rp) -> None:
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml", "detach:\n  core-stage1@1:\n    work: [house-rules]\n")
+
+
+def test_a_personal_skill_cannot_silently_shadow_a_team_declared_name(af_bin: Path, tmp_path: Path):
+    """원장 #224 — 유지(pin된 정의를 다른 정의로 대체하지 않는다) — 설계 §11 R14 우선순위·§33.3(2026-10-28): 팀 선언 이름은 그 선언이 정본이다 — local의 같은 이름은 기본 rc 2(`skill_shadow`)이고 아무것도 쓰지 않는다; 팀이 `shadowable: true`면 local이 가리고 pin의 `shadows[]`·tier가 그것을 기록한다."""
+    rp = _team_repo(af_bin, tmp_path, f"{{name: house-rules, source: repo, path: {PROJECT}}}")
+    _local_same_name(rp)
+    before = sh.residue(rp)
+    refusal = sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))
+    assert refusal["refused"] == "skill_shadow", refusal
+    assert sh.residue(rp) == before
+    allowed = _team_repo(af_bin, tmp_path / "allowed",
+                         f"{{name: house-rules, source: repo, path: {PROJECT}, shadowable: true}}")
+    _local_same_name(allowed)
+    body, _ = sh.ok_start(allowed, "--spec", str(sh.spec_file(allowed)))
+    pin = sh.one(allowed, body["run"], "bundle.pinned")["skills"]["house-rules"]
+    assert pin["tier"] == "local" and pin["shadowable"] is True
+    assert pin["shadows"] == [f"project:{PROJECT}"]
+
+
+def test_a_locked_team_skill_cannot_be_shadowed_or_detached_personally(af_bin: Path, tmp_path: Path):
+    """원장 #224 — 유지 — 설계 §11 R14 `lock: true` = shadowing·개인 detach 잠금, §33.3(2026-10-28 개인 overlay가 팀 정책을 조용히 제거하지 않는다): 잠긴 팀 스킬은 `shadowable: true`여도 local 같은 이름이 rc 2(`skill_locked`), `skills.local.yaml` detach도 rc 2이고, 받아들여진 run의 pin은 `locked: true`다."""
+    skill = f"{{name: house-rules, source: repo, path: {PROJECT}, lock: true, shadowable: true}}"
+    rp = _team_repo(af_bin, tmp_path, skill)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    pin = sh.one(rp, body["run"], "bundle.pinned")["skills"]["house-rules"]
+    assert pin["locked"] is True and pin["tier"] == "project"
+    sh.af(rp, "abort", "--run", body["run"])
+    before = sh.residue(rp)
+    _local_same_name(rp)
+    assert sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))["refused"] == "skill_locked"
+    _detach_only(rp)
+    assert sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))["refused"] == "skill_locked"
+    assert sh.residue(rp)["runs"] == before["runs"]
+
+
+def test_team_policy_can_refuse_the_personal_detach_of_a_team_attach(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §11 R14 `policy_envelope.skills.local_detach: allow|refuse`(기본 allow): `refuse`면 팀 attach의 개인 detach가 rc 2(`skill_detach_refused`); 기본 allow면 detach가 받아들여지고 그 노드에 스킬이 남지 않는다."""
+    skill = f"{{name: house-rules, source: repo, path: {PROJECT}}}"
+    rp = _team_repo(af_bin, tmp_path, skill, envelope="policy_envelope:\n  skills:\n    local_detach: refuse\n")
+    _detach_only(rp)
+    assert sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))["refused"] == "skill_detach_refused"
+    default = _team_repo(af_bin, tmp_path / "default", skill)
+    _detach_only(default)
+    body, _ = sh.ok_start(default, "--spec", str(sh.spec_file(default)))
+    assert "work" not in sh.one(default, body["run"], "bundle.pinned")["skills_placements"]
+
+
+def test_a_team_skill_from_an_external_source_is_refused_not_replaced_by_a_local_file(af_bin: Path, tmp_path: Path):
+    """원장 #224 — 유지(선언한 정의 대신 다른 바이트를 쓰지 않는다) — 설계 §11 R14(팀 source git·tarball은 1b)·§33.3(2026-10-28 지원하지 않는 선언은 성공처럼 받지 않는다): `skill_sources` id를 source로 쓰는 팀 스킬은 leader의 같은 경로 파일이 있어도 rc 2(`unsupported_source`)이고 run이 생기지 않는다."""
+    skill = f"{{name: house-rules, source: sec, path: {PROJECT}, commit: '{COMMIT}', digest: '{DIGEST}'}}"
+    rp = _team_repo(af_bin, tmp_path, skill)
+    assert (rp.leader / PROJECT / "SKILL.md").is_file()
+    before = sh.residue(rp)
+    refusal = sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))
+    assert refusal["refused"] == "unsupported_source", refusal
+    assert "house-rules" in refusal["message"]
+    assert sh.residue(rp) == before
+
+
+@pytest.mark.parametrize("manifest", [
+    pytest.param("inject: [SKILL.md, rules.md]\n", id="inject"),
+    pytest.param("requires_skills: [other]\n", id="requires_skills"),
+])
+def test_a_skill_manifest_meaning_the_stage_does_not_apply_is_refused(af_bin: Path, tmp_path: Path, manifest: str):
+    """원장 #223 — 유지(필수 reference를 빠뜨린 채 진행하지 않는다) — 설계 §11 R14 manifest `inject`·`requires_skills`·§33.3(2026-10-28 미지원 의미의 조용한 수용 금지): 이 단계가 적용하지 않는 manifest 의미를 선언한 스킬은 `inject` 파일·의존 스킬 없이 attach되지 않고 rc 2(`unsupported_manifest`)다."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local_skill(rp, b"# mine\n")
+    (rp.leader / SKILL_DIR / "rules.md").write_text("must follow\n", encoding="utf-8")
+    (rp.leader / SKILL_DIR / "manifest.yaml").write_text("name: mine\n" + manifest, encoding="utf-8")
+    before = sh.residue(rp)
+    refusal = sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))
+    assert refusal["refused"] == "unsupported_manifest", refusal
+    assert sh.residue(rp) == before

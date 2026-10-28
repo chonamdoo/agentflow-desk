@@ -1104,7 +1104,29 @@ struct Overlay {
     copies: Vec<(String, Vec<u8>)>,
 }
 
-fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<(&'static str, Vec<u8>, Value)> {
+/// Where an attached skill's bytes come from and the team policy over it
+/// (§11 R14 priority, §33.3 2026-10-28).
+struct Source {
+    tier: &'static str,
+    bytes: Vec<u8>,
+    source: Value,
+    locked: bool,
+    shadowable: bool,
+    shadows: Vec<String>,
+}
+
+fn team_entry<'a>(decls: &'a Decls, name: &str) -> Option<&'a Value> {
+    decls.team.as_ref()?.skills["skills"]
+        .as_array()?
+        .iter()
+        .find(|s| s["name"] == name)
+}
+
+fn team_locked(decls: &Decls, name: &str) -> bool {
+    team_entry(decls, name).is_some_and(|e| e["lock"] == true)
+}
+
+fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<Source> {
     let read = |path: &Path| -> R<Vec<u8>> {
         let mut bytes = Vec::new();
         af_install::fsutil::open_nofollow(path)
@@ -1117,44 +1139,97 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<(&'static str, Vec<u8
             })?;
         Ok(bytes)
     };
-    if let Some(local) = &decls.skills_local
-        && let Some(entry) = local["skills"]
+    let team = team_entry(decls, name);
+    let locked = team.is_some_and(|e| e["lock"] == true);
+    let shadowable = team.is_some_and(|e| e["shadowable"] == true);
+    let local = decls.skills_local.as_ref().and_then(|l| {
+        l["skills"]
             .as_array()
             .and_then(|a| a.iter().find(|s| s["name"] == name))
-    {
-        let path = ctx
-            .leader
-            .join(entry["path"].as_str().unwrap_or(""))
-            .join("SKILL.md");
-        return Ok((
-            "local",
-            read(&path)?,
-            json!({"kind": "local", "path": entry["path"]}),
-        ));
+    });
+    let team_tier = |e: &Value| match e["source"].as_str() {
+        Some("kit") => "kit",
+        Some("repo") => "project",
+        _ => "team",
+    };
+    if let Some(entry) = local {
+        let mut shadows = Vec::new();
+        if let Some(t) = team {
+            // A team-declared name is that declaration's (§11 R14): a personal
+            // skill of the same name never silently replaces it.
+            if locked {
+                return Err(refuse(
+                    "skill_locked",
+                    format!(
+                        "skill {name} is locked by team.yaml (lock: true): skills.local.yaml cannot \
+                         declare the same name; nothing was written"
+                    ),
+                ));
+            }
+            if !shadowable {
+                return Err(refuse(
+                    "skill_shadow",
+                    format!(
+                        "skill {name} is declared by team.yaml: skills.local.yaml cannot shadow it \
+                         unless the team declares shadowable: true; rename the personal skill — \
+                         nothing was written"
+                    ),
+                ));
+            }
+            // `bundle.pinned.skills[name].shadows[]`: "<tier>:<path>" of the
+            // team declaration the personal skill hides (W-S2).
+            shadows.push(match t["path"].as_str() {
+                Some(path) => format!("{}:{path}", team_tier(t)),
+                None => team_tier(t).to_owned(),
+            });
+        }
+        let dir = ctx.leader.join(entry["path"].as_str().unwrap_or(""));
+        manifest_supported(name, &dir)?;
+        return Ok(Source {
+            tier: "local",
+            bytes: read(&dir.join("SKILL.md"))?,
+            source: json!({"kind": "local", "path": entry["path"]}),
+            locked,
+            shadowable,
+            shadows,
+        });
     }
-    if let Some(team) = &decls.team
-        && let Some(entry) = team.skills["skills"]
-            .as_array()
-            .and_then(|a| a.iter().find(|s| s["name"] == name))
+    if let Some(entry) = team
         && entry["source"] != "kit"
     {
-        let path = ctx
-            .leader
-            .join(entry["path"].as_str().unwrap_or(""))
-            .join("SKILL.md");
-        let tier = if entry["source"] == "repo" {
-            "project"
-        } else {
-            "team"
-        };
-        return Ok((
-            tier,
-            read(&path)?,
-            json!({"kind": tier, "path": entry["path"]}),
-        ));
+        if entry["source"] != "repo" {
+            // §11 R14: team sources (git, tarball) are stage 1b; §33.3: never
+            // the leader's file at the same path in their place.
+            return Err(refuse(
+                "unsupported_source",
+                format!(
+                    "skill {name} comes from team skill source {} (commit + digest): this stage \
+                     does not provision team sources and will not substitute a leader file; \
+                     nothing was written",
+                    entry["source"]
+                ),
+            ));
+        }
+        let dir = ctx.leader.join(entry["path"].as_str().unwrap_or(""));
+        manifest_supported(name, &dir)?;
+        return Ok(Source {
+            tier: "project",
+            bytes: read(&dir.join("SKILL.md"))?,
+            source: json!({"kind": "project", "path": entry["path"]}),
+            locked,
+            shadowable,
+            shadows: Vec::new(),
+        });
     }
     match af_install::asset_bytes(&format!("skills/{name}/SKILL.md")) {
-        Some(bytes) => Ok(("kit", bytes.to_vec(), json!({"kind": "kit"}))),
+        Some(bytes) => Ok(Source {
+            tier: "kit",
+            bytes: bytes.to_vec(),
+            source: json!({"kind": "kit"}),
+            locked,
+            shadowable,
+            shadows: Vec::new(),
+        }),
         None => Err(refuse(
             "unknown_skill",
             format!(
@@ -1162,6 +1237,65 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<(&'static str, Vec<u8
             ),
         )),
     }
+}
+
+/// A skill's `manifest.yaml` may only declare what this stage applies
+/// (§11 R14, §33.3 2026-10-28): an `inject` list beyond `SKILL.md` or any
+/// `requires_skills` would be attached without its files or dependencies,
+/// so it is refused instead of silently dropped.
+fn manifest_supported(name: &str, dir: &Path) -> R<()> {
+    let path = dir.join("manifest.yaml");
+    let mut bytes = Vec::new();
+    match af_install::fsutil::open_nofollow(&path) {
+        Ok(mut f) => {
+            f.read_to_end(&mut bytes).map_err(|e| {
+                refuse(
+                    "unsupported_manifest",
+                    format!("skill {name}: {}: {e}", path.display()),
+                )
+            })?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(refuse(
+                "unsupported_manifest",
+                format!("skill {name}: {}: {e}", path.display()),
+            ));
+        }
+    }
+    let label = path.display().to_string();
+    let doc = af_decl::yaml::load(&bytes, &label, 0)
+        .map_err(|e| refuse("unsupported_manifest", format!("skill {name}: {e}")))?
+        .to_json();
+    let inject_ok = match &doc["inject"] {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty() || (a.len() == 1 && a[0] == "SKILL.md"),
+        _ => false,
+    };
+    let requires_ok = match &doc["requires_skills"] {
+        Value::Null => true,
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    };
+    if inject_ok && requires_ok {
+        return Ok(());
+    }
+    Err(refuse(
+        "unsupported_manifest",
+        format!(
+            "skill {name}: manifest.yaml declares {} — this stage injects SKILL.md only and does not \
+             attach dependent skills, so the skill would reach the model without them; nothing was \
+             written",
+            [
+                (!inject_ok).then_some("inject"),
+                (!requires_ok).then_some("requires_skills")
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(" and ")
+        ),
+    ))
 }
 
 /// A render input is plain UTF-8 text (§33.3, 2026-10-28): no invalid
@@ -1189,6 +1323,39 @@ fn plain_text(what: &str, bytes: &[u8]) -> R<()> {
             ),
         )),
     }
+}
+
+/// A personal detach (skills.local.yaml or staging) of a skill the team
+/// attached to that node (§11 R14): refused for a `lock: true` skill and
+/// when the team declares `policy_envelope.skills.local_detach: refuse`.
+fn personal_detach(decls: &Decls, list: &[(String, &'static str)], name: &str) -> R<()> {
+    if !list
+        .iter()
+        .any(|(n, cause)| n == name && *cause == "attached:team")
+    {
+        return Ok(());
+    }
+    if team_locked(decls, name) {
+        return Err(refuse(
+            "skill_locked",
+            format!(
+                "skill {name} is locked by team.yaml (lock: true): a personal detach of the team attach is refused; nothing was written"
+            ),
+        ));
+    }
+    let refused = decls
+        .team
+        .as_ref()
+        .is_some_and(|t| t.json["policy_envelope"]["skills"]["local_detach"] == "refuse");
+    if refused {
+        return Err(refuse(
+            "skill_detach_refused",
+            format!(
+                "skill {name}: team.yaml policy_envelope.skills.local_detach is refuse — the team attach cannot be detached personally; nothing was written"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
@@ -1241,6 +1408,7 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
             Some("attach" | "add") => add(&mut nodes, node, name, "attached:local"),
             Some("detach") => {
                 if let Some(list) = nodes.get_mut(node) {
+                    personal_detach(decls, list, name)?;
                     list.retain(|(n, _)| n != name);
                 }
             }
@@ -1260,6 +1428,7 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
                     .flatten()
                     .filter_map(Value::as_str)
                 {
+                    personal_detach(decls, list, name)?;
                     list.retain(|(n, _)| n != name);
                 }
             }
@@ -1274,20 +1443,20 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
         let mut placed = Vec::new();
         for (name, cause) in list {
             if !skills.contains_key(name) {
-                let (tier, bytes, source) = skill_source(ctx, decls, name)?;
-                plain_text(&format!("skill {name}"), &bytes)?;
-                let sha = af_core::ledger::sha256_hex(&bytes);
+                let src = skill_source(ctx, decls, name)?;
+                plain_text(&format!("skill {name}"), &src.bytes)?;
+                let sha = af_core::ledger::sha256_hex(&src.bytes);
                 skills.insert(
                     name.clone(),
                     json!({
-                        "sha256": sha, "tier": tier, "bytes": bytes.len(), "inject": [],
-                        "available": [], "source": source,
-                        "eval_status": if tier == "kit" { "candidate" } else { "custom" },
-                        "shadows": [], "host_delivery": "offered", "attached_to": [],
-                        "locked": false, "shadowable": false,
+                        "sha256": sha, "tier": src.tier, "bytes": src.bytes.len(), "inject": [],
+                        "available": [], "source": src.source,
+                        "eval_status": if src.tier == "kit" { "candidate" } else { "custom" },
+                        "shadows": src.shadows, "host_delivery": "offered", "attached_to": [],
+                        "locked": src.locked, "shadowable": src.shadowable,
                     }),
                 );
-                copies.push((format!("skill-{name}.md"), bytes));
+                copies.push((format!("skill-{name}.md"), src.bytes));
             }
             let entry = skills.get_mut(name).expect("inserted");
             entry["attached_to"]

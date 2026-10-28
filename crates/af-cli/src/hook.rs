@@ -309,7 +309,8 @@ fn unbound_lines(world: &World) -> String {
     out.push_str(&format!(
         "\n(1) 이어받기: af continue --worktree {first} --take-over (2) 새 run: af start --composition <id> \
          (3) 무관한 작업: 별도 checkout(git worktree add <path>)에서 — leader 직접 편집은 run 중 차단\
-         \n이 세션에서 지금 가능한 것: 읽기·질문·`af status`·`af render --task`·쓰기 없는 명령(테스트 실행 포함)"
+         \n이 세션에서 지금 가능한 것: 읽기·질문·`af status`·`af render --task`·쓰기 없는 명령(테스트 실행 포함)\
+         \n결속은 감싸지 않은 단일 `af start|continue|status` 직접 호출만 만든다 — 파이프·리다이렉트·`cd … &&`로 감싸 실행했다면 그대로 다시 실행"
     ));
     out
 }
@@ -507,6 +508,47 @@ fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<
     Some(out)
 }
 
+/// A lifecycle call wrapped in a pipe, redirect or command list never binds
+/// (#291: only a single direct call's own output is read), but it is never
+/// silent either (§33.7, 2026-10-28): an unbound session is told that no
+/// binding was recorded and given the direct command to rerun.
+fn wrapped_lifecycle(
+    world: &World,
+    host: Host,
+    event: &HostEvent,
+    command: &str,
+    cwd: Option<&Path>,
+    next: Option<&str>,
+) -> Verdict {
+    let Ok(script) = shell::parse(command) else {
+        return Verdict::Allow;
+    };
+    let launcher = world.launcher();
+    let verb = script.items.iter().find_map(|item| match item {
+        Item::Cmd(cmd) => {
+            let first = cmd.words.first()?;
+            let second = cmd.words.get(1)?;
+            (launcher(&first.value, cwd) && LIFECYCLE_EXEMPT.contains(&second.value.as_str()))
+                .then(|| second.value.clone())
+        }
+        _ => None,
+    });
+    let Some(verb) = verb else {
+        return Verdict::Allow;
+    };
+    if matches!(session(world, host, event), Session::Bound(_)) {
+        return Verdict::Allow;
+    }
+    let rerun = next
+        .filter(|n| worktree_of(n).is_some())
+        .unwrap_or("af continue");
+    Verdict::BindFailed(format!(
+        "af hook bind-host-worktree: `af {verb}` ran wrapped in a pipe, redirect or command list \
+         (`|`, `>`, `2>&1`, `cd … &&`), so no binding was recorded and this session is not bound. \
+         Rerun it as a single direct command from the checkout, with nothing around it: {rerun}"
+    ))
+}
+
 fn worktree_of(next_command: &str) -> Option<String> {
     let words = shell::argv_words(next_command)?;
     let k = words.iter().position(|w| w == "--worktree")?;
@@ -539,9 +581,6 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         return Verdict::Allow;
     };
     let cwd = event_cwd(event);
-    let Some(lifecycle) = single_lifecycle(world, command, cwd.as_deref()) else {
-        return Verdict::Allow;
-    };
     let line = |prefix: &str| {
         event
             .output_lines
@@ -557,6 +596,9 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| line("next_command"));
+    let Some(lifecycle) = single_lifecycle(world, command, cwd.as_deref()) else {
+        return wrapped_lifecycle(world, host, event, command, cwd.as_deref(), next.as_deref());
+    };
     let Some(ws_name) = next.as_deref().and_then(worktree_of) else {
         return Verdict::Allow;
     };

@@ -95,6 +95,7 @@ def test_recovery_command_passes_in_every_blocked_state(af_bin: Path, tmp_path: 
 
     원장 #88 — 유지(경계 재강화가 정상 작업·복구 명령을 막는 풀 수 없는 데드락을 만들지 않는다).
     원장 #89 — 유지(경계 위반 감지가 풀 수 없는 마커로 resume·복구를 막지 않는다 — leader drift 중에도 통과).
+    설계 §4.3 INV-9·§33(2026-10-28): 어떤 blocked 상태도 에이전트에게 단계 완료 파일을 쓰라고 요구하지 않는다 — `status_json.required_artifact`는 항상 `null`이고 `next_command`는 `af` 동사다(v1 `implement.md` 미결속 세션 교착의 재발 방지).
     """
     rp = bh.setup_repo(af_bin, tmp_path)
     assert len(BLOCKED) == 32
@@ -117,6 +118,14 @@ def test_recovery_command_passes_in_every_blocked_state(af_bin: Path, tmp_path: 
         assert bh.af(rp, "status", cwd=a.path).returncode == 0, reason
         cont = bh.af(rp, "continue", "--run", a.run, cwd=a.path)
         assert cont.returncode in (0, 2) and "installation" not in cont.stderr, (reason, cont.stderr)
+        # No state asks the agent to write a stage file (v1 `implement.md`
+        # under `.agent-flow/runs/` was unwritable for an unbound session and
+        # left the run with zero ways out, INV-9): progress is an `af` verb.
+        line = next((l for l in cont.stdout.splitlines() if l.startswith("status_json: ")), None)
+        if line is not None:
+            status = json.loads(line[len("status_json: "):])
+            assert status["required_artifact"] is None, (reason, status)
+            assert status["next_command"] is None or status["next_command"].startswith("af "), (reason, status)
     assert bh.af(rp, "abort", "--run", a.run, cwd=a.path).returncode == 0
 
 
@@ -776,3 +785,28 @@ def test_descendants_that_left_the_process_group_are_killed_and_reaped(af_bin: P
     assert _session_or_group_members(escaped) == []
     time.sleep(3)
     assert not late.exists()
+
+
+@pytest.mark.parametrize("wrap", [
+    pytest.param("{cmd} 2>&1 | head -80", id="pipe_and_redirect"),
+    pytest.param("{cmd} | tail -60", id="pipe"),
+    pytest.param("{cmd} 2>&1", id="redirect"),
+    pytest.param("cd {leader} && {cmd}", id="cd_and"),
+])
+def test_a_wrapped_lifecycle_command_never_leaves_the_session_silently_unbound(af_bin: Path, tmp_path: Path, wrap: str):
+    """원장 #291 — 유지(binding은 단일 직접 호출의 줄 머리 `next_command:`만 읽는다) — 설계 §4.3 INV-9·§8.2 bind exit 2(2026-10-28, v1 agent-flow 0.3.21 실사용 교착 재현): `af start|continue|status`를 파이프·리다이렉트·`cd … &&`로 감싸 실행하면 명령은 돌고 출력도 나오지만 binding은 기록되지 않는다 — 그때 bind hook은 조용히 통과하지 않고 exit 2 + stderr로 "감싸지 않은 직접 호출로 다시 실행"을 그 명령 그대로 안내하며, 직접 호출하면 같은 세션이 결속된다; 이미 결속된 세션의 감싼 `status`에는 안내를 내지 않는다."""
+    rp, body, result = _started(af_bin, tmp_path)
+    run = body["run"]
+    command = wrap.format(cmd=f"af start --composition {sh.COMPOSITION}", leader=rp.leader)
+    wrapped = sh.bind_output(rp, result, command, rp.leader, "sess-wrapped")
+    assert bh.bindings(rp) == [], "a wrapped command must not bind"
+    assert wrapped.returncode == 2, (wrapped.returncode, wrapped.stdout, wrapped.stderr)
+    assert "no binding was recorded" in wrapped.stderr
+    assert f"af continue --worktree int-{run}" in wrapped.stderr
+    direct = sh.bind_output(rp, result, f"af start --composition {sh.COMPOSITION}", rp.leader, "sess-wrapped")
+    assert direct.returncode == 0, direct.stderr
+    [binding] = bh.bindings(rp)
+    assert binding["run"] == run
+    status = sh.af(rp, "status", cwd=sh.ws_of(body))
+    piped = sh.bind_output(rp, status, "af status | head -5", sh.ws_of(body), "sess-wrapped")
+    assert piped.returncode == 0 and piped.stderr == "", piped.stderr
