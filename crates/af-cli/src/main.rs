@@ -10,8 +10,8 @@
 //! `plan schema`, `handoff schema`, the five registered `hook <name>` entry
 //! points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
 //! read-only host adapter views `af host …` (design §8.2), declaration
-//! views `af decl check|profile|stacks` (design §6 G-P15) and `stack detect`
-//! (design §7.1). Arguments match
+//! views `af decl check|profile|stacks` (design §6 G-P15), `stack detect`
+//! (design §7.1) and `stack list|check|confirm|set|remove` (PR 17). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -33,6 +33,7 @@ mod principal;
 mod project;
 mod runsel;
 mod stack;
+mod stack_staging;
 mod start;
 mod store;
 
@@ -64,7 +65,9 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af host collect --host <h> [--exit-code N|--signal N] \
                      | af host transcript --host <h> --transcript <path> --since <t> --until <t> \
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
-                     | af decl stacks | af stack detect [--json] [--max-depth N]";
+                     | af decl stacks | af stack detect [--json] [--max-depth N] \
+                     | af stack list [--run <uuidv7>] [--json] | af stack check \
+                     | af stack confirm|set|remove … [--dry-run]";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
@@ -148,6 +151,7 @@ enum Command {
     Host(host::HostCommand),
     Decl(decl::DeclCommand),
     StackDetect(Vec<String>),
+    Stack(Vec<String>),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -217,6 +221,7 @@ fn parse(args: &[String]) -> Option<Command> {
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
         ["stack", "detect", ..] => Some(Command::StackDetect(args[2..].to_vec())),
+        ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
         ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         _ => None,
     }
@@ -468,6 +473,7 @@ fn run(command: &Command) -> Outcome {
         Command::Host(command) => host::run(command),
         Command::Decl(command) => decl::run(command),
         Command::StackDetect(args) => stack::detect_command(args),
+        Command::Stack(args) => stack_staging::run(args),
         other => Ok((stub(other), 0)),
     }
 }

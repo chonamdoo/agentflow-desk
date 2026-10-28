@@ -203,7 +203,7 @@ def test_stack_set_and_remove_stage_one_declaration_each_and_refuse_what_start_w
 def test_concurrent_staging_appends_chain_their_declaration_digests(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §6 staging 층 `expected_declaration_digest` CAS·R14 A#8: 동시 staging은 lock 아래 CAS — 이긴 entry마다 그 직전 선언의 digest를 담고, 진 호출은 rc 2 "changed since preview"·쓰기 0(조용한 덮어쓰기 없음)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
-    profiles = ["python", "node", "typescript", "generic", "nextjs", "python"]
+    profiles = ["python", "node", "typescript", "generic", "nextjs", "spring"]  # distinct: none is a no-op
     results: list[subprocess.CompletedProcess[str]] = [None] * len(profiles)  # type: ignore[list-item]
 
     def run(i: int) -> None:

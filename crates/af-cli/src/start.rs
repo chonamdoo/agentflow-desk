@@ -170,11 +170,11 @@ fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-struct Decls {
-    team: Option<team::Team>,
+pub(crate) struct Decls {
+    pub(crate) team: Option<team::Team>,
     team_bytes: Option<Vec<u8>>,
-    local: Option<LocalStacks>,
-    staging: Vec<Value>,
+    pub(crate) local: Option<LocalStacks>,
+    pub(crate) staging: Vec<Value>,
     skills_local: Option<Value>,
     skills_local_bytes: Option<Vec<u8>>,
     skills_staging: Vec<Value>,
@@ -191,8 +191,13 @@ fn load(cx: &mut Cx, path: &Path) -> Result<Option<(yaml::Node, Vec<u8>)>, DeclE
 }
 
 fn declarations(ctx: &Ctx) -> Result<Decls, DeclError> {
+    declarations_at(&ctx.leader, &ctx.common)
+}
+
+/// The declarations of the leader `leader` and the staging of `common`.
+pub(crate) fn declarations_at(leader: &Path, common: &Path) -> Result<Decls, DeclError> {
     let mut cx = Cx::new();
-    let dir = ctx.leader.join(".agent-flow");
+    let dir = leader.join(".agent-flow");
     let team_file = load(&mut cx, &dir.join("team.yaml"))?;
     let local_file = load(&mut cx, &dir.join("stacks.local.yaml"))?;
     let skills_file = load(&mut cx, &dir.join("skills.local.yaml"))?;
@@ -208,8 +213,8 @@ fn declarations(ctx: &Ctx) -> Result<Decls, DeclError> {
         Some((node, _)) => Some(af_decl::skills::local(&cx, node)?),
         None => None,
     };
-    let staging = staging::read(&ctx.common, Kind::Stacks)?.entries;
-    let skills_staging = staging::read(&ctx.common, Kind::Skills)?.entries;
+    let staging = staging::read(common, Kind::Stacks)?.entries;
+    let skills_staging = staging::read(common, Kind::Skills)?.entries;
     Ok(Decls {
         team,
         team_bytes: team_file.map(|(_, b)| b),
@@ -470,11 +475,11 @@ fn candidates_value(report: &Report) -> Value {
     serde_json::to_value(&report.candidates).expect("candidates serialise")
 }
 
-fn select(opts: &Options, decls: &Decls, report: &Report) -> R<Selection> {
+fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection> {
     let env = std::env::var("AGENT_FLOW_PROFILE")
         .ok()
         .filter(|v| !v.is_empty());
-    let explicit = opts.profile.as_deref().map(explicit_stack).transpose()?;
+    let explicit = profile.map(explicit_stack).transpose()?;
     let team_stacks = decls.team.as_ref().and_then(|t| t.stacks.clone());
     if let Some(team) = &team_stacks {
         let allow: Vec<String> = decls
@@ -616,9 +621,116 @@ fn select(opts: &Options, decls: &Decls, report: &Report) -> R<Selection> {
 
 // --- profile and policy -------------------------------------------------------------------
 
-struct Pinned {
+pub(crate) struct Pinned {
     stack: Chosen,
     resolved: Resolved,
+}
+
+impl Pinned {
+    /// The resolved profile (gates, `skills.install`, `architecture`).
+    pub(crate) fn profile(&self) -> &Value {
+        &self.resolved.profile
+    }
+}
+
+/// The stack pin `start` computes (and `af stack list|check` previews).
+pub(crate) struct StackPins {
+    pub(crate) pinned: Vec<Pinned>,
+    pub(crate) stack_pins: Vec<Value>,
+    pub(crate) policy: Value,
+    pub(crate) report: Report,
+    pub(crate) declaration_digest: String,
+    pub(crate) effective_digest: String,
+    pub(crate) banners: Vec<Value>,
+}
+
+/// What makes stack banners repeat: the declaration projection and the
+/// provenance a banner reports (W-P1 auto, W-P2 disagreement, W-P5 ignored
+/// overrides, staging).
+fn banner_key(stack_pins: &[Value], effective_digest: &str) -> Value {
+    let provenance: Vec<Value> = stack_pins
+        .iter()
+        .map(|s| {
+            json!([
+                s["id"],
+                s["selected_by"],
+                s["ignored_overrides"],
+                s["disagreement"]
+            ])
+        })
+        .collect();
+    json!({"effective_digest": effective_digest, "provenance": provenance})
+}
+
+/// The banner key of the latest earlier run whose ledger reads cleanly and
+/// pinned stacks (a damaged or foreign-schema ledger is skipped, INV-8: it
+/// changes only a banner's size, never the pin).
+pub(crate) fn previous_stack_pin(views: &[crate::runsel::RunView]) -> Option<Value> {
+    views
+        .iter()
+        .filter_map(|v| {
+            let bundle = v.records.as_ref()?.iter().find_map(|r| match &r.payload {
+                af_core::record::Payload::BundlePinned(b) => Some(b),
+                _ => None,
+            })?;
+            let pins = serde_json::to_value(&bundle.profile.stacks).ok()?;
+            let pins = pins.as_array()?.clone();
+            Some((
+                v.run.clone(),
+                banner_key(&pins, &bundle.profile.effective_digest),
+            ))
+        })
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, key)| key)
+}
+
+/// Set rules over the selected stacks (V29: `depends_on` names a selected
+/// id, no cycle, no duplicate `(profile, root)`), whatever layer they came
+/// from.
+fn check_selection(stacks: &[Chosen]) -> R<()> {
+    for (i, s) in stacks.iter().enumerate() {
+        if stacks[..i]
+            .iter()
+            .any(|o| o.profile == s.profile && o.root == s.root)
+        {
+            return Err(refuse(
+                "declaration",
+                format!(
+                    "stack {}: duplicate (profile, root) ({}, {})",
+                    s.id, s.profile, s.root
+                ),
+            ));
+        }
+        for dep in &s.depends_on {
+            if !stacks.iter().any(|o| &o.id == dep) || dep == &s.id {
+                return Err(refuse(
+                    "declaration",
+                    format!("stack {}: depends_on names no other stack {dep:?}", s.id),
+                ));
+            }
+        }
+    }
+    // A cycle: some stack reaches itself through depends_on.
+    for s in stacks {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut todo: Vec<&str> = s.depends_on.iter().map(String::as_str).collect();
+        while let Some(id) = todo.pop() {
+            if id == s.id {
+                return Err(refuse(
+                    "declaration",
+                    format!("stack {}: depends_on cycle", s.id),
+                ));
+            }
+            if seen.contains(&id) {
+                continue;
+            }
+            seen.push(id);
+            if let Some(o) = stacks.iter().find(|o| o.id == id) {
+                todo.extend(o.depends_on.iter().map(String::as_str));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn symlink_component(root: &Path, rel: &str) -> Option<String> {
@@ -632,25 +744,25 @@ fn symlink_component(root: &Path, rel: &str) -> Option<String> {
     None
 }
 
-fn resolve_stacks(ctx: &Ctx, stacks: &[Chosen]) -> R<Vec<Pinned>> {
+fn resolve_stacks(top: &Path, leader: &Path, stacks: &[Chosen]) -> R<Vec<Pinned>> {
+    check_selection(stacks)?;
     let mut out = Vec::new();
     for s in stacks {
         for rel in [&s.root, &s.provision_root] {
-            if let Some(part) = symlink_component(&ctx.top, rel) {
+            if let Some(part) = symlink_component(top, rel) {
                 return Err(refuse(
                     "declaration",
                     format!("stack {}: {rel:?} has a symlink component {part:?}", s.id),
                 ));
             }
         }
-        let resolved =
-            decl::resolve_profile(&ctx.leader, &s.profile, Some(&s.id)).map_err(|e| {
-                if e.file.is_empty() {
-                    refuse("unknown_profile", e.to_string())
-                } else {
-                    decl_refusal(e)
-                }
-            })?;
+        let resolved = decl::resolve_profile(leader, &s.profile, Some(&s.id)).map_err(|e| {
+            if e.file.is_empty() {
+                refuse("unknown_profile", e.to_string())
+            } else {
+                decl_refusal(e)
+            }
+        })?;
         out.push(Pinned {
             stack: s.clone(),
             resolved,
@@ -1501,6 +1613,181 @@ struct Plan {
     report: Value,
 }
 
+/// The stack pin of a `start` (R15 K-P2·V30·V31·W-P1–W-P5): detection is a
+/// proposal, the selection order applies once, the result is checked against
+/// the catalogue and the team envelope. `af stack list|check` and the
+/// staging previews call the same function (PR 17), so what they show is
+/// what the next `start` pins. `previous` is the stack pin of the latest
+/// readable earlier run: banners are full on a new pin and a badge when the
+/// pin repeats (R14 review #16); it never changes the pin.
+pub(crate) fn pin_stacks(
+    top: &Path,
+    leader: &Path,
+    tool: &Path,
+    profile: Option<&str>,
+    decls: &Decls,
+    previous: Option<&Value>,
+) -> R<StackPins> {
+    let depth = envelope(decls)
+        .get("detect")
+        .and_then(|d| d.get("max_depth"))
+        .and_then(Value::as_u64)
+        .map_or(af_core::detect::DEFAULT_MAX_DEPTH, |d| d as u32);
+    let report = stack::detect_at(top, leader, tool, depth)
+        .map_err(|e| fail("git_unavailable", format!("stack detection: {e}")))?;
+    let selection = select(profile, decls, &report)?;
+    if selection.stacks.len() >= 2 {
+        let mut r = refuse(
+            "multi_stack",
+            format!(
+                "{} stacks were selected ({}); multi-stack verify is stage 1b — declare one stack \
+             (team.yaml stacks[] or stacks.local.yaml) for this run",
+                selection.stacks.len(),
+                selection
+                    .stacks
+                    .iter()
+                    .map(|s| format!("{}:{}@{}", s.id, s.profile, s.root))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        );
+        r.extra
+            .insert("candidates".into(), candidates_value(&report));
+        return Err(r);
+    }
+    let pinned = resolve_stacks(top, leader, &selection.stacks)?;
+    let first = pinned.first().expect("one stack");
+    let required = required_gates(&first.resolved.profile);
+    let require = envelope(decls)
+        .get("require_gates")
+        .and_then(Value::as_str)
+        .unwrap_or("warn")
+        .to_owned();
+    let mut banners: Vec<Value> = Vec::new();
+    let require_reason = (required == 0).then_some(if selection.fallback {
+        "unsupported_stack"
+    } else {
+        "declared_no_gates"
+    });
+    if let Some(reason) = require_reason {
+        if require == "refuse" {
+            return Err(refuse(
+                "require_gates",
+                format!(
+                    "the pinned profile {} has no required gate ({reason}) and the team envelope \
+                 requires gates; declare a gate or change the team envelope",
+                    first.stack.profile
+                ),
+            ));
+        }
+        banners.push(banner(
+            "W-P3",
+            format!("필수 gate 0: verify가 아무것도 증명하지 않음 ({reason})"),
+        ));
+    }
+    let verify_stacks = if selection.team_declared {
+        envelope(decls)
+            .get("verify")
+            .and_then(|v| v.get("stacks"))
+            .and_then(Value::as_str)
+            .unwrap_or("all")
+            .to_owned()
+    } else {
+        "all".to_owned()
+    };
+    let policy = json!({
+        "verify": {"stacks": verify_stacks},
+        "require_gates": require,
+        "require_gates_reason": require_reason,
+    });
+    let projection: Vec<Value> = pinned
+        .iter()
+        .map(|p| {
+            json!({
+                "id": p.stack.id, "profile": p.stack.profile, "digest": p.resolved.digest,
+                "root": p.stack.root, "provision_root": p.stack.provision_root,
+                "depends_on": p.stack.depends_on, "gates_always": p.stack.gates_always,
+            })
+        })
+        .collect();
+    let effective_digest = af_core::ledger::sha256_hex(&af_core::ledger::canonical(
+        &json!({"stacks": projection, "policy": policy}),
+    ));
+    let stack_pins: Vec<Value> = pinned
+    .iter()
+    .enumerate()
+    .map(|(i, p)| {
+        json!({
+            "id": p.stack.id, "profile": p.stack.profile, "digest": p.resolved.digest,
+            "root": p.stack.root, "provision_root": p.stack.provision_root,
+            "depends_on": p.stack.depends_on, "gates_always": p.stack.gates_always,
+            "selected_by": p.stack.selected_by, "overrides_team": p.stack.overrides_team,
+            "ignored_overrides": selection.ignored, "signals": p.stack.signals,
+            "disagreement": if i == 0 { selection.disagreement.clone().unwrap_or(Value::Null) } else { Value::Null },
+            "local_override_digest": p.resolved.local_override_digest,
+        })
+    })
+    .collect();
+    let team_stacks = decls.team.as_ref().and_then(|t| t.stacks.clone());
+    let allow: Vec<String> = decls
+        .team
+        .as_ref()
+        .map(|t| t.envelope.allow_override.clone())
+        .unwrap_or_default();
+    let declaration_digest = stacks::declaration_digest(
+        team_stacks.as_deref().map(|s| (s, allow.as_slice())),
+        decls.local.as_ref(),
+        &decls.staging,
+    );
+    if pinned.iter().any(|p| p.stack.selected_by == "auto") {
+        banners.push(banner(
+            "W-P1",
+            "확정되지 않은 스택(auto) — `af stack confirm --from-detect`로 확정",
+        ));
+    }
+    if selection.disagreement.is_some() {
+        banners.push(banner(
+            "W-P2",
+            "팀 pin과 탐지가 다름 — 차단 아님, 다음 확인 때 반영",
+        ));
+    }
+    if !selection.ignored.is_empty() {
+        banners.push(banner(
+            "W-P5",
+            format!(
+                "팀 pin이 정본 — 무시한 override: {}",
+                selection.ignored.join(", ")
+            ),
+        ));
+    }
+
+    let staged = pinned
+        .iter()
+        .filter(|p| p.stack.selected_by == "staging")
+        .count();
+    if staged > 0 {
+        banners.push(banner(
+            "W-STAGED",
+            format!(
+                "staging 선언 적용(이 run의 bundle만): 스택 {staged}개 — pending — `af stack apply`(1b)로 선언 파일에 반영"
+            ),
+        ));
+    }
+    let repeated = previous.is_some_and(|p| *p == banner_key(&stack_pins, &effective_digest));
+    for b in &mut banners {
+        b["size"] = json!(if repeated { "badge" } else { "full" });
+    }
+    Ok(StackPins {
+        pinned,
+        stack_pins,
+        policy,
+        report,
+        declaration_digest,
+        effective_digest,
+        banners,
+    })
+}
+
 fn banner(code: &str, text: impl Into<String>) -> Value {
     json!({"code": code, "text": text.into()})
 }
@@ -1623,139 +1910,26 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         ));
     }
 
-    // Stacks: detection (a proposal), then the selection order.
-    let depth = envelope(&decls)
-        .get("detect")
-        .and_then(|d| d.get("max_depth"))
-        .and_then(Value::as_u64)
-        .map_or(af_core::detect::DEFAULT_MAX_DEPTH, |d| d as u32);
-    let report = stack::detect_at(&ctx.top, &ctx.leader, &ctx.ctl.path, depth)
-        .map_err(|e| fail("git_unavailable", format!("stack detection: {e}")))?;
-    let selection = select(opts, &decls, &report)?;
-    if selection.stacks.len() >= 2 {
-        let mut r = refuse(
-            "multi_stack",
-            format!(
-                "{} stacks were selected ({}); multi-stack verify is stage 1b — declare one stack \
-                 (team.yaml stacks[] or stacks.local.yaml) for this run",
-                selection.stacks.len(),
-                selection
-                    .stacks
-                    .iter()
-                    .map(|s| format!("{}:{}@{}", s.id, s.profile, s.root))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        );
-        r.extra
-            .insert("candidates".into(), candidates_value(&report));
-        return Err(r);
-    }
-    let pinned = resolve_stacks(ctx, &selection.stacks)?;
+    // Stacks: detection (a proposal), then the selection order (shared with
+    // `af stack list|check` and the staging previews, PR 17).
+    let previous = previous_stack_pin(&views);
+    let StackPins {
+        pinned,
+        stack_pins,
+        policy,
+        report,
+        declaration_digest,
+        effective_digest,
+        mut banners,
+    } = pin_stacks(
+        &ctx.top,
+        &ctx.leader,
+        &ctx.ctl.path,
+        opts.profile.as_deref(),
+        &decls,
+        previous.as_ref(),
+    )?;
     let first = pinned.first().expect("one stack");
-    let required = required_gates(&first.resolved.profile);
-    let require = envelope(&decls)
-        .get("require_gates")
-        .and_then(Value::as_str)
-        .unwrap_or("warn")
-        .to_owned();
-    let mut banners: Vec<Value> = Vec::new();
-    let require_reason = (required == 0).then_some(if selection.fallback {
-        "unsupported_stack"
-    } else {
-        "declared_no_gates"
-    });
-    if let Some(reason) = require_reason {
-        if require == "refuse" {
-            return Err(refuse(
-                "require_gates",
-                format!(
-                    "the pinned profile {} has no required gate ({reason}) and the team envelope \
-                     requires gates; declare a gate or change the team envelope",
-                    first.stack.profile
-                ),
-            ));
-        }
-        banners.push(banner(
-            "W-P3",
-            format!("필수 gate 0: verify가 아무것도 증명하지 않음 ({reason})"),
-        ));
-    }
-    let verify_stacks = if selection.team_declared {
-        envelope(&decls)
-            .get("verify")
-            .and_then(|v| v.get("stacks"))
-            .and_then(Value::as_str)
-            .unwrap_or("all")
-            .to_owned()
-    } else {
-        "all".to_owned()
-    };
-    let policy = json!({
-        "verify": {"stacks": verify_stacks},
-        "require_gates": require,
-        "require_gates_reason": require_reason,
-    });
-    let projection: Vec<Value> = pinned
-        .iter()
-        .map(|p| {
-            json!({
-                "id": p.stack.id, "profile": p.stack.profile, "digest": p.resolved.digest,
-                "root": p.stack.root, "provision_root": p.stack.provision_root,
-                "depends_on": p.stack.depends_on, "gates_always": p.stack.gates_always,
-            })
-        })
-        .collect();
-    let effective_digest = af_core::ledger::sha256_hex(&af_core::ledger::canonical(
-        &json!({"stacks": projection, "policy": policy}),
-    ));
-    let stack_pins: Vec<Value> = pinned
-        .iter()
-        .enumerate()
-        .map(|(i, p)| {
-            json!({
-                "id": p.stack.id, "profile": p.stack.profile, "digest": p.resolved.digest,
-                "root": p.stack.root, "provision_root": p.stack.provision_root,
-                "depends_on": p.stack.depends_on, "gates_always": p.stack.gates_always,
-                "selected_by": p.stack.selected_by, "overrides_team": p.stack.overrides_team,
-                "ignored_overrides": selection.ignored, "signals": p.stack.signals,
-                "disagreement": if i == 0 { selection.disagreement.clone().unwrap_or(Value::Null) } else { Value::Null },
-                "local_override_digest": p.resolved.local_override_digest,
-            })
-        })
-        .collect();
-    let team_stacks = decls.team.as_ref().and_then(|t| t.stacks.clone());
-    let allow: Vec<String> = decls
-        .team
-        .as_ref()
-        .map(|t| t.envelope.allow_override.clone())
-        .unwrap_or_default();
-    let declaration_digest = stacks::declaration_digest(
-        team_stacks.as_deref().map(|s| (s, allow.as_slice())),
-        decls.local.as_ref(),
-        &decls.staging,
-    );
-    if pinned.iter().any(|p| p.stack.selected_by == "auto") {
-        banners.push(banner(
-            "W-P1",
-            "확정되지 않은 스택(auto) — `af stack confirm --from-detect`로 확정",
-        ));
-    }
-    if selection.disagreement.is_some() {
-        banners.push(banner(
-            "W-P2",
-            "팀 pin과 탐지가 다름 — 차단 아님, 다음 확인 때 반영",
-        ));
-    }
-    if !selection.ignored.is_empty() {
-        banners.push(banner(
-            "W-P5",
-            format!(
-                "팀 pin이 정본 — 무시한 override: {}",
-                selection.ignored.join(", ")
-            ),
-        ));
-    }
 
     // Base and target (#159; #208 on reuse).
     let profile = &first.resolved.profile;
