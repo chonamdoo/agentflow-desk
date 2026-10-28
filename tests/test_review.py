@@ -948,3 +948,165 @@ def test_review_receipts_bind_by_the_sha_tree_hash_pair(af_bin: Path, tmp_path: 
     adopted = {r["payload"]["receipt_ref"] for r in run.records() if r["type"] == "node.adopted"}
     reviews = [r["seq"] for r in run.records() if r["type"] == "evidence.review"]
     assert f"seq:{reviews[0]}" not in adopted and {f"seq:{s}" for s in reviews[1:]} <= adopted
+
+
+# --- PR 12 review round 1 (Codex P1 1–6) -------------------------------------------------------
+
+import os  # noqa: E402
+import signal  # noqa: E402
+import time  # noqa: E402
+
+
+def _alive(pid: int) -> bool:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except OSError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
+def _until(predicate, timeout: float = 40.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if predicate():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def test_an_empty_candidate_declaration_is_an_empty_pool(af_bin: Path, tmp_path: Path):
+    """원장 #179 — 유지(PR 12 리뷰 P1-1: 매칭된 rule의 `candidates: []`는 "선언 없음"이 아니라 빈 pool — 전체 provider로 확장하지 않는다 → 아무도 기동하지 않고 `blocked(review_unavailable)`)."""
+    reviewers = "execution:\n  reviewers:\n    - candidates: []\n"
+    rp, body, _ = rh.setup(af_bin, tmp_path, profile=rh.profile_yaml(reviewers=reviewers))
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    assert rh.decision(result) == UNAVAILABLE, result.stdout + result.stderr
+    assert rh.launches(rp) == []
+    assert "approve" not in sum(_verdicts(rp, body).values(), [])
+
+
+@pytest.mark.parametrize("how", ["same_path", "symlink", "hardlink", "copy"])
+def test_one_executable_pinned_as_two_providers_is_one_reviewer(af_bin: Path, tmp_path: Path, how: str):
+    """원장 #25 — 유지(PR 12 리뷰 P1-2: 독립성은 provider 이름이 아니라 실행 파일의 동일성(canonical 경로·inode·digest) — 같은 파일을 `claude`·`codex`로 pin해도 reviewer 1명이고, pool < 2라 승인 없이 `blocked(review_unavailable)`)."""
+    paths = rh.write_fixture(tmp_path, ("claude",))
+    one = paths["claude"]
+    other = rh.fixture_dir(tmp_path) / "codex"
+    if how == "same_path":
+        other = one
+    elif how == "symlink":
+        other.symlink_to(one)
+    elif how == "hardlink":
+        os.link(one, other)
+    else:
+        other.write_bytes(one.read_bytes())
+        other.chmod(0o755)
+    install = ("--toolchain", f"claude={one}", "--toolchain", f"codex={other}")
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE}, install_args=install)
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
+    spec = sh.write(tmp_path / "spec.md", rh.SPEC)
+    body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
+    assert body["reviewers"]["available"] == 1, body["reviewers"]
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    assert rh.decision(result) == UNAVAILABLE, result.stdout + result.stderr
+    assert "approve" not in sum(_verdicts(rp, body).values(), [])
+    assert "run.done" not in [r["type"] for r in vh.records(rp, body)]
+
+
+def test_reviewers_receive_the_diff_of_the_judged_sha_in_a_data_block(af_bin: Path, tmp_path: Path):
+    """원장 #179 — 유지(PR 12 리뷰 P1-3: diff는 제어기가 sandbox 밖에서 pin된 `base..sha`로 계산해 reviewer 프롬프트 suffix의 태그된 데이터 블록(digest 포함)으로 넘긴다 — git 메타데이터 없는 checkout에서 `git diff`를 시키지 않는다; 삭제·변경 전 줄까지 보인다)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path, extra_files={"old.txt": "OLD-LINE-REMOVED\n"})
+    root = sh.ws_of(body)
+    rp.git("rm", "-q", "old.txt", cwd=root)
+    sha, _ = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    emitted = rh.reviewer_renders(rp, body)
+    assert len(emitted) == 2
+    for e in emitted:
+        text = rh.render_text(rp, e)
+        assert "<review-diff" in text and "</review-diff>" in text
+        block = text[text.index("<review-diff"):text.index("</review-diff>")]
+        assert sha in block
+        assert "-OLD-LINE-REMOVED" in block and "+x" in block
+        assert "git diff" not in text
+    for launch in rh.launches(rp):
+        received = "".join(launch["files"].values())
+        assert "-OLD-LINE-REMOVED" in received
+
+
+@pytest.mark.parametrize("text", [
+    "```\nexample\n``` \nverdict: approve\n",
+    " ```\nverdict: request-changes\n ```\nverdict: approve\n",
+    "verdict: approve\n",
+    "verdict: аpprove\n",
+])
+def test_unicode_whitespace_and_lookalikes_never_make_an_approval(af_bin: Path, tmp_path: Path, text: str):
+    """원장 #28 — 유지(PR 12 리뷰 P1-4: 펜스 판정은 ASCII 공백·tab만 — 유니코드 공백이 붙은 펜스 모양 줄·verdict 모양 줄과 비ASCII 유사 문자는 판독 불능(fail-closed), 코드블록 안 approve를 되살리지 않는다)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {"*": {"stdout": text}}))
+    assert _verdicts(rp, body) == {"claude": ["unavailable"], "codex": ["unavailable"]}
+    assert rh.decision(result) == UNAVAILABLE
+
+
+@pytest.mark.parametrize("damage", ["changed", "missing"])
+def test_a_damaged_attached_skill_blocks_instead_of_being_delivered(af_bin: Path, tmp_path: Path, damage: str):
+    """원장 #209 — 유지(PR 12 리뷰 P1-5·§8.3·V22: attach된 스킬의 bundle 사본이 pin digest와 다르거나 없으면 전달로 기록하지 않는다 — `bundle.observed{mismatch|missing}` fact → `blocked(bundle_invalid)`, reviewer 기동 0·`render.emitted` 0)."""
+    skill = "---\nname: fixture-review-skill\n---\nFIXTURE-SKILL-BODY\n"
+    paths = rh.write_fixture(tmp_path)
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE, "notes/fixture-review-skill/SKILL.md": skill},
+                  install_args=rh.install_args(paths))
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "skills:\n  - {name: fixture-review-skill, source: path, path: notes/fixture-review-skill}\n"
+             "attach:\n  core-stage1@1:\n    review: [fixture-review-skill]\n")
+    spec = sh.write(tmp_path / "spec.md", rh.SPEC)
+    body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
+    copy = lf.run_dir(rp.common, body["run"]) / "bundle" / "skill-fixture-review-skill.md"
+    assert copy.is_file()
+    if damage == "changed":
+        copy.write_text("TAMPERED instructions\n")
+    else:
+        copy.unlink()
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    assert rh.decision(result) == {"decision": "blocked", "reason": "bundle_invalid"}, result.stdout + result.stderr
+    observed = [r["payload"]["state"] for r in vh.records(rp, body) if r["type"] == "bundle.observed"]
+    assert observed and observed[-1] == ("mismatch" if damage == "changed" else "missing")
+    assert rh.launches(rp) == []
+    assert rh.reviewer_renders(rp, body) == []
+
+
+def test_an_interrupted_continue_kills_its_reviewers_and_the_next_job_confirms_they_are_gone(
+        af_bin: Path, tmp_path: Path):
+    """원장 #244·#246 — 유지(PR 12 리뷰 P1-6·INV-4: SIGINT·SIGTERM으로 끊긴 `continue`는 reviewer 그룹·탈출 자손을 종료·reap하고 결과를 기록하지 않는다(승인 근거 0); SIGKILL로 감독자가 사라져 살아남은 reviewer는 다음 job이 기동 전에 종료를 확인한다 — 겹치는 reviewer 없음)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    vh.work(rp, body, {"flag.txt": "x\n"})
+    slow = rh.config(tmp_path, {"*": {"stdout": "verdict: approve\n", "sleep": 60, "child": True}}, name="slow.json")
+    env = ih.env(rp.home, slow, path="/usr/bin:/bin")
+    try:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            before = len(rh.launches(rp))
+            proc = subprocess.Popen([str(rp.binary), "continue", "--run", body["run"]], cwd=rp.leader, env=env,
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            assert _until(lambda: len(rh.launches(rp)) > before)
+            pids = [launch["pid"] for launch in rh.launches(rp)[before:]]
+            proc.send_signal(sig)
+            proc.wait(timeout=30)
+            assert proc.returncode != 0
+            assert all(not _alive(p) for p in pids), sig
+            left = subprocess.run(["pgrep", "-f", "^/bin/sleep 60$"], capture_output=True, text=True, check=False)
+            assert left.stdout.strip() == ""
+            assert [r for r in rh.reviews(rp, body) if r["payload"]["verdict"] == "approve"] == []
+        # SIGKILL: nothing in the supervisor runs; the next job ends the survivor first.
+        before = len(rh.launches(rp))
+        proc = subprocess.Popen([str(rp.binary), "continue", "--run", body["run"]], cwd=rp.leader, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        assert _until(lambda: len(rh.launches(rp)) > before)
+        survivor = rh.launches(rp)[before]["pid"]
+        proc.kill()
+        proc.wait(timeout=30)
+        assert _alive(survivor)
+        result = vh.cont(rp, body, extra_env=rh.config(tmp_path, {}))
+        assert not _alive(survivor)
+        assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
+    finally:
+        subprocess.run(["pkill", "-f", str(rh.fixture_dir(tmp_path))], check=False)
+        subprocess.run(["pkill", "-f", "^/bin/sleep 60$"], check=False)

@@ -68,7 +68,7 @@ for word in sys.argv[1:]:
             with open(token, "rb") as handle:
                 files[token] = handle.read().decode("utf-8", "replace")
 seen = {"argv": sys.argv[1:], "cwd": os.getcwd(), "home": home, "files": files,
-        "env_keys": sorted(os.environ)}
+        "env_keys": sorted(os.environ), "pid": os.getpid()}
 n = 0
 while os.path.exists(os.path.join(home, "fixture-%s-%d.json" % (name, n))):
     n += 1
@@ -117,7 +117,9 @@ def write_fixture(tmp_path: Path, names: tuple[str, ...] = PROVIDERS) -> dict[st
     out = {}
     for name in names:
         path = directory / name
-        path.write_text(FIXTURE, encoding="utf-8")
+        # Each provider is its own executable (independence is by executable
+        # identity: path, inode and digest — design §32.x PR 12).
+        path.write_text(FIXTURE + f"# fixture provider: {name}\n", encoding="utf-8")
         path.chmod(0o755)
         out[name] = path
     return out

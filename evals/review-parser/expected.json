@@ -25,5 +25,10 @@
  "24-unclosed-fence": "unavailable",
  "25-self-claimed-reviewers": "unavailable",
  "26-pending-suffix": "unavailable",
- "27-nul-byte": "unavailable"
+ "27-nul-byte": "unavailable",
+ "28-emsp-after-closing-fence": "unavailable",
+ "29-nbsp-indented-fence": "unavailable",
+ "30-nbsp-verdict": "unavailable",
+ "31-ideographic-space-verdict": "unavailable",
+ "32-cyrillic-lookalike": "unavailable"
 }
