@@ -960,6 +960,9 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 let ran = ran?;
                 // Only this call's own appends (v2.10.13 job binding).
                 wr.appended.extend(&ran.appended);
+                if ran.cleanup_failed {
+                    observed.insert("verify_cleanup".into(), json!("failed"));
+                }
                 if ran.bundle_ok {
                     observed.insert("verify".into(), json!("ran"));
                     decision = decide(&wr.records);
