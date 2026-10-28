@@ -57,7 +57,7 @@ Astra(`gpt-6-astra` 요청, provider 모델 ID는 도구에서 미노출)와 Cla
 | 같은 context 세대에서 중복 생략 | 조건부. 기존 placement 계약 유지, 세대 일치는 추가 필요조건, 제출 marker로 생략 금지 |
 | Moru 81/86 재사용률을 안전성/정확성 수치로 사용 | 기각. 원자료·행동 oracle 없이 안전성을 주장할 수 없음 |
 
-추가 정적 발견: `interp.rs`의 `split_once("\n---\n")`는 SKILL.md 내부 Markdown/YAML 구분자를 prefix/suffix 경계로 오인할 수 있다. §33.3은 구조/길이에 따른 분리를 요구한다. hook 출력 상한·절단·무발화·token 전달 경로는 실 host probe로 확인하고, 미관측을 0이나 성공으로 기록하지 않는다.
+추가 정적 발견(2026-10-28 재검토로 범위 정정): `---`를 구조 표지로 쓰는 곳은 셋이다 — `render.rs`의 층 경계(`\n---\n\n## Run state`), `hook.rs`의 `\n---\nAF_ATTEMPT_TOKEN=` 줄(모델이 보는 `additionalContext` 안), `interp.rs`의 `split_once("\n---\n")`(stdout 2 KiB 요약에만 영향이고 digest·전달과 무관). 앞의 둘이 SKILL.md 내부 Markdown/YAML 구분자와 섞일 수 있어 §33.3이 `prefix_bytes` 분리와 token 표지를 요구한다. 같은 재검토에서 `render.emitted.delivery`가 bind hook의 실제 `additionalContext` 제출보다 먼저 `offered`로 기록되는 구조(`hook.rs::owner_context`)를 확인했고, 그 처분은 §33.1 `render.submitted`다. hook 출력 상한·절단·무발화·token 전달 경로는 실 host probe로 확인하고, 미관측을 0이나 성공으로 기록하지 않는다.
 
 ## 설계 반영과 구현 상태
 
