@@ -1,0 +1,543 @@
+"""Skill staging, list, show, check and the status card (design §6 `skill *`, §11 R14; §20.2 PR 16; skill-sources r1 §3.1·§5·§8).
+
+`af skill attach <name> --node <path> [--composition <id@ver>] [--local]
+[--dry-run]`, `af skill detach …` and `af skill add <path> [--node <path>]
+[--dry-run]` are the staging layer: one `SkillChange` (ops, warnings,
+errors, resolved node sets before/after, budget, treatment before/after) is
+computed on the declaration digest it previews and — without `--dry-run` —
+appended to `<common>/agent-flow/skills-staging.json` in one CAS. Nothing
+else is written: not the leader, not the installation, not a run. The next
+`start` applies the staged declaration to its own bundle only.
+
+`af skill list|show|check` read the declarations (team ∪ local ∪ staging ∪
+placement) with the same resolver `start` runs and write nothing.
+
+The guards drive the installed binary of a fixture repository and read only
+what it leaves on disk; nothing imports the implementation.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+import subprocess
+import threading
+from pathlib import Path
+
+import pytest
+
+import boundary_helpers as bh
+import graph_helpers as gh
+import install_helpers as ih
+import ledger_fixture as lf
+import start_helpers as sh
+
+STAGING = "skills-staging.json"
+STAGING_LOCK = "skills-staging.lock"
+SPEC_ONE = "# SPEC\n\n- S1: adds a --flag option (verify: test test_flag)\n"
+BODY = "---\nname: house-rules\ndescription: house rules\n---\n# House rules\n\nAlways write the test first.\n"
+
+
+def _skill(rp: bh.Repo, *args: str, cwd: Path | None = None, extra_env: dict | None = None):
+    return sh.af(rp, "skill", *args, cwd=cwd, extra_env=extra_env)
+
+
+def _json(result: subprocess.CompletedProcess[str], code: int = 0) -> dict:
+    assert result.returncode == code, result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert len(lines) == 1, result.stdout
+    return json.loads(lines[0])
+
+
+def _staging_path(rp: bh.Repo) -> Path:
+    return rp.common / "agent-flow" / STAGING
+
+
+def _staging(rp: bh.Repo) -> list[dict]:
+    path = _staging_path(rp)
+    if not path.exists():
+        return []
+    doc = json.loads(path.read_text("utf-8"))
+    assert doc["schema"] == 1
+    return doc["entries"]
+
+
+def _outside_staging(rp: bh.Repo) -> dict:
+    """Everything a staging verb must not touch: the leader (with its git dir) and HOME, minus the staging pair."""
+    state = ih.tree_state(rp.tmp, skip=("toolbin",))
+    for name in (STAGING, STAGING_LOCK):
+        state.pop(f"leader/.git/agent-flow/{name}", None)
+    return state
+
+
+def _local(rp: bh.Repo, name: str, body: str | bytes = BODY, *, tier: str = "local-skills",
+           manifest: str | None = None) -> Path:
+    """Place a skill directory (placement registers, never attaches — #109)."""
+    directory = rp.leader / ".agent-flow" / tier / name
+    directory.mkdir(parents=True, exist_ok=True)
+    data = body.encode() if isinstance(body, str) else body
+    (directory / "SKILL.md").write_bytes(data)
+    if manifest is not None:
+        (directory / "manifest.yaml").write_text(manifest, encoding="utf-8")
+    return directory
+
+
+def _check(rp: bh.Repo, code: int = 0) -> dict:
+    return _json(_skill(rp, "check"), code)
+
+
+def _codes(items: list[dict]) -> list[str]:
+    return [i["code"] for i in items]
+
+
+def _bundle(rp: bh.Repo, run: str) -> dict:
+    return sh.one(rp, run, "bundle.pinned")
+
+
+def _abort(rp: bh.Repo, run: str) -> None:
+    result = sh.af(rp, "abort", "--run", run)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+# --- the staging layer --------------------------------------------------------------------
+
+
+def test_skill_attach_is_staged_without_leader_write_and_next_start_pins_it(af_bin: Path, tmp_path: Path):
+    """원장 #109 — 변경(배치 = 등록일 뿐 활성 아님: `local-skills/<name>/`는 `af skill attach`가 staging 층에 선언해야 다음 `start`가 노드에 pin) — 설계 §11 R14·skill-sources r1 §3.1·§5(staging = pending 선언, leader 쓰기 0, `start`는 자기 bundle에만 pin하고 staging을 소비하지 않는다)."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "house-rules")
+    # Placement alone attaches nothing.
+    unattached, _ = sh.ok_start(rp)
+    assert _bundle(rp, unattached["run"])["skills_placements"] == {}
+    _abort(rp, unattached["run"])
+    before = _outside_staging(rp)
+
+    digest = _check(rp)["declaration_digest"]
+    preview = _json(_skill(rp, "attach", "house-rules", "--node", "work", "--dry-run"))
+    assert preview["change"] == "skill" and preview["verb"] == "attach"
+    assert preview["dry_run"] is True and preview["applies"] == "preview"
+    assert preview["expected_declaration_digest"] == digest
+    assert preview["composition"] == "core-stage1@1"
+    assert [(o["op"], o["name"], o["node"], o["scope"]) for o in preview["ops"]] == [
+        ("attach", "house-rules", "work", "team")]
+    assert preview["resolved"]["before"].get("work", []) == []
+    [after] = preview["resolved"]["after"]["work"]
+    sha = hashlib.sha256(BODY.encode()).hexdigest()
+    assert (after["name"], after["tier"], after["sha256"], after["cause"]) == ("house-rules", "local", sha,
+                                                                               "attached:local")
+    assert preview["treatment"]["before"] != preview["treatment"]["after"]
+    assert preview["budget"]["after"]["work"] == len(BODY.encode())
+    assert "house-rules" in preview["preview"] and "work" in preview["preview"]
+    assert preview["errors"] == []
+    assert _staging(rp) == [] and _outside_staging(rp) == before
+
+    staged = _json(_skill(rp, "attach", "house-rules", "--node", "work"))
+    assert staged["dry_run"] is False and staged["applies"] == "staged" and staged["staged"] == [1]
+    [entry] = _staging(rp)
+    assert (entry["op"], entry["name"], entry["node"], entry["scope"]) == ("attach", "house-rules", "work", "team")
+    assert entry["expected_declaration_digest"] == digest and entry["content_digest"] is None
+    assert _outside_staging(rp) == before  # leader, its git dir and HOME unchanged
+
+    started, _ = sh.ok_start(rp)
+    pin = _bundle(rp, started["run"])
+    assert pin["skills_placements"]["work"][0][:2] == ["house-rules", sha]
+    assert pin["skills"]["house-rules"]["tier"] == "local"
+    assert pin["skills"]["house-rules"]["eval_status"] == "custom"
+    assert pin["graph"]["eval_status"]["custom"]["cause"] == "attach_overlay"
+    assert pin["graph"]["eval_status"]["custom"]["overlay"]["staging"] == {"seq_max": 1}
+    copy = lf.run_dir(rp.common, started["run"]) / "bundle" / "skill-house-rules.md"
+    assert copy.read_bytes() == BODY.encode()
+    assert any(b["code"] == "W-SKILL-STAGED" for b in started["banners"])
+    assert len(_staging(rp)) == 1  # start never consumes staging (apply is 1b)
+    # The run's pin is the run's: a later staging change does not touch it.
+    _json(_skill(rp, "detach", "house-rules", "--node", "work"))
+    assert _bundle(rp, started["run"]) == pin
+
+
+def test_attached_skill_bodies_are_in_render_output_byte_exact(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §8.3 R14 K-S16(P3: attach 본문은 prefix에 pin 순서대로 구분자 사이에 바이트 그대로) · §6 `af render --task` 재구성 경로(token이 있으면 기록된 digest와 같은 바이트, 없으면 빈 출력 #232)."""
+    rp = sh.setup(af_bin, tmp_path)
+    second = "# Second\n\nno trailing newline"
+    _local(rp, "house-rules")
+    _local(rp, "second", second)
+    _json(_skill(rp, "attach", "house-rules", "--node", "work"))
+    _json(_skill(rp, "attach", "second", "--node", "work"))
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, SPEC_ONE)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    emitted = sh.of_type(rp, run, "render.emitted")[-1]["payload"]
+    rendered = (rp.common / "agent-flow" / emitted["render_ref"]["path"]).read_bytes()
+    assert hashlib.sha256(rendered).hexdigest() == emitted["render_digest"]
+    a = hashlib.sha256(BODY.encode()).hexdigest()
+    b = hashlib.sha256(second.encode()).hexdigest()
+    first_block = (f"<<<skill house-rules {a} {len(BODY.encode())}>>>\n".encode() + BODY.encode()
+                   + f"<<<end skill house-rules {a}>>>\n".encode())
+    second_block = (f"<<<skill second {b} {len(second.encode())}>>>\n".encode() + second.encode() + b"\n"
+                    + f"<<<end skill second {b}>>>\n".encode())
+    assert first_block in rendered and second_block in rendered
+    assert rendered.index(first_block) < rendered.index(second_block)  # pin order
+    prefix = rendered[: emitted["prefix_bytes"]]
+    assert first_block in prefix and second_block in prefix
+    assert [s["name"] for s in emitted["skills"]] == ["house-rules", "second"]
+    assert [s["sha256"] for s in emitted["skills"]] == [a, b]
+    token = sh.attempt_token(rp, run)
+    again = sh.af(rp, "render", "--task", "t1", "--run", run, extra_env={"AF_ATTEMPT_TOKEN": token})
+    assert again.returncode == 0 and again.stdout.encode() == rendered, again.stderr
+    assert sh.af(rp, "render", "--task", "t1", "--run", run).stdout == ""
+
+
+def test_skill_staging_is_allowed_from_bound_int_ws_and_writes_only_runtime_root(af_bin: Path, tmp_path: Path):
+    """원장 #370 — 유지(staging 동사는 lifecycle 면제가 아니고 bound 자기 int ws cwd에서 허용, 쓰기는 runtime root뿐 — 진행 중 run의 pin·ledger·ws는 불변) — 설계 skill-sources r1 §5(B H-1 해소)."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "house-rules")
+    body, result = sh.ok_start(rp)
+    run, ws = body["run"], sh.ws_of(body)
+    bound = sh.bind_output(rp, result, "af start --composition core-stage1", rp.leader)
+    assert bound.returncode == 0, bound.stderr
+    command = "af skill attach house-rules --node work"
+    assert bh.allowed(rp, bh.pre_bash(command, ws)), command
+    ledger = sh.ledger_path(rp, run).read_bytes()
+    ws_state = ih.tree_state(ws, skip=(".agent-flow-scratch",))
+    leader_state = ih.tree_state(rp.leader, skip=(".git/agent-flow/" + STAGING, ".git/agent-flow/" + STAGING_LOCK))
+    staged = _json(_skill(rp, "attach", "house-rules", "--node", "work", cwd=ws))
+    assert staged["staged"] == [1] and run in staged["active_runs"]
+    assert sh.ledger_path(rp, run).read_bytes() == ledger
+    assert ih.tree_state(ws, skip=(".agent-flow-scratch",)) == ws_state
+    assert ih.tree_state(rp.leader, skip=(".git/agent-flow/" + STAGING,
+                                          ".git/agent-flow/" + STAGING_LOCK)) == leader_state
+    assert _bundle(rp, run)["skills_placements"] == {}
+    _abort(rp, run)
+    nxt, _ = sh.ok_start(rp)
+    assert [p[0] for p in _bundle(rp, nxt["run"])["skills_placements"]["work"]] == ["house-rules"]
+
+
+def test_staging_append_is_cas_on_the_previewed_declaration_digest(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 skill-sources r1 §3.1(A#8: staging append는 미리보기한 `expected_declaration_digest`의 CAS — 동시 호출 중 진 쪽은 rc 2 "changed since preview"·쓰기 0, 이긴 entry는 각자 직전 선언의 digest를 담는다)."""
+    rp = sh.setup(af_bin, tmp_path)
+    names = [f"s{i}" for i in range(6)]
+    for name in names:
+        _local(rp, name, f"# {name}\n")
+    results: list[subprocess.CompletedProcess[str]] = [None] * len(names)  # type: ignore[list-item]
+
+    def run(i: int) -> None:
+        results[i] = _skill(rp, "attach", names[i], "--node", "work")
+
+    threads = [threading.Thread(target=run, args=(i,)) for i in range(len(names))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    won = [r for r in results if r.returncode == 0]
+    lost = [r for r in results if r.returncode != 0]
+    assert won, [r.stderr for r in results]
+    for r in lost:
+        assert r.returncode == 2 and "changed since preview" in (r.stdout + r.stderr), r.stdout + r.stderr
+    entries = _staging(rp)
+    assert [e["seq"] for e in entries] == list(range(1, len(entries) + 1)) and len(entries) == len(won)
+    staging = _staging_path(rp)
+    full = staging.read_bytes()
+    for i, entry in enumerate(entries):
+        if i == 0:
+            staging.unlink()
+        else:
+            staging.write_bytes(lf.canonical({"schema": 1, "entries": entries[:i]}) + b"\n")
+        assert entry["expected_declaration_digest"] == _check(rp)["declaration_digest"], i
+    staging.write_bytes(full)
+
+
+def _no_network_available() -> bool:
+    probe = subprocess.run(["unshare", "-rn", "true"], capture_output=True, check=False)
+    return probe.returncode == 0
+
+
+def test_skill_cli_dry_run_writes_nothing_and_touches_no_network(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 skill-sources r1 §3.1·§7.1(`--dry-run`·`list`·`show`·`check`는 쓰기 0, staging 층은 네트워크 0): network namespace 없이도 같은 결과, 저장소·HOME·runtime root 무변경."""
+    if not _no_network_available():
+        pytest.fail("`unshare -rn` is required (AGENTS.md 환경: unshare)")
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "house-rules")
+    _json(_skill(rp, "attach", "house-rules", "--node", "work"))
+    before = ih.tree_state(rp.tmp, skip=("toolbin",))
+    commands = [
+        ["attach", "house-rules", "--node", "review", "--dry-run"],
+        ["detach", "house-rules", "--node", "work", "--dry-run"],
+        ["add", ".agent-flow/local-skills/house-rules", "--dry-run"],
+        ["list", "--json"], ["list"], ["show", "house-rules"], ["check"],
+    ]
+    for args in commands:
+        plain = _skill(rp, *args)
+        isolated = subprocess.run(["unshare", "-rn", str(rp.binary), "skill", *args], cwd=rp.leader,
+                                  env=gh.env(rp.home), capture_output=True, text=True, timeout=60, check=False)
+        assert plain.returncode == 0, (args, plain.stdout, plain.stderr)
+        assert (isolated.returncode, isolated.stdout) == (plain.returncode, plain.stdout), (args, isolated.stderr)
+    assert ih.tree_state(rp.tmp, skip=("toolbin",)) == before
+
+
+def test_skill_commands_are_never_lifecycle_exempt(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — AGENTS.md "lifecycle 면제(`status`/`continue`/`run`/`start`)에 새 명령을 넣지 않는다" · 설계 skill-sources r1 §8.3(`skill`은 일반 명령: bound 세션에서 ws 밖 경로 인자는 막힌다)."""
+    rp = sh.setup(af_bin, tmp_path)
+    body, result = sh.ok_start(rp)
+    ws = sh.ws_of(body)
+    assert sh.bind_output(rp, result, "af start --composition core-stage1", rp.leader).returncode == 0
+    constants = json.loads(sh.af(rp, "boundary", "--dump-constants").stdout)
+    assert constants["lifecycle_exempt"] == ["continue", "run", "start", "status"]
+    assert "skill" not in constants["lifecycle_exempt"]
+    outside = rp.leader / ".agent-flow" / "local-skills" / "x"
+    assert not bh.allowed(rp, bh.pre_bash(f"af skill add {outside}", ws))
+    assert not bh.allowed(rp, bh.pre_bash(f"cd {rp.leader} && af skill attach x --node work", ws))
+    assert bh.allowed(rp, bh.pre_bash(f"cd {rp.leader} && af status", ws))
+
+
+def test_unresolved_or_duplicate_attach_is_a_check_error_not_a_silent_skip(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 skill-sources r1 §8.1 V22(미등록·모호 이름은 오류)·V25(같은 노드 같은 이름 중복·없는 노드 path)·V26(attach kind는 agent_step·review): `attach`·`check`·`start` 모두 rc 2, 조용한 생략 없음."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "house-rules")
+    before = _outside_staging(rp)
+    unknown = _json(_skill(rp, "attach", "nope", "--node", "work"), 2)
+    assert _codes(unknown["errors"]) == ["V22"] and unknown["ops"] == []
+    missing_node = _json(_skill(rp, "attach", "house-rules", "--node", "nowhere"), 2)
+    assert _codes(missing_node["errors"]) == ["V25"]
+    wrong_kind = _json(_skill(rp, "attach", "house-rules", "--node", "verify"), 2)
+    assert _codes(wrong_kind["errors"]) == ["V26"]
+    for bad in (["attach", "Bad_Name", "--node", "work"], ["attach", "house-rules"],
+                ["attach", "house-rules", "--node", "work", "--composition", "nope@1"]):
+        assert _skill(rp, *bad).returncode == 2, bad
+    assert _staging(rp) == [] and _outside_staging(rp) == before
+    _json(_skill(rp, "attach", "house-rules", "--node", "work"))
+    duplicate = _json(_skill(rp, "attach", "house-rules", "--node", "work"), 2)
+    assert _codes(duplicate["errors"]) == ["V25"] and len(_staging(rp)) == 1
+    # A declaration file naming an unregistered skill is a check and start error.
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "attach:\n  core-stage1@1:\n    review: [ghost]\n")
+    checked = _check(rp, 2)
+    assert checked["ok"] is False and "V22" in _codes(checked["errors"])
+    assert "ghost" in json.dumps(checked["errors"])
+    assert sh.refused(sh.start(rp))["refused"] in ("unknown_skill", "declaration")
+    # The same name attached to the same node by two declaration layers is V25.
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "attach:\n  core-stage1@1:\n    work: [house-rules]\n")
+    dup = _check(rp, 2)
+    assert "V25" in _codes(dup["errors"])
+    assert sh.refused(sh.start(rp))["refused"] == "declaration"
+    (rp.leader / ".agent-flow" / "skills.local.yaml").unlink()
+    assert _check(rp)["ok"] is True
+
+
+def test_per_skill_budget_overflow_is_an_error_and_per_node_is_a_recorded_warning(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §11 R14·skill-sources r1 §8.1 V24(inject 합 > per_skill 32 KiB는 오류, 노드 합 > per_node 128 KiB는 경고 + 기록 `render.emitted.budget.over`) · D-S5 잠정 기본값."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "huge", "# huge\n" + "x" * 32 * 1024)
+    big = _json(_skill(rp, "attach", "huge", "--node", "work"), 2)
+    assert _codes(big["errors"]) == ["V24"] and "per_skill" in big["errors"][0]["message"]
+    assert _staging(rp) == []
+    sh.team(rp, "schema: 1\npolicy_envelope:\n  render: {max_tokens: 60000}\n")
+    names = [f"part-{i}" for i in range(5)]
+    for i, name in enumerate(names):
+        _local(rp, name, f"# {name}\n" + chr(ord("a") + i) * (27 * 1024))
+        out = _json(_skill(rp, "attach", name, "--node", "work"))
+        if i < 4:
+            assert "V24" not in _codes(out["warnings"]), i
+    assert "V24" in _codes(out["warnings"]) and out["budget"]["after"]["work"] > 128 * 1024
+    assert "V24" in _codes(_check(rp)["warnings"])
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, SPEC_ONE)))
+    assert any(b["code"] == "V24" for b in body["banners"])
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    budget = sh.of_type(rp, run, "render.emitted")[-1]["payload"]["budget"]
+    assert budget["over"] is True and budget["used"] > budget["per_node_max"] == 128 * 1024
+
+
+TEAM_LOCKED = """schema: 1
+skills:
+  - {name: house-rules, source: repo, path: .agent-flow/project-skills/house-rules, lock: true}
+  - {name: tdd-core, source: repo, path: .agent-flow/project-skills/tdd-core}
+attach:
+  core-stage1@1:
+    work: [house-rules]
+"""
+
+
+def test_locked_team_skill_cannot_be_shadowed_or_detached_including_its_dependency_closure(af_bin: Path,
+                                                                                          tmp_path: Path):
+    """원장 해당 없음 — 설계 §11 R14·skill-sources r1 §2.1 D-S1(팀 선언 이름의 local 가림은 기본 refuse, `shadowable`만 W-S2) · `lock: true` = 가림 불가 + 개인 detach 불가 + `requires_skills` 폐쇄도 같은 잠금(B M-11·A#4) · V23·V25."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "house-rules", "# house\n", tier="project-skills", manifest="requires_skills: [tdd-core]\n")
+    _local(rp, "tdd-core", "# tdd\n", tier="project-skills")
+    sh.team(rp, TEAM_LOCKED)
+    ok = _check(rp)
+    assert [(s["name"], s["cause"]) for s in ok["nodes"]["work"]] == [
+        ("house-rules", "attached:team"), ("tdd-core", "dependency_of:house-rules")]
+    before = _outside_staging(rp)
+    for name in ("house-rules", "tdd-core"):
+        refused = _json(_skill(rp, "detach", name, "--node", "work"), 2)
+        assert _codes(refused["errors"]) == ["V25"], name
+        assert "lock" in refused["errors"][0]["message"], refused
+    assert _staging(rp) == [] and _outside_staging(rp) == before
+    # A local copy of a locked name (or of its dependency) is refused, even marked shadowable.
+    for name in ("house-rules", "tdd-core"):
+        shadow = _local(rp, name, "# mine\n")
+        checked = _check(rp, 2)
+        assert "V23" in _codes(checked["errors"]) and name in json.dumps(checked["errors"]), name
+        assert sh.refused(sh.start(rp))["refused"] == "declaration"
+        shutil.rmtree(shadow)
+    # Without lock: shadowing a team name is refused unless shadowable, which warns (W-S2) and pins `shadows`.
+    sh.team(rp, TEAM_LOCKED.replace(", lock: true", ""))
+    shadow = _local(rp, "tdd-core", "# mine\n")
+    assert "V23" in _codes(_check(rp, 2)["errors"])
+    sh.team(rp, TEAM_LOCKED.replace(", lock: true", "").replace(
+        "path: .agent-flow/project-skills/tdd-core}", "path: .agent-flow/project-skills/tdd-core, shadowable: true}"))
+    warned = _check(rp)
+    assert "W-S2" in _codes(warned["warnings"])
+    started, _ = sh.ok_start(rp)
+    pinned = _bundle(rp, started["run"])["skills"]["tdd-core"]
+    assert pinned["tier"] == "local" and pinned["shadows"] and pinned["shadowable"] is True
+    assert pinned["sha256"] == hashlib.sha256(b"# mine\n").hexdigest()
+    shutil.rmtree(shadow)
+
+
+def test_detach_of_a_required_dependency_is_refused_with_the_requiring_skill_named(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 skill-sources r1 §2.3 detach 규칙 (b)(남은 스킬이 `requires_skills`로 요구하는 이름의 detach는 명시 거부, 조용한 재부착 없음)·(5) 전이적 폐쇄 append(cause `dependency_of:<name>`, diamond 1회)."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "outer", "# outer\n", manifest="requires_skills: [middle, base]\n")
+    _local(rp, "middle", "# middle\n", manifest="requires_skills: [base]\n")
+    _local(rp, "base", "# base\n")
+    _json(_skill(rp, "attach", "outer", "--node", "work"))
+    work = _check(rp)["nodes"]["work"]
+    assert [(s["name"], s["cause"]) for s in work] == [
+        ("outer", "attached:local"), ("middle", "dependency_of:outer"), ("base", "dependency_of:outer")]
+    refused = _json(_skill(rp, "detach", "base", "--node", "work"), 2)
+    assert _codes(refused["errors"]) == ["V25"] and "outer" in refused["errors"][0]["message"]
+    gone = _json(_skill(rp, "detach", "outer", "--node", "work"))
+    assert gone["resolved"]["after"].get("work", []) == []
+    # A requires_skills cycle is V25.
+    _local(rp, "base", "# base\n", manifest="requires_skills: [outer]\n")
+    _json(_skill(rp, "attach", "middle", "--node", "review"), 2)
+
+
+def test_staged_add_registers_a_path_with_its_content_digest_and_start_refuses_drift(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 skill-sources r1 §3.1·§5(`add <path>`는 경로·내용 digest를 pending으로 기록하고 `start`는 digest가 다르면 거부(B M-9)); host root 아래 경로는 제자리 등록 불가(복사 승격은 1b)."""
+    rp = sh.setup(af_bin, tmp_path)
+    directory = rp.leader / "tools" / "skills" / "linting"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("# lint\n", encoding="utf-8")
+    sh.commit_all(rp, "skill source")
+    added = _json(_skill(rp, "add", "tools/skills/linting", "--node", "work"))
+    [entry] = _staging(rp)
+    assert (entry["op"], entry["name"], entry["node"], entry["path"]) == ("add", "linting", "work",
+                                                                         "tools/skills/linting")
+    assert entry["content_digest"] == hashlib.sha256(b"# lint\n").hexdigest()
+    assert [s["name"] for s in added["resolved"]["after"]["work"]] == ["linting"]
+    body, _ = sh.ok_start(rp)
+    assert _bundle(rp, body["run"])["skills"]["linting"]["sha256"] == entry["content_digest"]
+    _abort(rp, body["run"])
+    (directory / "SKILL.md").write_text("# lint changed\n", encoding="utf-8")
+    sh.commit_all(rp, "drift")
+    assert "V22" in _codes(_check(rp, 2)["errors"])
+    assert sh.refused(sh.start(rp))["refused"] in ("declaration", "unknown_skill")
+    for bad in ("/etc", "../x", ".claude/skills/x", "nowhere/at-all"):
+        assert _skill(rp, "add", bad).returncode == 2, bad
+
+
+def test_damaged_skill_staging_is_an_error_for_every_skill_verb_and_never_empty(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — AGENTS.md "손상·미지원 스키마를 빈 상태로 읽지 않는다"·설계 §5 INV-8 공유 입력·V28: 손상된 `skills-staging.json`은 list·show·check·attach·detach·add 모두 rc 2, 쓰기 0, `start`도 거부."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "house-rules")
+    path = sh.write(_staging_path(rp), "{\"schema\": 1, \"entries\": [")
+    damaged = path.read_bytes()
+    for args in (["list"], ["list", "--json"], ["show", "house-rules"], ["check"],
+                 ["attach", "house-rules", "--node", "work"], ["detach", "house-rules", "--node", "work"],
+                 ["add", ".agent-flow/local-skills/house-rules"]):
+        result = _skill(rp, *args)
+        assert result.returncode == 2, (args, result.stdout, result.stderr)
+        assert STAGING in result.stdout + result.stderr, args
+    assert path.read_bytes() == damaged
+    assert sh.refused(sh.start(rp))["refused"] == "declaration"
+
+
+def test_skill_list_show_and_the_status_card_come_from_declarations_or_the_run_pin(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 skill-sources r1 §3.1·§3.5(`list`는 노드별 집합·cause·tier·digest·bytes, `--run`은 그 run의 pin과 `render.emitted`(delivery) — 재해석 없음; `show`는 한 스킬 전부; status 카드 `skills:` 줄은 pin·ledger 사실만)."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "house-rules")
+    _local(rp, "spare", "# spare\n")
+    _json(_skill(rp, "attach", "house-rules", "--node", "work"))
+    listed = _json(_skill(rp, "list", "--json"))
+    assert listed["source"] == "next_start" and listed["pending"] == 1
+    assert [(s["name"], s["tier"]) for s in listed["nodes"]["work"]] == [("house-rules", "local")]
+    assert listed["unattached"] == 1
+    assert {r["name"] for r in listed["registered"]} >= {"house-rules", "spare"}
+    shown = _json(_skill(rp, "show", "house-rules"))
+    assert shown["name"] == "house-rules" and shown["tier"] == "local"
+    assert shown["path"] == ".agent-flow/local-skills/house-rules"
+    assert shown["sha256"] == hashlib.sha256(BODY.encode()).hexdigest() and shown["inject"] == ["SKILL.md"]
+    assert shown["attached_to"] == [{"composition": "core-stage1@1", "node": "work", "cause": "attached:local"}]
+    assert _skill(rp, "show", "nope").returncode == 2
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, SPEC_ONE)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    # Later declaration changes do not change what the run shows.
+    _json(_skill(rp, "attach", "spare", "--node", "work"))
+    of_run = _json(_skill(rp, "list", "--run", run, "--json"))
+    assert of_run["source"] == "run"
+    assert [s["name"] for s in of_run["nodes"]["work"]] == ["house-rules"]
+    assert of_run["nodes"]["work"][0]["delivery"] == "offered"
+    status = sh.af(rp, "status", "--run", run)
+    row = {r["run"]: r for r in sh.report(status)["runs"]}[run]
+    card = row["skills_card"]
+    assert card.startswith("skills: work 1(house-rules@") and "delivery: offered" in card
+    assert "spare" not in card
+
+
+# --- R14 1a termination condition (§20.2 PR 16, 1a 종료 조건 (6)) -------------------------------
+
+
+def test_local_skill_staged_attach_run_reaches_done_with_digest_delivery_and_stable_prefix(af_bin: Path,
+                                                                                         tmp_path: Path):
+    """원장 해당 없음 — 설계 §20.2 PR 16·1a 종료 조건 (6)(R14): `core-stage1` `work`에 local 스킬 1개를 staging 층으로 attach한 run이 `done`에 닿고, `render.emitted`가 그 digest와 `delivery` 등급을 담으며, 같은 node family의 모든 attempt에서 `prefix_digest`가 동일하다.
+
+    The run is started for real (staging attach → `start` pin → `continue`
+    renders `work`, a take-over rotates the attempt). Its ledger and bundle
+    then continue as a fixture run (the reviewer launcher is PR 12): the
+    facts a real run would observe are appended and `af continue` carries
+    out every decision until `run.done`; `af replay` reproduces it.
+    """
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "house-rules")
+    _json(_skill(rp, "attach", "house-rules", "--node", "work"))
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, SPEC_ONE)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    take = sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", cwd=rp.leader)
+    assert take.returncode == 0, take.stdout + take.stderr
+    sha = hashlib.sha256(BODY.encode()).hexdigest()
+    real = sh.records(rp, run)
+    emitted = [r["payload"] for r in real if r["type"] == "render.emitted"]
+    work = [e for e in emitted if any(s["name"] == "house-rules" for s in e["skills"])]
+    assert len(work) >= 2 and len({e["attempt"] for e in work}) >= 2, emitted
+    for e in work:
+        assert [(s["name"], s["sha256"]) for s in e["skills"]] == [("house-rules", sha)]
+        assert e["delivery"] in ("guaranteed", "hook", "offered")
+    assert len({e["prefix_digest"] for e in work}) == 1
+
+    # The same ledger and bundle continue as a fixture run up to done.
+    repo = gh.repo(af_bin, tmp_path / "fixture")
+    fixture = gh.Run(af_bin, repo, 1, gh.strip(real))
+    shutil.copytree(lf.run_dir(rp.common, run) / "bundle", lf.run_dir(repo / ".git", fixture.run) / "bundle",
+                    dirs_exist_ok=True)
+    fixture.add(gh.tree(lf.SHA_B), lf.edge_taken(fixture.active(), "exited", "verify", fixture.next_invocation()),
+                gh.verify(lf.SHA_B, "fail"))
+    assert fixture.decision() == {"decision": "render"}  # verify fail → work again (same family)
+    fixture.add(gh.tree(lf.SHA_C), lf.edge_taken(fixture.active(), "exited", "verify", fixture.next_invocation()),
+                gh.verify(lf.SHA_C))
+    assert fixture.decision() == {"decision": "review"}
+    fixture.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C),
+                gh.integrity(lf.SHA_C))
+    assert fixture.decision() == {"decision": "done"}
+    assert fixture.types()[-1] == "run.done"
+    all_work = [r["payload"] for r in fixture.records() if r["type"] == "render.emitted"
+                and any(s["name"] == "house-rules" for s in r["payload"]["skills"])]
+    assert len(all_work) > len(work)
+    assert len({e["prefix_digest"] for e in all_work}) == 1
+    assert all([(s["name"], s["sha256"]) for s in e["skills"]] == [("house-rules", sha)] for e in all_work)
+    code, replayed = fixture.replay()
+    assert code == 0 and replayed["verdict"] == "reproduced", replayed
