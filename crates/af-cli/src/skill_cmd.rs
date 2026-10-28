@@ -735,7 +735,7 @@ fn delivery_of(records: &[Record], name: &str) -> Value {
         .rev()
         .find_map(|r| match &r.payload {
             Payload::RenderEmitted(e) if e.skills.iter().any(|s| s.name == name) => {
-                serde_json::to_value(&e.delivery).ok()
+                serde_json::to_value(e.delivery).ok()
             }
             _ => None,
         })
@@ -903,7 +903,7 @@ pub fn card(records: &[Record], pending: Option<usize>) -> Option<String> {
         text.push_str(&format!(" · pending {n}"));
     }
     let delivery = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::RenderEmitted(e) if !e.skills.is_empty() => serde_json::to_value(&e.delivery)
+        Payload::RenderEmitted(e) if !e.skills.is_empty() => serde_json::to_value(e.delivery)
             .ok()
             .and_then(|v| v.as_str().map(str::to_owned)),
         _ => None,

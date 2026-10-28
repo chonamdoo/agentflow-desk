@@ -1091,8 +1091,15 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
     let key = format!("{}@{}", comp.id, comp.version);
     let set = crate::skillset::overlay(&ctx.leader, decls, &decls.skills_staging, &key);
     if let Some(first) = set.errors.first() {
+        // V22 keeps the refusal code `unknown_skill`; the other checks are
+        // declaration errors.
+        let code = if first.code == "V22" {
+            "unknown_skill"
+        } else {
+            "declaration"
+        };
         let mut r = refuse(
-            "declaration",
+            code,
             format!("{}: {} — nothing was written", first.code, first.message),
         );
         r.extra.insert(
