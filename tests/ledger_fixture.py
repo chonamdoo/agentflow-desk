@@ -31,6 +31,9 @@ SHA_A = "a" * 40
 SHA_B = "b" * 40
 SHA_C = "c" * 40
 DIGEST = "d" * 64
+# The bundle copy of a fixture run (`runs/<id>/bundle/composition.yaml`, design §5 v2.10.10).
+FIXTURE_COMPOSITION = b"id: fixture\nversion: 1\n"
+FIXTURE_COMPOSITION_DIGEST = hashlib.sha256(FIXTURE_COMPOSITION).hexdigest()
 
 
 def canonical(obj) -> bytes:
@@ -188,7 +191,7 @@ def bundle_pinned(stacks: list[dict] | None = None, verify_stacks: str = "all") 
         "graph": {
             "id": "core-stage1",
             "version": 1,
-            "digest_source": DIGEST,
+            "digest_source": FIXTURE_COMPOSITION_DIGEST,
             "digest_expanded": DIGEST,
             "treatment_digest": DIGEST,
             "subgraphs": {},

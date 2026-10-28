@@ -110,6 +110,9 @@ def make_run(repo: Repo, n: int, *, extra: list | None = None, claim: bool = Tru
     run = Run(run=run_id, ws=ws, path=path)
     run.records = run_records(run, base, extra=extra)
     lf.write_run(repo.common, run_id, run.records)
+    bundle = lf.run_dir(repo.common, run_id) / "bundle"  # the pin copy `start` keeps (§5 v2.10.10)
+    bundle.mkdir(mode=0o700, exist_ok=True)
+    (bundle / "composition.yaml").write_bytes(lf.FIXTURE_COMPOSITION)
     if claim:
         claim_dir = repo.leader / ".agent-flow" / "runs" / run_id
         claim_dir.mkdir(parents=True, exist_ok=True)

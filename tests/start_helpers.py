@@ -222,6 +222,7 @@ if [ -n "{fail or ''}" ] && [ "$sub" = "{fail or ''}" ]; then
     exit 128
   fi
 fi
+if [ "$sub" = "status" ] && [ -e {directory}/slow ]; then sleep 3; fi
 exec /usr/bin/git "$@"
 """
     counter.unlink(missing_ok=True)

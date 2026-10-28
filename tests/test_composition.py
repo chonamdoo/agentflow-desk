@@ -123,12 +123,15 @@ def test_bundle_digest_mismatch_blocks_and_refuses_new_approval(af_bin, tmp_path
     drifted = sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=host)
     token = sh.lines(drifted)["approval_command"].rsplit(" ", 1)[1]
     copy.write_text(copy.read_text() + "# edited\n")
-    before = sh.ledger_path(rp, run).read_bytes()
+    import json
     result = sh.af(rp, "continue", "--run", run, "--approve", token, cwd=ws, extra_env=host)
     assert result.returncode == 2
     assert sh.report(result)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}
     assert "approval_command" not in sh.lines(result)
-    assert sh.ledger_path(rp, run).read_bytes() == before
+    # The block is a ledger fact (v2.10.10 §5 `bundle.observed`): replay reproduces it (INV-2).
+    assert sh.of_type(rp, run, "bundle.observed")[-1]["payload"]["state"] == "mismatch"
+    replay = json.loads(sh.af(rp, "replay", "--run", run).stdout)
+    assert replay["final"] == sh.report(result)["decision"]
     assert not sh.of_type(rp, run, "approval.leader_drift_ack")
     status = sh.af(rp, "status", "--run", run)
     assert {r["run"]: r for r in sh.report(status)["runs"]}[run]["observed_now"]["bundle"] == "mismatch"
