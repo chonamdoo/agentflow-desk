@@ -25,7 +25,7 @@ use std::path::Path;
 use af_core::Decision;
 use af_core::ledger::{Record, sha256_hex};
 use af_core::next::{Effect, State, fold};
-use af_core::record::{CostKind, CostStatus, Payload};
+use af_core::record::{BundleState, CostKind, CostStatus, Payload};
 use af_core::render::{self, Inputs, SkillBody};
 use serde_json::{Map, Value, json};
 
@@ -500,26 +500,85 @@ pub fn collect(
 
 // --- render -------------------------------------------------------------------------------
 
+/// How a bundle member read compares to its pin (§33.3, 2026-10-28):
+/// `same`, `mismatch` (other bytes, or a non-regular file / symlink in its
+/// place), `missing`, or `unreadable` (the read itself failed — EIO,
+/// permission — the re-evaluable `io`, never a new digest).
+pub fn member_state(read: std::io::Result<Option<Vec<u8>>>, pinned: &str) -> BundleState {
+    match read {
+        Ok(Some(bytes)) if sha256_hex(&bytes) == pinned => BundleState::Same,
+        Ok(Some(_)) => BundleState::Mismatch,
+        Ok(None) => BundleState::Missing,
+        Err(e) => match e.raw_os_error() {
+            Some(code)
+                if code == rustix::io::Errno::LOOP.raw_os_error()
+                    || code == rustix::io::Errno::NOTDIR.raw_os_error()
+                    || code == rustix::io::Errno::ISDIR.raw_os_error() =>
+            {
+                BundleState::Mismatch
+            }
+            Some(_) => BundleState::Unreadable,
+            None => BundleState::Mismatch,
+        },
+    }
+}
+
+/// The worse of two member states: a changed member makes the bundle
+/// invalid whatever else could not be read.
+pub fn worse(a: BundleState, b: BundleState) -> BundleState {
+    let rank = |s: BundleState| match s {
+        BundleState::Same => 0,
+        BundleState::Unreadable => 1,
+        BundleState::Missing => 2,
+        BundleState::Mismatch => 3,
+    };
+    if rank(b) > rank(a) { b } else { a }
+}
+
 /// The attached skills' bundle copies against their pins (v2.10.14 PR #25
-/// review): `None` when every attached copy matches its `sha256`,
-/// `Some(true)` when one is missing, `Some(false)` when one is unreadable
-/// or differs. Attached copies are bundle members (`bundle_invalid`).
-pub fn skill_copies_state(dir: &RunDir, records: &[Record]) -> Option<bool> {
-    let bundle = records.iter().find_map(|r| match &r.payload {
+/// review): attached copies are bundle members (`bundle_invalid`).
+pub fn skill_copies_state(dir: &RunDir, records: &[Record]) -> BundleState {
+    let Some(bundle) = records.iter().find_map(|r| match &r.payload {
         Payload::BundlePinned(b) => Some(b),
         _ => None,
-    })?;
-    let mut state = None;
+    }) else {
+        return BundleState::Same;
+    };
+    let mut state = BundleState::Same;
     for placed in bundle.skills_placements.values() {
         for (name, sha, _, _) in placed {
-            match dir.read_in("bundle", &format!("skill-{name}.md")) {
-                Ok(Some(bytes)) if sha256_hex(&bytes) == *sha => {}
-                Ok(None) => return Some(true),
-                _ => state = Some(false),
-            }
+            let read = dir.read_in("bundle", &format!("skill-{name}.md"));
+            state = worse(state, member_state(read, sha));
         }
     }
     state
+}
+
+/// The node prompt copies against `bundle.graph.prompts` (§33.3,
+/// 2026-10-28): a prompt copy is a bundle member like a skill copy.
+pub fn prompt_copies_state(dir: &RunDir, records: &[Record]) -> BundleState {
+    let Some(bundle) = records.iter().find_map(|r| match &r.payload {
+        Payload::BundlePinned(b) => Some(b),
+        _ => None,
+    }) else {
+        return BundleState::Same;
+    };
+    let mut state = BundleState::Same;
+    for (reference, sha) in &bundle.graph.prompts {
+        state = worse(state, member_state(read_prompt(dir, reference), sha));
+    }
+    state
+}
+
+/// `bundle/<prompt_ref>` (`prompts/work.md` → `bundle/prompts/work.md`).
+fn read_prompt(dir: &RunDir, reference: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let (sub, name) = reference.rsplit_once('/').unwrap_or(("", reference));
+    let subdir = if sub.is_empty() {
+        "bundle".to_owned()
+    } else {
+        format!("bundle/{sub}")
+    };
+    dir.read_in(&subdir, name)
 }
 
 /// The render bytes of the active invocation from the bundle copy.
@@ -532,15 +591,19 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Rend
         _ => None,
     })?;
     let prompt_ref = node.param_str("prompt_ref").map(str::to_owned);
-    let prompt = prompt_ref.as_ref().and_then(|reference| {
-        let (sub, name) = reference.rsplit_once('/').unwrap_or(("", reference));
-        let subdir = if sub.is_empty() {
-            "bundle".to_owned()
-        } else {
-            format!("bundle/{sub}")
-        };
-        dir.read_in(&subdir, name).ok().flatten()
-    });
+    // Never a render without its pinned prompt, nor with other bytes under
+    // the pin (§33.3): a missing or changed copy renders nothing.
+    let prompt = match &prompt_ref {
+        None => None,
+        Some(reference) => {
+            let pinned = bundle.graph.prompts.get(reference)?;
+            let bytes = read_prompt(dir, reference).ok().flatten()?;
+            if sha256_hex(&bytes) != *pinned {
+                return None;
+            }
+            Some(bytes)
+        }
+    };
     let placed = bundle
         .skills_placements
         .get(&inv.path)
@@ -639,7 +702,9 @@ fn emit_render(
         return Ok(Some(json!({
             "path": path.to_string_lossy(), "sha256": e.render_digest, "est_tokens": e.est_tokens,
             "prefix_digest": e.prefix_digest, "delivery": e.delivery,
-            "summary": summary(text.split_once("\n---\n").map_or(text.as_str(), |(_, s)| s)),
+            // The recorded layer length splits the layers (§33.3): a skill
+            // body's own Markdown rule is never the boundary.
+            "summary": summary(usize::try_from(e.prefix_bytes).ok().and_then(|n| text.get(n..)).unwrap_or("")),
         })));
     }
     let Some(r) = render_now(dir, run, &state) else {
@@ -845,4 +910,55 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod member_tests {
+    use super::*;
+
+    /// §33.3 (2026-10-28): only a failed read is `unreadable` (re-evaluable
+    /// `io`); a replaced entry (symlink, directory, non-regular file) is a
+    /// changed member (`bundle_invalid`).
+    #[test]
+    fn bundle_member_reads_are_classified_by_what_failed() {
+        let pin = sha256_hex(b"body");
+        let errno = |e: rustix::io::Errno| std::io::Error::from_raw_os_error(e.raw_os_error());
+        assert_eq!(
+            member_state(Ok(Some(b"body".to_vec())), &pin),
+            BundleState::Same
+        );
+        assert_eq!(
+            member_state(Ok(Some(b"other".to_vec())), &pin),
+            BundleState::Mismatch
+        );
+        assert_eq!(member_state(Ok(None), &pin), BundleState::Missing);
+        assert_eq!(
+            member_state(Err(errno(rustix::io::Errno::IO)), &pin),
+            BundleState::Unreadable
+        );
+        assert_eq!(
+            member_state(Err(errno(rustix::io::Errno::ACCESS)), &pin),
+            BundleState::Unreadable
+        );
+        for replaced in [
+            rustix::io::Errno::LOOP,
+            rustix::io::Errno::NOTDIR,
+            rustix::io::Errno::ISDIR,
+        ] {
+            assert_eq!(
+                member_state(Err(errno(replaced)), &pin),
+                BundleState::Mismatch
+            );
+        }
+        let not_regular = std::io::Error::other("bundle/x is not a regular file");
+        assert_eq!(member_state(Err(not_regular), &pin), BundleState::Mismatch);
+        assert_eq!(
+            worse(BundleState::Unreadable, BundleState::Mismatch),
+            BundleState::Mismatch
+        );
+        assert_eq!(
+            worse(BundleState::Same, BundleState::Unreadable),
+            BundleState::Unreadable
+        );
+    }
 }

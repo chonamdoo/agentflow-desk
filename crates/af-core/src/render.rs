@@ -218,7 +218,8 @@ pub fn render(state: &State, inputs: &Inputs<'_>) -> Option<Render> {
     let mut prefix = rules(&inv.path, node.kind);
     if let Some((reference, body)) = inputs.prompt {
         prefix.push_str(&format!("\n## Node prompt ({reference})\n"));
-        prefix.push_str(&String::from_utf8_lossy(body));
+        // Pinned bytes go in as they are (§33.3): never a lossy U+FFFD.
+        prefix.push_str(core::str::from_utf8(body).ok()?);
         if !body.ends_with(b"\n") {
             prefix.push('\n');
         }
@@ -228,7 +229,7 @@ pub fn render(state: &State, inputs: &Inputs<'_>) -> Option<Render> {
         for skill in &inputs.skills {
             prefix.push_str(&skill_open(skill.name, skill.sha256, skill.body.len()));
             prefix.push('\n');
-            prefix.push_str(&String::from_utf8_lossy(skill.body));
+            prefix.push_str(core::str::from_utf8(skill.body).ok()?);
             if !skill.body.ends_with(b"\n") {
                 prefix.push('\n');
             }

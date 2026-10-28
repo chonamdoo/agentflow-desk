@@ -186,16 +186,19 @@ fn base_oid(records: &[Record]) -> String {
 /// (other bytes, or unreadable) or `missing` (no copy — never "none": the
 /// ledger pinned a bundle), with the digest of the bytes found.
 fn bundle_now(dir: &RunDir, pinned: &str, records: &[Record]) -> (BundleState, Option<String>) {
+    use crate::interp::{prompt_copies_state, skill_copies_state, worse};
     let (state, digest) = composition_now(dir, pinned);
     // v2.10.13: the pinned profile copies are bundle members too (PR 10+ start).
     // v2.10.14 (PR #25 review): so are the attached skills' copies.
-    let members = verify::profile_copies_state(dir, records)
-        .or_else(|| crate::interp::skill_copies_state(dir, records));
-    match (state, members) {
-        (BundleState::Same, Some(true)) => (BundleState::Missing, digest),
-        (BundleState::Same, Some(false)) => (BundleState::Mismatch, digest),
-        _ => (state, digest),
-    }
+    // §33.3 (2026-10-28): and the node prompt copies.
+    let state = [
+        verify::profile_copies_state(dir, records),
+        skill_copies_state(dir, records),
+        prompt_copies_state(dir, records),
+    ]
+    .into_iter()
+    .fold(state, worse);
+    (state, digest)
 }
 
 fn composition_now(dir: &RunDir, pinned: &str) -> (BundleState, Option<String>) {
@@ -210,7 +213,7 @@ fn composition_now(dir: &RunDir, pinned: &str) -> (BundleState, Option<String>) 
             (state, Some(digest))
         }
         Ok(None) => (BundleState::Missing, None),
-        Err(_) => (BundleState::Mismatch, None),
+        Err(e) => (crate::interp::member_state(Err(e), ""), None),
     }
 }
 

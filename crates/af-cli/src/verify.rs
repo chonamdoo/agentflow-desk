@@ -299,19 +299,22 @@ pub fn has_profile_copies(records: &[Record]) -> bool {
 
 /// The bundle state of the profile copies: `None` when they all resolve to
 /// their pins, else `Some(missing)`.
-pub fn profile_copies_state(dir: &RunDir, records: &[Record]) -> Option<bool> {
+pub fn profile_copies_state(dir: &RunDir, records: &[Record]) -> af_core::record::BundleState {
+    use af_core::record::BundleState;
+    let mut state = BundleState::Same;
     if !has_profile_copies(records) {
-        return None;
+        return state;
     }
     for pin in pinned_stacks(records) {
-        match dir.read_in("bundle", &profile_copy_name(&pin.id)) {
-            Ok(None) => return Some(true),
-            Err(_) => return Some(false),
-            Ok(Some(_)) if stack_profile(dir, &pin).is_none() => return Some(false),
-            Ok(Some(_)) => {}
-        }
+        let member = match dir.read_in("bundle", &profile_copy_name(&pin.id)) {
+            Ok(None) => BundleState::Missing,
+            Err(e) => crate::interp::member_state(Err(e), ""),
+            Ok(Some(_)) if stack_profile(dir, &pin).is_none() => BundleState::Mismatch,
+            Ok(Some(_)) => BundleState::Same,
+        };
+        state = crate::interp::worse(state, member);
     }
-    None
+    state
 }
 
 /// The stack's profile from the bundle copy, re-resolved and checked

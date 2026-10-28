@@ -237,6 +237,7 @@ pub struct State {
     integration_ws: BTreeSet<String>,
     /// The latest `bundle.observed` is not `same` (#224, v2.10.10).
     bundle_bad: bool,
+    bundle_unreadable: bool,
     /// The latest leader fact is `leader.unmeasured` (#111, v2.10.10).
     leader_unmeasured: bool,
 }
@@ -375,7 +376,10 @@ impl State {
             }
             Payload::LeaderUnmeasured(_) => self.leader_unmeasured = true,
             Payload::BundleObserved(observed) => {
-                self.bundle_bad = observed.state != crate::record::BundleState::Same;
+                use crate::record::BundleState;
+                self.bundle_bad =
+                    matches!(observed.state, BundleState::Mismatch | BundleState::Missing);
+                self.bundle_unreadable = observed.state == BundleState::Unreadable;
             }
             Payload::ApprovalLeaderDriftAck(ack) => {
                 if self.leader.reports.get(&ack.observation_seq) == Some(&ack.report_digest) {
@@ -502,6 +506,9 @@ impl State {
         };
         if self.bundle_bad {
             return Next::just(Decision::Blocked(Blocked::BundleInvalid));
+        }
+        if self.bundle_unreadable {
+            return Next::just(Decision::Blocked(Blocked::Io));
         }
         if !self.lost_ws.is_empty() {
             return Next::just(Decision::Blocked(Blocked::ClaimMissing));

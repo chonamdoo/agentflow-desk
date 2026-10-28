@@ -412,6 +412,9 @@ pub enum BundleState {
     Same,
     Mismatch,
     Missing,
+    /// §33.3 (2026-10-28): the copy could not be read (EIO, permission) —
+    /// the re-evaluable `io`, not the abort-only `bundle_invalid`.
+    Unreadable,
 }
 
 /// v2.10.10 `leader.unmeasured`: the leader observation did not answer.

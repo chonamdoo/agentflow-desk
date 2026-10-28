@@ -705,6 +705,11 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     }
 }
 
+/// The marker pair around the attempt-token line after the render bytes
+/// (§33.3, 2026-10-28): a `---` rule could also be a skill body's Markdown.
+const TOKEN_OPEN: &str = "<<<af attempt-token>>>";
+const TOKEN_CLOSE: &str = "<<<end af attempt-token>>>";
+
 /// The context the owner session of the latest attempt receives after its
 /// `continue` (design §8.3 R11 (1), v2.10.14): when the run renders, the
 /// recorded render bytes of that attempt and its attempt token (for
@@ -732,7 +737,7 @@ fn owner_context(dir: &RunDir, run: &str, records: &[Record]) -> Verdict {
     let token =
         af_core::token::attempt_token(&secret, &reserved.task, reserved.attempt, &reserved.nonce);
     Verdict::Context(format!(
-        "{bytes}\n---\nAF_ATTEMPT_TOKEN={token}\n(this attempt's token: set it in the environment of `af continue` and `af render --task {}` to receive this render again; it ends with the attempt)\n",
+        "{bytes}\n{TOKEN_OPEN}\nAF_ATTEMPT_TOKEN={token}\n(this attempt's token: set it in the environment of `af continue` and `af render --task {}` to receive this render again; it ends with the attempt)\n{TOKEN_CLOSE}\n",
         reserved.task
     ))
 }

@@ -151,4 +151,16 @@ mod tests {
         assert_eq!(loaded.prompts.len(), 1);
         assert_eq!(loaded.expanded.fuel_bound(&limits), 110);
     }
+
+    /// §33.3 (2026-10-28): kit prompt assets are render inputs too — plain
+    /// UTF-8 text, so the render never needs a lossy conversion.
+    #[test]
+    fn the_shipped_node_prompts_are_plain_utf8_text() {
+        let bytes = af_install::asset_bytes("compositions/core-stage1/1.yaml").expect("embedded");
+        let limits = af_decl::policy::kit_defaults();
+        let loaded = load("core-stage1", 1, bytes, &limits).expect("loads");
+        for (reference, body) in &loaded.prompts {
+            assert_eq!(crate::start::text_problem(body), None, "{reference}");
+        }
+    }
 }

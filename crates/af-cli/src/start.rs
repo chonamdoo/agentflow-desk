@@ -1164,6 +1164,33 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<(&'static str, Vec<u8
     }
 }
 
+/// A render input is plain UTF-8 text (§33.3, 2026-10-28): no invalid
+/// UTF-8, no byte-order mark, no NUL. Checked before genesis, so the render
+/// puts the pinned bytes in as they are (no lossy conversion, one digest).
+pub(crate) fn text_problem(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        Some("starts with a byte-order mark")
+    } else if bytes.contains(&0) {
+        Some("contains a NUL byte")
+    } else if std::str::from_utf8(bytes).is_err() {
+        Some("is not valid UTF-8")
+    } else {
+        None
+    }
+}
+
+fn plain_text(what: &str, bytes: &[u8]) -> R<()> {
+    match text_problem(bytes) {
+        None => Ok(()),
+        Some(problem) => Err(refuse(
+            "skill_encoding",
+            format!(
+                "{what}: SKILL.md {problem} — render inputs are plain UTF-8 text; nothing was written"
+            ),
+        )),
+    }
+}
+
 fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
     let key = format!("{}@{}", comp.id, comp.version);
     // node path → [(name, cause)] in injection order.
@@ -1248,6 +1275,7 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
         for (name, cause) in list {
             if !skills.contains_key(name) {
                 let (tier, bytes, source) = skill_source(ctx, decls, name)?;
+                plain_text(&format!("skill {name}"), &bytes)?;
                 let sha = af_core::ledger::sha256_hex(&bytes);
                 skills.insert(
                     name.clone(),
