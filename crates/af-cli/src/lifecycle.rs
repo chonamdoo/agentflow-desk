@@ -188,7 +188,10 @@ fn base_oid(records: &[Record]) -> String {
 fn bundle_now(dir: &RunDir, pinned: &str, records: &[Record]) -> (BundleState, Option<String>) {
     let (state, digest) = composition_now(dir, pinned);
     // v2.10.13: the pinned profile copies are bundle members too (PR 10+ start).
-    match (state, verify::profile_copies_state(dir, records)) {
+    // v2.10.14 (PR #25 review): so are the attached skills' copies.
+    let members = verify::profile_copies_state(dir, records)
+        .or_else(|| crate::interp::skill_copies_state(dir, records));
+    match (state, members) {
         (BundleState::Same, Some(true)) => (BundleState::Missing, digest),
         (BundleState::Same, Some(false)) => (BundleState::Mismatch, digest),
         _ => (state, digest),

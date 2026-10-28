@@ -500,6 +500,28 @@ pub fn collect(
 
 // --- render -------------------------------------------------------------------------------
 
+/// The attached skills' bundle copies against their pins (v2.10.14 PR #25
+/// review): `None` when every attached copy matches its `sha256`,
+/// `Some(true)` when one is missing, `Some(false)` when one is unreadable
+/// or differs. Attached copies are bundle members (`bundle_invalid`).
+pub fn skill_copies_state(dir: &RunDir, records: &[Record]) -> Option<bool> {
+    let bundle = records.iter().find_map(|r| match &r.payload {
+        Payload::BundlePinned(b) => Some(b),
+        _ => None,
+    })?;
+    let mut state = None;
+    for placed in bundle.skills_placements.values() {
+        for (name, sha, _, _) in placed {
+            match dir.read_in("bundle", &format!("skill-{name}.md")) {
+                Ok(Some(bytes)) if sha256_hex(&bytes) == *sha => {}
+                Ok(None) => return Some(true),
+                _ => state = Some(false),
+            }
+        }
+    }
+    state
+}
+
 /// The render bytes of the active invocation from the bundle copy.
 pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Render> {
     let exp = state.graph()?;
@@ -526,11 +548,12 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Rend
         .unwrap_or_default();
     let mut bodies: Vec<(String, String, Vec<u8>, String, String)> = Vec::new();
     for (name, sha, _, _) in &placed {
+        // Never an empty or altered body under the pinned digest.
         let body = dir
             .read_in("bundle", &format!("skill-{name}.md"))
             .ok()
             .flatten()
-            .unwrap_or_default();
+            .filter(|b| sha256_hex(b) == *sha)?;
         let pin = bundle.skills.get(name);
         let cause = pin
             .and_then(|p| {
@@ -701,6 +724,32 @@ pub struct Driven {
     pub edges: usize,
 }
 
+/// An automatic attempt rotation keeps the bound owner (INV-7, v2.10.14
+/// PR #25 review): the previous attempt's owner binding continues on the
+/// new attempt, written under the run lock right after the reservation.
+/// The bind hook refuses any other first binder of such an attempt, so a
+/// failed write here never opens the ownership.
+fn carry_owner(root: &Path, run: &str, previous: u64, attempt: u64, nonce: &str) {
+    use af_boundary::binding;
+    let Some(common) = root.parent().and_then(Path::parent).and_then(Path::parent) else {
+        return;
+    };
+    let all = binding::read_run(common, run);
+    let Some(owner) = all
+        .iter()
+        .filter(|b| b.run == run && b.attempt == previous && previous > 0)
+        .min_by_key(|b| b.seq)
+    else {
+        return;
+    };
+    let mut carried = owner.clone();
+    carried.attempt = attempt;
+    carried.nonce_digest = sha256_hex(nonce.as_bytes());
+    carried.seq = binding::next_seq(&all, run);
+    carried.bound_at = crate::now_rfc3339();
+    let _ = binding::append(common, &carried);
+}
+
 /// Carry out the Decision's effects until it needs something this
 /// `continue` cannot do itself (verify, review, a person) or is settled.
 pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Result<Driven, Fail> {
@@ -745,12 +794,14 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 invocation,
             } => {
                 let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
+                let previous = af_boundary::binding::latest_attempt(l.records()).attempt;
                 l.push(rec(
                     "attempt.reserved",
                     json!({"task": task, "attempt": attempt, "nonce": nonce, "cause": cause}),
                     Some(&task),
                     Some(attempt),
                 ))?;
+                carry_owner(root, run, previous, attempt, &nonce);
                 l.push(rec(
                     "cost.call",
                     host_call(attempt, Some(&invocation)),

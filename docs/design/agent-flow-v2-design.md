@@ -1237,6 +1237,7 @@ PR 11 리뷰(Opus B1–B4·M1–M8·L1–L9, Codex 1–8)와 조정자 결정을
 - **wall time(Opus L4)**: `elapsed_wall`은 `status` 투영뿐이며 1a에 wall-time 상한 키는 없다(`next()`는 ts를 읽지 않는다, INV-1).
 - **token gate(Opus L5)**: `tests/golden/render/baseline.json`의 base는 render 형식을 바꾸는 PR이 그 PR의 코퍼스로 다시 잰다. 형식이 같은 PR은 base를 고치지 않고 ≤ 1.05배만 통과한다.
 - **guard 이름(Opus L6)**: §10.3이 지명한 `test_builtin_graphs_pass_their_own_validator`를 pytest guard로 둔다.
+- **2026-10-28 PR #25 리뷰(Codex P1·P1·P2)**: (i) `done_unmet`은 재평가형(INV-9)이다 — done invocation 진입 뒤 깨끗한 새 commit tree(`(sha, tree_hash)`가 진입 시 tree와 다름)가 기록되면 done은 kind 고정 `stale` 키로 그 run의 마지막 run-scope verify invocation 경로에 rework로 돌아간다(`edge.taken{key: stale, class: rework}`, 그래프 선언이 아닌 kind 규칙이라 V06 "done은 출구 없음"·`digest_expanded`는 그대로, round는 verify `fail` rework 엣지의 collector로 센다). 같은 tree의 재평가와 dirty tree는 `done_unmet` 그대로다. (ii) 자동 attempt 회전(rework·재시도로 agent_step 재진입)은 소유를 열지 않는다(INV-7) — 제어기가 새 `attempt.reserved`와 같은 lock 구간에서 직전 attempt owner의 binding을 새 attempt·nonce로 잇고, bind hook은 직전 attempt에 owner가 있는 비take-over attempt의 첫 binder를 그 owner 세션으로만 허용한다(소유 이전은 `--take-over`뿐). (iii) 노드에 붙은 스킬의 bundle 사본(`bundle/skill-<name>.md`)은 bundle 구성원이다 — 없거나 읽을 수 없거나 pin `sha256`과 다르면 `bundle.observed{missing|mismatch}` + `blocked(bundle_invalid)`, render는 빈 본문으로 만들지 않는다.
 - **남은 한계**: integrity diff 규칙은 문자열 표지 기반이라 우회 가능한 모양이 있다(review 각도로 보강, §9 잔여 `[추정]`); `test_first` probe(`red_candidate` 힌트·`max_red_probes`)는 위 이관대로 미배선이다.
 
 ### 32.x — PR 13(`feat/1-midrun-recorder`) 구현 확정
