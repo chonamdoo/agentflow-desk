@@ -1207,6 +1207,25 @@ pub enum Delivery {
     Offered,
 }
 
+/// §8.3·§33.11 `session.compacting`: the host announced a compaction of a
+/// session's context (Claude PreCompact). Observation only: a later
+/// `session.generation` must follow before `retention` is `observed` again.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCompacting {
+    pub session_id: String,
+    pub trigger: CompactTrigger,
+    /// The ws spool line it was collected from (the collection watermark).
+    pub line: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactTrigger {
+    Manual,
+    Auto,
+}
+
 /// §33.2 (1)·§33.10 `session.generation`: a host session's context was
 /// rebuilt (SessionStart `compact|resume` observed by `session-render`).
 /// Ownership and task state never follow from it; never a `next()` input.
@@ -1540,6 +1559,7 @@ pub enum Payload {
     RenderEmitted(RenderEmitted),
     RenderSubmitted(RenderSubmitted),
     SessionGeneration(SessionGeneration),
+    SessionCompacting(SessionCompacting),
     ProviderError(ProviderError),
     CostCall(CostCall),
     LeaderObserved(LeaderObserved),
@@ -1617,6 +1637,7 @@ record_types! {
     "render.emitted" => RenderEmitted,
     "render.submitted" => RenderSubmitted,
     "session.generation" => SessionGeneration,
+    "session.compacting" => SessionCompacting,
     "provider.error" => ProviderError,
     "cost.call" => CostCall,
     "leader.observed" => LeaderObserved,

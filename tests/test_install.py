@@ -109,8 +109,8 @@ def test_release_dry_run_fails_closed_when_a_packaging_step_fails(
 SKILL_MD = ".agent-flow/skills/agent-flow/SKILL.md"
 GENERIC = ".agent-flow/profiles/generic.yaml"
 TEMPLATE = ".agent-flow/templates/_shared/review/correctness.md"
-HOOK_NAMES = ("bind-host-worktree", "guard-host-worktree", "guard-protected-branch",
-              "session-render", "spool-command-run", "worktree-tripwire")  # + 1b session-render (§33.10)
+HOOK_NAMES = ("bind-host-worktree", "guard-host-worktree", "guard-protected-branch", "session-compacting",
+              "session-render", "spool-command-run", "worktree-tripwire")  # + 1b §33.10·§33.11
 
 
 @pytest.fixture

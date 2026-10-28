@@ -32,6 +32,7 @@ EVENTS = {
     "worktree-tripwire": ("PostToolUse", "PostToolUseFailure"),
     "spool-command-run": ("PostToolUse", "PostToolUseFailure"),
     "session-render": ("SessionStart",),  # 1b, matcher compact|resume (§33.10)
+    "session-compacting": ("PreCompact",),  # 1b, observation only (§33.11)
 }
 
 

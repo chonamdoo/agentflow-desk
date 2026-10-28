@@ -461,20 +461,19 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
     // One watermark per fact kind (Codex review P2): a line that yields a
     // generation and a submission resumes the missing one after a crash
     // between the two appends, without a second generation.
-    let watermark = |records: &[Record], generation: bool| -> u64 {
-        records
-            .iter()
-            .filter_map(|r| match &r.payload {
-                Payload::RenderSubmitted(s) if !generation => Some(s.line + 1),
-                Payload::SessionGeneration(g) if generation => Some(g.line + 1),
-                _ => None,
-            })
-            .max()
-            .unwrap_or(0)
-    };
-    let next_generation = watermark(l.records(), true);
-    let next_submission = watermark(l.records(), false);
-    let next_line = next_generation.min(next_submission);
+    let next_generation = spool_watermark(l.records(), |p| match p {
+        Payload::SessionGeneration(g) => Some(g.line),
+        _ => None,
+    });
+    let next_submission = spool_watermark(l.records(), |p| match p {
+        Payload::RenderSubmitted(s) => Some(s.line),
+        _ => None,
+    });
+    let next_compacting = spool_watermark(l.records(), |p| match p {
+        Payload::SessionCompacting(c) => Some(c.line),
+        _ => None,
+    });
+    let next_line = next_generation.min(next_submission).min(next_compacting);
     // A spool session id is untrusted: only an id of this run's binding log
     // that is not secret-shaped is ever written (AGENTS.md, Codex review P1).
     let bound: Vec<String> = match (
@@ -510,6 +509,24 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
                     .count() as u64
             })
         };
+        if v["event"] == "pre_compact" {
+            if let (true, Some(id), Some(trigger)) = (
+                index >= next_compacting,
+                session,
+                v["trigger"]
+                    .as_str()
+                    .filter(|t| matches!(*t, "manual" | "auto")),
+            ) {
+                l.push(rec(
+                    "session.compacting",
+                    json!({"session_id": id, "trigger": trigger, "line": index}),
+                    None,
+                    None,
+                ))?;
+                added += 1;
+            }
+            continue;
+        }
         let (channel, start) = match (v["event"].as_str(), v["channel"].as_str()) {
             (None | Some("bind"), Some("continue_context")) => ("continue_context", false),
             (Some("session_start"), Some("session_render")) => ("session_render", true),
@@ -568,6 +585,17 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
         added += 1;
     }
     Ok(added)
+}
+
+/// One past the highest spool line a fact kind recorded (0 when none):
+/// one watermark per fact kind, so a line that yields several facts resumes
+/// the missing ones after a crash between appends (Codex review P2).
+fn spool_watermark(records: &[Record], line: impl Fn(&Payload) -> Option<u64>) -> u64 {
+    records
+        .iter()
+        .filter_map(|r| line(&r.payload).map(|n| n + 1))
+        .max()
+        .unwrap_or(0)
 }
 
 type Excerpt = render::HandoffExcerpt;

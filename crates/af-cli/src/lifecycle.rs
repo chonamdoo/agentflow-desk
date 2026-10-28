@@ -1185,18 +1185,114 @@ fn owner_session(common: &Path, leader: &Path, run: &str, records: &[Record]) ->
         .map(|b| b.session_id.clone())
 }
 
-/// `render.retention` (§33.10): `observed` only when `session-render` is
-/// registered and the current attempt has a submission in the owner
-/// session's current context generation; `unknown` otherwise. A snapshot
-/// of what was observed — an unobserved later compaction is not excluded.
-fn retention(common: &Path, leader: &Path, run: &str, records: &[Record]) -> &'static str {
-    let registered = matches!(
-        af_install::self_installation(),
-        Some(af_install::kitjson::Installed::Present(r)) if r.value["managed_hooks"].get("session-render").is_some()
-    );
-    let Some(owner) = owner_session(common, leader, run, records).filter(|_| registered) else {
+/// Whether the leader's `.claude/settings.local.json` holds, **now**, the
+/// managed hook `name` on `event` (§33.11 C-2: a removed block or a
+/// `--bare` session is not "registered", whatever kit.json recorded).
+fn hook_registered_now(leader: &Path, event: &str, name: &str) -> bool {
+    let Some(af_install::kitjson::Installed::Present(record)) = af_install::self_installation()
+    else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(leader.join(af_install::claude::SETTINGS)) else {
+        return false;
+    };
+    let Ok(settings) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let needle = format!(" hook {name}");
+    af_install::claude::managed_projection(&settings, &record.binary_path())
+        .iter()
+        .any(|e| {
+            e["event"] == event
+                && e["hook"]["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(&needle))
+        })
+}
+
+/// §8.2 hook silent (2026-10-28 definition): the current attempt has a live
+/// owner, the controller recorded a worker change (`evidence.tree`) since
+/// the attempt was reserved, and the ws command spool holds no record of
+/// that attempt. Display only.
+fn hook_silent(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    records: &[Record],
+    ws: Option<&Path>,
+) -> bool {
+    let (Some(ws), Some(_)) = (ws, owner_session(common, leader, run, records)) else {
+        return false;
+    };
+    let Some(reserved) = records
+        .iter()
+        .rposition(|r| matches!(r.payload, Payload::AttemptReserved(_)))
+    else {
+        return false;
+    };
+    // A worker change: a tree sha in the attempt's window that differs from
+    // the tree the attempt started from (the latest one before it, else the
+    // first one inside it) — the first observation itself is not a change.
+    let sha_of = |r: &Record| match &r.payload {
+        Payload::EvidenceTree(t) => Some(t.sha.clone()),
+        _ => None,
+    };
+    let window: Vec<String> = records[reserved..].iter().filter_map(sha_of).collect();
+    let Some(start) = records[..reserved]
+        .iter()
+        .rev()
+        .find_map(sha_of)
+        .or_else(|| window.first().cloned())
+    else {
+        return false;
+    };
+    if !window.iter().any(|sha| *sha != start) {
+        return false;
+    }
+    let attempt = af_boundary::binding::latest_attempt(records).attempt;
+    let spooled = af_install::fsutil::read_regular(
+        &ws.join(af_boundary::spool::SCRATCH)
+            .join(af_boundary::spool::FILE),
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|bytes| {
+        bytes
+            .split(|b| *b == b'\n')
+            .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
+            .any(|v| v["attempt_hint"].as_u64() == Some(attempt))
+    });
+    !spooled
+}
+
+/// `render.retention` (§33.10·§33.11): `observed` only when `session-render`
+/// is registered in the settings file now, the hooks are not silent, the
+/// owner session's latest PreCompact is followed by a generation, and the
+/// current attempt has a submission in the owner session's current
+/// generation; `unknown` otherwise. A snapshot of what was observed — an
+/// unobserved later compaction is not excluded.
+fn retention(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    records: &[Record],
+    silent: bool,
+) -> &'static str {
+    if silent || !hook_registered_now(leader, "SessionStart", "session-render") {
+        return "unknown";
+    }
+    let Some(owner) = owner_session(common, leader, run, records) else {
         return "unknown";
     };
+    let last_generation = records.iter().rposition(
+        |r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == owner),
+    );
+    let last_compacting = records.iter().rposition(
+        |r| matches!(&r.payload, Payload::SessionCompacting(c) if c.session_id == owner),
+    );
+    if last_compacting.is_some() && last_compacting > last_generation {
+        return "unknown"; // a compaction began and no re-injection was seen
+    }
     let generation = records
         .iter()
         .filter(|r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == owner))
@@ -1279,6 +1375,9 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
     });
     row["block_count"] = json!(project::block_count(records));
     row["binding"] = json!(binding_state(&w.common, &w.leader, &view.run, records));
+    let ws_path = view.ws.as_ref().map(|(_, path)| path.as_path());
+    let silent = hook_silent(&w.common, &w.leader, &view.run, records, ws_path);
+    row["hook_silent"] = json!(silent);
     // §33.1: `delivery` is the channel plan at emit time; `submitted` the
     // latest observed submission; `retention` is never claimed in 1a.
     let delivery = records.iter().rev().find_map(|r| match &r.payload {
@@ -1294,7 +1393,7 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         Some(delivery) => json!({
             "delivery": delivery,
             "submitted": submitted.unwrap_or_else(|| json!("none")),
-            "retention": retention(&w.common, &w.leader, &view.run, records),
+            "retention": retention(&w.common, &w.leader, &view.run, records, silent),
         }),
     };
     row["elapsed"] = project::elapsed(records);

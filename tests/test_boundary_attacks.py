@@ -495,6 +495,7 @@ CONTROLLED = {
     # §33.1: a controller invocation id (matched against `render.emitted`) and a hex digest.
     ("RenderSubmitted", "invocation"), ("RenderSubmitted", "sha256"),
     ("SessionGeneration", "session_id"),  # §33.10: the host session id (like Actor.session_id)
+    ("SessionCompacting", "session_id"),  # §33.11: a bound session id (checked like the generation one)
     ("RenderEmitted", "render_digest"), ("RenderEmitted", "suffix_digest"), ("RenderEmitted", "truncated"),
     ("RenderedSkill", "cause"), ("RenderedSkill", "name"), ("RenderedSkill", "sha256"),
     ("ReviewProvenance", "provider_digest"), ("ReviewProvenance", "provider_path"),

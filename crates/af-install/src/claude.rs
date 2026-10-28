@@ -26,10 +26,11 @@ pub struct ManagedHook {
 const PRE: &[&str] = &["PreToolUse"];
 const POST: &[&str] = &["PostToolUse", "PostToolUseFailure"];
 const SESSION_START: &[&str] = &["SessionStart"];
+const PRE_COMPACT: &[&str] = &["PreCompact"];
 
-/// The five 1a hooks (packaging r1 §4.5) and 1b `session-render` (§33.10),
-/// sorted by name.
-pub const HOOKS: [ManagedHook; 6] = [
+/// The five 1a hooks (packaging r1 §4.5) and the 1b `session-compacting`
+/// (§33.11) and `session-render` (§33.10), sorted by name.
+pub const HOOKS: [ManagedHook; 7] = [
     ManagedHook {
         name: "bind-host-worktree",
         events: POST,
@@ -46,6 +47,12 @@ pub const HOOKS: [ManagedHook; 6] = [
         name: "guard-protected-branch",
         events: PRE,
         host_flag: false,
+        matcher: None,
+    },
+    ManagedHook {
+        name: "session-compacting",
+        events: PRE_COMPACT,
+        host_flag: true,
         matcher: None,
     },
     ManagedHook {
@@ -68,11 +75,12 @@ pub const HOOKS: [ManagedHook; 6] = [
     },
 ];
 
-const EVENT_ORDER: [&str; 4] = [
+const EVENT_ORDER: [&str; 5] = [
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
     "SessionStart",
+    "PreCompact",
 ];
 
 /// POSIX shell quoting (the same output as Python's `shlex.quote`).

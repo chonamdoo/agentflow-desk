@@ -228,12 +228,14 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
                     }],
                     Events {
                         // install: the five 1a hooks on these three events
-                        // plus 1b `session-render` on SessionStart (§33.10).
+                        // plus 1b `session-render` on SessionStart (§33.10) and
+                        // `session-compacting` on PreCompact (§33.11).
                         registered: vec![
                             EventKind::PreTool,
                             EventKind::PostTool,
                             EventKind::PostToolFailure,
                             EventKind::SessionStart,
+                            EventKind::PreCompact,
                         ],
                         declared: vec![
                             EventKind::PreTool,

@@ -166,3 +166,108 @@ def test_repeated_compacts_raise_the_generation_and_each_gets_the_current_render
     assert [r["payload"]["generation"] for r in records if r["type"] == "render.submitted"] == [0, 1, 2]
     row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
     assert row["render"]["retention"] == "observed"
+
+
+# --- §33.11: #31 remainder (Fable 5.1 review) ------------------------------------------------
+
+
+def _spool_lines(ws: Path) -> list[dict]:
+    path = ws / ".agent-flow-scratch" / "renders.jsonl"
+    return [json.loads(l) for l in path.read_text().splitlines() if l] if path.exists() else []
+
+
+def _row(rp, run):
+    return {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+
+
+def test_a_compact_event_is_recorded_even_when_no_render_can_be_rebuilt(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지 — 설계 §33.11 C-1(2026-10-28): bound owner 세션의 compact는 ledger를 읽지 못해(torn tail) render를 내지 못해도 세대 사건을 spool에 남긴다 — 사건을 잃으면 이전 제출로 `observed`가 계속 표시된다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    ledger = rp.common / "agent-flow" / "runs" / run / "ledger.jsonl"
+    intact = ledger.read_bytes()
+    ledger.write_bytes(intact + b'{"torn": ')
+    result = _session_start(rp, ws, "sess-owner", "compact")
+    assert (result.returncode, result.stdout) == (0, "")
+    last = _spool_lines(ws)[-1]
+    assert (last["event"], last["cause"], last["invocation"]) == ("session_start", "compact", None)
+    assert "generation" not in last  # §33.11 C-8: computed at collect time
+
+
+def test_retention_needs_the_session_render_block_in_the_settings_file_now(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지 — 설계 §33.11 C-2(2026-10-28): `retention: observed`는 kit.json 기록이 아니라 지금 `.claude/settings.local.json`에 managed SessionStart block이 있을 때만이다 — 사용자가 그 block을 지우면 `unknown`."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert _row(rp, run)["render"]["retention"] == "observed"
+    path = rp.leader / ".claude" / "settings.local.json"
+    settings = json.loads(path.read_text())
+    del settings["hooks"]["SessionStart"]
+    path.write_text(json.dumps(settings))
+    assert _row(rp, run)["render"]["retention"] == "unknown"
+
+
+def test_pre_compact_is_observed_and_lowers_retention_until_the_reinjection(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지 — 설계 §8.3·§33.11 B(3)(2026-10-28): `session-compacting`은 Claude PreCompact에 등록된 관측 전용 hook이다(출력 0) — owner 세션의 사건이 `session.compacting{trigger}` fact가 되고, 그 뒤 재주입 세대가 관측될 때까지 `retention`은 `unknown`이다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    settings = json.loads((rp.leader / ".claude" / "settings.local.json").read_text())
+    [block] = settings["hooks"]["PreCompact"]
+    assert [h["command"].split()[2] for h in block["hooks"]] == ["session-compacting"]
+    payload = {"session_id": "sess-owner", "cwd": str(ws), "hook_event_name": "PreCompact", "trigger": "auto",
+               "transcript_path": str(rp.tmp / "transcript.jsonl")}
+    pre = bh.hook(rp, "session-compacting", payload, cwd=ws)
+    assert (pre.returncode, pre.stdout) == (0, "")
+    other = bh.hook(rp, "session-compacting", {**payload, "session_id": "sess-other"}, cwd=ws)
+    assert (other.returncode, other.stdout) == (0, "")
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    compacting = [r["payload"] for r in sh.records(rp, run) if r["type"] == "session.compacting"]
+    assert [(c["session_id"], c["trigger"]) for c in compacting] == [("sess-owner", "auto")]
+    assert _row(rp, run)["render"]["retention"] == "unknown"
+    assert _session_start(rp, ws, "sess-owner", "compact").returncode == 0
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert _row(rp, run)["render"]["retention"] == "observed"
+
+
+def test_fork_is_a_known_source_that_gets_nothing(af_bin: Path, tmp_path: Path):
+    """원장 #232 — 유지 — 설계 §33.11 C-5(2026-10-28): `fork`는 §8.2 이벤트 매핑대로 알려진 `session_source`이고 출력 0이다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    raw = json.dumps({"session_id": "sess-owner", "cwd": str(ws), "hook_event_name": "SessionStart",
+                      "source": "fork"}).encode()
+    import host_cli as hc
+    event = hc.normalize(af_bin, tmp_path, "claude", raw)
+    assert event["session_source"] == "fork"
+    result = _session_start(rp, ws, "sess-owner", "fork")
+    assert (result.returncode, result.stdout) == (0, "")
+
+
+def test_a_lost_hook_output_records_the_event_but_no_submission(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지 — 설계 §33.2 (5)·§33.11 B(4)(2026-10-28): stdout이 깨진 채 `session-render`가 실행되면 render 제출 줄은 남지 않는다(전달하지 못한 바이트를 제출로 기록하지 않는다); 세대 사건은 출력과 무관하게 관측됐으므로 남는다."""
+    import os
+    import subprocess
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    payload = {"session_id": "sess-owner", "cwd": str(ws), "hook_event_name": "SessionStart", "source": "compact"}
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    import install_helpers as ih
+    subprocess.run([str(rp.binary), "hook", "session-render", "--host", "claude"], cwd=ws, env=ih.env(rp.home),
+                   input=json.dumps(payload).encode(), stdout=write_end, stderr=subprocess.PIPE, timeout=60)
+    os.close(write_end)
+    last = _spool_lines(ws)[-1]
+    assert (last["event"], last["invocation"]) == ("session_start", None)
+
+
+def test_hook_silent_is_shown_when_the_worker_changed_the_tree_without_any_spooled_command(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(차단 0, 표시만) — 설계 §8.2 hook silent(2026-10-28 정정): 현재 attempt에 owner가 있고 제어기가 worker 변경(새 `evidence.tree`)을 관측했는데 그 attempt의 명령 spool이 0건이면 `status` `hook_silent: true`이고 `retention: unknown`이다; spool 레코드가 하나라도 있으면 `false`."""
+    import verify_helpers as vh
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner").returncode == 0
+    assert _row(rp, run)["hook_silent"] is False
+    vh.work(rp, body, {"a.txt": "a\n"})
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    row = _row(rp, run)
+    assert row["hook_silent"] is True and row["render"]["retention"] == "unknown"
+    spooled = bh.hook(rp, "spool-command-run", bh.post_bash("git commit -m work", ws, "sess-owner"), cwd=ws)
+    assert spooled.returncode == 0, spooled.stderr
+    assert _row(rp, run)["hook_silent"] is False

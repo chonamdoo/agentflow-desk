@@ -33,6 +33,7 @@ HOST_EVENT_KEYS = {
     "permission_mode",
     "transcript_path",
     "session_source",
+    "compact_trigger",
     "attribution",
     "unrecognized_payload",
     "raw_digest",

@@ -144,10 +144,11 @@ const RECOVERY: [&str; 2] = ["status", "abort"];
 
 /// The hook names registered by `install` (packaging r1 §4.5, 1a; 1b
 /// `session-render`, §33.10).
-const HOOK_NAMES: [&str; 6] = [
+const HOOK_NAMES: [&str; 7] = [
     "bind-host-worktree",
     "guard-host-worktree",
     "guard-protected-branch",
+    "session-compacting",
     "session-render",
     "spool-command-run",
     "worktree-tripwire",

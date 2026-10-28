@@ -770,7 +770,7 @@ impl Submission {
         let mut out = serde_json::to_vec(&json!({
             "schema": 1, "event": self.event, "channel": self.channel, "cause": self.cause,
             "session_id": self.session_id, "invocation": invocation, "attempt": attempt,
-            "bytes": bytes, "sha256": sha256, "generation": null,
+            "bytes": bytes, "sha256": sha256,
         }))
         .expect("serialises");
         out.push(b'\n');
@@ -794,7 +794,7 @@ thread_local! {
 /// Write the hook's stdout, then — only when that write and its flush
 /// succeeded — the pending render submission (`renders.jsonl`).
 fn emit_submitted(stdout: &str) -> bool {
-    let Some(sub) = SUBMISSION.with(|s| s.borrow_mut().take()) else {
+    let Some(mut sub) = SUBMISSION.with(|s| s.borrow_mut().take()) else {
         return false;
     };
     let mut out = io::stdout().lock();
@@ -803,7 +803,13 @@ fn emit_submitted(stdout: &str) -> bool {
         .and_then(|()| out.flush())
         .is_err()
     {
-        return true; // written nothing we can vouch for: no submission
+        // Bytes we cannot vouch for were never submitted; a SessionStart
+        // was still observed, so its generation event stays (§33.11 B(4)).
+        if sub.event == "session_start" {
+            sub.render = None;
+            sub.record();
+        }
+        return true;
     }
     sub.record();
     true
@@ -836,22 +842,57 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
         return Verdict::Allow;
     };
     let Session::Bound(b) = session(world, host, event) else {
+        // Unverifiable liveness (e.g. a torn ledger tail mid-append) must not
+        // lose the event (§33.11 C-1): a session that ever bound a checkout
+        // records it there. A generation only ever lowers `retention`.
+        let known = event.session_id.as_deref().and_then(|id| {
+            world
+                .bindings
+                .iter()
+                .rev()
+                .find(|b| b.host == host.name() && b.session_id == id)
+        });
+        if let Some(b) = known {
+            Submission {
+                ws: canonical(Path::new(&b.checkout)),
+                event: "session_start",
+                channel: "session_render",
+                cause: Some(cause.to_owned()),
+                session_id: Some(b.session_id.clone()),
+                render: None,
+            }
+            .record();
+        }
         return Verdict::Allow;
+    };
+    let ws = canonical(Path::new(&b.checkout));
+    // The event itself was observed: it is never lost to an early return
+    // below (§33.11 C-1) — only the render part may be absent.
+    let event_only = || {
+        Submission {
+            ws: ws.clone(),
+            event: "session_start",
+            channel: "session_render",
+            cause: Some(cause.to_owned()),
+            session_id: Some(b.session_id.clone()),
+            render: None,
+        }
+        .record();
+        Verdict::Allow
     };
     let Ok(dir) = RunDir::open(&world.common, &b.run) else {
-        return Verdict::Allow;
+        return event_only();
     };
     let Ok(read) = dir.read_ledger().map(|bytes| af_core::read(&bytes, &b.run)) else {
-        return Verdict::Allow;
+        return event_only();
     };
     if read.error.is_some() || binding::ended(&read.ledger.records) {
-        return Verdict::Allow;
+        return event_only();
     }
     let records = read.ledger.records;
     if binding::latest_attempt(&records).attempt != b.attempt {
-        return Verdict::Allow;
+        return event_only();
     }
-    let ws = canonical(Path::new(&b.checkout));
     let verdict = owner_context(&dir, &b.run, &records, &ws);
     let pending = SUBMISSION.with(|s| match s.borrow_mut().as_mut() {
         Some(sub) => {
@@ -865,17 +906,37 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
     });
     if !pending {
         // Nothing to hand over (not a render state): the generation still rose.
-        Submission {
-            ws,
-            event: "session_start",
-            channel: "session_render",
-            cause: Some(cause.to_owned()),
-            session_id: Some(b.session_id.clone()),
-            render: None,
-        }
-        .record();
+        return event_only();
     }
     verdict
+}
+
+/// 1b `session-compacting` (§8.3·§33.11): the owner session's PreCompact is
+/// recorded in the ws spool; no output, no injection (PreCompact has no
+/// `additionalContext`).
+fn session_compacting(world: &World, host: Host, event: &HostEvent) -> Verdict {
+    if event.event != EventKind::PreCompact {
+        return Verdict::Allow;
+    }
+    let Some(trigger) = event.compact_trigger.as_deref() else {
+        return Verdict::Allow;
+    };
+    let Session::Bound(b) = session(world, host, event) else {
+        return Verdict::Allow;
+    };
+    let ws = canonical(Path::new(&b.checkout));
+    let mut line = serde_json::to_vec(&json!({
+        "schema": 1, "event": "pre_compact", "trigger": trigger, "session_id": b.session_id,
+    }))
+    .expect("serialises");
+    line.push(b'\n');
+    if let Err(e) = spool::append_named(&ws, spool::RENDERS, &line) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "af hook session-compacting: not recorded: {e}"
+        );
+    }
+    Verdict::Allow
 }
 
 /// The marker pair around the attempt-token line after the render bytes
@@ -1187,6 +1248,7 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         "bind-host-worktree" => bind(&world, host, &event),
         "worktree-tripwire" => tripwire(&world, host, &event),
         "session-render" => session_render(&world, host, &event),
+        "session-compacting" => session_compacting(&world, host, &event),
         "spool-command-run" => {
             if let Err(why) = spool_hook(&world, host, &event) {
                 let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");
