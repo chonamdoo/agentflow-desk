@@ -1491,6 +1491,17 @@ mod tests {
     use crate::fsutil::faults;
     use std::fs;
 
+    /// One `install()` at a time across test threads: a child that one
+    /// install forks inherits the other thread's lease and probe fds until
+    /// it execs (CLOEXEC acts only at exec), so a parallel install could see
+    /// its own lease held (`EWOULDBLOCK`) or its probe busy.
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn repo(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("af-install-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -1514,6 +1525,7 @@ mod tests {
             bytes,
             version: "2.0.0-alpha.0",
         };
+        let _serial = serial();
         install(&opts(), leader, &state_root::Env::default(), &origin)
     }
 
@@ -1591,6 +1603,7 @@ mod tests {
             recover: true,
             ..opts()
         };
+        let _serial = serial();
         install(&opts, leader, &state_root::Env::default(), &origin)
     }
 
