@@ -105,6 +105,9 @@ pub fn is_ro_dep_cache_path(s: &str) -> bool {
 /// feat/1a-jvm-android-verify); a declared init script may not take its name.
 pub const GRADLE_CONTROLLER_INIT: &str = "agent-flow-verify.gradle";
 
+/// At most this many `provision.gradle.read_dirs` (§32.x feat/1b-stack-verify).
+pub const READ_DIRS_MAX: usize = 16;
+
 /// The `init.d` name of a declared init script (its basename) when it is
 /// one Gradle reads there (`*.gradle`, `*.gradle.kts`).
 pub fn init_script_name(path: &str) -> Option<&str> {
@@ -115,16 +118,16 @@ pub fn init_script_name(path: &str) -> Option<&str> {
     (!stem.is_empty() && !path.ends_with('/')).then_some(name)
 }
 
-/// `provision.gradle: {ro_dep_cache?, wrapper_dists?, init_scripts?}` — the
-/// JVM stack declaration (§32.x feat/1a-jvm-android-verify,
-/// feat/1a-gradle-home-provision).
+/// `provision.gradle: {ro_dep_cache?, wrapper_dists?, init_scripts?,
+/// read_dirs?}` — the JVM stack declaration (§32.x feat/1a-jvm-android-verify,
+/// feat/1a-gradle-home-provision, feat/1b-stack-verify).
 fn gradle(cx: &Cx, node: &Node, path: &str) -> R<()> {
     const PATH_RULE: &str = "must be an absolute path or ~/<path> without . or .. components";
     let o = obj(
         cx,
         node,
         path,
-        &["ro_dep_cache", "wrapper_dists", "init_scripts"],
+        &["ro_dep_cache", "wrapper_dists", "init_scripts", "read_dirs"],
     )?;
     for key in ["ro_dep_cache", "wrapper_dists"] {
         if let Some(v) = o.get(key) {
@@ -133,6 +136,29 @@ fn gradle(cx: &Cx, node: &Node, path: &str) -> R<()> {
             if !is_ro_dep_cache_path(value) {
                 return Err(cx.err(v, &at, PATH_RULE));
             }
+        }
+    }
+    if let Some(v) = o.get("read_dirs") {
+        let at = o.at("read_dirs");
+        let items = seq(cx, v, &at)?;
+        if items.len() > READ_DIRS_MAX {
+            return Err(cx.err(
+                v,
+                &at,
+                format_args!("holds at most {READ_DIRS_MAX} directories"),
+            ));
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let at = index(&at, i);
+            let value = text(cx, item, &at)?;
+            if !is_ro_dep_cache_path(value) {
+                return Err(cx.err(item, &at, PATH_RULE));
+            }
+            if seen.contains(&value) {
+                return Err(cx.err(item, &at, "is listed twice"));
+            }
+            seen.push(value);
         }
     }
     if let Some(v) = o.get("init_scripts") {
