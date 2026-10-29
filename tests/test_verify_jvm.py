@@ -707,6 +707,9 @@ def _commit_executable(rp, body, rel: str, text: str) -> None:
     path.chmod(0o755)
     rp.git("add", "-f", "--", rel, cwd=vh.ws(body))
     rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "gradlew", cwd=vh.ws(body))
+    # Design §35 4: work leaves only with a handoff bound to this commit
+    # that states its open decisions (here: none).
+    vh.attest_handoff(rp, body)
 
 
 def _outcomes(rec: dict) -> dict:
