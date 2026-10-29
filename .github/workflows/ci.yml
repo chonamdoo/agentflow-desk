@@ -169,3 +169,15 @@ jobs:
           git -C "$repo" worktree add -q -b smoke-wt "$RUNNER_TEMP/smoke-wt"
           (cd "$RUNNER_TEMP/smoke-wt" && "$launcher" install) | grep -F "worktree install skipped: $repo"
           test ! -e "$RUNNER_TEMP/smoke-wt/.agent-flow"
+      # 1a exit condition (3): the install.sh-installed binary reaches `done`
+      # with two fixture reviewers under the Landlock backend.
+      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        with:
+          version: ${{ env.UV_VERSION }}
+          python-version: "3.11"
+      - name: installed binary reaches done with fixture reviewers (Landlock)
+        run: |
+          version=$("$RUNNER_TEMP/af-bin/af" --version | cut -d ' ' -f 2)
+          installed="$RUNNER_TEMP/prefix/share/agent-flow/versions/$version/af"
+          AF_BIN="$installed" uv run --project tests --locked pytest -q \
+            "tests/test_review.py::test_done_requires_two_independent_reviewer_approvals"
