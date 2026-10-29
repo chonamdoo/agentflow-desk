@@ -1973,6 +1973,87 @@ pub(crate) fn pin_stacks(
     })
 }
 
+/// The largest Gradle init script `start` pins (§32.x feat/1a-gradle-home-provision).
+const INIT_SCRIPT_MAX: u64 = 64 * 1024;
+
+/// A bundle copy: `(name, bytes)`.
+type BundleCopy = (String, Vec<u8>);
+
+/// The stack's declared Gradle init scripts, read once and checked: the pin
+/// entries `{source, name, sha256}` (declaration order) and the bundle
+/// copies. A script inside a root an agent or the run can write (`roots`)
+/// is refused — its code would run inside verify.
+fn pin_init_scripts(p: &Pinned, roots: &[PathBuf]) -> R<(Vec<Value>, Vec<BundleCopy>)> {
+    let Some(declared) = p.profile()["provision"]["gradle"]["init_scripts"].as_array() else {
+        return Ok((vec![], vec![]));
+    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute());
+    let mut pins = Vec::new();
+    let mut copies = Vec::new();
+    for (i, item) in declared.iter().enumerate() {
+        let source = item.as_str().unwrap_or("");
+        let field = format!("stack {}: provision.gradle.init_scripts[{i}]", p.stack.id);
+        let no = |why: &str| {
+            refuse(
+                "provision_gradle",
+                format!("{field} {why} — nothing was written"),
+            )
+        };
+        if af_core::secret::secret_shaped(source).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                format!("{field} is secret-shaped (value not shown) — nothing was written"),
+            ));
+        }
+        let name = af_decl::profile::init_script_name(source)
+            .ok_or_else(|| no("is not a Gradle init script name"))?
+            .to_owned();
+        let lexical = match source.strip_prefix("~/") {
+            Some(rest) => home
+                .as_ref()
+                .ok_or_else(|| no("uses ~/ but HOME is not an absolute path"))?
+                .join(rest),
+            None => PathBuf::from(source),
+        };
+        let real = fs::canonicalize(&lexical).map_err(|_| no("does not exist"))?;
+        let meta = fs::metadata(&real).map_err(|_| no("cannot be read"))?;
+        if !meta.is_file() {
+            return Err(no("is not a regular file"));
+        }
+        if roots.iter().any(|r| real.starts_with(r)) {
+            return Err(no(
+                "lies inside the repository, its worktrees or the agent-flow state root (code an agent can write never runs inside verify)",
+            ));
+        }
+        if meta.len() > INIT_SCRIPT_MAX {
+            return Err(no(&format!("is larger than {INIT_SCRIPT_MAX} bytes")));
+        }
+        let bytes = fs::read(&real).map_err(|_| no("cannot be read"))?;
+        if bytes.len() as u64 > INIT_SCRIPT_MAX {
+            return Err(no(&format!("is larger than {INIT_SCRIPT_MAX} bytes")));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| no("is not UTF-8"))?;
+        if af_core::secret::secret_shaped(text).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                format!(
+                    "{field} is secret-shaped (content not shown); a pinned init script never carries a \
+                     credential — nothing was written"
+                ),
+            ));
+        }
+        pins.push(json!({"source": source, "name": name,
+                         "sha256": af_core::ledger::sha256_hex(&bytes)}));
+        copies.push((
+            crate::verify::gradle_init_copy_name(&p.stack.id, &name),
+            bytes,
+        ));
+    }
+    Ok((pins, copies))
+}
+
 fn banner(code: &str, text: impl Into<String>) -> Value {
     json!({"code": code, "text": text.into()})
 }
@@ -2100,7 +2181,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     let previous = previous_stack_pin(&views);
     let StackPins {
         pinned,
-        stack_pins,
+        mut stack_pins,
         policy,
         report,
         declaration_digest,
@@ -2305,6 +2386,23 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         extra: Map::new(),
     })?;
     check_state_root(&state, &repo_id)?;
+    // Gradle init scripts are code run inside verify: pinned here, once
+    // (§32.x feat/1a-gradle-home-provision).
+    let mut writable_roots: Vec<PathBuf> = vec![
+        ctx.leader.clone(),
+        canonical(&ctx.common),
+        canonical(&state),
+        ctx.top.clone(),
+    ];
+    writable_roots.extend(registry.iter().map(|r| canonical(&r.path)));
+    let mut init_copies: Vec<BundleCopy> = Vec::new();
+    for (p, pin) in pinned.iter().zip(stack_pins.iter_mut()) {
+        let (pins, copies) = pin_init_scripts(p, &writable_roots)?;
+        if !pins.is_empty() {
+            pin["gradle_init"] = Value::Array(pins);
+        }
+        init_copies.extend(copies);
+    }
     let run = uuidv7().map_err(|e| fail("io", format!("random: {e}")))?;
     let ws_name = format!("int-{run}");
     let (ws_path, branch, reuse) = match &reused {
@@ -2574,6 +2672,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                     af_core::ledger::canonical(&p.copy),
                 )
             })
+            .chain(init_copies)
             .collect(),
         spec: spec_bytes,
         carry,

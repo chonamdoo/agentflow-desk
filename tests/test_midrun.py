@@ -29,6 +29,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 import ledger_fixture as lf
 import start_helpers as sh
 
@@ -494,3 +496,93 @@ def test_plan_submit_is_refused_while_a_spec_delta_is_pending(af_bin: Path, tmp_
     assert refused.returncode == 2, refused.stdout + refused.stderr
     assert _ledger(rp, run) == ledger
     assert not sh.of_type(rp, run, "plan.validated")
+
+
+# --- §18 R11 names closed by `feat/1a-guard-coherence` (design §32.x) ---------------------
+
+
+def test_superseding_delta_replaces_the_pending_digest(af_bin: Path, tmp_path: Path):
+    """원장 #162 — 유지(확정은 그것이 확정하는 pending 관측의 `delta_digest`에 결속) — R11 §5.2: 확정 전에 artifact가 다시 바뀌면 다음 `continue`가 새 `spec.observed`(새 `delta_digest`)를 남기고 pending은 그 digest로 바뀐다 — 옛 digest의 confirm은 rc 2·기록 0, 새 digest의 confirm은 rev 2를 확정한다."""
+    rp, body = _started(af_bin, tmp_path)
+    run = body["run"]
+    _artifact(body).write_text(SPEC + "- S3: logs the flag (verify: test test_log)\n", encoding="utf-8")
+    assert _decision(_cont(rp, body)) == PENDING
+    _artifact(body).write_text(SPEC + "- S3: logs the flag twice (verify: test test_log)\n", encoding="utf-8")
+    assert _decision(_cont(rp, body)) == PENDING
+    first, second = [o["delta_digest"] for o in _observed(rp, run)]
+    assert first and second and first != second
+    assert _observed(rp, run)[1]["items"][0]["requirement_after"] == "logs the flag twice"
+    ledger = _ledger(rp, run)
+    old = _confirm(rp, body, 1, first)
+    assert old.returncode == 2, old.stdout + old.stderr
+    assert _ledger(rp, run) == ledger
+    new = _confirm(rp, body, 1, second)
+    assert new.returncode == 0, new.stdout + new.stderr
+    [confirmed] = [r["payload"] for r in sh.of_type(rp, run, "spec.delta_confirmed")]
+    assert confirmed["delta_digest"] == second and confirmed["rev"] == 2
+    assert _decision(_cont(rp, body)) != PENDING
+
+
+def test_concurrent_spec_confirms_keep_the_first_and_refuse_the_second(af_bin: Path, tmp_path: Path):
+    """원장 #210 — 유지(동시 전이는 낡은 tail에 커밋하지 않는다; midrun r1: 동시 `spec confirm`은 첫째 보존·둘째 거부) — 설계 §5 CAS·§6 recorder: 같은 delta의 confirm 8개가 동시에 돌면 `spec.delta_confirmed`는 정확히 1건(rev 2)이고 나머지는 rc 2, hash chain은 `replay`가 재현한다."""
+    import subprocess
+
+    import install_helpers as ih
+
+    rp, body = _started(af_bin, tmp_path)
+    run = body["run"]
+    _artifact(body).write_text(SPEC + "- S3: logs the flag (verify: test test_log)\n", encoding="utf-8")
+    assert _decision(_cont(rp, body)) == PENDING
+    digest = _observed(rp, run)[0]["delta_digest"]
+    argv = [str(rp.binary), "spec", "confirm", "--worktree", body["ws"]["name"], "--spec-rev", "1",
+            "--delta", digest]
+    procs = [subprocess.Popen(argv, cwd=sh.ws_of(body), env=ih.env(rp.home, HOST), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) for _ in range(8)]
+    codes = [p.wait(timeout=60) for p in procs]
+    for p in procs:
+        p.stdout.close()
+        p.stderr.close()
+    assert sorted(codes) == [0] + [2] * 7, codes
+    [confirmed] = [r["payload"] for r in sh.of_type(rp, run, "spec.delta_confirmed")]
+    assert confirmed["rev"] == 2 and confirmed["delta_digest"] == digest
+    replay = sh.af(rp, "replay", "--run", run)
+    assert json.loads(replay.stdout)["verdict"] == "reproduced", replay.stdout
+
+
+def test_run_aborted_after_pending_delta_leaves_delta_unconfirmed(af_bin: Path, tmp_path: Path):
+    """원장 #371 — 유지(abort는 그 run만 닫는다) — R11 §6.1: pending delta가 있는 run의 `abort`는 delta를 확정하지 않는다 — `spec.delta_confirmed` 0건, abort 뒤 confirm은 rc 2·기록 0이고 `status`는 그 run을 비활성으로 보인다."""
+    rp, body = _started(af_bin, tmp_path)
+    run = body["run"]
+    _artifact(body).write_text(SPEC + "- S3: logs the flag (verify: test test_log)\n", encoding="utf-8")
+    assert _decision(_cont(rp, body)) == PENDING
+    digest = _observed(rp, run)[0]["delta_digest"]
+    aborted = sh.af(rp, "abort", "--run", run)
+    assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+    ledger = _ledger(rp, run)
+    late = _confirm(rp, body, 1, digest)
+    assert late.returncode == 2, late.stdout + late.stderr
+    assert _ledger(rp, run) == ledger
+    assert sh.of_type(rp, run, "spec.delta_confirmed") == []
+    assert [r["type"] for r in sh.records(rp, run)][-1] == "run.aborted"
+    rows = {r["run"]: r for r in sh.report(sh.af(rp, "status", "--run", run))["runs"]}
+    assert rows[run]["active"] is False
+
+
+@pytest.mark.parametrize("line", ["- S3: logs the flag (verify: none)\n", "- S3: logs the flag\n",
+                                  "- S3: logs it (verify: test test_log)\n- S3: twice (verify: manual)\n"])
+def test_delta_items_need_exactly_one_verifier_and_none_is_rejected(af_bin: Path, tmp_path: Path, line: str):
+    """원장 #118·#134 — 유지(criterion마다 verifier 정확히 1개, `none`은 verifier가 아니다) — R11 §4.1(delta 항목도 baseline과 같은 문법): verifier 없는·`none`·중복 id 항목이 든 artifact는 원문 없는 pending 관측(`items: []`)으로 전진을 보류하고, `spec confirm`은 그 줄을 짚어 rc 2·기록 0이며, `status.detail`이 고칠 곳을 안내한다."""
+    rp, body = _started(af_bin, tmp_path)
+    run = body["run"]
+    _artifact(body).write_text(SPEC + line, encoding="utf-8")
+    assert _decision(_cont(rp, body)) == PENDING
+    [obs] = _observed(rp, run)
+    assert obs["items"] == [] and obs["delta_digest"]
+    ledger = _ledger(rp, run)
+    refused = _confirm(rp, body, 1, obs["delta_digest"])
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert "spec.md: line " in refused.stderr and "nothing was recorded" in refused.stderr, refused.stderr
+    assert _ledger(rp, run) == ledger
+    assert sh.of_type(rp, run, "spec.delta_confirmed") == []
+    detail = sh.status_json(sh.af(rp, "status", "--run", run))["detail"]
+    assert "does not parse as SPEC items" in detail, detail

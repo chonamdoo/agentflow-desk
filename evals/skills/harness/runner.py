@@ -8,6 +8,7 @@ used after the budget is released.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
@@ -126,7 +127,8 @@ def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path)
         # not reach verify — Stage P is Python only (§17 Stage P 실행 규약).
         raise ValueError(f"{task}: the on arm runs Python tasks only in Stage P")
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C"}
-    subprocess.run([str(af_bin), "install"], cwd=repo, env=env, capture_output=True, text=True, check=True)
+    toolchain = [w for name, path in sorted(STAGE.reviewers.items()) for w in ("--toolchain", f"{name}={path}")]
+    subprocess.run([str(af_bin), "install", *toolchain], cwd=repo, env=env, capture_output=True, text=True, check=True)
     local = repo / ".agent-flow" / "local-skills" / SKILL_NAME
     reference = (repo / ".agent-flow" / "reference" / SKILL_NAME).resolve()
     for rel, data in _skill_bytes(source / "skill", arm, reference).items():
@@ -141,7 +143,7 @@ def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path)
     profiles.mkdir(parents=True, exist_ok=True)
     (profiles / f"{PROFILE}.yaml").write_text(_profile(stack), encoding="utf-8")
     spec = root / "spec.md"
-    spec.write_text("- S1: the task statement is met (verify: manual)\n", encoding="utf-8")
+    spec.write_text(f"- S1: the task statement is met (verify: {STAGE.spec_verifier})\n", encoding="utf-8")
     binary = repo / ".git" / "agent-flow" / "kit" / "bin" / "af"
     started = subprocess.run([str(binary), "start", "--composition", "core-stage1", "--profile", PROFILE,
                               "--spec", str(spec)], cwd=repo, env=env, capture_output=True, text=True, check=False)
@@ -157,6 +159,21 @@ def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path)
     return home, Path(body["ws"]["path"]), facts
 
 
+@dataclass
+class StageConfig:
+    """How the on arm is set up (design §17): Stage P = no reviewers, a
+    `manual` spec item, completion = verify green; Stage C = pinned Claude +
+    Codex reviewers, `test cskill_gate`, completion = `run.done` after one
+    harness `continue` (§17 Stage C 실행 규약)."""
+    reviewers: dict[str, str] = field(default_factory=dict)   # provider -> CLI path
+    spec_verifier: str = "manual"
+    completion: str = "verify_green"                          # | "done"
+    env: dict[str, str] = field(default_factory=dict)         # e.g. CODEX_HOME for the subscription login
+
+
+STAGE = StageConfig()
+
+
 def ledger(leader: Path, run: str) -> list[dict]:
     path = leader / ".git" / "agent-flow" / "runs" / run / "ledger.jsonl"
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
@@ -170,6 +187,48 @@ def af_completed(facts: dict, checkout: Path, home: Path) -> bool:
     results = [r["payload"] for r in ledger(Path(facts["leader"]), facts["run"])
                if r.get("type") == "evidence.verify" and r["payload"].get("result")]
     return bool(results) and results[-1]["result"] == "green" and results[-1].get("sha") == head
+
+
+def run_done(facts: dict) -> bool:
+    return any(r.get("type") == "run.done" for r in ledger(Path(facts["leader"]), facts["run"]))
+
+
+def finalize(facts: dict, home: Path) -> dict:
+    """§17 Stage C 실행 규약: one harness `af continue` after the last
+    segment (what 1b's stop-gate hook does at a session's end) — a pending
+    review job and spec_check run; nothing else."""
+    env = {"PATH": f"{Path(facts['leader']) / '.agent-flow' / 'bin'}:/usr/bin:/bin", "HOME": str(home),
+           "LC_ALL": "C", **STAGE.env}
+    from .claude_host import AUTH_ENV
+    env.update({k: v for k, v in os.environ.items() if k in AUTH_ENV and k != "PATH"})
+    done = subprocess.run([facts["af"], "continue", "--worktree", f"int-{facts['run']}"], cwd=facts["leader"],
+                          env=env, capture_output=True, text=True, timeout=1800)
+    first = done.stdout.splitlines()[0] if done.stdout else "{}"
+    try:
+        decision = json.loads(first).get("decision")
+    except json.JSONDecodeError:
+        decision = None
+    reviews = [{"reviewer": r["payload"]["reviewer"], "verdict": r["payload"]["verdict"]}
+               for r in ledger(Path(facts["leader"]), facts["run"]) if r.get("type") == "evidence.review"]
+    return {"rc": done.returncode, "decision": decision, "reviews": reviews,
+            "review_auth": [l for l in done.stderr.splitlines() if l.startswith("review_auth:")]}
+
+
+def reviewer_cost(facts: dict) -> dict:
+    """The run's reviewer `cost.call`s (§21 2026-10-29): Claude usd + usage
+    tokens, Codex `total_tokens` (no usd under a subscription login)."""
+    usd, tokens, calls, unobserved = 0.0, 0, 0, 0
+    for r in ledger(Path(facts["leader"]), facts["run"]):
+        p = r.get("payload") or {}
+        if r.get("type") != "cost.call" or p.get("kind") != "reviewer" or p.get("status") == "incomplete":
+            continue
+        calls += 1
+        if p.get("status") != "observed":
+            unobserved += 1
+        usd += p.get("usd") or 0.0
+        tokens += sum(p.get(k) or 0 for k in ("input_tokens", "cache_creation_input_tokens",
+                                              "cache_read_input_tokens", "output_tokens", "total_tokens"))
+    return {"usd": round(usd, 6), "tokens": tokens, "calls": calls, "unobserved": unobserved}
 
 
 # Segment protocol per stratum (§17 Stage P 실행 규약): the same boundaries
@@ -224,7 +283,9 @@ class FixtureHost:
     def _af(facts: dict, home: Path, *args: str) -> subprocess.CompletedProcess[str]:
         env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C"}
         done = subprocess.run([facts["af"], *args], cwd=facts["leader"], env=env, capture_output=True, text=True)
-        if done.returncode != 0:
+        # rc 2 = a blocked run (e.g. review_unavailable without reviewers, PR 12):
+        # a state the controller reports, not a harness failure.
+        if done.returncode not in ((0, 2) if args[:1] == ("continue",) else (0,)):
             raise RuntimeError(f"af {' '.join(args)}: {done.stdout} {done.stderr}")
         return done
 
@@ -299,11 +360,21 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
         counted = transcript_tokens(home)
         if counted is not None:
             tokens = [counted]
-        completed = af_completed(facts, checkout, home) if arm in ("on", "pointer") else bool(observed["completed"])
+        stage_extra: dict = {}
+        if arm in ("on", "pointer") and STAGE.completion == "done":
+            stage_extra["completed_in_session"] = run_done(facts)
+            stage_extra["finalize"] = finalize(facts, home)
+            completed = run_done(facts)
+            stage_extra["reviewers"] = reviewer_cost(facts)
+        elif arm in ("on", "pointer"):
+            completed = af_completed(facts, checkout, home)
+        else:
+            completed = bool(observed["completed"])
         verdict = oracle.judge(task, checkout, split)
         observed = {**observed, "treatment_digest": facts.get("treatment_digest")}
         drift = manifest.drift(pins, observed, arm=arm) if pins else []
-        extra = {"treatment_digest": facts.get("treatment_digest"), "turns": used, "host_pytest": facts["host_pytest"],
+        extra = {**stage_extra, "treatment_digest": facts.get("treatment_digest"), "turns": used,
+                 "host_pytest": facts["host_pytest"],
                  "subtype": observed.get("subtype"), "provider_error": bool(observed.get("provider_error"))}
         if arm in ("on", "pointer"):
             types = [r.get("type") for r in ledger(Path(facts["leader"]), facts["run"])]
@@ -312,9 +383,14 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
             extra["af"]["scopes"] = sorted({r["payload"].get("scope", "full")
                                             for r in ledger(Path(facts["leader"]), facts["run"])
                                             if r.get("type") == "render.submitted"})
+        run_usd, run_tokens = _sum(list(usd.values())), _sum(tokens)
+        if "reviewers" in stage_extra:  # §17 Stage C: the on arm's cost includes its reviewers
+            rv = stage_extra["reviewers"]
+            run_usd = None if run_usd is None else run_usd + rv["usd"]
+            run_tokens = None if run_tokens is None else run_tokens + rv["tokens"]
         return RunResult(task=task, stratum=stratum, arm=arm, completed=completed,
-                         success=verdict.success, rules=verdict.rules, usd=_sum(list(usd.values())),
-                         tokens=_sum(tokens), wall_s=wall, drift=drift,
+                         success=verdict.success, rules=verdict.rules, usd=run_usd,
+                         tokens=run_tokens, wall_s=wall, drift=drift,
                          compactions=compactions if stratum == "S3" else None, extra=extra)
 
 

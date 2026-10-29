@@ -142,6 +142,26 @@ def rp(af_bin: Path, tmp_path: Path) -> bh.Repo:
     return bh.setup_repo(af_bin, tmp_path)
 
 
+TRIPWIRE_EXCLUDED = (".agent-flow/runs/{run}/note", ".agent-flow/bindings/note", ".agent-flow/cache/note",
+                     ".agent-flow/skills-read.jsonl", ".agent-flow-scratch/commands.jsonl")
+
+
+def test_memory_like_state_dirs_have_single_writer(rp: bh.Repo):
+    """원장 해당 없음 — 설계 §18 기본 guard(tripwire 제외 디렉터리에 worker 쓰기 경로 없음)·§7.2 (a) 런타임 기록 경로: tripwire가 leader status에서 빼는 경로(claim·binding·stamp cache·`skills-read.jsonl`·spool)는 제어기·hook만 쓴다 — bound worker의 Write·리다이렉션은 거기서 `[protected_path_literal]`로 거부된다(그 경로의 변화는 tripwire가 보지 않으므로 사전 차단이 유일한 경계)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    for template in TRIPWIRE_EXCLUDED:
+        target = rp.leader / template.format(run=a.run)
+        bh.blocked(rp, bh.pre_write(target, a.path), "protected_path_literal")
+        bh.blocked(rp, bh.pre_bash(f"echo x >> {shlex.quote(str(target))}", a.path), "protected_path_literal")
+    # Why the pre-block is the boundary: a byte that lands there is not a leader status change.
+    hidden = rp.leader / ".agent-flow" / "cache" / "note"
+    hidden.parent.mkdir(parents=True, exist_ok=True)
+    hidden.write_text("x\n")
+    assert bh.tripwire(rp, "ls", a.path).returncode == 0
+    assert bh.allowed(rp, bh.pre_write(a.path / "notes.txt", a.path))  # its own ws stays writable
+
+
 def test_bound_session_cannot_write_sibling_or_leader(rp: bh.Repo):
     """원장 #65 — 유지(active run 중 bound 세션은 자기 int ws에만 쓰고 leader·sibling·idle checkout은 차단, 무관한 자리는 통과).
 

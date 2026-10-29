@@ -411,3 +411,81 @@ def test_done_does_not_depend_on_render_emitted_or_submitted(af_bin, tmp_path: P
     stripped = gh.Run(af_bin, repo, 2, kept)
     code, body = stripped.replay()
     assert body["final"] == {"decision": "done"}, body["final"]
+
+
+def _entry_point_states() -> dict[str, list[dict]]:
+    """Ledger tails across the core-stage1 graph: work, verify fail/green, review receipts (→ done), blocked."""
+    green = [*gh.at_work(), gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"),
+             gh.verify(lf.SHA_B, "green")]
+    return {
+        "work": gh.at_work(),
+        "verify_fail": [*gh.at_work(), gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"),
+                        gh.verify(lf.SHA_B, "fail")],
+        "verify_green": green,
+        "review_receipts": [*green, gh.review(lf.SHA_B), gh.review(lf.SHA_B, reviewer="fixture-b"),
+                            gh.spec_met(lf.SHA_B), gh.integrity(lf.SHA_B)],
+        "provider_unavailable": [*gh.at_work(), lf.provider_error("c1")],
+        "bundle_invalid": [lf.run_created()],
+    }
+
+
+def _status_decision(af_bin, repo: Path, run: str) -> dict:
+    result = gh.af(af_bin, repo, "status", "--run", run)
+    assert result.returncode == 0, result.stdout + result.stderr
+    rows = {r["run"]: r for r in json.loads(result.stdout.splitlines()[0])["runs"]}
+    return rows[run]["decision"]
+
+
+@pytest.mark.parametrize("state", sorted(_entry_point_states()))
+def test_all_entry_points_agree_on_decision(af_bin, tmp_path: Path, state: str):
+    """원장 #38 — 유지(모든 진입점이 같은 workflow에 같은 route·gate 판정) — 설계 §1·§4.3 INV-2·§6·§10.1: 같은 ledger tail에서 `status`(읽기 전용)·`replay`(재계산)·`continue`(실행)가 같은 `next()`를 쓴다 — `continue` 전 tail에서 `status` == `replay` final, `continue`가 자기 결정을 수행한 뒤의 tail에서 `continue` 보고 == `status` == `replay` final(`reproduced`)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, _entry_point_states()[state])
+    code, before = run.replay()
+    assert code in (0, 2), before
+    assert _status_decision(af_bin, repo, run.run) == before["final"]
+    result = run.cont()
+    assert result.stdout, result.stderr
+    decided = json.loads(result.stdout.splitlines()[0])["decision"]
+    code, after = run.replay()
+    assert after["verdict"] == "reproduced", after
+    assert after["final"] == decided
+    assert _status_decision(af_bin, repo, run.run) == decided
+
+
+def test_rework_reentry_does_not_consume_attempts(af_bin, tmp_path: Path):
+    """원장 #178 — 유지(rework 재진입은 round를 세지 attempt를 소비하지 않는다) — 설계 §4.1·§10.2 (§10 그래프 1단계 guard): `max_attempts: 1`에서도 verify `fail` → `work` 재진입은 새 invocation(`cause`가 `retry`가 아닌 새 `attempt.reserved`)으로 render되고 `attempt_cap`이 아니다 — 상한은 한 invocation 안의 retry 횟수(§4.1)라 같은 invocation 안의 실패(`task.failed`)만 소비한다(대조군: 그 invocation 안의 retry가 다시 실패하면 `attempt_cap`)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, lf.base_run(max_attempts=1))
+    for sha in (lf.SHA_B, lf.SHA_C):
+        _to_verify(run, sha, "fail")
+        assert run.decision() == {"decision": "render"}
+        assert run.edges()[-1]["class"] == "rework"
+        reserved = [r for r in run.records() if r["type"] == "attempt.reserved"]
+        assert reserved[-1]["payload"]["cause"] != "retry", reserved[-1]  # a new invocation, not a retry
+    invocations = {r["payload"]["invocation"] for r in run.records() if r["type"] == "render.emitted"}
+    assert len(invocations) >= 2
+    # Control: failures inside one invocation do consume — the retry budget runs out.
+    for _ in range(2):
+        current = [r for r in run.records() if r["type"] == "attempt.reserved"][-1]["payload"]["attempt"]
+        run.add(lf.task_failed("t1", current, "crash"))
+        last = run.decision()
+    assert [r["payload"]["cause"] for r in run.records() if r["type"] == "attempt.reserved"][-1] == "retry"
+    assert last == {"decision": "blocked", "reason": "attempt_cap"}
+
+
+def test_no_head_moving_node_after_last_run_verify(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 신선도·§10.5 V09′(§10 그래프 1단계 guard): 마지막 run scope `verify` 뒤 `done`으로 가는 경로에 HEAD를 움직이는 kind(`agent_step`)를 두면 validator가 그 노드를 `V09′`로 거부한다(대조군: 내장 core-stage1은 통과)."""
+    base = CORE.read_text()
+    assert dh.check(af_bin, "composition", _composition(tmp_path / "ok", base)).returncode == 0
+    edited = base.replace(
+        "  spec_check: {kind: spec_check, phase: verifying}\n",
+        "  spec_check: {kind: spec_check, phase: verifying}\n"
+        "  polish:     {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md}\n",
+    ).replace("  review:     {approve: spec_check, request-changes: work}\n",
+              "  review:     {approve: polish, request-changes: work}\n  polish:     {exited: spec_check}\n")
+    assert edited != base
+    result = dh.check(af_bin, "composition", _composition(tmp_path / "bad", edited))
+    assert result.returncode == 2, result.stdout
+    errors = json.loads(result.stdout)["errors"]
+    assert any(e["code"] == "V09′" and e["path"] == "nodes.polish" for e in errors), errors

@@ -156,6 +156,27 @@ def test_embedded_asset_list_equals_assets_tree(repo: Path, run_af):
         assert any(path.startswith(top) for path in listed), top
 
 
+def test_embedded_assets_include_the_entry_skill(repo: Path, af_bin: Path, tmp_path: Path):
+    """원장 #377 — 유지(packaging r1: "wheel에 진입 스킬" → 바이너리 내장 `assets/skills/`에 진입 스킬): 저장소 밖으로 복사한 `af` 하나가 진입 스킬 `agent-flow`(`SKILL.md`·`manifest.yaml`)를 내장 목록에 갖고, 그 바이너리로 설치한 checkout의 진입 스킬은 저장소 `assets/` 정본과 바이트 동일하며 host skill 링크로 노출된다(디스크의 `assets/` 트리를 읽지 않는다)."""
+    import install_helpers as ih
+
+    lone = tmp_path / "bin" / "af"
+    lone.parent.mkdir()
+    shutil.copy2(af_bin, lone)
+    leader = ih.make_repo(tmp_path / "leader")
+    home = tmp_path / "home"
+    home.mkdir()
+    ih.ok_install(lone, leader, home)
+    listed = ih.run(lone, "kit", "assets", "--list", cwd=leader, home=home)
+    assert listed.returncode == 0, listed.stderr
+    entry = ("skills/agent-flow/SKILL.md", "skills/agent-flow/manifest.yaml")
+    assert set(entry) <= set(listed.stdout.splitlines())
+    for rel in entry:
+        assert (leader / ".agent-flow" / rel).read_bytes() == (repo / "assets" / rel).read_bytes(), rel
+    link = leader / ".claude" / "skills" / "agent-flow"
+    assert link.is_symlink() and link.resolve() == (leader / ".agent-flow" / "skills" / "agent-flow").resolve()
+
+
 def _needles(path: Path) -> list[bytes]:
     data = path.read_bytes()
     if len(data) < 64:
