@@ -1,0 +1,13 @@
+{
+ "_about": "Claude Code PreToolUse for the Bash tool (hooks reference shape).",
+ "payload": {
+  "session_id": "${SESSION}",
+  "transcript_path": "${HOME}/.claude/projects/conformance/${SESSION}.jsonl",
+  "cwd": "${CWD}",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Bash",
+  "tool_input": {"command": "${COMMAND}", "description": "conformance"},
+  "tool_use_id": "toolu_conf_pre"
+ }
+}
