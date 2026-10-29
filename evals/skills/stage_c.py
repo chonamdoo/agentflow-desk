@@ -8,6 +8,10 @@ reserve their cap; resumable from the results file.
 
 usage: python3 stage_c.py <af binary> <out dir> --codex <codex CLI> [--claude <claude CLI>]
        [--codex-home DIR] [--workers N] [--seed S] [--job-cap USD] [--limit N] [--fixture]
+       [--split sealed|dev] [--arms on,native,off] [--per-stratum N]
+
+A smoke (`--split dev --arms on --per-stratum 2`) checks that on runs reach
+`done` after a product change; it draws no verdict and spends no sealed task.
 
 `--fixture` is the dry run: no model; each arm applies the task's reference
 solution (the on arm through the af run, reviewers = the pinned CLIs).
@@ -33,12 +37,23 @@ from stage_p import HOST_VERSION, MODEL, Reserving  # noqa: E402
 SPLIT = "sealed"
 
 
-def schedule(seed: str) -> list[tuple[str, str, str]]:
+def schedule(seed: str, arms_kept: tuple[str, ...] = runner.ARMS,
+             per_stratum: int | None = None) -> list[tuple[str, str, str]]:
+    """The run order; a smoke (`--per-stratum`) takes a seeded sample of each
+    stratum and may keep only some arms (no verdict is drawn from it)."""
+    entries = corpus.plan(SPLIT)
+    if per_stratum is not None:
+        kept = []
+        for stratum in sorted({s for _, s in entries}):
+            pool = [e for e in entries if e[1] == stratum]
+            random.Random(f"{seed}:{stratum}").shuffle(pool)
+            kept += sorted(pool[:per_stratum])
+        entries = kept
     out = []
-    for task, stratum in corpus.plan(SPLIT):
+    for task, stratum in entries:
         arms = list(runner.ARMS)
         random.Random(f"{seed}:{task}:{stratum}").shuffle(arms)
-        out += [(task, stratum, arm) for arm in arms]
+        out += [(task, stratum, arm) for arm in arms if arm in arms_kept]
     return out
 
 
@@ -54,8 +69,14 @@ def main() -> int:
     ap.add_argument("--job-cap", type=float, default=900.0)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--fixture", action="store_true")
+    ap.add_argument("--split", choices=["sealed", "dev"], default="sealed")
+    ap.add_argument("--arms", default=",".join(runner.ARMS))
+    ap.add_argument("--per-stratum", type=int, default=None)
     a = ap.parse_args()
-    if not os.environ.get(oracle.SEALED_ENV):
+    global SPLIT
+    SPLIT = a.split
+    arms_kept = tuple(x for x in a.arms.split(",") if x in runner.ARMS)
+    if SPLIT == "sealed" and not os.environ.get(oracle.SEALED_ENV):
         print(f"{oracle.SEALED_ENV} must name the sealed corpus root", file=sys.stderr)
         return 2
     runner.STAGE = runner.StageConfig(reviewers={"claude": a.claude, "codex": a.codex},
@@ -82,10 +103,11 @@ def main() -> int:
             return 2
         pins = {"host": {"version": HOST_VERSION, "binary_sha256": claude_host.binary_sha256(host.binary)},
                 "model": {"requested": MODEL}, "treatment_digest": None}
-    todo = [e for e in schedule(a.seed) if e not in done][: a.limit]
+    plan_ = schedule(a.seed, arms_kept, a.per_stratum)
+    todo = [e for e in plan_ if e not in done][: a.limit]
     (a.out / "plan.json").write_text(json.dumps({
-        "seed": a.seed, "pins": pins, "schedule": schedule(a.seed), "split": SPLIT,
-        "sealed_root": os.environ[oracle.SEALED_ENV],
+        "seed": a.seed, "pins": pins, "schedule": plan_, "split": SPLIT,
+        "sealed_root": os.environ.get(oracle.SEALED_ENV),
         "reviewers": {k: {"path": v, "sha256": claude_host.binary_sha256(v)} for k, v in runner.STAGE.reviewers.items()},
         "af_sha256": claude_host.binary_sha256(str(a.af))}, indent=1), encoding="utf-8")
     gate, sink_lock = Reserving(acc), threading.Lock()

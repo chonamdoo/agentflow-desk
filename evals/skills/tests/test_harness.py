@@ -209,3 +209,16 @@ def test_transcript_tokens_count_each_assistant_message_once(tmp_path):
              {"type": "user", "message": {"content": "x"}}]
     (project / "s.jsonl").write_text("\n".join(json.dumps(l) for l in lines) + "\nnot json\n", encoding="utf-8")
     assert claude_host.transcript_tokens(tmp_path) == 10 + 46
+
+
+def test_smoke_schedule_samples_each_stratum_and_keeps_only_the_named_arms(monkeypatch):
+    import stage_c
+    monkeypatch.setattr(stage_c, "SPLIT", "dev")
+    picked = stage_c.schedule("smoke-seed", ("on",), 2)
+    assert {arm for _, _, arm in picked} == {"on"}
+    by_stratum = {}
+    for task, stratum, _ in picked:
+        by_stratum.setdefault(stratum, []).append(task)
+    assert all(len(v) == 2 for v in by_stratum.values()) and len(by_stratum) == 4
+    assert picked == stage_c.schedule("smoke-seed", ("on",), 2)
+    assert len(stage_c.schedule("smoke-seed")) == 3 * len(stage_c.corpus.plan("dev"))
