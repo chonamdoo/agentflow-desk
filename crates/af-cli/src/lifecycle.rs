@@ -1098,6 +1098,17 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                  or command list); run `af continue --worktree {name}` as a single direct command"
             );
         }
+        // §33.13: what keeps the tree dirty, when the latest observation says so.
+        let dirty = records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) => Some(!t.clean),
+            _ => None,
+        });
+        if dirty == Some(true)
+            && let (Some(ctl), Some((_, path, _, _))) = (ctl.as_ref(), ws.as_ref())
+            && let Some(hint) = crate::verify::tree_hint(ctl, path)
+        {
+            eprintln!("{hint}");
+        }
         if let Some(t) = takeover_line {
             out.push_str(&format!("binding_takeover: {t}\n"));
         }

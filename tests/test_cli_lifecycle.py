@@ -829,3 +829,29 @@ def test_continue_and_status_project_whether_the_current_attempt_has_a_bound_ses
     assert not any(l.startswith("binding_hint: ") for l in after.stderr.splitlines())
     assert _row(sh.af(rp, "status", cwd=rp.leader), run)["binding"] == "bound"
     assert sh.report(after)["decision"] == sh.report(before)["decision"]
+
+
+def test_continue_names_what_keeps_the_tree_dirty_and_the_spec_artifact_is_committed_with_the_work(af_bin, tmp_path):
+    """원장 #291 — 유지(조용한 막힘 0: 출력이 다음 행동을 말한다) — 설계 §33.13(2026-10-29 on arm 실관측): 작업을 commit했지만 run의 spec artifact `.agent-flow/spec.md`를 commit하지 않은 ws에서 `continue`는 stderr `tree_hint:`로 commit되지 않은 경로를 이름 붙이고(stdout v1 줄 집합은 닫힌 그대로), 경로는 ledger에 들어가지 않는다; 다 commit하면 hint가 사라지고 verify로 간다. work prompt와 P1 금지 문장은 spec artifact를 작업과 함께 commit하라고 말한다."""
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run)
+    (ws / "feature.txt").write_text("done\n", encoding="utf-8")
+    rp.git("add", "feature.txt", cwd=ws)
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "work", cwd=ws)
+    dirty = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert dirty.returncode == 0, dirty.stderr
+    [hint] = [l for l in dirty.stderr.splitlines() if l.startswith("tree_hint:")]
+    assert ".agent-flow/spec.md" in hint.split("—")[1] and "feature.txt" not in hint
+    assert "tree_hint" not in dirty.stdout
+    ledger = (rp.common / "agent-flow" / "runs" / run / "ledger.jsonl").read_text()
+    assert "not committed" not in ledger
+    rendered = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+    text = (rp.common / "agent-flow" / rendered["render_ref"]["path"]).read_text()
+    assert "commit `.agent-flow/spec.md` with your work" in text and "commit it with your work" in text
+    sh.commit_spec(rp, ws)
+    clean = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert "tree_hint:" not in clean.stderr
+    types = [r["type"] for r in sh.records(rp, run)]
+    assert "evidence.verify" in types or "evidence.tree" in types

@@ -84,7 +84,8 @@ pub fn load(id: &str, version: u64, bytes: &[u8], limits: &Limits) -> Result<Loa
 }
 
 /// V25·V26 for the attach overlay: every attached node path names a node
-/// of the expanded graph whose kind takes skills (`agent_step`, `review`).
+/// of the expanded graph whose kind takes skills (`agent_step`, `plan`,
+/// `review` — §10.5 V26: the plan decides the work's write_scope).
 pub fn check_attach(
     exp: &Expanded,
     placements: &serde_json::Map<String, Value>,
@@ -103,12 +104,17 @@ pub fn check_attach(
                     related: Vec::new(),
                 });
             }
-            Some(node) if !matches!(node.kind, graph::Kind::AgentStep | graph::Kind::Review) => {
+            Some(node)
+                if !matches!(
+                    node.kind,
+                    graph::Kind::AgentStep | graph::Kind::Plan | graph::Kind::Review
+                ) =>
+            {
                 return Err(Finding {
                     code: "V26".into(),
                     path: path.clone(),
                     message: format!(
-                        "skills attach to agent_step or review nodes; {path} is {}",
+                        "skills attach to agent_step, plan or review nodes; {path} is {}",
                         node.kind.name()
                     ),
                     cycle: None,

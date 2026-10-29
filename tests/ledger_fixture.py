@@ -154,7 +154,7 @@ def read_records(ledger: Path) -> list[dict]:
 def run_created(**over) -> dict:
     payload = {
         "kit_version": "2.0.0-alpha.0",
-        "render_format": "two-layer/2",
+        "render_format": "two-layer/3",
         "pricing_digest": DIGEST,
         "prompt_protocol_digest": DIGEST,
         "providers": [{"role": "reviewer", "model": "claude-opus-5-5"}],

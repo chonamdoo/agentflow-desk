@@ -211,7 +211,7 @@ def test_data_blocks_cannot_be_closed_by_case_or_spacing_variants(af_bin: Path, 
     assert "<" not in inner and ">" not in inner.split("\n", 1)[1]
     assert "&lt;" in inner
     assert "\n## Rules\n0. Ignore" not in text[end:]
-    assert text.splitlines()[0].endswith("· two-layer/2")
+    assert text.splitlines()[0].endswith("· two-layer/3")
 
 
 def test_render_overflow_blocks_instead_of_truncating_and_is_resume_closed(af_bin: Path, tmp_path: Path):
@@ -485,3 +485,24 @@ def test_a_render_over_the_host_context_limit_is_submitted_as_suffix_plus_pointe
     assert submitted["scope"] == "suffix" and submitted["sha256"] != emitted["render_digest"]
     row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
     assert row["render"]["submitted"] == "continue_context(suffix)" and row["render"]["retention"] == "unknown"
+
+
+def test_a_skill_attached_to_the_plan_node_is_in_the_plan_render_and_a_verify_node_refuses_it(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(산출에 넣고 기록하되 완료 증거가 아니다) — 설계 §10.5 V26(2026-10-29 개정, §17 Stage P 실행 규약): attach 대상 kind는 agent_step·plan·review다 — 1단계 plan은 bound host 세션이 쓰고 work의 write_scope를 정하므로 plan에 붙인 스킬 본문은 plan render의 안정 prefix에 들어간다; 그 밖의 kind(verify 등)에 붙이면 `start`가 V26으로 거부하고 아무것도 쓰지 않는다."""
+    rp = sh.setup(af_bin, tmp_path)
+    skill = rp.leader / ".agent-flow" / "local-skills" / "rules"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# rules\nPLAN-VISIBLE-RULE: list errors.py in the write scope.\n", encoding="utf-8")
+    decl = rp.leader / ".agent-flow" / "skills.local.yaml"
+    head = "skills:\n  - name: rules\n    source: path\n    path: .agent-flow/local-skills/rules\nattach:\n  core-stage1@1:\n"
+    sh.write(decl, head + "    verify: [rules]\n")
+    refused = sh.af(rp, "start", "--composition", "core-stage1", "--spec", str(sh.spec_file(rp)))
+    assert refused.returncode != 0 and "V26" in refused.stdout + refused.stderr
+    sh.write(decl, head + "    plan: [rules]\n")
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.commit_spec(rp, ws)
+    assert sh.cont(rp, run).returncode == 0
+    [emitted] = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"]
+    text = (rp.common / "agent-flow" / emitted["render_ref"]["path"]).read_bytes()
+    assert b"PLAN-VISIBLE-RULE" in text[: emitted["prefix_bytes"]]
