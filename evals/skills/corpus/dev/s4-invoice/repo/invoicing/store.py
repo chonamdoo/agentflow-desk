@@ -24,7 +24,7 @@ class InvoiceStore:
         for document in self._documents:
             if document.number == number:
                 return document
-        raise KeyError(number)
+        raise InvoicingError("E403", f"no document {number!r}")
 
     def documents(self) -> list:
         return list(self._documents)

@@ -11,6 +11,7 @@ CODES = {
     "E301": "amount is not an exact decimal",
     "E401": "invoice without lines",
     "E402": "document number already issued",
+    "E403": "unknown document number",
 }
 
 
