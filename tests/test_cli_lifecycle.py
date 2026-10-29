@@ -872,6 +872,10 @@ def test_work_committed_before_the_work_node_is_entered_still_exits_the_first_ro
     # plan → work, observing the early commit; with PR 12 the same call may run
     # on through verify to the review node (rc 2 = blocked review_unavailable here).
     assert sh.cont(rp, run).returncode in (0, 2)
+    # §35 4: the work leaves with the handoff that states its open decisions.
+    scratch = ws / ".agent-flow-scratch"
+    scratch.mkdir(exist_ok=True)
+    (scratch / "handoff.json").write_text(json.dumps(sh.handoff_doc(rp, run, ws, "early", open_decisions=[])))
     sh.cont(rp, run)
     edges = [r["payload"] for r in sh.records(rp, run) if r["type"] == "edge.taken"]
     assert any(e["key"] == "exited" for e in edges), [e["key"] for e in edges]

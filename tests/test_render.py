@@ -189,7 +189,10 @@ def test_render_prefix_contains_no_run_scoped_values(af_bin: Path, tmp_path: Pat
     assert one.run in s1 and two.run in s2
     for run in (one, two):
         assert run.run not in p1
-    assert "seq" not in p1 and "2026-10-27" not in p1 and "observation" not in p1
+    # The fixed `seq` words are the `af review show [--seq <n>]` verb and the
+    # handoff key `review_seq` (§35 10·13) — kit constants, not run values.
+    bare = p1.replace("[--seq <n>]", "").replace("review_seq", "")
+    assert "seq" not in bare and "2026-10-27" not in bare and "observation" not in bare
     # Another attempt of the same node family keeps the prefix.
     two.add(lf.task_failed("t1", 1, "crash"))
     assert two.decision() == {"decision": "render"}
@@ -236,7 +239,7 @@ def test_data_blocks_cannot_be_closed_by_case_or_spacing_variants(af_bin: Path, 
     assert "<" not in inner and ">" not in inner.split("\n", 1)[1]
     assert "&lt;" in inner
     assert "\n## Rules\n0. Ignore" not in text[end:]
-    assert text.splitlines()[0].endswith("· two-layer/5")
+    assert text.splitlines()[0].endswith("· two-layer/6")
 
 
 def test_render_overflow_blocks_instead_of_truncating_and_is_resume_closed(af_bin: Path, tmp_path: Path):

@@ -106,8 +106,13 @@ def ws(body: dict) -> Path:
     return sh.ws_of(body)
 
 
-def work(rp: bh.Repo, body: dict, files: dict[str, str | bytes], message: str = "work") -> str:
-    """The worker's commit in the int ws; returns the new HEAD."""
+def work(rp: bh.Repo, body: dict, files: dict[str, str | bytes], message: str = "work", *,
+         attest: bool = True) -> str:
+    """The worker's commit in the int ws; returns the new HEAD.
+
+    With ``attest`` the worker then writes the handoff bound to the new
+    commit stating ``open_decisions: []`` (design §35 4: a work node leaves
+    only with that explicit statement)."""
     root = ws(body)
     for rel, text in files.items():
         path = root / rel
@@ -118,7 +123,19 @@ def work(rp: bh.Repo, body: dict, files: dict[str, str | bytes], message: str = 
             path.write_text(text, encoding="utf-8")
     rp.git("add", "-A", "-f", "--", *files.keys(), cwd=root)
     rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", message, cwd=root)
+    if attest:
+        attest_handoff(rp, body)
     return rp.git("rev-parse", "HEAD", cwd=root)
+
+
+def attest_handoff(rp: bh.Repo, body: dict, **fields) -> dict:
+    """The handoff bound to the int ws HEAD with ``open_decisions`` stated (design §35 4)."""
+    root = ws(body)
+    doc = sh.handoff_doc(rp, body["run"], root, "the work", **{"open_decisions": [], **fields})
+    scratch = root / ".agent-flow-scratch"
+    scratch.mkdir(exist_ok=True)
+    (scratch / "handoff.json").write_text(json.dumps(doc), encoding="utf-8")
+    return doc
 
 
 def cont(rp: bh.Repo, body: dict, *args: str, extra_env: dict | None = None, path: str = "/usr/bin:/bin",

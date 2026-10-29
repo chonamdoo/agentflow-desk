@@ -48,6 +48,7 @@ pub const OVERRIDE_MAX: &[(&str, u64)] = &[
     ("provider_retry.max", 10),
     ("max_schema_errors", 30),
     ("render.max_tokens", 32_000),
+    ("decisions.max_total", 12),
 ];
 
 pub enum Recorder {
@@ -67,6 +68,38 @@ pub enum Recorder {
         worktree: String,
         run: Option<String>,
     },
+    /// `decision answer <id> --worktree <int> (--option <n> | --text <s>)` (§35 6).
+    Answer {
+        id: String,
+        worktree: String,
+        option: Option<u64>,
+        text: Option<String>,
+    },
+}
+
+/// `decision answer …` (the words after `decision`).
+pub fn parse_decision(args: &[&str]) -> Option<Recorder> {
+    let ["answer", id, rest @ ..] = args else {
+        return None;
+    };
+    if id.starts_with('-') {
+        return None;
+    }
+    let o = options(rest, &["--worktree", "--option", "--text"])?;
+    let option = match get(&o, "--option") {
+        Some(n) => Some(n.parse::<u64>().ok().filter(|n| *n >= 1)?),
+        None => None,
+    };
+    let text = get(&o, "--text").map(str::to_owned);
+    if option.is_none() && text.is_none() {
+        return None;
+    }
+    Some(Recorder::Answer {
+        id: (*id).to_owned(),
+        worktree: get(&o, "--worktree")?.to_owned(),
+        option,
+        text,
+    })
 }
 
 /// `--name value` pairs after the positional words; each name once.
@@ -274,6 +307,8 @@ struct Frame {
     dir: RunDir,
     ws: PathBuf,
     ws_name: String,
+    /// The session of the run's latest owner binding (§35 6 audit).
+    session: Option<String>,
 }
 
 /// Select the run of `--worktree` and check where the call comes from:
@@ -308,11 +343,16 @@ fn frame(worktree: &str, run: Option<&str>, allow_leader: bool) -> Result<Frame,
             w.location.top.display()
         )));
     }
+    let session = af_boundary::binding::read_run(&w.common, &run)
+        .into_iter()
+        .max_by_key(|b| b.seq)
+        .map(|b| b.session_id);
     Ok(Frame {
         run,
         dir,
         ws,
         ws_name,
+        session,
     })
 }
 
@@ -413,6 +453,12 @@ pub fn run(cmd: &Recorder) -> Outcome {
             worktree,
             run,
         } => policy_override(key, value, worktree, run.as_deref()),
+        Recorder::Answer {
+            id,
+            worktree,
+            option,
+            text,
+        } => answer(id, worktree, *option, text.as_deref()),
     }
 }
 
@@ -478,7 +524,7 @@ fn confirm(worktree: &str, rev: u64, delta: &str) -> Outcome {
         "delta_digest": digest,
         "artifact_digest": artifact.digest,
         "authorized_by": principal.authorized_by(),
-        "recorded_by": principal::recorded_by_agent(),
+        "recorded_by": principal::recorded_by(f.session.as_deref()),
     });
     let seq = append(&f, &lock, &records, "spec.delta_confirmed", payload)?;
     Ok((
@@ -517,7 +563,7 @@ fn approve(spec_id: &str, worktree: &str, rev: u64) -> Outcome {
         "item_digest": digest,
         "spec_rev": rev,
         "authorized_by": principal.authorized_by(),
-        "recorded_by": principal::recorded_by_agent(),
+        "recorded_by": principal::recorded_by(f.session.as_deref()),
     });
     let seq = append(&f, &lock, &records, "approval.spec_item", payload)?;
     Ok((
@@ -587,12 +633,64 @@ fn policy_override(key: &str, value: &str, worktree: &str, run: Option<&str>) ->
         "source": "user",
         "effective": true,
         "authorized_by": principal.authorized_by(),
-        "recorded_by": principal::recorded_by_agent(),
+        "recorded_by": principal::recorded_by(f.session.as_deref()),
     });
     let seq = append(&f, &lock, &records, "policy.override", payload)?;
     Ok((
         line(
             &json!({"run": f.run, "result": "recorded", "key": key, "value": n, "appended": [seq]}),
+        ),
+        0,
+    ))
+}
+
+/// `af decision answer` (§35 6): the answer to an opened decision, recorded
+/// as `approval.user_decision`; a later answer to the same id replaces it.
+fn answer(id: &str, worktree: &str, option: Option<u64>, text: Option<&str>) -> Outcome {
+    let f = frame(worktree, None, false)?;
+    let lock = f.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let (records, principal) = locked_records(&f)?;
+    refuse_on_drift(&f.run, &records)?;
+    let Some((opened_seq, opened)) = af_core::decisions::opened(&records)
+        .into_iter()
+        .find(|(_, d)| d.id == id)
+    else {
+        return Err(refuse(format!(
+            "run {} has no opened decision {id:?} (`af status --worktree {}`)",
+            f.run, f.ws_name
+        )));
+    };
+    if let Some(n) = option
+        && (n as usize) > opened.options.len()
+    {
+        return Err(refuse(format!(
+            "decision {id} has {} option(s); --option {n} is not one of them",
+            opened.options.len()
+        )));
+    }
+    if let Some(t) = text
+        && (t.is_empty() || t.len() > af_core::decisions::ANSWER_TEXT_MAX)
+    {
+        return Err(refuse(format!(
+            "--text takes 1..={} bytes",
+            af_core::decisions::ANSWER_TEXT_MAX
+        )));
+    }
+    let payload = json!({
+        "decision_id": id,
+        "opened_seq": opened_seq,
+        "option": option,
+        "text": text,
+        "authorized_by": principal.authorized_by(),
+        "recorded_by": principal::recorded_by(f.session.as_deref()),
+    });
+    let seq = append(&f, &lock, &records, "approval.user_decision", payload)?;
+    Ok((
+        line(
+            &json!({"run": f.run, "result": "answered", "decision": id, "appended": [seq],
+                     "next": "act on the answer in this workspace and commit (an empty commit if nothing \
+                              changes), write the handoff for the new commit, then `af continue`; an answer \
+                              that changes a criterion is a spec delta (`af spec confirm`)"}),
         ),
         0,
     ))

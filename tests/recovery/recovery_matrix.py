@@ -45,7 +45,7 @@ def _abort(guards: list[str], producer: str | None = None) -> dict:
     return row(ABORT, ["abort"], guards, producer)
 
 
-# --- the 32 blocked reasons (design §6) ------------------------------------------------
+# --- the 33 blocked reasons (design §6; §35 added decision_cap) ------------------------------------------------
 
 REASONS: dict[str, dict] = {
     # 상한 계열 (abort-only)
@@ -106,6 +106,8 @@ REASONS: dict[str, dict] = {
         "test_midrun::test_exhausted_provider_retry_resumes_only_after_an_effective_override_fact"]),
     "schema_error_cap": row(RESUME, ["override", "continue"], [
         "test_plan::test_schema_errors_and_semantic_rejections_have_different_terminals"]),
+    "decision_cap": row(RESUME, ["override", "continue"], [
+        "test_review_loop::test_blocking_decisions_over_the_cap_block_as_decision_cap_never_silently"]),
     "render_overflow": row(RESUME, ["override", "continue"], [
         "test_render::test_render_overflow_blocks_instead_of_truncating_and_is_resume_closed"]),
     # 재평가형(사용자 승인)
@@ -186,4 +188,24 @@ STATES: dict[str, dict] = {
         "test_boundary_attacks::test_foreign_run_damage_never_changes_this_runs_judgement"]),
     "shared_staging_and_journal": row(RESUME, ["continue"], [
         "test_recovery_matrix::test_shared_staging_and_journal_changes_never_change_a_pinned_runs_decision"]),
+}
+
+
+# --- the wait states (design §6 `wait.on`, §35 r1 — review H4) ---------------------------
+# Not `blocked`: no recovery class, but every one has its exit and a guard.
+
+WAIT_STATES: dict[str, dict] = {
+    "spec_delta_pending": {"exits": ["approve", "git", "abort"], "guards": [
+        "test_midrun::test_pending_spec_delta_withholds_run_scope_forward_transitions"], "producer": None},
+    "user_decision_pending": {"exits": ["approve", "abort"], "guards": [
+        "test_review_loop::test_blocking_open_decision_withholds_run_scope_forward_edges_until_answered",
+        "test_review_loop::test_user_decision_pending_has_reason_detail_next_command_and_human_wait"],
+        "producer": None},
+    "handoff_pending": {"exits": ["continue", "abort"], "guards": [
+        "test_review_loop::test_exited_waits_for_a_handoff_that_states_open_decisions_explicitly"],
+        "producer": None},
+    "run_aborted": {"exits": [], "guards": [
+        "test_recovery_matrix::test_abort_only_states_never_advance_and_abort_ends_them"], "producer": None},
+    "no_handler": {"exits": [], "guards": [],
+                   "producer": "a handler-less kind of a later stage — the 1a graph has none"},
 }

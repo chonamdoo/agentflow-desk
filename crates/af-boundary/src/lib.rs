@@ -86,7 +86,7 @@ fn blocked_reasons_json() -> String {
 /// The constants as a JSON object with sorted keys and sorted arrays.
 pub fn dump_constants_json() -> String {
     format!(
-        "{{\"abort_only\": {}, \"blocked_reasons\": {}, \"checkout_options\": {}, \"free_string_fields\": {}, \"launcher_names\": {}, \"lifecycle_exempt\": {}, \"own_abort\": \"{}\", \"pre_block_rules\": {}, \"protected_branches\": {}}}",
+        "{{\"abort_only\": {}, \"blocked_reasons\": {}, \"checkout_options\": {}, \"free_string_fields\": {}, \"launcher_names\": {}, \"lifecycle_exempt\": {}, \"own_abort\": \"{}\", \"pre_block_rules\": {}, \"protected_branches\": {}, \"wait_states\": {}}}",
         abort_only_json(),
         blocked_reasons_json(),
         json_string_array(&CHECKOUT_OPTIONS),
@@ -96,7 +96,15 @@ pub fn dump_constants_json() -> String {
         OWN_ABORT,
         json_string_array(&PRE_BLOCK_RULES),
         json_string_array(&PROTECTED_BRANCHES),
+        wait_states_json(),
     )
+}
+
+/// Every `wait.on` value (af-core's closed enum), sorted (§35 r1).
+fn wait_states_json() -> String {
+    let mut states = af_core::decision::WAIT_ON.to_vec();
+    states.sort_unstable();
+    json_string_array(&states)
 }
 
 #[cfg(test)]

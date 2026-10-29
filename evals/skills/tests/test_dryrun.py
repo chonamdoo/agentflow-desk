@@ -187,3 +187,25 @@ def test_one_run_cap_spans_every_segment_and_compaction(af_bin):
     result = runner.run_one(host, "py-duration", "S3", "off", af_bin=af_bin)
     assert host.calls == [("run", 8.0), ("compact", 5.0), ("run", 2.0)]  # then the cap is spent
     assert result.usd == 9.0 and result.compactions == 1
+
+
+def test_the_harness_pins_its_principal_and_counts_a_waiting_run_apart(af_bin, tmp_path):
+    """§35 6·17 (user decision 2026-10-29): the on arm's run is started with
+    `--harness` (principal `harness`), the fixture worker attests its exit
+    (`open_decisions: []`), and a run left waiting on a user decision or a
+    handoff is its own outcome — never a false completion."""
+    host = runner.FixtureHost({"on": "reference"})
+    keep = tmp_path / "keep"
+    result = runner.run_one(host, "py-duration", "S1", "on", af_bin=af_bin, keep=keep)
+    assert result.completed, result
+    leader = next(keep.glob("*/repo"))
+    runs = list((leader / ".git" / "agent-flow" / "runs").iterdir())
+    records = runner.ledger(leader, runs[0].name)
+    created = [r for r in records if r["type"] == "run.created"][0]
+    assert created["payload"]["principal"] == "harness"
+    written = [r["payload"] for r in records if r["type"] == "handoff.written"]
+    assert written and written[-1]["valid"] and written[-1]["open_decisions"] == 0
+    assert result.extra["af"]["handoff.written"] >= 1 and result.extra["af"]["decision.opened"] == 0
+    assert runner.outcome({"decision": {"decision": "wait", "on": "user_decision_pending"}}) == "waiting_user_decision"
+    assert runner.outcome({"decision": {"decision": "wait", "on": "handoff_pending"}}) == "waiting_handoff"
+    assert runner.outcome({"decision": {"decision": "done"}}) is None

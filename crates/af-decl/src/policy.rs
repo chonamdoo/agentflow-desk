@@ -8,7 +8,8 @@
 //! it never leaves a policy off by omission.
 
 use af_core::policy::{
-    AttemptLimits, Limits, ModelPolicy, PolicyFallback, ProviderRetry, RenderLimits, VerifyLimits,
+    AttemptLimits, DecisionLimits, Limits, ModelPolicy, PolicyFallback, ProviderRetry,
+    RenderLimits, VerifyLimits,
 };
 use serde_json::Value as J;
 
@@ -33,6 +34,7 @@ pub const POLICY_KEYS: &[&str] = &[
     "stale_run_days",
     "stale_lock_min_age_s",
     "model",
+    "decisions",
 ];
 
 const ENVELOPE_ONLY: &[&str] = &[
@@ -50,7 +52,11 @@ pub const DETECT_MAX_DEPTH: u64 = 64;
 pub const ALLOW_OVERRIDE: &[&str] = &["explicit", "local", "staging"];
 
 /// Keys `af policy override` may raise, with their ceiling key (§6).
-pub const OVERRIDE_MAX_KEYS: &[&str] = &["provider_retry.max", "max_schema_errors"];
+pub const OVERRIDE_MAX_KEYS: &[&str] = &[
+    "provider_retry.max",
+    "max_schema_errors",
+    "decisions.max_total",
+];
 
 /// The kit's policy values (design §14.2·§10.1·§10.2; provisional values in §31).
 pub fn kit_defaults() -> Limits {
@@ -79,6 +85,11 @@ pub fn kit_defaults() -> Limits {
         model: Some(ModelPolicy {
             fallback: PolicyFallback::Forbid,
         }),
+        // §35 2 (§31 잠정): two open at once, eight in all.
+        decisions: Some(DecisionLimits {
+            max_open: 2,
+            max_total: 8,
+        }),
     }
 }
 
@@ -102,7 +113,9 @@ pub fn int_bounds(key: &str) -> (u64, u64) {
         | "max_plan_submissions"
         | "changed_paths_max"
         | "stale_run_days"
-        | "max_node_invocations" => (1, U32),
+        | "max_node_invocations"
+        | "decisions.max_open"
+        | "decisions.max_total" => (1, U32),
         "max_plan_revs"
         | "max_revisions"
         | "max_revision_acks"
@@ -179,6 +192,12 @@ fn policy_key(cx: &Cx, key: &str, node: &Node, path: &str) -> R<()> {
                 &o.at("max_tokens"),
                 "render.max_tokens",
             )?;
+        }
+        "decisions" => {
+            let o = obj(cx, node, path, &["max_open", "max_total"])?;
+            for key in ["max_open", "max_total"] {
+                bounded(cx, o.req(cx, key)?, &o.at(key), &format!("decisions.{key}"))?;
+            }
         }
         "model" => {
             let o = obj(cx, node, path, &["fallback"])?;

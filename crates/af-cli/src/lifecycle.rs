@@ -471,6 +471,56 @@ fn rework_hint(records: &[Record], appended: &[u64]) -> Option<String> {
     ))
 }
 
+/// §35 8: the stderr lines of the decision channel — display only.
+fn decision_hints(
+    records: &[Record],
+    decision: &Decision,
+    observed: &Map<String, Value>,
+    ws: Option<&str>,
+) -> Vec<String> {
+    let ws = ws.unwrap_or("int-<run>");
+    let mut out = Vec::new();
+    if let Some(ignored) = observed
+        .get("handoff")
+        .and_then(|h| h.get("decisions_ignored"))
+        .and_then(Value::as_array)
+    {
+        let ids: Vec<&str> = ignored.iter().filter_map(Value::as_str).collect();
+        out.push(format!(
+            "decisions: {} already declared (or over the run's limit) — an id keeps its first question; use a new id",
+            ids.join(", ")
+        ));
+    }
+    let open = af_core::decisions::open_blocking(records);
+    match decision {
+        Decision::Wait {
+            on: af_core::WaitOn::UserDecisionPending,
+        } => out.push(format!(
+            "waiting for the user: {} open blocking decision(s) ({}) — af status --worktree {ws}",
+            open.len(),
+            open.iter().map(|(_, id)| *id).collect::<Vec<_>>().join(", ")
+        )),
+        Decision::Wait {
+            on: af_core::WaitOn::HandoffPending,
+        } => out.push(format!(
+            "handoff_pending: write .agent-flow-scratch/handoff.json bound to the new commit with open_decisions \
+             stated (an empty array if none), then af continue --worktree {ws}"
+        )),
+        Decision::Done => {
+            let left = af_core::decisions::open_non_blocking(records);
+            if !left.is_empty() {
+                out.push(format!(
+                    "done with {} open non-blocking decision(s): {} — tell the user",
+                    left.len(),
+                    left.iter().map(|(_, id)| *id).collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 fn stale_lock_min_age(records: &[Record]) -> Option<u64> {
     records.iter().find_map(|r| match &r.payload {
         Payload::PolicyPinned(l) => l.stale_lock_min_age_s,
@@ -941,9 +991,19 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         ))?;
     }
 
+    let ws_live = ws
+        .as_ref()
+        .filter(|(_, _, live, _)| *live)
+        .map(|(_, p, _, _)| p.clone())
+        .filter(|_| observed.get("ws") == Some(&json!(WsState::Present)));
+    let run_root = w.common.join("agent-flow").join("runs").join(&run);
     // --take-over (U1): the attempt rotation is the single commit point.
     let mut takeover_line = None;
     if opts.take_over {
+        // §35 4 (review C1): the previous session's handoff is collected
+        // against its own attempt before the rotation, so a blocking
+        // decision it declared is not lost to a binding mismatch.
+        crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
         let (task, attempt) = latest_attempt(&wr.records).unwrap_or(("t1".to_owned(), 0));
         let next = attempt + 1;
         let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
@@ -968,12 +1028,6 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     }
 
     // The collect half (§16.2 cost confirmation, G-P16 handoff checkpoints).
-    let ws_live = ws
-        .as_ref()
-        .filter(|(_, _, live, _)| *live)
-        .map(|(_, p, _, _)| p.clone())
-        .filter(|_| observed.get("ws") == Some(&json!(WsState::Present)));
-    let run_root = w.common.join("agent-flow").join("runs").join(&run);
     crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
     // Reviewer calls whose job died before their result (§14.1, §32.x PR 15).
     let orphans = crate::review::orphaned_calls(&wr.records, &run);
@@ -1254,6 +1308,14 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     }
     let mut out = line(&body);
     if let Some(hint) = rework_hint(&records, &appended) {
+        eprintln!("{hint}");
+    }
+    for hint in decision_hints(
+        &records,
+        &decision,
+        &observed,
+        ws.as_ref().map(|w| w.0.as_str()),
+    ) {
         eprintln!("{hint}");
     }
     if let Some((name, _, _, _)) = &ws {

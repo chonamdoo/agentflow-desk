@@ -848,6 +848,21 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         .as_ref()
         .map(|d| String::from_utf8_lossy(d).into_owned())
         .unwrap_or_default();
+    // §35 9: the worker notes for the reviewed sha — computed once, so
+    // every reviewer of the job gets the same bytes (#25).
+    let entered = af_core::next::fold(&records)
+        .active()
+        .map_or(u64::MAX, |i| i.entered);
+    let notes = {
+        let copy = af_core::decisions::handoff_for(&records, sha, entered).map(|(_, digest)| {
+            match cx.dir.read_in("handoff", &format!("{digest}.json")) {
+                Ok(Some(bytes)) => af_core::render::CopyRead::Bytes(bytes),
+                Ok(None) => af_core::render::CopyRead::Missing,
+                Err(_) => af_core::render::CopyRead::Unreadable,
+            }
+        });
+        af_core::render::worker_notes(&records, sha, entered, copy)
+    };
     let render = prompt::render(&prompt::Inputs {
         angle: GENERALIST,
         template,
@@ -861,6 +876,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         spec_artifact: SPEC_ARTIFACT,
         tree_hash: &tree_hash,
         diff: &diff_text,
+        notes: notes.as_ref().map(|(text, _)| text.as_str()),
     });
     let bytes = render.bytes();
     let prefix_file = base_dir.join("prompt-prefix.md");
@@ -884,9 +900,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             .map(|(n, s, b, cause)| json!({"name": n, "sha256": s, "bytes": b.len(), "cause": cause}))
             .collect();
         let used: u64 = skill_bodies.iter().map(|s| s.2.len() as u64).sum();
-        pre.push(verify::rec(
-            "render.emitted",
-            json!({
+        let mut emitted = json!({
                 "invocation": invocation, "attempt": null, "role": "reviewer",
                 "render_digest": render.digest(), "prefix_digest": render.prefix_digest(),
                 "suffix_digest": render.suffix_digest(), "prefix_bytes": render.prefix.len(),
@@ -897,8 +911,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 "skills": skills,
                 "budget": {"per_node_max": 128 * 1024, "used": used, "over": used > 128 * 1024},
                 "truncated": [], "kit_version": VERSION,
-            }),
-        ));
+        });
+        // §35 9: seqs and counts only — no key when the render has none.
+        if let Some((_, meta)) = &notes {
+            emitted["worker_notes"] = serde_json::to_value(meta).expect("serialises");
+        }
+        pre.push(verify::rec("render.emitted", emitted));
         pre.push(verify::rec(
             "cost.call",
             json!({
@@ -1067,9 +1085,24 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         // §32.x PR 15 (G-P1): Claude's result read with the adapter's
         // `provider.error` rules — an outage is a fact of the call, not a
         // review (a non-consuming one leaves no `evidence.review`).
-        let outage = (slot.reviewer.provider == "claude")
-            .then(|| outcome.as_ref().and_then(provider_observation))
-            .flatten();
+        let outage = match slot.reviewer.provider.as_str() {
+            "claude" => outcome.as_ref().and_then(provider_observation),
+            // §35 14: a Codex outage on stderr — only when the call did not
+            // end cleanly and gave no verdict, and never an auth failure.
+            "codex" if !clean && verdict == "unavailable" => outcome
+                .as_ref()
+                .filter(|o| !launch::unauthenticated("codex", &o.stdout, &o.stderr))
+                .and_then(|o| launch::codex_outage(&o.stderr))
+                .map(
+                    |(category, retry_after_s)| af_host::collect::ProviderObservation {
+                        category,
+                        retry_after_s,
+                        request_id: None,
+                        observed_from: af_core::record::ObservedFrom::Stderr,
+                    },
+                ),
+            _ => None,
+        };
         let fact = match &outage {
             Some(obs) if !obs.category.consumes_attempt() => None,
             _ => {

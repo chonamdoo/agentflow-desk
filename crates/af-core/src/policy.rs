@@ -41,6 +41,19 @@ pub struct Limits {
     pub stale_lock_min_age_s: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelPolicy>,
+    /// §35 2: open decisions and the exit attestation. Absent: the whole
+    /// §35 decision channel is off for the run (1a runs replay unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<DecisionLimits>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionLimits {
+    /// Blocking decisions open at once (a handoff that opens more is invalid).
+    pub max_open: u32,
+    /// Blocking decisions a run may open in all (`decision_cap` past it).
+    pub max_total: u32,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

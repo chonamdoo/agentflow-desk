@@ -1087,12 +1087,36 @@ const REASONS_ELIDED: &str = "(the review text is in the copy named above — re
 /// one line, the header and its `copy:` line kept (`None`: nothing to
 /// elide). Block bodies are entity-escaped, so a line that starts with the
 /// tag or is the closing tag is the controller's own.
+/// The line that stands for an elided decision or answer body (§35 8).
+pub const DECISION_ELIDED: &str =
+    "(the decision text is in `af status`; it is left out here to fit the host's context limit)";
+
 fn elide_reasons(suffix: &str) -> Option<String> {
     let mut out = String::with_capacity(suffix.len());
     let mut lines = suffix.split_inclusive('\n');
     let mut any = false;
     while let Some(line) = lines.next() {
         out.push_str(line);
+        // §35 8 (review L3): the decision and answer blocks go the same way.
+        let close = if line.starts_with("<decision ") {
+            Some("</decision>")
+        } else if line.starts_with("<user-answer ") {
+            Some("</user-answer>")
+        } else {
+            None
+        };
+        if let Some(close) = close {
+            for rest in lines.by_ref() {
+                if rest.trim_end_matches('\n') == close {
+                    out.push_str(DECISION_ELIDED);
+                    out.push('\n');
+                    out.push_str(rest);
+                    break;
+                }
+            }
+            any = true;
+            continue;
+        }
         if !line.starts_with("<review-output ") {
             continue;
         }

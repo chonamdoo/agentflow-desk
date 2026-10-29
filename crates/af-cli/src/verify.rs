@@ -422,6 +422,15 @@ pub(crate) fn append_held(
         if let Some(Some(body)) = receipts.get(i) {
             dir.write_in(lock, "verify", &format!("{next}.json"), body)
                 .map_err(|e| (format!("cannot keep the verify receipt: {e}"), 1))?;
+            // §35 11: the fact pins the receipt bytes written before it.
+            if record.get("type").and_then(Value::as_str) == Some("evidence.verify")
+                && let Some(payload) = record.get_mut("payload").and_then(Value::as_object_mut)
+            {
+                payload.insert(
+                    "receipt".into(),
+                    json!({"sha256": af_core::ledger::sha256_hex(body), "bytes": body.len()}),
+                );
+            }
         }
         match dir.append_locked(lock, record, read.ledger.tail_hash()) {
             Ok(seq) => seqs.push(seq),
