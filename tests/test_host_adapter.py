@@ -48,8 +48,18 @@ def test_adapter_capabilities_are_declared_per_role(af_bin: Path, tmp_path: Path
             "local_only": True,
             "exclude_needed": False,
             "skill_links": [],
-        }
+        },
+        # §32.x feat/1b-multi 1: the opt-in portable form (`install --registration shared`).
+        {
+            "file": ".claude/settings.json",
+            "form": "portable",
+            "scope": "repo_root",
+            "local_only": False,
+            "exclude_needed": False,
+            "skill_links": [],
+        },
     ]
+    assert "portable_registration" in claude["provides"]
     assert {"pre_tool", "post_tool", "post_tool_failure", "stop", "session_start", "pre_compact"} <= set(
         claude["events"]["declared"]
     )
