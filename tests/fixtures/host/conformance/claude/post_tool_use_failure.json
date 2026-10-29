@@ -1,0 +1,15 @@
+{
+ "_about": "Claude Code PostToolUseFailure for a failed Bash call (hooks reference shape: `error` starts with `Exit code N`).",
+ "payload": {
+  "session_id": "${SESSION}",
+  "transcript_path": "${HOME}/.claude/projects/conformance/${SESSION}.jsonl",
+  "cwd": "${CWD}",
+  "permission_mode": "default",
+  "hook_event_name": "PostToolUseFailure",
+  "tool_name": "Bash",
+  "tool_input": {"command": "${COMMAND}", "description": "conformance"},
+  "error": "Exit code 7\n${STDOUT}",
+  "is_interrupt": false,
+  "tool_use_id": "toolu_conf_fail"
+ }
+}

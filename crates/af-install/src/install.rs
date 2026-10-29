@@ -1926,10 +1926,7 @@ mod tests {
     /// it execs (CLOEXEC acts only at exec), so a parallel install could see
     /// its own lease held (`EWOULDBLOCK`) or its probe busy.
     fn serial() -> std::sync::MutexGuard<'static, ()> {
-        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        SERIAL
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        crate::fsutil::faults::serial()
     }
 
     fn repo(name: &str) -> PathBuf {

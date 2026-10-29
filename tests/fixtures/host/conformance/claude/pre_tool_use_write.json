@@ -1,0 +1,13 @@
+{
+ "_about": "Claude Code PreToolUse for the Write tool (hooks reference shape, the 1a payloads.json source). Placeholders are filled by tests/conformance_ld.py.",
+ "payload": {
+  "session_id": "${SESSION}",
+  "transcript_path": "${HOME}/.claude/projects/conformance/${SESSION}.jsonl",
+  "cwd": "${CWD}",
+  "permission_mode": "default",
+  "hook_event_name": "PreToolUse",
+  "tool_name": "Write",
+  "tool_input": {"file_path": "${PATH}", "content": "x\n"},
+  "tool_use_id": "toolu_conf_write"
+ }
+}
