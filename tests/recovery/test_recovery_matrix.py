@@ -18,6 +18,7 @@ implementation.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -279,6 +280,112 @@ def test_a_replaced_run_lock_is_abort_only_and_abort_archives_the_run(af_bin: Pa
     assert (archived / "ledger.jsonl").read_bytes() == original
     listed = json.loads(gh.af(af_bin, repo, "status").stdout.splitlines()[0])["runs"]
     assert run.run not in [r["run"] for r in listed]
+
+
+def _claim(repo: Path, run: str) -> Path:
+    """The run's claim as `start` publishes it (only its presence is read here)."""
+    directory = repo / ".agent-flow" / "runs" / run
+    directory.mkdir(parents=True, exist_ok=True)
+    claim = directory / "active"
+    claim.write_text(json.dumps({"schema": 1, "run": run}) + "\n")
+    return claim
+
+
+def _swap_for_a_link(path: Path, moved: Path) -> None:
+    os.rename(path, moved)
+    path.symlink_to(moved, target_is_directory=True)
+
+
+def _tree_bytes(root: Path) -> dict:
+    out = {}
+    for p in sorted(root.rglob("*")):
+        key = str(p.relative_to(root))
+        out[key] = ("link", os.readlink(p)) if p.is_symlink() else p.read_bytes() if p.is_file() else "dir"
+    return out
+
+
+SWAPPED = {"run": lambda common, run: common / "agent-flow" / "runs" / run,
+           "runs": lambda common, run: common / "agent-flow" / "runs",
+           "root": lambda common, run: common / "agent-flow"}
+ARCHIVED = {"run": lambda common, run: common / "agent-flow" / "archive" / "replaced" / f"{run}-1",
+            "runs": lambda common, run: common / "agent-flow" / "archive" / "replaced" / "runs-1",
+            "root": lambda common, run: common / "agent-flow.replaced-1"}
+
+
+def _replaced(row: dict, swapped: Path) -> None:
+    assert row["active"] is True and row["tail"] is None and row["decision"] is None, row
+    recovery = row["recovery"]
+    assert {k: recovery[k] for k in ("class", "exits", "state")} == {
+        "class": rm.ABORT, "exits": ["abort"], "state": "runtime_replaced"}, row
+    assert str(swapped) in recovery["detail"] and "symbolic link" in recovery["detail"], recovery
+    assert f"af abort --run {row['run']}" in recovery["detail"], recovery
+
+
+@pytest.mark.parametrize("scope", ["run", "runs", "root"])
+def test_a_run_path_swapped_for_a_symlink_is_abort_only_and_abort_archives_the_link(af_bin: Path, tmp_path: Path,
+                                                                                    scope: str):
+    """원장 #140 — 유지(부모 경로 결속 — 교체 시 fail-closed, 링크를 따르지 않음) — 설계 G44·§4.3 INV-9·§32.x `fix/1a-runtime-replaced-symlink`: run 디렉터리·`runs/`·runtime root가 symlink이면 `status --run`이 링크 뒤를 읽지 않고 그 run 행에 `recovery{abort_only, [abort], state: runtime_replaced, detail}`을 보이고, `continue`는 rc 1·쓰기 0, `abort`는 링크 객체 자체를 archive로 옮겨(대상 바이트 불변) claim을 해제하고 rc 0 — 사람의 파일 조작 0."""
+    repo = gh.repo(af_bin, tmp_path)
+    common = repo / ".git"
+    run = gh.Run(af_bin, repo, 1, _base())
+    claim = _claim(repo, run.run)
+    swapped = SWAPPED[scope](common, run.run)
+    moved = tmp_path / "moved"
+    _swap_for_a_link(swapped, moved)
+    before = _tree_bytes(moved)
+
+    _replaced(_status_row(af_bin, repo, run.run), swapped)
+    cont = run.cont()
+    assert cont.returncode == 1 and cont.stdout == "", cont.stdout + cont.stderr
+    assert "runtime_replaced" in cont.stderr and f"af abort --run {run.run}" in cont.stderr, cont.stderr
+    assert _tree_bytes(moved) == before
+
+    aborted = gh.af(af_bin, repo, "abort", "--run", run.run)
+    assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+    body = json.loads(aborted.stdout)
+    archive = ARCHIVED[scope](common, run.run)
+    assert body["action"] == "replaced_archived" and body["claim_released"] is True, body
+    assert body["archive"] == str(archive) and body["link_target"] == str(moved), body
+    assert archive.is_symlink() and os.readlink(archive) == str(moved)
+    assert not os.path.lexists(swapped) and not claim.exists()
+    assert _tree_bytes(moved) == before  # the link was never followed
+    if scope == "root":
+        assert "af install" in body["hint"], body
+    listed = gh.af(af_bin, repo, "status")
+    assert listed.returncode == 0, listed.stderr
+    assert run.run not in [r["run"] for r in json.loads(listed.stdout.splitlines()[0])["runs"]]
+
+
+@pytest.mark.parametrize("scope", ["runs", "root"])
+def test_a_shared_runtime_link_is_archived_only_by_the_last_claimed_runs_abort(af_bin: Path, tmp_path: Path,
+                                                                              scope: str):
+    """원장 해당 없음 — 설계 §4.3 INV-8·INV-9·§32.x `fix/1a-runtime-replaced-symlink`: 모든 run이 공유하는 `runs/`·runtime root 링크는 claim이 남은 다른 run이 있는 동안 abort가 자기 claim만 해제하고(`replaced_released`, 다른 run은 그대로 `runtime_replaced`) 링크를 두며, 마지막 claim의 abort가 링크 객체를 옮긴다(`replaced_archived`)."""
+    repo = gh.repo(af_bin, tmp_path)
+    common = repo / ".git"
+    a, b = gh.Run(af_bin, repo, 1, _base()), gh.Run(af_bin, repo, 2, _base())
+    claims = {r.run: _claim(repo, r.run) for r in (a, b)}
+    swapped = SWAPPED[scope](common, a.run)
+    moved = tmp_path / "moved"
+    _swap_for_a_link(swapped, moved)
+    before = _tree_bytes(moved)
+    for r in (a, b):
+        _replaced(_status_row(af_bin, repo, r.run), swapped)
+
+    first = gh.af(af_bin, repo, "abort", "--run", a.run)
+    assert first.returncode == 0, first.stdout + first.stderr
+    body = json.loads(first.stdout)
+    assert body["action"] == "replaced_released" and body["claim_released"] is True, body
+    assert swapped.is_symlink() and not claims[a.run].exists() and claims[b.run].exists()
+    _replaced(_status_row(af_bin, repo, b.run), swapped)
+    listed = json.loads(gh.af(af_bin, repo, "status").stdout.splitlines()[0])["runs"]
+    assert [r["run"] for r in listed] == [b.run]
+
+    second = gh.af(af_bin, repo, "abort", "--run", b.run)
+    assert second.returncode == 0, second.stdout + second.stderr
+    body = json.loads(second.stdout)
+    assert body["action"] == "replaced_archived" and body["archive"] == str(ARCHIVED[scope](common, b.run)), body
+    assert not os.path.lexists(swapped) and not claims[b.run].exists()
+    assert _tree_bytes(moved) == before
 
 
 # --- INV-8: shared inputs outside the run ----------------------------------------------
