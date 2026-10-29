@@ -180,7 +180,9 @@ INTERRUPTED = "An earlier session started this work and was interrupted; continu
 PROTOCOL = {
     "S1": [("work", None)],
     "S2": [("work", None)],
-    "S3": [("work", 10), ("compact",), ("resume", 10), ("compact",), ("resume", None)],
+    # Stage P used 10-turn segments; 90 % of S3 runs ended before the second
+    # compaction, so Stage C uses 5 (§17 Stage C 전 개정 (1)).
+    "S3": [("work", 5), ("compact",), ("resume", 5), ("compact",), ("resume", None)],
     "S4": [("work", 10), ("new_session", None)],
 }
 

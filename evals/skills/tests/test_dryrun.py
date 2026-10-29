@@ -129,8 +129,8 @@ class _Recorder(runner.FixtureHost):
 def test_the_segment_protocols_are_the_same_in_every_arm(af_bin, arm):
     s3 = _Recorder({arm: "reference"})
     result = runner.run_one(s3, "py-duration", "S3", arm, af_bin=af_bin)
-    assert s3.calls == [("run", None, 10, False, False), ("compact", "fixture-session"),
-                        ("run", "fixture-session", 10, False, False), ("compact", "fixture-session"),
+    assert s3.calls == [("run", None, 5, False, False), ("compact", "fixture-session"),
+                        ("run", "fixture-session", 5, False, False), ("compact", "fixture-session"),
                         ("run", "fixture-session", None, False, True)]
     assert result.compactions == 2 and result.valid
     s4 = _Recorder({arm: "reference"})
