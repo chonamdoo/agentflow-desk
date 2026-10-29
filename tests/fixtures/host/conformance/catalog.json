@@ -519,31 +519,43 @@
    "hosts": {
     "claude": {
      "expect": "full",
-     "ld": "deferred",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "the stop-gate hook is PR 7 (feat/1b-hooks-3)"
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_stop_gate.py::test_stop_gate_blocks_once_when_the_controller_has_a_pending_step",
+      "tests/test_stop_gate.py::test_stop_gate_never_blocks_a_wait_on_the_user_or_the_handoff",
+      "tests/test_stop_gate.py::test_stop_gate_respects_time_cap_and_discards_partial_output",
+      "tests/test_stop_gate.py::test_stop_gate_blocks_on_an_unreported_work_commit"
+     ],
+     "note": "Stop `decision: block` + `reason` and `stop_hook_active` are the hooks reference contract; no model-run measurement in this kit (PR 15)"
     },
     "codex": {
      "expect": "full",
-     "ld": "deferred",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "the stop-gate hook is PR 7 (feat/1b-hooks-3)"
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_stop_gate.py::test_stop_gate_blocks_once_when_the_controller_has_a_pending_step",
+      "tests/test_stop_gate.py::test_stop_gate_never_blocks_a_wait_on_the_user_or_the_handoff",
+      "tests/test_stop_gate.py::test_stop_gate_respects_time_cap_and_discards_partial_output",
+      "tests/test_stop_gate.py::test_codex_stop_gate_uses_the_json_channel"
+     ],
+     "note": "Stop payload and the block/continue/`stop_hook_active` behaviour measured on 0.165.0 against a local stand-in (design §32.x feat/1b-hooks-3)"
     },
     "omp": {
      "expect": "none",
-     "ld": "deferred",
+     "ld": "not_applicable",
      "lh": "not_applicable",
      "guards": [],
-     "note": "the stop-gate hook is PR 7 (feat/1b-hooks-3); no OMP/Pi stop event is wired"
+     "note": "no blockable stop event is wired (the extension wires tool events only) — the stop_notice delta"
     },
     "pi": {
      "expect": "none",
-     "ld": "deferred",
+     "ld": "not_applicable",
      "lh": "not_applicable",
      "guards": [],
-     "note": "the stop-gate hook is PR 7 (feat/1b-hooks-3); no OMP/Pi stop event is wired"
+     "note": "no blockable stop event is wired (the extension wires tool events only) — the stop_notice delta"
     },
     "generic": {
      "expect": "none",

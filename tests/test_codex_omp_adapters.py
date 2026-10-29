@@ -381,7 +381,7 @@ def test_unregistered_host_flag_is_attributed_unknown(af_bin: Path, tmp_path: Pa
     for host in HOSTS:
         post = cl.payload(cl.BIND_FIXTURE[host], {**ctx, "COMMAND": "pytest -q", "CWD": str(run.path), "STDOUT": "ok\n"})
         for name in ("spool-command-run", "bind-host-worktree", "session-render", "session-compacting",
-                     "worktree-tripwire"):
+                     "worktree-tripwire", "comment-checker", "stop-gate"):
             result = cl.run_hook(repo, name, host, post, run.path)
             assert (result.returncode, result.stdout) == (0, ""), (host, name, result.stderr)
             assert "not registered by this installation" in result.stderr, (host, name)

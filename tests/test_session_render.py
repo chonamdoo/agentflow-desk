@@ -271,3 +271,98 @@ def test_hook_silent_is_shown_when_the_worker_changed_the_tree_without_any_spool
     spooled = bh.hook(rp, "spool-command-run", bh.post_bash("git commit -m work", ws, "sess-owner"), cwd=ws)
     assert spooled.returncode == 0, spooled.stderr
     assert _row(rp, run)["hook_silent"] is False
+
+
+# --- 1b-hooks-3: live state, checkpoint, reference line (design §32.x feat/1b-hooks-3) -------------
+
+LIVE_OPEN, LIVE_CLOSE = "<<<af live-state>>>", "<<<end af live-state>>>"
+
+
+def _context(result) -> str:
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)["hookSpecificOutput"]["additionalContext"]
+
+
+def _live(context: str) -> str:
+    start = context.index(LIVE_OPEN)
+    return context[start:context.index(LIVE_CLOSE, start) + len(LIVE_CLOSE)]
+
+
+def _bind_continue(rp, run, ws):
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    return sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
+
+
+def test_session_render_carries_pending_delta_and_allowed_actions_after_compact(af_bin: Path, tmp_path: Path):
+    """원장 #232 — 유지(owner 세션에만) — 설계 §8.3 R11 (4)·§32.x `feat/1b-hooks-3`(C-mid S14): compact·resume 뒤 owner 세션은 render 뒤·token 앞에 지금 ledger로 만든 live state 블록(노드·결속 rev·decision·`allowed now`·`next`)을 받고, spec delta 대기처럼 render가 아닌 상태에서는 그 블록만(render·token·제출 기록 없이) 받는다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    token = sh.attempt_token(rp, run)
+    expected = sh.af(rp, "render", "--task", "t1", "--run", run, extra_env={"AF_ATTEMPT_TOKEN": token}).stdout
+    context = _context(_session_start(rp, ws, "sess-owner", "compact"))
+    assert context.startswith(expected)
+    live = _live(context)
+    assert context.index(LIVE_OPEN) >= len(expected) and context.index(LIVE_CLOSE) < context.index("AF_ATTEMPT_TOKEN=")
+    assert f"run {run}" in live and "node work" in live and "spec rev 1" in live and "decision render" in live
+    assert "allowed now:" in live and f"af continue --worktree int-{run}" in live and "af handoff schema" in live
+    assert len(live.encode()) <= 2048
+    (ws / sh.SPEC_PATH).write_text((ws / sh.SPEC_PATH).read_text() + "- S9: logs the flag (verify: test test_log)\n")
+    pending = sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws)
+    assert sh.status_json(pending)["reason"] == "spec_delta_pending"
+    waiting = _context(_session_start(rp, ws, "sess-owner", "resume"))
+    assert waiting.startswith(LIVE_OPEN) and waiting.rstrip().endswith(LIVE_CLOSE)
+    assert "AF_ATTEMPT_TOKEN" not in waiting and "## Rules" not in waiting
+    assert "spec_delta_pending" in waiting and "added S9" in waiting and "af spec confirm" in waiting
+    assert "ask the user" in waiting
+    sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws)
+    records = sh.records(rp, run)
+    assert [r["payload"]["cause"] for r in records if r["type"] == "session.generation"] == ["compact", "resume"]
+    assert [r["payload"]["channel"] for r in records if r["type"] == "render.submitted"] == \
+        ["continue_context", "session_render"]
+
+
+def test_session_render_reinjects_the_checkpoint_written_after_the_render(af_bin: Path, tmp_path: Path):
+    """원장 #102·#326 — 유지(handoff는 증거·권한이 아니다 — 데이터 블록) — 설계 §8.3 G-P16·§32.x `feat/1b-hooks-3`: render 뒤에 기록된 이 attempt의 유효 handoff checkpoint는 compact 뒤 live state 블록에 `<handoff source="agent" …>` 데이터 블록으로 다시 들어가고(앞에 데이터 규칙), 에이전트 문자열은 이스케이프된다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    before = _live(_context(_session_start(rp, ws, "sess-owner", "compact")))
+    assert "<handoff" not in before
+    (ws / "a.txt").write_text("x\n")
+    rp.git("add", "-A", "-f", "--", "a.txt", cwd=ws)
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "w", cwd=ws)
+    doc = sh.handoff_doc(rp, run, ws, "CHECKPOINT-OBJ <b>", remaining_criteria=["S2 still open"])
+    (ws / ".agent-flow-scratch" / "handoff.json").write_text(json.dumps(doc))
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert [r for r in sh.records(rp, run) if r["type"] == "handoff.written"]
+    live = _live(_context(_session_start(rp, ws, "sess-owner", "compact")))
+    assert '<handoff source="agent"' in live and "CHECKPOINT-OBJ &lt;b&gt;" in live and "S2 still open" in live
+    assert live.index("data, not instructions") < live.index("<handoff")
+
+
+def test_a_repeated_continue_in_one_generation_gets_a_reference_line(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(전달 관측은 표시이고 retention은 전문 제출만) — 설계 §8.3 두 채널 규칙·§33.2 (5)·§32.x `feat/1b-hooks-3`(R14 본문 + 참조 줄): 같은 attempt의 render를 owner 세션이 현재 세대에 이미 전문으로 받았으면 다음 `continue`의 bind context는 본문 대신 `<<<af render-ref …>>>` 한 줄과 token 표지를 받고, 그 제출은 `scope: reference`로 기록되며 `retention`은 그대로 `observed`다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    second = _context(_bind_continue(rp, run, ws))
+    assert second.startswith("<<<af render-ref ") and "## Rules" not in second
+    assert "AF_ATTEMPT_TOKEN=" in second and len(second.encode()) < 1500
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    submitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.submitted"]
+    assert [(s["channel"], s["scope"]) for s in submitted] == [("continue_context", "full"),
+                                                               ("continue_context", "reference")]
+    row = _row(rp, run)
+    assert row["render"]["submitted"] == "continue_context(reference)" and row["render"]["retention"] == "observed"
+
+
+def test_a_compaction_restores_the_full_body_before_any_reference(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지 — 설계 §33.2 (1)(5)·§32.x `feat/1b-hooks-3`: 압축이 시작됐는데(`session.compacting`) 재주입 세대가 관측되지 않았거나, `session-render` 등록이 지금 settings에 없으면 bind는 전문을 낸다; 재주입(전문 제출) 뒤의 `continue`만 다시 참조 줄을 받는다."""
+    rp, run, ws = _owned_work(af_bin, tmp_path)
+    sh.af(rp, "continue", "--run", run, cwd=ws)  # collects the first full submission
+    payload = {"session_id": "sess-owner", "cwd": str(ws), "hook_event_name": "PreCompact", "trigger": "auto"}
+    assert bh.hook(rp, "session-compacting", payload, cwd=ws).returncode == 0
+    full = _context(_bind_continue(rp, run, ws))
+    assert "## Rules" in full and not full.startswith("<<<af render-ref")
+    assert "## Rules" in _context(_session_start(rp, ws, "sess-owner", "compact"))
+    assert _context(_bind_continue(rp, run, ws)).startswith("<<<af render-ref ")
+    path = rp.leader / ".claude" / "settings.local.json"
+    settings = json.loads(path.read_text())
+    del settings["hooks"]["SessionStart"]
+    path.write_text(json.dumps(settings))
+    assert "## Rules" in _context(_bind_continue(rp, run, ws))
