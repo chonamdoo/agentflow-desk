@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from release_helpers import build_release, tarball_name, workspace_version
+from release_helpers import ARM64_TARGET, build_release, tarball_name, workspace_version
 
 
 @pytest.fixture
@@ -101,14 +101,7 @@ def test_install_script_rejects_a_checksum_mismatch_before_installing(
     assert _written(prefix) == []
 
 
-@pytest.mark.parametrize(
-    ("system", "machine"),
-    (("Darwin", "arm64"), ("Linux", "aarch64"), ("MINGW64_NT-10.0", "x86_64")),
-)
-def test_install_script_refuses_unsupported_platforms(
-    repo: Path, release_dir: Path, tmp_path: Path, system: str, machine: str
-):
-    """원장 해당 없음 — packaging r1 §3.2(1): 1a는 Linux x86_64만, 그 외 "unsupported platform" rc 2."""
+def _fake_uname(tmp_path: Path, system: str, machine: str) -> Path:
     fake_bin = tmp_path / "fakebin"
     fake_bin.mkdir()
     uname = fake_bin / "uname"
@@ -117,6 +110,18 @@ def test_install_script_refuses_unsupported_platforms(
         f'case "$1" in -s) echo "{system}";; -m) echo "{machine}";; *) echo "{system}";; esac\n'
     )
     uname.chmod(0o755)
+    return fake_bin
+
+
+@pytest.mark.parametrize(
+    ("system", "machine"),
+    (("Darwin", "arm64"), ("Darwin", "x86_64"), ("Linux", "armv7l"), ("MINGW64_NT-10.0", "x86_64")),
+)
+def test_install_script_refuses_unsupported_platforms(
+    repo: Path, release_dir: Path, tmp_path: Path, system: str, machine: str
+):
+    """원장 해당 없음 — packaging r1 §3.2(1)·§32.x `feat/1b-packaging`: Linux x86_64·aarch64만, 그 외(darwin-arm64는 `feat/1b-darwin-port` 전까지 포함) "unsupported platform" rc 2."""
+    fake_bin = _fake_uname(tmp_path, system, machine)
     prefix = tmp_path / "prefix"
     result = _install(
         repo,
@@ -133,14 +138,14 @@ def test_install_script_refuses_unsupported_platforms(
     assert _written(prefix) == []
 
 
-def _fake_release(directory: Path, version: str, binary: bytes) -> Path:
+def _fake_release(directory: Path, version: str, binary: bytes, target: str | None = None) -> Path:
     """A release directory whose tarball carries ``binary`` as ``af`` with valid sums."""
     import hashlib
     import io
     import tarfile
 
     directory.mkdir(parents=True)
-    tarball = directory / tarball_name(version)
+    tarball = directory / (tarball_name(version, target) if target else tarball_name(version))
     with tarfile.open(tarball, "w:gz") as archive:
         info = tarfile.TarInfo("af")
         info.size = len(binary)
@@ -231,3 +236,27 @@ def test_install_script_never_replaces_an_installed_version_with_other_bytes(
     )
     assert again.returncode == 0, again.stderr
     assert _snapshot(prefix) == before
+
+
+@pytest.mark.parametrize("machine", ("aarch64", "arm64"))
+def test_install_script_installs_the_aarch64_tarball_on_linux_arm64(repo: Path, tmp_path: Path, machine: str):
+    """원장 해당 없음 — §32.x `feat/1b-packaging`: Linux aarch64는 `af-<v>-aarch64-unknown-linux-musl.tar.gz`를 받는다(나머지 단계 — checksum·버전 확인·배치 — 불변)."""
+    version = workspace_version(repo)
+    script = f"#!/bin/sh\necho 'af {version}'\n".encode()
+    release = _fake_release(tmp_path / "rel", version, script, target=ARM64_TARGET)
+    fake_bin = _fake_uname(tmp_path, "Linux", machine)
+    prefix = tmp_path / "prefix"
+    result = _install(repo, tmp_path, "--prefix", str(prefix), "--base-url", release.as_uri(), version,
+                      path_prefix=fake_bin)
+    assert result.returncode == 0, result.stderr
+    installed = prefix / "share" / "agent-flow" / "versions" / version / "af"
+    assert installed.read_bytes() == script
+    assert Path(os.readlink(prefix / "bin" / "agent-flow-kit")) == installed
+
+    x64_only = _fake_release(tmp_path / "x64", version, script)
+    other = tmp_path / "prefix2"
+    missing = _install(repo, tmp_path, "--prefix", str(other), "--base-url", x64_only.as_uri(), version,
+                       path_prefix=fake_bin)
+    assert missing.returncode == 1
+    assert tarball_name(version, ARM64_TARGET) in missing.stderr
+    assert _written(other) == []
