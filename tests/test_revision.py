@@ -135,7 +135,7 @@ def test_a_revision_fact_triggers_at_most_one_revision_edge(af_bin, tmp_path: Pa
     assert run.decision() == {"decision": "render"}  # work#2
     assert run.decision() == {"decision": "render"}
     _to_verify(run, lf.SHA_B, "green")
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     assert len(_revisions(run)) == 1
     _reproduced(run)
 
@@ -226,7 +226,7 @@ def test_revision_entry_into_a_collector_is_not_a_round_and_rounds_are_not_reset
 def _review_unavailable(af_bin, repo: Path, n: int) -> gh.Run:
     run = gh.Run(af_bin, repo, n, gh.at_work())
     _to_verify(run, lf.SHA_B, "green")
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     run.add(gh.review(lf.SHA_B, "unavailable"), gh.review(lf.SHA_B, "unavailable", reviewer="fixture-b"))
     assert run.decision() == {"decision": "blocked", "reason": "review_unavailable"}
     return run
@@ -260,7 +260,7 @@ def test_handler_priority_is_stale_then_block_then_wait_then_emit(af_bin, tmp_pa
     # emit: nothing else holds — the edge is taken.
     e = gh.Run(af_bin, repo, 5, gh.at_work())
     _to_verify(e, lf.SHA_B, "green")
-    assert e.decision() == {"decision": "review"}
+    assert e.decision() == gh.AT_REVIEW
     for run in (a, b, c, d, e):
         _reproduced(run)
 
@@ -269,7 +269,7 @@ def test_revision_invalidates_downstream_adoptions_but_keeps_receipts(af_bin, tm
     """원장 #3 — 유지(revision 재진입도 새 invocation — 이전 adoption 무효, receipt는 sha 결속 캐시로 남는다) — 설계 §9 G23·R11 §5.4: rev 2 뒤 하류 노드는 자기 창의 receipt만 채택하고, rev 1 증거는 rev 2 criterion을 충족하지 않으며, 옛 receipt·adoption 레코드는 ledger에 그대로 남는다."""
     run = gh.Run(af_bin, gh.repo(af_bin, tmp_path), 1, gh.at_work())
     _to_verify(run, lf.SHA_B, "green")
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     old_adopted = {r["payload"]["receipt_ref"] for r in run.records() if r["type"] == "node.adopted"}
     old_green = _seq(run, "evidence.verify")
     assert f"seq:{old_green}" in old_adopted
@@ -285,7 +285,7 @@ def test_revision_invalidates_downstream_adoptions_but_keeps_receipts(af_bin, tm
     run.cont()  # the fixture has no profile copy to run gates with
     assert run.replay()[1]["final"] == {"decision": "verify", "sha": lf.SHA_C, "stacks": ["default"]}
     run.add(gh.verify(lf.SHA_C, "green"))
-    assert run.decision() == {"decision": "review"}
+    assert run.decision() == gh.AT_REVIEW
     run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"))
     # rev-1 evidence for S1 does not meet the rev-2 criterion: spec_check is unmet.
     run.add(gh.spec_met(lf.SHA_C, rev=1))
