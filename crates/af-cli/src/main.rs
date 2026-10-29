@@ -29,6 +29,7 @@ mod claim;
 mod compose;
 mod decl;
 mod gitctl;
+mod gradle;
 mod hook;
 mod host;
 mod interp;

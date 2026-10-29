@@ -101,6 +101,7 @@ mod tests {
             signals: vec![],
             disagreement: None,
             local_override_digest: None,
+            gradle_init: vec![],
         }
     }
 
