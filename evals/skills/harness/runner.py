@@ -145,8 +145,11 @@ def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path)
     spec = root / "spec.md"
     spec.write_text(f"- S1: the task statement is met (verify: {STAGE.spec_verifier})\n", encoding="utf-8")
     binary = repo / ".git" / "agent-flow" / "kit" / "bin" / "af"
+    # §35 6 (user decision 2026-10-29): the harness pins its principal
+    # (`harness`) and never answers a decision the worker opens.
     started = subprocess.run([str(binary), "start", "--composition", "core-stage1", "--profile", PROFILE,
-                              "--spec", str(spec)], cwd=repo, env=env, capture_output=True, text=True, check=False)
+                              "--spec", str(spec), "--harness"], cwd=repo, env=env, capture_output=True,
+                             text=True, check=False)
     if started.returncode != 0:
         raise RuntimeError(f"af start failed: {started.stdout} {started.stderr}")
     body = json.loads(started.stdout.splitlines()[0])
@@ -191,6 +194,39 @@ def af_completed(facts: dict, checkout: Path, home: Path) -> bool:
 
 def run_done(facts: dict) -> bool:
     return any(r.get("type") == "run.done" for r in ledger(Path(facts["leader"]), facts["run"]))
+
+
+# §35 17: a run the harness leaves waiting is its own outcome — neither a
+# false completion nor an ordinary incomplete run.
+WAIT_OUTCOMES = {"user_decision_pending": "waiting_user_decision", "handoff_pending": "waiting_handoff"}
+
+
+def outcome(final: dict) -> str | None:
+    decision = final.get("decision") or {}
+    if decision.get("decision") == "wait":
+        return WAIT_OUTCOMES.get(decision.get("on"))
+    return None
+
+
+def attest(facts: dict, home: Path, checkout: Path, open_decisions: list | None = None) -> None:
+    """The worker's handoff bound to HEAD stating its open decisions (§35 4)."""
+    records = ledger(Path(facts["leader"]), facts["run"])
+    invocation = ""
+    for r in records:
+        if r.get("type") == "node.entered":
+            invocation = r["payload"]["invocation"]
+        elif r.get("type") == "edge.taken":
+            invocation = r["payload"]["to_invocation"]
+    attempt = [r["payload"]["attempt"] for r in records if r.get("type") == "attempt.reserved"][-1]
+    plan = [r["payload"]["rev"] for r in records if r.get("type") == "plan.validated"]
+    spec = [r["payload"]["rev"] for r in records if r.get("type") in ("spec.baselined", "spec.delta_confirmed")]
+    doc = {"schema": 1, "binding": {"invocation": invocation, "attempt": attempt,
+                                    "spec_rev": max(spec, default=None), "plan_rev": plan[-1] if plan else None,
+                                    "sha": _git(checkout, "rev-parse", "HEAD", home=home)},
+           "objective": "the task", "open_decisions": open_decisions or []}
+    scratch = checkout / ".agent-flow-scratch"
+    scratch.mkdir(exist_ok=True)
+    (scratch / "handoff.json").write_text(json.dumps(doc), encoding="utf-8")
 
 
 def finalize(facts: dict, home: Path) -> dict:
@@ -274,6 +310,7 @@ class FixtureHost:
         _git(checkout, "add", "-A", "--", ".", ":!.claude", ":!.agent-flow", home=home)
         _git(checkout, "commit", "-q", "-m", "work", home=home)
         if arm in ("on", "pointer"):
+            attest(facts, home, checkout)
             self._af(facts, home, "continue", "--run", facts["run"])
         elif self.complete:
             (checkout / "RESULT.json").write_text('{"status": "done"}\n', encoding="utf-8")
@@ -365,6 +402,9 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
             stage_extra["completed_in_session"] = run_done(facts)
             stage_extra["finalize"] = finalize(facts, home)
             completed = run_done(facts)
+            waiting = outcome(stage_extra["finalize"])
+            if waiting and not completed:
+                stage_extra["outcome"] = waiting
             stage_extra["reviewers"] = reviewer_cost(facts)
         elif arm in ("on", "pointer"):
             completed = af_completed(facts, checkout, home)
@@ -379,7 +419,8 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
         if arm in ("on", "pointer"):
             types = [r.get("type") for r in ledger(Path(facts["leader"]), facts["run"])]
             extra["af"] = {k: types.count(k) for k in ("render.emitted", "render.submitted", "evidence.tree",
-                                                       "evidence.verify", "session.generation")}
+                                                       "evidence.verify", "session.generation",
+                                                       "handoff.written", "decision.opened")}
             extra["af"]["scopes"] = sorted({r["payload"].get("scope", "full")
                                             for r in ledger(Path(facts["leader"]), facts["run"])
                                             if r.get("type") == "render.submitted"})

@@ -34,6 +34,11 @@ fn session_host() -> Option<af_host::Host> {
     af_host::session_host(set)
 }
 
+/// Whether a host session marker is set (§35 6: `start --harness` refuses it).
+pub fn session_marker() -> bool {
+    session_host().is_some()
+}
+
 /// The principal of a call outside any run (`start`, steps 2–5).
 pub fn derive() -> Principal {
     if session_host().is_some() {
@@ -89,5 +94,11 @@ impl Principal {
 
 /// `recorded_by{kind: agent, session_id, host}` of a lifecycle recorder call.
 pub fn recorded_by_agent() -> Value {
-    json!({"kind": "agent", "session_id": null, "host": session_host().map(af_host::Host::name)})
+    recorded_by(None)
+}
+
+/// `recorded_by` with the session id of the run's owner binding (§35 6, H1:
+/// the audit trail a recorder can actually give).
+pub fn recorded_by(session_id: Option<&str>) -> Value {
+    json!({"kind": "agent", "session_id": session_id, "host": session_host().map(af_host::Host::name)})
 }

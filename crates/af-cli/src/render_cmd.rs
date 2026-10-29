@@ -186,3 +186,114 @@ pub fn reconstruct(
         .map(Some)
         .ok_or(Unreproducible)
 }
+
+// --- `af review show` (§35 13) -------------------------------------------------------------
+
+pub struct ShowOpts {
+    pub select: Select,
+    pub seq: Option<u64>,
+}
+
+/// `review show [--seq <n>] [--run <id> | --worktree int-<run>]`.
+pub fn parse_show(args: &[&str]) -> Option<ShowOpts> {
+    let mut select = Select::default();
+    let mut seq = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--seq" if seq.is_none() => {
+                seq = Some(args.get(i + 1)?.parse::<u64>().ok().filter(|n| *n >= 1)?);
+                i += 1;
+            }
+            "--run" if select.run.is_none() => {
+                let id = args.get(i + 1)?;
+                if !runsel::is_uuidv7(id) {
+                    return None;
+                }
+                select.run = Some((*id).to_owned());
+                i += 1;
+            }
+            "--worktree" if select.worktree.is_none() => {
+                select.worktree = Some((*args.get(i + 1)?).to_owned());
+                i += 1;
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(ShowOpts { select, seq })
+}
+
+/// Print the full text of the reviews the render names (or `--seq`): only
+/// with the session's attempt token (#232) — without it nothing (rc 0).
+pub fn show(opts: &ShowOpts) -> Outcome {
+    let w = lifecycle::here()?;
+    let views = runsel::all(&w.leader, &w.common);
+    let run = lifecycle::resolve(&w, &views, &opts.select, true)?.expect("required");
+    lifecycle::refuse_foreign(&w, &views, &run)?;
+    let dir = lifecycle::open_run(&w.common, &run)?;
+    let read = lifecycle::read_records(&dir)?;
+    let records = read.ledger.records;
+    let presented = std::env::var("AF_ATTEMPT_TOKEN").unwrap_or_default();
+    let task = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) => Some(a.task.clone()),
+        _ => None,
+    });
+    if !task.is_some_and(|t| token_valid(&dir, &records, &t, presented.trim())) {
+        return Ok((String::new(), 0));
+    }
+    let seqs: Vec<u64> = match opts.seq {
+        Some(n) => vec![n],
+        None => af_core::render::rework_sources(&fold(&records))
+            .map(|src| src.reviews.iter().map(|r| r.0).collect())
+            .unwrap_or_default(),
+    };
+    if seqs.is_empty() {
+        return Err((
+            format!("run {run}: the render names no review (pass --seq <n>)"),
+            2,
+        ));
+    }
+    let root = w.common.join("agent-flow").join("runs").join(&run);
+    let copy_dir = std::fs::canonicalize(&root)
+        .unwrap_or(root)
+        .join("render")
+        .to_string_lossy()
+        .into_owned();
+    let mut out = String::new();
+    for seq in seqs {
+        let Some(review) = records.iter().find_map(|r| match &r.payload {
+            Payload::EvidenceReview(v) if r.seq == seq => Some(v),
+            _ => None,
+        }) else {
+            return Err((format!("run {run}: seq {seq} is not a review"), 2));
+        };
+        if review.verdict == af_core::record::ReviewVerdict::Unavailable {
+            return Err((
+                format!("run {run}: review seq {seq} is not shown (unavailable verdict)"),
+                2,
+            ));
+        }
+        let copy = review
+            .output
+            .as_ref()
+            .map_or(af_core::render::CopyRead::Missing, |o| {
+                if !o.sha256.bytes().all(|b| b.is_ascii_hexdigit()) || o.sha256.len() != 64 {
+                    return af_core::render::CopyRead::Unreadable;
+                }
+                match dir.read_in("render", &interp::review_copy_name(&o.sha256)) {
+                    Ok(Some(bytes)) => af_core::render::CopyRead::Bytes(bytes),
+                    Ok(None) => af_core::render::CopyRead::Missing,
+                    Err(_) => af_core::render::CopyRead::Unreadable,
+                }
+            });
+        out.push_str(&af_core::render::show_block(
+            &review.reviewer,
+            seq,
+            review.output.as_ref(),
+            copy,
+            &copy_dir,
+        ));
+    }
+    Ok((out, 0))
+}

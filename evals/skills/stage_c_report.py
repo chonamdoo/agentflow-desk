@@ -127,6 +127,9 @@ def main() -> int:
             "not_done_with_request_changes": sum(
                 1 for r in on if not r.completed and any(
                     v.get("verdict") == "request-changes" for v in (r.extra.get("finalize") or {}).get("reviews", []))),
+            # §35 17: runs left waiting on the user (never counted as false completions).
+            "waiting_user_decision": sum(1 for r in on if r.extra.get("outcome") == "waiting_user_decision"),
+            "waiting_handoff": sum(1 for r in on if r.extra.get("outcome") == "waiting_handoff"),
         }
         if stratum == "S3":
             strata[stratum]["compaction_reached_2"] = {arm: sum((r.compactions or 0) >= 2 for r in rs)

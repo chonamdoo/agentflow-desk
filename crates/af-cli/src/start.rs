@@ -57,6 +57,8 @@ pub struct Options {
     allow_dirty: bool,
     reuse: bool,
     no_approval: bool,
+    /// §35 6 (H1): the scenario harness pins `run.created.principal: harness`.
+    harness: bool,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -75,7 +77,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--model" => o.models.push(value(arg)?),
             "--allow-dirty" if !o.allow_dirty => o.allow_dirty = true,
             "--reuse-existing-worktree" if !o.reuse => o.reuse = true,
-            "--no-approval" if !o.no_approval => o.no_approval = true,
+            "--no-approval" if !o.no_approval && !o.harness => o.no_approval = true,
+            "--harness" if !o.harness && !o.no_approval => o.harness = true,
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
@@ -160,8 +163,17 @@ fn context(opts: &Options) -> R<Ctx> {
              — start without it (the human approves at the chat)",
         ));
     }
+    // §35 6: `--harness` is the scenario harness, never a host session.
+    if opts.harness && principal::session_marker() {
+        return Err(refuse(
+            "harness",
+            "--harness is for the scenario harness; this call comes from a host session — start without it",
+        ));
+    }
     let principal = if opts.no_approval {
         Principal::Ci
+    } else if opts.harness {
+        Principal::Harness
     } else {
         derived
     };
@@ -2517,6 +2529,9 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     if opts.no_approval {
         // D10: the run's principal is pinned; no later session approves for it.
         created["principal"] = json!("ci");
+    } else if opts.harness {
+        // §35 6: the harness answers for this run (recorded as `harness`).
+        created["principal"] = json!("harness");
     }
     if created["providers"].is_null() {
         created["providers"] = json!([]);
@@ -2563,6 +2578,100 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         }
         records.push(record("spec.baselined", payload, actor.clone(), None, None));
         spec_bytes = Some(bytes);
+    }
+    // V27 (§35 15, review M1): the never-truncate floor of every work node
+    // render against the pinned budget — refused only when even the floor
+    // does not fit; the capped sections' worst case is a warning.
+    let reviewers_n =
+        crate::review::available(&ctx.record, profile, crate::review::backend()).len();
+    let copy_dir = format!(
+        "{}/agent-flow/runs/{run}/render",
+        ctx.common.to_string_lossy()
+    );
+    if let Some(max) = limits.render.as_ref().map(|r| r.max_tokens) {
+        let items: Vec<af_core::record::SpecItem> = records
+            .iter()
+            .find(|r| r["type"] == "spec.baselined")
+            .and_then(|r| serde_json::from_value(r["payload"]["items"].clone()).ok())
+            .unwrap_or_default();
+        let digest = records
+            .iter()
+            .find(|r| r["type"] == "spec.baselined")
+            .and_then(|r| r["payload"]["artifact_digest"].as_str().map(str::to_owned));
+        for node in &loaded.expanded.graph.nodes {
+            if node.kind != af_core::graph::Kind::AgentStep {
+                continue;
+            }
+            let reference = node.param_str("prompt_ref").unwrap_or("");
+            let prompt = loaded
+                .prompts
+                .iter()
+                .find(|(r, _)| r == reference)
+                .map(|(r, b)| (r.as_str(), *b));
+            let Some(mut floor) = af_core::render::floor(
+                &node.name,
+                node.kind,
+                prompt,
+                &[],
+                (!items.is_empty()).then_some((1, items.as_slice())),
+                digest.as_deref().map(|d| (".agent-flow/spec.md", d)),
+                &[],
+                reviewers_n.max(2),
+                &copy_dir,
+            ) else {
+                continue;
+            };
+            // The attached skills' pinned bytes (and their delimiters).
+            let skill_bytes: usize = overlay
+                .placements
+                .get(&node.name)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|p| p.get(0).and_then(Value::as_str))
+                .map(|name| {
+                    overlay
+                        .copies
+                        .iter()
+                        .filter(|(c, _)| {
+                            c == &format!("skill-{name}.md")
+                                || c.starts_with(&format!("skill-{name}.inject-"))
+                        })
+                        .map(|(_, b)| b.len() + 160)
+                        .sum::<usize>()
+                })
+                .sum();
+            if skill_bytes > 0 {
+                floor.sections.push(("skills", skill_bytes));
+            }
+            if floor.est_tokens() > max {
+                let mut r = refuse(
+                    "V27",
+                    format!(
+                        "V27: the render floor of node {} is {} est_tokens (prefix, criteria and the fixed suffix — never cut), over policy.render.max_tokens {max}; shorten the SPEC or the attached skills, or raise the budget — nothing was written",
+                        node.name,
+                        floor.est_tokens()
+                    ),
+                );
+                r.extra.insert(
+                    "floor".into(),
+                    json!({"node": node.name, "est_tokens": floor.est_tokens(), "max": max,
+                           "sections": floor.sections.iter().map(|(n, b)| json!({"name": n, "bytes": b})).collect::<Vec<_>>()}),
+                );
+                return Err(r);
+            }
+            if floor.est_tokens_with_headroom() > max {
+                banners.push(banner(
+                    "W-V27",
+                    format!(
+                        "render headroom: node {} floor {} est_tokens + capped sections' worst case {} est_tokens > policy.render.max_tokens {max} — a long rework or many decisions can reach render_overflow",
+                        node.name,
+                        floor.est_tokens(),
+                        floor.est_tokens_with_headroom() - floor.est_tokens()
+                    ),
+                ));
+            }
+        }
     }
     records.push(record(
         "node.entered",

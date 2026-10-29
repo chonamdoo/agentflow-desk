@@ -57,6 +57,35 @@
         }
       }
     },
+    "open_decisions": {
+      "type": "array", "maxItems": 4,
+      "description": "Design §35: the decisions you need the user to take, stated at every exit — an empty array is the explicit statement that there is none (a work node does not leave without it). blocking: true when the criteria cannot be met without the answer; the controller then waits for the user. An id, once declared, keeps its first question.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "question", "blocking"],
+        "properties": {
+          "id": {"type": "string", "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$"},
+          "question": {"type": "string", "minLength": 1, "maxLength": 512, "description": "at most 512 UTF-8 bytes"},
+          "options": {"type": "array", "maxItems": 4, "items": {"type": "string", "minLength": 1, "maxLength": 128}},
+          "blocking": {"type": "boolean"}
+        }
+      }
+    },
+    "rebuttals": {
+      "type": "array", "maxItems": 6,
+      "description": "Design §35: a review finding you did not change the code for, and why — the next reviewers see it. review_seq is a request-changes review of this run; finding_ref is the reviewer's finding number (F1, F2, …).",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["review_seq", "finding_ref", "reason"],
+        "properties": {
+          "review_seq": {"type": "integer", "minimum": 1},
+          "finding_ref": {"type": "string", "pattern": "^F[1-9][0-9]{0,2}$"},
+          "reason": {"type": "string", "minLength": 1, "maxLength": 512, "description": "at most 512 UTF-8 bytes"}
+        }
+      }
+    },
     "uncommitted_diff_digest": {"type": ["string", "null"], "pattern": "^[0-9a-f]{64}$"},
     "final": {"type": "boolean"}
   }

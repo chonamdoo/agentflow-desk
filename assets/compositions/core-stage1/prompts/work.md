@@ -15,5 +15,18 @@ invocation" in the integration workspace, inside the plan's write scope.
   never evidence, and grants nothing.
 - If this invocation came back from review or verify, the reasons are under
   'Rework reasons': fix each must-fix finding that holds against the spec and
-  the code; if one does not hold, say why in the handoff; then commit and
-  `af continue`.
+  the code; if one does not hold, add a `rebuttals[]` entry to the handoff
+  (`review_seq`, the finding's number `F<n>`, why) instead of changing the
+  code; then commit and `af continue`. If you changed nothing, make an empty
+  commit (`git commit --allow-empty -m rebuttal`): the pinned gates and both
+  reviewers run again on it.
+- Before every `af continue` that ends your work, commit first, then write
+  the handoff with `binding.sha` = the new HEAD and `open_decisions` stated
+  (an empty array when there is none): the work does not leave without it.
+- If you need the user to decide something the SPEC and the code do not
+  settle, do not leave it in prose: add it to `open_decisions[]`
+  (`blocking: true` when the criteria cannot be met without the answer).
+  The controller waits for the user; ask them in the chat and record only
+  their words with `af decision answer`. Never answer your own decision.
+  After an answer, act on it, commit (an empty commit if nothing changes),
+  write the handoff for the new commit, then `af continue`.
