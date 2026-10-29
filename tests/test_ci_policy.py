@@ -185,3 +185,15 @@ def test_workflows_define_the_1b_builds_and_npm_smoke(repo: Path):
     assert "tools/release-dry-run.sh --all-targets" in _runs(package)
     assert "tools/npm-pack-dry-run.py" in _runs(package) and "--allow-partial" not in _runs(package)
     assert "tools/install-smoke-npm.sh" in _runs(package)
+
+
+def test_workflows_define_the_v1_roundtrip_smoke(repo: Path):
+    """원장 해당 없음 — packaging r1 §6.5 `v1-roundtrip`(§32.x `feat/1b-uninstall-v1`): build 산출물로 `tools/v1-roundtrip.sh`를 돌리는 required 잡 — v1을 받거나 실행하는 단계가 없다."""
+    text = (repo / WORKFLOW_DIR / "ci.yml").read_text("utf-8")
+    ci = yaml.safe_load(text)["jobs"]
+    job = ci["v1-roundtrip"]
+    assert job["needs"] == ["build-linux-x64"]
+    assert "sh tools/v1-roundtrip.sh" in _runs(job)
+    assert "references/" not in _runs(job) and "pip install" not in _runs(job)
+    header = "".join(line for line in text.splitlines(keepends=True)[:6] if line.startswith("#"))
+    assert "v1-roundtrip" in header

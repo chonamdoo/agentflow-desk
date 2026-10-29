@@ -1,8 +1,8 @@
 # CI (packaging r1 §6.5, stages 1a and 1b). Every action is pinned to a
 # 40-hex commit (ledger #332; tests/test_ci_policy.py). Required checks: rust,
 # build-linux-x64, python-minimum, landlock, install-smoke, build-linux-arm64,
-# install-smoke-npm. build-darwin-arm64 is not required (design §32.x
-# feat/1b-packaging). Nothing here publishes.
+# install-smoke-npm, v1-roundtrip. build-darwin-arm64 is not required (design
+# §32.x feat/1b-packaging). Nothing here publishes.
 name: ci
 
 on:
@@ -249,6 +249,23 @@ jobs:
 
   # npm wrapper + platform package from local tarballs, offline, lifecycle
   # scripts off (design §32.x feat/1b-packaging). Uses the runner's Node.
+  v1-roundtrip:
+    needs: [build-linux-x64]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: af-linux-x64
+          path: ${{ runner.temp }}/af-bin
+      # v1 residue -> refused install -> --remove-v1-registrations -> uninstall
+      # -> the V1–V8 judgement (design §32.x feat/1b-uninstall-v1); v1 is never run.
+      - name: v2 install, uninstall, v1-reinstallable judgement, reinstall
+        run: |
+          chmod 0755 "$RUNNER_TEMP/af-bin/af"
+          sh tools/v1-roundtrip.sh "$RUNNER_TEMP/af-bin/af" "$RUNNER_TEMP/v1-roundtrip"
+
   install-smoke-npm:
     needs: [build-linux-x64]
     runs-on: ubuntu-24.04

@@ -412,6 +412,62 @@ pub fn merge_for(
     Ok(Value::Object(root))
 }
 
+/// Remove every hook object `drop` selects from `hooks.<event>[].hooks[]`
+/// of a registration file (uninstall and v1 residue removal, §32.x
+/// feat/1b-uninstall-v1). A block left without hooks goes, an event left
+/// without blocks goes, and `hooks` goes when it is left empty by a removal.
+/// Every other key, block and hook stays as it is (#42). Returns the new
+/// value and the removed `(event, hook)` pairs.
+pub fn remove_hooks(
+    value: Value,
+    drop: impl Fn(&Value) -> bool,
+) -> Result<(Value, Vec<(String, Value)>), String> {
+    let Value::Object(mut root) = value else {
+        return Err("not a JSON object".to_owned());
+    };
+    let mut removed = Vec::new();
+    let Some(hooks) = root.get_mut("hooks") else {
+        return Ok((Value::Object(root), removed));
+    };
+    let Value::Object(events) = hooks else {
+        return Err("`hooks` is not an object".to_owned());
+    };
+    for (event, blocks) in events.iter_mut() {
+        let Value::Array(list) = blocks else {
+            return Err(format!("hooks.{event} is not an array"));
+        };
+        let mut kept = Vec::new();
+        for mut block in std::mem::take(list) {
+            let Some(entries) = block.get_mut("hooks").and_then(Value::as_array_mut) else {
+                kept.push(block);
+                continue;
+            };
+            let before = entries.len();
+            let mut stay = Vec::new();
+            for hook in std::mem::take(entries) {
+                if drop(&hook) {
+                    removed.push((event.clone(), hook));
+                } else {
+                    stay.push(hook);
+                }
+            }
+            *entries = stay;
+            if entries.is_empty() && before > 0 {
+                continue;
+            }
+            kept.push(block);
+        }
+        *list = kept;
+    }
+    if !removed.is_empty() {
+        events.retain(|_, blocks| blocks.as_array().is_none_or(|l| !l.is_empty()));
+        if events.is_empty() {
+            root.remove("hooks");
+        }
+    }
+    Ok((Value::Object(root), removed))
+}
+
 /// Self-verification (packaging r1 §5.1 (8)): with hooks enabled every
 /// managed hook is registered exactly once per event and nothing else is
 /// managed; with hooks disabled no managed entry remains.
@@ -497,6 +553,29 @@ mod tests {
         assert!(managed_projection(&off, binary).is_empty());
         assert_eq!(off["hooks"]["PreToolUse"], custom["hooks"]["PreToolUse"]);
         assert!(off["hooks"].get("PostToolUse").is_none());
+    }
+
+    #[test]
+    fn remove_hooks_drops_only_selected_entries_and_emptied_containers() {
+        let binary = Path::new("/r/.git/agent-flow/kit/bin/af");
+        let custom = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]}]}, "env": {"A": "1"}});
+        let installed = merge(Some(custom.clone()), binary, true).unwrap();
+        let managed = |h: &Value| {
+            h.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|c| is_managed(c, binary))
+        };
+        let (back, removed) = remove_hooks(installed, managed).unwrap();
+        assert_eq!(back, custom);
+        assert_eq!(removed.len(), expected_projection(binary, true).len());
+        let only = merge(None, binary, true).unwrap();
+        assert_eq!(remove_hooks(only, managed).unwrap().0, json!({}));
+        let untouched = json!({"hooks": {}});
+        assert_eq!(
+            remove_hooks(untouched.clone(), managed).unwrap().0,
+            untouched
+        );
+        assert!(remove_hooks(json!([]), managed).is_err());
     }
 
     #[test]

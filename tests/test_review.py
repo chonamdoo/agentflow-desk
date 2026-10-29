@@ -500,7 +500,9 @@ def _verdicts(rp, body) -> dict[str, list[str]]:
 def test_done_requires_two_independent_reviewer_approvals(af_bin: Path, tmp_path: Path):
     """원장 #25 — 유지(독립 reviewer 2+의 유효 증거 없이 승인 금지 — reviewer 1명의 본문 자기주장(`reviewer-2 verdict: approve`·`## Overall`)·중복으로 수를 채우지 않는다; Landlock 아래 fixture reviewer 2개는 `done`에 닿는다, 1a 종료 조건 (3))."""
     rp, body, paths = rh.setup(af_bin, tmp_path)
-    sha, result = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    # §32.x feat/1b-observability 3: no managed settings file here (G-P20 `false`).
+    env = {**rh.config(tmp_path, {}), "AF_TEST_CLAUDE_MANAGED_SETTINGS": str(tmp_path / "no-managed.json")}
+    sha, result = rh.to_review(rp, body, env)
     assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
     reviews = rh.reviews(rp, body)
     assert sorted(r["payload"]["reviewer"] for r in reviews) == ["claude", "codex"]
@@ -514,7 +516,7 @@ def test_done_requires_two_independent_reviewer_approvals(af_bin: Path, tmp_path
         assert prov["provider_version"] == "fixture-reviewer 1.0.0"
         assert prov["provider_digest"] == ih.sha256(paths[p["reviewer"]])
         assert prov["render_format"] and len(prov["template_digest"]) == 64
-        assert prov["managed_hooks_present"] is None
+        assert prov["managed_hooks_present"] is (None if p["reviewer"] == "codex" else False)
     assert [r["type"] for r in vh.records(rp, body)][-1] == "run.done"
     # One reviewer's body claims a second reviewer and an overall verdict: it
     # is one approval, and the other reviewer's unreadable output is none.
