@@ -25,3 +25,8 @@ if [ ! -d "$SDK/platforms/android-36" ]; then
   "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" \
     "platforms;android-36" "build-tools;36.0.0" "platform-tools" >/dev/null
 fi
+
+# Maven Central rate-limits the shared egress (429): resolve through Google's
+# public Maven Central mirror (user-approved 2026-10-29). Project files are untouched.
+mkdir -p "$HOME/.gradle/init.d"
+cp "$(dirname "$0")/cskill-maven-mirror.gradle.kts" "$HOME/.gradle/init.d/cskill-maven-mirror.gradle.kts"
