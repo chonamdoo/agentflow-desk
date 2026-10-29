@@ -292,6 +292,13 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
             if i != work_steps[-1] and observed.get("subtype") == "success":
                 break  # the task ended before the protocol's next boundary (counted by `compactions`)
         wall = time.monotonic() - started
+        # §17 (e): tokens come from the transcripts (a long session's CLI
+        # result covers only its last stretch); the per-segment reports are
+        # the fallback when no transcript was written.
+        from .claude_host import transcript_tokens
+        counted = transcript_tokens(home)
+        if counted is not None:
+            tokens = [counted]
         completed = af_completed(facts, checkout, home) if arm in ("on", "pointer") else bool(observed["completed"])
         verdict = oracle.judge(task, checkout, split)
         observed = {**observed, "treatment_digest": facts.get("treatment_digest")}

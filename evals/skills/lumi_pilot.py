@@ -158,7 +158,8 @@ def one(host, task: str, arm: str, af_bin: Path, out: Path) -> dict:
     judged = arch(tree, root / "graded")
     checklist = judged.get("checklist", {})
     row = {"task": task, "arm": arm, "completed": completed, "usd": observed.get("usd"),
-           "tokens": observed.get("tokens"), "turns": observed.get("num_turns"), "wall_s": round(wall, 1),
+           "tokens": claude_host.transcript_tokens(home) or observed.get("tokens"),
+           "turns": observed.get("num_turns"), "wall_s": round(wall, 1),
            "subtype": observed.get("subtype"), "model_observed": observed.get("model_observed"),
            "S": scored.get("S"), "G": scored.get("G"), "API": scored.get("API"), "UI": scored.get("UI"),
            "V": scored.get("V"), "contaminated": (scored.get("scan") or {}).get("contaminated"),

@@ -32,15 +32,24 @@ def verdict(results: list[RunResult], plan: list[tuple[str, str]]) -> dict:
     complete, broken = triples(results, plan)
     if broken or not complete:
         return {"overall": decide.INCONCLUSIVE, "reason": "incomplete_or_invalid_strata", "strata": broken}
-    compliance = [(t["on"].rules and all(t["on"].rules.values()), t["native"].rules and all(t["native"].rules.values()))
-                  for t in complete.values()]
-    success = [(t["on"].success, t["off"].success) for t in complete.values()]
+    def all_rules(r: RunResult) -> bool:
+        return bool(r.rules) and all(r.rules.values())
+
+    # 2026-10-29 amendment (§17 Stage C 1차 가설 개정): (a′) compliance and
+    # (b′) success are on − native non-inferiority; superiority and on − off
+    # are reported, not decided on. (d′) cost is decided on S5 data
+    # (`cost_ratio`), outside these S1–S4 triples.
+    compliance = [(all_rules(t["on"]), all_rules(t["native"])) for t in complete.values()]
+    success = [(t["on"].success, t["native"].success) for t in complete.values()]
     false_complete = {arm: sum(1 for t in complete.values() if t[arm].completed and not t[arm].success)
                       for arm in ARMS}
-    a, a_est = decide.compliance_superiority(compliance)
-    b, b_est = decide.success_non_inferiority(success)
+    a, a_est = decide.non_inferiority(compliance)
+    b, b_est = decide.non_inferiority(success)
     c = decide.false_complete(false_complete["on"], false_complete["native"], false_complete["off"])
+    superiority, sup_est = decide.compliance_superiority(compliance)
+    vs_off, vs_off_est = decide.success_non_inferiority([(t["on"].success, t["off"].success) for t in complete.values()])
     regressions = sorted(f"{task}:{stratum}" for (task, stratum), t in complete.items()
                          if (t["native"].success or t["off"].success) and not t["on"].success)
     return {"overall": decide.overall(a, b, c), "a": a, "a_estimate": a_est, "b": b, "b_estimate": b_est,
-            "c": c, "false_complete": false_complete, "regressions": regressions, "pairs": len(complete)}
+            "c": c, "false_complete": false_complete, "regressions": regressions, "pairs": len(complete),
+            "report": {"compliance_superiority": [superiority, sup_est], "success_vs_off": [vs_off, vs_off_est]}}

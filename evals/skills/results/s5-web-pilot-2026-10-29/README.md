@@ -33,6 +33,13 @@
 5. **off의 G·화면 유사도가 가장 높다** — 기준 구현 자체가 아키텍처 판정에서 일부 실패한다(`tools/arch-score` 기준 결과). 계약을 따르면 구조·화면이 기준 구현에서 멀어지는 trade-off가 보인다(1회 표본).
 6. **on의 완료 신호는 3/3 verify green**, 오염 0, 제품 오류 0.
 
+## 토큰 집계 정정
+
+`summary.jsonl`의 `tokens`는 host transcript 집계(메시지 id당 1회)다. Claude CLI 결과 JSON의 `usage`는 긴·압축된 세션에서
+마지막 구간만 담는다(`lumi-web-L` native·off가 `turns 1`로 보고) — 하네스는 이제 transcript를 쓴다. 이 값으로 (d′) 비용
+(on/native 토큰, 과제별): lumi-web 0.78 · lumi-web-v1 1.31 · lumi-web-L 0.71 → 기하평균 0.90, task-cluster 95% CI
+[0.71, 1.31] → `inconclusive`(3과제 × 1회).
+
 ## 1차 가설에 대한 함의
 
 준수 우월성(on > native)은 소형(Stage P)·대형(S5) 모두 효과가 보이지 않는다. 데이터가 가리키는 agentFlow의 값은

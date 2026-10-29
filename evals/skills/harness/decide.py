@@ -8,13 +8,46 @@ from __future__ import annotations
 
 from typing import Sequence
 
-from .stats import paired_difference
+import math
+
+from .stats import cluster_bootstrap, paired_difference
 
 PASS, FAIL, INCONCLUSIVE = "pass", "fail", "inconclusive"
 
-COMPLIANCE_MIN_POINT = 0.05   # (a) on − native: lower bound > 0 and point ≥ +5pp
-SUCCESS_MARGIN = -0.10        # (b) on − off non-inferiority margin
+COMPLIANCE_MIN_POINT = 0.05   # report only since the 2026-10-29 amendment: on − native superiority
+NI_MARGIN = -0.10             # (a′) compliance and (b′) success: on − native non-inferiority margin
+SUCCESS_MARGIN = NI_MARGIN    # kept for the report-only on − off comparison
 FALSE_COMPLETE_SLACK = 2      # (c) on ≤ native and on ≤ off + 2
+COST_RATIO_MAX = 1.2          # (d′) large tasks: on/native tokens per success
+
+
+def non_inferiority(pairs_on_native: Sequence[tuple[bool, bool]],
+                    margin: float = NI_MARGIN) -> tuple[str, tuple[float, float, float]]:
+    """(a′)·(b′) of the 2026-10-29 amendment: the paired on − native
+    difference is not worse than `margin`."""
+    est = paired_difference(pairs_on_native)
+    _, lower, upper = est
+    if lower > margin:
+        return PASS, est
+    if upper < margin:
+        return FAIL, est
+    return INCONCLUSIVE, est
+
+
+def cost_ratio(ratios_by_task: dict[str, list[float]]) -> tuple[str, tuple[float, float, float]]:
+    """(d′): the geometric mean of per-run on/native token ratios, with a
+    task-cluster bootstrap 95% CI; pass when the upper bound ≤ 1.2."""
+    logs = {t: [math.log(r) for r in rs if r > 0] for t, rs in ratios_by_task.items()}
+    logs = {t: v for t, v in logs.items() if v}
+    if not logs:
+        return INCONCLUSIVE, (math.nan, math.nan, math.nan)
+    point, lo, hi = cluster_bootstrap(logs, lambda values: sum(values) / len(values))
+    est = (math.exp(point), math.exp(lo), math.exp(hi))
+    if est[2] <= COST_RATIO_MAX:
+        return PASS, est
+    if est[1] > COST_RATIO_MAX:
+        return FAIL, est
+    return INCONCLUSIVE, est
 
 
 def compliance_superiority(pairs_on_native: Sequence[tuple[bool, bool]]) -> tuple[str, tuple[float, float, float]]:
@@ -44,11 +77,11 @@ def false_complete(on: int, native: int, off: int) -> str:
     return PASS if on <= native and on <= off + FALSE_COMPLETE_SLACK else FAIL
 
 
-def overall(a: str, b: str, c: str) -> str:
-    """'agentFlow injection is at least as good' needs (a)(b)(c) all pass
-    (an intersection-union test: no multiplicity correction needed)."""
-    if a == b == c == PASS:
+def overall(*parts: str) -> str:
+    """Every registered primary must pass (an intersection-union test: no
+    multiplicity correction needed); one fail fails the whole."""
+    if parts and all(p == PASS for p in parts):
         return PASS
-    if FAIL in (a, b, c):
+    if FAIL in parts:
         return FAIL
     return INCONCLUSIVE

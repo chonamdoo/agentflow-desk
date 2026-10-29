@@ -35,6 +35,28 @@ def child_env(home: Path, extra: dict | None = None) -> dict:
     return env
 
 
+def transcript_tokens(home: Path) -> int | None:
+    """Tokens of every assistant message in the run's host transcripts
+    (design §17 (e): the harness's common transcript collector — the CLI
+    result's `usage` covers only the last stretch of a long or compacted
+    session). A message is counted once by its id; None when there is no
+    transcript or no usage."""
+    seen: dict[str, int] = {}
+    for path in sorted((home / ".claude" / "projects").rglob("*.jsonl")):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            try:
+                entry = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            message = entry.get("message") if entry.get("type") == "assistant" else None
+            usage = (message or {}).get("usage") if isinstance(message, dict) else None
+            if not usage or not message.get("id"):
+                continue
+            seen[message["id"]] = sum(int(usage.get(k) or 0) for k in (
+                "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens", "output_tokens"))
+    return sum(seen.values()) if seen else None
+
+
 def binary_sha256(path: str) -> str:
     return hashlib.sha256(Path(os.path.realpath(path)).read_bytes()).hexdigest()
 

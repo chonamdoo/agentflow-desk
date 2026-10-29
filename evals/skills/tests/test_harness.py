@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import random
 import sys
 from pathlib import Path
@@ -107,12 +108,38 @@ def test_success_non_inferiority_uses_a_minus_ten_point_margin():
     assert decide.success_non_inferiority(much_worse)[0] == decide.FAIL
 
 
+def test_the_amended_primaries_are_on_minus_native_non_inferiority():
+    """§17 Stage C 1차 가설 개정 (2026-10-29): (a′)(b′) pass when the lower
+    bound of on − native clears −10pp, fail when the upper bound is below it."""
+    equal = [(True, True)] * 150 + [(True, False)] * 10 + [(False, True)] * 10
+    assert decide.non_inferiority(equal)[0] == decide.PASS
+    few = [(True, True)] * 8 + [(False, True)] * 2
+    assert decide.non_inferiority(few)[0] == decide.INCONCLUSIVE
+    worse = [(True, True)] * 50 + [(False, True)] * 40
+    assert decide.non_inferiority(worse)[0] == decide.FAIL
+
+
+def test_the_large_task_cost_primary_is_a_task_clustered_ratio():
+    """(d′): geometric mean of on/native token ratios, cluster bootstrap by
+    task; upper bound ≤ 1.2 passes, lower bound > 1.2 fails."""
+    cheap = {f"t{i}": [0.8, 0.9, 1.0] for i in range(6)}
+    assert decide.cost_ratio(cheap)[0] == decide.PASS
+    dear = {f"t{i}": [1.8, 2.0, 2.2] for i in range(6)}
+    assert decide.cost_ratio(dear)[0] == decide.FAIL
+    mixed = {"a": [0.6], "b": [1.9], "c": [1.1]}
+    status, (point, lo, hi) = decide.cost_ratio(mixed)
+    assert status == decide.INCONCLUSIVE and lo < 1.2 < hi
+    assert decide.cost_ratio({})[0] == decide.INCONCLUSIVE
+
+
 def test_false_complete_and_the_overall_intersection():
     assert decide.false_complete(on=1, native=2, off=0) == decide.PASS
     assert decide.false_complete(on=3, native=2, off=5) == decide.FAIL
     assert decide.overall(decide.PASS, decide.PASS, decide.PASS) == decide.PASS
     assert decide.overall(decide.PASS, decide.INCONCLUSIVE, decide.PASS) == decide.INCONCLUSIVE
     assert decide.overall(decide.FAIL, decide.INCONCLUSIVE, decide.PASS) == decide.FAIL
+    assert decide.overall(decide.PASS, decide.PASS, decide.PASS, decide.PASS) == decide.PASS
+    assert decide.overall() == decide.INCONCLUSIVE
 
 
 # --- manifest (§17 host·모델) -------------------------------------------------------
@@ -166,3 +193,19 @@ def test_the_analysis_digest_covers_the_decision_code():
     harness_dir = Path(__file__).resolve().parents[1] / "harness"
     digest = manifest.analysis_digest(harness_dir)
     assert len(digest) == 64 and digest == manifest.analysis_digest(harness_dir)
+
+
+def test_transcript_tokens_count_each_assistant_message_once(tmp_path):
+    """§17 (e): tokens come from the host transcripts, one count per message
+    id (a streamed message appears on several lines); no transcript = None."""
+    from harness import claude_host
+    assert claude_host.transcript_tokens(tmp_path) is None
+    project = tmp_path / ".claude" / "projects" / "p"
+    project.mkdir(parents=True)
+    usage = {"input_tokens": 1, "cache_creation_input_tokens": 2, "cache_read_input_tokens": 3, "output_tokens": 4}
+    lines = [{"type": "assistant", "message": {"id": "m1", "usage": usage}},
+             {"type": "assistant", "message": {"id": "m1", "usage": usage}},
+             {"type": "assistant", "message": {"id": "m2", "usage": {**usage, "output_tokens": 40}}},
+             {"type": "user", "message": {"content": "x"}}]
+    (project / "s.jsonl").write_text("\n".join(json.dumps(l) for l in lines) + "\nnot json\n", encoding="utf-8")
+    assert claude_host.transcript_tokens(tmp_path) == 10 + 46
