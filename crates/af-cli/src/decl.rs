@@ -5,7 +5,8 @@
 //!
 //! - `check <kind> <path>`: one file through the strict loader and its schema
 //!   (`profile`, `profile-local`, `team`, `skills-local`, `stacks-local`,
-//!   `skills-staging`, `stacks-staging`, `composition` — the graph loader
+//!   `skills-staging`, `stacks-staging`, `conformance` (the shipped host
+//!   conformance record, §32.x), `composition` — the graph loader
 //!   and the stage-1 validator, §10.5 — or `yaml` for structure only).
 //! - `profile <id> [--stack <id>]`: the checkout's `.agent-flow/profiles/<id>.yaml`
 //!   (`project`) or else the embedded catalog (`catalog`), with its
@@ -34,6 +35,7 @@ const KINDS: &[&str] = &[
     "skills-staging",
     "stacks-staging",
     "composition",
+    "conformance",
     "yaml",
 ];
 
@@ -134,6 +136,11 @@ fn check(kind: &str, path: &str) -> Outcome {
     let file_name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let mut out = json!({"kind": kind, "path": path, "digest": af_decl::sha256_hex(&bytes)});
     let value = match kind {
+        "conformance" => {
+            af_decl::conformance::parse(&bytes, path)
+                .map_err(refused)?
+                .json
+        }
         "skills-staging" | "stacks-staging" => {
             let which = if kind == "skills-staging" {
                 Kind::Skills

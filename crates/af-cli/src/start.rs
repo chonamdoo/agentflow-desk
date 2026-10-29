@@ -2450,13 +2450,21 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         })
         .unwrap_or_default();
     let registered = hosts.iter().any(|h| h == "claude");
+    let recorded = if registered {
+        af_host::Host::Claude
+    } else {
+        af_host::Host::Generic
+    };
+    // §32.x feat/1b-host-conformance: display only — the available roles, the
+    // lowest of their conformance grades and the last verified host version.
+    let (roles, grade, last_verified) = crate::conformance::host_compat(recorded);
     let host_compat = json!({
-        "host": if registered { "claude" } else { "generic" },
+        "host": recorded.name(),
         "registered": registered,
         "observed": ctx.principal.host(),
-        "roles": ["worker"],
-        "grade": null,
-        "last_verified_version": null,
+        "roles": roles,
+        "grade": grade,
+        "last_verified_version": last_verified,
     });
     let digest_source = af_core::ledger::sha256_hex(comp.bytes);
     let treatment = treatment_digest(&digest_source, &prompts, &overlay.placements, &decls);

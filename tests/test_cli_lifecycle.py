@@ -36,10 +36,14 @@ def test_known_subcommand_is_never_shadowed_by_a_directory(af_bin: Path, tmp_pat
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout)["install"]["state"] == "missing"
     assert ih.tree_state(leader) == before
-    for word in ("start", "abort", "doctor"):
+    for word in ("start", "abort"):
         shadow = ih.run(af_bin, word, cwd=leader, home=home)
         assert shadow.returncode == 2 and shadow.stdout == "", word
         assert ih.tree_state(leader) == before, word
+    # `doctor` (1b, §32.x feat/1b-host-conformance) runs as itself: a read-only report, no install.
+    doctor = ih.run(af_bin, "doctor", cwd=leader, home=home)
+    assert doctor.returncode == 1 and json.loads(doctor.stdout)["doctor"]["installed"] is False
+    assert ih.tree_state(leader) == before
 
     project = ih.make_repo(tmp_path / "project")
     result = ih.run(af_bin, str(project), cwd=tmp_path, home=home)

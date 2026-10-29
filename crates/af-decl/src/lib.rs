@@ -14,6 +14,7 @@
 //! here is the staging store ([`staging`]) under `<common>/agent-flow/`.
 #![forbid(unsafe_code)]
 
+pub mod conformance;
 pub mod error;
 pub mod policy;
 pub mod profile;
