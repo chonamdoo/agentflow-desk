@@ -68,7 +68,7 @@
      "lh": "not_applicable"
     },
     "C16": {
-     "ld": "deferred",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C17": {
@@ -208,7 +208,7 @@
      "lh": "not_applicable"
     },
     "C16": {
-     "ld": "deferred",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C17": {
@@ -352,7 +352,7 @@
      "lh": "not_applicable"
     },
     "C16": {
-     "ld": "deferred",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C17": {
@@ -469,7 +469,7 @@
      "lh": "not_applicable"
     },
     "C16": {
-     "ld": "deferred",
+     "ld": "not_applicable",
      "lh": "not_applicable"
     },
     "C17": {

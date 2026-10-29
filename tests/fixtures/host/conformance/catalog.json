@@ -759,31 +759,35 @@
    "hosts": {
     "claude": {
      "expect": "full",
-     "ld": "deferred",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "drift display is PR 8 (feat/1b-doctor)"
+     "guards": [
+      "tests/test_doctor.py::test_doctor_reports_toolchain_and_provider_pin_drift"
+     ]
     },
     "codex": {
      "expect": "full",
-     "ld": "deferred",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "drift display is PR 8 (feat/1b-doctor)"
+     "guards": [
+      "tests/test_doctor.py::test_doctor_reports_toolchain_and_provider_pin_drift"
+     ]
     },
     "omp": {
-     "expect": "none",
-     "ld": "deferred",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "provider drift display is PR 8 (feat/1b-doctor)"
+     "guards": [
+      "tests/test_doctor.py::test_doctor_reports_toolchain_and_provider_pin_drift"
+     ],
+     "note": "omp is a pinned provider CLI (toolchain PROVIDERS); doctor's one provider-pin check covers it — the guard drives the claude/codex pins"
     },
     "pi": {
      "expect": "none",
-     "ld": "deferred",
+     "ld": "not_applicable",
      "lh": "not_applicable",
      "guards": [],
-     "note": "provider drift display is PR 8 (feat/1b-doctor)"
+     "note": "no Pi provider pin in this kit (outside the reviewer pool; no launcher)"
     },
     "generic": {
      "expect": "none",

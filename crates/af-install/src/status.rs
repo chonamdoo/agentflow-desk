@@ -70,21 +70,29 @@ pub fn hook_integrity(layout: &Layout, record: &KitRecord) -> Vec<String> {
         problems.push(format!("binary: {e}"));
     }
     if let Some(regs) = record.value["host_registrations"].as_object() {
-        for (host, reg) in regs {
-            let recorded = reg.get("digest").and_then(Value::as_str).unwrap_or("");
-            match current_projection(host, &layout.leader, &record.binary_path()) {
-                Err(e) => problems.push(e),
-                Ok((file, projection)) => {
-                    if claude::projection_digest(&projection) != recorded {
-                        problems.push(format!(
-                            "{file}: managed hook entries differ from the recorded registration"
-                        ));
-                    }
-                }
-            }
+        for host in regs.keys() {
+            problems.extend(registration_problems(host, layout, record));
         }
     }
     problems
+}
+
+/// One host registration against its record — the single rule every host
+/// shares (#295; also `doctor`'s verifier). Empty = it matches.
+pub fn registration_problems(host: &str, layout: &Layout, record: &KitRecord) -> Vec<String> {
+    let Some(reg) = record.value["host_registrations"].get(host) else {
+        return vec![format!("kit.json has no {host} registration record")];
+    };
+    let recorded = reg.get("digest").and_then(Value::as_str).unwrap_or("");
+    match current_projection(host, &layout.leader, &record.binary_path()) {
+        Err(e) => vec![e],
+        Ok((file, projection)) if claude::projection_digest(&projection) != recorded => {
+            vec![format!(
+                "{file}: managed hook entries differ from the recorded registration"
+            )]
+        }
+        Ok(_) => Vec::new(),
+    }
 }
 
 pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {

@@ -253,10 +253,10 @@ def test_unpriced_model_is_null_usd_not_zero(af_bin: Path, tmp_path: Path, model
 
 
 def test_embedded_price_table_is_the_first_party_list_price(repo: Path):
-    """원장 해당 없음 — 설계 §16.2 `pricing.json` 스키마 v1(정확한 model id별 5단가, 출처·as_of; 구간 가격 모델은 표에 없음)."""
+    """원장 해당 없음 — 설계 §16.2 `pricing.json` 스키마 2(정확한 model id별 5단가 + G-P17 `retirement_date`(출처 없는 날짜는 null), 출처·as_of; 구간 가격 모델은 표에 없음)."""
     table = json.loads((repo / "assets" / "pricing.json").read_text("utf-8"))
     assert set(table) == {"version", "source", "as_of", "models"}
-    assert table["version"] == 1
+    assert table["version"] == 2
     assert table["source"] == "Anthropic first-party API list price"
     assert table["as_of"] == "2026-10-06"
     keys = ("input", "output", "cache_write_5m", "cache_write_1h", "cache_read")
@@ -266,7 +266,8 @@ def test_embedded_price_table_is_the_first_party_list_price(repo: Path):
         "claude-sonnet-5-5": (2, 10, 2.5, 4, 0.20),
     }
     assert table["models"] == {
-        model: {f"{k}_usd_per_mtok": v for k, v in zip(keys, prices)} for model, prices in expected.items()
+        model: {**{f"{k}_usd_per_mtok": v for k, v in zip(keys, prices)}, "retirement_date": None}
+        for model, prices in expected.items()
     }
 
 
