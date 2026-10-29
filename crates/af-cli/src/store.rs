@@ -21,6 +21,9 @@ use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, linkat, openat, renameat, 
 use serde_json::{Map, Value};
 
 pub const LEDGER: &str = "ledger.jsonl";
+
+/// `(dev, ino, size, mtime_s, mtime_ns)` of the ledger ([`RunDir::ledger_stamp`]).
+pub type LedgerStamp = (u64, u64, i64, i64, i64);
 pub const LOCK: &str = "ledger.lock";
 /// A hard link to the lock file made when the lock is created: it pins the
 /// lock inode so a replaced lock file is detected (#140).
@@ -235,6 +238,25 @@ impl RunDir {
         let mut bytes = Vec::new();
         File::from(fd).read_to_end(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// The ledger's `(dev, ino, size, mtime_s, mtime_ns)` without reading it
+    /// (`None`: absent) — what `status --watch` compares between reads
+    /// (§32.x feat/1b-observability 1: one `fstatat`, no lock).
+    // The `stat` field types differ between targets (the darwin port).
+    #[allow(clippy::unnecessary_cast)]
+    pub fn ledger_stamp(&self) -> io::Result<Option<LedgerStamp>> {
+        match statat(&self.dir, LEDGER, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(Some((
+                st.st_dev as u64,
+                st.st_ino as u64,
+                st.st_size as i64,
+                st.st_mtime as i64,
+                st.st_mtime_nsec as i64,
+            ))),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(errno) => Err(errno.into()),
+        }
     }
 
     /// Take the run lock (blocking).

@@ -33,6 +33,7 @@ use alloc::vec::Vec;
 use crate::graph::Kind;
 use crate::ledger::{Record, sha256_hex};
 use crate::next::{State, spec_latest};
+use crate::policy::Subagents;
 use crate::record::{
     EdgeClass, EvidenceVerify, Payload, ReviewOutput, ReviewVerdict, ReworkReasons, Seq, SpecItem,
     VerifierKind, VerifyResult,
@@ -200,7 +201,17 @@ fn verifier_line(item: &SpecItem) -> String {
     }
 }
 
-fn rules(path: &str, kind: Kind) -> String {
+/// The end of rule 3 by the pinned `policy.subagents` (G-P21, §32.x
+/// feat/1b-observability 4): `read_only` is the 1a wording byte for byte.
+pub fn subagents_clause(subagents: Subagents) -> &'static str {
+    match subagents {
+        Subagents::ReadOnly => "; splitting write work across subagents.",
+        Subagents::Off => "; starting subagents (`policy.subagents: off`).",
+        Subagents::On => ".",
+    }
+}
+
+fn rules(path: &str, kind: Kind, subagents: Subagents) -> String {
     let mut out = String::new();
     out.push_str(&format!(
         "# agentFlow · node {path} ({}) · {RENDER_FORMAT}\n\n",
@@ -209,7 +220,9 @@ fn rules(path: &str, kind: Kind) -> String {
     out.push_str("## Rules\n");
     out.push_str("1. You work in this run's integration workspace only. The controller (`af`) decides every step from its ledger; `af continue` observes, records and prints the next step. Never report a step, a test or a review as done yourself: only controller evidence counts.\n");
     out.push_str("2. Allowed verbs: `af status`, `af continue`, `af plan schema`, `af plan submit <file>` (plan node), `af handoff schema`, `af render --task <id>`, `af review show [--seq <n>]` (the full text of a review the render names). Recovery (`af status`, `af continue`, `af abort`) always works.\n");
-    out.push_str("3. Forbidden: editing `.agent-flow/` (except `.agent-flow/spec.md` through a confirmed delta; commit `.agent-flow/spec.md` with your work — committing it is not editing it), the runtime root, `.git/` or the leader checkout; merging or rebasing other branches into this one; deleting, skipping or weakening tests to pass a gate; splitting write work across subagents.\n");
+    out.push_str("3. Forbidden: editing `.agent-flow/` (except `.agent-flow/spec.md` through a confirmed delta; commit `.agent-flow/spec.md` with your work — committing it is not editing it), the runtime root, `.git/` or the leader checkout; merging or rebasing other branches into this one; deleting, skipping or weakening tests to pass a gate");
+    out.push_str(subagents_clause(subagents));
+    out.push('\n');
     out.push_str("4. If the same failing command three times in a row did not change the outcome, change the approach or ask the user.\n");
     out.push_str(&format!("5. {DATA_RULE}\n"));
     out
@@ -249,8 +262,13 @@ pub fn protocol_text() -> String {
         Kind::SpecCheck,
         Kind::Done,
     ] {
-        out.push_str(&rules("<node>", kind));
+        out.push_str(&rules("<node>", kind, Subagents::ReadOnly));
         out.push_str(next_line(kind));
+        out.push('\n');
+    }
+    // G-P21: the policy-dependent ends of rule 3.
+    for subagents in [Subagents::On, Subagents::ReadOnly, Subagents::Off] {
+        out.push_str(subagents_clause(subagents));
         out.push('\n');
     }
     out.push_str(&skill_open("<name>", "<sha256>", 0));
@@ -985,8 +1003,9 @@ fn stable_prefix(
     skills: &[SkillBody<'_>],
     spec: Option<(u64, &[SpecItem])>,
     artifact: Option<(&str, &str)>,
+    subagents: Subagents,
 ) -> Option<String> {
-    let mut prefix = rules(path, kind);
+    let mut prefix = rules(path, kind, subagents);
     if let Some((reference, body)) = prompt {
         prefix.push_str(&format!("\n## Node prompt ({reference})\n"));
         // Pinned bytes go in as they are (§33.3): never a lossy U+FFFD.
@@ -1111,8 +1130,9 @@ pub fn floor(
     gates: &[String],
     reviewers: usize,
     copy_dir: &str,
+    subagents: Subagents,
 ) -> Option<Floor> {
-    let prefix = stable_prefix(path, kind, prompt, skills, spec, artifact)?;
+    let prefix = stable_prefix(path, kind, prompt, skills, spec, artifact, subagents)?;
     let s2 = this_invocation(spec, gates);
     let fixed_per_review = review_open(
         "<reviewer>",
@@ -1172,6 +1192,10 @@ pub fn render(state: &State, inputs: &Inputs<'_>) -> Option<Render> {
         &inputs.skills,
         spec.as_ref().map(|(r, items)| (*r, items.as_slice())),
         artifact,
+        state
+            .policy()
+            .and_then(|p| p.limits.subagents)
+            .unwrap_or_default(),
     )?;
 
     // --- the variable suffix ---
@@ -1433,5 +1457,33 @@ mod tests {
         assert!(text.contains("<review-output reviewer="));
         assert!(text.contains(LINE_WITHHELD) && text.contains("review text unavailable"));
         assert!(DATA_RULE.contains("<review-output …>"));
+    }
+
+    /// G-P21 (§32.x feat/1b-observability 4): only the end of rule 3 follows
+    /// `policy.subagents`, and `read_only` is the 1a wording.
+    #[test]
+    fn subagents_policy_changes_only_the_end_of_rule_3() {
+        let read_only = rules("work", Kind::AgentStep, Subagents::ReadOnly);
+        assert!(read_only.contains(
+            "deleting, skipping or weakening tests to pass a gate; splitting write work across subagents.\n"
+        ));
+        assert_eq!(Subagents::default(), Subagents::ReadOnly);
+        for (policy, end) in [
+            (
+                Subagents::Off,
+                "; starting subagents (`policy.subagents: off`).",
+            ),
+            (Subagents::On, "."),
+        ] {
+            let other = rules("work", Kind::AgentStep, policy);
+            assert_eq!(
+                other,
+                read_only.replace("; splitting write work across subagents.", end)
+            );
+        }
+        let text = protocol_text();
+        for policy in [Subagents::On, Subagents::ReadOnly, Subagents::Off] {
+            assert!(text.contains(subagents_clause(policy)));
+        }
     }
 }
