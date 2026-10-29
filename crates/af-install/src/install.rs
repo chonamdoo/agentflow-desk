@@ -270,12 +270,18 @@ pub struct Origin<'a> {
     pub version: &'a str,
 }
 
-/// Copy the origin's bytes beside the installed binary's path and run that
-/// copy with `--version` through its own path; the copy is removed either
-/// way. Ok only for exit 0 and this kit's own version line.
-fn probe_install_location(binary: &Path, origin: &Origin<'_>) -> Result<(), String> {
+/// Whether files at the installed binary's location can be executed: a
+/// 12-byte `#!` probe beside it is run once and removed either way (a
+/// noexec mount refuses any execve there). Writing a copy of the binary
+/// itself would put a multi-megabyte write before the journal. The binary
+/// that later runs is still verified before every exec (§13 (i)).
+fn probe_install_location(binary: &Path, _origin: &Origin<'_>) -> Result<(), String> {
     let dir = binary.parent().ok_or("no parent directory")?;
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let interpreter = ["/bin/true", "/usr/bin/true"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file())
+        .ok_or("no /bin/true for the probe")?;
     let probe = dir.join(format!(".probe-{}", std::process::id()));
     let result = (|| {
         let mut file = OpenOptions::new()
@@ -284,24 +290,20 @@ fn probe_install_location(binary: &Path, origin: &Origin<'_>) -> Result<(), Stri
             .mode(0o700)
             .open(&probe)
             .map_err(|e| format!("write probe: {e}"))?;
-        io::Write::write_all(&mut file, origin.bytes).map_err(|e| format!("write probe: {e}"))?;
-        file.sync_all().map_err(|e| format!("write probe: {e}"))?;
+        io::Write::write_all(&mut file, format!("#!{interpreter}\n").as_bytes())
+            .map_err(|e| format!("write probe: {e}"))?;
         drop(file);
-        let out = Command::new(&probe)
-            .arg("--version")
+        let status = Command::new(&probe)
             .env_clear()
             .stdin(Stdio::null())
-            .output()
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
             .map_err(|e| format!("exec: {e}"))?;
-        let text = String::from_utf8_lossy(&out.stdout);
-        if out.status.success() && text.split_whitespace().nth(1) == Some(origin.version) {
+        if status.success() {
             Ok(())
         } else {
-            Err(format!(
-                "`--version` exited {} with {:?}",
-                out.status,
-                text.trim()
-            ))
+            Err(format!("the probe exited {status}"))
         }
     })();
     let _ = std::fs::remove_file(&probe);
