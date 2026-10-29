@@ -19,7 +19,12 @@
 //!   sync --frozen`, or the profile's declared packages with a per-gate
 //!   self-import check), run every pinned gate of the stack (all phases)
 //!   under the Landlock verify profile with a scratch HOME and the env
-//!   allowlist, then compare the content tree and the security digest again.
+//!   allowlist (a stack declaring `provision.gradle` is a JVM stack: the
+//!   pinned `java`/`android-sdk` directories, its RO dependency cache and a
+//!   run-scoped Gradle home join the read set and env, and a `java -version`
+//!   probe under the same profile turns an unreadable toolchain into
+//!   `unavailable(toolchain_unreadable)`, §32.x feat/1a-jvm-android-verify),
+//!   then compare the content tree and the security digest again.
 //!   A `fail` is re-run `rerun_on_fail` times on a fresh checkout. Under the
 //!   lock again: the results are appended only when the run did not end and
 //!   no other result for `(sha, stack)` arrived after the job — otherwise
@@ -51,6 +56,21 @@ use crate::{decl, start};
 /// A gate's timeout when the profile declares none (`[추정]`).
 pub const DEFAULT_TIMEOUT_S: u64 = 600;
 const PROVISION_TIMEOUT_S: u64 = 600;
+/// The JVM stack's toolchain probe (`java -version`, §32.x).
+const PROBE_TIMEOUT_S: u64 = 60;
+/// The controller-owned init script in the run Gradle home (§32.x).
+const GRADLE_INIT_SCRIPT: &str = "agent-flow-verify.gradle";
+/// Every project's build directory goes below `$AF_VERIFY_GRADLE_BUILD_DIR`
+/// (the checkout bracket has no exclusions, §9 (3)).
+const GRADLE_INIT_BODY: &str = "// agent-flow verify (controller-owned; rewritten before every verify).\n\
+// Build outputs go to the verify scratch, never into the checkout.\n\
+def afBuildDir = System.getenv('AF_VERIFY_GRADLE_BUILD_DIR')\n\
+if (afBuildDir != null) {\n\
+    allprojects { p ->\n\
+        def rel = p.path == ':' ? '_root' : p.path.substring(1).replace(':', '/')\n\
+        p.layout.buildDirectory.set(new File(afBuildDir, rel))\n\
+    }\n\
+}\n";
 const OUTPUT_LIMIT: usize = 1 << 20;
 /// Bytes of each stream kept in the receipt.
 const RECEIPT_OUTPUT: usize = 64 * 1024;
@@ -311,6 +331,9 @@ struct StackProfile {
     gates: Vec<Gate>,
     packages: Vec<String>,
     test_paths: Vec<String>,
+    /// `provision.gradle` (§32.x feat/1a-jvm-android-verify): `Some` makes
+    /// the stack a JVM stack; the inner value is `ro_dep_cache`.
+    gradle: Option<Option<String>>,
 }
 
 fn pinned_stacks(records: &[Record]) -> Vec<StackPin> {
@@ -393,6 +416,11 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
         gates,
         packages: strings(&p["provision"]["packages"]),
         test_paths: strings(&p["test_paths"]),
+        gradle: p["provision"]["gradle"].as_object().map(|g| {
+            g.get("ro_dep_cache")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }),
     })
 }
 
@@ -422,6 +450,17 @@ pub fn gate_lines(dir: &RunDir, records: &[Record]) -> Vec<String> {
 /// Host toolchain pins (§13 (ii)): name → canonical path.
 struct Toolchain {
     pins: Vec<(&'static str, PathBuf)>,
+    /// Directory pins (`java`, `android-sdk`, §32.x): name → pin.
+    dirs: Vec<(&'static str, DirPin)>,
+}
+
+/// A directory toolchain pin: the directory and the read directories its
+/// pin records (only the directory itself and top-level `/etc/java-*`
+/// entries are taken, and only existing ones).
+#[derive(Clone)]
+struct DirPin {
+    path: PathBuf,
+    read_dirs: Vec<PathBuf>,
 }
 
 impl Toolchain {
@@ -432,7 +471,41 @@ impl Toolchain {
                 pins.push((name, fs::canonicalize(&path).unwrap_or(path)));
             }
         }
-        Toolchain { pins }
+        let mut dirs = Vec::new();
+        for name in af_install::toolchain::DIR_TOOLCHAIN {
+            let Some(path) = record.toolchain_path(name) else {
+                continue;
+            };
+            let listed: Vec<PathBuf> = record
+                .value
+                .get("toolchain")
+                .and_then(|t| t.get(name))
+                .and_then(|p| p.get("read_dirs"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(PathBuf::from)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut read_dirs = vec![path.clone()];
+            for dir in listed {
+                if dir != path
+                    && af_install::toolchain::is_etc_java(&dir)
+                    && dir.is_dir()
+                    && !read_dirs.contains(&dir)
+                {
+                    read_dirs.push(dir);
+                }
+            }
+            dirs.push((name, DirPin { path, read_dirs }));
+        }
+        Toolchain { pins, dirs }
+    }
+
+    fn dir(&self, name: &str) -> Option<&DirPin> {
+        self.dirs.iter().find(|(n, _)| *n == name).map(|(_, p)| p)
     }
 
     fn get(&self, name: &str) -> Option<&Path> {
@@ -984,6 +1057,169 @@ fn self_import(
     outside
 }
 
+// --- the JVM stack (§21 L8, §32.x feat/1a-jvm-android-verify) -----------------------------
+
+/// Where a declared RO dependency cache may not be: inside `inside`, or
+/// equal to / an ancestor of `above`.
+#[derive(Clone, Default)]
+struct RoRefuse {
+    inside: Vec<PathBuf>,
+    above: Vec<PathBuf>,
+    home: Option<PathBuf>,
+}
+
+struct Jvm {
+    java_home: PathBuf,
+    env: Vec<(String, String)>,
+    read_dirs: Vec<PathBuf>,
+    receipt: Value,
+    tools_used: Vec<&'static str>,
+}
+
+/// The JVM stack's environment; `Err` is the provisioning detail.
+fn jvm_setup(job: &Job<'_>, layout: &Layout, ro_dep_cache: Option<&str>) -> Result<Jvm, String> {
+    let java = job.tools.dir("java").ok_or("java_unpinned")?;
+    let sdk = job.tools.dir("android-sdk");
+    let mut read_dirs = java.read_dirs.clone();
+    let mut tools_used = vec!["java"];
+    let mut env = vec![
+        ("JAVA_HOME".to_owned(), path_str(&java.path)),
+        (
+            "JAVA_TOOL_OPTIONS".to_owned(),
+            format!("-Djava.io.tmpdir={}", path_str(&layout.tmp)),
+        ),
+    ];
+    if let Some(sdk) = sdk {
+        env.push(("ANDROID_HOME".to_owned(), path_str(&sdk.path)));
+        read_dirs.extend(sdk.read_dirs.iter().cloned());
+        tools_used.push("android-sdk");
+    }
+    let ro = match ro_dep_cache {
+        None => None,
+        Some(raw) => {
+            let real = ro_cache_path(raw, &job.ro_refuse)?;
+            env.push(("GRADLE_RO_DEP_CACHE".to_owned(), path_str(&real)));
+            read_dirs.push(real.clone());
+            Some(real)
+        }
+    };
+    let home = gradle_home(&layout.cache).map_err(|_| "gradle_home_unwritable".to_owned())?;
+    env.push(("GRADLE_USER_HOME".to_owned(), path_str(&home)));
+    let build = layout.scratch.join("gradle-build");
+    let _ = fs::create_dir_all(&build);
+    env.push(("AF_VERIFY_GRADLE_BUILD_DIR".to_owned(), path_str(&build)));
+    let receipt = json!({
+        "java_home": path_str(&java.path),
+        "android_home": sdk.map(|s| path_str(&s.path)),
+        "ro_dep_cache": ro.as_deref().map(path_str),
+        "read_dirs": read_dirs.iter().map(|d| path_str(d)).collect::<Vec<_>>(),
+    });
+    Ok(Jvm {
+        java_home: java.path.clone(),
+        env,
+        read_dirs,
+        receipt,
+        tools_used,
+    })
+}
+
+/// The declared RO dependency cache, resolved (`~/` against the
+/// controller's HOME) and checked.
+fn ro_cache_path(raw: &str, refuse: &RoRefuse) -> Result<PathBuf, String> {
+    let missing = || "ro_dep_cache_missing".to_owned();
+    let lexical = match raw.strip_prefix("~/") {
+        Some(rest) => refuse.home.as_ref().ok_or_else(missing)?.join(rest),
+        None => PathBuf::from(raw),
+    };
+    let real = fs::canonicalize(&lexical).map_err(|_| missing())?;
+    if !real.is_dir() {
+        return Err(missing());
+    }
+    if refuse.inside.iter().any(|r| real.starts_with(r))
+        || refuse.above.iter().any(|r| r.starts_with(&real))
+    {
+        return Err("ro_dep_cache_refused".into());
+    }
+    Ok(real)
+}
+
+/// `path` as a real directory: a symlink or a file there is removed first
+/// (a gate may have replaced it — the run cache is writable to gates).
+fn real_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => {
+            fs::remove_file(path)?;
+            fs::create_dir(path)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(path),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove whatever is at `path` without following a symlink.
+fn clear_entry(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() => remove_tree(path),
+        Ok(_) => fs::remove_file(path),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Write `dir/name` without following a symlink at either name.
+fn put_file(dir: &Path, name: &str, body: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let tmp = dir.join(format!(".{name}.af-tmp"));
+    clear_entry(&tmp)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+        .open(&tmp)?;
+    file.write_all(body)?;
+    drop(file);
+    let dest = dir.join(name);
+    if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir()) {
+        remove_tree(&dest)?;
+    }
+    fs::rename(&tmp, &dest)
+}
+
+/// The run Gradle home `<run cache>/gradle-home` with the controller's
+/// `gradle.properties` and `init.d/` (only its own script; `init.gradle*`
+/// removed) — rewritten before every verify, so nothing a gate left there
+/// runs in a later verify as an init script.
+fn gradle_home(cache: &Path) -> io::Result<PathBuf> {
+    let cache = fs::canonicalize(cache)?;
+    let home = cache.join("gradle-home");
+    real_dir(&home)?;
+    for stray in ["init.gradle", "init.gradle.kts"] {
+        clear_entry(&home.join(stray))?;
+    }
+    let init = home.join("init.d");
+    real_dir(&init)?;
+    for entry in fs::read_dir(&init)?.flatten() {
+        if entry.file_name() != GRADLE_INIT_SCRIPT {
+            clear_entry(&entry.path())?;
+        }
+    }
+    put_file(&init, GRADLE_INIT_SCRIPT, GRADLE_INIT_BODY.as_bytes())?;
+    let properties = format!(
+        "# agent-flow verify (controller-owned; rewritten before every verify).\n\
+         org.gradle.daemon=false\n\
+         org.gradle.vfs.watch=false\n\
+         org.gradle.projectcachedir={}\n\
+         kotlin.project.persistent.dir={}\n",
+        path_str(&cache.join("gradle-project-cache")),
+        path_str(&cache.join("kotlin-persistent")),
+    );
+    put_file(&home, "gradle.properties", properties.as_bytes())?;
+    Ok(home)
+}
+
 struct GateRun {
     receipt: Value,
     required: bool,
@@ -998,6 +1234,11 @@ struct Ctx<'a> {
     excluded: &'a Excluded,
     base_env: &'a [(String, String)],
     inherited_path: &'a str,
+    /// The gates' read directories: the toolchain pin directories plus a
+    /// JVM stack's directory pins and RO dependency cache.
+    read_dirs: Vec<PathBuf>,
+    /// A JVM stack whose toolchain probe failed: no gate runs (§32.x).
+    toolchain_unreadable: bool,
 }
 
 fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> GateRun {
@@ -1022,6 +1263,9 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     };
     if !prov.ok {
         return unavailable(receipt, "provisioning_failed");
+    }
+    if cx.toolchain_unreadable {
+        return unavailable(receipt, "toolchain_unreadable");
     }
     let resolved = match resolve_word(
         &g.argv,
@@ -1073,7 +1317,10 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     let mut argv: Vec<OsString> = vec![resolved.program.into_os_string()];
     argv.extend(g.argv[1..].iter().map(OsString::from));
     receipt["env_keys"] = json!(env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
-    let o = match cx.sb.run(&argv, &cwd, env, cx.tools.dirs(), g.timeout_s) {
+    let o = match cx
+        .sb
+        .run(&argv, &cwd, env, cx.read_dirs.clone(), g.timeout_s)
+    {
         Exec::Unavailable(reason) => return unavailable(receipt, &reason),
         Exec::Ran(o) => o,
     };
@@ -1163,6 +1410,9 @@ struct Job<'a> {
     excluded: &'a Excluded,
     inherited: &'a [(String, String)],
     inherited_path: &'a str,
+    /// Where a declared RO dependency cache may not live, and what it may
+    /// not contain (§32.x).
+    ro_refuse: RoRefuse,
 }
 
 fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) -> StackRun {
@@ -1243,6 +1493,66 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
         job.sha,
         &format!("{n}-baseline"),
     );
+    // A JVM stack (§32.x): pins, RO cache, run Gradle home, env, probe.
+    let mut read_dirs = job.tools.dirs();
+    let mut probe_receipt = Value::Null;
+    let mut toolchain_unreadable = false;
+    if let Some(ro) = &stack.gradle
+        && prov.ok
+    {
+        match jvm_setup(job, layout, ro.as_deref()) {
+            Err(detail) => {
+                prov.ok = false;
+                prov.receipt["result"] = json!("failed");
+                prov.receipt["detail"] = json!(detail);
+            }
+            Ok(jvm) => {
+                for (k, v) in jvm.env {
+                    venv::put(&mut base_env, &k, v);
+                }
+                for dir in jvm.read_dirs {
+                    if !read_dirs.contains(&dir) {
+                        read_dirs.push(dir);
+                    }
+                }
+                prov.receipt["gradle"] = jvm.receipt;
+                prov.tools_used.extend(jvm.tools_used);
+                let argv: Vec<OsString> = vec![
+                    jvm.java_home.join("bin").join("java").into(),
+                    "-version".into(),
+                ];
+                let cwd = layout.checkout.join(&stack.pin.root);
+                let mut probe = json!({"tool": "java", "argv": ["$JAVA_HOME/bin/java", "-version"],
+                                       "result": "ok", "exit_code": null, "signal": null,
+                                       "timed_out": false, "stderr": ""});
+                match sb.run(
+                    &argv,
+                    &cwd,
+                    base_env.clone(),
+                    read_dirs.clone(),
+                    PROBE_TIMEOUT_S,
+                ) {
+                    Exec::Ran(o) => {
+                        let ok = o.spawn_errno.is_none() && !o.timed_out && o.exit_code == Some(0);
+                        probe["exit_code"] = json!(o.exit_code);
+                        probe["signal"] = json!(o.signal);
+                        probe["timed_out"] = json!(o.timed_out);
+                        probe["stderr"] = json!(kept(&o.stderr, layout));
+                        if !ok {
+                            probe["result"] = json!("failed");
+                            toolchain_unreadable = true;
+                        }
+                    }
+                    Exec::Unavailable(reason) => {
+                        // The sandbox itself: the gates report the same reason.
+                        probe["result"] = json!("not_run");
+                        probe["reason"] = json!(reason);
+                    }
+                }
+                probe_receipt = probe;
+            }
+        }
+    }
     let cx = Ctx {
         sb,
         stack,
@@ -1250,6 +1560,8 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
         excluded: job.excluded,
         base_env: &base_env,
         inherited_path: job.inherited_path,
+        read_dirs,
+        toolchain_unreadable,
     };
     let gates: Vec<GateRun> = stack
         .gates
@@ -1280,6 +1592,7 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
     let receipt = json!({
         "sha": job.sha, "stack_id": stack.pin.id, "root": rel_of(&stack.pin.root),
         "provisioning": prov.receipt, "env_keys": env_keys, "tree_hash": after,
+        "toolchain_probe": probe_receipt,
         "result": result, "reason": reason,
         "gates": gates.iter().map(|g| {
             let mut r = g.receipt.clone();
@@ -1511,6 +1824,29 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         state.clone(),
     ]);
     excluded.roots.extend(cx.protect.iter().cloned());
+    let canonical = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|h| h.is_absolute());
+    let mut ro_refuse = RoRefuse {
+        inside: af_install::toolchain::registered_worktrees(cx.common),
+        above: Vec::new(),
+        home: home.clone(),
+    };
+    let mut managed = vec![
+        canonical(cx.leader),
+        canonical(cx.common),
+        canonical(&state),
+    ];
+    managed.extend(
+        cx.protect
+            .iter()
+            .filter(|p| Some(*p) != home.as_ref())
+            .map(|p| canonical(p)),
+    );
+    ro_refuse.inside.extend(managed.iter().cloned());
+    ro_refuse.above.extend(managed);
+    ro_refuse.above.extend(home.as_deref().map(canonical));
     let job_cx = Job {
         ctl: cx.ctl,
         common: cx.common,
@@ -1520,6 +1856,7 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         excluded: &excluded,
         inherited: &inherited,
         inherited_path: &inherited_path,
+        ro_refuse,
     };
     for id in stacks {
         // Under the lock: sweep abandoned directories, re-check, pre-record.
@@ -1916,11 +2253,21 @@ fn toolchain_facts(
             continue;
         }
         seen.push(name);
-        let Some(path) = tools.get(name) else {
+        let (path, digest) = if let Some(pin) = tools.dir(name) {
+            // A directory pin: java's digest is its `bin/java`, others none.
+            let digest = if *name == "java" {
+                fs::read(pin.path.join("bin").join("java"))
+                    .map_or_else(|_| String::new(), |b| sha256_hex(&b))
+            } else {
+                String::new()
+            };
+            (path_str(&pin.path), digest)
+        } else if let Some(path) = tools.get(name) {
+            let digest = fs::read(path).map_or_else(|_| String::new(), |b| sha256_hex(&b));
+            (path_str(path), digest)
+        } else {
             continue;
         };
-        let digest = fs::read(path).map_or_else(|_| String::new(), |b| sha256_hex(&b));
-        let path = path_str(path);
         let same = records.iter().rev().find_map(|r| match &r.payload {
             Payload::ToolchainObserved(t) if t.tool == *name => {
                 Some(t.path == path && t.digest == digest)

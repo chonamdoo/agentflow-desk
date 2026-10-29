@@ -62,7 +62,8 @@ def gate(gid: str, command: list[str], *, required: bool = True, phase: str | No
     return out
 
 
-def profile_yaml(gates: list[dict], *, provision: list[str] | None = None, pid: str = PROFILE) -> str:
+def profile_yaml(gates: list[dict], *, provision: list[str] | None = None, pid: str = PROFILE,
+                 gradle: dict | None = None) -> str:
     lines = [f"id: {pid}", "branching:", "  base: main", "  integration: main", "pr:",
              "  target_branch: main"]
     if gates:
@@ -74,19 +75,25 @@ def profile_yaml(gates: list[dict], *, provision: list[str] | None = None, pid: 
                     lines.append(f"    {key}: {json.dumps(g[key])}")
     else:
         lines.append("gates: []")
-    if provision is not None:
+    if provision is not None or gradle is not None:
         lines.append("provision:")
+    if provision is not None:
         lines.append(f"  packages: {json.dumps(provision)}")
+    if gradle is not None:
+        # ``provision.gradle`` (design §32.x feat/1a-jvm-android-verify): the JVM stack declaration.
+        lines.append(f"  gradle: {json.dumps(gradle)}")
     return "\n".join(lines) + "\n"
 
 
 def setup(af_bin: Path, tmp_path: Path, gates: list[dict], *, files: dict[str, str] | None = None,
           provision: list[str] | None = None, uv: bool = False, start_args: tuple[str, ...] = (),
-          extra_env: dict | None = None) -> tuple[bh.Repo, dict]:
+          extra_env: dict | None = None, gradle: dict | None = None,
+          install_args: tuple[str, ...] = ()) -> tuple[bh.Repo, dict]:
     """An installed leader with ``files`` committed, the fixture profile, and a started run."""
-    install_args = ("--toolchain", f"uv={uv_path()}") if uv else ()
+    install_args = (*(("--toolchain", f"uv={uv_path()}") if uv else ()), *install_args)
     rp = sh.setup(af_bin, tmp_path, files=files, install_args=install_args)
-    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{PROFILE}.yaml", profile_yaml(gates, provision=provision))
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{PROFILE}.yaml",
+             profile_yaml(gates, provision=provision, gradle=gradle))
     if "--spec" not in start_args:
         start_args = (*start_args, "--spec", str(sh.spec_file(rp)))
     body, _ = sh.ok_start(rp, "--profile", PROFILE, *start_args, extra_env=extra_env)

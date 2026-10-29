@@ -27,6 +27,11 @@ pub const TOOLCHAIN: [(&str, &[&str]); 4] = [
     ("node", &["node"]),
 ];
 
+/// Directory toolchain entries (§32.x feat/1a-jvm-android-verify): pinned
+/// only by an explicit `--toolchain <name>=<dir>`, never searched on PATH.
+/// `java` is a JAVA_HOME (`bin/java` executable), `android-sdk` an SDK root.
+pub const DIR_TOOLCHAIN: [&str; 2] = ["java", "android-sdk"];
+
 /// Provider CLIs (1a records them; only Claude is a 1a host).
 pub const PROVIDERS: [(&str, &[&str]); 3] = [
     ("claude", &["claude"]),
@@ -164,4 +169,175 @@ pub fn probe(
         out.insert((*name).to_owned(), found);
     }
     Ok(Value::Object(out))
+}
+
+/// Whether `path` is a top-level `/etc/java-<x>` entry (the only place a
+/// JDK's configuration symlinks may widen the verify read set to).
+pub fn is_etc_java(path: &Path) -> bool {
+    let mut parts = path.components();
+    matches!(parts.next(), Some(std::path::Component::RootDir))
+        && parts.next().is_some_and(|c| c.as_os_str() == "etc")
+        && parts.next().is_some_and(|c| {
+            c.as_os_str()
+                .to_str()
+                .is_some_and(|n| n.len() > "java-".len() && n.starts_with("java-"))
+        })
+        && parts.next().is_none()
+}
+
+/// The `/etc/java-<x>` entries the symlinks under `home/conf` and
+/// `home/lib` (depth ≤ 3, directory symlinks not followed) point into,
+/// read lexically from the link targets; sorted, deduplicated, existence
+/// not checked.
+pub fn etc_java_targets(home: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(home.join("conf"), 0), (home.join("lib"), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && depth < 2 {
+                stack.push((entry.path(), depth + 1));
+            } else if kind.is_symlink()
+                && let Ok(target) = fs::read_link(entry.path())
+            {
+                let absolute = if target.is_absolute() {
+                    target
+                } else {
+                    dir.join(target)
+                };
+                let mut lexical = PathBuf::new();
+                for c in absolute.components() {
+                    match c {
+                        std::path::Component::ParentDir => {
+                            lexical.pop();
+                        }
+                        std::path::Component::CurDir => {}
+                        other => lexical.push(other.as_os_str()),
+                    }
+                }
+                let top: PathBuf = lexical.components().take(3).collect();
+                if is_etc_java(&top) && !out.contains(&top) {
+                    out.push(top);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// The read directories of a directory pin: the pin itself, and for `java`
+/// the existing `/etc/java-*` entries its symlinks point into (their
+/// canonical path must still be such an entry).
+pub fn read_dirs(name: &str, path: &Path) -> Vec<PathBuf> {
+    let mut out = vec![path.to_path_buf()];
+    if name == "java" {
+        for etc in etc_java_targets(path) {
+            if let Ok(real) = fs::canonicalize(&etc)
+                && real.is_dir()
+                && is_etc_java(&real)
+                && !out.contains(&real)
+            {
+                out.push(real);
+            }
+        }
+    }
+    out
+}
+
+/// Pins for the directory toolchain entries named in `explicit` (only
+/// those; nothing is searched). Checked against the same exclusions as
+/// executables; a refused choice is an error.
+pub fn probe_dirs(
+    explicit: &BTreeMap<String, PathBuf>,
+    excluded: &Excluded,
+) -> Result<Vec<(String, Value)>, String> {
+    let mut out = Vec::new();
+    for name in DIR_TOOLCHAIN {
+        let Some(choice) = explicit.get(name) else {
+            continue;
+        };
+        let real = fs::canonicalize(choice)
+            .map_err(|e| format!("--toolchain {name}={}: {e}", choice.display()))?;
+        if let Some(root) = excluded.contains(&real) {
+            return Err(format!(
+                "--toolchain {name}={} is inside {} (target or managed root)",
+                choice.display(),
+                root.display()
+            ));
+        }
+        if !real.is_dir() {
+            return Err(format!(
+                "--toolchain {name}={} is not a directory",
+                choice.display()
+            ));
+        }
+        let dirs: Vec<Value> = read_dirs(name, &real)
+            .iter()
+            .map(|d| json!(d.to_string_lossy()))
+            .collect();
+        let pin = if name == "java" {
+            let java = real.join("bin").join("java");
+            if !executable(&java) {
+                return Err(format!(
+                    "--toolchain java={} is not a JAVA_HOME (no executable bin/java)",
+                    choice.display()
+                ));
+            }
+            json!({
+                "path": real.to_string_lossy(),
+                "version": probe_version(&java),
+                "sha256": fs::read(&java).map(|b| crate::fsutil::sha256_hex(&b)).ok(),
+                "read_dirs": dirs,
+            })
+        } else {
+            json!({"path": real.to_string_lossy(), "version": null, "sha256": null, "read_dirs": dirs})
+        };
+        out.push((name.to_owned(), pin));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_etc_java_link_targets_widen_the_read_dirs() {
+        let base = std::env::temp_dir().join(format!("af-etc-java-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("jdk");
+        fs::create_dir_all(home.join("conf/security")).unwrap();
+        fs::create_dir_all(home.join("lib/deep/er/still")).unwrap();
+        let link = |at: &str, to: &str| std::os::unix::fs::symlink(to, home.join(at)).unwrap();
+        link("conf/net.properties", "/etc/java-77-fixture/net.properties");
+        link(
+            "conf/security/java.security",
+            "/etc/java-77-fixture/security/java.security",
+        );
+        // A relative link that climbs to `/` from `home/lib`.
+        let up = "../".repeat(home.join("lib").components().count() - 1);
+        link("lib/jvm.cfg", &format!("{up}etc/java-88-fixture/jvm.cfg"));
+        link("conf/logging.properties", "/root/.ssh/id_rsa");
+        link("conf/sound.properties", "/etc/javafoo/x");
+        link("conf/swing.properties", "/etc/java-/x");
+        link("lib/deep/er/still/x", "/etc/java-99-too-deep/x");
+        let want = vec![
+            PathBuf::from("/etc/java-77-fixture"),
+            PathBuf::from("/etc/java-88-fixture"),
+        ];
+        assert_eq!(etc_java_targets(&home), want);
+        // Missing entries never reach the read dirs.
+        assert_eq!(read_dirs("java", &home), vec![home.clone()]);
+        assert_eq!(read_dirs("android-sdk", &home), vec![home.clone()]);
+        assert!(is_etc_java(Path::new("/etc/java-21-openjdk")));
+        assert!(!is_etc_java(Path::new("/etc/java-21-openjdk/security")));
+        assert!(!is_etc_java(Path::new("/etc/ssl")));
+        let _ = fs::remove_dir_all(&base);
+    }
 }
