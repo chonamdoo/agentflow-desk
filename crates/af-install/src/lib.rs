@@ -24,6 +24,8 @@ pub mod state_root;
 pub mod status;
 pub mod target;
 pub mod toolchain;
+pub mod uninstall;
+pub mod v1;
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

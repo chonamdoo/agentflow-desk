@@ -104,13 +104,21 @@ pub struct Journal {
     pub committed: bool,
     pub started: String,
     pub steps: Vec<Step>,
+    /// `kind: "uninstall"` (§32.x feat/1b-uninstall-v1): the intent of an
+    /// uninstall; absent = an install.
+    pub uninstall: bool,
 }
 
 impl Journal {
     pub fn parse(bytes: &[u8]) -> Result<Journal, String> {
         let value: Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
         let map = value.as_object().ok_or("not a JSON object")?;
-        exact_keys(map, &["generation", "state", "started", "steps"], &[])?;
+        exact_keys(map, &["generation", "state", "started", "steps"], &["kind"])?;
+        let uninstall = match map.get("kind").map(Value::as_str) {
+            None => false,
+            Some(Some("uninstall")) => true,
+            Some(_) => return Err("`kind` is not uninstall".to_owned()),
+        };
         let committed = match map["state"].as_str() {
             Some("committed") => true,
             Some("started") => false,
@@ -156,6 +164,7 @@ impl Journal {
             committed,
             started,
             steps,
+            uninstall,
         })
     }
 
@@ -167,12 +176,16 @@ impl Journal {
                 |s| json!({"path": s.path, "old_digest": s.old_digest, "new_digest": s.new_digest}),
             )
             .collect();
-        json!({
+        let mut value = json!({
             "generation": self.generation,
             "state": if self.committed { "committed" } else { "started" },
             "started": self.started,
             "steps": steps,
-        })
+        });
+        if self.uninstall {
+            value["kind"] = json!("uninstall");
+        }
+        value
     }
 
     /// The digests a resumed install accepts for `path` as its own: the
@@ -217,9 +230,21 @@ mod tests {
         );
         let journal = Journal::parse(ok.as_bytes()).unwrap();
         assert_eq!(journal.accepted("p"), vec![None, Some(d.clone())]);
+        assert!(!journal.uninstall);
+        let uninstall = Journal::parse(
+            br#"{"generation":2,"state":"started","started":"t","steps":[],"kind":"uninstall"}"#,
+        )
+        .unwrap();
+        assert!(uninstall.uninstall);
+        assert_eq!(
+            Journal::parse(&serde_json::to_vec(&uninstall.to_value()).unwrap()).unwrap(),
+            uninstall
+        );
         for bad in [
             r#"{"generation":1,"state":"started","started":"t","steps":[{"path":"p"}]}"#.to_owned(),
             r#"{"generation":1,"state":"maybe","started":"t","steps":[]}"#.to_owned(),
+            r#"{"generation":1,"state":"started","started":"t","steps":[],"kind":"install"}"#
+                .to_owned(),
             format!(
                 r#"{{"generation":1,"state":"started","started":"t","steps":[{{"path":"p","old_digest":7,"new_digest":"{d}"}}]}}"#
             ),

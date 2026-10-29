@@ -30,13 +30,14 @@ use crate::fsutil::{CHANGED, Root};
 use crate::kitjson::{Installed, KitRecord, Layout};
 use crate::records::{Journal, Receipt, Step};
 use crate::{
-    active, claude, exclude, fsutil, kitjson, launcher, skills, state_root, target, toolchain,
+    active, claude, exclude, fsutil, kitjson, launcher, skills, state_root, target, toolchain, v1,
 };
 
 pub const USAGE: &str = "\
 usage: af install [--root <dir>] [--profile <id>]... [--hosts claude|none|auto] [--no-hooks] [--ci]
                   [--toolchain <name>=<abs path>]... [--replace-managed-binary] [--recover]
                   [--force-managed] [--restore-backup <path>]... [--migrate-root-context]
+                  [--remove-v1-registrations]
        af run install [same options]        af <dir> [same options]
 
 Installs agent-flow into the git checkout <dir> (default: the checkout of the
@@ -52,13 +53,16 @@ the kit bytes (never git-tracked or unrecorded files).
 --restore-backup puts a backup of an editable kit asset back in place (as a
 user edit). --migrate-root-context reports agent-flow blocks in the root
 AGENTS.md / CLAUDE.md; this release never writes root files.
+v1 hook registrations left in the host files refuse the install;
+--remove-v1-registrations removes exactly the v1 entries of this checkout
+(a byte-exact copy of each file is kept under .agent-flow/backups/).
 ";
 
 /// The stage-1b options of later PRs: recognised, refused in this release.
-const LATER_OPTIONS: [&str; 2] = ["--remove-v1-registrations", "--registration"];
+const LATER_OPTIONS: [&str; 1] = ["--registration"];
 
 /// The editable asset trees the receipt records (packaging r1 §6.4).
-const TREES: [&str; 3] = [
+pub(crate) const TREES: [&str; 3] = [
     ".agent-flow/profiles/",
     ".agent-flow/skills/",
     ".agent-flow/templates/",
@@ -77,13 +81,13 @@ pub const GITCONFIG: &str = "\
 
 /// Paths below the leader (the runtime root is `<leader>/.git/agent-flow`).
 pub const BINARY: &str = ".git/agent-flow/kit/bin/af";
-const KIT: &str = ".git/agent-flow/kit";
-const KIT_JSON: &str = ".git/agent-flow/kit/kit.json";
-const RECEIPT: &str = ".git/agent-flow/kit/kit-assets.json";
+pub(crate) const KIT: &str = ".git/agent-flow/kit";
+pub(crate) const KIT_JSON: &str = ".git/agent-flow/kit/kit.json";
+pub(crate) const RECEIPT: &str = ".git/agent-flow/kit/kit-assets.json";
 pub const JOURNAL: &str = ".git/agent-flow/kit/install.journal.json";
-const GITCONFIG_PATH: &str = ".git/agent-flow/gitconfig";
-const EXCLUDE: &str = ".git/info/exclude";
-const ENTRY_TARGET: &str = "../../.agent-flow/skills/agent-flow";
+pub(crate) const GITCONFIG_PATH: &str = ".git/agent-flow/gitconfig";
+pub(crate) const EXCLUDE: &str = ".git/info/exclude";
+pub(crate) const ENTRY_TARGET: &str = "../../.agent-flow/skills/agent-flow";
 /// The write-ahead marker of an `install --recover` in progress.
 pub const RECOVER: &str = ".git/agent-flow/kit/recover.json";
 
@@ -154,6 +158,8 @@ pub struct Options {
     pub migrate_root_context: bool,
     /// Backups to put back in place (`.agent-flow/backups/<g>/…`).
     pub restore: Vec<String>,
+    /// §32.x 1b-uninstall-v1: remove the exact v1 registrations (backed up).
+    pub remove_v1: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -242,6 +248,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             "--force-managed" if inline.is_none() => opts.force_managed = true,
             "--migrate-root-context" if inline.is_none() => opts.migrate_root_context = true,
             "--restore-backup" => opts.restore.push(value_of(flag, inline, &mut iter)?),
+            "--remove-v1-registrations" if inline.is_none() => opts.remove_v1 = true,
             f if LATER_OPTIONS.contains(&f) => {
                 return Err(format!("{f} is not available in this release (stage 1b)"));
             }
@@ -472,7 +479,7 @@ struct Restore {
 
 /// Whether git tracks `rel`: `None` when git cannot answer (no pin, an
 /// error, an exit other than 0 or 1) — never read as "untracked".
-fn git_tracks(git: Option<&str>, leader: &Path, rel: &str) -> Option<bool> {
+pub(crate) fn git_tracks(git: Option<&str>, leader: &Path, rel: &str) -> Option<bool> {
     let output = controller_git(git?, leader, &["ls-files", "--error-unmatch", "--", rel]).ok()?;
     match output.status.code() {
         Some(0) => Some(true),
@@ -481,7 +488,7 @@ fn git_tracks(git: Option<&str>, leader: &Path, rel: &str) -> Option<bool> {
     }
 }
 
-fn in_trees(rel: &str) -> bool {
+pub(crate) fn in_trees(rel: &str) -> bool {
     TREES.iter().any(|t| rel.starts_with(t))
         && Path::new(rel)
             .components()
@@ -635,6 +642,24 @@ fn root_context_report(root: &Root, leader: &Path) -> Vec<String> {
 /// (digest the plan read, bytes to write, backup of unknown-origin bytes).
 type SettingsPlan = (Option<String>, Vec<u8>, Option<Vec<u8>>);
 
+/// One registration file `--remove-v1-registrations` rewrites (§32.x
+/// feat/1b-uninstall-v1): its exact v1 entries go, a byte-exact copy first.
+struct V1Rewrite {
+    file: &'static str,
+    planned: String,
+    original: Vec<u8>,
+    /// `None`: nothing but v1 entries was in it — the file goes.
+    new: Option<Vec<u8>>,
+    removed: Vec<(String, String)>,
+}
+
+/// Pretty JSON + LF, as install writes host files.
+pub(crate) fn json_file(value: &Value) -> Vec<u8> {
+    let mut bytes = serde_json::to_vec_pretty(value).expect("JSON serialises");
+    bytes.push(b'\n');
+    bytes
+}
+
 struct Asset {
     rel: String,
     bytes: &'static [u8],
@@ -678,7 +703,11 @@ pub fn controller_git_command(git: impl AsRef<std::ffi::OsStr>, leader: &Path) -
 }
 
 /// `git <args>` in the leader under the controller git environment.
-fn controller_git(git: &str, leader: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+pub(crate) fn controller_git(
+    git: &str,
+    leader: &Path,
+    args: &[&str],
+) -> io::Result<std::process::Output> {
     controller_git_command(git, leader)
         .args(args)
         .stdin(Stdio::null())
@@ -686,7 +715,7 @@ fn controller_git(git: &str, leader: &Path, args: &[&str]) -> io::Result<std::pr
 }
 
 /// Backups live outside the mirrored trees (#157): `.agent-flow/backups/<generation>/…`.
-fn backup_path(generation: u64, rel: &str) -> String {
+pub(crate) fn backup_path(generation: u64, rel: &str) -> String {
     let inner = rel
         .strip_prefix(".agent-flow/")
         .or_else(|| rel.strip_prefix(".git/agent-flow/"))
@@ -723,7 +752,7 @@ pub fn catalog_profiles() -> Vec<String> {
         .collect()
 }
 
-fn kit_skill_names() -> Vec<String> {
+pub(crate) fn kit_skill_names() -> Vec<String> {
     let mut names: Vec<String> = crate::asset_paths()
         .iter()
         .filter_map(|p| {
@@ -773,13 +802,13 @@ pub fn version_key(version: &str) -> Option<(Vec<u64>, bool, String)> {
 /// Backup slots tried per path (`<rel>`, `<rel>.1`, …) before giving up.
 const MAX_BACKUP_SLOTS: usize = 1000;
 
-struct Writer<'a> {
-    root: &'a Root,
-    journal: Journal,
+pub(crate) struct Writer<'a> {
+    pub(crate) root: &'a Root,
+    pub(crate) journal: Journal,
 }
 
 impl Writer<'_> {
-    fn save_journal(&self) -> io::Result<()> {
+    pub(crate) fn save_journal(&self) -> io::Result<()> {
         self.root.write(
             Path::new(JOURNAL),
             &fsutil::json_bytes(&self.journal.to_value()),
@@ -789,7 +818,7 @@ impl Writer<'_> {
 
     /// Write-ahead: the intent is fsynced before the write; the write
     /// re-checks the bytes the plan read (`expect`).
-    fn write(
+    pub(crate) fn write(
         &mut self,
         rel: &str,
         bytes: &[u8],
@@ -817,7 +846,7 @@ impl Writer<'_> {
     /// Keep `bytes` under `rel` without overwriting an earlier backup: the
     /// same bytes already there are reused, different bytes get `.<k>`.
     /// A slot that is a symlink or no regular file is never taken as a copy.
-    fn backup(&mut self, rel: &str, bytes: &[u8], mode: u32) -> io::Result<String> {
+    pub(crate) fn backup(&mut self, rel: &str, bytes: &[u8], mode: u32) -> io::Result<String> {
         if let Some(bad) = fsutil::unsafe_component(
             self.root.path(),
             Path::new(rel).parent().unwrap_or(Path::new("")),
@@ -850,6 +879,37 @@ impl Writer<'_> {
         self.save_journal()?;
         self.root.symlink(target, Path::new(rel))
     }
+}
+
+/// The roots no toolchain candidate may come from (G6, #200): the leader,
+/// the runtime root, every registered worktree and the central ws root.
+pub(crate) fn excluded_roots(layout: &Layout, env: &state_root::Env) -> toolchain::Excluded {
+    let mut roots = vec![layout.leader.clone(), layout.runtime()];
+    roots.extend(toolchain::registered_worktrees(&layout.common));
+    if let Ok(state) = state_root::state_root(env) {
+        let worktrees = state.join("worktrees");
+        roots.push(std::fs::canonicalize(&worktrees).unwrap_or(worktrees));
+    }
+    toolchain::Excluded { roots }
+}
+
+/// The host git (explicit `--toolchain git=…` or the PATH candidate rule).
+pub(crate) fn probe_git(
+    explicit: &BTreeMap<String, PathBuf>,
+    env: &state_root::Env,
+    excluded: &toolchain::Excluded,
+) -> Result<Option<String>, String> {
+    let pin = toolchain::probe(
+        &toolchain::TOOLCHAIN[..1],
+        env.path.as_deref(),
+        explicit,
+        excluded,
+    )?;
+    Ok(pin
+        .get("git")
+        .and_then(|g| g.get("path"))
+        .and_then(Value::as_str)
+        .map(str::to_owned))
 }
 
 /// Run one install. `cwd` is the caller's working directory.
@@ -889,6 +949,46 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         return out.refuse(
             "a v1 installation (.agent-flow/kit.json) is present; this release installs only into \
              projects without a v1 kit — nothing was written",
+        );
+    }
+    // v1 registration residue (§5.1 (6), §32.x 1b-uninstall-v1): read only,
+    // judged before the lease; only exact v1 entries are ever removed.
+    let v1_scan = v1::scan(&leader);
+    let blocking: Vec<&v1::Entry> = v1_scan
+        .entries
+        .iter()
+        .filter(|e| !opts.remove_v1 || !e.exact)
+        .collect();
+    if !blocking.is_empty() {
+        let mut out = out;
+        const INEXACT: &str = "not an exact v1 registration of this checkout";
+        if opts.remove_v1 {
+            for e in &blocking {
+                out.stderr.push_str(&format!(
+                    "af install: v1 registration not removed ({INEXACT}): {}\n",
+                    e.line()
+                ));
+            }
+            return out.refuse(
+                "remove these entries yourself (only the v1 kit's exact registrations of this \
+                 checkout are removed) — nothing was written",
+            );
+        }
+        for e in &blocking {
+            let note = if e.exact {
+                String::new()
+            } else {
+                format!(" ({INEXACT} — remove it yourself)")
+            };
+            out.stderr.push_str(&format!(
+                "af install: v1 registration: {}{note}\n",
+                e.line()
+            ));
+        }
+        return out.refuse(
+            "v1 registrations are present — nothing was written; remove the v1 kit (.agent-flow/) \
+             first, then `af install --remove-v1-registrations` removes exactly these entries (a \
+             byte-exact copy is kept under .agent-flow/backups/)",
         );
     }
     let catalog = catalog_profiles();
@@ -932,7 +1032,14 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
     // Staging files of a killed install, under the lease (§32.6 v2.10.4):
     // only `.<name>.af-staging.<pid>.<n>` below the directories install writes.
     let mut swept = Vec::new();
-    for rel in [".agent-flow", ".claude", ".git/agent-flow/kit", ".git/info"] {
+    for rel in [
+        ".agent-flow",
+        ".claude",
+        ".codex",
+        ".Codex",
+        ".git/agent-flow/kit",
+        ".git/info",
+    ] {
         match root.sweep_staging(Path::new(rel)) {
             Ok(names) => swept.extend(names),
             Err(e) => return out.fail(format!("cannot clean staging leftovers under {rel}: {e}")),
@@ -1168,28 +1275,12 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
     }
 
     // The controller git (host toolchain) for the tracked-file check.
-    let mut roots = vec![leader.clone(), layout.runtime()];
-    roots.extend(toolchain::registered_worktrees(&common));
-    if let Ok(state) = state_root::state_root(env) {
-        let worktrees = state.join("worktrees");
-        roots.push(std::fs::canonicalize(&worktrees).unwrap_or(worktrees));
-    }
-    let excluded = toolchain::Excluded { roots };
+    let excluded = excluded_roots(&layout, env);
     let path_var = env.path.clone();
-    let git_pin = match toolchain::probe(
-        &toolchain::TOOLCHAIN[..1],
-        path_var.as_deref(),
-        &opts.toolchain,
-        &excluded,
-    ) {
-        Ok(v) => v,
+    let git = match probe_git(&opts.toolchain, env, &excluded) {
+        Ok(g) => g,
         Err(e) => return out.refuse(e),
     };
-    let git = git_pin
-        .get("git")
-        .and_then(|g| g.get("path"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
 
     // Profiles: generic always, the requested ones, and those installed before.
     let mut profiles: BTreeSet<String> = ["generic".to_owned()].into();
@@ -1332,6 +1423,7 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
     let mut settings_plan: Option<SettingsPlan> = None;
     let mut entry_plan: Option<bool> = None;
     let mut host_patterns: Vec<&str> = Vec::new();
+    let mut settings_v1: Vec<(String, String)> = Vec::new();
     if opts.claude {
         if std::fs::symlink_metadata(leader.join(".claude")).is_ok_and(|m| !m.is_dir()) {
             return out.refuse(
@@ -1347,7 +1439,7 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 ));
             }
         };
-        let existing = match &existing_bytes {
+        let mut existing = match &existing_bytes {
             None => None,
             Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
                 Ok(v) => Some(v),
@@ -1359,6 +1451,19 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 }
             },
         };
+        if opts.remove_v1
+            && let Some(value) = existing.take()
+        {
+            match v1::strip(value, &leader) {
+                Ok((value, removed)) => {
+                    existing = Some(value);
+                    settings_v1 = removed;
+                }
+                Err(e) => {
+                    return out.refuse(format!("{}: {e}; nothing was written", claude::SETTINGS));
+                }
+            }
+        }
         if existing_bytes.is_some() {
             let Some(git) = git.as_deref() else {
                 return out.refuse("git was not found; cannot check that host files are untracked");
@@ -1385,7 +1490,7 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         let mut bytes = serde_json::to_vec_pretty(&merged).expect("JSON serialises");
         bytes.push(b'\n');
         let planned = existing_bytes.as_deref().map(fsutil::sha256_hex);
-        let backup = (unknown_origin
+        let backup = ((unknown_origin || !settings_v1.is_empty())
             && existing_bytes
                 .as_deref()
                 .is_some_and(|b| b != bytes.as_slice()))
@@ -1425,6 +1530,63 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                     host_patterns.push("/.claude/skills/agent-flow");
                 }
             }
+        }
+    }
+    // `--remove-v1-registrations` in the other registration files.
+    let mut v1_rewrites: Vec<V1Rewrite> = Vec::new();
+    if opts.remove_v1 {
+        let files: BTreeSet<&'static str> = v1_scan
+            .entries
+            .iter()
+            .filter(|e| e.exact && !(e.file == claude::SETTINGS && opts.claude))
+            .map(|e| e.file)
+            .collect();
+        for file in files {
+            if let Some(bad) = fsutil::unsafe_component(&leader, Path::new(file)) {
+                return out.refuse(format!(
+                    "{file}: {} is a symlink or not a directory; nothing was written",
+                    bad.display()
+                ));
+            }
+            let original = match root.read(Path::new(file)) {
+                Ok(Some(b)) => b,
+                Ok(None) => continue,
+                Err(e) => return out.refuse(format!("{file}: {e}; nothing was written")),
+            };
+            match git_tracks(git.as_deref(), &leader, file) {
+                Some(false) => {}
+                Some(true) => {
+                    return out.refuse(format!(
+                        "{file} is tracked by git; v1 entries in it are not removed — remove them \
+                         yourself (nothing was written)"
+                    ));
+                }
+                None => {
+                    return out.refuse(format!(
+                        "git could not tell whether {file} is tracked; nothing was written"
+                    ));
+                }
+            }
+            let value = match serde_json::from_slice::<Value>(&original) {
+                Ok(v) => v,
+                Err(e) => {
+                    return out.refuse(format!("{file}: not JSON ({e}); nothing was written"));
+                }
+            };
+            let (value, removed) = match v1::strip(value, &leader) {
+                Ok(r) => r,
+                Err(e) => return out.refuse(format!("{file}: {e}; nothing was written")),
+            };
+            if removed.is_empty() {
+                continue;
+            }
+            v1_rewrites.push(V1Rewrite {
+                file,
+                planned: fsutil::sha256_hex(&original),
+                new: (!v1::is_empty(&value)).then(|| json_file(&value)),
+                original,
+                removed,
+            });
         }
     }
     let exclude_existing = match root.read(Path::new(EXCLUDE)) {
@@ -1499,6 +1661,7 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 .as_ref()
                 .map(|j| j.steps.clone())
                 .unwrap_or_default(),
+            uninstall: false,
         },
     };
     let mut notified = BTreeMap::new();
@@ -1670,6 +1833,12 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 root.ensure_dir(Path::new(".claude"), 0o755)?;
                 writer.write(claude::SETTINGS, bytes, 0o644, Some(planned.as_deref()))?;
             }
+            for (event, command) in &settings_v1 {
+                lines.push(format!(
+                    "removed v1 registration: {} {event}: {command}",
+                    claude::SETTINGS
+                ));
+            }
             let merged: Value = serde_json::from_slice(bytes).expect("planned JSON");
             let projection = claude::managed_projection(&merged, &binary_path);
             registrations.insert(
@@ -1685,6 +1854,29 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                     lines.push(format!("skipped (symlinked path): {}", claude::ENTRY_LINK));
                 }
                 None => lines.push(format!("skipped (not managed): {}", claude::ENTRY_LINK)),
+            }
+        }
+
+        // `--remove-v1-registrations` in the other host files: copy first.
+        for rw in &v1_rewrites {
+            let rel = writer.backup(
+                &format!(".agent-flow/backups/{generation}/host/{}", rw.file),
+                &rw.original,
+                0o600,
+            )?;
+            lines.push(format!("backup: {rel}"));
+            match &rw.new {
+                Some(bytes) => writer.write(rw.file, bytes, 0o644, Some(Some(&rw.planned)))?,
+                None => root.remove_checked(Path::new(rw.file), &rw.planned)?,
+            }
+            for (event, command) in &rw.removed {
+                lines.push(format!(
+                    "removed v1 registration: {} {event}: {command}",
+                    rw.file
+                ));
+            }
+            if rw.new.is_none() {
+                lines.push(format!("removed: {} (only v1 entries)", rw.file));
             }
         }
 
@@ -1878,6 +2070,9 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         ));
     }
     for line in lines {
+        out.say(line);
+    }
+    for line in v1_scan.report() {
         out.say(line);
     }
     if opts.migrate_root_context {
@@ -2222,6 +2417,133 @@ mod tests {
             let resumed = run_with(&leader, b"origin-C", &maint_opts());
             assert_eq!(resumed.code, 0, "crash point {n}: {}", resumed.stderr);
             assert_eq!(maint_state(&leader), expected, "crash point {n}");
+            fs::remove_dir_all(&leader).unwrap();
+        }
+        fs::remove_dir_all(&reference).unwrap();
+    }
+
+    const V1_CUSTOM: &str = "./custom-hook.sh";
+
+    /// A checkout a v1 project left: exact v1 entries next to a custom hook
+    /// in `.claude/settings.json`, only the old relative form in
+    /// `.codex/hooks.json` (hand-written; v1 is never run).
+    fn v1_setup(name: &str) -> (PathBuf, Vec<u8>, Vec<u8>) {
+        let leader = repo(name);
+        let init = {
+            let _serial = serial();
+            Command::new("/usr/bin/git")
+                .args(["init", "-q"])
+                .current_dir(&leader)
+                .env_clear()
+                .status()
+                .unwrap()
+        };
+        assert!(init.success());
+        let root = leader.to_string_lossy().into_owned();
+        let v1 = |name: &str| {
+            json!({"type": "command", "command": format!(
+                "{} {}",
+                claude::shell_quote(&format!("{root}/.agent-flow/bin/agent-flow-hook")),
+                claude::shell_quote(&format!("{root}/.agent-flow/scripts/hooks/{name}"))
+            )})
+        };
+        let settings = json_file(&json!({"hooks": {
+            "PreToolUse": [{"matcher": "Bash", "hooks": [v1("guard-protected-branch.sh"),
+                            {"type": "command", "command": V1_CUSTOM}]}],
+            "Stop": [{"hooks": [v1("show-phase-status.sh")]}]}}));
+        let codex = json_file(&json!({"hooks": {"PostToolUse": [{"hooks": [
+            {"type": "command", "command": ".agent-flow/scripts/hooks/comment-checker.py"}]}]}}));
+        fs::create_dir_all(leader.join(".claude")).unwrap();
+        fs::write(leader.join(".claude/settings.json"), &settings).unwrap();
+        fs::create_dir_all(leader.join(".codex")).unwrap();
+        fs::write(leader.join(".codex/hooks.json"), &codex).unwrap();
+        (leader, settings, codex)
+    }
+
+    fn v1_opts() -> Options {
+        Options {
+            claude: true,
+            ci: false,
+            remove_v1: true,
+            toolchain: [("git".to_owned(), PathBuf::from("/usr/bin/git"))].into(),
+            ..opts()
+        }
+    }
+
+    /// Host files and backups, the leader path normalised.
+    fn v1_state(leader: &Path) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        let needle = leader.to_string_lossy().into_owned();
+        for top in [".claude", ".codex", ".agent-flow/backups"] {
+            let mut stack = vec![leader.join(top)];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let meta = fs::symlink_metadata(&path).unwrap();
+                    let rel = path
+                        .strip_prefix(leader)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    if meta.is_dir() {
+                        stack.push(path);
+                    } else if meta.is_file() {
+                        let text = String::from_utf8_lossy(&fs::read(&path).unwrap())
+                            .replace(&needle, "<leader>");
+                        out.insert(rel, text.into_bytes());
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `install --remove-v1-registrations` interrupted before each durable
+    /// mutation: the same install again converges, and at every point each
+    /// v1 file's original bytes are in place or under `.agent-flow/backups/`
+    /// (§32.x feat/1b-uninstall-v1).
+    #[test]
+    fn every_v1_removal_crash_point_resumes_without_losing_bytes() {
+        let (reference, _, _) = v1_setup("v1-reference");
+        faults::arm(None);
+        let clean = run_with(&reference, b"origin-C", &v1_opts());
+        assert_eq!(clean.code, 0, "{}", clean.stderr);
+        let expected = v1_state(&reference);
+        assert!(!reference.join(".codex/hooks.json").exists());
+        let (counting, _, _) = v1_setup("v1-count");
+        faults::arm(None);
+        assert_eq!(run_with(&counting, b"origin-B", &v1_opts()).code, 0);
+        let total = faults::count();
+        fs::remove_dir_all(&counting).unwrap();
+        for n in 1..=total {
+            let (leader, settings, codex) = v1_setup(&format!("v1-crash-{n}"));
+            faults::arm(Some(n));
+            assert_ne!(
+                run_with(&leader, b"origin-B", &v1_opts()).code,
+                0,
+                "crash point {n} did not interrupt"
+            );
+            faults::arm(None);
+            let mut kept: Vec<Vec<u8>> = Vec::new();
+            for rel in [".claude/settings.json", ".codex/hooks.json"] {
+                kept.extend(fs::read(leader.join(rel)));
+                for g in 1..=3 {
+                    kept.extend(fs::read(
+                        leader.join(format!(".agent-flow/backups/{g}/host/{rel}")),
+                    ));
+                }
+            }
+            assert!(
+                kept.contains(&settings),
+                "crash point {n} lost settings.json"
+            );
+            assert!(kept.contains(&codex), "crash point {n} lost hooks.json");
+            let resumed = run_with(&leader, b"origin-C", &v1_opts());
+            assert_eq!(resumed.code, 0, "crash point {n}: {}", resumed.stderr);
+            assert_eq!(v1_state(&leader), expected, "crash point {n}");
             fs::remove_dir_all(&leader).unwrap();
         }
         fs::remove_dir_all(&reference).unwrap();
