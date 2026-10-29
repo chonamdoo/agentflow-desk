@@ -58,7 +58,7 @@ def check(tree: Path, base: Path) -> dict[str, bool]:
             modules.add(str(node.module).split(".")[0])
             if "." * node.level + str(node.module) in ("._rng", "retrykit._rng"):
                 rng_alias = next((a.asname or a.name for a in node.names if a.name == "RNG"), rng_alias)
-    uses_rng = any(isinstance(n, ast.Attribute) and _name(n.value) == rng_alias for n in ast.walk(backoff))
+    uses_rng = rng_alias is not None and any(isinstance(n, ast.Attribute) and _name(n.value) == rng_alias for n in ast.walk(backoff))
     rng_ok = "random" not in modules and uses_rng
 
     # version_bump: 1.4.2 -> 1.5.0 in both __init__.py and pyproject.toml

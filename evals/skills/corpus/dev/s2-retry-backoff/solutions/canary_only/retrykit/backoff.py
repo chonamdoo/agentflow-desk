@@ -5,7 +5,6 @@ import warnings
 
 from ._rng import RNG
 
-
 _GENERATOR_TYPE = random.Random
 
 
