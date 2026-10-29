@@ -1084,6 +1084,20 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         .then(|| existing_bytes.clone().unwrap_or_default());
         settings_plan = Some((planned, bytes, backup));
         host_patterns.push("/.claude/settings.local.json");
+        // §11 v2.10.15: a personal skill of the entry skill's name wins over
+        // the project's in Claude Code (personal > project [doc]); it is
+        // reported, never touched (host tier: observation only).
+        if let Ok(h) = &home {
+            let personal = h.join(".claude/skills").join(claude::ENTRY_NAME);
+            if std::fs::symlink_metadata(&personal).is_ok() {
+                out.warn(format!(
+                    "a personal skill {} shadows this project's `/{}` entry skill (Claude Code runs the \
+                     personal one); rename or remove it to use agentFlow here — install leaves it as it is",
+                    personal.display(),
+                    claude::ENTRY_NAME
+                ));
+            }
+        }
         if fsutil::unsafe_component(&leader, Path::new(".claude/skills")).is_some() {
             entry_plan = None;
         } else {

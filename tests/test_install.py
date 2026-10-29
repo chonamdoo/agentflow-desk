@@ -1093,3 +1093,20 @@ def test_missing_installation_message_names_the_team_min_version(af_bin: Path, t
     told = ih.run(af_bin, "start", "--composition", "core-stage1", cwd=leader, home=home)
     assert told.returncode == 2 and "the team requires kit >= 2.0.0-alpha.0" in told.stderr, told.stderr
     assert ih.tree_state(leader) == before and not (leader / ".git" / "agent-flow").exists()
+
+
+def test_a_personal_skill_with_the_entry_skill_name_is_reported_and_left_alone(af_bin: Path, tmp_path: Path):
+    """원장 #228 — 유지(host 디렉터리의 외부 스킬은 관측·표시만) — 설계 §11 v2.10.15(진입 스킬 이름 `agent-flow`): Claude Code는 같은 이름이면 personal `~/.claude/skills/`가 project보다 우선하고 충돌을 알리지 않으므로 `[doc]`, install은 personal 위치에 `agent-flow` 스킬이 있으면 그 경로를 이름 붙여 경고하고(rc 0) 그 파일의 바이트는 그대로 둔다; 없으면 경고도 없다."""
+    leader = ih.make_repo(tmp_path / "leader")
+    home = tmp_path / "home"
+    home.mkdir()
+    quiet = ih.ok_install(af_bin, leader, home)
+    assert "shadows this project" not in quiet.stderr
+    personal = home / ".claude" / "skills" / "agent-flow" / "SKILL.md"
+    personal.parent.mkdir(parents=True)
+    personal.write_text("---\nname: agent-flow\ndescription: v1 leftover\n---\nold\n", encoding="utf-8")
+    before = personal.read_bytes()
+    told = ih.ok_install(af_bin, leader, home)
+    assert f"a personal skill {personal.parent} shadows this project's `/agent-flow` entry skill" in told.stderr
+    assert personal.read_bytes() == before
+    assert (leader / ".claude" / "skills" / "agent-flow").is_symlink()

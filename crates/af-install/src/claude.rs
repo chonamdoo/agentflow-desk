@@ -12,6 +12,8 @@ use std::path::Path;
 use serde_json::{Map, Value, json};
 
 pub const SETTINGS: &str = ".claude/settings.local.json";
+/// The entry skill's name (`/agent-flow`).
+pub const ENTRY_NAME: &str = "agent-flow";
 pub const ENTRY_LINK: &str = ".claude/skills/agent-flow";
 
 pub struct ManagedHook {
