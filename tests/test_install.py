@@ -516,7 +516,8 @@ def test_install_help_writes_nothing_and_unknown_args_are_rejected(af_bin: Path,
         assert result.stdout.startswith("usage: af install")
         assert ih.tree_state(leader) == before
     for args in (("--bogus",), ("--profile",), ("--hosts",), ("--hosts", "vim"), ("--toolchain", "git"),
-                 ("--toolchain", "git=relative/git"), ("extra",), ("--force-managed",)):
+                 ("--toolchain", "git=relative/git"), ("extra",), ("--remove-v1-registrations",),
+                 ("--restore-backup",)):
         result = ih.install(af_bin, leader, home, *args)
         assert result.returncode == 2, (args, result.stdout)
         assert result.stdout == ""
@@ -1110,3 +1111,415 @@ def test_a_personal_skill_with_the_entry_skill_name_is_reported_and_left_alone(a
     assert f"a personal skill {personal.parent} shadows this project's `/agent-flow` entry skill" in told.stderr
     assert personal.read_bytes() == before
     assert (leader / ".claude" / "skills" / "agent-flow").is_symlink()
+
+
+# --- 1b install maintenance (design §32.x `feat/1b-install-maint`, §20.3 #2) ------
+
+RETIRED_SKILL = ".agent-flow/skills/retired-kit-skill/SKILL.md"
+RETIRED_TEMPLATE = ".agent-flow/templates/_shared/review/retired.md"
+ROOT_BLOCK = b"<!-- agent-flow:start -->\nRun `agent-flow status` first.\n<!-- agent-flow:end -->\n"
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _retire(leader: Path, rel: str, data: bytes, *, recorded: bytes | None = None) -> Path:
+    """An asset an older kit shipped and recorded (``recorded`` = the bytes it wrote; default ``data``)."""
+    path = leader / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    record = ih.receipt(leader)
+    record["files"][rel] = _sha(data if recorded is None else recorded)
+    _write_receipt(leader, record)
+    return path
+
+
+def _generation(leader: Path) -> int:
+    return ih.kit_json(leader)["generation"]
+
+
+def test_prune_removes_only_after_durable_byte_exact_backup(af_bin: Path, leader: Path, home: Path):
+    """원장 #181 — 변경(prune 부분 유지: 더는 배포하지 않는 receipt 소유 자산은 내구성 있는 바이트 정확 사본 뒤에만 지우고, 소유 불명·사용자 편집·기록 없는 파일은 지우지 않는다)."""
+    ih.ok_install(af_bin, leader, home)
+    owned_bytes = b"\xff\xfe retired kit skill \x00 not utf-8\n"
+    owned = _retire(leader, RETIRED_SKILL, owned_bytes)
+    template = _retire(leader, RETIRED_TEMPLATE, b"retired template\n")
+    edited = _retire(leader, ".agent-flow/skills/retired-edited/SKILL.md", b"# our notes on top\n",
+                     recorded=b"# what the kit wrote\n")
+    mine = leader / ".agent-flow" / "skills" / "our-own" / "SKILL.md"
+    mine.parent.mkdir(parents=True)
+    mine.write_bytes(b"# never recorded\n")
+    local = leader / ".agent-flow" / "profiles" / "generic.local.yaml"
+    local.write_bytes(b"id: generic\n")
+    gen = _generation(leader) + 1
+
+    result = ih.ok_install(af_bin, leader, home)
+    for rel, data in ((RETIRED_SKILL, owned_bytes), (RETIRED_TEMPLATE, b"retired template\n")):
+        inner = rel.removeprefix(".agent-flow/")
+        backup = f".agent-flow/backups/{gen}/{inner}"
+        assert f"pruned: {rel} (backup: {backup})" in result.stdout.splitlines(), result.stdout
+        assert (leader / backup).read_bytes() == data, "사본 없이 지웠다"
+        assert rel not in ih.receipt(leader)["files"]
+    assert not owned.exists() and not owned.parent.exists(), "빈 은퇴 디렉터리가 남았다"
+    assert not template.exists() and (leader / TEMPLATE).is_file()
+    assert edited.read_bytes() == b"# our notes on top\n", "사용자 편집을 지웠다"
+    assert result.stdout.count(f"kept (user-modified, no longer shipped): {edited.relative_to(leader)}") == 1
+    assert ".agent-flow/skills/retired-edited/SKILL.md" in ih.receipt(leader)["files"]
+    assert mine.read_bytes() == b"# never recorded\n" and local.read_bytes() == b"id: generic\n"
+
+    again = ih.ok_install(af_bin, leader, home)
+    assert "kept (user-modified" not in again.stdout, "같은 편집을 두 번 알렸다"
+    assert "pruned" not in again.stdout
+    assert edited.is_file() and mine.is_file()
+    assert (leader / ".agent-flow" / "backups").is_dir(), "백업을 지웠다"
+
+
+def test_prune_never_removes_before_identical_backup_is_on_disk(af_bin: Path, leader: Path, home: Path):
+    """원장 #106 — 유지(prune은 바이트가 같은 사본이 디스크에 있을 때만 원본을 지운다: 같은 사본은 재사용·한 벌만, 먼저 있던 다른 사본은 덮지 않는다; 사용자 custom workflow·조립 composition은 무손실)."""
+    ih.ok_install(af_bin, leader, home)
+    target = _retire(leader, RETIRED_TEMPLATE, b"kit template\n")
+    gen = _generation(leader) + 1
+    slot = leader / ".agent-flow" / "backups" / str(gen) / "templates" / "_shared" / "review" / "retired.md"
+    slot.parent.mkdir(parents=True)
+    slot.write_bytes(b"an older, different copy\n")
+    Path(f"{slot}.1").write_bytes(b"kit template\n")
+    workflow = leader / ".agent-flow" / "compositions" / "ours" / "1.yaml"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_bytes(b"id: ours\n")
+
+    result = ih.ok_install(af_bin, leader, home)
+    reused = Path(f"{slot}.1").relative_to(leader).as_posix()
+    assert f"pruned: {RETIRED_TEMPLATE} (backup: {reused})" in result.stdout.splitlines(), result.stdout
+    assert slot.read_bytes() == b"an older, different copy\n", "먼저 있던 사본을 덮었다"
+    assert Path(f"{slot}.1").read_bytes() == b"kit template\n"
+    assert not Path(f"{slot}.2").exists(), "같은 내용을 한 벌 더 남겼다"
+    assert not target.exists()
+    assert workflow.read_bytes() == b"id: ours\n"
+
+
+def test_prune_keeps_git_tracked_sources(af_bin: Path, leader: Path, home: Path):
+    """원장 #43 — 유지(managed 사본 정리는 git이 추적하는 파일을 지우지 않는다 — `--force-managed`에서도; 기록은 남아 다음 install이 다시 판정)."""
+    ih.ok_install(af_bin, leader, home)
+    tracked = _retire(leader, RETIRED_TEMPLATE, b"tracked retired template\n")
+    edited_tracked = _retire(leader, ".agent-flow/skills/retired-tracked/SKILL.md", b"# edited\n",
+                             recorded=b"# kit\n")
+    ih.git(leader, "add", "-f", str(tracked), str(edited_tracked))
+    ih.git(leader, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "track")
+    for args in ((), ("--force-managed",)):
+        result = ih.ok_install(af_bin, leader, home, *args)
+        assert f"prune deferred (tracked by git): {RETIRED_TEMPLATE}" in result.stdout.splitlines(), result.stdout
+        assert tracked.read_bytes() == b"tracked retired template\n"
+        assert edited_tracked.read_bytes() == b"# edited\n"
+        assert RETIRED_TEMPLATE in ih.receipt(leader)["files"]
+    assert ih.git(leader, "status", "--porcelain") == ""
+
+
+def test_prune_keeps_tracked_files_and_defers_on_git_error(af_bin: Path, leader: Path, home: Path, tmp_path: Path):
+    """원장 #266 — 유지(git이 답하지 못하면 prune은 삭제하지 않고 기록을 남겨 다음 install에서 다시 판정한다)."""
+    ih.ok_install(af_bin, leader, home, "--ci")
+    retired = _retire(leader, RETIRED_TEMPLATE, b"kit template\n")
+    real = shutil.which("git", path="/usr/bin:/bin")
+    fake = tmp_path / "fakegit" / "git"
+    fake.parent.mkdir()
+    fake.write_text(f'#!/bin/sh\nfor a in "$@"; do [ "$a" = ls-files ] && exit 128; done\nexec "{real}" "$@"\n')
+    fake.chmod(0o755)
+    result = ih.ok_install(af_bin, leader, home, "--ci", "--toolchain", f"git={fake}")
+    assert f"prune deferred (git could not answer): {RETIRED_TEMPLATE}" in result.stdout.splitlines(), result.stdout
+    assert retired.read_bytes() == b"kit template\n"
+    assert RETIRED_TEMPLATE in ih.receipt(leader)["files"]
+    result = ih.ok_install(af_bin, leader, home, "--ci", "--toolchain", f"git={real}")
+    assert any(line.startswith(f"pruned: {RETIRED_TEMPLATE} (backup: ") for line in result.stdout.splitlines())
+    assert not retired.exists()
+
+
+def test_force_managed_backs_up_user_edits_and_never_touches_tracked_or_unrecorded_files(
+        af_bin: Path, leader: Path, home: Path):
+    """원장 해당 없음 — §32.x `feat/1b-install-maint` `--force-managed`: receipt가 기록한 편집 자산의 사용자 편집만 백업 뒤 kit 바이트로(은퇴 자산은 백업 뒤 삭제); git 추적·기록 없는 파일·host custom 항목·root 문서·`installed_at`(#107)은 그대로."""
+    ih.ok_install(af_bin, leader, home)
+    installed_at = ih.kit_json(leader)["installed_at"]
+    skill = leader / SKILL_MD
+    shipped = skill.read_bytes()
+    skill.write_bytes(b"---\nname: agent-flow\n---\n# team rules\n")
+    generic = leader / GENERIC
+    generic.write_bytes(b"id: generic\n# tracked edit\n")
+    ih.git(leader, "add", "-f", GENERIC)
+    ih.git(leader, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "track generic")
+    retired = _retire(leader, ".agent-flow/skills/retired-edited/SKILL.md", b"# edited\n", recorded=b"# kit\n")
+    unrecorded = leader / ".agent-flow" / "local-skills" / "mine" / "SKILL.md"
+    unrecorded.parent.mkdir(parents=True)
+    unrecorded.write_bytes(b"# mine\n")
+    settings = ih.claude_settings(leader)
+    settings["permissions"] = {"allow": ["Bash(ls)"]}
+    (leader / ".claude" / "settings.local.json").write_text(json.dumps(settings))
+    (leader / "AGENTS.md").write_bytes(b"# rules\n" + ROOT_BLOCK)
+    gen = _generation(leader) + 1
+
+    result = ih.ok_install(af_bin, leader, home, "--force-managed")
+    lines = result.stdout.splitlines()
+    assert skill.read_bytes() == shipped
+    assert f"upgraded (--force-managed): {SKILL_MD}" in lines, result.stdout
+    backup = leader / ".agent-flow" / "backups" / str(gen) / "skills" / "agent-flow" / "SKILL.md"
+    assert backup.read_bytes() == b"---\nname: agent-flow\n---\n# team rules\n"
+    assert f"backup: {backup.relative_to(leader).as_posix()}" in lines
+    record = ih.receipt(leader)
+    assert record["files"][SKILL_MD] == _sha(shipped) and SKILL_MD not in record.get("notified", {})
+    assert generic.read_bytes() == b"id: generic\n# tracked edit\n"
+    assert f"kept (tracked by git; --force-managed does not overwrite it): {GENERIC}" in lines
+    assert not retired.exists()
+    assert any(line.startswith(f"pruned (--force-managed): {retired.relative_to(leader)} (backup: ")
+               for line in lines), result.stdout
+    assert unrecorded.read_bytes() == b"# mine\n"
+    assert ih.claude_settings(leader)["permissions"] == {"allow": ["Bash(ls)"]}
+    assert (leader / "AGENTS.md").read_bytes() == b"# rules\n" + ROOT_BLOCK
+    assert ih.kit_json(leader)["installed_at"] == installed_at
+
+
+def test_restore_backup_returns_bytes_as_a_user_edit_and_refuses_other_backups(
+        af_bin: Path, leader: Path, home: Path):
+    """원장 해당 없음 — §32.x `feat/1b-install-maint` 복구 동사 `install --restore-backup <path>`: 편집 자산 백업만 원래 경로로 되돌리고(현재 바이트는 먼저 백업) 기록은 세탁하지 않는다(사용자 편집으로 보존); 실행 자산·host·트리 밖 백업은 rc 2·쓰기 0."""
+    ih.ok_install(af_bin, leader, home)
+    template = leader / TEMPLATE
+    shipped = template.read_bytes()
+    template.write_bytes(b"# our review checklist\n")
+    gen = _generation(leader) + 1
+    ih.ok_install(af_bin, leader, home, "--force-managed")
+    backup = f".agent-flow/backups/{gen}/templates/_shared/review/correctness.md"
+    assert (leader / backup).read_bytes() == b"# our review checklist\n"
+
+    result = ih.ok_install(af_bin, leader, home, "--restore-backup", backup)
+    assert f"restored: {TEMPLATE} (from {backup}; kept as a user edit)" in result.stdout.splitlines(), result.stdout
+    assert template.read_bytes() == b"# our review checklist\n"
+    assert any(line.startswith("backup: ") for line in result.stdout.splitlines()), "현재 바이트를 사본 없이 덮었다"
+    assert ih.receipt(leader)["files"][TEMPLATE] == _sha(shipped), "복원 바이트를 기록으로 세탁했다"
+    again = ih.ok_install(af_bin, leader, home)
+    assert template.read_bytes() == b"# our review checklist\n"
+    assert "user-modified" not in again.stdout
+
+    retired = _retire(leader, RETIRED_TEMPLATE, b"retired template\n")
+    gen = _generation(leader) + 1
+    ih.ok_install(af_bin, leader, home)
+    assert not retired.exists()
+    pruned_copy = f".agent-flow/backups/{gen}/templates/_shared/review/retired.md"
+    result = ih.ok_install(af_bin, leader, home, "--restore-backup", pruned_copy)
+    assert f"restored: {RETIRED_TEMPLATE} (from {pruned_copy})" in result.stdout.splitlines(), result.stdout
+    assert retired.read_bytes() == b"retired template\n"
+    assert RETIRED_TEMPLATE not in ih.receipt(leader)["files"]
+    assert "pruned" not in ih.ok_install(af_bin, leader, home).stdout
+    assert retired.is_file()
+
+    kit_copy = leader / ".agent-flow" / "backups" / "1" / "kit" / "bin" / "af"
+    kit_copy.parent.mkdir(parents=True)
+    kit_copy.write_bytes(b"#!/bin/sh\necho not the kit\n")
+    host_copy = leader / ".agent-flow" / "backups" / "1" / "host" / ".claude" / "settings.local.json"
+    host_copy.parent.mkdir(parents=True)
+    host_copy.write_text("{}")
+    before = ih.tree_state(leader, skip=(".git/objects",))
+    for bad in (kit_copy.relative_to(leader).as_posix(), host_copy.relative_to(leader).as_posix(), GENERIC,
+                ".agent-flow/backups/1/templates/missing.md", "../outside.md",
+                f".agent-flow/backups/{gen}/../{gen}/templates/_shared/review/retired.md"):
+        refused = ih.install(af_bin, leader, home, "--restore-backup", bad)
+        assert refused.returncode == 2, (bad, refused.stdout, refused.stderr)
+        assert ih.tree_state(leader, skip=(".git/objects",)) == before, bad
+
+
+def test_install_preserves_root_context_bytes(af_bin: Path, tmp_path: Path, home: Path):
+    """원장 #168 — 유지(root 안내·인덱스는 만들지 않고, 재설치·`--force-managed`·`--migrate-root-context` 어느 것도 사용자 root 바이트를 바꾸지 않는다)."""
+    fresh = ih.make_repo(tmp_path / "fresh")
+    ih.ok_install(af_bin, fresh, home)
+    ih.ok_install(af_bin, fresh, home, "--migrate-root-context")
+    assert not (fresh / "AGENTS.md").exists() and not (fresh / "CLAUDE.md").exists()
+
+    leader = ih.make_repo(tmp_path / "leader")
+    agents = b"# Project rules\r\n\r\n" + ROOT_BLOCK + b"trailing \xe2\x80\x94 bytes"
+    claude = b"@AGENTS.md\n"
+    (leader / "AGENTS.md").write_bytes(agents)
+    (leader / "CLAUDE.md").write_bytes(claude)
+    for args in ((), (), ("--force-managed",), ("--migrate-root-context",),
+                 ("--migrate-root-context", "--force-managed")):
+        ih.ok_install(af_bin, leader, home, *args)
+        assert (leader / "AGENTS.md").read_bytes() == agents, args
+        assert (leader / "CLAUDE.md").read_bytes() == claude, args
+
+
+def test_unreadable_receipt_stops_root_write_and_reports(af_bin: Path, leader: Path, home: Path):
+    """원장 #172 — 유지(읽을 수 없거나 불명확한 receipt는 root 쓰기를 포함한 모든 쓰기를 멈추고 보고한다; tracked `.gitignore`는 쓰지 않는다)."""
+    ih.ok_install(af_bin, leader, home)
+    (leader / "AGENTS.md").write_bytes(b"# rules\n" + ROOT_BLOCK)
+    (ih.kit_dir(leader) / "kit-assets.json").write_text('{"version": 1, "generation": 1, "files": {"x": 5}}')
+    before = ih.tree_state(leader, skip=(".git/objects",))
+    for args in (("--migrate-root-context",), ("--migrate-root-context", "--force-managed")):
+        result = ih.install(af_bin, leader, home, *args)
+        assert result.returncode == 2, result.stdout
+        assert "kit-assets.json" in result.stderr and "--recover" in result.stderr
+        assert ih.tree_state(leader, skip=(".git/objects",)) == before
+    assert not (leader / ".gitignore").exists()
+
+
+def test_reinstall_preserves_root_with_unproven_ownership(af_bin: Path, leader: Path, home: Path, tmp_path: Path):
+    """원장 #184 — 유지(사용자 편집·소유 불명 블록은 보존하고 정리하지 못했다는 사실을 보고한다; v2는 root 바이트의 receipt가 없으므로 모든 블록이 소유 불명) · 원장 #189 — 유지(사용자 import·index 보존, root 생성 의무 없음)."""
+    agents = b"# Project\n@docs/index.md\n" + ROOT_BLOCK.replace(b"first", b"first (we edited this)") + b"tail\n"
+    (leader / "AGENTS.md").write_bytes(agents)
+    shared = tmp_path / "shared-rules.md"
+    shared.write_bytes(b"# shared\n" + ROOT_BLOCK)
+    (leader / "CLAUDE.md").symlink_to(shared)
+    plain = ih.ok_install(af_bin, leader, home)
+    assert "root context" not in plain.stdout
+    result = ih.ok_install(af_bin, leader, home, "--migrate-root-context")
+    lines = result.stdout.splitlines()
+    assert ("root context: AGENTS.md lines 3-5: agent-flow block — ownership unproven, kept (this release "
+            "never writes root files; remove it yourself if unwanted)") in lines, result.stdout
+    assert "root context: CLAUDE.md is a symlink — not followed" in lines
+    assert (leader / "AGENTS.md").read_bytes() == agents
+    assert shared.read_bytes() == b"# shared\n" + ROOT_BLOCK and (leader / "CLAUDE.md").is_symlink()
+
+
+def test_root_migration_preserves_user_bytes_and_imports(af_bin: Path, leader: Path, home: Path, tmp_path: Path):
+    """원장 #201·#24 — 유지(명령·경로·marker 의미·Claude import·블록 밖 사용자 바이트를 보존하고, 부모 디렉터리의 공유 규칙은 읽지도 쓰지도 않는다)."""
+    agents = (b"# Rules\n- run `make test`\n@docs/ARCHITECTURE.md\n" + ROOT_BLOCK
+              + b"\xc0\xc1 invalid utf-8 kept\n" + ROOT_BLOCK)
+    claude = b"@AGENTS.md\n<!-- agent-flow:start -->\nunterminated\n"
+    (leader / "AGENTS.md").write_bytes(agents)
+    (leader / "CLAUDE.md").write_bytes(claude)
+    parent_rules = leader.parent / "AGENTS.md"
+    parent_rules.write_bytes(b"# parent\n" + ROOT_BLOCK)
+    result = ih.ok_install(af_bin, leader, home, "--migrate-root-context")
+    lines = [line for line in result.stdout.splitlines() if line.startswith("root context:")]
+    assert [line.split(":", 2)[1].strip() for line in lines] == ["AGENTS.md lines 4-6", "AGENTS.md lines 8-10",
+                                                                  "CLAUDE.md line 2"], lines
+    assert lines[2] == ("root context: CLAUDE.md line 2: unterminated agent-flow block — ownership unproven, kept "
+                        "(this release never writes root files; remove it yourself if unwanted)")
+    assert (leader / "AGENTS.md").read_bytes() == agents
+    assert (leader / "CLAUDE.md").read_bytes() == claude
+    assert parent_rules.read_bytes() == b"# parent\n" + ROOT_BLOCK
+    assert not any("parent" in line for line in lines)
+
+
+def test_reinstall_removes_only_owned_root_context(af_bin: Path, leader: Path, home: Path):
+    """원장 #335 — 유지(fresh install은 root 안내·index를 만들지 않고, 재설치는 receipt 일치 바이트만 은퇴시킨다 — v2 receipt는 root 문서를 기록하지 않으므로 은퇴 0)."""
+    ih.ok_install(af_bin, leader, home)
+    assert not (leader / "AGENTS.md").exists() and not (leader / "CLAUDE.md").exists()
+    assert all(rel.startswith(".agent-flow/") for rel in ih.receipt(leader)["files"])
+    result = ih.ok_install(af_bin, leader, home, "--migrate-root-context")
+    assert "root context: no agent-flow block in AGENTS.md or CLAUDE.md — nothing to migrate" in result.stdout
+    (leader / "AGENTS.md").write_bytes(ROOT_BLOCK)
+    ih.ok_install(af_bin, leader, home, "--migrate-root-context", "--force-managed")
+    assert (leader / "AGENTS.md").read_bytes() == ROOT_BLOCK
+    assert all(rel.startswith(".agent-flow/") for rel in ih.receipt(leader)["files"])
+
+
+def _other_origin(af_bin: Path, tmp_path: Path) -> Path:
+    """The same kit with different bytes (a trailing byte after the ELF segments runs unchanged)."""
+    other = ih.copy_binary(af_bin, tmp_path / "other-origin" / "af")
+    with other.open("ab") as handle:
+        handle.write(b"\0stale")
+    return other
+
+
+def test_install_reports_a_replaced_stale_installation(af_bin: Path, leader: Path, home: Path, tmp_path: Path):
+    """원장 해당 없음 — packaging r1 §5.1 (9)·§4.3: install 출력은 이전 세대가 다른 origin(`kit.artifact_digest`)이었는지 말한다."""
+    ih.ok_install(af_bin, leader, home, "--ci")
+    old = ih.kit_json(leader)["kit"]["artifact_digest"]
+    same = ih.ok_install(af_bin, leader, home, "--ci")
+    assert "stale installation" not in same.stdout
+    other = _other_origin(af_bin, tmp_path)
+    result = ih.ok_install(other, leader, home, "--ci")
+    new = ih.sha256(other)
+    version = ih.kit_json(leader)["kit"]["version"]
+    assert (f"stale installation replaced: agent-flow {version} ({old[:12]}) -> {version} ({new[:12]})"
+            in result.stdout.splitlines()), result.stdout
+
+
+def test_origin_relay_warns_when_the_installed_kit_is_stale(af_bin: Path, leader: Path, home: Path, tmp_path: Path):
+    """원장 해당 없음 — packaging r1 §4.2 "origin 버전 ≠ 설치본은 stale 경고만": relay는 exec 전 stderr 1줄로 알리고 판정·exit code는 바꾸지 않는다."""
+    ih.ok_install(af_bin, leader, home, "--ci")
+    fresh = ih.run(af_bin, "status", cwd=leader, home=home)
+    assert "stale installation" not in fresh.stderr
+    other = _other_origin(af_bin, tmp_path)
+    ih.ok_install(other, leader, home, "--ci")
+    installed = ih.kit_json(leader)["kit"]
+    result = ih.run(af_bin, "status", cwd=leader, home=home)
+    assert result.returncode == fresh.returncode
+    assert json.loads(result.stdout)["install"] == json.loads(ih.run(other, "status", cwd=leader,
+                                                                     home=home).stdout)["install"]
+    warnings = [line for line in result.stderr.splitlines() if "stale installation" in line]
+    assert warnings == [
+        f"af: warning: stale installation — {leader} runs agent-flow {installed['version']} "
+        f"({installed['artifact_digest'][:12]}) but this agent-flow-kit is {installed['version']} "
+        f"({ih.sha256(af_bin)[:12]}); run `agent-flow-kit install` there to update"
+    ], result.stderr
+    hook = ih.run(ih.installed_binary(leader), "status", cwd=leader, home=home)
+    assert "stale installation" not in hook.stderr
+
+
+def _ended_run(common: Path, n: int) -> str:
+    run = lf.run_id(n)
+    lf.write_run(common, run, lf.base_run() + [
+        lf.rec("run.aborted", {"authorized_by": lf.AUTHORIZED, "recorded_by": lf.RECORDED})])
+    return run
+
+
+def _binding_log(common: Path, run: str) -> Path:
+    log = lf.run_dir(common, run) / "bindings.jsonl"
+    log.write_bytes(b'{"schema": 1, "run": "%s", "attempt": 1}\n' % run.encode())
+    os.chmod(log, 0o600)
+    return log
+
+
+def test_gc_is_a_dry_run_by_default_and_collects_only_ended_runs_binding_logs(af_bin: Path, leader: Path,
+                                                                               home: Path):
+    """원장 해당 없음 — §32.x `feat/1b-install-maint` `gc`: 기본은 보고만(쓰기 0), `--apply`는 lock 아래 종결을 재확인한 run의 binding 로그만 지우고 활성·검증 불가 run과 ledger·claim·백업은 건드리지 않는다."""
+    ih.ok_install(af_bin, leader, home, "--ci")
+    common = ih.common(leader)
+    ended = _ended_run(common, 5)
+    active = lf.run_id(6)
+    lf.write_run(common, active, lf.base_run())
+    damaged = lf.run_id(7)
+    damaged_dir = lf.run_dir(common, damaged)
+    damaged_dir.mkdir(mode=0o700)
+    (damaged_dir / "ledger.jsonl").write_bytes(b"{not a ledger\n")
+    (damaged_dir / "aborted.json").write_text("{}")
+    logs = {run: _binding_log(common, run) for run in (ended, active, damaged)}
+    claim = _active_claim(leader, active)
+
+    before = ih.tree_state(leader, skip=(".git/objects",))
+    dry = ih.run(af_bin, "gc", cwd=leader, home=home)
+    assert dry.returncode == 0, dry.stderr
+    assert f"would remove: {logs[ended]} (run {ended} ended: run.aborted)" in dry.stdout.splitlines(), dry.stdout
+    assert ih.tree_state(leader, skip=(".git/objects",)) == before, "dry run이 썼다"
+
+    applied = ih.run(af_bin, "gc", "--apply", cwd=leader, home=home)
+    assert applied.returncode == 0, applied.stderr
+    lines = applied.stdout.splitlines()
+    assert f"removed: {logs[ended]} (run {ended} ended: run.aborted)" in lines, applied.stdout
+    assert f"kept: run {active} (active)" in lines
+    assert f"kept: run {damaged} (ledger cannot be verified)" in lines
+    assert not logs[ended].exists()
+    assert logs[active].is_file() and logs[damaged].is_file() and claim.is_file()
+    assert (lf.run_dir(common, ended) / "ledger.jsonl").is_file()
+    again = ih.run(af_bin, "gc", "--apply", cwd=leader, home=home)
+    assert again.returncode == 0 and "removed:" not in again.stdout
+
+
+def test_gc_runs_only_from_the_leader_and_under_the_install_lease(af_bin: Path, leader: Path, home: Path,
+                                                                  tmp_path: Path):
+    """원장 해당 없음 — §32.x `feat/1b-install-maint` `gc`: leader에서만(linked worktree rc 2·쓰기 0), install lease 아래(점유 중이면 rc 2·쓰기 0), 모르는 인자는 rc 2."""
+    import fcntl
+
+    ih.ok_install(af_bin, leader, home, "--ci")
+    common = ih.common(leader)
+    ended = _ended_run(common, 8)
+    log = _binding_log(common, ended)
+    linked = ih.linked_worktree(leader, tmp_path / "wt")
+    result = ih.run(af_bin, "gc", "--apply", cwd=linked, home=home)
+    assert result.returncode == 2 and "leader" in result.stderr, result.stdout + result.stderr
+    assert log.is_file()
+    with open(ih.runtime_root(leader) / "install.lock", "r+") as lease:
+        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held = ih.run(af_bin, "gc", "--apply", cwd=leader, home=home)
+    assert held.returncode == 2 and "lease" in held.stderr, held.stdout + held.stderr
+    assert log.is_file()
+    for bad in (("gc", "--force"), ("gc", "--apply", "--apply"), ("gc", "x")):
+        refused = ih.run(af_bin, *bad, cwd=leader, home=home)
+        assert refused.returncode == 2 and refused.stdout == "", bad
+    assert log.is_file()

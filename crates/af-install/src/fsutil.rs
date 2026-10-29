@@ -351,6 +351,54 @@ impl Root {
         Ok(())
     }
 
+    /// Remove the regular file `rel` only while it still holds the bytes of
+    /// `expect` (a sha256), judged through the same directory fd right
+    /// before the unlink; different bytes refuse with [`CHANGED`] and keep
+    /// the file. Absent = done.
+    pub fn remove_checked(&self, rel: &Path, expect: &str) -> io::Result<()> {
+        let (parent, name) = name_of(rel)?;
+        let dir = match self.dir(&parent, None) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        match Self::read_in(&dir, &name)? {
+            None => return Ok(()),
+            Some(bytes) if sha256_hex(&bytes) == expect => {}
+            Some(_) => return Err(io::Error::other(format!("{}: {CHANGED}", rel.display()))),
+        }
+        mutation()?;
+        match unlinkat(&dir, name.as_str(), AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+        fsync(&dir)?;
+        Ok(())
+    }
+
+    /// Remove the directory `rel` when it is empty (absent, not empty or not
+    /// a directory = left as it is).
+    pub fn remove_empty_dir(&self, rel: &Path) -> io::Result<()> {
+        let (parent, name) = name_of(rel)?;
+        let dir = match self.dir(&parent, None) {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+        };
+        mutation()?;
+        match unlinkat(&dir, name.as_str(), AtFlags::REMOVEDIR) {
+            Ok(()) => fsync(&dir)?,
+            Err(
+                rustix::io::Errno::NOENT
+                | rustix::io::Errno::NOTEMPTY
+                | rustix::io::Errno::EXIST
+                | rustix::io::Errno::NOTDIR,
+            ) => {}
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
     /// Remove the staging files a killed install left below `rel`
     /// (`.<name>.af-staging.<pid>.<n>`, files and symlinks only; directories
     /// are walked without following symlinks). Returns what was removed.
