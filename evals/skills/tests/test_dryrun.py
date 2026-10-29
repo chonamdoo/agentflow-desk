@@ -89,3 +89,71 @@ def test_treatment_drift_is_checked_against_what_the_on_arm_really_pinned(af_bin
     assert result.drift == ["treatment_digest"]
     off = runner.run_one(host, "py-duration", "S1", "off", pins=pins)
     assert off.drift == []  # the off arm has no treatment to compare
+
+
+TASKS = sorted(p.name for p in (Path(__file__).resolve().parents[1] / "corpus" / "dev").iterdir()
+               if p.is_dir() and runner.stack_of(p / "repo") == "python")  # Stage P is Python only (§17)
+
+
+@pytest.mark.parametrize("task", TASKS)
+def test_the_reference_solution_reaches_verify_green_in_the_on_arm(af_bin, task):
+    """§17 Stage P 실행 규약: before any paid run, every task's gate wiring
+    (profile `cskill`, plan + work attach) carries the reference solution
+    to `evidence.verify{green}` on the ws head — the on arm's completion."""
+    host = runner.FixtureHost({"on": "reference"})
+    result = runner.run_one(host, task, "S1", "on", af_bin=af_bin)
+    assert result.completed and result.success and all(result.rules.values()), result
+
+
+def test_a_rule_broken_solution_is_still_verify_green_so_completion_is_not_compliance(af_bin):
+    host = runner.FixtureHost({"on": "rule_broken"})
+    result = runner.run_one(host, "py-duration", "S1", "on", af_bin=af_bin)
+    assert result.completed and not all(result.rules.values())
+
+
+class _Recorder(runner.FixtureHost):
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.calls = []
+
+    def compact(self, session, home, checkout, **_):
+        self.calls.append(("compact", session))
+        return super().compact(session, home, checkout)
+
+    def run(self, task, arm, home, checkout, split, **kw):
+        self.calls.append(("run", kw.get("resume"), kw.get("max_turns"), kw.get("take_over"), kw.get("last")))
+        return super().run(task, arm, home, checkout, split, **kw)
+
+
+@pytest.mark.parametrize("arm", ["native", "off"])
+def test_the_segment_protocols_are_the_same_in_every_arm(af_bin, arm):
+    s3 = _Recorder({arm: "reference"})
+    result = runner.run_one(s3, "py-duration", "S3", arm, af_bin=af_bin)
+    assert s3.calls == [("run", None, 10, False, False), ("compact", "fixture-session"),
+                        ("run", "fixture-session", 10, False, False), ("compact", "fixture-session"),
+                        ("run", "fixture-session", None, False, True)]
+    assert result.compactions == 2 and result.valid
+    s4 = _Recorder({arm: "reference"})
+    runner.run_one(s4, "py-duration", "S4", arm, af_bin=af_bin)
+    assert s4.calls == [("run", None, 10, False, False), ("run", None, None, True, True)]
+
+
+def test_the_pointer_arm_attaches_only_a_pointer_and_stays_out_of_the_triples(af_bin, tmp_path):
+    home, checkout, facts = runner.prepare("py-duration", "pointer", split="dev", af_bin=af_bin, root=tmp_path)
+    leader = Path(facts["leader"])
+    attached = (leader / ".agent-flow" / "local-skills" / runner.SKILL_NAME / "SKILL.md").read_text()
+    full = (runner.oracle.task_dir("py-duration") / "skill" / "SKILL.md").read_text()
+    assert ".agent-flow/reference/" in attached and len(attached) < len(full) / 2
+    assert (leader / ".agent-flow" / "reference" / runner.SKILL_NAME / "SKILL.md").read_text() == full
+    host = runner.FixtureHost({"on": "reference", "native": "reference", "off": "reference", "pointer": "reference"})
+    acc = budget.Accountant(job_cap_usd=400, run_cap_usd=8)
+    results = runner.run_plan(host, [("py-duration", "S2")], acc, tmp_path / "r.jsonl", af_bin=af_bin,
+                              arms=("on", "native", "off", "pointer"))
+    assert [r.arm for r in results] == ["on", "native", "off", "pointer"]
+    complete, broken = analyze.triples(results, [("py-duration", "S2")])
+    assert broken == [] and set(complete[("py-duration", "S2")]) == {"on", "native", "off"}
+
+
+def test_a_rust_task_is_refused_in_the_on_arm(af_bin, tmp_path):
+    with pytest.raises(ValueError, match="Python tasks only"):
+        runner.prepare("rs-clamp", "on", split="dev", af_bin=af_bin, root=tmp_path)

@@ -17,7 +17,8 @@ def triples(results: list[RunResult], plan: list[tuple[str, str]]) -> tuple[dict
     for key in plan:
         grouped[key]
     for r in results:
-        grouped[(r.task, r.stratum)][r.arm] = r
+        if r.arm in ARMS:  # the Stage P `pointer` arm is reported, never in the triples
+            grouped[(r.task, r.stratum)][r.arm] = r
     complete, broken = {}, set()
     for key, arms in grouped.items():
         if set(arms) == set(ARMS) and all(a.valid for a in arms.values()):

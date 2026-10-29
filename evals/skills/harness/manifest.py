@@ -84,7 +84,10 @@ def drift(manifest: dict, observed: dict, *, arm: str = "on") -> list[str]:
         out.append("host_binary_sha256")
     if observed.get("model_observed") != manifest["model"]["requested"]:
         out.append("model_observed")
-    if arm == "on" and observed.get("treatment_digest") != manifest["treatment_digest"]:
+    # Stage P pins the treatment per task (each task has its own skill): a
+    # pin of None leaves the per-run treatment to the result record.
+    if arm == "on" and manifest.get("treatment_digest") is not None \
+            and observed.get("treatment_digest") != manifest["treatment_digest"]:
         out.append("treatment_digest")
     if observed.get("fallback_used"):
         out.append("fallback_used")
