@@ -7,13 +7,11 @@
 //! declaration (the `(adapter ↔ kit)` key); otherwise it is `stale` and no
 //! grade is shown. Nothing here is an input of `next()`, a gate or run
 //! admission: `start` records the grade, the `status` card shows the record,
-//! `doctor` reports the rows.
+//! `doctor` reports the rows (`host.grade`·`host.stale_row`, crate::doctor).
 
 use af_decl::conformance::{self, Conformance, HostRow, ROLES};
 use af_host::Host;
 use serde_json::{Value, json};
-
-use crate::Outcome;
 
 pub fn embedded() -> Result<Conformance, String> {
     let bytes = af_install::asset_bytes("conformance.json")
@@ -123,7 +121,12 @@ pub fn host_compat(host: Host) -> (Vec<String>, Option<String>, Option<String>) 
     (roles, grade, row.last_verified_version.clone())
 }
 
-fn host_view(c: &Conformance, host: Host, registered: bool) -> (Value, Vec<String>) {
+/// A host's `doctor` row and its `(id, subject, message)` warnings.
+pub fn host_view(
+    c: &Conformance,
+    host: Host,
+    registered: bool,
+) -> (Value, Vec<(&'static str, String, String)>) {
     let row = &c.hosts[host.name()];
     let stale = current(c, host).is_none();
     let caps = af_host::caps::capabilities(host);
@@ -156,9 +159,13 @@ fn host_view(c: &Conformance, host: Host, registered: bool) -> (Value, Vec<Strin
     let mut warnings = Vec::new();
     if registered {
         if stale {
-            warnings.push(format!(
-                "{}: the conformance row does not match this binary's adapter (stale) — no grade is shown",
-                host.name()
+            warnings.push((
+                "host.stale_row",
+                host.name().to_owned(),
+                format!(
+                    "{}: the conformance row does not match this binary's adapter (stale) — no grade is shown",
+                    host.name()
+                ),
             ));
         } else {
             for role in ROLES {
@@ -181,9 +188,13 @@ fn host_view(c: &Conformance, host: Host, registered: bool) -> (Value, Vec<Strin
                     why.push("degraded delta");
                 }
                 let why = why.join(", ");
-                warnings.push(format!(
-                    "{}: {role} {grade} — {why}; grades are display only and never block a run",
-                    host.name()
+                warnings.push((
+                    "host.grade",
+                    format!("{}/{role}", host.name()),
+                    format!(
+                        "{}: {role} {grade} — {why}; grades are display only and never block a run",
+                        host.name()
+                    ),
                 ));
             }
         }
@@ -201,66 +212,6 @@ fn host_view(c: &Conformance, host: Host, registered: bool) -> (Value, Vec<Strin
         }),
         warnings,
     )
-}
-
-/// `af doctor` — the conformance part (§32.x skeleton; the rest is PR 8).
-/// Read only: the installed kit.json, the embedded record.
-pub fn doctor() -> Outcome {
-    let cwd = crate::cwd()?;
-    let common = af_git::common_dir(&cwd)
-        .map_err(|_| ("doctor: not inside a git repository".to_owned(), 2))?;
-    let leader = af_install::target::leader_of(&common).ok_or_else(|| {
-        (
-            "doctor: the repository has no leader checkout (a bare or separate git dir)".to_owned(),
-            2,
-        )
-    })?;
-    let layout = af_install::kitjson::Layout::new(&leader, &common);
-    let (installed, registered): (bool, Vec<String>) = match af_install::kitjson::read(&layout) {
-        af_install::kitjson::Installed::Present(record) => (
-            true,
-            record.value["hooks"]["hosts"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::to_owned)
-                        .collect()
-                })
-                .unwrap_or_default(),
-        ),
-        af_install::kitjson::Installed::Missing => (false, Vec::new()),
-        af_install::kitjson::Installed::Damaged(why) => {
-            return Err((
-                format!(
-                    "doctor: the installation could not be verified: {why} (repair with `af install --recover`)"
-                ),
-                2,
-            ));
-        }
-    };
-    let c = embedded().map_err(|e| (format!("doctor: {e}"), 1))?;
-    let mut hosts = Vec::new();
-    let mut warnings = Vec::new();
-    if !installed {
-        warnings.push("agent-flow is not installed in this repository (`af install`)".to_owned());
-    }
-    for host in af_host::KNOWN_HOSTS {
-        let (view, w) = host_view(&c, host, registered.iter().any(|h| h == host.name()));
-        hosts.push(view);
-        warnings.extend(w);
-    }
-    let body = json!({"doctor": {
-        "kit_version": crate::VERSION,
-        "installed": installed,
-        "conformance": {"schema": 1, "hosts": hosts},
-        "warnings": warnings,
-    }});
-    let code = if warnings.is_empty() { 0 } else { 1 };
-    Ok((
-        format!("{}\n", serde_json::to_string(&body).expect("serialises")),
-        code,
-    ))
 }
 
 #[cfg(test)]

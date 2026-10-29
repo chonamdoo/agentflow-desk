@@ -23,7 +23,8 @@ use crate::collect::{ProviderObservation, transcript_error};
 use crate::input;
 use crate::time::{Instant, parse_rfc3339};
 
-/// USD per million tokens of one exact model id (§16.2 schema v1).
+/// USD per million tokens of one exact model id, and its retirement date
+/// (§16.2 schema 2, product-gaps G-P17).
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelPrice {
@@ -32,6 +33,56 @@ pub struct ModelPrice {
     pub cache_write_5m_usd_per_mtok: f64,
     pub cache_write_1h_usd_per_mtok: f64,
     pub cache_read_usd_per_mtok: f64,
+    /// `YYYY-MM-DD` or `null` — a required key (no default, G-P15).
+    #[serde(deserialize_with = "required_nullable")]
+    pub retirement_date: Option<String>,
+}
+
+/// An `Option` field whose key must be present (`null` is a value).
+fn required_nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)
+}
+
+/// Days since 1970-01-01 of a real calendar date `YYYY-MM-DD` (`None` for
+/// anything else, including 2026-02-30).
+pub fn civil_days(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| -> Option<i64> {
+        let part = text.get(r)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    let (y, m, d) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=12).contains(&m) || d < 1 || d > month_days[(m - 1) as usize] {
+        return None;
+    }
+    // Days from civil (Howard Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
 
 /// The kit price table (`assets/pricing.json`, pinned by digest in PR 4):
@@ -45,10 +96,11 @@ pub struct Pricing {
     pub models: BTreeMap<String, ModelPrice>,
 }
 
-pub const PRICING_VERSION: u64 = 1;
+pub const PRICING_VERSION: u64 = 2;
 
 /// Strict read: unknown keys, a different version, an empty source or date,
-/// a negative or non-finite price are errors, never a default (G-P15).
+/// a negative or non-finite price, a missing or malformed `retirement_date`
+/// are errors, never a default (G-P15·G-P17).
 pub fn parse_pricing(bytes: &[u8]) -> Result<Pricing, String> {
     let pricing: Pricing = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if pricing.version != PRICING_VERSION {
@@ -71,6 +123,13 @@ pub fn parse_pricing(bytes: &[u8]) -> Result<Pricing, String> {
         if all.iter().any(|p| !p.is_finite() || *p < 0.0) {
             return Err(format!(
                 "pricing for {model}: prices must be finite and >= 0"
+            ));
+        }
+        if let Some(date) = &price.retirement_date
+            && civil_days(date).is_none()
+        {
+            return Err(format!(
+                "pricing for {model}: retirement_date must be a YYYY-MM-DD date or null"
             ));
         }
     }
@@ -349,10 +408,10 @@ mod tests {
 
     fn priced() -> Pricing {
         parse_pricing(
-            br#"{"version": 1, "source": "test", "as_of": "2026-10-06", "models": {"m": {
+            br#"{"version": 2, "source": "test", "as_of": "2026-10-06", "models": {"m": {
                  "input_usd_per_mtok": 3.0, "output_usd_per_mtok": 15.0,
                  "cache_write_5m_usd_per_mtok": 3.75, "cache_write_1h_usd_per_mtok": 6.0,
-                 "cache_read_usd_per_mtok": 0.3}}}"#,
+                 "cache_read_usd_per_mtok": 0.3, "retirement_date": null}}}"#,
         )
         .unwrap()
     }
@@ -430,14 +489,58 @@ mod tests {
     }
 
     #[test]
+    fn civil_days_reads_only_real_dates() {
+        assert_eq!(civil_days("1970-01-01"), Some(0));
+        assert_eq!(civil_days("2000-03-01"), Some(11_017));
+        assert_eq!(civil_days("2026-10-29"), Some(20_755));
+        for bad in [
+            "2026-02-29",
+            "2026-00-10",
+            "2026-04-31",
+            "26-10-29",
+            "2026-10-29Z",
+            "+026-10-29",
+        ] {
+            assert_eq!(civil_days(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn pricing_is_strict() {
         let price = r#"{"input_usd_per_mtok": 1, "output_usd_per_mtok": 1, "cache_write_5m_usd_per_mtok": 1,
-                        "cache_write_1h_usd_per_mtok": 1, "cache_read_usd_per_mtok": 1}"#;
+                        "cache_write_1h_usd_per_mtok": 1, "cache_read_usd_per_mtok": 1, "retirement_date": null}"#;
         let good =
-            format!(r#"{{"version": 1, "source": "s", "as_of": "d", "models": {{"m": {price}}}}}"#);
+            format!(r#"{{"version": 2, "source": "s", "as_of": "d", "models": {{"m": {price}}}}}"#);
         assert_eq!(parse_pricing(good.as_bytes()).unwrap().models.len(), 1);
+        let dated = good.replace(
+            r#""retirement_date": null"#,
+            r#""retirement_date": "2028-02-29""#,
+        );
+        assert_eq!(
+            parse_pricing(dated.as_bytes()).unwrap().models["m"]
+                .retirement_date
+                .as_deref(),
+            Some("2028-02-29")
+        );
         for bad in [
-            good.replace(r#""version": 1"#, r#""version": 2"#),
+            good.replace(r#""version": 2"#, r#""version": 1"#),
+            good.replace(r#", "retirement_date": null"#, ""),
+            good.replace(
+                r#""retirement_date": null"#,
+                r#""retirement_date": "2027-02-29""#,
+            ),
+            good.replace(
+                r#""retirement_date": null"#,
+                r#""retirement_date": "2027-1-01""#,
+            ),
+            good.replace(
+                r#""retirement_date": null"#,
+                r#""retirement_date": 20270101"#,
+            ),
+            good.replace(
+                r#""retirement_date": null"#,
+                r#""retirement_date": "2027-13-01""#,
+            ),
             good.replace(r#""source": "s""#, r#""source": """#),
             good.replace(r#""as_of": "d", "#, ""),
             good.replace(r#""models""#, r#""extra": 1, "models""#),
@@ -447,7 +550,7 @@ mod tests {
             ),
             good.replace(r#""cache_write_1h_usd_per_mtok": 1, "#, ""),
             good.replace(r#""input_usd_per_mtok": 1"#, r#""input_usd_per_mtok": -1"#),
-            r#"{"version": 1, "models": {}}"#.to_owned(),
+            r#"{"version": 2, "models": {}}"#.to_owned(),
         ] {
             assert!(parse_pricing(bad.as_bytes()).is_err(), "{bad}");
         }

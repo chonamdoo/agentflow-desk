@@ -411,7 +411,7 @@ def _doctor(af_bin: Path, cwd: Path, home: Path) -> tuple[int, dict | None, str]
 
 
 def test_doctor_reports_conformance_read_only(af_bin: Path, tmp_path: Path):
-    """원장 #295 — 유지(host 진단은 표시만·host 설정 읽기 전용) — 설계 §32.x `doctor` 골격: 다섯 host의 등록·등급·측정 행을 쓰기 0으로 보이고, 등록 host가 `full` 미만이면 warning(rc 1), 등록 host가 없으면 rc 0, 저장소 밖은 rc 2."""
+    """원장 #295 — 유지(host 진단은 표시만·host 설정 읽기 전용) — 설계 §32.x `doctor` 골격: 다섯 host의 등록·등급·측정 행을 쓰기 0으로 보이고, 등록 host가 `full` 미만이면 warning(rc 1), 등록 host가 없으면 conformance warning 0(§32.x `feat/1b-doctor` 뒤 다른 점검의 warning은 별개), 저장소 밖은 rc 2."""
     rp = sh.setup(af_bin, tmp_path / "claude")
     before = ih.tree_state(rp.leader)
     code, body, _ = _doctor(af_bin, rp.leader, rp.home)
@@ -432,7 +432,8 @@ def test_doctor_reports_conformance_read_only(af_bin: Path, tmp_path: Path):
 
     none = sh.setup(af_bin, tmp_path / "none", install_args=("--hosts", "none"))
     code, body, _ = _doctor(af_bin, none.leader, none.home)
-    assert code == 0 and body["doctor"]["warnings"] == []
+    # §32.x `feat/1b-doctor`: other checks (reviewers, pins …) may warn; no conformance row does.
+    assert not [c for c in body["doctor"]["checks"] if c["id"] in ("host.grade", "host.stale_row")]
 
     bare = tmp_path / "bare"
     lf.make_repo(bare)
