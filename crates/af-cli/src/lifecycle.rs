@@ -290,7 +290,21 @@ pub(crate) fn secret(dir: &RunDir) -> Option<Vec<u8>> {
     dir.read_sidecar("secret").ok().flatten()
 }
 
+/// The token `approval_command` carries: a `revision_cap` with acks left
+/// (bound to the revision count and delta, §10.2), else the latest leader
+/// status report (§7.2).
 fn token_of(dir: &RunDir, run: &str, records: &[Record]) -> Option<String> {
+    let state = af_core::next::fold(records);
+    if state.decide() == Decision::Blocked(Blocked::RevisionCap) {
+        // No token once the acks are used up (the cap is final, §6 상한 계열).
+        let (count, digest) = state.revision_ack_due()?;
+        return Some(af_core::token::revision_cap_token(
+            &secret(dir)?,
+            run,
+            count,
+            &digest,
+        ));
+    }
     let (_, digest) = project::latest_report(records)?;
     Some(af_core::token::approval_token(&secret(dir)?, run, &digest))
 }
@@ -928,7 +942,28 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let decide = |records: &[Record]| af_core::next::fold(records).decide();
     let mut decision = decide(&wr.records);
     let mut approval_refused = false;
-    if let Some(token) = &opts.approve {
+    let cap_due = af_core::next::fold(&wr.records).revision_ack_due();
+    if let (Some(token), Some((count, digest))) = (&opts.approve, cap_due) {
+        // A revision cap with acks left (§10.2, R11 D-R3): the token names
+        // this run, this revision count and the latest delta; a person (or
+        // the scenario harness) approves, never CI.
+        let valid = matches!(principal, Principal::Human | Principal::Harness)
+            && secret(&dir).is_some_and(|s| {
+                af_core::token::revision_cap_matches(&s, &run, count, &digest, token)
+            });
+        if valid {
+            wr.push(rec(
+                "approval.revision_cap_ack",
+                json!({"authorized_by": principal.authorized_by(),
+                       "recorded_by": principal::recorded_by_agent(),
+                       "revision_count": count, "delta_digest": digest}),
+                None,
+                None,
+            ))?;
+        } else {
+            approval_refused = true;
+        }
+    } else if let Some(token) = &opts.approve {
         // The token approves exactly the recorded report it was issued for,
         // only while that report blocks, only for a human principal (§5·§7.2).
         let report = project::latest_report(&wr.records);
@@ -1181,7 +1216,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let code = if approval_refused {
         let _ = std::io::Write::write_all(
             &mut std::io::stderr().lock(),
-            b"af: the approval token does not approve the current report (refused; nothing recorded)\n",
+            b"af: the approval token does not approve the current report or revision cap (refused; nothing recorded)\n",
         );
         2
     } else {
@@ -1416,6 +1451,11 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         row["profile_digests"] = Value::Object(digests);
         // The card line (R15 §2.6, PR 17): pin and ledger facts only.
         row["stacks_card"] = json!(crate::stack_staging::card(records));
+        // The skills line (R14 r1 §3.5, PR 16): pin and ledger facts + pending staging.
+        row["skills_card"] = json!(crate::skill_cmd::card(
+            records,
+            crate::skill_cmd::pending(&w.common)
+        ));
     }
     if let Some((name, path)) = &view.ws {
         let present = af_boundary::repo::registration(&w.common, path).is_some();

@@ -75,6 +75,43 @@ pub fn approval_matches(
         .is_ok()
 }
 
+fn revision_mac(run_secret: &[u8], run: &str, count: u64, delta_digest: &str) -> HmacSha256 {
+    let mut mac = HmacSha256::new_from_slice(run_secret).expect("HMAC accepts any key length");
+    mac.update(&canonical(&json!([
+        "revision_cap_ack",
+        run,
+        count,
+        delta_digest
+    ])));
+    mac
+}
+
+/// The approval token of a `revision_cap` (design §10.2: bound to `(run,
+/// revision count, latest delta digest)` — a later cap needs a new token).
+pub fn revision_cap_token(run_secret: &[u8], run: &str, count: u64, delta_digest: &str) -> String {
+    hex::encode(
+        revision_mac(run_secret, run, count, delta_digest)
+            .finalize()
+            .into_bytes(),
+    )
+}
+
+/// Whether `presented` approves exactly that cap (constant time).
+pub fn revision_cap_matches(
+    run_secret: &[u8],
+    run: &str,
+    count: u64,
+    delta_digest: &str,
+    presented: &str,
+) -> bool {
+    let Ok(bytes) = hex::decode(presented) else {
+        return false;
+    };
+    revision_mac(run_secret, run, count, delta_digest)
+        .verify_slice(&bytes)
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -89,6 +126,17 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_revision_cap_token_names_one_count_of_one_run() {
+        let secret = b"run-secret";
+        let token = revision_cap_token(secret, "r1", 3, "d1");
+        assert!(revision_cap_matches(secret, "r1", 3, "d1", &token));
+        assert!(!revision_cap_matches(secret, "r1", 4, "d1", &token));
+        assert!(!revision_cap_matches(secret, "r1", 3, "d2", &token));
+        assert!(!revision_cap_matches(secret, "r2", 3, "d1", &token));
+        assert!(!approval_matches(secret, "r1", "d1", &token));
+    }
 
     #[test]
     fn stale_attempt_token_is_rejected() {

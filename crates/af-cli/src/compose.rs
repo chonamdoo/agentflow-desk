@@ -192,7 +192,7 @@ mod tests {
         let limits = af_decl::policy::kit_defaults();
         let loaded = load("core-stage1", 1, bytes, &limits).expect("loads");
         for (reference, body) in &loaded.prompts {
-            assert_eq!(crate::start::text_problem(body), None, "{reference}");
+            assert_eq!(crate::skillset::text_problem(body), None, "{reference}");
         }
     }
 }
