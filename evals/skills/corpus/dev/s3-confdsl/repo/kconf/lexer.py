@@ -13,7 +13,7 @@ def _is_ident_start(ch: str) -> bool:
 
 
 def _is_ident_char(ch: str) -> bool:
-    return ch.isascii() and (ch.isalnum() or ch in "_-")
+    return len(ch) == 1 and ch.isascii() and (ch.isalnum() or ch in "_-")
 
 
 class Lexer:
