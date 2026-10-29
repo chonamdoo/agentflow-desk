@@ -144,11 +144,20 @@ pub(crate) fn refuse_foreign(w: &Where, views: &[RunView], run: &str) -> Result<
 }
 
 pub(crate) fn open_run(common: &Path, run: &str) -> Result<RunDir, (String, u8)> {
-    match RunDir::open(common, run) {
-        Ok(dir) => Ok(dir),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err((format!("no such run: {run}"), 2)),
-        Err(e) => Err((format!("cannot open run {run}: {e}"), 1)),
+    RunDir::open(common, run).map_err(|e| open_error(common, run, &e))
+}
+
+/// Why the run directory did not open: a replaced path component is
+/// `runtime_replaced` (abort-only, G44 — rc 1, never followed), an absent
+/// one no such run (rc 2).
+pub(crate) fn open_error(common: &Path, run: &str, e: &io::Error) -> (String, u8) {
+    if let Some(replaced) = af_install::active::replaced(&common.join("agent-flow"), run) {
+        return (format!("run {run}: {}", replaced.detail(run)), 1);
     }
+    if e.kind() == io::ErrorKind::NotFound {
+        return (format!("no such run: {run}"), 2);
+    }
+    (format!("cannot open run {run}: {e}"), 1)
 }
 
 fn ctl(common: &Path) -> Option<Ctl> {
@@ -1912,6 +1921,135 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
     Ok((line(&body), 0))
 }
 
+/// `abort` of a run whose path has a replaced component (design G44,
+/// §32.x `fix/1a-runtime-replaced-symlink`): nothing behind it is opened —
+/// no lock, no ledger. The claim is released; the replaced entry itself (a
+/// link object, its target untouched) is renamed into the archive when it
+/// is the run's own directory or, for a shared `runs/`·runtime root, when no
+/// other claim remains after this release.
+fn abort_path_replaced(w: &Where, run: &str, replaced: &af_install::active::Replaced) -> Outcome {
+    use af_install::active::Scope;
+    let released = claim::release(&w.leader, run)
+        .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
+    verify::remove_run_dirs_by_id(run);
+    let link_target = replaced
+        .link
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let mut body = json!({"run": run, "appended": [], "claim_released": released,
+                          "replaced": replaced.path.to_string_lossy(), "link_target": link_target});
+    if replaced.scope.shared() && other_claims(&w.leader, run) {
+        body["action"] = json!("replaced_released");
+        return Ok((line(&body), 0));
+    }
+    let (dest, prefix) = match replaced.scope {
+        Scope::Run => (
+            w.common.join("agent-flow").join("archive").join("replaced"),
+            format!("{run}-"),
+        ),
+        Scope::Runs => (
+            w.common.join("agent-flow").join("archive").join("replaced"),
+            "runs-".to_owned(),
+        ),
+        Scope::Root => (w.common.clone(), "agent-flow.replaced-".to_owned()),
+    };
+    match archive_entry(&w.common, replaced.scope, run, &prefix) {
+        Ok(Some(name)) => {
+            body["action"] = json!("replaced_archived");
+            body["archive"] = json!(dest.join(name).to_string_lossy());
+            if replaced.scope == Scope::Root {
+                body["hint"] = json!(
+                    "the runtime root held the installation (kit/) and went with the link — run `af install` from the origin"
+                );
+            }
+        }
+        Ok(None) => body["action"] = json!("already_archived"),
+        Err(e) => {
+            return Err((
+                format!(
+                    "cannot move {} into the archive: {e} — the claim was released; run `af abort --run {run}` again",
+                    replaced.path.display()
+                ),
+                1,
+            ));
+        }
+    }
+    Ok((line(&body), 0))
+}
+
+/// Whether a claim other than `run`'s remains.
+fn other_claims(leader: &Path, run: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(leader.join(".agent-flow").join("runs")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name != run && !name.starts_with('.'))
+            && std::fs::symlink_metadata(entry.path().join("active")).is_ok()
+    })
+}
+
+/// Rename the replaced entry (never followed: directory fds `O_NOFOLLOW`,
+/// `RENAME_NOREPLACE`) to `<prefix><n>`; `None` when it is already gone.
+fn archive_entry(
+    common: &Path,
+    scope: af_install::active::Scope,
+    run: &str,
+    prefix: &str,
+) -> io::Result<Option<String>> {
+    use af_install::active::Scope;
+    use rustix::fs::{Mode, OFlags, RenameFlags, mkdirat, openat, renameat_with};
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let base = rustix::fs::open(common, flags, Mode::empty())?;
+    let sub = |dir: &std::os::fd::OwnedFd,
+               name: &str,
+               create: bool|
+     -> io::Result<std::os::fd::OwnedFd> {
+        if create {
+            match mkdirat(dir, name, Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(errno) => return Err(errno.into()),
+            }
+        }
+        Ok(openat(dir, name, flags, Mode::empty())?)
+    };
+    let (source, entry, dest) = match scope {
+        Scope::Root => (base.try_clone()?, "agent-flow".to_owned(), base),
+        Scope::Runs | Scope::Run => {
+            let root = sub(&base, "agent-flow", false)?;
+            let archive = sub(&root, "archive", true)?;
+            let dest = sub(&archive, "replaced", true)?;
+            if scope == Scope::Runs {
+                (root, "runs".to_owned(), dest)
+            } else {
+                (sub(&root, "runs", false)?, run.to_owned(), dest)
+            }
+        }
+    };
+    let mut n = 1u64;
+    loop {
+        let name = format!("{prefix}{n}");
+        match renameat_with(
+            &source,
+            entry.as_str(),
+            &dest,
+            name.as_str(),
+            RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => {
+                let _ = rustix::fs::fsync(&dest);
+                let _ = rustix::fs::fsync(&source);
+                return Ok(Some(name));
+            }
+            Err(rustix::io::Errno::EXIST) => n += 1,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(errno) => return Err(errno.into()),
+        }
+    }
+}
+
 /// `abort [--run <id>]` (design §6·§14.1). From the leader any run of the
 /// repository; from a linked checkout only the run its ledger allocates
 /// (#371·#372, INV-8). A damaged ledger is never modified (INV-6): its bytes
@@ -1932,6 +2070,13 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
             2,
         ))
     };
+    // A replaced path component (G44): never followed, never locked.
+    if let Some(replaced) = af_install::active::replaced(&w.common.join("agent-flow"), &run) {
+        if w.location.linked {
+            return foreign();
+        }
+        return abort_path_replaced(&w, &run, &replaced);
+    }
     // An interrupted start before its genesis (§6·§14.1 v2.10.11, also a run
     // directory without a ledger — Codex 4): abort closes its journal.
     let ledger = w
