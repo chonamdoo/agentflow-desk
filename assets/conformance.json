@@ -1,0 +1,603 @@
+{
+ "schema": 1,
+ "projection_schema": 1,
+ "hosts": {
+  "claude": {
+   "adapter_digest": "0b4e10c15a095ce045403aef81345a9ccb9f666020c1999c43c5804ed532fb05",
+   "fixtures_digest": "2cc55b6dea754454765d5bb242fa591f58e9fab83ac981a4bd2efef87b3467ed",
+   "delta": [],
+   "checks": {
+    "C01": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C02": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C03": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C04": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C05": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C06": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C07": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C08": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C10": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C11": {
+     "ld": "deferred",
+     "lh": "not_applicable"
+    },
+    "C12": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C13": {
+     "ld": "pass",
+     "lh": "unmeasured"
+    },
+    "C14": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C15": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C16": {
+     "ld": "deferred",
+     "lh": "not_applicable"
+    },
+    "C17": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C18": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "unmeasured"
+    },
+    "C20": {
+     "ld": "pass",
+     "lh": "pass"
+    },
+    "C21": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    }
+   },
+   "measured": false,
+   "last_verified_version": "2.1.312",
+   "grades": {
+    "session": "degraded",
+    "worker": "degraded",
+    "reviewer": "degraded"
+   },
+   "measurements": [
+    {
+     "binary_sha256": "4f4178ce41d83e23341ebfbaecdbcf8ea6bf7baea0690025abe49eeec3a5d01d",
+     "calls": 0,
+     "check": "probe",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": "2.1.312",
+     "n": 1,
+     "observed": {
+      "installed": true,
+      "isolation_flags_in_help": {
+       "--no-session-persistence": true,
+       "--permission-mode": true,
+       "--safe-mode": true
+      }
+     },
+     "pass": 1,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host claude --check probe"
+    },
+    {
+     "binary_sha256": "4f4178ce41d83e23341ebfbaecdbcf8ea6bf7baea0690025abe49eeec3a5d01d",
+     "calls": 3,
+     "check": "C20",
+     "cost_usd": 0.0068,
+     "date": "2026-10-29",
+     "host_version": "2.1.312",
+     "n": 3,
+     "observed": {
+      "spool_columns": [
+       {
+        "exit_code": null,
+        "exit_source": "none",
+        "host": "claude",
+        "host_reported_success": true
+       }
+      ]
+     },
+     "pass": 3,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host claude --check C20 --n 3 --budget-usd 1.0"
+    }
+   ]
+  },
+  "codex": {
+   "adapter_digest": null,
+   "fixtures_digest": null,
+   "delta": [],
+   "checks": {
+    "C01": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C02": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C03": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C04": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C05": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C06": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C07": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C08": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C10": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C11": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C12": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C13": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C14": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C15": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C16": {
+     "ld": "deferred",
+     "lh": "not_applicable"
+    },
+    "C17": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C18": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C20": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C21": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    }
+   },
+   "measured": false,
+   "last_verified_version": null,
+   "grades": {
+    "session": "unsupported",
+    "worker": "unsupported",
+    "reviewer": "unsupported"
+   },
+   "measurements": [
+    {
+     "binary_sha256": "61b0194f3bb6534439c8d26a3ed57d0805f84b884588b761795323eeb92fcf70",
+     "calls": 0,
+     "check": "probe",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": "0.165.0",
+     "n": 1,
+     "observed": {
+      "installed": true,
+      "isolation_flags_in_help": {
+       "--ephemeral": true,
+       "--ignore-user-config": true
+      }
+     },
+     "pass": 1,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host codex --check probe"
+    }
+   ]
+  },
+  "omp": {
+   "adapter_digest": null,
+   "fixtures_digest": null,
+   "delta": [],
+   "checks": {
+    "C01": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C02": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C03": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C04": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C05": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C06": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C07": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C08": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C10": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C11": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C12": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C13": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C14": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C15": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C16": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C17": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C18": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C20": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C21": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    }
+   },
+   "measured": false,
+   "last_verified_version": null,
+   "grades": {
+    "session": "unsupported",
+    "worker": "unsupported",
+    "reviewer": "unsupported"
+   },
+   "measurements": [
+    {
+     "binary_sha256": null,
+     "calls": 0,
+     "check": "probe",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": null,
+     "n": 1,
+     "observed": {
+      "installed": false
+     },
+     "pass": 0,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host omp --check probe"
+    }
+   ]
+  },
+  "pi": {
+   "adapter_digest": null,
+   "fixtures_digest": null,
+   "delta": [],
+   "checks": {
+    "C01": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C02": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C03": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C04": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C05": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C06": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C07": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C08": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C10": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C11": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C12": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C13": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C14": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C15": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C16": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C17": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C18": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C20": {
+     "ld": "no_adapter",
+     "lh": "not_applicable"
+    },
+    "C21": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    }
+   },
+   "measured": false,
+   "last_verified_version": null,
+   "grades": {
+    "session": "unsupported",
+    "worker": "unsupported",
+    "reviewer": "unsupported"
+   },
+   "measurements": [
+    {
+     "binary_sha256": null,
+     "calls": 0,
+     "check": "probe",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": null,
+     "n": 1,
+     "observed": {
+      "installed": false
+     },
+     "pass": 0,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host pi --check probe"
+    }
+   ]
+  },
+  "generic": {
+   "adapter_digest": "0fb3fc6bade3457ba4e55c78de41be0557de89fcdce972d90b835127bd4b3b9b",
+   "fixtures_digest": "a817f7c42252f6f4b5a420cecbae82de68eaa402063418daf9a739e6f4bd8d0d",
+   "delta": [
+    "pre_block",
+    "tripwire",
+    "spool",
+    "binding",
+    "takeover_exclusivity",
+    "guidance",
+    "render_reinject",
+    "stop_notice",
+    "usage_budget",
+    "r2",
+    "skill_export"
+   ],
+   "checks": {
+    "C01": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C02": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C03": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C04": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C05": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C06": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C07": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C08": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C09": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C10": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C11": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C12": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C13": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C14": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C15": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C16": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C17": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C18": {
+     "ld": "pass",
+     "lh": "not_applicable"
+    },
+    "C19": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C20": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    },
+    "C21": {
+     "ld": "not_applicable",
+     "lh": "not_applicable"
+    }
+   },
+   "measured": false,
+   "last_verified_version": null,
+   "grades": {
+    "session": "degraded",
+    "worker": "unsupported",
+    "reviewer": "unsupported"
+   },
+   "measurements": []
+  }
+ }
+}

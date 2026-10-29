@@ -390,6 +390,13 @@ def _staging(kind: str, *entries: dict, **top) -> str:
     return json.dumps(doc, indent=1) + "\n"
 
 
+def _conformance(**claude_extra) -> str:
+    asset = Path(__file__).resolve().parent.parent / "assets" / "conformance.json"
+    doc = json.loads(asset.read_text("utf-8")) if asset.is_file() else {"hosts": {"claude": {}}}
+    doc["hosts"]["claude"].update(claude_extra)
+    return json.dumps(doc, indent=1) + "\n"
+
+
 UNKNOWN_KEY_CASES = {
     "profile": ("probe.yaml", "id: probe\nbranching:\n  integraton: main\n", 3, "branching: unknown keys: integraton"),
     "profile-local": ("probe.local.yaml", "review_angles:\n  - {id: a, prompt: p.md, path_glob: ['*']}\n", 2,
@@ -402,6 +409,8 @@ UNKNOWN_KEY_CASES = {
                        "entries[0]: unknown keys: note"),
     "stacks-staging": ("stacks-staging.json", _staging("stacks", _entry("stacks"), version=2), '"version"',
                        "unknown keys: version"),
+    # §32.x feat/1b-host-conformance: the shipped host conformance record.
+    "conformance": ("conformance.json", _conformance(note="x"), '"note"', "hosts.claude: unknown keys: note"),
 }
 
 

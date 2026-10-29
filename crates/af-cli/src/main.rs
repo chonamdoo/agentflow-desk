@@ -28,6 +28,7 @@
 
 mod claim;
 mod compose;
+mod conformance;
 mod decl;
 mod export;
 mod gitctl;
@@ -77,7 +78,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af status [--run <uuidv7> | --worktree int-<run>] \
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
-                     | af install [options] | af gc [--apply] \
+                     | af install [options] | af gc [--apply] | af doctor \
                      | af plan schema | af plan submit <file|-> [--run <uuidv7>|--worktree int-<run>] \
                      | af spec confirm --worktree int-<run> --spec-rev <n> --delta <digest> \
                      | af spec approve <spec-id> --worktree int-<run> --spec-rev <n> \
@@ -194,6 +195,7 @@ enum Command {
     Skill(Vec<String>),
     Recorder(recorder::Recorder),
     Gc(bool),
+    Doctor,
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -275,6 +277,7 @@ fn parse(args: &[String]) -> Option<Command> {
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
         ["gc", rest @ ..] => af_install::gc::parse(rest).map(Command::Gc),
+        ["doctor"] => Some(Command::Doctor),
         ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
         ["skill", _, ..] => Some(Command::Skill(args[1..].to_vec())),
         _ => None,
@@ -559,6 +562,7 @@ fn run(command: &Command) -> Outcome {
         Command::Stack(args) => stack_staging::run(args),
         Command::Skill(args) => skill_cmd::run(args),
         Command::Gc(apply) => gc(*apply),
+        Command::Doctor => conformance::doctor(),
         other => Ok((stub(other), 0)),
     }
 }

@@ -1553,6 +1553,44 @@ fn retention(
     if observed { "observed" } else { "unknown" }
 }
 
+/// The `status` host card (§32.x feat/1b-host-conformance, #295): one line from
+/// the recorded `run.created.host_compat` and `hook_silent` only — display,
+/// never a judgement; a run without a recorded grade shows `grade: unknown`.
+fn host_card(records: &[Record], silent: bool) -> Option<String> {
+    let compat = records.iter().find_map(|r| match &r.payload {
+        Payload::RunCreated(c) => Some(&c.host_compat),
+        _ => None,
+    })?;
+    let one_line = |s: &str| {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect::<String>()
+    };
+    let roles = if compat.roles.is_empty() {
+        "none".to_owned()
+    } else {
+        one_line(&compat.roles.join(", "))
+    };
+    Some(format!(
+        "host: {} · {} · roles: {roles} · grade: {} · last verified: {} · hook silent: {}",
+        one_line(&compat.host),
+        if compat.registered {
+            "registered"
+        } else {
+            "not registered"
+        },
+        compat
+            .grade
+            .as_deref()
+            .map_or_else(|| "unknown".to_owned(), one_line),
+        compat
+            .last_verified_version
+            .as_deref()
+            .map_or_else(|| "none".to_owned(), one_line),
+        if silent { "yes" } else { "no" },
+    ))
+}
+
 fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
     let Some(records) = view.records.as_deref() else {
         return;
@@ -1631,6 +1669,7 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
     let ws_path = view.ws.as_ref().map(|(_, path)| path.as_path());
     let silent = hook_silent(&w.common, &w.leader, &view.run, records, ws_path);
     row["hook_silent"] = json!(silent);
+    row["host_card"] = json!(host_card(records, silent));
     // §33.1: `delivery` is the channel plan at emit time; `submitted` the
     // latest observed submission; `retention` is never claimed in 1a.
     let delivery = records.iter().rev().find_map(|r| match &r.payload {
