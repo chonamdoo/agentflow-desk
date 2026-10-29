@@ -614,6 +614,18 @@ fn main() -> ExitCode {
     }
 }
 
+/// `kit.min_version` of the leader's tracked team pin file, if it parses.
+fn team_min_version(cwd: &std::path::Path) -> Option<String> {
+    let common = af_git::common_dir(cwd).ok()?;
+    let leader = af_install::target::leader_of(&common)?;
+    let bytes = af_install::fsutil::read_regular(&leader.join(".agent-flow/team.yaml"))
+        .ok()
+        .flatten()?;
+    let doc = af_decl::yaml::load(&bytes, "team.yaml", 0).ok()?.to_json();
+    let min = doc.get("kit")?.get("min_version")?.as_str()?;
+    (af_core::secret::secret_shaped(min).is_none() && min.len() <= 64).then(|| min.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -709,16 +721,4 @@ mod tests {
         assert_eq!(ts.len(), 20);
         assert!(ts.ends_with('Z') && ts.as_bytes()[10] == b'T');
     }
-}
-
-/// `kit.min_version` of the leader's tracked team pin file, if it parses.
-fn team_min_version(cwd: &std::path::Path) -> Option<String> {
-    let common = af_git::common_dir(cwd).ok()?;
-    let leader = af_install::target::leader_of(&common)?;
-    let bytes = af_install::fsutil::read_regular(&leader.join(".agent-flow/team.yaml"))
-        .ok()
-        .flatten()?;
-    let doc = af_decl::yaml::load(&bytes, "team.yaml", 0).ok()?.to_json();
-    let min = doc.get("kit")?.get("min_version")?.as_str()?;
-    (af_core::secret::secret_shaped(min).is_none() && min.len() <= 64).then(|| min.to_owned())
 }
