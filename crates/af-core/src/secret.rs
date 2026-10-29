@@ -239,9 +239,13 @@ fn url_userinfo(text: &str) -> bool {
 /// whole word or inside a URL query), with the byte offset of its value.
 fn assignment(word: &str) -> Option<(&'static str, usize)> {
     for (eq, _) in word.match_indices('=') {
+        // The key starts after the last character outside `[A-Za-z0-9_-]`,
+        // which may be several bytes long.
         let key_start = word[..eq]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .map_or(0, |i| i + 1);
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '-'))
+            .map_or(0, |(i, c)| i + c.len_utf8());
         let key = &word[key_start..eq];
         if key.is_empty() {
             continue;
@@ -681,6 +685,23 @@ mod tests {
     }
 
     const GH: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+
+    #[test]
+    fn a_non_ascii_character_before_an_equals_sign_is_not_a_panic() {
+        // fuzz secret_redact (feat/1a-fuzz-kani): the key scan stepped one
+        // byte past a multi-byte character, so `Ј=` (and any `키=값` free
+        // string) panicked instead of being judged.
+        for text in ["Ј=", "Ј=x", "a설정=값", "모드=빠름 확인", "ключ=значение"]
+        {
+            assert_eq!(secret_shaped(text), None, "{text}");
+            assert_eq!(argv_secret(&argv(&[text])), None, "{text}");
+        }
+        assert_eq!(secret_shaped("é_TOKEN=abc"), Some("env_secret"));
+        assert_eq!(secret_shaped("ü?token=abc"), Some("token"));
+        let (out, changed) = redact_argv(&argv(&["Ј=", "é_TOKEN=abc"]));
+        assert!(changed);
+        assert_eq!(out, argv(&["Ј=", "é_TOKEN=<redacted:env_secret>"]));
+    }
 
     #[test]
     fn credential_shaped_words_are_detected() {
