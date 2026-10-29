@@ -7,10 +7,11 @@ from dataclasses import dataclass, replace
 from datetime import date
 from decimal import Decimal
 
+from invoicing import money
 from invoicing.customers import Customer
 from invoicing.errors import InvoicingError
 from invoicing.lines import LineItem
-from invoicing.money import quantize, total
+from invoicing.money import total
 from invoicing.numbering import next_number
 from invoicing.rates import rate
 from invoicing.store import InvoiceStore
@@ -45,7 +46,7 @@ def _breakdown(customer: Customer, lines: Sequence[LineItem]) -> tuple[TaxLine, 
         vat = rate(customer.region, tax_class)
         if customer.reverse_charge:
             vat = Decimal("0")
-        rows.append(TaxLine(tax_class, net, vat, quantize(net * vat)))
+        rows.append(TaxLine(tax_class, net, vat, money.quantize(net * vat)))
     return tuple(rows)
 
 

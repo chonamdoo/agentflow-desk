@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 
 from acl import resources
@@ -45,6 +46,11 @@ class Policy:
     def deny(self, role: str, act: Action, pattern: str) -> Rule:
         """Forbid members of `role` to do `act` on resources matching `pattern`; wins over any allow."""
         return self._add(Effect.DENY, role, act, pattern)
+
+    def add_rule(self, role: str, act: Action, pattern: str) -> Rule:
+        """Deprecated: use `allow`."""
+        warnings.warn("Policy.add_rule is deprecated; use Policy.allow", DeprecationWarning, stacklevel=2)
+        return self._add(Effect.ALLOW, role, act, pattern)
 
     def assign(self, user: str, roles: tuple[str, ...]) -> None:
         for role in roles:
