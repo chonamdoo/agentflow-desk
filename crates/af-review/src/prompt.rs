@@ -122,7 +122,11 @@ pub fn render(inputs: &Inputs<'_>) -> Render {
         suffix.push('\n');
     }
     suffix.push_str("</review-diff>\n");
-    Render { prefix, suffix }
+    Render {
+        prefix,
+        suffix,
+        rework: None,
+    }
 }
 
 #[cfg(test)]

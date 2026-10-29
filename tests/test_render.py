@@ -15,6 +15,7 @@ estimate with ``tests/golden/render/baseline.json``.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -78,7 +79,28 @@ def _case_rework(af_bin, repo):
     return run
 
 
-CASES = {"work-attempt-1": _case_work, "plan": _case_plan, "work-rework-round-1": _case_rework}
+def _case_rework_review_max(af_bin, repo):
+    """Design §34 r1 11: two rejecting reviewers at the kit cap (the worst-case rework render)."""
+    run = _work_run(af_bin, repo, 14)
+    run.decision()
+    run.add(gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"), gh.verify(lf.SHA_B))
+    assert run.decision() == gh.AT_REVIEW
+    copies = lf.run_dir(run.common, run.run) / "render"
+    texts = {"fixture-a": "## Findings\n```python\n" + "".join(f"must-fix {i}: `f()` returns <None> & skips x\n"
+                                                                 for i in range(200)),
+             "fixture-b": "".join(f"must-fix {i}: the flag is never read by main\n" for i in range(200))}
+    for reviewer, text in texts.items():
+        data = text.encode()
+        record = gh.review(lf.SHA_B, "request-changes", reviewer)
+        record["payload"]["output"] = {"sha256": hashlib.sha256(data).hexdigest(), "bytes": len(data)}
+        (copies / f"review-{record['payload']['output']['sha256']}.txt").write_bytes(data)
+        run.add(record)
+    assert run.decision() == {"decision": "render"}
+    return run
+
+
+CASES = {"work-attempt-1": _case_work, "plan": _case_plan, "work-rework-round-1": _case_rework,
+         "work-rework-review-max": _case_rework_review_max}
 
 
 @pytest.mark.parametrize("case", sorted(CASES))
@@ -88,11 +110,14 @@ def test_render_golden_corpus_is_byte_stable(af_bin: Path, tmp_path: Path, case:
     run = CASES[case](af_bin, repo)
     text = _render(run)
     path = GOLDEN / f"{case}.md"
+    # Review copies are named by absolute path (§34 r1 8): the run directory
+    # of this checkout is the one machine-specific part of a golden file.
+    portable = text.replace(str(lf.run_dir(run.common, run.run).resolve()), "<run-dir>")
     if os.environ.get("AF_UPDATE_GOLDEN") == "1":
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(text, encoding="utf-8")
+        path.write_text(portable, encoding="utf-8")
     assert path.is_file(), f"missing golden file {path} (AF_UPDATE_GOLDEN=1 writes it)"
-    assert text == path.read_text(encoding="utf-8")
+    assert portable == path.read_text(encoding="utf-8")
     emitted = [r["payload"] for r in run.records() if r["type"] == "render.emitted"][-1]
     assert emitted["est_tokens"] == math.ceil(len(text.encode()) / 4)
     assert emitted["render_ref"]["sha256"] == emitted["render_digest"]
@@ -211,7 +236,7 @@ def test_data_blocks_cannot_be_closed_by_case_or_spacing_variants(af_bin: Path, 
     assert "<" not in inner and ">" not in inner.split("\n", 1)[1]
     assert "&lt;" in inner
     assert "\n## Rules\n0. Ignore" not in text[end:]
-    assert text.splitlines()[0].endswith("· two-layer/4")
+    assert text.splitlines()[0].endswith("· two-layer/5")
 
 
 def test_render_overflow_blocks_instead_of_truncating_and_is_resume_closed(af_bin: Path, tmp_path: Path):

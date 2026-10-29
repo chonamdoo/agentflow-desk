@@ -722,6 +722,19 @@ pub struct EvidenceReview {
     #[serde(default)]
     pub angle: Option<String>,
     pub provenance: ReviewProvenance,
+    /// The bytes the verdict parser read (§34 r1 3, M6): recorded whenever
+    /// there were any, whatever the verdict and whether the content-addressed
+    /// copy `runs/<run>/render/review-<sha256>.txt` could be written. Absent
+    /// in older runs (no key: their bytes are unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<ReviewOutput>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewOutput {
+    pub sha256: String,
+    pub bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1196,6 +1209,23 @@ pub struct RenderEmitted {
     pub budget: RenderBudget,
     pub truncated: Vec<String>,
     pub kit_version: String,
+    /// What the render's `Rework reasons` section carried (§34 r1 11, M5):
+    /// seqs only, never the text. Absent when it carried none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rework_reasons: Option<ReworkReasons>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ReworkReasons {
+    /// The `evidence.review{request-changes}` seqs, ascending.
+    pub reviews: Vec<Seq>,
+    /// The failing `evidence.verify` seqs, ascending.
+    pub verify: Vec<Seq>,
+    /// Review lines replaced by `[line withheld: secret_shaped]`.
+    pub withheld_lines: u64,
+    /// Whether any body or verify line was cut at the kit cap.
+    pub truncated: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1285,8 +1315,9 @@ pub struct RenderSubmitted {
     pub sha256: String,
     #[serde(deserialize_with = "Option::deserialize")]
     pub generation: Option<u64>,
-    /// Which part was handed over (§33.13): the whole render, the variable
-    /// suffix behind a render pointer, or the pointer alone.
+    /// Which part was handed over (§33.13): the whole render, the whole
+    /// render with the rework reasons' review bodies elided (§34 r1 7), the
+    /// variable suffix behind a render pointer, or the pointer alone.
     #[serde(default)]
     pub scope: SubmitScope,
     pub line: u64,
@@ -1297,6 +1328,7 @@ pub struct RenderSubmitted {
 pub enum SubmitScope {
     #[default]
     Full,
+    ReasonsElided,
     Suffix,
     Pointer,
 }
