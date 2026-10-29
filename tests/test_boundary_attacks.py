@@ -442,6 +442,8 @@ FREE = {
     ("StackPin", "id"), ("StackPin", "profile"), ("StackPin", "root"), ("StackPin", "provision_root"),
     ("StackPin", "depends_on"),  # v2.10.12 §5
     ("SchemaError", "expected"), ("SchemaError", "path"),  # v2.10.14 §32.14 (plan.rejected key names)
+    ("SpecAssumption", "id"), ("SpecAssumption", "text"), ("SpecAssumption", "source"),
+    ("SpecBaselined", "decision_sources"),  # 2026-10-29 §3·§5 entry-skill C0 trace
 }
 
 
@@ -492,6 +494,10 @@ CONTROLLED = {
     ("ProviderError", "call_id"), ("ProviderError", "observed_at"), ("ProviderError", "request_id"),
     ("ProviderPin", "model"), ("ProviderPin", "role"), ("RecordedBy", "host"), ("RecordedBy", "session_id"),
     ("RenderEmitted", "invocation"), ("RenderEmitted", "kit_version"), ("RenderEmitted", "prefix_digest"),
+    # §33.1: a controller invocation id (matched against `render.emitted`) and a hex digest.
+    ("RenderSubmitted", "invocation"), ("RenderSubmitted", "sha256"),
+    ("SessionGeneration", "session_id"),  # §33.10: the host session id (like Actor.session_id)
+    ("SessionCompacting", "session_id"),  # §33.11: a bound session id (checked like the generation one)
     ("RenderEmitted", "render_digest"), ("RenderEmitted", "suffix_digest"), ("RenderEmitted", "truncated"),
     ("RenderedSkill", "cause"), ("RenderedSkill", "name"), ("RenderedSkill", "sha256"),
     ("ReviewProvenance", "provider_digest"), ("ReviewProvenance", "provider_path"),
@@ -501,7 +507,9 @@ CONTROLLED = {
     ("RunCreated", "prompt_protocol_digest"), ("RunCreated", "render_format"), ("RunCreated", "security_digest"),
     ("RunCreated", "target_ref"), ("RunCreated", "repo_id"), ("RunDone", "sha"),
     ("SkillPin", "available"),
-    ("SkillPin", "host_delivery"), ("SkillPin", "inject"), ("SkillPin", "sha256"), ("SkillPin", "shadows"),
+    ("SkillPin", "host_delivery"), ("SkillPin", "sha256"), ("SkillPin", "shadows"),
+    # §33.9: a manifest inject path (validated inside the skill dir, like FileRef.path) and its digest.
+    ("InjectFile", "path"), ("InjectFile", "sha256"),
     ("SkillPin", "tier"), ("SpecBaselined", "artifact_digest"), ("SpecBaselined", "artifact_path"),
     ("SpecChecked", "missing"), ("SpecDeltaConfirmed", "artifact_digest"),
     ("SpecDeltaConfirmed", "delta_digest"),

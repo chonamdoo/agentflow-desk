@@ -18,6 +18,7 @@ af-evidence = { path = "crates/af-evidence" }
 af-git = { path = "crates/af-git" }
 af-host = { path = "crates/af-host" }
 af-install = { path = "crates/af-install" }
+af-review = { path = "crates/af-review" }
 af-sandbox = { path = "crates/af-sandbox" }
 include_dir = "=0.7.4"
 landlock = "=0.4.7"
@@ -26,7 +27,7 @@ libc = "=0.2.186"
 hex = { version = "0.4.3", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 serde = { version = "1.0.229", default-features = false }
-serde_json = { version = "1.0.154", default-features = false }
+serde_json = { version = "1.0.154", default-features = false, features = ["float_roundtrip"] }
 sha2 = { version = "0.11.1", default-features = false }
 rustix = { version = "1.1.6", default-features = false }
 # Event-level YAML 1.2 parser under the strict declaration loader (packaging r1

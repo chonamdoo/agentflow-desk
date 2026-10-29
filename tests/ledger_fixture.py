@@ -34,6 +34,11 @@ DIGEST = "d" * 64
 # The bundle copy of a fixture run (`runs/<id>/bundle/composition.yaml`, design §5 v2.10.10).
 FIXTURE_COMPOSITION = b"id: fixture\nversion: 1\n"
 FIXTURE_COMPOSITION_DIGEST = hashlib.sha256(FIXTURE_COMPOSITION).hexdigest()
+# The kit's work prompt: a pinned bundle member like the composition copy
+# (design §33.3, 2026-10-28 — `bundle/<prompt_ref>` against `graph.prompts`).
+WORK_PROMPT = (Path(__file__).resolve().parent.parent / "assets" / "compositions"
+               / "core-stage1" / "prompts" / "work.md").read_bytes()
+WORK_PROMPT_DIGEST = hashlib.sha256(WORK_PROMPT).hexdigest()
 # The golden `digest_expanded` of the built-in core-stage1@1 (design §10.3·§10.4:
 # `next()` interprets only a pinned expansion the kit reproduces, #224). A kit
 # whose expansion differs reads every fixture as `blocked(bundle_invalid)`;
@@ -126,6 +131,8 @@ def write_run(common: Path, run: str, records: list[dict]) -> Path:
     if any(r.get("type") == "bundle.pinned" for r in records) and not bundle.exists():
         bundle.mkdir(mode=0o700)
         (bundle / "composition.yaml").write_bytes(FIXTURE_COMPOSITION)
+        (bundle / "prompts").mkdir(mode=0o700)
+        (bundle / "prompts" / "work.md").write_bytes(WORK_PROMPT)
     return ledger
 
 
@@ -147,7 +154,7 @@ def read_records(ledger: Path) -> list[dict]:
 def run_created(**over) -> dict:
     payload = {
         "kit_version": "2.0.0-alpha.0",
-        "render_format": "two-layer/2",
+        "render_format": "two-layer/4",
         "pricing_digest": DIGEST,
         "prompt_protocol_digest": DIGEST,
         "providers": [{"role": "reviewer", "model": "claude-opus-5-5"}],
@@ -213,7 +220,7 @@ def bundle_pinned(stacks: list[dict] | None = None, verify_stacks: str = "all") 
             "treatment_digest": DIGEST,
             "subgraphs": {},
             "node_types": {},
-            "prompts": {"prompts/work.md": DIGEST},
+            "prompts": {"prompts/work.md": WORK_PROMPT_DIGEST},
             "loader_format": "1",
             "source": None,
             "eval_status": "candidate",

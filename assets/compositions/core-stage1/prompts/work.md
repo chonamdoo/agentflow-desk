@@ -8,7 +8,8 @@ invocation" in the integration workspace, inside the plan's write scope.
   own, runs the pinned gates there and asks independent reviewers; what you
   report about your own work is never evidence.
 - Keep `.agent-flow/spec.md` as it is unless the user asked for a change and
-  confirmed it in chat (a spec delta).
+  confirmed it in chat (a spec delta), and commit it with your work: it is the
+  run's tracked spec artifact.
 - You may leave an advisory handoff for the next session in
   `.agent-flow-scratch/handoff.json` (`af handoff schema`); it is advice,
   never evidence, and grants nothing.

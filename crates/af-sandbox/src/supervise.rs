@@ -24,6 +24,7 @@ use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// SIGTERM → SIGKILL grace (§6).
@@ -58,6 +59,12 @@ pub struct Outcome {
     pub spawn_errno: Option<i32>,
     /// Group members still present after SIGKILL and the reap limit.
     pub unreaped: bool,
+    /// Descendants that had left the group were found (and killed) after it
+    /// was gone — the command did not end with its own process group.
+    pub escaped: bool,
+    /// The supervisor was interrupted (SIGINT·SIGTERM·SIGHUP with
+    /// [`interrupt_handlers`] installed) and ended the command itself.
+    pub interrupted: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
 }
@@ -97,13 +104,17 @@ fn own_children() -> Vec<libc::pid_t> {
 
 /// Kill and reap every remaining child (descendants that left the group
 /// and were re-parented here). Returns false if some are left at the limit.
-fn kill_remaining_children(limit: Duration) -> bool {
+/// `(all gone, any found)`: whether no child is left, and whether there
+/// was any to kill (a descendant that left the group).
+fn kill_remaining_children(limit: Duration) -> (bool, bool) {
     let deadline = Instant::now() + limit;
+    let mut found = false;
     loop {
         let children = own_children();
         if children.is_empty() {
-            return true;
+            return (true, found);
         }
+        found = true;
         for pid in &children {
             // SAFETY: kill/waitpid on our own children.
             unsafe {
@@ -113,7 +124,7 @@ fn kill_remaining_children(limit: Duration) -> bool {
             }
         }
         if Instant::now() >= deadline {
-            return own_children().is_empty();
+            return (own_children().is_empty(), found);
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -289,9 +300,54 @@ enum Phase {
     },
 }
 
+static INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_interrupt(_: libc::c_int) {
+    INTERRUPTED.store(true, Ordering::SeqCst);
+}
+
+/// Route SIGINT·SIGTERM·SIGHUP to a flag the supervision loop watches (the
+/// supervisor then ends the command's group and its escaped descendants
+/// and reports `interrupted`), or back to the default disposition.
+pub fn interrupt_handlers(install: bool) {
+    let handler: libc::sighandler_t = if install {
+        on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t
+    } else {
+        libc::SIG_DFL
+    };
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        // SAFETY: sigaction with a handler that only stores to an atomic.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(sig, &action, std::ptr::null_mut());
+        }
+    }
+}
+
+/// Whether an interrupt arrived since the handlers were installed.
+pub fn interrupted() -> bool {
+    INTERRUPTED.load(Ordering::SeqCst)
+}
+
 /// Spawn `command` in a new session with captured output and supervise it
 /// to the end. `confine` runs in the child after `setsid()`, before `exec`.
-pub fn run<F>(mut command: Command, limits: Limits, mut confine: F) -> io::Result<Outcome>
+pub fn run<F>(command: Command, limits: Limits, confine: F) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    run_observed(command, limits, confine, &mut |_, _| {})
+}
+
+/// [`run`], telling `on_start` the child's `(pid, start_time)` once it runs
+/// (a caller records it so a later process can confirm it is gone).
+pub fn run_observed<F>(
+    mut command: Command,
+    limits: Limits,
+    mut confine: F,
+    on_start: &mut dyn FnMut(u32, Option<u64>),
+) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
@@ -325,6 +381,7 @@ where
     let pid = child.id();
     // Read before any wait: the child is at worst an unreaped zombie here.
     let start_time = start_time_of(pid);
+    on_start(pid, start_time);
     let mut out = Stream::new(child.stdout.take().map(OwnedFd::from));
     let mut err = Stream::new(child.stderr.take().map(OwnedFd::from));
     for stream in [&out, &err] {
@@ -338,6 +395,7 @@ where
         status: None,
     };
     let mut timed_out = false;
+    let mut was_interrupted = false;
     let mut unreaped = false;
     let mut phase = Phase::Running;
     loop {
@@ -347,6 +405,16 @@ where
         let now = Instant::now();
         match phase {
             Phase::Running => {
+                if interrupted() && group.status.is_none() {
+                    // Interrupted: no grace — the group goes now.
+                    was_interrupted = true;
+                    signal_group(group.pgid, libc::SIGKILL);
+                    phase = Phase::Terminating {
+                        term_at: now,
+                        kill_at: Some(now),
+                    };
+                    continue;
+                }
                 if group.status.is_some() || now.duration_since(started) >= limits.timeout {
                     timed_out = group.status.is_none();
                     signal_group(group.pgid, libc::SIGTERM);
@@ -380,7 +448,8 @@ where
         }
         wait_readable(&[&out, &err], POLL_INTERVAL_MS);
     }
-    if !kill_remaining_children(KILL_REAP_LIMIT) {
+    let (gone, escaped) = kill_remaining_children(KILL_REAP_LIMIT);
+    if !gone {
         unreaped = true;
     }
     out.drain(limits.output_limit);
@@ -403,6 +472,8 @@ where
         output_truncated: out.truncated || err.truncated,
         spawn_errno: None,
         unreaped,
+        escaped,
+        interrupted: was_interrupted,
         stdout: out.kept,
         stderr: err.kept,
     })

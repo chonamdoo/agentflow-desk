@@ -253,6 +253,7 @@ pub struct State {
     integration_ws: BTreeSet<String>,
     /// The latest `bundle.observed` is not `same` (#224, v2.10.10).
     bundle_bad: bool,
+    bundle_unreadable: bool,
     /// The latest leader fact is `leader.unmeasured` (#111, v2.10.10).
     leader_unmeasured: bool,
 }
@@ -391,7 +392,10 @@ impl State {
             }
             Payload::LeaderUnmeasured(_) => self.leader_unmeasured = true,
             Payload::BundleObserved(observed) => {
-                self.bundle_bad = observed.state != crate::record::BundleState::Same;
+                use crate::record::BundleState;
+                self.bundle_bad =
+                    matches!(observed.state, BundleState::Mismatch | BundleState::Missing);
+                self.bundle_unreadable = observed.state == BundleState::Unreadable;
             }
             Payload::ApprovalRevisionCapAck(ack) => {
                 self.revision_acks
@@ -524,6 +528,9 @@ impl State {
         };
         if self.bundle_bad {
             return Next::just(Decision::Blocked(Blocked::BundleInvalid));
+        }
+        if self.bundle_unreadable {
+            return Next::just(Decision::Blocked(Blocked::Io));
         }
         if !self.lost_ws.is_empty() {
             return Next::just(Decision::Blocked(Blocked::ClaimMissing));
@@ -1242,18 +1249,35 @@ impl State {
         // exited: a clean tree recorded in this invocation whose commit is
         // not the one it started from (the session committed and called
         // `continue`; a dirty tree is never evidenced, §9).
+        // The round's window opens when its work may begin (§32.14,
+        // 2026-10-29): for the first invocation of this node path, at the
+        // `plan.validated` it is bound to — a commit made after the plan was
+        // accepted but before the transition `continue` is this node's work
+        // (the spec commit before it is not); for a rework round, at entry.
+        let rework = self.records.iter().any(|r| {
+            r.seq < inv.entered
+                && matches!(&r.payload, Payload::EdgeTaken(e) if e.to_path == inv.path)
+        });
+        let floor = if rework {
+            inv.entered
+        } else {
+            inv.inputs
+                .get("plan.validated")
+                .copied()
+                .map_or(inv.entered, |v| v.min(inv.entered))
+        };
         let start = self
             .records
             .iter()
             .rev()
-            .filter(|r| r.seq <= inv.entered)
+            .filter(|r| r.seq <= floor)
             .filter_map(|r| match &r.payload {
                 Payload::EvidenceTree(t) if t.clean => Some(t.sha.clone()),
                 _ => None,
             })
             .next();
         if let Some((tree_seq, sha)) = self.latest_tree()
-            && tree_seq > inv.entered
+            && tree_seq > floor
             && Some(&sha) != start.as_ref()
         {
             return Step::Emit {

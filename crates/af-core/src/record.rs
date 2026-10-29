@@ -270,6 +270,21 @@ pub struct SpecBaselined {
     pub artifact_path: String,
     pub artifact_digest: String,
     pub items: Vec<SpecItem>,
+    /// Entry-skill C0 trace (§3 Spec revision, 2026-10-29): shown, never a
+    /// criterion or a gate input; absent when the artifact has no section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<SpecAssumption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_sources: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecAssumption {
+    pub id: String,
+    pub text: String,
+    /// `user` | `agent` | `doc <ref>`.
+    pub source: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +427,9 @@ pub enum BundleState {
     Same,
     Mismatch,
     Missing,
+    /// §33.3 (2026-10-28): the copy could not be read (EIO, permission) —
+    /// the re-evaluable `io`, not the abort-only `bundle_invalid`.
+    Unreadable,
 }
 
 /// v2.10.10 `leader.unmeasured`: the leader observation did not answer.
@@ -1054,7 +1072,7 @@ pub struct SkillPin {
     pub sha256: String,
     pub tier: String,
     pub bytes: u64,
-    pub inject: Vec<String>,
+    pub inject: Vec<InjectFile>,
     pub available: Vec<String>,
     pub source: Map<Value>,
     pub eval_status: Value,
@@ -1063,6 +1081,16 @@ pub struct SkillPin {
     pub attached_to: Vec<AttachedTo>,
     pub locked: bool,
     pub shadowable: bool,
+}
+
+/// One manifest `inject` file beyond SKILL.md (§33.9, 2026-10-28): its
+/// path in the skill directory and its pinned bytes.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct InjectFile {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1194,6 +1222,85 @@ pub enum Delivery {
     Offered,
 }
 
+/// §8.3·§33.11 `session.compacting`: the host announced a compaction of a
+/// session's context (Claude PreCompact). Observation only: a later
+/// `session.generation` must follow before `retention` is `observed` again.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionCompacting {
+    pub session_id: String,
+    pub trigger: CompactTrigger,
+    /// The ws spool line it was collected from (the collection watermark).
+    pub line: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactTrigger {
+    Manual,
+    Auto,
+}
+
+/// §33.2 (1)·§33.10 `session.generation`: a host session's context was
+/// rebuilt (SessionStart `compact|resume` observed by `session-render`).
+/// Ownership and task state never follow from it; never a `next()` input.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SessionGeneration {
+    pub session_id: String,
+    pub generation: u64,
+    pub cause: GenerationCause,
+    pub source: GenerationSource,
+    /// The ws spool line it was collected from (the collection watermark).
+    pub line: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationCause {
+    Compact,
+    Resume,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationSource {
+    Hook,
+    Transcript,
+}
+
+/// §33.1 (2026-10-28) `render.submitted`: a channel handed the render
+/// bytes of an attempt to the host (the bind hook after its stdout write,
+/// a launcher after its argv/stdin write). Collected by `continue` from the
+/// ws spool `renders.jsonl` (`line` = its line index). An observation, never
+/// a completion proof (#181) and never a `next()` input.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RenderSubmitted {
+    pub invocation: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub attempt: Option<u64>,
+    pub channel: RenderChannel,
+    pub bytes: u64,
+    pub sha256: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub generation: Option<u64>,
+    /// Which part was handed over (§33.13): the whole render, the variable
+    /// suffix behind a render pointer, or the pointer alone.
+    #[serde(default)]
+    pub scope: SubmitScope,
+    pub line: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmitScope {
+    #[default]
+    Full,
+    Suffix,
+    Pointer,
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RenderChannel {
@@ -1284,6 +1391,10 @@ pub struct CostCall {
     pub output_tokens: Option<u64>,
     #[serde(default)]
     pub usd: Option<f64>,
+    /// A provider-reported total when the token split is not reported
+    /// (Codex reviewer `tokens used`, §21 2026-10-29).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
     pub status: CostStatus,
     #[serde(default)]
     pub attempt: Option<u64>,
@@ -1478,6 +1589,9 @@ pub enum Payload {
     PolicyOverride(PolicyOverride),
     BundlePinned(BundlePinned),
     RenderEmitted(RenderEmitted),
+    RenderSubmitted(RenderSubmitted),
+    SessionGeneration(SessionGeneration),
+    SessionCompacting(SessionCompacting),
     ProviderError(ProviderError),
     CostCall(CostCall),
     LeaderObserved(LeaderObserved),
@@ -1553,6 +1667,9 @@ record_types! {
     "policy.override" => PolicyOverride,
     "bundle.pinned" => BundlePinned,
     "render.emitted" => RenderEmitted,
+    "render.submitted" => RenderSubmitted,
+    "session.generation" => SessionGeneration,
+    "session.compacting" => SessionCompacting,
     "provider.error" => ProviderError,
     "cost.call" => CostCall,
     "leader.observed" => LeaderObserved,

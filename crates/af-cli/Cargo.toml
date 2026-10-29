@@ -20,6 +20,7 @@ af-evidence.workspace = true
 af-git.workspace = true
 af-host.workspace = true
 af-install.workspace = true
+af-review.workspace = true
 af-sandbox.workspace = true
 rustix = { workspace = true, features = ["std", "fs", "process"] }
 serde = { workspace = true, features = ["std"] }

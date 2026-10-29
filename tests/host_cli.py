@@ -32,6 +32,8 @@ HOST_EVENT_KEYS = {
     "agent_id",
     "permission_mode",
     "transcript_path",
+    "session_source",
+    "compact_trigger",
     "attribution",
     "unrecognized_payload",
     "raw_digest",

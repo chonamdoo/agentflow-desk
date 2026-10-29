@@ -121,10 +121,18 @@ fn changed_paths_max(records: &[Record]) -> usize {
 /// Whether `git status --porcelain -z` output shows a change other than an
 /// untracked runtime record v2 itself writes (`.agent-flow-scratch/` spool).
 fn dirty(status: &[u8]) -> bool {
+    !dirty_paths(status).is_empty()
+}
+
+/// The paths of `git status --porcelain -z` output that make the tree
+/// dirty (an unparsable item counts as `?`).
+fn dirty_paths(status: &[u8]) -> Vec<String> {
+    let mut out = Vec::new();
     let mut items = status.split(|b| *b == 0).filter(|i| !i.is_empty());
     while let Some(item) = items.next() {
         if item.len() < 4 {
-            return true;
+            out.push("?".to_owned());
+            continue;
         }
         let path = String::from_utf8_lossy(&item[3..]).into_owned();
         if matches!(item[0], b'R' | b'C') {
@@ -135,10 +143,37 @@ fn dirty(status: &[u8]) -> bool {
                 .iter()
                 .any(|p| path.starts_with(p));
         if !runtime {
-            return true;
+            out.push(path);
         }
     }
-    false
+    out
+}
+
+/// The `tree_hint:` line of `continue` (§33.13): what keeps the int ws
+/// dirty now, for display only (never recorded, never a Decision input).
+pub fn tree_hint(ctl: &Ctl, ws: &Path) -> Option<String> {
+    let status = ctl
+        .observe(
+            ws,
+            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        )
+        .ok()?;
+    let paths = dirty_paths(&status);
+    if paths.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = paths.iter().take(8).map(String::as_str).collect();
+    let more = paths.len().saturating_sub(shown.len());
+    Some(format!(
+        "tree_hint: dirty — not committed: {}{} — commit everything, `.agent-flow/spec.md` included \
+         (the controller takes only a clean committed tree), then run `af continue` again",
+        shown.join(", "),
+        if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        }
+    ))
 }
 
 /// The `evidence.tree` payload of the int ws now (`None`: unborn HEAD).
@@ -207,11 +242,11 @@ pub fn tree_is_new(records: &[Record], payload: &Value) -> bool {
 
 // --- appends -------------------------------------------------------------------------------
 
-fn rec(kind: &str, payload: Value) -> Map<String, Value> {
+pub(crate) fn rec(kind: &str, payload: Value) -> Map<String, Value> {
     start::record(kind, payload, start::controller_actor(), None, None)
 }
 
-fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
+pub(crate) fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
     let bytes = dir
         .read_ledger()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
@@ -224,7 +259,7 @@ fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
 
 /// Append `records` (lock held); `receipts[i]` is written as
 /// `verify/<seq>.json` of record `i` before it.
-fn append_held(
+pub(crate) fn append_held(
     dir: &RunDir,
     lock: &RunLock,
     run: &str,
@@ -299,19 +334,22 @@ pub fn has_profile_copies(records: &[Record]) -> bool {
 
 /// The bundle state of the profile copies: `None` when they all resolve to
 /// their pins, else `Some(missing)`.
-pub fn profile_copies_state(dir: &RunDir, records: &[Record]) -> Option<bool> {
+pub fn profile_copies_state(dir: &RunDir, records: &[Record]) -> af_core::record::BundleState {
+    use af_core::record::BundleState;
+    let mut state = BundleState::Same;
     if !has_profile_copies(records) {
-        return None;
+        return state;
     }
     for pin in pinned_stacks(records) {
-        match dir.read_in("bundle", &profile_copy_name(&pin.id)) {
-            Ok(None) => return Some(true),
-            Err(_) => return Some(false),
-            Ok(Some(_)) if stack_profile(dir, &pin).is_none() => return Some(false),
-            Ok(Some(_)) => {}
-        }
+        let member = match dir.read_in("bundle", &profile_copy_name(&pin.id)) {
+            Ok(None) => BundleState::Missing,
+            Err(e) => crate::interp::member_state(Err(e), ""),
+            Ok(Some(_)) if stack_profile(dir, &pin).is_none() => BundleState::Mismatch,
+            Ok(Some(_)) => BundleState::Same,
+        };
+        state = crate::interp::worse(state, member);
     }
-    None
+    state
 }
 
 /// The stack's profile from the bundle copy, re-resolved and checked
@@ -1310,7 +1348,7 @@ fn state_root() -> Result<PathBuf, Fail> {
 
 /// `<state>/verify/<repo_id>/<run>/`, after the §5 checks of the central
 /// roots (no symlink, owned by us, not group/world-writable).
-fn run_root(records: &[Record], run: &str) -> Result<PathBuf, Fail> {
+pub(crate) fn run_root(records: &[Record], run: &str) -> Result<PathBuf, Fail> {
     let state = state_root()?;
     let repo = repo_id(records);
     let mut at = state.clone();
@@ -1370,7 +1408,7 @@ fn owner_of(dir: &Path) -> Option<(u32, u64)> {
     Some((pid.parse().ok()?, start.parse().ok()?))
 }
 
-fn own(dir: &Path) -> io::Result<()> {
+pub(crate) fn own(dir: &Path) -> io::Result<()> {
     let me = std::process::id();
     let stat = fs::read_to_string("/proc/self/stat")?;
     let start = af_sandbox::supervise::parse_start_time(&stat).unwrap_or(0);
@@ -1380,7 +1418,7 @@ fn own(dir: &Path) -> io::Result<()> {
 
 /// Remove the run's verify directories whose owner process is gone (all of
 /// them with `all`). Called under the run lock.
-fn sweep(root: &Path, all: bool) {
+pub(crate) fn sweep(root: &Path, all: bool) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
@@ -1403,7 +1441,7 @@ pub fn remove_run_dirs(records: &[Record], run: &str) {
     let _ = fs::remove_dir(&root);
 }
 
-fn ended(records: &[Record]) -> bool {
+pub(crate) fn ended(records: &[Record]) -> bool {
     records
         .iter()
         .any(|r| matches!(r.payload, Payload::RunDone(_) | Payload::RunAborted(_)))

@@ -109,8 +109,8 @@ def test_release_dry_run_fails_closed_when_a_packaging_step_fails(
 SKILL_MD = ".agent-flow/skills/agent-flow/SKILL.md"
 GENERIC = ".agent-flow/profiles/generic.yaml"
 TEMPLATE = ".agent-flow/templates/_shared/review/correctness.md"
-HOOK_NAMES = ("bind-host-worktree", "guard-host-worktree", "guard-protected-branch",
-              "spool-command-run", "worktree-tripwire")
+HOOK_NAMES = ("bind-host-worktree", "guard-host-worktree", "guard-protected-branch", "session-compacting",
+              "session-render", "spool-command-run", "worktree-tripwire")  # + 1b §33.10·§33.11
 
 
 @pytest.fixture
@@ -1026,3 +1026,87 @@ def test_installed_at_is_first_install_time(af_bin: Path, leader: Path, home: Pa
     for args in ((), ("--recover",)):
         ih.install(af_bin, leader, home, *args)
         assert ih.kit_json(leader)["installed_at"] == first
+
+
+def test_install_runs_the_installed_copy_once_and_refuses_a_non_executable_location(af_bin: Path, tmp_path: Path):
+    """원장 #164 — 유지(설치본은 clone별·kit 소유 등급) — 설계 §15 v2.10.15 R1(2026-10-29 설치 형태 리뷰): install은 commit 전에 설치 위치에서 바이너리 사본을 `--version`으로 한 번 실행한다 — `.git`이 noexec mount면 run 시점이 아니라 install에서 rc 2로 거부하고 kit.json·hook 등록·symlink를 쓰지 않는다(probe 사본도 남기지 않는다); 실행 가능한 위치에서는 평소대로 설치된다."""
+    if shutil.which("unshare") is None:
+        pytest.fail("unshare is required (CI and the dev container carry it)")
+    leader = ih.make_repo(tmp_path / "leader")
+    home = tmp_path / "home"
+    home.mkdir()
+    (leader / ".git" / "agent-flow").mkdir()
+    script = (
+        f"mount -t tmpfs -o noexec tmpfs {shlex.quote(str(leader / '.git' / 'agent-flow'))} || exit 99\n"
+        f"cd {shlex.quote(str(leader))}\n"
+        f"env -i PATH=/usr/bin:/bin HOME={shlex.quote(str(home))} {shlex.quote(str(af_bin))} install; echo \"rc=$?\"\n"
+        "ls -A .git/agent-flow .git/agent-flow/kit/bin 2>/dev/null | tr '\\n' ' '; echo\n"
+        "test -e .claude/settings.local.json && echo settings=yes || echo settings=no\n"
+        "test -e .agent-flow/bin/af && echo link=yes || echo link=no\n"
+    )
+    out = subprocess.run(["unshare", "-rm", "sh", "-c", script], capture_output=True, text=True, timeout=120)
+    assert "rc=2" in out.stdout, out.stdout + out.stderr
+    assert "installed binary cannot run at" in out.stdout + out.stderr and "noexec" in out.stdout + out.stderr
+    listing = out.stdout.split("rc=2", 1)[1].splitlines()[1]
+    assert "kit.json" not in listing and ".probe-" not in listing, listing
+    assert "settings=no" in out.stdout and "link=no" in out.stdout
+    ih.ok_install(af_bin, leader, home)  # the same repo on an executable location installs as usual
+    assert ih.kit_json(leader)["generation"] == 1
+    assert not list((ih.kit_dir(leader) / "bin").glob(".probe-*"))
+
+
+def test_moved_leader_is_reported_and_reinstall_repins_without_file_edits(af_bin: Path, tmp_path: Path):
+    """원장 #164 — 유지 / #203 — 유지(hook은 무결성 실패에 exit 0) — 설계 §14.1 v2.10.15 R2: leader 디렉터리를 옮기면 설치본 직접 호출·origin·hook 모두 "the repository moved from <기록 경로>"로 이동을 이름 붙이고(hook은 판정 없이 exit 0), `status`의 `hook_integrity.detail`에도 같은 문장이 나온다; 새 위치에서 `af install` 한 번으로 새 세대가 pin되고 hook 등록·symlink가 새 경로를 가리키며 사람이 고치는 파일은 0이다."""
+    old = ih.install_repo(af_bin, tmp_path / "old")
+    home = tmp_path / "home"
+    new = tmp_path / "new"
+    old.rename(new)
+    direct = ih.run(new / ".git" / "agent-flow" / "kit" / "bin" / "af", "start", "--composition", "core-stage1",
+                    cwd=new, home=home)
+    assert direct.returncode == 2 and f"moved from {old}" in direct.stderr, direct.stderr
+    origin = ih.run(af_bin, "start", "--composition", "core-stage1", cwd=new, home=home)
+    assert origin.returncode == 2 and f"moved from {old}" in origin.stderr, origin.stderr
+    hook = ih.run(af_bin, "hook", "guard-host-worktree", cwd=new, home=home, stdin="{}")
+    assert hook.returncode == 0 and "moved from" in hook.stderr
+    status = json.loads(ih.run(af_bin, "status", cwd=new, home=home).stdout)
+    assert any(f"moved from {old}" in d for d in status["install"]["hook_integrity"]["detail"])
+    ih.ok_install(af_bin, new, home)
+    record = ih.kit_json(new)
+    assert record["generation"] == 2 and record["root"]["leader"] == str(new)
+    assert all(str(new) in cmd and str(old) not in cmd for _, cmd in ih.managed_commands(ih.claude_settings(new)))
+    assert os.readlink(new / ".agent-flow" / "bin" / "af") == str(ih.installed_binary(new))
+    again = json.loads(ih.run(af_bin, "status", cwd=new, home=home).stdout)
+    assert again["install"]["hook_integrity"]["state"] == "ok"
+
+
+def test_missing_installation_message_names_the_team_min_version(af_bin: Path, tmp_path: Path):
+    """원장 #15 — 유지(설치본 없는 checkout은 rc 2, 쓰기 0) — 설계 §16 v2.10.15 R3: 설치본 없는 clone에서 origin 밖 명령의 rc 2 안내는 tracked `.agent-flow/team.yaml`의 `kit.min_version`을 함께 말한다(읽기만 — 아무것도 쓰지 않고 자동 설치하지 않는다); team.yaml이 없으면 그 문장도 없다."""
+    leader = ih.make_repo(tmp_path / "leader")
+    home = tmp_path / "home"
+    home.mkdir()
+    plain = ih.run(af_bin, "start", "--composition", "core-stage1", cwd=leader, home=home)
+    assert plain.returncode == 2 and "could not be found" in plain.stderr and "team requires" not in plain.stderr
+    (leader / ".agent-flow").mkdir()
+    (leader / ".agent-flow" / "team.yaml").write_text(
+        "schema: 1\nkit:\n  min_version: 2.0.0-alpha.0\n  pin: compatible\n", encoding="utf-8")
+    before = ih.tree_state(leader)
+    told = ih.run(af_bin, "start", "--composition", "core-stage1", cwd=leader, home=home)
+    assert told.returncode == 2 and "the team requires kit >= 2.0.0-alpha.0" in told.stderr, told.stderr
+    assert ih.tree_state(leader) == before and not (leader / ".git" / "agent-flow").exists()
+
+
+def test_a_personal_skill_with_the_entry_skill_name_is_reported_and_left_alone(af_bin: Path, tmp_path: Path):
+    """원장 #228 — 유지(host 디렉터리의 외부 스킬은 관측·표시만) — 설계 §11 v2.10.15(진입 스킬 이름 `agent-flow`): Claude Code는 같은 이름이면 personal `~/.claude/skills/`가 project보다 우선하고 충돌을 알리지 않으므로 `[doc]`, install은 personal 위치에 `agent-flow` 스킬이 있으면 그 경로를 이름 붙여 경고하고(rc 0) 그 파일의 바이트는 그대로 둔다; 없으면 경고도 없다."""
+    leader = ih.make_repo(tmp_path / "leader")
+    home = tmp_path / "home"
+    home.mkdir()
+    quiet = ih.ok_install(af_bin, leader, home)
+    assert "shadows this project" not in quiet.stderr
+    personal = home / ".claude" / "skills" / "agent-flow" / "SKILL.md"
+    personal.parent.mkdir(parents=True)
+    personal.write_text("---\nname: agent-flow\ndescription: v1 leftover\n---\nold\n", encoding="utf-8")
+    before = personal.read_bytes()
+    told = ih.ok_install(af_bin, leader, home)
+    assert f"a personal skill {personal.parent} shadows this project's `/agent-flow` entry skill" in told.stderr
+    assert personal.read_bytes() == before
+    assert (leader / ".claude" / "skills" / "agent-flow").is_symlink()

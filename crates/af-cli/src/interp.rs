@@ -25,7 +25,7 @@ use std::path::Path;
 use af_core::Decision;
 use af_core::ledger::{Record, sha256_hex};
 use af_core::next::{Effect, State, fold};
-use af_core::record::{CostKind, CostStatus, Payload};
+use af_core::record::{BundleState, CostKind, CostStatus, Payload};
 use af_core::render::{self, Inputs, SkillBody};
 use serde_json::{Map, Value, json};
 
@@ -445,6 +445,168 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
     Ok(Some(payload))
 }
 
+/// Move the hook spool `<ws>/.agent-flow-scratch/renders.jsonl` into facts
+/// (§33.1·§33.10): a SessionStart line is a `session.generation` (the
+/// session's previous generation + 1), and any line naming a recorded
+/// `render.emitted` of its attempt is a `render.submitted` stamped with the
+/// session's generation at that point. Lines are untrusted routing data;
+/// each is taken once (`line` on both facts is the
+/// watermark — every fact records its spool line index).
+fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<usize, Fail> {
+    let path = ws.join(".agent-flow-scratch").join("renders.jsonl");
+    let bytes = match af_install::fsutil::read_regular(&path) {
+        Ok(Some(bytes)) => bytes,
+        _ => return Ok(0),
+    };
+    // One watermark per fact kind (Codex review P2): a line that yields a
+    // generation and a submission resumes the missing one after a crash
+    // between the two appends, without a second generation.
+    let next_generation = spool_watermark(l.records(), |p| match p {
+        Payload::SessionGeneration(g) => Some(g.line),
+        _ => None,
+    });
+    let next_submission = spool_watermark(l.records(), |p| match p {
+        Payload::RenderSubmitted(s) => Some(s.line),
+        _ => None,
+    });
+    let next_compacting = spool_watermark(l.records(), |p| match p {
+        Payload::SessionCompacting(c) => Some(c.line),
+        _ => None,
+    });
+    let next_line = next_generation.min(next_submission).min(next_compacting);
+    // A spool session id is untrusted: only an id of this run's binding log
+    // that is not secret-shaped is ever written (AGENTS.md, Codex review P1).
+    let bound: Vec<String> = match (
+        root.parent().and_then(Path::parent).and_then(Path::parent),
+        root.file_name().and_then(|n| n.to_str()),
+    ) {
+        (Some(common), Some(run)) => af_boundary::binding::read_run(common, run)
+            .into_iter()
+            .map(|b| b.session_id)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let mut added = 0;
+    for (index, text) in bytes.split(|b| *b == b'\n').enumerate() {
+        let index = index as u64;
+        if index < next_line || text.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(text) else {
+            continue;
+        };
+        if v["schema"] != 1 {
+            continue;
+        }
+        let session = v["session_id"].as_str().filter(|s| {
+            bound.iter().any(|b| b == s) && af_core::secret::secret_shaped(s).is_none()
+        });
+        let generation_of = |records: &[Record], session: Option<&str>| -> u64 {
+            session.map_or(0, |id| {
+                records
+                    .iter()
+                    .filter(|r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == id))
+                    .count() as u64
+            })
+        };
+        if v["event"] == "pre_compact" {
+            if let (true, Some(id), Some(trigger)) = (
+                index >= next_compacting,
+                session,
+                v["trigger"]
+                    .as_str()
+                    .filter(|t| matches!(*t, "manual" | "auto")),
+            ) {
+                l.push(rec(
+                    "session.compacting",
+                    json!({"session_id": id, "trigger": trigger, "line": index}),
+                    None,
+                    None,
+                ))?;
+                added += 1;
+            }
+            continue;
+        }
+        let (channel, start) = match (v["event"].as_str(), v["channel"].as_str()) {
+            (None | Some("bind"), Some("continue_context")) => ("continue_context", false),
+            (Some("session_start"), Some("session_render")) => ("session_render", true),
+            _ => continue,
+        };
+        if start && index >= next_generation {
+            let (Some(id), Some(cause)) = (
+                session,
+                v["cause"]
+                    .as_str()
+                    .filter(|c| matches!(*c, "compact" | "resume")),
+            ) else {
+                continue;
+            };
+            let generation = generation_of(l.records(), Some(id)) + 1;
+            l.push(rec(
+                "session.generation",
+                json!({"session_id": id, "generation": generation, "cause": cause, "source": "hook",
+                       "line": index}),
+                None,
+                None,
+            ))?;
+            added += 1;
+        }
+        let (Some(invocation), Some(attempt), Some(size), Some(sha)) = (
+            v["invocation"].as_str(),
+            v["attempt"].as_u64(),
+            v["bytes"].as_u64(),
+            v["sha256"].as_str(),
+        ) else {
+            continue;
+        };
+        if index < next_submission || sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            continue;
+        }
+        let task = l.records().iter().find_map(|r| match &r.payload {
+            Payload::RenderEmitted(e)
+                if e.invocation == invocation && e.attempt == Some(attempt) =>
+            {
+                r.task.clone()
+            }
+            _ => None,
+        });
+        let Some(task) = task else {
+            continue;
+        };
+        // An unknown scope is not widened to `full` (§33.13).
+        let scope = match v.get("scope") {
+            None => "full",
+            Some(s) => match s.as_str() {
+                Some(s @ ("full" | "suffix" | "pointer")) => s,
+                _ => continue,
+            },
+        };
+        let generation = generation_of(l.records(), session);
+        l.push(rec(
+            "render.submitted",
+            json!({"invocation": invocation, "attempt": attempt, "channel": channel,
+                   "bytes": size, "sha256": sha, "generation": generation, "scope": scope,
+                   "line": index}),
+            Some(&task),
+            Some(attempt),
+        ))?;
+        added += 1;
+    }
+    Ok(added)
+}
+
+/// One past the highest spool line a fact kind recorded (0 when none):
+/// one watermark per fact kind, so a line that yields several facts resumes
+/// the missing ones after a crash between appends (Codex review P2).
+fn spool_watermark(records: &[Record], line: impl Fn(&Payload) -> Option<u64>) -> u64 {
+    records
+        .iter()
+        .filter_map(|r| line(&r.payload).map(|n| n + 1))
+        .max()
+        .unwrap_or(0)
+}
+
 type Excerpt = render::HandoffExcerpt;
 
 /// The latest valid handoff from its run-dir snapshot: `(attempt,
@@ -487,6 +649,12 @@ pub fn collect(
     if confirmed > 0 {
         observed.insert("cost_confirmed".into(), json!(confirmed));
     }
+    if let Some(ws) = ws {
+        let submitted = collect_submissions(l, root, ws)?;
+        if submitted > 0 {
+            observed.insert("render_submitted".into(), json!(submitted));
+        }
+    }
     if let Some(ws) = ws
         && let Some(h) = collect_handoff(l, ws)?
     {
@@ -500,26 +668,100 @@ pub fn collect(
 
 // --- render -------------------------------------------------------------------------------
 
+/// How a bundle member read compares to its pin (§33.3, 2026-10-28):
+/// `same`, `mismatch` (other bytes, or a non-regular file / symlink in its
+/// place), `missing`, or `unreadable` (the read itself failed — EIO,
+/// permission — the re-evaluable `io`, never a new digest).
+pub fn member_state(read: std::io::Result<Option<Vec<u8>>>, pinned: &str) -> BundleState {
+    match read {
+        Ok(Some(bytes)) if sha256_hex(&bytes) == pinned => BundleState::Same,
+        Ok(Some(_)) => BundleState::Mismatch,
+        Ok(None) => BundleState::Missing,
+        Err(e) => match e.raw_os_error() {
+            Some(code)
+                if code == rustix::io::Errno::LOOP.raw_os_error()
+                    || code == rustix::io::Errno::NOTDIR.raw_os_error()
+                    || code == rustix::io::Errno::ISDIR.raw_os_error() =>
+            {
+                BundleState::Mismatch
+            }
+            Some(_) => BundleState::Unreadable,
+            None => BundleState::Mismatch,
+        },
+    }
+}
+
+/// The worse of two member states: a changed member makes the bundle
+/// invalid whatever else could not be read.
+pub fn worse(a: BundleState, b: BundleState) -> BundleState {
+    let rank = |s: BundleState| match s {
+        BundleState::Same => 0,
+        BundleState::Unreadable => 1,
+        BundleState::Missing => 2,
+        BundleState::Mismatch => 3,
+    };
+    if rank(b) > rank(a) { b } else { a }
+}
+
 /// The attached skills' bundle copies against their pins (v2.10.14 PR #25
-/// review): `None` when every attached copy matches its `sha256`,
-/// `Some(true)` when one is missing, `Some(false)` when one is unreadable
-/// or differs. Attached copies are bundle members (`bundle_invalid`).
-pub fn skill_copies_state(dir: &RunDir, records: &[Record]) -> Option<bool> {
-    let bundle = records.iter().find_map(|r| match &r.payload {
+/// review): attached copies are bundle members (`bundle_invalid`).
+pub fn skill_copies_state(dir: &RunDir, records: &[Record]) -> BundleState {
+    let Some(bundle) = records.iter().find_map(|r| match &r.payload {
         Payload::BundlePinned(b) => Some(b),
         _ => None,
-    })?;
-    let mut state = None;
+    }) else {
+        return BundleState::Same;
+    };
+    let mut state = BundleState::Same;
     for placed in bundle.skills_placements.values() {
         for (name, sha, _, _) in placed {
-            match dir.read_in("bundle", &format!("skill-{name}.md")) {
-                Ok(Some(bytes)) if sha256_hex(&bytes) == *sha => {}
-                Ok(None) => return Some(true),
-                _ => state = Some(false),
+            let read = dir.read_in("bundle", &format!("skill-{name}.md"));
+            state = worse(state, member_state(read, sha));
+            let files = bundle
+                .skills
+                .get(name)
+                .map(|p| p.inject.as_slice())
+                .unwrap_or_default();
+            for (k, file) in files.iter().enumerate() {
+                let read = dir.read_in("bundle", &inject_copy(name, k));
+                state = worse(state, member_state(read, &file.sha256));
             }
         }
     }
     state
+}
+
+/// The bundle copy of the `k`-th (0-based) inject file of skill `name`
+/// (§33.9: `skill-<name>.inject-<k+1>.md`).
+pub fn inject_copy(name: &str, k: usize) -> String {
+    format!("skill-{name}.inject-{}.md", k + 1)
+}
+
+/// The node prompt copies against `bundle.graph.prompts` (§33.3,
+/// 2026-10-28): a prompt copy is a bundle member like a skill copy.
+pub fn prompt_copies_state(dir: &RunDir, records: &[Record]) -> BundleState {
+    let Some(bundle) = records.iter().find_map(|r| match &r.payload {
+        Payload::BundlePinned(b) => Some(b),
+        _ => None,
+    }) else {
+        return BundleState::Same;
+    };
+    let mut state = BundleState::Same;
+    for (reference, sha) in &bundle.graph.prompts {
+        state = worse(state, member_state(read_prompt(dir, reference), sha));
+    }
+    state
+}
+
+/// `bundle/<prompt_ref>` (`prompts/work.md` → `bundle/prompts/work.md`).
+fn read_prompt(dir: &RunDir, reference: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let (sub, name) = reference.rsplit_once('/').unwrap_or(("", reference));
+    let subdir = if sub.is_empty() {
+        "bundle".to_owned()
+    } else {
+        format!("bundle/{sub}")
+    };
+    dir.read_in(&subdir, name)
 }
 
 /// The render bytes of the active invocation from the bundle copy.
@@ -532,21 +774,26 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Rend
         _ => None,
     })?;
     let prompt_ref = node.param_str("prompt_ref").map(str::to_owned);
-    let prompt = prompt_ref.as_ref().and_then(|reference| {
-        let (sub, name) = reference.rsplit_once('/').unwrap_or(("", reference));
-        let subdir = if sub.is_empty() {
-            "bundle".to_owned()
-        } else {
-            format!("bundle/{sub}")
-        };
-        dir.read_in(&subdir, name).ok().flatten()
-    });
+    // Never a render without its pinned prompt, nor with other bytes under
+    // the pin (§33.3): a missing or changed copy renders nothing.
+    let prompt = match &prompt_ref {
+        None => None,
+        Some(reference) => {
+            let pinned = bundle.graph.prompts.get(reference)?;
+            let bytes = read_prompt(dir, reference).ok().flatten()?;
+            if sha256_hex(&bytes) != *pinned {
+                return None;
+            }
+            Some(bytes)
+        }
+    };
     let placed = bundle
         .skills_placements
         .get(&inv.path)
         .cloned()
         .unwrap_or_default();
-    let mut bodies: Vec<(String, String, Vec<u8>, String, String)> = Vec::new();
+    type Inject = Vec<(String, String, Vec<u8>)>;
+    let mut bodies: Vec<(String, String, Vec<u8>, String, String, Inject)> = Vec::new();
     for (name, sha, _, _) in &placed {
         // Never an empty or altered body under the pinned digest.
         let body = dir
@@ -564,16 +811,35 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Rend
             })
             .unwrap_or_else(|| "graph".to_owned());
         let tier = pin.map_or_else(|| "kit".to_owned(), |p| p.tier.clone());
-        bodies.push((name.clone(), sha.clone(), body, cause, tier));
+        // §33.9: every pinned inject file, from its bundle copy, under its pin.
+        let mut inject = Vec::new();
+        for (k, file) in pin
+            .map(|p| p.inject.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
+            let bytes = dir
+                .read_in("bundle", &inject_copy(name, k))
+                .ok()
+                .flatten()
+                .filter(|b| sha256_hex(b) == file.sha256)?;
+            inject.push((file.path.clone(), file.sha256.clone(), bytes));
+        }
+        bodies.push((name.clone(), sha.clone(), body, cause, tier, inject));
     }
     let skills = bodies
         .iter()
-        .map(|(name, sha, body, cause, tier)| SkillBody {
+        .map(|(name, sha, body, cause, tier, inject)| SkillBody {
             name,
             sha256: sha,
             body,
             cause,
             tier,
+            inject: inject
+                .iter()
+                .map(|(path, sha, bytes)| (path.as_str(), sha.as_str(), bytes.as_slice()))
+                .collect(),
         })
         .collect();
     let plan = state.records().iter().rev().find_map(|r| match &r.payload {
@@ -639,7 +905,9 @@ fn emit_render(
         return Ok(Some(json!({
             "path": path.to_string_lossy(), "sha256": e.render_digest, "est_tokens": e.est_tokens,
             "prefix_digest": e.prefix_digest, "delivery": e.delivery,
-            "summary": summary(text.split_once("\n---\n").map_or(text.as_str(), |(_, s)| s)),
+            // The recorded layer length splits the layers (§33.3): a skill
+            // body's own Markdown rule is never the boundary.
+            "summary": summary(usize::try_from(e.prefix_bytes).ok().and_then(|n| text.get(n..)).unwrap_or("")),
         })));
     }
     let Some(r) = render_now(dir, run, &state) else {
@@ -672,7 +940,9 @@ fn emit_render(
         .map(|(name, sha, _, _)| {
             let pin = bundle.as_ref().and_then(|b| b.skills.get(name));
             json!({
-                "name": name, "sha256": sha, "bytes": pin.map_or(0, |p| p.bytes),
+                // §11: inject files count against the byte budget (§33.9).
+                "name": name, "sha256": sha,
+                "bytes": pin.map_or(0, |p| p.bytes + p.inject.iter().map(|f| f.bytes).sum::<u64>()),
                 "cause": pin.and_then(|p| p.attached_to.iter().find(|a| a.path == inv_path).map(|a| a.cause.clone()))
                     .unwrap_or_else(|| "graph".to_owned()),
             })
@@ -863,4 +1133,55 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod member_tests {
+    use super::*;
+
+    /// §33.3 (2026-10-28): only a failed read is `unreadable` (re-evaluable
+    /// `io`); a replaced entry (symlink, directory, non-regular file) is a
+    /// changed member (`bundle_invalid`).
+    #[test]
+    fn bundle_member_reads_are_classified_by_what_failed() {
+        let pin = sha256_hex(b"body");
+        let errno = |e: rustix::io::Errno| std::io::Error::from_raw_os_error(e.raw_os_error());
+        assert_eq!(
+            member_state(Ok(Some(b"body".to_vec())), &pin),
+            BundleState::Same
+        );
+        assert_eq!(
+            member_state(Ok(Some(b"other".to_vec())), &pin),
+            BundleState::Mismatch
+        );
+        assert_eq!(member_state(Ok(None), &pin), BundleState::Missing);
+        assert_eq!(
+            member_state(Err(errno(rustix::io::Errno::IO)), &pin),
+            BundleState::Unreadable
+        );
+        assert_eq!(
+            member_state(Err(errno(rustix::io::Errno::ACCESS)), &pin),
+            BundleState::Unreadable
+        );
+        for replaced in [
+            rustix::io::Errno::LOOP,
+            rustix::io::Errno::NOTDIR,
+            rustix::io::Errno::ISDIR,
+        ] {
+            assert_eq!(
+                member_state(Err(errno(replaced)), &pin),
+                BundleState::Mismatch
+            );
+        }
+        let not_regular = std::io::Error::other("bundle/x is not a regular file");
+        assert_eq!(member_state(Err(not_regular), &pin), BundleState::Mismatch);
+        assert_eq!(
+            worse(BundleState::Unreadable, BundleState::Mismatch),
+            BundleState::Mismatch
+        );
+        assert_eq!(
+            worse(BundleState::Same, BundleState::Unreadable),
+            BundleState::Unreadable
+        );
+    }
 }

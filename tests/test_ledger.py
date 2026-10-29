@@ -1308,3 +1308,18 @@ def test_success_with_an_unmatched_attempt_does_not_resolve_a_provider_error(
     assert body["final"] == PROVIDER_BLOCKED
     _, body = _final(af_bin, repo, blocked + [lf.cost_call("c2", attempt=error_attempt)], 2)
     assert body["final"]["decision"] != "blocked"
+
+
+def test_an_unreadable_bundle_copy_is_io_and_the_same_run_resumes(af_bin: Path, repo: Path):
+    """원장 #224 — 유지(bundle 사본 상태는 fact로 기록된다) — 설계 §4.3 INV-9·§33.3(2026-10-28): `bundle.observed{state: unreadable}`(읽기 실패 — EIO·권한)는 abort-only `bundle_invalid`가 아니라 재평가형 `io`이고, 같은 run이 `bundle.observed{same}` 뒤 전진을 되찾는다; `missing|mismatch`만 `bundle_invalid`다."""
+    base = lf.base_run() + lf.to_verify(lf.SHA_B, ["a.py"])
+    unreadable = lf.rec("bundle.observed", {"state": "unreadable", "digest": None})
+    _, body = _final(af_bin, repo, base + [unreadable], n=1)
+    assert body["error"] is None, body
+    assert body["final"] == _blocked("io")
+    same = lf.rec("bundle.observed", {"state": "same", "digest": None})
+    _, resumed = _final(af_bin, repo, base + [unreadable, same], n=2)
+    assert resumed["final"].get("reason") not in ("io", "bundle_invalid"), resumed["final"]
+    mismatch = lf.rec("bundle.observed", {"state": "mismatch", "digest": None})
+    _, invalid = _final(af_bin, repo, base + [mismatch], n=3)
+    assert invalid["final"] == _blocked("bundle_invalid")

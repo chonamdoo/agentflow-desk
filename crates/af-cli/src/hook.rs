@@ -309,7 +309,8 @@ fn unbound_lines(world: &World) -> String {
     out.push_str(&format!(
         "\n(1) 이어받기: af continue --worktree {first} --take-over (2) 새 run: af start --composition <id> \
          (3) 무관한 작업: 별도 checkout(git worktree add <path>)에서 — leader 직접 편집은 run 중 차단\
-         \n이 세션에서 지금 가능한 것: 읽기·질문·`af status`·`af render --task`·쓰기 없는 명령(테스트 실행 포함)"
+         \n이 세션에서 지금 가능한 것: 읽기·질문·`af status`·`af render --task`·쓰기 없는 명령(테스트 실행 포함)\
+         \n결속은 감싸지 않은 단일 `af start|continue|status` 직접 호출만 만든다 — 파이프·리다이렉트·`cd … &&`로 감싸 실행했다면 그대로 다시 실행"
     ));
     out
 }
@@ -507,6 +508,47 @@ fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<
     Some(out)
 }
 
+/// A lifecycle call wrapped in a pipe, redirect or command list never binds
+/// (#291: only a single direct call's own output is read), but it is never
+/// silent either (§33.7, 2026-10-28): an unbound session is told that no
+/// binding was recorded and given the direct command to rerun.
+fn wrapped_lifecycle(
+    world: &World,
+    host: Host,
+    event: &HostEvent,
+    command: &str,
+    cwd: Option<&Path>,
+    next: Option<&str>,
+) -> Verdict {
+    let Ok(script) = shell::parse(command) else {
+        return Verdict::Allow;
+    };
+    let launcher = world.launcher();
+    let verb = script.items.iter().find_map(|item| match item {
+        Item::Cmd(cmd) => {
+            let first = cmd.words.first()?;
+            let second = cmd.words.get(1)?;
+            (launcher(&first.value, cwd) && LIFECYCLE_EXEMPT.contains(&second.value.as_str()))
+                .then(|| second.value.clone())
+        }
+        _ => None,
+    });
+    let Some(verb) = verb else {
+        return Verdict::Allow;
+    };
+    if matches!(session(world, host, event), Session::Bound(_)) {
+        return Verdict::Allow;
+    }
+    let rerun = next
+        .filter(|n| worktree_of(n).is_some())
+        .unwrap_or("af continue");
+    Verdict::BindFailed(format!(
+        "af hook bind-host-worktree: `af {verb}` ran wrapped in a pipe, redirect or command list \
+         (`|`, `>`, `2>&1`, `cd … &&`), so no binding was recorded and this session is not bound. \
+         Rerun it as a single direct command from the checkout, with nothing around it: {rerun}"
+    ))
+}
+
 fn worktree_of(next_command: &str) -> Option<String> {
     let words = shell::argv_words(next_command)?;
     let k = words.iter().position(|w| w == "--worktree")?;
@@ -539,9 +581,6 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         return Verdict::Allow;
     };
     let cwd = event_cwd(event);
-    let Some(lifecycle) = single_lifecycle(world, command, cwd.as_deref()) else {
-        return Verdict::Allow;
-    };
     let line = |prefix: &str| {
         event
             .output_lines
@@ -557,6 +596,9 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .or_else(|| line("next_command"));
+    let Some(lifecycle) = single_lifecycle(world, command, cwd.as_deref()) else {
+        return wrapped_lifecycle(world, host, event, command, cwd.as_deref(), next.as_deref());
+    };
     let Some(ws_name) = next.as_deref().and_then(worktree_of) else {
         return Verdict::Allow;
     };
@@ -639,7 +681,10 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     });
     if owner.as_ref().is_some_and(|o| o.session_id == session_id) && owner_live {
         // The owner's own call is idempotent; it gets the current render.
-        return owner_context(&dir, &run, &fresh);
+        return with_session(
+            owner_context(&dir, &world.common, &run, &fresh, &ws_path),
+            &session_id,
+        );
     }
     if let Some(token) = &takeover_line {
         if !lifecycle.take_over || lifecycle.worktree.as_deref() != Some(ws_name.as_str()) {
@@ -700,16 +745,222 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         transcript_path: event.transcript_path.clone(),
     };
     match binding::append(&world.common, &new) {
-        Ok(()) => owner_context(&dir, &run, &fresh),
+        Ok(()) => with_session(
+            owner_context(&dir, &world.common, &run, &fresh, &ws_path),
+            &new.session_id,
+        ),
         Err(e) => fail(e),
     }
 }
+
+/// A render the bind hook is about to hand to the owner session; recorded
+/// in the ws spool only after the stdout write succeeded (§33.1·§33.2 (5)).
+struct Submission {
+    ws: PathBuf,
+    /// `bind` (a `continue` PostToolUse) or `session_start` (§33.10).
+    event: &'static str,
+    channel: &'static str,
+    cause: Option<String>,
+    session_id: Option<String>,
+    /// `(invocation, attempt, sha256, bytes)` of the handed render; `None`
+    /// for a SessionStart that rendered nothing (the generation still counts).
+    render: Option<(String, u64, String, u64)>,
+    /// `full` | `suffix` | `pointer` (§33.13).
+    scope: &'static str,
+}
+
+impl Submission {
+    fn line(&self) -> Vec<u8> {
+        let (invocation, attempt, sha256, bytes) = match &self.render {
+            Some((i, a, s, b)) => (json!(i), json!(a), json!(s), json!(b)),
+            None => (Value::Null, Value::Null, Value::Null, Value::Null),
+        };
+        let mut out = serde_json::to_vec(&json!({
+            "schema": 1, "event": self.event, "channel": self.channel, "cause": self.cause,
+            "session_id": self.session_id, "invocation": invocation, "attempt": attempt,
+            "bytes": bytes, "sha256": sha256, "scope": self.scope,
+        }))
+        .expect("serialises");
+        out.push(b'\n');
+        out
+    }
+
+    fn record(&self) {
+        if let Err(e) = spool::append_named(&self.ws, spool::RENDERS, &self.line()) {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "af hook: render submission not recorded: {e}"
+            );
+        }
+    }
+}
+
+thread_local! {
+    static SUBMISSION: std::cell::RefCell<Option<Submission>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Write the hook's stdout, then — only when that write and its flush
+/// succeeded — the pending render submission (`renders.jsonl`).
+fn emit_submitted(stdout: &str) -> bool {
+    let Some(mut sub) = SUBMISSION.with(|s| s.borrow_mut().take()) else {
+        return false;
+    };
+    let mut out = io::stdout().lock();
+    if out
+        .write_all(stdout.as_bytes())
+        .and_then(|()| out.flush())
+        .is_err()
+    {
+        // Bytes we cannot vouch for were never submitted; a SessionStart
+        // was still observed, so its generation event stays (§33.11 B(4)).
+        if sub.event == "session_start" {
+            sub.render = None;
+            sub.record();
+        }
+        return true;
+    }
+    sub.record();
+    true
+}
+
+/// Name the session a pending bind submission belongs to (its context
+/// generation is counted per session, §33.10).
+fn with_session(verdict: Verdict, session_id: &str) -> Verdict {
+    SUBMISSION.with(|s| {
+        if let Some(sub) = s.borrow_mut().as_mut() {
+            sub.session_id = Some(session_id.to_owned());
+        }
+    });
+    verdict
+}
+
+/// 1b `session-render` (§33.2 (3)·§33.10): SessionStart `compact|resume` of
+/// the live owner session of the latest attempt re-injects the render of
+/// the current state; every other source or session gets nothing. The
+/// generation event is recorded whether or not a render was handed over.
+fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
+    if event.event != EventKind::SessionStart {
+        return Verdict::Allow;
+    }
+    let Some(cause) = event
+        .session_source
+        .as_deref()
+        .filter(|s| matches!(*s, "compact" | "resume"))
+    else {
+        return Verdict::Allow;
+    };
+    let Session::Bound(b) = session(world, host, event) else {
+        // Unverifiable liveness (e.g. a torn ledger tail mid-append) must not
+        // lose the event (§33.11 C-1): a session that ever bound a checkout
+        // records it there. A generation only ever lowers `retention`.
+        let known = event.session_id.as_deref().and_then(|id| {
+            world
+                .bindings
+                .iter()
+                .rev()
+                .find(|b| b.host == host.name() && b.session_id == id)
+        });
+        if let Some(b) = known {
+            Submission {
+                ws: canonical(Path::new(&b.checkout)),
+                event: "session_start",
+                channel: "session_render",
+                cause: Some(cause.to_owned()),
+                session_id: Some(b.session_id.clone()),
+                render: None,
+                scope: "full",
+            }
+            .record();
+        }
+        return Verdict::Allow;
+    };
+    let ws = canonical(Path::new(&b.checkout));
+    // The event itself was observed: it is never lost to an early return
+    // below (§33.11 C-1) — only the render part may be absent.
+    let event_only = || {
+        Submission {
+            ws: ws.clone(),
+            event: "session_start",
+            channel: "session_render",
+            cause: Some(cause.to_owned()),
+            session_id: Some(b.session_id.clone()),
+            render: None,
+            scope: "full",
+        }
+        .record();
+        Verdict::Allow
+    };
+    let Ok(dir) = RunDir::open(&world.common, &b.run) else {
+        return event_only();
+    };
+    let Ok(read) = dir.read_ledger().map(|bytes| af_core::read(&bytes, &b.run)) else {
+        return event_only();
+    };
+    if read.error.is_some() || binding::ended(&read.ledger.records) {
+        return event_only();
+    }
+    let records = read.ledger.records;
+    if binding::latest_attempt(&records).attempt != b.attempt {
+        return event_only();
+    }
+    let verdict = owner_context(&dir, &world.common, &b.run, &records, &ws);
+    let pending = SUBMISSION.with(|s| match s.borrow_mut().as_mut() {
+        Some(sub) => {
+            sub.event = "session_start";
+            sub.channel = "session_render";
+            sub.cause = Some(cause.to_owned());
+            sub.session_id = Some(b.session_id.clone());
+            true
+        }
+        None => false,
+    });
+    if !pending {
+        // Nothing to hand over (not a render state): the generation still rose.
+        return event_only();
+    }
+    verdict
+}
+
+/// 1b `session-compacting` (§8.3·§33.11): the owner session's PreCompact is
+/// recorded in the ws spool; no output, no injection (PreCompact has no
+/// `additionalContext`).
+fn session_compacting(world: &World, host: Host, event: &HostEvent) -> Verdict {
+    if event.event != EventKind::PreCompact {
+        return Verdict::Allow;
+    }
+    let Some(trigger) = event.compact_trigger.as_deref() else {
+        return Verdict::Allow;
+    };
+    let Session::Bound(b) = session(world, host, event) else {
+        return Verdict::Allow;
+    };
+    let ws = canonical(Path::new(&b.checkout));
+    let mut line = serde_json::to_vec(&json!({
+        "schema": 1, "event": "pre_compact", "trigger": trigger, "session_id": b.session_id,
+    }))
+    .expect("serialises");
+    line.push(b'\n');
+    if let Err(e) = spool::append_named(&ws, spool::RENDERS, &line) {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "af hook session-compacting: not recorded: {e}"
+        );
+    }
+    Verdict::Allow
+}
+
+/// The marker pair around the attempt-token line after the render bytes
+/// (§33.3, 2026-10-28): a `---` rule could also be a skill body's Markdown.
+const TOKEN_OPEN: &str = "<<<af attempt-token>>>";
+const TOKEN_CLOSE: &str = "<<<end af attempt-token>>>";
+/// The head of the pointer line of a bounded render (§33.13).
+const RENDER_POINTER: &str = "<<<af render-pointer";
 
 /// The context the owner session of the latest attempt receives after its
 /// `continue` (design §8.3 R11 (1), v2.10.14): when the run renders, the
 /// recorded render bytes of that attempt and its attempt token (for
 /// `af render --task` and `af continue`). Nothing for any other state.
-fn owner_context(dir: &RunDir, run: &str, records: &[Record]) -> Verdict {
+fn owner_context(dir: &RunDir, common: &Path, run: &str, records: &[Record], ws: &Path) -> Verdict {
     use af_core::record::Payload;
     if af_core::next::fold(records).decide() != af_core::Decision::Render {
         return Verdict::Allow;
@@ -731,10 +982,71 @@ fn owner_context(dir: &RunDir, run: &str, records: &[Record]) -> Verdict {
     };
     let token =
         af_core::token::attempt_token(&secret, &reserved.task, reserved.attempt, &reserved.nonce);
-    Verdict::Context(format!(
-        "{bytes}\n---\nAF_ATTEMPT_TOKEN={token}\n(this attempt's token: set it in the environment of `af continue` and `af render --task {}` to receive this render again; it ends with the attempt)\n",
+    let Some(emitted) = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt) => Some(e.clone()),
+        _ => None,
+    }) else {
+        return Verdict::Allow;
+    };
+    let marker = format!(
+        "\n{TOKEN_OPEN}\nAF_ATTEMPT_TOKEN={token}\n(this attempt's token: set it in the environment of `af continue` and `af render --task {}` to receive this render again; it ends with the attempt)\n{TOKEN_CLOSE}\n",
         reserved.task
-    ))
+    );
+    let (body, scope) = bounded_render(&bytes, &emitted, common, marker.len());
+    SUBMISSION.with(|s| {
+        *s.borrow_mut() = Some(Submission {
+            ws: ws.to_path_buf(),
+            event: "bind",
+            channel: "continue_context",
+            cause: None,
+            session_id: None,
+            render: Some((
+                emitted.invocation.clone(),
+                reserved.attempt,
+                af_core::ledger::sha256_hex(body.as_bytes()),
+                body.len() as u64,
+            )),
+            scope,
+        });
+    });
+    Verdict::Context(format!("{body}{marker}"))
+}
+
+/// The render as it fits the host's context limit (§33.13: Claude Code
+/// 2.1.312 replaces an `additionalContext` over 10,000 bytes by a file
+/// preview): the whole render when it fits; otherwise a pointer to the
+/// render file followed by the variable suffix in full; otherwise the
+/// pointer alone. The scope names which one was handed over.
+fn bounded_render(
+    bytes: &str,
+    emitted: &af_core::record::RenderEmitted,
+    common: &Path,
+    reserve: usize,
+) -> (String, &'static str) {
+    let max = af_host::caps::capabilities(Host::Claude)
+        .and_then(|c| c.inject_render.max_bytes)
+        .map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX));
+    if bytes.len() + reserve <= max {
+        return (bytes.to_owned(), "full");
+    }
+    let path = common.join("agent-flow").join(&emitted.render_ref.path);
+    let pointer = format!(
+        "{RENDER_POINTER} {} {} {}>>>\n(This render exceeds the host's context limit: the stable rules and the \
+         attached skills are in that file — read it in full before you work. The current state follows.)\n",
+        path.display(),
+        emitted.render_digest,
+        bytes.len()
+    );
+    let suffix = usize::try_from(emitted.prefix_bytes)
+        .ok()
+        .and_then(|n| bytes.get(n..))
+        .unwrap_or("");
+    let with_suffix = format!("{pointer}{suffix}");
+    if with_suffix.len() + reserve <= max {
+        (with_suffix, "suffix")
+    } else {
+        (pointer, "pointer")
+    }
 }
 
 /// The recovery commands (`status`·`continue`·`run`·`start`·`abort`) never
@@ -985,6 +1297,8 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         "guard-host-worktree" => guard(&world, host, &event),
         "bind-host-worktree" => bind(&world, host, &event),
         "worktree-tripwire" => tripwire(&world, host, &event),
+        "session-render" => session_render(&world, host, &event),
+        "session-compacting" => session_compacting(&world, host, &event),
         "spool-command-run" => {
             if let Err(why) = spool_hook(&world, host, &event) {
                 let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");
@@ -998,5 +1312,9 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
     }
     let out = decision_out(host, event.event, &verdict);
     let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
+    if out.exit_code == 0 && !out.stdout.is_empty() && emit_submitted(&out.stdout) {
+        return (String::new(), out.exit_code);
+    }
+    SUBMISSION.with(|s| s.borrow_mut().take());
     (out.stdout, out.exit_code)
 }

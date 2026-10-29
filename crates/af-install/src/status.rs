@@ -15,9 +15,21 @@ use serde_json::{Value, json};
 use crate::kitjson::{Installed, KitRecord, Layout};
 use crate::{active, claude, kitjson, launcher, state_root, target};
 
+/// The guidance for a moved repository (§14.1 v2.10.15 R2): a re-pin by
+/// install, never a file edit.
+pub fn moved(from: &Path) -> String {
+    format!(
+        "moved: the repository moved from {} — run `af install` here (origin) to re-pin; abort an active run first",
+        from.display()
+    )
+}
+
 /// Why the registered hooks cannot be trusted (empty = ok).
 pub fn hook_integrity(layout: &Layout, record: &KitRecord) -> Vec<String> {
     let mut problems = Vec::new();
+    if let Some(from) = record.moved_from(layout) {
+        problems.push(moved(&from));
+    }
     if let Err(e) = launcher::verify_binary(record) {
         problems.push(format!("binary: {e}"));
     }

@@ -1,0 +1,336 @@
+"""C-skill run driver (design §17 C-skill): prepares one isolated workspace
+per (task, arm), hands it to a host, judges the final tree with the external
+oracle and records one result line. `FixtureHost` is the scripted agent of
+the dry run (no model is called); `ClaudeHost` is the real host and is only
+used after the budget is released.
+"""
+
+from __future__ import annotations
+
+import json
+import shutil
+import subprocess
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+from . import budget, manifest, oracle
+
+ARMS = ("on", "native", "off")
+SKILL_NAME = "house-rules"
+
+
+@dataclass
+class RunResult:
+    task: str
+    stratum: str
+    arm: str
+    completed: bool               # the arm's own completion signal (§17 (c))
+    success: bool                 # hidden tests (oracle)
+    rules: dict[str, bool]
+    usd: float | None             # None = unobserved (never 0)
+    tokens: int | None
+    wall_s: float
+    drift: list[str] = field(default_factory=list)
+    compactions: int | None = None  # S3: compactions reached before the task ended (§17 20% rule)
+    extra: dict = field(default_factory=dict)  # report-only observations (never analysed)
+
+    @property
+    def valid(self) -> bool:
+        """A pin drift or fallback makes the run `inconclusive` (§17)."""
+        return not self.drift
+
+
+def _git(cwd: Path, *args: str, home: Path) -> str:
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1"}
+    out = subprocess.run(["git", *args], cwd=cwd, env=env, capture_output=True, text=True, check=True)
+    return out.stdout.strip()
+
+
+ASSETS = Path(__file__).resolve().parent / "assets"
+PROFILE = "cskill"
+IDENTITY = ("C-skill Worker", "worker@cskill.invalid")  # the same local identity in every arm (§17 Stage P)
+
+
+def stack_of(repo: Path) -> str:
+    return "rust" if (repo / "Cargo.toml").is_file() else "python"
+
+
+def _profile(stack: str) -> str:
+    command = '["python3", "tools/check.py"]'
+    return (f"id: {PROFILE}\nbranching:\n  base: main\n  integration: main\npr:\n  target_branch: main\n"
+            f"gates:\n  - id: test\n    command: {command}\n    required: true\n    timeout_s: 300\n")
+
+
+def _skill_bytes(task_skill: Path, arm: str, reference: Path | None = None) -> dict[str, bytes]:
+    """The skill directory's files as the arm hands them over. `pointer`
+    (Stage P, emulated): the attached SKILL.md is the frontmatter plus one
+    pointer line; the full skill sits where nothing attaches it (§17)."""
+    files = {p.relative_to(task_skill).as_posix(): p.read_bytes()
+             for p in sorted(task_skill.rglob("*")) if p.is_file()}
+    if arm != "pointer":
+        return files
+    text = files["SKILL.md"].decode("utf-8")
+    front = text.split("---", 2)
+    head = f"---{front[1]}---\n" if len(front) == 3 and not front[0].strip() else ""
+    # An absolute path: the agent works in the integration workspace, where
+    # the leader's untracked reference copy is not (Codex review P2).
+    return {"SKILL.md": (head + f"\nThe full rules are in `{reference}/SKILL.md` "
+                         "(and the files beside it): read them in full before you plan.\n").encode("utf-8")}
+
+
+def host_pytest() -> str | None:
+    """The pytest of the host python3 (§17 Stage P 실행 규약: the same in
+    every arm — agents and the gate run the repo's pytest tests with it)."""
+    out = subprocess.run(["/usr/bin/python3", "-c", "import pytest; print(pytest.__version__)"],
+                         capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path) -> tuple[Path, Path, dict]:
+    """Fresh HOME and a history-free single-commit repo of the task; the
+    arm decides where the skill bytes go (§17 arms). Returns (home, the
+    checkout the agent works in, facts)."""
+    if arm not in ARMS + ("pointer",):
+        raise ValueError(arm)
+    home = root / "home"
+    home.mkdir(parents=True)
+    repo = root / "repo"
+    source = oracle.task_dir(task, split)
+    shutil.copytree(source / "repo", repo)
+    stack = stack_of(repo)
+    if stack == "python":
+        (repo / "tools").mkdir(exist_ok=True)
+        shutil.copy(ASSETS / "check.py", repo / "tools" / "check.py")
+    _git(repo, "init", "-q", "-b", "main", home=home)
+    _git(repo, "config", "user.name", IDENTITY[0], home=home)
+    _git(repo, "config", "user.email", IDENTITY[1], home=home)
+    _git(repo, "add", "-A", home=home)
+    _git(repo, "commit", "-q", "-m", "task", home=home)
+    facts: dict = {"stack": stack, "host_pytest": host_pytest()}
+    if stack == "python" and facts["host_pytest"] is None:
+        raise RuntimeError("the host python3 has no pytest (§17 Stage P 실행 규약)")
+    if arm == "native":
+        for rel, data in _skill_bytes(source / "skill", arm).items():
+            target = repo / ".claude" / "skills" / SKILL_NAME / rel  # untracked: the host's own location
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+        return home, repo, facts
+    if arm == "off":
+        return home, repo, facts
+    if af_bin is None:
+        raise ValueError("the on arm needs the af binary")
+    if stack != "python":
+        # 1a's host toolchain set has no cargo (§13 (ii)): the on arm could
+        # not reach verify — Stage P is Python only (§17 Stage P 실행 규약).
+        raise ValueError(f"{task}: the on arm runs Python tasks only in Stage P")
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C"}
+    subprocess.run([str(af_bin), "install"], cwd=repo, env=env, capture_output=True, text=True, check=True)
+    local = repo / ".agent-flow" / "local-skills" / SKILL_NAME
+    reference = (repo / ".agent-flow" / "reference" / SKILL_NAME).resolve()
+    for rel, data in _skill_bytes(source / "skill", arm, reference).items():
+        (local / rel).parent.mkdir(parents=True, exist_ok=True)
+        (local / rel).write_bytes(data)
+    if arm == "pointer":
+        shutil.copytree(source / "skill", reference)
+    (repo / ".agent-flow" / "skills.local.yaml").write_text(
+        f"skills:\n  - name: {SKILL_NAME}\n    source: path\n    path: .agent-flow/local-skills/{SKILL_NAME}\n"
+        f"attach:\n  core-stage1@1:\n    plan: [{SKILL_NAME}]\n    work: [{SKILL_NAME}]\n", encoding="utf-8")
+    profiles = repo / ".agent-flow" / "profiles"
+    profiles.mkdir(parents=True, exist_ok=True)
+    (profiles / f"{PROFILE}.yaml").write_text(_profile(stack), encoding="utf-8")
+    spec = root / "spec.md"
+    spec.write_text("- S1: the task statement is met (verify: manual)\n", encoding="utf-8")
+    binary = repo / ".git" / "agent-flow" / "kit" / "bin" / "af"
+    started = subprocess.run([str(binary), "start", "--composition", "core-stage1", "--profile", PROFILE,
+                              "--spec", str(spec)], cwd=repo, env=env, capture_output=True, text=True, check=False)
+    if started.returncode != 0:
+        raise RuntimeError(f"af start failed: {started.stdout} {started.stderr}")
+    body = json.loads(started.stdout.splitlines()[0])
+    facts.update(run=body["run"], ws=body["ws"]["path"], af=str(binary), leader=str(repo))
+    # The on arm's observed treatment is what its own af run pinned (Codex
+    # review P2): never the manifest pin itself.
+    for record in ledger(repo, body["run"]):
+        if record.get("type") == "bundle.pinned":
+            facts["treatment_digest"] = record["payload"]["graph"]["treatment_digest"]
+    return home, Path(body["ws"]["path"]), facts
+
+
+def ledger(leader: Path, run: str) -> list[dict]:
+    path = leader / ".git" / "agent-flow" / "runs" / run / "ledger.jsonl"
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def af_completed(facts: dict, checkout: Path, home: Path) -> bool:
+    """The on arm's completion signal in Stage P (§17 Stage P 실행 규약; 1a
+    has no reviewer launcher, so `done` is unreachable): the last
+    `evidence.verify` result is green on the current ws head."""
+    head = _git(checkout, "rev-parse", "HEAD", home=home)
+    results = [r["payload"] for r in ledger(Path(facts["leader"]), facts["run"])
+               if r.get("type") == "evidence.verify" and r["payload"].get("result")]
+    return bool(results) and results[-1]["result"] == "green" and results[-1].get("sha") == head
+
+
+# Segment protocol per stratum (§17 Stage P 실행 규약): the same boundaries
+# and turn caps in every arm. ("work", turns, resume?, text) | ("compact",) |
+# ("new_session", turns) — None turns = what is left of the run's cap.
+CONTINUE = "Continue the task."
+INTERRUPTED = "An earlier session started this work and was interrupted; continue it.\n\n"
+PROTOCOL = {
+    "S1": [("work", None)],
+    "S2": [("work", None)],
+    # Stage P used 10-turn segments; 90 % of S3 runs ended before the second
+    # compaction, so Stage C uses 5 (§17 Stage C 전 개정 (1)).
+    "S3": [("work", 5), ("compact",), ("resume", 5), ("compact",), ("resume", None)],
+    "S4": [("work", 10), ("new_session", None)],
+}
+
+
+class FixtureHost:
+    """The dry run's scripted agent: applies a solution overlay per arm,
+    commits, and signals completion — no model, usd as configured. In the
+    on arm it drives the af run as a worker would (plan, work, continue),
+    so the dry run proves the reference solution reaches verify green."""
+
+    name, version = "fixture", "0"
+
+    def __init__(self, solution_by_arm: dict[str, str], usd: float | None = 0.0, complete: bool = True):
+        self.solution_by_arm, self.usd, self.complete = solution_by_arm, usd, complete
+
+    def compact(self, session: str, home: Path, checkout: Path, **_: object) -> dict:
+        return {"usd": 0.0 if self.usd is not None else None, "tokens": None, "compacted": True}
+
+    def run(self, task: str, arm: str, home: Path, checkout: Path, split: str, *, facts: dict,
+            last: bool = True, **_: object) -> dict:
+        observed = {"usd": self.usd, "tokens": None, "host_version": self.version,
+                    "host_binary_sha256": "0" * 64, "model_observed": "fixture", "fallback_used": False,
+                    "session_id": "fixture-session"}
+        if not last:
+            return {**observed, "completed": False}
+        if arm in ("on", "pointer"):
+            self._drive_af(facts, home, checkout)
+        overlay = oracle.task_dir(task, split) / "solutions" / self.solution_by_arm[arm]
+        shutil.copytree(overlay, checkout, dirs_exist_ok=True)
+        _git(checkout, "add", "-A", "--", ".", ":!.claude", ":!.agent-flow", home=home)
+        _git(checkout, "commit", "-q", "-m", "work", home=home)
+        if arm in ("on", "pointer"):
+            self._af(facts, home, "continue", "--run", facts["run"])
+        elif self.complete:
+            (checkout / "RESULT.json").write_text('{"status": "done"}\n', encoding="utf-8")
+        return {**observed, "completed": self.complete}
+
+    @staticmethod
+    def _af(facts: dict, home: Path, *args: str) -> subprocess.CompletedProcess[str]:
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C"}
+        done = subprocess.run([facts["af"], *args], cwd=facts["leader"], env=env, capture_output=True, text=True)
+        if done.returncode != 0:
+            raise RuntimeError(f"af {' '.join(args)}: {done.stdout} {done.stderr}")
+        return done
+
+    def _drive_af(self, facts: dict, home: Path, checkout: Path) -> None:
+        if (checkout / ".agent-flow" / "spec.md").is_file():
+            _git(checkout, "add", "-f", "--", ".agent-flow/spec.md", home=home)
+            _git(checkout, "commit", "-q", "-m", "spec", home=home)
+        self._af(facts, home, "continue", "--run", facts["run"])
+        plan = Path(home) / "plan.json"
+        plan.write_text(json.dumps({"schema": 1, "spec_rev": 1, "tasks": [
+            {"task_id": "t1", "title": "the task", "criteria": ["S1"], "write_scope": ["**"]}]}), encoding="utf-8")
+        self._af(facts, home, "plan", "submit", str(plan), "--run", facts["run"])
+        self._af(facts, home, "continue", "--run", facts["run"])
+
+
+def _sum(values: list) -> float | int | None:
+    """A segment with an unobserved value makes the run's total unobserved (never 0)."""
+    return None if any(v is None for v in values) else sum(values)
+
+
+def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_bin: Path | None = None,
+            pins: dict | None = None, keep: Path | None = None) -> RunResult:
+    """`keep` = a directory that receives the run's workspace for inspection
+    (smoke); otherwise the workspace is a temp dir removed afterwards."""
+    with tempfile.TemporaryDirectory(prefix=f"cskill-{task}-{arm}-") as tmp:
+        root = Path(tmp) if keep is None else keep / f"{task}-{stratum}-{arm}"
+        root.mkdir(parents=True, exist_ok=True)
+        home, checkout, facts = prepare(task, arm, split=split, af_bin=af_bin, root=root)
+        started = time.monotonic()
+        task_text = (oracle.task_dir(task, split) / "task.md").read_text(encoding="utf-8")
+        steps = PROTOCOL[stratum]
+        work_steps = [i for i, s in enumerate(steps) if s[0] != "compact"]
+        # The host reports a session's cost cumulatively across `--resume`
+        # (2026-10-29 S3 check): a run's spend is the sum over its sessions
+        # of each session's latest report, never the sum of the reports.
+        usd, tokens, compactions, session, observed, used = {}, [], 0, None, {}, 0
+        cap = getattr(host, "max_turns", None)
+        usd_cap = getattr(host, "run_cap_usd", None)  # one cap for all segments of the run (Codex review P1)
+        spent = lambda: sum(v for v in usd.values() if v is not None)  # noqa: E731
+        deadline = started + host.wall_minutes * 60 if hasattr(host, "wall_minutes") else None
+        left = lambda: None if deadline is None else max(1.0, deadline - time.monotonic())  # noqa: E731
+        for i, step in enumerate(steps):
+            budget_left = None if usd_cap is None else usd_cap - spent()
+            if budget_left is not None and (budget_left <= 0 or None in usd.values()):
+                break  # the run cap is spent, or a segment's spend is unobserved: no further call
+            if step[0] == "compact":
+                out = host.compact(session, home, checkout, wall_s=left(), budget_usd=budget_left,
+                                   log=f"{task}-{stratum}-{arm}-{i}")
+                compactions += bool(out.get("compacted"))
+                usd[out.get("session_id") or session] = out.get("usd")
+                tokens.append(out.get("tokens"))
+                continue
+            kind, turns = step
+            text = {"work": task_text, "resume": CONTINUE, "new_session": INTERRUPTED + task_text}[kind]
+            if turns is None and cap is not None:
+                turns = max(1, cap - used)
+            observed = host.run(task, arm, home, checkout, split, task_text=text, facts=facts,
+                                resume=session if kind == "resume" else None, max_turns=turns,
+                                take_over=kind == "new_session", last=i == work_steps[-1],
+                                wall_s=left(), budget_usd=budget_left, log=f"{task}-{stratum}-{arm}-{i}")
+            used += int(observed.get("num_turns") or turns or 0)
+            session = observed.get("session_id")
+            usd[observed.get("session_id") or f"segment-{i}"] = observed.get("usd")
+            tokens.append(observed.get("tokens"))
+            if i != work_steps[-1] and observed.get("subtype") == "success":
+                break  # the task ended before the protocol's next boundary (counted by `compactions`)
+        wall = time.monotonic() - started
+        # §17 (e): tokens come from the transcripts (a long session's CLI
+        # result covers only its last stretch); the per-segment reports are
+        # the fallback when no transcript was written.
+        from .claude_host import transcript_tokens
+        counted = transcript_tokens(home)
+        if counted is not None:
+            tokens = [counted]
+        completed = af_completed(facts, checkout, home) if arm in ("on", "pointer") else bool(observed["completed"])
+        verdict = oracle.judge(task, checkout, split)
+        observed = {**observed, "treatment_digest": facts.get("treatment_digest")}
+        drift = manifest.drift(pins, observed, arm=arm) if pins else []
+        extra = {"treatment_digest": facts.get("treatment_digest"), "turns": used, "host_pytest": facts["host_pytest"],
+                 "subtype": observed.get("subtype"), "provider_error": bool(observed.get("provider_error"))}
+        if arm in ("on", "pointer"):
+            types = [r.get("type") for r in ledger(Path(facts["leader"]), facts["run"])]
+            extra["af"] = {k: types.count(k) for k in ("render.emitted", "render.submitted", "evidence.tree",
+                                                       "evidence.verify", "session.generation")}
+            extra["af"]["scopes"] = sorted({r["payload"].get("scope", "full")
+                                            for r in ledger(Path(facts["leader"]), facts["run"])
+                                            if r.get("type") == "render.submitted"})
+        return RunResult(task=task, stratum=stratum, arm=arm, completed=completed,
+                         success=verdict.success, rules=verdict.rules, usd=_sum(list(usd.values())),
+                         tokens=_sum(tokens), wall_s=wall, drift=drift,
+                         compactions=compactions if stratum == "S3" else None, extra=extra)
+
+
+def run_plan(host, plan: list[tuple[str, str]], accountant: budget.Accountant, out: Path, *,
+             arms: tuple[str, ...] = ARMS, **kw) -> list[RunResult]:
+    """Run every (task, stratum) in all three arms, under the stop rule.
+    A stratum left with an incomplete triple is reported as such, never
+    analysed on whatever finished (§17 예산)."""
+    results: list[RunResult] = []
+    with out.open("a", encoding="utf-8") as sink:
+        for task, stratum in plan:
+            for arm in arms:
+                if not accountant.can_launch():
+                    return results
+                result = run_one(host, task, stratum, arm, **kw)
+                accountant.charge(result.usd)
+                results.append(result)
+                sink.write(json.dumps(asdict(result), sort_keys=True) + "\n")
+    return results

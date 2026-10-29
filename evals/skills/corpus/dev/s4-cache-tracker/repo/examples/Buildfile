@@ -1,0 +1,7 @@
+# a small C program and its static library
+app: main.o libcore.a | cc -o app main.o libcore.a
+main.o: src/main.c | cc -c src/main.c -o main.o
+libcore.a: core.o strings.o | ar rcs libcore.a core.o strings.o
+core.o: src/core/core.c | cc -c src/core/core.c -o core.o
+strings.o: src/core/strings.c | cc -c src/core/strings.c -o strings.o
+docs.html: README.md | pandoc README.md -o docs.html
