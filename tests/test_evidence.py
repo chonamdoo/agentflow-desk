@@ -318,3 +318,23 @@ def test_a_new_commit_at_done_unmet_routes_back_through_verify(af_bin: Path, tmp
     run.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C),
             gh.integrity(lf.SHA_C))
     assert run.decision() == {"decision": "done"}
+
+
+def test_composition_change_in_diff_raises_integrity_flag(af_bin: Path, tmp_path: Path):
+    """원장 #224 — 유지(run은 pin한 정의로만 진행 — 저장소 안 그래프 파일 변경은 감지된다) — 설계 §10.4 저장소 안 그래프 파일의 지위·§9 integrity(§10 그래프 1단계 guard): worker가 `.agent-flow/compositions/**`를 바꾼 커밋은 제어기 `evidence.integrity`의 `composition_changed{paths}`로 기록되고(기본 `block`) 두 reviewer가 승인해도 `done`이 아니다(`done_unmet` integrity)."""
+    import review_helpers as rh
+
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    graph = ".agent-flow/compositions/core-stage1/1.yaml"
+    shipped = (Path(__file__).resolve().parent.parent / "assets" / "compositions" / "core-stage1" / "1.yaml")
+    head = vh.work(rp, body, {"flag.txt": "x\n", graph: shipped.read_text("utf-8").replace("min_approvals: 2",
+                                                                                          "min_approvals: 1")})
+    result = vh.cont(rp, body, extra_env=rh.config(tmp_path, {}))
+    found = [r["payload"] for r in vh.of_type(rp, body, "evidence.integrity") if r["payload"]["sha"] == head]
+    assert len(found) == 1, vh.of_type(rp, body, "evidence.integrity")
+    assert found[0]["ok"] is False
+    assert found[0]["flags"]["composition_changed"] == {"paths": [graph]}
+    assert "run.done" not in [r["type"] for r in vh.records(rp, body)]
+    decision = vh.decision(result)
+    assert decision["decision"] == "blocked" and decision["reason"] == "done_unmet", decision
+    assert "integrity" in decision["missing"], decision
