@@ -18,8 +18,11 @@ def _left_bp(token: Token) -> int:
 def _right_bp(op: str) -> int:
     """Binding power for the right operand: one less for right-assoc operators."""
     bp = tables.INFIX_BP[op]
-    # fix(EXPR-31): the generated table spells associativity "right", not "r"
-    return bp - 1 if tables.ASSOC[op] == "right" else bp
+
+    # Associativity comes from the generated table, which spells it out.
+    right = tables.ASSOC[op] == "right"  # fix(EXPR-31): the table says "right", not "r"
+    # fix(EXPR-31): right-assoc operators bind their right operand one step looser
+    return bp - 1 if right else bp
 
 
 class Parser:
