@@ -56,15 +56,22 @@ class ClaudeHost:
         if arm in ("on", "pointer"):
             # The only arm-specific text: how to enter the agentFlow run the
             # harness started (operational, no rule content).
+            # `af` is the bare launcher on PATH (entry skill rule 1, set in
+            # run()): a kit path is neither the launcher the bind hook
+            # recognises nor outside the protected set (2026-10-29 cost probe).
             flag = " --take-over" if take_over else ""
             return (f"This repository uses agentFlow. Before anything else run exactly "
-                    f"`{facts['af']} continue --worktree int-{facts['run']}{flag}` from the repository root, "
+                    f"`af continue --worktree int-{facts['run']}{flag}` as a single command, "
                     f"do the work in the worktree it names, and follow what it prints.\n\n{task_text}")
         return task_text
 
-    def _call(self, args: list[str], cwd: Path, home: Path, wall_s: float | None, log: str | None) -> dict:
+    def _call(self, args: list[str], cwd: Path, home: Path, wall_s: float | None, log: str | None,
+              path_prefix: str | None = None) -> dict:
+        env = child_env(home)
+        if path_prefix:
+            env["PATH"] = f"{path_prefix}:{env.get('PATH', '/usr/bin:/bin')}"
         try:
-            done = subprocess.run(args, cwd=cwd, env=child_env(home), capture_output=True, text=True,
+            done = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True,
                                   timeout=wall_s if wall_s is not None else self.wall_minutes * 60)
             out = json.loads(done.stdout) if done.stdout.strip() else {}
         except subprocess.TimeoutExpired:
@@ -108,7 +115,8 @@ class ClaudeHost:
                 "--permission-mode", self.permission_mode, "--allowedTools", ALLOWED_TOOLS]
         if resume:
             args += ["--resume", resume]
-        out = self._call(args, cwd or checkout, home, wall_s, log or f"{task}-{arm}")
+        launcher = str(Path(facts["leader"]) / ".agent-flow" / "bin") if "leader" in facts else None
+        out = self._call(args, cwd or checkout, home, wall_s, log or f"{task}-{arm}", path_prefix=launcher)
         models = sorted((out.get("modelUsage") or {}).keys())
         text = str(out.get("result", "")).lower()
         provider_error = bool(out.get("is_error")) and any(
