@@ -429,7 +429,7 @@ def test_host_flag_names_a_registering_host_on_every_hook(af_bin: Path, leader: 
     ih.ok_install(af_bin, leader, home)
     binary = ih.installed_binary(leader)
     for name in ("spool-command-run", "bind-host-worktree", "guard-host-worktree", "guard-protected-branch",
-                 "worktree-tripwire", "session-render", "session-compacting"):
+                 "worktree-tripwire", "session-render", "session-compacting", "comment-checker", "stop-gate"):
         assert ih.run(binary, "hook", name, cwd=leader, home=home, stdin="{}").returncode == 0
         for host in ("claude", "codex", "omp", "pi"):
             result = ih.run(binary, "hook", name, "--host", host, cwd=leader, home=home, stdin="{}")

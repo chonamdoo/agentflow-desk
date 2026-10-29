@@ -467,3 +467,233 @@ def test_kit_gate_never_loads_code_from_the_checkout(af_bin, tmp_path: Path):
         assert not marker.exists()
     finally:
         marker.unlink(missing_ok=True)
+
+
+# --- the 1b stop-gate hook (design §32.x feat/1b-hooks-3; catalog C11; 원장 #228) ---------
+
+import time  # noqa: E402
+
+import conformance_ld as cl  # noqa: E402
+
+D1 = {"id": "d1", "question": "may I edit legacy/frozen.py?", "options": ["yes", "no"], "blocking": True}
+
+
+def _stop(rp: bh.Repo, ws: Path, session: str, *, active: bool | None = False, path: str = "/usr/bin:/bin",
+          raw: bytes | None = None, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+    payload = {"session_id": session, "transcript_path": str(rp.tmp / "transcript.jsonl"), "cwd": str(ws),
+               "permission_mode": "default", "hook_event_name": "Stop"}
+    if active is not None:
+        payload["stop_hook_active"] = active
+    data = raw if raw is not None else json.dumps(payload).encode()
+    result = subprocess.run([str(rp.binary), "hook", "stop-gate", "--host", "claude"], cwd=ws,
+                            env=ih.env(rp.home, path=path), input=data, capture_output=True, timeout=timeout,
+                            check=False)
+    return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode(), result.stderr.decode())
+
+
+def _answer(result: subprocess.CompletedProcess[str]) -> dict:
+    """The stop-gate's one JSON line (exit 0, stderr empty)."""
+    assert result.returncode == 0 and result.stderr == "", (result.returncode, result.stderr)
+    [line] = result.stdout.splitlines()
+    out = json.loads(line)
+    assert set(out) in ({"decision", "reason"}, {"systemMessage"}), out
+    return out
+
+
+def _blocks(result) -> str:
+    out = _answer(result)
+    assert out.get("decision") == "block", out
+    return out["reason"]
+
+
+def _notes(result) -> str:
+    out = _answer(result)
+    assert "decision" not in out, out
+    return out["systemMessage"]
+
+
+def _silent(result) -> None:
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", ""), result
+
+
+def _dir(path: Path) -> Path:
+    path.mkdir(parents=True)
+    return path
+
+
+def _pending_verify(rp: bh.Repo) -> bh.Run:
+    """A fixture run whose work exited into verify: the controller has a step pending."""
+    run = bh.make_run(rp, 1, extra=lf.to_verify(lf.SHA_B, ["a.txt"]))
+    bh.ok_bind(rp, run)
+    return run
+
+
+def _owned_work(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
+    assert owner.returncode == 0, owner.stderr
+    return rp, body, run, ws
+
+
+def _commit(rp: bh.Repo, ws: Path, name: str = "a.txt") -> str:
+    (ws / name).write_text("x\n")
+    rp.git("add", "-A", "-f", "--", name, cwd=ws)
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", name, cwd=ws)
+    return rp.git("rev-parse", "HEAD", cwd=ws)
+
+
+def _handoff(rp: bh.Repo, run: str, ws: Path, **fields) -> None:
+    doc = sh.handoff_doc(rp, run, ws, "the work", **fields)
+    (ws / ".agent-flow-scratch").mkdir(exist_ok=True)
+    (ws / ".agent-flow-scratch" / "handoff.json").write_text(json.dumps(doc))
+
+
+def _ledger(rp: bh.Repo, run: str) -> bytes:
+    return sh.ledger_path(rp, run).read_bytes()
+
+
+def test_stop_gate_blocks_once_when_the_controller_has_a_pending_step(af_bin, tmp_path: Path):
+    """원장 #228 — 유지(Stop hook은 ledger fact만 읽는다) — 설계 §32.x `feat/1b-hooks-3` 판정표·상한: owner 세션의 Stop에 제어기 단계(verify)가 남아 있으면 `{"decision": "block", "reason"}`로 한 번 막아 `af continue --worktree <ws>`를 시키고(§17 Stage C 하네스 정리의 제품판), 같은 연쇄의 다음 Stop(`stop_hook_active: true`)이나 그 필드가 없는 payload는 막지 않는다; 어느 경우에도 ledger·binding·spool에 쓰지 않는다."""
+    rp = bh.setup_repo(af_bin, tmp_path)
+    run = _pending_verify(rp)
+    ledger = bh.ledger_bytes(rp, run)
+    state = ih.tree_state(rp.common / "agent-flow")
+    scratch = ih.tree_state(run.path / ".agent-flow-scratch")
+    reason = _blocks(_stop(rp, run.path, bh.SESSION))
+    assert f"af continue --worktree {run.ws}" in reason and "verify" in reason
+    for active in (True, None):
+        note = _notes(_stop(rp, run.path, bh.SESSION, active=active))
+        assert "not blocking again" in note and f"af continue --worktree {run.ws}" in note
+    assert bh.ledger_bytes(rp, run) == ledger
+    assert ih.tree_state(rp.common / "agent-flow") == state
+    assert ih.tree_state(run.path / ".agent-flow-scratch") == scratch
+
+
+def test_stop_gate_blocks_on_an_unreported_work_commit(af_bin, tmp_path: Path):
+    """원장 #228 — 유지 / 설계 §22 불채택("Stop gate 1회 차단 + `.finished` 마커") — 설계 §32.x `feat/1b-hooks-3`: work render에서 새 commit이 없으면 막지 않고 알림만(계속 일하라고 강요하지 않는다); int ws HEAD가 run이 기록한 tree와 다르면(보고되지 않은 commit) 한 번 막아 `af continue`를 시키며, 그 판단은 git 프로세스 없이 파일만 읽는다."""
+    rp, body, run, ws = _owned_work(af_bin, tmp_path)
+    note = _notes(_stop(rp, ws, "sess-owner"))
+    assert f"af continue --worktree int-{run}" in note and "commit" in note
+    sha = _commit(rp, ws)
+    reason = _blocks(_stop(rp, ws, "sess-owner"))
+    assert sha[:12] in reason and f"af continue --worktree int-{run}" in reason
+    assert "not blocking again" in _notes(_stop(rp, ws, "sess-owner", active=True))
+    _handoff(rp, run, ws, open_decisions=[])
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    # The run has seen that commit now: the same stop no longer blocks on it.
+    after = _stop(rp, ws, "sess-owner")
+    assert after.returncode == 0 and (after.stdout == "" or "decision" not in json.loads(after.stdout))
+
+
+def test_stop_gate_never_blocks_a_wait_on_the_user_or_the_handoff(af_bin, tmp_path: Path):
+    """원장 #162 — 유지(hook은 사용자 결정을 대신하지 않는다) / #102 — 유지 — 설계 §32.x `feat/1b-hooks-3`·§35 4·5·R11: attestation 대기(`handoff_pending`)·사용자 결정 대기(`user_decision_pending`)·spec delta 대기(`spec_delta_pending`)에서는 세션을 막지 않고 `status.detail`과 같은 안내를 알림으로만 낸다 — 답·확정·handoff 기록 0, ledger 불변."""
+    rp, body, run, ws = _owned_work(af_bin, tmp_path / "decision")
+    _commit(rp, ws)
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    ledger = _ledger(rp, run)
+    note = _notes(_stop(rp, ws, "sess-owner"))
+    assert "handoff" in note and "open_decisions" in note
+    _handoff(rp, run, ws, open_decisions=[D1])
+    waiting = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert sh.status_json(waiting)["reason"] == "user_decision_pending"
+    ledger = _ledger(rp, run)
+    note = _notes(_stop(rp, ws, "sess-owner"))
+    assert "may I edit legacy/frozen.py?" in note and "ask the user" in note
+    assert _ledger(rp, run) == ledger
+    assert not sh.of_type(rp, run, "approval.user_decision")
+
+    rp2, body2, run2, ws2 = _owned_work(af_bin, tmp_path / "delta")
+    (ws2 / sh.SPEC_PATH).write_text((ws2 / sh.SPEC_PATH).read_text() + "- S9: logs the flag (verify: test test_log)\n")
+    pending = sh.af(rp2, "continue", "--worktree", f"int-{run2}", cwd=ws2)
+    assert sh.report(pending)["observed"]["spec"] == "recorded"
+    _commit(rp2, ws2)  # even with a commit the run cannot go forward before the user confirms
+    ledger = _ledger(rp2, run2)
+    note = _notes(_stop(rp2, ws2, "sess-owner"))
+    assert "spec_delta_pending" in note and "spec delta pending" in note and "S9" in note
+    assert _ledger(rp2, run2) == ledger and not sh.of_type(rp2, run2, "spec.delta_confirmed")
+
+
+def test_stop_gate_is_silent_for_other_sessions_and_ended_runs(af_bin, tmp_path: Path):
+    """원장 #232·#344 — 유지(owner가 아닌 세션에는 아무것도 없다; v1 `test_stop_hook_is_silent_without_session_participation`) — 설계 §32.x `feat/1b-hooks-3`: 다른 세션·unbound 세션·take-over된 옛 owner·끝난 run·JSON이 아닌 payload의 Stop은 출력 0·exit 0이다."""
+    rp = bh.setup_repo(af_bin, _dir(tmp_path / "fixture"))
+    run = _pending_verify(rp)
+    _silent(_stop(rp, run.path, "sess-other"))
+    for raw in (b"{oops", b"[]", b""):
+        garbage = _stop(rp, run.path, bh.SESSION, raw=raw)
+        assert (garbage.returncode, garbage.stdout) == (0, ""), raw
+    unbound = bh.setup_repo(af_bin, _dir(tmp_path / "unbound"))
+    lone = bh.make_run(unbound, 1, extra=lf.to_verify(lf.SHA_B, ["a.txt"]))
+    _silent(_stop(unbound, lone.path, bh.SESSION))
+
+    rp2, body, run2, ws = _owned_work(af_bin, tmp_path / "real")
+    take = sh.af(rp2, "continue", "--worktree", f"int-{run2}", "--take-over", cwd=rp2.leader)
+    assert take.returncode == 0, take.stdout + take.stderr
+    _commit(rp2, ws)
+    _silent(_stop(rp2, ws, "sess-owner"))
+    rp3, body3, run3, ws3 = _owned_work(af_bin, tmp_path / "aborted")
+    assert sh.af(rp3, "abort", "--run", run3, cwd=rp3.leader).returncode == 0
+    _silent(_stop(rp3, ws3, "sess-owner"))
+
+
+def test_stop_gate_cap_records_blocked_without_eval_status(af_bin, tmp_path: Path):
+    """원장 #228 — 유지 — 설계 §18.1 1b 이관 guard·§17(Stop hook은 `EVAL-STATUS`를 바꿀 수 없다)·§32.x `feat/1b-hooks-3` 상한: 상한에 닿은 Stop과 blocked run의 Stop은 막지 않고 run이 끝나지 않았다는 사실(사유·다음 명령)만 알리며, 어떤 출력도 `EVAL-STATUS`·완료(`done`) 주장을 담지 않는다."""
+    rp = bh.setup_repo(af_bin, _dir(tmp_path / "cap"))
+    run = _pending_verify(rp)
+    for result in (_stop(rp, run.path, bh.SESSION), _stop(rp, run.path, bh.SESSION, active=True)):
+        text = result.stdout
+        assert "EVAL-STATUS" not in text and "done" not in text.lower().replace("not done", "")
+    capped = _notes(_stop(rp, run.path, bh.SESSION, active=True))
+    assert "is not finished" in capped
+    blocked_repo = bh.setup_repo(af_bin, _dir(tmp_path / "blocked"))
+    blocked = bh.make_run(blocked_repo, 1, extra=[*lf.to_verify(lf.SHA_B, ["a.txt"]),
+                                                  lf.evidence_verify(lf.SHA_B, "unavailable")])
+    bh.ok_bind(blocked_repo, blocked)
+    replay = subprocess.run([str(af_bin), "replay", "--run", blocked.run], cwd=blocked_repo.leader,
+                            capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": str(blocked_repo.home)})
+    final = json.loads(replay.stdout.splitlines()[0])["final"]
+    assert final["decision"] == "blocked", final
+    note = _notes(_stop(blocked_repo, blocked.path, bh.SESSION))
+    assert f"blocked ({final['reason']})" in note and "EVAL-STATUS" not in note
+
+
+def test_stop_gate_respects_time_cap_and_discards_partial_output(af_bin, tmp_path: Path):
+    """원장 #228 — 유지(Stop hook은 시간 상한 안에서 부분 출력을 버린다 — v1 `test_stop_guidance_times_out_and_kills_stalled_git_helper`·`…_discards_partial_worker_output`) — 설계 §32.x `feat/1b-hooks-3`: stop-gate는 프로세스를 띄우지 않으므로 PATH의 멈춘 `git`과 무관하게 끝나고, 출력은 판정 뒤 한 번에 쓰는 JSON 한 줄이며, 상태 루트·ws spool에 쓰지 않는다."""
+    rp = bh.setup_repo(af_bin, tmp_path)
+    run = _pending_verify(rp)
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    marker = tmp_path / "git-ran"
+    (fake / "git").write_text(f"#!/bin/sh\ntouch {marker}\nexec sleep 600\n")
+    (fake / "git").chmod(0o755)
+    state = ih.tree_state(rp.common / "agent-flow")
+    started = time.monotonic()
+    result = _stop(rp, run.path, bh.SESSION, path=f"{fake}:/usr/bin:/bin", timeout=20)
+    assert time.monotonic() - started < 8
+    assert not marker.exists()
+    assert result.stdout.count("\n") == 1
+    _blocks(result)
+    assert ih.tree_state(rp.common / "agent-flow") == state
+    huge = b'{"hook_event_name": "Stop", "session_id": "' + b"x" * (9 * 1024 * 1024) + b'"}'
+    _silent_or_note = _stop(rp, run.path, bh.SESSION, raw=huge)
+    assert _silent_or_note.returncode == 0 and _silent_or_note.stdout == ""
+
+
+def test_codex_stop_gate_uses_the_json_channel(af_bin, tmp_path: Path):
+    """원장 #471 — 유지(Codex·OMP·Pi는 도구 뒤에 exit 2를 내지 않는다 — Stop도 같은 JSON 채널) — 설계 §32.x `feat/1b-hooks-3`(실측 Codex 0.165.0: Stop `{"decision": "block", "reason"}`은 reason을 user 메시지로 넣어 턴을 잇고, 다음 Stop은 `stop_hook_active: true`): 캡처한 Codex Stop payload의 owner 세션은 막기 JSON·exit 0, 다른 세션은 0."""
+    repo, run = cl.setup(af_bin, tmp_path, "codex")
+    bh.append(repo, run, *lf.to_verify(lf.SHA_B, ["a.txt"]))
+    cl.bind_as(repo, run, "codex")
+    ctx = cl.context(repo, run)
+    owner = cl.payload("codex/stop.json", {**ctx, "CWD": str(run.path)})
+    result = cl.run_hook(repo, "stop-gate", "codex", owner, run.path)
+    assert result.returncode == 0 and result.stderr == ""
+    out = json.loads(result.stdout)
+    assert out["decision"] == "block" and f"af continue --worktree {run.ws}" in out["reason"]
+    again = cl.run_hook(repo, "stop-gate", "codex", {**owner, "stop_hook_active": True}, run.path)
+    assert "decision" not in json.loads(again.stdout) and again.returncode == 0
+    other = cl.run_hook(repo, "stop-gate", "codex", {**owner, "session_id": "sess-other"}, run.path)
+    assert (other.returncode, other.stdout) == (0, "")

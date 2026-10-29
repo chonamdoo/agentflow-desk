@@ -13,6 +13,12 @@
 //! - `worktree-tripwire` (PostToolUse/Failure): the leader against the
 //!   binding's snapshot; a change is the exit-2 stop notice (K-M6).
 //! - `spool-command-run` (PostToolUse/Failure): one redacted spool line.
+//! - `session-render` (SessionStart `compact|resume`, 1b §33.10) and
+//!   `session-compacting` (PreCompact, 1b §33.11).
+//! - `comment-checker` (1b, §32.x `feat/1b-hooks-3`): new low-value
+//!   comments of an edit, as feedback — a pure function of the payload.
+//! - `stop-gate` (Stop, 1b): holds the owner session once while `af
+//!   continue` would advance the run; read only.
 //!
 //! Only an internal judge error allows (exit 0 + one stderr line, #203);
 //! unreadable or damaged inputs are judged — another run's damage is that
@@ -708,9 +714,11 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         binding::not_live(o, Some(&fresh), info.claim, &world.common, &all).is_none()
     });
     if owner.as_ref().is_some_and(|o| o.session_id == session_id) && owner_live {
-        // The owner's own call is idempotent; it gets the current render.
+        // The owner's own call is idempotent; it gets the current render —
+        // or one reference line when it already holds it (R14).
+        let held = holds_render(world, host, &run, &fresh, &ws_path, &session_id);
         return with_session(
-            owner_context(&dir, &world.common, &run, &fresh, &ws_path),
+            owner_context(&dir, &world.common, &run, &fresh, &ws_path, "", held),
             &session_id,
         );
     }
@@ -774,7 +782,7 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     };
     match binding::append(&world.common, &new) {
         Ok(()) => with_session(
-            owner_context(&dir, &world.common, &run, &fresh, &ws_path),
+            owner_context(&dir, &world.common, &run, &fresh, &ws_path, "", None),
             &new.session_id,
         ),
         Err(e) => fail(e),
@@ -931,7 +939,10 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
     if binding::latest_attempt(&records).attempt != b.attempt {
         return event_only();
     }
-    let verdict = owner_context(&dir, &world.common, &b.run, &records, &ws);
+    // §32.x feat/1b-hooks-3: the run's state now, behind the render (or
+    // alone when the run does not render — a wait, a blocked run).
+    let live = crate::live::block(&dir, &b.run, &b.ws, &records);
+    let verdict = owner_context(&dir, &world.common, &b.run, &records, &ws, &live, None);
     let pending = SUBMISSION.with(|s| match s.borrow_mut().as_mut() {
         Some(sub) => {
             sub.event = "session_start";
@@ -944,10 +955,13 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
     });
     if !pending {
         // Nothing to hand over (not a render state): the generation still
-        // rose. A render that cannot be reproduced is still said (§34 r1 5).
-        let said = matches!(verdict, Verdict::Context(_));
-        let allow = event_only();
-        return if said { verdict } else { allow };
+        // rose. A render that cannot be reproduced is still said (§34 r1 5);
+        // the live state goes out either way.
+        event_only();
+        return match verdict {
+            Verdict::Context(said) => Verdict::Context(format!("{said}{live}")),
+            _ => Verdict::Context(live),
+        };
     }
     verdict
 }
@@ -991,7 +1005,15 @@ const RENDER_POINTER: &str = "<<<af render-pointer";
 /// `continue` (design §8.3 R11 (1), v2.10.14): when the run renders, the
 /// recorded render bytes of that attempt and its attempt token (for
 /// `af render --task` and `af continue`). Nothing for any other state.
-fn owner_context(dir: &RunDir, common: &Path, run: &str, records: &[Record], ws: &Path) -> Verdict {
+fn owner_context(
+    dir: &RunDir,
+    common: &Path,
+    run: &str,
+    records: &[Record],
+    ws: &Path,
+    live: &str,
+    held: Option<String>,
+) -> Verdict {
     use af_core::record::Payload;
     if af_core::next::fold(records).decide() != af_core::Decision::Render {
         return Verdict::Allow;
@@ -1031,7 +1053,23 @@ fn owner_context(dir: &RunDir, common: &Path, run: &str, records: &[Record], ws:
         "\n{TOKEN_OPEN}\nAF_ATTEMPT_TOKEN={token}\n(this attempt's token: set it in the environment of `af continue` and `af render --task {}` to receive this render again; it ends with the attempt)\n{TOKEN_CLOSE}\n",
         reserved.task
     );
-    let (body, scope) = bounded_render(&bytes, &emitted, common, marker.len());
+    let (mut body, mut scope) = bounded_render(&bytes, &emitted, common, marker.len() + live.len());
+    // R14 (§8.3 두 채널, §32.x feat/1b-hooks-3): the same full bytes the
+    // session already holds in this generation go out as one reference line.
+    if scope == "full"
+        && held.as_deref() == Some(af_core::ledger::sha256_hex(body.as_bytes()).as_str())
+    {
+        body = format!(
+            "{RENDER_REF} {} {} {} {}>>>\n(this session already holds this render in its current context generation; \
+             `af render --task {}` reprints it)\n",
+            emitted.invocation,
+            reserved.attempt,
+            af_core::ledger::sha256_hex(body.as_bytes()),
+            body.len(),
+            reserved.task
+        );
+        scope = "reference";
+    }
     SUBMISSION.with(|s| {
         *s.borrow_mut() = Some(Submission {
             ws: ws.to_path_buf(),
@@ -1048,7 +1086,57 @@ fn owner_context(dir: &RunDir, common: &Path, run: &str, records: &[Record], ws:
             scope,
         });
     });
-    Verdict::Context(format!("{body}{marker}"))
+    Verdict::Context(format!("{body}{live}{marker}"))
+}
+
+/// The head of the reference line of a render the session holds (R14).
+const RENDER_REF: &str = "<<<af render-ref";
+
+/// The sha256 of the full render this owner session already received in
+/// its current context generation (§33.2 (1)(5), §32.x `feat/1b-hooks-3`):
+/// only where `session-render` is registered in the host file now (Claude —
+/// the only host whose compaction re-injection is measured), the hooks are
+/// not silent, no compaction began after the latest generation, and the
+/// latest attempt has a `scope: full` submission in that generation.
+fn holds_render(
+    world: &World,
+    host: Host,
+    run: &str,
+    records: &[Record],
+    ws: &Path,
+    session: &str,
+) -> Option<String> {
+    use af_core::record::{Payload, SubmitScope};
+    if host != Host::Claude
+        || !crate::lifecycle::hook_registered_now(&world.leader, "SessionStart", "session-render")
+        || crate::lifecycle::hook_silent(&world.common, &world.leader, run, records, Some(ws))
+    {
+        return None;
+    }
+    let last_generation = records.iter().rposition(
+        |r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == session),
+    );
+    let last_compacting = records.iter().rposition(
+        |r| matches!(&r.payload, Payload::SessionCompacting(c) if c.session_id == session),
+    );
+    if last_compacting.is_some() && last_compacting > last_generation {
+        return None;
+    }
+    let generation = records
+        .iter()
+        .filter(|r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == session))
+        .count() as u64;
+    let attempt = binding::latest_attempt(records).attempt;
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderSubmitted(s)
+            if s.attempt == Some(attempt)
+                && s.generation == Some(generation)
+                && s.scope == SubmitScope::Full =>
+        {
+            Some(s.sha256.clone())
+        }
+        _ => None,
+    })
 }
 
 /// The render as it fits the host's context limit (§33.13: Claude Code
@@ -1322,6 +1410,116 @@ fn spool_hook(world: &World, host: Host, event: &HostEvent) -> Result<(), String
         .map_err(|e| format!("cannot append to the spool of {}: {e}", ws.display()))
 }
 
+/// The changes of one edit tool call, from the payload's tool input (host
+/// vocabulary input keys): a whole write, an edit (`old`/`new`, also each
+/// of `edits[]`), or an `apply_patch` patch — Codex's heredoc command, a
+/// patch string. Key names are the union v1 read (#39); judging is host
+/// neutral (af-boundary `comment`).
+fn edit_changes(
+    host: Host,
+    event: &HostEvent,
+    payload: &Value,
+) -> Vec<af_boundary::comment::Change> {
+    use af_boundary::comment::Change;
+    let Some(vocab) = af_host::event::vocabulary(host) else {
+        return Vec::new();
+    };
+    let Some(map) = payload.as_object() else {
+        return Vec::new();
+    };
+    let input = vocab.input_keys.iter().find_map(|k| map.get(*k));
+    let patch_of = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .filter(|s| s.contains("*** Begin Patch"))
+            .map(|s| Change::Patch(s.to_owned()))
+    };
+    if let Some(patch) = patch_of(input) {
+        return vec![patch];
+    }
+    let Some(input) = input.and_then(Value::as_object) else {
+        return Vec::new();
+    };
+    if let Some(patch) = patch_of(input.get("command")).or_else(|| patch_of(input.get("patch"))) {
+        return vec![patch];
+    }
+    if !matches!(event.tool.class, ToolClass::Write | ToolClass::Edit) {
+        return Vec::new();
+    }
+    let text = |m: &Map<String, Value>, keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| m.get(*k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+            .unwrap_or("")
+            .to_owned()
+    };
+    let one = |m: &Map<String, Value>| Change::Text {
+        path: text(m, &["file_path", "path"]),
+        old: text(m, &["old_string", "oldStr", "oldText"]),
+        new: text(m, &["content", "new_string", "newStr", "newText"]),
+    };
+    match input.get("edits").and_then(Value::as_array) {
+        Some(edits) => edits
+            .iter()
+            .filter_map(Value::as_object)
+            .map(|e| {
+                let mut merged = input.clone();
+                merged.extend(e.clone());
+                one(&merged)
+            })
+            .collect(),
+        None => vec![one(input)],
+    }
+}
+
+/// 1b `comment-checker` (§32.x `feat/1b-hooks-3`, #39): judged on the event
+/// a host's checker is registered for — Claude/OMP/Pi after the edit,
+/// Codex before `apply_patch` (it has no PostToolUse for patches).
+fn comment_checker(host: Host, event: &HostEvent, raw: &[u8]) -> Verdict {
+    let wanted = match host {
+        Host::Claude | Host::Omp | Host::Pi => EventKind::PostTool,
+        Host::Codex => EventKind::PreTool,
+        Host::Generic => return Verdict::Allow,
+    };
+    if event.event != wanted {
+        return Verdict::Allow;
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(raw) else {
+        return Verdict::Allow;
+    };
+    let findings = af_boundary::comment::check(&edit_changes(host, event, &payload));
+    match af_boundary::comment::report(&findings, |s| af_core::secret::secret_shaped(s).is_some()) {
+        Some(text) => Verdict::Notice(text),
+        None => Verdict::Allow,
+    }
+}
+
+/// 1b `stop-gate` (§32.x `feat/1b-hooks-3`): the live owner session of the
+/// latest attempt of an active run only; everything else is silent.
+fn stop_gate(world: &World, host: Host, event: &HostEvent, active: Option<bool>) -> Verdict {
+    if event.event != EventKind::Stop {
+        return Verdict::Allow;
+    }
+    let Session::Bound(b) = session(world, host, event) else {
+        return Verdict::Allow;
+    };
+    let Some(records) = world
+        .run(&b.run)
+        .filter(|r| r.active)
+        .and_then(|r| r.records.as_deref())
+    else {
+        return Verdict::Allow;
+    };
+    if binding::ended(records) || binding::latest_attempt(records).attempt != b.attempt {
+        return Verdict::Allow;
+    }
+    crate::stopgate::judge(
+        &b.run,
+        &b.ws,
+        &canonical(Path::new(&b.checkout)),
+        records,
+        active,
+    )
+}
+
 /// The hosts the installation registered hooks for (`kit.json.hooks.hosts`).
 fn registered_hosts(record: &KitRecord) -> Vec<Host> {
     record.value["hooks"]["hosts"]
@@ -1419,6 +1617,22 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
         return (out.stdout, out.exit_code);
     }
+    if name == "comment-checker" {
+        let verdict = match &raw {
+            Ok(bytes) => comment_checker(host, &event, bytes),
+            Err(_) => Verdict::Allow,
+        };
+        let out = decision_out(host, event.event, &verdict);
+        let _ = io::stderr().lock().write_all(out.stderr.as_bytes());
+        return (out.stdout, out.exit_code);
+    }
+    // Stop: `stop_hook_active` (absent = the cap is treated as reached).
+    let stop_active = match &raw {
+        Ok(bytes) => serde_json::from_slice::<Value>(bytes)
+            .ok()
+            .and_then(|v| v.get("stop_hook_active").and_then(Value::as_bool)),
+        Err(_) => None,
+    };
     if matches!(event.event, EventKind::Unknown) {
         return (String::new(), 0);
     }
@@ -1435,6 +1649,7 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         "worktree-tripwire" => tripwire(&world, host, &event),
         "session-render" => session_render(&world, host, &event),
         "session-compacting" => session_compacting(&world, host, &event),
+        "stop-gate" => stop_gate(&world, host, &event, stop_active),
         "spool-command-run" => {
             if let Err(why) = spool_hook(&world, host, &event) {
                 let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");

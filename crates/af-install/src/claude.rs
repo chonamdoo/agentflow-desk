@@ -31,15 +31,26 @@ const PRE: &[&str] = &["PreToolUse"];
 const POST: &[&str] = &["PostToolUse", "PostToolUseFailure"];
 const SESSION_START: &[&str] = &["SessionStart"];
 const PRE_COMPACT: &[&str] = &["PreCompact"];
+const POST_SUCCESS: &[&str] = &["PostToolUse"];
+const STOP: &[&str] = &["Stop"];
+/// The edit tools of Claude, an exact alternation (#195).
+pub const EDIT_MATCHER: &str = "Write|Edit|MultiEdit";
 
-/// The five 1a hooks (packaging r1 §4.5) and the 1b `session-compacting`
-/// (§33.11) and `session-render` (§33.10), sorted by name.
-pub const HOOKS: [ManagedHook; 7] = [
+/// The five 1a hooks (packaging r1 §4.5), the 1b `session-compacting`
+/// (§33.11) and `session-render` (§33.10), and the 1b `comment-checker`
+/// and `stop-gate` (§32.x `feat/1b-hooks-3`), sorted by name.
+pub const HOOKS: [ManagedHook; 9] = [
     ManagedHook {
         name: "bind-host-worktree",
         events: POST,
         host_flag: true,
         matcher: None,
+    },
+    ManagedHook {
+        name: "comment-checker",
+        events: POST_SUCCESS,
+        host_flag: true,
+        matcher: Some(EDIT_MATCHER),
     },
     ManagedHook {
         name: "guard-host-worktree",
@@ -72,6 +83,12 @@ pub const HOOKS: [ManagedHook; 7] = [
         matcher: None,
     },
     ManagedHook {
+        name: "stop-gate",
+        events: STOP,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
         name: "worktree-tripwire",
         events: POST,
         host_flag: false,
@@ -79,12 +96,13 @@ pub const HOOKS: [ManagedHook; 7] = [
     },
 ];
 
-const EVENT_ORDER: [&str; 5] = [
+const EVENT_ORDER: [&str; 6] = [
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
     "SessionStart",
     "PreCompact",
+    "Stop",
 ];
 
 /// A host whose registration is a merged JSON hook file of the Claude
@@ -113,10 +131,18 @@ pub const CLAUDE: Spec = Spec {
 /// failures too, so there is no failure block.
 pub const CODEX_FILE: &str = ".codex/hooks.json";
 const CODEX_POST: &[&str] = &["PostToolUse"];
-pub const CODEX_HOOKS: [ManagedHook; 7] = [
+/// Codex runs no PostToolUse after `apply_patch` (measured): its
+/// comment-checker reads the patch at PreToolUse and never blocks it.
+pub const CODEX_HOOKS: [ManagedHook; 9] = [
     ManagedHook {
         name: "bind-host-worktree",
         events: CODEX_POST,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
+        name: "comment-checker",
+        events: PRE,
         host_flag: true,
         matcher: None,
     },
@@ -151,13 +177,25 @@ pub const CODEX_HOOKS: [ManagedHook; 7] = [
         matcher: None,
     },
     ManagedHook {
+        name: "stop-gate",
+        events: STOP,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
         name: "worktree-tripwire",
         events: CODEX_POST,
         host_flag: true,
         matcher: None,
     },
 ];
-const CODEX_EVENT_ORDER: [&str; 4] = ["PreToolUse", "PostToolUse", "SessionStart", "PreCompact"];
+const CODEX_EVENT_ORDER: [&str; 5] = [
+    "PreToolUse",
+    "PostToolUse",
+    "SessionStart",
+    "PreCompact",
+    "Stop",
+];
 
 pub const CODEX: Spec = Spec {
     host: "codex",
@@ -384,26 +422,35 @@ pub fn merge_for(
     hooks.retain(|_, blocks| blocks.as_array().is_none_or(|l| !l.is_empty()));
     if enabled {
         for event in spec.event_order {
-            let entries: Vec<Value> = spec
+            let on: Vec<&ManagedHook> = spec
                 .hooks
                 .iter()
                 .filter(|h| h.events.contains(event))
-                .map(|h| json!({"type": "command", "command": command_for(spec, binary, h)}))
                 .collect();
+            // One block per (event, matcher), in the order the hooks list
+            // them: Claude PostToolUse is the unmatched block and the
+            // `Write|Edit|MultiEdit` block (§32.x feat/1b-hooks-3).
+            let mut matchers: Vec<Option<&str>> = Vec::new();
+            for hook in &on {
+                if !matchers.contains(&hook.matcher) {
+                    matchers.push(hook.matcher);
+                }
+            }
             let list = hooks
                 .entry((*event).to_owned())
                 .or_insert_with(|| Value::Array(Vec::new()));
-            // One block per event; a SessionStart block carries its matcher.
-            let matcher = spec
-                .hooks
-                .iter()
-                .find(|h| h.events.contains(event))
-                .and_then(|h| h.matcher);
-            let block = match matcher {
-                Some(m) => json!({"matcher": m, "hooks": entries}),
-                None => json!({"hooks": entries}),
-            };
-            list.as_array_mut().expect("checked above").push(block);
+            for matcher in matchers {
+                let entries: Vec<Value> = on
+                    .iter()
+                    .filter(|h| h.matcher == matcher)
+                    .map(|h| json!({"type": "command", "command": command_for(spec, binary, h)}))
+                    .collect();
+                let block = match matcher {
+                    Some(m) => json!({"matcher": m, "hooks": entries}),
+                    None => json!({"hooks": entries}),
+                };
+                list.as_array_mut().expect("checked above").push(block);
+            }
         }
     }
     if had_hooks || !hooks.is_empty() {
