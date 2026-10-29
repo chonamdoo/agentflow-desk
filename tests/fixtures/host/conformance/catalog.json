@@ -689,17 +689,19 @@
    "hosts": {
     "claude": {
      "expect": "full",
-     "ld": "deferred",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "drift display is PR 8 (feat/1b-doctor)"
+     "guards": [
+      "tests/test_doctor.py::test_doctor_reports_toolchain_and_provider_pin_drift"
+     ]
     },
     "codex": {
      "expect": "full",
-     "ld": "deferred",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "drift display is PR 8 (feat/1b-doctor)"
+     "guards": [
+      "tests/test_doctor.py::test_doctor_reports_toolchain_and_provider_pin_drift"
+     ]
     },
     "omp": {
      "expect": "none",

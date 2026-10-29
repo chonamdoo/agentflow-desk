@@ -633,6 +633,16 @@ fn staging_verb(verb: &Verb) -> Outcome {
 // --- read verbs -----------------------------------------------------------------------------
 
 fn check(composition: Option<&str>) -> Outcome {
+    let (out, _) = check_report(composition)?;
+    let code = if out["ok"] == json!(true) { 0 } else { 2 };
+    Ok((line(&out), code))
+}
+
+/// `af skill check` and the node placements the next `start` would pin for
+/// its composition — `doctor` reads both through the same overlay.
+pub(crate) fn check_report(
+    composition: Option<&str>,
+) -> Result<(Value, Map<String, Value>), (String, u8)> {
     let h = here()?;
     let decls = declarations(&h)?;
     let t = target(&decls, composition)?;
@@ -650,7 +660,7 @@ fn check(composition: Option<&str>) -> Outcome {
         "declaration_digest": declaration_digest(&decls, &decls.skills_staging),
         "pending": decls.skills_staging.len(),
     });
-    Ok((line(&out), if ok { 0 } else { 2 }))
+    Ok((out, set.placements()))
 }
 
 fn show(name: &str) -> Outcome {

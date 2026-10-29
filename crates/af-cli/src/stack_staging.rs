@@ -692,18 +692,48 @@ fn list(run: Option<&str>, as_json: bool) -> Outcome {
 
 fn check() -> Outcome {
     let h = here()?;
+    let (out, _) = check_report(&h)?;
+    let code = if out["ok"] == json!(true) { 0 } else { 2 };
+    Ok((line(&out), code))
+}
+
+/// `af stack check` of `leader` with the git pin `tool`, and the pins of
+/// the next `start` when it would succeed — `doctor` (which runs from the
+/// origin) reads the same report through the same resolver.
+pub(crate) fn check_at(
+    leader: &Path,
+    common: &Path,
+    tool: &Path,
+) -> Result<(Value, Option<StackPins>), (String, u8)> {
+    let h = Here {
+        top: canonical(leader),
+        linked: false,
+        leader: canonical(leader),
+        common: common.to_path_buf(),
+        tool: tool.to_path_buf(),
+    };
+    check_report(&h)
+}
+
+fn check_report(h: &Here) -> Result<(Value, Option<StackPins>), (String, u8)> {
     let views = runsel::all(&h.leader, &h.common);
-    let decls = declarations(&h)?;
+    let decls = declarations(h)?;
     let digest = declaration_digest(&decls);
-    let mut out = match preview(&h, &decls, &views) {
-        Ok(pins) => json!({
-            "ok": true, "errors": [], "warnings": pins.banners, "stacks": rows(&pins),
-            "policy": pins.policy, "declaration_digest": digest, "pending": decls.staging.len(),
-        }),
-        Err(r) => json!({
-            "ok": false, "errors": [refusal_value(&r)], "warnings": [], "stacks": [],
-            "policy": null, "declaration_digest": digest, "pending": decls.staging.len(),
-        }),
+    let (mut out, pins) = match preview(h, &decls, &views) {
+        Ok(pins) => (
+            json!({
+                "ok": true, "errors": [], "warnings": pins.banners, "stacks": rows(&pins),
+                "policy": pins.policy, "declaration_digest": digest, "pending": decls.staging.len(),
+            }),
+            Some(pins),
+        ),
+        Err(r) => (
+            json!({
+                "ok": false, "errors": [refusal_value(&r)], "warnings": [], "stacks": [],
+                "policy": null, "declaration_digest": digest, "pending": decls.staging.len(),
+            }),
+            None,
+        ),
     };
     // Staged declarations this selection does not use still pass V29.
     for message in start::staged_violations(&h.leader, &h.leader, &decls) {
@@ -714,8 +744,7 @@ fn check() -> Outcome {
     }
     let ok = out["errors"].as_array().is_some_and(Vec::is_empty);
     out["ok"] = json!(ok);
-    let code = if ok { 0 } else { 2 };
-    Ok((line(&out), code))
+    Ok((out, pins))
 }
 
 // --- staging verbs --------------------------------------------------------------------------

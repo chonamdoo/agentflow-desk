@@ -30,6 +30,7 @@ mod claim;
 mod compose;
 mod conformance;
 mod decl;
+mod doctor;
 mod export;
 mod gitctl;
 mod gradle;
@@ -562,7 +563,7 @@ fn run(command: &Command) -> Outcome {
         Command::Stack(args) => stack_staging::run(args),
         Command::Skill(args) => skill_cmd::run(args),
         Command::Gc(apply) => gc(*apply),
-        Command::Doctor => conformance::doctor(),
+        Command::Doctor => doctor::run(),
         other => Ok((stub(other), 0)),
     }
 }
