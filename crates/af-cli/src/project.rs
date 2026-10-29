@@ -89,11 +89,12 @@ pub fn next_command(ws: &str, decision: &Decision) -> Option<String> {
     }
 }
 
-/// `approval_command` with the token of the recorded status report (only
-/// `blocked(leader_status_drift)` has one in 1a).
+/// `approval_command` with the token of the recorded status report or of a
+/// `revision_cap` with acks left (the two 1a approvals; the caller computes
+/// the token only when one is due).
 pub fn approval_command(ws: &str, decision: &Decision, token: Option<&str>) -> Option<String> {
     match (decision, token) {
-        (Decision::Blocked(Blocked::LeaderStatusDrift), Some(token)) => {
+        (Decision::Blocked(Blocked::LeaderStatusDrift | Blocked::RevisionCap), Some(token)) => {
             Some(format!("af continue --worktree {ws} --approve {token}"))
         }
         _ => None,
@@ -182,6 +183,21 @@ fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
             "repository metadata (refs/replace, alternates, shallow, config, hooks, info/attributes) \
              changed; restore it or abort the run"
                 .to_owned()
+        }
+        (Blocked::RevisionCap, _) => {
+            let state = af_core::next::fold(records);
+            let count = state.revisions();
+            if state.revision_ack_due().is_some() {
+                format!(
+                    "the run took {count} revisions (its cap): ask the user whether to take one more; \
+                     once they agree in the chat, run approval_command — or abort the run"
+                )
+            } else {
+                format!(
+                    "the run took {count} revisions and its acks are used up: abort the run or start a \
+                     new one"
+                )
+            }
         }
         (Blocked::ClaimMissing, _) => {
             "the integration workspace is gone or was replaced; abort the run".to_owned()

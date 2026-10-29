@@ -190,13 +190,18 @@ def test_valid_plan_after_an_abort_only_cap_is_refused_and_nothing_is_recorded(a
 
 
 def test_plan_submit_is_taken_only_at_the_plan_node(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §6 `plan submit`(bound 세션 자기 run, 사람 승인 없음)·§10.1: plan 노드가 아닐 때의 새 제출은 기록 0·rc 2(revision은 PR 14), `max_tasks: 1`을 넘는 plan은 `rejected{max_tasks}`."""
+    """원장 해당 없음 — 설계 §6 `plan submit`(bound 세션 자기 run, 사람 승인 없음)·§10.1·R11 §5.1(PR 14): plan 노드 뒤(`work` 활성)의 새 제출은 `plan.validated{cause: revision}`로 수용되고(revision 엣지는 `test_revision.py`), spec 노드에서는 기록 0·rc 2; `max_tasks: 1`을 넘는 plan은 `rejected{max_tasks}`."""
     repo = gh.repo(af_bin, tmp_path)
     run = gh.Run(af_bin, repo, 1, gh.at_work())
-    before = run.ledger.read_bytes()
-    result = gh.af(af_bin, repo, "plan", "submit", "-", "--run", run.run, stdin=json.dumps(_plan()))
+    code, out = _submit(run, _plan())
+    assert code == 0 and out["result"] == "validated" and out["rev"] == 2
+    assert [r["payload"]["cause"] for r in run.records() if r["type"] == "plan.validated"] == ["initial", "revision"]
+    at_spec = gh.Run(af_bin, repo, 3, [lf.run_created(), lf.policy_pinned(), lf.bundle_pinned(),
+                                       lf.node_entered("i1", "spec", "spec")])
+    before = at_spec.ledger.read_bytes()
+    result = gh.af(af_bin, repo, "plan", "submit", "-", "--run", at_spec.run, stdin=json.dumps(_plan()))
     assert result.returncode == 2 and "plan node" in result.stderr
-    assert run.ledger.read_bytes() == before
+    assert at_spec.ledger.read_bytes() == before
     at_plan = _at_plan(af_bin, repo, 2)
     two = _plan()
     two["tasks"].append({**two["tasks"][0], "task_id": "t2"})
