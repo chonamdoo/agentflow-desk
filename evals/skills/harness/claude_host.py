@@ -65,12 +65,14 @@ class ClaudeHost:
     name = "claude-code"
 
     def __init__(self, model: str, run_cap_usd: float, wall_minutes: int, max_turns: int = 60,
-                 permission_mode: str = "acceptEdits", log_dir: Path | None = None):
+                 permission_mode: str = "acceptEdits", log_dir: Path | None = None,
+                 extra_env: dict | None = None):
         self.binary = shutil.which("claude")
         if self.binary is None:
             raise RuntimeError("claude is not on PATH")
         self.model, self.run_cap_usd, self.wall_minutes = model, run_cap_usd, wall_minutes
         self.max_turns, self.permission_mode, self.log_dir = max_turns, permission_mode, log_dir
+        self.extra_env = dict(extra_env or {})
         self.version = subprocess.run([self.binary, "--version"], capture_output=True, text=True,
                                       check=True).stdout.split()[0]
 
@@ -89,7 +91,8 @@ class ClaudeHost:
 
     def _call(self, args: list[str], cwd: Path, home: Path, wall_s: float | None, log: str | None,
               path_prefix: str | None = None) -> dict:
-        env = child_env(home)
+        # extra_env: the task stack's tool locations, the same in every arm (S5 app: JDK, SDK, Gradle home).
+        env = child_env(home, self.extra_env)
         if path_prefix:
             env["PATH"] = f"{path_prefix}:{env.get('PATH', '/usr/bin:/bin')}"
         try:

@@ -17,7 +17,7 @@ def meta(task: str, split: str = "dev") -> dict:
 
 
 def tasks(split: str = "dev") -> list[str]:
-    root = oracle.EVALS / "corpus" / split
+    root = oracle.root(split) / "corpus" / split
     return sorted(p.name for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
 
 

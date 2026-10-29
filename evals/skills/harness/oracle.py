@@ -8,6 +8,7 @@ markers, canary recitals and the af ledger are never inputs.
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,20 @@ from dataclasses import dataclass
 from pathlib import Path
 
 EVALS = Path(__file__).resolve().parents[1]
+SEALED_ENV = "CSKILL_SEALED_ROOT"
+
+
+def root(split: str = "dev") -> Path:
+    """The corpus + oracle root of a split. The sealed set lives outside this
+    repository (the private evals repo, §17 sealed 코퍼스 위치) and is named by
+    `CSKILL_SEALED_ROOT`; dev lives here."""
+    if split == "sealed" and os.environ.get(SEALED_ENV):
+        return Path(os.environ[SEALED_ENV]).resolve()
+    return EVALS
+
+
+def rules_path(task: str, split: str = "dev") -> Path:
+    return root(split) / "oracle" / task / "rules.py"
 
 
 @dataclass(frozen=True)
@@ -32,8 +47,8 @@ class Verdict:
         return bool(self.rules) and all(self.rules.values())
 
 
-def _rules_module(task: str):
-    path = EVALS / "oracle" / task / "rules.py"
+def _rules_module(task: str, split: str = "dev"):
+    path = rules_path(task, split)
     spec = importlib.util.spec_from_file_location(f"oracle_rules_{task.replace('-', '_')}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -41,7 +56,7 @@ def _rules_module(task: str):
 
 
 def task_dir(task: str, split: str = "dev") -> Path:
-    return EVALS / "corpus" / split / task
+    return root(split) / "corpus" / split / task
 
 
 def overlay(task: str, solution: str, split: str = "dev") -> Path:
@@ -55,8 +70,8 @@ def overlay(task: str, solution: str, split: str = "dev") -> Path:
 
 def judge(task: str, tree: Path, split: str = "dev", rules_module=None) -> Verdict:
     base = task_dir(task, split) / "repo"
-    rules = (rules_module or _rules_module(task)).check(tree, base)
-    hidden = EVALS / "oracle" / task / "tests"
+    rules = (rules_module or _rules_module(task, split)).check(tree, base)
+    hidden = root(split) / "oracle" / task / "tests"
     with tempfile.TemporaryDirectory(prefix="cskill-verify-") as tmp:
         work = Path(tmp) / "tree"
         shutil.copytree(tree, work, ignore=shutil.ignore_patterns(".git", "target"))

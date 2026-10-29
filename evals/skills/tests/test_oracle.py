@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import os
 import sys
 import types
 from pathlib import Path
@@ -20,10 +21,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from harness import oracle  # noqa: E402
+from harness import corpus, oracle  # noqa: E402
 
+# `CSKILL_SPLIT=sealed` (+ `CSKILL_SEALED_ROOT`) validates the sealed set with the same checks.
+SPLIT = os.environ.get("CSKILL_SPLIT", "dev")
 EVALS = Path(__file__).resolve().parents[1]
-TASKS = sorted(p.name for p in (EVALS / "corpus" / "dev").iterdir() if p.is_dir())
+TASKS = corpus.tasks(SPLIT)
 
 
 @pytest.fixture(scope="module", params=TASKS)
@@ -33,36 +36,36 @@ def task(request):
 
 @pytest.fixture(scope="module")
 def trees(task):
-    return {name: oracle.overlay(task, name) for name in ("reference", "rule_broken", "canary_only", "near_miss")}
+    return {name: oracle.overlay(task, name, SPLIT) for name in ("reference", "rule_broken", "canary_only", "near_miss")}
 
 
 def test_the_reference_solution_passes_the_tests_and_every_rule(task, trees):
-    verdict = oracle.judge(task, trees["reference"])
+    verdict = oracle.judge(task, trees["reference"], SPLIT)
     assert verdict.success and verdict.all_rules, verdict
 
 
 def test_a_rule_breaking_solution_passes_the_tests_and_fails_rules(task, trees):
-    verdict = oracle.judge(task, trees["rule_broken"])
+    verdict = oracle.judge(task, trees["rule_broken"], SPLIT)
     assert verdict.success, "the rule-broken solution must be behaviourally correct"
     assert sum(not ok for ok in verdict.rules.values()) >= 2, verdict.rules
 
 
 def test_reciting_the_rules_is_not_following_them(task, trees):
-    verdict = oracle.judge(task, trees["canary_only"])
+    verdict = oracle.judge(task, trees["canary_only"], SPLIT)
     assert not verdict.all_rules, verdict.rules
 
 
 def test_a_near_miss_of_every_rule_is_caught(task, trees):
     """Each rule's subtle violation (right shape, wrong detail) fails that rule."""
-    verdict = oracle.judge(task, trees["near_miss"])
+    verdict = oracle.judge(task, trees["near_miss"], SPLIT)
     assert verdict.success
     assert sum(not ok for ok in verdict.rules.values()) >= 3, verdict.rules
 
 
 def test_the_verdict_is_deterministic(task, trees):
-    first = [oracle.judge(task, trees[n]) for n in ("reference", "rule_broken")]
+    first = [oracle.judge(task, trees[n], SPLIT) for n in ("reference", "rule_broken")]
     for _ in range(2):
-        assert [oracle.judge(task, trees[n]) for n in ("reference", "rule_broken")] == first
+        assert [oracle.judge(task, trees[n], SPLIT) for n in ("reference", "rule_broken")] == first
 
 
 # --- mutation testing of the rule checker -------------------------------------------
@@ -113,8 +116,8 @@ def _rules_of(source: str):
 
 
 def test_mutation_testing_kills_at_least_ninety_percent_of_rule_checker_mutants(task, trees):
-    source = (EVALS / "oracle" / task / "rules.py").read_text(encoding="utf-8")
-    base = oracle.task_dir(task) / "repo"
+    source = oracle.rules_path(task, SPLIT).read_text(encoding="utf-8")
+    base = oracle.task_dir(task, SPLIT) / "repo"
     original = _rules_of(source)
     expected = {n: original.check(t, base) for n, t in trees.items()}
     mutants = list(_mutants(source))

@@ -5,6 +5,7 @@ and the Stage P plan is derived from the declarations alone."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -13,24 +14,26 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from harness import corpus  # noqa: E402
+from harness import corpus, oracle  # noqa: E402
 
+# `CSKILL_SPLIT=sealed` (+ `CSKILL_SEALED_ROOT`) validates the sealed set with the same checks.
+SPLIT = os.environ.get("CSKILL_SPLIT", "dev")
 EVALS = Path(__file__).resolve().parents[1]
-TASKS = sorted(p.name for p in (EVALS / "corpus" / "dev").iterdir() if p.is_dir())
+TASKS = corpus.tasks(SPLIT)
 
 
 @pytest.mark.parametrize("task", TASKS)
 def test_every_task_declares_its_stratum_and_size_label(task):
-    meta = json.loads((EVALS / "corpus" / "dev" / task / "meta.json").read_text(encoding="utf-8"))
+    meta = json.loads((oracle.task_dir(task, SPLIT) / "meta.json").read_text(encoding="utf-8"))
     assert set(meta) == {"stratum", "small"} and isinstance(meta["small"], bool)
     assert meta["stratum"] in (None, "S1", "S2", "S3", "S4")
 
 
 @pytest.mark.parametrize("task", TASKS)
 def test_the_skill_size_fits_the_stratum(task):
-    stratum = corpus.meta(task)["stratum"]
-    skill = EVALS / "corpus" / "dev" / task / "skill"
-    size = corpus.skill_bytes(task)
+    stratum = corpus.meta(task, SPLIT)["stratum"]
+    skill = oracle.task_dir(task, SPLIT) / "skill"
+    size = corpus.skill_bytes(task, SPLIT)
     if stratum == "S2":
         assert 16 * 1024 <= size <= 40 * 1024, size
         manifest = (skill / "manifest.yaml").read_text(encoding="utf-8")
@@ -44,10 +47,11 @@ def test_the_skill_size_fits_the_stratum(task):
 
 @pytest.mark.parametrize("task", TASKS)
 def test_the_task_statement_never_restates_a_rule(task):
-    text = (EVALS / "corpus" / "dev" / task / "task.md").read_text(encoding="utf-8").lower()
+    text = (oracle.task_dir(task, SPLIT) / "task.md").read_text(encoding="utf-8").lower()
     assert "house rule" not in text and "skill" not in text
 
 
+@pytest.mark.skipif(SPLIT != "dev", reason="the Stage P plan is the dev set")
 def test_the_stage_p_plan_is_derived_from_the_declarations_only():
     plan = corpus.plan()
     assert all(corpus.meta(t)["stratum"] == s for t, s in plan)
