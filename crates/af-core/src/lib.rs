@@ -19,6 +19,7 @@ pub mod next;
 pub mod paths;
 pub mod policy;
 pub mod record;
+pub mod recovery;
 pub mod render;
 pub mod replay;
 pub mod secret;

@@ -32,6 +32,19 @@ fn replaced(what: &str) -> io::Error {
     ))
 }
 
+/// The T3 kill seam (design §19 T3, §32.x PR 15): `AF_TEST_KILL_BEFORE` /
+/// `AF_TEST_KILL_AFTER` naming a record type make this process SIGKILL
+/// itself right before / right after it durably appends the first record of
+/// that type — the controller dies at an append, as in production.
+fn kill_seam(var: &str, kind: &str) {
+    if kind.is_empty() || std::env::var(var).ok().as_deref() != Some(kind) {
+        return;
+    }
+    let _ = rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::KILL);
+    // Never go on past the seam, even if the signal could not be sent.
+    std::process::abort();
+}
+
 const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
     .union(OFlags::NOFOLLOW)
@@ -462,11 +475,18 @@ impl RunDir {
         if read.error.is_some() || read.ledger.tail_hash() != expected_prev_hash {
             return Err(AppendError::Conflict);
         }
+        let kind = unsealed
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
         let line = af_core::seal_next(&current, &self.run, unsealed)
             .map_err(|why| AppendError::Io(io::Error::other(why)))?;
         let mut next = current;
         next.extend_from_slice(&line);
+        kill_seam("AF_TEST_KILL_BEFORE", &kind);
         self.replace_ledger(lock, &next)?;
+        kill_seam("AF_TEST_KILL_AFTER", &kind);
         Ok(read.ledger.records.len() as u64 + 1)
     }
 }
