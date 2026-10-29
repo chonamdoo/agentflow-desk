@@ -11,7 +11,8 @@
 //! profile's rules (ABI >= 3, including `truncate(2)`), and with ABI >= 6
 //! signals and abstract unix sockets towards processes outside the sandbox.
 //! It does **not** mediate pathname unix socket `connect` (a same-uid daemon
-//! socket stays reachable), network access, or — below ABI 6 — signals and
+//! socket stays reachable), network access (an isolated profile gets its own
+//! network namespace instead, [`crate::network`]), or — below ABI 6 — signals and
 //! abstract sockets; the probe shows that as `scope: false`. Claims about
 //! "no writes outside" are about filesystem writes only.
 
@@ -168,6 +169,8 @@ pub struct Prepared {
     writable_roots: Vec<OwnedFd>,
     /// Highest capability number the kernel supports.
     cap_last: u32,
+    /// The network namespace entry of an isolated profile (§32.x).
+    isolation: Option<crate::network::Isolation>,
 }
 
 fn read_cap_last() -> Result<u32, PrepareError> {
@@ -251,6 +254,8 @@ pub fn prepare(backend: Backend, profile: &Profile) -> Result<Prepared, PrepareE
         proc_self: profile.proc_self,
         writable_roots,
         cap_last,
+        isolation: (profile.network == crate::network::Network::Isolated)
+            .then(crate::network::Isolation::new),
     })
 }
 
@@ -422,6 +427,13 @@ impl Prepared {
     /// `exec`: only system calls, no allocation on the success path.
     pub fn confine_in_child(&mut self) -> io::Result<()> {
         let failed = || io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO);
+        // The network namespace first: entering it may need the capabilities
+        // (or the user namespace) the next steps drop (§32.x).
+        if let Some(isolation) = &self.isolation {
+            isolation.enter().map_err(|_| {
+                io::Error::from_raw_os_error(crate::network::ISOLATION_FAILED_ERRNO)
+            })?;
+        }
         drop_capabilities(self.cap_last).map_err(|_| failed())?;
         if self.proc_self {
             let raw = self.raw_ruleset.as_ref().ok_or_else(failed)?.as_raw_fd();

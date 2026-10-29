@@ -523,6 +523,8 @@ CONTROLLED = {
     ("RunCreated", "integration_base_oid"), ("RunCreated", "kit_version"), ("RunCreated", "pricing_digest"),
     ("RunCreated", "prompt_protocol_digest"), ("RunCreated", "render_format"), ("RunCreated", "security_digest"),
     ("RunCreated", "target_ref"), ("RunCreated", "repo_id"), ("RunDone", "sha"),
+    # §32.x feat/1b-network-gates: the controller-produced errno symbol of the start probe.
+    ("NetworkProbe", "errno"),
     ("SkillPin", "available"),
     ("SkillPin", "host_delivery"), ("SkillPin", "sha256"), ("SkillPin", "shadows"),
     # §33.9: a manifest inject path (validated inside the skill dir, like FileRef.path) and its digest.
