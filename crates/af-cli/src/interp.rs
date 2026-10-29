@@ -1020,6 +1020,28 @@ fn carry_owner(root: &Path, run: &str, previous: u64, attempt: u64, nonce: &str)
     let _ = binding::append(common, &carried);
 }
 
+/// Whether a record of the transition being written is already in the open
+/// tail — the records after the last `edge.taken`/`node.entered`. A
+/// transition is `spec.checked`·`node.adopted`… then its `edge.taken` (or
+/// `run.done`); a controller killed between them (§19 T3, §32.x PR 15)
+/// leaves the first ones, and the next `continue` recomputes the same
+/// transition: it writes only what is missing, never a second copy.
+fn in_open_tail(records: &[Record], same: impl Fn(&Payload) -> bool) -> bool {
+    records
+        .iter()
+        .rev()
+        .take_while(|r| !matches!(r.payload, Payload::EdgeTaken(_) | Payload::NodeEntered(_)))
+        .any(|r| same(&r.payload))
+}
+
+fn adopted_in_open_tail(records: &[Record], invocation: &str, seq: u64, sha: &str) -> bool {
+    let receipt = format!("seq:{seq}");
+    in_open_tail(records, |p| {
+        matches!(p, Payload::NodeAdopted(a)
+            if a.node_invocation == invocation && a.receipt_ref == receipt && a.sha == sha)
+    })
+}
+
 /// Carry out the Decision's effects until it needs something this
 /// `continue` cannot do itself (verify, review, a person) or is settled.
 pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Result<Driven, Fail> {
@@ -1033,7 +1055,12 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 spec_checked,
                 adopted,
             } => {
-                if let Some((result, missing)) = spec_checked {
+                if let Some((result, missing)) = spec_checked
+                    && !in_open_tail(
+                        l.records(),
+                        |p| matches!(p, Payload::SpecChecked(c) if c.result == result && c.missing == missing),
+                    )
+                {
                     l.push(rec(
                         "spec.checked",
                         json!({"result": result, "missing": missing}),
@@ -1042,6 +1069,9 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     ))?;
                 }
                 for (seq, sha) in adopted {
+                    if adopted_in_open_tail(l.records(), &edge.from_invocation, seq, &sha) {
+                        continue;
+                    }
                     l.push(rec(
                         "node.adopted",
                         json!({"node_invocation": edge.from_invocation, "receipt_ref": format!("seq:{seq}"), "sha": sha}),
@@ -1118,6 +1148,9 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 adopted,
             } => {
                 for (seq, sha) in adopted {
+                    if adopted_in_open_tail(l.records(), &invocation, seq, &sha) {
+                        continue;
+                    }
                     l.push(rec(
                         "node.adopted",
                         json!({"node_invocation": invocation, "receipt_ref": format!("seq:{seq}"), "sha": sha}),

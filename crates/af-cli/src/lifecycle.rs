@@ -937,6 +937,14 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         .filter(|_| observed.get("ws") == Some(&json!(WsState::Present)));
     let run_root = w.common.join("agent-flow").join("runs").join(&run);
     crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
+    // Reviewer calls whose job died before their result (§14.1, §32.x PR 15).
+    let orphans = crate::review::orphaned_calls(&wr.records, &run);
+    if !orphans.is_empty() {
+        observed.insert("orphaned_calls".into(), json!(orphans.len()));
+    }
+    for call in orphans {
+        wr.push(call)?;
+    }
 
     // Every block is the ledger's (INV-1·2): `replay` decides the same.
     let decide = |records: &[Record]| af_core::next::fold(records).decide();
@@ -1080,11 +1088,36 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let standing_review = decision == Decision::Blocked(Blocked::ReviewUnavailable)
         && !af_core::needs_blocked_record(&wr.records, &af_core::column(&wr.records), &decision);
     let before_review = decision.clone();
+    // A reviewer outage (§32.x PR 15): respawn once its backoff has passed
+    // (the clock is read here, in the observation step — never by `next()`).
+    let respawn = match &decision {
+        Decision::Blocked(Blocked::ProviderUnavailable {
+            exhausted: false,
+            retry_after,
+            ..
+        }) if !opts.take_over => {
+            let now = i64::try_from(now_secs()).unwrap_or(i64::MAX);
+            match crate::review::retry_due(&wr.records, *retry_after, now) {
+                Some(Ok(())) => true,
+                Some(Err(due)) => {
+                    observed.insert("review".into(), json!("backoff"));
+                    observed.insert(
+                        "retry_at".into(),
+                        json!(crate::rfc3339(u64::try_from(due).unwrap_or(0))),
+                    );
+                    false
+                }
+                None => false,
+            }
+        }
+        _ => false,
+    };
     let review_job = if !opts.take_over
-        && matches!(
-            &decision,
-            Decision::Review | Decision::Blocked(Blocked::ReviewUnavailable)
-        ) {
+        && (respawn
+            || matches!(
+                &decision,
+                Decision::Review | Decision::Blocked(Blocked::ReviewUnavailable)
+            )) {
         crate::review::job(&wr.records)
     } else {
         None
@@ -1789,6 +1822,59 @@ fn close_start_journal(w: &Where, run: &str) -> Result<Option<Value>, (String, u
     Ok(Some(body))
 }
 
+/// `abort` of a run whose lock names two inodes (design G44, §32.x PR 15:
+/// abort-only `runtime_replaced`). The lock cannot be trusted, so it is not
+/// taken: once every spawned worker the ledger records has ended, the run
+/// directory is moved whole to `<common>/agent-flow/archive/replaced/<run>-<n>/`
+/// (same filesystem, outside `runs/`) and the claim is released.
+fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
+    let bytes = dir
+        .read_ledger()
+        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+    let records = af_core::read(&bytes, run).ledger.records;
+    for record in &records {
+        if let Payload::WorkerStarted(started) = &record.payload
+            && started.kind == af_core::record::WorkerKind::Spawned
+            && let (Some(pid), Some(start)) = (started.pid, started.start_time)
+            && af_sandbox::same_process(pid, start)
+        {
+            return Err((
+                format!(
+                    "run {run}: its run lock was replaced (runtime_replaced) and worker pid {pid} the ledger \
+                     records is still running — end that process (an environment action), then run \
+                     `af abort --run {run}` again; nothing was moved"
+                ),
+                2,
+            ));
+        }
+    }
+    let archive = w.common.join("agent-flow").join("archive").join("replaced");
+    std::fs::create_dir_all(&archive)
+        .map_err(|e| (format!("cannot create {}: {e}", archive.display()), 1))?;
+    let mut n = 1;
+    let target = loop {
+        let candidate = archive.join(format!("{run}-{n}"));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            break candidate;
+        }
+        n += 1;
+    };
+    let action = match std::fs::rename(path, &target) {
+        Ok(()) => "replaced_archived",
+        Err(e) if e.kind() == io::ErrorKind::NotFound => "already_archived",
+        Err(e) => return Err((format!("cannot move the run directory of {run}: {e}"), 1)),
+    };
+    let released = claim::release(&w.leader, run)
+        .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
+    verify::remove_run_dirs(&records, run);
+    let mut body =
+        json!({"run": run, "action": action, "appended": [], "claim_released": released});
+    if action == "replaced_archived" {
+        body["archive"] = json!(target.to_string_lossy());
+    }
+    Ok((line(&body), 0))
+}
+
 /// `abort [--run <id>]` (design §6·§14.1). From the leader any run of the
 /// repository; from a linked checkout only the run its ledger allocates
 /// (#371·#372, INV-8). A damaged ledger is never modified (INV-6): its bytes
@@ -1853,7 +1939,16 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     {
         return foreign();
     }
-    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let lock = match dir.lock() {
+        Ok(lock) => lock,
+        Err(e) => {
+            let path = w.common.join("agent-flow").join("runs").join(&run);
+            if af_install::status::lock_replaced(&path) {
+                return abort_replaced(&w, &run, &dir, &path);
+            }
+            return Err((format!("run lock: {e}"), 1));
+        }
+    };
     let bytes = dir
         .read_ledger()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;

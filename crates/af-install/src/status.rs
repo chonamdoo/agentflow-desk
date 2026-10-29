@@ -150,6 +150,7 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
                     af_boundary::binding::not_live(b, records.as_deref(), r.claim, &common, &run_bindings).is_none()
                 })
                 .map(|b| b.session_id.clone());
+            let recovery = recovery(&r, records.as_deref(), &layout.runtime().join("runs").join(&r.run));
             let orphan = r.active() && r.claim && bound.is_none();
             let hint = orphan.then(|| {
                 format!(
@@ -169,6 +170,7 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
                 "tail": r.tail,
                 "abort_marker": r.abort_marker,
                 "decision": r.decision.map(|d| serde_json::to_value(d).expect("Decision serialises")),
+                "recovery": recovery,
             })
         })
         .collect();
@@ -179,4 +181,52 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
         "state_root": state,
         "runs": runs,
     }))
+}
+
+/// Whether the run lock names two inodes (or a non-file): a replaced
+/// runtime (design G44, §32.x PR 15) — judged without taking the lock.
+pub fn lock_replaced(run_dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let lock = std::fs::symlink_metadata(run_dir.join("ledger.lock"));
+    let anchor = std::fs::symlink_metadata(run_dir.join("ledger.lock.anchor"));
+    match (lock, anchor) {
+        (Ok(a), Ok(b)) => {
+            !(a.file_type().is_file()
+                && b.file_type().is_file()
+                && a.dev() == b.dev()
+                && a.ino() == b.ino())
+        }
+        // One name: an interrupted initialisation (resume-closed) unless it
+        // is no regular file.
+        (Ok(one), Err(_)) | (Err(_), Ok(one)) => !one.file_type().is_file(),
+        (Err(_), Err(_)) => false,
+    }
+}
+
+/// `runs[].recovery{class, exits, state?}` (design §32.x PR 15): display of
+/// the INV-9 class of an active run's state, `null` otherwise.
+fn recovery(
+    state: &active::RunState,
+    records: Option<&[af_core::ledger::Record]>,
+    dir: &Path,
+) -> Value {
+    if !state.active() {
+        return Value::Null;
+    }
+    if state.tail.is_some() && lock_replaced(dir) {
+        return json!({"class": "abort_only", "exits": ["abort"], "state": "runtime_replaced"});
+    }
+    let Some(decision) = &state.decision else {
+        return Value::Null;
+    };
+    match af_core::recovery::of_decision(records.unwrap_or(&[]), decision) {
+        None => Value::Null,
+        Some((class, exits)) => {
+            let mut out = json!({"class": class, "exits": exits});
+            if *decision == af_core::Decision::Blocked(af_core::Blocked::LedgerCorrupt) {
+                out["state"] = json!("ledger_corrupt");
+            }
+            out
+        }
+    }
 }
