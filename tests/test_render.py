@@ -456,3 +456,32 @@ def test_render_prefix_is_byte_stable_within_a_node_invocation_family(af_bin: Pa
     first, second = by_attempt[min(by_attempt)], by_attempt[max(by_attempt)]
     assert first["prefix_digest"] == second["prefix_digest"]
     assert first["suffix_digest"] != second["suffix_digest"]
+
+
+def test_a_render_over_the_host_context_limit_is_submitted_as_suffix_plus_pointer(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(제출 관측을 과장하지 않는다) / #223 — 유지(필수 내용은 포인터로라도 도달 경로를 남긴다) — 설계 §33.13(2026-10-29 실 host 측정: Claude 2.1.312는 10,000바이트를 넘는 `additionalContext`를 파일 미리보기로 바꾼다): hook 출력이 Claude adapter `max_bytes`를 넘으면 af가 가변 suffix 전문 + render 파일 포인터 + token 표지의 축약형을 내고, `render.submitted`는 `scope: suffix`와 실제로 제출한 바이트의 digest를 기록하며 `retention`은 `observed`가 아니다."""
+    rp = sh.setup(af_bin, tmp_path)
+    skill = rp.leader / ".agent-flow" / "local-skills" / "big"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# big\n" + "Rule text that makes the skill long. " * 340 + "\n", encoding="utf-8")
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "skills:\n  - name: big\n    source: path\n    path: .agent-flow/local-skills/big\n"
+             "attach:\n  core-stage1@1:\n    work: [big]\n")
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
+    assert owner.returncode == 0, owner.stderr
+    context = json.loads(owner.stdout)["hookSpecificOutput"]["additionalContext"]
+    emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+    assert emitted["prefix_bytes"] + emitted["suffix_bytes"] > 10000
+    assert len(context.encode()) <= 10000
+    assert "## Run state" in context and "Rule text that makes the skill long." not in context
+    assert f"<<<af render-pointer " in context and emitted["render_digest"] in context
+    assert f"AF_ATTEMPT_TOKEN={sh.attempt_token(rp, run)}" in context
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    [submitted] = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.submitted"]
+    assert submitted["scope"] == "suffix" and submitted["sha256"] != emitted["render_digest"]
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    assert row["render"]["submitted"] == "continue_context(suffix)" and row["render"]["retention"] == "unknown"

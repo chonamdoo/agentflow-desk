@@ -574,11 +574,20 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
         let Some(task) = task else {
             continue;
         };
+        // An unknown scope is not widened to `full` (§33.13).
+        let scope = match v.get("scope") {
+            None => "full",
+            Some(s) => match s.as_str() {
+                Some(s @ ("full" | "suffix" | "pointer")) => s,
+                _ => continue,
+            },
+        };
         let generation = generation_of(l.records(), session);
         l.push(rec(
             "render.submitted",
             json!({"invocation": invocation, "attempt": attempt, "channel": channel,
-                   "bytes": size, "sha256": sha, "generation": generation, "line": index}),
+                   "bytes": size, "sha256": sha, "generation": generation, "scope": scope,
+                   "line": index}),
             Some(&task),
             Some(attempt),
         ))?;

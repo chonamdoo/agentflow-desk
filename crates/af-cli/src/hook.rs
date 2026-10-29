@@ -681,7 +681,10 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     });
     if owner.as_ref().is_some_and(|o| o.session_id == session_id) && owner_live {
         // The owner's own call is idempotent; it gets the current render.
-        return with_session(owner_context(&dir, &run, &fresh, &ws_path), &session_id);
+        return with_session(
+            owner_context(&dir, &world.common, &run, &fresh, &ws_path),
+            &session_id,
+        );
     }
     if let Some(token) = &takeover_line {
         if !lifecycle.take_over || lifecycle.worktree.as_deref() != Some(ws_name.as_str()) {
@@ -742,7 +745,10 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         transcript_path: event.transcript_path.clone(),
     };
     match binding::append(&world.common, &new) {
-        Ok(()) => with_session(owner_context(&dir, &run, &fresh, &ws_path), &new.session_id),
+        Ok(()) => with_session(
+            owner_context(&dir, &world.common, &run, &fresh, &ws_path),
+            &new.session_id,
+        ),
         Err(e) => fail(e),
     }
 }
@@ -759,6 +765,8 @@ struct Submission {
     /// `(invocation, attempt, sha256, bytes)` of the handed render; `None`
     /// for a SessionStart that rendered nothing (the generation still counts).
     render: Option<(String, u64, String, u64)>,
+    /// `full` | `suffix` | `pointer` (§33.13).
+    scope: &'static str,
 }
 
 impl Submission {
@@ -770,7 +778,7 @@ impl Submission {
         let mut out = serde_json::to_vec(&json!({
             "schema": 1, "event": self.event, "channel": self.channel, "cause": self.cause,
             "session_id": self.session_id, "invocation": invocation, "attempt": attempt,
-            "bytes": bytes, "sha256": sha256,
+            "bytes": bytes, "sha256": sha256, "scope": self.scope,
         }))
         .expect("serialises");
         out.push(b'\n');
@@ -860,6 +868,7 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
                 cause: Some(cause.to_owned()),
                 session_id: Some(b.session_id.clone()),
                 render: None,
+                scope: "full",
             }
             .record();
         }
@@ -876,6 +885,7 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
             cause: Some(cause.to_owned()),
             session_id: Some(b.session_id.clone()),
             render: None,
+            scope: "full",
         }
         .record();
         Verdict::Allow
@@ -893,7 +903,7 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
     if binding::latest_attempt(&records).attempt != b.attempt {
         return event_only();
     }
-    let verdict = owner_context(&dir, &b.run, &records, &ws);
+    let verdict = owner_context(&dir, &world.common, &b.run, &records, &ws);
     let pending = SUBMISSION.with(|s| match s.borrow_mut().as_mut() {
         Some(sub) => {
             sub.event = "session_start";
@@ -943,12 +953,14 @@ fn session_compacting(world: &World, host: Host, event: &HostEvent) -> Verdict {
 /// (§33.3, 2026-10-28): a `---` rule could also be a skill body's Markdown.
 const TOKEN_OPEN: &str = "<<<af attempt-token>>>";
 const TOKEN_CLOSE: &str = "<<<end af attempt-token>>>";
+/// The head of the pointer line of a bounded render (§33.13).
+const RENDER_POINTER: &str = "<<<af render-pointer";
 
 /// The context the owner session of the latest attempt receives after its
 /// `continue` (design §8.3 R11 (1), v2.10.14): when the run renders, the
 /// recorded render bytes of that attempt and its attempt token (for
 /// `af render --task` and `af continue`). Nothing for any other state.
-fn owner_context(dir: &RunDir, run: &str, records: &[Record], ws: &Path) -> Verdict {
+fn owner_context(dir: &RunDir, common: &Path, run: &str, records: &[Record], ws: &Path) -> Verdict {
     use af_core::record::Payload;
     if af_core::next::fold(records).decide() != af_core::Decision::Render {
         return Verdict::Allow;
@@ -970,33 +982,71 @@ fn owner_context(dir: &RunDir, run: &str, records: &[Record], ws: &Path) -> Verd
     };
     let token =
         af_core::token::attempt_token(&secret, &reserved.task, reserved.attempt, &reserved.nonce);
-    let invocation = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt) => {
-            Some(e.invocation.clone())
-        }
+    let Some(emitted) = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt) => Some(e.clone()),
         _ => None,
-    });
-    if let Some(invocation) = invocation {
-        SUBMISSION.with(|s| {
-            *s.borrow_mut() = Some(Submission {
-                ws: ws.to_path_buf(),
-                event: "bind",
-                channel: "continue_context",
-                cause: None,
-                session_id: None,
-                render: Some((
-                    invocation,
-                    reserved.attempt,
-                    af_core::ledger::sha256_hex(bytes.as_bytes()),
-                    bytes.len() as u64,
-                )),
-            });
-        });
-    }
-    Verdict::Context(format!(
-        "{bytes}\n{TOKEN_OPEN}\nAF_ATTEMPT_TOKEN={token}\n(this attempt's token: set it in the environment of `af continue` and `af render --task {}` to receive this render again; it ends with the attempt)\n{TOKEN_CLOSE}\n",
+    }) else {
+        return Verdict::Allow;
+    };
+    let marker = format!(
+        "\n{TOKEN_OPEN}\nAF_ATTEMPT_TOKEN={token}\n(this attempt's token: set it in the environment of `af continue` and `af render --task {}` to receive this render again; it ends with the attempt)\n{TOKEN_CLOSE}\n",
         reserved.task
-    ))
+    );
+    let (body, scope) = bounded_render(&bytes, &emitted, common, marker.len());
+    SUBMISSION.with(|s| {
+        *s.borrow_mut() = Some(Submission {
+            ws: ws.to_path_buf(),
+            event: "bind",
+            channel: "continue_context",
+            cause: None,
+            session_id: None,
+            render: Some((
+                emitted.invocation.clone(),
+                reserved.attempt,
+                af_core::ledger::sha256_hex(body.as_bytes()),
+                body.len() as u64,
+            )),
+            scope,
+        });
+    });
+    Verdict::Context(format!("{body}{marker}"))
+}
+
+/// The render as it fits the host's context limit (§33.13: Claude Code
+/// 2.1.312 replaces an `additionalContext` over 10,000 bytes by a file
+/// preview): the whole render when it fits; otherwise a pointer to the
+/// render file followed by the variable suffix in full; otherwise the
+/// pointer alone. The scope names which one was handed over.
+fn bounded_render(
+    bytes: &str,
+    emitted: &af_core::record::RenderEmitted,
+    common: &Path,
+    reserve: usize,
+) -> (String, &'static str) {
+    let max = af_host::caps::capabilities(Host::Claude)
+        .and_then(|c| c.inject_render.max_bytes)
+        .map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX));
+    if bytes.len() + reserve <= max {
+        return (bytes.to_owned(), "full");
+    }
+    let path = common.join("agent-flow").join(&emitted.render_ref.path);
+    let pointer = format!(
+        "{RENDER_POINTER} {} {} {}>>>\n(This render exceeds the host's context limit: the stable rules and the \
+         attached skills are in that file — read it in full before you work. The current state follows.)\n",
+        path.display(),
+        emitted.render_digest,
+        bytes.len()
+    );
+    let suffix = usize::try_from(emitted.prefix_bytes)
+        .ok()
+        .and_then(|n| bytes.get(n..))
+        .unwrap_or("");
+    let with_suffix = format!("{pointer}{suffix}");
+    if with_suffix.len() + reserve <= max {
+        (with_suffix, "suffix")
+    } else {
+        (pointer, "pointer")
+    }
 }
 
 /// The recovery commands (`status`·`continue`·`run`·`start`·`abort`) never

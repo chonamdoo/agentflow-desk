@@ -252,7 +252,9 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
                     Some("transcript"),
                     InjectRender {
                         placement: Placement::UserMessage,
-                        max_bytes: None,
+                        // Measured 2026-10-29: a longer `additionalContext`
+                        // becomes a file preview (§33.13).
+                        max_bytes: Some(10_000),
                         // 1b `session-render` on SessionStart (§33.2 (3)).
                         reinject_on: vec!["compact", "resume"],
                     },

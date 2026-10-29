@@ -1270,7 +1270,20 @@ pub struct RenderSubmitted {
     pub sha256: String,
     #[serde(deserialize_with = "Option::deserialize")]
     pub generation: Option<u64>,
+    /// Which part was handed over (§33.13): the whole render, the variable
+    /// suffix behind a render pointer, or the pointer alone.
+    #[serde(default)]
+    pub scope: SubmitScope,
     pub line: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubmitScope {
+    #[default]
+    Full,
+    Suffix,
+    Pointer,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

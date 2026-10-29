@@ -22,7 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use af_core::ledger::Record;
-use af_core::record::{BundleState, Payload, UnmeasuredReason, WsState};
+use af_core::record::{BundleState, Payload, SubmitScope, UnmeasuredReason, WsState};
 use af_core::{Blocked, Decision};
 use af_install::kitjson::Installed;
 use serde_json::{Map, Value, json};
@@ -1300,7 +1300,8 @@ fn retention(
     let attempt = af_boundary::binding::latest_attempt(records).attempt;
     let observed = records.iter().any(|r| {
         matches!(&r.payload, Payload::RenderSubmitted(s)
-            if s.attempt == Some(attempt) && s.generation == Some(generation))
+            if s.attempt == Some(attempt) && s.generation == Some(generation)
+                && s.scope == SubmitScope::Full)
     });
     if observed { "observed" } else { "unknown" }
 }
@@ -1385,7 +1386,14 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         _ => None,
     });
     let submitted = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::RenderSubmitted(s) => Some(json!(s.channel)),
+        // §33.13: a bounded submission names its scope.
+        Payload::RenderSubmitted(s) => Some(match (s.scope, json!(s.channel), json!(s.scope)) {
+            (SubmitScope::Full, channel, _) => channel,
+            (_, Value::String(channel), Value::String(scope)) => {
+                json!(format!("{channel}({scope})"))
+            }
+            (_, channel, _) => channel,
+        }),
         _ => None,
     });
     row["render"] = match delivery {
