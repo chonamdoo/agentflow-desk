@@ -847,6 +847,32 @@ budget(USD, per run), wall time, attempts(invocation당 retry, `attempt_cap`), c
 
 **1a 종료 조건(전체, v2.10)**: (1) INV-1~9 property·recovery matrix·concurrency T1–T12 통과; (2) §18 `1a` guard 전수 이관 — 대응표 `1a` **166행**(`first_pr` 전수, 위 검증 명령·guard) + R14·R15·product-gaps·v2.10 설계 guard; (3) **Linux x86_64 `install.sh` 설치본에서 Landlock backend로 fixture reviewer `done` 도달**(PR 12), backend 없음은 `blocked(review_unavailable)` exit 2가 결정적; (4) R11 — `spec.observed`(비밀 모양 원문 없는 fact 포함)·`wait`·recorder·`policy override`·revision 엣지 fixture(PR 13·14); (5) R12·R13 — Claude·generic adapter·take-over·다중 run `status`·stale claim·`--clear-stale-lock`(PR 9·15); (6) R14 — local 스킬 staging attach run이 `done`에 닿고 `render.emitted` digest·`delivery`·`prefix_digest` 불변(PR 16); (7) **R15** — auto 단일 스택 pin 배너·모호 rc 2 → staging confirm → pin·두 clone의 `bundle.pinned.profile.effective_digest` 동일(진단 provenance 상이 허용)·env는 W-P5만(PR 9·17); (8) **product-gaps** — fixture provider 529 ×2 뒤 attempt 1로 `done`(`provider.error` 2건·`provider_unavailable` 해소·모델 2필드 일치, PR 15), 골든 render 코퍼스·토큰 회귀 게이트·unknown key guard·`af replay`(두 열)가 CI required check, host 세션 `cost.call`이 transcript 관측으로 채워짐; (9) **v2.10** — SPEC/plan/handoff/argv 비밀 왕복 fixture(G-P7 (4))가 ledger에 원문도 마스킹본도 남기지 않고 같은 run이 재개(PR 5·13), schema 오류 11회와 의미 거부 5회의 종단이 다름(PR 11), kit mismatch `continue` 거부(PR 9). 실 provider `done`은 수동 smoke(§16.1). 2단계 측정은 1a 종료 뒤.
 
+### 20.3 1b 개발 계획 표 (2026-10-29 초안 — 사용자 지시 "기능을 다 만들고 실험", 1a 종료 뒤 착수)
+
+§20 1b 행과 1a 머지에서 미룬 항목(§32.x 각 PR의 "deferred", §34 범위 밖)을 PR 단위로 나눈다. 번호는 착수 순서의 기본값이며 의존이 없는 것은 병렬로 진행한다. 각 PR은 1a와 같은 규칙(설계 확정 절 → RED guard → 구현 → 로컬 전체 검증; Actions 쿼터 소진 동안은 로컬 검증 후 머지)을 따른다. **외부에 공개되는 행동**(npm 게시·GitHub Release·서명)은 구현과 dry run까지만 하고 게시는 사용자 확인 뒤.
+
+| # | 브랜치 | 범위 | 의존 | 외부 조건 |
+|---|---|---|---|---|
+| 1 | `feat/1b-review-loop` | §34 후속: 작업자 반박·열린 결정(handoff·"Decision for you")을 다음 review render와 `done` 판정에 전달(스모크 거짓 완료 계열)·verify 실패 case id(receipt digest pin)·findings 구조화·`af review show`·Codex reviewer `provider.error`·V27 render 정적 검사(1a 미구현분) | — | — |
+| 2 | `feat/1b-install-maint` | prune·backups 복구·`--force-managed`·`--migrate-root-context`·`gc`(`.superseded` binding·receipt 수거)·stale 경고 | — | — |
+| 3 | `feat/1b-uninstall-v1` | `uninstall --purge-state`("v1 재설치 가능")·v1 등록 잔재 감지·`--remove-v1-registrations`·`v1-roundtrip` smoke | 2 | v1 설치본(references/ 읽기 전용, 실행 금지 — fixture로) |
+| 4 | `feat/1b-export` | `af export`(§16.1)·G-P18 `--support` manifest·G-P22 `--redact-free-text` | — | — |
+| 5 | `feat/1b-host-conformance` | L-D 러너·투영 schema 1·C01–C21·`assets/conformance.json`·`status` 카드 등급·`doctor` 골격 | — | — |
+| 6 | `feat/1b-codex-omp-adapters` | Codex·OMP 등록(U2 (2)–(4))·exclude/discovery 실측(D-H16)·receipt·shim exit-2 #471·OMP extension 생성(실행 자산 digest)·3 host 등록 integrity 동형(#295)·G-P11 Codex/OMP/Pi usage | 5 | Codex CLI 있음; OMP·Pi 설치본 필요(없으면 fixture + 실측 보류 기록) |
+| 7 | `feat/1b-hooks-3` | comment-checker·stop-gate(세션 끝 정리 — Stage C 하네스의 대행을 제품으로)·session-render(R11 pending delta·허용 동작, G-P16 세션 교체 뒤 checkpoint 재주입, R14 본문 + 참조 줄) | 5·6 | — |
+| 8 | `feat/1b-doctor` | `doctor`(drift·conformance 등급·G-P17 은퇴 달력 `pricing.json.retirement_date`·스킬/스택 불일치) | 5 | — |
+| 9 | `feat/1b-skill-apply` | 적용 층 `apply/remove`·journal·`team.yaml` 바이트 보존 편집·host export 파생 정규화·W-S1/W-S4/W-S6·`user` tier·`--all` host 관측·수렴 guard | 6 | — |
+| 10 | `feat/1b-skill-sources` | 팀 source git/tarball/path·캐시·자료화 안전 집합·`source add/sync/update`·`doctor` drift·`search`·TTY 선택기·자동완성 | 9 | 네트워크 source는 사용자 지정 저장소만 |
+| 11 | `feat/1b-stack-verify` | 다중 스택 verify cwd=root·`provision_root`·캐시 키·build tool 충돌·단일 스택 rc 2 해제 + L8 잔여(Gradle test-results JUnit 수집·다른 toolchain probe·`~/.m2`) | — | — |
+| 12 | `feat/1b-stack-apply` | 설치 등급 `apply`·journal·`doctor` 불일치·선택기·수렴 guard | 9·11 | — |
+| 13 | `feat/1b-network-gates` | G-P8 `gates[].network`·`unshare -n` probe | 11 | — |
+| 14 | `feat/1b-observability` | G-P19 `status --watch`·OTel 상관·G-P20 `managed_hooks_present`·G-P21 `policy.subagents` | 5 | — |
+| 15 | `feat/1b-multi` | `--registration shared`(portable host)·L-H 하네스·`host-canary`·T6 M=4 측정·`leader_ff` M≥2(D-M6)·C-multi Stage A | 6 | 측정 비용(사용자 확인) |
+| 16 | `feat/1b-prompt-context` | R11 `prompt-context`(UserPromptSubmit, Claude만 — **C-mid H2 통과 시에만**)·`--reuse-existing-worktree` 미확정 delta 배너·C-mid Stage A 측정 | 7 | 측정 비용(사용자 확인); H2 미통과면 기각 기록 |
+| 17 | `feat/1b-packaging` | npm wrapper `agent-flow-kit@2`·플랫폼 패키지(lifecycle script 0)·linux-arm64·darwin-arm64(미서명) 빌드·`install-smoke-npm` | — | **게시는 사용자 확인**; darwin 빌드는 CI runner 필요(쿼터) |
+
+**1b 종료 조건**: §20 1b 행 그대로(§18 `1b` guard 이관, `install-smoke-npm`·`v1-roundtrip` smoke, 3 host 등록 integrity 동형 #295) + 위 1·7의 거짓 완료 계열 guard. **그 뒤**: 설계 동결 → 봉인 코퍼스 v2 → 확증 Stage C 1회(§17, 사용자 확인).
+
 
 ---
 
@@ -1424,6 +1450,91 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
 - **넘긴 것**: 자격 증명이 필요한 미러(비밀이 든 init script는 거부; `gradle.properties`·env 전달은 별도 설계), 배포본 내용 digest 관측(디렉터리 pin처럼 경로만), `distributionBase=PROJECT`·상대 `distributionUrl` 검사, test-results JUnit 수집·다른 toolchain probe·`~/.m2`(앞 절 그대로).
 - **guard**: `test_declared_wrapper_dists_are_mirrored_read_only_into_the_run_gradle_home`, `test_a_wrapper_distribution_the_declaration_lacks_is_unavailable_not_fail`, `test_init_scripts_are_pinned_at_start_and_copied_byte_exact_into_each_verify`, `test_a_changed_init_script_bundle_copy_is_never_run`, `test_start_refuses_an_init_script_it_cannot_pin`, `test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path`(키 확장), opt-in `test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile`(이제 선언된 provisioning만 — 테스트의 배포본 seed 없음, 빌드는 `mavenCentral()`, 미러는 사용자 init script).
 
+### 32.x — `feat/1a-guard-coherence` 구현 확정
+
+1a 종료 조건 (1)·(2) 감사(main `c1cdf10`, 2026-10-29)가 찾은 공백을 다음으로 닫는다(번호는 머지 순서에 맞춰 조정).
+- **대응표 guard 열 = 실제 테스트(조건 (2))**: `1a` 행의 `guard`에는 지금 있는 테스트만 적는다 — `tests/**.py::test_*`(ast, 모듈 수준 함수)·`crates/**.rs::<#[test] fn>`. 1a 밖 몫(3단계 worker sandbox·task ws·cleanup, budget 강제)은 guard 열이 아니라 비고에 적는다. `tests/test_dev_config.py::test_every_1a_mapping_guard_names_an_existing_test`가 166행 전수를 `guard_index.missing_paths()`로 대조한다(개명·이동·삭제 RED, 검사기 자체는 `test_mapping_guard_check_catches_renamed_moved_and_unknown_guards`). 감사의 31참조(이동 7·이름 없음 24)를 실제 guard로 고치거나 새로 썼다(대응표 비고 `1a guard 정합`).
+- **INV-3 property guard(§18 기본, 조건 (1))**: `tests/test_leader_protected_set.py::test_v2_processes_never_write_leader_protected_set`. 보호 집합은 §7.2 열거를 디스크에서 그대로 계산한다 — (a) leader working tree − `.agent-flow/` 런타임 기록 경로, (d) `<common>/agent-flow/kit/`, (b) `HEAD`·`index`·`config`·`hooks/`·`info/`(−`info/exclude`)·`logs/HEAD`·`logs/refs/**`, (c) `refs/**` − run ref(`int-<run>`·`af/<run>/**`와 그 logs) + 관측 축 `packed-refs`(run ref 외 항목)·`objects/info/**`·`shallow`. 사용자 동작(`pack-refs`·편집기 저장)은 기준선을 다시 잡고, 그 사이 모든 v2 호출(제어기 동사·hook 4종·verify 임시 checkout·Landlock reviewer 2개·int ws의 worker commit) 뒤 집합이 바이트 동일해야 한다. **"N=16"의 1a 해석**: 3단계 형태(task ws 16개 동시)는 1a에 task ws가 없어 3단계 guard로 남기고, 1a는 run 2개(M=2: A는 `done`까지, B는 `pack-refs` 뒤 `abort`) 수명에 seed 고정으로 끼운 v2 호출 16개다. RED 증거: af-boundary 관측 git의 `GIT_OPTIONAL_LOCKS=0`을 지운 변형 바이너리에서 `start A wrote the leader protected set: ['git:index']`.
+- **제어기 git 호출 env 정합(§7.2 "관측·뮤테이션·verify checkout 모두")**: `af-install::install::controller_git_command`(스택 탐지 `check-ignore`·install 관측)에 `-c core.hooksPath=/dev/null`이 빠져 있었다 — 새 guard `test_observation_git_disables_fsmonitor_and_hooks`가 RED로 잡았고(`check-ignore` 호출), 다른 두 runner와 같게 고쳤다. 설계 변경 없음(코드를 설계에 맞춤).
+- **INV-3 밖 1a 이월 처분**: #260 `test_budget_counts_only_spawned_calls_and_host_sessions_never_block`은 1a에 `budget`·`budget_unknown` 생산자가 없어(§32.x PR 15) budget 강제를 들이는 PR(3단계 spawn worker)이 먼저 RED로 쓴다 — 1a 몫(host 결측 `null`, 예산 입력 아님)은 `test_cost.py`의 세 guard. #140 cleanup lease·#314 worker sandbox·#371 task ws abort·#232 token 인증 제출(§14.1 "이전 token의 record 거부")은 3단계 표면이다.
+- **열린 결함 → 해결(`fix/1a-runtime-replaced-symlink`, 아래 절)**: G44 부모 경로 교체 — run 디렉터리(또는 `runs/`·runtime root)를 원본을 가리키는 symlink로 바꾸면 `continue`는 따라가지 않고 rc 1·쓰기 0(새 guard `test_run_lock_parent_swapped_for_a_symlink_is_never_followed`)이지만, `status --run`은 `no such run`(rc 2), `abort --run`은 `Not a directory`(rc 1)로 끝나 `runtime_replaced` abort-only 출구(§32.x PR 15 "부모 경로 결속 불일치")가 없었다(INV-9 위반). `status`는 `runs/`·runtime root가 symlink일 때 링크 뒤 ledger를 읽어 `recovery: null`도 보였다. 처분은 §32.x `fix/1a-runtime-replaced-symlink` 구현 확정.
+
+**§18 "추가 guard(신규)" 이름 → 실제 guard**(1단계·1a 그룹 중 같은 이름이 없던 것; 같은 이름으로 이번에 쓴 것은 "신설"). 이 표가 설계 이름의 정본 대응이고 §18 본문은 개명하지 않는다.
+
+| 설계 이름 | 실제 guard(`tests/` 생략) |
+|---|---|
+| `test_new_commands_are_not_lifecycle_exempt`·`test_spec_recorders_are_not_lifecycle_exempt` | `test_cli_lifecycle.py::test_install_is_not_lifecycle_exempt_and_verbs_stay_four`(면제 = 정확히 4동사), `test_skill_attach.py::test_skill_commands_are_never_lifecycle_exempt`, `crates/af-boundary/src/lib.rs::own_abort_is_not_a_lifecycle_exemption` |
+| `test_v2_processes_never_write_leader_protected_set`(구 `test_leader_is_byte_identical_across_parallel_run`) | 신설 `test_leader_protected_set.py::…` |
+| `test_continue_never_guesses_exit_code` | `test_hooks.py::test_spool_writes_the_normalized_exit_code_and_null_when_absent`, `test_evidence.py::test_agent_written_gate_result_never_routes_green`(1a exit code는 판정 입력 아님) |
+| `test_observation_git_disables_fsmonitor_and_hooks`·`test_memory_like_state_dirs_have_single_writer` | 신설 `test_worktree.py::…`·`test_boundary.py::…` |
+| `test_verify_zero_tests_is_failure` | `test_verify_zero_executed.py::test_a_pytest_gate_that_executed_no_test_is_never_green` |
+| `test_stage1_graph_is_the_only_loadable_composition`·`test_rework_reentry_does_not_consume_attempts`·`test_no_head_moving_node_after_last_run_verify`·`test_current_phase_projection_matches_v1_phase_names`·`test_composition_change_in_diff_raises_integrity_flag` | 신설 `test_start.py`·`test_composition.py`(둘)·`test_cli_lifecycle.py`·`test_evidence.py` |
+| `test_next_is_a_pure_function_of_ledger_and_pinned_graph` | `test_ledger.py::test_next_is_pure_under_conversation_records`, `test_composition.py::test_bundle_digest_mismatch_blocks_and_refuses_new_approval` |
+| `test_node_invocation_is_recorded_before_any_node_effect`·`test_transition_is_a_single_ledger_record`·`test_kill_at_every_append_seam_replays_to_the_same_decision` | `concurrency/test_t3_kill_seam.py::test_t3_continue_killed_at_an_append_resumes_to_the_uninterrupted_columns`, `test_composition.py::test_replay_reproduces_the_edge_taken_column`, `test_cost.py::test_cost_call_is_prerecorded_before_spawn_and_null_when_unobserved` |
+| `test_blocked_is_recomputed_by_handlers_not_read_from_a_flag` | `test_ledger.py::test_replay_reproduces_the_decision_column`(위조 `run.blocked`는 `diverged`), `crates/af-core/src/next.rs::observation_facts_block_from_the_ledger` |
+| `test_state_facts_are_bound_at_entry_and_receipts_need_adoption` | `test_evidence.py::test_reentered_step_ignores_previous_attempt_evidence`, `test_revision.py::test_revision_invalidates_downstream_adoptions_but_keeps_receipts` |
+| `test_start_without_composition_lists_and_exits_2_while_default_is_null`·`test_team_pin_composition_counts_as_explicit_selection` | `test_start.py::test_start_requires_a_composition_unless_the_team_pins_one` |
+| `test_all_entry_points_agree_on_decision` | 신설 `test_composition.py::…`(status·replay·continue) |
+| `test_read_only_verbs_write_no_records` | `test_ledger.py::test_replay_is_read_only_and_writes_no_records`, `test_midrun.py::test_status_during_pending_delta_is_read_only_and_carries_no_token`, `recovery/test_recovery_matrix.py::test_status_reports_the_preregistered_recovery_class_and_exits`, `test_skill_attach.py::test_skill_cli_dry_run_writes_nothing_and_touches_no_network` |
+| `test_superseding_delta_replaces_the_pending_digest`·`test_delta_items_need_exactly_one_verifier_and_none_is_rejected`·`test_concurrent_spec_confirms_keep_the_first_and_refuse_the_second`·`test_run_aborted_after_pending_delta_leaves_delta_unconfirmed` | 신설 `test_midrun.py::…` |
+| `test_spec_delta_recorder_derives_principal_and_refuses_ci` | `test_midrun.py::test_spec_delta_recorder_writes_only_the_active_run_of_its_int_checkout`(CI 거부), `test_midrun.py::test_spec_delta_recorder_requires_spec_rev_and_delta_and_recomputes_under_lock`(`authorized_by` 유도) |
+| `test_plan_submit_must_bind_the_latest_spec_rev_and_rejects_no_change` | `test_plan.py::test_plan_resubmission_is_a_no_op_until_used_and_no_change_after`, `test_revision.py::test_two_deltas_in_sequence_bump_rev_twice_and_bind_latest` |
+| `test_revision_edges_are_part_of_the_pinned_expansion_and_export_trace_validates` | `test_composition.py::test_builtin_graphs_pass_their_own_validator`, `test_revision.py::test_confirmed_delta_takes_a_single_revision_edge_to_the_spec_node`("export trace"는 5단계 composition CLI) |
+| `test_abort_records_authorized_by_and_preserves_workspaces` | `test_cli_lifecycle.py::test_abort_records_the_principal_and_seals_damaged_ledgers_in_the_state_root`, `test_start_rr.py::test_recovery_keeps_an_orphan_ws_that_has_work`, `test_start_fin.py::test_abort_quarantines_a_ws_holding_ignored_user_files` |
+| `test_write_scope_violation_is_flagged_at_collect_and_policy_decides` | `test_evidence.py::test_done_requires_the_controller_integrity_receipt_for_its_target`(1단계 warn; 기록 지점은 v2.10.14로 verify integrity) |
+| `test_unknown_host_attribution_is_diagnostic_only` | `crates/af-host/src/event.rs::attribution_mismatch_is_diagnostic_only` |
+| `test_install_refuses_tracked_or_symlinked_local_registration` | `test_hooks.py::test_claude_registration_is_machine_local_and_untracked` |
+| `test_exclude_keeps_team_pin_spec_and_compositions_trackable` | (R14 개명) `test_install.py::test_exclude_keeps_team_pin_spec_compositions_and_project_skills_trackable` |
+| `test_second_session_on_a_bound_checkout_is_unbound_until_takeover` | `test_boundary.py::test_second_unbound_session_can_run_tests_but_not_edit`, `test_cli_lifecycle.py::test_takeover_is_an_attempt_rotation_with_a_single_commit_point` |
+| `test_stale_token_after_takeover_gets_empty_render_and_refused_submit` | `test_render.py::test_render_reaches_only_the_bound_session_of_the_current_attempt`(제출 거부 몫은 3단계) |
+| `test_subagent_inherits_parent_binding_and_cannot_bind_elsewhere` | `test_hooks.py::test_subagent_payloads_keep_one_binding_and_their_actor` |
+| `test_spool_append_is_whole_or_torn_never_interleaved` | `test_hooks.py::test_spool_concurrent_appends_never_interleave` |
+| `test_pre_tool_guard_never_blocks_on_its_own_failure` | `test_hooks.py::test_hook_exit_zero_never_deadlocks`, `test_install_integrity.py::test_hook_never_blocks_the_host_when_the_installation_does_not_verify`, `crates/af-host/src/decision.rs::judge_error_is_allow_and_only_pre_tool_blocks` |
+| `test_hook_silence_is_reported_not_enforced` | `test_session_render.py::test_hook_silent_is_shown_when_the_worker_changed_the_tree_without_any_spooled_command` |
+| `test_leader_with_multiple_active_runs_requires_run_selector` | `test_cli_lifecycle.py::test_leader_status_with_two_runs_emits_no_binding_line` |
+| `test_other_runs_damage_never_blocks_writes_to_my_own_ws` | `test_boundary_attacks.py::test_foreign_run_damage_never_changes_this_runs_judgement` |
+| `test_commit_graph_rewrite_is_observed_not_blocked` | 신설 `test_cli_lifecycle.py::…` |
+| `test_worker_launcher_never_passes_sandbox_bypass_flags` | `test_review.py::test_worker_and_reviewer_launchers_never_pass_fallback_model`(1a launcher는 reviewer뿐) |
+| `test_reviewer_pool_excludes_hosts_without_isolation_flags` | 신설 `test_review.py::…` |
+| `test_every_blocked_reason_is_classified_resume_closed_or_abort_only` | `recovery/test_recovery_matrix.py::test_every_blocked_reason_is_resume_closed_or_in_the_abort_only_enumeration` |
+| `test_corrupt_ledger_abort_seals_the_original_and_writes_a_terminal_marker` | `test_install_integrity.py::test_abort_of_a_damaged_ledger_archives_it_and_writes_the_terminal_marker`, `recovery/test_recovery_matrix.py::test_a_damaged_ledger_ends_with_its_terminal_marker_everywhere` |
+| `test_render_records_injected_skill_digests_and_delivery_grade_as_controller_fact` | `test_skill_attach.py::test_local_skill_staged_attach_run_reaches_done_with_digest_delivery_and_stable_prefix` |
+| `test_render_emitted_is_not_a_done_precondition` | `test_composition.py::test_done_does_not_depend_on_render_emitted_or_submitted` |
+| `test_newly_appeared_registration_is_pending_not_attached` | `test_skills.py::test_placement_registers_but_never_attaches` |
+| `test_team_declared_name_shadowed_by_local_is_refused_unless_shadowable` | `test_input_integrity.py::test_a_personal_skill_cannot_silently_shadow_a_team_declared_name`, `test_skill_attach.py::test_locked_team_skill_cannot_be_shadowed_or_detached_including_its_dependency_closure` |
+| `test_start_reads_staging_into_its_own_bundle_without_touching_the_leader` | `test_skill_attach.py::test_skill_attach_is_staged_without_leader_write_and_next_start_pins_it`, `test_stack_staging.py::test_stack_confirm_stages_without_writing_leader_and_next_start_pins_it` |
+| `test_agent_step_and_review_are_the_only_attach_kinds` | (V26 2026-10-29 개정: `plan`도 허용) `test_skill_attach.py::test_unresolved_or_duplicate_attach_is_a_check_error_not_a_silent_skip`, `test_render.py::test_a_skill_attached_to_the_plan_node_is_in_the_plan_render_and_a_verify_node_refuses_it` |
+| `test_skill_scripts_are_not_classified_executables_and_never_in_gate_path` | `test_verify_review.py::test_no_unpinned_executable_in_gate_path` |
+| `test_session_start_compact_reinjects_the_full_render_and_precompact_adds_no_context` | `test_session_render.py::test_the_owner_session_gets_the_current_render_after_compact_or_resume`, `test_session_render.py::test_pre_compact_is_observed_and_lowers_retention_until_the_reinjection` |
+
+**1a 미구현 — 처분**(이름의 guard가 없거나 일부만 있는 것):
+- `test_manual_remove_uses_cleanup_clean_check` — 3단계로 이동: v2 정리 계약(§7.5)이 3단계.
+- `test_owner_liveness_detects_pid_reuse_on_darwin` — 1b로 이동: darwin.
+- `test_stop_gate_cap_records_blocked_without_eval_status` — 1b로 이동: stop-gate hook은 1b hook 3종.
+- `test_approval_and_required_exec_nodes_dominate_done` — 5단계로 이동: `approval`·`exec` kind는 1단계 validator가 V12로 거부해 V20의 대상 노드가 없다.
+- `test_budget_counts_only_spawned_calls_and_host_sessions_never_block` — 3단계로 이동(위 처분).
+- `test_pending_spec_delta_survives_a_forward_edge_taken_before_reobservation` — 1b로 이동: 조건 (4) R11 fixture는 위 guard로 충족, 이 이름은 관측보다 먼저 전이가 난 순서 변형.
+- `test_scope_reduction_cannot_remove_profile_gates_or_min_approvals` — 1b로 이동: `done` 전제는 kind 고정(V10, `crates/af-core/src/graph.rs::the_done_premise_is_fixed`)이고 삭제 확정은 criterion만 뺀다(`test_deleted_criterion_is_not_required_after_confirmation`); delta 뒤 종단 단정만 없다.
+- `test_status_json_keys_stay_v1_compatible_with_pending_delta_and_orphan_runs` — 1b로 이동: v1 키 집합은 `test_start_output_binds_the_session_to_the_new_int_ws`가 고정, pending·고아 상태의 키 집합 단정이 없다.
+- `test_spec_artifact_path_is_pinned_at_baseline_and_implicit_in_write_scope` — 1b로 이동: 일부만(`test_continue_names_what_keeps_the_tree_dirty_and_the_spec_artifact_is_committed_with_the_work`).
+- `test_continue_additional_context_lists_pending_delta_only_after_explicit_continue`·`test_render_output_is_host_independent_and_delivery_grade_is_host_dependent`·`test_render_file_is_durable_before_the_emitted_record_and_reconstructible_by_token`(재구성은 `test_render_task_reproduces_the_recorded_bytes_after_the_worktree_handoff_changes`)·`test_requires_docs_are_injected_for_author_and_each_reviewer`(author 몫은 `test_manifest_inject_files_are_pinned_bundled_and_rendered_byte_exact`)·`test_skill_attach_overlay_changes_treatment_digest_and_placement_order_matters`(overlay pin은 `test_attached_kit_skill_is_pinned_in_the_bundle_overlay`) — 1b로 이동: render·hook 표면은 §34 render/review 작업이 병렬로 바꾸는 중이라 그 PR이 RED로 쓴다.
+- `test_spool_attribution_follows_ws_ownership_not_record_labels` — 1b로 이동: 일부만(`test_subagent_payloads_keep_one_binding_and_their_actor`, `test_corrupt_or_forged_binding_line_does_not_move_ownership`).
+- `test_runtime_root_changes_between_runs_are_within_the_allow_list`·`test_corrupt_run_checkout_stays_protected_in_survey` — 1b로 이동: INV-8 공유 입력(§4.3) 대 runtime root 경로 대조표가 먼저 필요(교차 run 판정 불변은 `test_other_run_corruption_never_changes_this_runs_decision`).
+- `test_claim_is_regenerated_from_ledger_and_asset_loss_is_a_banner` — 1b로 이동: claim 재생성은 `test_continue_regenerates_a_lost_claim_and_int_ws_loss_is_claim_missing`, 편집 자산 소실 배너 단정이 없다.
+- `test_verify_bracket_is_unaffected_by_host_parallel_calls` — 1b로 이동: verify 중 int ws 동시 쓰기 주입(barrier) fixture가 필요(verify는 사적 detached checkout — `test_verify_never_writes_the_leader_git_directory_even_with_split_index`).
+
+### 32.x — `fix/1a-runtime-replaced-symlink` 구현 확정
+
+§32.x `feat/1a-guard-coherence`가 기록한 열린 결함(G44 부모 경로 교체의 출구 없음)을 다음으로 닫는다(번호는 머지 순서에 맞춰 조정). §32.x PR 15 `runtime_replaced`(abort-only 상태, 고정 열거 불변)의 두 번째 생산 경로이고 새 사유·새 상태를 만들지 않는다.
+- **판정(교체된 경로 구성요소)**: run `<run>`의 경로 `<common>/agent-flow/runs/<run>`에서 세 구성요소 — runtime root `<common>/agent-flow`(scope `root`), `runs/`(scope `runs`), run 디렉터리(scope `run`) — 중 위에서부터 처음으로 **있는데 실제 디렉터리가 아닌 것**(symlink·파일·그 밖, `lstat`만)이 교체 구성요소다. 없으면(부재 포함) 이 판정은 해당 없음이고 기존 lock 판정(PR 15)이 그대로다. 판정은 `lstat`과 `readlink`(대상 문자열을 표시용으로 읽을 뿐)뿐이고 링크를 따라 어떤 바이트도 읽지 않는다.
+- **`status`**: 교체 구성요소가 `root`·`runs`이면 `runs/`를 열거하지 않는다(링크 뒤를 읽지 않음) — run 행은 claim(`<leader>/.agent-flow/runs/<id>/active`)에서만 나온다; `run`이면 실제 `runs/`의 그 항목(링크 객체)도 행이 된다(claim 없어도). 그 행은 `active: true`, `tail: null`, `decision: null`, `recovery{class: abort_only, exits: [abort], state: runtime_replaced, detail}` — `detail`은 교체 경로와 종류("is a symbolic link to <대상 문자열> — not followed"/"is not a directory"), 공유 scope면 "shared by every run", 그리고 `af abort --run <id>`를 말한다. ledger·binding·bundle은 읽지 않는다. 그런 행은 durable 활성 판정(install 거부)에도 활성이다. `status --run <id>`는 그 행을 고른다(`no such run` 아님, rc 0).
+- **`continue`**: 그대로 rc 1·stdout 없음·쓰기 0(`O_NOFOLLOW`); stderr가 `runtime_replaced`와 `af abort --run <id>`를 말한다.
+- **`abort --run <id>`(링크를 따르지 않음)**: lock을 잡지 않고(링크 뒤 lock은 믿을 수 없다) ledger를 읽지 않는다. (1) 자기 claim을 해제한다. (2) 교체 구성요소가 `run`이거나, `root`·`runs`인데 해제 **뒤** 남은 다른 claim이 0이면 그 **항목 자체**를 `rename(2)`로 옮긴다(링크 객체가 옮겨지고 대상은 그 자리에 그대로 — 내용 이동·삭제 0): `run` → `<common>/agent-flow/archive/replaced/<run>-<n>`, `runs` → `<common>/agent-flow/archive/replaced/runs-<n>`, `root` → `<common>/agent-flow.replaced-<n>`(archive가 링크 안이라 그 옆). 출력 `{run, action: replaced_archived, appended: [], claim_released, replaced, archive, link_target}`(`replaced` = 교체 경로, `link_target` = `readlink` 문자열, 링크가 아니면 `null`), rc 0. 겹친 abort에서 진 쪽(rename `ENOENT`)은 `already_archived`. 해제 뒤 다른 claim이 남은 공유 scope는 링크를 두고 `action: replaced_released`(rc 0) — 다른 run의 상태(`runtime_replaced`)를 이 abort가 바꾸지 않는다(INV-8); 해제 뒤 검사라 마지막 abort가 반드시 옮긴다. `root`를 옮기면 그 안의 설치본(`kit/`)도 링크와 함께 빠지므로 출력 `hint`가 "origin에서 `af install`"을 말한다(§14.1 설치 손상 행과 같은 환경 조치 범주). 그 뒤 `runs/`는 다음 `start`가 실제 디렉터리로 다시 만든다 — 사람이 파일을 고치는 단계 0(INV-9).
+- **spawned worker 대기(PR 15)와의 관계**: PR 15의 "기록된 spawned worker가 살아 있으면 rc 2"는 ledger를 읽어야 하는데 여기서 ledger는 링크 뒤라 읽지 않는다(따르지 않음이 우선). 또한 이 abort는 링크 객체만 옮기고 대상 내용을 옮기지 않으므로(PR 15가 기다리는 이유 = 살아 있는 writer 밑에서 내용 이동) 대기 대상이 없다 — 그래서 이 경로에는 rc 2 거부가 없다. 1a에 spawned worker 생산자도 없다(§32.x PR 15). 내용이 실제 디렉터리에 있는 lock 교체(PR 15 경로)는 대기 규칙 그대로다.
+- **정리 범위**: run의 verify 임시 디렉터리는 ledger(`run.created.repo_id`) 없이 `<state>/verify/*/<run>/`로 찾아 지운다(§14.1 v2.10.13과 같은 결과). int ws·사용자 파일은 기존 abort처럼 보존한다.
+- **잔여(1b)**: claim이 없고 `runs/`·runtime root 링크 뒤에만 있는 run은 행이 없다(링크 뒤 열거 0이 우선) — `abort --run <id>`는 id만 알면 같은 규칙으로 링크를 옮긴다. 과거 prefix 복원(§21 "runtime 상태 롤백")은 그대로 미검출.
+- **guard**: `recovery/test_recovery_matrix.py::test_a_run_path_swapped_for_a_symlink_is_abort_only_and_abort_archives_the_link`(scope 3종 매개변수: `status` 행·`continue` rc 1·`abort` rc 0·링크 객체 보존·대상 바이트 불변·claim 해제·다음 `status`에 행 없음), `…::test_a_shared_runtime_link_is_archived_only_by_the_last_claimed_runs_abort`(run 2개: 첫 abort `replaced_released`·다른 run 여전히 `runtime_replaced`, 둘째 abort `replaced_archived`) — matrix `runtime_replaced` 행 guards에 더한다. 기존 `test_ledger.py::test_run_lock_parent_swapped_for_a_symlink_is_never_followed`(`continue` 쪽)는 그대로.
+
 ## 33. 제품 품질과 스킬 컨텍스트 수명 계약 (2026-10-28 설계 보완)
 
 **상태: 사용자 요구에 따른 설계 계약. 구현·실 host conformance·성능 검증 완료를 뜻하지 않는다.** 팀과 다양한 프로젝트에서 사용하는 제품으로서 안정성·정확성·유연성·확장성·토큰 효율을 함께 만족해야 한다. 특히 최초 스킬 주입과 압축 후 유지·복구를 별도 검증 대상으로 삼는다. 이 절은 §0 R12/R14·I1–I12, §8.2–§8.3, §11, §16, §19–§21을 보강하며 기존 INV-1–9와 완료 판정을 유지한다. 이전의 포괄적인 ‘모델 도달 보장’ 문장은 아래 증거 범위로 제한한다.
@@ -1612,3 +1723,5 @@ smoke 예산($50, §17) 안에서 실제 host로 잰 사실과 그 처분이다.
 **guard(RED 먼저)**: `test_review_rework_render_carries_every_requesting_reviewer_escaped_with_digest`·`test_verify_fail_inside_review_window_gives_verify_reasons_not_empty`·`test_rework_reasons_absent_on_forward_and_revision_kept_on_retry`·`test_review_copy_is_content_addressed_readable_by_the_worker_and_written_before_the_fact`·`test_missing_or_changed_review_copy_is_named_and_render_task_falls_back_to_the_stored_render`·`test_secret_shaped_review_lines_are_withheld_line_by_line`·`test_rework_reasons_are_capped_and_can_never_overflow_the_render`·`test_review_output_tag_spoofing_is_escaped`·`test_rework_reasons_never_change_the_decision`.
 
 **원장**: #234 유지(사본 실패 → 결과·routing 불변), #28·#389 유지(verdict 파서 불변 — 본문은 파서를 다시 타지 않는다), §13(d) 비밀 모양 공통 검사(줄 단위 적용).
+
+**스모크(2026-10-29, PR #38 뒤, dev S1–S4 × 2, on만, $7.13 — 판정 없음)**: `request-changes` 뒤 `done` 회복 3/3(Stage C 탐색 0/9), on 완료 8/8. 거짓 완료 1건은 작업자가 frozen 파일 제약으로 일부만 고치고 "Decision for you"를 남겼는데 두 reviewer가 approve한 경우 — **후속 검토 항목**: 작업자 보고의 열린 결정(handoff·최종 보고)이 reviewer render와 `done` 판정에 닿지 않는다(§34 M4와 같은 계열, 1b reviewer render 설계에서 함께). 집계: `evals/skills/results/smoke-34-2026-10-29/`.

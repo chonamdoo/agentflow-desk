@@ -190,6 +190,61 @@ def test_observation_disables_optional_locks_and_mutation_does_not(af_bin: Path,
     assert not (rp.common / "index.lock").exists()
 
 
+def test_ambient_git_env_cannot_redirect_observation(af_bin: Path, tmp_path: Path):
+    """원장 #180 — 유지(ambient `GIT_DIR` 무시) — 설계 §7.2 제어기 git env: 호출자 env의 `GIT_DIR`·`GIT_WORK_TREE`·`GIT_INDEX_FILE`·`GIT_COMMON_DIR`·`GIT_OBJECT_DIRECTORY`가 다른 저장소를 가리켜도 `continue`·`status`의 관측은 이 run의 leader·int ws를 본다 — 더럽고 HEAD가 다른 저장소의 상태가 leader drift로 기록되지 않고, leader의 실제 변화는 그대로 drift로 잡히며, 가리켜진 저장소에는 쓰기 0."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    body, _ = sh.ok_start(rp)
+    run, ws = body["run"], sh.ws_of(body)
+    other = ih.make_repo(tmp_path / "other")
+    ih.git(other, "-c", "user.name=o", "-c", "user.email=o@e", "commit", "-q", "--allow-empty", "-m", "other")
+    (other / "untracked.txt").write_text("dirty\n")
+    (other / "README.md").write_text("other\n")
+    redirect = {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other),
+                "GIT_INDEX_FILE": str(other / ".git" / "index"), "GIT_COMMON_DIR": str(other / ".git"),
+                "GIT_OBJECT_DIRECTORY": str(other / ".git" / "objects")}
+    other_before = ih.tree_state(other)
+    cont = lambda env=None: sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=env)  # noqa: E731
+    cont()
+    plain = cont()
+    observed = len(sh.of_type(rp, run, "leader.observed"))
+    redirected = cont(redirect)
+    assert redirected.returncode == plain.returncode, redirected.stdout + redirected.stderr
+    assert sh.report(redirected)["decision"] == sh.report(plain)["decision"]
+    assert len(sh.of_type(rp, run, "leader.observed")) == observed
+
+    def status(env=None) -> dict:
+        body = sh.report(sh.af(rp, "status", "--run", run, extra_env=env))
+        for row in body["runs"]:
+            row.pop("idle_for_s")  # wall clock, not an observation
+        return body
+
+    assert status(redirect) == status()
+    # The leader's own change is still seen under the redirect.
+    (rp.leader / "README.md").write_text("changed by the user\n")
+    drift = cont(redirect)
+    assert sh.report(drift)["decision"]["reason"] == "leader_status_drift", drift.stdout
+    assert ih.tree_state(other) == other_before
+
+
+def test_observation_git_disables_fsmonitor_and_hooks(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §7.2 제어기 git 호출 env(r2 G19·G21, 리뷰 D3)·§18 기본 guard: 제어기가 부르는 모든 git(관측·`worktree add`·스택 탐지의 `check-ignore`)은 `-c core.fsmonitor=false -c core.hooksPath=/dev/null`을 달고(§7.2 제어기 git 호출 env), 그래서 leader `.git/hooks/`의 `post-checkout`(worktree 생성)·`reference-transaction` hook은 `start`·`continue`·`status`에서 한 번도 실행되지 않는다."""
+    rp, log = _wrapped(af_bin, tmp_path)
+    marker = tmp_path / "hook-ran"
+    for name in ("post-checkout", "reference-transaction", "pre-auto-gc"):
+        hook = rp.common / "hooks" / name
+        hook.write_text(f"#!/bin/sh\necho {name} >> {marker}\n")
+        hook.chmod(0o755)
+    body, _ = sh.ok_start(rp)
+    sh.af(rp, "continue", "--run", body["run"], cwd=sh.ws_of(body))
+    sh.af(rp, "status")
+    calls = sh.git_log(log)
+    assert calls
+    for call in calls:
+        assert "-c core.fsmonitor=false" in call["argv"], call
+        assert "-c core.hooksPath=/dev/null" in call["argv"], call
+    assert not marker.exists(), marker.read_text()
+
+
 def test_creation_refuses_symlinked_or_shared_write_state_root(af_bin: Path, tmp_path: Path):
     """원장 #161 — 유지(새 checkout은 중앙 상태 루트, 경로 모양만으로 소유 인정 금지, symlink·공유 쓰기 상태 루트 거부)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)

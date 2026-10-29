@@ -1276,6 +1276,28 @@ def test_replaced_run_lock_is_never_trusted(af_bin: Path, repo: Path, how: str, 
     assert not [p.name for p in directory.iterdir() if p.name.startswith(".")]
 
 
+@pytest.mark.parametrize("parent", ["run_dir", "runs_dir", "runtime_root"])
+def test_run_lock_parent_swapped_for_a_symlink_is_never_followed(af_bin: Path, repo: Path, tmp_path: Path,
+                                                                 parent: str):
+    """원장 #140 — 유지(lease는 inode·부모 경로에 결속 — 교체 시 fail-closed) — 설계 §5 lock·G44: run lock의 부모(run 디렉터리·`runs/`·runtime root)를 원래 내용(같은 inode의 lock·anchor)을 가리키는 symlink로 바꾸면 `continue`는 따라가지 않는다 — rc 1·stdout 없음·원본 ledger 쓰기 0."""
+    run = lf.run_id(1)
+    common = _common(repo)
+    ledger = lf.write_run(common, run, PROVIDER_BLOCKED_RUN)
+    first = _continue(af_bin, repo, run)
+    assert first.returncode == 2, first.stderr
+    swapped = {"run_dir": ledger.parent, "runs_dir": ledger.parent.parent,
+               "runtime_root": ledger.parent.parent.parent}[parent]
+    moved = tmp_path / "moved"
+    os.rename(swapped, moved)
+    swapped.symlink_to(moved, target_is_directory=True)
+    before = _tree_state(moved)
+    result = _continue(af_bin, repo, run)
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    assert result.stdout == ""
+    assert result.stderr != ""
+    assert _tree_state(moved) == before
+
+
 @pytest.mark.parametrize("left", ["anchor_only", "lock_only"])
 def test_interrupted_lock_initialization_is_resume_closed(af_bin: Path, repo: Path, left: str):
     """원장 #140 — 유지(inode 결속; 초기화 중단은 교체가 아니다 — 설계 §5 v2.10.2·§32.4·INV-9): 두 이름 중 하나만 남은 lock은 `continue`가 남은 이름에서 다시 link해 사람 조치 없이 전진한다."""

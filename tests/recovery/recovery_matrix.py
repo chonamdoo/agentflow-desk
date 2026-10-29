@@ -87,7 +87,8 @@ REASONS: dict[str, dict] = {
         "test_review::test_no_sandbox_backend_means_no_launchable_reviewer_and_review_unavailable"]),
     "gate_unavailable": row(RESUME, ["env", "continue"], [
         "test_stop_gate::test_unavailable_required_gate_blocks_without_consuming_attempt",
-        "test_verify_jvm::test_a_toolchain_reading_outside_the_verify_set_is_unavailable_not_fail"]),
+        "test_verify_jvm::test_a_toolchain_reading_outside_the_verify_set_is_unavailable_not_fail",
+        "test_verify_jvm::test_a_wrapper_distribution_the_declaration_lacks_is_unavailable_not_fail"]),
     "exec_unavailable": row(RESUME, ["env", "continue"], [], producer="5단계 exec 노드"),
     "budget_unknown": row(RESUME, ["continue"], [], producer="run USD 상한이 1a에 없다 (budget 행과 같음)"),
     "unknown_unresolved": row(RESUME, ["continue"], [],
@@ -151,7 +152,10 @@ STATES: dict[str, dict] = {
         "test_install_integrity::test_abort_of_a_damaged_ledger_archives_it_and_writes_the_terminal_marker"]),
     "runtime_replaced": _abort([
         "test_ledger::test_replaced_run_lock_is_never_trusted",
-        "test_recovery_matrix::test_a_replaced_run_lock_is_abort_only_and_abort_archives_the_run"]),
+        "test_recovery_matrix::test_a_replaced_run_lock_is_abort_only_and_abort_archives_the_run",
+        "test_ledger::test_run_lock_parent_swapped_for_a_symlink_is_never_followed",
+        "test_recovery_matrix::test_a_run_path_swapped_for_a_symlink_is_abort_only_and_abort_archives_the_link",
+        "test_recovery_matrix::test_a_shared_runtime_link_is_archived_only_by_the_last_claimed_runs_abort"]),
     "git_missing": _abort([], producer="run 상태가 .git 안에 있어 소실되면 af가 run을 찾지 못한다 — 분류·안내만"),
     "interrupted_lock_init": row(RESUME, ["continue"], [
         "test_ledger::test_interrupted_lock_initialization_is_resume_closed"]),

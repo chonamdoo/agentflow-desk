@@ -67,5 +67,31 @@ def main() -> int:
     return 1 if failed else 0
 
 
+GATE_CASE = "cskill_gate"
+
+
+def record_gate_case(code: int) -> None:
+    """Inside agentFlow verify (`AF_VERIFY_JUNIT` set, design §17 Stage C 실행
+    규약): add one testcase named `cskill_gate` whose outcome is this gate's
+    own result, so a spec item `(verify: test cskill_gate)` means "the gate
+    passed". pytest may already have written the file (PYTEST_ADDOPTS)."""
+    import os
+    target = os.environ.get("AF_VERIFY_JUNIT")
+    if not target:
+        return
+    path = Path(target)
+    case = (f'<testcase classname="cskill" name="{GATE_CASE}"/>' if code == 0 else
+            f'<testcase classname="cskill" name="{GATE_CASE}"><failure message="gate exit {code}"/></testcase>')
+    text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if "</testsuite>" in text:
+        at = text.rindex("</testsuite>")
+        text = text[:at] + case + text[at:]
+    else:
+        text = f'<?xml version="1.0" encoding="utf-8"?><testsuites><testsuite name="cskill">{case}</testsuite></testsuites>'
+    path.write_text(text, encoding="utf-8")
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    code = main()
+    record_gate_case(code)
+    sys.exit(code)

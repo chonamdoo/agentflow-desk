@@ -1,0 +1,68 @@
+{
+ "seed": "smoke-34-2026-10-29",
+ "pins": {
+  "host": {
+   "version": "2.1.312",
+   "binary_sha256": "4f4178ce41d83e23341ebfbaecdbcf8ea6bf7baea0690025abe49eeec3a5d01d"
+  },
+  "model": {
+   "requested": "claude-opus-5-5"
+  },
+  "treatment_digest": null
+ },
+ "schedule": [
+  [
+   "py-duration",
+   "S1",
+   "on"
+  ],
+  [
+   "s1-money-format",
+   "S1",
+   "on"
+  ],
+  [
+   "s2-feature-flags",
+   "S2",
+   "on"
+  ],
+  [
+   "s2-retry-backoff",
+   "S2",
+   "on"
+  ],
+  [
+   "s3-depgraph",
+   "S3",
+   "on"
+  ],
+  [
+   "s3-expr",
+   "S3",
+   "on"
+  ],
+  [
+   "s4-recipe-scaler",
+   "S4",
+   "on"
+  ],
+  [
+   "s4-timesheet",
+   "S4",
+   "on"
+  ]
+ ],
+ "split": "dev",
+ "sealed_root": null,
+ "reviewers": {
+  "claude": {
+   "path": "/opt/claude-code/bin/claude",
+   "sha256": "4f4178ce41d83e23341ebfbaecdbcf8ea6bf7baea0690025abe49eeec3a5d01d"
+  },
+  "codex": {
+   "path": "/home/user/.cskill-tools/codex-0.165.0/bin/codex",
+   "sha256": "c06a67fd8ac76508dc78bd99ce20c9f317b8d568beda59485f3f4134df9962d5"
+  }
+ },
+ "af_sha256": "7a124a262d4e2f3f0c3839577583ae01b999be4aa0a24e7f9aef1b24a76bd00a"
+}

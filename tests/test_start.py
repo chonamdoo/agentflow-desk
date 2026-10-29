@@ -334,3 +334,22 @@ def test_start_records_the_leader_baseline_observation(af_bin: Path, tmp_path: P
     assert observed["head"] == {"old": head, "new": head, "branch": "refs/heads/main"}
     assert observed["status_paths"] == []
     assert observed["security_digest"] == sh.one(rp, body["run"], "run.created")["security_digest"]
+
+
+def test_stage1_graph_is_the_only_loadable_composition(af_bin: Path, tmp_path: Path):
+    """원장 #224 — 유지(run은 kit이 pin한 정의로만) — 설계 §10.5 V19·§10.6(§10 그래프 1단계 guard): 1단계 bundle은 내장 `core-stage1`만 싣는다 — 저장소의 `.agent-flow/compositions/`에 둔 다른 그래프(`mine`)는 `start`가 `unknown_composition`으로 거부(잔류 0)하고, 같은 id의 저장소 사본을 고쳐 두어도 pin되는 그래프는 kit 내장본(골든 `digest_expanded`)이다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    shipped = (Path(__file__).resolve().parent.parent / "assets" / "compositions" / "core-stage1" / "1.yaml")
+    text = shipped.read_text("utf-8")
+    sh.write(rp.leader / ".agent-flow" / "compositions" / "mine" / "1.yaml", text.replace("id: core-stage1", "id: mine"))
+    sh.write(rp.leader / ".agent-flow" / "compositions" / "core-stage1" / "1.yaml",
+             text.replace("description: stage-1 run", "description: an edited copy"))
+    sh.commit_all(rp, "repository compositions")
+    before = sh.residue(rp)
+    refused = sh.refused(sh.start(rp, composition="mine"))
+    assert refused["refused"] == "unknown_composition" and refused["available"] == ["core-stage1"], refused
+    assert sh.residue(rp) == before
+    body, _ = sh.ok_start(rp)
+    graph = sh.one(rp, body["run"], "bundle.pinned")["graph"]
+    assert (graph["id"], graph["version"]) == ("core-stage1", 1)
+    assert graph["digest_expanded"] == lf.CORE_STAGE1_EXPANDED, graph

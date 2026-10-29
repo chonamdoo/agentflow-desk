@@ -439,11 +439,7 @@ fn install(args: &[String]) -> Outcome {
 fn open_run(run: &str) -> Result<RunDir, (String, u8)> {
     let cwd = std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
     let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
-    match RunDir::open(&common, run) {
-        Ok(dir) => Ok(dir),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Err((format!("no such run: {run}"), 2)),
-        Err(e) => Err((format!("cannot open run {run}: {e}"), 1)),
-    }
+    RunDir::open(&common, run).map_err(|e| lifecycle::open_error(&common, run, &e))
 }
 
 pub(crate) fn line(value: &impl serde::Serialize) -> String {

@@ -358,3 +358,49 @@ def test_mapping_md_column_drift_is_caught(repo: Path, tmp_path: Path):
     assert marker in text
     md.write_text(text.replace(marker, "| 유지 | 1a | 4 (+5) |", 1), "utf-8")
     assert _mapping_violations(tmp_path / "m") != []
+
+
+def _mapping_1a_guards(directory: Path) -> list[tuple[int, str]]:
+    """``(ledger number, guard)`` for every guard a 1a row names (the jsonl ``guard`` field, ``;``-separated)."""
+    import json
+
+    out = []
+    for line in (directory / "v2-mapping.jsonl").read_text("utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if row.get("sub") != "1a":
+            continue
+        for guard in (row.get("guard") or "").split(";"):
+            if guard.strip():
+                out.append((row["n"], guard.strip()))
+    return out
+
+
+def test_every_1a_mapping_guard_names_an_existing_test(repo: Path):
+    """원장 해당 없음 — 설계 §20.2·1a 종료 조건 (2)(§32.x `feat/1a-guard-coherence`): 대응표 `1a` 행이 적은 guard는 전부 실제로 있는 테스트다 — `tests/**.py::test_*`(ast, 모듈 수준 함수)·`crates/**.rs::<#[test] fn>`; 이름이 바뀌거나 다른 파일로 옮겨지거나 지워지면 RED(1a 밖 몫은 guard 열이 아니라 비고에 적는다)."""
+    import guard_index
+
+    guards = _mapping_1a_guards(repo / MAPPING_DIR)
+    assert len({n for n, _ in guards}) == MAPPING_1A_ROWS
+    assert [(n, g) for n, g in guards if guard_index.missing_paths([g])] == []
+
+
+@pytest.mark.parametrize(("guard", "exists"), [
+    ("tests/test_dev_config.py::test_every_1a_mapping_guard_names_an_existing_test", True),
+    ("tests/recovery/test_recovery_matrix.py::test_abort_only_set_equals_the_fixed_enumeration", True),
+    ("crates/af-core/src/token.rs::stale_attempt_token_is_rejected", True),
+    ("tests/test_dev_config.py::test_every_1a_mapping_guard_names_an_existing_tests", False),
+    ("tests/test_cli.py::test_every_1a_mapping_guard_names_an_existing_test", False),
+    ("tests/test_dev_config.py::_mapping_1a_guards", False),
+    ("tests/test_nowhere.py::test_x", False),
+    ("crates/af-core/src/token.rs::test_stale_attempt_token_is_rejected", False),
+    ("crates/af-core/src/token.rs::attempt_token", False),
+    ("test_every_1a_mapping_guard_names_an_existing_test", False),
+    ("docs/regression-ledger/regen.py::test_x", False),
+])
+def test_mapping_guard_check_catches_renamed_moved_and_unknown_guards(guard: str, exists: bool):
+    """원장 해당 없음 — 1a 종료 조건 (2): 대응표 guard 존재 검사기 자체가 개명·이동·없는 파일·비테스트 함수·Rust 이름 불일치를 놓치지 않는다(대조군: 있는 pytest·하위 디렉터리·Rust `#[test]`)."""
+    import guard_index
+
+    assert (guard_index.missing_paths([guard]) == []) is exists
