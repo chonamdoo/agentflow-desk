@@ -263,6 +263,7 @@ pub const OVERRIDE_KEYS: &[&str] = &[
     "provider_retry.max",
     "max_schema_errors",
     "render.max_tokens",
+    "decisions.max_total",
 ];
 
 impl State {
@@ -313,6 +314,7 @@ impl State {
             "provider_retry.max" => Some(u64::from(limits.provider_retry.max)),
             "max_schema_errors" => limits.max_schema_errors.map(u64::from),
             "render.max_tokens" => limits.render.as_ref().map(|r| r.max_tokens),
+            "decisions.max_total" => limits.decisions.map(|d| u64::from(d.max_total)),
             _ => None,
         }
     }
@@ -601,11 +603,33 @@ impl State {
                 })
             }
         };
+        // §35 5: the decision channel is on only where the run pins it.
+        let decisions_on = policy.limits.decisions.is_some();
+        if decisions_on
+            && let Some(max) = self.effective("decisions.max_total", &policy.limits)
+            && crate::decisions::blocking_total(&self.records) as u64 > max
+        {
+            return Next::just(Decision::Blocked(Blocked::DecisionCap));
+        }
+        let deciding = decisions_on && !crate::decisions::open_blocking(&self.records).is_empty();
+        let undecided = || {
+            if self.ci_principal {
+                Next::just(Decision::Blocked(Blocked::ApprovalUnavailable))
+            } else {
+                Next::just(Decision::Wait {
+                    on: WaitOn::UserDecisionPending,
+                })
+            }
+        };
         match self.handle(&exp, &policy, &inv, &node) {
             // The plan node asks for no plan while a delta is pending: its
             // `plan.validated` is withheld too (R11 §5.2; `af plan submit`
             // refuses it).
             Step::Need(..) if node.kind == Kind::Plan && pending => withheld(),
+            // §35 5 (review M3): the same for an open blocking decision.
+            Step::Need(..) if node.kind == Kind::Plan && deciding => undecided(),
+            Step::Wait(WaitOn::HandoffPending) if pending => withheld(),
+            Step::Wait(WaitOn::HandoffPending) if deciding => undecided(),
             Step::Need(decision, effect) => Next { decision, effect },
             Step::Block(blocked) => Next::just(Decision::Blocked(blocked)),
             Step::Wait(on) => Next::just(Decision::Wait { on }),
@@ -619,6 +643,16 @@ impl State {
                     && pending =>
             {
                 withheld()
+            }
+            // §35 5: an open blocking decision withholds them the same way.
+            Step::Emit { key, .. }
+                if node.scope == graph::Scope::Run
+                    && exp
+                        .edge(&node.name, key)
+                        .is_some_and(|e| e.class == Class::Forward && e.to != BLOCKED)
+                    && deciding =>
+            {
+                undecided()
             }
             Step::Emit {
                 key,
@@ -1285,6 +1319,27 @@ impl State {
             && tree_seq > floor
             && Some(&sha) != start.as_ref()
         {
+            if policy.limits.decisions.is_some()
+                && exp
+                    .node(&inv.path)
+                    .is_some_and(|n| n.scope == graph::Scope::Run)
+            {
+                // §35 5 (review C2): after an answer, only a tree recorded
+                // after it leaves the node — the worker acts on the answer.
+                if crate::decisions::last_blocking_answer(&self.records)
+                    .is_some_and(|answer| tree_seq < answer)
+                {
+                    return self.render_step(
+                        policy,
+                        inv,
+                        Some((latest.task.clone(), latest.attempt)),
+                    );
+                }
+                // §35 4 (user decision 1): silence is not "no open decision".
+                if crate::decisions::attested(&self.records, &sha).is_none() {
+                    return Step::Wait(WaitOn::HandoffPending);
+                }
+            }
             return Step::Emit {
                 key: "exited",
                 facts: vec![tree_seq],
@@ -1715,6 +1770,12 @@ impl State {
         }
         if crate::specdelta::pending(&self.records).is_some() {
             missing.push("spec_delta_unconfirmed".to_owned());
+        }
+        // §35 5: every unanswered blocking decision (a fixed premise).
+        if policy.limits.decisions.is_some() {
+            for (_, id) in crate::decisions::open_blocking(&self.records) {
+                missing.push(format!("decision:{id}"));
+            }
         }
         if !missing.is_empty() {
             return Step::Block(Blocked::DoneUnmet { missing });

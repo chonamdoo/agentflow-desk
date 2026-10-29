@@ -68,9 +68,9 @@ def constants(af_bin: Path, tmp_path: Path) -> dict:
 # --- coverage (the enumerations) -------------------------------------------------------
 
 def test_recovery_matrix_covers_every_blocked_reason_of_the_design_and_the_binary(af_bin: Path, tmp_path: Path):
-    """원장 #87 — 유지(복구 명령은 모든 blocked 상태에서 통과 — 그 "모든"의 전수성) — 설계 §19 recovery matrix·§32.x PR 15 커버리지 guard: matrix 사유 행 집합 == §6 열거(32) == 바이너리 `blocked_reasons` — 사유가 하나 늘거나 빠지면 RED."""
+    """원장 #87 — 유지(복구 명령은 모든 blocked 상태에서 통과 — 그 "모든"의 전수성) — 설계 §19 recovery matrix·§32.x PR 15 커버리지 guard: matrix 사유 행 집합 == §6 열거(33, §35 `decision_cap`) == 바이너리 `blocked_reasons` — 사유가 하나 늘거나 빠지면 RED."""
     reasons = design_reasons()
-    assert len(reasons) == 32 and len(set(reasons)) == 32
+    assert len(reasons) == 33 and len(set(reasons)) == 33
     assert set(rm.REASONS) == set(reasons)
     dumped = constants(af_bin, tmp_path)["blocked_reasons"]
     assert dumped == sorted(dumped) and set(dumped) == set(reasons)
@@ -422,3 +422,22 @@ def test_shared_staging_and_journal_changes_never_change_a_pinned_runs_decision(
     assert json.loads(again.stdout.splitlines()[0])["decision"] == json.loads(settled.stdout.splitlines()[0])["decision"]
     assert json.loads(again.stdout.splitlines()[0])["appended"] == []
     assert (lf.run_dir(rp.common, a.run) / "ledger.jsonl").read_bytes() == ledger_before
+
+
+def design_wait_states() -> list[str]:
+    """The §6 `wait.on` enumeration `{spec_delta_pending, …}`."""
+    m = re.search(r"`wait\.on`은 닫힌 enum `\{([^}]+)\}`", _design())
+    assert m, "the §6 wait.on enumeration is not found"
+    return [x.strip() for x in m.group(1).split(",")]
+
+
+def test_recovery_matrix_covers_wait_states(af_bin: Path, tmp_path: Path):
+    """원장 #87 — 유지(이름 없는 상태 없음) — 설계 §6 `wait.on`·§35 8(리뷰 H4): matrix의 wait 상태 행 == §6 `wait.on` 열거 == 바이너리 `wait_states` — 사람을 기다리는 상태(`spec_delta_pending`·`user_decision_pending`)와 `handoff_pending`은 출구와 실제 guard를 가진다."""
+    states = design_wait_states()
+    assert set(rm.WAIT_STATES) == set(states) and len(states) == 5
+    assert set(constants(af_bin, tmp_path)["wait_states"]) == set(states)
+    for name, entry in rm.WAIT_STATES.items():
+        if entry["producer"] is None:
+            assert entry["guards"], name
+        assert guard_index.missing(entry["guards"]) == [], name
+    assert "abort" in rm.WAIT_STATES["user_decision_pending"]["exits"]

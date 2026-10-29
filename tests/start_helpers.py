@@ -330,8 +330,10 @@ def handoff_binding(repo: bh.Repo, run: str, ws: Path) -> dict:
             invocation = r["payload"]["to_invocation"]
     attempt = of_type(repo, run, "attempt.reserved")[-1]["payload"]["attempt"]
     plan_rev = of_type(repo, run, "plan.validated")[-1]["payload"]["rev"]
+    revs = [r["payload"]["rev"] for r in records(repo, run) if r["type"] in ("spec.baselined", "spec.delta_confirmed")]
     sha = repo.git("rev-parse", "HEAD", cwd=ws)
-    return {"invocation": invocation, "attempt": attempt, "spec_rev": 1, "plan_rev": plan_rev, "sha": sha}
+    return {"invocation": invocation, "attempt": attempt, "spec_rev": max(revs, default=1), "plan_rev": plan_rev,
+            "sha": sha}
 
 
 def handoff_doc(repo: bh.Repo, run: str, ws: Path, objective: str = "the work", **fields) -> dict:

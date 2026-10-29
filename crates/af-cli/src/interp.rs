@@ -205,7 +205,9 @@ fn all_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
 /// The schema check of a parsed handoff (§8.3, `assets/schemas/handoff.schema.json`):
 /// `Some(reason)` when invalid.
 fn handoff_schema(map: &Map<String, Value>) -> Option<&'static str> {
-    const ALLOWED: [&str; 10] = [
+    const ALLOWED: [&str; 12] = [
+        "open_decisions",
+        "rebuttals",
         "schema",
         "binding",
         "objective",
@@ -322,7 +324,162 @@ fn handoff_schema(map: &Map<String, Value>) -> Option<&'static str> {
     if map.get("final").is_some_and(|f| !f.is_boolean()) {
         return Some("schema_invalid");
     }
+    if let Some(reason) = decisions_schema(map) {
+        return Some(reason);
+    }
     None
+}
+
+/// §35 3: `open_decisions[]` and `rebuttals[]` (both optional).
+fn decisions_schema(map: &Map<String, Value>) -> Option<&'static str> {
+    use af_core::decisions as d;
+    let text = |v: Option<&Value>, max: usize| match v.and_then(Value::as_str) {
+        Some(t) if !t.is_empty() && t.len() <= max => None,
+        Some(t) if t.len() > max => Some("too_large"),
+        _ => Some("schema_invalid"),
+    };
+    if let Some(items) = map.get("open_decisions") {
+        let Some(items) = items.as_array() else {
+            return Some("schema_invalid");
+        };
+        if items.len() > d::OPEN_DECISIONS_MAX {
+            return Some("too_large");
+        }
+        let mut ids: Vec<&str> = Vec::new();
+        for item in items {
+            let Some(o) = item.as_object() else {
+                return Some("schema_invalid");
+            };
+            if o.keys()
+                .any(|k| !["id", "question", "options", "blocking"].contains(&k.as_str()))
+                || !o.get("blocking").is_some_and(Value::is_boolean)
+            {
+                return Some("schema_invalid");
+            }
+            match o.get("id").and_then(Value::as_str) {
+                Some(id) if d::valid_id(id) && !ids.contains(&id) => ids.push(id),
+                _ => return Some("schema_invalid"),
+            }
+            if let Some(r) = text(o.get("question"), d::QUESTION_MAX) {
+                return Some(r);
+            }
+            if let Some(options) = o.get("options") {
+                let Some(options) = options.as_array() else {
+                    return Some("schema_invalid");
+                };
+                if options.len() > d::OPTIONS_MAX {
+                    return Some("too_large");
+                }
+                for option in options {
+                    if let Some(r) = text(Some(option), d::OPTION_MAX) {
+                        return Some(r);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(items) = map.get("rebuttals") {
+        let Some(items) = items.as_array() else {
+            return Some("schema_invalid");
+        };
+        if items.len() > d::REBUTTALS_MAX {
+            return Some("too_large");
+        }
+        for item in items {
+            let Some(o) = item.as_object() else {
+                return Some("schema_invalid");
+            };
+            if o.len() != 3
+                || !o
+                    .get("review_seq")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n >= 1)
+                || !o
+                    .get("finding_ref")
+                    .and_then(Value::as_str)
+                    .is_some_and(d::valid_finding_ref)
+            {
+                return Some("schema_invalid");
+            }
+            if let Some(r) = text(o.get("reason"), d::REASON_MAX) {
+                return Some(r);
+            }
+        }
+    }
+    None
+}
+
+/// §35 3·4: the checks that need the ledger — the bound sha (the current
+/// one, or an earlier clean tree of the same invocation), every rebuttal's
+/// `review_seq` a `request-changes` review of this run, and the blocking
+/// decisions open at once within `max_open`. `Ok(bound sha)` when valid.
+fn ledger_checks(
+    records: &[Record],
+    map: &Map<String, Value>,
+    binding: &Value,
+) -> Result<Option<String>, &'static str> {
+    let given = map.get("binding").cloned().unwrap_or(Value::Null);
+    let mut without_sha = given.clone();
+    let mut current = binding.clone();
+    if let (Some(a), Some(b)) = (without_sha.as_object_mut(), current.as_object_mut()) {
+        a.remove("sha");
+        b.remove("sha");
+    }
+    if without_sha != current {
+        return Err("stale_binding");
+    }
+    let sha = given["sha"].as_str().map(str::to_owned);
+    if given["sha"] != binding["sha"] {
+        // An earlier clean tree recorded in the active invocation.
+        let state = fold(records);
+        let entered = state.active().map_or(u64::MAX, |i| i.entered);
+        let earlier = records.iter().any(|r| {
+            r.seq > entered
+                && matches!(&r.payload, Payload::EvidenceTree(t)
+                    if t.clean && Some(t.sha.as_str()) == sha.as_deref())
+        });
+        if !earlier {
+            return Err("stale_binding");
+        }
+    }
+    for item in map
+        .get("rebuttals")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let seq = item["review_seq"].as_u64().unwrap_or(0);
+        let requesting = records.iter().any(|r| {
+            r.seq == seq
+                && matches!(&r.payload, Payload::EvidenceReview(v)
+                    if v.verdict == af_core::record::ReviewVerdict::RequestChanges)
+        });
+        if !requesting {
+            return Err("unknown_review_seq");
+        }
+    }
+    let max_open = fold(records)
+        .policy()
+        .and_then(|p| p.limits.decisions)
+        .map(|d| d.max_open as usize);
+    if let Some(max_open) = max_open {
+        let known: Vec<&str> = af_core::decisions::opened(records)
+            .iter()
+            .map(|(_, d)| d.id.as_str())
+            .collect();
+        let new_blocking = map
+            .get("open_decisions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|d| d["blocking"] == json!(true))
+            .filter(|d| !d["id"].as_str().is_some_and(|id| known.contains(&id)))
+            .count();
+        if af_core::decisions::open_blocking(records).len() + new_blocking > max_open {
+            return Err("too_many_open_decisions");
+        }
+    }
+    Ok(sha)
 }
 
 /// The binding a handoff written now must name (§8.3 G-P16):
@@ -356,8 +513,25 @@ fn current_binding(records: &[Record], attempt: u64) -> Value {
 }
 
 /// Why a handoff is invalid (closed words: `handoff.written.reason` is
-/// checked like every free string, and these carry no agent text).
-fn handoff_invalid(bytes: &[u8], binding: &Value) -> Option<&'static str> {
+/// checked like every free string, and these carry no agent text); when
+/// valid, the clean tree sha it is bound to.
+fn handoff_invalid(
+    records: &[Record],
+    bytes: &[u8],
+    binding: &Value,
+) -> Result<Option<String>, &'static str> {
+    match handoff_shape(bytes) {
+        Some(reason) => Err(reason),
+        None => {
+            let value: Value = serde_json::from_slice(bytes).map_err(|_| "schema_invalid")?;
+            let map = value.as_object().ok_or("schema_invalid")?;
+            ledger_checks(records, map, binding)
+        }
+    }
+}
+
+/// The ledger-free checks of a handoff's bytes.
+fn handoff_shape(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() > HANDOFF_MAX {
         return Some("too_large");
     }
@@ -384,9 +558,6 @@ fn handoff_invalid(bytes: &[u8], binding: &Value) -> Option<&'static str> {
     };
     if let Some(reason) = handoff_schema(map) {
         return Some(reason);
-    }
-    if map.get("binding") != Some(binding) {
-        return Some("stale_binding");
     }
     None
 }
@@ -423,7 +594,13 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
         return Ok(None);
     }
     let binding = current_binding(l.records(), attempt);
-    let reason = handoff_invalid(&bytes, &binding);
+    let checked = handoff_invalid(l.records(), &bytes, &binding);
+    let reason = checked.as_ref().err().copied();
+    let bound = checked.ok().flatten();
+    let parsed: Option<Value> = reason
+        .is_none()
+        .then(|| serde_json::from_slice(&bytes).ok())
+        .flatten();
     let is_final = reason.is_none()
         && serde_json::from_slice::<Value>(&bytes)
             .ok()
@@ -432,16 +609,67 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
     if reason.is_none() {
         l.write("handoff", &format!("{digest}.json"), &bytes)?;
     }
-    let payload = json!({
+    let decisions_on = fold(l.records())
+        .policy()
+        .is_some_and(|p| p.limits.decisions.is_some());
+    let mut payload = json!({
         "path": ".agent-flow-scratch/handoff.json", "sha256": digest,
         "checkpoint_seq": mine.len() + 1, "final": is_final, "valid": reason.is_none(), "reason": reason,
     });
-    l.push(rec(
+    // §35 4: what a valid handoff binds and states (the exit attestation).
+    if decisions_on && let Some(sha) = &bound {
+        payload["binding_sha"] = json!(sha);
+        if let Some(n) = parsed
+            .as_ref()
+            .and_then(|v| v.get("open_decisions"))
+            .and_then(Value::as_array)
+            .map(Vec::len)
+        {
+            payload["open_decisions"] = json!(n);
+        }
+    }
+    let seq = l.push(rec(
         "handoff.written",
         payload.clone(),
         Some(&task),
         Some(attempt),
     ))?;
+    // §35 5: each new decision id once (the first record is the answer's target).
+    let mut ignored = Vec::new();
+    if decisions_on && let Some(value) = &parsed {
+        let mut non_blocking = af_core::decisions::opened(l.records())
+            .iter()
+            .filter(|(_, d)| !d.blocking)
+            .count();
+        for d in value["open_decisions"].as_array().into_iter().flatten() {
+            let id = d["id"].as_str().unwrap_or_default().to_owned();
+            if af_core::decisions::opened(l.records())
+                .iter()
+                .any(|(_, o)| o.id == id)
+            {
+                ignored.push(id);
+                continue;
+            }
+            let blocking = d["blocking"] == json!(true);
+            if !blocking {
+                if non_blocking >= af_core::decisions::NON_BLOCKING_PER_RUN_MAX {
+                    ignored.push(id);
+                    continue;
+                }
+                non_blocking += 1;
+            }
+            l.push(rec(
+                "decision.opened",
+                json!({"id": id, "question": d["question"], "options": d.get("options").cloned().unwrap_or(json!([])),
+                       "blocking": blocking, "handoff_seq": seq}),
+                Some(&task),
+                Some(attempt),
+            ))?;
+        }
+    }
+    if !ignored.is_empty() {
+        payload["decisions_ignored"] = json!(ignored);
+    }
     Ok(Some(payload))
 }
 
@@ -658,10 +886,15 @@ pub fn collect(
     if let Some(ws) = ws
         && let Some(h) = collect_handoff(l, ws)?
     {
-        observed.insert(
-            "handoff".into(),
-            json!({"valid": h["valid"], "checkpoint_seq": h["checkpoint_seq"]}),
-        );
+        let mut seen = json!({"valid": h["valid"], "checkpoint_seq": h["checkpoint_seq"]});
+        // §35 3: why a handoff was not taken, and the ids it re-declared.
+        if !h["reason"].is_null() {
+            seen["reason"] = h["reason"].clone();
+        }
+        if let Some(ignored) = h.get("decisions_ignored") {
+            seen["decisions_ignored"] = ignored.clone();
+        }
+        observed.insert("handoff".into(), seen);
     }
     Ok(())
 }
@@ -788,6 +1021,26 @@ fn review_copies(dir: &RunDir, state: &State) -> Vec<(String, render::CopyRead)>
         .collect()
 }
 
+/// The receipts `verify/<seq>.json` of the failing verify facts the rework
+/// reasons name (§35 11) — only those whose fact pins a receipt digest.
+fn verify_receipts(dir: &RunDir, state: &State) -> Vec<(u64, render::CopyRead)> {
+    let Some(src) = render::rework_sources(state) else {
+        return Vec::new();
+    };
+    src.verify
+        .iter()
+        .filter(|(_, v)| v.receipt.is_some())
+        .map(|(seq, _)| {
+            let read = match dir.read_in("verify", &format!("{seq}.json")) {
+                Ok(Some(bytes)) => render::CopyRead::Bytes(bytes),
+                Ok(None) => render::CopyRead::Missing,
+                Err(_) => render::CopyRead::Unreadable,
+            };
+            (*seq, read)
+        })
+        .collect()
+}
+
 /// The content-addressed name of a review copy under `render/` (§34 r1 3).
 pub fn review_copy_name(sha256: &str) -> String {
     format!("review-{sha256}.txt")
@@ -910,6 +1163,7 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
         delivery: "offered",
         copy_dir: &copy_dir(root),
         copies: review_copies(dir, state),
+        receipts: verify_receipts(dir, state),
     };
     render::render(state, &inputs)
 }
@@ -936,12 +1190,24 @@ fn emit_render(
     attempt: Option<u64>,
 ) -> Result<Option<Value>, Fail> {
     let state = fold(l.records());
-    let already = l.records().iter().rev().find_map(|r| match &r.payload {
+    let latest = l.records().iter().rev().find_map(|r| match &r.payload {
         Payload::RenderEmitted(e) if e.invocation == invocation && e.attempt == attempt => {
-            Some(e.clone())
+            Some((r.seq, e.clone()))
         }
         _ => None,
     });
+    // §35 8: a decision declared or answered after the attempt's render
+    // makes a new render (the answer has to reach the worker).
+    let decided_since = latest.as_ref().is_some_and(|(seq, _)| {
+        l.records().iter().any(|r| {
+            r.seq > *seq
+                && matches!(
+                    r.payload,
+                    Payload::DecisionOpened(_) | Payload::ApprovalUserDecision(_)
+                )
+        })
+    });
+    let already = latest.filter(|_| !decided_since).map(|(_, e)| e);
     if let Some(e) = already {
         let path = dir_path(root, &e.render_ref.path);
         let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -957,7 +1223,15 @@ fn emit_render(
         return Ok(None);
     };
     let bytes = r.bytes();
-    let name = render_name(invocation, attempt);
+    let name = if decided_since {
+        format!(
+            "{invocation}-{}-r{}.md",
+            attempt.unwrap_or(0),
+            l.records().len() + 1
+        )
+    } else {
+        render_name(invocation, attempt)
+    };
     l.write("render", &name, bytes.as_bytes())?;
     let bundle = state.records().iter().find_map(|x| match &x.payload {
         Payload::BundlePinned(b) => Some(b.clone()),

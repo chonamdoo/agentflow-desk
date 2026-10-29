@@ -180,6 +180,36 @@ pub fn unauthenticated(provider: &str, stdout: &[u8], stderr: &[u8]) -> bool {
         .any(|s| out.contains(s) || err.contains(s))
 }
 
+/// A Codex reviewer outage read from its stderr (§35 14): `(category,
+/// retry_after_s)`. The caller asks only when the call did not end cleanly
+/// and gave no verdict, after the auth signatures (`review_auth`) — a clean
+/// call's stderr (the usage lines) is never read here. The signatures are
+/// `[추정]`; anything else stays an `unavailable` verdict.
+pub fn codex_outage(stderr: &[u8]) -> Option<(af_core::taxonomy::ProviderCategory, Option<u64>)> {
+    use af_core::taxonomy::ProviderCategory as C;
+    let text = String::from_utf8_lossy(stderr);
+    let lower = text.to_ascii_lowercase();
+    let status = lower.split("unexpected status ").skip(1).find_map(|rest| {
+        let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        code.parse::<u16>().ok()
+    });
+    let category = match status {
+        Some(429) => C::RateLimit,
+        Some(500..=599) => C::ServerError,
+        _ if lower.contains("too many requests") => C::RateLimit,
+        _ if lower.contains("overloaded") => C::Overloaded,
+        _ => return None,
+    };
+    let retry_after = lower.split("try again in ").skip(1).find_map(|rest| {
+        let n: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        let tail = &rest[n.len()..];
+        (tail.starts_with('s') || tail.starts_with(" s"))
+            .then(|| n.parse::<u64>().ok())
+            .flatten()
+    });
+    Some((category, retry_after))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -190,6 +220,28 @@ mod tests {
             model: model.map(str::to_owned),
             effort: None,
         }
+    }
+
+    #[test]
+    fn codex_outages_are_read_from_known_stderr_signatures_only() {
+        use af_core::taxonomy::ProviderCategory as C;
+        assert_eq!(
+            codex_outage(b"ERROR: unexpected status 429 Too Many Requests: try again in 20s"),
+            Some((C::RateLimit, Some(20)))
+        );
+        assert_eq!(
+            codex_outage(b"ERROR: unexpected status 503 Service Unavailable"),
+            Some((C::ServerError, None))
+        );
+        assert_eq!(
+            codex_outage(b"the model is overloaded"),
+            Some((C::Overloaded, None))
+        );
+        assert_eq!(codex_outage(b"tokens used\n1,798\n"), None);
+        assert_eq!(
+            codex_outage(b"ERROR: unexpected status 400 Bad Request"),
+            None
+        );
     }
 
     #[test]

@@ -640,6 +640,17 @@ pub struct EvidenceVerify {
     pub flaky: bool,
     #[serde(default)]
     pub rerun_seq: Option<Seq>,
+    /// The digest of the receipt bytes `runs/<run>/verify/<seq>.json`
+    /// written before this fact (§35 11). Absent in older runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ReceiptRef>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReceiptRef {
+    pub sha256: String,
+    pub bytes: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -982,6 +993,41 @@ pub struct HandoffWritten {
     pub valid: bool,
     #[serde(default)]
     pub reason: Option<String>,
+    /// The clean tree sha the handoff is bound to (§35 4): the latest one or
+    /// an earlier clean tree of the same invocation. Valid handoffs only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_sha: Option<String>,
+    /// The number of `open_decisions` a valid handoff states explicitly
+    /// (`0` = an explicit "none"); absent when the key is not in it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_decisions: Option<u64>,
+}
+
+/// `decision.opened{id, question, options, blocking, handoff_seq}` (§35 5):
+/// a decision the worker declared in a valid handoff, recorded once per id.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionOpened {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<String>,
+    pub blocking: bool,
+    pub handoff_seq: Seq,
+}
+
+/// `approval.user_decision` (§35 6): the answer to an opened decision; the
+/// latest one per `decision_id` is the answer.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalUserDecision {
+    pub decision_id: String,
+    pub opened_seq: Seq,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub option: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub text: Option<String>,
+    pub authorized_by: AuthorizedBy,
+    pub recorded_by: RecordedBy,
 }
 
 /// `policy.override{key, value, source, effective}`: a CLI or user value
@@ -1227,6 +1273,19 @@ pub struct RenderEmitted {
     /// seqs only, never the text. Absent when it carried none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rework_reasons: Option<ReworkReasons>,
+    /// What a reviewer render's `Worker notes` section carried (§35 9).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_notes: Option<WorkerNotes>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerNotes {
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub handoff_seq: Option<Seq>,
+    pub decisions: Vec<Seq>,
+    pub rebuttals: u64,
+    pub truncated: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Default)]
@@ -1240,6 +1299,13 @@ pub struct ReworkReasons {
     pub withheld_lines: u64,
     /// Whether any body or verify line was cut at the kit cap.
     pub truncated: bool,
+    /// Failing case ids the verify lines named (§35 11); absent when none.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub failing_cases: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1409,6 +1475,8 @@ pub enum ObservedFrom {
     ApiRetry,
     ExitCode,
     Transcript,
+    /// A Codex reviewer's stderr outage line (§35 14).
+    Stderr,
 }
 
 /// `cost.call` (§16.2): `null` means unobserved, never zero.
@@ -1647,6 +1715,8 @@ pub enum Payload {
     ApprovalLeaderDriftAck(ApprovalLeaderDriftAck),
     ApprovalRevisionCapAck(ApprovalRevisionCapAck),
     ApprovalDecision(ApprovalDecision),
+    DecisionOpened(DecisionOpened),
+    ApprovalUserDecision(ApprovalUserDecision),
 }
 
 macro_rules! record_types {
@@ -1724,6 +1794,8 @@ record_types! {
     "approval.spec_item" => ApprovalSpecItem,
     "approval.leader_drift_ack" => ApprovalLeaderDriftAck,
     "approval.revision_cap_ack" => ApprovalRevisionCapAck,
+    "decision.opened" => DecisionOpened,
+    "approval.user_decision" => ApprovalUserDecision,
 }
 
 fn is_approval_kind(kind: &str) -> bool {
