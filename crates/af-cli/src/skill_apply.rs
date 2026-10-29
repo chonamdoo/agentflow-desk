@@ -433,29 +433,26 @@ fn desired_exports(
 }
 
 /// The ownership record `skill-exports.json`: `path → {sha256, name, hosts, stripped}`.
-/// The record's bytes (`None` = absent) and its `files` map.
-type Owned = (Option<Vec<u8>>, Map<String, Value>);
+/// The record's bytes (`None` = absent), its `files` map, and whether it
+/// did not read (then it is kept aside and nothing is owned: every copy it
+/// named is kept as not agent-flow's — never deleted; INV-9: no hand edit).
+type Owned = (Option<Vec<u8>>, Map<String, Value>, bool);
 
 fn read_owned(root: &Root) -> Result<Owned, (String, u8)> {
     let bytes = root
         .read(Path::new(EXPORTS))
         .map_err(|e| (format!("skill: {EXPORTS}: {e}"), 1))?;
-    let files = match &bytes {
-        None => Map::new(),
-        Some(b) => serde_json::from_slice::<Value>(b)
+    let files = bytes.as_ref().map(|b| {
+        serde_json::from_slice::<Value>(b)
             .ok()
             .filter(|v| v["schema"] == 1)
             .and_then(|v| v["files"].as_object().cloned())
-            .ok_or_else(|| {
-                (
-                    format!(
-                        "skill: {EXPORTS} does not read; `af install --recover` keeps it aside"
-                    ),
-                    2,
-                )
-            })?,
-    };
-    Ok((bytes, files))
+    });
+    Ok(match files {
+        None => (bytes, Map::new(), false),
+        Some(Some(files)) => (bytes, files, false),
+        Some(None) => (bytes, Map::new(), true),
+    })
 }
 
 struct ExportPlan {
@@ -654,14 +651,17 @@ fn exclude_with(existing: &[u8], dirs: &BTreeSet<String>) -> Result<Option<Vec<u
     let mut outside: Vec<&str> = Vec::new();
     let mut inside = false;
     let mut had = false;
-    for line in text.lines() {
-        if line == EXCLUDE_BEGIN {
+    // User lines are kept byte for byte (CRLF included).
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    for line in body.split('\n').filter(|_| !text.is_empty()) {
+        let bare = line.strip_suffix('\r').unwrap_or(line);
+        if bare == EXCLUDE_BEGIN {
             if inside {
                 return Err("info/exclude: nested agent-flow skill export block".into());
             }
             inside = true;
             had = true;
-        } else if line == EXCLUDE_END {
+        } else if bare == EXCLUDE_END {
             if !inside {
                 return Err(
                     "info/exclude: skill export end marker without its begin marker".into(),
@@ -783,7 +783,7 @@ pub fn run(verb: &Verb) -> Outcome {
     let team_bytes = read_decl(&r.root, TEAM)?;
     let local_bytes = read_decl(&r.root, LOCAL)?;
     let journal = txn::journal(&r.root, JOURNAL).map_err(|e| (format!("skill: {e}"), 1))?;
-    let (owned_bytes, owned) = read_owned(&r.root)?;
+    let (owned_bytes, owned, owned_corrupt) = read_owned(&r.root)?;
     let over = Overrides {
         team: team_bytes.clone(),
         skills_local: local_bytes.clone(),
@@ -1066,8 +1066,31 @@ pub fn run(verb: &Verb) -> Outcome {
             }
         }
         changes.extend(exports.changes.iter().cloned());
-        if exports.record != owned {
-            let bytes = if exports.record.is_empty() && owned_bytes.is_none() {
+        if owned_corrupt {
+            let mut k = 1;
+            while r
+                .root
+                .read(Path::new(&format!("{EXPORTS}.corrupt-{k}")))
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                k += 1;
+            }
+            warnings.push(finding(
+                "W-S3",
+                format!("{EXPORTS} did not read: kept as {EXPORTS}.corrupt-{k}; the copies it named are kept as not agent-flow's"),
+            ));
+            changes.push(Change {
+                path: format!("{EXPORTS}.corrupt-{k}"),
+                before: None,
+                after: owned_bytes.clone(),
+                mode: 0o600,
+                backup: false,
+            });
+        }
+        if exports.record != owned || owned_corrupt {
+            let bytes = if exports.record.is_empty() && (owned_bytes.is_none() || owned_corrupt) {
                 None
             } else {
                 Some(fsutil::json_bytes(
@@ -1324,6 +1347,13 @@ mod tests {
         );
         assert_eq!(exclude_with(user, &BTreeSet::new()).unwrap(), None);
         assert!(exclude_with(format!("{EXCLUDE_BEGIN}\n").as_bytes(), &dirs).is_err());
+        let crlf = b"a\r\nb\r\n";
+        let with = exclude_with(crlf, &dirs).unwrap().unwrap();
+        assert!(with.starts_with(crlf));
+        assert_eq!(
+            exclude_with(&with, &BTreeSet::new()).unwrap().unwrap(),
+            crlf
+        );
     }
 
     #[test]

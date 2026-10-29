@@ -473,8 +473,17 @@ def test_host_export_never_overwrites_user_or_team_payload(af_bin: Path, tmp_pat
     again = _json(_skill(rp, "apply"))
     assert edited.read_text("utf-8") == "# edited\n"
     assert {e["path"]: e["status"] for e in again["exports"]}[".claude/skills/tdd-core/SKILL.md"] == "skipped"
-    owned = json.loads((rp.common / "agent-flow" / "skill-exports.json").read_text("utf-8"))
+    record = rp.common / "agent-flow" / "skill-exports.json"
+    owned = json.loads(record.read_text("utf-8"))
     assert ".claude/skills/tdd-core/SKILL.md" not in owned["files"]
+    # An ownership record that does not read is kept aside: nothing is owned
+    # any more, so every copy is kept (never deleted, never hand-fixed).
+    copies = {p: p.read_bytes() for p in (rp.leader / ".claude" / "skills").rglob("SKILL.md")}
+    record.write_text("{damaged", encoding="utf-8")
+    damaged = _json(_skill(rp, "apply"))
+    assert (rp.common / "agent-flow" / "skill-exports.json.corrupt-1").read_text("utf-8") == "{damaged"
+    assert {p: p.read_bytes() for p in (rp.leader / ".claude" / "skills").rglob("SKILL.md")} == copies
+    assert "W-S3" in _codes(damaged["warnings"])
 
 
 def test_codex_team_implicit_policy_skips_af_export_and_warns(af_bin: Path, tmp_path: Path):
