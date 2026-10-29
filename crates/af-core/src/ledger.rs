@@ -243,6 +243,23 @@ fn seal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_float_that_a_lossy_parser_misreads_round_trips_byte_exact() {
+        // Stage P (2026-10-29): `0.39221920000000005` read back as
+        // `0.3922192000000001` made the seal-time re-read refuse its own
+        // record; the parser must round-trip exactly (§5 바이트 형식).
+        for f in [
+            0.39221920000000005_f64,
+            0.10949994800000001,
+            0.09462376300000001,
+            0.36618596400000003,
+        ] {
+            let line = canonical(&serde_json::json!({ "usd": f }));
+            let back: Value = serde_json::from_slice(&line).unwrap();
+            assert_eq!(canonical(&back), line, "{f} does not round-trip");
+        }
+    }
     use serde_json::json;
 
     const RUN: &str = "0192f3a4-5b6c-7000-8000-000000000001";
