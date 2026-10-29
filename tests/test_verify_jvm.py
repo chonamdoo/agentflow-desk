@@ -11,12 +11,20 @@ the pinned ``java -version`` under the same profile: a toolchain that dies
 reading outside the verify set is ``unavailable(toolchain_unreadable)``,
 never ``fail``.
 
+The run Gradle home is provisioned only from the declaration (§32.x
+``feat/1a-gradle-home-provision``): ``wrapper_dists`` complete installs are
+mirrored read-only (a real ``<dist>/<hash>/`` with the ``.ok`` marker and a
+symlink to the unpacked distribution), and ``init_scripts`` are pinned at
+``start`` (bundle copies + stack pin digests) and copied byte-exact into
+``init.d/`` before every verify.
+
 The black-box guards use fake toolchains (a shell-script ``java``); the last
 guard runs a real JDK + Gradle gate only when this host carries them.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -27,6 +35,7 @@ import pytest
 
 import decl_helpers as dh
 import install_helpers as ih
+import start_helpers as sh
 import verify_helpers as vh
 
 FAKE_JAVA = r'''#!/bin/sh
@@ -339,9 +348,23 @@ def test_java_and_android_sdk_are_explicit_directory_pins_checked_like_executabl
     ("{ro_dep_cache: [a]}", False),
     ("{ro_dep_cache: /x, home: /y}", False),
     ("true", False),
+    # §32.x feat/1a-gradle-home-provision: the wrapper distributions and the init scripts.
+    ("{wrapper_dists: ~/.gradle/wrapper/dists}", True),
+    ("{wrapper_dists: /opt/gradle-dists, ro_dep_cache: /var/cache/g}", True),
+    ("{init_scripts: [~/.gradle/init.d/mirror.gradle.kts, /etc/gradle/init.gradle]}", True),
+    ("{init_scripts: []}", True),
+    ("{wrapper_dists: relative/dists}", False),
+    ("{wrapper_dists: [/a]}", False),
+    ("{init_scripts: /a/mirror.gradle}", False),
+    ("{init_scripts: [relative/mirror.gradle]}", False),
+    ("{init_scripts: [/a/../mirror.gradle]}", False),
+    ("{init_scripts: [/a/mirror.txt]}", False),
+    ("{init_scripts: [/a/mirror.gradle, /b/mirror.gradle]}", False),
+    ("{init_scripts: [/a/agent-flow-verify.gradle]}", False),
+    ("{init_scripts: [7]}", False),
 ])
 def test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path(af_bin, tmp_path: Path, gradle, accepted):
-    """원장 #300 — 유지(profile YAML은 모든 층이 닫혀 있다) / 설계 §32.x `feat/1a-jvm-android-verify`: `provision.gradle`은 키 `ro_dep_cache`(절대 경로 또는 `~/…`, `..` 없음)만 갖는 mapping이다."""
+    """원장 #300 — 유지(profile YAML은 모든 층이 닫혀 있다) / 설계 §32.x `feat/1a-jvm-android-verify`·`feat/1a-gradle-home-provision`: `provision.gradle`은 키 `ro_dep_cache`·`wrapper_dists`(절대 경로 또는 `~/…`, `..` 없음)·`init_scripts`(그런 경로의 목록, basename은 `.gradle`/`.gradle.kts`, 서로 다르고 제어기 스크립트 이름이 아님)만 갖는 mapping이다."""
     path = dh.write(tmp_path / "probe.yaml", f"id: probe\ngates: []\nprovision:\n  gradle: {gradle}\n")
     result = dh.check(af_bin, "profile", path)
     if accepted:
@@ -350,20 +373,312 @@ def test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path(af_b
         assert result.returncode != 0 and "provision.gradle" in (result.stdout + result.stderr), result
 
 
+# --- the run Gradle home provisioning (§32.x feat/1a-gradle-home-provision) ------------------------
+
+# A gate that reports what the run Gradle home holds: its init.d (names and bytes), the mirrored
+# wrapper distribution, and whether the gate can read / write through the mirror; it then plants
+# files a later verify must not run.
+HOME_GATE = vh.gate_script(r"""
+import json, os, pathlib
+
+home = pathlib.Path(os.environ['GRADLE_USER_HOME'])
+init = home / 'init.d'
+seen = {'init': {p.name: p.read_bytes().hex() for p in sorted(init.iterdir())} if init.is_dir() else None}
+dists = home / 'wrapper' / 'dists'
+def listing(root):
+    out = []
+    for at, dirs, names in os.walk(root):  # never descends into a symlinked directory
+        out.extend(os.path.relpath(os.path.join(at, n), root) for n in dirs + names)
+    return sorted(out)
+seen['dists'] = listing(dists) if dists.is_dir() else None
+for rel in open('hash-dirs.txt').read().split() if os.path.exists('hash-dirs.txt') else []:
+    hashed = dists / rel
+    marker = hashed / 'gradle-9.9' / 'lib' / 'marker.txt'
+    entry = {'ok_marker': (hashed / 'gradle-9.9-bin.zip.ok').is_file(),
+             'is_link': (hashed / 'gradle-9.9').is_symlink()}
+    try:
+        entry['marker'] = marker.read_text()
+    except OSError:
+        entry['marker'] = None
+    try:
+        (hashed / 'gradle-9.9-bin.zip.lck').write_text('')
+        entry['lock_writable'] = True
+    except OSError:
+        entry['lock_writable'] = False
+    try:
+        with open(marker, 'a') as handle:
+            handle.write('tampered')
+        entry['dist_writable'] = True
+    except OSError:
+        entry['dist_writable'] = False
+    try:
+        (hashed / 'gradle-9.9' / 'planted.txt').write_text('x')
+        entry['dist_dir_writable'] = True
+    except OSError:
+        entry['dist_dir_writable'] = False
+    seen[rel] = entry
+print('HOME=' + json.dumps(seen, sort_keys=True))
+# Plant what a later verify must not run or see.
+if init.is_dir():
+    (init / 'planted.gradle').write_text('throw new GradleException("planted")\n')
+    for p in init.iterdir():
+        if p.name != 'planted.gradle':
+            p.write_text('// overwritten by a gate\n')
+(home / 'init.gradle').write_text('throw new GradleException("planted")\n')
+if dists.is_dir():
+    (dists / 'gradle-6.6-bin').mkdir(exist_ok=True)
+raise SystemExit(0)
+""")
+
+
+def _home_seen(rec: dict) -> dict:
+    out = vh.gate_of(rec, "test")["stdout"]
+    return json.loads(out.split("HOME=", 1)[1].splitlines()[0])
+
+
+def wrapper_hash(url: str) -> str:
+    """The Gradle wrapper's distribution directory name for ``url`` (``PathAssembler``: MD5, base 36)."""
+    n = int(hashlib.md5(url.encode()).hexdigest(), 16)
+    digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    out = ""
+    while n:
+        n, r = divmod(n, 36)
+        out = digits[r] + out
+    return out or "0"
+
+
+DIST_URL = "https://services.gradle.org/distributions/gradle-9.9-bin.zip"
+
+
+def wrapper_properties(url: str = DIST_URL) -> str:
+    return ("distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\n"
+            f"distributionUrl={url.replace(':', chr(92) + ':', 1)}\n"
+            "zipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n")
+
+
+def fake_dists(root: Path, url: str = DIST_URL) -> dict[str, Path]:
+    """A user ``wrapper/dists``: one complete install of ``url``, one incomplete (no ``.ok``) and a symlinked entry."""
+    done = root / "gradle-9.9-bin" / wrapper_hash(url)
+    (done / "gradle-9.9" / "lib").mkdir(parents=True)
+    (done / "gradle-9.9" / "lib" / "marker.txt").write_text("dist\n")
+    (done / "gradle-9.9-bin.zip.ok").write_text("")
+    (done / "gradle-9.9-bin.zip.lck").write_text("")
+    half = root / "gradle-9.9-bin" / "halfdone"
+    (half / "gradle-9.9").mkdir(parents=True)
+    elsewhere = root.parent / "elsewhere-dist"
+    (elsewhere / "gradle-9.9").mkdir(parents=True)
+    (elsewhere / "gradle-9.9-bin.zip.ok").write_text("")
+    (root / "gradle-9.9-bin" / "linked").symlink_to(elsewhere)
+    return {"done": done, "half": half}
+
+
+def _tree(root: Path) -> dict[str, bytes | None]:
+    return {str(p.relative_to(root)): (p.read_bytes() if p.is_file() and not p.is_symlink() else None)
+            for p in sorted(root.rglob("*"))}
+
+
+def test_declared_wrapper_dists_are_mirrored_read_only_into_the_run_gradle_home(af_bin, tmp_path: Path):
+    """원장 #320 — 유지(gate runtime은 install pin·선언 경로만) / 설계 §32.x `feat/1a-gradle-home-provision`: `provision.gradle.wrapper_dists`의 완료된 설치(`*.zip.ok`가 있는 `<dist>/<hash>/`)만 run Gradle 홈 `wrapper/dists`에 실제 디렉터리 + 빈 `.ok` + 압축 해제 디렉터리 symlink로 비춘다 — gate는 배포본을 읽고 `.lck`를 만들 수 있지만 배포본(사용자 원본)에는 쓸 수 없고, 원본 트리는 바이트 그대로이며, gate가 남긴 것은 다음 verify 전에 지워진다."""
+    jdk = fake_jdk(tmp_path / "jdk")
+    home = tmp_path / "run" / "home"
+    dists = home / ".gradle" / "wrapper" / "dists"
+    made = fake_dists(dists)
+    before = _tree(dists)
+    done_rel = f"gradle-9.9-bin/{made['done'].name}"
+    files = {"gate.py": HOME_GATE, "hash-dirs.txt": f"{done_rel}\ngradle-9.9-bin/halfdone\n",
+             "gradle/wrapper/gradle-wrapper.properties": wrapper_properties()}
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])], files=files,
+                        gradle={"wrapper_dists": "~/.gradle/wrapper/dists"},
+                        install_args=("--toolchain", f"java={jdk}"))
+    vh.work(rp, body, {"a.txt": "a\n"})
+    vh.cont(rp, body)
+    rec = vh.receipt(rp, body)
+    assert _final(rp, body)["result"] == "green", rec
+    seen = _home_seen(rec)
+    # The complete install only (no `.lck`, no incomplete or symlinked entry); the distribution is a symlink.
+    assert seen["dists"] == ["gradle-9.9-bin", done_rel, f"{done_rel}/gradle-9.9", f"{done_rel}/gradle-9.9-bin.zip.ok"], seen
+    entry = seen[done_rel]
+    assert entry == {"ok_marker": True, "is_link": True, "marker": "dist\n", "lock_writable": True,
+                     "dist_writable": False, "dist_dir_writable": False}, entry
+    assert seen["gradle-9.9-bin/halfdone"]["ok_marker"] is False
+    assert _tree(dists) == before
+    gradle = rec["provisioning"]["gradle"]
+    assert gradle["wrapper_dists"] == str(dists.resolve())
+    assert gradle["wrapper"] == {"dist": done_rel, "available": True}
+    assert str(dists.resolve()) in gradle["read_dirs"]
+
+    # The next verify rebuilds the mirror: what the gate planted there is gone.
+    vh.work(rp, body, {"b.txt": "b\n"})
+    vh.cont(rp, body)
+    again = _home_seen(vh.receipt(rp, body))
+    assert again["dists"] == seen["dists"]
+    assert _tree(dists) == before
+
+
+@pytest.mark.parametrize(("case", "detail"), [
+    ("dist_missing", "wrapper_dist_missing"),
+    ("dists_missing", "wrapper_dists_missing"),
+    ("dists_is_home", "wrapper_dists_refused"),
+])
+def test_a_wrapper_distribution_the_declaration_lacks_is_unavailable_not_fail(af_bin, tmp_path: Path, case, detail):
+    """원장 #382 — 유지(시작할 수 없는 필수 gate는 `unavailable` → `blocked`) / 설계 §32.x `feat/1a-gradle-home-provision`: checkout의 `gradle-wrapper.properties`가 가리키는 배포본(`<dist>/<MD5 base36>`)이 선언된 `wrapper_dists`에 없거나, `wrapper_dists`가 없거나 HOME 자체면 provisioning `failed` → gate 전부 `unavailable(provisioning_failed)` → `blocked(gate_unavailable)` — 내려받기를 시도하다 죽는 `fail`(rework)이 되지 않는다."""
+    jdk = fake_jdk(tmp_path / "jdk")
+    home = tmp_path / "run" / "home"
+    dists = home / ".gradle" / "wrapper" / "dists"
+    fake_dists(dists)
+    url = DIST_URL.replace("9.9", "9.8") if case == "dist_missing" else DIST_URL
+    declared = {"dist_missing": "~/.gradle/wrapper/dists", "dists_missing": "~/no-dists", "dists_is_home": str(home)}
+    files = {"gate.py": HOME_GATE, "gradle/wrapper/gradle-wrapper.properties": wrapper_properties(url)}
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])], files=files,
+                        gradle={"wrapper_dists": declared[case]}, install_args=("--toolchain", f"java={jdk}"))
+    vh.work(rp, body, {"a.txt": "a\n"})
+    result = vh.cont(rp, body)
+    assert vh.decision(result) == {"decision": "blocked", "reason": "gate_unavailable"}, result.stdout
+    rec = vh.receipt(rp, body)
+    assert (rec["provisioning"]["result"], rec["provisioning"]["detail"]) == ("failed", detail), rec
+    gate = vh.gate_of(rec, "test")
+    assert (gate["outcome"], gate["reason"], gate["exit_code"]) == ("unavailable", "provisioning_failed", None)
+    assert vh.consuming(rp, body) == []
+    if case == "dist_missing":
+        # Environment action (the user installs that distribution): the same run resumes.
+        hashed = dists / "gradle-9.8-bin" / wrapper_hash(url)
+        (hashed / "gradle-9.8" / "lib").mkdir(parents=True)
+        (hashed / "gradle-9.8-bin.zip.ok").write_text("")
+        vh.cont(rp, body)
+        assert _final(rp, body)["result"] == "green", vh.receipt(rp, body)
+        assert vh.consuming(rp, body) == []
+
+
+MIRROR_SCRIPT = "// a repository mirror (user-approved)\nallprojects { repositories { maven { url = uri('https://mirror.invalid/m2/') } } }\n"
+
+
+def _stack_pin(rp, body) -> dict:
+    [stack] = sh.one(rp, body["run"], "bundle.pinned")["profile"]["stacks"]
+    return stack
+
+
+def test_init_scripts_are_pinned_at_start_and_copied_byte_exact_into_each_verify(af_bin, tmp_path: Path):
+    """원장 #224 — 유지(run은 pin한 정의로만 재개, 최신 원본으로 대체하지 않음) / 설계 §32.x `feat/1a-gradle-home-provision`: `provision.gradle.init_scripts[]`는 `start`가 바이트를 읽어 bundle 사본과 스택 pin `gradle_init[{source, name, sha256}]`으로 고정하고, 매 verify 전 run Gradle 홈 `init.d/`는 제어기 스크립트 + pin된 사본(바이트 그대로)뿐이다 — `start` 뒤 사용자 원본의 변경도, 앞 verify의 gate가 남긴 init script도 실행되지 않는다."""
+    jdk = fake_jdk(tmp_path / "jdk")
+    home = tmp_path / "run" / "home"
+    user_init = home / ".gradle" / "init.d" / "mirror.gradle.kts"
+    user_init.parent.mkdir(parents=True)
+    user_init.write_text(MIRROR_SCRIPT)
+    other = tmp_path / "team-gradle" / "extra.gradle"
+    other.parent.mkdir()
+    other.write_bytes(b"// extra\r\nprintln 'x'\n")
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])],
+                        files={"gate.py": HOME_GATE},
+                        gradle={"init_scripts": ["~/.gradle/init.d/mirror.gradle.kts", str(other)]},
+                        install_args=("--toolchain", f"java={jdk}"))
+    stack = _stack_pin(rp, body)
+    assert stack["gradle_init"] == [
+        {"source": "~/.gradle/init.d/mirror.gradle.kts", "name": "mirror.gradle.kts",
+         "sha256": hashlib.sha256(MIRROR_SCRIPT.encode()).hexdigest()},
+        {"source": str(other), "name": "extra.gradle", "sha256": hashlib.sha256(other.read_bytes()).hexdigest()},
+    ]
+    copy = vh.run_dir(rp, body) / "bundle" / f"gradle-init.{stack['id']}.mirror.gradle.kts"
+    assert copy.read_text() == MIRROR_SCRIPT
+    # The user edits the original after start: this run never picks it up.
+    user_init.write_text("throw new GradleException('edited after start')\n")
+    for sha_files in ({"a.txt": "a\n"}, {"b.txt": "b\n"}):
+        vh.work(rp, body, sha_files)
+        vh.cont(rp, body)
+        rec = vh.receipt(rp, body)
+        assert _final(rp, body)["result"] == "green", rec
+        init = {k: bytes.fromhex(v) for k, v in _home_seen(rec)["init"].items()}
+        assert sorted(init) == ["agent-flow-verify.gradle", "extra.gradle", "mirror.gradle.kts"], sorted(init)
+        assert init["mirror.gradle.kts"] == MIRROR_SCRIPT.encode()
+        assert init["extra.gradle"] == other.read_bytes()
+
+
+def test_a_stack_without_init_scripts_has_no_gradle_init_pin(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.x `feat/1a-gradle-home-provision`: init script를 선언하지 않은 스택의 pin에는 `gradle_init` 키가 없다(기존 pin 바이트 그대로)."""
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "-c", "pass"])])
+    assert "gradle_init" not in _stack_pin(rp, body)
+    rp2, body2 = vh.setup(af_bin, tmp_path / "run2", [vh.gate("test", ["python3", "-c", "pass"])], gradle={})
+    assert "gradle_init" not in _stack_pin(rp2, body2)
+
+
+@pytest.mark.parametrize("damage", ["changed", "missing"])
+def test_a_changed_init_script_bundle_copy_is_never_run(af_bin, tmp_path: Path, damage):
+    """원장 #224 — 유지(bundle 복사본 불일치는 blocked) / 설계 §32.x `feat/1a-gradle-home-provision`: pin과 다른(또는 없는) init script 사본은 profile 사본 손상과 같은 번들 무결성 경로 — `bundle.observed{state}` → `blocked(bundle_invalid)`, verify 결과 0(gate 실행 0)."""
+    jdk = fake_jdk(tmp_path / "jdk")
+    script = tmp_path / "user-init" / "mirror.gradle"
+    script.parent.mkdir()
+    script.write_text(MIRROR_SCRIPT)
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])],
+                        files={"gate.py": HOME_GATE}, gradle={"init_scripts": [str(script)]},
+                        install_args=("--toolchain", f"java={jdk}"))
+    copy = vh.run_dir(rp, body) / "bundle" / f"gradle-init.{_stack_pin(rp, body)['id']}.mirror.gradle"
+    assert copy.is_file()
+    if damage == "changed":
+        copy.write_text("throw new GradleException('tampered')\n")
+    else:
+        copy.unlink()
+    vh.work(rp, body, {"a.txt": "a\n"})
+    result = vh.cont(rp, body)
+    assert vh.decision(result) == {"decision": "blocked", "reason": "bundle_invalid"}, result.stdout
+    observed = vh.of_type(rp, body, "bundle.observed")
+    assert observed and observed[-1]["payload"]["state"] == ("mismatch" if damage == "changed" else "missing")
+    assert vh.results(rp, body) == []
+
+
+@pytest.mark.parametrize("case", ["missing", "directory", "in_leader", "secret", "too_large", "not_utf8"])
+def test_start_refuses_an_init_script_it_cannot_pin(af_bin, tmp_path: Path, case):
+    """원장 해당 없음 — 설계 §32.x `feat/1a-gradle-home-provision`, §5·§13(d): init script는 verify 안에서 실행되는 코드라 `start`가 pin할 수 없으면(없음·정규 파일 아님·에이전트가 쓸 수 있는 leader 안·비밀 모양·64 KiB 초과·비 UTF-8) run을 만들지 않는다(rc 2, 비밀이면 code `secret_shaped`이고 본문을 내보내지 않는다)."""
+    run_root = tmp_path / "run"
+    user = tmp_path / "user-init"
+    user.mkdir()
+    secret = "ghp_" + "a1B2c3D4e5" * 4
+    target = {
+        "missing": user / "absent.gradle",
+        "directory": user / "dir.gradle",
+        "in_leader": run_root / "leader" / "tools" / "mirror.gradle",
+        "secret": user / "secret.gradle",
+        "too_large": user / "large.gradle",
+        "not_utf8": user / "latin.gradle",
+    }[case]
+    if case == "directory":
+        target.mkdir()
+    elif case == "secret":
+        target.write_text(f"// token\ndef token = '{secret}'\n")
+    elif case == "too_large":
+        target.write_text("// x\n" * (70 * 1024 // 5))
+    elif case == "not_utf8":
+        target.write_bytes(b"// caf\xe9\n")
+    files = {"tools/mirror.gradle": MIRROR_SCRIPT} if case == "in_leader" else {}
+    rp = sh.setup(af_bin, run_root, files=files)
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
+             vh.profile_yaml([vh.gate("test", ["python3", "-c", "pass"])], gradle={"init_scripts": [str(target)]}))
+    result = sh.start(rp, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp)))
+    body = sh.refused(result)
+    out = result.stdout + result.stderr
+    assert "provision.gradle.init_scripts[0]" in out, out
+    if case == "secret":
+        assert body["refused"] == "secret_shaped" and secret not in out
+    else:
+        assert body["refused"] == "provision_gradle", body
+    assert not (rp.common / "agent-flow" / "runs").exists() or not any((rp.common / "agent-flow" / "runs").iterdir())
+
+
 # --- opt-in: the real JDK, Android SDK and Gradle caches of this host ------------------------------
 
 REAL_JDK = Path("/usr/lib/jvm/java-21-openjdk-amd64")
 REAL_SDK = Path("/opt/android-sdk")
 REAL_CACHES = Path("/root/.gradle/caches")
-REAL_DISTS = Path("/root/.gradle/wrapper/dists/gradle-9.0.0-bin")
+REAL_DISTS = Path("/root/.gradle/wrapper/dists")
+REAL_DIST = REAL_DISTS / "gradle-9.0.0-bin"
+# The user's repository-mirror init script: the RO cache entries are keyed to that mirror.
+REAL_MIRROR_INIT = Path("/root/.gradle/init.d/cskill-maven-mirror.gradle.kts")
 HOST_GRADLE = Path("/opt/gradle/bin/gradle")
-MIRROR = "https://maven-central.storage-download.googleapis.com/maven2/"
 
 
 def _real_jvm_host() -> str | None:
     if os.environ.get("AF_REAL_JVM") == "0":
         return "AF_REAL_JVM=0"
-    for need in (REAL_JDK / "bin" / "java", REAL_SDK, REAL_CACHES / "modules-2", REAL_DISTS, HOST_GRADLE):
+    for need in (REAL_JDK / "bin" / "java", REAL_SDK, REAL_CACHES / "modules-2", REAL_DIST, REAL_MIRROR_INIT,
+                 HOST_GRADLE):
         if not need.exists():
             return f"{need} is not on this host"
     jars = list((REAL_CACHES / "modules-2" / "files-2.1" / "junit" / "junit" / "4.13.2").rglob("*.jar"))
@@ -373,7 +688,7 @@ def _real_jvm_host() -> str | None:
 
 
 def test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile(af_bin, tmp_path: Path):
-    """원장 해당 없음 — 설계 §21 L8 실측, §32.x `feat/1a-jvm-android-verify` opt-in 검사: 이 호스트에 실제 JDK(`/etc/java-21-openjdk` symlink)·Android SDK·`~/.gradle/caches`·wrapper 배포본이 있으면 실제 `./gradlew --offline test`(JUnit 4, 의존성은 RO 캐시) gate가 verify profile 안에서 `green`이고 checkout bracket이 깨지지 않는다(없으면 skip). wrapper 배포본은 provisioning 후속이라 테스트가 run Gradle 홈에 미리 넣는다."""
+    """원장 해당 없음 — 설계 §21 L8 실측, §32.x `feat/1a-jvm-android-verify`·`feat/1a-gradle-home-provision` opt-in 검사: 이 호스트에 실제 JDK(`/etc/java-21-openjdk` symlink)·Android SDK·`~/.gradle/caches`·wrapper 배포본·미러 init script가 있으면 실제 `./gradlew --offline test`(JUnit 4, `mavenCentral()`, 의존성은 RO 캐시) gate가 verify profile 안에서 `green`이고 checkout bracket이 깨지지 않는다(없으면 skip). run Gradle 홈은 선언된 provisioning(`wrapper_dists`·`init_scripts`)만으로 채워진다 — 테스트는 아무것도 미리 넣지 않고, 사용자 `~/.gradle`은 바뀌지 않는다."""
     why = _real_jvm_host()
     if why:
         pytest.skip(why)
@@ -390,7 +705,7 @@ def test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile(af_bi
     files = {
         "settings.gradle": "rootProject.name = 'tiny'\n",
         "build.gradle": "plugins { id 'java' }\n"
-                        f"repositories {{ maven {{ url = uri('{MIRROR}') }} }}\n"
+                        "repositories { mavenCentral() }\n"
                         "dependencies { testImplementation 'junit:junit:4.13.2' }\n",
         "src/main/java/a/A.java": "package a; public class A { public static int one() { return 1; } }\n",
         "src/test/java/a/ATest.java": "package a; public class ATest { @org.junit.Test public void one() "
@@ -399,7 +714,10 @@ def test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile(af_bi
     for rel in ("gradlew", "gradle/wrapper/gradle-wrapper.properties"):
         files[rel] = (gen / rel).read_text()
     gates = [vh.gate("test", ["./gradlew", "--offline", "-q", "test"], timeout_s=600)]
-    rp, body = vh.setup(af_bin, tmp_path / "run", gates, files=files, gradle={"ro_dep_cache": str(REAL_CACHES)},
+    stamp = {p: p.stat().st_mtime_ns for p in (REAL_DIST, *REAL_DIST.iterdir(), REAL_MIRROR_INIT)}
+    gradle = {"ro_dep_cache": str(REAL_CACHES), "wrapper_dists": str(REAL_DISTS),
+              "init_scripts": [str(REAL_MIRROR_INIT)]}
+    rp, body = vh.setup(af_bin, tmp_path / "run", gates, files=files, gradle=gradle,
                         install_args=("--toolchain", f"java={REAL_JDK}", "--toolchain", f"android-sdk={REAL_SDK}"))
     java = ih.kit_json(rp.leader)["toolchain"]["java"]
     assert "/etc/java-21-openjdk" in java["read_dirs"], java
@@ -409,15 +727,6 @@ def test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile(af_bi
     shutil.copy2(gen / "gradle" / "wrapper" / "gradle-wrapper.jar", root / "gradle" / "wrapper" / "gradle-wrapper.jar")
     (root / "gradlew").chmod(0o755)
     rp.git("add", "-A", "-f", "--", "gradle", "gradlew", cwd=root)
-    # The wrapper distribution in the run's Gradle home (provisioning is a follow-up).
-    dists = rp.common / "agent-flow" / "cache" / body["run"] / "gradle-home" / "wrapper" / "dists" / REAL_DISTS.name
-    dists.mkdir(parents=True)
-    for hashed in REAL_DISTS.iterdir():
-        (dists / hashed.name).mkdir()
-        # Hard links for the unpacked distribution (read only); own copies of the marker files.
-        subprocess.run(["cp", "-al", str(hashed / "gradle-9.0.0"), str(dists / hashed.name / "gradle-9.0.0")],
-                       check=True)
-        shutil.copy2(hashed / "gradle-9.0.0-bin.zip.ok", dists / hashed.name / "gradle-9.0.0-bin.zip.ok")
     head = vh.work(rp, body, {"README.md": "tiny\n"})
     vh.cont(rp, body, timeout=900)
     final = _final(rp, body)
@@ -425,3 +734,7 @@ def test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile(af_bi
     assert (final["sha"], final["result"]) == (head, "green"), json.dumps(rec, indent=1)[-4000:]
     assert rec["toolchain_probe"]["result"] == "ok"
     assert vh.gate_of(rec, "test")["exit_code"] == 0
+    assert rec["provisioning"]["gradle"]["wrapper"]["available"] is True
+    # The user's Gradle home is untouched (no lock, no marker, no install written there).
+    assert {p: p.stat().st_mtime_ns for p in stamp} == stamp
+    assert sorted(p.name for p in REAL_DIST.iterdir()) == sorted(p.name for p in stamp if p.parent == REAL_DIST)
