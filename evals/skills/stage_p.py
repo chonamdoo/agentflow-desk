@@ -74,8 +74,9 @@ def main() -> int:
     if results_path.exists():
         for line in results_path.read_text(encoding="utf-8").splitlines():
             r = json.loads(line)
-            done.add((r["task"], r["stratum"], r["arm"]))
-            acc.charge(r["usd"])
+            acc.charge(r["usd"])  # every attempt's spend, provider errors included
+            if not r.get("extra", {}).get("provider_error"):
+                done.add((r["task"], r["stratum"], r["arm"]))
     host = claude_host.ClaudeHost(MODEL, run_cap_usd=8, wall_minutes=45, log_dir=a.out / "logs")
     if host.version != HOST_VERSION:
         print(f"host {host.version} is not the pinned {HOST_VERSION}", file=sys.stderr)
@@ -88,25 +89,28 @@ def main() -> int:
     gate, sink_lock = Reserving(acc), threading.Lock()
 
     def one(entry):
+        """Every attempt reserves budget, and every attempt's line (provider
+        errors included) is written, so a resume re-charges all spend
+        (Codex review P1·P2); a provider-failed attempt is retried at most
+        twice and never counted as the entry's result."""
         task, stratum, arm = entry
-        if not gate.try_launch():
-            return None
-        result = None
-        try:
-            for attempt in range(budget.MAX_PROVIDER_RETRIES + 1):
+        for attempt in range(budget.MAX_PROVIDER_RETRIES + 1):
+            if not gate.try_launch():
+                return None
+            result = None
+            try:
                 result = runner.run_one(host, task, stratum, arm, af_bin=a.af, pins=pins)
-                if not result.extra.get("provider_error") or not budget.Accountant.retry_provider_error(attempt):
-                    break
-                with gate.lock:  # the retried attempt's spend still counts
-                    acc.charge(result.usd)
-        finally:
-            gate.settle(result.usd if result is not None else None)
-        with sink_lock, results_path.open("a", encoding="utf-8") as sink:
-            sink.write(json.dumps(asdict(result), sort_keys=True) + "\n")
-        print(f"{task} {stratum} {arm}: success={result.success} rules={sum(result.rules.values())}/"
-              f"{len(result.rules)} completed={result.completed} usd={result.usd} total={acc.total:.2f}",
-              flush=True)
-        return result
+            finally:
+                gate.settle(result.usd if result is not None else None)
+            row = {**asdict(result), "attempt": attempt}
+            with sink_lock, results_path.open("a", encoding="utf-8") as sink:
+                sink.write(json.dumps(row, sort_keys=True) + "\n")
+            print(f"{task} {stratum} {arm}#{attempt}: success={result.success} rules={sum(result.rules.values())}/"
+                  f"{len(result.rules)} completed={result.completed} usd={result.usd} total={acc.total:.2f}",
+                  flush=True)
+            if not result.extra.get("provider_error"):
+                return result
+        return None
 
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
         list(pool.map(one, todo))

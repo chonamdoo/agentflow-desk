@@ -63,7 +63,7 @@ def _profile(stack: str) -> str:
             f"gates:\n  - id: test\n    command: {command}\n    required: true\n    timeout_s: 300\n")
 
 
-def _skill_bytes(task_skill: Path, arm: str) -> dict[str, bytes]:
+def _skill_bytes(task_skill: Path, arm: str, reference: Path | None = None) -> dict[str, bytes]:
     """The skill directory's files as the arm hands them over. `pointer`
     (Stage P, emulated): the attached SKILL.md is the frontmatter plus one
     pointer line; the full skill sits where nothing attaches it (§17)."""
@@ -74,8 +74,18 @@ def _skill_bytes(task_skill: Path, arm: str) -> dict[str, bytes]:
     text = files["SKILL.md"].decode("utf-8")
     front = text.split("---", 2)
     head = f"---{front[1]}---\n" if len(front) == 3 and not front[0].strip() else ""
-    return {"SKILL.md": (head + f"\nThe full rules are in `.agent-flow/reference/{SKILL_NAME}/SKILL.md` "
+    # An absolute path: the agent works in the integration workspace, where
+    # the leader's untracked reference copy is not (Codex review P2).
+    return {"SKILL.md": (head + f"\nThe full rules are in `{reference}/SKILL.md` "
                          "(and the files beside it): read them in full before you plan.\n").encode("utf-8")}
+
+
+def host_pytest() -> str | None:
+    """The pytest of the host python3 (§17 Stage P 실행 규약: the same in
+    every arm — agents and the gate run the repo's pytest tests with it)."""
+    out = subprocess.run(["/usr/bin/python3", "-c", "import pytest; print(pytest.__version__)"],
+                         capture_output=True, text=True, env={"PATH": "/usr/bin:/bin"})
+    return out.stdout.strip() if out.returncode == 0 else None
 
 
 def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path) -> tuple[Path, Path, dict]:
@@ -98,7 +108,9 @@ def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path)
     _git(repo, "config", "user.email", IDENTITY[1], home=home)
     _git(repo, "add", "-A", home=home)
     _git(repo, "commit", "-q", "-m", "task", home=home)
-    facts: dict = {"stack": stack}
+    facts: dict = {"stack": stack, "host_pytest": host_pytest()}
+    if stack == "python" and facts["host_pytest"] is None:
+        raise RuntimeError("the host python3 has no pytest (§17 Stage P 실행 규약)")
     if arm == "native":
         for rel, data in _skill_bytes(source / "skill", arm).items():
             target = repo / ".claude" / "skills" / SKILL_NAME / rel  # untracked: the host's own location
@@ -116,11 +128,12 @@ def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path)
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C"}
     subprocess.run([str(af_bin), "install"], cwd=repo, env=env, capture_output=True, text=True, check=True)
     local = repo / ".agent-flow" / "local-skills" / SKILL_NAME
-    for rel, data in _skill_bytes(source / "skill", arm).items():
+    reference = (repo / ".agent-flow" / "reference" / SKILL_NAME).resolve()
+    for rel, data in _skill_bytes(source / "skill", arm, reference).items():
         (local / rel).parent.mkdir(parents=True, exist_ok=True)
         (local / rel).write_bytes(data)
     if arm == "pointer":
-        shutil.copytree(source / "skill", repo / ".agent-flow" / "reference" / SKILL_NAME)
+        shutil.copytree(source / "skill", reference)
     (repo / ".agent-flow" / "skills.local.yaml").write_text(
         f"skills:\n  - name: {SKILL_NAME}\n    source: path\n    path: .agent-flow/local-skills/{SKILL_NAME}\n"
         f"attach:\n  core-stage1@1:\n    plan: [{SKILL_NAME}]\n    work: [{SKILL_NAME}]\n", encoding="utf-8")
@@ -244,11 +257,17 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
         work_steps = [i for i, s in enumerate(steps) if s[0] != "compact"]
         usd, tokens, compactions, session, observed, used = [], [], 0, None, {}, 0
         cap = getattr(host, "max_turns", None)
+        usd_cap = getattr(host, "run_cap_usd", None)  # one cap for all segments of the run (Codex review P1)
+        spent = lambda: sum(v for v in usd if v is not None)  # noqa: E731
         deadline = started + host.wall_minutes * 60 if hasattr(host, "wall_minutes") else None
         left = lambda: None if deadline is None else max(1.0, deadline - time.monotonic())  # noqa: E731
         for i, step in enumerate(steps):
+            budget_left = None if usd_cap is None else usd_cap - spent()
+            if budget_left is not None and (budget_left <= 0 or None in usd):
+                break  # the run cap is spent, or a segment's spend is unobserved: no further call
             if step[0] == "compact":
-                out = host.compact(session, home, checkout, wall_s=left(), log=f"{task}-{stratum}-{arm}-{i}")
+                out = host.compact(session, home, checkout, wall_s=left(), budget_usd=budget_left,
+                                   log=f"{task}-{stratum}-{arm}-{i}")
                 compactions += bool(out.get("compacted"))
                 usd.append(out.get("usd"))
                 tokens.append(out.get("tokens"))
@@ -260,7 +279,7 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
             observed = host.run(task, arm, home, checkout, split, task_text=text, facts=facts,
                                 resume=session if kind == "resume" else None, max_turns=turns,
                                 take_over=kind == "new_session", last=i == work_steps[-1],
-                                wall_s=left(), log=f"{task}-{stratum}-{arm}-{i}")
+                                wall_s=left(), budget_usd=budget_left, log=f"{task}-{stratum}-{arm}-{i}")
             used += int(observed.get("num_turns") or turns or 0)
             session = observed.get("session_id")
             usd.append(observed.get("usd"))
@@ -272,7 +291,7 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
         verdict = oracle.judge(task, checkout, split)
         observed = {**observed, "treatment_digest": facts.get("treatment_digest")}
         drift = manifest.drift(pins, observed, arm=arm) if pins else []
-        extra = {"treatment_digest": facts.get("treatment_digest"), "turns": used,
+        extra = {"treatment_digest": facts.get("treatment_digest"), "turns": used, "host_pytest": facts["host_pytest"],
                  "subtype": observed.get("subtype"), "provider_error": bool(observed.get("provider_error"))}
         if arm in ("on", "pointer"):
             types = [r.get("type") for r in ledger(Path(facts["leader"]), facts["run"])]

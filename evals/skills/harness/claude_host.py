@@ -85,22 +85,25 @@ class ClaudeHost:
                                                      "cache_read_input_tokens", "output_tokens"))
 
     def compact(self, session: str | None, home: Path, checkout: Path, *, cwd: Path | None = None,
-                wall_s: float | None = None, log: str | None = None) -> dict:
+                wall_s: float | None = None, budget_usd: float | None = None, log: str | None = None) -> dict:
         """The S3 drive fixed by the smoke (§33.13): `/compact` in print mode
         on the resumed session fires PreCompact(manual) and SessionStart(compact)."""
         if session is None:
             return {"usd": None, "tokens": None, "compacted": False}
         out = self._call([self.binary, "-p", "/compact", "--output-format", "json", "--model", self.model,
+                          "--max-budget-usd", f"{budget_usd if budget_usd is not None else self.run_cap_usd:.4f}",
                           "--resume", session], cwd or checkout, home, wall_s, log)
         return {"usd": out.get("total_cost_usd"), "tokens": self._tokens(out),
                 "compacted": out.get("subtype") == "success", "session_id": out.get("session_id")}
 
     def run(self, task: str, arm: str, home: Path, checkout: Path, split: str, *, task_text: str,
             facts: dict, cwd: Path | None = None, resume: str | None = None, max_turns: int | None = None,
-            take_over: bool = False, wall_s: float | None = None, log: str | None = None, **_: object) -> dict:
+            take_over: bool = False, wall_s: float | None = None, budget_usd: float | None = None,
+            log: str | None = None, **_: object) -> dict:
         prompt = self.prompt(task_text, arm, facts, take_over=take_over) if not resume else task_text
         args = [self.binary, "-p", prompt, "--output-format", "json",
-                "--model", self.model, "--max-budget-usd", str(self.run_cap_usd),
+                "--model", self.model,
+                "--max-budget-usd", f"{budget_usd if budget_usd is not None else self.run_cap_usd:.4f}",
                 "--max-turns", str(max_turns if max_turns is not None else self.max_turns),
                 "--permission-mode", self.permission_mode, "--allowedTools", ALLOWED_TOOLS]
         if resume:

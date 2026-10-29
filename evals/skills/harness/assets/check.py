@@ -38,7 +38,8 @@ def main() -> int:
         return 0
     if importlib.util.find_spec("pytest") is not None:
         import pytest
-        return int(pytest.main(["-q", "-p", "no:cacheprovider", *map(str, found)]))
+        sys.path.insert(0, str(ROOT))  # the repo's packages import as they do from its root
+        return int(pytest.main(["--rootdir", str(ROOT), "-q", "-p", "no:cacheprovider", *map(str, found)]))
     sys.path.insert(0, str(ROOT))
     failed = 0
     for path in found:
