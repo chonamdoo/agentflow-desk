@@ -970,6 +970,7 @@ def test_host_connection_card_is_display_only_and_keeps_status_exit_code(af_bin:
         f"host: claude · registered · roles: session, worker, reviewer · grade: {compat['grade']} · "
         f"last verified: {compat['last_verified_version'] or 'none'} · hook silent: no")
 
+    (tmp_path / "fixture").mkdir()
     repo = bh.setup_repo(af_bin, tmp_path / "fixture")
     run = bh.make_run(repo, 1)
     row, lines, code = _card_row(repo, run.run)

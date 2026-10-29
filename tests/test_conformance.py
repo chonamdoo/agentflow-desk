@@ -144,18 +144,18 @@ def test_conformance_grades_follow_the_derivation_rule(af_bin: Path, tmp_path: P
         "missing-check", "measurement-shape"])
 def test_conformance_asset_is_read_strictly(af_bin: Path, tmp_path: Path, mutate):
     """원장 #300 — 유지(선언 파일의 모르는 키·오타는 기본값이 아니라 오류; G-P15 목록의 `conformance.json`) — 설계 §32.x: `af decl check conformance`는 내장 자산을 받고, 키·값·host 집합·check 집합이 어긋난 사본을 파일·줄과 함께 rc 2로 거부한다."""
-    ok = subprocess.run([str(af_bin), "decl", "check", "conformance", str(cl.ASSET)], capture_output=True, text=True,
-                        env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}, cwd=tmp_path, check=False)
-    assert ok.returncode == 0, ok.stderr
-    assert json.loads(ok.stdout)["value"] == cl.asset()
+    import decl_helpers as dh
+
+    copy_of_asset = tmp_path / "shipped" / "conformance.json"
+    copy_of_asset.parent.mkdir()
+    shutil.copyfile(cl.ASSET, copy_of_asset)
+    assert dh.ok(dh.check(af_bin, "conformance", copy_of_asset))["value"] == cl.asset()
     bad = cl.asset()
     mutate(bad)
     path = tmp_path / "conformance.json"
     path.write_text(json.dumps(bad, indent=1), encoding="utf-8")
-    result = subprocess.run([str(af_bin), "decl", "check", "conformance", str(path)], capture_output=True, text=True,
-                            env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)}, cwd=tmp_path, check=False)
-    assert result.returncode == 2 and result.stdout == ""
-    assert result.stderr.startswith(f"{path}:"), result.stderr
+    message = dh.refused(dh.check(af_bin, "conformance", path))
+    assert message.startswith(f"{path}:"), message
 
 
 # --- the hook layer ------------------------------------------------------------------

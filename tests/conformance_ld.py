@@ -104,7 +104,7 @@ def derive(row: dict, caps: dict | None) -> dict:
             grades[role] = "degraded"
         else:
             grades[role] = "full"
-    dated = sorted(row["measurements"], key=lambda m: m["date"])
+    dated = sorted((m for m in row["measurements"] if m["check"] != "probe"), key=lambda m: m["date"])
     last = dated[-1]["host_version"] if dated else None
     return {"grades": grades, "measured": measured, "last_verified_version": last, "delta": delta}
 
