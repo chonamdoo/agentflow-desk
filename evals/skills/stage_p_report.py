@@ -73,7 +73,12 @@ def main(out: Path) -> dict:
                         "usd_median": round(statistics.median([r.usd for r in rs if r.usd is not None] or [0]), 3),
                         "tokens_median": statistics.median([r.tokens for r in rs if r.tokens] or [0]),
                         "wall_p50": round(statistics.median([r.wall_s for r in rs]), 1)}
-        triples = [v for v in cells.values() if {"on", "native", "off"} <= set(v)]
+        # A drifted run (pin, model or treatment) is reported but never
+        # estimated from (Codex review P2) — its spend stays in the total.
+        triples = [v for v in cells.values() if {"on", "native", "off"} <= set(v)
+                   and all(v[a].valid for a in ("on", "native", "off"))]
+        row["invalid_runs"] = sorted(f"{r.task}:{r.arm}:{','.join(r.drift)}"
+                                     for v in cells.values() for r in v.values() if not r.valid)
         disc = [(all(v["on"].rules.values()), all(v["native"].rules.values())) for v in triples]
         n = len(disc)
         if n:
@@ -105,7 +110,7 @@ def main(out: Path) -> dict:
             row["compact_not_reached_rate"] = round(row["compact_not_reached"] / len(s3), 3) if s3 else None
         report["strata"][stratum] = row
     report["verdict_shape_only"] = analyze.verdict(results, plan)  # pilot: never a claim
-    medians = [r.usd for r in results if r.usd is not None and r.arm in ("on", "native", "off")]
+    medians = [r.usd for r in results if r.usd is not None and r.valid and r.arm in ("on", "native", "off")]
     if medians:
         per_stratum = [report["strata"][s].get("on_minus_native", {}).get("stage_c_pairs_at_5pp") for s in corpus.STRATA]
         pairs = [p if p is not None else 40 for p in per_stratum]
