@@ -1037,8 +1037,63 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             }
         }
     }
+    // The controller review (§9 multi_review, PR 12): a `review` Decision, or
+    // `blocked(review_unavailable)` re-evaluated by reviewing again.
+    let standing_review = decision == Decision::Blocked(Blocked::ReviewUnavailable)
+        && !af_core::needs_blocked_record(&wr.records, &af_core::column(&wr.records), &decision);
+    let before_review = decision.clone();
+    let review_job = if !opts.take_over
+        && matches!(
+            &decision,
+            Decision::Review | Decision::Blocked(Blocked::ReviewUnavailable)
+        ) {
+        crate::review::job(&wr.records)
+    } else {
+        None
+    };
+    if let Some((invocation, sha, min)) = review_job {
+        match (ctl.as_ref(), af_install::self_installation()) {
+            (Some(ctl), Some(Installed::Present(record))) => {
+                wr.release();
+                let mut protect: Vec<PathBuf> = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .into_iter()
+                    .collect();
+                protect.push(w.leader.clone());
+                if let Some((_, path, _, _)) = &ws {
+                    protect.push(path.clone());
+                }
+                let cx = verify::Context {
+                    dir: &dir,
+                    run: &run,
+                    leader: &w.leader,
+                    common: &w.common,
+                    ctl,
+                    record: &record,
+                    protect,
+                };
+                let ran = crate::review::run(&cx, &invocation, &sha, min);
+                wr.acquire()?;
+                let ran = ran?;
+                wr.appended.extend(&ran.appended);
+                let seen = if ran.busy { "in_progress" } else { "ran" };
+                observed.insert("review".into(), json!(seen));
+                let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
+                driven.edges += more.edges;
+                if more.render.is_some() {
+                    driven.render = more.render;
+                }
+                decision = decide(&wr.records);
+            }
+            _ => {
+                observed.insert("review".into(), json!("control_unavailable"));
+            }
+        }
+    }
     let column = af_core::column(&wr.records);
-    let repeated = verify_block || (standing && decision == before_verify);
+    let repeated = verify_block
+        || (standing && decision == before_verify)
+        || (standing_review && decision == before_review);
     if !repeated && af_core::needs_blocked_record(&wr.records, &column, &decision) {
         let blocked = match &decision {
             Decision::Blocked(b) => b.clone(),

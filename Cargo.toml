@@ -18,6 +18,7 @@ af-evidence = { path = "crates/af-evidence" }
 af-git = { path = "crates/af-git" }
 af-host = { path = "crates/af-host" }
 af-install = { path = "crates/af-install" }
+af-review = { path = "crates/af-review" }
 af-sandbox = { path = "crates/af-sandbox" }
 include_dir = "=0.7.4"
 landlock = "=0.4.7"

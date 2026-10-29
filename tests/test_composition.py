@@ -182,7 +182,9 @@ junit([('test_ok', 'passed')])
         marker.unlink()
         resumed = vh.cont(rp, body)
         assert vh.results(rp, body)[-1]["payload"]["result"] == "green"
-        assert vh.decision(resumed)["decision"] != "blocked"
+        # verify green → review: no reviewer is pinned here, so the review
+        # node blocks review_unavailable (§9, PR 12) — the verify block is gone.
+        assert vh.decision(resumed) == {"decision": "blocked", "reason": "review_unavailable"}
         assert vh.consuming(rp, body) == []
     finally:
         marker.unlink(missing_ok=True)
@@ -303,11 +305,11 @@ def test_rework_cycles_are_bounded(af_bin, tmp_path: Path):
     for i, sha in enumerate(shas[:3]):
         _to_verify(run2, sha, "green" if i else "fail")
         if i:
-            assert run2.decision() == {"decision": "review"}
+            assert run2.decision() == gh.AT_REVIEW
             run2.add(gh.review(sha, "request-changes"))
         assert run2.decision() == {"decision": "render"}
     _to_verify(run2, shas[3], "green")
-    assert run2.decision() == {"decision": "review"}
+    assert run2.decision() == gh.AT_REVIEW
     run2.add(gh.review(shas[3], "request-changes"))
     assert run2.decision() == {"decision": "blocked", "reason": "review_cap"}
 

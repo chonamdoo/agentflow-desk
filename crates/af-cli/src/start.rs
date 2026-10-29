@@ -1565,6 +1565,7 @@ fn prompt_protocol_digest() -> String {
         "render_format": RENDER_FORMAT,
         "assets": parts,
         "render": af_core::ledger::sha256_hex(af_core::render::protocol_text().as_bytes()),
+        "review": af_core::ledger::sha256_hex(af_review::prompt::protocol_text().as_bytes()),
     })))
 }
 
@@ -2220,7 +2221,10 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
     let loaded = crate::compose::load(&comp.id, comp.version, comp.bytes, &limits)
         .map_err(|e| refuse("bundle_invalid", e))?;
-    if let Err(f) = crate::compose::check_attach(&loaded.expanded, &overlay.placements) {
+    // 1a dispatches the kit generalist angle only (§32 PR 12): an attach to a
+    // profile angle would never be delivered, so it is refused (V26).
+    let angles = [crate::review::GENERALIST.to_owned()];
+    if let Err(f) = crate::compose::check_attach(&loaded.expanded, &overlay.placements, &angles) {
         let mut r = refuse(
             "declaration",
             format!("{}: {} — nothing was written", f.code, f.message),
@@ -2453,6 +2457,32 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             format!("{}@{}: 미측정(candidate)", comp.id, comp.version),
         ));
     }
+    // The reviewers `done` will need (§9, multi r1 §4.5): the launchable pool
+    // now, never a gate on the run's creation.
+    let backend = crate::review::backend();
+    let pool = crate::review::available(&ctx.record, profile, backend);
+    let reviewers = json!({
+        "available": pool.len(), "required": 2,
+        "pool": pool.iter().map(|r| r.provider.clone()).collect::<Vec<_>>(),
+        "backend": if backend.is_available() { json!("landlock") } else { Value::Null },
+    });
+    banners.push(banner(
+        "W-REVIEW",
+        if pool.len() >= 2 {
+            format!("reviewers available: {} ({})", pool.len(), reviewers["pool"])
+        } else if !backend.is_available() {
+            format!(
+                "reviewers available: {} of 2 required — no Landlock sandbox backend (ABI ≥ {}); the review node will block review_unavailable",
+                pool.len(),
+                af_sandbox::REQUIRED_ABI
+            )
+        } else {
+            format!(
+                "reviewers available: {} of 2 required — pin the claude and codex CLIs (`af install --toolchain claude=<path> --toolchain codex=<path>`); the review node will block review_unavailable",
+                pool.len()
+            )
+        },
+    ));
     banners.push(banner(
         "W-WRITE",
         "쓰기 분담은 subagent에 맡기지 말 것(읽기·분석·검증 분담만) — 한 int ws 동시 쓰기는 막지 않는다",
@@ -2464,6 +2494,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "stacks": pinned.iter().map(|p| json!({"id": p.stack.id, "profile": p.stack.profile,
             "root": p.stack.root, "selected_by": p.stack.selected_by})).collect::<Vec<_>>(),
         "banners": banners,
+        "reviewers": reviewers,
         "spec_rev": spec_bytes.as_ref().map(|_| 1),
     });
     Ok(Plan {
