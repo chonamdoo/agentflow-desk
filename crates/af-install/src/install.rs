@@ -36,6 +36,7 @@ use crate::{
 pub const USAGE: &str = "\
 usage: af install [--root <dir>] [--profile <id>]... [--hosts claude|none|auto] [--no-hooks] [--ci]
                   [--toolchain <name>=<abs path>]... [--replace-managed-binary] [--recover]
+                  [--force-managed] [--restore-backup <path>]... [--migrate-root-context]
        af run install [same options]        af <dir> [same options]
 
 Installs agent-flow into the git checkout <dir> (default: the checkout of the
@@ -43,14 +44,24 @@ working directory). A linked worktree is never installed: the leader
 installation is reused. Nothing is written while a run is active.
 --recover keeps damaged installation records under kit/corrupt-<n>/ and
 reinstalls, backing up every managed file of unknown origin first.
+Assets the kit no longer ships are removed only when they still hold the
+recorded bytes, are not tracked by git and a byte-exact copy is under
+.agent-flow/backups/<generation>/ first; user edits are kept.
+--force-managed backs up user edits of recorded kit assets and restores
+the kit bytes (never git-tracked or unrecorded files).
+--restore-backup puts a backup of an editable kit asset back in place (as a
+user edit). --migrate-root-context reports agent-flow blocks in the root
+AGENTS.md / CLAUDE.md; this release never writes root files.
 ";
 
-/// The stage-1b options: recognised, refused in this release.
-const LATER_OPTIONS: [&str; 4] = [
-    "--force-managed",
-    "--migrate-root-context",
-    "--remove-v1-registrations",
-    "--registration",
+/// The stage-1b options of later PRs: recognised, refused in this release.
+const LATER_OPTIONS: [&str; 2] = ["--remove-v1-registrations", "--registration"];
+
+/// The editable asset trees the receipt records (packaging r1 §6.4).
+const TREES: [&str; 3] = [
+    ".agent-flow/profiles/",
+    ".agent-flow/skills/",
+    ".agent-flow/templates/",
 ];
 
 /// The controller-owned `GIT_CONFIG_GLOBAL` (design §7.2; #470).
@@ -136,6 +147,13 @@ pub struct Options {
     pub toolchain: BTreeMap<String, PathBuf>,
     pub replace_binary: bool,
     pub recover: bool,
+    /// §32.x 1b-install-maint: user edits of recorded assets are backed up
+    /// and replaced by the kit bytes (retired ones removed).
+    pub force_managed: bool,
+    /// Report-only scan of the root AGENTS.md / CLAUDE.md.
+    pub migrate_root_context: bool,
+    /// Backups to put back in place (`.agent-flow/backups/<g>/…`).
+    pub restore: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,6 +239,9 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             "--ci" if inline.is_none() => opts.ci = true,
             "--replace-managed-binary" if inline.is_none() => opts.replace_binary = true,
             "--recover" if inline.is_none() => opts.recover = true,
+            "--force-managed" if inline.is_none() => opts.force_managed = true,
+            "--migrate-root-context" if inline.is_none() => opts.migrate_root_context = true,
+            "--restore-backup" => opts.restore.push(value_of(flag, inline, &mut iter)?),
             f if LATER_OPTIONS.contains(&f) => {
                 return Err(format!("{f} is not available in this release (stage 1b)"));
             }
@@ -370,7 +391,7 @@ pub struct Lease {
     _file: File,
 }
 
-fn take_lease(root: &Root, layout: &Layout) -> Result<Lease, String> {
+pub fn take_lease(root: &Root, layout: &Layout) -> Result<Lease, String> {
     root.ensure_dir(Path::new(".git/agent-flow"), 0o700)
         .map_err(|e| format!("runtime root: {e}"))?;
     let path = layout.lock();
@@ -406,10 +427,209 @@ fn take_lease(root: &Root, layout: &Layout) -> Result<Lease, String> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Disposition {
     Write,
-    Upgrade { backup: bool },
+    Upgrade {
+        backup: bool,
+    },
     Same,
-    UserModified { notify: bool },
+    UserModified {
+        notify: bool,
+    },
     Skip(String),
+    /// `--force-managed`: a user edit of a recorded asset, backed up and
+    /// replaced by the kit bytes.
+    Forced,
+    /// `--force-managed` does not overwrite it (why).
+    ForceKept(String),
+    /// Written by `--restore-backup` instead.
+    Restored,
+}
+
+/// What prune does with one receipt record the kit no longer ships
+/// (§32.x 1b-install-maint).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Retire {
+    /// Back up byte-exact, re-check, remove, forget the record.
+    Remove { digest: String, forced: bool },
+    /// Forget the record; the file is not touched (line to report).
+    Drop(String),
+    /// Keep the file and the record; judge again next install (why).
+    Defer(String),
+    /// A user edit: keep the file and the record, report once.
+    Kept { digest: String, notify: bool },
+    /// Restored by `--restore-backup`: the record goes, the file is the user's.
+    Restored,
+}
+
+/// One `--restore-backup` (§32.x 1b-install-maint).
+struct Restore {
+    target: String,
+    from: String,
+    bytes: Vec<u8>,
+    planned: Option<String>,
+    /// The current bytes, kept first when they differ from the backup.
+    keep_current: Option<Vec<u8>>,
+}
+
+/// Whether git tracks `rel`: `None` when git cannot answer (no pin, an
+/// error, an exit other than 0 or 1) — never read as "untracked".
+fn git_tracks(git: Option<&str>, leader: &Path, rel: &str) -> Option<bool> {
+    let output = controller_git(git?, leader, &["ls-files", "--error-unmatch", "--", rel]).ok()?;
+    match output.status.code() {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
+    }
+}
+
+fn in_trees(rel: &str) -> bool {
+    TREES.iter().any(|t| rel.starts_with(t))
+        && Path::new(rel)
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Judge one `--restore-backup <path>` (nothing is written here).
+fn plan_restore(arg: &str, leader: &Path, root: &Root) -> Result<Restore, String> {
+    let path = Path::new(arg);
+    let parts: Vec<&str> = path
+        .components()
+        .map(|c| match c {
+            std::path::Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Option<Vec<&str>>>()
+        .ok_or_else(|| format!("--restore-backup {arg}: not a plain relative path"))?;
+    let [".agent-flow", "backups", generation, tree, rest @ ..] = parts.as_slice() else {
+        return Err(format!(
+            "--restore-backup {arg}: not a file below .agent-flow/backups/<generation>/"
+        ));
+    };
+    if generation.is_empty() || !generation.bytes().all(|b| b.is_ascii_digit()) || rest.is_empty() {
+        return Err(format!(
+            "--restore-backup {arg}: not a file below .agent-flow/backups/<generation>/"
+        ));
+    }
+    match *tree {
+        "profiles" | "skills" | "templates" => {}
+        "kit" => {
+            return Err(format!(
+                "--restore-backup {arg}: an executable asset is never restored from a backup \
+                 (--replace-managed-binary or --recover restore the trusted bytes)"
+            ));
+        }
+        "host" => {
+            return Err(format!(
+                "--restore-backup {arg}: host registration is merged again by install; copy \
+                 the custom entries you need from this backup yourself"
+            ));
+        }
+        _ => {
+            return Err(format!(
+                "--restore-backup {arg}: only backups of profiles/, skills/ and templates/ are restored"
+            ));
+        }
+    }
+    if let Some(bad) = fsutil::unsafe_component(leader, path) {
+        return Err(format!(
+            "--restore-backup {arg}: {} is a symlink or not a directory",
+            bad.display()
+        ));
+    }
+    let bytes = match root.read(path) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Err(format!("--restore-backup {arg}: no such backup")),
+        Err(e) => return Err(format!("--restore-backup {arg}: {e}")),
+    };
+    // `<name>.<k>` is a second copy of `<name>` only when `<name>` is there too.
+    let mut inner: Vec<String> = rest.iter().map(|s| (*s).to_owned()).collect();
+    if let Some(last) = inner.last().cloned()
+        && let Some((base, k)) = last.rsplit_once('.')
+        && !base.is_empty()
+        && !k.is_empty()
+        && k.bytes().all(|b| b.is_ascii_digit())
+        && std::fs::symlink_metadata(leader.join(path.with_file_name(base))).is_ok()
+    {
+        *inner.last_mut().expect("non-empty") = base.to_owned();
+    }
+    let target = format!(".agent-flow/{tree}/{}", inner.join("/"));
+    if let Some(bad) = fsutil::unsafe_component(leader, Path::new(&target)) {
+        return Err(format!(
+            "--restore-backup {arg}: {} is a symlink or not a directory",
+            bad.display()
+        ));
+    }
+    let current = root
+        .read(Path::new(&target))
+        .map_err(|e| format!("--restore-backup {arg}: {target}: {e}"))?;
+    Ok(Restore {
+        planned: current.as_deref().map(fsutil::sha256_hex),
+        keep_current: current.filter(|c| *c != bytes),
+        target,
+        from: arg.to_owned(),
+        bytes,
+    })
+}
+
+const BLOCK_START: &str = "<!-- agent-flow:start -->";
+const BLOCK_END: &str = "<!-- agent-flow:end -->";
+
+/// `--migrate-root-context` (report only): the agent-flow blocks of the
+/// leader's AGENTS.md and CLAUDE.md. Nothing is written and no link is
+/// followed; a parent directory's rules are never read.
+fn root_context_report(root: &Root, leader: &Path) -> Vec<String> {
+    const KEPT: &str = "ownership unproven, kept (this release never writes root files; remove \
+                        it yourself if unwanted)";
+    let mut lines = Vec::new();
+    for name in ["AGENTS.md", "CLAUDE.md"] {
+        match std::fs::symlink_metadata(leader.join(name)) {
+            Err(_) => continue,
+            Ok(m) if m.file_type().is_symlink() => {
+                lines.push(format!("root context: {name} is a symlink — not followed"));
+                continue;
+            }
+            Ok(m) if !m.is_file() => {
+                lines.push(format!(
+                    "root context: {name} is not a regular file — not inspected"
+                ));
+                continue;
+            }
+            Ok(_) => {}
+        }
+        let Ok(Some(bytes)) = root.read(Path::new(name)) else {
+            lines.push(format!(
+                "root context: {name} cannot be read — not inspected"
+            ));
+            continue;
+        };
+        let mut open: Option<usize> = None;
+        for (i, line) in bytes.split(|b| *b == b'\n').enumerate() {
+            let text = String::from_utf8_lossy(line);
+            match text.trim() {
+                BLOCK_START if open.is_none() => open = Some(i + 1),
+                BLOCK_END => {
+                    if let Some(a) = open.take() {
+                        lines.push(format!(
+                            "root context: {name} lines {a}-{}: agent-flow block — {KEPT}",
+                            i + 1
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(a) = open {
+            lines.push(format!(
+                "root context: {name} line {a}: unterminated agent-flow block — {KEPT}"
+            ));
+        }
+    }
+    if lines.is_empty() {
+        lines.push(
+            "root context: no agent-flow block in AGENTS.md or CLAUDE.md — nothing to migrate"
+                .to_owned(),
+        );
+    }
+    lines
 }
 
 /// (digest the plan read, bytes to write, backup of unknown-origin bytes).
@@ -550,6 +770,9 @@ pub fn version_key(version: &str) -> Option<(Vec<u64>, bool, String)> {
     Some((numbers, pre.is_none(), pre.unwrap_or("").to_owned()))
 }
 
+/// Backup slots tried per path (`<rel>`, `<rel>.1`, …) before giving up.
+const MAX_BACKUP_SLOTS: usize = 1000;
+
 struct Writer<'a> {
     root: &'a Root,
     journal: Journal,
@@ -593,22 +816,29 @@ impl Writer<'_> {
 
     /// Keep `bytes` under `rel` without overwriting an earlier backup: the
     /// same bytes already there are reused, different bytes get `.<k>`.
+    /// A slot that is a symlink or no regular file is never taken as a copy.
     fn backup(&mut self, rel: &str, bytes: &[u8], mode: u32) -> io::Result<String> {
+        if let Some(bad) = fsutil::unsafe_component(
+            self.root.path(),
+            Path::new(rel).parent().unwrap_or(Path::new("")),
+        ) {
+            return Err(io::Error::other(format!(
+                "backup location {} is a symlink or not a directory",
+                bad.display()
+            )));
+        }
         let mut candidate = rel.to_owned();
-        let mut k = 1;
-        loop {
-            match self.root.read(Path::new(&candidate))? {
-                None => {
+        for k in 1..=MAX_BACKUP_SLOTS {
+            match self.root.read(Path::new(&candidate)) {
+                Ok(None) => {
                     self.write(&candidate, bytes, mode, Some(None))?;
                     return Ok(candidate);
                 }
-                Some(existing) if existing == bytes => return Ok(candidate),
-                Some(_) => {
-                    candidate = format!("{rel}.{k}");
-                    k += 1;
-                }
+                Ok(Some(existing)) if existing == bytes => return Ok(candidate),
+                Ok(Some(_)) | Err(_) => candidate = format!("{rel}.{k}"),
             }
         }
+        Err(io::Error::other(format!("no free backup slot for {rel}")))
     }
 
     fn symlink(&mut self, target: &Path, rel: &str) -> io::Result<()> {
@@ -1022,6 +1252,81 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         });
     }
 
+    // Maintenance plan (§32.x 1b-install-maint): restores, --force-managed,
+    // prune — all judged here, before any write.
+    let mut restores: Vec<Restore> = Vec::new();
+    for arg in &opts.restore {
+        match plan_restore(arg, &leader, &root) {
+            Ok(r) if restores.iter().any(|o| o.target == r.target) => {
+                return out.refuse(format!(
+                    "--restore-backup names {} twice; nothing was written",
+                    r.target
+                ));
+            }
+            Ok(r) => restores.push(r),
+            Err(e) => return out.refuse(format!("{e}; nothing was written")),
+        }
+    }
+    let restored = |rel: &str| restores.iter().any(|r| r.target == rel);
+    // A backup location below a symlink is never written through.
+    let backup_unsafe =
+        |rel: &str| fsutil::unsafe_component(&leader, Path::new(&backup_path(generation, rel)));
+    for asset in &mut assets {
+        if restored(&asset.rel) {
+            asset.disposition = Disposition::Restored;
+        } else if opts.force_managed
+            && matches!(asset.disposition, Disposition::UserModified { .. })
+        {
+            asset.disposition = match git_tracks(git.as_deref(), &leader, &asset.rel) {
+                Some(false) if backup_unsafe(&asset.rel).is_none() => Disposition::Forced,
+                Some(false) => Disposition::ForceKept("the backup location is a symlink".into()),
+                Some(true) => Disposition::ForceKept("tracked by git".into()),
+                None => Disposition::ForceKept("git could not answer".into()),
+            };
+        }
+    }
+    let shipped: BTreeSet<&str> = assets.iter().map(|a| a.rel.as_str()).collect();
+    let mut retired: Vec<(String, Retire)> = Vec::new();
+    for (rel, recorded) in &receipt.files {
+        if shipped.contains(rel.as_str()) {
+            continue;
+        }
+        let action = if restored(rel) {
+            Retire::Restored
+        } else if !in_trees(rel) {
+            Retire::Drop(format!("dropped record: {rel} (outside the managed trees)"))
+        } else if fsutil::unsafe_component(&leader, Path::new(rel)).is_some() {
+            Retire::Defer("symlinked path".into())
+        } else {
+            match root.read(Path::new(rel)) {
+                Err(_) => Retire::Defer("not a regular file".into()),
+                Ok(None) => Retire::Drop(format!("pruned record: {rel} (file already gone)")),
+                Ok(Some(current)) => {
+                    let digest = fsutil::sha256_hex(&current);
+                    let owned = &digest == recorded;
+                    if !owned && !opts.force_managed {
+                        Retire::Kept {
+                            notify: receipt.notified.get(rel) != Some(&digest),
+                            digest,
+                        }
+                    } else if backup_unsafe(rel).is_some() {
+                        Retire::Defer("the backup location is a symlink".into())
+                    } else {
+                        match git_tracks(git.as_deref(), &leader, rel) {
+                            Some(false) => Retire::Remove {
+                                digest,
+                                forced: !owned,
+                            },
+                            Some(true) => Retire::Defer("tracked by git".into()),
+                            None => Retire::Defer("git could not answer".into()),
+                        }
+                    }
+                }
+            }
+        };
+        retired.push((rel.clone(), action));
+    }
+
     // Host registration plan (U2: machine-local, untracked regular file).
     let binary_path = layout.binary();
     let mut settings_plan: Option<SettingsPlan> = None;
@@ -1239,8 +1544,11 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
 
         for asset in &assets {
             match &asset.disposition {
-                Disposition::Write | Disposition::Upgrade { .. } => {
-                    if let Disposition::Upgrade { backup: true } = asset.disposition {
+                Disposition::Write | Disposition::Upgrade { .. } | Disposition::Forced => {
+                    if matches!(
+                        asset.disposition,
+                        Disposition::Upgrade { backup: true } | Disposition::Forced
+                    ) {
                         let old = root.read(Path::new(&asset.rel))?.unwrap_or_default();
                         if asset.planned.as_deref() != Some(fsutil::sha256_hex(&old).as_str()) {
                             return Err(io::Error::other(format!("{}: {CHANGED}", asset.rel)));
@@ -1257,6 +1565,7 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                     )?;
                     lines.push(match asset.disposition {
                         Disposition::Write => format!("wrote: {}", asset.rel),
+                        Disposition::Forced => format!("upgraded (--force-managed): {}", asset.rel),
                         _ => format!("upgraded: {}", asset.rel),
                     });
                 }
@@ -1269,6 +1578,74 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                     notified.insert(asset.rel.clone(), digest);
                 }
                 Disposition::Skip(why) => lines.push(format!("skipped ({why}): {}", asset.rel)),
+                Disposition::ForceKept(why) => {
+                    lines.push(format!(
+                        "kept ({why}; --force-managed does not overwrite it): {}",
+                        asset.rel
+                    ));
+                    notified.insert(asset.rel.clone(), asset.planned.clone().unwrap_or_default());
+                }
+                Disposition::Restored => {}
+            }
+        }
+        // `--restore-backup`: the current bytes are kept first when they differ.
+        for r in &restores {
+            if let Some(current) = &r.keep_current {
+                let rel = writer.backup(&backup_path(generation, &r.target), current, 0o644)?;
+                lines.push(format!("backup: {rel}"));
+            }
+            if r.planned.as_deref() != Some(fsutil::sha256_hex(&r.bytes).as_str()) {
+                writer.write(&r.target, &r.bytes, 0o644, Some(r.planned.as_deref()))?;
+            }
+            let edit = assets
+                .iter()
+                .any(|a| a.rel == r.target && a.bytes != r.bytes.as_slice());
+            lines.push(if edit {
+                format!(
+                    "restored: {} (from {}; kept as a user edit)",
+                    r.target, r.from
+                )
+            } else {
+                format!("restored: {} (from {})", r.target, r.from)
+            });
+        }
+        // Prune (§4.4·§5.3): a byte-exact backup reaches the disk first; the
+        // removal re-checks the bytes through the same directory fd.
+        for (rel, action) in &retired {
+            match action {
+                Retire::Remove { digest, forced } => {
+                    let current = root.read(Path::new(rel))?.unwrap_or_default();
+                    if fsutil::sha256_hex(&current) != *digest {
+                        return Err(io::Error::other(format!("{rel}: {CHANGED}")));
+                    }
+                    let backup = writer.backup(&backup_path(generation, rel), &current, 0o644)?;
+                    root.remove_checked(Path::new(rel), digest)?;
+                    let tree = TREES
+                        .iter()
+                        .find(|t| rel.starts_with(*t))
+                        .map(|t| t.trim_end_matches('/'))
+                        .unwrap_or(".agent-flow");
+                    let mut dir = Path::new(rel).parent();
+                    while let Some(d) = dir.filter(|d| d.as_os_str() != tree && d.starts_with(tree))
+                    {
+                        root.remove_empty_dir(d)?;
+                        dir = d.parent();
+                    }
+                    lines.push(if *forced {
+                        format!("pruned (--force-managed): {rel} (backup: {backup})")
+                    } else {
+                        format!("pruned: {rel} (backup: {backup})")
+                    });
+                }
+                Retire::Drop(line) => lines.push(line.clone()),
+                Retire::Defer(why) => lines.push(format!("prune deferred ({why}): {rel}")),
+                Retire::Kept { digest, notify } => {
+                    if *notify {
+                        lines.push(format!("kept (user-modified, no longer shipped): {rel}"));
+                    }
+                    notified.insert(rel.clone(), digest.clone());
+                }
+                Retire::Restored => {}
             }
         }
         if fsutil::unsafe_component(&leader, Path::new(skills::INDEX)).is_none()
@@ -1327,10 +1704,34 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         let mut files = receipt.files.clone();
         for asset in &assets {
             match asset.disposition {
-                Disposition::Write | Disposition::Upgrade { .. } | Disposition::Same => {
+                Disposition::Write
+                | Disposition::Upgrade { .. }
+                | Disposition::Same
+                | Disposition::Forced
+                | Disposition::Restored => {
                     files.insert(asset.rel.clone(), fsutil::sha256_hex(asset.bytes));
                 }
-                Disposition::UserModified { .. } | Disposition::Skip(_) => {}
+                Disposition::UserModified { .. }
+                | Disposition::Skip(_)
+                | Disposition::ForceKept(_) => {}
+            }
+        }
+        // A restored shipped asset stays recorded with the kit bytes (never
+        // laundered); its bytes count as the user edit already reported.
+        for r in &restores {
+            if shipped.contains(r.target.as_str()) {
+                let digest = fsutil::sha256_hex(&r.bytes);
+                if files.get(&r.target) != Some(&digest) {
+                    notified.insert(r.target.clone(), digest);
+                }
+            }
+        }
+        for (rel, action) in &retired {
+            if matches!(
+                action,
+                Retire::Remove { .. } | Retire::Drop(_) | Retire::Restored
+            ) {
+                files.remove(rel);
             }
         }
         let next_receipt = Receipt {
@@ -1464,8 +1865,25 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         origin.version,
         leader.display()
     ));
+    if let Some(prev) = &previous
+        && let Some(old) = prev.str_at("kit", "artifact_digest")
+        && old != origin_digest
+    {
+        out.say(format!(
+            "stale installation replaced: agent-flow {} ({}) -> {} ({})",
+            prev.version(),
+            &old[..old.len().min(12)],
+            origin.version,
+            &origin_digest[..12]
+        ));
+    }
     for line in lines {
         out.say(line);
+    }
+    if opts.migrate_root_context {
+        for line in root_context_report(&root, &leader) {
+            out.say(line);
+        }
     }
     for run in runs.iter().filter(|r| r.stale_claim()) {
         out.say(format!(
@@ -1663,6 +2081,145 @@ mod tests {
                 !leader.join(format!("{KIT}/corrupt-2")).exists(),
                 "crash point {n}"
             );
+            fs::remove_dir_all(&leader).unwrap();
+        }
+        fs::remove_dir_all(&reference).unwrap();
+    }
+
+    fn maint_opts() -> Options {
+        Options {
+            force_managed: true,
+            restore: vec![".agent-flow/backups/1/profiles/generic.yaml".to_owned()],
+            // The tracked-file judgement needs git (explicit pin, no PATH search).
+            toolchain: [("git".to_owned(), PathBuf::from("/usr/bin/git"))].into(),
+            ..opts()
+        }
+    }
+
+    fn run_with(leader: &Path, bytes: &[u8], opts: &Options) -> Outcome {
+        let origin = Origin {
+            path: Path::new("/opt/af-origin"),
+            bytes,
+            version: "2.0.0-alpha.0",
+        };
+        let _serial = serial();
+        install(opts, leader, &state_root::Env::default(), &origin)
+    }
+
+    const USER_SKILL: &[u8] = b"---\nname: agent-flow\n---\n# team rules\n";
+    const RETIRED_OWNED: &str = ".agent-flow/skills/retired/SKILL.md";
+    const RETIRED_EDITED: &str = ".agent-flow/templates/old.md";
+    const RESTORE_ME: &[u8] = b"id: generic\n# restored\n";
+
+    /// An installation with a user edit, two retired records (one edited)
+    /// and a backup to restore.
+    fn maint_setup(name: &str) -> PathBuf {
+        let leader = repo(name);
+        let init = Command::new("/usr/bin/git")
+            .args(["init", "-q"])
+            .current_dir(&leader)
+            .env_clear()
+            .status()
+            .unwrap();
+        assert!(init.success());
+        faults::arm(None);
+        assert_eq!(run(&leader, b"origin-A").code, 0);
+        fs::write(
+            leader.join(".agent-flow/skills/agent-flow/SKILL.md"),
+            USER_SKILL,
+        )
+        .unwrap();
+        fs::create_dir_all(leader.join(".agent-flow/skills/retired")).unwrap();
+        fs::write(leader.join(RETIRED_OWNED), b"retired kit skill\n").unwrap();
+        fs::write(leader.join(RETIRED_EDITED), b"edited retired\n").unwrap();
+        fs::create_dir_all(leader.join(".agent-flow/backups/1/profiles")).unwrap();
+        fs::write(
+            leader.join(".agent-flow/backups/1/profiles/generic.yaml"),
+            RESTORE_ME,
+        )
+        .unwrap();
+        let mut receipt = Receipt::parse(&fs::read(leader.join(RECEIPT)).unwrap()).unwrap();
+        receipt.files.insert(
+            RETIRED_OWNED.into(),
+            fsutil::sha256_hex(b"retired kit skill\n"),
+        );
+        receipt.files.insert(
+            RETIRED_EDITED.into(),
+            fsutil::sha256_hex(b"what the kit wrote\n"),
+        );
+        fs::write(
+            leader.join(RECEIPT),
+            fsutil::json_bytes(&receipt.to_value()),
+        )
+        .unwrap();
+        leader
+    }
+
+    /// Every file below `.agent-flow/` (bytes) and the receipt's records.
+    fn maint_state(leader: &Path) -> (BTreeMap<String, Vec<u8>>, Receipt) {
+        fn walk(dir: &Path, base: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).unwrap();
+                if meta.is_dir() {
+                    walk(&path, base, out);
+                } else if meta.is_file() {
+                    let rel = path
+                        .strip_prefix(base)
+                        .unwrap()
+                        .to_string_lossy()
+                        .into_owned();
+                    out.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        let mut files = BTreeMap::new();
+        walk(&leader.join(".agent-flow"), leader, &mut files);
+        let mut receipt = Receipt::parse(&fs::read(leader.join(RECEIPT)).unwrap()).unwrap();
+        receipt.generation = 0;
+        (files, receipt)
+    }
+
+    /// Prune, `--force-managed` and `--restore-backup` interrupted before
+    /// each durable mutation: the same install again converges to the
+    /// uninterrupted result, and at every point each user byte is in place
+    /// or under `.agent-flow/backups/` (§32.x 1b-install-maint).
+    #[test]
+    fn every_maintenance_crash_point_resumes_without_losing_bytes() {
+        let reference = maint_setup("maint-reference");
+        faults::arm(None);
+        let clean = run_with(&reference, b"origin-C", &maint_opts());
+        assert_eq!(clean.code, 0, "{}", clean.stderr);
+        let expected = maint_state(&reference);
+        assert!(!reference.join(RETIRED_OWNED).exists());
+        assert!(!reference.join(RETIRED_EDITED).exists());
+        assert_eq!(
+            fs::read(reference.join(".agent-flow/profiles/generic.yaml")).unwrap(),
+            RESTORE_ME
+        );
+        let counting = maint_setup("maint-count");
+        faults::arm(None);
+        assert_eq!(run_with(&counting, b"origin-B", &maint_opts()).code, 0);
+        let total = faults::count();
+        fs::remove_dir_all(&counting).unwrap();
+        let kept = |leader: &Path, bytes: &[u8]| maint_state(leader).0.values().any(|v| v == bytes);
+        for n in 1..=total {
+            let leader = maint_setup(&format!("maint-crash-{n}"));
+            faults::arm(Some(n));
+            let crashed = run_with(&leader, b"origin-B", &maint_opts());
+            assert_ne!(crashed.code, 0, "crash point {n} did not interrupt");
+            faults::arm(None);
+            for bytes in [
+                USER_SKILL,
+                b"retired kit skill\n".as_slice(),
+                b"edited retired\n",
+                RESTORE_ME,
+            ] {
+                assert!(kept(&leader, bytes), "crash point {n} lost {bytes:?}");
+            }
+            let resumed = run_with(&leader, b"origin-C", &maint_opts());
+            assert_eq!(resumed.code, 0, "crash point {n}: {}", resumed.stderr);
+            assert_eq!(maint_state(&leader), expected, "crash point {n}");
             fs::remove_dir_all(&leader).unwrap();
         }
         fs::remove_dir_all(&reference).unwrap();

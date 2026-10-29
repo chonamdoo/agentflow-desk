@@ -73,7 +73,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af status [--run <uuidv7> | --worktree int-<run>] \
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
-                     | af install [options] \
+                     | af install [options] | af gc [--apply] \
                      | af plan schema | af plan submit <file|-> [--run <uuidv7>|--worktree int-<run>] \
                      | af spec confirm --worktree int-<run> --spec-rev <n> --delta <digest> \
                      | af spec approve <spec-id> --worktree int-<run> --spec-rev <n> \
@@ -182,6 +182,7 @@ enum Command {
     Stack(Vec<String>),
     Skill(Vec<String>),
     Recorder(recorder::Recorder),
+    Gc(bool),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -256,6 +257,7 @@ fn parse(args: &[String]) -> Option<Command> {
             w.get(3).map(|h| (*h).to_owned()),
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
+        ["gc", rest @ ..] => af_install::gc::parse(rest).map(Command::Gc),
         ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
         ["skill", _, ..] => Some(Command::Skill(args[1..].to_vec())),
         _ => None,
@@ -433,6 +435,22 @@ fn install(args: &[String]) -> Outcome {
     }
 }
 
+/// `af gc [--apply]` (design §32.x `feat/1b-install-maint`): the run lock
+/// is the ledger lock every appender takes (bounded wait).
+fn gc(apply: bool) -> Outcome {
+    let cwd = cwd()?;
+    let outcome = af_install::gc::gc(&cwd, apply, |common, run| {
+        RunDir::open(common, run)?.lock_timeout(std::time::Duration::from_secs(10))
+    });
+    let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
+    if outcome.code == 0 {
+        Ok((outcome.stdout, 0))
+    } else {
+        let _ = io::stdout().lock().write_all(outcome.stdout.as_bytes());
+        Err((String::new(), outcome.code))
+    }
+}
+
 /// Resolve the run directory from the working directory. Never guesses:
 /// no repository, a broken pointer or no such run is exit 2.
 fn open_run(run: &str) -> Result<RunDir, (String, u8)> {
@@ -515,6 +533,7 @@ fn run(command: &Command) -> Outcome {
         Command::Host(command) => host::run(command),
         Command::Stack(args) => stack_staging::run(args),
         Command::Skill(args) => skill_cmd::run(args),
+        Command::Gc(apply) => gc(*apply),
         other => Ok((stub(other), 0)),
     }
 }
@@ -543,7 +562,10 @@ fn main() -> ExitCode {
         };
         let (word, why) = match relay {
             af_install::Relay::Here => ("", String::new()),
-            af_install::Relay::Exec(file, path) => {
+            af_install::Relay::Exec(file, path, stale) => {
+                if let Some(warning) = stale {
+                    let _ = writeln!(io::stderr().lock(), "{warning}");
+                }
                 let error = exec_fd(&file, &argv0, &raw[1..]);
                 let _ = writeln!(
                     io::stderr().lock(),
