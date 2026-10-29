@@ -130,15 +130,23 @@ pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
     };
     let states =
         active::runs(&leader, &layout.runtime()).map_err(|e| format!("cannot read runs: {e}"))?;
-    let run_ids: Vec<String> = states.iter().map(|r| r.run.clone()).collect();
+    // Nothing behind a replaced path component is read (G44).
+    let run_ids: Vec<String> = states
+        .iter()
+        .filter(|r| r.replaced.is_none())
+        .map(|r| r.run.clone())
+        .collect();
     let bindings = af_boundary::binding::read_all(&common, &run_ids);
     let runs: Vec<Value> = states
         .into_iter()
         .map(|r| {
             // D-R5: the session bound to the run (a live binding), or none.
             let ledger = layout.runtime().join("runs").join(&r.run).join("ledger.jsonl");
-            let records = crate::fsutil::read_regular(&ledger)
-                .ok()
+            let records = r
+                .replaced
+                .is_none()
+                .then(|| crate::fsutil::read_regular(&ledger).ok())
+                .flatten()
                 .flatten()
                 .map(|bytes| af_core::read(&bytes, &r.run))
                 .filter(|read| read.error.is_none())
@@ -210,6 +218,10 @@ fn recovery(
     records: Option<&[af_core::ledger::Record]>,
     dir: &Path,
 ) -> Value {
+    if let Some(replaced) = &state.replaced {
+        return json!({"class": "abort_only", "exits": ["abort"], "state": "runtime_replaced",
+                      "detail": replaced.detail(&state.run)});
+    }
     if !state.active() {
         return Value::Null;
     }

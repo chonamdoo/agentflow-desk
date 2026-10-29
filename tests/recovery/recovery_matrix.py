@@ -151,7 +151,10 @@ STATES: dict[str, dict] = {
         "test_install_integrity::test_abort_of_a_damaged_ledger_archives_it_and_writes_the_terminal_marker"]),
     "runtime_replaced": _abort([
         "test_ledger::test_replaced_run_lock_is_never_trusted",
-        "test_recovery_matrix::test_a_replaced_run_lock_is_abort_only_and_abort_archives_the_run"]),
+        "test_recovery_matrix::test_a_replaced_run_lock_is_abort_only_and_abort_archives_the_run",
+        "test_ledger::test_run_lock_parent_swapped_for_a_symlink_is_never_followed",
+        "test_recovery_matrix::test_a_run_path_swapped_for_a_symlink_is_abort_only_and_abort_archives_the_link",
+        "test_recovery_matrix::test_a_shared_runtime_link_is_archived_only_by_the_last_claimed_runs_abort"]),
     "git_missing": _abort([], producer="run 상태가 .git 안에 있어 소실되면 af가 run을 찾지 못한다 — 분류·안내만"),
     "interrupted_lock_init": row(RESUME, ["continue"], [
         "test_ledger::test_interrupted_lock_initialization_is_resume_closed"]),

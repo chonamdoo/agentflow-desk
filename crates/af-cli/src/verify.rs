@@ -1760,6 +1760,27 @@ pub fn remove_run_dirs(records: &[Record], run: &str) {
     let _ = fs::remove_dir(&root);
 }
 
+/// `abort` without a readable ledger (a replaced run path, G44): the run's
+/// verify directories under every repository id (run ids are unique).
+pub fn remove_run_dirs_by_id(run: &str) {
+    let Ok(state) = state_root() else {
+        return;
+    };
+    let Ok(repos) = fs::read_dir(state.join("verify")) else {
+        return;
+    };
+    for repo in repos.flatten() {
+        if !repo.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let root = repo.path().join(run);
+        if fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
+            sweep(&root, true);
+            let _ = fs::remove_dir(&root);
+        }
+    }
+}
+
 pub(crate) fn ended(records: &[Record]) -> bool {
     records
         .iter()
