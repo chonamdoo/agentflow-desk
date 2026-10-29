@@ -255,21 +255,24 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
         task_text = (oracle.task_dir(task, split) / "task.md").read_text(encoding="utf-8")
         steps = PROTOCOL[stratum]
         work_steps = [i for i, s in enumerate(steps) if s[0] != "compact"]
-        usd, tokens, compactions, session, observed, used = [], [], 0, None, {}, 0
+        # The host reports a session's cost cumulatively across `--resume`
+        # (2026-10-29 S3 check): a run's spend is the sum over its sessions
+        # of each session's latest report, never the sum of the reports.
+        usd, tokens, compactions, session, observed, used = {}, [], 0, None, {}, 0
         cap = getattr(host, "max_turns", None)
         usd_cap = getattr(host, "run_cap_usd", None)  # one cap for all segments of the run (Codex review P1)
-        spent = lambda: sum(v for v in usd if v is not None)  # noqa: E731
+        spent = lambda: sum(v for v in usd.values() if v is not None)  # noqa: E731
         deadline = started + host.wall_minutes * 60 if hasattr(host, "wall_minutes") else None
         left = lambda: None if deadline is None else max(1.0, deadline - time.monotonic())  # noqa: E731
         for i, step in enumerate(steps):
             budget_left = None if usd_cap is None else usd_cap - spent()
-            if budget_left is not None and (budget_left <= 0 or None in usd):
+            if budget_left is not None and (budget_left <= 0 or None in usd.values()):
                 break  # the run cap is spent, or a segment's spend is unobserved: no further call
             if step[0] == "compact":
                 out = host.compact(session, home, checkout, wall_s=left(), budget_usd=budget_left,
                                    log=f"{task}-{stratum}-{arm}-{i}")
                 compactions += bool(out.get("compacted"))
-                usd.append(out.get("usd"))
+                usd[out.get("session_id") or session] = out.get("usd")
                 tokens.append(out.get("tokens"))
                 continue
             kind, turns = step
@@ -282,7 +285,7 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
                                 wall_s=left(), budget_usd=budget_left, log=f"{task}-{stratum}-{arm}-{i}")
             used += int(observed.get("num_turns") or turns or 0)
             session = observed.get("session_id")
-            usd.append(observed.get("usd"))
+            usd[observed.get("session_id") or f"segment-{i}"] = observed.get("usd")
             tokens.append(observed.get("tokens"))
             if i != work_steps[-1] and observed.get("subtype") == "success":
                 break  # the task ended before the protocol's next boundary (counted by `compactions`)
@@ -301,7 +304,7 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
                                             for r in ledger(Path(facts["leader"]), facts["run"])
                                             if r.get("type") == "render.submitted"})
         return RunResult(task=task, stratum=stratum, arm=arm, completed=completed,
-                         success=verdict.success, rules=verdict.rules, usd=_sum(usd),
+                         success=verdict.success, rules=verdict.rules, usd=_sum(list(usd.values())),
                          tokens=_sum(tokens), wall_s=wall, drift=drift,
                          compactions=compactions if stratum == "S3" else None, extra=extra)
 

@@ -160,21 +160,29 @@ def test_a_rust_task_is_refused_in_the_on_arm(af_bin, tmp_path):
 
 
 class _Costly(_Recorder):
-    """A host with a run cap: every call costs $3 and reports the budget it was given."""
+    """A host with a run cap whose reports are cumulative per session, as
+    Claude Code's are across `--resume`: each call adds $3."""
     run_cap_usd = 8.0
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.cumulative = 0.0
 
     def compact(self, session, home, checkout, **kw):
         self.calls.append(("compact", kw.get("budget_usd")))
-        return {"usd": 3.0, "tokens": None, "compacted": True}
+        self.cumulative += 3.0
+        return {"usd": self.cumulative, "tokens": None, "compacted": True, "session_id": session}
 
     def run(self, task, arm, home, checkout, split, **kw):
         self.calls.append(("run", kw.get("budget_usd")))
         out = runner.FixtureHost.run(self, task, arm, home, checkout, split, **kw)
-        return {**out, "usd": 3.0}
+        self.cumulative += 3.0
+        return {**out, "usd": self.cumulative}
 
 
 def test_one_run_cap_spans_every_segment_and_compaction(af_bin):
-    """Codex review P1: the $8 cap is the run's, not each segment's."""
+    """Codex review P1 + the cumulative cost report: the $8 cap is the run's,
+    and a resumed session's spend is its latest report, not a sum."""
     host = _Costly({"off": "reference"})
     result = runner.run_one(host, "py-duration", "S3", "off", af_bin=af_bin)
     assert host.calls == [("run", 8.0), ("compact", 5.0), ("run", 2.0)]  # then the cap is spent

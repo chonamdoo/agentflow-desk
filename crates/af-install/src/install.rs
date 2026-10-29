@@ -270,6 +270,44 @@ pub struct Origin<'a> {
     pub version: &'a str,
 }
 
+/// Copy the origin's bytes beside the installed binary's path and run that
+/// copy with `--version` through its own path; the copy is removed either
+/// way. Ok only for exit 0 and this kit's own version line.
+fn probe_install_location(binary: &Path, origin: &Origin<'_>) -> Result<(), String> {
+    let dir = binary.parent().ok_or("no parent directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let probe = dir.join(format!(".probe-{}", std::process::id()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&probe)
+            .map_err(|e| format!("write probe: {e}"))?;
+        io::Write::write_all(&mut file, origin.bytes).map_err(|e| format!("write probe: {e}"))?;
+        file.sync_all().map_err(|e| format!("write probe: {e}"))?;
+        drop(file);
+        let out = Command::new(&probe)
+            .arg("--version")
+            .env_clear()
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|e| format!("exec: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        if out.status.success() && text.split_whitespace().nth(1) == Some(origin.version) {
+            Ok(())
+        } else {
+            Err(format!(
+                "`--version` exited {} with {:?}",
+                out.status,
+                text.trim()
+            ))
+        }
+    })();
+    let _ = std::fs::remove_file(&probe);
+    result
+}
+
 pub fn target_triple() -> String {
     let env = if cfg!(target_env = "musl") {
         "musl"
@@ -1065,6 +1103,15 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         Ok(v) => v,
         Err(e) => return out.refuse(e),
     };
+
+    // §15 v2.10.15 R1: the binary must run where it is installed — a
+    // noexec mount or a quarantined `.git` is refused before any write.
+    if let Err(why) = probe_install_location(&binary_path, origin) {
+        return out.refuse(format!(
+            "installed binary cannot run at {} ({why}; noexec mount or quarantine?) — nothing was written",
+            binary_path.display()
+        ));
+    }
 
     // Writes (write-ahead journal; kit.json is the commit point).
     let mut lines: Vec<String> = swept

@@ -168,7 +168,11 @@ pub fn tree_hint(ctl: &Ctl, ws: &Path) -> Option<String> {
         "tree_hint: dirty — not committed: {}{} — commit everything, `.agent-flow/spec.md` included \
          (the controller takes only a clean committed tree), then run `af continue` again",
         shown.join(", "),
-        if more > 0 { format!(" (+{more} more)") } else { String::new() }
+        if more > 0 {
+            format!(" (+{more} more)")
+        } else {
+            String::new()
+        }
     ))
 }
 
