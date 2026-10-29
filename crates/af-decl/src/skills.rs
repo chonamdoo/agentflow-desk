@@ -265,6 +265,52 @@ pub fn local(cx: &Cx, node: &Node) -> R<J> {
     Ok(json!({"skills": skills, "attach": attach, "detach": detach}))
 }
 
+/// The keys of a skill `manifest.yaml` (R14 §2.8). 1a reads `inject[]` and
+/// `requires_skills[]`; the other keys are checked for presence only (their
+/// stages own their meaning).
+const MANIFEST_KEYS: &[&str] = &[
+    "name",
+    "version",
+    "attach",
+    "inject",
+    "requires_skills",
+    "also_review",
+    "requires",
+    "produces",
+    "cost_hint",
+    "host_delivery",
+    "hosts",
+    "routing",
+    "skip_when",
+];
+
+/// A skill's `manifest.yaml` (strict: unknown keys are errors, V28):
+/// `{requires_skills: [names], inject: [rel paths] | null}`.
+pub fn manifest(cx: &Cx, node: &Node) -> R<J> {
+    let o = obj(cx, node, "", MANIFEST_KEYS)?;
+    let requires = match o.get("requires_skills") {
+        Some(n) => names(cx, n, "requires_skills")?,
+        None => Vec::new(),
+    };
+    let inject = match o.get("inject") {
+        Some(n) => {
+            let mut out = Vec::new();
+            for (i, item) in seq(cx, n, "inject")?.iter().enumerate() {
+                out.push(rel_path(cx, item, &index("inject", i))?.to_owned());
+            }
+            J::from(out)
+        }
+        None => J::Null,
+    };
+    if let Some(n) = o.get("name") {
+        name(cx, n, "name")?;
+    }
+    if let Some(n) = o.get("host_delivery") {
+        one_of(cx, n, "host_delivery", &["explicit", "implicit", "none"])?;
+    }
+    Ok(json!({"requires_skills": requires, "inject": inject}))
+}
+
 /// The skills declaration digest (R14 `declaration_digests`; the staging CAS
 /// input of `af skill attach|detach|add`).
 pub fn declaration_digest(team: Option<&J>, local: Option<&J>, staging: &[J]) -> String {
