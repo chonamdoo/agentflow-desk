@@ -22,6 +22,7 @@ import install_helpers as ih
 import ledger_fixture as lf
 import review_helpers as rh
 import start_helpers as sh
+import verify_helpers as vh
 
 IDS = {
     "kit.installed", "kit.moved", "kit.binary", "kit.stale_origin", "kit.records", "kit.links", "kit.asset",
@@ -237,7 +238,7 @@ def test_doctor_reports_toolchain_and_provider_pin_drift(af_bin: Path, tmp_path:
 
 
 def test_doctor_reports_stack_disagreement_with_the_start_resolver(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §32.x `feat/1b-doctor`·R15 W-P2("doctor 불일치")·K-P7: 다음 `start`의 배너를 `af stack check`와 같은 해석기로 내고 W-P2만 warning; 거부될 선언은 `stack.declaration` warning — 차단·쓰기 0."""
+    """원장 해당 없음 — 설계 §32.x `feat/1b-doctor`·R15 W-P2("doctor 불일치")·K-P7: 다음 `start`의 배너를 `af stack check`와 같은 해석기로 내고 W-P2만 warning; 거부될 선언(다중 스택 verify 뒤에도 거부되는 `stack_conflict`)은 `af stack check`와 같은 행의 `stack.declaration` warning — 차단·쓰기 0."""
     rp = sh.setup(af_bin, tmp_path, files={**PY, **NEXT_WEB}, install_args=("--hosts", "none"))
     sh.team(rp, "schema: 1\nprofile: python\n")
     check = json.loads(sh.af(rp, "stack", "check").stdout)
@@ -251,14 +252,21 @@ def test_doctor_reports_stack_disagreement_with_the_start_resolver(af_bin: Path,
     assert all(c["severity"] == "info" for k, c in banners.items() if k != "W-P2")
     assert not _rows(body, "stack.declaration")
 
-    sh.team(rp, "schema: 1\nstacks:\n  - {id: api, profile: python, root: .}\n  - {id: web, profile: nextjs, root: web}\n")
+    # A declaration that is still refused under multi-stack verify (§32.x `feat/1b-stack-verify`):
+    # two stacks whose resolved `branching` differs (`stack_conflict`). Doctor reports whatever the
+    # single start resolver reports — the same rows as `af stack check`.
+    gates = [vh.gate("test", ["python3", "-c", "pass"])]
+    profiles = rp.leader / ".agent-flow" / "profiles"
+    sh.write(profiles / "fa.yaml", vh.profile_yaml(gates, pid="fa"))
+    sh.write(profiles / "fb.yaml", vh.profile_yaml(gates, pid="fb").replace("  base: main", "  base: develop", 1))
+    sh.team(rp, "schema: 1\nstacks:\n  - {id: api, profile: fa, root: .}\n  - {id: web, profile: fb, root: web}\n")
     check = sh.af(rp, "stack", "check")
-    assert check.returncode == 2
+    assert check.returncode == 2, check.stdout + check.stderr
     _, body, _ = _doctor(af_bin, rp.leader, rp.home)
     rows = _rows(body, "stack.declaration")
     assert rows and all(c["severity"] == "warning" for c in rows)
     assert {c["subject"] for c in rows} == {e["code"] for e in json.loads(check.stdout)["errors"]}
-    assert "multi_stack" in {c["subject"] for c in rows}
+    assert "stack_conflict" in {c["subject"] for c in rows}
     assert all(c["fix"] == "af stack check" for c in rows)
 
 
