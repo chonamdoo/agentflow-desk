@@ -16,6 +16,7 @@
 //! and abstract sockets); see [`backend`] for what it does not mediate.
 
 pub mod backend;
+pub mod network;
 pub mod profile;
 pub mod protect;
 pub mod supervise;
@@ -25,6 +26,7 @@ use std::path::Path;
 use std::process::Command;
 
 pub use backend::{Backend, PrepareError, REQUIRED_ABI, SCOPE_ABI, launchable, probe};
+pub use network::{ISOLATION_FAILED_ERRNO, Network};
 pub use profile::{
     Profile, ProfileKind, ReviewerPaths, SystemView, VerifyPaths, reviewer_profile, verify_profile,
 };
@@ -144,9 +146,13 @@ pub fn errno_name(errno: i32) -> String {
         (libc::ENOTDIR, "ENOTDIR"),
         (libc::ELOOP, "ELOOP"),
         (libc::E2BIG, "E2BIG"),
+        (libc::EINVAL, "EINVAL"),
+        (libc::ENOSPC, "ENOSPC"),
+        (libc::EUSERS, "EUSERS"),
         (libc::ETXTBSY, "ETXTBSY"),
         (libc::ENOMEM, "ENOMEM"),
         (backend::RESTRICT_FAILED_ERRNO, "sandbox_restrict_failed"),
+        (network::ISOLATION_FAILED_ERRNO, "network_isolation_failed"),
     ];
     known
         .iter()
@@ -283,5 +289,59 @@ mod tests {
             "sandbox_restrict_failed"
         );
         assert_eq!(errno_name(9999), "errno_9999");
+        assert_eq!(
+            errno_name(network::ISOLATION_FAILED_ERRNO),
+            "network_isolation_failed"
+        );
+        assert_eq!(errno_name(libc::EPERM), "EPERM");
+    }
+
+    /// An isolated profile runs in a network namespace of its own, or not at
+    /// all (§32.x feat/1b-network-gates). Where this host cannot isolate the
+    /// child reports the isolation errno instead of running.
+    #[test]
+    fn an_isolated_profile_gets_its_own_network_namespace_or_does_not_run() {
+        let backend = backend::probe();
+        if !backend.is_available() {
+            return;
+        }
+        let scratch = std::env::temp_dir().join(format!("af-sandbox-net-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let mut profile = reviewer_profile(&ReviewerPaths {
+            checkout: "/".into(),
+            scratch: scratch.clone(),
+            provider_state: scratch.clone(),
+        });
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(10),
+            grace: KILL_GRACE,
+            output_limit: 4096,
+        };
+        let argv = [
+            "/bin/sh".into(),
+            "-c".into(),
+            "readlink /proc/self/ns/net".into(),
+        ];
+        let host = std::fs::read_link("/proc/self/ns/net").unwrap();
+        let inherited = execute(backend, &profile, &[], &argv, limits).unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&inherited.stdout).trim(),
+            host.to_string_lossy()
+        );
+        profile.network = Network::Isolated;
+        let isolated = execute(backend, &profile, &[], &argv, limits).unwrap();
+        let _ = std::fs::remove_dir_all(&scratch);
+        match network::probe() {
+            Ok(()) => {
+                assert_eq!(isolated.spawn_errno, None, "{isolated:?}");
+                let seen = String::from_utf8_lossy(&isolated.stdout).trim().to_owned();
+                assert!(seen.starts_with("net:["), "{seen}");
+                assert_ne!(seen, host.to_string_lossy());
+            }
+            Err(_) => {
+                assert_eq!(isolated.spawn_errno, Some(network::ISOLATION_FAILED_ERRNO));
+                assert!(isolated.stdout.is_empty());
+            }
+        }
     }
 }

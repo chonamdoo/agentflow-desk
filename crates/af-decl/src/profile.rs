@@ -1,8 +1,11 @@
 //! Profile YAML (design §7.1·§9, v1 profile schema + stage-1 keys) and its
 //! `.local.yaml` overrides (R15 D-P3).
 //!
-//! Closed at every level (#300·G-P15). Gate mappings take exactly the seven
-//! keys `id, command, required, phase, timeout_s, execution, ci_check` (#325);
+//! Closed at every level (#300·G-P15). Gate mappings take exactly the eight
+//! keys `id, command, required, phase, timeout_s, execution, ci_check` (#325)
+//! and the 1b `network ∈ {none, required}` (§9 G-P8, §32.x
+//! feat/1b-network-gates — omitted means `none` and is not spelled out, so
+//! existing profiles keep their normal form and digests);
 //! `phase ∈ {pre-commit, pre-push, post-merge}`, absent or blank =
 //! `pre-commit` (#130·#132). `bundle.pinned.profile.digest` is the digest of
 //! the profile file's raw bytes (#300). Overrides are merged in the order
@@ -30,7 +33,11 @@ pub const GATE_KEYS: &[&str] = &[
     "timeout_s",
     "execution",
     "ci_check",
+    "network",
 ];
+
+/// `gates[].network` values (§9 G-P8); omitted = `none`.
+pub const NETWORK: &[&str] = &["none", "required"];
 
 const TOP: &[&str] = &[
     "id",
@@ -234,6 +241,13 @@ fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
             return Err(cx.err(n, &o.at("ci_check"), "only allowed when execution is ci"));
         }
         (_, None) => {}
+    }
+    if let Some(n) = o.get("network") {
+        // Closed, no blank default: an isolation typo never becomes the default.
+        out.insert(
+            "network".into(),
+            J::from(one_of(cx, n, &o.at("network"), NETWORK)?),
+        );
     }
     if let Some(n) = o.get("timeout_s") {
         out.insert(
@@ -892,6 +906,25 @@ mod tests {
             serde_json::json!({"id": "t", "command": ["pytest"], "required": true,
                                "phase": "pre-commit", "execution": "local"})
         );
+    }
+
+    #[test]
+    fn gate_network_is_closed_and_only_spelled_when_declared() {
+        let v =
+            check("id: p\ngates:\n  - {id: t, command: [pytest], network: required}\n").unwrap();
+        assert_eq!(v["gates"][0]["network"], "required");
+        let v = check("id: p\ngates:\n  - {id: t, command: [pytest], network: none}\n").unwrap();
+        assert_eq!(v["gates"][0]["network"], "none");
+        let v = check("id: p\ngates:\n  - {id: t, command: [pytest]}\n").unwrap();
+        assert!(v["gates"][0].get("network").is_none());
+        for bad in ["null", "''", "inherit", "[none]"] {
+            let text = format!("id: p\ngates:\n  - {{id: t, command: [pytest], network: {bad}}}\n");
+            let error = check(&text).unwrap_err();
+            assert!(
+                error.contains("must be one of none, required"),
+                "{bad}: {error}"
+            );
+        }
     }
 
     #[test]

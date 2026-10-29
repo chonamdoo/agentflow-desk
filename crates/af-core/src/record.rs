@@ -201,10 +201,25 @@ pub struct RunCreated {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repo_id: Option<String>,
     /// §9 G-P8: whether verify gate execution had its network removed. 1a
-    /// records `inherit` (not enforced); `none_enforced` only for a run
-    /// whose gates really ran under `unshare -n` (1b).
+    /// records `inherit` (not enforced); 1b (§32.x feat/1b-network-gates)
+    /// pins `none_enforced` when the start probe could isolate — every
+    /// `network: none` gate of the run then runs in its own network
+    /// namespace or not at all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_network: Option<VerifyNetwork>,
+    /// §32.x feat/1b-network-gates: the start probe behind `verify_network`
+    /// (absent in runs of earlier kits).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_network_probe: Option<NetworkProbe>,
+}
+
+/// A network isolation probe: whether it worked, and the errno symbol of
+/// the step that failed.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NetworkProbe {
+    pub available: bool,
+    pub errno: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

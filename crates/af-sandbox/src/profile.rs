@@ -75,6 +75,10 @@ pub struct Profile {
     /// `env` is applied (`false`: the child sees exactly `env` — the
     /// controller verify path, §9 G-P8).
     pub inherit_env: bool,
+    /// The child's network (§32.x feat/1b-network-gates): both profiles
+    /// inherit by default; the controller verify isolates `network: none`
+    /// gates.
+    pub network: crate::network::Network,
 }
 
 /// Top-level names that exist under `/` and `/etc` on this host.
@@ -224,6 +228,7 @@ pub fn verify_profile(paths: &VerifyPaths, view: &SystemView) -> Profile {
             .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
             .collect(),
         inherit_env: true,
+        network: crate::network::Network::Inherit,
     }
 }
 
@@ -242,6 +247,7 @@ pub fn reviewer_profile(paths: &ReviewerPaths) -> Profile {
         cwd: paths.checkout.clone(),
         env: Vec::new(),
         inherit_env: true,
+        network: crate::network::Network::Inherit,
     }
 }
 

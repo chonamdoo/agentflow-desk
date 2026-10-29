@@ -50,23 +50,29 @@ def loopback():
         return ok
     except OSError as error:
         return "%s" % (error.errno,)
-print("NET=" + json.dumps({"ns": os.readlink("/proc/self/ns/net"),
+print("NET=" + json.dumps({"ns": os.readlink("/proc/self/ns/net"), "uid": os.getuid(),
                            "ifaces": sorted(name for _, name in socket.if_nameindex()),
                            "loopback": loopback()}, sort_keys=True))
 junit([("test_net", "passed")])
 """)
 
 # seccomp: unshare(2) -> EPERM for the process and everything it starts.
-NO_NETNS = r'''
+# ONLY_PLAIN refuses only a plain unshare(CLONE_NEWNET) (what a process
+# without CAP_SYS_ADMIN gets), so the user-namespace path is what is left.
+NO_NETNS = r"""
 import ctypes, os, struct, sys
 ARCH = {"x86_64": (0xC000003E, 272), "aarch64": (0xC00000B7, 97)}
 audit, nr = ARCH[os.uname().machine]
 def ins(code, jt, jf, k):
     return struct.pack("HBBI", code, jt, jf, k)
-ALLOW, EPERM = 0x7FFF0000, 0x00050000 | 1
-prog = b"".join([ins(0x20, 0, 0, 4), ins(0x15, 1, 0, audit), ins(0x06, 0, 0, ALLOW),
-                 ins(0x20, 0, 0, 0), ins(0x15, 0, 1, nr), ins(0x06, 0, 0, EPERM),
-                 ins(0x06, 0, 0, ALLOW)])
+ALLOW, EPERM, CLONE_NEWNET = 0x7FFF0000, 0x00050000 | 1, 0x40000000
+head = [ins(0x20, 0, 0, 4), ins(0x15, 1, 0, audit), ins(0x06, 0, 0, ALLOW), ins(0x20, 0, 0, 0)]
+if ONLY_PLAIN:
+    body = [ins(0x15, 0, 3, nr), ins(0x20, 0, 0, 16), ins(0x15, 0, 1, CLONE_NEWNET),
+            ins(0x06, 0, 0, EPERM), ins(0x06, 0, 0, ALLOW)]
+else:
+    body = [ins(0x15, 0, 1, nr), ins(0x06, 0, 0, EPERM), ins(0x06, 0, 0, ALLOW)]
+prog = b"".join(head + body)
 buf = ctypes.create_string_buffer(prog, len(prog))
 class Fprog(ctypes.Structure):
     _fields_ = [("len", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
@@ -75,7 +81,7 @@ libc = ctypes.CDLL(None, use_errno=True)
 if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.prctl(22, 2, ctypes.byref(fprog), 0, 0) != 0:
     sys.exit("seccomp filter refused: errno %d" % ctypes.get_errno())
 os.execv(TARGET, [TARGET, *sys.argv[1:]])
-'''
+"""
 
 
 def _needs_isolation() -> None:
@@ -88,11 +94,13 @@ def _needs_seccomp() -> None:
         pytest.skip("the seccomp fixture knows x86_64 and aarch64 only")
 
 
-def _no_netns(tmp_path: Path, target: Path) -> Path:
-    """A launcher of ``target`` under which ``unshare(2)`` fails with EPERM."""
-    path = tmp_path / "bin" / "af-no-netns"
+def _no_netns(tmp_path: Path, target: Path, *, only_plain: bool = False) -> Path:
+    """A launcher of ``target`` under which ``unshare(2)`` fails with EPERM (``only_plain``: only
+    ``unshare(CLONE_NEWNET)`` without a user namespace)."""
+    path = tmp_path / "bin" / ("af-no-plain-netns" if only_plain else "af-no-netns")
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f"#!{sys.executable} -I\nTARGET = {str(target)!r}\n" + NO_NETNS, encoding="utf-8")
+    path.write_text(f"#!{sys.executable} -I\nTARGET = {str(target)!r}\nONLY_PLAIN = {only_plain!r}\n"
+                    + NO_NETNS, encoding="utf-8")
     path.chmod(0o755)
     return path
 
@@ -100,6 +108,9 @@ def _no_netns(tmp_path: Path, target: Path) -> Path:
 def _filter_works(tmp_path: Path) -> None:
     probe = _no_netns(tmp_path / "check", Path("/usr/bin/unshare"))
     result = subprocess.run([str(probe), "-rn", "true"], capture_output=True, text=True, timeout=30)
+    assert result.returncode != 0 and "Operation not permitted" in result.stderr, result.stderr
+    plain = _no_netns(tmp_path / "check", Path("/usr/bin/unshare"), only_plain=True)
+    result = subprocess.run([str(plain), "-n", "true"], capture_output=True, text=True, timeout=30)
     assert result.returncode != 0 and "Operation not permitted" in result.stderr, result.stderr
 
 
@@ -117,18 +128,29 @@ def _gates() -> list[dict]:
             vh.gate("online", ["python3", "probe.py"], network="required")]
 
 
-def test_none_gates_run_without_network_and_required_gates_inherit_it(af_bin, tmp_path: Path):
-    """원장 해당 없음 — 설계 §9 G-P8·§32.x `feat/1b-network-gates`: 지원 host의 run은 `run.created.verify_network: none_enforced`(`verify_network_probe.available: true`)이고, `network` 생략·`none` gate는 새 network namespace(인터페이스 `lo`뿐, loopback 동작) 안에서, `required` gate만 host network로 돈다. receipt는 gate마다 선언(`network`)과 효과(`network_effective`), 스택마다 `network_probe`를 기록한다."""
+@pytest.mark.parametrize("path", ["direct", "user_namespace"])
+def test_none_gates_run_without_network_and_required_gates_inherit_it(af_bin, tmp_path: Path, path):
+    """원장 해당 없음 — 설계 §9 G-P8·§32.x `feat/1b-network-gates`: 지원 host의 run은 `run.created.verify_network: none_enforced`(`verify_network_probe.available: true`)이고, `network` 생략·`none` gate는 새 network namespace(인터페이스 `lo`뿐, loopback 동작) 안에서, `required` gate만 host network로 돈다. receipt는 gate마다 선언(`network`)과 효과(`network_effective`), 스택마다 `network_probe`를 기록한다. `user_namespace`: `CAP_SYS_ADMIN` 없는 `unshare(CLONE_NEWNET)` 거부(seccomp 재현)에서는 user namespace(항등 uid·gid 사상) 경로로 같은 격리를 얻는다."""
     _needs_isolation()
-    rp, body = vh.setup(af_bin, tmp_path, _gates(), files={"probe.py": PROBE})
+    launcher = None
+    if path == "user_namespace":
+        _needs_seccomp()
+        _filter_works(tmp_path)
+        launcher = _no_netns(tmp_path, ih.installed_binary(tmp_path / "leader"), only_plain=True)
+        if subprocess.run([str(_no_netns(tmp_path / "check", Path("/usr/bin/unshare"), only_plain=True)),
+                           "-rn", "true"], capture_output=True, timeout=30).returncode != 0:
+            pytest.skip("this host has no unprivileged user namespaces (unshare -rn)")
+    rp, body = vh.setup(af_bin, tmp_path, _gates(), files={"probe.py": PROBE}, start_binary=launcher)
     created = sh.one(rp, body["run"], "run.created")
     assert created["verify_network"] == "none_enforced"
     assert created["verify_network_probe"] == {"available": True, "errno": None}
     vh.work(rp, body, {"a.txt": "a\n"})
-    vh.cont(rp, body)
+    vh.cont(rp, body, binary=launcher)
     assert vh.results(rp, body)[-1]["payload"]["result"] == "green"
     rec = vh.receipt(rp, body)
     assert rec["network_probe"] == {"available": True, "errno": None}
+    uids = {gid: _net(vh.gate_of(rec, gid))["uid"] for gid in ("isolated", "online")}
+    assert uids["isolated"] == uids["online"] == os.getuid(), uids
     host = _host_ns()
     for gid in ("isolated", "declared_none"):
         gate = vh.gate_of(rec, gid)
