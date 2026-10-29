@@ -39,6 +39,8 @@ yaml-rust2 = { version = "=0.10.4", default-features = false }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+# Kani proof harnesses (`cargo kani`, docs/fuzzing.md) live under `cfg(kani)`.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(kani)"] }
 
 [workspace.lints.clippy]
 dbg_macro = "deny"

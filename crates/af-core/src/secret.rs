@@ -676,6 +676,33 @@ pub fn secret_field(unsealed: &Map<String, Value>) -> Option<String> {
         .map(|(path, _)| path)
 }
 
+/// Kani bounded proofs (design §32.x feat/1a-fuzz-kani; `cargo kani -p
+/// af-core`, docs/fuzzing.md). Only under `cfg(kani)`. `secret_shaped()`,
+/// `redact_argv()` and the `key=value` scan over symbolic text exhaust
+/// CBMC's memory here (the substring searches); the `fuzz/secret_redact`
+/// target covers them.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Basic auth never matches the redaction marker `redact_argv` writes
+    /// (after `-u`/`--user`, alone or attached), so its output passes the
+    /// re-check (the second fuzz find). Concrete inputs: a symbolic word on
+    /// top of the marker scan does not finish within the memory budget.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(24)]
+    fn basic_auth_never_matches_a_marker() {
+        const MARKER: &str = "<redacted:basic_auth>";
+        for prev in [Some("-u"), Some("--user"), None] {
+            assert!(!basic_auth(prev, MARKER));
+        }
+        assert!(!basic_auth(None, "-u<redacted:basic_auth>"));
+        assert!(!basic_auth(None, "--user=<redacted:basic_auth>"));
+        assert!(basic_auth(Some("-u"), "a:b"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
