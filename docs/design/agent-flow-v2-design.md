@@ -1336,6 +1336,13 @@ PR 12 구현으로 확정한 것. 각 항목의 계약 본문은 §9·§10.5·§
 - **recovery matrix `revision_cap` 행**: ack 잔여 = 재평가형(resume-closed, `continue --approve`, attempt·round 비소비), 소진 = 상한 계열(abort-only); guard `test_recovery_matrix_revision_cap_row`(PR 15 matrix v0에 편입).
 - **C-mid 골격(§6.2)**: `evals/midrun/{catalog.yaml, drive.py, judge.py, __main__.py}`. 카탈로그는 1a strata 전부 + S14(1b) + **S12′(`S12p`, product-gaps G-P6)**. CI는 `selfcheck`만(판정기·drive 규칙 자체 검증, 모델 호출 0), `run`은 `--budget-usd` ≤ `AF_JOB_BUDGET_USD` 필수이고 host 턴 구동기(1b `claude -p` smoke) 전에는 모든 행이 `inconclusive`. behavioral oracle fixture 프로젝트·턴 구동기·스크립트 agent의 실제 `af` 구동은 후속.
 
+### 32.x — `feat/1-verify-zero-executed` 구현 확정
+
+§9 `evidence.verify` (2) "실행 테스트 수 0은 실패"와 (4) receipt 규칙이 열어 둔 것을 다음으로 확정한다(번호는 머지 순서에 맞춰 조정).
+- **실행 수 정의**: 실행 테스트 수 = JUnit receipt의 testcase 중 passed + failed + error. `skipped` testcase는 실행이 아니다 — 전부 skipped인 receipt는 exit 0이어도 `fail(no_tests)`(route key `fail`). 실행 1건 이상이면 skipped가 섞여도 (2)는 충족한다. receipt `tests`는 testcase 수 그대로이고 `failing` 판정도 그대로다.
+- **적용 범위**: (2)는 receipt가 있는 gate에만 건다 — 테스트 gate(`pytest`·`py.test`·`python -m pytest`)와 `AF_VERIFY_JUNIT`에 JUnit을 쓴 그 밖 gate. 구분: (a) **JUnit 파일 없음** — 테스트 gate는 (4)대로 `error(no_receipt)`, 그 밖 gate(build형: `cargo build`·`./gradlew assembleDebug` 등)는 zero-tests 규칙 밖이라 exit 코드만으로 판정(exit 0 = `green`); (b) **JUnit 있음·testcase 0건** → `fail(no_tests)`; (c) **JUnit 있음·skipped만** → `fail(no_tests)`. pytest의 수집 0건은 exit 5라 이미 `fail(exit_5)`다.
+- **하네스 합성 testcase(§17 Stage C)**: C-skill gate `tools/check.py`가 verify 안에서 덧붙이는 `cskill_gate` testcase는 gate 전체 결과(컴파일 검사 + 저장소 자체 테스트)를 기록한 실행 1건으로 센다 — 테스트가 없거나 전부 skipped인 과제 저장소도 통과한다(의도: 그 gate의 계약은 "하네스 gate 통과"이고 테스트 존재 요구는 과제 정의의 몫이다).
+
 ### 32.x — PR 15(`feat/1-multi-work-recovery`) 구현 확정
 
 §20.2 PR 15 행을 구현하며 §4.3 INV-9·§6 해소 규칙 표·§14.1·§19가 열어 둔 것을 다음으로 확정한다(번호는 머지 순서에 맞춰 조정).

@@ -5,8 +5,10 @@
 //! `ENOEXEC`, …) or exit 126/127 is `unavailable` (neither failure nor RED);
 //! a timeout or a missing supervision receipt (group not reaped) is `error`;
 //! a test gate's missing or damaged JUnit receipt is `error` (v2.10.13); exit
-//! ≠ 0, a JUnit receipt with zero tests or with a failed/error case is
-//! `fail`; exit 0 otherwise is `green`.
+//! ≠ 0, a JUnit receipt with zero executed tests (passed + failed + error —
+//! a skipped case is not executed, §32.x) or with a failed/error case is
+//! `fail`; exit 0 otherwise is `green`. A gate that is not a test gate and
+//! wrote no JUnit (`NotRequired`, a build) is judged by its exit code alone.
 //!
 //! The stack: a required `unavailable` blocks (`gate_unavailable`); any
 //! `error` — optional gates included, a timed-out gate is never green —
@@ -56,6 +58,8 @@ pub enum Receipt {
     Damaged,
     Parsed {
         tests: usize,
+        /// Passed + failed + error cases; skipped ones are not executed.
+        executed: usize,
         failing: usize,
     },
 }
@@ -86,7 +90,7 @@ pub fn classify(o: &Observed) -> (Outcome, String) {
         (Some(0), _) => match o.receipt {
             Receipt::Absent => (Outcome::Error, "no_receipt".to_owned()),
             Receipt::Damaged => (Outcome::Error, "receipt_damaged".to_owned()),
-            Receipt::Parsed { tests: 0, .. } => (Outcome::Fail, "no_tests".to_owned()),
+            Receipt::Parsed { executed: 0, .. } => (Outcome::Fail, "no_tests".to_owned()),
             Receipt::Parsed { failing, .. } if failing > 0 => {
                 (Outcome::Fail, "failed_cases".to_owned())
             }
@@ -155,14 +159,36 @@ mod tests {
         let empty = Observed {
             receipt: Receipt::Parsed {
                 tests: 0,
+                executed: 0,
                 failing: 0,
             },
             ..exited(0)
         };
         assert_eq!(classify(&empty), (Outcome::Fail, "no_tests".into()));
+        let all_skipped = Observed {
+            receipt: Receipt::Parsed {
+                tests: 2,
+                executed: 0,
+                failing: 0,
+            },
+            ..exited(0)
+        };
+        assert_eq!(classify(&all_skipped), (Outcome::Fail, "no_tests".into()));
+        let some_skipped = Observed {
+            receipt: Receipt::Parsed {
+                tests: 2,
+                executed: 1,
+                failing: 0,
+            },
+            ..exited(0)
+        };
+        assert_eq!(classify(&some_skipped), (Outcome::Green, "exit_0".into()));
+        // A build-type gate that writes no JUnit has no zero-tests rule.
+        assert_eq!(classify(&exited(0)), (Outcome::Green, "exit_0".into()));
         let failing = Observed {
             receipt: Receipt::Parsed {
                 tests: 2,
+                executed: 2,
                 failing: 1,
             },
             ..exited(0)

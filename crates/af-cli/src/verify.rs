@@ -1092,9 +1092,15 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
                         )
                     })
                     .count();
+                // §9 (2): a skipped case is not an executed test (§32.x).
+                let executed = cases
+                    .iter()
+                    .filter(|c| c.outcome != junit::CaseOutcome::Skipped)
+                    .count();
                 (
                     Receipt::Parsed {
                         tests: cases.len(),
+                        executed,
                         failing,
                     },
                     cases,
