@@ -37,7 +37,8 @@ use std::time::Duration;
 
 use af_core::graph::Kind;
 use af_core::ledger::{Record, sha256_hex};
-use af_core::record::{BundleState, Payload, StackPin, VerifierKind};
+use af_core::record::{BundleState, CostKind, CostStatus, Payload, StackPin, VerifierKind};
+use af_core::taxonomy::ProviderKind;
 use af_install::kitjson::KitRecord;
 use af_review::launch::{self, Reviewer, Rule};
 use af_review::parse::{self, Verdict};
@@ -60,8 +61,15 @@ fn kill_pid(pid: u32) {
 
 type Fail = (String, u8);
 
-/// One reviewer's `(evidence.review, output, cost.call)`.
-type Collected = (Map<String, Value>, Option<Vec<u8>>, Map<String, Value>);
+/// One reviewer's outcome: its `evidence.review` (none when a
+/// non-consuming provider outage kept the review from happening), its
+/// `provider.error`, the output kept as a diagnostic copy and its `cost.call`.
+struct Collected {
+    review: Option<Map<String, Value>>,
+    provider_error: Option<Map<String, Value>>,
+    output: Option<Vec<u8>>,
+    call: Map<String, Value>,
+}
 
 /// The kit generalist angle (R14 V26: `review:<angle>` ∈ profile angles ∪
 /// this one) and its template asset.
@@ -529,6 +537,101 @@ impl Drop for JobClaim {
     }
 }
 
+/// The adapter's `provider.error` observation of a Claude reviewer's output
+/// (design §5 rules (i)–(vi)): the last one, if any.
+fn provider_observation(o: &af_sandbox::Outcome) -> Option<af_host::collect::ProviderObservation> {
+    use af_host::collect::ProcessEnd;
+    let end = match (o.exit_code, o.signal) {
+        (Some(code), _) => ProcessEnd::Exited(i64::from(code)),
+        (None, Some(signal)) => ProcessEnd::Signaled(signal),
+        (None, None) => ProcessEnd::Unobserved,
+    };
+    af_host::collect::collect(af_host::Host::Claude, &o.stdout, end)
+        .provider_errors
+        .pop()
+}
+
+/// The respawn due for a reviewer outage (design §32.x PR 15): `None` when
+/// the active invocation is no review or its latest outage is not a
+/// reviewer's; else `Ok` when `observed_at + retry_after` has passed at `now`
+/// (seconds since the epoch), `Err(retry_at)` before it.
+pub fn retry_due(
+    records: &[Record],
+    retry_after: Option<u64>,
+    now: i64,
+) -> Option<Result<(), i64>> {
+    job(records)?;
+    let state = af_core::next::fold(records);
+    let entered = state.active()?.entered;
+    let latest = records
+        .iter()
+        .rev()
+        .take_while(|r| r.seq > entered)
+        .find_map(|r| match &r.payload {
+            Payload::ProviderError(e) => Some(e),
+            _ => None,
+        })?;
+    if latest.kind != ProviderKind::Reviewer {
+        return None;
+    }
+    let Some(at) = crate::project::epoch_seconds(&latest.observed_at) else {
+        return Some(Ok(()));
+    };
+    let due = at.saturating_add(i64::try_from(retry_after.unwrap_or(0)).unwrap_or(i64::MAX));
+    Some(if now >= due { Ok(()) } else { Err(due) })
+}
+
+/// Confirmations of reviewer calls whose job died between the pre-record
+/// and the result (design §14.1 "모델 CLI spawn 후, collect 전", §32.x PR
+/// 15): with no live review-job owner, every reviewer `cost.call{incomplete}`
+/// without a later record of its `call_id` is confirmed `unobserved` once.
+pub fn orphaned_calls(records: &[Record], run: &str) -> Vec<Map<String, Value>> {
+    let mut settled = std::collections::BTreeSet::new();
+    let mut pending: Vec<&af_core::record::CostCall> = Vec::new();
+    for r in records {
+        if let Payload::CostCall(c) = &r.payload
+            && c.kind == CostKind::Reviewer
+        {
+            if c.status == CostStatus::Incomplete {
+                if !pending.iter().any(|p| p.call_id == c.call_id) {
+                    pending.push(c);
+                }
+            } else {
+                settled.insert(c.call_id.clone());
+            }
+        }
+    }
+    pending.retain(|c| !settled.contains(&c.call_id));
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    // A live review-job owner still holds its calls (the root exists then:
+    // the job made it).
+    if let Ok(root) = verify::run_root(records, run)
+        && let Some((pid, start)) = job_owner(&root)
+        && af_sandbox::same_process(pid, start)
+    {
+        return Vec::new();
+    }
+    pending
+        .into_iter()
+        .map(|c| {
+            verify::rec(
+                "cost.call",
+                json!({
+                    "call_id": c.call_id, "kind": "reviewer",
+                    "model_requested": c.model_requested, "model_observed": null, "fallback": null,
+                    "kit_version": VERSION, "effort": c.effort,
+                    "input_tokens": null, "cache_creation_input_tokens": null,
+                    "cache_read_input_tokens": null, "output_tokens": null, "usd": null,
+                    "status": "unobserved", "node_invocation": c.node_invocation,
+                    "started": null, "ended": null,
+                }),
+            )
+        })
+        .collect()
+}
+
 struct Slot {
     reviewer: Reviewer,
     pin: Pinned,
@@ -956,11 +1059,28 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             },
             _ => "unavailable",
         };
-        let fact = verify::rec(
-            "evidence.review",
-            json!({"sha": sha, "tree_hash": tree_hash, "verdict": verdict,
-                   "reviewer": slot.reviewer.provider, "angle": GENERALIST, "provenance": prov}),
-        );
+        // §32.x PR 15 (G-P1): Claude's result read with the adapter's
+        // `provider.error` rules — an outage is a fact of the call, not a
+        // review (a non-consuming one leaves no `evidence.review`).
+        let outage = (slot.reviewer.provider == "claude")
+            .then(|| outcome.as_ref().and_then(provider_observation))
+            .flatten();
+        let fact = match &outage {
+            Some(obs) if !obs.category.consumes_attempt() => None,
+            _ => Some(verify::rec(
+                "evidence.review",
+                json!({"sha": sha, "tree_hash": tree_hash, "verdict": verdict,
+                       "reviewer": slot.reviewer.provider, "angle": GENERALIST, "provenance": prov}),
+            )),
+        };
+        let provider_error = outage.map(|obs| {
+            verify::rec(
+                "provider.error",
+                json!({"call_id": slot.call_id, "kind": "reviewer", "category": obs.category,
+                       "retry_after_s": obs.retry_after_s, "request_id": obs.request_id,
+                       "observed_from": obs.observed_from, "observed_at": ended}),
+            )
+        });
         let observed = claude.is_some() || codex_tokens.is_some();
         let mut call = json!({
             "call_id": slot.call_id, "kind": "reviewer",
@@ -980,7 +1100,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         }
         let call = verify::rec("cost.call", call);
         // The diagnostic copy is what the parser read (Claude: the `result`).
-        results.push((fact, review_text, call));
+        results.push(Collected {
+            review: fact,
+            provider_error,
+            output: review_text,
+            call,
+        });
     }
     af_sandbox::interrupt_handlers(false);
     let interrupted = af_sandbox::interrupted();
@@ -1025,20 +1150,31 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             unauthenticated: Vec::new(),
         });
     }
-    for (fact, output, call) in results {
-        let seq = verify::append_held(cx.dir, &lock, cx.run, vec![fact], &[None])?;
-        if let (Some(seq), Some(out)) = (seq.first(), output) {
-            // A diagnostic copy: its failure changes no fact (#234).
-            let _ = cx
-                .dir
-                .write_in(&lock, "review", &format!("{seq}.txt"), &out);
+    for done in results {
+        if let Some(error) = done.provider_error {
+            appended.extend(verify::append_held(
+                cx.dir,
+                &lock,
+                cx.run,
+                vec![error],
+                &[None],
+            )?);
         }
-        appended.extend(seq);
+        if let Some(fact) = done.review {
+            let seq = verify::append_held(cx.dir, &lock, cx.run, vec![fact], &[None])?;
+            if let (Some(seq), Some(out)) = (seq.first(), done.output) {
+                // A diagnostic copy: its failure changes no fact (#234).
+                let _ = cx
+                    .dir
+                    .write_in(&lock, "review", &format!("{seq}.txt"), &out);
+            }
+            appended.extend(seq);
+        }
         appended.extend(verify::append_held(
             cx.dir,
             &lock,
             cx.run,
-            vec![call],
+            vec![done.call],
             &[None],
         )?);
     }

@@ -61,10 +61,34 @@ fn free_string_fields_json() -> String {
     format!("[{}]", pairs.join(", "))
 }
 
+/// The INV-9 abort-only enumeration (design §32.x PR 15) as a JSON object.
+fn abort_only_json() -> String {
+    use af_core::recovery::{ABORT_ONLY_CONDITIONAL, ABORT_ONLY_REASONS, ABORT_ONLY_STATES};
+    let conditional: Vec<String> = ABORT_ONLY_CONDITIONAL
+        .iter()
+        .map(|(reason, when)| format!("\"{reason}\": \"{when}\""))
+        .collect();
+    format!(
+        "{{\"conditional\": {{{}}}, \"reasons\": {}, \"states\": {}}}",
+        conditional.join(", "),
+        json_string_array(ABORT_ONLY_REASONS),
+        json_string_array(ABORT_ONLY_STATES),
+    )
+}
+
+/// Every `blocked` reason (af-core's closed enum), sorted.
+fn blocked_reasons_json() -> String {
+    let mut reasons = af_core::decision::BLOCKED_REASONS.to_vec();
+    reasons.sort_unstable();
+    json_string_array(&reasons)
+}
+
 /// The constants as a JSON object with sorted keys and sorted arrays.
 pub fn dump_constants_json() -> String {
     format!(
-        "{{\"checkout_options\": {}, \"free_string_fields\": {}, \"launcher_names\": {}, \"lifecycle_exempt\": {}, \"own_abort\": \"{}\", \"pre_block_rules\": {}, \"protected_branches\": {}}}",
+        "{{\"abort_only\": {}, \"blocked_reasons\": {}, \"checkout_options\": {}, \"free_string_fields\": {}, \"launcher_names\": {}, \"lifecycle_exempt\": {}, \"own_abort\": \"{}\", \"pre_block_rules\": {}, \"protected_branches\": {}}}",
+        abort_only_json(),
+        blocked_reasons_json(),
         json_string_array(&CHECKOUT_OPTIONS),
         free_string_fields_json(),
         json_string_array(&LAUNCHER_NAMES),

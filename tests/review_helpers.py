@@ -12,7 +12,7 @@ The fixture is a plain subprocess that prints a review (design §9: "정상
 verdict subprocess"). What it prints and how it exits comes from the JSON
 file named by ``AF_FIXTURE_REVIEW`` in the environment ``continue`` runs
 with (the reviewer inherits it): ``{"<provider>"|"*": {"stdout": text,
-"stdout_b64": base64, "stderr": text, "plain": bool (Claude: no JSON envelope), "usd": n, "tokens": "1,234", "refresh": text (written to $CODEX_HOME/auth.json), "exit": n, "sleep": s, "child": bool}}``. Each launch
+"stdout_b64": base64, "stderr": text, "plain": bool (Claude: no JSON envelope), "envelope": {fields over Claude's result envelope}, "usd": n, "tokens": "1,234", "refresh": text (written to $CODEX_HOME/auth.json), "exit": n, "sleep": s, "child": bool}}``. Each launch
 also writes what it received — ``argv``, ``cwd``, ``HOME``, the prompt files
 it was handed — to ``$HOME/fixture-<provider>-<n>.json`` (the reviewer's
 provider state home, the one place the profile lets it write), so a guard
@@ -109,11 +109,13 @@ if "--output-format" in argv and argv[argv.index("--output-format") + 1] == "jso
     except UnicodeDecodeError:
         text = None
     if text is not None:
-        raw = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": text,
-                          "total_cost_usd": spec.get("usd", 0.0123),
-                          "usage": {"input_tokens": 10, "cache_creation_input_tokens": 20,
-                                    "cache_read_input_tokens": 30, "output_tokens": 40},
-                          "modelUsage": {spec.get("model", "fixture-model"): {}}}).encode("utf-8")
+        envelope = {"type": "result", "subtype": "success", "is_error": False, "result": text,
+                    "total_cost_usd": spec.get("usd", 0.0123),
+                    "usage": {"input_tokens": 10, "cache_creation_input_tokens": 20,
+                              "cache_read_input_tokens": 30, "output_tokens": 40},
+                    "modelUsage": {spec.get("model", "fixture-model"): {}}}
+        envelope.update(spec.get("envelope", {}))
+        raw = json.dumps(envelope).encode("utf-8")
 sys.stdout.buffer.write(raw)
 sys.stdout.flush()
 if spec.get("stderr"):
