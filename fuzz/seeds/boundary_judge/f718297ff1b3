@@ -1,0 +1,1 @@
+find /l -name x -delete; echo $(cat <(ls /w))

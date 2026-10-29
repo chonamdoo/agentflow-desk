@@ -1,0 +1,1 @@
+cd /w/int-r1 && git -C /l reset --hard

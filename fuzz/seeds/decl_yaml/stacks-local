@@ -1,0 +1,4 @@
+stacks:
+  - id: web
+    profile: nextjs
+    root: web
