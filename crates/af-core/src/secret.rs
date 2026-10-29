@@ -431,9 +431,11 @@ fn basic_auth(prev: Option<&str>, word: &str) -> bool {
         _ => return false,
     };
     let value = bare_word(value);
-    value
-        .split_once(':')
-        .is_some_and(|(user, pass)| !user.is_empty() && !clean_value(pass))
+    // A redaction marker is clean even though it holds a `:` itself.
+    !redacted(value)
+        && value
+            .split_once(':')
+            .is_some_and(|(user, pass)| !user.is_empty() && !clean_value(pass))
 }
 
 /// `docker login … -p <x>` / `-p<x>` / `--password[=]<x>` (a bare `-p` is a
@@ -685,6 +687,36 @@ mod tests {
     }
 
     const GH: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+
+    #[test]
+    fn a_redacted_basic_auth_value_passes_the_writer_recheck() {
+        // fuzz secret_redact (feat/1a-fuzz-kani): `<redacted:basic_auth>`
+        // itself holds a `:`, so after `-u`/`--user` it read as `user:pass`
+        // again and the redacted argv still failed `argv_secret` — the
+        // writer would refuse the spool's own `evidence.command`.
+        for words in [
+            &["curl", "-u", "admin:hunter2", "https://x"][..],
+            &["curl", "--user", "admin:hunter2", "https://x"],
+            &["x", "-u", "\u{5}!:\u{b}"],
+        ] {
+            let (out, changed) = redact_argv(&argv(words));
+            assert!(changed, "{words:?}");
+            assert_eq!(argv_secret(&out), None, "{words:?} → {out:?}");
+            assert!(!out.iter().any(|w| w.contains("hunter2")), "{out:?}");
+        }
+        assert_eq!(
+            redact_argv(&argv(&["curl", "-u", "admin:hunter2"])).0,
+            argv(&["curl", "-u", "<redacted:basic_auth>"])
+        );
+        assert_eq!(
+            argv_secret(&argv(&["curl", "-u", "<redacted:basic_auth>"])),
+            None
+        );
+        assert_eq!(
+            argv_secret(&argv(&["curl", "-u", "admin:hunter2"])),
+            Some((2, "basic_auth"))
+        );
+    }
 
     #[test]
     fn a_non_ascii_character_before_an_equals_sign_is_not_a_panic() {
