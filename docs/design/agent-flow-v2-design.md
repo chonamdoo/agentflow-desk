@@ -847,6 +847,32 @@ budget(USD, per run), wall time, attempts(invocation당 retry, `attempt_cap`), c
 
 **1a 종료 조건(전체, v2.10)**: (1) INV-1~9 property·recovery matrix·concurrency T1–T12 통과; (2) §18 `1a` guard 전수 이관 — 대응표 `1a` **166행**(`first_pr` 전수, 위 검증 명령·guard) + R14·R15·product-gaps·v2.10 설계 guard; (3) **Linux x86_64 `install.sh` 설치본에서 Landlock backend로 fixture reviewer `done` 도달**(PR 12), backend 없음은 `blocked(review_unavailable)` exit 2가 결정적; (4) R11 — `spec.observed`(비밀 모양 원문 없는 fact 포함)·`wait`·recorder·`policy override`·revision 엣지 fixture(PR 13·14); (5) R12·R13 — Claude·generic adapter·take-over·다중 run `status`·stale claim·`--clear-stale-lock`(PR 9·15); (6) R14 — local 스킬 staging attach run이 `done`에 닿고 `render.emitted` digest·`delivery`·`prefix_digest` 불변(PR 16); (7) **R15** — auto 단일 스택 pin 배너·모호 rc 2 → staging confirm → pin·두 clone의 `bundle.pinned.profile.effective_digest` 동일(진단 provenance 상이 허용)·env는 W-P5만(PR 9·17); (8) **product-gaps** — fixture provider 529 ×2 뒤 attempt 1로 `done`(`provider.error` 2건·`provider_unavailable` 해소·모델 2필드 일치, PR 15), 골든 render 코퍼스·토큰 회귀 게이트·unknown key guard·`af replay`(두 열)가 CI required check, host 세션 `cost.call`이 transcript 관측으로 채워짐; (9) **v2.10** — SPEC/plan/handoff/argv 비밀 왕복 fixture(G-P7 (4))가 ledger에 원문도 마스킹본도 남기지 않고 같은 run이 재개(PR 5·13), schema 오류 11회와 의미 거부 5회의 종단이 다름(PR 11), kit mismatch `continue` 거부(PR 9). 실 provider `done`은 수동 smoke(§16.1). 2단계 측정은 1a 종료 뒤.
 
+### 20.3 1b 개발 계획 표 (2026-10-29 초안 — 사용자 지시 "기능을 다 만들고 실험", 1a 종료 뒤 착수)
+
+§20 1b 행과 1a 머지에서 미룬 항목(§32.x 각 PR의 "deferred", §34 범위 밖)을 PR 단위로 나눈다. 번호는 착수 순서의 기본값이며 의존이 없는 것은 병렬로 진행한다. 각 PR은 1a와 같은 규칙(설계 확정 절 → RED guard → 구현 → 로컬 전체 검증; Actions 쿼터 소진 동안은 로컬 검증 후 머지)을 따른다. **외부에 공개되는 행동**(npm 게시·GitHub Release·서명)은 구현과 dry run까지만 하고 게시는 사용자 확인 뒤.
+
+| # | 브랜치 | 범위 | 의존 | 외부 조건 |
+|---|---|---|---|---|
+| 1 | `feat/1b-review-loop` | §34 후속: 작업자 반박·열린 결정(handoff·"Decision for you")을 다음 review render와 `done` 판정에 전달(스모크 거짓 완료 계열)·verify 실패 case id(receipt digest pin)·findings 구조화·`af review show`·Codex reviewer `provider.error`·V27 render 정적 검사(1a 미구현분) | — | — |
+| 2 | `feat/1b-install-maint` | prune·backups 복구·`--force-managed`·`--migrate-root-context`·`gc`(`.superseded` binding·receipt 수거)·stale 경고 | — | — |
+| 3 | `feat/1b-uninstall-v1` | `uninstall --purge-state`("v1 재설치 가능")·v1 등록 잔재 감지·`--remove-v1-registrations`·`v1-roundtrip` smoke | 2 | v1 설치본(references/ 읽기 전용, 실행 금지 — fixture로) |
+| 4 | `feat/1b-export` | `af export`(§16.1)·G-P18 `--support` manifest·G-P22 `--redact-free-text` | — | — |
+| 5 | `feat/1b-host-conformance` | L-D 러너·투영 schema 1·C01–C21·`assets/conformance.json`·`status` 카드 등급·`doctor` 골격 | — | — |
+| 6 | `feat/1b-codex-omp-adapters` | Codex·OMP 등록(U2 (2)–(4))·exclude/discovery 실측(D-H16)·receipt·shim exit-2 #471·OMP extension 생성(실행 자산 digest)·3 host 등록 integrity 동형(#295)·G-P11 Codex/OMP/Pi usage | 5 | Codex CLI 있음; OMP·Pi 설치본 필요(없으면 fixture + 실측 보류 기록) |
+| 7 | `feat/1b-hooks-3` | comment-checker·stop-gate(세션 끝 정리 — Stage C 하네스의 대행을 제품으로)·session-render(R11 pending delta·허용 동작, G-P16 세션 교체 뒤 checkpoint 재주입, R14 본문 + 참조 줄) | 5·6 | — |
+| 8 | `feat/1b-doctor` | `doctor`(drift·conformance 등급·G-P17 은퇴 달력 `pricing.json.retirement_date`·스킬/스택 불일치) | 5 | — |
+| 9 | `feat/1b-skill-apply` | 적용 층 `apply/remove`·journal·`team.yaml` 바이트 보존 편집·host export 파생 정규화·W-S1/W-S4/W-S6·`user` tier·`--all` host 관측·수렴 guard | 6 | — |
+| 10 | `feat/1b-skill-sources` | 팀 source git/tarball/path·캐시·자료화 안전 집합·`source add/sync/update`·`doctor` drift·`search`·TTY 선택기·자동완성 | 9 | 네트워크 source는 사용자 지정 저장소만 |
+| 11 | `feat/1b-stack-verify` | 다중 스택 verify cwd=root·`provision_root`·캐시 키·build tool 충돌·단일 스택 rc 2 해제 + L8 잔여(Gradle test-results JUnit 수집·다른 toolchain probe·`~/.m2`) | — | — |
+| 12 | `feat/1b-stack-apply` | 설치 등급 `apply`·journal·`doctor` 불일치·선택기·수렴 guard | 9·11 | — |
+| 13 | `feat/1b-network-gates` | G-P8 `gates[].network`·`unshare -n` probe | 11 | — |
+| 14 | `feat/1b-observability` | G-P19 `status --watch`·OTel 상관·G-P20 `managed_hooks_present`·G-P21 `policy.subagents` | 5 | — |
+| 15 | `feat/1b-multi` | `--registration shared`(portable host)·L-H 하네스·`host-canary`·T6 M=4 측정·`leader_ff` M≥2(D-M6)·C-multi Stage A | 6 | 측정 비용(사용자 확인) |
+| 16 | `feat/1b-prompt-context` | R11 `prompt-context`(UserPromptSubmit, Claude만 — **C-mid H2 통과 시에만**)·`--reuse-existing-worktree` 미확정 delta 배너·C-mid Stage A 측정 | 7 | 측정 비용(사용자 확인); H2 미통과면 기각 기록 |
+| 17 | `feat/1b-packaging` | npm wrapper `agent-flow-kit@2`·플랫폼 패키지(lifecycle script 0)·linux-arm64·darwin-arm64(미서명) 빌드·`install-smoke-npm` | — | **게시는 사용자 확인**; darwin 빌드는 CI runner 필요(쿼터) |
+
+**1b 종료 조건**: §20 1b 행 그대로(§18 `1b` guard 이관, `install-smoke-npm`·`v1-roundtrip` smoke, 3 host 등록 integrity 동형 #295) + 위 1·7의 거짓 완료 계열 guard. **그 뒤**: 설계 동결 → 봉인 코퍼스 v2 → 확증 Stage C 1회(§17, 사용자 확인).
+
 
 ---
 
@@ -1600,3 +1626,5 @@ smoke 예산($50, §17) 안에서 실제 host로 잰 사실과 그 처분이다.
 **guard(RED 먼저)**: `test_review_rework_render_carries_every_requesting_reviewer_escaped_with_digest`·`test_verify_fail_inside_review_window_gives_verify_reasons_not_empty`·`test_rework_reasons_absent_on_forward_and_revision_kept_on_retry`·`test_review_copy_is_content_addressed_readable_by_the_worker_and_written_before_the_fact`·`test_missing_or_changed_review_copy_is_named_and_render_task_falls_back_to_the_stored_render`·`test_secret_shaped_review_lines_are_withheld_line_by_line`·`test_rework_reasons_are_capped_and_can_never_overflow_the_render`·`test_review_output_tag_spoofing_is_escaped`·`test_rework_reasons_never_change_the_decision`.
 
 **원장**: #234 유지(사본 실패 → 결과·routing 불변), #28·#389 유지(verdict 파서 불변 — 본문은 파서를 다시 타지 않는다), §13(d) 비밀 모양 공통 검사(줄 단위 적용).
+
+**스모크(2026-10-29, PR #38 뒤, dev S1–S4 × 2, on만, $7.13 — 판정 없음)**: `request-changes` 뒤 `done` 회복 3/3(Stage C 탐색 0/9), on 완료 8/8. 거짓 완료 1건은 작업자가 frozen 파일 제약으로 일부만 고치고 "Decision for you"를 남겼는데 두 reviewer가 approve한 경우 — **후속 검토 항목**: 작업자 보고의 열린 결정(handoff·최종 보고)이 reviewer render와 `done` 판정에 닿지 않는다(§34 M4와 같은 계열, 1b reviewer render 설계에서 함께). 집계: `evals/skills/results/smoke-34-2026-10-29/`.
