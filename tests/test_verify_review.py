@@ -514,3 +514,17 @@ def test_a_checkout_that_cannot_be_materialized_is_recorded_against_the_tree(af_
     assert (final["result"], final["reason"]) == ("error", "checkout_failed")
     assert final["tree_hash"] == tree
     assert vh.decision(result) == {"decision": "blocked", "reason": "graph_declared", "node": "verify", "key": "error"}
+
+
+def test_a_review_decision_without_reviewers_tells_the_session_its_part_is_done(af_bin, tmp_path: Path):
+    """원장 #291 — 유지(조용한 반복 0: 출력이 다음 행동을 말한다) — 설계 §33.13(2026-10-29 on 비용 분해): 1a kit는 reviewer를 띄우지 않으므로 verify green 뒤 `review` Decision의 `continue`는 stderr `review_hint:`로 세션의 몫이 끝났다고 말한다(stdout v1 줄 집합은 닫힌 그대로, ledger에 쓰지 않음); review 전 단계에서는 그 줄이 없다."""
+    script = vh.gate_script("junit([('test_ok', 'passed')])\nprint('ok')")
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script})
+    before = vh.cont(rp, body)
+    assert "review_hint:" not in before.stderr
+    vh.work(rp, body, {"src/a.py": "a = 1\n"})
+    reviewed = vh.cont(rp, body)
+    assert vh.decision(reviewed)["decision"] == "review", reviewed.stdout
+    [hint] = [l for l in reviewed.stderr.splitlines() if l.startswith("review_hint:")]
+    assert "end the turn" in hint and "review_hint" not in reviewed.stdout
+    assert b"review_hint" not in (vh.run_dir(rp, body) / "ledger.jsonl").read_bytes()

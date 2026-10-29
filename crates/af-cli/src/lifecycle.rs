@@ -24,6 +24,9 @@ use std::path::{Path, PathBuf};
 use af_core::ledger::Record;
 use af_core::record::{BundleState, Payload, SubmitScope, UnmeasuredReason, WsState};
 use af_core::{Blocked, Decision};
+
+/// Whether this kit's `continue` launches reviewers (§20.2 PR 12).
+const REVIEWERS_AVAILABLE: bool = false;
 use af_install::kitjson::Installed;
 use serde_json::{Map, Value, json};
 
@@ -1096,6 +1099,14 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 "binding_hint: unbound — no session is bound to the current attempt of run {run} \
                  (hooks not registered, or the lifecycle command was wrapped in a pipe, redirect \
                  or command list); run `af continue --worktree {name}` as a single direct command"
+            );
+        }
+        // §33.13: stage 1a runs no reviewers (PR 12) — the session is told its
+        // part is done instead of looping on `next_command`.
+        if !REVIEWERS_AVAILABLE && decision == Decision::Review {
+            eprintln!(
+                "review_hint: this kit runs no reviewers yet (stage 1a) — the committed work is verified \
+                 and waits on review; the session's part is done, end the turn (`af status` shows the run)"
             );
         }
         // §33.13: what keeps the tree dirty, when the latest observation says so.
