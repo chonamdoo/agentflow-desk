@@ -168,7 +168,7 @@ raise SystemExit(1)
 
 
 def test_verify_runs_with_scratch_home_and_no_provider_keys(af_bin, tmp_path: Path):
-    """원장 해당 없음 — 설계 §9·§13(c) product-gaps G-P8: verify env = allowlist ∩ 비밀 제외 + `HOME=<scratch>`·`XDG_*=<scratch>` + `GIT_CONFIG_NOSYSTEM=1`·`GIT_OPTIONAL_LOCKS=0`; provider API 키·env 비밀은 전달되지 않는다. `run.created`는 `cost.coverage: controller_spawned_only`·`verify_network: inherit`(1a 미강제)를 기록하고 verify는 `cost.call`을 만들지 않는다."""
+    """원장 해당 없음 — 설계 §9·§13(c) product-gaps G-P8: verify env = allowlist ∩ 비밀 제외 + `HOME=<scratch>`·`XDG_*=<scratch>` + `GIT_CONFIG_NOSYSTEM=1`·`GIT_OPTIONAL_LOCKS=0`; provider API 키·env 비밀은 전달되지 않는다. `run.created`는 `cost.coverage: controller_spawned_only`·`verify_network`(1a `inherit` 미강제 → 1b §32.x `feat/1b-network-gates`: host probe가 가용이면 `none_enforced`)를 기록하고 verify는 `cost.call`을 만들지 않는다."""
     script = vh.gate_script("""
 import json, os, pathlib
 home = pathlib.Path(os.environ['HOME'])
@@ -186,7 +186,10 @@ junit([('test_env', 'passed')])
     rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": script})
     created = sh.one(rp, body["run"], "run.created")
     assert created["cost"] == {"coverage": "controller_spawned_only"}
-    assert created["verify_network"] == "inherit"
+    # 1b (§32.x feat/1b-network-gates): the start probe pins the mode — `none_enforced` where
+    # this host can make a network namespace, `inherit` (with the probe's errno) where not.
+    assert created["verify_network"] == ("none_enforced" if vh.host_isolates() else "inherit")
+    assert created["verify_network_probe"]["available"] is (created["verify_network"] == "none_enforced")
     calls = len(vh.of_type(rp, body, "cost.call"))
     vh.work(rp, body, {"a.txt": "a\n"})
     vh.cont(rp, body, extra_env=secrets)

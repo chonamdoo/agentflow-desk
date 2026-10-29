@@ -49,8 +49,12 @@ def uv_path() -> str:
 
 
 def gate(gid: str, command: list[str], *, required: bool = True, phase: str | None = None,
-         timeout_s: int | None = 30, execution: str | None = None, ci_check: str | None = None) -> dict:
+         timeout_s: int | None = 30, execution: str | None = None, ci_check: str | None = None,
+         network: str | None = None) -> dict:
     out = {"id": gid, "command": command, "required": required}
+    if network is not None:
+        # ``gates[].network: none|required`` (design §9 G-P8, §32.x feat/1b-network-gates).
+        out["network"] = network
     if phase is not None:
         out["phase"] = phase
     if timeout_s is not None:
@@ -70,7 +74,7 @@ def profile_yaml(gates: list[dict], *, provision: list[str] | None = None, pid: 
         lines.append("gates:")
         for g in gates:
             lines.append(f"  - id: {g['id']}")
-            for key in ("command", "required", "phase", "timeout_s", "execution", "ci_check"):
+            for key in ("command", "required", "phase", "timeout_s", "execution", "ci_check", "network"):
                 if key in g:
                     lines.append(f"    {key}: {json.dumps(g[key])}")
     else:
@@ -88,15 +92,18 @@ def profile_yaml(gates: list[dict], *, provision: list[str] | None = None, pid: 
 def setup(af_bin: Path, tmp_path: Path, gates: list[dict], *, files: dict[str, str] | None = None,
           provision: list[str] | None = None, uv: bool = False, start_args: tuple[str, ...] = (),
           extra_env: dict | None = None, gradle: dict | None = None,
-          install_args: tuple[str, ...] = ()) -> tuple[bh.Repo, dict]:
-    """An installed leader with ``files`` committed, the fixture profile, and a started run."""
+          install_args: tuple[str, ...] = (), start_binary: Path | None = None) -> tuple[bh.Repo, dict]:
+    """An installed leader with ``files`` committed, the fixture profile, and a started run.
+
+    ``start_binary`` runs ``start`` through another launcher of the installed
+    binary (the network guards' seccomp wrapper)."""
     install_args = (*(("--toolchain", f"uv={uv_path()}") if uv else ()), *install_args)
     rp = sh.setup(af_bin, tmp_path, files=files, install_args=install_args)
     sh.write(rp.leader / ".agent-flow" / "profiles" / f"{PROFILE}.yaml",
              profile_yaml(gates, provision=provision, gradle=gradle))
     if "--spec" not in start_args:
         start_args = (*start_args, "--spec", str(sh.spec_file(rp)))
-    body, _ = sh.ok_start(rp, "--profile", PROFILE, *start_args, extra_env=extra_env)
+    body, _ = sh.ok_start(rp, "--profile", PROFILE, *start_args, extra_env=extra_env, binary=start_binary)
     # The interpreter (§10.3): spec → plan → work before the worker commits.
     sh.to_work(rp, body["run"], ws=sh.ws_of(body), extra_env=extra_env)
     return rp, body
@@ -139,8 +146,8 @@ def attest_handoff(rp: bh.Repo, body: dict, **fields) -> dict:
 
 
 def cont(rp: bh.Repo, body: dict, *args: str, extra_env: dict | None = None, path: str = "/usr/bin:/bin",
-         timeout: int = 180) -> subprocess.CompletedProcess[str]:
-    return ih.run(rp.binary, "continue", "--run", body["run"], *args, cwd=rp.leader, home=rp.home,
+         timeout: int = 180, binary: Path | None = None) -> subprocess.CompletedProcess[str]:
+    return ih.run(binary or rp.binary, "continue", "--run", body["run"], *args, cwd=rp.leader, home=rp.home,
                   extra_env=extra_env, path=path, timeout=timeout)
 
 
@@ -218,3 +225,15 @@ def junit(cases):
 def gate_script(body: str) -> str:
     """A gate program (run as ``python3 <file>``) with the ``junit()`` helper."""
     return JUNIT + "\n" + body.strip() + "\n"
+
+
+def host_isolates() -> bool:
+    """Whether this host lets the test user make a network namespace — as root (``unshare -n``)
+    or through a user namespace (``unshare -rn``); design §32.x feat/1b-network-gates."""
+    for argv in (["unshare", "-n", "true"], ["unshare", "-rn", "true"]):
+        try:
+            if subprocess.run(argv, capture_output=True, timeout=10, check=False).returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return False
