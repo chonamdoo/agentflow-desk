@@ -388,9 +388,12 @@ def test_redact_free_text_replaces_every_registered_free_string_field(af_bin: Pa
     assert manifest["mode"]["redact_free_text"] is True
     assert manifest["redacted"] is True and manifest["chain_verified"] is False
     assert manifest["chain_root"] == original[-1]["hash"]
-    # argv is one registered field: every element is replaced (`make` too).
+    # argv is one registered field: every element is replaced (`make` too); so is every
+    # declared string of the first (non-canary) stack pin.
     assert _pointer(exported[8], "/payload/argv/0") == f"<redacted:free_text:sha256:{_sha(b'make')}>"
-    assert manifest["redactions"]["free_text"] == sum(len(p) for p in where.values()) + 1
+    first = exported[2]["payload"]["profile"]["stacks"][0]
+    assert all(first[k].startswith("<redacted:free_text:sha256:") for k in ("id", "profile", "root", "provision_root"))
+    assert manifest["redactions"]["free_text"] == sum(len(p) for p in where.values()) + 1 + 4
     assert manifest["replay"]["replayable"] is False and "replay.json" not in members
     omitted = {o["path"]: o for o in manifest["omitted"]}
     for sub, name in (("plan", "1.json"), ("handoff", f"{lf.DIGEST}.json"), ("render", "i3-1.md"),

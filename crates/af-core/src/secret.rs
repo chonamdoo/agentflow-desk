@@ -670,11 +670,183 @@ pub fn secret_field(unsealed: &Map<String, Value>) -> Option<String> {
         .map(|(path, _)| path)
 }
 
+/// The free-text marker prefix of an export copy (G-P22, §32.x
+/// `feat/1b-export`): `<redacted:free_text:sha256:<hex of the original>>`.
+pub const FREE_TEXT_MARKER: &str = "<redacted:free_text:sha256:";
+
+/// The marker of a free string that was itself secret-shaped: no digest.
+pub const SECRET_MARKER: &str = "<redacted:secret_shaped>";
+
+fn free_text_marker(text: &str) -> String {
+    format!(
+        "{FREE_TEXT_MARKER}{}>",
+        crate::ledger::sha256_hex(text.as_bytes())
+    )
+}
+
+/// `payload.items[3].verifier.target` → `/payload/items/3/verifier/target`.
+fn pointer(path: &str) -> String {
+    let mut out = String::from("/");
+    for c in path.chars() {
+        match c {
+            '.' | '[' => out.push('/'),
+            ']' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// G-P22 (§32.x `feat/1b-export` `--redact-free-text`): replace every
+/// registered free string of one ledger record (the [`free_strings`] paths
+/// and every `evidence.command.argv` element — the [`FREE_STRING_FIELDS`]
+/// registry, no second list) with a marker, in place: the digest marker of
+/// the original, or [`SECRET_MARKER`] when the original is secret-shaped.
+/// Keys, nesting and array lengths stay. A value that already is a
+/// `<redacted:…>` marker carries no text and stays. Returns how many values
+/// were replaced.
+pub fn redact_free_strings(record: &mut Value) -> usize {
+    let kind = record
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let Some(payload) = record.get("payload") else {
+        return 0;
+    };
+    let mut targets: Vec<(String, String)> = Vec::new();
+    if kind == "evidence.command" {
+        let Some(words) = payload.get("argv").and_then(Value::as_array) else {
+            return 0;
+        };
+        let mut argv: Vec<String> = words
+            .iter()
+            .map(|w| w.as_str().unwrap_or("").to_string())
+            .collect();
+        // Every element the argv rules flag (with its context), then the rest.
+        let mut secret = alloc::vec![false; argv.len()];
+        while let Some((index, _)) = argv_secret(&argv) {
+            secret[index] = true;
+            argv[index] = SECRET_MARKER.to_string();
+        }
+        for (i, word) in words.iter().enumerate() {
+            let Some(text) = word.as_str() else { continue };
+            if redacted(text) && !secret[i] {
+                continue;
+            }
+            let replacement = if secret[i] || secret_shaped(text).is_some() {
+                SECRET_MARKER.to_string()
+            } else {
+                free_text_marker(text)
+            };
+            targets.push((format!("/payload/argv/{i}"), replacement));
+        }
+    } else {
+        for (path, text) in free_strings(&kind, payload) {
+            if redacted(text) {
+                continue;
+            }
+            let replacement = if secret_shaped(text).is_some() {
+                SECRET_MARKER.to_string()
+            } else {
+                free_text_marker(text)
+            };
+            targets.push((pointer(&path), replacement));
+        }
+    }
+    let mut count = 0;
+    for (at, replacement) in targets {
+        if let Some(slot) = record.pointer_mut(&at) {
+            *slot = Value::String(replacement);
+            count += 1;
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use alloc::vec;
     use serde_json::json;
+
+    /// Guard `redaction_covers_every_free_string_field` (§32.x
+    /// `feat/1b-export`): after [`redact_free_strings`] no registered field
+    /// of any record kind holds text — each is a marker, a secret-shaped one
+    /// has no digest — and the writer check passes.
+    #[test]
+    fn redaction_covers_every_free_string_field() {
+        let secret = "password=hunter2";
+        let verifier = json!({"kind": "test", "target": "tt"});
+        let delta = json!([{"kind": "modified", "spec_id": "S", "requirement_before": "b",
+            "requirement_after": secret, "verifier": verifier}]);
+        let stacks = json!([{"id": "a", "profile": "p", "root": "r", "provision_root": "q",
+            "depends_on": ["z"]}]);
+        let cases = [
+            (
+                "spec.baselined",
+                json!({"items": [{"spec_id": "S", "requirement": "r", "verifier": verifier}],
+                "assumptions": [{"id": "A", "text": "t", "source": "s"}], "decision_sources": ["d", secret]}),
+            ),
+            ("spec.delta_confirmed", json!({"items": delta})),
+            ("spec.observed", json!({"items": delta})),
+            (
+                "plan.rejected",
+                json!({"errors": [{"path": "/x", "expected": "e", "got": secret}]}),
+            ),
+            (
+                "bundle.pinned",
+                json!({"profile": {"policy": {"require_gates_reason": "w"}, "stacks": stacks}}),
+            ),
+            ("evidence.verify", json!({"reason": "r"})),
+            ("handoff.written", json!({"reason": secret})),
+            (
+                "evidence.command",
+                json!({"argv": ["mysql", "-phunter2", "db", "<redacted:token>"]}),
+            ),
+        ];
+        let mut structs = alloc::collections::BTreeSet::new();
+        for (kind, payload) in cases {
+            let mut record = json!({"type": kind, "payload": payload});
+            let before = free_strings(kind, &record["payload"]).len();
+            let count = redact_free_strings(&mut record);
+            let after = free_strings(kind, &record["payload"]);
+            assert_eq!(after.len(), before, "{kind}");
+            for (path, text) in &after {
+                assert!(
+                    text.starts_with(FREE_TEXT_MARKER) || *text == SECRET_MARKER,
+                    "{kind} {path}"
+                );
+                assert!(!text.contains("hunter2"));
+            }
+            assert!(
+                secret_field(record.as_object().unwrap()).is_none(),
+                "{kind}"
+            );
+            if kind == "evidence.command" {
+                let argv = record["payload"]["argv"].as_array().unwrap();
+                assert_eq!(argv[1], json!(SECRET_MARKER));
+                assert_eq!(argv[3], json!("<redacted:token>"));
+                assert_eq!(count, 3);
+                structs.insert(("EvidenceCommand", "argv"));
+            } else {
+                assert_eq!(count, before, "{kind}");
+            }
+            for (path, _) in after {
+                let leaf = path.rsplit('.').next().unwrap();
+                let leaf = leaf.split('[').next().unwrap();
+                for (s, f) in FREE_STRING_FIELDS {
+                    if f == leaf {
+                        structs.insert((s, f));
+                    }
+                }
+            }
+        }
+        assert_eq!(structs.len(), FREE_STRING_FIELDS.len(), "{structs:?}");
+        let marked = free_text_marker("x");
+        assert_eq!(secret_shaped(&marked), None);
+        assert_eq!(secret_shaped(SECRET_MARKER), None);
+    }
 
     fn argv(words: &[&str]) -> Vec<String> {
         words.iter().map(|w| (*w).to_string()).collect()
