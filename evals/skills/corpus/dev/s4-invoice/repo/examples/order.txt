@@ -1,0 +1,6 @@
+customer: C-104, Bäckerei Kluge, DE, DE 123 456 789
+date: 2026-03-14
+# description | quantity | unit price | tax class
+Espresso machine service | 1 | 189.00
+Descaling tablets | 12 | 2.49 | reduced
+Coffee beans 1 kg | 3 | 17.90 | reduced

@@ -127,6 +127,15 @@ impl KitRecord {
     pub fn version(&self) -> &str {
         self.value["kit"]["version"].as_str().expect("validated")
     }
+    /// The recorded leader when it is not where the installation is read
+    /// from now: the repository moved or was renamed (§14.1 v2.10.15 R2).
+    pub fn moved_from(&self, layout: &Layout) -> Option<PathBuf> {
+        let recorded = PathBuf::from(self.value["root"]["leader"].as_str().expect("validated"));
+        let same = |a: &Path, b: &Path| {
+            a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+        };
+        (!same(&recorded, &layout.leader)).then_some(recorded)
+    }
     pub fn binary_path(&self) -> PathBuf {
         PathBuf::from(self.value["binary"]["path"].as_str().expect("validated"))
     }

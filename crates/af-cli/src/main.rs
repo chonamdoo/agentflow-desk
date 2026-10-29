@@ -143,11 +143,14 @@ const SELF_HANDLED: [&str; 7] = [
 /// Commands that still run here when the installation does not verify.
 const RECOVERY: [&str; 2] = ["status", "abort"];
 
-/// The hook names registered by `install` (packaging r1 §4.5, 1a).
-const HOOK_NAMES: [&str; 5] = [
+/// The hook names registered by `install` (packaging r1 §4.5, 1a; 1b
+/// `session-render`, §33.10).
+const HOOK_NAMES: [&str; 7] = [
     "bind-host-worktree",
     "guard-host-worktree",
     "guard-protected-branch",
+    "session-compacting",
+    "session-render",
     "spool-command-run",
     "worktree-tripwire",
 ];
@@ -552,9 +555,20 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             if !RECOVERY.contains(&args[0].as_str()) {
+                // §16 v2.10.15 R3: a clone without an installation is told the
+                // team's minimum kit (read only; never a Decision input).
+                let team = (word == "found")
+                    .then(|| {
+                        std::env::current_dir()
+                            .ok()
+                            .and_then(|cwd| team_min_version(&cwd))
+                    })
+                    .flatten()
+                    .map(|v| format!("; the team requires kit >= {v} (.agent-flow/team.yaml)"))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     io::stderr().lock(),
-                    "af: installation could not be {word}: {why} (only `status`, `abort` and \
+                    "af: installation could not be {word}: {why}{team} (only `status`, `abort` and \
                      `install` run; repair with `af install` or `af install --recover`)"
                 );
                 return ExitCode::from(2);
@@ -599,6 +613,18 @@ fn main() -> ExitCode {
             ExitCode::from(code)
         }
     }
+}
+
+/// `kit.min_version` of the leader's tracked team pin file, if it parses.
+fn team_min_version(cwd: &std::path::Path) -> Option<String> {
+    let common = af_git::common_dir(cwd).ok()?;
+    let leader = af_install::target::leader_of(&common)?;
+    let bytes = af_install::fsutil::read_regular(&leader.join(".agent-flow/team.yaml"))
+        .ok()
+        .flatten()?;
+    let doc = af_decl::yaml::load(&bytes, "team.yaml", 0).ok()?.to_json();
+    let min = doc.get("kit")?.get("min_version")?.as_str()?;
+    (af_core::secret::secret_shaped(min).is_none() && min.len() <= 64).then(|| min.to_owned())
 }
 
 #[cfg(test)]

@@ -42,6 +42,7 @@ use af_install::kitjson::KitRecord;
 use af_review::launch::{self, Reviewer, Rule};
 use af_review::parse::{self, Verdict};
 use af_review::prompt;
+use af_review::usage;
 use af_sandbox::{Backend, Limits, ReviewerPaths};
 use serde_json::{Map, Value, json};
 
@@ -66,6 +67,86 @@ type Collected = (Map<String, Value>, Option<Vec<u8>>, Map<String, Value>);
 /// this one) and its template asset.
 pub const GENERALIST: &str = "correctness";
 const TEMPLATE: &str = "templates/_shared/review/correctness.md";
+
+/// A provider's subscription login copied into the reviewer's provider home
+/// for one job (design §21, 2026-10-29 user decision): the reviewer never
+/// reads or writes the user's HOME; the controller copies the login in,
+/// writes a refreshed token back only when the original is still the one it
+/// copied, and removes the copy.
+struct SeededLogin {
+    /// The directory the reviewer is pointed at (`CODEX_HOME`).
+    dir: PathBuf,
+    original: PathBuf,
+    copied_digest: String,
+}
+
+impl SeededLogin {
+    const FILE: &'static str = "auth.json";
+
+    /// Codex: `$CODEX_HOME` or `$HOME/.codex`, only when no env key is set.
+    fn codex(provider_home: &Path) -> Option<Self> {
+        let keyed = launch::auth_env("codex")
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+        if keyed {
+            return None;
+        }
+        let source = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))?;
+        Self::seed(&source.join(Self::FILE), &provider_home.join(".codex"))
+    }
+
+    fn seed(original: &Path, dir: &Path) -> Option<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let bytes = fs::read(original).ok()?;
+        fs::create_dir_all(dir).ok()?;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(Self::FILE))
+            .ok()?;
+        std::io::Write::write_all(&mut file, &bytes).ok()?;
+        Some(Self {
+            dir: dir.to_owned(),
+            original: original.to_owned(),
+            copied_digest: sha256_hex(&bytes),
+        })
+    }
+
+    /// Write a refreshed copy back (temp file + rename next to the original)
+    /// when the original is unchanged since the copy; then remove the copy.
+    fn finish(self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let copy = self.dir.join(Self::FILE);
+        if let (Ok(now), Ok(current)) = (fs::read(&copy), fs::read(&self.original))
+            && sha256_hex(&now) != self.copied_digest
+            && sha256_hex(&current) == self.copied_digest
+            && let Some(parent) = self.original.parent()
+        {
+            let tmp = parent.join(format!(".auth.json.af-{}", std::process::id()));
+            let written = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .and_then(|mut f| {
+                    std::io::Write::write_all(&mut f, &now).and_then(|()| f.sync_all())
+                });
+            if written.is_ok() {
+                if fs::rename(&tmp, &self.original).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        let _ = fs::remove_file(&copy);
+    }
+}
 const SPEC_ARTIFACT: &str = ".agent-flow/spec.md";
 const TIMEOUT: Duration = Duration::from_secs(1800);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -404,6 +485,8 @@ fn materialize(
 /// What [`run`] appended.
 pub struct Ran {
     pub appended: Vec<u64>,
+    /// Providers whose reviewer failed to authenticate (display only, §21).
+    pub unauthenticated: Vec<String>,
     /// Another live `continue` owns the review job: nothing was launched,
     /// ended or recorded.
     pub busy: bool,
@@ -464,6 +547,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            unauthenticated: Vec::new(),
         });
     }
     // The reviewed pair: the latest tree's `(sha, tree_hash)` (INV-5).
@@ -486,6 +570,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: true,
+            unauthenticated: Vec::new(),
         });
     }
     verify::own(&root.join(JOB_DIR)).map_err(|e| (format!("review job: {e}"), 1))?;
@@ -534,6 +619,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            unauthenticated: Vec::new(),
         });
     }
 
@@ -627,6 +713,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            unauthenticated: Vec::new(),
         });
     }
     // The diff the reviewers judge, computed here from the pinned OIDs
@@ -730,6 +817,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let backend = backend();
     af_sandbox::interrupt_handlers(true);
     let mut results: Vec<Collected> = Vec::new();
+    let mut unauthenticated: Vec<String> = Vec::new();
     let mut superseded = false;
     for slot in &slots {
         let digest = file_sha(&slot.pin.path).unwrap_or_default();
@@ -794,7 +882,18 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                         let mut on_start = |pid: u32, start: Option<u64>| {
                             let _ = fs::write(&pidfile, format!("{pid}:{}", start.unwrap_or(0)));
                         };
-                        af_sandbox::execute_observed(
+                        // §21 2026-10-29: the subscription login, copied for this job only.
+                        let login = if slot.reviewer.provider == "codex" {
+                            SeededLogin::codex(&home)
+                        } else {
+                            None
+                        };
+                        if let Some(l) = &login {
+                            profile
+                                .env
+                                .push(("CODEX_HOME".into(), l.dir.to_string_lossy().into_owned()));
+                        }
+                        let out = af_sandbox::execute_observed(
                             backend,
                             &profile,
                             &cx.protect,
@@ -802,7 +901,11 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             limits,
                             &mut on_start,
                         )
-                        .ok()
+                        .ok();
+                        if let Some(l) = login {
+                            l.finish();
+                        }
+                        out
                     }
                 }
             }
@@ -823,33 +926,61 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 && !o.output_truncated
                 && o.spawn_errno.is_none()
         });
-        let verdict = if clean {
-            match parse::parse(&outcome.as_ref().expect("clean").stdout).verdict {
+        if !clean
+            && let Some(o) = outcome.as_ref()
+            && launch::unauthenticated(&slot.reviewer.provider, &o.stdout, &o.stderr)
+        {
+            unauthenticated.push(slot.reviewer.provider.clone());
+        }
+        // §21 2026-10-29: Claude's result envelope (its `result` is the
+        // review text; not an envelope = unreadable), Codex's token line.
+        let claude = (slot.reviewer.provider == "claude")
+            .then(|| outcome.as_ref().and_then(|o| usage::claude_json(&o.stdout)))
+            .flatten();
+        let review_text: Option<Vec<u8>> = match slot.reviewer.provider.as_str() {
+            "claude" => claude.as_ref().map(|c| c.text.clone().into_bytes()),
+            _ => outcome.as_ref().map(|o| o.stdout.clone()),
+        };
+        let codex_tokens = (slot.reviewer.provider == "codex")
+            .then(|| {
+                outcome
+                    .as_ref()
+                    .and_then(|o| usage::codex_total_tokens(&o.stderr))
+            })
+            .flatten();
+        let verdict = match (&review_text, clean) {
+            (Some(text), true) => match parse::parse(text).verdict {
                 Ok(Verdict::Approve) => "approve",
                 Ok(Verdict::RequestChanges) => "request-changes",
                 Err(_) => "unavailable",
-            }
-        } else {
-            "unavailable"
+            },
+            _ => "unavailable",
         };
         let fact = verify::rec(
             "evidence.review",
             json!({"sha": sha, "tree_hash": tree_hash, "verdict": verdict,
                    "reviewer": slot.reviewer.provider, "angle": GENERALIST, "provenance": prov}),
         );
-        let call = verify::rec(
-            "cost.call",
-            json!({
-                "call_id": slot.call_id, "kind": "reviewer",
-                "model_requested": slot.reviewer.model, "model_observed": null, "fallback": null,
-                "kit_version": VERSION, "effort": slot.reviewer.effort,
-                "input_tokens": null, "cache_creation_input_tokens": null,
-                "cache_read_input_tokens": null, "output_tokens": null, "usd": null,
-                "status": "unobserved", "node_invocation": invocation,
-                "started": started, "ended": ended,
-            }),
-        );
-        results.push((fact, outcome.map(|o| o.stdout), call));
+        let observed = claude.is_some() || codex_tokens.is_some();
+        let mut call = json!({
+            "call_id": slot.call_id, "kind": "reviewer",
+            "model_requested": slot.reviewer.model,
+            "model_observed": claude.as_ref().and_then(|c| c.model.clone()), "fallback": null,
+            "kit_version": VERSION, "effort": slot.reviewer.effort,
+            "input_tokens": claude.as_ref().and_then(|c| c.input_tokens),
+            "cache_creation_input_tokens": claude.as_ref().and_then(|c| c.cache_creation_input_tokens),
+            "cache_read_input_tokens": claude.as_ref().and_then(|c| c.cache_read_input_tokens),
+            "output_tokens": claude.as_ref().and_then(|c| c.output_tokens),
+            "usd": claude.as_ref().and_then(|c| c.usd),
+            "status": if observed { "observed" } else { "unobserved" },
+            "node_invocation": invocation, "started": started, "ended": ended,
+        });
+        if let Some(total) = codex_tokens {
+            call["total_tokens"] = json!(total);
+        }
+        let call = verify::rec("cost.call", call);
+        // The diagnostic copy is what the parser read (Claude: the `result`).
+        results.push((fact, review_text, call));
     }
     af_sandbox::interrupt_handlers(false);
     let interrupted = af_sandbox::interrupted();
@@ -881,6 +1012,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: true,
+            unauthenticated: Vec::new(),
         });
     }
     // Under the lock again: append only if the job still stands.
@@ -890,6 +1022,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            unauthenticated: Vec::new(),
         });
     }
     for (fact, output, call) in results {
@@ -919,5 +1052,51 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     Ok(Ran {
         appended,
         busy: false,
+        unauthenticated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("af-seed-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_refresh_is_written_back_only_over_the_copied_original() {
+        let root = dir("login");
+        let original = root.join("user").join("auth.json");
+        fs::create_dir_all(original.parent().unwrap()).unwrap();
+        // The user refreshed the original meanwhile: the user's token wins.
+        fs::write(&original, "A").unwrap();
+        let seeded = SeededLogin::seed(&original, &root.join("home").join(".codex")).unwrap();
+        fs::write(seeded.dir.join(SeededLogin::FILE), "B").unwrap();
+        fs::write(&original, "C").unwrap();
+        let copy = seeded.dir.join(SeededLogin::FILE);
+        seeded.finish();
+        assert_eq!(fs::read_to_string(&original).unwrap(), "C");
+        assert!(!copy.exists());
+        // An unrefreshed copy changes nothing.
+        let seeded = SeededLogin::seed(&original, &root.join("home2").join(".codex")).unwrap();
+        seeded.finish();
+        assert_eq!(fs::read_to_string(&original).unwrap(), "C");
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            let s = SeededLogin::seed(&original, &root.join("home3").join(".codex")).unwrap();
+            let m = fs::metadata(s.dir.join(SeededLogin::FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            s.finish();
+            m
+        };
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&root);
+    }
 }

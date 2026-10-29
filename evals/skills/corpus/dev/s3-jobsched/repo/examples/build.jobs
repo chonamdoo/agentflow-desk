@@ -1,0 +1,7 @@
+# a small build pipeline
+fetch:
+configure: fetch
+compile: configure | noop priority=2
+docs: configure | noop priority=1
+test: compile | flaky:1 retries=1
+package: compile, docs

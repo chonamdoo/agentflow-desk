@@ -28,7 +28,7 @@ pub const SECRET_REFUSAL: &str = "secret_shaped: ";
 /// Every free-text field of schema 1, as `(struct, field)` — the fields
 /// [`secret_field`] checks (design §5 enumeration, v2.10.8 all free
 /// `reason`s). A guard compares this list with the schema's String fields.
-pub const FREE_STRING_FIELDS: [(&str, &str); 18] = [
+pub const FREE_STRING_FIELDS: [(&str, &str); 22] = [
     ("EvidenceCommand", "argv"),
     ("EvidenceVerify", "reason"),
     ("HandoffWritten", "reason"),
@@ -36,6 +36,10 @@ pub const FREE_STRING_FIELDS: [(&str, &str); 18] = [
     ("SchemaError", "expected"),
     ("SchemaError", "got"),
     ("SchemaError", "path"),
+    ("SpecAssumption", "id"),
+    ("SpecAssumption", "source"),
+    ("SpecAssumption", "text"),
+    ("SpecBaselined", "decision_sources"),
     ("SpecDeltaItem", "requirement_after"),
     ("SpecDeltaItem", "requirement_before"),
     ("SpecDeltaItem", "spec_id"),
@@ -570,6 +574,20 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                 }
                 spec_id(&mut out, i, item);
                 verifier_target(&mut out, i, item);
+            }
+            for (i, assumption) in items(payload, "assumptions") {
+                for key in ["id", "text", "source"] {
+                    if let Some(text) = field(assumption, key) {
+                        out.push((format!("payload.assumptions[{i}].{key}"), text));
+                    }
+                }
+            }
+            if let Some(sources) = payload.get("decision_sources").and_then(Value::as_array) {
+                for (i, text) in sources.iter().enumerate() {
+                    if let Some(text) = text.as_str() {
+                        out.push((format!("payload.decision_sources[{i}]"), text));
+                    }
+                }
             }
         }
         "spec.delta_confirmed" | "spec.observed" => {

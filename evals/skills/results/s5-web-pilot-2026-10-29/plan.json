@@ -1,0 +1,46 @@
+{
+ "seed": "s5-pilot-2026-10-29",
+ "plan": [
+  [
+   "lumi-web",
+   "off"
+  ],
+  [
+   "lumi-web",
+   "on"
+  ],
+  [
+   "lumi-web",
+   "native"
+  ],
+  [
+   "lumi-web-v1",
+   "on"
+  ],
+  [
+   "lumi-web-v1",
+   "off"
+  ],
+  [
+   "lumi-web-v1",
+   "native"
+  ],
+  [
+   "lumi-web-L",
+   "native"
+  ],
+  [
+   "lumi-web-L",
+   "on"
+  ],
+  [
+   "lumi-web-L",
+   "off"
+  ]
+ ],
+ "host": "2.1.312",
+ "run_cap_usd": 25.0,
+ "wall_minutes": 90,
+ "max_turns": 300,
+ "job_cap_usd": 150.0
+}

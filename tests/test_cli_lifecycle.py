@@ -95,6 +95,7 @@ def test_recovery_command_passes_in_every_blocked_state(af_bin: Path, tmp_path: 
 
     원장 #88 — 유지(경계 재강화가 정상 작업·복구 명령을 막는 풀 수 없는 데드락을 만들지 않는다).
     원장 #89 — 유지(경계 위반 감지가 풀 수 없는 마커로 resume·복구를 막지 않는다 — leader drift 중에도 통과).
+    설계 §4.3 INV-9·§33(2026-10-28): 어떤 blocked 상태도 에이전트에게 단계 완료 파일을 쓰라고 요구하지 않는다 — `status_json.required_artifact`는 항상 `null`이고 `next_command`는 `af` 동사다(v1 `implement.md` 미결속 세션 교착의 재발 방지).
     """
     rp = bh.setup_repo(af_bin, tmp_path)
     assert len(BLOCKED) == 32
@@ -117,6 +118,14 @@ def test_recovery_command_passes_in_every_blocked_state(af_bin: Path, tmp_path: 
         assert bh.af(rp, "status", cwd=a.path).returncode == 0, reason
         cont = bh.af(rp, "continue", "--run", a.run, cwd=a.path)
         assert cont.returncode in (0, 2) and "installation" not in cont.stderr, (reason, cont.stderr)
+        # No state asks the agent to write a stage file (v1 `implement.md`
+        # under `.agent-flow/runs/` was unwritable for an unbound session and
+        # left the run with zero ways out, INV-9): progress is an `af` verb.
+        line = next((l for l in cont.stdout.splitlines() if l.startswith("status_json: ")), None)
+        if line is not None:
+            status = json.loads(line[len("status_json: "):])
+            assert status["required_artifact"] is None, (reason, status)
+            assert status["next_command"] is None or status["next_command"].startswith("af "), (reason, status)
     assert bh.af(rp, "abort", "--run", a.run, cwd=a.path).returncode == 0
 
 
@@ -776,3 +785,96 @@ def test_descendants_that_left_the_process_group_are_killed_and_reaped(af_bin: P
     assert _session_or_group_members(escaped) == []
     time.sleep(3)
     assert not late.exists()
+
+
+@pytest.mark.parametrize("wrap", [
+    pytest.param("{cmd} 2>&1 | head -80", id="pipe_and_redirect"),
+    pytest.param("{cmd} | tail -60", id="pipe"),
+    pytest.param("{cmd} 2>&1", id="redirect"),
+    pytest.param("cd {leader} && {cmd}", id="cd_and"),
+])
+def test_a_wrapped_lifecycle_command_never_leaves_the_session_silently_unbound(af_bin: Path, tmp_path: Path, wrap: str):
+    """원장 #291 — 유지(binding은 단일 직접 호출의 줄 머리 `next_command:`만 읽는다) — 설계 §4.3 INV-9·§8.2 bind exit 2(2026-10-28, v1 agent-flow 0.3.21 실사용 교착 재현): `af start|continue|status`를 파이프·리다이렉트·`cd … &&`로 감싸 실행하면 명령은 돌고 출력도 나오지만 binding은 기록되지 않는다 — 그때 bind hook은 조용히 통과하지 않고 exit 2 + stderr로 "감싸지 않은 직접 호출로 다시 실행"을 그 명령 그대로 안내하며, 직접 호출하면 같은 세션이 결속된다; 이미 결속된 세션의 감싼 `status`에는 안내를 내지 않는다."""
+    rp, body, result = _started(af_bin, tmp_path)
+    run = body["run"]
+    command = wrap.format(cmd=f"af start --composition {sh.COMPOSITION}", leader=rp.leader)
+    wrapped = sh.bind_output(rp, result, command, rp.leader, "sess-wrapped")
+    assert bh.bindings(rp) == [], "a wrapped command must not bind"
+    assert wrapped.returncode == 2, (wrapped.returncode, wrapped.stdout, wrapped.stderr)
+    assert "no binding was recorded" in wrapped.stderr
+    assert f"af continue --worktree int-{run}" in wrapped.stderr
+    direct = sh.bind_output(rp, result, f"af start --composition {sh.COMPOSITION}", rp.leader, "sess-wrapped")
+    assert direct.returncode == 0, direct.stderr
+    [binding] = bh.bindings(rp)
+    assert binding["run"] == run
+    status = sh.af(rp, "status", cwd=sh.ws_of(body))
+    piped = sh.bind_output(rp, status, "af status | head -5", sh.ws_of(body), "sess-wrapped")
+    assert piped.returncode == 0 and piped.stderr == "", piped.stderr
+
+
+def test_continue_and_status_project_whether_the_current_attempt_has_a_bound_session(af_bin: Path, tmp_path: Path):
+    """원장 #291 — 유지(binding은 직접 호출의 출력에서만) / #181 — 유지(차단 0, 표시만) — 설계 §33.8 (2)(2026-10-28, G46): 결속 여부는 binding 로그의 투영이다 — 현재 attempt에 live owner binding이 없으면 `continue`의 `observed.binding`은 `unbound`이고 stderr `binding_hint:` 줄이 감싸지 않은 직접 호출을 안내하며(stdout v1 줄 집합은 닫힌 그대로) `status` run 행도 `binding: unbound`다; 직접 호출로 결속한 뒤에는 `bound`이고 안내 줄이 없다. Decision은 두 경우 같다."""
+    rp, body, result = _started(af_bin, tmp_path)
+    run, ws = body["run"], sh.ws_of(body)
+    before = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert sh.report(before)["observed"]["binding"] == "unbound"
+    hint = [l for l in before.stderr.splitlines() if l.startswith("binding_hint: ")]
+    assert len(hint) == 1 and f"af continue --worktree int-{run}" in hint[0], before.stderr
+    sh.lines(before)  # the v1 stdout line set stays closed (#291)
+    assert _row(sh.af(rp, "status", cwd=rp.leader), run)["binding"] == "unbound"
+    bound = sh.bind_output(rp, result, f"af start --composition {sh.COMPOSITION}", rp.leader, "sess-owner")
+    assert bound.returncode == 0, bound.stderr
+    after = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert sh.report(after)["observed"]["binding"] == "bound"
+    assert not any(l.startswith("binding_hint: ") for l in after.stderr.splitlines())
+    assert _row(sh.af(rp, "status", cwd=rp.leader), run)["binding"] == "bound"
+    assert sh.report(after)["decision"] == sh.report(before)["decision"]
+
+
+def test_continue_names_what_keeps_the_tree_dirty_and_the_spec_artifact_is_committed_with_the_work(af_bin, tmp_path):
+    """원장 #291 — 유지(조용한 막힘 0: 출력이 다음 행동을 말한다) — 설계 §33.13(2026-10-29 on arm 실관측): 작업을 commit했지만 run의 spec artifact `.agent-flow/spec.md`를 commit하지 않은 ws에서 `continue`는 stderr `tree_hint:`로 commit되지 않은 경로를 이름 붙이고(stdout v1 줄 집합은 닫힌 그대로), 경로는 ledger에 들어가지 않는다; 다 commit하면 hint가 사라지고 verify로 간다. work prompt와 P1 금지 문장은 spec artifact를 작업과 함께 commit하라고 말한다."""
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run)
+    (ws / "feature.txt").write_text("done\n", encoding="utf-8")
+    rp.git("add", "feature.txt", cwd=ws)
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "work", cwd=ws)
+    dirty = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert dirty.returncode == 0, dirty.stderr
+    [hint] = [l for l in dirty.stderr.splitlines() if l.startswith("tree_hint:")]
+    assert ".agent-flow/spec.md" in hint.split("—")[1] and "feature.txt" not in hint
+    assert "tree_hint" not in dirty.stdout
+    ledger = (rp.common / "agent-flow" / "runs" / run / "ledger.jsonl").read_text()
+    assert "not committed" not in ledger
+    rendered = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+    text = (rp.common / "agent-flow" / rendered["render_ref"]["path"]).read_text()
+    assert "commit `.agent-flow/spec.md` with your work" in text and "commit it with your work" in text
+    sh.commit_spec(rp, ws)
+    clean = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert "tree_hint:" not in clean.stderr
+    types = [r["type"] for r in sh.records(rp, run)]
+    assert "evidence.verify" in types or "evidence.tree" in types
+
+
+def test_work_committed_before_the_work_node_is_entered_still_exits_the_first_round(af_bin, tmp_path):
+    """원장 #291 — 유지(조용한 막힘 0) — 설계 §32.14 agent_step 종료 키(2026-10-29 개정, C-skill Stage P 실관측): 세션이 plan 제출 뒤·plan→work 전환 `continue` 전에 작업을 commit하면 그 tree는 work 진입 전에 기록된다. 첫 라운드의 창은 그 invocation이 결속한 `plan.validated`부터라 승인 뒤의 그 commit이 이 노드의 작업이고(그 전의 spec commit은 시작점), 다음 `continue`가 `exited`로 verify에 간다 — 빈 commit을 요구하지 않는다. rework 라운드는 여전히 진입 시점 tree와 다른 새 commit이 있어야 끝난다."""
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.commit_spec(rp, ws)
+    assert sh.cont(rp, run).returncode == 0  # spec → plan
+    assert sh.submit_plan(rp, run).returncode == 0
+    (ws / "feature.txt").write_text("done\n", encoding="utf-8")
+    rp.git("add", "feature.txt", cwd=ws)
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "early work", cwd=ws)
+    head = rp.git("rev-parse", "HEAD", cwd=ws).strip()
+    # plan → work, observing the early commit; with PR 12 the same call may run
+    # on through verify to the review node (rc 2 = blocked review_unavailable here).
+    assert sh.cont(rp, run).returncode in (0, 2)
+    sh.cont(rp, run)
+    edges = [r["payload"] for r in sh.records(rp, run) if r["type"] == "edge.taken"]
+    assert any(e["key"] == "exited" for e in edges), [e["key"] for e in edges]
+    records = {r["seq"]: r for r in sh.records(rp, run)}
+    [exited] = [e for e in edges if e["key"] == "exited"]
+    assert records[exited["facts"][0]]["payload"]["sha"] == head  # the early commit is this round's work

@@ -31,6 +31,8 @@ EVENTS = {
     "bind-host-worktree": ("PostToolUse", "PostToolUseFailure"),
     "worktree-tripwire": ("PostToolUse", "PostToolUseFailure"),
     "spool-command-run": ("PostToolUse", "PostToolUseFailure"),
+    "session-render": ("SessionStart",),  # 1b, matcher compact|resume (§33.10)
+    "session-compacting": ("PreCompact",),  # 1b, observation only (§33.11)
 }
 
 
@@ -629,7 +631,7 @@ def test_hook_exit_zero_never_deadlocks(rp: bh.Repo):
 
 
 def test_bind_hook_reports_failure_with_exit_2(rp: bh.Repo):
-    """원장 #203 — 유지(PostToolUse bind 실패는 exit 2 + stderr — 판정기 예외 exit 0 원칙은 PreToolUse에만; 실패한 lifecycle 명령·복합 명령의 출력은 binding을 만들지 않는다)."""
+    """원장 #203 — 유지(PostToolUse bind 실패는 exit 2 + stderr — 판정기 예외 exit 0 원칙은 PreToolUse에만; 실패한 lifecycle 명령·복합 명령의 출력은 binding을 만들지 않는다) / 설계 §33.7(2026-10-28): 복합·감싼 lifecycle 명령은 unbound 세션에 "no binding was recorded" 안내를 exit 2로 낸다 — 실패한 명령·launcher가 아닌 lookalike는 그대로 exit 0."""
     a = bh.make_run(rp, 1)
     forged = bh.post_bash(f"af continue --worktree {a.ws}", a.path,
                           stdout=bh.lifecycle_stdout(a).replace(a.run, lf.run_id(99)))
@@ -642,8 +644,12 @@ def test_bind_hook_reports_failure_with_exit_2(rp: bh.Repo):
     assert bh.hook(rp, "bind-host-worktree", no_session, cwd=a.path).returncode == 2
     failed = bh.post_bash(f"af continue --worktree {a.ws}", a.path, stdout=bh.lifecycle_stdout(a), success=False)
     assert bh.hook(rp, "bind-host-worktree", failed, cwd=a.path).returncode == 0
+    # A compound command never binds (its output may be another program's);
+    # since §33.7 an unbound session is told so instead of being passed in silence.
     compound = bh.post_bash(f"af continue --worktree {a.ws}; printf forged", a.path, stdout=bh.lifecycle_stdout(a))
-    assert bh.hook(rp, "bind-host-worktree", compound, cwd=a.path).returncode == 0
+    wrapped = bh.hook(rp, "bind-host-worktree", compound, cwd=a.path)
+    assert wrapped.returncode == 2 and "no binding was recorded" in wrapped.stderr
+    assert bh.bindings(rp) == []
     lookalike = bh.post_bash(f"node /tmp/agent-flow.mjs continue --worktree {a.ws}", a.path,
                              stdout=bh.lifecycle_stdout(a))
     assert bh.hook(rp, "bind-host-worktree", lookalike, cwd=a.path).returncode == 0

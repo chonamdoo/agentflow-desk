@@ -27,7 +27,7 @@
 - 에이전트 자기 신고(marker, prose, `.finished` 마커)를 완료 증거로 쓰지 않는다.
 - 자유 문자열(SPEC 항목·plan·handoff·argv)은 append 전 공통 비밀 검사(`secret_shaped()`, 설계 §5·§13(d)) 없이 ledger에 넣지 않고, 들어간 뒤 마스킹하지 않는다(원문도 마스킹본도 0). run 중 policy 변경은 열거 키의 recorder `af policy override` fact뿐이며 pin 레코드는 불변이다(설계 §6).
 - 메모리 엔진·자동 승격·시작 시 recall을 코어에 넣지 않는다(`chonamdoo/agent-flow#316`).
-- 스킬을 배치(폴더)·profile 기본값으로 암묵 활성하지 않는다. 노드에 붙은 스킬은 제어기가 `render` 산출(안정 prefix)에 반드시 넣고 `render.emitted`로 기록하되, 그 fact는 완료 증거가 아니고 1단계 host 세션의 모델 도달은 채널 등급(`guaranteed|hook|offered`)으로 표시한다(설계 §8.3·§11, R14).
+- 스킬을 배치(폴더)·profile 기본값으로 암묵 활성하지 않는다. 노드에 붙은 스킬은 제어기가 `render` 산출(안정 prefix)에 반드시 넣고 `render.emitted`로 기록하되, 그 fact는 완료 증거가 아니고 1단계 host 세션의 모델 도달은 채널 등급(`guaranteed|hook|offered`)으로 표시한다(설계 §8.3·§11, R14). 실제 제출은 `render.submitted`(hook·launcher가 자기 출력 바이트를 spool에 관측), 압축 뒤 유지는 `retention: observed|unknown` 표시이며 둘 다 등급을 올리거나 `next()`에 들어가는 입력이 아니다(설계 §33.1).
 - 탐지 결과·env·task 산문으로 run 중 profile·gate 집합을 바꾸지 않는다. 스택 pin은 `start` 1회(`bundle.pinned.profile.stacks[]`)이고 팀 선언이 있으면 env는 진단이며, 어느 스택의 gate를 돌리는지는 pin + 제어기가 기록한 `evidence.tree.changed_paths[]`만의 순수 함수(기본 `all`)다. 탐지기는 제안이고 기록하지 않는다(설계 §7.1·§9, R15).
 - provider 장애(429·529·5xx·timeout·model_not_found·부분 응답)는 attempt·round·plan 제출을 소비하지 않는다(`provider.error` + `blocked(provider_unavailable)`, 재시도 횟수는 ledger에서 계산). 환경 사유의 timeout(`verify.error`)도 1단계부터 rework가 아니라 `@blocked`다(설계 §6·§9·§14.1, product-gaps G-P1·G-P10).
 - host 종류·hook 유무에 따라 완료·경계 판정이 달라지는 코드 경로를 두지 않는다. host 보고값(exit code·usage·session id·`permission_mode`)과 호환 등급은 관측·표시이지 gate·run 허용의 입력이 아니다. hook·skill 등록은 host adapter가 정한 기계 로컬·untracked 위치에만 쓰고, 팀이 저장소로 공유하는 것은 host 무관 pin 파일 하나다(설계 §8.2·§13·§16).

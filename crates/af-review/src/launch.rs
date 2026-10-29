@@ -7,8 +7,8 @@
 //! flags — Claude `--safe-mode` (project and user hooks and extensions off;
 //! **managed policy hooks still run**, G-P20), plan permission mode, no
 //! session persistence; Codex `--ephemeral`, `--ignore-user-config`, no
-//! checkout project docs and no skill instructions (#344), read-only
-//! sandbox, `--cd <checkout>` — and never passes a fallback-model or a
+//! checkout project docs and no skill instructions (#344), its own sandbox
+//! off inside the Landlock reviewer profile (the enforced boundary, §21), `--cd <checkout>` — and never passes a fallback-model or a
 //! sandbox-bypass flag (G-P2). A declared model or effort decorates the
 //! assigned provider's argv; it never switches the provider (#282: the
 //! shipped profiles pin none, only a project declaration does).
@@ -17,14 +17,13 @@
 pub const PROVIDERS: [&str; 2] = ["claude", "codex"];
 
 /// Flags no launcher ever passes (G-P2 fallback; sandbox bypass).
-pub const FORBIDDEN_FLAGS: [&str; 7] = [
+pub const FORBIDDEN_FLAGS: [&str; 6] = [
     "--fallback-model",
     "--dangerously-skip-permissions",
     "--allow-dangerously-skip-permissions",
     "--dangerously-bypass-approvals-and-sandbox",
     "--yolo",
     "--full-auto",
-    "danger-full-access",
 ];
 
 const CLAUDE_ISOLATION: [&str; 7] = [
@@ -34,7 +33,9 @@ const CLAUDE_ISOLATION: [&str; 7] = [
     "plan",
     "--no-session-persistence",
     "--output-format",
-    "text",
+    // The result envelope carries the cost (§21 2026-10-29); the verdict
+    // parser reads its `result` string (`usage::claude_json`).
+    "json",
 ];
 
 const CODEX_ISOLATION: [&str; 10] = [
@@ -48,8 +49,14 @@ const CODEX_ISOLATION: [&str; 10] = [
     "project_doc_max_bytes=0",
     "-c",
     "skills.include_instructions=false",
+    // Codex's own sandbox (bubblewrap, a user namespace) cannot start inside
+    // the Landlock reviewer profile (`uid map: Permission denied`, 2026-10-29
+    // smoke), so Codex runs unsandboxed *inside* that profile: the outer
+    // Landlock (`/` read, scratch and provider home write — the Claude
+    // reviewer's boundary) is the enforced one, and no reviewer launches
+    // without it (§21, user decision 2026-10-29).
     "--sandbox",
-    "read-only",
+    "danger-full-access",
 ];
 
 /// The G-P20 sentence: what the isolation does and does not switch off.
@@ -141,6 +148,38 @@ pub fn argv(r: &Reviewer, checkout: &str, prefix: &str, suffix: &str) -> Vec<Str
     }
 }
 
+/// The env keys a provider authenticates from inside the reviewer's
+/// isolated HOME (§21 2026-10-29: no login files there; credentials come
+/// from the environment `continue` runs in).
+pub fn auth_env(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+        "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// Whether a reviewer that did not end cleanly failed to authenticate — a
+/// display-only classification (the fact stays `unavailable`). The Claude
+/// phrases are `[추정]` (not reproducible in the development container).
+pub fn unauthenticated(provider: &str, stdout: &[u8], stderr: &[u8]) -> bool {
+    let signatures: &[&str] = match provider {
+        "codex" => &["401 Unauthorized", "Missing bearer", "Not logged in"],
+        "claude" => &[
+            "Invalid API key",
+            "Please run /login",
+            "Not logged in",
+            "authentication_error",
+        ],
+        _ => &[],
+    };
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let (out, err) = (text(stdout), text(stderr));
+    signatures
+        .iter()
+        .any(|s| out.contains(s) || err.contains(s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -203,7 +242,8 @@ mod tests {
         let cd = args.iter().position(|a| a == "--cd").expect("--cd");
         assert_eq!(args[cd + 1], "/c");
         // The checkout carries no `.git` (PR 12 GitHub review P1): codex
-        // must not refuse it, and stays read-only.
+        // must not refuse it; its own sandbox is off inside the Landlock
+        // reviewer profile (§21 2026-10-29).
         assert_eq!(
             args.iter()
                 .filter(|a| *a == "--skip-git-repo-check")
@@ -214,7 +254,7 @@ mod tests {
             .iter()
             .position(|a| a == "--sandbox")
             .expect("--sandbox");
-        assert_eq!(args[sb + 1], "read-only");
+        assert_eq!(args[sb + 1], "danger-full-access");
         let ask = args.len() - 1;
         assert!(
             args.iter()
@@ -269,5 +309,28 @@ mod tests {
             pool(&both, &[ordered], "review", "correctness"),
             vec![r("claude", Some("a"))]
         );
+    }
+
+    #[test]
+    fn an_authentication_failure_is_told_apart_and_names_its_env_keys() {
+        let codex =
+            b"ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authentication";
+        assert!(unauthenticated("codex", b"", codex));
+        assert!(unauthenticated(
+            "claude",
+            b"Invalid API key \xc2\xb7 Please run /login",
+            b""
+        ));
+        assert!(!unauthenticated(
+            "codex",
+            b"verdict: approve",
+            b"rate limit"
+        ));
+        assert!(
+            !unauthenticated("claude", b"", codex),
+            "signatures are per provider"
+        );
+        assert_eq!(auth_env("codex"), ["OPENAI_API_KEY", "CODEX_API_KEY"]);
+        assert!(auth_env("omp").is_empty());
     }
 }

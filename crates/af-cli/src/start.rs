@@ -1031,68 +1031,173 @@ fn providers(opts: &Options) -> R<Vec<Value>> {
 // --- spec (#162, §13(d)) --------------------------------------------------------------------
 
 const SPEC_ID_MAX: usize = 64;
+/// §3·§31 2026-10-29: each trace section holds at most 32 entries of at most 1 KiB.
+const TRACE_MAX: usize = 32;
+const TRACE_BYTES: usize = 1024;
+
+/// A parsed SPEC artifact: the criteria and the entry-skill C0 trace
+/// (`## Assumptions`, `## Decision Sources`) — the trace is pinned beside the
+/// items and is never a criterion (design §3 Spec revision, 2026-10-29).
+pub struct SpecDoc {
+    pub items: Vec<Value>,
+    pub assumptions: Vec<Value>,
+    pub decision_sources: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    Items,
+    Assumptions,
+    DecisionSources,
+}
 
 pub fn parse_spec(text: &str) -> Result<Vec<Value>, String> {
+    parse_spec_doc(text).map(|doc| doc.items)
+}
+
+fn valid_id(id: &str) -> bool {
+    // §6 v2.10.11: at most 64 characters (and a free string, §5).
+    !id.is_empty()
+        && id.len() <= SPEC_ID_MAX
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+pub fn parse_spec_doc(text: &str) -> Result<SpecDoc, String> {
     let mut items: Vec<Value> = Vec::new();
+    let mut assumptions: Vec<Value> = Vec::new();
+    let mut decision_sources: Vec<String> = Vec::new();
+    let mut section = Section::Items;
     for (n, line) in text.lines().enumerate() {
         let at = n + 1;
-        // §6 v2.10.10: item lines, blank lines and `#` lines only.
-        if line.trim().is_empty() || line.starts_with('#') {
+        // §6 v2.10.10: item lines, blank lines and `#` lines only; the two
+        // trace headings open their section, any other `#` line closes it.
+        if line.trim().is_empty() {
             continue;
         }
-        let Some(rest) = line.strip_prefix("- ") else {
-            return Err(format!(
-                "line {at}: not a SPEC item (`- <id>: <requirement> (verify: …)`), a blank line or a `#` line"
-            ));
-        };
-        let bad = || {
-            format!(
-                "line {at}: a SPEC item is `- <id>: <requirement> (verify: test|symbol <target> | manual)`"
-            )
-        };
-        let (id, rest) = rest.split_once(": ").ok_or_else(bad)?;
-        // §6 v2.10.11: at most 64 characters (and a free string, §5).
-        if id.is_empty()
-            || id.len() > SPEC_ID_MAX
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
-            return Err(bad());
+        if line.starts_with('#') {
+            section = match line.trim_end() {
+                "## Assumptions" => Section::Assumptions,
+                "## Decision Sources" => Section::DecisionSources,
+                _ => Section::Items,
+            };
+            continue;
         }
-        let rest = rest.trim_end();
-        let open = rest.rfind(" (verify: ").ok_or_else(bad)?;
-        let requirement = rest[..open].trim();
-        let verifier = rest[open + " (verify: ".len()..]
-            .strip_suffix(')')
-            .ok_or_else(bad)?;
-        let (kind, target) = match verifier.split_once(' ') {
-            Some((k, t)) => (k, Some(t.trim())),
-            None => (verifier, None),
-        };
-        let verifier = match (kind, target) {
-            ("test" | "symbol", Some(t)) if !t.is_empty() && !t.contains(' ') => {
-                json!({"kind": kind, "target": t})
+        match section {
+            Section::Items => items_line(line, at, &mut items)?,
+            Section::Assumptions => assumption_line(line, at, &mut assumptions)?,
+            Section::DecisionSources => {
+                let text = line
+                    .strip_prefix("- ")
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty() && t.len() <= TRACE_BYTES)
+                    .ok_or_else(|| {
+                        format!("line {at}: a decision source is `- <text>` (at most {TRACE_BYTES} bytes)")
+                    })?;
+                if decision_sources.len() == TRACE_MAX {
+                    return Err(format!("line {at}: at most {TRACE_MAX} decision sources"));
+                }
+                decision_sources.push(text.to_owned());
             }
-            ("manual", None) => json!({"kind": "manual", "target": null}),
-            _ => {
-                return Err(format!(
-                    "line {at}: verifier must be `test <name>`, `symbol <name>` or `manual`"
-                ));
-            }
-        };
-        if requirement.is_empty() {
-            return Err(bad());
         }
-        if items.iter().any(|i| i["spec_id"] == id) {
-            return Err(format!("line {at}: duplicate spec id {id:?}"));
-        }
-        items.push(json!({"spec_id": id, "requirement": requirement, "verifier": verifier}));
     }
     if items.is_empty() {
         return Err("the SPEC has no item (`- <id>: <requirement> (verify: …)`)".to_owned());
     }
-    Ok(items)
+    Ok(SpecDoc {
+        items,
+        assumptions,
+        decision_sources,
+    })
+}
+
+fn assumption_line(line: &str, at: usize, out: &mut Vec<Value>) -> Result<(), String> {
+    let bad = || {
+        format!(
+            "line {at}: an assumption is `- A<n>: <text> (source: user|agent|doc <ref>)` \
+             (at most {TRACE_BYTES} bytes)"
+        )
+    };
+    let rest = line.strip_prefix("- ").ok_or_else(bad)?;
+    let (id, rest) = rest.split_once(": ").ok_or_else(bad)?;
+    if !valid_id(id) {
+        return Err(bad());
+    }
+    let rest = rest.trim_end();
+    let open = rest.rfind(" (source: ").ok_or_else(bad)?;
+    let text = rest[..open].trim();
+    let source = rest[open + " (source: ".len()..]
+        .strip_suffix(')')
+        .ok_or_else(bad)?;
+    let source_ok = matches!(source, "user" | "agent")
+        || source
+            .strip_prefix("doc ")
+            .is_some_and(|r| !r.trim().is_empty() && !r.contains(' '));
+    if text.is_empty() || line.len() > TRACE_BYTES || !source_ok {
+        return Err(bad());
+    }
+    if out.iter().any(|a| a["id"] == id) {
+        return Err(format!("line {at}: duplicate assumption id {id:?}"));
+    }
+    if out.len() == TRACE_MAX {
+        return Err(format!("line {at}: at most {TRACE_MAX} assumptions"));
+    }
+    out.push(json!({"id": id, "text": text, "source": source}));
+    Ok(())
+}
+
+fn items_line(line: &str, at: usize, items: &mut Vec<Value>) -> Result<(), String> {
+    let Some(rest) = line.strip_prefix("- ") else {
+        return Err(format!(
+            "line {at}: not a SPEC item (`- <id>: <requirement> (verify: …)`), a blank line or a `#` line"
+        ));
+    };
+    let bad = || {
+        format!(
+            "line {at}: a SPEC item is `- <id>: <requirement> (verify: test|symbol <target> | manual)`"
+        )
+    };
+    let (id, rest) = rest.split_once(": ").ok_or_else(bad)?;
+    if !valid_id(id) {
+        return Err(bad());
+    }
+    let rest = rest.trim_end();
+    let open = rest.rfind(" (verify: ").ok_or_else(bad)?;
+    let requirement = rest[..open].trim();
+    let verifier = rest[open + " (verify: ".len()..]
+        .strip_suffix(')')
+        .ok_or_else(bad)?;
+    if verifier == "open" {
+        // §3 2026-10-29: an open question is not run state.
+        return Err(format!(
+            "line {at}: an open question is not a SPEC item — answer it, or record the chosen answer \
+             under `## Assumptions` as `- A<n>: <text> (source: agent)`"
+        ));
+    }
+    let (kind, target) = match verifier.split_once(' ') {
+        Some((k, t)) => (k, Some(t.trim())),
+        None => (verifier, None),
+    };
+    let verifier = match (kind, target) {
+        ("test" | "symbol", Some(t)) if !t.is_empty() && !t.contains(' ') => {
+            json!({"kind": kind, "target": t})
+        }
+        ("manual", None) => json!({"kind": "manual", "target": null}),
+        _ => {
+            return Err(format!(
+                "line {at}: verifier must be `test <name>`, `symbol <name>` or `manual`"
+            ));
+        }
+    };
+    if requirement.is_empty() {
+        return Err(bad());
+    }
+    if items.iter().any(|i| i["spec_id"] == id) {
+        return Err(format!("line {at}: duplicate spec id {id:?}"));
+    }
+    items.push(json!({"spec_id": id, "requirement": requirement, "verifier": verifier}));
+    Ok(())
 }
 
 // --- skills overlay (R14, §7.1 (6)) -----------------------------------------------------------
@@ -1104,7 +1209,30 @@ struct Overlay {
     copies: Vec<(String, Vec<u8>)>,
 }
 
-fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<(&'static str, Vec<u8>, Value)> {
+/// Where an attached skill's bytes come from and the team policy over it
+/// (§11 R14 priority, §33.3 2026-10-28).
+struct Source {
+    tier: &'static str,
+    bytes: Vec<u8>,
+    source: Value,
+    locked: bool,
+    shadowable: bool,
+    shadows: Vec<String>,
+    manifest: Manifest,
+}
+
+fn team_entry<'a>(decls: &'a Decls, name: &str) -> Option<&'a Value> {
+    decls.team.as_ref()?.skills["skills"]
+        .as_array()?
+        .iter()
+        .find(|s| s["name"] == name)
+}
+
+fn team_locked(decls: &Decls, name: &str) -> bool {
+    team_entry(decls, name).is_some_and(|e| e["lock"] == true)
+}
+
+fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<Source> {
     let read = |path: &Path| -> R<Vec<u8>> {
         let mut bytes = Vec::new();
         af_install::fsutil::open_nofollow(path)
@@ -1117,44 +1245,100 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<(&'static str, Vec<u8
             })?;
         Ok(bytes)
     };
-    if let Some(local) = &decls.skills_local
-        && let Some(entry) = local["skills"]
+    let team = team_entry(decls, name);
+    let locked = team.is_some_and(|e| e["lock"] == true);
+    let shadowable = team.is_some_and(|e| e["shadowable"] == true);
+    let local = decls.skills_local.as_ref().and_then(|l| {
+        l["skills"]
             .as_array()
             .and_then(|a| a.iter().find(|s| s["name"] == name))
-    {
-        let path = ctx
-            .leader
-            .join(entry["path"].as_str().unwrap_or(""))
-            .join("SKILL.md");
-        return Ok((
-            "local",
-            read(&path)?,
-            json!({"kind": "local", "path": entry["path"]}),
-        ));
+    });
+    let team_tier = |e: &Value| match e["source"].as_str() {
+        Some("kit") => "kit",
+        Some("repo") => "project",
+        _ => "team",
+    };
+    if let Some(entry) = local {
+        let mut shadows = Vec::new();
+        if let Some(t) = team {
+            // A team-declared name is that declaration's (§11 R14): a personal
+            // skill of the same name never silently replaces it.
+            if locked {
+                return Err(refuse(
+                    "skill_locked",
+                    format!(
+                        "skill {name} is locked by team.yaml (lock: true): skills.local.yaml cannot \
+                         declare the same name; nothing was written"
+                    ),
+                ));
+            }
+            if !shadowable {
+                return Err(refuse(
+                    "skill_shadow",
+                    format!(
+                        "skill {name} is declared by team.yaml: skills.local.yaml cannot shadow it \
+                         unless the team declares shadowable: true; rename the personal skill — \
+                         nothing was written"
+                    ),
+                ));
+            }
+            // `bundle.pinned.skills[name].shadows[]`: "<tier>:<path>" of the
+            // team declaration the personal skill hides (W-S2).
+            shadows.push(match t["path"].as_str() {
+                Some(path) => format!("{}:{path}", team_tier(t)),
+                None => team_tier(t).to_owned(),
+            });
+        }
+        let dir = ctx.leader.join(entry["path"].as_str().unwrap_or(""));
+        let manifest = load_manifest(name, &SkillHome::Dir(&dir))?;
+        return Ok(Source {
+            tier: "local",
+            bytes: read(&dir.join("SKILL.md"))?,
+            source: json!({"kind": "local", "path": entry["path"]}),
+            locked,
+            shadowable,
+            shadows,
+            manifest,
+        });
     }
-    if let Some(team) = &decls.team
-        && let Some(entry) = team.skills["skills"]
-            .as_array()
-            .and_then(|a| a.iter().find(|s| s["name"] == name))
+    if let Some(entry) = team
         && entry["source"] != "kit"
     {
-        let path = ctx
-            .leader
-            .join(entry["path"].as_str().unwrap_or(""))
-            .join("SKILL.md");
-        let tier = if entry["source"] == "repo" {
-            "project"
-        } else {
-            "team"
-        };
-        return Ok((
-            tier,
-            read(&path)?,
-            json!({"kind": tier, "path": entry["path"]}),
-        ));
+        if entry["source"] != "repo" {
+            // §11 R14: team sources (git, tarball) are stage 1b; §33.3: never
+            // the leader's file at the same path in their place.
+            return Err(refuse(
+                "unsupported_source",
+                format!(
+                    "skill {name} comes from team skill source {} (commit + digest): this stage \
+                     does not provision team sources and will not substitute a leader file; \
+                     nothing was written",
+                    entry["source"]
+                ),
+            ));
+        }
+        let dir = ctx.leader.join(entry["path"].as_str().unwrap_or(""));
+        let manifest = load_manifest(name, &SkillHome::Dir(&dir))?;
+        return Ok(Source {
+            tier: "project",
+            bytes: read(&dir.join("SKILL.md"))?,
+            source: json!({"kind": "project", "path": entry["path"]}),
+            locked,
+            shadowable,
+            shadows: Vec::new(),
+            manifest,
+        });
     }
     match af_install::asset_bytes(&format!("skills/{name}/SKILL.md")) {
-        Some(bytes) => Ok(("kit", bytes.to_vec(), json!({"kind": "kit"}))),
+        Some(bytes) => Ok(Source {
+            tier: "kit",
+            bytes: bytes.to_vec(),
+            source: json!({"kind": "kit"}),
+            locked,
+            shadowable,
+            shadows: Vec::new(),
+            manifest: load_manifest(name, &SkillHome::Kit)?,
+        }),
         None => Err(refuse(
             "unknown_skill",
             format!(
@@ -1162,6 +1346,191 @@ fn skill_source(ctx: &Ctx, decls: &Decls, name: &str) -> R<(&'static str, Vec<u8
             ),
         )),
     }
+}
+
+/// What a skill's `manifest.yaml` asks of the render (§11 R14, §33.9):
+/// the `inject` files beyond SKILL.md, as read now, and `requires_skills`.
+#[derive(Default)]
+struct Manifest {
+    inject: Vec<(String, Vec<u8>)>,
+    requires: Vec<String>,
+}
+
+/// Where a skill's files are: a leader directory or the kit assets.
+enum SkillHome<'a> {
+    Dir(&'a Path),
+    Kit,
+}
+
+fn manifest_refusal(name: &str, why: impl std::fmt::Display) -> Refusal {
+    refuse(
+        "unsupported_manifest",
+        format!("skill {name}: manifest.yaml {why} — nothing was written"),
+    )
+}
+
+/// The manifest of skill `name` (absent = nothing to inject or require).
+/// Every `inject` path stays inside the skill directory and names a
+/// regular file; a manifest this stage cannot apply exactly is refused
+/// before genesis, never dropped (§33.3·§33.9).
+fn load_manifest(name: &str, home: &SkillHome<'_>) -> R<Manifest> {
+    let bytes = match home {
+        SkillHome::Kit => match af_install::asset_bytes(&format!("skills/{name}/manifest.yaml")) {
+            Some(b) => b.to_vec(),
+            None => return Ok(Manifest::default()),
+        },
+        SkillHome::Dir(dir) => match af_install::fsutil::read_regular(&dir.join("manifest.yaml")) {
+            Ok(Some(b)) => b,
+            Ok(None) => return Ok(Manifest::default()),
+            Err(e) => return Err(manifest_refusal(name, e)),
+        },
+    };
+    let doc = af_decl::yaml::load(&bytes, &format!("skill {name} manifest.yaml"), 0)
+        .map_err(|e| manifest_refusal(name, e))?
+        .to_json();
+    let strings = |key: &str| -> R<Vec<String>> {
+        match &doc[key] {
+            Value::Null => Ok(Vec::new()),
+            Value::Array(items) => items
+                .iter()
+                .map(|v| {
+                    v.as_str().map(str::to_owned).ok_or_else(|| {
+                        manifest_refusal(name, format_args!("{key} has a non-string entry"))
+                    })
+                })
+                .collect(),
+            _ => Err(manifest_refusal(name, format_args!("{key} is not a list"))),
+        }
+    };
+    let mut manifest = Manifest::default();
+    for path in strings("inject")? {
+        if path == "SKILL.md" || manifest.inject.iter().any(|(p, _)| *p == path) {
+            continue;
+        }
+        let rel = Path::new(&path);
+        if path.is_empty()
+            || rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| !matches!(c, std::path::Component::Normal(_)))
+        {
+            return Err(manifest_refusal(
+                name,
+                format_args!("inject path {path:?} leaves the skill directory"),
+            ));
+        }
+        let body = match home {
+            SkillHome::Kit => {
+                af_install::asset_bytes(&format!("skills/{name}/{path}")).map(<[u8]>::to_vec)
+            }
+            SkillHome::Dir(dir) => {
+                // Every intermediate component is a real directory inside the
+                // skill directory — no symlink anywhere on the way (Codex P2).
+                let parts: Vec<_> = rel.components().collect();
+                let mut walk = dir.to_path_buf();
+                for part in &parts[..parts.len().saturating_sub(1)] {
+                    walk.push(part);
+                    let real_dir =
+                        std::fs::symlink_metadata(&walk).is_ok_and(|m| m.file_type().is_dir());
+                    if !real_dir {
+                        return Err(manifest_refusal(
+                            name,
+                            format_args!(
+                                "inject path {path:?} goes through a symlink or a missing directory"
+                            ),
+                        ));
+                    }
+                }
+                af_install::fsutil::read_regular(&dir.join(rel))
+                    .map_err(|e| manifest_refusal(name, format_args!("inject {path}: {e}")))?
+            }
+        };
+        let Some(body) = body else {
+            return Err(manifest_refusal(
+                name,
+                format_args!("inject file {path:?} does not exist (or is not a regular file)"),
+            ));
+        };
+        plain_text(&format!("skill {name} inject {path}"), &body)?;
+        manifest.inject.push((path, body));
+    }
+    for dep in strings("requires_skills")? {
+        let ok = !dep.is_empty()
+            && dep.len() <= 64
+            && dep
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !ok {
+            return Err(manifest_refusal(
+                name,
+                format_args!("requires_skills name {dep:?} must match [a-z0-9-]{{1,64}}"),
+            ));
+        }
+        if !manifest.requires.contains(&dep) {
+            manifest.requires.push(dep);
+        }
+    }
+    Ok(manifest)
+}
+
+/// A render input is plain UTF-8 text (§33.3, 2026-10-28): no invalid
+/// UTF-8, no byte-order mark, no NUL. Checked before genesis, so the render
+/// puts the pinned bytes in as they are (no lossy conversion, one digest).
+pub(crate) fn text_problem(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        Some("starts with a byte-order mark")
+    } else if bytes.contains(&0) {
+        Some("contains a NUL byte")
+    } else if std::str::from_utf8(bytes).is_err() {
+        Some("is not valid UTF-8")
+    } else {
+        None
+    }
+}
+
+fn plain_text(what: &str, bytes: &[u8]) -> R<()> {
+    match text_problem(bytes) {
+        None => Ok(()),
+        Some(problem) => Err(refuse(
+            "skill_encoding",
+            format!(
+                "{what}: SKILL.md {problem} — render inputs are plain UTF-8 text; nothing was written"
+            ),
+        )),
+    }
+}
+
+/// A personal detach (skills.local.yaml or staging) of a skill the team
+/// attached to that node (§11 R14): refused for a `lock: true` skill and
+/// when the team declares `policy_envelope.skills.local_detach: refuse`.
+fn personal_detach(decls: &Decls, list: &[(String, &'static str)], name: &str) -> R<()> {
+    if !list
+        .iter()
+        .any(|(n, cause)| n == name && *cause == "attached:team")
+    {
+        return Ok(());
+    }
+    if team_locked(decls, name) {
+        return Err(refuse(
+            "skill_locked",
+            format!(
+                "skill {name} is locked by team.yaml (lock: true): a personal detach of the team attach is refused; nothing was written"
+            ),
+        ));
+    }
+    let refused = decls
+        .team
+        .as_ref()
+        .is_some_and(|t| t.json["policy_envelope"]["skills"]["local_detach"] == "refuse");
+    if refused {
+        return Err(refuse(
+            "skill_detach_refused",
+            format!(
+                "skill {name}: team.yaml policy_envelope.skills.local_detach is refuse — the team attach cannot be detached personally; nothing was written"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
@@ -1204,6 +1573,10 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
             }
         }
     }
+    // Personal detaches, by (node, name): a dependency closure that would
+    // re-attach one of them is refused, not silently overridden (§33.9).
+    let mut detached: std::collections::BTreeSet<(String, String)> =
+        std::collections::BTreeSet::new();
     let mut staged: Vec<&Value> = decls.skills_staging.iter().collect();
     staged.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
     for entry in &staged {
@@ -1214,8 +1587,10 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
             Some("attach" | "add") => add(&mut nodes, node, name, "attached:local"),
             Some("detach") => {
                 if let Some(list) = nodes.get_mut(node) {
+                    personal_detach(decls, list, name)?;
                     list.retain(|(n, _)| n != name);
                 }
+                detached.insert((node.to_owned(), name.to_owned()));
             }
             _ => {}
         }
@@ -1233,40 +1608,88 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
                     .flatten()
                     .filter_map(Value::as_str)
                 {
+                    personal_detach(decls, list, name)?;
                     list.retain(|(n, _)| n != name);
+                    detached.insert((node.clone(), name.to_owned()));
                 }
             }
         }
     }
     nodes.retain(|_, list| !list.is_empty());
+    // Resolve every attached skill once, then close each node over
+    // `requires_skills` (§33.9): dependencies join the same node, in order.
+    let mut sources: BTreeMap<String, Source> = BTreeMap::new();
+    for (node, list) in nodes.iter_mut() {
+        let mut i = 0;
+        while i < list.len() {
+            let name = list[i].0.clone();
+            if !sources.contains_key(&name) {
+                let src = skill_source(ctx, decls, &name)?;
+                plain_text(&format!("skill {name}"), &src.bytes)?;
+                sources.insert(name.clone(), src);
+            }
+            for dep in sources[&name].manifest.requires.clone() {
+                if list.iter().any(|(n, _)| *n == dep) {
+                    continue;
+                }
+                if detached.contains(&(node.clone(), dep.clone())) {
+                    return Err(refuse(
+                        "skill_dependency",
+                        format!(
+                            "skill {dep} is required by {name} (manifest requires_skills) on node {node}: \
+                             a personal detach of it is refused; detach {name} too or keep {dep} — \
+                             nothing was written"
+                        ),
+                    ));
+                }
+                list.push((dep, "dependency_of"));
+            }
+            i += 1;
+        }
+    }
     let mut skills = Map::new();
     let mut placements = Map::new();
     let mut copies = Vec::new();
-    let empty_inject = af_core::ledger::sha256_hex(b"");
     for (node, list) in &nodes {
         let mut placed = Vec::new();
         for (name, cause) in list {
+            let src = &sources[name];
+            let inject: Vec<Value> = src
+                .manifest
+                .inject
+                .iter()
+                .map(|(path, bytes)| {
+                    json!({"path": path, "sha256": af_core::ledger::sha256_hex(bytes), "bytes": bytes.len()})
+                })
+                .collect();
+            let inject_digest = if inject.is_empty() {
+                af_core::ledger::sha256_hex(b"")
+            } else {
+                af_core::ledger::sha256_hex(&af_core::ledger::canonical(&json!(inject)))
+            };
             if !skills.contains_key(name) {
-                let (tier, bytes, source) = skill_source(ctx, decls, name)?;
-                let sha = af_core::ledger::sha256_hex(&bytes);
+                let sha = af_core::ledger::sha256_hex(&src.bytes);
                 skills.insert(
                     name.clone(),
                     json!({
-                        "sha256": sha, "tier": tier, "bytes": bytes.len(), "inject": [],
-                        "available": [], "source": source,
-                        "eval_status": if tier == "kit" { "candidate" } else { "custom" },
-                        "shadows": [], "host_delivery": "offered", "attached_to": [],
-                        "locked": false, "shadowable": false,
+                        "sha256": sha, "tier": src.tier, "bytes": src.bytes.len(), "inject": inject,
+                        "available": [], "source": src.source,
+                        "eval_status": if src.tier == "kit" { "candidate" } else { "custom" },
+                        "shadows": src.shadows, "host_delivery": "offered", "attached_to": [],
+                        "locked": src.locked, "shadowable": src.shadowable,
                     }),
                 );
-                copies.push((format!("skill-{name}.md"), bytes));
+                copies.push((format!("skill-{name}.md"), src.bytes.clone()));
+                for (k, (_, bytes)) in src.manifest.inject.iter().enumerate() {
+                    copies.push((crate::interp::inject_copy(name, k), bytes.clone()));
+                }
             }
             let entry = skills.get_mut(name).expect("inserted");
             entry["attached_to"]
                 .as_array_mut()
                 .expect("array")
                 .push(json!({"path": node, "cause": cause}));
-            placed.push(json!([name, entry["sha256"], empty_inject, null]));
+            placed.push(json!([name, entry["sha256"], inject_digest, null]));
         }
         placements.insert(node.clone(), Value::Array(placed));
     }
@@ -2195,8 +2618,9 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                 .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
             let text = String::from_utf8(bytes.clone())
                 .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
-            let items = parse_spec(&text)
+            let doc = parse_spec_doc(&text)
                 .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+            let items = doc.items;
             for (i, item) in items.iter().enumerate() {
                 if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or(""))
                     .is_some()
@@ -2210,7 +2634,41 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                     ));
                 }
             }
-            Some((bytes, items))
+            // §5 2026-10-29: the C0 trace is an enumerated free string too.
+            let trace = doc
+                .assumptions
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| {
+                    [
+                        (
+                            format!("assumptions[{i}].text"),
+                            a["text"].as_str().unwrap_or(""),
+                        ),
+                        (
+                            format!("assumptions[{i}].source"),
+                            a["source"].as_str().unwrap_or(""),
+                        ),
+                    ]
+                })
+                .chain(
+                    doc.decision_sources
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
+                );
+            for (field, text) in trace {
+                if af_core::secret::secret_shaped(text).is_some() {
+                    return Err(refuse(
+                        "secret_shaped",
+                        format!(
+                            "spec.baselined.payload.{field} is secret-shaped; remove the credential \
+                             from the SPEC and start again — nothing was recorded"
+                        ),
+                    ));
+                }
+            }
+            Some((bytes, items, doc.assumptions, doc.decision_sources))
         }
     };
     let providers = providers(opts)?;
@@ -2404,15 +2862,17 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         ),
     ];
     let mut spec_bytes = None;
-    if let Some((bytes, items)) = spec {
-        records.push(record(
-            "spec.baselined",
-            json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
-                   "artifact_digest": af_core::ledger::sha256_hex(&bytes), "items": items}),
-            actor.clone(),
-            None,
-            None,
-        ));
+    if let Some((bytes, items, assumptions, decision_sources)) = spec {
+        let mut payload = json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
+                                 "artifact_digest": af_core::ledger::sha256_hex(&bytes), "items": items});
+        // Absent when empty: a spec without trace sections keeps its schema-1 bytes.
+        if !assumptions.is_empty() {
+            payload["assumptions"] = Value::Array(assumptions);
+        }
+        if !decision_sources.is_empty() {
+            payload["decision_sources"] = json!(decision_sources);
+        }
+        records.push(record("spec.baselined", payload, actor.clone(), None, None));
         spec_bytes = Some(bytes);
     }
     records.push(record(
@@ -2469,7 +2929,11 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     banners.push(banner(
         "W-REVIEW",
         if pool.len() >= 2 {
-            format!("reviewers available: {} ({})", pool.len(), reviewers["pool"])
+            format!(
+                "reviewers available: {} ({}) — they run in an isolated HOME without login files and authenticate from the environment `af continue` runs in",
+                pool.len(),
+                reviewers["pool"]
+            )
         } else if !backend.is_available() {
             format!(
                 "reviewers available: {} of 2 required — no Landlock sandbox backend (ABI ≥ {}); the review node will block review_unavailable",
@@ -2980,6 +3444,24 @@ mod tests {
         ] {
             assert!(parse_spec(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_c0_trace_is_parsed_beside_the_items() {
+        let doc = parse_spec_doc(
+            "- S1: a (verify: manual)\n## Assumptions\n- A1: b (source: doc x.md)\n## Decision Sources\n- chat\n",
+        )
+        .unwrap();
+        assert_eq!(doc.items.len(), 1);
+        assert_eq!(
+            doc.assumptions[0],
+            json!({"id": "A1", "text": "b", "source": "doc x.md"})
+        );
+        assert_eq!(doc.decision_sources, ["chat"]);
+        assert!(
+            parse_spec("## Assumptions\n- A1: b (source: agent)\n").is_err(),
+            "no item"
+        );
     }
 
     #[test]

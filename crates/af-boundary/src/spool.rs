@@ -18,6 +18,8 @@ use serde_json::{Map, Value, json};
 
 pub const SCRATCH: &str = ".agent-flow-scratch";
 pub const FILE: &str = "commands.jsonl";
+/// Render submissions of the bind hook (design §33.1, 2026-10-28).
+pub const RENDERS: &str = "renders.jsonl";
 pub const MAX_LINE: usize = 4096;
 const MAX_WORD: usize = 256;
 
@@ -112,13 +114,18 @@ pub fn record_line(argv: &[String], fields: Map<String, Value>) -> Vec<u8> {
 
 /// Append one line with a single `write()`.
 pub fn append(ws: &Path, line: &[u8]) -> io::Result<()> {
+    append_named(ws, FILE, line)
+}
+
+/// Append one line to the scratch file `name` with a single `write()`.
+pub fn append_named(ws: &Path, name: &str, line: &[u8]) -> io::Result<()> {
     let dir = ensure_scratch(ws)?;
     let mut file = fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
-        .open(dir.join(FILE))?;
+        .open(dir.join(name))?;
     let written = file.write(line)?;
     if written != line.len() {
         return Err(io::Error::other("short spool write"));

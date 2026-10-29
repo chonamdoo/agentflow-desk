@@ -45,9 +45,28 @@ start a run.
 
 ## Conversation classes
 
-Classify each user message into one class (C1–C11) and use only that class's
-verb. Any other route to the same effect is forbidden.
+Before a run exists, C0 applies. Inside a run, classify each user message
+into one class (C1–C11) and use only that class's verb. Any other route to
+the same effect is forbidden.
 
+- **C0 write the spec (no run yet)**: the user has an idea, a task sentence
+  or a PRD but no `.agent-flow/spec.md`. (1) Read the repository first and
+  never ask for a fact you can look up. (2) Ask only the decisions that are
+  the user's, in at most three rounds of at most five numbered questions:
+  each round asks only what no unanswered question blocks, and each
+  question carries a recommended answer; one round per turn, then wait.
+  (3) Write `.agent-flow/spec.md`: one
+  `- S<n>: <requirement> (verify: test <name> | symbol <name> | manual)` per
+  criterion, then `## Assumptions` with `- A<n>: <text> (source: agent)` for
+  every recommended answer taken because the user said "just go" or left it
+  unanswered, `(source: user)` for an answered decision and
+  `(source: doc <path>)` for one taken from a document, and optionally
+  `## Decision Sources` (`- <where a decision came from>`). An open question
+  is never a line: answer it or record it as an assumption — a
+  `(verify: open)` line is refused. (4) Show the file; when the user
+  confirms (or says "just go"), run
+  `af start --composition <id> --spec .agent-flow/spec.md`. Forbidden:
+  writing code before the run exists.
 - **C1 add a requirement**: edit the run's `.agent-flow/spec.md`, show only
   the delta in chat, ask the user to confirm, then run
   `af spec confirm --worktree <int> --spec-rev <n> --delta <digest>`.
