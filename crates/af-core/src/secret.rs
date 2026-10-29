@@ -239,9 +239,13 @@ fn url_userinfo(text: &str) -> bool {
 /// whole word or inside a URL query), with the byte offset of its value.
 fn assignment(word: &str) -> Option<(&'static str, usize)> {
     for (eq, _) in word.match_indices('=') {
+        // The key starts after the last character outside `[A-Za-z0-9_-]`,
+        // which may be several bytes long.
         let key_start = word[..eq]
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-            .map_or(0, |i| i + 1);
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '-'))
+            .map_or(0, |(i, c)| i + c.len_utf8());
         let key = &word[key_start..eq];
         if key.is_empty() {
             continue;
@@ -427,9 +431,11 @@ fn basic_auth(prev: Option<&str>, word: &str) -> bool {
         _ => return false,
     };
     let value = bare_word(value);
-    value
-        .split_once(':')
-        .is_some_and(|(user, pass)| !user.is_empty() && !clean_value(pass))
+    // A redaction marker is clean even though it holds a `:` itself.
+    !redacted(value)
+        && value
+            .split_once(':')
+            .is_some_and(|(user, pass)| !user.is_empty() && !clean_value(pass))
 }
 
 /// `docker login … -p <x>` / `-p<x>` / `--password[=]<x>` (a bare `-p` is a
@@ -764,6 +770,33 @@ pub fn redact_free_strings(record: &mut Value) -> usize {
     count
 }
 
+/// Kani bounded proofs (design §32.x feat/1a-fuzz-kani; `cargo kani -p
+/// af-core`, docs/fuzzing.md). Only under `cfg(kani)`. `secret_shaped()`,
+/// `redact_argv()` and the `key=value` scan over symbolic text exhaust
+/// CBMC's memory here (the substring searches); the `fuzz/secret_redact`
+/// target covers them.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// Basic auth never matches the redaction marker `redact_argv` writes
+    /// (after `-u`/`--user`, alone or attached), so its output passes the
+    /// re-check (the second fuzz find). Concrete inputs: a symbolic word on
+    /// top of the marker scan does not finish within the memory budget.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(24)]
+    fn basic_auth_never_matches_a_marker() {
+        const MARKER: &str = "<redacted:basic_auth>";
+        for prev in [Some("-u"), Some("--user"), None] {
+            assert!(!basic_auth(prev, MARKER));
+        }
+        assert!(!basic_auth(None, "-u<redacted:basic_auth>"));
+        assert!(!basic_auth(None, "--user=<redacted:basic_auth>"));
+        assert!(basic_auth(Some("-u"), "a:b"));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -853,6 +886,53 @@ mod tests {
     }
 
     const GH: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+
+    #[test]
+    fn a_redacted_basic_auth_value_passes_the_writer_recheck() {
+        // fuzz secret_redact (feat/1a-fuzz-kani): `<redacted:basic_auth>`
+        // itself holds a `:`, so after `-u`/`--user` it read as `user:pass`
+        // again and the redacted argv still failed `argv_secret` — the
+        // writer would refuse the spool's own `evidence.command`.
+        for words in [
+            &["curl", "-u", "admin:hunter2", "https://x"][..],
+            &["curl", "--user", "admin:hunter2", "https://x"],
+            &["x", "-u", "\u{5}!:\u{b}"],
+        ] {
+            let (out, changed) = redact_argv(&argv(words));
+            assert!(changed, "{words:?}");
+            assert_eq!(argv_secret(&out), None, "{words:?} → {out:?}");
+            assert!(!out.iter().any(|w| w.contains("hunter2")), "{out:?}");
+        }
+        assert_eq!(
+            redact_argv(&argv(&["curl", "-u", "admin:hunter2"])).0,
+            argv(&["curl", "-u", "<redacted:basic_auth>"])
+        );
+        assert_eq!(
+            argv_secret(&argv(&["curl", "-u", "<redacted:basic_auth>"])),
+            None
+        );
+        assert_eq!(
+            argv_secret(&argv(&["curl", "-u", "admin:hunter2"])),
+            Some((2, "basic_auth"))
+        );
+    }
+
+    #[test]
+    fn a_non_ascii_character_before_an_equals_sign_is_not_a_panic() {
+        // fuzz secret_redact (feat/1a-fuzz-kani): the key scan stepped one
+        // byte past a multi-byte character, so `Ј=` (and any `키=값` free
+        // string) panicked instead of being judged.
+        for text in ["Ј=", "Ј=x", "a설정=값", "모드=빠름 확인", "ключ=значение"]
+        {
+            assert_eq!(secret_shaped(text), None, "{text}");
+            assert_eq!(argv_secret(&argv(&[text])), None, "{text}");
+        }
+        assert_eq!(secret_shaped("é_TOKEN=abc"), Some("env_secret"));
+        assert_eq!(secret_shaped("ü?token=abc"), Some("token"));
+        let (out, changed) = redact_argv(&argv(&["Ј=", "é_TOKEN=abc"]));
+        assert!(changed);
+        assert_eq!(out, argv(&["Ј=", "é_TOKEN=<redacted:env_secret>"]));
+    }
 
     #[test]
     fn credential_shaped_words_are_detected() {

@@ -13,6 +13,7 @@
 //! JSON declarations (staging) are checked as JSON first and then loaded the
 //! same way, so their duplicate keys are refused with a line too.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use yaml_rust2::parser::{Event, Parser};
@@ -463,7 +464,53 @@ pub fn load_json(bytes: &[u8], file: &str, src: usize) -> Result<Node, DeclError
             format!("invalid JSON: {e}"),
         ));
     }
-    load(text.as_bytes(), file, src)
+    load(join_surrogate_pairs(&text).as_bytes(), file, src)
+}
+
+/// JSON writes a character outside the BMP as a `\uD8xx\uDCxx` surrogate
+/// pair; YAML reads `\u` as one code point and refuses a surrogate, so each
+/// pair becomes the YAML 32-bit escape `\UXXXXXXXX` of its character. The
+/// text is valid JSON (checked first), so escapes occur only inside strings
+/// and every surrogate escape is paired; everything else, line ends
+/// included, is unchanged.
+fn join_surrogate_pairs(text: &str) -> Cow<'_, str> {
+    fn hex4(text: &str, at: usize) -> Option<u32> {
+        let digits = text.get(at..at + 4)?;
+        u32::from_str_radix(digits, 16).ok()
+    }
+    if !text.contains("\\u") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = 0;
+    let mut at = 0;
+    let bytes = text.as_bytes();
+    while at < bytes.len() {
+        if bytes[at] != b'\\' {
+            at += 1;
+            continue;
+        }
+        let high = (bytes.get(at + 1) == Some(&b'u'))
+            .then(|| hex4(text, at + 2))
+            .flatten();
+        let low = (bytes.get(at + 6) == Some(&b'\\') && bytes.get(at + 7) == Some(&b'u'))
+            .then(|| hex4(text, at + 8))
+            .flatten();
+        match (high, low) {
+            (Some(h @ 0xD800..=0xDBFF), Some(l @ 0xDC00..=0xDFFF)) => {
+                let c = 0x10000 + ((h - 0xD800) << 10) + (l - 0xDC00);
+                out.push_str(&text[rest..at]);
+                out.push_str(&format!("\\U{c:08X}"));
+                at += 12;
+                rest = at;
+            }
+            // Any other escape is two characters (`\uXXXX` keeps its digits
+            // as ordinary text after them).
+            _ => at += 2,
+        }
+    }
+    out.push_str(&text[rest..]);
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
@@ -556,5 +603,32 @@ mod tests {
         );
         assert!(load_json(b"{\"a\": [", "s.json", 0).is_err());
         assert!(load_json(b"a: 1\n", "s.json", 0).is_err());
+    }
+
+    #[test]
+    fn json_surrogate_pair_escapes_load_as_their_character() {
+        // fuzz decl_yaml (feat/1a-fuzz-kani): valid JSON with a non-BMP
+        // character written as a `\uD83D\uDE80` pair (what `json.dumps`
+        // emits by default) was refused by the YAML scanner as an invalid
+        // escape. Lines and duplicate-key refusals stay as they were.
+        let text = "{\"a\": \"go \\ud83d\\ude80\",\n\"b\": [\"\\\\ud83d\", \"\\u00e9\\/\"],\n\"\\uD83D\\uDE00\": 1}";
+        let node = load_json(text.as_bytes(), "p.json", 0).unwrap();
+        assert_eq!(
+            node.to_json(),
+            serde_json::json!({"a": "go \u{1F680}", "b": ["\\ud83d", "\u{e9}/"], "\u{1F600}": 1})
+        );
+        let lines: Vec<usize> = node.entries().unwrap().iter().map(|e| e.line).collect();
+        assert_eq!(lines, [1, 2, 3]);
+        let dup = load_json(
+            b"{\"\\ud83d\\ude80\":1,\n\"\xf0\x9f\x9a\x80\":2}",
+            "p.json",
+            0,
+        )
+        .unwrap_err();
+        assert_eq!(
+            dup.to_string(),
+            "p.json:2: duplicate key '\u{1F680}' (first at line 1)"
+        );
+        assert!(load_json(b"{\"a\": \"\\ud83d\"}", "p.json", 0).is_err());
     }
 }
