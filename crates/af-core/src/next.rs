@@ -1007,18 +1007,35 @@ impl State {
         // exited: a clean tree recorded in this invocation whose commit is
         // not the one it started from (the session committed and called
         // `continue`; a dirty tree is never evidenced, §9).
+        // The round's window opens when its work may begin (§32.14,
+        // 2026-10-29): for the first invocation of this node path, at the
+        // `plan.validated` it is bound to — a commit made after the plan was
+        // accepted but before the transition `continue` is this node's work
+        // (the spec commit before it is not); for a rework round, at entry.
+        let rework = self.records.iter().any(|r| {
+            r.seq < inv.entered
+                && matches!(&r.payload, Payload::EdgeTaken(e) if e.to_path == inv.path)
+        });
+        let floor = if rework {
+            inv.entered
+        } else {
+            inv.inputs
+                .get("plan.validated")
+                .copied()
+                .map_or(inv.entered, |v| v.min(inv.entered))
+        };
         let start = self
             .records
             .iter()
             .rev()
-            .filter(|r| r.seq <= inv.entered)
+            .filter(|r| r.seq <= floor)
             .filter_map(|r| match &r.payload {
                 Payload::EvidenceTree(t) if t.clean => Some(t.sha.clone()),
                 _ => None,
             })
             .next();
         if let Some((tree_seq, sha)) = self.latest_tree()
-            && tree_seq > inv.entered
+            && tree_seq > floor
             && Some(&sha) != start.as_ref()
         {
             return Step::Emit {

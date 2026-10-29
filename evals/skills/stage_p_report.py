@@ -28,15 +28,19 @@ Z_A, Z_B = 1.959964, 0.841621
 STAGE_C_CAP = 2000.0
 
 
-def load(out: Path) -> list[RunResult]:
-    rows = []
+def load(out: Path) -> tuple[list[RunResult], float]:
+    """The outcome rows (provider-failed attempts excluded) and the spend of
+    every attempt, provider errors included (Codex review P2); a null usd is
+    charged the run cap, as the driver does."""
+    rows, spent = [], 0.0
     for line in (out / "results.jsonl").read_text(encoding="utf-8").splitlines():
         r = json.loads(line)
+        spent += r["usd"] if r["usd"] is not None else 8.0
         if r.get("extra", {}).get("provider_error"):
             continue
         r.pop("attempt", None)
         rows.append(RunResult(**r))
-    return rows
+    return rows, spent
 
 
 def pairs_needed(discordant: float, effect: float) -> int | None:
@@ -47,12 +51,12 @@ def pairs_needed(discordant: float, effect: float) -> int | None:
 
 
 def main(out: Path) -> dict:
-    results = load(out)
+    results, spent = load(out)
     plan = corpus.plan()
     by = defaultdict(dict)
     for r in results:
         by[(r.task, r.stratum)][r.arm] = r
-    report: dict = {"runs": len(results), "usd": round(sum(r.usd or 0 for r in results), 2), "strata": {}}
+    report: dict = {"runs": len(results), "usd_charged": round(spent, 2), "strata": {}}
     for stratum in corpus.STRATA:
         cells = {k: v for k, v in by.items() if k[1] == stratum}
         arms = defaultdict(list)

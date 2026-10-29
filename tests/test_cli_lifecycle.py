@@ -855,3 +855,24 @@ def test_continue_names_what_keeps_the_tree_dirty_and_the_spec_artifact_is_commi
     assert "tree_hint:" not in clean.stderr
     types = [r["type"] for r in sh.records(rp, run)]
     assert "evidence.verify" in types or "evidence.tree" in types
+
+
+def test_work_committed_before_the_work_node_is_entered_still_exits_the_first_round(af_bin, tmp_path):
+    """원장 #291 — 유지(조용한 막힘 0) — 설계 §32.14 agent_step 종료 키(2026-10-29 개정, C-skill Stage P 실관측): 세션이 plan 제출 뒤·plan→work 전환 `continue` 전에 작업을 commit하면 그 tree는 work 진입 전에 기록된다. 첫 라운드의 창은 그 invocation이 결속한 `plan.validated`부터라 승인 뒤의 그 commit이 이 노드의 작업이고(그 전의 spec commit은 시작점), 다음 `continue`가 `exited`로 verify에 간다 — 빈 commit을 요구하지 않는다. rework 라운드는 여전히 진입 시점 tree와 다른 새 commit이 있어야 끝난다."""
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.commit_spec(rp, ws)
+    assert sh.cont(rp, run).returncode == 0  # spec → plan
+    assert sh.submit_plan(rp, run).returncode == 0
+    (ws / "feature.txt").write_text("done\n", encoding="utf-8")
+    rp.git("add", "feature.txt", cwd=ws)
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "early work", cwd=ws)
+    head = rp.git("rev-parse", "HEAD", cwd=ws).strip()
+    assert sh.cont(rp, run).returncode == 0  # plan → work, observing the early commit
+    sh.cont(rp, run)
+    edges = [r["payload"] for r in sh.records(rp, run) if r["type"] == "edge.taken"]
+    assert any(e["key"] == "exited" for e in edges), [e["key"] for e in edges]
+    records = {r["seq"]: r for r in sh.records(rp, run)}
+    [exited] = [e for e in edges if e["key"] == "exited"]
+    assert records[exited["facts"][0]]["payload"]["sha"] == head  # the early commit is this round's work
