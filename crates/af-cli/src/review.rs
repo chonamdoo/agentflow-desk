@@ -458,6 +458,75 @@ fn empty_provenance(template_digest: &str) -> Value {
            "managed_hooks_present": null})
 }
 
+/// G-P20 (§32.x feat/1b-observability 3): the Linux managed settings file of
+/// Claude Code (`[문서]` settings — managed settings), and its read cap.
+const CLAUDE_MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
+const MANAGED_SETTINGS_MAX: u64 = 1 << 20;
+
+/// `provenance.managed_hooks_present` of a reviewer, observed by the
+/// controller right before its spawn: `null` for a provider whose adapter
+/// declares no managed hook location (everyone but Claude in this kit).
+fn managed_hooks_present(provider: &str) -> Option<bool> {
+    if provider != "claude" {
+        return None;
+    }
+    // Test seam (like `AF_TEST_GIT`): only the observed provenance moves.
+    let path = std::env::var_os("AF_TEST_CLAUDE_MANAGED_SETTINGS")
+        .filter(|v| !v.is_empty())
+        .map_or_else(|| PathBuf::from(CLAUDE_MANAGED_SETTINGS), PathBuf::from);
+    observe_managed_settings(&path)
+}
+
+/// Absent → `false`; not openable, not a regular file (judged on the opened
+/// fd — a FIFO never blocks: `O_NONBLOCK`), over the cap or not a JSON
+/// object → `null`; otherwise [`managed_hooks_in`]. Read only (#295).
+fn observe_managed_settings(path: &Path) -> Option<bool> {
+    use rustix::fs::{Mode, OFlags};
+    let fd = match rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e == rustix::io::Errno::NOENT || e == rustix::io::Errno::NOTDIR => {
+            return Some(false);
+        }
+        Err(_) => return None,
+    };
+    let file = fs::File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MANAGED_SETTINGS_MAX {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MANAGED_SETTINGS_MAX + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MANAGED_SETTINGS_MAX {
+        return None;
+    }
+    match serde_json::from_slice::<Value>(&bytes).ok()? {
+        Value::Object(settings) => Some(managed_hooks_in(&settings)),
+        _ => None,
+    }
+}
+
+/// `disableAllHooks: true` → none run; else any event of `hooks` with a
+/// non-empty matcher list.
+fn managed_hooks_in(settings: &Map<String, Value>) -> bool {
+    if settings.get("disableAllHooks") == Some(&Value::Bool(true)) {
+        return false;
+    }
+    settings
+        .get("hooks")
+        .and_then(Value::as_object)
+        .is_some_and(|events| {
+            events
+                .values()
+                .any(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+        })
+}
+
 fn file_sha(path: &Path) -> Option<String> {
     let mut bytes = Vec::new();
     fs::File::open(path).ok()?.read_to_end(&mut bytes).ok()?;
@@ -950,7 +1019,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         let prov = json!({
             "provider_path": slot.pin.path.to_string_lossy(), "provider_version": slot.pin.version,
             "provider_digest": digest, "template_digest": template_digest,
-            "render_format": af_core::render::RENDER_FORMAT, "managed_hooks_present": null,
+            "render_format": af_core::render::RENDER_FORMAT,
+            "managed_hooks_present": managed_hooks_present(&slot.reviewer.provider),
         });
         let started = crate::now_rfc3339();
         if af_sandbox::interrupted() {
@@ -1327,6 +1397,59 @@ mod tests {
             m
         };
         assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// G-P20 (§32.x feat/1b-observability 3): the managed settings table.
+    #[test]
+    fn managed_hooks_are_judged_from_the_opened_regular_file() {
+        let root = std::env::temp_dir().join(format!("af-managed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let write = |name: &str, body: &str| {
+            let p = root.join(name);
+            fs::write(&p, body).unwrap();
+            p
+        };
+        let hook = r#"{"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "true"}]}]}}"#;
+        assert_eq!(observe_managed_settings(&write("a.json", hook)), Some(true));
+        assert_eq!(
+            observe_managed_settings(&write("b.json", r#"{"hooks": {"Stop": []}, "x": 1}"#)),
+            Some(false)
+        );
+        assert_eq!(
+            observe_managed_settings(&write("c.json", r#"{"permissions": {}}"#)),
+            Some(false)
+        );
+        let disabled = hook.replacen('{', r#"{"disableAllHooks": true, "#, 1);
+        assert_eq!(
+            observe_managed_settings(&write("d.json", &disabled)),
+            Some(false)
+        );
+        assert_eq!(observe_managed_settings(&write("e.json", "[1]")), None);
+        assert_eq!(observe_managed_settings(&write("f.json", "{nope")), None);
+        assert_eq!(
+            observe_managed_settings(&root.join("absent.json")),
+            Some(false)
+        );
+        assert_eq!(
+            observe_managed_settings(&root.join("a.json").join("below")),
+            Some(false)
+        );
+        assert_eq!(observe_managed_settings(&root), None);
+        let big = "x".repeat((MANAGED_SETTINGS_MAX + 1) as usize);
+        assert_eq!(observe_managed_settings(&write("g.json", &big)), None);
+        let fifo = root.join("fifo");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert_eq!(observe_managed_settings(&fifo), None);
+        assert_eq!(managed_hooks_present("codex"), None);
         let _ = fs::remove_dir_all(&root);
     }
 }

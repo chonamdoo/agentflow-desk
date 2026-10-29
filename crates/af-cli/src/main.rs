@@ -31,6 +31,7 @@ mod compose;
 mod conformance;
 mod decl;
 mod doctor;
+mod events;
 mod export;
 mod gitctl;
 mod gradle;
@@ -55,6 +56,7 @@ mod stack_staging;
 mod start;
 mod store;
 mod verify;
+mod watch;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
@@ -184,7 +186,7 @@ enum Command {
     Decl(decl::DeclCommand),
     Abort(lifecycle::Select),
     Install(Vec<String>),
-    Status(lifecycle::Select),
+    Status(lifecycle::StatusOpts),
     Schema(&'static str),
     PlanSubmit(plan::PlanOpts),
     Render(render_cmd::RenderOpts),

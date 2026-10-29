@@ -2582,7 +2582,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     // §32.x feat/1b-host-conformance: display only — the available roles, the
     // lowest of their conformance grades and the last verified host version.
     let (roles, grade, last_verified) = crate::conformance::host_compat(recorded);
-    let host_compat = json!({
+    let mut host_compat = json!({
         "host": recorded.name(),
         "registered": registered,
         "observed": ctx.principal.host(),
@@ -2590,6 +2590,11 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "grade": grade,
         "last_verified_version": last_verified,
     });
+    // G-P21 (§32.x feat/1b-observability 4): a stage-1 worker is a host
+    // session — `read_only`·`off` are advisory there (display only).
+    if limits.subagents.unwrap_or_default() != af_core::policy::Subagents::On {
+        host_compat["degraded_delta"] = json!({"subagents_policy": "advisory"});
+    }
     let digest_source = af_core::ledger::sha256_hex(comp.bytes);
     let treatment = treatment_digest(&digest_source, &prompts, &overlay.placements, &decls);
     let eval_status: Value = af_install::asset_bytes("compositions/eval_status.json")
@@ -2750,6 +2755,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                 &[],
                 reviewers_n.max(2),
                 &copy_dir,
+                limits.subagents.unwrap_or_default(),
             ) else {
                 continue;
             };
@@ -2879,7 +2885,17 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     ));
     banners.push(banner(
         "W-WRITE",
-        "쓰기 분담은 subagent에 맡기지 말 것(읽기·분석·검증 분담만) — 한 int ws 동시 쓰기는 막지 않는다",
+        match limits.subagents.unwrap_or_default() {
+            af_core::policy::Subagents::ReadOnly => {
+                "쓰기 분담은 subagent에 맡기지 말 것(읽기·분석·검증 분담만) — 한 int ws 동시 쓰기는 막지 않는다"
+            }
+            af_core::policy::Subagents::Off => {
+                "subagent를 쓰지 말 것(policy.subagents: off — 1단계 host 세션에서는 advisory, 막지 않는다)"
+            }
+            af_core::policy::Subagents::On => {
+                "subagent 쓰기 허용(policy.subagents: on) — 한 int ws 동시 쓰기는 막지 않는다"
+            }
+        },
     ));
     let report = json!({
         "run": run,
