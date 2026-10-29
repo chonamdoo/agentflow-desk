@@ -878,3 +878,45 @@ def test_work_committed_before_the_work_node_is_entered_still_exits_the_first_ro
     records = {r["seq"]: r for r in sh.records(rp, run)}
     [exited] = [e for e in edges if e["key"] == "exited"]
     assert records[exited["facts"][0]]["payload"]["sha"] == head  # the early commit is this round's work
+
+
+# --- §18 R12·R13 / §10 names closed by `feat/1a-guard-coherence` (design §32.x) -------------
+
+
+def test_commit_graph_rewrite_is_observed_not_blocked(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §7.2 보안 digest 집합(multi r1 U4·R13 D-M5): `objects/info/commit-graph`는 관측 축이다 — run 중 사용자(또는 host 세션)의 `git commit-graph write`는 `repo_metadata_tampered`가 아니고 같은 run이 그대로 전진한다(대조군: `info/attributes` 변경은 차단)."""
+    rp, a, _ = _started(af_bin, tmp_path)
+    run, ws = a["run"], sh.ws_of(a)
+    cont = lambda: sh.af(rp, "continue", "--run", run, cwd=ws)  # noqa: E731
+    before = sh.report(cont())["decision"]
+    rp.git("commit-graph", "write", "--reachable")
+    assert (rp.common / "objects" / "info" / "commit-graph").is_file()
+    after = cont()
+    assert after.returncode == 0, after.stdout + after.stderr
+    assert sh.report(after)["decision"] == before
+    assert sh.report(after)["decision"].get("reason") != "repo_metadata_tampered"
+    (rp.common / "info" / "attributes").write_text("* filter=evil\n")
+    assert sh.report(cont())["decision"] == {"decision": "blocked", "reason": "repo_metadata_tampered"}
+
+
+def test_current_phase_projection_matches_v1_phase_names(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §5 `status_json` v1 바이트 호환·§10.3 노드 `phase`(§10 그래프 1단계 guard): `status_json.current_phase`는 활성 노드의 core-stage1 `phase` 선언 — spec `spec_pending` → plan `planned` → work `executing` → verify·review `verifying` — 이고 v1 phase 이름 밖의 값은 없다."""
+    import review_helpers as rh
+    import verify_helpers as vh
+
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE})
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
+    body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp, rh.SPEC)))
+    run, ws = body["run"], sh.ws_of(body)
+    phase = lambda: sh.status_json(sh.af(rp, "status", "--run", run))["current_phase"]  # noqa: E731
+    assert phase() == "spec_pending"
+    sh.commit_spec(rp, ws)
+    assert sh.cont(rp, run).returncode == 0
+    assert phase() == "planned"
+    assert sh.submit_plan(rp, run).returncode == 0
+    assert sh.cont(rp, run).returncode == 0
+    assert phase() == "executing"
+    vh.work(rp, body, {"flag.txt": "x\n"})
+    result = vh.cont(rp, body)
+    assert vh.decision(result) == {"decision": "blocked", "reason": "review_unavailable"}, result.stdout
+    assert phase() == "verifying"

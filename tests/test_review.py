@@ -625,6 +625,30 @@ def test_invalid_reviewer_pool_does_not_expand_to_all_providers(af_bin: Path, tm
     assert "claude" not in _verdicts(rp2, body2)
 
 
+@pytest.mark.parametrize("host", ("omp", "pi", "generic"))
+def test_reviewer_pool_excludes_hosts_without_isolation_flags(af_bin: Path, tmp_path: Path, host: str):
+    """원장 #30 — 유지(격리 미충족 host는 reviewer pool에서 제외 — D-H11, multi r1) — 설계 §8.2·§9: reviewer 역할은 `headless`·`reviewer_isolation`을 요구하고 그 launcher(격리 플래그 고정)는 Claude·Codex 둘뿐 — generic은 reviewer 역할이 없고, pool 선언에 격리 launcher가 없는 host를 넣으면 `start`가 그 선언의 경로·줄로 거부해 run도 기동도 없다."""
+    caps = hc.capabilities(af_bin, tmp_path, "claude")
+    assert {"headless", "reviewer_isolation"} <= set(caps["roles"]["reviewer"]["required"])
+    assert caps["roles"]["reviewer"]["available"] is True
+    generic = hc.capabilities(af_bin, tmp_path, "generic")
+    assert "reviewer_isolation" not in generic["provides"]
+    assert generic["roles"]["reviewer"]["available"] is False
+
+    paths = rh.write_fixture(tmp_path)
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE}, install_args=rh.install_args(paths))
+    reviewers = ("execution:\n  reviewers:\n    - candidates:\n"
+                 f"        - {{provider: {host}}}\n        - {{provider: claude}}\n        - {{provider: codex}}\n")
+    profile = sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
+                       rh.profile_yaml(reviewers=reviewers))
+    before = sh.residue(rp)
+    refused = sh.refused(sh.start(rp, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp, rh.SPEC))))
+    assert refused["refused"] == "declaration", refused
+    assert f"{profile}:" in refused["message"] and "provider" in refused["message"], refused
+    assert sh.residue(rp) == before
+    assert rh.launches(rp) == []
+
+
 def test_no_sandbox_backend_means_no_launchable_reviewer_and_review_unavailable(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §9·§20.2 PR 12(backend 없음 → launchable reviewer 빈 목록 → `blocked(review_unavailable)` exit 2 결정적, 무격리 fallback 없음; backend가 돌아오면 같은 run이 `continue`로 재개 — resume-closed)."""
     rp, body, _ = rh.setup(af_bin, tmp_path)

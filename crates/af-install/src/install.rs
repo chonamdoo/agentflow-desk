@@ -438,6 +438,8 @@ pub fn controller_git_command(git: impl AsRef<std::ffi::OsStr>, leader: &Path) -
             "-c",
             "core.fsmonitor=false",
             "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
             "gc.auto=0",
             "-c",
             "gc.autoDetach=false",
