@@ -203,7 +203,15 @@ def finalize(facts: dict, home: Path) -> dict:
     env.update({k: v for k, v in os.environ.items() if k in AUTH_ENV and k != "PATH"})
     done = subprocess.run([facts["af"], "continue", "--worktree", f"int-{facts['run']}"], cwd=facts["leader"],
                           env=env, capture_output=True, text=True, timeout=1800)
-    return {"rc": done.returncode, "review_auth": [l for l in done.stderr.splitlines() if l.startswith("review_auth:")]}
+    first = done.stdout.splitlines()[0] if done.stdout else "{}"
+    try:
+        decision = json.loads(first).get("decision")
+    except json.JSONDecodeError:
+        decision = None
+    reviews = [{"reviewer": r["payload"]["reviewer"], "verdict": r["payload"]["verdict"]}
+               for r in ledger(Path(facts["leader"]), facts["run"]) if r.get("type") == "evidence.review"]
+    return {"rc": done.returncode, "decision": decision, "reviews": reviews,
+            "review_auth": [l for l in done.stderr.splitlines() if l.startswith("review_auth:")]}
 
 
 def reviewer_cost(facts: dict) -> dict:
