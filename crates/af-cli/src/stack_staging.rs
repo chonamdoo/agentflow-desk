@@ -17,7 +17,7 @@
 //!   then — without `--dry-run` — one CAS append of its entries to
 //!   `<common>/agent-flow/stacks-staging.json`. Nothing else is written: not
 //!   the leader, not the installation, not a run. A change the next `start`
-//!   would refuse (V29 declaration rules, 1a single stack, the team's
+//!   would refuse (V29 declaration rules, run-section conflicts, the team's
 //!   `require_gates: refuse`, no stack at all) is refused here, rc 2, nothing
 //!   written; `remove` refuses only the last stack and warns otherwise. A
 //!   staged declaration this selection does not use (env, a team pin that
@@ -253,7 +253,7 @@ fn selector(word: &str) -> Option<(&str, Option<&str>)> {
 /// The id a confirmed candidate gets: `default` for a single stack (the id
 /// `auto` pins, so confirming changes provenance, not the declaration);
 /// otherwise derived from its root.
-fn candidate_id(root: &str, single: bool, taken: &[String]) -> String {
+pub(crate) fn candidate_id(root: &str, single: bool, taken: &[String]) -> String {
     if single {
         return "default".to_owned();
     }

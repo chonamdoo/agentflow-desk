@@ -647,6 +647,17 @@ fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection>
         s.fallback = true;
         return Ok(s);
     }
+    // Several exact candidates: the ids `af stack confirm --from-detect`
+    // would give them (root-derived; one candidate stays `default`, §32.x
+    // feat/1b-stack-verify).
+    let mut exact = exact;
+    if exact.len() > 1 {
+        let mut taken: Vec<String> = Vec::new();
+        for c in &mut exact {
+            c.id = crate::stack_staging::candidate_id(&c.root, false, &taken);
+            taken.push(c.id.clone());
+        }
+    }
     Ok(plain(exact))
 }
 
@@ -663,6 +674,19 @@ impl Pinned {
     /// The resolved profile (gates, `skills.install`, `architecture`).
     pub(crate) fn profile(&self) -> &Value {
         &self.resolved.profile
+    }
+
+    /// Whether a `.local.yaml`/`@<stack>.local.yaml` override declares the
+    /// stack's `gates` (v1 "local gates" precedence, §32.x feat/1b-stack-verify).
+    fn gates_overridden(&self) -> bool {
+        ["local", "stack_local"].iter().any(|k| {
+            self.copy[*k]["text"].as_str().is_some_and(|text| {
+                let mut cx = af_decl::schema::Cx::new();
+                let src = cx.add("override");
+                af_decl::yaml::load(text.as_bytes(), "override", src)
+                    .is_ok_and(|node| node.get("gates").is_some())
+            })
+        })
     }
 }
 
@@ -887,6 +911,55 @@ pub(crate) fn staged_violations(top: &Path, leader: &Path, decls: &Decls) -> Vec
         out.push(r.message);
     }
     out
+}
+
+/// The run-level profile sections every pinned stack must agree on (§32.x
+/// feat/1b-stack-verify): one run has one base and target branch, one
+/// worktree setup and one reviewer rule set.
+const RUN_SECTIONS: [&str; 3] = ["branching", "pr", "execution"];
+
+fn run_sections_agree(pinned: &[Pinned]) -> R<()> {
+    let Some(first) = pinned.first() else {
+        return Ok(());
+    };
+    for section in RUN_SECTIONS {
+        let want = af_core::ledger::canonical(&first.resolved.profile[section]);
+        let differ: Vec<&str> = pinned
+            .iter()
+            .filter(|p| af_core::ledger::canonical(&p.resolved.profile[section]) != want)
+            .map(|p| p.stack.id.as_str())
+            .collect();
+        if !differ.is_empty() {
+            return Err(refuse(
+                "stack_conflict",
+                format!(
+                    "stacks {} and {} resolve different `{section}` sections; one run has one \
+                     `branching`, `pr` and `execution` — declare the same value for every stack \
+                     (.agent-flow/profiles/<id>.local.yaml or <id>@<stack>.local.yaml) — nothing was created",
+                    first.stack.id,
+                    differ.join(", ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The JVM build-tool markers of a stack root (§32.x feat/1b-stack-verify).
+const BUILD_TOOL_MARKERS: [(&str, &str); 5] = [
+    ("maven", "pom.xml"),
+    ("gradle", "build.gradle"),
+    ("gradle", "build.gradle.kts"),
+    ("gradle", "settings.gradle"),
+    ("gradle", "settings.gradle.kts"),
+];
+
+/// Whether a gate calls a JVM build tool (`gradlew`·`gradle`·`mvnw`·`mvn`).
+fn calls_jvm_build_tool(gate: &Value) -> bool {
+    gate["command"][0].as_str().is_some_and(|w| {
+        let name = w.rsplit('/').next().unwrap_or(w);
+        matches!(name, "gradlew" | "gradle" | "mvnw" | "mvn")
+    })
 }
 
 fn required_gates(profile: &Value) -> usize {
@@ -1821,28 +1894,17 @@ pub(crate) fn pin_stacks(
         .map_err(|e| fail("git_unavailable", format!("stack detection: {e}")))?;
     let selection = select(profile, decls, &report)?;
     secret_free(&selection.stacks)?;
-    if selection.stacks.len() >= 2 {
-        let mut r = refuse(
-            "multi_stack",
-            format!(
-                "{} stacks were selected ({}); multi-stack verify is stage 1b — declare one stack \
-             (team.yaml stacks[] or stacks.local.yaml) for this run",
-                selection.stacks.len(),
-                selection
-                    .stacks
-                    .iter()
-                    .map(|s| format!("{}:{}@{}", s.id, s.profile, s.root))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        );
-        r.extra
-            .insert("candidates".into(), candidates_value(&report));
-        return Err(r);
-    }
     let pinned = resolve_stacks(top, leader, &selection.stacks)?;
     let first = pinned.first().ok_or_else(no_stacks)?;
-    let required = required_gates(&first.resolved.profile);
+    run_sections_agree(&pinned)?;
+    // `require_gates` per stack (§32.x feat/1b-stack-verify): a stack whose
+    // verify proves nothing.
+    let empty: Vec<&str> = pinned
+        .iter()
+        .filter(|p| required_gates(&p.resolved.profile) == 0)
+        .map(|p| p.stack.id.as_str())
+        .collect();
+    let required = if empty.is_empty() { 1 } else { 0 };
     let require = envelope(decls)
         .get("require_gates")
         .and_then(Value::as_str)
@@ -1861,13 +1923,24 @@ pub(crate) fn pin_stacks(
                 format!(
                     "the pinned profile {} has no required gate ({reason}) and the team envelope \
                  requires gates; declare a gate or change the team envelope",
-                    first.stack.profile
+                    if pinned.len() == 1 {
+                        first.stack.profile.clone()
+                    } else {
+                        format!("of stack(s) {}", empty.join(", "))
+                    }
                 ),
             ));
         }
         banners.push(banner(
             "W-P3",
-            format!("필수 gate 0: verify가 아무것도 증명하지 않음 ({reason})"),
+            if pinned.len() == 1 {
+                format!("필수 gate 0: verify가 아무것도 증명하지 않음 ({reason})")
+            } else {
+                format!(
+                    "필수 gate 0: 스택 {}의 verify가 아무것도 증명하지 않음 ({reason})",
+                    empty.join(", ")
+                )
+            },
         ));
     }
     let verify_stacks = if selection.team_declared {
@@ -2280,6 +2353,57 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                      packages (design §9)",
                     p.stack.id,
                     undeclared.join(", ")
+                ),
+            ));
+        }
+    }
+
+    // A JVM build-tool conflict in a stack root needs local gates (R15 K-P3,
+    // v1 `gate_variants`; §32.x feat/1b-stack-verify).
+    for p in &pinned {
+        let calls = p.resolved.profile["gates"]
+            .as_array()
+            .is_some_and(|g| g.iter().any(calls_jvm_build_tool));
+        if !calls || p.gates_overridden() {
+            continue;
+        }
+        let root = p.stack.root.trim_end_matches('/');
+        let mut found: Vec<(&str, String)> = Vec::new();
+        for (tool, marker) in BUILD_TOOL_MARKERS {
+            let rel = match root {
+                "." | "" => marker.to_owned(),
+                r => format!("{r}/{marker}"),
+            };
+            let present = ctx
+                .ctl
+                .run(
+                    &ctx.leader,
+                    gitctl::Mode::Observe,
+                    &["cat-file", "-e", &format!("{}:{rel}", base.oid)],
+                )
+                .is_ok_and(|(code, _, _)| code == 0);
+            if present {
+                found.push((tool, rel));
+            }
+        }
+        let tools: std::collections::BTreeSet<&str> = found.iter().map(|(t, _)| *t).collect();
+        if tools.len() > 1 {
+            return Err(refuse(
+                "build_tool_conflict",
+                format!(
+                    "stack {}: its root holds more than one build tool ({}), so the gates of profile {} \
+                     cannot tell which one runs — declare the stack's gates in \
+                     .agent-flow/profiles/{}@{}.local.yaml (or {}.local.yaml) — nothing was created",
+                    p.stack.id,
+                    found
+                        .iter()
+                        .map(|(_, r)| r.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    p.stack.profile,
+                    p.stack.profile,
+                    p.stack.id,
+                    p.stack.profile
                 ),
             ));
         }
