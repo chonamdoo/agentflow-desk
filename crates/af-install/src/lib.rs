@@ -13,6 +13,7 @@ pub mod claude;
 pub mod exclude;
 pub mod frontmatter;
 pub mod fsutil;
+pub mod gc;
 pub mod install;
 pub mod kitjson;
 pub mod launcher;
@@ -58,8 +59,10 @@ pub fn self_installation() -> Option<Installed> {
 pub enum Relay {
     /// This process is the installed binary and it verifies: run here.
     Here,
-    /// Execute the verified installed binary through this fd.
-    Exec(File, PathBuf),
+    /// Execute the verified installed binary through this fd; the warning
+    /// is the stale-installation line when this origin is another kit
+    /// (packaging r1 §4.2·§4.3, display only).
+    Exec(File, PathBuf, Option<String>),
     /// No installation was found (outside a repository, or not installed).
     NotFound(String),
     /// The installation is damaged or does not verify — including the
@@ -78,6 +81,25 @@ fn self_moved(record: &KitRecord) -> bool {
     !recorded.exists()
         && here.ends_with(".git/agent-flow/kit/bin/af")
         && here.canonicalize().ok() != recorded.canonicalize().ok()
+}
+
+/// The stale-installation warning (§32.x 1b-install-maint): this origin's
+/// bytes are not the installed kit's `kit.artifact_digest`.
+fn stale_warning(record: &KitRecord) -> Option<String> {
+    let installed = record.str_at("kit", "artifact_digest")?;
+    let bytes = std::fs::read("/proc/self/exe").ok()?;
+    let here = fsutil::sha256_hex(&bytes);
+    (here != installed).then(|| {
+        format!(
+            "af: warning: stale installation — {} runs agent-flow {} ({}) but this agent-flow-kit is \
+             {} ({}); run `agent-flow-kit install` there to update",
+            record.value["root"]["leader"].as_str().unwrap_or(""),
+            record.version(),
+            &installed[..installed.len().min(12)],
+            env!("CARGO_PKG_VERSION"),
+            &here[..12]
+        )
+    })
 }
 
 pub fn relay(cwd: &Path) -> Relay {
@@ -117,7 +139,7 @@ pub fn relay(cwd: &Path) -> Relay {
                 return Relay::Unverified(status::moved(&from));
             }
             match launcher::verify_binary(&record) {
-                Ok(file) => Relay::Exec(file, record.binary_path()),
+                Ok(file) => Relay::Exec(file, record.binary_path(), stale_warning(&record)),
                 Err(why) => Relay::Unverified(why),
             }
         }
