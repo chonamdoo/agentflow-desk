@@ -101,18 +101,66 @@ pub fn is_ro_dep_cache_path(s: &str) -> bool {
         && !body.contains("//")
 }
 
-/// `provision.gradle: {ro_dep_cache?}` — the JVM stack declaration.
+/// The controller's own init script in the run Gradle home (§32.x
+/// feat/1a-jvm-android-verify); a declared init script may not take its name.
+pub const GRADLE_CONTROLLER_INIT: &str = "agent-flow-verify.gradle";
+
+/// The `init.d` name of a declared init script (its basename) when it is
+/// one Gradle reads there (`*.gradle`, `*.gradle.kts`).
+pub fn init_script_name(path: &str) -> Option<&str> {
+    let name = path.trim_end_matches('/').rsplit('/').next()?;
+    let stem = name
+        .strip_suffix(".gradle.kts")
+        .or_else(|| name.strip_suffix(".gradle"))?;
+    (!stem.is_empty() && !path.ends_with('/')).then_some(name)
+}
+
+/// `provision.gradle: {ro_dep_cache?, wrapper_dists?, init_scripts?}` — the
+/// JVM stack declaration (§32.x feat/1a-jvm-android-verify,
+/// feat/1a-gradle-home-provision).
 fn gradle(cx: &Cx, node: &Node, path: &str) -> R<()> {
-    let o = obj(cx, node, path, &["ro_dep_cache"])?;
-    if let Some(v) = o.get("ro_dep_cache") {
-        let at = o.at("ro_dep_cache");
-        let value = text(cx, v, &at)?;
-        if !is_ro_dep_cache_path(value) {
-            return Err(cx.err(
-                v,
-                &at,
-                "must be an absolute path or ~/<path> without . or .. components",
-            ));
+    const PATH_RULE: &str = "must be an absolute path or ~/<path> without . or .. components";
+    let o = obj(
+        cx,
+        node,
+        path,
+        &["ro_dep_cache", "wrapper_dists", "init_scripts"],
+    )?;
+    for key in ["ro_dep_cache", "wrapper_dists"] {
+        if let Some(v) = o.get(key) {
+            let at = o.at(key);
+            let value = text(cx, v, &at)?;
+            if !is_ro_dep_cache_path(value) {
+                return Err(cx.err(v, &at, PATH_RULE));
+            }
+        }
+    }
+    if let Some(v) = o.get("init_scripts") {
+        let at = o.at("init_scripts");
+        let mut names: Vec<&str> = Vec::new();
+        for (i, item) in seq(cx, v, &at)?.iter().enumerate() {
+            let at = index(&at, i);
+            let value = text(cx, item, &at)?;
+            if !is_ro_dep_cache_path(value) {
+                return Err(cx.err(item, &at, PATH_RULE));
+            }
+            let Some(name) = init_script_name(value) else {
+                return Err(cx.err(
+                    item,
+                    &at,
+                    "must name a Gradle init script (*.gradle or *.gradle.kts)",
+                ));
+            };
+            if name == GRADLE_CONTROLLER_INIT || names.contains(&name) {
+                return Err(cx.err(
+                    item,
+                    &at,
+                    format_args!(
+                        "init script name {name:?} is taken (names are unique and not {GRADLE_CONTROLLER_INIT:?})"
+                    ),
+                ));
+            }
+            names.push(name);
         }
     }
     Ok(())
@@ -833,6 +881,31 @@ mod tests {
         let v = check("id: p\nprovision:\n  gradle: {ro_dep_cache: ~/.gradle/caches}\n").unwrap();
         assert_eq!(v["provision"]["gradle"]["ro_dep_cache"], "~/.gradle/caches");
         assert!(check("id: p\nprovision:\n  gradle: {cache: /x}\n").is_err());
+    }
+
+    #[test]
+    fn init_scripts_are_gradle_names_unique_and_not_the_controllers() {
+        assert_eq!(
+            init_script_name("~/.gradle/init.d/m.gradle.kts"),
+            Some("m.gradle.kts")
+        );
+        assert_eq!(init_script_name("/etc/g/init.gradle"), Some("init.gradle"));
+        for bad in ["/a/m.txt", "/a/.gradle", "/a/m.gradle/", "/a/.gradle.kts"] {
+            assert_eq!(init_script_name(bad), None, "{bad}");
+        }
+        assert!(
+            check("id: p\nprovision:\n  gradle: {init_scripts: [/a/x.gradle, ~/y.gradle.kts]}\n")
+                .is_ok()
+        );
+        for bad in [
+            "[/a/x.gradle, /b/x.gradle]",
+            "[/a/agent-flow-verify.gradle]",
+            "[rel/x.gradle]",
+            "/a/x.gradle",
+        ] {
+            let text = format!("id: p\nprovision:\n  gradle: {{init_scripts: {bad}}}\n");
+            assert!(check(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]
