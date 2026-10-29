@@ -106,7 +106,7 @@ class FixtureHost:
     def __init__(self, solution_by_arm: dict[str, str], usd: float | None = 0.0, complete: bool = True):
         self.solution_by_arm, self.usd, self.complete = solution_by_arm, usd, complete
 
-    def run(self, task: str, arm: str, home: Path, checkout: Path, split: str) -> dict:
+    def run(self, task: str, arm: str, home: Path, checkout: Path, split: str, **_: object) -> dict:
         overlay = oracle.task_dir(task, split) / "solutions" / self.solution_by_arm[arm]
         shutil.copytree(overlay, checkout, dirs_exist_ok=True)
         _git(checkout, "add", "-A", "--", ".", ":!.claude", ":!.agent-flow", home=home)
@@ -118,12 +118,16 @@ class FixtureHost:
 
 
 def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_bin: Path | None = None,
-            pins: dict | None = None) -> RunResult:
+            pins: dict | None = None, keep: Path | None = None) -> RunResult:
+    """`keep` = a directory that receives the run's workspace for inspection
+    (smoke); otherwise the workspace is a temp dir removed afterwards."""
     with tempfile.TemporaryDirectory(prefix=f"cskill-{task}-{arm}-") as tmp:
-        root = Path(tmp)
+        root = Path(tmp) if keep is None else keep / f"{task}-{arm}"
+        root.mkdir(parents=True, exist_ok=keep is not None)
         home, checkout, facts = prepare(task, arm, split=split, af_bin=af_bin, root=root)
         started = time.monotonic()
-        observed = host.run(task, arm, home, checkout, split)
+        task_text = (oracle.task_dir(task, split) / "task.md").read_text(encoding="utf-8")
+        observed = host.run(task, arm, home, checkout, split, task_text=task_text, facts=facts)
         wall = time.monotonic() - started
         verdict = oracle.judge(task, checkout, split)
         observed = {**observed, "treatment_digest": facts.get("treatment_digest")}
