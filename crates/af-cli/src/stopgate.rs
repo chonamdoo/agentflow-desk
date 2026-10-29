@@ -1,0 +1,156 @@
+//! 1b `stop-gate` (design §32.x `feat/1b-hooks-3`, catalog C11, ledger #228).
+//!
+//! The owner session's Stop is held once — the reason goes to the model —
+//! only when `af continue` would advance the run without anyone answering
+//! anything: a controller step is due, or the work node has a commit the
+//! run has not been told about. Every other state lets the session end with
+//! one line for the user: a wait on the user or on the work node's handoff
+//! (§35) is never answered or forced, a blocked run says why. One block per
+//! stop chain (`stop_hook_active`); a payload without that field is never
+//! blocked. Reads only the ledger, the binding and the int ws `HEAD` file:
+//! no process, no write, so the host's timeout is never at stake.
+
+use std::path::Path;
+
+use af_core::graph::Kind;
+use af_core::ledger::Record;
+use af_core::record::Payload;
+use af_core::{Decision, WaitOn};
+use af_host::decision::Verdict;
+
+/// Why `af continue` would advance the run now (`None`: it would not).
+fn due(records: &[Record], decision: &Decision, ws_path: &Path) -> Option<String> {
+    let step = match decision {
+        Decision::Spawn => "attempt",
+        Decision::Verify { .. } => "verify",
+        Decision::Probe => "probe",
+        Decision::Review => "review",
+        Decision::Merge => "merge",
+        Decision::Advance { .. } => "advance",
+        Decision::Render => return unreported_commit(records, ws_path),
+        _ => return None,
+    };
+    Some(format!("the controller has a pending {step} step"))
+}
+
+/// The work node's int ws `HEAD` differs from the tree the run recorded
+/// last (else from the integration base): a commit the run has not seen.
+fn unreported_commit(records: &[Record], ws_path: &Path) -> Option<String> {
+    let state = af_core::next::fold(records);
+    let inv = state.active()?;
+    if state.graph()?.node(&inv.path)?.kind != Kind::AgentStep {
+        return None;
+    }
+    let git_dir = af_boundary::repo::git_dir(ws_path)?;
+    let common = af_boundary::repo::common_of(&git_dir);
+    let head = af_boundary::repo::head(&git_dir, &common)?.oid?;
+    let recorded = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) => Some(t.sha.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            records.iter().find_map(|r| match &r.payload {
+                Payload::RunCreated(c) => Some(c.integration_base_oid.clone()),
+                _ => None,
+            })
+        })?;
+    (head != recorded).then(|| {
+        format!(
+            "the work node's commit {} has not been reported to the run",
+            &head[..head.len().min(12)]
+        )
+    })
+}
+
+fn node_path(records: &[Record]) -> String {
+    af_core::next::fold(records)
+        .active()
+        .map_or_else(|| "-".to_owned(), |i| i.path.clone())
+}
+
+fn node_kind(records: &[Record]) -> Option<Kind> {
+    let state = af_core::next::fold(records);
+    let inv = state.active()?;
+    Some(state.graph()?.node(&inv.path)?.kind)
+}
+
+/// The stop-gate verdict for the live owner session of the run's latest
+/// attempt. `active` is the payload's `stop_hook_active` (`None`: absent).
+pub fn judge(
+    run: &str,
+    ws: &str,
+    ws_path: &Path,
+    records: &[Record],
+    active: Option<bool>,
+) -> Verdict {
+    let decision = af_core::next::fold(records).decide();
+    if matches!(
+        decision,
+        Decision::Done
+            | Decision::Wait {
+                on: WaitOn::RunAborted
+            }
+    ) {
+        return Verdict::Allow;
+    }
+    let status = format!("af status --worktree {ws}");
+    let resume = format!("af continue --worktree {ws}");
+    // R11: a SPEC delta waits for the user — nothing a block could advance
+    // (the run's forward edges are held until they confirm it).
+    if let Some(pending) = crate::project::pending_detail(ws, records) {
+        return Verdict::StopNote(format!(
+            "agent-flow: run {run} waits for the user (spec_delta_pending) — {pending}"
+        ));
+    }
+    if let Some(why) = due(records, &decision, ws_path) {
+        if active == Some(false) {
+            return Verdict::StopBlock(format!(
+                "agent-flow stop-gate: run {run} is not finished — {why}. Before you end, run `{resume}` as a \
+                 single direct command (it takes that step and reports where the run stands); this hook blocks \
+                 once per stop."
+            ));
+        }
+        return Verdict::StopNote(format!(
+            "agent-flow stop-gate: not blocking again (one block per stop) — run {run} is not finished: {why}; \
+             run `{resume}`."
+        ));
+    }
+    let detail = crate::project::detail(ws, records, &decision);
+    let reason = crate::project::reason_word(&decision);
+    let message = match &decision {
+        Decision::Render if node_kind(records) == Some(Kind::Plan) => format!(
+            "agent-flow: run {run} waits for this session's plan at node {} — `af plan submit <file>` then `{resume}`; \
+             ending the session now leaves the run there (`{status}`).",
+            node_path(records)
+        ),
+        Decision::Render => format!(
+            "agent-flow: run {run} waits for this session's work at node {} (nothing new committed) — commit it, \
+             write the handoff and run `{resume}`; ending the session now leaves the run there (`{status}`).",
+            node_path(records)
+        ),
+        Decision::Wait {
+            on: WaitOn::SpecDeltaPending | WaitOn::UserDecisionPending,
+        } => format!(
+            "agent-flow: run {run} waits for the user ({}) — {}",
+            reason.as_deref().unwrap_or("-"),
+            detail.unwrap_or_else(|| format!("`{status}`"))
+        ),
+        Decision::Wait {
+            on: WaitOn::HandoffPending,
+        } => format!(
+            "agent-flow: run {run} waits for the work node's handoff (handoff_pending) — {}",
+            detail.unwrap_or_else(|| format!("`{status}`"))
+        ),
+        Decision::Blocked(_) => format!(
+            "agent-flow: run {run} is blocked ({}) — {}",
+            reason.as_deref().unwrap_or("-"),
+            detail.unwrap_or_else(|| format!("`{status}` names the reason and its recovery"))
+        ),
+        Decision::Pause => format!("agent-flow: run {run} is paused — `{status}`"),
+        _ => format!("agent-flow: run {run} has no step to take here — `{status}`"),
+    };
+    Verdict::StopNote(message)
+}

@@ -119,12 +119,12 @@ def test_install_registers_codex_omp_pi_machine_locally_and_untracked(af_bin: Pa
         assert kit["host_registrations"][host]["file"] == file
         assert (leader / file).is_file()
     commands = _managed(leader, FILES["codex"])
-    assert len(commands) == 7
+    assert len(commands) == 9  # + comment-checker, stop-gate (§32.x feat/1b-hooks-3)
     for command in commands:
         words = shlex.split(command)
         assert words[0] == binary and words[1] == "hook" and words[-2:] == ["--host", "codex"], command
     events = json.loads((leader / FILES["codex"]).read_text())["hooks"]
-    assert set(events) == {"PreToolUse", "PostToolUse", "SessionStart", "PreCompact"}
+    assert set(events) == {"PreToolUse", "PostToolUse", "SessionStart", "PreCompact", "Stop"}
     assert events["SessionStart"][0]["matcher"] == "compact|resume"
     for host in ("omp", "pi"):
         text = (leader / FILES[host]).read_text("utf-8")
@@ -158,11 +158,11 @@ def test_codex_registration_merge_keeps_user_hooks(af_bin: Path, tmp_path: Path)
     data = json.loads(file.read_text())
     assert data["note"] == "kept" and data["hooks"]["PreToolUse"][0] == user["hooks"]["PreToolUse"][0]
     assert sum("echo mine" in c for c in _managed(repo.leader, FILES["codex"])) == 1
-    assert len([c for c in _managed(repo.leader, FILES["codex"]) if " hook " in c]) == 7
+    assert len([c for c in _managed(repo.leader, FILES["codex"]) if " hook " in c]) == 9
     once = file.read_bytes()
     ih.ok_install(af_bin, repo.leader, repo.home, "--hosts", "codex")
     assert file.read_bytes() == once
-    data["hooks"]["Stop"] = [{"hooks": [{"type": "command", "command": "echo also-mine"}]}]
+    data["hooks"].setdefault("Stop", []).append({"hooks": [{"type": "command", "command": "echo also-mine"}]})
     file.write_text(json.dumps(data), encoding="utf-8")
     assert _status(repo)["install"]["hook_integrity"] == {"state": "ok"}
 

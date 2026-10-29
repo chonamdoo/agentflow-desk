@@ -3,8 +3,8 @@
  "projection_schema": 1,
  "hosts": {
   "claude": {
-   "adapter_digest": "a7c1b25f392f78bde9018a0d5bcd376a1d5877fe55ceddfe426ee77005eb4b38",
-   "fixtures_digest": "2cc55b6dea754454765d5bb242fa591f58e9fab83ac981a4bd2efef87b3467ed",
+   "adapter_digest": "3f50b3142a7152d6df4364b962cce532261441388866bfce5b4b7f6a69104ac8",
+   "fixtures_digest": "1547fa92f426bf7f08b4759f6cf9597eff819968daff7e691ad9040f691dde95",
    "delta": [],
    "checks": {
     "C01": {
@@ -48,8 +48,8 @@
      "lh": "unmeasured"
     },
     "C11": {
-     "ld": "deferred",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C12": {
      "ld": "pass",
@@ -143,8 +143,8 @@
    ]
   },
   "codex": {
-   "adapter_digest": "ebad109ee379d31e28b8315e46a43bd57351903a82d7f2ef546c02cf044744c3",
-   "fixtures_digest": "cd5487244eadd62cc1a61fcd8c92f7fb6e2cded39ddf0ec4c8c0a420279e24ff",
+   "adapter_digest": "786648c86b0422b70b1c2cb0973b2e2fb7feca37f59bcbcc4353f000ca76df14",
+   "fixtures_digest": "3cf5c8cb20e4f4badde4a0dd116382c1c89859a7c88017821a4666e2b3ea5465",
    "delta": [],
    "checks": {
     "C01": {
@@ -188,8 +188,8 @@
      "lh": "unmeasured"
     },
     "C11": {
-     "ld": "deferred",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "pass"
     },
     "C12": {
      "ld": "pass",
@@ -280,14 +280,33 @@
      },
      "pass": 3,
      "procedure": "python3 -m evals.host_conformance probe --af <af> --host codex --check C20 --n 3 --mock-provider"
+    },
+    {
+     "binary_sha256": "c06a67fd8ac76508dc78bd99ce20c9f317b8d568beda59485f3f4134df9962d5",
+     "calls": 0,
+     "check": "C11",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": "0.165.0",
+     "n": 3,
+     "observed": {
+      "hook_trust": "bypassed_for_measurement",
+      "model": "local_responses_stand_in",
+      "sandbox": "danger_full_access_for_measurement",
+      "second_stop": "stop_hook_active_not_held",
+      "stop_hold": "decision_block_reason_as_user_hook_prompt"
+     },
+     "pass": 3,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host codex --check C11 --n 3 --mock-provider"
     }
    ]
   },
   "omp": {
-   "adapter_digest": "a147d626b34844cd5a211804cee9af030600837ee0a747349f6d148a0c6bb4e8",
+   "adapter_digest": "4fa0a188cb5db62329d7b96d8d9e5fbe98421e8801b6e9049dbf525f36a77927",
    "fixtures_digest": "45457c35c5e797ec3992794f351dc64047e38bb40229b15399ba0065a9f6865c",
    "delta": [
     "render_reinject",
+    "stop_notice",
     "usage_budget"
    ],
    "checks": {
@@ -332,7 +351,7 @@
      "lh": "not_applicable"
     },
     "C11": {
-     "ld": "deferred",
+     "ld": "not_applicable",
      "lh": "not_applicable"
     },
     "C12": {
@@ -401,10 +420,11 @@
    ]
   },
   "pi": {
-   "adapter_digest": "eee82be92bd0b82e76990f892b1823bff18dfb9fddf2c0ecf057beb40f07a0d1",
+   "adapter_digest": "dd44fc18cec523aa202e6214557c12617f93c8c87249479b545e7d611fdb3d48",
    "fixtures_digest": "45457c35c5e797ec3992794f351dc64047e38bb40229b15399ba0065a9f6865c",
    "delta": [
     "render_reinject",
+    "stop_notice",
     "usage_budget"
    ],
    "checks": {
@@ -449,7 +469,7 @@
      "lh": "not_applicable"
     },
     "C11": {
-     "ld": "deferred",
+     "ld": "not_applicable",
      "lh": "not_applicable"
     },
     "C12": {

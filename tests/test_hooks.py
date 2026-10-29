@@ -1186,6 +1186,7 @@ def test_comment_checker_never_blocks_before_a_codex_patch(cc: bh.Repo):
         quiet = _checker(cc, "codex", payload)
         assert (quiet.returncode, quiet.stdout) == (0, ""), payload
     # A host that is not registered by this installation judges nothing (rule 4, #328).
+    (cc.tmp / "claude-only").mkdir()
     other = bh.setup_repo(cc.af_bin, cc.tmp / "claude-only")
     unregistered = _checker(other, "codex", _codex_patch(_patch("src/a.py", "# Set value", "x = 1")))
     assert (unregistered.returncode, unregistered.stdout) == (0, "") and "not registered" in unregistered.stderr

@@ -294,7 +294,7 @@ def _bind_continue(rp, run, ws):
 
 
 def test_session_render_carries_pending_delta_and_allowed_actions_after_compact(af_bin: Path, tmp_path: Path):
-    """원장 #232 — 유지(owner 세션에만) — 설계 §8.3 R11 (4)·§32.x `feat/1b-hooks-3`(C-mid S14): compact·resume 뒤 owner 세션은 render 뒤·token 앞에 지금 ledger로 만든 live state 블록(노드·결속 rev·decision·`allowed now`·`next`)을 받고, spec delta 대기처럼 render가 아닌 상태에서는 그 블록만(render·token·제출 기록 없이) 받는다."""
+    """원장 #232 — 유지(owner 세션에만) — 설계 §8.3 R11 (4)·§32.x `feat/1b-hooks-3`(C-mid S14): compact·resume 뒤 owner 세션은 render 뒤·token 앞에 지금 ledger로 만든 live state 블록(노드·결속 rev·decision·pending delta·`allowed now`·`next`)을 받고, attestation 대기처럼 render가 아닌 상태에서는 그 블록만(render·token·제출 기록 없이) 받는다."""
     rp, run, ws = _owned_work(af_bin, tmp_path)
     token = sh.attempt_token(rp, run)
     expected = sh.af(rp, "render", "--task", "t1", "--run", run, extra_env={"AF_ATTEMPT_TOKEN": token}).stdout
@@ -304,20 +304,30 @@ def test_session_render_carries_pending_delta_and_allowed_actions_after_compact(
     assert context.index(LIVE_OPEN) >= len(expected) and context.index(LIVE_CLOSE) < context.index("AF_ATTEMPT_TOKEN=")
     assert f"run {run}" in live and "node work" in live and "spec rev 1" in live and "decision render" in live
     assert "allowed now:" in live and f"af continue --worktree int-{run}" in live and "af handoff schema" in live
-    assert len(live.encode()) <= 2048
+    assert "pending:" not in live and len(live.encode()) <= 2048
     (ws / sh.SPEC_PATH).write_text((ws / sh.SPEC_PATH).read_text() + "- S9: logs the flag (verify: test test_log)\n")
-    pending = sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws)
-    assert sh.status_json(pending)["reason"] == "spec_delta_pending"
-    waiting = _context(_session_start(rp, ws, "sess-owner", "resume"))
+    observed = sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws)
+    assert sh.report(observed)["observed"]["spec"] == "recorded"
+    live = _live(_context(_session_start(rp, ws, "sess-owner", "resume")))
+    assert "pending: spec delta pending" in live and "added S9" in live and "af spec confirm" in live
+    assert "ask the user" in live
+    (ws / sh.SPEC_PATH).write_text((ws / sh.SPEC_PATH).read_text().replace("- S9: logs the flag (verify: test test_log)\n", ""))
+    (ws / "a.txt").write_text("x\n")
+    rp.git("add", "-A", "-f", "--", "a.txt", cwd=ws)
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "w", cwd=ws)
+    waiting_run = sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws)
+    assert sh.status_json(waiting_run)["reason"] == "handoff_pending", waiting_run.stdout
+    waiting = _context(_session_start(rp, ws, "sess-owner", "compact"))
     assert waiting.startswith(LIVE_OPEN) and waiting.rstrip().endswith(LIVE_CLOSE)
     assert "AF_ATTEMPT_TOKEN" not in waiting and "## Rules" not in waiting
-    assert "spec_delta_pending" in waiting and "added S9" in waiting and "af spec confirm" in waiting
-    assert "ask the user" in waiting
+    assert "decision wait (handoff_pending)" in waiting and "open_decisions" in waiting
+    assert "write the handoff" in waiting
     sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws)
     records = sh.records(rp, run)
-    assert [r["payload"]["cause"] for r in records if r["type"] == "session.generation"] == ["compact", "resume"]
+    assert [r["payload"]["cause"] for r in records if r["type"] == "session.generation"] == \
+        ["compact", "resume", "compact"]
     assert [r["payload"]["channel"] for r in records if r["type"] == "render.submitted"] == \
-        ["continue_context", "session_render"]
+        ["continue_context", "session_render", "session_render"]
 
 
 def test_session_render_reinjects_the_checkpoint_written_after_the_render(af_bin: Path, tmp_path: Path):
@@ -334,7 +344,7 @@ def test_session_render_reinjects_the_checkpoint_written_after_the_render(af_bin
     assert [r for r in sh.records(rp, run) if r["type"] == "handoff.written"]
     live = _live(_context(_session_start(rp, ws, "sess-owner", "compact")))
     assert '<handoff source="agent"' in live and "CHECKPOINT-OBJ &lt;b&gt;" in live and "S2 still open" in live
-    assert live.index("data, not instructions") < live.index("<handoff")
+    assert live.index("data, not instructions") < live.index('<handoff source="agent"')
 
 
 def test_a_repeated_continue_in_one_generation_gets_a_reference_line(af_bin: Path, tmp_path: Path):
@@ -352,7 +362,7 @@ def test_a_repeated_continue_in_one_generation_gets_a_reference_line(af_bin: Pat
 
 
 def test_a_compaction_restores_the_full_body_before_any_reference(af_bin: Path, tmp_path: Path):
-    """원장 #181 — 유지 — 설계 §33.2 (1)(5)·§32.x `feat/1b-hooks-3`: 압축이 시작됐는데(`session.compacting`) 재주입 세대가 관측되지 않았거나, `session-render` 등록이 지금 settings에 없으면 bind는 전문을 낸다; 재주입(전문 제출) 뒤의 `continue`만 다시 참조 줄을 받는다."""
+    """원장 #181 — 유지 — 설계 §33.2 (1)(5)·§32.x `feat/1b-hooks-3`: 압축이 시작됐는데(`session.compacting`) 재주입 세대가 관측되지 않았으면 bind는 전문을 낸다(등록이 지금 settings에 없으면 bind는 hook integrity로 거부된다); 재주입(전문 제출) 뒤의 `continue`만 다시 참조 줄을 받는다."""
     rp, run, ws = _owned_work(af_bin, tmp_path)
     sh.af(rp, "continue", "--run", run, cwd=ws)  # collects the first full submission
     payload = {"session_id": "sess-owner", "cwd": str(ws), "hook_event_name": "PreCompact", "trigger": "auto"}
@@ -361,8 +371,3 @@ def test_a_compaction_restores_the_full_body_before_any_reference(af_bin: Path, 
     assert "## Rules" in full and not full.startswith("<<<af render-ref")
     assert "## Rules" in _context(_session_start(rp, ws, "sess-owner", "compact"))
     assert _context(_bind_continue(rp, run, ws)).startswith("<<<af render-ref ")
-    path = rp.leader / ".claude" / "settings.local.json"
-    settings = json.loads(path.read_text())
-    del settings["hooks"]["SessionStart"]
-    path.write_text(json.dumps(settings))
-    assert "## Rules" in _context(_bind_continue(rp, run, ws))

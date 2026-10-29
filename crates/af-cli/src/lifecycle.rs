@@ -1435,7 +1435,7 @@ fn owner_session(common: &Path, leader: &Path, run: &str, records: &[Record]) ->
 /// Whether the leader's `.claude/settings.local.json` holds, **now**, the
 /// managed hook `name` on `event` (§33.11 C-2: a removed block or a
 /// `--bare` session is not "registered", whatever kit.json recorded).
-fn hook_registered_now(leader: &Path, event: &str, name: &str) -> bool {
+pub(crate) fn hook_registered_now(leader: &Path, event: &str, name: &str) -> bool {
     let Some(af_install::kitjson::Installed::Present(record)) = af_install::self_installation()
     else {
         return false;
@@ -1461,7 +1461,7 @@ fn hook_registered_now(leader: &Path, event: &str, name: &str) -> bool {
 /// owner, the controller recorded a worker change (`evidence.tree`) since
 /// the attempt was reserved, and the ws command spool holds no record of
 /// that attempt. Display only.
-fn hook_silent(
+pub(crate) fn hook_silent(
     common: &Path,
     leader: &Path,
     run: &str,

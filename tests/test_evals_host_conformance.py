@@ -57,3 +57,18 @@ def test_free_probe_records_an_absent_cli_as_not_installed(af_bin: Path, tmp_pat
         m = json.loads(result.stdout)["measurement"]
         assert m["check"] == "probe" and m["calls"] == 0 and m["cost_usd"] == 0
         assert m["observed"] == {"installed": False} and m["host_version"] is None and m["binary_sha256"] is None
+
+
+def test_c11_runs_only_for_codex_against_the_local_stand_in(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.x `feat/1b-hooks-3` 측정: stop-gate C11 probe는 Codex + 로컬 Responses 대역(`--mock-provider`, 모델 호출 0)으로만 돈다 — 다른 host·대역 없음·CLI 없음은 rc 2이고 아무것도 부르지 않는다."""
+    fake = tmp_path / "codex"
+    marker = tmp_path / "called"
+    fake.write_text(f"#!/bin/sh\necho called > {marker}\n")
+    fake.chmod(0o755)
+    base = ("--af", str(af_bin), "--check", "C11", "--n", "1")
+    assert _probe(tmp_path, *base, "--host", "codex", "--bin", str(fake)).returncode == 2
+    assert _probe(tmp_path, *base, "--host", "codex", "--mock-provider").returncode == 2  # no codex on PATH
+    for host in ("claude", "omp", "pi"):
+        assert _probe(tmp_path, *base, "--host", host, "--mock-provider", "--budget-usd", "1",
+                      env={"AF_JOB_BUDGET_USD": "1"}).returncode == 2
+    assert not marker.exists()

@@ -501,6 +501,11 @@ def _silent(result) -> None:
     assert (result.returncode, result.stdout, result.stderr) == (0, "", ""), result
 
 
+def _dir(path: Path) -> Path:
+    path.mkdir(parents=True)
+    return path
+
+
 def _pending_verify(rp: bh.Repo) -> bh.Run:
     """A fixture run whose work exited into verify: the controller has a step pending."""
     run = bh.make_run(rp, 1, extra=lf.to_verify(lf.SHA_B, ["a.txt"]))
@@ -589,21 +594,23 @@ def test_stop_gate_never_blocks_a_wait_on_the_user_or_the_handoff(af_bin, tmp_pa
     rp2, body2, run2, ws2 = _owned_work(af_bin, tmp_path / "delta")
     (ws2 / sh.SPEC_PATH).write_text((ws2 / sh.SPEC_PATH).read_text() + "- S9: logs the flag (verify: test test_log)\n")
     pending = sh.af(rp2, "continue", "--worktree", f"int-{run2}", cwd=ws2)
-    assert sh.status_json(pending)["reason"] == "spec_delta_pending"
+    assert sh.report(pending)["observed"]["spec"] == "recorded"
+    _commit(rp2, ws2)  # even with a commit the run cannot go forward before the user confirms
     ledger = _ledger(rp2, run2)
     note = _notes(_stop(rp2, ws2, "sess-owner"))
-    assert "spec delta pending" in note and "S9" in note
+    assert "spec_delta_pending" in note and "spec delta pending" in note and "S9" in note
     assert _ledger(rp2, run2) == ledger and not sh.of_type(rp2, run2, "spec.delta_confirmed")
 
 
 def test_stop_gate_is_silent_for_other_sessions_and_ended_runs(af_bin, tmp_path: Path):
     """원장 #232·#344 — 유지(owner가 아닌 세션에는 아무것도 없다; v1 `test_stop_hook_is_silent_without_session_participation`) — 설계 §32.x `feat/1b-hooks-3`: 다른 세션·unbound 세션·take-over된 옛 owner·끝난 run·JSON이 아닌 payload의 Stop은 출력 0·exit 0이다."""
-    rp = bh.setup_repo(af_bin, tmp_path / "fixture")
+    rp = bh.setup_repo(af_bin, _dir(tmp_path / "fixture"))
     run = _pending_verify(rp)
     _silent(_stop(rp, run.path, "sess-other"))
-    _silent(_stop(rp, run.path, bh.SESSION, raw=b"{oops"))
-    _silent(_stop(rp, rp.leader, bh.SESSION, raw=b"[]"))
-    unbound = bh.setup_repo(af_bin, tmp_path / "unbound")
+    for raw in (b"{oops", b"[]", b""):
+        garbage = _stop(rp, run.path, bh.SESSION, raw=raw)
+        assert (garbage.returncode, garbage.stdout) == (0, ""), raw
+    unbound = bh.setup_repo(af_bin, _dir(tmp_path / "unbound"))
     lone = bh.make_run(unbound, 1, extra=lf.to_verify(lf.SHA_B, ["a.txt"]))
     _silent(_stop(unbound, lone.path, bh.SESSION))
 
@@ -619,15 +626,16 @@ def test_stop_gate_is_silent_for_other_sessions_and_ended_runs(af_bin, tmp_path:
 
 def test_stop_gate_cap_records_blocked_without_eval_status(af_bin, tmp_path: Path):
     """원장 #228 — 유지 — 설계 §18.1 1b 이관 guard·§17(Stop hook은 `EVAL-STATUS`를 바꿀 수 없다)·§32.x `feat/1b-hooks-3` 상한: 상한에 닿은 Stop과 blocked run의 Stop은 막지 않고 run이 끝나지 않았다는 사실(사유·다음 명령)만 알리며, 어떤 출력도 `EVAL-STATUS`·완료(`done`) 주장을 담지 않는다."""
-    rp = bh.setup_repo(af_bin, tmp_path / "cap")
+    rp = bh.setup_repo(af_bin, _dir(tmp_path / "cap"))
     run = _pending_verify(rp)
     for result in (_stop(rp, run.path, bh.SESSION), _stop(rp, run.path, bh.SESSION, active=True)):
         text = result.stdout
         assert "EVAL-STATUS" not in text and "done" not in text.lower().replace("not done", "")
     capped = _notes(_stop(rp, run.path, bh.SESSION, active=True))
     assert "is not finished" in capped
-    blocked_repo = bh.setup_repo(af_bin, tmp_path / "blocked")
-    blocked = bh.make_run(blocked_repo, 1, extra=[lf.task_unknown("t1", 1)])
+    blocked_repo = bh.setup_repo(af_bin, _dir(tmp_path / "blocked"))
+    blocked = bh.make_run(blocked_repo, 1, extra=[*lf.to_verify(lf.SHA_B, ["a.txt"]),
+                                                  lf.evidence_verify(lf.SHA_B, "unavailable")])
     bh.ok_bind(blocked_repo, blocked)
     replay = subprocess.run([str(af_bin), "replay", "--run", blocked.run], cwd=blocked_repo.leader,
                             capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "HOME": str(blocked_repo.home)})

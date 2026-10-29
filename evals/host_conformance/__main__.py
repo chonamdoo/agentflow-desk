@@ -5,6 +5,7 @@ with a model.
     python3 -m evals.host_conformance probe --af <af> --host codex|omp|pi --check probe
     python3 -m evals.host_conformance probe --af <af> --host claude --check C20 --n 3 --budget-usd <B>
     python3 -m evals.host_conformance probe --af <af> --host codex --check C20 --n 3 --mock-provider
+    python3 -m evals.host_conformance probe --af <af> --host codex --check C11 --n 3 --mock-provider
 
 ``--check probe`` calls no model: the CLI's path, ``--version``, binary
 sha256 and whether the reviewer isolation flags of §8.2 appear in its
@@ -25,7 +26,13 @@ calls no model: ``--mock-provider`` points a fresh ``CODEX_HOME`` at a local
 Responses stand-in (``mock_responses``) that scripts the two shell calls, so
 Codex's real discovery → matcher → payload → hook path runs at zero cost; hook
 trust is a TUI action, so the probe passes ``--dangerously-bypass-hook-trust``
-inside that temporary home (recorded in ``observed``). The output is one JSON object with the fields of a
+inside that temporary home (recorded in ``observed``). Codex C11 (design §32.x
+``feat/1b-hooks-3``, the stop-gate) is the same stand-in: the probe takes a
+fresh run to its work node, the scripted session binds with ``af continue
+--worktree int-<run>`` and commits in the int ws, then ends its turn; a pass =
+the stop-gate held that first Stop (its ``af continue`` sentence came back as a
+user ``<hook_prompt>``), exactly one such hold (the next Stop of the chain,
+``stop_hook_active: true``, did not hold) and ``exec`` ended with rc 0. The output is one JSON object with the fields of a
 ``conformance.json`` ``measurements[]`` entry (no model id, no session id, no
 path) plus the per-run details; it is not committed (design §16.1).
 """
@@ -59,6 +66,8 @@ PROCEDURE_C20 = ("python3 -m evals.host_conformance probe --af <af> --host claud
                  "--n {n} --budget-usd {budget}")
 PROCEDURE_PROBE = "python3 -m evals.host_conformance probe --af <af> --host {host} --check probe"
 PROCEDURE_CODEX_C20 = "python3 -m evals.host_conformance probe --af <af> --host codex --check C20 --n {n} --mock-provider"
+PROCEDURE_CODEX_C11 = "python3 -m evals.host_conformance probe --af <af> --host codex --check C11 --n {n} --mock-provider"
+SPEC = "- S1: the probe file exists (verify: manual)\n"
 
 
 def _sha256(path: Path) -> str:
@@ -250,6 +259,106 @@ def _codex_c20_once(af: Path, codex: Path, work: Path) -> dict:
             "rc": done.returncode, "stderr": done.stderr[-400:] if not bound else ""}
 
 
+def _codex_c11_once(af: Path, codex: Path, work: Path) -> dict:
+    import socket
+    import threading
+
+    from evals.host_conformance import mock_responses
+
+    home, codex_home, leader = work / "home", work / "codex-home", work / "leader"
+    for d in (home, codex_home, leader):
+        d.mkdir(parents=True)
+    _git(leader, "init", "-q", "-b", "main")
+    (leader / "README.md").write_text("conformance probe\n", encoding="utf-8")
+    _git(leader, "add", "README.md")
+    ident = ("-c", "user.name=probe", "-c", "user.email=probe@example.invalid")
+    _git(leader, *ident, "commit", "-q", "-m", "init")
+    base_env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C"}
+    installed = _run([str(af), "install", "--root", str(leader), "--hosts", "codex"], cwd=leader, env=base_env,
+                     timeout=300)
+    if installed.returncode != 0:
+        return {"ok": False, "why": "install failed", "stderr": installed.stderr[-400:]}
+    kit_af = str(leader / ".git" / "agent-flow" / "kit" / "bin" / "af")
+    (work / "spec.md").write_text(SPEC, encoding="utf-8")
+    started = _run([kit_af, "start", "--composition", "core-stage1", "--spec", str(work / "spec.md")], cwd=leader,
+                   env=base_env, timeout=300)
+    if started.returncode != 0:
+        return {"ok": False, "why": "start failed", "stderr": started.stderr[-400:]}
+    body = json.loads(started.stdout.splitlines()[0])
+    run, ws, name = body["run"], Path(body["ws"]["path"]), body["ws"]["name"]
+    # Prepare the work node as a user would (unbound): commit the SPEC artifact, plan, enter work.
+    _git(ws, "add", "-f", "--", ".agent-flow/spec.md")
+    _git(ws, *ident, "commit", "-q", "-m", "spec")
+    plan = work / "plan.json"
+    plan.write_text(json.dumps({"schema": 1, "spec_rev": 1, "tasks": [
+        {"task_id": "t1", "title": "probe", "criteria": ["S1"], "write_scope": ["**"]}]}), encoding="utf-8")
+    for args in (["continue", "--run", run], ["plan", "submit", str(plan), "--run", run], ["continue", "--run", run]):
+        step = _run([kit_af, *args], cwd=leader, env=base_env, timeout=300)
+        if step.returncode != 0:
+            return {"ok": False, "why": f"{args[0]} failed", "stderr": (step.stdout + step.stderr)[-400:]}
+    with socket.socket() as probe_socket:
+        probe_socket.bind(("127.0.0.1", 0))
+        port = probe_socket.getsockname()[1]
+    commit = f"cd {ws} && echo probe > c11.txt && git add c11.txt && git {' '.join(ident)} commit -qm c11"
+    requests: list = []
+    server = mock_responses.serve(port, [f"af continue --worktree {name}", commit], requests)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    (codex_home / "config.toml").write_text(
+        'model = "conformance-stand-in"\nmodel_provider = "standin"\n[model_providers.standin]\n'
+        f'name = "standin"\nbase_url = "http://127.0.0.1:{port}/v1"\nwire_api = "responses"\n'
+        'env_key = "AF_STANDIN_KEY"\n', encoding="utf-8")
+    env = {"PATH": f"{leader / '.agent-flow' / 'bin'}:/usr/bin:/bin", "HOME": str(home),
+           "CODEX_HOME": str(codex_home), "AF_STANDIN_KEY": "not-a-key", "LC_ALL": "C.UTF-8"}
+    try:
+        done = _run([str(codex), "exec", "--json", "--skip-git-repo-check", "-s", "danger-full-access",
+                     "--dangerously-bypass-hook-trust", "conformance probe"], cwd=leader, env=env, timeout=300,
+                    stdin=subprocess.DEVNULL)
+    finally:
+        server.shutdown()
+
+    def holds(request: dict) -> bool:
+        for item in request.get("input", []):
+            if item.get("role") != "user":
+                continue
+            text = json.dumps(item.get("content"))
+            if "<hook_prompt" in text and "agent-flow stop-gate" in text and f"af continue --worktree {name}" in text:
+                return True
+        return False
+
+    held = [i for i, r in enumerate(requests) if holds(r)]
+    first = held[0] if held else None
+    # The hold appears in the first request after it and stays in the history of later ones.
+    holds_once = first is not None and all(holds(r) for r in requests[first:]) and len(requests) == first + 1
+    bindings_log = leader / ".git" / "agent-flow" / "runs" / run / "bindings.jsonl"
+    bound = bindings_log.is_file() and '"host":"codex"' in bindings_log.read_text(encoding="utf-8").replace(" ", "")
+    return {"ok": bool(bound and holds_once and done.returncode == 0), "bound": bound, "held_at": held,
+            "requests": len(requests), "rc": done.returncode,
+            "stderr": done.stderr[-400:] if done.returncode else ""}
+
+
+def codex_c11(af: Path, codex: Path, n: int) -> dict:
+    version = _run([str(codex), "--version"], timeout=60).stdout.split()
+    runs = []
+    root = Path(tempfile.mkdtemp(prefix="af-codex-c11-"))
+    try:
+        for i in range(n):
+            runs.append(_codex_c11_once(af, codex, root / f"r{i}"))
+    finally:
+        if not os.environ.get("AF_PROBE_KEEP"):
+            shutil.rmtree(root, ignore_errors=True)
+    passes = sum(1 for r in runs if r.get("ok"))
+    host_version = next((w for w in version if w[:1].isdigit()), None)
+    entry = {"date": _dt.date.today().isoformat(), "check": "C11", "host_version": host_version,
+             "binary_sha256": _sha256(codex), "n": n, "pass": passes, "calls": 0, "cost_usd": 0.0,
+             "procedure": PROCEDURE_CODEX_C11.format(n=n),
+             "observed": {"stop_hold": "decision_block_reason_as_user_hook_prompt",
+                          "second_stop": "stop_hook_active_not_held",
+                          "hook_trust": "bypassed_for_measurement", "sandbox": "danger_full_access_for_measurement",
+                          "model": "local_responses_stand_in"}}
+    return {"measurement": entry, "runs": runs}
+
+
 def codex_c20(af: Path, codex: Path, n: int) -> dict:
     version = _run([str(codex), "--version"], timeout=60).stdout.split()
     runs = []
@@ -277,7 +386,7 @@ def main(argv: list[str]) -> int:
     probe = sub.add_parser("probe")
     probe.add_argument("--af", required=True)
     probe.add_argument("--host", required=True, choices=sorted(HOST_BINARIES))
-    probe.add_argument("--check", required=True, choices=["probe", "C20"])
+    probe.add_argument("--check", required=True, choices=["probe", "C20", "C11"])
     probe.add_argument("--bin")
     probe.add_argument("--n", type=int, default=3)
     probe.add_argument("--budget-usd", type=float)
@@ -287,6 +396,16 @@ def main(argv: list[str]) -> int:
     binary = _locate(args.host, args.bin)
     if args.check == "probe":
         print(json.dumps({"measurement": free_probe(args.host, binary)}, sort_keys=True))
+        return 0
+    if args.check == "C11":
+        if args.host != "codex" or not args.mock_provider:
+            print("C11 is measured here only for Codex against the local stand-in (--mock-provider); "
+                  "a model-calling C11 is PR 15", file=sys.stderr)
+            return 2
+        if binary is None or args.n < 1:
+            print("codex is not installed or --n < 1", file=sys.stderr)
+            return 2
+        print(json.dumps(codex_c11(Path(args.af), binary, args.n), sort_keys=True))
         return 0
     if args.host == "codex":
         if not args.mock_provider:

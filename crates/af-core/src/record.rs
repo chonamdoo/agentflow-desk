@@ -1397,7 +1397,9 @@ pub struct RenderSubmitted {
     pub generation: Option<u64>,
     /// Which part was handed over (§33.13): the whole render, the whole
     /// render with the rework reasons' review bodies elided (§34 r1 7), the
-    /// variable suffix behind a render pointer, or the pointer alone.
+    /// variable suffix behind a render pointer, or the pointer alone; or
+    /// one reference line to a render the session already holds in this
+    /// context generation (§32.x `feat/1b-hooks-3`, R14).
     #[serde(default)]
     pub scope: SubmitScope,
     pub line: u64,
@@ -1411,6 +1413,7 @@ pub enum SubmitScope {
     ReasonsElided,
     Suffix,
     Pointer,
+    Reference,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

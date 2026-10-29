@@ -533,7 +533,7 @@
     "codex": {
      "expect": "full",
      "ld": "pass",
-     "lh": "unmeasured",
+     "lh": "pass",
      "guards": [
       "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
       "tests/test_stop_gate.py::test_stop_gate_blocks_once_when_the_controller_has_a_pending_step",
