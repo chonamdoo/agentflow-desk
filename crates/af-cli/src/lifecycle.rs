@@ -433,6 +433,35 @@ fn latest_attempt(records: &[Record]) -> Option<(String, u64)> {
     })
 }
 
+/// §34 r1 10: the stderr line of a `continue` that took a rework edge into
+/// the work node — display only (the JSON report is unchanged, and nothing
+/// here is a Decision input).
+fn rework_hint(records: &[Record], appended: &[u64]) -> Option<String> {
+    let took = records.iter().any(|r| {
+        appended.contains(&r.seq)
+            && matches!(&r.payload, Payload::EdgeTaken(e)
+                if e.class == af_core::record::EdgeClass::Rework)
+    });
+    if !took {
+        return None;
+    }
+    let src = af_core::render::rework_sources(&af_core::next::fold(records))?;
+    let task = latest_attempt(records).map_or_else(|| "<task>".to_owned(), |(t, _)| t);
+    // A gate re-run (`rerun_on_fail`) is the same gate failing again.
+    let mut gates: Vec<Option<&str>> = src
+        .verify
+        .iter()
+        .map(|(_, v)| v.stack_id.as_deref())
+        .collect();
+    gates.sort_unstable();
+    gates.dedup();
+    Some(format!(
+        "rework: {} reviewer(s) requested changes, {} gate(s) failed — the reasons are in the work render (af render --task {task})",
+        src.reviews.len(),
+        gates.len()
+    ))
+}
+
 fn stale_lock_min_age(records: &[Record]) -> Option<u64> {
     records.iter().find_map(|r| match &r.payload {
         Payload::PolicyPinned(l) => l.stale_lock_min_age_s,
@@ -1215,6 +1244,9 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         body["render"] = render;
     }
     let mut out = line(&body);
+    if let Some(hint) = rework_hint(&records, &appended) {
+        eprintln!("{hint}");
+    }
     if let Some((name, _, _, _)) = &ws {
         let token = (principal == Principal::Human)
             .then(|| token_of(&dir, &run, &records))

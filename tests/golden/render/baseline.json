@@ -1,6 +1,6 @@
 {
   "measured": true,
-  "est_tokens": 4308,
-  "source": "golden render corpus + entry skill + review angle templates (est_tokens = ceil(bytes/4))",
-  "render_format": "two-layer/4"
+  "est_tokens": 6656,
+  "source": "golden render corpus (incl. the §34 r1 worst-case rework render: two rejecting reviewers at the kit cap) + entry skill + review angle templates (est_tokens = ceil(bytes/4))",
+  "render_format": "two-layer/5"
 }
