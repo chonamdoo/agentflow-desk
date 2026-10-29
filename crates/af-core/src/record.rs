@@ -1391,6 +1391,10 @@ pub struct CostCall {
     pub output_tokens: Option<u64>,
     #[serde(default)]
     pub usd: Option<f64>,
+    /// A provider-reported total when the token split is not reported
+    /// (Codex reviewer `tokens used`, §21 2026-10-29).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_tokens: Option<u64>,
     pub status: CostStatus,
     #[serde(default)]
     pub attempt: Option<u64>,

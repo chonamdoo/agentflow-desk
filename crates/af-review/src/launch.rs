@@ -7,8 +7,8 @@
 //! flags — Claude `--safe-mode` (project and user hooks and extensions off;
 //! **managed policy hooks still run**, G-P20), plan permission mode, no
 //! session persistence; Codex `--ephemeral`, `--ignore-user-config`, no
-//! checkout project docs and no skill instructions (#344), read-only
-//! sandbox, `--cd <checkout>` — and never passes a fallback-model or a
+//! checkout project docs and no skill instructions (#344), its own sandbox
+//! off inside the Landlock reviewer profile (the enforced boundary, §21), `--cd <checkout>` — and never passes a fallback-model or a
 //! sandbox-bypass flag (G-P2). A declared model or effort decorates the
 //! assigned provider's argv; it never switches the provider (#282: the
 //! shipped profiles pin none, only a project declaration does).
@@ -17,14 +17,13 @@
 pub const PROVIDERS: [&str; 2] = ["claude", "codex"];
 
 /// Flags no launcher ever passes (G-P2 fallback; sandbox bypass).
-pub const FORBIDDEN_FLAGS: [&str; 7] = [
+pub const FORBIDDEN_FLAGS: [&str; 6] = [
     "--fallback-model",
     "--dangerously-skip-permissions",
     "--allow-dangerously-skip-permissions",
     "--dangerously-bypass-approvals-and-sandbox",
     "--yolo",
     "--full-auto",
-    "danger-full-access",
 ];
 
 const CLAUDE_ISOLATION: [&str; 7] = [
@@ -34,7 +33,9 @@ const CLAUDE_ISOLATION: [&str; 7] = [
     "plan",
     "--no-session-persistence",
     "--output-format",
-    "text",
+    // The result envelope carries the cost (§21 2026-10-29); the verdict
+    // parser reads its `result` string (`usage::claude_json`).
+    "json",
 ];
 
 const CODEX_ISOLATION: [&str; 10] = [
@@ -48,8 +49,14 @@ const CODEX_ISOLATION: [&str; 10] = [
     "project_doc_max_bytes=0",
     "-c",
     "skills.include_instructions=false",
+    // Codex's own sandbox (bubblewrap, a user namespace) cannot start inside
+    // the Landlock reviewer profile (`uid map: Permission denied`, 2026-10-29
+    // smoke), so Codex runs unsandboxed *inside* that profile: the outer
+    // Landlock (`/` read, scratch and provider home write — the Claude
+    // reviewer's boundary) is the enforced one, and no reviewer launches
+    // without it (§21, user decision 2026-10-29).
     "--sandbox",
-    "read-only",
+    "danger-full-access",
 ];
 
 /// The G-P20 sentence: what the isolation does and does not switch off.
@@ -235,7 +242,8 @@ mod tests {
         let cd = args.iter().position(|a| a == "--cd").expect("--cd");
         assert_eq!(args[cd + 1], "/c");
         // The checkout carries no `.git` (PR 12 GitHub review P1): codex
-        // must not refuse it, and stays read-only.
+        // must not refuse it; its own sandbox is off inside the Landlock
+        // reviewer profile (§21 2026-10-29).
         assert_eq!(
             args.iter()
                 .filter(|a| *a == "--skip-git-repo-check")
@@ -246,7 +254,7 @@ mod tests {
             .iter()
             .position(|a| a == "--sandbox")
             .expect("--sandbox");
-        assert_eq!(args[sb + 1], "read-only");
+        assert_eq!(args[sb + 1], "danger-full-access");
         let ask = args.len() - 1;
         assert!(
             args.iter()

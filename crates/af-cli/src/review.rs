@@ -42,6 +42,7 @@ use af_install::kitjson::KitRecord;
 use af_review::launch::{self, Reviewer, Rule};
 use af_review::parse::{self, Verdict};
 use af_review::prompt;
+use af_review::usage;
 use af_sandbox::{Backend, Limits, ReviewerPaths};
 use serde_json::{Map, Value, json};
 
@@ -931,33 +932,55 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         {
             unauthenticated.push(slot.reviewer.provider.clone());
         }
-        let verdict = if clean {
-            match parse::parse(&outcome.as_ref().expect("clean").stdout).verdict {
+        // §21 2026-10-29: Claude's result envelope (its `result` is the
+        // review text; not an envelope = unreadable), Codex's token line.
+        let claude = (slot.reviewer.provider == "claude")
+            .then(|| outcome.as_ref().and_then(|o| usage::claude_json(&o.stdout)))
+            .flatten();
+        let review_text: Option<Vec<u8>> = match slot.reviewer.provider.as_str() {
+            "claude" => claude.as_ref().map(|c| c.text.clone().into_bytes()),
+            _ => outcome.as_ref().map(|o| o.stdout.clone()),
+        };
+        let codex_tokens = (slot.reviewer.provider == "codex")
+            .then(|| {
+                outcome
+                    .as_ref()
+                    .and_then(|o| usage::codex_total_tokens(&o.stderr))
+            })
+            .flatten();
+        let verdict = match (&review_text, clean) {
+            (Some(text), true) => match parse::parse(text).verdict {
                 Ok(Verdict::Approve) => "approve",
                 Ok(Verdict::RequestChanges) => "request-changes",
                 Err(_) => "unavailable",
-            }
-        } else {
-            "unavailable"
+            },
+            _ => "unavailable",
         };
         let fact = verify::rec(
             "evidence.review",
             json!({"sha": sha, "tree_hash": tree_hash, "verdict": verdict,
                    "reviewer": slot.reviewer.provider, "angle": GENERALIST, "provenance": prov}),
         );
-        let call = verify::rec(
-            "cost.call",
-            json!({
-                "call_id": slot.call_id, "kind": "reviewer",
-                "model_requested": slot.reviewer.model, "model_observed": null, "fallback": null,
-                "kit_version": VERSION, "effort": slot.reviewer.effort,
-                "input_tokens": null, "cache_creation_input_tokens": null,
-                "cache_read_input_tokens": null, "output_tokens": null, "usd": null,
-                "status": "unobserved", "node_invocation": invocation,
-                "started": started, "ended": ended,
-            }),
-        );
-        results.push((fact, outcome.map(|o| o.stdout), call));
+        let observed = claude.is_some() || codex_tokens.is_some();
+        let mut call = json!({
+            "call_id": slot.call_id, "kind": "reviewer",
+            "model_requested": slot.reviewer.model,
+            "model_observed": claude.as_ref().and_then(|c| c.model.clone()), "fallback": null,
+            "kit_version": VERSION, "effort": slot.reviewer.effort,
+            "input_tokens": claude.as_ref().and_then(|c| c.input_tokens),
+            "cache_creation_input_tokens": claude.as_ref().and_then(|c| c.cache_creation_input_tokens),
+            "cache_read_input_tokens": claude.as_ref().and_then(|c| c.cache_read_input_tokens),
+            "output_tokens": claude.as_ref().and_then(|c| c.output_tokens),
+            "usd": claude.as_ref().and_then(|c| c.usd),
+            "status": if observed { "observed" } else { "unobserved" },
+            "node_invocation": invocation, "started": started, "ended": ended,
+        });
+        if let Some(total) = codex_tokens {
+            call["total_tokens"] = json!(total);
+        }
+        let call = verify::rec("cost.call", call);
+        // The diagnostic copy is what the parser read (Claude: the `result`).
+        results.push((fact, review_text, call));
     }
     af_sandbox::interrupt_handlers(false);
     let interrupted = af_sandbox::interrupted();

@@ -674,7 +674,10 @@ def test_worker_and_reviewer_launchers_never_pass_fallback_model(af_bin: Path, t
     assert len(launches) == 2
     for launch in launches:
         assert not any(w.split("=", 1)[0] in forbidden for w in launch["argv"]), launch["argv"]
-        assert "danger-full-access" not in launch["argv"]
+    # §21 2026-10-29 (user decision): Codex's own sandbox cannot start inside the
+    # Landlock reviewer profile, so only Codex runs `--sandbox danger-full-access`
+    # there — the Landlock profile is the enforced boundary; Claude never does.
+    assert "danger-full-access" not in rh.launches(rp, "claude")[0]["argv"]
     claude = rh.launches(rp, "claude")[0]["argv"]
     assert claude[claude.index("--model") + 1] == "claude-opus-4-5"
     assert claude[claude.index("--effort") + 1] == "high"
@@ -686,7 +689,9 @@ def test_worker_and_reviewer_launchers_never_pass_fallback_model(af_bin: Path, t
     final = [c for c in calls if c["status"] != "incomplete"]
     assert len(pre) == 2 and {c["call_id"] for c in pre} == {c["call_id"] for c in final}
     assert {c["model_requested"] for c in final} == {"claude-opus-4-5", "gpt-5.1-codex"}
-    assert all(c["fallback"] is None and c["usd"] is None for c in final)
+    assert all(c["fallback"] is None for c in final)
+    # §21 2026-10-29: Claude reports its cost; Codex (subscription) reports tokens only.
+    assert sorted(c["usd"] is None for c in final) == [False, True]
 
 
 def test_local_reviewer_policy_reaches_the_launcher_after_reinstall(af_bin: Path, tmp_path: Path):
@@ -1190,3 +1195,26 @@ def test_codex_reviewer_uses_the_subscription_login_copy_and_writes_back_a_refre
     keyed_original.write_text("{}", encoding="utf-8")
     rh.to_review(keyed_rp, keyed_body, {**rh.config(tmp_path / "keyed", {}), "OPENAI_API_KEY": "sk-fixture"})
     assert "codex_home" not in rh.launches(keyed_rp, "codex")[0]
+
+
+def test_reviewer_cost_is_observed_from_claude_json_and_codex_token_line(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §16.2·§21(2026-10-29): Claude reviewer는 `--output-format json` — `result`가 리뷰 본문(진단 사본도 그 본문), `total_cost_usd`·usage·model이 `cost.call` observed; JSON이 아닌 Claude 출력은 approve가 아니다(fail-closed); Codex는 stderr `tokens used` 합계를 `total_tokens`로, usd null."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    table = {"claude": {"usd": 0.0421, "model": "claude-fixture"}, "codex": {"tokens": "2,345"}}
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, table))
+    assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
+    claude = rh.launches(rp, "claude")[0]["argv"]
+    assert claude[claude.index("--output-format") + 1] == "json"
+    calls = [r["payload"] for r in vh.records(rp, body)
+             if r["type"] == "cost.call" and r["payload"]["kind"] == "reviewer" and r["payload"]["status"] != "incomplete"]
+    by_usd = sorted(calls, key=lambda c: c.get("usd") is None)
+    assert by_usd[0]["usd"] == 0.0421 and by_usd[0]["model_observed"] == "claude-fixture"
+    assert by_usd[0]["output_tokens"] == 40 and by_usd[0]["status"] == "observed"
+    assert by_usd[1]["usd"] is None and by_usd[1]["total_tokens"] == 2345 and by_usd[1]["status"] == "observed"
+    seqs = {r["seq"] for r in rh.reviews(rp, body) if r["payload"]["reviewer"] == "claude"}
+    copies = [(vh.run_dir(rp, body) / "review" / f"{s}.txt").read_text() for s in seqs]
+    assert copies and all(c.rstrip().endswith("verdict: approve") and not c.startswith("{") for c in copies)
+
+    plain_rp, plain_body, _ = rh.setup(af_bin, tmp_path / "plain")
+    rh.to_review(plain_rp, plain_body, rh.config(tmp_path / "plain", {"claude": {"plain": True}}))
+    assert {r["payload"]["reviewer"]: r["payload"]["verdict"] for r in rh.reviews(plain_rp, plain_body)}["claude"] == "unavailable"
