@@ -298,8 +298,15 @@ def _free_text_records() -> tuple[list[dict], dict[tuple[str, str], list[tuple[i
     handoff = lf.rec("handoff.written", {"path": ".agent-flow-scratch/handoff.json", "sha256": lf.DIGEST,
                                          "checkpoint_seq": 1, "final": False, "valid": False,
                                          "reason": c("HandoffWritten", "reason")})
+    opened = lf.rec("decision.opened", {"id": c("DecisionOpened", "id"), "question": c("DecisionOpened", "question"),
+                                        "options": [c("DecisionOpened", "options")], "blocking": True,
+                                        "handoff_seq": 11})
+    answered = lf.rec("approval.user_decision", {"decision_id": "D1", "opened_seq": 12, "option": None,
+                                                 "text": c("ApprovalUserDecision", "text"),
+                                                 "authorized_by": lf.AUTHORIZED, "recorded_by": lf.RECORDED},
+                      who=lf.actor("agent", host="claude", session_id="sess-1"))
     records = [lf.run_created(), lf.policy_pinned(), bundle, lf.node_entered("i1", "spec", "spec"), baselined,
-               observed, confirmed, rejected, command, verify, handoff]
+               observed, confirmed, rejected, command, verify, handoff, opened, answered]
     where = {
         ("StackPin", "id"): [(2, "/payload/profile/stacks/1/id")],
         ("StackPin", "root"): [(2, "/payload/profile/stacks/1/root")],
@@ -326,6 +333,10 @@ def _free_text_records() -> tuple[list[dict], dict[tuple[str, str], list[tuple[i
         ("EvidenceCommand", "argv"): [(8, "/payload/argv/1")],
         ("EvidenceVerify", "reason"): [(9, "/payload/reason")],
         ("HandoffWritten", "reason"): [(10, "/payload/reason")],
+        ("DecisionOpened", "id"): [(11, "/payload/id")],
+        ("DecisionOpened", "question"): [(11, "/payload/question")],
+        ("DecisionOpened", "options"): [(11, "/payload/options/0")],
+        ("ApprovalUserDecision", "text"): [(12, "/payload/text")],
     }
     return records, where
 

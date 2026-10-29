@@ -823,6 +823,15 @@ mod tests {
             ("evidence.verify", json!({"reason": "r"})),
             ("handoff.written", json!({"reason": secret})),
             (
+                "decision.opened",
+                json!({"id": "D1", "question": secret, "options": ["a", "b"], "blocking": true,
+                "handoff_seq": 3}),
+            ),
+            (
+                "approval.user_decision",
+                json!({"decision_id": "D1", "text": "t"}),
+            ),
+            (
                 "evidence.command",
                 json!({"argv": ["mysql", "-phunter2", "db", "<redacted:token>"]}),
             ),
