@@ -2112,12 +2112,17 @@ mod tests {
     /// and a backup to restore.
     fn maint_setup(name: &str) -> PathBuf {
         let leader = repo(name);
-        let init = Command::new("/usr/bin/git")
-            .args(["init", "-q"])
-            .current_dir(&leader)
-            .env_clear()
-            .status()
-            .unwrap();
+        // A fork, so under the crate-wide test lock like every install():
+        // the child inherits other threads' lease fds until it execs.
+        let init = {
+            let _serial = serial();
+            Command::new("/usr/bin/git")
+                .args(["init", "-q"])
+                .current_dir(&leader)
+                .env_clear()
+                .status()
+                .unwrap()
+        };
         assert!(init.success());
         faults::arm(None);
         assert_eq!(run(&leader, b"origin-A").code, 0);
