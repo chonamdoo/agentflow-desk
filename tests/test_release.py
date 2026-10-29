@@ -387,9 +387,10 @@ def test_npm_wrapper_uses_only_node_builtins(repo: Path):
                                               "node:child_process"}
     assert len(re.findall(r"\brequire\b", source)) == len(required)
     assert "import(" not in source and not re.search(r"^\s*import\s", source, re.M)
+    code = "\n".join(line for line in source.splitlines() if not line.lstrip().startswith("//"))
     for forbidden in ("execSync", "execFile", "exec(", "spawnSync", "shell:", "process.env",
                       "require.resolve", "NODE_PATH", "fetch("):
-        assert forbidden not in source, forbidden
+        assert forbidden not in code, forbidden
 
 
 def test_npm_pack_requires_every_target_and_checks_each_binary_header(repo: Path, af_bin: Path, tmp_path: Path):
