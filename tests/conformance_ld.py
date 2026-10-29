@@ -255,6 +255,15 @@ class Renamer:
         value = value.replace(self.root, "<root>").replace(self.run, "<run>")
         return value.replace(self.repo_id, "<repo>") if self.repo_id else value
 
+    def content(self, data: bytes) -> str:
+        """A run file's digest after the same renaming (its run-scoped values only)."""
+        text = data.decode("utf-8", "replace")
+        text = re.sub(r"(?<![0-9a-f])[0-9a-f]{40}(?![0-9a-f])", lambda m: self.text(m.group()), text)
+        text = text.replace(self.root, "<root>").replace(self.run, "<run>")
+        if self.repo_id:
+            text = text.replace(self.repo_id, "<repo>")
+        return "renamed:" + sha256(text.encode("utf-8"))
+
     def walk(self, node, key: str | None = None):
         if isinstance(node, dict):
             out = {}
@@ -275,7 +284,24 @@ class Renamer:
         return node
 
 
-def projection(records: list[dict], rows: list[dict], *, root: Path, run: str) -> dict:
+def _run_file_digest(renamer: Renamer, record: dict, run_dir: Path | None, ws: Path | None) -> None:
+    """Rule 4 for digests of controller-read run files whose bytes embed run-scoped
+    values (the handoff names the attested sha, the verify receipt the verified sha):
+    the recorded digest becomes the digest of the file after the same renaming, so
+    any other content difference still shows. Without the file the digest stays."""
+    payload = record["payload"]
+    if record["type"] == "handoff.written" and ws is not None and isinstance(payload.get("path"), str):
+        path, holder = ws / payload["path"], payload
+    elif record["type"] == "evidence.verify" and run_dir is not None and isinstance(payload.get("receipt"), dict):
+        path, holder = run_dir / "verify" / f"{record['seq']}.json", payload["receipt"]
+    else:
+        return
+    if path.is_file() and sha256(path.read_bytes()) == holder.get("sha256"):
+        holder["sha256"] = renamer.content(path.read_bytes())
+
+
+def projection(records: list[dict], rows: list[dict], *, root: Path, run: str,
+               run_dir: Path | None = None, ws: Path | None = None) -> dict:
     """Schema 1: `{schema, decisions[], facts[]}` (design §32.x)."""
     repo_id = next((r["payload"].get("repo_id") for r in records if r["type"] == "run.created"), None)
     renamer = Renamer(str(root), run, repo_id)
@@ -287,7 +313,9 @@ def projection(records: list[dict], rows: list[dict], *, root: Path, run: str) -
 
     facts = []
     for r in kept:
-        payload = json.loads(json.dumps(r["payload"]))
+        r = json.loads(json.dumps(r))
+        _run_file_digest(renamer, r, run_dir, ws)
+        payload = r["payload"]
         kind = r["type"]
         if kind == "run.created":
             payload.pop("host_compat", None)

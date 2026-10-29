@@ -324,7 +324,8 @@ def test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection(af_bin: P
         rp, body = _done_run(af_bin, tmp_path / host, host)
         records = vh.records(rp, body)
         rows = cl.replay_rows(rp.binary, rp.leader, rp.home, body["run"])
-        projections[host] = cl.projection(records, rows, root=tmp_path / host, run=body["run"])
+        projections[host] = cl.projection(records, rows, root=tmp_path / host, run=body["run"],
+                                          run_dir=lf.run_dir(rp.common, body["run"]), ws=sh.ws_of(body))
         if host == "claude":
             # The hooks really ran (bind, then spool); 1a never collects the spool into the
             # ledger, so the masked `evidence.command{source: hook}` rule has nothing to drop here.
@@ -334,7 +335,7 @@ def test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection(af_bin: P
 
 
 def test_projection_negative_controls_change_the_projection(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §32.x 음성 대조군·multi r1 §4.1: tree evidence·보안 digest·`done` 전제(review)·verify 결과를 변조한 ledger의 투영은 기준과 다르다(투영이 판정 입력을 가리지 않는다)."""
+    """원장 해당 없음 — 설계 §32.x 음성 대조군·multi r1 §4.1: tree evidence·보안 digest·`done` 전제(review)·verify 결과·handoff 내용(run 범위 sha 밖)을 변조한 ledger의 투영은 기준과 다르다(투영이 판정 입력을 가리지 않는다)."""
     rp, body = _done_run(af_bin, tmp_path / "base", "generic")
     run = body["run"]
     original = vh.records(rp, body)
@@ -342,7 +343,8 @@ def test_projection_negative_controls_change_the_projection(af_bin: Path, tmp_pa
     def project() -> dict:
         records = vh.records(rp, body)
         rows = cl.replay_rows(rp.binary, rp.leader, rp.home, run, diverged_ok=True)
-        return cl.projection(records, rows, root=tmp_path / "base", run=run)
+        return cl.projection(records, rows, root=tmp_path / "base", run=run,
+                             run_dir=lf.run_dir(rp.common, run), ws=sh.ws_of(body))
 
     reference = project()
 
@@ -362,11 +364,22 @@ def test_projection_negative_controls_change_the_projection(af_bin: Path, tmp_pa
         i = next(i for i, r in enumerate(records) if r["type"] == "evidence.verify" and r["payload"].get("result") == "green")
         records[i]["payload"]["result"] = "fail"
 
-    for damage in (tree_sha, security, drop_review, verify_fail):
+    handoff_file = sh.ws_of(body) / ".agent-flow-scratch" / "handoff.json"
+    handoff_bytes = handoff_file.read_bytes()
+
+    def handoff_content(records):
+        # A content change beyond the run-scoped sha must survive the digest renaming.
+        changed = handoff_bytes.replace(b'"the work"', b'"other work"')
+        assert changed != handoff_bytes
+        handoff_file.write_bytes(changed)
+        records[last(records, "handoff.written")]["payload"]["sha256"] = cl.sha256(changed)
+
+    for damage in (tree_sha, security, drop_review, verify_fail, handoff_content):
         records = copy.deepcopy(original)
         damage(records)
         cl.reseal(rp.common, run, records)
         assert project() != reference, damage.__name__
+        handoff_file.write_bytes(handoff_bytes)
     cl.reseal(rp.common, run, original)
     assert project() == reference
 
