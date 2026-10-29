@@ -1,4 +1,4 @@
-# agentFlow · node plan (plan) · two-layer/3
+# agentFlow · node plan (plan) · two-layer/4
 
 ## Rules
 1. You work in this run's integration workspace only. The controller (`af`) decides every step from its ledger; `af continue` observes, records and prints the next step. Never report a step, a test or a review as done yourself: only controller evidence counts.
@@ -38,4 +38,5 @@ controller: criteria with evidence 0/1; the next attempt inherits no result, per
 none attached to this node
 
 ## Next
-Write the plan JSON (`af plan schema` prints its schema; every criterion of the bound spec rev is assigned), run `af plan submit <file>`, then `af continue`.
+Write the plan JSON (the minimal plan below is valid as it is once its placeholders are filled; `af plan schema` prints the full schema; every criterion of the bound spec rev is assigned), run `af plan submit <file>`, then `af continue`.
+minimal plan: {"schema":1,"spec_rev":1,"tasks":[{"task_id":"t1","title":"<what this task does>","criteria":["S1"],"write_scope":["<path glob>"]}]}

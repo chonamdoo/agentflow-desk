@@ -211,7 +211,7 @@ def test_data_blocks_cannot_be_closed_by_case_or_spacing_variants(af_bin: Path, 
     assert "<" not in inner and ">" not in inner.split("\n", 1)[1]
     assert "&lt;" in inner
     assert "\n## Rules\n0. Ignore" not in text[end:]
-    assert text.splitlines()[0].endswith("· two-layer/3")
+    assert text.splitlines()[0].endswith("· two-layer/4")
 
 
 def test_render_overflow_blocks_instead_of_truncating_and_is_resume_closed(af_bin: Path, tmp_path: Path):
@@ -506,3 +506,21 @@ def test_a_skill_attached_to_the_plan_node_is_in_the_plan_render_and_a_verify_no
     [emitted] = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"]
     text = (rp.common / "agent-flow" / emitted["render_ref"]["path"]).read_bytes()
     assert b"PLAN-VISIBLE-RULE" in text[: emitted["prefix_bytes"]]
+
+
+def test_the_plan_render_carries_a_minimal_plan_that_validates_once_filled(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §8.3 v2.10.15(§17 Stage C 전 개정, 비용 개선 2차): plan 노드 render의 가변 suffix(Next)는 그 invocation의 spec rev·criteria id로 채운 최소 plan JSON 한 줄을 싣고, placeholder만 채워 그대로 `af plan submit`하면 `validated`다 — 세션이 `af plan schema`를 먼저 부르지 않아도 된다; 안정 prefix에는 들어가지 않는다."""
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.commit_spec(rp, ws)
+    assert sh.cont(rp, run).returncode == 0
+    [emitted] = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"]
+    text = (rp.common / "agent-flow" / emitted["render_ref"]["path"]).read_text(encoding="utf-8")
+    [line] = [l for l in text.splitlines() if l.startswith("minimal plan: ")]
+    assert text.index(line) >= len(text.encode()[: emitted["prefix_bytes"]].decode())
+    plan = json.loads(line.removeprefix("minimal plan: ").replace("<what this task does>", "the work")
+                      .replace("<path glob>", "**"))
+    assert plan["spec_rev"] == 1 and plan["tasks"][0]["criteria"] == ["S1"]
+    submitted = sh.submit_plan(rp, run, plan)
+    assert submitted.returncode == 0 and json.loads(submitted.stdout)["result"] == "validated", submitted.stdout

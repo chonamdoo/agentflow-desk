@@ -132,7 +132,7 @@ def review(sha: str, verdict: str = "approve", reviewer: str = "fixture-a") -> d
         "sha": sha, "tree_hash": sha, "verdict": verdict, "reviewer": reviewer, "angle": None,
         "provenance": {"provider_path": "/usr/bin/fixture-reviewer", "provider_version": "1",
                        "provider_digest": lf.DIGEST, "template_digest": lf.DIGEST,
-                       "render_format": "two-layer/3", "managed_hooks_present": None},
+                       "render_format": "two-layer/4", "managed_hooks_present": None},
     })
 
 
