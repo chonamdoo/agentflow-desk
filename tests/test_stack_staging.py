@@ -185,17 +185,17 @@ def test_stack_set_and_remove_stage_one_declaration_each_and_refuse_what_start_w
     [entry] = _staging(rp)
     assert entry["scope"] == "local" and entry["stack"] == {"id": "api", "profile": "python",
                                                             "root": "services/api"}
-    # A second stack is what 1a cannot pin: refused before any write (K-P9).
-    second = _json(_stack(rp, "set", "web", "--profile", "nextjs", "--root", "."), 2)
-    assert any(e["code"] == "multi_stack" for e in second["errors"])
-    assert len(_staging(rp)) == 1
-    # Replacing the same id is one entry; removing the only stack is allowed (the next start falls back).
+    # A second stack is staged too (1b lifts the 1a single-stack refusal, §32.x feat/1b-stack-verify).
+    second = _json(_stack(rp, "set", "web", "--profile", "nextjs", "--root", "."))
+    assert second["staged"] == [2] and not any(e["code"] == "multi_stack" for e in second.get("errors", []))
+    assert len(_staging(rp)) == 2
+    # Replacing the same id is one entry; removing a stack that is not the last one is allowed.
     _json(_stack(rp, "set", "api", "--profile", "python", "--root", "services/api", "--provision-root", ".",
                  "--gates-always"))
     removed = _json(_stack(rp, "remove", "api"))
     assert [(o["op"], o["id"]) for o in removed["ops"]] == [("remove", "api")]
-    assert [e["op"] for e in _staging(rp)] == ["set", "set", "remove"]
-    assert _staging(rp)[1]["stack"] == {"id": "api", "profile": "python", "root": "services/api",
+    assert [e["op"] for e in _staging(rp)] == ["set", "set", "set", "remove"]
+    assert _staging(rp)[2]["stack"] == {"id": "api", "profile": "python", "root": "services/api",
                                         "provision_root": ".", "gates_always": True}
     assert _outside_staging(rp) == before
 
@@ -448,8 +448,9 @@ def test_stack_flows_first_install_ambiguous_colleague_clone_and_added_stack(af_
     assert "W-P1" in _codes(body)
     assert "unconfirmed 1" in _row(one, body["run"])["stacks_card"]
 
-    # (4) Added stack inside the run: the run's pin is unchanged; the next start sees two candidates (rc 2)
-    # and the confirmation picks one.
+    # (4) Added stack inside the run: the run's pin is unchanged; the next start pins both exact candidates
+    # (1b, §32.x feat/1b-stack-verify) — here the nextjs stack's `npm test` gate has no lock, so `start`
+    # refuses that stack (rc 2, residue 0) and the confirmation picks one.
     sh.write(sh.ws_of(body) / "web" / "package.json", NEXT_WEB["web/package.json"])
     sh.write(one.leader / "web" / "package.json", NEXT_WEB["web/package.json"])
     sh.commit_all(one, "web")
@@ -457,8 +458,7 @@ def test_stack_flows_first_install_ambiguous_colleague_clone_and_added_stack(af_
     _abort(one, body["run"])
     before = sh.residue(one)
     refused = sh.refused(sh.start(one))
-    assert refused["refused"] == "multi_stack"
-    assert {(c["root"], c["profile"]) for c in refused["candidates"]} == {(".", "python"), ("web", "nextjs")}
+    assert refused["refused"] == "undeclared_project_tool" and "stack web:" in refused["message"]
     assert sh.residue(one) == before
     _json(_stack(one, "confirm", "--from-detect", "--select", "python:."))
     body, _ = sh.ok_start(one)

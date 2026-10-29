@@ -206,7 +206,8 @@ def test_a_gradle_stack_gets_the_pinned_jvm_env_and_read_set_and_a_failing_test_
     assert _final(rp, body)["result"] == "green", vh.receipt(rp, body)
     rec = vh.receipt(rp, body)
     seen = _jvm(rec)
-    gradle_home = rp.common / "agent-flow" / "cache" / body["run"] / "gradle-home"
+    # Per-stack gate caches (§32.x feat/1b-stack-verify): `<run cache>/stack/<id>/gradle-home`.
+    gradle_home = rp.common / "agent-flow" / "cache" / body["run"] / "stack" / "default" / "gradle-home"
     env = seen["env"]
     tmpdir = env.pop("JAVA_TOOL_OPTIONS")
     build = env.pop("AF_VERIFY_GRADLE_BUILD_DIR")
@@ -215,8 +216,10 @@ def test_a_gradle_stack_gets_the_pinned_jvm_env_and_read_set_and_a_failing_test_
         "GRADLE_USER_HOME": str(gradle_home.resolve()), "GRADLE_RO_DEP_CACHE": str(ro.resolve()),
     }
     # Both point into the per-verify scratch (removed after the verify).
-    assert tmpdir.startswith("-Djava.io.tmpdir=") and tmpdir.endswith("/scratch/tmp"), tmpdir
-    assert build.endswith("/scratch/gradle-build") and Path(tmpdir.split("=", 1)[1]).parent == Path(build).parent
+    # The stack's own scratch (§32.x feat/1b-stack-verify): `scratch/stacks/<id>/`.
+    assert tmpdir.startswith("-Djava.io.tmpdir=") and tmpdir.endswith("/scratch/stacks/default/tmp"), tmpdir
+    assert build.endswith("/scratch/stacks/default/gradle-build")
+    assert Path(tmpdir.split("=", 1)[1]).parent == Path(build).parent
     assert not Path(build).parent.exists()
     assert seen["checks"]["outside_readable"] is False
     assert seen["checks"]["ro_cache_readable"] is True and seen["checks"]["ro_cache_writable"] is False
@@ -362,6 +365,14 @@ def test_java_and_android_sdk_are_explicit_directory_pins_checked_like_executabl
     ("{init_scripts: [/a/mirror.gradle, /b/mirror.gradle]}", False),
     ("{init_scripts: [/a/agent-flow-verify.gradle]}", False),
     ("{init_scripts: [7]}", False),
+    # §32.x feat/1b-stack-verify: declared JVM read directories (`~/.m2/repository`).
+    ("{read_dirs: [~/.m2/repository, /opt/maven-repo]}", True),
+    ("{read_dirs: []}", True),
+    ("{read_dirs: ~/.m2/repository}", False),
+    ("{read_dirs: [relative/repo]}", False),
+    ("{read_dirs: [/a/../b]}", False),
+    ("{read_dirs: [/a, /a]}", False),
+    ("{read_dirs: [7]}", False),
 ])
 def test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path(af_bin, tmp_path: Path, gradle, accepted):
     """원장 #300 — 유지(profile YAML은 모든 층이 닫혀 있다) / 설계 §32.x `feat/1a-jvm-android-verify`·`feat/1a-gradle-home-provision`: `provision.gradle`은 키 `ro_dep_cache`·`wrapper_dists`(절대 경로 또는 `~/…`, `..` 없음)·`init_scripts`(그런 경로의 목록, basename은 `.gradle`/`.gradle.kts`, 서로 다르고 제어기 스크립트 이름이 아님)만 갖는 mapping이다."""
@@ -660,6 +671,132 @@ def test_start_refuses_an_init_script_it_cannot_pin(af_bin, tmp_path: Path, case
     else:
         assert body["refused"] == "provision_gradle", body
     assert not (rp.common / "agent-flow" / "runs").exists() or not any((rp.common / "agent-flow" / "runs").iterdir())
+
+
+# --- Gradle test-results, declared JVM read directories (§32.x feat/1b-stack-verify) ---------------
+
+# A stand-in Gradle wrapper: test-like tasks write JUnit results under the redirected build directory
+# like Gradle does (`<build dir>/<project>/test-results/<task>/TEST-*.xml`); `mode-<task>.txt` says what.
+FAKE_GRADLEW = r"""#!/bin/sh
+rc=0
+for task in "$@"; do
+  case "$task" in -*) continue ;; esac
+  mode=none
+  [ -f "mode-$task.txt" ] && mode=$(cat "mode-$task.txt")
+  out="$AF_VERIFY_GRADLE_BUILD_DIR/_root/test-results/$task"
+  case "$mode" in
+    none) ;;
+    pass) mkdir -p "$out"
+          printf '<?xml version="1.0"?><testsuite name="a.B" tests="1"><testcase classname="a.B" name="works"/></testsuite>' > "$out/TEST-a.B.xml" ;;
+    fail) mkdir -p "$out"
+          printf '<?xml version="1.0"?><testsuite name="a.B" tests="1"><testcase classname="a.B" name="breaks"><failure message="x"/></testcase></testsuite>' > "$out/TEST-a.B.xml"
+          rc=1 ;;
+    skipped) mkdir -p "$out"
+          printf '<?xml version="1.0"?><testsuite name="a.B" tests="1"><testcase classname="a.B" name="later"><skipped/></testcase></testsuite>' > "$out/TEST-a.B.xml" ;;
+    damaged) mkdir -p "$out"
+          printf '<testsuite name="a.B"><testcase classname="a.B" name="cut' > "$out/TEST-a.B.xml" ;;
+  esac
+done
+exit $rc
+"""
+
+
+def _commit_executable(rp, body, rel: str, text: str) -> None:
+    path = vh.ws(body) / rel
+    path.write_text(text)
+    path.chmod(0o755)
+    rp.git("add", "-f", "--", rel, cwd=vh.ws(body))
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "gradlew", cwd=vh.ws(body))
+
+
+def _outcomes(rec: dict) -> dict:
+    return {g["id"]: (g["outcome"], g["reason"]) for g in rec["gates"]}
+
+
+def test_gradle_test_results_are_the_receipt_and_obey_the_zero_executed_rule(af_bin, tmp_path: Path):
+    """원장 #382 — 유지(환경 사유는 `fail`이 아님) / 설계 §9 (2)·(4)·§32.x `feat/1-verify-zero-executed`·`feat/1b-stack-verify`(L8 잔여): JVM 스택의 Gradle test gate(`./gradlew test`·`testDebugUnitTest`)는 build dir 아래 `test-results/**/TEST-*.xml`이 receipt다 — 통과 case는 `green`(cases·`junit_source: gradle_test_results`), 결과 없음·skipped만은 `fail(no_tests)`, 손상은 `error(receipt_damaged)`; 같은 스택 앞 gate의 결과는 다음 test gate에 섞이지 않고, test task가 아닌 Gradle gate(`assembleDebug`)는 exit 코드만 본다."""
+    jdk = fake_jdk(tmp_path / "jdk")
+    gates = [vh.gate("test", ["./gradlew", "test"]), vh.gate("assemble", ["./gradlew", "assembleDebug"]),
+             vh.gate("unit", ["./gradlew", "testDebugUnitTest"])]
+    rp, body = vh.setup(af_bin, tmp_path / "run", gates, files={"mode-test.txt": "pass\n"}, gradle={},
+                        install_args=("--toolchain", f"java={jdk}"))
+    _commit_executable(rp, body, "gradlew", FAKE_GRADLEW)
+    vh.cont(rp, body)
+    rec = vh.receipt(rp, body)
+    assert _outcomes(rec) == {"test": ("green", "exit_0"), "assemble": ("green", "exit_0"),
+                              "unit": ("fail", "no_tests")}, rec
+    test = vh.gate_of(rec, "test")
+    assert test["cases"] == [{"name": "works", "classname": "a.B", "outcome": "passed"}]
+    assert test["junit_source"] == "gradle_test_results" and test["tests"] == 1
+    assert vh.gate_of(rec, "assemble")["junit_source"] is None
+    assert vh.gate_of(rec, "unit")["tests"] == 0 and vh.gate_of(rec, "unit")["cases"] == []
+    assert vh.results(rp, body)[-1]["payload"]["result"] == "fail"
+
+    # Skipped only is not an executed test; a failing case fails.
+    vh.work(rp, body, {"mode-test.txt": "skipped\n", "mode-testDebugUnitTest.txt": "fail\n"})
+    vh.cont(rp, body)
+    rec = vh.receipt(rp, body)
+    assert _outcomes(rec)["test"] == ("fail", "no_tests"), rec
+    assert _outcomes(rec)["unit"] == ("fail", "exit_1"), rec
+
+    # A damaged result file is the environment's receipt failure, not a test failure.
+    vh.work(rp, body, {"mode-test.txt": "damaged\n", "mode-testDebugUnitTest.txt": "pass\n"})
+    vh.cont(rp, body)
+    rec = vh.receipt(rp, body)
+    assert _outcomes(rec)["test"] == ("error", "receipt_damaged"), rec
+    assert _outcomes(rec)["unit"] == ("green", "exit_0"), rec
+    assert vh.results(rp, body)[-1]["payload"]["result"] == "error"
+
+
+READ_GATE = vh.gate_script("""
+import os, pathlib
+target = pathlib.Path(open('m2.txt').read().strip()) / 'marker.txt'
+try:
+    print('READ=' + target.read_text().strip())
+except OSError:
+    print('READ=none')
+junit([('test_read', 'passed')])
+""")
+
+
+def test_declared_jvm_read_dirs_join_the_read_set_and_credential_dirs_are_refused(af_bin, tmp_path: Path):
+    """원장 #320 — 유지(gate runtime은 install pin·선언 경로만) / 설계 §32.x `feat/1b-stack-verify`(`~/.m2` 선언): `provision.gradle.read_dirs[]`의 디렉터리는 읽기 집합에만 들어간다 — 없으면 provisioning `read_dirs_missing` → `unavailable` → blocked(환경 조치 뒤 같은 run이 전진), 바로 아래 build tool 자격 증명 파일(`settings.xml`)이 있으면 `read_dirs_refused`."""
+    jdk = fake_jdk(tmp_path / "jdk")
+    home = tmp_path / "ok" / "home"
+    repo = home / ".m2" / "repository"
+    rp, body = vh.setup(af_bin, tmp_path / "ok", [vh.gate("test", ["python3", "gate.py"])],
+                        files={"gate.py": READ_GATE, "m2.txt": str(repo) + "\n"},
+                        gradle={"read_dirs": ["~/.m2/repository"]}, install_args=("--toolchain", f"java={jdk}"))
+    assert rp.home == home
+    vh.work(rp, body, {"a.txt": "a\n"})
+    first = vh.cont(rp, body)
+    assert vh.decision(first) == {"decision": "blocked", "reason": "gate_unavailable"}
+    rec = vh.receipt(rp, body)
+    assert rec["provisioning"]["detail"] == "read_dirs_missing", rec
+    assert _outcomes(rec)["test"] == ("unavailable", "provisioning_failed")
+    repo.mkdir(parents=True)
+    (repo / "marker.txt").write_text("cached\n")
+    vh.cont(rp, body)
+    rec = vh.receipt(rp, body)
+    assert vh.results(rp, body)[-1]["payload"]["result"] == "green", rec
+    assert "READ=cached" in vh.gate_of(rec, "test")["stdout"].splitlines()
+    assert rec["provisioning"]["gradle"]["declared_read_dirs"] == [str(repo.resolve())]
+    assert vh.consuming(rp, body) == []
+
+    # `~/.m2` itself holds the Maven credentials file: refused, never read.
+    bad_home = tmp_path / "bad" / "home"
+    rp2, body2 = vh.setup(af_bin, tmp_path / "bad", [vh.gate("test", ["python3", "gate.py"])],
+                          files={"gate.py": READ_GATE, "m2.txt": str(bad_home / ".m2") + "\n"},
+                          gradle={"read_dirs": ["~/.m2"]}, install_args=("--toolchain", f"java={jdk}"))
+    (bad_home / ".m2").mkdir(parents=True)
+    (bad_home / ".m2" / "settings.xml").write_text("<settings><servers/></settings>\n")
+    (bad_home / ".m2" / "marker.txt").write_text("secret\n")
+    vh.work(rp2, body2, {"a.txt": "a\n"})
+    vh.cont(rp2, body2)
+    rec2 = vh.receipt(rp2, body2)
+    assert rec2["provisioning"]["detail"] == "read_dirs_refused", rec2
+    assert _outcomes(rec2)["test"] == ("unavailable", "provisioning_failed")
+    assert "secret" not in json.dumps(rec2)
 
 
 # --- opt-in: the real JDK, Android SDK and Gradle caches of this host ------------------------------
