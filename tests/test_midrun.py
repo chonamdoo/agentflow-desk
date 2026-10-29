@@ -445,7 +445,8 @@ def test_override_cap_is_the_envelope_pinned_at_start(af_bin: Path, tmp_path: Pa
     run, ws = body["run"], body["ws"]["name"]
     [pinned] = sh.of_type(rp, run, "bundle.pinned")
     assert pinned["payload"]["policy_envelope"]["override_max"] == {
-        "provider_retry.max": 4, "max_schema_errors": 30, "render.max_tokens": 32000}
+        "provider_retry.max": 4, "max_schema_errors": 30, "render.max_tokens": 32000,
+        "decisions.max_total": 12}
 
     def override(key, value):
         return _af_ws(rp, body, "policy", "override", key, str(value), "--worktree", ws)

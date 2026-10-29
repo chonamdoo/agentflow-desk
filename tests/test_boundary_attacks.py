@@ -444,6 +444,9 @@ FREE = {
     ("SchemaError", "expected"), ("SchemaError", "path"),  # v2.10.14 §32.14 (plan.rejected key names)
     ("SpecAssumption", "id"), ("SpecAssumption", "text"), ("SpecAssumption", "source"),
     ("SpecBaselined", "decision_sources"),  # 2026-10-29 §3·§5 entry-skill C0 trace
+    # §35 5·6: a declared decision (from a secret-checked handoff) and its answer text.
+    ("DecisionOpened", "id"), ("DecisionOpened", "question"), ("DecisionOpened", "options"),
+    ("ApprovalUserDecision", "text"),
 }
 
 
@@ -452,6 +455,8 @@ FREE = {
 CONTROLLED = {
     ("Actor", "agent_id"), ("Actor", "host"), ("Actor", "host_version"), ("Actor", "session_id"),
     ("ApprovalDecision", "display_digest"), ("ApprovalDecision", "node_invocation"),
+    # §35: the opened id an answer names (refused unless opened), the bound sha, the receipt digest.
+    ("ApprovalUserDecision", "decision_id"), ("HandoffWritten", "binding_sha"), ("ReceiptRef", "sha256"),
     ("ApprovalLeaderDriftAck", "report_digest"), ("ApprovalRevisionCapAck", "delta_digest"),
     ("ApprovalSpecItem", "item_digest"), ("ApprovalSpecItem", "spec_id"), ("AttachedTo", "cause"),
     ("AttachedTo", "path"), ("AttemptCancelled", "task"), ("AttemptReserved", "nonce"),
