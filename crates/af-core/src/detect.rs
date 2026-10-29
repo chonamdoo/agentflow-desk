@@ -1058,6 +1058,52 @@ pub fn detect(tree: &Tree, max_depth: u32) -> Report {
     }
 }
 
+/// Kani bounded proofs (design §32.x feat/1a-fuzz-kani; `cargo kani -p
+/// af-core`, docs/fuzzing.md). Only under `cfg(kani)`. `detect()` as a whole
+/// reaches serde_json, sha2 and the rule table and exhausts CBMC's memory,
+/// as does the Gradle lexer over 2 symbolic characters; this harness covers
+/// the walk order `detect()` stands on.
+#[cfg(kani)]
+mod proofs {
+    use super::*;
+
+    /// The ASCII bytes a symbolic text is built from: the separators the
+    /// code under proof looks for and one letter.
+    const ASCII: [u8; 3] = [b'a', b'/', b'.'];
+
+    /// A symbolic 3-byte text over [`ASCII`] in a stack buffer: CBMC runs
+    /// out of memory on a symbolic heap `String`, a symbolic length or
+    /// arbitrary bytes through `str::from_utf8`.
+    fn any_text(buf: &mut [u8; 3]) -> &str {
+        for b in buf.iter_mut() {
+            let pick: usize = kani::any();
+            kani::assume(pick < ASCII.len());
+            *b = ASCII[pick];
+        }
+        core::str::from_utf8(buf).expect("ASCII")
+    }
+
+    /// `parent` of a non-root path is a strict prefix that ends right
+    /// before a `/` (or is `.` for a top-level name), for every 3-byte path
+    /// over `a`·`/`·`.`: `detect()` walks by (depth, path) and so always
+    /// meets a directory's parent before it.
+    #[kani::proof]
+    #[kani::solver(cadical)]
+    #[kani::unwind(5)]
+    fn parent_is_a_strict_prefix() {
+        let mut buf = [0u8; 3];
+        let path = any_text(&mut buf);
+        let bytes = path.as_bytes();
+        match parent(path) {
+            None => unreachable!("a 3-byte path is never the root"),
+            Some(p) if p.len() < bytes.len() && bytes[p.len()] == b'/' => {
+                assert!(p.as_bytes() == &bytes[..p.len()]);
+            }
+            Some(p) => assert!(p == "." && !bytes.contains(&b'/')),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

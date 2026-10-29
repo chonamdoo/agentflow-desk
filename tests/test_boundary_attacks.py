@@ -173,6 +173,16 @@ def test_undecidable_targets_and_cwds_are_refused(rp: bh.Repo):
     assert bh.allowed(rp, bh.pre_bash("rm -rf build && cat $X", idle, "sess-U"))
 
 
+def test_a_carriage_return_is_a_word_character_not_a_blank(rp: bh.Repo):
+    """원장 #203 — 유지(판정기의 단어 경계는 bash와 같다: bash의 blank는 공백·탭뿐이라 `\\r`은 단어 문자다. `\\r`을 blank로 읽으면 `\\rcase`가 예약어 `case`가 되어 다음 줄의 파괴 명령이 case 본문으로 숨는다 — fuzz `boundary_judge`, 설계 §32.x feat/1a-fuzz-kani)."""
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    for command in ("\rcase\nrm -rf ../../leader/README.md", "\rif\nrm -rf ../../leader/README.md",
+                    "\rfor\necho x > ../../leader/README.md", "echo\r; rm -rf ../../leader/README.md"):
+        bh.blocked(rp, bh.pre_bash(command, a.path))
+    assert bh.allowed(rp, bh.pre_bash("echo hi\r", a.path))
+
+
 # --- expandable syntax is expanded ----------------------------------------------------
 
 
