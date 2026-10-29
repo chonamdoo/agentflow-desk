@@ -107,11 +107,12 @@ runnable_here() {
 
 while IFS=' ' read -r target bin; do
     [ -n "$target" ] || continue
-    header_ok "$target" "$bin" || die "$bin is not a $target executable"
     if runnable_here "$target"; then
         reported=$("$bin" --version) || die "binary failed to report its version: $bin"
-        [ "$reported" = "af $version" ] || die "$bin reports '$reported', Cargo.toml says $version"
+        [ "$reported" = "af $version" ] || die "binary reports '$reported', Cargo.toml says $version"
+        header_ok "$target" "$bin" || die "$bin is not a $target executable"
     else
+        header_ok "$target" "$bin" || die "$bin is not a $target executable"
         LC_ALL=C grep -a -q -F "$version" "$bin" ||
             die "$bin ($target, not runnable here) does not carry version $version"
     fi
