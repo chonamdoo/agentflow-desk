@@ -113,6 +113,14 @@ class Run:
         return af(self.af_bin, self.repo, "render", "--task", task, "--run", self.run, extra=extra)
 
 
+# What `continue` answers at a review node of a fixture run (design §9, PR 12):
+# the controller runs the reviewers itself, and the fixture repository pins
+# no reviewer provider — the pool is empty, so the review job records the
+# missing slots as `unavailable` and the run is `blocked(review_unavailable)`
+# until review receipts arrive (the fixture adds them as records).
+AT_REVIEW = {"decision": "blocked", "reason": "review_unavailable"}
+
+
 def repo(af_bin: Path, tmp_path: Path) -> Path:
     return ih.install_repo(af_bin, tmp_path / "repo")
 
@@ -132,7 +140,7 @@ def review(sha: str, verdict: str = "approve", reviewer: str = "fixture-a") -> d
         "sha": sha, "tree_hash": sha, "verdict": verdict, "reviewer": reviewer, "angle": None,
         "provenance": {"provider_path": "/usr/bin/fixture-reviewer", "provider_version": "1",
                        "provider_digest": lf.DIGEST, "template_digest": lf.DIGEST,
-                       "render_format": "two-layer/2", "managed_hooks_present": None},
+                       "render_format": "two-layer/4", "managed_hooks_present": None},
     })
 
 

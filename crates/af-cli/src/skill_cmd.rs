@@ -322,9 +322,12 @@ fn target(decls: &Decls, wanted: Option<&str>) -> Result<Target, (String, u8)> {
 fn node_finding(t: &Target, node: &str) -> Option<Finding> {
     let mut map = Map::new();
     map.insert(node.to_owned(), json!([]));
-    crate::compose::check_attach(&t.loaded.expanded, &map)
+    // The same angle set `start` checks against (1a: the kit generalist, PR 12).
+    let angles = [crate::review::GENERALIST.to_owned()];
+    crate::compose::check_attach(&t.loaded.expanded, &map, &angles)
         .err()
         .map(|f| Finding {
+            refusal: None,
             code: if f.code == "V26" { "V26" } else { "V25" },
             message: f.message,
         })
@@ -446,6 +449,7 @@ fn staging_verb(verb: &Verb) -> Outcome {
                 let node = node.as_deref().unwrap_or("");
                 match effective(&before, node) {
                     Some(cause) => errors.push(Finding {
+                        refusal: None,
                         code: "V25",
                         message: format!("{subject:?} is already attached to {node:?} ({cause})"),
                     }),
@@ -456,6 +460,7 @@ fn staging_verb(verb: &Verb) -> Outcome {
                 let node = node.as_deref().unwrap_or("");
                 match effective(&before, node) {
                     None => errors.push(Finding {
+                        refusal: None,
                         code: "V25",
                         message: format!(
                             "{subject:?} is not attached to {node:?}; nothing to detach"
@@ -465,6 +470,7 @@ fn staging_verb(verb: &Verb) -> Outcome {
                         let requirer = cause.trim_start_matches("dependency_of:");
                         let locked = before.skills.get(&subject).is_some_and(|s| s.locked);
                         errors.push(Finding {
+                            refusal: None,
                             code: "V25",
                             message: if locked {
                                 format!("{subject:?} is locked by the team (a dependency of a locked skill) and cannot be detached from {node:?}")
@@ -479,11 +485,13 @@ fn staging_verb(verb: &Verb) -> Outcome {
             Verb::Add { path, .. } => {
                 if under_host_root(path) {
                     errors.push(Finding {
+                        refusal: None,
                         code: "V23",
                         message: format!("{path} is under a host skill root: it is not registered in place (copy promotion is 1b)"),
                     });
                 } else if !af_decl::schema::is_name(&subject) {
                     errors.push(Finding {
+                        refusal: None,
                         code: "V28",
                         message: format!(
                             "the directory name {subject:?} is not a skill name ([a-z0-9-]{{1,64}})"
@@ -499,6 +507,7 @@ fn staging_verb(verb: &Verb) -> Outcome {
                                 && let Some(cause) = effective(&before, node)
                             {
                                 errors.push(Finding {
+                                    refusal: None,
                                     code: "V25",
                                     message: format!(
                                         "{subject:?} is already attached to {node:?} ({cause})"
@@ -677,7 +686,7 @@ fn show(name: &str) -> Outcome {
         "path": skill.path,
         "sha256": skill.sha256,
         "bytes": skill.bytes.len(),
-        "inject": skill.inject,
+        "inject": skill.files(),
         "requires_skills": skill.requires,
         "source": skill.source,
         "attached_to": attached,

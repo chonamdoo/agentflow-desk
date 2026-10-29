@@ -431,9 +431,11 @@ def test_detach_of_a_required_dependency_is_refused_with_the_requiring_skill_nam
     assert _codes(refused["errors"]) == ["V25"] and "outer" in refused["errors"][0]["message"]
     gone = _json(_skill(rp, "detach", "outer", "--node", "work"))
     assert gone["resolved"]["after"].get("work", []) == []
-    # A requires_skills cycle is V25.
+    # A requires_skills cycle attaches each name once (§33.9 — merge with main #30: not V25).
     _local(rp, "base", "# base\n", manifest="requires_skills: [outer]\n")
-    _json(_skill(rp, "attach", "middle", "--node", "review"), 2)
+    cyclic = _json(_skill(rp, "attach", "middle", "--node", "review"))
+    review = [s["name"] for s in cyclic["resolved"]["after"]["review"]]
+    assert sorted(review) == ["base", "middle", "outer"] and review[0] == "middle"
 
 
 def test_staged_add_registers_a_path_with_its_content_digest_and_start_refuses_drift(af_bin: Path, tmp_path: Path):
@@ -557,7 +559,7 @@ def test_local_skill_staged_attach_run_reaches_done_with_digest_delivery_and_sta
     assert fixture.decision() == {"decision": "render"}  # verify fail → work again (same family)
     fixture.add(gh.tree(lf.SHA_C), lf.edge_taken(fixture.active(), "exited", "verify", fixture.next_invocation()),
                 gh.verify(lf.SHA_C))
-    assert fixture.decision() == {"decision": "review"}
+    assert fixture.decision() == gh.AT_REVIEW  # PR 12: no pinned reviewer → empty pool
     fixture.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C),
                 gh.integrity(lf.SHA_C))
     assert fixture.decision() == {"decision": "done"}
@@ -619,7 +621,7 @@ def test_lock_covers_a_dependency_the_team_does_not_declare_itself(af_bin: Path,
 
 
 def test_manifest_inject_files_are_pinned_budgeted_and_copied(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 skill-sources r1 §2.8 manifest `inject[]` · §8.1 V24 · PR 16 review: inject 파일 전체가 같은 바이트 집합으로 예산·digest·bundle 사본·pin에 들어간다(조용한 누락 없음)."""
+    """원장 해당 없음 — 설계 skill-sources r1 §2.8 manifest `inject[]` · §8.1 V24 · PR 16 review · §33.9(main #30 inject 모델): inject 파일 전체가 예산에 들고, SKILL.md는 `sha256`·`skill-<name>.md`, 추가 파일은 `inject[{path, sha256, bytes}]`·`skill-<name>.inject-<k>.md`로 하나씩 pin·복사된다(조용한 누락 없음)."""
     rp = sh.setup(af_bin, tmp_path)
     manifest = "inject: [SKILL.md, references/rules.md]\n"
     big = _local(rp, "big-rules", "# small\n", manifest=manifest)
@@ -634,11 +636,14 @@ def test_manifest_inject_files_are_pinned_budgeted_and_copied(af_bin: Path, tmp_
     _json(_skill(rp, "attach", "rules", "--node", "work"))
     body, _ = sh.ok_start(rp)
     pinned = _bundle(rp, body["run"])["skills"]["rules"]
-    whole = b"# rules\nRule one.\n"
-    assert pinned["sha256"] == hashlib.sha256(whole).hexdigest() and pinned["bytes"] == len(whole)
-    assert pinned["inject"] == ["SKILL.md", "references/rules.md"]
+    skill_md, extra = b"# rules\n", b"Rule one.\n"
+    assert pinned["sha256"] == hashlib.sha256(skill_md).hexdigest() and pinned["bytes"] == len(skill_md)
+    assert pinned["inject"] == [{"path": "references/rules.md", "sha256": hashlib.sha256(extra).hexdigest(),
+                                 "bytes": len(extra)}]
     copies = list(rp.common.rglob("skill-rules.md"))
-    assert copies and all(c.read_bytes() == whole for c in copies)
+    assert copies and all(c.read_bytes() == skill_md for c in copies)
+    injected = list(rp.common.rglob("skill-rules.inject-1.md"))
+    assert injected and all(c.read_bytes() == extra for c in injected)
     (rules / "references" / "rules.md").unlink()
     _abort(rp, body["run"])
     assert "V22" in _codes(_check(rp, 2)["errors"])
@@ -709,4 +714,4 @@ def test_a_local_detach_of_a_dependency_only_skill_is_refused_not_silently_reatt
              "detach:\n  core-stage1@1:\n    work: [base]\n")
     checked = _check(rp, 2)
     assert "V25" in _codes(checked["errors"]) and "outer" in json.dumps(checked["errors"])
-    assert sh.refused(sh.start(rp))["refused"] == "declaration"
+    assert sh.refused(sh.start(rp))["refused"] == "skill_dependency"  # §33.9 (merge with main #30)

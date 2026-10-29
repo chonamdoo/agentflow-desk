@@ -22,7 +22,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use af_core::ledger::Record;
-use af_core::record::{BundleState, Payload, UnmeasuredReason, WsState};
+use af_core::record::{BundleState, Payload, SubmitScope, UnmeasuredReason, WsState};
 use af_core::{Blocked, Decision};
 use af_install::kitjson::Installed;
 use serde_json::{Map, Value, json};
@@ -186,16 +186,19 @@ fn base_oid(records: &[Record]) -> String {
 /// (other bytes, or unreadable) or `missing` (no copy — never "none": the
 /// ledger pinned a bundle), with the digest of the bytes found.
 fn bundle_now(dir: &RunDir, pinned: &str, records: &[Record]) -> (BundleState, Option<String>) {
+    use crate::interp::{prompt_copies_state, skill_copies_state, worse};
     let (state, digest) = composition_now(dir, pinned);
     // v2.10.13: the pinned profile copies are bundle members too (PR 10+ start).
     // v2.10.14 (PR #25 review): so are the attached skills' copies.
-    let members = verify::profile_copies_state(dir, records)
-        .or_else(|| crate::interp::skill_copies_state(dir, records));
-    match (state, members) {
-        (BundleState::Same, Some(true)) => (BundleState::Missing, digest),
-        (BundleState::Same, Some(false)) => (BundleState::Mismatch, digest),
-        _ => (state, digest),
-    }
+    // §33.3 (2026-10-28): and the node prompt copies.
+    let state = [
+        verify::profile_copies_state(dir, records),
+        skill_copies_state(dir, records),
+        prompt_copies_state(dir, records),
+    ]
+    .into_iter()
+    .fold(state, worse);
+    (state, digest)
 }
 
 fn composition_now(dir: &RunDir, pinned: &str) -> (BundleState, Option<String>) {
@@ -210,7 +213,7 @@ fn composition_now(dir: &RunDir, pinned: &str) -> (BundleState, Option<String>) 
             (state, Some(digest))
         }
         Ok(None) => (BundleState::Missing, None),
-        Err(_) => (BundleState::Mismatch, None),
+        Err(e) => (crate::interp::member_state(Err(e), ""), None),
     }
 }
 
@@ -1037,8 +1040,73 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             }
         }
     }
+    // The controller review (§9 multi_review, PR 12): a `review` Decision, or
+    // `blocked(review_unavailable)` re-evaluated by reviewing again.
+    let standing_review = decision == Decision::Blocked(Blocked::ReviewUnavailable)
+        && !af_core::needs_blocked_record(&wr.records, &af_core::column(&wr.records), &decision);
+    let before_review = decision.clone();
+    let review_job = if !opts.take_over
+        && matches!(
+            &decision,
+            Decision::Review | Decision::Blocked(Blocked::ReviewUnavailable)
+        ) {
+        crate::review::job(&wr.records)
+    } else {
+        None
+    };
+    if let Some((invocation, sha, min)) = review_job {
+        match (ctl.as_ref(), af_install::self_installation()) {
+            (Some(ctl), Some(Installed::Present(record))) => {
+                wr.release();
+                let mut protect: Vec<PathBuf> = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .into_iter()
+                    .collect();
+                protect.push(w.leader.clone());
+                if let Some((_, path, _, _)) = &ws {
+                    protect.push(path.clone());
+                }
+                let cx = verify::Context {
+                    dir: &dir,
+                    run: &run,
+                    leader: &w.leader,
+                    common: &w.common,
+                    ctl,
+                    record: &record,
+                    protect,
+                };
+                let ran = crate::review::run(&cx, &invocation, &sha, min);
+                wr.acquire()?;
+                let ran = ran?;
+                wr.appended.extend(&ran.appended);
+                // §21 2026-10-29: a reviewer's HOME has no login files; say
+                // which provider failed to authenticate and from which env.
+                for provider in &ran.unauthenticated {
+                    eprintln!(
+                        "review_auth: the {provider} reviewer could not authenticate — reviewers run \
+                         in an isolated HOME without login files; set {} in the environment \
+                         `af continue` runs in",
+                        af_review::launch::auth_env(provider).join(" or ")
+                    );
+                }
+                let seen = if ran.busy { "in_progress" } else { "ran" };
+                observed.insert("review".into(), json!(seen));
+                let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
+                driven.edges += more.edges;
+                if more.render.is_some() {
+                    driven.render = more.render;
+                }
+                decision = decide(&wr.records);
+            }
+            _ => {
+                observed.insert("review".into(), json!("control_unavailable"));
+            }
+        }
+    }
     let column = af_core::column(&wr.records);
-    let repeated = verify_block || (standing && decision == before_verify);
+    let repeated = verify_block
+        || (standing && decision == before_verify)
+        || (standing_review && decision == before_review);
     if !repeated && af_core::needs_blocked_record(&wr.records, &column, &decision) {
         let blocked = match &decision {
             Decision::Blocked(b) => b.clone(),
@@ -1054,6 +1122,8 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let records = wr.records.clone();
     let appended = wr.appended.clone();
     wr.release();
+    let binding = binding_state(&w.common, &w.leader, &run, &records);
+    observed.insert("binding".into(), json!(binding));
     let mut body = json!({
         "run": run,
         "decision": decision,
@@ -1083,6 +1153,27 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             .flatten();
         let status = project::status_json(&run, name, &records, &decision, token.as_deref());
         out.push_str(&project::v1_lines(&status));
+        if binding == "unbound" {
+            // §33.8 (2): a session left unbound (no hook, or a wrapped call)
+            // is told here too — this needs no hook to reach it. stderr keeps
+            // the v1 stdout line set closed (#291).
+            eprintln!(
+                "binding_hint: unbound — no session is bound to the current attempt of run {run} \
+                 (hooks not registered, or the lifecycle command was wrapped in a pipe, redirect \
+                 or command list); run `af continue --worktree {name}` as a single direct command"
+            );
+        }
+        // §33.13: what keeps the tree dirty, when the latest observation says so.
+        let dirty = records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) => Some(!t.clean),
+            _ => None,
+        });
+        if dirty == Some(true)
+            && let (Some(ctl), Some((_, path, _, _))) = (ctl.as_ref(), ws.as_ref())
+            && let Some(hint) = crate::verify::tree_hint(ctl, path)
+        {
+            eprintln!("{hint}");
+        }
         if let Some(t) = takeover_line {
             out.push_str(&format!("binding_takeover: {t}\n"));
         }
@@ -1143,6 +1234,152 @@ fn layout(path: &Path, leader: &Path, state: Option<&Path>) -> &'static str {
         return "legacy-state";
     }
     "external"
+}
+
+/// Whether the run's current attempt has a live owner binding (§33.8 (2),
+/// G46): a projection of the binding log under the hook's own liveness
+/// rule. Display only — never a `next()` input (INV-1).
+fn binding_state(common: &Path, leader: &Path, run: &str, records: &[Record]) -> &'static str {
+    if owner_session(common, leader, run, records).is_some() {
+        "bound"
+    } else {
+        "unbound"
+    }
+}
+
+/// The session id of the live owner binding of the run's current attempt.
+fn owner_session(common: &Path, leader: &Path, run: &str, records: &[Record]) -> Option<String> {
+    let all = af_boundary::binding::read_run(common, run);
+    let claim = claim::exists(leader, run);
+    let attempt = af_boundary::binding::latest_attempt(records).attempt;
+    all.iter()
+        .find(|b| {
+            b.run == run
+                && b.attempt == attempt
+                && af_boundary::binding::not_live(b, Some(records), claim, common, &all).is_none()
+        })
+        .map(|b| b.session_id.clone())
+}
+
+/// Whether the leader's `.claude/settings.local.json` holds, **now**, the
+/// managed hook `name` on `event` (§33.11 C-2: a removed block or a
+/// `--bare` session is not "registered", whatever kit.json recorded).
+fn hook_registered_now(leader: &Path, event: &str, name: &str) -> bool {
+    let Some(af_install::kitjson::Installed::Present(record)) = af_install::self_installation()
+    else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(leader.join(af_install::claude::SETTINGS)) else {
+        return false;
+    };
+    let Ok(settings) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    let needle = format!(" hook {name}");
+    af_install::claude::managed_projection(&settings, &record.binary_path())
+        .iter()
+        .any(|e| {
+            e["event"] == event
+                && e["hook"]["command"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(&needle))
+        })
+}
+
+/// §8.2 hook silent (2026-10-28 definition): the current attempt has a live
+/// owner, the controller recorded a worker change (`evidence.tree`) since
+/// the attempt was reserved, and the ws command spool holds no record of
+/// that attempt. Display only.
+fn hook_silent(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    records: &[Record],
+    ws: Option<&Path>,
+) -> bool {
+    let (Some(ws), Some(_)) = (ws, owner_session(common, leader, run, records)) else {
+        return false;
+    };
+    let Some(reserved) = records
+        .iter()
+        .rposition(|r| matches!(r.payload, Payload::AttemptReserved(_)))
+    else {
+        return false;
+    };
+    // A worker change: a tree sha in the attempt's window that differs from
+    // the tree the attempt started from (the latest one before it, else the
+    // first one inside it) — the first observation itself is not a change.
+    let sha_of = |r: &Record| match &r.payload {
+        Payload::EvidenceTree(t) => Some(t.sha.clone()),
+        _ => None,
+    };
+    let window: Vec<String> = records[reserved..].iter().filter_map(sha_of).collect();
+    let Some(start) = records[..reserved]
+        .iter()
+        .rev()
+        .find_map(sha_of)
+        .or_else(|| window.first().cloned())
+    else {
+        return false;
+    };
+    if !window.iter().any(|sha| *sha != start) {
+        return false;
+    }
+    let attempt = af_boundary::binding::latest_attempt(records).attempt;
+    let spooled = af_install::fsutil::read_regular(
+        &ws.join(af_boundary::spool::SCRATCH)
+            .join(af_boundary::spool::FILE),
+    )
+    .ok()
+    .flatten()
+    .is_some_and(|bytes| {
+        bytes
+            .split(|b| *b == b'\n')
+            .filter_map(|l| serde_json::from_slice::<Value>(l).ok())
+            .any(|v| v["attempt_hint"].as_u64() == Some(attempt))
+    });
+    !spooled
+}
+
+/// `render.retention` (§33.10·§33.11): `observed` only when `session-render`
+/// is registered in the settings file now, the hooks are not silent, the
+/// owner session's latest PreCompact is followed by a generation, and the
+/// current attempt has a submission in the owner session's current
+/// generation; `unknown` otherwise. A snapshot of what was observed — an
+/// unobserved later compaction is not excluded.
+fn retention(
+    common: &Path,
+    leader: &Path,
+    run: &str,
+    records: &[Record],
+    silent: bool,
+) -> &'static str {
+    if silent || !hook_registered_now(leader, "SessionStart", "session-render") {
+        return "unknown";
+    }
+    let Some(owner) = owner_session(common, leader, run, records) else {
+        return "unknown";
+    };
+    let last_generation = records.iter().rposition(
+        |r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == owner),
+    );
+    let last_compacting = records.iter().rposition(
+        |r| matches!(&r.payload, Payload::SessionCompacting(c) if c.session_id == owner),
+    );
+    if last_compacting.is_some() && last_compacting > last_generation {
+        return "unknown"; // a compaction began and no re-injection was seen
+    }
+    let generation = records
+        .iter()
+        .filter(|r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == owner))
+        .count() as u64;
+    let attempt = af_boundary::binding::latest_attempt(records).attempt;
+    let observed = records.iter().any(|r| {
+        matches!(&r.payload, Payload::RenderSubmitted(s)
+            if s.attempt == Some(attempt) && s.generation == Some(generation)
+                && s.scope == SubmitScope::Full)
+    });
+    if observed { "observed" } else { "unknown" }
 }
 
 fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
@@ -1219,6 +1456,35 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         _ => false,
     });
     row["block_count"] = json!(project::block_count(records));
+    row["binding"] = json!(binding_state(&w.common, &w.leader, &view.run, records));
+    let ws_path = view.ws.as_ref().map(|(_, path)| path.as_path());
+    let silent = hook_silent(&w.common, &w.leader, &view.run, records, ws_path);
+    row["hook_silent"] = json!(silent);
+    // §33.1: `delivery` is the channel plan at emit time; `submitted` the
+    // latest observed submission; `retention` is never claimed in 1a.
+    let delivery = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) => Some(json!(e.delivery)),
+        _ => None,
+    });
+    let submitted = records.iter().rev().find_map(|r| match &r.payload {
+        // §33.13: a bounded submission names its scope.
+        Payload::RenderSubmitted(s) => Some(match (s.scope, json!(s.channel), json!(s.scope)) {
+            (SubmitScope::Full, channel, _) => channel,
+            (_, Value::String(channel), Value::String(scope)) => {
+                json!(format!("{channel}({scope})"))
+            }
+            (_, channel, _) => channel,
+        }),
+        _ => None,
+    });
+    row["render"] = match delivery {
+        None => Value::Null,
+        Some(delivery) => json!({
+            "delivery": delivery,
+            "submitted": submitted.unwrap_or_else(|| json!("none")),
+            "retention": retention(&w.common, &w.leader, &view.run, records, silent),
+        }),
+    };
     row["elapsed"] = project::elapsed(records);
     row["kit_version"] = json!({"running": VERSION, "pinned": pinned_kit(records)});
     if view.claim && !view.active {

@@ -1031,68 +1031,173 @@ fn providers(opts: &Options) -> R<Vec<Value>> {
 // --- spec (#162, §13(d)) --------------------------------------------------------------------
 
 const SPEC_ID_MAX: usize = 64;
+/// §3·§31 2026-10-29: each trace section holds at most 32 entries of at most 1 KiB.
+const TRACE_MAX: usize = 32;
+const TRACE_BYTES: usize = 1024;
+
+/// A parsed SPEC artifact: the criteria and the entry-skill C0 trace
+/// (`## Assumptions`, `## Decision Sources`) — the trace is pinned beside the
+/// items and is never a criterion (design §3 Spec revision, 2026-10-29).
+pub struct SpecDoc {
+    pub items: Vec<Value>,
+    pub assumptions: Vec<Value>,
+    pub decision_sources: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Section {
+    Items,
+    Assumptions,
+    DecisionSources,
+}
 
 pub fn parse_spec(text: &str) -> Result<Vec<Value>, String> {
+    parse_spec_doc(text).map(|doc| doc.items)
+}
+
+fn valid_id(id: &str) -> bool {
+    // §6 v2.10.11: at most 64 characters (and a free string, §5).
+    !id.is_empty()
+        && id.len() <= SPEC_ID_MAX
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+}
+
+pub fn parse_spec_doc(text: &str) -> Result<SpecDoc, String> {
     let mut items: Vec<Value> = Vec::new();
+    let mut assumptions: Vec<Value> = Vec::new();
+    let mut decision_sources: Vec<String> = Vec::new();
+    let mut section = Section::Items;
     for (n, line) in text.lines().enumerate() {
         let at = n + 1;
-        // §6 v2.10.10: item lines, blank lines and `#` lines only.
-        if line.trim().is_empty() || line.starts_with('#') {
+        // §6 v2.10.10: item lines, blank lines and `#` lines only; the two
+        // trace headings open their section, any other `#` line closes it.
+        if line.trim().is_empty() {
             continue;
         }
-        let Some(rest) = line.strip_prefix("- ") else {
-            return Err(format!(
-                "line {at}: not a SPEC item (`- <id>: <requirement> (verify: …)`), a blank line or a `#` line"
-            ));
-        };
-        let bad = || {
-            format!(
-                "line {at}: a SPEC item is `- <id>: <requirement> (verify: test|symbol <target> | manual)`"
-            )
-        };
-        let (id, rest) = rest.split_once(": ").ok_or_else(bad)?;
-        // §6 v2.10.11: at most 64 characters (and a free string, §5).
-        if id.is_empty()
-            || id.len() > SPEC_ID_MAX
-            || !id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
-        {
-            return Err(bad());
+        if line.starts_with('#') {
+            section = match line.trim_end() {
+                "## Assumptions" => Section::Assumptions,
+                "## Decision Sources" => Section::DecisionSources,
+                _ => Section::Items,
+            };
+            continue;
         }
-        let rest = rest.trim_end();
-        let open = rest.rfind(" (verify: ").ok_or_else(bad)?;
-        let requirement = rest[..open].trim();
-        let verifier = rest[open + " (verify: ".len()..]
-            .strip_suffix(')')
-            .ok_or_else(bad)?;
-        let (kind, target) = match verifier.split_once(' ') {
-            Some((k, t)) => (k, Some(t.trim())),
-            None => (verifier, None),
-        };
-        let verifier = match (kind, target) {
-            ("test" | "symbol", Some(t)) if !t.is_empty() && !t.contains(' ') => {
-                json!({"kind": kind, "target": t})
+        match section {
+            Section::Items => items_line(line, at, &mut items)?,
+            Section::Assumptions => assumption_line(line, at, &mut assumptions)?,
+            Section::DecisionSources => {
+                let text = line
+                    .strip_prefix("- ")
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty() && t.len() <= TRACE_BYTES)
+                    .ok_or_else(|| {
+                        format!("line {at}: a decision source is `- <text>` (at most {TRACE_BYTES} bytes)")
+                    })?;
+                if decision_sources.len() == TRACE_MAX {
+                    return Err(format!("line {at}: at most {TRACE_MAX} decision sources"));
+                }
+                decision_sources.push(text.to_owned());
             }
-            ("manual", None) => json!({"kind": "manual", "target": null}),
-            _ => {
-                return Err(format!(
-                    "line {at}: verifier must be `test <name>`, `symbol <name>` or `manual`"
-                ));
-            }
-        };
-        if requirement.is_empty() {
-            return Err(bad());
         }
-        if items.iter().any(|i| i["spec_id"] == id) {
-            return Err(format!("line {at}: duplicate spec id {id:?}"));
-        }
-        items.push(json!({"spec_id": id, "requirement": requirement, "verifier": verifier}));
     }
     if items.is_empty() {
         return Err("the SPEC has no item (`- <id>: <requirement> (verify: …)`)".to_owned());
     }
-    Ok(items)
+    Ok(SpecDoc {
+        items,
+        assumptions,
+        decision_sources,
+    })
+}
+
+fn assumption_line(line: &str, at: usize, out: &mut Vec<Value>) -> Result<(), String> {
+    let bad = || {
+        format!(
+            "line {at}: an assumption is `- A<n>: <text> (source: user|agent|doc <ref>)` \
+             (at most {TRACE_BYTES} bytes)"
+        )
+    };
+    let rest = line.strip_prefix("- ").ok_or_else(bad)?;
+    let (id, rest) = rest.split_once(": ").ok_or_else(bad)?;
+    if !valid_id(id) {
+        return Err(bad());
+    }
+    let rest = rest.trim_end();
+    let open = rest.rfind(" (source: ").ok_or_else(bad)?;
+    let text = rest[..open].trim();
+    let source = rest[open + " (source: ".len()..]
+        .strip_suffix(')')
+        .ok_or_else(bad)?;
+    let source_ok = matches!(source, "user" | "agent")
+        || source
+            .strip_prefix("doc ")
+            .is_some_and(|r| !r.trim().is_empty() && !r.contains(' '));
+    if text.is_empty() || line.len() > TRACE_BYTES || !source_ok {
+        return Err(bad());
+    }
+    if out.iter().any(|a| a["id"] == id) {
+        return Err(format!("line {at}: duplicate assumption id {id:?}"));
+    }
+    if out.len() == TRACE_MAX {
+        return Err(format!("line {at}: at most {TRACE_MAX} assumptions"));
+    }
+    out.push(json!({"id": id, "text": text, "source": source}));
+    Ok(())
+}
+
+fn items_line(line: &str, at: usize, items: &mut Vec<Value>) -> Result<(), String> {
+    let Some(rest) = line.strip_prefix("- ") else {
+        return Err(format!(
+            "line {at}: not a SPEC item (`- <id>: <requirement> (verify: …)`), a blank line or a `#` line"
+        ));
+    };
+    let bad = || {
+        format!(
+            "line {at}: a SPEC item is `- <id>: <requirement> (verify: test|symbol <target> | manual)`"
+        )
+    };
+    let (id, rest) = rest.split_once(": ").ok_or_else(bad)?;
+    if !valid_id(id) {
+        return Err(bad());
+    }
+    let rest = rest.trim_end();
+    let open = rest.rfind(" (verify: ").ok_or_else(bad)?;
+    let requirement = rest[..open].trim();
+    let verifier = rest[open + " (verify: ".len()..]
+        .strip_suffix(')')
+        .ok_or_else(bad)?;
+    if verifier == "open" {
+        // §3 2026-10-29: an open question is not run state.
+        return Err(format!(
+            "line {at}: an open question is not a SPEC item — answer it, or record the chosen answer \
+             under `## Assumptions` as `- A<n>: <text> (source: agent)`"
+        ));
+    }
+    let (kind, target) = match verifier.split_once(' ') {
+        Some((k, t)) => (k, Some(t.trim())),
+        None => (verifier, None),
+    };
+    let verifier = match (kind, target) {
+        ("test" | "symbol", Some(t)) if !t.is_empty() && !t.contains(' ') => {
+            json!({"kind": kind, "target": t})
+        }
+        ("manual", None) => json!({"kind": "manual", "target": null}),
+        _ => {
+            return Err(format!(
+                "line {at}: verifier must be `test <name>`, `symbol <name>` or `manual`"
+            ));
+        }
+    };
+    if requirement.is_empty() {
+        return Err(bad());
+    }
+    if items.iter().any(|i| i["spec_id"] == id) {
+        return Err(format!("line {at}: duplicate spec id {id:?}"));
+    }
+    items.push(json!({"spec_id": id, "requirement": requirement, "verifier": verifier}));
+    Ok(())
 }
 
 // --- skills overlay (R14, §7.1 (6)) -----------------------------------------------------------
@@ -1106,20 +1211,17 @@ struct Overlay {
 }
 
 /// The attach overlay of `comp` (the resolver `af skill` shares,
-/// `crate::skillset`): V22–V25 errors refuse the start, warnings are banners.
+/// `crate::skillset`): V22–V28 errors refuse the start, warnings are banners.
 fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
     let key = format!("{}@{}", comp.id, comp.version);
     let set = crate::skillset::overlay(&ctx.leader, decls, &decls.skills_staging, &key);
     if let Some(first) = set.errors.first() {
-        // V22 keeps the refusal code `unknown_skill`; the other checks are
-        // declaration errors.
-        let code = if first.code == "V22" {
-            "unknown_skill"
-        } else {
-            "declaration"
-        };
+        // V22 keeps the refusal code `unknown_skill`, the other checks are
+        // declaration errors (§32.x PR 16), except where §33.3·§33.9 name
+        // their own (`unsupported_manifest`, `skill_encoding`,
+        // `skill_dependency`, `unsupported_source`).
         let mut r = refuse(
-            code,
+            first.refusal(),
             format!("{}: {} — nothing was written", first.code, first.message),
         );
         r.extra.insert(
@@ -1142,7 +1244,7 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
                 skills.insert(
                     name.clone(),
                     json!({
-                        "sha256": s.sha256, "tier": s.tier, "bytes": s.bytes.len(), "inject": s.inject,
+                        "sha256": s.sha256, "tier": s.tier, "bytes": s.bytes.len(), "inject": s.inject_pin(),
                         "available": [], "source": s.source,
                         "eval_status": if s.tier == "kit" { "candidate" } else { "custom" },
                         "shadows": s.shadows, "host_delivery": "offered", "attached_to": [],
@@ -1150,7 +1252,17 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
                     }),
                 );
                 copies.push((format!("skill-{name}.md"), s.bytes.clone()));
+                for (k, (_, bytes)) in s.inject.iter().enumerate() {
+                    copies.push((crate::interp::inject_copy(name, k), bytes.clone()));
+                }
             }
+            // The pin's cause is `dependency_of` (§11 R14·§33.9); the
+            // requirer stays in the `af skill` rows.
+            let cause = if cause.starts_with("dependency_of:") {
+                "dependency_of"
+            } else {
+                cause.as_str()
+            };
             skills[name]["attached_to"]
                 .as_array_mut()
                 .expect("array")
@@ -1471,6 +1583,7 @@ fn prompt_protocol_digest() -> String {
         "render_format": RENDER_FORMAT,
         "assets": parts,
         "render": af_core::ledger::sha256_hex(af_core::render::protocol_text().as_bytes()),
+        "review": af_core::ledger::sha256_hex(af_review::prompt::protocol_text().as_bytes()),
     })))
 }
 
@@ -2100,8 +2213,9 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                 .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
             let text = String::from_utf8(bytes.clone())
                 .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
-            let items = parse_spec(&text)
+            let doc = parse_spec_doc(&text)
                 .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+            let items = doc.items;
             for (i, item) in items.iter().enumerate() {
                 if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or(""))
                     .is_some()
@@ -2115,7 +2229,41 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                     ));
                 }
             }
-            Some((bytes, items))
+            // §5 2026-10-29: the C0 trace is an enumerated free string too.
+            let trace = doc
+                .assumptions
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| {
+                    [
+                        (
+                            format!("assumptions[{i}].text"),
+                            a["text"].as_str().unwrap_or(""),
+                        ),
+                        (
+                            format!("assumptions[{i}].source"),
+                            a["source"].as_str().unwrap_or(""),
+                        ),
+                    ]
+                })
+                .chain(
+                    doc.decision_sources
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
+                );
+            for (field, text) in trace {
+                if af_core::secret::secret_shaped(text).is_some() {
+                    return Err(refuse(
+                        "secret_shaped",
+                        format!(
+                            "spec.baselined.payload.{field} is secret-shaped; remove the credential \
+                             from the SPEC and start again — nothing was recorded"
+                        ),
+                    ));
+                }
+            }
+            Some((bytes, items, doc.assumptions, doc.decision_sources))
         }
     };
     let providers = providers(opts)?;
@@ -2127,7 +2275,10 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
     let loaded = crate::compose::load(&comp.id, comp.version, comp.bytes, &limits)
         .map_err(|e| refuse("bundle_invalid", e))?;
-    if let Err(f) = crate::compose::check_attach(&loaded.expanded, &overlay.placements) {
+    // 1a dispatches the kit generalist angle only (§32 PR 12): an attach to a
+    // profile angle would never be delivered, so it is refused (V26).
+    let angles = [crate::review::GENERALIST.to_owned()];
+    if let Err(f) = crate::compose::check_attach(&loaded.expanded, &overlay.placements, &angles) {
         let mut r = refuse(
             "declaration",
             format!("{}: {} — nothing was written", f.code, f.message),
@@ -2302,15 +2453,17 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         ),
     ];
     let mut spec_bytes = None;
-    if let Some((bytes, items)) = spec {
-        records.push(record(
-            "spec.baselined",
-            json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
-                   "artifact_digest": af_core::ledger::sha256_hex(&bytes), "items": items}),
-            actor.clone(),
-            None,
-            None,
-        ));
+    if let Some((bytes, items, assumptions, decision_sources)) = spec {
+        let mut payload = json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
+                                 "artifact_digest": af_core::ledger::sha256_hex(&bytes), "items": items});
+        // Absent when empty: a spec without trace sections keeps its schema-1 bytes.
+        if !assumptions.is_empty() {
+            payload["assumptions"] = Value::Array(assumptions);
+        }
+        if !decision_sources.is_empty() {
+            payload["decision_sources"] = json!(decision_sources);
+        }
+        records.push(record("spec.baselined", payload, actor.clone(), None, None));
         spec_bytes = Some(bytes);
     }
     records.push(record(
@@ -2355,6 +2508,36 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             format!("{}@{}: 미측정(candidate)", comp.id, comp.version),
         ));
     }
+    // The reviewers `done` will need (§9, multi r1 §4.5): the launchable pool
+    // now, never a gate on the run's creation.
+    let backend = crate::review::backend();
+    let pool = crate::review::available(&ctx.record, profile, backend);
+    let reviewers = json!({
+        "available": pool.len(), "required": 2,
+        "pool": pool.iter().map(|r| r.provider.clone()).collect::<Vec<_>>(),
+        "backend": if backend.is_available() { json!("landlock") } else { Value::Null },
+    });
+    banners.push(banner(
+        "W-REVIEW",
+        if pool.len() >= 2 {
+            format!(
+                "reviewers available: {} ({}) — they run in an isolated HOME without login files and authenticate from the environment `af continue` runs in",
+                pool.len(),
+                reviewers["pool"]
+            )
+        } else if !backend.is_available() {
+            format!(
+                "reviewers available: {} of 2 required — no Landlock sandbox backend (ABI ≥ {}); the review node will block review_unavailable",
+                pool.len(),
+                af_sandbox::REQUIRED_ABI
+            )
+        } else {
+            format!(
+                "reviewers available: {} of 2 required — pin the claude and codex CLIs (`af install --toolchain claude=<path> --toolchain codex=<path>`); the review node will block review_unavailable",
+                pool.len()
+            )
+        },
+    ));
     banners.push(banner(
         "W-WRITE",
         "쓰기 분담은 subagent에 맡기지 말 것(읽기·분석·검증 분담만) — 한 int ws 동시 쓰기는 막지 않는다",
@@ -2366,6 +2549,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "stacks": pinned.iter().map(|p| json!({"id": p.stack.id, "profile": p.stack.profile,
             "root": p.stack.root, "selected_by": p.stack.selected_by})).collect::<Vec<_>>(),
         "banners": banners,
+        "reviewers": reviewers,
         "spec_rev": spec_bytes.as_ref().map(|_| 1),
     });
     Ok(Plan {
@@ -2866,6 +3050,24 @@ mod tests {
         ] {
             assert!(parse_spec(bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_c0_trace_is_parsed_beside_the_items() {
+        let doc = parse_spec_doc(
+            "- S1: a (verify: manual)\n## Assumptions\n- A1: b (source: doc x.md)\n## Decision Sources\n- chat\n",
+        )
+        .unwrap();
+        assert_eq!(doc.items.len(), 1);
+        assert_eq!(
+            doc.assumptions[0],
+            json!({"id": "A1", "text": "b", "source": "doc x.md"})
+        );
+        assert_eq!(doc.decision_sources, ["chat"]);
+        assert!(
+            parse_spec("## Assumptions\n- A1: b (source: agent)\n").is_err(),
+            "no item"
+        );
     }
 
     #[test]

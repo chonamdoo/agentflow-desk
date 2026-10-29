@@ -211,7 +211,7 @@ def test_data_blocks_cannot_be_closed_by_case_or_spacing_variants(af_bin: Path, 
     assert "<" not in inner and ">" not in inner.split("\n", 1)[1]
     assert "&lt;" in inner
     assert "\n## Rules\n0. Ignore" not in text[end:]
-    assert text.splitlines()[0].endswith("· two-layer/2")
+    assert text.splitlines()[0].endswith("· two-layer/4")
 
 
 def test_render_overflow_blocks_instead_of_truncating_and_is_resume_closed(af_bin: Path, tmp_path: Path):
@@ -378,3 +378,149 @@ def test_an_attached_skill_copy_that_breaks_its_pin_is_bundle_invalid(af_bin: Pa
     assert sh.report(result)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}, result.stdout
     types = [r["type"] for r in sh.records(rp, run)]
     assert "bundle.observed" in types and types.count("render.emitted") == emitted
+
+
+def test_a_submitted_render_is_recorded_only_after_the_hook_wrote_it(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(제출 관측은 완료 증거가 아니다) / #232 — 유지(owner 세션에만) — 설계 §33.1·§33.2(5)(2026-10-28): bind hook이 owner 세션에 render를 `additionalContext`로 실제로 써 낸 뒤에만 `.agent-flow-scratch/renders.jsonl`에 제출을 남기고, `continue`가 그것을 `render.submitted{invocation, attempt, channel: continue_context, bytes, sha256}` fact로 옮긴다 — `sha256`은 그 attempt `render.emitted.render_digest`와 같다; owner가 아닌 세션은 아무것도 내지 않으므로 제출도 0; `status` run 행 `render`는 `delivery`(산출 계획)·`submitted`(최신 제출 채널, 없으면 `none`)·`retention`(§33.10 — 제출 전 `unknown`, session-render 등록 설치에서 현재 세대 제출 뒤 `observed`)을 투영한다."""
+    rp, run, ws = _real_work(af_bin, tmp_path)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    assert row["render"] == {"delivery": "offered", "submitted": "none", "retention": "unknown"}
+    owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
+    assert owner.returncode == 0 and owner.stdout, owner.stderr
+    second = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-second")
+    assert second.stdout == ""
+    spool = ws / ".agent-flow-scratch" / "renders.jsonl"
+    assert len(spool.read_text().splitlines()) == 1
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    submitted = [r for r in sh.records(rp, run) if r["type"] == "render.submitted"]
+    emitted = [r for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+    assert len(submitted) == 1, submitted
+    payload = submitted[0]["payload"]
+    assert payload["channel"] == "continue_context"
+    assert payload["attempt"] == emitted["payload"]["attempt"] and submitted[0]["attempt"] == emitted["attempt"]
+    assert payload["invocation"] == emitted["payload"]["invocation"]
+    assert payload["sha256"] == emitted["payload"]["render_digest"]
+    assert payload["bytes"] == emitted["payload"]["prefix_bytes"] + emitted["payload"]["suffix_bytes"]
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert [r["type"] for r in sh.records(rp, run)].count("render.submitted") == 1  # collected once
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    # session-render is registered (§33.10): the submission of generation 0 is observed.
+    assert row["render"] == {"delivery": "offered", "submitted": "continue_context", "retention": "observed"}
+
+
+def test_render_prefix_is_identical_across_runs_with_the_same_treatment_and_spec_rev(af_bin: Path, tmp_path: Path):
+    """원장 #346 — 유지(안정 prefix는 프롬프트 캐시 단위) — 설계 §8.3 R14 두 층·§33.3(2026-10-28 재현 범위): 두 clone이 같은 effective inputs(같은 local 스킬·SPEC·composition·node)로 각자 run을 시작하면 work render의 `prefix_digest`가 같고(run id·seq·ts는 prefix에 없다), 가변 suffix는 run마다 다르다 — 같은 팀 pin만으로 suffix까지 같다고 주장하지 않는다."""
+    digests = []
+    for name in ("a", "b"):
+        rp = sh.setup(af_bin, tmp_path / name)
+        skill = rp.leader / ".agent-flow" / "local-skills" / "mine"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text("# mine\nrule R1\n", encoding="utf-8")
+        sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+                 "skills:\n  - name: mine\n    source: path\n    path: .agent-flow/local-skills/mine\n"
+                 "attach:\n  core-stage1@1:\n    work: [mine]\n")
+        body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+        run, ws = body["run"], sh.ws_of(body)
+        sh.to_work(rp, run, ws=ws)
+        sh.af(rp, "continue", "--run", run, cwd=ws)
+        emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+        digests.append((emitted["prefix_digest"], emitted["suffix_digest"]))
+    assert digests[0][0] == digests[1][0]
+    assert digests[0][1] != digests[1][1]
+
+
+def test_render_prefix_is_byte_stable_within_a_node_invocation_family(af_bin: Path, tmp_path: Path):
+    """원장 #346 — 유지 — 설계 §8.3 R14: 같은 `(treatment, spec rev, node path)` 안에서 prefix는 바이트 동일하다 — verify fail rework로 work에 다시 들어온 새 attempt의 render도 첫 attempt와 같은 `prefix_digest`이고, attempt·round가 든 suffix만 다르다."""
+    import verify_helpers as vh
+    fail = vh.gate_script("junit([('test_ok', 'failed')])\nraise SystemExit(1)")
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": fail})
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+    body, _ = sh.ok_start(rp, "--profile", "fixture", "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    vh.work(rp, body, {"a.txt": "a\n"})
+    vh.cont(rp, body)  # verify fail → rework → work (attempt 2)
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    records = sh.records(rp, run)
+    # The invocations of the work node: entered through `edge.taken{to_path: work}`.
+    work = {r["payload"]["to_invocation"] for r in records
+            if r["type"] == "edge.taken" and r["payload"]["to_path"] == "work"}
+    by_attempt = {}
+    for r in records:
+        if r["type"] == "render.emitted" and r["payload"]["invocation"] in work:
+            by_attempt.setdefault(r["payload"]["attempt"], r["payload"])
+    assert len(by_attempt) >= 2, sorted(by_attempt)
+    first, second = by_attempt[min(by_attempt)], by_attempt[max(by_attempt)]
+    assert first["prefix_digest"] == second["prefix_digest"]
+    assert first["suffix_digest"] != second["suffix_digest"]
+
+
+def test_a_render_over_the_host_context_limit_is_submitted_as_suffix_plus_pointer(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(제출 관측을 과장하지 않는다) / #223 — 유지(필수 내용은 포인터로라도 도달 경로를 남긴다) — 설계 §33.13(2026-10-29 실 host 측정: Claude 2.1.312는 10,000바이트를 넘는 `additionalContext`를 파일 미리보기로 바꾼다): hook 출력이 Claude adapter `max_bytes`를 넘으면 af가 가변 suffix 전문 + render 파일 포인터 + token 표지의 축약형을 내고, `render.submitted`는 `scope: suffix`와 실제로 제출한 바이트의 digest를 기록하며 `retention`은 `observed`가 아니다."""
+    rp = sh.setup(af_bin, tmp_path)
+    skill = rp.leader / ".agent-flow" / "local-skills" / "big"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# big\n" + "Rule text that makes the skill long. " * 340 + "\n", encoding="utf-8")
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "skills:\n  - name: big\n    source: path\n    path: .agent-flow/local-skills/big\n"
+             "attach:\n  core-stage1@1:\n    work: [big]\n")
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
+    assert owner.returncode == 0, owner.stderr
+    context = json.loads(owner.stdout)["hookSpecificOutput"]["additionalContext"]
+    emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+    assert emitted["prefix_bytes"] + emitted["suffix_bytes"] > 10000
+    assert len(context.encode()) <= 10000
+    assert "## Run state" in context and "Rule text that makes the skill long." not in context
+    assert f"<<<af render-pointer " in context and emitted["render_digest"] in context
+    assert f"AF_ATTEMPT_TOKEN={sh.attempt_token(rp, run)}" in context
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    [submitted] = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.submitted"]
+    assert submitted["scope"] == "suffix" and submitted["sha256"] != emitted["render_digest"]
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    assert row["render"]["submitted"] == "continue_context(suffix)" and row["render"]["retention"] == "unknown"
+
+
+def test_a_skill_attached_to_the_plan_node_is_in_the_plan_render_and_a_verify_node_refuses_it(af_bin: Path, tmp_path: Path):
+    """원장 #181 — 유지(산출에 넣고 기록하되 완료 증거가 아니다) — 설계 §10.5 V26(2026-10-29 개정, §17 Stage P 실행 규약): attach 대상 kind는 agent_step·plan·review다 — 1단계 plan은 bound host 세션이 쓰고 work의 write_scope를 정하므로 plan에 붙인 스킬 본문은 plan render의 안정 prefix에 들어간다; 그 밖의 kind(verify 등)에 붙이면 `start`가 V26으로 거부하고 아무것도 쓰지 않는다."""
+    rp = sh.setup(af_bin, tmp_path)
+    skill = rp.leader / ".agent-flow" / "local-skills" / "rules"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# rules\nPLAN-VISIBLE-RULE: list errors.py in the write scope.\n", encoding="utf-8")
+    decl = rp.leader / ".agent-flow" / "skills.local.yaml"
+    head = "skills:\n  - name: rules\n    source: path\n    path: .agent-flow/local-skills/rules\nattach:\n  core-stage1@1:\n"
+    sh.write(decl, head + "    verify: [rules]\n")
+    refused = sh.af(rp, "start", "--composition", "core-stage1", "--spec", str(sh.spec_file(rp)))
+    assert refused.returncode != 0 and "V26" in refused.stdout + refused.stderr
+    sh.write(decl, head + "    plan: [rules]\n")
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.commit_spec(rp, ws)
+    assert sh.cont(rp, run).returncode == 0
+    [emitted] = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"]
+    text = (rp.common / "agent-flow" / emitted["render_ref"]["path"]).read_bytes()
+    assert b"PLAN-VISIBLE-RULE" in text[: emitted["prefix_bytes"]]
+
+
+def test_the_plan_render_carries_a_minimal_plan_that_validates_once_filled(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §8.3 v2.10.15(§17 Stage C 전 개정, 비용 개선 2차): plan 노드 render의 가변 suffix(Next)는 그 invocation의 spec rev·criteria id로 채운 최소 plan JSON 한 줄을 싣고, placeholder만 채워 그대로 `af plan submit`하면 `validated`다 — 세션이 `af plan schema`를 먼저 부르지 않아도 된다; 안정 prefix에는 들어가지 않는다."""
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.commit_spec(rp, ws)
+    assert sh.cont(rp, run).returncode == 0
+    [emitted] = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"]
+    text = (rp.common / "agent-flow" / emitted["render_ref"]["path"]).read_text(encoding="utf-8")
+    [line] = [l for l in text.splitlines() if l.startswith("minimal plan: ")]
+    assert text.index(line) >= len(text.encode()[: emitted["prefix_bytes"]].decode())
+    plan = json.loads(line.removeprefix("minimal plan: ").replace("<what this task does>", "the work")
+                      .replace("<path glob>", "**"))
+    assert plan["spec_rev"] == 1 and plan["tasks"][0]["criteria"] == ["S1"]
+    submitted = sh.submit_plan(rp, run, plan)
+    assert submitted.returncode == 0 and json.loads(submitted.stdout)["result"] == "validated", submitted.stdout

@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "digests": {
+    "README.md": "sha256:f19fa0849138f23b24011f6c7b7dabfc6d863bf247fe71e0781f028168d1baec",
+    "src/core/core.c": "sha256:8649414f25cfaf942ead8698123d1113a1b717589c972950c7ed4493e8b2d345",
+    "src/core/core.h": "sha256:10bfde7ac758335fba8f7ed9c3406f407fc67dd2347bde9004d009653dc0f815",
+    "src/core/limits.h": "sha256:7ad5ae8603d1107fbcae524069824b921f96f33223cdd801f18b468f45b012c8",
+    "src/core/strings.c": "sha256:5e5a12f4bfb6065c9a6467de816e753007e8bc2e112efc1ed441e2eb174d94d4",
+    "src/core/util.h": "sha256:1a405c222819c8a659431091e18efdc007b4c5b874b9fd0aab7cc11a1a814b0a",
+    "src/main.c": "sha256:14819553dbf02f5c99d2a284786cbf91eb3141f1590576d94553a1823a15305c"
+  }
+}

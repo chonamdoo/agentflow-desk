@@ -210,3 +210,16 @@ def test_skill_metadata_parser_is_defined_once(repo: Path):
     assert [p.relative_to(repo).as_posix() for p in definers] == ["crates/af-install/src/frontmatter.rs"]
     manifest = yaml.safe_load((repo / "assets" / "skills" / "agent-flow" / "manifest.yaml").read_text("utf-8"))
     assert "dependencies" not in manifest and "requires" not in manifest
+
+
+def test_entry_skill_writes_the_spec_in_a_conversation_before_any_run(repo: Path):
+    """원장 해당 없음 — 설계 §11 C0(2026-10-29 spec-entry D′; 원본 mattpocock/skills grilling): 사실은 직접 찾고 결정만 추천 답과 함께 라운드로 묻고, 무응답·'그냥 진행'은 `## Assumptions`에 출처와 기록, 열린 질문은 항목이 아니며, 확인 뒤 `af start --spec`."""
+    rules = _rules(repo)
+    section = rules[rules.index("**C0"):rules.index("**C1")]
+    assert re.search(r"never ask for a fact you can look up", section, re.I)
+    assert re.search(r"recommended answer", section, re.I)
+    assert re.search(r"at most three rounds of at most five", section, re.I)
+    for needle in ("## Assumptions", "(source: agent)", "(source: user)", "(source: doc", "## Decision Sources",
+                   "af start --composition", "--spec .agent-flow/spec.md", "(verify: open)"):
+        assert needle in section, needle
+    assert re.search(r"forbidden", section, re.I) and re.search(r"before the run exists", section, re.I)

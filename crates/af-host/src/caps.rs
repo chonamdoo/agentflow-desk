@@ -24,6 +24,9 @@ pub mod cap {
     pub const SUBAGENT_START_EVENT: &str = "subagent_start_event";
     pub const LOCAL_REGISTRATION_FILE: &str = "local_registration_file";
     pub const SESSION_ID: &str = "session_id";
+    /// The PostToolUse payload carries the tool's stdout (its known-prefix
+    /// lines) — what a binding is read from (§33.8 (1), #291).
+    pub const POST_TOOL_OUTPUT: &str = "post_tool_output";
     pub const TRANSCRIPT_USAGE: &str = "transcript_usage";
     pub const INJECT_RENDER_HOOK: &str = "inject_render_hook";
     pub const HEADLESS: &str = "headless";
@@ -96,7 +99,7 @@ pub struct Capabilities {
     pub provides: Vec<&'static str>,
     pub roles: Roles,
     pub registration: Vec<Registration>,
-    pub events: Vec<EventKind>,
+    pub events: Events,
     pub command_tools: Vec<&'static str>,
     /// The exact alternation a hook matcher uses (#195).
     pub command_matcher: String,
@@ -117,6 +120,15 @@ pub struct Capabilities {
     /// `stream_event` kinds that mean a response started (§5 (iv)).
     pub response_start_events: Vec<&'static str>,
     pub limits: Limits,
+}
+
+/// The events of an adapter (§33.8 (3)): `registered` are the hooks the
+/// installer really writes; `declared` are the ones `normalize` maps. A
+/// declaration never stands for a registration (§33.1).
+#[derive(Serialize, Clone, Debug, PartialEq, Eq)]
+pub struct Events {
+    pub registered: Vec<EventKind>,
+    pub declared: Vec<EventKind>,
 }
 
 /// Input size limits of the adapter entry points (§8.2).
@@ -150,9 +162,15 @@ fn roles(provides: &[&'static str]) -> Roles {
             ],
             provides,
         ),
-        // 1a worker = the bound int-ws host session (§7.1); binding needs hooks.
+        // 1a worker = the bound int-ws host session (§7.1); binding needs
+        // hooks, the tool output and the session id (§33.8 (1)).
         worker: role(
-            &[HOOK_EVENTS, LOCAL_REGISTRATION_FILE],
+            &[
+                HOOK_EVENTS,
+                LOCAL_REGISTRATION_FILE,
+                POST_TOOL_OUTPUT,
+                SESSION_ID,
+            ],
             &[
                 POST_TOOL_FAILURE_EVENT,
                 TRANSCRIPT_USAGE,
@@ -194,6 +212,7 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
                         SUBAGENT_START_EVENT,
                         LOCAL_REGISTRATION_FILE,
                         SESSION_ID,
+                        POST_TOOL_OUTPUT,
                         TRANSCRIPT_USAGE,
                         INJECT_RENDER_HOOK,
                         HEADLESS,
@@ -207,22 +226,37 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
                         exclude_needed: false,
                         skill_links: Vec::new(),
                     }],
-                    vec![
-                        EventKind::PreTool,
-                        EventKind::PostTool,
-                        EventKind::PostToolFailure,
-                        EventKind::Stop,
-                        EventKind::SessionStart,
-                        EventKind::PreCompact,
-                        EventKind::SubagentStart,
-                    ],
+                    Events {
+                        // install: the five 1a hooks on these three events
+                        // plus 1b `session-render` on SessionStart (§33.10) and
+                        // `session-compacting` on PreCompact (§33.11).
+                        registered: vec![
+                            EventKind::PreTool,
+                            EventKind::PostTool,
+                            EventKind::PostToolFailure,
+                            EventKind::SessionStart,
+                            EventKind::PreCompact,
+                        ],
+                        declared: vec![
+                            EventKind::PreTool,
+                            EventKind::PostTool,
+                            EventKind::PostToolFailure,
+                            EventKind::Stop,
+                            EventKind::SessionStart,
+                            EventKind::PreCompact,
+                            EventKind::SubagentStart,
+                        ],
+                    },
                     Some("exit_2_stderr"),
                     Some("payload"),
                     Some("transcript"),
                     InjectRender {
                         placement: Placement::UserMessage,
-                        max_bytes: None,
-                        reinject_on: vec!["compact", "resume", "startup"],
+                        // Measured 2026-10-29: a longer `additionalContext`
+                        // becomes a file preview (§33.13).
+                        max_bytes: Some(10_000),
+                        // 1b `session-render` on SessionStart (§33.2 (3)).
+                        reinject_on: vec!["compact", "resume"],
                     },
                     Vec::new(),
                 )
@@ -230,7 +264,10 @@ pub fn capabilities(host: Host) -> Option<Capabilities> {
             _ => (
                 Vec::new(),
                 Vec::new(),
-                Vec::new(),
+                Events {
+                    registered: Vec::new(),
+                    declared: Vec::new(),
+                },
                 None,
                 None,
                 None,
@@ -278,13 +315,16 @@ mod tests {
     fn declared_events_are_ones_the_adapter_maps() {
         let caps = capabilities(Host::Claude).unwrap();
         let vocab = vocabulary(Host::Claude).unwrap();
-        for event in &caps.events {
+        for event in &caps.events.declared {
             assert!(
                 vocab.events.iter().any(|(_, kind)| kind == event),
                 "{event:?}"
             );
         }
-        assert!(!caps.events.contains(&EventKind::PromptSubmit));
+        assert!(!caps.events.declared.contains(&EventKind::PromptSubmit));
+        for event in &caps.events.registered {
+            assert!(caps.events.declared.contains(event), "{event:?}");
+        }
     }
 
     #[test]

@@ -68,11 +68,26 @@ pub enum Relay {
     Unverified(String),
 }
 
+/// The installed binary runs from a place other than its recorded path
+/// while the recorded one is gone: the repository moved (§14.1 v2.10.15 R2).
+fn self_moved(record: &KitRecord) -> bool {
+    let recorded = record.binary_path();
+    let Ok(here) = std::env::current_exe() else {
+        return false;
+    };
+    !recorded.exists()
+        && here.ends_with(".git/agent-flow/kit/bin/af")
+        && here.canonicalize().ok() != recorded.canonicalize().ok()
+}
+
 pub fn relay(cwd: &Path) -> Relay {
     if let Some(own) = self_installation() {
         return match own {
             // One fd: the file verify_binary() opened and checked must be the
             // inode this process executes (no second open in between).
+            Installed::Present(record) if self_moved(&record) => Relay::Unverified(status::moved(
+                Path::new(record.value["root"]["leader"].as_str().unwrap_or("")),
+            )),
             Installed::Present(record) => match launcher::verify_binary(&record) {
                 Ok(file) if launcher::is_running(&file) => Relay::Here,
                 Ok(_) => {
@@ -97,10 +112,15 @@ pub fn relay(cwd: &Path) -> Relay {
     match kitjson::read(&Layout::new(&leader, &common)) {
         Installed::Missing => Relay::NotFound(format!("no installation in {}", leader.display())),
         Installed::Damaged(why) => Relay::Unverified(why),
-        Installed::Present(record) => match launcher::verify_binary(&record) {
-            Ok(file) => Relay::Exec(file, record.binary_path()),
-            Err(why) => Relay::Unverified(why),
-        },
+        Installed::Present(record) => {
+            if let Some(from) = record.moved_from(&Layout::new(&leader, &common)) {
+                return Relay::Unverified(status::moved(&from));
+            }
+            match launcher::verify_binary(&record) {
+                Ok(file) => Relay::Exec(file, record.binary_path()),
+                Err(why) => Relay::Unverified(why),
+            }
+        }
     }
 }
 

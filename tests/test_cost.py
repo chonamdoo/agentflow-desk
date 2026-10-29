@@ -365,3 +365,32 @@ def test_host_call_of_a_bound_attempt_is_observed_from_its_transcript(af_bin: Pa
             call["output_tokens"]) == (11, 22, 33, 44)
     assert transcript.read_bytes() == before
     assert str(transcript).encode() not in sh.ledger_path(rp, run).read_bytes()
+
+
+def test_a_take_over_confirms_a_transcript_cost_whose_usd_a_lossy_parser_misreads(af_bin: Path, tmp_path: Path):
+    """원장 #260 — 유지 / INV-6 — 설계 §5 바이트 형식(2026-10-29 Stage P 실관측): take-over가 확정하는 host `cost.call.usd`가 정확 왕복이 아닌 파서에서 다른 값으로 읽히는 실수(`0.0010806000000000001`)여도 seal 직후 재검증을 통과해 기록되고, 그 값이 바이트 그대로 남는다 — 전에는 "sealed record is invalid: … not in canonical form"으로 take-over가 거부됐다."""
+    import datetime
+    import time
+    import boundary_helpers as bh
+    import start_helpers as sh
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    reserved = sh.of_type(rp, run, "attempt.reserved")[-1]
+    at = datetime.datetime.fromisoformat(reserved["ts"].replace("Z", "+00:00")) + datetime.timedelta(milliseconds=1)
+    stamp = at.strftime("%Y-%m-%dT%H:%M:%S.") + f"{at.microsecond // 1000:03d}Z"
+    transcript = _write(tmp_path / "session.jsonl",
+                        [_assistant("msg_w", stamp, _usage(11, 22, 33, 46), model="claude-opus-5-5")])
+    payload = bh.post_bash(f"af continue --run {run}", ws, "sess-cost", stdout=plain.stdout)
+    payload["transcript_path"] = str(transcript)
+    assert bh.hook(rp, "bind-host-worktree", payload, cwd=ws).returncode == 0
+    time.sleep(1.1)
+    take = sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", cwd=rp.leader)
+    assert take.returncode == 0, take.stdout + take.stderr
+    [call] = [r["payload"] for r in sh.of_type(rp, run, "cost.call")
+              if r["payload"]["kind"] == "host" and r["payload"]["attempt"] == reserved["payload"]["attempt"]
+              and r["payload"]["status"] != "incomplete"]
+    assert call["status"] == "observed_from_transcript" and call["usd"] == 0.0010806000000000001
+    assert b'"usd":0.0010806000000000001' in sh.ledger_path(rp, run).read_bytes()

@@ -166,6 +166,13 @@ pub struct HostEvent {
     /// The host-reported transcript path, as a string only: the input of
     /// `collect_usage`; its content is never read or copied here (§8.2).
     pub transcript_path: Option<String>,
+    /// Claude `SessionStart.source`, closed to
+    /// `startup|resume|clear|compact|fork` (`null` otherwise) — routing for
+    /// `session-render` only (§33.10·§33.11).
+    pub session_source: Option<String>,
+    /// Claude `PreCompact.trigger`, closed to `manual|auto` — routing for
+    /// `session-compacting` only (§33.11).
+    pub compact_trigger: Option<String>,
     pub attribution: Option<Attribution>,
     pub unrecognized_payload: Option<Unrecognized>,
     pub raw_digest: String,
@@ -480,6 +487,8 @@ fn empty_event(host: Host, raw_digest: String, reason: UnrecognizedReason) -> Ho
         agent_id: None,
         permission_mode: None,
         transcript_path: None,
+        session_source: None,
+        compact_trigger: None,
         attribution: None,
         unrecognized_payload: Some(Unrecognized {
             reason,
@@ -649,6 +658,26 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
             }
         } else {
             None
+        },
+        session_source: match (event, map.get("source")) {
+            (EventKind::SessionStart, Some(Value::String(s)))
+                if vocab.session_fields
+                    && matches!(
+                        s.as_str(),
+                        "startup" | "resume" | "clear" | "compact" | "fork"
+                    ) =>
+            {
+                Some(s.clone())
+            }
+            _ => None,
+        },
+        compact_trigger: match (event, map.get("trigger")) {
+            (EventKind::PreCompact, Some(Value::String(s)))
+                if vocab.session_fields && matches!(s.as_str(), "manual" | "auto") =>
+            {
+                Some(s.clone())
+            }
+            _ => None,
         },
         attribution: None,
         unrecognized_payload: reason.map(|reason| Unrecognized {

@@ -13,7 +13,7 @@
 //!   `skills.local.yaml.attach` (`attached:local`) → the staged entries
 //!   (`attached:local`) → `skills.local.yaml.detach` → the `requires_skills`
 //!   closure appended per node (`dependency_of:<attached name>`, a diamond
-//!   once, first requirer order; a cycle is V25).
+//!   once, first requirer order; a cycle attaches each name once, §33.9).
 //! * The same name on the same node from two declaration layers is V25. A
 //!   staged entry that no longer changes anything (attach of a name already
 //!   there, detach of an absent one) is a warning: a staged entry is
@@ -26,9 +26,15 @@
 //!   bytes no longer have the recorded content digest.
 //! * Detach: a locked name, a team attach under `local_detach: refuse`, or a
 //!   name a remaining skill requires is V25 with the reason.
-//! * Budget (V24): a skill's injected bytes over `per_skill` is an error, a
-//!   node's sum over `per_node` a warning (`policy_envelope.skills.max_bytes`,
-//!   kit defaults 32 KiB / 128 KiB `[추정]` D-S5).
+//! * Manifest (§33.9): `inject` names the files beyond SKILL.md (SKILL.md
+//!   itself once), each read without following a symlink and pinned with its
+//!   own digest; `requires_skills` names the closure. A manifest that cannot
+//!   be applied exactly refuses `start` (`unsupported_manifest`), a body that
+//!   is not plain UTF-8 text refuses it as `skill_encoding` (§33.3).
+//! * Budget (V24): a skill's injected bytes (SKILL.md + inject files) over
+//!   `per_skill` is an error, a node's sum over `per_node` a warning
+//!   (`policy_envelope.skills.max_bytes`, kit defaults 32 KiB / 128 KiB
+//!   `[추정]` D-S5).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -43,14 +49,27 @@ pub const PER_NODE_DEFAULT: u64 = 128 * 1024;
 pub const LOCAL_DIR: &str = ".agent-flow/local-skills";
 pub const PROJECT_DIR: &str = ".agent-flow/project-skills";
 
-/// A V-code finding (`code` is the validator id or a W-code).
+/// A V-code finding (`code` is the validator id or a W-code). `refusal`
+/// is the `start` refusal code when it is not the default (V22 →
+/// `unknown_skill`, else `declaration`, §32.x PR 16) — §33.3·§33.9 name
+/// their own (`unsupported_manifest`, `skill_encoding`, `skill_dependency`,
+/// `unsupported_source`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
     pub code: &'static str,
     pub message: String,
+    pub refusal: Option<&'static str>,
 }
 
 impl Finding {
+    /// The `start` refusal code of this finding.
+    pub fn refusal(&self) -> &'static str {
+        self.refusal.unwrap_or(if self.code == "V22" {
+            "unknown_skill"
+        } else {
+            "declaration"
+        })
+    }
     pub fn value(&self) -> Value {
         json!({"code": self.code, "message": self.message})
     }
@@ -63,6 +82,42 @@ fn finding(code: &'static str, message: impl Into<String>) -> Finding {
     Finding {
         code,
         message: message.into(),
+        refusal: None,
+    }
+}
+
+fn refusing(code: &'static str, refusal: &'static str, message: impl Into<String>) -> Finding {
+    Finding {
+        refusal: Some(refusal),
+        ..finding(code, message)
+    }
+}
+
+/// A render input is plain UTF-8 text (§33.3, 2026-10-28): no invalid
+/// UTF-8, no byte-order mark, no NUL. Checked before genesis, so the render
+/// puts the pinned bytes in as they are (no lossy conversion, one digest).
+pub(crate) fn text_problem(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\xef\xbb\xbf") {
+        Some("starts with a byte-order mark")
+    } else if bytes.contains(&0) {
+        Some("contains a NUL byte")
+    } else if std::str::from_utf8(bytes).is_err() {
+        Some("is not valid UTF-8")
+    } else {
+        None
+    }
+}
+
+fn plain_text(name: &str, what: &str, bytes: &[u8]) -> Result<(), Finding> {
+    match text_problem(bytes) {
+        None => Ok(()),
+        Some(problem) => Err(refusing(
+            "V28",
+            "skill_encoding",
+            format!(
+                "skill {name:?}: {what} {problem} — render inputs are plain UTF-8 text (§33.3)"
+            ),
+        )),
     }
 }
 
@@ -73,14 +128,51 @@ pub struct Skill {
     pub tier: &'static str,
     /// The checkout-relative directory (`None` for a kit skill).
     pub path: Option<String>,
+    /// SKILL.md (the body; `sha256` is its digest and `skill-<name>.md` its
+    /// bundle copy).
     pub bytes: Vec<u8>,
     pub sha256: String,
     pub source: Value,
     pub requires: Vec<String>,
-    pub inject: Vec<String>,
+    /// The manifest `inject` files beyond SKILL.md, in declaration order
+    /// (§33.9: pinned one by one, copied as `skill-<name>.inject-<k>.md`).
+    pub inject: Vec<(String, Vec<u8>)>,
     pub locked: bool,
     pub shadowable: bool,
     pub shadows: Vec<String>,
+}
+
+impl Skill {
+    /// The bytes the render injects (SKILL.md + every inject file, V24).
+    pub fn injected_bytes(&self) -> u64 {
+        (self.bytes.len() + self.inject.iter().map(|(_, b)| b.len()).sum::<usize>()) as u64
+    }
+    /// The injected files, SKILL.md first (`af skill show`).
+    pub fn files(&self) -> Vec<String> {
+        std::iter::once("SKILL.md".to_owned())
+            .chain(self.inject.iter().map(|(p, _)| p.clone()))
+            .collect()
+    }
+    /// `bundle.pinned.skills[name].inject` (§33.9).
+    pub fn inject_pin(&self) -> Value {
+        Value::Array(
+            self.inject
+                .iter()
+                .map(|(path, bytes)| {
+                    json!({"path": path, "sha256": af_core::ledger::sha256_hex(bytes), "bytes": bytes.len()})
+                })
+                .collect(),
+        )
+    }
+    /// The placement's `inject_digest`: sha256 of the canonical inject pin,
+    /// `sha256("")` for none (§33.9).
+    pub fn inject_digest(&self) -> String {
+        if self.inject.is_empty() {
+            af_core::ledger::sha256_hex(b"")
+        } else {
+            af_core::ledger::sha256_hex(&af_core::ledger::canonical(&self.inject_pin()))
+        }
+    }
 }
 
 /// The resolved overlay of one composition.
@@ -106,7 +198,7 @@ impl Set {
                 let used = list
                     .iter()
                     .filter_map(|(n, _)| self.skills.get(n))
-                    .map(|s| s.bytes.len() as u64)
+                    .map(Skill::injected_bytes)
                     .sum();
                 (node.clone(), used)
             })
@@ -115,14 +207,13 @@ impl Set {
 
     /// `skills_placements` (T input): `[name, sha256, inject_digest, angle]`.
     pub fn placements(&self) -> serde_json::Map<String, Value> {
-        let empty_inject = af_core::ledger::sha256_hex(b"");
         self.nodes
             .iter()
             .map(|(node, list)| {
                 let placed: Vec<Value> = list
                     .iter()
                     .filter_map(|(n, _)| self.skills.get(n))
-                    .map(|s| json!([s.name, s.sha256, empty_inject, null]))
+                    .map(|s| json!([s.name, s.sha256, s.inject_digest(), null]))
                     .collect();
                 (node.clone(), Value::Array(placed))
             })
@@ -141,7 +232,7 @@ impl Set {
                         "name": n, "cause": cause,
                         "tier": s.map(|s| s.tier),
                         "sha256": s.map(|s| s.sha256.clone()),
-                        "bytes": s.map(|s| s.bytes.len()),
+                        "bytes": s.map(Skill::injected_bytes),
                     })
                 })
                 .collect();
@@ -168,40 +259,63 @@ pub fn read_under(leader: &Path, rel: &str) -> Result<Option<Vec<u8>>, String> {
     root.read(rel_path).map_err(|e| format!("{rel}: {e}"))
 }
 
-/// The injected bytes of a skill (`(bytes, requires, [(file, sha256, len)])`).
-pub type Injected = (Vec<u8>, Vec<String>, Vec<(String, String, usize)>);
+/// A skill directory's render inputs: `(SKILL.md, requires_skills, inject
+/// files beyond SKILL.md)`.
+pub type Injected = (Vec<u8>, Vec<String>, Vec<(String, Vec<u8>)>);
 
-/// The injected bytes of the skill directory `rel` (PR 16 review): every
-/// `inject[]` file of its manifest (default `[SKILL.md]`) concatenated in
-/// order, each read through [`read_under`]. The digest of the bytes is the
-/// skill's `sha256`, the staged `add`'s `content_digest` and the bundle
-/// copy's pin, so budget, digest and render use one byte set.
+/// The render inputs of the skill directory `rel`, every file read through
+/// [`read_under`] (PR 16 review): SKILL.md — its digest is the skill's
+/// `sha256` and the staged `add`'s `content_digest` — and each manifest
+/// `inject` file beyond it, kept apart and pinned one by one (§33.9). All
+/// of them are plain UTF-8 text (§33.3).
 pub fn injected(leader: &Path, name: &str, rel: &str) -> Result<Injected, Finding> {
-    let (requires, inject) = manifest_of(leader, rel)?;
-    let mut bytes = Vec::new();
-    let mut files = Vec::new();
-    for file in &inject {
+    let (requires, files) = manifest_of(leader, name, rel)?;
+    let body = match read_under(leader, &format!("{rel}/SKILL.md")) {
+        Ok(Some(b)) => b,
+        Ok(None) => {
+            return Err(finding(
+                "V22",
+                format!("skill {name:?}: {rel}/SKILL.md does not exist"),
+            ));
+        }
+        Err(e) => {
+            return Err(finding(
+                "V22",
+                format!("skill {name:?}: {e} (read without following symlinks)"),
+            ));
+        }
+    };
+    plain_text(name, &format!("{rel}/SKILL.md"), &body)?;
+    let mut inject = Vec::new();
+    for file in files {
+        // Every component a real directory or regular file inside the skill
+        // directory, never through a symlink (§33.9, Codex P2).
         let part = match read_under(leader, &format!("{rel}/{file}")) {
             Ok(Some(b)) => b,
             Ok(None) => {
-                return Err(finding(
+                return Err(refusing(
                     "V22",
-                    format!("skill {name:?}: {rel}/{file} (inject) does not exist"),
+                    "unsupported_manifest",
+                    format!(
+                        "skill {name:?}: manifest.yaml inject file {rel}/{file} does not exist (or is not a regular file)"
+                    ),
                 ));
             }
             Err(e) => {
-                return Err(finding(
+                return Err(refusing(
                     "V22",
-                    format!("skill {name:?}: {e} (read without following symlinks)"),
+                    "unsupported_manifest",
+                    format!(
+                        "skill {name:?}: manifest.yaml inject {file:?}: {e} (read without following symlinks)"
+                    ),
                 ));
             }
         };
-        files.push((file.clone(), af_core::ledger::sha256_hex(&part), part.len()));
-        bytes.extend_from_slice(&part);
+        plain_text(name, &format!("{rel}/{file} (inject)"), &part)?;
+        inject.push((file, part));
     }
-    Ok((bytes, requires, files))
+    Ok((body, requires, inject))
 }
-
 fn team_skills(decls: &Decls) -> Vec<Value> {
     decls
         .team
@@ -257,37 +371,62 @@ fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str)
     out
 }
 
-fn manifest_of(leader: &Path, rel: &str) -> Result<(Vec<String>, Vec<String>), Finding> {
+/// The manifest of the skill directory `rel`: `(requires_skills, inject
+/// files beyond SKILL.md)`. Only absence means "no manifest"; a read
+/// failure is V28 (fail-closed, PR 16 review) — never an empty closure. A
+/// manifest this stage cannot apply exactly (strict keys, `inject` not a
+/// list of plain relative paths, a `requires_skills` name off
+/// `[a-z0-9-]{1,64}`) refuses `start` as `unsupported_manifest` (§33.9).
+fn manifest_of(
+    leader: &Path,
+    name: &str,
+    rel: &str,
+) -> Result<(Vec<String>, Vec<String>), Finding> {
     let label = format!("{rel}/manifest.yaml");
-    // Only absence means "no manifest"; any read failure is an error
-    // (fail-closed, PR 16 review) — never an empty dependency closure.
     let bytes = match read_under(leader, &label) {
         Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok((Vec::new(), vec!["SKILL.md".to_owned()])),
+        Ok(None) => return Ok((Vec::new(), Vec::new())),
         Err(e) => return Err(finding("V28", format!("{e}: manifest.yaml cannot be read"))),
     };
     let mut cx = af_decl::schema::Cx::new();
     let src = cx.add(label.clone());
     let parsed = af_decl::yaml::load(&bytes, &label, src)
         .and_then(|node| af_decl::skills::manifest(&cx, &node))
-        .map_err(|e| finding("V28", e.to_string()))?;
-    let requires = parsed["requires_skills"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_owned)
-        .collect();
-    let inject = parsed["inject"]
-        .as_array()
-        .map(|a| {
-            a.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_else(|| vec!["SKILL.md".to_owned()]);
-    Ok((requires, inject))
+        .map_err(|e| {
+            refusing(
+                "V28",
+                "unsupported_manifest",
+                format!("skill {name:?}: {e}"),
+            )
+        })?;
+    Ok(manifest_lists(&parsed))
+}
+
+/// `(requires_skills, inject beyond SKILL.md)` of a parsed manifest: SKILL.md
+/// is the body (once, §33.9) and a repeated path is one file.
+fn manifest_lists(parsed: &Value) -> (Vec<String>, Vec<String>) {
+    let strings = |key: &str| -> Vec<String> {
+        parsed[key]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut requires: Vec<String> = Vec::new();
+    for dep in strings("requires_skills") {
+        if !requires.contains(&dep) {
+            requires.push(dep);
+        }
+    }
+    let mut inject: Vec<String> = Vec::new();
+    for path in strings("inject") {
+        if path != "SKILL.md" && !inject.contains(&path) {
+            inject.push(path);
+        }
+    }
+    (requires, inject)
 }
 
 fn from_dir(
@@ -298,8 +437,7 @@ fn from_dir(
     source: Value,
     expected: Option<&str>,
 ) -> Result<Skill, Finding> {
-    let (bytes, requires, files) = injected(leader, name, rel)?;
-    let inject: Vec<String> = files.iter().map(|f| f.0.clone()).collect();
+    let (bytes, requires, inject) = injected(leader, name, rel)?;
     let sha256 = af_core::ledger::sha256_hex(&bytes);
     if let Some(expected) = expected
         && expected != sha256
@@ -328,21 +466,68 @@ fn from_dir(
     })
 }
 
-fn kit(name: &str) -> Option<Skill> {
-    let bytes = af_install::asset_bytes(&format!("skills/{name}/SKILL.md"))?.to_vec();
-    Some(Skill {
+fn kit_has(name: &str) -> bool {
+    af_install::asset_bytes(&format!("skills/{name}/SKILL.md")).is_some()
+}
+
+/// The kit skill `name` (`Ok(None)` when the kit has none). Its manifest is
+/// the embedded asset (§33.9); a kit manifest carries kit-only keys
+/// (`tier`, `role`, `status`), so only `inject`·`requires_skills` are read.
+fn kit(name: &str) -> Result<Option<Skill>, Finding> {
+    let Some(bytes) = af_install::asset_bytes(&format!("skills/{name}/SKILL.md")) else {
+        return Ok(None);
+    };
+    let bytes = bytes.to_vec();
+    plain_text(name, "kit SKILL.md", &bytes)?;
+    let (requires, files) = match af_install::asset_bytes(&format!("skills/{name}/manifest.yaml")) {
+        None => (Vec::new(), Vec::new()),
+        Some(m) => {
+            let label = format!("kit skill {name} manifest.yaml");
+            let doc = af_decl::yaml::load(m, &label, 0)
+                .map_err(|e| refusing("V28", "unsupported_manifest", format!("{label}: {e}")))?
+                .to_json();
+            for key in ["inject", "requires_skills"] {
+                let ok = match &doc[key] {
+                    Value::Null => true,
+                    Value::Array(items) => items.iter().all(Value::is_string),
+                    _ => false,
+                };
+                if !ok {
+                    return Err(refusing(
+                        "V28",
+                        "unsupported_manifest",
+                        format!("{label}: {key} is not a list of strings"),
+                    ));
+                }
+            }
+            manifest_lists(&doc)
+        }
+    };
+    let mut inject = Vec::new();
+    for file in files {
+        let part = af_install::asset_bytes(&format!("skills/{name}/{file}")).ok_or_else(|| {
+            refusing(
+                "V22",
+                "unsupported_manifest",
+                format!("kit skill {name:?}: inject file {file:?} does not exist"),
+            )
+        })?;
+        plain_text(name, &format!("kit {file} (inject)"), part)?;
+        inject.push((file, part.to_vec()));
+    }
+    Ok(Some(Skill {
         name: name.to_owned(),
         tier: "kit",
         path: None,
         sha256: af_core::ledger::sha256_hex(&bytes),
         bytes,
         source: json!({"kind": "kit"}),
-        requires: Vec::new(),
-        inject: vec!["SKILL.md".to_owned()],
+        requires,
+        inject,
         locked: false,
         shadowable: false,
         shadows: Vec::new(),
-    })
+    }))
 }
 
 /// Resolve one name (D-S1). `locked` = the name is locked by the team
@@ -370,7 +555,7 @@ pub fn resolve(
             .collect();
         let canonical = || -> Result<Skill, Finding> {
             match (decl["source"].as_str(), declared.as_deref()) {
-                (Some("kit"), _) => kit(name).ok_or_else(|| {
+                (Some("kit"), _) => kit(name)?.ok_or_else(|| {
                     finding(
                         "V22",
                         format!(
@@ -378,16 +563,24 @@ pub fn resolve(
                         ),
                     )
                 }),
-                (Some(src), Some(path)) => {
-                    let tier = if src == "repo" { "project" } else { "team" };
-                    from_dir(
-                        leader,
-                        name,
-                        tier,
-                        path,
-                        json!({"kind": tier, "path": path}),
-                        None,
-                    )
+                (Some("repo"), Some(path)) => from_dir(
+                    leader,
+                    name,
+                    "project",
+                    path,
+                    json!({"kind": "project", "path": path}),
+                    None,
+                ),
+                (Some(src), _) => {
+                    // §11 R14: team sources (git, tarball) are stage 1b; §33.3:
+                    // never the leader's file at the declared path in their place.
+                    Err(refusing(
+                        "V22",
+                        "unsupported_source",
+                        format!(
+                            "skill {name:?} comes from team skill source {src:?} (commit + digest): this stage does not provision team sources and will not substitute a leader file"
+                        ),
+                    ))
                 }
                 _ => Err(finding("V22", format!("skill {name:?}: no path to read"))),
             }
@@ -414,7 +607,16 @@ pub fn resolve(
             }
             Some(c) => {
                 let mut s = candidate(c)?;
-                s.shadows = vec![declared.clone().unwrap_or_else(|| "kit".to_owned())];
+                // `"<tier>:<path>"` of the team declaration it hides (W-S2).
+                let tier = match decl["source"].as_str() {
+                    Some("kit") => "kit",
+                    Some("repo") => "project",
+                    _ => "team",
+                };
+                s.shadows = vec![match &declared {
+                    Some(path) if tier != "kit" => format!("{tier}:{path}"),
+                    _ => tier.to_owned(),
+                }];
                 warnings.push(finding(
                     "W-S2",
                     format!(
@@ -434,7 +636,7 @@ pub fn resolve(
     if leader.join(&project).join("SKILL.md").is_file() && !all.iter().any(|c| c.1 == project) {
         all.push(("project", project, "placement", None));
     }
-    let kit_has = kit(name).is_some();
+    let kit_has = kit_has(name);
     if locked && all.len() + usize::from(kit_has) > 1 {
         // A locked name (a locked skill's dependency the team does not
         // declare itself) is never shadowed either (PR 16 review).
@@ -450,7 +652,7 @@ pub fn resolve(
     }
     let mut skill = match all.first() {
         Some(c) => candidate(c)?,
-        None => kit(name).ok_or_else(|| {
+        None => kit(name)?.ok_or_else(|| {
             finding(
                 "V22",
                 format!(
@@ -660,7 +862,8 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
     for (node, list) in &direct {
         let mut out: Vec<(String, String)> = list.clone();
         for (root, _) in list {
-            // Depth-first, first requirer order; `path` detects cycles.
+            // Depth-first, first requirer order; a cycle attaches each name
+            // once (§33.9) — `path` stops the walk going round it.
             fn walk(
                 set: &mut Set,
                 get: &mut dyn FnMut(&mut Set, &str) -> Option<Vec<String>>,
@@ -674,12 +877,6 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
                 };
                 for dep in requires {
                     if path.contains(&dep) {
-                        let mut cycle = path.clone();
-                        cycle.push(dep.clone());
-                        set.errors.push(finding(
-                            "V25",
-                            format!("requires_skills cycle: {}", cycle.join(" → ")),
-                        ));
                         continue;
                     }
                     if !out.iter().any(|(n, _)| *n == dep) {
@@ -734,8 +931,11 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
             && let Some((_, cause)) = list.iter().find(|(n, _)| n == name)
         {
             let requirer = cause.strip_prefix("dependency_of:").unwrap_or(cause);
-            set.errors.push(finding(
+            // §33.9: a personal detach the closure would re-attach refuses
+            // `start` as `skill_dependency`.
+            set.errors.push(refusing(
                 "V25",
+                "skill_dependency",
                 format!(
                     "{origin}: {name:?} is a dependency of {requirer:?} on {node:?} — detach {requirer:?} too or change its requires_skills"
                 ),
@@ -745,13 +945,13 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
 
     // Budget (V24).
     for s in set.skills.values() {
-        if s.bytes.len() as u64 > set.per_skill {
+        if s.injected_bytes() > set.per_skill {
             set.errors.push(finding(
                 "V24",
                 format!(
                     "skill {:?} injects {} bytes, over per_skill {} (policy_envelope.skills.max_bytes.per_skill)",
                     s.name,
-                    s.bytes.len(),
+                    s.injected_bytes(),
                     set.per_skill
                 ),
             ));

@@ -66,7 +66,8 @@ def test_evidence_tree_records_controller_computed_changed_paths_with_fixed_git_
     assert tree["changed_paths_truncated"] is False
     # The tree is the verify target: the controller verified exactly that sha.
     assert [r["payload"]["sha"] for r in vh.results(rp, body)] == [head]
-    assert result.returncode == 0, result.stdout + result.stderr
+    # verify green → review; no reviewer is pinned here (§9, PR 12).
+    assert vh.decision(result) == {"decision": "blocked", "reason": "review_unavailable"}, result.stdout
 
     # An uncommitted change is never evidenced: no verify for a dirty tree.
     (root / "a.txt").write_text("dirty\n")

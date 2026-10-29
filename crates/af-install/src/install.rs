@@ -270,6 +270,78 @@ pub struct Origin<'a> {
     pub version: &'a str,
 }
 
+/// A minimal static ELF of this target that only exits 0 (no interpreter,
+/// no libc): the install probe (§15 v2.10.15 R1).
+#[cfg(target_arch = "x86_64")]
+const PROBE_ELF: &[u8] = &[
+    0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0x3e, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x38, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x31, 0xff, 0x0f,
+    0x05,
+];
+#[cfg(target_arch = "aarch64")]
+const PROBE_ELF: &[u8] = &[
+    0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x02, 0x00, 0xb7, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x38, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x01, 0x00, 0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x84, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xa8, 0x0b, 0x80, 0xd2, 0x00, 0x00, 0x80, 0xd2,
+    0x01, 0x00, 0x00, 0xd4,
+];
+
+/// Whether files at the installed binary's location can be executed: a
+/// tiny static ELF beside it is run once and removed either way (a noexec
+/// mount refuses any execve there). Writing a copy of the binary itself
+/// would put a multi-megabyte write before the journal; an interpreter
+/// script would add a runtime dependency. Other targets probe with the
+/// binary's own bytes. The binary that later runs is still verified before
+/// every exec (§13 (i)).
+fn probe_install_location(binary: &Path, origin: &Origin<'_>) -> Result<(), String> {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    let (bytes, args): (&[u8], &[&str]) = {
+        let _ = origin;
+        (PROBE_ELF, &[])
+    };
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let (bytes, args): (&[u8], &[&str]) = (origin.bytes, &["--version"]);
+    let dir = binary.parent().ok_or("no parent directory")?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let probe = dir.join(format!(".probe-{}", std::process::id()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&probe)
+            .map_err(|e| format!("write probe: {e}"))?;
+        io::Write::write_all(&mut file, bytes).map_err(|e| format!("write probe: {e}"))?;
+        drop(file);
+        let status = Command::new(&probe)
+            .args(args)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("exec: {e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("the probe exited {status}"))
+        }
+    })();
+    let _ = std::fs::remove_file(&probe);
+    result
+}
+
 pub fn target_triple() -> String {
     let env = if cfg!(target_env = "musl") {
         "musl"
@@ -1012,6 +1084,20 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         .then(|| existing_bytes.clone().unwrap_or_default());
         settings_plan = Some((planned, bytes, backup));
         host_patterns.push("/.claude/settings.local.json");
+        // §11 v2.10.15: a personal skill of the entry skill's name wins over
+        // the project's in Claude Code (personal > project [doc]); it is
+        // reported, never touched (host tier: observation only).
+        if let Ok(h) = &home {
+            let personal = h.join(".claude/skills").join(claude::ENTRY_NAME);
+            if std::fs::symlink_metadata(&personal).is_ok() {
+                out.warn(format!(
+                    "a personal skill {} shadows this project's `/{}` entry skill (Claude Code runs the \
+                     personal one); rename or remove it to use agentFlow here — install leaves it as it is",
+                    personal.display(),
+                    claude::ENTRY_NAME
+                ));
+            }
+        }
         if fsutil::unsafe_component(&leader, Path::new(".claude/skills")).is_some() {
             entry_plan = None;
         } else {
@@ -1065,6 +1151,15 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         Ok(v) => v,
         Err(e) => return out.refuse(e),
     };
+
+    // §15 v2.10.15 R1: the binary must run where it is installed — a
+    // noexec mount or a quarantined `.git` is refused before any write.
+    if let Err(why) = probe_install_location(&binary_path, origin) {
+        return out.refuse(format!(
+            "installed binary cannot run at {} ({why}; noexec mount or quarantine?) — nothing was written",
+            binary_path.display()
+        ));
+    }
 
     // Writes (write-ahead journal; kit.json is the commit point).
     let mut lines: Vec<String> = swept

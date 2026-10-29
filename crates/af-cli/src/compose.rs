@@ -84,12 +84,39 @@ pub fn load(id: &str, version: u64, bytes: &[u8], limits: &Limits) -> Result<Loa
 }
 
 /// V25·V26 for the attach overlay: every attached node path names a node
-/// of the expanded graph whose kind takes skills (`agent_step`, `review`).
+/// of the expanded graph whose kind takes skills (`agent_step`, `plan`,
+/// `review` — §10.5 V26: the plan decides the work's write_scope); a
+/// `<path>:<angle>` target names a review node and an angle of `angles`
+/// (the pinned profile's `review_angles` ∪ the kit generalist, R14 §2.3).
 pub fn check_attach(
     exp: &Expanded,
     placements: &serde_json::Map<String, Value>,
+    angles: &[String],
 ) -> Result<(), Finding> {
-    for path in placements.keys() {
+    for target in placements.keys() {
+        let (path, angle) = match target.split_once(':') {
+            Some((p, a)) => (p.to_owned(), Some(a)),
+            None => (target.clone(), None),
+        };
+        if let Some(angle) = angle {
+            let review = exp
+                .node(&path)
+                .is_some_and(|n| n.kind == graph::Kind::Review);
+            if !review || !angles.iter().any(|a| a == angle) {
+                return Err(Finding {
+                    code: "V26".into(),
+                    path: target.clone(),
+                    message: format!(
+                        "skills attach to `<review node>:<angle>` only for a review node and an angle of the pinned profile's review_angles or the kit generalist ({}); {target:?} is not one",
+                        angles.join(", ")
+                    ),
+                    cycle: None,
+                    related: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let path = &path;
         match exp.node(path) {
             None => {
                 return Err(Finding {
@@ -103,12 +130,17 @@ pub fn check_attach(
                     related: Vec::new(),
                 });
             }
-            Some(node) if !matches!(node.kind, graph::Kind::AgentStep | graph::Kind::Review) => {
+            Some(node)
+                if !matches!(
+                    node.kind,
+                    graph::Kind::AgentStep | graph::Kind::Plan | graph::Kind::Review
+                ) =>
+            {
                 return Err(Finding {
                     code: "V26".into(),
                     path: path.clone(),
                     message: format!(
-                        "skills attach to agent_step or review nodes; {path} is {}",
+                        "skills attach to agent_step, plan or review nodes; {path} is {}",
                         node.kind.name()
                     ),
                     cycle: None,
@@ -150,5 +182,17 @@ mod tests {
         assert_eq!(loaded.expanded, graph::expand(&builtin));
         assert_eq!(loaded.prompts.len(), 1);
         assert_eq!(loaded.expanded.fuel_bound(&limits), 110);
+    }
+
+    /// §33.3 (2026-10-28): kit prompt assets are render inputs too — plain
+    /// UTF-8 text, so the render never needs a lossy conversion.
+    #[test]
+    fn the_shipped_node_prompts_are_plain_utf8_text() {
+        let bytes = af_install::asset_bytes("compositions/core-stage1/1.yaml").expect("embedded");
+        let limits = af_decl::policy::kit_defaults();
+        let loaded = load("core-stage1", 1, bytes, &limits).expect("loads");
+        for (reference, body) in &loaded.prompts {
+            assert_eq!(crate::skillset::text_problem(body), None, "{reference}");
+        }
     }
 }
