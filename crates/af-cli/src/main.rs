@@ -48,6 +48,7 @@ mod render_cmd;
 mod review;
 mod runsel;
 mod sandbox_cmd;
+mod skill_apply;
 mod skill_cmd;
 mod skillset;
 mod stack;

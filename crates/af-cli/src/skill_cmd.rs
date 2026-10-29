@@ -15,7 +15,10 @@
 //!   `show <name>`, `check [--composition <id@ver>]` read the declarations
 //!   with the resolver `start` runs (`crate::skillset`); `list --run` reads
 //!   that run's pin and `render.emitted` only (never re-resolved). They write
-//!   nothing.
+//!   nothing. `list --all` adds the host observation (§32.x
+//!   `feat/1b-skill-apply`).
+//! * `apply [--drop <seq>]` and `remove <name> [--detach]` are the
+//!   application layer (install grade): `crate::skill_apply`.
 //!
 //! The status card line (`card`) is a function of a run's pin and ledger
 //! facts only (plus the pending staging count the caller passes).
@@ -35,12 +38,14 @@ use crate::{principal, runsel};
 
 pub const USAGE: &str = "usage: af skill attach|detach <name> --node <path> [--composition <id@ver>] \
                          [--local] [--dry-run] | af skill add <path> [--node <path>] [--dry-run] \
-                         | af skill list [--node <path>] [--composition <id@ver>] [--run <uuidv7>] [--json] \
+                         | af skill apply [--composition <id@ver>] [--drop <seq>] [--dry-run] \
+                         | af skill remove <name> [--detach] [--dry-run] \
+                         | af skill list [--node <path>] [--composition <id@ver>] [--run <uuidv7>] [--all] [--json] \
                          | af skill show <name> | af skill check [--composition <id@ver>]";
 
 type Outcome = Result<(String, u8), (String, u8)>;
 
-fn line(v: &Value) -> String {
+pub(crate) fn line(v: &Value) -> String {
     let mut s = serde_json::to_string(v).expect("serialises");
     s.push('\n');
     s
@@ -49,16 +54,6 @@ fn line(v: &Value) -> String {
 fn usage(why: impl std::fmt::Display) -> (String, u8) {
     (format!("skill: {why}\n{USAGE}"), 2)
 }
-
-/// Host skill roots: a path below one is never registered in place (copy
-/// promotion is 1b, r1 §4.1 B H-5).
-const HOST_ROOTS: [&str; 5] = [
-    ".claude/skills",
-    ".agents/skills",
-    ".omp/skills",
-    ".pi/skills",
-    ".codex/skills",
-];
 
 // --- arguments ------------------------------------------------------------------------------
 
@@ -81,8 +76,11 @@ pub enum Verb {
         node: Option<String>,
         composition: Option<String>,
         run: Option<String>,
+        all: bool,
         json: bool,
     },
+    /// The application layer (`apply`, `remove`; §32.x 1b-skill-apply).
+    Apply(crate::skill_apply::Verb),
     Show {
         name: String,
     },
@@ -200,11 +198,60 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
                 dry_run,
             })
         }
+        "apply" => {
+            let (mut composition, mut drop, mut dry_run) = (None, None, false);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--composition" if composition.is_none() => {
+                        composition = Some(composition_arg(&value(&mut it, a)?)?);
+                    }
+                    "--drop" if drop.is_none() => {
+                        let seq = value(&mut it, a)?;
+                        drop = Some(
+                            seq.parse::<u64>()
+                                .ok()
+                                .filter(|n| *n >= 1 && !seq.starts_with('0'))
+                                .ok_or_else(|| {
+                                    format!("--drop takes a staged seq (1, 2, …), got {seq:?}")
+                                })?,
+                        );
+                    }
+                    "--dry-run" if !dry_run => dry_run = true,
+                    other => return Err(format!("unexpected argument {other:?}")),
+                }
+            }
+            Ok(Verb::Apply(crate::skill_apply::Verb::Apply {
+                composition,
+                drop,
+                dry_run,
+            }))
+        }
+        "remove" => {
+            let name = match it.next() {
+                Some(n) if !n.starts_with('-') => name_arg(n)?,
+                _ => return Err("remove needs a skill name".to_owned()),
+            };
+            let (mut detach, mut dry_run) = (false, false);
+            for a in it {
+                match a.as_str() {
+                    "--detach" if !detach => detach = true,
+                    "--dry-run" if !dry_run => dry_run = true,
+                    other => return Err(format!("unexpected argument {other:?}")),
+                }
+            }
+            Ok(Verb::Apply(crate::skill_apply::Verb::Remove {
+                name,
+                detach,
+                dry_run,
+            }))
+        }
         "list" => {
-            let (mut node, mut composition, mut run, mut json) = (None, None, None, false);
+            let (mut node, mut composition, mut run, mut all, mut json) =
+                (None, None, None, false, false);
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--json" if !json => json = true,
+                    "--all" if !all => all = true,
                     "--node" if node.is_none() => node = Some(node_arg(&value(&mut it, a)?)?),
                     "--composition" if composition.is_none() => {
                         composition = Some(composition_arg(&value(&mut it, a)?)?);
@@ -223,6 +270,7 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
                 node,
                 composition,
                 run,
+                all,
                 json,
             })
         }
@@ -248,18 +296,18 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
 
 // --- where ----------------------------------------------------------------------------------
 
-struct Here {
-    top: PathBuf,
-    linked: bool,
-    leader: PathBuf,
-    common: PathBuf,
+pub(crate) struct Here {
+    pub(crate) top: PathBuf,
+    pub(crate) linked: bool,
+    pub(crate) leader: PathBuf,
+    pub(crate) common: PathBuf,
 }
 
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn here() -> Result<Here, (String, u8)> {
+pub(crate) fn here() -> Result<Here, (String, u8)> {
     let cwd = std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
     let location = af_git::locate(&cwd).map_err(|e| (format!("{e}"), 2))?;
     let leader = af_install::target::leader_of(&location.common).ok_or_else(|| {
@@ -276,19 +324,19 @@ fn here() -> Result<Here, (String, u8)> {
     })
 }
 
-fn declarations(h: &Here) -> Result<Decls, (String, u8)> {
+pub(crate) fn declarations(h: &Here) -> Result<Decls, (String, u8)> {
     start::declarations_at(&h.leader, &h.common).map_err(|e| (e.to_string(), 2))
 }
 
 /// The composition the change targets: `--composition`, else the team's
 /// pin, else the kit's only composition.
-struct Target {
-    key: String,
+pub(crate) struct Target {
+    pub(crate) key: String,
     loaded: crate::compose::Loaded,
     digest_source: String,
 }
 
-fn target(decls: &Decls, wanted: Option<&str>) -> Result<Target, (String, u8)> {
+pub(crate) fn target(decls: &Decls, wanted: Option<&str>) -> Result<Target, (String, u8)> {
     let opts = match wanted {
         Some(c) => start::parse(&["--composition".to_owned(), c.to_owned()]).map_err(usage)?,
         None => start::Options::default(),
@@ -333,7 +381,7 @@ fn node_finding(t: &Target, node: &str) -> Option<Finding> {
         })
 }
 
-fn treatment(t: &Target, decls: &Decls, set: &Set) -> String {
+pub(crate) fn treatment(t: &Target, decls: &Decls, set: &Set) -> String {
     let prompts: Map<String, Value> = t
         .loaded
         .prompts
@@ -353,7 +401,7 @@ fn declaration_digest(decls: &Decls, staging: &[Value]) -> String {
 }
 
 /// The overlay plus the node-path findings of every attached node.
-fn full(h: &Here, decls: &Decls, t: &Target, staging: &[Value]) -> Set {
+pub(crate) fn full(h: &Here, decls: &Decls, t: &Target, staging: &[Value]) -> Set {
     let mut set = skillset::overlay(&h.leader, decls, staging, &t.key);
     for node in set.nodes.keys().cloned().collect::<Vec<_>>() {
         if let Some(f) = node_finding(t, &node) {
@@ -363,7 +411,7 @@ fn full(h: &Here, decls: &Decls, t: &Target, staging: &[Value]) -> Set {
     set
 }
 
-fn values(items: &[Finding]) -> Vec<Value> {
+pub(crate) fn values(items: &[Finding]) -> Vec<Value> {
     items.iter().map(Finding::value).collect()
 }
 
@@ -381,13 +429,9 @@ fn entry(op: &str, scope: &str, name: &str, node: Option<&str>) -> Map<String, V
     m
 }
 
-fn under_host_root(path: &str) -> bool {
-    HOST_ROOTS
-        .iter()
-        .any(|root| path == *root || path.starts_with(&format!("{root}/")))
-}
+use crate::skillset::under_host_root;
 
-fn short(sha: &str) -> &str {
+pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(8)]
 }
 
@@ -529,6 +573,9 @@ fn staging_verb(verb: &Verb) -> Outcome {
             _ => unreachable!(),
         }
     }
+    for op in &mut ops {
+        op.insert("composition".into(), json!(t.key));
+    }
     let mut staged_after = staging_now.clone();
     let base = staged_after.len() as u64;
     for (i, op) in ops.iter().enumerate() {
@@ -659,8 +706,19 @@ pub(crate) fn check_report(
         "per_node": set.per_node,
         "declaration_digest": declaration_digest(&decls, &decls.skills_staging),
         "pending": decls.skills_staging.len(),
+        "unattached": unattached_count(&h, &decls, &set),
     });
     Ok((out, set.placements()))
+}
+
+/// Registered skills (kit excluded) no node of `set` attaches (W-S1 is a
+/// number in `check`, §8.1).
+fn unattached_count(h: &Here, decls: &Decls, set: &Set) -> usize {
+    let attached: Vec<&String> = set.nodes.values().flatten().map(|(n, _)| n).collect();
+    skillset::registered(&h.leader, decls, &decls.skills_staging)
+        .into_iter()
+        .filter(|(name, tier, _)| tier != "kit" && !attached.contains(&name))
+        .count()
 }
 
 fn show(name: &str) -> Outcome {
@@ -704,6 +762,7 @@ fn show(name: &str) -> Outcome {
         "shadowable": skill.shadowable,
         "shadows": skill.shadows,
         "eval_status": if skill.tier == "kit" { "candidate" } else { "custom" },
+        "exported": crate::skill_apply::owned_exports(&h.common).remove(name).unwrap_or_default(),
         "warnings": values(&warnings),
     });
     Ok((line(&out), 0))
@@ -813,6 +872,7 @@ fn list(
     node: Option<&str>,
     composition: Option<&str>,
     run: Option<&str>,
+    all: bool,
     as_json: bool,
 ) -> Outcome {
     let h = here()?;
@@ -867,7 +927,9 @@ fn list(
         .iter()
         .filter(|r| r["attached"] == json!(false) && r["tier"] != "kit")
         .count();
-    let out = json!({
+    let exported = crate::skill_apply::owned_exports(&h.common);
+    let mut warnings = set.warnings.clone();
+    let mut out = json!({
         "source": "next_start",
         "run": null,
         "composition": t.key,
@@ -878,7 +940,37 @@ fn list(
         "errors": values(&set.errors),
         "warnings": values(&set.warnings),
         "index": "recomputed",
+        "exported": exported,
+        "user_tier": match &decls.user_unavailable {
+            None => json!("available"),
+            Some(why) => json!({"unavailable": why}),
+        },
     });
+    if all {
+        // `host` tier (r1 §2.1, B M-10): observed, never attached.
+        let (observed, home) =
+            crate::skill_apply::observe(&h, &crate::skill_apply::owned_dirs(&h.common));
+        for o in &observed {
+            if let Some(name) = o["name"].as_str()
+                && attached.iter().any(|a| a.as_str() == name)
+            {
+                warnings.push(Finding {
+                    code: "W-S3",
+                    message: format!(
+                        "skill {name:?}: a host copy agent-flow did not make is at {} — the host may load it beside the render",
+                        o["path"].as_str().unwrap_or("")
+                    ),
+                    refusal: None,
+                });
+            }
+        }
+        out["warnings"] = json!(values(&warnings));
+        out["host_observed"] = json!(observed);
+        out["host_observed_home"] = match home {
+            None => json!("observed"),
+            Some(why) => json!({"unavailable": why}),
+        };
+    }
     if as_json {
         return Ok((line(&out), 0));
     }
@@ -889,8 +981,15 @@ fn list(
         decls.skills_staging.len(),
         unattached
     ));
-    for f in set.errors.iter().chain(&set.warnings) {
+    for f in set.errors.iter().chain(&warnings) {
         text.push_str(&format!("  {} {}\n", f.code, f.message));
+    }
+    for o in out["host_observed"].as_array().into_iter().flatten() {
+        text.push_str(&format!(
+            "  host: {} {}\n",
+            o["path"].as_str().unwrap_or(""),
+            o["reason"].as_str().unwrap_or("")
+        ));
     }
     text.push_str("  변경: `af skill attach|detach <name> --node <path>`, 되돌리기: 반대 동사\n");
     Ok((text, 0))
@@ -945,13 +1044,16 @@ pub fn run(args: &[String]) -> Outcome {
             node,
             composition,
             run,
+            all,
             json,
         } => list(
             node.as_deref(),
             composition.as_deref(),
             run.as_deref(),
+            *all,
             *json,
         ),
+        Verb::Apply(v) => crate::skill_apply::run(v),
         Verb::Show { name } => show(name),
         Verb::Check { composition } => check(composition.as_deref()),
         _ => staging_verb(&verb),
@@ -995,7 +1097,11 @@ mod tests {
             &["show", "a", "b"],
             &["list", "--run", "x"],
             &["check", "--json"],
-            &["apply"],
+            &["apply", "--drop"],
+            &["apply", "--drop", "0"],
+            &["apply", "--dry-run", "--dry-run"],
+            &["remove"],
+            &["remove", "x", "--force"],
             &[],
         ] {
             assert!(parse(&words(bad)).is_err(), "{bad:?}");

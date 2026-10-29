@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 pub mod conformance;
+pub mod edit;
 pub mod error;
 pub mod policy;
 pub mod profile;
