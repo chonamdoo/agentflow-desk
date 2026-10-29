@@ -82,7 +82,9 @@ if seen['ANDROID_HOME']:
     checks['sdk_readable'] = readable(seen['ANDROID_HOME'] + '/platforms/marker.txt')
 if seen['JAVA_TOOL_OPTIONS']:
     checks['tmpdir_writable'] = writable(seen['JAVA_TOOL_OPTIONS'].split('=', 1)[1])
-print('JVM=' + json.dumps({'env': seen, 'checks': checks}, sort_keys=True))
+# Hex: the receipt replaces host-local paths in gate output with `<local>` (§9 output paths).
+shown = {k: (v.encode().hex() if v is not None else None) for k, v in seen.items()}
+print('JVM=' + json.dumps({'env': shown, 'checks': checks}, sort_keys=True))
 if seen['JAVA_HOME']:
     rc = subprocess.run([seen['JAVA_HOME'] + '/bin/java', 'mode.txt']).returncode
 else:
@@ -129,7 +131,9 @@ def fake_sdk(root: Path) -> Path:
 
 def _jvm(rec: dict) -> dict:
     out = vh.gate_of(rec, "test")["stdout"]
-    return json.loads(out.split("JVM=", 1)[1].splitlines()[0])
+    seen = json.loads(out.split("JVM=", 1)[1].splitlines()[0])
+    seen["env"] = {k: (bytes.fromhex(v).decode() if v is not None else None) for k, v in seen["env"].items()}
+    return seen
 
 
 def _final(rp, body) -> dict:
@@ -158,7 +162,7 @@ def test_a_toolchain_reading_outside_the_verify_set_is_unavailable_not_fail(af_b
     assert gate["exit_code"] is None and gate["stdout"] == ""
     probe = rec["toolchain_probe"]
     assert probe["tool"] == "java" and probe["result"] == "failed" and probe["exit_code"] == 1
-    assert probe["argv"] == [str(jdk.resolve() / "bin" / "java"), "-version"]
+    assert probe["argv"] == ["$JAVA_HOME/bin/java", "-version"]
     assert "Error loading java.security file" in probe["stderr"]
     assert vh.consuming(rp, body) == []
 
@@ -194,18 +198,24 @@ def test_a_gradle_stack_gets_the_pinned_jvm_env_and_read_set_and_a_failing_test_
     rec = vh.receipt(rp, body)
     seen = _jvm(rec)
     gradle_home = rp.common / "agent-flow" / "cache" / body["run"] / "gradle-home"
-    assert seen["env"] == {
+    env = seen["env"]
+    tmpdir = env.pop("JAVA_TOOL_OPTIONS")
+    build = env.pop("AF_VERIFY_GRADLE_BUILD_DIR")
+    assert env == {
         "JAVA_HOME": str(jdk.resolve()), "ANDROID_HOME": str(sdk.resolve()),
         "GRADLE_USER_HOME": str(gradle_home.resolve()), "GRADLE_RO_DEP_CACHE": str(ro.resolve()),
-        "JAVA_TOOL_OPTIONS": "-Djava.io.tmpdir=$VERIFY_SCRATCH/tmp",
-        "AF_VERIFY_GRADLE_BUILD_DIR": "$VERIFY_SCRATCH/gradle-build",
     }
+    # Both point into the per-verify scratch (removed after the verify).
+    assert tmpdir.startswith("-Djava.io.tmpdir=") and tmpdir.endswith("/scratch/tmp"), tmpdir
+    assert build.endswith("/scratch/gradle-build") and Path(tmpdir.split("=", 1)[1]).parent == Path(build).parent
+    assert not Path(build).parent.exists()
     assert seen["checks"]["outside_readable"] is False
     assert seen["checks"]["ro_cache_readable"] is True and seen["checks"]["ro_cache_writable"] is False
     assert seen["checks"]["gradle_home_writable"] is True and seen["checks"]["sdk_readable"] is True
     assert seen["checks"]["tmpdir_writable"] is True
     # The controller-owned Gradle files keep project caches and build outputs out of the checkout.
-    props = seen["checks"]["gradle_properties"]
+    assert seen["checks"]["gradle_properties"] is not None
+    props = (gradle_home / "gradle.properties").read_text()
     assert "org.gradle.daemon=false" in props
     assert f"org.gradle.projectcachedir={(gradle_home.parent / 'gradle-project-cache').resolve()}" in props
     assert (gradle_home / "init.d" / "agent-flow-verify.gradle").is_file()
@@ -245,6 +255,33 @@ def test_a_stack_without_provision_gradle_keeps_the_kit_env(af_bin, tmp_path: Pa
     assert rec.get("toolchain_probe") is None
     # The gate's own "java" exit (3: no JAVA_HOME) is an ordinary failure.
     assert _final(rp, body)["result"] == "fail"
+
+
+@pytest.mark.parametrize(("case", "detail"), [
+    ("java_unpinned", "java_unpinned"),
+    ("ro_cache_missing", "ro_dep_cache_missing"),
+    ("ro_cache_is_home", "ro_dep_cache_refused"),
+    ("ro_cache_in_leader", "ro_dep_cache_refused"),
+])
+def test_a_jvm_stack_that_cannot_be_provisioned_is_unavailable_not_fail(af_bin, tmp_path: Path, case, detail):
+    """원장 #382 — 유지 / 설계 §32.x `feat/1a-jvm-android-verify`: java pin 없음·RO 캐시 부재·RO 캐시가 HOME 자체이거나 leader 안이면 provisioning `failed`(detail로 구분) → gate 전부 `unavailable(provisioning_failed)` → `blocked(gate_unavailable)`, 아무것도 실행되지 않는다."""
+    jdk = fake_jdk(tmp_path / "jdk")
+    install = () if case == "java_unpinned" else ("--toolchain", f"java={jdk}")
+    home = tmp_path / "run" / "home"
+    ro = {"java_unpinned": None, "ro_cache_missing": str(tmp_path / "no-cache"), "ro_cache_is_home": str(home),
+          "ro_cache_in_leader": str(tmp_path / "run" / "leader" / "vendor")}[case]
+    files = {"gate.py": JVM_GATE, "mode.txt": "pass\n", "outside.txt": "/nonexistent\n", "vendor/x.txt": "x\n"}
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "gate.py"])], files=files,
+                        gradle={} if ro is None else {"ro_dep_cache": ro}, install_args=install)
+    vh.work(rp, body, {"a.txt": "a\n"})
+    result = vh.cont(rp, body)
+    assert vh.decision(result) == {"decision": "blocked", "reason": "gate_unavailable"}, result.stdout
+    rec = vh.receipt(rp, body)
+    assert rec["provisioning"]["result"] == "failed" and rec["provisioning"]["detail"] == detail, rec
+    gate = vh.gate_of(rec, "test")
+    assert (gate["outcome"], gate["reason"], gate["exit_code"]) == ("unavailable", "provisioning_failed", None)
+    assert rec["toolchain_probe"] is None
+    assert vh.consuming(rp, body) == []
 
 
 def test_java_and_android_sdk_are_explicit_directory_pins_checked_like_executables(af_bin: Path, leader: Path,
