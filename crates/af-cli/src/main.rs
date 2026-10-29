@@ -39,6 +39,7 @@ mod principal;
 mod project;
 mod recorder;
 mod render_cmd;
+mod review;
 mod runsel;
 mod sandbox_cmd;
 mod stack;

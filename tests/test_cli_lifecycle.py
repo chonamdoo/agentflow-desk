@@ -869,7 +869,9 @@ def test_work_committed_before_the_work_node_is_entered_still_exits_the_first_ro
     rp.git("add", "feature.txt", cwd=ws)
     rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "early work", cwd=ws)
     head = rp.git("rev-parse", "HEAD", cwd=ws).strip()
-    assert sh.cont(rp, run).returncode == 0  # plan → work, observing the early commit
+    # plan → work, observing the early commit; with PR 12 the same call may run
+    # on through verify to the review node (rc 2 = blocked review_unavailable here).
+    assert sh.cont(rp, run).returncode in (0, 2)
     sh.cont(rp, run)
     edges = [r["payload"] for r in sh.records(rp, run) if r["type"] == "edge.taken"]
     assert any(e["key"] == "exited" for e in edges), [e["key"] for e in edges]

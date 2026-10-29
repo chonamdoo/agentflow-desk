@@ -36,6 +36,16 @@ pub fn is_node_path(s: &str) -> bool {
         })
 }
 
+/// An attach/detach target: a node path, or `<node path>:<angle>` (R14
+/// §2.3 V26 — that the node is a review node and the angle is pinned is
+/// `start`'s check).
+pub fn is_attach_target(s: &str) -> bool {
+    match s.split_once(':') {
+        None => is_node_path(s),
+        Some((path, angle)) => is_node_path(path) && is_name(angle),
+    }
+}
+
 /// A name list (unique, in order).
 fn names(cx: &Cx, node: &Node, path: &str) -> R<Vec<String>> {
     let mut out: Vec<String> = Vec::new();
@@ -64,7 +74,7 @@ pub fn overlay(cx: &Cx, node: &Node, path: &str) -> R<J> {
         let cpath = join(path, &comp.key);
         let mut nodes = serde_json::Map::new();
         for entry in mapping(cx, &comp.value, &cpath)? {
-            if !is_node_path(&entry.key) {
+            if !is_attach_target(&entry.key) {
                 return Err(cx.err_at(
                     comp.value.src,
                     entry.line,
@@ -273,5 +283,8 @@ mod tests {
         assert!(is_node_path("fan_out.each/task-core/work"));
         assert!(!is_node_path("work/"));
         assert!(!is_node_path("Work"));
+        assert!(is_attach_target("review:correctness"));
+        assert!(!is_attach_target("review:"));
+        assert!(!is_attach_target("review:a:b"));
     }
 }
