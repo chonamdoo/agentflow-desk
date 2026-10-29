@@ -26,8 +26,12 @@
 //! 5. **Facts** — one `evidence.review` per reviewer, judged by
 //!    [`af_review::parse`] only when the process exited 0 by itself with its
 //!    whole group gone and nothing escaped; otherwise `unavailable` (#33·
-//!    #244·#246). The output is kept as `review/<seq>.txt` (a diagnostic copy:
-//!    its failure changes nothing, #234); the ledger holds no argv.
+//!    #244·#246). The output the parser read is first kept under its content
+//!    address `render/review-<sha256>.txt` (the copy a rework render quotes
+//!    and a bound worker may read, §34 r1 3) and named by the fact's
+//!    `output{sha256, bytes}`; after the append it is also kept as
+//!    `review/<seq>.txt` (a diagnostic copy). Neither copy's failure changes
+//!    a fact or the routing (#234); the ledger holds no argv.
 
 use std::ffi::OsString;
 use std::fs;
@@ -1067,11 +1071,15 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             .flatten();
         let fact = match &outage {
             Some(obs) if !obs.category.consumes_attempt() => None,
-            _ => Some(verify::rec(
-                "evidence.review",
-                json!({"sha": sha, "tree_hash": tree_hash, "verdict": verdict,
-                       "reviewer": slot.reviewer.provider, "angle": GENERALIST, "provenance": prov}),
-            )),
+            _ => {
+                let mut payload = json!({"sha": sha, "tree_hash": tree_hash, "verdict": verdict,
+                       "reviewer": slot.reviewer.provider, "angle": GENERALIST, "provenance": prov});
+                // §34 r1 3 (M6): whenever there were bytes, whatever the verdict.
+                if let Some(text) = &review_text {
+                    payload["output"] = json!({"sha256": sha256_hex(text), "bytes": text.len()});
+                }
+                Some(verify::rec("evidence.review", payload))
+            }
         };
         let provider_error = outage.map(|obs| {
             verify::rec(
@@ -1161,7 +1169,14 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             )?);
         }
         if let Some(fact) = done.review {
-            let seq = verify::append_held(cx.dir, &lock, cx.run, vec![fact], &[None])?;
+            let seq = keep_then_append(
+                done.output.as_deref(),
+                |name, out| {
+                    // The content-addressed copy: its failure changes no fact (#234).
+                    let _ = cx.dir.write_in(&lock, "render", name, out);
+                },
+                || verify::append_held(cx.dir, &lock, cx.run, vec![fact], &[None]),
+            )?;
             if let (Some(seq), Some(out)) = (seq.first(), done.output) {
                 // A diagnostic copy: its failure changes no fact (#234).
                 let _ = cx
@@ -1192,9 +1207,54 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     })
 }
 
+/// Keep the reviewer output under its content address (`keep(name,
+/// bytes)`), then append the fact that names it (§34 r1 3, H2): a fact
+/// never names a copy that was only written after it.
+fn keep_then_append<T>(
+    output: Option<&[u8]>,
+    keep: impl FnOnce(&str, &[u8]),
+    append: impl FnOnce() -> T,
+) -> T {
+    if let Some(out) = output {
+        keep(&crate::interp::review_copy_name(&sha256_hex(out)), out);
+    }
+    append()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_review_copy_is_kept_before_the_fact_is_appended() {
+        let order = std::cell::RefCell::new(Vec::new());
+        let out = keep_then_append(
+            Some(b"verdict: request-changes\n".as_slice()),
+            |name, bytes| {
+                order
+                    .borrow_mut()
+                    .push(format!("keep {name} {}", bytes.len()))
+            },
+            || {
+                order.borrow_mut().push("append".to_owned());
+                7
+            },
+        );
+        assert_eq!(out, 7);
+        let digest = sha256_hex(b"verdict: request-changes\n");
+        assert_eq!(
+            order.into_inner(),
+            vec![format!("keep review-{digest}.txt 25"), "append".to_owned()]
+        );
+        // No bytes, no copy: the fact alone.
+        let order = std::cell::RefCell::new(Vec::new());
+        keep_then_append(
+            None,
+            |_, _| order.borrow_mut().push("keep"),
+            || order.borrow_mut().push("append"),
+        );
+        assert_eq!(order.into_inner(), vec!["append"]);
+    }
 
     fn dir(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("af-seed-{name}-{}", std::process::id()));
