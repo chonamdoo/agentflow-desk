@@ -86,6 +86,38 @@ fn texts(cx: &Cx, node: &Node, path: &str) -> R<()> {
     text_list(cx, node, path).map(|_| ())
 }
 
+/// Whether `s` is a `provision.gradle.ro_dep_cache` path: absolute or
+/// `~/…`, no `.`/`..` component, no empty component beyond a trailing `/`
+/// (§32.x feat/1a-jvm-android-verify).
+pub fn is_ro_dep_cache_path(s: &str) -> bool {
+    let rest = match (s.strip_prefix("~/"), s.strip_prefix('/')) {
+        (Some(rest), _) | (None, Some(rest)) => rest,
+        _ => return false,
+    };
+    let body = rest.trim_end_matches('/');
+    !s.contains('\0')
+        && !body.is_empty()
+        && body.split('/').all(|c| !matches!(c, "." | ".."))
+        && !body.contains("//")
+}
+
+/// `provision.gradle: {ro_dep_cache?}` — the JVM stack declaration.
+fn gradle(cx: &Cx, node: &Node, path: &str) -> R<()> {
+    let o = obj(cx, node, path, &["ro_dep_cache"])?;
+    if let Some(v) = o.get("ro_dep_cache") {
+        let at = o.at("ro_dep_cache");
+        let value = text(cx, v, &at)?;
+        if !is_ro_dep_cache_path(value) {
+            return Err(cx.err(
+                v,
+                &at,
+                "must be an absolute path or ~/<path> without . or .. components",
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Check one gate mapping and return its normalized form.
 fn gate(cx: &Cx, node: &Node, path: &str, pid: &str) -> R<(String, J)> {
     mapping(cx, node, path)?;
@@ -572,9 +604,12 @@ fn section(cx: &Cx, key: &str, node: &Node, pid: &str) -> R<J> {
         })?,
         "test_paths" | "test_config_paths" => globs(cx, node, path)?,
         "provision" => {
-            let o = obj(cx, node, path, &["packages"])?;
+            let o = obj(cx, node, path, &["packages", "gradle"])?;
             if let Some(v) = o.get("packages") {
                 texts(cx, v, &o.at("packages"))?;
+            }
+            if let Some(v) = o.get("gradle") {
+                gradle(cx, v, &o.at("gradle"))?;
             }
         }
         "retention" => {
@@ -783,6 +818,21 @@ mod tests {
             serde_json::json!({"id": "t", "command": ["pytest"], "required": true,
                                "phase": "pre-commit", "execution": "local"})
         );
+    }
+
+    #[test]
+    fn ro_dep_cache_is_absolute_or_home_relative_without_dot_components() {
+        for good in ["/var/cache/g", "~/.gradle/caches", "/a/b/", "~/x"] {
+            assert!(is_ro_dep_cache_path(good), "{good}");
+        }
+        for bad in [
+            "", "/", "~", "~/", "rel/x", "./x", "/a/../b", "/a/./b", "~/..", "/a//b", "~user/x",
+        ] {
+            assert!(!is_ro_dep_cache_path(bad), "{bad}");
+        }
+        let v = check("id: p\nprovision:\n  gradle: {ro_dep_cache: ~/.gradle/caches}\n").unwrap();
+        assert_eq!(v["provision"]["gradle"]["ro_dep_cache"], "~/.gradle/caches");
+        assert!(check("id: p\nprovision:\n  gradle: {cache: /x}\n").is_err());
     }
 
     #[test]

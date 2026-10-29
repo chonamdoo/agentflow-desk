@@ -86,7 +86,8 @@ REASONS: dict[str, dict] = {
     "review_unavailable": row(RESUME, ["env", "continue"], [
         "test_review::test_no_sandbox_backend_means_no_launchable_reviewer_and_review_unavailable"]),
     "gate_unavailable": row(RESUME, ["env", "continue"], [
-        "test_stop_gate::test_unavailable_required_gate_blocks_without_consuming_attempt"]),
+        "test_stop_gate::test_unavailable_required_gate_blocks_without_consuming_attempt",
+        "test_verify_jvm::test_a_toolchain_reading_outside_the_verify_set_is_unavailable_not_fail"]),
     "exec_unavailable": row(RESUME, ["env", "continue"], [], producer="5단계 exec 노드"),
     "budget_unknown": row(RESUME, ["continue"], [], producer="run USD 상한이 1a에 없다 (budget 행과 같음)"),
     "unknown_unresolved": row(RESUME, ["continue"], [],

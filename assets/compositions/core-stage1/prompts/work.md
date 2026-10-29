@@ -13,3 +13,7 @@ invocation" in the integration workspace, inside the plan's write scope.
 - You may leave an advisory handoff for the next session in
   `.agent-flow-scratch/handoff.json` (`af handoff schema`); it is advice,
   never evidence, and grants nothing.
+- If this invocation came back from review or verify, the reasons are under
+  'Rework reasons': fix each must-fix finding that holds against the spec and
+  the code; if one does not hold, say why in the handoff; then commit and
+  `af continue`.

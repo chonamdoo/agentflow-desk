@@ -11,6 +11,13 @@ of the session transcripts) and `tools/arch-score` (web profile; its judge
 runs under the same isolated child environment as the host).
 
 usage: python3 lumi_pilot.py <af binary> <out dir> [--tasks lumi-web,lumi-web-v1,lumi-web-L] [--workers 3]
+       [--stage-c --codex <codex CLI> [--codex-home DIR] --reps 3 --job-cap 400]
+
+`--stage-c` (design §17 Stage C 실행 규약): every arm's repo carries the
+harness gate `tools/cskill-gate.mjs` (Node's runner + the `cskill_gate`
+JUnit case); the on arm pins the Claude and Codex reviewers, its spec item is
+`test cskill_gate`, its completion is `run.done` after one harness
+`continue`, and its cost includes the reviewers.
 """
 
 from __future__ import annotations
@@ -58,12 +65,16 @@ def task_text(task: str) -> str:
     return text.replace(SKILL_SENTENCE, "").strip() + "\n\n" + c["bare_note"]
 
 
-def profile_yaml() -> str:
+GATE_FILE = "tools/cskill-gate.mjs"
+
+
+def profile_yaml(stage_c: bool = False) -> str:
+    command = f'["node", "{GATE_FILE}"]' if stage_c else '["node", "--test"]'
     return ("id: lumi\nbranching:\n  base: main\n  integration: main\npr:\n  target_branch: main\n"
-            "gates:\n  - id: test\n    command: [\"node\", \"--test\"]\n    required: true\n    timeout_s: 600\n")
+            f"gates:\n  - id: test\n    command: {command}\n    required: true\n    timeout_s: 600\n")
 
 
-def prepare(task: str, arm: str, root: Path, af_bin: Path) -> tuple[Path, Path, dict]:
+def prepare(task: str, arm: str, root: Path, af_bin: Path, stage_c: bool = False) -> tuple[Path, Path, dict]:
     c = case(task)
     home, repo = root / "home", root / "repo"
     home.mkdir(parents=True)
@@ -77,6 +88,9 @@ def prepare(task: str, arm: str, root: Path, af_bin: Path) -> tuple[Path, Path, 
         target = repo / dest
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(LUMI / task / src, target)
+    if stage_c:  # the same harness gate in every arm (Stage C 실행 규약)
+        (repo / "tools").mkdir(exist_ok=True)
+        shutil.copyfile(Path(__file__).resolve().parent / "harness" / "assets" / "cskill-gate.mjs", repo / GATE_FILE)
     git(repo, "add", "-A", home=home)
     git(repo, "commit", "-q", "-m", "task documents", home=home)
     skill = (LUMI / task / c["files"][SKILL_FILE]).read_bytes()
@@ -89,7 +103,8 @@ def prepare(task: str, arm: str, root: Path, af_bin: Path) -> tuple[Path, Path, 
     if arm == "off":
         return home, repo, facts
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C"}
-    subprocess.run([str(af_bin), "install", "--toolchain", f"node={NODE}"], cwd=repo, env=env,
+    reviewers = [w for name, path in sorted(runner.STAGE.reviewers.items()) for w in ("--toolchain", f"{name}={path}")]
+    subprocess.run([str(af_bin), "install", "--toolchain", f"node={NODE}", *reviewers], cwd=repo, env=env,
                    capture_output=True, text=True, check=True)
     local = repo / ".agent-flow" / "local-skills" / "architecture"
     local.mkdir(parents=True)
@@ -98,9 +113,9 @@ def prepare(task: str, arm: str, root: Path, af_bin: Path) -> tuple[Path, Path, 
         "skills:\n  - name: architecture\n    source: path\n    path: .agent-flow/local-skills/architecture\n"
         "attach:\n  core-stage1@1:\n    plan: [architecture]\n    work: [architecture]\n", encoding="utf-8")
     (repo / ".agent-flow" / "profiles").mkdir(parents=True, exist_ok=True)
-    (repo / ".agent-flow" / "profiles" / "lumi.yaml").write_text(profile_yaml(), encoding="utf-8")
+    (repo / ".agent-flow" / "profiles" / "lumi.yaml").write_text(profile_yaml(stage_c), encoding="utf-8")
     spec = root / "spec.md"
-    spec.write_text("- S1: the task statement is met (verify: manual)\n", encoding="utf-8")
+    spec.write_text(f"- S1: the task statement is met (verify: {runner.STAGE.spec_verifier})\n", encoding="utf-8")
     binary = repo / ".git" / "agent-flow" / "kit" / "bin" / "af"
     started = subprocess.run([str(binary), "start", "--composition", "core-stage1", "--profile", "lumi",
                               "--spec", str(spec)], cwd=repo, env=env, capture_output=True, text=True)
@@ -145,20 +160,34 @@ def arch(tree: Path, out: Path) -> dict:
     return json.loads(arch_path.read_text()) if arch_path.is_file() else {"error": done.stderr[-2000:]}
 
 
-def one(host, task: str, arm: str, af_bin: Path, out: Path) -> dict:
-    root = out / "runs" / f"{task}-{arm}"
-    home, checkout, facts = prepare(task, arm, root, af_bin)
+def one(host, task: str, arm: str, af_bin: Path, out: Path, rep: int = 0, stage_c: bool = False) -> dict:
+    root = out / "runs" / (f"{task}-{arm}" if not stage_c else f"{task}-{arm}-r{rep}")
+    home, checkout, facts = prepare(task, arm, root, af_bin, stage_c)
     started = time.monotonic()
     observed = host.run(task, arm, home, checkout, "lumi", task_text=task_text(task), facts=facts,
                         max_turns=MAX_TURNS, log=f"{task}-{arm}")
     wall = time.monotonic() - started
-    completed = runner.af_completed(facts, checkout, home) if arm == "on" else bool(observed["completed"])
+    stage_extra: dict = {}
+    if arm == "on" and stage_c:
+        stage_extra["completed_in_session"] = runner.run_done(facts)
+        stage_extra["finalize"] = runner.finalize(facts, home)
+        completed = runner.run_done(facts)
+        stage_extra["reviewers"] = runner.reviewer_cost(facts)
+    elif arm == "on":
+        completed = runner.af_completed(facts, checkout, home)
+    else:
+        completed = bool(observed["completed"])
     tree = snapshot(checkout, home, root / "graded" / "tree")
     scored = score(task, tree, home / ".claude" / "projects", root / "graded")
     judged = arch(tree, root / "graded")
     checklist = judged.get("checklist", {})
-    row = {"task": task, "arm": arm, "completed": completed, "usd": observed.get("usd"),
-           "tokens": claude_host.transcript_tokens(home) or observed.get("tokens"),
+    usd, tokens = observed.get("usd"), claude_host.transcript_tokens(home) or observed.get("tokens")
+    if "reviewers" in stage_extra:  # §17 Stage C: the on arm's cost includes its reviewers
+        rv = stage_extra["reviewers"]
+        usd = None if usd is None else usd + rv["usd"]
+        tokens = None if tokens is None else tokens + rv["tokens"]
+    row = {"task": task, "arm": arm, "rep": rep, "completed": completed, "usd": usd, "tokens": tokens,
+           **stage_extra,
            "turns": observed.get("num_turns"), "wall_s": round(wall, 1),
            "subtype": observed.get("subtype"), "model_observed": observed.get("model_observed"),
            "S": scored.get("S"), "G": scored.get("G"), "API": scored.get("API"), "UI": scored.get("UI"),
@@ -181,35 +210,59 @@ def main() -> int:
     ap.add_argument("--tasks", default="lumi-web,lumi-web-v1,lumi-web-L")
     ap.add_argument("--workers", type=int, default=3)
     ap.add_argument("--seed", default="s5-pilot-2026-10-29")
+    ap.add_argument("--stage-c", action="store_true")
+    ap.add_argument("--claude", default="/opt/claude-code/bin/claude")
+    ap.add_argument("--codex", default=None)
+    ap.add_argument("--codex-home", default=str(Path.home() / ".codex"))
+    ap.add_argument("--reps", type=int, default=1)
+    ap.add_argument("--job-cap", type=float, default=JOB_CAP_USD)
     a = ap.parse_args()
     a.out.mkdir(parents=True, exist_ok=True)
+    if a.stage_c:
+        if not a.codex:
+            ap.error("--stage-c needs --codex")
+        runner.STAGE = runner.StageConfig(reviewers={"claude": a.claude, "codex": a.codex},
+                                          spec_verifier="test cskill_gate", completion="done",
+                                          env={"CODEX_HOME": a.codex_home})
     host = claude_host.ClaudeHost(MODEL, run_cap_usd=RUN_CAP_USD, wall_minutes=WALL_MINUTES,
-                                  max_turns=MAX_TURNS, log_dir=a.out / "logs")
+                                  max_turns=MAX_TURNS, log_dir=a.out / "logs", extra_env=runner.STAGE.env)
     plan = []
     for task in a.tasks.split(","):
-        arms = list(ARMS)
-        random.Random(f"{a.seed}:{task}").shuffle(arms)
-        plan += [(task, arm) for arm in arms]
+        for rep in range(a.reps):
+            arms = list(ARMS)
+            random.Random(f"{a.seed}:{task}:{rep}" if a.stage_c else f"{a.seed}:{task}").shuffle(arms)
+            plan += [(task, arm, rep) for arm in arms]
+    done = set()
+    results_file = a.out / "results.jsonl"
+    if results_file.exists():  # resumable
+        for line in results_file.read_text(encoding="utf-8").splitlines():
+            r = json.loads(line)
+            if not r.get("error"):
+                done.add((r["task"], r["arm"], r.get("rep", 0)))
     (a.out / "plan.json").write_text(json.dumps({"seed": a.seed, "plan": plan, "host": host.version,
                                                  "run_cap_usd": RUN_CAP_USD, "wall_minutes": WALL_MINUTES,
-                                                 "max_turns": MAX_TURNS, "job_cap_usd": JOB_CAP_USD}, indent=1))
-    acc = budget.Accountant(job_cap_usd=JOB_CAP_USD, run_cap_usd=RUN_CAP_USD)
+                                                 "max_turns": MAX_TURNS, "job_cap_usd": a.job_cap,
+                                                 "stage_c": a.stage_c}, indent=1))
+    acc = budget.Accountant(job_cap_usd=a.job_cap, run_cap_usd=RUN_CAP_USD)
+    if results_file.exists():
+        for line in results_file.read_text(encoding="utf-8").splitlines():
+            acc.charge(json.loads(line).get("usd"))
     lock, results = threading.Lock(), a.out / "results.jsonl"
     inflight = [0]
 
     def go(entry):
-        task, arm = entry
+        task, arm, rep = entry
         with lock:
             pending = acc.total + inflight[0] * RUN_CAP_USD
-            if pending + RUN_CAP_USD > JOB_CAP_USD:
+            if pending + RUN_CAP_USD > a.job_cap:
                 print(f"skip {task} {arm}: budget", flush=True)
                 return
             inflight[0] += 1
         row = None
         try:
-            row = one(host, task, arm, a.af, a.out)
+            row = one(host, task, arm, a.af, a.out, rep, a.stage_c)
         except Exception as exc:  # noqa: BLE001 - a broken run is recorded, never silently dropped
-            row = {"task": task, "arm": arm, "error": repr(exc)[:2000], "usd": None}
+            row = {"task": task, "arm": arm, "rep": rep, "error": repr(exc)[:2000], "usd": None}
         finally:
             with lock:
                 inflight[0] -= 1
@@ -221,7 +274,7 @@ def main() -> int:
               f"err={row.get('error', '')[:120]} total={acc.total:.2f}", flush=True)
 
     with ThreadPoolExecutor(max_workers=a.workers) as pool:
-        list(pool.map(go, plan))
+        list(pool.map(go, [e for e in plan if e not in done]))
     print(json.dumps({"charged_usd": round(acc.total, 2)}), flush=True)
     return 0
 

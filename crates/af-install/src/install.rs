@@ -205,7 +205,8 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                 let known = toolchain::TOOLCHAIN
                     .iter()
                     .chain(toolchain::PROVIDERS.iter())
-                    .any(|(n, _)| *n == name);
+                    .any(|(n, _)| *n == name)
+                    || toolchain::DIR_TOOLCHAIN.contains(&name);
                 if !known {
                     return Err(format!("--toolchain {name}: unknown tool"));
                 }
@@ -1135,7 +1136,7 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
     };
 
     // The rest of the toolchain and the providers (the last plan step).
-    let tools = match toolchain::probe(
+    let mut tools = match toolchain::probe(
         &toolchain::TOOLCHAIN,
         path_var.as_deref(),
         &opts.toolchain,
@@ -1144,6 +1145,15 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         Ok(v) => v,
         Err(e) => return out.refuse(e),
     };
+    // Directory pins (`java`, `android-sdk`): explicit only (§32.x).
+    match toolchain::probe_dirs(&opts.toolchain, &excluded) {
+        Ok(pins) => {
+            if let Some(map) = tools.as_object_mut() {
+                map.extend(pins);
+            }
+        }
+        Err(e) => return out.refuse(e),
+    }
     let providers = match toolchain::probe(
         &toolchain::PROVIDERS,
         path_var.as_deref(),
