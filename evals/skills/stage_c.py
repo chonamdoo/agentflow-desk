@@ -116,6 +116,8 @@ def main() -> int:
         task, stratum, arm = entry
         for attempt in range(budget.MAX_PROVIDER_RETRIES + 1):
             if not gate.try_launch():
+                # Never silent: a run the budget cannot reserve is named.
+                print(f"skip {task} {stratum} {arm}: budget (in-flight runs reserve the run cap)", flush=True)
                 return None
             result = None
             try:
