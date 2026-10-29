@@ -12,7 +12,7 @@ The fixture is a plain subprocess that prints a review (design §9: "정상
 verdict subprocess"). What it prints and how it exits comes from the JSON
 file named by ``AF_FIXTURE_REVIEW`` in the environment ``continue`` runs
 with (the reviewer inherits it): ``{"<provider>"|"*": {"stdout": text,
-"stdout_b64": base64, "stderr": text, "exit": n, "sleep": s, "child": bool}}``. Each launch
+"stdout_b64": base64, "stderr": text, "refresh": text (written to $CODEX_HOME/auth.json), "exit": n, "sleep": s, "child": bool}}``. Each launch
 also writes what it received — ``argv``, ``cwd``, ``HOME``, the prompt files
 it was handed — to ``$HOME/fixture-<provider>-<n>.json`` (the reviewer's
 provider state home, the one place the profile lets it write), so a guard
@@ -69,6 +69,17 @@ for word in sys.argv[1:]:
                 files[token] = handle.read().decode("utf-8", "replace")
 seen = {"argv": sys.argv[1:], "cwd": os.getcwd(), "home": home, "files": files,
         "env_keys": sorted(os.environ), "pid": os.getpid()}
+codex_home = os.environ.get("CODEX_HOME")
+if codex_home:
+    seen["codex_home"] = codex_home
+    try:
+        with open(os.path.join(codex_home, "auth.json")) as handle:
+            seen["codex_auth"] = handle.read()
+    except OSError:
+        seen["codex_auth"] = None
+    if spec.get("refresh") is not None:
+        with open(os.path.join(codex_home, "auth.json"), "w") as handle:
+            handle.write(spec["refresh"])
 if spec.get("child"):
     subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
 n = 0

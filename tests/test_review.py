@@ -1165,3 +1165,28 @@ def test_an_unauthenticated_reviewer_is_named_with_its_env_keys(af_bin: Path, tm
     assert "codex" in line and "OPENAI_API_KEY" in line and "CODEX_API_KEY" in line and "claude" not in line
     assert "review_auth" not in result.stdout
     assert b"review_auth" not in (vh.run_dir(rp, body) / "ledger.jsonl").read_bytes()
+
+
+def test_codex_reviewer_uses_the_subscription_login_copy_and_writes_back_a_refresh(af_bin: Path, tmp_path: Path):
+    """원장 #197 — 유지(reviewer는 사용자 HOME을 쓰지 않는다) — 설계 §21(2026-10-29 사용자 지시, 구독 로그인 Codex): env 키가 없으면 제어기가 `~/.codex/auth.json`을 그 job의 provider home으로 복사하고 `CODEX_HOME`을 그 사본으로 준다; 갱신된 사본은 원본이 그대로일 때만 되쓰고 사본은 지운다; Claude reviewer와 env 키가 있는 Codex에는 복사하지 않는다."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    original = rp.home / ".codex" / "auth.json"
+    original.parent.mkdir(parents=True)
+    original.write_text('{"tokens": "ORIGINAL"}', encoding="utf-8")
+    env = rh.config(tmp_path, {"codex": {"refresh": '{"tokens": "REFRESHED"}'}})
+    _, result = rh.to_review(rp, body, env)
+    assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
+    [codex] = rh.launches(rp, "codex")
+    assert codex["codex_auth"] == '{"tokens": "ORIGINAL"}'
+    assert Path(codex["codex_home"]).is_relative_to(sh.state_root(rp)) and Path(codex["codex_home"]) != original.parent
+    assert "codex_home" not in rh.launches(rp, "claude")[0]
+    assert original.read_text(encoding="utf-8") == '{"tokens": "REFRESHED"}'  # the rotated token survives
+    assert not list(sh.state_root(rp).rglob("auth.json")), "the copy is removed after the job"
+    assert b"REFRESHED" not in (vh.run_dir(rp, body) / "ledger.jsonl").read_bytes()
+
+    keyed_rp, keyed_body, _ = rh.setup(af_bin, tmp_path / "keyed")
+    keyed_original = keyed_rp.home / ".codex" / "auth.json"
+    keyed_original.parent.mkdir(parents=True)
+    keyed_original.write_text("{}", encoding="utf-8")
+    rh.to_review(keyed_rp, keyed_body, {**rh.config(tmp_path / "keyed", {}), "OPENAI_API_KEY": "sk-fixture"})
+    assert "codex_home" not in rh.launches(keyed_rp, "codex")[0]

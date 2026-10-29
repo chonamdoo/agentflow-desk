@@ -66,6 +66,86 @@ type Collected = (Map<String, Value>, Option<Vec<u8>>, Map<String, Value>);
 /// this one) and its template asset.
 pub const GENERALIST: &str = "correctness";
 const TEMPLATE: &str = "templates/_shared/review/correctness.md";
+
+/// A provider's subscription login copied into the reviewer's provider home
+/// for one job (design §21, 2026-10-29 user decision): the reviewer never
+/// reads or writes the user's HOME; the controller copies the login in,
+/// writes a refreshed token back only when the original is still the one it
+/// copied, and removes the copy.
+struct SeededLogin {
+    /// The directory the reviewer is pointed at (`CODEX_HOME`).
+    dir: PathBuf,
+    original: PathBuf,
+    copied_digest: String,
+}
+
+impl SeededLogin {
+    const FILE: &'static str = "auth.json";
+
+    /// Codex: `$CODEX_HOME` or `$HOME/.codex`, only when no env key is set.
+    fn codex(provider_home: &Path) -> Option<Self> {
+        let keyed = launch::auth_env("codex")
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+        if keyed {
+            return None;
+        }
+        let source = std::env::var_os("CODEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))?;
+        Self::seed(&source.join(Self::FILE), &provider_home.join(".codex"))
+    }
+
+    fn seed(original: &Path, dir: &Path) -> Option<Self> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let bytes = fs::read(original).ok()?;
+        fs::create_dir_all(dir).ok()?;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(dir.join(Self::FILE))
+            .ok()?;
+        std::io::Write::write_all(&mut file, &bytes).ok()?;
+        Some(Self {
+            dir: dir.to_owned(),
+            original: original.to_owned(),
+            copied_digest: sha256_hex(&bytes),
+        })
+    }
+
+    /// Write a refreshed copy back (temp file + rename next to the original)
+    /// when the original is unchanged since the copy; then remove the copy.
+    fn finish(self) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let copy = self.dir.join(Self::FILE);
+        if let (Ok(now), Ok(current)) = (fs::read(&copy), fs::read(&self.original))
+            && sha256_hex(&now) != self.copied_digest
+            && sha256_hex(&current) == self.copied_digest
+            && let Some(parent) = self.original.parent()
+        {
+            let tmp = parent.join(format!(".auth.json.af-{}", std::process::id()));
+            let written = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)
+                .and_then(|mut f| {
+                    std::io::Write::write_all(&mut f, &now).and_then(|()| f.sync_all())
+                });
+            if written.is_ok() {
+                if fs::rename(&tmp, &self.original).is_err() {
+                    let _ = fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+        let _ = fs::remove_file(&copy);
+    }
+}
 const SPEC_ARTIFACT: &str = ".agent-flow/spec.md";
 const TIMEOUT: Duration = Duration::from_secs(1800);
 const OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -801,7 +881,18 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                         let mut on_start = |pid: u32, start: Option<u64>| {
                             let _ = fs::write(&pidfile, format!("{pid}:{}", start.unwrap_or(0)));
                         };
-                        af_sandbox::execute_observed(
+                        // §21 2026-10-29: the subscription login, copied for this job only.
+                        let login = if slot.reviewer.provider == "codex" {
+                            SeededLogin::codex(&home)
+                        } else {
+                            None
+                        };
+                        if let Some(l) = &login {
+                            profile
+                                .env
+                                .push(("CODEX_HOME".into(), l.dir.to_string_lossy().into_owned()));
+                        }
+                        let out = af_sandbox::execute_observed(
                             backend,
                             &profile,
                             &cx.protect,
@@ -809,7 +900,11 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             limits,
                             &mut on_start,
                         )
-                        .ok()
+                        .ok();
+                        if let Some(l) = login {
+                            l.finish();
+                        }
+                        out
                     }
                 }
             }
@@ -936,4 +1031,49 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         busy: false,
         unauthenticated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("af-seed-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_refresh_is_written_back_only_over_the_copied_original() {
+        let root = dir("login");
+        let original = root.join("user").join("auth.json");
+        fs::create_dir_all(original.parent().unwrap()).unwrap();
+        // The user refreshed the original meanwhile: the user's token wins.
+        fs::write(&original, "A").unwrap();
+        let seeded = SeededLogin::seed(&original, &root.join("home").join(".codex")).unwrap();
+        fs::write(seeded.dir.join(SeededLogin::FILE), "B").unwrap();
+        fs::write(&original, "C").unwrap();
+        let copy = seeded.dir.join(SeededLogin::FILE);
+        seeded.finish();
+        assert_eq!(fs::read_to_string(&original).unwrap(), "C");
+        assert!(!copy.exists());
+        // An unrefreshed copy changes nothing.
+        let seeded = SeededLogin::seed(&original, &root.join("home2").join(".codex")).unwrap();
+        seeded.finish();
+        assert_eq!(fs::read_to_string(&original).unwrap(), "C");
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            let s = SeededLogin::seed(&original, &root.join("home3").join(".codex")).unwrap();
+            let m = fs::metadata(s.dir.join(SeededLogin::FILE))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            s.finish();
+            m
+        };
+        assert_eq!(mode, 0o600);
+        let _ = fs::remove_dir_all(&root);
+    }
 }
