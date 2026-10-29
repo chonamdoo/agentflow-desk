@@ -1189,6 +1189,20 @@ pub struct StackPin {
     pub disagreement: Option<Value>,
     #[serde(default)]
     pub local_override_digest: Option<String>,
+    /// The Gradle init scripts `start` pinned for this stack (§32.x
+    /// feat/1a-gradle-home-provision); the key exists only when non-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gradle_init: Vec<GradleInitPin>,
+}
+
+/// One pinned Gradle init script: the declared path, its `init.d` name and
+/// the sha256 of the bytes copied to `bundle/gradle-init.<stack>.<name>`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GradleInitPin {
+    pub source: String,
+    pub name: String,
+    pub sha256: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

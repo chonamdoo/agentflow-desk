@@ -450,6 +450,41 @@ impl RunDir {
         result
     }
 
+    /// Every entry below `<subdir>/` for an export (§32.x `feat/1b-export`):
+    /// sorted relative paths with what was found. Nothing is followed: each
+    /// name is judged by `lstat` against its parent fd, a regular file is
+    /// opened `O_NOFOLLOW` and checked again with `fstat`, a symlink's target
+    /// is never read. Directories deeper than `max_depth` are not entered;
+    /// a file larger than `max_bytes` is not read. A missing `<subdir>` is
+    /// no entry.
+    pub fn collect(
+        &self,
+        subdir: &str,
+        max_depth: usize,
+        max_bytes: u64,
+    ) -> io::Result<Vec<(String, Found)>> {
+        let mut out = Vec::new();
+        match statat(&self.dir, subdir, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(rustix::io::Errno::NOENT) => return Ok(out),
+            Err(errno) => return Err(errno.into()),
+            Ok(st) => match rustix::fs::FileType::from_raw_mode(st.st_mode) {
+                rustix::fs::FileType::Directory => {}
+                rustix::fs::FileType::Symlink => {
+                    out.push((subdir.to_owned(), Found::Symlink));
+                    return Ok(out);
+                }
+                _ => {
+                    out.push((subdir.to_owned(), Found::NotRegular));
+                    return Ok(out);
+                }
+            },
+        }
+        let fd = openat(&self.dir, subdir, DIR_FLAGS, Mode::empty())?;
+        walk(&fd, subdir, 1, max_depth, max_bytes, &mut out)?;
+        out.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        Ok(out)
+    }
+
     /// Whether the run dir holds `name` (no symlink following).
     pub fn has(&self, name: &str) -> bool {
         statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
@@ -489,6 +524,93 @@ impl RunDir {
         kill_seam("AF_TEST_KILL_AFTER", &kind);
         Ok(read.ledger.records.len() as u64 + 1)
     }
+}
+
+/// What [`RunDir::collect`] found at one path.
+pub enum Found {
+    File(Vec<u8>),
+    Symlink,
+    NotRegular,
+    TooDeep,
+    TooLarge(u64),
+    /// A name that is not valid UTF-8.
+    BadName,
+}
+
+fn walk(
+    dir: &OwnedFd,
+    at: &str,
+    depth: usize,
+    max_depth: usize,
+    max_bytes: u64,
+    out: &mut Vec<(String, Found)>,
+) -> io::Result<()> {
+    let mut names = Vec::new();
+    for entry in rustix::fs::Dir::read_from(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        names.push(name.to_vec());
+    }
+    for raw in names {
+        let Ok(name) = String::from_utf8(raw) else {
+            out.push((format!("{at}/"), Found::BadName));
+            continue;
+        };
+        let path = format!("{at}/{name}");
+        let st = match statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(rustix::io::Errno::NOENT) => continue,
+            Err(errno) => return Err(errno.into()),
+        };
+        match rustix::fs::FileType::from_raw_mode(st.st_mode) {
+            rustix::fs::FileType::Symlink => out.push((path, Found::Symlink)),
+            rustix::fs::FileType::Directory if depth >= max_depth => {
+                out.push((path, Found::TooDeep))
+            }
+            rustix::fs::FileType::Directory => {
+                let sub = openat(dir, name.as_str(), DIR_FLAGS, Mode::empty())?;
+                walk(&sub, &path, depth + 1, max_depth, max_bytes, out)?;
+            }
+            rustix::fs::FileType::RegularFile => {
+                let fd = match openat(
+                    dir,
+                    name.as_str(),
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::NOENT) => continue,
+                    Err(rustix::io::Errno::LOOP) => {
+                        out.push((path, Found::Symlink));
+                        continue;
+                    }
+                    Err(errno) => return Err(errno.into()),
+                };
+                let held = fstat(&fd)?;
+                if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
+                    out.push((path, Found::NotRegular));
+                    continue;
+                }
+                let size = u64::try_from(held.st_size).unwrap_or(u64::MAX);
+                if size > max_bytes {
+                    out.push((path, Found::TooLarge(size)));
+                    continue;
+                }
+                let mut bytes = Vec::new();
+                File::from(fd).take(max_bytes + 1).read_to_end(&mut bytes)?;
+                if bytes.len() as u64 > max_bytes {
+                    out.push((path, Found::TooLarge(bytes.len() as u64)));
+                    continue;
+                }
+                out.push((path, Found::File(bytes)));
+            }
+            _ => out.push((path, Found::NotRegular)),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

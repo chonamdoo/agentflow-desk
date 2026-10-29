@@ -14,7 +14,8 @@
 //! read-only host adapter views `af host …` (design §8.2) and `sandbox
 //! probe|exec` (PR 8, relayed like every non-self-handled command), and
 //! `stack list|check|confirm|set|remove` (PR 17), and
-//! `skill attach|detach|add|list|show|check` (PR 16). Arguments match
+//! `skill attach|detach|add|list|show|check` (PR 16), and the 1b `export
+//! --run <id> --out <file>` / `replay --export <file>` (§32.x feat/1b-export). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -28,7 +29,9 @@
 mod claim;
 mod compose;
 mod decl;
+mod export;
 mod gitctl;
+mod gradle;
 mod hook;
 mod host;
 mod interp;
@@ -68,12 +71,13 @@ use store::RunDir;
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
-                     | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> \
+                     | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> | af replay --export <file> \
+                     | af export --run <uuidv7> --out <file> [--redact-free-text] [--support] \
                      | af start --composition <id> [options] \
                      | af status [--run <uuidv7> | --worktree int-<run>] \
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
-                     | af install [options] \
+                     | af install [options] | af gc [--apply] \
                      | af plan schema | af plan submit <file|-> [--run <uuidv7>|--worktree int-<run>] \
                      | af spec confirm --worktree int-<run> --spec-rev <n> --delta <digest> \
                      | af spec approve <spec-id> --worktree int-<run> --spec-rev <n> \
@@ -171,6 +175,8 @@ enum Command {
     BoundaryDumpConstants,
     LauncherAsBare(String),
     Replay(String),
+    ReplayExport(String),
+    Export(export::ExportOpts),
     Start(Vec<String>),
     Continue(lifecycle::ContinueOpts),
     Decl(decl::DeclCommand),
@@ -187,10 +193,11 @@ enum Command {
     Stack(Vec<String>),
     Skill(Vec<String>),
     Recorder(recorder::Recorder),
+    Gc(bool),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
-fn is_uuidv7(id: &str) -> bool {
+pub(crate) fn is_uuidv7(id: &str) -> bool {
     let bytes = id.as_bytes();
     bytes.len() == 36
         && bytes.iter().enumerate().all(|(i, b)| match i {
@@ -242,6 +249,10 @@ fn parse(args: &[String]) -> Option<Command> {
             Some(Command::LauncherAsBare((*word).to_owned()))
         }
         ["replay", "--run", id] if is_uuidv7(id) => Some(Command::Replay((*id).to_owned())),
+        ["replay", "--export", file] if !file.is_empty() => {
+            Some(Command::ReplayExport((*file).to_owned()))
+        }
+        ["export", rest @ ..] => export::parse(rest).map(Command::Export),
         ["start", ..] => Some(Command::Start(args[1..].to_vec())),
         ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
         ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
@@ -263,6 +274,7 @@ fn parse(args: &[String]) -> Option<Command> {
             w.get(3).map(|h| (*h).to_owned()),
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
+        ["gc", rest @ ..] => af_install::gc::parse(rest).map(Command::Gc),
         ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
         ["skill", _, ..] => Some(Command::Skill(args[1..].to_vec())),
         _ => None,
@@ -275,6 +287,8 @@ fn relayable(args: &[String]) -> bool {
         None => false,
         Some(first) if SELF_HANDLED.contains(&first) => false,
         Some("run") if args.get(1).is_some_and(|a| a == "install") => false,
+        // §32.x feat/1b-export: an export archive is checked without a repository.
+        Some("replay") if args.get(1).is_some_and(|a| a == "--export") => false,
         Some(_) => !is_dir_shorthand(args),
     }
 }
@@ -290,7 +304,7 @@ fn exec_fd(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Err
 }
 
 /// A command's outcome: stdout text and exit code, or an error for stderr.
-type Outcome = Result<(String, u8), (String, u8)>;
+pub(crate) type Outcome = Result<(String, u8), (String, u8)>;
 
 fn stub(command: &Command) -> String {
     match command {
@@ -308,7 +322,7 @@ fn stub(command: &Command) -> String {
     }
 }
 
-fn cwd() -> Result<std::path::PathBuf, (String, u8)> {
+pub(crate) fn cwd() -> Result<std::path::PathBuf, (String, u8)> {
     std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))
 }
 
@@ -440,6 +454,22 @@ fn install(args: &[String]) -> Outcome {
     }
 }
 
+/// `af gc [--apply]` (design §32.x `feat/1b-install-maint`): the run lock
+/// is the ledger lock every appender takes (bounded wait).
+fn gc(apply: bool) -> Outcome {
+    let cwd = cwd()?;
+    let outcome = af_install::gc::gc(&cwd, apply, |common, run| {
+        RunDir::open(common, run)?.lock_timeout(std::time::Duration::from_secs(10))
+    });
+    let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
+    if outcome.code == 0 {
+        Ok((outcome.stdout, 0))
+    } else {
+        let _ = io::stdout().lock().write_all(outcome.stdout.as_bytes());
+        Err((String::new(), outcome.code))
+    }
+}
+
 /// Resolve the run directory from the working directory. Never guesses:
 /// no repository, a broken pointer or no such run is exit 2.
 fn open_run(run: &str) -> Result<RunDir, (String, u8)> {
@@ -465,7 +495,10 @@ fn replay(run: &str) -> Outcome {
         Verdict::Diverged => 1,
         Verdict::Unverifiable => 2,
     };
-    Ok((line(&report), code))
+    // §32.x feat/1b-export: the digest an export's manifest carries.
+    let mut value = serde_json::to_value(&report).map_err(|e| (format!("report: {e}"), 1))?;
+    value["decisions_sha256"] = json!(af_core::decisions_digest(&report));
+    Ok((line(&value), code))
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` (UTC). Record metadata only; `next()` never reads it.
@@ -506,6 +539,8 @@ pub(crate) fn exit_code(decision: &Decision) -> u8 {
 fn run(command: &Command) -> Outcome {
     match command {
         Command::Replay(run) => replay(run),
+        Command::ReplayExport(file) => export::replay_export(file),
+        Command::Export(opts) => export::run(opts),
         Command::Start(args) => start::run(args),
         Command::Continue(opts) => lifecycle::continue_cmd(opts),
         Command::Decl(command) => decl::run(command),
@@ -523,6 +558,7 @@ fn run(command: &Command) -> Outcome {
         Command::Host(command) => host::run(command),
         Command::Stack(args) => stack_staging::run(args),
         Command::Skill(args) => skill_cmd::run(args),
+        Command::Gc(apply) => gc(*apply),
         other => Ok((stub(other), 0)),
     }
 }
@@ -551,7 +587,10 @@ fn main() -> ExitCode {
         };
         let (word, why) = match relay {
             af_install::Relay::Here => ("", String::new()),
-            af_install::Relay::Exec(file, path) => {
+            af_install::Relay::Exec(file, path, stale) => {
+                if let Some(warning) = stale {
+                    let _ = writeln!(io::stderr().lock(), "{warning}");
+                }
                 let error = exec_fd(&file, &argv0, &raw[1..]);
                 let _ = writeln!(
                     io::stderr().lock(),

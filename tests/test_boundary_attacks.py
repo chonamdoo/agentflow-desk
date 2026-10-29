@@ -521,6 +521,8 @@ CONTROLLED = {
     ("SpecChecked", "missing"), ("SpecDeltaConfirmed", "artifact_digest"),
     ("SpecDeltaConfirmed", "delta_digest"),
     ("SpecObserved", "artifact_digest"), ("SpecObserved", "delta_digest"), 
+    # §32.x feat/1a-gradle-home-provision: a schema-checked path (secret-checked at start), its basename, a digest.
+    ("GradleInitPin", "name"), ("GradleInitPin", "sha256"), ("GradleInitPin", "source"),
     ("StackPin", "digest"), ("StackPin", "ignored_overrides"),
     ("StackPin", "local_override_digest"), 
     ("StackPin", "signals"), ("TaskEvidenced", "sha"), ("TeamPin", "blob_oid"),
