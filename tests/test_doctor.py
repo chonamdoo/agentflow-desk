@@ -18,6 +18,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 import install_helpers as ih
 import ledger_fixture as lf
 import review_helpers as rh
@@ -26,7 +28,7 @@ import verify_helpers as vh
 
 IDS = {
     "kit.installed", "kit.moved", "kit.binary", "kit.stale_origin", "kit.records", "kit.links", "kit.asset",
-    "host.registration", "host.grade", "host.stale_row", "host.reviewers", "sandbox.backend",
+    "host.registration", "host.trust", "host.grade", "host.stale_row", "host.reviewers", "sandbox.backend",
     "toolchain.pin", "toolchain.provider", "pricing.retirement", "stack.declaration", "stack.banner",
     "stack.run_pin", "skill.declaration", "skill.warning", "skill.run_pin", "doctor.check",
 }
@@ -320,3 +322,27 @@ def test_doctor_retirement_calendar_is_strict_and_empty_in_this_kit(af_bin: Path
     sh.ok_start(rp, "--model", f"reviewer={model}")
     _, body, _ = _doctor(af_bin, rp.leader, rp.home)
     assert not _rows(body, "pricing.retirement")
+
+
+@pytest.mark.parametrize("host", ("codex", "omp", "pi"))
+def test_doctor_checks_every_host_registration_with_one_rule(af_bin: Path, tmp_path: Path, host: str):
+    """원장 #295 — 유지(세 host 등록 integrity 동형, host 설정 읽기 전용) — 설계 §32.x `feat/1b-codex-omp-adapters` `doctor` 배선: Codex·OMP·Pi 등록도 이 kit의 같은 검증기로 대조된다 — 그대로면 `host.registration` 행 0, managed 항목·생성 extension 변조·부재는 warning + `af install`, 재설치가 지운다; Codex는 trust 안내 info 행 1개(쓰기 0)."""
+    rp = sh.setup(af_bin, tmp_path, install_args=("--hosts", host))
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert not _rows(body, "host.registration")
+    trust = _rows(body, "host.trust")
+    assert [(c["subject"], c["severity"]) for c in trust] == ([("codex", "info")] if host == "codex" else [])
+    file = rp.leader / {"codex": ".codex/hooks.json", "omp": ".omp/extensions/agent-flow-hooks.ts",
+                        "pi": ".pi/extensions/agent-flow-hooks.ts"}[host]
+    file.write_bytes(file.read_bytes().replace(b"spool-command-run", b"spool-command-ran"))
+    before = _state(rp)
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert _state(rp) == before
+    [row] = _rows(body, "host.registration")
+    assert (row["subject"], row["severity"], row["fix"]) == (host, "warning", "af install")
+    file.unlink()
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert [c["subject"] for c in _rows(body, "host.registration")] == [host]
+    ih.ok_install(af_bin, rp.leader, rp.home, "--hosts", host)
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert not _rows(body, "host.registration")
