@@ -13,7 +13,7 @@ S5는 27 run 계획 중 4 run 뒤 중단했다(남은 비용 약 $200·9시간 �
 | overall | fail (탐색) | |
 
 - 규칙 준수(규칙 전부 지킴): on 37/40 · native 38/40 · off 0/40 — 스킬 효과는 크고, on과 native는 같다.
-- on 미완료 12/40(완료 28): 미완료 중 다수가 reviewer `request-changes` 뒤 rework에서 작업자가 사유를 못 보고 멈춤(§34). reviewer 판정: Claude request-changes 4/41, Codex 13/41.
+- on 미완료 10/40(완료 30): 미완료 중 다수가 reviewer `request-changes` 뒤 rework에서 작업자가 사유를 못 보고 멈춤(§34). reviewer 판정: Claude request-changes 4/41, Codex 13/41.
 - 비용: on의 usd 중앙값이 native의 약 1.7–2.8배(stratum별 `strata.*.usd_median`), reviewer 비용 중앙 $0.16–0.44/run 포함.
 - 총 비용 $117.4(봉인 $86 + S5 $31).
 
