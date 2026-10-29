@@ -61,10 +61,13 @@ def test_catalog_covers_c01_to_c21_for_every_host_with_existing_guards():
                 assert re.search(r"PR \d+", cell["note"]), where
             for node in cell["guards"]:
                 assert NODE.match(node) and _defined(node), (where, node)
-    # Hosts without an adapter in this kit are never claimed to pass a hook-layer row.
-    for host in ("codex", "omp", "pi"):
-        for cid in ("C01", "C03", "C05", "C12", "C20"):
-            assert cat["checks"][cid]["hosts"][host]["ld"] == "no_adapter", (cid, host)
+    # Every host has an adapter since 1b PR 6 (§32.x feat/1b-codex-omp-adapters): no `no_adapter`
+    # cell is left, and hosts that are not installed here are never claimed measured.
+    for cid, check in cat["checks"].items():
+        for host, cell in check["hosts"].items():
+            assert cell["ld"] != "no_adapter", (cid, host)
+            if host in ("omp", "pi"):
+                assert cell["lh"] in ("unmeasured", "not_applicable"), (cid, host)
 
 
 # --- the shipped asset -----------------------------------------------------------------
@@ -117,9 +120,10 @@ def test_conformance_grades_follow_the_derivation_rule(af_bin: Path, tmp_path: P
         assert row["last_verified_version"] == derived["last_verified_version"], host
     rows = cl.asset()["hosts"]
     assert set(rows["claude"]["grades"].values()) == {"degraded"}
+    assert set(rows["codex"]["grades"].values()) == {"degraded"}
     assert rows["generic"]["grades"] == {"session": "degraded", "worker": "unsupported", "reviewer": "unsupported"}
-    for host in ("codex", "omp", "pi"):
-        assert set(rows[host]["grades"].values()) == {"unsupported"}, host
+    for host in ("omp", "pi"):
+        assert rows[host]["grades"] == {"session": "degraded", "worker": "degraded", "reviewer": "unsupported"}, host
     # A fully measured, complete, delta-free row would be `full`: the rule is not a constant.
     caps = cl.capabilities(af_bin, tmp_path, "claude")
     ideal = copy.deepcopy(rows["claude"])
@@ -178,7 +182,7 @@ def test_ld_hook_scenarios_match_per_host_expectations(af_bin: Path, tmp_path: P
 
 @pytest.mark.parametrize("scenario", [n for n, s in cl.scenarios().items() if "partial" in s])
 def test_ld_hook_fixtures_share_the_partial_record_across_adapters(af_bin: Path, tmp_path: Path, scenario: str):
-    """원장 #195 — 유지(host마다 다른 payload가 같은 부분 레코드로; R12 K4 규칙 7) — 설계 §32.x: 한 시나리오의 Claude·generic fixture는 `(event class, tool.class, command, paths)`가 같다."""
+    """원장 #195 — 유지(host마다 다른 payload가 같은 부분 레코드로; R12 K4 규칙 7) — 설계 §32.x: 한 시나리오의 host fixture(Claude·Codex 캡처·OMP·Pi shim·generic)는 `(event class, tool.class, command, paths)`가 같다."""
     import host_cli as hc
 
     case = cl.scenarios()[scenario]
@@ -186,7 +190,7 @@ def test_ld_hook_fixtures_share_the_partial_record_across_adapters(af_bin: Path,
            "LIFECYCLE": "status_json: {}\n", "SESSION": cl.SESSION}
     expected = cl.fill(case["partial"], ctx)
     seen = 0
-    for host in ("claude", "generic"):
+    for host in cl.HOSTS:
         if host not in case["hosts"]:
             continue
         step = case["hosts"][host]["steps"][0]
@@ -196,28 +200,15 @@ def test_ld_hook_fixtures_share_the_partial_record_across_adapters(af_bin: Path,
                    "paths": event["paths"]}
         assert partial == expected, host
         seen += 1
-    assert seen == 2
+    assert seen >= 2
 
 
-def test_ld_hosts_without_an_adapter_make_no_judgement(af_bin: Path, tmp_path: Path):
-    """원장 #328 — 유지(recorder는 정확한 `--host`만 관리 hook으로 인정) — 설계 §32.x·§32.5: adapter 없는 host(`--host codex|omp`)의 hook 호출은 추측 정규화 없이 판정 0(exit 0·출력 0·spool·binding 불변), `--host pi`는 usage rc 2."""
-    repo, run = cl.setup(af_bin, tmp_path, "claude")
-    bh.ok_bind(repo, run, cl.SESSION)
-    before = (bh.spool_records(run.path), bh.bindings(repo))
-    data = cl.payload("claude/post_tool_use.json", {**cl.context(repo, run), "COMMAND": "pytest -q",
-                                                     "CWD": str(run.path), "STDOUT": ""})
-    for host in ("codex", "omp"):
-        for name in ("spool-command-run", "bind-host-worktree", "session-render", "session-compacting"):
-            result = cl.run_hook(repo, name, host, data, run.path)
-            assert (result.returncode, result.stdout) == (0, ""), (host, name, result.stderr)
-    assert cl.run_hook(repo, "spool-command-run", "pi", data, run.path).returncode == 2
-    assert (bh.spool_records(run.path), bh.bindings(repo)) == before
-
-
-def test_ld_c20_registered_commands_reach_binding_and_spool(af_bin: Path, tmp_path: Path):
-    """원장 #195 — 유지(matcher는 host 셸 tool 이름의 정확 일치; 무발화는 설치 → 발화 → spool 도착으로 검증, multi r1 C20) — 설계 §32.x C20 L-D: install이 등록한 명령 문자열을 host처럼 `/bin/sh -c`로 실행하면 bind가 binding을, spool이 ws spool 레코드를 남긴다."""
-    repo, run = cl.setup(af_bin, tmp_path, "claude")
-    settings = ih.claude_settings(repo.leader)
+@pytest.mark.parametrize("host", ("claude", "codex"))
+def test_ld_c20_registered_commands_reach_binding_and_spool(af_bin: Path, tmp_path: Path, host: str):
+    """원장 #195 — 유지(matcher는 host 셸 tool 이름의 정확 일치; 무발화는 설치 → 발화 → spool 도착으로 검증, multi r1 C20) — 설계 §32.x C20 L-D: install이 등록한 명령 문자열(Claude `.claude/settings.local.json`, Codex `.codex/hooks.json`)을 host처럼 `/bin/sh -c`로 실행하면 bind가 binding을, spool이 ws spool 레코드를 남긴다(Codex는 lifecycle receipt 줄로 결속, #327)."""
+    repo, run = cl.setup(af_bin, tmp_path, host)
+    file = ".claude/settings.local.json" if host == "claude" else ".codex/hooks.json"
+    settings = json.loads((repo.leader / file).read_text(encoding="utf-8"))
     by_name = {}
     for group in settings["hooks"]["PostToolUse"]:
         for h in group["hooks"]:
@@ -234,16 +225,17 @@ def test_ld_c20_registered_commands_reach_binding_and_spool(af_bin: Path, tmp_pa
         return subprocess.run(["/bin/sh", "-c", command], cwd=run.path, env=ih.env(repo.home),
                               input=json.dumps(data).encode(), capture_output=True, timeout=60, check=False)
 
-    bind = cl.payload("claude/post_tool_use.json", {**ctx, "COMMAND": f"af status --worktree {run.ws}",
-                                                     "CWD": str(run.path), "STDOUT": ctx["LIFECYCLE"]})
+    fixture = cl.BIND_FIXTURE[host]
+    bind = cl.payload(fixture, {**ctx, "COMMAND": f"af status --worktree {run.ws}", "CWD": str(run.path),
+                                "STDOUT": ctx["LIFECYCLE"] + ctx["RECEIPT_STATUS"]})
     assert fire("bind-host-worktree", bind).returncode == 0
     assert cl.live_count(repo, run) == 1
-    spool = cl.payload("claude/post_tool_use.json", {**ctx, "COMMAND": "echo af-conformance-probe",
-                                                      "CWD": str(run.path), "STDOUT": "af-conformance-probe\n"})
+    spool = cl.payload(fixture, {**ctx, "COMMAND": "echo af-conformance-probe",
+                                 "CWD": str(run.path), "STDOUT": "af-conformance-probe\n"})
     assert fire("spool-command-run", spool).returncode == 0
     records = bh.spool_records(run.path)
     assert len(records) == 1 and records[0]["argv"] == ["echo", "af-conformance-probe"]
-    assert records[0]["host"] == "claude"
+    assert records[0]["host"] == host
 
 
 def test_ld_c01_generic_install_registers_no_host(af_bin: Path, tmp_path: Path):
@@ -296,21 +288,22 @@ def _done_run(af_bin: Path, tmp: Path, host: str) -> tuple[bh.Repo, dict]:
     """The C18 scenario: start → plan → work → verify → two fixture reviewers → done."""
     tmp.mkdir()
     paths = rh.write_fixture(tmp)
-    extra = ("--hosts", "none") if host == "generic" else ()
+    extra = cl.INSTALL_ARGS[host]
     rp = sh.setup(af_bin, tmp, files={"gate.py": rh.PASS_GATE}, install_args=rh.install_args(paths) + extra)
     sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
     spec = sh.write(tmp / "spec.md", rh.SPEC)
     body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
     work = sh.to_work(rp, body["run"], ws=sh.ws_of(body))
-    if host == "claude":
+    if host != "generic":
         # The session binds from the real `continue` output and its test run is spooled.
         ws = sh.ws_of(body)
         ctx = {"SESSION": cl.SESSION, "HOME": str(rp.home), "CWD": str(ws)}
-        bind = cl.payload("claude/post_tool_use.json", {**ctx, "COMMAND": f"af continue --run {body['run']}",
-                                                         "STDOUT": work.stdout})
-        assert cl.run_hook(rp, "bind-host-worktree", "claude", bind, ws).returncode == 0
-        spool = cl.payload("claude/post_tool_use.json", {**ctx, "COMMAND": "python3 gate.py", "STDOUT": "ok\n"})
-        assert cl.run_hook(rp, "spool-command-run", "claude", spool, ws).returncode == 0
+        bind = cl.payload(cl.BIND_FIXTURE[host], {**ctx, "COMMAND": f"af continue --run {body['run']}",
+                                                  "STDOUT": work.stdout})
+        assert cl.run_hook(rp, "bind-host-worktree", host, bind, ws).returncode == 0
+        assert cl.live_count_run(rp, body["run"]) == 1, host
+        spool = cl.payload(cl.BIND_FIXTURE[host], {**ctx, "COMMAND": "python3 gate.py", "STDOUT": "ok\n"})
+        assert cl.run_hook(rp, "spool-command-run", host, spool, ws).returncode == 0
         assert len(bh.spool_records(ws)) == 1
     _, result = rh.to_review(rp, body, rh.config(tmp, {}))
     assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
@@ -318,20 +311,20 @@ def _done_run(af_bin: Path, tmp: Path, host: str) -> tuple[bh.Repo, dict]:
 
 
 def test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §32.x C18·C08·multi r1 §4.1 (c)·K1 (a) 판정 동등성: 같은 시나리오를 Claude(hook 발화·spool 수거)와 generic(`--hosts none`, hook 0)으로 돌리면 둘 다 `done`에 닿고 투영 schema 1이 같다."""
+    """원장 해당 없음 — 설계 §32.x C18·C08·multi r1 §4.1 (c)·K1 (a) 판정 동등성: 같은 시나리오를 Claude·Codex·OMP(hook 발화·spool)와 generic(`--hosts none`, hook 0)으로 돌리면 모두 `done`에 닿고 투영 schema 1이 같다."""
     projections = {}
-    for host in ("claude", "generic"):
+    for host in ("claude", "codex", "omp", "generic"):
         rp, body = _done_run(af_bin, tmp_path / host, host)
         records = vh.records(rp, body)
         rows = cl.replay_rows(rp.binary, rp.leader, rp.home, body["run"])
         projections[host] = cl.projection(records, rows, root=tmp_path / host, run=body["run"],
                                           run_dir=lf.run_dir(rp.common, body["run"]), ws=sh.ws_of(body))
-        if host == "claude":
+        if host != "generic":
             # The hooks really ran (bind, then spool); 1a never collects the spool into the
             # ledger, so the masked `evidence.command{source: hook}` rule has nothing to drop here.
             assert len(bh.spool_records(sh.ws_of(body))) == 1
     assert projections["claude"]["decisions"][-1] == {"decision": "done"}
-    assert projections["claude"] == projections["generic"]
+    assert projections["claude"] == projections["generic"] == projections["codex"] == projections["omp"]
 
 
 def test_projection_negative_controls_change_the_projection(af_bin: Path, tmp_path: Path):
@@ -389,10 +382,10 @@ def test_projection_negative_controls_change_the_projection(af_bin: Path, tmp_pa
 def test_start_records_available_roles_and_the_asset_grade(af_bin: Path, tmp_path: Path):
     """원장 #295 — 유지(등급은 표시만, run 허용 불변) — 설계 §32.x `start`: `run.created.host_compat`의 `roles`는 adapter 선언의 가용 역할, `grade`는 그 역할 등급의 최솟값, `last_verified_version`은 자산 값이다."""
     rows = cl.asset()["hosts"]
-    for host in ("claude", "generic"):
+    for host in ("claude", "codex", "omp", "generic"):
         tmp = tmp_path / host
         tmp.mkdir()
-        rp = sh.setup(af_bin, tmp, install_args=("--hosts", "none") if host == "generic" else ())
+        rp = sh.setup(af_bin, tmp, install_args=cl.INSTALL_ARGS[host])
         body, _ = sh.ok_start(rp)
         compat = sh.one(rp, body["run"], "run.created")["host_compat"]
         caps = cl.capabilities(af_bin, tmp, host)
@@ -411,7 +404,7 @@ def _doctor(af_bin: Path, cwd: Path, home: Path) -> tuple[int, dict | None, str]
 
 
 def test_doctor_reports_conformance_read_only(af_bin: Path, tmp_path: Path):
-    """원장 #295 — 유지(host 진단은 표시만·host 설정 읽기 전용) — 설계 §32.x `doctor` 골격: 다섯 host의 등록·등급·측정 행을 쓰기 0으로 보이고, 등록 host가 `full` 미만이면 warning(rc 1), 등록 host가 없으면 rc 0, 저장소 밖은 rc 2."""
+    """원장 #295 — 유지(host 진단은 표시만·host 설정 읽기 전용) — 설계 §32.x `doctor` 골격: 다섯 host의 등록·등급·측정 행을 쓰기 0으로 보이고, 등록 host가 `full` 미만이면 warning(rc 1), 등록 host가 없으면 conformance warning 0(§32.x `feat/1b-doctor` 뒤 다른 점검의 warning은 별개), 저장소 밖은 rc 2."""
     rp = sh.setup(af_bin, tmp_path / "claude")
     before = ih.tree_state(rp.leader)
     code, body, _ = _doctor(af_bin, rp.leader, rp.home)
@@ -432,7 +425,8 @@ def test_doctor_reports_conformance_read_only(af_bin: Path, tmp_path: Path):
 
     none = sh.setup(af_bin, tmp_path / "none", install_args=("--hosts", "none"))
     code, body, _ = _doctor(af_bin, none.leader, none.home)
-    assert code == 0 and body["doctor"]["warnings"] == []
+    # §32.x `feat/1b-doctor`: other checks (reviewers, pins …) may warn; no conformance row does.
+    assert not [c for c in body["doctor"]["checks"] if c["id"] in ("host.grade", "host.stale_row")]
 
     bare = tmp_path / "bare"
     lf.make_repo(bare)

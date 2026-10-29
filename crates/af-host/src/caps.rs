@@ -15,7 +15,7 @@ use af_core::taxonomy::ProviderCategory;
 use crate::collect::{error_kinds, response_start_events};
 use crate::event::{EventKind, vocabulary};
 use crate::input::{MAX_OUTPUT_LINES, MAX_PAYLOAD_BYTES, MAX_TRANSCRIPT_BYTES};
-use crate::{ADAPTERS_1A, Host, KNOWN_HOSTS};
+use crate::{ADAPTERS, Host, KNOWN_HOSTS};
 
 /// Capability names (R12 r1 §3.4 plus the §8.2 rows 1a uses).
 pub mod cap {
@@ -64,6 +64,8 @@ pub struct Registration {
 pub enum Placement {
     SystemAppend,
     UserMessage,
+    /// Codex `additionalContext` arrives as a developer message (measured).
+    DeveloperMessage,
     FooterAppend,
     StdoutPath,
 }
@@ -95,7 +97,8 @@ pub struct Roles {
 pub struct Capabilities {
     pub host: Host,
     pub known_hosts: Vec<Host>,
-    pub adapters_1a: Vec<Host>,
+    /// The hosts with an adapter in this kit.
+    pub adapters: Vec<Host>,
     pub provides: Vec<&'static str>,
     pub roles: Roles,
     pub registration: Vec<Registration>,
@@ -110,6 +113,12 @@ pub struct Capabilities {
     pub block_signal: Option<&'static str>,
     /// Where the session id comes from; `null` = none.
     pub session_id: Option<&'static str>,
+    /// What a post-tool event says about the result: `host_reported`
+    /// (Claude: a success-only event plus a failure event), `payload`
+    /// (OMP/Pi `details`/`is_error`), `unreported` (Codex: it fires on
+    /// failures too and carries no exit code — a bind needs the lifecycle
+    /// `continue_receipt:` line, #327); `null` = no hooks.
+    pub post_tool_result: Option<&'static str>,
     /// Where host-session usage is observed (`collect_usage`); `null` = never.
     pub usage: Option<&'static str>,
     pub inject_render: InjectRender,
@@ -198,105 +207,216 @@ pub const DEGRADED_DELTA: [&str; 11] = [
     "skill_export",
 ];
 
-/// The declaration of a 1a adapter; `None` for hosts without one.
+/// One host's declaration constants (R12 r1 §3.6 checklist).
+struct Decl {
+    provides: Vec<&'static str>,
+    registration: Vec<Registration>,
+    events: Events,
+    block_signal: Option<&'static str>,
+    session_id: Option<&'static str>,
+    post_tool_result: Option<&'static str>,
+    usage: Option<&'static str>,
+    inject: InjectRender,
+    delta: Vec<&'static str>,
+}
+
+fn extension_decl(file: &'static str) -> Decl {
+    use cap::*;
+    Decl {
+        provides: vec![
+            HOOK_EVENTS,
+            LOCAL_REGISTRATION_FILE,
+            SESSION_ID,
+            POST_TOOL_OUTPUT,
+        ],
+        registration: vec![Registration {
+            file,
+            form: RegistrationForm::MachineLocal,
+            // `[추정]`: the extension is discovered from the session cwd.
+            scope: RegistrationScope::Cwd,
+            local_only: false,
+            exclude_needed: true,
+            skill_links: Vec::new(),
+        }],
+        events: Events {
+            registered: vec![EventKind::PreTool, EventKind::PostTool],
+            declared: vec![EventKind::PreTool, EventKind::PostTool],
+        },
+        block_signal: Some("shim_block"),
+        session_id: Some("payload"),
+        post_tool_result: Some("payload"),
+        // No captured transcript: usage is not guessed (§32.x).
+        usage: None,
+        inject: InjectRender {
+            placement: Placement::StdoutPath,
+            max_bytes: None,
+            reinject_on: Vec::new(),
+        },
+        delta: vec!["render_reinject", "usage_budget"],
+    }
+}
+
+fn decl(host: Host) -> Decl {
+    use cap::*;
+    match host {
+        Host::Claude => Decl {
+            provides: vec![
+                HOOK_EVENTS,
+                POST_TOOL_FAILURE_EVENT,
+                SUBAGENT_START_EVENT,
+                LOCAL_REGISTRATION_FILE,
+                SESSION_ID,
+                POST_TOOL_OUTPUT,
+                TRANSCRIPT_USAGE,
+                INJECT_RENDER_HOOK,
+                HEADLESS,
+                REVIEWER_ISOLATION,
+            ],
+            registration: vec![Registration {
+                file: ".claude/settings.local.json",
+                form: RegistrationForm::MachineLocal,
+                scope: RegistrationScope::RepoRoot,
+                local_only: true,
+                exclude_needed: false,
+                skill_links: Vec::new(),
+            }],
+            events: Events {
+                // install: the five 1a hooks on these three events plus 1b
+                // `session-render` on SessionStart (§33.10) and
+                // `session-compacting` on PreCompact (§33.11).
+                registered: vec![
+                    EventKind::PreTool,
+                    EventKind::PostTool,
+                    EventKind::PostToolFailure,
+                    EventKind::SessionStart,
+                    EventKind::PreCompact,
+                ],
+                declared: vec![
+                    EventKind::PreTool,
+                    EventKind::PostTool,
+                    EventKind::PostToolFailure,
+                    EventKind::Stop,
+                    EventKind::SessionStart,
+                    EventKind::PreCompact,
+                    EventKind::SubagentStart,
+                ],
+            },
+            block_signal: Some("exit_2_stderr"),
+            session_id: Some("payload"),
+            post_tool_result: Some("host_reported"),
+            usage: Some("transcript"),
+            inject: InjectRender {
+                placement: Placement::UserMessage,
+                // Measured 2026-10-29: a longer `additionalContext` becomes
+                // a file preview (§33.13).
+                max_bytes: Some(10_000),
+                // 1b `session-render` on SessionStart (§33.2 (3)).
+                reinject_on: vec!["compact", "resume"],
+            },
+            delta: Vec::new(),
+        },
+        // Measured 0.165.0 (§32.x `feat/1b-codex-omp-adapters`).
+        Host::Codex => Decl {
+            provides: vec![
+                HOOK_EVENTS,
+                SUBAGENT_START_EVENT,
+                LOCAL_REGISTRATION_FILE,
+                SESSION_ID,
+                POST_TOOL_OUTPUT,
+                TRANSCRIPT_USAGE,
+                INJECT_RENDER_HOOK,
+                HEADLESS,
+                REVIEWER_ISOLATION,
+            ],
+            registration: vec![Registration {
+                file: ".codex/hooks.json",
+                form: RegistrationForm::MachineLocal,
+                // The session checkout's root file (a worktree session does
+                // not read the main checkout's), found from subdirectories.
+                scope: RegistrationScope::Cwd,
+                local_only: false,
+                // Still discovered when excluded (measured).
+                exclude_needed: true,
+                skill_links: Vec::new(),
+            }],
+            events: Events {
+                registered: vec![
+                    EventKind::PreTool,
+                    EventKind::PostTool,
+                    EventKind::SessionStart,
+                    EventKind::PreCompact,
+                ],
+                declared: vec![
+                    EventKind::PreTool,
+                    EventKind::PostTool,
+                    EventKind::Stop,
+                    EventKind::SessionStart,
+                    EventKind::PreCompact,
+                    EventKind::PromptSubmit,
+                    EventKind::SubagentStart,
+                ],
+            },
+            block_signal: Some("exit_2_stderr"),
+            session_id: Some("payload"),
+            post_tool_result: Some("unreported"),
+            usage: Some("transcript"),
+            inject: InjectRender {
+                placement: Placement::DeveloperMessage,
+                // Not measured (hooks/list reports `additionalContextLimit`
+                // null); the hook bounds a render like Claude's.
+                max_bytes: None,
+                // `resume` measured (same session id); `compact` registered,
+                // not measured.
+                reinject_on: vec!["compact", "resume"],
+            },
+            delta: Vec::new(),
+        },
+        Host::Omp => extension_decl(".omp/extensions/agent-flow-hooks.ts"),
+        Host::Pi => extension_decl(".pi/extensions/agent-flow-hooks.ts"),
+        Host::Generic => Decl {
+            provides: Vec::new(),
+            registration: Vec::new(),
+            events: Events {
+                registered: Vec::new(),
+                declared: Vec::new(),
+            },
+            block_signal: None,
+            session_id: None,
+            post_tool_result: None,
+            usage: None,
+            inject: InjectRender {
+                placement: Placement::StdoutPath,
+                max_bytes: Some(2_048),
+                reinject_on: Vec::new(),
+            },
+            delta: DEGRADED_DELTA.to_vec(),
+        },
+    }
+}
+
+/// The declaration of a host adapter; `None` for a host without one.
 pub fn capabilities(host: Host) -> Option<Capabilities> {
     let vocab = vocabulary(host)?;
-    let (provides, registration, events, block_signal, session_id, usage, inject, delta) =
-        match host {
-            Host::Claude => {
-                use cap::*;
-                (
-                    vec![
-                        HOOK_EVENTS,
-                        POST_TOOL_FAILURE_EVENT,
-                        SUBAGENT_START_EVENT,
-                        LOCAL_REGISTRATION_FILE,
-                        SESSION_ID,
-                        POST_TOOL_OUTPUT,
-                        TRANSCRIPT_USAGE,
-                        INJECT_RENDER_HOOK,
-                        HEADLESS,
-                        REVIEWER_ISOLATION,
-                    ],
-                    vec![Registration {
-                        file: ".claude/settings.local.json",
-                        form: RegistrationForm::MachineLocal,
-                        scope: RegistrationScope::RepoRoot,
-                        local_only: true,
-                        exclude_needed: false,
-                        skill_links: Vec::new(),
-                    }],
-                    Events {
-                        // install: the five 1a hooks on these three events
-                        // plus 1b `session-render` on SessionStart (§33.10) and
-                        // `session-compacting` on PreCompact (§33.11).
-                        registered: vec![
-                            EventKind::PreTool,
-                            EventKind::PostTool,
-                            EventKind::PostToolFailure,
-                            EventKind::SessionStart,
-                            EventKind::PreCompact,
-                        ],
-                        declared: vec![
-                            EventKind::PreTool,
-                            EventKind::PostTool,
-                            EventKind::PostToolFailure,
-                            EventKind::Stop,
-                            EventKind::SessionStart,
-                            EventKind::PreCompact,
-                            EventKind::SubagentStart,
-                        ],
-                    },
-                    Some("exit_2_stderr"),
-                    Some("payload"),
-                    Some("transcript"),
-                    InjectRender {
-                        placement: Placement::UserMessage,
-                        // Measured 2026-10-29: a longer `additionalContext`
-                        // becomes a file preview (§33.13).
-                        max_bytes: Some(10_000),
-                        // 1b `session-render` on SessionStart (§33.2 (3)).
-                        reinject_on: vec!["compact", "resume"],
-                    },
-                    Vec::new(),
-                )
-            }
-            _ => (
-                Vec::new(),
-                Vec::new(),
-                Events {
-                    registered: Vec::new(),
-                    declared: Vec::new(),
-                },
-                None,
-                None,
-                None,
-                InjectRender {
-                    placement: Placement::StdoutPath,
-                    max_bytes: Some(2_048),
-                    reinject_on: Vec::new(),
-                },
-                DEGRADED_DELTA.to_vec(),
-            ),
-        };
+    let d = decl(host);
     Some(Capabilities {
         host,
         known_hosts: KNOWN_HOSTS.to_vec(),
-        adapters_1a: ADAPTERS_1A.to_vec(),
-        roles: roles(&provides),
-        provides,
-        registration,
-        events,
+        adapters: ADAPTERS.to_vec(),
+        roles: roles(&d.provides),
+        provides: d.provides,
+        registration: d.registration,
+        events: d.events,
         command_tools: vocab.command_tools.to_vec(),
         command_matcher: vocab.command_tools.join("|"),
         write_tools: vocab.write_tools.to_vec(),
         edit_tools: vocab.edit_tools.to_vec(),
         read_tools: vocab.read_tools.to_vec(),
-        block_signal,
-        session_id,
-        usage,
-        inject_render: inject,
-        degraded_delta: delta,
+        block_signal: d.block_signal,
+        session_id: d.session_id,
+        post_tool_result: d.post_tool_result,
+        usage: d.usage,
+        inject_render: d.inject,
+        degraded_delta: d.delta,
         provider_error_kinds: error_kinds(host).iter().copied().collect(),
         response_start_events: response_start_events(host).to_vec(),
         limits: Limits {
@@ -313,18 +433,21 @@ mod tests {
 
     #[test]
     fn declared_events_are_ones_the_adapter_maps() {
-        let caps = capabilities(Host::Claude).unwrap();
-        let vocab = vocabulary(Host::Claude).unwrap();
-        for event in &caps.events.declared {
-            assert!(
-                vocab.events.iter().any(|(_, kind)| kind == event),
-                "{event:?}"
-            );
+        for host in KNOWN_HOSTS {
+            let caps = capabilities(host).unwrap();
+            let vocab = vocabulary(host).unwrap();
+            for event in &caps.events.declared {
+                assert!(
+                    vocab.events.iter().any(|(_, kind)| kind == event),
+                    "{host:?} {event:?}"
+                );
+            }
+            for event in &caps.events.registered {
+                assert!(caps.events.declared.contains(event), "{host:?} {event:?}");
+            }
         }
-        assert!(!caps.events.declared.contains(&EventKind::PromptSubmit));
-        for event in &caps.events.registered {
-            assert!(caps.events.declared.contains(event), "{event:?}");
-        }
+        let claude = capabilities(Host::Claude).unwrap();
+        assert!(!claude.events.declared.contains(&EventKind::PromptSubmit));
     }
 
     #[test]
@@ -337,6 +460,16 @@ mod tests {
         assert!(generic.roles.session.available);
         assert!(!generic.roles.worker.available);
         assert!(!generic.roles.reviewer.available);
-        assert!(capabilities(Host::Codex).is_none());
+        let codex = capabilities(Host::Codex).unwrap();
+        assert!(codex.roles.session.available && codex.roles.worker.available);
+        assert!(codex.roles.reviewer.available);
+        for host in [Host::Omp, Host::Pi] {
+            let ext = capabilities(host).unwrap();
+            assert!(ext.roles.session.available && ext.roles.worker.available);
+            assert!(
+                !ext.roles.reviewer.available,
+                "{host:?}: outside the reviewer pool"
+            );
+        }
     }
 }

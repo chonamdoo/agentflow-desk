@@ -1,7 +1,9 @@
 //! Host adapters (design §3 Host adapter, §8.2; R12 r1 §3).
 //!
-//! The host enum is closed (`{claude, codex, omp, pi, generic}`); stage 1a
-//! ships the `claude` and `generic` adapters. Every function here is pure
+//! The host enum is closed (`{claude, codex, omp, pi, generic}`); every host
+//! has an adapter since 1b PR 6 (Codex from captured 0.165.0 payloads, OMP
+//! and Pi from the generated-extension shim contract, unmeasured — design
+//! §32.x `feat/1b-codex-omp-adapters`). Every function here is pure
 //! over bytes: the caller (`af-cli`, later the hook binaries) does the IO.
 //! Nothing in this crate is a gate input — a host report is routing data
 //! (§9, R12 K4·K5), and `next()` never reads host fields (INV-2 부기).
@@ -38,9 +40,8 @@ pub const KNOWN_HOSTS: [Host; 5] = [
     Host::Generic,
 ];
 
-/// Hosts with an adapter in stage 1a (R12 r1 K12). Codex and OMP adapters
-/// arrive in 1b after payload capture; there is no guessed adapter.
-pub const ADAPTERS_1A: [Host; 2] = [Host::Claude, Host::Generic];
+/// Hosts with an adapter in this kit (design §32.x `feat/1b-codex-omp-adapters`).
+pub const ADAPTERS: [Host; 5] = KNOWN_HOSTS;
 
 /// The diagnostic value for an attribution mismatch (R12 §3.3 rule 4).
 pub const UNKNOWN_HOST: &str = "unknown";
@@ -61,26 +62,29 @@ impl Host {
         KNOWN_HOSTS.into_iter().find(|host| host.name() == name)
     }
 
-    pub fn has_1a_adapter(self) -> bool {
-        ADAPTERS_1A.contains(&self)
+    pub fn has_adapter(self) -> bool {
+        ADAPTERS.contains(&self)
     }
 
     /// The environment variables the host exports to the tool calls of its
     /// session (design §13 v2.10.10): a non-empty one makes the CLI
-    /// principal the human at the chat. Hosts without a 1a adapter declare
-    /// none (no guessed markers).
+    /// principal the human at the chat. Codex `CODEX_THREAD_ID` was
+    /// measured in 0.165.0 tool environments; OMP and Pi are unmeasured and
+    /// declare none (no guessed markers).
     pub fn session_markers(self) -> &'static [&'static str] {
         match self {
             Self::Claude => &["CLAUDECODE"],
+            Self::Codex => &["CODEX_THREAD_ID"],
             Self::Generic => &["AF_HOST_SESSION"],
-            Self::Codex | Self::Omp | Self::Pi => &[],
+            Self::Omp | Self::Pi => &[],
         }
     }
 }
 
-/// The 1a host whose session marker is set in `is_set`'s environment.
+/// The host whose session marker is set in `is_set`'s environment (enum
+/// order when several are).
 pub fn session_host(is_set: impl Fn(&str) -> bool) -> Option<Host> {
-    ADAPTERS_1A
+    ADAPTERS
         .into_iter()
         .find(|host| host.session_markers().iter().any(|name| is_set(name)))
 }
@@ -118,12 +122,12 @@ mod tests {
     }
 
     #[test]
-    fn only_claude_and_generic_have_1a_adapters() {
-        let with: Vec<Host> = KNOWN_HOSTS
-            .into_iter()
-            .filter(|h| h.has_1a_adapter())
-            .collect();
-        assert_eq!(with, vec![Host::Claude, Host::Generic]);
+    fn every_host_has_an_adapter_and_only_measured_markers() {
+        assert!(KNOWN_HOSTS.into_iter().all(Host::has_adapter));
+        assert_eq!(Host::Codex.session_markers(), ["CODEX_THREAD_ID"]);
+        assert!(Host::Omp.session_markers().is_empty() && Host::Pi.session_markers().is_empty());
+        assert_eq!(session_host(|n| n == "CODEX_THREAD_ID"), Some(Host::Codex));
+        assert_eq!(session_host(|_| true), Some(Host::Claude));
     }
 
     #[test]

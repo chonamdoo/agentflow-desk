@@ -32,7 +32,7 @@ def test_adapter_capabilities_are_declared_per_role(af_bin: Path, tmp_path: Path
     generic = hc.capabilities(af_bin, tmp_path, "generic")
     for caps in (claude, generic):
         assert caps["known_hosts"] == KNOWN_HOSTS
-        assert caps["adapters_1a"] == ["claude", "generic"]
+        assert caps["adapters"] == KNOWN_HOSTS
         assert caps["roles"]["session"]["required"] == []
         assert caps["roles"]["session"]["available"] is True
         for role in caps["roles"].values():
@@ -82,10 +82,31 @@ def test_adapter_capabilities_are_declared_per_role(af_bin: Path, tmp_path: Path
     )
 
 
+def test_codex_omp_pi_adapter_declarations(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.x `feat/1b-codex-omp-adapters` 역할·선언: Codex는 `.codex/hooks.json`(scope `cwd` 실측, exclude 필요)·결과 미보고(`post_tool_result: unreported`)·transcript usage·세 역할 가용, OMP·Pi는 생성 extension·session·worker 가용·reviewer 불가(pool 밖)·delta `render_reinject`·`usage_budget`."""
+    codex = hc.capabilities(af_bin, tmp_path, "codex")
+    assert codex["registration"] == [{"file": ".codex/hooks.json", "form": "machine_local", "scope": "cwd",
+                                      "local_only": False, "exclude_needed": True, "skill_links": []}]
+    assert codex["command_tools"] == ["Bash"] and codex["post_tool_result"] == "unreported"
+    assert codex["usage"] == "transcript" and codex["block_signal"] == "exit_2_stderr"
+    assert "post_tool_failure" not in codex["events"]["registered"]
+    assert all(codex["roles"][r]["available"] for r in ("session", "worker", "reviewer"))
+    assert codex["degraded_delta"] == []
+    for host in ("omp", "pi"):
+        ext = hc.capabilities(af_bin, tmp_path, host)
+        assert ext["registration"][0]["file"] == f".{host}/extensions/agent-flow-hooks.ts"
+        assert ext["events"]["registered"] == ["pre_tool", "post_tool"] and ext["usage"] is None
+        assert ext["roles"]["session"]["available"] and ext["roles"]["worker"]["available"]
+        assert not ext["roles"]["reviewer"]["available"]
+        assert ext["degraded_delta"] == ["render_reinject", "usage_budget"]
+    claude = hc.capabilities(af_bin, tmp_path, "claude")
+    assert claude["post_tool_result"] == "host_reported"
+
+
 @pytest.mark.parametrize("verb", ("normalize", "collect", "capabilities"))
-@pytest.mark.parametrize("host", ("codex", "omp", "pi", "unknown", "", "Claude", "claude "))
-def test_hosts_without_a_1a_adapter_are_refused(af_bin: Path, tmp_path: Path, verb: str, host: str):
-    """원장 해당 없음 — 설계 §8.2(1a adapter는 Claude·generic뿐; Codex·OMP는 1b 캡처 뒤 — 추측 adapter 없음, rc 2·출력 0)."""
+@pytest.mark.parametrize("host", ("unknown", "", "Claude", "claude ", "ci"))
+def test_hosts_without_an_adapter_are_refused(af_bin: Path, tmp_path: Path, verb: str, host: str):
+    """원장 해당 없음 — 설계 §8.2(닫힌 host enum; 모르는 이름은 rc 2·출력 0 — 1b PR 6부터 다섯 host 모두 adapter가 있다)."""
     result = hc.af(af_bin, tmp_path, "host", verb, "--host", host, stdin=b"{}")
     assert result.returncode == 2
     assert result.stdout == b""

@@ -1,4 +1,4 @@
-//! `af host …` — read-only views of the 1a host adapter verbs (design §8.2):
+//! `af host …` — read-only views of the host adapter verbs (design §8.2):
 //!
 //! - `normalize --host <h>`: stdin hook payload → one `HostEvent` line.
 //! - `collect --host <h> [--exit-code N | --signal N]`: stdin = a spawned
@@ -27,10 +27,10 @@ pub enum HostCommand {
     Capabilities(Host),
 }
 
-/// A known host with a 1a adapter. Hosts known to the enum but without an
-/// adapter (Codex, OMP, Pi) and unknown names are both usage errors.
+/// A known host with an adapter (all five since 1b PR 6); unknown names are
+/// usage errors.
 fn adapter(name: &str) -> Option<Host> {
-    Host::parse(name).filter(|host| host.has_1a_adapter())
+    Host::parse(name).filter(|host| host.has_adapter())
 }
 
 fn exit_status(text: &str) -> Option<i64> {
@@ -121,7 +121,7 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
                 Ok(raw) => af_host::event::normalize(*host, &raw),
                 Err(digest) => af_host::event::oversized(*host, digest),
             };
-            json_line(&event.expect("1a adapter"))
+            json_line(&event.expect("an adapter"))
         }
         HostCommand::Collect(host, end) => {
             let collected = match stdin_bytes()? {
@@ -134,7 +134,7 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
             let pricing = pricing()?;
             // The transcript is host-owned: read only, never copied. Any
             // read failure is "unobserved", not an error and never zero.
-            let view = if *host == Host::Claude {
+            let view = if matches!(host, Host::Claude | Host::Codex) {
                 match transcript_bytes(path) {
                     Some(Ok(bytes)) => {
                         af_host::usage::collect_usage(*host, &bytes, *window, &pricing)
@@ -149,7 +149,7 @@ pub fn run(command: &HostCommand) -> Result<(String, u8), (String, u8)> {
             json_line(&view)
         }
         HostCommand::Capabilities(host) => {
-            json_line(&af_host::caps::capabilities(*host).expect("1a adapter"))
+            json_line(&af_host::caps::capabilities(*host).expect("an adapter"))
         }
     };
     Ok((text, 0))
@@ -178,10 +178,11 @@ mod tests {
     }
 
     #[test]
-    fn only_1a_adapters_parse() {
-        assert!(parse(&["normalize", "--host", "claude"]).is_some());
-        assert!(parse(&["normalize", "--host", "generic"]).is_some());
-        for host in ["codex", "omp", "pi", "unknown", "", "Claude"] {
+    fn only_known_hosts_parse() {
+        for host in ["claude", "codex", "omp", "pi", "generic"] {
+            assert!(parse(&["normalize", "--host", host]).is_some(), "{host}");
+        }
+        for host in ["unknown", "", "Claude"] {
             assert!(parse(&["normalize", "--host", host]).is_none(), "{host:?}");
         }
         assert!(
