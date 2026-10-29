@@ -2001,6 +2001,12 @@ fn pin_init_scripts(p: &Pinned, roots: &[PathBuf]) -> R<(Vec<Value>, Vec<BundleC
                 format!("{field} {why} — nothing was written"),
             )
         };
+        if af_core::secret::secret_shaped(source).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                format!("{field} is secret-shaped (value not shown) — nothing was written"),
+            ));
+        }
         let name = af_decl::profile::init_script_name(source)
             .ok_or_else(|| no("is not a Gradle init script name"))?
             .to_owned();
