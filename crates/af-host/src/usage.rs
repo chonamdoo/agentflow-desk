@@ -236,18 +236,131 @@ fn usd(messages: &[Message], pricing: &Pricing) -> Option<f64> {
     Some(total)
 }
 
+/// Codex rollout usage (measured 0.165.0, design §32.x
+/// `feat/1b-codex-omp-adapters`): one `token_usage_record` per model
+/// response, deduplicated by `response_id` (the last occurrence wins),
+/// inside the window by its own timestamp. OpenAI counts cached tokens
+/// inside `input_tokens`; the ledger's `input_tokens` is the uncached part
+/// (Claude semantics). The model is the window's `turn_context.model` when
+/// it is one model. Unpriced models (every OpenAI model today) are `usd:
+/// null`.
+fn codex_usage(transcript: &[u8], window: Window, pricing: &Pricing) -> TranscriptView {
+    let mut order: Vec<String> = Vec::new();
+    let mut counted: BTreeMap<String, [Option<u64>; 4]> = BTreeMap::new();
+    let mut models: Vec<String> = Vec::new();
+    let mut dropped: u64 = 0;
+    for (index, line) in transcript.split(|b| *b == b'\n').enumerate() {
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let Some(entry) = input::parse_object(line) else {
+            dropped += 1;
+            continue;
+        };
+        let kind = entry.get("type").and_then(Value::as_str);
+        if !matches!(kind, Some("token_usage_record" | "turn_context")) {
+            continue;
+        }
+        let Some(at) = entry
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339)
+        else {
+            dropped += 1;
+            continue;
+        };
+        if !window.contains(at) {
+            continue;
+        }
+        let Some(payload) = entry.get("payload").and_then(Value::as_object) else {
+            dropped += 1;
+            continue;
+        };
+        if kind == Some("turn_context") {
+            if let Some(model) = payload.get("model").and_then(Value::as_str)
+                && !models.iter().any(|m| m == model)
+            {
+                models.push(model.to_owned());
+            }
+            continue;
+        }
+        let usage = payload.get("usage").and_then(Value::as_object);
+        let field = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
+        let cached = field("cached_input_tokens");
+        let row = [
+            field("input_tokens")
+                .zip(cached)
+                .and_then(|(i, c)| i.checked_sub(c)),
+            field("cache_write_input_tokens"),
+            cached,
+            field("output_tokens"),
+        ];
+        let key = payload
+            .get("response_id")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("\0line-{index}"), |id| format!("id:{id}"));
+        if !counted.contains_key(&key) {
+            order.push(key.clone());
+        }
+        counted.insert(key, row);
+    }
+    if order.is_empty() {
+        return TranscriptView {
+            dropped_lines: dropped,
+            ..TranscriptView::unobserved()
+        };
+    }
+    let rows: Vec<[Option<u64>; 4]> = order.iter().map(|k| counted[k]).collect();
+    let field = |i: usize| sum(rows.iter().map(|r| r[i]));
+    let model_observed = (models.len() == 1).then(|| models[0].clone());
+    let usd = model_observed
+        .as_deref()
+        .and_then(|m| pricing.models.get(m))
+        .and_then(|price| {
+            let cost = |tokens: Option<u64>, rate: f64| Some(tokens? as f64 * rate / 1_000_000.0);
+            Some(
+                cost(field(0), price.input_usd_per_mtok)?
+                    + cost(field(1), price.cache_write_5m_usd_per_mtok)?
+                    + cost(field(2), price.cache_read_usd_per_mtok)?
+                    + cost(field(3), price.output_usd_per_mtok)?,
+            )
+        });
+    TranscriptView {
+        usage: HostUsage {
+            kind: CostKind::Host,
+            model_requested: None,
+            model_observed,
+            input_tokens: field(0),
+            cache_creation_input_tokens: field(1),
+            cache_read_input_tokens: field(2),
+            output_tokens: field(3),
+            usd,
+            status: CostStatus::ObservedFromTranscript,
+            messages: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+        },
+        provider_errors: Vec::new(),
+        dropped_lines: dropped,
+        too_large: false,
+    }
+}
+
 /// Read a host transcript (bytes the caller loaded) for one window.
+/// Claude and Codex transcripts are read; OMP and Pi usage is unobserved
+/// (no captured transcript — its shape is not guessed), generic has none.
 pub fn collect_usage(
     host: Host,
     transcript: &[u8],
     window: Window,
     pricing: &Pricing,
 ) -> TranscriptView {
-    if host != Host::Claude {
+    if !matches!(host, Host::Claude | Host::Codex) {
         return TranscriptView::unobserved();
     }
     if u64::try_from(transcript.len()).unwrap_or(u64::MAX) > input::MAX_TRANSCRIPT_BYTES {
         return TranscriptView::oversized();
+    }
+    if host == Host::Codex {
+        return codex_usage(transcript, window, pricing);
     }
     // Every message id is attributed to one instant — its earliest
     // timestamp — *before* windows are applied, so a message whose content
@@ -450,6 +563,46 @@ mod tests {
             r#"{"version": 1, "models": {}}"#.to_owned(),
         ] {
             assert!(parse_pricing(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn codex_records_are_deduplicated_by_response_and_cached_tokens_split_out() {
+        let rec = |ts: &str, id: &str, input: u64, cached: u64, out: u64| {
+            format!(
+                "{}\n",
+                json!({"timestamp": ts, "type": "token_usage_record", "payload": {"response_id": id,
+                       "usage": {"input_tokens": input, "cached_input_tokens": cached,
+                                 "cache_write_input_tokens": 0, "output_tokens": out}}})
+            )
+        };
+        let ctx = |ts: &str, model: &str| {
+            format!(
+                "{}\n",
+                json!({"timestamp": ts, "type": "turn_context", "payload": {"model": model}})
+            )
+        };
+        let t = ctx("2026-10-27T10:01:00Z", "gpt-x")
+            + &rec("2026-10-27T10:02:00Z", "r1", 10, 2, 5)
+            + &rec("2026-10-27T10:03:00Z", "r1", 12, 2, 6)
+            + &rec("2026-10-27T10:04:00Z", "r2", 10, 4, 1)
+            + &rec("2026-10-27T11:30:00Z", "r3", 999, 0, 999)
+            + "torn\n";
+        let view = collect_usage(Host::Codex, t.as_bytes(), window(), &priced());
+        assert_eq!(view.usage.status, CostStatus::ObservedFromTranscript);
+        assert_eq!(view.usage.input_tokens, Some(10 + 6));
+        assert_eq!(view.usage.cache_read_input_tokens, Some(6));
+        assert_eq!(view.usage.output_tokens, Some(7));
+        assert_eq!(view.usage.model_observed.as_deref(), Some("gpt-x"));
+        assert_eq!(view.usage.usd, None, "unpriced model");
+        assert_eq!(view.dropped_lines, 1);
+        let empty = collect_usage(Host::Codex, b"", window(), &priced());
+        assert_eq!(empty.usage.status, CostStatus::Unobserved);
+        for host in [Host::Omp, Host::Pi, Host::Generic] {
+            assert_eq!(
+                collect_usage(host, t.as_bytes(), window(), &priced()).usage,
+                HostUsage::unobserved()
+            );
         }
     }
 

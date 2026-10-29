@@ -23,25 +23,35 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_install_registers_codex_omp_pi_machine_locally_and_untracked",
+      "tests/test_codex_omp_adapters.py::test_codex_registration_merge_keeps_user_hooks",
+      "tests/test_codex_omp_adapters.py::test_untrackable_host_registration_degrades_that_host_only"
+     ],
+     "note": ".codex/hooks.json in info/exclude — measured: an excluded file is still discovered (D-H16 Codex row)"
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_install_registers_codex_omp_pi_machine_locally_and_untracked",
+      "tests/test_codex_omp_adapters.py::test_untrackable_host_registration_degrades_that_host_only"
+     ],
+     "note": "whether OMP/Pi discovery loads an excluded extension is unmeasured (D-H16)"
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_install_registers_codex_omp_pi_machine_locally_and_untracked",
+      "tests/test_codex_omp_adapters.py::test_untrackable_host_registration_degrades_that_host_only"
+     ],
+     "note": "whether OMP/Pi discovery loads an excluded extension is unmeasured (D-H16)"
     },
     "generic": {
      "expect": "none",
@@ -67,25 +77,28 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_conformance.py::test_start_records_available_roles_and_the_asset_grade"
+     ]
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "degraded",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_conformance.py::test_start_records_available_roles_and_the_asset_grade"
+     ]
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "degraded",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_conformance.py::test_start_records_available_roles_and_the_asset_grade"
+     ]
     },
     "generic": {
      "expect": "degraded",
@@ -111,25 +124,34 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_codex_omp_adapters.py::test_codex_adapter_normalizes_captured_payloads"
+     ],
+     "note": "apply_patch writes are judged by their patch header paths (PreToolUse exit 2 blocks apply_patch — measured)"
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_codex_omp_adapters.py::test_omp_extension_is_kit_owned_and_shim_never_replaces_results"
+     ],
+     "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_codex_omp_adapters.py::test_omp_extension_is_kit_owned_and_shim_never_replaces_results"
+     ],
+     "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
     },
     "generic": {
      "expect": "degraded",
@@ -156,25 +178,30 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
+     ]
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
+     ],
+     "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
+     ],
+     "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
     },
     "generic": {
      "expect": "degraded",
@@ -203,25 +230,34 @@
      "note": "the C20 measurement observed the success row (exit_code null, host_reported_success true); the failure row is unmeasured"
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "degraded",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_codex_omp_adapters.py::test_codex_adapter_normalizes_captured_payloads"
+     ],
+     "note": "Codex PostToolUse carries no exit code and fires on failures too (measured exit 7): exit_code null, host_reported_success null; the C20 measurement observed the same columns"
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_codex_omp_adapters.py::test_omp_and_pi_adapters_normalize_shim_payloads"
+     ],
+     "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_codex_omp_adapters.py::test_omp_and_pi_adapters_normalize_shim_payloads"
+     ],
+     "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
     },
     "generic": {
      "expect": "degraded",
@@ -249,25 +285,31 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_cli_lifecycle.py::test_recovery_command_passes_in_every_blocked_state",
+      "tests/test_codex_omp_adapters.py::test_registration_tampering_is_an_integrity_violation_on_every_host"
+     ]
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_cli_lifecycle.py::test_recovery_command_passes_in_every_blocked_state",
+      "tests/test_codex_omp_adapters.py::test_registration_tampering_is_an_integrity_violation_on_every_host"
+     ]
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_cli_lifecycle.py::test_recovery_command_passes_in_every_blocked_state",
+      "tests/test_codex_omp_adapters.py::test_registration_tampering_is_an_integrity_violation_on_every_host"
+     ]
     },
     "generic": {
      "expect": "none",
@@ -292,25 +334,31 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_cli_lifecycle.py::test_install_is_not_lifecycle_exempt_and_verbs_stay_four",
+      "tests/test_cli.py::test_boundary_constants_dump_names_the_narrow_exemption_set"
+     ]
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_cli_lifecycle.py::test_install_is_not_lifecycle_exempt_and_verbs_stay_four",
+      "tests/test_cli.py::test_boundary_constants_dump_names_the_narrow_exemption_set"
+     ]
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_cli_lifecycle.py::test_install_is_not_lifecycle_exempt_and_verbs_stay_four",
+      "tests/test_cli.py::test_boundary_constants_dump_names_the_narrow_exemption_set"
+     ]
     },
     "generic": {
      "expect": "degraded",
@@ -336,25 +384,28 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_conformance.py::test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection"
+     ]
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_conformance.py::test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection"
+     ]
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_conformance.py::test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection"
+     ]
     },
     "generic": {
      "expect": "degraded",
@@ -431,25 +482,27 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
+     ],
+     "note": "SessionStart `source` matcher and `resume` (same session id) measured; `compact` and the injected render are unmeasured"
     },
     "omp": {
      "expect": "none",
-     "ld": "no_adapter",
+     "ld": "not_applicable",
      "lh": "not_applicable",
      "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "note": "no session event is wired (no measured injection API) — the render_reinject delta"
     },
     "pi": {
      "expect": "none",
-     "ld": "no_adapter",
+     "ld": "not_applicable",
      "lh": "not_applicable",
      "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "note": "no session event is wired (no measured injection API) — the render_reinject delta"
     },
     "generic": {
      "expect": "none",
@@ -472,25 +525,25 @@
      "note": "the stop-gate hook is PR 7 (feat/1b-hooks-3)"
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "deferred",
      "lh": "not_applicable",
      "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "note": "the stop-gate hook is PR 7 (feat/1b-hooks-3)"
     },
     "omp": {
      "expect": "none",
-     "ld": "no_adapter",
+     "ld": "deferred",
      "lh": "not_applicable",
      "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "note": "the stop-gate hook is PR 7 (feat/1b-hooks-3); no OMP/Pi stop event is wired"
     },
     "pi": {
      "expect": "none",
-     "ld": "no_adapter",
+     "ld": "deferred",
      "lh": "not_applicable",
      "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "note": "the stop-gate hook is PR 7 (feat/1b-hooks-3); no OMP/Pi stop event is wired"
     },
     "generic": {
      "expect": "none",
@@ -517,25 +570,32 @@
      "note": "the C20 measurement observed a real bind; resume, take-over and the §33.8 (4) guidance channel are unmeasured"
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_codex_omp_adapters.py::test_lifecycle_success_receipt_gates_codex_binding"
+     ],
+     "note": "Codex binds only on the lifecycle's rc-0 continue_receipt line (#327); the C20 measurement observed a real bind"
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
+     ],
+     "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations"
+     ],
+     "note": "fixture only — no OMP/Pi install was available (the generated extension's shim payload; unmeasured)"
     },
     "generic": {
      "expect": "degraded",
@@ -564,25 +624,32 @@
      "note": "the budget-edge rows wait for a blocked(budget) producer (stage 3 spawn)"
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_codex_transcript_usage_and_unobserved_omp_pi",
+      "tests/test_cost.py::test_cost_call_is_prerecorded_before_spawn_and_null_when_unobserved"
+     ],
+     "note": "rollout token_usage_record per response; usd null until a price table row exists"
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "degraded",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_codex_transcript_usage_and_unobserved_omp_pi"
+     ],
+     "note": "usage unobserved (no captured transcript): usd null, never 0"
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "degraded",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_codex_transcript_usage_and_unobserved_omp_pi"
+     ],
+     "note": "usage unobserved (no captured transcript): usd null, never 0"
     },
     "generic": {
      "expect": "degraded",
@@ -610,25 +677,28 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_registration_tampering_is_an_integrity_violation_on_every_host"
+     ]
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_registration_tampering_is_an_integrity_violation_on_every_host"
+     ]
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_registration_tampering_is_an_integrity_violation_on_every_host"
+     ]
     },
     "generic": {
      "expect": "none",
@@ -662,17 +732,17 @@
     },
     "omp": {
      "expect": "none",
-     "ld": "no_adapter",
+     "ld": "not_applicable",
      "lh": "not_applicable",
      "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "note": "no OMP/Pi launcher in stage 1 (worker spawn is stage 3; outside the reviewer pool)"
     },
     "pi": {
      "expect": "none",
-     "ld": "no_adapter",
+     "ld": "not_applicable",
      "lh": "not_applicable",
      "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "note": "no OMP/Pi launcher in stage 1 (worker spawn is stage 3; outside the reviewer pool)"
     },
     "generic": {
      "expect": "none",
@@ -703,17 +773,17 @@
     },
     "omp": {
      "expect": "none",
-     "ld": "no_adapter",
+     "ld": "deferred",
      "lh": "not_applicable",
      "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "note": "provider drift display is PR 8 (feat/1b-doctor)"
     },
     "pi": {
      "expect": "none",
-     "ld": "no_adapter",
+     "ld": "deferred",
      "lh": "not_applicable",
      "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "note": "provider drift display is PR 8 (feat/1b-doctor)"
     },
     "generic": {
      "expect": "none",
@@ -738,25 +808,31 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_approval.py::test_tripwire_passes_once_the_reported_status_is_approved",
+      "tests/test_approval.py::test_next_command_never_carries_the_approve_token"
+     ]
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_approval.py::test_tripwire_passes_once_the_reported_status_is_approved",
+      "tests/test_approval.py::test_next_command_never_carries_the_approve_token"
+     ]
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_approval.py::test_tripwire_passes_once_the_reported_status_is_approved",
+      "tests/test_approval.py::test_next_command_never_carries_the_approve_token"
+     ]
     },
     "generic": {
      "expect": "degraded",
@@ -782,25 +858,31 @@
      "note": "the reference column"
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_conformance.py::test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection"
+     ],
+     "note": "the same scenario bound and spooled through captured Codex payloads"
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_conformance.py::test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection"
+     ],
+     "note": "the same scenario bound and spooled through the shim payload"
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
+     "expect": "full",
+     "ld": "pass",
      "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "guards": [
+      "tests/test_conformance.py::test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection"
+     ],
+     "note": "the same scenario bound and spooled through the shim payload"
     },
     "generic": {
      "expect": "degraded",
@@ -867,25 +949,31 @@
      ]
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "pass",
+     "guards": [
+      "tests/test_conformance.py::test_ld_c20_registered_commands_reach_binding_and_spool"
+     ],
+     "note": "measured with Codex CLI 0.165.0 against a local Responses stand-in (no model call; hook trust bypassed in a temporary CODEX_HOME — trust is a TUI action)"
     },
     "omp": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_omp_extension_is_kit_owned_and_shim_never_replaces_results"
+     ],
+     "note": "L-D drives the generated extension with a stand-in host object; whether OMP/Pi loads it is unmeasured"
     },
     "pi": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "no adapter in this kit — Codex/OMP adapters and payload capture are PR 6 (Pi later)"
+     "expect": "full",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_codex_omp_adapters.py::test_omp_extension_is_kit_owned_and_shim_never_replaces_results"
+     ],
+     "note": "L-D drives the generated extension with a stand-in host object; whether OMP/Pi loads it is unmeasured"
     },
     "generic": {
      "expect": "none",
@@ -908,11 +996,14 @@
      "note": "Codex only"
     },
     "codex": {
-     "expect": "none",
-     "ld": "no_adapter",
-     "lh": "not_applicable",
-     "guards": [],
-     "note": "Codex adapter and payload capture are PR 6"
+     "expect": "degraded",
+     "ld": "pass",
+     "lh": "unmeasured",
+     "guards": [
+      "tests/test_conformance.py::test_ld_hook_scenarios_match_per_host_expectations",
+      "tests/test_codex_omp_adapters.py::test_codex_post_hooks_never_exit_2"
+     ],
+     "note": "failure measured (no exit code); post hooks never exit 2 (exit 2 replaces the tool output — measured); the code_mode feature is off (under development) in 0.165.0; nested calls unmeasured"
     },
     "omp": {
      "expect": "none",

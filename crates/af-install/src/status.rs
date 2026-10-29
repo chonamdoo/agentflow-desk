@@ -13,7 +13,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::kitjson::{Installed, KitRecord, Layout};
-use crate::{active, claude, kitjson, launcher, state_root, target};
+use crate::{active, claude, extension, kitjson, launcher, state_root, target};
 
 /// The guidance for a moved repository (§14.1 v2.10.15 R2): a re-pin by
 /// install, never a file edit.
@@ -24,7 +24,43 @@ pub fn moved(from: &Path) -> String {
     )
 }
 
-/// Why the registered hooks cannot be trusted (empty = ok).
+/// The managed projection a host registration file holds now (design
+/// §32.x `feat/1b-codex-omp-adapters`: one rule for the three hosts —
+/// Claude and Codex compare their managed entries, OMP and Pi the bytes of
+/// the generated extension). `Err` = the file is missing or unreadable.
+pub fn current_projection(
+    host: &str,
+    leader: &Path,
+    binary: &Path,
+) -> Result<(&'static str, Vec<Value>), String> {
+    let json = |spec: &'static claude::Spec| {
+        let value = crate::fsutil::read_regular(&leader.join(spec.file))
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .ok_or_else(|| format!("{} is missing or not JSON", spec.file))?;
+        Ok((
+            spec.file,
+            claude::managed_projection_for(spec, &value, binary),
+        ))
+    };
+    match host {
+        "claude" => json(&claude::CLAUDE),
+        "codex" => json(&claude::CODEX),
+        "omp" | "pi" => {
+            let file = extension::file_of(host).expect("extension host");
+            let bytes = crate::fsutil::read_regular(&leader.join(file))
+                .ok()
+                .flatten()
+                .ok_or_else(|| format!("{file} is missing or not a regular file"))?;
+            Ok((file, extension::projection(file, Some(&bytes))))
+        }
+        other => Err(format!("unknown host registration {other:?}")),
+    }
+}
+
+/// Why the registered hooks cannot be trusted (empty = ok). Every host row
+/// of `host_registrations` is checked the same way (#295 isomorphism).
 pub fn hook_integrity(layout: &Layout, record: &KitRecord) -> Vec<String> {
     let mut problems = Vec::new();
     if let Some(from) = record.moved_from(layout) {
@@ -33,24 +69,17 @@ pub fn hook_integrity(layout: &Layout, record: &KitRecord) -> Vec<String> {
     if let Err(e) = launcher::verify_binary(record) {
         problems.push(format!("binary: {e}"));
     }
-    if let Some(reg) = record.value["host_registrations"].get("claude") {
-        let recorded = reg.get("digest").and_then(Value::as_str).unwrap_or("");
-        let settings = crate::fsutil::read_regular(&layout.leader.join(claude::SETTINGS))
-            .ok()
-            .flatten()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-        match settings {
-            None => problems.push(format!("{} is missing or not JSON", claude::SETTINGS)),
-            Some(value) => {
-                let digest = claude::projection_digest(&claude::managed_projection(
-                    &value,
-                    &record.binary_path(),
-                ));
-                if digest != recorded {
-                    problems.push(format!(
-                        "{}: managed hook entries differ from the recorded registration",
-                        claude::SETTINGS
-                    ));
+    if let Some(regs) = record.value["host_registrations"].as_object() {
+        for (host, reg) in regs {
+            let recorded = reg.get("digest").and_then(Value::as_str).unwrap_or("");
+            match current_projection(host, &layout.leader, &record.binary_path()) {
+                Err(e) => problems.push(e),
+                Ok((file, projection)) => {
+                    if claude::projection_digest(&projection) != recorded {
+                        problems.push(format!(
+                            "{file}: managed hook entries differ from the recorded registration"
+                        ));
+                    }
                 }
             }
         }

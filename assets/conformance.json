@@ -3,7 +3,7 @@
  "projection_schema": 1,
  "hosts": {
   "claude": {
-   "adapter_digest": "0b4e10c15a095ce045403aef81345a9ccb9f666020c1999c43c5804ed532fb05",
+   "adapter_digest": "a7c1b25f392f78bde9018a0d5bcd376a1d5877fe55ceddfe426ee77005eb4b38",
    "fixtures_digest": "2cc55b6dea754454765d5bb242fa591f58e9fab83ac981a4bd2efef87b3467ed",
    "delta": [],
    "checks": {
@@ -143,40 +143,40 @@
    ]
   },
   "codex": {
-   "adapter_digest": null,
-   "fixtures_digest": null,
+   "adapter_digest": "ebad109ee379d31e28b8315e46a43bd57351903a82d7f2ef546c02cf044744c3",
+   "fixtures_digest": "cd5487244eadd62cc1a61fcd8c92f7fb6e2cded39ddf0ec4c8c0a420279e24ff",
    "delta": [],
    "checks": {
     "C01": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C02": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C03": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C04": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C05": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C06": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C07": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C08": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C09": {
@@ -184,23 +184,23 @@
      "lh": "not_applicable"
     },
     "C10": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C11": {
-     "ld": "no_adapter",
+     "ld": "deferred",
      "lh": "not_applicable"
     },
     "C12": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C13": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C14": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C15": {
@@ -212,11 +212,11 @@
      "lh": "not_applicable"
     },
     "C17": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C18": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C19": {
@@ -224,20 +224,20 @@
      "lh": "not_applicable"
     },
     "C20": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "pass"
     },
     "C21": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     }
    },
    "measured": false,
-   "last_verified_version": null,
+   "last_verified_version": "0.165.0",
    "grades": {
-    "session": "unsupported",
-    "worker": "unsupported",
-    "reviewer": "unsupported"
+    "session": "degraded",
+    "worker": "degraded",
+    "reviewer": "degraded"
    },
    "measurements": [
     {
@@ -257,44 +257,70 @@
      },
      "pass": 1,
      "procedure": "python3 -m evals.host_conformance probe --af <af> --host codex --check probe"
+    },
+    {
+     "binary_sha256": "c06a67fd8ac76508dc78bd99ce20c9f317b8d568beda59485f3f4134df9962d5",
+     "calls": 0,
+     "check": "C20",
+     "cost_usd": 0.0,
+     "date": "2026-10-29",
+     "host_version": "0.165.0",
+     "n": 3,
+     "observed": {
+      "hook_trust": "bypassed_for_measurement",
+      "model": "local_responses_stand_in",
+      "spool_columns": [
+       {
+        "exit_code": null,
+        "exit_source": "none",
+        "host": "codex",
+        "host_reported_success": null
+       }
+      ]
+     },
+     "pass": 3,
+     "procedure": "python3 -m evals.host_conformance probe --af <af> --host codex --check C20 --n 3 --mock-provider"
     }
    ]
   },
   "omp": {
-   "adapter_digest": null,
-   "fixtures_digest": null,
-   "delta": [],
+   "adapter_digest": "a147d626b34844cd5a211804cee9af030600837ee0a747349f6d148a0c6bb4e8",
+   "fixtures_digest": "45457c35c5e797ec3992794f351dc64047e38bb40229b15399ba0065a9f6865c",
+   "delta": [
+    "render_reinject",
+    "usage_budget"
+   ],
    "checks": {
     "C01": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C02": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C03": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C04": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C05": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C06": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C07": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C08": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C09": {
@@ -302,39 +328,39 @@
      "lh": "not_applicable"
     },
     "C10": {
-     "ld": "no_adapter",
+     "ld": "not_applicable",
      "lh": "not_applicable"
     },
     "C11": {
-     "ld": "no_adapter",
+     "ld": "deferred",
      "lh": "not_applicable"
     },
     "C12": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C13": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C14": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C15": {
-     "ld": "no_adapter",
+     "ld": "not_applicable",
      "lh": "not_applicable"
     },
     "C16": {
-     "ld": "no_adapter",
+     "ld": "deferred",
      "lh": "not_applicable"
     },
     "C17": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C18": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C19": {
@@ -342,8 +368,8 @@
      "lh": "not_applicable"
     },
     "C20": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C21": {
      "ld": "not_applicable",
@@ -353,8 +379,8 @@
    "measured": false,
    "last_verified_version": null,
    "grades": {
-    "session": "unsupported",
-    "worker": "unsupported",
+    "session": "degraded",
+    "worker": "degraded",
     "reviewer": "unsupported"
    },
    "measurements": [
@@ -375,40 +401,43 @@
    ]
   },
   "pi": {
-   "adapter_digest": null,
-   "fixtures_digest": null,
-   "delta": [],
+   "adapter_digest": "eee82be92bd0b82e76990f892b1823bff18dfb9fddf2c0ecf057beb40f07a0d1",
+   "fixtures_digest": "45457c35c5e797ec3992794f351dc64047e38bb40229b15399ba0065a9f6865c",
+   "delta": [
+    "render_reinject",
+    "usage_budget"
+   ],
    "checks": {
     "C01": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C02": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C03": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C04": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C05": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C06": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C07": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C08": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C09": {
@@ -416,39 +445,39 @@
      "lh": "not_applicable"
     },
     "C10": {
-     "ld": "no_adapter",
+     "ld": "not_applicable",
      "lh": "not_applicable"
     },
     "C11": {
-     "ld": "no_adapter",
+     "ld": "deferred",
      "lh": "not_applicable"
     },
     "C12": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C13": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C14": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C15": {
-     "ld": "no_adapter",
+     "ld": "not_applicable",
      "lh": "not_applicable"
     },
     "C16": {
-     "ld": "no_adapter",
+     "ld": "deferred",
      "lh": "not_applicable"
     },
     "C17": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C18": {
-     "ld": "no_adapter",
+     "ld": "pass",
      "lh": "not_applicable"
     },
     "C19": {
@@ -456,8 +485,8 @@
      "lh": "not_applicable"
     },
     "C20": {
-     "ld": "no_adapter",
-     "lh": "not_applicable"
+     "ld": "pass",
+     "lh": "unmeasured"
     },
     "C21": {
      "ld": "not_applicable",
@@ -467,8 +496,8 @@
    "measured": false,
    "last_verified_version": null,
    "grades": {
-    "session": "unsupported",
-    "worker": "unsupported",
+    "session": "degraded",
+    "worker": "degraded",
     "reviewer": "unsupported"
    },
    "measurements": [
@@ -489,7 +518,7 @@
    ]
   },
   "generic": {
-   "adapter_digest": "0fb3fc6bade3457ba4e55c78de41be0557de89fcdce972d90b835127bd4b3b9b",
+   "adapter_digest": "f47c2e1813cd8ded356fe7514c6d784d13361b47de4a1944b273a3d4cd7312d2",
    "fixtures_digest": "a817f7c42252f6f4b5a420cecbae82de68eaa402063418daf9a739e6f4bd8d0d",
    "delta": [
     "pre_block",

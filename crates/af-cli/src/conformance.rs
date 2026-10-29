@@ -290,7 +290,10 @@ mod tests {
         let (roles, grade, _) = host_compat(Host::Generic);
         assert_eq!(roles, ["session"]);
         assert_eq!(grade.as_deref(), Some("degraded"));
+        // §32.x feat/1b-codex-omp-adapters: Pi has a fixture-only adapter.
         let (roles, grade, last) = host_compat(Host::Pi);
-        assert!(roles.is_empty() && grade.is_none() && last.is_none());
+        assert_eq!(roles, ["session", "worker"]);
+        assert_eq!(grade.as_deref(), Some("degraded"));
+        assert!(last.is_none());
     }
 }

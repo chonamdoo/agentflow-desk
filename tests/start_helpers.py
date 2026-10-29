@@ -27,7 +27,8 @@ import install_helpers as ih
 import ledger_fixture as lf
 
 COMPOSITION = "core-stage1"
-PREFIXES = ("status_json", "next_command", "approval_command", "binding_takeover")
+# `continue_receipt` (#327, design §32.x feat/1b-codex-omp-adapters): the rc-0 lifecycle success line.
+PREFIXES = ("status_json", "next_command", "approval_command", "binding_takeover", "continue_receipt")
 
 
 def setup(af_bin: Path, tmp_path: Path, *, files: dict[str, str] | None = None,

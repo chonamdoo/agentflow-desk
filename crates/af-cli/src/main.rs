@@ -221,19 +221,50 @@ fn is_dir_shorthand(args: &[String]) -> bool {
         && (first == "." || first == ".." || first.contains('/') || Path::new(first).is_dir())
 }
 
-/// `hook <name> [--host <host>]`; `--host` only on the two recorders
-/// (packaging r1 §4.2: bind-host-worktree, spool-command-run).
+/// `hook <name> [--host <host>]`. Every managed hook takes `--host` of a
+/// host that registers hooks (design §32.x `feat/1b-codex-omp-adapters`:
+/// Codex, OMP and Pi commands always carry it; Claude's recorders do).
 fn is_hook(words: &[&str]) -> bool {
     match words {
         ["hook", name] => HOOK_NAMES.contains(name),
         ["hook", name, "--host", host] => {
-            af_install::claude::HOOKS
-                .iter()
-                .any(|h| h.name == *name && h.host_flag)
-                && ["claude", "codex", "omp"].contains(host)
+            HOOK_NAMES.contains(name) && ["claude", "codex", "omp", "pi"].contains(host)
         }
         _ => false,
     }
+}
+
+/// #327 (design §32.x `feat/1b-codex-omp-adapters`): a lifecycle call that
+/// printed its `status_json:` line and ends with rc 0 says so in its last
+/// stdout line — the success proof a host without a result report (Codex
+/// PostToolUse) gives the bind hook. Same bytes on every host; nothing is
+/// stored.
+fn with_receipt(verb: &str, text: String, code: u8) -> String {
+    if code != 0 {
+        return text;
+    }
+    let Some(run) = text
+        .lines()
+        .rev()
+        .find_map(|l| l.strip_prefix("status_json: "))
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+        .and_then(|v| {
+            v.get("run")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+    else {
+        return text;
+    };
+    let mut out = text;
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "continue_receipt: {}\n",
+        serde_json::json!({"schema": 1, "verb": verb, "run": run, "exit": 0})
+    ));
+    out
 }
 
 fn parse(args: &[String]) -> Option<Command> {
@@ -544,13 +575,17 @@ fn run(command: &Command) -> Outcome {
         Command::Replay(run) => replay(run),
         Command::ReplayExport(file) => export::replay_export(file),
         Command::Export(opts) => export::run(opts),
-        Command::Start(args) => start::run(args),
-        Command::Continue(opts) => lifecycle::continue_cmd(opts),
+        Command::Start(args) => start::run(args).map(|(t, c)| (with_receipt("start", t, c), c)),
+        Command::Continue(opts) => {
+            lifecycle::continue_cmd(opts).map(|(t, c)| (with_receipt("continue", t, c), c))
+        }
         Command::Decl(command) => decl::run(command),
         Command::Abort(sel) => lifecycle::abort_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
-        Command::Status(sel) => lifecycle::status_cmd(sel),
+        Command::Status(sel) => {
+            lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))
+        }
         Command::Schema(name) => schema(name),
         Command::PlanSubmit(opts) => plan::run(opts),
         Command::Recorder(cmd) => recorder::run(cmd),
@@ -771,6 +806,21 @@ mod tests {
         for verb in af_boundary::LIFECYCLE_EXEMPT {
             assert!(KNOWN.contains(&verb));
         }
+    }
+
+    #[test]
+    fn the_success_receipt_follows_only_an_rc_0_status_line() {
+        let text = "{}\nstatus_json: {\"run\":\"r1\"}\nnext_command: af continue\n".to_owned();
+        let with = with_receipt("continue", text.clone(), 0);
+        let last = with.lines().last().unwrap();
+        let body: serde_json::Value =
+            serde_json::from_str(last.strip_prefix("continue_receipt: ").unwrap()).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({"schema": 1, "verb": "continue", "run": "r1", "exit": 0})
+        );
+        assert_eq!(with_receipt("continue", text.clone(), 2), text);
+        assert_eq!(with_receipt("status", "{}\n".to_owned(), 0), "{}\n");
     }
 
     #[test]

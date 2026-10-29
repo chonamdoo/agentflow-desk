@@ -4,6 +4,7 @@ with a model.
 
     python3 -m evals.host_conformance probe --af <af> --host codex|omp|pi --check probe
     python3 -m evals.host_conformance probe --af <af> --host claude --check C20 --n 3 --budget-usd <B>
+    python3 -m evals.host_conformance probe --af <af> --host codex --check C20 --n 3 --mock-provider
 
 ``--check probe`` calls no model: the CLI's path, ``--version``, binary
 sha256 and whether the reviewer isolation flags of §8.2 appear in its
@@ -19,7 +20,12 @@ A pass = a live binding of the reported session id (the bind hook fired on a
 real PostToolUse payload) and one spool record of the echo (the spool hook
 fired). It calls a model, so it refuses (rc 2, no call) unless both
 ``--budget-usd`` and ``AF_JOB_BUDGET_USD`` are set; the per-run cap is the
-budget divided by ``n``. The output is one JSON object with the fields of a
+budget divided by ``n``. Codex C20 (design §32.x ``feat/1b-codex-omp-adapters``)
+calls no model: ``--mock-provider`` points a fresh ``CODEX_HOME`` at a local
+Responses stand-in (``mock_responses``) that scripts the two shell calls, so
+Codex's real discovery → matcher → payload → hook path runs at zero cost; hook
+trust is a TUI action, so the probe passes ``--dangerously-bypass-hook-trust``
+inside that temporary home (recorded in ``observed``). The output is one JSON object with the fields of a
 ``conformance.json`` ``measurements[]`` entry (no model id, no session id, no
 path) plus the per-run details; it is not committed (design §16.1).
 """
@@ -52,6 +58,7 @@ MARKER = "af-conformance-probe"
 PROCEDURE_C20 = ("python3 -m evals.host_conformance probe --af <af> --host claude --check C20 "
                  "--n {n} --budget-usd {budget}")
 PROCEDURE_PROBE = "python3 -m evals.host_conformance probe --af <af> --host {host} --check probe"
+PROCEDURE_CODEX_C20 = "python3 -m evals.host_conformance probe --af <af> --host codex --check C20 --n {n} --mock-provider"
 
 
 def _sha256(path: Path) -> str:
@@ -172,6 +179,98 @@ def c20(af: Path, claude: Path, n: int, budget: float) -> dict:
     return {"measurement": entry, "runs": runs}
 
 
+def _codex_c20_once(af: Path, codex: Path, work: Path) -> dict:
+    import socket
+    import threading
+
+    from evals.host_conformance import mock_responses
+
+    home = work / "home"
+    codex_home = work / "codex-home"
+    leader = work / "leader"
+    for d in (home, codex_home, leader):
+        d.mkdir(parents=True)
+    _git(leader, "init", "-q", "-b", "main")
+    (leader / "README.md").write_text("conformance probe\n", encoding="utf-8")
+    _git(leader, "add", "README.md")
+    _git(leader, "-c", "user.name=probe", "-c", "user.email=probe@example.invalid", "commit", "-q", "-m", "init")
+    base_env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C"}
+    installed = _run([str(af), "install", "--root", str(leader), "--hosts", "codex"], cwd=leader, env=base_env,
+                     timeout=300)
+    if installed.returncode != 0:
+        return {"ok": False, "why": "install failed", "stderr": installed.stderr[-400:]}
+    kit_af = leader / ".git" / "agent-flow" / "kit" / "bin" / "af"
+    started = _run([str(kit_af), "start", "--composition", "core-stage1"], cwd=leader, env=base_env, timeout=300)
+    if started.returncode != 0:
+        return {"ok": False, "why": "start failed", "stderr": started.stderr[-400:]}
+    body = json.loads(started.stdout.splitlines()[0])
+    run, ws, name = body["run"], Path(body["ws"]["path"]), body["ws"]["name"]
+    with socket.socket() as probe_socket:
+        probe_socket.bind(("127.0.0.1", 0))
+        port = probe_socket.getsockname()[1]
+    server = mock_responses.serve(port, [f"af status --worktree {name}", f"cd {ws} && echo {MARKER}"])
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    (codex_home / "config.toml").write_text(
+        'model = "conformance-stand-in"\nmodel_provider = "standin"\n[model_providers.standin]\n'
+        f'name = "standin"\nbase_url = "http://127.0.0.1:{port}/v1"\nwire_api = "responses"\n'
+        'env_key = "AF_STANDIN_KEY"\n', encoding="utf-8")
+    env = {"PATH": f"{leader / '.agent-flow' / 'bin'}:/usr/bin:/bin", "HOME": str(home),
+           "CODEX_HOME": str(codex_home), "AF_STANDIN_KEY": "not-a-key", "LC_ALL": "C.UTF-8"}
+    try:
+        done = _run([str(codex), "exec", "--json", "--skip-git-repo-check", "-s", "workspace-write",
+                     "--dangerously-bypass-hook-trust", "conformance probe"], cwd=leader, env=env, timeout=300,
+                    stdin=subprocess.DEVNULL)
+    finally:
+        server.shutdown()
+    thread_id = None
+    for line in done.stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if event.get("type") == "thread.started":
+            thread_id = event.get("thread_id")
+    bindings_log = leader / ".git" / "agent-flow" / "runs" / run / "bindings.jsonl"
+    bindings = []
+    if bindings_log.is_file():
+        for line in bindings_log.read_text(encoding="utf-8").splitlines():
+            try:
+                bindings.append(json.loads(line))
+            except json.JSONDecodeError:
+                pass
+    bound = bool(thread_id) and any(b.get("session_id") == thread_id and b.get("host") == "codex" for b in bindings)
+    spool = ws / ".agent-flow-scratch" / "commands.jsonl"
+    records = []
+    if spool.is_file():
+        records = [json.loads(line) for line in spool.read_text(encoding="utf-8").splitlines() if line.strip()]
+    echoes = [r for r in records if MARKER in json.dumps(r.get("argv"))]
+    columns = [{k: r.get(k) for k in ("exit_code", "exit_source", "host_reported_success", "host")} for r in echoes]
+    return {"ok": bound and len(echoes) == 1, "bound": bound, "echo_records": len(echoes), "columns": columns,
+            "rc": done.returncode, "stderr": done.stderr[-400:] if not bound else ""}
+
+
+def codex_c20(af: Path, codex: Path, n: int) -> dict:
+    version = _run([str(codex), "--version"], timeout=60).stdout.split()
+    runs = []
+    root = Path(tempfile.mkdtemp(prefix="af-codex-c20-"))
+    try:
+        for i in range(n):
+            runs.append(_codex_c20_once(af, codex, root / f"r{i}"))
+    finally:
+        if not os.environ.get("AF_PROBE_KEEP"):
+            shutil.rmtree(root, ignore_errors=True)
+    passes = sum(1 for r in runs if r.get("ok"))
+    columns = sorted({json.dumps(c, sort_keys=True) for r in runs for c in r.get("columns", [])})
+    host_version = next((w for w in version if w[:1].isdigit()), None)
+    entry = {"date": _dt.date.today().isoformat(), "check": "C20", "host_version": host_version,
+             "binary_sha256": _sha256(codex), "n": n, "pass": passes, "calls": 0, "cost_usd": 0.0,
+             "procedure": PROCEDURE_CODEX_C20.format(n=n),
+             "observed": {"spool_columns": [json.loads(c) for c in columns],
+                          "hook_trust": "bypassed_for_measurement", "model": "local_responses_stand_in"}}
+    return {"measurement": entry, "runs": runs}
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="python -m evals.host_conformance")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -182,13 +281,31 @@ def main(argv: list[str]) -> int:
     probe.add_argument("--bin")
     probe.add_argument("--n", type=int, default=3)
     probe.add_argument("--budget-usd", type=float)
+    probe.add_argument("--mock-provider", action="store_true",
+                       help="Codex C20 only: a local Responses stand-in instead of a model (no model call)")
     args = parser.parse_args(argv)
     binary = _locate(args.host, args.bin)
     if args.check == "probe":
         print(json.dumps({"measurement": free_probe(args.host, binary)}, sort_keys=True))
         return 0
+    if args.host == "codex":
+        if not args.mock_provider:
+            print("Codex C20 runs only against the local stand-in (--mock-provider); a model-calling Codex C20 is "
+                  "PR 15", file=sys.stderr)
+            return 2
+        if binary is None:
+            print("codex is not installed", file=sys.stderr)
+            return 2
+        if args.n < 1:
+            print("--n must be >= 1", file=sys.stderr)
+            return 2
+        print(json.dumps(codex_c20(Path(args.af), binary, args.n), sort_keys=True))
+        return 0
     if args.host != "claude":
-        print("C20 is measured on claude only in this kit (the other adapters are PR 6)", file=sys.stderr)
+        print("C20 is not measurable for omp/pi here (no install; the adapters are fixture-only)", file=sys.stderr)
+        return 2
+    if args.mock_provider:
+        print("--mock-provider is Codex only", file=sys.stderr)
         return 2
     job = os.environ.get("AF_JOB_BUDGET_USD")
     if args.budget_usd is None or job is None or args.budget_usd <= 0 or args.budget_usd > float(job):
