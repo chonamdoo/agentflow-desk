@@ -1363,8 +1363,21 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
 
 // --- status ------------------------------------------------------------------------------
 
-pub fn parse_status(args: &[&str]) -> Option<Select> {
+/// `af status [--run <id>] [--worktree <path>] [--watch [--events
+/// [--after-seq <n>]] [--max-events <n>] [--timeout <s>]]` (§32.x
+/// feat/1b-observability 1): each option once; the watch options only with
+/// `--watch`, `--after-seq` only with `--events`.
+pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     let mut s = Select::default();
+    let (mut watch, mut events) = (false, false);
+    let (mut after, mut max, mut timeout) = (None, None, None);
+    let number = |v: Option<&&str>, lo: u64, hi: u64| -> Option<u64> {
+        let v = v?;
+        if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        v.parse::<u64>().ok().filter(|n| (lo..=hi).contains(n))
+    };
     let mut i = 0;
     while i < args.len() {
         match args[i] {
@@ -1380,11 +1393,46 @@ pub fn parse_status(args: &[&str]) -> Option<Select> {
                 s.worktree = Some((*args.get(i + 1)?).to_owned());
                 i += 1;
             }
+            "--watch" if !watch => watch = true,
+            "--events" if !events => events = true,
+            "--after-seq" if after.is_none() => {
+                after = Some(number(args.get(i + 1), 0, u64::MAX)?);
+                i += 1;
+            }
+            "--max-events" if max.is_none() => {
+                max = Some(number(args.get(i + 1), 1, crate::watch::MAX_EVENTS_CAP)?);
+                i += 1;
+            }
+            "--timeout" if timeout.is_none() => {
+                timeout = Some(number(args.get(i + 1), 1, crate::watch::TIMEOUT_CAP_S)?);
+                i += 1;
+            }
             _ => return None,
         }
         i += 1;
     }
-    Some(s)
+    if !watch && (events || max.is_some() || timeout.is_some()) {
+        return None;
+    }
+    if !events && after.is_some() {
+        return None;
+    }
+    Some(StatusOpts {
+        select: s,
+        watch: watch.then(|| crate::watch::WatchOpts {
+            events,
+            after_seq: after.unwrap_or(0),
+            max_events: max.unwrap_or(crate::watch::MAX_EVENTS_DEFAULT),
+            timeout_s: timeout.unwrap_or(crate::watch::TIMEOUT_DEFAULT_S),
+        }),
+    })
+}
+
+/// What `af status` was asked for.
+#[derive(Debug)]
+pub struct StatusOpts {
+    pub select: Select,
+    pub watch: Option<crate::watch::WatchOpts>,
 }
 
 fn layout(path: &Path, leader: &Path, state: Option<&Path>) -> &'static str {
@@ -1670,6 +1718,18 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
     let silent = hook_silent(&w.common, &w.leader, &view.run, records, ws_path);
     row["hook_silent"] = json!(silent);
     row["host_card"] = json!(host_card(records, silent));
+    // G-P21 (§32.x feat/1b-observability 4): the pinned subagent policy and
+    // its stage-1 grade (a host session cannot enforce it) — display only.
+    row["subagents"] = records
+        .iter()
+        .find_map(|r| match &r.payload {
+            Payload::PolicyPinned(l) => l.subagents,
+            _ => None,
+        })
+        .map_or(Value::Null, |p| {
+            json!({"policy": p.name(),
+                   "enforcement": (p != af_core::policy::Subagents::On).then_some("advisory")})
+        });
     // §33.1: `delivery` is the channel plan at emit time; `submitted` the
     // latest observed submission; `retention` is never claimed in 1a.
     let delivery = records.iter().rev().find_map(|r| match &r.payload {
@@ -1705,7 +1765,11 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
     }
 }
 
-pub fn status_cmd(sel: &Select) -> Outcome {
+pub fn status_cmd(opts: &StatusOpts) -> Outcome {
+    if let Some(watch) = &opts.watch {
+        return crate::watch::run(&opts.select, watch);
+    }
+    let sel = &opts.select;
     let cwd = std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
     let env = af_install::state_root::Env::from_process();
     let mut report = af_install::status::report(&cwd, &env).map_err(|e| (e, 2))?;
