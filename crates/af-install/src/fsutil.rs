@@ -106,6 +106,17 @@ pub mod faults {
         COUNT.with(Cell::get)
     }
 
+    /// One install-touching unit test at a time across the whole crate
+    /// (install, recover, gc): a child one test's install forks inherits
+    /// every other thread's lease fds until it execs, so tests in different
+    /// modules must share this one lock, not a lock per module.
+    pub fn serial() -> std::sync::MutexGuard<'static, ()> {
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     thread_local! {
         /// Runs after the staging file is written and fsynced, before the
         /// final re-check and rename (the window a concurrent edit can hit).
