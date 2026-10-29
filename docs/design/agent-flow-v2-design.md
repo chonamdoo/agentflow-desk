@@ -1412,6 +1412,22 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
 - **guard**: `test_a_toolchain_reading_outside_the_verify_set_is_unavailable_not_fail`(recovery matrix `gate_unavailable` 행에 추가), `test_a_gradle_stack_gets_the_pinned_jvm_env_and_read_set_and_a_failing_test_still_fails`, `test_a_stack_without_provision_gradle_keeps_the_kit_env`, `test_a_jvm_stack_that_cannot_be_provisioned_is_unavailable_not_fail`, `test_java_and_android_sdk_are_explicit_directory_pins_checked_like_executables`, `test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path`, opt-in `test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile`(실 JDK·Android SDK·`~/.gradle/caches`·wrapper 배포본이 없으면 skip).
 - **넘긴 것**: run Gradle 홈에 wrapper 배포본·사용자 init script(미러)를 넣는 provisioning(네트워크 허용 단계 — 1a의 run Gradle 홈은 제어기 파일만 갖고, opt-in 검사는 테스트가 배포본을 미리 넣는다; 앱 파일럿 재개 전 필요), Gradle `test-results` JUnit의 receipt 수집(지금은 build형 gate처럼 exit 코드만), 다른 toolchain(python·uv·node)의 사전 probe, `~/.m2` 등 다른 JVM 읽기 경로 선언.
 
+### 32.x — `feat/1a-fuzz-kani` 구현 확정
+
+§20.2 "1a 완료 후 검증 단계"의 (1)·(2)를 다음으로 확정한다(번호는 머지 순서에 맞춰 조정). (3) Theorem OSS Verify 등록 검토는 이 PR 범위 밖이다(공개 후 별도 PR — 그대로).
+- **배치 — 제품 빌드와 분리**: fuzz target은 저장소 루트 `fuzz/`의 독립 crate(`af-fuzz`, 자기 `[workspace]`, 자기 `Cargo.lock` — 루트 lock의 버전을 그대로 시작점으로 씀)이고 루트 workspace는 `exclude = ["fuzz"]`다. nightly(`cargo +nightly fuzz`)로만 빌드하며 stable 빌드·clippy·test·CI는 이 crate를 보지 않는다. `rust-toolchain.toml`(stable 1.97.0) pin은 바꾸지 않는다. Kani 하네스는 `af-core/src/proofs.rs` 한 파일, `#[cfg(kani)] mod proofs;`로만 컴파일된다(workspace lint `unexpected_cfgs`에 `cfg(kani)`만 등록). `af-core`의 `no_std`·순수성 guard(`test_af_core_has_no_io_access`)는 그대로 — 하네스는 `kani::any()`와 `alloc`만 쓴다.
+- **commit하는 것**: target 소스, `fuzz/seeds/<target>/`의 seed 몇 개(ledger는 `tests/ledger_fixture.py`로 만든 3벌, host payload fixture, 카탈로그 profile, judge 단위 테스트 명령)뿐이다. 실행 corpus(`fuzz/corpus/`)·`artifacts/`·`target/`는 git 밖이다.
+- **target 7개와 판정(oracle)** — 모두 "panic·hang 없음"에 더해:
+  - `decl_yaml`(PR 6): 첫 바이트로 schema(profile·override·team·stacks·skills·staging·`resolve`)를 고른다. 로더는 결정적이고, 받아들인 YAML 문서는 JSON으로 직렬화(비 ASCII는 `\u` escape)해 `load_json`으로 다시 읽으면 같은 값이다(JSON = 로더가 읽는 YAML 1.2 부분집합).
+  - `boundary_judge`(PR 5): 존재하지 않는 고정 배치(`/l` leader, `/w/int-*`)에서 bound·unbound 두 모드로 `judge_command`·`protected_branch`·`judge_paths`. 판정은 결정적이고, 입력 뒤 새 줄의 `rm -rf /l/src`는 `bash -n`(구문 검사만, 실행 없음)이 함께 받아들이는 한 반드시 거부된다 — 닫히지 않은 `case`·`if`·따옴표 뒤의 줄은 bash가 구문 오류로 실행하지 않으므로 판정 대상이 아니다(heredoc·끝 `\`·NUL은 제외).
+  - `host_normalize`(PR 3): 1a adapter(`claude`·`generic`)는 어떤 바이트에도 event를 낸다(`None` 없음), 결정적, 모든 등록 host로 `attribute`.
+  - `ledger_read`(PR 2): 임의 바이트. `next()`는 결정적(INV-2)이고 `decide_read(read())`와 같으며, 읽기 성공 시 `column()`의 마지막 Decision과 같다.
+  - `ledger_resealed`(PR 2·INV-6): 임의 바이트는 hash chain을 거의 통과하지 못하므로 입력의 JSON 객체 줄을 unsealed 레코드로 보고 `seal_genesis`/`seal_next`로 봉인한 ledger를 읽는다(payload schema·`next()`·`replay`까지 도달). 봉인한 ledger는 전부 다시 읽히고, k번째 줄의 1바이트를 바꾸면 읽기는 오류로 끝나며 유효 prefix는 k−1개 이하다(INV-6).
+  - `stack_detect`(PR 7): scanner가 보장하는 모양(경로 유일, depth = 구성요소 수, 디렉터리 안 파일 이름 유일)의 임의 tree. 결정적이고 디렉터리·파일 입력 순서와 무관하다(§32.8).
+  - `secret_redact`(af-core `secret`): redaction한 argv는 writer의 재검사(`argv_secret`)를 통과하고(spool의 redaction이 `evidence.command` 봉인을 거부시키지 않음), `changed=false`면 argv 그대로다.
+- **Kani 하네스와 bound**(전부 `af-core`; bound는 CBMC가 분 단위로 끝내는 크기이며 그 위는 fuzz가 맡는다): `next()` 결정성(INV-1/2) — 길이 ≤ 8 바이트의 모든 ledger에서 `next()` 두 번이 같고 `decide_read(read())`와 같다(레코드가 들어가지 않는 크기라 거부 경로 전수); hash chain(INV-6) — 정규형·`seq` 1·자기 hash가 맞는 첫 줄의 `prev_hash`가 `GENESIS`에서 hex 1자리라도 다르면(위치·값 기호) 읽히지 않는다; `secret_shaped()` — ≤ 6 바이트 모든 UTF-8에서 panic 없음, 그리고 credential 규칙을 여는 고정 첫 단어 5개 × 각 ≤ 3 바이트 두 단어의 모든 argv에서 redaction 결과가 재검사를 통과; `detect()` — 규칙 파일 이름 하나(≤ 4 기호 바이트 또는 present)를 가진 root + 기호 이름(≤ 3 바이트)·플래그의 자식 하나, `max_depth ≤ 2`에서 panic 없음·입력 순서 무관.
+- **버그 처리**: 발견한 버그마다 재현 입력을 고정하는 stable `#[test]`(또는 pytest)를 먼저 쓰고(RED) 고친다(GREEN). 버그 하나 = commit 하나(guard + 수정). fuzz/Kani 실행은 CI required check가 아니다 — 수동 workflow `fuzz-kani.yml`(`workflow_dispatch`)과 `docs/fuzzing.md`의 로컬 절차뿐이다.
+
 ## 33. 제품 품질과 스킬 컨텍스트 수명 계약 (2026-10-28 설계 보완)
 
 **상태: 사용자 요구에 따른 설계 계약. 구현·실 host conformance·성능 검증 완료를 뜻하지 않는다.** 팀과 다양한 프로젝트에서 사용하는 제품으로서 안정성·정확성·유연성·확장성·토큰 효율을 함께 만족해야 한다. 특히 최초 스킬 주입과 압축 후 유지·복구를 별도 검증 대상으로 삼는다. 이 절은 §0 R12/R14·I1–I12, §8.2–§8.3, §11, §16, §19–§21을 보강하며 기존 INV-1–9와 완료 판정을 유지한다. 이전의 포괄적인 ‘모델 도달 보장’ 문장은 아래 증거 범위로 제한한다.
