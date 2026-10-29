@@ -127,6 +127,119 @@ pub fn is_test_gate(argv: &[String]) -> bool {
     }
 }
 
+/// Gradle options whose value is the next argument (that value is not a task).
+const GRADLE_VALUE_OPTIONS: [&str; 16] = [
+    "-x",
+    "--exclude-task",
+    "-p",
+    "--project-dir",
+    "-I",
+    "--init-script",
+    "-c",
+    "--settings-file",
+    "-b",
+    "--build-file",
+    "-g",
+    "--gradle-user-home",
+    "--tests",
+    "--console",
+    "--warning-mode",
+    "--include-build",
+];
+
+/// Whether a JVM stack's gate is a Gradle test gate (§32.x
+/// feat/1b-stack-verify): `gradlew`/`gradle` with a task whose last `:`
+/// component is `test` or `test…UnitTest`; its `test-results` JUnit files
+/// are the receipt.
+pub fn is_gradle_test_gate(argv: &[String]) -> bool {
+    let Some(word) = argv.first() else {
+        return false;
+    };
+    let name = word.rsplit('/').next().unwrap_or(word);
+    if !matches!(name, "gradlew" | "gradle") {
+        return false;
+    }
+    let mut skip = false;
+    for arg in &argv[1..] {
+        if skip {
+            skip = false;
+            continue;
+        }
+        if arg.starts_with('-') {
+            skip = GRADLE_VALUE_OPTIONS.contains(&arg.as_str());
+            continue;
+        }
+        let task = arg.rsplit(':').next().unwrap_or(arg);
+        if task == "test" || (task.starts_with("test") && task.ends_with("UnitTest")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// At most this many Gradle result files are read (§32.x feat/1b-stack-verify).
+const GRADLE_RESULTS_MAX: usize = 4096;
+const GRADLE_RESULTS_DEPTH: usize = 12;
+
+/// The `test-results/**/TEST-*.xml` files below a Gradle build directory
+/// (regular files only, symlinks not followed, byte order); `Err` when there
+/// are more than [`GRADLE_RESULTS_MAX`].
+fn gradle_result_files(build: &Path) -> Result<Vec<PathBuf>, ()> {
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, usize, bool)> = vec![(build.to_path_buf(), 0, false)];
+    while let Some((dir, depth, inside)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir() && depth < GRADLE_RESULTS_DEPTH {
+                stack.push((entry.path(), depth + 1, inside || name == "test-results"));
+            } else if kind.is_file()
+                && inside
+                && name.starts_with("TEST-")
+                && name.ends_with(".xml")
+            {
+                out.push(entry.path());
+                if out.len() > GRADLE_RESULTS_MAX {
+                    return Err(());
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        a.as_os_str()
+            .as_encoded_bytes()
+            .cmp(b.as_os_str().as_encoded_bytes())
+    });
+    Ok(out)
+}
+
+/// Remove every `test-results` directory below a Gradle build directory
+/// (no symlink followed): an earlier gate's results never count for a later one.
+fn clear_gradle_results(build: &Path) {
+    let mut stack = vec![(build.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            if entry.file_name() == "test-results" {
+                let _ = remove_tree(&entry.path());
+            } else if depth < GRADLE_RESULTS_DEPTH {
+                stack.push((entry.path(), depth + 1));
+            }
+        }
+    }
+}
+
 // --- evidence.tree -----------------------------------------------------------------------
 
 /// `integration_base_oid` of the run.
@@ -361,6 +474,9 @@ struct GradleDecl {
     wrapper_dists: Option<String>,
     /// `(init.d name, bytes)` in pin order.
     init_scripts: Vec<(String, Vec<u8>)>,
+    /// `read_dirs[]`: declared read-only JVM directories (`~/.m2/repository`,
+    /// §32.x feat/1b-stack-verify).
+    read_dirs: Vec<String>,
 }
 
 fn pinned_stacks(records: &[Record]) -> Vec<StackPin> {
@@ -474,6 +590,7 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
                 ro_dep_cache: path("ro_dep_cache"),
                 wrapper_dists: path("wrapper_dists"),
                 init_scripts,
+                read_dirs: strings(&g.get("read_dirs").cloned().unwrap_or(Value::Null)),
             })
         }
     };
@@ -1025,54 +1142,71 @@ struct Provisioned {
     tools_used: Vec<&'static str>,
 }
 
-fn provision(
+/// The lock provisioning of a provision root, once per checkout (§32.x
+/// feat/1b-stack-verify: shared by the stacks of that `provision_root`):
+/// `<provision_root>/uv.lock` → `uv sync --frozen`; `None` without a lock.
+fn provision_lock(
     sb: &Sandbox<'_>,
-    stack: &StackProfile,
+    provision_root: &str,
     tools: &Toolchain,
     base_env: &[(String, String)],
-) -> Provisioned {
-    let checkout = &sb.layout.checkout;
-    let root = checkout.join(&stack.pin.provision_root);
+) -> Option<Provisioned> {
+    let root = sb.layout.checkout.join(provision_root);
     let lock = root.join("uv.lock");
-    if fs::symlink_metadata(&lock).is_ok_and(|m| m.is_file()) {
-        let (Some(uv), Some(python)) = (tools.get("uv"), tools.get("python")) else {
-            return Provisioned {
-                receipt: json!({"kind": "uv_lock", "result": "failed", "detail": "uv_or_python_unpinned"}),
-                ok: false,
-                venv_bin: None,
-                declared: false,
-                tools_used: vec![],
-            };
-        };
-        let mut env = base_env.to_vec();
-        venv::put(&mut env, "UV_PYTHON", path_str(python));
-        venv::put(&mut env, "UV_PYTHON_DOWNLOADS", "never".into());
-        venv::put(&mut env, "UV_NO_CONFIG", "1".into());
-        venv::put(
-            &mut env,
-            "UV_CACHE_DIR",
-            path_str(&sb.layout.cache.join("uv")),
-        );
-        let _ = fs::create_dir_all(sb.layout.cache.join("uv"));
-        let argv: Vec<OsString> = vec![uv.into(), "sync".into(), "--frozen".into()];
-        let detail = match sb.run(&argv, &root, env, tools.dirs(), PROVISION_TIMEOUT_S) {
-            Exec::Ran(o) if o.exit_code == Some(0) && !o.timed_out => None,
-            Exec::Ran(o) => Some(format!(
-                "uv sync exited {:?}{}: {}",
-                o.exit_code,
-                if o.timed_out { " (timed out)" } else { "" },
-                kept(&o.stderr, sb.layout).trim()
-            )),
-            Exec::Unavailable(r) => Some(r),
-        };
-        let ok = detail.is_none();
-        return Provisioned {
-            receipt: json!({"kind": "uv_lock", "result": if ok { "ok" } else { "failed" },
-                            "detail": detail}),
-            ok,
-            venv_bin: ok.then(|| root.join(".venv").join("bin")),
+    if !fs::symlink_metadata(&lock).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let (Some(uv), Some(python)) = (tools.get("uv"), tools.get("python")) else {
+        return Some(Provisioned {
+            receipt: json!({"kind": "uv_lock", "result": "failed", "detail": "uv_or_python_unpinned"}),
+            ok: false,
+            venv_bin: None,
             declared: false,
-            tools_used: vec!["uv", "python"],
+            tools_used: vec![],
+        });
+    };
+    let mut env = base_env.to_vec();
+    venv::put(&mut env, "UV_PYTHON", path_str(python));
+    venv::put(&mut env, "UV_PYTHON_DOWNLOADS", "never".into());
+    venv::put(&mut env, "UV_NO_CONFIG", "1".into());
+    venv::put(
+        &mut env,
+        "UV_CACHE_DIR",
+        path_str(&sb.layout.cache.join("uv")),
+    );
+    let _ = fs::create_dir_all(sb.layout.cache.join("uv"));
+    let argv: Vec<OsString> = vec![uv.into(), "sync".into(), "--frozen".into()];
+    let detail = match sb.run(&argv, &root, env, tools.dirs(), PROVISION_TIMEOUT_S) {
+        Exec::Ran(o) if o.exit_code == Some(0) && !o.timed_out => None,
+        Exec::Ran(o) => Some(format!(
+            "uv sync exited {:?}{}: {}",
+            o.exit_code,
+            if o.timed_out { " (timed out)" } else { "" },
+            kept(&o.stderr, sb.layout).trim()
+        )),
+        Exec::Unavailable(r) => Some(r),
+    };
+    let ok = detail.is_none();
+    Some(Provisioned {
+        receipt: json!({"kind": "uv_lock", "result": if ok { "ok" } else { "failed" },
+                        "detail": detail}),
+        ok,
+        venv_bin: ok.then(|| root.join(".venv").join("bin")),
+        declared: false,
+        tools_used: vec!["uv", "python"],
+    })
+}
+
+/// A stack's provisioning: the shared lock provisioning of its
+/// `provision_root`, or its profile's declared packages, or none.
+fn provisioned(lock: Option<&Provisioned>, stack: &StackProfile) -> Provisioned {
+    if let Some(p) = lock {
+        return Provisioned {
+            receipt: p.receipt.clone(),
+            ok: p.ok,
+            venv_bin: p.venv_bin.clone(),
+            declared: p.declared,
+            tools_used: p.tools_used.clone(),
         };
     }
     let declared = !stack.packages.is_empty();
@@ -1170,6 +1304,22 @@ fn jvm_setup(
             Some(real)
         }
     };
+    // Declared read-only JVM directories (§32.x feat/1b-stack-verify): the
+    // read set only, never a directory holding build-tool credentials.
+    let mut declared_read = Vec::new();
+    for raw in &decl.read_dirs {
+        let real = declared_dir(raw, &job.ro_refuse, "read_dirs")?;
+        if CREDENTIAL_FILES
+            .iter()
+            .any(|f| fs::symlink_metadata(real.join(f)).is_ok())
+        {
+            return Err("read_dirs_refused".into());
+        }
+        if !read_dirs.contains(&real) {
+            read_dirs.push(real.clone());
+        }
+        declared_read.push(real);
+    }
     // The wrapper distributions: read-only data, mirrored, never copied
     // (§32.x feat/1a-gradle-home-provision).
     let dists = match &decl.wrapper_dists {
@@ -1217,6 +1367,7 @@ fn jvm_setup(
         "wrapper_dists": dists.as_deref().map(path_str),
         "wrapper": wrapper,
         "init_scripts": decl.init_scripts.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
+        "declared_read_dirs": declared_read.iter().map(|d| path_str(d)).collect::<Vec<_>>(),
         "read_dirs": read_dirs.iter().map(|d| path_str(d)).collect::<Vec<_>>(),
     });
     Ok(Jvm {
@@ -1228,7 +1379,11 @@ fn jvm_setup(
     })
 }
 
-/// A declared read-only directory (`ro_dep_cache`, `wrapper_dists`),
+/// Build-tool credential files a declared read directory may not hold
+/// directly (§32.x feat/1b-stack-verify: `~/.m2` → declare `~/.m2/repository`).
+const CREDENTIAL_FILES: [&str; 3] = ["settings.xml", "settings-security.xml", "gradle.properties"];
+
+/// A declared read-only directory (`ro_dep_cache`, `wrapper_dists`, `read_dirs`),
 /// resolved (`~/` against the controller's HOME) and checked; `Err` is
 /// `<key>_missing` or `<key>_refused`.
 fn declared_dir(raw: &str, refuse: &RoRefuse, key: &str) -> Result<PathBuf, String> {
@@ -1294,7 +1449,8 @@ fn put_file(dir: &Path, name: &str, body: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, &dest)
 }
 
-/// The run Gradle home `<run cache>/gradle-home` with the controller's
+/// The stack's Gradle home `<run cache>/stack/<id>/gradle-home` (§32.x
+/// feat/1b-stack-verify; `cache` is the stack's gate cache) with the controller's
 /// `gradle.properties` and `init.d/` (its own script and the pinned init
 /// scripts' bundle bytes, nothing else; `init.gradle*` removed) — rewritten
 /// before every verify, so nothing a gate left there runs in a later
@@ -1391,11 +1547,33 @@ fn mirror_dists(home: &Path, source: &Path) -> io::Result<Vec<String>> {
     Ok(mirrored)
 }
 
+/// The receipt state of parsed JUnit cases (§9 (2): a skipped case is not
+/// an executed test, §32.x feat/1-verify-zero-executed).
+fn parsed(cases: &[junit::Case]) -> Receipt {
+    let failing = cases
+        .iter()
+        .filter(|c| {
+            matches!(
+                c.outcome,
+                junit::CaseOutcome::Failed | junit::CaseOutcome::Error
+            )
+        })
+        .count();
+    let executed = cases
+        .iter()
+        .filter(|c| c.outcome != junit::CaseOutcome::Skipped)
+        .count();
+    Receipt::Parsed {
+        tests: cases.len(),
+        executed,
+        failing,
+    }
+}
+
 struct GateRun {
     receipt: Value,
     required: bool,
     outcome: Outcome,
-    cases: Vec<junit::Case>,
 }
 
 struct Ctx<'a> {
@@ -1410,6 +1588,8 @@ struct Ctx<'a> {
     read_dirs: Vec<PathBuf>,
     /// A JVM stack whose toolchain probe failed: no gate runs (§32.x).
     toolchain_unreadable: bool,
+    /// A JVM stack's `AF_VERIFY_GRADLE_BUILD_DIR` (Gradle test results).
+    gradle_build: Option<PathBuf>,
 }
 
 fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> GateRun {
@@ -1418,7 +1598,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     let cwd = checkout.join(&cx.stack.pin.root);
     let mut receipt = json!({
         "id": g.id, "argv": g.argv, "required": g.required, "phase": g.phase,
-        "execution": g.execution, "cwd": rel_of(&cx.stack.pin.root),
+        "execution": g.execution, "cwd": rel_of(&cx.stack.pin.root), "junit_source": null,
         "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
         "stdout": "", "stderr": "",
     });
@@ -1429,7 +1609,6 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
             receipt,
             required: g.required,
             outcome: Outcome::Unavailable,
-            cases: vec![],
         }
     };
     if !prov.ok {
@@ -1470,6 +1649,10 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     }
     let junit_path = layout.junit.join(format!("{index}.xml"));
     let _ = fs::remove_file(&junit_path);
+    let gradle_test = cx.gradle_build.is_some() && is_gradle_test_gate(&g.argv);
+    if let (true, Some(build)) = (gradle_test, &cx.gradle_build) {
+        clear_gradle_results(build);
+    }
     let mut env = cx.base_env.to_vec();
     if let Some(bin) = &prov.venv_bin {
         let mut parts = vec![path_str(bin)];
@@ -1495,36 +1678,42 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         Exec::Unavailable(reason) => return unavailable(receipt, &reason),
         Exec::Ran(o) => o,
     };
-    let (state, cases) = match fs::read(&junit_path) {
-        Err(_) if is_test_gate(&g.argv) => (Receipt::Absent, vec![]),
-        Err(_) => (Receipt::NotRequired, vec![]),
-        Ok(bytes) => match junit::parse(&String::from_utf8_lossy(&bytes)) {
-            None => (Receipt::Damaged, vec![]),
-            Some(cases) => {
-                let failing = cases
-                    .iter()
-                    .filter(|c| {
-                        matches!(
-                            c.outcome,
-                            junit::CaseOutcome::Failed | junit::CaseOutcome::Error
-                        )
-                    })
-                    .count();
-                // §9 (2): a skipped case is not an executed test (§32.x).
-                let executed = cases
-                    .iter()
-                    .filter(|c| c.outcome != junit::CaseOutcome::Skipped)
-                    .count();
-                (
-                    Receipt::Parsed {
-                        tests: cases.len(),
-                        executed,
-                        failing,
-                    },
-                    cases,
-                )
+    // The gate's own JUnit file, then (a Gradle test gate) the Gradle
+    // `test-results` files (§32.x feat/1b-stack-verify).
+    let own = fs::read(&junit_path)
+        .ok()
+        .map(|b| junit::parse(&String::from_utf8_lossy(&b)));
+    let gradle = gradle_test.then(|| {
+        let build = cx
+            .gradle_build
+            .as_deref()
+            .expect("a Gradle test gate has a build dir");
+        gradle_result_files(build).and_then(|files| {
+            let mut cases = Vec::new();
+            for file in &files {
+                let bytes = fs::read(file).map_err(|_| ())?;
+                cases.extend(junit::parse(&String::from_utf8_lossy(&bytes)).ok_or(())?);
             }
-        },
+            Ok((files.len(), cases))
+        })
+    });
+    receipt["junit_source"] = json!(match (&own, &gradle) {
+        (Some(_), Some(Ok((n, _)))) if *n > 0 => Some("both"),
+        (Some(_), _) => Some("af_verify_junit"),
+        (None, Some(Ok((n, _)))) if *n > 0 => Some("gradle_test_results"),
+        _ => None,
+    });
+    let (state, cases) = match (own, gradle) {
+        (Some(None), _) | (_, Some(Err(()))) => (Receipt::Damaged, vec![]),
+        (None, None) if is_test_gate(&g.argv) => (Receipt::Absent, vec![]),
+        (None, None) => (Receipt::NotRequired, vec![]),
+        (own, gradle) => {
+            let mut cases = own.flatten().unwrap_or_default();
+            if let Some(Ok((_, more))) = gradle {
+                cases.extend(more);
+            }
+            (parsed(&cases), cases)
+        }
     };
     let tests = match state {
         Receipt::Parsed { tests, .. } => Some(tests),
@@ -1557,7 +1746,6 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         receipt,
         required: g.required,
         outcome,
-        cases,
     }
 }
 
@@ -1567,8 +1755,6 @@ struct StackRun {
     reason: Option<String>,
     tree_hash: String,
     receipt: Value,
-    /// The JUnit cases of the required gates that ran (spec `test`, m3).
-    cases: Vec<junit::Case>,
     tools_used: Vec<&'static str>,
 }
 
@@ -1586,26 +1772,24 @@ struct Job<'a> {
     ro_refuse: RoRefuse,
 }
 
-fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) -> StackRun {
-    let layout = sb.layout;
-    let fail = |reason: &str, tree: String| StackRun {
-        result: "error",
+/// A verify result that never reached the gates, for one stack.
+fn early(job: &Job<'_>, stack: &StackProfile, result: &'static str, reason: &str) -> StackRun {
+    StackRun {
+        result,
         reason: Some(reason.to_owned()),
-        tree_hash: tree,
+        tree_hash: job.expected_tree.clone(),
         receipt: json!({"sha": job.sha, "stack_id": stack.pin.id, "root": rel_of(&stack.pin.root),
-                        "provisioning": null, "env_keys": [], "result": "error", "reason": reason,
-                        "gates": []}),
-        cases: vec![],
+                        "provision_root": rel_of(&stack.pin.provision_root),
+                        "provisioning": null, "env_keys": [], "result": result, "reason": reason,
+                        "toolchain_probe": null, "toolchain_probes": [], "gates": []}),
         tools_used: vec![],
-    };
-    if let Err(e) = materialize(job.ctl, job.common, layout, job.sha) {
-        let mut run = fail("checkout_failed", job.expected_tree.clone());
-        run.receipt["detail"] = json!(relativize::scrub(&e, "", ""));
-        return run;
     }
-    for dir in [&layout.tmp, &layout.junit] {
-        let _ = fs::create_dir_all(dir);
-    }
+}
+
+/// The kit env of a scratch: allowlist, scratch HOME/TMPDIR, the toolchain
+/// PATH, and no tool caches in the checkout (§9 (3) v2.10.13 re-review;
+/// `[추정]` list).
+fn scratch_env(job: &Job<'_>, layout: &Layout) -> Vec<(String, String)> {
     let base_path = job
         .tools
         .dirs()
@@ -1617,62 +1801,132 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
         home: path_str(&layout.scratch),
         tmp: path_str(&layout.tmp),
     };
-    let mut base_env = venv::base(job.inherited, &scratch, &base_path);
-    // Tools never write caches into the checkout (the bracket has no
-    // exclusions, §9 (3) v2.10.13 re-review; `[추정]` list).
-    venv::put(&mut base_env, "PYTHONDONTWRITEBYTECODE", "1".into());
-    venv::put(&mut base_env, "RUFF_NO_CACHE", "true".into());
+    let mut env = venv::base(job.inherited, &scratch, &base_path);
+    venv::put(&mut env, "PYTHONDONTWRITEBYTECODE", "1".into());
+    venv::put(&mut env, "RUFF_NO_CACHE", "true".into());
     venv::put(
-        &mut base_env,
+        &mut env,
         "MYPY_CACHE_DIR",
         path_str(&layout.scratch.join("mypy")),
     );
+    env
+}
+
+/// The stack's view of a shared checkout (§32.x feat/1b-stack-verify): the
+/// same checkout and private git directory, its own scratch (HOME, TMPDIR,
+/// JUnit, Gradle build dir) and its own gate cache `<run cache>/stack/<id>/`.
+fn stack_layout(group: &Layout, run_cache: &Path, id: &str) -> Layout {
+    let scratch = group.scratch.join("stacks").join(id);
+    Layout {
+        base: group.base.clone(),
+        checkout: group.checkout.clone(),
+        tmp: scratch.join("tmp"),
+        junit: scratch.join("junit"),
+        ctl: group.ctl.clone(),
+        cache: run_cache.join("stack").join(id),
+        scratch,
+    }
+}
+
+/// The host toolchain probes of a stack (§32.x feat/1b-stack-verify):
+/// `python -I -c pass` when its provisioning or a gate uses the python pin,
+/// `node -e 0` when a gate runs `node` — under the gates' profile, read set,
+/// env and cwd. Returns the receipts and whether one failed.
+fn host_probes(
+    sb: &Sandbox<'_>,
+    stack: &StackProfile,
+    prov: &Provisioned,
+    tools: &Toolchain,
+    env: &[(String, String)],
+    read_dirs: &[PathBuf],
+) -> (Vec<Value>, bool) {
+    let first = |w: &[&str]| {
+        stack
+            .gates
+            .iter()
+            .any(|g| g.argv.first().is_some_and(|a| w.contains(&a.as_str())))
+    };
+    let mut wanted: Vec<(&str, Vec<&str>)> = Vec::new();
+    if prov.tools_used.contains(&"python") || first(&["python", "python3"]) {
+        wanted.push(("python", vec!["-I", "-c", "pass"]));
+    }
+    if first(&["node"]) {
+        wanted.push(("node", vec!["-e", "0"]));
+    }
+    let cwd = sb.layout.checkout.join(&stack.pin.root);
+    let mut out = Vec::new();
+    let mut failed = false;
+    for (tool, args) in wanted {
+        let Some(pin) = tools.get(tool) else {
+            continue;
+        };
+        let mut argv: Vec<OsString> = vec![pin.into()];
+        argv.extend(args.iter().map(OsString::from));
+        let mut shown = vec![tool];
+        shown.extend(&args);
+        let mut probe = json!({"tool": tool, "argv": shown, "result": "ok", "exit_code": null,
+                               "signal": null, "timed_out": false, "stderr": ""});
+        match sb.run(
+            &argv,
+            &cwd,
+            env.to_vec(),
+            read_dirs.to_vec(),
+            PROBE_TIMEOUT_S,
+        ) {
+            Exec::Ran(o) => {
+                let ok = o.spawn_errno.is_none() && !o.timed_out && o.exit_code == Some(0);
+                probe["exit_code"] = json!(o.exit_code);
+                probe["signal"] = json!(o.signal);
+                probe["timed_out"] = json!(o.timed_out);
+                probe["stderr"] = json!(kept(&o.stderr, sb.layout));
+                if !ok {
+                    probe["result"] = json!("failed");
+                    failed = true;
+                }
+            }
+            Exec::Unavailable(reason) => {
+                probe["result"] = json!("not_run");
+                probe["reason"] = json!(reason);
+            }
+        }
+        out.push(probe);
+    }
+    (out, failed)
+}
+
+/// One stack's gates in a provisioned checkout (§32.x feat/1b-stack-verify):
+/// JVM setup and probes, the gates with cwd = its root, then the bracket
+/// against `baseline` and the security digest at its start.
+fn run_stack(
+    job: &Job<'_>,
+    group: &Sandbox<'_>,
+    stack: &StackProfile,
+    mut prov: Provisioned,
+    baseline: &Option<String>,
+    tag: &str,
+) -> (StackRun, bool) {
+    let layout = stack_layout(group.layout, &group.layout.cache, &stack.pin.id);
+    for dir in [&layout.tmp, &layout.junit, &layout.cache] {
+        let _ = fs::create_dir_all(dir);
+    }
+    let sb = Sandbox {
+        backend: group.backend,
+        view: group.view.clone(),
+        layout: &layout,
+        protect: group.protect.clone(),
+    };
+    let mut base_env = scratch_env(job, &layout);
     let security_before = af_boundary::snapshot::security_digest(job.common);
-    let before = content_tree(job.ctl, job.common, layout, job.sha, &format!("{n}-before"));
-    if before.as_deref() != Some(job.expected_tree.as_str()) {
-        // The record binds to the job's tree; the observed one is in the receipt.
-        let mut run = fail("checkout_changed", job.expected_tree.clone());
-        run.result = "invalid";
-        run.receipt["result"] = json!("invalid");
-        run.receipt["observed_tree"] = json!(before);
-        return run;
-    }
-    let mut prov = provision(sb, stack, job.tools, &base_env);
-    // Provisioning (a build backend) must not have touched tracked content.
-    let tracked = tracked_tree(
-        job.ctl,
-        job.common,
-        layout,
-        job.sha,
-        &format!("{n}-tracked"),
-    );
-    if tracked.as_deref() != Some(job.expected_tree.as_str()) {
-        let mut run = fail("checkout_changed", job.expected_tree.clone());
-        run.result = "invalid";
-        run.receipt["result"] = json!("invalid");
-        run.receipt["provisioning"] = prov.receipt.clone();
-        run.receipt["observed_tree"] = json!(tracked);
-        run.receipt["changed_by"] = json!("provisioning");
-        return run;
-    }
-    // The baseline the gates must leave unchanged: the checkout as
-    // provisioning left it (its `.venv` is the controller's own output).
-    let baseline = content_tree(
-        job.ctl,
-        job.common,
-        layout,
-        job.sha,
-        &format!("{n}-baseline"),
-    );
     // A JVM stack (§32.x): pins, RO cache, run Gradle home, env, probe.
     let mut read_dirs = job.tools.dirs();
     let mut probe_receipt = Value::Null;
     let mut toolchain_unreadable = false;
+    let mut gradle_build = None;
     if let Some(decl) = &stack.gradle
         && prov.ok
     {
         let stack_root = layout.checkout.join(&stack.pin.root);
-        match jvm_setup(job, layout, decl, &stack_root) {
+        match jvm_setup(job, &layout, decl, &stack_root) {
             Err(detail) => {
                 prov.ok = false;
                 prov.receipt["result"] = json!("failed");
@@ -1687,19 +1941,19 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
                         read_dirs.push(dir);
                     }
                 }
+                gradle_build = Some(layout.scratch.join("gradle-build"));
                 prov.receipt["gradle"] = jvm.receipt;
                 prov.tools_used.extend(jvm.tools_used);
                 let argv: Vec<OsString> = vec![
                     jvm.java_home.join("bin").join("java").into(),
                     "-version".into(),
                 ];
-                let cwd = layout.checkout.join(&stack.pin.root);
                 let mut probe = json!({"tool": "java", "argv": ["$JAVA_HOME/bin/java", "-version"],
                                        "result": "ok", "exit_code": null, "signal": null,
                                        "timed_out": false, "stderr": ""});
                 match sb.run(
                     &argv,
-                    &cwd,
+                    &stack_root,
                     base_env.clone(),
                     read_dirs.clone(),
                     PROBE_TIMEOUT_S,
@@ -1709,7 +1963,7 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
                         probe["exit_code"] = json!(o.exit_code);
                         probe["signal"] = json!(o.signal);
                         probe["timed_out"] = json!(o.timed_out);
-                        probe["stderr"] = json!(kept(&o.stderr, layout));
+                        probe["stderr"] = json!(kept(&o.stderr, &layout));
                         if !ok {
                             probe["result"] = json!("failed");
                             toolchain_unreadable = true;
@@ -1725,8 +1979,15 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
             }
         }
     }
+    // The host toolchain probes (python, node), like the java one.
+    let mut probes = Vec::new();
+    if prov.ok && !toolchain_unreadable {
+        let (out, failed) = host_probes(&sb, stack, &prov, job.tools, &base_env, &read_dirs);
+        probes = out;
+        toolchain_unreadable = failed;
+    }
     let cx = Ctx {
-        sb,
+        sb: &sb,
         stack,
         tools: job.tools,
         excluded: job.excluded,
@@ -1734,6 +1995,7 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
         inherited_path: job.inherited_path,
         read_dirs,
         toolchain_unreadable,
+        gradle_build,
     };
     let gates: Vec<GateRun> = stack
         .gates
@@ -1741,30 +2003,33 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
         .enumerate()
         .map(|(i, g)| run_gate(&cx, &mut prov, g, i))
         .collect();
-    let after = content_tree(job.ctl, job.common, layout, job.sha, &format!("{n}-after"));
+    let after = content_tree(
+        job.ctl,
+        job.common,
+        &layout,
+        job.sha,
+        &format!("{tag}-{}-after", stack.pin.id),
+    );
     let security_after = af_boundary::snapshot::security_digest(job.common);
     let pairs: Vec<(bool, Outcome)> = gates.iter().map(|g| (g.required, g.outcome)).collect();
     let (outcome, aggregate_reason) = gate::aggregate(&pairs);
+    let changed = after.is_none() || after != *baseline;
     let (result, reason) = if security_before != security_after {
         ("invalid", Some("metadata_changed".to_owned()))
-    } else if after.is_none() || after != baseline {
+    } else if changed {
         ("invalid", Some("checkout_changed".to_owned()))
     } else {
         (outcome.name(), aggregate_reason.map(str::to_owned))
     };
-    let cases: Vec<junit::Case> = gates
-        .iter()
-        .filter(|g| g.required && g.outcome != Outcome::Unavailable)
-        .flat_map(|g| g.cases.clone())
-        .collect();
     let env_keys = gates
         .iter()
         .find_map(|g| g.receipt.get("env_keys").cloned())
         .unwrap_or_else(|| json!(base_env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()));
     let receipt = json!({
         "sha": job.sha, "stack_id": stack.pin.id, "root": rel_of(&stack.pin.root),
+        "provision_root": rel_of(&stack.pin.provision_root),
         "provisioning": prov.receipt, "env_keys": env_keys, "tree_hash": after,
-        "toolchain_probe": probe_receipt,
+        "toolchain_probe": probe_receipt, "toolchain_probes": probes,
         "result": result, "reason": reason,
         "gates": gates.iter().map(|g| {
             let mut r = g.receipt.clone();
@@ -1772,16 +2037,116 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
             r
         }).collect::<Vec<_>>(),
     });
-    StackRun {
-        result,
-        reason,
-        // A green/fail run observed exactly the job's tree; an invalid one is
-        // recorded against the job's tree (the observed tree is in the receipt).
-        tree_hash: job.expected_tree.clone(),
-        receipt,
-        cases,
-        tools_used: prov.tools_used.clone(),
+    (
+        StackRun {
+            result,
+            reason,
+            // A green/fail run observed exactly the job's tree; an invalid one is
+            // recorded against the job's tree (the observed tree is in the receipt).
+            tree_hash: job.expected_tree.clone(),
+            receipt,
+            tools_used: prov.tools_used.clone(),
+        },
+        changed,
+    )
+}
+
+/// One verify pass over the stacks of a provisioning group (§32.x
+/// feat/1b-stack-verify): extract the sha once, check its content tree,
+/// provision once from the shared `provision_root`, then run each stack in
+/// order. Returns the runs in order and the indices (into `stacks`) left for
+/// a fresh checkout because a stack before them changed this one.
+fn verify_pass(
+    job: &Job<'_>,
+    sb: &Sandbox<'_>,
+    stacks: &[&StackProfile],
+    tag: &str,
+) -> (Vec<StackRun>, Vec<usize>) {
+    let layout = sb.layout;
+    let all = |result: &'static str, reason: &str, extra: &dyn Fn(&mut Value)| {
+        let runs = stacks
+            .iter()
+            .map(|s| {
+                let mut run = early(job, s, result, reason);
+                extra(&mut run.receipt);
+                run
+            })
+            .collect();
+        (runs, Vec::new())
+    };
+    if let Err(e) = materialize(job.ctl, job.common, layout, job.sha) {
+        let detail = relativize::scrub(&e, "", "");
+        return all("error", "checkout_failed", &|r| r["detail"] = json!(detail));
     }
+    for dir in [&layout.tmp, &layout.junit] {
+        let _ = fs::create_dir_all(dir);
+    }
+    let base_env = scratch_env(job, layout);
+    let before = content_tree(
+        job.ctl,
+        job.common,
+        layout,
+        job.sha,
+        &format!("{tag}-before"),
+    );
+    if before.as_deref() != Some(job.expected_tree.as_str()) {
+        // The record binds to the job's tree; the observed one is in the receipt.
+        return all("invalid", "checkout_changed", &|r| {
+            r["observed_tree"] = json!(before)
+        });
+    }
+    let uv = provision_lock(sb, &stacks[0].pin.provision_root, job.tools, &base_env);
+    // Provisioning (a build backend) must not have touched tracked content.
+    let tracked = tracked_tree(
+        job.ctl,
+        job.common,
+        layout,
+        job.sha,
+        &format!("{tag}-tracked"),
+    );
+    if tracked.as_deref() != Some(job.expected_tree.as_str()) {
+        let receipt = uv
+            .as_ref()
+            .map(|u| u.receipt.clone())
+            .unwrap_or(Value::Null);
+        return all("invalid", "checkout_changed", &|r| {
+            r["provisioning"] = receipt.clone();
+            r["observed_tree"] = json!(tracked);
+            r["changed_by"] = json!("provisioning");
+        });
+    }
+    // The baseline the gates must leave unchanged: the checkout as
+    // provisioning left it (its `.venv` is the controller's own output).
+    let baseline = content_tree(
+        job.ctl,
+        job.common,
+        layout,
+        job.sha,
+        &format!("{tag}-baseline"),
+    );
+    let mut runs = Vec::new();
+    let mut rest = Vec::new();
+    for (i, stack) in stacks.iter().enumerate() {
+        let prov = provisioned(uv.as_ref(), stack);
+        let (run, changed) = run_stack(job, sb, stack, prov, &baseline, tag);
+        runs.push(run);
+        if changed {
+            rest = (i + 1..stacks.len()).collect();
+            break;
+        }
+    }
+    // Which stacks shared this provisioning (§32.x feat/1b-stack-verify).
+    let ids: Vec<String> = stacks[..runs.len()]
+        .iter()
+        .map(|s| s.pin.id.clone())
+        .collect();
+    for (run, id) in runs.iter_mut().zip(&ids) {
+        if let Some(p) = run.receipt["provisioning"].as_object_mut() {
+            let others: Vec<&String> = ids.iter().filter(|o| *o != id).collect();
+            p.insert("shared_with".into(), json!(others));
+        }
+    }
+    (runs, rest)
 }
 
 fn verify_payload(
@@ -2051,7 +2416,22 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         inherited_path: &inherited_path,
         ro_refuse,
     };
+    // Provisioning groups (§32.x feat/1b-stack-verify): the stacks of one
+    // `provision_root`, in the order of their first member.
+    let pins_now = pinned_stacks(&read_locked(cx.dir, cx.run)?);
+    let mut groups: Vec<(String, Vec<String>)> = Vec::new();
     for id in stacks {
+        let key = pins_now
+            .iter()
+            .find(|p| &p.id == id)
+            .map_or_else(|| format!("\0{id}"), |p| rel_of(&p.provision_root));
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, ids)) => ids.push(id.clone()),
+            None => groups.push((key, vec![id.clone()])),
+        }
+    }
+    let mut used: Vec<&'static str> = Vec::new();
+    for (_, group) in &groups {
         // Under the lock: sweep abandoned directories, re-check, pre-record.
         let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
         let records = read_locked(cx.dir, cx.run)?;
@@ -2062,40 +2442,51 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
                 cleanup_failed,
             });
         }
-        // Re-validate the job at its reservation (v2.10.13 re-review): the
+        // Re-validate each job at its reservation (v2.10.13 re-review): the
         // `(sha, stack)` must still be unsettled now, under the lock.
-        let still = af_core::next::verify_job(&records)
-            .is_some_and(|(now, unsettled)| now == sha && unsettled.contains(id));
-        if !still {
+        let unsettled = af_core::next::verify_job(&records)
+            .filter(|(now, _)| now == sha)
+            .map(|(_, u)| u)
+            .unwrap_or_default();
+        let pins = pinned_stacks(&records);
+        let mut members: Vec<StackProfile> = Vec::new();
+        for id in group.iter().filter(|id| unsettled.contains(id)) {
+            let Some(stack) = pins
+                .iter()
+                .find(|p| &p.id == id)
+                .and_then(|p| stack_profile(cx.dir, p))
+            else {
+                return Ok(Ran {
+                    appended,
+                    bundle_ok: false,
+                    cleanup_failed,
+                });
+            };
+            members.push(stack);
+        }
+        if members.is_empty() {
             continue;
         }
-        let pins = pinned_stacks(&records);
-        let Some(stack) = pins
-            .iter()
-            .find(|p| &p.id == id)
-            .and_then(|p| stack_profile(cx.dir, p))
-        else {
-            return Ok(Ran {
-                appended,
-                bundle_ok: false,
-                cleanup_failed,
-            });
-        };
         let root = run_root(&records, cx.run)?;
         sweep(&root, false);
-        let pre = append_held(
+        let n = members.len();
+        let jobs = append_held(
             cx.dir,
             &lock,
             cx.run,
-            vec![rec(
-                "evidence.verify",
-                verify_payload(sha, sha, id, "incomplete", None, false, None),
-            )],
-            &[None],
+            members
+                .iter()
+                .map(|m| {
+                    rec(
+                        "evidence.verify",
+                        verify_payload(sha, sha, &m.pin.id, "incomplete", None, false, None),
+                    )
+                })
+                .collect(),
+            &vec![None; n],
         )?;
-        let job = pre[0];
-        appended.push(job);
-        let base = root.join(job.to_string());
+        appended.extend(&jobs);
+        let base = root.join(jobs[0].to_string());
         let _ = remove_tree(&base);
         fs::create_dir_all(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
         own(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
@@ -2111,117 +2502,68 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
                 _ => None,
             })
             .unwrap_or(0);
-        let mut runs = Vec::new();
-        for n in 0..=rerun_on_fail as usize {
-            let layout = Layout::new(base.join(format!("r{n}")), cache.clone());
+        let mut pass_no = 0usize;
+        let mut pass = |only: &[&StackProfile]| {
+            let layout = Layout::new(base.join(format!("r{pass_no}")), cache.clone());
+            let tag = pass_no.to_string();
+            pass_no += 1;
             let sb = Sandbox {
                 backend,
                 view: view.clone(),
                 layout: &layout,
                 protect: cx.protect.clone(),
             };
-            let one = verify_once(&job_cx, &sb, &stack, n);
+            let out = verify_pass(&job_cx, &sb, only, &tag);
             let _ = remove_tree(&layout.base);
-            // Re-run while the result stays `fail`, up to `rerun_on_fail`
-            // times; a green or an environmental outcome ends the series.
-            let again = one.result == "fail";
-            runs.push(one);
-            if !again {
+            out
+        };
+        // The first runs: one checkout and one provisioning for the group; a
+        // stack that changed the checkout hands the rest a fresh one.
+        let mut series: Vec<Vec<StackRun>> = (0..n).map(|_| Vec::new()).collect();
+        let mut pending: Vec<usize> = (0..n).collect();
+        while !pending.is_empty() {
+            let only: Vec<&StackProfile> = pending.iter().map(|i| &members[*i]).collect();
+            let (runs, rest) = pass(&only);
+            let ran = runs.len();
+            for (k, run) in runs.into_iter().enumerate() {
+                series[pending[k]].push(run);
+            }
+            pending = rest.iter().map(|k| pending[*k]).collect();
+            if ran == 0 {
                 break;
+            }
+        }
+        // Re-run while a stack's result stays `fail`, up to `rerun_on_fail`
+        // times, alone on a fresh checkout; a green or an environmental
+        // outcome ends its series.
+        for (i, runs) in series.iter_mut().enumerate() {
+            while runs.last().is_some_and(|r| r.result == "fail")
+                && runs.len() <= rerun_on_fail as usize
+            {
+                let (mut again, _) = pass(&[&members[i]]);
+                runs.push(again.remove(0));
             }
         }
         cleanup_failed |= remove_tree(&base).is_err();
 
-        // Under the lock again: append only if the job still stands.
+        // Under the lock again: append each stack's result only if its job
+        // still stands.
         let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
         let records = read_locked(cx.dir, cx.run)?;
-        if ended(&records) || superseded(&records, job, sha, id) {
+        if ended(&records) {
             continue;
         }
-        let first = &runs[0];
-        let first_receipt = af_core::ledger::canonical(&first.receipt);
-        let mut cases = first.cases.clone();
-        if runs.len() == 1 {
-            let payload = verify_payload(
-                sha,
-                &first.tree_hash,
-                id,
-                first.result,
-                first.reason.as_deref(),
-                false,
-                None,
-            );
-            appended.extend(append_held(
-                cx.dir,
-                &lock,
-                cx.run,
-                vec![rec("evidence.verify", payload)],
-                &[Some(first_receipt)],
-            )?);
-        } else {
-            // The first `fail`, then the final record bound to it. A re-run
-            // that errs is an environment outcome (`@blocked`), not
-            // flakiness; any other differing re-run makes the `fail` flaky.
-            let payload = verify_payload(
-                sha,
-                &first.tree_hash,
-                id,
-                "fail",
-                first.reason.as_deref(),
-                false,
-                None,
-            );
-            let firsts = append_held(
-                cx.dir,
-                &lock,
-                cx.run,
-                vec![rec("evidence.verify", payload)],
-                &[Some(first_receipt)],
-            )?;
-            appended.extend(&firsts);
-            let reruns = &runs[1..];
-            let last = reruns.last().expect("a re-run");
-            let (result, reason, flaky) = match reruns
-                .iter()
-                .find(|r| !matches!(r.result, "fail" | "green"))
-            {
-                Some(odd) => (odd.result, odd.reason.clone(), false),
-                None => (
-                    "fail",
-                    first.reason.clone(),
-                    reruns.iter().any(|r| r.result != "fail"),
-                ),
-            };
-            if !flaky && result == "fail" {
-                cases = last.cases.clone();
+        for (i, runs) in series.iter().enumerate() {
+            let id = &members[i].pin.id;
+            if runs.is_empty() || superseded(&records, jobs[i], sha, id) {
+                continue;
             }
-            let mut receipt = last.receipt.clone();
-            receipt["result"] = json!(result);
-            receipt["flaky"] = json!(flaky);
-            receipt["reruns"] = json!(reruns.iter().map(|r| r.result).collect::<Vec<_>>());
-            let payload = verify_payload(
-                sha,
-                &last.tree_hash,
-                id,
-                result,
-                reason.as_deref(),
-                flaky,
-                Some(firsts[0]),
-            );
-            appended.extend(append_held(
-                cx.dir,
-                &lock,
-                cx.run,
-                vec![rec("evidence.verify", payload)],
-                &[Some(af_core::ledger::canonical(&receipt))],
-            )?);
+            used.extend(runs.iter().flat_map(|r| r.tools_used.clone()));
+            appended.extend(append_series(cx, &lock, sha, id, runs)?);
         }
         let records = read_locked(cx.dir, cx.run)?;
-        let used: Vec<&'static str> = runs.iter().flat_map(|r| r.tools_used.clone()).collect();
         let mut facts = toolchain_facts(&records, &tools, &used);
-        if matches!(first.result, "green" | "fail") {
-            facts.extend(spec_facts(cx, &records, sha, &cases));
-        }
+        facts.extend(spec_facts_when_settled(cx, &records, sha, &expected_tree));
         if !facts.is_empty() {
             let n = facts.len();
             appended.extend(append_held(cx.dir, &lock, cx.run, facts, &vec![None; n])?);
@@ -2475,6 +2817,166 @@ fn toolchain_facts(
         }
     }
     out
+}
+
+/// Append one stack's verify series (lock held): a single result, or the
+/// first `fail` and the final record bound to it. A re-run that errs is an
+/// environment outcome (`@blocked`), not flakiness; any other differing
+/// re-run makes the `fail` flaky (G-P10).
+fn append_series(
+    cx: &Context<'_>,
+    lock: &RunLock,
+    sha: &str,
+    id: &str,
+    runs: &[StackRun],
+) -> Result<Vec<u64>, Fail> {
+    let first = &runs[0];
+    let first_receipt = af_core::ledger::canonical(&first.receipt);
+    if runs.len() == 1 {
+        let payload = verify_payload(
+            sha,
+            &first.tree_hash,
+            id,
+            first.result,
+            first.reason.as_deref(),
+            false,
+            None,
+        );
+        return append_held(
+            cx.dir,
+            lock,
+            cx.run,
+            vec![rec("evidence.verify", payload)],
+            &[Some(first_receipt)],
+        );
+    }
+    let mut out = Vec::new();
+    let payload = verify_payload(
+        sha,
+        &first.tree_hash,
+        id,
+        "fail",
+        first.reason.as_deref(),
+        false,
+        None,
+    );
+    let firsts = append_held(
+        cx.dir,
+        lock,
+        cx.run,
+        vec![rec("evidence.verify", payload)],
+        &[Some(first_receipt)],
+    )?;
+    out.extend(&firsts);
+    let reruns = &runs[1..];
+    let last = reruns.last().expect("a re-run");
+    let (result, reason, flaky) = match reruns
+        .iter()
+        .find(|r| !matches!(r.result, "fail" | "green"))
+    {
+        Some(odd) => (odd.result, odd.reason.clone(), false),
+        None => (
+            "fail",
+            first.reason.clone(),
+            reruns.iter().any(|r| r.result != "fail"),
+        ),
+    };
+    let mut receipt = last.receipt.clone();
+    receipt["result"] = json!(result);
+    receipt["flaky"] = json!(flaky);
+    receipt["reruns"] = json!(reruns.iter().map(|r| r.result).collect::<Vec<_>>());
+    let payload = verify_payload(
+        sha,
+        &last.tree_hash,
+        id,
+        result,
+        reason.as_deref(),
+        flaky,
+        Some(firsts[0]),
+    );
+    out.extend(append_held(
+        cx.dir,
+        lock,
+        cx.run,
+        vec![rec("evidence.verify", payload)],
+        &[Some(af_core::ledger::canonical(&receipt))],
+    )?);
+    Ok(out)
+}
+
+/// The JUnit cases of the required gates that ran, from a kept receipt.
+fn receipt_cases(dir: &RunDir, seq: u64) -> Vec<junit::Case> {
+    let Some(receipt) = dir
+        .read_in("verify", &format!("{seq}.json"))
+        .ok()
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+    else {
+        return Vec::new();
+    };
+    let outcome = |name: &str| match name {
+        "passed" => Some(junit::CaseOutcome::Passed),
+        "failed" => Some(junit::CaseOutcome::Failed),
+        "error" => Some(junit::CaseOutcome::Error),
+        "skipped" => Some(junit::CaseOutcome::Skipped),
+        _ => None,
+    };
+    receipt["gates"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| g["required"].as_bool() == Some(true) && g["outcome"] != "unavailable")
+        .flat_map(|g| g["cases"].as_array().cloned().unwrap_or_default())
+        .filter_map(|c| {
+            Some(junit::Case {
+                name: c["name"].as_str()?.to_owned(),
+                classname: c["classname"].as_str()?.to_owned(),
+                outcome: outcome(c["outcome"].as_str()?)?,
+            })
+        })
+        .collect()
+}
+
+/// The spec facts of `sha` once every affected stack holds a `green|fail`
+/// result (§32.x feat/1b-stack-verify): `test` criteria are judged on the
+/// union of those stacks' receipts (a flaky series uses its first `fail`).
+fn spec_facts_when_settled(
+    cx: &Context<'_>,
+    records: &[Record],
+    sha: &str,
+    tree: &str,
+) -> Vec<Map<String, Value>> {
+    if af_core::next::verify_job(records).is_some() {
+        return Vec::new();
+    }
+    let mut latest: Vec<(String, u64, &af_core::record::EvidenceVerify)> = Vec::new();
+    for r in records {
+        if let Payload::EvidenceVerify(v) = &r.payload
+            && v.sha == sha
+            && v.tree_hash == tree
+            && v.result != VerifyResult::Incomplete
+        {
+            let id = v.stack_id.clone().unwrap_or_default();
+            latest.retain(|(s, _, _)| *s != id);
+            latest.push((id, r.seq, v));
+        }
+    }
+    if latest.is_empty()
+        || latest
+            .iter()
+            .any(|(_, _, v)| !matches!(v.result, VerifyResult::Green | VerifyResult::Fail))
+    {
+        return Vec::new();
+    }
+    let mut cases = Vec::new();
+    for (_, seq, v) in &latest {
+        let from = match (v.flaky, v.rerun_seq) {
+            (true, Some(first)) => first,
+            _ => *seq,
+        };
+        cases.extend(receipt_cases(cx.dir, from));
+    }
+    spec_facts(cx, records, sha, &cases)
 }
 
 fn spec_facts(

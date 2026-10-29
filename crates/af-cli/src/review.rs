@@ -389,7 +389,8 @@ fn end_earlier_reviewers(root: &Path) -> bool {
     }
 }
 
-/// The resolved profile of the run's first pinned stack (1a pins one).
+/// The resolved profile of the run's first pinned stack (`start` refuses stacks whose
+/// `execution` differs, §32.x feat/1b-stack-verify).
 fn run_profile(dir: &RunDir, records: &[Record]) -> Value {
     let pin: Option<StackPin> = records.iter().find_map(|r| match &r.payload {
         Payload::BundlePinned(b) => b.profile.stacks.first().cloned(),
