@@ -1,0 +1,1 @@
+"""rowcheck — CSV row validation."""

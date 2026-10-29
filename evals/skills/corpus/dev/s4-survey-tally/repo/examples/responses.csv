@@ -1,0 +1,9 @@
+respondent,q1,q2,q3,q4
+r01,eng,keynote;workshop,4,yes
+r02,design,workshop,5,yes
+r03,eng,panel,3,maybe
+r04,sales,keynote;panel,2,no
+r05,eng,,4,yes
+r06,design,keynote,,maybe
+r07,marketing,keynote,5,yes
+r08,sales,workshop;lunch,3,no
