@@ -1079,6 +1079,16 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 wr.acquire()?;
                 let ran = ran?;
                 wr.appended.extend(&ran.appended);
+                // §21 2026-10-29: a reviewer's HOME has no login files; say
+                // which provider failed to authenticate and from which env.
+                for provider in &ran.unauthenticated {
+                    eprintln!(
+                        "review_auth: the {provider} reviewer could not authenticate — reviewers run \
+                         in an isolated HOME without login files; set {} in the environment \
+                         `af continue` runs in",
+                        af_review::launch::auth_env(provider).join(" or ")
+                    );
+                }
                 let seen = if ran.busy { "in_progress" } else { "ran" };
                 observed.insert("review".into(), json!(seen));
                 let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;

@@ -141,6 +141,38 @@ pub fn argv(r: &Reviewer, checkout: &str, prefix: &str, suffix: &str) -> Vec<Str
     }
 }
 
+/// The env keys a provider authenticates from inside the reviewer's
+/// isolated HOME (§21 2026-10-29: no login files there; credentials come
+/// from the environment `continue` runs in).
+pub fn auth_env(provider: &str) -> &'static [&'static str] {
+    match provider {
+        "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+        "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
+        _ => &[],
+    }
+}
+
+/// Whether a reviewer that did not end cleanly failed to authenticate — a
+/// display-only classification (the fact stays `unavailable`). The Claude
+/// phrases are `[추정]` (not reproducible in the development container).
+pub fn unauthenticated(provider: &str, stdout: &[u8], stderr: &[u8]) -> bool {
+    let signatures: &[&str] = match provider {
+        "codex" => &["401 Unauthorized", "Missing bearer", "Not logged in"],
+        "claude" => &[
+            "Invalid API key",
+            "Please run /login",
+            "Not logged in",
+            "authentication_error",
+        ],
+        _ => &[],
+    };
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    let (out, err) = (text(stdout), text(stderr));
+    signatures
+        .iter()
+        .any(|s| out.contains(s) || err.contains(s))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -269,5 +301,28 @@ mod tests {
             pool(&both, &[ordered], "review", "correctness"),
             vec![r("claude", Some("a"))]
         );
+    }
+
+    #[test]
+    fn an_authentication_failure_is_told_apart_and_names_its_env_keys() {
+        let codex =
+            b"ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authentication";
+        assert!(unauthenticated("codex", b"", codex));
+        assert!(unauthenticated(
+            "claude",
+            b"Invalid API key \xc2\xb7 Please run /login",
+            b""
+        ));
+        assert!(!unauthenticated(
+            "codex",
+            b"verdict: approve",
+            b"rate limit"
+        ));
+        assert!(
+            !unauthenticated("claude", b"", codex),
+            "signatures are per provider"
+        );
+        assert_eq!(auth_env("codex"), ["OPENAI_API_KEY", "CODEX_API_KEY"]);
+        assert!(auth_env("omp").is_empty());
     }
 }

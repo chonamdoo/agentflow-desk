@@ -2929,7 +2929,11 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     banners.push(banner(
         "W-REVIEW",
         if pool.len() >= 2 {
-            format!("reviewers available: {} ({})", pool.len(), reviewers["pool"])
+            format!(
+                "reviewers available: {} ({}) — they run in an isolated HOME without login files and authenticate from the environment `af continue` runs in",
+                pool.len(),
+                reviewers["pool"]
+            )
         } else if !backend.is_available() {
             format!(
                 "reviewers available: {} of 2 required — no Landlock sandbox backend (ABI ≥ {}); the review node will block review_unavailable",

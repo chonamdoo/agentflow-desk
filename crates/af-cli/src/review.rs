@@ -404,6 +404,8 @@ fn materialize(
 /// What [`run`] appended.
 pub struct Ran {
     pub appended: Vec<u64>,
+    /// Providers whose reviewer failed to authenticate (display only, §21).
+    pub unauthenticated: Vec<String>,
     /// Another live `continue` owns the review job: nothing was launched,
     /// ended or recorded.
     pub busy: bool,
@@ -464,6 +466,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            unauthenticated: Vec::new(),
         });
     }
     // The reviewed pair: the latest tree's `(sha, tree_hash)` (INV-5).
@@ -486,6 +489,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: true,
+            unauthenticated: Vec::new(),
         });
     }
     verify::own(&root.join(JOB_DIR)).map_err(|e| (format!("review job: {e}"), 1))?;
@@ -534,6 +538,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            unauthenticated: Vec::new(),
         });
     }
 
@@ -627,6 +632,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            unauthenticated: Vec::new(),
         });
     }
     // The diff the reviewers judge, computed here from the pinned OIDs
@@ -730,6 +736,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let backend = backend();
     af_sandbox::interrupt_handlers(true);
     let mut results: Vec<Collected> = Vec::new();
+    let mut unauthenticated: Vec<String> = Vec::new();
     let mut superseded = false;
     for slot in &slots {
         let digest = file_sha(&slot.pin.path).unwrap_or_default();
@@ -823,6 +830,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 && !o.output_truncated
                 && o.spawn_errno.is_none()
         });
+        if !clean
+            && let Some(o) = outcome.as_ref()
+            && launch::unauthenticated(&slot.reviewer.provider, &o.stdout, &o.stderr)
+        {
+            unauthenticated.push(slot.reviewer.provider.clone());
+        }
         let verdict = if clean {
             match parse::parse(&outcome.as_ref().expect("clean").stdout).verdict {
                 Ok(Verdict::Approve) => "approve",
@@ -881,6 +894,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: true,
+            unauthenticated: Vec::new(),
         });
     }
     // Under the lock again: append only if the job still stands.
@@ -890,6 +904,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            unauthenticated: Vec::new(),
         });
     }
     for (fact, output, call) in results {
@@ -919,5 +934,6 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     Ok(Ran {
         appended,
         busy: false,
+        unauthenticated,
     })
 }

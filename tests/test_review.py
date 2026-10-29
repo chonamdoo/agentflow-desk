@@ -1146,3 +1146,22 @@ def test_two_concurrent_continues_run_one_review_job(af_bin: Path, tmp_path: Pat
     verdicts = [r["payload"]["verdict"] for r in rh.reviews(rp, body)]
     assert sorted(verdicts) == ["approve", "approve"], verdicts
     assert len(rh.launches(rp)) == 2
+
+
+def test_an_unauthenticated_reviewer_is_named_with_its_env_keys(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §21(2026-10-29 실 provider smoke, 사용자 결정 (a)): reviewer HOME에는 로그인 파일이 없다 — 인증 실패 서명으로 끝난 reviewer는 fact는 그대로 `unavailable`이고, `continue` stderr `review_auth:`가 그 provider와 env 키를 말한다(stdout v1 줄 집합·ledger 불변); 인증된 reviewer에는 그 줄이 없다."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    table = {"codex": {"stdout": "", "exit": 1,
+                       "stderr": "ERROR: unexpected status 401 Unauthorized: Missing bearer or basic authentication\n"}}
+    env = rh.config(tmp_path, table)
+    _, first = rh.to_review(rp, body, env)
+    # One unjudgeable reviewer is retried once without consuming a round (§9), then blocks.
+    result = vh.cont(rp, body, extra_env=env)
+    assert rh.decision(result) == UNAVAILABLE and result.returncode == 2, result.stdout + result.stderr
+    assert {r["payload"]["verdict"] for r in rh.reviews(rp, body) if r["payload"]["reviewer"] == "codex"} == {"unavailable"}
+    assert {r["payload"]["verdict"] for r in rh.reviews(rp, body) if r["payload"]["reviewer"] == "claude"} == {"approve"}
+    assert any(l.startswith("review_auth:") for l in first.stderr.splitlines())
+    [line] = [l for l in result.stderr.splitlines() if l.startswith("review_auth:")]
+    assert "codex" in line and "OPENAI_API_KEY" in line and "CODEX_API_KEY" in line and "claude" not in line
+    assert "review_auth" not in result.stdout
+    assert b"review_auth" not in (vh.run_dir(rp, body) / "ledger.jsonl").read_bytes()

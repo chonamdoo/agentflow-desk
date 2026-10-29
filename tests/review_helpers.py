@@ -12,7 +12,7 @@ The fixture is a plain subprocess that prints a review (design §9: "정상
 verdict subprocess"). What it prints and how it exits comes from the JSON
 file named by ``AF_FIXTURE_REVIEW`` in the environment ``continue`` runs
 with (the reviewer inherits it): ``{"<provider>"|"*": {"stdout": text,
-"stdout_b64": base64, "exit": n, "sleep": s, "child": bool}}``. Each launch
+"stdout_b64": base64, "stderr": text, "exit": n, "sleep": s, "child": bool}}``. Each launch
 also writes what it received — ``argv``, ``cwd``, ``HOME``, the prompt files
 it was handed — to ``$HOME/fixture-<provider>-<n>.json`` (the reviewer's
 provider state home, the one place the profile lets it write), so a guard
@@ -92,6 +92,9 @@ if "stdout_b64" in spec:
 else:
     sys.stdout.write(spec.get("stdout", "## Review\nLooks right.\n\nverdict: approve\n"))
 sys.stdout.flush()
+if spec.get("stderr"):
+    sys.stderr.write(spec["stderr"])
+    sys.stderr.flush()
 raise SystemExit(spec.get("exit", 0))
 '''
 
