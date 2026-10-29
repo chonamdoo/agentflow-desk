@@ -32,4 +32,4 @@ pub use decision::{Blocked, Decision, WaitOn};
 pub use ledger::{GENESIS, Ledger, Read, ReadError, read, seal_next};
 pub use next::{column, decide_read, needs_blocked_record, next};
 pub use policy::Policy;
-pub use replay::{Report, Verdict, replay};
+pub use replay::{Report, Verdict, decisions_digest, replay};

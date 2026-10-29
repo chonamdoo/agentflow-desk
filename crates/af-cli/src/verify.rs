@@ -23,7 +23,10 @@
 //!   pinned `java`/`android-sdk` directories, its RO dependency cache and a
 //!   run-scoped Gradle home join the read set and env, and a `java -version`
 //!   probe under the same profile turns an unreadable toolchain into
-//!   `unavailable(toolchain_unreadable)`, §32.x feat/1a-jvm-android-verify),
+//!   `unavailable(toolchain_unreadable)`, §32.x feat/1a-jvm-android-verify;
+//!   its run Gradle home mirrors the declared wrapper distributions
+//!   read-only and holds the init scripts `start` pinned, byte-exact from
+//!   the bundle, §32.x feat/1a-gradle-home-provision),
 //!   then compare the content tree and the security digest again.
 //!   A `fail` is re-run `rerun_on_fail` times on a fresh checkout. Under the
 //!   lock again: the results are appended only when the run did not end and
@@ -86,6 +89,12 @@ const TOOLCHAIN_WORDS: [&str; 5] = ["python", "python3", "git", "uv", "node"];
 
 pub fn profile_copy_name(stack: &str) -> String {
     format!("profile.{stack}.json")
+}
+
+/// The bundle copy of a pinned Gradle init script (§32.x
+/// feat/1a-gradle-home-provision).
+pub fn gradle_init_copy_name(stack: &str, name: &str) -> String {
+    format!("gradle-init.{stack}.{name}")
 }
 
 type Fail = (String, u8);
@@ -332,8 +341,17 @@ struct StackProfile {
     packages: Vec<String>,
     test_paths: Vec<String>,
     /// `provision.gradle` (§32.x feat/1a-jvm-android-verify): `Some` makes
-    /// the stack a JVM stack; the inner value is `ro_dep_cache`.
-    gradle: Option<Option<String>>,
+    /// the stack a JVM stack.
+    gradle: Option<GradleDecl>,
+}
+
+/// A JVM stack's `provision.gradle`, with the pinned init scripts' bundle
+/// bytes (checked against the pin, §32.x feat/1a-gradle-home-provision).
+struct GradleDecl {
+    ro_dep_cache: Option<String>,
+    wrapper_dists: Option<String>,
+    /// `(init.d name, bytes)` in pin order.
+    init_scripts: Vec<(String, Vec<u8>)>,
 }
 
 fn pinned_stacks(records: &[Record]) -> Vec<StackPin> {
@@ -364,11 +382,28 @@ pub fn profile_copies_state(dir: &RunDir, records: &[Record]) -> af_core::record
         return state;
     }
     for pin in pinned_stacks(records) {
+        // The pinned Gradle init scripts are bundle members too (§32.x
+        // feat/1a-gradle-home-provision).
+        let mut init_state = BundleState::Same;
+        for init in &pin.gradle_init {
+            let member = match dir.read_in("bundle", &gradle_init_copy_name(&pin.id, &init.name)) {
+                Ok(None) => BundleState::Missing,
+                Err(e) => crate::interp::member_state(Err(e), ""),
+                Ok(Some(bytes)) if sha256_hex(&bytes) != init.sha256 => BundleState::Mismatch,
+                Ok(Some(_)) => BundleState::Same,
+            };
+            init_state = crate::interp::worse(init_state, member);
+        }
         let member = match dir.read_in("bundle", &profile_copy_name(&pin.id)) {
             Ok(None) => BundleState::Missing,
             Err(e) => crate::interp::member_state(Err(e), ""),
-            Ok(Some(_)) if stack_profile(dir, &pin).is_none() => BundleState::Mismatch,
-            Ok(Some(_)) => BundleState::Same,
+            // A profile that resolves but whose init scripts do not: theirs is the state.
+            Ok(Some(_))
+                if stack_profile(dir, &pin).is_none() && init_state == BundleState::Same =>
+            {
+                BundleState::Mismatch
+            }
+            Ok(Some(_)) => init_state,
         };
         state = crate::interp::worse(state, member);
     }
@@ -411,16 +446,34 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
                 .collect()
         })
         .unwrap_or_default();
+    let gradle = match p["provision"]["gradle"].as_object() {
+        None => None,
+        Some(g) => {
+            let path = |key: &str| g.get(key).and_then(Value::as_str).map(str::to_owned);
+            // Only the bundle copies run, and only when they are the pinned bytes.
+            let mut init_scripts = Vec::new();
+            for init in &pin.gradle_init {
+                let bytes = dir
+                    .read_in("bundle", &gradle_init_copy_name(&pin.id, &init.name))
+                    .ok()??;
+                if sha256_hex(&bytes) != init.sha256 {
+                    return None;
+                }
+                init_scripts.push((init.name.clone(), bytes));
+            }
+            Some(GradleDecl {
+                ro_dep_cache: path("ro_dep_cache"),
+                wrapper_dists: path("wrapper_dists"),
+                init_scripts,
+            })
+        }
+    };
     Some(StackProfile {
         pin: pin.clone(),
         gates,
         packages: strings(&p["provision"]["packages"]),
         test_paths: strings(&p["test_paths"]),
-        gradle: p["provision"]["gradle"].as_object().map(|g| {
-            g.get("ro_dep_cache")
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-        }),
+        gradle,
     })
 }
 
@@ -1077,7 +1130,12 @@ struct Jvm {
 }
 
 /// The JVM stack's environment; `Err` is the provisioning detail.
-fn jvm_setup(job: &Job<'_>, layout: &Layout, ro_dep_cache: Option<&str>) -> Result<Jvm, String> {
+fn jvm_setup(
+    job: &Job<'_>,
+    layout: &Layout,
+    decl: &GradleDecl,
+    stack_root: &Path,
+) -> Result<Jvm, String> {
     let java = job.tools.dir("java").ok_or("java_unpinned")?;
     let sdk = job.tools.dir("android-sdk");
     let mut read_dirs = java.read_dirs.clone();
@@ -1094,16 +1152,51 @@ fn jvm_setup(job: &Job<'_>, layout: &Layout, ro_dep_cache: Option<&str>) -> Resu
         read_dirs.extend(sdk.read_dirs.iter().cloned());
         tools_used.push("android-sdk");
     }
-    let ro = match ro_dep_cache {
+    let ro = match &decl.ro_dep_cache {
         None => None,
         Some(raw) => {
-            let real = ro_cache_path(raw, &job.ro_refuse)?;
+            let real = declared_dir(raw, &job.ro_refuse, "ro_dep_cache")?;
             env.push(("GRADLE_RO_DEP_CACHE".to_owned(), path_str(&real)));
             read_dirs.push(real.clone());
             Some(real)
         }
     };
-    let home = gradle_home(&layout.cache).map_err(|_| "gradle_home_unwritable".to_owned())?;
+    // The wrapper distributions: read-only data, mirrored, never copied
+    // (§32.x feat/1a-gradle-home-provision).
+    let dists = match &decl.wrapper_dists {
+        None => None,
+        Some(raw) => {
+            let real = declared_dir(raw, &job.ro_refuse, "wrapper_dists")?;
+            if !read_dirs.contains(&real) {
+                read_dirs.push(real.clone());
+            }
+            Some(real)
+        }
+    };
+    let home = gradle_home(&layout.cache, &decl.init_scripts)
+        .map_err(|_| "gradle_home_unwritable".to_owned())?;
+    let mut wrapper = Value::Null;
+    if let Some(source) = &dists {
+        let mirrored =
+            mirror_dists(&home, source).map_err(|_| "gradle_home_unwritable".to_owned())?;
+        let props = stack_root
+            .join("gradle")
+            .join("wrapper")
+            .join("gradle-wrapper.properties");
+        let wanted = fs::symlink_metadata(&props)
+            .is_ok_and(|m| m.is_file())
+            .then(|| fs::read(&props).ok())
+            .flatten()
+            .and_then(|b| crate::gradle::wrapper_dist(&String::from_utf8_lossy(&b)));
+        if let Some((dist, hash)) = wanted {
+            let name = format!("{dist}/{hash}");
+            let available = mirrored.contains(&name);
+            if !available {
+                return Err("wrapper_dist_missing".into());
+            }
+            wrapper = json!({"dist": name, "available": available});
+        }
+    }
     env.push(("GRADLE_USER_HOME".to_owned(), path_str(&home)));
     let build = layout.scratch.join("gradle-build");
     let _ = fs::create_dir_all(&build);
@@ -1112,6 +1205,9 @@ fn jvm_setup(job: &Job<'_>, layout: &Layout, ro_dep_cache: Option<&str>) -> Resu
         "java_home": path_str(&java.path),
         "android_home": sdk.map(|s| path_str(&s.path)),
         "ro_dep_cache": ro.as_deref().map(path_str),
+        "wrapper_dists": dists.as_deref().map(path_str),
+        "wrapper": wrapper,
+        "init_scripts": decl.init_scripts.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>(),
         "read_dirs": read_dirs.iter().map(|d| path_str(d)).collect::<Vec<_>>(),
     });
     Ok(Jvm {
@@ -1123,10 +1219,11 @@ fn jvm_setup(job: &Job<'_>, layout: &Layout, ro_dep_cache: Option<&str>) -> Resu
     })
 }
 
-/// The declared RO dependency cache, resolved (`~/` against the
-/// controller's HOME) and checked.
-fn ro_cache_path(raw: &str, refuse: &RoRefuse) -> Result<PathBuf, String> {
-    let missing = || "ro_dep_cache_missing".to_owned();
+/// A declared read-only directory (`ro_dep_cache`, `wrapper_dists`),
+/// resolved (`~/` against the controller's HOME) and checked; `Err` is
+/// `<key>_missing` or `<key>_refused`.
+fn declared_dir(raw: &str, refuse: &RoRefuse, key: &str) -> Result<PathBuf, String> {
+    let missing = || format!("{key}_missing");
     let lexical = match raw.strip_prefix("~/") {
         Some(rest) => refuse.home.as_ref().ok_or_else(missing)?.join(rest),
         None => PathBuf::from(raw),
@@ -1138,7 +1235,7 @@ fn ro_cache_path(raw: &str, refuse: &RoRefuse) -> Result<PathBuf, String> {
     if refuse.inside.iter().any(|r| real.starts_with(r))
         || refuse.above.iter().any(|r| r.starts_with(&real))
     {
-        return Err("ro_dep_cache_refused".into());
+        return Err(format!("{key}_refused"));
     }
     Ok(real)
 }
@@ -1189,10 +1286,11 @@ fn put_file(dir: &Path, name: &str, body: &[u8]) -> io::Result<()> {
 }
 
 /// The run Gradle home `<run cache>/gradle-home` with the controller's
-/// `gradle.properties` and `init.d/` (only its own script; `init.gradle*`
-/// removed) — rewritten before every verify, so nothing a gate left there
-/// runs in a later verify as an init script.
-fn gradle_home(cache: &Path) -> io::Result<PathBuf> {
+/// `gradle.properties` and `init.d/` (its own script and the pinned init
+/// scripts' bundle bytes, nothing else; `init.gradle*` removed) — rewritten
+/// before every verify, so nothing a gate left there runs in a later
+/// verify as an init script.
+fn gradle_home(cache: &Path, init_scripts: &[(String, Vec<u8>)]) -> io::Result<PathBuf> {
     let cache = fs::canonicalize(cache)?;
     let home = cache.join("gradle-home");
     real_dir(&home)?;
@@ -1202,11 +1300,18 @@ fn gradle_home(cache: &Path) -> io::Result<PathBuf> {
     let init = home.join("init.d");
     real_dir(&init)?;
     for entry in fs::read_dir(&init)?.flatten() {
-        if entry.file_name() != GRADLE_INIT_SCRIPT {
+        if entry.file_name() != GRADLE_INIT_SCRIPT
+            && !init_scripts
+                .iter()
+                .any(|(n, _)| entry.file_name() == n.as_str())
+        {
             clear_entry(&entry.path())?;
         }
     }
     put_file(&init, GRADLE_INIT_SCRIPT, GRADLE_INIT_BODY.as_bytes())?;
+    for (name, bytes) in init_scripts {
+        put_file(&init, name, bytes)?;
+    }
     let properties = format!(
         "# agent-flow verify (controller-owned; rewritten before every verify).\n\
          org.gradle.daemon=false\n\
@@ -1218,6 +1323,63 @@ fn gradle_home(cache: &Path) -> io::Result<PathBuf> {
     );
     put_file(&home, "gradle.properties", properties.as_bytes())?;
     Ok(home)
+}
+
+/// `gradle-home/wrapper/dists` rebuilt as a mirror of the declared
+/// distributions (§32.x feat/1a-gradle-home-provision, measured with Gradle
+/// 9.0.0): for each complete install `<dist>/<hash>/` of `source` (one with a
+/// `*.ok` marker; real directories only) a real directory with an empty
+/// marker of the same name and an absolute symlink per unpacked directory.
+/// The wrapper writes its `.lck` here; the distribution stays read-only.
+/// Returns the mirrored `<dist>/<hash>` names.
+fn mirror_dists(home: &Path, source: &Path) -> io::Result<Vec<String>> {
+    let wrapper = home.join("wrapper");
+    real_dir(&wrapper)?;
+    let dists = wrapper.join("dists");
+    clear_entry(&dists)?;
+    fs::create_dir(&dists)?;
+    let real_dirs = |dir: &Path| -> Vec<(String, PathBuf)> {
+        let mut out: Vec<(String, PathBuf)> = fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                    .filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.sort();
+        out
+    };
+    let mut mirrored = Vec::new();
+    for (dist, dist_path) in real_dirs(source) {
+        for (hash, hashed) in real_dirs(&dist_path) {
+            let mut markers: Vec<String> = fs::read_dir(&hashed)
+                .map(|entries| {
+                    entries
+                        .flatten()
+                        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                        .filter_map(|e| e.file_name().into_string().ok())
+                        .filter(|n| n.ends_with(".ok"))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if markers.is_empty() {
+                continue;
+            }
+            markers.sort();
+            let at = dists.join(&dist).join(&hash);
+            fs::create_dir_all(&at)?;
+            for marker in markers {
+                put_file(&at, &marker, b"")?;
+            }
+            for (name, unpacked) in real_dirs(&hashed) {
+                std::os::unix::fs::symlink(&unpacked, at.join(name))?;
+            }
+            mirrored.push(format!("{dist}/{hash}"));
+        }
+    }
+    Ok(mirrored)
 }
 
 struct GateRun {
@@ -1497,10 +1659,11 @@ fn verify_once(job: &Job<'_>, sb: &Sandbox<'_>, stack: &StackProfile, n: usize) 
     let mut read_dirs = job.tools.dirs();
     let mut probe_receipt = Value::Null;
     let mut toolchain_unreadable = false;
-    if let Some(ro) = &stack.gradle
+    if let Some(decl) = &stack.gradle
         && prov.ok
     {
-        match jvm_setup(job, layout, ro.as_deref()) {
+        let stack_root = layout.checkout.join(&stack.pin.root);
+        match jvm_setup(job, layout, decl, &stack_root) {
             Err(detail) => {
                 prov.ok = false;
                 prov.receipt["result"] = json!("failed");

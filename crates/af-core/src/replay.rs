@@ -93,6 +93,28 @@ pub struct KitVersions {
     pub pinned: Option<String>,
 }
 
+/// The digest of a report's Decision columns — `{rows, checked, edges,
+/// final}` as sorted compact JSON (§32.x `feat/1b-export`): what an export
+/// testifies about its run without carrying the ledger text, and what
+/// `af replay --run`·`--export` print to compare against it.
+pub fn decisions_digest(report: &Report) -> String {
+    let mut columns = serde_json::Map::new();
+    let value = |v: serde_json::Result<serde_json::Value>| v.expect("a report serialises");
+    columns.insert("rows".into(), value(serde_json::to_value(&report.rows)));
+    columns.insert(
+        "checked".into(),
+        value(serde_json::to_value(&report.checked)),
+    );
+    columns.insert("edges".into(), value(serde_json::to_value(&report.edges)));
+    columns.insert(
+        "final".into(),
+        value(serde_json::to_value(&report.final_decision)),
+    );
+    crate::ledger::sha256_hex(&crate::ledger::canonical(&serde_json::Value::Object(
+        columns,
+    )))
+}
+
 /// Replay the ledger bytes of `run` with the kit whose version is `running`.
 pub fn replay(bytes: &[u8], run: &str, running: &str) -> Report {
     let read = read(bytes, run);
