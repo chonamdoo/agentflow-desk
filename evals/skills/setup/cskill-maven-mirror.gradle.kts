@@ -19,4 +19,9 @@ beforeSettings {
 allprojects {
     buildscript.repositories.mirrorCentral()
     repositories.mirrorCentral()
+    // Robolectric fetches its android-all jars itself at test time, outside
+    // Gradle's repositories: point it at the same mirror.
+    tasks.withType<Test>().configureEach {
+        systemProperty("robolectric.dependency.repo.url", mirror)
+    }
 }
