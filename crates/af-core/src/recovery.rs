@@ -97,6 +97,7 @@ pub fn reason(blocked: &Blocked) -> &'static str {
         Blocked::RenderOverflow { .. } => "render_overflow",
         Blocked::ProviderUnavailable { .. } => "provider_unavailable",
         Blocked::SchemaErrorCap { .. } => "schema_error_cap",
+        Blocked::DecisionCap => "decision_cap",
         Blocked::ExecUnavailable => "exec_unavailable",
         Blocked::CiRepairCap => "ci_repair_cap",
     }
@@ -123,7 +124,9 @@ pub fn classify(blocked: &Blocked, acks_left: bool) -> (Class, &'static [Exit]) 
         | Blocked::DoneUnmet { .. }
         | Blocked::ApprovalUnavailable => &[Git, Continue],
         Blocked::LeaderStatusDrift => &[Approve, Git],
-        Blocked::RenderOverflow { .. } | Blocked::SchemaErrorCap { .. } => &[Override, Continue],
+        Blocked::RenderOverflow { .. } | Blocked::SchemaErrorCap { .. } | Blocked::DecisionCap => {
+            &[Override, Continue]
+        }
         Blocked::ProviderUnavailable {
             exhausted: true, ..
         } => &[Override, Continue],

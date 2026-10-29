@@ -78,6 +78,8 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af spec confirm --worktree int-<run> --spec-rev <n> --delta <digest> \
                      | af spec approve <spec-id> --worktree int-<run> --spec-rev <n> \
                      | af policy override <key> <value> --worktree int-<run> [--run <uuidv7>] \
+                     | af decision answer <id> --worktree int-<run> (--option <n> | --text <answer>) \
+                     | af review show [--seq <n>] [--run <uuidv7>|--worktree int-<run>] \
                      | af handoff schema | af render --task <id> [--run <uuidv7>|--worktree int-<run>] \
                      | af hook <name> [--host <host>] \
                      | af host normalize|capabilities --host <claude|generic> \
@@ -94,13 +96,14 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 36] = [
+const KNOWN: [&str; 38] = [
     "abort",
     "boundary",
     "cancel",
     "composition",
     "continue",
     "cost",
+    "decision",
     "decl",
     "doctor",
     "export",
@@ -117,6 +120,7 @@ const KNOWN: [&str; 36] = [
     "policy",
     "render",
     "replay",
+    "review",
     "run",
     "run-tasks",
     "sandbox",
@@ -176,6 +180,7 @@ enum Command {
     Schema(&'static str),
     PlanSubmit(plan::PlanOpts),
     Render(render_cmd::RenderOpts),
+    ReviewShow(render_cmd::ShowOpts),
     Hook(String, Option<String>),
     StackDetect(Vec<String>),
     Host(host::HostCommand),
@@ -246,6 +251,8 @@ fn parse(args: &[String]) -> Option<Command> {
         ["status", rest @ ..] => lifecycle::parse_status(rest).map(Command::Status),
         ["spec", rest @ ..] => recorder::parse_spec(rest).map(Command::Recorder),
         ["policy", rest @ ..] => recorder::parse_policy(rest).map(Command::Recorder),
+        ["decision", rest @ ..] => recorder::parse_decision(rest).map(Command::Recorder),
+        ["review", "show", rest @ ..] => render_cmd::parse_show(rest).map(Command::ReviewShow),
         ["plan", "schema"] => Some(Command::Schema("plan-submit")),
         ["plan", rest @ ..] => plan::parse(rest).map(Command::PlanSubmit),
         ["render", rest @ ..] => render_cmd::parse(rest).map(Command::Render),
@@ -510,6 +517,7 @@ fn run(command: &Command) -> Outcome {
         Command::PlanSubmit(opts) => plan::run(opts),
         Command::Recorder(cmd) => recorder::run(cmd),
         Command::Render(opts) => render_cmd::run(opts),
+        Command::ReviewShow(opts) => render_cmd::show(opts),
         Command::Hook(name, host) => Ok(hook::run(name, host.as_deref())),
         Command::StackDetect(args) => stack::detect_command(args),
         Command::Host(command) => host::run(command),

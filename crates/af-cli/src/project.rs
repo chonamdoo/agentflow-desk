@@ -58,6 +58,12 @@ fn reason_word(decision: &Decision) -> Option<String> {
         Decision::Wait {
             on: af_core::WaitOn::SpecDeltaPending,
         } => Some("spec_delta_pending".to_owned()),
+        Decision::Wait {
+            on: af_core::WaitOn::UserDecisionPending,
+        } => Some("user_decision_pending".to_owned()),
+        Decision::Wait {
+            on: af_core::WaitOn::HandoffPending,
+        } => Some("handoff_pending".to_owned()),
         Decision::Blocked(blocked) => serde_json::to_value(blocked)
             .ok()
             .and_then(|v| v.get("reason").and_then(Value::as_str).map(str::to_owned)),
@@ -83,7 +89,7 @@ pub fn next_command(ws: &str, decision: &Decision) -> Option<String> {
         } => None,
         Decision::Blocked(_)
         | Decision::Wait {
-            on: af_core::WaitOn::SpecDeltaPending,
+            on: af_core::WaitOn::SpecDeltaPending | af_core::WaitOn::UserDecisionPending,
         } => Some(format!("af status --worktree {ws}")),
         _ => Some(format!("af continue --worktree {ws}")),
     }
@@ -147,22 +153,99 @@ fn pending_detail(ws: &str, records: &[Record]) -> Option<String> {
     ))
 }
 
+/// §35 8: the open blocking decisions — what to ask and how to record it.
+fn decision_detail(ws: &str, records: &[Record]) -> Option<String> {
+    let open = af_core::decisions::open_blocking(records);
+    if open.is_empty() {
+        return None;
+    }
+    let opened = af_core::decisions::opened(records);
+    let parts: Vec<String> = open
+        .iter()
+        .filter_map(|(seq, id)| {
+            let d = opened.iter().find(|(s, _)| s == seq)?.1;
+            let mut q = d.question.clone();
+            if q.len() > 200 {
+                let mut end = 200;
+                while !q.is_char_boundary(end) {
+                    end -= 1;
+                }
+                q.truncate(end);
+                q.push('…');
+            }
+            let options: Vec<String> = d
+                .options
+                .iter()
+                .enumerate()
+                .map(|(i, o)| format!("{}) {o}", i + 1))
+                .collect();
+            Some(if options.is_empty() {
+                format!("open decision `{id}` (seq {seq}): {q}")
+            } else {
+                format!(
+                    "open decision `{id}` (seq {seq}): {q}; options {}",
+                    options.join(" ")
+                )
+            })
+        })
+        .collect();
+    Some(format!(
+        "{} — ask the user in the chat and, once they answer, record it with `af decision answer <id> \
+         --worktree {ws} --option <n>|--text <answer>`; or abort the run",
+        parts.join("; ")
+    ))
+}
+
 fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
-    if let Decision::Wait {
-        on: af_core::WaitOn::SpecDeltaPending,
-    } = decision
-    {
-        return pending_detail(ws, records);
+    match decision {
+        Decision::Wait {
+            on: af_core::WaitOn::SpecDeltaPending,
+        } => return pending_detail(ws, records),
+        Decision::Wait {
+            on: af_core::WaitOn::UserDecisionPending,
+        } => return decision_detail(ws, records),
+        Decision::Wait {
+            on: af_core::WaitOn::HandoffPending,
+        } => {
+            let sha = records.iter().rev().find_map(|r| match &r.payload {
+                Payload::EvidenceTree(t) if t.clean => Some(short(&t.sha)),
+                _ => None,
+            });
+            return Some(format!(
+                "write .agent-flow-scratch/handoff.json bound to sha {} with `open_decisions` stated \
+                 (an empty array if none; `af handoff schema`), then run `af continue --worktree {ws}`",
+                sha.unwrap_or_else(|| "<HEAD>".to_owned())
+            ));
+        }
+        _ => {}
     }
     let Decision::Blocked(blocked) = decision else {
         return None;
     };
     if *blocked == Blocked::ApprovalUnavailable {
-        return pending_detail(ws, records).map(|d| {
-            format!(
-                "{d} (this run's principal is ci: nobody can confirm it here — restore or abort)"
-            )
-        });
+        let ci = " (this run's principal is ci: nobody can confirm it here — restore or abort)";
+        return pending_detail(ws, records)
+            .map(|d| format!("{d}{ci}"))
+            .or_else(|| {
+                decision_detail(ws, records).map(|_| {
+                    let ids: Vec<&str> = af_core::decisions::open_blocking(records)
+                        .into_iter()
+                        .map(|(_, id)| id)
+                        .collect();
+                    format!(
+                        "open blocking decision(s) {} wait for the user; this run's principal is ci: \
+                         nobody can answer here — abort the run",
+                        ids.join(", ")
+                    )
+                })
+            });
+    }
+    if *blocked == Blocked::DecisionCap {
+        return Some(format!(
+            "the run opened {} blocking decisions (policy.decisions.max_total): raise it with `af policy \
+             override decisions.max_total <n> --worktree {ws}` once the user agrees, or abort the run",
+            af_core::decisions::blocking_total(records)
+        ));
     }
     let latest = records.iter().rev().find_map(|r| match &r.payload {
         Payload::LeaderObserved(o) => Some(o),
@@ -318,6 +401,9 @@ pub fn waiting_on(decision: &Decision) -> &'static str {
         Decision::Wait {
             on: af_core::WaitOn::SpecDeltaPending,
         } => "human_delta",
+        Decision::Wait {
+            on: af_core::WaitOn::UserDecisionPending,
+        } => "human_decision",
         Decision::Blocked(Blocked::Io | Blocked::GateUnavailable | Blocked::ExecUnavailable) => {
             "resources"
         }
@@ -389,7 +475,7 @@ pub fn elapsed(records: &[Record]) -> Value {
         let span = (b - a).max(0);
         let key = match waiting_on(&column[i]) {
             "provider" => "provider_wait",
-            "human_approval" | "human_delta" => "human_wait",
+            "human_approval" | "human_delta" | "human_decision" => "human_wait",
             "resources" => "resource_wait",
             _ => "active_execution",
         };

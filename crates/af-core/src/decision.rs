@@ -42,6 +42,12 @@ pub enum WaitOn {
     /// A spec delta was observed and is not confirmed (R11 §5.2): the
     /// run-scope forward edges wait for `spec confirm` or a restored artifact.
     SpecDeltaPending,
+    /// §35 5: a blocking decision the worker declared is unanswered — the
+    /// run-scope forward edges wait for `af decision answer` (or abort).
+    UserDecisionPending,
+    /// §35 4: the work node's clean tree has no handoff bound to it that
+    /// states its open decisions (an empty array is an explicit "none").
+    HandoffPending,
     /// The run ended with `run.aborted`; nothing further is decided.
     RunAborted,
     /// No handler of this stage computes a step for the current state
@@ -102,9 +108,22 @@ pub enum Blocked {
         count: u64,
         max: u64,
     },
+    /// §35 5: the run opened more blocking decisions than
+    /// `policy.decisions.max_total` (an override or abort resolves it).
+    DecisionCap,
     ExecUnavailable,
     CiRepairCap,
 }
+
+/// Every `wait.on` name, in declaration order (§6, §35: the recovery
+/// matrix covers the wait states too).
+pub const WAIT_ON: &[&str] = &[
+    "spec_delta_pending",
+    "user_decision_pending",
+    "handoff_pending",
+    "run_aborted",
+    "no_handler",
+];
 
 /// Every `blocked` reason name, in declaration order.
 pub const BLOCKED_REASONS: &[&str] = &[
@@ -138,6 +157,7 @@ pub const BLOCKED_REASONS: &[&str] = &[
     "render_overflow",
     "provider_unavailable",
     "schema_error_cap",
+    "decision_cap",
     "exec_unavailable",
     "ci_repair_cap",
 ];

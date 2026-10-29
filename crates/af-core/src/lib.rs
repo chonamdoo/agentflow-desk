@@ -12,6 +12,7 @@
 extern crate alloc;
 
 pub mod decision;
+pub mod decisions;
 pub mod detect;
 pub mod graph;
 pub mod ledger;

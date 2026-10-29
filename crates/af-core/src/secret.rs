@@ -28,7 +28,11 @@ pub const SECRET_REFUSAL: &str = "secret_shaped: ";
 /// Every free-text field of schema 1, as `(struct, field)` — the fields
 /// [`secret_field`] checks (design §5 enumeration, v2.10.8 all free
 /// `reason`s). A guard compares this list with the schema's String fields.
-pub const FREE_STRING_FIELDS: [(&str, &str); 22] = [
+pub const FREE_STRING_FIELDS: [(&str, &str); 26] = [
+    ("ApprovalUserDecision", "text"),
+    ("DecisionOpened", "id"),
+    ("DecisionOpened", "options"),
+    ("DecisionOpened", "question"),
     ("EvidenceCommand", "argv"),
     ("EvidenceVerify", "reason"),
     ("HandoffWritten", "reason"),
@@ -635,6 +639,24 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                         out.push((format!("payload.profile.stacks[{i}].depends_on[{j}]"), text));
                     }
                 }
+            }
+        }
+        // §35 5·6: the decision a worker declared and the answer to it.
+        "decision.opened" => {
+            for key in ["id", "question"] {
+                if let Some(text) = field(payload, key) {
+                    out.push((format!("payload.{key}"), text));
+                }
+            }
+            for (i, option) in items(payload, "options") {
+                if let Some(text) = option.as_str() {
+                    out.push((format!("payload.options[{i}]"), text));
+                }
+            }
+        }
+        "approval.user_decision" => {
+            if let Some(text) = field(payload, "text") {
+                out.push(("payload.text".to_string(), text));
             }
         }
         "evidence.verify" | "handoff.written" => {
