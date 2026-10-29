@@ -17,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::claude;
-use crate::fsutil;
+use crate::kitjson::{self, Installed, Layout};
+use crate::{claude, extension, fsutil};
 
 /// The registration files read: the v1 `JSON_REGISTRATION_FILES` set (#197 —
 /// never extended) and the v2 Claude placement.
@@ -248,11 +248,33 @@ pub fn scan(leader: &Path) -> Scan {
         }
     }
     for (path, why) in FILE_RESIDUE {
-        if std::fs::symlink_metadata(leader.join(path)).is_ok() {
+        if std::fs::symlink_metadata(leader.join(path)).is_ok() && !is_v2_extension(&leader, path) {
             scan.files.push((path.to_owned(), why.to_owned()));
         }
     }
     scan
+}
+
+/// Whether `path` is v2's own generated OMP extension (§32.x
+/// feat/1b-codex-omp-adapters writes the same file name): its bytes are the
+/// installation record's `host_registrations.omp.asset_sha256` or exactly
+/// what this kit generates for the installed binary.
+fn is_v2_extension(leader: &Path, path: &str) -> bool {
+    if path != extension::OMP_FILE {
+        return false;
+    }
+    let Ok(Some(bytes)) = fsutil::read_regular(&leader.join(path)) else {
+        return false;
+    };
+    let layout = Layout::new(leader, &leader.join(".git"));
+    let recorded = match kitjson::read(&layout) {
+        Installed::Present(record) => record.value["host_registrations"]["omp"]["asset_sha256"]
+            .as_str()
+            .map(str::to_owned),
+        _ => None,
+    };
+    recorded.as_deref() == Some(fsutil::sha256_hex(&bytes).as_str())
+        || bytes == extension::source(&layout.binary(), "omp").into_bytes()
 }
 
 /// `value` without its exact v1 registrations of `leader`, and the removed

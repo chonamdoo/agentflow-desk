@@ -572,3 +572,45 @@ def test_v1_roundtrip_smoke(af_bin: Path, tmp_path: Path):
                             capture_output=True, text=True, timeout=300, check=False)
     assert result.returncode == 0, result.stdout + result.stderr
     assert result.stdout.splitlines()[-1] == "v1-roundtrip: ok"
+
+
+def test_uninstall_removes_every_recorded_host_registration(af_bin: Path, leader: Path, home: Path):
+    """원장 #42 — 유지(Codex 등록도 managed 항목만 지우고 custom 항목·다른 키 보존, 원본 백업 먼저) — 설계 §32.x `feat/1b-uninstall-v1`·`feat/1b-codex-omp-adapters`: 기록된 모든 host 등록을 지운다 — 생성 OMP·Pi extension은 기록 digest와 같을 때만 지우고, 바뀐 extension은 남기고 보고한다."""
+    codex = leader / ".codex" / "hooks.json"
+    write_json(codex, {"hooks": {"PreToolUse": [{"hooks": [CUSTOM]}]}, "model": "x"})
+    ih.ok_install(af_bin, leader, home, "--hosts", "claude,codex,omp,pi")
+    record = ih.kit_json(leader)["host_registrations"]
+    assert set(record) == {"claude", "codex", "omp", "pi"}, record
+    binary = str(ih.installed_binary(leader).resolve())
+    assert any(shlex.split(c)[0] == binary for c in commands(codex))
+    omp = leader / ".omp" / "extensions" / "agent-flow-hooks.ts"
+    pi = leader / ".pi" / "extensions" / "agent-flow-hooks.ts"
+    pi.write_bytes(pi.read_bytes() + b"// our tweak\n")
+    gen = ih.kit_json(leader)["generation"] + 1
+
+    result = ok_uninstall(af_bin, leader, home)
+    assert json.loads(codex.read_text("utf-8")) == {"hooks": {"PreToolUse": [{"hooks": [CUSTOM]}]}, "model": "x"}
+    backup = leader / ".agent-flow" / "backups" / str(gen) / "host" / ".codex" / "hooks.json"
+    assert any(shlex.split(c)[0] == binary for c in commands(backup)), "no byte-exact copy first"
+    assert f"removed agent-flow hooks from .codex/hooks.json (backup: {backup.relative_to(leader)})" in result.stdout
+    assert not omp.exists() and not (leader / ".omp").exists()
+    assert "removed: .omp/extensions/agent-flow-hooks.ts" in result.stdout.splitlines()
+    assert pi.read_bytes().endswith(b"// our tweak\n")
+    assert "kept (differs from the recorded extension): .pi/extensions/agent-flow-hooks.ts" in result.stdout
+    assert v1_reinstall_blockers(leader) == []
+    assert "v1 residue" not in result.stdout
+
+
+def test_remove_v1_registrations_strips_codex_in_the_same_merge(af_bin: Path, leader: Path, home: Path):
+    """원장 #42 — 유지 — 설계 §32.x `feat/1b-uninstall-v1`: Codex를 등록하는 install은 `.codex/hooks.json`의 정확 일치 v1 항목을 같은 merge에서 지운다(백업 뒤, 쓰기 한 번) — custom 항목은 남고 v2 항목이 들어간다."""
+    codex = leader / ".codex" / "hooks.json"
+    original = write_json(codex, {"hooks": {"PostToolUse": [{"hooks": [
+        hook(v1_command(leader, "record-command-run.py", "codex")), CUSTOM]}]}})
+    result = ih.ok_install(af_bin, leader, home, "--hosts", "claude,codex", "--remove-v1-registrations")
+    gen = ih.kit_json(leader)["generation"]
+    assert (leader / ".agent-flow" / "backups" / str(gen) / "host" / ".codex" / "hooks.json").read_bytes() == original
+    cmds = commands(codex)
+    assert CUSTOM["command"] in cmds and not any(".agent-flow/scripts/hooks/" in c for c in cmds)
+    binary = str(ih.installed_binary(leader).resolve())
+    assert any(shlex.split(c)[0] == binary for c in cmds)
+    assert "removed v1 registration: .codex/hooks.json PostToolUse:" in result.stdout

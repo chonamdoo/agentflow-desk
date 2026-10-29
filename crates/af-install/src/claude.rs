@@ -1,4 +1,6 @@
-//! Claude host registration (multi r1 U2, packaging r1 §4.2·§4.5, #42·#177).
+//! Claude host registration (multi r1 U2, packaging r1 §4.2·§4.5, #42·#177)
+//! and the same JSON hook-file shape for Codex `.codex/hooks.json` (design
+//! §32.x `feat/1b-codex-omp-adapters`).
 //!
 //! Managed hooks go into the machine-local, untracked
 //! `.claude/settings.local.json` only, as
@@ -85,6 +87,86 @@ const EVENT_ORDER: [&str; 5] = [
     "PreCompact",
 ];
 
+/// A host whose registration is a merged JSON hook file of the Claude
+/// shape (`hooks.<Event>[{matcher?, hooks[{type, command}]}]`): Claude
+/// `.claude/settings.local.json` and Codex `.codex/hooks.json` (design
+/// §32.x `feat/1b-codex-omp-adapters`).
+pub struct Spec {
+    pub host: &'static str,
+    pub file: &'static str,
+    pub hooks: &'static [ManagedHook],
+    pub event_order: &'static [&'static str],
+    /// Every managed command carries `--host <host>` (rule 4 attribution:
+    /// only Claude's guard commands go without the flag).
+    pub flag_all: bool,
+}
+
+pub const CLAUDE: Spec = Spec {
+    host: "claude",
+    file: SETTINGS,
+    hooks: &HOOKS,
+    event_order: &EVENT_ORDER,
+    flag_all: false,
+};
+
+/// Codex `.codex/hooks.json` (measured 0.165.0): PostToolUse fires on
+/// failures too, so there is no failure block.
+pub const CODEX_FILE: &str = ".codex/hooks.json";
+const CODEX_POST: &[&str] = &["PostToolUse"];
+pub const CODEX_HOOKS: [ManagedHook; 7] = [
+    ManagedHook {
+        name: "bind-host-worktree",
+        events: CODEX_POST,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
+        name: "guard-host-worktree",
+        events: PRE,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
+        name: "guard-protected-branch",
+        events: PRE,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
+        name: "session-compacting",
+        events: PRE_COMPACT,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
+        name: "session-render",
+        events: SESSION_START,
+        host_flag: true,
+        matcher: Some("compact|resume"),
+    },
+    ManagedHook {
+        name: "spool-command-run",
+        events: CODEX_POST,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
+        name: "worktree-tripwire",
+        events: CODEX_POST,
+        host_flag: true,
+        matcher: None,
+    },
+];
+const CODEX_EVENT_ORDER: [&str; 4] = ["PreToolUse", "PostToolUse", "SessionStart", "PreCompact"];
+
+pub const CODEX: Spec = Spec {
+    host: "codex",
+    file: CODEX_FILE,
+    hooks: &CODEX_HOOKS,
+    event_order: &CODEX_EVENT_ORDER,
+    flag_all: true,
+};
+
 /// POSIX shell quoting (the same output as Python's `shlex.quote`).
 pub fn shell_quote(word: &str) -> String {
     let safe = !word.is_empty()
@@ -155,13 +237,18 @@ pub fn shell_words(command: &str) -> Option<Vec<String>> {
 }
 
 pub fn command(binary: &Path, hook: &ManagedHook) -> String {
+    command_for(&CLAUDE, binary, hook)
+}
+
+pub fn command_for(spec: &Spec, binary: &Path, hook: &ManagedHook) -> String {
     let mut out = format!(
         "{} hook {}",
         shell_quote(&binary.to_string_lossy()),
         hook.name
     );
-    if hook.host_flag {
-        out.push_str(" --host claude");
+    if hook.host_flag || spec.flag_all {
+        out.push_str(" --host ");
+        out.push_str(spec.host);
     }
     out
 }
@@ -180,6 +267,10 @@ pub fn is_managed(command: &str, binary: &Path) -> bool {
 /// sorted canonical JSON values. Anything that changes how a managed hook
 /// runs changes the projection; keys outside managed entries do not.
 pub fn managed_projection(settings: &Value, binary: &Path) -> Vec<Value> {
+    managed_projection_for(&CLAUDE, settings, binary)
+}
+
+pub fn managed_projection_for(spec: &Spec, settings: &Value, binary: &Path) -> Vec<Value> {
     let mut out = Vec::new();
     if let Some(hooks) = settings.get("hooks").and_then(Value::as_object) {
         for (event, blocks) in hooks {
@@ -196,7 +287,7 @@ pub fn managed_projection(settings: &Value, binary: &Path) -> Vec<Value> {
                         && is_managed(command, binary)
                     {
                         out.push(json!({
-                            "file": SETTINGS,
+                            "file": spec.file,
                             "event": event,
                             "block": block_keys,
                             "hook": hook,
@@ -212,19 +303,23 @@ pub fn managed_projection(settings: &Value, binary: &Path) -> Vec<Value> {
 
 /// The projection of a correct registration.
 pub fn expected_projection(binary: &Path, enabled: bool) -> Vec<Value> {
+    expected_projection_for(&CLAUDE, binary, enabled)
+}
+
+pub fn expected_projection_for(spec: &Spec, binary: &Path, enabled: bool) -> Vec<Value> {
     let mut out = Vec::new();
     if enabled {
-        for hook in &HOOKS {
+        for hook in spec.hooks {
             for event in hook.events {
                 let block = match hook.matcher {
                     Some(m) => json!({"matcher": m}),
                     None => json!({}),
                 };
                 out.push(json!({
-                    "file": SETTINGS,
+                    "file": spec.file,
                     "event": event,
                     "block": block,
-                    "hook": {"type": "command", "command": command(binary, hook)},
+                    "hook": {"type": "command", "command": command_for(spec, binary, hook)},
                 }));
             }
         }
@@ -242,20 +337,30 @@ pub fn projection_digest(projection: &[Value]) -> String {
 
 /// Merge the managed entries into `existing` (a JSON object or absent).
 pub fn merge(existing: Option<Value>, binary: &Path, enabled: bool) -> Result<Value, String> {
+    merge_for(&CLAUDE, existing, binary, enabled)
+}
+
+pub fn merge_for(
+    spec: &Spec,
+    existing: Option<Value>,
+    binary: &Path,
+    enabled: bool,
+) -> Result<Value, String> {
+    let file = spec.file;
     let mut root = match existing {
         None => Map::new(),
         Some(Value::Object(map)) => map,
-        Some(_) => return Err(format!("{SETTINGS} is not a JSON object")),
+        Some(_) => return Err(format!("{file} is not a JSON object")),
     };
     let had_hooks = root.contains_key("hooks");
     let mut hooks = match root.remove("hooks") {
         None => Map::new(),
         Some(Value::Object(map)) => map,
-        Some(_) => return Err(format!("{SETTINGS}: `hooks` is not an object")),
+        Some(_) => return Err(format!("{file}: `hooks` is not an object")),
     };
     for (event, blocks) in hooks.iter_mut() {
         let Value::Array(list) = blocks else {
-            return Err(format!("{SETTINGS}: hooks.{event} is not an array"));
+            return Err(format!("{file}: hooks.{event} is not an array"));
         };
         let mut kept = Vec::new();
         for mut block in std::mem::take(list) {
@@ -278,19 +383,21 @@ pub fn merge(existing: Option<Value>, binary: &Path, enabled: bool) -> Result<Va
     }
     hooks.retain(|_, blocks| blocks.as_array().is_none_or(|l| !l.is_empty()));
     if enabled {
-        for event in EVENT_ORDER {
-            let entries: Vec<Value> = HOOKS
+        for event in spec.event_order {
+            let entries: Vec<Value> = spec
+                .hooks
                 .iter()
-                .filter(|h| h.events.contains(&event))
-                .map(|h| json!({"type": "command", "command": command(binary, h)}))
+                .filter(|h| h.events.contains(event))
+                .map(|h| json!({"type": "command", "command": command_for(spec, binary, h)}))
                 .collect();
             let list = hooks
-                .entry(event.to_owned())
+                .entry((*event).to_owned())
                 .or_insert_with(|| Value::Array(Vec::new()));
             // One block per event; a SessionStart block carries its matcher.
-            let matcher = HOOKS
+            let matcher = spec
+                .hooks
                 .iter()
-                .find(|h| h.events.contains(&event))
+                .find(|h| h.events.contains(event))
                 .and_then(|h| h.matcher);
             let block = match matcher {
                 Some(m) => json!({"matcher": m, "hooks": entries}),
@@ -365,24 +472,56 @@ pub fn remove_hooks(
 /// managed hook is registered exactly once per event and nothing else is
 /// managed; with hooks disabled no managed entry remains.
 pub fn verify(settings: &Value, binary: &Path, enabled: bool) -> Vec<String> {
-    if managed_projection(settings, binary) == expected_projection(binary, enabled) {
+    verify_for(&CLAUDE, settings, binary, enabled)
+}
+
+pub fn verify_for(spec: &Spec, settings: &Value, binary: &Path, enabled: bool) -> Vec<String> {
+    if managed_projection_for(spec, settings, binary)
+        == expected_projection_for(spec, binary, enabled)
+    {
         Vec::new()
     } else {
         vec![format!(
-            "{SETTINGS}: managed hooks differ from the expected registration"
+            "{}: managed hooks differ from the expected registration",
+            spec.file
         )]
     }
 }
 
-/// `kit.json.managed_hooks`.
+/// `kit.json.managed_hooks` for a Claude-only install.
 pub fn managed_hooks_record(enabled: bool) -> Value {
+    managed_hooks_for(if enabled { &["claude"] } else { &[] })
+}
+
+/// `kit.json.managed_hooks`: every managed hook with the hosts it is
+/// registered for and the union of their event names (Claude's first).
+pub fn managed_hooks_for(hosts: &[&str]) -> Value {
     let mut map = Map::new();
-    if enabled {
-        for hook in &HOOKS {
-            map.insert(
-                hook.name.to_owned(),
-                json!({"events": hook.events, "hosts": ["claude"]}),
-            );
+    for hook in &HOOKS {
+        let mut events: Vec<&str> = Vec::new();
+        let mut on: Vec<&str> = Vec::new();
+        for host in hosts {
+            let names: &[&str] = match *host {
+                "claude" => hook.events,
+                "codex" => CODEX_HOOKS
+                    .iter()
+                    .find(|h| h.name == hook.name)
+                    .map_or(&[], |h| h.events),
+                "omp" | "pi" => crate::extension::events_of(hook.name),
+                _ => &[],
+            };
+            if names.is_empty() {
+                continue;
+            }
+            on.push(host);
+            for name in names {
+                if !events.contains(name) {
+                    events.push(name);
+                }
+            }
+        }
+        if !on.is_empty() {
+            map.insert(hook.name.to_owned(), json!({"events": events, "hosts": on}));
         }
     }
     Value::Object(map)

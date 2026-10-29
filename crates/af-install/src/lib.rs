@@ -11,6 +11,7 @@
 pub mod active;
 pub mod claude;
 pub mod exclude;
+pub mod extension;
 pub mod frontmatter;
 pub mod fsutil;
 pub mod gc;
@@ -85,23 +86,29 @@ fn self_moved(record: &KitRecord) -> bool {
         && here.canonicalize().ok() != recorded.canonicalize().ok()
 }
 
-/// The stale-installation warning (§32.x 1b-install-maint): this origin's
-/// bytes are not the installed kit's `kit.artifact_digest`.
-fn stale_warning(record: &KitRecord) -> Option<String> {
+/// `(installed, here)` when this process's bytes are not the installed
+/// kit's `kit.artifact_digest` (§32.x 1b-install-maint (a); `doctor`'s
+/// `kit.stale_origin` uses the same judgement).
+pub fn stale_origin(record: &KitRecord) -> Option<(String, String)> {
     let installed = record.str_at("kit", "artifact_digest")?;
     let bytes = std::fs::read("/proc/self/exe").ok()?;
     let here = fsutil::sha256_hex(&bytes);
-    (here != installed).then(|| {
-        format!(
-            "af: warning: stale installation — {} runs agent-flow {} ({}) but this agent-flow-kit is \
-             {} ({}); run `agent-flow-kit install` there to update",
-            record.value["root"]["leader"].as_str().unwrap_or(""),
-            record.version(),
-            &installed[..installed.len().min(12)],
-            env!("CARGO_PKG_VERSION"),
-            &here[..12]
-        )
-    })
+    (here != installed).then(|| (installed.to_owned(), here))
+}
+
+/// The stale-installation warning (§32.x 1b-install-maint): this origin's
+/// bytes are not the installed kit's `kit.artifact_digest`.
+fn stale_warning(record: &KitRecord) -> Option<String> {
+    let (installed, here) = stale_origin(record)?;
+    Some(format!(
+        "af: warning: stale installation — {} runs agent-flow {} ({}) but this agent-flow-kit is \
+         {} ({}); run `agent-flow-kit install` there to update",
+        record.value["root"]["leader"].as_str().unwrap_or(""),
+        record.version(),
+        &installed[..installed.len().min(12)],
+        env!("CARGO_PKG_VERSION"),
+        &here[..12]
+    ))
 }
 
 pub fn relay(cwd: &Path) -> Relay {

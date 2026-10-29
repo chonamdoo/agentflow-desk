@@ -23,7 +23,8 @@ use crate::collect::{ProviderObservation, transcript_error};
 use crate::input;
 use crate::time::{Instant, parse_rfc3339};
 
-/// USD per million tokens of one exact model id (§16.2 schema v1).
+/// USD per million tokens of one exact model id, and its retirement date
+/// (§16.2 schema 2, product-gaps G-P17).
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct ModelPrice {
@@ -32,6 +33,56 @@ pub struct ModelPrice {
     pub cache_write_5m_usd_per_mtok: f64,
     pub cache_write_1h_usd_per_mtok: f64,
     pub cache_read_usd_per_mtok: f64,
+    /// `YYYY-MM-DD` or `null` — a required key (no default, G-P15).
+    #[serde(deserialize_with = "required_nullable")]
+    pub retirement_date: Option<String>,
+}
+
+/// An `Option` field whose key must be present (`null` is a value).
+fn required_nullable<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)
+}
+
+/// Days since 1970-01-01 of a real calendar date `YYYY-MM-DD` (`None` for
+/// anything else, including 2026-02-30).
+pub fn civil_days(text: &str) -> Option<i64> {
+    let b = text.as_bytes();
+    if b.len() != 10 || b[4] != b'-' || b[7] != b'-' {
+        return None;
+    }
+    let digits = |r: std::ops::Range<usize>| -> Option<i64> {
+        let part = text.get(r)?;
+        part.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| part.parse().ok())?
+    };
+    let (y, m, d) = (digits(0..4)?, digits(5..7)?, digits(8..10)?);
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let month_days = [
+        31,
+        if leap { 29 } else { 28 },
+        31,
+        30,
+        31,
+        30,
+        31,
+        31,
+        30,
+        31,
+        30,
+        31,
+    ];
+    if !(1..=12).contains(&m) || d < 1 || d > month_days[(m - 1) as usize] {
+        return None;
+    }
+    // Days from civil (Howard Hinnant).
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
 
 /// The kit price table (`assets/pricing.json`, pinned by digest in PR 4):
@@ -45,10 +96,11 @@ pub struct Pricing {
     pub models: BTreeMap<String, ModelPrice>,
 }
 
-pub const PRICING_VERSION: u64 = 1;
+pub const PRICING_VERSION: u64 = 2;
 
 /// Strict read: unknown keys, a different version, an empty source or date,
-/// a negative or non-finite price are errors, never a default (G-P15).
+/// a negative or non-finite price, a missing or malformed `retirement_date`
+/// are errors, never a default (G-P15·G-P17).
 pub fn parse_pricing(bytes: &[u8]) -> Result<Pricing, String> {
     let pricing: Pricing = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     if pricing.version != PRICING_VERSION {
@@ -71,6 +123,13 @@ pub fn parse_pricing(bytes: &[u8]) -> Result<Pricing, String> {
         if all.iter().any(|p| !p.is_finite() || *p < 0.0) {
             return Err(format!(
                 "pricing for {model}: prices must be finite and >= 0"
+            ));
+        }
+        if let Some(date) = &price.retirement_date
+            && civil_days(date).is_none()
+        {
+            return Err(format!(
+                "pricing for {model}: retirement_date must be a YYYY-MM-DD date or null"
             ));
         }
     }
@@ -236,18 +295,131 @@ fn usd(messages: &[Message], pricing: &Pricing) -> Option<f64> {
     Some(total)
 }
 
+/// Codex rollout usage (measured 0.165.0, design §32.x
+/// `feat/1b-codex-omp-adapters`): one `token_usage_record` per model
+/// response, deduplicated by `response_id` (the last occurrence wins),
+/// inside the window by its own timestamp. OpenAI counts cached tokens
+/// inside `input_tokens`; the ledger's `input_tokens` is the uncached part
+/// (Claude semantics). The model is the window's `turn_context.model` when
+/// it is one model. Unpriced models (every OpenAI model today) are `usd:
+/// null`.
+fn codex_usage(transcript: &[u8], window: Window, pricing: &Pricing) -> TranscriptView {
+    let mut order: Vec<String> = Vec::new();
+    let mut counted: BTreeMap<String, [Option<u64>; 4]> = BTreeMap::new();
+    let mut models: Vec<String> = Vec::new();
+    let mut dropped: u64 = 0;
+    for (index, line) in transcript.split(|b| *b == b'\n').enumerate() {
+        if line.trim_ascii().is_empty() {
+            continue;
+        }
+        let Some(entry) = input::parse_object(line) else {
+            dropped += 1;
+            continue;
+        };
+        let kind = entry.get("type").and_then(Value::as_str);
+        if !matches!(kind, Some("token_usage_record" | "turn_context")) {
+            continue;
+        }
+        let Some(at) = entry
+            .get("timestamp")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339)
+        else {
+            dropped += 1;
+            continue;
+        };
+        if !window.contains(at) {
+            continue;
+        }
+        let Some(payload) = entry.get("payload").and_then(Value::as_object) else {
+            dropped += 1;
+            continue;
+        };
+        if kind == Some("turn_context") {
+            if let Some(model) = payload.get("model").and_then(Value::as_str)
+                && !models.iter().any(|m| m == model)
+            {
+                models.push(model.to_owned());
+            }
+            continue;
+        }
+        let usage = payload.get("usage").and_then(Value::as_object);
+        let field = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
+        let cached = field("cached_input_tokens");
+        let row = [
+            field("input_tokens")
+                .zip(cached)
+                .and_then(|(i, c)| i.checked_sub(c)),
+            field("cache_write_input_tokens"),
+            cached,
+            field("output_tokens"),
+        ];
+        let key = payload
+            .get("response_id")
+            .and_then(Value::as_str)
+            .map_or_else(|| format!("\0line-{index}"), |id| format!("id:{id}"));
+        if !counted.contains_key(&key) {
+            order.push(key.clone());
+        }
+        counted.insert(key, row);
+    }
+    if order.is_empty() {
+        return TranscriptView {
+            dropped_lines: dropped,
+            ..TranscriptView::unobserved()
+        };
+    }
+    let rows: Vec<[Option<u64>; 4]> = order.iter().map(|k| counted[k]).collect();
+    let field = |i: usize| sum(rows.iter().map(|r| r[i]));
+    let model_observed = (models.len() == 1).then(|| models[0].clone());
+    let usd = model_observed
+        .as_deref()
+        .and_then(|m| pricing.models.get(m))
+        .and_then(|price| {
+            let cost = |tokens: Option<u64>, rate: f64| Some(tokens? as f64 * rate / 1_000_000.0);
+            Some(
+                cost(field(0), price.input_usd_per_mtok)?
+                    + cost(field(1), price.cache_write_5m_usd_per_mtok)?
+                    + cost(field(2), price.cache_read_usd_per_mtok)?
+                    + cost(field(3), price.output_usd_per_mtok)?,
+            )
+        });
+    TranscriptView {
+        usage: HostUsage {
+            kind: CostKind::Host,
+            model_requested: None,
+            model_observed,
+            input_tokens: field(0),
+            cache_creation_input_tokens: field(1),
+            cache_read_input_tokens: field(2),
+            output_tokens: field(3),
+            usd,
+            status: CostStatus::ObservedFromTranscript,
+            messages: u64::try_from(rows.len()).unwrap_or(u64::MAX),
+        },
+        provider_errors: Vec::new(),
+        dropped_lines: dropped,
+        too_large: false,
+    }
+}
+
 /// Read a host transcript (bytes the caller loaded) for one window.
+/// Claude and Codex transcripts are read; OMP and Pi usage is unobserved
+/// (no captured transcript — its shape is not guessed), generic has none.
 pub fn collect_usage(
     host: Host,
     transcript: &[u8],
     window: Window,
     pricing: &Pricing,
 ) -> TranscriptView {
-    if host != Host::Claude {
+    if !matches!(host, Host::Claude | Host::Codex) {
         return TranscriptView::unobserved();
     }
     if u64::try_from(transcript.len()).unwrap_or(u64::MAX) > input::MAX_TRANSCRIPT_BYTES {
         return TranscriptView::oversized();
+    }
+    if host == Host::Codex {
+        return codex_usage(transcript, window, pricing);
     }
     // Every message id is attributed to one instant — its earliest
     // timestamp — *before* windows are applied, so a message whose content
@@ -349,10 +521,10 @@ mod tests {
 
     fn priced() -> Pricing {
         parse_pricing(
-            br#"{"version": 1, "source": "test", "as_of": "2026-10-06", "models": {"m": {
+            br#"{"version": 2, "source": "test", "as_of": "2026-10-06", "models": {"m": {
                  "input_usd_per_mtok": 3.0, "output_usd_per_mtok": 15.0,
                  "cache_write_5m_usd_per_mtok": 3.75, "cache_write_1h_usd_per_mtok": 6.0,
-                 "cache_read_usd_per_mtok": 0.3}}}"#,
+                 "cache_read_usd_per_mtok": 0.3, "retirement_date": null}}}"#,
         )
         .unwrap()
     }
@@ -430,14 +602,58 @@ mod tests {
     }
 
     #[test]
+    fn civil_days_reads_only_real_dates() {
+        assert_eq!(civil_days("1970-01-01"), Some(0));
+        assert_eq!(civil_days("2000-03-01"), Some(11_017));
+        assert_eq!(civil_days("2026-10-29"), Some(20_755));
+        for bad in [
+            "2026-02-29",
+            "2026-00-10",
+            "2026-04-31",
+            "26-10-29",
+            "2026-10-29Z",
+            "+026-10-29",
+        ] {
+            assert_eq!(civil_days(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn pricing_is_strict() {
         let price = r#"{"input_usd_per_mtok": 1, "output_usd_per_mtok": 1, "cache_write_5m_usd_per_mtok": 1,
-                        "cache_write_1h_usd_per_mtok": 1, "cache_read_usd_per_mtok": 1}"#;
+                        "cache_write_1h_usd_per_mtok": 1, "cache_read_usd_per_mtok": 1, "retirement_date": null}"#;
         let good =
-            format!(r#"{{"version": 1, "source": "s", "as_of": "d", "models": {{"m": {price}}}}}"#);
+            format!(r#"{{"version": 2, "source": "s", "as_of": "d", "models": {{"m": {price}}}}}"#);
         assert_eq!(parse_pricing(good.as_bytes()).unwrap().models.len(), 1);
+        let dated = good.replace(
+            r#""retirement_date": null"#,
+            r#""retirement_date": "2028-02-29""#,
+        );
+        assert_eq!(
+            parse_pricing(dated.as_bytes()).unwrap().models["m"]
+                .retirement_date
+                .as_deref(),
+            Some("2028-02-29")
+        );
         for bad in [
-            good.replace(r#""version": 1"#, r#""version": 2"#),
+            good.replace(r#""version": 2"#, r#""version": 1"#),
+            good.replace(r#", "retirement_date": null"#, ""),
+            good.replace(
+                r#""retirement_date": null"#,
+                r#""retirement_date": "2027-02-29""#,
+            ),
+            good.replace(
+                r#""retirement_date": null"#,
+                r#""retirement_date": "2027-1-01""#,
+            ),
+            good.replace(
+                r#""retirement_date": null"#,
+                r#""retirement_date": 20270101"#,
+            ),
+            good.replace(
+                r#""retirement_date": null"#,
+                r#""retirement_date": "2027-13-01""#,
+            ),
             good.replace(r#""source": "s""#, r#""source": """#),
             good.replace(r#""as_of": "d", "#, ""),
             good.replace(r#""models""#, r#""extra": 1, "models""#),
@@ -447,9 +663,49 @@ mod tests {
             ),
             good.replace(r#""cache_write_1h_usd_per_mtok": 1, "#, ""),
             good.replace(r#""input_usd_per_mtok": 1"#, r#""input_usd_per_mtok": -1"#),
-            r#"{"version": 1, "models": {}}"#.to_owned(),
+            r#"{"version": 2, "models": {}}"#.to_owned(),
         ] {
             assert!(parse_pricing(bad.as_bytes()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn codex_records_are_deduplicated_by_response_and_cached_tokens_split_out() {
+        let rec = |ts: &str, id: &str, input: u64, cached: u64, out: u64| {
+            format!(
+                "{}\n",
+                json!({"timestamp": ts, "type": "token_usage_record", "payload": {"response_id": id,
+                       "usage": {"input_tokens": input, "cached_input_tokens": cached,
+                                 "cache_write_input_tokens": 0, "output_tokens": out}}})
+            )
+        };
+        let ctx = |ts: &str, model: &str| {
+            format!(
+                "{}\n",
+                json!({"timestamp": ts, "type": "turn_context", "payload": {"model": model}})
+            )
+        };
+        let t = ctx("2026-10-27T10:01:00Z", "gpt-x")
+            + &rec("2026-10-27T10:02:00Z", "r1", 10, 2, 5)
+            + &rec("2026-10-27T10:03:00Z", "r1", 12, 2, 6)
+            + &rec("2026-10-27T10:04:00Z", "r2", 10, 4, 1)
+            + &rec("2026-10-27T11:30:00Z", "r3", 999, 0, 999)
+            + "torn\n";
+        let view = collect_usage(Host::Codex, t.as_bytes(), window(), &priced());
+        assert_eq!(view.usage.status, CostStatus::ObservedFromTranscript);
+        assert_eq!(view.usage.input_tokens, Some(10 + 6));
+        assert_eq!(view.usage.cache_read_input_tokens, Some(6));
+        assert_eq!(view.usage.output_tokens, Some(7));
+        assert_eq!(view.usage.model_observed.as_deref(), Some("gpt-x"));
+        assert_eq!(view.usage.usd, None, "unpriced model");
+        assert_eq!(view.dropped_lines, 1);
+        let empty = collect_usage(Host::Codex, b"", window(), &priced());
+        assert_eq!(empty.usage.status, CostStatus::Unobserved);
+        for host in [Host::Omp, Host::Pi, Host::Generic] {
+            assert_eq!(
+                collect_usage(host, t.as_bytes(), window(), &priced()).usage,
+                HostUsage::unobserved()
+            );
         }
     }
 

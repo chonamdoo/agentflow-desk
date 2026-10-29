@@ -36,7 +36,8 @@ use crate::install::{
 use crate::kitjson::{Installed, KitRecord, Layout};
 use crate::records::{Journal, Receipt};
 use crate::{
-    active, claude, exclude, fsutil, install, kitjson, repoid, skills, state_root, target, v1,
+    active, claude, exclude, extension, fsutil, install, kitjson, repoid, skills, state_root,
+    target, v1,
 };
 
 pub const USAGE: &str = "\
@@ -135,9 +136,11 @@ impl Outcome {
 /// One planned step (decided before the first write).
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action {
-    /// `.claude/settings.local.json` without its managed hooks (`None`: the
-    /// file held nothing else and goes).
+    /// A host registration file (`.claude/settings.local.json`,
+    /// `.codex/hooks.json`) without its managed hooks (`None`: the file held
+    /// nothing else and goes).
     Settings {
+        file: &'static str,
         planned: String,
         original: Vec<u8>,
         new: Option<Vec<u8>>,
@@ -172,14 +175,14 @@ impl Action {
     /// The dry-run line (`None`: silent).
     fn would(&self) -> Option<String> {
         Some(match self {
-            Action::Settings { new: Some(_), .. } => format!(
-                "would remove agent-flow hooks from {} (a byte-exact copy first)",
-                claude::SETTINGS
-            ),
-            Action::Settings { new: None, .. } => format!(
-                "would remove: {} (only agent-flow hooks; a byte-exact copy first)",
-                claude::SETTINGS
-            ),
+            Action::Settings {
+                file, new: Some(_), ..
+            } => format!("would remove agent-flow hooks from {file} (a byte-exact copy first)"),
+            Action::Settings {
+                file, new: None, ..
+            } => {
+                format!("would remove: {file} (only agent-flow hooks; a byte-exact copy first)")
+            }
             Action::Unlink { rel, .. } => format!("would remove: {rel}"),
             Action::Remove {
                 rel, backup: None, ..
@@ -341,6 +344,62 @@ fn seal(parent: &Path, run: &str, ledger: &[u8]) -> io::Result<()> {
         0o600,
     )?;
     root.rename(Path::new(&tmp), Path::new(run))
+}
+
+/// Plan the removal of the managed hooks (argv0 = an installed binary,
+/// argv1 = `hook`) from the host hooks file `file`: custom entries and other
+/// keys stay (#42), the original is backed up first. `Err` refuses the
+/// whole uninstall (nothing written).
+fn plan_hooks_file(
+    root: &Root,
+    leader: &Path,
+    file: &'static str,
+    binaries: &[PathBuf],
+    git: Option<&str>,
+    plan: &mut Vec<Action>,
+) -> Result<(), String> {
+    let bytes = match root.read(Path::new(file)) {
+        Ok(Some(b)) => b,
+        Ok(None) => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "{file}: {e} (symlink or special file); nothing was written"
+            ));
+        }
+    };
+    let value = serde_json::from_slice::<Value>(&bytes)
+        .map_err(|e| format!("{file}: not JSON ({e}); nothing was written"))?;
+    let managed = |h: &Value| {
+        h.get("command")
+            .and_then(Value::as_str)
+            .is_some_and(|c| binaries.iter().any(|b| claude::is_managed(c, b)))
+    };
+    let (value, removed) = claude::remove_hooks(value, managed)
+        .map_err(|e| format!("{file}: {e}; nothing was written"))?;
+    if removed.is_empty() {
+        return Ok(());
+    }
+    match git_tracks(git, leader, file) {
+        Some(false) => {}
+        Some(true) => {
+            return Err(format!(
+                "{file} is tracked by git; host registration must stay machine-local — nothing \
+                 was written"
+            ));
+        }
+        None => {
+            return Err(format!(
+                "git could not tell whether {file} is tracked; nothing was written"
+            ));
+        }
+    }
+    plan.push(Action::Settings {
+        file,
+        planned: fsutil::sha256_hex(&bytes),
+        new: (!v1::is_empty(&value)).then(|| json_file(&value)),
+        original: bytes,
+    });
+    Ok(())
 }
 
 /// Hold `worktree-create.lock` when it exists (a `start` in its write phase
@@ -505,60 +564,15 @@ pub fn uninstall<G>(
             "kept (symlinked path): .claude — install never writes through it".to_owned(),
         )),
         Ok(_) => {
-            let bytes = match root.read(Path::new(claude::SETTINGS)) {
-                Ok(b) => b,
-                Err(e) => {
-                    return out.refuse(format!(
-                        "{}: {e} (symlink or special file); nothing was written",
-                        claude::SETTINGS
-                    ));
-                }
-            };
-            if let Some(bytes) = bytes {
-                let value = match serde_json::from_slice::<Value>(&bytes) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        return out.refuse(format!(
-                            "{}: not JSON ({e}); nothing was written",
-                            claude::SETTINGS
-                        ));
-                    }
-                };
-                let managed = |h: &Value| {
-                    h.get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| binaries.iter().any(|b| claude::is_managed(c, b)))
-                };
-                let (value, removed) = match claude::remove_hooks(value, managed) {
-                    Ok(r) => r,
-                    Err(e) => {
-                        return out
-                            .refuse(format!("{}: {e}; nothing was written", claude::SETTINGS));
-                    }
-                };
-                if !removed.is_empty() {
-                    match git_tracks(git.as_deref(), &leader, claude::SETTINGS) {
-                        Some(false) => {}
-                        Some(true) => {
-                            return out.refuse(format!(
-                                "{} is tracked by git; host registration must stay machine-local — \
-                                 nothing was written",
-                                claude::SETTINGS
-                            ));
-                        }
-                        None => {
-                            return out.refuse(format!(
-                                "git could not tell whether {} is tracked; nothing was written",
-                                claude::SETTINGS
-                            ));
-                        }
-                    }
-                    plan.push(Action::Settings {
-                        planned: fsutil::sha256_hex(&bytes),
-                        new: (!v1::is_empty(&value)).then(|| json_file(&value)),
-                        original: bytes,
-                    });
-                }
+            if let Err(e) = plan_hooks_file(
+                &root,
+                &leader,
+                claude::SETTINGS,
+                &binaries,
+                git.as_deref(),
+                &mut plan,
+            ) {
+                return out.refuse(e);
             }
             // (b) the entry link.
             if fsutil::unsafe_component(&leader, Path::new(".claude/skills")).is_none() {
@@ -584,6 +598,68 @@ pub fn uninstall<G>(
             plan.push(Action::Rmdir(".claude".to_owned()));
         }
         Err(_) => {}
+    }
+    // (a′) the Codex hooks file and the generated OMP / Pi extensions
+    // (§32.x feat/1b-codex-omp-adapters): the same rule as Claude's file; an
+    // extension goes only while it holds the recorded (or generated) bytes.
+    match std::fs::symlink_metadata(leader.join(".codex")) {
+        Ok(m) if !m.is_dir() => plan.push(Action::Kept(
+            "kept (symlinked path): .codex — install never writes through it".to_owned(),
+        )),
+        Ok(_) => {
+            if let Err(e) = plan_hooks_file(
+                &root,
+                &leader,
+                claude::CODEX_FILE,
+                &binaries,
+                git.as_deref(),
+                &mut plan,
+            ) {
+                return out.refuse(e);
+            }
+            plan.push(Action::Rmdir(".codex".to_owned()));
+        }
+        Err(_) => {}
+    }
+    for host in ["omp", "pi"] {
+        let file = extension::file_of(host).expect("an extension host");
+        let dir = Path::new(file).parent().expect("extensions/");
+        if fsutil::unsafe_component(&leader, dir).is_some() {
+            continue;
+        }
+        let recorded = previous
+            .as_ref()
+            .and_then(|p| p.value["host_registrations"][host]["asset_sha256"].as_str())
+            .map(str::to_owned);
+        match root.read(Path::new(file)) {
+            Ok(Some(bytes)) => {
+                let digest = fsutil::sha256_hex(&bytes);
+                let generated = binaries
+                    .iter()
+                    .any(|b| bytes == extension::source(b, host).into_bytes());
+                if recorded.as_deref() == Some(digest.as_str()) || generated {
+                    plan.push(Action::Remove {
+                        rel: file.to_owned(),
+                        digest,
+                        backup: None,
+                        why: None,
+                    });
+                } else if recorded.is_some() {
+                    plan.push(Action::Kept(format!(
+                        "kept (differs from the recorded extension): {file}"
+                    )));
+                }
+            }
+            Ok(None) => {}
+            Err(_) if recorded.is_some() => {
+                plan.push(Action::Kept(format!("kept (not a regular file): {file}")))
+            }
+            Err(_) => {}
+        }
+        plan.push(Action::Rmdir(dir.to_string_lossy().into_owned()));
+        if let Some(top) = dir.parent() {
+            plan.push(Action::Rmdir(top.to_string_lossy().into_owned()));
+        }
     }
     // (c) the launcher links.
     if fsutil::unsafe_component(&leader, Path::new(".agent-flow/bin")).is_none() {
@@ -982,28 +1058,27 @@ fn execute(
     for action in plan {
         match action {
             Action::Settings {
+                file,
                 planned,
                 original,
                 new,
             } => {
                 let backup = writer.backup(
-                    &format!(".agent-flow/backups/{generation}/host/{}", claude::SETTINGS),
+                    &format!(".agent-flow/backups/{generation}/host/{file}"),
                     original,
                     0o600,
                 )?;
                 match new {
                     Some(bytes) => {
-                        writer.write(claude::SETTINGS, bytes, 0o644, Some(Some(planned)))?;
+                        writer.write(file, bytes, 0o644, Some(Some(planned)))?;
                         lines.push(format!(
-                            "removed agent-flow hooks from {} (backup: {backup})",
-                            claude::SETTINGS
+                            "removed agent-flow hooks from {file} (backup: {backup})"
                         ));
                     }
                     None => {
-                        root.remove_checked(Path::new(claude::SETTINGS), planned)?;
+                        root.remove_checked(Path::new(file), planned)?;
                         lines.push(format!(
-                            "removed: {} (only agent-flow hooks; backup: {backup})",
-                            claude::SETTINGS
+                            "removed: {file} (only agent-flow hooks; backup: {backup})"
                         ));
                     }
                 }

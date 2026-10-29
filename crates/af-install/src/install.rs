@@ -30,11 +30,12 @@ use crate::fsutil::{CHANGED, Root};
 use crate::kitjson::{Installed, KitRecord, Layout};
 use crate::records::{Journal, Receipt, Step};
 use crate::{
-    active, claude, exclude, fsutil, kitjson, launcher, skills, state_root, target, toolchain, v1,
+    active, claude, exclude, extension, fsutil, kitjson, launcher, skills, state_root, target,
+    toolchain, v1,
 };
 
 pub const USAGE: &str = "\
-usage: af install [--root <dir>] [--profile <id>]... [--hosts claude|none|auto] [--no-hooks] [--ci]
+usage: af install [--root <dir>] [--profile <id>]... [--hosts <hosts>] [--no-hooks] [--ci]
                   [--toolchain <name>=<abs path>]... [--replace-managed-binary] [--recover]
                   [--force-managed] [--restore-backup <path>]... [--migrate-root-context]
                   [--remove-v1-registrations]
@@ -43,6 +44,11 @@ usage: af install [--root <dir>] [--profile <id>]... [--hosts claude|none|auto] 
 Installs agent-flow into the git checkout <dir> (default: the checkout of the
 working directory). A linked worktree is never installed: the leader
 installation is reused. Nothing is written while a run is active.
+--hosts is `none`, `auto` (= claude) or a comma list of claude, codex, omp
+and pi: each host's hooks go into its machine-local, untracked file
+(.claude/settings.local.json, .codex/hooks.json, .omp/extensions/ and
+.pi/extensions/agent-flow-hooks.ts); a Codex/OMP/Pi file that cannot stay
+untracked leaves that host unregistered (degraded).
 --recover keeps damaged installation records under kit/corrupt-<n>/ and
 reinstalls, backing up every managed file of unknown origin first.
 Assets the kit no longer ships are removed only when they still hold the
@@ -146,6 +152,10 @@ pub struct Options {
     pub root: Option<String>,
     pub profiles: Vec<String>,
     pub claude: bool,
+    /// 1b PR 6 hosts (design §32.x `feat/1b-codex-omp-adapters`).
+    pub codex: bool,
+    pub omp: bool,
+    pub pi: bool,
     pub hooks: bool,
     pub ci: bool,
     pub toolchain: BTreeMap<String, PathBuf>,
@@ -210,16 +220,35 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             "--profile" => opts.profiles.push(value_of(flag, inline, &mut iter)?),
             "--hosts" => {
+                if hosts_given {
+                    return Err("--hosts given twice".to_owned());
+                }
                 hosts_given = true;
-                opts.claude = match value_of(flag, inline, &mut iter)?.as_str() {
-                    "claude" | "auto" => true,
-                    "none" => false,
-                    other => {
-                        return Err(format!(
-                            "--hosts {other}: stage 1a supports `claude` and `none`"
-                        ));
+                let value = value_of(flag, inline, &mut iter)?;
+                opts.claude = false;
+                match value.as_str() {
+                    "none" => {}
+                    "auto" => opts.claude = true,
+                    list => {
+                        for host in list.split(',') {
+                            let slot = match host {
+                                "claude" => &mut opts.claude,
+                                "codex" => &mut opts.codex,
+                                "omp" => &mut opts.omp,
+                                "pi" => &mut opts.pi,
+                                other => {
+                                    return Err(format!(
+                                        "--hosts {value}: unknown host {other:?} (claude, codex, omp, pi; or none / auto alone)"
+                                    ));
+                                }
+                            };
+                            if *slot {
+                                return Err(format!("--hosts {value}: {host} given twice"));
+                            }
+                            *slot = true;
+                        }
                     }
-                };
+                }
             }
             "--toolchain" => {
                 let value = value_of(flag, inline, &mut iter)?;
@@ -257,6 +286,12 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     if opts.ci && !hosts_given {
         opts.claude = false;
+    }
+    if !opts.hooks && (opts.omp || opts.pi) {
+        return Err(
+            "--no-hooks with --hosts omp|pi: the generated extension is the registration; leave the host out instead"
+                .to_owned(),
+        );
     }
     Ok(Parsed::Run(opts))
 }
@@ -801,6 +836,128 @@ pub fn version_key(version: &str) -> Option<(Vec<u64>, bool, String)> {
 
 /// Backup slots tried per path (`<rel>`, `<rel>.1`, …) before giving up.
 const MAX_BACKUP_SLOTS: usize = 1000;
+
+/// One planned Codex / OMP / Pi registration (written after Claude's).
+struct HostPlan {
+    host: &'static str,
+    file: &'static str,
+    /// Parent directories to create, outermost first.
+    dirs: &'static [&'static str],
+    pattern: &'static str,
+    /// The digest of the bytes the plan read (`None` = no file).
+    planned: Option<String>,
+    bytes: Vec<u8>,
+    backup: Option<Vec<u8>>,
+    projection: Vec<Value>,
+    asset_sha256: Option<String>,
+    /// `--remove-v1-registrations` in this file (Codex): the exact v1
+    /// entries stripped before the merge (§32.x feat/1b-uninstall-v1).
+    v1_removed: Vec<(String, String)>,
+}
+
+/// Plan one 1b host registration (nothing is written here). `Err` is the
+/// reason the file cannot stay machine-local and untracked (that host is
+/// then left unregistered — degraded, never a refusal of the install).
+#[allow(clippy::too_many_arguments)]
+fn plan_host(
+    host: &'static str,
+    leader: &Path,
+    root: &Root,
+    git: Option<&str>,
+    binary: &Path,
+    hooks: bool,
+    recorded_asset: Option<&str>,
+    unknown_origin: bool,
+    strip_v1: bool,
+) -> Result<HostPlan, String> {
+    let (file, dirs, pattern): (&'static str, &'static [&'static str], &'static str) = match host {
+        "codex" => (claude::CODEX_FILE, &[".codex"], "/.codex/hooks.json"),
+        "omp" => (
+            extension::OMP_FILE,
+            &[".omp", ".omp/extensions"],
+            "/.omp/extensions/agent-flow-hooks.ts",
+        ),
+        _ => (
+            extension::PI_FILE,
+            &[".pi", ".pi/extensions"],
+            "/.pi/extensions/agent-flow-hooks.ts",
+        ),
+    };
+    for dir in dirs {
+        if std::fs::symlink_metadata(leader.join(dir)).is_ok_and(|m| !m.is_dir()) {
+            return Err(format!(
+                "{dir} is a symlink or not a directory (the registration must stay machine-local)"
+            ));
+        }
+    }
+    let existing = root
+        .read(Path::new(file))
+        .map_err(|e| format!("{file}: {e} (symlink or special file)"))?;
+    match git_tracks(git, leader, file) {
+        Some(false) => {}
+        Some(true) => return Err(format!("{file} is tracked by git")),
+        None => {
+            return Err("git could not tell whether the registration file is tracked".to_owned());
+        }
+    }
+    let planned = existing.as_deref().map(fsutil::sha256_hex);
+    if host == "codex" {
+        let mut parsed = match &existing {
+            None => None,
+            Some(bytes) => Some(
+                serde_json::from_slice::<Value>(bytes)
+                    .map_err(|e| format!("{file} is not JSON ({e})"))?,
+            ),
+        };
+        let mut v1_removed = Vec::new();
+        if strip_v1 && let Some(value) = parsed.take() {
+            let (value, removed) = v1::strip(value, leader).map_err(|e| format!("{file}: {e}"))?;
+            parsed = Some(value);
+            v1_removed = removed;
+        }
+        let merged = claude::merge_for(&claude::CODEX, parsed, binary, hooks)?;
+        let mut bytes = serde_json::to_vec_pretty(&merged).expect("JSON serialises");
+        bytes.push(b'\n');
+        let backup = ((unknown_origin || !v1_removed.is_empty())
+            && existing.as_deref().is_some_and(|b| b != bytes.as_slice()))
+        .then(|| existing.clone().unwrap_or_default());
+        let projection = claude::managed_projection_for(&claude::CODEX, &merged, binary);
+        return Ok(HostPlan {
+            host,
+            file,
+            dirs,
+            pattern,
+            planned,
+            bytes,
+            backup,
+            projection,
+            asset_sha256: None,
+            v1_removed,
+        });
+    }
+    let bytes = extension::source(binary, host).into_bytes();
+    if let Some(current) = &existing
+        && *current != bytes
+        && recorded_asset != planned.as_deref()
+    {
+        return Err(format!(
+            "{file} exists and is not the managed extension (move it away to register {host})"
+        ));
+    }
+    let asset = fsutil::sha256_hex(&bytes);
+    Ok(HostPlan {
+        host,
+        file,
+        dirs,
+        pattern,
+        planned,
+        projection: extension::projection(file, Some(&bytes)),
+        bytes,
+        backup: None,
+        asset_sha256: Some(asset),
+        v1_removed: Vec::new(),
+    })
+}
 
 pub(crate) struct Writer<'a> {
     pub(crate) root: &'a Root,
@@ -1538,7 +1695,13 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         let files: BTreeSet<&'static str> = v1_scan
             .entries
             .iter()
-            .filter(|e| e.exact && !(e.file == claude::SETTINGS && opts.claude))
+            // The files this install merges anyway strip their v1 entries in
+            // that merge (one write per file).
+            .filter(|e| {
+                e.exact
+                    && !(e.file == claude::SETTINGS && opts.claude)
+                    && !(e.file == claude::CODEX_FILE && opts.codex)
+            })
             .map(|e| e.file)
             .collect();
         for file in files {
@@ -1587,6 +1750,59 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 original,
                 removed,
             });
+        }
+    }
+    // Codex / OMP / Pi (design §32.x `feat/1b-codex-omp-adapters`): the same
+    // machine-local, untracked rule; a file that cannot stay untracked
+    // leaves that host unregistered (degraded — D-H16 default, §31).
+    let mut host_plans: Vec<HostPlan> = Vec::new();
+    let mut host_notes: Vec<String> = Vec::new();
+    for (host, wanted) in [("codex", opts.codex), ("omp", opts.omp), ("pi", opts.pi)] {
+        if !wanted {
+            continue;
+        }
+        let recorded = previous
+            .as_ref()
+            .and_then(|p| p.value["host_registrations"][host]["asset_sha256"].as_str())
+            .filter(|_| !unknown_origin)
+            .map(str::to_owned);
+        match plan_host(
+            host,
+            &leader,
+            &root,
+            git.as_deref(),
+            &binary_path,
+            opts.hooks,
+            recorded.as_deref(),
+            unknown_origin,
+            opts.remove_v1,
+        ) {
+            Ok(plan) => {
+                host_patterns.push(plan.pattern);
+                if host == "codex" {
+                    host_notes.push(
+                        "codex: review and trust the agent-flow hooks in Codex (/hooks) — until then Codex runs none of them (hook silent)"
+                            .to_owned(),
+                    );
+                }
+                host_plans.push(plan);
+            }
+            Err(why)
+                if host == "codex"
+                    && opts.remove_v1
+                    && v1_scan
+                        .entries
+                        .iter()
+                        .any(|e| e.exact && e.file == claude::CODEX_FILE) =>
+            {
+                return out.refuse(format!(
+                    "{}: {why}; its v1 entries are not removed — nothing was written",
+                    claude::CODEX_FILE
+                ));
+            }
+            Err(why) => host_notes.push(format!(
+                "degraded: {host} — {why}; nothing registered for {host}"
+            )),
         }
     }
     let exclude_existing = match root.read(Path::new(EXCLUDE)) {
@@ -1667,6 +1883,11 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
     let mut notified = BTreeMap::new();
     let mut links = Vec::new();
     let mut registrations = Map::new();
+    let mut registered_hosts: Vec<&str> = Vec::new();
+    if opts.claude {
+        registered_hosts.push("claude");
+    }
+    registered_hosts.extend(host_plans.iter().map(|p| p.host));
     let result = (|| -> io::Result<()> {
         root.ensure_dir(Path::new(".git/agent-flow/kit/bin"), 0o700)?;
         writer.save_journal()?;
@@ -1857,6 +2078,35 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
             }
         }
 
+        for plan in &host_plans {
+            if let Some(old) = &plan.backup {
+                let rel = writer.backup(
+                    &format!(".agent-flow/backups/{generation}/host/{}", plan.file),
+                    old,
+                    0o600,
+                )?;
+                lines.push(format!("backup: {rel}"));
+            }
+            if plan.planned.as_deref() != Some(fsutil::sha256_hex(&plan.bytes).as_str()) {
+                for dir in plan.dirs {
+                    root.ensure_dir(Path::new(dir), 0o755)?;
+                }
+                writer.write(plan.file, &plan.bytes, 0o644, Some(plan.planned.as_deref()))?;
+            }
+            let mut reg =
+                json!({"file": plan.file, "digest": claude::projection_digest(&plan.projection)});
+            if let Some(asset) = &plan.asset_sha256 {
+                reg["asset_sha256"] = json!(asset);
+            }
+            registrations.insert(plan.host.to_owned(), reg);
+            for (event, command) in &plan.v1_removed {
+                lines.push(format!(
+                    "removed v1 registration: {} {event}: {command}",
+                    plan.file
+                ));
+            }
+        }
+
         // `--remove-v1-registrations` in the other host files: copy first.
         for rw in &v1_rewrites {
             let rel = writer.backup(
@@ -1983,8 +2233,8 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
             "installed_at": installed_at,
             "updated_at": now,
             "profile": {"selected": selected, "selected_by": selected_by, "installed": installed},
-            "hooks": {"enabled": opts.hooks && opts.claude, "hosts": if opts.claude { vec!["claude"] } else { vec![] }},
-            "managed_hooks": claude::managed_hooks_record(opts.hooks && opts.claude),
+            "hooks": {"enabled": opts.hooks && !registered_hosts.is_empty(), "hosts": registered_hosts},
+            "managed_hooks": claude::managed_hooks_for(if opts.hooks { &registered_hosts } else { &[] }),
             "host_registrations": Value::Object(registrations.clone()),
             "binary": {
                 "path": binary_path.to_string_lossy(),
@@ -2052,6 +2302,23 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         }
     }
 
+    for plan in &host_plans {
+        match root.read(Path::new(plan.file)).ok().flatten() {
+            Some(bytes) if bytes == plan.bytes => {
+                if plan.host == "codex" {
+                    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                    violations.extend(claude::verify_for(
+                        &claude::CODEX,
+                        &value,
+                        &binary_path,
+                        opts.hooks,
+                    ));
+                }
+            }
+            _ => violations.push(format!("{} cannot be read back", plan.file)),
+        }
+    }
+
     out.say(format!(
         "installed agent-flow {} into {} (generation {generation})",
         origin.version,
@@ -2070,6 +2337,9 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         ));
     }
     for line in lines {
+        out.say(line);
+    }
+    for line in host_notes {
         out.say(line);
     }
     for line in v1_scan.report() {

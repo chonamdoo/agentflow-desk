@@ -424,16 +424,19 @@ def test_installed_binary_called_directly_verifies_its_own_fd(af_bin: Path, lead
     assert json.loads(status.stdout)["install"]["binary"] == "mismatch"
 
 
-def test_host_flag_is_accepted_only_on_the_two_recorders(af_bin: Path, leader: Path, home: Path):
-    """원장 해당 없음 — packaging r1 §4.2·§32.6: `--host`는 recorder 2종(spool-command-run·bind-host-worktree)에만 — 다른 hook에서는 usage rc 2."""
+def test_host_flag_names_a_registering_host_on_every_hook(af_bin: Path, leader: Path, home: Path):
+    """원장 해당 없음 — packaging r1 §4.2·§32.6를 설계 §32.x `feat/1b-codex-omp-adapters`가 바꿈: Codex·OMP·Pi 명령은 guard까지 전부 `--host <h>`를 싣고 Claude guard만 flag가 없다 — 그래서 모든 hook이 `--host claude|codex|omp|pi`를 받고, 그 밖의 값(`generic`·모르는 이름)은 usage rc 2다."""
     ih.ok_install(af_bin, leader, home)
     binary = ih.installed_binary(leader)
-    for name in ("spool-command-run", "bind-host-worktree"):
-        assert ih.run(binary, "hook", name, "--host", "claude", cwd=leader, home=home, stdin="{}").returncode == 0
-    for name in ("guard-host-worktree", "guard-protected-branch", "worktree-tripwire"):
+    for name in ("spool-command-run", "bind-host-worktree", "guard-host-worktree", "guard-protected-branch",
+                 "worktree-tripwire", "session-render", "session-compacting"):
         assert ih.run(binary, "hook", name, cwd=leader, home=home, stdin="{}").returncode == 0
-        result = ih.run(binary, "hook", name, "--host", "claude", cwd=leader, home=home, stdin="{}")
-        assert result.returncode == 2 and result.stdout == "", name
+        for host in ("claude", "codex", "omp", "pi"):
+            result = ih.run(binary, "hook", name, "--host", host, cwd=leader, home=home, stdin="{}")
+            assert result.returncode == 0 and result.stdout == "", (name, host)
+        for bad in ("generic", "vim", "Claude"):
+            result = ih.run(binary, "hook", name, "--host", bad, cwd=leader, home=home, stdin="{}")
+            assert result.returncode == 2 and result.stdout == "", (name, bad)
 
 
 # --- 10. install delegation ------------------------------------------------------------

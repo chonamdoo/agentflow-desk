@@ -1,0 +1,957 @@
+//! `af doctor` (design §32.x `feat/1b-doctor`; §20.3 #8, product-gaps
+//! G-P17, R14·R15 doctor, multi r1 K8 (b) / C16, packaging r1 §4.5).
+//!
+//! The origin's own, read-only diagnosis: it reads the installed kit.json,
+//! the receipt and journal, the managed assets, the host registration
+//! files, the pinned toolchain and provider executables, the active runs'
+//! ledgers and the declarations, and prints one JSON line. It writes
+//! nothing, takes no lock or lease, and repairs nothing: every finding
+//! names the existing verb that repairs it. The skill and stack rows come
+//! from the resolvers `start` uses (`af stack check`, `af skill check`).
+//! Nothing here is an input of `next()`, a gate, run admission or install
+//! (#295).
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use af_core::ledger::Record;
+use af_core::record::Payload;
+use af_install::kitjson::{Installed, KitRecord, Layout};
+use serde_json::{Value, json};
+
+use crate::Outcome;
+
+/// Days before a retirement date from which a pinned model is a warning (G-P17).
+pub const RETIREMENT_WINDOW_DAYS: i64 = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Info,
+    Warning,
+}
+
+impl Severity {
+    fn name(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Warning => "warning",
+        }
+    }
+}
+
+/// One `checks[]` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+    pub id: &'static str,
+    pub severity: Severity,
+    pub subject: String,
+    pub message: String,
+    /// `None` only for `host.grade`·`host.stale_row` (display-only grades).
+    pub fix: Option<String>,
+}
+
+fn check(
+    id: &'static str,
+    severity: Severity,
+    subject: impl Into<String>,
+    message: impl Into<String>,
+    fix: impl Into<String>,
+) -> Check {
+    Check {
+        id,
+        severity,
+        subject: subject.into(),
+        message: message.into(),
+        fix: Some(fix.into()),
+    }
+}
+
+use Severity::{Info, Warning};
+
+/// The output body: sorted rows, the summary, the warning messages, rc.
+pub fn body(installed: bool, conformance: Vec<Value>, mut checks: Vec<Check>) -> (Value, u8) {
+    checks.sort_by(|a, b| (a.id, &a.subject, &a.message).cmp(&(b.id, &b.subject, &b.message)));
+    checks.dedup();
+    let warnings: Vec<&str> = checks
+        .iter()
+        .filter(|c| c.severity == Warning)
+        .map(|c| c.message.as_str())
+        .collect();
+    let rows: Vec<Value> = checks
+        .iter()
+        .map(|c| {
+            json!({"id": c.id, "severity": c.severity.name(), "subject": c.subject,
+                   "message": c.message, "fix": c.fix})
+        })
+        .collect();
+    let code = if warnings.is_empty() { 0 } else { 1 };
+    let body = json!({"doctor": {
+        "kit_version": crate::VERSION,
+        "installed": installed,
+        "conformance": {"schema": 1, "hosts": conformance},
+        "checks": rows,
+        "summary": {"warning": warnings.len(), "info": checks.len() - warnings.len()},
+        "warnings": warnings,
+    }});
+    (body, code)
+}
+
+// --- kit / install --------------------------------------------------------------------------
+
+fn kit_checks(layout: &Layout, record: &KitRecord, out: &mut Vec<Check>) {
+    let moved = record.moved_from(layout);
+    if let Some(from) = &moved {
+        out.push(check(
+            "kit.moved",
+            Warning,
+            "kit",
+            af_install::status::moved(from),
+            "af install",
+        ));
+    } else {
+        if let Err(why) = af_install::launcher::verify_binary(record) {
+            out.push(check(
+                "kit.binary",
+                Warning,
+                "kit",
+                format!("the installed binary does not verify: {why}"),
+                "af install --replace-managed-binary",
+            ));
+        }
+        let binary = std::fs::canonicalize(record.binary_path()).ok();
+        for link in record.links() {
+            let subject = link
+                .strip_prefix(&layout.leader)
+                .map_or_else(|_| link.display().to_string(), |p| p.display().to_string());
+            let is_link =
+                std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink());
+            let target = std::fs::canonicalize(&link).ok();
+            if !is_link || target.is_none() || target != binary {
+                out.push(check(
+                    "kit.links",
+                    Warning,
+                    subject.clone(),
+                    format!(
+                        "{subject} is not a symlink to the installed binary (missing, replaced or pointing elsewhere)"
+                    ),
+                    "af install",
+                ));
+            }
+        }
+    }
+    if let Some((installed, here)) = af_install::stale_origin(record) {
+        out.push(check(
+            "kit.stale_origin",
+            Warning,
+            "kit",
+            format!(
+                "stale installation — this repository runs agent-flow {} ({}) but this agent-flow-kit is {} ({}); \
+                 the stack and skill checks are this kit's view — `.agent-flow/bin/af doctor` shows the installed one",
+                record.version(),
+                &installed[..installed.len().min(12)],
+                env!("CARGO_PKG_VERSION"),
+                &here[..here.len().min(12)],
+            ),
+            "agent-flow-kit install",
+        ));
+    }
+    if std::fs::symlink_metadata(layout.leader.join(af_install::install::RECOVER)).is_ok() {
+        out.push(check(
+            "kit.records",
+            Warning,
+            "recover",
+            "an `af install --recover` was interrupted",
+            "af install --recover",
+        ));
+    }
+    match af_install::install::read_journal(layout) {
+        Ok(Some(j)) if !j.committed => out.push(check(
+            "kit.records",
+            Warning,
+            "journal",
+            format!(
+                "install generation {} was interrupted (its journal is not committed)",
+                j.generation
+            ),
+            "af install",
+        )),
+        Ok(_) => {}
+        Err(e) => out.push(check(
+            "kit.records",
+            Warning,
+            "journal",
+            format!("the install journal is damaged: {e}"),
+            "af install --recover",
+        )),
+    }
+    match af_install::install::read_receipt(layout) {
+        Ok(Some(receipt)) => asset_checks(&layout.leader, &receipt.files, out),
+        Ok(None) => {}
+        Err(e) => out.push(check(
+            "kit.records",
+            Warning,
+            "receipt",
+            format!("the asset receipt is damaged: {e}"),
+            "af install --recover",
+        )),
+    }
+}
+
+/// The receipt's managed assets against the bytes on disk.
+fn asset_checks(leader: &Path, files: &BTreeMap<String, String>, out: &mut Vec<Check>) {
+    for (rel, digest) in files {
+        if let Some(bad) = af_install::fsutil::unsafe_component(leader, Path::new(rel)) {
+            out.push(check(
+                "kit.asset",
+                Warning,
+                rel.clone(),
+                format!(
+                    "managed asset {rel}: {} is a symlink or not a directory — install keeps it untouched",
+                    bad.display()
+                ),
+                "af install",
+            ));
+            continue;
+        }
+        match af_install::fsutil::read_regular(&leader.join(rel)) {
+            Ok(None) => out.push(check(
+                "kit.asset",
+                Warning,
+                rel.clone(),
+                format!("managed asset {rel} is missing"),
+                "af install",
+            )),
+            Err(e) => out.push(check(
+                "kit.asset",
+                Warning,
+                rel.clone(),
+                format!("managed asset {rel} cannot be read as a regular file: {e}"),
+                "af install",
+            )),
+            Ok(Some(bytes)) if af_install::fsutil::sha256_hex(&bytes) != *digest => {
+                out.push(check(
+                    "kit.asset",
+                    Info,
+                    rel.clone(),
+                    format!(
+                        "managed asset {rel} is user-modified (install keeps the edit; --force-managed restores the kit bytes after a backup)"
+                    ),
+                    "af install --force-managed",
+                ));
+            }
+            Ok(Some(_)) => {}
+        }
+    }
+}
+
+// --- host registration ----------------------------------------------------------------------
+
+/// A host registration verifier: the problems of `host`'s registration
+/// (empty = it matches the record). One rule for every host with an adapter
+/// that registers (#295, design §32.x `feat/1b-codex-omp-adapters`): the
+/// `status.hook_integrity` comparison of that host's managed projection.
+type Verifier = fn(&str, &Layout, &KitRecord) -> Vec<String>;
+
+fn verifier(host: &str) -> Option<Verifier> {
+    match host {
+        "claude" | "codex" | "omp" | "pi" => Some(af_install::status::registration_problems),
+        _ => None,
+    }
+}
+
+fn names(value: &Value) -> Vec<String> {
+    match value {
+        Value::Array(a) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+        Value::Object(m) => m.keys().cloned().collect(),
+        _ => vec![],
+    }
+}
+
+/// The hosts kit.json registers (`hooks.hosts`) or records a registration of.
+pub fn registered_hosts(record: &KitRecord) -> Vec<String> {
+    let mut hosts = names(&record.value["hooks"]["hosts"]);
+    hosts.extend(names(&record.value["host_registrations"]));
+    hosts.sort();
+    hosts.dedup();
+    hosts
+}
+
+fn host_checks(layout: &Layout, record: &KitRecord, out: &mut Vec<Check>) {
+    for host in registered_hosts(record) {
+        if host == "generic" {
+            continue;
+        }
+        if host == "codex" {
+            // Codex runs a project hook only after the user trusted it in
+            // Codex (measured 0.165.0: per hook, per absolute path; untrusted
+            // = silently not run). The trust store is not read here.
+            out.push(check(
+                "host.trust",
+                Info,
+                host.clone(),
+                "codex runs the agent-flow hooks only once trusted in Codex (/hooks); trust is per checkout path and is not checked here".to_owned(),
+                "codex (/hooks)",
+            ));
+        }
+        match verifier(&host) {
+            Some(verify) => {
+                for problem in verify(&host, layout, record) {
+                    out.push(check(
+                        "host.registration",
+                        Warning,
+                        host.clone(),
+                        format!("{host} registration: {problem}"),
+                        "af install",
+                    ));
+                }
+            }
+            None => out.push(check(
+                "host.registration",
+                Info,
+                host.clone(),
+                format!(
+                    "{host} registration cannot be verified by this kit (no {host} verifier) — another kit wrote it"
+                ),
+                ".agent-flow/bin/af doctor",
+            )),
+        }
+    }
+}
+
+// --- toolchain / provider pins --------------------------------------------------------------
+
+/// What a pinned executable looks like now: `Err(why)` when gone or not
+/// executable, `Ok(true)` when its bytes still match the pin.
+fn pin_state(pin: &Value) -> Result<bool, String> {
+    let path = pin["path"].as_str().unwrap_or("");
+    let meta = std::fs::metadata(path).map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        return Err(format!("{path} is not an executable file"));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(af_install::fsutil::sha256_hex(&bytes) == pin["sha256"].as_str().unwrap_or(""))
+}
+
+fn toolchain_checks(record: &KitRecord, out: &mut Vec<Check>) {
+    let toolchain = record.value["toolchain"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    if toolchain.get("git").is_none_or(Value::is_null) {
+        out.push(check(
+            "toolchain.pin",
+            Warning,
+            "git",
+            "git is not pinned in kit.json (stack detection and verify need it)",
+            "af install",
+        ));
+    }
+    for (name, pin) in &toolchain {
+        if pin.is_null() {
+            continue;
+        }
+        match pin_state(pin) {
+            Err(why) => out.push(check(
+                "toolchain.pin",
+                Warning,
+                name.clone(),
+                format!("toolchain {name} pin is unusable: {why}"),
+                "af install",
+            )),
+            Ok(false) => out.push(check(
+                "toolchain.pin",
+                Info,
+                name.clone(),
+                format!(
+                    "toolchain {name} at {} changed since install (digest differs from the pin; observation only)",
+                    pin["path"].as_str().unwrap_or("")
+                ),
+                "af install",
+            )),
+            Ok(true) => {}
+        }
+    }
+    let providers = record.value["providers"]
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    for (name, pin) in &providers {
+        if pin.is_null() {
+            continue;
+        }
+        match pin_state(pin) {
+            Err(why) => out.push(check(
+                "toolchain.provider",
+                Warning,
+                name.clone(),
+                format!("provider CLI {name} pin is unusable: {why}"),
+                "af install",
+            )),
+            Ok(false) => out.push(check(
+                "toolchain.provider",
+                Warning,
+                name.clone(),
+                format!(
+                    "provider CLI {name} at {} drifted since install (digest differs from the pinned {}; C16)",
+                    pin["path"].as_str().unwrap_or(""),
+                    pin["version"].as_str().unwrap_or("version")
+                ),
+                "af install",
+            )),
+            Ok(true) => {}
+        }
+    }
+}
+
+// --- sandbox / reviewers --------------------------------------------------------------------
+
+fn sandbox_checks(backend: af_sandbox::Backend, out: &mut Vec<Check>) {
+    if !backend.is_available() {
+        let answer = backend
+            .abi()
+            .map_or_else(|| "none".to_owned(), |abi| abi.to_string());
+        out.push(check(
+            "sandbox.backend",
+            Warning,
+            "landlock",
+            format!(
+                "no Landlock sandbox backend (ABI ≥ {} needed, kernel answer: {answer}) — reviewers and verify cannot launch",
+                af_sandbox::REQUIRED_ABI
+            ),
+            "af sandbox probe",
+        ));
+    }
+}
+
+fn reviewer_checks(
+    record: &KitRecord,
+    profile: &Value,
+    backend: af_sandbox::Backend,
+    out: &mut Vec<Check>,
+) {
+    let pool = crate::review::available(record, profile, backend);
+    if pool.len() >= 2 {
+        return;
+    }
+    let (why, fix) = if backend.is_available() {
+        (
+            "pin the claude and codex CLIs",
+            "af install --toolchain claude=<path> --toolchain codex=<path>",
+        )
+    } else {
+        ("no Landlock sandbox backend", "af sandbox probe")
+    };
+    out.push(check(
+        "host.reviewers",
+        Warning,
+        "reviewers",
+        format!(
+            "reviewers available: {} of 2 required ({why}) — `done` is not reachable; the review node will block review_unavailable",
+            pool.len()
+        ),
+        fix,
+    ));
+}
+
+// --- pricing calendar (G-P17) ---------------------------------------------------------------
+
+/// Today's UTC date as days since 1970-01-01 (the calendar's only clock input).
+fn today() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| (d.as_secs() / 86_400) as i64)
+}
+
+/// The finding for a pinned model whose retirement date is `date`: retired
+/// on or before `today`, or within [`RETIREMENT_WINDOW_DAYS`].
+pub fn retirement(
+    model: &str,
+    date: &str,
+    today: i64,
+    pinned_by: &str,
+    fix: &str,
+) -> Option<Check> {
+    let day = af_host::usage::civil_days(date)?;
+    let left = day - today;
+    let message = if left <= 0 {
+        format!("model {model} ({pinned_by}) retired on {date}")
+    } else if left <= RETIREMENT_WINDOW_DAYS {
+        format!("model {model} ({pinned_by}) retires on {date} (in {left} days)")
+    } else {
+        return None;
+    };
+    Some(check("pricing.retirement", Warning, model, message, fix))
+}
+
+fn pricing_checks(
+    runs: &[(String, Vec<Record>)],
+    profile: Option<&Value>,
+    today: i64,
+    out: &mut Vec<Check>,
+) -> Result<(), String> {
+    let pricing = crate::host::pricing().map_err(|(e, _)| e)?;
+    let mut pinned: Vec<(String, String, String)> = Vec::new();
+    for (run, records) in runs {
+        for r in records {
+            if let Payload::RunCreated(created) = &r.payload {
+                for p in &created.providers {
+                    pinned.push((
+                        p.model.clone(),
+                        format!("{} of run {run}", p.role),
+                        format!(
+                            "af abort --run {run}, then af start --model {}=<another model>",
+                            p.role
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(profile) = profile {
+        for rule in crate::review::rules(profile) {
+            for c in rule.candidates {
+                if let Some(model) = c.model {
+                    pinned.push((
+                        model,
+                        "a reviewer candidate of the next start".to_owned(),
+                        "af stack check".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    for (model, by, fix) in pinned {
+        let Some(date) = pricing
+            .models
+            .get(&model)
+            .and_then(|p| p.retirement_date.as_deref())
+        else {
+            continue;
+        };
+        out.extend(retirement(&model, date, today, &by, &fix));
+    }
+    Ok(())
+}
+
+// --- declarations (single resolvers) --------------------------------------------------------
+
+fn stack_fix(code: &str) -> &'static str {
+    match code {
+        "ambiguous_stacks" => "af stack confirm --from-detect --select <profile>[:<root>]",
+        "git_unavailable" => "af install",
+        _ => "af stack check",
+    }
+}
+
+fn banner_check(code: &str, text: &str) -> Check {
+    let (severity, fix) = match code {
+        "W-P2" => (Warning, "af stack confirm --from-detect"),
+        "W-P1" => (Info, "af stack confirm --from-detect"),
+        _ => (Info, "af stack list"),
+    };
+    check(
+        "stack.banner",
+        severity,
+        code,
+        format!("next start: {code} {text}"),
+        fix,
+    )
+}
+
+/// The stack rows; returns the next start's pins when it would pin.
+fn stack_checks(
+    layout: &Layout,
+    tool: &Path,
+    out: &mut Vec<Check>,
+) -> Option<crate::start::StackPins> {
+    let (report, pins) = match crate::stack_staging::check_at(&layout.leader, &layout.common, tool)
+    {
+        Ok(r) => r,
+        Err((message, 2)) => {
+            out.push(check(
+                "stack.declaration",
+                Warning,
+                "declaration",
+                format!("the next start would refuse: {message}"),
+                "af stack check",
+            ));
+            return None;
+        }
+        Err((message, _)) => {
+            out.push(failed("stack", &message));
+            return None;
+        }
+    };
+    for e in report["errors"].as_array().into_iter().flatten() {
+        let code = e["code"].as_str().unwrap_or("declaration");
+        out.push(check(
+            "stack.declaration",
+            Warning,
+            code,
+            format!(
+                "the next start would refuse ({code}): {}",
+                e["message"].as_str().unwrap_or("")
+            ),
+            stack_fix(code),
+        ));
+    }
+    for b in report["warnings"].as_array().into_iter().flatten() {
+        out.push(banner_check(
+            b["code"].as_str().unwrap_or(""),
+            b["text"].as_str().unwrap_or(""),
+        ));
+    }
+    pins
+}
+
+fn skill_checks(out: &mut Vec<Check>) -> Option<(String, serde_json::Map<String, Value>)> {
+    let (report, placements) = match crate::skill_cmd::check_report(None) {
+        Ok(r) => r,
+        Err((message, 2)) => {
+            out.push(check(
+                "skill.declaration",
+                Warning,
+                "declaration",
+                format!("the next start would refuse: {message}"),
+                "af skill check",
+            ));
+            return None;
+        }
+        Err((message, _)) => {
+            out.push(failed("skill", &message));
+            return None;
+        }
+    };
+    for (key, id, severity) in [
+        ("errors", "skill.declaration", Warning),
+        ("warnings", "skill.warning", Info),
+    ] {
+        for f in report[key].as_array().into_iter().flatten() {
+            let code = f["code"].as_str().unwrap_or("");
+            out.push(check(
+                id,
+                severity,
+                code,
+                format!("next start: {code} {}", f["message"].as_str().unwrap_or("")),
+                "af skill check",
+            ));
+        }
+    }
+    let composition = report["composition"].as_str()?.to_owned();
+    Some((composition, placements))
+}
+
+/// Per node, the `(name, sha256)` sequence of non-empty placements.
+fn placed_names(
+    placements: &serde_json::Map<String, Value>,
+) -> BTreeMap<String, Vec<(String, String)>> {
+    placements
+        .iter()
+        .filter_map(|(node, list)| {
+            let names: Vec<(String, String)> = list
+                .as_array()?
+                .iter()
+                .filter_map(|p| Some((p[0].as_str()?.to_owned(), p[1].as_str()?.to_owned())))
+                .collect();
+            (!names.is_empty()).then(|| (node.clone(), names))
+        })
+        .collect()
+}
+
+fn run_pin_checks(
+    runs: &[(String, Vec<Record>)],
+    stacks: Option<&crate::start::StackPins>,
+    skills: Option<&(String, serde_json::Map<String, Value>)>,
+    out: &mut Vec<Check>,
+) {
+    for (run, records) in runs {
+        let Some(bundle) = records.iter().find_map(|r| match &r.payload {
+            Payload::BundlePinned(b) => Some(b),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if let Some(pins) = stacks
+            && bundle.profile.effective_digest != pins.effective_digest
+        {
+            out.push(check(
+                "stack.run_pin",
+                Info,
+                run.clone(),
+                format!(
+                    "run {run} pinned a stack declaration the next start would not pin (pins never change: it keeps its own; new runs pin the current one)"
+                ),
+                format!("af stack list --run {run}"),
+            ));
+        }
+        if let Some((composition, placements)) = skills {
+            let key = format!("{}@{}", bundle.graph.id, bundle.graph.version);
+            let pinned: serde_json::Map<String, Value> = bundle
+                .skills_placements
+                .iter()
+                .map(|(node, list)| {
+                    (
+                        node.clone(),
+                        Value::Array(list.iter().map(|(n, sha, _, _)| json!([n, sha])).collect()),
+                    )
+                })
+                .collect();
+            if key == *composition && placed_names(&pinned) != placed_names(placements) {
+                out.push(check(
+                    "skill.run_pin",
+                    Info,
+                    run.clone(),
+                    format!(
+                        "run {run} pinned node skills the next start would not pin (pins never change: it keeps its own; new runs pin the current set)"
+                    ),
+                    format!("af skill list --run {run}"),
+                ));
+            }
+        }
+    }
+}
+
+fn failed(what: &str, why: &str) -> Check {
+    check(
+        "doctor.check",
+        Warning,
+        what,
+        format!("the {what} check could not be evaluated: {why}"),
+        "af doctor",
+    )
+}
+
+// --- entry ----------------------------------------------------------------------------------
+
+/// The active runs with a clean ledger, by id.
+fn active_runs(layout: &Layout) -> Vec<(String, Vec<Record>)> {
+    let mut runs: Vec<(String, Vec<Record>)> = crate::runsel::all(&layout.leader, &layout.common)
+        .into_iter()
+        .filter(|v| v.active)
+        .filter_map(|v| Some((v.run, v.records?)))
+        .filter(|(_, records)| !crate::runsel::ended(records))
+        .collect();
+    runs.sort_by(|a, b| a.0.cmp(&b.0));
+    runs
+}
+
+pub fn run() -> Outcome {
+    let cwd = crate::cwd()?;
+    let common = af_git::common_dir(&cwd)
+        .map_err(|_| ("doctor: not inside a git repository".to_owned(), 2))?;
+    let leader = af_install::target::leader_of(&common).ok_or_else(|| {
+        (
+            "doctor: the repository has no leader checkout (a bare or separate git dir)".to_owned(),
+            2,
+        )
+    })?;
+    let layout = Layout::new(&leader, &common);
+    let record = match af_install::kitjson::read(&layout) {
+        Installed::Present(record) => Some(record),
+        Installed::Missing => None,
+        Installed::Damaged(why) => {
+            return Err((
+                format!(
+                    "doctor: the installation could not be verified: {why} (repair with `af install --recover`)"
+                ),
+                2,
+            ));
+        }
+    };
+    let c = crate::conformance::embedded().map_err(|e| (format!("doctor: {e}"), 1))?;
+    let registered = record.as_ref().map(registered_hosts).unwrap_or_default();
+    let mut checks = Vec::new();
+    let mut hosts = Vec::new();
+    for host in af_host::KNOWN_HOSTS {
+        let (view, found) =
+            crate::conformance::host_view(&c, host, registered.iter().any(|h| h == host.name()));
+        hosts.push(view);
+        checks.extend(found.into_iter().map(|(id, subject, message)| Check {
+            id,
+            severity: Warning,
+            subject,
+            message,
+            fix: None,
+        }));
+    }
+    residue_checks(&leader, &mut checks);
+    let Some(record) = record else {
+        checks.push(check(
+            "kit.installed",
+            Warning,
+            "kit",
+            "agent-flow is not installed in this repository (`af install`)",
+            "af install",
+        ));
+        let (body, code) = body(false, hosts, checks);
+        return Ok((line(&body), code));
+    };
+    kit_checks(&layout, &record, &mut checks);
+    host_checks(&layout, &record, &mut checks);
+    toolchain_checks(&record, &mut checks);
+    let backend = crate::review::backend();
+    sandbox_checks(backend, &mut checks);
+    let runs = active_runs(&layout);
+    let pins = record
+        .toolchain_path("git")
+        .and_then(|tool| stack_checks(&layout, &tool, &mut checks));
+    let profile = pins
+        .as_ref()
+        .and_then(|p| p.pinned.first())
+        .map(|p| p.profile().clone());
+    if let Some(profile) = &profile {
+        reviewer_checks(&record, profile, backend, &mut checks);
+    }
+    let skills = skill_checks(&mut checks);
+    run_pin_checks(&runs, pins.as_ref(), skills.as_ref(), &mut checks);
+    if let Err(why) = pricing_checks(&runs, profile.as_ref(), today(), &mut checks) {
+        checks.push(failed("pricing", &why));
+    }
+    let (body, code) = body(true, hosts, checks);
+    Ok((line(&body), code))
+}
+
+// --- v1 residue (§32.x feat/1b-uninstall-v1) ------------------------------------------------
+
+/// `v1.residue`: what `af_install::v1::scan` reads (read only). A
+/// registration entry is a warning — `af install` refuses while it is there;
+/// file residue and an uninspectable file are info (install does not refuse).
+fn residue_checks(leader: &Path, out: &mut Vec<Check>) {
+    let scan = af_install::v1::scan(leader);
+    for entry in &scan.entries {
+        let (message, fix) = if entry.exact {
+            (
+                format!("v1 hook registration left behind: {}", entry.line()),
+                "af install --remove-v1-registrations".to_owned(),
+            )
+        } else {
+            (
+                format!(
+                    "v1-looking hook registration (not an exact v1 entry of this checkout): {}",
+                    entry.line()
+                ),
+                format!("remove the entry from {} yourself", entry.file),
+            )
+        };
+        out.push(check("v1.residue", Warning, entry.file, message, fix));
+    }
+    for (path, why) in &scan.files {
+        out.push(check(
+            "v1.residue",
+            Info,
+            path.as_str(),
+            format!("v1 residue: {path} ({why})"),
+            format!("remove {path} yourself once v1 is gone"),
+        ));
+    }
+    for (file, why) in &scan.uninspectable {
+        out.push(check(
+            "v1.residue",
+            Info,
+            file.as_str(),
+            format!("{file} cannot be inspected for v1 residue ({why})"),
+            format!("make {file} a regular JSON file"),
+        ));
+    }
+}
+
+fn line(value: &Value) -> String {
+    format!("{}\n", serde_json::to_string(value).expect("serialises"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_retirement_window_is_thirty_days_and_inclusive() {
+        let today = af_host::usage::civil_days("2026-10-29").unwrap();
+        let at = |date: &str| retirement("m", date, today, "worker of run r", "fix");
+        assert!(
+            at("2026-11-29").is_none(),
+            "31 days ahead is outside the window"
+        );
+        let edge = at("2026-11-28").expect("30 days ahead warns");
+        assert_eq!(
+            edge.message,
+            "model m (worker of run r) retires on 2026-11-28 (in 30 days)"
+        );
+        assert_eq!(
+            (edge.id, edge.severity, edge.subject.as_str()),
+            ("pricing.retirement", Warning, "m")
+        );
+        assert!(at("2026-10-30").unwrap().message.ends_with("(in 1 days)"));
+        assert_eq!(
+            at("2026-10-29").unwrap().message,
+            "model m (worker of run r) retired on 2026-10-29"
+        );
+        assert!(at("2025-01-01").unwrap().message.contains("retired on"));
+        assert!(at("not-a-date").is_none());
+    }
+
+    #[test]
+    fn rows_are_sorted_deduplicated_and_rc_follows_warnings() {
+        let rows = vec![
+            check("toolchain.pin", Info, "git", "b", "af install"),
+            check("kit.asset", Info, "z", "m", "af install --force-managed"),
+            check("kit.asset", Info, "a", "m", "af install --force-managed"),
+            check("kit.asset", Info, "a", "m", "af install --force-managed"),
+        ];
+        let (body, code) = body(true, vec![], rows.clone());
+        assert_eq!(code, 0);
+        let ids: Vec<(&str, &str)> = body["doctor"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| (c["id"].as_str().unwrap(), c["subject"].as_str().unwrap()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                ("kit.asset", "a"),
+                ("kit.asset", "z"),
+                ("toolchain.pin", "git")
+            ]
+        );
+        assert_eq!(body["doctor"]["summary"], json!({"warning": 0, "info": 3}));
+        let mut warned = rows;
+        warned.push(check(
+            "kit.binary",
+            Warning,
+            "kit",
+            "w",
+            "af install --replace-managed-binary",
+        ));
+        let (body, code) = super::body(true, vec![], warned);
+        assert_eq!(code, 1);
+        assert_eq!(body["doctor"]["warnings"], json!(["w"]));
+    }
+
+    #[test]
+    fn only_the_disagreement_banner_is_a_warning() {
+        assert_eq!(banner_check("W-P2", "t").severity, Warning);
+        for code in ["W-P1", "W-P3", "W-P5", "W-STAGED"] {
+            assert_eq!(banner_check(code, "t").severity, Info, "{code}");
+        }
+        assert_eq!(
+            stack_fix("ambiguous_stacks"),
+            "af stack confirm --from-detect --select <profile>[:<root>]"
+        );
+        assert_eq!(stack_fix("multi_stack"), "af stack check");
+    }
+
+    #[test]
+    fn every_registering_host_has_the_one_verifier() {
+        for host in ["claude", "codex", "omp", "pi"] {
+            assert!(verifier(host).is_some(), "{host}");
+        }
+        for host in ["generic", "other"] {
+            assert!(verifier(host).is_none(), "{host}");
+        }
+    }
+}

@@ -45,11 +45,11 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use af_core::ledger::{Record, sha256_hex};
-use af_core::record::{Payload, StackPin, VerifyResult};
+use af_core::record::{Payload, StackPin, VerifyNetwork, VerifyResult};
 use af_evidence::gate::{self, Observed, Outcome, Receipt};
 use af_evidence::{changed, env as venv, junit, relativize, spec};
 use af_install::kitjson::KitRecord;
-use af_sandbox::{Backend, Limits, SystemView, VerifyPaths};
+use af_sandbox::{Backend, Limits, Network, SystemView, VerifyPaths};
 use serde_json::{Map, Value, json};
 
 use crate::gitctl::{Ctl, Mode};
@@ -455,6 +455,8 @@ struct Gate {
     phase: String,
     execution: String,
     timeout_s: u64,
+    /// `network: required` (§9 G-P8; omitted or `none` = false).
+    network_required: bool,
 }
 
 struct StackProfile {
@@ -487,6 +489,16 @@ fn pinned_stacks(records: &[Record]) -> Vec<StackPin> {
             _ => None,
         })
         .unwrap_or_default()
+}
+
+/// Whether `start` pinned `verify_network: none_enforced` (§32.x
+/// feat/1b-network-gates): every `network: none` gate then runs isolated
+/// or not at all. Runs of earlier kits record `inherit`.
+fn none_enforced(records: &[Record]) -> bool {
+    records.iter().any(|r| {
+        matches!(&r.payload, Payload::RunCreated(c)
+            if c.verify_network == Some(VerifyNetwork::NoneEnforced))
+    })
 }
 
 /// Whether the run's `start` wrote profile copies into the bundle (PR 10+
@@ -567,6 +579,7 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
                     phase: g["phase"].as_str().unwrap_or("pre-commit").to_owned(),
                     execution: g["execution"].as_str().unwrap_or("local").to_owned(),
                     timeout_s: g["timeout_s"].as_u64().unwrap_or(DEFAULT_TIMEOUT_S),
+                    network_required: g["network"].as_str() == Some("required"),
                 })
                 .collect()
         })
@@ -929,6 +942,20 @@ impl Sandbox<'_> {
         read_dirs: Vec<PathBuf>,
         timeout_s: u64,
     ) -> Exec {
+        self.run_net(argv, cwd, env, read_dirs, timeout_s, Network::Inherit)
+    }
+
+    /// [`Sandbox::run`] with the child's network (§32.x feat/1b-network-gates:
+    /// only gate executions are isolated).
+    fn run_net(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        env: Vec<(String, String)>,
+        read_dirs: Vec<PathBuf>,
+        timeout_s: u64,
+        network: Network,
+    ) -> Exec {
         if !self.backend.is_available() {
             return Exec::Unavailable("sandbox_unavailable".into());
         }
@@ -941,6 +968,7 @@ impl Sandbox<'_> {
         let mut profile = af_sandbox::verify_profile(&paths, &self.view);
         profile.cwd = cwd.to_path_buf();
         profile.inherit_env = false;
+        profile.network = network;
         for (k, v) in env {
             profile.env.retain(|(key, _)| *key != k);
             profile.env.push((k, v));
@@ -1590,6 +1618,28 @@ struct Ctx<'a> {
     toolchain_unreadable: bool,
     /// A JVM stack's `AF_VERIFY_GRADLE_BUILD_DIR` (Gradle test results).
     gradle_build: Option<PathBuf>,
+    /// The run pinned `none_enforced` (§32.x feat/1b-network-gates).
+    enforced: bool,
+    /// This stack's verify-time isolation probe (`None`: not probed).
+    net_probe: Option<bool>,
+}
+
+/// The network a gate runs with, or why it cannot run (§32.x
+/// feat/1b-network-gates): a `required` gate and every gate of an `inherit`
+/// run inherit; a `none` gate of a `none_enforced` run is isolated when the
+/// probe found isolation available, and does not run otherwise.
+fn gate_network(
+    network_required: bool,
+    enforced: bool,
+    probe: Option<bool>,
+) -> Result<Network, &'static str> {
+    if network_required || !enforced {
+        return Ok(Network::Inherit);
+    }
+    match probe {
+        Some(true) => Ok(Network::Isolated),
+        _ => Err(gate::NETWORK_UNAVAILABLE),
+    }
 }
 
 fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> GateRun {
@@ -1601,6 +1651,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         "execution": g.execution, "cwd": rel_of(&cx.stack.pin.root), "junit_source": null,
         "exit_code": null, "signal": null, "timed_out": false, "tests": null, "cases": [],
         "stdout": "", "stderr": "",
+        "network": if g.network_required { "required" } else { "none" }, "network_effective": null,
     });
     let unavailable = |mut receipt: Value, reason: &str| {
         receipt["outcome"] = json!("unavailable");
@@ -1671,13 +1722,23 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     let mut argv: Vec<OsString> = vec![resolved.program.into_os_string()];
     argv.extend(g.argv[1..].iter().map(OsString::from));
     receipt["env_keys"] = json!(env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
+    let network = match gate_network(g.network_required, cx.enforced, cx.net_probe) {
+        Ok(network) => network,
+        Err(reason) => return unavailable(receipt, reason),
+    };
     let o = match cx
         .sb
-        .run(&argv, &cwd, env, cx.read_dirs.clone(), g.timeout_s)
+        .run_net(&argv, &cwd, env, cx.read_dirs.clone(), g.timeout_s, network)
     {
         Exec::Unavailable(reason) => return unavailable(receipt, &reason),
         Exec::Ran(o) => o,
     };
+    if o.spawn_errno != Some(af_sandbox::ISOLATION_FAILED_ERRNO) {
+        receipt["network_effective"] = json!(match network {
+            Network::Isolated => "none_enforced",
+            Network::Inherit => "inherit",
+        });
+    }
     // The gate's own JUnit file, then (a Gradle test gate) the Gradle
     // `test-results` files (§32.x feat/1b-stack-verify).
     let own = fs::read(&junit_path)
@@ -1770,6 +1831,9 @@ struct Job<'a> {
     /// Where a declared RO dependency cache may not live, and what it may
     /// not contain (§32.x).
     ro_refuse: RoRefuse,
+    /// `run.created.verify_network: none_enforced` (§32.x
+    /// feat/1b-network-gates).
+    enforced: bool,
 }
 
 /// A verify result that never reached the gates, for one stack.
@@ -1781,7 +1845,8 @@ fn early(job: &Job<'_>, stack: &StackProfile, result: &'static str, reason: &str
         receipt: json!({"sha": job.sha, "stack_id": stack.pin.id, "root": rel_of(&stack.pin.root),
                         "provision_root": rel_of(&stack.pin.provision_root),
                         "provisioning": null, "env_keys": [], "result": result, "reason": reason,
-                        "toolchain_probe": null, "toolchain_probes": [], "gates": []}),
+                        "toolchain_probe": null, "toolchain_probes": [], "network_probe": null,
+                        "gates": []}),
         tools_used: vec![],
     }
 }
@@ -1986,6 +2051,16 @@ fn run_stack(
         probes = out;
         toolchain_unreadable = failed;
     }
+    // The verify-time isolation probe (§32.x feat/1b-network-gates): once
+    // per stack of a `none_enforced` run that has a `none` gate.
+    let net_probe = (job.enforced && stack.gates.iter().any(|g| !g.network_required))
+        .then(af_sandbox::network::probe);
+    let network_probe = match &net_probe {
+        None => Value::Null,
+        Some(Ok(())) => json!({"available": true, "errno": null}),
+        Some(Err(errno)) => json!({"available": false,
+            "errno": errno.map_or_else(|| "child_failed".to_owned(), af_sandbox::errno_name)}),
+    };
     let cx = Ctx {
         sb: &sb,
         stack,
@@ -1996,6 +2071,8 @@ fn run_stack(
         read_dirs,
         toolchain_unreadable,
         gradle_build,
+        enforced: job.enforced,
+        net_probe: net_probe.as_ref().map(Result::is_ok),
     };
     let gates: Vec<GateRun> = stack
         .gates
@@ -2030,6 +2107,7 @@ fn run_stack(
         "provision_root": rel_of(&stack.pin.provision_root),
         "provisioning": prov.receipt, "env_keys": env_keys, "tree_hash": after,
         "toolchain_probe": probe_receipt, "toolchain_probes": probes,
+        "network_probe": network_probe,
         "result": result, "reason": reason,
         "gates": gates.iter().map(|g| {
             let mut r = g.receipt.clone();
@@ -2415,6 +2493,7 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         inherited: &inherited,
         inherited_path: &inherited_path,
         ro_refuse,
+        enforced: none_enforced(&read_locked(cx.dir, cx.run)?),
     };
     // Provisioning groups (§32.x feat/1b-stack-verify): the stacks of one
     // `provision_root`, in the order of their first member.
@@ -3025,4 +3104,33 @@ fn spec_facts(
             )
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// §32.x feat/1b-network-gates: the effective network of a gate.
+    #[test]
+    fn a_none_gate_of_an_enforced_run_is_isolated_or_does_not_run() {
+        let unavailable = Err(gate::NETWORK_UNAVAILABLE);
+        // (network_required, enforced, probe) -> network
+        let table = [
+            (false, true, Some(true), Ok(Network::Isolated)),
+            (false, true, Some(false), unavailable),
+            (false, true, None, unavailable),
+            (false, false, None, Ok(Network::Inherit)),
+            (false, false, Some(true), Ok(Network::Inherit)),
+            (true, true, Some(true), Ok(Network::Inherit)),
+            (true, true, Some(false), Ok(Network::Inherit)),
+            (true, false, None, Ok(Network::Inherit)),
+        ];
+        for (required, enforced, probe, want) in table {
+            assert_eq!(
+                gate_network(required, enforced, probe),
+                want,
+                "{required} {enforced} {probe:?}"
+            );
+        }
+    }
 }

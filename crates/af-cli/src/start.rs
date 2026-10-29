@@ -2573,12 +2573,18 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                 .collect()
         })
         .unwrap_or_default();
-    let registered = hosts.iter().any(|h| h == "claude");
-    let recorded = if registered {
-        af_host::Host::Claude
-    } else {
-        af_host::Host::Generic
-    };
+    // §32.x feat/1b-codex-omp-adapters: the observed session host when it is
+    // registered, else the first registered host (enum order), else generic.
+    let registered_hosts: Vec<af_host::Host> = af_host::KNOWN_HOSTS
+        .into_iter()
+        .filter(|h| hosts.iter().any(|n| n == h.name()))
+        .collect();
+    let observed_host = ctx.principal.host().and_then(af_host::Host::parse);
+    let recorded = observed_host
+        .filter(|h| registered_hosts.contains(h))
+        .or_else(|| registered_hosts.first().copied())
+        .unwrap_or(af_host::Host::Generic);
+    let registered = registered_hosts.contains(&recorded);
     // §32.x feat/1b-host-conformance: display only — the available roles, the
     // lowest of their conformance grades and the last verified host version.
     let (roles, grade, last_verified) = crate::conformance::host_compat(recorded);
@@ -2642,6 +2648,11 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             "effective_digest": effective_digest,
         },
     });
+    // §32.x feat/1b-network-gates: the run's verify network mode, pinned once.
+    let net_probe = af_sandbox::network::probe();
+    let net_errno = net_probe
+        .err()
+        .map(|errno| errno.map_or_else(|| "child_failed".to_owned(), af_sandbox::errno_name));
     let mut created = json!({
         "kit_version": VERSION,
         "render_format": RENDER_FORMAT,
@@ -2655,7 +2666,8 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "target_ref": format!("refs/heads/{target_name}"),
         "security_digest": measured.snapshot.security,
         "base_selected_by": base.selected_by,
-        "verify_network": "inherit",
+        "verify_network": if net_errno.is_none() { "none_enforced" } else { "inherit" },
+        "verify_network_probe": {"available": net_errno.is_none(), "errno": net_errno},
         "repo_id": repo_id,
     });
     if opts.no_approval {
@@ -2841,6 +2853,14 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "W-ENF",
         "격리 미보장(v1 경계 강도) — enforcement: none",
     ));
+    if let Some(errno) = &net_errno {
+        banners.push(banner(
+            "W-NET",
+            format!(
+                "verify 네트워크 미격리(inherit): 이 host는 network namespace를 만들 수 없음 ({errno}) — `network: none` gate도 host 네트워크로 돈다"
+            ),
+        ));
+    }
     if eval_status_is_candidate(&json!(eval_status_value(&genesis, &run))) {
         banners.push(banner(
             "W-EVAL",
