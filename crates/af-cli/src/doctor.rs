@@ -779,6 +779,7 @@ pub fn run() -> Outcome {
             fix: None,
         }));
     }
+    residue_checks(&leader, &mut checks);
     let Some(record) = record else {
         checks.push(check(
             "kit.installed",
@@ -813,6 +814,50 @@ pub fn run() -> Outcome {
     }
     let (body, code) = body(true, hosts, checks);
     Ok((line(&body), code))
+}
+
+// --- v1 residue (§32.x feat/1b-uninstall-v1) ------------------------------------------------
+
+/// `v1.residue`: what `af_install::v1::scan` reads (read only). A
+/// registration entry is a warning — `af install` refuses while it is there;
+/// file residue and an uninspectable file are info (install does not refuse).
+fn residue_checks(leader: &Path, out: &mut Vec<Check>) {
+    let scan = af_install::v1::scan(leader);
+    for entry in &scan.entries {
+        let (message, fix) = if entry.exact {
+            (
+                format!("v1 hook registration left behind: {}", entry.line()),
+                "af install --remove-v1-registrations".to_owned(),
+            )
+        } else {
+            (
+                format!(
+                    "v1-looking hook registration (not an exact v1 entry of this checkout): {}",
+                    entry.line()
+                ),
+                format!("remove the entry from {} yourself", entry.file),
+            )
+        };
+        out.push(check("v1.residue", Warning, entry.file, message, fix));
+    }
+    for (path, why) in &scan.files {
+        out.push(check(
+            "v1.residue",
+            Info,
+            path.as_str(),
+            format!("v1 residue: {path} ({why})"),
+            format!("remove {path} yourself once v1 is gone"),
+        ));
+    }
+    for (file, why) in &scan.uninspectable {
+        out.push(check(
+            "v1.residue",
+            Info,
+            file.as_str(),
+            format!("{file} cannot be inspected for v1 residue ({why})"),
+            format!("make {file} a regular JSON file"),
+        ));
+    }
 }
 
 fn line(value: &Value) -> String {

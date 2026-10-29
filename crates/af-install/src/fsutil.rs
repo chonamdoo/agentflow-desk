@@ -438,6 +438,40 @@ impl Root {
         Ok(removed)
     }
 
+    /// Remove the directory `rel` and everything below it (absent = done).
+    /// Directories are walked without following symlinks: a symlink or file
+    /// entry is unlinked as itself, never through. `rel` itself must be a
+    /// real directory below real directories.
+    pub fn remove_tree(&self, rel: &Path) -> io::Result<()> {
+        match fs::symlink_metadata(self.path.join(rel)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
+            Ok(m) if !m.is_dir() => return Err(symlinked(&self.path.join(rel))),
+            Ok(_) => {}
+        }
+        if let Some(bad) = unsafe_component(&self.path, rel) {
+            return Err(symlinked(&bad));
+        }
+        let mut names: Vec<(String, bool)> = Vec::new();
+        for entry in fs::read_dir(self.path.join(rel))? {
+            let entry = entry?;
+            names.push((
+                entry.file_name().to_string_lossy().into_owned(),
+                entry.file_type()?.is_dir(),
+            ));
+        }
+        names.sort();
+        for (name, dir) in names {
+            let child = rel.join(&name);
+            if dir {
+                self.remove_tree(&child)?;
+            } else {
+                self.remove(&child)?;
+            }
+        }
+        self.remove_empty_dir(rel)
+    }
+
     /// Move `from` to `to` (both below this root; `to`'s parent is created).
     pub fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         let (from_parent, from_name) = name_of(from)?;

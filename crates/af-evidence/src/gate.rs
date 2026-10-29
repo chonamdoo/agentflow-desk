@@ -10,6 +10,9 @@
 //! `fail`; exit 0 otherwise is `green`. A gate that is not a test gate and
 //! wrote no JUnit (`NotRequired`, a build) is judged by its exit code alone.
 //!
+//! A `network: none` gate whose child could not enter its network namespace
+//! is `unavailable(network_isolation_unavailable)` (§32.x).
+//!
 //! The stack: a required `unavailable` blocks (`gate_unavailable`); any
 //! `error` — optional gates included, a timed-out gate is never green —
 //! makes the result `error`; a required `fail` makes it `fail`; otherwise
@@ -67,9 +70,22 @@ pub enum Receipt {
 /// Exec failures that mean "could not start" (§9 `unavailable`).
 pub const EXEC_UNAVAILABLE: [&str; 5] = ["ENOENT", "EACCES", "ENOEXEC", "ENOTDIR", "ELOOP"];
 
+/// The symbolic spawn error of a child that could not enter its network
+/// namespace (`af_sandbox::errno_name(ISOLATION_FAILED_ERRNO)`).
+pub const ISOLATION_FAILED: &str = "network_isolation_failed";
+
+/// The gate reason when a `network: none` gate cannot be isolated (§32.x
+/// feat/1b-network-gates).
+pub const NETWORK_UNAVAILABLE: &str = "network_isolation_unavailable";
+
 /// The outcome of one gate and its reason.
 pub fn classify(o: &Observed) -> (Outcome, String) {
     if let Some(errno) = &o.spawn_error {
+        if errno == ISOLATION_FAILED {
+            // §32.x feat/1b-network-gates: the gate could not get its own
+            // network namespace and did not run — never run with the host's.
+            return (Outcome::Unavailable, NETWORK_UNAVAILABLE.to_owned());
+        }
         if EXEC_UNAVAILABLE.contains(&errno.as_str()) {
             return (
                 Outcome::Unavailable,
@@ -132,6 +148,22 @@ mod tests {
             exit_code: Some(code),
             ..Observed::default()
         }
+    }
+
+    #[test]
+    fn a_gate_that_could_not_be_isolated_is_unavailable_not_red() {
+        let o = Observed {
+            spawn_error: Some(ISOLATION_FAILED.into()),
+            ..Observed::default()
+        };
+        assert_eq!(
+            classify(&o),
+            (Outcome::Unavailable, NETWORK_UNAVAILABLE.to_owned())
+        );
+        assert_eq!(
+            aggregate(&[(true, Outcome::Unavailable), (true, Outcome::Green)]),
+            (Outcome::Unavailable, Some("gate_unavailable"))
+        );
     }
 
     #[test]

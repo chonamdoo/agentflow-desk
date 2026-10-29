@@ -9,7 +9,7 @@
 
 use af_core::policy::{
     AttemptLimits, DecisionLimits, Limits, ModelPolicy, PolicyFallback, ProviderRetry,
-    RenderLimits, VerifyLimits,
+    RenderLimits, Subagents, VerifyLimits,
 };
 use serde_json::Value as J;
 
@@ -35,6 +35,7 @@ pub const POLICY_KEYS: &[&str] = &[
     "stale_lock_min_age_s",
     "model",
     "decisions",
+    "subagents",
 ];
 
 const ENVELOPE_ONLY: &[&str] = &[
@@ -90,6 +91,8 @@ pub fn kit_defaults() -> Limits {
             max_open: 2,
             max_total: 8,
         }),
+        // G-P21 (§31 잠정): the current entry rule.
+        subagents: Some(Subagents::ReadOnly),
     }
 }
 
@@ -198,6 +201,9 @@ fn policy_key(cx: &Cx, key: &str, node: &Node, path: &str) -> R<()> {
             for key in ["max_open", "max_total"] {
                 bounded(cx, o.req(cx, key)?, &o.at(key), &format!("decisions.{key}"))?;
             }
+        }
+        "subagents" => {
+            one_of(cx, node, path, &["on", "read_only", "off"])?;
         }
         "model" => {
             let o = obj(cx, node, path, &["fallback"])?;

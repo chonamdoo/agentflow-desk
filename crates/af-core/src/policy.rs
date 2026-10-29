@@ -45,6 +45,31 @@ pub struct Limits {
     /// §35 decision channel is off for the run (1a runs replay unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decisions: Option<DecisionLimits>,
+    /// G-P21 (§32.x feat/1b-observability 4): what the render says about
+    /// subagents. Absent (a 1a pin) reads as `read_only` — the same bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Subagents>,
+}
+
+/// `policy.subagents` (G-P21, §31: kit default `read_only`). Stage 1 has no
+/// means to enforce it in a host session: it is advisory there.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Subagents {
+    On,
+    #[default]
+    ReadOnly,
+    Off,
+}
+
+impl Subagents {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::ReadOnly => "read_only",
+            Self::Off => "off",
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

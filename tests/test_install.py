@@ -517,7 +517,7 @@ def test_install_help_writes_nothing_and_unknown_args_are_rejected(af_bin: Path,
         assert result.stdout.startswith("usage: af install")
         assert ih.tree_state(leader) == before
     for args in (("--bogus",), ("--profile",), ("--hosts",), ("--hosts", "vim"), ("--toolchain", "git"),
-                 ("--toolchain", "git=relative/git"), ("extra",), ("--remove-v1-registrations",),
+                 ("--toolchain", "git=relative/git"), ("extra",), ("--registration",),
                  ("--restore-backup",)):
         result = ih.install(af_bin, leader, home, *args)
         assert result.returncode == 2, (args, result.stdout)

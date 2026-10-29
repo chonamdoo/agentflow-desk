@@ -30,7 +30,7 @@ IDS = {
     "kit.installed", "kit.moved", "kit.binary", "kit.stale_origin", "kit.records", "kit.links", "kit.asset",
     "host.registration", "host.trust", "host.grade", "host.stale_row", "host.reviewers", "sandbox.backend",
     "toolchain.pin", "toolchain.provider", "pricing.retirement", "stack.declaration", "stack.banner",
-    "stack.run_pin", "skill.declaration", "skill.warning", "skill.run_pin", "doctor.check",
+    "stack.run_pin", "skill.declaration", "skill.warning", "skill.run_pin", "doctor.check", "v1.residue",
 }
 NO_FIX = {"host.grade", "host.stale_row"}
 PY = {"pyproject.toml": "[project]\nname = \"x\"\n"}
@@ -346,3 +346,39 @@ def test_doctor_checks_every_host_registration_with_one_rule(af_bin: Path, tmp_p
     ih.ok_install(af_bin, rp.leader, rp.home, "--hosts", host)
     _, body, _ = _doctor(af_bin, rp.leader, rp.home)
     assert not _rows(body, "host.registration")
+
+
+def test_doctor_reports_v1_registration_residue_read_only(af_bin: Path, tmp_path: Path):
+    """원장 #197 — 유지(v1 등록 파일 집합을 늘리지 않고 읽기만) — 설계 §32.x `feat/1b-uninstall-v1` `v1.residue`: `af_install::v1::scan`의 결과 — 정확 일치 v1 항목은 warning + `af install --remove-v1-registrations`(install이 거부하므로), 정확하지 않은 항목도 warning(사람이 지움), 파일 잔재는 info; v2가 생성한 `.omp` extension은 잔재가 아니다; doctor는 쓰지 않는다."""
+    import shlex
+    leader = ih.make_repo(tmp_path / "leader")
+    home = tmp_path / "home"
+    home.mkdir()
+    root = leader.resolve()
+    exact = (f"{shlex.quote(str(root / '.agent-flow/bin/agent-flow-hook'))} "
+             f"{shlex.quote(str(root / '.agent-flow/scripts/hooks/guard-host-worktree.sh'))}")
+    other = "/elsewhere/.agent-flow/bin/agent-flow-hook /elsewhere/.agent-flow/scripts/hooks/x.sh"
+    settings = leader / ".claude" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [
+        {"type": "command", "command": exact}, {"type": "command", "command": other},
+        {"type": "command", "command": "./custom.sh"}]}]}}))
+    ext = leader / ".omp" / "extensions" / "agent-flow-hooks.ts"
+    ext.parent.mkdir(parents=True)
+    ext.write_text("export default function agentFlowHooks(pi) {}\n")
+    before = ih.tree_state(tmp_path)
+    code, body, _ = _doctor(af_bin, leader, home)
+    assert ih.tree_state(tmp_path) == before
+    rows = {(c["severity"], c["fix"]) for c in _rows(body, "v1.residue") if c["subject"] == ".claude/settings.json"}
+    assert rows == {("warning", "af install --remove-v1-registrations"),
+                    ("warning", "remove the entry from .claude/settings.json yourself")}, body["checks"]
+    [omp] = [c for c in _rows(body, "v1.residue") if c["subject"] == ".omp/extensions/agent-flow-hooks.ts"]
+    assert omp["severity"] == "info"
+    assert code == 1
+    settings.unlink()
+    ext.unlink()
+    ih.ok_install(af_bin, leader, home, "--hosts", "claude,omp")
+    _, body, _ = _doctor(af_bin, leader, home)
+    assert not _rows(body, "v1.residue"), "v2's own OMP extension read as v1 residue"
+    again = ih.ok_install(af_bin, leader, home, "--hosts", "claude,omp")
+    assert "v1 residue" not in again.stdout

@@ -1,4 +1,4 @@
-"""Profile gate mappings: phase values and the seven gate keys (#130·#132·#325, design §9)."""
+"""Profile gate mappings: phase values and the gate keys (#130·#132·#325, design §9; 1b `network` §32.x)."""
 
 from __future__ import annotations
 
@@ -56,6 +56,21 @@ def test_gate_execution_and_ci_check_are_closed(af_bin, tmp_path: Path):
     for lines, expected in cases.items():
         path = dh.write(tmp_path / "probe.yaml", _profile_with_gate(lines))
         assert expected in dh.refused(dh.check(af_bin, "profile", path)), lines
+
+
+def test_gate_network_is_a_closed_declaration(af_bin, tmp_path: Path):
+    """원장 #325 — 유지(키 집합에 1b 키 `network`만 추가) · #130 결(값 검사) — 설계 §9 G-P8·§32.x `feat/1b-network-gates`: `gates[].network`는 닫힌 `none|required`이고 `null`·빈 문자열·그 밖 값은 위치 진단으로 거부한다(오타가 조용히 기본값이 되지 않는다). 선언한 값은 정규형에 남고, 생략은 `none`이지만 정규형에 쓰지 않는다(기존 profile의 정규형·digest 불변). 키 오타(`networks`)는 unknown key."""
+    for value in ("none", "required"):
+        assert _gates(af_bin, tmp_path, f"    network: {value}\n")[0]["network"] == value
+    assert "network" not in _gates(af_bin, tmp_path, "")[0]
+    for value in ("null", "''", "inherit", "deny", "None", "true", "[none]"):
+        path = dh.write(tmp_path / "probe.yaml", _profile_with_gate(f"    network: {value}\n"))
+        message = dh.refused(dh.check(af_bin, "profile", path))
+        assert message.startswith(f"{path}:5: gates[0] (probe:verify).network: "), (value, message)
+        assert "must be one of none, required" in message, (value, message)
+    path = dh.write(tmp_path / "probe.yaml", _profile_with_gate("    networks: none\n"))
+    message = dh.refused(dh.check(af_bin, "profile", path))
+    assert "gates[0] (probe:verify): unknown keys: " in message and message.endswith(": networks"), message
 
 
 @pytest.mark.parametrize("source", ["installed", "override", "variant"])
