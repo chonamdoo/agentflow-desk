@@ -442,6 +442,8 @@ FREE = {
     ("StackPin", "id"), ("StackPin", "profile"), ("StackPin", "root"), ("StackPin", "provision_root"),
     ("StackPin", "depends_on"),  # v2.10.12 §5
     ("SchemaError", "expected"), ("SchemaError", "path"),  # v2.10.14 §32.14 (plan.rejected key names)
+    ("SpecAssumption", "id"), ("SpecAssumption", "text"), ("SpecAssumption", "source"),
+    ("SpecBaselined", "decision_sources"),  # 2026-10-29 §3·§5 entry-skill C0 trace
 }
 
 

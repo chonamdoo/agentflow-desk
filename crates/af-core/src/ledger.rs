@@ -363,6 +363,20 @@ mod tests {
                 "artifact_digest": "d", "items": items}),
             ));
         }
+        // the entry-skill C0 trace (2026-10-29): assumption id·text·source and decision sources
+        for trace in [
+            json!({"assumptions": [{"id": "A1", "text": secret, "source": "agent"}]}),
+            json!({"assumptions": [{"id": "A1", "text": ok, "source": "doc password=hunter2"}]}),
+            json!({"assumptions": [{"id": "password=hunter2", "text": ok, "source": "agent"}]}),
+            json!({"decision_sources": [ok, secret]}),
+        ] {
+            let mut payload = json!({"rev": 1, "cause": "initial", "artifact_path": "s",
+                "artifact_digest": "d", "items": [item(ok)]});
+            for (key, value) in trace.as_object().unwrap() {
+                payload[key] = value.clone();
+            }
+            cases.push(("spec.baselined", payload));
+        }
         for items in [
             json!([delta(secret, ok)]),
             json!([delta(ok, secret)]),

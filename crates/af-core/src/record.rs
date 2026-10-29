@@ -270,6 +270,21 @@ pub struct SpecBaselined {
     pub artifact_path: String,
     pub artifact_digest: String,
     pub items: Vec<SpecItem>,
+    /// Entry-skill C0 trace (§3 Spec revision, 2026-10-29): shown, never a
+    /// criterion or a gate input; absent when the artifact has no section.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<SpecAssumption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decision_sources: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SpecAssumption {
+    pub id: String,
+    pub text: String,
+    /// `user` | `agent` | `doc <ref>`.
+    pub source: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
