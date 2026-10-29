@@ -765,7 +765,7 @@ struct Submission {
     /// `(invocation, attempt, sha256, bytes)` of the handed render; `None`
     /// for a SessionStart that rendered nothing (the generation still counts).
     render: Option<(String, u64, String, u64)>,
-    /// `full` | `suffix` | `pointer` (§33.13).
+    /// `full` | `reasons_elided` | `suffix` | `pointer` (§33.13·§34 r1 7).
     scope: &'static str,
 }
 
@@ -915,8 +915,11 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
         None => false,
     });
     if !pending {
-        // Nothing to hand over (not a render state): the generation still rose.
-        return event_only();
+        // Nothing to hand over (not a render state): the generation still
+        // rose. A render that cannot be reproduced is still said (§34 r1 5).
+        let said = matches!(verdict, Verdict::Context(_));
+        let allow = event_only();
+        return if said { verdict } else { allow };
     }
     verdict
 }
@@ -977,8 +980,16 @@ fn owner_context(dir: &RunDir, common: &Path, run: &str, records: &[Record], ws:
     let Some(secret) = crate::lifecycle::secret(dir).filter(|_| emitted) else {
         return Verdict::Allow;
     };
-    let Ok(Some(bytes)) = crate::render_cmd::reconstruct(dir, run, records, &reserved.task) else {
-        return Verdict::Allow;
+    let root = common.join("agent-flow").join("runs").join(run);
+    let bytes = match crate::render_cmd::reconstruct(dir, run, records, &reserved.task, &root) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Verdict::Allow,
+        // Never a silent Allow (§34 r1 5): the session is told, nothing blocks.
+        Err(crate::render_cmd::Unreproducible) => {
+            let line = crate::render_cmd::UNREPRODUCIBLE;
+            let _ = writeln!(io::stderr().lock(), "{line}");
+            return Verdict::Context(format!("{line}\n"));
+        }
     };
     let token =
         af_core::token::attempt_token(&secret, &reserved.task, reserved.attempt, &reserved.nonce);
@@ -1014,9 +1025,11 @@ fn owner_context(dir: &RunDir, common: &Path, run: &str, records: &[Record], ws:
 
 /// The render as it fits the host's context limit (§33.13: Claude Code
 /// 2.1.312 replaces an `additionalContext` over 10,000 bytes by a file
-/// preview): the whole render when it fits; otherwise a pointer to the
-/// render file followed by the variable suffix in full; otherwise the
-/// pointer alone. The scope names which one was handed over.
+/// preview): the whole render when it fits; otherwise the whole render with
+/// the rework reasons' review bodies elided (their header and copy lines
+/// kept, §34 r1 7); otherwise a pointer to the render file followed by the
+/// (elided) variable suffix; otherwise the pointer alone. The scope names
+/// which one was handed over.
 fn bounded_render(
     bytes: &str,
     emitted: &af_core::record::RenderEmitted,
@@ -1026,10 +1039,32 @@ fn bounded_render(
     let max = af_host::caps::capabilities(Host::Claude)
         .and_then(|c| c.inject_render.max_bytes)
         .map_or(usize::MAX, |m| usize::try_from(m).unwrap_or(usize::MAX));
+    let path = common.join("agent-flow").join(&emitted.render_ref.path);
+    bounded(bytes, emitted, &path, reserve, max)
+}
+
+/// [`bounded_render`] against a byte limit `max`.
+fn bounded(
+    bytes: &str,
+    emitted: &af_core::record::RenderEmitted,
+    path: &Path,
+    reserve: usize,
+    max: usize,
+) -> (String, &'static str) {
     if bytes.len() + reserve <= max {
         return (bytes.to_owned(), "full");
     }
-    let path = common.join("agent-flow").join(&emitted.render_ref.path);
+    let split = usize::try_from(emitted.prefix_bytes)
+        .ok()
+        .filter(|n| bytes.is_char_boundary(*n))
+        .unwrap_or(bytes.len());
+    let (prefix, suffix) = bytes.split_at(split);
+    let elided = elide_reasons(suffix);
+    if let Some(short) = &elided
+        && prefix.len() + short.len() + reserve <= max
+    {
+        return (format!("{prefix}{short}"), "reasons_elided");
+    }
     let pointer = format!(
         "{RENDER_POINTER} {} {} {}>>>\n(This render exceeds the host's context limit: the stable rules and the \
          attached skills are in that file — read it in full before you work. The current state follows.)\n",
@@ -1037,16 +1072,44 @@ fn bounded_render(
         emitted.render_digest,
         bytes.len()
     );
-    let suffix = usize::try_from(emitted.prefix_bytes)
-        .ok()
-        .and_then(|n| bytes.get(n..))
-        .unwrap_or("");
-    let with_suffix = format!("{pointer}{suffix}");
+    let with_suffix = format!("{pointer}{}", elided.as_deref().unwrap_or(suffix));
     if with_suffix.len() + reserve <= max {
         (with_suffix, "suffix")
     } else {
         (pointer, "pointer")
     }
+}
+
+/// The line that stands for an elided review body (§34 r1 7).
+const REASONS_ELIDED: &str = "(the review text is in the copy named above — read it before you work; it is left out here to fit the host's context limit)";
+
+/// The variable suffix with every `<review-output>` block body replaced by
+/// one line, the header and its `copy:` line kept (`None`: nothing to
+/// elide). Block bodies are entity-escaped, so a line that starts with the
+/// tag or is the closing tag is the controller's own.
+fn elide_reasons(suffix: &str) -> Option<String> {
+    let mut out = String::with_capacity(suffix.len());
+    let mut lines = suffix.split_inclusive('\n');
+    let mut any = false;
+    while let Some(line) = lines.next() {
+        out.push_str(line);
+        if !line.starts_with("<review-output ") {
+            continue;
+        }
+        if let Some(copy) = lines.next() {
+            out.push_str(copy);
+        }
+        for rest in lines.by_ref() {
+            if rest.trim_end_matches('\n') == "</review-output>" {
+                out.push_str(REASONS_ELIDED);
+                out.push('\n');
+                out.push_str(rest);
+                break;
+            }
+        }
+        any = true;
+    }
+    any.then_some(out)
 }
 
 /// The recovery commands (`status`·`continue`·`run`·`start`·`abort`) never
@@ -1317,4 +1380,69 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
     }
     SUBMISSION.with(|s| s.borrow_mut().take());
     (out.stdout, out.exit_code)
+}
+
+#[cfg(test)]
+mod rework_tests {
+    use super::*;
+
+    fn emitted(prefix_bytes: usize) -> af_core::record::RenderEmitted {
+        serde_json::from_value(json!({
+            "invocation": "i6", "attempt": 2, "role": "worker", "render_digest": "d", "prefix_digest": "d",
+            "suffix_digest": "d", "prefix_bytes": prefix_bytes, "suffix_bytes": 0, "est_tokens": 0,
+            "placement": "stdout_path", "delivery": "offered", "channel": "stdout_path",
+            "render_ref": {"path": "runs/r/render/i6-2.md", "sha256": "d"},
+            "prompt_ref": {"ref": "prompts/work.md", "sha256": "d"}, "skills": [],
+            "budget": {"per_node_max": 1, "used": 0, "over": false}, "truncated": [], "kit_version": "x",
+        }))
+        .expect("a render.emitted")
+    }
+
+    fn suffix() -> String {
+        format!(
+            "\n---\n\n## Rework reasons\nhead\n<review-output reviewer=\"a\" seq=\"1\">\ncopy: /p sha256 s bytes 9\nbody one {}\nbody two &lt;review-output x&gt;\n</review-output>\n- verify seq 2: all fail\n\n## Next\nnext\n",
+            "x".repeat(400)
+        )
+    }
+
+    #[test]
+    fn the_reasons_stage_keeps_the_header_and_copy_lines_and_drops_the_body() {
+        let elided = elide_reasons(&suffix()).expect("a block");
+        assert!(
+            elided
+                .contains("<review-output reviewer=\"a\" seq=\"1\">\ncopy: /p sha256 s bytes 9\n")
+        );
+        assert!(!elided.contains("body one") && !elided.contains("body two"));
+        assert!(elided.contains(&format!(
+            "{REASONS_ELIDED}\n</review-output>\n- verify seq 2"
+        )));
+        assert!(elided.ends_with("## Next\nnext\n"));
+        assert_eq!(elide_reasons("\n## Next\nnext\n"), None);
+    }
+
+    #[test]
+    fn bounded_steps_from_full_to_reasons_elided_to_suffix_to_pointer() {
+        let prefix = "P".repeat(600) + "\n";
+        let text = format!("{prefix}{}", suffix());
+        let e = emitted(prefix.len());
+        let path = Path::new("/c/agent-flow/runs/r/render/i6-2.md");
+        assert_eq!(bounded(&text, &e, path, 0, text.len()).1, "full");
+        let (short, scope) = bounded(&text, &e, path, 0, text.len() - 1);
+        assert_eq!(scope, "reasons_elided");
+        assert!(short.starts_with(&prefix) && !short.contains("body one"));
+        let (tail, scope) = bounded(&text, &e, path, 0, 700);
+        assert_eq!(scope, "suffix");
+        assert!(
+            tail.starts_with(RENDER_POINTER)
+                && !tail.contains(&prefix)
+                && tail.contains("copy: /p")
+        );
+        assert_eq!(bounded(&text, &e, path, 0, 50).1, "pointer");
+        // A render without reasons goes straight from full to suffix.
+        let plain = format!("{prefix}\n---\n\n## Next\nnext\n");
+        assert_eq!(
+            bounded(&plain, &emitted(prefix.len()), path, 0, plain.len() - 1).1,
+            "suffix"
+        );
+    }
 }

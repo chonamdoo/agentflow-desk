@@ -578,7 +578,7 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
         let scope = match v.get("scope") {
             None => "full",
             Some(s) => match s.as_str() {
-                Some(s @ ("full" | "suffix" | "pointer")) => s,
+                Some(s @ ("full" | "reasons_elided" | "suffix" | "pointer")) => s,
                 _ => continue,
             },
         };
@@ -764,8 +764,49 @@ fn read_prompt(dir: &RunDir, reference: &str) -> std::io::Result<Option<Vec<u8>>
     dir.read_in(&subdir, name)
 }
 
-/// The render bytes of the active invocation from the bundle copy.
-pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Render> {
+/// What the run directory holds for each review copy the render names
+/// (`render/review-<sha256>.txt`, §34 r1 3·4): read, never trusted — the
+/// render compares the digest.
+fn review_copies(dir: &RunDir, state: &State) -> Vec<(String, render::CopyRead)> {
+    let Some(src) = render::rework_sources(state) else {
+        return Vec::new();
+    };
+    src.copies()
+        .into_iter()
+        .map(|sha| {
+            // A name is only ever a digest (never a path).
+            if !is_hex(&sha, 64) {
+                return (sha, render::CopyRead::Unreadable);
+            }
+            let read = match dir.read_in("render", &review_copy_name(&sha)) {
+                Ok(Some(bytes)) => render::CopyRead::Bytes(bytes),
+                Ok(None) => render::CopyRead::Missing,
+                Err(_) => render::CopyRead::Unreadable,
+            };
+            (sha, read)
+        })
+        .collect()
+}
+
+/// The content-addressed name of a review copy under `render/` (§34 r1 3).
+pub fn review_copy_name(sha256: &str) -> String {
+    format!("review-{sha256}.txt")
+}
+
+/// The absolute directory the review copies are named by in a render: the
+/// run directory `root` (`<common>/agent-flow/runs/<run>`) resolved, then
+/// `render` (§34 r1 8: the path a bound worker reads under the hook).
+fn copy_dir(root: &Path) -> String {
+    std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .join("render")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// The render bytes of the active invocation from the bundle copy; `root`
+/// is the run directory (`<common>/agent-flow/runs/<run>`).
+pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option<render::Render> {
     let exp = state.graph()?;
     let inv = state.active()?;
     let node = exp.node(&inv.path)?;
@@ -867,6 +908,8 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State) -> Option<render::Rend
         files,
         handoff: handoff_excerpt(state.records(), dir),
         delivery: "offered",
+        copy_dir: &copy_dir(root),
+        copies: review_copies(dir, state),
     };
     render::render(state, &inputs)
 }
@@ -910,7 +953,7 @@ fn emit_render(
             "summary": summary(usize::try_from(e.prefix_bytes).ok().and_then(|n| text.get(n..)).unwrap_or("")),
         })));
     }
-    let Some(r) = render_now(dir, run, &state) else {
+    let Some(r) = render_now(dir, run, &state, root) else {
         return Ok(None);
     };
     let bytes = r.bytes();
@@ -951,7 +994,7 @@ fn emit_render(
     let used: u64 = skills.iter().filter_map(|s| s["bytes"].as_u64()).sum();
     let per_node_max = 128 * 1024;
     let rel = format!("runs/{run}/render/{name}");
-    let payload = json!({
+    let mut payload = json!({
         "invocation": invocation, "attempt": attempt, "role": "worker",
         "render_digest": r.digest(), "prefix_digest": r.prefix_digest(), "suffix_digest": r.suffix_digest(),
         "prefix_bytes": r.prefix.len(), "suffix_bytes": r.suffix.len(), "est_tokens": r.est_tokens(),
@@ -962,6 +1005,10 @@ fn emit_render(
         "budget": {"per_node_max": per_node_max, "used": used, "over": used > per_node_max},
         "truncated": [], "kit_version": VERSION,
     });
+    // §34 r1 11: seqs and counts only — no key when the render has none.
+    if let Some(meta) = &r.rework {
+        payload["rework_reasons"] = serde_json::to_value(meta).expect("serialises");
+    }
     let task = state.records().iter().rev().find_map(|x| match &x.payload {
         Payload::AttemptReserved(a) => Some(a.task.clone()),
         _ => None,

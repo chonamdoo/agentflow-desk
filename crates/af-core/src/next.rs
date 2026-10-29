@@ -298,6 +298,11 @@ impl State {
         self.invocations.last()
     }
 
+    /// The invocation `id` (any, active or not).
+    pub fn invocation(&self, id: &str) -> Option<&Invocation> {
+        self.invocations.iter().find(|i| i.id == id)
+    }
+
     /// The effective value of an overridable key: the latest effective
     /// `policy.override`, else the pin (`None`: the policy is off).
     pub fn effective(&self, key: &str, limits: &Limits) -> Option<u64> {

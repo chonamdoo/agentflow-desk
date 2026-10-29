@@ -502,7 +502,9 @@ CONTROLLED = {
     ("RenderedSkill", "cause"), ("RenderedSkill", "name"), ("RenderedSkill", "sha256"),
     ("ReviewProvenance", "provider_digest"), ("ReviewProvenance", "provider_path"),
     ("ReviewProvenance", "provider_version"), ("ReviewProvenance", "render_format"),
-    ("ReviewProvenance", "template_digest"), ("RunCreated", "git_identity_observed"),
+    ("ReviewProvenance", "template_digest"),
+    ("ReviewOutput", "sha256"),  # §34 r1 3: the digest of the bytes the verdict parser read
+    ("RunCreated", "git_identity_observed"),
     ("RunCreated", "integration_base_oid"), ("RunCreated", "kit_version"), ("RunCreated", "pricing_digest"),
     ("RunCreated", "prompt_protocol_digest"), ("RunCreated", "render_format"), ("RunCreated", "security_digest"),
     ("RunCreated", "target_ref"), ("RunCreated", "repo_id"), ("RunDone", "sha"),

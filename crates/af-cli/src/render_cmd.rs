@@ -10,7 +10,10 @@
 //! With one it prints the bytes of the latest `render.emitted` of that
 //! attempt, recomputed from the ledger prefix before that record and the
 //! bundle copy (byte-identical to the render file), or the render of the
-//! current state when that attempt has none yet.
+//! current state when that attempt has none yet. When the recomputation no
+//! longer gives the recorded digest (a review copy gone, §34 r1 5) the
+//! stored render file is printed if its sha256 is that digest; otherwise
+//! one stderr line names the failure (rc 0: not a block).
 
 use af_core::ledger::Record;
 use af_core::next::fold;
@@ -102,11 +105,26 @@ pub fn run(opts: &RenderOpts) -> Outcome {
             2,
         ));
     }
-    match reconstruct(&dir, &run, &records, &opts.task)? {
-        Some(bytes) => Ok((bytes, 0)),
-        None => Ok((String::new(), 0)),
+    let root = w.common.join("agent-flow").join("runs").join(&run);
+    match reconstruct(&dir, &run, &records, &opts.task, &root) {
+        Ok(Some(bytes)) => Ok((bytes, 0)),
+        Ok(None) => Ok((String::new(), 0)),
+        Err(Unreproducible) => {
+            eprintln!("{UNREPRODUCIBLE}");
+            Ok((String::new(), 0))
+        }
     }
 }
+
+/// The line for a recorded render that neither the recomputation nor the
+/// stored file reproduces (§34 r1 5).
+pub const UNREPRODUCIBLE: &str =
+    "render unavailable: reconstructed bytes differ (review copy changed?)";
+
+/// The recorded render digest is reproduced by neither the recomputation
+/// nor the stored render file.
+#[derive(Debug)]
+pub struct Unreproducible;
 
 /// Whether `presented` is the attempt token of the task's latest attempt.
 pub fn token_valid(
@@ -125,16 +143,20 @@ pub fn token_valid(
 /// The bytes of the latest `render.emitted` of the task's latest attempt,
 /// recomputed from the ledger prefix before it, the bundle copy and the
 /// controller's snapshots only (§8.3 v2.10.14), or the render of the
-/// current state when that attempt has none yet.
+/// current state when that attempt has none yet. A recomputation that no
+/// longer gives the recorded digest falls back to the stored render file
+/// when its sha256 is that digest (§34 r1 5: the bytes already recorded);
+/// otherwise [`Unreproducible`]. `root` is the run directory.
 pub fn reconstruct(
     dir: &crate::store::RunDir,
     run: &str,
     records: &[Record],
     task: &str,
-) -> Result<Option<String>, (String, u8)> {
+    root: &std::path::Path,
+) -> Result<Option<String>, Unreproducible> {
     let attempt = latest_attempt(records, task).map(|a| a.attempt);
     let emitted = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::RenderEmitted(e) if e.attempt == attempt => Some((r.seq, e.render_digest.clone())),
+        Payload::RenderEmitted(e) if e.attempt == attempt => Some((r.seq, e.clone())),
         _ => None,
     });
     let prefix: Vec<Record> = match &emitted {
@@ -142,18 +164,25 @@ pub fn reconstruct(
         None => records.to_vec(),
     };
     let state = fold(&prefix);
-    let Some(render) = interp::render_now(dir, run, &state) else {
+    // Nothing renders at all (no active node, a bundle copy missing or
+    // changed — §33.3): nothing is handed over, never the stored bytes.
+    let Some(render) = interp::render_now(dir, run, &state, root) else {
         return Ok(None);
     };
-    if let Some((_, digest)) = &emitted
-        && *digest != render.digest()
-    {
-        return Err((
-            format!(
-                "the render of run {run} no longer reproduces its recorded digest (bundle copy changed?)"
-            ),
-            1,
-        ));
+    let Some((_, e)) = &emitted else {
+        return Ok(Some(render.bytes()));
+    };
+    if render.digest() == e.render_digest {
+        return Ok(Some(render.bytes()));
     }
-    Ok(Some(render.bytes()))
+    // The stored file of that record (`runs/<run>/render/<name>`).
+    e.render_ref
+        .path
+        .strip_prefix(&format!("runs/{run}/render/"))
+        .filter(|name| !name.contains('/'))
+        .and_then(|name| dir.read_in("render", name).ok().flatten())
+        .filter(|bytes| af_core::ledger::sha256_hex(bytes) == e.render_digest)
+        .and_then(|bytes| String::from_utf8(bytes).ok())
+        .map(Some)
+        .ok_or(Unreproducible)
 }
