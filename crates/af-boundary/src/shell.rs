@@ -162,7 +162,8 @@ impl<'a> Parser<'a> {
     fn skip_blank(&mut self) {
         loop {
             match self.peek(0) {
-                Some(' ' | '\t' | '\r') => self.pos += 1,
+                // bash's blanks are space and tab only: `\r` is a word character.
+                Some(' ' | '\t') => self.pos += 1,
                 Some('\\') if self.peek(1) == Some('\n') => self.pos += 2,
                 _ => return,
             }
@@ -607,7 +608,7 @@ impl<'a> Parser<'a> {
         let mut dynamic = false;
         let mut first = true;
         while let Some(c) = self.peek(0) {
-            if c == ' ' || c == '\t' || c == '\n' || c == '\r' || is_op_char(c) {
+            if c == ' ' || c == '\t' || c == '\n' || is_op_char(c) {
                 break;
             }
             match c {
