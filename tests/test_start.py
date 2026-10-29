@@ -113,15 +113,21 @@ def test_team_declaration_makes_env_diagnostic_only_and_ignores_unlisted_overrid
     assert (stack["profile"], stack["overrides_team"]) == ("node", True)
     assert stack["ignored_overrides"] == ["env"]
 
-def test_stage1_refuses_more_than_one_pinned_stack_with_exit_2(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §7.1·R15 K-P9: 1a는 최종 `stacks[]` ≥ 2면 rc 2(선언·탐지 무관), 잔류 0."""
-    rp = sh.setup(af_bin, tmp_path, files={**PY, **NEXT})
-    before = sh.residue(rp)
-    assert sh.refused(sh.start(rp))["refused"] == "multi_stack"
-    _team(rp, "schema: 1\nstacks:\n  - {id: api, profile: python, root: .}\n  - {id: web, profile: nextjs, root: web}\n")
-    body = sh.refused(sh.start(rp))
-    assert body["refused"] == "multi_stack" and "1b" in body["message"]
-    assert sh.residue(rp) == before
+def test_multi_stack_pin_lifts_the_stage1_single_stack_refusal(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.x `feat/1b-stack-verify`(R15 K-P9 1a 거부 해제): 최종 `stacks[]` ≥ 2도 pin한다 — `auto` exact 후보 여럿은 `af stack confirm --from-detect`와 같은 root 유도 id(`root`·`svc`), 팀 선언 2개는 선언 id 그대로; 스택마다 profile 사본이 bundle에 있다."""
+    rp = sh.setup(af_bin, tmp_path, files={**PY, "svc/pyproject.toml": PY["pyproject.toml"]})
+    body, _ = sh.ok_start(rp)
+    stacks = sh.one(rp, body["run"], "bundle.pinned")["profile"]["stacks"]
+    assert [(s["id"], s["profile"], s["root"], s["selected_by"]) for s in stacks] == [
+        ("root", "python", ".", "auto"), ("svc", "python", "svc", "auto")]
+    assert [s["id"] for s in body["stacks"]] == ["root", "svc"]
+    bundle = lf.run_dir(rp.common, body["run"]) / "bundle"
+    assert (bundle / "profile.root.json").is_file() and (bundle / "profile.svc.json").is_file()
+    sh.af(rp, "abort", "--run", body["run"])
+    _team(rp, "schema: 1\nstacks:\n  - {id: api, profile: python, root: .}\n  - {id: web, profile: python, root: svc}\n")
+    body, _ = sh.ok_start(rp)
+    stacks = sh.one(rp, body["run"], "bundle.pinned")["profile"]["stacks"]
+    assert [(s["id"], s["root"], s["selected_by"]) for s in stacks] == [("api", ".", "team"), ("web", "svc", "team")]
 
 
 def test_generic_fallback_records_reason_and_zero_required_gates_is_a_banner(af_bin: Path, tmp_path: Path):
