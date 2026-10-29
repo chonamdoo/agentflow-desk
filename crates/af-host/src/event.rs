@@ -271,12 +271,123 @@ pub const GENERIC: Vocabulary = Vocabulary {
     session_fields: false,
 };
 
-/// The vocabulary of a 1a adapter; `None` for hosts without one.
+/// Codex CLI hook events (measured 0.165.0, design §32.x
+/// `feat/1b-codex-omp-adapters`): PostToolUse fires on failures too and
+/// there is no PostToolUseFailure; PostCompact, SessionEnd, SubagentStop,
+/// PermissionRequest, Pre/PostModelRequest and Interrupt are not mapped.
+const CODEX_EVENTS: &[(&str, EventKind)] = &[
+    ("PreToolUse", EventKind::PreTool),
+    ("PostToolUse", EventKind::PostTool),
+    ("Stop", EventKind::Stop),
+    ("SessionStart", EventKind::SessionStart),
+    ("PreCompact", EventKind::PreCompact),
+    ("UserPromptSubmit", EventKind::PromptSubmit),
+    ("SubagentStart", EventKind::SubagentStart),
+];
+
+/// Codex 0.165.0 reports its shell tool (`exec_command`) as `Bash` with
+/// `tool_input.command` and the output *string* as `tool_response`.
+pub const CODEX: Vocabulary = Vocabulary {
+    event_keys: &["hook_event_name"],
+    events: CODEX_EVENTS,
+    tool_keys: &["tool_name"],
+    input_keys: &["tool_input"],
+    cwd_keys: &["cwd"],
+    output_keys: &[&["tool_response"]],
+    command_tools: &["Bash"],
+    write_tools: &[],
+    edit_tools: &[],
+    read_tools: &[],
+    session_fields: true,
+};
+
+/// The events the generated OMP/Pi extension forwards (its shim payload,
+/// design §32.x `feat/1b-codex-omp-adapters`; unmeasured).
+const EXTENSION_EVENTS: &[(&str, EventKind)] = &[
+    ("tool_call", EventKind::PreTool),
+    ("tool_result", EventKind::PostTool),
+];
+
+/// The shim payload of the generated extension: OMP/Pi `toolName`/`input`
+/// under the af names, text content joined into `tool_response.stdout`,
+/// `details`/`is_error` as the host reported them, `cwd` and `session_id`
+/// from the extension context. Tool names are the pi-lineage ones (#195).
+pub const EXTENSION: Vocabulary = Vocabulary {
+    event_keys: &["hook_event_name"],
+    events: EXTENSION_EVENTS,
+    tool_keys: &["tool_name"],
+    input_keys: &["tool_input"],
+    cwd_keys: &["cwd"],
+    output_keys: &[&["tool_response", "stdout"]],
+    command_tools: &["bash"],
+    write_tools: &["write"],
+    edit_tools: &["edit"],
+    read_tools: &["read"],
+    session_fields: true,
+};
+
+/// The vocabulary of a host adapter (every host has one since 1b PR 6).
 pub fn vocabulary(host: Host) -> Option<&'static Vocabulary> {
     match host {
         Host::Claude => Some(&CLAUDE),
+        Host::Codex => Some(&CODEX),
+        Host::Omp | Host::Pi => Some(&EXTENSION),
         Host::Generic => Some(&GENERIC),
-        Host::Codex | Host::Omp | Host::Pi => None,
+    }
+}
+
+/// Codex `apply_patch` runs through the shell tool (`Bash` PreToolUse with
+/// the patch as a heredoc, measured; no PostToolUse follows). The paths of
+/// its file headers are what it writes, so the event is an edit of them.
+pub fn apply_patch_paths(command: &str) -> Option<Vec<String>> {
+    let head = command.trim_start();
+    let rest = head
+        .strip_prefix("apply_patch")
+        .or_else(|| head.strip_prefix("applypatch"))?;
+    if !rest.starts_with([' ', '\t', '<', '\n']) {
+        return None;
+    }
+    const HEADERS: [&str; 4] = [
+        "*** Add File: ",
+        "*** Update File: ",
+        "*** Delete File: ",
+        "*** Move to: ",
+    ];
+    let mut paths: Vec<String> = Vec::new();
+    for line in rest.split('\n') {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        for header in HEADERS {
+            if let Some(path) = line.strip_prefix(header) {
+                let path = path.trim();
+                if !path.is_empty() && !paths.iter().any(|p| p == path) {
+                    paths.push(path.to_owned());
+                }
+            }
+        }
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+/// OMP/Pi `tool_result` (#160, v2 form): an integer `details.exitCode` is
+/// the exit code (rule 1); otherwise a result that is not an error, not
+/// still running and not timed out is a host success report (`true`, exit
+/// code `null` — never 0, #326); an error or a timeout is `false`; a
+/// running result is `null`.
+fn extension_reported_success(map: &Map<String, Value>) -> Option<bool> {
+    let details = map.get("details").and_then(Value::as_object);
+    let running = details
+        .and_then(|d| d.get("async"))
+        .and_then(Value::as_object)
+        .and_then(|a| a.get("state"))
+        .and_then(Value::as_str)
+        == Some("running");
+    let timed_out = details.and_then(|d| d.get("timedOut")) == Some(&Value::Bool(true));
+    match map.get("is_error") {
+        _ if running => None,
+        _ if timed_out => Some(false),
+        Some(Value::Bool(true)) => Some(false),
+        Some(Value::Bool(false)) => Some(true),
+        _ => None,
     }
 }
 
@@ -294,8 +405,10 @@ const KEY_ALLOWLIST: &[&str] = &[
     "exit_code",
     "hook_event_name",
     "input",
+    "is_error",
     "is_interrupt",
     "message",
+    "model",
     "output",
     "parameters",
     "permission_mode",
@@ -319,6 +432,7 @@ const KEY_ALLOWLIST: &[&str] = &[
     "tool_use_id",
     "transcript_path",
     "trigger",
+    "turn_id",
     "workspace",
 ];
 
@@ -505,9 +619,9 @@ pub fn oversized(host: Host, raw_digest: String) -> Option<HostEvent> {
     Some(empty_event(host, raw_digest, UnrecognizedReason::TooLarge))
 }
 
-/// Normalize one raw hook payload for a 1a adapter. Never fails: input that
-/// is not a JSON object is an `unknown` event with a structure-only report.
-/// Hosts without a 1a adapter are `None`.
+/// Normalize one raw hook payload. Never fails: input that is not a JSON
+/// object is an `unknown` event with a structure-only report. A host
+/// without an adapter would be `None` (every host has one since 1b PR 6).
 pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
     let vocab = vocabulary(host)?;
     if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_PAYLOAD_BYTES {
@@ -564,13 +678,21 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
     };
     let input = first_present(&map, vocab.input_keys).and_then(Value::as_object);
 
-    let command = match (tool.class, input) {
+    let mut command = match (tool.class, input) {
         (ToolClass::Command, Some(input)) => {
             COMMAND_KEYS.iter().find_map(|key| string_field(input, key))
         }
         _ => None,
     };
     let mut paths: Vec<String> = Vec::new();
+    let mut tool = tool;
+    if host == Host::Codex
+        && let Some(patched) = command.as_deref().and_then(apply_patch_paths)
+    {
+        tool.class = ToolClass::Edit;
+        command = None;
+        paths = patched;
+    }
     if let (ToolClass::Write | ToolClass::Edit | ToolClass::Read, Some(input)) = (tool.class, input)
     {
         for key in PATH_KEYS {
@@ -607,6 +729,13 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
             }
             _ => {}
         }
+    }
+    if matches!(host, Host::Omp | Host::Pi) && event == EventKind::PostTool {
+        // An explicit exit code is the report; otherwise the result state.
+        host_reported_success = match payload_code {
+            Some(code) => Some(code == 0 && map.get("is_error") != Some(&Value::Bool(true))),
+            None => extension_reported_success(&map),
+        };
     }
 
     let output = vocab
@@ -716,10 +845,76 @@ mod tests {
     }
 
     #[test]
-    fn hosts_without_an_adapter_do_not_normalize() {
-        for host in [Host::Codex, Host::Omp, Host::Pi] {
-            assert!(normalize(host, b"{}").is_none());
+    fn every_host_normalizes() {
+        for host in crate::KNOWN_HOSTS {
+            assert!(normalize(host, b"{}").is_some(), "{host:?}");
         }
+    }
+
+    #[test]
+    fn codex_apply_patch_is_an_edit_of_its_header_paths() {
+        let cmd = "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a.txt\n+x\n*** Update File: /abs/b.rs\n*** Move to: c.rs\n*** Delete File: a.txt\n*** End Patch\nEOF";
+        assert_eq!(
+            apply_patch_paths(cmd),
+            Some(vec!["a.txt".into(), "/abs/b.rs".into(), "c.rs".into()])
+        );
+        for not in [
+            "apply_patchx",
+            "echo apply_patch",
+            "apply_patch <<EOF\nEOF",
+            "ls",
+        ] {
+            assert_eq!(apply_patch_paths(not), None, "{not:?}");
+        }
+        let event = norm(
+            Host::Codex,
+            &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}}),
+        );
+        assert_eq!(event.tool.class, ToolClass::Edit);
+        assert_eq!(event.command, None);
+        assert_eq!(event.paths.len(), 3);
+        let shell = norm(
+            Host::Claude,
+            &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}}),
+        );
+        assert_eq!(shell.tool.class, ToolClass::Command);
+    }
+
+    #[test]
+    fn extension_results_report_success_only_when_finished_and_not_an_error() {
+        let result = |details: Value, is_error: Value| {
+            let e = norm(
+                Host::Omp,
+                &json!({"hook_event_name": "tool_result", "tool_name": "bash",
+                        "tool_input": {"command": "x"}, "details": details, "is_error": is_error}),
+            );
+            (e.exit_code, e.host_reported_success)
+        };
+        assert_eq!(
+            result(json!({"wallTimeMs": 1}), json!(false)),
+            (None, Some(true))
+        );
+        assert_eq!(
+            result(json!({"exitCode": 7}), json!(true)),
+            (Some(7), Some(false))
+        );
+        assert_eq!(
+            result(json!({"exitCode": 9}), json!(false)),
+            (Some(9), Some(false))
+        );
+        assert_eq!(
+            result(json!({"exitCode": 0}), json!(false)),
+            (Some(0), Some(true))
+        );
+        assert_eq!(
+            result(json!({"async": {"state": "running"}}), json!(false)),
+            (None, None)
+        );
+        assert_eq!(
+            result(json!({"timedOut": true}), json!(false)),
+            (None, Some(false))
+        );
+        assert_eq!(result(json!({}), json!("no")), (None, None));
     }
 
     #[test]
@@ -815,7 +1010,7 @@ mod tests {
 
     #[test]
     fn command_tools_are_plain_names() {
-        for vocab in [&CLAUDE, &GENERIC] {
+        for vocab in [&CLAUDE, &CODEX, &EXTENSION, &GENERIC] {
             for name in vocab
                 .command_tools
                 .iter()

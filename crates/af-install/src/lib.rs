@@ -11,6 +11,7 @@
 pub mod active;
 pub mod claude;
 pub mod exclude;
+pub mod extension;
 pub mod frontmatter;
 pub mod fsutil;
 pub mod gc;

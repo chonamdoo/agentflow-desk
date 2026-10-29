@@ -2573,12 +2573,18 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                 .collect()
         })
         .unwrap_or_default();
-    let registered = hosts.iter().any(|h| h == "claude");
-    let recorded = if registered {
-        af_host::Host::Claude
-    } else {
-        af_host::Host::Generic
-    };
+    // §32.x feat/1b-codex-omp-adapters: the observed session host when it is
+    // registered, else the first registered host (enum order), else generic.
+    let registered_hosts: Vec<af_host::Host> = af_host::KNOWN_HOSTS
+        .into_iter()
+        .filter(|h| hosts.iter().any(|n| n == h.name()))
+        .collect();
+    let observed_host = ctx.principal.host().and_then(af_host::Host::parse);
+    let recorded = observed_host
+        .filter(|h| registered_hosts.contains(h))
+        .or_else(|| registered_hosts.first().copied())
+        .unwrap_or(af_host::Host::Generic);
+    let registered = registered_hosts.contains(&recorded);
     // §32.x feat/1b-host-conformance: display only — the available roles, the
     // lowest of their conformance grades and the last verified host version.
     let (roles, grade, last_verified) = crate::conformance::host_compat(recorded);

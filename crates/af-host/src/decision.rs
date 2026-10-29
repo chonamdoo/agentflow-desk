@@ -48,11 +48,49 @@ fn reason_line(reason: &str) -> String {
     line
 }
 
+fn context_json(event_name: &str, text: &str) -> String {
+    let mut line = serde_json::to_string(&serde_json::json!({
+        "hookSpecificOutput": {"hookEventName": event_name, "additionalContext": text}
+    }))
+    .expect("serialises");
+    line.push('\n');
+    line
+}
+
+/// Codex and the OMP/Pi extension shim (design §32.x
+/// `feat/1b-codex-omp-adapters`): a PreToolUse block is exit 2 + stderr; a
+/// post event never exits 2 — Codex replaces the tool output the model sees
+/// with the hook text on exit 2 (measured 0.165.0, the #467/#471 defect
+/// shape) — so a failed bind and the tripwire notice go out as
+/// `additionalContext`, which keeps the output and reaches the model.
+fn json_channel(event: EventKind, verdict: &Verdict) -> HookOutput {
+    let context = |name: &str, text: &str| HookOutput {
+        exit_code: 0,
+        stdout: context_json(name, text),
+        stderr: String::new(),
+    };
+    match (event, verdict) {
+        (EventKind::PreTool, Verdict::Block(reason)) => HookOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: reason_line(reason),
+        },
+        (EventKind::PostTool, Verdict::Context(text)) => context("PostToolUse", text),
+        (EventKind::SessionStart, Verdict::Context(text)) => context("SessionStart", text),
+        (EventKind::PostTool, Verdict::BindFailed(reason) | Verdict::LeaderChanged(reason)) => {
+            context("PostToolUse", &reason_line(reason))
+        }
+        _ => silent(),
+    }
+}
+
 /// The process outcome a hook returns to `host` for `verdict` on `event`.
 pub fn decision_out(host: Host, event: EventKind, verdict: &Verdict) -> HookOutput {
-    if host != Host::Claude {
+    match host {
+        Host::Claude => {}
+        Host::Codex | Host::Omp | Host::Pi => return json_channel(event, verdict),
         // generic registers no hooks; nothing it could return is a signal.
-        return silent();
+        Host::Generic => return silent(),
     }
     match (event, verdict) {
         (EventKind::PreTool, Verdict::Block(reason)) => HookOutput {
@@ -206,6 +244,32 @@ mod tests {
             decision_out(Host::Generic, EventKind::PostTool, &verdict),
             silent()
         );
+    }
+
+    #[test]
+    fn json_channel_hosts_block_pre_tool_and_never_exit_2_after_a_tool() {
+        for host in [Host::Codex, Host::Omp, Host::Pi] {
+            for event in EVENTS {
+                for verdict in verdicts() {
+                    let out = decision_out(host, event, &verdict);
+                    assert!(!out.stdout.contains("updatedInput"));
+                    let blocks =
+                        event == EventKind::PreTool && matches!(verdict, Verdict::Block(_));
+                    assert_eq!(out.exit_code == 2, blocks, "{host:?} {event:?} {verdict:?}");
+                }
+            }
+            let bind = decision_out(
+                host,
+                EventKind::PostTool,
+                &Verdict::BindFailed("no\nclaim".into()),
+            );
+            let value: serde_json::Value = serde_json::from_str(&bind.stdout).expect("json");
+            assert_eq!(
+                value["hookSpecificOutput"]["additionalContext"],
+                "no claim\n"
+            );
+            assert!(bind.stderr.is_empty());
+        }
     }
 
     #[test]

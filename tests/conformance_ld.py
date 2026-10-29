@@ -122,20 +122,44 @@ def fill(node, values: dict[str, str]):
     return node
 
 
+INSTALL_ARGS = {"claude": (), "generic": ("--hosts", "none"), "codex": ("--hosts", "codex"),
+                "omp": ("--hosts", "omp"), "pi": ("--hosts", "pi")}
+# The post-tool fixture a host binds from (`bound` rows).
+BIND_FIXTURE = {"claude": "claude/post_tool_use.json", "codex": "codex/post_tool_use.json",
+                "omp": "omp/tool_result.json", "pi": "pi/tool_result.json"}
+
+
 def setup(af_bin: Path, tmp: Path, host: str) -> tuple[bh.Repo, bh.Run]:
-    """A leader with one active fixture run; Claude hooks registered unless generic."""
+    """A leader with one active fixture run; that host's hooks registered (generic: none)."""
     home = tmp / "home"
     home.mkdir(parents=True)
     leader = lf.make_repo(tmp / "leader")
     repo = bh.Repo(tmp=tmp, home=home, leader=leader, af_bin=af_bin)
     repo.commit(leader, "README.md", "base\n", "readme")
-    ih.ok_install(af_bin, leader, home, *(("--hosts", "none") if host == "generic" else ()))
+    ih.ok_install(af_bin, leader, home, *INSTALL_ARGS[host])
     return repo, bh.make_run(repo, 1)
+
+
+def receipt(verb: str, run: str) -> str:
+    """The `continue_receipt:` line an rc-0 lifecycle call ends with (#327)."""
+    body = {"schema": 1, "verb": verb, "run": run, "exit": 0}
+    return f"continue_receipt: {json.dumps(body, separators=(',', ':'))}\n"
 
 
 def context(repo: bh.Repo, run: bh.Run) -> dict[str, str]:
     return {"WS": run.ws, "WS_PATH": str(run.path), "LEADER": str(repo.leader), "HOME": str(repo.home),
-            "LIFECYCLE": bh.lifecycle_stdout(run), "SESSION": SESSION}
+            "LIFECYCLE": bh.lifecycle_stdout(run), "SESSION": SESSION,
+            "RECEIPT_STATUS": receipt("status", run.run), "RECEIPT_CONTINUE": receipt("continue", run.run)}
+
+
+def bind_as(repo: bh.Repo, run: bh.Run, host: str) -> None:
+    """Bind session sess-conf of `host` from that host's own post-tool payload."""
+    ctx = context(repo, run)
+    data = payload(BIND_FIXTURE[host], {**ctx, "COMMAND": f"af continue --worktree {run.ws}", "CWD": str(run.path),
+                                        "STDOUT": ctx["LIFECYCLE"] + ctx["RECEIPT_CONTINUE"]})
+    result = run_hook(repo, "bind-host-worktree", host, data, run.path)
+    assert result.returncode == 0, result.stderr
+    assert live_count(repo, run) == 1, (host, result.stdout, result.stderr)
 
 
 def payload(fixture: str, values: dict[str, str]) -> dict:
@@ -206,7 +230,7 @@ def run_scenario(af_bin: Path, tmp: Path, scenario: dict, host: str) -> list[str
     repo, run = setup(af_bin, tmp, host)
     ctx = context(repo, run)
     if row.get("bound"):
-        bh.ok_bind(repo, run, SESSION)
+        bind_as(repo, run, host)
     problems = []
     for i, step in enumerate(row["steps"]):
         values = step_values(step, ctx)

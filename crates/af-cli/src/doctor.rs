@@ -248,45 +248,15 @@ fn asset_checks(leader: &Path, files: &BTreeMap<String, String>, out: &mut Vec<C
 // --- host registration ----------------------------------------------------------------------
 
 /// A host registration verifier: the problems of `host`'s registration
-/// (empty = it matches the record). The table is the one place a new host
-/// adapter adds its verifier (Codex·OMP: `feat/1b-codex-omp-adapters`).
-type Verifier = fn(&Layout, &KitRecord) -> Vec<String>;
+/// (empty = it matches the record). One rule for every host with an adapter
+/// that registers (#295, design §32.x `feat/1b-codex-omp-adapters`): the
+/// `status.hook_integrity` comparison of that host's managed projection.
+type Verifier = fn(&str, &Layout, &KitRecord) -> Vec<String>;
 
 fn verifier(host: &str) -> Option<Verifier> {
     match host {
-        "claude" => Some(claude_registration),
+        "claude" | "codex" | "omp" | "pi" => Some(af_install::status::registration_problems),
         _ => None,
-    }
-}
-
-/// Claude: the managed-entry projection digest of the registered settings
-/// file against the recorded one (the `status.hook_integrity` comparison).
-fn claude_registration(layout: &Layout, record: &KitRecord) -> Vec<String> {
-    use af_install::claude;
-    let Some(reg) = record.value["host_registrations"].get("claude") else {
-        return vec!["kit.json has no claude registration record".to_owned()];
-    };
-    let recorded = reg.get("digest").and_then(Value::as_str).unwrap_or("");
-    let settings = af_install::fsutil::read_regular(&layout.leader.join(claude::SETTINGS))
-        .ok()
-        .flatten()
-        .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
-    match settings {
-        None => vec![format!("{} is missing or not JSON", claude::SETTINGS)],
-        Some(value) => {
-            let digest = claude::projection_digest(&claude::managed_projection(
-                &value,
-                &record.binary_path(),
-            ));
-            if digest == recorded {
-                vec![]
-            } else {
-                vec![format!(
-                    "{}: managed hook entries differ from the recorded registration",
-                    claude::SETTINGS
-                )]
-            }
-        }
     }
 }
 
@@ -316,9 +286,21 @@ fn host_checks(layout: &Layout, record: &KitRecord, out: &mut Vec<Check>) {
         if host == "generic" {
             continue;
         }
+        if host == "codex" {
+            // Codex runs a project hook only after the user trusted it in
+            // Codex (measured 0.165.0: per hook, per absolute path; untrusted
+            // = silently not run). The trust store is not read here.
+            out.push(check(
+                "host.trust",
+                Info,
+                host.clone(),
+                "codex runs the agent-flow hooks only once trusted in Codex (/hooks); trust is per checkout path and is not checked here".to_owned(),
+                "codex (/hooks)",
+            ));
+        }
         match verifier(&host) {
             Some(verify) => {
-                for problem in verify(layout, record) {
+                for problem in verify(&host, layout, record) {
                     out.push(check(
                         "host.registration",
                         Warning,
@@ -919,9 +901,11 @@ mod tests {
     }
 
     #[test]
-    fn the_verifier_table_has_claude_only_in_this_kit() {
-        assert!(verifier("claude").is_some());
-        for host in ["codex", "omp", "pi", "other"] {
+    fn every_registering_host_has_the_one_verifier() {
+        for host in ["claude", "codex", "omp", "pi"] {
+            assert!(verifier(host).is_some(), "{host}");
+        }
+        for host in ["generic", "other"] {
             assert!(verifier(host).is_none(), "{host}");
         }
     }

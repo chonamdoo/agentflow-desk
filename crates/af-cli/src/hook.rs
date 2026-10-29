@@ -462,6 +462,7 @@ fn branch_of(dir: &Path, git_dir: Option<&Path>) -> Option<String> {
 
 /// A single simple lifecycle command and its options.
 struct Lifecycle {
+    verb: String,
     worktree: Option<String>,
     take_over: bool,
 }
@@ -487,6 +488,7 @@ fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<
         return None;
     }
     let mut out = Lifecycle {
+        verb: (*words.get(1)?).to_owned(),
         worktree: None,
         take_over: false,
     };
@@ -549,6 +551,18 @@ fn wrapped_lifecycle(
     ))
 }
 
+/// The `continue_receipt:` line of an rc-0 lifecycle call names this verb
+/// and run (#327; printed by the CLI, never stored).
+fn receipt_matches(line: Option<&str>, verb: &str, run: &str) -> bool {
+    let Some(value) = line.and_then(|l| serde_json::from_str::<Value>(l).ok()) else {
+        return false;
+    };
+    value["schema"] == json!(1)
+        && value["verb"] == json!(verb)
+        && value["run"] == json!(run)
+        && value["exit"] == json!(0)
+}
+
 fn worktree_of(next_command: &str) -> Option<String> {
     let words = shell::argv_words(next_command)?;
     let k = words.iter().position(|w| w == "--worktree")?;
@@ -574,7 +588,10 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     {
         return Verdict::Allow;
     }
-    if event.event == EventKind::PostToolFailure || event.exit_code.is_some_and(|c| c != 0) {
+    if event.event == EventKind::PostToolFailure
+        || event.exit_code.is_some_and(|c| c != 0)
+        || event.host_reported_success == Some(false)
+    {
         return Verdict::Allow;
     }
     let Some(command) = event.command.as_deref() else {
@@ -615,6 +632,17 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     let Some(session_id) = event.session_id.clone() else {
         return fail("the payload has no host session id — nothing can be bound".into());
     };
+    // #327: a host whose post event fires on failures too and reports no
+    // result (Codex) binds only on the lifecycle's own rc-0 receipt line.
+    let unreported =
+        af_host::caps::capabilities(host).is_some_and(|c| c.post_tool_result == Some("unreported"));
+    if unreported && !receipt_matches(line("continue_receipt").as_deref(), &lifecycle.verb, &run) {
+        return fail(format!(
+            "`af {}` did not report a successful end (no matching continue_receipt line) — no binding was \
+             recorded; rerun it as a single direct command",
+            lifecycle.verb
+        ));
+    }
     let layout = Layout::new(&world.leader, &world.common);
     let problems = af_install::status::hook_integrity(&layout, &world.record);
     if !problems.is_empty() {
@@ -1294,23 +1322,27 @@ fn spool_hook(world: &World, host: Host, event: &HostEvent) -> Result<(), String
         .map_err(|e| format!("cannot append to the spool of {}: {e}", ws.display()))
 }
 
-fn registered_host(record: &KitRecord, name: &str) -> Host {
-    let hosts: Vec<Host> = record
-        .value
-        .get("managed_hooks")
-        .and_then(|m| m.get(name))
-        .and_then(|h| h.get("hosts"))
-        .and_then(Value::as_array)
+/// The hosts the installation registered hooks for (`kit.json.hooks.hosts`).
+fn registered_hosts(record: &KitRecord) -> Vec<Host> {
+    record.value["hooks"]["hosts"]
+        .as_array()
         .map(|a| {
             a.iter()
                 .filter_map(Value::as_str)
                 .filter_map(Host::parse)
                 .collect()
         })
-        .unwrap_or_default();
-    match hosts.as_slice() {
-        [one] => *one,
-        _ => Host::Generic,
+        .unwrap_or_default()
+}
+
+/// The host of a call without `--host`: Claude, whose guard commands are the
+/// only managed commands without the flag (design §32.x
+/// `feat/1b-codex-omp-adapters`), when it is registered; else generic.
+fn unflagged_host(record: &KitRecord) -> Host {
+    if registered_hosts(record).contains(&Host::Claude) {
+        Host::Claude
+    } else {
+        Host::Generic
     }
 }
 
@@ -1340,18 +1372,35 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
     };
     let host = match host_flag {
         Some(h) => Host::parse(h).unwrap_or(Host::Generic),
-        None => registered_host(&record, name),
+        None => unflagged_host(&record),
     };
-    if !host.has_1a_adapter() {
+    if !host.has_adapter() {
         return (String::new(), 0);
     }
     let event = match &raw {
         Ok(bytes) => af_host::event::normalize(host, bytes),
         Err(digest) => af_host::event::oversized(host, digest.clone()),
     };
-    let Some(event) = event else {
+    let Some(mut event) = event else {
         return (String::new(), 0);
     };
+    // Rule 4 (#328): a declared host the installation did not register is
+    // attributed `unknown`. The two guards still judge (protection is host
+    // neutral; a mismatched call must not switch it off); the recorders and
+    // the session hooks record nothing for an unregistered host.
+    if host_flag.is_some() {
+        let registered = registered_hosts(&record);
+        let matched = registered.contains(&host).then_some(host);
+        af_host::event::attribute(&mut event, host, matched.or(registered.first().copied()));
+        if matched.is_none() && !matches!(name, "guard-host-worktree" | "guard-protected-branch") {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "af hook {name}: --host {} is not registered by this installation (attributed unknown); nothing recorded",
+                host.name()
+            );
+            return (String::new(), 0);
+        }
+    }
     if let Some(unrecognized) = &event.unrecognized_payload
         && matches!(
             unrecognized.reason,
