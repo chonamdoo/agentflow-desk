@@ -3,7 +3,8 @@
 #
 #   curl -fsSL <release>/install.sh | sh -s -- <version>
 #
-# Downloads af-<version>-<target>.tar.gz and SHA256SUMS from the release,
+# Downloads af-<version>-<target>.tar.gz and SHA256SUMS from the release
+# (target: x86_64- or aarch64-unknown-linux-musl, from uname),
 # verifies the tarball digest before anything from it is extracted or run,
 # then places <prefix>/share/agent-flow/versions/<version>/af (0755) and the
 # launcher symlink <prefix>/bin/agent-flow-kit. The only program it runs from
@@ -11,7 +12,6 @@
 set -eu
 
 DEFAULT_BASE="https://github.com/chonamdoo/agentFlow/releases/download"
-TARGET="x86_64-unknown-linux-musl"
 
 usage() {
     echo "usage: install.sh [--prefix DIR] [--base-url URL] VERSION" >&2
@@ -68,8 +68,11 @@ done
 
 system=$(uname -s)
 machine=$(uname -m)
+# darwin-arm64 is not offered until the source runs on macOS (design §32.x
+# feat/1b-packaging); Windows and other systems are refused the same way.
 case "$system/$machine" in
-    Linux/x86_64 | Linux/amd64) ;;
+    Linux/x86_64 | Linux/amd64) TARGET="x86_64-unknown-linux-musl" ;;
+    Linux/aarch64 | Linux/arm64) TARGET="aarch64-unknown-linux-musl" ;;
     *) die 2 "unsupported platform: $system/$machine" ;;
 esac
 

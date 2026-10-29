@@ -103,3 +103,85 @@ def test_policy_checks_reusable_workflow_refs(ref, expected_unpinned):
     reference = f"vendor/tool/.github/workflows/check.yml@{ref}"
     text = yaml.safe_dump({"jobs": {"check": {"uses": reference}}})
     assert unpinned_refs(text) == ([reference] if expected_unpinned else [])
+
+
+WORKFLOW_DIR = Path(".github") / "workflows"
+PUBLISHING = (
+    re.compile(r"\bnpm\b[\s\"',\[\]]+(publish|login|adduser|dist-tag)\b"),
+    re.compile(r"\bgh\s+release\b"),
+    re.compile(r"\bgit\s+(push|tag)\b"),
+    re.compile(r"NPM_TOKEN|NODE_AUTH_TOKEN|registry-url"),
+    re.compile(r"action-gh-release|create-release|upload-release-asset"),
+)
+
+
+def _strings(value) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for k, v in value.items() for s in (*_strings(k), *_strings(v))]
+    if isinstance(value, list):
+        return [s for v in value for s in _strings(v)]
+    return []
+
+
+def _permissions(workflow: dict) -> list[object]:
+    found = [workflow.get("permissions")]
+    found += [job.get("permissions") for job in (workflow.get("jobs") or {}).values()]
+    return [p for p in found if p is not None]
+
+
+def test_workflows_never_publish(repo: Path):
+    """원장 해당 없음 — §20.3 "외부에 공개되는 행동은 dry run까지"·§32.x `feat/1b-packaging`(§31 "게시는 사용자 확인 뒤"): 어떤 workflow·도구에도 npm publish·로그인·GitHub Release·태그 push·쓰기 권한이 없다."""
+    workflows = sorted((repo / WORKFLOW_DIR).glob("*.y*ml"))
+    for path in workflows:
+        workflow = yaml.safe_load(path.read_text("utf-8")) or {}
+        text = "\n".join(_strings(workflow))
+        for pattern in PUBLISHING:
+            assert pattern.search(text) is None, (path.name, pattern.pattern)
+        for permissions in _permissions(workflow):
+            assert permissions != "write-all", path.name
+            if isinstance(permissions, dict):
+                assert "write" not in permissions.values(), (path.name, permissions)
+        triggers = workflow.get(True, workflow.get("on"))
+        if path.name == "release.yml":
+            assert triggers == {"workflow_dispatch": None}
+    for path in sorted((repo / "tools").iterdir()) + sorted((repo / "npm").rglob("*.js*")):
+        if path.suffix not in {".sh", ".py", ".js", ".json"}:
+            continue
+        code = "\n".join(line for line in path.read_text("utf-8").splitlines()
+                         if not line.lstrip().startswith(("#", "//")))
+        for pattern in PUBLISHING:
+            assert pattern.search(code) is None, (path.name, pattern.pattern)
+
+
+def _runs(job: dict) -> str:
+    return "\n".join(str(step.get("run", "")) for step in job.get("steps") or [])
+
+
+def test_workflows_define_the_1b_builds_and_npm_smoke(repo: Path):
+    """원장 해당 없음 — packaging r1 §6.5 1b 잡(§32.x `feat/1b-packaging`): `build-linux-arm64`(교차·rust-lld)·`build-darwin-arm64`(macOS runner, 미서명)·`install-smoke-npm`, release dry run은 세 타깃 전부를 pack."""
+    ci = yaml.safe_load((repo / WORKFLOW_DIR / "ci.yml").read_text("utf-8"))["jobs"]
+    arm = ci["build-linux-arm64"]
+    assert arm["runs-on"].startswith("ubuntu-")
+    assert arm["env"]["CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER"] == "rust-lld"
+    assert "rustup target add" in _runs(arm) and "aarch64-unknown-linux-musl" in arm["env"].values()
+    assert "--locked" in _runs(arm) and "check-release-binary.sh" in _runs(arm)
+    darwin = ci["build-darwin-arm64"]
+    assert darwin["runs-on"].startswith("macos-")
+    assert "aarch64-apple-darwin" in darwin["env"].values() and "--locked" in _runs(darwin)
+    assert "codesign -s" not in _runs(darwin) and "notarytool" not in _runs(darwin)
+    smoke = ci["install-smoke-npm"]
+    assert smoke["needs"] == ["build-linux-x64"]
+    assert "tools/npm-pack-dry-run.py" in _runs(smoke) and "tools/install-smoke-npm.sh" in _runs(smoke)
+
+    release = yaml.safe_load((repo / WORKFLOW_DIR / "release.yml").read_text("utf-8"))["jobs"]
+    builds = {"build-linux-x64", "build-linux-arm64", "build-darwin-arm64"}
+    assert builds <= set(release)
+    assert {release[j]["env"]["TARGET"] for j in builds} == {
+        "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl", "aarch64-apple-darwin"}
+    package = release["package"]
+    assert set(package["needs"]) == builds
+    assert "tools/release-dry-run.sh --all-targets" in _runs(package)
+    assert "tools/npm-pack-dry-run.py" in _runs(package) and "--allow-partial" not in _runs(package)
+    assert "tools/install-smoke-npm.sh" in _runs(package)
