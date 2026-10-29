@@ -162,7 +162,9 @@ def test_a_personal_skill_cannot_silently_shadow_a_team_declared_name(af_bin: Pa
     _local_same_name(rp)
     before = sh.residue(rp)
     refusal = sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))
-    assert refusal["refused"] == "skill_shadow", refusal
+    # §32.x PR 16 start codes: V23 → `declaration` (merge with PR 16 — was `skill_shadow`).
+    assert refusal["refused"] == "declaration", refusal
+    assert [e["code"] for e in refusal["errors"]] == ["V23"] and "shadowable" in refusal["message"]
     assert sh.residue(rp) == before
     allowed = _team_repo(af_bin, tmp_path / "allowed",
                          f"{{name: house-rules, source: repo, path: {PROJECT}, shadowable: true}}")
@@ -183,9 +185,14 @@ def test_a_locked_team_skill_cannot_be_shadowed_or_detached_personally(af_bin: P
     sh.af(rp, "abort", "--run", body["run"])
     before = sh.residue(rp)
     _local_same_name(rp)
-    assert sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))["refused"] == "skill_locked"
+    # §32.x PR 16 start codes: V23·V25 → `declaration` (merge with PR 16 — was `skill_locked`).
+    shadowed = sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))
+    assert shadowed["refused"] == "declaration" and [e["code"] for e in shadowed["errors"]] == ["V23"]
+    assert "locked" in shadowed["message"]
     _detach_only(rp)
-    assert sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))["refused"] == "skill_locked"
+    detached = sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))
+    assert detached["refused"] == "declaration" and [e["code"] for e in detached["errors"]] == ["V25"]
+    assert "locked" in detached["message"]
     assert sh.residue(rp)["runs"] == before["runs"]
 
 
@@ -194,7 +201,10 @@ def test_team_policy_can_refuse_the_personal_detach_of_a_team_attach(af_bin: Pat
     skill = f"{{name: house-rules, source: repo, path: {PROJECT}}}"
     rp = _team_repo(af_bin, tmp_path, skill, envelope="policy_envelope:\n  skills:\n    local_detach: refuse\n")
     _detach_only(rp)
-    assert sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))["refused"] == "skill_detach_refused"
+    # §32.x PR 16 start codes: V25 → `declaration` (merge with PR 16 — was `skill_detach_refused`).
+    refused = sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))
+    assert refused["refused"] == "declaration" and [e["code"] for e in refused["errors"]] == ["V25"]
+    assert "local_detach is refuse" in refused["message"]
     default = _team_repo(af_bin, tmp_path / "default", skill)
     _detach_only(default)
     body, _ = sh.ok_start(default, "--spec", str(sh.spec_file(default)))

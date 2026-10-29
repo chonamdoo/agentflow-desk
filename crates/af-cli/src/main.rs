@@ -13,7 +13,8 @@
 //! entry points (design §6 `hook`, §7.2: guard 2·bind·tripwire·spool) and the
 //! read-only host adapter views `af host …` (design §8.2) and `sandbox
 //! probe|exec` (PR 8, relayed like every non-self-handled command), and
-//! `stack list|check|confirm|set|remove` (PR 17). Arguments match
+//! `stack list|check|confirm|set|remove` (PR 17), and
+//! `skill attach|detach|add|list|show|check` (PR 16). Arguments match
 //! exactly; there is no prefix abbreviation. Anything else is a usage
 //! error (exit 2) that writes nothing to stdout.
 //!
@@ -42,6 +43,8 @@ mod render_cmd;
 mod review;
 mod runsel;
 mod sandbox_cmd;
+mod skill_cmd;
+mod skillset;
 mod stack;
 mod stack_staging;
 mod start;
@@ -84,7 +87,10 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af decl stacks | af stack detect [--json] [--max-depth N] \
                      | af sandbox probe | af sandbox exec ... \
                      | af stack list [--run <uuidv7>] [--json] | af stack check \
-                     | af stack confirm|set|remove … [--dry-run]";
+                     | af stack confirm|set|remove … [--dry-run] \
+                     | af skill attach|detach <name> --node <path> [--composition <id@ver>] [--local] [--dry-run] \
+                     | af skill add <path> [--node <path>] [--dry-run] \
+                     | af skill list [--node <path>] [--run <uuidv7>] [--json] | af skill show <name> | af skill check";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
@@ -174,6 +180,7 @@ enum Command {
     StackDetect(Vec<String>),
     Host(host::HostCommand),
     Stack(Vec<String>),
+    Skill(Vec<String>),
     Recorder(recorder::Recorder),
 }
 
@@ -250,6 +257,7 @@ fn parse(args: &[String]) -> Option<Command> {
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
         ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
+        ["skill", _, ..] => Some(Command::Skill(args[1..].to_vec())),
         _ => None,
     }
 }
@@ -504,6 +512,7 @@ fn run(command: &Command) -> Outcome {
         Command::StackDetect(args) => stack::detect_command(args),
         Command::Host(command) => host::run(command),
         Command::Stack(args) => stack_staging::run(args),
+        Command::Skill(args) => skill_cmd::run(args),
         other => Ok((stub(other), 0)),
     }
 }

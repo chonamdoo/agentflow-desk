@@ -1451,6 +1451,11 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         row["profile_digests"] = Value::Object(digests);
         // The card line (R15 §2.6, PR 17): pin and ledger facts only.
         row["stacks_card"] = json!(crate::stack_staging::card(records));
+        // The skills line (R14 r1 §3.5, PR 16): pin and ledger facts + pending staging.
+        row["skills_card"] = json!(crate::skill_cmd::card(
+            records,
+            crate::skill_cmd::pending(&w.common)
+        ));
     }
     if let Some((name, path)) = &view.ws {
         let present = af_boundary::repo::registration(&w.common, path).is_some();
