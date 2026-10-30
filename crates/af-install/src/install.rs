@@ -200,6 +200,16 @@ fn value_of(
     }
 }
 
+/// `kit.json.hooks`: `prompt_context: true` only with the opt-in — a default
+/// install's record keeps its bytes (design §32.x `feat/1b-prompt-context`).
+fn hooks_record(enabled: bool, hosts: &[&str], prompt_context: bool) -> Value {
+    let mut record = json!({"enabled": enabled, "hosts": hosts});
+    if prompt_context {
+        record["prompt_context"] = json!(true);
+    }
+    record
+}
+
 /// Parse `install` arguments. `--help`/`-h` anywhere is a question, never
 /// an install, and wins over every other error (#187).
 pub fn parse(args: &[String]) -> Result<Parsed, String> {
@@ -2252,8 +2262,8 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
             "installed_at": installed_at,
             "updated_at": now,
             "profile": {"selected": selected, "selected_by": selected_by, "installed": installed},
-            "hooks": {"enabled": opts.hooks && !registered_hosts.is_empty(), "hosts": registered_hosts,
-                      "prompt_context": opts.prompt_context},
+            "hooks": hooks_record(opts.hooks && !registered_hosts.is_empty(), &registered_hosts,
+                                  opts.prompt_context),
             "managed_hooks": claude::managed_hooks_with(
                 if opts.hooks { &registered_hosts } else { &[] },
                 opts.prompt_context,

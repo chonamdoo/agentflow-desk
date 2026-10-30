@@ -59,7 +59,7 @@ def test_default_install_registers_no_prompt_context(af_bin: Path, tmp_path: Pat
     rp = sh.setup(af_bin, tmp_path)
     assert "UserPromptSubmit" not in ih.claude_settings(rp.leader).get("hooks", {})
     kit = ih.kit_json(rp.leader)
-    assert kit["hooks"]["prompt_context"] is False
+    assert "prompt_context" not in kit["hooks"]
     assert "prompt-context" not in kit["managed_hooks"]
 
 
@@ -80,7 +80,7 @@ def test_prompt_context_opt_in_registers_one_claude_hook_and_is_not_sticky(af_bi
     again = ih.ok_install(af_bin, rp.leader, rp.home)
     assert "prompt-context" not in again.stdout
     assert "UserPromptSubmit" not in ih.claude_settings(rp.leader).get("hooks", {})
-    assert ih.kit_json(rp.leader)["hooks"]["prompt_context"] is False
+    assert "prompt_context" not in ih.kit_json(rp.leader)["hooks"]
     assert json.loads(sh.af(rp, "status").stdout)["install"]["hook_integrity"]["state"] == "ok"
 
     before = ih.tree_state(rp.leader, skip=(".git",))
