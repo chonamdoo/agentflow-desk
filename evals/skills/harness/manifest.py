@@ -21,7 +21,7 @@ REQUIRED = {
     "pricing_digest": str,        # pricing.json used for "API list price" estimates
     "budget": dict,               # {job_cap_usd, run_cap_usd, wall_minutes}
     "corpus_digest": str,         # sha256 of the corpus manifest of this stage's set
-    "analysis_digest": str,       # sha256 of harness/{stats,decide}.py at registration
+    "analysis_digest": str,       # sha256 of the analysis code at registration (ANALYSIS_FILES)
     "arms": list,                 # ["on", "native", "off"]
     "strata": list,               # ["S1", "S2", "S3", "S4"]
 }
@@ -91,12 +91,41 @@ def drift(manifest: dict, observed: dict, *, arm: str = "on") -> list[str]:
         out.append("treatment_digest")
     if observed.get("fallback_used"):
         out.append("fallback_used")
+    # Stage C v2 (§17 Stage C v2 2·8·9): the on arm's af run pins — each is
+    # compared only when the pin names it, and an unobserved value is drift.
+    if arm == "on":
+        if manifest.get("af_sha256") is not None and observed.get("af_sha256") != manifest["af_sha256"]:
+            out.append("af_sha256")
+        if manifest.get("kit_digest") is not None and observed.get("kit_digest") != manifest["kit_digest"]:
+            out.append("kit_digest")
+        if manifest.get("principal") is not None and observed.get("principal") != manifest["principal"]:
+            out.append("principal")
+        if manifest.get("install_shape") and observed.get("install_ok") is not True:
+            out.append("install_shape")
+        reviewers = manifest.get("reviewers")
+        if reviewers is not None:
+            seen = observed.get("kit_providers") or {}
+            if any(seen.get(name) != sha for name, sha in reviewers.items()):
+                out.append("reviewer_sha256")
     return out
 
 
+# §17 Stage C v2 6: the analysis code whose sha256 is fixed with the sealed
+# set (paths relative to `evals/skills`).
+ANALYSIS_FILES = ("harness/decide.py", "harness/stats.py", "harness/analyze.py", "harness/oracle.py",
+                  "harness/corpus.py", "harness/runner.py", "stage_c.py", "stage_c_report.py", "lumi_pilot.py")
+
+
+def analysis_files(skills_dir: Path) -> dict[str, str]:
+    """Each analysis file's sha256 (the per-file list the tag message carries)."""
+    return {name: hashlib.sha256((skills_dir / name).read_bytes()).hexdigest() for name in ANALYSIS_FILES}
+
+
 def analysis_digest(harness_dir: Path) -> str:
-    """sha256 over the analysis code that decides the result."""
+    """sha256 over the analysis code that decides the result: every file of
+    `ANALYSIS_FILES` (`harness_dir` is `evals/skills/harness`)."""
+    skills_dir = harness_dir.parent
     h = hashlib.sha256()
-    for name in ("stats.py", "decide.py"):
-        h.update(name.encode() + b"\0" + (harness_dir / name).read_bytes() + b"\0")
+    for name in ANALYSIS_FILES:
+        h.update(name.encode() + b"\0" + (skills_dir / name).read_bytes() + b"\0")
     return h.hexdigest()
