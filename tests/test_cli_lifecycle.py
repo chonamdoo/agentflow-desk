@@ -263,6 +263,29 @@ def test_start_from_linked_worktree_reuses_only_with_explicit_flag(af_bin: Path,
     assert sh.worktree_list(rp) == listed  # no third checkout
 
 
+def test_reuse_existing_worktree_banners_an_unconfirmed_spec_delta(af_bin: Path, tmp_path: Path):
+    """원장 #116 — 유지(명시 재사용은 그 자리에서) / #162 — 유지(초기 SPEC 무승인 baseline — 거부하지 않고 배너만) — 설계 §32.x `feat/1b-prompt-context`(midrun r1 J L6): 끝난 이전 run이 확인하지 않은 SPEC delta가 그 checkout의 artifact에 남아 있으면 `start --reuse-existing-worktree`는 `W-SPEC-DELTA` 배너(`<kind> <spec_id>`만, 요구문 없음)를 내고, ledger에는 아무것도 남기지 않는다; delta가 없으면 배너 0."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    wt = ih.linked_worktree(rp.leader, tmp_path / "work", "feature")
+    first, _ = sh.ok_start(rp, "--reuse-existing-worktree", "--spec", str(sh.spec_file(rp)), cwd=wt)
+    assert all(b["code"] != "W-SPEC-DELTA" for b in first["banners"])
+    run = first["run"]
+    sh.to_work(rp, run, ws=wt)
+    baseline = (wt / sh.SPEC_PATH).read_text()
+    (wt / sh.SPEC_PATH).write_text(baseline + "- S9: counts the failures (verify: manual)\n")
+    assert sh.report(sh.af(rp, "continue", "--run", run, cwd=wt))["observed"]["spec"] == "recorded"
+    assert sh.af(rp, "abort", "--run", run).returncode == 0
+    again, _ = sh.ok_start(rp, "--reuse-existing-worktree", cwd=wt)
+    [banner] = [b for b in again["banners"] if b["code"] == "W-SPEC-DELTA"]
+    assert run in banner["text"] and "rev 1" in banner["text"] and "added S9" in banner["text"]
+    assert "counts the failures" not in banner["text"]
+    assert "W-SPEC-DELTA" not in json.dumps(sh.records(rp, again["run"]))
+    assert sh.af(rp, "abort", "--run", again["run"]).returncode == 0
+    (wt / sh.SPEC_PATH).write_text(baseline)
+    quiet, _ = sh.ok_start(rp, "--reuse-existing-worktree", cwd=wt)
+    assert all(b["code"] != "W-SPEC-DELTA" for b in quiet["banners"]), [b for b in quiet["banners"] if b["code"] == "W-SPEC-DELTA"]
+
+
 def test_adoption_of_a_checkout_owned_by_another_run_is_refused(af_bin: Path, tmp_path: Path):
     """원장 #152 — 유지(경로·등록만으로 checkout을 신뢰하지 않고 활성 run 중 채택은 거절 — 다른 run의 int ws를 `--reuse-existing-worktree`로 가로채지 못한다)."""
     rp, a, _ = _started(af_bin, tmp_path)

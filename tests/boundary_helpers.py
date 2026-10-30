@@ -31,7 +31,7 @@ import install_helpers as ih
 import ledger_fixture as lf
 
 HOST_FLAG_HOOKS = {"bind-host-worktree", "spool-command-run", "session-render", "session-compacting",
-                   "comment-checker", "stop-gate"}
+                   "comment-checker", "stop-gate", "prompt-context"}
 SESSION = "sess-A"
 
 
