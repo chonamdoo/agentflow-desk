@@ -24,6 +24,13 @@
 //!   does not allow staging) still passes V29, and every free string passes
 //!   `secret_shaped()` before it is staged (v2.10.12 §32.12).
 //!
+//! An ambiguous `confirm --from-detect` without `--select` asks on a
+//! terminal (`crate::picker`; the chosen rows become `--select` words and
+//! take the typed command's path) and refuses everywhere else. `check` also
+//! previews `start`'s build-tool rule on HEAD's tree. `apply [--drop <seq>]`
+//! is the install-grade application layer, `crate::stack_apply` (§32.x
+//! feat/1b-stack-apply).
+//!
 //! The status card line (`card`) is a function of a run's pin and ledger
 //! facts only.
 
@@ -45,7 +52,8 @@ pub const USAGE: &str = "usage: af stack detect [--json] [--max-depth N] \
                          | af stack confirm --from-detect [--select <profile>[:<root>]]… [--dry-run] \
                          | af stack set <id> --profile <p> --root <path> [--provision-root <path>] \
                          [--depends-on <id>]… [--gates-always] [--local] [--dry-run] \
-                         | af stack remove <id> [--dry-run]";
+                         | af stack remove <id> [--dry-run] \
+                         | af stack apply [--drop <seq>] [--dry-run]";
 
 type Outcome = Result<(String, u8), (String, u8)>;
 
@@ -79,6 +87,11 @@ pub enum Verb {
     },
     Remove {
         id: String,
+        dry_run: bool,
+    },
+    /// The application layer (install grade, `crate::stack_apply`).
+    Apply {
+        drop: Option<u64>,
         dry_run: bool,
     },
 }
@@ -236,6 +249,27 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
             }
             Ok(Verb::Remove { id, dry_run })
         }
+        "apply" => {
+            let (mut drop, mut dry_run) = (None, false);
+            while let Some(a) = it.next() {
+                match a.as_str() {
+                    "--dry-run" if !dry_run => dry_run = true,
+                    "--drop" if drop.is_none() => {
+                        let v = value(&mut it, a)?;
+                        let seq = v
+                            .parse::<u64>()
+                            .ok()
+                            .filter(|n| *n >= 1 && v.bytes().all(|b| b.is_ascii_digit()))
+                            .ok_or_else(|| {
+                                format!("--drop takes a staged seq (1, 2, …), got {v:?}")
+                            })?;
+                        drop = Some(seq);
+                    }
+                    other => return Err(format!("unexpected argument {other:?}")),
+                }
+            }
+            Ok(Verb::Apply { drop, dry_run })
+        }
         other => Err(format!("unknown verb {other:?}")),
     }
 }
@@ -290,7 +324,7 @@ pub(crate) fn candidate_id(root: &str, single: bool, taken: &[String]) -> String
 }
 
 /// A stack declaration with every default spelled out (for comparison).
-fn normalized(stack: &Value) -> Value {
+pub(crate) fn normalized(stack: &Value) -> Value {
     let root = stack["root"].as_str().unwrap_or(".");
     json!({
         "id": stack["id"],
@@ -304,19 +338,19 @@ fn normalized(stack: &Value) -> Value {
 
 // --- where ----------------------------------------------------------------------------------
 
-struct Here {
-    top: PathBuf,
-    linked: bool,
-    leader: PathBuf,
-    common: PathBuf,
-    tool: PathBuf,
+pub(crate) struct Here {
+    pub(crate) top: PathBuf,
+    pub(crate) linked: bool,
+    pub(crate) leader: PathBuf,
+    pub(crate) common: PathBuf,
+    pub(crate) tool: PathBuf,
 }
 
 fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn here() -> Result<Here, (String, u8)> {
+pub(crate) fn here() -> Result<Here, (String, u8)> {
     let cwd = std::env::current_dir().map_err(|e| (format!("working directory: {e}"), 2))?;
     let location = af_git::locate(&cwd).map_err(|e| (format!("{e}"), 2))?;
     let leader = af_install::target::leader_of(&location.common).ok_or_else(|| {
@@ -355,7 +389,11 @@ fn declarations(h: &Here) -> Result<Decls, (String, u8)> {
 }
 
 /// What the next `start` would pin from `decls` (it runs from the leader).
-fn preview(h: &Here, decls: &Decls, views: &[runsel::RunView]) -> Result<StackPins, Refusal> {
+pub(crate) fn preview(
+    h: &Here,
+    decls: &Decls,
+    views: &[runsel::RunView],
+) -> Result<StackPins, Refusal> {
     let previous = start::previous_stack_pin(views);
     start::pin_stacks(
         &h.leader,
@@ -367,7 +405,7 @@ fn preview(h: &Here, decls: &Decls, views: &[runsel::RunView]) -> Result<StackPi
     )
 }
 
-fn refusal_value(r: &Refusal) -> Value {
+pub(crate) fn refusal_value(r: &Refusal) -> Value {
     let mut v = json!({"code": r.code, "message": r.message});
     for (k, item) in &r.extra {
         v[k] = item.clone();
@@ -403,7 +441,7 @@ fn rows(pins: &StackPins) -> Vec<Value> {
         .collect()
 }
 
-fn short_rows(pins: &StackPins) -> Vec<Value> {
+pub(crate) fn short_rows(pins: &StackPins) -> Vec<Value> {
     pins.stack_pins
         .iter()
         .map(|s| {
@@ -718,8 +756,35 @@ pub(crate) fn check_at(
 fn check_report(h: &Here) -> Result<(Value, Option<StackPins>), (String, u8)> {
     let views = runsel::all(&h.leader, &h.common);
     let decls = declarations(h)?;
-    let digest = declaration_digest(&decls);
-    let (mut out, pins) = match preview(h, &decls, &views) {
+    Ok(check_with(h, &decls, &views))
+}
+
+/// Whether `rel` is in the tree of the leader's `HEAD` (the `af stack check`
+/// preview of `start`'s base-tree build-tool rule, §32.x feat/1b-stack-apply);
+/// no `HEAD` or a git that does not answer is "absent".
+fn in_head(h: &Here, rel: &str) -> bool {
+    let ctl = crate::gitctl::Ctl {
+        path: h.tool.clone(),
+        gitconfig: h.common.join("agent-flow").join("gitconfig"),
+    };
+    ctl.run(
+        &h.leader,
+        crate::gitctl::Mode::Observe,
+        &["cat-file", "-e", &format!("HEAD:{rel}")],
+    )
+    .is_ok_and(|(code, _, _)| code == 0)
+}
+
+/// The `af stack check` report of `decls` (and the pins of the next `start`
+/// when it would pin): `af stack apply` checks the declarations it is about
+/// to write with it.
+pub(crate) fn check_with(
+    h: &Here,
+    decls: &Decls,
+    views: &[runsel::RunView],
+) -> (Value, Option<StackPins>) {
+    let digest = declaration_digest(decls);
+    let (mut out, pins) = match preview(h, decls, views) {
         Ok(pins) => (
             json!({
                 "ok": true, "errors": [], "warnings": pins.banners, "stacks": rows(&pins),
@@ -735,8 +800,17 @@ fn check_report(h: &Here) -> Result<(Value, Option<StackPins>), (String, u8)> {
             None,
         ),
     };
+    // The build-tool rule `start` judges on its base tree, previewed on HEAD's.
+    if let Some(p) = &pins
+        && let Err(r) = start::build_tool_conflict(&p.pinned, &mut |rel| in_head(h, rel))
+    {
+        out["errors"]
+            .as_array_mut()
+            .expect("errors is an array")
+            .push(refusal_value(&r));
+    }
     // Staged declarations this selection does not use still pass V29.
-    for message in start::staged_violations(&h.leader, &h.leader, &decls) {
+    for message in start::staged_violations(&h.leader, &h.leader, decls) {
         let errors = out["errors"].as_array_mut().expect("errors is an array");
         if !errors.iter().any(|e| e["message"] == json!(message)) {
             errors.push(json!({"code": "declaration", "message": message}));
@@ -744,7 +818,7 @@ fn check_report(h: &Here) -> Result<(Value, Option<StackPins>), (String, u8)> {
     }
     let ok = out["errors"].as_array().is_some_and(Vec::is_empty);
     out["ok"] = json!(ok);
-    Ok((out, pins))
+    (out, pins)
 }
 
 // --- staging verbs --------------------------------------------------------------------------
@@ -820,6 +894,7 @@ fn confirm_ops(
     h: &Here,
     decls: &Decls,
     select: &[String],
+    picked: &mut Vec<String>,
 ) -> Result<Vec<Op>, (Value, Option<Value>)> {
     let depth = decls
         .team
@@ -846,6 +921,57 @@ fn confirm_ops(
         .iter()
         .filter(|c| c.confidence != af_core::detect::Confidence::Error && c.profile.is_some())
         .collect();
+    // An ambiguous detection without `--select`: on a terminal the picker
+    // asks, and the chosen rows become the `--select` words (§32.x
+    // feat/1b-stack-apply); elsewhere the refusal below, unchanged.
+    let ambiguous = report
+        .candidates
+        .iter()
+        .any(|c| c.confidence != af_core::detect::Confidence::Exact);
+    let mut select = select.to_vec();
+    if select.is_empty() && ambiguous && !usable.is_empty() && crate::picker::available() {
+        let rows: Vec<String> = usable
+            .iter()
+            .map(|c| {
+                let confidence = serde_json::to_value(c.confidence)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let signals: Vec<String> = c.signals.iter().map(|s| s.path.clone()).collect();
+                format!(
+                    "{}  {}  ({confidence}; signals: {})",
+                    c.profile.as_deref().unwrap_or(""),
+                    c.root,
+                    signals.join(", ")
+                )
+            })
+            .collect();
+        match crate::picker::choose(
+            "stack detection is ambiguous — choose the stacks to confirm:",
+            &rows,
+        ) {
+            Ok(chosen) => {
+                select = chosen
+                    .iter()
+                    .map(|&i| {
+                        format!(
+                            "{}:{}",
+                            usable[i].profile.as_deref().unwrap_or(""),
+                            usable[i].root
+                        )
+                    })
+                    .collect();
+                picked.clone_from(&select);
+            }
+            Err(why) => {
+                return Err(fail(
+                    "cancelled",
+                    format!("the picker chose nothing ({why}); nothing was staged"),
+                ));
+            }
+        }
+    }
+    let select = select.as_slice();
     let chosen: Vec<&af_core::detect::Candidate> = if select.is_empty() {
         if report.candidates.is_empty() {
             return Err(fail(
@@ -1008,8 +1134,9 @@ fn staging_verb(verb: &Verb) -> Outcome {
     };
     let mut errors: Vec<Value> = Vec::new();
     let mut candidates: Option<Value> = None;
+    let mut picked: Vec<String> = Vec::new();
     let ops: Vec<Op> = match verb {
-        Verb::Confirm { select, .. } => match confirm_ops(&h, &decls, select) {
+        Verb::Confirm { select, .. } => match confirm_ops(&h, &decls, select, &mut picked) {
             Ok(ops) => ops,
             Err((e, c)) => {
                 errors.push(e);
@@ -1167,6 +1294,9 @@ fn staging_verb(verb: &Verb) -> Outcome {
     if name == "confirm" {
         out["source_checkout"] = json!(h.leader);
     }
+    if !picked.is_empty() {
+        out["picked"] = json!(picked);
+    }
     if !out["errors"].as_array().is_some_and(Vec::is_empty) {
         return Ok((line(&out), 2));
     }
@@ -1208,6 +1338,7 @@ pub fn run(args: &[String]) -> Outcome {
     match &verb {
         Verb::List { run, json } => list(run.as_deref(), *json),
         Verb::Check => check(),
+        Verb::Apply { drop, dry_run } => crate::stack_apply::run(*drop, *dry_run),
         _ => staging_verb(&verb),
     }
 }
@@ -1232,6 +1363,13 @@ mod tests {
             })
         );
         assert_eq!(parse(&words(&["check"])), Ok(Verb::Check));
+        assert_eq!(
+            parse(&words(&["apply", "--dry-run", "--drop", "2"])),
+            Ok(Verb::Apply {
+                drop: Some(2),
+                dry_run: true
+            })
+        );
         assert_eq!(
             parse(&words(&[
                 "confirm",
@@ -1283,7 +1421,12 @@ mod tests {
             &["set", "--profile", "p", "--root", "."],
             &["remove"],
             &["remove", "a", "--local"],
-            &["apply"],
+            &["apply", "--drop"],
+            &["apply", "--drop", "0"],
+            &["apply", "--drop", "+1"],
+            &["apply", "--drop", "1", "--drop", "2"],
+            &["apply", "--dry-run", "--dry-run"],
+            &["apply", "--local"],
             &[],
         ] {
             assert!(parse(&words(bad)).is_err(), "{bad:?}");

@@ -157,6 +157,9 @@ pub struct Spec {
     /// Every managed command carries `--host <host>` (rule 4 attribution:
     /// only Claude's guard commands go without the flag).
     pub flag_all: bool,
+    /// The portable form (design §32.x `feat/1b-multi` 1): the command runs
+    /// `"$CLAUDE_PROJECT_DIR"/.agent-flow/bin/af`, never a machine path.
+    pub portable: bool,
 }
 
 pub const CLAUDE: Spec = Spec {
@@ -165,6 +168,27 @@ pub const CLAUDE: Spec = Spec {
     hooks: &HOOKS,
     event_order: &EVENT_ORDER,
     flag_all: false,
+    portable: false,
+};
+
+/// The tracked, shared Claude settings file of `install --registration
+/// shared` (U2 (6), D-H4).
+pub const SHARED_SETTINGS: &str = ".claude/settings.json";
+/// The managed argv0 of a portable entry, compared before substitution
+/// (the shell word as Claude's `/bin/sh -c` receives it, quotes removed).
+pub const PORTABLE_ARGV0: &str = "$CLAUDE_PROJECT_DIR/.agent-flow/bin/af";
+/// How a portable command spells it (the variable quoted, the path not).
+const PORTABLE_COMMAND: &str = "\"$CLAUDE_PROJECT_DIR\"/.agent-flow/bin/af";
+/// The leader link the portable command resolves through.
+pub const PORTABLE_LINK: &str = ".agent-flow/bin/af";
+
+pub const CLAUDE_SHARED: Spec = Spec {
+    host: "claude",
+    file: SHARED_SETTINGS,
+    hooks: &HOOKS,
+    event_order: &EVENT_ORDER,
+    flag_all: false,
+    portable: true,
 };
 
 /// The Claude registration with the `prompt-context` opt-in (design §32.x
@@ -175,6 +199,7 @@ pub const CLAUDE_WITH_PROMPT_CONTEXT: Spec = Spec {
     hooks: &HOOKS_WITH_PROMPT_CONTEXT,
     event_order: &EVENT_ORDER_WITH_PROMPT_CONTEXT,
     flag_all: false,
+    portable: false,
 };
 
 /// The Claude registration an install writes: the default set, or the
@@ -263,6 +288,7 @@ pub const CODEX: Spec = Spec {
     hooks: &CODEX_HOOKS,
     event_order: &CODEX_EVENT_ORDER,
     flag_all: true,
+    portable: false,
 };
 
 /// POSIX shell quoting (the same output as Python's `shlex.quote`).
@@ -339,11 +365,12 @@ pub fn command(binary: &Path, hook: &ManagedHook) -> String {
 }
 
 pub fn command_for(spec: &Spec, binary: &Path, hook: &ManagedHook) -> String {
-    let mut out = format!(
-        "{} hook {}",
-        shell_quote(&binary.to_string_lossy()),
-        hook.name
-    );
+    let argv0 = if spec.portable {
+        PORTABLE_COMMAND.to_owned()
+    } else {
+        shell_quote(&binary.to_string_lossy())
+    };
+    let mut out = format!("{argv0} hook {}", hook.name);
     if hook.host_flag || spec.flag_all {
         out.push_str(" --host ");
         out.push_str(spec.host);
@@ -369,6 +396,19 @@ pub fn is_managed(command: &str, binary: &Path) -> bool {
     words.len() >= 2 && words[1] == "hook" && Path::new(&words[0]) == binary
 }
 
+/// [`is_managed`] for `spec`: a portable entry is recognised by its argv0
+/// string before substitution — exactly [`PORTABLE_ARGV0`] (no expansion,
+/// no path normalisation: `…/bin/../bin/af` is not managed).
+pub fn is_managed_for(spec: &Spec, command: &str, binary: &Path) -> bool {
+    if !spec.portable {
+        return is_managed(command, binary);
+    }
+    let Some(words) = shell_words(command) else {
+        return false;
+    };
+    words.len() >= 2 && words[1] == "hook" && words[0] == PORTABLE_ARGV0
+}
+
 /// The normalised projection of every managed entry (design §32.6,
 /// v2.10.4): placement (file), event, the block's own keys (matcher and any
 /// other option) and the whole hook object (type, command, options), as
@@ -392,7 +432,7 @@ pub fn managed_projection_for(spec: &Spec, settings: &Value, binary: &Path) -> V
                     .flatten()
                 {
                     if let Some(command) = hook.get("command").and_then(Value::as_str)
-                        && is_managed(command, binary)
+                        && is_managed_for(spec, command, binary)
                     {
                         out.push(json!({
                             "file": spec.file,
@@ -480,7 +520,7 @@ pub fn merge_for(
             entries.retain(|h| {
                 !h.get("command")
                     .and_then(Value::as_str)
-                    .is_some_and(|c| is_managed(c, binary))
+                    .is_some_and(|c| is_managed_for(spec, c, binary))
             });
             if entries.is_empty() && before > 0 {
                 continue;
@@ -681,6 +721,40 @@ mod tests {
         assert!(managed_projection(&off, binary).is_empty());
         assert_eq!(off["hooks"]["PreToolUse"], custom["hooks"]["PreToolUse"]);
         assert!(off["hooks"].get("PostToolUse").is_none());
+    }
+
+    #[test]
+    fn portable_entries_carry_no_machine_value_and_match_only_their_literal_argv0() {
+        let a = Path::new("/home/a/r/.git/agent-flow/kit/bin/af");
+        let b = Path::new("/srv/b/.git/agent-flow/kit/bin/af");
+        let one = merge_for(&CLAUDE_SHARED, None, a, true).unwrap();
+        let two = merge_for(&CLAUDE_SHARED, None, b, true).unwrap();
+        assert_eq!(one, two, "the shared file is the same in every clone");
+        assert!(!serde_json::to_string(&one).unwrap().contains("/home/a"));
+        assert!(verify_for(&CLAUDE_SHARED, &one, b, true).is_empty());
+        let command = command_for(&CLAUDE_SHARED, a, &HOOKS[0]);
+        assert_eq!(
+            command,
+            "\"$CLAUDE_PROJECT_DIR\"/.agent-flow/bin/af hook bind-host-worktree --host claude"
+        );
+        assert!(is_managed_for(&CLAUDE_SHARED, &command, a));
+        assert!(
+            !is_managed(&command, a),
+            "a portable entry is not a local one"
+        );
+        for other in [
+            "\"$CLAUDE_PROJECT_DIR\"/.agent-flow/bin/../bin/af hook bind-host-worktree",
+            "$HOME/.agent-flow/bin/af hook bind-host-worktree",
+            "/home/a/r/.git/agent-flow/kit/bin/af hook bind-host-worktree",
+        ] {
+            assert!(!is_managed_for(&CLAUDE_SHARED, other, a), "{other}");
+        }
+        // Removing the shared form leaves the user's keys.
+        let mut with_user = one.clone();
+        with_user["permissions"] = json!({"allow": ["Bash(ls:*)"]});
+        let off = merge_for(&CLAUDE_SHARED, Some(with_user), a, false).unwrap();
+        assert!(managed_projection_for(&CLAUDE_SHARED, &off, a).is_empty());
+        assert_eq!(off["permissions"], json!({"allow": ["Bash(ls:*)"]}));
     }
 
     #[test]

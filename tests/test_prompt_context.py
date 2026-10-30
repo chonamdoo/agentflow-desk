@@ -131,3 +131,24 @@ def test_prompt_context_is_silent_without_the_opt_in(af_bin: Path, tmp_path: Pat
     rp, run, ws = _owned_work(af_bin, tmp_path)
     result = _prompt(rp, ws, "sess-owner")
     assert result.returncode == 0 and result.stdout == "", result.stdout
+
+
+def test_prompt_context_is_local_form_only_and_uninstall_removes_it(af_bin: Path, tmp_path: Path):
+    """원장 #162 — 유지(clone별 opt-in이 공유 파일로 번지지 않음) / #42 — 유지(uninstall은 managed 항목만 지운다) — 설계 §32.x `feat/1b-prompt-context`·§31(1b-multi 합성): `--prompt-context --registration shared`는 rc 2·쓰기 0, shared로 기록된 checkout에서 `--prompt-context`만 주어도 거부되며, local opt-in 설치본의 `uninstall`은 `UserPromptSubmit` 항목까지 지운다."""
+    rp = sh.setup(af_bin, tmp_path, install_args=("--prompt-context",))
+    before = ih.tree_state(rp.leader, skip=(".git",))
+    both = ih.install(af_bin, rp.leader, rp.home, "--prompt-context", "--registration", "shared")
+    assert both.returncode == 2 and "--prompt-context" in both.stderr, both.stderr
+    assert ih.tree_state(rp.leader, skip=(".git",)) == before
+    done = ih.run(af_bin, "uninstall", cwd=rp.leader, home=rp.home)
+    assert done.returncode == 0, done.stdout + done.stderr
+    settings = rp.leader / ".claude" / "settings.local.json"
+    if settings.exists():
+        assert "UserPromptSubmit" not in json.loads(settings.read_text()).get("hooks", {})
+        assert "prompt-context" not in settings.read_text()
+
+    shared = sh.setup(af_bin, tmp_path / "shared", install_args=("--registration", "shared"))
+    before = ih.tree_state(shared.leader, skip=(".git",))
+    refused = ih.install(af_bin, shared.leader, shared.home, "--prompt-context")
+    assert refused.returncode == 2 and "--prompt-context" in refused.stderr, refused.stdout + refused.stderr
+    assert ih.tree_state(shared.leader, skip=(".git",)) == before

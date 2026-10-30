@@ -671,6 +671,7 @@ fn decls_with(h: &Here, files: &Files, staging: &[Value]) -> Result<Decls, Findi
         team: files.team.as_ref().map(|t| t.clone().into_bytes()),
         skills_local: files.local.as_ref().map(|t| t.clone().into_bytes()),
         skills_staging: staging.to_vec(),
+        stacks: None,
     };
     start::declarations_with(&h.leader, &h.common, Some(&over)).map_err(|e| {
         finding(
@@ -718,6 +719,7 @@ pub fn run(verb: &Verb) -> Outcome {
         team: team_bytes.clone(),
         skills_local: local_bytes.clone(),
         skills_staging: staged.clone(),
+        stacks: None,
     };
     let decls = start::declarations_with(&h.leader, &h.common, Some(&over))
         .map_err(|e| (e.to_string(), 2))?;

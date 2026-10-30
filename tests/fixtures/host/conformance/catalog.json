@@ -19,7 +19,8 @@
      "guards": [
       "tests/test_hooks.py::test_claude_registration_is_machine_local_and_untracked",
       "tests/test_install_integrity.py::test_registration_digest_covers_matcher_and_hook_options",
-      "tests/test_conformance.py::test_ld_c20_registered_commands_reach_binding_and_spool"
+      "tests/test_conformance.py::test_ld_c20_registered_commands_reach_binding_and_spool",
+      "tests/test_registration_shared.py::test_shared_registration_committed_by_a_teammate_needs_an_explicit_choice"
      ]
     },
     "codex": {
@@ -685,7 +686,8 @@
      "guards": [
       "tests/test_hooks.py::test_hook_integrity_violation_is_judged_before_leader_snapshot",
       "tests/test_hooks.py::test_recovery_commands_survive_a_hook_integrity_violation",
-      "tests/test_install_integrity.py::test_registration_digest_covers_matcher_and_hook_options"
+      "tests/test_install_integrity.py::test_registration_digest_covers_matcher_and_hook_options",
+      "tests/test_registration_shared.py::test_portable_registration_resolves_to_the_kit_inode"
      ]
     },
     "codex": {
@@ -961,7 +963,8 @@
      "ld": "pass",
      "lh": "pass",
      "guards": [
-      "tests/test_conformance.py::test_ld_c20_registered_commands_reach_binding_and_spool"
+      "tests/test_conformance.py::test_ld_c20_registered_commands_reach_binding_and_spool",
+      "tests/test_registration_shared.py::test_shared_registration_commands_reach_binding_and_spool"
      ]
     },
     "codex": {

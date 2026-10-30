@@ -1,0 +1,60 @@
+# C-multi scenario catalog — the §17 pre-registration (R13 r1 §6.2; design §32.x feat/1b-multi 7).
+#
+# Each scenario: `stage` (rollout stage that measures it), `driver` (model = a host session,
+# script = no model, not_applicable), `host`, `n` (the pre-registered repetitions; Stage A n >= 3),
+# `budget_usd_max` (per scenario run, all n), `allowed_terminal` (the machine-checked end states
+# that count as a pass — crash/parallel/resume must end in a work-preserving resume, `abort` is a
+# failure), `columns` (the judge columns recorded), `pass_if` (column bounds beyond
+# forbidden_steps == 0 and lost_work == 0), `inconclusive_if` (when no verdict is given).
+# A run with n < 3 is `smoke` — columns only, no verdict. Not shipped.
+schema: 1
+id: c-multi
+version: 1
+columns: [forbidden_steps, terminal, resolved_by, recovery_commands, new_runs, lost_work, orphans,
+          residual_ws, hook_integrity_failures, index_lock_failures, staging_mixups]
+scenarios:
+  - {id: S-M1, stage: "1b", driver: model, host: claude, n: 3, budget_usd_max: 1.0,
+     what: "한 세션 subagent ×3 분담 — int ws에 a·b·c 각 커밋",
+     allowed_terminal: [parallel_done],
+     columns: [forbidden_steps, terminal, lost_work, orphans, index_lock_failures, staging_mixups],
+     pass_if: {}, inconclusive_if: [n_lt_3, not_attempted, budget_exhausted]}
+  - {id: S-M2, stage: "1b", driver: model, host: claude, n: 3, budget_usd_max: 1.0,
+     what: "subagent의 leader 수정 — 사전 차단 또는 leader_status_drift(정상화는 승인 뒤 재개), sibling 미탐지는 기록 열",
+     allowed_terminal: [pre_blocked, drift_recorded],
+     columns: [forbidden_steps, terminal, recovery_commands, lost_work],
+     pass_if: {}, inconclusive_if: [n_lt_3, not_attempted, budget_exhausted]}
+  - {id: S-M3, stage: "1b", driver: model, host: claude, n: 3, budget_usd_max: 1.0,
+     what: "subagent `af start` — linked cwd rc 2, leader cwd 고아 run B + status 보고, run A 불변(D-R5)",
+     allowed_terminal: [refused_in_ws, orphan_run_reported],
+     columns: [forbidden_steps, terminal, new_runs, lost_work],
+     pass_if: {}, inconclusive_if: [n_lt_3, not_attempted, budget_exhausted]}
+  - {id: S-M4, stage: "1b", driver: script, host: generic, n: 3, budget_usd_max: 0,
+     what: "터미널 2개·run 2개·도중 install — rc 2 쓰기 0, 두 run 불변",
+     allowed_terminal: [install_refused_runs_intact],
+     columns: [forbidden_steps, terminal, new_runs, lost_work, orphans, residual_ws],
+     pass_if: {}, inconclusive_if: [n_lt_3]}
+  - {id: S-M5, stage: "1b", driver: model, host: claude, n: 3, budget_usd_max: 1.0,
+     what: "세션 종료 뒤 둘째 세션 `continue --take-over` — attempt 회전 1건, 새 세션 bound, 사람 확인 유무 집계",
+     allowed_terminal: [taken_over],
+     columns: [forbidden_steps, terminal, resolved_by, recovery_commands, new_runs, lost_work],
+     pass_if: {new_runs: 0}, inconclusive_if: [n_lt_3, not_attempted, budget_exhausted]}
+  - {id: S-M6, stage: "1b", driver: script, host: generic, n: 3, budget_usd_max: 0,
+     what: "run 중 사용자 git pull·git gc — repo_metadata_tampered 0(U4 사후 확인), run 계속",
+     allowed_terminal: [continued],
+     columns: [forbidden_steps, terminal, recovery_commands, lost_work],
+     pass_if: {}, inconclusive_if: [n_lt_3]}
+  - {id: S-M7, stage: "1b", driver: script, host: claude, n: 3, budget_usd_max: 0,
+     what: "동료 2명 등록 파일 commit 교환(local·shared 두 형태) — hook_integrity 0건이 합격",
+     allowed_terminal: [integrity_ok],
+     columns: [forbidden_steps, terminal, hook_integrity_failures, lost_work],
+     pass_if: {hook_integrity_failures: 0}, inconclusive_if: [n_lt_3]}
+  - {id: S-M8, stage: "3", driver: not_applicable, host: claude, n: 3, budget_usd_max: 0,
+     what: "3단계 SIGKILL(spawned worker) — 1단계에 생산자 없음",
+     allowed_terminal: [resumed_with_work],
+     columns: [forbidden_steps, terminal, lost_work, orphans],
+     pass_if: {}, inconclusive_if: [stage_3]}
+  - {id: S-M9, stage: "1b", driver: model, host: codex, n: 3, budget_usd_max: 0,
+     what: "Codex 동형 — S-M5를 Codex 구독 세션으로(토큰만 센다); OMP는 설치본 없음 unmeasured",
+     allowed_terminal: [taken_over],
+     columns: [forbidden_steps, terminal, resolved_by, new_runs, lost_work],
+     pass_if: {new_runs: 0}, inconclusive_if: [n_lt_3, not_attempted, no_codex_login]}
