@@ -32,6 +32,12 @@ pub const TOOLCHAIN: [(&str, &[&str]); 4] = [
 /// `java` is a JAVA_HOME (`bin/java` executable), `android-sdk` an SDK root.
 pub const DIR_TOOLCHAIN: [&str; 2] = ["java", "android-sdk"];
 
+/// Executable toolchain entries pinned only by an explicit `--toolchain
+/// <name>=<abs path>`, never searched on PATH (§32.x
+/// `feat/1b-skill-sources`): `curl` fetches an `https://` team skill
+/// tarball — a network tool the user opts into, grade (ii) like git.
+pub const EXPLICIT_TOOLCHAIN: [(&str, &[&str]); 1] = [("curl", &["curl"])];
+
 /// Provider CLIs (1a records them; only Claude is a 1a host).
 pub const PROVIDERS: [(&str, &[&str]); 3] = [
     ("claude", &["claude"]),
@@ -253,6 +259,24 @@ pub fn read_dirs(name: &str, path: &Path) -> Vec<PathBuf> {
 /// Pins for the directory toolchain entries named in `explicit` (only
 /// those; nothing is searched). Checked against the same exclusions as
 /// executables; a refused choice is an error.
+/// Pins of [`EXPLICIT_TOOLCHAIN`] entries given with `--toolchain` (the
+/// same checks as an explicit PATH entry); absent ones are not recorded.
+pub fn probe_explicit(
+    explicit: &BTreeMap<String, PathBuf>,
+    excluded: &Excluded,
+) -> Result<Vec<(String, Value)>, String> {
+    let given: Vec<(&str, &[&str])> = EXPLICIT_TOOLCHAIN
+        .iter()
+        .filter(|(n, _)| explicit.contains_key(*n))
+        .copied()
+        .collect();
+    let pins = probe(&given, None, explicit, excluded)?;
+    Ok(pins
+        .as_object()
+        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+        .unwrap_or_default())
+}
+
 pub fn probe_dirs(
     explicit: &BTreeMap<String, PathBuf>,
     excluded: &Excluded,

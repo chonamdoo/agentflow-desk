@@ -66,15 +66,15 @@ fn finding(code: &'static str, message: impl Into<String>) -> Finding {
 
 // --- the gates of an install-grade verb -----------------------------------------------------------
 
-struct Ready {
-    h: Here,
-    root: Root,
-    record: KitRecord,
-    principal: Principal,
+pub(crate) struct Ready {
+    pub(crate) h: Here,
+    pub(crate) root: Root,
+    pub(crate) record: KitRecord,
+    pub(crate) principal: Principal,
     _lease: Option<af_install::install::Lease>,
 }
 
-fn ready(dry_run: bool) -> Result<Ready, (String, u8)> {
+pub(crate) fn ready(dry_run: bool) -> Result<Ready, (String, u8)> {
     let h = skill_cmd::here()?;
     if h.linked || h.top != h.leader {
         return Err((
@@ -140,7 +140,7 @@ fn ready(dry_run: bool) -> Result<Ready, (String, u8)> {
 
 /// A declaration file as the transaction will see it: read without
 /// following a symlink (a symlink or a non-regular file is refused).
-fn read_decl(root: &Root, rel: &str) -> Result<Option<Vec<u8>>, (String, u8)> {
+pub(crate) fn read_decl(root: &Root, rel: &str) -> Result<Option<Vec<u8>>, (String, u8)> {
     root.read(Path::new(rel)).map_err(|e| {
         (
             format!("skill: {rel}: {e} — the application layer never writes through a symlink; nothing was written"),
@@ -158,7 +158,7 @@ fn text_of(bytes: &Option<Vec<u8>>, rel: &str) -> Result<Option<String>, Finding
     }
 }
 
-fn edit_refusal(rel: &str, why: &str) -> Finding {
+pub(crate) fn edit_refusal(rel: &str, why: &str) -> Finding {
     finding(
         "declaration_edit",
         format!("cannot edit {rel} safely ({why}) — edit it by hand, then `af skill check`"),
@@ -260,8 +260,11 @@ fn apply_entry(files: &mut Files, entry: &Value, default_comp: &str) -> Result<(
                     .find(|s| s["name"] == name)
                     .cloned()
             };
+            // A host-root path is copy-promoted into the placement directory
+            // (registration by placement; §32.x 1b-skill-sources).
             let placed = path == format!("{}/{name}", skillset::LOCAL_DIR)
-                || path == format!("{}/{name}", skillset::PROJECT_DIR);
+                || path == format!("{}/{name}", skillset::PROJECT_DIR)
+                || skillset::under_host_root(path);
             let same = declared(&local).is_some_and(|s| s["path"] == path)
                 || declared(&team).is_some_and(|s| s["path"] == path);
             if !same && !placed {
@@ -657,7 +660,7 @@ fn order(set: &Set) -> BTreeMap<String, Vec<String>> {
         .collect()
 }
 
-fn new_errors(before: &Set, after: &Set) -> Vec<Finding> {
+pub(crate) fn new_errors(before: &Set, after: &Set) -> Vec<Finding> {
     after
         .errors
         .iter()
@@ -671,6 +674,7 @@ fn decls_with(h: &Here, files: &Files, staging: &[Value]) -> Result<Decls, Findi
         team: files.team.as_ref().map(|t| t.clone().into_bytes()),
         skills_local: files.local.as_ref().map(|t| t.clone().into_bytes()),
         skills_staging: staging.to_vec(),
+        team_trees: BTreeMap::new(),
     };
     start::declarations_with(&h.leader, &h.common, Some(&over)).map_err(|e| {
         finding(
@@ -718,6 +722,7 @@ pub fn run(verb: &Verb) -> Outcome {
         team: team_bytes.clone(),
         skills_local: local_bytes.clone(),
         skills_staging: staged.clone(),
+        team_trees: BTreeMap::new(),
     };
     let decls = start::declarations_with(&h.leader, &h.common, Some(&over))
         .map_err(|e| (e.to_string(), 2))?;
@@ -859,13 +864,74 @@ pub fn run(verb: &Verb) -> Outcome {
         }
     };
 
+    // Copy promotion (§32.x 1b-skill-sources): a staged `add` below a host
+    // skill root becomes `.agent-flow/local-skills/<name>/` (the safe set's
+    // files, 0644); the original stays where it is (W-S4′).
+    let mut copies: Vec<Change> = Vec::new();
+    let mut promoted: Vec<Value> = Vec::new();
+    if errors.is_empty() && verb_name == "apply" {
+        for e in staged.iter().filter(|e| {
+            e["op"] == "add" && e["path"].as_str().is_some_and(skillset::under_host_root)
+        }) {
+            let (name, path) = (
+                e["name"].as_str().unwrap_or(""),
+                e["path"].as_str().unwrap_or(""),
+            );
+            let dest = format!("{}/{name}", skillset::LOCAL_DIR);
+            let source = af_install::skill_source::dir_entries(&h.leader, path)
+                .and_then(|x| x.ok_or_else(|| format!("{path} does not exist any more")))
+                .and_then(af_install::skill_source::safe_tree);
+            let existing = af_install::skill_source::dir_entries(&h.leader, &dest);
+            match (source, existing) {
+                (Err(why), _) => errors.push(finding(
+                    "V23",
+                    format!("the copy of {path} is refused: {why}"),
+                )),
+                (_, Err(why)) => errors.push(finding("V23", format!("{dest}: {why}"))),
+                (Ok(tree), Ok(Some(entries))) if !entries.is_empty() => {
+                    if af_install::skill_source::safe_tree(entries).ok().as_ref() != Some(&tree) {
+                        errors.push(finding(
+                            "V23",
+                            format!("{dest} already exists with other files — the copy of {path} would replace yours; move it away or `af skill apply --drop {}`", e["seq"]),
+                        ));
+                    }
+                }
+                (Ok(tree), _) => {
+                    for (p, bytes) in &tree {
+                        copies.push(Change {
+                            path: format!("{dest}/{p}"),
+                            before: None,
+                            after: Some(bytes.clone()),
+                            mode: 0o644,
+                            backup: false,
+                        });
+                    }
+                    ops.push(json!({"op": "copy", "name": name, "from": path, "to": dest}));
+                }
+            }
+            if errors.is_empty() {
+                warnings.push(finding(
+                    "W-S4",
+                    format!("skill {name:?}: the original {path} stays below a host skill root — the host may load it implicitly beside the render; remove it yourself if you do not want that"),
+                ));
+                // The self-check resolves the promoted copy from its original
+                // (the same bytes) until the copy is on disk.
+                promoted.push(json!({"seq": e["seq"], "op": "add", "scope": "local", "name": name, "node": null,
+                                     "path": path, "content_digest": e["content_digest"],
+                                     "expected_declaration_digest": e["expected_declaration_digest"],
+                                     "by": e["by"], "ts": e["ts"]}));
+            }
+        }
+    }
+    let check_staging: Vec<Value> = remaining.iter().cloned().chain(promoted).collect();
+
     // The declarations after the change, and the self-check.
     let mut after = Set::default();
     let mut new_decls = None;
     if errors.is_empty() {
-        match decls_with(h, &files, &remaining) {
+        match decls_with(h, &files, &check_staging) {
             Ok(d) => {
-                after = skill_cmd::full(h, &d, &t, &remaining);
+                after = skill_cmd::full(h, &d, &t, &check_staging);
                 new_decls = Some(d);
             }
             Err(f) => errors.push(f),
@@ -941,6 +1007,19 @@ pub fn run(verb: &Verb) -> Outcome {
             "remove" => {
                 let name = remove_name.unwrap_or("");
                 exports = plan_removal(&r.root, &journal, &owned, name, &mut warnings);
+                // A team-source skill's materialized copy goes with its
+                // declaration (byte-exact backup first, §32.x 1b-skill-sources).
+                match crate::skill_source::removal(&r.root, &h.leader, name) {
+                    Ok((copy, prune)) => {
+                        if !copy.is_empty() {
+                            ops.push(json!({"op": "remove_copy", "name": name,
+                                            "path": format!("{}/{name}", af_install::skill_source::MATERIAL_DIR)}));
+                        }
+                        exports.changes.extend(copy);
+                        exports.prune.extend(prune);
+                    }
+                    Err(why) => errors.push(finding("materialize", why)),
+                }
                 if ops.is_empty()
                     && exports.changes.is_empty()
                     && !owned.values().any(|rec| rec["name"] == name)
@@ -995,6 +1074,7 @@ pub fn run(verb: &Verb) -> Outcome {
                 });
             }
         }
+        changes.extend(copies);
         changes.extend(exports.changes.iter().cloned());
         if owned_corrupt {
             let mut k = 1;

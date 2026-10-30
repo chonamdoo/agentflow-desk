@@ -90,15 +90,126 @@ pub fn overlay(cx: &Cx, node: &Node, path: &str) -> R<J> {
     Ok(J::Object(out))
 }
 
-/// `team.yaml` `skill_sources[]` (1b sources; declared and checked now).
-fn skill_sources(cx: &Cx, node: &Node) -> R<Vec<String>> {
-    let mut ids: Vec<String> = Vec::new();
+/// Why `url` is not a git source URL (design §32.x `feat/1b-skill-sources`):
+/// `https://` (no userinfo — a credential belongs to the credential helper,
+/// never to a shared file), `ssh://`, `file:///<abs>`, or scp-like
+/// `[user@]host:path`; never `git://`/`http://` (no TLS), a transport helper
+/// (`<x>::`), a leading `-`, whitespace or control characters.
+pub fn git_url_problem(url: &str) -> Option<&'static str> {
+    if url.is_empty() || url.starts_with('-') {
+        return Some("must not be empty or start with '-'");
+    }
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some("must not contain whitespace or control characters");
+    }
+    if url.contains("::") {
+        return Some("a git transport helper (`<x>::`) is not a source");
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        return authority_problem(rest);
+    }
+    if let Some(rest) = url.strip_prefix("ssh://") {
+        return (rest.is_empty() || rest.starts_with('/')).then_some("ssh:// needs a host");
+    }
+    if let Some(rest) = url.strip_prefix("file://") {
+        return (!rest.starts_with('/') || rest.len() < 2)
+            .then_some("file:// needs an absolute path");
+    }
+    if url.contains("://") {
+        return Some(
+            "only https://, ssh://, file:// or scp-like host:path (no plain-text transports)",
+        );
+    }
+    match url.split_once(':') {
+        Some((host, path)) if !host.is_empty() && !host.contains('/') && !path.is_empty() => None,
+        _ => Some("only https://, ssh://, file:// or scp-like host:path"),
+    }
+}
+
+fn authority_problem(rest: &str) -> Option<&'static str> {
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        Some("needs a host")
+    } else if authority.contains('@') {
+        Some(
+            "must not carry userinfo (credentials go to the credential helper or the proxy, never into team.yaml)",
+        )
+    } else {
+        None
+    }
+}
+
+/// Whether `authority` (`host[:port]`) is the loopback interface.
+pub fn is_loopback(authority: &str) -> bool {
+    let host = match authority.strip_prefix('[') {
+        Some(rest) => rest.split(']').next().unwrap_or(""),
+        None => authority.split(':').next().unwrap_or(""),
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+/// Why `url` is not a tarball source URL: `https://` (no userinfo),
+/// `file:///<abs>`, or `http://` to the loopback interface only.
+pub fn tarball_url_problem(url: &str) -> Option<&'static str> {
+    if url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Some("must not contain whitespace or control characters");
+    }
+    if let Some(rest) = url.strip_prefix("https://") {
+        return authority_problem(rest);
+    }
+    if let Some(rest) = url.strip_prefix("file://") {
+        return (!rest.starts_with('/') || rest.len() < 2)
+            .then_some("file:// needs an absolute path");
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        let authority = rest.split('/').next().unwrap_or("");
+        return match authority_problem(rest) {
+            Some(p) => Some(p),
+            None if is_loopback(authority) => None,
+            None => Some(
+                "plain http:// only to the loopback interface (127.0.0.1, localhost, [::1]); use https://",
+            ),
+        };
+    }
+    Some("only https://, file:///<abs> or http:// to the loopback interface")
+}
+
+/// Whether `url` is a path source: a normalized relative path from the
+/// leader checkout, which may climb out of it with leading `../` segments
+/// (no absolute path in a shared file).
+pub fn is_source_path(url: &str) -> bool {
+    let mut rest = url;
+    while let Some(r) = rest.strip_prefix("../") {
+        rest = r;
+    }
+    rest == ".." || (crate::schema::is_rel_path(rest) && rest != ".")
+}
+
+/// Whether `r` is a git ref a source may name (`main`, `v1.2`,
+/// `release/2026`, a commit id): `[A-Za-z0-9._/-]`, no `..`, no leading `-`
+/// or `/`, no trailing `/` or `.lock`, ≤ 255 bytes.
+pub fn is_ref(r: &str) -> bool {
+    !r.is_empty()
+        && r.len() <= 255
+        && !r.starts_with(['-', '/'])
+        && !r.ends_with('/')
+        && !r.ends_with(".lock")
+        && !r.contains("..")
+        && !r.contains("//")
+        && r.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
+/// `team.yaml` `skill_sources[]` (§32.x `feat/1b-skill-sources`): the
+/// declared ids with their kinds.
+fn skill_sources(cx: &Cx, node: &Node) -> R<Vec<(String, String)>> {
+    let mut ids: Vec<(String, String)> = Vec::new();
     for (i, item) in seq(cx, node, "skill_sources")?.iter().enumerate() {
         let p = index("skill_sources", i);
         let o = obj(cx, item, &p, &["id", "kind", "url", "ref", "sha256"])?;
         let id_node = o.req(cx, "id")?;
         let id = name(cx, id_node, &o.at("id"))?;
-        if ids.iter().any(|x| x == id) || matches!(id, "kit" | "repo") {
+        if ids.iter().any(|x| x.0 == id) || matches!(id, "kit" | "repo") {
             return Err(cx.err(
                 id_node,
                 &o.at("id"),
@@ -111,22 +222,51 @@ fn skill_sources(cx: &Cx, node: &Node) -> R<Vec<String>> {
             &o.at("kind"),
             &["git", "tarball", "path"],
         )?;
-        text(cx, o.req(cx, "url")?, &o.at("url"))?;
-        match (kind, o.get("ref"), o.get("sha256")) {
-            (_, Some(r), Some(_)) => {
-                return Err(cx.err(r, &o.at("ref"), "not allowed together with sha256"));
-            }
-            ("git", None, _) => return Err(cx.err(item, &p, "missing required key 'ref'")),
-            ("tarball", _, None) => return Err(cx.err(item, &p, "missing required key 'sha256'")),
-            (_, Some(r), None) => {
-                text(cx, r, &o.at("ref"))?;
-            }
-            (_, None, Some(s)) => {
-                hex(cx, s, &o.at("sha256"), 64)?;
-            }
-            (_, None, None) => {}
+        let url_node = o.req(cx, "url")?;
+        let url = text(cx, url_node, &o.at("url"))?;
+        if af_core::secret::secret_shaped(url).is_some() {
+            return Err(cx.err(url_node, &o.at("url"), "is secret-shaped (value not shown)"));
         }
-        ids.push(id.to_owned());
+        let problem = match kind {
+            "git" => git_url_problem(url),
+            "tarball" => tarball_url_problem(url),
+            _ => (!is_source_path(url)).then_some(
+                "a path source is a normalized relative path from the checkout (leading ../ allowed, no absolute path)",
+            ),
+        };
+        if let Some(problem) = problem {
+            return Err(cx.err(url_node, &o.at("url"), problem));
+        }
+        match (kind, o.get("ref"), o.get("sha256")) {
+            ("git", None, _) => return Err(cx.err(item, &p, "missing required key 'ref'")),
+            ("git", Some(r), sha) => {
+                if let Some(s) = sha {
+                    return Err(cx.err(s, &o.at("sha256"), "not allowed for kind git"));
+                }
+                let r_text = text(cx, r, &o.at("ref"))?;
+                if !is_ref(r_text) {
+                    return Err(cx.err(r, &o.at("ref"), "is not a git ref name"));
+                }
+            }
+            ("tarball", r, sha) => {
+                if let Some(r) = r {
+                    return Err(cx.err(r, &o.at("ref"), "not allowed for kind tarball"));
+                }
+                match sha {
+                    None => return Err(cx.err(item, &p, "missing required key 'sha256'")),
+                    Some(s) => {
+                        hex(cx, s, &o.at("sha256"), 64)?;
+                    }
+                }
+            }
+            (_, r, sha) => {
+                if let Some(n) = r.or(sha) {
+                    let key = if r.is_some() { "ref" } else { "sha256" };
+                    return Err(cx.err(n, &o.at(key), "not allowed for kind path"));
+                }
+            }
+        }
+        ids.push((id.to_owned(), kind.to_owned()));
     }
     Ok(ids)
 }
@@ -141,7 +281,7 @@ fn not_allowed(cx: &Cx, o: &crate::schema::Obj<'_>, keys: &[&str], why: &str) ->
 }
 
 /// `team.yaml` `skills[]`, checked against the declared source ids.
-fn team_skill_list(cx: &Cx, node: &Node, sources: &[String]) -> R<J> {
+fn team_skill_list(cx: &Cx, node: &Node, sources: &[(String, String)]) -> R<J> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
     for (i, item) in seq(cx, node, "skills")?.iter().enumerate() {
@@ -183,9 +323,25 @@ fn team_skill_list(cx: &Cx, node: &Node, sources: &[String]) -> R<J> {
                 not_allowed(cx, &o, &["commit", "digest"], "not allowed for source repo")?;
                 rel_path(cx, o.req(cx, "path")?, &o.at("path"))?;
             }
-            other if sources.iter().any(|s| s == other) => {
+            other if sources.iter().any(|s| s.0 == other) => {
+                let kind = sources
+                    .iter()
+                    .find(|s| s.0 == other)
+                    .map_or("", |s| s.1.as_str());
                 rel_path(cx, o.req(cx, "path")?, &o.at("path"))?;
-                hex(cx, o.req(cx, "commit")?, &o.at("commit"), 40)?;
+                // The pin (§32.x 1b-skill-sources): the tree digest always,
+                // the commit for a git source only (a tarball is pinned by
+                // its source sha256, a path source by the digest alone).
+                if kind == "git" {
+                    hex(cx, o.req(cx, "commit")?, &o.at("commit"), 40)?;
+                } else {
+                    not_allowed(
+                        cx,
+                        &o,
+                        &["commit"],
+                        "not allowed for a tarball or path source (the tree digest is the pin)",
+                    )?;
+                }
                 hex(cx, o.req(cx, "digest")?, &o.at("digest"), 64)?;
             }
             other => {

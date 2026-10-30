@@ -541,12 +541,17 @@ pub fn seq_push(text: &str, key: &str, fields: &[(&str, &str)]) -> Res<String> {
 /// Remove the item whose `name` is `name` from the top-level block sequence
 /// `key` (the sequence goes with its key when it empties). Absent = unchanged.
 pub fn seq_remove(text: &str, key: &str, name: &str) -> Res<String> {
+    seq_remove_by(text, key, "name", name)
+}
+
+/// [`seq_remove`] matching the item by its `by` field (`skill_sources[]` by `id`).
+pub fn seq_remove_by(text: &str, key: &str, by: &str, name: &str) -> Res<String> {
     precheck(text)?;
     let mut expected = doc(text)?;
     let Some(list) = expected.get_mut(key).and_then(J::as_array_mut) else {
         return Ok(text.to_owned());
     };
-    let Some(index) = list.iter().position(|item| item["name"] == name) else {
+    let Some(index) = list.iter().position(|item| item[by] == name) else {
         return Ok(text.to_owned());
     };
     list.remove(index);
@@ -587,8 +592,207 @@ pub fn seq_remove(text: &str, key: &str, name: &str) -> Res<String> {
     verified(l.text(), &expected)
 }
 
+/// Split the inside of a one-line flow mapping at its top-level commas
+/// (quotes respected), or why not.
+fn flow_parts(inner: &str) -> Res<Vec<String>> {
+    let (mut out, mut cur) = (Vec::new(), String::new());
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    for c in inner.chars() {
+        match c {
+            _ if escaped => escaped = false,
+            '\\' if double => escaped = true,
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '{' | '}' | '[' | ']' if !single && !double => {
+                return Err("a nested flow collection".into());
+            }
+            ',' if !single && !double => {
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        cur.push(c);
+    }
+    if single || double {
+        return Err("an unterminated quote".into());
+    }
+    out.push(cur);
+    Ok(out
+        .into_iter()
+        .map(|p| p.trim().to_owned())
+        .filter(|p| !p.is_empty())
+        .collect())
+}
+
+/// Set the string `fields` of the item whose `by` field is `value` in the
+/// top-level block sequence `key` (§32.x `feat/1b-skill-sources`: a pin's
+/// `commit`·`digest`, a source's `sha256`). A one-line flow mapping item is
+/// rewritten on its line — its other fields, their order and quoting, and
+/// its trailing comment kept; a block mapping item gets each field line's
+/// value replaced (or a new line after its last). Any other shape refuses.
+pub fn seq_set(
+    text: &str,
+    key: &str,
+    by: &str,
+    value: &str,
+    fields: &[(&str, &str)],
+) -> Res<String> {
+    precheck(text)?;
+    let mut expected = doc(text)?;
+    let list = expected
+        .get_mut(key)
+        .and_then(J::as_array_mut)
+        .ok_or_else(|| format!("{key} is not a list"))?;
+    let index = list
+        .iter()
+        .position(|item| item[by] == value)
+        .ok_or_else(|| format!("{key}: no item with {by} {value:?}"))?;
+    let item = list[index]
+        .as_object_mut()
+        .ok_or_else(|| format!("{key}[{index}] is not a mapping"))?;
+    for (k, v) in fields {
+        item.insert((*k).to_owned(), J::from(*v));
+    }
+    let mut l = Lines::new(text);
+    let i = find_key(&l, 0, l.lines.len(), 0, key).ok_or_else(|| format!("{key} not found"))?;
+    let (_, head, _) = key_line(&l.lines[i], 0).expect("found");
+    if !head.is_empty() {
+        return Err(format!("{key} is not a block list"));
+    }
+    let end = span_end(&l, i, 0, l.lines.len());
+    let items: Vec<usize> = (i + 1..end)
+        .filter(|&k| content(&l.lines[k]) && l.lines[k].trim_start().starts_with("- "))
+        .collect();
+    let item_at = items
+        .first()
+        .map(|&k| indent(&l.lines[k]))
+        .ok_or("no items")?;
+    let items: Vec<usize> = items
+        .into_iter()
+        .filter(|&k| indent(&l.lines[k]) == item_at)
+        .collect();
+    let start = *items
+        .get(index)
+        .ok_or("the items do not match the document")?;
+    let line = l.lines[start].clone();
+    let rest = &line[item_at + 2..];
+    let (body, note) = match comment_at(rest) {
+        Some(c) => (rest[..c].trim_end(), &rest[c..]),
+        None => (rest.trim_end(), ""),
+    };
+    if let Some(inner) = body.strip_prefix('{') {
+        let inner = inner
+            .strip_suffix('}')
+            .ok_or("a flow mapping that does not close on its line")?;
+        let mut parts = flow_parts(inner)?;
+        for (k, v) in fields {
+            let text = format!("{k}: {}", scalar(v));
+            match parts.iter().position(|p| {
+                p.split_once(':')
+                    .is_some_and(|(pk, _)| unquote(pk).as_deref() == Some(*k))
+            }) {
+                Some(at) => parts[at] = text,
+                None => parts.push(text),
+            }
+        }
+        let gap = if note.is_empty() {
+            String::new()
+        } else {
+            let hash = line.len() - note.len();
+            " ".repeat((hash - line[..hash].trim_end_matches(' ').len()).max(1))
+        };
+        l.lines[start] = format!(
+            "{}- {{{}}}{gap}{note}",
+            " ".repeat(item_at),
+            parts.join(", ")
+        );
+        return verified(l.text(), &expected);
+    }
+    // A block mapping item: `- k: v` then `k: v` lines at item_at + 2.
+    let mut stop = start + 1;
+    while stop < end && !blank(&l.lines[stop]) && indent(&l.lines[stop]) > item_at {
+        stop += 1;
+    }
+    let inner_at = item_at + 2;
+    for (k, v) in fields {
+        let mut done = false;
+        for row in start..stop {
+            let probe = if row == start {
+                format!("{}{}", " ".repeat(inner_at), &l.lines[row][inner_at..])
+            } else {
+                l.lines[row].clone()
+            };
+            if let Some((pk, pv, pnote)) = key_line(&probe, inner_at)
+                && pk == *k
+            {
+                if pv.starts_with(['{', '[', '|', '>']) {
+                    return Err(format!("{key}[{index}].{k} is not a plain scalar"));
+                }
+                let rebuilt = rebuild(&probe, inner_at, k, &scalar(v), &pnote);
+                l.lines[row] = if row == start {
+                    format!("{}- {}", " ".repeat(item_at), &rebuilt[inner_at..])
+                } else {
+                    rebuilt
+                };
+                done = true;
+                break;
+            }
+        }
+        if !done {
+            let last = last_inner(&l, start, stop, Some(item_at));
+            l.lines.insert(
+                last + 1,
+                format!("{}{k}: {}", " ".repeat(inner_at), scalar(v)),
+            );
+            stop += 1;
+        }
+    }
+    verified(l.text(), &expected)
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_pin_is_set_in_place_in_flow_and_block_items() {
+        let text = "# t\nskills:\n  - {name: a, source: sec, path: p, commit: 'x', digest: y}  # pin\n  - name: b\n    # keep\n    digest: old\n  - {name: c, source: kit}\n";
+        let out = seq_set(
+            text,
+            "skills",
+            "name",
+            "a",
+            &[("commit", "c1"), ("digest", "d1")],
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "# t\nskills:\n  - {name: a, source: sec, path: p, commit: c1, digest: d1}  # pin\n  - name: b\n    # keep\n    digest: old\n  - {name: c, source: kit}\n"
+        );
+        let out = seq_set(
+            &out,
+            "skills",
+            "name",
+            "b",
+            &[("digest", "new"), ("commit", "k")],
+        )
+        .unwrap();
+        assert!(
+            out.contains("  - name: b\n    # keep\n    digest: new\n    commit: k\n  - {name: c"),
+            "{out}"
+        );
+        let src = "schema: 1\nskill_sources:\n  - {id: s, kind: tarball, url: \"https://e/x.tar.gz\", sha256: \"aa\"}\n";
+        let out = seq_set(src, "skill_sources", "id", "s", &[("sha256", "bb")]).unwrap();
+        assert_eq!(
+            out,
+            "schema: 1\nskill_sources:\n  - {id: s, kind: tarball, url: \"https://e/x.tar.gz\", sha256: bb}\n"
+        );
+        assert_eq!(
+            seq_remove_by(&out, "skill_sources", "id", "s").unwrap(),
+            "schema: 1\n"
+        );
+        assert!(seq_set(src, "skill_sources", "id", "nope", &[("sha256", "bb")]).is_err());
+    }
     use super::*;
 
     const TEAM: &str = "# team pin\nschema: 1\nattach:\n  core-stage1@1:\n    work: [a]  # first\n    review:\n      - b   # rule\n\npolicy_envelope:\n  skills: {local_detach: allow}  # ok\n";

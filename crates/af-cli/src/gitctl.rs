@@ -43,7 +43,7 @@ impl std::fmt::Display for Failure {
     }
 }
 
-const CONFIG: [&str; 24] = [
+pub(crate) const CONFIG: [&str; 24] = [
     "-c",
     "core.fsmonitor=false",
     "-c",

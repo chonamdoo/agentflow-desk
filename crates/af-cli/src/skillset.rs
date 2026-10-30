@@ -71,8 +71,9 @@ pub fn under_host_root(path: &str) -> bool {
 /// A V-code finding (`code` is the validator id or a W-code). `refusal`
 /// is the `start` refusal code when it is not the default (V22 →
 /// `unknown_skill`, else `declaration`, §32.x PR 16) — §33.3·§33.9 name
-/// their own (`unsupported_manifest`, `skill_encoding`, `skill_dependency`,
-/// `unsupported_source`).
+/// their own (`unsupported_manifest`, `skill_encoding`, `skill_dependency`),
+/// and a team-source copy that is not the pin is `skills_out_of_sync`
+/// (§32.x `feat/1b-skill-sources`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Finding {
     pub code: &'static str,
@@ -423,9 +424,19 @@ fn manifest_of(
         Ok(None) => return Ok((Vec::new(), Vec::new())),
         Err(e) => return Err(finding("V28", format!("{e}: manifest.yaml cannot be read"))),
     };
+    manifest_bytes(name, &label, &bytes)
+}
+
+/// [`manifest_of`] over the manifest bytes `label` names.
+fn manifest_bytes(
+    name: &str,
+    label: &str,
+    bytes: &[u8],
+) -> Result<(Vec<String>, Vec<String>), Finding> {
+    let label = label.to_owned();
     let mut cx = af_decl::schema::Cx::new();
     let src = cx.add(label.clone());
-    let parsed = af_decl::yaml::load(&bytes, &label, src)
+    let parsed = af_decl::yaml::load(bytes, &label, src)
         .and_then(|node| af_decl::skills::manifest(&cx, &node))
         .map_err(|e| {
             refusing(
@@ -565,6 +576,79 @@ fn kit(name: &str) -> Result<Option<Skill>, Finding> {
     }))
 }
 
+/// A team-source skill (§32.x `feat/1b-skill-sources`): the materialized
+/// copy `.agent-flow/team-skills/<name>/`, read through the safe set, whose
+/// tree digest must be the `team.yaml` pin — absent, unsafe or different is
+/// `skills_out_of_sync` (fail-closed; `start` never fetches and never reads
+/// a leader file at the declared path in its place, §33.3).
+fn team_source(
+    leader: &Path,
+    decls: &Decls,
+    name: &str,
+    source: &str,
+    decl: &Value,
+) -> Result<Skill, Finding> {
+    use af_install::skill_source as ss;
+    let pinned = decl["digest"].as_str().unwrap_or("");
+    let dir = format!("{}/{name}", ss::MATERIAL_DIR);
+    let out_of_sync = |why: String| {
+        refusing(
+            "V22",
+            "skills_out_of_sync",
+            format!(
+                "skill {name:?} (team source {source:?}): {why} — skills out of sync: run `af skill sync`"
+            ),
+        )
+    };
+    let tree = match decls.team_trees.get(name) {
+        Some(t) => t.clone(),
+        None => match ss::materialized(leader, name) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Err(out_of_sync(format!("{dir}/ has not been materialized"))),
+            Err(why) => return Err(out_of_sync(format!("{dir}/ is not a safe copy ({why})"))),
+        },
+    };
+    let got = ss::tree_digest(&tree);
+    if got != pinned {
+        return Err(out_of_sync(format!(
+            "{dir}/ holds digest {} but team.yaml pins {}",
+            &got[..12],
+            &pinned[..pinned.len().min(12)]
+        )));
+    }
+    let body = tree.get("SKILL.md").cloned().unwrap_or_default();
+    plain_text(name, &format!("{dir}/SKILL.md"), &body)?;
+    let (requires, files) = match tree.get("manifest.yaml") {
+        Some(m) => manifest_bytes(name, &format!("{dir}/manifest.yaml"), m)?,
+        None => (Vec::new(), Vec::new()),
+    };
+    let mut inject = Vec::new();
+    for file in files {
+        let part = tree.get(&file).cloned().ok_or_else(|| {
+            refusing(
+                "V22",
+                "unsupported_manifest",
+                format!("skill {name:?}: manifest.yaml inject file {dir}/{file} does not exist"),
+            )
+        })?;
+        plain_text(name, &format!("{dir}/{file} (inject)"), &part)?;
+        inject.push((file, part));
+    }
+    Ok(Skill {
+        name: name.to_owned(),
+        tier: "team",
+        path: Some(dir),
+        sha256: af_core::ledger::sha256_hex(&body),
+        bytes: body,
+        source: json!({"kind": "team", "source": source, "path": decl["path"], "commit": decl["commit"], "digest": pinned}),
+        requires,
+        inject,
+        locked: false,
+        shadowable: false,
+        shadows: Vec::new(),
+    })
+}
+
 /// Resolve one name (D-S1). `locked` = the name is locked by the team
 /// (directly or as a locked skill's dependency).
 pub fn resolve(
@@ -613,17 +697,7 @@ pub fn resolve(
                     json!({"kind": "project", "path": path}),
                     None,
                 ),
-                (Some(src), _) => {
-                    // §11 R14: team sources (git, tarball) are stage 1b; §33.3:
-                    // never the leader's file at the declared path in their place.
-                    Err(refusing(
-                        "V22",
-                        "unsupported_source",
-                        format!(
-                            "skill {name:?} comes from team skill source {src:?} (commit + digest): this stage does not provision team sources and will not substitute a leader file"
-                        ),
-                    ))
-                }
+                (Some(src), _) => team_source(leader, decls, name, src, &decl),
                 _ => Err(finding("V22", format!("skill {name:?}: no path to read"))),
             }
         };
@@ -1059,7 +1133,12 @@ pub fn registered(
                 Some("repo") => "project",
                 _ => "team",
             };
-            push(name.to_owned(), tier, s["path"].as_str().map(str::to_owned));
+            let path = if tier == "team" {
+                Some(format!("{}/{name}", af_install::skill_source::MATERIAL_DIR))
+            } else {
+                s["path"].as_str().map(str::to_owned)
+            };
+            push(name.to_owned(), tier, path);
         }
     }
     if let Some(l) = &decls.skills_local {

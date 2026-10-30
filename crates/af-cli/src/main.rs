@@ -52,6 +52,7 @@ mod runsel;
 mod sandbox_cmd;
 mod skill_apply;
 mod skill_cmd;
+mod skill_source;
 mod skillset;
 mod stack;
 mod stack_staging;
@@ -85,7 +86,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
-                     | af gc [--apply] | af doctor \
+                     | af gc [--apply] | af doctor [--refresh] \
                      | af plan schema | af plan submit <file|-> [--run <uuidv7>|--worktree int-<run>] \
                      | af spec confirm --worktree int-<run> --spec-rev <n> --delta <digest> \
                      | af spec approve <spec-id> --worktree int-<run> --spec-rev <n> \
@@ -206,7 +207,7 @@ enum Command {
     Skill(Vec<String>),
     Recorder(recorder::Recorder),
     Gc(bool),
-    Doctor,
+    Doctor(bool),
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -320,9 +321,10 @@ fn parse(args: &[String]) -> Option<Command> {
         )),
         ["host", rest @ ..] => host::parse(rest).map(Command::Host),
         ["gc", rest @ ..] => af_install::gc::parse(rest).map(Command::Gc),
-        ["doctor"] => Some(Command::Doctor),
+        ["doctor"] => Some(Command::Doctor(false)),
+        ["doctor", "--refresh"] => Some(Command::Doctor(true)),
         ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
-        ["skill", _, ..] => Some(Command::Skill(args[1..].to_vec())),
+        ["skill", ..] => Some(Command::Skill(args[1..].to_vec())),
         _ => None,
     }
 }
@@ -639,7 +641,7 @@ fn run(command: &Command) -> Outcome {
         Command::Stack(args) => stack_staging::run(args),
         Command::Skill(args) => skill_cmd::run(args),
         Command::Gc(apply) => gc(*apply),
-        Command::Doctor => doctor::run(),
+        Command::Doctor(refresh) => doctor::run(*refresh),
         other => Ok((stub(other), 0)),
     }
 }

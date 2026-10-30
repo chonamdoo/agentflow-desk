@@ -740,7 +740,108 @@ fn active_runs(layout: &Layout) -> Vec<(String, Vec<Record>)> {
     runs
 }
 
-pub fn run() -> Outcome {
+/// Team skill sources (§32.x `feat/1b-skill-sources`): `skill.source` — a
+/// pin's materialized copy is absent, unsafe or not the pinned digest (the
+/// next start refuses `skills_out_of_sync`); `skill.source_cache` — the
+/// pinned commit/archive is not in the skill cache (`sync` fetches it);
+/// `skill.source_update` (W-S5) — the source holds something its pin does
+/// not: a path source always (local, offline), git and tarball only with
+/// `--refresh` (`ls-remote` and an in-memory download: nothing is written).
+/// A refresh that cannot reach a source is `doctor.check`.
+fn source_checks(layout: &Layout, record: &KitRecord, refresh: bool, out: &mut Vec<Check>) {
+    use crate::skill_source as src;
+    let decls = match crate::start::declarations_at(&layout.leader, &layout.common) {
+        Ok(d) => d,
+        // A declaration that does not read is the `skill.declaration` row's.
+        Err(_) => return,
+    };
+    let pins = src::pins(&decls);
+    if pins.is_empty() {
+        return;
+    }
+    let tools = src::Tools::of(record, &layout.common);
+    let cache = match src::cache_dir(false) {
+        Ok(c) => c,
+        Err(why) => {
+            out.push(failed("skill source cache", &why));
+            None
+        }
+    };
+    let sources = src::sources(&decls);
+    for pin in &pins {
+        let Some(s) = sources.iter().find(|s| s.id == pin.source) else {
+            continue;
+        };
+        let dir = format!("{}/{}", af_install::skill_source::MATERIAL_DIR, pin.name);
+        let short = |d: &str| d[..d.len().min(12)].to_owned();
+        let problem = match src::copy_state(&layout.leader, pin) {
+            ("ok", _) => None,
+            ("missing", _) => Some(format!("{dir}/ has not been materialized")),
+            ("drift", Some(d)) => Some(format!(
+                "{dir}/ holds digest {} but team.yaml pins {}",
+                short(&d),
+                short(&pin.digest)
+            )),
+            (_, why) => Some(format!(
+                "{dir}/ is not a safe copy ({})",
+                why.unwrap_or_default()
+            )),
+        };
+        if let Some(problem) = problem {
+            out.push(check(
+                "skill.source",
+                Warning,
+                pin.name.clone(),
+                format!(
+                    "skill {:?} (team source {:?}): {problem} — skills out of sync: the next start refuses",
+                    pin.name, pin.source
+                ),
+                "af skill sync",
+            ));
+        }
+        if !src::cached(&tools, cache.as_deref(), s, pin) {
+            out.push(check(
+                "skill.source_cache",
+                Info,
+                pin.name.clone(),
+                format!(
+                    "skill {:?}: the pinned {} is not in the skill cache — `af skill sync` fetches it from {}",
+                    pin.name,
+                    if s.kind == "git" { "commit" } else { "archive" },
+                    s.url
+                ),
+                "af skill sync",
+            ));
+        }
+    }
+    let findings = if refresh {
+        src::refresh_findings(&tools, None, &layout.leader, &decls, false)
+    } else {
+        sources
+            .iter()
+            .filter(|s| s.kind == "path")
+            .flat_map(|s| {
+                let mine: Vec<&src::Pin> = pins.iter().filter(|p| p.source == s.id).collect();
+                src::path_drift(&layout.leader, s, &mine)
+            })
+            .collect()
+    };
+    for f in findings {
+        if f.code == "fetch" {
+            out.push(failed("skill source refresh", &f.message));
+        } else {
+            out.push(check(
+                "skill.source_update",
+                Info,
+                "W-S5",
+                f.message,
+                "af skill update --all",
+            ));
+        }
+    }
+}
+
+pub fn run(refresh: bool) -> Outcome {
     let cwd = crate::cwd()?;
     let common = af_git::common_dir(&cwd)
         .map_err(|_| ("doctor: not inside a git repository".to_owned(), 2))?;
@@ -808,6 +909,7 @@ pub fn run() -> Outcome {
         reviewer_checks(&record, profile, backend, &mut checks);
     }
     let skills = skill_checks(&mut checks);
+    source_checks(&layout, &record, refresh, &mut checks);
     run_pin_checks(&runs, pins.as_ref(), skills.as_ref(), &mut checks);
     if let Err(why) = pricing_checks(&runs, profile.as_ref(), today(), &mut checks) {
         checks.push(failed("pricing", &why));
