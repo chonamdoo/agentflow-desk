@@ -3386,6 +3386,10 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, common: &Path) -> R
         Mode::from_raw_mode(0o644),
     ) {
         Ok(fd) => fd,
+        // §32.x feat/1b-freeze-defaults V4: an adopted checkout's artifact
+        // with exactly these bytes is this run's SPEC as it stands — nothing
+        // is written and nothing journaled (an undo never touches it).
+        Err(rustix::io::Errno::EXIST) if same_spec(&agent_flow, spec) => return Ok(()),
         Err(e) => {
             return Err(if e == rustix::io::Errno::EXIST {
                 fail(
@@ -3417,6 +3421,32 @@ fn write_spec(ws: &Path, spec: &[u8], journal: &mut Journal, common: &Path) -> R
         std::process::abort();
     }
     Ok(())
+}
+
+/// Whether `<ws>/.agent-flow/spec.md` (under the already opened directory
+/// fd, `O_NOFOLLOW`, judged on the opened fd) is a regular file holding
+/// exactly `spec` (§32.x feat/1b-freeze-defaults V4).
+fn same_spec(agent_flow: &rustix::fd::OwnedFd, spec: &[u8]) -> bool {
+    use rustix::fs::{Mode, OFlags};
+    let Ok(fd) = rustix::fs::openat(
+        agent_flow,
+        "spec.md",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let file = fs::File::from(fd);
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == spec.len() as u64)
+    {
+        return false;
+    }
+    let mut bytes = Vec::with_capacity(spec.len());
+    file.take(spec.len() as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_ok_and(|_| bytes == spec)
 }
 
 /// The adoption check again, under the creation lock (Codex 3): two starts
