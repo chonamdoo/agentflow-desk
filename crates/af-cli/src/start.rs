@@ -211,6 +211,10 @@ pub(crate) struct Decls {
     /// `None` with the reason when it cannot be determined.
     pub(crate) user_root: Option<PathBuf>,
     pub(crate) user_unavailable: Option<String>,
+    /// Leave `AGENT_FLOW_PROFILE` out of the stack selection (`af stack
+    /// apply` compares declarations, and env is a shell's diagnostic, not a
+    /// declaration — §32.x feat/1b-stack-apply). `false` everywhere else.
+    pub(crate) ignore_env: bool,
     cx: Cx,
 }
 
@@ -238,6 +242,15 @@ pub(crate) struct Overrides {
     pub(crate) team: Option<Vec<u8>>,
     pub(crate) skills_local: Option<Vec<u8>>,
     pub(crate) skills_staging: Vec<Value>,
+    /// `stacks.local.yaml` and the stack staging (`af stack apply`, §32.x
+    /// feat/1b-stack-apply); `None` reads them from disk.
+    pub(crate) stacks: Option<StackOverrides>,
+}
+
+/// The stack declaration inputs `af stack apply` checks before writing them.
+pub(crate) struct StackOverrides {
+    pub(crate) local: Option<Vec<u8>>,
+    pub(crate) staging: Vec<Value>,
 }
 
 fn load_bytes(
@@ -267,7 +280,11 @@ pub(crate) fn declarations_with(
         Some(o) => load_bytes(&mut cx, &dir.join("team.yaml"), o.team.as_ref())?,
         None => load(&mut cx, &dir.join("team.yaml"))?,
     };
-    let local_file = load(&mut cx, &dir.join("stacks.local.yaml"))?;
+    let stack_over = over.and_then(|o| o.stacks.as_ref());
+    let local_file = match stack_over {
+        Some(o) => load_bytes(&mut cx, &dir.join("stacks.local.yaml"), o.local.as_ref())?,
+        None => load(&mut cx, &dir.join("stacks.local.yaml"))?,
+    };
     let skills_file = match over {
         Some(o) => load_bytes(
             &mut cx,
@@ -288,7 +305,10 @@ pub(crate) fn declarations_with(
         Some((node, _)) => Some(af_decl::skills::local(&cx, node)?),
         None => None,
     };
-    let staging = staging::read(common, Kind::Stacks)?.entries;
+    let staging = match stack_over {
+        Some(o) => o.staging.clone(),
+        None => staging::read(common, Kind::Stacks)?.entries,
+    };
     let skills_staging = match over {
         Some(o) => o.skills_staging.clone(),
         None => staging::read(common, Kind::Skills)?.entries,
@@ -308,6 +328,7 @@ pub(crate) fn declarations_with(
         skills_staging,
         user_root,
         user_unavailable,
+        ignore_env: false,
         cx,
     })
 }
@@ -574,7 +595,7 @@ pub(crate) fn no_stacks() -> Refusal {
 fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection> {
     let env = std::env::var("AGENT_FLOW_PROFILE")
         .ok()
-        .filter(|v| !v.is_empty());
+        .filter(|v| !v.is_empty() && !decls.ignore_env);
     let explicit = profile.map(explicit_stack).transpose()?;
     let team_stacks = decls.team.as_ref().and_then(|t| t.stacks.clone());
     if let Some(team) = &team_stacks {
@@ -1028,6 +1049,59 @@ fn calls_jvm_build_tool(gate: &Value) -> bool {
         let name = w.rsplit('/').next().unwrap_or(w);
         matches!(name, "gradlew" | "gradle" | "mvnw" | "mvn")
     })
+}
+
+/// The build-tool conflict rule (R15 K-P3, §32.x feat/1b-stack-verify): a
+/// stack whose gates call a JVM build tool, without an override declaring its
+/// `gates`, is refused when its root holds the markers of more than one tool.
+/// `present` says whether a checkout-relative path is in the tree judged —
+/// `start` asks the base commit, `af stack check` HEAD (§32.x
+/// feat/1b-stack-apply): one rule, two inputs.
+pub(crate) fn build_tool_conflict(
+    pinned: &[Pinned],
+    present: &mut dyn FnMut(&str) -> bool,
+) -> R<()> {
+    for p in pinned {
+        let calls = p.resolved.profile["gates"]
+            .as_array()
+            .is_some_and(|g| g.iter().any(calls_jvm_build_tool));
+        if !calls || p.gates_overridden() {
+            continue;
+        }
+        let root = p.stack.root.trim_end_matches('/');
+        let mut found: Vec<(&str, String)> = Vec::new();
+        for (tool, marker) in BUILD_TOOL_MARKERS {
+            let rel = match root {
+                "." | "" => marker.to_owned(),
+                r => format!("{r}/{marker}"),
+            };
+            if present(&rel) {
+                found.push((tool, rel));
+            }
+        }
+        let tools: std::collections::BTreeSet<&str> = found.iter().map(|(t, _)| *t).collect();
+        if tools.len() > 1 {
+            return Err(refuse(
+                "build_tool_conflict",
+                format!(
+                    "stack {}: its root holds more than one build tool ({}), so the gates of profile {} \
+                     cannot tell which one runs — declare the stack's gates in \
+                     .agent-flow/profiles/{}@{}.local.yaml (or {}.local.yaml) — nothing was created",
+                    p.stack.id,
+                    found
+                        .iter()
+                        .map(|(_, r)| r.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    p.stack.profile,
+                    p.stack.profile,
+                    p.stack.id,
+                    p.stack.profile
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn required_gates(profile: &Value) -> usize {
@@ -2095,7 +2169,7 @@ pub(crate) fn pin_stacks(
         banners.push(banner(
             "W-STAGED",
             format!(
-                "staging 선언 적용(이 run의 bundle만): 스택 {staged}개 — pending — `af stack apply`(1b)로 선언 파일에 반영"
+                "staging 선언 적용(이 run의 bundle만): 스택 {staged}개 — pending — `af stack apply`로 선언 파일에 반영"
             ),
         ));
     }
@@ -2427,55 +2501,18 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     }
 
     // A JVM build-tool conflict in a stack root needs local gates (R15 K-P3,
-    // v1 `gate_variants`; §32.x feat/1b-stack-verify).
-    for p in &pinned {
-        let calls = p.resolved.profile["gates"]
-            .as_array()
-            .is_some_and(|g| g.iter().any(calls_jvm_build_tool));
-        if !calls || p.gates_overridden() {
-            continue;
-        }
-        let root = p.stack.root.trim_end_matches('/');
-        let mut found: Vec<(&str, String)> = Vec::new();
-        for (tool, marker) in BUILD_TOOL_MARKERS {
-            let rel = match root {
-                "." | "" => marker.to_owned(),
-                r => format!("{r}/{marker}"),
-            };
-            let present = ctx
-                .ctl
-                .run(
-                    &ctx.leader,
-                    gitctl::Mode::Observe,
-                    &["cat-file", "-e", &format!("{}:{rel}", base.oid)],
-                )
-                .is_ok_and(|(code, _, _)| code == 0);
-            if present {
-                found.push((tool, rel));
-            }
-        }
-        let tools: std::collections::BTreeSet<&str> = found.iter().map(|(t, _)| *t).collect();
-        if tools.len() > 1 {
-            return Err(refuse(
-                "build_tool_conflict",
-                format!(
-                    "stack {}: its root holds more than one build tool ({}), so the gates of profile {} \
-                     cannot tell which one runs — declare the stack's gates in \
-                     .agent-flow/profiles/{}@{}.local.yaml (or {}.local.yaml) — nothing was created",
-                    p.stack.id,
-                    found
-                        .iter()
-                        .map(|(_, r)| r.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    p.stack.profile,
-                    p.stack.profile,
-                    p.stack.id,
-                    p.stack.profile
-                ),
-            ));
-        }
-    }
+    // v1 `gate_variants`; §32.x feat/1b-stack-verify): judged on the base
+    // commit's tree (`af stack check` previews it on HEAD's, §32.x
+    // feat/1b-stack-apply).
+    build_tool_conflict(&pinned, &mut |rel| {
+        ctx.ctl
+            .run(
+                &ctx.leader,
+                gitctl::Mode::Observe,
+                &["cat-file", "-e", &format!("{}:{rel}", base.oid)],
+            )
+            .is_ok_and(|(code, _, _)| code == 0)
+    })?;
 
     // Spec, models, skills.
     let spec = match &opts.spec {

@@ -227,6 +227,32 @@ def test_build_tool_conflict_in_a_root_requires_local_gates(af_bin, tmp_path: Pa
     sh.ok_start(py, "--spec", str(sh.spec_file(py)))
 
 
+def test_stack_check_previews_the_build_tool_conflict_start_refuses(af_bin, tmp_path: Path):
+    """원장 해당 없음(v1 `test_server_build_tool_and_local_gate_precedence` 계보) — 설계 §32.x `feat/1b-stack-apply`(`build_tool_conflict`의 위치): 판정 함수는 하나 — `start`는 base commit의 tree, `af stack check`(따라서 `doctor`의 `stack.declaration`)는 leader `HEAD`의 tree에서 같은 규칙으로 판정한다(커밋되지 않은 표지는 미리보기 밖); override `gates`가 있으면 둘 다 통과한다."""
+    files = {"svc/pom.xml": "<project/>\n", "svc/build.gradle.kts": "plugins { java }\n", "svc/gradlew": "#!/bin/sh\n"}
+    rp = sh.setup(af_bin, tmp_path / "conflict", files=files)
+    sh.team(rp, "schema: 1\nstacks:\n  - {id: svc, profile: spring, root: svc}\n")
+    check = sh.af(rp, "stack", "check")
+    assert check.returncode == 2, check.stdout + check.stderr
+    body = json.loads(check.stdout)
+    [error] = [e for e in body["errors"] if e["code"] == "build_tool_conflict"]
+    assert "pom.xml" in error["message"] and "build.gradle.kts" in error["message"]
+    doctor = sh.af(rp, "doctor")
+    rows = [c for c in json.loads(doctor.stdout)["doctor"]["checks"] if c["id"] == "stack.declaration"]
+    assert [(c["subject"], c["severity"], c["fix"]) for c in rows] == [("build_tool_conflict", "warning", "af stack check")]
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "spring@svc.local.yaml",
+             "gates:\n  - id: test\n    command: [./checks, server]\n    required: true\n")
+    check = sh.af(rp, "stack", "check")
+    assert check.returncode == 0, check.stdout + check.stderr
+
+    # Markers only in the work tree are not in HEAD's tree: no preview refusal (start judges its base).
+    loose = sh.setup(af_bin, tmp_path / "loose", files={"svc/pom.xml": "<project/>\n", "svc/gradlew": "#!/bin/sh\n"})
+    sh.team(loose, "schema: 1\nstacks:\n  - {id: svc, profile: spring, root: svc}\n")
+    sh.write(loose.leader / "svc" / "build.gradle", "\n")
+    check = sh.af(loose, "stack", "check")
+    assert "build_tool_conflict" not in check.stdout, check.stdout
+
+
 def test_stacks_that_disagree_on_run_sections_are_refused(af_bin, tmp_path: Path):
     """원장 해당 없음 — 설계 §32.x `feat/1b-stack-verify` "아직 거부하는 것": run은 base·target·reviewer 규칙을 하나만 가지므로 스택마다 resolve된 `branching`·`pr`·`execution`이 다르면 `start` rc 2 `stack_conflict`(섹션·스택 id 명시, 잔류 0); 같으면 pin한다."""
     gates = [vh.gate("test", ["python3", "-c", "pass"])]
