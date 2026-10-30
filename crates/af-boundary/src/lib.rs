@@ -7,11 +7,13 @@
 //! - [`snapshot`]: the leader's three axes and the tripwire comparison.
 //! - [`spool`]: the per-ws command spool (redacted argv).
 //! - [`repo`]: git on-disk pointers (no git process).
+//! - [`comment`]: the comment checker over a tool call's changes (1b).
 //!
 //! The constants below are what `af boundary --dump-constants` exposes.
 #![forbid(unsafe_code)]
 
 pub mod binding;
+pub mod comment;
 pub mod judge;
 pub mod repo;
 pub mod shell;

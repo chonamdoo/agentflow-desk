@@ -40,6 +40,7 @@ mod host;
 mod interp;
 mod journal;
 mod lifecycle;
+mod live;
 mod observe;
 mod plan;
 mod principal;
@@ -55,6 +56,7 @@ mod skillset;
 mod stack;
 mod stack_staging;
 mod start;
+mod stopgate;
 mod store;
 mod verify;
 mod watch;
@@ -164,14 +166,17 @@ const SELF_HANDLED: [&str; 7] = [
 const RECOVERY: [&str; 2] = ["status", "abort"];
 
 /// The hook names registered by `install` (packaging r1 §4.5, 1a; 1b
-/// `session-render`, §33.10).
-const HOOK_NAMES: [&str; 7] = [
+/// `session-render`, §33.10; `comment-checker`·`stop-gate`, §32.x
+/// `feat/1b-hooks-3`).
+const HOOK_NAMES: [&str; 9] = [
     "bind-host-worktree",
+    "comment-checker",
     "guard-host-worktree",
     "guard-protected-branch",
     "session-compacting",
     "session-render",
     "spool-command-run",
+    "stop-gate",
     "worktree-tripwire",
 ];
 

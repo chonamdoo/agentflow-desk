@@ -34,6 +34,8 @@ EVENTS = {
     "spool-command-run": ("PostToolUse", "PostToolUseFailure"),
     "session-render": ("SessionStart",),  # 1b, matcher compact|resume (§33.10)
     "session-compacting": ("PreCompact",),  # 1b, observation only (§33.11)
+    "comment-checker": ("PostToolUse",),  # 1b, matcher Write|Edit|MultiEdit (§32.x feat/1b-hooks-3)
+    "stop-gate": ("Stop",),  # 1b (§32.x feat/1b-hooks-3)
 }
 
 
@@ -100,7 +102,8 @@ def test_managed_hooks_register_once_cwd_independent_and_keep_custom_hooks(af_bi
     body = ih.claude_settings(leader)
     assert body["permissions"] == {"allow": ["Bash(ls:*)"]}
     assert {"matcher": "Bash", "hooks": [custom]} in body["hooks"]["PreToolUse"]
-    assert body["hooks"]["Stop"] == [{"hooks": [{"type": "command", "command": "echo stop"}]}]
+    assert body["hooks"]["Stop"][0] == {"hooks": [{"type": "command", "command": "echo stop"}]}
+    assert [h["command"].split()[-3] for h in body["hooks"]["Stop"][1]["hooks"]] == ["stop-gate"]
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     binary = ih.kit_json(leader)["binary"]["path"]
@@ -989,3 +992,228 @@ def test_host_connection_card_is_display_only_and_keeps_status_exit_code(af_bin:
         if compat["host"] == "generic":
             assert hostile_row["host_card"] == ("host: generic · not registered · roles: none · grade: unknown · "
                                                 "last verified: none · hook silent: no")
+
+
+# --- 1b comment-checker (design §32.x feat/1b-hooks-3; 원장 #39·#146) -------------------
+
+CHECKER_HOSTS = ("--hosts", "claude,codex,omp,pi")
+ARTIFACT = ".git/agent-flow/worktrees/feat-x/.agent-flow/runs/full-feature/smoke/artifacts/design.py"
+GENERATED = [
+    ARTIFACT,
+    ".agent-flow/runs/default/task/artifacts/design.py",
+    ".agent-flow/cache/hook.py",
+    ".agent-flow/caches/hook.py",
+    ".agent-flow/index/hook.py",
+    ".agent-flow/indexes/comments.py",
+    ".agent-flow/memory/session.py",
+    ".agent-flow/logs/hook.py",
+    ".agent-flow-scratch/notes.py",
+    ".Codex/memory/session.py",
+    ".claude/memory/session.py",
+    ".omp/memory/session.py",
+    "src/memory.json",
+    "node_modules/pkg/index.js",
+    "src/__pycache__/x.py",
+    r".git\agent-flow\worktrees\feat-x\.agent-flow\runs\full-feature\smoke\artifacts\design.py",
+]
+
+
+@pytest.fixture
+def cc(af_bin: Path, tmp_path: Path) -> bh.Repo:
+    """A leader with every hook host registered (rule 4: `--host h` must be registered)."""
+    home = tmp_path / "home"
+    home.mkdir()
+    leader = lf.make_repo(tmp_path / "leader")
+    repo = bh.Repo(tmp=tmp_path, home=home, leader=leader, af_bin=af_bin)
+    repo.commit(leader, "README.md", "base\n", "readme")
+    ih.ok_install(af_bin, leader, home, *CHECKER_HOSTS)
+    return repo
+
+
+def _checker(repo: bh.Repo, host: str, payload) -> subprocess.CompletedProcess[str]:
+    raw = json.dumps(payload).encode() if not isinstance(payload, bytes) else payload
+    result = subprocess.run([str(repo.binary), "hook", "comment-checker", "--host", host], cwd=repo.leader,
+                            env=ih.env(repo.home), input=raw, capture_output=True, timeout=60, check=False)
+    return subprocess.CompletedProcess(result.args, result.returncode, result.stdout.decode(), result.stderr.decode())
+
+
+def _claude(tool: str, tool_input: dict, event: str = "PostToolUse") -> dict:
+    return {"hook_event_name": event, "tool_name": tool, "tool_input": tool_input, "session_id": "s-cc",
+            "tool_use_id": "toolu_1", "cwd": "/repo"}
+
+
+def _codex_patch(patch: str, event: str = "PreToolUse") -> dict:
+    return {"hook_event_name": event, "tool_name": "Bash", "session_id": "s-cc", "turn_id": "t", "cwd": "/repo",
+            "tool_input": {"command": f"apply_patch <<'EOF'\n{patch}EOF"}, "tool_use_id": "call_1"}
+
+
+def _extension(tool: str, tool_input: dict, event: str = "tool_result") -> dict:
+    return {"hook_event_name": event, "tool_name": tool, "tool_input": tool_input,
+            "tool_response": {"stdout": ""}, "details": None, "is_error": False, "cwd": "/repo",
+            "session_id": "s-cc"}
+
+
+def _flagged(host: str, result: subprocess.CompletedProcess[str]) -> str | None:
+    """The finding text the host channel carries, or None when the hook stayed silent.
+
+    Claude: PostToolUse exit 2 + stderr (feedback; the edit stands). Codex·OMP·Pi:
+    exit 0 + `additionalContext` (never exit 2 around a tool, §32.x feat/1b-codex-omp-adapters)."""
+    if result.returncode == 0 and result.stdout == "" and result.stderr == "":
+        return None
+    if host == "claude":
+        assert result.returncode == 2 and result.stdout == "", (result.returncode, result.stdout)
+        return result.stderr
+    assert result.returncode == 0 and result.stderr == "", (result.returncode, result.stderr)
+    [line] = result.stdout.splitlines()
+    return json.loads(line)["hookSpecificOutput"]["additionalContext"]
+
+
+def _patch(path: str, *added: str, header: str = "Update File") -> str:
+    return f"*** Begin Patch\n*** {header}: {path}\n@@\n" + "".join(f"+{a}\n" for a in added) + "*** End Patch\n"
+
+
+def _shapes(path: str, comment: str, code: str = "value = 1") -> list[tuple[str, dict]]:
+    """Every host payload shape that adds `comment` above `code` in `path` (v1 #39 format list)."""
+    new, old = f"{comment}\n{code}\n", f"{code}\n"
+    return [
+        ("claude", _claude("Write", {"file_path": path, "content": new})),
+        ("claude", _claude("Edit", {"file_path": path, "old_string": old, "new_string": new})),
+        ("claude", _claude("MultiEdit", {"file_path": path, "edits": [{"old_string": old, "new_string": new}]})),
+        ("codex", _codex_patch(_patch(path, comment, code))),
+        ("codex", _codex_patch(_patch(path, comment, code, header="Add File"))),
+        ("omp", _extension("write", {"path": path, "content": new})),
+        ("omp", _extension("edit", {"path": path, "oldText": old, "newText": new})),
+        ("pi", _extension("edit", {"path": path, "old_string": old, "new_string": new})),
+    ]
+
+
+def test_comment_checker_skips_generated_paths_but_blocks_low_value_source_comment(cc: bh.Repo):
+    """원장 #39 — 유지(생성 artifact·git 내부·메모리 경로는 comment-checker 대상에서 빠지되 실제 소스의 저가치 주석은 계속 차단) — 설계 §32.x `feat/1b-hooks-3`: 경로 범위는 v1 목록 + v2 spool `.agent-flow-scratch/`; run의 Markdown artifact도 대상이 아니다."""
+    for path in GENERATED:
+        result = _checker(cc, "claude", _claude("Edit", {"file_path": path, "old_string": "value = 1\n",
+                                                         "new_string": "# Initialize value\nvalue = 1\n"}))
+        assert _flagged("claude", result) is None, path
+    markdown = _claude("Edit", {"file_path": ARTIFACT[:-3] + ".md", "old_string": "",
+                                "new_string": "## Open decisions (surfaced, defaulted)\n"})
+    assert _flagged("claude", _checker(cc, "claude", markdown)) is None
+    assert _flagged("codex", _checker(cc, "codex", _codex_patch(_patch(ARTIFACT, "# Set value", "value = 1")))) is None
+    found = _flagged("claude", _checker(cc, "claude", _claude("Edit", {
+        "file_path": "src/demo.py", "old_string": "value = 1\n", "new_string": "# Initialize value\nvalue = 1\n"})))
+    assert found is not None
+    assert found.startswith("comment-checker: newly added low-value comments detected\n")
+    assert "- src/demo.py:1: Initialize value\n" in found
+
+
+def test_comment_checker_blocks_java_and_every_host_payload_shape(cc: bh.Repo):
+    """원장 #39 — 유지(Java를 포함한 실제 소스의 저가치 주석은 모든 host payload 형식에서 계속 차단 — Claude Write/Edit/MultiEdit·Codex `apply_patch`·OMP/Pi shim이 같은 경로 범위를 공유) — 설계 §32.x `feat/1b-hooks-3`: 판정은 adapter가 뽑은 변경 목록만의 순수 함수(host 무관)이고 채널만 host별이다."""
+    java = _claude("Edit", {"file_path": "Sample.java", "old_string": "class Sample {}\n",
+                            "new_string": "// Initialize value\nclass Sample {}\n"})
+    assert "Sample.java:1: Initialize value" in _flagged("claude", _checker(cc, "claude", java))
+    for host, payload in _shapes("src/demo.py", "# Initialize value"):
+        found = _flagged(host, _checker(cc, host, payload))
+        assert found is not None and "src/demo.py:" in found and "Initialize value" in found, (host, payload)
+    for host, payload in _shapes(ARTIFACT, "# Initialize value"):
+        assert _flagged(host, _checker(cc, host, payload)) is None, (host, payload)
+    for host, payload in _shapes("src/demo.ts", "// Loop through items", "items.forEach(run)"):
+        assert "Loop through items" in (_flagged(host, _checker(cc, host, payload)) or ""), (host, payload)
+    # The event a host's comment-checker is registered for is the only one judged.
+    assert _flagged("claude", _checker(cc, "claude", _claude("Write", {
+        "file_path": "a.py", "content": "# Set value\nx = 1\n"}, event="PreToolUse"))) is None
+    assert _flagged("omp", _checker(cc, "omp", _extension("write", {"path": "a.py", "content": "# Set value\n"},
+                                                         event="tool_call"))) is None
+
+
+def test_comment_checker_reason_line_does_not_shelter_the_block(cc: bh.Repo):
+    """원장 #146 — 유지(`Why:` 한 줄이 블록 나머지를 가려 주지 않는다) / #39 — 유지 — 설계 §32.x `feat/1b-hooks-3`: 블록 주석의 이유 줄이 있어도 같은 블록의 외부 참조·사내 문서 번호·값 재서술·과정 메모 줄은 판정되고, 깨끗한 이유 블록은 통과한다."""
+    leaks = ["see https://example.invalid/spec", "tracked in PAY-1234", "color #ff0000", "리뷰 반영",
+             "Figma frame 12"]
+    for leak in leaks:
+        block = f"/*\n * Why: retries are capped because the API rate-limits us.\n * {leak}\n */\nconst a = 1;\n"
+        found = _flagged("claude", _checker(cc, "claude", _claude("Write", {"file_path": "src/a.ts", "content": block})))
+        assert found is not None and leak.split()[-1] in found, leak
+        assert "rate-limits" not in found, leak
+    clean = "/*\n * Why: retries are capped because the API rate-limits us.\n * RFC-7231 says 429 carries Retry-After.\n */\nconst a = 1;\n"
+    assert _flagged("claude", _checker(cc, "claude", _claude("Write", {"file_path": "src/a.ts", "content": clean}))) is None
+
+
+def test_comment_checker_keeps_why_comments_and_ignores_literals(cc: bh.Repo):
+    """원장 #39 — 유지 — 설계 §32.x `feat/1b-hooks-3` 판정 규칙: 이유·제약·소유자 있는 TODO는 통과, 문자열·정규식·CSS `url()` 안의 표지는 주석이 아니고, 편집 전에 있던 주석은 새 주석이 아니다; 장식 구분선·인라인 재서술·조건 없는 TODO·한국어 명사형 재서술·비밀 모양 문자열은 판정되고 비밀은 되풀이하지 않는다."""
+    def write(path: str, content: str, old: str | None = None):
+        tool = ({"file_path": path, "content": content} if old is None
+                else {"file_path": path, "old_string": old, "new_string": content})
+        return _flagged("claude", _checker(cc, "claude", _claude("Write" if old is None else "Edit", tool)))
+
+    passing = [
+        ("a.py", "# Why: the upstream API returns stale rows before noon\nx = 1\n"),
+        ("a.ts", "const a = 1;\n// TODO(alice): remove after API v2 ships.\n"),
+        ("a.py", "x = '# Initialize value'\ny = \"// Set value\"\n"),
+        ("a.py", 'doc = """\n# Initialize value\n"""\n'),
+        ("a.js", "const re = /\\/\\/ Set value/;\n"),
+        ("a.css", ".a { background: url(https://example.invalid/a.png); }\n"),
+        ("a.py", "# Update the cache before the lock is released, or readers see a torn row\nx = 1\n"),
+        ("a.py", "# 이 값은 서버가 거절한 요청을 다시 보내기 전에 기다리는 시간이다\nx = 1\n"),
+        ("README.md", "# Initialize value\n"),
+    ]
+    for path, content in passing:
+        assert write(path, content) is None, content
+    assert write("a.py", "# Initialize value\nvalue = 2\n", old="# Initialize value\nvalue = 1\n") is None
+    failing = [
+        ("a.ts", "const a = 1;\n// ----- helpers -----\n"),
+        ("a.py", "value = 1  # Initialize value\n"),
+        ("a.ts", "const a = 1;\n// TODO: avoid\n"),
+        ("a.py", "# 값 초기화\nx = 1\n"),
+        ("a.scss", "// Set color\n.a { color: red; }\n"),
+        ("a.py", "# Initialize value\n# Initialize value\nx = 1\n"),
+    ]
+    for path, content in failing:
+        assert write(path, content) is not None, content
+    secret = "ghp_" + "Zq9" * 12
+    found = write("a.py", f"# see https://x.invalid/?token={secret}\nx = 1\n")
+    assert found is not None and secret not in found and "[comment withheld: secret_shaped]" in found
+    many = "".join(f"# Set value {i}\n" for i in range(30)) + "x = 1\n"
+    assert write("a.py", many).count("\n- a.py:") == 20
+
+
+def test_comment_checker_never_blocks_before_a_codex_patch(cc: bh.Repo):
+    """원장 #39 — 유지 / AGENTS.md "사전 차단 규칙은 두 개" — 설계 §32.x `feat/1b-hooks-3`(실측 Codex 0.165.0): Codex에는 쓰기 도구의 PostToolUse가 없어 comment-checker는 `apply_patch`의 PreToolUse에서 판단하되 exit 0 + `hookSpecificOutput{hookEventName: PreToolUse, additionalContext}`로만 말한다(patch를 막지 않는다); patch가 아닌 Bash·쓰레기 payload는 출력 0."""
+    result = _checker(cc, "codex", _codex_patch(_patch("src/a.py", "# Set value", "value = 1")))
+    assert result.returncode == 0 and result.stderr == ""
+    out = json.loads(result.stdout)["hookSpecificOutput"]
+    assert out["hookEventName"] == "PreToolUse" and "Set value" in out["additionalContext"]
+    assert set(out) == {"hookEventName", "additionalContext"}
+    for payload in ({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "echo '# Set value'"}},
+                    _codex_patch(_patch("src/a.py", "# Set value", "x = 1"), event="PostToolUse"), b"{oops", b"[]"):
+        quiet = _checker(cc, "codex", payload)
+        assert (quiet.returncode, quiet.stdout) == (0, ""), payload
+    # A host that is not registered by this installation judges nothing (rule 4, #328).
+    (cc.tmp / "claude-only").mkdir()
+    other = bh.setup_repo(cc.af_bin, cc.tmp / "claude-only")
+    unregistered = _checker(other, "codex", _codex_patch(_patch("src/a.py", "# Set value", "x = 1")))
+    assert (unregistered.returncode, unregistered.stdout) == (0, "") and "not registered" in unregistered.stderr
+
+
+def test_comment_checker_and_stop_gate_are_registered_per_host(cc: bh.Repo, tmp_path: Path):
+    """원장 #195 — 유지(matcher는 tool 이름 정확 일치 alternation) / #181 — 유지(등록 사실과 선언이 같다) — 설계 §32.x `feat/1b-hooks-3` 등록 표: Claude `PostToolUse` matcher `Write|Edit|MultiEdit` block에 comment-checker만, `Stop`에 stop-gate; Codex `PreToolUse`·`Stop`; OMP·Pi shim `tool_result`에 comment-checker만(stop 없음 — `stop_notice` delta); capability `events.registered`에 `stop`(Claude·Codex)."""
+    binary = shlex.quote(ih.kit_json(cc.leader)["binary"]["path"])
+    claude = ih.claude_settings(cc.leader)["hooks"]
+    [checker_block] = [b for b in claude["PostToolUse"] if b.get("matcher") == "Write|Edit|MultiEdit"]
+    assert checker_block["hooks"] == [{"type": "command", "command": f"{binary} hook comment-checker --host claude"}]
+    others = [b for b in claude["PostToolUse"] if "matcher" not in b]
+    assert len(others) == 1 and all("comment-checker" not in h["command"] for h in others[0]["hooks"])
+    assert claude["Stop"] == [{"hooks": [{"type": "command", "command": f"{binary} hook stop-gate --host claude"}]}]
+    codex = json.loads((cc.leader / ".codex" / "hooks.json").read_text())["hooks"]
+    assert f"{binary} hook comment-checker --host codex" in [h["command"] for b in codex["PreToolUse"] for h in b["hooks"]]
+    assert codex["Stop"] == [{"hooks": [{"type": "command", "command": f"{binary} hook stop-gate --host codex"}]}]
+    for host in ("omp", "pi"):
+        source = (cc.leader / f".{host}" / "extensions" / "agent-flow-hooks.ts").read_text()
+        assert '"comment-checker"' in source and "stop-gate" not in source
+    managed = ih.kit_json(cc.leader)["managed_hooks"]
+    assert managed["comment-checker"]["hosts"] == ["claude", "codex", "omp", "pi"]
+    assert managed["stop-gate"] == {"events": ["Stop"], "hosts": ["claude", "codex"]}
+    (tmp_path / "caps").mkdir()
+    for host in ("claude", "codex"):
+        caps = hc.capabilities(cc.af_bin, tmp_path / "caps", host)
+        assert "stop" in caps["events"]["registered"], host
+    for host in ("omp", "pi"):
+        caps = hc.capabilities(cc.af_bin, tmp_path / "caps", host)
+        assert "stop" not in caps["events"]["registered"] and "stop_notice" in caps["degraded_delta"], host

@@ -806,7 +806,7 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
         let scope = match v.get("scope") {
             None => "full",
             Some(s) => match s.as_str() {
-                Some(s @ ("full" | "reasons_elided" | "suffix" | "pointer")) => s,
+                Some(s @ ("full" | "reasons_elided" | "suffix" | "pointer" | "reference")) => s,
                 _ => continue,
             },
         };

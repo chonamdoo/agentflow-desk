@@ -20,7 +20,7 @@ def _sse(event: dict) -> bytes:
     return f"event: {event['type']}\ndata: {json.dumps(event)}\n\n".encode()
 
 
-def handler(commands: list[str]):
+def handler(commands: list[str], log: list | None = None):
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -39,6 +39,8 @@ def handler(commands: list[str]):
                 request = json.loads(raw)
             except json.JSONDecodeError:
                 request = {}
+            if log is not None:
+                log.append(request)
             done = sum(1 for item in request.get("input", []) if item.get("type") == "function_call_output")
             tools = [t.get("name") for t in request.get("tools", [])]
             self.send_response(200)
@@ -63,8 +65,9 @@ def handler(commands: list[str]):
     return Handler
 
 
-def serve(port: int, commands: list[str]) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer(("127.0.0.1", port), handler(commands))
+def serve(port: int, commands: list[str], log: list | None = None) -> ThreadingHTTPServer:
+    """``log`` (optional) receives every request body, in order."""
+    return ThreadingHTTPServer(("127.0.0.1", port), handler(commands, log))
 
 
 if __name__ == "__main__":
