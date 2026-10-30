@@ -2143,6 +2143,72 @@ fn banner(code: &str, text: impl Into<String>) -> Value {
     json!({"code": code, "text": text.into()})
 }
 
+/// `W-SPEC-DELTA` (design §32.x `feat/1b-prompt-context`, midrun r1 J L6):
+/// the latest SPEC rev of the most recent ended run (with a SPEC baseline)
+/// whose int ws was this checkout, against the SPEC this run starts from —
+/// the `--spec` bytes, else the checkout's `.agent-flow/spec.md`. Only
+/// `<kind> <spec_id>` is said; nothing is recorded and nothing is refused
+/// (#162: the initial SPEC is a baseline without a separate confirmation).
+fn reuse_spec_banner(
+    views: &[crate::runsel::RunView],
+    top: &Path,
+    spec: Option<&[u8]>,
+) -> Option<Value> {
+    let top = canonical(top);
+    let (run, rev, latest) = views
+        .iter()
+        .filter(|v| v.ws.as_ref().is_some_and(|(_, p)| canonical(p) == top))
+        .filter_map(|v| {
+            let records = v.records.as_deref()?;
+            if !crate::runsel::ended(records) {
+                return None;
+            }
+            let (rev, items) = af_core::next::spec_latest(records)?;
+            Some((v.run.as_str(), rev, items))
+        })
+        .max_by(|a, b| a.0.cmp(b.0))?;
+    let (what, bytes) = match spec {
+        Some(bytes) => ("the SPEC this run starts from", bytes.to_vec()),
+        None => {
+            let path = top.join(".agent-flow").join("spec.md");
+            if !fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                return None;
+            }
+            (".agent-flow/spec.md here", fs::read(&path).ok()?)
+        }
+    };
+    let text = String::from_utf8(bytes).ok()?;
+    let items = parse_spec(&text)
+        .ok()?
+        .into_iter()
+        .map(serde_json::from_value::<af_core::record::SpecItem>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    let delta = af_core::specdelta::delta(&latest, &items);
+    if delta.is_empty() {
+        return None;
+    }
+    let kinds: Vec<String> = delta
+        .iter()
+        .map(|i| {
+            let kind = serde_json::to_value(i.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("{kind} {}", i.spec_id)
+        })
+        .collect();
+    Some(banner(
+        "W-SPEC-DELTA",
+        format!(
+            "the previous run {run} on this checkout ended at SPEC rev {rev}; {what} differs by a delta \
+             that run never confirmed: {} — this run takes it as its starting SPEC without a separate \
+             confirmation (#162); show it to the user",
+            kinds.join(", ")
+        ),
+    ))
+}
+
 fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     // Composition and declarations.
     let decls = declarations(ctx).map_err(decl_refusal)?;
@@ -2207,7 +2273,10 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                 format!("the checkout is on the protected branch {name}; use a work branch"),
             ));
         }
-        if let Some(owner) = crate::runsel::by_checkout(&views, &ctx.top) {
+        // An ended run's int ws is adopted (Σ: `abort` → `start
+        // --reuse-existing-worktree`, design §14.1 G24·INV-9; §32.x
+        // feat/1b-prompt-context); only a run that has not ended owns it.
+        if let Some(owner) = crate::runsel::owner_of_checkout(&views, &ctx.top) {
             return Err(refuse(
                 "owned_by_run",
                 format!(
@@ -2486,6 +2555,11 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     let providers = providers(opts)?;
     let overlay = overlay(ctx, &decls, &comp)?;
     banners.extend(overlay.banners.iter().cloned());
+    if let Some((path, _, _)) = &reused
+        && let Some(b) = reuse_spec_banner(&views, path, spec.as_ref().map(|s| s.0.as_slice()))
+    {
+        banners.push(b);
+    }
     // The graph (V01–V21 on the kit asset, V19 built-in only) and the attach
     // overlay's node paths (V25·V26), before anything is written.
     let limits: af_core::policy::Limits = serde_json::from_value(policy_pinned(&decls)?)
@@ -3109,7 +3183,7 @@ fn recheck_adoption(ctx: &Ctx, plan: &Plan) -> R<()> {
         return Ok(());
     }
     let views = crate::runsel::all(&ctx.leader, &ctx.common);
-    if let Some(owner) = crate::runsel::by_checkout(&views, &plan.ws_path) {
+    if let Some(owner) = crate::runsel::owner_of_checkout(&views, &plan.ws_path) {
         return Err(refuse(
             "owned_by_run",
             format!(

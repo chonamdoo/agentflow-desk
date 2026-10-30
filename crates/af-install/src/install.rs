@@ -38,7 +38,7 @@ pub const USAGE: &str = "\
 usage: af install [--root <dir>] [--profile <id>]... [--hosts <hosts>] [--no-hooks] [--ci]
                   [--toolchain <name>=<abs path>]... [--replace-managed-binary] [--recover]
                   [--force-managed] [--restore-backup <path>]... [--migrate-root-context]
-                  [--remove-v1-registrations]
+                  [--remove-v1-registrations] [--prompt-context]
        af run install [same options]        af <dir> [same options]
 
 Installs agent-flow into the git checkout <dir> (default: the checkout of the
@@ -62,6 +62,9 @@ AGENTS.md / CLAUDE.md; this release never writes root files.
 v1 hook registrations left in the host files refuse the install;
 --remove-v1-registrations removes exactly the v1 entries of this checkout
 (a byte-exact copy of each file is kept under .agent-flow/backups/).
+--prompt-context also registers the unadopted Claude UserPromptSubmit hook
+(the C-mid 1b measurement treatment; unmeasured, never a default) for this
+install only.
 ";
 
 /// The stage-1b options of later PRs: recognised, refused in this release.
@@ -170,6 +173,10 @@ pub struct Options {
     pub restore: Vec<String>,
     /// §32.x 1b-uninstall-v1: remove the exact v1 registrations (backed up).
     pub remove_v1: bool,
+    /// §32.x 1b-prompt-context: register the unadopted `prompt-context`
+    /// hook as the C-mid 1b measurement treatment (Claude only; this
+    /// install's argument — never carried over to the next install).
+    pub prompt_context: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -278,6 +285,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             "--migrate-root-context" if inline.is_none() => opts.migrate_root_context = true,
             "--restore-backup" => opts.restore.push(value_of(flag, inline, &mut iter)?),
             "--remove-v1-registrations" if inline.is_none() => opts.remove_v1 = true,
+            "--prompt-context" if inline.is_none() => opts.prompt_context = true,
             f if LATER_OPTIONS.contains(&f) => {
                 return Err(format!("{f} is not available in this release (stage 1b)"));
             }
@@ -286,6 +294,12 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     if opts.ci && !hosts_given {
         opts.claude = false;
+    }
+    if opts.prompt_context && (!opts.hooks || !opts.claude) {
+        return Err(
+            "--prompt-context registers a Claude hook: it needs Claude among the hosts and hooks enabled (no --no-hooks)"
+                .to_owned(),
+        );
     }
     if !opts.hooks && (opts.omp || opts.pi) {
         return Err(
@@ -1640,7 +1654,12 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 Err(e) => return out.refuse(format!("git: {e}")),
             }
         }
-        let merged = match claude::merge(existing, &binary_path, opts.hooks) {
+        let merged = match claude::merge_for(
+            claude::claude_spec(opts.prompt_context),
+            existing,
+            &binary_path,
+            opts.hooks,
+        ) {
             Ok(v) => v,
             Err(e) => return out.refuse(format!("{e}; nothing was written")),
         };
@@ -2233,8 +2252,12 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
             "installed_at": installed_at,
             "updated_at": now,
             "profile": {"selected": selected, "selected_by": selected_by, "installed": installed},
-            "hooks": {"enabled": opts.hooks && !registered_hosts.is_empty(), "hosts": registered_hosts},
-            "managed_hooks": claude::managed_hooks_for(if opts.hooks { &registered_hosts } else { &[] }),
+            "hooks": {"enabled": opts.hooks && !registered_hosts.is_empty(), "hosts": registered_hosts,
+                      "prompt_context": opts.prompt_context},
+            "managed_hooks": claude::managed_hooks_with(
+                if opts.hooks { &registered_hosts } else { &[] },
+                opts.prompt_context,
+            ),
             "host_registrations": Value::Object(registrations.clone()),
             "binary": {
                 "path": binary_path.to_string_lossy(),
@@ -2297,7 +2320,12 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
             .flatten()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         {
-            Some(value) => violations.extend(claude::verify(&value, &binary_path, opts.hooks)),
+            Some(value) => violations.extend(claude::verify_for(
+                claude::claude_spec(opts.prompt_context),
+                &value,
+                &binary_path,
+                opts.hooks,
+            )),
             None => violations.push(format!("{} cannot be read back", claude::SETTINGS)),
         }
     }
@@ -2324,6 +2352,12 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         origin.version,
         leader.display()
     ));
+    if opts.prompt_context {
+        out.say(
+            "prompt-context: registered (unmeasured — C-mid H2 undecided; not a default, dropped by an install without --prompt-context)"
+                .to_owned(),
+        );
+    }
     if let Some(prev) = &previous
         && let Some(old) = prev.str_at("kit", "artifact_digest")
         && old != origin_digest

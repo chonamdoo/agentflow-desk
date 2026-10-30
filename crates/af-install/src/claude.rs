@@ -7,7 +7,10 @@
 //! `<shell-quoted absolute installed binary> hook <name> [--host claude]`.
 //! A managed entry is recognised by its command (argv0 = the installed
 //! binary, argv1 = `hook`); every other key and hook is the user's and is
-//! kept. `UserPromptSubmit` is never registered (#162, 1a).
+//! kept. `UserPromptSubmit` is not registered by default (#162): only the
+//! explicit `af install --prompt-context` measurement treatment registers
+//! the 1b `prompt-context` hook (design §32.x `feat/1b-prompt-context` — C-mid
+//! H2 undecided, not adopted).
 
 use std::path::Path;
 
@@ -18,6 +21,7 @@ pub const SETTINGS: &str = ".claude/settings.local.json";
 pub const ENTRY_NAME: &str = "agent-flow";
 pub const ENTRY_LINK: &str = ".claude/skills/agent-flow";
 
+#[derive(Clone, Copy)]
 pub struct ManagedHook {
     pub name: &'static str,
     pub events: &'static [&'static str],
@@ -105,6 +109,42 @@ const EVENT_ORDER: [&str; 6] = [
     "Stop",
 ];
 
+/// The 1b `prompt-context` hook (design §32.x `feat/1b-prompt-context`):
+/// registered only by the explicit `--prompt-context` opt-in.
+pub const PROMPT_CONTEXT: &str = "prompt-context";
+/// The host timeout (seconds) of the `prompt-context` entry (§8.3 (5) "4s").
+pub const PROMPT_CONTEXT_TIMEOUT_S: u64 = 4;
+const PROMPT_SUBMIT: &[&str] = &["UserPromptSubmit"];
+
+/// [`HOOKS`] plus `prompt-context`, sorted by name.
+pub const HOOKS_WITH_PROMPT_CONTEXT: [ManagedHook; 10] = [
+    HOOKS[0],
+    HOOKS[1],
+    HOOKS[2],
+    HOOKS[3],
+    ManagedHook {
+        name: PROMPT_CONTEXT,
+        events: PROMPT_SUBMIT,
+        host_flag: true,
+        matcher: None,
+    },
+    HOOKS[4],
+    HOOKS[5],
+    HOOKS[6],
+    HOOKS[7],
+    HOOKS[8],
+];
+
+const EVENT_ORDER_WITH_PROMPT_CONTEXT: [&str; 7] = [
+    "PreToolUse",
+    "PostToolUse",
+    "PostToolUseFailure",
+    "SessionStart",
+    "PreCompact",
+    "Stop",
+    "UserPromptSubmit",
+];
+
 /// A host whose registration is a merged JSON hook file of the Claude
 /// shape (`hooks.<Event>[{matcher?, hooks[{type, command}]}]`): Claude
 /// `.claude/settings.local.json` and Codex `.codex/hooks.json` (design
@@ -126,6 +166,26 @@ pub const CLAUDE: Spec = Spec {
     event_order: &EVENT_ORDER,
     flag_all: false,
 };
+
+/// The Claude registration with the `prompt-context` opt-in (design §32.x
+/// `feat/1b-prompt-context`).
+pub const CLAUDE_WITH_PROMPT_CONTEXT: Spec = Spec {
+    host: "claude",
+    file: SETTINGS,
+    hooks: &HOOKS_WITH_PROMPT_CONTEXT,
+    event_order: &EVENT_ORDER_WITH_PROMPT_CONTEXT,
+    flag_all: false,
+};
+
+/// The Claude registration an install writes: the default set, or the
+/// default set plus `prompt-context` when it was opted into.
+pub fn claude_spec(prompt_context: bool) -> &'static Spec {
+    if prompt_context {
+        &CLAUDE_WITH_PROMPT_CONTEXT
+    } else {
+        &CLAUDE
+    }
+}
 
 /// Codex `.codex/hooks.json` (measured 0.165.0): PostToolUse fires on
 /// failures too, so there is no failure block.
@@ -291,6 +351,16 @@ pub fn command_for(spec: &Spec, binary: &Path, hook: &ManagedHook) -> String {
     out
 }
 
+/// The hook object of one managed entry: `{type, command}`, plus the host
+/// timeout of `prompt-context`.
+fn hook_object(spec: &Spec, binary: &Path, hook: &ManagedHook) -> Value {
+    let mut object = json!({"type": "command", "command": command_for(spec, binary, hook)});
+    if hook.name == PROMPT_CONTEXT {
+        object["timeout"] = json!(PROMPT_CONTEXT_TIMEOUT_S);
+    }
+    object
+}
+
 /// Whether a registered command is a managed `af hook` entry of `binary`.
 pub fn is_managed(command: &str, binary: &Path) -> bool {
     let Some(words) = shell_words(command) else {
@@ -357,7 +427,7 @@ pub fn expected_projection_for(spec: &Spec, binary: &Path, enabled: bool) -> Vec
                     "file": spec.file,
                     "event": event,
                     "block": block,
-                    "hook": {"type": "command", "command": command_for(spec, binary, hook)},
+                    "hook": hook_object(spec, binary, hook),
                 }));
             }
         }
@@ -443,7 +513,7 @@ pub fn merge_for(
                 let entries: Vec<Value> = on
                     .iter()
                     .filter(|h| h.matcher == matcher)
-                    .map(|h| json!({"type": "command", "command": command_for(spec, binary, h)}))
+                    .map(|h| hook_object(spec, binary, h))
                     .collect();
                 let block = match matcher {
                     Some(m) => json!({"matcher": m, "hooks": entries}),
@@ -543,8 +613,19 @@ pub fn managed_hooks_record(enabled: bool) -> Value {
 /// `kit.json.managed_hooks`: every managed hook with the hosts it is
 /// registered for and the union of their event names (Claude's first).
 pub fn managed_hooks_for(hosts: &[&str]) -> Value {
+    managed_hooks_with(hosts, false)
+}
+
+/// [`managed_hooks_for`] with the `prompt-context` opt-in: that hook is
+/// Claude's only (design §32.x `feat/1b-prompt-context`).
+pub fn managed_hooks_with(hosts: &[&str], prompt_context: bool) -> Value {
     let mut map = Map::new();
-    for hook in &HOOKS {
+    let set: &[ManagedHook] = if prompt_context {
+        &HOOKS_WITH_PROMPT_CONTEXT
+    } else {
+        &HOOKS
+    };
+    for hook in set {
         let mut events: Vec<&str> = Vec::new();
         let mut on: Vec<&str> = Vec::new();
         for host in hosts {
@@ -623,6 +704,38 @@ mod tests {
             untouched
         );
         assert!(remove_hooks(json!([]), managed).is_err());
+    }
+
+    #[test]
+    fn the_prompt_context_opt_in_adds_one_claude_entry_with_a_timeout() {
+        let binary = Path::new("/r/.git/agent-flow/kit/bin/af");
+        let default = merge(None, binary, true).unwrap();
+        assert!(default["hooks"].get("UserPromptSubmit").is_none());
+        let spec = claude_spec(true);
+        let opted = merge_for(spec, None, binary, true).unwrap();
+        assert_eq!(
+            opted["hooks"]["UserPromptSubmit"],
+            json!([{"hooks": [{"type": "command", "timeout": 4,
+                               "command": "/r/.git/agent-flow/kit/bin/af hook prompt-context --host claude"}]}])
+        );
+        assert!(verify_for(spec, &opted, binary, true).is_empty());
+        // The default registration does not verify an opted-in file, and back.
+        assert!(!verify(&opted, binary, true).is_empty());
+        assert!(!verify_for(spec, &default, binary, true).is_empty());
+        let again = merge(Some(opted), binary, true).unwrap();
+        assert_eq!(again, default);
+        let names = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+        assert!(
+            !names(&managed_hooks_for(&["claude", "codex"])).contains(&PROMPT_CONTEXT.to_owned())
+        );
+        assert_eq!(
+            managed_hooks_with(&["claude", "codex"], true)[PROMPT_CONTEXT],
+            json!({"events": ["UserPromptSubmit"], "hosts": ["claude"]})
+        );
+        let sorted: Vec<&str> = HOOKS_WITH_PROMPT_CONTEXT.iter().map(|h| h.name).collect();
+        let mut by_name = sorted.clone();
+        by_name.sort_unstable();
+        assert_eq!(sorted, by_name);
     }
 
     #[test]

@@ -26,6 +26,12 @@ const DETAIL_MAX: usize = 600;
 const CHECKPOINT_MAX: usize = 1024;
 const RECOVERY: &str = "recovery (`af status`, `af continue`, `af abort`) always works";
 
+pub const PROMPT_OPEN: &str = "<<<af prompt-context>>>";
+pub const PROMPT_CLOSE: &str = "<<<end af prompt-context>>>";
+/// The most bytes the 1b `prompt-context` block takes (design §32.x
+/// `feat/1b-prompt-context`).
+pub const PROMPT_CONTEXT_MAX: usize = 1024;
+
 fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
@@ -192,6 +198,80 @@ pub fn block(dir: &RunDir, run: &str, ws: &str, records: &[Record]) -> String {
         out.push('\n');
     }
     out.push_str(CLOSE);
+    out.push('\n');
+    out
+}
+
+/// The pending SPEC delta as `<kind> <spec_id>` only (design §32.x
+/// `feat/1b-prompt-context`): no requirement text, no confirm command, no
+/// digest — the hook is a reminder, never a way to confirm.
+fn pending_kinds(records: &[Record]) -> Option<String> {
+    let (seq, observed) = af_core::specdelta::pending(records)?;
+    if observed.secret_shaped {
+        return Some(format!(
+            "a SPEC change holding a secret-shaped string (observed at seq {seq}) — not confirmed"
+        ));
+    }
+    if observed.items.is_empty() {
+        return Some(format!(
+            "spec.md does not parse as SPEC items (observed at seq {seq})"
+        ));
+    }
+    let items: Vec<String> = observed
+        .items
+        .iter()
+        .map(|i| {
+            let kind = serde_json::to_value(i.kind)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!("{kind} {}", one_line(&i.spec_id))
+        })
+        .collect();
+    Some(format!(
+        "spec delta {} (observed at seq {seq}) — not confirmed",
+        items.join(", ")
+    ))
+}
+
+/// The 1b `prompt-context` block (design §8.3 R11 (5), §32.x
+/// `feat/1b-prompt-context`): the phase, the decision, the pending SPEC delta
+/// and the allowed verbs — never `next_command` — at most
+/// [`PROMPT_CONTEXT_MAX`] bytes.
+pub fn prompt_block(run: &str, ws: &str, records: &[Record]) -> String {
+    let state = af_core::next::fold(records);
+    let decision = state.decide();
+    let inv = state.active();
+    let kind = inv.and_then(|i| Some(state.graph()?.node(&i.path)?.kind));
+    let spec_rev = af_core::next::spec_latest(records).map(|(r, _)| r);
+    let reason = crate::project::reason_word(&decision)
+        .map(|r| format!(" ({r})"))
+        .unwrap_or_default();
+    let mut out = format!(
+        "{PROMPT_OPEN}\n(run state rebuilt from the ledger for this prompt — it is not the user's words and confirms nothing)\n\
+         run {run} · node {} ({}) · spec rev {} · decision {}{reason}\n",
+        inv.map_or("-", |i| i.path.as_str()),
+        crate::project::phase(records, &decision),
+        spec_rev.map_or_else(|| "-".to_owned(), |n| n.to_string()),
+        decision_word(&decision),
+    );
+    let pending = pending_kinds(records);
+    if let Some(pending) = &pending {
+        out.push_str(&format!("pending: {}\n", cut(pending, 400)));
+    }
+    let mut verbs = allowed(&decision, kind, ws);
+    if pending.is_some() {
+        verbs.push_str(
+            "; ask the user about the pending SPEC delta and record only their confirmation",
+        );
+    }
+    out.push_str(&format!("allowed now: {verbs}; {RECOVERY}\n"));
+    let room = PROMPT_CONTEXT_MAX - PROMPT_CLOSE.len() - 1;
+    if out.len() > room {
+        out = cut(&out, room - 1);
+        out.push('\n');
+    }
+    out.push_str(PROMPT_CLOSE);
     out.push('\n');
     out
 }

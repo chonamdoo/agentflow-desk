@@ -161,6 +161,13 @@ pub fn decision_out(host: Host, event: EventKind, verdict: &Verdict) -> HookOutp
             },
             stderr: String::new(),
         },
+        // 1b `prompt-context` (design §32.x `feat/1b-prompt-context`): Claude
+        // only — the JSON hosts register no UserPromptSubmit hook.
+        (EventKind::PromptSubmit, Verdict::Context(text)) => HookOutput {
+            exit_code: 0,
+            stdout: context_json("UserPromptSubmit", text),
+            stderr: String::new(),
+        },
         (
             EventKind::PostTool | EventKind::PostToolFailure,
             Verdict::BindFailed(reason) | Verdict::LeaderChanged(reason),
@@ -305,7 +312,7 @@ mod tests {
     }
 
     #[test]
-    fn context_is_additional_context_on_post_tool_and_session_start_only() {
+    fn context_is_additional_context_on_post_tool_session_start_and_prompt_submit_only() {
         let verdict = Verdict::Context("render\nAF_ATTEMPT_TOKEN=x".to_owned());
         let out = decision_out(Host::Claude, EventKind::PostTool, &verdict);
         assert_eq!(out.exit_code, 0);
@@ -321,10 +328,26 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&start.stdout).expect("json");
         assert_eq!(value["hookSpecificOutput"]["hookEventName"], "SessionStart");
         assert_eq!(start.exit_code, 0);
-        for event in EVENTS
-            .into_iter()
-            .filter(|e| !matches!(e, EventKind::PostTool | EventKind::SessionStart))
-        {
+        // §32.x feat/1b-prompt-context: UserPromptSubmit on Claude only.
+        let prompt = decision_out(Host::Claude, EventKind::PromptSubmit, &verdict);
+        let value: serde_json::Value = serde_json::from_str(&prompt.stdout).expect("json");
+        assert_eq!(
+            value["hookSpecificOutput"]["hookEventName"],
+            "UserPromptSubmit"
+        );
+        assert_eq!(prompt.exit_code, 0);
+        for host in [Host::Codex, Host::Omp, Host::Pi, Host::Generic] {
+            assert_eq!(
+                decision_out(host, EventKind::PromptSubmit, &verdict),
+                silent()
+            );
+        }
+        for event in EVENTS.into_iter().filter(|e| {
+            !matches!(
+                e,
+                EventKind::PostTool | EventKind::SessionStart | EventKind::PromptSubmit
+            )
+        }) {
             assert_eq!(
                 decision_out(Host::Claude, event, &verdict),
                 silent(),

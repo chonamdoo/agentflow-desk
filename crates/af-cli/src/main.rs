@@ -167,11 +167,12 @@ const RECOVERY: [&str; 2] = ["status", "abort"];
 /// The hook names registered by `install` (packaging r1 §4.5, 1a; 1b
 /// `session-render`, §33.10; `comment-checker`·`stop-gate`, §32.x
 /// `feat/1b-hooks-3`).
-const HOOK_NAMES: [&str; 9] = [
+const HOOK_NAMES: [&str; 10] = [
     "bind-host-worktree",
     "comment-checker",
     "guard-host-worktree",
     "guard-protected-branch",
+    "prompt-context",
     "session-compacting",
     "session-render",
     "spool-command-run",
@@ -840,8 +841,9 @@ mod tests {
         assert!(relayable(&words(&["frobnicate"])));
         assert!(relayable(&words(&["sandbox", "probe"])));
         assert!(KNOWN.contains(&"sandbox"));
-        assert_eq!(HOOK_NAMES.len(), af_install::claude::HOOKS.len());
-        for (name, hook) in HOOK_NAMES.iter().zip(af_install::claude::HOOKS.iter()) {
+        let hooks = &af_install::claude::HOOKS_WITH_PROMPT_CONTEXT;
+        assert_eq!(HOOK_NAMES.len(), hooks.len());
+        for (name, hook) in HOOK_NAMES.iter().zip(hooks.iter()) {
             assert_eq!(*name, hook.name);
         }
         for verb in af_boundary::LIFECYCLE_EXEMPT {

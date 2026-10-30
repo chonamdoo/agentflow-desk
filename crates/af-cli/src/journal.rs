@@ -171,7 +171,7 @@ impl Journal {
                 return Err("ws is not a linked checkout of this repository".into());
             }
             let views = crate::runsel::all(&expect.leader, &expect.common);
-            if let Some(owner) = crate::runsel::by_checkout(&views, &ws)
+            if let Some(owner) = crate::runsel::owner_of_checkout(&views, &ws)
                 && owner.run != run
             {
                 return Err(format!(
