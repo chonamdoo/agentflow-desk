@@ -93,3 +93,25 @@
 | O2 | `managed_hooks_present`의 값 | 로컬 managed 파일이 없으면 `false`(원격 관리 설정은 관측하지 않음). Codex는 `null` | 양성 관측만 bool, 그 밖은 `null` | **양성 관측만 bool**로 바꾼다 (원격 설정을 보지 못했는데 `false`라고 하는 것은 "미관측은 null" 측정 규칙과 어긋난다) | N |
 | O3 | doctor severity | 팀 pin과 탐지가 불일치하는 W-P2만 warning이고 다른 스택 배너는 info. host toolchain digest 변화는 info, provider CLI digest 변화는 warning. 편집본은 info, stale origin은 warning. 네트워크 점검 없음 | 전부 warning / 전부 info | 유지한다 (새 저장소가 늘 rc 1이 되지 않는다) | N |
 | O4 | 은퇴 모델 처리 | 창은 30일 이내·은퇴 뒤 warning. 내장 세 모델은 출처 있는 날짜가 없어 `null`. **run 중 모델을 바꾸는 override 키는 없음**(`OVERRIDE_KEYS` = provider_retry.max·max_schema_errors·render.max_tokens·decisions.max_total). doctor 안내는 `af abort` 뒤 `af start --model <role>=<다른 모델>` | `model.<role>` override 키 추가 / 추정 날짜 | 유지한다 (pin 레코드 불변. 은퇴는 드물고 abort·재시작으로 충분하다) | N |
+
+## 동결 후 후보 — 외부 글 적대적 리뷰(2026-10-30, 사용자 지시 "추천대로 진행")
+
+출처: Anthropic "Redesigning source control"(2026-10-13), Addy Osmani "Software Factories, Light and Dark". 두 글 모두 같은 잣대(주장 → 근거 종류 → 공격 → agentFlow 대조)로 리뷰했다. 생존한 공백은 두 개다. 하나는 리뷰어 과잉 방어로, Stage C v1에서 request-changes가 Codex 13/41, Claude 4/41이었고 S5 dev smoke는 `review_cap`에서 막혔다. 다른 하나는 사람 외곽 루프의 경계가 증거여야 한다는 점이다. **전부 Stage C v2 뒤**에 다루며, 동결 중에는 제품·treatment 바이트를 바꾸지 않는다.
+
+| 순위 | 후보 | 권고 | 영향 범위 | 핵심 근거·위험 |
+|---|---|---|---|---|
+| 1 | **P1 reviewer 보정 벤치**: Stage C의 (sha, oracle, 규칙 판정, reviewer verdict)를 재사용해 reviewer만 재실행한다. reviewer별로 "oracle과 어긋난 request-changes" 상한, miss율, 일치율, 반박 뒤 전환율을 잰다 | do | evals 하네스 모드와 §17 사전등록만 바뀐다. 제품 코드는 그대로다 | 거절률을 옳음과 대조하는 유일한 경로다. oracle 밖의 정당한 지적도 있으므로 지표는 상한으로만 읽고 보고 전용으로 둔다. 실행은 비공개 저장소 안에서만 한다 |
+| 2 | **P4 사람용 done 증거 카드**(`status --summary`): ledger에서만 계산하고 포인터·digest 중심으로 보여준다. 내용은 sha, 경로, gate digest, reviewer verdict와 출력 사본, 열린 결정, 비용, round 수다. 자기 신고는 "claims"로 표기한다 | do(소형) | af-cli 표시만 바뀐다. ledger와 Decision은 그대로다. status v1 키 집합도 그대로 두고 새 플래그를 쓴다. guard 2–3개 | 머지하는 사람이 검증 증거를 한 화면에서 본다. 요약을 읽고 다 봤다고 착각할 위험이 있어 서술은 넣지 않는다. #232 경계는 사람 principal과 run 종결 뒤로만 연다 |
+| 3 | **P2 `review_cap` 사람 출구**: `review_rounds_max`를 `af policy override` 키로 만들어 human만 쓰게 한다. round만 늘리고 통과 조건은 그대로 둔다 | defer(P1 뒤) | af-decl policy, af-core next, §6 해소표, §31, guard | 감으로 연장하는 경로가 생기므로 P1 결과로 정당화한 뒤에 넣는다 |
+| 4 | **P3 reviewer 템플릿 "가상적 우려 금지" 문구** | don't(P1 A/B 전) | treatment 바이트 | 측정 없는 프롬프트 튜닝이다 |
+
+기각(한 줄씩):
+- post-merge 테스트 전환: `done` 전 검증이라는 정의(§9)와 충돌한다.
+- "의도만 리뷰": SPEC 대조를 약화시킨다.
+- 사람 승인 필수 경로 gate·경로별 lit/dark 스위치: 이미 spec approve·open decision·write_scope·`composition_changed`가 있고, run 단위 스위치(`leader_ff`, principal ci)도 있다.
+- plan 사람 승인 기본화: spec 승인이 이미 상류 지점이고, 측정 없는 기본값 변경은 원칙 6에 어긋난다.
+- loop 길이 상한: S3·S5 측정과 어긋난다.
+- 제어기의 아키텍처 강제: 팀 스킬과 stack gate의 몫이다.
+- reviewer 축소: 완료 증거의 독립성을 잃는다.
+- findings 파싱으로 강등: §35 12 위반이다.
+- 이해 부채 지표: 측정할 수 없다.
