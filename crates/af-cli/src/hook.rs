@@ -1520,6 +1520,35 @@ fn stop_gate(world: &World, host: Host, event: &HostEvent, active: Option<bool>)
     )
 }
 
+/// 1b `prompt-context` (design §8.3 R11 (5), §32.x `feat/1b-prompt-context`):
+/// the unadopted C-mid 1b treatment. Claude `UserPromptSubmit` of the live
+/// owner session of the latest attempt of an active run (`guidance_eligible`:
+/// only a `continue` binds), and only when the installation recorded the
+/// `--prompt-context` opt-in. It reads the ledger and writes nothing: no
+/// spool line, no submission, no fact; the prompt itself is never read.
+fn prompt_context(world: &World, host: Host, event: &HostEvent) -> Verdict {
+    if event.event != EventKind::PromptSubmit || host != Host::Claude {
+        return Verdict::Allow;
+    }
+    if world.record.value["hooks"]["prompt_context"].as_bool() != Some(true) {
+        return Verdict::Allow;
+    }
+    let Session::Bound(b) = session(world, host, event) else {
+        return Verdict::Allow;
+    };
+    let Some(records) = world
+        .run(&b.run)
+        .filter(|r| r.active)
+        .and_then(|r| r.records.as_deref())
+    else {
+        return Verdict::Allow;
+    };
+    if binding::ended(records) || binding::latest_attempt(records).attempt != b.attempt {
+        return Verdict::Allow;
+    }
+    Verdict::Context(crate::live::prompt_block(&b.run, &b.ws, records))
+}
+
 /// The hosts the installation registered hooks for (`kit.json.hooks.hosts`).
 fn registered_hosts(record: &KitRecord) -> Vec<Host> {
     record.value["hooks"]["hosts"]
@@ -1650,6 +1679,7 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         "session-render" => session_render(&world, host, &event),
         "session-compacting" => session_compacting(&world, host, &event),
         "stop-gate" => stop_gate(&world, host, &event, stop_active),
+        "prompt-context" => prompt_context(&world, host, &event),
         "spool-command-run" => {
             if let Err(why) = spool_hook(&world, host, &event) {
                 let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");

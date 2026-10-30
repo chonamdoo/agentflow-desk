@@ -107,15 +107,36 @@ pub fn by_worktree<'a>(runs: &'a [RunView], name: &str) -> Option<&'a RunView> {
         .find(|r| r.ws.as_ref().is_some_and(|(ws, _)| ws == name))
 }
 
-/// The run whose live int ws is the checkout `top`.
+/// The run whose live int ws is the checkout `top`. A checkout adopted
+/// again after its run ended (`start --reuse-existing-worktree`, design
+/// §14.1 G24) is named by every run that used it: a run that has not ended
+/// wins, else the latest ended one.
 pub fn by_checkout<'a>(runs: &'a [RunView], top: &Path) -> Option<&'a RunView> {
     let top = canonical(top);
-    runs.iter().find(|r| {
-        r.ws_live
-            && r.ws
-                .as_ref()
-                .is_some_and(|(_, path)| canonical(path) == top)
-    })
+    let mut on: Vec<&RunView> = runs
+        .iter()
+        .filter(|r| {
+            r.ws_live
+                && r.ws
+                    .as_ref()
+                    .is_some_and(|(_, path)| canonical(path) == top)
+        })
+        .collect();
+    if let Some(open) = on.iter().find(|r| !is_ended(r)) {
+        return Some(open);
+    }
+    on.sort_by(|a, b| a.run.cmp(&b.run));
+    on.pop()
+}
+
+/// The run that owns the checkout `top` for adoption: one that has not
+/// ended (an unreadable ledger counts as not ended — fail closed).
+pub fn owner_of_checkout<'a>(runs: &'a [RunView], top: &Path) -> Option<&'a RunView> {
+    by_checkout(runs, top).filter(|r| !is_ended(r))
+}
+
+fn is_ended(run: &RunView) -> bool {
+    run.records.as_deref().is_some_and(ended)
 }
 
 pub enum Implicit<'a> {
