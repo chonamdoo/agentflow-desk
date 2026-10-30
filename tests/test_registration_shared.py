@@ -79,8 +79,8 @@ def test_portable_registration_resolves_to_the_kit_inode(af_bin: Path, tmp_path:
     managed = _managed(_settings(a, SHARED))
     assert managed and all(words[0] == PORTABLE for _, words in managed)
     assert {words[2] for _, words in managed} == {
-        "bind-host-worktree", "guard-host-worktree", "guard-protected-branch", "session-compacting",
-        "session-render", "spool-command-run", "worktree-tripwire"}
+        "bind-host-worktree", "comment-checker", "guard-host-worktree", "guard-protected-branch",
+        "session-compacting", "session-render", "spool-command-run", "stop-gate", "worktree-tripwire"}
     # One file per clone: the local file holds no managed entry.
     assert not (a / LOCAL).exists() or _managed(_settings(a, LOCAL)) == []
     reg = ih.kit_json(a)["host_registrations"]["claude"]

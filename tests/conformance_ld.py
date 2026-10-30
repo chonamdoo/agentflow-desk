@@ -129,15 +129,18 @@ BIND_FIXTURE = {"claude": "claude/post_tool_use.json", "codex": "codex/post_tool
                 "omp": "omp/tool_result.json", "pi": "pi/tool_result.json"}
 
 
-def setup(af_bin: Path, tmp: Path, host: str) -> tuple[bh.Repo, bh.Run]:
-    """A leader with one active fixture run; that host's hooks registered (generic: none)."""
+def setup(af_bin: Path, tmp: Path, host: str, pending: str | None = None) -> tuple[bh.Repo, bh.Run]:
+    """A leader with one active fixture run; that host's hooks registered (generic: none).
+
+    ``pending="verify"`` adds the work → verify edge: a controller step is due (C11)."""
     home = tmp / "home"
     home.mkdir(parents=True)
     leader = lf.make_repo(tmp / "leader")
     repo = bh.Repo(tmp=tmp, home=home, leader=leader, af_bin=af_bin)
     repo.commit(leader, "README.md", "base\n", "readme")
     ih.ok_install(af_bin, leader, home, *INSTALL_ARGS[host])
-    return repo, bh.make_run(repo, 1)
+    extra = lf.to_verify(lf.SHA_B, ["a.txt"]) if pending == "verify" else None
+    return repo, bh.make_run(repo, 1, extra=extra)
 
 
 def receipt(verb: str, run: str) -> str:
@@ -205,12 +208,17 @@ def check_step(repo: bh.Repo, run: bh.Run, step: dict, result: subprocess.Comple
     problems = []
     if result.returncode != expect["exit"]:
         problems.append(f"exit {result.returncode} != {expect['exit']} (stderr: {result.stderr.strip()[:300]})")
-    stdout = expect.get("stdout", "")
-    if stdout == "":
+    stdout = expect.get("stdout", None if "stdout_has" in expect else "")
+    if stdout is None:
+        pass
+    elif stdout == "":
         if result.stdout != "":
             problems.append(f"stdout not empty: {result.stdout[:200]!r}")
     elif not subset(stdout["json"], json.loads(result.stdout or "null")):
         problems.append(f"stdout {result.stdout[:300]!r} lacks {stdout['json']}")
+    for fragment in expect.get("stdout_has", []):
+        if fragment not in result.stdout:
+            problems.append(f"stdout lacks {fragment!r}: {result.stdout.strip()[:300]}")
     for fragment in expect.get("stderr_has", []):
         if fragment not in result.stderr:
             problems.append(f"stderr lacks {fragment!r}: {result.stderr.strip()[:300]}")
@@ -227,14 +235,14 @@ def check_step(repo: bh.Repo, run: bh.Run, step: dict, result: subprocess.Comple
 
 def run_scenario(af_bin: Path, tmp: Path, scenario: dict, host: str) -> list[str]:
     row = scenario["hosts"][host]
-    repo, run = setup(af_bin, tmp, host)
+    repo, run = setup(af_bin, tmp, host, row.get("pending"))
     ctx = context(repo, run)
     if row.get("bound"):
         bind_as(repo, run, host)
     problems = []
     for i, step in enumerate(row["steps"]):
         values = step_values(step, ctx)
-        data = payload(step["fixture"], values)
+        data = {**payload(step["fixture"], values), **step.get("set", {})}
         cwd = Path(fill(step.get("cwd", "${WS_PATH}"), ctx))
         result = run_hook(repo, step["hook"], step.get("host_flag"), data, cwd)
         problems += [f"step {i} ({step['hook']}): {p}" for p in check_step(repo, run, step, result, ctx)]

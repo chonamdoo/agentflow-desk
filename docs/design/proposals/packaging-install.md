@@ -302,6 +302,7 @@ origin 교체(`install.sh <ver>` / 1b `npm i -g agent-flow-kit@<ver>`) → leade
 
 ### 5.4 제거 (1b)
 `af uninstall [--root <dir>] [--purge-state]`: 활성 run(§5.1 (4) 판정) → 거부. receipt 기록 파일만 삭제(사용자 편집본 보존+보고), `<common>/agent-flow/kit/` 전체(bin·kit.json·receipt·journal) 삭제, symlink 2개·managed 등록(custom 보존 #42)·OMP extension·entry 링크·exclude 자기 항목 제거, `<common>/agent-flow/gitconfig` 삭제. **`install.lock`은 지우지 않는다**(G8: repo identity 수명 동안 같은 inode). `*.local.yaml`·`project.yaml`·`local-skills/`·`backups/`·runtime root(`runs/`)·상태 루트 보존. **종료 조건 = "v1 재설치 가능 상태"**(H4-3): 작업 트리에 v2 기록(kit.json·bin)이 남지 않는다. `--purge-state`: 정본 §7.5의 **같은 cleanup 판정 함수**로 ws마다 소유·통합·미커밋 0·ignored 소유 증명·archive 봉인을 확인하고 하나라도 못 증명하면 그 ws·그 run 상태를 보존(G21); 증명된 것만 runtime root(`runs/`·`worktrees/`)와 중앙 ws에서 제거, archive는 상태 루트에 남긴다. `--force` 없음. 전역 origin 제거는 install.sh/npm 쪽.
+- **1b 확정(정본 §32.x `feat/1b-uninstall-v1`)**: `--purge-state`는 `--apply` 없이는 전체 dry run이고, 이 릴리스는 ws를 지우지 않는다(§7.5 판정 함수는 3단계) — 기록된 ws가 이미 없는 종결 run만 ledger를 상태 루트 archive에 봉인한 뒤 runtime root에서 제거. 종결 run의 stale claim은 uninstall이 지운다(v1 install의 claim 활성 판정). "v1 재설치 가능" = 정본 V1–V8 판정(v1 미실행).
 
 ### 5.5 활성 run 중 차단 (§15·G24)
 install·uninstall·root migration·provider 재pin은 설치 등급 쓰기이며 활성 run이면 쓰기 0 거부, 예외 없음(G9 판정 포함). 편집 자산·claim 소실(`git clean -fdx`) run: `blocked(hook_integrity|claim_missing)` → `abort` → `install`(바이너리·kit.json은 남아 있으므로 자산 재추출만) → `start --reuse-existing-worktree`(#116). 실행 표면 자체는 `.git/` 안이라 `git clean`으로 소실되지 않는다.

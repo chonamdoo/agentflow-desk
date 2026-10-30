@@ -53,7 +53,7 @@ fn status_word(decision: &Decision) -> &'static str {
     }
 }
 
-fn reason_word(decision: &Decision) -> Option<String> {
+pub(crate) fn reason_word(decision: &Decision) -> Option<String> {
     match decision {
         Decision::Wait {
             on: af_core::WaitOn::SpecDeltaPending,
@@ -117,7 +117,7 @@ pub fn latest_report(records: &[Record]) -> Option<(u64, String)> {
 /// The pending spec delta (R11 §5.2): since which seq, what changed and the
 /// agent-facing recorder command (never a token; the user is not asked to
 /// type it, #162).
-fn pending_detail(ws: &str, records: &[Record]) -> Option<String> {
+pub(crate) fn pending_detail(ws: &str, records: &[Record]) -> Option<String> {
     let (seq, observed) = af_core::specdelta::pending(records)?;
     if observed.secret_shaped {
         return Some(format!(
@@ -196,7 +196,7 @@ fn decision_detail(ws: &str, records: &[Record]) -> Option<String> {
     ))
 }
 
-fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
+pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
     match decision {
         Decision::Wait {
             on: af_core::WaitOn::SpecDeltaPending,

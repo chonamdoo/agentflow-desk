@@ -179,7 +179,7 @@ fn escape_attr(text: &str) -> String {
 /// requirement cannot end its own block.
 /// A data block's body (G-P6, v2.10.14): `&`·`<`·`>` become entities, so no
 /// spelling of a tag (case, spacing, partial) can close the block or open one.
-fn block_body(text: &str) -> String {
+pub fn block_body(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         match c {

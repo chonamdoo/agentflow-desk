@@ -41,6 +41,7 @@ mod interp;
 mod journal;
 mod leader_ff;
 mod lifecycle;
+mod live;
 mod observe;
 mod plan;
 mod principal;
@@ -50,11 +51,13 @@ mod render_cmd;
 mod review;
 mod runsel;
 mod sandbox_cmd;
+mod skill_apply;
 mod skill_cmd;
 mod skillset;
 mod stack;
 mod stack_staging;
 mod start;
+mod stopgate;
 mod store;
 mod verify;
 mod watch;
@@ -82,7 +85,8 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af status [--run <uuidv7> | --worktree int-<run>] \
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
-                     | af install [options] | af gc [--apply] | af doctor \
+                     | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
+                     | af gc [--apply] | af doctor \
                      | af plan schema | af plan submit <file|-> [--run <uuidv7>|--worktree int-<run>] \
                      | af spec confirm --worktree int-<run> --spec-rev <n> --delta <digest> \
                      | af spec approve <spec-id> --worktree int-<run> --spec-rev <n> \
@@ -163,14 +167,17 @@ const SELF_HANDLED: [&str; 7] = [
 const RECOVERY: [&str; 2] = ["status", "abort"];
 
 /// The hook names registered by `install` (packaging r1 §4.5, 1a; 1b
-/// `session-render`, §33.10).
-const HOOK_NAMES: [&str; 7] = [
+/// `session-render`, §33.10; `comment-checker`·`stop-gate`, §32.x
+/// `feat/1b-hooks-3`).
+const HOOK_NAMES: [&str; 9] = [
     "bind-host-worktree",
+    "comment-checker",
     "guard-host-worktree",
     "guard-protected-branch",
     "session-compacting",
     "session-render",
     "spool-command-run",
+    "stop-gate",
     "worktree-tripwire",
 ];
 
@@ -187,6 +194,7 @@ enum Command {
     Decl(decl::DeclCommand),
     Abort(lifecycle::Select),
     Install(Vec<String>),
+    Uninstall(Vec<String>),
     Status(lifecycle::StatusOpts),
     Schema(&'static str),
     PlanSubmit(plan::PlanOpts),
@@ -296,6 +304,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
+        ["uninstall", ..] => Some(Command::Uninstall(args[1..].to_vec())),
         ["status", rest @ ..] => lifecycle::parse_status(rest).map(Command::Status),
         ["spec", rest @ ..] => recorder::parse_spec(rest).map(Command::Recorder),
         ["policy", rest @ ..] => recorder::parse_policy(rest).map(Command::Recorder),
@@ -508,6 +517,35 @@ fn gc(apply: bool) -> Outcome {
     }
 }
 
+/// `af uninstall` (design §32.x `feat/1b-uninstall-v1`): the origin's own
+/// code, also when the installed binary runs it (removal writes no trusted
+/// bytes); the purge takes each run's ledger lock (bounded wait).
+fn uninstall(args: &[String]) -> Outcome {
+    use af_install::uninstall as un;
+    let opts = match un::parse(args) {
+        Ok(un::Parsed::Help) => return Ok((un::USAGE.to_owned(), 0)),
+        Ok(un::Parsed::Run(opts)) => opts,
+        Err(e) => {
+            return Err((
+                format!("uninstall: {e}\n{}", un::USAGE.lines().next().unwrap_or("")),
+                2,
+            ));
+        }
+    };
+    let cwd = cwd()?;
+    let env = af_install::state_root::Env::from_process();
+    let outcome = un::uninstall(&opts, &cwd, &env, |common, run| {
+        RunDir::open(common, run)?.lock_timeout(std::time::Duration::from_secs(10))
+    });
+    let _ = io::stderr().lock().write_all(outcome.stderr.as_bytes());
+    if outcome.code == 0 {
+        Ok((outcome.stdout, 0))
+    } else {
+        let _ = io::stdout().lock().write_all(outcome.stdout.as_bytes());
+        Err((String::new(), outcome.code))
+    }
+}
+
 /// Resolve the run directory from the working directory. Never guesses:
 /// no repository, a broken pointer or no such run is exit 2.
 fn open_run(run: &str) -> Result<RunDir, (String, u8)> {
@@ -587,6 +625,7 @@ fn run(command: &Command) -> Outcome {
         Command::Abort(sel) => lifecycle::abort_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
+        Command::Uninstall(args) => uninstall(args),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))
         }

@@ -149,3 +149,18 @@ def test_host_canary_compares_the_installed_cli_with_the_last_measurement(af_bin
     assert _harness(tmp_path, "canary", "--af", str(af_bin), "--host", "claude", "--bin", str(newer),
                     "--with-c20").returncode == 2  # a model call needs the budget
     assert not marker.exists() and not newer_marker.exists()
+
+
+def test_c11_runs_only_for_codex_against_the_local_stand_in(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.x `feat/1b-hooks-3` 측정: stop-gate C11 probe는 Codex + 로컬 Responses 대역(`--mock-provider`, 모델 호출 0)으로만 돈다 — 다른 host·대역 없음·CLI 없음은 rc 2이고 아무것도 부르지 않는다."""
+    fake = tmp_path / "codex"
+    marker = tmp_path / "called"
+    fake.write_text(f"#!/bin/sh\necho called > {marker}\n")
+    fake.chmod(0o755)
+    base = ("--af", str(af_bin), "--check", "C11", "--n", "1")
+    assert _probe(tmp_path, *base, "--host", "codex", "--bin", str(fake)).returncode == 2
+    assert _probe(tmp_path, *base, "--host", "codex", "--mock-provider").returncode == 2  # no codex on PATH
+    for host in ("claude", "omp", "pi"):
+        assert _probe(tmp_path, *base, "--host", host, "--mock-provider", "--budget-usd", "1",
+                      env={"AF_JOB_BUDGET_USD": "1"}).returncode == 2
+    assert not marker.exists()

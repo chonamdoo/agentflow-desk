@@ -31,15 +31,26 @@ const PRE: &[&str] = &["PreToolUse"];
 const POST: &[&str] = &["PostToolUse", "PostToolUseFailure"];
 const SESSION_START: &[&str] = &["SessionStart"];
 const PRE_COMPACT: &[&str] = &["PreCompact"];
+const POST_SUCCESS: &[&str] = &["PostToolUse"];
+const STOP: &[&str] = &["Stop"];
+/// The edit tools of Claude, an exact alternation (#195).
+pub const EDIT_MATCHER: &str = "Write|Edit|MultiEdit";
 
-/// The five 1a hooks (packaging r1 §4.5) and the 1b `session-compacting`
-/// (§33.11) and `session-render` (§33.10), sorted by name.
-pub const HOOKS: [ManagedHook; 7] = [
+/// The five 1a hooks (packaging r1 §4.5), the 1b `session-compacting`
+/// (§33.11) and `session-render` (§33.10), and the 1b `comment-checker`
+/// and `stop-gate` (§32.x `feat/1b-hooks-3`), sorted by name.
+pub const HOOKS: [ManagedHook; 9] = [
     ManagedHook {
         name: "bind-host-worktree",
         events: POST,
         host_flag: true,
         matcher: None,
+    },
+    ManagedHook {
+        name: "comment-checker",
+        events: POST_SUCCESS,
+        host_flag: true,
+        matcher: Some(EDIT_MATCHER),
     },
     ManagedHook {
         name: "guard-host-worktree",
@@ -72,6 +83,12 @@ pub const HOOKS: [ManagedHook; 7] = [
         matcher: None,
     },
     ManagedHook {
+        name: "stop-gate",
+        events: STOP,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
         name: "worktree-tripwire",
         events: POST,
         host_flag: false,
@@ -79,12 +96,13 @@ pub const HOOKS: [ManagedHook; 7] = [
     },
 ];
 
-const EVENT_ORDER: [&str; 5] = [
+const EVENT_ORDER: [&str; 6] = [
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
     "SessionStart",
     "PreCompact",
+    "Stop",
 ];
 
 /// A host whose registration is a merged JSON hook file of the Claude
@@ -137,10 +155,18 @@ pub const CLAUDE_SHARED: Spec = Spec {
 /// failures too, so there is no failure block.
 pub const CODEX_FILE: &str = ".codex/hooks.json";
 const CODEX_POST: &[&str] = &["PostToolUse"];
-pub const CODEX_HOOKS: [ManagedHook; 7] = [
+/// Codex runs no PostToolUse after `apply_patch` (measured): its
+/// comment-checker reads the patch at PreToolUse and never blocks it.
+pub const CODEX_HOOKS: [ManagedHook; 9] = [
     ManagedHook {
         name: "bind-host-worktree",
         events: CODEX_POST,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
+        name: "comment-checker",
+        events: PRE,
         host_flag: true,
         matcher: None,
     },
@@ -175,13 +201,25 @@ pub const CODEX_HOOKS: [ManagedHook; 7] = [
         matcher: None,
     },
     ManagedHook {
+        name: "stop-gate",
+        events: STOP,
+        host_flag: true,
+        matcher: None,
+    },
+    ManagedHook {
         name: "worktree-tripwire",
         events: CODEX_POST,
         host_flag: true,
         matcher: None,
     },
 ];
-const CODEX_EVENT_ORDER: [&str; 4] = ["PreToolUse", "PostToolUse", "SessionStart", "PreCompact"];
+const CODEX_EVENT_ORDER: [&str; 5] = [
+    "PreToolUse",
+    "PostToolUse",
+    "SessionStart",
+    "PreCompact",
+    "Stop",
+];
 
 pub const CODEX: Spec = Spec {
     host: "codex",
@@ -423,32 +461,97 @@ pub fn merge_for(
     hooks.retain(|_, blocks| blocks.as_array().is_none_or(|l| !l.is_empty()));
     if enabled {
         for event in spec.event_order {
-            let entries: Vec<Value> = spec
+            let on: Vec<&ManagedHook> = spec
                 .hooks
                 .iter()
                 .filter(|h| h.events.contains(event))
-                .map(|h| json!({"type": "command", "command": command_for(spec, binary, h)}))
                 .collect();
+            // One block per (event, matcher), in the order the hooks list
+            // them: Claude PostToolUse is the unmatched block and the
+            // `Write|Edit|MultiEdit` block (§32.x feat/1b-hooks-3).
+            let mut matchers: Vec<Option<&str>> = Vec::new();
+            for hook in &on {
+                if !matchers.contains(&hook.matcher) {
+                    matchers.push(hook.matcher);
+                }
+            }
             let list = hooks
                 .entry((*event).to_owned())
                 .or_insert_with(|| Value::Array(Vec::new()));
-            // One block per event; a SessionStart block carries its matcher.
-            let matcher = spec
-                .hooks
-                .iter()
-                .find(|h| h.events.contains(event))
-                .and_then(|h| h.matcher);
-            let block = match matcher {
-                Some(m) => json!({"matcher": m, "hooks": entries}),
-                None => json!({"hooks": entries}),
-            };
-            list.as_array_mut().expect("checked above").push(block);
+            for matcher in matchers {
+                let entries: Vec<Value> = on
+                    .iter()
+                    .filter(|h| h.matcher == matcher)
+                    .map(|h| json!({"type": "command", "command": command_for(spec, binary, h)}))
+                    .collect();
+                let block = match matcher {
+                    Some(m) => json!({"matcher": m, "hooks": entries}),
+                    None => json!({"hooks": entries}),
+                };
+                list.as_array_mut().expect("checked above").push(block);
+            }
         }
     }
     if had_hooks || !hooks.is_empty() {
         root.insert("hooks".to_owned(), Value::Object(hooks));
     }
     Ok(Value::Object(root))
+}
+
+/// Remove every hook object `drop` selects from `hooks.<event>[].hooks[]`
+/// of a registration file (uninstall and v1 residue removal, §32.x
+/// feat/1b-uninstall-v1). A block left without hooks goes, an event left
+/// without blocks goes, and `hooks` goes when it is left empty by a removal.
+/// Every other key, block and hook stays as it is (#42). Returns the new
+/// value and the removed `(event, hook)` pairs.
+pub fn remove_hooks(
+    value: Value,
+    drop: impl Fn(&Value) -> bool,
+) -> Result<(Value, Vec<(String, Value)>), String> {
+    let Value::Object(mut root) = value else {
+        return Err("not a JSON object".to_owned());
+    };
+    let mut removed = Vec::new();
+    let Some(hooks) = root.get_mut("hooks") else {
+        return Ok((Value::Object(root), removed));
+    };
+    let Value::Object(events) = hooks else {
+        return Err("`hooks` is not an object".to_owned());
+    };
+    for (event, blocks) in events.iter_mut() {
+        let Value::Array(list) = blocks else {
+            return Err(format!("hooks.{event} is not an array"));
+        };
+        let mut kept = Vec::new();
+        for mut block in std::mem::take(list) {
+            let Some(entries) = block.get_mut("hooks").and_then(Value::as_array_mut) else {
+                kept.push(block);
+                continue;
+            };
+            let before = entries.len();
+            let mut stay = Vec::new();
+            for hook in std::mem::take(entries) {
+                if drop(&hook) {
+                    removed.push((event.clone(), hook));
+                } else {
+                    stay.push(hook);
+                }
+            }
+            *entries = stay;
+            if entries.is_empty() && before > 0 {
+                continue;
+            }
+            kept.push(block);
+        }
+        *list = kept;
+    }
+    if !removed.is_empty() {
+        events.retain(|_, blocks| blocks.as_array().is_none_or(|l| !l.is_empty()));
+        if events.is_empty() {
+            root.remove("hooks");
+        }
+    }
+    Ok((Value::Object(root), removed))
 }
 
 /// Self-verification (packaging r1 §5.1 (8)): with hooks enabled every
@@ -570,6 +673,29 @@ mod tests {
         let off = merge_for(&CLAUDE_SHARED, Some(with_user), a, false).unwrap();
         assert!(managed_projection_for(&CLAUDE_SHARED, &off, a).is_empty());
         assert_eq!(off["permissions"], json!({"allow": ["Bash(ls:*)"]}));
+    }
+
+    #[test]
+    fn remove_hooks_drops_only_selected_entries_and_emptied_containers() {
+        let binary = Path::new("/r/.git/agent-flow/kit/bin/af");
+        let custom = json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo hi"}]}]}, "env": {"A": "1"}});
+        let installed = merge(Some(custom.clone()), binary, true).unwrap();
+        let managed = |h: &Value| {
+            h.get("command")
+                .and_then(Value::as_str)
+                .is_some_and(|c| is_managed(c, binary))
+        };
+        let (back, removed) = remove_hooks(installed, managed).unwrap();
+        assert_eq!(back, custom);
+        assert_eq!(removed.len(), expected_projection(binary, true).len());
+        let only = merge(None, binary, true).unwrap();
+        assert_eq!(remove_hooks(only, managed).unwrap().0, json!({}));
+        let untouched = json!({"hooks": {}});
+        assert_eq!(
+            remove_hooks(untouched.clone(), managed).unwrap().0,
+            untouched
+        );
+        assert!(remove_hooks(json!([]), managed).is_err());
     }
 
     #[test]

@@ -30,7 +30,8 @@ from pathlib import Path
 import install_helpers as ih
 import ledger_fixture as lf
 
-HOST_FLAG_HOOKS = {"bind-host-worktree", "spool-command-run", "session-render", "session-compacting"}
+HOST_FLAG_HOOKS = {"bind-host-worktree", "spool-command-run", "session-render", "session-compacting",
+                   "comment-checker", "stop-gate"}
 SESSION = "sess-A"
 
 

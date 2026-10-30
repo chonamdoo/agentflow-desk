@@ -108,7 +108,7 @@ def test_codex_omp_pi_adapter_declarations(af_bin: Path, tmp_path: Path):
         assert ext["events"]["registered"] == ["pre_tool", "post_tool"] and ext["usage"] is None
         assert ext["roles"]["session"]["available"] and ext["roles"]["worker"]["available"]
         assert not ext["roles"]["reviewer"]["available"]
-        assert ext["degraded_delta"] == ["render_reinject", "usage_budget"]
+        assert ext["degraded_delta"] == ["render_reinject", "stop_notice", "usage_budget"]
     claude = hc.capabilities(af_bin, tmp_path, "claude")
     assert claude["post_tool_result"] == "host_reported"
 

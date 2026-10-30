@@ -109,8 +109,9 @@ def test_release_dry_run_fails_closed_when_a_packaging_step_fails(
 SKILL_MD = ".agent-flow/skills/agent-flow/SKILL.md"
 GENERIC = ".agent-flow/profiles/generic.yaml"
 TEMPLATE = ".agent-flow/templates/_shared/review/correctness.md"
-HOOK_NAMES = ("bind-host-worktree", "guard-host-worktree", "guard-protected-branch", "session-compacting",
-              "session-render", "spool-command-run", "worktree-tripwire")  # + 1b §33.10·§33.11
+HOOK_NAMES = ("bind-host-worktree", "comment-checker", "guard-host-worktree", "guard-protected-branch",
+              "session-compacting", "session-render", "spool-command-run", "stop-gate",
+              "worktree-tripwire")  # + 1b §33.10·§33.11·§32.x feat/1b-hooks-3
 
 
 @pytest.fixture
@@ -516,8 +517,8 @@ def test_install_help_writes_nothing_and_unknown_args_are_rejected(af_bin: Path,
         assert result.stdout.startswith("usage: af install")
         assert ih.tree_state(leader) == before
     for args in (("--bogus",), ("--profile",), ("--hosts",), ("--hosts", "vim"), ("--toolchain", "git"),
-                 ("--toolchain", "git=relative/git"), ("extra",), ("--remove-v1-registrations",),
-                 ("--restore-backup",), ("--registration",), ("--registration", "team"),
+                 ("--toolchain", "git=relative/git"), ("extra",), ("--registration",),
+                 ("--restore-backup",), ("--registration", "team"),
                  ("--registration", "shared", "--registration", "local")):
         result = ih.install(af_bin, leader, home, *args)
         assert result.returncode == 2, (args, result.stdout)

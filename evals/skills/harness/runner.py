@@ -231,8 +231,10 @@ def attest(facts: dict, home: Path, checkout: Path, open_decisions: list | None 
 
 def finalize(facts: dict, home: Path) -> dict:
     """§17 Stage C 실행 규약: one harness `af continue` after the last
-    segment (what 1b's stop-gate hook does at a session's end) — a pending
-    review job and spec_check run; nothing else."""
+    segment — a pending review job and spec_check run; nothing else. Since
+    1b-hooks-3 the stop-gate hook has the session do this itself, so this is
+    a residual check: `appended` (records this call added) is what the
+    stop-gate left open (design §32.x `feat/1b-hooks-3`)."""
     env = {"PATH": f"{Path(facts['leader']) / '.agent-flow' / 'bin'}:/usr/bin:/bin", "HOME": str(home),
            "LC_ALL": "C", **STAGE.env}
     from .claude_host import AUTH_ENV
@@ -241,12 +243,13 @@ def finalize(facts: dict, home: Path) -> dict:
                           env=env, capture_output=True, text=True, timeout=1800)
     first = done.stdout.splitlines()[0] if done.stdout else "{}"
     try:
-        decision = json.loads(first).get("decision")
-    except json.JSONDecodeError:
-        decision = None
+        body = json.loads(first)
+        decision, appended = body.get("decision"), len(body.get("appended") or [])
+    except (json.JSONDecodeError, AttributeError):
+        decision, appended = None, None
     reviews = [{"reviewer": r["payload"]["reviewer"], "verdict": r["payload"]["verdict"]}
                for r in ledger(Path(facts["leader"]), facts["run"]) if r.get("type") == "evidence.review"]
-    return {"rc": done.returncode, "decision": decision, "reviews": reviews,
+    return {"rc": done.returncode, "decision": decision, "appended": appended, "reviews": reviews,
             "review_auth": [l for l in done.stderr.splitlines() if l.startswith("review_auth:")]}
 
 

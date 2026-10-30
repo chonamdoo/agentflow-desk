@@ -25,6 +25,16 @@ pub enum Verdict {
     /// (Claude `additionalContext` on PostToolUse; design §8.3 R11 (1),
     /// v2.10.14: the render and the attempt token of the current attempt).
     Context(String),
+    /// Feedback about the tool call that just happened or is about to, never
+    /// a block (1b `comment-checker`, design §32.x `feat/1b-hooks-3`): Claude
+    /// PostToolUse exit 2 + stderr, the JSON hosts `additionalContext`.
+    Notice(String),
+    /// Stop: keep the session going with this reason for the model (1b
+    /// `stop-gate`): `{"decision": "block", "reason"}`, exit 0.
+    StopBlock(String),
+    /// Stop: let the session end and show the user one line
+    /// (`{"systemMessage"}`, exit 0).
+    StopNote(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,6 +56,30 @@ fn reason_line(reason: &str) -> String {
     let mut line = reason.replace('\n', " ");
     line.push('\n');
     line
+}
+
+/// The two Stop answers of Claude and Codex (Codex 0.165.0 measured: a block
+/// continues the turn with the reason as a user message; a system message
+/// ends it). Never exit 2.
+fn stop_json(verdict: &Verdict) -> Option<HookOutput> {
+    let body = match verdict {
+        Verdict::StopBlock(reason) => serde_json::json!({"decision": "block", "reason": reason}),
+        Verdict::StopNote(message) => serde_json::json!({"systemMessage": message}),
+        _ => return None,
+    };
+    let mut line = serde_json::to_string(&body).expect("serialises");
+    line.push('\n');
+    Some(HookOutput {
+        exit_code: 0,
+        stdout: line,
+        stderr: String::new(),
+    })
+}
+
+fn notice_text(text: &str) -> String {
+    let mut out = text.trim_end_matches('\n').to_owned();
+    out.push('\n');
+    out
 }
 
 fn context_json(event_name: &str, text: &str) -> String {
@@ -77,6 +111,11 @@ fn json_channel(event: EventKind, verdict: &Verdict) -> HookOutput {
         },
         (EventKind::PostTool, Verdict::Context(text)) => context("PostToolUse", text),
         (EventKind::SessionStart, Verdict::Context(text)) => context("SessionStart", text),
+        (EventKind::PreTool, Verdict::Notice(text)) => context("PreToolUse", &notice_text(text)),
+        (EventKind::PostTool, Verdict::Notice(text)) => context("PostToolUse", &notice_text(text)),
+        (EventKind::Stop, Verdict::StopBlock(_) | Verdict::StopNote(_)) => {
+            stop_json(verdict).expect("a stop verdict")
+        }
         (EventKind::PostTool, Verdict::BindFailed(reason) | Verdict::LeaderChanged(reason)) => {
             context("PostToolUse", &reason_line(reason))
         }
@@ -130,6 +169,16 @@ pub fn decision_out(host: Host, event: EventKind, verdict: &Verdict) -> HookOutp
             stdout: String::new(),
             stderr: reason_line(reason),
         },
+        // PostToolUse exit 2 is feedback to the model; the edit stands (v1
+        // comment-checker bytes, ledger #39).
+        (EventKind::PostTool, Verdict::Notice(text)) => HookOutput {
+            exit_code: 2,
+            stdout: String::new(),
+            stderr: notice_text(text),
+        },
+        (EventKind::Stop, Verdict::StopBlock(_) | Verdict::StopNote(_)) => {
+            stop_json(verdict).expect("a stop verdict")
+        }
         _ => silent(),
     }
 }
@@ -158,6 +207,48 @@ mod tests {
             Verdict::BindFailed("no claim".to_owned()),
             Verdict::LeaderChanged("README.md".to_owned()),
         ]
+    }
+
+    #[test]
+    fn notices_never_block_and_stop_answers_are_json_on_every_host() {
+        let notice = Verdict::Notice("comment-checker: x\n- a.py:1: y\n".to_owned());
+        let claude = decision_out(Host::Claude, EventKind::PostTool, &notice);
+        assert_eq!((claude.exit_code, claude.stdout.as_str()), (2, ""));
+        assert_eq!(claude.stderr, "comment-checker: x\n- a.py:1: y\n");
+        assert_eq!(
+            decision_out(Host::Claude, EventKind::PreTool, &notice),
+            silent()
+        );
+        for host in [Host::Codex, Host::Omp, Host::Pi] {
+            for event in [EventKind::PreTool, EventKind::PostTool] {
+                let out = decision_out(host, event, &notice);
+                assert_eq!(out.exit_code, 0, "{host:?} {event:?}");
+                assert!(out.stdout.contains("additionalContext"));
+            }
+        }
+        for host in [Host::Claude, Host::Codex] {
+            let block = decision_out(host, EventKind::Stop, &Verdict::StopBlock("r".to_owned()));
+            assert_eq!(block.exit_code, 0);
+            assert_eq!(block.stdout, "{\"decision\":\"block\",\"reason\":\"r\"}\n");
+            let note = decision_out(host, EventKind::Stop, &Verdict::StopNote("m".to_owned()));
+            assert_eq!(note.stdout, "{\"systemMessage\":\"m\"}\n");
+            assert_eq!(
+                decision_out(
+                    host,
+                    EventKind::PostTool,
+                    &Verdict::StopBlock("r".to_owned())
+                ),
+                silent()
+            );
+        }
+        assert_eq!(
+            decision_out(
+                Host::Generic,
+                EventKind::Stop,
+                &Verdict::StopBlock("r".to_owned())
+            ),
+            silent()
+        );
     }
 
     #[test]

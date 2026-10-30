@@ -255,7 +255,7 @@ fn extension_decl(file: &'static str) -> Decl {
             max_bytes: None,
             reinject_on: Vec::new(),
         },
-        delta: vec!["render_reinject", "usage_budget"],
+        delta: vec!["render_reinject", "stop_notice", "usage_budget"],
     }
 }
 
@@ -304,6 +304,7 @@ fn decl(host: Host) -> Decl {
                     EventKind::PreTool,
                     EventKind::PostTool,
                     EventKind::PostToolFailure,
+                    EventKind::Stop,
                     EventKind::SessionStart,
                     EventKind::PreCompact,
                 ],
@@ -359,6 +360,7 @@ fn decl(host: Host) -> Decl {
                 registered: vec![
                     EventKind::PreTool,
                     EventKind::PostTool,
+                    EventKind::Stop,
                     EventKind::SessionStart,
                     EventKind::PreCompact,
                 ],

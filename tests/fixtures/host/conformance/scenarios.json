@@ -1,6 +1,6 @@
 {
  "schema": 1,
- "_about": "L-D hook-layer scenarios (design §32.x feat/1b-host-conformance, feat/1b-codex-omp-adapters). Each host row runs on a fresh leader installed for that host (claude: default; codex/omp/pi: `--hosts <h>`; generic: `--hosts none`) with one active fixture run (`bound`: a session sess-conf of that host is bound to its int ws first, from that host's own post-tool fixture). `partial` is the rule-7 class every adapter with that fixture must normalize to. Codex fixtures are captured 0.165.0 payloads; OMP/Pi fixtures are the generated extension's shim payload (unmeasured). generic has no host channel (`decision_out` emits nothing for it), so its refused bind is silent: the payload has no session id and no binding is made.",
+ "_about": "L-D hook-layer scenarios (design §32.x feat/1b-host-conformance, feat/1b-codex-omp-adapters). Each host row runs on a fresh leader installed for that host (claude: default; codex/omp/pi: `--hosts <h>`; generic: `--hosts none`) with one active fixture run (`bound`: a session sess-conf of that host is bound to its int ws first, from that host's own post-tool fixture). `partial` is the rule-7 class every adapter with that fixture must normalize to. Codex fixtures are captured 0.165.0 payloads; OMP/Pi fixtures are the generated extension's shim payload (unmeasured). generic has no host channel (`decision_out` emits nothing for it), so its refused bind is silent: the payload has no session id and no binding is made. A row's `pending: verify` adds the work → verify edge to its fixture run (a controller step is due); a step's `set` overrides payload keys after filling; `stdout_has` lists stdout fragments.",
  "scenarios": {
   "c12_bind": {
    "check": "C12",
@@ -700,6 +700,129 @@
          }
         },
         "bindings": 0
+       }
+      }
+     ]
+    }
+   }
+  },
+  "c11_stop_gate": {
+   "check": "C11",
+   "hosts": {
+    "claude": {
+     "bound": true,
+     "pending": "verify",
+     "steps": [
+      {
+       "hook": "stop-gate",
+       "host_flag": "claude",
+       "fixture": "claude/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "decision": "block"
+         }
+        },
+        "stdout_has": [
+         "af continue --worktree ${WS}"
+        ],
+        "bindings": 1
+       }
+      },
+      {
+       "hook": "stop-gate",
+       "host_flag": "claude",
+       "fixture": "claude/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}"
+       },
+       "set": {
+        "stop_hook_active": true
+       },
+       "expect": {
+        "exit": 0,
+        "stdout_has": [
+         "not blocking again",
+         "af continue --worktree ${WS}"
+        ],
+        "bindings": 1
+       }
+      },
+      {
+       "hook": "stop-gate",
+       "host_flag": "claude",
+       "fixture": "claude/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}",
+        "SESSION": "sess-other"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 1
+       }
+      }
+     ]
+    },
+    "codex": {
+     "bound": true,
+     "pending": "verify",
+     "steps": [
+      {
+       "hook": "stop-gate",
+       "host_flag": "codex",
+       "fixture": "codex/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": {
+         "json": {
+          "decision": "block"
+         }
+        },
+        "stdout_has": [
+         "af continue --worktree ${WS}"
+        ],
+        "bindings": 1
+       }
+      },
+      {
+       "hook": "stop-gate",
+       "host_flag": "codex",
+       "fixture": "codex/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}"
+       },
+       "set": {
+        "stop_hook_active": true
+       },
+       "expect": {
+        "exit": 0,
+        "stdout_has": [
+         "not blocking again",
+         "af continue --worktree ${WS}"
+        ],
+        "bindings": 1
+       }
+      },
+      {
+       "hook": "stop-gate",
+       "host_flag": "codex",
+       "fixture": "codex/stop.json",
+       "fill": {
+        "CWD": "${WS_PATH}",
+        "SESSION": "sess-other"
+       },
+       "expect": {
+        "exit": 0,
+        "stdout": "",
+        "bindings": 1
        }
       }
      ]

@@ -98,6 +98,54 @@ pub fn rewrite(existing: &[u8], host_patterns: &[&str]) -> Result<Vec<u8>, Strin
     Ok(out)
 }
 
+/// `existing` without the managed block (uninstall, §32.x
+/// feat/1b-uninstall-v1): the user lines byte for byte, the blank separator
+/// lines `rewrite` put before the block dropped. `None` when there is no
+/// block; a damaged block is an error, never guessed at.
+pub fn remove_block(existing: &[u8]) -> Result<Option<Vec<u8>>, String> {
+    let body = existing.strip_suffix(b"\n").unwrap_or(existing);
+    if existing.is_empty() {
+        return Ok(None);
+    }
+    let mut user: Vec<&[u8]> = Vec::new();
+    let mut inside = false;
+    let mut found = false;
+    for line in body.split(|b| *b == b'\n') {
+        let bare = trimmed(line);
+        if bare == BEGIN.as_bytes() {
+            if inside {
+                return Err("info/exclude: nested agent-flow block".to_owned());
+            }
+            inside = true;
+            found = true;
+        } else if bare == END.as_bytes() {
+            if !inside {
+                return Err(
+                    "info/exclude: agent-flow end marker without its begin marker".to_owned(),
+                );
+            }
+            inside = false;
+        } else if !inside {
+            user.push(line);
+        }
+    }
+    if inside {
+        return Err("info/exclude: the agent-flow block has no end marker (damaged)".to_owned());
+    }
+    if !found {
+        return Ok(None);
+    }
+    while user.last().is_some_and(|l| trimmed(l).is_empty()) {
+        user.pop();
+    }
+    let mut out = Vec::new();
+    for line in &user {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    Ok(Some(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -114,6 +162,22 @@ mod tests {
         let text = String::from_utf8_lossy(&once);
         assert_eq!(text.matches("/.claude/settings.local.json").count(), 1);
         assert_eq!(text.matches("!/.agent-flow/team.yaml").count(), 2);
+    }
+
+    #[test]
+    fn remove_block_restores_the_user_lines() {
+        let start = b"# user\r\n*.tmp\n\xff\xfe raw\n";
+        let installed = rewrite(start, &HOSTS).unwrap();
+        assert_eq!(remove_block(&installed).unwrap().unwrap(), start);
+        assert_eq!(remove_block(start).unwrap(), None);
+        assert_eq!(
+            remove_block(&rewrite(b"", &HOSTS).unwrap())
+                .unwrap()
+                .unwrap(),
+            b""
+        );
+        let damaged = format!("*.tmp\n{BEGIN}\n/.agent-flow/*\n");
+        assert!(remove_block(damaged.as_bytes()).is_err());
     }
 
     #[test]

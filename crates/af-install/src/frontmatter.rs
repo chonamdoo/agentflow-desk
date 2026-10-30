@@ -20,6 +20,11 @@ impl Frontmatter {
     pub fn get(&self, key: &str) -> Option<&str> {
         self.fields.get(key).and_then(|v| v.as_deref())
     }
+
+    /// Every key, scalar or not, in sorted order.
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.fields.keys().map(String::as_str)
+    }
 }
 
 fn indent_of(line: &str) -> usize {

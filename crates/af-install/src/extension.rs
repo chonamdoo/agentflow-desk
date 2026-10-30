@@ -10,8 +10,10 @@
 //! #467) — notices are appended as one text part. Any failure of the shim
 //! (spawn error, 8 s timeout, unreadable output) makes no judgement (rule
 //! 5). Session events and `context`/`before_agent_start`/`input` are not
-//! handled (#54, #162; no measured injection API). Unmeasured: neither OMP
-//! nor Pi was installed when this was written.
+//! handled (#54, #162; no measured injection API), and no stop event is
+//! wired (none that can be refused was measured — the `stop_notice`
+//! delta). Unmeasured: neither OMP nor Pi was installed when this was
+//! written.
 
 use std::path::Path;
 
@@ -22,8 +24,9 @@ pub const PI_FILE: &str = ".pi/extensions/agent-flow-hooks.ts";
 
 /// The managed hooks the shim calls, per host event.
 pub const PRE: [&str; 2] = ["guard-host-worktree", "guard-protected-branch"];
-pub const POST: [&str; 3] = [
+pub const POST: [&str; 4] = [
     "bind-host-worktree",
+    "comment-checker",
     "spool-command-run",
     "worktree-tripwire",
 ];

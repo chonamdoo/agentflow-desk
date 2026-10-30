@@ -97,7 +97,8 @@ def test_leader_ff_with_two_runs_is_atomic_or_skipped(af_bin: Path, tmp_path: Pa
     moved = [body for body in (a2, b2) if not _skipped(rp2, body)]
     assert len(moved) == 1
     other = b2 if moved[0] is a2 else a2
-    assert _skipped(rp2, other)[0] in ("cas_lost", "leader_moved")
+    # The loser sees the winner at any step: the CAS, the moved branch or its new files.
+    assert _skipped(rp2, other)[0] in ("cas_lost", "leader_moved", "leader_dirty")
     assert shas[_head(rp2)] is moved[0]
 
 
