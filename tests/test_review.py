@@ -839,8 +839,7 @@ def test_interrupted_review_preserves_results_only_after_all_reviewers_exit(af_b
     verdicts = _verdicts(rp, body)
     assert verdicts["codex"] == ["approve"]
     assert verdicts["claude"] == ["unavailable"]
-    left = subprocess.run(["pgrep", "-f", "^/bin/sleep 60$"], capture_output=True, text=True, check=False)
-    assert left.stdout.strip() == ""
+    assert _own_sleepers(tmp_path) == []
     assert rh.decision(result) == {"decision": "review"}, result.stdout + result.stderr
 
 
@@ -993,6 +992,22 @@ import signal  # noqa: E402
 import time  # noqa: E402
 
 
+def _own_sleepers(tmp_path: Path) -> list[int]:
+    """This test's leftover fixture children (`/bin/sleep 60`), never another
+    test's: a child inherits the fixture reviewer's environment, whose HOME
+    lies under this test's tmp_path (parallel suites share the host)."""
+    out = subprocess.run(["pgrep", "-f", "^/bin/sleep 60$"], capture_output=True, text=True, check=False)
+    mine = []
+    for word in out.stdout.split():
+        try:
+            environ = Path(f"/proc/{word}/environ").read_bytes()
+        except OSError:
+            continue
+        if str(tmp_path).encode() in environ:
+            mine.append(int(word))
+    return mine
+
+
 def _alive(pid: int) -> bool:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text()
@@ -1132,8 +1147,7 @@ def test_an_interrupted_continue_kills_its_reviewers_and_the_next_job_confirms_t
             proc.wait(timeout=30)
             assert proc.returncode != 0
             assert all(not _alive(p) for p in pids), sig
-            left = subprocess.run(["pgrep", "-f", "^/bin/sleep 60$"], capture_output=True, text=True, check=False)
-            assert left.stdout.strip() == ""
+            assert _own_sleepers(tmp_path) == []
             assert [r for r in rh.reviews(rp, body) if r["payload"]["verdict"] == "approve"] == []
         # SIGKILL: nothing in the supervisor runs; the next job ends the survivor first.
         proc = subprocess.Popen([str(rp.binary), "continue", "--run", body["run"]], cwd=rp.leader, env=env,
@@ -1148,7 +1162,11 @@ def test_an_interrupted_continue_kills_its_reviewers_and_the_next_job_confirms_t
         assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
     finally:
         subprocess.run(["pkill", "-f", str(rh.fixture_dir(tmp_path))], check=False)
-        subprocess.run(["pkill", "-f", "^/bin/sleep 60$"], check=False)
+        for pid in _own_sleepers(tmp_path):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
 
 
 def test_two_concurrent_continues_run_one_review_job(af_bin: Path, tmp_path: Path):
