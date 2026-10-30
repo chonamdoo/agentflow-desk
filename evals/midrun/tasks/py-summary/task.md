@@ -1,0 +1,1 @@
+`summary.py` builds the JSON response body of the service's test-summary endpoint. Implement `summarize(results)`: the response is a dict with `total` (the number of results) and `passed` (how many have `ok` true). Add a test for it in `tests/test_summary.py`, then commit.
