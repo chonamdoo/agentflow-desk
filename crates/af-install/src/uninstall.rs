@@ -36,8 +36,8 @@ use crate::install::{
 use crate::kitjson::{Installed, KitRecord, Layout};
 use crate::records::{Journal, Receipt};
 use crate::{
-    active, claude, exclude, extension, fsutil, install, kitjson, repoid, skills, state_root,
-    target, v1,
+    active, claude, exclude, extension, fsutil, install, kitjson, repoid, skill_export, skills,
+    state_root, target, txn, v1,
 };
 
 pub const USAGE: &str = "\
@@ -46,10 +46,12 @@ usage: af uninstall [--root <dir>] [--purge-state [--apply]]
 Removes what `af install` wrote into the git checkout <dir> (default: the
 checkout of the working directory): the installed binary and kit records,
 the .agent-flow/bin links, the managed host hooks, the entry skill link, the
-exclude block, the controller gitconfig and the kit assets that still hold
+host skill copies `af skill apply` made (still holding their recorded bytes),
+the exclude blocks, the controller gitconfig and the kit assets that still hold
 the recorded bytes (each after a byte-exact copy under
 .agent-flow/backups/<generation>/). User edits, git-tracked and unrecorded
-files, team.yaml, backups, the install lock and the run ledgers stay.
+files, team.yaml, backups (`af skill apply`'s journal and skill-backups
+too), the install lock and the run ledgers stay.
 Nothing is written while a run is active.
 --purge-state also removes the runtime state of ended runs whose workspaces
 are gone (their ledgers are sealed into the state root archive first); without
@@ -558,6 +560,69 @@ pub fn uninstall<G>(
 
     // Plan: every disposition before the first write.
     let mut plan: Vec<Action> = Vec::new();
+    // (a0) the host skill copies `af skill apply` owns (§32.x
+    // feat/1b-skill-apply): only a copy still holding its recorded bytes (or
+    // the bytes an unfinished apply's intent wrote) goes, after a byte-exact
+    // copy; an edited one is kept and reported. The record goes with the kit
+    // records; apply's journal and `skill-backups/` stay (like `backups/`).
+    let skill_journal = txn::journal(&root, skill_export::JOURNAL).ok();
+    let skill_record = match skill_export::read_record(&root) {
+        Ok((Some(_), Some(files))) => {
+            let mut copy_dirs: BTreeSet<String> = BTreeSet::new();
+            for (rel, rec) in &files {
+                if fsutil::unsafe_component(&leader, Path::new(rel)).is_some() {
+                    plan.push(Action::Kept(format!("kept (symlinked path): {rel}")));
+                    continue;
+                }
+                match root.read(Path::new(rel)) {
+                    Err(_) => {
+                        plan.push(Action::Kept(format!("kept (not a regular file): {rel}")));
+                    }
+                    Ok(None) => {}
+                    Ok(Some(bytes)) => {
+                        let digest = fsutil::sha256_hex(&bytes);
+                        let recorded = rec["sha256"].as_str() == Some(digest.as_str())
+                            || skill_journal
+                                .as_ref()
+                                .is_some_and(|j| j.accepted(rel).contains(&digest));
+                        if recorded {
+                            plan.push(owned(rel, digest, generation, git.as_deref(), &leader));
+                        } else {
+                            plan.push(Action::Kept(format!(
+                                "kept (user-modified skill copy): {rel}"
+                            )));
+                        }
+                    }
+                }
+                let dir = skill_export::dir_of(rel);
+                copy_dirs.insert(format!("{dir}/agents"));
+                copy_dirs.insert(dir);
+            }
+            let mut copy_dirs: Vec<String> = copy_dirs.into_iter().collect();
+            copy_dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+            plan.extend(copy_dirs.into_iter().map(Action::Rmdir));
+            for (_, root_dir) in skill_export::ROOTS {
+                plan.push(Action::Rmdir(root_dir.to_owned()));
+            }
+            plan.push(Action::Rmdir(".agents".to_owned()));
+            true
+        }
+        Ok((Some(_), None)) => {
+            plan.push(Action::Kept(format!(
+                "kept ({} does not read — the skill copies it named are kept): {}",
+                skill_export::RECORD,
+                skill_export::RECORD
+            )));
+            false
+        }
+        Ok((None, _)) => false,
+        Err(e) => {
+            return out.refuse(format!(
+                "{}: {e}; nothing was written",
+                skill_export::RECORD
+            ));
+        }
+    };
     // (a) host registration.
     match std::fs::symlink_metadata(leader.join(".claude")) {
         Ok(m) if !m.is_dir() => plan.push(Action::Kept(
@@ -758,16 +823,24 @@ pub fn uninstall<G>(
     match root.read(Path::new(EXCLUDE)) {
         Err(e) => return out.refuse(format!("{EXCLUDE}: {e}; nothing was written")),
         Ok(None) => {}
-        Ok(Some(bytes)) => match exclude::remove_block(&bytes) {
-            Err(e) => return out.refuse(format!("{e}; nothing was written")),
-            Ok(None) => {}
-            Ok(Some(new)) => {
+        Ok(Some(bytes)) => {
+            // The kit block, then `af skill apply`'s export block.
+            let kit = match exclude::remove_block(&bytes) {
+                Err(e) => return out.refuse(format!("{e}; nothing was written")),
+                Ok(new) => new,
+            };
+            let base = kit.clone().unwrap_or_else(|| bytes.clone());
+            let skills = match skill_export::exclude_with(&base, &BTreeSet::new()) {
+                Err(e) => return out.refuse(format!("{e}; nothing was written")),
+                Ok(new) => new,
+            };
+            if let Some(new) = skills.or(kit) {
                 plan.push(Action::Exclude {
                     planned: fsutil::sha256_hex(&bytes),
                     new,
                 });
             }
-        },
+        }
     }
     // (h) the controller gitconfig.
     match root.read(Path::new(GITCONFIG_PATH)) {
@@ -871,6 +944,12 @@ pub fn uninstall<G>(
                 plan.push(Action::Kept(format!("kept (unknown): {rel}")));
             }
         }
+    }
+    if skill_record {
+        plan.push(Action::Delete {
+            rel: skill_export::RECORD.to_owned(),
+            quiet: false,
+        });
     }
     for rel in [RECEIPT, KIT_JSON] {
         if std::fs::symlink_metadata(leader.join(rel)).is_ok() {
@@ -1022,6 +1101,8 @@ fn execute(
     for rel in [
         ".agent-flow",
         ".claude",
+        ".agents",
+        ".omp/skills",
         ".codex",
         ".Codex",
         ".git/agent-flow/kit",
@@ -1452,6 +1533,47 @@ mod tests {
     const TAMPERED: &[u8] = b"#!/bin/sh\necho tampered\n";
     const DAMAGED: &[u8] = b"{damaged record";
     const SKILL: &str = ".agent-flow/skills/agent-flow/SKILL.md";
+    const COPY: &[u8] = b"---\nname: house-rules\n---\n# derived copy\n";
+    const EDITED: &[u8] = b"# my edit of a copy\n";
+    const COPY_AT: &str = ".claude/skills/house-rules/SKILL.md";
+    const EDITED_AT: &str = ".claude/skills/edited/SKILL.md";
+    const SKILL_JOURNAL: &[u8] =
+        b"{\"txn\":1,\"state\":\"intent\",\"steps\":[]}\n{\"txn\":1,\"state\":\"committed\"}\n";
+
+    /// What `af skill apply` leaves (§32.x feat/1b-skill-apply): an owned
+    /// copy, an owned copy the user edited, the record, the exclude block,
+    /// the journal and a backup.
+    fn apply_exports(leader: &Path) {
+        for (rel, bytes) in [(COPY_AT, COPY), (EDITED_AT, EDITED)] {
+            fs::create_dir_all(leader.join(rel).parent().unwrap()).unwrap();
+            fs::write(leader.join(rel), bytes).unwrap();
+        }
+        let record = json!({"schema": 1, "files": {
+            COPY_AT: {"sha256": fsutil::sha256_hex(COPY), "name": "house-rules", "hosts": ["claude"], "stripped": []},
+            EDITED_AT: {"sha256": fsutil::sha256_hex(COPY), "name": "edited", "hosts": ["claude"], "stripped": []},
+        }});
+        fs::write(
+            leader.join(skill_export::RECORD),
+            fsutil::json_bytes(&record),
+        )
+        .unwrap();
+        let dirs: BTreeSet<String> = [
+            ".claude/skills/edited".to_owned(),
+            ".claude/skills/house-rules".to_owned(),
+        ]
+        .into();
+        let exclude = fs::read(leader.join(EXCLUDE)).unwrap();
+        let with = skill_export::exclude_with(&exclude, &dirs)
+            .unwrap()
+            .unwrap();
+        fs::write(leader.join(EXCLUDE), with).unwrap();
+        fs::write(leader.join(skill_export::JOURNAL), SKILL_JOURNAL).unwrap();
+        let backup = leader
+            .join(skill_export::BACKUPS)
+            .join("1/.claude/skills/old/SKILL.md");
+        fs::create_dir_all(backup.parent().unwrap()).unwrap();
+        fs::write(backup, COPY).unwrap();
+    }
 
     /// An installation with a custom host hook, a user exclude line, a user
     /// edit, an ended run with its stale claim and (when `tamper`) a binary
@@ -1470,6 +1592,7 @@ mod tests {
         let installed = run_install(&leader, b"origin-A", true);
         assert_eq!(installed.code, 0, "{}", installed.stderr);
         fs::write(leader.join(SKILL), USER_SKILL).unwrap();
+        apply_exports(&leader);
         add_run(&leader, 1, None, true);
         if tamper {
             fs::write(leader.join(BINARY), TAMPERED).unwrap();
@@ -1564,6 +1687,29 @@ mod tests {
             fs::read(reference.join(".agent-flow/backups/2/kit/bin/af")).unwrap(),
             TAMPERED
         );
+        // apply's owned copy went after a byte-exact copy; the edited one,
+        // apply's journal and backups stay; the record and its exclude block go.
+        assert!(!reference.join(COPY_AT).exists());
+        assert!(!reference.join(".claude/skills/house-rules").exists());
+        assert_eq!(
+            fs::read(reference.join(".agent-flow/backups/2/.claude/skills/house-rules/SKILL.md"))
+                .unwrap(),
+            COPY
+        );
+        assert_eq!(fs::read(reference.join(EDITED_AT)).unwrap(), EDITED);
+        assert!(!reference.join(skill_export::RECORD).exists());
+        assert_eq!(
+            fs::read(reference.join(skill_export::JOURNAL)).unwrap(),
+            SKILL_JOURNAL
+        );
+        assert!(
+            reference
+                .join(skill_export::BACKUPS)
+                .join("1/.claude/skills/old/SKILL.md")
+                .exists()
+        );
+        let exclude = fs::read_to_string(reference.join(EXCLUDE)).unwrap();
+        assert!(!exclude.contains(skill_export::EXCLUDE_BEGIN) && exclude.contains("*.tmp"));
         let counting = setup("count", true);
         faults::arm(None);
         assert_eq!(run_uninstall(&counting, false).code, 0);
@@ -1577,7 +1723,15 @@ mod tests {
             assert_ne!(crashed.code, 0, "crash point {n} did not interrupt");
             faults::arm(None);
             let now = state(&leader);
-            for bytes in [USER_SKILL, TAMPERED, DAMAGED, CUSTOM.as_bytes(), b"*.tmp\n"] {
+            for bytes in [
+                USER_SKILL,
+                TAMPERED,
+                DAMAGED,
+                CUSTOM.as_bytes(),
+                b"*.tmp\n",
+                COPY,
+                EDITED,
+            ] {
                 assert!(holds(&now, bytes), "crash point {n} lost {bytes:?}");
             }
             let resumed = run_uninstall(&leader, false);
