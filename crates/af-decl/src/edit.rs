@@ -9,7 +9,11 @@
 //! <node>`: one block item line, or one element of a single-line flow list;
 //! a list that becomes empty takes its key line along, and so does a mapping
 //! that becomes empty) and an item added to or removed from a top-level block
-//! sequence (`skills[]`, matched by its `name`). Anything else is refused —
+//! sequence (`skills[]` matched by its `name`, `stacks[]` by its `id`: set in
+//! place as one flow-mapping line, or appended; removed with its lines), and
+//! a top-level sugar scalar rewritten as the one-item sequence it stands for
+//! (`profile: <p>` → `stacks:` + `- {id: default, profile: <p>, root: .}`).
+//! Anything else is refused —
 //! CRLF, a tab in an indentation, a flow mapping on the path (only an empty
 //! `{}` is rewritten as a block), a flow list over several lines, a line
 //! structure this module cannot find — and so is every edit whose result,
@@ -217,18 +221,20 @@ fn flow_items(value: &str) -> Res<Vec<String>> {
 
 /// A name as YAML text: plain when that reads back as the same string.
 fn scalar(name: &str) -> String {
-    let plain = !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'@'))
-        && !name.starts_with(['-', '@', '.'])
-        && !matches!(
-            name.to_ascii_lowercase().as_str(),
-            "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n"
-        )
-        && name.parse::<f64>().is_err()
-        && !name.starts_with("0x")
-        && !name.starts_with("0o");
+    // `.` (the checkout root of a stack) is a plain string scalar.
+    let plain = name == "."
+        || !name.is_empty()
+            && name.bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'@')
+            })
+            && !name.starts_with(['-', '@', '.'])
+            && !matches!(
+                name.to_ascii_lowercase().as_str(),
+                "true" | "false" | "null" | "yes" | "no" | "on" | "off" | "y" | "n"
+            )
+            && name.parse::<f64>().is_err()
+            && !name.starts_with("0x")
+            && !name.starts_with("0o");
     if plain {
         name.to_owned()
     } else {
@@ -487,6 +493,172 @@ fn flow_mapping(fields: &[(&str, &str)]) -> String {
     format!("{{{}}}", parts.join(", "))
 }
 
+/// A flow value: a string scalar, a boolean, or a one-line list of strings.
+fn flow_value(v: &J) -> Res<String> {
+    match v {
+        J::String(s) => Ok(scalar(s)),
+        J::Bool(b) => Ok(b.to_string()),
+        J::Array(items) => {
+            let parts = items
+                .iter()
+                .map(|i| {
+                    i.as_str()
+                        .map(scalar)
+                        .ok_or_else(|| "a list item that is not a string".to_owned())
+                })
+                .collect::<Res<Vec<String>>>()?;
+            Ok(format!("[{}]", parts.join(", ")))
+        }
+        _ => Err("a value that is not a string, a boolean or a list of strings".into()),
+    }
+}
+
+/// A one-line flow mapping of `item` (its keys in order).
+fn flow_item(item: &[(&str, J)]) -> Res<String> {
+    let parts = item
+        .iter()
+        .map(|(k, v)| Ok(format!("{}: {}", scalar(k), flow_value(v)?)))
+        .collect::<Res<Vec<String>>>()?;
+    Ok(format!("{{{}}}", parts.join(", ")))
+}
+
+fn item_json(item: &[(&str, J)]) -> J {
+    J::Object(
+        item.iter()
+            .map(|(k, v)| ((*k).to_owned(), v.clone()))
+            .collect(),
+    )
+}
+
+/// The lines `[start, stop)` of item `index` of the block sequence whose key
+/// line is `i` (block end `end`), and the items' indentation.
+fn item_span(l: &Lines, i: usize, end: usize, index: usize) -> Res<(usize, usize, usize)> {
+    let items: Vec<usize> = (i + 1..end)
+        .filter(|&k| content(&l.lines[k]) && l.lines[k].trim_start().starts_with("- "))
+        .collect();
+    let item_at = items
+        .first()
+        .map(|&k| indent(&l.lines[k]))
+        .ok_or("no items")?;
+    let items: Vec<usize> = items
+        .into_iter()
+        .filter(|&k| indent(&l.lines[k]) == item_at)
+        .collect();
+    let start = *items
+        .get(index)
+        .ok_or("the items do not match the document")?;
+    let mut stop = start + 1;
+    while stop < end && !blank(&l.lines[stop]) && indent(&l.lines[stop]) > item_at {
+        stop += 1;
+    }
+    Ok((start, stop, item_at))
+}
+
+/// Set the item of the top-level block sequence `key` whose `field` is
+/// `value` to `item` — in place, as one flow-mapping line (the item's other
+/// lines go) — or append it when there is none (design §32.x
+/// `feat/1b-stack-apply`: the order `start` applies staging in).
+pub fn seq_set(text: &str, key: &str, field: &str, value: &str, item: &[(&str, J)]) -> Res<String> {
+    precheck(text)?;
+    let mut expected = if text.trim().is_empty() {
+        J::Object(Map::new())
+    } else {
+        doc(text)?
+    };
+    let new = item_json(item);
+    let list = expected
+        .as_object_mut()
+        .ok_or("not a mapping")?
+        .entry(key.to_owned())
+        .or_insert_with(|| J::Array(Vec::new()));
+    if list.is_null() {
+        return Err(format!("{key} is not a block list"));
+    }
+    let list = list
+        .as_array_mut()
+        .ok_or_else(|| format!("{key} is not a list"))?;
+    let index = list.iter().position(|it| it[field] == value);
+    match index {
+        Some(n) => list[n] = new,
+        None => list.push(new),
+    }
+    let line = flow_item(item)?;
+    let mut l = Lines::new(text);
+    match (find_key(&l, 0, l.lines.len(), 0, key), index) {
+        (None, _) => {
+            l.newline = true;
+            l.lines.push(format!("{key}:"));
+            l.lines.push(format!("  - {line}"));
+        }
+        (Some(i), Some(n)) => {
+            let (_, v, _) = key_line(&l.lines[i], 0).expect("found");
+            if !v.is_empty() {
+                return Err(format!("{key} is not a block list"));
+            }
+            let end = span_end(&l, i, 0, l.lines.len());
+            let (start, stop, item_at) = item_span(&l, i, end, n)?;
+            l.lines
+                .splice(start..stop, [format!("{}- {line}", " ".repeat(item_at))]);
+        }
+        (Some(i), None) => {
+            let (_, v, note) = key_line(&l.lines[i], 0).expect("found");
+            let end = span_end(&l, i, 0, l.lines.len());
+            if v == "[]" {
+                l.lines[i] = rebuild(&l.lines[i], 0, key, "", &note);
+                l.lines.insert(i + 1, format!("  - {line}"));
+            } else if v.is_empty() {
+                let item_at = (i + 1..end)
+                    .find(|&k| content(&l.lines[k]) && l.lines[k].trim_start().starts_with("- "))
+                    .map_or(2, |k| indent(&l.lines[k]));
+                let pos = last_inner(&l, i + 1, end, None).max(i) + 1;
+                let pos = if pos > end { end } else { pos };
+                l.lines
+                    .insert(pos, format!("{}- {line}", " ".repeat(item_at)));
+            } else {
+                return Err(format!("{key} is not a block list"));
+            }
+        }
+    }
+    verified(l.text(), &expected)
+}
+
+/// Rewrite the top-level scalar `key` as the block sequence `seq_key` with
+/// the one item `item` it stands for (the sugar `profile: <p>` →
+/// `stacks: [{id: default, profile: <p>, root: .}]`); the line's trailing
+/// comment stays on the `seq_key:` line.
+pub fn sugar_to_seq(text: &str, key: &str, seq_key: &str, item: &[(&str, J)]) -> Res<String> {
+    precheck(text)?;
+    let mut expected = doc(text)?;
+    let map = expected.as_object_mut().ok_or("not a mapping")?;
+    if map.remove(key).is_none() {
+        return Err(format!("{key} not found"));
+    }
+    if map.contains_key(seq_key) {
+        return Err(format!("{seq_key} is already declared next to {key}"));
+    }
+    map.insert(seq_key.to_owned(), J::Array(vec![item_json(item)]));
+    let mut l = Lines::new(text);
+    let i = find_key(&l, 0, l.lines.len(), 0, key).ok_or_else(|| format!("{key} not found"))?;
+    let (_, value, note) = key_line(&l.lines[i], 0).expect("found");
+    if value.is_empty() || value.starts_with(['[', '{', '|', '>', '&', '*', '!']) {
+        return Err(format!("{key} is not a one-line scalar"));
+    }
+    if (i + 1..span_end(&l, i, 0, l.lines.len())).any(|k| content(&l.lines[k])) {
+        return Err(format!("{key} continues over several lines"));
+    }
+    let mut head = format!("{seq_key}:");
+    if !note.is_empty() {
+        let line = &l.lines[i];
+        let hash = line.len() - note.len();
+        let gap = (hash - line[..hash].trim_end_matches(' ').len()).max(1);
+        head.push_str(&" ".repeat(gap));
+        head.push_str(&note);
+    }
+    l.lines
+        .splice(i..=i, [head, format!("  - {}", flow_item(item)?)]);
+    verified(l.text(), &expected)
+}
+
 /// Append the item `fields` (a one-line flow mapping) to the top-level
 /// block sequence `key` (created at the end of the file when absent).
 pub fn seq_push(text: &str, key: &str, fields: &[(&str, &str)]) -> Res<String> {
@@ -538,15 +710,25 @@ pub fn seq_push(text: &str, key: &str, fields: &[(&str, &str)]) -> Res<String> {
     verified(l.text(), &expected)
 }
 
+/// Whether removing one item emptied the sequence `key` (it left the document).
+fn list_len_was_one(expected: &J, key: &str) -> bool {
+    expected.get(key).is_none()
+}
+
 /// Remove the item whose `name` is `name` from the top-level block sequence
 /// `key` (the sequence goes with its key when it empties). Absent = unchanged.
 pub fn seq_remove(text: &str, key: &str, name: &str) -> Res<String> {
+    seq_remove_by(text, key, "name", name)
+}
+
+/// [`seq_remove`] of the item whose `field` is `value`.
+pub fn seq_remove_by(text: &str, key: &str, field: &str, value: &str) -> Res<String> {
     precheck(text)?;
     let mut expected = doc(text)?;
     let Some(list) = expected.get_mut(key).and_then(J::as_array_mut) else {
         return Ok(text.to_owned());
     };
-    let Some(index) = list.iter().position(|item| item["name"] == name) else {
+    let Some(index) = list.iter().position(|item| item[field] == value) else {
         return Ok(text.to_owned());
     };
     list.remove(index);
@@ -560,26 +742,9 @@ pub fn seq_remove(text: &str, key: &str, name: &str) -> Res<String> {
         return Err(format!("{key} is not a block list"));
     }
     let end = span_end(&l, i, 0, l.lines.len());
-    let items: Vec<usize> = (i + 1..end)
-        .filter(|&k| content(&l.lines[k]) && l.lines[k].trim_start().starts_with("- "))
-        .collect();
-    let item_at = items
-        .first()
-        .map(|&k| indent(&l.lines[k]))
-        .ok_or("no items")?;
-    let items: Vec<usize> = items
-        .into_iter()
-        .filter(|&k| indent(&l.lines[k]) == item_at)
-        .collect();
-    let start = *items
-        .get(index)
-        .ok_or("the items do not match the document")?;
-    let mut stop = start + 1;
-    while stop < end && !blank(&l.lines[stop]) && indent(&l.lines[stop]) > item_at {
-        stop += 1;
-    }
+    let (start, stop, _) = item_span(&l, i, end, index)?;
     l.lines.drain(start..stop);
-    if items.len() == 1 {
+    if list_len_was_one(&expected, key) {
         let end = span_end(&l, i, 0, l.lines.len());
         let last = last_inner(&l, i + 1, end, Some(0)) + 1;
         l.lines.drain(i..last.max(i + 1));
@@ -733,5 +898,62 @@ mod tests {
         assert_eq!(scalar("house-rules"), "house-rules");
         let out = list_push("", &["attach", "x@1", "work"], "123").unwrap();
         assert_eq!(out, "attach:\n  x@1:\n    work: [\"123\"]\n");
+    }
+
+    fn stack(id: &str, root: &str) -> Vec<(&'static str, J)> {
+        vec![
+            ("id", J::from(id)),
+            ("profile", J::from("python")),
+            ("root", J::from(root)),
+        ]
+    }
+
+    #[test]
+    fn stack_items_are_set_in_place_appended_and_removed_by_id() {
+        let team = "# pin\nschema: 1\nstacks:\n  # api\n  - id: api\n    profile: python\n    root: .\n  - {id: old, profile: python, root: x}  # bye\npolicy_envelope: {}\n";
+        let mut api = stack("api", ".");
+        api.push(("gates_always", J::Bool(true)));
+        let out = seq_set(team, "stacks", "id", "api", &api).unwrap();
+        assert_eq!(
+            out,
+            "# pin\nschema: 1\nstacks:\n  # api\n  - {id: api, profile: python, root: ., gates_always: true}\n  - {id: old, profile: python, root: x}  # bye\npolicy_envelope: {}\n"
+        );
+        let mut svc = stack("svc", "services/api");
+        svc.push(("depends_on", J::from(vec!["api"])));
+        let out = seq_set(&out, "stacks", "id", "svc", &svc).unwrap();
+        assert!(out.contains("  - {id: old, profile: python, root: x}  # bye\n  - {id: svc, profile: python, root: services/api, depends_on: [api]}\npolicy_envelope"), "{out}");
+        let out = seq_remove_by(&out, "stacks", "id", "old").unwrap();
+        assert!(!out.contains("old"), "{out}");
+        assert_eq!(
+            seq_set("schema: 1\n", "stacks", "id", "a", &stack("a", ".")).unwrap(),
+            "schema: 1\nstacks:\n  - {id: a, profile: python, root: .}\n"
+        );
+        // A flow sequence is not edited.
+        assert!(
+            seq_set(
+                "stacks: [{id: a, profile: p, root: .}]\n",
+                "stacks",
+                "id",
+                "b",
+                &stack("b", "b")
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn the_sugar_line_becomes_the_sequence_it_stands_for() {
+        let out = sugar_to_seq(
+            "schema: 1\nprofile: python  # all\nattach: {}\n",
+            "profile",
+            "stacks",
+            &stack("default", "."),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "schema: 1\nstacks:  # all\n  - {id: default, profile: python, root: .}\nattach: {}\n"
+        );
+        assert!(sugar_to_seq("schema: 1\n", "profile", "stacks", &stack("default", ".")).is_err());
     }
 }
