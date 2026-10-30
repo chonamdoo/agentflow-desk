@@ -104,6 +104,16 @@ fn skills_entry(cx: &Cx, o: &crate::schema::Obj<'_>, op: &str) -> R<()> {
             hex(cx, content, &o.at("content_digest"), 64)?;
         }
     }
+    if let Some(c) = o.get("composition") {
+        let key = text(cx, c, &o.at("composition"))?;
+        if !crate::skills::is_composition_key(key) {
+            return Err(cx.err(
+                c,
+                &o.at("composition"),
+                format_args!("'{key}' must be <composition>@<version>"),
+            ));
+        }
+    }
     match (o.get("path"), op) {
         (Some(p), "add") => {
             text(cx, p, &o.at("path"))?;
@@ -137,7 +147,7 @@ fn stacks_entry(cx: &Cx, o: &crate::schema::Obj<'_>, op: &str) -> R<()> {
 
 fn entry(cx: &Cx, kind: Kind, node: &Node, path: &str, want_seq: u64) -> R<()> {
     let extra: &[&str] = match kind {
-        Kind::Skills => &["name", "node", "content_digest", "path"],
+        Kind::Skills => &["name", "node", "content_digest", "path", "composition"],
         Kind::Stacks => &["id", "stack"],
     };
     let keys: Vec<&str> = COMMON_KEYS.iter().chain(extra).copied().collect();
@@ -386,4 +396,66 @@ pub fn append_all(
     write_at(&dir, &file_name, &bytes)?;
     drop(lock);
     Ok(seqs)
+}
+
+/// The staging lock of `kind`, held by a caller that publishes the staging
+/// file itself inside a larger transaction (`af skill apply`, design §32.x
+/// `feat/1b-skill-apply`): while it is held no append can land between the
+/// caller's read and its write (an append waits on the lock and then sees
+/// the new declaration digest — its CAS refuses or previews again).
+pub struct Locked {
+    dir: OwnedFd,
+    _lock: OwnedFd,
+    kind: Kind,
+    label: String,
+}
+
+impl Locked {
+    /// The staging bytes (`None` = absent) and their strict reading.
+    pub fn read(&self) -> R<(Option<Vec<u8>>, Staging)> {
+        match read_regular(&self.dir, &self.kind.file_name(), &self.label)? {
+            Some(bytes) => {
+                let staging = parse(self.kind, &bytes, &self.label)?;
+                Ok((Some(bytes), staging))
+            }
+            None => Ok((None, Staging::default())),
+        }
+    }
+}
+
+/// Take the staging lock of `kind` (the runtime root is created when absent).
+pub fn lock(common: &Path, kind: Kind) -> io::Result<Locked> {
+    let dir = open_dir(common)?;
+    let lock = openat(
+        &dir,
+        kind.lock_name().as_str(),
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    flock(&lock, FlockOperation::LockExclusive)?;
+    Ok(Locked {
+        dir,
+        _lock: lock,
+        kind,
+        label: path(common, kind).display().to_string(),
+    })
+}
+
+/// The staging file bytes holding `entries` in this order: `seq` is
+/// renumbered from 1 (schema 1 keeps it contiguous), every other field is
+/// kept, and the result passes the strict reader.
+pub fn render(kind: Kind, entries: &[J]) -> R<Vec<u8>> {
+    let mut all = Vec::with_capacity(entries.len());
+    for (i, entry) in entries.iter().enumerate() {
+        let mut e = entry.clone();
+        if let Some(map) = e.as_object_mut() {
+            map.insert("seq".into(), J::from(i as u64 + 1));
+        }
+        all.push(e);
+    }
+    let doc = json!({"schema": 1, "entries": all});
+    let mut bytes = af_core::ledger::canonical(&doc);
+    bytes.push(b'\n');
+    parse(kind, &bytes, &format!("{} (rendered)", kind.file_name()))?;
+    Ok(bytes)
 }

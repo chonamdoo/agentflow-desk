@@ -207,6 +207,10 @@ pub(crate) struct Decls {
     pub(crate) skills_local: Option<Value>,
     pub(crate) skills_local_bytes: Option<Vec<u8>>,
     pub(crate) skills_staging: Vec<Value>,
+    /// The state root of the `user` skill tier (§32.x 1b-skill-apply);
+    /// `None` with the reason when it cannot be determined.
+    pub(crate) user_root: Option<PathBuf>,
+    pub(crate) user_unavailable: Option<String>,
     cx: Cx,
 }
 
@@ -225,11 +229,53 @@ fn declarations(ctx: &Ctx) -> Result<Decls, DeclError> {
 
 /// The declarations of the leader `leader` and the staging of `common`.
 pub(crate) fn declarations_at(leader: &Path, common: &Path) -> Result<Decls, DeclError> {
+    declarations_with(leader, common, None)
+}
+
+/// Declaration bytes to read in place of the files (`af skill apply` checks
+/// the files it is about to write, §32.x 1b-skill-apply): `None` = absent.
+pub(crate) struct Overrides {
+    pub(crate) team: Option<Vec<u8>>,
+    pub(crate) skills_local: Option<Vec<u8>>,
+    pub(crate) skills_staging: Vec<Value>,
+}
+
+fn load_bytes(
+    cx: &mut Cx,
+    path: &Path,
+    bytes: Option<&Vec<u8>>,
+) -> Result<Option<(yaml::Node, Vec<u8>)>, DeclError> {
+    let Some(bytes) = bytes else {
+        return Ok(None);
+    };
+    let label = path.display().to_string();
+    let src = cx.add(label.clone());
+    let node = yaml::load(bytes, &label, src)?;
+    Ok(Some((node, bytes.clone())))
+}
+
+/// [`declarations_at`], with the skill declaration files (and the skill
+/// staging) taken from `over` when given.
+pub(crate) fn declarations_with(
+    leader: &Path,
+    common: &Path,
+    over: Option<&Overrides>,
+) -> Result<Decls, DeclError> {
     let mut cx = Cx::new();
     let dir = leader.join(".agent-flow");
-    let team_file = load(&mut cx, &dir.join("team.yaml"))?;
+    let team_file = match over {
+        Some(o) => load_bytes(&mut cx, &dir.join("team.yaml"), o.team.as_ref())?,
+        None => load(&mut cx, &dir.join("team.yaml"))?,
+    };
     let local_file = load(&mut cx, &dir.join("stacks.local.yaml"))?;
-    let skills_file = load(&mut cx, &dir.join("skills.local.yaml"))?;
+    let skills_file = match over {
+        Some(o) => load_bytes(
+            &mut cx,
+            &dir.join("skills.local.yaml"),
+            o.skills_local.as_ref(),
+        )?,
+        None => load(&mut cx, &dir.join("skills.local.yaml"))?,
+    };
     let team = match &team_file {
         Some((node, _)) => Some(team::validate(&cx, node)?),
         None => None,
@@ -243,7 +289,15 @@ pub(crate) fn declarations_at(leader: &Path, common: &Path) -> Result<Decls, Dec
         None => None,
     };
     let staging = staging::read(common, Kind::Stacks)?.entries;
-    let skills_staging = staging::read(common, Kind::Skills)?.entries;
+    let skills_staging = match over {
+        Some(o) => o.skills_staging.clone(),
+        None => staging::read(common, Kind::Skills)?.entries,
+    };
+    let (user_root, user_unavailable) =
+        match af_install::state_root::state_root(&af_install::state_root::Env::from_process()) {
+            Ok(root) => (Some(root), None),
+            Err(e) => (None, Some(e)),
+        };
     Ok(Decls {
         team,
         team_bytes: team_file.map(|(_, b)| b),
@@ -252,6 +306,8 @@ pub(crate) fn declarations_at(leader: &Path, common: &Path) -> Result<Decls, Dec
         skills_local,
         skills_local_bytes: skills_file.map(|(_, b)| b),
         skills_staging,
+        user_root,
+        user_unavailable,
         cx,
     })
 }
@@ -1379,7 +1435,7 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
         banners.push(banner(
             "W-SKILL-STAGED",
             format!(
-                "staging 선언 적용(이 run의 bundle만): 스킬 staging seq ≤ {seq} — pending — `af skill apply`(1b)로 선언 파일에 반영"
+                "staging 선언 적용(이 run의 bundle만): 스킬 staging seq ≤ {seq} — pending — `af skill apply`로 선언 파일에 반영"
             ),
         ));
     }

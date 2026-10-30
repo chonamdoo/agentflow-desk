@@ -16,7 +16,7 @@ use crate::schema::{
 };
 use crate::yaml::Node;
 
-fn is_composition_key(s: &str) -> bool {
+pub fn is_composition_key(s: &str) -> bool {
     s.split_once('@').is_some_and(|(id, ver)| {
         is_name(id)
             && !ver.is_empty()

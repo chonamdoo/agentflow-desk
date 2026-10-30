@@ -48,6 +48,25 @@ pub const PER_NODE_DEFAULT: u64 = 128 * 1024;
 
 pub const LOCAL_DIR: &str = ".agent-flow/local-skills";
 pub const PROJECT_DIR: &str = ".agent-flow/project-skills";
+/// The user tier below the state root (§11 R14, P5).
+pub const USER_DIR: &str = "skills";
+
+/// Host skill roots in a checkout: a path below one is never registered in
+/// place (copy promotion is PR 10, r1 §4.1 B H-5), and a declared canonical
+/// path below one is W-S4′ (the host may read the original implicitly).
+pub const HOST_ROOTS: [&str; 5] = [
+    ".claude/skills",
+    ".agents/skills",
+    ".omp/skills",
+    ".pi/skills",
+    ".codex/skills",
+];
+
+pub fn under_host_root(path: &str) -> bool {
+    HOST_ROOTS
+        .iter()
+        .any(|root| path == *root || path.starts_with(&format!("{root}/")))
+}
 
 /// A V-code finding (`code` is the validator id or a W-code). `refusal`
 /// is the `start` refusal code when it is not the default (V22 →
@@ -368,7 +387,23 @@ fn local_candidates(leader: &Path, decls: &Decls, staging: &[Value], name: &str)
     if leader.join(&placed).join("SKILL.md").is_file() && !out.iter().any(|c| c.1 == placed) {
         out.push(("local", placed, "placement", None));
     }
+    // The user tier (§32.x 1b-skill-apply): any entry there is a candidate,
+    // so a symlink or a non-regular SKILL.md is V22, never "absent".
+    if let Some(user) = &decls.user_root {
+        let rel = format!("{USER_DIR}/{name}");
+        if std::fs::symlink_metadata(user.join(&rel)).is_ok() {
+            out.push(("user", rel, "placement", None));
+        }
+    }
     out
+}
+
+/// The directory a candidate of `tier` is read below.
+fn base<'a>(leader: &'a Path, decls: &'a Decls, tier: &str) -> &'a Path {
+    match (tier, &decls.user_root) {
+        ("user", Some(user)) => user,
+        _ => leader,
+    }
 }
 
 /// The manifest of the skill directory `rel`: `(requires_skills, inject
@@ -543,7 +578,14 @@ pub fn resolve(
     let locals = local_candidates(leader, decls, staging, name);
     let candidate = |c: &Candidate| -> Result<Skill, Finding> {
         let source = json!({"kind": c.0, "path": c.1, "origin": c.2});
-        from_dir(leader, name, c.0, &c.1, source, c.3.as_deref())
+        from_dir(
+            base(leader, decls, c.0),
+            name,
+            c.0,
+            &c.1,
+            source,
+            c.3.as_deref(),
+        )
     };
     if let Some(decl) = team_decl(decls, name) {
         let shadowable = decl["shadowable"].as_bool().unwrap_or(false);
@@ -629,6 +671,7 @@ pub fn resolve(
         };
         skill.locked = locked;
         skill.shadowable = shadowable;
+        host_original(&skill, warnings);
         return Ok(skill);
     }
     let project = format!("{PROJECT_DIR}/{name}");
@@ -677,7 +720,25 @@ pub fn resolve(
         ));
         skill.shadows = hidden;
     }
+    host_original(&skill, warnings);
     Ok(skill)
+}
+
+/// W-S4′ (§32.x 1b-skill-apply): a canonical path below a host skill root —
+/// the host may load that original implicitly, beside the render.
+fn host_original(skill: &Skill, warnings: &mut Vec<Finding>) {
+    if let Some(path) = &skill.path
+        && skill.tier != "user"
+        && under_host_root(path)
+    {
+        warnings.push(finding(
+            "W-S4",
+            format!(
+                "skill {:?}: {path} is below a host skill root — the host may load the original implicitly; move it or add a policy file",
+                skill.name
+            ),
+        ));
+    }
 }
 
 fn names_of(v: &Value) -> Vec<String> {
@@ -744,7 +805,13 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
     // The cause a staged detach removed, so a later staged attach of the
     // same (name, node) withdraws that detach (PR 16 review, INV-9).
     let mut withdrawn: Vec<(String, String, String)> = Vec::new();
-    let mut staged: Vec<&Value> = staging.iter().collect();
+    // Composition-scoped staging (§32.x 1b-skill-apply): an entry applies to
+    // the composition it names, or — without one (an earlier kit) — to the
+    // composition this overlay is for.
+    let mut staged: Vec<&Value> = staging
+        .iter()
+        .filter(|e| e["composition"].is_null() || e["composition"] == key)
+        .collect();
     staged.sort_by_key(|e| e["seq"].as_u64().unwrap_or(0));
     set.staged_seq_max = staged.last().and_then(|e| e["seq"].as_u64());
     for e in &staged {
@@ -1011,8 +1078,13 @@ pub fn registered(
             push(name.to_owned(), "local", Some(path.to_owned()));
         }
     }
-    for (tier, dir) in [("local", LOCAL_DIR), ("project", PROJECT_DIR)] {
-        let Ok(entries) = std::fs::read_dir(leader.join(dir)) else {
+    let user = decls.user_root.as_ref().map(|u| u.join(USER_DIR));
+    let dirs = [
+        ("local", leader.join(LOCAL_DIR), LOCAL_DIR),
+        ("project", leader.join(PROJECT_DIR), PROJECT_DIR),
+    ];
+    for (tier, path, dir) in dirs.into_iter().chain(user.map(|u| ("user", u, USER_DIR))) {
+        let Ok(entries) = std::fs::read_dir(&path) else {
             continue;
         };
         let mut names: Vec<String> = entries
