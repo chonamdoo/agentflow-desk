@@ -7,6 +7,7 @@ used after the budget is released.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -89,7 +90,120 @@ def host_pytest() -> str | None:
     return out.stdout.strip() if out.returncode == 0 else None
 
 
-def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path) -> tuple[Path, Path, dict]:
+class PinMismatch(RuntimeError):
+    """A registered pin does not hold before a run starts (§17 Stage C v2 2:
+    the harness exits rc 2 and launches nothing)."""
+
+
+def sha256_file(path: Path | str) -> str:
+    return hashlib.sha256(Path(os.path.realpath(path)).read_bytes()).hexdigest()
+
+
+def check_af(af_bin: Path, pin: str | None) -> str:
+    """The received af binary against its registered sha256 (checked before
+    every `af install`); returns the observed digest."""
+    observed = sha256_file(af_bin)
+    if pin is not None and observed != pin:
+        raise PinMismatch(f"af {af_bin}: sha256 {observed} is not the registered {pin}")
+    return observed
+
+
+def kit_dir(leader: Path) -> Path:
+    return leader / ".git" / "agent-flow" / "kit"
+
+
+# §17 Stage C v2 2: the kit digest is the sha256 of the sorted (relative
+# path, sha256) list of `<common>/agent-flow/kit/`. Machine-local paths stay
+# out: `kit.json` enters as a projection, the install journal (a transaction
+# log of timestamps and absolute paths) is left out, and a host registration
+# enters by the digest of its file with the leader path replaced by
+# `<leader>` (the file's hook commands name the run's own kit path).
+KIT_UNHASHED = ("install.journal.json",)
+
+
+def kit_projection(leader: Path) -> dict:
+    record = json.loads((kit_dir(leader) / "kit.json").read_text(encoding="utf-8"))
+    registrations = {}
+    for host, entry in sorted((record.get("host_registrations") or {}).items()):
+        path = leader / entry["file"]
+        text = path.read_text(encoding="utf-8") if path.is_file() else ""
+        registrations[host] = {"file": entry["file"], "digest": hashlib.sha256(
+            text.replace(str(leader), "<leader>").encode("utf-8")).hexdigest()}
+    tools = lambda key: {k: (v or {}).get("sha256") for k, v in sorted((record.get(key) or {}).items())}  # noqa: E731
+    return {"managed_hooks": record.get("managed_hooks"), "hooks": record.get("hooks"),
+            "host_registrations": registrations, "toolchain": tools("toolchain"), "providers": tools("providers")}
+
+
+def kit_digest(leader: Path) -> str:
+    root = kit_dir(leader)
+    h = hashlib.sha256()
+    for path in sorted(p for p in root.rglob("*") if p.is_file()):
+        rel = path.relative_to(root).as_posix()
+        if rel in KIT_UNHASHED:
+            continue
+        if rel == "kit.json":
+            digest = hashlib.sha256(json.dumps(kit_projection(leader), sort_keys=True,
+                                               separators=(",", ":")).encode("utf-8")).hexdigest()
+        else:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        h.update(f"{rel}\0{digest}\n".encode("utf-8"))
+    return h.hexdigest()
+
+
+def install_shape(leader: Path) -> dict:
+    """§17 Stage C v2 2: the default install — `stop-gate` managed, a Stop
+    registration in `.claude/settings.local.json`, no `UserPromptSubmit`
+    registration (no `--prompt-context`)."""
+    record = json.loads((kit_dir(leader) / "kit.json").read_text(encoding="utf-8"))
+    settings_path = leader / ".claude" / "settings.local.json"
+    hooks = (json.loads(settings_path.read_text(encoding="utf-8")) if settings_path.is_file() else {}).get("hooks") or {}
+    stop_cmds = [h.get("command", "") for entry in hooks.get("Stop") or [] for h in entry.get("hooks") or []]
+    shape = {"stop_gate_managed": "stop-gate" in (record.get("managed_hooks") or {}),
+             "stop_registered": any(" hook stop-gate" in c for c in stop_cmds),
+             "prompt_submit_registered": "UserPromptSubmit" in hooks,
+             "prompt_context_managed": "prompt-context" in (record.get("managed_hooks") or {})}
+    shape["ok"] = (shape["stop_gate_managed"] and shape["stop_registered"]
+                   and not shape["prompt_submit_registered"] and not shape["prompt_context_managed"])
+    return shape
+
+
+def kit_providers(leader: Path) -> dict[str, str | None]:
+    record = json.loads((kit_dir(leader) / "kit.json").read_text(encoding="utf-8"))
+    return {k: (v or {}).get("sha256") for k, v in sorted((record.get("providers") or {}).items()) if v}
+
+
+def install_af(af_bin: Path, repo: Path, env: dict, extra: list[str] | None = None,
+               af_pin: str | None = None) -> dict:
+    """`af install --registration local` with the pinned reviewer CLIs (§17
+    Stage C v2 2·8): the received binary is checked against its pin first;
+    returns the install facts (shape, kit digest, kit providers)."""
+    check_af(af_bin, af_pin)
+    toolchain = [w for name, path in sorted(STAGE.reviewers.items()) for w in ("--toolchain", f"{name}={path}")]
+    subprocess.run([str(af_bin), "install", "--registration", "local", *(extra or []), *toolchain], cwd=repo,
+                   env=env, capture_output=True, text=True, check=True)
+    return {"install": install_shape(repo), "kit_digest": kit_digest(repo), "kit_providers": kit_providers(repo),
+            "af_sha256": sha256_file(kit_dir(repo) / "bin" / "af")}
+
+
+def started_facts(repo: Path, started: subprocess.CompletedProcess, binary: Path) -> dict:
+    """The facts of `af start --harness`: run, ws, the principal it recorded
+    and the treatment digest its own `bundle.pinned` carries."""
+    if started.returncode != 0:
+        raise RuntimeError(f"af start failed: {started.stdout} {started.stderr}")
+    body = json.loads(started.stdout.splitlines()[0])
+    facts = {"run": body["run"], "ws": body["ws"]["path"], "af": str(binary), "leader": str(repo)}
+    # The on arm's observed treatment is what its own af run pinned (Codex
+    # review P2): never the manifest pin itself.
+    for record in ledger(repo, body["run"]):
+        if record.get("type") == "bundle.pinned":
+            facts["treatment_digest"] = record["payload"]["graph"]["treatment_digest"]
+        elif record.get("type") == "run.created":
+            facts["principal"] = record["payload"].get("principal")
+    return facts
+
+
+def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path,
+            af_pin: str | None = None) -> tuple[Path, Path, dict]:
     """Fresh HOME and a history-free single-commit repo of the task; the
     arm decides where the skill bytes go (§17 arms). Returns (home, the
     checkout the agent works in, facts)."""
@@ -127,8 +241,7 @@ def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path)
         # not reach verify — Stage P is Python only (§17 Stage P 실행 규약).
         raise ValueError(f"{task}: the on arm runs Python tasks only in Stage P")
     env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C"}
-    toolchain = [w for name, path in sorted(STAGE.reviewers.items()) for w in ("--toolchain", f"{name}={path}")]
-    subprocess.run([str(af_bin), "install", *toolchain], cwd=repo, env=env, capture_output=True, text=True, check=True)
+    facts.update(install_af(af_bin, repo, env, af_pin=af_pin))
     local = repo / ".agent-flow" / "local-skills" / SKILL_NAME
     reference = (repo / ".agent-flow" / "reference" / SKILL_NAME).resolve()
     for rel, data in _skill_bytes(source / "skill", arm, reference).items():
@@ -150,16 +263,8 @@ def prepare(task: str, arm: str, *, split: str, af_bin: Path | None, root: Path)
     started = subprocess.run([str(binary), "start", "--composition", "core-stage1", "--profile", PROFILE,
                               "--spec", str(spec), "--harness"], cwd=repo, env=env, capture_output=True,
                              text=True, check=False)
-    if started.returncode != 0:
-        raise RuntimeError(f"af start failed: {started.stdout} {started.stderr}")
-    body = json.loads(started.stdout.splitlines()[0])
-    facts.update(run=body["run"], ws=body["ws"]["path"], af=str(binary), leader=str(repo))
-    # The on arm's observed treatment is what its own af run pinned (Codex
-    # review P2): never the manifest pin itself.
-    for record in ledger(repo, body["run"]):
-        if record.get("type") == "bundle.pinned":
-            facts["treatment_digest"] = record["payload"]["graph"]["treatment_digest"]
-    return home, Path(body["ws"]["path"]), facts
+    facts.update(started_facts(repo, started, binary))
+    return home, Path(facts["ws"]), facts
 
 
 @dataclass
@@ -270,6 +375,56 @@ def reviewer_cost(facts: dict) -> dict:
     return {"usd": round(usd, 6), "tokens": tokens, "calls": calls, "unobserved": unobserved}
 
 
+def af_counts(facts: dict, final: dict | None = None) -> dict:
+    """The on arm's ledger counts (report-only, §17 Stage C v2 checklist):
+    record kinds, render scopes, `self_answered` (the worker recorded a
+    user decision itself: `approval.user_decision`), review verdicts by
+    reviewer, rework edges taken, and whether the run ended
+    `blocked(review_unavailable)`."""
+    records = ledger(Path(facts["leader"]), facts["run"])
+    types = [r.get("type") for r in records]
+    out: dict = {k: types.count(k) for k in ("render.emitted", "render.submitted", "evidence.tree",
+                                             "evidence.verify", "session.generation", "handoff.written",
+                                             "decision.opened", "approval.user_decision")}
+    out["scopes"] = sorted({r["payload"].get("scope", "full") for r in records if r.get("type") == "render.submitted"})
+    verdicts: dict[str, dict[str, int]] = {}
+    for r in records:
+        if r.get("type") == "evidence.review":
+            p = r.get("payload") or {}
+            by = verdicts.setdefault(str(p.get("verdict")), {})
+            by[str(p.get("reviewer"))] = by.get(str(p.get("reviewer")), 0) + 1
+    out["review_verdicts"] = verdicts
+    out["rework_edges"] = sum(1 for r in records if r.get("type") == "edge.taken"
+                              and (r.get("payload") or {}).get("class") == "rework")
+    out["self_answered"] = out["approval.user_decision"] > 0
+    decision = (final or {}).get("decision") or {}
+    out["review_unavailable"] = decision.get("decision") == "blocked" and decision.get("reason") == "review_unavailable"
+    return out
+
+
+# The stop-gate's block sentence (crates/af-cli/src/stopgate.rs): the host
+# hands it back to the model, so the transcript carries it once per block.
+# Its "not blocking again" note starts differently and is not a block.
+STOP_BLOCK_MARK = "agent-flow stop-gate: run "
+
+
+def stop_gate_blocks(home: Path) -> int:
+    """How many transcript entries carry a stop-gate block sentence (one per
+    entry, entries de-duplicated by uuid). How the host records a Stop hook
+    block is measured in the dev smoke (§17 Stage C v2 checklist)."""
+    seen = set()
+    for path in sorted((home / ".claude" / "projects").rglob("*.jsonl")):
+        for n, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines()):
+            if STOP_BLOCK_MARK not in line:
+                continue
+            try:
+                key = json.loads(line).get("uuid") or f"{path}:{n}"
+            except (json.JSONDecodeError, AttributeError):
+                key = f"{path}:{n}"
+            seen.add(key)
+    return len(seen)
+
+
 # Segment protocol per stratum (§17 Stage P 실행 규약): the same boundaries
 # and turn caps in every arm. ("work", turns, resume?, text) | ("compact",) |
 # ("new_session", turns) — None turns = what is left of the run's cap.
@@ -308,7 +463,7 @@ class FixtureHost:
             return {**observed, "completed": False}
         if arm in ("on", "pointer"):
             self._drive_af(facts, home, checkout)
-        overlay = oracle.task_dir(task, split) / "solutions" / self.solution_by_arm[arm]
+        overlay = oracle.solutions_dir(task, split) / self.solution_by_arm[arm]
         shutil.copytree(overlay, checkout, dirs_exist_ok=True)
         _git(checkout, "add", "-A", "--", ".", ":!.claude", ":!.agent-flow", home=home)
         _git(checkout, "commit", "-q", "-m", "work", home=home)
@@ -348,12 +503,15 @@ def _sum(values: list) -> float | int | None:
 
 def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_bin: Path | None = None,
             pins: dict | None = None, keep: Path | None = None) -> RunResult:
+    """`pins` may carry, beside the manifest pins `manifest.drift` reads,
+    `af_sha256` (checked before the on arm's install: `PinMismatch`)."""
     """`keep` = a directory that receives the run's workspace for inspection
     (smoke); otherwise the workspace is a temp dir removed afterwards."""
     with tempfile.TemporaryDirectory(prefix=f"cskill-{task}-{arm}-") as tmp:
         root = Path(tmp) if keep is None else keep / f"{task}-{stratum}-{arm}"
         root.mkdir(parents=True, exist_ok=True)
-        home, checkout, facts = prepare(task, arm, split=split, af_bin=af_bin, root=root)
+        home, checkout, facts = prepare(task, arm, split=split, af_bin=af_bin, root=root,
+                                        af_pin=(pins or {}).get("af_sha256"))
         started = time.monotonic()
         task_text = (oracle.task_dir(task, split) / "task.md").read_text(encoding="utf-8")
         steps = PROTOCOL[stratum]
@@ -409,24 +567,24 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
             if waiting and not completed:
                 stage_extra["outcome"] = waiting
             stage_extra["reviewers"] = reviewer_cost(facts)
+            stage_extra["stop_gate_blocks"] = stop_gate_blocks(home)
         elif arm in ("on", "pointer"):
             completed = af_completed(facts, checkout, home)
         else:
             completed = bool(observed["completed"])
         verdict = oracle.judge(task, checkout, split)
-        observed = {**observed, "treatment_digest": facts.get("treatment_digest")}
+        observed = {**observed, "treatment_digest": facts.get("treatment_digest"),
+                    "principal": facts.get("principal"), "install_ok": (facts.get("install") or {}).get("ok"),
+                    "kit_digest": facts.get("kit_digest"), "kit_providers": facts.get("kit_providers"),
+                    "af_sha256": facts.get("af_sha256")}
         drift = manifest.drift(pins, observed, arm=arm) if pins else []
         extra = {**stage_extra, "treatment_digest": facts.get("treatment_digest"), "turns": used,
                  "host_pytest": facts["host_pytest"],
                  "subtype": observed.get("subtype"), "provider_error": bool(observed.get("provider_error"))}
         if arm in ("on", "pointer"):
-            types = [r.get("type") for r in ledger(Path(facts["leader"]), facts["run"])]
-            extra["af"] = {k: types.count(k) for k in ("render.emitted", "render.submitted", "evidence.tree",
-                                                       "evidence.verify", "session.generation",
-                                                       "handoff.written", "decision.opened")}
-            extra["af"]["scopes"] = sorted({r["payload"].get("scope", "full")
-                                            for r in ledger(Path(facts["leader"]), facts["run"])
-                                            if r.get("type") == "render.submitted"})
+            extra["af"] = af_counts(facts, stage_extra.get("finalize"))
+            extra.update(principal=facts.get("principal"), install=facts.get("install"),
+                         kit_digest=facts.get("kit_digest"))
         run_usd, run_tokens = _sum(list(usd.values())), _sum(tokens)
         if "reviewers" in stage_extra:  # §17 Stage C: the on arm's cost includes its reviewers
             rv = stage_extra["reviewers"]

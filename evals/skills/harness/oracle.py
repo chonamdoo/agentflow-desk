@@ -59,12 +59,20 @@ def task_dir(task: str, split: str = "dev") -> Path:
     return root(split) / "corpus" / split / task
 
 
+def solutions_dir(task: str, split: str = "dev") -> Path:
+    """The task's solution overlays: beside the task (dev, sealed v1) or, in
+    the sealed v2 layout (§17 Stage C v2 6: `task/` is what the run agent
+    sees, `oracle/` holds tests·rules·solutions), under the oracle."""
+    beside = task_dir(task, split) / "solutions"
+    return beside if beside.is_dir() else root(split) / "oracle" / task / "solutions"
+
+
 def overlay(task: str, solution: str, split: str = "dev") -> Path:
     """A temp tree = base repo + the solution overlay (oracle validation)."""
     base = task_dir(task, split) / "repo"
     out = Path(tempfile.mkdtemp(prefix=f"cskill-{task}-{solution}-"))
     shutil.copytree(base, out, dirs_exist_ok=True)
-    shutil.copytree(task_dir(task, split) / "solutions" / solution, out, dirs_exist_ok=True)
+    shutil.copytree(solutions_dir(task, split) / solution, out, dirs_exist_ok=True)
     return out
 
 
