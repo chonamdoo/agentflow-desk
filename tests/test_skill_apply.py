@@ -638,3 +638,67 @@ def test_registered_but_unattached_skill_is_w_s1_once_at_apply(af_bin: Path, tmp
     assert "W-S1" in intent["warnings"]
     checked = _json(_skill(rp, "check"))
     assert checked["unattached"] == 1 and "W-S1" not in _codes(checked["warnings"])
+
+
+# --- uninstall ------------------------------------------------------------------------------------
+
+
+def _uninstall(rp: bh.Repo, *args: str) -> subprocess.CompletedProcess[str]:
+    return ih.run(rp.af_bin, "uninstall", *args, cwd=rp.leader, home=rp.home)
+
+
+def test_uninstall_removes_only_apply_owned_copies_and_keeps_its_journal_and_backups(af_bin: Path,
+                                                                                    tmp_path: Path):
+    """원장 #106 — 유지(삭제는 동일 백업 뒤) · #157 — 유지(고친 사본은 남기고 알린다) · #4 — 유지(receipt 없는 항목 미삭제) — 설계 §32.x `feat/1b-skill-apply`·`feat/1b-uninstall-v1`(uninstall은 `skill-exports.json`이 기록한 digest를 아직 가진 사본만 `.agent-flow/backups/<generation>/` 사본 뒤 지우고, 그 기록과 apply의 exclude 블록도 지운다; apply의 journal·`skill-backups/`는 남는다)."""
+    rp = sh.setup(af_bin, tmp_path, install_args=("--hosts", "claude,omp"))
+    _place(rp, "house-rules", EXECUTABLE)
+    _place(rp, "tdd-core", "# tdd\n")
+    mine = sh.write(rp.leader / ".agents" / "skills" / "ext" / "SKILL.md", "# not ours\n")
+    _json(_skill(rp, "attach", "house-rules", "--node", "work", "--local"))
+    _json(_skill(rp, "attach", "tdd-core", "--node", "work", "--local"))
+    _json(_skill(rp, "apply"))
+    _json(_skill(rp, "remove", "tdd-core", "--detach"))  # leaves a skill-backups/ copy
+    owned = _export(rp, ".claude/skills").read_bytes()
+    edited = _export(rp, ".omp/skills")
+    edited.write_text("# my edit\n", encoding="utf-8")
+    journal = (rp.common / "agent-flow" / "skills.journal.jsonl").read_bytes()
+    backups = ih.tree_state(rp.common / "agent-flow" / "skill-backups")
+    assert backups
+
+    done = _uninstall(rp)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not _export(rp, ".claude/skills").exists()
+    copies = list((rp.leader / ".agent-flow" / "backups").rglob(".claude/skills/house-rules/SKILL.md"))
+    assert [c.read_bytes() for c in copies] == [owned]
+    assert edited.read_text("utf-8") == "# my edit\n"
+    assert "kept (user-modified skill copy): .omp/skills/house-rules/SKILL.md" in done.stdout
+    assert mine.read_text("utf-8") == "# not ours\n"
+    assert not (rp.common / "agent-flow" / "skill-exports.json").exists()
+    assert (rp.common / "agent-flow" / "skills.journal.jsonl").read_bytes() == journal
+    assert ih.tree_state(rp.common / "agent-flow" / "skill-backups") == backups
+    exclude = (rp.common / "info" / "exclude").read_text("utf-8")
+    assert "agent-flow skill exports" not in exclude and "/.claude/skills/house-rules/" not in exclude
+    again = _uninstall(rp)
+    assert again.returncode == 0 and edited.exists(), again.stdout + again.stderr
+
+
+def test_v1_residue_scan_never_reads_apply_exports_as_v1(af_bin: Path, tmp_path: Path):
+    """원장 #197 — 유지(v1 잔재 검사는 v1 등록 파일 집합만 읽는다) — 설계 §32.x `feat/1b-uninstall-v1`·`feat/1b-skill-apply`(apply의 host 사본·소유 기록·exclude 블록은 v1 잔재가 아니다 — 본문이 v1 hook 경로를 말해도)."""
+    rp = sh.setup(af_bin, tmp_path, install_args=ALL_HOSTS)
+    body = ("---\nname: house-rules\ndescription: x\n---\n# Rules\n\n"
+            "v1 ran .agent-flow/bin/agent-flow-hook .agent-flow/scripts/hooks/guard-worktree.sh\n")
+    _place(rp, "house-rules", body)
+    _json(_skill(rp, "attach", "house-rules", "--node", "work", "--local"))
+    _json(_skill(rp, "apply"))
+    assert _export(rp, ".omp/skills").exists() and _export(rp, ".agents/skills").exists()
+    reinstall = ih.install(af_bin, rp.leader, rp.home, *ALL_HOSTS)
+    assert reinstall.returncode == 0, reinstall.stdout + reinstall.stderr
+    assert "v1 residue" not in reinstall.stdout + reinstall.stderr
+    assert _export(rp, ".claude/skills").exists()  # reinstall keeps apply's copies (#95)
+    dry = _uninstall(rp, "--purge-state")
+    assert dry.returncode == 0, dry.stdout + dry.stderr
+    assert "v1 residue" not in dry.stdout + dry.stderr
+    assert "would remove: .omp/skills/house-rules/SKILL.md (a byte-exact copy first)" in dry.stdout
+    done = _uninstall(rp)
+    assert done.returncode == 0 and "v1 residue" not in done.stdout + done.stderr, done.stdout
+    assert not (rp.leader / ".omp" / "skills").exists() and not (rp.leader / ".agents").exists()

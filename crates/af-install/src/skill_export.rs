@@ -13,6 +13,8 @@
 //! unreadable frontmatter, a multi-line `` ```! `` block) is not exported
 //! (W-S6); the render injects the skill the same either way.
 
+use std::collections::BTreeSet;
+
 use crate::frontmatter::parse_frontmatter;
 
 /// The machine-local skill root of each host (Pi shares Codex's, D-S10).
@@ -142,9 +144,130 @@ pub fn codex_policy(own: Option<&[u8]>) -> Result<Vec<u8>, String> {
     }
 }
 
+/// apply's ownership record of the copies (`path → {sha256, name, hosts,
+/// stripped}`), its journal and its backups — all in the runtime root.
+pub const RECORD: &str = ".git/agent-flow/skill-exports.json";
+pub const JOURNAL: &str = ".git/agent-flow/skills.journal.jsonl";
+pub const BACKUPS: &str = ".git/agent-flow/skill-backups";
+pub const EXCLUDE_BEGIN: &str =
+    "# >>> agent-flow skill exports (managed by `af skill apply`; edit outside this block)";
+pub const EXCLUDE_END: &str = "# <<< agent-flow skill exports";
+
+/// The copy directory `<root>/<name>` of an exported file.
+pub fn dir_of(path: &str) -> String {
+    // `<root>/<name>` of `<root a>/<root b>/<name>/…`.
+    path.split('/').take(3).collect::<Vec<_>>().join("/")
+}
+
+/// The record bytes and its files (`None` = it does not read).
+pub type Record = (
+    Option<Vec<u8>>,
+    Option<serde_json::Map<String, serde_json::Value>>,
+);
+
+/// The recorded copies: `(record bytes, path → record)`; `files` is `None`
+/// when the record does not read.
+pub fn read_record(root: &crate::fsutil::Root) -> std::io::Result<Record> {
+    let bytes = root.read(std::path::Path::new(RECORD))?;
+    let files = match &bytes {
+        None => Some(serde_json::Map::new()),
+        Some(b) => serde_json::from_slice::<serde_json::Value>(b)
+            .ok()
+            .filter(|v| v["schema"] == 1)
+            .and_then(|v| v["files"].as_object().cloned()),
+    };
+    Ok((bytes, files))
+}
+
+/// The exclude file with the export block holding `dirs` (`None` = no change).
+pub fn exclude_with(existing: &[u8], dirs: &BTreeSet<String>) -> Result<Option<Vec<u8>>, String> {
+    // User lines are kept byte for byte (CRLF and non-UTF-8 included).
+    let body = existing.strip_suffix(b"\n").unwrap_or(existing);
+    let mut outside: Vec<&[u8]> = Vec::new();
+    let mut inside = false;
+    let mut had = false;
+    if !existing.is_empty() {
+        for line in body.split(|b| *b == b'\n') {
+            let bare = line.strip_suffix(b"\r").unwrap_or(line);
+            if bare == EXCLUDE_BEGIN.as_bytes() {
+                if inside {
+                    return Err("info/exclude: nested agent-flow skill export block".into());
+                }
+                inside = true;
+                had = true;
+            } else if bare == EXCLUDE_END.as_bytes() {
+                if !inside {
+                    return Err(
+                        "info/exclude: skill export end marker without its begin marker".into(),
+                    );
+                }
+                inside = false;
+            } else if !inside {
+                outside.push(line);
+            }
+        }
+    }
+    if inside {
+        return Err("info/exclude: the skill export block has no end marker (damaged)".into());
+    }
+    if !had && dirs.is_empty() {
+        return Ok(None);
+    }
+    let mut out: Vec<u8> = Vec::new();
+    for line in &outside {
+        out.extend_from_slice(line);
+        out.push(b'\n');
+    }
+    if !dirs.is_empty() {
+        out.extend_from_slice(EXCLUDE_BEGIN.as_bytes());
+        out.push(b'\n');
+        for dir in dirs {
+            out.extend_from_slice(format!("/{dir}/\n").as_bytes());
+        }
+        out.extend_from_slice(EXCLUDE_END.as_bytes());
+        out.push(b'\n');
+    }
+    Ok((out != existing).then_some(out))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn the_exclude_block_is_ours_alone() {
+        let user = b"# mine\n*.log\n";
+        let dirs: BTreeSet<String> = [".claude/skills/a".to_owned()].into();
+        let with = exclude_with(user, &dirs).unwrap().unwrap();
+        assert_eq!(
+            String::from_utf8(with.clone()).unwrap(),
+            format!("# mine\n*.log\n{EXCLUDE_BEGIN}\n/.claude/skills/a/\n{EXCLUDE_END}\n")
+        );
+        assert_eq!(exclude_with(&with, &dirs).unwrap(), None);
+        assert_eq!(
+            exclude_with(&with, &BTreeSet::new()).unwrap().unwrap(),
+            user
+        );
+        assert_eq!(exclude_with(user, &BTreeSet::new()).unwrap(), None);
+        assert!(exclude_with(format!("{EXCLUDE_BEGIN}\n").as_bytes(), &dirs).is_err());
+        let crlf = b"a\r\nb\r\n";
+        let with = exclude_with(crlf, &dirs).unwrap().unwrap();
+        assert!(with.starts_with(crlf));
+        assert_eq!(
+            exclude_with(&with, &BTreeSet::new()).unwrap().unwrap(),
+            crlf
+        );
+    }
+
+    #[test]
+    fn export_directories_are_root_and_name() {
+        assert_eq!(dir_of(".claude/skills/a/SKILL.md"), ".claude/skills/a");
+        assert_eq!(
+            dir_of(".agents/skills/a/agents/openai.yaml"),
+            ".agents/skills/a"
+        );
+    }
 
     #[test]
     fn the_derivation_keeps_the_allowlist_only() {

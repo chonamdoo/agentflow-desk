@@ -34,14 +34,9 @@ use crate::start::{self, Decls, Overrides};
 
 pub const TEAM: &str = ".agent-flow/team.yaml";
 pub const LOCAL: &str = ".agent-flow/skills.local.yaml";
-pub const JOURNAL: &str = ".git/agent-flow/skills.journal.jsonl";
-pub const BACKUPS: &str = ".git/agent-flow/skill-backups";
-pub const EXPORTS: &str = ".git/agent-flow/skill-exports.json";
+use af_install::skill_export::{BACKUPS, JOURNAL, RECORD as EXPORTS, dir_of, exclude_with};
 const STAGING: &str = ".git/agent-flow/skills-staging.json";
 const EXCLUDE: &str = ".git/info/exclude";
-const EXCLUDE_BEGIN: &str =
-    "# >>> agent-flow skill exports (managed by `af skill apply`; edit outside this block)";
-const EXCLUDE_END: &str = "# <<< agent-flow skill exports";
 /// The install entry skill: linked by `af install`, never exported here.
 const ENTRY: &str = "agent-flow";
 
@@ -439,19 +434,11 @@ fn desired_exports(
 type Owned = (Option<Vec<u8>>, Map<String, Value>, bool);
 
 fn read_owned(root: &Root) -> Result<Owned, (String, u8)> {
-    let bytes = root
-        .read(Path::new(EXPORTS))
-        .map_err(|e| (format!("skill: {EXPORTS}: {e}"), 1))?;
-    let files = bytes.as_ref().map(|b| {
-        serde_json::from_slice::<Value>(b)
-            .ok()
-            .filter(|v| v["schema"] == 1)
-            .and_then(|v| v["files"].as_object().cloned())
-    });
+    let (bytes, files) =
+        skill_export::read_record(root).map_err(|e| (format!("skill: {EXPORTS}: {e}"), 1))?;
     Ok(match files {
-        None => (bytes, Map::new(), false),
-        Some(Some(files)) => (bytes, files, false),
-        Some(None) => (bytes, Map::new(), true),
+        Some(files) => (bytes, files, false),
+        None => (bytes, Map::new(), true),
     })
 }
 
@@ -460,11 +447,6 @@ struct ExportPlan {
     rows: Vec<Value>,
     record: Map<String, Value>,
     prune: Vec<String>,
-}
-
-fn dir_of(path: &str) -> String {
-    // `<root>/<name>` of `<root a>/<root b>/<name>/…`.
-    path.split('/').take(3).collect::<Vec<_>>().join("/")
 }
 
 fn plan_exports(
@@ -642,58 +624,6 @@ fn plan_removal(
     plan.prune
         .sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
     plan
-}
-
-/// The exclude file with the export block holding `dirs` (`None` = no change).
-fn exclude_with(existing: &[u8], dirs: &BTreeSet<String>) -> Result<Option<Vec<u8>>, String> {
-    let text =
-        String::from_utf8(existing.to_vec()).map_err(|_| "info/exclude is not UTF-8".to_owned())?;
-    let mut outside: Vec<&str> = Vec::new();
-    let mut inside = false;
-    let mut had = false;
-    // User lines are kept byte for byte (CRLF included).
-    let body = text.strip_suffix('\n').unwrap_or(&text);
-    for line in body.split('\n').filter(|_| !text.is_empty()) {
-        let bare = line.strip_suffix('\r').unwrap_or(line);
-        if bare == EXCLUDE_BEGIN {
-            if inside {
-                return Err("info/exclude: nested agent-flow skill export block".into());
-            }
-            inside = true;
-            had = true;
-        } else if bare == EXCLUDE_END {
-            if !inside {
-                return Err(
-                    "info/exclude: skill export end marker without its begin marker".into(),
-                );
-            }
-            inside = false;
-        } else if !inside {
-            outside.push(line);
-        }
-    }
-    if inside {
-        return Err("info/exclude: the skill export block has no end marker (damaged)".into());
-    }
-    if !had && dirs.is_empty() {
-        return Ok(None);
-    }
-    let mut out = String::new();
-    for line in &outside {
-        out.push_str(line);
-        out.push('\n');
-    }
-    if !dirs.is_empty() {
-        out.push_str(EXCLUDE_BEGIN);
-        out.push('\n');
-        for dir in dirs {
-            out.push_str(&format!("/{dir}/\n"));
-        }
-        out.push_str(EXCLUDE_END);
-        out.push('\n');
-    }
-    let out = out.into_bytes();
-    Ok((out != existing).then_some(out))
 }
 
 // --- the verbs -------------------------------------------------------------------------------------
@@ -1325,43 +1255,4 @@ pub fn owned_dirs(common: &Path) -> BTreeSet<String> {
         .flatten()
         .filter_map(|r| r["path"].as_str().map(dir_of))
         .collect()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_exclude_block_is_ours_alone() {
-        let user = b"# mine\n*.log\n";
-        let dirs: BTreeSet<String> = [".claude/skills/a".to_owned()].into();
-        let with = exclude_with(user, &dirs).unwrap().unwrap();
-        assert_eq!(
-            String::from_utf8(with.clone()).unwrap(),
-            format!("# mine\n*.log\n{EXCLUDE_BEGIN}\n/.claude/skills/a/\n{EXCLUDE_END}\n")
-        );
-        assert_eq!(exclude_with(&with, &dirs).unwrap(), None);
-        assert_eq!(
-            exclude_with(&with, &BTreeSet::new()).unwrap().unwrap(),
-            user
-        );
-        assert_eq!(exclude_with(user, &BTreeSet::new()).unwrap(), None);
-        assert!(exclude_with(format!("{EXCLUDE_BEGIN}\n").as_bytes(), &dirs).is_err());
-        let crlf = b"a\r\nb\r\n";
-        let with = exclude_with(crlf, &dirs).unwrap().unwrap();
-        assert!(with.starts_with(crlf));
-        assert_eq!(
-            exclude_with(&with, &BTreeSet::new()).unwrap().unwrap(),
-            crlf
-        );
-    }
-
-    #[test]
-    fn export_directories_are_root_and_name() {
-        assert_eq!(dir_of(".claude/skills/a/SKILL.md"), ".claude/skills/a");
-        assert_eq!(
-            dir_of(".agents/skills/a/agents/openai.yaml"),
-            ".agents/skills/a"
-        );
-    }
 }
