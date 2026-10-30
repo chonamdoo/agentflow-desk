@@ -1163,10 +1163,14 @@ mod tests {
             &["apply", "--dry-run", "--dry-run"],
             &["remove"],
             &["remove", "x", "--force"],
-            &[],
         ] {
             assert!(parse(&words(bad)).is_err(), "{bad:?}");
         }
+        // `af skill` alone is the TTY picker (§32.x feat/1b-skill-sources).
+        assert_eq!(
+            parse(&[]),
+            Ok(Verb::Source(crate::skill_source::Verb::Pick))
+        );
     }
 
     #[test]
