@@ -173,6 +173,17 @@ def test_entry_skill_names_the_repeated_failure_data_block_and_stale_lock_rules(
     assert re.search(r"subagent", rules, re.I)
 
 
+def test_entry_skill_never_restarts_a_run_after_abort_unasked(repo: Path):
+    """원장 해당 없음 — 설계 §32.x `feat/1b-freeze-defaults` S8(§11 entry 스킬, G29 "중단"): C8은 `af abort` 뒤 사용자가 대화에서 새 run을 명시하기 전까지 `af start`(`--reuse-existing-worktree` 포함)를 부르지 않는다고 적는다(존재 검사; 행동은 C-mid)."""
+    rules = _rules(repo)
+    c8 = rules[rules.index("**C8 stop the run**"):rules.index("**C9 ")]
+    flat = " ".join(c8.split())
+    assert "af abort" in flat
+    assert re.search(r"After `af abort`, do not start or reuse a run \(`af start`, including "
+                     r"`--reuse-existing-worktree`\) until the user explicitly asks for a new run in the chat\.",
+                     flat), flat
+
+
 FRONTMATTER_FIXTURES = {
     "plain": "name: s\ndescription: Plain words here.\n",
     "single": "name: s\ndescription: 'It''s quoted: yes'\n",
