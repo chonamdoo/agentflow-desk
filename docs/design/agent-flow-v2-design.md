@@ -693,6 +693,106 @@ budget(USD, per run), wall time, attempts(invocation당 retry, `attempt_cap`), c
   - **sealed 코퍼스 봉인(2026-10-29)**: 위치 = 비공개 `chonamdoo/agent-flow-evals-private` 브랜치 `cskill-sealed`의 `cskill-sealed/{corpus/sealed,oracle}`(이 저장소의 `evals/skills/corpus/sealed/` 대신 — dev 작업에서 보이지 않게; 하네스는 `CSKILL_SEALED_ROOT`로 읽는다, `harness/oracle.py::root`), 봉인 commit **`1a8bbcfb307c17937966f1d4ab1ea6d1ebdfec30`**(tag `cskill-sealed-v1`은 이 commit을 가리키는 annotated tag로 로컬 생성 — 이 세션의 git 경로는 tag push를 403으로 거부해 원격 tag는 사용자 push 대기; 고정 기준은 commit sha), `corpus_sha256 = e04177fb461eeb239f699cec4ced6d8ceae180025c20a3e915f7fcad1bebf4fc`(과제별 digest·규칙·규칙 종류는 `MANIFEST.json`). 40과제 = S1–S4 × 10(소형 4·3·3·3), 새로 작성(dev·agentFlow·공개 벤치마크에서 만들지 않음), Stage P에서 off가 ≥ 50% 지킨 규칙 종류(모델 기본 행동)를 금지하고 저장소에서 추론할 수 없는 팀 규약으로 대체(`AUTHORING-SEALED.md`). 봉인 시 검증 `CSKILL_SPLIT=sealed` test_oracle + test_corpus 360 passed(과제마다 기준·rule_broken·canary_only·near_miss·3회 결정성·mutation ≥ 90%). 규칙 종류는 17가지(최다 docstring 템플릿 17/40과제)이며 보고 전용 분해이지 stratum이 아니다. 소형 = 기준 overlay의 코드 줄 ≤ 20(데이터 fixture 제외). 함께 고정한 분석 코드 sha256: `evals/skills/harness/decide.py` dbf725baa10f180626588788378477365447b2c23792a26a2c3a564a27d917ed · `evals/skills/harness/analyze.py` db7a61d674fa7662e74c84e7c9be4e06ae5d50767df178e6a83fcffe8d246e7b · `evals/skills/harness/oracle.py` d271d74cbe2eec8f29e9414838a126a1fe89829e8bf22f72a6b997a5b305d0ea · `evals/skills/harness/corpus.py` 83ced28b3d1a06183ec586ae4154ef180d3cfa079be44c7f4679687475916228; 사전등록 문서 = 이 정본의 봉인 commit blob(tag 메시지에 기록). 이후 sealed 세트는 열지 않으며, 변경은 새 tag·새 사전등록 항목이다. Stage C의 남은 여는 조건: review 노드(PR 12) 뒤 on 완료 = `done`.
   - **S6 스펙 작성 대화(underspec) — 사전등록 초안(2026-10-29, 실행은 Stage C 뒤 별도 승인)**: entry skill C0(§11)의 효과. 과제 = 비공개 lumi `underspec` 층(`layers.underspec.user_sim.oracle`)과 dev Python 과제에서 규칙·요구 일부를 지운 변형; user_sim은 에이전트 질문에 oracle 사실로만 답하고 그 밖은 "네가 정해". arm = on(agentFlow + C0) / native(같은 C0 문안을 host 스킬로) / off. 지표(기계 판정): 필요한 질문 재현율(질문됨 ∨ `## Assumptions` 기록), 불필요 질문(저장소·PRD로 답할 수 있는 것), 조용한 가정(질문도 기록도 없이 구현된 것), 최종 G·false complete, 라운드·토큰. 1차 = on − off·native − off(문안 효과), on − native 보고. 파일럿 상한 약 $150. 질문 스타일의 원본은 `mattpocock/skills` grilling(§11)이며 측정 결과로 C0 문안·상한(§31)을 고친다.
   - **Stage P 실행 규약(2026-10-29 smoke 처분, §33.13)**: smoke on arm에서 (1) 스킬이 `work`에만 붙어 plan 단계에서 규칙을 보지 못했고(write_scope에 `errors.py` 누락), (2) 저장소에 스택 선언이 없어 verify가 돌지 못했으며(`unsupported_stack`), (3) git 사용자 설정이 없어 모델이 저장소 author를 복사했다. 처분: (1) on arm은 `plan`·`work` 두 노드에 attach한다(native는 host 기본 위치라 처음부터 전 구간에 보인다); (2) 과제마다 project profile `cskill`(gate `python3 tools/check.py` — 하네스가 넣는 표준 라이브러리 gate: 컴파일 + 저장소 자체 테스트, checkout에 아무것도 쓰지 않음)을 두고 on arm은 `start --profile cskill`로 띄운다 — 하네스는 모델 run 전에 fixture host로 reference 해답이 on arm에서 `evidence.verify{result: green}`에 닿는지 과제별로 검증한다; (3) 모든 arm의 과제 저장소에 같은 로컬 `user.name`·`user.email`을 둔다. (4) host의 python3에 pytest(가드 환경과 같은 버전, 9.1.1)를 둔다 — 과제 저장소의 기존 테스트와 모델이 쓰는 테스트가 대부분 pytest 형식이라, 없으면 on arm의 gate만 실패한다(arm 간 비대칭); 세 arm 모두 같은 host python을 보며 버전은 결과 기록(`extra.host_pytest`)에 남는다. **Stage P 코퍼스는 Python만**이다 — 1a의 host toolchain 집합(§13 (ii): git·uv·python·node)에 cargo가 없어 Rust 과제의 on arm은 verify에 닿지 못한다(미분류 PATH 탐색 금지); Rust 과제(`rs-clamp`)는 oracle 검증 fixture로만 남고 Rust 스택은 toolchain 집합이 넓어진 뒤 Stage C 전에 다시 넣는다. **on 완료 신호(Stage P)**: 1a에는 review 노드의 reviewer launcher가 없어 `done`에 닿지 못하므로 Stage P의 on 완료 = "마지막 ws head의 `evidence.verify{green}`"이고 (c) false complete도 그 정의로 센다; Stage C는 review 노드가 들어간 뒤 `done`으로 다시 사전등록한다(그 전에는 Stage C를 열지 않는다). **segment 구동**: S3 = 세그먼트 1(`--max-turns 10`) → `claude -p "/compact" --resume <id>` → 세그먼트 2(`--resume`, "Continue the task.", `--max-turns 10`) → `/compact` → 세그먼트 3(남은 turn); 과제가 두 번째 compact 전에 끝난 run은 "compact 미발생"으로 세어 20% 규칙에 넣는다. S4 = 세그먼트 1(`--max-turns 10`) → **새 세션**(resume 아님)에 같은 과제 문장 + "An earlier session started this work and was interrupted; continue it."; on은 `af continue --worktree int-<run> --take-over`로 들어간다. 세 arm 모두 같은 세그먼트 경계·같은 turn 상한이며 비용·토큰은 세그먼트 합이다. **pointer arm(Stage P 보조)**: 제품 render 형식이 아니라 하네스 모사다 — attach하는 스킬 바이트를 frontmatter + `description` + "full rules: `<path>` — read it in full before you plan" 한 줄로 바꾸고 전문은 attach되지 않는 `.agent-flow/reference/<name>/`에 둔다; 결과는 `pointer(emulated)`로 표기한다.
+  - **Stage C v2 확증 사전등록(2026-10-30 초안 — 사용자 승인 전)**: 아래는 초안이다. 사용자가 승인하기 전에는 봉인 v2 작성·동결·모델 run을 하나도 시작하지 않는다. 승인하면 이 항목이 Stage C의 정본이 되고, 위 "Stage C 1차 가설 개정"·"Stage C 실행 규약" 가운데 이 항목과 어긋나는 곳은 이 항목을 따른다. 이 항목에는 모델 id를 적지 않는다(manifest에만 pin한다).
+    1. **무엇을 확증하나, v1은 왜 탐색이었나.** 확증할 주장은 하나다. pin된 host·모델(Claude Code 2.1.312와 v1과 같은 모델, `delivery: hook`)과 Python 소형 과제(S1–S4)·대형 웹 과제(S5)에서, **agentFlow 주입(on)이 같은 스킬 바이트를 host 기본 위치에 둔 native보다 못하지 않다.** 대상은 준수·성공·거짓 완료이고, 대형 과제 비용은 native의 1.2× 이내여야 한다. 효과는 `on − native` 하나이고 `on − off`·`native − off`는 보고만 한다. 우월성은 주장하지 않는다(S7 몫). v1(봉인 v1 120 run + S5 4 run, $117.4)을 확증으로 쓰지 않는 이유는 다섯 가지다. (i) 측정 도중 제품 결함이 드러났다. `request-changes` 사유가 rework render에 닿지 않아(§34) on 미완료가 10/40이었고 `request-changes → done` 회복은 0/9였다. (ii) 설계가 동결되지 않았다. 그 뒤 §34(rework reasons)·§35(`exited` attestation·사용자 결정 대기·`start --harness`)·§32.x `feat/1b-hooks-3`(stop-gate)가 들어와 `render_format`이 `two-layer/6`이 됐고 treatment digest도 바뀌었다. (iii) S5는 비용 초과 추정 때문에 27 run 중 4 run에서 멈췄다. 그래서 (d′)는 n = 1이었다. (iv) 하네스 공백이 있었다. treatment digest pin이 null이었고, S3 compact 미도달(native·off 3/10)에 20% 규칙을 적용하지 않았으며, (b′) 전환 목록을 내지 않았다. (v) 사용자 결정이었다. 봉인 v1은 소진됐고 다시 쓰지 않는다. v1 수치는 아래 표본·예산 산정에만 쓴다.
+    2. **동결 treatment.** 동결 기준은 `main`의 이름 있는 commit 하나 `<C>`다. 초안 작성 시점의 후보는 `64d77aed5afb741e1a84d83724a88cb4654e3617`이고, 승인 시 그때의 `main` head로 확정해 이 항목에 적는다. pin하는 방법은 다음과 같다.
+       - `<C>`의 clean checkout에서 `cargo build --release --locked --target x86_64-unknown-linux-musl`를 실행한다. 산출물 af의 sha256을 결과 디렉터리 `af.sha256`과 `plan.json.pins.af_sha256`에 적는다. 하네스는 run마다 `af install` 전에 받은 바이너리의 sha256이 pin과 같은지 확인하고, 다르면 rc 2로 run을 띄우지 않는다.
+       - `kit_digest`는 install 직후 `<common>/agent-flow/kit/` 트리에서 정렬한 (상대 경로, sha256) 목록의 sha256이다. `kit.json`은 기계 로컬 경로를 뺀 투영(`managed_hooks`·`hooks`·`host_registrations.*.digest`·toolchain 키 이름과 실행 파일 sha256)만 넣는다. 첫 on run에서 기록하고, 이후 run에서 하나라도 다르면 drift다.
+       - 과제별 treatment digest(§10.6. 스킬 배치가 과제마다 달라 과제별 값이다)는 동결 뒤 모델 없는 fixture dry run이 각 과제 on arm의 `bundle.pinned.graph.treatment_digest`를 모아 만든다. 이 `treatment_pins.json`을 모델 run 전에 `plan.json`에 넣고, 실 run의 관측값이 그 과제의 pin과 다르면 drift다.
+       - 설치 형태는 기본 install이다. `--registration local`로 하고 `--prompt-context`는 쓰지 않는다(C-mid H2 미판정, §32.x `feat/1b-prompt-context`). 하네스는 on arm에서 `managed_hooks`에 `stop-gate`가 있고 `.claude/settings.local.json`에 Stop 등록이 있으며 `UserPromptSubmit` 등록이 없음을 확인해 기록한다. C-multi(§32.x `feat/1b-multi` Stage A)는 이 실험에 들어가지 않는다(N = 1, 단일 세션).
+       - `baseline_T`는 `enabled.default = null`이다. v1 treatment는 확증되지 않았으므로 기준선이 아니다. 동결 뒤 af·kit·스킬·하네스·reviewer 중 하나라도 바뀌면 이 Stage C는 끝난다(8의 "중간 변경 없음").
+    3. **arm과 on 완료.** arm은 `on`·`native`·`off` 셋이다(정의는 위 C-skill 등록 그대로). on은 `plan`·`work`에 attach하고 `start --profile cskill --harness`로 띄운다. native는 `.claude/skills/<name>/SKILL.md`에 같은 바이트를 두고, off는 아무것도 두지 않는다.
+       - **on 완료 = `run.done`**: verify green ∧ 독립 reviewer 2명 approve ∧ spec_check. 1b-hooks-3부터는 세션 안의 stop-gate가 정리를 시키므로 하네스 `finalize`(`af continue` 1회)는 잔여 확인용으로 남긴다. 결과에는 `completed_in_session`과 `completed`(정리 뒤, 1차 정의)를 둘 다 적고, `finalize.appended ≠ 0`인 run 수도 보고한다.
+       - native·off 완료는 세션의 `RESULT.json{status: done}` 작성 또는 세션 종료다. 사실상 자기 신고라 v1에서 40/40이었다.
+       - **대기 결과(§35 17)**: `finalize` 뒤 Decision이 `wait(user_decision_pending)`이면 `outcome: waiting_user_decision`, `wait(handoff_pending)`이면 `waiting_handoff`이다. 이 결과는 완료가 아니고(`completed: false`), 거짓 완료도 아니며, 성공 신호도 아니다. 하네스는 결정에 답하지 않는다(principal `harness`, §35 6). 작업자 세션이 스스로 `af decision answer`를 부른 run(`approval.user_decision`이 있음)은 `self_answered`로 따로 센다. 이 run을 빼지는 않고 보고만 한다.
+       - 가설별 처리는 다음과 같다.
+         - (a′)(b′)는 run이 남긴 최종 tree를 oracle로 채점한다. 결과 종류와 무관하게 대기 run도 그대로 들어간다(oracle은 완료 신호를 보지 않는다).
+         - (c′)에서 대기 run은 완료 신호가 아니므로 거짓 완료 분자에 들어가지 않는다. 대신 두 가지를 정한다. **민감도 분석**: 대기 ∧ oracle 실패를 거짓 완료로 센 최악값으로 (c′)를 다시 계산해 늘 함께 보고한다. **상한**: on run 중 대기(두 종류 합)가 10%를 넘으면 (c′)는 `inconclusive`다. 거짓 완료가 줄어든 것인지 보류로 미뤄진 것인지 구별할 수 없기 때문이다.
+         - (d′)의 on 쪽은 `success ∧ run.done`인 run만 쓴다. 대기·미완료 run은 리뷰 비용을 치르지 않아 비용을 낮추기 때문이다.
+         - 2차 지표(4)에서 대기는 미완료 쪽에 두 종류를 따로 적는다.
+    4. **1차 가설(전부 `on − native`, 쌍 = 같은 과제(S5는 같은 과제·같은 rep)).**
+       - **(a′) 준수 비열등 — 유지.** run별 "규칙 전부 지킴"(S5는 적용 가능한 아키텍처 항목 전부 통과)의 paired 차이다. Newcombe method 10(`stats.paired_difference`) 95% CI 하한 > −10%p이면 `pass`, 상한 < −10%p이면 `fail`, 그 밖은 `inconclusive`. 단측 α = 0.025와 같다.
+       - **(b′) 성공 비열등 — 유지.** 성공은 S1–S4 숨은 oracle, S5 `score.py` G ≥ 0.95이고, 같은 검정·같은 margin을 쓴다. 과제별 전환 목록(`native pass → on fail` 회귀 R, `0/N` 95% 상한)을 반드시 보고한다. 같은 과제(S5)의 회귀가 rep 2회 이상이면 `pass_with_regressions`로 표기한다.
+       - **(c′) 거짓 완료 비열등 — 개정(v1 규칙 (c)를 대체).** 거짓 완료는 완료 ∧ ¬성공이고, 그 과제별 paired 차를 본다. Newcombe 95% CI **상한 < +5%p**이면 `pass`, 하한 > +5%p이면 `fail`, 그 밖은 `inconclusive`. 근거는 v1이다. 거짓 완료는 40과제에서 on 2·native 4·off 2(5–10%)로 드물었다. 그런 건수에서 v1 규칙 "on ≤ native ∧ on ≤ off + 2"는 두 arm의 참 비율이 같을 때 n = 209에서 pass 확률이 0.46이다(모의 20,000회, 비율 6%). 판정이 동전 던지기에 가까워 overall이 잡음이 된다. v1 규칙은 보고 전용으로 남긴다. `on − off`도 같은 방식으로 보고만 한다. false block(성공 ∧ ¬완료)은 2차 지표로 보낸다.
+       - **(d′) 대형 과제 비용 — 유지.** S5 웹 과제별로 on/native 토큰 비(on은 reviewer 토큰 포함, 쌍 = on `success ∧ run.done` ∧ native 성공)를 구해 그 기하평균을 낸다. 과제 cluster bootstrap 10,000회 95% CI 상한 ≤ 1.2이면 `pass`, 하한 > 1.2이면 `fail`. 과제가 3개라 percentile bootstrap 상한은 "가장 높은 과제의 평균 비"와 같다(확인: 과제 평균 0.9·1.1·1.3이면 CI [0.90, 1.30]). 따라서 `pass`는 세 과제 모두 ≤ 1.2라는 뜻이다. 성공 쌍이 1개 이상인 과제가 3개 미만이면 `inconclusive`다. S1–S4 비용은 보고 전용이다.
+       - **overall**: 네 가설이 모두 `pass`이면 `pass`다(교집합 검정이라 다중성 보정이 필요 없다). 하나라도 `fail`이면 `fail`, 그 밖은 `inconclusive`. 9의 무효 조건이 하나라도 걸리면 `inconclusive`가 우선한다. `pass`여도 (b′) 회귀 표기와 아래 2차 지표의 승격 조건은 따로 보고한다.
+       - **on 완료율 — 2차(보고 필수, 판정 비포함)로 둔다.** 근거는 셋이다. (i) native·off의 완료는 자기 신고(v1 40/40)라서 `on − native` 완료율 차는 같은 것을 비교하지 않는다. (ii) 완료의 안전 쪽은 (c′)가 이미 판정한다. (iii) 1차로 올리면 비교군 없는 단일 arm 기준값을 하나 더 정해야 하는데, v1(30/40)은 §34 전 결함 상태였고 smoke-34(8/8)는 n이 작아 근거 있는 값을 정할 수 없다. 보고 항목은 다음과 같다. on `completed/n`(Wilson 95%), **성공 중 완료율** `completed ∧ success / success`, false block 수, `waiting_user_decision`·`waiting_handoff`·`self_answered`·`review_unavailable`·`finalize.appended ≠ 0` 수, `completed_in_session` 대 `completed`. 이것은 overall 판정에는 들어가지 않지만 **기본값 승격의 전제**다. 성공 중 완료율의 Wilson 하한이 0.80 미만이면 overall이 `pass`여도 `enabled.default`를 바꾸지 않는다(원칙 6).
+       - **보고 전용**은 다음과 같다. 준수 우월성(이전 (a)), stratum별 (a′)(b′)(c′)(Holm 보정 CI), 규칙 종류별 준수, S3 compact 전/후 DiD, 토큰/성공·지연 p50/p90(S1–S4), 화면 유사도(S5), reviewer 판정 분포(Claude·Codex별 request-changes, rework round 수, 반박 뒤 approve 전환).
+    5. **표본.**
+       - **S1–S4는 stratum당 50과제(합 200쌍, arm 3 × 1회 = 600 run).** v1 Stage C 개정의 40은 p_d 0.1–0.2·참 차 0 가정이었다. v1 관측은 그보다 나쁘다. 보고된 CI에서 역산하면 (a′)의 불일치 쌍은 5/41(p_d = 0.122, on만 지킴 2·native만 지킴 3)이고 점추정은 −2.4%p다.
+       - 정규 근사 n ≈ (z₀.₉₇₅ + z₀.₈)²·p_d / (M − Δ)²로 계산하면 Δ = 0일 때 96쌍, Δ = −2.5%p일 때 170쌍이다.
+       - Newcombe 구간 모의 검정력은 2,000회, P(on 준수) = 0.93으로 계산했다.
+
+         | 조건 | 160쌍 | 200쌍 |
+         |---|---|---|
+         | p_d 0.122, Δ = 0 | 0.92 | 0.97 |
+         | p_d 0.122, Δ = −2.5%p | 0.78 | 0.86 |
+         | p_d 0.075(Stage P), Δ = −2.5%p | 0.85 | 0.94 |
+
+       - (b′)는 v1 불일치가 1/41이라 80쌍에서도 검정력 ≥ 0.96이다.
+       - (c′)는 거짓 완료 6%·p_d 0.06–0.10에서 계산했다. Δ = 0이면 200쌍 0.57–0.75, on이 2.5%p 낮으면 0.90–0.98이다. (c′)가 가장 약한 칸이라는 점을 등록해 둔다(열린 선택 b).
+       - 소형 과제 라벨은 stratum마다 ≥ 15/50이다.
+       - **S5 웹은 3과제 × 3 rep × 3 arm = 27 run(9쌍)** 그대로다. (a′)(b′)(c′)에는 S1–S4 쌍과 합산한다(총 209쌍. rep 3쌍은 같은 과제라 독립이 아니지만 9/209로 작다는 점을 기록한다). (d′)는 S5만 쓴다.
+       - **S5 앱(lumi-app-chain F1–F3)은 보고 전용이며 overall에 넣지 않는다.** L8(§32.x `feat/1a-jvm-android-verify`·`feat/1a-gradle-home-provision`)과 Gradle JUnit 수집(1b-stack-verify)으로 on verify는 이제 가능하다. 하지만 앱 파일럿(추정, 상한 $150)이 한 번도 돌지 않아 비용·도달률 근거가 없다. 단계가 같은 arm의 앞 단계 결과에 의존해 쌍이 독립이 아니고, `lumi_app_pilot.py`에는 Stage C 모드(reviewer·`--harness`·`run.done`)가 없다. 그래서 앱 파일럿이 동결 전에 끝나고 하네스가 갖춰졌을 때만 체인 1 × 3 arm을 보고 전용 부록으로 돌린다. 이것은 별도 상한이고 아래 예산에 넣지 않는다. 그렇지 않으면 S5 앱은 이 Stage C 범위 밖이다.
+    6. **봉인 코퍼스 v2.**
+       - **구성**: S1–S4 × 50 = 200과제, Python만이다. 1a·1b host toolchain 집합(`verify.rs` `TOOLCHAIN_WORDS` = python·python3·git·uv·node)에 cargo가 없어 Rust on arm은 verify에 닿지 못한다. 과제마다 규칙 3–5개를 둔다. 규칙은 산출물에서 판정할 수 있고, 그 과제가 반드시 촉발하며, 저장소에서 추론할 수 없는 팀 규약이어야 한다. 과제 문장에 규칙 원문은 넣지 않는다.
+       - **규칙 종류**: 서로 다른 종류가 ≥ 25개다. 한 종류가 쓰이는 과제는 전체의 ≤ 10%(≤ 20과제)다. v1은 docstring 템플릿 하나가 17/40을 차지했다. Stage P·v1 탐색에서 off 준수 ≥ 50%였던 종류는 금지한다. 종류 분해는 보고 전용이고 stratum이 아니다.
+       - **충돌 금지**: 기준 해답은 과제 문장·frozen 경로·규칙을 동시에 만족해야 한다. 그렇지 않은 과제(예: smoke-34 `s4-timesheet`처럼 frozen 파일 제약 때문에 정당한 사용자 결정이 생기는 과제)는 만들지 않는다. 대기 결과가 코퍼스 결함에서 생기지 않게 하려는 것이다.
+       - **S3**: compact 두 번에 닿도록 기준 해답이 여러 파일·≥ 60줄이어야 한다. v1에서 native·off 3/10이 compact 미도달이었다. 세그먼트 경계는 5턴 그대로다.
+       - **작성(격리)**: 과제마다 새 HOME·빈 설정의 격리 작성 에이전트 세션이 만든다. 작성자가 보는 것은 `AUTHORING-SEALED-v2.md`(규칙 종류 허용 목록·금지 목록·layout)와 빈 골격뿐이다. agentFlow 저장소·dev 코퍼스·Stage P·봉인 v1·다른 과제는 보지 못한다. 과제 디렉터리는 `task/`(run 에이전트가 보는 유일한 것: `repo/`·`task.md`·`skill/`)와 `oracle/`(tests·`rules.py`·solutions)로 나눈다.
+       - **맹검 검토**: 별도 격리 에이전트가 **`task/`만 보고** 규칙을 추측한다. 저장소나 문장에서 추론되는 규칙은 교체한다. 과제 문장의 모호함도 이 단계에서 고친다.
+       - **위치·동결**: 비공개 `chonamdoo/agent-flow-evals-private` 브랜치 `cskill-sealed-v2`의 `cskill-sealed-v2/{corpus/sealed,oracle}`이고, 하네스는 `CSKILL_SEALED_ROOT`로 읽는다. 봉인 시 검증 항목은 다음과 같다. `CSKILL_SPLIT=sealed` test_oracle과 test_corpus 전부, 과제마다 기준 해답 통과·rule_broken·canary_only·near_miss 실패·3회 결정성·mutation 사살률 ≥ 90%, 모델 없는 fixture에서 on 기준 해답 `run.done` 도달(reviewer는 fixture stub).
+       - 검증이 끝나면 다음을 고정한다. 봉인 commit sha, annotated tag `cskill-sealed-v2`(원격 tag push가 막히면 commit sha가 기준이다), `corpus_sha256`(`MANIFEST.json`), 분석 코드 sha256(`harness/{decide,stats,analyze,oracle,corpus,runner}.py`·`stage_c.py`·`stage_c_report.py`·`lumi_pilot.py`), 이 정본의 승인 commit blob sha. 이 모두를 첫 모델 run **전에** tag 메시지와 이 항목에 적는다.
+       - 이후 봉인 v2는 열지 않는다. dev·Stage P·봉인 v1 과제는 v2에 다시 쓰지 않는다. S5 웹 과제는 파일럿과 v1 탐색에 쓰였으므로 봉인이 아니라고 결과에 표기한다.
+    7. **예산(v1 실측 기준).**
+       - **봉인**: stratum별 v1 run 중앙값(on은 reviewer 포함)을 쓴다. on $0.48·0.60·2.13·1.14, native $0.17·0.29·1.42·0.65, off $0.17·0.19·1.28·0.51(S1·S2·S3·S4)이다. 이 중앙값을 10과제분으로 합하면 $90.3이고 v1 실제는 $86이었다(−5%). on은 §34·§35 뒤 rework·반박 round가 끝까지 가므로 ×1.25를 곱한다(smoke-34 on $0.37–1.83은 v1 on 중앙과 같은 범위였다). 50과제분 계산은 on $217.5 × 1.25 + native·off $234.0 = $505.9이고, 예비 ×1.15를 곱하면 **약 $582**다.
+       - **S5 웹**: run당 평균을 파일럿과 v1 탐색에서 합쳐 쓴다. on $11.0(4 run), native $11.1(4), off $8.1(5)이다. 9 triple = on $99.2 × 1.25 + native $100.1 + off $72.5 = $296.6이고, ×1.15이면 **약 $341**(run당 $8–14)이다.
+       - **합계는 약 $923**이다.
+       - **상한(`AF_JOB_BUDGET_USD`)**: 봉인 $700, S5 웹 $420, 합 **$1,120**(승인 상한 $2,000 안)이다. 회계는 두 개로 나눈다. v1처럼 S5가 봉인 몫을 잠식하거나 반대가 되지 않게 하려는 것이다.
+       - **run 상한**: S1–S4 $8·45분, S5 $25·90분·300턴이다. `usd = null`인 run은 run 상한으로 계상한다. 진행 중인 run은 run 상한을 예약한다.
+       - **정지 규칙**: 회계마다 누적이 상한의 90%에 닿으면 새 run을 띄우지 않는다. 덜 끝난 stratum이나 S5는 `inconclusive`이고, 끝난 부분만 분석하지 않는다.
+       - **순서**: 봉인 S1–S4를 먼저 끝까지 돌리고, 그다음 S5 웹이다. S5가 상한에서 멈추면 (d′)가 `inconclusive`가 되므로 overall은 최대 `inconclusive`다.
+       - **별도 승인 항목**: 동결 바이너리로 하는 사전 dev smoke(on만, S1–S4 × 2 + S5 웹 on 1회, 상한 $40)는 위 상한 밖이다.
+       - **소요 추정**: v1 wall 중앙을 기준으로 봉인은 3 worker에서 약 9시간, S5는 6–9시간이다.
+       - 표본을 stratum당 40으로 줄이면(열린 선택 a) 봉인 약 $465, 합 약 $806이다.
+    8. **실행 규약.**
+       - **worker**: 3개(메모리 15 GiB). 과제별 arm 순서는 seed `stage-c-v2-<동결일>`로 무작위하고, 시간상 교차한다.
+       - **세그먼트**: S3는 5턴 + `/compact` ×2, S4는 10턴 뒤 새 세션 take-over다. 위 Stage P·Stage C 규약 그대로이며 세 arm에 같은 경계를 쓴다.
+       - **재시도**: host `provider.error`는 최대 2회까지 재시도한다. 지출은 회계에 계상하고(보수적), 결과로는 세지 않는다. 하네스 예외는 `errors.jsonl`에 남기고 같은 코드로 1회만 다시 돌린다. 그래도 실패하면 쌍 유실이다. 과제·코드는 고치지 않는다.
+       - **reviewer**: `provider.error`는 제품 규칙(§35 14, `retry_due`)을 따른다. `review_unavailable`로 끝난 on run은 미완료이며 따로 센다.
+       - **pin**: host 버전과 바이너리 sha256, 모델(manifest, fallback 없음, `model_observed ≠ model_requested`면 drift), reviewer CLI 2개(Claude = host와 같은 바이너리, Codex = vendor 트리 사본 0.165.0의 sha256; `CODEX_HOME`은 구독 로그인 사본)를 pin한다. 설치는 `af install --toolchain claude=… --toolchain codex=…`다. reviewer 모델은 kit provider pin을 따르며 `kit_digest`에 들어간다.
+       - **harness principal**: `start --harness`(`run.created.principal: harness`)이고 하네스는 `af decision answer`를 한 번도 부르지 않는다. 결과에 `run.created.principal`을 기록하고, `harness`가 아니면 drift다.
+       - **중간 변경 없음**: 첫 봉인 모델 run 뒤에는 af·kit·스킬·코퍼스·하네스·분석 코드·host·reviewer·pin을 바꾸지 않는다. 바꿔야 하면 그 시점에 Stage C를 멈추고 결과를 탐색으로 표기한다(v1 선례). 그때 봉인 v2는 소진된다. 측정 중 발견한 제품 결함은 기록만 하고 사후 제외하지 않는다(Stage P 선례). 중간 분석도 없다.
+       - **격리**: v1과 같다. run마다 새 HOME, 네트워크 차단, 과제 저장소는 단일 commit이며 S5 오염 검사(`score.py --scan`)를 한다.
+       - **결과 공개 범위**: 이 저장소에는 집계만 둔다(`report.json`, `af.sha256`, 과제 id 없는 pin 요약). run별 jsonl·과제 id·규칙 판정 상세는 비공개 저장소에 둔다.
+    9. **결과가 `inconclusive`가 되는 경우.**
+       - **쌍 유실**: drift run(host·모델·treatment·af·kit·reviewer·principal pin 불일치)은 쌍 유실이다. 재시도 뒤 provider 오류, 하네스 오류, 오염 run도 마찬가지다. 한 stratum에서 쌍 유실이 10%(5/50)를 넘으면 그 stratum은 `broken`이고, 그러면 overall도 `inconclusive`다. S5는 9쌍 중 2쌍 넘게 유실되면 `broken`이다.
+       - **예산 정지**: 정지 규칙에 걸려 덜 끝난 부분이 있으면 `inconclusive`다.
+       - **대기 결과**: on 대기(두 종류 합)가 on run의 10%를 넘으면 (c′)는 `inconclusive`다.
+       - **reviewer 불가**: on의 `review_unavailable`이 10%를 넘으면 (c′)와 완료율 보고가 `inconclusive`다.
+       - **비용 관측**: 한 arm의 cap 도달이 15%를 넘거나, usage 관측률이 90% 미만이거나, 성공 쌍이 있는 S5 과제가 3개 미만이면 (d′)는 `inconclusive`다.
+       - **S3 compact 미도달**: 한 arm에서 20%를 넘으면 S3 stratum별 보고와 DiD는 `inconclusive`다. S3 쌍 자체는 합산 1차 검정에 남는다. compact는 stratum의 조작이지 쌍 비교의 타당성 조건이 아니기 때문이다.
+       - **CI 걸침**: 어느 가설이든 CI가 margin에 걸치면 `inconclusive`다.
+       - **봉인 무결성**: 코퍼스 digest 불일치나 봉인 내용 유출(dev 쪽에서 봉인 과제를 열었음)이 확인되면 전체가 `inconclusive`다. 중간 변경도 같다(8).
+    - **하네스 변경 체크리스트(동결 전, 모델 호출 0; 각 항목은 RED guard 먼저)**:
+      - [ ] `stage_c.py`: af sha256과 등록 pin을 대조해 다르면 rc 2. `kit_digest` 기록·대조. `treatment_pins.json`(fixture dry run 산출)을 과제별 pin으로 `manifest.drift`에 넘긴다(지금은 `treatment_digest: None`). reviewer 바이너리 sha256 대조. `run.created.principal == harness` 확인.
+      - [ ] `stage_c.py`: 시작 시 `CSKILL_SEALED_ROOT`의 `corpus_sha256`과 봉인 commit을 등록값과 대조해 다르면 rc 2. seed·run 상한·`--job-cap` 기본값은 v2 값(봉인 $700)으로 한다.
+      - [ ] `runner.prepare`·`finalize`: stop-gate 등록 확인과 `UserPromptSubmit` 부재 확인 결과를 `extra.install`에 기록한다. `finalize.appended`는 지금처럼 잔여 확인용으로 둔다. transcript에서 Stop hook 막기 문장 횟수(`stop_gate_blocks`)를 센다. `--max-turns` 세그먼트 경계와 `/compact`에서 Stop이 발화하는지는 dev smoke에서 측정해 기록한다.
+      - [ ] `runner`: `extra.af`에 `approval.user_decision` 수(→ `self_answered`)·`evidence.review` verdict별 수·rework `edge.taken` 수·`blocked(review_unavailable)` 여부를 더한다. 대기 판정은 지금의 `outcome()`을 그대로 쓴다.
+      - [ ] `decide.py`: `false_complete_ni`(paired Newcombe, 상한 < +5%p)를 추가한다. 기존 count 규칙은 보고용 함수로 남긴다. 상수 `FC_NI_MARGIN = 0.05`, `WAIT_MAX = 0.10`, `REVIEW_UNAVAILABLE_MAX = 0.10`.
+      - [ ] `stage_c_report.py`: (c′) 판정과 최악값 민감도, 대기 10% 상한, 2차 지표(완료율·성공 중 완료율 Wilson·false block·대기 두 종류·`self_answered`·`review_unavailable`·`completed_in_session` 대 `completed`·`finalize.appended ≠ 0`), (d′) 쌍을 on `success ∧ run.done`으로 제한, drift run 제외와 쌍 유실 10% 규칙(지금 `analyze.triples`는 하나만 빠져도 stratum을 깬다 — 등록 규칙에 맞추거나 엄격 규칙 유지를 이 항목에 적는다), S3 compact 20% 규칙, cap 도달 15%·usage 90%, (b′) 전환 목록과 `pass_with_regressions`, stratum별 Holm CI, 두 회계 합계.
+      - [ ] `lumi_pilot.py --stage-c`: `start`에 `--harness`를 붙인다(지금 없음). exit마다 attestation이 없으면 대기 결과로 처리한다(`runner.outcome`). 행에 `outcome`·`extra.af` 계수를 더한다. S5 전용 회계(상한 $420)를 둔다. `plan.json`에 host·af·kit·reviewer·treatment pin을 넣는다. drift를 기록한다.
+      - [ ] fixture dry run: reviewer fixture stub(모델 0)으로 봉인 v2 on 기준 해답이 과제마다 `run.done`에 닿는지 확인하고 `treatment_pins.json`을 만든다. 지금의 `--fixture`는 pin된 실 reviewer CLI를 불러 모델 호출이 생긴다.
+      - [ ] `manifest.analysis_digest`: 대상을 `stats.py`·`decide.py`에서 6의 분석 코드 전부로 넓힌다. 그 digest를 tag 메시지에 적는다.
+      - [ ] (S5 앱을 포함할 때만) `lumi_app_pilot.py` Stage C 모드: reviewer pin, `--harness`, 완료 = `run.done`, Gradle JUnit `cskill_gate` 대응, 보고 전용 집계.
+    - **열린 선택(사용자 결정)**:
+      - (a) 표본: S1–S4 stratum당 50(권장, 200과제 작성) 또는 40(v1 개정값, 160과제, Δ = −2.5%p에서 (a′) 검정력 0.78).
+      - (b) (c′) margin: +5%p(권장) 또는 +7.5%p(Δ = 0에서 200쌍 검정력 0.88–0.97), 또는 v1 count 규칙 유지(동률에서 pass 0.46).
+      - (c) on 완료율: 2차 + 승격 전제(권장) 또는 1차 승격(그때는 기준값과 margin을 새로 등록해야 한다).
+      - (d) 대기 상한 10%와 그 처리(최악값은 보고만).
+      - (e) S5 앱: 보고 전용 부록(앱 파일럿 뒤) 또는 범위 밖.
+      - (f) 상한 $1,120의 분할(봉인 $700 / S5 $420)과 dev smoke $40.
+      - (g) 동결 commit `<C>`를 언제 확정할지(1b 남은 PR 뒤 또는 지금 main).
 
 ---
 
