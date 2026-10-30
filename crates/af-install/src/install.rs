@@ -2355,7 +2355,7 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
     if opts.prompt_context {
         out.say(
             "prompt-context: registered (unmeasured — C-mid H2 undecided; not a default, dropped by an install without --prompt-context)"
-                .to_owned(),
+                ,
         );
     }
     if let Some(prev) = &previous

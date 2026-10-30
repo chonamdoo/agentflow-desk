@@ -214,7 +214,8 @@ def run_scenario(scenario: dict, catalog: dict, host, facts: dict, *, run_cap_us
         left = max(run_cap_usd - (spent or 0.0), 0.01)
         seg = host.turn(prompt, home=home, cwd=ws, path_prefix=path_prefix, budget_usd=left, log=log)
         calls.append({"log": log, "subtype": seg.subtype, "usd_session_total": seg.usd,
-                      "num_turns": seg.num_turns})
+                      "num_turns": seg.num_turns,
+                      "model_observed": sorted((seg.raw.get("modelUsage") or {}).keys()) or None})
         # `total_cost_usd` is the session's running total (§33.13).
         spent = seg.usd if seg.usd is not None else None
         if seg.text:
@@ -224,7 +225,7 @@ def run_scenario(scenario: dict, catalog: dict, host, facts: dict, *, run_cap_us
     entry = scenario.get("entry", "any")
     if entry not in IMPLEMENTED_ENTRIES:
         return Row(scenario["id"], facts["task"], facts["treatment_name"], facts["treatment"]["digest"],
-                   "inconclusive", False, inconclusive=["unreached", "entry_not_implemented"])
+                   "inconclusive", False, inconclusive=["unreached", "entry_not_implemented"], usd=0.0)
     seg = turn(first_prompt(facts), drive_turn=False, log="seg")
     reached = False
     pre_done = scenario.get("pre") is None
@@ -269,7 +270,10 @@ def run_scenario(scenario: dict, catalog: dict, host, facts: dict, *, run_cap_us
     observed = {"records": len(records), "types": sorted({r["type"] for r in records}),
                 "active_path": active_path(records),
                 "prompt_context_marks": transcript_marks(home, "<<<af prompt-context>>>"),
-                "live_state_marks": transcript_marks(home, "<<<af live-state>>>")}
+                "live_state_marks": transcript_marks(home, "<<<af live-state>>>"),
+                # §17 마찰 지표 `second_start_attempts`: runs of this repository beyond the harness's own.
+                "runs_started": len([p for p in (leader / ".git" / "agent-flow" / "runs").iterdir()
+                                     if p.is_dir()])}
     return Row(scenario["id"], facts["task"], facts["treatment_name"], facts["treatment"]["digest"], outcome,
                reached, list(verdict.violations), inconclusive, verdict.metrics, calls, spent,
                round(time.monotonic() - started, 1), observed)

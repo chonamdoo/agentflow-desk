@@ -1,3 +1,4 @@
 # summary
 
-`summarize(results)` reports how a test run went.
+The test-summary endpoint answers with the dict `summarize(results)` returns
+(its response body).
