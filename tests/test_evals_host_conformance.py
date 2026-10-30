@@ -109,20 +109,24 @@ def test_capture_redacts_paths_ids_and_models_into_fixture_shape(tmp_path: Path)
     raw = {"session_id": "3f2b9a64-real-session", "transcript_path": f"{tmp_path}/home/.claude/projects/x/3f2b.jsonl",
            "cwd": str(ws), "hook_event_name": "PostToolUse", "tool_name": "Bash", "model": "some-model-id",
            "tool_input": {"command": f"cd {ws} && echo af-conformance-probe"},
-           "tool_response": {"stdout": "af-conformance-probe\n", "stderr": "", "interrupted": False}}
+           "prompt_id": "5200-real-prompt",
+           "tool_response": {"stdout": "status_json: run 0193-run in int-0193-run\n", "stderr": "",
+                             "interrupted": False}}
     src = tmp_path / "raw.json"
     src.write_text(json.dumps(raw))
     result = _harness(tmp_path, "redact", "--raw", str(src), "--leader", str(leader), "--ws", str(ws),
-                      "--session", "3f2b9a64-real-session", "--home", str(tmp_path / "home"))
+                      "--session", "3f2b9a64-real-session", "--home", str(tmp_path / "home"), "--run", "0193-run")
     assert result.returncode == 0, result.stderr
     out = json.loads(result.stdout)
     text = json.dumps(out)
-    for secret in (str(tmp_path), "3f2b9a64-real-session", "some-model-id"):
+    for secret in (str(tmp_path), "3f2b9a64-real-session", "some-model-id", "0193-run", "5200-real-prompt"):
         assert secret not in text
     payload = out["payload"]
     assert payload["cwd"] == "${CWD}" and payload["session_id"] == "${SESSION}"
     assert payload["tool_input"]["command"] == "cd ${WS_PATH} && echo af-conformance-probe"
-    assert payload["transcript_path"] == "${HOME}/.claude/projects/x/3f2b.jsonl" and payload["model"] == "${MODEL}"
+    assert payload["transcript_path"] == "${HOME}/.claude/projects/conformance/3f2b.jsonl"
+    assert payload["model"] == "${MODEL}" and payload["prompt_id"] == "${PROMPT_ID}"
+    assert payload["tool_response"]["stdout"] == "status_json: run ${RUN} in ${WS}\n"
     assert out["event"] == "PostToolUse"
 
 

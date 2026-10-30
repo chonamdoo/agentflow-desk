@@ -343,6 +343,9 @@ def projection(records: list[dict], rows: list[dict], *, root: Path, run: str,
         kind = r["type"]
         if kind == "run.created":
             payload.pop("host_compat", None)
+        if kind == "ws.allocated":
+            # §32.x feat/1b-multi 2: the registered hosts' files (a host column).
+            payload.pop("host_registrations", None)
         if kind == "worker.started":
             for k in WORKER_HOST_FIELDS:
                 payload.pop(k, None)

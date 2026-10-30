@@ -407,8 +407,11 @@ pub struct WsAllocated {
     pub path: String,
     pub branch: String,
     pub base_oid: String,
+    /// §32.x feat/1b-multi 2 (U2 (4), P17): each registered host's file and
+    /// whether `start` copied it into the int ws (`null` = no host or an
+    /// adopted checkout; earlier writers only wrote `null`).
     #[serde(default)]
-    pub host_registrations: Option<Map<String>>,
+    pub host_registrations: Option<Map<WsHostRegistration>>,
     /// v2.10.10: the git registration identity of the int ws checkout
     /// (`<common>/worktrees/<entry>` dev/ino) — the claim projects it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -425,6 +428,28 @@ pub struct WsIdentity {
     /// inode number reused by a re-created entry is still a new checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub btime_ns: Option<u64>,
+}
+
+/// One host row of `ws.allocated.host_registrations` (§32.x feat/1b-multi 2).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct WsHostRegistration {
+    pub file: String,
+    /// The copied bytes' sha256 (`copied`), the recorded projection digest
+    /// (`none`) or `null` (`skipped`).
+    pub digest: Option<String>,
+    pub carry: RegistrationCarry,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistrationCarry {
+    /// A `repo_root` registration: the host reads the leader's file.
+    None,
+    /// A `cwd` registration copied byte-for-byte into the int ws.
+    Copied,
+    /// A `cwd` registration that could not be copied safely.
+    Skipped,
 }
 
 /// v2.10.10 `bundle.observed`: the state of a run's bundle copy.
@@ -1616,6 +1641,11 @@ pub enum LeaderFfSkipReason {
     OtherRunCommits,
     /// The `update-ref` old-OID CAS lost.
     CasLost,
+    /// The leader HEAD is no branch (§32.x feat/1b-multi 3).
+    DetachedHead,
+    /// The leader's index or working tree could not follow without touching
+    /// the user's bytes; the ref was moved back (§32.x feat/1b-multi 3).
+    LeaderDirty,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

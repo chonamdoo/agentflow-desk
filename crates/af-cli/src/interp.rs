@@ -1313,6 +1313,8 @@ fn dir_path(root: &Path, rel: &str) -> std::path::PathBuf {
 pub struct Driven {
     pub render: Option<Value>,
     pub edges: usize,
+    /// `observed.leader_ff` of the done transition (§32.x feat/1b-multi 3).
+    pub leader_ff: Option<String>,
 }
 
 /// An automatic attempt rotation keeps the bound owner (INV-7, v2.10.14
@@ -1480,6 +1482,20 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     ))?;
                 }
                 confirm_host_calls(l, root, true)?;
+                // §7.4 `leader_ff: on_done` — under this lock, before the
+                // terminal record (a record after `run.done` would un-end it).
+                let ff = crate::leader_ff::attempt(l.records(), root, run, &sha);
+                if let crate::leader_ff::Outcome::Skipped(reason) = ff
+                    && !in_open_tail(l.records(), |p| matches!(p, Payload::LeaderFfSkipped(_)))
+                {
+                    l.push(rec(
+                        "leader_ff.skipped",
+                        json!({"reason": reason}),
+                        None,
+                        None,
+                    ))?;
+                }
+                out.leader_ff = ff.observed();
                 l.push(rec("run.done", json!({"sha": sha}), None, None))?;
                 break;
             }

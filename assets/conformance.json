@@ -3,7 +3,7 @@
  "projection_schema": 1,
  "hosts": {
   "claude": {
-   "adapter_digest": "a7c1b25f392f78bde9018a0d5bcd376a1d5877fe55ceddfe426ee77005eb4b38",
+   "adapter_digest": "8e10fdf937d68892424a31aad8c3cbee33525e57ed808536133c2c15b96fd5f4",
    "fixtures_digest": "2cc55b6dea754454765d5bb242fa591f58e9fab83ac981a4bd2efef87b3467ed",
    "delta": [],
    "checks": {

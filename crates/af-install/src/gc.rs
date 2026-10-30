@@ -9,6 +9,9 @@
 //! projection reads it. Active runs (the durable judgement of install),
 //! runs whose ledger cannot be verified and runs with a replaced path are
 //! never touched; nothing else is removed. The default is a dry run.
+//! An active run's superseded binding lines (earlier attempts) are counted
+//! and kept, and lifecycle receipts are never stored (design §32.x
+//! `feat/1b-multi` 4).
 //!
 //! Each collected item is one unlink re-proved under the lock, so a crash
 //! anywhere leaves either the log or not: the next `gc --apply` converges
@@ -69,6 +72,31 @@ fn ended(common: &Path, run: &str) -> Option<String> {
     (kind == "run.done" || kind == "run.aborted").then_some(kind)
 }
 
+/// The binding lines of an active run whose attempt is not the latest
+/// reserved one (design §32.x `feat/1b-multi` 4: the `.superseded` bindings
+/// of U1 — reported, never collected: owner, carried owner, host usage and
+/// the spool's session set still read them). `None` = not countable.
+fn superseded_lines(common: &Path, run: &str) -> Option<usize> {
+    let dir = common.join("agent-flow").join("runs").join(run);
+    let ledger = fsutil::read_regular(&dir.join("ledger.jsonl")).ok()??;
+    let read = af_core::read(&ledger, run);
+    if read.error.is_some() {
+        return None;
+    }
+    let latest = af_boundary::binding::latest_attempt(&read.ledger.records).attempt;
+    let log = fsutil::read_regular(&dir.join(af_boundary::binding::LOG)).ok()??;
+    Some(
+        log.split(|b| *b == b'\n')
+            .filter_map(|line| serde_json::from_slice::<serde_json::Value>(line).ok())
+            .filter(|v| {
+                v.get("attempt")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|a| a < latest)
+            })
+            .count(),
+    )
+}
+
 /// Run one gc from `cwd`. `lock` takes the ledger lock of a run (held
 /// while the returned guard lives).
 pub fn gc<G>(cwd: &Path, apply: bool, lock: impl Fn(&Path, &str) -> io::Result<G>) -> Outcome {
@@ -109,6 +137,21 @@ pub fn gc<G>(cwd: &Path, apply: bool, lock: impl Fn(&Path, &str) -> io::Result<G
     for run in &runs {
         if run.active() {
             out.say(format!("kept: run {} (active)", run.run));
+            if run.replaced.is_none()
+                && let Some(n) = superseded_lines(&common, &run.run)
+                && n > 0
+            {
+                out.say(format!(
+                    "kept: {} (run {} active: {n} superseded binding lines of earlier attempts — the run still reads them)",
+                    common
+                        .join("agent-flow")
+                        .join("runs")
+                        .join(&run.run)
+                        .join(af_boundary::binding::LOG)
+                        .display(),
+                    run.run
+                ));
+            }
             continue;
         }
         if run.damaged || run.tail.is_none() {
@@ -177,6 +220,8 @@ pub fn gc<G>(cwd: &Path, apply: bool, lock: impl Fn(&Path, &str) -> io::Result<G
             Err(e) => out.say(format!("kept: {} ({e})", shown.display())),
         }
     }
+    // Lifecycle receipts (#327) are never stored: nothing to collect.
+    out.say("receipts: none stored (lifecycle receipts live only in the tool output)");
     out.say(if apply {
         format!("gc: removed {collected} binding log(s) of ended runs")
     } else {

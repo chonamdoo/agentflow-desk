@@ -23,6 +23,9 @@ pub mod cap {
     pub const POST_TOOL_FAILURE_EVENT: &str = "post_tool_failure_event";
     pub const SUBAGENT_START_EVENT: &str = "subagent_start_event";
     pub const LOCAL_REGISTRATION_FILE: &str = "local_registration_file";
+    /// U2 (6): a tracked shared file may hold a portable registration
+    /// (`install --registration shared`, design §32.x `feat/1b-multi` 1).
+    pub const PORTABLE_REGISTRATION: &str = "portable_registration";
     pub const SESSION_ID: &str = "session_id";
     /// The PostToolUse payload carries the tool's stdout (its known-prefix
     /// lines) — what a binding is read from (§33.8 (1), #291).
@@ -265,6 +268,7 @@ fn decl(host: Host) -> Decl {
                 POST_TOOL_FAILURE_EVENT,
                 SUBAGENT_START_EVENT,
                 LOCAL_REGISTRATION_FILE,
+                PORTABLE_REGISTRATION,
                 SESSION_ID,
                 POST_TOOL_OUTPUT,
                 TRANSCRIPT_USAGE,
@@ -272,14 +276,26 @@ fn decl(host: Host) -> Decl {
                 HEADLESS,
                 REVIEWER_ISOLATION,
             ],
-            registration: vec![Registration {
-                file: ".claude/settings.local.json",
-                form: RegistrationForm::MachineLocal,
-                scope: RegistrationScope::RepoRoot,
-                local_only: true,
-                exclude_needed: false,
-                skill_links: Vec::new(),
-            }],
+            registration: vec![
+                Registration {
+                    file: ".claude/settings.local.json",
+                    form: RegistrationForm::MachineLocal,
+                    scope: RegistrationScope::RepoRoot,
+                    local_only: true,
+                    exclude_needed: false,
+                    skill_links: Vec::new(),
+                },
+                // The opt-in portable form: `"$CLAUDE_PROJECT_DIR"/.agent-flow/bin/af`
+                // entries in the tracked shared file (U2 (6)).
+                Registration {
+                    file: ".claude/settings.json",
+                    form: RegistrationForm::Portable,
+                    scope: RegistrationScope::RepoRoot,
+                    local_only: false,
+                    exclude_needed: false,
+                    skill_links: Vec::new(),
+                },
+            ],
             events: Events {
                 // install: the five 1a hooks on these three events plus 1b
                 // `session-render` on SessionStart (§33.10) and

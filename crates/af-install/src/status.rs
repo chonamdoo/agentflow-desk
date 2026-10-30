@@ -28,16 +28,31 @@ pub fn moved(from: &Path) -> String {
 /// §32.x `feat/1b-codex-omp-adapters`: one rule for the three hosts —
 /// Claude and Codex compare their managed entries, OMP and Pi the bytes of
 /// the generated extension). `Err` = the file is missing or unreadable.
+/// A Claude row is read in the form it records (§32.x `feat/1b-multi` 1:
+/// `registration: "shared"` = the portable entries of `.claude/settings.json`).
 pub fn current_projection(
     host: &str,
     leader: &Path,
     binary: &Path,
 ) -> Result<(&'static str, Vec<Value>), String> {
+    current_projection_as(host, false, leader, binary)
+}
+
+fn read_json(leader: &Path, file: &str) -> Option<Value> {
+    crate::fsutil::read_regular(&leader.join(file))
+        .ok()
+        .flatten()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+}
+
+fn current_projection_as(
+    host: &str,
+    shared: bool,
+    leader: &Path,
+    binary: &Path,
+) -> Result<(&'static str, Vec<Value>), String> {
     let json = |spec: &'static claude::Spec| {
-        let value = crate::fsutil::read_regular(&leader.join(spec.file))
-            .ok()
-            .flatten()
-            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        let value = read_json(leader, spec.file)
             .ok_or_else(|| format!("{} is missing or not JSON", spec.file))?;
         Ok((
             spec.file,
@@ -45,6 +60,7 @@ pub fn current_projection(
         ))
     };
     match host {
+        "claude" if shared => json(&claude::CLAUDE_SHARED),
         "claude" => json(&claude::CLAUDE),
         "codex" => json(&claude::CODEX),
         "omp" | "pi" => {
@@ -56,6 +72,28 @@ pub fn current_projection(
             Ok((file, extension::projection(file, Some(&bytes))))
         }
         other => Err(format!("unknown host registration {other:?}")),
+    }
+}
+
+/// Whether a kit.json host row records the shared (portable) form.
+pub fn is_shared(reg: &Value) -> bool {
+    reg.get("registration").and_then(Value::as_str) == Some("shared")
+}
+
+/// The portable entries' post-substitution check (§32.x `feat/1b-multi` 1,
+/// multi r1 §8): the leader link `.agent-flow/bin/af` must resolve to the
+/// installed binary's inode — a byte-identical copy or another file is not it.
+pub fn portable_link_problem(leader: &Path, binary: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let link = leader.join(claude::PORTABLE_LINK);
+    let resolved = std::fs::metadata(&link);
+    let installed = std::fs::metadata(binary);
+    match (resolved, installed) {
+        (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino() => None,
+        _ => Some(format!(
+            "{}: does not resolve to the installed binary (portable registration)",
+            claude::PORTABLE_LINK
+        )),
     }
 }
 
@@ -78,13 +116,18 @@ pub fn hook_integrity(layout: &Layout, record: &KitRecord) -> Vec<String> {
 }
 
 /// One host registration against its record — the single rule every host
-/// shares (#295; also `doctor`'s verifier). Empty = it matches.
+/// shares (#295; also `doctor`'s verifier). Empty = it matches. A Claude
+/// row also checks that the other Claude file holds no managed entry (one
+/// file per clone — two would run every hook twice) and, when shared, that
+/// the portable link resolves to the installed inode.
 pub fn registration_problems(host: &str, layout: &Layout, record: &KitRecord) -> Vec<String> {
     let Some(reg) = record.value["host_registrations"].get(host) else {
         return vec![format!("kit.json has no {host} registration record")];
     };
+    let shared = host == "claude" && is_shared(reg);
     let recorded = reg.get("digest").and_then(Value::as_str).unwrap_or("");
-    match current_projection(host, &layout.leader, &record.binary_path()) {
+    let binary = record.binary_path();
+    let mut problems = match current_projection_as(host, shared, &layout.leader, &binary) {
         Err(e) => vec![e],
         Ok((file, projection)) if claude::projection_digest(&projection) != recorded => {
             vec![format!(
@@ -92,7 +135,36 @@ pub fn registration_problems(host: &str, layout: &Layout, record: &KitRecord) ->
             )]
         }
         Ok(_) => Vec::new(),
+    };
+    if host == "claude" {
+        let other = if shared {
+            &claude::CLAUDE
+        } else {
+            &claude::CLAUDE_SHARED
+        };
+        if let Some(value) = read_json(&layout.leader, other.file)
+            && !claude::managed_projection_for(other, &value, &binary).is_empty()
+        {
+            problems.push(format!(
+                "{}: also holds managed agent-flow hooks (the clone's Claude registration is {}) — every hook would run twice; run `af install` to repair",
+                other.file,
+                if shared { claude::SHARED_SETTINGS } else { claude::SETTINGS }
+            ));
+        }
+        if shared && let Some(problem) = portable_link_problem(&layout.leader, &binary) {
+            problems.push(problem);
+        }
     }
+    problems
+}
+
+/// The managed projection of the recorded Claude registration as it is now
+/// (the form kit.json records); `None` without a Claude row or file.
+pub fn claude_projection_now(leader: &Path, record: &KitRecord) -> Option<Vec<Value>> {
+    let reg = record.value["host_registrations"].get("claude")?;
+    current_projection_as("claude", is_shared(reg), leader, &record.binary_path())
+        .ok()
+        .map(|(_, p)| p)
 }
 
 pub fn report(cwd: &Path, env: &state_root::Env) -> Result<Value, String> {
@@ -277,5 +349,29 @@ fn recovery(
             }
             out
         }
+    }
+}
+
+#[cfg(test)]
+mod portable_tests {
+    use super::*;
+
+    /// §32.x feat/1b-multi 1: the portable link resolves to the installed
+    /// inode — a byte-identical copy, another file or no link is not it.
+    #[test]
+    fn the_portable_link_must_resolve_to_the_installed_inode() {
+        let dir = std::env::temp_dir().join(format!("af-portable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".agent-flow/bin")).unwrap();
+        let binary = dir.join("kit-af");
+        std::fs::write(&binary, b"af").unwrap();
+        let link = dir.join(claude::PORTABLE_LINK);
+        assert!(portable_link_problem(&dir, &binary).is_some(), "no link");
+        std::os::unix::fs::symlink(&binary, &link).unwrap();
+        assert_eq!(portable_link_problem(&dir, &binary), None);
+        std::fs::remove_file(&link).unwrap();
+        std::fs::write(&link, b"af").unwrap();
+        assert!(portable_link_problem(&dir, &binary).is_some(), "a copy");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -27,7 +27,7 @@ def test_cwd_scope_registrations_are_carried_into_the_int_ws_and_recorded(af_bin
     ws = sh.ws_of(body)
     for rel in (CODEX, OMP):
         assert (ws / rel).read_bytes() == (rp.leader / rel).read_bytes(), rel
-    regs = sh.one(rp, body["run"], "ws.allocated")["payload"]["host_registrations"]
+    regs = sh.one(rp, body["run"], "ws.allocated")["host_registrations"]
     kit = ih.kit_json(rp.leader)["host_registrations"]
     assert regs["claude"] == {"file": ".claude/settings.local.json", "digest": kit["claude"]["digest"],
                               "carry": "none"}
@@ -56,7 +56,7 @@ def test_installs_without_hosts_and_adopted_checkouts_get_no_carry(af_bin: Path,
     ci.mkdir()
     rp = sh.setup(af_bin, ci, install_args=("--ci",))
     body, started = sh.ok_start(rp)
-    assert sh.one(rp, body["run"], "ws.allocated")["payload"]["host_registrations"] is None
+    assert sh.one(rp, body["run"], "ws.allocated")["host_registrations"] is None
     assert "host_notes" not in sh.report(started)["setup"]
 
     ad = tmp_path / "adopt"
@@ -66,4 +66,4 @@ def test_installs_without_hosts_and_adopted_checkouts_get_no_carry(af_bin: Path,
     rp2.git("worktree", "add", "-q", "-b", "feature", str(wt))
     body2, _ = sh.ok_start(rp2, "--reuse-existing-worktree", cwd=wt)
     assert not (wt / CODEX).exists()
-    assert sh.one(rp2, body2["run"], "ws.allocated")["payload"]["host_registrations"] is None
+    assert sh.one(rp2, body2["run"], "ws.allocated")["host_registrations"] is None

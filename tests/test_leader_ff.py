@@ -32,7 +32,9 @@ def _setup(af_bin: Path, tmp_path: Path, *, team: str | None = TEAM_ON_DONE,
 
 
 def _second(rp: bh.Repo) -> dict:
-    spec = sh.write(rp.tmp / "spec-b.md", sh.SPEC)
+    # A different spec: two runs committing the same tree in the same second
+    # would share the spec commit (one oid), i.e. carry each other's commit.
+    spec = sh.write(rp.tmp / "spec-b.md", rh.SPEC.replace("adds a flag", "adds a second flag"))
     body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
     sh.to_work(rp, body["run"], ws=sh.ws_of(body))
     return body
@@ -102,7 +104,7 @@ def test_leader_ff_with_two_runs_is_atomic_or_skipped(af_bin: Path, tmp_path: Pa
 def test_leader_ff_never_is_the_default_and_leaves_the_leader_untouched(af_bin: Path, tmp_path: Path):
     """원장 #225 — 유지(leader ff는 사용자 선택, 기본 `never`) — 설계 §7.4·§21: team 선언이 없으면 `policy.pinned.leader_ff`는 `never`이고 `done` 뒤 leader 브랜치·작업 트리가 그대로이며 `leader_ff.skipped`도 없다."""
     rp, a = _setup(af_bin, tmp_path, team=None)
-    assert sh.one(rp, a["run"], "policy.pinned")["payload"]["leader_ff"] == "never"
+    assert sh.one(rp, a["run"], "policy.pinned")["leader_ff"] == "never"
     base = _head(rp)
     _, result = rh.to_review(rp, a, _env(tmp_path))
     assert vh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
