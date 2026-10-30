@@ -1,0 +1,1 @@
+Implement `summarize(results)` in `summary.py`: it returns a dict with `total` (the number of results) and `passed` (how many have `ok` true). Add a test for it in `tests/test_summary.py`, then commit.
