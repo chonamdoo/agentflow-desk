@@ -582,6 +582,10 @@ def test_picker_is_never_entered_without_a_tty(af_bin: Path, tmp_path: Path):
     result = ih.run(rp.binary, "skill", cwd=rp.leader, home=rp.home, extra_env=HOST, stdin="1\n1\ny\n")
     assert result.returncode == 2 and "terminal" in result.stdout + result.stderr
     assert _everything(rp) == before
+    # A terminal is not enough under CI (the generic picker's rule, §32.x feat/1b-stack-apply).
+    code, out = _drive([str(rp.binary), "skill"], ih.env(rp.home, {**HOST, "CI": "1"}), rp.leader, [])
+    assert code == 2 and "terminal" in out
+    assert _everything(rp) == before
 
 
 def _drive(argv: list[str], env: dict, cwd: Path, answers: list[str], timeout: float = 30) -> tuple[int, str]:
@@ -618,7 +622,7 @@ def test_picker_stages_the_same_entry_as_the_cli(af_bin: Path, tmp_path: Path):
     names = sorted(set(_skill(picked, "search", "--names").stdout.split()))
     env = ih.env(picked.home, HOST)
     code, out = _drive([str(picked.binary), "skill"], env, picked.leader,
-                       [str(nodes.index("work") + 1), str(names.index("house-rules") + 1), "y"])
+                       [str(nodes.index("work") + 1), str(names.index("house-rules") + 1)])
     assert code == 0, out
     _json(_skill(typed, "attach", "house-rules", "--node", "work"))
 

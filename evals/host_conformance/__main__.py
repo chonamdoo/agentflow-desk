@@ -6,6 +6,13 @@ with a model.
     python3 -m evals.host_conformance probe --af <af> --host claude --check C20 --n 3 --budget-usd <B>
     python3 -m evals.host_conformance probe --af <af> --host codex --check C20 --n 3 --mock-provider
     python3 -m evals.host_conformance probe --af <af> --host codex --check C11 --n 3 --mock-provider
+    python3 -m evals.host_conformance lh --af <af> --host claude|codex --checks C03,… --n <n> --budget-usd <B>
+        [--capture <dir> [--keep-raw]] [--real-model]
+    python3 -m evals.host_conformance redact --raw <payload.json> --leader <p> --ws <p> --session <id> --home <p>
+        [--run <id>]
+    python3 -m evals.host_conformance canary --af <af> [--host h [--bin <path>]]… [--with-c20 --budget-usd <B>]
+
+``lh``, ``redact`` and ``canary`` are design §32.x ``feat/1b-multi`` 5 (see ``lh.py``, ``canary.py``).
 
 ``--check probe`` calls no model: the CLI's path, ``--version``, binary
 sha256 and whether the reviewer isolation flags of §8.2 appear in its
@@ -380,9 +387,107 @@ def codex_c20(af: Path, codex: Path, n: int) -> dict:
     return {"measurement": entry, "runs": runs}
 
 
+def _budget_ok(budget: float | None) -> bool:
+    job = os.environ.get("AF_JOB_BUDGET_USD")
+    return budget is not None and job is not None and 0 < budget <= float(job)
+
+
+def _lh(args) -> int:
+    from evals.host_conformance import lh as lh_mod
+
+    known = lh_mod.CLAUDE_CHECKS if args.host == "claude" else lh_mod.CODEX_CHECKS
+    if args.host not in ("claude", "codex"):
+        print("L-H is not measurable for omp/pi here (no install; the adapters are fixture-only)", file=sys.stderr)
+        return 2
+    checks = [c for c in args.checks.split(",") if c]
+    if not checks or len(set(checks)) != len(checks) or set(checks) - set(known):
+        print(f"--checks: L-H checks of {args.host} are {', '.join(known)} (each once)", file=sys.stderr)
+        return 2
+    if args.host == "codex" and not args.real_model:
+        print("Codex L-H calls a model only with --real-model (C20 without a model is `probe --mock-provider`)",
+              file=sys.stderr)
+        return 2
+    if args.real_model and args.host != "codex":
+        print("--real-model is Codex only", file=sys.stderr)
+        return 2
+    if not _budget_ok(args.budget_usd):
+        print("a model-calling run needs --budget-usd and AF_JOB_BUDGET_USD (budget <= job budget)",
+              file=sys.stderr)
+        return 2
+    binary = _locate(args.host, args.bin)
+    if binary is None:
+        print(f"{args.host} is not installed", file=sys.stderr)
+        return 2
+    if args.n < 1:
+        print("--n must be >= 1", file=sys.stderr)
+        return 2
+    capture = Path(args.capture) if args.capture else None
+    print(json.dumps(lh_mod.lh(Path(args.af).resolve(), args.host, binary, checks, args.n, args.budget_usd,
+                               capture=capture, keep_raw=args.keep_raw, real_model=args.real_model),
+                     sort_keys=True))
+    return 0
+
+
+def _redact(args) -> int:
+    from evals.host_conformance import lh as lh_mod
+
+    payload = json.loads(Path(args.raw).read_text(encoding="utf-8"))
+    fixed = lh_mod.redact(payload, leader=args.leader, ws=args.ws, session=args.session, home=args.home,
+                          run=args.run or "")
+    print(json.dumps({"event": payload.get("hook_event_name"), "payload": fixed}, sort_keys=True))
+    return 0
+
+
+def _canary(args) -> int:
+    from evals.host_conformance import canary
+
+    hosts = args.host or sorted(HOST_BINARIES)
+    bins = list(args.bin or [])
+    if args.with_c20 and not _budget_ok(args.budget_usd):
+        print("--with-c20 calls a model: it needs --budget-usd and AF_JOB_BUDGET_USD", file=sys.stderr)
+        return 2
+
+    def version_of(binary: Path) -> str | None:
+        done = _run([str(binary), "--version"], timeout=60)
+        words = (done.stdout or done.stderr).split()
+        return next((w for w in words if w[:1].isdigit()), None)
+
+    # `--bin` pairs with the `--host` at the same position.
+    located = {host: _locate(host, bins[i] if i < len(bins) else None) for i, host in enumerate(hosts)}
+    rows = [canary.row(host, located[host], version_of, _sha256) for host in hosts]
+    if args.with_c20:
+        for r in rows:
+            if r["host"] == "claude" and r["drift"] not in ("none", "not_installed"):
+                result = c20(Path(args.af), located["claude"], 1, args.budget_usd)
+                r["c20"] = "pass" if result["measurement"]["pass"] == 1 else "fail"
+    body, code = canary.report(rows)
+    print(json.dumps(body, sort_keys=True))
+    return code
+
+
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="python -m evals.host_conformance")
     sub = parser.add_subparsers(dest="cmd", required=True)
+    lh_p = sub.add_parser("lh")
+    lh_p.add_argument("--af", required=True)
+    lh_p.add_argument("--host", required=True, choices=sorted(HOST_BINARIES))
+    lh_p.add_argument("--checks", required=True)
+    lh_p.add_argument("--bin")
+    lh_p.add_argument("--n", type=int, default=3)
+    lh_p.add_argument("--budget-usd", type=float)
+    lh_p.add_argument("--capture")
+    lh_p.add_argument("--keep-raw", action="store_true")
+    lh_p.add_argument("--real-model", action="store_true")
+    red = sub.add_parser("redact")
+    for flag in ("--raw", "--leader", "--ws", "--session", "--home"):
+        red.add_argument(flag, required=True)
+    red.add_argument("--run")
+    can = sub.add_parser("canary")
+    can.add_argument("--af", required=True)
+    can.add_argument("--host", action="append", choices=sorted(HOST_BINARIES))
+    can.add_argument("--bin", action="append")
+    can.add_argument("--with-c20", action="store_true")
+    can.add_argument("--budget-usd", type=float)
     probe = sub.add_parser("probe")
     probe.add_argument("--af", required=True)
     probe.add_argument("--host", required=True, choices=sorted(HOST_BINARIES))
@@ -393,6 +498,12 @@ def main(argv: list[str]) -> int:
     probe.add_argument("--mock-provider", action="store_true",
                        help="Codex C20 only: a local Responses stand-in instead of a model (no model call)")
     args = parser.parse_args(argv)
+    if args.cmd == "lh":
+        return _lh(args)
+    if args.cmd == "redact":
+        return _redact(args)
+    if args.cmd == "canary":
+        return _canary(args)
     binary = _locate(args.host, args.bin)
     if args.check == "probe":
         print(json.dumps({"measurement": free_probe(args.host, binary)}, sort_keys=True))

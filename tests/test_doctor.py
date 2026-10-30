@@ -30,7 +30,7 @@ IDS = {
     "kit.installed", "kit.moved", "kit.binary", "kit.stale_origin", "kit.records", "kit.links", "kit.asset",
     "host.registration", "host.trust", "host.grade", "host.stale_row", "host.reviewers", "sandbox.backend",
     "toolchain.pin", "toolchain.provider", "pricing.retirement", "stack.declaration", "stack.banner",
-    "stack.run_pin", "skill.declaration", "skill.warning", "skill.run_pin", "doctor.check", "v1.residue",
+    "stack.run_pin", "stack.apply", "skill.declaration", "skill.warning", "skill.run_pin", "doctor.check", "v1.residue",
     "skill.source", "skill.source_cache", "skill.source_update",
 }
 NO_FIX = {"host.grade", "host.stale_row"}
@@ -445,3 +445,40 @@ def test_doctor_refresh_is_opt_in_and_writes_nothing(af_bin: Path, tmp_path: Pat
     upstream.rename(tmp_path / "gone")
     _, body, _ = _doctor(af_bin, rp.leader, rp.home, None, "--refresh")
     assert any("refresh" in c["subject"] for c in _rows(body, "doctor.check"))
+
+
+def test_doctor_reports_an_unfinished_or_outdated_stack_apply(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.x `feat/1b-stack-apply` `doctor` 불일치(`stack.apply`): 죽은 `af stack apply`의 미종결 journal intent는 warning(+ `af stack apply` — 재개), 마지막 apply가 보고한 `effective_digest`와 다음 `start`의 것이 다르면 info(+ `af stack list`); 읽기 전용, 다시 apply하면 사라진다."""
+    rp = sh.setup(af_bin, tmp_path, files={**PY, "services/api/pyproject.toml": "[project]\nname = \"s\"\n"},
+                  install_args=("--hosts", "none"))
+    host = {"CLAUDECODE": "1"}
+    assert sh.af(rp, "stack", "set", "api", "--profile", "python", "--root", ".", extra_env=host).returncode == 0
+    applied = sh.af(rp, "stack", "apply", extra_env=host)
+    assert applied.returncode == 0, applied.stdout + applied.stderr
+    sh.commit_all(rp, "apply")
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert not _rows(body, "stack.apply")
+
+    # A hand edit after the apply: the next start pins something else than the apply reported.
+    sh.team(rp, "schema: 1\nstacks:\n  - {id: api, profile: python, root: .}\n"
+                "  - {id: svc, profile: python, root: services/api}\n")
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    [row] = _rows(body, "stack.apply")
+    assert (row["subject"], row["severity"], row["fix"]) == ("txn 1", "info", "af stack list")
+
+    # A dead apply leaves its intent open: a warning that names the verb that resumes it.
+    journal = rp.common / "agent-flow" / "stacks.journal.jsonl"
+    with journal.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"txn": 2, "state": "intent", "ts": "2026-10-30T00:00:00Z", "op": "stack.apply",
+                            "by": {"principal": "human", "channel": "cli", "run": None, "session_id": None},
+                            "steps": [], "resumes": None, "consumed": [], "warnings": [],
+                            "effective_digest": None}) + "\n")
+    before = _state(rp)
+    code, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert _state(rp) == before and code == 1
+    rows = {r["subject"]: r for r in _rows(body, "stack.apply")}
+    assert (rows["journal"]["severity"], rows["journal"]["fix"]) == ("warning", "af stack apply")
+    resumed = sh.af(rp, "stack", "apply", extra_env=host)
+    assert resumed.returncode == 0 and json.loads(resumed.stdout)["journal"]["resumed"] == 2
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert not _rows(body, "stack.apply")

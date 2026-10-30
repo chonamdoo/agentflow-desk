@@ -8,7 +8,7 @@
 //! it never leaves a policy off by omission.
 
 use af_core::policy::{
-    AttemptLimits, DecisionLimits, Limits, ModelPolicy, PolicyFallback, ProviderRetry,
+    AttemptLimits, DecisionLimits, LeaderFf, Limits, ModelPolicy, PolicyFallback, ProviderRetry,
     RenderLimits, Subagents, VerifyLimits,
 };
 use serde_json::Value as J;
@@ -36,6 +36,7 @@ pub const POLICY_KEYS: &[&str] = &[
     "model",
     "decisions",
     "subagents",
+    "leader_ff",
 ];
 
 const ENVELOPE_ONLY: &[&str] = &[
@@ -93,6 +94,8 @@ pub fn kit_defaults() -> Limits {
         }),
         // G-P21 (§31 잠정): the current entry rule.
         subagents: Some(Subagents::ReadOnly),
+        // §7.4·§21: the leader is never moved unless the team opts in.
+        leader_ff: Some(LeaderFf::Never),
     }
 }
 
@@ -204,6 +207,9 @@ fn policy_key(cx: &Cx, key: &str, node: &Node, path: &str) -> R<()> {
         }
         "subagents" => {
             one_of(cx, node, path, &["on", "read_only", "off"])?;
+        }
+        "leader_ff" => {
+            one_of(cx, node, path, &["never", "on_done"])?;
         }
         "model" => {
             let o = obj(cx, node, path, &["fallback"])?;

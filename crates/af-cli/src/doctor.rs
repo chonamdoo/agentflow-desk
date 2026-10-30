@@ -609,6 +609,76 @@ fn stack_checks(
     pins
 }
 
+/// `stack.apply` (§32.x feat/1b-stack-apply): an `af stack apply` that died
+/// in its transaction (warning — rerunning it resumes), a journal that does
+/// not read (info — the next apply keeps it aside), and a next-start pin
+/// other than the one the last apply reported (info). Reads the journal only.
+fn stack_apply_checks(
+    layout: &Layout,
+    pins: Option<&crate::start::StackPins>,
+    out: &mut Vec<Check>,
+) {
+    let journal = match af_install::fsutil::Root::open(&layout.leader)
+        .and_then(|root| af_install::txn::journal(&root, crate::stack_apply::JOURNAL))
+    {
+        Ok(j) => j,
+        Err(e) => {
+            out.push(failed("stack.apply", &e.to_string()));
+            return;
+        }
+    };
+    if let Some(why) = &journal.corrupt {
+        out.push(check(
+            "stack.apply",
+            Info,
+            "journal",
+            format!("the stack apply journal does not read ({why}); the next `af stack apply` keeps it aside"),
+            "af stack apply",
+        ));
+        return;
+    }
+    if let Some(open) = journal.open {
+        out.push(check(
+            "stack.apply",
+            Warning,
+            "journal",
+            format!(
+                "`af stack apply` stopped inside transaction {open} (the declaration files may be part-applied); \
+                 running it again resumes and converges"
+            ),
+            "af stack apply",
+        ));
+        return;
+    }
+    let committed = |txn: u64| {
+        journal
+            .lines
+            .iter()
+            .any(|l| l["txn"].as_u64() == Some(txn) && l["state"] == "committed")
+    };
+    let last = journal.lines.iter().rev().find(|l| {
+        l["state"] == "intent"
+            && l["op"] == "stack.apply"
+            && l["txn"].as_u64().is_some_and(committed)
+    });
+    if let (Some(last), Some(pins)) = (last, pins)
+        && let Some(reported) = last["effective_digest"].as_str()
+        && reported != pins.effective_digest
+    {
+        let txn = last["txn"].as_u64().unwrap_or(0);
+        out.push(check(
+            "stack.apply",
+            Info,
+            format!("txn {txn}"),
+            format!(
+                "the next start pins a different stack declaration than the last `af stack apply` (txn {txn}) \
+                 reported (a hand edit, new staging or a profile change since)"
+            ),
+            "af stack list",
+        ));
+    }
+}
+
 fn skill_checks(out: &mut Vec<Check>) -> Option<(String, serde_json::Map<String, Value>)> {
     let (report, placements) = match crate::skill_cmd::check_report(None) {
         Ok(r) => r,
@@ -901,6 +971,7 @@ pub fn run(refresh: bool) -> Outcome {
     let pins = record
         .toolchain_path("git")
         .and_then(|tool| stack_checks(&layout, &tool, &mut checks));
+    stack_apply_checks(&layout, pins.as_ref(), &mut checks);
     let profile = pins
         .as_ref()
         .and_then(|p| p.pinned.first())

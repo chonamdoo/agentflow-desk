@@ -215,6 +215,10 @@ pub(crate) struct Decls {
     /// (`af skill sync|update|add` check the copies they are about to
     /// write, §32.x 1b-skill-sources); empty = read the copies.
     pub(crate) team_trees: BTreeMap<String, af_install::skill_source::Tree>,
+    /// Leave `AGENT_FLOW_PROFILE` out of the stack selection (`af stack
+    /// apply` compares declarations, and env is a shell's diagnostic, not a
+    /// declaration — §32.x feat/1b-stack-apply). `false` everywhere else.
+    pub(crate) ignore_env: bool,
     cx: Cx,
 }
 
@@ -243,6 +247,15 @@ pub(crate) struct Overrides {
     pub(crate) skills_local: Option<Vec<u8>>,
     pub(crate) skills_staging: Vec<Value>,
     pub(crate) team_trees: BTreeMap<String, af_install::skill_source::Tree>,
+    /// `stacks.local.yaml` and the stack staging (`af stack apply`, §32.x
+    /// feat/1b-stack-apply); `None` reads them from disk.
+    pub(crate) stacks: Option<StackOverrides>,
+}
+
+/// The stack declaration inputs `af stack apply` checks before writing them.
+pub(crate) struct StackOverrides {
+    pub(crate) local: Option<Vec<u8>>,
+    pub(crate) staging: Vec<Value>,
 }
 
 fn load_bytes(
@@ -272,7 +285,11 @@ pub(crate) fn declarations_with(
         Some(o) => load_bytes(&mut cx, &dir.join("team.yaml"), o.team.as_ref())?,
         None => load(&mut cx, &dir.join("team.yaml"))?,
     };
-    let local_file = load(&mut cx, &dir.join("stacks.local.yaml"))?;
+    let stack_over = over.and_then(|o| o.stacks.as_ref());
+    let local_file = match stack_over {
+        Some(o) => load_bytes(&mut cx, &dir.join("stacks.local.yaml"), o.local.as_ref())?,
+        None => load(&mut cx, &dir.join("stacks.local.yaml"))?,
+    };
     let skills_file = match over {
         Some(o) => load_bytes(
             &mut cx,
@@ -293,7 +310,10 @@ pub(crate) fn declarations_with(
         Some((node, _)) => Some(af_decl::skills::local(&cx, node)?),
         None => None,
     };
-    let staging = staging::read(common, Kind::Stacks)?.entries;
+    let staging = match stack_over {
+        Some(o) => o.staging.clone(),
+        None => staging::read(common, Kind::Stacks)?.entries,
+    };
     let skills_staging = match over {
         Some(o) => o.skills_staging.clone(),
         None => staging::read(common, Kind::Skills)?.entries,
@@ -314,6 +334,7 @@ pub(crate) fn declarations_with(
         user_root,
         user_unavailable,
         team_trees: over.map(|o| o.team_trees.clone()).unwrap_or_default(),
+        ignore_env: false,
         cx,
     })
 }
@@ -580,7 +601,7 @@ pub(crate) fn no_stacks() -> Refusal {
 fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection> {
     let env = std::env::var("AGENT_FLOW_PROFILE")
         .ok()
-        .filter(|v| !v.is_empty());
+        .filter(|v| !v.is_empty() && !decls.ignore_env);
     let explicit = profile.map(explicit_stack).transpose()?;
     let team_stacks = decls.team.as_ref().and_then(|t| t.stacks.clone());
     if let Some(team) = &team_stacks {
@@ -1034,6 +1055,59 @@ fn calls_jvm_build_tool(gate: &Value) -> bool {
         let name = w.rsplit('/').next().unwrap_or(w);
         matches!(name, "gradlew" | "gradle" | "mvnw" | "mvn")
     })
+}
+
+/// The build-tool conflict rule (R15 K-P3, §32.x feat/1b-stack-verify): a
+/// stack whose gates call a JVM build tool, without an override declaring its
+/// `gates`, is refused when its root holds the markers of more than one tool.
+/// `present` says whether a checkout-relative path is in the tree judged —
+/// `start` asks the base commit, `af stack check` HEAD (§32.x
+/// feat/1b-stack-apply): one rule, two inputs.
+pub(crate) fn build_tool_conflict(
+    pinned: &[Pinned],
+    present: &mut dyn FnMut(&str) -> bool,
+) -> R<()> {
+    for p in pinned {
+        let calls = p.resolved.profile["gates"]
+            .as_array()
+            .is_some_and(|g| g.iter().any(calls_jvm_build_tool));
+        if !calls || p.gates_overridden() {
+            continue;
+        }
+        let root = p.stack.root.trim_end_matches('/');
+        let mut found: Vec<(&str, String)> = Vec::new();
+        for (tool, marker) in BUILD_TOOL_MARKERS {
+            let rel = match root {
+                "." | "" => marker.to_owned(),
+                r => format!("{r}/{marker}"),
+            };
+            if present(&rel) {
+                found.push((tool, rel));
+            }
+        }
+        let tools: std::collections::BTreeSet<&str> = found.iter().map(|(t, _)| *t).collect();
+        if tools.len() > 1 {
+            return Err(refuse(
+                "build_tool_conflict",
+                format!(
+                    "stack {}: its root holds more than one build tool ({}), so the gates of profile {} \
+                     cannot tell which one runs — declare the stack's gates in \
+                     .agent-flow/profiles/{}@{}.local.yaml (or {}.local.yaml) — nothing was created",
+                    p.stack.id,
+                    found
+                        .iter()
+                        .map(|(_, r)| r.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    p.stack.profile,
+                    p.stack.profile,
+                    p.stack.id,
+                    p.stack.profile
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn required_gates(profile: &Value) -> usize {
@@ -1854,6 +1928,149 @@ fn matches_glob(pattern: &str, name: &str) -> bool {
     go(pattern.as_bytes(), name.as_bytes())
 }
 
+/// Copy the `cwd`-scope host registrations into a new int ws (design §32.x
+/// `feat/1b-multi` 2; U2 (4), P17) through the #142 [`carry`] — the same
+/// refusals, the same journal — and say what `ws.allocated` records:
+/// `{host: {file, digest, carry: none|copied|skipped}}`, `null` with no host.
+/// A Codex copy needs Codex's per-path trust there (`setup.host_notes`).
+fn carry_registrations(
+    record: &af_install::kitjson::KitRecord,
+    leader: &Path,
+    ws: &Path,
+    setup: &mut Value,
+) -> Value {
+    let Some(regs) = record.value["host_registrations"].as_object() else {
+        return Value::Null;
+    };
+    if regs.is_empty() {
+        return Value::Null;
+    }
+    let mut out = Map::new();
+    let mut notes = Vec::new();
+    for (host, reg) in regs {
+        let Some(file) = reg.get("file").and_then(Value::as_str) else {
+            continue;
+        };
+        let scope = af_host::Host::parse(host)
+            .and_then(af_host::caps::capabilities)
+            .and_then(|c| {
+                c.registration
+                    .iter()
+                    .find(|r| r.file == file)
+                    .map(|r| r.scope)
+            });
+        if scope != Some(af_host::caps::RegistrationScope::Cwd) {
+            out.insert(
+                host.clone(),
+                json!({"file": file, "digest": reg.get("digest").cloned().unwrap_or(Value::Null),
+                       "carry": "none"}),
+            );
+            continue;
+        }
+        let copied = carry(leader, ws, &[file.to_owned()]);
+        let ok = copied["copied"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c == file));
+        for key in ["copied", "skipped"] {
+            if let (Some(into), Some(items)) = (setup[key].as_array_mut(), copied[key].as_array()) {
+                into.extend(items.iter().cloned());
+            }
+        }
+        let digest = ok
+            .then(|| {
+                af_install::fsutil::read_regular(&ws.join(file))
+                    .ok()
+                    .flatten()
+            })
+            .flatten()
+            .map(|b| af_core::ledger::sha256_hex(&b));
+        let carried = if digest.is_some() {
+            "copied"
+        } else {
+            "skipped"
+        };
+        out.insert(
+            host.clone(),
+            json!({"file": file, "digest": digest, "carry": carried}),
+        );
+        if host == "codex" && carried == "copied" {
+            notes.push(format!(
+                "codex: the agent-flow hooks were copied into {} — Codex trusts hooks per path: \
+                 review and trust them there (/hooks) before starting Codex in that workspace; \
+                 until then Codex runs none of them there",
+                ws.join(file).display()
+            ));
+        }
+    }
+    if !notes.is_empty() {
+        setup["host_notes"] = json!(notes);
+    }
+    Value::Object(out)
+}
+
+/// Carry the `af skill apply` copies of the `cwd`-scope hosts that were
+/// carried (design §32.x `feat/1b-multi` 2): a host that reads its
+/// registration from the session checkout reads its skill root there too.
+/// Only copies apply still owns (the leader bytes = the recorded sha256)
+/// follow, through the same #142 [`carry`]; a user-edited or unreadable
+/// copy stays behind. Returns the `{path, sha256}` rows `ws.allocated`
+/// records (`skill_exports`).
+fn carry_skill_exports(
+    host_registrations: &Value,
+    leader: &Path,
+    ws: &Path,
+    setup: &mut Value,
+) -> Vec<Value> {
+    let carried_hosts: Vec<&str> = host_registrations
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, r)| r["carry"] == "copied")
+                .map(|(h, _)| h.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    if carried_hosts.is_empty() {
+        return Vec::new();
+    }
+    let Ok(root) = af_install::fsutil::Root::open(leader) else {
+        return Vec::new();
+    };
+    let Ok((_, Some(files))) = af_install::skill_export::read_record(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (path, rec) in &files {
+        let for_carried = rec["hosts"].as_array().is_some_and(|hs| {
+            hs.iter()
+                .any(|h| h.as_str().is_some_and(|h| carried_hosts.contains(&h)))
+        });
+        let Some(recorded) = rec["sha256"].as_str() else {
+            continue;
+        };
+        let owned = af_install::fsutil::read_regular(&leader.join(path))
+            .ok()
+            .flatten()
+            .is_some_and(|b| af_core::ledger::sha256_hex(&b) == recorded);
+        if !for_carried || !owned {
+            continue;
+        }
+        let copied = carry(leader, ws, std::slice::from_ref(path));
+        for key in ["copied", "skipped"] {
+            if let (Some(into), Some(items)) = (setup[key].as_array_mut(), copied[key].as_array()) {
+                into.extend(items.iter().cloned());
+            }
+        }
+        if copied["copied"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c == path.as_str()))
+        {
+            out.push(json!({"path": path, "sha256": recorded}));
+        }
+    }
+    out
+}
+
 fn carry(leader: &Path, ws: &Path, patterns: &[String]) -> Value {
     let mut copied = Vec::new();
     let mut skipped = Vec::new();
@@ -2102,7 +2319,7 @@ pub(crate) fn pin_stacks(
         banners.push(banner(
             "W-STAGED",
             format!(
-                "staging 선언 적용(이 run의 bundle만): 스택 {staged}개 — pending — `af stack apply`(1b)로 선언 파일에 반영"
+                "staging 선언 적용(이 run의 bundle만): 스택 {staged}개 — pending — `af stack apply`로 선언 파일에 반영"
             ),
         ));
     }
@@ -2434,55 +2651,18 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     }
 
     // A JVM build-tool conflict in a stack root needs local gates (R15 K-P3,
-    // v1 `gate_variants`; §32.x feat/1b-stack-verify).
-    for p in &pinned {
-        let calls = p.resolved.profile["gates"]
-            .as_array()
-            .is_some_and(|g| g.iter().any(calls_jvm_build_tool));
-        if !calls || p.gates_overridden() {
-            continue;
-        }
-        let root = p.stack.root.trim_end_matches('/');
-        let mut found: Vec<(&str, String)> = Vec::new();
-        for (tool, marker) in BUILD_TOOL_MARKERS {
-            let rel = match root {
-                "." | "" => marker.to_owned(),
-                r => format!("{r}/{marker}"),
-            };
-            let present = ctx
-                .ctl
-                .run(
-                    &ctx.leader,
-                    gitctl::Mode::Observe,
-                    &["cat-file", "-e", &format!("{}:{rel}", base.oid)],
-                )
-                .is_ok_and(|(code, _, _)| code == 0);
-            if present {
-                found.push((tool, rel));
-            }
-        }
-        let tools: std::collections::BTreeSet<&str> = found.iter().map(|(t, _)| *t).collect();
-        if tools.len() > 1 {
-            return Err(refuse(
-                "build_tool_conflict",
-                format!(
-                    "stack {}: its root holds more than one build tool ({}), so the gates of profile {} \
-                     cannot tell which one runs — declare the stack's gates in \
-                     .agent-flow/profiles/{}@{}.local.yaml (or {}.local.yaml) — nothing was created",
-                    p.stack.id,
-                    found
-                        .iter()
-                        .map(|(_, r)| r.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    p.stack.profile,
-                    p.stack.profile,
-                    p.stack.id,
-                    p.stack.profile
-                ),
-            ));
-        }
-    }
+    // v1 `gate_variants`; §32.x feat/1b-stack-verify): judged on the base
+    // commit's tree (`af stack check` previews it on HEAD's, §32.x
+    // feat/1b-stack-apply).
+    build_tool_conflict(&pinned, &mut |rel| {
+        ctx.ctl
+            .run(
+                &ctx.leader,
+                gitctl::Mode::Observe,
+                &["cat-file", "-e", &format!("{}:{rel}", base.oid)],
+            )
+            .is_ok_and(|(code, _, _)| code == 0)
+    })?;
 
     // Spec, models, skills.
     let spec = match &opts.spec {
@@ -3321,6 +3501,23 @@ fn write_journaled(
             format!("{} is not a registered worktree", plan.ws_path.display()),
         )
     })?;
+    let mut setup = if plan.reuse {
+        json!({"copied": [], "skipped": []})
+    } else {
+        carry(&ctx.leader, &plan.ws_path, &plan.carry)
+    };
+    // §32.x feat/1b-multi 2: `cwd`-scope host registrations follow into the
+    // new int ws (an adopted checkout is the user's: nothing is written).
+    let host_registrations = if plan.reuse {
+        Value::Null
+    } else {
+        carry_registrations(&ctx.record, &ctx.leader, &plan.ws_path, &mut setup)
+    };
+    let skill_exports = if plan.reuse {
+        Vec::new()
+    } else {
+        carry_skill_exports(&host_registrations, &ctx.leader, &plan.ws_path, &mut setup)
+    };
     // The genesis ledger, with the checkout identity `ws.allocated` records
     // (v2.10.10 §5: the claim projects it).
     let mut records = plan.records.clone();
@@ -3333,6 +3530,10 @@ fn write_journaled(
                 identity["btime_ns"] = json!(btime);
             }
             r["payload"]["identity"] = identity;
+            r["payload"]["host_registrations"] = host_registrations.clone();
+            if !skill_exports.is_empty() {
+                r["payload"]["skill_exports"] = json!(skill_exports);
+            }
         }
     }
     let genesis = seal_all(&plan.run, records).map_err(|why| {
@@ -3341,11 +3542,6 @@ fn write_journaled(
             format!("the genesis ledger does not seal: {why}"),
         )
     })?;
-    let setup = if plan.reuse {
-        json!({"copied": [], "skipped": []})
-    } else {
-        carry(&ctx.leader, &plan.ws_path, &plan.carry)
-    };
     // The carried files are start's own (not work) for a later undo.
     j.carried = setup["copied"]
         .as_array()
@@ -3367,6 +3563,9 @@ fn write_journaled(
         })
         .collect();
     j.save(common).map_err(|e| io_fail("start journal", e))?;
+    if fault("fail_after_carry") {
+        return Err(injected("fail_after_carry"));
+    }
     if let Some(spec) = &plan.spec {
         write_spec(&plan.ws_path, spec, j, common)?;
     }
@@ -3431,6 +3630,11 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
         let ctx = context(&opts)?;
         let plan = plan(&opts, &ctx)?;
         let (setup, genesis) = write(&ctx, &plan)?;
+        for note in setup["host_notes"].as_array().into_iter().flatten() {
+            if let Some(note) = note.as_str() {
+                eprintln!("start: {note}");
+            }
+        }
         let mut report = plan.report.clone();
         report["setup"] = setup;
         let read = af_core::read(&genesis, &plan.run);

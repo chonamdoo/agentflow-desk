@@ -477,7 +477,7 @@ CONTROLLED = {
     ("CostCall", "started"), ("CostCoverage", "coverage"), ("DiffRange", "base_oid"),
     ("DiffRange", "target_oid"), ("EdgeTaken", "collector"), ("EdgeTaken", "from_invocation"),
     ("EdgeTaken", "key"), ("EdgeTaken", "kit_version"), ("EdgeTaken", "to_invocation"),
-    ("EdgeTaken", "to_path"), ("Empty", "base_oid"), ("Empty", "branch"), ("Empty", "host_registrations"),
+    ("EdgeTaken", "to_path"), ("Empty", "base_oid"), ("Empty", "branch"),
     ("Empty", "path"), ("Empty", "ws"), ("Envelope", "hash"), ("Envelope", "kind"), ("Envelope", "prev_hash"),
     ("Envelope", "run"), ("Envelope", "task"), ("Envelope", "ts"), ("EvidenceCi", "check_id"),
     ("EvidenceCi", "conclusion"), ("EvidenceCi", "observed_by"), ("EvidenceCi", "repo"),
@@ -546,6 +546,8 @@ CONTROLLED = {
     ("BundleObserved", "digest"), ("WsIdentity", "entry"), ("WorkerExited", "result_subtype"), ("WorkerTurn", "tree_hash"),
     ("WsLockCleared", "path"), ("WsLockCleared", "ws"), ("WsObserved", "identity"), ("WsObserved", "ws"),
     ("WsReleased", "ws"),
+    # §32.x feat/1b-multi 2: the carried registration file (adapter constant) and its digest.
+    ("WsHostRegistration", "file"), ("WsHostRegistration", "digest"),
 }
 
 

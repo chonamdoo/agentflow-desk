@@ -28,7 +28,7 @@
 //! attach|detach`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{BufRead, Read, Write};
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -1485,6 +1485,7 @@ impl<'a> Job<'a> {
                     .iter()
                     .map(|(n, (t, _))| (n.clone(), t.clone()))
                     .collect(),
+                stacks: None,
             };
             match start::declarations_with(&h.leader, &h.common, Some(&over)) {
                 Err(e) => self.errors.push(finding(
@@ -2304,7 +2305,7 @@ fn update(name: Option<&str>, to: Option<&str>, dry_run: bool) -> Outcome {
                             continue;
                         }
                         w.edit(|t| {
-                            edit::seq_set(
+                            edit::seq_update(
                                 t,
                                 "skills",
                                 "name",
@@ -2341,7 +2342,7 @@ fn update(name: Option<&str>, to: Option<&str>, dry_run: bool) -> Outcome {
                     moved.sha256 = Some(got.clone());
                     if src.sha256.as_deref() != Some(got.as_str()) {
                         w.edit(|t| {
-                            edit::seq_set(t, "skill_sources", "id", &id, &[("sha256", &got)])
+                            edit::seq_update(t, "skill_sources", "id", &id, &[("sha256", &got)])
                         });
                         w.ops.push(json!({"op": "update_source", "id": id,
                                           "sha256": {"before": src.sha256, "after": got}}));
@@ -2360,7 +2361,13 @@ fn update(name: Option<&str>, to: Option<&str>, dry_run: bool) -> Outcome {
                         let digest = ss::tree_digest(&tree);
                         if digest != p.digest {
                             w.edit(|t| {
-                                edit::seq_set(t, "skills", "name", &p.name, &[("digest", &digest)])
+                                edit::seq_update(
+                                    t,
+                                    "skills",
+                                    "name",
+                                    &p.name,
+                                    &[("digest", &digest)],
+                                )
                             });
                             w.ops
                                 .push(json!({"op": "update", "name": p.name, "source": id,
@@ -2385,7 +2392,7 @@ fn update(name: Option<&str>, to: Option<&str>, dry_run: bool) -> Outcome {
                             continue;
                         }
                         w.edit(|t| {
-                            edit::seq_set(t, "skills", "name", &p.name, &[("digest", &digest)])
+                            edit::seq_update(t, "skills", "name", &p.name, &[("digest", &digest)])
                         });
                         w.ops
                             .push(json!({"op": "update", "name": p.name, "source": id,
@@ -2570,20 +2577,16 @@ complete -F _af_skill af
     }
 }
 
-fn tty() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal() && std::io::stdout().is_terminal()
-}
-
 /// The TTY picker (r1 §3.3): choose a node, then a skill; attach it (or
 /// detach it when it is attached) through the same staging path as `af
-/// skill attach|detach` — the same `SkillChange`, CAS and entry. Without a
-/// terminal on stdin and stdout it refuses (rc 2, nothing read or written):
-/// a picker never guesses an answer.
+/// skill attach|detach` — the same `SkillChange`, CAS and entry. It uses the
+/// generic terminal picker (`crate::picker`, §32.x `feat/1b-stack-apply`):
+/// without a person at a terminal (stdin and stderr terminals, `CI` unset)
+/// it refuses (rc 2, nothing read or written) — a picker never guesses.
 fn pick() -> Outcome {
-    if !tty() {
+    if !crate::picker::available() {
         return Err((
-            "skill: the picker needs a terminal on stdin and stdout — use `af skill attach|detach <name> --node <path>` (nothing was written)".to_owned(),
+            "skill: the picker needs a terminal (stdin and stderr, CI unset) — use `af skill attach|detach <name> --node <path>` (nothing was written)".to_owned(),
             2,
         ));
     }
@@ -2592,40 +2595,28 @@ fn pick() -> Outcome {
     let t = skill_cmd::target(&decls, None)?;
     let set = skill_cmd::full(&h, &decls, &t, &decls.skills_staging);
     let nodes = skill_cmd::attachable_nodes(&t);
-    let stdin = std::io::stdin();
-    let mut input = stdin.lock();
-    let mut ask = |prompt: &str| -> Result<String, (String, u8)> {
-        let mut out = std::io::stderr();
-        let _ = write!(out, "{prompt}");
-        let _ = out.flush();
-        let mut buf = String::new();
-        input
-            .read_line(&mut buf)
-            .map_err(|e| (format!("skill: {e}"), 1))?;
-        Ok(buf.trim().to_owned())
-    };
-    let mut menu = format!("nodes of {}:\n", t.key);
-    for (i, n) in nodes.iter().enumerate() {
-        let on: Vec<String> = set
-            .nodes
-            .get(n)
-            .map(|l| l.iter().map(|(name, _)| name.clone()).collect())
-            .unwrap_or_default();
-        menu.push_str(&format!("  {}) {n}  [{}]\n", i + 1, on.join(", ")));
-    }
-    eprint!("{menu}");
-    let choice = ask("node #: ")?;
-    let node = choice
-        .parse::<usize>()
-        .ok()
-        .and_then(|i| nodes.get(i.wrapping_sub(1)))
-        .cloned()
-        .ok_or_else(|| {
-            (
-                format!("skill: {choice:?} is not a node number (nothing was written)"),
+    let one = |title: &str, rows: &[String]| -> Result<usize, (String, u8)> {
+        match crate::picker::choose(title, rows) {
+            Ok(v) if v.len() == 1 => Ok(v[0]),
+            Ok(_) => Err((
+                "skill: choose exactly one (nothing was written)".to_owned(),
                 2,
-            )
-        })?;
+            )),
+            Err(why) => Err((format!("skill: {why} (nothing was written)"), 2)),
+        }
+    };
+    let rows: Vec<String> = nodes
+        .iter()
+        .map(|n| {
+            let on: Vec<String> = set
+                .nodes
+                .get(n)
+                .map(|l| l.iter().map(|(name, _)| name.clone()).collect())
+                .unwrap_or_default();
+            format!("{n}  [{}]", on.join(", "))
+        })
+        .collect();
+    let node = nodes[one(&format!("nodes of {}:", t.key), &rows)?].clone();
     let mut names: Vec<String> =
         crate::skillset::registered(&h.leader, &decls, &decls.skills_staging)
             .into_iter()
@@ -2639,50 +2630,23 @@ fn pick() -> Outcome {
         .get(&node)
         .map(|l| l.iter().map(|(n, _)| n.clone()).collect())
         .unwrap_or_default();
-    let mut menu = format!("skills for {node}:\n");
-    for (i, n) in names.iter().enumerate() {
-        menu.push_str(&format!(
-            "  {}) [{}] {n}\n",
-            i + 1,
-            if attached.contains(n) { "x" } else { " " }
-        ));
-    }
-    eprint!("{menu}");
-    let choice = ask("skill #: ")?;
-    let name = choice
-        .parse::<usize>()
-        .ok()
-        .and_then(|i| names.get(i.wrapping_sub(1)))
-        .cloned()
-        .ok_or_else(|| {
-            (
-                format!("skill: {choice:?} is not a skill number (nothing was written)"),
-                2,
-            )
-        })?;
-    let detach = attached.contains(&name);
-    let verb = |dry_run: bool| skill_cmd::Verb::Attach {
-        name: name.clone(),
-        node: node.clone(),
+    let rows: Vec<String> = names
+        .iter()
+        .map(|n| format!("[{}] {n}", if attached.contains(n) { "x" } else { " " }))
+        .collect();
+    let name = names[one(
+        &format!("skills for {node} (an attached one is detached):"),
+        &rows,
+    )?]
+    .clone();
+    skill_cmd::staging_verb(&skill_cmd::Verb::Attach {
+        detach: attached.contains(&name),
+        name,
+        node,
         composition: Some(t.key.clone()),
         local: false,
-        dry_run,
-        detach,
-    };
-    let (preview, code) = skill_cmd::staging_verb(&verb(true))?;
-    let value: Value = serde_json::from_str(preview.trim()).unwrap_or(Value::Null);
-    eprintln!("{}", value["preview"].as_str().unwrap_or(""));
-    if code != 0 {
-        return Ok((preview, code));
-    }
-    let answer = ask(&format!(
-        "{} {name} on {node}? [y/N]: ",
-        if detach { "detach" } else { "attach" }
-    ))?;
-    if !matches!(answer.as_str(), "y" | "Y" | "yes") {
-        return Ok((preview, 0));
-    }
-    skill_cmd::staging_verb(&verb(false))
+        dry_run: false,
+    })
 }
 
 #[cfg(test)]
