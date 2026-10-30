@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from harness import budget, claude_host, corpus, runner  # noqa: E402
 
 MODEL = "claude-opus-5-5"
-HOST_VERSION = "2.1.312"
+HOST_VERSION = "2.1.314"
 
 
 class Reserving:
