@@ -174,6 +174,9 @@ TEAM_SKILLS = (
      "skill_sources[0].url: must not carry userinfo (credentials go to the credential helper or the proxy, never into team.yaml)"),
     ("skill_sources:\n  - {id: t, kind: tarball, url: 'http://example.com/x.tgz', sha256: '" + DIGEST + "'}\n", 3,
      "skill_sources[0].url: plain http:// only to the loopback interface (127.0.0.1, localhost, [::1]); use https://"),
+    # §32.x feat/1b-freeze-defaults K3: a remote https archive is never pinned from its first fetch.
+    ("skill_sources:\n  - {id: t, kind: tarball, url: 'https://e.com/x.tgz'}\n", 3,
+     "skill_sources[0]: missing required key 'sha256'"),
     ("skill_sources:\n  - {id: p, kind: path, url: /srv/skills}\n", 3,
      "skill_sources[0].url: a path source is a normalized relative path from the checkout (leading ../ allowed, no absolute path)"),
     ("skill_sources:\n  - {id: t, kind: tarball, url: 'https://e.com/x.tgz', sha256: '" + DIGEST + "'}\n"

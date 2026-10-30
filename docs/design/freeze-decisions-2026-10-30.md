@@ -1,0 +1,95 @@
+# 설계 동결 결정표 (2026-10-30)
+
+**상태: 사용자 승인 2026-10-30 — "다 너의 추천안으로 진행해". 아래 모든 행은 권고안으로 확정된다.** 기본값을 바꾸는 행(K3·O2·V4·S8)은 동결 PR `feat/1b-freeze-defaults`로 구현하고, ⚠외부 행은 권고대로(P1: 11월 1일 CI green 확인 뒤 보호 적용, P2·P3: 게시는 확증 Stage C 뒤 별도 결정) 집행한다.
+
+기준: `main` 64d77ae. 출처는 설계 정본 `agent-flow-v2-design.md` §31(잠정 기본값), §32.x 각 PR의 "구현 확정"에 있는 열린 질문·사용자 결정점, §34·§35, 그리고 앞선 세션에서 남은 항목이다. 기본값은 모두 코드나 설계 본문과 대조했다. 이 표는 결정을 위한 요약이므로, 확정되면 정본 §31 행과 해당 절을 같은 PR에서 고친다(AGENTS.md 규칙).
+
+## 먼저 볼 것 (5줄)
+
+1. **`main`이 보호되지 않은 상태다** — GitHub API에서 branch protection은 404 "Branch not protected", rulesets는 `[]`다. AGENTS.md의 "`main` 보호"와 맞지 않는다. 11월 1일 Actions 쿼터가 복구되면 CI 첫 run이 green인지 확인하고, `ci.yml` 머리에 적힌 required check 8개로 보호를 켜는 것을 권한다(P1, 저장소 설정).
+2. **외부 게시(npm·GitHub Release·이름 선점)는 지금 하지 않는다.** 현재 코드에는 게시 잡이 없다. 확증 Stage C가 끝난 뒤 이름 확인과 함께 따로 결정하는 것을 권한다(P2·P3, 되돌릴 수 없음).
+3. **확증 Stage C 승인이 필요하다** — 봉인 코퍼스 v2, 가설 재등록, 예산이다. 그 전에 treatment 바이트를 바꾸는 S행(S2–S9)을 지금 값으로 동결해야 한다. Stage C 뒤에 바꾸면 새 treatment가 되어 다시 측정해야 한다.
+4. **abort 뒤 에이전트가 run을 다시 시작한 문제는 entry 스킬에 막는 규칙이 없다**(`assets/skills/agent-flow/SKILL.md` C8은 `af abort`까지만 다룬다). 이 규칙도 treatment를 바꾸므로 동결 전에 한 줄 추가하는 것을 권한다(S8).
+5. 파괴적 기본값(`uninstall --purge-state`·`gc`·편집본 처리)은 모두 dry run이거나 보존이라 일괄 승인해도 된다. 기본값을 바꾸자고 권하는 것은 세 곳뿐이다: 팀 tarball의 `--sha256` 없는 첫 pin(K3), `managed_hooks_present`의 `false`(O2), 재사용 run의 SPEC baseline(V4).
+
+표기: **⚠외부** = 밖으로 공개되거나 저장소 설정을 바꾸는 항목이라 되돌릴 수 없거나 되돌리기 어렵다. **⚠삭제** = 데이터 삭제와 관련된 항목이다. "Stage C" 열에서 Y는 확증 Stage C 전에 정해야 한다는 뜻이고, N은 동결 뒤에 정해도 된다는 뜻이다.
+
+## P. 공개·저장소 설정·환경
+
+| id | 질문 | 현재 보수 기본값 | 대안 | 권고 (이유) | Stage C |
+|---|---|---|---|---|---|
+| P1 ⚠외부 | `main` 보호와 required check를 언제 켜나 | **보호 없음**(API 404, rulesets 0). Actions 쿼터는 11월 1일까지 소진 상태라 그동안 로컬 검증 뒤 머지(§20.3). `fuzz-kani.yml`은 한 번도 돌지 않음(`docs/fuzzing.md`) | 지금 켜기 / 계속 없음 | 11월 1일 CI 첫 run(arm64 qemu·darwin 포함)이 green인지 본 뒤, required 8개(rust·build-linux-x64·python-minimum·landlock·install-smoke·build-linux-arm64·install-smoke-npm·v1-roundtrip)와 PR 필수로 켠다 (동결 commit이 CI 검증을 받아야 Stage C가 pin하는 kit을 믿을 수 있다) | Y |
+| P2 ⚠외부 | npm·GitHub Release 게시 | 하지 않음. `release.yml`은 `workflow_dispatch` dry run으로 tarball 아티팩트만 만들고 게시 잡은 없음(§32.x packaging) | 확인 뒤 게시 잡 PR(플랫폼 3개 → wrapper, `--provenance`) | Stage C 뒤까지 하지 않음 (게시한 버전은 회수할 수 없고, 아직 측정 전 제품이다) | N |
+| P3 ⚠외부 | npm 이름과 prerelease dist-tag | `agent-flow-kit`(major 2)과 `agent-flow-kit-{linux-x64,linux-arm64,darwin-arm64}`, 이름 가용성은 `[추정]`. prerelease는 `next` | scope 패키지 `@<org>/…` / `latest` | 게시를 결정할 때 가용성을 확인하고 unscoped와 `next`를 유지한다 (v1 계보와 이어지고, `latest`가 prerelease에 덮이지 않는다) | N |
+| P4 | darwin-arm64 | 빌드 정의만 있음(비required, 미서명). 소스 이식은 `feat/1b-darwin-port`로 따로 하고, 그 전까지 install.sh·release에 darwin 없음. 공증은 이후(P4 §31) | 이식 없이 1b 종료 / 지금 이식 | 이식 없이 1b를 끝내고 이식은 Stage C 뒤로 미룬다 (Stage C와 CI는 Linux 전용이다) | N |
+| P5 | AGENTS.md 환경 줄에 Node를 넣나 | 넣지 않음. 그런데 npm guard·`install-smoke-npm`은 Node ≥ 18이 없으면 skip이 아니라 실패한다(§32.x packaging) | 추가 | "Node ≥ 18 + npm(packaging guard 전용, 제품 런타임 아님)"을 추가한다 (이미 guard의 전제 조건이므로 문서를 실제에 맞춘다) | N |
+| P6 | "v1 재설치 가능"을 실제 v1로 확인하나 | V1–V8 fixture 판정(`tools/v1-roundtrip.sh`)만 함. 이 저장소는 v1을 실행하지 않음 | 사용자가 v1 설치본으로 `v1 install → v1 status`를 1회 실행 | 1b 종료 전에 사용자가 1회 확인한다 (에이전트가 할 수 없는 유일한 확인이다) | N |
+
+## D. 삭제·되돌릴 수 없는 로컬 동작
+
+| id | 질문 | 현재 보수 기본값 | 대안 | 권고 (이유) | Stage C |
+|---|---|---|---|---|---|
+| D1 ⚠삭제 | `uninstall --purge-state`의 실행과 범위 | 플래그만 주면 전체 dry run(쓰기 0), `--purge-state --apply`일 때만 실행(`--force`·TTY 확인 없음). 대상은 종결되고 깨끗한 ledger이면서 ws가 디스크·git 어디에도 없는 run뿐이고, ledger를 `archive/`에 봉인한 뒤 runtime에서 제거. **ws·int 브랜치·archive는 지우지 않음.** 종결 run의 stale claim은 제거 | `--purge-state`만으로 실행 / §7.5 판정으로 ws까지 제거 | 유지한다 (ws 삭제는 3단계 정리 계약과 함께 다뤄야 한다) | N |
+| D2 ⚠삭제 | 사용자가 편집한 kit 자산 | install의 은퇴 자산 편집본은 보존하고 1회 알림. uninstall은 편집본·git 추적 자산을 보존하고 매번 보고. kit 소유 원본 바이트는 byte-exact 백업(`backups/<G>/`) 뒤 삭제. `--force-managed`는 명시했을 때만 백업 뒤 되돌림 | v1처럼 백업 뒤 삭제 / 백업 없이 삭제 | 유지한다 (사용자 바이트를 암묵적으로 잃는 경로가 0이다) | N |
+| D3 ⚠삭제 | `af gc`와 활성 run의 지난 attempt binding 줄 | `gc`는 기본 dry run(`--apply`일 때만 삭제). 종결 run 로그만 수거. 활성 run의 `.superseded` 줄은 보고만 하고 수거 0(install-maint·multi 공통) | 기본 삭제 / 압축 재작성 | 유지한다 (append-only 로그를 다시 쓰면 owner·usage 기록이 gc 시점에 따라 달라진다) | N |
+| D4 | 정확히 일치하지 않는 v1 잔재 | 등록 항목 잔재는 지우지 않고 install 거부를 유지(사람이 지움). 파일 잔재는 보고만 하고 차단하지 않음 | 휴리스틱 제거 / 파일 잔재도 차단 | 유지한다 (모르는 바이트를 지우지 않는다) | N |
+
+## X. 기계를 떠나는 데이터(export)
+
+| id | 질문 | 현재 보수 기본값 | 대안 | 권고 (이유) | Stage C |
+|---|---|---|---|---|---|
+| X1 ⚠외부 | 무엇이 기계를 떠나도 되나, 그리고 표지 digest·identity·레지스트리 | `--support`는 `--redact-free-text`를 강제하고 render·review·verify·plan·handoff 바이트를 빼며 digest만 남김. 기본 export(같은 팀 감사용)는 원문 포함. 표지 digest는 평문 sha256. identity redaction을 끄는 플래그 없음. 통제 필드의 식별자·절대 경로는 그대로 | support 원문 opt-in / run 비밀 키 HMAC / 끄기 플래그 / 레지스트리 확장 | 전부 유지한다 (support 번들은 제3자에게 가는 것이 기본 경로다. 비밀은 append 전 `secret_shaped()`가 막고, HMAC은 받는 쪽 대조를 막는다) | N |
+
+## S. 확증 Stage C의 treatment·측정에 직접 닿는 것
+
+| id | 질문 | 현재 보수 기본값 | 대안 | 권고 (이유) | Stage C |
+|---|---|---|---|---|---|
+| S1 | 확증 Stage C 실행 승인 | 봉인 v1은 소진(탐색 120 run, $117.4). §20.3 순서는 설계 동결 → 봉인 코퍼스 v2 → 가설 재등록 → 1회(사용자 확인). 실행 규약 예산은 약 $600, §17 상한은 $2,000 | 1b 종료 조건을 더 채운 뒤 / S7 실험 먼저 | P1·S2–S9를 동결한 뒤 v2를 봉인하고 상한 $2,000 안에서 1회 실행한다 (봉인 v2는 한 번만 쓸 수 있으므로 treatment를 먼저 고정해야 한다) | Y |
+| S2 | 열린 결정·반박 상한(§35) | `decisions{max_open: 2, max_total: 8}`(override 상한 12), handoff당 `open_decisions` ≤ 4·`rebuttals` ≤ 6, `USER_DECISIONS_MAX` 3 KiB·`WORKER_NOTES_MAX` 4 KiB·`REVIEW_SHOW_MAX` 24 KiB(`af-decl/src/policy.rs` 일치). 하네스는 답하지 않고 `waiting_user_decision`을 별도 결과로 집계(2026-10-29 확정) | 다른 수치 | 유지한다 (smoke에서 상한에 닿은 run이 0이다. 바꾸면 treatment가 바뀐다) | Y |
+| S3 | render 예산과 재작업 사유 상한 | `policy.render.max_tokens` 8,000, per_skill 32 KiB(오류)·per_node 128 KiB(경고) `[추정]`. Rework reasons는 reviewer당 2 KiB·전체 3 KiB(kit 상수). envelope 상한은 `render.max_tokens` 32,000 `[잠정]` | 1a 실측 뒤 다른 수치 | 지금 값으로 동결한다 (최악 rework golden이 2,062 est_tokens로 8,000 안에 들고, "C-skill 뒤 고정"의 그 시점이 지금이다) | Y |
+| S4 | stop-gate가 막는 범위 | 한 stop 연쇄에 1회(`stop_hook_active`가 true이거나 없으면 막지 않음, 상태 쓰기 0). 막는 상태는 제어기 단계 대기와 보고되지 않은 work commit뿐이고, 사람·attestation 대기와 blocked는 알림만 | attempt당 N회 / `handoff_pending`도 막기 | 유지한다 (Stage C on arm의 "세션 뒤 정리"를 제품이 대신하며, 루프 위험이 0이다) | Y |
+| S5 | session-render: 상태 블록과 R14 참조 줄 억제 | render가 아닌 상태에서도 owner 세션에 live state 블록만 냄. 참조 줄 억제는 Claude만, 같은 sha256 전문 제출이 확인될 때만 | 출력 0(§33.10 r0) / 억제하지 않음 | 유지한다 (S3 compact 세그먼트가 재는 대상이다. 바꾸면 treatment가 바뀐다) | Y |
+| S6 | `prompt-context`(H2 미판정) | 채택하지 않음. 기본 등록 0, `af install --prompt-context`(Claude만)로만 등록하고 플래그 없는 재설치에서 사라짐. ≤ 1,024 B. `--registration shared`와 함께 쓸 수 없음 | 기본 등록 / `kit.json`에 남김 | Stage C에서는 미등록으로 둔다. C-mid H2(Stage A 약 $250)는 Stage C 뒤에 따로 승인한다 (측정 없이는 기본값이 아니다, 원칙 6) | Y |
+| S7 | 실행 0과 결과 파일 없음의 판정 | 전부 skipped인 JUnit은 `fail(no_tests)`(route `fail`). Gradle test gate의 결과 파일이 없으면 `fail(no_tests)`. 하네스 `cskill_gate`는 실행 1건으로 셈 | 결과 파일 없음은 `error(no_receipt)` → `@blocked` | 유지한다 (테스트 없는 통과를 막는다. Stage C의 done 정의가 cskill_gate에 기대고 있다) | Y |
+| S8 | abort 뒤 에이전트가 run을 다시 시작함(앞선 세션 관찰, 저장소에는 기록 없음) | entry 스킬에 금지 규칙 없음. "explicitly requested run"이라는 description과 C8 "`af abort` after the user confirms"만 있음 | 그대로(사용자 지시에 맡김) / 제품이 거부(abort 직후 `start`에 확인 요구) | SKILL.md C8에 "abort 뒤에는 사용자가 새 run을 명시하기 전까지 `af start`를 부르지 않는다" 한 줄을 넣고 동결한다 (제품 거부는 lifecycle 면제·INV를 건드리지만 스킬 문장은 그렇지 않다. 다만 treatment가 바뀌므로 지금 해야 한다) | Y |
+| S9 | reviewer pool과 그 편향 | Claude와 구독 로그인 Codex, 두 독립 reviewer의 approve가 done 전제. 탐색 실행에서 request-changes는 Codex 13/41, Claude 4/41이었고 재검토는 미룸(§34 후속 (ii)) | 한 계열만 / pool 교체 | pool을 유지하고, 사전등록 보고에 reviewer별 verdict 분리를 넣는다 (지금 바꾸면 탐색 결과와 비교할 수 없다) | Y |
+| S10 | 실행 수치 묶음 | `provider_retry{max 3, backoff [30,120,600]}`, `verify.rerun_on_fail: 1`, `attempt.max_turns: 60`, `model.fallback: forbid`, `subagents: read_only`(override 키 아님), `stale_lock_min_age_s: 30`, `stale_run_days: 7`(`af-decl/src/policy.rs` 일치) | 각 대안(§31) | 일괄 유지한다 (Stage C 환경을 고정하는 값이고, 탐색에서 문제가 된 값이 없다) | Y |
+| S11 | §31의 2026-10-28 이전 잠정 행 일괄 처리(D15 무강제 + 배너, D-M1·D-M4·D-M11·D-M15·D-M16, R15 D-P1–D-P8, G-P5·G-P6·G-P12·G-P13, verify 읽기 집합, `secret_shaped()` 패턴) | 정본에 적용됨 | 행별로 다시 논의 | 일괄 승인한다 (Stage C 탐색과 1b 구현을 거치며 반박된 행이 없다. 바꾸고 싶은 행만 골라 따로 연다) | Y |
+
+## V. verify·스택
+
+| id | 질문 | 현재 보수 기본값 | 대안 | 권고 (이유) | Stage C |
+|---|---|---|---|---|---|
+| V1 | 다중 스택 충돌 | 스택마다 `branching`·`pr`·`execution`이 다르면 `start` rc 2 `stack_conflict`. 표지 2종 + JVM build tool gate면 rc 2(override가 `gates`를 선언하면 통과). 미리보기 tree는 leader `HEAD` | 첫 스택 우선 + 배너 / 경고만 / 작업 트리 | 유지한다 (pin은 `start` 1회이고 암묵적으로 고르지 않는다) | N |
+| V2 | 다중 스택 provisioning·spec 판정 | 같은 `provision_root`는 한 verify 묶음 안에서만 공유(HOME·JUnit·Gradle 홈은 스택별). spec test는 영향 스택 전부가 green/fail이 된 뒤 testcase 합집합으로 1회 판정. host probe는 python·node | verify 사이 재사용 / 스택별 판정 / uv·git probe | 유지한다 (캐시가 Decision 입력이 되지 않는다) | N |
+| V3 | Gradle 자격 증명 | `read_dirs`에 자격 증명 파일이 있으면 거부. 비밀이 든 init script는 `start` 거부. 자격 증명이 필요한 미러는 넘김 | 허용(사용자 책임) / 별도 전달 설계 | 유지하고, 앱 파일럿 재개 때 미러 자격 증명 설계를 따로 연다 (verify 읽기 집합에 자격 증명을 넣지 않는다) | N |
+| V4 | 재사용 run의 SPEC baseline(`--reuse-existing-worktree`) | 지금대로: artifact가 있으면 `--spec`은 "never overwritten"으로 거부되고 baseline은 없음. `W-SPEC-DELTA` 배너만(거부 0) | 기존 artifact를 baseline으로 / 같은 바이트의 `--spec` 허용 | **같은 바이트의 `--spec` 허용**으로 바꾼다 (무승인 baseline 없이 재사용 경로를 열 수 있는 가장 작은 변경이다) | N |
+| V5 | 네트워크 격리 | 미지원 host는 `inherit`로 degrade + `W-NET`. 모드는 `start` 1회 pin. 격리 netns에서 `lo`는 up. 비특권은 user namespace 항등 사상 fallback | `start` 거부 / verify마다 판정 / lo down / CAP_SYS_ADMIN만 | 유지한다 (§9 그대로이고 사실이 기록·배너에 남는다) | N |
+
+## H. host·등록·다중 사용자
+
+| id | 질문 | 현재 보수 기본값 | 대안 | 권고 (이유) | Stage C |
+|---|---|---|---|---|---|
+| H1 | host 등급 표시 | `full` = delta ∅ ∧ measured(L-H 전부 n ≥ 3) ∧ `complete`(deferred check 0). `run.created.host_compat.grade`는 가용 역할의 최솟값. `doctor` warning은 rc 1 | r1 식 그대로 / 역할별 맵 / rc 0 | 유지한다 (주장이 증거 단계를 넘지 않는다, §33.1) | N |
+| H2 | 실 host 측정 범위·비용 | 지금까지 smoke만(n < 3은 `conformance.json`에 넣지 않음). 카탈로그 전수 L-H n ≥ 3(약 250 run `[추정]`)과 C-multi Stage A는 예산 확인 뒤 | 지금 전수 측정 / smoke 행 기록 | Stage C 뒤 별도 예산으로 한다 (Stage C 판정과 무관하고, 지금 등급은 보수 쪽 `degraded`다) | N |
+| H3 | Codex·OMP·Pi adapter 동작 | untracked를 보장할 수 없는 host만 등록 0 + `degraded`(Claude는 rc 2 유지). `--hosts auto`는 `claude`. Codex post hook·comment-checker는 exit 0 + `additionalContext`. bind 증거는 stdout `continue_receipt:`. int ws hook carry 없음. OMP·Pi usage는 `unobserved`. int ws 사본 drift는 기록만 | 전부 rc 2 / PATH의 CLI 전부 등록 / exit 2 / `hook_integrity` 판정 | 유지한다 (실측 근거가 있는 값이고, 캡처 전에 모양을 추측하지 않는다) | N |
+| H4 | 공유 등록(`--registration shared`) | 동료가 커밋한 공유 등록이 있을 때 무플래그 install은 rc 2 쓰기 0 + 두 선택지 안내. uninstall도 추적 파일이면 rc 2. apply 사본은 `cwd` scope host만 int ws로 carry | 무플래그가 채택 / uninstall이 편집 | 유지한다 (한 clone 한 파일 원칙을 지키며 조용한 중복 등록이 0이다) | N |
+| H5 ⚠외부 | `leader_ff: on_done`(leader 브랜치를 앞으로 이동) | 1단계 로컬 opt-in, 기본 `never`. 전제는 `done`뿐이고 #225 PR·CI 증명 결속은 6단계에서 재판정 | 6단계까지 거부 | 기본 `never` + opt-in을 유지한다 (사용자가 켜는 로컬 ff이고 PR이 없는 1단계에서 유일한 편의 경로다) | N |
+
+## K. 스킬·스택 적용과 팀 source
+
+| id | 질문 | 현재 보수 기본값 | 대안 | 권고 (이유) | Stage C |
+|---|---|---|---|---|---|
+| K1 | `skill`/`stack apply` 의미 | `--drop`과 `skill add <name>@<source>`는 설치 등급(활성 run 0). 순서가 바뀌면 허용 + `W-SKILL-ORDER`/`W-STACK-ORDER`. 팀이 허용하지 않는 scope는 `apply_mismatch` 거부. `team.yaml`이 없으면 `schema: 1`로 만듦. sugar `profile:`은 `stacks:`로 바꿈. journal은 skill과 stack 분리 | staging 층 / 순서 변경 거부 / 사람이 먼저 만듦 / journal 공유 | 유지한다 (run 중 pin이 바뀌는 경로가 0이고, 공유는 사용자 commit으로만 일어난다) | N |
+| K2 | host export 대상과 선택기 | 붙은 모든 스킬(kit 포함, entry 제외)을 SKILL.md 하나로 export. Pi는 `.agents/skills/`를 Codex와 공유. TTY 선택기는 다중 선택이고, TTY가 아니거나 CI면 rc 2 | kit 외 tier만 / Pi 전용 경로 / 단일 선택 | 유지한다 | N |
+| K3 | 팀 source 신뢰 | 허용 트리 밖 파일이 있으면 스킬 전체 거부. 트리 digest에서 mode 제외. 평문 `http://`는 tarball loopback만. **tarball에 `--sha256`이 없으면 받은 digest를 pin하고 `first fetch`로 표시** | `--sha256` 필수 / 건너뛰고 경고 / mode 포함 / https만 | **원격 https tarball은 `--sha256`을 필수로** 하고 나머지는 유지한다 (첫 다운로드 바이트가 무검증으로 `team.yaml` pin이 되어 팀 전원에게 퍼진다) | N |
+| K4 | 팀 source 네트워크 | 명시 pin한 curl(`--toolchain curl=<abs>`, PATH 탐색 없음, 바이너리에 TLS 없음). `sync`는 캐시에 없는 pin 객체만 선언 URL에서 받음. `doctor --refresh`는 opt-in이고 쓰기 0 | PATH curl / 내장 TLS / 오프라인 전용 / 캐시 저장 | 유지한다 (네트워크가 pin을 바꾸지 않는다) | N |
+
+## O. 관측·doctor
+
+| id | 질문 | 현재 보수 기본값 | 대안 | 권고 (이유) | Stage C |
+|---|---|---|---|---|---|
+| O1 | `status --watch`와 OTel | `--timeout 3600`·`--max-events 1000`(`watch.rs` 일치), 500 ms `fstatat` 감지, token 없음. OTel은 `af-events/1` stdout까지만, reviewer env 0 | 무제한 / inotify / reviewer `OTEL_RESOURCE_ATTRIBUTES` | 유지한다 (무제한이면 하네스 turn을 막는다) | N |
+| O2 | `managed_hooks_present`의 값 | 로컬 managed 파일이 없으면 `false`(원격 관리 설정은 관측하지 않음). Codex는 `null` | 양성 관측만 bool, 그 밖은 `null` | **양성 관측만 bool**로 바꾼다 (원격 설정을 보지 못했는데 `false`라고 하는 것은 "미관측은 null" 측정 규칙과 어긋난다) | N |
+| O3 | doctor severity | 팀 pin과 탐지가 불일치하는 W-P2만 warning이고 다른 스택 배너는 info. host toolchain digest 변화는 info, provider CLI digest 변화는 warning. 편집본은 info, stale origin은 warning. 네트워크 점검 없음 | 전부 warning / 전부 info | 유지한다 (새 저장소가 늘 rc 1이 되지 않는다) | N |
+| O4 | 은퇴 모델 처리 | 창은 30일 이내·은퇴 뒤 warning. 내장 세 모델은 출처 있는 날짜가 없어 `null`. **run 중 모델을 바꾸는 override 키는 없음**(`OVERRIDE_KEYS` = provider_retry.max·max_schema_errors·render.max_tokens·decisions.max_total). doctor 안내는 `af abort` 뒤 `af start --model <role>=<다른 모델>` | `model.<role>` override 키 추가 / 추정 날짜 | 유지한다 (pin 레코드 불변. 은퇴는 드물고 abort·재시작으로 충분하다) | N |

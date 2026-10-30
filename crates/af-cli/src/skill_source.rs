@@ -258,6 +258,15 @@ pub fn parse(verb: &str, rest: &[String]) -> Result<Verb, String> {
                         ("path", _, Some(_)) => {
                             return Err("--sha256 is for a tarball source".into());
                         }
+                        // §32.x feat/1b-freeze-defaults K3: a remote archive is
+                        // never pinned from its first fetch — only `file://` and
+                        // loopback `http://` bytes are.
+                        ("tarball", _, None) if url.starts_with("https://") => {
+                            return Err(format!(
+                                "--url {url:?}: a remote https tarball source needs --sha256 <the archive's sha256> \
+                                 (its first download is never pinned unchecked)"
+                            ));
+                        }
                         _ => {}
                     }
                     Ok(Verb::SourceAdd {
@@ -2717,6 +2726,15 @@ mod tests {
             ],
             &["add", "sec", "--kind", "path", "--url", "/abs"],
             &["add", "kit", "--kind", "path", "--url", "x"],
+            // §32.x feat/1b-freeze-defaults K3: a remote archive needs its pin.
+            &[
+                "add",
+                "s",
+                "--kind",
+                "tarball",
+                "--url",
+                "https://example.com/x.tgz",
+            ],
         ] {
             assert!(parse("source", &words(bad)).is_err(), "{bad:?}");
         }
@@ -2730,6 +2748,22 @@ mod tests {
                     "tarball",
                     "--url",
                     "http://127.0.0.1:8/x.tgz"
+                ])
+            )
+            .is_ok()
+        );
+        assert!(
+            parse(
+                "source",
+                &words(&[
+                    "add",
+                    "s",
+                    "--kind",
+                    "tarball",
+                    "--url",
+                    "https://example.com/x.tgz",
+                    "--sha256",
+                    &"a".repeat(64),
                 ])
             )
             .is_ok()

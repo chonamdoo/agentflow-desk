@@ -1,6 +1,6 @@
 {
   "measured": true,
-  "est_tokens": 7626,
-  "source": "golden render corpus (incl. the §34 r1 worst-case rework render: two rejecting reviewers at the kit cap) + entry skill + review angle templates (est_tokens = ceil(bytes/4)); §35 r1 two-layer/6 (P1 verb, work.md decision and rebuttal sentences, reviewer template) re-measured",
+  "est_tokens": 7666,
+  "source": "golden render corpus (incl. the §34 r1 worst-case rework render: two rejecting reviewers at the kit cap) + entry skill + review angle templates (est_tokens = ceil(bytes/4)); §35 r1 two-layer/6 (P1 verb, work.md decision and rebuttal sentences, reviewer template) re-measured; §32.x feat/1b-freeze-defaults S8 (entry skill C8 abort-restart sentence, +40) re-measured",
   "render_format": "two-layer/6"
 }

@@ -425,6 +425,26 @@ def test_https_tarball_needs_the_explicit_curl_pin_and_fetches_through_it(af_bin
         server.shutdown()
 
 
+def test_remote_https_tarball_source_requires_sha256(af_bin: Path, tmp_path: Path):
+    """원장 #224 — 유지(팀 source는 pin 바이트만) — 설계 §32.x `feat/1b-freeze-defaults` K3(§32.x `feat/1b-skill-sources` 사용자 결정점 (4) 확정): 원격 `https://` tarball은 `--sha256` 없이 `source add`할 수 없다 — curl pin 검사보다 먼저 rc 2, 받기·캐시·`team.yaml` 쓰기 0, `--dry-run`도 같다; `--sha256`을 주면 다음 단계(명시 curl pin 안내)로 간다; 첫 fetch pin은 `file://`·loopback `http://`만 남는다."""
+    rp = sh.setup(af_bin, tmp_path)
+    url = "https://skills.example.com/team/skills.tar.gz"
+    before = _everything(rp)
+    for extra in ((), ("--dry-run",)):
+        refused = _skill(rp, "source", "add", "far", "--kind", "tarball", "--url", url, *extra)
+        assert refused.returncode == 2, (extra, refused.stdout, refused.stderr)
+        text = refused.stdout + refused.stderr
+        assert "--sha256" in text and "https" in text and "--toolchain curl=" not in text, (extra, text)
+        assert _everything(rp) == before and not _cache(rp).exists(), extra
+    pinned = _json(_skill(rp, "source", "add", "far", "--kind", "tarball", "--url", url, "--sha256", "a" * 64), 2)
+    assert "--toolchain curl=" in json.dumps(pinned["errors"])
+    assert _everything(rp) == before
+    # A local archive keeps its first-fetch pin.
+    archive = _tarball(tmp_path / "local.tar.gz", {"pack/house-rules/SKILL.md": "# house rules\n"})
+    added = _json(_skill(rp, "source", "add", "near", "--kind", "tarball", "--url", f"file://{archive}"))
+    assert added["source"]["sha256"] == _sha(archive) and "first fetch" in added["source"]["trust"]
+
+
 def test_skill_source_verbs_are_install_grade_and_dry_run_is_offline(af_bin: Path, tmp_path: Path):
     """원장 #15 — 유지(linked worktree 안 설치 등급 동사는 rc 2) · #216 — 유지(활성 run이 있으면 쓰기 0) — 설계 §32.x `feat/1b-skill-sources`(`source *`·`add <name>@<source>`·`sync`·`update`는 설치 등급; `--dry-run`은 캐시만 읽고 네트워크·쓰기 0)."""
     upstream = _upstream(tmp_path)

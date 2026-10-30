@@ -299,14 +299,20 @@ def _managed(tmp_path: Path, name: str, body) -> Path:
     return path
 
 
+_HOOK = {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "true"}]}]}
+
+
 @pytest.mark.parametrize("case,body,want", [
-    ("hooks", {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "true"}]}]}}, True),
-    ("absent", None, False),
+    ("hooks", {"hooks": _HOOK}, True),
+    # §32.x feat/1b-freeze-defaults O2: only a positive observation is a bool.
+    ("absent", None, None),
+    ("no-hooks", {"permissions": {}, "hooks": {"Stop": []}}, None),
+    ("disabled", {"disableAllHooks": True, "hooks": _HOOK}, None),
     ("fifo", "fifo", None),
 ])
 def test_reviewer_provenance_records_managed_hooks_observed_before_spawn(af_bin: Path, tmp_path: Path,
                                                                          case, body, want):
-    """원장 #295 — 유지(host 설정은 읽기 전용, 일반 파일만 — 연 파일을 type 검사) — 설계 §32.x feat/1b-observability 3(G-P20): 제어기가 reviewer spawn 직전 Claude managed settings를 관측해 `provenance.managed_hooks_present`에 기록한다 — hook 선언 → true, 파일 부재 → false, FIFO(정규 파일 아님) → null이며 막히지 않는다; Codex는 선언된 위치가 없어 null; 어느 값이든 승인 판정을 바꾸지 않는다."""
+    """원장 #295 — 유지(host 설정은 읽기 전용, 일반 파일만 — 연 파일을 type 검사) — 설계 §32.x feat/1b-observability 3(G-P20): 제어기가 reviewer spawn 직전 Claude managed settings를 관측해 `provenance.managed_hooks_present`에 기록한다 — hook 선언 → true, 그 밖(파일 부재·hook 없음·`disableAllHooks`·FIFO(정규 파일 아님 — 막히지 않는다)) → null(§32.x `feat/1b-freeze-defaults` O2 — 양성 관측만 bool); Codex는 선언된 위치가 없어 null; 어느 값이든 승인 판정을 바꾸지 않는다."""
     rp, body_, _ = rh.setup(af_bin, tmp_path)
     path = _managed(tmp_path, "managed-settings.json", body)
     env = {**rh.config(tmp_path, {}), "AF_TEST_CLAUDE_MANAGED_SETTINGS": str(path)}

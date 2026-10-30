@@ -477,9 +477,12 @@ fn managed_hooks_present(provider: &str) -> Option<bool> {
     observe_managed_settings(&path)
 }
 
-/// Absent → `false`; not openable, not a regular file (judged on the opened
-/// fd — a FIFO never blocks: `O_NONBLOCK`), over the cap or not a JSON
-/// object → `null`; otherwise [`managed_hooks_in`]. Read only (#295).
+/// Only a positive observation is a bool (§32.x feat/1b-freeze-defaults
+/// O2): managed hooks declared → `true`; everything else — absent, not
+/// openable, not a regular file (judged on the opened fd — a FIFO never
+/// blocks: `O_NONBLOCK`), over the cap, not a JSON object, no hook or
+/// `disableAllHooks` — is `null`, since the remote (server-managed)
+/// settings are not observed. Read only (#295).
 fn observe_managed_settings(path: &Path) -> Option<bool> {
     use rustix::fs::{Mode, OFlags};
     let fd = match rustix::fs::open(
@@ -488,9 +491,6 @@ fn observe_managed_settings(path: &Path) -> Option<bool> {
         Mode::empty(),
     ) {
         Ok(fd) => fd,
-        Err(e) if e == rustix::io::Errno::NOENT || e == rustix::io::Errno::NOTDIR => {
-            return Some(false);
-        }
         Err(_) => return None,
     };
     let file = fs::File::from(fd);
@@ -506,7 +506,7 @@ fn observe_managed_settings(path: &Path) -> Option<bool> {
         return None;
     }
     match serde_json::from_slice::<Value>(&bytes).ok()? {
-        Value::Object(settings) => Some(managed_hooks_in(&settings)),
+        Value::Object(settings) => managed_hooks_in(&settings).then_some(true),
         _ => None,
     }
 }
@@ -1413,28 +1413,23 @@ mod tests {
         };
         let hook = r#"{"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": "true"}]}]}}"#;
         assert_eq!(observe_managed_settings(&write("a.json", hook)), Some(true));
+        // §32.x feat/1b-freeze-defaults O2: only a positive observation is a bool.
         assert_eq!(
             observe_managed_settings(&write("b.json", r#"{"hooks": {"Stop": []}, "x": 1}"#)),
-            Some(false)
+            None
         );
         assert_eq!(
             observe_managed_settings(&write("c.json", r#"{"permissions": {}}"#)),
-            Some(false)
+            None
         );
         let disabled = hook.replacen('{', r#"{"disableAllHooks": true, "#, 1);
-        assert_eq!(
-            observe_managed_settings(&write("d.json", &disabled)),
-            Some(false)
-        );
+        assert_eq!(observe_managed_settings(&write("d.json", &disabled)), None);
         assert_eq!(observe_managed_settings(&write("e.json", "[1]")), None);
         assert_eq!(observe_managed_settings(&write("f.json", "{nope")), None);
-        assert_eq!(
-            observe_managed_settings(&root.join("absent.json")),
-            Some(false)
-        );
+        assert_eq!(observe_managed_settings(&root.join("absent.json")), None);
         assert_eq!(
             observe_managed_settings(&root.join("a.json").join("below")),
-            Some(false)
+            None
         );
         assert_eq!(observe_managed_settings(&root), None);
         let big = "x".repeat((MANAGED_SETTINGS_MAX + 1) as usize);
