@@ -1921,6 +1921,149 @@ fn matches_glob(pattern: &str, name: &str) -> bool {
     go(pattern.as_bytes(), name.as_bytes())
 }
 
+/// Copy the `cwd`-scope host registrations into a new int ws (design §32.x
+/// `feat/1b-multi` 2; U2 (4), P17) through the #142 [`carry`] — the same
+/// refusals, the same journal — and say what `ws.allocated` records:
+/// `{host: {file, digest, carry: none|copied|skipped}}`, `null` with no host.
+/// A Codex copy needs Codex's per-path trust there (`setup.host_notes`).
+fn carry_registrations(
+    record: &af_install::kitjson::KitRecord,
+    leader: &Path,
+    ws: &Path,
+    setup: &mut Value,
+) -> Value {
+    let Some(regs) = record.value["host_registrations"].as_object() else {
+        return Value::Null;
+    };
+    if regs.is_empty() {
+        return Value::Null;
+    }
+    let mut out = Map::new();
+    let mut notes = Vec::new();
+    for (host, reg) in regs {
+        let Some(file) = reg.get("file").and_then(Value::as_str) else {
+            continue;
+        };
+        let scope = af_host::Host::parse(host)
+            .and_then(af_host::caps::capabilities)
+            .and_then(|c| {
+                c.registration
+                    .iter()
+                    .find(|r| r.file == file)
+                    .map(|r| r.scope)
+            });
+        if scope != Some(af_host::caps::RegistrationScope::Cwd) {
+            out.insert(
+                host.clone(),
+                json!({"file": file, "digest": reg.get("digest").cloned().unwrap_or(Value::Null),
+                       "carry": "none"}),
+            );
+            continue;
+        }
+        let copied = carry(leader, ws, &[file.to_owned()]);
+        let ok = copied["copied"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c == file));
+        for key in ["copied", "skipped"] {
+            if let (Some(into), Some(items)) = (setup[key].as_array_mut(), copied[key].as_array()) {
+                into.extend(items.iter().cloned());
+            }
+        }
+        let digest = ok
+            .then(|| {
+                af_install::fsutil::read_regular(&ws.join(file))
+                    .ok()
+                    .flatten()
+            })
+            .flatten()
+            .map(|b| af_core::ledger::sha256_hex(&b));
+        let carried = if digest.is_some() {
+            "copied"
+        } else {
+            "skipped"
+        };
+        out.insert(
+            host.clone(),
+            json!({"file": file, "digest": digest, "carry": carried}),
+        );
+        if host == "codex" && carried == "copied" {
+            notes.push(format!(
+                "codex: the agent-flow hooks were copied into {} — Codex trusts hooks per path: \
+                 review and trust them there (/hooks) before starting Codex in that workspace; \
+                 until then Codex runs none of them there",
+                ws.join(file).display()
+            ));
+        }
+    }
+    if !notes.is_empty() {
+        setup["host_notes"] = json!(notes);
+    }
+    Value::Object(out)
+}
+
+/// Carry the `af skill apply` copies of the `cwd`-scope hosts that were
+/// carried (design §32.x `feat/1b-multi` 2): a host that reads its
+/// registration from the session checkout reads its skill root there too.
+/// Only copies apply still owns (the leader bytes = the recorded sha256)
+/// follow, through the same #142 [`carry`]; a user-edited or unreadable
+/// copy stays behind. Returns the `{path, sha256}` rows `ws.allocated`
+/// records (`skill_exports`).
+fn carry_skill_exports(
+    host_registrations: &Value,
+    leader: &Path,
+    ws: &Path,
+    setup: &mut Value,
+) -> Vec<Value> {
+    let carried_hosts: Vec<&str> = host_registrations
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, r)| r["carry"] == "copied")
+                .map(|(h, _)| h.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    if carried_hosts.is_empty() {
+        return Vec::new();
+    }
+    let Ok(root) = af_install::fsutil::Root::open(leader) else {
+        return Vec::new();
+    };
+    let Ok((_, Some(files))) = af_install::skill_export::read_record(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (path, rec) in &files {
+        let for_carried = rec["hosts"].as_array().is_some_and(|hs| {
+            hs.iter()
+                .any(|h| h.as_str().is_some_and(|h| carried_hosts.contains(&h)))
+        });
+        let Some(recorded) = rec["sha256"].as_str() else {
+            continue;
+        };
+        let owned = af_install::fsutil::read_regular(&leader.join(path))
+            .ok()
+            .flatten()
+            .is_some_and(|b| af_core::ledger::sha256_hex(&b) == recorded);
+        if !for_carried || !owned {
+            continue;
+        }
+        let copied = carry(leader, ws, std::slice::from_ref(path));
+        for key in ["copied", "skipped"] {
+            if let (Some(into), Some(items)) = (setup[key].as_array_mut(), copied[key].as_array()) {
+                into.extend(items.iter().cloned());
+            }
+        }
+        if copied["copied"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c == path.as_str()))
+        {
+            out.push(json!({"path": path, "sha256": recorded}));
+        }
+    }
+    out
+}
+
 fn carry(leader: &Path, ws: &Path, patterns: &[String]) -> Value {
     let mut copied = Vec::new();
     let mut skipped = Vec::new();
@@ -3351,6 +3494,23 @@ fn write_journaled(
             format!("{} is not a registered worktree", plan.ws_path.display()),
         )
     })?;
+    let mut setup = if plan.reuse {
+        json!({"copied": [], "skipped": []})
+    } else {
+        carry(&ctx.leader, &plan.ws_path, &plan.carry)
+    };
+    // §32.x feat/1b-multi 2: `cwd`-scope host registrations follow into the
+    // new int ws (an adopted checkout is the user's: nothing is written).
+    let host_registrations = if plan.reuse {
+        Value::Null
+    } else {
+        carry_registrations(&ctx.record, &ctx.leader, &plan.ws_path, &mut setup)
+    };
+    let skill_exports = if plan.reuse {
+        Vec::new()
+    } else {
+        carry_skill_exports(&host_registrations, &ctx.leader, &plan.ws_path, &mut setup)
+    };
     // The genesis ledger, with the checkout identity `ws.allocated` records
     // (v2.10.10 §5: the claim projects it).
     let mut records = plan.records.clone();
@@ -3363,6 +3523,10 @@ fn write_journaled(
                 identity["btime_ns"] = json!(btime);
             }
             r["payload"]["identity"] = identity;
+            r["payload"]["host_registrations"] = host_registrations.clone();
+            if !skill_exports.is_empty() {
+                r["payload"]["skill_exports"] = json!(skill_exports);
+            }
         }
     }
     let genesis = seal_all(&plan.run, records).map_err(|why| {
@@ -3371,11 +3535,6 @@ fn write_journaled(
             format!("the genesis ledger does not seal: {why}"),
         )
     })?;
-    let setup = if plan.reuse {
-        json!({"copied": [], "skipped": []})
-    } else {
-        carry(&ctx.leader, &plan.ws_path, &plan.carry)
-    };
     // The carried files are start's own (not work) for a later undo.
     j.carried = setup["copied"]
         .as_array()
@@ -3397,6 +3556,9 @@ fn write_journaled(
         })
         .collect();
     j.save(common).map_err(|e| io_fail("start journal", e))?;
+    if fault("fail_after_carry") {
+        return Err(injected("fail_after_carry"));
+    }
     if let Some(spec) = &plan.spec {
         write_spec(&plan.ws_path, spec, j, common)?;
     }
@@ -3461,6 +3623,11 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
         let ctx = context(&opts)?;
         let plan = plan(&opts, &ctx)?;
         let (setup, genesis) = write(&ctx, &plan)?;
+        for note in setup["host_notes"].as_array().into_iter().flatten() {
+            if let Some(note) = note.as_str() {
+                eprintln!("start: {note}");
+            }
+        }
         let mut report = plan.report.clone();
         report["setup"] = setup;
         let read = af_core::read(&genesis, &plan.run);

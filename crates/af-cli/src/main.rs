@@ -39,6 +39,7 @@ mod hook;
 mod host;
 mod interp;
 mod journal;
+mod leader_ff;
 mod lifecycle;
 mod live;
 mod observe;

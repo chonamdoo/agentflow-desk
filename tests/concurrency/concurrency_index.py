@@ -25,7 +25,9 @@ T_GUARDS: dict[str, dict] = {
         "test_hooks::test_stamp_cache_concurrent_writers_keep_detection"]},
     "T6": {"what": "int ws 동시 생성(M개)", "stage": "1a", "guards": [
         "test_start_fin::test_parallel_starts_on_a_damaged_repo_id_converge_on_one_id",
-        "test_start_review::test_parallel_adopting_starts_adopt_a_checkout_once"]},
+        "test_start_review::test_parallel_adopting_starts_adopt_a_checkout_once",
+        # 1b M=4 with a barrier (design §32.x `feat/1b-multi` 6).
+        "test_t6_four_int_ws::test_t6_four_concurrent_starts_get_unique_int_ws_and_leave_the_leader_clean"]},
     "T7": {"what": "take-over(U1)·crash 주입·반복", "stage": "1a", "guards": [
         "test_cli_lifecycle::test_takeover_is_an_attempt_rotation_with_a_single_commit_point",
         "test_start_rr::test_parallel_take_overs_rotate_the_attempt_once",

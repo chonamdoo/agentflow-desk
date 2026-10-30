@@ -702,3 +702,31 @@ def test_v1_residue_scan_never_reads_apply_exports_as_v1(af_bin: Path, tmp_path:
     done = _uninstall(rp)
     assert done.returncode == 0 and "v1 residue" not in done.stdout + done.stderr, done.stdout
     assert not (rp.leader / ".omp" / "skills").exists() and not (rp.leader / ".agents").exists()
+
+
+def test_start_carries_apply_owned_copies_of_cwd_scope_hosts_into_the_int_ws(af_bin: Path, tmp_path: Path):
+    """원장 #142 — 유지(carry는 같은 함수·journal, 사용자 바이트는 옮기지 않는다) — 설계 §32.x `feat/1b-multi` 2(§32.x `feat/1b-skill-apply` "int ws export carry(PR 15)"): 등록을 int ws로 복사한 `cwd` scope host(Codex)의 apply 소유 사본은 같은 바이트로 int ws에 따라가고 `ws.allocated.skill_exports[{path, sha256}]`에 기록된다; `repo_root` host(Claude) 사본과 사용자가 고친 사본은 따라가지 않는다."""
+    rp = sh.setup(af_bin, tmp_path, install_args=("--hosts", "claude,codex"))
+    _place(rp, "house-rules", EXECUTABLE)
+    _json(_skill(rp, "attach", "house-rules", "--node", "work"))
+    done = _json(_skill(rp, "apply"))
+    sh.commit_all(rp, "apply")
+    codex_paths = sorted(e["path"] for e in done["exports"] if "codex" in e["hosts"] and e["status"] == "written")
+    assert codex_paths and all(p.startswith(".agents/skills/") for p in codex_paths)
+    body, _ = sh.ok_start(rp)
+    ws = sh.ws_of(body)
+    allocated = sh.one(rp, body["run"], "ws.allocated")
+    carried = {e["path"]: e["sha256"] for e in allocated["skill_exports"]}
+    assert sorted(carried) == codex_paths
+    for path in codex_paths:
+        assert (ws / path).read_bytes() == (rp.leader / path).read_bytes()
+        assert carried[path] == hashlib.sha256((rp.leader / path).read_bytes()).hexdigest()
+    assert not (ws / ".claude" / "skills" / "house-rules").exists()
+    assert rp.git("status", "--porcelain", "--untracked-files=all", "--", ".agents", cwd=ws) == ""
+    # A copy the user edited is the user's: it stays behind.
+    edited = rp.leader / codex_paths[0]
+    edited.write_text(edited.read_text("utf-8") + "\nmy note\n", encoding="utf-8")
+    body2, _ = sh.ok_start(rp)
+    allocated2 = sh.one(rp, body2["run"], "ws.allocated")
+    assert codex_paths[0] not in {e["path"] for e in allocated2.get("skill_exports") or []}
+    assert not (sh.ws_of(body2) / codex_paths[0]).exists()

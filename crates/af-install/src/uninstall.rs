@@ -360,6 +360,23 @@ fn plan_hooks_file(
     git: Option<&str>,
     plan: &mut Vec<Action>,
 ) -> Result<(), String> {
+    plan_hooks_file_as(root, leader, file, false, binaries, git, plan)
+}
+
+/// [`plan_hooks_file`] for `.claude/settings.json` when `portable`: the
+/// managed entries are the portable ones (`"$CLAUDE_PROJECT_DIR"/.agent-flow/
+/// bin/af hook …`, design §32.x `feat/1b-multi` 1). The same tracked-file
+/// rule holds — a tracked shared file is team configuration: uninstall
+/// refuses (nothing written) and says how to unshare it first.
+fn plan_hooks_file_as(
+    root: &Root,
+    leader: &Path,
+    file: &'static str,
+    portable: bool,
+    binaries: &[PathBuf],
+    git: Option<&str>,
+    plan: &mut Vec<Action>,
+) -> Result<(), String> {
     let bytes = match root.read(Path::new(file)) {
         Ok(Some(b)) => b,
         Ok(None) => return Ok(()),
@@ -372,9 +389,13 @@ fn plan_hooks_file(
     let value = serde_json::from_slice::<Value>(&bytes)
         .map_err(|e| format!("{file}: not JSON ({e}); nothing was written"))?;
     let managed = |h: &Value| {
-        h.get("command")
-            .and_then(Value::as_str)
-            .is_some_and(|c| binaries.iter().any(|b| claude::is_managed(c, b)))
+        h.get("command").and_then(Value::as_str).is_some_and(|c| {
+            if portable {
+                claude::is_managed_for(&claude::CLAUDE_SHARED, c, Path::new(""))
+            } else {
+                binaries.iter().any(|b| claude::is_managed(c, b))
+            }
+        })
     };
     let (value, removed) = claude::remove_hooks(value, managed)
         .map_err(|e| format!("{file}: {e}; nothing was written"))?;
@@ -383,6 +404,14 @@ fn plan_hooks_file(
     }
     match git_tracks(git, leader, file) {
         Some(false) => {}
+        Some(true) if portable => {
+            return Err(format!(
+                "{file} is tracked by git and holds the shared agent-flow registration (team \
+                 configuration) — run `af install --registration local` first (it removes the \
+                 portable entries; commit that change to stop sharing), then `af uninstall`; \
+                 nothing was written"
+            ));
+        }
         Some(true) => {
             return Err(format!(
                 "{file} is tracked by git; host registration must stay machine-local — nothing \
@@ -633,6 +662,19 @@ pub fn uninstall<G>(
                 &root,
                 &leader,
                 claude::SETTINGS,
+                &binaries,
+                git.as_deref(),
+                &mut plan,
+            ) {
+                return out.refuse(e);
+            }
+            // (a″) the shared form (§32.x feat/1b-multi 1): portable entries
+            // of `.claude/settings.json`, under the same tracked-file rule.
+            if let Err(e) = plan_hooks_file_as(
+                &root,
+                &leader,
+                claude::SHARED_SETTINGS,
+                true,
                 &binaries,
                 git.as_deref(),
                 &mut plan,

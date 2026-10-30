@@ -518,7 +518,8 @@ def test_install_help_writes_nothing_and_unknown_args_are_rejected(af_bin: Path,
         assert ih.tree_state(leader) == before
     for args in (("--bogus",), ("--profile",), ("--hosts",), ("--hosts", "vim"), ("--toolchain", "git"),
                  ("--toolchain", "git=relative/git"), ("extra",), ("--registration",),
-                 ("--restore-backup",)):
+                 ("--restore-backup",), ("--registration", "team"),
+                 ("--registration", "shared", "--registration", "local")):
         result = ih.install(af_bin, leader, home, *args)
         assert result.returncode == 2, (args, result.stdout)
         assert result.stdout == ""
@@ -1500,6 +1501,30 @@ def test_gc_is_a_dry_run_by_default_and_collects_only_ended_runs_binding_logs(af
     assert (lf.run_dir(common, ended) / "ledger.jsonl").is_file()
     again = ih.run(af_bin, "gc", "--apply", cwd=leader, home=home)
     assert again.returncode == 0 and "removed:" not in again.stdout
+
+
+def test_gc_reports_superseded_bindings_and_receipts_and_keeps_them(af_bin: Path, leader: Path, home: Path):
+    """원장 해당 없음 — 설계 §32.x `feat/1b-multi` 4·§31: 활성 run의 지난 attempt binding 줄(`.superseded`)은 owner·carried owner·host usage·spool session 허용의 입력이라 `gc --apply`도 지우지 않고 개수만 보고한다; lifecycle receipt는 저장되지 않으므로 수거 대상 0을 한 줄로 말한다(쓰기 0)."""
+    ih.ok_install(af_bin, leader, home, "--ci")
+    common = ih.common(leader)
+    active = lf.run_id(9)
+    lf.write_run(common, active, lf.base_run() + [lf.attempt_reserved("t1", 2, nonce="nonce-2"),
+                                                  lf.attempt_reserved("t1", 3, nonce="nonce-3")])
+    log = lf.run_dir(common, active) / "bindings.jsonl"
+    log.write_bytes(b"".join(b'{"schema": 1, "run": "%s", "attempt": %d}\n' % (active.encode(), n)
+                             for n in (1, 1, 2, 3)))
+    os.chmod(log, 0o600)
+    _active_claim(leader, active)
+    before = log.read_bytes()
+    for args in ((), ("--apply",)):
+        result = ih.run(af_bin, "gc", *args, cwd=leader, home=home)
+        assert result.returncode == 0, result.stderr
+        lines = result.stdout.splitlines()
+        assert f"kept: run {active} (active)" in lines, result.stdout
+        assert (f"kept: {log} (run {active} active: 3 superseded binding lines of earlier attempts "
+                "— the run still reads them)") in lines, result.stdout
+        assert "receipts: none stored (lifecycle receipts live only in the tool output)" in lines
+        assert log.read_bytes() == before
 
 
 def test_gc_runs_only_from_the_leader_and_under_the_install_lease(af_bin: Path, leader: Path, home: Path,

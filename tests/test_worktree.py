@@ -60,7 +60,11 @@ def test_worktree_add_uses_full_ref_names_no_track_and_rejects_option_shaped_ref
     ws = sh.ws_of(body)
     assert sh.one(rp, body["run"], "ws.allocated") == {
         "ws": f"int-{body['run']}", "kind": "integration", "path": str(ws),
-        "branch": f"refs/heads/int-{body['run']}", "base_oid": base, "host_registrations": None,
+        "branch": f"refs/heads/int-{body['run']}", "base_oid": base,
+        # §32.x feat/1b-multi 2: Claude (`repo_root`) is recorded, never carried.
+        "host_registrations": {"claude": {
+            "file": ".claude/settings.local.json", "carry": "none",
+            "digest": ih.kit_json(rp.leader)["host_registrations"]["claude"]["digest"]}},
         # v2.10.10 §5: the checkout's registration identity.
         "identity": sh.one(rp, body["run"], "ws.allocated")["identity"]}
     assert sh.one(rp, body["run"], "ws.allocated")["identity"]["entry"] == f"int-{body['run']}"

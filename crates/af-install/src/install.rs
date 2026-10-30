@@ -36,6 +36,7 @@ use crate::{
 
 pub const USAGE: &str = "\
 usage: af install [--root <dir>] [--profile <id>]... [--hosts <hosts>] [--no-hooks] [--ci]
+                  [--registration local|shared]
                   [--toolchain <name>=<abs path>]... [--replace-managed-binary] [--recover]
                   [--force-managed] [--restore-backup <path>]... [--migrate-root-context]
                   [--remove-v1-registrations]
@@ -49,6 +50,10 @@ and pi: each host's hooks go into its machine-local, untracked file
 (.claude/settings.local.json, .codex/hooks.json, .omp/extensions/ and
 .pi/extensions/agent-flow-hooks.ts); a Codex/OMP/Pi file that cannot stay
 untracked leaves that host unregistered (degraded).
+--registration shared puts Claude's hooks into the tracked .claude/settings.json
+in a portable form (\"$CLAUDE_PROJECT_DIR\"/.agent-flow/bin/af, no machine path)
+for the team to commit; every clone still runs install. `local` (the default)
+keeps them machine-local. A clone's Claude registration is one file.
 --recover keeps damaged installation records under kit/corrupt-<n>/ and
 reinstalls, backing up every managed file of unknown origin first.
 Assets the kit no longer ships are removed only when they still hold the
@@ -65,7 +70,16 @@ v1 hook registrations left in the host files refuse the install;
 ";
 
 /// The stage-1b options of later PRs: recognised, refused in this release.
-const LATER_OPTIONS: [&str; 1] = ["--registration"];
+const LATER_OPTIONS: [&str; 0] = [];
+
+/// Where Claude's managed hooks live (design §32.x `feat/1b-multi` 1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RegistrationForm {
+    /// `.claude/settings.local.json`, machine-local and untracked (1a).
+    Local,
+    /// `.claude/settings.json`, the portable entries a team commits.
+    Shared,
+}
 
 /// The editable asset trees the receipt records (packaging r1 §6.4).
 pub(crate) const TREES: [&str; 3] = [
@@ -168,6 +182,8 @@ pub struct Options {
     pub migrate_root_context: bool,
     /// Backups to put back in place (`.agent-flow/backups/<g>/…`).
     pub restore: Vec<String>,
+    /// `--registration local|shared`; `None` = the recorded form (else local).
+    pub registration: Option<RegistrationForm>,
     /// §32.x 1b-uninstall-v1: remove the exact v1 registrations (backed up).
     pub remove_v1: bool,
 }
@@ -277,6 +293,21 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
             "--force-managed" if inline.is_none() => opts.force_managed = true,
             "--migrate-root-context" if inline.is_none() => opts.migrate_root_context = true,
             "--restore-backup" => opts.restore.push(value_of(flag, inline, &mut iter)?),
+            "--registration" => {
+                if opts.registration.is_some() {
+                    return Err("--registration given twice".to_owned());
+                }
+                let value = value_of(flag, inline, &mut iter)?;
+                opts.registration = Some(match value.as_str() {
+                    "local" => RegistrationForm::Local,
+                    "shared" => RegistrationForm::Shared,
+                    other => {
+                        return Err(format!(
+                            "--registration {other}: expected `local` or `shared`"
+                        ));
+                    }
+                });
+            }
             "--remove-v1-registrations" if inline.is_none() => opts.remove_v1 = true,
             f if LATER_OPTIONS.contains(&f) => {
                 return Err(format!("{f} is not available in this release (stage 1b)"));
@@ -286,6 +317,19 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     if opts.ci && !hosts_given {
         opts.claude = false;
+    }
+    if opts.registration == Some(RegistrationForm::Shared) {
+        if !opts.claude {
+            return Err(
+                "--registration shared needs a host with portable registration (claude); add it to --hosts"
+                    .to_owned(),
+            );
+        }
+        if !opts.hooks {
+            return Err(
+                "--no-hooks with --registration shared: leave out --registration".to_owned(),
+            );
+        }
     }
     if !opts.hooks && (opts.omp || opts.pi) {
         return Err(
@@ -675,7 +719,18 @@ fn root_context_report(root: &Root, leader: &Path) -> Vec<String> {
 }
 
 /// (digest the plan read, bytes to write, backup of unknown-origin bytes).
-type SettingsPlan = (Option<String>, Vec<u8>, Option<Vec<u8>>);
+/// One Claude settings file this install writes (§32.x `feat/1b-multi` 1):
+/// the registration file of the chosen form, or the other form's file
+/// losing its managed entries (one file per clone).
+struct ClaudeFile {
+    rel: &'static str,
+    planned: Option<String>,
+    bytes: Vec<u8>,
+    backup: Option<Vec<u8>>,
+    /// The file kit.json records as the Claude registration.
+    registration: bool,
+    note: Option<String>,
+}
 
 /// One registration file `--remove-v1-registrations` rewrites (§32.x
 /// feat/1b-uninstall-v1): its exact v1 entries go, a byte-exact copy first.
@@ -1577,9 +1632,20 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
 
     // Host registration plan (U2: machine-local, untracked regular file).
     let binary_path = layout.binary();
-    let mut settings_plan: Option<SettingsPlan> = None;
+    let mut claude_files: Vec<ClaudeFile> = Vec::new();
     let mut entry_plan: Option<bool> = None;
     let mut host_patterns: Vec<&str> = Vec::new();
+    // The Claude registration's form (§32.x `feat/1b-multi` 1): the flag,
+    // else the recorded form, else local.
+    let recorded_shared = previous
+        .as_ref()
+        .is_some_and(|p| crate::status::is_shared(&p.value["host_registrations"]["claude"]));
+    let form = opts.registration.unwrap_or(if recorded_shared {
+        RegistrationForm::Shared
+    } else {
+        RegistrationForm::Local
+    });
+    let mut claude_spec: &'static claude::Spec = &claude::CLAUDE;
     let mut settings_v1: Vec<(String, String)> = Vec::new();
     if opts.claude {
         if std::fs::symlink_metadata(leader.join(".claude")).is_ok_and(|m| !m.is_dir()) {
@@ -1640,19 +1706,166 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 Err(e) => return out.refuse(format!("git: {e}")),
             }
         }
-        let merged = match claude::merge(existing, &binary_path, opts.hooks) {
-            Ok(v) => v,
-            Err(e) => return out.refuse(format!("{e}; nothing was written")),
+        // The shared file: read for its portable entries in either form.
+        let shared_bytes = match root.read(Path::new(claude::SHARED_SETTINGS)) {
+            Ok(b) => b,
+            Err(e) => {
+                return out.refuse(format!(
+                    "{}: {e} (symlink or special file); nothing was written",
+                    claude::SHARED_SETTINGS
+                ));
+            }
         };
-        let mut bytes = serde_json::to_vec_pretty(&merged).expect("JSON serialises");
-        bytes.push(b'\n');
-        let planned = existing_bytes.as_deref().map(fsutil::sha256_hex);
-        let backup = ((unknown_origin || !settings_v1.is_empty())
-            && existing_bytes
-                .as_deref()
-                .is_some_and(|b| b != bytes.as_slice()))
-        .then(|| existing_bytes.clone().unwrap_or_default());
-        settings_plan = Some((planned, bytes, backup));
+        let shared_value = match &shared_bytes {
+            None => None,
+            Some(bytes) => match serde_json::from_slice::<Value>(bytes) {
+                Ok(v) => Some(v),
+                Err(e) if form == RegistrationForm::Shared => {
+                    return out.refuse(format!(
+                        "{}: not JSON ({e}); nothing was written",
+                        claude::SHARED_SETTINGS
+                    ));
+                }
+                // Not ours to judge in the local form (no portable entry).
+                Err(_) => None,
+            },
+        };
+        let shared_has_portable = shared_value.as_ref().is_some_and(|v| {
+            !claude::managed_projection_for(&claude::CLAUDE_SHARED, v, &binary_path).is_empty()
+        });
+        if form == RegistrationForm::Local && opts.registration.is_none() && shared_has_portable {
+            return out.refuse(format!(
+                "{} carries the shared agent-flow registration (committed by a teammate?) — run                  `af install --registration shared` to use it, or `af install --registration local`                  to remove it from that file; nothing was written",
+                claude::SHARED_SETTINGS
+            ));
+        }
+        let pretty = |value: &Value| {
+            let mut bytes = serde_json::to_vec_pretty(value).expect("JSON serialises");
+            bytes.push(b'\n');
+            bytes
+        };
+        let backup_of = |existing: &Option<Vec<u8>>, bytes: &[u8]| {
+            (unknown_origin && existing.as_deref().is_some_and(|b| b != bytes))
+                .then(|| existing.clone().unwrap_or_default())
+        };
+        // §32.x 1b-uninstall-v1: a local file that loses v1 entries is backed up first.
+        let local_backup = |bytes: &[u8]| {
+            ((unknown_origin || !settings_v1.is_empty())
+                && existing_bytes.as_deref().is_some_and(|b| b != bytes))
+            .then(|| existing_bytes.clone().unwrap_or_default())
+        };
+        match form {
+            RegistrationForm::Local => {
+                let merged = match claude::merge(existing, &binary_path, opts.hooks) {
+                    Ok(v) => v,
+                    Err(e) => return out.refuse(format!("{e}; nothing was written")),
+                };
+                let bytes = pretty(&merged);
+                let planned = existing_bytes.as_deref().map(fsutil::sha256_hex);
+                let backup = local_backup(&bytes);
+                claude_files.push(ClaudeFile {
+                    rel: claude::SETTINGS,
+                    planned,
+                    bytes,
+                    backup,
+                    registration: true,
+                    note: None,
+                });
+                if shared_has_portable {
+                    let removed = match claude::merge_for(
+                        &claude::CLAUDE_SHARED,
+                        shared_value,
+                        &binary_path,
+                        false,
+                    ) {
+                        Ok(v) => v,
+                        Err(e) => return out.refuse(format!("{e}; nothing was written")),
+                    };
+                    let bytes = pretty(&removed);
+                    claude_files.push(ClaudeFile {
+                        rel: claude::SHARED_SETTINGS,
+                        planned: shared_bytes.as_deref().map(fsutil::sha256_hex),
+                        backup: backup_of(&shared_bytes, &bytes),
+                        bytes,
+                        registration: false,
+                        note: Some(format!(
+                            "removed the shared registration from {} — commit the change to stop sharing",
+                            claude::SHARED_SETTINGS
+                        )),
+                    });
+                }
+            }
+            RegistrationForm::Shared => {
+                claude_spec = &claude::CLAUDE_SHARED;
+                // A planted link would turn the portable command into the
+                // repository's own executable (§8 공격면).
+                match git_tracks(git.as_deref(), &leader, claude::PORTABLE_LINK) {
+                    Some(false) => {}
+                    Some(true) => {
+                        return out.refuse(format!(
+                            "{} is tracked by git; the shared registration resolves through it — nothing was written",
+                            claude::PORTABLE_LINK
+                        ));
+                    }
+                    None => {
+                        return out.refuse(format!(
+                            "git could not tell whether {} is tracked; nothing was written",
+                            claude::PORTABLE_LINK
+                        ));
+                    }
+                }
+                let expected =
+                    claude::expected_projection_for(&claude::CLAUDE_SHARED, &binary_path, true);
+                let current = shared_value.as_ref().map(|v| {
+                    claude::managed_projection_for(&claude::CLAUDE_SHARED, v, &binary_path)
+                });
+                let planned = shared_bytes.as_deref().map(fsutil::sha256_hex);
+                // Already registered: the committed bytes stay as they are.
+                let bytes = if current.as_ref() == Some(&expected) {
+                    shared_bytes.clone().unwrap_or_default()
+                } else {
+                    match claude::merge_for(
+                        &claude::CLAUDE_SHARED,
+                        shared_value,
+                        &binary_path,
+                        true,
+                    ) {
+                        Ok(v) => pretty(&v),
+                        Err(e) => return out.refuse(format!("{e}; nothing was written")),
+                    }
+                };
+                claude_files.push(ClaudeFile {
+                    rel: claude::SHARED_SETTINGS,
+                    planned,
+                    backup: backup_of(&shared_bytes, &bytes),
+                    bytes,
+                    registration: true,
+                    note: Some(format!(
+                        "registered (shared): {} — commit it to share the hooks; each clone runs                          `af install --registration shared`",
+                        claude::SHARED_SETTINGS
+                    )),
+                });
+                // One file per clone: the local file loses its managed entries.
+                if let Some(value) = existing
+                    && (!claude::managed_projection(&value, &binary_path).is_empty()
+                        || !settings_v1.is_empty())
+                {
+                    let removed = match claude::merge(Some(value), &binary_path, false) {
+                        Ok(v) => v,
+                        Err(e) => return out.refuse(format!("{e}; nothing was written")),
+                    };
+                    let bytes = pretty(&removed);
+                    claude_files.push(ClaudeFile {
+                        rel: claude::SETTINGS,
+                        planned: existing_bytes.as_deref().map(fsutil::sha256_hex),
+                        backup: local_backup(&bytes),
+                        bytes,
+                        registration: false,
+                        note: None,
+                    });
+                }
+            }
+        }
         host_patterns.push("/.claude/settings.local.json");
         // §11 v2.10.15: a personal skill of the entry skill's name wins over
         // the project's in Claude Code (personal > project [doc]); it is
@@ -2041,31 +2254,42 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         }
 
         // Host registration and the entry link.
-        if let Some((planned, bytes, backup)) = &settings_plan {
-            if let Some(old) = backup {
+        for file in &claude_files {
+            if let Some(old) = &file.backup {
                 let rel = writer.backup(
-                    &format!(".agent-flow/backups/{generation}/host/{}", claude::SETTINGS),
+                    &format!(".agent-flow/backups/{generation}/host/{}", file.rel),
                     old,
                     0o600,
                 )?;
                 lines.push(format!("backup: {rel}"));
             }
-            if planned.as_deref() != Some(fsutil::sha256_hex(bytes).as_str()) {
+            if file.planned.as_deref() != Some(fsutil::sha256_hex(&file.bytes).as_str()) {
                 root.ensure_dir(Path::new(".claude"), 0o755)?;
-                writer.write(claude::SETTINGS, bytes, 0o644, Some(planned.as_deref()))?;
+                writer.write(file.rel, &file.bytes, 0o644, Some(file.planned.as_deref()))?;
             }
-            for (event, command) in &settings_v1 {
-                lines.push(format!(
-                    "removed v1 registration: {} {event}: {command}",
-                    claude::SETTINGS
-                ));
+            if let Some(note) = &file.note {
+                lines.push(note.clone());
             }
-            let merged: Value = serde_json::from_slice(bytes).expect("planned JSON");
-            let projection = claude::managed_projection(&merged, &binary_path);
-            registrations.insert(
-                "claude".to_owned(),
-                json!({"file": claude::SETTINGS, "digest": claude::projection_digest(&projection)}),
-            );
+            if file.rel == claude::SETTINGS {
+                for (event, command) in &settings_v1 {
+                    lines.push(format!(
+                        "removed v1 registration: {} {event}: {command}",
+                        claude::SETTINGS
+                    ));
+                }
+            }
+            if file.registration {
+                let merged: Value = serde_json::from_slice(&file.bytes).expect("planned JSON");
+                let projection = claude::managed_projection_for(claude_spec, &merged, &binary_path);
+                let mut reg =
+                    json!({"file": file.rel, "digest": claude::projection_digest(&projection)});
+                if claude_spec.portable {
+                    reg["registration"] = json!("shared");
+                }
+                registrations.insert("claude".to_owned(), reg);
+            }
+        }
+        if opts.claude {
             match entry_plan {
                 Some(true) => writer.symlink(Path::new(ENTRY_TARGET), claude::ENTRY_LINK)?,
                 Some(false) => {}
@@ -2292,13 +2516,30 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
     }
     if opts.claude {
         match root
-            .read(Path::new(claude::SETTINGS))
+            .read(Path::new(claude_spec.file))
             .ok()
             .flatten()
             .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         {
-            Some(value) => violations.extend(claude::verify(&value, &binary_path, opts.hooks)),
-            None => violations.push(format!("{} cannot be read back", claude::SETTINGS)),
+            Some(value) => violations.extend(claude::verify_for(
+                claude_spec,
+                &value,
+                &binary_path,
+                opts.hooks,
+            )),
+            None => violations.push(format!("{} cannot be read back", claude_spec.file)),
+        }
+        if claude_spec.portable {
+            if let Some(problem) = crate::status::portable_link_problem(&leader, &binary_path) {
+                violations.push(problem);
+            }
+            for host in &registered_hosts {
+                if *host != "claude" {
+                    out.say(format!(
+                        "registration: {host} stays machine-local (no portable form for {host})"
+                    ));
+                }
+            }
         }
     }
 
