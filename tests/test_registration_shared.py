@@ -263,3 +263,32 @@ def test_shared_registration_keeps_other_hosts_machine_local(af_bin: Path, tmp_p
     assert regs["codex"]["file"] == ".codex/hooks.json" and "registration" not in regs["codex"]
     assert regs["claude"]["registration"] == "shared"
     assert _integrity(af_bin, leader, home) == {"state": "ok"}
+
+
+def test_uninstall_removes_an_untracked_shared_registration_and_refuses_a_tracked_one(af_bin: Path, tmp_path: Path):
+    """원장 #42·#43 — 유지(custom 항목 보존·git 추적 파일은 지우지 않는다) — 설계 §32.x `feat/1b-multi` 1·§32.x `feat/1b-uninstall-v1`(a)의 같은 규칙: `uninstall`은 `.claude/settings.json`의 이식형 managed 항목만 byte-exact 백업 뒤 지우고 사용자 키는 남긴다; 그 파일이 git 추적 중(팀 설정)이면 rc 2·쓰기 0과 `--registration local` 안내 — 그 뒤 uninstall은 통과한다."""
+    leader, home = _leader(tmp_path)
+    ih.ok_install(af_bin, leader, home, "--registration", "shared")
+    body = _settings(leader, SHARED)
+    body["permissions"] = {"allow": ["Bash(ls:*)"]}
+    (leader / SHARED).write_text(json.dumps(body))
+    gone = ih.run(af_bin, "uninstall", cwd=leader, home=home)
+    assert gone.returncode == 0, gone.stdout + gone.stderr
+    left = _settings(leader, SHARED)
+    assert _managed(left) == [] and left["permissions"] == {"allow": ["Bash(ls:*)"]}
+    backups = list((leader / ".agent-flow" / "backups").rglob("settings.json"))
+    assert backups and any(_managed(json.loads(b.read_text())) for b in backups)
+
+    team, home_t = _leader(tmp_path, "team")
+    ih.ok_install(af_bin, team, home_t, "--registration", "shared")
+    _commit(team, ".claude/settings.json")
+    before = ih.tree_state(team, skip=(".git",))
+    refused = ih.run(af_bin, "uninstall", cwd=team, home=home_t)
+    assert refused.returncode == 2, refused.stdout
+    assert "--registration local" in refused.stderr and "tracked" in refused.stderr
+    assert ih.tree_state(team, skip=(".git",)) == before
+    ih.ok_install(af_bin, team, home_t, "--registration", "local")
+    done = ih.run(af_bin, "uninstall", cwd=team, home=home_t)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _managed(_settings(team, SHARED)) == []
+    assert not (team / ".git" / "agent-flow" / "kit" / "kit.json").exists()

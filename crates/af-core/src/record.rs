@@ -412,6 +412,10 @@ pub struct WsAllocated {
     /// adopted checkout; earlier writers only wrote `null`).
     #[serde(default)]
     pub host_registrations: Option<Map<WsHostRegistration>>,
+    /// §32.x feat/1b-multi 2: the `af skill apply` copies of `cwd`-scope
+    /// hosts that `start` carried into the int ws (absent = none carried).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_exports: Option<Vec<FileRef>>,
     /// v2.10.10: the git registration identity of the int ws checkout
     /// (`<common>/worktrees/<entry>` dev/ino) — the claim projects it.
     #[serde(default, skip_serializing_if = "Option::is_none")]

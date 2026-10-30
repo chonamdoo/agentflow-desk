@@ -1927,6 +1927,69 @@ fn carry_registrations(
     Value::Object(out)
 }
 
+/// Carry the `af skill apply` copies of the `cwd`-scope hosts that were
+/// carried (design §32.x `feat/1b-multi` 2): a host that reads its
+/// registration from the session checkout reads its skill root there too.
+/// Only copies apply still owns (the leader bytes = the recorded sha256)
+/// follow, through the same #142 [`carry`]; a user-edited or unreadable
+/// copy stays behind. Returns the `{path, sha256}` rows `ws.allocated`
+/// records (`skill_exports`).
+fn carry_skill_exports(
+    host_registrations: &Value,
+    leader: &Path,
+    ws: &Path,
+    setup: &mut Value,
+) -> Vec<Value> {
+    let carried_hosts: Vec<&str> = host_registrations
+        .as_object()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, r)| r["carry"] == "copied")
+                .map(|(h, _)| h.as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    if carried_hosts.is_empty() {
+        return Vec::new();
+    }
+    let Ok(root) = af_install::fsutil::Root::open(leader) else {
+        return Vec::new();
+    };
+    let Ok((_, Some(files))) = af_install::skill_export::read_record(&root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (path, rec) in &files {
+        let for_carried = rec["hosts"].as_array().is_some_and(|hs| {
+            hs.iter()
+                .any(|h| h.as_str().is_some_and(|h| carried_hosts.contains(&h)))
+        });
+        let Some(recorded) = rec["sha256"].as_str() else {
+            continue;
+        };
+        let owned = af_install::fsutil::read_regular(&leader.join(path))
+            .ok()
+            .flatten()
+            .is_some_and(|b| af_core::ledger::sha256_hex(&b) == recorded);
+        if !for_carried || !owned {
+            continue;
+        }
+        let copied = carry(leader, ws, std::slice::from_ref(path));
+        for key in ["copied", "skipped"] {
+            if let (Some(into), Some(items)) = (setup[key].as_array_mut(), copied[key].as_array()) {
+                into.extend(items.iter().cloned());
+            }
+        }
+        if copied["copied"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|c| c == path.as_str()))
+        {
+            out.push(json!({"path": path, "sha256": recorded}));
+        }
+    }
+    out
+}
+
 fn carry(leader: &Path, ws: &Path, patterns: &[String]) -> Value {
     let mut copied = Vec::new();
     let mut skipped = Vec::new();
@@ -3406,6 +3469,11 @@ fn write_journaled(
     } else {
         carry_registrations(&ctx.record, &ctx.leader, &plan.ws_path, &mut setup)
     };
+    let skill_exports = if plan.reuse {
+        Vec::new()
+    } else {
+        carry_skill_exports(&host_registrations, &ctx.leader, &plan.ws_path, &mut setup)
+    };
     // The genesis ledger, with the checkout identity `ws.allocated` records
     // (v2.10.10 §5: the claim projects it).
     let mut records = plan.records.clone();
@@ -3419,6 +3487,9 @@ fn write_journaled(
             }
             r["payload"]["identity"] = identity;
             r["payload"]["host_registrations"] = host_registrations.clone();
+            if !skill_exports.is_empty() {
+                r["payload"]["skill_exports"] = json!(skill_exports);
+            }
         }
     }
     let genesis = seal_all(&plan.run, records).map_err(|why| {
