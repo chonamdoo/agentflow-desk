@@ -31,14 +31,16 @@ IDS = {
     "host.registration", "host.trust", "host.grade", "host.stale_row", "host.reviewers", "sandbox.backend",
     "toolchain.pin", "toolchain.provider", "pricing.retirement", "stack.declaration", "stack.banner",
     "stack.run_pin", "stack.apply", "skill.declaration", "skill.warning", "skill.run_pin", "doctor.check", "v1.residue",
+    "skill.source", "skill.source_cache", "skill.source_update",
 }
 NO_FIX = {"host.grade", "host.stale_row"}
 PY = {"pyproject.toml": "[project]\nname = \"x\"\n"}
 NEXT_WEB = {"web/package.json": "{\"dependencies\": {\"next\": \"14\"}}\n"}
 
 
-def _doctor(af_bin: Path, cwd: Path, home: Path, extra_env: dict | None = None) -> tuple[int, dict, str]:
-    result = ih.run(af_bin, "doctor", cwd=cwd, home=home, extra_env=extra_env)
+def _doctor(af_bin: Path, cwd: Path, home: Path, extra_env: dict | None = None,
+            *args: str) -> tuple[int, dict, str]:
+    result = ih.run(af_bin, "doctor", *args, cwd=cwd, home=home, extra_env=extra_env)
     assert result.stdout.count("\n") == 1, result.stdout + result.stderr
     body = json.loads(result.stdout)["doctor"]
     _well_formed(body, result.returncode)
@@ -382,6 +384,67 @@ def test_doctor_reports_v1_registration_residue_read_only(af_bin: Path, tmp_path
     assert not _rows(body, "v1.residue"), "v2's own OMP extension read as v1 residue"
     again = ih.ok_install(af_bin, leader, home, "--hosts", "claude,omp")
     assert "v1 residue" not in again.stdout
+
+
+# --- team skill sources (§32.x feat/1b-skill-sources) ------------------------------------------------
+
+
+def _team_source(af_bin: Path, tmp_path: Path):
+    upstream = lf.make_repo(tmp_path / "upstream")
+    sh.write(upstream / "skills" / "sec-review" / "SKILL.md", "# security review\n")
+    lf.git(upstream, "add", "-A")
+    lf.git(upstream, "-c", "user.name=u", "-c", "user.email=u@e", "commit", "-q", "-m", "s")
+    rp = sh.setup(af_bin, tmp_path, install_args=("--hosts", "none"))
+    host = {"CLAUDECODE": "1"}
+    for args in (("source", "add", "sec", "--kind", "git", "--url", f"file://{upstream}", "--ref", "main"),
+                 ("add", "sec-review@sec", "--node", "work")):
+        result = sh.af(rp, "skill", *args, extra_env=host)
+        assert result.returncode == 0, result.stdout + result.stderr
+    sh.commit_all(rp, "team skill")
+    return rp, upstream
+
+
+def test_doctor_reports_skill_drift_between_team_pin_and_materialized_copies(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.x `feat/1b-skill-sources`·`feat/1b-doctor`(R14 doctor drift): 자료화 사본이 없거나 pin과 다르면 `skill.source` warning + `af skill sync`, pin 객체가 캐시에 없으면 `skill.source_cache` info; `af skill sync`가 고치면 사라진다; doctor는 쓰지 않는다."""
+    rp, _ = _team_source(af_bin, tmp_path)
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert not _rows(body, "skill.source") and not _rows(body, "skill.source_cache")
+    copy = rp.leader / ".agent-flow" / "team-skills" / "sec-review" / "SKILL.md"
+    copy.write_text("# tampered\n", encoding="utf-8")
+    before = _state(rp)
+    code, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert _state(rp) == before and code == 1
+    [row] = _rows(body, "skill.source")
+    assert row["severity"] == "warning" and row["subject"] == "sec-review" and row["fix"] == "af skill sync"
+    assert "pins" in row["message"]
+    import shutil
+    shutil.rmtree(sh.state_root(rp) / "skill-cache")
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    [cached] = _rows(body, "skill.source_cache")
+    assert cached["severity"] == "info" and cached["fix"] == "af skill sync"
+    synced = sh.af(rp, "skill", "sync", extra_env={"CLAUDECODE": "1"})
+    assert synced.returncode == 0, synced.stdout + synced.stderr
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert not _rows(body, "skill.source") and not _rows(body, "skill.source_cache")
+
+
+def test_doctor_refresh_is_opt_in_and_writes_nothing(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §32.x `feat/1b-skill-sources`·`feat/1b-doctor`(W-S5는 `doctor --refresh`만 — opt-in 네트워크, `ls-remote`라 캐시 포함 어디에도 쓰지 않음; 닿지 못하면 `doctor.check`)."""
+    rp, upstream = _team_source(af_bin, tmp_path)
+    sh.write(upstream / "skills" / "sec-review" / "SKILL.md", "# security review v2\n")
+    lf.git(upstream, "-c", "user.name=u", "-c", "user.email=u@e", "commit", "-q", "-am", "v2")
+    head = lf.git(upstream, "rev-parse", "HEAD").strip()
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert not _rows(body, "skill.source_update")
+    before = _state(rp)
+    cache = ih.tree_state(sh.state_root(rp) / "skill-cache")
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home, None, "--refresh")
+    [row] = _rows(body, "skill.source_update")
+    assert row["severity"] == "info" and head[:12] in row["message"] and row["fix"] == "af skill update --all"
+    assert _state(rp) == before and ih.tree_state(sh.state_root(rp) / "skill-cache") == cache
+    upstream.rename(tmp_path / "gone")
+    _, body, _ = _doctor(af_bin, rp.leader, rp.home, None, "--refresh")
+    assert any("refresh" in c["subject"] for c in _rows(body, "doctor.check"))
 
 
 def test_doctor_reports_an_unfinished_or_outdated_stack_apply(af_bin: Path, tmp_path: Path):

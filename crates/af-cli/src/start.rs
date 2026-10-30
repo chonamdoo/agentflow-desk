@@ -211,6 +211,10 @@ pub(crate) struct Decls {
     /// `None` with the reason when it cannot be determined.
     pub(crate) user_root: Option<PathBuf>,
     pub(crate) user_unavailable: Option<String>,
+    /// Team skill trees to resolve in place of the materialized copies
+    /// (`af skill sync|update|add` check the copies they are about to
+    /// write, §32.x 1b-skill-sources); empty = read the copies.
+    pub(crate) team_trees: BTreeMap<String, af_install::skill_source::Tree>,
     /// Leave `AGENT_FLOW_PROFILE` out of the stack selection (`af stack
     /// apply` compares declarations, and env is a shell's diagnostic, not a
     /// declaration — §32.x feat/1b-stack-apply). `false` everywhere else.
@@ -242,6 +246,7 @@ pub(crate) struct Overrides {
     pub(crate) team: Option<Vec<u8>>,
     pub(crate) skills_local: Option<Vec<u8>>,
     pub(crate) skills_staging: Vec<Value>,
+    pub(crate) team_trees: BTreeMap<String, af_install::skill_source::Tree>,
     /// `stacks.local.yaml` and the stack staging (`af stack apply`, §32.x
     /// feat/1b-stack-apply); `None` reads them from disk.
     pub(crate) stacks: Option<StackOverrides>,
@@ -328,6 +333,7 @@ pub(crate) fn declarations_with(
         skills_staging,
         user_root,
         user_unavailable,
+        team_trees: over.map(|o| o.team_trees.clone()).unwrap_or_default(),
         ignore_env: false,
         cx,
     })
@@ -1434,7 +1440,8 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
         // V22 keeps the refusal code `unknown_skill`, the other checks are
         // declaration errors (§32.x PR 16), except where §33.3·§33.9 name
         // their own (`unsupported_manifest`, `skill_encoding`,
-        // `skill_dependency`, `unsupported_source`).
+        // `skill_dependency`), and a team-source copy that is not the pin is
+        // `skills_out_of_sync` (§32.x `feat/1b-skill-sources`).
         let mut r = refuse(
             first.refusal(),
             format!("{}: {} — nothing was written", first.code, first.message),

@@ -291,6 +291,7 @@ pub fn parse(args: &[String]) -> Result<Parsed, String> {
                 let known = toolchain::TOOLCHAIN
                     .iter()
                     .chain(toolchain::PROVIDERS.iter())
+                    .chain(toolchain::EXPLICIT_TOOLCHAIN.iter())
                     .any(|(n, _)| *n == name)
                     || toolchain::DIR_TOOLCHAIN.contains(&name);
                 if !known {
@@ -2080,6 +2081,15 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         Ok(v) => v,
         Err(e) => return out.refuse(e),
     };
+    // Explicit-only executables (`curl`, §32.x feat/1b-skill-sources).
+    match toolchain::probe_explicit(&opts.toolchain, &excluded) {
+        Ok(pins) => {
+            if let Some(map) = tools.as_object_mut() {
+                map.extend(pins);
+            }
+        }
+        Err(e) => return out.refuse(e),
+    }
     // Directory pins (`java`, `android-sdk`): explicit only (§32.x).
     match toolchain::probe_dirs(&opts.toolchain, &excluded) {
         Ok(pins) => {

@@ -298,6 +298,7 @@ fn decls_of(
         team: team.clone(),
         skills_local: skills.local.clone(),
         skills_staging: skills.staging.clone(),
+        team_trees: std::collections::BTreeMap::new(),
         stacks: Some(StackOverrides {
             local: local.clone(),
             staging: staging.to_vec(),

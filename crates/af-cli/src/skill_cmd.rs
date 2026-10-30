@@ -38,6 +38,12 @@ use crate::{principal, runsel};
 
 pub const USAGE: &str = "usage: af skill attach|detach <name> --node <path> [--composition <id@ver>] \
                          [--local] [--dry-run] | af skill add <path> [--node <path>] [--dry-run] \
+                         | af skill add <name>@<source> [--path <dir>] [--node <path>] [--dry-run] \
+                         | af skill source add <id> --kind git|tarball|path --url <url> [--ref <ref>] [--sha256 <hex>] [--dry-run] \
+                         | af skill source remove <id> [--dry-run] | af skill source list [--json] \
+                         | af skill sync [--refresh] [--dry-run] | af skill update <name>|--all [--to <ref>] [--dry-run] \
+                         | af skill search <term> [--json] | af skill search --names [<prefix>]|--nodes \
+                         | af skill completion bash|zsh | af skill (TTY picker) \
                          | af skill apply [--composition <id@ver>] [--drop <seq>] [--dry-run] \
                          | af skill remove <name> [--detach] [--dry-run] \
                          | af skill list [--node <path>] [--composition <id@ver>] [--run <uuidv7>] [--all] [--json] \
@@ -87,6 +93,9 @@ pub enum Verb {
     Check {
         composition: Option<String>,
     },
+    /// Team sources, sync/update, search, completion, the picker (§32.x
+    /// `feat/1b-skill-sources`).
+    Source(crate::skill_source::Verb),
 }
 
 /// A free string the staging layer would store: never a secret-shaped one
@@ -137,7 +146,22 @@ fn composition_arg(value: &str) -> Result<String, String> {
 
 /// Exact options, each at most once, no abbreviation.
 pub fn parse(args: &[String]) -> Result<Verb, String> {
-    let (verb, rest) = args.split_first().ok_or("missing verb")?;
+    let Some((verb, rest)) = args.split_first() else {
+        // `af skill` alone: the TTY picker (refuses without a terminal).
+        return Ok(Verb::Source(crate::skill_source::Verb::Pick));
+    };
+    if matches!(
+        verb.as_str(),
+        "source" | "sync" | "update" | "search" | "completion"
+    ) {
+        return crate::skill_source::parse(verb, rest).map(Verb::Source);
+    }
+    if verb == "add"
+        && let Some(first) = rest.first()
+        && crate::skill_source::split_from(first).is_some()
+    {
+        return crate::skill_source::parse_add_from(first, &rest[1..]).map(Verb::Source);
+    }
     let mut it = rest.iter();
     let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| -> Result<String, String> {
         it.next()
@@ -367,6 +391,25 @@ pub(crate) fn target(decls: &Decls, wanted: Option<&str>) -> Result<Target, (Str
     })
 }
 
+/// The nodes a skill may attach to (agent_step, plan, review), in graph order.
+pub(crate) fn attachable_nodes(t: &Target) -> Vec<String> {
+    t.loaded
+        .expanded
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.kind,
+                af_core::graph::Kind::AgentStep
+                    | af_core::graph::Kind::Plan
+                    | af_core::graph::Kind::Review
+            )
+        })
+        .map(|n| n.name.clone())
+        .collect()
+}
+
 fn node_finding(t: &Target, node: &str) -> Option<Finding> {
     let mut map = Map::new();
     map.insert(node.to_owned(), json!([]));
@@ -435,7 +478,7 @@ pub(crate) fn short(sha: &str) -> &str {
     &sha[..sha.len().min(8)]
 }
 
-fn staging_verb(verb: &Verb) -> Outcome {
+pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
     let h = here()?;
     let views = runsel::all(&h.leader, &h.common);
     let decls = declarations(&h)?;
@@ -527,12 +570,29 @@ fn staging_verb(verb: &Verb) -> Outcome {
                 }
             }
             Verb::Add { path, .. } => {
-                if under_host_root(path) {
-                    errors.push(Finding {
-                        refusal: None,
-                        code: "V23",
-                        message: format!("{path} is under a host skill root: it is not registered in place (copy promotion is 1b)"),
-                    });
+                // Below a host skill root: never registered in place — `af
+                // skill apply` copies it into `.agent-flow/local-skills/<name>/`
+                // (copy promotion, r1 §3.1 B H-5) through the materialization
+                // safe set, so the safe set decides here already.
+                let promotion = if under_host_root(path) {
+                    match af_install::skill_source::dir_entries(&h.leader, path)
+                        .and_then(|e| e.ok_or_else(|| format!("{path} does not exist")))
+                        .and_then(af_install::skill_source::safe_tree)
+                    {
+                        Ok(_) => None,
+                        Err(why) => Some(Finding {
+                            refusal: None,
+                            code: "V23",
+                            message: format!(
+                                "{path} is under a host skill root and is copied, never registered in place; the copy is refused: {why}"
+                            ),
+                        }),
+                    }
+                } else {
+                    None
+                };
+                if let Some(f) = promotion {
+                    errors.push(f);
                 } else if !af_decl::schema::is_name(&subject) {
                     errors.push(Finding {
                         refusal: None,
@@ -1054,6 +1114,7 @@ pub fn run(args: &[String]) -> Outcome {
             *json,
         ),
         Verb::Apply(v) => crate::skill_apply::run(v),
+        Verb::Source(v) => crate::skill_source::run(v),
         Verb::Show { name } => show(name),
         Verb::Check { composition } => check(composition.as_deref()),
         _ => staging_verb(&verb),
@@ -1102,10 +1163,14 @@ mod tests {
             &["apply", "--dry-run", "--dry-run"],
             &["remove"],
             &["remove", "x", "--force"],
-            &[],
         ] {
             assert!(parse(&words(bad)).is_err(), "{bad:?}");
         }
+        // `af skill` alone is the TTY picker (§32.x feat/1b-skill-sources).
+        assert_eq!(
+            parse(&[]),
+            Ok(Verb::Source(crate::skill_source::Verb::Pick))
+        );
     }
 
     #[test]

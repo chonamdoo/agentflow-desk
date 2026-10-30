@@ -165,9 +165,20 @@ TEAM_SKILLS = (
     ("skills:\n  - {name: r, source: repo}\n", 3, "skills[0]: missing required key 'path'"),
     (f"skills:\n  - {{name: s, source: nope, path: p, commit: '{COMMIT}', digest: '{DIGEST}'}}\n", 3,
      "skills[0].source: 'nope' is not kit, repo or a declared skill_sources id"),
-    ("skill_sources:\n  - {id: sec, kind: git, url: u, ref: main}\n"
+    ("skill_sources:\n  - {id: sec, kind: git, url: 'https://example.com/s.git', ref: main}\n"
      "skills:\n  - {name: s, source: sec, path: p, commit: abc, digest: x}\n", 5,
      "skills[0].commit: must be 40 lowercase hex characters"),
+    ("skill_sources:\n  - {id: sec, kind: git, url: 'http://example.com/s.git', ref: main}\n", 3,
+     "skill_sources[0].url: only https://, ssh://, file:// or scp-like host:path (no plain-text transports)"),
+    ("skill_sources:\n  - {id: sec, kind: git, url: 'https://tok@example.com/s.git', ref: main}\n", 3,
+     "skill_sources[0].url: must not carry userinfo (credentials go to the credential helper or the proxy, never into team.yaml)"),
+    ("skill_sources:\n  - {id: t, kind: tarball, url: 'http://example.com/x.tgz', sha256: '" + DIGEST + "'}\n", 3,
+     "skill_sources[0].url: plain http:// only to the loopback interface (127.0.0.1, localhost, [::1]); use https://"),
+    ("skill_sources:\n  - {id: p, kind: path, url: /srv/skills}\n", 3,
+     "skill_sources[0].url: a path source is a normalized relative path from the checkout (leading ../ allowed, no absolute path)"),
+    ("skill_sources:\n  - {id: t, kind: tarball, url: 'https://e.com/x.tgz', sha256: '" + DIGEST + "'}\n"
+     "skills:\n  - {name: s, source: t, path: p, commit: '" + COMMIT + "', digest: '" + DIGEST + "'}\n", 5,
+     "skills[0].commit: not allowed for a tarball or path source (the tree digest is the pin)"),
     ("attach:\n  core-stage1:\n    work: [tdd]\n", 3, "attach: 'core-stage1' must be <composition>@<version>"),
     ("attach:\n  core-stage1@1:\n    work: tdd\n", 4, "attach.core-stage1@1.work: expected a list"),
     ("attach:\n  core-stage1@1:\n    work: [tdd, tdd]\n", 4, "attach.core-stage1@1.work: duplicate skill name 'tdd'"),

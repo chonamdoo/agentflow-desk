@@ -212,14 +212,14 @@ def test_team_policy_can_refuse_the_personal_detach_of_a_team_attach(af_bin: Pat
 
 
 def test_a_team_skill_from_an_external_source_is_refused_not_replaced_by_a_local_file(af_bin: Path, tmp_path: Path):
-    """원장 #224 — 유지(선언한 정의 대신 다른 바이트를 쓰지 않는다) — 설계 §11 R14(팀 source git·tarball은 1b)·§33.3(2026-10-28 지원하지 않는 선언은 성공처럼 받지 않는다): `skill_sources` id를 source로 쓰는 팀 스킬은 leader의 같은 경로 파일이 있어도 rc 2(`unsupported_source`)이고 run이 생기지 않는다."""
+    """원장 #224 — 유지(선언한 정의 대신 다른 바이트를 쓰지 않는다) — 설계 §11 R14·§33.3·§32.x `feat/1b-skill-sources`(팀 source 스킬은 자료화 사본 `.agent-flow/team-skills/<name>/`만 읽는다 — 1a의 `unsupported_source`는 `skills_out_of_sync`로 대체): `skill_sources` id를 source로 쓰는 팀 스킬은 leader의 같은 경로 파일이 있어도 사본이 pin이 아니면 rc 2(`skills_out_of_sync`)이고 run이 생기지 않는다."""
     skill = f"{{name: house-rules, source: sec, path: {PROJECT}, commit: '{COMMIT}', digest: '{DIGEST}'}}"
     rp = _team_repo(af_bin, tmp_path, skill)
     assert (rp.leader / PROJECT / "SKILL.md").is_file()
     before = sh.residue(rp)
     refusal = sh.refused(sh.start(rp, "--spec", str(sh.spec_file(rp))))
-    assert refusal["refused"] == "unsupported_source", refusal
-    assert "house-rules" in refusal["message"]
+    assert refusal["refused"] == "skills_out_of_sync", refusal
+    assert "house-rules" in refusal["message"] and "af skill sync" in refusal["message"]
     assert sh.residue(rp) == before
 
 
