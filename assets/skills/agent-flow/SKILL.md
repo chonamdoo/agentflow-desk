@@ -89,7 +89,9 @@ the same effect is forbidden.
   user.
 - **C7 pause**: stop calling progress verbs and report `af status`.
 - **C8 stop the run**: after the user confirms, `af abort` from the leader or
-  the run's integration workspace.
+  the run's integration workspace. After `af abort`, do not start or reuse a
+  run (`af start`, including `--reuse-existing-worktree`) until the user
+  explicitly asks for a new run in the chat.
 - **C9 reverse an earlier decision**: route it as C1/C3 (spec), C2 (plan) or
   C5b (pending pause); an approval already taken cannot be undone except by
   a delta or `af abort`.

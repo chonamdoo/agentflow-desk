@@ -286,6 +286,35 @@ def test_reuse_existing_worktree_banners_an_unconfirmed_spec_delta(af_bin: Path,
     assert all(b["code"] != "W-SPEC-DELTA" for b in quiet["banners"]), [b for b in quiet["banners"] if b["code"] == "W-SPEC-DELTA"]
 
 
+def test_reuse_existing_worktree_takes_an_identical_spec_as_its_baseline(af_bin: Path, tmp_path: Path):
+    """원장 #116 — 유지(명시 재사용은 그 자리에서) / #162 — 유지(초기 SPEC 무승인 baseline — 새 승인 경로 없음) — 설계 §32.x `feat/1b-freeze-defaults` V4: 끝난 run의 artifact가 남은 checkout을 `--reuse-existing-worktree`로 채택할 때 그 `.agent-flow/spec.md`와 같은 바이트의 `--spec`은 통과해 rev 1 baseline이 되고(파일은 다시 쓰지 않는다), 다른 바이트는 "never overwritten"으로 거부되며 아무것도 남기지 않는다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    wt = ih.linked_worktree(rp.leader, tmp_path / "work", "feature")
+    spec = sh.spec_file(rp)
+    first, _ = sh.ok_start(rp, "--reuse-existing-worktree", "--spec", str(spec), cwd=wt)
+    assert sh.af(rp, "abort", "--run", first["run"]).returncode == 0
+    artifact = wt / sh.SPEC_PATH
+    kept = (artifact.read_bytes(), artifact.stat().st_mtime_ns, artifact.stat().st_ino)
+    assert kept[0] == spec.read_bytes()
+    # Different bytes: still never overwritten, nothing left behind.
+    other = sh.spec_file(rp, sh.SPEC + "- S9: counts the failures (verify: manual)\n", name="other.md")
+    before = sh.residue(rp)
+    body = sh.refused(sh.start(rp, "--reuse-existing-worktree", "--spec", str(other), cwd=wt), 1)
+    assert "never overwritten" in body["message"]
+    assert sh.residue(rp) == before
+    assert (artifact.read_bytes(), artifact.stat().st_mtime_ns, artifact.stat().st_ino) == kept
+    # The same bytes: the start goes through and they are the rev-1 baseline.
+    again, _ = sh.ok_start(rp, "--reuse-existing-worktree", "--spec", str(spec), cwd=wt)
+    assert sh.ws_of(again) == wt.resolve()
+    baselined = sh.one(rp, again["run"], "spec.baselined")
+    assert baselined["rev"] == 1 and baselined["cause"] == "initial"
+    assert baselined["artifact_path"] == sh.SPEC_PATH
+    assert (artifact.read_bytes(), artifact.stat().st_mtime_ns, artifact.stat().st_ino) == kept
+    # Its own abort leaves the user's artifact where it was.
+    assert sh.af(rp, "abort", "--run", again["run"]).returncode == 0
+    assert artifact.read_bytes() == kept[0]
+
+
 def test_adoption_of_a_checkout_owned_by_another_run_is_refused(af_bin: Path, tmp_path: Path):
     """원장 #152 — 유지(경로·등록만으로 checkout을 신뢰하지 않고 활성 run 중 채택은 거절 — 다른 run의 int ws를 `--reuse-existing-worktree`로 가로채지 못한다)."""
     rp, a, _ = _started(af_bin, tmp_path)
