@@ -1,0 +1,8 @@
+{
+  "tested_sha": "695816aa1a5cb53537fc7bac7c18b5e83a8e769d",
+  "tracked_files_hashed": 2090,
+  "changed_files": [],
+  "baseline_and_final_git_status": "clean",
+  "scope": "All 2090 original tracked files compared with SHA-256 before and after measurement. This is a recorded local check, not a formal proof.",
+  "product_changes_in_experiment": false
+}
