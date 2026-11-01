@@ -154,6 +154,19 @@ fn context(opts: &Options) -> R<Ctx> {
             ));
         }
     };
+    // The installed binary belongs to one clone (#164, design §7.1 #75): run
+    // from a checkout of another repository it makes no run there.
+    let recorded = canonical(Path::new(record.str_at("root", "common_dir").unwrap_or("")));
+    if recorded != canonical(&location.common) {
+        return Err(refuse(
+            "installation",
+            format!(
+                "this installed binary belongs to {}; {} is another repository — run its own `af` (`af install` there first)",
+                record.str_at("root", "leader").unwrap_or(""),
+                leader.display()
+            ),
+        ));
+    }
     // D10 (§13 v2.10.10): `--no-approval` is for a CI principal only.
     let derived = principal::derive();
     if opts.no_approval && derived == Principal::Human {
