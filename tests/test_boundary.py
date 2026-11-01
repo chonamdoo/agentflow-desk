@@ -583,6 +583,110 @@ def test_adoption_is_refused_while_a_run_is_active(af_bin: Path, tmp_path: Path)
     assert allocated["path"] == str(external.resolve())
     # The adoption record lives in the runtime root, outside every checkout.
     assert not (external / ".agent-flow" / "runs").exists()
+
+
+# --- adoption entry: no deadlock before registration (#75; #152·#153·#88·#89) ----------------------
+
+
+def _tree_bytes(root: Path) -> dict[str, bytes]:
+    """Every regular file of a checkout (its `.git` pointer file excluded), by relative path."""
+    return {str(p.relative_to(root)): p.read_bytes() for p in sorted(root.rglob("*"))
+            if p.is_file() and not p.is_symlink() and p.relative_to(root) != Path(".git")}
+
+
+def _dirty_checkout(rp: bh.Repo, path: Path, branch: str) -> Path:
+    """A linked worktree with a modified tracked file and untracked review evidence (the #75 shape)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    checkout = ih.linked_worktree(rp.leader, path, branch)
+    (checkout / "README.md").write_text("work in progress\n", encoding="utf-8")
+    evidence = checkout / "qa" / "evidence"
+    evidence.mkdir(parents=True)
+    (evidence / "screen-01.html").write_bytes(b"<html>\x00checked\n")
+    (evidence / "component-01.png").write_bytes(bytes(range(256)))
+    return checkout
+
+
+def test_an_unadopted_checkout_named_in_the_command_is_adopted_through_the_guard(af_bin: Path, tmp_path: Path):
+    """원장 #152 — 유지(검증한 linked checkout만 채택, 기록은 runtime root) / #153 — 유지(중앙 루트 아래라는 경로 모양은 관리 증거가 아니다) / #88·#89 — 유지(경계가 등록 전 교착을 만들지 않는다) — 설계 §7.2 (#75): 활성 run이 없으면 hook은 채택 대상 경로를 담은 명령을 막지 않고, 같은 명령이 실제 CLI에서 그 checkout을 채택해 결속까지 이어진다; dirty·검수 증거 바이트는 그대로다."""
+    rp = sh.setup(af_bin, tmp_path, files={"pyproject.toml": "[project]\nname = \"x\"\n"})
+    external = _dirty_checkout(rp, sh.state_root(rp) / "worktrees" / "app-qa-0000" / "feat-qa", "feat-qa")
+    (rp.leader / "notes.txt").write_text("leader wip\n", encoding="utf-8")
+    before = _tree_bytes(external)
+    porcelain = rp.git("status", "--porcelain", cwd=external)
+    adopt = f"af start --composition {sh.COMPOSITION} --reuse-existing-worktree --allow-dirty"
+    target = shlex.quote(str(external))
+    for command, cwd in ((f"cd {target} && {adopt}", rp.leader), (f"ls {target}/qa/evidence", rp.leader),
+                         (f"git -C {target} status", rp.leader), (adopt, external)):
+        assert bh.allowed(rp, bh.pre_bash(command, cwd)), command
+    adopted, result = sh.ok_start(rp, "--reuse-existing-worktree", "--allow-dirty", cwd=external)
+    assert sh.one(rp, adopted["run"], "ws.allocated")["path"] == str(external.resolve())
+    assert sh.bind_output(rp, result, adopt, external).returncode == 0
+    assert [(b["run"], b["session_id"]) for b in bh.live_bindings(rp)] == [(adopted["run"], bh.SESSION)]
+    assert bh.allowed(rp, bh.pre_bash("printf x > qa/evidence/new.txt", external))
+    (external / "qa" / "evidence" / "new.txt").unlink(missing_ok=True)
+    assert _tree_bytes(external) == before
+    assert rp.git("status", "--porcelain", cwd=external) == porcelain
+
+
+def test_a_refused_adoption_changes_no_bytes_and_leaves_the_retry_open(af_bin: Path, tmp_path: Path):
+    """원장 #152 — 유지(활성 run 중 채택 거절, 등록·경로 모양만으로 신뢰하지 않음) / #153 — 유지 / #88·#89 — 유지(실패가 풀 수 없는 상태를 남기지 않는다) — 설계 §7.2 (#75): 활성 run 중에는 hook이 아니라 CLI가 이유(#152)와 출구를 말하고, 다른 저장소의 checkout·leader를 가리키는 symlink·다른 checkout의 `.git` 포인터를 복사한 위조 디렉터리는 rc 2로 거부된다; 어느 거부도 checkout 바이트·run 잔여물을 바꾸지 않고, 정리 뒤 같은 채택은 통과한다."""
+    rp = sh.setup(af_bin, tmp_path, files={"pyproject.toml": "[project]\nname = \"x\"\n"})
+    external = _dirty_checkout(rp, tmp_path / "wt" / "feat-qa", "feat-qa")
+    other = ih.make_repo(tmp_path / "other")
+    other_wt = ih.linked_worktree(other, tmp_path / "other-wt", "ow")
+    link = tmp_path / "link"
+    link.symlink_to(rp.leader)
+    forged = tmp_path / "forged"
+    forged.mkdir()
+    (forged / ".git").write_text((external / ".git").read_text("utf-8"), encoding="utf-8")
+    snapshot = {p: _tree_bytes(p) for p in (external, other_wt, forged)}
+    body, _ = sh.ok_start(rp)
+    adopt = f"af start --composition {sh.COMPOSITION} --reuse-existing-worktree --allow-dirty"
+    assert bh.allowed(rp, bh.pre_bash(f"cd {shlex.quote(str(external))} && {adopt}", rp.leader, "sess-B"))
+    before = sh.residue(rp)
+    refused = sh.refused(sh.start(rp, "--reuse-existing-worktree", "--allow-dirty", cwd=external))
+    assert refused["refused"] == "active_run" and "af abort --run" in refused["message"]
+    assert sh.residue(rp) == before
+    assert sh.af(rp, "abort", "--run", body["run"]).returncode == 0
+    before = sh.residue(rp)
+    for cwd in (other_wt, link, forged):
+        result = sh.start(rp, "--reuse-existing-worktree", "--allow-dirty", cwd=cwd)
+        assert result.returncode == 2, (cwd, result.stdout, result.stderr)
+        assert sh.residue(rp) == before, cwd
+    # The leader's installed binary makes no run in the other repository either (#164).
+    assert "another repository" in sh.refused(sh.start(rp, "--reuse-existing-worktree", cwd=other_wt))["message"]
+    assert not (other / ".agent-flow").exists() and not (other / ".git" / "agent-flow").exists()
+    assert {p: _tree_bytes(p) for p in snapshot} == snapshot
+    adopted, _ = sh.ok_start(rp, "--reuse-existing-worktree", "--allow-dirty", cwd=external)
+    assert sh.one(rp, adopted["run"], "ws.allocated")["path"] == str(external.resolve())
+    assert _tree_bytes(external) == snapshot[external]
+
+
+def test_an_adopted_checkout_opens_no_write_into_the_leader_or_a_sibling(af_bin: Path, tmp_path: Path):
+    """원장 #152 — 유지 / #165 — 유지(면제 4동사·사전 차단 2규칙 불변 — 상수는 `test_pre_block_surface_stays_two_rules`) / #140 — 유지(lifecycle 명령에 이어 붙인 쓰기·launcher가 아닌 같은 이름 실행 파일은 lifecycle로 보지 않는다) — 설계 §7.2 (#75): 채택이 성공해도 결속 세션·미결속 세션 모두 leader·형제 checkout 쓰기는 막힌다."""
+    rp = sh.setup(af_bin, tmp_path, files={"pyproject.toml": "[project]\nname = \"x\"\n"})
+    external = _dirty_checkout(rp, tmp_path / "wt" / "feat-qa", "feat-qa")
+    sibling = ih.linked_worktree(rp.leader, tmp_path / "sib", "sib")
+    adopt = f"af start --composition {sh.COMPOSITION} --reuse-existing-worktree"
+    adopted, result = sh.ok_start(rp, "--reuse-existing-worktree", cwd=external)
+    assert sh.bind_output(rp, result, adopt, external).returncode == 0
+    fake = tmp_path / "bin" / "af"
+    fake.parent.mkdir()
+    shutil.copy2(rp.binary, fake)
+    leader, sib = shlex.quote(str(rp.leader)), shlex.quote(str(sibling))
+    # Bound: every literal counts; unbound: write positions and destructive reach (no per-command table, #215).
+    unbound = (f"printf x > {sib}/x", f"af status && printf x > {leader}/x",
+               f"af continue --worktree {adopted['ws']['name']}; rm -rf {sib}", f"{adopt} > {leader}/out.txt")
+    for command in (f"touch {leader}/x", f"touch {sib}/x", *unbound):
+        bh.blocked(rp, bh.pre_bash(command, external))
+    for command in unbound:
+        bh.blocked(rp, bh.pre_bash(command, rp.leader, "sess-B"))
+    # Bound: the shell cwd must be its own checkout — the bare launcher's lifecycle verb skips that
+    # check, a same-named copy elsewhere does not.
+    bh.blocked(rp, bh.pre_bash(f"{shlex.quote(str(fake))} status", rp.leader))
+    assert bh.allowed(rp, bh.pre_bash("af status", rp.leader))
+
+
 PROFILES = ("verify", "reviewer")
 
 
