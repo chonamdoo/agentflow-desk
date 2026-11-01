@@ -139,6 +139,10 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.11"
+      # ubuntu-24.04 restricts unprivileged user namespaces through AppArmor;
+      # the guards need `unshare -r` like the dev container (design §16.1).
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: pytest (Python 3.11)
         run: |
           chmod 0755 "$RUNNER_TEMP/af-bin/af"
@@ -159,6 +163,8 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.12"
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: pytest (Python 3.12)
         run: |
           chmod 0755 "$RUNNER_TEMP/af-bin/af"
@@ -179,6 +185,8 @@ jobs:
         with:
           version: ${{ env.UV_VERSION }}
           python-version: "3.13"
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: pytest (Python 3.13)
         run: |
           chmod 0755 "$RUNNER_TEMP/af-bin/af"
