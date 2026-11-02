@@ -1527,9 +1527,9 @@ def test_gc_reports_superseded_bindings_and_receipts_and_keeps_them(af_bin: Path
         assert log.read_bytes() == before
 
 
-def test_gc_runs_only_from_the_leader_and_under_the_install_lease(af_bin: Path, leader: Path, home: Path,
-                                                                  tmp_path: Path):
-    """원장 해당 없음 — §32.x `feat/1b-install-maint` `gc`: leader에서만(linked worktree rc 2·쓰기 0), install lease 아래(점유 중이면 rc 2·쓰기 0), 모르는 인자는 rc 2."""
+def test_gc_runs_from_any_checkout_and_under_the_install_lease(af_bin: Path, leader: Path, home: Path,
+                                                               tmp_path: Path):
+    """원장 해당 없음 — §32.x `feat/1b-install-maint` `gc`(2026-11-02 개정: 어느 checkout에서나 — bound 세션은 셸이 자기 worktree에 묶이므로 leader 전용이면 공식 정리 명령에 닿지 못한다): linked worktree에서도 같은 저장소의 종결 run을 수거하고, install lease 아래(점유 중이면 rc 2·쓰기 0), 모르는 인자는 rc 2."""
     import fcntl
 
     ih.ok_install(af_bin, leader, home, "--ci")
@@ -1537,15 +1537,19 @@ def test_gc_runs_only_from_the_leader_and_under_the_install_lease(af_bin: Path, 
     ended = _ended_run(common, 8)
     log = _binding_log(common, ended)
     linked = ih.linked_worktree(leader, tmp_path / "wt")
-    result = ih.run(af_bin, "gc", "--apply", cwd=linked, home=home)
-    assert result.returncode == 2 and "leader" in result.stderr, result.stdout + result.stderr
+    dry = ih.run(af_bin, "gc", cwd=linked, home=home)
+    assert dry.returncode == 0 and f"would remove: {log} (run {ended} ended: run.aborted)" in dry.stdout.splitlines(), \
+        dry.stdout + dry.stderr
     assert log.is_file()
     with open(ih.runtime_root(leader) / "install.lock", "r+") as lease:
         fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        held = ih.run(af_bin, "gc", "--apply", cwd=leader, home=home)
+        held = ih.run(af_bin, "gc", "--apply", cwd=linked, home=home)
     assert held.returncode == 2 and "lease" in held.stderr, held.stdout + held.stderr
     assert log.is_file()
     for bad in (("gc", "--force"), ("gc", "--apply", "--apply"), ("gc", "x")):
         refused = ih.run(af_bin, *bad, cwd=leader, home=home)
         assert refused.returncode == 2 and refused.stdout == "", bad
     assert log.is_file()
+    applied = ih.run(af_bin, "gc", "--apply", cwd=linked, home=home)
+    assert applied.returncode == 0 and f"removed: {log} (run {ended} ended: run.aborted)" in applied.stdout.splitlines()
+    assert not log.exists()
