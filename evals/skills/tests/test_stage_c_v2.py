@@ -213,6 +213,38 @@ def test_the_analysis_digest_covers_every_registered_analysis_file(tmp_path):
         (copy / name).write_bytes(original)
 
 
+def test_the_committed_pins_register_the_analysis_code_in_this_tree():
+    """§17 Stage C v2 6: `stage_c_v2_pins.json` is the registered record a
+    cloud checkout runs against — a harness change without re-registering
+    fails here before it fails a sealed start."""
+    stage_c = __import__("stage_c")
+    pins = json.loads(stage_c.REGISTERED_PINS.read_text(encoding="utf-8"))
+    assert pins["analysis_files"] == manifest.analysis_files(SKILLS)
+    assert pins["analysis_digest"] == manifest.analysis_digest(SKILLS / "harness")
+    assert pins["seed"].startswith(stage_c.SEED_PREFIX)
+    assert {"af_sha256", "corpus_sha256", "sealed_commit", "host", "reviewers"} <= set(pins)
+
+
+def test_a_sealed_start_refuses_analysis_code_off_its_registration(monkeypatch):
+    """§17 Stage C v2 6: on the sealed split (not the fixture dry run) an
+    analysis file that differs from the registration is a start problem
+    naming the file; the matching registration adds none."""
+    stage_c = __import__("stage_c")
+    monkeypatch.setattr(stage_c, "SPLIT", "sealed")
+    monkeypatch.setattr(stage_c.corpus, "check_sealed", lambda root, pins: [])
+    monkeypatch.setattr(stage_c.oracle, "root", lambda split: Path("/nonexistent"))
+    a = type("A", (), {"af": "af", "fixture": False})()
+    good = json.loads(stage_c.REGISTERED_PINS.read_text(encoding="utf-8"))
+    assert stage_c.startup_problems(a, {**good, "af_sha256": "x"}, "x") == []
+    files = {**good["analysis_files"], "harness/runner.py": "0" * 64}
+    bad = {**good, "af_sha256": "x", "analysis_digest": "0" * 64, "analysis_files": files}
+    (problem,) = stage_c.startup_problems(a, bad, "x")
+    assert problem.startswith("analysis_digest:") and "harness/runner.py" in problem
+    a.fixture = True
+    assert stage_c.startup_problems(a, bad, "x") == []
+
+
+
 def test_stop_gate_blocks_are_counted_once_per_transcript_entry(tmp_path):
     project = tmp_path / ".claude" / "projects" / "p"
     project.mkdir(parents=True)
