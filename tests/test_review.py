@@ -628,6 +628,24 @@ def test_invalid_reviewer_pool_does_not_expand_to_all_providers(af_bin: Path, tm
     assert "claude" not in _verdicts(rp2, body2)
 
 
+@pytest.mark.parametrize(("reviewers", "pool"), (
+    ("execution:\n  reviewers:\n    - match: {phase: code-review}\n      candidates:\n        - {provider: codex}\n", []),
+    ("execution:\n  reviewers:\n    - match: {angle: security}\n      candidates:\n        - {provider: codex}\n", []),
+    ("execution:\n  reviewers:\n    - candidates:\n        - {provider: codex}\n", ["codex"]),
+), ids=("phase-typo", "other-angle", "codex-only"))
+def test_a_reviewer_declaration_is_never_ignored_or_stood_in_for(af_bin: Path, tmp_path: Path, reviewers: str,
+                                                                  pool: list[str]):
+    """원장 #179 — 유지(선언된 reviewer pool은 전체 provider로 확장하지 않는다) — 설계 §20.2 PR 12 pool(2026-11-02, v1 run에서 Codex 전용 요청이 전달되지 않아 Claude가 기동된 사례): 어느 rule도 `(review, correctness)`에 매칭되지 않는 선언(오타 난 `match`)도 "선언 없음"이 아니라 빈 pool이고, 선언이 pool을 2 미만으로 좁히면 `start` W-REVIEW는 CLI 추가 pin이 아니라 선언을 가리키며, 선언 밖 provider는 기동되지 않는다."""
+    rp, body, _ = rh.setup(af_bin, tmp_path, profile=rh.profile_yaml(reviewers=reviewers))
+    assert body["reviewers"]["pool"] == pool and body["reviewers"]["available"] == len(pool)
+    banner = {b["code"]: b["text"] for b in body["banners"]}["W-REVIEW"]
+    assert "execution.reviewers" in banner and "--toolchain" not in banner, banner
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    assert rh.decision(result) == UNAVAILABLE, result.stdout + result.stderr
+    assert rh.launches(rp, "claude") == []
+    assert "claude" not in _verdicts(rp, body)
+
+
 @pytest.mark.parametrize("host", ("omp", "pi", "generic"))
 def test_reviewer_pool_excludes_hosts_without_isolation_flags(af_bin: Path, tmp_path: Path, host: str):
     """원장 #30 — 유지(격리 미충족 host는 reviewer pool에서 제외 — D-H11, multi r1) — 설계 §8.2·§9: reviewer 역할은 `headless`·`reviewer_isolation`을 요구하고 그 launcher(격리 플래그 고정)는 Claude·Codex 둘뿐 — generic은 reviewer 역할이 없고, pool 선언에 격리 launcher가 없는 host를 넣으면 `start`가 그 선언의 경로·줄로 거부해 run도 기동도 없다."""

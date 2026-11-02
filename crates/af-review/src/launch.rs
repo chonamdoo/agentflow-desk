@@ -84,17 +84,19 @@ fn matches(rule: &Rule, phase: &str, angle: &str) -> bool {
 }
 
 /// The pool for `(phase, angle)`: the launcher providers that are `pinned`,
-/// narrowed to the providers the matching rules name when any rule matches
-/// (#179: a declaration that names no pinned provider — or names none at
-/// all, `candidates: []` — is an empty pool, never "every provider"). The first matching candidate of a provider
-/// decorates it with its model and effort.
+/// narrowed to the providers the matching rules name. Without any rule the
+/// pool is every pinned launcher; a declaration is never widened (#179): one
+/// that names no pinned provider, names none (`candidates: []`), or has no
+/// rule matching `(phase, angle)` (a mistyped `match` — 1a dispatches one
+/// angle) is an empty pool, never "every provider". The first matching
+/// candidate of a provider decorates it with its model and effort.
 pub fn pool(pinned: &[&str], rules: &[Rule], phase: &str, angle: &str) -> Vec<Reviewer> {
     let matching: Vec<&Rule> = rules.iter().filter(|r| matches(r, phase, angle)).collect();
     let declared: Vec<&Reviewer> = matching.iter().flat_map(|r| r.candidates.iter()).collect();
     PROVIDERS
         .iter()
         .filter(|p| pinned.contains(p))
-        .filter(|p| matching.is_empty() || declared.iter().any(|c| c.provider == **p))
+        .filter(|p| rules.is_empty() || declared.iter().any(|c| c.provider == **p))
         .map(|p| {
             let decl = declared.iter().find(|c| c.provider == *p);
             Reviewer {
@@ -345,13 +347,16 @@ mod tests {
         // A matching rule with no candidate is an empty pool.
         let empty = Rule::default();
         assert_eq!(pool(&both, &[empty], "review", "correctness"), Vec::new());
-        // A rule for another angle is no declaration for this one.
-        let other = Rule {
-            angle: Some("security".into()),
-            candidates: vec![r("codex", None)],
-            ..Rule::default()
-        };
-        assert_eq!(pool(&both, &[other], "review", "correctness").len(), 2);
+        // A declaration with no rule for this (phase, angle) — a mistyped
+        // `match` — is an empty pool, not "no declaration".
+        for (phase, angle) in [(Some("code-review"), None), (None, Some("security"))] {
+            let other = Rule {
+                phase: phase.map(str::to_owned),
+                angle: angle.map(str::to_owned),
+                candidates: vec![r("codex", None)],
+            };
+            assert_eq!(pool(&both, &[other], "review", "correctness"), Vec::new());
+        }
         // The first candidate of a provider decorates it.
         let ordered = Rule {
             candidates: vec![r("claude", Some("a")), r("claude", Some("b"))],
