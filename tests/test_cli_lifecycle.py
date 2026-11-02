@@ -387,12 +387,15 @@ def test_status_and_continue_use_the_pinned_profile(af_bin: Path, tmp_path: Path
 
 
 def test_status_and_verify_done_use_the_profile_pinned_at_start(af_bin: Path, tmp_path: Path):
-    """원장 #236 — 변경(runner·status·완료 판정이 단일 선택 규칙을 공유 → v2: start 1회 선택의 pin만 읽는다; `verify-done`은 PR 10 — 이 PR은 status·continue 표면)."""
+    """원장 #236 — 변경(runner·status·완료 판정이 단일 선택 규칙을 공유 → v2: start 1회 선택의 pin만 읽는다; status·continue 표면과 `verify-done`(설계 §6 — 출력은 ledger만의 함수, env를 읽지 않는다))."""
     rp, a, _ = _started(af_bin, tmp_path, extra_env={"AGENT_FLOW_PROFILE": "node"})
     [stack] = sh.one(rp, a["run"], "bundle.pinned")["profile"]["stacks"]
     assert (stack["profile"], stack["selected_by"]) == ("node", "env")
     row = _row(sh.af(rp, "status", "--run", a["run"]), a["run"])  # no env now
     assert row["stacks"][0]["profile"] == "node"
+    verdicts = [sh.af(rp, "verify-done", "--run", a["run"], extra_env=env) for env in (None, {"AGENT_FLOW_PROFILE": "python"})]
+    assert [v.returncode for v in verdicts] == [2, 2], [v.stderr for v in verdicts]
+    assert verdicts[0].stdout == verdicts[1].stdout and json.loads(verdicts[0].stdout)["decision"] == row["decision"]
 
 
 def test_status_never_creates_or_restores_a_checkout(af_bin: Path, tmp_path: Path):

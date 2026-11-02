@@ -17,6 +17,9 @@
 //!   every append is under the run lock against the tail it read.
 //! - `abort [--run <id>]`: the CLI principal in `run.aborted.authorized_by`;
 //!   a damaged ledger is sealed into the state root archive (never edited).
+//! - `verify-done [--run <id> | --worktree int-<run>]`: the selected run's
+//!   Decision as `{run, verdict, decision, missing}` and an exit code (0 only
+//!   for a recorded `run.done`); kit-fixed like `continue`, nothing written.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -1481,6 +1484,75 @@ pub fn summary_cmd(opts: &StatusOpts) -> Outcome {
             2,
         )),
     }
+}
+
+// --- verify-done ---------------------------------------------------------------------------
+
+/// `af verify-done [--run <id>] [--worktree int-<run>]` (§6): each option once.
+pub fn parse_verify_done(args: &[&str]) -> Option<Select> {
+    let mut s = Select::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--run" if s.run.is_none() => {
+                let id = args.get(i + 1)?;
+                if !runsel::is_uuidv7(id) {
+                    return None;
+                }
+                s.run = Some((*id).to_owned());
+                i += 1;
+            }
+            "--worktree" if s.worktree.is_none() => {
+                s.worktree = Some((*args.get(i + 1)?).to_owned());
+                i += 1;
+            }
+            _ => return None,
+        }
+        i += 1;
+    }
+    Some(s)
+}
+
+/// `af verify-done` (§6, §16 CI): the selected run's Decision as a verdict
+/// and an exit code — 0 only when the ledger records `run.done`, 2 for
+/// `blocked` (with `done_unmet.missing[]` as `missing`) and for a run not
+/// done. A pure function of the ledger: nothing is written or observed.
+pub fn verify_done_cmd(sel: &Select) -> Outcome {
+    let w = here()?;
+    let views = runsel::all(&w.leader, &w.common);
+    let run = resolve(&w, &views, sel, true)?.expect("required");
+    refuse_foreign(&w, &views, &run)?;
+    let dir = open_run(&w.common, &run)?;
+    let read = read_records(&dir)?;
+    // Damage and newer schemas are reported as `blocked` before the kit
+    // check (the order of `continue`).
+    if read.error.is_none()
+        && let Some(pinned) = pinned_kit(&read.ledger.records)
+        && pinned != VERSION
+    {
+        return Err((
+            format!(
+                "run {run} was started by kit {pinned}; this kit is {VERSION} (kit mismatch) — verify it \
+                 with the kit that started it (status, abort and replay run on any kit)"
+            ),
+            2,
+        ));
+    }
+    let decision = af_core::decide_read(&read);
+    let recorded_done = || {
+        read.ledger
+            .records
+            .iter()
+            .any(|r| matches!(r.payload, Payload::RunDone(_)))
+    };
+    let (verdict, missing) = match &decision {
+        Decision::Blocked(Blocked::DoneUnmet { missing }) => ("blocked", missing.clone()),
+        Decision::Blocked(_) => ("blocked", Vec::new()),
+        Decision::Done if recorded_done() => ("done", Vec::new()),
+        _ => ("not_done", Vec::new()),
+    };
+    let body = json!({"run": run, "verdict": verdict, "decision": decision, "missing": missing});
+    Ok((line(&body), if verdict == "done" { 0 } else { 2 }))
 }
 
 fn layout(path: &Path, leader: &Path, state: Option<&Path>) -> &'static str {
