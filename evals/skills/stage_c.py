@@ -152,6 +152,10 @@ def main() -> int:
     ap.add_argument("--split", choices=["sealed", "dev"], default="sealed")
     ap.add_argument("--arms", default=",".join(runner.ARMS))
     ap.add_argument("--per-stratum", type=int, default=None)
+    ap.add_argument("--retain", type=Path, default=None,
+                    help="private directory that keeps every on run's `af export` tar and leader git bundle "
+                         "(§17 Stage C v2 8 산출물 보존 — the post-Stage-C P1 reviewer bench reads it); "
+                         "required on the sealed split")
     a = ap.parse_args()
     global SPLIT
     SPLIT = a.split
@@ -161,6 +165,9 @@ def main() -> int:
         return 2
     if not a.fixture and not a.codex:
         ap.error("--codex is required (except with --fixture)")
+    if SPLIT == "sealed" and not a.fixture and a.retain is None:
+        ap.error("--retain is required on the sealed split (§17 Stage C v2 8: the run artefacts are gone with "
+                 "the workspace otherwise)")
     registered = load_json(a.pins)
     seed = a.seed or (registered or {}).get("seed") or (None if SPLIT == "sealed" else SEED_PREFIX + "dev")
     if seed is None or (SPLIT == "sealed" and not seed.startswith(SEED_PREFIX)):
@@ -220,6 +227,7 @@ def main() -> int:
     (a.out / "plan.json").write_text(json.dumps({
         "seed": seed, "split": SPLIT, "fixture": a.fixture, "schedule": plan_,
         "sealed_root": os.environ.get(oracle.SEALED_ENV),
+        "retain": None if a.retain is None else str(a.retain.resolve()),
         "pins": {**base_pins, "registered": registered, "treatment_by_task": treatment or None,
                  "kit_digest": kit.value,
                  "reviewers_observed": {k: {"path": v, "sha256": claude_host.binary_sha256(v)}
@@ -243,7 +251,8 @@ def main() -> int:
                 return None
             result, spent = None, None  # a run that raised is charged its cap (it may have spent)
             try:
-                result = runner.run_one(host, task, stratum, arm, split=SPLIT, af_bin=a.af, pins=pins)
+                result = runner.run_one(host, task, stratum, arm, split=SPLIT, af_bin=a.af, pins=pins,
+                                        retain_dir=a.retain)
                 spent = result.usd
             except runner.PinMismatch as exc:
                 halted.set()  # §17 v2 2: rc 2, no further run (nothing was launched: nothing spent)

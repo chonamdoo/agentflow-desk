@@ -13,6 +13,7 @@ import random
 import shutil
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -411,6 +412,92 @@ def test_the_on_arm_records_the_v2_counts_with_the_stub_reviewers(af_bin, stage)
     assert af["self_answered"] is False and af["review_unavailable"] is False and af["rework_edges"] == 0
     assert result.extra["finalize"]["decision"] == {"decision": "done"}
     assert result.extra["stop_gate_blocks"] == 0 and result.extra["reviewers"]["usd"] == 0.0
+
+
+def _run_one_with_retain(af_bin, retain_dir):
+    host = runner.FixtureHost({"on": "reference"})
+    pins = {**__import__("stage_c").FIXTURE_HOST, "treatment_digest": None, "af_sha256": runner.sha256_file(af_bin),
+            "principal": "harness", "install_shape": True}
+    return runner.run_one(host, "py-duration", "S1", "on", af_bin=af_bin, pins=pins, retain_dir=retain_dir)
+
+
+def test_the_on_arm_retains_every_judged_sha_and_never_home(af_bin, stage, tmp_path):
+    """§17 Stage C v2 8 산출물 보존 (freeze post-Stage-C P1): with `retain_dir`
+    an on run leaves its `af export` tar and a leader bundle from which every
+    sha a reviewer or gate judged resolves; HOME is not copied; the result
+    row is byte-identical to a run without retention."""
+    retain = tmp_path / "retain"
+    result = _run_one_with_retain(af_bin, retain)
+    rows = [json.loads(l) for l in (retain / runner.RETAIN_LOG).read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["errors"] == [] and rows[0]["run"], rows
+    tar, bundle = Path(rows[0]["export"]), Path(rows[0]["bundle"])
+    assert tar.parent == retain and bundle.parent == retain and rows[0]["run"] in tar.name
+    assert sorted(p.name for p in retain.iterdir()) == sorted([tar.name, bundle.name, runner.RETAIN_LOG])
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "h"), "GIT_CONFIG_NOSYSTEM": "1"}
+    names = subprocess.run(["tar", "-tf", str(tar)], capture_output=True, text=True, check=True).stdout.split()
+    assert "manifest.json" in names and "ledger.jsonl" in names
+    ledger = subprocess.run(["tar", "-xOf", str(tar), "ledger.jsonl"], capture_output=True, text=True, check=True).stdout
+    judged = {r["payload"]["sha"] for r in map(json.loads, ledger.splitlines())
+              if r["type"] in ("evidence.review", "evidence.verify") and r["payload"].get("sha")}
+    assert judged, "the fixture run reviewed and verified at least one sha"
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "init", "-q", "--bare", str(clone)], env=env, check=True)
+    subprocess.run(["git", "fetch", "-q", str(bundle), "refs/*:refs/*"], cwd=clone, env=env, check=True)
+    for sha in judged:
+        subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=clone, env=env, check=True)
+    assert not any("transcript" in n or n.endswith(".jsonl") for n in names if n != "ledger.jsonl")
+    plain = _run_one_with_retain(af_bin, None)
+    strip = lambda r: {k: v for k, v in asdict(r).items() if k != "wall_s"}  # noqa: E731
+    assert strip(plain) == strip(result)  # retention adds nothing to the result row
+
+
+def test_a_retention_failure_changes_no_result_and_raises_nothing(af_bin, stage, tmp_path, capsys):
+    """§17 Stage C v2 8: a `retain_dir` that cannot be created is one stderr
+    line, not a harness exception (an exception would be a lost pair)."""
+    (tmp_path / "file").write_text("not a directory")
+    result = _run_one_with_retain(af_bin, tmp_path / "file" / "retain")
+    assert result.completed and result.success and result.drift == []
+    assert "retain py-duration S1 on" in capsys.readouterr().err
+    assert not (tmp_path / "file" / "retain").exists()
+
+
+def test_retention_keeps_a_judged_sha_amended_away_and_honours_a_relative_dir(tmp_path, monkeypatch):
+    """PR #80 Codex review: (1) a sha reviewed and then amended away is
+    unreachable from the leader's refs, and `git bundle --all` alone drops
+    it — the retained bundle still resolves it; (2) a relative `retain_dir`
+    lands under the harness cwd, not under the leader the commands run in.
+    The leader's refs are not changed by retention."""
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "GIT_CONFIG_NOSYSTEM": "1"}
+    git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@e", *a], cwd=leader,  # noqa: E731
+                                    env=env, capture_output=True, text=True, check=True).stdout.strip()
+    leader = tmp_path / "leader"
+    leader.mkdir()
+    git("init", "-q", "-b", "main")
+    (leader / "a.txt").write_text("1\n")
+    git("add", "-A")
+    git("commit", "-q", "-m", "first")
+    judged = git("rev-parse", "HEAD")
+    (leader / "a.txt").write_text("2\n")
+    git("commit", "-q", "-a", "--amend", "-m", "amended")
+    run = "01a19000-0000-7000-8000-000000000000"
+    ledger = leader / ".git" / "agent-flow" / "runs" / run / "ledger.jsonl"
+    ledger.parent.mkdir(parents=True)
+    ledger.write_text(json.dumps({"type": "evidence.review", "payload": {"sha": judged, "verdict": "request-changes"}})
+                      + "\n")
+    refs_before = git("for-each-ref")
+    work = tmp_path / "cwd"
+    work.mkdir()
+    monkeypatch.chdir(work)
+    row = runner.retain({"run": run, "leader": str(leader), "af": "/nonexistent/af"}, tmp_path, Path("kept"),
+                        task="t", stratum="S1", arm="on")
+    assert row["bundle"] == str(work / "kept" / f"t-S1-on-{run}.bundle")
+    assert [e for e in row["errors"] if e.startswith("bundle")] == [], row
+    assert (work / "kept" / runner.RETAIN_LOG).is_file() and not (leader / "kept").exists()
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "init", "-q", "--bare", str(clone)], env=env, check=True)
+    subprocess.run(["git", "fetch", "-q", row["bundle"], "refs/*:refs/*"], cwd=clone, env=env, check=True)
+    subprocess.run(["git", "cat-file", "-e", f"{judged}^{{commit}}"], cwd=clone, env=env, check=True)
+    assert git("for-each-ref") == refs_before
 
 
 TRIPWIRE = """#!/bin/sh
