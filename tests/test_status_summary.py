@@ -60,6 +60,21 @@ def test_the_summary_of_a_done_run_is_pointers_bound_to_the_done_sha_and_writes_
         assert isinstance(card["cost"]["usd"], (int, float))
 
 
+def test_a_manual_criterion_approved_by_the_human_shows_as_met(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §6 `status --summary`(PR #87 Codex 리뷰): 카드의 `spec[]`은 최신 SPEC rev의 모든 criterion을 `next()`와 같은 규칙으로 판정한다 — `manual`은 `evidence.spec`이 없고 사람의 `approval.spec_item`(항목 digest)으로 충족되므로 그 항목도 `met: true`로 나온다."""
+    spec = rh.SPEC + "- S2: documented (verify: manual)\n"
+    rp, body, _ = rh.setup(af_bin, tmp_path, spec=spec, plan=sh.plan_body(("S1", "S2")))
+    ws = sh.ws_of(body)
+    approved = sh.af(rp, "spec", "approve", "S2", "--worktree", body["ws"]["name"], "--spec-rev", "1", cwd=ws,
+                     extra_env={"CLAUDECODE": "1"})
+    assert approved.returncode == 0, approved.stdout + approved.stderr
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
+    card = json.loads(_summary(rp, body["run"]).stdout)["summary"]
+    assert {s["spec_id"]: s["met"] for s in card["spec"]} == {"S1": True, "S2": True}
+    assert {s["spec_id"]: s["verifier"]["kind"] for s in card["spec"]} == {"S1": "test", "S2": "manual"}
+
+
 def test_the_summary_of_an_aborted_run_binds_its_last_tree_and_bad_calls_are_refused(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §6 `status --summary`: abort로 끝난 run의 카드는 마지막 `evidence.tree.sha`에 결속되고 outcome `aborted`다; 없는 run과 `--watch` 동반은 rc 2."""
     rp, body, _ = rh.setup(af_bin, tmp_path)

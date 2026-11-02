@@ -40,7 +40,6 @@ pub fn card(run: &str, records: &[Record]) -> Option<Value> {
 
     let mut verify: BTreeMap<String, Value> = BTreeMap::new();
     let mut review: BTreeMap<String, Value> = BTreeMap::new();
-    let mut spec: BTreeMap<String, Value> = BTreeMap::new();
     let mut integrity = Value::Null;
     let mut tree_hash = tree.and_then(|t| t.tree_hash.clone());
     for r in records {
@@ -61,12 +60,6 @@ pub fn card(run: &str, records: &[Record]) -> Option<Value> {
                            "output": v.output.as_ref().map(|o| json!({"sha256": o.sha256, "bytes": o.bytes}))}),
                 );
             }
-            Payload::EvidenceSpec(v) if at(&v.sha) => {
-                spec.insert(
-                    v.spec_id.clone(),
-                    json!({"spec_id": v.spec_id, "met": v.met, "verifier": name(&v.verifier)}),
-                );
-            }
             Payload::EvidenceIntegrity(v) if at(&v.sha) => {
                 let flags: Vec<String> = name(&v.flags)
                     .as_object()
@@ -82,6 +75,22 @@ pub fn card(run: &str, records: &[Record]) -> Option<Value> {
             _ => {}
         }
     }
+    // Every criterion of the latest SPEC rev, settled the way `next()`
+    // settles it (`criterion_receipt`): a controller `evidence.spec` at the
+    // sha, or a manual approval of the item's digest (PR #87 Codex review —
+    // `manual` items have no `evidence.spec`). `met: null` = not settled.
+    let spec: Vec<Value> = af_core::next::spec_latest(records)
+        .map(|(rev, items)| {
+            items
+                .iter()
+                .map(|item| {
+                    let met = af_core::next::criterion_receipt(records, item, rev, sha.as_deref())
+                        .map(|(_, met)| met);
+                    json!({"spec_id": item.spec_id, "met": met, "verifier": name(&item.verifier)})
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     let mut opened: Vec<String> = Vec::new();
     let mut answered: Vec<String> = Vec::new();
@@ -125,7 +134,7 @@ pub fn card(run: &str, records: &[Record]) -> Option<Value> {
         "changed_paths": changed,
         "verify": verify.into_values().collect::<Vec<_>>(),
         "review": review.into_values().collect::<Vec<_>>(),
-        "spec": spec.into_values().collect::<Vec<_>>(),
+        "spec": spec,
         "integrity": integrity,
         "decisions": {"opened": opened.len(), "answered": answered.len(), "open": open},
         "rounds": {"rework": rework, "revision": revision},
