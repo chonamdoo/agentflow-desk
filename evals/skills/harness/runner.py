@@ -12,6 +12,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import asdict, dataclass, field
@@ -287,6 +288,43 @@ def ledger(leader: Path, run: str) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
+RETAIN_LOG = "retain.jsonl"
+
+
+def retain(facts: dict, home: Path, dest: Path, *, task: str, stratum: str, arm: str) -> dict:
+    """§17 Stage C v2 8 산출물 보존 (freeze sheet post-Stage-C P1): keep what
+    the reviewer calibration bench replays — the run's `af export` tar
+    (ledger + bundle/handoff/plan/render/review/verify) and a `git bundle
+    --all` of the leader object store (every sha a reviewer or gate judged,
+    the worktrees share it). Report-only: nothing here is a Decision input,
+    HOME (host transcripts, provider state) is never copied, a failure is a
+    row in `retain.jsonl` (or stderr when even that cannot be written) and
+    never an exception — a harness exception would be a lost pair."""
+    row = {"task": task, "stratum": stratum, "arm": arm, "run": facts.get("run"), "export": None, "bundle": None,
+           "errors": []}
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+        name = f"{task}-{stratum}-{arm}-{facts['run']}"
+        leader = Path(facts["leader"])
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1"}
+        for key, argv in (("export", [facts["af"], "export", "--run", facts["run"], "--out", str(dest / f"{name}.tar")]),
+                          ("bundle", ["git", "bundle", "create", str(dest / f"{name}.bundle"), "--all"])):
+            try:
+                out = subprocess.run(argv, cwd=leader, env=env, capture_output=True, text=True, timeout=600)
+                if out.returncode == 0:
+                    row[key] = argv[-1] if key == "export" else argv[3]
+                else:
+                    row["errors"].append(f"{key}: rc {out.returncode}: {(out.stderr or out.stdout).strip()[:500]}")
+            except (OSError, subprocess.SubprocessError) as exc:
+                row["errors"].append(f"{key}: {exc!r}"[:500])
+        with (dest / RETAIN_LOG).open("a", encoding="utf-8") as sink:
+            sink.write(json.dumps(row, sort_keys=True) + "\n")
+    except Exception as exc:  # noqa: BLE001 - retention never breaks the run it describes
+        row["errors"].append(repr(exc)[:500])
+        print(f"retain {task} {stratum} {arm}: {exc!r}"[:300], file=sys.stderr, flush=True)
+    return row
+
+
 def af_completed(facts: dict, checkout: Path, home: Path) -> bool:
     """The on arm's completion signal in Stage P (§17 Stage P 실행 규약; 1a
     has no reviewer launcher, so `done` is unreachable): the last
@@ -502,11 +540,14 @@ def _sum(values: list) -> float | int | None:
 
 
 def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_bin: Path | None = None,
-            pins: dict | None = None, keep: Path | None = None) -> RunResult:
+            pins: dict | None = None, keep: Path | None = None, retain_dir: Path | None = None) -> RunResult:
     """`pins` may carry, beside the manifest pins `manifest.drift` reads,
-    `af_sha256` (checked before the on arm's install: `PinMismatch`)."""
-    """`keep` = a directory that receives the run's workspace for inspection
-    (smoke); otherwise the workspace is a temp dir removed afterwards."""
+    `af_sha256` (checked before the on arm's install: `PinMismatch`).
+    `keep` = a directory that receives the run's workspace for inspection
+    (smoke); otherwise the workspace is a temp dir removed afterwards.
+    `retain_dir` = where an on run's export tar and leader bundle are kept
+    before the workspace goes (`retain`, §17 Stage C v2 8); the result row
+    is the same with or without it."""
     with tempfile.TemporaryDirectory(prefix=f"cskill-{task}-{arm}-") as tmp:
         root = Path(tmp) if keep is None else keep / f"{task}-{stratum}-{arm}"
         root.mkdir(parents=True, exist_ok=True)
@@ -590,6 +631,8 @@ def run_one(host, task: str, stratum: str, arm: str, *, split: str = "dev", af_b
             rv = stage_extra["reviewers"]
             run_usd = None if run_usd is None else run_usd + rv["usd"]
             run_tokens = None if run_tokens is None else run_tokens + rv["tokens"]
+        if retain_dir is not None and arm in ("on", "pointer"):
+            retain(facts, home, retain_dir, task=task, stratum=stratum, arm=arm)
         return RunResult(task=task, stratum=stratum, arm=arm, completed=completed,
                          success=verdict.success, rules=verdict.rules, usd=run_usd,
                          tokens=run_tokens, wall_s=wall, drift=drift,

@@ -13,6 +13,7 @@ import random
 import shutil
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
 import pytest
@@ -411,6 +412,52 @@ def test_the_on_arm_records_the_v2_counts_with_the_stub_reviewers(af_bin, stage)
     assert af["self_answered"] is False and af["review_unavailable"] is False and af["rework_edges"] == 0
     assert result.extra["finalize"]["decision"] == {"decision": "done"}
     assert result.extra["stop_gate_blocks"] == 0 and result.extra["reviewers"]["usd"] == 0.0
+
+
+def _run_one_with_retain(af_bin, retain_dir):
+    host = runner.FixtureHost({"on": "reference"})
+    pins = {**__import__("stage_c").FIXTURE_HOST, "treatment_digest": None, "af_sha256": runner.sha256_file(af_bin),
+            "principal": "harness", "install_shape": True}
+    return runner.run_one(host, "py-duration", "S1", "on", af_bin=af_bin, pins=pins, retain_dir=retain_dir)
+
+
+def test_the_on_arm_retains_every_judged_sha_and_never_home(af_bin, stage, tmp_path):
+    """§17 Stage C v2 8 산출물 보존 (freeze post-Stage-C P1): with `retain_dir`
+    an on run leaves its `af export` tar and a leader bundle from which every
+    sha a reviewer or gate judged resolves; HOME is not copied; the result
+    row is byte-identical to a run without retention."""
+    retain = tmp_path / "retain"
+    result = _run_one_with_retain(af_bin, retain)
+    rows = [json.loads(l) for l in (retain / runner.RETAIN_LOG).read_text().splitlines()]
+    assert len(rows) == 1 and rows[0]["errors"] == [] and rows[0]["run"], rows
+    tar, bundle = Path(rows[0]["export"]), Path(rows[0]["bundle"])
+    assert tar.parent == retain and bundle.parent == retain and rows[0]["run"] in tar.name
+    assert sorted(p.name for p in retain.iterdir()) == sorted([tar.name, bundle.name, runner.RETAIN_LOG])
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path / "h"), "GIT_CONFIG_NOSYSTEM": "1"}
+    names = subprocess.run(["tar", "-tf", str(tar)], capture_output=True, text=True, check=True).stdout.split()
+    assert "manifest.json" in names and "ledger.jsonl" in names
+    ledger = subprocess.run(["tar", "-xOf", str(tar), "ledger.jsonl"], capture_output=True, text=True, check=True).stdout
+    judged = {r["payload"]["sha"] for r in map(json.loads, ledger.splitlines())
+              if r["type"] in ("evidence.review", "evidence.verify") and r["payload"].get("sha")}
+    assert judged, "the fixture run reviewed and verified at least one sha"
+    clone = tmp_path / "clone"
+    subprocess.run(["git", "clone", "-q", "--bare", str(bundle), str(clone)], env=env, check=True)
+    for sha in judged:
+        subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=clone, env=env, check=True)
+    assert not any("transcript" in n or n.endswith(".jsonl") for n in names if n != "ledger.jsonl")
+    plain = _run_one_with_retain(af_bin, None)
+    strip = lambda r: {k: v for k, v in asdict(r).items() if k != "wall_s"}  # noqa: E731
+    assert strip(plain) == strip(result)  # retention adds nothing to the result row
+
+
+def test_a_retention_failure_changes_no_result_and_raises_nothing(af_bin, stage, tmp_path, capsys):
+    """§17 Stage C v2 8: a `retain_dir` that cannot be created is one stderr
+    line, not a harness exception (an exception would be a lost pair)."""
+    (tmp_path / "file").write_text("not a directory")
+    result = _run_one_with_retain(af_bin, tmp_path / "file" / "retain")
+    assert result.completed and result.success and result.drift == []
+    assert "retain py-duration S1 on" in capsys.readouterr().err
+    assert not (tmp_path / "file" / "retain").exists()
 
 
 TRIPWIRE = """#!/bin/sh
