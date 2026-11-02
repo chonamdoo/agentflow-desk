@@ -438,7 +438,7 @@ import ledger_fixture as lf  # noqa: E402
 
 
 def test_done_requires_two_independent_approvals(af_bin: Path, tmp_path: Path):
-    """원장 #30 — 유지(review·done 승인에는 독립 reviewer verdict 2개 이상 — reviewer 1명의 approve·같은 reviewer의 반복 approve로는 진행하지 않는다; V10 `min_approvals < 2` 선언 거부는 validator 몫) — fixture ledger(실 reviewer launcher는 PR 12)."""
+    """원장 #30 — 유지(review·done 승인에는 독립 reviewer verdict 2개 이상 — reviewer 1명의 approve·같은 reviewer의 반복 approve로는 진행하지 않는다; V10 `min_approvals < 2` 선언 거부는 validator 몫) — fixture ledger."""
     repo = gh.repo(af_bin, tmp_path)
     run = gh.Run(af_bin, repo, 1, gh.at_work())
     run.add(gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"), gh.verify(lf.SHA_B))

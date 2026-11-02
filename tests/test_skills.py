@@ -1,6 +1,6 @@
 """Skill installation, index and entry skill guards (design §11, skill-sources r1 §2–§3, §20.2 PR 4).
 
-Stage 1a installs the entry skill ``agent-flow`` from the embedded assets,
+``af install`` installs the entry skill ``agent-flow`` from the embedded assets,
 links it for the Claude host, and writes the derived skill index
 ``.agent-flow/skills/index.json`` with three tiers: ``kit`` (embedded),
 ``project`` (``.agent-flow/project-skills/``) and ``local``
@@ -159,7 +159,7 @@ def test_entry_skill_has_stack_confirm_preview_and_confirm_rules(repo: Path):
     section = rules[rules.index("C11"):]
     for needle in ("af stack detect --json", "af stack list", "af stack set", "--dry-run", "af stack confirm"):
         assert needle in section, needle
-    # PR 17: the wording follows the staging CLI (selection by profile[:root], check, next start only).
+    # The wording follows the staging CLI (selection by profile[:root], check, next start only).
     for needle in ("--select <profile>[:<root>]", "af stack check", "next `af start`", "af stack remove"):
         assert needle in section, needle
 

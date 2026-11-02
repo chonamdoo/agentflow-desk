@@ -686,13 +686,10 @@ def test_linked_worktree_hooks_resolve_only_the_leader_install(af_bin: Path, lea
 
 
 def test_run_start_refuses_when_home_cannot_be_determined(af_bin: Path, leader: Path, home: Path):
-    """원장 #315 — 유지(HOME을 정할 수 없으면 상태 루트 없음; `status`는 runtime root만 읽어 통과·보고하고 install은 경고만 — `start` 정지는 PR 9).
+    """원장 #315 — 유지(HOME을 정할 수 없으면 상태 루트 없음; `status`는 runtime root만 읽어 통과·보고하고 install은 경고만).
 
-    Scope (PR 4): ``start`` does not exist yet, so this guard fixes the
-    judgement table and that the recovery and install paths never stop on
-    it. The half named in the guard's title — ``start`` stops before the
-    installation check with "home directory could not be determined" — is
-    handed to PR 9 (``feat/1-start-ws``), which must extend this test.
+    This guard fixes the judgement table and that the recovery and install
+    paths never stop on it.
 
     packaging r1 §4.7: HOME unset or empty falls back to passwd; a relative
     HOME is "cannot be determined"; empty or relative XDG_STATE_HOME is

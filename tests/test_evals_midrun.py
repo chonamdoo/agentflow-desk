@@ -34,7 +34,7 @@ def test_c_mid_catalog_and_judge_selfcheck_pass():
 
 
 def test_c_mid_run_refuses_without_a_budget_and_never_reports_a_pass_without_a_driver():
-    """원장 해당 없음 — R11 §6.4·§16.1: 모델 호출 측정은 수동 job + `AF_JOB_BUDGET_USD` 상한; host 턴 구동기(1b smoke) 전에는 모든 시나리오가 `inconclusive`(통과로 세지 않음)."""
+    """원장 해당 없음 — R11 §6.4·§16.1: 모델 호출 측정은 수동 job + `AF_JOB_BUDGET_USD` 상한; host 턴 구동기(`--af`) 없이 돌리면 모든 시나리오가 `inconclusive`(통과로 세지 않음)."""
     catalog = str(REPO / "evals" / "midrun" / "catalog.yaml")
     args = ("run", "--catalog", catalog, "--stage", "A", "--host", "claude", "--budget-usd", "5")
     assert _harness(*args).returncode == 2

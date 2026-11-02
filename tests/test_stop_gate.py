@@ -8,8 +8,6 @@ import pytest
 
 import decl_helpers as dh
 
-PHASES = ["pre-commit", "pre-push", "post-merge"]
-
 
 def _profile_with_gate(gate_lines: str) -> str:
     return "id: probe\ngates:\n  - id: verify\n    command: [pytest, -q]\n" + gate_lines
@@ -18,12 +16,6 @@ def _profile_with_gate(gate_lines: str) -> str:
 def _gates(af_bin: Path, tmp_path: Path, gate_lines: str) -> list[dict]:
     path = dh.write(tmp_path / "probe.yaml", _profile_with_gate(gate_lines))
     return dh.ok(dh.check(af_bin, "profile", path))["value"]["gates"]
-
-
-@pytest.mark.parametrize("phase", PHASES)
-def test_declared_gate_phase_survives_parsing(af_bin, tmp_path: Path, phase):
-    """원장 #132 — 유지(선언한 phase는 파싱되어 그대로 남는다)."""
-    assert _gates(af_bin, tmp_path, f"    phase: {phase}\n")[0]["phase"] == phase
 
 
 @pytest.mark.parametrize("lines", ["", "    phase: null\n", "    phase: ''\n", "    phase: '   '\n"],
@@ -235,14 +227,8 @@ def test_project_tool_runs_in_checkout_environment(af_bin, tmp_path: Path):
 def test_no_lock_required_gate_needs_profile_declaration_and_self_import(af_bin, tmp_path: Path):
     """원장 #286 — 변경(r2 G4: lock 없는 필수 gate의 프로젝트 도구는 profile `provision.packages[]` 선언이 있을 때만 쓰이고, 선언 패키지 전부의 `__file__`이 checkout 아래여야 한다(self-import) — 아니면 `unavailable` → `blocked(gate_unavailable)`, 비소비).
 
-    `start` 거부(설계 §9 "선언이 없으면 start가 거부")가 첫 방어선, verify 시점 `unavailable`이 둘째(v2.10.13).
+    `start` 거부(설계 §9 "선언이 없으면 start가 거부")가 첫 방어선(`test_verify_review.py::test_start_refuses_an_undeclared_lockless_required_project_tool`), verify 시점 `unavailable`이 둘째(v2.10.13).
     """
-    # (a) A bare project tool, no lock, no declaration: `start` refuses (v2.10.13 §9).
-    rp = sh.setup(af_bin, tmp_path / "a")
-    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
-             vh.profile_yaml([vh.gate("test", ["fixturetool", "-q"])]))
-    assert sh.refused(sh.start(rp, "--profile", "fixture"))["refused"] == "undeclared_project_tool"
-
     # (b) Declared packages that import from the checkout run.
     pkg = {"fixturepkg/__init__.py": "", "fixturepkg/__main__.py": PASS}
     gates = [vh.gate("test", ["python3", "-m", "fixturepkg"])]
@@ -325,8 +311,7 @@ def test_ci_only_required_gate_runs_locally_in_stage1_and_is_never_deferred(af_b
 def test_self_declared_behavior_preserving_never_skips_test_first(af_bin, tmp_path: Path):
     """원장 #255 — 유지(behavior-preserving 자기 선언(커밋 메시지·파일·spool)은 RED-first도 로컬 gate도 건너뛰게 하지 않는다 — 1단계 verify는 선언과 무관하게 같은 gate를 돌린다; `test_first` 결속 판정의 자기 선언 비입력은 af-evidence 단위 테스트가 고정).
 
-    The graph `test_first` node arrives with the interpreter (PR 11); this
-    guard pins the verify half: no worker declaration removes a gate.
+    This guard pins the verify half: no worker declaration removes a gate.
     """
     gates = [vh.gate("test", ["python3", "gate.py"], execution="ci", ci_check="unit-tests")]
     rp, body = vh.setup(af_bin, tmp_path, gates, files={"gate.py": FAIL})

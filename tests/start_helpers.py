@@ -215,11 +215,6 @@ def ws_of(body: dict) -> Path:
     return Path(body["ws"]["path"])
 
 
-def as_run(repo: bh.Repo, body: dict) -> bh.Run:
-    """A started run in the shape the boundary helpers take."""
-    return bh.Run(run=body["run"], ws=body["ws"]["name"], path=ws_of(body), records=records(repo, body["run"]))
-
-
 def bind_output(repo: bh.Repo, result: subprocess.CompletedProcess[str], command: str, cwd: Path,
                 session: str = bh.SESSION) -> subprocess.CompletedProcess[str]:
     """Run the bind hook on a real lifecycle command's output (PostToolUse)."""

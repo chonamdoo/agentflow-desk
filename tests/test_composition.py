@@ -276,7 +276,7 @@ def test_composition_validator_reports_each_violation_with_its_code(af_bin, tmp_
 
 def _to_verify(run: gh.Run, sha: str, result: str) -> None:
     """The worker's commit, the work → verify edge (as `continue` would take it)
-    and the controller's receipt — the controller verify itself is PR 10's."""
+    and the controller's receipt, appended as fixture facts (no controller verify runs here)."""
     frm, to = run.active(), run.next_invocation()
     run.add(gh.tree(sha), lf.edge_taken(frm, "exited", "verify", to), gh.verify(sha, result))
 

@@ -1,7 +1,7 @@
 """Host adapter declaration and exit-cause guards (design §3 Host adapter, §8.2, §5 `worker.exited`; G-P3).
 
 ``af host capabilities --host <h>`` prints the adapter's declaration
-(closed host enum, 1a adapters, roles, registration, render placement,
+(closed host enum, adapters, roles, registration, render placement,
 usage source). ``af host collect`` normalizes a spawned CLI's end of run
 into ``worker.exited{exit_code, cause, result_subtype, num_turns,
 duration_api_ms}``.
@@ -19,7 +19,7 @@ KNOWN_HOSTS = ["claude", "codex", "omp", "pi", "generic"]
 
 
 def test_adapter_capabilities_are_declared_per_role(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §3 Host adapter·§8.2(닫힌 host enum, 1a adapter `{claude, generic}`, 역할별 capability, 등록 선언, render placement, usage 원천).
+    """원장 해당 없음 — 설계 §3 Host adapter·§8.2(닫힌 host enum, adapter `{claude, codex, omp, pi, generic}` — 선언 세부는 claude·generic, 역할별 capability, 등록 선언, render placement, usage 원천).
 
     Claude registers machine-locally in ``.claude/settings.local.json``
     (repo-root scope, no exclude needed), maps PostToolUse *and*
@@ -64,7 +64,7 @@ def test_adapter_capabilities_are_declared_per_role(af_bin: Path, tmp_path: Path
         claude["events"]["declared"]
     )
     assert set(claude["events"]["registered"]) <= set(claude["events"]["declared"])
-    assert "prompt_submit" not in claude["events"]["declared"]  # 1b, conditional (R11 D-R19)
+    assert "prompt_submit" not in claude["events"]["declared"]  # prompt-context not adopted (R11 D-R19)
     assert claude["command_tools"] == ["Bash"]
     assert claude["inject_render"]["placement"] == "user_message"
     assert claude["usage"] == "transcript"

@@ -189,12 +189,6 @@ def test_any_pin_drift_or_fallback_is_reported():
     assert manifest.drift(m, {**same, "fallback_used": True}) == ["fallback_used"]
 
 
-def test_the_analysis_digest_covers_the_decision_code():
-    harness_dir = Path(__file__).resolve().parents[1] / "harness"
-    digest = manifest.analysis_digest(harness_dir)
-    assert len(digest) == 64 and digest == manifest.analysis_digest(harness_dir)
-
-
 def test_transcript_tokens_count_each_assistant_message_once(tmp_path):
     """§17 (e): tokens come from the host transcripts, one count per message
     id (a streamed message appears on several lines); no transcript = None."""

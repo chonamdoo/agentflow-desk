@@ -553,7 +553,7 @@ def test_tripwire_watches_only_the_leader_and_resolves_symlinked_node_modules(rp
 
 
 def test_tracked_writes_still_block_under_narrow_sweep(rp: bh.Repo):
-    """원장 #170 — 유지(tripwire 기본 sweep은 tracked + untracked(무시 제외) — ignored 빌드 산출물은 좁히되 추적 경로 유출은 계속 정지 안내; `tracked-only` 선언의 소비는 profile 로더(PR 6), sweep 함수의 그 모드는 Rust unit)."""
+    """원장 #170 — 유지(tripwire 기본 sweep은 tracked + untracked(무시 제외) — ignored 빌드 산출물은 좁히되 추적 경로 유출은 계속 정지 안내; `tracked-only` 선언의 소비는 profile 로더, sweep 함수의 그 모드는 Rust unit)."""
     (rp.leader / ".gitignore").write_text("build/\n")
     rp.git("add", ".gitignore")
     rp.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "ignore")

@@ -300,7 +300,7 @@ def test_archive_seal_failure_is_not_success_and_rerun_completes(af_bin: Path, t
 
 
 def test_repo_id_is_a_recorded_registration_identity_not_a_path_hash(af_bin: Path, tmp_path: Path):
-    """원장 #140 — 유지(registration identity, 유도값 금지) — 설계 §3 v2.10.10: `<common>/agent-flow/repo-id` UUIDv7을 1회 생성해 쓰고, 손상된 id는 새 id가 아니다(v2.10.11: 기록된 값으로 복원)(Codex 10)."""
+    """원장 #140 — 유지(registration identity, 유도값 금지) — 설계 §3 v2.10.10: `<common>/agent-flow/repo-id` UUIDv7을 1회 생성해 쓴다(손상된 id의 복원(v2.10.11)은 `test_start_rr.py`)(Codex 10)."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
     body, _ = sh.ok_start(rp)
     recorded = (rp.common / "agent-flow" / "repo-id").read_text().strip()
@@ -308,12 +308,6 @@ def test_repo_id_is_a_recorded_registration_identity_not_a_path_hash(af_bin: Pat
     assert sh.ws_of(body).parent.name == recorded
     second, _ = sh.ok_start(rp)
     assert sh.ws_of(second).parent.name == recorded
-    # v2.10.11: a damaged id is restored from the runs' `run.created.repo_id`, never a new id
-    # (no recorded run: rc 2 — tests/test_start_rr.py).
-    (rp.common / "agent-flow" / "repo-id").write_text("garbage\n")
-    third, _ = sh.ok_start(rp)
-    assert sh.ws_of(third).parent.name == recorded
-    assert (rp.common / "agent-flow" / "repo-id").read_text().strip() == recorded
 
 
 # --- N1, N2 -------------------------------------------------------------------------------------------

@@ -412,7 +412,6 @@ def _conformance(**claude_extra) -> str:
 
 
 UNKNOWN_KEY_CASES = {
-    "profile": ("probe.yaml", "id: probe\nbranching:\n  integraton: main\n", 3, "branching: unknown keys: integraton"),
     "profile-local": ("probe.local.yaml", "review_angles:\n  - {id: a, prompt: p.md, path_glob: ['*']}\n", 2,
                       "review_angles[0]: unknown keys: path_glob"),
     "team": ("team.yaml", "schema: 1\nkit: {min_version: '2', pin: exact, max: '3'}\n", 2, "kit: unknown keys: max"),

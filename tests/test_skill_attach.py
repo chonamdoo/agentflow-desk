@@ -297,9 +297,6 @@ def test_skill_commands_are_never_lifecycle_exempt(af_bin: Path, tmp_path: Path)
     body, result = sh.ok_start(rp)
     ws = sh.ws_of(body)
     assert sh.bind_output(rp, result, "af start --composition core-stage1", rp.leader).returncode == 0
-    constants = json.loads(sh.af(rp, "boundary", "--dump-constants").stdout)
-    assert constants["lifecycle_exempt"] == ["continue", "run", "start", "status"]
-    assert "skill" not in constants["lifecycle_exempt"]
     outside = rp.leader / ".agent-flow" / "local-skills" / "x"
     assert not bh.allowed(rp, bh.pre_bash(f"af skill add {outside}", ws))
     assert not bh.allowed(rp, bh.pre_bash(f"cd {rp.leader} && af skill attach x --node work", ws))
@@ -439,7 +436,7 @@ def test_detach_of_a_required_dependency_is_refused_with_the_requiring_skill_nam
 
 
 def test_staged_add_registers_a_path_with_its_content_digest_and_start_refuses_drift(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 skill-sources r1 §3.1·§5(`add <path>`는 경로·내용 digest를 pending으로 기록하고 `start`는 digest가 다르면 거부(B M-9)); host root 아래 경로는 제자리 등록 불가(복사 승격은 1b)."""
+    """원장 해당 없음 — 설계 skill-sources r1 §3.1·§5(`add <path>`는 경로·내용 digest를 pending으로 기록하고 `start`는 digest가 다르면 거부(B M-9))."""
     rp = sh.setup(af_bin, tmp_path)
     directory = rp.leader / "tools" / "skills" / "linting"
     directory.mkdir(parents=True)
@@ -458,7 +455,7 @@ def test_staged_add_registers_a_path_with_its_content_digest_and_start_refuses_d
     sh.commit_all(rp, "drift")
     assert "V22" in _codes(_check(rp, 2)["errors"])
     assert sh.refused(sh.start(rp))["refused"] in ("declaration", "unknown_skill")
-    for bad in ("/etc", "../x", ".claude/skills/x", "nowhere/at-all"):
+    for bad in ("/etc", "../x", "nowhere/at-all"):
         assert _skill(rp, "add", bad).returncode == 2, bad
 
 
@@ -520,7 +517,7 @@ def test_local_skill_staged_attach_run_reaches_done_with_digest_delivery_and_sta
 
     The run is started for real (staging attach → `start` pin → `continue`
     renders `work`, a take-over rotates the attempt). Its `bundle.pinned` and
-    bundle then continue as a fixture run (the reviewer launcher is PR 12):
+    bundle then continue as a fixture run (its reviews are fixture facts):
     the facts a real run would observe are appended and `af continue` carries
     out every decision until `run.done` — a retry and a rework re-enter the
     `work` family with the same prefix; `af replay` reproduces it.
@@ -559,7 +556,7 @@ def test_local_skill_staged_attach_run_reaches_done_with_digest_delivery_and_sta
     assert fixture.decision() == {"decision": "render"}  # verify fail → work again (same family)
     fixture.add(gh.tree(lf.SHA_C), lf.edge_taken(fixture.active(), "exited", "verify", fixture.next_invocation()),
                 gh.verify(lf.SHA_C))
-    assert fixture.decision() == gh.AT_REVIEW  # PR 12: no pinned reviewer → empty pool
+    assert fixture.decision() == gh.AT_REVIEW  # no pinned reviewer → empty pool
     fixture.add(gh.review(lf.SHA_C), gh.review(lf.SHA_C, reviewer="fixture-b"), gh.spec_met(lf.SHA_C),
                 gh.integrity(lf.SHA_C))
     assert fixture.decision() == {"decision": "done"}

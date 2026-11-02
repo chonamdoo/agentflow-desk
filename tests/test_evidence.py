@@ -77,7 +77,7 @@ def test_model_authored_gate_result_is_never_gate_input(af_bin: Path, tmp_path: 
 
 
 def test_gate_output_and_export_paths_are_repo_relative(af_bin: Path, tmp_path: Path):
-    """원장 #14 — 유지(gate 출력·추적 artifact에는 로컬 절대 경로가 남지 않고 checkout 상대 경로로 기록된다 — 프로젝트 밖 경로는 예외로 그대로; `af export`는 1a 밖이라 receipt·ledger만)."""
+    """원장 #14 — 유지(gate 출력·추적 artifact에는 로컬 절대 경로가 남지 않고 checkout 상대 경로로 기록된다 — 프로젝트 밖 경로는 예외로 그대로; 여기는 receipt·ledger, `af export` 몫은 `test_export.py`)."""
     script = vh.gate_script("""
 import os, sys
 here = os.getcwd()

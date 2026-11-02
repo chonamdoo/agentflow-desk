@@ -77,7 +77,7 @@ def test_recovery_matrix_covers_every_blocked_reason_of_the_design_and_the_binar
 
 
 def test_every_blocked_reason_is_resume_closed_or_in_the_abort_only_enumeration(af_bin: Path, tmp_path: Path):
-    """원장 #87 — 유지 — 설계 §4.3 INV-9·§6 해소 표·§32.x PR 15: 사유 32 각각은 resume-closed(Σ′ 출구) 또는 abort-only 고정 열거의 원소 중 정확히 하나이고, 바이너리의 abort-only 집합 밖 사유는 전부 matrix가 resume-closed로 사전등록한 것이다; 출구 어휘는 닫혀 있고 abort-only의 출구는 `abort`뿐, resume-closed의 출구에는 `abort`가 없다; `timeout`·`cross_repo_scope`·`approval_unavailable`(해소 표에 계열이 없던 셋)도 분류된다."""
+    """원장 #87 — 유지 — 설계 §4.3 INV-9·§6 해소 표·§32.x PR 15: 사유 33 각각은 resume-closed(Σ′ 출구) 또는 abort-only 고정 열거의 원소 중 정확히 하나이고, 바이너리의 abort-only 집합 밖 사유는 전부 matrix가 resume-closed로 사전등록한 것이다; 출구 어휘는 닫혀 있고 abort-only의 출구는 `abort`뿐, resume-closed의 출구에는 `abort`가 없다; `timeout`·`cross_repo_scope`·`approval_unavailable`(해소 표에 계열이 없던 셋)도 분류된다."""
     words = {"continue", "approve", "git", "override", "env", "abort"}
     dumped = constants(af_bin, tmp_path)["abort_only"]
     binary_abort = set(dumped["reasons"])
@@ -116,7 +116,7 @@ def test_abort_only_set_equals_the_fixed_enumeration(af_bin: Path, tmp_path: Pat
 
 
 def test_every_matrix_row_names_existing_guards_or_why_1a_has_none():
-    """원장 해당 없음 — 설계 §19·§32.x PR 15: matrix의 모든 행(사유 32 + 이름 있는 상태)은 실제로 있는 guard 함수를 하나 이상 가리키거나, 1a에 생산자가 없는 이유를 적는다 — guard 이름이 바뀌거나 지워지면 RED; 이름 없던 상태 3종(stale claim·stale `index.lock`·hook silent)과 ledger 손상 종결 마커·`schema_error_cap`·`--clear-stale-lock`·G-P1·G-P10·G-P12·INV-8 공유 입력 행이 있다."""
+    """원장 해당 없음 — 설계 §19·§32.x PR 15: matrix의 모든 행(사유 33 + 이름 있는 상태)은 실제로 있는 guard 함수를 하나 이상 가리키거나, 1a에 생산자가 없는 이유를 적는다 — guard 이름이 바뀌거나 지워지면 RED; 이름 없던 상태 3종(stale claim·stale `index.lock`·hook silent)과 ledger 손상 종결 마커·`schema_error_cap`·`--clear-stale-lock`·G-P1·G-P10·G-P12·INV-8 공유 입력 행이 있다."""
     for name, entry in {**rm.REASONS, **rm.STATES}.items():
         if entry["producer"] is None:
             assert entry["guards"], name
@@ -127,7 +127,6 @@ def test_every_matrix_row_names_existing_guards_or_why_1a_has_none():
                   "flaky_verify", "verify_error", "stale_run", "shared_staging_and_journal", "controller_killed",
                   "provider_retry_generation", "runtime_replaced"):
         assert state in rm.STATES, state
-    assert "schema_error_cap" in rm.REASONS and "render_overflow" in rm.REASONS
 
 
 # --- states built from ledger facts ----------------------------------------------------

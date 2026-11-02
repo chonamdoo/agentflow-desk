@@ -393,7 +393,7 @@ def test_pending_spec_delta_blocks_done_as_done_unmet(af_bin: Path, tmp_path: Pa
                                        lf.attempt_reserved("t1", 1)])
         run.add(gh.tree(lf.SHA_B), lf.edge_taken(run.active(), "exited", "verify", run.next_invocation()),
                 gh.verify(lf.SHA_B))
-        assert run.decision() == gh.AT_REVIEW  # PR 12: no pinned reviewer → empty pool
+        assert run.decision() == gh.AT_REVIEW  # no pinned reviewer → empty pool
         return run
 
     waiting = at_review(1)

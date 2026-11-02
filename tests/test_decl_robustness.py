@@ -14,8 +14,6 @@ import pytest
 import decl_helpers as dh
 import install_helpers as ih
 
-NOT_PRINTABLE = "is not YAML c-printable"
-
 
 def _stacks(af_bin: Path, root: Path):
     return dh.af(af_bin, "decl", "stacks", cwd=root)

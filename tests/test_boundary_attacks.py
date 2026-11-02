@@ -563,9 +563,7 @@ def _string_fields(source: str) -> set[tuple[str, str]]:
 def test_every_free_string_field_of_the_schema_is_checked(run_af):
     """원장 해당 없음 — 설계 §5·§13(d) v2.10.8: 스키마의 String 필드는 전부 자유 문자열(공통 검사 대상)이나 통제 값으로 분류되고, 자유 문자열 목록은 실행 kit의 `secret_shaped()` 검사 대상과 같다 — 새 필드는 분류 전까지 RED.
 
-    The black-box writer path for these fields (a ledger append CLI that
-    takes free text) arrives with PR 9/13; until then the writer refusal
-    itself is the af-core guard
+    The writer refusal itself is the af-core guard
     `test_ledger_writer_refuses_secret_shaped_free_strings_in_every_enumerated_field`.
     """
     source = (REPO_ROOT / "crates" / "af-core" / "src" / "record.rs").read_text("utf-8")
