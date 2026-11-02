@@ -3226,6 +3226,15 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                 pool.len(),
                 af_sandbox::REQUIRED_ABI
             )
+        } else if crate::review::available(&ctx.record, &json!({}), backend).len() > pool.len() {
+            // The pinned profile's `execution.reviewers` narrowed the pool
+            // (#179): it is never widened, so installing more CLIs would not
+            // help and no other reviewer may stand in.
+            format!(
+                "reviewers available: {} of 2 required — the pinned profile's execution.reviewers narrows the pool to {} and is never widened (a declaration with no rule matching review/correctness is an empty pool); the review node will block review_unavailable — another reviewer never stands in: declare two providers and start a new run",
+                pool.len(),
+                reviewers["pool"]
+            )
         } else {
             format!(
                 "reviewers available: {} of 2 required — pin the claude and codex CLIs (`af install --toolchain claude=<path> --toolchain codex=<path>`); the review node will block review_unavailable",
