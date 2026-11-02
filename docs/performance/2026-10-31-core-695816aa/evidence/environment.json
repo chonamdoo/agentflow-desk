@@ -1,0 +1,27 @@
+{
+  "date_utc": "2026-10-31",
+  "tested_sha": "695816aa1a5cb53537fc7bac7c18b5e83a8e769d",
+  "architecture": "x86_64",
+  "cpu_model": "Intel Xeon Platinum 8573C",
+  "visible_vcpus": 5,
+  "effective_cpuset": "0-4",
+  "cpu_quota_us": 400000,
+  "cpu_period_us": 100000,
+  "effective_cpu_quota": 4,
+  "memory_limit_bytes": 17179869184,
+  "per_thread_affinity_pinned": false,
+  "rustc": "1.97.0 (2d8144b78 2026-07-07)",
+  "cargo": "1.97.0 (c980f4866 2026-06-30)",
+  "llvm": "22.1.6",
+  "measured_target": "x86_64-unknown-linux-gnu",
+  "deployment_target_not_measured": "x86_64-unknown-linux-musl",
+  "release_profile": {
+    "lto": true,
+    "codegen_units": 1,
+    "panic": "abort",
+    "strip": true
+  },
+  "external_model_calls": 0,
+  "cpu_measurement": "getrusage(RUSAGE_SELF) delta per measured batch",
+  "memory_measurement": "cumulative process ru_maxrss high-water mark; includes fixtures/setup/prior conditions"
+}
