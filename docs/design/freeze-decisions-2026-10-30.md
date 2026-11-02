@@ -6,7 +6,7 @@
 
 ## 먼저 볼 것 (5줄)
 
-1. **`main`이 보호되지 않은 상태다** — GitHub API에서 branch protection은 404 "Branch not protected", rulesets는 `[]`다. AGENTS.md의 "`main` 보호"와 맞지 않는다. 11월 1일 Actions 쿼터가 복구되면 CI 첫 run이 green인지 확인하고, `ci.yml` 머리에 적힌 required check 8개로 보호를 켜는 것을 권한다(P1, 저장소 설정).
+1. ~~**`main`이 보호되지 않은 상태다**~~ **해소(2026-11-02, P1 집행)** — 당시 GitHub API에서 branch protection은 404, rulesets는 `[]`였다. CI green 확인 뒤 `ci.yml` 머리의 required check 8개로 보호를 켰다(P1 행).
 2. **외부 게시(npm·GitHub Release·이름 선점)는 지금 하지 않는다.** 현재 코드에는 게시 잡이 없다. 확증 Stage C가 끝난 뒤 이름 확인과 함께 따로 결정하는 것을 권한다(P2·P3, 되돌릴 수 없음).
 3. **확증 Stage C 승인이 필요하다** — 봉인 코퍼스 v2, 가설 재등록, 예산이다. 그 전에 treatment 바이트를 바꾸는 S행(S2–S9)을 지금 값으로 동결해야 한다. Stage C 뒤에 바꾸면 새 treatment가 되어 다시 측정해야 한다.
 4. **abort 뒤 에이전트가 run을 다시 시작한 문제는 entry 스킬에 막는 규칙이 없다**(`assets/skills/agent-flow/SKILL.md` C8은 `af abort`까지만 다룬다). 이 규칙도 treatment를 바꾸므로 동결 전에 한 줄 추가하는 것을 권한다(S8).
@@ -18,10 +18,10 @@
 
 | id | 질문 | 현재 보수 기본값 | 대안 | 권고 (이유) | Stage C |
 |---|---|---|---|---|---|
-| P1 ⚠외부 | `main` 보호와 required check를 언제 켜나 | **보호 없음**(API 404, rulesets 0). Actions 쿼터는 11월 1일까지 소진 상태라 그동안 로컬 검증 뒤 머지(§20.3). `fuzz-kani.yml`은 한 번도 돌지 않음(`docs/fuzzing.md`) | 지금 켜기 / 계속 없음 | 11월 1일 CI 첫 run(arm64 qemu·darwin 포함)이 green인지 본 뒤, required 8개(rust·build-linux-x64·python-minimum·landlock·install-smoke·build-linux-arm64·install-smoke-npm·v1-roundtrip)와 PR 필수로 켠다 (동결 commit이 CI 검증을 받아야 Stage C가 pin하는 kit을 믿을 수 있다) | Y |
+| P1 ⚠외부 | `main` 보호와 required check를 언제 켜나 | **보호 없음**(API 404, rulesets 0). Actions 쿼터는 11월 1일까지 소진 상태라 그동안 로컬 검증 뒤 머지(§20.3). `fuzz-kani.yml`은 한 번도 돌지 않음(`docs/fuzzing.md`) | 지금 켜기 / 계속 없음 | 11월 1일 CI 첫 run(arm64 qemu·darwin 포함)이 green인지 본 뒤, required 8개(rust·build-linux-x64·python-minimum·landlock·install-smoke·build-linux-arm64·install-smoke-npm·v1-roundtrip)와 PR 필수로 켠다 (동결 commit이 CI 검증을 받아야 Stage C가 pin하는 kit을 믿을 수 있다). **집행(2026-11-02)**: pytest 3 job의 userns 실패를 #78로 고친 뒤 required 8개 green 확인, 보호 적용 — required 8개, `strict: false`, admin 포함, 승인 0명, force push·삭제 금지. darwin은 required 밖(P4) | Y |
 | P2 ⚠외부 | npm·GitHub Release 게시 | 하지 않음. `release.yml`은 `workflow_dispatch` dry run으로 tarball 아티팩트만 만들고 게시 잡은 없음(§32.x packaging) | 확인 뒤 게시 잡 PR(플랫폼 3개 → wrapper, `--provenance`) | Stage C 뒤까지 하지 않음 (게시한 버전은 회수할 수 없고, 아직 측정 전 제품이다) | N |
 | P3 ⚠외부 | npm 이름과 prerelease dist-tag | `agent-flow-kit`(major 2)과 `agent-flow-kit-{linux-x64,linux-arm64,darwin-arm64}`, 이름 가용성은 `[추정]`. prerelease는 `next` | scope 패키지 `@<org>/…` / `latest` | 게시를 결정할 때 가용성을 확인하고 unscoped와 `next`를 유지한다 (v1 계보와 이어지고, `latest`가 prerelease에 덮이지 않는다) | N |
-| P4 | darwin-arm64 | 빌드 정의만 있음(비required, 미서명). 소스 이식은 `feat/1b-darwin-port`로 따로 하고, 그 전까지 install.sh·release에 darwin 없음. 공증은 이후(P4 §31) | 이식 없이 1b 종료 / 지금 이식 | 이식 없이 1b를 끝내고 이식은 Stage C 뒤로 미룬다 (Stage C와 CI는 Linux 전용이다) | N |
+| P4 | darwin-arm64 | 빌드 정의만 있음(비required, 미서명). 소스 이식은 `feat/1b-darwin-port`로 따로 하고, 그 전까지 install.sh·release에 darwin 없음. 공증은 이후(P4 §31) | 이식 없이 1b 종료 / 지금 이식 | 이식 없이 1b를 끝내고 이식은 Stage C 뒤로 미룬다 (Stage C와 CI는 Linux 전용이다). **2026-11-02**: CI `build-darwin-arm64`에 `continue-on-error: true`(#81) — Landlock·`libc` Linux 전용 API로 늘 실패해 run 결론을 깨던 것을 막는다. 이식 PR이 이 줄을 지운다 | N |
 | P5 | AGENTS.md 환경 줄에 Node를 넣나 | 넣지 않음. 그런데 npm guard·`install-smoke-npm`은 Node ≥ 18이 없으면 skip이 아니라 실패한다(§32.x packaging) | 추가 | "Node ≥ 18 + npm(packaging guard 전용, 제품 런타임 아님)"을 추가한다 (이미 guard의 전제 조건이므로 문서를 실제에 맞춘다) | N |
 | P6 | "v1 재설치 가능"을 실제 v1로 확인하나 | V1–V8 fixture 판정(`tools/v1-roundtrip.sh`)만 함. 이 저장소는 v1을 실행하지 않음 | 사용자가 v1 설치본으로 `v1 install → v1 status`를 1회 실행 | 1b 종료 전에 사용자가 1회 확인한다 (에이전트가 할 수 없는 유일한 확인이다) | N |
 

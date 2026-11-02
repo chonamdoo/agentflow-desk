@@ -85,9 +85,13 @@ if spec.get("child"):
 n = 0
 while os.path.exists(os.path.join(home, "fixture-%s-%d.json" % (name, n))):
     n += 1
+# Written to a temporary name and renamed: a reader polling while the
+# reviewer runs never sees a half-written log.
+target = os.path.join(home, "fixture-%s-%d.json" % (name, n))
 try:
-    with open(os.path.join(home, "fixture-%s-%d.json" % (name, n)), "w") as handle:
+    with open(target + ".tmp", "w") as handle:
         json.dump(seen, handle)
+    os.rename(target + ".tmp", target)
 except OSError as error:
     seen["log_error"] = str(error)
 if spec.get("exit", 0) < 0:
@@ -217,11 +221,22 @@ def artifact(rp: bh.Repo, body: dict, seq: int) -> Path:
 
 
 def launches(rp: bh.Repo, provider: str | None = None) -> list[dict]:
-    """What each fixture launch received (from its provider state home)."""
+    """What each fixture launch received (from its provider state home).
+
+    A launch log can vanish between the listing and the read: the next
+    review job removes an interrupted job's `review-<n>` directory before it
+    starts (`af-cli` review.rs). Such a log is not visible any more and is
+    skipped, the same as if the listing had come a moment later."""
     root = sh.state_root(rp)
     pattern = f"fixture-{provider}-*.json" if provider else "fixture-*.json"
     found = sorted(root.rglob(pattern), key=lambda p: (p.name.rsplit("-", 1)[0], int(p.stem.rsplit("-", 1)[1])))
-    return [json.loads(p.read_text()) for p in found]
+    out = []
+    for p in found:
+        try:
+            out.append(json.loads(p.read_text()))
+        except FileNotFoundError:
+            continue
+    return out
 
 
 def decision(result) -> dict:
