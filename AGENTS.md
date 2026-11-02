@@ -40,4 +40,5 @@
 ## 환경
 
 - 구현은 Rust(stable, `rust-toolchain.toml` 고정, 타깃 musl static) 단일 바이너리 `af`이며 제품 런타임 하한이 없다(인터프리터·glibc 불요). guard는 pytest black-box(구현과 독립)다. CI·개발은 Linux 컨테이너(Rust toolchain + Python 3.11–3.13 — guard(pytest)·harness·대상 프로젝트 도구(설계 §13 (iii)) 용도, CI matrix 3.11 required; git ≥ 2.43(Ubuntu 24.04 apt, 2.45 필요 기능 없음); `unshare`; Landlock ABI ≥ 2 `[추정]`, 개발 컨테이너 실측 ABI 7). write_scope backend는 Landlock 1순위.
+- Node ≥ 18 + npm은 npm packaging guard·`install-smoke-npm`용 개발 도구다(`af` 런타임 요구사항 아님).
 - 브랜치: `main` 보호, `feat/<stage>-<slug>`, PR 필수.
