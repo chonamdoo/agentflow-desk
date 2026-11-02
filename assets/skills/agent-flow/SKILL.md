@@ -57,7 +57,9 @@ the same effect is forbidden.
   question carries a recommended answer; one round per turn, then wait.
   (3) Write `.agent-flow/spec.md`: one
   `- S<n>: <requirement> (verify: test <name> | symbol <name> | manual)` per
-  criterion, then `## Assumptions` with `- A<n>: <text> (source: agent)` for
+  criterion (`test <name>`: a JUnit case name, `<classname>.<name>`, or a
+  `<classname>` alone for every case of that class), then `## Assumptions`
+  with `- A<n>: <text> (source: agent)` for
   every recommended answer taken because the user said "just go" or left it
   unanswered, `(source: user)` for an answered decision and
   `(source: doc <path>)` for one taken from a document, and optionally

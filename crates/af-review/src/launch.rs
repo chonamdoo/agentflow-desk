@@ -153,7 +153,14 @@ pub fn argv(r: &Reviewer, checkout: &str, prefix: &str, suffix: &str) -> Vec<Str
 /// from the environment `continue` runs in).
 pub fn auth_env(provider: &str) -> &'static [&'static str] {
     match provider {
-        "claude" => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+        // The reviewer inherits the environment `continue` runs in
+        // (`reviewer_profile` `inherit_env`), so a bearer token reaches it
+        // too (#76 r1, #83).
+        "claude" => &[
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+        ],
         "codex" => &["OPENAI_API_KEY", "CODEX_API_KEY"],
         _ => &[],
     }

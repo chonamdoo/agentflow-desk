@@ -1217,6 +1217,19 @@ def test_an_unauthenticated_reviewer_is_named_with_its_env_keys(af_bin: Path, tm
     assert b"review_auth" not in (vh.run_dir(rp, body) / "ledger.jsonl").read_bytes()
 
 
+def test_an_unauthenticated_claude_reviewer_names_every_env_key_it_inherits(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §21·#83: Claude reviewer의 인증 실패 안내는 reviewer가 물려받아 쓸 수 있는 env 키를 전부 말한다 — `ANTHROPIC_API_KEY`·`ANTHROPIC_AUTH_TOKEN`·`CLAUDE_CODE_OAUTH_TOKEN`(stdout·ledger 불변)."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    env = rh.config(tmp_path, {"claude": {"stdout": "Invalid API key \u00b7 Please run /login\n", "exit": 1}})
+    _, first = rh.to_review(rp, body, env)
+    [line] = [l for l in first.stderr.splitlines() if l.startswith("review_auth:")]
+    assert "claude" in line and "codex" not in line, line
+    for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"):
+        assert key in line, (key, line)
+    assert "review_auth" not in first.stdout
+    assert b"review_auth" not in (vh.run_dir(rp, body) / "ledger.jsonl").read_bytes()
+
+
 def test_codex_reviewer_uses_the_subscription_login_copy_and_writes_back_a_refresh(af_bin: Path, tmp_path: Path):
     """원장 #197 — 유지(reviewer는 사용자 HOME을 쓰지 않는다) — 설계 §21(2026-10-29 사용자 지시, 구독 로그인 Codex): env 키가 없으면 제어기가 `~/.codex/auth.json`을 그 job의 provider home으로 복사하고 `CODEX_HOME`을 그 사본으로 준다; 갱신된 사본은 원본이 그대로일 때만 되쓰고 사본은 지운다; Claude reviewer와 env 키가 있는 Codex에는 복사하지 않는다."""
     rp, body, _ = rh.setup(af_bin, tmp_path)
