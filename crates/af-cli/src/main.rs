@@ -5,7 +5,8 @@
 //! `start` (design §6·§7.1: the run, its int ws, claim and pins),
 //! `status [--run|--worktree]` (the run projection and v1 `status_json:`
 //! lines), `continue` (observation, take-over, approval, stale lock — render
-//! arrives with the interpreter PR), `abort`,
+//! arrives with the interpreter PR), `abort`, `verify-done [--run|--worktree]` (the
+//! done verdict as an exit code),
 //! `install` (also `run install` and the `af <dir>` shorthand),
 //! `plan schema`, `plan submit`, `handoff schema`, `render --task`, `stack detect`, the
 //! mid-run recorders `spec confirm|approve` and `policy override` (PR 13), the read-only declaration views
@@ -89,6 +90,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af status [--run <uuidv7> | --worktree int-<run>] [--summary] \
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
+                     | af verify-done [--run <uuidv7> | --worktree int-<run>] \
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
                      | af gc [--apply] | af doctor [--refresh] \
                      | af plan schema | af plan submit <file|-> [--run <uuidv7>|--worktree int-<run>] \
@@ -198,6 +200,7 @@ enum Command {
     Continue(lifecycle::ContinueOpts),
     Decl(decl::DeclCommand),
     Abort(lifecycle::Select),
+    VerifyDone(lifecycle::Select),
     Install(Vec<String>),
     Uninstall(Vec<String>),
     Status(lifecycle::StatusOpts),
@@ -307,6 +310,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
         ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
+        ["verify-done", rest @ ..] => lifecycle::parse_verify_done(rest).map(Command::VerifyDone),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
         ["uninstall", ..] => Some(Command::Uninstall(args[1..].to_vec())),
@@ -629,6 +633,7 @@ fn run(command: &Command) -> Outcome {
         }
         Command::Decl(command) => decl::run(command),
         Command::Abort(sel) => lifecycle::abort_cmd(sel),
+        Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
         Command::Uninstall(args) => uninstall(args),
