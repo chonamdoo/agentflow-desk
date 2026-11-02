@@ -15,7 +15,9 @@ usage: python3 stage_c.py <af binary> <out dir> --pins PINS.json [--treatment-pi
 Pins (§17 Stage C v2 2·6·8; any mismatch at start is rc 2 and no run):
 `PINS.json` = the registered values {af_sha256, corpus_sha256,
 sealed_commit, seed, host: {version, binary_sha256}, reviewers: {claude,
-codex}} (sha256 of each CLI). The af binary's sha256 is checked again
+codex}, analysis_digest, analysis_files} (sha256 of each CLI and analysis
+file); the sealed split reads the committed `stage_c_v2_pins.json` unless
+`--pins` names another file. The af binary's sha256 is checked again
 before every on-arm `af install`. `--treatment-pins` (the fixture dry run's
 `treatment_pins.json`) pins each task's treatment digest; the kit digest is
 recorded by the first on run (`kit_pin.json`) and compared on every later
@@ -53,6 +55,10 @@ from stage_p import HOST_VERSION, MODEL, Reserving  # noqa: E402
 SPLIT = "sealed"
 JOB_CAP_USD, RUN_CAP_USD, WALL_MINUTES = 700.0, 8.0, 45  # §17 Stage C v2 7 (sealed account)
 SEED_PREFIX = "stage-c-v2-"                               # + the freeze date (§17 Stage C v2 8)
+# §17 Stage C v2 6: the registered pins, committed so that any checkout (a
+# cloud container included) runs against the same record — the sealed split
+# reads it unless `--pins` names another file.
+REGISTERED_PINS = Path(__file__).resolve().parent / "stage_c_v2_pins.json"
 PRINCIPAL = "harness"
 HARNESS_RETRIES = 1                                       # a harness exception is re-run once (§17 v2 8)
 FIXTURE_HOST = {"host": {"version": runner.FixtureHost.version, "binary_sha256": "0" * 64},
@@ -106,6 +112,15 @@ def startup_problems(a, registered: dict | None, af_sha: str) -> list[str]:
         problems.append(f"af {a.af}: sha256 {af_sha} is not the registered {registered.get('af_sha256')}")
     if SPLIT == "sealed":
         problems += corpus.check_sealed(oracle.root("sealed"), registered)
+    if SPLIT == "sealed" and not a.fixture:
+        # §17 v2 6: the analysis code is the registered one (the record a
+        # local tag message used to carry; a cloud checkout has no tag).
+        here = Path(__file__).resolve().parent
+        files, digest = manifest.analysis_files(here), manifest.analysis_digest(here / "harness")
+        if registered.get("analysis_digest") != digest:
+            changed = sorted(k for k, v in files.items() if (registered.get("analysis_files") or {}).get(k) != v)
+            problems.append(f"analysis_digest: {digest} is not the registered {registered.get('analysis_digest')} "
+                            f"(changed: {', '.join(changed) or 'none listed'})")
     return problems
 
 
@@ -152,6 +167,10 @@ def main() -> int:
     ap.add_argument("--split", choices=["sealed", "dev"], default="sealed")
     ap.add_argument("--arms", default=",".join(runner.ARMS))
     ap.add_argument("--per-stratum", type=int, default=None)
+    ap.add_argument("--retain", type=Path, default=None,
+                    help="private directory that keeps every on run's `af export` tar and leader git bundle "
+                         "(§17 Stage C v2 8 산출물 보존 — the post-Stage-C P1 reviewer bench reads it); "
+                         "required on the sealed split")
     a = ap.parse_args()
     global SPLIT
     SPLIT = a.split
@@ -161,6 +180,11 @@ def main() -> int:
         return 2
     if not a.fixture and not a.codex:
         ap.error("--codex is required (except with --fixture)")
+    if SPLIT == "sealed" and not a.fixture and a.retain is None:
+        ap.error("--retain is required on the sealed split (§17 Stage C v2 8: the run artefacts are gone with "
+                 "the workspace otherwise)")
+    if a.pins is None and SPLIT == "sealed" and not a.fixture:
+        a.pins = REGISTERED_PINS
     registered = load_json(a.pins)
     seed = a.seed or (registered or {}).get("seed") or (None if SPLIT == "sealed" else SEED_PREFIX + "dev")
     if seed is None or (SPLIT == "sealed" and not seed.startswith(SEED_PREFIX)):
@@ -220,6 +244,7 @@ def main() -> int:
     (a.out / "plan.json").write_text(json.dumps({
         "seed": seed, "split": SPLIT, "fixture": a.fixture, "schedule": plan_,
         "sealed_root": os.environ.get(oracle.SEALED_ENV),
+        "retain": None if a.retain is None else str(a.retain.resolve()),
         "pins": {**base_pins, "registered": registered, "treatment_by_task": treatment or None,
                  "kit_digest": kit.value,
                  "reviewers_observed": {k: {"path": v, "sha256": claude_host.binary_sha256(v)}
@@ -243,7 +268,8 @@ def main() -> int:
                 return None
             result, spent = None, None  # a run that raised is charged its cap (it may have spent)
             try:
-                result = runner.run_one(host, task, stratum, arm, split=SPLIT, af_bin=a.af, pins=pins)
+                result = runner.run_one(host, task, stratum, arm, split=SPLIT, af_bin=a.af, pins=pins,
+                                        retain_dir=a.retain)
                 spent = result.usd
             except runner.PinMismatch as exc:
                 halted.set()  # §17 v2 2: rc 2, no further run (nothing was launched: nothing spent)

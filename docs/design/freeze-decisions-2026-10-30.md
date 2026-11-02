@@ -100,7 +100,7 @@
 
 | 순위 | 후보 | 권고 | 영향 범위 | 핵심 근거·위험 |
 |---|---|---|---|---|
-| 1 | **P1 reviewer 보정 벤치**: Stage C의 (sha, oracle, 규칙 판정, reviewer verdict)를 재사용해 reviewer만 재실행한다. reviewer별로 "oracle과 어긋난 request-changes" 상한, miss율, 일치율, 반박 뒤 전환율을 잰다 | do | evals 하네스 모드와 §17 사전등록만 바뀐다. 제품 코드는 그대로다 | 거절률을 옳음과 대조하는 유일한 경로다. oracle 밖의 정당한 지적도 있으므로 지표는 상한으로만 읽고 보고 전용으로 둔다. 실행은 비공개 저장소 안에서만 한다 |
+| 1 | **P1 reviewer 보정 벤치**: Stage C의 (sha, oracle, 규칙 판정, reviewer verdict)를 재사용해 reviewer만 재실행한다. reviewer별로 "oracle과 어긋난 request-changes" 상한, miss율, 일치율, 반박 뒤 전환율을 잰다. **개정(2026-11-02, `docs/reviews/code-review-gap-2026-11-02.md`)**: 데이터 원천은 Stage C v2 `--retain` 보존물(on run의 `af export` tar + leader git bundle, §17 v2 8)이다 — 수집은 Stage C v2 동안, 분석은 그 뒤. 지표 정의: (i) 반박 뒤 전환은 ledger 순서·대상 sha·handoff `rebuttals[]`로 `code-change → approve`·`rebuttal-only → approve`·`unattributed`를 나눈다(현 보고의 `approve_after_request_changes_runs`는 같은 run의 verdict 공존만 센다), (ii) 표본에 독립 판정 label(`valid-in-oracle`·`valid-outside-oracle`·`false-positive`·`unknown`)을 두고 작성자 반응을 진위 label로 쓰지 않는다, (iii) round ≥ 2 must-fix 인용 줄이 첫 리뷰 sha·`integration_base_oid`부터 있었는지(블로그 59%의 agentFlow판, diff-only·Pre-existing A/B 근거) | do | evals 하네스 모드와 §17 사전등록만 바뀐다. 제품 코드는 그대로다. 보존 코드는 Stage C v2 전에 들어가고 분석 digest를 재기록한다 | 거절률을 옳음과 대조하는 유일한 경로다. oracle 밖의 정당한 지적도 있으므로 지표는 상한으로만 읽고 보고 전용으로 둔다. 실행은 비공개 저장소 안에서만 한다 |
 | 2 | **P4 사람용 done 증거 카드**(`status --summary`): ledger에서만 계산하고 포인터·digest 중심으로 보여준다. 내용은 sha, 경로, gate digest, reviewer verdict와 출력 사본, 열린 결정, 비용, round 수다. 자기 신고는 "claims"로 표기한다 | do(소형) | af-cli 표시만 바뀐다. ledger와 Decision은 그대로다. status v1 키 집합도 그대로 두고 새 플래그를 쓴다. guard 2–3개 | 머지하는 사람이 검증 증거를 한 화면에서 본다. 요약을 읽고 다 봤다고 착각할 위험이 있어 서술은 넣지 않는다. #232 경계는 사람 principal과 run 종결 뒤로만 연다 |
 | 3 | **P2 `review_cap` 사람 출구**: `review_rounds_max`를 `af policy override` 키로 만들어 human만 쓰게 한다. round만 늘리고 통과 조건은 그대로 둔다 | defer(P1 뒤) | af-decl policy, af-core next, §6 해소표, §31, guard | 감으로 연장하는 경로가 생기므로 P1 결과로 정당화한 뒤에 넣는다 |
 | 4 | **P3 reviewer 템플릿 "가상적 우려 금지" 문구** | don't(P1 A/B 전) | treatment 바이트 | 측정 없는 프롬프트 튜닝이다 |
@@ -115,3 +115,13 @@
 - reviewer 축소: 완료 증거의 독립성을 잃는다.
 - findings 파싱으로 강등: §35 12 위반이다.
 - 이해 부채 지표: 측정할 수 없다.
+
+### 동결 후 후보 추가 — v1 agent-flow #473(Gradle wrapper 증거)과 비교(2026-10-31, 사용자 지시 "추천대로")
+
+v1 #473은 에이전트가 실행한 명령 기록에서 테스트 증거를 판정하다가 wrapper(`gradle_run.py … -- ./gradlew test`)와 모듈 task(`:module:test`)를 놓쳐 정상 실행을 막던 버그다. v2는 에이전트 명령을 관측하지 않는다. 하네스가 커밋 sha의 clean checkout에서 profile gate를 직접 실행하고 JUnit을 수집하므로(원칙 1·§9) 같은 버그는 없다. 모듈 task와 `testDebugUnitTest`는 `verify.rs::is_gradle_test_gate`가, 하위 모듈 `test-results/**/TEST-*.xml`은 Gradle 수집이 이미 다룬다. 성격이 비슷한 공백은 두 곳이며 둘 다 fail-closed다. 거짓 완료는 없고 완료가 막힌다.
+
+| 순위 | 후보 | 권고 | 영향 범위 | 근거·위험 |
+|---|---|---|---|---|
+| G1-a | spec `verify: test <대상>`이 JUnit `classname`과 정확히 같으면 그 클래스 케이스가 1개 이상이고 전부 passed일 때 met으로 본다 | do | `af-evidence/src/spec.rs::test_met` 한 함수와 guard 2–3개. ledger·스키마는 그대로다 | 지금은 `name`, `classname.name`, `classname::name`만 인정한다. 그래서 JVM 관례인 클래스 FQCN(`--tests FQCN`과 같은 표기)을 쓰면 테스트가 통과해도 spec_check가 끝까지 미충족이다. 위험은 클래스 하나가 여러 요구를 덮어 판정이 느슨해지는 것이지만, 케이스 ≥1과 전부 pass 조건이 있어 거짓 통과는 아니다 |
+| G1-b | entry skill에 대상 형식(case name / `classname.name` / G1-a 뒤 classname)을 명시한다 | G1-a와 함께 | skill 바이트(render token baseline 재측정) | 문서 보강만 한다 |
+| G2 | wrapper gate는 인식하지 않는다. docs와 doctor에 "Gradle gate argv는 `gradlew`/`gradle`로 시작해야 JUnit 수집이 켜진다"를 명시하고, 감싼 gate는 doctor 경고로 알린다 | do(소형) | 문서와 doctor 경고 1개 | 감싼 gate는 Gradle 수집이 꺼져 no_tests(red)가 된다. #473처럼 wrapper마다 문법을 늘리지 않는다 |
