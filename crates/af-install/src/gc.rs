@@ -101,14 +101,14 @@ fn superseded_lines(common: &Path, run: &str) -> Option<usize> {
 /// while the returned guard lives).
 pub fn gc<G>(cwd: &Path, apply: bool, lock: impl Fn(&Path, &str) -> io::Result<G>) -> Outcome {
     let mut out = Outcome::default();
+    // Any checkout of the repository (§6 `gc`, 2026-11-02): gc writes only
+    // the runtime root, so a session bound to a linked worktree — whose
+    // boundary keeps its shell in that worktree — still reaches it.
     let (leader, common) = match target::resolve(None, cwd, None) {
-        Ok(target::Target::Leader { leader, common }) => (leader, common),
-        Ok(target::Target::Linked { leader, .. }) => {
-            return out.refuse(format!(
-                "run `af gc` from the leader checkout: {} — nothing was removed",
-                leader.display()
-            ));
-        }
+        Ok(
+            target::Target::Leader { leader, common }
+            | target::Target::Linked { leader, common, .. },
+        ) => (leader, common),
         Err(e) => return out.refuse(e),
     };
     let layout = Layout::new(&leader, &common);

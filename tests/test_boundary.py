@@ -447,6 +447,25 @@ def test_cli_options_that_could_name_a_checkout_are_classified(rp: bh.Repo, run_
         bh.blocked(rp, bh.pre_bash(command, a.path), "protected_path_literal")
 
 
+def test_the_kits_cleanup_commands_pass_the_boundary_from_where_they_run(rp: bh.Repo):
+    """원장 #88 — 유지(경계가 정상 작업과 복구·정리 명령을 막는 풀 수 없는 상태를 만들지 않는다) — 설계 §6 `gc`·§32.x `feat/1b-install-maint`(2026-11-02 개정, v1 `worktree remove --root <main>`이 bound 세션 경계에 막힌 사례): bound 세션은 자기 worktree에서 자기 run `abort`와 `gc`를 hook·CLI 모두 통과하고(leader로 보내는 핑퐁 없음), 다른 run의 고아 정리 `af abort --run <id>`는 unbound 세션이 leader에서 통과한다 — 면제 동사·사전 차단 규칙 수는 그대로."""
+    a = bh.make_run(rp, 1)
+    b = bh.make_run(rp, 2)
+    bh.ok_bind(rp, a)
+    for command in ("af gc", "af gc --apply", f"af abort --run {a.run}"):
+        assert bh.allowed(rp, bh.pre_bash(command, a.path)), command
+    for args in (("gc",), ("gc", "--apply")):
+        result = bh.af(rp, *args, cwd=a.path)
+        assert result.returncode == 0 and f"kept: run {a.run} (active)" in result.stdout.splitlines(), \
+            (args, result.stdout, result.stderr)
+    second = "sess-unbound"
+    for command in (f"af abort --run {b.run}", "af gc --apply"):
+        assert bh.allowed(rp, bh.pre_bash(command, rp.leader, second)), command
+    aborted = bh.af(rp, "abort", "--run", b.run, cwd=rp.leader)
+    assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+    assert bh.af(rp, "abort", "--run", a.run, cwd=a.path).returncode == 0
+
+
 def test_only_literal_words_are_read_as_shell_keywords(rp: bh.Repo):
     """원장 #373 — 유지(확장·인용·리다이렉션 대상 낱말은 예약어가 아니다 — 그 뒤의 launcher는 인수로 남아 경계 판정을 받는다; 진짜 예약어·subshell·case 패턴 뒤 명령은 bare와 같게 판정)."""
     a = bh.make_run(rp, 1)
