@@ -25,7 +25,8 @@ B = "b" * 40
 
 
 def _read(name):
-    return (ROOT / "examples" / name).read_text(encoding="utf-8", newline="")
+    with (ROOT / "examples" / name).open(encoding="utf-8", newline="") as source:
+        return source.read()
 
 
 def test_the_example_plan():
