@@ -2091,7 +2091,7 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
         if let Payload::WorkerStarted(started) = &record.payload
             && started.kind == af_core::record::WorkerKind::Spawned
             && let (Some(pid), Some(start)) = (started.pid, started.start_time)
-            && af_sandbox::same_process(pid, start)
+            && af_sandbox::still_running(pid, start)
         {
             return Err((
                 format!(

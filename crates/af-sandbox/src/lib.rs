@@ -31,7 +31,7 @@ pub use profile::{
     Profile, ProfileKind, ReviewerPaths, SystemView, VerifyPaths, reviewer_profile, verify_profile,
 };
 pub use protect::{Conflict, launchable_checked};
-pub use supervise::{KILL_GRACE, Limits, Outcome, interrupt_handlers, interrupted, same_process};
+pub use supervise::{KILL_GRACE, Limits, Outcome, interrupt_handlers, interrupted, still_running};
 
 /// Why a sandboxed execution did not start.
 #[derive(Debug)]
