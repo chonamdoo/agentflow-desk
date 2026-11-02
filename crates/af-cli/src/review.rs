@@ -303,7 +303,7 @@ fn recorded_reviewers(root: &Path) -> Vec<(PathBuf, u32, u64)> {
         if let Ok(text) = fs::read_to_string(ctl.join("owner"))
             && let Some((pid, start)) = text.trim().split_once(':')
             && let (Ok(pid), Ok(start)) = (pid.parse(), start.parse())
-            && af_sandbox::same_process(pid, start)
+            && af_sandbox::still_running(pid, start)
         {
             continue;
         }
@@ -364,7 +364,7 @@ fn session_members(sid: u32) -> Vec<u32> {
 fn end_earlier_reviewers(root: &Path) -> bool {
     let survivors = recorded_reviewers(root);
     for (_, pid, start) in &survivors {
-        if af_sandbox::same_process(*pid, *start) {
+        if af_sandbox::still_running(*pid, *start) {
             for member in session_members(*pid) {
                 // The members of a reviewer session an earlier job launched.
                 kill_pid(member);
@@ -375,7 +375,7 @@ fn end_earlier_reviewers(root: &Path) -> bool {
     loop {
         let alive = survivors
             .iter()
-            .any(|(_, pid, start)| af_sandbox::same_process(*pid, *start));
+            .any(|(_, pid, start)| af_sandbox::still_running(*pid, *start));
         if !alive {
             for (file, _, _) in &survivors {
                 let _ = fs::remove_file(file);
@@ -683,7 +683,7 @@ pub fn orphaned_calls(records: &[Record], run: &str) -> Vec<Map<String, Value>> 
     // the job made it).
     if let Ok(root) = verify::run_root(records, run)
         && let Some((pid, start)) = job_owner(&root)
-        && af_sandbox::same_process(pid, start)
+        && af_sandbox::still_running(pid, start)
     {
         return Vec::new();
     }
@@ -742,7 +742,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // `continue` is running it — launch, end and record nothing.
     let root = verify::run_root(&records, cx.run)?;
     if let Some((pid, start)) = job_owner(&root)
-        && af_sandbox::same_process(pid, start)
+        && af_sandbox::still_running(pid, start)
     {
         return Ok(Ran {
             appended,

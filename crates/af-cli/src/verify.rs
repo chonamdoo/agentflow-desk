@@ -2358,7 +2358,8 @@ pub(crate) fn sweep(root: &Path, all: bool) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let live = owner_of(&path).is_some_and(|(pid, start)| af_sandbox::same_process(pid, start));
+        let live =
+            owner_of(&path).is_some_and(|(pid, start)| af_sandbox::still_running(pid, start));
         if all || !live {
             let _ = remove_tree(&path);
         }

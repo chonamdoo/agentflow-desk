@@ -136,10 +136,23 @@ pub fn start_time_of(pid: u32) -> Option<u64> {
     parse_start_time(&stat)
 }
 
-/// Whether `(pid, start_time)` still names the same process (§6: liveness
-/// is decided by this pair only, never by the pid alone).
-pub fn same_process(pid: u32, start_time: u64) -> bool {
-    start_time_of(pid) == Some(start_time)
+/// Whether `(pid, start_time)` still names a running process (§6: liveness
+/// is decided by this pair only, never by the pid alone). A zombie (`Z`,
+/// `X`) has ended: only its table entry waits for a parent that may never
+/// reap it (a non-reaping PID 1 of a container adopts the orphans of a
+/// killed supervisor), and its pid is not reused before that.
+pub fn still_running(pid: u32, start_time: u64) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .is_ok_and(|stat| stat_is_running(&stat, start_time))
+}
+
+/// [`still_running`] on a `/proc/<pid>/stat` line.
+fn stat_is_running(stat: &str, start_time: u64) -> bool {
+    let ended = stat
+        .rfind(')')
+        .and_then(|at| stat[at + 1..].split_whitespace().next())
+        .is_none_or(|state| matches!(state, "Z" | "X" | "x"));
+    !ended && parse_start_time(stat) == Some(start_time)
 }
 
 fn errno() -> i32 {
@@ -497,8 +510,20 @@ mod tests {
     fn this_process_is_identified_by_pid_and_start_time() {
         let pid = std::process::id();
         let start = start_time_of(pid).expect("own stat");
-        assert!(same_process(pid, start));
-        assert!(!same_process(pid, start + 1));
+        assert!(still_running(pid, start));
+        assert!(!still_running(pid, start + 1));
+    }
+
+    #[test]
+    fn a_zombie_is_no_longer_running() {
+        let running = "4242 (fixture) odd) name) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";
+        assert!(stat_is_running(running, 987_654));
+        assert!(!stat_is_running(running, 987_655));
+        for ended in ["Z", "X", "x"] {
+            let line = running.replacen(") S ", &format!(") {ended} "), 1);
+            assert!(!stat_is_running(&line, 987_654), "{ended}");
+        }
+        assert!(!stat_is_running("no parenthesis", 987_654));
     }
 
     #[test]

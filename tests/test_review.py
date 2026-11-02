@@ -1044,6 +1044,24 @@ def _until(predicate, timeout: float = 40.0) -> bool:
     return False
 
 
+# A subreaper that adopts the orphans of its child and never reaps them, like
+# a container whose PID 1 is no init (`docker run` without `--init`): it
+# prints the child's pid, reaps only that child, then holds until stdin closes.
+_NON_REAPING_ADOPTER = r'''
+import ctypes, subprocess, sys
+if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
+    raise SystemExit("prctl")
+child = subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+print(child.pid, flush=True)
+child.wait()
+sys.stdin.read()
+'''
+
+
+def _ppid(pid: int) -> int:
+    return int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+
+
 def test_an_empty_candidate_declaration_is_an_empty_pool(af_bin: Path, tmp_path: Path):
     """원장 #179 — 유지(PR 12 리뷰 P1-1: 매칭된 rule의 `candidates: []`는 "선언 없음"이 아니라 빈 pool — 전체 provider로 확장하지 않는다 → 아무도 기동하지 않고 `blocked(review_unavailable)`)."""
     reviewers = "execution:\n  reviewers:\n    - candidates: []\n"
@@ -1146,11 +1164,12 @@ def test_a_damaged_attached_skill_blocks_instead_of_being_delivered(af_bin: Path
 
 def test_an_interrupted_continue_kills_its_reviewers_and_the_next_job_confirms_they_are_gone(
         af_bin: Path, tmp_path: Path):
-    """원장 #244·#246 — 유지(PR 12 리뷰 P1-6·INV-4: SIGINT·SIGTERM으로 끊긴 `continue`는 reviewer 그룹·탈출 자손을 종료·reap하고 결과를 기록하지 않는다(승인 근거 0); SIGKILL로 감독자가 사라져 살아남은 reviewer는 다음 job이 기동 전에 종료를 확인한다 — 겹치는 reviewer 없음)."""
+    """원장 #244·#246 — 유지(PR 12 리뷰 P1-6·INV-4: SIGINT·SIGTERM으로 끊긴 `continue`는 reviewer 그룹·탈출 자손을 종료·reap하고 결과를 기록하지 않는다(승인 근거 0); SIGKILL로 감독자가 사라져 살아남은 reviewer는 다음 job이 기동 전에 종료를 확인한다 — 겹치는 reviewer 없음; 그 reviewer를 입양한 조상이 reap하지 않아 남은 zombie는 종료다(#90: init이 아닌 컨테이너 PID 1))."""
     rp, body, _ = rh.setup(af_bin, tmp_path)
     vh.work(rp, body, {"flag.txt": "x\n"})
     slow = rh.config(tmp_path, {"*": {"stdout": "verdict: approve\n", "sleep": 60, "child": True}}, name="slow.json")
     env = ih.env(rp.home, slow, path="/usr/bin:/bin")
+    adopter = None
     try:
         def fresh(seen):
             return [launch["pid"] for launch in rh.launches(rp) if launch["pid"] not in seen]
@@ -1168,16 +1187,20 @@ def test_an_interrupted_continue_kills_its_reviewers_and_the_next_job_confirms_t
             assert all(not _alive(p) for p in pids), sig
             assert _own_sleepers(tmp_path) == []
             assert [r for r in rh.reviews(rp, body) if r["payload"]["verdict"] == "approve"] == []
-        # SIGKILL: nothing in the supervisor runs; the next job ends the survivor first.
-        proc = subprocess.Popen([str(rp.binary), "continue", "--run", body["run"]], cwd=rp.leader, env=env,
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # SIGKILL: nothing in the supervisor runs; the next job ends the survivor first. The survivor is
+        # adopted by an ancestor that never reaps it: once ended it stays a zombie (#90).
+        adopter = subprocess.Popen(["/usr/bin/python3", "-I", "-c", _NON_REAPING_ADOPTER, str(rp.binary),
+                                    "continue", "--run", body["run"]], cwd=rp.leader, env=env,
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        supervisor = int(adopter.stdout.readline())
         assert _until(lambda: bool(fresh(seen)))
         survivor = fresh(seen)[0]
-        proc.kill()
-        proc.wait(timeout=30)
-        assert _alive(survivor)
+        os.kill(supervisor, signal.SIGKILL)
+        assert _until(lambda: not Path(f"/proc/{supervisor}").exists())
+        assert _alive(survivor) and _ppid(survivor) == adopter.pid
         result = vh.cont(rp, body, extra_env=rh.config(tmp_path, {}))
         assert not _alive(survivor)
+        assert result.returncode == 0, result.stdout + result.stderr
         assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
     finally:
         subprocess.run(["pkill", "-f", str(rh.fixture_dir(tmp_path))], check=False)
@@ -1186,6 +1209,10 @@ def test_an_interrupted_continue_kills_its_reviewers_and_the_next_job_confirms_t
                 os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
+        if adopter is not None:
+            adopter.stdin.close()
+            adopter.wait(timeout=30)
+            adopter.stdout.close()
 
 
 def test_two_concurrent_continues_run_one_review_job(af_bin: Path, tmp_path: Path):
