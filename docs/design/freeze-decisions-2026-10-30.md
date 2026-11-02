@@ -22,7 +22,7 @@
 | P2 ⚠외부 | npm·GitHub Release 게시 | 하지 않음. `release.yml`은 `workflow_dispatch` dry run으로 tarball 아티팩트만 만들고 게시 잡은 없음(§32.x packaging) | 확인 뒤 게시 잡 PR(플랫폼 3개 → wrapper, `--provenance`) | Stage C 뒤까지 하지 않음 (게시한 버전은 회수할 수 없고, 아직 측정 전 제품이다) | N |
 | P3 ⚠외부 | npm 이름과 prerelease dist-tag | `agent-flow-kit`(major 2)과 `agent-flow-kit-{linux-x64,linux-arm64,darwin-arm64}`, 이름 가용성은 `[추정]`. prerelease는 `next` | scope 패키지 `@<org>/…` / `latest` | 게시를 결정할 때 가용성을 확인하고 unscoped와 `next`를 유지한다 (v1 계보와 이어지고, `latest`가 prerelease에 덮이지 않는다) | N |
 | P4 | darwin-arm64 | 빌드 정의만 있음(비required, 미서명). 소스 이식은 `feat/1b-darwin-port`로 따로 하고, 그 전까지 install.sh·release에 darwin 없음. 공증은 이후(P4 §31) | 이식 없이 1b 종료 / 지금 이식 | 이식 없이 1b를 끝내고 이식은 Stage C 뒤로 미룬다 (Stage C와 CI는 Linux 전용이다). **2026-11-02**: CI `build-darwin-arm64`에 `continue-on-error: true`(#81) — Landlock·`libc` Linux 전용 API로 늘 실패해 run 결론을 깨던 것을 막는다. 이식 PR이 이 줄을 지운다 | N |
-| P5 | AGENTS.md 환경 줄에 Node를 넣나 | 넣지 않음. 그런데 npm guard·`install-smoke-npm`은 Node ≥ 18이 없으면 skip이 아니라 실패한다(§32.x packaging) | 추가 | "Node ≥ 18 + npm(packaging guard 전용, 제품 런타임 아님)"을 추가한다 (이미 guard의 전제 조건이므로 문서를 실제에 맞춘다) | N |
+| P5 | AGENTS.md 환경 줄에 Node를 넣나 | 넣지 않음. 그런데 npm guard·`install-smoke-npm`은 Node ≥ 18이 없으면 skip이 아니라 실패한다(§32.x packaging) | 추가 | "Node ≥ 18 + npm(packaging guard 전용, 제품 런타임 아님)"을 추가한다 (이미 guard의 전제 조건이므로 문서를 실제에 맞춘다). **집행**: 정본 §32.x packaging과 `AGENTS.md` 환경 절에 반영했다. 제품·treatment 바이트 변경 없음 | N |
 | P6 | "v1 재설치 가능"을 실제 v1로 확인하나 | V1–V8 fixture 판정(`tools/v1-roundtrip.sh`)만 함. 이 저장소는 v1을 실행하지 않음 | 사용자가 v1 설치본으로 `v1 install → v1 status`를 1회 실행 | 1b 종료 전에 사용자가 1회 확인한다 (에이전트가 할 수 없는 유일한 확인이다) | N |
 
 ## D. 삭제·되돌릴 수 없는 로컬 동작
