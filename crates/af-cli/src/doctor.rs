@@ -679,6 +679,47 @@ fn stack_apply_checks(
     }
 }
 
+/// `gate.gradle_wrapped` (freeze sheet G2): a gate that runs Gradle through
+/// another program (`python3 run.py -- ./gradlew test`, `sh -c "gradle
+/// test"`) is not a Gradle gate to the verify step — only argv starting with
+/// `gradlew`/`gradle` turns on JUnit collection — so it ends `no_tests`.
+/// Wrapper syntaxes are not recognised (v1 #473); the gate is named instead.
+fn wrapped_gradle_checks(profile: &Value, out: &mut Vec<Check>) {
+    let is_gradle = |word: &str| {
+        let name = word.rsplit('/').next().unwrap_or(word);
+        matches!(name, "gradlew" | "gradle")
+    };
+    for gate in profile["gates"].as_array().into_iter().flatten() {
+        let argv: Vec<String> = gate["command"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.as_str().map(str::to_owned))
+            .collect();
+        let Some(first) = argv.first() else {
+            continue;
+        };
+        let wrapped = !is_gradle(first)
+            && argv[1..]
+                .iter()
+                .flat_map(|a| a.split_whitespace())
+                .any(|w| is_gradle(w.trim_matches(|c| c == '"' || c == '\'')));
+        if wrapped {
+            let id = gate["id"].as_str().unwrap_or("?");
+            out.push(check(
+                "gate.gradle_wrapped",
+                Warning,
+                id,
+                format!(
+                    "gate {id} runs Gradle through {first}: JUnit collection only turns on for argv that \
+                     starts with gradlew/gradle, so this gate ends no_tests"
+                ),
+                "start the gate argv with ./gradlew (or gradle)",
+            ));
+        }
+    }
+}
+
 fn skill_checks(out: &mut Vec<Check>) -> Option<(String, serde_json::Map<String, Value>)> {
     let (report, placements) = match crate::skill_cmd::check_report(None) {
         Ok(r) => r,
@@ -972,6 +1013,11 @@ pub fn run(refresh: bool) -> Outcome {
         .toolchain_path("git")
         .and_then(|tool| stack_checks(&layout, &tool, &mut checks));
     stack_apply_checks(&layout, pins.as_ref(), &mut checks);
+    if let Some(pins) = &pins {
+        for pinned in &pins.pinned {
+            wrapped_gradle_checks(pinned.profile(), &mut checks);
+        }
+    }
     let profile = pins
         .as_ref()
         .and_then(|p| p.pinned.first())

@@ -2802,9 +2802,41 @@ fn integrity_fact(
         })
         .cloned()
         .collect();
+    // §9 `team_pin_changed` (R12 §16 + R14): the team pin file, a tracked
+    // `skills.local.yaml` (a path in the commit diff is tracked by
+    // definition), the project skill directory and every attached skill the
+    // run read from the repository (#84).
+    let attached: Vec<String> = records
+        .iter()
+        .find_map(|r| match &r.payload {
+            Payload::BundlePinned(b) => Some(
+                b.skills
+                    .values()
+                    .filter(|s| !s.attached_to.is_empty())
+                    .filter(|s| {
+                        matches!(
+                            s.source.get("kind").and_then(Value::as_str),
+                            Some("local" | "project")
+                        )
+                    })
+                    .filter_map(|s| s.source.get("path").and_then(Value::as_str))
+                    .map(|p| p.trim_end_matches('/').to_owned())
+                    .filter(|p| !p.is_empty() && !p.starts_with('/'))
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .unwrap_or_default();
     let team: Vec<String> = changed
         .iter()
-        .filter(|p| p.as_str() == ".agent-flow/team.yaml")
+        .filter(|p| {
+            p.as_str() == ".agent-flow/team.yaml"
+                || p.as_str() == crate::skill_apply::LOCAL
+                || p.starts_with(&format!("{}/", crate::skillset::PROJECT_DIR))
+                || attached
+                    .iter()
+                    .any(|dir| p.as_str() == dir || p.starts_with(&format!("{dir}/")))
+        })
         .cloned()
         .collect();
     let scope: Vec<String> = records

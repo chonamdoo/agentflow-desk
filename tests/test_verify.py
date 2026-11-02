@@ -294,3 +294,30 @@ raise SystemExit(0 if ok else 1)
     specs = {(r["payload"]["spec_id"], r["payload"]["sha"]): r["payload"] for r in vh.of_type(rp, body, "evidence.spec")}
     assert specs[("S1", second)]["met"] is True and specs[("S1", second)]["spec_rev"] == 1
     assert all(r["payload"]["spec_id"] != "S3" for r in vh.of_type(rp, body, "evidence.spec"))
+
+
+def test_a_test_target_naming_a_class_is_met_only_when_every_case_of_the_class_passed(af_bin, tmp_path: Path):
+    """원장 #118·#134 — 유지(제어기 재실행 JUnit만, 통과하지 않은 같은 이름이 있으면 미충족) — 동결표 G1-a: `verify: test <대상>`이 JUnit `classname`과 같으면(JVM `--tests FQCN` 표기) 그 클래스 case가 1개 이상이고 전부 passed일 때만 met이다; case가 없는 클래스는 미충족이고 `classname.name` 표기는 그대로다."""
+    script = vh.gate_script("""
+import pathlib
+ok = pathlib.Path('flag.txt').exists()
+junit([('test_a', 'passed'), ('test_b', 'passed' if ok else 'failed')])
+raise SystemExit(0 if ok else 1)
+""")
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": script})
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fixture.yaml",
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+    spec = sh.write(tmp_path / "spec.md", "# SPEC\n\n"
+                    "- S1: the class works (verify: test fixture)\n"
+                    "- S2: one case works (verify: test fixture.test_a)\n"
+                    "- S3: another class (verify: test other)\n")
+    body, _ = sh.ok_start(rp, "--profile", "fixture", "--spec", str(spec))
+    sh.to_work(rp, body["run"], sh.plan_body(("S1", "S2", "S3")))
+    met = lambda sha: {r["payload"]["spec_id"]: r["payload"]["met"]  # noqa: E731
+                       for r in vh.of_type(rp, body, "evidence.spec") if r["payload"]["sha"] == sha}
+    first = vh.work(rp, body, {".agent-flow/spec.md": spec.read_text()})
+    vh.cont(rp, body)
+    assert met(first) == {"S1": False, "S2": True, "S3": False}
+    second = vh.work(rp, body, {"flag.txt": "x\n"})
+    vh.cont(rp, body)
+    assert met(second) == {"S1": True, "S2": True, "S3": False}

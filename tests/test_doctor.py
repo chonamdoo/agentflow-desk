@@ -31,7 +31,7 @@ IDS = {
     "host.registration", "host.trust", "host.grade", "host.stale_row", "host.reviewers", "sandbox.backend",
     "toolchain.pin", "toolchain.provider", "pricing.retirement", "stack.declaration", "stack.banner",
     "stack.run_pin", "stack.apply", "skill.declaration", "skill.warning", "skill.run_pin", "doctor.check", "v1.residue",
-    "skill.source", "skill.source_cache", "skill.source_update",
+    "skill.source", "skill.source_cache", "skill.source_update", "gate.gradle_wrapped",
 }
 NO_FIX = {"host.grade", "host.stale_row"}
 PY = {"pyproject.toml": "[project]\nname = \"x\"\n"}
@@ -272,6 +272,23 @@ def test_doctor_reports_stack_disagreement_with_the_start_resolver(af_bin: Path,
     assert {c["subject"] for c in rows} == {e["code"] for e in json.loads(check.stdout)["errors"]}
     assert "stack_conflict" in {c["subject"] for c in rows}
     assert all(c["fix"] == "af stack check" for c in rows)
+
+
+def test_doctor_names_a_gate_that_runs_gradle_through_a_wrapper(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 동결표 G2(v1 agent-flow #473 비교): verify의 JUnit 수집은 argv가 `gradlew`/`gradle`로 시작하는 gate에만 켜진다 — 다른 프로그램으로 감싼 Gradle gate는 `no_tests`로 끝나므로 doctor가 그 gate id를 `gate.gradle_wrapped` warning으로 말한다(문법을 늘려 인식하지 않는다); 직접 실행·Gradle 아닌 gate는 행이 없다. 쓰기 0."""
+    rp = sh.setup(af_bin, tmp_path, files=PY, install_args=("--hosts", "none"))
+    gates = [vh.gate("wrapped", ["python3", "tools/gradle_run.py", "--", "./gradlew", "test"]),
+             vh.gate("shell", ["sh", "-c", "cd app && gradle test"]),
+             vh.gate("direct", ["./gradlew", ":app:test"]),
+             vh.gate("py", ["python3", "-c", "pass"])]
+    sh.write(rp.leader / ".agent-flow" / "profiles" / "fa.yaml", vh.profile_yaml(gates, pid="fa"))
+    sh.team(rp, "schema: 1\nprofile: fa\n")
+    before = _state(rp)
+    code, body, _ = _doctor(af_bin, rp.leader, rp.home)
+    assert _state(rp) == before
+    rows = _rows(body, "gate.gradle_wrapped")
+    assert sorted(c["subject"] for c in rows) == ["shell", "wrapped"], body["checks"]
+    assert all(c["severity"] == "warning" and "no_tests" in c["message"] for c in rows) and code == 1
 
 
 def test_doctor_reports_skill_declaration_errors_with_the_start_resolver(af_bin: Path, tmp_path: Path):

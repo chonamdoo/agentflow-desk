@@ -125,3 +125,5 @@ v1 #473은 에이전트가 실행한 명령 기록에서 테스트 증거를 판
 | G1-a | spec `verify: test <대상>`이 JUnit `classname`과 정확히 같으면 그 클래스 케이스가 1개 이상이고 전부 passed일 때 met으로 본다 | do | `af-evidence/src/spec.rs::test_met` 한 함수와 guard 2–3개. ledger·스키마는 그대로다 | 지금은 `name`, `classname.name`, `classname::name`만 인정한다. 그래서 JVM 관례인 클래스 FQCN(`--tests FQCN`과 같은 표기)을 쓰면 테스트가 통과해도 spec_check가 끝까지 미충족이다. 위험은 클래스 하나가 여러 요구를 덮어 판정이 느슨해지는 것이지만, 케이스 ≥1과 전부 pass 조건이 있어 거짓 통과는 아니다 |
 | G1-b | entry skill에 대상 형식(case name / `classname.name` / G1-a 뒤 classname)을 명시한다 | G1-a와 함께 | skill 바이트(render token baseline 재측정) | 문서 보강만 한다 |
 | G2 | wrapper gate는 인식하지 않는다. docs와 doctor에 "Gradle gate argv는 `gradlew`/`gradle`로 시작해야 JUnit 수집이 켜진다"를 명시하고, 감싼 gate는 doctor 경고로 알린다 | do(소형) | 문서와 doctor 경고 1개 | 감싼 gate는 Gradle 수집이 꺼져 no_tests(red)가 된다. #473처럼 wrapper마다 문법을 늘리지 않는다 |
+
+**집행(2026-11-02)**: G1-a(`test_met`이 `classname` 단독을 받는다), G1-b(entry skill C0 문장), G2(doctor `gate.gradle_wrapped`)를 구현했다. 정본 §31 결정표 2026-11-02 행. Stage C v2는 등록 pin의 동결 바이너리(`4cb0eb9`)로 돌므로 이 변경은 treatment에 들어가지 않는다.

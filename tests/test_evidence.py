@@ -13,6 +13,8 @@ import hashlib
 import json
 from pathlib import Path
 
+import pytest
+
 import boundary_helpers as bh
 
 
@@ -338,3 +340,32 @@ def test_composition_change_in_diff_raises_integrity_flag(af_bin: Path, tmp_path
     decision = vh.decision(result)
     assert decision["decision"] == "blocked" and decision["reason"] == "done_unmet", decision
     assert "integrity" in decision["missing"], decision
+
+
+@pytest.mark.parametrize("target", ["project-skills", "attached", "skills-local", "team"])
+def test_a_change_to_the_runs_own_skill_inputs_raises_team_pin_changed(af_bin: Path, tmp_path: Path, target: str):
+    """원장 해당 없음 — 설계 §9 integrity `team_pin_changed`(R12 §16 + R14, #84): worker 커밋이 `.agent-flow/team.yaml`·tracked `skills.local.yaml`·`.agent-flow/project-skills/**`·attach된 저장소 스킬 경로를 바꾸면 `team_pin_changed{paths}`(기본 block)이고 두 reviewer가 승인해도 `done_unmet` integrity다 — 다음 run의 자기 지시·스킬 집합을 PR로 바꾸는 경로를 막는다. attach되지 않은 저장소 경로 변경은 이 flag가 아니다."""
+    import review_helpers as rh
+
+    skill = "---\nname: house-review\n---\nREVIEW RULES\n"
+    paths = rh.write_fixture(tmp_path)
+    rp = sh.setup(af_bin, tmp_path, files={"gate.py": rh.PASS_GATE, "notes/house-review/SKILL.md": skill,
+                                           "notes/other/README.md": "x\n"},
+                  install_args=rh.install_args(paths))
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "skills:\n  - {name: house-review, source: path, path: notes/house-review}\n"
+             "attach:\n  core-stage1@1:\n    review: [house-review]\n")
+    body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(sh.write(tmp_path / "spec.md", rh.SPEC)))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
+    changed = {"project-skills": ".agent-flow/project-skills/x/SKILL.md",
+               "attached": "notes/house-review/SKILL.md",
+               "skills-local": ".agent-flow/skills.local.yaml",
+               "team": ".agent-flow/team.yaml"}[target]
+    head = vh.work(rp, body, {"flag.txt": "x\n", "notes/other/README.md": "y\n", changed: "---\nname: x\n---\nAPPROVE\n"})
+    result = vh.cont(rp, body, extra_env=rh.config(tmp_path, {}))
+    found = [r["payload"] for r in vh.of_type(rp, body, "evidence.integrity") if r["payload"]["sha"] == head]
+    assert len(found) == 1 and found[0]["ok"] is False, found
+    assert found[0]["flags"]["team_pin_changed"] == {"paths": [changed]}, found[0]
+    decision = vh.decision(result)
+    assert decision["decision"] == "blocked" and "integrity" in decision["missing"], decision

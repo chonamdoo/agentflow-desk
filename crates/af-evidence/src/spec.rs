@@ -44,16 +44,25 @@ pub fn latest(records: &[Record]) -> Option<(u64, Vec<SpecItem>)> {
     current
 }
 
-fn names(case: &Case) -> [String; 3] {
+/// The names a `test` target may use for a case: the case name,
+/// `classname.name`, `classname::name`, and — freeze sheet G1-a — the
+/// `classname` alone (the JVM `--tests FQCN` form), which then covers every
+/// case of that class.
+fn names(case: &Case) -> [String; 4] {
     [
         case.name.clone(),
         format!("{}.{}", case.classname, case.name),
         format!("{}::{}", case.classname, case.name),
+        case.classname.clone(),
     ]
 }
 
-/// `kind=test`: a passed case of that name and no other outcome for it.
+/// `kind=test`: at least one case answers to the target and every such case
+/// passed (a class target: every case of the class).
 pub fn test_met(target: &str, cases: &[Case]) -> bool {
+    if target.is_empty() {
+        return false;
+    }
     let named: Vec<&Case> = cases
         .iter()
         .filter(|c| names(c).iter().any(|n| n == target))
