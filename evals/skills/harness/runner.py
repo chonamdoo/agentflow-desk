@@ -291,32 +291,77 @@ def ledger(leader: Path, run: str) -> list[dict]:
 RETAIN_LOG = "retain.jsonl"
 
 
+JUDGED_TYPES = ("evidence.review", "evidence.verify", "evidence.tree")
+
+
+def _bundle_judged(leader: Path, run: str, out: Path, env: dict) -> list[str]:
+    """`git bundle --all` of a scratch bare repo that borrows the leader's
+    objects (alternates): the leader's refs under `refs/leader/` plus one ref
+    per judged sha under `refs/judged/` — a sha amended or reset away after
+    it was judged is unreachable from the leader's refs and `--all` alone
+    would drop it (PR #80 Codex review). The leader is only read. Returns the
+    errors (a judged sha whose object is gone is one)."""
+    errors: list[str] = []
+    git = lambda cwd, *a: subprocess.run(["git", *a], cwd=cwd, env=env, capture_output=True,  # noqa: E731
+                                          text=True, timeout=600)
+    judged = sorted({r["payload"]["sha"] for r in ledger(leader, run)
+                     if r.get("type") in JUDGED_TYPES and isinstance((r.get("payload") or {}).get("sha"), str)})
+    with tempfile.TemporaryDirectory(prefix="cskill-retain-") as tmp:
+        scratch = Path(tmp)
+        init = git(scratch, "init", "-q", "--bare", ".")
+        if init.returncode != 0:
+            return [f"bundle: init: {init.stderr.strip()[:300]}"]
+        objects = git(leader, "rev-parse", "--path-format=absolute", "--git-common-dir").stdout.strip()
+        (scratch / "objects" / "info" / "alternates").write_text(f"{objects}/objects\n", encoding="utf-8")
+        refs = git(leader, "for-each-ref", "--format=%(objectname) %(refname)").stdout.splitlines()
+        for line in refs:
+            oid, ref = line.split(" ", 1)
+            git(scratch, "update-ref", f"refs/leader/{ref.removeprefix('refs/')}", oid)
+        for sha in judged:
+            made = git(scratch, "update-ref", f"refs/judged/{sha}", f"{sha}^{{commit}}")
+            if made.returncode != 0:
+                errors.append(f"bundle: judged {sha} is not a commit here: {made.stderr.strip()[:200]}")
+        done = git(scratch, "bundle", "create", str(out), "--all")
+        if done.returncode != 0:
+            errors.append(f"bundle: rc {done.returncode}: {(done.stderr or done.stdout).strip()[:500]}")
+    return errors
+
+
 def retain(facts: dict, home: Path, dest: Path, *, task: str, stratum: str, arm: str) -> dict:
     """§17 Stage C v2 8 산출물 보존 (freeze sheet post-Stage-C P1): keep what
     the reviewer calibration bench replays — the run's `af export` tar
-    (ledger + bundle/handoff/plan/render/review/verify) and a `git bundle
-    --all` of the leader object store (every sha a reviewer or gate judged,
-    the worktrees share it). Report-only: nothing here is a Decision input,
-    HOME (host transcripts, provider state) is never copied, a failure is a
-    row in `retain.jsonl` (or stderr when even that cannot be written) and
-    never an exception — a harness exception would be a lost pair."""
+    (ledger + bundle/handoff/plan/render/review/verify) and a git bundle of
+    the leader refs plus every sha a reviewer, gate or tree observation
+    judged (`_bundle_judged`, reachable or not). Report-only: nothing here
+    is a Decision input, HOME (host transcripts, provider state) is never
+    copied, a failure is a row in `retain.jsonl` (or stderr when even that
+    cannot be written) and never an exception — a harness exception would
+    be a lost pair."""
     row = {"task": task, "stratum": stratum, "arm": arm, "run": facts.get("run"), "export": None, "bundle": None,
            "errors": []}
     try:
+        dest = dest.resolve()  # the commands below run in the leader (PR #80 Codex review: a relative path)
         dest.mkdir(parents=True, exist_ok=True)
         name = f"{task}-{stratum}-{arm}-{facts['run']}"
         leader = Path(facts["leader"])
         env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "LC_ALL": "C", "GIT_CONFIG_NOSYSTEM": "1"}
-        for key, argv in (("export", [facts["af"], "export", "--run", facts["run"], "--out", str(dest / f"{name}.tar")]),
-                          ("bundle", ["git", "bundle", "create", str(dest / f"{name}.bundle"), "--all"])):
-            try:
-                out = subprocess.run(argv, cwd=leader, env=env, capture_output=True, text=True, timeout=600)
-                if out.returncode == 0:
-                    row[key] = argv[-1] if key == "export" else argv[3]
-                else:
-                    row["errors"].append(f"{key}: rc {out.returncode}: {(out.stderr or out.stdout).strip()[:500]}")
-            except (OSError, subprocess.SubprocessError) as exc:
-                row["errors"].append(f"{key}: {exc!r}"[:500])
+        tar, bundle = dest / f"{name}.tar", dest / f"{name}.bundle"
+        try:
+            out = subprocess.run([facts["af"], "export", "--run", facts["run"], "--out", str(tar)], cwd=leader,
+                                 env=env, capture_output=True, text=True, timeout=600)
+            if out.returncode == 0:
+                row["export"] = str(tar)
+            else:
+                row["errors"].append(f"export: rc {out.returncode}: {(out.stderr or out.stdout).strip()[:500]}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            row["errors"].append(f"export: {exc!r}"[:500])
+        try:
+            errors = _bundle_judged(leader, facts["run"], bundle, env)
+            row["errors"] += errors
+            if bundle.is_file():
+                row["bundle"] = str(bundle)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+            row["errors"].append(f"bundle: {exc!r}"[:500])
         with (dest / RETAIN_LOG).open("a", encoding="utf-8") as sink:
             sink.write(json.dumps(row, sort_keys=True) + "\n")
     except Exception as exc:  # noqa: BLE001 - retention never breaks the run it describes
