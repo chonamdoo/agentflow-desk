@@ -22,7 +22,6 @@ Nothing here imports or calls the implementation.
 from __future__ import annotations
 
 import json
-import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -302,7 +301,3 @@ def leader_state(repo: Repo) -> dict:
     state = ih.tree_state(repo.leader, skip=(".agent-flow/bindings", ".agent-flow/cache", ".git/agent-flow",
                                              ".git/worktrees"))
     return state
-
-
-def no_leaky_env() -> dict:
-    return {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}

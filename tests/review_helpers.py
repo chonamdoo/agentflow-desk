@@ -37,7 +37,6 @@ Nothing here imports the implementation.
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import boundary_helpers as bh
@@ -241,15 +240,3 @@ def launches(rp: bh.Repo, provider: str | None = None) -> list[dict]:
 
 def decision(result) -> dict:
     return vh.decision(result)
-
-
-def landlock_available(af_bin: Path) -> bool:
-    import subprocess
-
-    probe = subprocess.run([str(af_bin), "sandbox", "probe"], capture_output=True, text=True,
-                           env={"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/root")},
-                           check=False)
-    try:
-        return bool(json.loads(probe.stdout).get("available"))
-    except (ValueError, AttributeError):
-        return False

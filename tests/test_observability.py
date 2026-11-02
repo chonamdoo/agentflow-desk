@@ -292,8 +292,6 @@ def _managed(tmp_path: Path, name: str, body) -> Path:
     path = tmp_path / name
     if body == "fifo":
         os.mkfifo(path)
-    elif body == "dir":
-        path.mkdir()
     elif body is not None:
         path.write_text(body if isinstance(body, str) else json.dumps(body), encoding="utf-8")
     return path

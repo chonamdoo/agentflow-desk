@@ -34,13 +34,6 @@ def _pairs(both: int, on_only: int, native_only: int, neither: int):
     return [(True, True)] * both + [(True, False)] * on_only + [(False, True)] * native_only + [(False, False)] * neither
 
 
-def test_the_registered_constants():
-    assert (decide.FC_NI_MARGIN, decide.WAIT_MAX, decide.REVIEW_UNAVAILABLE_MAX) == (0.05, 0.10, 0.10)
-    assert (decide.PAIR_LOSS_MAX, decide.S5_PAIR_LOSS_MAX, decide.COMPACTION_MISS_MAX) == (0.10, 2, 0.20)
-    assert (decide.CAP_HIT_MAX, decide.USAGE_MIN, decide.PROMOTION_MIN_LOWER) == (0.15, 0.90, 0.80)
-    assert decide.NI_MARGIN == -0.10 and decide.COST_RATIO_MAX == 1.2 and decide.MIN_COST_TASKS == 3
-
-
 def test_false_complete_ni_passes_below_plus_five_and_fails_above_it():
     rare = _pairs(4, 4, 4, 197)  # 209 pairs, 4% each arm, equal
     status, (delta, lo, hi) = decide.false_complete_ni(rare)

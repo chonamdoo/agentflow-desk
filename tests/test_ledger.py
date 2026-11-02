@@ -239,7 +239,7 @@ def _assert_corrupt_and_untouched(af_bin, repo, run, ledger, before):
 
 @pytest.mark.parametrize("case", sorted(_line_ops()))
 def test_ledger_corruption_never_reads_as_empty(af_bin: Path, repo: Path, case: str):
-    """원장 #237 — 유지(ledger 몫: 무효 상태를 pre-entry·빈 상태로 흡수하지 않고 쓰기 0; #239 동일; `status` 표면은 후속 PR, 설계 §5 guard).
+    """원장 #237 — 유지(ledger 몫: 무효 상태를 pre-entry·빈 상태로 흡수하지 않고 쓰기 0; #239 동일; `status` 표면은 `test_observability.py::test_status_watch_reports_a_damaged_ledger_with_rc_2`, 설계 §5 guard).
 
     Byte-level damage to the ledger yields ``blocked(ledger_corrupt)`` from
     both ``replay`` and ``continue``; nothing is appended or created and the
@@ -617,7 +617,7 @@ def _waiting_on_lock(pid: int) -> bool:
 
 
 def test_continue_recomputes_after_losing_the_cas_race(af_bin: Path, repo: Path):
-    """원장 #226 — 유지(실제로 잠긴 fd만 인정, CAS 몫 — tail이 바뀐 낡은 전이는 커밋하지 않는다; #210의 동시 approval 보존 몫은 후속 PR): lock 대기 중 tail이 바뀌면 CAS 실패 → 새 tail로 재계산.
+    """원장 #226 — 유지(실제로 잠긴 fd만 인정, CAS 몫 — tail이 바뀐 낡은 전이는 커밋하지 않는다; #210의 동시 approval 보존 몫은 `test_approval.py::test_concurrent_manual_spec_approvals_are_all_preserved`): lock 대기 중 tail이 바뀌면 CAS 실패 → 새 tail로 재계산.
 
     The guard holds the run lock, lets ``continue`` compute its Decision from
     the current tail and block on the lock, appends a record that resolves the
@@ -769,7 +769,7 @@ def _stacks(spec):
 
 @pytest.mark.parametrize("case", sorted(AFFECTED_CASES))
 def test_affected_stacks_is_a_pure_function_of_pinned_stacks_and_changed_paths(af_bin: Path, repo: Path, case):
-    """원장 해당 없음 — 설계 §9 R15 K-P4·INV-1: 영향 스택 집합은 pin × `changed_paths`의 순수 함수(#130·#138 gate phase 계약은 PR 10).
+    """원장 해당 없음 — 설계 §9 R15 K-P4·INV-1: 영향 스택 집합은 pin × `changed_paths`의 순수 함수(#130·#138 gate phase 계약은 `test_stop_gate.py`).
 
     The verify stack set is ``affected(bundle.pinned.profile.stacks[],
     evidence.tree.changed_paths[])`` (reverse dependency closure; unclassified,
@@ -979,7 +979,7 @@ def test_policy_pin_without_a_required_key_is_corruption(af_bin: Path, repo: Pat
 
 
 def test_policy_pin_accepts_the_later_policy_keys_without_changing_the_decision(af_bin: Path, repo: Path):
-    """원장 해당 없음 — 설계 §5 `policy.pinned`(나머지 키는 PR 6이 기록·적용): PR 6 키가 있는 pin도 이 kit에서 손상이 아니고 Decision은 같다."""
+    """원장 해당 없음 — 설계 §5 `policy.pinned`: 나중 키(`max_schema_errors`·`attempt`·`render`·`stale_*`·`model`)가 있는 pin도 손상이 아니고 Decision은 같다."""
     records = lf.base_run() + [lf.provider_error("c1")]
     _, plain = _final(af_bin, repo, records, 1)
     later = lf.policy_pinned(max_schema_errors=10, attempt={"max_turns": 60, "budget_usd": None},

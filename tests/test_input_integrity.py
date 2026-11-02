@@ -127,28 +127,23 @@ COMMIT = "c" * 40
 DIGEST = "d" * 64
 
 
-def _team_repo(af_bin: Path, tmp_path: Path, team_skill: str, *, envelope: str = "",
-               attach: str = "    work: [house-rules]\n"):
+def _team_repo(af_bin: Path, tmp_path: Path, team_skill: str, *, envelope: str = ""):
     team = (
         "schema: 1\n"
         f"{envelope}"
         "skill_sources:\n  - {id: sec, kind: git, url: 'git@example.com:org/skills.git', ref: main}\n"
         f"skills:\n  - {team_skill}\n"
-        f"attach:\n  core-stage1@1:\n{attach}"
+        "attach:\n  core-stage1@1:\n    work: [house-rules]\n"
     )
     files = {".agent-flow/team.yaml": team, f"{PROJECT}/SKILL.md": "# house rules (team)\n"}
     return sh.setup(af_bin, tmp_path, files=files)
 
 
-def _local_same_name(rp, *, attach: bool = False, detach: bool = False) -> None:
+def _local_same_name(rp) -> None:
     local = rp.leader / ".agent-flow" / "local-skills" / "house-rules"
     local.mkdir(parents=True, exist_ok=True)
     (local / "SKILL.md").write_text("# house rules (mine)\n", encoding="utf-8")
     text = "skills:\n  - name: house-rules\n    source: path\n    path: .agent-flow/local-skills/house-rules\n"
-    if attach:
-        text += "attach:\n  core-stage1@1:\n    work: [house-rules]\n"
-    if detach:
-        text += "detach:\n  core-stage1@1:\n    work: [house-rules]\n"
     sh.write(rp.leader / ".agent-flow" / "skills.local.yaml", text)
 
 
@@ -157,7 +152,7 @@ def _detach_only(rp) -> None:
 
 
 def test_a_personal_skill_cannot_silently_shadow_a_team_declared_name(af_bin: Path, tmp_path: Path):
-    """원장 #224 — 유지(pin된 정의를 다른 정의로 대체하지 않는다) — 설계 §11 R14 우선순위·§33.3(2026-10-28): 팀 선언 이름은 그 선언이 정본이다 — local의 같은 이름은 기본 rc 2(`skill_shadow`)이고 아무것도 쓰지 않는다; 팀이 `shadowable: true`면 local이 가리고 pin의 `shadows[]`·tier가 그것을 기록한다."""
+    """원장 #224 — 유지(pin된 정의를 다른 정의로 대체하지 않는다) — 설계 §11 R14 우선순위·§33.3(2026-10-28): 팀 선언 이름은 그 선언이 정본이다 — local의 같은 이름은 기본 rc 2(`declaration` V23)이고 아무것도 쓰지 않는다; 팀이 `shadowable: true`면 local이 가리고 pin의 `shadows[]`·tier가 그것을 기록한다."""
     rp = _team_repo(af_bin, tmp_path, f"{{name: house-rules, source: repo, path: {PROJECT}}}")
     _local_same_name(rp)
     before = sh.residue(rp)
@@ -176,7 +171,7 @@ def test_a_personal_skill_cannot_silently_shadow_a_team_declared_name(af_bin: Pa
 
 
 def test_a_locked_team_skill_cannot_be_shadowed_or_detached_personally(af_bin: Path, tmp_path: Path):
-    """원장 #224 — 유지 — 설계 §11 R14 `lock: true` = shadowing·개인 detach 잠금, §33.3(2026-10-28 개인 overlay가 팀 정책을 조용히 제거하지 않는다): 잠긴 팀 스킬은 `shadowable: true`여도 local 같은 이름이 rc 2(`skill_locked`), `skills.local.yaml` detach도 rc 2이고, 받아들여진 run의 pin은 `locked: true`다."""
+    """원장 #224 — 유지 — 설계 §11 R14 `lock: true` = shadowing·개인 detach 잠금, §33.3(2026-10-28 개인 overlay가 팀 정책을 조용히 제거하지 않는다): 잠긴 팀 스킬은 `shadowable: true`여도 local 같은 이름이 rc 2(`declaration` V23), `skills.local.yaml` detach도 rc 2(`declaration` V25)이고, 받아들여진 run의 pin은 `locked: true`다."""
     skill = f"{{name: house-rules, source: repo, path: {PROJECT}, lock: true, shadowable: true}}"
     rp = _team_repo(af_bin, tmp_path, skill)
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
@@ -197,7 +192,7 @@ def test_a_locked_team_skill_cannot_be_shadowed_or_detached_personally(af_bin: P
 
 
 def test_team_policy_can_refuse_the_personal_detach_of_a_team_attach(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §11 R14 `policy_envelope.skills.local_detach: allow|refuse`(기본 allow): `refuse`면 팀 attach의 개인 detach가 rc 2(`skill_detach_refused`); 기본 allow면 detach가 받아들여지고 그 노드에 스킬이 남지 않는다."""
+    """원장 해당 없음 — 설계 §11 R14 `policy_envelope.skills.local_detach: allow|refuse`(기본 allow): `refuse`면 팀 attach의 개인 detach가 rc 2(`declaration` V25); 기본 allow면 detach가 받아들여지고 그 노드에 스킬이 남지 않는다."""
     skill = f"{{name: house-rules, source: repo, path: {PROJECT}}}"
     rp = _team_repo(af_bin, tmp_path, skill, envelope="policy_envelope:\n  skills:\n    local_detach: refuse\n")
     _detach_only(rp)

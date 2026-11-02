@@ -154,7 +154,7 @@ def test_stack_confirm_stages_without_writing_leader_and_next_start_pins_it(af_b
 
 def test_stack_set_and_remove_stage_one_declaration_each_and_refuse_what_start_would_refuse(af_bin: Path,
                                                                                           tmp_path: Path):
-    """원장 해당 없음 — 설계 §6 `stack set|remove`·R15 V29(이름·정규화 경로·symlink 구성요소·profile 존재·`depends_on`)·V30(1a 단일 스택): 거부는 rc 2·쓰기 0, 통과는 entry 1건."""
+    """원장 해당 없음 — 설계 §6 `stack set|remove`·R15 V29(이름·정규화 경로·symlink 구성요소·profile 존재·`depends_on`): 거부는 rc 2·쓰기 0, 통과는 entry 1건."""
     rp = sh.setup(af_bin, tmp_path, files={**PY, "services/api/pyproject.toml": "[project]\nname='a'\n"})
     (rp.leader / "linked").symlink_to(rp.leader / "services")
     before = _outside_staging(rp)
