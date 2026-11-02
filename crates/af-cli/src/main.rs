@@ -62,6 +62,7 @@ mod stack_staging;
 mod start;
 mod stopgate;
 mod store;
+mod summary;
 mod verify;
 mod watch;
 
@@ -85,7 +86,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> | af replay --export <file> \
                      | af export --run <uuidv7> --out <file> [--redact-free-text] [--support] \
                      | af start --composition <id> [options] \
-                     | af status [--run <uuidv7> | --worktree int-<run>] \
+                     | af status [--run <uuidv7> | --worktree int-<run>] [--summary] \
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
@@ -631,6 +632,7 @@ fn run(command: &Command) -> Outcome {
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
         Command::Uninstall(args) => uninstall(args),
+        Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))
         }

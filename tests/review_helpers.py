@@ -178,7 +178,7 @@ def profile_yaml(*, reviewers: str | None = None, angles: str | None = None) -> 
 
 def setup(af_bin: Path, tmp_path: Path, *, providers: tuple[str, ...] = PROVIDERS, spec: str = SPEC,
           profile: str | None = None, extra_files: dict[str, str] | None = None,
-          start_args: tuple[str, ...] = ()) -> tuple[bh.Repo, dict, dict[str, Path]]:
+          start_args: tuple[str, ...] = (), plan: dict | None = None) -> tuple[bh.Repo, dict, dict[str, Path]]:
     """Installed leader (fixture providers pinned), fixture profile, started run at its work node."""
     paths = write_fixture(tmp_path, providers)
     files = {"gate.py": PASS_GATE, **(extra_files or {})}
@@ -186,7 +186,7 @@ def setup(af_bin: Path, tmp_path: Path, *, providers: tuple[str, ...] = PROVIDER
     sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", profile or profile_yaml())
     spec_path = sh.write(tmp_path / "spec.md", spec)
     body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec_path), *start_args)
-    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
+    sh.to_work(rp, body["run"], plan, ws=sh.ws_of(body))
     return rp, body, paths
 
 

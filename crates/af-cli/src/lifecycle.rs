@@ -1373,12 +1373,13 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
 // --- status ------------------------------------------------------------------------------
 
 /// `af status [--run <id>] [--worktree <path>] [--watch [--events
-/// [--after-seq <n>]] [--max-events <n>] [--timeout <s>]]` (§32.x
-/// feat/1b-observability 1): each option once; the watch options only with
-/// `--watch`, `--after-seq` only with `--events`.
+/// [--after-seq <n>]] [--max-events <n>] [--timeout <s>]] | [--summary]`
+/// (§32.x feat/1b-observability 1; §6 `status --summary`): each option once;
+/// the watch options only with `--watch`, `--after-seq` only with
+/// `--events`; `--summary` never with `--watch`.
 pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     let mut s = Select::default();
-    let (mut watch, mut events) = (false, false);
+    let (mut watch, mut events, mut summary) = (false, false, false);
     let (mut after, mut max, mut timeout) = (None, None, None);
     let number = |v: Option<&&str>, lo: u64, hi: u64| -> Option<u64> {
         let v = v?;
@@ -1403,6 +1404,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
                 i += 1;
             }
             "--watch" if !watch => watch = true,
+            "--summary" if !summary => summary = true,
             "--events" if !events => events = true,
             "--after-seq" if after.is_none() => {
                 after = Some(number(args.get(i + 1), 0, u64::MAX)?);
@@ -1420,6 +1422,9 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
         }
         i += 1;
     }
+    if summary && watch {
+        return None;
+    }
     if !watch && (events || max.is_some() || timeout.is_some()) {
         return None;
     }
@@ -1428,6 +1433,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     }
     Some(StatusOpts {
         select: s,
+        summary,
         watch: watch.then(|| crate::watch::WatchOpts {
             events,
             after_seq: after.unwrap_or(0),
@@ -1442,6 +1448,39 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
 pub struct StatusOpts {
     pub select: Select,
     pub watch: Option<crate::watch::WatchOpts>,
+    /// `--summary`: the human done-evidence card of an ended run (§6).
+    pub summary: bool,
+}
+
+/// `af status --summary` (§6, freeze sheet P4): the done-evidence card of
+/// the selected ended run; an active run is rc 2 (#232 — a running worker's
+/// path never gets the reviewers' judgement through this card).
+pub fn summary_cmd(opts: &StatusOpts) -> Outcome {
+    let w = here()?;
+    let views = runsel::all(&w.leader, &w.common);
+    let run = resolve(&w, &views, &opts.select, true)?
+        .ok_or_else(|| ("status --summary names a run (--run <id>)".to_owned(), 2))?;
+    refuse_foreign(&w, &views, &run)?;
+    let view = views
+        .iter()
+        .find(|v| v.run == run)
+        .ok_or_else(|| (format!("no such run: {run}"), 2))?;
+    let records = view.records.as_deref().ok_or_else(|| {
+        (
+            format!("the ledger of run {run} cannot be read — `af status --run {run}` reports why"),
+            2,
+        )
+    })?;
+    match crate::summary::card(&run, records) {
+        Some(card) => Ok((crate::line(&card), 0)),
+        None => Err((
+            format!(
+                "run {run} has not ended: the summary is for an ended run (done or aborted) — \
+                 `af status --run {run}` shows a running one"
+            ),
+            2,
+        )),
+    }
 }
 
 fn layout(path: &Path, leader: &Path, state: Option<&Path>) -> &'static str {
