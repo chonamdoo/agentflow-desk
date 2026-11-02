@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -13,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from harness import analyze, budget, runner  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[3]
-AF = REPO / "target" / "x86_64-unknown-linux-musl" / "release" / "af"
+AF = Path(os.environ.get("AF_BIN") or REPO / "target" / "x86_64-unknown-linux-musl" / "release" / "af")
 
 
 @pytest.fixture(scope="module")

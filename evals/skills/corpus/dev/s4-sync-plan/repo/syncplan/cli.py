@@ -24,7 +24,10 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     try:
         # newline="" keeps the listing bytes as the lister wrote them
-        texts = [Path(f).read_text(encoding="utf-8", newline="") for f in files]
+        texts = []
+        for filename in files:
+            with Path(filename).open(encoding="utf-8", newline="") as source:
+                texts.append(source.read())
         sys.stdout.write(render_plan(plan_sync(*texts, delete=delete)) + "\n")
     except (OSError, ValueError) as exc:
         sys.stderr.write(f"syncplan: {exc}\n")
