@@ -644,6 +644,37 @@ struct Toolchain {
     pins: Vec<(&'static str, PathBuf)>,
     /// Directory pins (`java`, `android-sdk`, §32.x): name → pin.
     dirs: Vec<(&'static str, DirPin)>,
+    /// The npm of the pinned node's own distribution (§32.x
+    /// feat/1b-node-npm-ci): derived, never searched on PATH.
+    npm: Option<NpmPin>,
+}
+
+/// npm as the pinned node distribution carries it:
+/// `<prefix>/lib/node_modules/npm` with `bin/npm-cli.js`, `bin/npx-cli.js`.
+#[derive(Clone)]
+struct NpmPin {
+    /// The npm package directory (read-only in the verify read set).
+    package: PathBuf,
+    cli: PathBuf,
+    npx: PathBuf,
+}
+
+impl NpmPin {
+    /// The npm beside `node` (its canonical path): `<node>/../../lib/node_modules/npm`.
+    fn beside(node: &Path) -> Option<NpmPin> {
+        let package = node
+            .parent()?
+            .parent()?
+            .join("lib")
+            .join("node_modules")
+            .join("npm");
+        let package = fs::canonicalize(&package).ok()?;
+        let cli = package.join("bin").join("npm-cli.js");
+        let npx = package.join("bin").join("npx-cli.js");
+        (fs::symlink_metadata(&cli).is_ok_and(|m| m.is_file())
+            && fs::symlink_metadata(&npx).is_ok_and(|m| m.is_file()))
+        .then_some(NpmPin { package, cli, npx })
+    }
 }
 
 /// A directory toolchain pin: the directory and the read directories its
@@ -693,7 +724,11 @@ impl Toolchain {
             }
             dirs.push((name, DirPin { path, read_dirs }));
         }
-        Toolchain { pins, dirs }
+        let npm = pins
+            .iter()
+            .find(|(n, _)| *n == "node")
+            .and_then(|(_, node)| NpmPin::beside(node));
+        Toolchain { pins, dirs, npm }
     }
 
     fn dir(&self, name: &str) -> Option<&DirPin> {
@@ -780,6 +815,8 @@ impl Excluded {
 
 struct Resolved {
     program: PathBuf,
+    /// Arguments between the program and the gate's own (`npm` → its cli script).
+    lead: Vec<OsString>,
     /// The interpreter and `sys.path[0]` a self-import check runs with.
     python: Option<(PathBuf, PathBuf)>,
 }
@@ -792,6 +829,7 @@ fn resolve_word(
     cwd: &Path,
     checkout: &Path,
     venv_bin: Option<&Path>,
+    node_bin: Option<&Path>,
     declared: bool,
     tools: &Toolchain,
     excluded: &Excluded,
@@ -811,11 +849,25 @@ fn resolve_word(
         let python = script_python(&real, tools);
         return Ok(Resolved {
             program: lexical,
+            lead: Vec::new(),
             python,
         });
     }
     let project = is_project_tool(argv);
-    if let Some(bin) = venv_bin {
+    // `npm`/`npx` of an npm-provisioned stack: the pinned node running the
+    // npm of its own distribution (§32.x feat/1b-node-npm-ci), never PATH.
+    if node_bin.is_some()
+        && matches!(word.as_str(), "npm" | "npx")
+        && let (Some(node), Some(npm)) = (tools.get("node"), &tools.npm)
+    {
+        let cli = if word == "npm" { &npm.cli } else { &npm.npx };
+        return Ok(Resolved {
+            program: node.to_path_buf(),
+            lead: vec![cli.clone().into_os_string()],
+            python: None,
+        });
+    }
+    for bin in [venv_bin, node_bin].into_iter().flatten() {
         let candidate = bin.join(word);
         if candidate.exists() {
             let real = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
@@ -824,6 +876,7 @@ fn resolve_word(
             }
             return Ok(Resolved {
                 program: candidate,
+                lead: Vec::new(),
                 python: None,
             });
         }
@@ -836,11 +889,12 @@ fn resolve_word(
             .then(|| (pin.to_path_buf(), cwd.to_path_buf()));
         return Ok(Resolved {
             program: pin.to_path_buf(),
+            lead: Vec::new(),
             python,
         });
     }
     if !declared {
-        return Err(if venv_bin.is_some() {
+        return Err(if venv_bin.is_some() || node_bin.is_some() {
             unclassified()
         } else {
             "undeclared_project_tool".into()
@@ -861,6 +915,7 @@ fn resolve_word(
         let python = script_python(&real, tools);
         return Ok(Resolved {
             program: real,
+            lead: Vec::new(),
             python,
         });
     }
@@ -1166,6 +1221,8 @@ struct Provisioned {
     receipt: Value,
     ok: bool,
     venv_bin: Option<PathBuf>,
+    /// `<provision_root>/node_modules/.bin` after a successful `npm ci`.
+    node_bin: Option<PathBuf>,
     declared: bool,
     tools_used: Vec<&'static str>,
 }
@@ -1189,6 +1246,7 @@ fn provision_lock(
             receipt: json!({"kind": "uv_lock", "result": "failed", "detail": "uv_or_python_unpinned"}),
             ok: false,
             venv_bin: None,
+            node_bin: None,
             declared: false,
             tools_used: vec![],
         });
@@ -1220,9 +1278,99 @@ fn provision_lock(
                         "detail": detail}),
         ok,
         venv_bin: ok.then(|| root.join(".venv").join("bin")),
+        node_bin: None,
         declared: false,
         tools_used: vec!["uv", "python"],
     })
+}
+
+/// The npm lock provisioning of a provision root (§32.x
+/// feat/1b-node-npm-ci): `<provision_root>/package-lock.json` →
+/// `npm ci --ignore-scripts` with the npm of the pinned node distribution;
+/// `None` without a lock.
+fn provision_npm(
+    sb: &Sandbox<'_>,
+    provision_root: &str,
+    tools: &Toolchain,
+    base_env: &[(String, String)],
+) -> Option<Provisioned> {
+    let root = sb.layout.checkout.join(provision_root);
+    let lock = root.join("package-lock.json");
+    if !fs::symlink_metadata(&lock).is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let (Some(node), Some(npm)) = (tools.get("node"), &tools.npm) else {
+        return Some(Provisioned {
+            receipt: json!({"kind": "npm_lock", "result": "failed", "detail": "node_or_npm_unpinned"}),
+            ok: false,
+            venv_bin: None,
+            node_bin: None,
+            declared: false,
+            tools_used: vec![],
+        });
+    };
+    let mut env = base_env.to_vec();
+    npm_env(&mut env);
+    venv::put(
+        &mut env,
+        "npm_config_cache",
+        path_str(&sb.layout.cache.join("npm")),
+    );
+    let _ = fs::create_dir_all(sb.layout.cache.join("npm"));
+    let mut read_dirs = tools.dirs();
+    read_dirs.push(npm.package.clone());
+    let argv: Vec<OsString> = vec![
+        node.into(),
+        npm.cli.clone().into(),
+        "ci".into(),
+        "--ignore-scripts".into(),
+        "--no-audit".into(),
+        "--no-fund".into(),
+    ];
+    let detail = match sb.run(&argv, &root, env, read_dirs, PROVISION_TIMEOUT_S) {
+        Exec::Ran(o) if o.exit_code == Some(0) && !o.timed_out => None,
+        Exec::Ran(o) => Some(format!(
+            "npm ci exited {:?}{}: {}",
+            o.exit_code,
+            if o.timed_out { " (timed out)" } else { "" },
+            kept(&o.stderr, sb.layout).trim()
+        )),
+        Exec::Unavailable(r) => Some(r),
+    };
+    let ok = detail.is_none();
+    Some(Provisioned {
+        receipt: json!({"kind": "npm_lock", "result": if ok { "ok" } else { "failed" },
+                        "detail": detail}),
+        ok,
+        venv_bin: None,
+        node_bin: ok.then(|| root.join("node_modules").join(".bin")),
+        declared: false,
+        tools_used: vec!["node", "npm"],
+    })
+}
+
+/// npm's own env in the verify scratch: no update check (§32.x feat/1b-node-npm-ci).
+fn npm_env(env: &mut Vec<(String, String)>) {
+    venv::put(env, "npm_config_update_notifier", "false".into());
+}
+
+/// The lock provisionings of one provision root as one: uv's receipt with
+/// npm's under `npm`, failed when either failed.
+fn combine(uv: Option<Provisioned>, npm: Option<Provisioned>) -> Option<Provisioned> {
+    match (uv, npm) {
+        (None, None) => None,
+        (Some(p), None) | (None, Some(p)) => Some(p),
+        (Some(mut u), Some(n)) => {
+            u.receipt["npm"] = n.receipt;
+            if !n.ok {
+                u.ok = false;
+                u.receipt["result"] = json!("failed");
+            }
+            u.node_bin = n.node_bin;
+            u.tools_used.extend(n.tools_used);
+            Some(u)
+        }
+    }
 }
 
 /// A stack's provisioning: the shared lock provisioning of its
@@ -1233,6 +1381,7 @@ fn provisioned(lock: Option<&Provisioned>, stack: &StackProfile) -> Provisioned 
             receipt: p.receipt.clone(),
             ok: p.ok,
             venv_bin: p.venv_bin.clone(),
+            node_bin: p.node_bin.clone(),
             declared: p.declared,
             tools_used: p.tools_used.clone(),
         };
@@ -1243,6 +1392,7 @@ fn provisioned(lock: Option<&Provisioned>, stack: &StackProfile) -> Provisioned 
                         "detail": null}),
         ok: true,
         venv_bin: None,
+        node_bin: None,
         declared,
         tools_used: if declared { vec!["python"] } else { vec![] },
     }
@@ -1673,6 +1823,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         &cwd,
         checkout,
         prov.venv_bin.as_deref(),
+        prov.node_bin.as_deref(),
         prov.declared,
         cx.tools,
         cx.excluded,
@@ -1705,13 +1856,25 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         clear_gradle_results(build);
     }
     let mut env = cx.base_env.to_vec();
-    if let Some(bin) = &prov.venv_bin {
-        let mut parts = vec![path_str(bin)];
+    let npm_bin = prov
+        .node_bin
+        .as_ref()
+        .and(cx.tools.npm.as_ref())
+        .map(|n| n.package.join("bin"));
+    if prov.venv_bin.is_some() || prov.node_bin.is_some() {
+        let mut parts: Vec<String> = [&prov.venv_bin, &prov.node_bin, &npm_bin]
+            .into_iter()
+            .flatten()
+            .map(|d| path_str(d))
+            .collect();
         parts.extend(cx.tools.dirs().iter().map(|d| path_str(d)));
         venv::put(&mut env, "PATH", parts.join(":"));
-        if let Some(root) = bin.parent() {
-            venv::put(&mut env, "VIRTUAL_ENV", path_str(root));
-        }
+    }
+    if let Some(root) = prov.venv_bin.as_ref().and_then(|b| b.parent()) {
+        venv::put(&mut env, "VIRTUAL_ENV", path_str(root));
+    }
+    if prov.node_bin.is_some() {
+        npm_env(&mut env);
     }
     venv::put(&mut env, "AF_VERIFY_JUNIT", path_str(&junit_path));
     venv::put(
@@ -1720,6 +1883,7 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
         format!("-p no:cacheprovider --junitxml={}", path_str(&junit_path)),
     );
     let mut argv: Vec<OsString> = vec![resolved.program.into_os_string()];
+    argv.extend(resolved.lead);
     argv.extend(g.argv[1..].iter().map(OsString::from));
     receipt["env_keys"] = json!(env.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>());
     let network = match gate_network(g.network_required, cx.enforced, cx.net_probe) {
@@ -1915,7 +2079,7 @@ fn host_probes(
     if prov.tools_used.contains(&"python") || first(&["python", "python3"]) {
         wanted.push(("python", vec!["-I", "-c", "pass"]));
     }
-    if first(&["node"]) {
+    if prov.tools_used.contains(&"npm") || first(&["node"]) {
         wanted.push(("node", vec!["-e", "0"]));
     }
     let cwd = sb.layout.checkout.join(&stack.pin.root);
@@ -1984,6 +2148,10 @@ fn run_stack(
     let security_before = af_boundary::snapshot::security_digest(job.common);
     // A JVM stack (§32.x): pins, RO cache, run Gradle home, env, probe.
     let mut read_dirs = job.tools.dirs();
+    // An npm-provisioned stack reads the npm package of the node pin.
+    if let (Some(_), Some(npm)) = (&prov.node_bin, &job.tools.npm) {
+        read_dirs.push(npm.package.clone());
+    }
     let mut probe_receipt = Value::Null;
     let mut toolchain_unreadable = false;
     let mut gradle_build = None;
@@ -2173,7 +2341,11 @@ fn verify_pass(
             r["observed_tree"] = json!(before)
         });
     }
-    let uv = provision_lock(sb, &stacks[0].pin.provision_root, job.tools, &base_env);
+    let root = &stacks[0].pin.provision_root;
+    let uv = combine(
+        provision_lock(sb, root, job.tools, &base_env),
+        provision_npm(sb, root, job.tools, &base_env),
+    );
     // Provisioning (a build backend) must not have touched tracked content.
     let tracked = tracked_tree(
         job.ctl,
@@ -2912,6 +3084,9 @@ fn toolchain_facts(
         } else if let Some(path) = tools.get(name) {
             let digest = fs::read(path).map_or_else(|_| String::new(), |b| sha256_hex(&b));
             (path_str(path), digest)
+        } else if let (true, Some(npm)) = (*name == "npm", &tools.npm) {
+            let digest = fs::read(&npm.cli).map_or_else(|_| String::new(), |b| sha256_hex(&b));
+            (path_str(&npm.cli), digest)
         } else {
             continue;
         };

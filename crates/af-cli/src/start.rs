@@ -2677,24 +2677,31 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         },
     };
 
-    // §9: a required project-tool gate needs `uv.lock`@base at the stack's
-    // provision root or a profile `provision.packages` declaration.
+    // §9: a required project-tool gate needs a lock@base at the stack's
+    // provision root (`uv.lock`, or `package-lock.json` — §32.x
+    // feat/1b-node-npm-ci) or a profile `provision.packages` declaration.
     for p in &pinned {
         let declared = p.resolved.profile["provision"]["packages"]
             .as_array()
             .is_some_and(|a| !a.is_empty());
-        let lock_rel = match p.stack.provision_root.trim_end_matches('/') {
-            "." | "" => "uv.lock".to_owned(),
-            root => format!("{root}/uv.lock"),
+        let lock_rel = |name: &str| match p.stack.provision_root.trim_end_matches('/') {
+            "." | "" => name.to_owned(),
+            root => format!("{root}/{name}"),
         };
         let locked = || {
-            ctx.ctl
-                .run(
-                    &ctx.leader,
-                    gitctl::Mode::Observe,
-                    &["cat-file", "-e", &format!("{}:{lock_rel}", base.oid)],
-                )
-                .is_ok_and(|(code, _, _)| code == 0)
+            ["uv.lock", "package-lock.json"].iter().any(|name| {
+                ctx.ctl
+                    .run(
+                        &ctx.leader,
+                        gitctl::Mode::Observe,
+                        &[
+                            "cat-file",
+                            "-e",
+                            &format!("{}:{}", base.oid, lock_rel(name)),
+                        ],
+                    )
+                    .is_ok_and(|(code, _, _)| code == 0)
+            })
         };
         let undeclared: Vec<String> = p.resolved.profile["gates"]
             .as_array()
@@ -2722,11 +2729,13 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             return Err(refuse(
                 "undeclared_project_tool",
                 format!(
-                    "stack {}: required gate(s) {} run a project tool, but {lock_rel} is not in the base \
-                     commit and the profile declares no provision.packages — commit a lock or declare the \
-                     packages (design §9)",
+                    "stack {}: required gate(s) {} run a project tool, but neither {} nor {} is in the \
+                     base commit and the profile declares no provision.packages — commit a lock or declare \
+                     the packages (design §9)",
                     p.stack.id,
-                    undeclared.join(", ")
+                    undeclared.join(", "),
+                    lock_rel("uv.lock"),
+                    lock_rel("package-lock.json")
                 ),
             ));
         }
