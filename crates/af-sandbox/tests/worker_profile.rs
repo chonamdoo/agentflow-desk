@@ -160,11 +160,15 @@ fn managed_worker_profile_confines_private_data_and_owner_first() {
     let rejected =
         af_sandbox::managed_worker_profile(&aliased, &af_sandbox::system_view()).unwrap();
     let mut admitted = false;
+    let escaped = controller_objects.join("alias-escape");
     let result = af_sandbox::execute_admitted(
         backend,
         &rejected,
         &[],
-        &[Path::new("/usr/bin/true").as_os_str().into()],
+        &[
+            Path::new("/usr/bin/touch").as_os_str().into(),
+            escaped.as_os_str().into(),
+        ],
         Limits {
             timeout: Duration::from_secs(10),
             grace: Duration::from_secs(1),
@@ -174,6 +178,10 @@ fn managed_worker_profile_confines_private_data_and_owner_first() {
             admitted = true;
             Ok(())
         },
+    );
+    assert!(
+        !escaped.exists(),
+        "controller bytes writable through a private-home alias"
     );
     assert!(
         matches!(result, Err(af_sandbox::ExecError::Protected(_))),
