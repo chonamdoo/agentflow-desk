@@ -67,7 +67,7 @@ dirty/ignored/unowned work. Actual sandbox write-denial and lifecycle
 quiescence guards belong to the subsequent worker integration and are
 additional requirements, not substitutes for these tests.
 
-## Executable foundation checkpoint
+## Executable foundation checkpoint (9cb79eb; journal follows below)
 
 `af_git::task` now allocates independent repositories from pinned object bytes,
 collects into a fresh quarantine, and imports those validated bytes before an
@@ -82,9 +82,10 @@ sidecars, and `Limits.bytes` bounds copied compressed bytes. Only ordinary loose
 objects and the declared pack layout are supported. Validation runs with an
 explicit timeout; pack indexes are regenerated in controller-owned repositories.
 
-This library checkpoint has no CLI entry, durable allocation journal/manifest,
-managed child launch, stop/adoption proof, merge operation, or cleanup operation.
-Those lifecycle connections remain required before a managed-worker claim.
+The initial foundation checkpoint had no durable allocation journal/manifest;
+the following checkpoint adds that layer. CLI entry, managed child launch,
+stop/adoption proof, merge, cleanup and their lifecycle connections remain
+required before a managed-worker claim.
 Focused actual-Git tests cover exact multi/empty commit history, independent
 inodes, executable hook/filter config isolation, poisoned pack-index replacement,
 root/Git/object-directory substitution, corrupt and hardlinked or symlinked
@@ -92,3 +93,24 @@ objects, unrelated ancestry, quotas, dirty-file preservation, and expected-int
 CAS. Removing either the entry-count guard or integration-ref verification has
 been observed to fail its corresponding test. Native tests and Linux/Darwin
 compilation are evidence for this library, not Mac runtime evidence.
+
+## Durable allocation journal checkpoint
+
+`af_git::task::journal` supplies a controller-owned, generation-specific journal
+before launch. It locks and pins its directory/lock file, durably records the
+exact source/parent/request identities, records a prepared allocation, and
+publishes an immutable manifest with no replacement. Recovery accepts only the
+same request and pinned identities. A directory created before its preparation
+record became durable is returned as `Uncertain`; it is preserved while the
+caller allocates a fresh generation. Damaged or conflicting records are errors.
+Bounded records, torn unpublished staging files, and an interrupted atomic
+publication link have explicit recovery behavior.
+
+Actual child processes exit at intent/prepared/published cuts and reopen through
+the public journal API. An unrecorded generation retains its dirty file while a
+new generation succeeds. Removing the unknown-generation refusal or object
+allocation identity check fails the respective independent filesystem oracle.
+This is allocation durability only: ledger allocation, launch-once/process
+ownership before first worker write, OS confinement, stop/adoption, CLI routing,
+merge and cleanup remain to be connected and verified. It does not authorize
+launch from an allocation manifest alone.

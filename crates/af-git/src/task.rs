@@ -2,6 +2,8 @@
 //!
 //! `collect_after_stop` requires the caller to prove quiescence. This module
 //! proves object/history boundaries, not that a worker has stopped.
+pub mod journal;
+
 use rustix::fs::{self as rf, AtFlags, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
@@ -180,7 +182,8 @@ fn task_ref(value: &str) -> Result<()> {
 }
 
 /// Explicit collection bounds. These are object-copy bounds, not spend SLOs.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Limits {
     pub bytes: u64,
     pub files: u64,

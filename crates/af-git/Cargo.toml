@@ -14,3 +14,4 @@ workspace = true
 [dependencies]
 rustix = { workspace = true, features = ["std", "fs", "process"] }
 serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }

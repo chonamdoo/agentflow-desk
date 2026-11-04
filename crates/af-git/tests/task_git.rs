@@ -199,7 +199,15 @@ fn directory_replacement_corruption_and_hardlinks_fail_without_touching_worker_f
         match variant {
             "root" => {
                 fs::rename(&a.path, root.join("original-task")).unwrap();
-                fs::create_dir(&a.path).unwrap();
+                ctl.allocate(
+                    &source.join(".git"),
+                    &root,
+                    "task",
+                    &base,
+                    "refs/heads/af/run/task/head",
+                    limits(),
+                )
+                .unwrap();
             }
             "git" | "objects" => {
                 let path = if variant == "git" {
@@ -208,7 +216,22 @@ fn directory_replacement_corruption_and_hardlinks_fail_without_touching_worker_f
                     a.path.join(".git/objects")
                 };
                 fs::rename(&path, a.path.join("preserved-original")).unwrap();
-                fs::create_dir(&path).unwrap();
+                let replacement = ctl
+                    .allocate(
+                        &source.join(".git"),
+                        &root,
+                        "replacement",
+                        &base,
+                        "refs/heads/af/run/task/head",
+                        limits(),
+                    )
+                    .unwrap();
+                let from = if variant == "git" {
+                    replacement.path.join(".git")
+                } else {
+                    replacement.path.join(".git/objects")
+                };
+                fs::rename(from, &path).unwrap();
             }
             "corrupt" => fs::write(&object, "broken object\n").unwrap(),
             "hardlink" => fs::hard_link(&object, a.path.join("object-link")).unwrap(),
