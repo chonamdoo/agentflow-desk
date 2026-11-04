@@ -257,3 +257,29 @@ def test_cost_recovery_requires_the_same_call_to_have_no_provider_error(af_bin, 
         assert body["reason"] == "provider_unavailable"
     else:
         assert body == {"decision": "review"}
+
+
+@pytest.mark.parametrize("conflict", [None, "missing", "kind", "task", "attempt"])
+def test_late_outage_is_bound_to_its_explicit_call_not_the_current_invocation(af_bin, tmp_path, conflict):
+    import ledger_fixture as lf
+    from test_budget_admission import at_review, cost, final
+    pre = cost("late", status="incomplete", reserved=0.5)
+    pre.update(task="owner-task", attempt=1)
+    prefix = [pre, lf.node_entered("i6", "work", "agent_step", task="t1")]
+    terminal = cost("late", usd=0.1)
+    terminal.update(task="owner-task", attempt=1)
+    baseline = final(at_review(af_bin, tmp_path / "baseline", [*prefix, terminal], total=10))
+    error = lf.provider_error("late", "rate_limit", kind="reviewer", task="owner-task", attempt=1)
+    if conflict == "missing":
+        error.update(task=None, attempt=None)
+    elif conflict == "kind":
+        error["payload"]["kind"] = "worker"
+    elif conflict == "task":
+        error["task"] = "different-task"
+    elif conflict == "attempt":
+        error["attempt"] = 2
+    late = final(at_review(af_bin, tmp_path / "late", [*prefix, error, terminal], total=10))
+    if conflict in {"kind", "task", "attempt"}:
+        assert late["reason"] == "provider_unavailable"  # incompatible facts cannot lend an owner
+    else:
+        assert late == baseline  # old invocation's failure cannot block a new work invocation
