@@ -54,6 +54,18 @@ pub struct Limits {
     /// `next()` never reads it: it acts only on the done transition's side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub leader_ff: Option<LeaderFf>,
+    /// §16.3 opt-in controller admission; absent preserves host workflows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub controller_budget: Option<ControllerBudget>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ControllerBudget {
+    pub run_usd: f64,
+    pub call_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_ceiling_usd: Option<f64>,
 }
 
 /// `policy.leader_ff` (§7.4; kit default `never`, §21).

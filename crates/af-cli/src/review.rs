@@ -781,6 +781,41 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         });
     }
 
+    let budget = af_core::next::fold(&records)
+        .policy()
+        .and_then(|p| p.limits.controller_budget);
+    if budget.is_some() {
+        // The earlier liveness check may have raced the old owner's exit.
+        // Settle its abandoned calls before considering another reservation.
+        let orphans = orphaned_calls(&records, cx.run);
+        if !orphans.is_empty() {
+            let n = orphans.len();
+            appended.extend(verify::append_held(
+                cx.dir,
+                &lock,
+                cx.run,
+                orphans,
+                &vec![None; n],
+            )?);
+            return Ok(Ran {
+                appended,
+                busy: false,
+                unauthenticated: Vec::new(),
+            });
+        }
+        if af_core::budget::admission(&records, budget.as_ref(), slots.len() as u64).is_err() {
+            // Costs may have changed since lifecycle's earlier snapshot.
+            // Reacquire there and project/record the pure budget Decision;
+            // a raw IO error would leave its normal report unfinished.
+            return Ok(Ran {
+                appended,
+                busy: false,
+                unauthenticated: Vec::new(),
+            });
+        }
+    }
+    let reserved_usd = budget.as_ref().and_then(af_core::budget::reservation_usd);
+
     // The checkout and the prompts, under the run's verify root. A reviewer
     // of an earlier job is confirmed gone first (INV-4), then the abandoned
     // job directories go.
@@ -1005,16 +1040,26 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             emitted["worker_notes"] = serde_json::to_value(meta).expect("serialises");
         }
         pre.push(verify::rec("render.emitted", emitted));
-        pre.push(verify::rec(
-            "cost.call",
-            json!({
-                "call_id": slot.call_id, "kind": "reviewer",
-                "model_requested": slot.reviewer.model, "kit_version": VERSION,
-                "effort": slot.reviewer.effort, "status": "incomplete",
-                "node_invocation": invocation,
-            }),
-        ));
+        let mut call = json!({
+            "call_id": slot.call_id, "kind": "reviewer",
+            "model_requested": slot.reviewer.model, "kit_version": VERSION,
+            "effort": slot.reviewer.effort, "status": "incomplete",
+            "node_invocation": invocation,
+        });
+        if let Some(reserved) = reserved_usd {
+            call["reserved_usd"] = json!(reserved);
+        }
+        pre.push(verify::rec("cost.call", call));
     }
+    // Fault injection has no filesystem side effects. Only the opted-in
+    // admission path exposes these exact before/after durable-batch cuts.
+    let budget_crash = |stage| {
+        if budget.is_some() && std::env::var("AF_TEST_BUDGET_KILL").ok().as_deref() == Some(stage) {
+            kill_pid(std::process::id());
+            std::process::abort();
+        }
+    };
+    budget_crash("before_reservation");
     let n = pre.len();
     appended.extend(verify::append_held(
         cx.dir,
@@ -1023,6 +1068,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         pre,
         &vec![None; n],
     )?);
+    budget_crash("after_reservation");
     drop(lock);
 
     // Outside the lock: each reviewer, one after the other (the supervisor
@@ -1076,6 +1122,14 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             .env
                             .push(("TMPDIR".into(), scratch.to_string_lossy().into_owned()));
                         let mut argv: Vec<OsString> = vec![slot.pin.path.clone().into_os_string()];
+                        if slot.reviewer.provider == "claude"
+                            && let Some(cap) = reserved_usd
+                        {
+                            argv.extend([
+                                OsString::from("--max-budget-usd"),
+                                OsString::from(format!("{cap:.6}")),
+                            ]);
+                        }
                         argv.extend(
                             launch::argv(
                                 &slot.reviewer,

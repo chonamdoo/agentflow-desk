@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod budget;
 pub mod decision;
 pub mod decisions;
 pub mod detect;

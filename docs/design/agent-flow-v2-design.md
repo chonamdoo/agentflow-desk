@@ -660,6 +660,20 @@ budget(USD, per run), wall time, attempts(invocation당 retry, `attempt_cap`), c
 
 ---
 
+### 16.3 제어기 호출의 예산 admission 계약 (2026-11-05 #12)
+
+이 계약의 대상은 **제어기가 직접 spawn하는 모델 CLI 호출의 launch admission**이다. 기존 host 세션의 지출·중단을 제어기가 강제한다는 뜻이 아니며, host의 정상적인 초기 `cost.call{usd:null}` 때문에 기본 host workflow를 막지 않는다. `af cost`의 전체 관측 합계와 controller admission 회계를 구분한다. provider CLI의 max-budget 플래그도 청구액의 엄격한 상한 증거로 승격하지 않는다.
+
+- **명시 opt-in과 pin**: 별도 controller 예산 설정이 없으면 기존 run의 바이트·호출 동작을 유지한다. 켤 때는 run의 controller 총 allowance와 호출당 reservation ceiling을 명시하고 genesis에 불변 pin한다. 사용자 SLO·USD 수치·호출당 ceiling의 기본값을 추정하지 않는다. host 비용은 관측을 계속하되 이 admission 총량에 섞지 않으며, 이를 전체 run 지출 hard cap이라고 표시하지 않는다.
+- **CLI 계약 변경 범위**: 기존 §6의 CLI `policy.override{effective:false}`는 run 중 호출과 상한을 올리는 요구에 계속 적용된다. 새 run을 생성할 때의 `--budget`은 controller allowance를 더 낮추는 추가 제한으로만 pin할 수 있다. 기존 pin을 고치거나 진행 중 run의 예산을 늘리는 출구가 아니다. 호출당 reservation 설정이 없는데 예산을 켜려는 입력은 genesis 쓰기 전에 설명과 함께 거부한다. 설정 표면은 `team.yaml.policy_envelope.controller_budget: {run_usd: <0 이상>, call_usd: <양수>}`이며 둘 다 명시 필수다. 키 부재는 off이고 USD 기본 수치는 없다. `--budget`만으로 모드를 켜거나 호출당 ceiling을 추정하지 않는다. USD admission은 cap을 아래쪽, 관측 debit을 위쪽으로 micro-USD에 양자화하며 1 micro-USD 미만인 호출 ceiling은 거부한다.
+- **job 환경 ceiling의 한계**: 유효한 `AF_JOB_BUDGET_USD`는 새 run에서 읽어 allowance의 추가 ceiling으로 pin한다. 이후 env 변화는 Decision·허용량을 바꾸지 않는다. 안정적인 공유 job identity/회계가 없는 이 변수만으로 여러 run의 합산 지출을 강제한다고 주장하지 않는다. 기존 eval harness의 job 전체 accountant와 제품의 run admission은 별도다.
+- **durable 선예약**: 같은 run의 lock 안에서 dedup된 완료 debit + in-flight reservation + 새 reservation이 pinned allowance 이하인지 검사하고, spawn 전에 call_id/owner/예약액을 durable하게 기록한다. 동시 제어기가 같은 잔액을 각각 쓰지 못한다. append 실패·fsync 결과 불명·다른 소유자·관측 충돌이면 spawn 0이며 기존 receipt 복구 절차를 사용한다. 모델 CLI를 띄운 뒤 PID가 돌아온 것을 예약이라고 부르지 않는다.
+- **unknown 정책**: admission에서는 미가격·미관측·controller 사망 뒤 미확정 호출을 원 예약액 전액으로 차감한다. `af cost`의 측정값은 계속 null이다. 호출의 terminal 관측은 call_id로 dedup해 예약을 실제 관측 debit으로 대체한다. 실제 관측이 reservation보다 크면 그 초과도 보존하고 이후 launch를 막는다. 과거 unknown을 0 또는 호출 미실행으로 재해석하지 않는다. 예약이 없는 controller 호출은 새 예산 launch를 `budget_unknown`으로 막는다.
+- **한도와 결과·기존 INV-9 출구**: 잔액 부족은 실제 launch 직전에 `blocked(budget)`·rc2·provider 호출 0으로 드러나고, 이미 완료된 evidence/receipt를 지우지 않는다. budget은 §6의 기존 고정 abort-only 상한을 그대로 쓴다. status는 `af abort --run <id>`와 사용자가 선택하는 새 run을 안내하며 자동 새 run/attempt로 lifetime debit을 초기화하지 않는다. 기존 immutable envelope를 넘는 새 grant 권한이나 예산 상향 override 키를 추가하지 않는다. budget_unknown은 재평가형으로 `af continue --run <id>`의 실제 collect/관측만으로 해소하며, 증거 없이 debit을 0으로 바꾸거나 private ledger를 편집하는 출구는 없다. `next()`는 ledger+pin만 읽으며 status는 예산을 예약·소비·해제하지 않는다. budget 차단이 정상적인 done/abort/read-only 진단을 가로막지 않는다. provider가 예약액을 실제 청구 상한으로 집행하지 못하는 경우에는 그 한계를 표시하며 admission 성공을 청구 hard cap으로 설명하지 않는다.
+- **검증 oracle**: 호출하지 않았다는 marker/enum 대신 fake provider의 실제 실행 횟수와 durable ledger를 본다. reservation 직전/직후 crash, 동시 launch, terminal 중복·ACK 유실, unknown 전액 차감, 실제 초과 비용, old host workflow 및 status 쓰기 0을 각각 시험한다. 관리형 worker의 실제 쓰기 경계·취소·process ownership은 후속 별도 계약이며 이 admission 구현만으로 완료되지 않는다.
+
+---
+
 ## 17. #409 arm 매핑 (사전등록 초안)
 
 리뷰 결론: N=1 단일 세션 L1은 hash chain·token·reconcile을 쓰지 않는다. 그래서 "L1 = V + ledger gate"를 철회하고 **최소 반증 delta** 두 개로 쪼갠다. 둘 다 Stop hook이 `EVAL-STATUS`를 바꿀 수 없다는 harness 사실(`arm_compare.py:2066-2067`)을 전제로 한다.

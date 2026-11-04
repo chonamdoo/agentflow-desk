@@ -556,6 +556,20 @@ impl State {
             .map(|(_, s)| s)
             .max_by_key(|s| s.last_seq)
         {
+            // A provider retry is another admitted launch, not a bypass
+            // around the immutable allowance. Keep its block replayable.
+            if let Some(inv) = self.active()
+                && let Some(node) = exp.node(&inv.path)
+                && node.kind == Kind::Review
+                && !crate::budget::pending_review(&self.records, &inv.id)
+                && let Err(blocked) = crate::budget::admission(
+                    &self.records,
+                    policy.limits.controller_budget.as_ref(),
+                    node.param_u64("min_approvals").unwrap_or(2).max(2),
+                )
+            {
+                return Next::just(Decision::Blocked(blocked));
+            }
             let retry = &policy.limits.provider_retry;
             let max = self
                 .effective("provider_retry.max", &policy.limits)
@@ -1602,6 +1616,15 @@ impl State {
                 adopted,
                 spec_checked: None,
             };
+        }
+        if !crate::budget::pending_review(&self.records, &inv.id)
+            && let Err(blocked) = crate::budget::admission(
+                &self.records,
+                policy.limits.controller_budget.as_ref(),
+                min,
+            )
+        {
+            return Step::Block(blocked);
         }
         // An unusable verdict is retried once without consuming a round.
         if unavailable >= 2 {

@@ -87,6 +87,8 @@ pub fn next_command(ws: &str, decision: &Decision) -> Option<String> {
         | Decision::Wait {
             on: af_core::WaitOn::RunAborted,
         } => None,
+        Decision::Blocked(Blocked::Budget) => Some(format!("af abort --worktree {ws}")),
+        Decision::Blocked(Blocked::BudgetUnknown) => Some(format!("af continue --worktree {ws}")),
         Decision::Blocked(_)
         | Decision::Wait {
             on: af_core::WaitOn::SpecDeltaPending | af_core::WaitOn::UserDecisionPending,
@@ -198,6 +200,20 @@ fn decision_detail(ws: &str, records: &[Record]) -> Option<String> {
 
 pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
     match decision {
+        Decision::Blocked(Blocked::Budget) => {
+            return Some(format!(
+                "the immutable controller launch allowance cannot admit another batch; \
+                 run `af abort --worktree {ws}`; a new run is a user decision, \
+                 and does not change this run's recorded costs"
+            ));
+        }
+        Decision::Blocked(Blocked::BudgetUnknown) => {
+            return Some(format!(
+                "controller cost has no reservation or usable observation; \
+                 run `af continue --worktree {ws}` to collect genuine observations; \
+                 unknown cost cannot be treated as zero"
+            ));
+        }
         Decision::Wait {
             on: af_core::WaitOn::SpecDeltaPending,
         } => return pending_detail(ws, records),

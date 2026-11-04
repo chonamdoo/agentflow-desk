@@ -1652,6 +1652,9 @@ pub struct CostCall {
     /// (Codex reviewer `tokens used`, §21 2026-10-29).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
+    /// Durable pre-spawn reservation (§16.3); omitted on old calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_usd: Option<f64>,
     pub status: CostStatus,
     #[serde(default)]
     pub attempt: Option<u64>,
