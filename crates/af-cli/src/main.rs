@@ -30,6 +30,7 @@
 mod claim;
 mod compose;
 mod conformance;
+mod cost;
 mod decl;
 mod doctor;
 mod events;
@@ -93,6 +94,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      [--approve <token>] [--clear-stale-lock] \
                      | af continue --command <file|-> | af continue --resolve-command <uuidv7> \
                      | af continue --inspect-action approve|takeover | af continue --command-schema \
+                     | af cost (--run <uuidv7> | --since <UTC timestamp>) [--by kind|attempt|task|node|path|stage|model|composition|strata|run] \
                      | af abort [--run <uuidv7>] \
                      | af verify-done [--run <uuidv7> | --worktree int-<run>] \
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
@@ -200,6 +202,7 @@ enum Command {
     Replay(String),
     ReplayExport(String),
     Export(export::ExportOpts),
+    Cost(cost::Opts),
     Start(Vec<String>),
     Continue(lifecycle::ContinueOpts),
     Decl(decl::DeclCommand),
@@ -310,6 +313,7 @@ fn parse(args: &[String]) -> Option<Command> {
             Some(Command::ReplayExport((*file).to_owned()))
         }
         ["export", rest @ ..] => export::parse(rest).map(Command::Export),
+        ["cost", rest @ ..] => cost::parse(rest).map(Command::Cost),
         ["start", ..] => Some(Command::Start(args[1..].to_vec())),
         ["continue", "--command-schema"] => Some(Command::Schema("command-request")),
         ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
@@ -647,6 +651,7 @@ fn run(command: &Command) -> Outcome {
         Command::Replay(run) => replay(run),
         Command::ReplayExport(file) => export::replay_export(file),
         Command::Export(opts) => export::run(opts),
+        Command::Cost(opts) => cost::run(opts),
         Command::Start(args) => start::run(args).map(|(t, c)| (with_receipt("start", t, c), c)),
         Command::Continue(opts) => {
             lifecycle::continue_cmd(opts).map(|(t, c)| (with_receipt("continue", t, c), c))
