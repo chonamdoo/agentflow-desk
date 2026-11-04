@@ -372,7 +372,10 @@ fn external_managed_registration_is_readonly_and_ignores_mutable_private_git() {
         managed_cwd(&root.join("alias/nested")).unwrap(),
         Some(scope)
     );
-    let other = root.join("ordinary");
+    // The ordinary control must be outside the anchored generation container.
+    // A sibling inside that container is itself an uncertain moved task root.
+    let other = root.with_extension("ordinary");
+    let _ = fs::remove_dir_all(&other);
     fs::create_dir_all(other.join("checkout")).unwrap();
     fs::create_dir(other.join(MANAGED_JOURNAL)).unwrap();
     for name in ["intent.json", "prepared.json", "manifest.json"] {
@@ -401,5 +404,6 @@ fn external_managed_registration_is_readonly_and_ignores_mutable_private_git() {
         original
     );
     drop(journal);
+    fs::remove_dir_all(other).unwrap();
     fs::remove_dir_all(root).unwrap();
 }
