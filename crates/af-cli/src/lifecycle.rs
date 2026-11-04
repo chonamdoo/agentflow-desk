@@ -1000,36 +1000,8 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         .map(|(_, p, _, _)| p.clone())
         .filter(|_| observed.get("ws") == Some(&json!(WsState::Present)));
     let run_root = w.common.join("agent-flow").join("runs").join(&run);
-    // --take-over (U1): the attempt rotation is the single commit point.
-    let mut takeover_line = None;
-    if opts.take_over {
-        // §35 4 (review C1): the previous session's handoff is collected
-        // against its own attempt before the rotation, so a blocking
-        // decision it declared is not lost to a binding mismatch.
-        crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
-        let (task, attempt) = latest_attempt(&wr.records).unwrap_or(("t1".to_owned(), 0));
-        let next = attempt + 1;
-        let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
-        let mut payload = json!({
-            "task": task, "attempt": next, "nonce": nonce, "cause": "takeover",
-            "principal": principal.kind(), "recorded_by": principal::recorded_by_agent(),
-        });
-        if attempt > 0 {
-            payload["supersedes_attempt"] = json!(attempt);
-        }
-        wr.push(rec("attempt.reserved", payload, Some(&task), Some(next)))?;
-        wr.push(rec(
-            "cost.call",
-            start::host_cost_call(next),
-            Some(&task),
-            Some(next),
-        ))?;
-        takeover_line = Some(format!(
-            "{next}:{}",
-            af_core::ledger::sha256_hex(nonce.as_bytes())
-        ));
-    }
-
+    // Collect the existing attempt before approval and any rotation (§35 4):
+    // a refused token must never rotate or execute the next action.
     // The collect half (§16.2 cost confirmation, G-P16 handoff checkpoints).
     crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
     // Reviewer calls whose job died before their result (§14.1, §32.x PR 15).
@@ -1090,11 +1062,38 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             _ => approval_refused = true,
         }
     }
+    // --take-over (U1): the attempt rotation is the single commit point.
+    let mut takeover_line = None;
+    if opts.take_over && !approval_refused {
+        let (task, attempt) = latest_attempt(&wr.records).unwrap_or(("t1".to_owned(), 0));
+        let next = attempt + 1;
+        let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
+        let mut payload = json!({
+            "task": task, "attempt": next, "nonce": nonce, "cause": "takeover",
+            "principal": principal.kind(), "recorded_by": principal::recorded_by_agent(),
+        });
+        if attempt > 0 {
+            payload["supersedes_attempt"] = json!(attempt);
+        }
+        wr.push(rec("attempt.reserved", payload, Some(&task), Some(next)))?;
+        wr.push(rec(
+            "cost.call",
+            start::host_cost_call(next),
+            Some(&task),
+            Some(next),
+        ))?;
+        takeover_line = Some(format!(
+            "{next}:{}",
+            af_core::ledger::sha256_hex(nonce.as_bytes())
+        ));
+        crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
+    }
+
     // The interpreter's effects (§6 continue 전체): edges, the host
     // attempt, render, done — until it needs a verify, a reviewer or a person.
     let root = w.common.join("agent-flow").join("runs").join(&run);
     // A take-over is the attempt rotation only: no advance (§6 U1 "전진 0").
-    let mut driven = if opts.take_over {
+    let mut driven = if opts.take_over || approval_refused {
         crate::interp::Driven::default()
     } else {
         crate::interp::advance(&mut wr, &dir, &root, &run)?
@@ -1118,7 +1117,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             )
     ) || matches!(&decision, Decision::Blocked(Blocked::GraphDeclared { node, key })
         if node == "verify" && key == "error");
-    let job = if reevaluate {
+    let job = if reevaluate && !approval_refused {
         af_core::next::verify_job(&wr.records)
     } else {
         None
@@ -1210,7 +1209,8 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         }
         _ => false,
     };
-    let review_job = if !opts.take_over
+    let review_job = if !approval_refused
+        && !opts.take_over
         && (respawn
             || matches!(
                 &decision,
@@ -1364,7 +1364,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let code = if approval_refused {
         let _ = std::io::Write::write_all(
             &mut std::io::stderr().lock(),
-            b"af: the approval token does not approve the current report or revision cap (refused; nothing recorded)\n",
+            b"af: the approval token does not approve the current report or revision cap (refused; no approval or action applied)\n",
         );
         2
     } else {
