@@ -1,0 +1,196 @@
+//! N1 launch admission (§7.1a); ledger #31/#186 process supervision kept.
+use af_sandbox::supervise::{self, Limits};
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+struct Fixture(PathBuf);
+impl Fixture {
+    fn new() -> Self {
+        let n = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!("af-admission-{}-{n}", std::process::id()));
+        fs::create_dir(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+fn limits() -> Limits {
+    Limits {
+        timeout: Duration::from_secs(3),
+        grace: Duration::from_millis(100),
+        output_limit: 4096,
+    }
+}
+
+#[test]
+fn owner_receipt_is_durable_before_the_workers_first_write() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let owner = f.0.join("owner");
+    let marker = f.0.join("first-write");
+    let mut command = Command::new("/bin/sh");
+    command.current_dir(&f.0).args([
+        "-c",
+        "if test -s owner; then printf owned > first-write; else printf unowned > first-write; fi",
+    ]);
+    let mut wrote_before_owner = false;
+    let outcome = supervise::run_admitted(command, limits(), || Ok(()), &mut |identity| {
+        let pid = identity.pid;
+        let start = identity.start_time;
+        let deadline = Instant::now() + Duration::from_millis(200);
+        while !marker.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wrote_before_owner = marker.exists();
+        let mut out = File::create(&owner).unwrap();
+        writeln!(out, "{pid} {} {pid}", start).unwrap();
+        out.sync_all().unwrap();
+        File::open(&f.0).unwrap().sync_all().unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(outcome.exit_code, Some(0));
+    assert!(
+        !wrote_before_owner,
+        "worker performed its first write before its owner receipt"
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "owned");
+}
+
+#[test]
+fn refusing_ownership_never_executes_the_worker() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let marker = f.0.join("first-write");
+    let mut command = Command::new("/bin/sh");
+    command
+        .current_dir(&f.0)
+        .args(["-c", "printf leaked > first-write"]);
+    let mut identity = None;
+    let result = supervise::run_admitted(command, limits(), || Ok(()), &mut |id| {
+        identity = Some(id);
+        Err(std::io::Error::from_raw_os_error(libc::EIO))
+    })
+    .unwrap();
+    assert_eq!(result.spawn_errno, Some(libc::EIO));
+    assert!(!marker.exists());
+    let id = identity.unwrap();
+    assert!(!supervise::still_running(id.pid, id.start_time));
+}
+
+#[test]
+fn a_panicking_owner_callback_closes_the_gate_without_hanging() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let marker = f.0.join("first-write");
+    let mut command = Command::new("/bin/sh");
+    command
+        .current_dir(&f.0)
+        .args(["-c", "printf leaked > first-write"]);
+    let started = Instant::now();
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = supervise::run_admitted(command, limits(), || Ok(()), &mut |_| {
+            panic!("owner publication panic")
+        });
+    }));
+    assert!(result.is_err());
+    assert!(!marker.exists());
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn controller_death_while_publishing_owner_never_executes_the_worker() {
+    const MODE: &str = "AF_ADMISSION_HELPER_DIRECTORY";
+    if let Some(directory) = std::env::var_os(MODE) {
+        let directory = PathBuf::from(directory);
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(&directory)
+            .args(["-c", "printf leaked > first-write"]);
+        let _ = supervise::run_admitted(command, limits(), || Ok(()), &mut |id| {
+            let mut f = File::create(directory.join("owner-ready.tmp")).unwrap();
+            writeln!(f, "{} {} {}", id.pid, id.start_time, id.pgid).unwrap();
+            f.sync_all().unwrap();
+            fs::rename(
+                directory.join("owner-ready.tmp"),
+                directory.join("owner-ready"),
+            )
+            .unwrap();
+            File::open(&directory).unwrap().sync_all().unwrap();
+            loop {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        panic!("helper must be killed before releasing exec");
+    }
+    let _serial = SERIAL.lock().unwrap();
+    // SAFETY: this test owns its only child. Reparent the waiting worker to
+    // this test process after the simulated controller's SIGKILL.
+    assert_eq!(
+        unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) },
+        0
+    );
+    let f = Fixture::new();
+    struct Reap(std::process::Child);
+    impl Drop for Reap {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut controller = Reap(
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller_death_while_publishing_owner_never_executes_the_worker",
+                "--nocapture",
+            ])
+            .env(MODE, &f.0)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let ready = f.0.join("owner-ready");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !ready.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(ready.exists(), "controller reached ownership publication");
+    let text = fs::read_to_string(&ready).unwrap();
+    let fields: Vec<u64> = text
+        .split_whitespace()
+        .map(|v| v.parse().unwrap())
+        .collect();
+    let pid = u32::try_from(fields[0]).unwrap();
+    let start = fields[1];
+    assert_eq!(fields[0], fields[2]);
+    assert!(supervise::still_running(pid, start));
+    controller.0.kill().unwrap();
+    let status = controller.0.wait().unwrap();
+    use std::os::unix::process::ExitStatusExt;
+    assert_eq!(status.signal(), Some(libc::SIGKILL));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while supervise::still_running(pid, start) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!supervise::still_running(pid, start));
+    // SAFETY: the identified worker is our reparented, exited child.
+    let mut status = 0;
+    assert_eq!(
+        unsafe { libc::waitpid(i32::try_from(pid).unwrap(), &mut status, 0) },
+        i32::try_from(pid).unwrap()
+    );
+    assert!(!f.0.join("first-write").exists());
+}

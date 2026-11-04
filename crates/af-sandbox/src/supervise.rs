@@ -22,6 +22,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -485,15 +486,150 @@ where
 /// [`run`], telling `on_start` the child's `(pid, start_time)` once it runs
 /// (a caller records it so a later process can confirm it is gone).
 pub fn run_observed<F>(
-    mut command: Command,
+    command: Command,
     limits: Limits,
-    mut confine: F,
+    confine: F,
     on_start: &mut dyn FnMut(u32, Option<u64>),
 ) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
+    run_inner(command, limits, confine, on_start, None)
+}
+
+/// An identified child waiting before confinement and exec. Its new session
+/// and process group both have `pid` as their identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_time: u64,
+    pub pgid: u32,
+}
+
+/// Hold the child before exec until `admit` accepts its identity. A managed
+/// caller must durably publish exclusive ownership in that callback. An error,
+/// panic, or loss of the parent closes the gate without running worker code.
+/// This primitive does not publish an ownership receipt itself.
+pub fn run_admitted<F>(
+    command: Command,
+    limits: Limits,
+    confine: F,
+    admit: &mut dyn FnMut(ProcessIdentity) -> io::Result<()>,
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    run_inner(command, limits, confine, &mut |_, _| {}, Some(admit))
+}
+
+type Admission<'a> = &'a mut dyn FnMut(ProcessIdentity) -> io::Result<()>;
+
+// Only async-signal-safe syscalls run on the child side of this handshake.
+fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
+    // SAFETY: these descriptors were allocated before spawn. The parent's
+    // endpoint must not survive in the child: parent death must yield EOF.
+    unsafe { libc::close(parent_fd) };
+    let pid = std::process::id().to_ne_bytes();
+    let mut written = 0;
+    while written < pid.len() {
+        // SAFETY: the remaining initialized bytes are valid for this write.
+        let n = unsafe { libc::write(fd, pid[written..].as_ptr().cast(), pid.len() - written) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        written += usize::try_from(n).unwrap_or(0);
+    }
+    let mut release = 0_u8;
+    loop {
+        // SAFETY: release is a writable byte; the descriptor remains open.
+        let n = unsafe { libc::read(fd, (&raw mut release).cast(), 1) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        return if n == 1 && release == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(libc::ECANCELED))
+        };
+    }
+}
+
+fn spawn_admitted(
+    mut command: Command,
+    channel: UnixStream,
+    admit: Admission<'_>,
+) -> io::Result<std::process::Child> {
+    use std::io::{Read, Write};
+    // Command::spawn waits for exec. Run that wait on a scoped thread so the
+    // controller can publish the child's ownership while exec is still held.
+    std::thread::scope(move |scope| {
+        // A local owner ensures unwinding the callback closes the channel
+        // BEFORE scope joins the blocked spawn thread.
+        let mut channel = channel;
+        let spawn = scope.spawn(move || command.spawn());
+        let accepted = (|| {
+            let mut bytes = [0_u8; 4];
+            channel.read_exact(&mut bytes)?;
+            let pid = u32::from_ne_bytes(bytes);
+            let start_time =
+                start_time_of(pid).ok_or_else(|| io::Error::other("child identity unavailable"))?;
+            let raw_pid = libc::pid_t::try_from(pid)
+                .map_err(|_| io::Error::other("child identity invalid"))?;
+            // SAFETY: read-only process-group observation of the waiting child.
+            if pid == 0 || unsafe { libc::getpgid(raw_pid) } != raw_pid {
+                return Err(io::Error::other("child process group unavailable"));
+            }
+            if interrupted() {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            admit(ProcessIdentity {
+                pid,
+                start_time,
+                pgid: pid,
+            })?;
+            if interrupted() {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            channel.write_all(&[1])
+        })();
+        drop(channel);
+        let spawned = spawn
+            .join()
+            .map_err(|_| io::Error::other("spawn thread failed"))?;
+        accepted?;
+        spawned
+    })
+}
+
+fn run_inner<F>(
+    mut command: Command,
+    limits: Limits,
+    mut confine: F,
+    on_start: &mut dyn FnMut(u32, Option<u64>),
+    admit: Option<Admission<'_>>,
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
     become_subreaper()?;
+    let (parent, child_gate) = if admit.is_some() {
+        let (parent, child) = UnixStream::pair()?;
+        (Some(parent), Some(child))
+    } else {
+        (None, None)
+    };
+    let parent_fd = parent.as_ref().map(AsRawFd::as_raw_fd);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -506,11 +642,19 @@ where
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
+            if let Some(gate) = &child_gate {
+                child_admission(gate.as_raw_fd(), parent_fd.expect("admission endpoint"))?;
+            }
             confine()
         })
     };
 
-    let mut child = match command.spawn() {
+    let spawned = if let Some(admit) = admit {
+        spawn_admitted(command, parent.expect("admission endpoint"), admit)
+    } else {
+        command.spawn()
+    };
+    let mut child = match spawned {
         Ok(child) => child,
         Err(error) => {
             return Ok(Outcome {
