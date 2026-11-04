@@ -76,8 +76,7 @@ fn uuid(text: &str) -> io::Result<[u8; 16]> {
 pub fn current() -> io::Result<BootEpoch> {
     #[cfg(target_os = "linux")]
     {
-        return uuid(&std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?)
-            .map(BootEpoch::Linux);
+        uuid(&std::fs::read_to_string("/proc/sys/kernel/random/boot_id")?).map(BootEpoch::Linux)
     }
     #[cfg(target_os = "macos")]
     {
@@ -102,7 +101,7 @@ pub fn current() -> io::Result<BootEpoch> {
         let value = bytes[..length]
             .strip_suffix(&[0])
             .unwrap_or(&bytes[..length]);
-        return uuid(std::str::from_utf8(value).map_err(|_| invalid())?).map(BootEpoch::Darwin);
+        uuid(std::str::from_utf8(value).map_err(|_| invalid())?).map(BootEpoch::Darwin)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
