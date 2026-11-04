@@ -126,7 +126,7 @@ pub fn init_script_name(path: &str) -> Option<&str> {
 }
 
 /// `provision.gradle: {ro_dep_cache?, wrapper_dists?, init_scripts?,
-/// read_dirs?}` — the JVM stack declaration (§32.x feat/1a-jvm-android-verify,
+/// read_dirs?, prefetch?}` — the JVM stack declaration (§32.x feat/1a-jvm-android-verify,
 /// feat/1a-gradle-home-provision, feat/1b-stack-verify).
 fn gradle(cx: &Cx, node: &Node, path: &str) -> R<()> {
     const PATH_RULE: &str = "must be an absolute path or ~/<path> without . or .. components";
@@ -134,8 +134,18 @@ fn gradle(cx: &Cx, node: &Node, path: &str) -> R<()> {
         cx,
         node,
         path,
-        &["ro_dep_cache", "wrapper_dists", "init_scripts", "read_dirs"],
+        &[
+            "ro_dep_cache",
+            "wrapper_dists",
+            "init_scripts",
+            "read_dirs",
+            "prefetch",
+        ],
     )?;
+    // §32.x feat/1b-gradle-prefetch: the base-commit dependency prefetch, a boolean.
+    if let Some(v) = o.get("prefetch") {
+        boolean(cx, v, &o.at("prefetch"))?;
+    }
     for key in ["ro_dep_cache", "wrapper_dists"] {
         if let Some(v) = o.get(key) {
             let at = o.at(key);

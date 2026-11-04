@@ -479,6 +479,8 @@ struct GradleDecl {
     /// `read_dirs[]`: declared read-only JVM directories (`~/.m2/repository`,
     /// §32.x feat/1b-stack-verify).
     read_dirs: Vec<String>,
+    /// `prefetch: true` (§32.x feat/1b-gradle-prefetch, #103 안 A2).
+    prefetch: bool,
 }
 
 fn pinned_stacks(records: &[Record]) -> Vec<StackPin> {
@@ -604,6 +606,7 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
                 wrapper_dists: path("wrapper_dists"),
                 init_scripts,
                 read_dirs: strings(&g.get("read_dirs").cloned().unwrap_or(Value::Null)),
+                prefetch: g.get("prefetch").and_then(Value::as_bool) == Some(true),
             })
         }
     };
@@ -1557,6 +1560,74 @@ fn jvm_setup(
     })
 }
 
+/// The base-commit dependency prefetch (§32.x feat/1b-gradle-prefetch, #103
+/// 안 A2): the run's base commit — the tree the user started from, never
+/// the agent's — is extracted under the scratch, and each `gradlew` gate of
+/// the stack runs there once with the provisioning network (inherited), the
+/// gates' env and read set and its own build directory, filling the run
+/// Gradle home's cache. Its exit codes are recorded, never judged; a
+/// prefetch that cannot run leaves the gates as they are (`not_run`).
+fn gradle_prefetch(
+    job: &Job<'_>,
+    sb: &Sandbox<'_>,
+    layout: &Layout,
+    stack: &StackProfile,
+    env: &[(String, String)],
+    read_dirs: &[PathBuf],
+) -> Value {
+    let Some(base) = job.base.as_deref() else {
+        return json!({"result": "not_run", "base": null, "reason": "no_base"});
+    };
+    let marker = layout.cache.join(format!("gradle-prefetch.{base}.done"));
+    if fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
+        return json!({"result": "cached", "base": base});
+    }
+    let mut at = layout.clone();
+    at.checkout = layout.scratch.join("prefetch-checkout");
+    at.ctl = layout.scratch.join("prefetch-ctl");
+    if let Err(e) = materialize(job.ctl, job.common, &at, base) {
+        return json!({"result": "not_run", "base": base, "reason": "base_unavailable", "detail": e});
+    }
+    let root = at.checkout.join(&stack.pin.root);
+    let build = layout.scratch.join("prefetch-build");
+    let _ = fs::create_dir_all(&build);
+    let mut env = env.to_vec();
+    venv::put(&mut env, "AF_VERIFY_GRADLE_BUILD_DIR", path_str(&build));
+    let mut gates = Vec::new();
+    for g in &stack.gates {
+        let Some(first) = g.argv.first() else {
+            continue;
+        };
+        let program = root.join(first);
+        let inside = fs::canonicalize(&program)
+            .ok()
+            .zip(fs::canonicalize(&at.checkout).ok())
+            .is_some_and(|(p, top)| p.starts_with(&top) && p.is_file());
+        if Path::new(first).file_name().and_then(|n| n.to_str()) != Some("gradlew") || !inside {
+            continue;
+        }
+        let argv: Vec<OsString> = std::iter::once(program.into_os_string())
+            .chain(g.argv.iter().skip(1).map(OsString::from))
+            .collect();
+        match sb.run(&argv, &root, env.clone(), read_dirs.to_vec(), g.timeout_s) {
+            Exec::Ran(o) => gates.push(json!({"id": g.id, "exit_code": o.exit_code,
+                                              "timed_out": o.timed_out})),
+            Exec::Unavailable(reason) => {
+                let _ = remove_tree(&at.checkout);
+                return json!({"result": "not_run", "base": base, "reason": reason});
+            }
+        }
+    }
+    let _ = remove_tree(&at.checkout);
+    let _ = remove_tree(&at.ctl);
+    let _ = remove_tree(&build);
+    if gates.is_empty() {
+        return json!({"result": "not_run", "base": base, "reason": "no_gradlew_gate"});
+    }
+    let _ = fs::write(&marker, b"");
+    json!({"result": "ran", "base": base, "gates": gates})
+}
+
 /// Build-tool credential files a declared read directory may not hold
 /// directly (§32.x feat/1b-stack-verify: `~/.m2` → declare `~/.m2/repository`).
 const CREDENTIAL_FILES: [&str; 3] = ["settings.xml", "settings-security.xml", "gradle.properties"];
@@ -1998,6 +2069,9 @@ struct Job<'a> {
     /// `run.created.verify_network: none_enforced` (§32.x
     /// feat/1b-network-gates).
     enforced: bool,
+    /// The run's `integration_base_oid` (the Gradle prefetch tree, §32.x
+    /// feat/1b-gradle-prefetch).
+    base: Option<String>,
 }
 
 /// A verify result that never reached the gates, for one stack.
@@ -2218,6 +2292,17 @@ fn run_stack(
         let (out, failed) = host_probes(&sb, stack, &prov, job.tools, &base_env, &read_dirs);
         probes = out;
         toolchain_unreadable = failed;
+    }
+    // §32.x feat/1b-gradle-prefetch (#103 안 A2): fill the run Gradle home
+    // from the run's base commit once, before the gates.
+    if let Some(decl) = &stack.gradle
+        && decl.prefetch
+        && prov.ok
+        && !toolchain_unreadable
+        && prov.receipt.get("gradle").is_some()
+    {
+        prov.receipt["gradle"]["prefetch"] =
+            gradle_prefetch(job, &sb, &layout, stack, &base_env, &read_dirs);
     }
     // The verify-time isolation probe (§32.x feat/1b-network-gates): once
     // per stack of a `none_enforced` run that has a `none` gate.
@@ -2667,6 +2752,7 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         inherited_path: &inherited_path,
         ro_refuse,
         enforced: none_enforced(&read_locked(cx.dir, cx.run)?),
+        base: base_oid(&read_locked(cx.dir, cx.run)?),
     };
     // Provisioning groups (§32.x feat/1b-stack-verify): the stacks of one
     // `provision_root`, in the order of their first member.

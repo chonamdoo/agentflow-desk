@@ -1652,6 +1652,25 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
 - **넘긴 것**: 자격 증명이 필요한 미러(비밀이 든 init script는 거부; `gradle.properties`·env 전달은 별도 설계), 배포본 내용 digest 관측(디렉터리 pin처럼 경로만), `distributionBase=PROJECT`·상대 `distributionUrl` 검사, test-results JUnit 수집·다른 toolchain probe·`~/.m2`(앞 절 그대로).
 - **guard**: `test_declared_wrapper_dists_are_mirrored_read_only_into_the_run_gradle_home`, `test_a_wrapper_distribution_the_declaration_lacks_is_unavailable_not_fail`, `test_init_scripts_are_pinned_at_start_and_copied_byte_exact_into_each_verify`, `test_a_changed_init_script_bundle_copy_is_never_run`, `test_start_refuses_an_init_script_it_cannot_pin`, `test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path`(키 확장), opt-in `test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile`(이제 선언된 provisioning만 — 테스트의 배포본 seed 없음, 빌드는 `mavenCentral()`, 미러는 사용자 init script).
 
+### 32.x — `feat/1b-gradle-prefetch` 구현 확정 (#103 안 A2, 2026-11-04)
+
+- **문제(#103 실측)**: `none_enforced` run의 gate는 네트워크 없이 돈다. 의존성이 RO 캐시(`ro_dep_cache`)에 없으면 gate는 exit ≠ 0, 즉 `fail` → rework다. 코드 실패와 exit code로 구별되지 않고, 출력 문구 재분류는 위장 가능해서 쓰지 않는다(§13).
+- **왜 A가 아니라 A2인가**: Gradle은 build script·plugin을 실행하지 않고는 의존성을 해석할 수 없다. 대상 sha(에이전트 commit)에서 prefetch를 돌리면 **에이전트가 쓴 build 코드가 네트워크와 함께 실행된다.** `npm ci --ignore-scripts`가 막은 경로(의존 코드 + 네트워크, 1297행)를 여는 것이다. 그래서 prefetch는 **run의 `integration_base_oid`**, 즉 사용자가 `start`한 commit에서만 돈다. 그 commit의 build 코드는 사용자가 이미 자기 기계에서 네트워크와 함께 돌리는 코드다.
+- **선언**: `provision.gradle.prefetch: true|false`(기본 false, 닫힌 mapping 키·boolean).
+- **동작**: 스택 verify의 JVM provisioning(java probe 통과) 뒤, gate 전에 1회 실행한다.
+  1. run 범위 Gradle 홈 캐시(`<run cache>/stack/<id>/gradle-home`, gate와 같은 `GRADLE_USER_HOME`)에 표지 `gradle-prefetch.<base_oid>.done`이 있으면 다시 돌지 않는다(`cached`).
+  2. 없으면 base commit을 scratch 아래 별도 checkout(`scratch/prefetch-checkout`, 같은 private git 방식)에 추출한다.
+  3. 스택 gate 중 argv[0]이 그 checkout 안의 `gradlew`인 것만 같은 인자·같은 env·같은 읽기 집합으로 실행한다. 네트워크는 provisioning과 같이 **상속**이다. build 디렉터리는 gate와 분리한다(`scratch/prefetch-build`).
+  4. **exit code는 판정에 쓰지 않는다.** base의 테스트가 실패해도 의존성은 받아졌다. 기록하고 버린다.
+  5. 끝나면 표지를 쓰고 prefetch checkout을 지운다.
+- **기록**: verify receipt `provisioning.gradle.prefetch{result: ran|cached|not_run, base, gates[{id, exit_code, timed_out}], reason?}`. ledger 레코드 타입·Decision은 바꾸지 않는다. prefetch가 돌지 못해도(base 없음·sandbox 불가·gradlew 아님) provisioning 실패가 아니다(`not_run` + reason). gate는 지금처럼 돈다.
+- **덮는 범위와 남는 것**:
+  - base에 있는 의존성은 run 캐시로 들어와 gate가 오프라인으로 해석한다. #103 lumi-app의 `lint-gradle` 사례가 여기에 해당한다.
+  - **에이전트가 새로 추가한 의존성은 여전히 오프라인 `fail`이다.** base에 없기 때문이고, `W-GRADLE-OFFLINE`이 계속 알린다. 이것을 덮으려면 에이전트 코드 + 네트워크가 필요하므로 하지 않는다.
+  - Robolectric 런타임 fetch는 prefetch로 덮이지 않는다. 테스트 JVM이 `user.home`의 `~/.m2`에 lock을 쓰기 때문이다(#103 조치 그대로).
+  - proxy만 있는 네트워크(env allowlist가 `HTTPS_PROXY`·JVM proxy 속성을 넘기지 않음)에서는 prefetch도 내려받지 못한다. provisioning proxy 전달은 기존 유예 항목 그대로이고, 직접 인터넷(사용자 Mac)에서는 해당 없다.
+- **guard**: `tests/test_verify_jvm.py::test_gradle_prefetch_fills_the_run_cache_from_the_base_commit_once` · `test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path`(`prefetch` 키). 원장 #286 — 유지(verify 환경은 대상 sha에서 만든다; prefetch는 캐시만 채우고 gate·판정 입력은 대상 sha 그대로).
+
 ### 32.x — `feat/1a-guard-coherence` 구현 확정
 
 1a 종료 조건 (1)·(2) 감사(main `c1cdf10`, 2026-10-29)가 찾은 공백을 다음으로 닫는다(번호는 머지 순서에 맞춰 조정).
