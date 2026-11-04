@@ -211,3 +211,19 @@ def test_unanchored_managed_name_keeps_ordinary_dispatch(af_bin: Path, tmp_path:
     # A genuine installed caller must not mistake the ordinary name for a task.
     result = ih.run(ih.installed_binary(controller), "status", cwd=checkout, home=home)
     assert "managed_task_workspace" not in result.stderr, result.stderr
+
+
+@pytest.mark.parametrize("external_change", ["moved_out", "removed_journal"])
+def test_external_loss_of_sibling_registration_is_a_documented_discovery_limit(af_bin: Path, tmp_path: Path, external_change: str):
+    home, controller, checkout = _fixture(af_bin, tmp_path)
+    journal = _register(controller, checkout)
+    if external_change == "moved_out":
+        destination = tmp_path / "outside-container"
+        destination.mkdir()
+        checkout.rename(destination / "checkout")
+        checkout = destination / "checkout"
+    else:
+        journal.rename(journal.with_name("externally-removed-registration"))
+    result = ih.run(af_bin, "status", cwd=checkout, home=home)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (checkout / "status").is_file(), "external discovery loss retains ordinary relay; not a worker-granted operation"

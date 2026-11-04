@@ -146,22 +146,27 @@ impl Journal {
             Err(error) => return Err(error.into()),
         };
         regular_owned(&fd)?;
-        let before = rf::fstat(&fd)?;
+        let mut before = rf::fstat(&fd)?;
         if before.st_nlink != 1 {
-            // A crash may leave the atomic publication staging link. Accept
-            // exactly that sibling, never an unexplained external hardlink.
-            let own_staging = before.st_nlink == 2
-                && self.dir.names(4096)?.iter().any(|entry| {
-                    entry.starts_with(".stage-")
-                        && rf::statat(&self.dir.fd, entry, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
-                            |s| {
-                                (s.st_dev, s.st_ino, s.st_mode)
-                                    == (before.st_dev, before.st_ino, before.st_mode)
-                            },
-                        )
-                });
-            if !own_staging {
-                return Err(invalid("allocation record has foreign links"));
+            // Under the exclusive lease, finish the exact crash-left atomic
+            // publication. Unknown external hardlinks remain a refusal.
+            let staging = self.dir.names(4096)?.into_iter().find(|entry| {
+                entry.starts_with(".stage-")
+                    && rf::statat(&self.dir.fd, entry, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|s| {
+                        (s.st_dev, s.st_ino, s.st_mode)
+                            == (before.st_dev, before.st_ino, before.st_mode)
+                    })
+            });
+            match (before.st_nlink, staging) {
+                (2, Some(staging)) => {
+                    rf::unlinkat(&self.dir.fd, staging, AtFlags::empty())?;
+                    rf::fsync(&self.dir.fd)?;
+                    before = rf::fstat(&fd)?;
+                    if before.st_nlink != 1 {
+                        return Err(invalid("allocation staging link did not converge"));
+                    }
+                }
+                _ => return Err(invalid("allocation record has foreign links")),
             }
         }
         let mut input = File::from(fd);
@@ -454,6 +459,21 @@ impl Journal {
     ) -> io::Result<LaunchClaim> {
         validate_owner(&owner)?;
         let prepared = self.launch_prepared(intent, allocation)?;
+        if self.dir.path != intent.request.parent.join(MANAGED_JOURNAL)
+            || intent.request.name != "checkout"
+        {
+            return Err(invalid(
+                "launch requires the canonical managed registration layout",
+            ));
+        }
+        let scope = managed_cwd(&allocation.path)?
+            .ok_or_else(|| invalid("launch allocation is not externally registered"))?;
+        if scope.checkout != allocation.path
+            || scope.controller != allocation.controller_path
+            || scope.generation != intent.request.generation
+        {
+            return Err(invalid("launch registration differs from its allocation"));
+        }
         if let Some(existing) = self.launch_owner(intent, allocation)? {
             return Ok(LaunchClaim::Existing(existing));
         }
@@ -508,17 +528,40 @@ pub fn managed_cwd(cwd: &Path) -> io::Result<Option<ManagedCwd>> {
             Err(error) => return Err(error),
             Ok(_) => {}
         }
-        let parent = Dir::open(parent_path)?;
-        let journal = Dir::open(&journal_path)?;
+        // An ordinary entry with this name is not authority. Establish an
+        // external identity/path anchor before damage can close dispatch.
+        let (Ok(parent), Ok(journal)) = (Dir::open(parent_path), Dir::open(&journal_path)) else {
+            continue;
+        };
+        let parent_id = identity(&parent.fd)?;
+        let journal_id = identity(&journal.fd)?;
+        let anchored = ["intent.json", "prepared.json", "manifest.json"]
+            .iter()
+            .any(|name| {
+                let Ok(bytes) = read_registration(&journal, name) else {
+                    return false;
+                };
+                let intent = if *name == "intent.json" {
+                    serde_json::from_slice::<Intent>(&bytes).ok()
+                } else {
+                    serde_json::from_slice::<Prepared>(&bytes)
+                        .ok()
+                        .map(|p| p.intent)
+                };
+                intent.is_some_and(|intent| {
+                    intent.parent == parent_id
+                        || intent.journal == journal_id
+                        || intent.request.parent == parent_path
+                })
+            });
+        if !anchored {
+            continue;
+        }
         let manifest = read_registration(&journal, "manifest.json")?;
         let prepared: Prepared = serde_json::from_slice(&manifest)
             .map_err(|_| invalid("managed registration is corrupt"))?;
-        // An exact copied JSON record cannot register a different container.
-        // A match pins an external, non-worker-writable publication context.
-        if prepared.intent.parent != identity(&parent.fd)?
-            || prepared.intent.journal != identity(&journal.fd)?
-        {
-            continue;
+        if prepared.intent.parent != parent_id || prepared.intent.journal != journal_id {
+            return Err(invalid("anchored managed registration identity changed"));
         }
         let request = &prepared.intent.request;
         let allocation = &prepared.allocation;

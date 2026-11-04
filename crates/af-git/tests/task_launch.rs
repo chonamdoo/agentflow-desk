@@ -520,3 +520,38 @@ fn own_crash_left_manifest_stage_is_cleaned_before_launch_registration() {
     drop(journal);
     fs::remove_dir_all(root).unwrap();
 }
+
+/// Explicit native CLI composition check, separate from the ordinary library
+/// suite. Requires the copied candidate binary, never a PATH/provider lookup.
+#[test]
+#[ignore = "requires AF_MANAGED_TEST_BIN pointing to the candidate af binary"]
+fn admitted_registered_child_observes_controller_entry_refusal() {
+    let _serial = SERIAL.lock().unwrap();
+    let binary =
+        PathBuf::from(std::env::var_os("AF_MANAGED_TEST_BIN").expect("explicit candidate binary"));
+    assert!(binary.is_absolute() && binary.is_file());
+    let (root, journal, intent, allocation) = setup();
+    journal.publish(&intent, &allocation).unwrap();
+    let mut command = Command::new(binary);
+    command.current_dir(&allocation.path).arg("status");
+    let result = supervise::run_admitted(command, limits(), || Ok(()), &mut |id| match journal
+        .claim_launch(&intent, &allocation, owner(id))?
+    {
+        LaunchClaim::Granted => Ok(()),
+        LaunchClaim::Existing(_) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "existing owner",
+        )),
+    })
+    .unwrap();
+    assert_eq!(result.exit_code, Some(2), "{result:?}");
+    assert!(String::from_utf8_lossy(&result.stderr).contains("managed_task_workspace"));
+    assert!(
+        journal
+            .launch_owner(&intent, &allocation)
+            .unwrap()
+            .is_some()
+    );
+    drop(journal);
+    fs::remove_dir_all(root).unwrap();
+}
