@@ -280,6 +280,8 @@ stateDiagram-v2
 
 ---
 
+**SPEC 수정과 bundle 변경의 복구 구분(#98 B1)**: reviewer의 request-changes 뒤 요구 명세 수정은 기존 SPEC delta 관측→사용자 confirm→rev+1→재계획→verify/review로 같은 run을 완료한다. confirm하지 않은 delta는 DONE이나 추가 review를 허가하지 않는다. 반면 profile gate·composition·skill·template 선언 변경은 현재 run의 bundle을 다시 pin하지 않고 다음 `start`에만 적용한다. pin된 사본의 부재·불일치는 `bundle_invalid`이며 다른 정의 승인으로 통과하지 않는다. `status`로 사유를 보고 `continue`로 원래 pin을 재관측할 수 있지만, 새 선언을 기존 run의 복구로 취급하지 않는다. 원래 pin으로 계속할 수 없어 새 정의를 택하는 사용자는 자기 run을 `abort`한 뒤 새 `start`를 선택할 수 있다. 이는 자동 폐기나 새 abort-only 범주가 아니며, `.agent-flow/`·runtime·Git private 파일의 수동 편집/삭제를 복구 절차로 요구하지 않는다. 새 run은 별도 pin·예산·verify/review를 쓰므로 이전 run의 모델 비용·작업을 되돌려 받거나 기존 evidence를 새 SHA의 완료 증거로 재사용하지 않는다. 기존 이력·작업은 보존하고 새 run으로 옮길 변경은 사용자의 정상 Git 동작으로 선택한다.
+
 ## 7. Workspace plane
 
 ### 7.1 배치
