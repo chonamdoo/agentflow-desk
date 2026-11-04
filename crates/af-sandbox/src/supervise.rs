@@ -21,7 +21,7 @@
 //! truncation flag never changes the exit status or `timed_out`.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
@@ -524,6 +524,25 @@ where
 
 type Admission<'a> = &'a mut dyn FnMut(ProcessIdentity) -> io::Result<()>;
 
+fn above_stdio(channel: UnixStream) -> io::Result<UnixStream> {
+    if channel.as_raw_fd() > libc::STDERR_FILENO {
+        return Ok(channel);
+    }
+    loop {
+        // SAFETY: duplicate an owned, open descriptor before any fork. The
+        // new descriptor belongs to the returned stream and is close-on-exec.
+        let fd = unsafe { libc::fcntl(channel.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd >= 0 {
+            // SAFETY: successful fcntl returned a new exclusively owned fd.
+            return Ok(unsafe { UnixStream::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
 // Only async-signal-safe syscalls run on the child side of this handshake.
 fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
     // SAFETY: these descriptors were allocated before spawn. The parent's
@@ -625,6 +644,10 @@ where
     become_subreaper()?;
     let (parent, child_gate) = if admit.is_some() {
         let (parent, child) = UnixStream::pair()?;
+        // Command installs its standard streams before pre_exec. Endpoints
+        // allocated as 0/1/2 would be replaced, so pin both above stdio.
+        let parent = above_stdio(parent)?;
+        let child = above_stdio(child)?;
         (Some(parent), Some(child))
     } else {
         (None, None)

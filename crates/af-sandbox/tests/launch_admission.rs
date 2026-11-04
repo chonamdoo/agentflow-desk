@@ -194,3 +194,47 @@ fn controller_death_while_publishing_owner_never_executes_the_worker() {
     );
     assert!(!f.0.join("first-write").exists());
 }
+
+#[test]
+fn closed_standard_descriptors_do_not_replace_the_admission_channel() {
+    const MODE: &str = "AF_ADMISSION_CLOSED_STDIO_ROOT";
+    if let Some(root) = std::env::var_os(MODE) {
+        let root = PathBuf::from(root);
+        // SAFETY: isolated helper owns these descriptors; the parent test's
+        // standard streams remain open. Exercise actual Command redirection.
+        for fd in 0..=2 {
+            unsafe { libc::close(fd) };
+        }
+        let mut command = Command::new("/bin/sh");
+        command.current_dir(&root).args([
+            "-c",
+            "if test -s owner; then printf owned > first-write; else printf unowned > first-write; fi",
+        ]);
+        let result = supervise::run_admitted(command, limits(), || Ok(()), &mut |id| {
+            fs::write(
+                root.join("owner"),
+                format!("{} {} {}", id.pid, id.start_time, id.pgid),
+            )
+        });
+        let good = result.is_ok_and(|outcome| outcome.exit_code == Some(0))
+            && fs::read(root.join("first-write")).is_ok_and(|s| s == b"owned");
+        std::process::exit(if good { 91 } else { 92 });
+    }
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "closed_standard_descriptors_do_not_replace_the_admission_channel",
+            "--nocapture",
+        ])
+        .env(MODE, &f.0)
+        .status()
+        .unwrap();
+    assert_eq!(
+        status.code(),
+        Some(91),
+        "held worker must receive admission with closed stdio"
+    );
+    assert_eq!(fs::read(f.0.join("first-write")).unwrap(), b"owned");
+}
