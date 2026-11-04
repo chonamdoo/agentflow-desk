@@ -151,7 +151,8 @@ def test_budget_enforcement_limits_are_explicit_and_absent_by_default(af_bin, tm
     assert "controller_launch_admission" not in out.stdout
 
 
-def test_unconfirmed_survivor_preserves_pid_receipts_for_supported_recovery(af_bin, tmp_path):
+@pytest.mark.parametrize("exit_command", ["continue", "abort"])
+def test_unconfirmed_survivor_preserves_pid_receipts_for_supported_recovery(af_bin, tmp_path, exit_command):
     rp, body = real_run(af_bin, tmp_path)
     proc = spawn(rp, body, rh.config(tmp_path, {"*": {"sleep": 60}}))
     survivor = None
@@ -163,13 +164,18 @@ def test_unconfirmed_survivor_preserves_pid_receipts_for_supported_recovery(af_b
         receipts = list(sh.state_root(rp).rglob("reviewer-claude"))
         assert receipts
         original = [(p, p.read_bytes()) for p in receipts]
-        out = vh.cont(rp, body, extra_env={"AF_TEST_BUDGET_STOP_FAIL": "1"})
+        out = sh.af(rp, exit_command, "--run", body["run"], extra_env={"AF_TEST_BUDGET_STOP_FAIL": "1"})
         assert out.returncode == 2 and "PID receipts preserved" in out.stderr
+        if exit_command == "abort":
+            assert "abort" in out.stderr and "continue" not in out.stderr
         assert alive(survivor)
         assert all(p.read_bytes() == b for p, b in original)
         assert len(reviewer_costs(rp, body)) == 2
-        out = vh.cont(rp, body)
-        assert vh.decision(out) == {"decision": "blocked", "reason": "budget"}
+        out = sh.af(rp, exit_command, "--run", body["run"])
+        if exit_command == "continue":
+            assert vh.decision(out) == {"decision": "blocked", "reason": "budget"}
+        else:
+            assert out.returncode == 0, (out.stdout, out.stderr)
         assert not alive(survivor)
     finally:
         stop(proc)
@@ -259,16 +265,16 @@ def test_cost_recovery_requires_the_same_call_to_have_no_provider_error(af_bin, 
         assert body == {"decision": "review"}
 
 
-@pytest.mark.parametrize("conflict", [None, "missing", "kind", "task", "attempt"])
+@pytest.mark.parametrize("conflict", [None, "missing", "kind", "task", "attempt", "off"])
 def test_late_outage_is_bound_to_its_explicit_call_not_the_current_invocation(af_bin, tmp_path, conflict):
     import ledger_fixture as lf
     from test_budget_admission import at_review, cost, final
-    pre = cost("late", status="incomplete", reserved=0.5)
+    pre = cost("late", status="incomplete", reserved=None if conflict == "off" else 0.5)
     pre.update(task="owner-task", attempt=1)
     prefix = [pre, lf.node_entered("i6", "work", "agent_step", task="t1")]
     terminal = cost("late", usd=0.1)
     terminal.update(task="owner-task", attempt=1)
-    baseline = final(at_review(af_bin, tmp_path / "baseline", [*prefix, terminal], total=10))
+    baseline = final(at_review(af_bin, tmp_path / "baseline", [*prefix, terminal], total=None if conflict == "off" else 10))
     error = lf.provider_error("late", "rate_limit", kind="reviewer", task="owner-task", attempt=1)
     if conflict == "missing":
         error.update(task=None, attempt=None)
@@ -278,8 +284,54 @@ def test_late_outage_is_bound_to_its_explicit_call_not_the_current_invocation(af
         error["task"] = "different-task"
     elif conflict == "attempt":
         error["attempt"] = 2
-    late = final(at_review(af_bin, tmp_path / "late", [*prefix, error, terminal], total=10))
-    if conflict in {"kind", "task", "attempt"}:
+    late = final(at_review(af_bin, tmp_path / "late", [*prefix, error, terminal], total=None if conflict == "off" else 10))
+    if conflict in {"kind", "task", "attempt", "off"}:
         assert late["reason"] == "provider_unavailable"  # incompatible facts cannot lend an owner
     else:
         assert late == baseline  # old invocation's failure cannot block a new work invocation
+
+
+def test_default_off_resultless_usage_keeps_legacy_unknown_and_outage(af_bin, tmp_path):
+    rp, body = real_run(af_bin, tmp_path, total=None, retry_backoff=0)
+    error = {"usd": 0, "exit": 1, "envelope": {"subtype": "error_during_execution", "is_error": True, "error_status": 429}}
+    first = vh.cont(rp, body, extra_env=rh.config(tmp_path, {"claude": error, "codex": {"stderr": "no usage\n"}}, "off-first.json"))
+    assert vh.decision(first)["reason"] == "provider_unavailable"
+    raw = json.dumps({"type": "result", "subtype": "error_during_execution", "is_error": True, "total_cost_usd": 0.2}).encode()
+    out = vh.cont(rp, body, extra_env=rh.config(tmp_path, {"claude": {"stdout_b64": base64.b64encode(raw).decode(), "plain": True},
+                                                       "codex": {"stderr": "no usage\n"}}, "off-next.json"))
+    calls = reviewer_costs(rp, body)
+    pre = [c for c in calls if c["status"] == "incomplete"]
+    assert len(pre) == 4
+    result = next(c for c in reversed(calls) if c["call_id"] == pre[2]["call_id"])
+    assert result["status"] == "unobserved" and result["usd"] is None
+    assert result["model_observed"] is None and result["input_tokens"] is None
+    assert vh.decision(out)["reason"] == "provider_unavailable", (out.stdout, out.stderr)
+
+
+@pytest.mark.parametrize("backoff", [0, 60])
+def test_fresh_outage_gate_honors_backoff_after_the_outer_snapshot(af_bin, tmp_path, backoff):
+    rp, body = real_run(af_bin, tmp_path, total=10, retry_backoff=backoff)
+    error = {"usd": 0, "exit": 1, "envelope": {"subtype": "error_during_execution", "is_error": True, "error_status": 429}}
+    first = spawn(rp, body, {**rh.config(tmp_path, {"claude": error, "codex": {"sleep": 3}}),
+                            "AF_TEST_BUDGET_PAUSE": "after_review_return"})
+    second = None
+    try:
+        assert until(lambda: bool(rh.launches(rp)))
+        second = spawn(rp, body, {"AF_TEST_BUDGET_PAUSE": "before_review_lock"})
+        stopped(second)
+        stopped(first)
+        before = reviewer_costs(rp, body)
+        os.kill(second.pid, signal.SIGCONT)
+        out, err = second.communicate(timeout=30)
+        report = json.loads(out.splitlines()[0])
+        if backoff:
+            assert reviewer_costs(rp, body) == before
+            assert report["observed"]["review"] == "not_launched"
+            assert report["decision"]["reason"] == "provider_unavailable"
+        else:
+            assert len(reviewer_costs(rp, body)) == len(before) + 4
+            assert report["observed"]["review"] == "ran"
+    finally:
+        if second is not None:
+            stop(second)
+        stop(first)

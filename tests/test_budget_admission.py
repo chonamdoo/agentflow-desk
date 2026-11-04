@@ -20,7 +20,7 @@ def cost(name, *, usd=None, reserved=None, status="observed", kind="reviewer", i
 
 def at_review(af_bin, tmp_path, calls=(), *, total=1.0, each=0.4):
     repo = gh.repo(af_bin, tmp_path)
-    rows = lf.base_run(controller_budget={"run_usd": total, "call_usd": each})
+    rows = lf.base_run(**({"controller_budget": {"run_usd": total, "call_usd": each}} if total is not None else {}))
     rows += [gh.tree(lf.SHA_B), lf.edge_taken("i3", "exited", "verify", "i4"), gh.verify(lf.SHA_B),
              lf.edge_taken("i4", "green", "review", "i5"), *calls]
     return gh.Run(af_bin, repo, 1, rows)
@@ -107,10 +107,10 @@ def real_run(af_bin, tmp_path, *, total=1.0, retry_backoff=None):
     import verify_helpers as vh
     paths = rh.write_fixture(tmp_path)
     rp = sh.setup(af_bin, tmp_path, install_args=rh.install_args(paths))
-    sh.team(rp, f"schema: 1\nprofile: generic\npolicy_envelope:\n  controller_budget:\n    run_usd: {total}\n    call_usd: 0.5\n")
+    policy = "" if total is None else f"  controller_budget:\n    run_usd: {total}\n    call_usd: 0.5\n"
     if retry_backoff is not None:
-        path = rp.leader / ".agent-flow" / "team.yaml"
-        sh.team(rp, path.read_text() + f"  provider_retry:\n    max: 3\n    backoff_s: [{retry_backoff}]\n")
+        policy += f"  provider_retry:\n    max: 3\n    backoff_s: [{retry_backoff}]\n"
+    sh.team(rp, "schema: 1\nprofile: generic\n" + ("policy_envelope:\n" + policy if policy else ""))
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
     sh.to_work(rp, body["run"], ws=sh.ws_of(body))
     vh.work(rp, body, {"flag.txt": "budget test\n"})
