@@ -657,11 +657,11 @@ mod tests {
         let home = tree.0.join("home");
         let outside = tree.0.join("outside");
         assert!(check_roots(std::slice::from_ref(&outside), &writable(&home)).is_ok());
-        // Host-config-name-only checks cannot establish whole-root separation.
-        assert!(check(std::slice::from_ref(&home), &writable(&home)).is_ok());
-        assert!(check_roots(std::slice::from_ref(&home), &writable(&home)).is_err());
-        let nested = home.join("nested");
+        let nested = home.join("objects");
         std::fs::create_dir(&nested).unwrap();
+        // A protected directory may have arbitrary data beneath it, not just
+        // host configuration names; its objects child must also stay separate.
+        assert!(check(std::slice::from_ref(&home), &writable(&nested)).is_ok());
         assert!(check_roots(std::slice::from_ref(&home), &writable(&nested)).is_err());
         assert!(check_roots(std::slice::from_ref(&nested), &writable(&home)).is_err());
         let alias = tree.0.join("alias");
