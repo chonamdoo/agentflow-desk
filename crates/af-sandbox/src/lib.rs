@@ -16,6 +16,7 @@
 //! and abstract sockets); see [`backend`] for what it does not mediate.
 
 pub mod backend;
+pub mod epoch;
 #[cfg(target_os = "linux")]
 pub mod landlock;
 pub mod network;

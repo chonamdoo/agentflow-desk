@@ -99,6 +99,7 @@ fn reopen_released(path: &Path) -> Journal {
 fn owner(id: ProcessIdentity) -> LaunchOwner {
     let pid = std::process::id();
     LaunchOwner {
+        boot_epoch: id.boot_epoch.to_string(),
         attempt: 1,
         invocation: "invocation1".into(),
         supervisor: Process {
@@ -197,6 +198,27 @@ fn launch_ownership_is_once_and_durable_before_first_write() {
         fs::read(root.join("journal/launch.json")).unwrap(),
         original
     );
+    let mut legacy: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    legacy["schema"] = serde_json::json!(1);
+    legacy["owner"]
+        .as_object_mut()
+        .unwrap()
+        .remove("boot_epoch");
+    let old_bytes = serde_json::to_vec(&legacy).unwrap();
+    fs::write(root.join("journal/launch.json"), &old_bytes).unwrap();
+    assert!(
+        journal.launch_owner(&intent, &allocation).is_err(),
+        "pre-epoch receipt cannot be adopted"
+    );
+    assert!(
+        journal
+            .claim_launch(&intent, &allocation, admitted)
+            .is_err()
+    );
+    assert_eq!(
+        fs::read(root.join("journal/launch.json")).unwrap(),
+        old_bytes
+    );
     drop(journal);
     fs::remove_dir_all(root).unwrap();
 }
@@ -206,6 +228,7 @@ fn launch_requires_the_published_identity_and_preserves_unsafe_records() {
     let _serial = SERIAL.lock().unwrap();
     let (root, journal, intent, allocation) = setup();
     let fake = owner(ProcessIdentity {
+        boot_epoch: af_sandbox::epoch::current().unwrap(),
         pid: 2147483646,
         start_time: 9,
         pgid: 2147483646,
@@ -220,6 +243,14 @@ fn launch_requires_the_published_identity_and_preserves_unsafe_records() {
     let mut invalid = fake.clone();
     invalid.attempt = 0;
     assert!(journal.claim_launch(&intent, &allocation, invalid).is_err());
+    assert!(!root.join("journal/launch.json").exists());
+    let mut missing_epoch = fake.clone();
+    missing_epoch.boot_epoch.clear();
+    assert!(
+        journal
+            .claim_launch(&intent, &allocation, missing_epoch)
+            .is_err()
+    );
     assert!(!root.join("journal/launch.json").exists());
     fs::write(root.join("foreign"), b"do not replace").unwrap();
     std::os::unix::fs::symlink(root.join("foreign"), root.join("journal/launch.json")).unwrap();

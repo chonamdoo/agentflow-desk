@@ -501,9 +501,19 @@ where
 /// and process group both have `pid` as their identifier.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ProcessIdentity {
+    pub boot_epoch: crate::epoch::BootEpoch,
     pub pid: u32,
     pub start_time: u64,
     pub pgid: u32,
+}
+
+impl ProcessIdentity {
+    /// Durable managed recovery must reject a foreign/unobserved boot epoch
+    /// before consulting a reusable PID/start pair. An error means unknown.
+    pub fn still_running(self) -> io::Result<bool> {
+        self.boot_epoch.require_current()?;
+        Ok(still_running(self.pid, self.start_time))
+    }
 }
 
 /// Hold the child before exec until `admit` accepts its identity. A managed
@@ -587,6 +597,7 @@ fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
 fn spawn_admitted(
     mut command: Command,
     channel: UnixStream,
+    boot_epoch: crate::epoch::BootEpoch,
     admit: Admission<'_>,
 ) -> io::Result<std::process::Child> {
     use std::io::{Read, Write};
@@ -613,6 +624,7 @@ fn spawn_admitted(
                 return Err(io::Error::from_raw_os_error(libc::EINTR));
             }
             admit(ProcessIdentity {
+                boot_epoch,
                 pid,
                 start_time,
                 pgid: pid,
@@ -641,6 +653,12 @@ fn run_inner<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
+    // Observe before creating a child. Failure never falls back to a bare
+    // PID/start receipt; legacy observed executions do not use this path.
+    let boot_epoch = admit
+        .as_ref()
+        .map(|_| crate::epoch::current())
+        .transpose()?;
     become_subreaper()?;
     let (parent, child_gate) = if admit.is_some() {
         let (parent, child) = UnixStream::pair()?;
@@ -673,7 +691,12 @@ where
     };
 
     let spawned = if let Some(admit) = admit {
-        spawn_admitted(command, parent.expect("admission endpoint"), admit)
+        spawn_admitted(
+            command,
+            parent.expect("admission endpoint"),
+            boot_epoch.expect("admission epoch"),
+            admit,
+        )
     } else {
         command.spawn()
     };

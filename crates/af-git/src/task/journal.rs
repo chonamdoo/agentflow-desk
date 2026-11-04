@@ -62,6 +62,7 @@ pub struct Process {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct LaunchOwner {
+    pub boot_epoch: String,
     pub attempt: u64,
     pub invocation: String,
     pub supervisor: Process,
@@ -398,7 +399,7 @@ impl Journal {
         };
         let launch: Launch = serde_json::from_slice(&bytes)
             .map_err(|_| invalid("corrupt launch ownership record"))?;
-        if launch.schema != 1 || launch.prepared != prepared {
+        if launch.schema != 2 || launch.prepared != prepared {
             return Err(invalid("conflicting launch ownership record"));
         }
         validate_owner(&launch.owner)?;
@@ -419,7 +420,7 @@ impl Journal {
             return Ok(LaunchClaim::Existing(existing));
         }
         let launch = Launch {
-            schema: 1,
+            schema: 2,
             prepared,
             owner,
         };
@@ -445,6 +446,19 @@ impl Journal {
 }
 fn validate_owner(owner: &LaunchOwner) -> io::Result<()> {
     component(&owner.invocation)?;
+    let epoch = owner
+        .boot_epoch
+        .strip_prefix("linux:")
+        .or_else(|| owner.boot_epoch.strip_prefix("darwin:"))
+        .ok_or_else(|| invalid("missing or unsupported launch boot epoch"))?;
+    if epoch.len() != 32
+        || epoch
+            .bytes()
+            .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(&b))
+        || epoch.bytes().all(|b| b == b'0')
+    {
+        return Err(invalid("invalid launch boot epoch"));
+    }
     let valid = |p: Process| {
         p.pid > 0 && p.pid <= i32::MAX as u32 && p.pgid > 0 && p.pgid <= i32::MAX as u32
     };
