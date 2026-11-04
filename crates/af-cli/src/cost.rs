@@ -1,6 +1,9 @@
 //! Read-only, ledger-only cost reporting (design §16.2).
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::os::fd::OwnedFd;
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{Mode, OFlags, fstat, openat};
 
 use af_core::ledger::Record;
 use af_core::record::{CostStatus, Payload};
@@ -248,6 +251,94 @@ fn summary(rows: &[Value]) -> Result<Value, (String, u8)> {
     Ok(out)
 }
 
+const DIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+/// Pin the directory identities even when enumeration yields no runs.
+struct RunIndex {
+    common_path: PathBuf,
+    common: OwnedFd,
+    root: Option<OwnedFd>,
+    runs: Option<OwnedFd>,
+}
+
+fn child(parent: &OwnedFd, name: &str) -> std::io::Result<Option<OwnedFd>> {
+    match openat(parent, name, DIR_FLAGS, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn same(a: Option<&OwnedFd>, b: Option<&OwnedFd>) -> std::io::Result<bool> {
+    match (a, b) {
+        (None, None) => Ok(true),
+        (Some(a), Some(b)) => {
+            let a = fstat(a)?;
+            let b = fstat(b)?;
+            Ok(a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+        }
+        _ => Ok(false),
+    }
+}
+
+impl RunIndex {
+    fn open(common_path: &Path) -> std::io::Result<Self> {
+        let common = rustix::fs::open(common_path, DIR_FLAGS, Mode::empty())?;
+        let root = child(&common, "agent-flow")?;
+        let runs = root
+            .as_ref()
+            .map(|fd| child(fd, "runs"))
+            .transpose()?
+            .flatten();
+        Ok(Self {
+            common_path: common_path.to_path_buf(),
+            common,
+            root,
+            runs,
+        })
+    }
+
+    fn ids(&self) -> std::io::Result<Vec<String>> {
+        let mut ids = Vec::new();
+        if let Some(runs) = &self.runs {
+            for entry in rustix::fs::Dir::read_from(runs)? {
+                let entry = entry?;
+                if let Ok(name) = entry.file_name().to_str()
+                    && crate::is_uuidv7(name)
+                {
+                    ids.push(name.to_owned());
+                }
+            }
+        }
+        ids.sort();
+        Ok(ids)
+    }
+
+    fn validate(&self) -> std::io::Result<()> {
+        let fresh = Self::open(&self.common_path)?;
+        if !same(Some(&self.common), Some(&fresh.common))?
+            || !same(self.root.as_ref(), fresh.root.as_ref())?
+            || !same(self.runs.as_ref(), fresh.runs.as_ref())?
+        {
+            return Err(std::io::Error::other(
+                "runtime_replaced during run enumeration",
+            ));
+        }
+        Ok(())
+    }
+}
+
+// Deterministic pathname replacement seam: no file writes or polling.
+fn pause(stage: &str) {
+    if std::env::var("AF_TEST_COST_PAUSE").ok().as_deref() == Some(stage) {
+        let _ =
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::STOP);
+    }
+}
+
 pub(crate) fn run(opts: &Opts) -> Outcome {
     let cwd = crate::cwd()?;
     let common = af_git::common_dir(&cwd).map_err(|e| (format!("{e}"), 2))?;
@@ -255,23 +346,21 @@ pub(crate) fn run(opts: &Opts) -> Outcome {
     if let Some(replaced) = af_install::active::replaced_runtime(&runtime) {
         return Err((format!("runtime replaced: {}", replaced.path.display()), 2));
     }
-    let mut ids = if let Some(run) = &opts.run {
-        vec![run.clone()]
+    pause("before_index_open");
+    let index = if opts.since.is_some() {
+        Some(RunIndex::open(&common).map_err(|e| (format!("cannot open run index: {e}"), 2))?)
     } else {
-        match std::fs::read_dir(runtime.join("runs")) {
-            Ok(entries) => entries
-                .map(|entry| entry.map(|e| e.file_name()))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| (format!("cannot list runs: {e}"), 2))?
-                .into_iter()
-                .filter_map(|n| n.into_string().ok())
-                .filter(|n| crate::is_uuidv7(n))
-                .collect(),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err((format!("cannot list runs: {e}"), 2)),
-        }
+        None
+    };
+    let mut ids = match (&opts.run, &index) {
+        (Some(run), _) => vec![run.clone()],
+        (_, Some(index)) => index
+            .ids()
+            .map_err(|e| (format!("cannot enumerate runs: {e}"), 2))?,
+        _ => unreachable!("parsed cost selector"),
     };
     ids.sort();
+    pause("after_index_read");
     let mut all = Vec::new();
     let mut runs = Vec::new();
     for run in ids {
@@ -313,6 +402,11 @@ pub(crate) fn run(opts: &Opts) -> Outcome {
             Ok(out)
         })
         .collect::<Result<Vec<_>, (String, u8)>>()?;
+    if let Some(index) = index {
+        index
+            .validate()
+            .map_err(|e| (format!("run index changed: {e}; retry `af cost`"), 2))?;
+    }
     Ok((
         line(
             &json!({"format": "af-cost/1", "run": opts.run, "since": opts.since,

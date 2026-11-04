@@ -222,3 +222,64 @@ def test_cost_explicit_edge_invocation_resolves_path_without_inventing_kind(af_b
     body = report(af_bin, repo, "--run", lf.run_id(1))
     assert body["calls"][0]["path"] == "work"
     assert body["calls"][0]["stage"] is None
+
+
+def test_cost_explicit_terminal_owner_can_enrich_a_missing_owner(af_bin, tmp_path):
+    pre = call("a", status="incomplete", invocation=None, task=None, attempt=None)
+    final = call("a", 0.25, invocation="i-work", task="t1", attempt=1)
+    repo, _ = fixture(af_bin, tmp_path, [pre, final])
+    body = report(af_bin, repo, "--run", lf.run_id(1))
+    row = body["calls"][0]
+    assert row["node_invocation"] == "i-work" and row["path"] == "implement/work"
+    assert row["task"] == "t1" and row["attempt"] == 1
+    assert body["summary"]["usd"] == 0.25
+
+
+@pytest.mark.parametrize("stage", ["before_index_open", "after_index_read"])
+def test_cost_since_refuses_a_run_index_swapped_for_an_empty_external_directory(af_bin, tmp_path, stage):
+    import os
+    import signal
+    import subprocess
+    import time
+    repo = gh.repo(af_bin, tmp_path)
+    runs = repo / ".git/agent-flow/runs"
+    runs.mkdir(exist_ok=True)
+    if stage == "before_index_open":
+        lf.write_run(repo / ".git", lf.run_id(1), lf.base_run() + [call("a", 1.0)])
+    outside = tmp_path / "outside-empty"
+    outside.mkdir()
+    proc = subprocess.Popen([str(af_bin), "cost", "--since", "2020-01-01T00:00:00Z"],
+        cwd=repo, env=gh.env(repo, {"AF_TEST_COST_PAUSE": stage}), stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 15
+        while True:
+            pid, status = os.waitpid(proc.pid, os.WUNTRACED | os.WNOHANG)
+            if pid:
+                if not os.WIFSTOPPED(status):
+                    proc.returncode = os.waitstatus_to_exitcode(status)
+                assert os.WIFSTOPPED(status), "cost did not reach its deterministic pause"
+                break
+            assert time.monotonic() < deadline, "cost pause timed out"
+            time.sleep(0.01)
+        runs.rename(runs.with_name("runs-original"))
+        runs.symlink_to(outside, target_is_directory=True)
+        os.kill(proc.pid, signal.SIGCONT)
+        stdout, stderr = proc.communicate(timeout=30)
+        assert proc.returncode == 2, (stdout, stderr)
+        assert stdout == ""
+        assert list(outside.iterdir()) == []
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate()
+
+
+def test_cost_empty_run_index_is_zero_without_creating_the_index(af_bin, tmp_path):
+    repo = gh.repo(af_bin, tmp_path)
+    runs = repo / ".git/agent-flow/runs"
+    existed = runs.exists()
+    body = report(af_bin, repo, "--since", "2020-01-01T00:00:00Z")
+    assert body["runs"] == [] and body["calls"] == []
+    assert body["summary"]["usd"] == 0 and body["summary"]["calls"] == 0
+    assert runs.exists() == existed
