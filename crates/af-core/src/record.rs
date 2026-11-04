@@ -170,6 +170,44 @@ pub enum DeltaKind {
 
 // --- payloads ---------------------------------------------------------------------------
 
+/// One synchronous internal action, fixed before dispatch (§6, #74).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActionRef {
+    pub run: String,
+    pub head: String,
+    pub invocation: Option<String>,
+    pub attempt: u64,
+    pub kind: CommandActionKind,
+    pub input_digest: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandActionKind {
+    Approve,
+    Takeover,
+}
+
+/// Stored with its effects in the same ledger replacement. No token plaintext.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommandApplied {
+    pub command_id: String,
+    pub payload_digest: String,
+    pub principal: String,
+    pub expected: ActionRef,
+    pub effects: Vec<Seq>,
+    pub result: CommandResult,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CommandResult {
+    Approval { ack_seq: Seq },
+    Takeover { attempt: u64, nonce_digest: String },
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RunCreated {
@@ -1708,6 +1746,7 @@ pub enum ApproveOrReject {
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Payload {
+    CommandApplied(CommandApplied),
     RunCreated(RunCreated),
     SpecBaselined(SpecBaselined),
     SpecDeltaConfirmed(SpecDeltaConfirmed),
@@ -1822,6 +1861,7 @@ record_types! {
     "task.evidenced" => TaskEvidenced,
     "task.failed" => TaskFailed,
     "task.unknown" => TaskUnknown,
+    "command.applied" => CommandApplied,
     "integration.merged" => IntegrationMerged,
     "integration.conflict" => IntegrationConflict,
     "fan_out.joined" => FanOutJoined,

@@ -89,7 +89,10 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af start --composition <id> [options] \
                      | af status [--run <uuidv7> | --worktree int-<run>] [--summary] \
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
-                     [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
+                     [--approve <token>] [--clear-stale-lock] \
+                     | af continue --command <file|-> | af continue --resolve-command <uuidv7> \
+                     | af continue --inspect-action approve|takeover | af continue --command-schema \
+                     | af abort [--run <uuidv7>] \
                      | af verify-done [--run <uuidv7> | --worktree int-<run>] \
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
                      | af gc [--apply] | af doctor [--refresh] \
@@ -307,6 +310,7 @@ fn parse(args: &[String]) -> Option<Command> {
         }
         ["export", rest @ ..] => export::parse(rest).map(Command::Export),
         ["start", ..] => Some(Command::Start(args[1..].to_vec())),
+        ["continue", "--command-schema"] => Some(Command::Schema("command-request")),
         ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
         ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),

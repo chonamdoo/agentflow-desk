@@ -323,12 +323,24 @@ fn token_of(dir: &RunDir, run: &str, records: &[Record]) -> Option<String> {
 
 // --- continue --------------------------------------------------------------------------
 
+#[path = "command.rs"]
+mod command;
+
+pub(crate) fn command_binding_receipt(records: &[Record], run: &str, marker: &str) -> bool {
+    command::binding_receipt(records, run, marker)
+}
+
 #[derive(Debug, Default)]
 pub struct ContinueOpts {
     pub select: Select,
     pub take_over: bool,
     pub approve: Option<String>,
     pub clear_stale_lock: bool,
+    pub command: Option<String>,
+    pub resolve_command: Option<String>,
+    pub inspect_action: Option<String>,
+    /// Internal observation phase for a bounded command; not a CLI flag.
+    observe_only: bool,
 }
 
 pub fn parse_continue(args: &[&str]) -> Option<ContinueOpts> {
@@ -354,9 +366,35 @@ pub fn parse_continue(args: &[&str]) -> Option<ContinueOpts> {
             }
             "--take-over" if !o.take_over => o.take_over = true,
             "--clear-stale-lock" if !o.clear_stale_lock => o.clear_stale_lock = true,
+            "--command" if o.command.is_none() => {
+                o.command = Some((*args.get(i + 1)?).to_owned());
+                i += 1;
+            }
+            "--resolve-command" if o.resolve_command.is_none() => {
+                let id = args.get(i + 1)?;
+                if !crate::is_uuidv7(id) {
+                    return None;
+                }
+                o.resolve_command = Some((*id).to_owned());
+                i += 1;
+            }
+            "--inspect-action" if o.inspect_action.is_none() => {
+                let kind = args.get(i + 1)?;
+                if !matches!(*kind, "approve" | "takeover") {
+                    return None;
+                }
+                o.inspect_action = Some((*kind).to_owned());
+                i += 1;
+            }
             _ => return None,
         }
         i += 1;
+    }
+    let modes = usize::from(o.command.is_some())
+        + usize::from(o.resolve_command.is_some())
+        + usize::from(o.inspect_action.is_some());
+    if modes > 1 || (modes > 0 && (o.take_over || o.approve.is_some() || o.clear_stale_lock)) {
+        return None;
     }
     Some(o)
 }
@@ -686,6 +724,9 @@ fn canonical(path: &Path) -> PathBuf {
 
 pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let w = here()?;
+    if opts.command.is_some() || opts.resolve_command.is_some() || opts.inspect_action.is_some() {
+        return command::run(&w, opts);
+    }
     let views = runsel::all(&w.leader, &w.common);
     if opts.take_over && opts.select.worktree.is_none() {
         return Err((
@@ -1093,7 +1134,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     // attempt, render, done — until it needs a verify, a reviewer or a person.
     let root = w.common.join("agent-flow").join("runs").join(&run);
     // A take-over is the attempt rotation only: no advance (§6 U1 "전진 0").
-    let mut driven = if opts.take_over || approval_refused {
+    let mut driven = if opts.take_over || approval_refused || opts.observe_only {
         crate::interp::Driven::default()
     } else {
         crate::interp::advance(&mut wr, &dir, &root, &run)?
@@ -1117,7 +1158,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             )
     ) || matches!(&decision, Decision::Blocked(Blocked::GraphDeclared { node, key })
         if node == "verify" && key == "error");
-    let job = if reevaluate && !approval_refused {
+    let job = if reevaluate && !approval_refused && !opts.observe_only {
         af_core::next::verify_job(&wr.records)
     } else {
         None
@@ -1210,6 +1251,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         _ => false,
     };
     let review_job = if !approval_refused
+        && !opts.observe_only
         && !opts.take_over
         && (respawn
             || matches!(
