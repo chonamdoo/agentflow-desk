@@ -1412,6 +1412,15 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         && (job(&records).map(|j| j.0) != Some(invocation.to_owned()) || !owns_job(&root))
     {
         for done in &results {
+            if let Some(error) = &done.provider_error {
+                appended.extend(verify::append_held(
+                    cx.dir,
+                    &lock,
+                    cx.run,
+                    vec![error.clone()],
+                    &[None],
+                )?);
+            }
             appended.extend(verify::append_held(
                 cx.dir,
                 &lock,
@@ -1493,6 +1502,18 @@ fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u6
     }
     let mut appended = Vec::new();
     for done in results {
+        // A measured (even zero-dollar) error response is not provider
+        // recovery. Preserve its diagnostic fact before the cost, exactly
+        // as normal collection does, without adopting review evidence.
+        if let Some(error) = &done.provider_error {
+            appended.extend(verify::append_held(
+                cx.dir,
+                &lock,
+                cx.run,
+                vec![error.clone()],
+                &[None],
+            )?);
+        }
         appended.extend(verify::append_held(
             cx.dir,
             &lock,
