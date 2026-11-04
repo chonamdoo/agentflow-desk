@@ -80,7 +80,7 @@ def test_next_command_can_approve_only_the_displayed_artifact(af_bin: Path, tmp_
     stale = sh.af(rp, "continue", "--run", run, "--approve", token, cwd=ws, extra_env=HOST)
     assert stale.returncode == 2
     assert sh.report(stale)["appended"]  # the changed report was observed
-    assert "no approval or action applied" in stale.stderr
+    assert "approval and step execution skipped" in stale.stderr
     assert "nothing recorded" not in stale.stderr
     assert not sh.of_type(rp, run, "approval.leader_drift_ack")
     fresh = _token(sh.lines(stale)["approval_command"])
@@ -132,6 +132,27 @@ def test_valid_approval_can_still_take_over_the_reported_worktree(af_bin: Path, 
     assert len(sh.of_type(rp, run, "attempt.reserved")) == 2
     assert "binding_takeover" in sh.lines(result)
     assert not sh.of_type(rp, run, "edge.taken")
+
+
+def test_refusal_reports_step_skipped_even_when_requested_lock_recovery_is_recorded(af_bin: Path, tmp_path: Path):
+    """§6: explicit lock recovery may record, while refused approval cannot rotate."""
+    import os
+
+    rp, body, _ = _drifted(af_bin, tmp_path)
+    run = body["run"]
+    lock = rp.common / "worktrees" / f"int-{run}" / "index.lock"
+    lock.write_text("")
+    os.utime(lock, (1_700_000_000, 1_700_000_000))
+    refused = sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", "--clear-stale-lock",
+                    "--approve", "invalid", cwd=sh.ws_of(body), extra_env=HOST)
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert not lock.exists() and len(sh.of_type(rp, run, "ws.lock_cleared")) == 1
+    assert not sh.of_type(rp, run, "approval.leader_drift_ack")
+    assert len(sh.of_type(rp, run, "attempt.reserved")) == 1
+    assert not sh.of_type(rp, run, "edge.taken")
+    assert "binding_takeover" not in sh.lines(refused)
+    assert "approval and step execution skipped" in refused.stderr
+    assert "nothing recorded" not in refused.stderr
 
 
 @pytest.mark.parametrize("token_kind", ["applied", "forged"])
@@ -197,6 +218,8 @@ def test_refused_approval_does_not_start_controller_jobs(af_bin: Path, tmp_path:
     assert refused.returncode == 2, refused.stdout + refused.stderr
     assert run.ledger.read_bytes() == before
     assert sh.report(refused)["appended"] == []
+    assert "verify" not in sh.report(refused)["observed"]
+    assert "review" not in sh.report(refused)["observed"]
     # The same fixture without the token reaches the controller job. This
     # ledger fixture has no profile copy or providers: verify reports the
     # missing copy, review records unavailable slots. No real gates/models run.

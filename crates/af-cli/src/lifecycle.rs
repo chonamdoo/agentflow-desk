@@ -1364,7 +1364,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let code = if approval_refused {
         let _ = std::io::Write::write_all(
             &mut std::io::stderr().lock(),
-            b"af: the approval token does not approve the current report or revision cap (refused; no approval or action applied)\n",
+            b"af: the approval token does not approve the current report or revision cap (refused; approval and step execution skipped)\n",
         );
         2
     } else {
