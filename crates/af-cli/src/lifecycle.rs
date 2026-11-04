@@ -1293,6 +1293,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                     protect,
                 };
                 let ran = crate::review::run(&cx, &invocation, &sha, min);
+                crate::review::budget_pause("after_review_return");
                 wr.acquire()?;
                 let ran = ran?;
                 wr.appended.extend(&ran.appended);

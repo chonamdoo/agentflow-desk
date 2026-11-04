@@ -63,6 +63,14 @@ fn kill_pid(pid: u32) {
     }
 }
 
+/// Deterministic scheduling seam, without marker writes.
+pub fn budget_pause(stage: &str) {
+    if std::env::var("AF_TEST_BUDGET_PAUSE").ok().as_deref() == Some(stage) {
+        let _ =
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::STOP);
+    }
+}
+
 type Fail = (String, u8);
 
 /// One review-node skill: `(name, sha256, SKILL.md, cause, inject files)`.
@@ -699,6 +707,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     let mut appended = Vec::new();
     let template = af_install::asset_bytes(TEMPLATE).unwrap_or_default();
     let template_digest = sha256_hex(template);
+    budget_pause("before_review_lock");
     let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let records = verify::read_locked(cx.dir, cx.run)?;
     if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
