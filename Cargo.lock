@@ -62,6 +62,7 @@ dependencies = [
 name = "af-git"
 version = "2.0.0-alpha.0"
 dependencies = [
+ "af-sandbox",
  "rustix",
  "serde",
  "serde_json",

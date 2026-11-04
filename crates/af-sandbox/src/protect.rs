@@ -38,8 +38,10 @@ use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Host configuration directory names protected under every protected
@@ -497,8 +499,19 @@ fn unresolvable(name: &Path, why: String) -> Conflict {
 }
 
 #[cfg(target_os = "linux")]
-fn check_name(name: &Path, writable: &[Root], mounts: &[MountLine]) -> Result<(), Conflict> {
+fn check_name(
+    name: &Path,
+    writable: &[Root],
+    mounts: &[MountLine],
+    require_exists: bool,
+) -> Result<(), Conflict> {
     let resolution = resolve(name).map_err(|why| unresolvable(name, why))?;
+    if require_exists && !resolution.exists {
+        return Err(unresolvable(
+            name,
+            "mandatory authority root is absent".into(),
+        ));
+    }
     let mut walked = Vec::with_capacity(resolution.walked.len() + 1);
     for path in &resolution.walked {
         walked.push(facts_at(path, mounts).map_err(|why| unresolvable(name, why))?);
@@ -552,7 +565,7 @@ pub fn check(parents: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> 
     }
     for parent in parents {
         for name in HOST_CONFIG_NAMES {
-            check_name(&parent.join(name), &roots, &mounts)?;
+            check_name(&parent.join(name), &roots, &mounts, false)?;
         }
     }
     Ok(())
@@ -612,6 +625,105 @@ pub fn check(parents: &[PathBuf], _writable: &[OwnedFd]) -> Result<(), Conflict>
     }
 }
 
+/// Check whole controller-owned roots against every granted writable FD.
+/// Managed launches require this in addition to host configuration checks.
+#[cfg(target_os = "linux")]
+pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    if protected.is_empty() {
+        return Ok(());
+    }
+    let mounts = read_mountinfo().map_err(|why| unresolvable(Path::new("<mountinfo>"), why))?;
+    let roots = writable
+        .iter()
+        .map(|fd| root_of(fd, &mounts))
+        .collect::<Result<Vec<_>, _>>()?;
+    for name in protected {
+        check_name(name, &roots, &mounts, true)?;
+    }
+    Ok(())
+}
+
+/// Whole-root checks on Darwin refuse overlap before creating the child.
+/// This complements the Seatbelt deny rules; no nested allow is used to
+/// override protection, and descriptor/path uncertainty never grants access.
+#[cfg(target_os = "macos")]
+pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    let mut roots = Vec::new();
+    for fd in writable {
+        let shown = fd_path(fd).map_err(|why| unresolvable(Path::new("<writable root>"), why))?;
+        let path =
+            std::fs::canonicalize(&shown).map_err(|e| unresolvable(&shown, e.to_string()))?;
+        let file = std::fs::File::from(
+            fd.try_clone()
+                .map_err(|e| unresolvable(&shown, e.to_string()))?,
+        );
+        let descriptor = file
+            .metadata()
+            .map_err(|e| unresolvable(&shown, e.to_string()))?;
+        let named = std::fs::metadata(&path).map_err(|e| unresolvable(&shown, e.to_string()))?;
+        if (descriptor.dev(), descriptor.ino()) != (named.dev(), named.ino()) {
+            return Err(unresolvable(
+                &shown,
+                "writable descriptor no longer matches its path".into(),
+            ));
+        }
+        roots.push((path, (descriptor.dev(), descriptor.ino())));
+    }
+    for name in protected {
+        let resolution = resolve(name).map_err(|why| unresolvable(name, why))?;
+        if !resolution.exists {
+            return Err(unresolvable(
+                name,
+                "mandatory authority root is absent".into(),
+            ));
+        }
+        for (root, id) in &roots {
+            for walked in &resolution.walked {
+                let meta =
+                    std::fs::metadata(walked).map_err(|e| unresolvable(name, e.to_string()))?;
+                if walked.starts_with(root) || (meta.dev(), meta.ino()) == *id {
+                    return Err(conflict(
+                        name,
+                        &resolution.path,
+                        root,
+                        Reason::InsideWritable,
+                    ));
+                }
+            }
+            if resolution.exists {
+                let meta = std::fs::metadata(&resolution.path)
+                    .map_err(|e| unresolvable(name, e.to_string()))?;
+                if meta.is_dir() && root.starts_with(&resolution.path) {
+                    return Err(conflict(
+                        name,
+                        &resolution.path,
+                        root,
+                        Reason::ContainsWritable,
+                    ));
+                }
+                for ancestor in root.ancestors() {
+                    let parent = std::fs::metadata(ancestor)
+                        .map_err(|e| unresolvable(name, e.to_string()))?;
+                    if (parent.dev(), parent.ino()) == (meta.dev(), meta.ino()) {
+                        return Err(conflict(
+                            name,
+                            &resolution.path,
+                            root,
+                            Reason::ContainsWritable,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    check(protected, writable)
+}
+
 /// Candidates that may launch: none without a backend, and none whose
 /// protected names conflict with the writable set.
 pub fn launchable_checked<T>(
@@ -642,6 +754,45 @@ mod tests {
             }
             Tree(std::fs::canonicalize(root).unwrap())
         }
+    }
+
+    #[test]
+    fn whole_protected_roots_and_aliases_cannot_overlap_writable_rules() {
+        let tree = Tree::new("whole-roots");
+        let writable = |path: &Path| vec![OwnedFd::from(std::fs::File::open(path).unwrap())];
+        let home = tree.0.join("home");
+        let outside = tree.0.join("outside");
+        assert!(check_roots(std::slice::from_ref(&outside), &writable(&home)).is_ok());
+        let nested = home.join("objects");
+        std::fs::create_dir(&nested).unwrap();
+        // A protected directory may have arbitrary data beneath it, not just
+        // host configuration names; its objects child must also stay separate.
+        assert!(check(std::slice::from_ref(&home), &writable(&nested)).is_ok());
+        assert!(check_roots(std::slice::from_ref(&home), &writable(&nested)).is_err());
+        assert!(check_roots(std::slice::from_ref(&nested), &writable(&home)).is_err());
+        let alias = tree.0.join("alias");
+        symlink(&home, &alias).unwrap();
+        assert!(check_roots(&[alias], &writable(&home)).is_err());
+        let file = outside.join("controller-record");
+        std::fs::write(&file, "controller bytes").unwrap();
+        let hardlink = home.join("worker-name");
+        std::fs::hard_link(&file, &hardlink).unwrap();
+        assert!(check_roots(&[file], &writable(&hardlink)).is_err());
+    }
+
+    #[test]
+    fn review_missing_whole_authority_root_is_unresolvable() {
+        let tree = Tree::new("missing-authority");
+        let writable = vec![OwnedFd::from(
+            std::fs::File::open(tree.0.join("home")).unwrap(),
+        )];
+        let outside = tree.0.join("outside");
+        assert!(check_roots(std::slice::from_ref(&outside), &writable).is_ok());
+        let missing = outside.join("absent-authority");
+        let error = check_roots(std::slice::from_ref(&missing), &writable)
+            .expect_err("missing authority root was accepted");
+        assert_eq!(error.name, missing);
+        assert!(matches!(error.reason, Reason::Unresolvable(_)));
     }
 
     impl Drop for Tree {

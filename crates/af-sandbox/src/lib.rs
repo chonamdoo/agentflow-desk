@@ -16,6 +16,7 @@
 //! and abstract sockets); see [`backend`] for what it does not mediate.
 
 pub mod backend;
+pub mod epoch;
 #[cfg(target_os = "linux")]
 pub mod landlock;
 pub mod network;
@@ -31,7 +32,8 @@ use std::process::Command;
 pub use backend::{Backend, PrepareError, REQUIRED_ABI, SCOPE_ABI, launchable, probe};
 pub use network::{ISOLATION_FAILED_ERRNO, Network};
 pub use profile::{
-    Profile, ProfileKind, ReviewerPaths, SystemView, VerifyPaths, reviewer_profile, verify_profile,
+    ManagedProtection, ManagedWorkerPaths, Profile, ProfileKind, ReviewerPaths, SystemView,
+    VerifyPaths, managed_worker_profile, reviewer_profile, verify_profile,
 };
 pub use protect::{Conflict, launchable_checked};
 pub use supervise::{KILL_GRACE, Limits, Outcome, interrupt_handlers, interrupted, still_running};
@@ -120,6 +122,60 @@ pub fn execute_observed(
     limits: Limits,
     on_start: &mut dyn FnMut(u32, Option<u64>),
 ) -> Result<Outcome, ExecError> {
+    execute_started(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        Start::Observed(on_start),
+    )
+}
+
+/// [`execute`] with a pre-exec ownership admission gate (§7.1a). Backend and
+/// protected-path checks finish before a child is created; its callback must
+/// durably publish exclusive ownership before returning success.
+pub fn execute_admitted(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    admit: &mut dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()>,
+) -> Result<Outcome, ExecError> {
+    execute_started(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        Start::Admitted(admit),
+    )
+}
+
+enum Start<'a> {
+    Observed(&'a mut dyn FnMut(u32, Option<u64>)),
+    Admitted(&'a mut dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()>),
+}
+
+fn execute_started(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    start: Start<'_>,
+) -> Result<Outcome, ExecError> {
+    if profile.kind == ProfileKind::ManagedWorker
+        && (!matches!(&start, Start::Admitted(_))
+            || profile.protected_roots.is_empty()
+            || profile.inherit_env)
+    {
+        return Err(ExecError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "managed worker requires pre-exec ownership, external protection and explicit environment",
+        )));
+    }
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
@@ -130,6 +186,8 @@ pub fn execute_observed(
         backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
     // Checked against the descriptors the rules are built from (§9 (e)).
     protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
+    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
     // Seatbelt wraps the command line (`sandbox-exec -p …`); Landlock keeps it.
     let (program, args) = prepared.command_line(program, args);
     let mut command = Command::new(program);
@@ -140,12 +198,17 @@ pub fn execute_observed(
     for (key, value) in &profile.env {
         command.env(key, value);
     }
-    supervise::run_observed(
-        command,
-        limits,
-        move || prepared.confine_in_child(),
-        on_start,
-    )
+    match start {
+        Start::Observed(on_start) => supervise::run_observed(
+            command,
+            limits,
+            move || prepared.confine_in_child(),
+            on_start,
+        ),
+        Start::Admitted(admit) => {
+            supervise::run_admitted(command, limits, move || prepared.confine_in_child(), admit)
+        }
+    }
     .map_err(ExecError::Io)
 }
 
@@ -201,7 +264,7 @@ fn json_opt<T: std::fmt::Display>(value: Option<T>) -> String {
 
 /// The probe as one JSON object with sorted keys.
 pub fn probe_json(backend: Backend) -> String {
-    let profiles: Vec<String> = launchable(backend, ProfileKind::ALL.to_vec())
+    let profiles: Vec<String> = launchable(backend, ProfileKind::DIAGNOSTIC.to_vec())
         .iter()
         .map(|kind| format!("\"{}\"", kind.name()))
         .collect();
@@ -249,6 +312,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_managed_profile_requires_pre_exec_owner_and_protection() {
+        let mut profile = reviewer_profile(&ReviewerPaths {
+            checkout: "/".into(),
+            scratch: "/tmp/private-worker".into(),
+            provider_state: "/tmp/private-home".into(),
+        });
+        profile.kind = ProfileKind::ManagedWorker;
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(1),
+            grace: KILL_GRACE,
+            output_limit: 1024,
+        };
+        let mut called = false;
+        let observed = execute_observed(
+            Backend::Unavailable { abi: None },
+            &profile,
+            &[],
+            &["/bin/true".into()],
+            limits,
+            &mut |_, _| called = true,
+        );
+        assert!(!called);
+        assert!(
+            matches!(observed, Err(ExecError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{observed:?}"
+        );
+        let admitted = execute_admitted(
+            Backend::Unavailable { abi: None },
+            &profile,
+            &[],
+            &["/bin/true".into()],
+            limits,
+            &mut |_| {
+                called = true;
+                Ok(())
+            },
+        );
+        assert!(!called);
+        assert!(
+            matches!(admitted, Err(ExecError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{admitted:?}"
+        );
+    }
+
+    #[test]
     fn probe_without_backend_lists_no_launchable_profile() {
         assert_eq!(
             probe_json(backend::classify_abi(0)),
@@ -283,6 +391,23 @@ mod tests {
         for unavailable in [backend::classify_abi(0), backend::classify_abi(2)] {
             let result = execute(unavailable, &profile, &[], &["/bin/true".into()], limits);
             assert!(matches!(result, Err(ExecError::Unavailable(_))));
+            let mut admitted = false;
+            let result = execute_admitted(
+                unavailable,
+                &profile,
+                &[],
+                &["/bin/true".into()],
+                limits,
+                &mut |_| {
+                    admitted = true;
+                    Ok(())
+                },
+            );
+            assert!(matches!(result, Err(ExecError::Unavailable(_))));
+            assert!(
+                !admitted,
+                "unavailable sandbox must not claim launch ownership"
+            );
         }
     }
 
