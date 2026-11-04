@@ -6,12 +6,13 @@
 #   sh tools/local-ci.sh [job ...]
 #
 # Jobs (default: every job this system can run):
-#   Linux:  rust build-linux-x64 build-linux-arm64 darwin-check landlock
-#           pytest install-smoke v1-roundtrip install-smoke-npm
-#   macOS:  rust build-darwin-arm64
+#   Linux:  rust cargo-deny build-linux-x64 build-linux-arm64 darwin-check
+#           landlock pytest install-smoke v1-roundtrip install-smoke-npm
+#   macOS:  rust cargo-deny build-darwin-arm64
 #
-# Each job is pass, fail, or not run (with the reason: a tool this machine
-# lacks is never counted as a pass). The report goes to stdout and to
+# Each job is pass, fail, partial (every step that ran passed, one could not
+# run here) or not run — with the reason: a tool this machine lacks is never
+# counted as a pass. The report goes to stdout and to
 # target/local-ci/<short sha>/report.md; the exit code is 1 when any job failed.
 # Environment: LOCAL_CI_PYTHONS="3.11 3.12 3.13" (pytest matrix, default: the
 # versions uv can find), CARGO_DENY (path to cargo-deny, default: PATH).
@@ -50,12 +51,17 @@ run_job() { # job function
         record "$job" pass "${secs}s"
     elif [ "$rc" -eq 77 ]; then
         record "$job" "not run" "$(tail -n 1 "$log")"
+    elif [ "$rc" -eq 78 ]; then
+        record "$job" "partial" "${secs}s — passed, but not run: $(tail -n 1 "$log")"
     else
         record "$job" fail "${secs}s — see $log"
     fi
 }
 
 skip() { echo "$1"; exit 77; }
+# Every step that ran passed, but one could not run here (the last line says
+# which): shown as "partial", never as a plain pass.
+partial() { echo "$1"; exit 78; }
 
 af_x64() { echo "$root/target/$linux_x64/release/af"; }
 
@@ -63,9 +69,16 @@ job_rust() (
     set -e
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
-    deny=${CARGO_DENY:-$(command -v cargo-deny || true)}
-    if [ -n "$deny" ]; then "$deny" check; else echo "cargo-deny: not installed — deny check not run (reported in the log only)"; fi
     cargo test --workspace --locked
+)
+
+# ci.yml runs it inside the rust job; here it is its own job so that a missing
+# cargo-deny shows as "not run", never as part of a pass.
+job_cargo_deny() (
+    deny=${CARGO_DENY:-$(command -v cargo-deny || true)}
+    [ -n "$deny" ] || skip "cargo-deny not installed (cargo install cargo-deny --locked --version 0.20.2)"
+    "$deny" --version
+    "$deny" check
 )
 
 job_build_linux_x64() (
@@ -81,7 +94,8 @@ job_build_linux_arm64() (
     rustup target list --installed 2>/dev/null | grep -qx "$linux_arm64" \
         || skip "rust target $linux_arm64 not installed (rustup target add $linux_arm64)"
     set -e
-    cargo build --release --locked --target "$linux_arm64"
+    # As ci.yml's job env: Rust's bundled rust-lld links the self-contained target.
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release --locked --target "$linux_arm64"
     bin="$root/target/$linux_arm64/release/af"
     sh tools/check-release-binary.sh "$bin"
     file -b "$bin" | grep -F "ARM aarch64"
@@ -89,7 +103,7 @@ job_build_linux_arm64() (
         version=$(awk -F '"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s&&/^version/{print $2;exit}' Cargo.toml)
         test "$(qemu-aarch64-static "$bin" --version)" = "af $version"
     else
-        echo "qemu-aarch64-static not installed: --version under qemu not run"
+        partial "--version under qemu (qemu-aarch64-static not installed)"
     fi
 )
 
@@ -191,15 +205,16 @@ job_install_smoke_npm() (
 )
 
 if [ "$os" = "Darwin" ]; then
-    all="rust build-darwin-arm64"
+    all="rust cargo-deny build-darwin-arm64"
 else
-    all="rust build-linux-x64 build-linux-arm64 darwin-check landlock pytest install-smoke v1-roundtrip install-smoke-npm"
+    all="rust cargo-deny build-linux-x64 build-linux-arm64 darwin-check landlock pytest install-smoke v1-roundtrip install-smoke-npm"
 fi
 jobs=${*:-$all}
 
 for job in $jobs; do
     case "$job" in
         rust) run_job rust job_rust ;;
+        cargo-deny) run_job "$job" job_cargo_deny ;;
         build-linux-x64) run_job "$job" job_build_linux_x64 ;;
         build-linux-arm64) run_job "$job" job_build_linux_arm64 ;;
         darwin-check) run_job "$job" job_darwin_check ;;
