@@ -166,6 +166,16 @@ fn execute_started(
     limits: Limits,
     start: Start<'_>,
 ) -> Result<Outcome, ExecError> {
+    if profile.kind == ProfileKind::ManagedWorker
+        && (!matches!(&start, Start::Admitted(_))
+            || profile.protected_roots.is_empty()
+            || profile.inherit_env)
+    {
+        return Err(ExecError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "managed worker requires pre-exec ownership, external protection and explicit environment",
+        )));
+    }
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }

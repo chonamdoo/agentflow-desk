@@ -594,12 +594,17 @@ fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
     }
 }
 
+enum SpawnFailure {
+    Spawn(io::Error),
+    Admission(io::Error),
+}
+
 fn spawn_admitted(
     mut command: Command,
     channel: UnixStream,
     boot_epoch: crate::epoch::BootEpoch,
     admit: Admission<'_>,
-) -> io::Result<std::process::Child> {
+) -> Result<std::process::Child, SpawnFailure> {
     use std::io::{Read, Write};
     // Command::spawn waits for exec. Run that wait on a scoped thread so the
     // controller can publish the child's ownership while exec is still held.
@@ -608,6 +613,7 @@ fn spawn_admitted(
         // BEFORE scope joins the blocked spawn thread.
         let mut channel = channel;
         let spawn = scope.spawn(move || command.spawn());
+        let mut callback_ran = false;
         let accepted = (|| {
             let mut bytes = [0_u8; 4];
             channel.read_exact(&mut bytes)?;
@@ -623,6 +629,7 @@ fn spawn_admitted(
             if interrupted() {
                 return Err(io::Error::from_raw_os_error(libc::EINTR));
             }
+            callback_ran = true;
             admit(ProcessIdentity {
                 boot_epoch,
                 pid,
@@ -637,9 +644,19 @@ fn spawn_admitted(
         drop(channel);
         let spawned = spawn
             .join()
-            .map_err(|_| io::Error::other("spawn thread failed"))?;
-        accepted?;
-        spawned
+            .map_err(|_| SpawnFailure::Spawn(io::Error::other("spawn thread failed")))?;
+        if let Err(error) = accepted {
+            if callback_ran {
+                return Err(SpawnFailure::Admission(error));
+            }
+            // A failed chdir/setsid occurs before the handshake writes its PID.
+            // EOF is a symptom; preserve the actual child-side spawn error.
+            return match spawned {
+                Err(error) => Err(SpawnFailure::Spawn(error)),
+                Ok(_) => Err(SpawnFailure::Admission(error)),
+            };
+        }
+        spawned.map_err(SpawnFailure::Spawn)
     })
 }
 
@@ -698,13 +715,17 @@ where
             admit,
         )
     } else {
-        command.spawn()
+        command.spawn().map_err(SpawnFailure::Spawn)
     };
     let mut child = match spawned {
         Ok(child) => child,
-        Err(error) => {
+        Err(SpawnFailure::Admission(error)) => return Err(error),
+        Err(SpawnFailure::Spawn(error)) => {
+            let Some(errno) = error.raw_os_error() else {
+                return Err(error);
+            };
             return Ok(Outcome {
-                spawn_errno: Some(error.raw_os_error().unwrap_or(0)),
+                spawn_errno: Some(errno),
                 ..Outcome::default()
             });
         }

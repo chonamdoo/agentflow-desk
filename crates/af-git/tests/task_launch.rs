@@ -192,8 +192,8 @@ fn launch_ownership_is_once_and_durable_before_first_write() {
             }
         }
     })
-    .unwrap();
-    assert!(second.spawn_errno.is_some());
+    .unwrap_err();
+    assert_eq!(second.kind(), io::ErrorKind::AlreadyExists);
     let id = blocked.unwrap();
     assert!(!supervise::still_running(id.pid, id.start_time));
     assert_eq!(fs::read(&marker).unwrap(), b"worker\n");
@@ -551,6 +551,107 @@ fn admitted_registered_child_observes_controller_entry_refusal() {
             .launch_owner(&intent, &allocation)
             .unwrap()
             .is_some()
+    );
+    drop(journal);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn readonly_launch_observer_is_independent_of_the_live_writer_lease() {
+    if let Some(input) = std::env::var_os("AF_TEST_OWNER_OBSERVER_INPUT") {
+        let (path, intent, allocation): (PathBuf, Intent, Allocation) =
+            serde_json::from_slice(&fs::read(input).unwrap()).unwrap();
+        let observed = af_git::task::journal::observe_launch_owner(&path, &intent, &allocation)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observed.boot_epoch,
+            af_sandbox::epoch::current().unwrap().to_string()
+        );
+        assert!(supervise::still_running(
+            observed.child.pid,
+            observed.child.start_time
+        ));
+        println!(
+            "OWNER_OBSERVED={}",
+            serde_json::to_string(&observed).unwrap()
+        );
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap();
+    let (root, journal, intent, allocation) = setup();
+    journal.publish(&intent, &allocation).unwrap();
+    let dir = root.join(".af-managed-task");
+    let snapshot = || {
+        let mut files = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), fs::read(entry.path()).unwrap())
+            })
+            .collect::<Vec<_>>();
+        files.sort();
+        files
+    };
+    let mut admitted = None;
+    let result = supervise::run_admitted(command(&allocation), limits(), || Ok(()), &mut |id| {
+        let owner = owner(id);
+        assert_eq!(
+            journal.claim_launch(&intent, &allocation, owner.clone())?,
+            LaunchClaim::Granted
+        );
+        let input = root.join("observer-input.json");
+        fs::write(
+            &input,
+            serde_json::to_vec(&(&dir, &intent, &allocation)).unwrap(),
+        )?;
+        let before = snapshot();
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "readonly_launch_observer_is_independent_of_the_live_writer_lease",
+                "--nocapture",
+            ])
+            .env("AF_TEST_OWNER_OBSERVER_INPUT", &input)
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out.stdout).contains(&format!(
+            "OWNER_OBSERVED={}",
+            serde_json::to_string(&owner).unwrap()
+        )));
+        assert_eq!(
+            snapshot(),
+            before,
+            "independent observer changed journal bytes/names"
+        );
+        admitted = Some(owner);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(result.exit_code, Some(0));
+    let expected = admitted.unwrap();
+    assert_eq!(
+        af_git::task::journal::observe_launch_owner(&dir, &intent, &allocation).unwrap(),
+        Some(expected)
+    );
+    let preparation = dir.join("prepared.json");
+    let original = fs::read(&preparation).unwrap();
+    fs::write(&preparation, "damaged").unwrap();
+    let before = snapshot();
+    assert!(af_git::task::journal::observe_launch_owner(&dir, &intent, &allocation).is_err());
+    assert_eq!(snapshot(), before);
+    fs::write(&preparation, original).unwrap();
+    fs::remove_file(dir.join("allocation.lock")).unwrap();
+    let before = snapshot();
+    assert!(af_git::task::journal::observe_launch_owner(&dir, &intent, &allocation).is_err());
+    assert_eq!(
+        snapshot(),
+        before,
+        "no-create observer recreated a missing lock"
     );
     drop(journal);
     fs::remove_dir_all(root).unwrap();

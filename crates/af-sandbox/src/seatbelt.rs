@@ -84,14 +84,16 @@ pub fn sbpl_for_kind(
     rules: &[Resolved],
     network: Network,
     protected: &[PathBuf],
-    _kind: ProfileKind,
+    kind: ProfileKind,
 ) -> String {
     let mut out = String::from("(version 1)\n(deny default)\n");
     out.push_str("(allow process-fork)\n(allow process-exec)\n");
     out.push_str("(allow signal (target same-sandbox))\n");
     out.push_str("(allow process-info* (target same-sandbox))\n");
     out.push_str("(allow sysctl-read)\n");
-    out.push_str("(allow ipc-posix-shm* ipc-posix-sem)\n");
+    if kind != ProfileKind::ManagedWorker {
+        out.push_str("(allow ipc-posix-shm* ipc-posix-sem)\n");
+    }
     out.push_str("(allow file-read-metadata)\n");
     out.push_str("(allow mach-lookup\n");
     for service in MACH_SERVICES {

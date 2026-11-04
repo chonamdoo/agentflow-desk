@@ -499,8 +499,19 @@ fn unresolvable(name: &Path, why: String) -> Conflict {
 }
 
 #[cfg(target_os = "linux")]
-fn check_name(name: &Path, writable: &[Root], mounts: &[MountLine]) -> Result<(), Conflict> {
+fn check_name(
+    name: &Path,
+    writable: &[Root],
+    mounts: &[MountLine],
+    require_exists: bool,
+) -> Result<(), Conflict> {
     let resolution = resolve(name).map_err(|why| unresolvable(name, why))?;
+    if require_exists && !resolution.exists {
+        return Err(unresolvable(
+            name,
+            "mandatory authority root is absent".into(),
+        ));
+    }
     let mut walked = Vec::with_capacity(resolution.walked.len() + 1);
     for path in &resolution.walked {
         walked.push(facts_at(path, mounts).map_err(|why| unresolvable(name, why))?);
@@ -554,7 +565,7 @@ pub fn check(parents: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> 
     }
     for parent in parents {
         for name in HOST_CONFIG_NAMES {
-            check_name(&parent.join(name), &roots, &mounts)?;
+            check_name(&parent.join(name), &roots, &mounts, false)?;
         }
     }
     Ok(())
@@ -627,7 +638,7 @@ pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Co
         .map(|fd| root_of(fd, &mounts))
         .collect::<Result<Vec<_>, _>>()?;
     for name in protected {
-        check_name(name, &roots, &mounts)?;
+        check_name(name, &roots, &mounts, true)?;
     }
     Ok(())
 }
@@ -660,6 +671,12 @@ pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Co
     }
     for name in protected {
         let resolution = resolve(name).map_err(|why| unresolvable(name, why))?;
+        if !resolution.exists {
+            return Err(unresolvable(
+                name,
+                "mandatory authority root is absent".into(),
+            ));
+        }
         for (root, id) in &roots {
             for walked in &resolution.walked {
                 let meta =

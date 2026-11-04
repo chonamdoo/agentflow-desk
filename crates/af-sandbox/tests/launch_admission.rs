@@ -81,8 +81,8 @@ fn refusing_ownership_never_executes_the_worker() {
         identity = Some(id);
         Err(std::io::Error::from_raw_os_error(libc::EIO))
     })
-    .unwrap();
-    assert_eq!(result.spawn_errno, Some(libc::EIO));
+    .unwrap_err();
+    assert_eq!(result.raw_os_error(), Some(libc::EIO));
     assert!(!marker.exists());
     let id = identity.unwrap();
     assert!(!supervise::still_running(id.pid, id.start_time));

@@ -93,6 +93,7 @@ pub enum LaunchClaim {
 pub struct Journal {
     dir: Dir,
     lock: OwnedFd,
+    cleanup_staging: bool,
 }
 impl Journal {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -114,7 +115,11 @@ impl Journal {
         rf::flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
         rf::fsync(&lock)?;
         rf::fsync(&dir.fd)?;
-        let journal = Self { dir, lock };
+        let journal = Self {
+            dir,
+            lock,
+            cleanup_staging: true,
+        };
         journal.verify()?;
         Ok(journal)
     }
@@ -148,6 +153,11 @@ impl Journal {
         regular_owned(&fd)?;
         let mut before = rf::fstat(&fd)?;
         if before.st_nlink != 1 {
+            if !self.cleanup_staging {
+                return Err(invalid(
+                    "owner observation encountered an unfinished publication",
+                ));
+            }
             // Under the exclusive lease, finish the exact crash-left atomic
             // publication. Unknown external hardlinks remain a refusal.
             let staging = self.dir.names(4096)?.into_iter().find(|entry| {
@@ -502,6 +512,31 @@ impl Journal {
         Ok(Some(prepared.allocation))
     }
 }
+/// Observe ownership independently of the writer's exclusive lease. All opens
+/// are no-create and read-only, records must be complete single-link objects,
+/// and no fsync, staging cleanup, flock or mutable task-Git access occurs.
+/// This is a diagnostic only: no result grants stop, adoption or relaunch.
+pub fn observe_launch_owner(
+    path: &Path,
+    intent: &Intent,
+    allocation: &Allocation,
+) -> io::Result<Option<LaunchOwner>> {
+    let dir = Dir::open(path)?;
+    let lock = rf::openat(
+        &dir.fd,
+        "allocation.lock",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let observer = Journal {
+        dir,
+        lock,
+        cleanup_staging: false,
+    };
+    observer.verify()?;
+    observer.launch_owner(intent, allocation)
+}
+
 /// A refusal context, never permission to execute a local installation or
 /// adopt a task. Mutable `.git` content is deliberately not inspected.
 #[derive(Clone, Debug, PartialEq, Eq)]
