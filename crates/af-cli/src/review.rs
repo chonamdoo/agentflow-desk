@@ -383,7 +383,7 @@ fn end_earlier_reviewers(root: &Path) -> bool {
 
 /// An exhausted allowance must not bypass ending a dead owner's calls.
 /// Failure preserves the PID receipts for another supported recovery try.
-pub fn end_budget_orphans(records: &[Record], run: &str) -> Result<(), Fail> {
+pub fn end_budget_orphans(records: &[Record], run: &str, retry_command: &str) -> Result<(), Fail> {
     if af_core::next::fold(records)
         .policy()
         .is_none_or(|p| p.limits.controller_budget.is_none())
@@ -391,19 +391,15 @@ pub fn end_budget_orphans(records: &[Record], run: &str) -> Result<(), Fail> {
         return Ok(());
     }
     let root = verify::run_root(records, run)?;
-    if std::env::var_os("AF_TEST_BUDGET_STOP_FAIL").is_some()
+    let stop_failed = std::env::var_os("AF_TEST_BUDGET_STOP_FAIL").is_some()
         && recorded_reviewers(&root)
             .iter()
-            .any(|(_, pid, start)| af_sandbox::still_running(*pid, *start))
-    {
+            .any(|(_, pid, start)| af_sandbox::still_running(*pid, *start));
+    if stop_failed || !end_earlier_reviewers(&root) {
         return Err((
-            "cannot confirm the earlier reviewers ended; PID receipts preserved".into(),
-            2,
-        ));
-    }
-    if !end_earlier_reviewers(&root) {
-        return Err((
-            "cannot confirm the earlier reviewers ended; PID receipts preserved; retry continue or abort".into(),
+            format!(
+                "cannot confirm the earlier reviewers ended; PID receipts preserved; retry {retry_command}"
+            ),
             2,
         ));
     }
@@ -777,7 +773,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         .policy()
         .and_then(|p| p.limits.controller_budget);
     if budget.is_some() {
-        end_budget_orphans(&records, cx.run)?;
+        end_budget_orphans(&records, cx.run, "continue or abort")?;
         let orphans = orphaned_calls(&records, cx.run);
         if !orphans.is_empty() {
             let n = orphans.len();
@@ -796,15 +792,24 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             });
         }
         let decision = af_core::next::fold(&records).decide();
-        if !matches!(
-            decision,
+        let launch_due = match decision {
             af_core::Decision::Review
-                | af_core::Decision::Blocked(af_core::Blocked::ReviewUnavailable)
-                | af_core::Decision::Blocked(af_core::Blocked::ProviderUnavailable {
-                    exhausted: false,
-                    ..
-                })
-        ) {
+            | af_core::Decision::Blocked(af_core::Blocked::ReviewUnavailable) => true,
+            af_core::Decision::Blocked(af_core::Blocked::ProviderUnavailable {
+                exhausted: false,
+                retry_after,
+                ..
+            }) => matches!(
+                retry_due(
+                    &records,
+                    retry_after,
+                    crate::project::epoch_seconds(&crate::now_rfc3339()).unwrap_or(0)
+                ),
+                Some(Ok(()))
+            ),
+            _ => false,
+        };
+        if !launch_due {
             return Ok(Ran {
                 appended,
                 busy: false,
@@ -1263,7 +1268,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         // review text; not an envelope = unreadable), Codex's token line.
         let claude = (slot.reviewer.provider == "claude")
             .then(|| outcome.as_ref().and_then(|o| usage::claude_json(&o.stdout)))
-            .flatten();
+            .flatten()
+            .filter(|c| budget.is_some() || c.text.is_some());
         let review_text: Option<Vec<u8>> = match slot.reviewer.provider.as_str() {
             "claude" => claude
                 .as_ref()
