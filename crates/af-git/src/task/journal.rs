@@ -57,6 +57,10 @@ pub struct Journal {
 impl Journal {
     pub fn open(path: &Path) -> io::Result<Self> {
         let dir = Dir::open(path)?;
+        if let Some(link) = dir.links.last() {
+            rf::fsync(&link.parent)?;
+        }
+        dir.verify()?;
         let lock = rf::openat(
             &dir.fd,
             "allocation.lock",

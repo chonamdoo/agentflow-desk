@@ -141,3 +141,11 @@ journal receipt follows those syncs. Real child exit/restart tests and a syscall
 trace verify the ordering; they are not a machine power-loss experiment or Mac
 runtime evidence. Managed launch, checkout recovery after machine failure and
 quiescence remain subsequent integration work.
+
+The conditional review correction checks controller connectivity with a quiet
+candidate-only object traversal, while the private export keeps strict full
+validation. Unrelated corrupt controller objects remain byte-identical and do
+not block a valid publication. Recovery refuses symbolic refs, including
+dangling aliases which Git omits from ordinary ref enumeration. Journal open
+syncs the parent directory before any durable intent link; syscall evidence
+continues to be distinct from a machine power-loss experiment.

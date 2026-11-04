@@ -63,6 +63,23 @@ fn fixture(label: &str) -> (PathBuf, Request, Git) {
         Git::new("/usr/bin/git".into(), Duration::from_secs(20)).unwrap(),
     )
 }
+// Other test threads may briefly inherit an own, just-released flock at fork.
+// Only own-drop recovery waits; active-owner refusal tests remain nonblocking.
+fn reopen_released(path: &Path) -> Journal {
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        match Journal::open(path) {
+            Ok(journal) => return journal,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(2))
+            }
+            Err(error) => panic!("own dropped journal did not release: {error}"),
+        }
+    }
+}
 fn ready(preparation: Preparation) -> af_git::task::Allocation {
     match preparation {
         Preparation::Ready(a) => a,
@@ -137,21 +154,7 @@ fn actual_process_restart_at_intent_prepared_and_published_is_idempotent() {
         );
         assert_eq!(journal.manifest(&intent).unwrap().unwrap(), a);
         drop(journal);
-        // Another test thread can fork just before our close; CLOEXEC drops
-        // that transient inherited flock at exec. This is not a live owner.
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        let journal = loop {
-            match Journal::open(&root.join("journal")) {
-                Ok(journal) => break journal,
-                Err(error)
-                    if error.kind() == std::io::ErrorKind::WouldBlock
-                        && std::time::Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(2))
-                }
-                Err(error) => panic!("own dropped journal did not release: {error}"),
-            }
-        };
+        let journal = reopen_released(&root.join("journal"));
         let intent = journal.begin(request).unwrap();
         assert_eq!(ready(journal.prepare(&ctl, &intent).unwrap()), a);
         assert_eq!(git(&a.path, &["rev-parse", "HEAD"]), a.base);
@@ -260,7 +263,7 @@ fn interrupted_staging_links_resume_but_foreign_links_are_rejected() {
     )
     .unwrap();
     drop(journal);
-    let journal = Journal::open(&root.join("journal")).unwrap();
+    let journal = reopen_released(&root.join("journal"));
     let intent = journal.begin(request).unwrap();
     assert_eq!(journal.manifest(&intent).unwrap().unwrap(), a);
     journal.publish(&intent, &a).unwrap();

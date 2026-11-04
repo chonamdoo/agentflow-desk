@@ -1177,6 +1177,10 @@ fn symbolic_task_ref_cannot_redirect_publication_into_the_leader() {
         result.is_err(),
         "symbolic task refs must refuse before publication"
     );
+    assert_eq!(
+        git(&source, &["symbolic-ref", &a.branch]),
+        "refs/heads/main"
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -1241,4 +1245,280 @@ fn symbolic_ref_race_at_transaction_dispatch_cannot_write_the_leader() {
             .success()
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn publication_checks_only_candidate_closure_despite_unreachable_controller_corruption() {
+    use af_git::task::ImportGuard;
+    let (root, source, base, ctl) = setup("controller-unreachable");
+    let a = ctl
+        .allocate(
+            &source.join(".git"),
+            &root,
+            "task",
+            &base,
+            "refs/heads/af/run/task/head",
+            limits(),
+        )
+        .unwrap();
+    git(&a.path, &["commit", "--allow-empty", "-qm", "candidate"]);
+    let tip = git(&a.path, &["rev-parse", "HEAD"]);
+    let q = ctl
+        .collect_after_stop(&a, &root, "q", &tip, &tip, limits())
+        .unwrap();
+    git(&source, &["update-ref", "refs/heads/int-run", &base]);
+    let unrelated = source.join(".git/objects/ff").join("f".repeat(38));
+    fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
+    fs::write(&unrelated, "invalid unreachable object; preserve bytes").unwrap();
+    let blob = git(&source, &["rev-parse", &format!("{base}:file.txt")]);
+    let mut tree_bytes = b"0100644 file.txt\0".to_vec();
+    for chunk in blob.as_bytes().chunks_exact(2) {
+        tree_bytes.push(u8::from_str_radix(std::str::from_utf8(chunk).unwrap(), 16).unwrap());
+    }
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut hash = Command::new("/usr/bin/git")
+        .args(["hash-object", "--literally", "-t", "tree", "-w", "--stdin"])
+        .current_dir(&source)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    hash.stdin.take().unwrap().write_all(&tree_bytes).unwrap();
+    let hash = hash.wait_with_output().unwrap();
+    assert!(hash.status.success());
+    let bad_tree = String::from_utf8(hash.stdout).unwrap().trim().to_owned();
+    let strict = Command::new("/usr/bin/git")
+        .args(["fsck", "--strict", "--no-dangling", &bad_tree])
+        .current_dir(&source)
+        .output()
+        .unwrap();
+    assert!(
+        !strict.status.success()
+            && String::from_utf8_lossy(&strict.stderr).contains("zeroPaddedFilemode"),
+        "fixture did not create a strict-failing tree"
+    );
+    let bad_path = source
+        .join(".git/objects")
+        .join(&bad_tree[..2])
+        .join(&bad_tree[2..]);
+    let bad_before = fs::read(&bad_path).unwrap();
+    let before = fs::read(&unrelated).unwrap();
+    let result = ctl.publish_task(
+        &q,
+        ImportGuard {
+            integration_ref: "refs/heads/int-run",
+            expected_integration: &base,
+            task_ref: &a.branch,
+            expected_task: None,
+        },
+        limits(),
+    );
+    println!("unreachable_controller_corruption_publication={result:?}");
+    assert!(
+        result.is_ok(),
+        "unreachable controller input blocked a valid private closure"
+    );
+    assert_eq!(git(&source, &["rev-parse", &a.branch]), tip);
+    assert_eq!(fs::read(&unrelated).unwrap(), before);
+    assert_eq!(fs::read(&bad_path).unwrap(), bad_before);
+    assert_eq!(git(&source, &["rev-parse", "refs/heads/main"]), base);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn publication_reobservation_refuses_both_live_and_dangling_symbolic_aliases() {
+    let mut accepted = Vec::new();
+    for target in ["refs/heads/main", "refs/heads/not-present"] {
+        let (root, source, base, ctl) = setup(if target.ends_with("main") {
+            "observe-alias-live"
+        } else {
+            "observe-alias-dangling"
+        });
+        let a = ctl
+            .allocate(
+                &source.join(".git"),
+                &root,
+                "task",
+                &base,
+                "refs/heads/af/run/task/head",
+                limits(),
+            )
+            .unwrap();
+        let q = ctl
+            .collect_after_stop(&a, &root, "q", &base, &base, limits())
+            .unwrap();
+        git(&source, &["symbolic-ref", &a.branch, target]);
+        let result = ctl.publication_refs(&q);
+        println!("reobserve_target={target} result={result:?}");
+        if result.is_ok() {
+            accepted.push(target);
+        }
+        assert_eq!(git(&source, &["symbolic-ref", &a.branch]), target);
+        fs::remove_dir_all(root).unwrap();
+    }
+    assert!(
+        accepted.is_empty(),
+        "symbolic aliases reported as direct/absent refs: {accepted:?}"
+    );
+}
+
+#[test]
+fn cross_pack_worker_collection_and_publication_preserve_exact_oids_in_both_orders() {
+    use af_git::task::ImportGuard;
+    use std::io::Write;
+    use std::process::Stdio;
+    let mut failures = Vec::new();
+    for child_first in [true, false] {
+        let (root, source, base, ctl) = setup(if child_first {
+            "worker-crosspack-child-first"
+        } else {
+            "worker-crosspack-base-first"
+        });
+        let a = ctl
+            .allocate(
+                &source.join(".git"),
+                &root,
+                "task",
+                &base,
+                "refs/heads/af/run/task/head",
+                limits(),
+            )
+            .unwrap();
+        let pack_dir = a.path.join(".git/objects/pack");
+        let base_pack = fs::read_dir(&pack_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.extension().is_some_and(|e| e == "pack"))
+            .unwrap();
+        let base_bytes = fs::read(base_pack).unwrap();
+        fs::write(a.path.join("file.txt"), "cross-pack RED\n").unwrap();
+        git(&a.path, &["commit", "-qam", "RED"]);
+        let red = git(&a.path, &["rev-parse", "HEAD"]);
+        git(
+            &a.path,
+            &["commit", "--allow-empty", "-qm", "GREEN handoff"],
+        );
+        let tip = git(&a.path, &["rev-parse", "HEAD"]);
+        let mut pack = Command::new("/usr/bin/git")
+            .args(["pack-objects", "--revs", "--stdout"])
+            .current_dir(&a.path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        pack.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{tip}\n^{base}\n").as_bytes())
+            .unwrap();
+        let pack = pack.wait_with_output().unwrap();
+        assert!(pack.status.success());
+        for entry in fs::read_dir(&pack_dir).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let low = pack_dir.join(format!("pack-{}.pack", "0".repeat(40)));
+        let high = pack_dir.join(format!("pack-{}.pack", "f".repeat(40)));
+        fs::write(
+            &low,
+            if child_first {
+                &pack.stdout
+            } else {
+                &base_bytes
+            },
+        )
+        .unwrap();
+        fs::write(
+            &high,
+            if child_first {
+                &base_bytes
+            } else {
+                &pack.stdout
+            },
+        )
+        .unwrap();
+        git(&a.path, &["index-pack", low.to_str().unwrap()]);
+        git(&a.path, &["index-pack", high.to_str().unwrap()]);
+        git(&a.path, &["prune-packed"]);
+        git(&a.path, &["fsck", "--strict", "--no-dangling"]);
+        let collected = ctl.collect_after_stop(&a, &root, "q", &tip, &tip, limits());
+        println!(
+            "worker_crosspack_child_first={child_first} strict_source_fsck=PASS collect={collected:?}"
+        );
+        match collected {
+            Err(error) => failures.push((child_first, error.to_string())),
+            Ok(q) => {
+                git(&source, &["update-ref", "refs/heads/int-run", &base]);
+                ctl.publish_task(
+                    &q,
+                    ImportGuard {
+                        integration_ref: "refs/heads/int-run",
+                        expected_integration: &base,
+                        task_ref: &a.branch,
+                        expected_task: None,
+                    },
+                    limits(),
+                )
+                .unwrap();
+                assert_eq!(git(&source, &["rev-parse", &a.branch]), tip);
+                assert!(git(&source, &["rev-list", &a.branch]).contains(&red));
+                assert_eq!(git(&source, &["rev-parse", "refs/heads/int-run"]), base);
+                fs::remove_dir_all(root).unwrap();
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "cross-pack collection failures: {failures:?}"
+    );
+}
+
+#[test]
+fn corrupt_or_incomplete_private_candidate_closure_never_publishes() {
+    use af_git::task::{ImportGuard, PublicationError};
+    for corrupt in [true, false] {
+        let (root, source, base, ctl) = setup(if corrupt {
+            "candidate-corrupt"
+        } else {
+            "candidate-incomplete"
+        });
+        let a = ctl
+            .allocate(
+                &source.join(".git"),
+                &root,
+                "task",
+                &base,
+                "refs/heads/af/run/task/head",
+                limits(),
+            )
+            .unwrap();
+        git(&a.path, &["commit", "--allow-empty", "-qm", "candidate"]);
+        let tip = git(&a.path, &["rev-parse", "HEAD"]);
+        let q = ctl
+            .collect_after_stop(&a, &root, "q", &tip, &tip, limits())
+            .unwrap();
+        let candidate = q.path().join("objects").join(&tip[..2]).join(&tip[2..]);
+        assert!(candidate.is_file());
+        if corrupt {
+            fs::write(&candidate, "broken candidate").unwrap();
+        } else {
+            fs::remove_file(&candidate).unwrap();
+        }
+        git(&source, &["update-ref", "refs/heads/int-run", &base]);
+        let result = ctl.publish_task(
+            &q,
+            ImportGuard {
+                integration_ref: "refs/heads/int-run",
+                expected_integration: &base,
+                task_ref: &a.branch,
+                expected_task: None,
+            },
+            limits(),
+        );
+        assert!(matches!(result, Err(PublicationError::Refused(_))));
+        assert_eq!(ctl.publication_refs(&q).unwrap().task, None);
+        assert_eq!(git(&source, &["rev-parse", "refs/heads/main"]), base);
+        git(&source, &["fsck", "--strict", "--no-dangling"]);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

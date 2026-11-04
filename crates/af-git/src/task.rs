@@ -145,6 +145,60 @@ impl Dir {
         Ok(out)
     }
 }
+/// Git omits dangling aliases from for-each-ref; inspect the pinned loose ref
+/// as well so recovery cannot mistake an alias for an absent/direct ref.
+fn reject_symbolic_ref(controller: &Dir, name: &str) -> Result<()> {
+    let mut parts: Vec<_> = name.split('/').collect();
+    let leaf = parts
+        .pop()
+        .ok_or_else(|| invalid("missing ref component"))?;
+    let mut dir = Dir::open(&controller.path)?;
+    for part in parts {
+        component(part)?;
+        dir = match dir.child(part.as_ref()) {
+            Ok(dir) => dir,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+    }
+    let fd = match rf::openat(
+        &dir.fd,
+        leaf,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    let before = rf::fstat(&fd)?;
+    if rf::FileType::from_raw_mode(before.st_mode) != rf::FileType::RegularFile
+        || before.st_uid != rustix::process::getuid().as_raw()
+        || before.st_nlink != 1
+        || before.st_size > 4096
+    {
+        return Err(invalid("unsafe loose publication ref"));
+    }
+    let mut file = File::from(fd);
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file).take(4097).read_to_end(&mut bytes)?;
+    if !same_stat(&before, &rf::fstat(&file)?)
+        || !same_stat(
+            &before,
+            &rf::statat(&dir.fd, leaf, AtFlags::SYMLINK_NOFOLLOW)?,
+        )
+    {
+        return Err(invalid("publication ref changed during observation"));
+    }
+    if bytes.starts_with(b"ref:") {
+        return Err(invalid("publication ref is a symbolic alias"));
+    }
+    let value =
+        std::str::from_utf8(&bytes).map_err(|_| invalid("invalid publication ref bytes"))?;
+    oid(value.strip_suffix('\n').unwrap_or(value))?;
+    dir.verify()?;
+    controller.verify()
+}
 fn component(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 255
@@ -575,6 +629,8 @@ impl Git {
         if identity(&controller.fd)? != quarantine.controller_identity {
             return Err(invalid("controller repository identity changed").into());
         }
+        reject_symbolic_ref(&controller, guard.integration_ref)?;
+        reject_symbolic_ref(&controller, guard.task_ref)?;
         // Refuse a known symbolic alias early. The transaction also uses
         // --no-deref, so a concurrent alias replacement cannot redirect writes.
         let refs = self.run(
@@ -628,11 +684,10 @@ impl Git {
             &controller,
             &[
                 "--git-dir=.",
-                "fsck",
-                "--strict",
-                "--no-reflogs",
-                "--no-dangling",
-                "--no-progress",
+                "rev-list",
+                "--objects",
+                "--quiet",
+                "--missing=error",
                 &quarantine.candidate,
             ],
         )?;
@@ -670,12 +725,14 @@ impl Git {
             .nth(3)
             .ok_or_else(|| invalid("missing task run"))?;
         let integration = format!("refs/heads/int-{run}");
+        reject_symbolic_ref(&controller, &integration)?;
+        reject_symbolic_ref(&controller, &quarantine.branch)?;
         let bytes = self.run(
             &controller,
             &[
                 "--git-dir=.",
                 "for-each-ref",
-                "--format=%(refname) %(objectname)",
+                "--format=%(refname) %(objectname) %(symref)",
                 &integration,
                 &quarantine.branch,
             ],
@@ -687,9 +744,19 @@ impl Git {
             task: None,
         };
         for line in text.lines() {
-            let (name, value) = line
-                .split_once(' ')
+            let mut fields = line.splitn(3, ' ');
+            let name = fields
+                .next()
                 .ok_or_else(|| invalid("invalid publication ref output"))?;
+            let value = fields
+                .next()
+                .ok_or_else(|| invalid("invalid publication ref output"))?;
+            let symbolic = fields
+                .next()
+                .ok_or_else(|| invalid("invalid publication ref output"))?;
+            if (name == integration || name == quarantine.branch) && !symbolic.is_empty() {
+                return Err(invalid("publication ref is a symbolic alias"));
+            }
             oid(value)?;
             if name == integration {
                 refs.integration = Some(value.into());
@@ -698,6 +765,8 @@ impl Git {
                 refs.task = Some(value.into());
             }
         }
+        reject_symbolic_ref(&controller, &integration)?;
+        reject_symbolic_ref(&controller, &quarantine.branch)?;
         Ok(refs)
     }
     /// No privileged Git reads the task Gitdir. Caller must first prove stop.
