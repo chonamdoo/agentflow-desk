@@ -1440,9 +1440,19 @@ fn spool_read(world: &World, host: Host, event: &HostEvent, raw: &[u8]) -> Resul
     };
     let input = serde_json::from_slice::<Value>(raw).ok();
     let number = |key: &str| input.as_ref().and_then(|v| v["tool_input"][key].as_u64());
+    // Claude reports what it returned (`tool_response.file{content,
+    // startLine, numLines, totalLines}`, measured 2.1.318): the range, and
+    // the content's digest — never the text itself.
+    let returned = input.as_ref().map(|v| &v["tool_response"]["file"]);
+    let shown = |key: &str| returned.and_then(|f| f[key].as_u64());
+    let content_sha = returned
+        .and_then(|f| f["content"].as_str())
+        .map(|c| af_core::ledger::sha256_hex(c.as_bytes()));
     let line = json!({
         "schema": 1, "session_id": event.session_id, "attempt_hint": b.attempt,
         "file": file, "offset": number("offset"), "limit": number("limit"),
+        "start_line": shown("startLine"), "num_lines": shown("numLines"),
+        "total_lines": shown("totalLines"), "content_sha256": content_sha,
     });
     let mut bytes = serde_json::to_vec(&line).map_err(|e| e.to_string())?;
     bytes.push(b'\n');

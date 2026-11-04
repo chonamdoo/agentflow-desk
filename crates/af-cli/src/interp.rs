@@ -923,11 +923,22 @@ fn collect_reads(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<usize, F
         let offset = v["offset"].as_u64();
         let limit = v["limit"].as_u64();
         let lines = copy.split(|b| *b == b'\n').count();
-        let coverage = if offset.is_none() && limit.is_none() && lines <= HOST_READ_LINES {
-            "full"
-        } else {
-            "partial"
+        // The host's own report of what it returned wins: line 1 through the
+        // last line, and — when it reports the content — the pinned bytes.
+        let reported = match (
+            v["start_line"].as_u64(),
+            v["num_lines"].as_u64(),
+            v["total_lines"].as_u64(),
+        ) {
+            (Some(start), Some(n), Some(total)) => Some(start <= 1 && n >= total),
+            _ => None,
         };
+        let same_bytes = v["content_sha256"].as_str().map(|d| d == sha);
+        let whole = match reported {
+            Some(whole) => whole && same_bytes != Some(false),
+            None => offset.is_none() && limit.is_none() && lines <= HOST_READ_LINES,
+        };
+        let coverage = if whole { "full" } else { "partial" };
         l.push(rec(
             "skill.read",
             json!({"invocation": invocation, "attempt": attempt, "skill": skill, "file": rel,

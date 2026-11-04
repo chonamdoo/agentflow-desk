@@ -137,15 +137,22 @@ def _status_row(rp, run: str) -> dict:
     return next(r for r in json.loads(result.stdout.splitlines()[0])["runs"] if r["run"] == run)
 
 
-def _read(rp, ws: Path, path: Path, session: str = "sess-owner", **window) -> None:
+def _read(rp, ws: Path, path: Path, session: str = "sess-owner", content: str | None = None, **window) -> None:
+    # The PostToolUse Read payload shape measured on Claude Code 2.1.318 (2026-11-04 probe).
+    text = path.read_text(encoding="utf-8") if content is None and path.is_file() else (content or "")
+    lines = text.count("\n") + 1
+    start = window.get("offset", 1)
+    shown = min(window.get("limit", lines), lines - start + 1)
     payload = {"session_id": session, "cwd": str(ws), "tool_name": "Read", "hook_event_name": "PostToolUse",
                "tool_use_id": "toolu_r", "tool_input": {"file_path": str(path), **window},
-               "tool_response": {"type": "text", "file": {"filePath": str(path)}}}
+               "tool_response": {"type": "text", "file": {"filePath": str(path), "content": text,
+                                                          "startLine": start, "numLines": shown,
+                                                          "totalLines": lines}}}
     assert bh.hook(rp, "spool-command-run", payload, cwd=ws).returncode == 0
 
 
 def test_a_host_read_of_a_pinned_skill_file_is_an_observation_only(af_bin: Path, tmp_path: Path):
-    """원장 #181 — 유지(열람 관측은 완료 증거·`next()` 입력이 아니다) / #232 — 유지(owner 세션에만 귀속) — 설계 §32.x `feat/1b-skill-index`: owner 세션의 Claude `Read`가 이 run의 `bundle/skills/` 아래 pin된 파일이면 다음 `continue`가 `skill.read{skill, file, sha256, offset, limit, coverage}`를 남기고(범위 없이 2,000줄 이하 = `full`, 범위 지정 = `partial`), bundle 밖·다른 세션·pin 밖 파일은 기록하지 않으며, Decision은 읽기와 무관하고 `af status`가 `skills_read`로 표시만 한다."""
+    """원장 #181 — 유지(열람 관측은 완료 증거·`next()` 입력이 아니다) / #232 — 유지(owner 세션에만 귀속) — 설계 §32.x `feat/1b-skill-index`: owner 세션의 Claude `Read`가 이 run의 `bundle/skills/` 아래 pin된 파일이면 다음 `continue`가 `skill.read{skill, file, sha256, offset, limit, coverage}`를 남기고(host 보고 범위가 1행~끝이고 반환 내용 digest가 pin과 같으면 `full`, 범위 지정·다른 바이트 = `partial`), bundle 밖·다른 세션·pin 밖 파일은 기록하지 않으며, Decision은 읽기와 무관하고 `af status`가 `skills_read`로 표시만 한다."""
     rp = sh.setup(af_bin, tmp_path)
     body = _body("READBODY", 6000)
     _skill(rp, "big", body, files={"references/guide.md": "# guide\n"})
@@ -161,10 +168,12 @@ def test_a_host_read_of_a_pinned_skill_file_is_an_observation_only(af_bin: Path,
     _read(rp, ws, tree / "references" / "guide.md", offset=1, limit=1)
     _read(rp, ws, rp.leader / ".agent-flow" / "local-skills" / "big" / "SKILL.md")
     _read(rp, ws, tree / "SKILL.md", session="sess-stranger")
+    _read(rp, ws, tree / "SKILL.md", content="not the pinned bytes\n")
     after = sh.report(sh.af(rp, "continue", "--run", run, cwd=ws))["decision"]
     assert after == before
     reads = [r["payload"] for r in sh.records(rp, run) if r["type"] == "skill.read"]
     assert [(r["skill"], r["file"], r["coverage"], r["offset"], r["limit"]) for r in reads] == [
-        ("big", "SKILL.md", "full", None, None), ("big", "references/guide.md", "partial", 1, 1)]
+        ("big", "SKILL.md", "full", None, None), ("big", "references/guide.md", "partial", 1, 1),
+        ("big", "SKILL.md", "partial", None, None)]  # returned bytes are not the pin
     assert reads[0]["sha256"] == _sha(body)
     assert _status_row(rp, run)["skills_read"] == {"big": "full"}
