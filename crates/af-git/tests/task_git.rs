@@ -937,7 +937,7 @@ fn committed_ref_with_lost_output_is_unknown_and_reobserved_without_republishing
         .unwrap();
     git(&source, &["update-ref", "refs/heads/int-run", &base]);
     let wrapper = root.join("git-output-loss");
-    fs::write(&wrapper, "#!/bin/sh\ncase \"$*\" in *' update-ref --stdin') /usr/bin/git \"$@\" || exit $?; /usr/bin/head -c 2097152 /dev/zero;; *) exec /usr/bin/git \"$@\";; esac\n").unwrap();
+    fs::write(&wrapper, "#!/bin/sh\ncase \"$*\" in *' update-ref --no-deref --stdin') /usr/bin/git \"$@\" || exit $?; /usr/bin/head -c 2097152 /dev/zero;; *) exec /usr/bin/git \"$@\";; esac\n").unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
     let lossy = Git::new(wrapper, Duration::from_secs(20)).unwrap();
     let guard = ImportGuard {
@@ -1132,4 +1132,113 @@ fn publication_rejects_valid_replacement_repositories_and_wrong_ref_names() {
         assert!(q.path().exists());
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn symbolic_task_ref_cannot_redirect_publication_into_the_leader() {
+    use af_git::task::ImportGuard;
+    let (root, source, base, ctl) = setup("symbolic-task-ref");
+    let a = ctl
+        .allocate(
+            &source.join(".git"),
+            &root,
+            "task",
+            &base,
+            "refs/heads/af/run/task/head",
+            limits(),
+        )
+        .unwrap();
+    git(&source, &["update-ref", "refs/heads/int-run", &base]);
+    let q0 = ctl
+        .collect_after_stop(&a, &root, "q0", &base, &base, limits())
+        .unwrap();
+    let mut guard = ImportGuard {
+        integration_ref: "refs/heads/int-run",
+        expected_integration: &base,
+        task_ref: &a.branch,
+        expected_task: None,
+    };
+    ctl.publish_task(&q0, guard, limits()).unwrap();
+    git(&a.path, &["commit", "--allow-empty", "-qm", "candidate"]);
+    let tip = git(&a.path, &["rev-parse", "HEAD"]);
+    let q1 = ctl
+        .collect_after_stop(&a, &root, "q1", &tip, &tip, limits())
+        .unwrap();
+    git(&source, &["symbolic-ref", &a.branch, "refs/heads/main"]);
+    guard.expected_task = Some(&base);
+    let result = ctl.publish_task(&q1, guard, limits());
+    let leader = git(&source, &["rev-parse", "refs/heads/main"]);
+    println!("publication={result:?} leader_before={base} leader_after={leader} candidate={tip}");
+    assert_eq!(
+        leader, base,
+        "symbolic owned task ref redirected a controller write into leader"
+    );
+    assert!(
+        result.is_err(),
+        "symbolic task refs must refuse before publication"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn symbolic_ref_race_at_transaction_dispatch_cannot_write_the_leader() {
+    use af_git::task::ImportGuard;
+    let (root, source, base, ctl) = setup("symbolic-task-race");
+    let a = ctl
+        .allocate(
+            &source.join(".git"),
+            &root,
+            "task",
+            &base,
+            "refs/heads/af/run/task/head",
+            limits(),
+        )
+        .unwrap();
+    git(&source, &["update-ref", "refs/heads/int-run", &base]);
+    let q0 = ctl
+        .collect_after_stop(&a, &root, "q0", &base, &base, limits())
+        .unwrap();
+    let mut guard = ImportGuard {
+        integration_ref: "refs/heads/int-run",
+        expected_integration: &base,
+        task_ref: &a.branch,
+        expected_task: None,
+    };
+    ctl.publish_task(&q0, guard, limits()).unwrap();
+    git(&a.path, &["commit", "--allow-empty", "-qm", "candidate"]);
+    let tip = git(&a.path, &["rev-parse", "HEAD"]);
+    let q1 = ctl
+        .collect_after_stop(&a, &root, "q1", &tip, &tip, limits())
+        .unwrap();
+    let wrapper = root.join("git-symref-race");
+    let marker = root.join("race-armed");
+    fs::write(&wrapper, format!("#!/bin/sh\ncase \"$*\" in *' update-ref '*'--stdin') /usr/bin/git symbolic-ref refs/heads/af/run/task/head refs/heads/main || exit $?; /usr/bin/git symbolic-ref refs/heads/af/run/task/head > '{}';; esac\nexec /usr/bin/git \"$@\"\n", marker.display())).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let race = Git::new(wrapper, Duration::from_secs(20)).unwrap();
+    guard.expected_task = Some(&base);
+    let result = race.publish_task(&q1, guard, limits());
+    assert_eq!(
+        fs::read_to_string(&marker).unwrap(),
+        "refs/heads/main\n",
+        "race fixture never installed the alias"
+    );
+    let leader = git(&source, &["rev-parse", "refs/heads/main"]);
+    println!(
+        "raced_publication={result:?} leader_before={base} leader_after={leader} candidate={tip}"
+    );
+    assert_eq!(
+        leader, base,
+        "late symbolic alias redirected publication into leader"
+    );
+    assert!(result.is_ok());
+    assert_eq!(git(&source, &["rev-parse", &a.branch]), tip);
+    assert!(
+        !Command::new("/usr/bin/git")
+            .args(["symbolic-ref", "--quiet", &a.branch])
+            .current_dir(&source)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::remove_dir_all(root).unwrap();
 }

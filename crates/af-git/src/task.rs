@@ -575,6 +575,27 @@ impl Git {
         if identity(&controller.fd)? != quarantine.controller_identity {
             return Err(invalid("controller repository identity changed").into());
         }
+        // Refuse a known symbolic alias early. The transaction also uses
+        // --no-deref, so a concurrent alias replacement cannot redirect writes.
+        let refs = self.run(
+            &controller,
+            &[
+                "--git-dir=.",
+                "for-each-ref",
+                "--format=%(refname) %(symref)",
+                guard.integration_ref,
+                guard.task_ref,
+            ],
+        )?;
+        let refs = std::str::from_utf8(&refs).map_err(|_| invalid("invalid ref metadata"))?;
+        for line in refs.lines() {
+            let (name, symbolic) = line
+                .split_once(' ')
+                .ok_or_else(|| invalid("invalid ref metadata"))?;
+            if (name == guard.integration_ref || name == guard.task_ref) && !symbolic.is_empty() {
+                return Err(invalid("publication refs must not be symbolic aliases").into());
+            }
+        }
         self.run(
             &source,
             &[
@@ -630,7 +651,7 @@ impl Git {
         );
         self.run_input(
             &controller,
-            &["--git-dir=.", "update-ref", "--stdin"],
+            &["--git-dir=.", "update-ref", "--no-deref", "--stdin"],
             Some(transaction.as_bytes()),
         )
         .map_err(PublicationError::Unknown)?;
