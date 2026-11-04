@@ -763,6 +763,21 @@ mod tests {
         assert!(check_roots(&[file], &writable(&hardlink)).is_err());
     }
 
+    #[test]
+    fn review_missing_whole_authority_root_is_unresolvable() {
+        let tree = Tree::new("missing-authority");
+        let writable = vec![OwnedFd::from(
+            std::fs::File::open(tree.0.join("home")).unwrap(),
+        )];
+        let outside = tree.0.join("outside");
+        assert!(check_roots(std::slice::from_ref(&outside), &writable).is_ok());
+        let missing = outside.join("absent-authority");
+        let error = check_roots(&[missing.clone()], &writable)
+            .expect_err("missing authority root was accepted");
+        assert_eq!(error.name, missing);
+        assert!(matches!(error.reason, Reason::Unresolvable(_)));
+    }
+
     impl Drop for Tree {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);

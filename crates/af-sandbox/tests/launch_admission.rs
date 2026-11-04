@@ -238,3 +238,44 @@ fn closed_standard_descriptors_do_not_replace_the_admission_channel() {
     );
     assert_eq!(fs::read(f.0.join("first-write")).unwrap(), b"owned");
 }
+
+#[test]
+fn pre_admission_chdir_failure_keeps_the_actual_spawn_errno() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let mut command = Command::new("/bin/true");
+    command.current_dir(f.0.join("missing-cwd"));
+    let mut called = false;
+    let outcome = supervise::run_admitted(command, limits(), || Ok(()), &mut |_| {
+        called = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!called);
+    assert_eq!(outcome.spawn_errno, Some(libc::ENOENT), "{outcome:?}");
+}
+
+#[test]
+fn admission_refusal_is_distinct_from_a_spawn_errno() {
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let marker = f.0.join("must-not-execute");
+    let mut command = Command::new("/bin/sh");
+    command
+        .current_dir(&f.0)
+        .args(["-c", "touch must-not-execute"]);
+    let mut called = false;
+    let outcome = supervise::run_admitted(command, limits(), || Ok(()), &mut |_| {
+        called = true;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "existing launch owner",
+        ))
+    });
+    assert!(called);
+    assert!(!marker.exists());
+    assert!(
+        matches!(outcome, Err(ref e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+        "{outcome:?}"
+    );
+}

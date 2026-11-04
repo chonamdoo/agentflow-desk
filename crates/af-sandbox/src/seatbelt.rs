@@ -23,7 +23,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::network::Network;
-use crate::profile::Access;
+use crate::profile::{Access, ProfileKind};
 
 /// The system sandbox launcher (SIP-protected; §13 host toolchain class:
 /// fixed path, digest observed).
@@ -77,6 +77,15 @@ fn filter(rule: &Resolved) -> String {
 /// The SBPL of a profile: `rules` resolved, `network` the child's network,
 /// `protected` the resolved host configuration paths no write may reach.
 pub fn sbpl(rules: &[Resolved], network: Network, protected: &[PathBuf]) -> String {
+    sbpl_for_kind(rules, network, protected, ProfileKind::Verify)
+}
+
+pub fn sbpl_for_kind(
+    rules: &[Resolved],
+    network: Network,
+    protected: &[PathBuf],
+    _kind: ProfileKind,
+) -> String {
     let mut out = String::from("(version 1)\n(deny default)\n");
     out.push_str("(allow process-fork)\n(allow process-exec)\n");
     out.push_str("(allow signal (target same-sandbox))\n");
@@ -223,7 +232,7 @@ mod mac {
             protected.push(resolution.path);
         }
         Ok(Prepared {
-            policy: sbpl(&rules, profile.network, &protected),
+            policy: sbpl_for_kind(&rules, profile.network, &protected, profile.kind),
             writable_roots,
         })
     }
@@ -312,6 +321,17 @@ mod tests {
             policy
                 .trim_end()
                 .ends_with("(deny file-write* (subpath \"/Users/a/.codex\"))")
+        );
+    }
+
+    #[test]
+    fn review_managed_policy_omits_global_posix_ipc() {
+        let diagnostic = sbpl(&[], Network::Inherit, &[]);
+        assert!(diagnostic.contains("(allow ipc-posix-shm* ipc-posix-sem)"));
+        let managed = sbpl_for_kind(&[], Network::Inherit, &[], ProfileKind::ManagedWorker);
+        assert!(
+            !managed.contains("(allow ipc-posix-shm* ipc-posix-sem)"),
+            "{managed}"
         );
     }
 

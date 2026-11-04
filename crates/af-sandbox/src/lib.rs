@@ -302,6 +302,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_managed_profile_requires_pre_exec_owner_and_protection() {
+        let mut profile = reviewer_profile(&ReviewerPaths {
+            checkout: "/".into(),
+            scratch: "/tmp/private-worker".into(),
+            provider_state: "/tmp/private-home".into(),
+        });
+        profile.kind = ProfileKind::ManagedWorker;
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(1),
+            grace: KILL_GRACE,
+            output_limit: 1024,
+        };
+        let mut called = false;
+        let observed = execute_observed(
+            Backend::Unavailable { abi: None },
+            &profile,
+            &[],
+            &["/bin/true".into()],
+            limits,
+            &mut |_, _| called = true,
+        );
+        assert!(!called);
+        assert!(
+            matches!(observed, Err(ExecError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{observed:?}"
+        );
+        let admitted = execute_admitted(
+            Backend::Unavailable { abi: None },
+            &profile,
+            &[],
+            &["/bin/true".into()],
+            limits,
+            &mut |_| {
+                called = true;
+                Ok(())
+            },
+        );
+        assert!(!called);
+        assert!(
+            matches!(admitted, Err(ExecError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{admitted:?}"
+        );
+    }
+
+    #[test]
     fn probe_without_backend_lists_no_launchable_profile() {
         assert_eq!(
             probe_json(backend::classify_abi(0)),
