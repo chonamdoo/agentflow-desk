@@ -98,7 +98,13 @@ fn absent_on_this_host(error: &io::Error) -> bool {
 }
 
 /// Open every rule path and build the ruleset (supervisor side).
-pub fn prepare(backend: Backend, profile: &Profile) -> Result<Prepared, PrepareError> {
+/// `protected_parents` are used by the Seatbelt backend only: Landlock
+/// protects by the pre-launch check ([`crate::protect::check`]).
+pub fn prepare(
+    backend: Backend,
+    profile: &Profile,
+    _protected_parents: &[std::path::PathBuf],
+) -> Result<Prepared, PrepareError> {
     let mut unscoped = Ruleset::default()
         .handle_access(AccessFs::from_all(TARGET_ABI))
         .map_err(ruleset_error)?;
@@ -325,6 +331,15 @@ impl Prepared {
     /// system entries such as `/dev/shm`), the objects the rules bind.
     pub fn writable_roots(&self) -> &[OwnedFd] {
         &self.writable_roots
+    }
+
+    /// The command line as given: Landlock confines in the child.
+    pub fn command_line(
+        &self,
+        program: &std::ffi::OsString,
+        args: &[std::ffi::OsString],
+    ) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
+        (program.clone(), args.to_vec())
     }
 
     /// Confine the calling process. Runs in the child between `fork` and

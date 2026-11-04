@@ -3445,7 +3445,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     let reviewers = json!({
         "available": pool.len(), "required": 2,
         "pool": pool.iter().map(|r| r.provider.clone()).collect::<Vec<_>>(),
-        "backend": if backend.is_available() { json!("landlock") } else { Value::Null },
+        "backend": backend.name().map_or(Value::Null, |n| json!(n)),
     });
     banners.push(banner(
         "W-REVIEW",
@@ -3454,6 +3454,12 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                 "reviewers available: {} ({}) — they run in an isolated HOME without login files and authenticate from the environment `af continue` runs in",
                 pool.len(),
                 reviewers["pool"]
+            )
+        } else if !backend.is_available() && cfg!(target_os = "macos") {
+            format!(
+                "reviewers available: {} of 2 required — no Seatbelt sandbox backend ({} does not run); the review node will block review_unavailable",
+                pool.len(),
+                af_sandbox::seatbelt::SANDBOX_EXEC
             )
         } else if !backend.is_available() {
             format!(

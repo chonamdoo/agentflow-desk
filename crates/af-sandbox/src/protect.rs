@@ -558,10 +558,50 @@ pub fn check(parents: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> 
     Ok(())
 }
 
-/// No separation check on this system yet (§32.x feat/1b-darwin-port): it
-/// refuses, so nothing is launched without the check (the Seatbelt backend
-/// brings its own).
-#[cfg(not(target_os = "linux"))]
+/// The real path a descriptor names now (`F_GETPATH`).
+#[cfg(target_os = "macos")]
+fn fd_path(fd: &OwnedFd) -> Result<PathBuf, String> {
+    use std::os::fd::AsRawFd as _;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+    // SAFETY: F_GETPATH writes a NUL-terminated path of at most PATH_MAX bytes.
+    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    Ok(PathBuf::from(OsStr::from_bytes(&buf[..end])))
+}
+
+/// macOS (§32.x feat/1b-darwin-port, Seatbelt): writes into a protected
+/// host configuration name are denied by the profile itself (its last
+/// rules), so the only launch that cannot be kept safe is a writable root
+/// that lies beneath a protected name — the denial would cut the run's own
+/// write set. That is refused before anything runs (`ContainsWritable`).
+#[cfg(target_os = "macos")]
+pub fn check(parents: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    let mut roots = Vec::with_capacity(writable.len());
+    for fd in writable {
+        let path = fd_path(fd).map_err(|why| unresolvable(Path::new("<writable root>"), why))?;
+        roots.push(std::fs::canonicalize(&path).unwrap_or(path));
+    }
+    for parent in parents {
+        let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.clone());
+        for name in HOST_CONFIG_NAMES {
+            let named = base.join(name);
+            let target = std::fs::canonicalize(&named).ok();
+            for protected in std::iter::once(&named).chain(target.as_ref()) {
+                if let Some(root) = roots.iter().find(|root| root.starts_with(protected)) {
+                    return Err(conflict(&named, protected, root, Reason::ContainsWritable));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// No separation check on this system: it refuses, so nothing is launched
+/// without one.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn check(parents: &[PathBuf], _writable: &[OwnedFd]) -> Result<(), Conflict> {
     match parents.first() {
         None => Ok(()),

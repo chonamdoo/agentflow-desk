@@ -1,0 +1,312 @@
+//! The Seatbelt backend (macOS; design §32.x feat/1b-darwin-port step 3).
+//!
+//! A confined child runs as `/usr/bin/sandbox-exec -p <SBPL> -- <argv>` —
+//! the system's own sandbox launcher (the mechanism Codex CLI and Claude
+//! Code use on macOS), not the private `sandbox_init()` call. The SBPL is
+//! generated from the same [`Profile`] data as the Landlock ruleset:
+//!
+//! - `(deny default)`, then each rule's path (resolved: `/etc` is
+//!   `/private/etc`) with `file-read*`, and `file-write*` for read-write and
+//!   device rules (`subpath` for a directory, `literal` for a file);
+//! - `file-read-metadata` everywhere — Landlock never mediated `stat(2)`
+//!   either, so path resolution behaves the same;
+//! - process, signal and sysctl rules scoped to the sandbox, and a fixed
+//!   list of system mach services (`[추정 — macOS CI 실측으로 확정]`);
+//! - `network*` allowed for an inherited network, denied for an isolated one;
+//! - last, `(deny file-write* …)` for every protected host configuration
+//!   name (#321): SBPL's last matching rule wins, so the denial holds even
+//!   where the name lies beneath a writable root.
+//!
+//! [`sbpl`] is a pure function of resolved rules and is tested on every
+//! system; launching exists only on macOS.
+
+use std::path::{Path, PathBuf};
+
+use crate::network::Network;
+use crate::profile::Access;
+
+/// The system sandbox launcher (SIP-protected; §13 host toolchain class:
+/// fixed path, digest observed).
+pub const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
+
+/// System mach services a confined build or reviewer needs to start
+/// (directory services, logging, notifications, TLS trust) —
+/// `[추정: macOS CI 실측으로 가감]`.
+pub const MACH_SERVICES: [&str; 11] = [
+    "com.apple.SecurityServer",
+    "com.apple.bsd.dirhelper",
+    "com.apple.coreservices.launchservicesd",
+    "com.apple.logd",
+    "com.apple.system.DirectoryService.libinfo_v1",
+    "com.apple.system.logger",
+    "com.apple.system.notification_center",
+    "com.apple.system.opendirectoryd.libinfo",
+    "com.apple.system.opendirectoryd.membership",
+    "com.apple.trustd",
+    "com.apple.trustd.agent",
+];
+
+/// One rule with its path already resolved on this host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Resolved {
+    pub path: PathBuf,
+    pub access: Access,
+    pub is_dir: bool,
+}
+
+/// An SBPL string literal (`"` and `\` escaped).
+pub fn quote(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        if ch == '"' || ch == '\\' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
+}
+
+fn filter(rule: &Resolved) -> String {
+    let kind = if rule.is_dir { "subpath" } else { "literal" };
+    format!("({kind} {})", quote(&rule.path))
+}
+
+/// The SBPL of a profile: `rules` resolved, `network` the child's network,
+/// `protected` the resolved host configuration paths no write may reach.
+pub fn sbpl(rules: &[Resolved], network: Network, protected: &[PathBuf]) -> String {
+    let mut out = String::from("(version 1)\n(deny default)\n");
+    out.push_str("(allow process-fork)\n(allow process-exec)\n");
+    out.push_str("(allow signal (target same-sandbox))\n");
+    out.push_str("(allow process-info* (target same-sandbox))\n");
+    out.push_str("(allow sysctl-read)\n");
+    out.push_str("(allow ipc-posix-shm* ipc-posix-sem)\n");
+    out.push_str("(allow file-read-metadata)\n");
+    out.push_str("(allow mach-lookup\n");
+    for service in MACH_SERVICES {
+        out.push_str(&format!("  (global-name \"{service}\")\n"));
+    }
+    out.push_str(")\n");
+    for rule in rules {
+        let target = filter(rule);
+        out.push_str(&format!("(allow file-read* {target})\n"));
+        if rule.access != Access::Read {
+            out.push_str(&format!("(allow file-write* {target})\n"));
+        }
+        if rule.access == Access::Device {
+            out.push_str(&format!("(allow file-ioctl {target})\n"));
+        }
+    }
+    match network {
+        Network::Inherit => out.push_str("(allow network*)\n"),
+        Network::Isolated => out.push_str("(deny network*)\n"),
+    }
+    for path in protected {
+        out.push_str(&format!("(deny file-write* (subpath {}))\n", quote(path)));
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+pub use mac::{Prepared, prepare, probe};
+
+#[cfg(target_os = "macos")]
+mod mac {
+    use std::ffi::OsString;
+    use std::io;
+    use std::os::fd::OwnedFd;
+    use std::path::{Path, PathBuf};
+
+    use super::{Resolved, SANDBOX_EXEC, sbpl};
+    use crate::backend::{Backend, PrepareError};
+    use crate::profile::{Access, Profile};
+    use crate::protect::HOST_CONFIG_NAMES;
+
+    /// `Seatbelt` when the launcher runs a trivially allowed command.
+    pub fn probe() -> Backend {
+        let ok = std::fs::symlink_metadata(SANDBOX_EXEC).is_ok_and(|m| m.is_file())
+            && std::process::Command::new(SANDBOX_EXEC)
+                .args(["-p", "(version 1)(allow default)", "/usr/bin/true"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+        if ok {
+            Backend::Seatbelt
+        } else {
+            Backend::Unavailable { abi: None }
+        }
+    }
+
+    /// A profile ready to launch: the SBPL and the descriptors of every
+    /// writable root (for the #321 containment check).
+    pub struct Prepared {
+        policy: String,
+        writable_roots: Vec<OwnedFd>,
+    }
+
+    fn absent(error: &io::Error) -> bool {
+        matches!(
+            error.raw_os_error(),
+            Some(libc::ENOENT | libc::ENXIO | libc::ENODEV)
+        )
+    }
+
+    /// The resolved paths of the protected host configuration names: the
+    /// real path of each existing name (and of the name itself under its
+    /// resolved parent, so a link swapped later is still covered).
+    fn protected_paths(parents: &[PathBuf]) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for parent in parents {
+            let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.clone());
+            for name in HOST_CONFIG_NAMES {
+                let named = base.join(name);
+                if let Ok(real) = std::fs::canonicalize(&named)
+                    && !out.contains(&real)
+                {
+                    out.push(real);
+                }
+                if !out.contains(&named) {
+                    out.push(named);
+                }
+            }
+        }
+        out
+    }
+
+    /// Resolve every rule (a missing required path is an error, a missing
+    /// system entry is skipped) and build the SBPL.
+    pub fn prepare(
+        _backend: Backend,
+        profile: &Profile,
+        protected_parents: &[PathBuf],
+    ) -> Result<Prepared, PrepareError> {
+        let mut rules = Vec::new();
+        let mut writable_roots = Vec::new();
+        for rule in &profile.rules {
+            let shown = rule.path.display().to_string();
+            let real = match std::fs::canonicalize(&rule.path) {
+                Ok(real) => real,
+                Err(error) if !rule.required && absent(&error) => continue,
+                Err(error) => {
+                    return Err(PrepareError::Path {
+                        path: shown,
+                        reason: error.to_string(),
+                    });
+                }
+            };
+            let is_dir = Path::new(&real).is_dir();
+            if rule.access != Access::Read {
+                let fd = std::fs::File::open(&real).map_err(|error| PrepareError::Path {
+                    path: shown.clone(),
+                    reason: error.to_string(),
+                })?;
+                writable_roots.push(OwnedFd::from(fd));
+            }
+            rules.push(Resolved {
+                path: real,
+                access: rule.access,
+                is_dir,
+            });
+        }
+        Ok(Prepared {
+            policy: sbpl(&rules, profile.network, &protected_paths(protected_parents)),
+            writable_roots,
+        })
+    }
+
+    impl Prepared {
+        pub fn writable_roots(&self) -> &[OwnedFd] {
+            &self.writable_roots
+        }
+
+        /// `sandbox-exec -p <SBPL> -- <program> <args…>`.
+        pub fn command_line(
+            &self,
+            program: &OsString,
+            args: &[OsString],
+        ) -> (OsString, Vec<OsString>) {
+            let mut out: Vec<OsString> = vec!["-p".into(), self.policy.clone().into(), "--".into()];
+            out.push(program.clone());
+            out.extend(args.iter().cloned());
+            (SANDBOX_EXEC.into(), out)
+        }
+
+        /// Nothing to do in the child: `sandbox-exec` confines it.
+        pub fn confine_in_child(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rule(path: &str, access: Access, is_dir: bool) -> Resolved {
+        Resolved {
+            path: PathBuf::from(path),
+            access,
+            is_dir,
+        }
+    }
+
+    #[test]
+    fn rules_become_read_and_write_filters_in_order() {
+        let policy = sbpl(
+            &[
+                rule("/usr", Access::Read, true),
+                rule("/private/etc/passwd", Access::Read, false),
+                rule("/run/checkout", Access::ReadWrite, true),
+                rule("/dev/null", Access::Device, false),
+            ],
+            Network::Inherit,
+            &[],
+        );
+        assert!(policy.starts_with("(version 1)\n(deny default)\n"));
+        assert!(policy.contains("(allow file-read* (subpath \"/usr\"))\n"));
+        assert!(!policy.contains("(allow file-write* (subpath \"/usr\"))"));
+        assert!(policy.contains("(allow file-read* (literal \"/private/etc/passwd\"))\n"));
+        assert!(policy.contains("(allow file-write* (subpath \"/run/checkout\"))\n"));
+        assert!(policy.contains("(allow file-ioctl (literal \"/dev/null\"))\n"));
+        assert!(policy.contains("(allow network*)\n"));
+        assert!(!policy.contains("(allow default)"));
+    }
+
+    #[test]
+    fn an_isolated_profile_denies_the_network_and_protected_names_are_denied_last() {
+        let protected = [
+            PathBuf::from("/Users/a/.claude"),
+            PathBuf::from("/Users/a/.codex"),
+        ];
+        let policy = sbpl(
+            &[rule("/Users/a", Access::ReadWrite, true)],
+            Network::Isolated,
+            &protected,
+        );
+        assert!(policy.contains("(deny network*)\n") && !policy.contains("(allow network*)"));
+        let write = policy
+            .find("(allow file-write* (subpath \"/Users/a\"))")
+            .unwrap();
+        let deny = policy
+            .find("(deny file-write* (subpath \"/Users/a/.claude\"))")
+            .unwrap();
+        assert!(
+            deny > write,
+            "the denial comes after the allow it overrides"
+        );
+        assert!(
+            policy
+                .trim_end()
+                .ends_with("(deny file-write* (subpath \"/Users/a/.codex\"))")
+        );
+    }
+
+    #[test]
+    fn paths_are_quoted_as_sbpl_strings() {
+        assert_eq!(quote(Path::new("/a \"b\"\\c")), "\"/a \\\"b\\\"\\\\c\"");
+    }
+}

@@ -1652,7 +1652,7 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
 - **넘긴 것**: 자격 증명이 필요한 미러(비밀이 든 init script는 거부; `gradle.properties`·env 전달은 별도 설계), 배포본 내용 digest 관측(디렉터리 pin처럼 경로만), `distributionBase=PROJECT`·상대 `distributionUrl` 검사, test-results JUnit 수집·다른 toolchain probe·`~/.m2`(앞 절 그대로).
 - **guard**: `test_declared_wrapper_dists_are_mirrored_read_only_into_the_run_gradle_home`, `test_a_wrapper_distribution_the_declaration_lacks_is_unavailable_not_fail`, `test_init_scripts_are_pinned_at_start_and_copied_byte_exact_into_each_verify`, `test_a_changed_init_script_bundle_copy_is_never_run`, `test_start_refuses_an_init_script_it_cannot_pin`, `test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path`(키 확장), opt-in `test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile`(이제 선언된 provisioning만 — 테스트의 배포본 seed 없음, 빌드는 `mavenCentral()`, 미러는 사용자 init script).
 
-### 32.x — `feat/1b-darwin-port` (macOS arm64, 2026-11-04 — 1·2단계 구현, 3단계 설계)
+### 32.x — `feat/1b-darwin-port` (macOS arm64, 2026-11-04 — 1–3단계 구현, 실기기 검증은 4단계)
 
 사용자 최종 운영 환경은 macOS다(2026-11-04 사용자 확인). §32.x `feat/1b-packaging`이 넘긴 소스 이식을 진행한다. 모델 입력·Decision·ledger 형식은 바꾸지 않는다. Linux 동작은 바이트 그대로 둔다(Linux 코드는 cfg로 그대로 남기고 macOS 분기를 더한다).
 
@@ -1674,14 +1674,14 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
   | export OS 정보 | `/proc/sys/kernel/{ostype,osrelease}` | `uname(2)` |
 
   **알려진 약화(표시)**: macOS에는 child subreaper가 없다. 그룹을 벗어나(`setsid`) launchd에 입양된 자손은 supervisor가 보지 못해 `escaped`로 잡히지 않는다. 그 자손도 상속한 sandbox 안이다(3단계). 같은 이유로 그런 자손의 종료 확인(INV-4 reviewer 잔존)은 process group·session 범위로만 한다.
-- **3단계 — Seatbelt backend(설계)**:
+- **3단계 — Seatbelt backend(구현, macOS 실행은 4단계에서 확인)**: `af-sandbox::seatbelt`. `Backend::Seatbelt`(이름 `seatbelt`, abi 없음, scope false). `prepare(backend, profile, protected_parents)`가 규칙을 실제 경로로 풀고(필수 경로 없음 = 오류, 시스템 항목 없음 = 건너뜀) SBPL을 만들며, `Prepared::command_line`이 argv를 감싼다(Landlock은 그대로). #321은 macOS에서 SBPL의 마지막 deny + 사전 `ContainsWritable` 거부로 성립한다. `start`·`doctor`의 backend 표시는 macOS에서 Seatbelt 문구(Linux 문구 불변). 세부:
   - 메커니즘: `/usr/bin/sandbox-exec -p <SBPL> -- <argv>`(Codex CLI·Claude Code가 macOS에서 쓰는 것과 같다; SIP 보호 시스템 경로, §13 host toolchain 등급 — 경로 고정, digest 관측). backend는 child pre-exec가 아니라 argv를 감싼다. 비공개 `sandbox_init()` 직접 호출은 쓰지 않는다.
   - probe: 그 경로가 정규 파일이고 `sandbox-exec -p '(version 1)(allow default)' /usr/bin/true`가 exit 0이면 `Backend::Seatbelt`.
   - SBPL은 `Profile`(같은 순수 데이터)에서 생성한다: `(version 1)(deny default)`. 규칙마다 `Read` → `file-read*`(디렉터리 `subpath`, 파일 `literal`), `ReadWrite`·`Device` → 거기에 `file-write*`를 더한다. 경로는 실제 경로(`realpath`, `/private/var`·firmlink 해소)로 쓴다. `process-fork`·`process-exec`·`signal (target same-sandbox)`·`sysctl-read`, 그리고 JVM·git·python 기동에 필요한 최소 mach 서비스만 허용한다(목록은 실측으로 확정, `[추정]`). `Network::Isolated` → `(deny network*)`(local 포함), 상속 → `(allow network*)`.
   - #321 보호: SBPL은 마지막 일치 규칙이 이긴다. 보호 대상 host 설정 이름(`HOST_CONFIG_NAMES` × 보호 부모)의 실제 경로마다 마지막에 `(deny file-write* (subpath …))`를 둔다. 쓰기 가능 루트가 보호 대상 **안**에 있으면(쓰기가 막혀 실행이 깨짐) 사전 거부(`ContainsWritable`)다.
   - macOS 시스템 읽기 집합은 `/System`·`/usr`·`/bin`·`/sbin`·`/Library/Developer/CommandLineTools`(git)·`/private/etc` 일부·`/dev/null|zero|random|urandom|tty`이고, `SystemView`가 실제 존재하는 이름으로 거른다.
-  - 검증: SBPL 생성은 순수 함수라 Linux에서 단위 시험한다. 실제 격리(읽기 집합 밖 읽기 거부·보호 경로 쓰기 거부·`deny network`)는 macOS CI runner(`build-darwin-arm64`, 4단계)에서만 확인한다.
-- **4단계 — macOS CI**: `build-darwin-arm64`의 `continue-on-error`를 빼고 `cargo test --workspace` + pytest 일부를 macOS runner에서 돌린다. CI는 `main` push·PR에서만 돌므로 PR이 필요하다(사용자 확인).
+  - 검증: SBPL 생성은 순수 함수라 Linux에서 단위 시험한다(`seatbelt::tests` 3건). 실제 격리는 macOS 전용 시험 `seatbelt_confines_reads_writes_protected_names_and_network`가 확인한다 — 규칙 안 읽기·scratch 쓰기 허용, 읽기 집합 밖 읽기 거부, 쓰기 루트 밖 쓰기 거부, 쓰기 루트 안 보호 이름(`.claude`) 쓰기 거부, isolated 네트워크 거부. 이 시험은 macOS CI runner에서만 돈다.
+- **4단계 — macOS CI(정의 완료, 실행 대기)**: `build-darwin-arm64`에서 `continue-on-error`를 뺐고 `cargo test --workspace --locked --target aarch64-apple-darwin`과 `af sandbox probe`(`"backend": "seatbelt"` 기대)를 더했다. job은 아직 required가 아니다. CI는 `main` push·PR에서만 돌므로 첫 실행에는 PR이 필요하다(사용자 확인). pytest(black-box guard)의 macOS 실행은 그 결과를 본 뒤 정한다 — Linux 전용 가정(`unshare`·Landlock ABI·`/proc`)을 쓰는 guard가 있다.
 
 ### 32.x — `feat/1b-gradle-prefetch` 구현 확정 (#103 안 A2, 2026-11-04)
 

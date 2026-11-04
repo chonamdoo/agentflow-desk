@@ -22,12 +22,12 @@
 //! is launchable and the controller blocks instead of running unconfined
 //! (§32.x feat/1b-darwin-port; the Seatbelt backend follows).
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::io;
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use std::os::fd::OwnedFd;
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 use crate::profile::Profile;
 
 #[cfg(target_os = "linux")]
@@ -50,6 +50,9 @@ pub const RESTRICT_FAILED_ERRNO: i32 = libc::ENOTRECOVERABLE;
 pub enum Backend {
     /// Landlock with the kernel-reported ABI (>= [`REQUIRED_ABI`]).
     Landlock { abi: u32 },
+    /// macOS Seatbelt through `/usr/bin/sandbox-exec` (§32.x
+    /// feat/1b-darwin-port).
+    Seatbelt,
     /// No usable backend. `abi` is the kernel's answer when it gave one
     /// (an ABI below the minimum), `None` when Landlock is absent.
     Unavailable { abi: Option<u32> },
@@ -57,13 +60,23 @@ pub enum Backend {
 
 impl Backend {
     pub fn is_available(self) -> bool {
-        matches!(self, Backend::Landlock { .. })
+        matches!(self, Backend::Landlock { .. } | Backend::Seatbelt)
+    }
+
+    /// The backend's name (`None` when unavailable).
+    pub fn name(self) -> Option<&'static str> {
+        match self {
+            Backend::Landlock { .. } => Some("landlock"),
+            Backend::Seatbelt => Some("seatbelt"),
+            Backend::Unavailable { .. } => None,
+        }
     }
 
     pub fn abi(self) -> Option<u32> {
         match self {
             Backend::Landlock { abi } => Some(abi),
             Backend::Unavailable { abi } => abi,
+            Backend::Seatbelt => None,
         }
     }
 
@@ -115,31 +128,47 @@ impl std::fmt::Display for PrepareError {
     }
 }
 
+/// macOS: the Seatbelt backend (§32.x feat/1b-darwin-port).
+#[cfg(target_os = "macos")]
+pub use crate::seatbelt::{Prepared, prepare, probe};
+
 /// No backend on this system (§32.x feat/1b-darwin-port).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn probe() -> Backend {
     Backend::Unavailable { abi: None }
 }
 
 /// Never prepared: [`probe`] reports no backend, and `execute` refuses
 /// before it gets here.
-#[cfg(not(target_os = "linux"))]
-pub fn prepare(_backend: Backend, _profile: &Profile) -> Result<Prepared, PrepareError> {
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn prepare(
+    _backend: Backend,
+    _profile: &Profile,
+    _protected_parents: &[std::path::PathBuf],
+) -> Result<Prepared, PrepareError> {
     Err(PrepareError::Ruleset(
         "no sandbox backend on this system".into(),
     ))
 }
 
 /// The stub of a prepared confinement (never constructed).
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub struct Prepared {
     writable_roots: Vec<OwnedFd>,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 impl Prepared {
     pub fn writable_roots(&self) -> &[OwnedFd] {
         &self.writable_roots
+    }
+
+    pub fn command_line(
+        &self,
+        program: &std::ffi::OsString,
+        args: &[std::ffi::OsString],
+    ) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
+        (program.clone(), args.to_vec())
     }
 
     pub fn confine_in_child(&mut self) -> io::Result<()> {
