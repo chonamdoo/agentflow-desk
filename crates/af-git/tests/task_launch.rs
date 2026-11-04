@@ -5,11 +5,13 @@ use af_git::task::journal::{
 };
 use af_git::task::{Allocation, Git, Limits};
 use af_sandbox::supervise::{self, ProcessIdentity};
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 use std::{
     fs, io,
     path::{Path, PathBuf},
     process::Command,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
@@ -77,6 +79,7 @@ fn setup() -> (PathBuf, Journal, Intent, Allocation) {
     };
     (root, journal, intent, allocation)
 }
+#[cfg(target_os = "linux")]
 fn reopen_released(path: &Path) -> Journal {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
