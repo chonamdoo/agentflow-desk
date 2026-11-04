@@ -11,6 +11,9 @@ use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+/// Reserved sibling journal of a managed generation's private `checkout/`.
+pub const MANAGED_JOURNAL: &str = ".af-managed-task";
+
 const MAX_RECORD: u64 = 256 * 1024;
 static STAGING: AtomicU64 = AtomicU64::new(0);
 
@@ -444,6 +447,127 @@ impl Journal {
         Ok(Some(prepared.allocation))
     }
 }
+/// A refusal context, never permission to execute a local installation or
+/// adopt a task. Mutable `.git` content is deliberately not inspected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedCwd {
+    pub checkout: PathBuf,
+    pub controller: PathBuf,
+    pub generation: u32,
+    pub run: String,
+}
+
+/// Read the controller-owned sibling registration before any repository-local
+/// executable lookup. Copies with a different external parent/journal identity
+/// are not registrations; damage to an anchored registration is uncertainty.
+/// No lock, filesystem write or Git execution occurs here.
+pub fn managed_cwd(cwd: &Path) -> io::Result<Option<ManagedCwd>> {
+    let cwd = std::fs::canonicalize(cwd)?;
+    for checkout in cwd.ancestors() {
+        let Some(parent_path) = checkout.parent() else {
+            continue;
+        };
+        let journal_path = parent_path.join(MANAGED_JOURNAL);
+        match std::fs::symlink_metadata(&journal_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(_) => {}
+        }
+        let parent = Dir::open(parent_path)?;
+        let journal = Dir::open(&journal_path)?;
+        let manifest = read_registration(&journal, "manifest.json")?;
+        let prepared: Prepared = serde_json::from_slice(&manifest)
+            .map_err(|_| invalid("managed registration is corrupt"))?;
+        // An exact copied JSON record cannot register a different container.
+        // A match pins an external, non-worker-writable publication context.
+        if prepared.intent.parent != identity(&parent.fd)?
+            || prepared.intent.journal != identity(&journal.fd)?
+        {
+            continue;
+        }
+        let request = &prepared.intent.request;
+        let allocation = &prepared.allocation;
+        if request.parent != parent_path {
+            return Err(invalid("managed generation container moved"));
+        }
+        if prepared.schema != 1
+            || prepared.intent.schema != 1
+            || request.name != "checkout"
+            || request.generation == 0
+            || allocation.path != checkout
+            || allocation.base != request.base
+            || allocation.branch != request.branch
+            || allocation.controller_path != request.common
+            || allocation.controller_identity != prepared.intent.controller
+        {
+            return Err(invalid(
+                "managed registration conflicts with its allocation",
+            ));
+        }
+        oid(&request.base)?;
+        task_ref(&request.branch)?;
+        if read_registration(&journal, "prepared.json")? != encode(&prepared)?
+            || read_registration(&journal, "intent.json")? != encode(&prepared.intent)?
+        {
+            return Err(invalid("managed registration has no matching preparation"));
+        }
+        let root = Dir::open(checkout)?;
+        let controller = Dir::open(&allocation.controller_path)?;
+        if identity(&root.fd)? != allocation.root_identity
+            || identity(&controller.fd)? != allocation.controller_identity
+            || allocation.controller_path.starts_with(checkout)
+        {
+            return Err(invalid("managed registration directory identity changed"));
+        }
+        root.verify()?;
+        controller.verify()?;
+        journal.verify()?;
+        parent.verify()?;
+        let run = allocation
+            .branch
+            .split('/')
+            .nth(3)
+            .ok_or_else(|| invalid("invalid managed task ref"))?;
+        return Ok(Some(ManagedCwd {
+            checkout: checkout.to_owned(),
+            controller: allocation.controller_path.clone(),
+            generation: request.generation,
+            run: run.to_owned(),
+        }));
+    }
+    Ok(None)
+}
+fn read_registration(dir: &Dir, name: &str) -> io::Result<Vec<u8>> {
+    dir.verify()?;
+    let fd = rf::openat(
+        &dir.fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    regular_owned(&fd)?;
+    let before = rf::fstat(&fd)?;
+    if before.st_nlink != 1 || before.st_size < 0 || before.st_size as u64 > MAX_RECORD {
+        return Err(invalid("unsafe managed registration record"));
+    }
+    let mut file = File::from(fd);
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_RECORD + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD
+        || !super::same_stat(&before, &rf::fstat(&file)?)
+        || !super::same_stat(
+            &before,
+            &rf::statat(&dir.fd, name, AtFlags::SYMLINK_NOFOLLOW)?,
+        )
+    {
+        return Err(invalid("managed registration changed during observation"));
+    }
+    dir.verify()?;
+    Ok(bytes)
+}
+
 fn validate_owner(owner: &LaunchOwner) -> io::Result<()> {
     component(&owner.invocation)?;
     let epoch = owner
