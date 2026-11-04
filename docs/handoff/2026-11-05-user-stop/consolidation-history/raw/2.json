@@ -1,0 +1,79 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "issue": {
+    "url": "https://github.com/chonamdoo/agentFlow/issues/2",
+    "title": "1단계: ledger + `continue/status/verify-done` + reserve-then-spawn + INV 1–6 property test",
+    "issue_number": 2,
+    "body": "## 범위 (설계 §4–§6, §9)\n- `ledger.jsonl` append-only, `prev_hash` 체인, `append(record, expected_prev_hash)` CAS, 저장 primitive(`O_NOFOLLOW` dir fd·`O_EXCL` tmp·fsync·0600)\n- `af start/status/continue/record/verify-done/reconcile/abort`\n- `next(ledger, policy)` 순수 함수. INV-1~6 property test(100회 replay)\n- 손상·`schema_ahead`는 `blocked`, 빈 상태로 읽지 않음(`test_ledger_corruption_never_reads_as_empty`)\n\n## 비범위\nworker spawn, worktree, 병렬 (3단계).\n\n## 완료 조건\n- [ ] INV 1–6 테스트 통과(CI)\n- [ ] `af reconcile`/`abort`/`status`가 모든 blocked 상태에서 통과하는 테스트\n- [ ] 새 명령이 lifecycle 면제 목록에 없음을 고정하는 테스트\n- [ ] 비용 ledger(#stage-1 cost 이슈)와 같은 PR 묶음에서 동작\n\n",
+    "state": "closed",
+    "user": {
+      "login": "chonamdoo",
+      "name": "chonamdoo",
+      "email": null,
+      "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+      "id": 6761814
+    },
+    "assignees": null,
+    "labels": [
+      {
+        "name": "stage-1",
+        "color": "BFD4F2",
+        "description": "ledger·af·Stop gate·cost"
+      }
+    ],
+    "milestone": null,
+    "state_reason": "completed",
+    "comments": 2,
+    "created_at": "2026-10-27T01:34:42Z",
+    "updated_at": "2026-11-02T03:15:48Z",
+    "closed_at": "2026-11-02T03:15:48Z",
+    "display_url": "https://github.com/chonamdoo/agentFlow/issues/2",
+    "display_title": "1단계: ledger + `continue/status/verify-done` + reserve-then-spawn + INV 1–6 property test"
+  },
+  "comments": [
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/2#issuecomment-6432208924",
+      "body": "v2.1 반영: `reconcile`·`record` 동사 없음(관측=`status`, 기록+전진=`continue`; hook은 worktree spool). `attempt.reserved{nonce}` CAS 후 spawn. 선행 조건: 설계 §18 전수 대응표(원장 275건 영역별)와 black-box guard 재작성.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6432208924,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<p dir=\"auto\">v2.1 반영: <code class=\"notranslate\">reconcile</code>·<code class=\"notranslate\">record</code> 동사 없음(관측=<code class=\"notranslate\">status</code>, 기록+전진=<code class=\"notranslate\">continue</code>; hook은 worktree spool). <code class=\"notranslate\">attempt.reserved{nonce}</code> CAS 후 spawn. 선행 조건: 설계 §18 전수 대응표(원장 275건 영역별)와 black-box guard 재작성.</p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/2#issuecomment-6568179660",
+      "body": "1a로 구현·머지. 본문은 v2.9 이전 문구라(`record`/`reconcile` 동사 삭제 — #12 2026-10-27 댓글) 의미로 대조했다: INV property guard(`tests/test_ledger.py` `…_property`, `tests/concurrency/`), 복구 명령이 모든 blocked에서 통과(`test_recovery_command*` 3곳, `tests/recovery/recovery_matrix.py`), 면제 목록 고정(`test_pre_block_surface_stays_two_rules`의 `lifecycle_exempt == [continue, run, start, status]`), 비용 ledger 동반(`tests/test_cost.py`). CI green(2026-11-02).",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6568179660,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<p dir=\"auto\">1a로 구현·머지. 본문은 v2.9 이전 문구라(<code class=\"notranslate\">record</code>/<code class=\"notranslate\">reconcile</code> 동사 삭제 — <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051249907\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/12\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/12/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/12\">#12</a> 2026-10-27 댓글) 의미로 대조했다: INV property guard(<code class=\"notranslate\">tests/test_ledger.py</code> <code class=\"notranslate\">…_property</code>, <code class=\"notranslate\">tests/concurrency/</code>), 복구 명령이 모든 blocked에서 통과(<code class=\"notranslate\">test_recovery_command*</code> 3곳, <code class=\"notranslate\">tests/recovery/recovery_matrix.py</code>), 면제 목록 고정(<code class=\"notranslate\">test_pre_block_surface_stays_two_rules</code>의 <code class=\"notranslate\">lifecycle_exempt == [continue, run, start, status]</code>), 비용 ledger 동반(<code class=\"notranslate\">tests/test_cost.py</code>). CI green(2026-11-02).</p>"
+    }
+  ]
+}

@@ -1,0 +1,51 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "issue": {
+    "url": "https://github.com/chonamdoo/agentFlow/issues/75",
+    "title": "bug(v2): worktree adopt가 등록 대상 경로를 등록 전에 차단하는 교착 방지",
+    "issue_number": 75,
+    "body": "## 목적\n\n기존 설치본에서 보고된 `worktree adopt`의 등록 전 경로 차단이 현재 개발 중인 agentFlow v2에 재발하지 않도록 계약과 회귀 테스트를 추가한다. 관련 구현 작업: #8.\n\n## 사용자 보고\n\n`app-qa`에서 기존 worktree를 등록하려고 했지만, 등록하려는 경로가 등록 전에 차단되어 진행하지 못했다.\n\n```bash\n/Users/namdoo/Developer/Aiproject/app-qa/.agent-flow/bin/agent-flow worktree adopt \\\n  --root /Users/namdoo/Developer/Aiproject/app-qa \\\n  --path /Users/namdoo/.agent-flow/worktrees/app-qa-6370b09b7aae/feat-qautra-b02 \\\n  --allow-dirty\n```\n\n- 사용자 보고 기준, 기존 HTML 61개·컴포넌트 56개의 검수 증거는 보존되어 있다.\n- 일부 모달·파일 입력 상태와 아이콘 크기별 검수가 남아 있다. 이 이슈는 해당 검수의 완료 여부를 바꾸지 않는다.\n- 원본 오류 메시지·exit code·당시 active run 상태는 제공되지 않았다. 정확한 차단 계층과 원인은 조사 대상이다.\n- 위 명령은 보고된 입력을 보존한 것이며 이번 이슈 등록 과정에서 실행하지 않았다. v2에서 같은 결함이 발생하는지는 확인하지 않았다.\n\n## 기대 동작\n\n활성 run이 없고 저장소 연결·소유권·경로 등 기존 채택 조건을 만족하는 worktree는, 아직 adoption 기록이 없다는 이유나 등록 인자에 대상 경로가 포함되었다는 이유만으로 등록 진입이 차단되어서는 안 된다. 실제 등록 전에 기존 보안 검증을 수행하고 검증한 대상만 채택해야 한다.\n\n단, 경로가 실제 보호 대상이거나 기존 정책상 등록할 수 없다면 거부해야 한다. `--allow-dirty`는 해당 옵션의 dirty 허용 범위만 적용하며 active run·소유권·경로 검증을 우회하지 않는다.\n\n## 구현 제약\n\n- 설계 정본 `docs/design/agent-flow-v2-design.md` §6, §7.1, §7.2를 기준으로 등록 진입과 일반 쓰기 경계의 순서를 점검한다. 계약 변경이 필요하면 설계를 먼저 수정하고 PR에 §번호를 적는다.\n- `worktree adopt`를 lifecycle 면제 목록에 추가하거나, `worktree` 전체·대상 경로 전체를 허용하는 방식으로 해결하지 않는다.\n- 사전 차단은 기존 두 규칙(보호 경로 리터럴, 파괴 명령 도달)만 유지한다. 명령별 write-target 표나 세 번째 차단 규칙을 추가하지 않는다.\n- 활성 run 중 adopt 거부, Git 등록·경로 모양만으로 신뢰하지 않기, worker가 쓸 수 없는 adoption 기록 위치를 유지한다.\n- 등록 과정에서 기존 작업 파일·검수 증거를 삭제·덮어쓰기하거나 reset/checkout/clean으로 정리하지 않는다. 실패 시 부분 adoption 기록으로 다음 등록이 막히지 않아야 한다.\n\n## 완료 기준\n\n- [ ] 기존 설치본의 보고를 바탕으로 차단 계층과 조건을 좁히고, v2가 같은 조건에서 어떻게 동작해야 하는지 계약으로 명시한다. active run 등 정당한 거부와 등록 전 교착을 구분한다.\n- [ ] 격리된 임시 저장소·HOME에서 활성 run 없는 유효한 미채택 linked worktree의 등록이 실제 host guard → CLI 경로를 통과하고, 등록 후 해당 checkout이 관리 대상으로 인식되는 회귀 테스트를 추가한다. 실제 `app-qa` 데이터는 변경하지 않는다.\n- [ ] `--allow-dirty`를 명시한 유효한 등록 시나리오에서 dirty 파일과 기존 증거 파일의 바이트가 그대로 보존됨을 검증한다.\n- [ ] 활성 run 중 등록, 다른 저장소 대상, symlink/위조 경로, 보호 대상에 대한 비인가 접근은 계속 거부되며 실패 시 작업 파일과 등록 상태가 훼손되지 않음을 검증한다.\n- [ ] 등록이 성공해도 leader·sibling 쓰기 보호, compound command·위장 실행 파일의 우회 차단, lifecycle 면제 목록은 그대로임을 검증한다.\n- [ ] v1 원문 guard를 먼저 읽고 같은 의미의 v2 테스트를 먼저 작성한 뒤 실제 설치 진입 경로의 성공·거부 사례를 확인한다.\n\n## 회귀 원장 대조\n\n`references/v1@b421c977/README.md` 절차와 `regression-ledger/guards-index.md`의 원문 guard를 구현 전에 대조한다. 아래 번호는 v1 `chonamdoo/agent-flow` 원장 항목이며 이 저장소의 동명 issue 번호가 아니다.\n\n- 원장 #152 — 유지: 검증된 외부 worktree 채택, active run 중 채택 거부, 신뢰 기록 보호.\n- 원장 #153 — 유지: 중앙 루트 및 기존 layout 호환, 경로 모양만으로 관리형 인정 금지.\n- 원장 #140 — 유지: compound lifecycle·위장 실행 파일 우회 차단.\n- 원장 #165 — 유지: lifecycle 면제 확대 금지, 사전 차단 두 규칙 유지.\n- 원장 #88/#89 — 유지: 쓰기 경계가 정상 작업과 복구를 막는 풀 수 없는 교착을 만들지 않기.\n\n범위는 회귀 방지 이슈 등록이다. 이 이슈 생성 자체는 버그 수정이나 검수 완료의 증거가 아니다.",
+    "state": "closed",
+    "user": {
+      "login": "chonamdoo",
+      "name": "chonamdoo",
+      "email": null,
+      "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+      "id": 6761814
+    },
+    "assignees": null,
+    "labels": null,
+    "milestone": null,
+    "state_reason": "completed",
+    "comments": 1,
+    "created_at": "2026-11-01T04:20:29Z",
+    "updated_at": "2026-11-02T03:15:41Z",
+    "closed_at": "2026-11-02T03:15:41Z",
+    "display_url": "https://github.com/chonamdoo/agentFlow/issues/75",
+    "display_title": "bug(v2): worktree adopt가 등록 대상 경로를 등록 전에 차단하는 교착 방지"
+  },
+  "comments": [
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/75#issuecomment-6568178053",
+      "body": "#79에서 처리(머지 `2726a86`).\n- **결론**: v2 채택 진입(`af start --reuse-existing-worktree`)에는 등록 전 교착이 없다. 활성 run이 없으면 hook이 판정하지 않고, 활성 run 중 거부는 CLI가 `active_run`(#152)과 출구로 말한다. 설계 §7.1에 계약을 적었다.\n- **조사 중 찾은 결함 1건 수정**: 다른 저장소의 설치 바이너리로 부른 `start`가 그 저장소에 run을 만들던 것 → rc 2·쓰기 0.\n- guard 3개(`tests/test_boundary.py`): 대상 경로를 담은 명령의 hook 통과→실제 채택·결속, dirty·증거 바이트 보존, 거부(활성 run·다른 저장소·symlink·위조 `.git`) 시 바이트·잔여물 불변과 재시도 가능, 채택 뒤 leader·형제 쓰기 차단 유지.\n- **닫는 근거와 남는 한계**: v1 `app-qa`에서 실제 막힌 층은 원 보고에 오류 메시지·rc가 없어 재현할 수 없다. v2 계약·guard가 같은 조건을 덮으므로 닫는다. 같은 증상이 v2에서 다시 보이면 오류 출력과 함께 새 이슈로.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6568178053,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<p dir=\"auto\">#79에서 처리(머지 <code class=\"notranslate\">2726a86</code>).</p>\n<ul dir=\"auto\">\n<li><strong>결론</strong>: v2 채택 진입(<code class=\"notranslate\">af start --reuse-existing-worktree</code>)에는 등록 전 교착이 없다. 활성 run이 없으면 hook이 판정하지 않고, 활성 run 중 거부는 CLI가 <code class=\"notranslate\">active_run</code>(#152)과 출구로 말한다. 설계 §7.1에 계약을 적었다.</li>\n<li><strong>조사 중 찾은 결함 1건 수정</strong>: 다른 저장소의 설치 바이너리로 부른 <code class=\"notranslate\">start</code>가 그 저장소에 run을 만들던 것 → rc 2·쓰기 0.</li>\n<li>guard 3개(<code class=\"notranslate\">tests/test_boundary.py</code>): 대상 경로를 담은 명령의 hook 통과→실제 채택·결속, dirty·증거 바이트 보존, 거부(활성 run·다른 저장소·symlink·위조 <code class=\"notranslate\">.git</code>) 시 바이트·잔여물 불변과 재시도 가능, 채택 뒤 leader·형제 쓰기 차단 유지.</li>\n<li><strong>닫는 근거와 남는 한계</strong>: v1 <code class=\"notranslate\">app-qa</code>에서 실제 막힌 층은 원 보고에 오류 메시지·rc가 없어 재현할 수 없다. v2 계약·guard가 같은 조건을 덮으므로 닫는다. 같은 증상이 v2에서 다시 보이면 오류 출력과 함께 새 이슈로.</li>\n</ul>"
+    }
+  ]
+}
