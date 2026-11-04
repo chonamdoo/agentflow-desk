@@ -114,3 +114,30 @@ This is allocation durability only: ledger allocation, launch-once/process
 ownership before first worker write, OS confinement, stop/adoption, CLI routing,
 merge and cleanup remain to be connected and verified. It does not authorize
 launch from an allocation manifest alone.
+
+## Bounded review corrections
+
+Allocation exports only the pinned base's reachable closure through trusted
+controller Git. Publication exports only the validated candidate closure from
+controller-owned quarantine; dangling worker objects stay private. Compressed
+pack output is streamed under `Limits.bytes`; the generated pack and regenerated
+index must together fit the byte and entry bounds before any shared-store write.
+Collection charges all input metadata, including discarded index sidecars and
+`objects/info` entries, and checks their type, ownership and link count.
+
+Shared-store files are fully copied and synced under ignored temporary names,
+then linked into their final names without replacement. Existing final files
+must match the validated bytes. Partial writes leave no partial final object;
+complete unreachable objects may remain after a failed ref CAS and are not
+rolled back by deletion. A dispatched ref transaction with a lost result returns
+`PublicationError::Unknown`; `publication_refs` observes the pinned controller's
+actual task and integration refs before any recovery decision.
+
+Before allocation returns, a bounded descriptor traversal syncs the Git-created
+HEAD, config, index, refs, logs, objects and their directories, followed by the
+checkout root directory. This traversal allows the declared object bounds plus
+4 MiB and 4096 entries for Git metadata, with depth at most 32. The prepared
+journal receipt follows those syncs. Real child exit/restart tests and a syscall
+trace verify the ordering; they are not a machine power-loss experiment or Mac
+runtime evidence. Managed launch, checkout recovery after machine failure and
+quiescence remain subsequent integration work.

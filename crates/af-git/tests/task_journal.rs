@@ -137,7 +137,21 @@ fn actual_process_restart_at_intent_prepared_and_published_is_idempotent() {
         );
         assert_eq!(journal.manifest(&intent).unwrap().unwrap(), a);
         drop(journal);
-        let journal = Journal::open(&root.join("journal")).unwrap();
+        // Another test thread can fork just before our close; CLOEXEC drops
+        // that transient inherited flock at exec. This is not a live owner.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        let journal = loop {
+            match Journal::open(&root.join("journal")) {
+                Ok(journal) => break journal,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(2))
+                }
+                Err(error) => panic!("own dropped journal did not release: {error}"),
+            }
+        };
         let intent = journal.begin(request).unwrap();
         assert_eq!(ready(journal.prepare(&ctl, &intent).unwrap()), a);
         assert_eq!(git(&a.path, &["rev-parse", "HEAD"]), a.base);
@@ -296,4 +310,28 @@ fn replaced_lock_and_unsupported_or_corrupt_preparation_fail_closed() {
         drop(journal);
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn prepared_receipt_requires_syncable_private_git_metadata() {
+    use std::os::unix::fs::PermissionsExt;
+    let (root, request, _) = fixture("metadata-sync");
+    let wrapper = root.join("git-broken-metadata");
+    fs::write(&wrapper, "#!/bin/sh\ncase \"$*\" in *' reset --hard '*) /usr/bin/git \"$@\" || exit $?; /bin/rm .git/config; /usr/bin/mkfifo .git/config;; *) exec /usr/bin/git \"$@\";; esac\n").unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let ctl = Git::new(wrapper, Duration::from_secs(20)).unwrap();
+    let journal = Journal::open(&root.join("journal")).unwrap();
+    let intent = journal.begin(request.clone()).unwrap();
+    assert!(
+        journal.prepare(&ctl, &intent).is_err(),
+        "prepared receipt published without validating/syncing Git metadata"
+    );
+    assert!(!root.join("journal/prepared.json").exists());
+    assert!(!root.join("journal/manifest.json").exists());
+    assert!(request.parent.join(&request.name).exists());
+    assert!(matches!(
+        journal.prepare(&ctl, &intent).unwrap(),
+        Preparation::Uncertain { .. }
+    ));
+    fs::remove_dir_all(root).unwrap();
 }

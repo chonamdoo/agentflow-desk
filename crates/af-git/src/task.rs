@@ -87,13 +87,13 @@ impl Dir {
         let mut links = Vec::new();
         for link in &self.links {
             links.push(Link {
-                parent: rustix::io::dup(&link.parent)?,
+                parent: rustix::io::fcntl_dupfd_cloexec(&link.parent, 0)?,
                 name: link.name.clone(),
                 id: link.id,
             });
         }
         links.push(Link {
-            parent: rustix::io::dup(&self.fd)?,
+            parent: rustix::io::fcntl_dupfd_cloexec(&self.fd, 0)?,
             name: name.to_owned(),
             id: identity(&fd)?,
         });
@@ -181,7 +181,9 @@ fn task_ref(value: &str) -> Result<()> {
     Ok(())
 }
 
-/// Explicit collection bounds. These are object-copy bounds, not spend SLOs.
+/// Explicit object input/export bounds, including discarded metadata and the
+/// generated pack plus index. Preparation additionally allows 4 MiB/4096 entries
+/// for Git metadata (depth <= 32). These are not spend SLOs.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Limits {
@@ -229,6 +231,34 @@ pub struct ImportGuard<'a> {
     pub task_ref: &'a str,
     pub expected_task: Option<&'a str>,
 }
+/// Errors before ref dispatch are refusals. After dispatch an I/O/timeout or
+/// postcheck error cannot prove whether Git committed: reobserve pinned refs.
+#[derive(Debug)]
+pub enum PublicationError {
+    Refused(io::Error),
+    Unknown(io::Error),
+}
+impl From<io::Error> for PublicationError {
+    fn from(error: io::Error) -> Self {
+        Self::Refused(error)
+    }
+}
+impl std::fmt::Display for PublicationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused(e) => write!(f, "publication refused: {e}"),
+            Self::Unknown(e) => {
+                write!(f, "publication outcome unknown; reobserve pinned refs: {e}")
+            }
+        }
+    }
+}
+impl std::error::Error for PublicationError {}
+#[derive(Debug, PartialEq, Eq)]
+pub struct PublicationRefs {
+    pub integration: Option<String>,
+    pub task: Option<String>,
+}
 /// Caller supplies the installation-pinned Git path; there is no PATH lookup.
 pub struct Git {
     binary: PathBuf,
@@ -245,6 +275,15 @@ impl Git {
         self.run_input(dir, args, None)
     }
     fn run_input(&self, dir: &Dir, args: &[&str], input: Option<&[u8]>) -> Result<Vec<u8>> {
+        self.run_io(dir, args, input, None)
+    }
+    fn run_io(
+        &self,
+        dir: &Dir,
+        args: &[&str],
+        input: Option<&[u8]>,
+        output: Option<(File, u64)>,
+    ) -> Result<Vec<u8>> {
         dir.verify()?;
         let mut child = Command::new(&self.binary)
             .args([
@@ -254,6 +293,8 @@ impl Git {
                 "core.fsmonitor=false",
                 "-c",
                 "core.commitGraph=false",
+                "-c",
+                "pack.writeReverseIndex=false",
                 "-c",
                 "gc.auto=0",
                 "-c",
@@ -318,7 +359,27 @@ impl Git {
         }
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
-        let out = std::thread::spawn(move || drain(stdout));
+        let out = std::thread::spawn(move || {
+            if let Some((mut file, bound)) = output {
+                let mut input = stdout;
+                let mut left = bound;
+                let mut buf = [0u8; 65536];
+                loop {
+                    let n = input.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    left = left
+                        .checked_sub(n as u64)
+                        .ok_or_else(|| invalid("object bytes exceeded their bound"))?;
+                    file.write_all(&buf[..n])?;
+                }
+                file.sync_all()?;
+                Ok(Vec::new())
+            } else {
+                drain(stdout)
+            }
+        });
         let err = std::thread::spawn(move || drain(stderr));
         let start = Instant::now();
         let status = loop {
@@ -347,6 +408,86 @@ impl Git {
         dir.verify()?;
         Ok(stdout)
     }
+    /// The source is the trusted controller or our validated quarantine,
+    /// never the worker Gitdir. Pack output is streamed under the byte bound.
+    fn export_closure(&self, source: &Dir, target: &Dir, tip: &str, limits: Limits) -> Result<()> {
+        let objects = target.child("objects".as_ref())?;
+        let pack = objects.child("pack".as_ref())?;
+        let stage = unique("tmp_pack");
+        let raw = format!("{stage}.pack");
+        let idx = format!("{stage}.idx");
+        let fd = rf::openat(
+            &pack.fd,
+            &raw,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        self.run_io(
+            source,
+            &["--git-dir=.", "pack-objects", "--stdout", "--revs"],
+            Some(format!("{tip}\n").as_bytes()),
+            Some((File::from(fd), limits.bytes)),
+        )?;
+        let raw_path = format!("objects/pack/{raw}");
+        let idx_path = format!("objects/pack/{idx}");
+        let hash = self.run(
+            target,
+            &[
+                "--git-dir=.",
+                "index-pack",
+                "--strict",
+                "--index-version=2",
+                "-o",
+                &idx_path,
+                &raw_path,
+            ],
+        )?;
+        let hash = std::str::from_utf8(&hash)
+            .map_err(|_| invalid("invalid pack hash"))?
+            .trim();
+        oid(hash)?;
+        let mut bytes = 0u64;
+        for name in [&raw, &idx] {
+            let fd = rf::openat(
+                &pack.fd,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )?;
+            let stat = rf::fstat(&fd)?;
+            bytes = bytes
+                .checked_add(
+                    u64::try_from(stat.st_size)
+                        .map_err(|_| invalid("invalid generated pack size"))?,
+                )
+                .ok_or_else(|| invalid("object bytes exceeded their bound"))?;
+            if bytes > limits.bytes || limits.files < 2 {
+                return Err(invalid("generated pack exceeded object bounds"));
+            }
+            rf::fsync(&fd)?;
+        }
+        for (name, extension) in [(&raw, "pack"), (&idx, "idx")] {
+            let final_name = format!("pack-{hash}.{extension}");
+            rf::linkat(&pack.fd, name, &pack.fd, &final_name, AtFlags::empty())?;
+            rf::unlinkat(&pack.fd, name, AtFlags::empty())?;
+        }
+        rf::fsync(&pack.fd)?;
+        self.run(
+            target,
+            &[
+                "--git-dir=.",
+                "fsck",
+                "--strict",
+                "--no-reflogs",
+                "--no-dangling",
+                "--no-progress",
+                tip,
+            ],
+        )?;
+        inspect_objects(&objects, limits, true)?;
+        source.verify()?;
+        target.verify()
+    }
     /// Fresh private repository. Existing names are never adopted or removed.
     /// Failure leaves an unpublished generation for identity-based recovery.
     pub fn allocate(
@@ -367,12 +508,29 @@ impl Git {
         self.run(&root, &["init", "--template=", "."])?;
         let git = root.child(".git".as_ref())?;
         let objects = git.child("objects".as_ref())?;
-        copy_objects(&source, &objects, limits, false, false)?;
-        validate_packs(self, &git, &objects)?;
-        self.run(&root, &["fsck", "--strict", "--no-reflogs", base])?;
+        self.export_closure(&controller, &git, base, limits)?;
+        self.run(
+            &root,
+            &[
+                "fsck",
+                "--strict",
+                "--no-reflogs",
+                "--no-dangling",
+                "--no-progress",
+                base,
+            ],
+        )?;
         self.run(&root, &["update-ref", branch, base, &"0".repeat(40)])?;
         self.run(&root, &["symbolic-ref", "HEAD", branch])?;
         self.run(&root, &["reset", "--hard", base])?;
+        // Git does not promise fsync for all HEAD/config/index/ref files.
+        // Finish those writes before an allocation can gain a durable receipt.
+        let mut sync_bound = Limits {
+            bytes: limits.bytes.saturating_add(4 * 1024 * 1024),
+            files: limits.files.saturating_add(4096),
+        };
+        sync_private_tree(&git, &mut sync_bound, 0)?;
+        rf::fsync(&root.fd)?;
         source.verify()?;
         root.verify()?;
         Ok(Allocation {
@@ -393,7 +551,7 @@ impl Git {
         quarantine: &Quarantine,
         guard: ImportGuard<'_>,
         limits: Limits,
-    ) -> Result<()> {
+    ) -> std::result::Result<(), PublicationError> {
         task_ref(guard.task_ref)?;
         oid(guard.expected_integration)?;
         if let Some(previous) = guard.expected_task {
@@ -407,19 +565,26 @@ impl Git {
         if guard.task_ref != quarantine.branch
             || guard.integration_ref != format!("refs/heads/int-{run}")
         {
-            return Err(invalid("publication refs differ from the allocation"));
+            return Err(invalid("publication refs differ from the allocation").into());
         }
         let source = Dir::open(&quarantine.path)?;
         if identity(&source.fd)? != quarantine.identity {
-            return Err(invalid("quarantine identity changed"));
+            return Err(invalid("quarantine identity changed").into());
         }
         let controller = Dir::open(&quarantine.controller_path)?;
         if identity(&controller.fd)? != quarantine.controller_identity {
-            return Err(invalid("controller repository identity changed"));
+            return Err(invalid("controller repository identity changed").into());
         }
         self.run(
             &source,
-            &["fsck", "--strict", "--no-reflogs", &quarantine.candidate],
+            &[
+                "fsck",
+                "--strict",
+                "--no-reflogs",
+                "--no-dangling",
+                "--no-progress",
+                &quarantine.candidate,
+            ],
         )?;
         self.run(
             &source,
@@ -430,10 +595,14 @@ impl Git {
                 &quarantine.candidate,
             ],
         )?;
-        let objects = source.child("objects".as_ref())?;
+        // Only controller-owned Git reads the validated quarantine. Export a
+        // reachable closure into another private store before shared writes.
+        let export = source.create(&unique("export"))?;
+        self.run(&export, &["init", "--bare", "--template=", "."])?;
+        self.export_closure(&source, &export, &quarantine.candidate, limits)?;
+        let objects = export.child("objects".as_ref())?;
         let target = controller.child("objects".as_ref())?;
         copy_objects(&objects, &target, limits, true, true)?;
-        validate_packs(self, &controller, &target)?;
         self.run(
             &controller,
             &[
@@ -441,6 +610,8 @@ impl Git {
                 "fsck",
                 "--strict",
                 "--no-reflogs",
+                "--no-dangling",
+                "--no-progress",
                 &quarantine.candidate,
             ],
         )?;
@@ -461,8 +632,52 @@ impl Git {
             &controller,
             &["--git-dir=.", "update-ref", "--stdin"],
             Some(transaction.as_bytes()),
-        )?;
+        )
+        .map_err(PublicationError::Unknown)?;
         Ok(())
+    }
+    /// Read actual refs from the allocation-pinned controller after an Unknown.
+    /// Observation does not retry, move integration, or adopt another repository.
+    pub fn publication_refs(&self, quarantine: &Quarantine) -> Result<PublicationRefs> {
+        let controller = Dir::open(&quarantine.controller_path)?;
+        if identity(&controller.fd)? != quarantine.controller_identity {
+            return Err(invalid("controller repository identity changed"));
+        }
+        let run = quarantine
+            .branch
+            .split('/')
+            .nth(3)
+            .ok_or_else(|| invalid("missing task run"))?;
+        let integration = format!("refs/heads/int-{run}");
+        let bytes = self.run(
+            &controller,
+            &[
+                "--git-dir=.",
+                "for-each-ref",
+                "--format=%(refname) %(objectname)",
+                &integration,
+                &quarantine.branch,
+            ],
+        )?;
+        let text =
+            std::str::from_utf8(&bytes).map_err(|_| invalid("invalid publication ref output"))?;
+        let mut refs = PublicationRefs {
+            integration: None,
+            task: None,
+        };
+        for line in text.lines() {
+            let (name, value) = line
+                .split_once(' ')
+                .ok_or_else(|| invalid("invalid publication ref output"))?;
+            oid(value)?;
+            if name == integration {
+                refs.integration = Some(value.into());
+            }
+            if name == quarantine.branch {
+                refs.task = Some(value.into());
+            }
+        }
+        Ok(refs)
     }
     /// No privileged Git reads the task Gitdir. Caller must first prove stop.
     pub fn collect_after_stop(
@@ -495,7 +710,14 @@ impl Git {
         validate_packs(self, &quarantine, &target)?;
         self.run(
             &quarantine,
-            &["fsck", "--strict", "--no-reflogs", candidate],
+            &[
+                "fsck",
+                "--strict",
+                "--no-reflogs",
+                "--no-dangling",
+                "--no-progress",
+                candidate,
+            ],
         )?;
         self.run(
             &quarantine,
@@ -525,10 +747,164 @@ impl Git {
         })
     }
 }
+/// Bounded component-FD traversal, only before exposing the generation to a
+/// worker. A successful syscall ordering is not a power-loss experiment.
+fn sync_private_tree(dir: &Dir, left: &mut Limits, depth: u32) -> Result<()> {
+    if depth > 32 {
+        return Err(invalid("private Git metadata nesting exceeded its bound"));
+    }
+    dir.verify()?;
+    for name in dir.names(left.files)? {
+        left.files = left
+            .files
+            .checked_sub(1)
+            .ok_or_else(|| invalid("private Git metadata count exceeded its bound"))?;
+        let before = rf::statat(&dir.fd, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+        match rf::FileType::from_raw_mode(before.st_mode) {
+            rf::FileType::Directory => {
+                let child = dir.child(name.as_ref())?;
+                sync_private_tree(&child, left, depth + 1)?;
+            }
+            rf::FileType::RegularFile => {
+                if before.st_uid != rustix::process::getuid().as_raw() || before.st_nlink != 1 {
+                    return Err(invalid("unsafe private Git metadata"));
+                }
+                left.bytes = left
+                    .bytes
+                    .checked_sub(
+                        u64::try_from(before.st_size)
+                            .map_err(|_| invalid("invalid private Git metadata size"))?,
+                    )
+                    .ok_or_else(|| invalid("private Git metadata bytes exceeded their bound"))?;
+                let fd = rf::openat(
+                    &dir.fd,
+                    &name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                if !same_stat(&before, &rf::fstat(&fd)?) {
+                    return Err(invalid("private Git metadata changed before sync"));
+                }
+                rf::fsync(&fd)?;
+                if !same_stat(&before, &rf::fstat(&fd)?)
+                    || !same_stat(
+                        &before,
+                        &rf::statat(&dir.fd, &name, AtFlags::SYMLINK_NOFOLLOW)?,
+                    )
+                {
+                    return Err(invalid("private Git metadata changed during sync"));
+                }
+            }
+            _ => return Err(invalid("unsafe private Git metadata")),
+        }
+    }
+    rf::fsync(&dir.fd)?;
+    dir.verify()
+}
+fn unique(prefix: &str) -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
 fn hex(s: &str, n: usize) -> bool {
     s.len() == n
         && s.bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+struct ObjectInput {
+    directory: String,
+    directory_identity: Identity,
+    name: String,
+    stat: rf::Stat,
+    copy: bool,
+}
+fn same_stat(a: &rf::Stat, b: &rf::Stat) -> bool {
+    (
+        a.st_dev,
+        a.st_ino,
+        a.st_mode,
+        a.st_uid,
+        a.st_nlink,
+        a.st_size,
+        a.st_mtime,
+        a.st_mtime_nsec,
+        a.st_ctime,
+        a.st_ctime_nsec,
+    ) == (
+        b.st_dev,
+        b.st_ino,
+        b.st_mode,
+        b.st_uid,
+        b.st_nlink,
+        b.st_size,
+        b.st_mtime,
+        b.st_mtime_nsec,
+        b.st_ctime,
+        b.st_ctime_nsec,
+    )
+}
+/// Inspect and charge the whole input before the first destination write.
+fn inspect_objects(source: &Dir, limits: Limits, private: bool) -> Result<Vec<ObjectInput>> {
+    let mut left = limits;
+    let mut inputs = Vec::new();
+    for directory in source.names(258)? {
+        if directory != "info" && directory != "pack" && !hex(&directory, 2) {
+            return Err(invalid("unsupported object directory"));
+        }
+        let sub = source.child(directory.as_ref())?;
+        for name in sub.names(left.files)? {
+            left.files = left
+                .files
+                .checked_sub(1)
+                .ok_or_else(|| invalid("object count exceeded its bound"))?;
+            let copy = if directory == "info" {
+                if name == "alternates" || name == "http-alternates" {
+                    return Err(invalid("task objects must not use alternates"));
+                }
+                false
+            } else if directory == "pack" {
+                let (stem, extension) = name
+                    .rsplit_once('.')
+                    .ok_or_else(|| invalid("unsupported pack entry"))?;
+                if !stem.strip_prefix("pack-").is_some_and(|s| hex(s, 40))
+                    || !["pack", "idx", "rev", "bitmap", "keep"].contains(&extension)
+                {
+                    return Err(invalid("unsupported pack entry"));
+                }
+                extension == "pack"
+            } else {
+                if !hex(&name, 38) {
+                    return Err(invalid("unsupported loose object name"));
+                }
+                true
+            };
+            let stat = rf::statat(&sub.fd, &name, AtFlags::SYMLINK_NOFOLLOW)?;
+            if rf::FileType::from_raw_mode(stat.st_mode) != rf::FileType::RegularFile
+                || stat.st_uid != rustix::process::getuid().as_raw()
+                || (private && stat.st_nlink != 1)
+            {
+                return Err(invalid("unsafe object file or metadata"));
+            }
+            let size = u64::try_from(stat.st_size).map_err(|_| invalid("invalid object size"))?;
+            left.bytes = left
+                .bytes
+                .checked_sub(size)
+                .ok_or_else(|| invalid("object bytes exceeded their bound"))?;
+            inputs.push(ObjectInput {
+                directory: directory.clone(),
+                directory_identity: identity(&sub.fd)?,
+                name,
+                stat,
+                copy,
+            });
+        }
+        sub.verify()?;
+    }
+    source.verify()?;
+    Ok(inputs)
 }
 fn copy_objects(
     source: &Dir,
@@ -537,124 +913,132 @@ fn copy_objects(
     private: bool,
     existing: bool,
 ) -> Result<()> {
-    let mut left = limits;
-    for name in source.names(258)? {
-        let sub = source.child(name.as_ref())?;
-        if name == "info" {
-            if rf::statat(&sub.fd, "alternates", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
-                return Err(invalid("task objects must not use alternates"));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TEMP: AtomicU64 = AtomicU64::new(0);
+    let mut inputs = inspect_objects(source, limits, private)?;
+    if existing {
+        for entry in &mut inputs {
+            if entry.directory == "pack" && entry.name.ends_with(".idx") {
+                entry.copy = true;
             }
+        }
+    }
+    for entry in &inputs {
+        if !entry.copy {
             continue;
         }
-        if name != "pack" && !hex(&name, 2) {
-            return Err(invalid("unsupported object directory"));
+        let sub = source.child(entry.directory.as_ref())?;
+        if identity(&sub.fd)? != entry.directory_identity {
+            return Err(invalid("object directory changed"));
         }
-        let dest = match target.child(name.as_ref()) {
+        let fd = rf::openat(
+            &sub.fd,
+            &entry.name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        if !same_stat(&rf::fstat(&fd)?, &entry.stat) {
+            return Err(invalid("object changed before copy"));
+        }
+        let dest = match target.child(entry.directory.as_ref()) {
             Ok(d) => d,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => target.create(&name)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => target.create(&entry.directory)?,
             Err(e) => return Err(e),
         };
-        for file in sub.names(left.files)? {
-            // Count every entry, including discarded worker pack indexes.
-            left.files = left
-                .files
-                .checked_sub(1)
-                .ok_or_else(|| invalid("object count exceeded its bound"))?;
-            if name == "pack" {
-                let Some((stem, extension)) = file.rsplit_once('.') else {
-                    return Err(invalid("unsupported pack entry"));
-                };
-                if !stem.strip_prefix("pack-").is_some_and(|s| hex(s, 40))
-                    || !["pack", "idx", "rev", "bitmap", "keep"].contains(&extension)
+        let prefix = if entry.directory == "pack" {
+            "tmp_pack_"
+        } else {
+            "tmp_obj_"
+        };
+        let temporary = format!(
+            "{prefix}{}-{}",
+            std::process::id(),
+            TEMP.fetch_add(1, Ordering::Relaxed)
+        );
+        let fd_out = rf::openat(
+            &dest.fd,
+            &temporary,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )?;
+        let mut output = File::from(fd_out);
+        let mut input = File::from(fd);
+        let expected =
+            u64::try_from(entry.stat.st_size).map_err(|_| invalid("invalid object size"))?;
+        let copied = io::copy(
+            &mut Read::by_ref(&mut input).take(expected + 1),
+            &mut output,
+        )?;
+        if copied != expected
+            || !same_stat(&rf::fstat(&input)?, &entry.stat)
+            || !same_stat(
+                &rf::statat(&sub.fd, &entry.name, AtFlags::SYMLINK_NOFOLLOW)?,
+                &entry.stat,
+            )
+        {
+            return Err(invalid("object changed during copy"));
+        }
+        output.sync_all()?;
+        sub.verify()?;
+        dest.verify()?;
+        match rf::linkat(
+            &dest.fd,
+            &temporary,
+            &dest.fd,
+            &entry.name,
+            AtFlags::empty(),
+        ) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::EXIST) if existing => {
+                let other_fd = rf::openat(
+                    &dest.fd,
+                    &entry.name,
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )?;
+                let other_stat = rf::fstat(&other_fd)?;
+                if rf::FileType::from_raw_mode(other_stat.st_mode) != rf::FileType::RegularFile
+                    || other_stat.st_uid != rustix::process::getuid().as_raw()
+                    || other_stat.st_size != entry.stat.st_size
                 {
-                    return Err(invalid("unsupported pack entry"));
+                    return Err(invalid("conflicting existing controller object"));
                 }
-                if extension != "pack" {
-                    continue;
-                }
-            } else if !hex(&file, 38) {
-                return Err(invalid("unsupported loose object name"));
-            }
-            let input = rf::openat(
-                &sub.fd,
-                &file,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )?;
-            let before = rf::fstat(&input)?;
-            if rf::FileType::from_raw_mode(before.st_mode) != rf::FileType::RegularFile
-                || before.st_uid != rustix::process::getuid().as_raw()
-                || (private && before.st_nlink != 1)
-            {
-                return Err(invalid("unsafe object file"));
-            }
-            let mut output = match rf::openat(
-                &dest.fd,
-                &file,
-                OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::RUSR | Mode::WUSR,
-            ) {
-                Ok(fd) => Some(File::from(fd)),
-                Err(rustix::io::Errno::EXIST) if existing => {
-                    let fd = rf::openat(
-                        &dest.fd,
-                        &file,
-                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )?;
-                    let stat = rf::fstat(&fd)?;
-                    if rf::FileType::from_raw_mode(stat.st_mode) != rf::FileType::RegularFile
-                        || stat.st_uid != rustix::process::getuid().as_raw()
-                    {
-                        return Err(invalid("unsafe existing controller object"));
+                use std::io::{Seek, SeekFrom};
+                input.seek(SeekFrom::Start(0))?;
+                let mut other = File::from(other_fd);
+                let mut left = [0u8; 65536];
+                let mut right = [0u8; 65536];
+                loop {
+                    let n = input.read(&mut left)?;
+                    if n == 0 {
+                        break;
                     }
-                    // Existing content is revalidated by fsck before publication.
-                    None
+                    other.read_exact(&mut right[..n])?;
+                    if left[..n] != right[..n] {
+                        return Err(invalid("conflicting existing controller object"));
+                    }
                 }
-                Err(error) => return Err(error.into()),
-            };
-            let mut input = File::from(input);
-            let mut buf = [0u8; 64 * 1024];
-            loop {
-                let n = input.read(&mut buf)?;
-                if n == 0 {
-                    break;
-                }
-                left.bytes = left
-                    .bytes
-                    .checked_sub(n as u64)
-                    .ok_or_else(|| invalid("object bytes exceeded their bound"))?;
-                if let Some(output) = output.as_mut() {
-                    output.write_all(&buf[..n])?;
+                if !same_stat(&rf::fstat(&other)?, &other_stat) {
+                    return Err(invalid("controller object changed"));
                 }
             }
-            if let Some(output) = output {
-                output.sync_all()?;
-            }
-            let after = rf::fstat(&input)?;
-            if (
-                before.st_dev,
-                before.st_ino,
-                before.st_size,
-                before.st_mtime,
-                before.st_mtime_nsec,
-                before.st_ctime,
-                before.st_ctime_nsec,
-            ) != (
-                after.st_dev,
-                after.st_ino,
-                after.st_size,
-                after.st_mtime,
-                after.st_mtime_nsec,
-                after.st_ctime,
-                after.st_ctime_nsec,
-            ) {
-                return Err(invalid("object changed during collection"));
-            }
-            sub.verify()?;
-            dest.verify()?;
+            Err(error) => return Err(error.into()),
         }
         rf::fsync(&dest.fd)?;
+        rf::unlinkat(&dest.fd, &temporary, AtFlags::empty())?;
+        rf::fsync(&dest.fd)?;
+    }
+    for entry in inputs {
+        let sub = source.child(entry.directory.as_ref())?;
+        if identity(&sub.fd)? != entry.directory_identity
+            || !same_stat(
+                &rf::statat(&sub.fd, &entry.name, AtFlags::SYMLINK_NOFOLLOW)?,
+                &entry.stat,
+            )
+        {
+            return Err(invalid("object input changed after copy"));
+        }
+        sub.verify()?;
     }
     source.verify()?;
     target.verify()?;
@@ -664,12 +1048,15 @@ fn validate_packs(git: &Git, control: &Dir, objects: &Dir) -> Result<()> {
     let pack = objects.child("pack".as_ref())?;
     for file in pack.names(u64::MAX)? {
         if file.ends_with(".pack") {
-            let path = objects.path.join("pack").join(&file);
+            let relative = objects
+                .path
+                .strip_prefix(&control.path)
+                .map_err(|_| invalid("pack is outside its pinned controller directory"))?;
+            let path = relative.join("pack").join(&file);
             git.run(
                 control,
                 &[
                     "index-pack",
-                    "--strict",
                     path.to_str().ok_or_else(|| invalid("non-UTF8 pack path"))?,
                 ],
             )?;

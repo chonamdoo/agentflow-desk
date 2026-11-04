@@ -1,9 +1,11 @@
 //! Git observation under the controller git environment (design §7.2).
 //!
-//! This stage only resolves the git common dir that holds the runtime root
+//! Common-directory resolution below resolves the git common dir that holds the runtime root
 //! (`<common>/agent-flow/`, design §5·§16). It reads git's own on-disk
 //! pointers (`.git` directory or `gitdir:` file, then `commondir`) and runs
-//! no git binary; the environment (`GIT_DIR`, `GIT_COMMON_DIR`, …) is not
+//! no git binary. The separate [`task`] module executes installation-pinned
+//! Git against controller-owned repositories and requires caller-proven stop
+//! and directory protection; the environment (`GIT_DIR`, `GIT_COMMON_DIR`, …) is not
 //! consulted. Anything unexpected is an error — the path is never guessed
 //! and never folded into the leader (#124, #27·#29).
 #![forbid(unsafe_code)]
