@@ -226,4 +226,11 @@ def test_external_loss_of_sibling_registration_is_a_documented_discovery_limit(a
         journal.rename(journal.with_name("externally-removed-registration"))
     result = ih.run(af_bin, "status", cwd=checkout, home=home)
     assert result.returncode == 0, result.stdout + result.stderr
-    assert (checkout / "status").is_file(), "external discovery loss retains ordinary relay; not a worker-granted operation"
+    assert "managed_task_workspace" not in result.stderr, result.stderr
+    if external_change == "removed_journal":
+        assert (checkout / "status").is_file(), "unmoved installation actually takes the ordinary relay path"
+    else:
+        # Moving the checkout also changes the ordinary install-root binding;
+        # discovery loss means no managed refusal, not guaranteed relay of an
+        # installation whose own path has changed.
+        assert not (checkout / "status").exists()
