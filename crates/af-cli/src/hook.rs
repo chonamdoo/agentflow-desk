@@ -471,6 +471,7 @@ struct Lifecycle {
     verb: String,
     worktree: Option<String>,
     take_over: bool,
+    command: bool,
 }
 
 fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<Lifecycle> {
@@ -497,6 +498,7 @@ fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<
         verb: (*words.get(1)?).to_owned(),
         worktree: None,
         take_over: false,
+        command: false,
     };
     let mut k = 2;
     while k < words.len() {
@@ -506,6 +508,10 @@ fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<
                 k += 1;
             }
             "--take-over" => out.take_over = true,
+            "--command" if words.get(k + 1).is_some() => {
+                out.command = true;
+                k += 1;
+            }
             w if w.starts_with("--worktree=") => {
                 out.worktree = Some(w["--worktree=".len()..].to_owned())
             }
@@ -723,7 +729,15 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         );
     }
     if let Some(token) = &takeover_line {
-        if !lifecycle.take_over || lifecycle.worktree.as_deref() != Some(ws_name.as_str()) {
+        let receipted = lifecycle.verb == "continue"
+            && lifecycle.command
+            && line("continue_receipt").is_some_and(|marker| {
+                crate::lifecycle::command_binding_receipt(&fresh, &run, &marker)
+            })
+            && dir.confirm_durable(&_lock).is_ok();
+        if !(lifecycle.take_over || receipted)
+            || lifecycle.worktree.as_deref() != Some(ws_name.as_str())
+        {
             return fail(format!(
                 "a take-over binds only `af continue --worktree {ws_name} --take-over` (explicit --worktree)"
             ));

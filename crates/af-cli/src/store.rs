@@ -78,6 +78,14 @@ impl From<io::Error> for AppendError {
 }
 
 impl RunDir {
+    /// Directory handles survive rename: after releasing a lock for an
+    /// observation, reopen the canonical path and reject an inode replacement.
+    pub fn same_directory(&self, other: &Self) -> io::Result<bool> {
+        let original = fstat(&self.dir)?;
+        let fresh = fstat(&other.dir)?;
+        Ok(original.st_dev == fresh.st_dev && original.st_ino == fresh.st_ino)
+    }
+
     /// Open `<common>/agent-flow/runs/<run>/`. `NotFound` means no such run.
     pub fn open(common: &Path, run: &str) -> io::Result<RunDir> {
         let base = rustix::fs::open(
@@ -545,6 +553,79 @@ impl RunDir {
         self.replace_ledger(lock, &next)?;
         kill_seam("AF_TEST_KILL_AFTER", &kind);
         Ok(read.ledger.records.len() as u64 + 1)
+    }
+
+    /// A bounded internal action's effects and receipt share one commit point.
+    /// No external process/filesystem effect may be placed in this batch.
+    pub fn append_batch_locked(
+        &self,
+        lock: &RunLock,
+        records: Vec<Map<String, Value>>,
+        expected_prev_hash: &str,
+    ) -> Result<(), AppendError> {
+        if records.is_empty() || records.len() > 4 {
+            return Err(io::Error::other("invalid action batch size").into());
+        }
+        let mut bytes = self.read_ledger()?;
+        let read = af_core::read(&bytes, &self.run);
+        if read.error.is_some() || read.ledger.tail_hash() != expected_prev_hash {
+            return Err(AppendError::Conflict);
+        }
+        let kinds: Vec<String> = records
+            .iter()
+            .map(|r| {
+                r.get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .collect();
+        for record in records {
+            let line = af_core::seal_next(&bytes, &self.run, record).map_err(io::Error::other)?;
+            bytes.extend_from_slice(&line);
+        }
+        for kind in &kinds {
+            kill_seam("AF_TEST_KILL_BEFORE", kind);
+        }
+        let (name, fd) = self.exclusive_temp(LEDGER)?;
+        let committed = (|| -> io::Result<()> {
+            let mut file = File::from(fd);
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            renameat(&self.dir, name.as_str(), &self.dir, LEDGER)?;
+            // Deliberately return an ambiguous result after the real rename.
+            if std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename") {
+                return Err(io::Error::other("injected command directory sync failure"));
+            }
+            fsync(&self.dir)?;
+            Ok(())
+        })();
+        if committed.is_err() {
+            let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
+        }
+        committed?;
+        // Bind the lock for the whole replacement, including the kill seam.
+        let _ = lock;
+        for kind in &kinds {
+            kill_seam("AF_TEST_KILL_AFTER", kind);
+        }
+        Ok(())
+    }
+
+    /// A fresh resolver confirms the visible ledger's durability under lock.
+    pub fn confirm_durable(&self, _lock: &RunLock) -> io::Result<()> {
+        if std::env::var("AF_TEST_COMMAND_FAULT").ok().as_deref() == Some("after_rename") {
+            return Err(io::Error::other("command durability remains unknown"));
+        }
+        let fd = openat(
+            &self.dir,
+            LEDGER,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        fsync(&fd)?;
+        fsync(&self.dir)?;
+        Ok(())
     }
 }
 
