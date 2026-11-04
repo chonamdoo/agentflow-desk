@@ -2,8 +2,25 @@
 
 이 문서만 읽고 다른 환경(Codex 클라우드, 다른 Claude 계정, 사용자 Mac)에서 작업을 이어받을 수 있게 쓴다.
 
-- **남은 작업과 우선순위의 정본은 에픽 #105다.** 이 문서는 "어떻게 이어받는가"만 다룬다. 체크리스트를 여기에 복제하지 않는다.
+- **남은 작업과 우선순위의 정본은 에픽 #105다.** 이슈를 읽을 수 없는 환경을 위해 작업별 실행 명세(파일 위치·RED guard·완료 확인)를 [`TASKS.md`](TASKS.md)에 둔다. 작업을 끝내면 둘 다 갱신한다.
 - 설계의 단일 정본은 여전히 `docs/design/agent-flow-v2-design.md`다.
+
+## 0. Codex 클라우드에서 바로 시작하기
+
+1. 환경 설정의 **setup script**에 아래 한 줄을 넣는다. Rust 1.97 + 타깃 3개, uv와 Python 3.11–3.13, cargo-deny 0.20.2, git·node가 설치된다. Android까지 필요하면 `--android`를 붙인다.
+
+```bash
+sh tools/dev-setup.sh
+```
+
+2. 브랜치 `claude/friendly-maxwell-jg5b1z`에서 첫 지시로 이렇게 준다: "`docs/handoff/2026-11-04/README.md`, `TASKS.md`, `AGENTS.md`를 읽고 🤖 표시된 가장 위 작업(T4)부터 진행해. 각 작업은 RED guard → 설계 → 코드 → `sh tools/local-ci.sh` 순서."
+3. 기준선을 확인한다. 이 브랜치 head에서 Linux 전 job이 fail 0이어야 한다.
+
+```bash
+sh tools/local-ci.sh
+```
+
+- 컨테이너에 Landlock(ABI ≥ 2)과 `unshare -r`가 없으면 sandbox 관련 guard가 실패하거나 skip된다. `dev-setup.sh` 마지막 줄과 local-ci `landlock` job이 이를 알린다. 그 경우 실패는 환경 탓이니 코드 회귀와 구분한다.
 
 ## 1. 지금 상태 한 줄
 
@@ -49,6 +66,8 @@ sh tools/local-ci.sh rust pytest
 ```
 
 ## 4. 재현 자료 (이 디렉터리)
+
+- `evidence/`: 기준선 측정(A·B), #102 최종안 본문, 조사 보고서(`research/`), 적대적 리뷰 원문(`reviews/`). 컨테이너 scratchpad에만 있던 자료를 옮겼고, 로컬 경로는 `<src>/`로 바꿨다.
 
 - `v1_skills_to_project.py`: v1 스킬(`requires:` 폐쇄 포함)을 시험 저장소의 project tier(`.agent-flow/project-skills/`)로 복사하고 v2 `manifest.yaml`을 쓴다.
 

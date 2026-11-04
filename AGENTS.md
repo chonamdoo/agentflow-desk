@@ -1,5 +1,13 @@
 # Project Instructions
 
+## 진행 중 인계 (2026-11-04 — 인계가 끝나면 이 절을 지운다)
+
+- 진행 중 작업의 출발점은 브랜치 `claude/friendly-maxwell-jg5b1z`의 `docs/handoff/2026-11-04/README.md`(이어받는 법)와 `TASKS.md`(작업별 실행 명세)다. 추적의 정본은 에픽 #105다.
+- 환경은 `sh tools/dev-setup.sh`, 검증은 `sh tools/local-ci.sh`다. GitHub Actions는 2026-12-01까지 돌지 않고, 그동안 로컬 CI가 CI다.
+- 사용자 결정: Fable 모델은 쓰지 않는다. 최종 운영 환경은 macOS다. Stage C v2(동결 바이너리)에 이 브랜치 변경을 넣지 않는다.
+
+## 기본 원칙
+
 - 설계의 단일 정본은 `docs/design/agent-flow-v2-design.md`다. 코드가 설계와 어긋나면 설계를 먼저 고치고(PR에 §번호 명시) 코드를 바꾼다.
 - 요청하지 않은 리팩터·문서를 추가하지 않는다.
 - v1(`chonamdoo/agent-flow`) 코드를 복사해 오지 않는다. 재사용 모듈은 계약 테스트(설계 §18 guard)를 먼저 옮기고 통과하는 범위만 가져온다.
