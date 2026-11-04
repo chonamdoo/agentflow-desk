@@ -349,3 +349,55 @@ fn controller_death_after_ownership_before_release_preserves_unknown_generation(
     drop(journal);
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn immutable_launch_owner_survives_a_live_workers_private_git_replacement() {
+    let _serial = SERIAL.lock().unwrap();
+    let (root, journal, intent, allocation) = setup();
+    journal.publish(&intent, &allocation).unwrap();
+    let marker = allocation.path.join("private-git-replaced");
+    let release = allocation.path.join("observer-finished");
+    let expected = std::sync::Mutex::new(None::<LaunchOwner>);
+    let mut child = Command::new("/bin/sh");
+    child.current_dir(&allocation.path).args(["-c", "/bin/mv .git worker-git && /bin/mkdir .git && : > private-git-replaced; while [ ! -e observer-finished ]; do /bin/sleep 0.01; done"]);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while !marker.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(marker.exists(), "worker did not replace its private Git");
+            let owner = expected.lock().unwrap().clone().unwrap();
+            let identity = ProcessIdentity {
+                boot_epoch: owner.boot_epoch.parse().unwrap(),
+                pid: owner.child.pid,
+                start_time: owner.child.start_time,
+                pgid: owner.child.pgid,
+            };
+            assert!(
+                identity.still_running().unwrap(),
+                "observe the actual live owner"
+            );
+            let observed = journal.launch_owner(&intent, &allocation);
+            fs::write(&release, "observer complete").unwrap();
+            assert_eq!(
+                observed.unwrap(),
+                Some(owner),
+                "worker data cannot hide the external owner receipt"
+            );
+        });
+        let outcome = supervise::run_admitted(child, limits(), || Ok(()), &mut |id| {
+            let value = owner(id);
+            assert_eq!(
+                journal.claim_launch(&intent, &allocation, value.clone())?,
+                LaunchClaim::Granted
+            );
+            *expected.lock().unwrap() = Some(value);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
+    });
+    drop(journal);
+    fs::remove_dir_all(root).unwrap();
+}
