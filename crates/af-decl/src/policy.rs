@@ -5,7 +5,8 @@
 //! `team.yaml` may name any of them (same shapes, closed) plus the envelope
 //! blocks `skills`·`render`·`verify.stacks`·`require_gates`·`stacks`·
 //! `override_max`. [`kit_defaults`] spells every key out, so a pin built from
-//! it never leaves a policy off by omission.
+//! it never leaves a defaulted policy off by omission. The optional controller
+//! budget is absent until explicitly declared (§16.3).
 
 use af_core::policy::{
     AttemptLimits, DecisionLimits, LeaderFf, Limits, ModelPolicy, PolicyFallback, ProviderRetry,
@@ -37,6 +38,7 @@ pub const POLICY_KEYS: &[&str] = &[
     "decisions",
     "subagents",
     "leader_ff",
+    "controller_budget",
 ];
 
 const ENVELOPE_ONLY: &[&str] = &[
@@ -96,6 +98,7 @@ pub fn kit_defaults() -> Limits {
         subagents: Some(Subagents::ReadOnly),
         // §7.4·§21: the leader is never moved unless the team opts in.
         leader_ff: Some(LeaderFf::Never),
+        controller_budget: None,
     }
 }
 
@@ -211,6 +214,26 @@ fn policy_key(cx: &Cx, key: &str, node: &Node, path: &str) -> R<()> {
         "leader_ff" => {
             one_of(cx, node, path, &["never", "on_done"])?;
         }
+        "controller_budget" => {
+            let o = obj(cx, node, path, &["run_usd", "call_usd"])?;
+            for key in ["run_usd", "call_usd"] {
+                let n = o.req(cx, key)?;
+                let amount = match n.value {
+                    Value::Int(v) => v as f64,
+                    Value::Float(v) => v,
+                    _ => return Err(cx.err(n, &o.at(key), "expected a USD number")),
+                };
+                let valid =
+                    af_core::budget::cap_micros(amount).is_some_and(|v| key == "run_usd" || v > 0);
+                if !valid {
+                    return Err(cx.err(
+                        n,
+                        &o.at(key),
+                        "expected nonnegative run USD or at least one micro-USD per call",
+                    ));
+                }
+            }
+        }
         "model" => {
             let o = obj(cx, node, path, &["fallback"])?;
             one_of(cx, o.req(cx, "fallback")?, &o.at("fallback"), &["forbid"])?;
@@ -293,7 +316,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kit_defaults_spell_out_every_pinned_key() {
+    fn kit_defaults_spell_out_every_defaulted_key_without_enabling_a_budget() {
         let json = serde_json::to_value(kit_defaults()).unwrap();
         let mut keys: Vec<&str> = json
             .as_object()
@@ -302,7 +325,12 @@ mod tests {
             .map(String::as_str)
             .collect();
         keys.sort_unstable();
-        let mut want = POLICY_KEYS.to_vec();
+        assert!(kit_defaults().controller_budget.is_none());
+        let mut want: Vec<_> = POLICY_KEYS
+            .iter()
+            .copied()
+            .filter(|key| *key != "controller_budget")
+            .collect();
         want.sort_unstable();
         assert_eq!(keys, want);
         let back: Limits = serde_json::from_value(json).unwrap();

@@ -168,6 +168,7 @@ fn calls(run: &str, records: &[Record]) -> Result<Vec<Value>, (String, u8)> {
                 "node_invocation",
                 "model_requested",
                 "kit_version",
+                "reserved_usd",
             ] {
                 if !previous[key].is_null() && !row[key].is_null() && previous[key] != row[key] {
                     return Err((
@@ -175,7 +176,7 @@ fn calls(run: &str, records: &[Record]) -> Result<Vec<Value>, (String, u8)> {
                         2,
                     ));
                 }
-                if row[key].is_null() {
+                if row[key].is_null() && !previous[key].is_null() {
                     row[key] = previous[key].clone();
                 }
             }

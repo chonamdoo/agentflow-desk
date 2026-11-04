@@ -42,7 +42,7 @@ use crate::{VERSION, claim, decl, project, stack};
 
 pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--spec <file>] \
                          [--profile <id>[:<root>]] [--model <role>=<name>]… [--allow-dirty] \
-                         [--reuse-existing-worktree] [--no-approval]";
+                         [--reuse-existing-worktree] [--no-approval] [--budget <USD>]";
 
 pub const RENDER_FORMAT: &str = af_core::render::RENDER_FORMAT;
 const LOADER_FORMAT: &str = af_core::graph::LOADER_FORMAT;
@@ -54,6 +54,7 @@ pub struct Options {
     spec: Option<String>,
     profile: Option<String>,
     models: Vec<String>,
+    budget: Option<f64>,
     allow_dirty: bool,
     reuse: bool,
     no_approval: bool,
@@ -75,6 +76,13 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--spec" if o.spec.is_none() => o.spec = Some(value(arg)?),
             "--profile" if o.profile.is_none() => o.profile = Some(value(arg)?),
             "--model" => o.models.push(value(arg)?),
+            "--budget" if o.budget.is_none() => {
+                let raw = value(arg)?;
+                o.budget =
+                    Some(usd_number(&raw).ok_or_else(|| {
+                        "--budget needs a finite nonnegative USD amount".to_owned()
+                    })?);
+            }
             "--allow-dirty" if !o.allow_dirty => o.allow_dirty = true,
             "--reuse-existing-worktree" if !o.reuse => o.reuse = true,
             "--no-approval" if !o.no_approval && !o.harness => o.no_approval = true,
@@ -83,6 +91,39 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         }
     }
     Ok(o)
+}
+
+fn usd_number(raw: &str) -> Option<f64> {
+    let usd = raw.parse::<f64>().ok()?;
+    af_core::budget::cap_micros(usd).map(|_| usd)
+}
+
+/// Apply only new-run lowering constraints; no runtime policy mutation.
+fn pin_controller_budget(opts: &Options, limits: &mut af_core::policy::Limits) -> R<Option<f64>> {
+    let Some(budget) = limits.controller_budget.as_mut() else {
+        return if opts.budget.is_some() {
+            Err(refuse(
+                "budget_configuration",
+                "--budget requires an explicit policy_envelope.controller_budget with run_usd and call_usd; nothing was written",
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    if let Some(requested) = opts.budget {
+        budget.run_usd = budget.run_usd.min(requested);
+    }
+    if let Some(raw) = std::env::var_os("AF_JOB_BUDGET_USD") {
+        let amount = raw.to_str().and_then(usd_number).ok_or_else(|| {
+            refuse(
+                "budget_configuration",
+                "AF_JOB_BUDGET_USD must be a finite nonnegative USD ceiling; nothing was written",
+            )
+        })?;
+        budget.job_ceiling_usd = Some(amount);
+        budget.run_usd = budget.run_usd.min(amount);
+    }
+    Ok(opts.budget.filter(|requested| *requested > budget.run_usd))
 }
 
 /// A refusal: rc, stable code, one-line message and extra report keys.
@@ -3017,8 +3058,13 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     }
     // The graph (V01–V21 on the kit asset, V19 built-in only) and the attach
     // overlay's node paths (V25·V26), before anything is written.
-    let limits: af_core::policy::Limits = serde_json::from_value(policy_pinned(&decls)?)
+    let mut policy_pinned = policy_pinned(&decls)?;
+    let mut limits: af_core::policy::Limits = serde_json::from_value(policy_pinned.clone())
         .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
+    let ineffective_budget_request = pin_controller_budget(opts, &mut limits)?;
+    if let Some(budget) = &limits.controller_budget {
+        policy_pinned["controller_budget"] = serde_json::to_value(budget).expect("serialises");
+    }
     let loaded = crate::compose::load(&comp.id, comp.version, comp.bytes, &limits)
         .map_err(|e| refuse("bundle_invalid", e))?;
     index_overlay(ctx, &mut overlay, &loaded);
@@ -3092,7 +3138,6 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         .unwrap_or_default();
 
     // The genesis ledger.
-    let policy_pinned = policy_pinned(&decls)?;
     let pricing =
         af_core::ledger::sha256_hex(af_install::asset_bytes("pricing.json").unwrap_or(b""));
     let protocol = prompt_protocol_digest();
@@ -3255,6 +3300,16 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             None,
         ),
     ];
+    if let Some(requested) = ineffective_budget_request {
+        records.push(record(
+            "policy.override",
+            json!({"key": "controller_budget.run_usd", "value": requested,
+            "source": "cli", "effective": false}),
+            actor.clone(),
+            None,
+            None,
+        ));
+    }
     let mut spec_bytes = None;
     if let Some((bytes, items, assumptions, decision_sources)) = spec {
         let mut payload = json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
