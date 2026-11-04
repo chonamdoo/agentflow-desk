@@ -5,6 +5,7 @@
 **최종 제안:** 승인 거부 시 다음 action 적용을 막고 stable command/action 결속·원래 결과 조회 계약을 먼저 검증한다. 해당 계약 없는 managed 자동 재전달은 보류한다. Fable 후속 실행에서 승인 토큰을 거부하면서도 다음 action으로 전진하는 반례를 확인했다. A/C 런타임 승패를 판정한 실험은 아니다.
 
 - [최종 제안·처분·실제 반영 범위](FINAL_RECOMMENDATION.md)
+- [승인 거부 수정 구현 후속·Fable 검토 처분](IMPLEMENTATION_REVIEW.md) — 제품 수정은 별도 [PR #107](https://github.com/chonamdoo/agentFlow/pull/107), 원래 결과 조회·명령 멱등성은 미구현
 - [Fable 최초 원문](FABLE_REVIEW.md)과 [반례 재현 후 정정 원문](FABLE_FOLLOWUP.md) — 최초 F-2의 응답만 수정 권고는 철회됨
 - [검증 보고서](REPORT.md)
 - [Astra 독립 최종 검토](astra-final-audit.md)
