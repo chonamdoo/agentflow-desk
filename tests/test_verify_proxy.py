@@ -118,3 +118,96 @@ def test_proxy_forwarding_preserves_the_pinned_network_boundary(af_bin: Path, tm
     assert online['network'] == 'required' and online['network_effective'] == 'inherit'
     assert _net(online)['ns'] == os.readlink('/proc/self/ns/net')
     assert sh.one(rp, body['run'], 'run.created') == pinned
+
+
+@pytest.mark.parametrize('key,value', [
+    ('HTTPS_PROXY', 'http://user:pw\udcff@proxy.example'),
+    ('AF_UNRELATED', 'unrelated\udcff'),
+], ids=['non-utf8-proxy', 'non-utf8-unrelated'])
+def test_non_utf8_environment_never_aborts_or_leaks_values(af_bin: Path, tmp_path: Path, key: str, value: str):
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate('test', ['python3', 'gate.py'])], files={'gate.py': PASS})
+    vh.work(rp, body, {'work.txt': 'work\n'})
+    before = len(sh.of_type(rp, body['run'], 'attempt.reserved'))
+    stopped = vh.cont(rp, body, extra_env={key: value})
+    assert stopped.returncode in (0, 2), 'verify aborted instead of reporting its environment'
+    if key == 'HTTPS_PROXY':
+        assert vh.decision(stopped) == {'decision': 'blocked', 'reason': 'gate_unavailable'}
+        receipt = vh.receipt(rp, body)
+        assert receipt['provisioning']['detail'].startswith('proxy_') and not receipt['gates']
+        raw = stopped.stdout + stopped.stderr + json.dumps(receipt) + sh.ledger_path(rp, body['run']).read_text()
+        assert 'pw' not in raw and 'proxy.example' not in raw
+        assert len(sh.of_type(rp, body['run'], 'attempt.reserved')) == before
+        vh.cont(rp, body)
+    assert vh.results(rp, body)[-1]['payload']['result'] == 'green'
+
+
+def test_proxy_diagnostic_scrub_does_not_corrupt_package_self_import(af_bin: Path, tmp_path: Path):
+    script = vh.gate_script("""
+import os
+print(os.getcwd() + '/fixturepkg/__init__.py')
+print('proxy=' + os.environ.get('HTTPS_PROXY', ''))
+print('bypass=' + os.environ.get('NO_PROXY', ''))
+junit([('test_proxy', 'passed')])
+""")
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate('test', ['python3', 'gate.py'])],
+                        files={'gate.py': script, 'fixturepkg/__init__.py': ''}, provision=['fixturepkg'])
+    vh.work(rp, body, {'work.txt': 'work\n'})
+    settings = {'HTTPS_PROXY': 'http://proxy.example:3128', 'NO_PROXY': '.local',
+                'XDG_STATE_HOME': str(tmp_path / '.local' / 'state')}
+    vh.cont(rp, body, extra_env=settings)
+    receipt = vh.receipt(rp, body)
+    assert receipt['result'] == 'green', receipt
+    raw = json.dumps(receipt)
+    assert 'http://proxy.example:3128' not in raw and str(tmp_path) not in raw
+    stdout = vh.gate_of(receipt, 'test')['stdout']
+    assert stdout.splitlines()[0] == 'fixturepkg/__init__.py' and 'bypass=<proxy>' in stdout
+
+
+PROXY_PREFETCH_GRADLEW = r"""#!/bin/sh
+home="$GRADLE_USER_HOME"
+if [ -f WORK-ONLY.txt ]; then
+  test "$(cat "$home/base-version")" = base || exit 4
+  test "$(cat "$home/proxy-options")" = ok || exit 5
+  echo "prefetch-count=$(cat "$home/prefetch-count")"
+  echo "prefetch-base=$(cat "$home/base-version")"
+  exit 0
+fi
+n=$(cat "$home/prefetch-count" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$home/prefetch-count"
+cat VERSION > "$home/base-version"
+case "$JAVA_TOOL_OPTIONS" in *-javaagent:*) echo bad > "$home/proxy-options"; exit 6 ;; esac
+case "$HTTPS_PROXY" in
+  '') echo ok > "$home/proxy-options" ;;
+  http://proxy.example:3128) case "$JAVA_TOOL_OPTIONS" in *-Dhttps.proxyHost=proxy.example*-Dhttps.proxyPort=3128*) echo ok > "$home/proxy-options" ;; *) echo bad > "$home/proxy-options" ;; esac ;;
+  http://proxy.example:3129) case "$JAVA_TOOL_OPTIONS" in *-Dhttps.proxyHost=proxy.example*-Dhttps.proxyPort=3129*) echo ok > "$home/proxy-options" ;; *) echo bad > "$home/proxy-options" ;; esac ;;
+  *) echo bad > "$home/proxy-options" ;;
+esac
+exit 3
+"""
+
+
+def test_same_run_prefetch_retries_only_the_base_when_proxy_configuration_changes(af_bin: Path, tmp_path: Path):
+    jdk = fake_jdk(tmp_path / 'jdk')
+    rp = sh.setup(af_bin, tmp_path, files={'VERSION': 'base\n', 'gradlew': PROXY_PREFETCH_GRADLEW},
+                  install_args=('--toolchain', f'java={jdk}'))
+    (rp.leader / 'gradlew').chmod(0o755)
+    sh.commit_all(rp, 'trusted base prefetch fixture')
+    sh.write(rp.leader / '.agent-flow' / 'profiles' / f'{vh.PROFILE}.yaml',
+             vh.profile_yaml([vh.gate('build', ['./gradlew', 'assembleDebug'])], gradle={'prefetch': True}))
+    body, _ = sh.ok_start(rp, '--profile', vh.PROFILE, '--spec', str(sh.spec_file(rp)))
+    sh.to_work(rp, body['run'], ws=sh.ws_of(body))
+    base = sh.one(rp, body['run'], 'run.created')['integration_base_oid']
+    for n, (settings, state, count) in enumerate([
+        ({}, 'ran', 1), (GOOD, 'ran', 2), (GOOD, 'cached', 2),
+        ({**GOOD, 'HTTPS_PROXY': 'http://proxy.example:3129'}, 'ran', 3),
+    ]):
+        vh.work(rp, body, {'VERSION': 'target\n', 'WORK-ONLY.txt': str(n) + '\n'})
+        vh.cont(rp, body, extra_env={**settings, 'JAVA_TOOL_OPTIONS': '-javaagent:/unsafe'})
+        receipt = vh.receipt(rp, body)
+        prefetch = receipt['provisioning']['gradle']['prefetch']
+        assert prefetch['result'] == state and prefetch['base'] == base
+        assert receipt['result'] == 'green', receipt
+        stdout = vh.gate_of(receipt, 'build')['stdout']
+        assert f'prefetch-count={count}' in stdout and 'prefetch-base=base' in stdout
+        raw = json.dumps(receipt) + sh.ledger_path(rp, body['run']).read_text()
+        assert all(value not in raw for value in GOOD.values()) and 'http://proxy.example:3129' not in raw

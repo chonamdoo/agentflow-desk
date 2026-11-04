@@ -340,6 +340,48 @@ mod tests {
         }
     }
     #[test]
+    fn wildcard_bypass_is_only_supported_as_the_sole_nonempty_token() {
+        for value in ["*", " * "] {
+            assert!(Proxies::read(&input(&[("NO_PROXY", value)])).is_ok());
+        }
+        for value in ["*,internal", "internal,*"] {
+            assert_eq!(
+                Proxies::read(&input(&[("NO_PROXY", value)])).err(),
+                Some("proxy_invalid")
+            );
+        }
+    }
+    #[test]
+    fn bare_and_bracketed_ipv6_use_the_same_java_selector_pattern() {
+        for value in ["2001:db8::1", "[2001:db8::1]"] {
+            let p = Proxies::read(&input(&[
+                ("HTTPS_PROXY", "http://proxy.example:3128"),
+                ("NO_PROXY", value),
+            ]))
+            .unwrap();
+            assert!(
+                p.java_options()
+                    .unwrap()
+                    .contains(&"-Dhttp.nonProxyHosts=[2001:db8::1]".to_owned())
+            );
+        }
+    }
+    #[test]
+    fn diagnostic_scrub_covers_normalized_urls_overlap_and_property_forms() {
+        let p = Proxies::read(&input(&[
+            ("HTTP_PROXY", "http://a"),
+            ("HTTPS_PROXY", "http://a:3128/"),
+        ]))
+        .unwrap();
+        let text = "http://a:3128 http://a:3128/ https.proxyHost=a https.proxyHost = a https.proxyPort=3128 https.proxyPort = 3128";
+        let scrubbed = p.scrub(text);
+        assert!(
+            !scrubbed.contains("3128"),
+            "canonical URL or property value remains"
+        );
+        assert!(!scrubbed.contains("proxyHost=a") && !scrubbed.contains("proxyHost = a"));
+    }
+    #[test]
     fn echoed_environment_and_generated_java_options_are_scrubbed() {
         let p = Proxies::read(&input(&[("HTTPS_PROXY", "http://proxy.example:3128")])).unwrap();
         let text = "HTTPS_PROXY=http://proxy.example:3128\nPicked up JAVA_TOOL_OPTIONS: -Dhttps.proxyHost=proxy.example -Dhttps.proxyPort=3128\n";
