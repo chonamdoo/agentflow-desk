@@ -10,3 +10,7 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+rustix = { workspace = true, features = ["std", "fs", "process"] }
+serde = { workspace = true, features = ["derive", "std"] }

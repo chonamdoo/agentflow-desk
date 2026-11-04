@@ -1,0 +1,94 @@
+# Managed task Git proposal and evidence appendix
+
+The sole authority is `agent-flow-v2-design.md` §7.1a. This appendix records
+the proposal and verification work for that contract; it is not a second
+implementation authority. It does not declare worker execution, termination,
+parallel scheduling, or cleanup complete. The host-owned stage1 integration
+workspace keeps its existing contract.
+
+## Allocation
+
+A managed task generation receives a standalone repository in the central
+workspace root, with its own Git directory, index, refs and object files.
+Its immutable identity includes repository, run, task, generation, base OID,
+and filesystem identities. A controller-owned manifest outside the writable
+workspace records the allocation. The worker cannot write that manifest,
+the integration workspace, leader, shared common directory, or runtime.
+
+The controller initializes the repository from the trusted pinned base,
+without local clone hardlinks or alternates. Copying a ref name does not
+copy authority over the integration ref. Worker commits and their exact
+OIDs remain available, including intermediate and empty commits. Provider
+state and scratch are separate from controller authority and credentials.
+
+## Collection and import
+
+The controller accepts a candidate only after the worker lifecycle has
+proved quiescence. Supervisor death, PID reuse, missing acknowledgement,
+or an unaccounted writer is unknown, not proof of termination. Unknown
+generations remain preserved and cannot be reused or imported.
+
+Privileged Git never executes inside a worker-controlled Git directory.
+It must not read worker configuration, hooks, filters, alternates, grafts,
+replace refs, shallow declarations or upload-pack commands. Collection
+opens every source path through directory descriptors with NOFOLLOW,
+checks the pinned allocation identity, and copies bounded object bytes
+into a new controller-owned quarantine. Object storage is restricted to
+ordinary loose-object names and pack bytes; pack indexes are regenerated.
+Symlinks, foreign ownership, substituted paths, nonregular files, corrupt
+objects, unsupported layouts or quota exhaustion fail closed. Publication
+rechecks source identities; neither a partial copy nor an empty swapped
+directory is a successful candidate.
+
+Only controller-owned configuration and refs are used to validate copied
+objects, the candidate commit, ancestry from the immutable base, and the
+handoff's exact SHA. Object validation does not execute project hooks or
+stage worker-controlled files. The verified object set is imported before
+the controller updates a task ref. Integration checks the expected old int
+HEAD under its existing lock/CAS and follows the canonical merge protocol.
+An import or CAS failure preserves the task generation. Verification,
+independent review and DONE predicates remain required after integration.
+
+## Recovery and evidence
+
+Allocation intent, published manifest and ledger allocation need explicit
+crash cuts and idempotent identity checks; an existing directory is never
+adopted solely because its name matches. A conflicting/replaced generation
+is preserved and reported. New generations use new paths and immutable
+base OIDs. Cleanup requires the canonical archive/integration/cleanliness
+and ownership proofs and cannot use force removal.
+
+The first executable guards must establish no shared object inode or
+alternate, successful multi-commit/empty-commit SHA preservation, rejection
+of malicious config/hook/filter and object-directory links, deterministic
+directory replacement, corrupt and excessive object inputs, competing
+imports with expected-int-HEAD CAS, crash recovery, and preservation of
+dirty/ignored/unowned work. Actual sandbox write-denial and lifecycle
+quiescence guards belong to the subsequent worker integration and are
+additional requirements, not substitutes for these tests.
+
+## Executable foundation checkpoint
+
+`af_git::task` now allocates independent repositories from pinned object bytes,
+collects into a fresh quarantine, and imports those validated bytes before an
+atomic transaction verifies the expected integration ref and publishes the task
+ref. It does not move the integration ref or replace worker commits. The source
+controller repository's directory identity is captured at allocation and checked
+at publication. The caller must already protect that controller repository from
+worker writes and prove the worker stopped before collection.
+
+`Limits.files` bounds enumerated object entries, including discarded pack index
+sidecars, and `Limits.bytes` bounds copied compressed bytes. Only ordinary loose
+objects and the declared pack layout are supported. Validation runs with an
+explicit timeout; pack indexes are regenerated in controller-owned repositories.
+
+This library checkpoint has no CLI entry, durable allocation journal/manifest,
+managed child launch, stop/adoption proof, merge operation, or cleanup operation.
+Those lifecycle connections remain required before a managed-worker claim.
+Focused actual-Git tests cover exact multi/empty commit history, independent
+inodes, executable hook/filter config isolation, poisoned pack-index replacement,
+root/Git/object-directory substitution, corrupt and hardlinked or symlinked
+objects, unrelated ancestry, quotas, dirty-file preservation, and expected-int
+CAS. Removing either the entry-count guard or integration-ref verification has
+been observed to fail its corresponding test. Native tests and Linux/Darwin
+compilation are evidence for this library, not Mac runtime evidence.
