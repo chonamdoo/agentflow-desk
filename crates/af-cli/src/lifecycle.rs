@@ -1055,6 +1055,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     // The collect half (§16.2 cost confirmation, G-P16 handoff checkpoints).
     crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
     // Reviewer calls whose job died before their result (§14.1, §32.x PR 15).
+    crate::review::end_budget_orphans(&wr.records, &run)?;
     let orphans = crate::review::orphaned_calls(&wr.records, &run);
     if !orphans.is_empty() {
         observed.insert("orphaned_calls".into(), json!(orphans.len()));
@@ -1066,6 +1067,9 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     // Every block is the ledger's (INV-1·2): `replay` decides the same.
     let decide = |records: &[Record]| af_core::next::fold(records).decide();
     let mut decision = decide(&wr.records);
+    if let Some(limit) = project::budget_enforcement(&wr.records) {
+        observed.insert("controller_launch_admission".into(), limit);
+    }
     let mut approval_refused = false;
     let cap_due = af_core::next::fold(&wr.records).revision_ack_due();
     if let (Some(token), Some((count, digest))) = (&opts.approve, cap_due) {
@@ -1307,7 +1311,13 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                         af_review::launch::auth_env(provider).join(" or ")
                     );
                 }
-                let seen = if ran.busy { "in_progress" } else { "ran" };
+                let seen = if ran.busy {
+                    "in_progress"
+                } else if ran.deferred {
+                    "not_launched"
+                } else {
+                    "ran"
+                };
                 observed.insert("review".into(), json!(seen));
                 let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                 driven.edges += more.edges;
@@ -2542,6 +2552,7 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     let released = claim::release(&w.leader, &run)
         .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
     // The run's verify directories go with it (§14.1 v2.10.13).
+    crate::review::end_budget_orphans(&read.ledger.records, &run)?;
     verify::remove_run_dirs(&read.ledger.records, &run);
     drop(lock);
     let mut body =

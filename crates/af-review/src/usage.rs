@@ -1,10 +1,12 @@
 //! The reviewer's cost as its provider reports it (design §21 2026-10-29,
-//! §16.2): never a gate or Decision input.
+//! §16.2): never verdict evidence; explicit controller admission uses the
+//! observed debit under §16.3.
 //!
 //! - Claude (`--output-format json`): stdout is one JSON object; its
 //!   `result` string is the review text the verdict parser reads, and
 //!   `total_cost_usd`·`usage`·`modelUsage` are the cost. Anything else is
-//!   not a Claude result (the caller fails closed).
+//!   not a Claude envelope. Missing review text fails verdict parsing while
+//!   independent usage observations remain available.
 //! - Codex (text output): stderr ends with `tokens used` and the total on
 //!   the next line (`1,798`); no USD under a subscription login.
 
@@ -13,7 +15,7 @@ use serde_json::Value;
 /// A Claude reviewer's result envelope.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClaudeResult {
-    pub text: String,
+    pub text: Option<String>,
     pub usd: Option<f64>,
     pub input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
@@ -24,11 +26,14 @@ pub struct ClaudeResult {
 }
 
 /// The envelope of `claude -p --output-format json`, or `None` when stdout
-/// is not one JSON object with a string `result`.
+/// is not one JSON object. Missing review text does not discard usage.
 pub fn claude_json(stdout: &[u8]) -> Option<ClaudeResult> {
     let value: Value = serde_json::from_slice(stdout).ok()?;
     let object = value.as_object()?;
-    let text = object.get("result")?.as_str()?.to_owned();
+    let text = object
+        .get("result")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let usage = object.get("usage");
     let tokens = |key: &str| usage.and_then(|u| u.get(key)).and_then(Value::as_u64);
     let models: Vec<&String> = object
@@ -73,19 +78,23 @@ mod tests {
     fn a_claude_envelope_yields_the_review_text_and_its_cost() {
         let out = br#"{"type":"result","subtype":"success","result":"ok\nverdict: approve\n","total_cost_usd":0.0412,"usage":{"input_tokens":12,"cache_creation_input_tokens":3000,"cache_read_input_tokens":9000,"output_tokens":400},"modelUsage":{"claude-opus-5-5":{}}}"#;
         let got = claude_json(out).unwrap();
-        assert_eq!(got.text, "ok\nverdict: approve\n");
+        assert_eq!(got.text.as_deref(), Some("ok\nverdict: approve\n"));
         assert_eq!(got.usd, Some(0.0412));
         assert_eq!((got.input_tokens, got.output_tokens), (Some(12), Some(400)));
         assert_eq!(got.model.as_deref(), Some("claude-opus-5-5"));
-        // Text output, a JSON array, or no string result are not a Claude result.
-        for bad in [
-            &b"verdict: approve\n"[..],
-            b"[]",
-            br#"{"result": 1}"#,
-            b"\xff",
-        ] {
+        // Text output, a JSON array and invalid UTF-8 are not envelopes.
+        for bad in [&b"verdict: approve\n"[..], b"[]", b"\xff"] {
             assert_eq!(claude_json(bad), None);
         }
+    }
+
+    #[test]
+    fn missing_review_text_does_not_discard_measured_cost() {
+        let got =
+            claude_json(br#"{"subtype":"error_max_budget_usd","total_cost_usd":0.7}"#).unwrap();
+        assert_eq!(got.text, None);
+        assert_eq!(got.usd, Some(0.7));
+        assert_eq!(claude_json(br#"{"is_error":true}"#).unwrap().usd, None);
     }
 
     #[test]

@@ -138,3 +138,80 @@ def test_budget_off_pin_keeps_integer_policy_bytes(af_bin, tmp_path):
     sh.team(rp, "schema: 1\nprofile: generic\npolicy_envelope:\n  attempt:\n    max_turns: 60\n    budget_usd: 5\n")
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
     assert type(sh.one(rp, body["run"], "policy.pinned")["attempt"]["budget_usd"]) is int
+
+
+def test_budget_enforcement_limits_are_explicit_and_absent_by_default(af_bin, tmp_path):
+    rp, body = real_run(af_bin, tmp_path, total=0.99)
+    out = vh.cont(rp, body)
+    limits = sh.report(out)["observed"]["controller_launch_admission"]
+    assert limits == {"coverage": "controller_spawned_only", "billing_hard_cap": False,
+                      "provider_cap_support": {"claude": "advisory_flag", "codex": "none"}}
+    rp = sh.setup(af_bin, tmp_path / "off")
+    body, out = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    assert "controller_launch_admission" not in out.stdout
+
+
+def test_unconfirmed_survivor_preserves_pid_receipts_for_supported_recovery(af_bin, tmp_path):
+    rp, body = real_run(af_bin, tmp_path)
+    proc = spawn(rp, body, rh.config(tmp_path, {"*": {"sleep": 60}}))
+    survivor = None
+    try:
+        assert until(lambda: bool(rh.launches(rp)))
+        survivor = rh.launches(rp)[0]["pid"]
+        proc.kill()
+        proc.communicate(timeout=15)
+        receipts = list(sh.state_root(rp).rglob("reviewer-claude"))
+        assert receipts
+        original = [(p, p.read_bytes()) for p in receipts]
+        out = vh.cont(rp, body, extra_env={"AF_TEST_BUDGET_STOP_FAIL": "1"})
+        assert out.returncode == 2 and "PID receipts preserved" in out.stderr
+        assert alive(survivor)
+        assert all(p.read_bytes() == b for p, b in original)
+        assert len(reviewer_costs(rp, body)) == 2
+        out = vh.cont(rp, body)
+        assert vh.decision(out) == {"decision": "blocked", "reason": "budget"}
+        assert not alive(survivor)
+    finally:
+        stop(proc)
+        if survivor and alive(survivor):
+            os.kill(survivor, signal.SIGKILL)
+
+
+def test_owner_death_between_outer_snapshot_and_lock_is_settled_without_relaunch(af_bin, tmp_path):
+    rp, body = real_run(af_bin, tmp_path)
+    first = spawn(rp, body, rh.config(tmp_path, {"*": {"sleep": 60}}))
+    second = None
+    survivor = None
+    try:
+        assert until(lambda: bool(rh.launches(rp)))
+        survivor = rh.launches(rp)[0]["pid"]
+        second = spawn(rp, body, {"AF_TEST_BUDGET_PAUSE": "before_review_lock"})
+        stopped(second)
+        first.kill()
+        first.communicate(timeout=15)
+        os.kill(second.pid, signal.SIGCONT)
+        out, err = second.communicate(timeout=20)
+        assert second.returncode == 2, (out, err)
+        report = json.loads(out.splitlines()[0])
+        assert report["decision"] == {"decision": "blocked", "reason": "budget"}
+        assert report["observed"]["review"] == "not_launched"
+        assert len(reviewer_costs(rp, body)) == 4
+        assert not alive(survivor)
+    finally:
+        if second:
+            stop(second)
+        stop(first)
+        if survivor and alive(survivor):
+            os.kill(survivor, signal.SIGKILL)
+
+
+def test_resultless_unpriced_envelope_remains_unobserved_and_never_zero(af_bin, tmp_path):
+    rp, body = real_run(af_bin, tmp_path, total=2.1)
+    raw = json.dumps({"type": "result", "subtype": "error_max_budget_usd", "is_error": True}).encode()
+    env = rh.config(tmp_path, {"claude": {"stdout_b64": base64.b64encode(raw).decode(), "plain": True}})
+    vh.cont(rp, body, extra_env=env)
+    calls = reviewer_costs(rp, body)
+    claude = [c for c in calls if c["call_id"] == calls[0]["call_id"]]
+    assert any(c["status"] == "unobserved" and c["usd"] is None for c in claude)
+    report = sh.report(sh.af(rp, "cost", "--run", body["run"]))
+    assert report["summary"]["usd"] is None

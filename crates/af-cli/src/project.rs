@@ -332,7 +332,19 @@ fn report(records: &[Record], decision: &Decision) -> Value {
     }
 }
 
-/// The v1 `status_json` object (exactly the v1 keys, §5).
+/// Opt-in admission limits; absent for every default-off run.
+pub fn budget_enforcement(records: &[Record]) -> Option<Value> {
+    af_core::next::fold(records)
+        .policy()?
+        .limits
+        .controller_budget?;
+    Some(json!({
+        "coverage": "controller_spawned_only", "billing_hard_cap": false,
+        "provider_cap_support": {"claude": "advisory_flag", "codex": "none"}
+    }))
+}
+
+/// The v1 keys (§5), with opt-in controller admission limits only.
 pub fn status_json(
     run: &str,
     ws: &str,
@@ -340,7 +352,7 @@ pub fn status_json(
     decision: &Decision,
     token: Option<&str>,
 ) -> Value {
-    json!({
+    let mut body = json!({
         "status": status_word(decision),
         "run": run,
         "task": task(records),
@@ -351,7 +363,11 @@ pub fn status_json(
         "report": report(records, decision),
         "next_command": next_command(ws, decision),
         "approval_command": approval_command(ws, decision, token),
-    })
+    });
+    if let Some(limit) = budget_enforcement(records) {
+        body["controller_launch_admission"] = limit;
+    }
+    body
 }
 
 /// The v1 lines after the report: `status_json:`, `next_command:` and,

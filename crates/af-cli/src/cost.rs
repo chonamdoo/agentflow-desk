@@ -176,7 +176,7 @@ fn calls(run: &str, records: &[Record]) -> Result<Vec<Value>, (String, u8)> {
                         2,
                     ));
                 }
-                if row[key].is_null() {
+                if row[key].is_null() && !previous[key].is_null() {
                     row[key] = previous[key].clone();
                 }
             }

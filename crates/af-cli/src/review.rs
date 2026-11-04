@@ -381,6 +381,35 @@ fn end_earlier_reviewers(root: &Path) -> bool {
     }
 }
 
+/// An exhausted allowance must not bypass ending a dead owner's calls.
+/// Failure preserves the PID receipts for another supported recovery try.
+pub fn end_budget_orphans(records: &[Record], run: &str) -> Result<(), Fail> {
+    if af_core::next::fold(records)
+        .policy()
+        .is_none_or(|p| p.limits.controller_budget.is_none())
+    {
+        return Ok(());
+    }
+    let root = verify::run_root(records, run)?;
+    if std::env::var_os("AF_TEST_BUDGET_STOP_FAIL").is_some()
+        && recorded_reviewers(&root)
+            .iter()
+            .any(|(_, pid, start)| af_sandbox::still_running(*pid, *start))
+    {
+        return Err((
+            "cannot confirm the earlier reviewers ended; PID receipts preserved".into(),
+            2,
+        ));
+    }
+    if !end_earlier_reviewers(&root) {
+        return Err((
+            "cannot confirm the earlier reviewers ended; PID receipts preserved; retry continue or abort".into(),
+            2,
+        ));
+    }
+    Ok(())
+}
+
 /// The resolved profile of the run's first pinned stack (`start` refuses stacks whose
 /// `execution` differs, §32.x feat/1b-stack-verify).
 fn run_profile(dir: &RunDir, records: &[Record]) -> Value {
@@ -564,6 +593,8 @@ pub struct Ran {
     /// Another live `continue` owns the review job: nothing was launched,
     /// ended or recorded.
     pub busy: bool,
+    /// A budget-enabled snapshot was stale; no new batch was attempted.
+    pub deferred: bool,
 }
 
 /// The run's review-job owner directory (`ctl/owner` = `(pid, start_time)`).
@@ -714,6 +745,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            deferred: false,
             unauthenticated: Vec::new(),
         });
     }
@@ -737,11 +769,50 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: true,
+            deferred: false,
             unauthenticated: Vec::new(),
         });
     }
-    verify::own(&root.join(JOB_DIR)).map_err(|e| (format!("review job: {e}"), 1))?;
-    let _claim = JobClaim(root.clone());
+    let budget = af_core::next::fold(&records)
+        .policy()
+        .and_then(|p| p.limits.controller_budget);
+    if budget.is_some() {
+        end_budget_orphans(&records, cx.run)?;
+        let orphans = orphaned_calls(&records, cx.run);
+        if !orphans.is_empty() {
+            let n = orphans.len();
+            appended.extend(verify::append_held(
+                cx.dir,
+                &lock,
+                cx.run,
+                orphans,
+                &vec![None; n],
+            )?);
+            return Ok(Ran {
+                appended,
+                busy: false,
+                deferred: true,
+                unauthenticated: Vec::new(),
+            });
+        }
+        let decision = af_core::next::fold(&records).decide();
+        if !matches!(
+            decision,
+            af_core::Decision::Review
+                | af_core::Decision::Blocked(af_core::Blocked::ReviewUnavailable)
+                | af_core::Decision::Blocked(af_core::Blocked::ProviderUnavailable {
+                    exhausted: false,
+                    ..
+                })
+        ) {
+            return Ok(Ran {
+                appended,
+                busy: false,
+                deferred: true,
+                unauthenticated: Vec::new(),
+            });
+        }
+    }
     let profile = run_profile(cx.dir, &records);
     let pool = available(cx.record, &profile, backend());
     let pins = pinned(cx.record);
@@ -786,43 +857,23 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            deferred: false,
             unauthenticated: Vec::new(),
         });
     }
 
-    let budget = af_core::next::fold(&records)
-        .policy()
-        .and_then(|p| p.limits.controller_budget);
-    if budget.is_some() {
-        // The earlier liveness check may have raced the old owner's exit.
-        // Settle its abandoned calls before considering another reservation.
-        let orphans = orphaned_calls(&records, cx.run);
-        if !orphans.is_empty() {
-            let n = orphans.len();
-            appended.extend(verify::append_held(
-                cx.dir,
-                &lock,
-                cx.run,
-                orphans,
-                &vec![None; n],
-            )?);
-            return Ok(Ran {
-                appended,
-                busy: false,
-                unauthenticated: Vec::new(),
-            });
-        }
-        if af_core::budget::admission(&records, budget.as_ref(), slots.len() as u64).is_err() {
-            // Costs may have changed since lifecycle's earlier snapshot.
-            // Reacquire there and project/record the pure budget Decision;
-            // a raw IO error would leave its normal report unfinished.
-            return Ok(Ran {
-                appended,
-                busy: false,
-                unauthenticated: Vec::new(),
-            });
-        }
+    if budget.is_some()
+        && af_core::budget::admission(&records, budget.as_ref(), slots.len() as u64).is_err()
+    {
+        return Ok(Ran {
+            appended,
+            busy: false,
+            deferred: true,
+            unauthenticated: Vec::new(),
+        });
     }
+    verify::own(&root.join(JOB_DIR)).map_err(|e| (format!("review job: {e}"), 1))?;
+    let _claim = JobClaim(root.clone());
     let reserved_usd = budget.as_ref().and_then(af_core::budget::reservation_usd);
 
     // The checkout and the prompts, under the run's verify root. A reviewer
@@ -937,6 +988,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         return Ok(Ran {
             appended,
             busy: false,
+            deferred: false,
             unauthenticated: Vec::new(),
         });
     }
@@ -1192,9 +1244,6 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         let ended = crate::now_rfc3339();
         // Judged only when the process ended by itself, cleanly, with its
         // whole group gone and nothing left behind (#33·#244·#246).
-        if outcome.as_ref().is_some_and(|o| o.interrupted) {
-            break;
-        }
         let clean = outcome.as_ref().is_some_and(|o| {
             o.exit_code == Some(0)
                 && o.signal.is_none()
@@ -1216,7 +1265,10 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             .then(|| outcome.as_ref().and_then(|o| usage::claude_json(&o.stdout)))
             .flatten();
         let review_text: Option<Vec<u8>> = match slot.reviewer.provider.as_str() {
-            "claude" => claude.as_ref().map(|c| c.text.clone().into_bytes()),
+            "claude" => claude
+                .as_ref()
+                .and_then(|c| c.text.as_ref())
+                .map(|s| s.as_bytes().to_vec()),
             _ => outcome.as_ref().map(|o| o.stdout.clone()),
         };
         let codex_tokens = (slot.reviewer.provider == "codex")
@@ -1275,7 +1327,13 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                        "observed_from": obs.observed_from, "observed_at": ended}),
             )
         });
-        let observed = claude.is_some() || codex_tokens.is_some();
+        let observed = claude.as_ref().is_some_and(|c| {
+            c.usd.is_some()
+                || c.input_tokens.is_some()
+                || c.cache_creation_input_tokens.is_some()
+                || c.cache_read_input_tokens.is_some()
+                || c.output_tokens.is_some()
+        }) || codex_tokens.is_some();
         let mut call = json!({
             "call_id": slot.call_id, "kind": "reviewer",
             "model_requested": slot.reviewer.model,
@@ -1313,6 +1371,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     // Interrupted: every launched reviewer was ended and reaped by its
     // supervisor; nothing is recorded (no approval evidence).
     if interrupted {
+        if budget.is_some() {
+            appended.extend(keep_observed_costs(cx, &results)?);
+        }
         for slot in &slots {
             let _ = fs::remove_file(
                 base_dir
@@ -1321,26 +1382,56 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             );
         }
         return Err((
-            "interrupted; the reviewers were ended and nothing was recorded".into(),
+            if budget.is_some() {
+                "interrupted; reviewers ended; observed costs retained; no review evidence adopted"
+                    .into()
+            } else {
+                "interrupted; the reviewers were ended and nothing was recorded".into()
+            },
             130,
         ));
     }
     // Superseded (the job record is no longer this process's): launch no
     // further slot and record nothing.
     if superseded {
+        if budget.is_some() {
+            appended.extend(keep_observed_costs(cx, &results)?);
+        }
         return Ok(Ran {
             appended,
             busy: true,
+            deferred: false,
             unauthenticated: Vec::new(),
         });
     }
     // Under the lock again: append only if the job still stands.
     let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let records = verify::read_locked(cx.dir, cx.run)?;
+    if !verify::ended(&records)
+        && budget.is_some()
+        && (job(&records).map(|j| j.0) != Some(invocation.to_owned()) || !owns_job(&root))
+    {
+        for done in &results {
+            appended.extend(verify::append_held(
+                cx.dir,
+                &lock,
+                cx.run,
+                vec![done.call.clone()],
+                &[None],
+            )?);
+        }
+        return Ok(Ran {
+            appended,
+            busy: false,
+            deferred: true,
+            unauthenticated: Vec::new(),
+        });
+    }
     if verify::ended(&records) || job(&records).map(|j| j.0) != Some(invocation.to_owned()) {
         return Ok(Ran {
             appended,
             busy: false,
+            deferred: false,
             unauthenticated: Vec::new(),
         });
     }
@@ -1389,8 +1480,28 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     Ok(Ran {
         appended,
         busy: false,
+        deferred: false,
         unauthenticated,
     })
+}
+
+fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u64>, Fail> {
+    let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    let records = verify::read_locked(cx.dir, cx.run)?;
+    if verify::ended(&records) {
+        return Ok(Vec::new());
+    }
+    let mut appended = Vec::new();
+    for done in results {
+        appended.extend(verify::append_held(
+            cx.dir,
+            &lock,
+            cx.run,
+            vec![done.call.clone()],
+            &[None],
+        )?);
+    }
+    Ok(appended)
 }
 
 /// Keep the reviewer output under its content address (`keep(name,

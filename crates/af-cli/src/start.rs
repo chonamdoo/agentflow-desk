@@ -3058,10 +3058,13 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     }
     // The graph (V01–V21 on the kit asset, V19 built-in only) and the attach
     // overlay's node paths (V25·V26), before anything is written.
-    let mut limits: af_core::policy::Limits = serde_json::from_value(policy_pinned(&decls)?)
+    let mut policy_pinned = policy_pinned(&decls)?;
+    let mut limits: af_core::policy::Limits = serde_json::from_value(policy_pinned.clone())
         .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
     let ineffective_budget_request = pin_controller_budget(opts, &mut limits)?;
-    let policy_pinned = serde_json::to_value(&limits).expect("serialises");
+    if let Some(budget) = &limits.controller_budget {
+        policy_pinned["controller_budget"] = serde_json::to_value(budget).expect("serialises");
+    }
     let loaded = crate::compose::load(&comp.id, comp.version, comp.bytes, &limits)
         .map_err(|e| refuse("bundle_invalid", e))?;
     index_overlay(ctx, &mut overlay, &loaded);
