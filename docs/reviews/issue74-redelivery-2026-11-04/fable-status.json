@@ -1,0 +1,17 @@
+{
+  "status": "blocked_before_inference",
+  "requested_model": "claude-fable-5-1",
+  "observed_model": null,
+  "authentication_method": "claude.ai subscription OAuth",
+  "cli_version": "2.1.318",
+  "cli_exit": 1,
+  "reason": "You've hit your monthly spend limit · raise it at https://claude.ai/settings/usage?from=cc_cli_limit_message · your weekly limit resets 12pm (UTC)",
+  "model_usage": {},
+  "num_turns": 1,
+  "is_error": true,
+  "review_completed": false,
+  "fallback_used": false,
+  "executed_tests": 0,
+  "attempt_prompt_sha256": "f8265645345ef10c151e05fe60137ab28ade8383c1073c594edc0b7685add00d",
+  "next_action": "User requested a reminder on 2026-11-04 at 21:01 Asia/Seoul to ask whether to retry after the weekly reset. No automatic review run."
+}
