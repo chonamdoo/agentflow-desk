@@ -1492,13 +1492,18 @@ struct Overlay {
 
 /// The bytes an index node's skills add to its render: the P3 rule and
 /// index blocks plus the S6 path lines (§32.x `feat/1b-skill-index`).
-fn index_floor(overlay: &Overlay, node: &str, skills_dir: &str) -> usize {
+fn index_floor(
+    set: &crate::skillset::Set,
+    skills: &serde_json::Map<String, Value>,
+    node: &str,
+    skills_dir: &str,
+) -> usize {
     let mut total = af_core::render::SKILL_INDEX_RULE.len();
-    for (name, _) in overlay.set.nodes.get(node).into_iter().flatten() {
-        let Some(s) = overlay.set.skills.get(name) else {
+    for (name, _) in set.nodes.get(node).into_iter().flatten() {
+        let Some(s) = set.skills.get(name) else {
             continue;
         };
-        let files: Vec<(String, String, u64)> = overlay.skills[name]["files"]
+        let files: Vec<(String, String, u64)> = skills[name]["files"]
             .as_array()
             .into_iter()
             .flatten()
@@ -1541,6 +1546,82 @@ fn index_floor(overlay: &Overlay, node: &str, skills_dir: &str) -> usize {
     }
     // S6: `skill files: <dir>/` once.
     total + skills_dir.len() + 15
+}
+
+/// Shared next-start floor for V27 and skill preflight. Callers supply the
+/// captured companion pins; start never rereads a mutable skill directory here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn node_render_floor(
+    loaded: &crate::compose::Loaded,
+    node: &af_core::graph::Node,
+    set: &crate::skillset::Set,
+    forms: &serde_json::Map<String, Value>,
+    skills: &serde_json::Map<String, Value>,
+    items: &[af_core::record::SpecItem],
+    digest: Option<&str>,
+    copy_dir: &str,
+    subagents: af_core::policy::Subagents,
+    reviewers: usize,
+) -> Option<(af_core::render::Floor, usize)> {
+    let reference = node.param_str("prompt_ref").unwrap_or("");
+    let prompt = loaded
+        .prompts
+        .iter()
+        .find(|(r, _)| r == reference)
+        .map(|(r, b)| (r.as_str(), *b));
+    let mut floor = af_core::render::floor(
+        &node.name,
+        node.kind,
+        prompt,
+        &[],
+        (!items.is_empty()).then_some((1, items)),
+        digest.map(|d| (".agent-flow/spec.md", d)),
+        &[],
+        reviewers.max(2),
+        copy_dir,
+        subagents,
+    )?;
+    let skill_bytes = if forms.contains_key(&node.name) {
+        index_floor(
+            set,
+            skills,
+            &node.name,
+            &format!("{copy_dir}/../bundle/skills"),
+        )
+    } else {
+        set.nodes
+            .get(&node.name)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, _)| set.skills.get(name))
+            .map(|s| {
+                s.bytes.len() + 160 + s.inject.iter().map(|(_, b)| b.len() + 160).sum::<usize>()
+            })
+            .sum()
+    };
+    if skill_bytes > 0 {
+        floor.sections.push(("skills", skill_bytes));
+    }
+    Some((floor, skill_bytes))
+}
+
+pub(crate) fn hook_warning(
+    node: &str,
+    floor: &af_core::render::Floor,
+    skill_bytes: usize,
+) -> Option<crate::skillset::Finding> {
+    let cap = af_host::caps::capabilities(af_host::Host::Claude)
+        .and_then(|c| c.inject_render.max_bytes)
+        .and_then(|m| usize::try_from(m).ok())
+        .filter(|cap| floor.bytes() > *cap)?;
+    Some(crate::skillset::Finding {
+        code: "W-HOOK",
+        refusal: None,
+        message: format!(
+            "hook size: node {node} render floor ≈{} B (skills {skill_bytes} B) > the Claude hook context limit {cap} B — in a stage-1 Claude session that render goes as a file pointer and only the variable suffix is inline (`render.submitted.scope: suffix`); an estimate, nothing is blocked",
+            floor.bytes()
+        ),
+    })
 }
 
 /// Decide each agent-step node's skill form and pin the index nodes'
@@ -3347,62 +3428,20 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             if node.kind != af_core::graph::Kind::AgentStep {
                 continue;
             }
-            let reference = node.param_str("prompt_ref").unwrap_or("");
-            let prompt = loaded
-                .prompts
-                .iter()
-                .find(|(r, _)| r == reference)
-                .map(|(r, b)| (r.as_str(), *b));
-            let Some(mut floor) = af_core::render::floor(
-                &node.name,
-                node.kind,
-                prompt,
-                &[],
-                (!items.is_empty()).then_some((1, items.as_slice())),
-                digest.as_deref().map(|d| (".agent-flow/spec.md", d)),
-                &[],
-                reviewers_n.max(2),
+            let Some((floor, skill_bytes)) = node_render_floor(
+                &loaded,
+                node,
+                &overlay.set,
+                &overlay.forms,
+                &overlay.skills,
+                &items,
+                digest.as_deref(),
                 &copy_dir,
                 limits.subagents.unwrap_or_default(),
+                reviewers_n,
             ) else {
                 continue;
             };
-            // The attached skills' pinned bytes (and their delimiters); an
-            // index node counts its index blocks and suffix paths instead
-            // (§32.x `feat/1b-skill-index`).
-            let index_bytes = overlay.forms.contains_key(&node.name).then(|| {
-                index_floor(
-                    &overlay,
-                    &node.name,
-                    &format!("{copy_dir}/../bundle/skills"),
-                )
-            });
-            let skill_bytes: usize = if let Some(b) = index_bytes {
-                b
-            } else {
-                overlay
-                    .placements
-                    .get(&node.name)
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|p| p.get(0).and_then(Value::as_str))
-                    .map(|name| {
-                        overlay
-                            .copies
-                            .iter()
-                            .filter(|(c, _)| {
-                                c == &format!("skill-{name}.md")
-                                    || c.starts_with(&format!("skill-{name}.inject-"))
-                            })
-                            .map(|(_, b)| b.len() + 160)
-                            .sum::<usize>()
-                    })
-                    .sum()
-            };
-            if skill_bytes > 0 {
-                floor.sections.push(("skills", skill_bytes));
-            }
             if floor.est_tokens() > max {
                 let mut r = refuse(
                     "V27",
@@ -3423,20 +3462,8 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             // hook context limit — a warning only (host caps are display, never
             // a gate or run input). Below the floor is no promise of `full`:
             // the variable suffix grows during the run.
-            if let Some(cap) = af_host::caps::capabilities(af_host::Host::Claude)
-                .and_then(|c| c.inject_render.max_bytes)
-                .and_then(|m| usize::try_from(m).ok())
-                .filter(|cap| floor.bytes() > *cap)
-            {
-                banners.push(banner(
-                    "W-HOOK",
-                    format!(
-                        "hook size: node {} render floor ≈{} B (skills {} B) > the Claude hook context limit {cap} B — in a stage-1 Claude session that render goes as a file pointer and only the variable suffix is inline (`render.submitted.scope: suffix`); an estimate, nothing is blocked",
-                        node.name,
-                        floor.bytes(),
-                        skill_bytes
-                    ),
-                ));
+            if let Some(warning) = hook_warning(&node.name, &floor, skill_bytes) {
+                banners.push(warning.banner());
             }
             if floor.est_tokens_with_headroom() > max {
                 banners.push(banner(
