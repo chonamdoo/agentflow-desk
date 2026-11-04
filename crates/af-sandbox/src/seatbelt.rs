@@ -130,7 +130,7 @@ mod mac {
     use std::os::fd::OwnedFd;
     use std::path::{Path, PathBuf};
 
-    use super::{Resolved, SANDBOX_EXEC, sbpl};
+    use super::{Resolved, SANDBOX_EXEC, sbpl_for_kind};
     use crate::backend::{Backend, PrepareError};
     use crate::profile::{Access, Profile};
     use crate::protect::HOST_CONFIG_NAMES;
