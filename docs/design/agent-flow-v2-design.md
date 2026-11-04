@@ -1725,8 +1725,8 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
 - **문제(#103 실측)**: `none_enforced` run의 gate는 네트워크 없이 돈다. 의존성이 RO 캐시(`ro_dep_cache`)에 없으면 gate는 exit ≠ 0, 즉 `fail` → rework다. 코드 실패와 exit code로 구별되지 않고, 출력 문구 재분류는 위장 가능해서 쓰지 않는다(§13).
 - **왜 A가 아니라 A2인가**: Gradle은 build script·plugin을 실행하지 않고는 의존성을 해석할 수 없다. 대상 sha(에이전트 commit)에서 prefetch를 돌리면 **에이전트가 쓴 build 코드가 네트워크와 함께 실행된다.** `npm ci --ignore-scripts`가 막은 경로(의존 코드 + 네트워크, 1297행)를 여는 것이다. 그래서 prefetch는 **run의 `integration_base_oid`**, 즉 사용자가 `start`한 commit에서만 돈다. 그 commit의 build 코드는 사용자가 이미 자기 기계에서 네트워크와 함께 돌리는 코드다.
 - **선언**: `provision.gradle.prefetch: true|false`(기본 false, 닫힌 mapping 키·boolean).
-- **동작**: 스택 verify의 JVM provisioning(java probe 통과) 뒤, gate 전에 1회 실행한다.
-  1. run 범위 Gradle 홈 캐시(`<run cache>/stack/<id>/gradle-home`, gate와 같은 `GRADLE_USER_HOME`)에 표지 `gradle-prefetch.<base_oid>.done`이 있으면 다시 돌지 않는다(`cached`).
+- **동작**: 스택 verify의 JVM provisioning(java probe 통과) 뒤, gate 전에 같은 base·검증 proxy 설정마다 1회 실행한다.
+  1. run 범위 Gradle 홈 캐시(`<run cache>/stack/<id>/gradle-home`, gate와 같은 `GRADLE_USER_HOME`)에 표지를 base OID와 검증·정규화한 전달 proxy 설정의 digest로 구분한다(`gradle-prefetch.<base_oid>.<proxy_digest>.done`). proxy가 설정되지 않은 기존 경로는 `gradle-prefetch.<base_oid>.done`을 그대로 쓴다. 같은 base·proxy 설정의 표지가 있으면 `cached`이고, 새 proxy 또는 변경된 proxy는 같은 run에서 base prefetch만 1회 다시 실행한다. 표지·receipt·ledger에 proxy 원문은 넣지 않는다.
   2. 없으면 base commit을 scratch 아래 별도 checkout(`scratch/prefetch-checkout`, 같은 private git 방식)에 추출한다.
   3. 스택 gate 중 argv[0]이 그 checkout 안의 `gradlew`인 것만 같은 인자·같은 env·같은 읽기 집합으로 실행한다. 네트워크는 provisioning과 같이 **상속**이다. build 디렉터리는 gate와 분리한다(`scratch/prefetch-build`).
   4. **exit code는 판정에 쓰지 않는다.** base의 테스트가 실패해도 의존성은 받아졌다. 기록하고 버린다.
@@ -1736,7 +1736,7 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
   - base에 있는 의존성은 run 캐시로 들어와 gate가 오프라인으로 해석한다. #103 lumi-app의 `lint-gradle` 사례가 여기에 해당한다.
   - **에이전트가 새로 추가한 의존성은 여전히 오프라인 `fail`이다.** base에 없기 때문이고, `W-GRADLE-OFFLINE`이 계속 알린다. 이것을 덮으려면 에이전트 코드 + 네트워크가 필요하므로 하지 않는다.
   - Robolectric 런타임 fetch는 prefetch로 덮이지 않는다. 테스트 JVM이 `user.home`의 `~/.m2`에 lock을 쓰기 때문이다(#103 조치 그대로).
-  - proxy만 있는 네트워크(env allowlist가 `HTTPS_PROXY`·JVM proxy 속성을 넘기지 않음)에서는 prefetch도 내려받지 못한다. provisioning proxy 전달은 기존 유예 항목 그대로이고, 직접 인터넷(사용자 Mac)에서는 해당 없다.
+  - credential-free proxy 전달은 §32.x `feat/1b-provision-proxy`의 닫힌 transport·bypass 범위만 지원한다. credential proxy나 JVM TLS-to-proxy transport는 환경 미지원으로 명시 차단하며, fixture의 env 전달 관측은 실제 dependency 다운로드 성공을 뜻하지 않는다.
 - **guard**: `tests/test_verify_jvm.py::test_gradle_prefetch_fills_the_run_cache_from_the_base_commit_once` · `test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path`(`prefetch` 키). 원장 #286 — 유지(verify 환경은 대상 sha에서 만든다; prefetch는 캐시만 채우고 gate·판정 입력은 대상 sha 그대로).
 
 ### 32.x — `feat/1a-guard-coherence` 구현 확정
@@ -2149,6 +2149,12 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
 - **C16**: 카탈로그 claude·codex 칸 `ld: deferred(PR 8)` → `pass`(guard `tests/test_doctor.py::test_doctor_reports_toolchain_and_provider_pin_drift`) — 등급 산출은 §32.x host-conformance 규칙 그대로(Claude는 C11 deferred가 남아 `degraded`, Codex는 adapter 없음으로 `unsupported`).
 - **guard**: black-box(`tests/test_doctor.py`) — `test_doctor_is_read_only_deterministic_and_names_a_fix_for_every_check`·`test_doctor_reports_kit_drift_and_its_repair_clears_it`·`test_doctor_reports_a_stale_origin`·`test_doctor_checks_host_registration_integrity`·`test_doctor_reports_sandbox_backend_and_reviewer_availability`·`test_doctor_reports_toolchain_and_provider_pin_drift`·`test_doctor_reports_stack_disagreement_with_the_start_resolver`·`test_doctor_reports_skill_declaration_errors_with_the_start_resolver`·`test_doctor_reports_runs_pinned_before_a_declaration_change`·`test_doctor_retirement_calendar_is_strict_and_empty_in_this_kit`; `tests/test_cost.py::test_embedded_price_table_is_the_first_party_list_price`(schema 2); `tests/test_conformance.py::test_doctor_reports_conformance_read_only`(골격; 등록 host 없는 설치의 단언을 "rc 0"에서 "conformance warning 0"으로 좁힘 — 이제 다른 점검(`host.reviewers` 등)이 warning을 낼 수 있다); unit — `crates/af-cli/src/doctor.rs`(은퇴 창 경계·정렬·rc 매핑·검증기 표), `crates/af-host/src/usage.rs::pricing_is_strict`(retirement_date 필수·날짜 검증).
 - **deferred**: 은퇴 뒤 `start` rc 2·`provider_unavailable{model_not_found}` + `status.detail`(G-P17 나머지 — start/continue PR), 팀 source drift·`--refresh`(PR 10), `af stack apply` 뒤 설치 등급 불일치(PR 12), trust 행(Claude workspace trust·Codex hook trust 세대 — multi r1 §4.5, PR 6), 열거 자격증명 점검 위치(§21 v2.10), `--json` 밖 사람용 텍스트 출력, `export --support`의 `doctor` 항목(G-P18 — 이 출력이 생겼으므로 export PR 후속).
+
+### 32.x — `feat/1b-provision-proxy` (#103 T13)
+
+- verify/provisioning은 명시된 `HTTP_PROXY`·`HTTPS_PROXY`·`NO_PROXY`와 소문자 동의어만 전달한다. URL은 credential/userinfo·query·fragment·공백·추가 path 없는 `http://host[:port]` 또는 `https://host[:port]`(끝 `/` 허용), 정상 DNS host 또는 IPv4/IPv6와 1–65535 port만 지원한다. IPv4로 해석되지 않는 numeric 최종 label host(축약·범위 초과 주소 포함)는 모호한 주소로 거부한다. 상충하는 대소문자 값·secret-shaped 값·잘못된 URL·미지원 `ALL_PROXY`는 직접 연결로 fallback하지 않고 기존 `unavailable(provisioning_failed)`/`gate_unavailable` 환경 차단으로 처리한다. non-UTF-8 proxy 값도 raw 값을 출력하지 않고 같은 정적 환경 장애로 처리하며, 관계없는 non-UTF-8 환경 변수는 전달하지 않는다. 의미 검사에는 자식 원문 바이트를 쓰고, proxy 마스킹은 경로 상대화 뒤 최종 진단에만 적용한다. NO_PROXY는 comma로 구분한 bare/leading-dot hostname·IP literal·선택 port·IP CIDR·다른 nonempty token과 섞이지 않은 단독 `*`만 지원하며 잘못된 bypass도 같은 환경 차단이다. 값은 ledger/receipt/error에 넣지 않는다.
+- JVM은 **HTTP transport proxy만** `http.proxyHost/Port`·`https.proxyHost/Port`로 변환한다(`HTTPS_PROXY=http://…`는 HTTP CONNECT다). `https://…` transport는 Java에서 TLS proxy로 지원한 것으로 간주하지 않고 같은 비소비 환경 장애로 거부한다. NO_PROXY의 bare/leading-dot hostname·IPv4·IPv6·`*`만 안전한 `http.nonProxyHosts`로 변환하고 JVM에서 표현할 수 없는 CIDR·port 제한은 명시적인 미지원 환경 장애로 처리한다. IPv6는 bracketed Java selector pattern으로 정규화한다. proxy 속성을 추가할 때 생성된 전체 `JAVA_TOOL_OPTIONS`(기존 tmpdir 포함)는 1023 B 이하만 지원하고, 넘으면 같은 비소비 환경 미지원으로 차단한다(JDK 8 upstream의 1024 B 입력 buffer; JDK 8 runtime 검증 주장은 아님). proxy 속성이 없으면 기존 옵션 동작을 바꾸지 않는다. 임의 `JAVA_TOOL_OPTIONS`·`GRADLE_OPTS`는 상속하지 않는다.
+- proxy는 gate profile·pin·물리 network 정책을 바꾸지 않는다. `network:none`의 실제 namespace 격리는 그대로이며 provisioning의 기존 허용 범위나 prefetch의 pinned base 범위를 늘리지 않는다. 실제 다운로드·JVM TLS proxy 지원을 fixture env 관측만으로 주장하지 않는다.
 
 ### 32.x — `feat/1b-network-gates` 구현 확정
 

@@ -7,6 +7,7 @@
 //! too. The child environment is exactly this list — nothing is inherited.
 
 use af_core::secret::secret_shaped;
+pub mod proxy;
 
 /// Inherited variables verify may pass on (`[추정]` kit constant).
 pub const ALLOWLIST: [&str; 13] = [
@@ -47,6 +48,11 @@ pub fn base(
         })
         .cloned()
         .collect();
+    // Actual verify validates this before any child is launched. Legacy base
+    // callers still never forward an invalid/secret proxy value.
+    if let Ok(proxies) = proxy::Proxies::read(inherited) {
+        out.extend_from_slice(proxies.env());
+    }
     let home = scratch.home.trim_end_matches('/');
     let set = [
         ("HOME", home.to_owned()),
@@ -114,5 +120,49 @@ mod tests {
         assert_eq!(get("LANG"), Some("C.UTF-8"));
         assert_eq!(get("XDG_CACHE_HOME"), Some("/rt/s/.cache"));
         assert_eq!(get("GIT_OPTIONAL_LOCKS"), Some("0"));
+    }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    use super::*;
+
+    #[test]
+    fn credential_free_proxy_is_forwarded_but_secrets_and_malformed_urls_are_not() {
+        let scratch = Scratch {
+            home: "/rt/s".into(),
+            tmp: "/rt/s/tmp".into(),
+        };
+        let valid = base(
+            &[("HTTPS_PROXY".into(), "http://proxy.example:3128".into())],
+            &scratch,
+            "/usr/bin",
+        );
+        assert!(
+            valid
+                .iter()
+                .any(|(k, v)| k == "HTTPS_PROXY" && v == "http://proxy.example:3128")
+        );
+        for value in [
+            "http://user:password@proxy.example:3128",
+            "http://user@proxy.example",
+            "http://proxy.example:0",
+            "http://proxy.example:70000",
+            "http://proxy.example/extra",
+            "http://proxy.example:3128 -javaagent:evil",
+            "file:///tmp/socket",
+            "http://proxy.example?token=secret",
+        ] {
+            let env = base(
+                &[("HTTPS_PROXY".into(), value.into())],
+                &scratch,
+                "/usr/bin",
+            );
+            assert!(
+                !env.iter()
+                    .any(|(k, _)| k.eq_ignore_ascii_case("https_proxy")),
+                "unsafe proxy value accepted"
+            );
+        }
     }
 }
