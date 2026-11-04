@@ -161,3 +161,16 @@ def test_managed_registration_damage_and_mutable_task_git_never_enable_relay(af_
         assert "managed_task_workspace" in result.stderr
         assert not (cwd / "status").exists()
         assert not (checkout / "status").exists()
+
+
+@pytest.mark.parametrize("caller", ["origin", "installed"])
+def test_registered_private_task_refuses_self_handled_install_before_any_write(af_bin: Path, tmp_path: Path, caller: str):
+    home, controller, checkout = _fixture(af_bin, tmp_path)
+    journal = _register(controller, checkout)
+    binary = af_bin if caller == "origin" else ih.installed_binary(controller)
+    before = {"controller": ih.tree_state(controller), "task": ih.tree_state(checkout), "journal": ih.tree_state(journal)}
+    result = ih.run(binary, "install", "--ci", cwd=checkout, home=home)
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert ih.tree_state(checkout) == before["task"], "entry refusal must precede self-handled installation writes"
+    assert ih.tree_state(controller) == before["controller"]
+    assert ih.tree_state(journal) == before["journal"]

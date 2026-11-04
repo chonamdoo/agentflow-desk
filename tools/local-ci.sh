@@ -127,7 +127,7 @@ job_build_darwin_arm64() (
     cargo build --release --locked --target "$darwin"
     cargo test --workspace --locked --target "$darwin"
     bin="$root/target/$darwin/release/af"
-    probe=$("$bin" sandbox probe)
+    probe=$(sh tools/sandbox-probe-fixture.sh "$bin")
     echo "$probe"
     echo "$probe" | grep -F '"backend": "seatbelt"'
     file -b "$bin" | grep -F "arm64"
