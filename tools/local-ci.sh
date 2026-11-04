@@ -1,14 +1,16 @@
 #!/bin/sh
 # Local CI: the jobs of .github/workflows/ci.yml, run on this machine with the
-# same commands, while GitHub Actions does not run for this repository (until
-# 2026-12-01, user decision 2026-11-04). Nothing here publishes.
+# same commands, while remote GitHub work is paused before 2026-12-02
+# (user decision 2026-11-04). Nothing here publishes.
 #
 #   sh tools/local-ci.sh [job ...]
 #
-# Jobs (default: every job this system can run):
-#   Linux:  rust cargo-deny build-linux-x64 build-linux-arm64 darwin-check
+# Jobs (default: required jobs this system can run):
+#   Linux:  rust cargo-deny build-linux-x64 build-linux-arm64
 #           landlock pytest install-smoke v1-roundtrip install-smoke-npm
 #   macOS:  rust cargo-deny build-darwin-arm64
+#   Optional: darwin-check (the current workflow allows the unported Mac job
+#             to fail; request this check explicitly when changing that port).
 #
 # Each job is pass, fail, partial (every step that ran passed, one could not
 # run here) or not run — with the reason: a tool this machine lacks is never
@@ -18,6 +20,10 @@
 # versions uv can find), CARGO_DENY (path to cargo-deny, default: PATH).
 
 set -u
+# Keep compilation within a small cloud machine's memory budget; an explicit
+# caller setting takes precedence. This changes parallelism, not the checks.
+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+export CARGO_BUILD_JOBS
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root" || exit 2
 os=$(uname -s)
@@ -207,7 +213,7 @@ job_install_smoke_npm() (
 if [ "$os" = "Darwin" ]; then
     all="rust cargo-deny build-darwin-arm64"
 else
-    all="rust cargo-deny build-linux-x64 build-linux-arm64 darwin-check landlock pytest install-smoke v1-roundtrip install-smoke-npm"
+    all="rust cargo-deny build-linux-x64 build-linux-arm64 landlock pytest install-smoke v1-roundtrip install-smoke-npm"
 fi
 jobs=${*:-$all}
 
@@ -231,7 +237,7 @@ done
 {
     echo "# local CI — $sha${dirty:+ (uncommitted changes)}"
     echo
-    echo "$(uname -sm) · $(date -u +%Y-%m-%dT%H:%M:%SZ) · stands in for .github/workflows/ci.yml until 2026-12-01"
+    echo "$(uname -sm) · $(date -u +%Y-%m-%dT%H:%M:%SZ) · local checks; remote work paused before 2026-12-02"
     echo
     echo "| job | result | detail |"
     echo "|---|---|---|"
