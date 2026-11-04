@@ -1,0 +1,32 @@
+F                                                                        [100%]
+=================================== FAILURES ===================================
+____________ test_done_requires_two_independent_reviewer_approvals _____________
+
+af_bin = PosixPath('/workspace/reviews/issue74-approval-build/x86_64-unknown-linux-musl/release/af')
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-22/test_done_requires_two_indepen0')
+
+    def test_done_requires_two_independent_reviewer_approvals(af_bin: Path, tmp_path: Path):
+        """원장 #25 — 유지(독립 reviewer 2+의 유효 증거 없이 승인 금지 — reviewer 1명의 본문 자기주장(`reviewer-2 verdict: approve`·`## Overall`)·중복으로 수를 채우지 않는다; Landlock 아래 fixture reviewer 2개는 `done`에 닿는다, 1a 종료 조건 (3))."""
+        rp, body, paths = rh.setup(af_bin, tmp_path)
+        # §32.x feat/1b-observability 3: no managed settings file here — unobserved,
+        # so `null` (§32.x feat/1b-freeze-defaults O2: only a positive observation is a bool).
+        env = {**rh.config(tmp_path, {}), "AF_TEST_CLAUDE_MANAGED_SETTINGS": str(tmp_path / "no-managed.json")}
+        sha, result = rh.to_review(rp, body, env)
+>       assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
+E       AssertionError: {"appended":[17,18,19,20,21,22,23],"decision":{"decision":"blocked","reason":"gate_unavailable"},"observed":{"binding":"unbound","bundle":"same","handoff":{"checkpoint_seq":1,"valid":true},"leader":"unchanged","tree":"recorded","verify":"ran","ws":"present"},"run":"01a1a6dd-ae69-7adc-a5aa-0a064a659715"}
+E         status_json: {"approval_command":null,"current_phase":"verifying","detail":null,"next_command":"af status --worktree int-01a1a6dd-ae69-7adc-a5aa-0a064a659715","reason":"gate_unavailable","report":null,"required_artifact":null,"run":"01a1a6dd-ae69-7adc-a5aa-0a064a659715","status":"blocked","task":"t1"}
+E         next_command: af status --worktree int-01a1a6dd-ae69-7adc-a5aa-0a064a659715
+E         binding_hint: unbound — no session is bound to the current attempt of run 01a1a6dd-ae69-7adc-a5aa-0a064a659715 (hooks not registered, or the lifecycle command was wrapped in a pipe, redirect or command list); run `af continue --worktree int-01a1a6dd-ae69-7adc-a5aa-0a064a659715` as a single direct command
+E         
+E       assert {'decision': ..._unavailable'} == {'decision': 'done'}
+E         
+E         Differing items:
+E         {'decision': 'blocked'} != {'decision': 'done'}
+E         Left contains 1 more item:
+E         {'reason': 'gate_unavailable'}
+E         Use -v to get more diff
+
+tests/test_review.py:507: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_review.py::test_done_requires_two_independent_reviewer_approvals
+1 failed in 0.68s

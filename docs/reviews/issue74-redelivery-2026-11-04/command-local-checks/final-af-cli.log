@@ -1,0 +1,66 @@
+   Compiling af-cli v2.0.0-alpha.0 (/workspace/agentFlow-command-receipts/crates/af-cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.74s
+     Running unittests src/main.rs (/workspace/reviews/issue74-command-build/debug/deps/af-9374054b4167dcab)
+
+running 58 tests
+test compose::tests::the_shipped_core_stage1_asset_is_the_builtin_graph ... ok
+test doctor::tests::every_registering_host_has_the_one_verifier ... ok
+test doctor::tests::only_the_disagreement_banner_is_a_warning ... ok
+test doctor::tests::rows_are_sorted_deduplicated_and_rc_follows_warnings ... ok
+test doctor::tests::the_retirement_window_is_thirty_days_and_inclusive ... ok
+test events::tests::spans_follow_invocations_attempts_and_commands ... ok
+test export::tests::listed_names_are_plain_and_never_secret_shaped ... ok
+test compose::tests::the_shipped_node_prompts_are_plain_utf8_text ... ok
+test export::tests::ustar_round_trips_and_long_paths_use_the_prefix ... ok
+test gradle::tests::properties_follow_java_syntax ... ok
+test gradle::tests::md5_matches_the_rfc_1321_vectors ... ok
+test gradle::tests::the_wrapper_names_its_distribution_like_gradle ... ok
+test hook::rework_tests::the_reasons_stage_keeps_the_header_and_copy_lines_and_drops_the_body ... ok
+test hook::rework_tests::bounded_steps_from_full_to_reasons_elided_to_suffix_to_pointer ... ok
+test host::tests::numbers_are_canonical_decimal ... ok
+test host::tests::embedded_pricing_parses_strictly ... ok
+test host::tests::only_known_hosts_parse ... ok
+test interp::member_tests::bundle_member_reads_are_classified_by_what_failed ... ok
+test conformance::tests::the_embedded_record_parses_and_matches_this_binary ... ok
+test conformance::tests::host_compat_records_available_roles_and_the_lowest_grade ... ok
+test picker::tests::answers_are_numbers_once_each ... ok
+test review::tests::a_refresh_is_written_back_only_over_the_copied_original ... ok
+test review::tests::managed_hooks_are_judged_from_the_opened_regular_file ... ok
+test review::tests::the_review_copy_is_kept_before_the_fact_is_appended ... ok
+test sandbox_cmd::tests::exec_parses_a_verify_request_with_defaults ... ok
+test sandbox_cmd::tests::exec_rejects_incomplete_or_mixed_requests ... ok
+test skill_cmd::tests::host_roots_are_never_registered_in_place ... ok
+test skill_cmd::tests::options_are_exact ... ok
+test skill_cmd::tests::secret_shaped_arguments_are_refused_without_echoing_them ... ok
+test skill_source::tests::a_path_source_resolves_lexically ... ok
+test skill_source::tests::source_options_are_exact_and_urls_are_checked ... ok
+test stack::tests::every_profile_the_rules_name_is_in_the_builtin_catalog ... ok
+test stack::tests::options_are_exact_and_bounded ... ok
+test stack::tests::path_components_escape_invalid_bytes_and_percent_only ... ok
+test stack_apply::tests::items_spell_only_what_differs_from_the_defaults ... ok
+test stack_apply::tests::sequential_application_is_idempotent ... ok
+test stack_staging::tests::confirmed_ids_are_default_for_one_stack_and_root_derived_otherwise ... ok
+test stack_staging::tests::normalized_spells_out_every_default ... ok
+test stack_staging::tests::options_are_exact_and_paths_are_checkout_relative ... ok
+test stack_staging::tests::secret_shaped_arguments_are_refused_without_echoing_them ... ok
+test stack_staging::tests::selectors_name_a_profile_and_optionally_its_root ... ok
+test start::tests::globs_match_one_component ... ok
+test start::tests::spec_items_are_strict ... ok
+test start::tests::the_c0_trace_is_parsed_beside_the_items ... ok
+test start::tests::uuidv7_is_well_formed ... ok
+test store::tests::a_creator_that_loses_the_anchor_race_does_not_pin_a_second_inode ... ok
+test store::tests::a_lock_initialisation_interrupted_after_the_first_link_resumes ... ok
+test tests::install_entry_points_and_relay_classes ... ok
+test tests::only_the_known_commands_parse ... ok
+test tests::the_success_receipt_follows_only_an_rc_0_status_line ... ok
+test tests::timestamps_are_utc_rfc3339_seconds ... ok
+test tests::version_line_names_the_workspace_version ... ok
+test verify::tests::a_none_gate_of_an_enforced_run_is_isolated_or_does_not_run ... ok
+test watch::tests::the_comparable_projection_ignores_only_the_tail ... ok
+test watch::tests::watch_options_parse_only_with_watch_and_inside_their_bounds ... ok
+test leader_ff::tests::a_range_another_run_reaches_is_not_fast_forwarded ... ok
+test leader_ff::tests::the_fast_forward_moves_the_ref_and_the_tree_only_from_the_base ... ok
+test leader_ff::tests::a_detached_moved_or_dirty_leader_is_skipped_and_left_as_it_is ... ok
+
+test result: ok. 58 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+

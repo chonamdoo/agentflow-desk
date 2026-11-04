@@ -1,0 +1,2 @@
+exit=1
+landlock unavailable: Function not implemented (errno 38)

@@ -1,11 +1,12 @@
 # Issue 74 redelivery evidence and independent review
 
-고정 main `76653a015ca33abbc706f0d6d2e417d46ed17531`에서 #74의 재개 명령 적용 → 성공 응답 유실 → 재전달 경계를 검증한 자료다. 제품 구현·정본·동결 treatment 변경은 없다.
+최초 자료는 고정 main `76653a015ca33abbc706f0d6d2e417d46ed17531`에서 #74의 재개 명령 적용 → 성공 응답 유실 → 재전달 경계를 검증한 snapshot이다. 당시에는 제품 구현·정본·동결 treatment 변경이 없었다. 이후 로컬 구현은 아래 후속 문서로 구분한다.
 
 **최종 제안:** 승인 거부 시 다음 action 적용을 막고 stable command/action 결속·원래 결과 조회 계약을 먼저 검증한다. 해당 계약 없는 managed 자동 재전달은 보류한다. Fable 후속 실행에서 승인 토큰을 거부하면서도 다음 action으로 전진하는 반례를 확인했다. A/C 런타임 승패를 판정한 실험은 아니다.
 
 - [최종 제안·처분·실제 반영 범위](FINAL_RECOMMENDATION.md)
-- [승인 거부 수정 구현 후속·Fable 검토 처분](IMPLEMENTATION_REVIEW.md) — 제품 수정은 별도 [PR #107](https://github.com/chonamdoo/agentFlow/pull/107), 원래 결과 조회·명령 멱등성은 미구현
+- [승인·takeover 단일 action receipt의 로컬 구현과 검증](COMMAND_IMPLEMENTATION.md) — 원래 결과 조회와 중복 방지는 이 두 action에 한정하며 whole-continue 자동 재전달은 보류
+- [승인 거부 수정 구현 후속·Fable 검토 처분](IMPLEMENTATION_REVIEW.md) — [PR #107](https://github.com/chonamdoo/agentFlow/pull/107)의 당시 기록. 단일 action receipt는 위 로컬 구현 문서를 따른다
 - [Fable 최초 원문](FABLE_REVIEW.md)과 [반례 재현 후 정정 원문](FABLE_FOLLOWUP.md) — 최초 F-2의 응답만 수정 권고는 철회됨
 - [검증 보고서](REPORT.md)
 - [Astra 독립 최종 검토](astra-final-audit.md)
