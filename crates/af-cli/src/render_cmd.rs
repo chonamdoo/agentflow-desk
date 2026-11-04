@@ -91,6 +91,7 @@ pub fn run(opts: &RenderOpts) -> Outcome {
     }
     let presented = std::env::var("AF_ATTEMPT_TOKEN").unwrap_or_default();
     if !token_valid(&dir, &records, &opts.task, presented.trim()) {
+        eprintln!("render withheld: a current attempt token is required");
         return Ok((String::new(), 0));
     }
     // Blocked means blocked on the reconstruction path too (§8.3·§14.2:

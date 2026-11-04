@@ -108,11 +108,24 @@ pub fn pool(pinned: &[&str], rules: &[Rule], phase: &str, angle: &str) -> Vec<Re
         .collect()
 }
 
+/// How [`argv`] carries the two prompt layers to a provider, as
+/// `render.emitted` records it (§9 기록, #102 P2): `(placement, channel,
+/// delivery, suffix_delivery)`. Only a Claude prefix enters the model input
+/// by the controller's own argv (`--append-system-prompt-file`); every layer
+/// that the request merely names is `offered` — the model has to read it.
+/// An unknown provider never reads as delivered.
+pub fn delivery(provider: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+    match provider {
+        "claude" => ("system_append", "argv", "guaranteed", "offered"),
+        _ => ("user_message", "requested_file_read", "offered", "offered"),
+    }
+}
+
 /// The argv after the program for one reviewer: the isolation flags, the
 /// declared identity and the prompt layers — Claude takes the `prefix` file
 /// as its system layer and the request naming the `suffix` file as the user
-/// message; Codex (no system-file flag) gets the request naming both. The prompt files are delivered whole by
-/// the controller (`delivery: guaranteed`, channel `argv`).
+/// message; Codex (no system-file flag) gets the request naming both
+/// ([`delivery`] records which layer is carried and which is only offered).
 pub fn argv(r: &Reviewer, checkout: &str, prefix: &str, suffix: &str) -> Vec<String> {
     let own = |s: &[&str]| s.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
     let ask = format!(

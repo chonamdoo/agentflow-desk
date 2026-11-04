@@ -587,10 +587,22 @@ fn env_name(name: &str) -> bool {
 }
 
 fn os_info() -> Value {
+    #[cfg(target_os = "linux")]
     let read = |name: &str| {
         std::fs::read_to_string(format!("/proc/sys/kernel/{name}"))
             .ok()
             .map(|s| s.trim().to_owned())
+    };
+    // §32.x feat/1b-darwin-port: uname(2) where /proc/sys is absent.
+    #[cfg(not(target_os = "linux"))]
+    let read = |name: &str| {
+        let u = rustix::system::uname();
+        let field = if name == "ostype" {
+            u.sysname()
+        } else {
+            u.release()
+        };
+        Some(field.to_string_lossy().into_owned())
     };
     match (read("ostype"), read("osrelease")) {
         (Some(sysname), Some(release)) => {

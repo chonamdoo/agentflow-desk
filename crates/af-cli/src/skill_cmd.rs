@@ -431,7 +431,29 @@ pub(crate) fn treatment(t: &Target, decls: &Decls, set: &Set) -> String {
         .iter()
         .map(|(r, b)| (r.clone(), json!(af_core::ledger::sha256_hex(b))))
         .collect();
-    start::treatment_digest(&t.digest_source, &prompts, &set.placements(), decls)
+    let steps: Vec<&str> = t
+        .loaded
+        .expanded
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.kind,
+                af_core::graph::Kind::AgentStep | af_core::graph::Kind::Plan
+            )
+        })
+        .map(|n| n.name.as_str())
+        .collect();
+    let forms = set.forms(|node| steps.contains(&node));
+    let index = set.index_inputs(&forms);
+    start::treatment_digest(
+        &t.digest_source,
+        &prompts,
+        &set.placements(),
+        decls,
+        index.as_ref(),
+    )
 }
 
 /// The skills declaration digest of `decls` with `staging` (the CAS input).

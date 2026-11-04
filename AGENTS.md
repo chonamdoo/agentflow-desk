@@ -1,5 +1,13 @@
 # Project Instructions
 
+## 현재 개발 정본 (2026-11-05)
+
+- 대상은 `chonamdoo/agentFlow` Rust v2이며 추적 정본은 #12다. 기존 #105와 `docs/handoff/2026-11-04/`는 보존된 인계 이력이다. v1 `agent-flow` 개발은 하지 않는다.
+- 환경은 `sh tools/dev-setup.sh`, 검증은 `sh tools/local-ci.sh`다. 사용자 지시에 따라 2026-12-02 전 코드·PR 원격 발행을 중지하고 로컬 개발·검증·병합을 계속한다. 이슈 통합은 별도 승인됐다.
+- 최신 사용자 지시는 실제 Fable 5.1과 Astra의 독립 병렬 리뷰다. 개발과 가능한 Linux 검증을 먼저 완료하고 사용자가 마지막에 Mac 실기기 시험을 한다. terminal-mac은 사용하지 않는다. Stage C v2 동결 바이너리·핀·결과에 새 변경을 넣지 않는다.
+
+## 기본 원칙
+
 - 설계의 단일 정본은 `docs/design/agent-flow-v2-design.md`다. 코드가 설계와 어긋나면 설계를 먼저 고치고(PR에 §번호 명시) 코드를 바꾼다.
 - 요청하지 않은 리팩터·문서를 추가하지 않는다.
 - v1(`chonamdoo/agent-flow`) 코드를 복사해 오지 않는다. 재사용 모듈은 계약 테스트(설계 §18 guard)를 먼저 옮기고 통과하는 범위만 가져온다.

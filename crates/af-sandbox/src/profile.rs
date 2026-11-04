@@ -133,6 +133,19 @@ pub const VERIFY_ETC_ENTRIES: [&str; 15] = [
     "timezone",
 ];
 
+/// macOS system entries of the verify read set (§32.x feat/1b-darwin-port):
+/// the OS (`/System`, the dyld shared cache), the Command Line Tools behind
+/// the `/usr/bin/git`·`python3` shims and their `xcode-select` link, and the
+/// time zone data `/etc/localtime` points into —
+/// `[추정: macOS CI 실측으로 가감]`. Missing entries are skipped.
+pub const MACOS_SYSTEM_READ: [&str; 5] = [
+    "/System",
+    "/Library/Developer/CommandLineTools",
+    "/private/var/db/xcode_select_link",
+    "/private/var/select",
+    "/private/var/db/timezone",
+];
+
 /// Environment the verify profile sets (§9 v2.10.2 (f)).
 pub const VERIFY_ENV: [(&str, &str); 1] = [("GIT_CONFIG_NOSYSTEM", "1")];
 
@@ -210,6 +223,11 @@ pub fn verify_profile(paths: &VerifyPaths, view: &SystemView) -> Profile {
     });
     for name in etc {
         rules.push(system(format!("/etc/{name}"), Access::Read));
+    }
+    if cfg!(target_os = "macos") {
+        for path in MACOS_SYSTEM_READ {
+            rules.push(system(path, Access::Read));
+        }
     }
     rules.extend(device_rules());
     for dir in &paths.toolchain_dirs {

@@ -23,6 +23,13 @@ use rustix::fs::{
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
+/// `mode` (permission bits) as the platform's `mode_t` (32 bits on Linux,
+/// 16 on macOS — §32.x feat/1b-darwin-port).
+#[allow(clippy::useless_conversion)]
+fn raw_mode(mode: u32) -> Mode {
+    Mode::from_raw_mode(rustix::fs::RawMode::try_from(mode & 0o7777).unwrap_or(0))
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     af_core::ledger::sha256_hex(bytes)
 }
@@ -201,7 +208,7 @@ impl Root {
                 Ok(next) => next,
                 Err(rustix::io::Errno::NOENT) if create.is_some() => {
                     mutation()?;
-                    match mkdirat(&fd, name, Mode::from_raw_mode(create.unwrap_or(0o755))) {
+                    match mkdirat(&fd, name, raw_mode(create.unwrap_or(0o755))) {
                         Ok(()) | Err(rustix::io::Errno::EXIST) => {}
                         Err(e) => return Err(e.into()),
                     }
@@ -268,7 +275,7 @@ impl Root {
                 dir,
                 staging.as_str(),
                 OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::from_raw_mode(mode),
+                raw_mode(mode),
             ) {
                 Ok(fd) => return Ok((staging, fd)),
                 Err(rustix::io::Errno::EXIST) => continue,
@@ -305,7 +312,7 @@ impl Root {
         let result = (|| -> io::Result<()> {
             let mut file = File::from(fd);
             file.write_all(bytes)?;
-            fchmod(&file, Mode::from_raw_mode(mode))?;
+            fchmod(&file, raw_mode(mode))?;
             file.sync_all()?;
             #[cfg(test)]
             faults::before_rename();

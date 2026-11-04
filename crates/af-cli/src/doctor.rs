@@ -411,7 +411,18 @@ fn toolchain_checks(record: &KitRecord, out: &mut Vec<Check>) {
 // --- sandbox / reviewers --------------------------------------------------------------------
 
 fn sandbox_checks(backend: af_sandbox::Backend, out: &mut Vec<Check>) {
-    if !backend.is_available() {
+    if !backend.is_available() && cfg!(target_os = "macos") {
+        out.push(check(
+            "sandbox.backend",
+            Warning,
+            "seatbelt",
+            format!(
+                "no Seatbelt sandbox backend ({} does not run) — reviewers and verify cannot launch",
+                af_sandbox::seatbelt::SANDBOX_EXEC
+            ),
+            "af sandbox probe",
+        ));
+    } else if !backend.is_available() {
         let answer = backend
             .abi()
             .map_or_else(|| "none".to_owned(), |abi| abi.to_string());
@@ -443,6 +454,8 @@ fn reviewer_checks(
             "pin the claude and codex CLIs",
             "af install --toolchain claude=<path> --toolchain codex=<path>",
         )
+    } else if cfg!(target_os = "macos") {
+        ("no Seatbelt sandbox backend", "af sandbox probe")
     } else {
         ("no Landlock sandbox backend", "af sandbox probe")
     };

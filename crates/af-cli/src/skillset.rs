@@ -207,6 +207,8 @@ pub struct Set {
     pub staged_seq_max: Option<u64>,
     pub per_skill: u64,
     pub per_node: u64,
+    /// The leader the skill directories were read from (companion files).
+    pub leader: std::path::PathBuf,
 }
 
 impl Set {
@@ -240,6 +242,75 @@ impl Set {
             .collect()
     }
 
+    /// The agent-step nodes whose skills render as an index: the injected
+    /// bytes over [`INLINE_SKILLS_MAX`] (§32.x `feat/1b-skill-index`; pinned
+    /// bytes and a kit constant only — never a host value). Review nodes stay
+    /// inline (§9).
+    pub fn forms(&self, agent_step: impl Fn(&str) -> bool) -> serde_json::Map<String, Value> {
+        self.budget()
+            .into_iter()
+            .filter(|(node, used)| *used > INLINE_SKILLS_MAX && agent_step(node))
+            .map(|(node, _)| (node, json!("index")))
+            .collect()
+    }
+
+    /// The skills placed on an index node, in name order.
+    pub fn indexed(&self, forms: &serde_json::Map<String, Value>) -> Vec<&Skill> {
+        let mut names: Vec<&String> = forms
+            .keys()
+            .filter_map(|node| self.nodes.get(node))
+            .flatten()
+            .map(|(n, _)| n)
+            .collect();
+        names.sort();
+        names.dedup();
+        names.iter().filter_map(|n| self.skills.get(*n)).collect()
+    }
+
+    /// The T inputs an index node adds (§32.x `feat/1b-skill-index`):
+    /// `None` when every node is inline (T as before).
+    pub fn index_inputs(&self, forms: &serde_json::Map<String, Value>) -> Option<Value> {
+        let leader = self.leader.as_path();
+        if forms.is_empty() {
+            return None;
+        }
+        let files: serde_json::Map<String, Value> = self
+            .indexed(forms)
+            .into_iter()
+            .map(|s| {
+                (
+                    s.name.clone(),
+                    json!(companion_digest(&companions(leader, s).0)),
+                )
+            })
+            .collect();
+        Some(json!({"skill_forms": forms, "skill_files": files}))
+    }
+}
+
+/// The node's injected-byte bound for the inline form (§32.x
+/// `feat/1b-skill-index`; a kit constant — changing it changes the kit
+/// version and so T).
+pub const INLINE_SKILLS_MAX: u64 = 4096;
+
+/// `bundle.pinned.skills[name].files` of companion files.
+pub fn companion_pin(files: &[(String, Vec<u8>)]) -> Value {
+    Value::Array(
+        files
+            .iter()
+            .map(|(path, bytes)| {
+                json!({"path": path, "sha256": af_core::ledger::sha256_hex(bytes), "bytes": bytes.len()})
+            })
+            .collect(),
+    )
+}
+
+/// sha256 of the canonical companion pin.
+pub fn companion_digest(files: &[(String, Vec<u8>)]) -> String {
+    af_core::ledger::sha256_hex(&af_core::ledger::canonical(&companion_pin(files)))
+}
+
+impl Set {
     /// The node sets as JSON rows.
     pub fn rows(&self) -> Value {
         let mut out = serde_json::Map::new();
@@ -840,6 +911,7 @@ pub fn overlay(leader: &Path, decls: &Decls, staging: &[Value], key: &str) -> Se
         .unwrap_or(Value::Null);
     let max = &envelope["skills"]["max_bytes"];
     let mut set = Set {
+        leader: leader.to_path_buf(),
         per_skill: max["per_skill"].as_u64().unwrap_or(PER_SKILL_DEFAULT),
         per_node: max["per_node"].as_u64().unwrap_or(PER_NODE_DEFAULT),
         ..Set::default()
@@ -1179,4 +1251,85 @@ pub fn registered(
         }
     }
     out
+}
+
+/// Companion-file limits of an index-form skill (§32.x `feat/1b-skill-index`).
+pub const COMPANION_MAX_FILE: usize = 256 * 1024;
+pub const COMPANION_MAX_COUNT: usize = 64;
+pub const COMPANION_MAX_TOTAL: usize = 1024 * 1024;
+
+/// The companion files of `skill` — every regular file of its directory
+/// beyond SKILL.md, `manifest.yaml` and the inject files, sorted by path —
+/// and the ones left out with their reason (§32.x `feat/1b-skill-index`).
+/// Symlinks and `.git` are never followed; each file is read through
+/// [`read_under`]. A kit skill has none.
+pub type Companions = (Vec<(String, Vec<u8>)>, Vec<(String, String)>);
+
+pub fn companions(leader: &Path, skill: &Skill) -> Companions {
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    let Some(rel) = skill.path.as_deref() else {
+        return (kept, skipped);
+    };
+    let mut found = Vec::new();
+    let mut stack = vec![String::new()];
+    while let Some(sub) = stack.pop() {
+        let dir = if sub.is_empty() {
+            leader.join(rel)
+        } else {
+            leader.join(rel).join(&sub)
+        };
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let path = if sub.is_empty() {
+                name.clone()
+            } else {
+                format!("{sub}/{name}")
+            };
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                skipped.push((path, "symlink".to_owned()));
+            } else if meta.is_dir() {
+                if name != ".git" {
+                    stack.push(path);
+                }
+            } else if meta.is_file() {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    skipped.sort();
+    let mut total = 0usize;
+    for path in found {
+        if path == "SKILL.md"
+            || path == "manifest.yaml"
+            || skill.inject.iter().any(|(p, _)| *p == path)
+        {
+            continue;
+        }
+        let reason = match read_under(leader, &format!("{rel}/{path}")) {
+            Ok(Some(bytes)) if bytes.len() > COMPANION_MAX_FILE => Some("too_large"),
+            Ok(Some(bytes)) if text_problem(&bytes).is_some() => Some("not_text"),
+            Ok(Some(_)) if kept.len() == COMPANION_MAX_COUNT => Some("too_many"),
+            Ok(Some(bytes)) if total + bytes.len() > COMPANION_MAX_TOTAL => Some("total_too_large"),
+            Ok(Some(bytes)) => {
+                total += bytes.len();
+                kept.push((path.clone(), bytes));
+                None
+            }
+            Ok(None) | Err(_) => Some("unreadable"),
+        };
+        if let Some(reason) = reason {
+            skipped.push((path, reason.to_owned()));
+        }
+    }
+    (kept, skipped)
 }

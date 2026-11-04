@@ -16,9 +16,12 @@
 //! and abstract sockets); see [`backend`] for what it does not mediate.
 
 pub mod backend;
+#[cfg(target_os = "linux")]
+pub mod landlock;
 pub mod network;
 pub mod profile;
 pub mod protect;
+pub mod seatbelt;
 pub mod supervise;
 
 use std::ffi::OsString;
@@ -48,6 +51,13 @@ impl std::fmt::Display for ExecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExecError::Unavailable(backend) => match backend.abi() {
+                None if cfg!(target_os = "macos") => {
+                    write!(
+                        f,
+                        "sandbox backend unavailable: {} does not run",
+                        seatbelt::SANDBOX_EXEC
+                    )
+                }
                 Some(abi) => write!(
                     f,
                     "sandbox backend unavailable: landlock abi {abi} < {REQUIRED_ABI}"
@@ -116,9 +126,12 @@ pub fn execute_observed(
     let Some((program, args)) = argv.split_first() else {
         return Err(ExecError::Io(std::io::Error::other("empty argv")));
     };
-    let mut prepared = backend::prepare(backend, profile).map_err(ExecError::Prepare)?;
+    let mut prepared =
+        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
     // Checked against the descriptors the rules are built from (§9 (e)).
     protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
+    // Seatbelt wraps the command line (`sandbox-exec -p …`); Landlock keeps it.
+    let (program, args) = prepared.command_line(program, args);
     let mut command = Command::new(program);
     command.args(args).current_dir(&profile.cwd);
     if !profile.inherit_env {
@@ -192,11 +205,9 @@ pub fn probe_json(backend: Backend) -> String {
         .iter()
         .map(|kind| format!("\"{}\"", kind.name()))
         .collect();
-    let name = if backend.is_available() {
-        "\"landlock\""
-    } else {
-        "null"
-    };
+    let name = backend
+        .name()
+        .map_or_else(|| "null".to_owned(), |n| format!("\"{n}\""));
     format!(
         "{{\"abi\": {}, \"backend\": {name}, \"launchable_profiles\": [{}], \"required_abi\": {REQUIRED_ABI}, \"scope\": {}}}",
         json_opt(backend.abi()),
@@ -294,6 +305,108 @@ mod tests {
             "network_isolation_failed"
         );
         assert_eq!(errno_name(libc::EPERM), "EPERM");
+    }
+
+    /// macOS Seatbelt (§32.x feat/1b-darwin-port step 3): a verify-shaped
+    /// profile reads only its rules, writes only its writable roots, keeps a
+    /// protected host configuration name unwritable even inside a writable
+    /// root, and an isolated child has no network. Runs on the macOS CI
+    /// runner only.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_confines_reads_writes_protected_names_and_network() {
+        let backend = backend::probe();
+        assert_eq!(backend, Backend::Seatbelt, "sandbox-exec must run on macOS");
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("af-seatbelt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (checkout, cache, scratch, outside) = (
+            base.join("checkout"),
+            base.join("cache"),
+            base.join("scratch"),
+            base.join("outside"),
+        );
+        for dir in [
+            &checkout,
+            &cache,
+            &scratch,
+            &outside,
+            &scratch.join(".claude"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(outside.join("secret.txt"), "no\n").unwrap();
+        std::fs::write(checkout.join("in.txt"), "yes\n").unwrap();
+        let mut profile = verify_profile(
+            &VerifyPaths {
+                checkout: checkout.clone(),
+                cache,
+                scratch: scratch.clone(),
+                toolchain_dirs: Vec::new(),
+            },
+            &system_view(),
+        );
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(20),
+            grace: KILL_GRACE,
+            output_limit: 8192,
+        };
+        let sh = |script: String| -> Vec<OsString> {
+            vec!["/bin/sh".into(), "-c".into(), script.into()]
+        };
+        let run = |profile: &Profile, script: String| {
+            execute(
+                backend,
+                profile,
+                std::slice::from_ref(&scratch),
+                &sh(script),
+                limits,
+            )
+            .unwrap()
+        };
+        let ok = run(
+            &profile,
+            format!(
+                "cat {}/in.txt && echo w > {}/w.txt",
+                checkout.display(),
+                scratch.display()
+            ),
+        );
+        assert_eq!(
+            ok.exit_code,
+            Some(0),
+            "{:?}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert!(scratch.join("w.txt").is_file());
+        let read = run(&profile, format!("cat {}/secret.txt", outside.display()));
+        assert_ne!(
+            read.exit_code,
+            Some(0),
+            "a read outside the rules is denied"
+        );
+        let write = run(&profile, format!("echo x > {}/x.txt", outside.display()));
+        assert_ne!(
+            write.exit_code,
+            Some(0),
+            "a write outside the writable roots is denied"
+        );
+        assert!(!outside.join("x.txt").exists());
+        let protected = run(
+            &profile,
+            format!("echo x > {}/.claude/settings.json", scratch.display()),
+        );
+        assert_ne!(
+            protected.exit_code,
+            Some(0),
+            "a protected name stays unwritable inside a writable root"
+        );
+        assert!(!scratch.join(".claude/settings.json").exists());
+        profile.network = Network::Isolated;
+        let net = run(&profile, "/usr/bin/nc -z -G 3 1.1.1.1 443".to_owned());
+        assert_ne!(net.exit_code, Some(0), "an isolated child has no network");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// An isolated profile runs in a network namespace of its own, or not at

@@ -25,6 +25,24 @@
 | | native | 9/10 | 10 | 100% | 1 | 0.27 | 179k | 52s |
 | | off | 9/10 | 2 | 73% | 1 | 0.29 | 191k | 54s |
 
+## 전달 범위 정정 (2026-11-03, agentFlow#102 §4)
+
+이 실행 당시에는 위 표의 arm 이름만으로 "on = 스킬 본문 인라인, pointer = 포인터"로 읽었다. 하지만 `results.jsonl`의 run별 `extra.af.scopes`(hook이 실제로 제출한 render 부분, `render.submitted.scope`)를 다시 세 보면, **S2에서는 두 arm 모두 스킬 본문을 인라인으로 받지 않았다.**
+
+| stratum | arm | `render.submitted.scope` | 실제로 hook 출력에 들어간 것 |
+|---|---|---|---|
+| S1·S3·S4 | on | 30/30 `full` | render 전문(스킬 본문 포함) |
+| **S2** | **on** | **10/10 `suffix`** | Claude hook 상한(10,000 B)을 넘어 **안정 prefix 전체(규칙·prompt·스킬 본문·spec 참조)가 파일 포인터로 빠지고** 가변 suffix만 인라인됐다. 스킬 **이름**은 suffix의 스킬 메타데이터 줄에 남는다(`crates/af-cli/src/hook.rs` `bounded_render`, `crates/af-core/src/render.rs` S6) |
+| S2 | pointer | 10/10 `full` | render 전문이 들어갔지만, 하네스가 SKILL.md를 frontmatter + 포인터 한 줄로 바꿨으므로(`evals/skills/harness/runner.py` `_skill_bytes`) 이 경우의 `full`도 **본문 인라인이 아니다** |
+
+해석:
+- S2 on 대 pointer(규칙 준수율 100% 대 97.5%)는 **본문 인라인 대 포인터의 비교가 아니다.** on은 인라인 노출이 pointer보다 오히려 작았다(규칙·prompt까지 파일로 빠짐).
+- 두 arm 모두 파일을 실제로 읽었는지는 관측하지 않았다. 그래서 **모델이 받은 총량은 미확인**이다.
+- 따라서 이 결과는 "긴 스킬 본문을 인라인했을 때의 효과"의 근거가 될 수 없다. 또한 "인라인 ≈ 포인터"의 동등성 근거도 아니다. 규칙 판정 40개는 과제 10개에 묶인 군집 표본이고, native는 활성화 방식까지 다르다.
+- 같은 사실은 설계 §33.13·§17(S5 `scope: suffix`)에 이미 기록돼 있었지만, 이 README에는 빠져 있었다.
+
+run별 집계는 `python3 evals/skills/scope_report.py evals/skills/results/stage-p-2026-10-29/results.jsonl`로 다시 낼 수 있다.
+
 ## 사전등록 판정 모양 (n = 1이라 결론 아님)
 
 - (a) 준수 `on − native`: 점추정 −2.5%p, 95% CI [−14.8, +9.3] → `inconclusive`

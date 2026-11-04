@@ -15,6 +15,7 @@
 //! after, so a caller can tell beforehand whether this host can isolate.
 //! No external `unshare(1)` is executed.
 
+#[cfg(target_os = "linux")]
 use std::io;
 
 /// The network a confined child gets.
@@ -29,10 +30,17 @@ pub enum Network {
 
 /// errno the child reports when it could not enter its network namespace,
 /// so that it is never mistaken for an `exec` failure.
+#[cfg(target_os = "linux")]
 pub const ISOLATION_FAILED_ERRNO: i32 = libc::EREMCHG;
 
+/// The same on systems without `EREMCHG` (§32.x feat/1b-darwin-port).
+#[cfg(not(target_os = "linux"))]
+pub const ISOLATION_FAILED_ERRNO: i32 = libc::ENETDOWN;
+
+#[cfg(target_os = "linux")]
 const MAP_LEN: usize = 48;
 
+#[cfg(target_os = "linux")]
 /// What the child needs to enter the namespace, prepared before `fork`
 /// (the child side only makes system calls).
 pub struct Isolation {
@@ -42,6 +50,7 @@ pub struct Isolation {
     gid_len: usize,
 }
 
+#[cfg(target_os = "linux")]
 /// `"<id> <id> 1\n"` into a fixed buffer.
 fn identity_map(id: u32) -> ([u8; MAP_LEN], usize) {
     let text = format!("{id} {id} 1\n");
@@ -51,10 +60,12 @@ fn identity_map(id: u32) -> ([u8; MAP_LEN], usize) {
     (buf, len)
 }
 
+#[cfg(target_os = "linux")]
 fn errno() -> i32 {
     io::Error::last_os_error().raw_os_error().unwrap_or(0)
 }
 
+#[cfg(target_os = "linux")]
 /// Write `bytes` to a `/proc/self` control file in one `write(2)`.
 fn write_control(path: &std::ffi::CStr, bytes: &[u8]) -> Result<(), i32> {
     // SAFETY: a NUL-terminated path; the descriptor is closed below.
@@ -73,6 +84,7 @@ fn write_control(path: &std::ffi::CStr, bytes: &[u8]) -> Result<(), i32> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 /// `struct ifreq` with the `ifr_flags` member of its union.
 #[repr(C)]
 struct IfreqFlags {
@@ -81,9 +93,12 @@ struct IfreqFlags {
     pad: [u8; 22],
 }
 
+#[cfg(target_os = "linux")]
 const SIOCGIFFLAGS: u32 = 0x8913;
+#[cfg(target_os = "linux")]
 const SIOCSIFFLAGS: u32 = 0x8914;
 
+#[cfg(target_os = "linux")]
 /// Bring `lo` of the current network namespace up.
 fn loopback_up() -> Result<(), i32> {
     // SAFETY: socket(2) with constant arguments.
@@ -117,6 +132,7 @@ fn loopback_up() -> Result<(), i32> {
     result
 }
 
+#[cfg(target_os = "linux")]
 impl Isolation {
     /// Prepare the entry for this process's uid and gid.
     pub fn new() -> Isolation {
@@ -158,12 +174,14 @@ impl Isolation {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Default for Isolation {
     fn default() -> Isolation {
         Isolation::new()
     }
 }
 
+#[cfg(target_os = "linux")]
 /// Whether this host can give a process its own network namespace: the
 /// [`Isolation::enter`] steps in a forked child that exits right after.
 /// `Err(Some(errno))` names the step's errno, `Err(None)` a child that did
@@ -205,6 +223,7 @@ pub fn probe() -> Result<(), Option<i32>> {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,4 +256,11 @@ mod tests {
             assert_ne!(ISOLATION_FAILED_ERRNO, exec);
         }
     }
+}
+
+/// No network isolation on this system yet (§32.x feat/1b-darwin-port): a
+/// `none_enforced` run is not pinned, so no gate expects isolation.
+#[cfg(not(target_os = "linux"))]
+pub fn probe() -> Result<(), Option<i32>> {
+    Err(None)
 }
