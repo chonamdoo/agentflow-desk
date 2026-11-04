@@ -84,6 +84,7 @@ pub fn parse_ppid(stat: &str) -> Option<u32> {
 }
 
 /// Pids whose parent is this process (including unreaped zombies).
+#[cfg(target_os = "linux")]
 fn own_children() -> Vec<libc::pid_t> {
     let me = std::process::id();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -131,6 +132,7 @@ fn kill_remaining_children(limit: Duration) -> (bool, bool) {
 }
 
 /// The start time of a live (or not yet reaped) process.
+#[cfg(target_os = "linux")]
 pub fn start_time_of(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_start_time(&stat)
@@ -141,18 +143,144 @@ pub fn start_time_of(pid: u32) -> Option<u64> {
 /// `X`) has ended: only its table entry waits for a parent that may never
 /// reap it (a non-reaping PID 1 of a container adopts the orphans of a
 /// killed supervisor), and its pid is not reused before that.
+#[cfg(target_os = "linux")]
 pub fn still_running(pid: u32, start_time: u64) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .is_ok_and(|stat| stat_is_running(&stat, start_time))
 }
 
 /// [`still_running`] on a `/proc/<pid>/stat` line.
+#[cfg(target_os = "linux")]
 fn stat_is_running(stat: &str, start_time: u64) -> bool {
     let ended = stat
         .rfind(')')
         .and_then(|at| stat[at + 1..].split_whitespace().next())
         .is_none_or(|state| matches!(state, "Z" | "X" | "x"));
     !ended && parse_start_time(stat) == Some(start_time)
+}
+
+// --- macOS (§32.x feat/1b-darwin-port): libproc instead of /proc -----------------------
+
+/// `pbi_status` of a zombie (`<sys/proc.h>` `SZOMB`).
+#[cfg(target_os = "macos")]
+const SZOMB: u32 = 5;
+
+/// `proc_bsdinfo` of `pid`, or `None` when it is gone.
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        )
+    };
+    (got == size).then_some(info)
+}
+
+/// Pids whose parent is this process (including unreaped zombies).
+#[cfg(target_os = "macos")]
+fn own_children() -> Vec<libc::pid_t> {
+    let me = libc::c_int::try_from(std::process::id()).unwrap_or(0);
+    let mut buf = vec![0 as libc::pid_t; 4096];
+    let bytes = libc::c_int::try_from(buf.len() * std::mem::size_of::<libc::pid_t>()).unwrap_or(0);
+    // SAFETY: proc_listchildpids fills at most `bytes` bytes of `buf`.
+    let n = unsafe { libc::proc_listchildpids(me, buf.as_mut_ptr().cast(), bytes) };
+    let count = usize::try_from(n).unwrap_or(0).min(buf.len());
+    buf.truncate(count);
+    buf.retain(|pid| *pid > 0);
+    buf
+}
+
+/// The start time of a live (or not yet reaped) process: microseconds since
+/// the epoch (an identity value — only ever compared for equality, §6).
+#[cfg(target_os = "macos")]
+pub fn start_time_of(pid: u32) -> Option<u64> {
+    let info = bsd_info(pid)?;
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+/// Whether `(pid, start_time)` still names a running, non-zombie process.
+#[cfg(target_os = "macos")]
+pub fn still_running(pid: u32, start_time: u64) -> bool {
+    bsd_info(pid).is_some_and(|info| {
+        info.pbi_status != SZOMB
+            && info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec == start_time
+    })
+}
+
+/// macOS has no child subreaper: a descendant that leaves the group and is
+/// re-parented to launchd is not seen here (it stays inside the sandbox it
+/// inherited; §32.x feat/1b-darwin-port records the gap).
+#[cfg(target_os = "macos")]
+fn become_subreaper() -> io::Result<()> {
+    Ok(())
+}
+
+/// The processes of session `sid` or process group `sid` (a reviewer leads
+/// its own session), zombies excluded. Moved here from `af-cli` (§32.x
+/// feat/1b-darwin-port) so that each system reads its own process table.
+#[cfg(target_os = "linux")]
+pub fn session_members(sid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // state ppid pgrp session …
+        if fields.first() == Some(&"Z") {
+            continue;
+        }
+        if fields.get(3).and_then(|s| s.parse::<u32>().ok()) == Some(sid)
+            || fields.get(2).and_then(|s| s.parse::<u32>().ok()) == Some(sid)
+        {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// [`session_members`] on macOS: every pid from `proc_listallpids` whose
+/// session or process group is `sid`, zombies excluded.
+#[cfg(target_os = "macos")]
+pub fn session_members(sid: u32) -> Vec<u32> {
+    let Ok(want) = libc::pid_t::try_from(sid) else {
+        return Vec::new();
+    };
+    let mut buf = vec![0 as libc::pid_t; 16384];
+    let bytes = libc::c_int::try_from(buf.len() * std::mem::size_of::<libc::pid_t>()).unwrap_or(0);
+    // SAFETY: proc_listallpids fills at most `bytes` bytes of `buf`.
+    let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
+    let count = usize::try_from(n).unwrap_or(0).min(buf.len());
+    buf.truncate(count);
+    buf.into_iter()
+        .filter(|pid| *pid > 0)
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .filter(|pid| {
+            bsd_info(*pid).is_some_and(|info| {
+                info.pbi_status != SZOMB
+                    && (libc::pid_t::try_from(info.pbi_pgid).ok() == Some(want)
+                        // SAFETY: getsid(2) on a pid; -1 for a gone process.
+                        || unsafe { libc::getsid(libc::pid_t::try_from(*pid).unwrap_or(-1)) } == want)
+            })
+        })
+        .collect()
 }
 
 fn errno() -> i32 {
@@ -172,6 +300,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn become_subreaper() -> io::Result<()> {
     // SAFETY: prctl with constant integer arguments.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
@@ -514,6 +643,24 @@ mod tests {
         assert!(!still_running(pid, start + 1));
     }
 
+    /// macOS (§32.x feat/1b-darwin-port): an exited, not yet reaped child is
+    /// a zombie — no longer running under its `(pid, start_time)`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unreaped_exited_child_is_no_longer_running() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        let start = start_time_of(pid).expect("child info");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while still_running(pid, start) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!still_running(pid, start));
+        assert!(own_children().contains(&libc::pid_t::try_from(pid).unwrap()));
+        child.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_zombie_is_no_longer_running() {
         let running = "4242 (fixture) odd) name) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";

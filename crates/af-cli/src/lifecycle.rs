@@ -645,11 +645,18 @@ fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (St
         entry_dir: fd,
         rel: format!("worktrees/{entry}/index.lock"),
         display,
-        dev: st.st_dev,
+        dev: dev_id(st.st_dev),
         ino: st.st_ino,
         mtime,
         age,
     }))
+}
+
+/// `st_dev` as an identity value (`u64` on Linux, `i32` on macOS — §32.x
+/// feat/1b-darwin-port; only ever compared for equality).
+#[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+fn dev_id(dev: rustix::fs::Dev) -> u64 {
+    dev as u64
 }
 
 impl StaleLock {
@@ -661,7 +668,9 @@ impl StaleLock {
             Err(rustix::io::Errno::NOENT) => return Ok(()),
             Err(e) => return Err((format!("{}: {e}", self.display.display()), 1)),
             Ok(st)
-                if st.st_dev != self.dev || st.st_ino != self.ino || st.st_mtime != self.mtime =>
+                if dev_id(st.st_dev) != self.dev
+                    || st.st_ino != self.ino
+                    || st.st_mtime != self.mtime =>
             {
                 return Err((
                     format!(

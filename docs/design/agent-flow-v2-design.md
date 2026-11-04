@@ -1652,6 +1652,37 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
 - **넘긴 것**: 자격 증명이 필요한 미러(비밀이 든 init script는 거부; `gradle.properties`·env 전달은 별도 설계), 배포본 내용 digest 관측(디렉터리 pin처럼 경로만), `distributionBase=PROJECT`·상대 `distributionUrl` 검사, test-results JUnit 수집·다른 toolchain probe·`~/.m2`(앞 절 그대로).
 - **guard**: `test_declared_wrapper_dists_are_mirrored_read_only_into_the_run_gradle_home`, `test_a_wrapper_distribution_the_declaration_lacks_is_unavailable_not_fail`, `test_init_scripts_are_pinned_at_start_and_copied_byte_exact_into_each_verify`, `test_a_changed_init_script_bundle_copy_is_never_run`, `test_start_refuses_an_init_script_it_cannot_pin`, `test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path`(키 확장), opt-in `test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile`(이제 선언된 provisioning만 — 테스트의 배포본 seed 없음, 빌드는 `mavenCentral()`, 미러는 사용자 init script).
 
+### 32.x — `feat/1b-darwin-port` (macOS arm64, 2026-11-04 — 1·2단계 구현, 3단계 설계)
+
+사용자 최종 운영 환경은 macOS다(2026-11-04 사용자 확인). §32.x `feat/1b-packaging`이 넘긴 소스 이식을 진행한다. 모델 입력·Decision·ledger 형식은 바꾸지 않는다. Linux 동작은 바이트 그대로 둔다(Linux 코드는 cfg로 그대로 남기고 macOS 분기를 더한다).
+
+- **1단계 — 컴파일(완료)**: `cargo clippy --workspace --all-targets --target aarch64-apple-darwin -D warnings` 통과(링크 없는 검사; 이 컨테이너에 macOS SDK가 없다).
+  - `landlock` 의존은 Linux 전용이다. `af-sandbox::backend`에는 공통 타입만 남기고 구현은 `af-sandbox::landlock`(Linux)으로 옮겼다.
+  - macOS의 `backend::probe()`는 아직 backend 없음(`Unavailable`)이다. 그래서 `launchable` 빈 목록 → verify `unavailable`·`blocked(review_unavailable)`이고, 무격리 실행은 없다.
+  - `network::probe()`는 isolation 불가 → `none_enforced` 미pin. 격리 errno는 `ENETDOWN`(Linux `EREMCHG`).
+  - `protect::check`(#321)는 macOS에서 **거부**다. 검사 없이 기동하지 않는다.
+  - `st_dev`(macOS `i32`)는 동일성 비교 전용 `u64` 변환, `mode_t`(macOS `u16`)는 권한 비트만 변환한다. 테스트 FIFO는 `mkfifo(1)`.
+- **2단계 — `/proc` 런타임 의존 대체(완료, 실기기 미검증)**:
+
+  | 쓰임 | Linux(그대로) | macOS |
+  |---|---|---|
+  | 자기 실행 파일(경로·digest·동일성) | `/proc/self/exe` | `canonicalize(std::env::current_exe())` — 이름이라 exec 뒤 교체는 보지 못한다 |
+  | 검증한 fd 실행(relay·install 위임, #137) | `/proc/self/fd/N` exec | `fexecve`가 없어 그 fd의 현재 경로(`F_GETPATH`, rustix `getpath`)를 exec한다. 검사와 exec 사이 창이 남는다(packaging r1 "darwin `fexecve` 부재" 그대로) |
+  | 프로세스 `(pid, start_time)`·생존·zombie | `/proc/<pid>/stat` field 22 | libproc `proc_pidinfo(PROC_PIDTBSDINFO)` `pbi_start_tv{sec,usec}`(µs, 동일성 값)·`pbi_status == SZOMB` |
+  | supervisor의 자식·reviewer session 구성원 | `/proc` 순회 | `proc_listchildpids`·`proc_listallpids` + `getsid`·`pbi_pgid` |
+  | birth time(등록 식별) | `statx` `STATX_BTIME` | `st_birthtime`(`Metadata::created`) |
+  | export OS 정보 | `/proc/sys/kernel/{ostype,osrelease}` | `uname(2)` |
+
+  **알려진 약화(표시)**: macOS에는 child subreaper가 없다. 그룹을 벗어나(`setsid`) launchd에 입양된 자손은 supervisor가 보지 못해 `escaped`로 잡히지 않는다. 그 자손도 상속한 sandbox 안이다(3단계). 같은 이유로 그런 자손의 종료 확인(INV-4 reviewer 잔존)은 process group·session 범위로만 한다.
+- **3단계 — Seatbelt backend(설계)**:
+  - 메커니즘: `/usr/bin/sandbox-exec -p <SBPL> -- <argv>`(Codex CLI·Claude Code가 macOS에서 쓰는 것과 같다; SIP 보호 시스템 경로, §13 host toolchain 등급 — 경로 고정, digest 관측). backend는 child pre-exec가 아니라 argv를 감싼다. 비공개 `sandbox_init()` 직접 호출은 쓰지 않는다.
+  - probe: 그 경로가 정규 파일이고 `sandbox-exec -p '(version 1)(allow default)' /usr/bin/true`가 exit 0이면 `Backend::Seatbelt`.
+  - SBPL은 `Profile`(같은 순수 데이터)에서 생성한다: `(version 1)(deny default)`. 규칙마다 `Read` → `file-read*`(디렉터리 `subpath`, 파일 `literal`), `ReadWrite`·`Device` → 거기에 `file-write*`를 더한다. 경로는 실제 경로(`realpath`, `/private/var`·firmlink 해소)로 쓴다. `process-fork`·`process-exec`·`signal (target same-sandbox)`·`sysctl-read`, 그리고 JVM·git·python 기동에 필요한 최소 mach 서비스만 허용한다(목록은 실측으로 확정, `[추정]`). `Network::Isolated` → `(deny network*)`(local 포함), 상속 → `(allow network*)`.
+  - #321 보호: SBPL은 마지막 일치 규칙이 이긴다. 보호 대상 host 설정 이름(`HOST_CONFIG_NAMES` × 보호 부모)의 실제 경로마다 마지막에 `(deny file-write* (subpath …))`를 둔다. 쓰기 가능 루트가 보호 대상 **안**에 있으면(쓰기가 막혀 실행이 깨짐) 사전 거부(`ContainsWritable`)다.
+  - macOS 시스템 읽기 집합은 `/System`·`/usr`·`/bin`·`/sbin`·`/Library/Developer/CommandLineTools`(git)·`/private/etc` 일부·`/dev/null|zero|random|urandom|tty`이고, `SystemView`가 실제 존재하는 이름으로 거른다.
+  - 검증: SBPL 생성은 순수 함수라 Linux에서 단위 시험한다. 실제 격리(읽기 집합 밖 읽기 거부·보호 경로 쓰기 거부·`deny network`)는 macOS CI runner(`build-darwin-arm64`, 4단계)에서만 확인한다.
+- **4단계 — macOS CI**: `build-darwin-arm64`의 `continue-on-error`를 빼고 `cargo test --workspace` + pytest 일부를 macOS runner에서 돌린다. CI는 `main` push·PR에서만 돌므로 PR이 필요하다(사용자 확인).
+
 ### 32.x — `feat/1b-gradle-prefetch` 구현 확정 (#103 안 A2, 2026-11-04)
 
 - **문제(#103 실측)**: `none_enforced` run의 gate는 네트워크 없이 돈다. 의존성이 RO 캐시(`ro_dep_cache`)에 없으면 gate는 exit ≠ 0, 즉 `fail` → rework다. 코드 실패와 exit code로 구별되지 않고, 출력 문구 재분류는 위장 가능해서 쓰지 않는다(§13).

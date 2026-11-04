@@ -18,7 +18,7 @@ use af_boundary::LAUNCHER_NAMES;
 
 /// Whether this process runs the recorded installed binary.
 pub fn running_installed(record: &KitRecord) -> bool {
-    let Ok(exe) = fs::metadata("/proc/self/exe") else {
+    let Ok(exe) = crate::self_exe().and_then(fs::metadata) else {
         return false;
     };
     let Ok(file) = fsutil::open_nofollow(&record.binary_path()) else {
@@ -28,9 +28,9 @@ pub fn running_installed(record: &KitRecord) -> bool {
         .is_ok_and(|m| m.dev() == exe.dev() && m.ino() == exe.ino())
 }
 
-/// Whether `file` (an fd that was verified) is the inode `/proc/self/exe` runs.
+/// Whether `file` (an fd that was verified) is the inode this process runs.
 pub fn is_running(file: &File) -> bool {
-    let Ok(exe) = fs::metadata("/proc/self/exe") else {
+    let Ok(exe) = crate::self_exe().and_then(fs::metadata) else {
         return false;
     };
     file.metadata()

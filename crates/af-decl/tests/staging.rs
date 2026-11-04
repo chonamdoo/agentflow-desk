@@ -127,14 +127,14 @@ fn append_refuses_a_fifo_or_symlinked_runtime_root_like_read_does() {
     let common = scratch("fifo");
     let file = staging::path(&common, Kind::Stacks);
     fs::create_dir_all(file.parent().unwrap()).unwrap();
-    rustix::fs::mknodat(
-        rustix::fs::CWD,
-        &file,
-        rustix::fs::FileType::Fifo,
-        rustix::fs::Mode::from_raw_mode(0o600),
-        0,
-    )
-    .unwrap();
+    // mkfifo(1) exists on Linux and macOS (§32.x feat/1b-darwin-port).
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&file)
+            .status()
+            .unwrap()
+            .success()
+    );
     assert!(staging::read(&common, Kind::Stacks).is_err());
     let result = staging::append(&common, Kind::Stacks, entry("a"), &any, |_| Ok(any.clone()));
     assert!(matches!(result, Err(AppendError::Invalid(_))), "{result:?}");

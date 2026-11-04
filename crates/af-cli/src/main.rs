@@ -69,6 +69,7 @@ mod watch;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -353,7 +354,19 @@ fn relayable(args: &[String]) -> bool {
 /// Replace this process with `file` (a verified fd): argv and stdin are
 /// passed unchanged (#137). Returns only on failure.
 fn exec_fd(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Error {
-    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    // Linux runs the verified inode through its fd. macOS has no fexecve:
+    // the fd's current path (F_GETPATH) is run — the window between the
+    // check and the exec is the port's recorded TOCTOU (§32.x feat/1b-darwin-port).
+    #[cfg(target_os = "linux")]
+    let path = std::ffi::OsString::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    #[cfg(not(target_os = "linux"))]
+    let path = match rustix::fs::getpath(file) {
+        Ok(p) => {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::ffi::OsString::from(std::ffi::OsStr::from_bytes(p.as_bytes()))
+        }
+        Err(e) => return e.into(),
+    };
     std::process::Command::new(path)
         .arg0(argv0)
         .args(args)
@@ -449,7 +462,8 @@ fn delegate_install(record: &af_install::kitjson::KitRecord, args: &[String]) ->
     if origin_version.is_none() || origin_version < installed_version {
         return unavailable("is older than the installed kit (or has no recorded version)");
     }
-    let same = std::fs::metadata("/proc/self/exe")
+    let same = af_install::self_exe()
+        .and_then(std::fs::metadata)
         .ok()
         .zip(file.metadata().ok())
         .is_some_and(|(a, b)| {
@@ -492,9 +506,11 @@ fn install(args: &[String]) -> Outcome {
     }
     let cwd = cwd()?;
     let exe =
-        std::fs::read_link("/proc/self/exe").map_err(|e| (format!("/proc/self/exe: {e}"), 1))?;
+        af_install::self_exe_resolved().map_err(|e| (format!("this executable's path: {e}"), 1))?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let bytes = std::fs::read("/proc/self/exe").map_err(|e| (format!("/proc/self/exe: {e}"), 1))?;
+    let bytes = af_install::self_exe()
+        .and_then(std::fs::read)
+        .map_err(|e| (format!("this executable's bytes: {e}"), 1))?;
     let origin = inst::Origin {
         path: &exe,
         bytes: &bytes,

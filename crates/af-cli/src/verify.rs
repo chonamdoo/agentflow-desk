@@ -2601,8 +2601,7 @@ fn owner_of(dir: &Path) -> Option<(u32, u64)> {
 
 pub(crate) fn own(dir: &Path) -> io::Result<()> {
     let me = std::process::id();
-    let stat = fs::read_to_string("/proc/self/stat")?;
-    let start = af_sandbox::supervise::parse_start_time(&stat).unwrap_or(0);
+    let start = af_sandbox::supervise::start_time_of(me).unwrap_or(0);
     fs::create_dir_all(dir.join("ctl"))?;
     fs::write(dir.join("ctl").join("owner"), format!("{me}:{start}"))
 }
