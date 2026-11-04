@@ -1037,7 +1037,19 @@ impl Sandbox<'_> {
             output_limit: OUTPUT_LIMIT,
         };
         match af_sandbox::execute(self.backend, &profile, &self.protect, argv, limits) {
-            Ok(outcome) => Exec::Ran(outcome),
+            Ok(mut outcome) => {
+                if let Ok(proxy) = venv::proxy::Proxies::read(&profile.env)
+                    && !proxy.env().is_empty()
+                {
+                    outcome.stdout = proxy
+                        .scrub(&String::from_utf8_lossy(&outcome.stdout))
+                        .into_bytes();
+                    outcome.stderr = proxy
+                        .scrub(&String::from_utf8_lossy(&outcome.stderr))
+                        .into_bytes();
+                }
+                Exec::Ran(outcome)
+            }
             Err(af_sandbox::ExecError::Unavailable(_)) => {
                 Exec::Unavailable("sandbox_unavailable".into())
             }
@@ -1471,6 +1483,17 @@ fn jvm_setup(
             format!("-Djava.io.tmpdir={}", path_str(&layout.tmp)),
         ),
     ];
+    let proxy_options = venv::proxy::Proxies::read(job.inherited)
+        .and_then(|proxy| proxy.java_options())
+        .map_err(str::to_owned)?;
+    if !proxy_options.is_empty() {
+        let options = env
+            .iter_mut()
+            .find(|(key, _)| key == "JAVA_TOOL_OPTIONS")
+            .expect("generated Java options");
+        options.1.push(' ');
+        options.1.push_str(&proxy_options.join(" "));
+    }
     if let Some(sdk) = sdk {
         env.push(("ANDROID_HOME".to_owned(), path_str(&sdk.path)));
         read_dirs.extend(sdk.read_dirs.iter().cloned());
@@ -2405,6 +2428,18 @@ fn verify_pass(
             .collect();
         (runs, Vec::new())
     };
+    let proxy_check = venv::proxy::Proxies::read(job.inherited).and_then(|proxy| {
+        if stacks.iter().any(|s| s.gradle.is_some()) {
+            proxy.java_options().map(|_| ())
+        } else {
+            Ok(())
+        }
+    });
+    if let Err(detail) = proxy_check {
+        return all("unavailable", "provisioning_failed", &|r| {
+            r["provisioning"] = json!({"result": "failed", "detail": detail});
+        });
+    }
     if let Err(e) = materialize(job.ctl, job.common, layout, job.sha) {
         let detail = relativize::scrub(&e, "", "");
         return all("error", "checkout_failed", &|r| r["detail"] = json!(detail));
