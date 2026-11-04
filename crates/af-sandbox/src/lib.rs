@@ -32,7 +32,8 @@ use std::process::Command;
 pub use backend::{Backend, PrepareError, REQUIRED_ABI, SCOPE_ABI, launchable, probe};
 pub use network::{ISOLATION_FAILED_ERRNO, Network};
 pub use profile::{
-    Profile, ProfileKind, ReviewerPaths, SystemView, VerifyPaths, reviewer_profile, verify_profile,
+    ManagedProtection, ManagedWorkerPaths, Profile, ProfileKind, ReviewerPaths, SystemView,
+    VerifyPaths, managed_worker_profile, reviewer_profile, verify_profile,
 };
 pub use protect::{Conflict, launchable_checked};
 pub use supervise::{KILL_GRACE, Limits, Outcome, interrupt_handlers, interrupted, still_running};
@@ -175,6 +176,8 @@ fn execute_started(
         backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
     // Checked against the descriptors the rules are built from (§9 (e)).
     protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
+    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
     // Seatbelt wraps the command line (`sandbox-exec -p …`); Landlock keeps it.
     let (program, args) = prepared.command_line(program, args);
     let mut command = Command::new(program);
@@ -251,7 +254,7 @@ fn json_opt<T: std::fmt::Display>(value: Option<T>) -> String {
 
 /// The probe as one JSON object with sorted keys.
 pub fn probe_json(backend: Backend) -> String {
-    let profiles: Vec<String> = launchable(backend, ProfileKind::ALL.to_vec())
+    let profiles: Vec<String> = launchable(backend, ProfileKind::DIAGNOSTIC.to_vec())
         .iter()
         .map(|kind| format!("\"{}\"", kind.name()))
         .collect();

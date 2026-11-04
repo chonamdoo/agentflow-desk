@@ -38,8 +38,10 @@ use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::unix::fs::MetadataExt;
 #[cfg(target_os = "linux")]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// Host configuration directory names protected under every protected
@@ -614,6 +616,93 @@ pub fn check(parents: &[PathBuf], _writable: &[OwnedFd]) -> Result<(), Conflict>
 
 /// Check whole controller-owned roots against every granted writable FD.
 /// Managed launches require this in addition to host configuration checks.
+#[cfg(target_os = "linux")]
+pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    if protected.is_empty() {
+        return Ok(());
+    }
+    let mounts = read_mountinfo().map_err(|why| unresolvable(Path::new("<mountinfo>"), why))?;
+    let roots = writable
+        .iter()
+        .map(|fd| root_of(fd, &mounts))
+        .collect::<Result<Vec<_>, _>>()?;
+    for name in protected {
+        check_name(name, &roots, &mounts)?;
+    }
+    Ok(())
+}
+
+/// Whole-root checks on Darwin refuse overlap before creating the child.
+/// This complements the Seatbelt deny rules; no nested allow is used to
+/// override protection, and descriptor/path uncertainty never grants access.
+#[cfg(target_os = "macos")]
+pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    let mut roots = Vec::new();
+    for fd in writable {
+        let shown = fd_path(fd).map_err(|why| unresolvable(Path::new("<writable root>"), why))?;
+        let path =
+            std::fs::canonicalize(&shown).map_err(|e| unresolvable(&shown, e.to_string()))?;
+        let file = std::fs::File::from(
+            fd.try_clone()
+                .map_err(|e| unresolvable(&shown, e.to_string()))?,
+        );
+        let descriptor = file
+            .metadata()
+            .map_err(|e| unresolvable(&shown, e.to_string()))?;
+        let named = std::fs::metadata(&path).map_err(|e| unresolvable(&shown, e.to_string()))?;
+        if (descriptor.dev(), descriptor.ino()) != (named.dev(), named.ino()) {
+            return Err(unresolvable(
+                &shown,
+                "writable descriptor no longer matches its path".into(),
+            ));
+        }
+        roots.push((path, (descriptor.dev(), descriptor.ino())));
+    }
+    for name in protected {
+        let resolution = resolve(name).map_err(|why| unresolvable(name, why))?;
+        for (root, id) in &roots {
+            for walked in &resolution.walked {
+                let meta =
+                    std::fs::metadata(walked).map_err(|e| unresolvable(name, e.to_string()))?;
+                if walked.starts_with(root) || (meta.dev(), meta.ino()) == *id {
+                    return Err(conflict(
+                        name,
+                        &resolution.path,
+                        root,
+                        Reason::InsideWritable,
+                    ));
+                }
+            }
+            if resolution.exists {
+                let meta = std::fs::metadata(&resolution.path)
+                    .map_err(|e| unresolvable(name, e.to_string()))?;
+                if meta.is_dir() && root.starts_with(&resolution.path) {
+                    return Err(conflict(
+                        name,
+                        &resolution.path,
+                        root,
+                        Reason::ContainsWritable,
+                    ));
+                }
+                for ancestor in root.ancestors() {
+                    let parent = std::fs::metadata(ancestor)
+                        .map_err(|e| unresolvable(name, e.to_string()))?;
+                    if (parent.dev(), parent.ino()) == (meta.dev(), meta.ino()) {
+                        return Err(conflict(
+                            name,
+                            &resolution.path,
+                            root,
+                            Reason::ContainsWritable,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
     check(protected, writable)
 }

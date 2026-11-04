@@ -212,8 +212,18 @@ mod mac {
                 is_dir,
             });
         }
+        let mut protected = protected_paths(protected_parents);
+        for path in &profile.protected_roots {
+            let resolution =
+                crate::protect::resolve(path).map_err(|reason| PrepareError::Path {
+                    path: path.display().to_string(),
+                    reason,
+                })?;
+            protected.push(path.clone());
+            protected.push(resolution.path);
+        }
         Ok(Prepared {
-            policy: sbpl(&rules, profile.network, &protected_paths(protected_parents)),
+            policy: sbpl(&rules, profile.network, &protected),
             writable_roots,
         })
     }
