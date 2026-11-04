@@ -121,7 +121,7 @@ def test_unregistered_repository_and_copied_registration_keep_ordinary_relay_sem
     assert not (checkout / "status").exists()
 
 
-@pytest.mark.parametrize("damage", ["missing_manifest", "symlink_manifest", "replaced_root", "task_git_replaced", "symlink_cwd", "renamed_root", "renamed_container"])
+@pytest.mark.parametrize("damage", ["missing_manifest", "symlink_manifest", "replaced_root", "task_git_replaced", "symlink_cwd", "renamed_root", "renamed_container", "replaced_journal", "moved_children", "replaced_container"])
 def test_managed_registration_damage_and_mutable_task_git_never_enable_relay(af_bin: Path, tmp_path: Path, damage: str):
     home, controller, checkout = _fixture(af_bin, tmp_path)
     journal = _register(controller, checkout)
@@ -144,6 +144,20 @@ def test_managed_registration_damage_and_mutable_task_git_never_enable_relay(af_
         renamed = checkout.parent.with_name("renamed-container")
         checkout.parent.rename(renamed)
         checkout = cwd = renamed / "checkout"
+    elif damage == "replaced_journal":
+        journal.rename(journal.with_name("preserved-journal"))
+        shutil.copytree(journal.with_name("preserved-journal"), journal)
+    elif damage == "moved_children":
+        moved = tmp_path / "moved-children"
+        moved.mkdir()
+        journal.rename(moved / journal.name)
+        checkout.rename(moved / "checkout")
+        checkout = cwd = moved / "checkout"
+    elif damage == "replaced_container":
+        old = checkout.parent
+        preserved = old.with_name("preserved-container")
+        old.rename(preserved)
+        shutil.copytree(preserved, old, symlinks=True)
     elif damage == "task_git_replaced":
         (checkout / ".git").rename(checkout / "preserved-git")
         # A different private Git inode with a locally valid planted kit
@@ -174,3 +188,26 @@ def test_registered_private_task_refuses_self_handled_install_before_any_write(a
     assert ih.tree_state(checkout) == before["task"], "entry refusal must precede self-handled installation writes"
     assert ih.tree_state(controller) == before["controller"]
     assert ih.tree_state(journal) == before["journal"]
+
+
+@pytest.mark.parametrize("shape", ["empty", "file", "garbage", "symlink"])
+def test_unanchored_managed_name_keeps_ordinary_dispatch(af_bin: Path, tmp_path: Path, shape: str):
+    home, controller, checkout = _fixture(af_bin, tmp_path)
+    name = checkout.parent / ".af-managed-task"
+    if shape == "file":
+        name.write_text("ordinary tracked data")
+    elif shape == "symlink":
+        target = tmp_path / "unrelated-directory"
+        target.mkdir()
+        name.symlink_to(target, target_is_directory=True)
+    else:
+        name.mkdir()
+        if shape == "garbage":
+            (name / "manifest.json").write_text("not registration JSON")
+            (name / "intent.json").write_text("not intent JSON")
+    result = ih.run(af_bin, "status", cwd=checkout, home=home)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (checkout / "status").is_file(), "ordinary dispatch still executes its own installed native payload"
+    # A genuine installed caller must not mistake the ordinary name for a task.
+    result = ih.run(ih.installed_binary(controller), "status", cwd=checkout, home=home)
+    assert "managed_task_workspace" not in result.stderr, result.stderr

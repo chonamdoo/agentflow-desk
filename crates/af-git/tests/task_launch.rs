@@ -41,13 +41,16 @@ fn git(root: &Path, args: &[&str]) -> String {
     String::from_utf8(out.stdout).unwrap().trim().into()
 }
 fn setup() -> (PathBuf, Journal, Intent, Allocation) {
+    setup_layout(".af-managed-task", "checkout")
+}
+fn setup_layout(journal_name: &str, checkout_name: &str) -> (PathBuf, Journal, Intent, Allocation) {
     let n = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
     let root = std::env::temp_dir().join(format!("af-task-launch-{}-{n}", std::process::id()));
     fs::create_dir_all(root.join("source")).unwrap();
-    fs::create_dir(root.join("journal")).unwrap();
+    fs::create_dir(root.join(journal_name)).unwrap();
     let root = root.canonicalize().unwrap();
     git(&root.join("source"), &["init", "-q", "-b", "main"]);
     git(
@@ -57,7 +60,7 @@ fn setup() -> (PathBuf, Journal, Intent, Allocation) {
     let request = Request {
         common: root.join("source/.git"),
         parent: root.clone(),
-        name: "generation1".into(),
+        name: checkout_name.into(),
         generation: 1,
         base: git(&root.join("source"), &["rev-parse", "HEAD"]),
         branch: "refs/heads/af/run/task/head".into(),
@@ -71,7 +74,7 @@ fn setup() -> (PathBuf, Journal, Intent, Allocation) {
         serde_json::to_vec(&request).unwrap(),
     )
     .unwrap();
-    let journal = Journal::open(&root.join("journal")).unwrap();
+    let journal = Journal::open(&root.join(journal_name)).unwrap();
     let intent = journal.begin(request).unwrap();
     let ctl = Git::new("/usr/bin/git".into(), Duration::from_secs(20)).unwrap();
     let Preparation::Ready(allocation) = journal.prepare(&ctl, &intent).unwrap() else {
@@ -165,7 +168,7 @@ fn launch_ownership_is_once_and_durable_before_first_write() {
     assert!(!outcome.unreaped);
     assert_eq!(fs::read(&marker).unwrap(), b"worker\n");
     let admitted = admitted.unwrap();
-    let original = fs::read(root.join("journal/launch.json")).unwrap();
+    let original = fs::read(root.join(".af-managed-task/launch.json")).unwrap();
     // Matching bytes are an observation, never a second execution permit.
     assert_eq!(
         journal
@@ -174,7 +177,7 @@ fn launch_ownership_is_once_and_durable_before_first_write() {
         LaunchClaim::Existing(admitted.clone())
     );
     drop(journal);
-    let journal = Journal::open(&root.join("journal")).unwrap();
+    let journal = Journal::open(&root.join(".af-managed-task")).unwrap();
     let mut blocked = None;
     let second = supervise::run_admitted(command(&allocation), limits(), || Ok(()), &mut |id| {
         blocked = Some(id);
@@ -195,7 +198,7 @@ fn launch_ownership_is_once_and_durable_before_first_write() {
     assert!(!supervise::still_running(id.pid, id.start_time));
     assert_eq!(fs::read(&marker).unwrap(), b"worker\n");
     assert_eq!(
-        fs::read(root.join("journal/launch.json")).unwrap(),
+        fs::read(root.join(".af-managed-task/launch.json")).unwrap(),
         original
     );
     let mut legacy: serde_json::Value = serde_json::from_slice(&original).unwrap();
@@ -205,7 +208,7 @@ fn launch_ownership_is_once_and_durable_before_first_write() {
         .unwrap()
         .remove("boot_epoch");
     let old_bytes = serde_json::to_vec(&legacy).unwrap();
-    fs::write(root.join("journal/launch.json"), &old_bytes).unwrap();
+    fs::write(root.join(".af-managed-task/launch.json"), &old_bytes).unwrap();
     assert!(
         journal.launch_owner(&intent, &allocation).is_err(),
         "pre-epoch receipt cannot be adopted"
@@ -216,7 +219,7 @@ fn launch_ownership_is_once_and_durable_before_first_write() {
             .is_err()
     );
     assert_eq!(
-        fs::read(root.join("journal/launch.json")).unwrap(),
+        fs::read(root.join(".af-managed-task/launch.json")).unwrap(),
         old_bytes
     );
     drop(journal);
@@ -238,12 +241,12 @@ fn launch_requires_the_published_identity_and_preserves_unsafe_records() {
             .claim_launch(&intent, &allocation, fake.clone())
             .is_err()
     );
-    assert!(!root.join("journal/launch.json").exists());
+    assert!(!root.join(".af-managed-task/launch.json").exists());
     journal.publish(&intent, &allocation).unwrap();
     let mut invalid = fake.clone();
     invalid.attempt = 0;
     assert!(journal.claim_launch(&intent, &allocation, invalid).is_err());
-    assert!(!root.join("journal/launch.json").exists());
+    assert!(!root.join(".af-managed-task/launch.json").exists());
     let mut missing_epoch = fake.clone();
     missing_epoch.boot_epoch.clear();
     assert!(
@@ -251,17 +254,25 @@ fn launch_requires_the_published_identity_and_preserves_unsafe_records() {
             .claim_launch(&intent, &allocation, missing_epoch)
             .is_err()
     );
-    assert!(!root.join("journal/launch.json").exists());
+    assert!(!root.join(".af-managed-task/launch.json").exists());
     fs::write(root.join("foreign"), b"do not replace").unwrap();
-    std::os::unix::fs::symlink(root.join("foreign"), root.join("journal/launch.json")).unwrap();
+    std::os::unix::fs::symlink(
+        root.join("foreign"),
+        root.join(".af-managed-task/launch.json"),
+    )
+    .unwrap();
     assert!(
         journal
             .claim_launch(&intent, &allocation, fake.clone())
             .is_err()
     );
     assert_eq!(fs::read(root.join("foreign")).unwrap(), b"do not replace");
-    fs::remove_file(root.join("journal/launch.json")).unwrap();
-    fs::hard_link(root.join("foreign"), root.join("journal/launch.json")).unwrap();
+    fs::remove_file(root.join(".af-managed-task/launch.json")).unwrap();
+    fs::hard_link(
+        root.join("foreign"),
+        root.join(".af-managed-task/launch.json"),
+    )
+    .unwrap();
     assert!(journal.launch_owner(&intent, &allocation).is_err());
     assert!(journal.claim_launch(&intent, &allocation, fake).is_err());
     assert_eq!(fs::read(root.join("foreign")).unwrap(), b"do not replace");
@@ -277,7 +288,7 @@ fn controller_death_after_ownership_before_release_preserves_unknown_generation(
         let root = PathBuf::from(root);
         let request: Request =
             serde_json::from_slice(&fs::read(root.join("request.json")).unwrap()).unwrap();
-        let journal = Journal::open(&root.join("journal")).unwrap();
+        let journal = Journal::open(&root.join(".af-managed-task")).unwrap();
         let intent = journal.begin(request).unwrap();
         let allocation = journal.manifest(&intent).unwrap().unwrap();
         supervise::run_admitted(command(&allocation), limits(), || Ok(()), &mut |id| {
@@ -320,7 +331,7 @@ fn controller_death_after_ownership_before_release_preserves_unknown_generation(
     }
     controller.kill().unwrap();
     assert!(!controller.wait().unwrap().success());
-    let journal = reopen_released(&root.join("journal"));
+    let journal = reopen_released(&root.join(".af-managed-task"));
     let original = journal.launch_owner(&intent, &allocation).unwrap().unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     while supervise::still_running(original.child.pid, original.child.start_time)
@@ -399,7 +410,7 @@ fn immutable_launch_owner_survives_a_live_workers_private_git_replacement() {
         assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
     });
     let expected = expected.into_inner().unwrap().unwrap();
-    let launch_bytes = fs::read(root.join("journal/launch.json")).unwrap();
+    let launch_bytes = fs::read(root.join(".af-managed-task/launch.json")).unwrap();
     assert_eq!(
         journal.registered_allocation(&intent).unwrap(),
         Some(allocation.clone())
@@ -423,11 +434,11 @@ fn immutable_launch_owner_survives_a_live_workers_private_git_replacement() {
     );
     assert!(journal.manifest(&intent).is_err());
     assert_eq!(
-        fs::read(root.join("journal/launch.json")).unwrap(),
+        fs::read(root.join(".af-managed-task/launch.json")).unwrap(),
         launch_bytes,
         "diagnostics never rewrite ownership"
     );
-    let prepared = root.join("journal/prepared.json");
+    let prepared = root.join(".af-managed-task/prepared.json");
     let preparation_bytes = fs::read(&prepared).unwrap();
     fs::write(&prepared, b"{broken").unwrap();
     assert!(journal.registered_allocation(&intent).is_err());
@@ -447,8 +458,64 @@ fn immutable_launch_owner_survives_a_live_workers_private_git_replacement() {
         "external controller anchor replacement must refuse"
     );
     assert_eq!(
-        fs::read(root.join("journal/launch.json")).unwrap(),
+        fs::read(root.join(".af-managed-task/launch.json")).unwrap(),
         launch_bytes
+    );
+    drop(journal);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn launch_refuses_unregistered_layout_before_publishing_owner() {
+    let _serial = SERIAL.lock().unwrap();
+    for (journal_name, checkout_name) in
+        [("journal", "checkout"), (".af-managed-task", "generation1")]
+    {
+        let (root, journal, intent, allocation) = setup_layout(journal_name, checkout_name);
+        journal.publish(&intent, &allocation).unwrap();
+        let identity = ProcessIdentity {
+            boot_epoch: af_sandbox::epoch::current().unwrap(),
+            pid: 2147483646,
+            start_time: 9,
+            pgid: 2147483646,
+        };
+        let result = journal.claim_launch(&intent, &allocation, owner(identity));
+        assert!(
+            result.is_err(),
+            "unregistered layout received GO: {result:?}"
+        );
+        assert!(!root.join(journal_name).join("launch.json").exists());
+        drop(journal);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+#[test]
+fn own_crash_left_manifest_stage_is_cleaned_before_launch_registration() {
+    let _serial = SERIAL.lock().unwrap();
+    let (root, journal, intent, allocation) = setup();
+    journal.publish(&intent, &allocation).unwrap();
+    let dir = root.join(".af-managed-task");
+    let original = fs::read(dir.join("manifest.json")).unwrap();
+    fs::hard_link(dir.join("manifest.json"), dir.join(".stage-crash-cut")).unwrap();
+    drop(journal);
+    let journal = Journal::open(&dir).unwrap();
+    let identity = ProcessIdentity {
+        boot_epoch: af_sandbox::epoch::current().unwrap(),
+        pid: 2147483646,
+        start_time: 9,
+        pgid: 2147483646,
+    };
+    let result = journal.claim_launch(&intent, &allocation, owner(identity));
+    assert_eq!(result.unwrap(), LaunchClaim::Granted);
+    assert!(
+        !dir.join(".stage-crash-cut").exists(),
+        "own crash staging link must not block relay registration"
+    );
+    assert_eq!(fs::read(dir.join("manifest.json")).unwrap(), original);
+    assert!(
+        af_git::task::journal::managed_cwd(&allocation.path)
+            .unwrap()
+            .is_some()
     );
     drop(journal);
     fs::remove_dir_all(root).unwrap();
