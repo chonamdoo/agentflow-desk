@@ -1,6 +1,6 @@
 # Reproduce the issue 74 boundary experiment
 
-저장소 루트에서 시작한다. 출력 `/tmp/af74-review-01`은 존재하지 않는 새 경로여야 한다. 아래 명령은 evidence hash를 검증한 뒤 압축을 풀고, 제품의 고정 SHA를 별도 worktree에 배치한다. 원래 작업 트리나 제품 소스를 수정하지 않는다. Python 3.12 표준 라이브러리, Git, 저장소의 Rust toolchain 및 musl target이 필요하다.
+저장소 루트에서 시작한다. 출력 `/tmp/af74-review-01`은 존재하지 않는 새 경로여야 한다. 아래 명령은 최초 및 Fable 추가 evidence archive의 hash·manifest·CRC를 검증한 뒤 함께 압축을 풀고, 제품의 고정 SHA를 별도 worktree에 배치한다. 원자료 경로 덮어쓰기는 거부한다. 원래 작업 트리나 제품 소스를 수정하지 않는다. Python 3.12 표준 라이브러리, Git, 저장소의 Rust toolchain 및 musl target이 필요하다. Python의 assert를 쓰므로 `-O` 옵션을 사용하지 않는다.
 
 ```sh
 python docs/reviews/issue74-redelivery-2026-11-04/prepare_review.py --out /tmp/af74-review-01
@@ -12,11 +12,35 @@ python harness.py --out /tmp/af74-review-01/runs/new-01
 python protocol_model.py
 python adversarial_raw_check.py
 python temporal/verify_raw.py
+python adversarial_raw_check_v2.py --out /tmp/af74-review-01/checker-v2-rerun.json
+python check_approval_raw.py --out /tmp/af74-review-01/approval-check-rerun.json
 ```
 
 `harness.py`는 새 실제 fixture 9조건을 실행한다. 두 raw checker는 archive에 보존된 원래 정상·Temporal trace를 독립 검사한다. 모델은 29개 순차 trace와 4개 지정 interleaving을 실행하며 제품 resolver의 구현 증명이 아니다. 같은 Python 스크립트가 실패 반례를 기대대로 발견한 것도 성공적인 실험 재현으로 표시한다. 모든 시나리오가 안전하다는 뜻은 아니다.
 
 원래 사건 순서는 `events.jsonl`, 명령·환경·PID/exit·stdout/stderr는 `commands/`, ledger와 파일 inventory는 `snapshots/`에 있다. seed는 없으며 명시적 순차 barrier를 사용한다. 실제 run UUID/nonce는 재생성된다. 논리 명령 ID는 시험 전달기의 외부 식별자이며 현행 af 인수에 전달하지 않는다.
+
+## Approval redelivery follow-up
+
+위의 고정 SHA 바이너리 build 후 실행한다. `approval-new-01` 아래 각 case는 없어야 하며, 각 명령은 다른 case 디렉터리를 만든다.
+
+```sh
+cd /tmp/af74-review-01
+python approve_redelivery_probe.py --out /tmp/af74-review-01/approval-new-01
+python approve_redelivery_probe.py --out /tmp/af74-review-01/approval-new-01 --interleave-plan
+python approve_redelivery_probe.py --out /tmp/af74-review-01/approval-new-01 --interleave-plan --fresh-resume
+python approve_redelivery_probe.py --out /tmp/af74-review-01/approval-new-01 --interleave-plan --forged-token
+```
+
+기대 관측은 즉시 재전달 `[0,2]`/edge 추가 0, 지연 재전달 `[0,2]`/plan→work 추가, 정상 새 resume `[0,0]`/plan→work 추가, 잘못된 토큰 `[0,2]`/plan→work 추가다. ack는 모두 1건이다. `CLAUDECODE=1`은 합성 host 표지이며 실제 인증 통합을 검증하지 않는다. 원래 성공 응답을 폐기한 뒤 두 번째 호출을 하므로 네트워크 패킷 손실이나 전원 상실 시험이 아니다.
+
+원자료 보존 경로는 `fable-independent-run/`(Fable 최초 9조건), `fable-approval-probe/`(부모 4조건), `fable-approval-independent/`(Fable 후속 3조건)다. `check_approval_raw.py`는 이 보존 승인 trace 7개에서 stdout·stderr hash, ledger hash chain·append prefix, stdout appended와 ledger delta, 정상 전진 대조를 독립 검사한다. **exit 0은 관측된 분류 재현이며, violations가 비어 있다는 뜻이 아니다.** 거부 뒤 전진 3건, 정상 새 명령 대조 2건, 선택 artifact 변형 21건 거절이 기대값이다. `adversarial_raw_check_v2.py`의 정상 3건/변형 24건 거절은 takeover 응답 nonce/task/run 결속을 검사하며 승인·cost.call 결속은 그 범위 밖이다.
+
+최초 승인 probe는 결과 metadata 항목을 늘리는 과정에서 보강됐고, Fable이 실행한 세 조건의 소스 snapshot은 `fable/approve_redelivery_probe-reviewed.py`다. 현재 노출 스크립트는 그 세 조건을 유지하면서 부모의 `--forged-token` 대조를 추가했다. historical result.json에 새 metadata 키를 소급해서 넣지 않았다. 원자료에서 독립 재계산하는 checker가 이 차이를 처리한다.
+
+Fable 원문·호출 prompt·launch 인자·도구 호출 색인·공개 metadata는 `fable/retry-2101/`와 `fable/followup/`에 있다(후속 prompt는 `fable/followup-request.md`). 전체 stream은 제3자 글 전문과 내부 모델 transcript를 포함해 배포하지 않는다. hash를 metadata에 남기고 실제 fixture 실행의 argv·출력·ledger는 그대로 배포한다. 구독 로그인·계정 credential은 archive에 없다. fixture의 승인 토큰은 폐기 가능한 시험 run에만 유효한 합성 실험 자료다.
+
+Fable 최초 F-2는 후속 보고서에서 철회됐다. 결론을 재검토할 때는 [최종 제안](FINAL_RECOMMENDATION.md)과 두 보고서를 함께 읽는다. 현재 characterization은 알려진 불안전 동작을 단언하므로 미래 제품 수용 테스트로 옮길 때는 기대 계약을 별도로 정해야 한다.
 
 ## Actual Temporal
 
