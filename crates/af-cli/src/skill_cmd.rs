@@ -358,6 +358,7 @@ pub(crate) struct Target {
     pub(crate) key: String,
     loaded: crate::compose::Loaded,
     digest_source: String,
+    limits: af_core::policy::Limits,
 }
 
 pub(crate) fn target(decls: &Decls, wanted: Option<&str>) -> Result<Target, (String, u8)> {
@@ -388,6 +389,7 @@ pub(crate) fn target(decls: &Decls, wanted: Option<&str>) -> Result<Target, (Str
         key: format!("{}@{}", comp.id, comp.version),
         digest_source: af_core::ledger::sha256_hex(comp.bytes),
         loaded,
+        limits,
     })
 }
 
@@ -454,6 +456,81 @@ pub(crate) fn treatment(t: &Target, decls: &Decls, set: &Set) -> String {
         decls,
         index.as_ref(),
     )
+}
+
+fn hook_estimate_basis() -> Value {
+    json!({"kind": "lower_bound", "spec": "not_supplied", "variable_suffix": "excluded", "full_delivery_guaranteed": false})
+}
+
+/// Display-only lower bound: the next run's UUID has a fixed width; SPEC
+/// content and growing invocation suffixes are not supplied to this command.
+fn render_preview(
+    t: &Target,
+    set: &Set,
+    common: &std::path::Path,
+) -> (Map<String, Value>, Vec<Finding>) {
+    use af_core::graph::Kind;
+    let steps: Vec<&str> = t
+        .loaded
+        .expanded
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| matches!(n.kind, Kind::AgentStep | Kind::Plan))
+        .map(|n| n.name.as_str())
+        .collect();
+    let forms = set.forms(|node| steps.contains(&node));
+    let pins: Map<String, Value> = set
+        .indexed(&forms)
+        .iter()
+        .map(|s| {
+            let files = skillset::companions(&set.leader, s).0;
+            (
+                s.name.clone(),
+                json!({"files": skillset::companion_pin(&files)}),
+            )
+        })
+        .collect();
+    let copy_dir = format!(
+        "{}/agent-flow/runs/00000000-0000-7000-8000-000000000000/render",
+        common.to_string_lossy()
+    );
+    let mut rows = Map::new();
+    let mut warnings = Vec::new();
+    for node in &t.loaded.expanded.graph.nodes {
+        if !matches!(node.kind, Kind::AgentStep | Kind::Plan | Kind::Review) {
+            continue;
+        }
+        let floor = (node.kind != Kind::Review)
+            .then(|| {
+                start::node_render_floor(
+                    &t.loaded,
+                    node,
+                    set,
+                    &forms,
+                    &pins,
+                    &[],
+                    None,
+                    &copy_dir,
+                    t.limits.subagents.unwrap_or_default(),
+                    2,
+                )
+            })
+            .flatten();
+        if let Some((floor, skill_bytes)) = &floor
+            && let Some(warning) = start::hook_warning(&node.name, floor, *skill_bytes)
+        {
+            warnings.push(warning);
+        }
+        rows.insert(
+            node.name.clone(),
+            json!({
+                "form": forms.get(&node.name).cloned().unwrap_or(json!("inline")),
+                "hook_estimate_bytes": floor.map(|(floor, _)| floor.bytes()),
+            }),
+        );
+    }
+    (rows, warnings)
 }
 
 /// The skills declaration digest of `decls` with `staging` (the CAS input).
@@ -674,12 +751,15 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
             }
         }
     }
-    let warnings: Vec<Finding> = after
+    let (render_before, hook_before) = render_preview(&t, &before, &h.common);
+    let (render_after, hook_after) = render_preview(&t, &after, &h.common);
+    let mut warnings: Vec<Finding> = after
         .warnings
         .iter()
         .filter(|w| !before.warnings.contains(w))
         .cloned()
         .collect();
+    warnings.extend(hook_after.into_iter().filter(|w| !hook_before.contains(w)));
     if !errors.is_empty() {
         ops.clear();
     }
@@ -716,6 +796,8 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
         "composition": t.key,
         "ops": ops.iter().map(|o| Value::Object(o.clone())).collect::<Vec<_>>(),
         "resolved": {"before": before.rows(), "after": after.rows()},
+        "render_preview": {"before": render_before, "after": render_after},
+        "hook_estimate_basis": hook_estimate_basis(),
         "budget": {"before": before.budget(), "after": after.budget(),
                    "per_skill": after.per_skill, "per_node": after.per_node},
         "treatment": {"before": treatment(&t, &decls, &before), "after": treatment(&t, &decls, &after)},
@@ -777,12 +859,17 @@ pub(crate) fn check_report(
     let t = target(&decls, composition)?;
     let set = full(&h, &decls, &t, &decls.skills_staging);
     let ok = set.errors.is_empty();
+    let (render, mut hook_warnings) = render_preview(&t, &set, &h.common);
+    let mut warnings = set.warnings.clone();
+    warnings.append(&mut hook_warnings);
     let out = json!({
         "ok": ok,
         "composition": t.key,
         "errors": values(&set.errors),
-        "warnings": values(&set.warnings),
+        "warnings": values(&warnings),
         "nodes": set.rows(),
+        "render_preview": render,
+        "hook_estimate_basis": hook_estimate_basis(),
         "budget": set.budget(),
         "per_skill": set.per_skill,
         "per_node": set.per_node,
