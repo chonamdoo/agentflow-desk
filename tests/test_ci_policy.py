@@ -194,3 +194,48 @@ def test_workflows_define_the_v1_roundtrip_smoke(repo: Path):
     assert job["needs"] == ["build-linux-x64"]
     assert "sh tools/v1-roundtrip.sh" in _runs(job)
     assert "references/" not in _runs(job) and "pip install" not in _runs(job)
+
+
+def test_darwin_probe_callers_keep_seatbelt_assertion_and_use_installed_fixture(repo: Path):
+    """§32.x darwin-port: both callers install before ordinary origin relay."""
+    ci = yaml.safe_load((repo / WORKFLOW_DIR / "ci.yml").read_text("utf-8"))["jobs"]
+    darwin = _runs(ci["build-darwin-arm64"])
+    local = (repo / "tools/local-ci.sh").read_text("utf-8")
+    local_darwin = local.split("job_build_darwin_arm64() (", 1)[1].split("\n)", 1)[0]
+    for caller in (darwin, local_darwin):
+        assert "sh tools/sandbox-probe-fixture.sh" in caller
+        assert '\'"backend": "seatbelt"\'' in caller
+        assert '"$bin" sandbox probe' not in caller
+        assert 'release/af" sandbox probe' not in caller
+
+
+def test_probe_fixture_dispatches_real_binary_without_installing_the_caller(repo: Path, af_bin: Path, tmp_path: Path):
+    """Actual Linux-compatible dispatch smoke; no backend availability claim."""
+    import json
+    import os
+    import subprocess
+
+    caller = tmp_path / "caller"
+    caller.mkdir()
+    home = tmp_path / "caller-home"
+    home.mkdir()
+    (home / "sentinel").write_bytes(b"preserve host home\n")
+    temporary = tmp_path / "private-temp"
+    temporary.mkdir()
+    env = {**os.environ, "HOME": str(home), "TMPDIR": str(temporary)}
+    # Ordinary origin relay really refuses an uninstalled caller. Installing
+    # the disposable fixture must fix this without relaxing that boundary.
+    refused = subprocess.run([str(af_bin), "sandbox", "probe"], cwd=caller,
+                             env=env, capture_output=True, timeout=30)
+    assert refused.returncode == 2
+    result = subprocess.run(["sh", str(repo / "tools/sandbox-probe-fixture.sh"), str(af_bin)],
+                            cwd=caller, env=env, capture_output=True, text=True, timeout=60)
+    assert result.returncode == 0, result.stderr
+    probe = json.loads(result.stdout)
+    assert set(probe) == {"abi", "backend", "launchable_profiles", "required_abi", "scope"}
+    assert probe["required_abi"] == 3
+    assert probe["backend"] in (None, "landlock", "seatbelt")
+    assert list(caller.iterdir()) == []
+    assert {p.name for p in home.iterdir()} == {"sentinel"}
+    assert (home / "sentinel").read_bytes() == b"preserve host home\n"
+    assert list(temporary.iterdir()) == [], "the installed disposable fixture was removed"

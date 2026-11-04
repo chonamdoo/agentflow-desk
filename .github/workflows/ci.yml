@@ -116,7 +116,7 @@ jobs:
         run: cargo test --workspace --locked --target "$DARWIN_TARGET"
       - name: Sandbox probe (Seatbelt expected)
         run: |
-          out="$("target/$DARWIN_TARGET/release/af" sandbox probe)"
+          out="$(sh tools/sandbox-probe-fixture.sh "target/$DARWIN_TARGET/release/af")"
           echo "$out"
           echo "$out" | grep -F '"backend": "seatbelt"'
       - name: Check arm64 Mach-O, record signature, --version
