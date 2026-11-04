@@ -1,0 +1,85 @@
+{
+  "scope": "Independent narrow delta/response checker and artifact mutation audit.\n\nNo imports from af or harness. Mutations alter copies in memory, never run data.\nThe checker validates this takeover fixture, not proposed ActionRef resolution.\n",
+  "normal_traces": 2,
+  "mutants_killed": 12,
+  "mutants_total": 12,
+  "results": [
+    {
+      "source": "local",
+      "normal_accepted": true,
+      "mutations": [
+        {
+          "mutation": "duplicate_valid_hash_effect",
+          "rejected": true,
+          "reason": "effect_count"
+        },
+        {
+          "mutation": "always_noop",
+          "rejected": true,
+          "reason": "effect_count"
+        },
+        {
+          "mutation": "false_done_valid_hash",
+          "rejected": true,
+          "reason": "false_done"
+        },
+        {
+          "mutation": "forged_hash",
+          "rejected": true,
+          "reason": "record_hash"
+        },
+        {
+          "mutation": "stale_response_no_current_effect",
+          "rejected": true,
+          "reason": "response_effect_binding"
+        },
+        {
+          "mutation": "wrong_run_response",
+          "rejected": true,
+          "reason": "response_run"
+        }
+      ]
+    },
+    {
+      "source": "actual_temporal",
+      "normal_accepted": true,
+      "mutations": [
+        {
+          "mutation": "duplicate_valid_hash_effect",
+          "rejected": true,
+          "reason": "effect_count"
+        },
+        {
+          "mutation": "always_noop",
+          "rejected": true,
+          "reason": "effect_count"
+        },
+        {
+          "mutation": "false_done_valid_hash",
+          "rejected": true,
+          "reason": "false_done"
+        },
+        {
+          "mutation": "forged_hash",
+          "rejected": true,
+          "reason": "record_hash"
+        },
+        {
+          "mutation": "stale_response_no_current_effect",
+          "rejected": true,
+          "reason": "response_effect_binding"
+        },
+        {
+          "mutation": "wrong_run_response",
+          "rejected": true,
+          "reason": "response_run"
+        }
+      ]
+    }
+  ],
+  "limits": [
+    "finite chosen mutations; no coverage estimate",
+    "response/ledger consistency is not stable command receipt durability",
+    "identity/payload conflict resolution only modeled, not implemented"
+  ]
+}
