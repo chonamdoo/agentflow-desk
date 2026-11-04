@@ -372,8 +372,9 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             )
         };
     }
-    // Deterministic T3 race seam: the fixture replaces the runtime only
-    // after collection and before reopening/locking the canonical path.
+    let fresh = open_run(&w.common, &run)?;
+    // Deterministic T3 race seam: the fixture replaces the runtime after
+    // collection/open, before the lock and canonical identity recheck.
     if let Some(path) = std::env::var_os("AF_TEST_COMMAND_BARRIER") {
         let path = PathBuf::from(path);
         std::fs::OpenOptions::new()
@@ -389,10 +390,16 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
-    let fresh = open_run(&w.common, &run)?;
+    let lock = fresh.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+    // Waiting for the lock is another replacement window. Reopen once more
+    // after acquiring it instead of comparing only two stale handles.
+    let canonical = open_run(&w.common, &run)?;
     if !dir
         .same_directory(&fresh)
         .map_err(|e| (format!("run identity: {e}"), 1))?
+        || !fresh
+            .same_directory(&canonical)
+            .map_err(|e| (format!("run identity: {e}"), 1))?
     {
         return answer(
             "rejected",
@@ -401,7 +408,6 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
         );
     }
     let dir = fresh;
-    let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let read = read_records(&dir)?;
     if read.error.is_some() {
         return answer("unknown", "ledger unreadable after observation", 1);
