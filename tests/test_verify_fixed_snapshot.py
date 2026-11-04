@@ -146,15 +146,23 @@ raise SystemExit(0 if ok else 1)
 
 def test_fixed_sha_verify_preserves_outcomes_during_live_workspace_edits(af_bin: Path, tmp_path: Path):
     pairs = {"green": [], "fail": []}
-    # Both no-edit controls precede treatment, so an unavailable gate cannot
-    # be mistaken for a sensitive live-input counterexample.
-    for treatment in (False, True):
-        for expected in ("green", "fail"):
-            marker = Path("/dev/shm") / f"af-fixed-snapshot-{uuid.uuid4().hex}"
-            result = run_case(af_bin, tmp_path, expected, treatment, marker)
-            pairs[expected].append(result)
-    for control, treatment in pairs.values():
-        assert control["sha"] == treatment["sha"]
-        assert control["tree_hash"] == treatment["tree_hash"]
-        assert control["receipt_gate_outcomes"] == treatment["receipt_gate_outcomes"]
-        assert control["verify_results"] == treatment["verify_results"]
+    # Reuse each pair's marker so gate.py has identical committed bytes.
+    # Each pytest invocation still gets its own independent observation paths.
+    markers = {expected: Path("/dev/shm") / f"af-fixed-snapshot-{uuid.uuid4().hex}"
+               for expected in pairs}
+    try:
+        # Both no-edit controls precede treatment, so an unavailable gate cannot
+        # be mistaken for a sensitive live-input counterexample.
+        for treatment in (False, True):
+            for expected in ("green", "fail"):
+                result = run_case(af_bin, tmp_path, expected, treatment, markers[expected])
+                pairs[expected].append(result)
+        for control, treatment in pairs.values():
+            # Commit metadata can differ across independent fixture histories;
+            # each receipt already checks its own pinned SHA above.
+            assert control["tree_hash"] == treatment["tree_hash"]
+            assert control["receipt_gate_outcomes"] == treatment["receipt_gate_outcomes"]
+            assert control["verify_results"] == treatment["verify_results"]
+    finally:
+        for marker in markers.values():
+            marker.unlink(missing_ok=True)
