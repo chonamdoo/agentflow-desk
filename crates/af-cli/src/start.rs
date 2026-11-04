@@ -2556,6 +2556,65 @@ fn pin_init_scripts(p: &Pinned, roots: &[PathBuf]) -> R<(Vec<Value>, Vec<BundleC
     Ok((pins, copies))
 }
 
+/// The stack's Gradle files that name Robolectric (the version catalog and
+/// the build scripts up to three directories down; display only).
+fn uses_robolectric(root: &Path) -> bool {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && depth < 3 && !name.starts_with('.') && name != "build" {
+                stack.push((entry.path(), depth + 1));
+            } else if kind.is_file()
+                && (name == "libs.versions.toml" || name.starts_with("build.gradle"))
+                && std::fs::read(entry.path())
+                    .is_ok_and(|b| String::from_utf8_lossy(&b).contains("robolectric"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// #103 (design §32.x `feat/1a-gradle-home-provision` 한계): what verify
+/// cannot classify yet, said before the run starts. Warnings only — the
+/// gates, their offline mode and the Decision are unchanged.
+fn gradle_offline_banners(p: &Pinned, leader: &Path, init: &[BundleCopy]) -> Vec<Value> {
+    if !p.profile()["provision"]["gradle"].is_object() {
+        return Vec::new();
+    }
+    let id = &p.stack.id;
+    let mut out = vec![banner(
+        "W-GRADLE-OFFLINE",
+        format!(
+            "stack {id}: verify runs Gradle offline against provision.gradle.ro_dep_cache — a dependency missing from it \
+             fails the gate as `fail` and routes to rework, not `unavailable` (#103). Fill the cache first: run the \
+             gate tasks once outside agentFlow"
+        ),
+    )];
+    let offline = init
+        .iter()
+        .any(|(_, bytes)| String::from_utf8_lossy(bytes).contains("robolectric.offline"));
+    if !offline && uses_robolectric(&leader.join(&p.stack.root)) {
+        out.push(banner(
+            "W-ROBOLECTRIC",
+            format!(
+                "stack {id}: Robolectric fetches its runtime jars while tests run — offline in verify they fail as \
+                 `fail` (#103). Copy the android-all jars under ro_dep_cache and set `robolectric.offline=true` and \
+                 `robolectric.dependency.dir=<that dir>` on Test tasks in a provision.gradle.init_scripts file"
+            ),
+        ));
+    }
+    out
+}
+
 fn banner(code: &str, text: impl Into<String>) -> Value {
     json!({"code": code, "text": text.into()})
 }
@@ -3001,6 +3060,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         if !pins.is_empty() {
             pin["gradle_init"] = Value::Array(pins);
         }
+        banners.extend(gradle_offline_banners(p, &ctx.leader, &copies));
         init_copies.extend(copies);
     }
     let run = uuidv7().map_err(|e| fail("io", format!("random: {e}")))?;

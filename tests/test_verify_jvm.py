@@ -878,3 +878,27 @@ def test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile(af_bi
     # The user's Gradle home is untouched (no lock, no marker, no install written there).
     assert {p: p.stat().st_mtime_ns for p in stamp} == stamp
     assert sorted(p.name for p in REAL_DIST.iterdir()) == sorted(p.name for p in stamp if p.parent == REAL_DIST)
+
+
+@pytest.mark.parametrize(("files", "init", "robolectric"), [
+    pytest.param({}, None, False, id="gradle_stack"),
+    pytest.param({"gradle/libs.versions.toml": 'robolectric = "4.14.1"\n'}, None, True, id="robolectric_unset"),
+    pytest.param({"app/build.gradle.kts": 'testImplementation("org.robolectric:robolectric:4.14.1")\n'},
+                 "systemProperty 'robolectric.offline', 'true'\n", False, id="robolectric_offline_pinned"),
+])
+def test_start_warns_what_offline_gradle_verify_cannot_classify_yet(af_bin, tmp_path: Path, files, init, robolectric):
+    """원장 #286 — 유지(verify 환경은 대상 sha에서 만든다; 경고는 gate·Decision을 바꾸지 않는다) — 설계 §32.x `feat/1a-gradle-home-provision` 한계(#103, 안 D): `provision.gradle`을 선언한 스택마다 `start`가 `W-GRADLE-OFFLINE`(RO 캐시에 없는 의존성은 아직 `fail`·rework로 기록됨 — 먼저 gate task를 밖에서 한 번 돌려 캐시를 채운다)을 내고, Gradle 파일이 Robolectric을 쓰는데 pin된 init script 어디에도 `robolectric.offline`이 없으면 `W-ROBOLECTRIC`을 더 낸다; 선언이 없는 스택에는 둘 다 없다. 경고 전용 — run은 생긴다."""
+    jdk = fake_jdk(tmp_path / "jdk")
+    gradle: dict = {}
+    if init is not None:
+        script = tmp_path / "team-gradle" / "robolectric.gradle"
+        script.parent.mkdir()
+        script.write_text(init)
+        gradle["init_scripts"] = [str(script)]
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "-c", "pass"])],
+                        files=files, gradle=gradle, install_args=("--toolchain", f"java={jdk}"))
+    codes = [b["code"] for b in body["banners"]]
+    assert codes.count("W-GRADLE-OFFLINE") == 1 and "#103" in json.dumps(body["banners"])
+    assert ("W-ROBOLECTRIC" in codes) is robolectric
+    _, plain = vh.setup(af_bin, tmp_path / "plain", [vh.gate("test", ["python3", "-c", "pass"])], files=files)
+    assert not {"W-GRADLE-OFFLINE", "W-ROBOLECTRIC"} & {b["code"] for b in plain["banners"]}
