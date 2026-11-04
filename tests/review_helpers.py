@@ -23,7 +23,8 @@ Output contract read here (design §5·§9):
 * ``evidence.review{sha, tree_hash, verdict, reviewer, angle, provenance{
   provider_path, provider_version, provider_digest, template_digest,
   render_format, managed_hooks_present}}`` — one per reviewer and job;
-* ``render.emitted{role: reviewer, delivery: guaranteed, channel: argv}`` —
+* ``render.emitted{role: reviewer, placement, channel, delivery, suffix_delivery}``
+  (per provider launcher, §9 기록 2026-11-04) —
   the reviewer prompt file under ``<run dir>/render/`` (``render_ref.path``
   relative to ``<common>/agent-flow``);
 * ``cost.call{kind: reviewer}`` — pre-recorded ``incomplete`` before the

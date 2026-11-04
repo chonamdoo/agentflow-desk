@@ -131,6 +131,28 @@ impl RunDir {
         self.replace_ledger(lock, bytes)
     }
 
+    /// Create `subdir` and its parents in the run directory (0700; never
+    /// through a symlink — `openat` with the directory flags).
+    pub fn ensure_dir(&self, _lock: &RunLock, subdir: &str) -> io::Result<()> {
+        let mut at = String::new();
+        for part in subdir.split('/') {
+            if part.is_empty() || part == "." || part == ".." {
+                return Err(io::Error::other(format!(
+                    "{subdir}: not a plain relative path"
+                )));
+            }
+            if !at.is_empty() {
+                at.push('/');
+            }
+            at.push_str(part);
+            match rustix::fs::mkdirat(&self.dir, at.as_str(), Mode::from_raw_mode(0o700)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(errno) => return Err(errno.into()),
+            }
+        }
+        Ok(())
+    }
+
     /// Write `bytes` as `<subdir>/<name>` of the run directory (0700 dir,
     /// 0600 file; staging + fsync + rename). Never the ledger (INV-6).
     pub fn write_in(

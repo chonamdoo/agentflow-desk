@@ -20,6 +20,8 @@ pub const SCRATCH: &str = ".agent-flow-scratch";
 pub const FILE: &str = "commands.jsonl";
 /// Render submissions of the bind hook (design §33.1, 2026-10-28).
 pub const RENDERS: &str = "renders.jsonl";
+/// §32.x `feat/1b-skill-index`: host-reported reads of pinned skill files.
+pub const READS: &str = "reads.jsonl";
 pub const MAX_LINE: usize = 4096;
 const MAX_WORD: usize = 256;
 

@@ -1410,6 +1410,47 @@ fn spool_hook(world: &World, host: Host, event: &HostEvent) -> Result<(), String
         .map_err(|e| format!("cannot append to the spool of {}: {e}", ws.display()))
 }
 
+/// §32.x `feat/1b-skill-index`: a successful host `Read` of a pinned skill
+/// file of the bound run goes into the ws spool `reads.jsonl` as
+/// `{schema, session_id, attempt_hint, file: <skill>/<path>, offset, limit}`;
+/// `continue` turns it into `skill.read`. Any other read writes nothing.
+fn spool_read(world: &World, host: Host, event: &HostEvent, raw: &[u8]) -> Result<(), String> {
+    if event.event != EventKind::PostTool || event.tool.class != ToolClass::Read {
+        return Ok(());
+    }
+    let Session::Bound(b) = session(world, host, event) else {
+        return Ok(());
+    };
+    let skills = canonical(
+        &world
+            .common
+            .join("agent-flow")
+            .join("runs")
+            .join(&b.run)
+            .join("bundle")
+            .join("skills"),
+    );
+    let Some(file) = event.paths.first().and_then(|p| {
+        canonical(Path::new(p))
+            .strip_prefix(&skills)
+            .ok()
+            .map(|rel| rel.to_string_lossy().into_owned())
+    }) else {
+        return Ok(());
+    };
+    let input = serde_json::from_slice::<Value>(raw).ok();
+    let number = |key: &str| input.as_ref().and_then(|v| v["tool_input"][key].as_u64());
+    let line = json!({
+        "schema": 1, "session_id": event.session_id, "attempt_hint": b.attempt,
+        "file": file, "offset": number("offset"), "limit": number("limit"),
+    });
+    let mut bytes = serde_json::to_vec(&line).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    let ws = canonical(Path::new(&b.checkout));
+    spool::append_named(&ws, spool::READS, &bytes)
+        .map_err(|e| format!("cannot append to the read spool of {}: {e}", ws.display()))
+}
+
 /// The changes of one edit tool call, from the payload's tool input (host
 /// vocabulary input keys): a whole write, an edit (`old`/`new`, also each
 /// of `edits[]`), or an `apply_patch` patch — Codex's heredoc command, a
@@ -1682,6 +1723,11 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         "prompt-context" => prompt_context(&world, host, &event),
         "spool-command-run" => {
             if let Err(why) = spool_hook(&world, host, &event) {
+                let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");
+            }
+            if let Ok(bytes) = &raw
+                && let Err(why) = spool_read(&world, host, &event, bytes)
+            {
                 let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");
             }
             Verdict::Allow

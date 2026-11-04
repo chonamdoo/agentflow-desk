@@ -80,6 +80,19 @@ pub fn skill_close(name: &str, sha256: &str) -> String {
 }
 
 /// One attached skill body as the bundle holds it.
+/// One manifest `inject` file inside its skill block (§33.9): the same
+/// bytes for the worker P3 and every reviewer prefix (§9 `evidence.review`).
+/// `None` when the pinned bytes are not UTF-8 (never a lossy U+FFFD).
+pub fn inject_block(skill: &str, path: &str, sha256: &str, body: &[u8]) -> Option<String> {
+    let mut out = format!("<<<inject {skill}/{path} {sha256} {}>>>\n", body.len());
+    out.push_str(core::str::from_utf8(body).ok()?);
+    if !body.ends_with(b"\n") {
+        out.push('\n');
+    }
+    out.push_str(&format!("<<<end inject {skill}/{path}>>>\n"));
+    Some(out)
+}
+
 pub struct SkillBody<'a> {
     pub name: &'a str,
     pub sha256: &'a str,
@@ -89,6 +102,38 @@ pub struct SkillBody<'a> {
     /// Manifest `inject` files beyond SKILL.md: `(path, sha256, body)`
     /// (§33.9); empty leaves the skill block's bytes as before.
     pub inject: Vec<(&'a str, &'a str, &'a [u8])>,
+    /// `Some` on an index node (§32.x `feat/1b-skill-index`): the skill's
+    /// pinned files are named, not carried.
+    pub index: Option<SkillIndex<'a>>,
+}
+
+/// An index-form skill: where the pinned directory copies are and which
+/// companion files it holds (`(path, sha256, bytes)`).
+pub struct SkillIndex<'a> {
+    /// The absolute directory `bundle/skills/` holding `<name>/…` (suffix only).
+    pub dir: &'a str,
+    pub files: Vec<(&'a str, &'a str, u64)>,
+}
+
+/// The fixed instruction of an index node's P3 (§32.x `feat/1b-skill-index`).
+pub const SKILL_INDEX_RULE: &str = "These skills are attached to this node. Their files are pinned copies, named under `## Skills` near the end of this render. Before you start, read each skill's SKILL.md and every inject file it lists in full; read a companion file when its SKILL.md points to it (relative links resolve inside the skill's directory).\n";
+
+/// One index-form skill block of P3 (no path: the prefix holds none).
+pub fn skill_index_block(skill: &SkillBody<'_>, files: &[(&str, &str, u64)]) -> String {
+    let mut out = format!(
+        "<<<skill-index {} {} {}>>>\n",
+        skill.name,
+        skill.sha256,
+        skill.body.len()
+    );
+    for (path, sha, body) in &skill.inject {
+        out.push_str(&format!("inject {path} {sha} {}\n", body.len()));
+    }
+    for (path, sha, bytes) in files {
+        out.push_str(&format!("file {path} {sha} {bytes}\n"));
+    }
+    out.push_str(&format!("<<<end skill-index {}>>>\n", skill.name));
+    out
 }
 
 /// `(attempt, objective, [(label, text)])` of the latest valid agent handoff.
@@ -1016,7 +1061,14 @@ fn stable_prefix(
     }
     if !skills.is_empty() {
         prefix.push_str("\n## Skills\n");
+        if skills.iter().any(|s| s.index.is_some()) {
+            prefix.push_str(SKILL_INDEX_RULE);
+        }
         for skill in skills {
+            if let Some(index) = &skill.index {
+                prefix.push_str(&skill_index_block(skill, &index.files));
+                continue;
+            }
             prefix.push_str(&skill_open(skill.name, skill.sha256, skill.body.len()));
             prefix.push('\n');
             prefix.push_str(core::str::from_utf8(skill.body).ok()?);
@@ -1024,16 +1076,7 @@ fn stable_prefix(
                 prefix.push('\n');
             }
             for (path, sha, body) in &skill.inject {
-                prefix.push_str(&format!(
-                    "<<<inject {}/{path} {sha} {}>>>\n",
-                    skill.name,
-                    body.len()
-                ));
-                prefix.push_str(core::str::from_utf8(body).ok()?);
-                if !body.ends_with(b"\n") {
-                    prefix.push('\n');
-                }
-                prefix.push_str(&format!("<<<end inject {}/{path}>>>\n", skill.name));
+                prefix.push_str(&inject_block(skill.name, path, sha, body)?);
             }
             prefix.push_str(&skill_close(skill.name, skill.sha256));
             prefix.push('\n');
@@ -1342,11 +1385,24 @@ pub fn render(state: &State, inputs: &Inputs<'_>) -> Option<Render> {
     if inputs.skills.is_empty() {
         suffix.push_str("none attached to this node\n");
     }
+    // §32.x `feat/1b-skill-index`: the pinned paths stay inline even when a
+    // host hands the prefix over as a file — the directory once, then each
+    // skill's files relative to it.
+    if let Some(index) = inputs.skills.iter().find_map(|s| s.index.as_ref()) {
+        suffix.push_str(&format!("skill files: {}/\n", index.dir));
+    }
     for skill in &inputs.skills {
         suffix.push_str(&format!(
-            "- {} tier {} cause {} delivery {}\n",
+            "- {} tier {} cause {} delivery {}",
             skill.name, skill.tier, skill.cause, inputs.delivery
         ));
+        if skill.index.is_some() {
+            suffix.push_str(&format!(" · read {}/SKILL.md", skill.name));
+            for (path, _, _) in &skill.inject {
+                suffix.push_str(&format!(" {}/{path}", skill.name));
+            }
+        }
+        suffix.push('\n');
     }
 
     suffix.push_str("\n## Next\n");

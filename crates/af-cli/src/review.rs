@@ -65,6 +65,20 @@ fn kill_pid(pid: u32) {
 
 type Fail = (String, u8);
 
+/// One review-node skill: `(name, sha256, SKILL.md, cause, inject files)`.
+type ReviewSkill = (
+    String,
+    String,
+    Vec<u8>,
+    String,
+    Vec<(String, String, Vec<u8>)>,
+);
+
+/// `render.emitted.skills[].bytes` counts the inject files too (§11 budget).
+fn skill_bytes(body: &[u8], inject: &[(String, String, Vec<u8>)]) -> usize {
+    body.len() + inject.iter().map(|f| f.2.len()).sum::<usize>()
+}
+
 /// One reviewer's outcome: its `evidence.review` (none when a
 /// non-consuming provider outage kept the review from happening), its
 /// `provider.error`, the output kept as a diagnostic copy and its `cost.call`.
@@ -838,7 +852,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         .active()
         .map(|i| i.path.clone())
         .unwrap_or_else(|| "review".into());
-    let mut skill_bodies: Vec<(String, String, Vec<u8>, String)> = Vec::new();
+    // `(name, sha256, SKILL.md, cause, [(inject path, sha256, bytes)])`.
+    let mut skill_bodies: Vec<ReviewSkill> = Vec::new();
     let mut damaged = false;
     if let Some(b) = &bundle {
         for key in [review_path.clone(), format!("{review_path}:{GENERALIST}")] {
@@ -868,7 +883,28 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 if sha256_hex(&body) != sha256 {
                     damaged = true;
                 }
-                skill_bodies.push((name, sha256, body, cause));
+                // §9 `evidence.review`: the manifest `inject` files go with
+                // the skill, as in the worker P3 (#233).
+                let mut inject = Vec::new();
+                let pinned = b
+                    .skills
+                    .get(&name)
+                    .map(|p| p.inject.as_slice())
+                    .unwrap_or_default();
+                for (k, file) in pinned.iter().enumerate() {
+                    match cx
+                        .dir
+                        .read_in("bundle", &crate::interp::inject_copy(&name, k))
+                        .ok()
+                        .flatten()
+                    {
+                        Some(bytes) if sha256_hex(&bytes) == file.sha256 => {
+                            inject.push((file.path.clone(), file.sha256.clone(), bytes));
+                        }
+                        _ => damaged = true,
+                    }
+                }
+                skill_bodies.push((name, sha256, body, cause, inject));
             }
         }
     }
@@ -937,7 +973,15 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         template,
         skills: skill_bodies
             .iter()
-            .map(|(name, sha256, body, _)| prompt::Skill { name, sha256, body })
+            .map(|(name, sha256, body, _, inject)| prompt::Skill {
+                name,
+                sha256,
+                body,
+                inject: inject
+                    .iter()
+                    .map(|(path, sha, bytes)| (path.as_str(), sha.as_str(), bytes.as_slice()))
+                    .collect(),
+            })
             .collect(),
         sha,
         base: &base,
@@ -966,15 +1010,23 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             .map_err(|e| (format!("cannot keep the reviewer render: {e}"), 1))?;
         let skills: Vec<Value> = skill_bodies
             .iter()
-            .map(|(n, s, b, cause)| json!({"name": n, "sha256": s, "bytes": b.len(), "cause": cause}))
+            .map(|(n, s, b, cause, inject)| {
+                json!({"name": n, "sha256": s, "bytes": skill_bytes(b, inject), "cause": cause})
+            })
             .collect();
-        let used: u64 = skill_bodies.iter().map(|s| s.2.len() as u64).sum();
+        let used: u64 = skill_bodies
+            .iter()
+            .map(|s| skill_bytes(&s.2, &s.4) as u64)
+            .sum();
+        let (placement, channel, delivery, suffix_delivery) =
+            af_review::launch::delivery(&slot.reviewer.provider);
         let mut emitted = json!({
                 "invocation": invocation, "attempt": null, "role": "reviewer",
                 "render_digest": render.digest(), "prefix_digest": render.prefix_digest(),
                 "suffix_digest": render.suffix_digest(), "prefix_bytes": render.prefix.len(),
                 "suffix_bytes": render.suffix.len(), "est_tokens": render.est_tokens(),
-                "placement": "system_append", "delivery": "guaranteed", "channel": "argv",
+                "placement": placement, "delivery": delivery, "channel": channel,
+                "suffix_delivery": suffix_delivery,
                 "render_ref": {"path": format!("runs/{}/render/{name}", cx.run), "sha256": render.digest()},
                 "prompt_ref": {"ref": TEMPLATE, "sha256": template_digest},
                 "skills": skills,
