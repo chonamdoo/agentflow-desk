@@ -1,6 +1,7 @@
 //! Durable controller-owned task generation allocation, before worker launch.
 //!
-//! This records allocation ownership, not launch ownership or process death.
+//! Allocation and launch-once ownership are durable; process death still
+//! requires independent supervision evidence before collection.
 use super::{Allocation, Dir, Git, Identity, Limits, component, identity, invalid, oid, task_ref};
 use rustix::fs::{self as rf, AtFlags, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
@@ -48,6 +49,41 @@ pub enum Preparation {
         path: PathBuf,
     },
 }
+/// A process named without relying on a reusable PID alone. The caller must
+/// observe these fields from the held child / its exclusive supervisor.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Process {
+    pub pid: u32,
+    pub start_time: u64,
+    pub pgid: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchOwner {
+    pub attempt: u64,
+    pub invocation: String,
+    pub supervisor: Process,
+    pub child: Process,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Launch {
+    schema: u32,
+    prepared: Prepared,
+    owner: LaunchOwner,
+}
+
+/// Only a newly published record permits the caller to release its held child.
+/// An existing record is an observation, even when the requested bytes match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchClaim {
+    Granted,
+    Existing(LaunchOwner),
+}
+
 /// One controller-owned directory per generation. The launcher must keep this
 /// directory outside all worker write scopes; its lock file is never unlinked.
 pub struct Journal {
@@ -342,6 +378,57 @@ impl Journal {
         self.check_allocation(intent, allocation)?;
         Ok(())
     }
+    fn launch_prepared(&self, intent: &Intent, allocation: &Allocation) -> io::Result<Prepared> {
+        if self.manifest(intent)?.as_ref() != Some(allocation) {
+            return Err(invalid("launch requires its published allocation manifest"));
+        }
+        self.prepared(intent)?
+            .ok_or_else(|| invalid("launch has no durable preparation"))
+    }
+    /// Read the immutable owner without treating a missing receipt or dead
+    /// supervisor as proof that the generation is safe to reuse or collect.
+    pub fn launch_owner(
+        &self,
+        intent: &Intent,
+        allocation: &Allocation,
+    ) -> io::Result<Option<LaunchOwner>> {
+        let prepared = self.launch_prepared(intent, allocation)?;
+        let Some(bytes) = self.read("launch.json")? else {
+            return Ok(None);
+        };
+        let launch: Launch = serde_json::from_slice(&bytes)
+            .map_err(|_| invalid("corrupt launch ownership record"))?;
+        if launch.schema != 1 || launch.prepared != prepared {
+            return Err(invalid("conflicting launch ownership record"));
+        }
+        validate_owner(&launch.owner)?;
+        Ok(Some(launch.owner))
+    }
+    /// Called while the identified child is waiting before exec. Errors can
+    /// leave a durable receipt: they never authorize release or a retry launch.
+    /// Keep this journal's exclusive lock through the admission callback.
+    pub fn claim_launch(
+        &self,
+        intent: &Intent,
+        allocation: &Allocation,
+        owner: LaunchOwner,
+    ) -> io::Result<LaunchClaim> {
+        validate_owner(&owner)?;
+        let prepared = self.launch_prepared(intent, allocation)?;
+        if let Some(existing) = self.launch_owner(intent, allocation)? {
+            return Ok(LaunchClaim::Existing(existing));
+        }
+        let launch = Launch {
+            schema: 1,
+            prepared,
+            owner,
+        };
+        self.write_once("launch.json", &encode(&launch)?)?;
+        if self.launch_owner(intent, allocation)?.as_ref() != Some(&launch.owner) {
+            return Err(invalid("published launch ownership changed"));
+        }
+        Ok(LaunchClaim::Granted)
+    }
     pub fn manifest(&self, intent: &Intent) -> io::Result<Option<Allocation>> {
         self.check_intent(intent)?;
         let Some(bytes) = self.read("manifest.json")? else {
@@ -355,6 +442,21 @@ impl Journal {
         }
         Ok(Some(prepared.allocation))
     }
+}
+fn validate_owner(owner: &LaunchOwner) -> io::Result<()> {
+    component(&owner.invocation)?;
+    let valid = |p: Process| {
+        p.pid > 0 && p.pid <= i32::MAX as u32 && p.pgid > 0 && p.pgid <= i32::MAX as u32
+    };
+    if owner.attempt == 0
+        || !valid(owner.supervisor)
+        || !valid(owner.child)
+        || owner.child.pid != owner.child.pgid
+        || owner.supervisor.pid == owner.child.pid
+    {
+        return Err(invalid("invalid exclusive launch ownership"));
+    }
+    Ok(())
 }
 fn regular_owned(fd: &impl std::os::fd::AsFd) -> io::Result<()> {
     let stat = rf::fstat(fd)?;

@@ -120,6 +120,50 @@ pub fn execute_observed(
     limits: Limits,
     on_start: &mut dyn FnMut(u32, Option<u64>),
 ) -> Result<Outcome, ExecError> {
+    execute_started(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        Start::Observed(on_start),
+    )
+}
+
+/// [`execute`] with a pre-exec ownership admission gate (§7.1a). Backend and
+/// protected-path checks finish before a child is created; its callback must
+/// durably publish exclusive ownership before returning success.
+pub fn execute_admitted(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    admit: &mut dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()>,
+) -> Result<Outcome, ExecError> {
+    execute_started(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        Start::Admitted(admit),
+    )
+}
+
+enum Start<'a> {
+    Observed(&'a mut dyn FnMut(u32, Option<u64>)),
+    Admitted(&'a mut dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()>),
+}
+
+fn execute_started(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    start: Start<'_>,
+) -> Result<Outcome, ExecError> {
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
@@ -140,12 +184,17 @@ pub fn execute_observed(
     for (key, value) in &profile.env {
         command.env(key, value);
     }
-    supervise::run_observed(
-        command,
-        limits,
-        move || prepared.confine_in_child(),
-        on_start,
-    )
+    match start {
+        Start::Observed(on_start) => supervise::run_observed(
+            command,
+            limits,
+            move || prepared.confine_in_child(),
+            on_start,
+        ),
+        Start::Admitted(admit) => {
+            supervise::run_admitted(command, limits, move || prepared.confine_in_child(), admit)
+        }
+    }
     .map_err(ExecError::Io)
 }
 
@@ -283,6 +332,23 @@ mod tests {
         for unavailable in [backend::classify_abi(0), backend::classify_abi(2)] {
             let result = execute(unavailable, &profile, &[], &["/bin/true".into()], limits);
             assert!(matches!(result, Err(ExecError::Unavailable(_))));
+            let mut admitted = false;
+            let result = execute_admitted(
+                unavailable,
+                &profile,
+                &[],
+                &["/bin/true".into()],
+                limits,
+                &mut |_| {
+                    admitted = true;
+                    Ok(())
+                },
+            );
+            assert!(matches!(result, Err(ExecError::Unavailable(_))));
+            assert!(
+                !admitted,
+                "unavailable sandbox must not claim launch ownership"
+            );
         }
     }
 
