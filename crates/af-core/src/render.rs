@@ -116,23 +116,27 @@ pub struct SkillIndex<'a> {
 }
 
 /// The fixed instruction of an index node's P3 (§32.x `feat/1b-skill-index`).
-pub const SKILL_INDEX_RULE: &str = "These skills are attached to this node. Their files are pinned copies, named under `## Skills` near the end of this render. Before you start, read each skill's SKILL.md and every inject file it lists in full; read a companion file when its SKILL.md points to it (relative links resolve inside the skill's directory).\n";
+pub const SKILL_INDEX_RULE: &str = "Attached skills (pinned copies; paths under the last `## Skills`). Before you start, read each SKILL.md and its `inject` files in full; read a `file` when its SKILL.md points to it.\n";
 
-/// One index-form skill block of P3 (no path: the prefix holds none).
+/// One index-form skill block of P3 (no path: the prefix holds none). The
+/// header names the SKILL.md digest by its first 12 hex digits — the
+/// controller checks every copy against the full pin; the model only needs
+/// to tell the files apart — then one `inject|file <path> <bytes>` line per
+/// file. The block ends at the next header or section (compact: the index of
+/// 12 skills has to fit the hook context limit, §32.x `feat/1b-skill-index`).
 pub fn skill_index_block(skill: &SkillBody<'_>, files: &[(&str, &str, u64)]) -> String {
     let mut out = format!(
         "<<<skill-index {} {} {}>>>\n",
         skill.name,
-        skill.sha256,
+        skill.sha256.get(..12).unwrap_or(skill.sha256),
         skill.body.len()
     );
-    for (path, sha, body) in &skill.inject {
-        out.push_str(&format!("inject {path} {sha} {}\n", body.len()));
+    for (path, _, body) in &skill.inject {
+        out.push_str(&format!("inject {path} {}\n", body.len()));
     }
-    for (path, sha, bytes) in files {
-        out.push_str(&format!("file {path} {sha} {bytes}\n"));
+    for (path, _, bytes) in files {
+        out.push_str(&format!("file {path} {bytes}\n"));
     }
-    out.push_str(&format!("<<<end skill-index {}>>>\n", skill.name));
     out
 }
 

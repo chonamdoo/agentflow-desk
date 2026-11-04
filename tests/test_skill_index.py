@@ -81,9 +81,9 @@ def test_a_node_over_the_inline_bound_renders_an_index_of_its_pinned_skill_direc
     assert not (tree / "manifest.yaml").exists()
     sh.to_work(rp, run, ws=ws)
     context = _owner_render(rp, run, ws)
-    assert f"<<<skill-index big {_sha(body)} {len(body.encode())}>>>" in context
-    assert f"inject rules.md {_sha(rules)} {len(rules.encode())}" in context
-    assert f"file references/guide.md {_sha(guide)} {len(guide.encode())}" in context
+    assert f"<<<skill-index big {_sha(body)[:12]} {len(body.encode())}>>>" in context
+    assert f"inject rules.md {len(rules.encode())}\n" in context
+    assert f"file references/guide.md {len(guide.encode())}\n" in context
     assert "BIGBODY rule line" not in context and "INJECT-RULE" not in context
     line = next(x for x in context.splitlines() if x.startswith("skill files: "))
     base = Path(line[len("skill files: "):].rstrip("/"))
