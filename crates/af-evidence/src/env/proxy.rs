@@ -21,6 +21,10 @@ fn host(value: &str) -> bool {
     let value = value.strip_suffix('.').unwrap_or(value);
     !value.is_empty()
         && value.len() <= 253
+        && !value
+            .rsplit('.')
+            .next()
+            .is_some_and(|part| part.bytes().all(|b| b.is_ascii_digit()))
         && value.split('.').all(|part| {
             !part.is_empty()
                 && part.len() <= 63
@@ -145,8 +149,35 @@ fn setting<'a>(
     }
     Ok(value)
 }
+fn proxy_key(key: &str) -> bool {
+    ["HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY"]
+        .iter()
+        .any(|p| key.eq_ignore_ascii_case(p))
+}
+/// Collect usable Unicode inputs without ever formatting a failed value.
+/// A non-Unicode proxy becomes non-ASCII and is refused by the parser;
+/// unrelated non-Unicode variables have no allowlisted child representation.
+pub fn inherited(
+    input: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(String, String)> {
+    input
+        .into_iter()
+        .filter_map(|(key, value)| {
+            let key = key.into_string().ok()?;
+            let value = match value.into_string() {
+                Ok(value) => value,
+                Err(value) if proxy_key(&key) => value.to_string_lossy().into_owned(),
+                Err(_) => return None,
+            };
+            Some((key, value))
+        })
+        .collect()
+}
 impl Proxies {
     pub fn read(input: &[(String, String)]) -> Result<Self, &'static str> {
+        if input.iter().any(|(k, v)| proxy_key(k) && !v.is_ascii()) {
+            return Err("proxy_invalid");
+        }
         if input
             .iter()
             .any(|(k, v)| k.eq_ignore_ascii_case("ALL_PROXY") && !v.is_empty())
@@ -184,6 +215,14 @@ impl Proxies {
             {
                 return Err("proxy_invalid");
             }
+            let tokens: Vec<_> = value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if tokens.contains(&"*") && tokens.len() != 1 {
+                return Err("proxy_invalid");
+            }
             out.bypass = Some(value.into());
             out.env.extend([
                 ("NO_PROXY".into(), value.into()),
@@ -191,6 +230,28 @@ impl Proxies {
             ]);
         }
         Ok(out)
+    }
+    /// Cache identity of the validated forwarded configuration, with no raw
+    /// proxy values in the filename. Preserve the historical no-proxy marker.
+    pub fn prefetch_marker(&self, base: &str) -> String {
+        if !self.env.iter().any(|(_, value)| !value.is_empty()) {
+            return format!("gradle-prefetch.{base}.done");
+        }
+        let mut bytes = b"af/proxy-config/1\0".to_vec();
+        for (key, value) in &self.env {
+            for field in [key, value] {
+                bytes.extend_from_slice(
+                    &u64::try_from(field.len())
+                        .expect("bounded proxy field")
+                        .to_be_bytes(),
+                );
+                bytes.extend_from_slice(field.as_bytes());
+            }
+        }
+        format!(
+            "gradle-prefetch.{base}.{}.done",
+            af_core::ledger::sha256_hex(&bytes)
+        )
     }
     pub fn env(&self) -> &[(String, String)] {
         &self.env
@@ -218,7 +279,9 @@ impl Proxies {
                     .strip_prefix('[')
                     .and_then(|s| s.strip_suffix(']'))
                     .unwrap_or(entry);
-                if entry == "*" || ip.parse::<std::net::IpAddr>().is_ok() {
+                if ip.parse::<std::net::Ipv6Addr>().is_ok() {
+                    names.push(format!("[{ip}]"));
+                } else if entry == "*" || ip.parse::<std::net::Ipv4Addr>().is_ok() {
                     names.push(entry.to_owned());
                 } else {
                     let name = entry.strip_prefix('.').unwrap_or(entry);
@@ -232,20 +295,69 @@ impl Proxies {
         }
         Ok(options)
     }
-    /// Child output may echo proxy env or Java's generated properties. Keep
-    /// values out of captured diagnostics; credentials never reach the child.
+    /// Generate the complete owned JVM option value, including its tmpdir.
+    /// JDK 8 reads JAVA_TOOL_OPTIONS through a 1024-byte buffer; proxy support
+    /// stays within that bound without changing the legacy no-proxy value.
+    pub fn java_tool_options(&self, baseline: &str) -> Result<String, &'static str> {
+        let options = self.java_options()?;
+        if options.is_empty() {
+            return Ok(baseline.to_owned());
+        }
+        let value = format!("{baseline} {}", options.join(" "));
+        if value.len() > 1023 {
+            Err("proxy_jvm_options_unsupported")
+        } else {
+            Ok(value)
+        }
+    }
+    /// Mask only final diagnostics. Callers must preserve raw semantic bytes
+    /// and relativize paths before applying this bounded set of echo formats.
     pub fn scrub(&self, text: &str) -> String {
-        let mut out = text.to_owned();
+        let mut patterns = std::collections::BTreeMap::new();
         for (_, value) in &self.env {
             if !value.is_empty() {
-                out = out.replace(value, "<proxy>");
+                patterns.insert(value.clone(), "<proxy>".to_owned());
+            }
+        }
+        for endpoint in [&self.http, &self.https].into_iter().flatten() {
+            let scheme = if endpoint.tls { "https" } else { "http" };
+            let canonical = format!("{scheme}://{}:{}", endpoint.host, endpoint.port);
+            patterns.insert(format!("{canonical}/"), "<proxy>".to_owned());
+            patterns.insert(canonical, "<proxy>".to_owned());
+        }
+        for (_, value) in &self.env {
+            if value.starts_with("http://") || value.starts_with("https://") {
+                patterns.insert(value.trim_end_matches('/').to_owned(), "<proxy>".to_owned());
             }
         }
         if let Ok(options) = self.java_options() {
             for option in options {
-                if let Some((key, _)) = option.split_once('=') {
-                    out = out.replace(&option, &format!("{key}=<proxy>"));
+                if let Some((key, value)) = option.split_once('=') {
+                    let bare = key.strip_prefix("-D").unwrap_or(key);
+                    for (pattern, replacement) in [
+                        (option.clone(), format!("{key}=<proxy>")),
+                        (format!("{bare}={value}"), format!("{bare}=<proxy>")),
+                        (format!("{bare} = {value}"), format!("{bare} = <proxy>")),
+                    ] {
+                        patterns.insert(pattern, replacement);
+                    }
                 }
+            }
+        }
+        let mut patterns: Vec<_> = patterns.into_iter().collect();
+        patterns.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        let mut out = String::with_capacity(text.len());
+        let mut at = 0;
+        while at < text.len() {
+            if let Some((pattern, replacement)) =
+                patterns.iter().find(|(p, _)| text[at..].starts_with(p))
+            {
+                out.push_str(replacement);
+                at += pattern.len();
+            } else {
+                let c = text[at..].chars().next().expect("character boundary");
+                out.push(c);
+                at += c.len_utf8();
             }
         }
         out
@@ -337,6 +449,78 @@ mod tests {
                 .is_err(),
                 "invalid bypass accepted"
             );
+        }
+    }
+    #[test]
+    fn prefetch_identity_changes_with_validated_proxy_configuration_not_case_aliases() {
+        let base = "a".repeat(40);
+        let marker = Proxies::default().prefetch_marker(&base);
+        assert_eq!(marker, format!("gradle-prefetch.{base}.done"));
+        assert_eq!(
+            Proxies::read(&input(&[("HTTP_PROXY", "")]))
+                .unwrap()
+                .prefetch_marker(&base),
+            marker
+        );
+        let upper = Proxies::read(&input(&[("HTTPS_PROXY", "http://proxy.example:3128")]))
+            .unwrap()
+            .prefetch_marker(&base);
+        let lower = Proxies::read(&input(&[("https_proxy", "http://proxy.example:3128")]))
+            .unwrap()
+            .prefetch_marker(&base);
+        let changed = Proxies::read(&input(&[("HTTPS_PROXY", "http://proxy.example:3129")]))
+            .unwrap()
+            .prefetch_marker(&base);
+        assert_eq!(upper, lower);
+        assert_ne!(upper, marker);
+        assert_ne!(upper, changed);
+        assert!(!upper.contains("proxy.example"));
+    }
+    #[test]
+    fn generated_jvm_options_respect_the_source_backed_jdk8_input_bound() {
+        let p = Proxies::read(&input(&[("HTTPS_PROXY", "http://proxy.example:3128")])).unwrap();
+        let suffix = p.java_options().unwrap().join(" ");
+        let prefix = format!(
+            "-Djava.io.tmpdir={}",
+            "x".repeat(1023 - suffix.len() - 1 - "-Djava.io.tmpdir=".len())
+        );
+        assert_eq!(p.java_tool_options(&prefix).unwrap().len(), 1023);
+        assert_eq!(
+            p.java_tool_options(&(prefix + "x")).err(),
+            Some("proxy_jvm_options_unsupported")
+        );
+        let legacy = "x".repeat(2048);
+        assert_eq!(
+            Proxies::default().java_tool_options(&legacy).unwrap(),
+            legacy
+        );
+    }
+    #[test]
+    fn non_unicode_proxy_values_are_refused_and_unrelated_values_are_omitted() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = inherited([
+            (
+                "HTTPS_PROXY".into(),
+                std::ffi::OsString::from_vec(b"http://user:pw\xff@host".to_vec()),
+            ),
+            (
+                "AF_UNRELATED".into(),
+                std::ffi::OsString::from_vec(vec![0xff]),
+            ),
+        ]);
+        assert_eq!(raw.len(), 1);
+        assert_eq!(Proxies::read(&raw).err(), Some("proxy_invalid"));
+    }
+    #[test]
+    fn ambiguous_numeric_hosts_are_not_valid_proxy_or_bypass_addresses() {
+        for value in ["256.1.1.1", "1.2.3", "1.2.3.4.5"] {
+            assert!(
+                Proxies::read(&input(&[("HTTP_PROXY", &format!("http://{value}:3128"))])).is_err()
+            );
+            assert!(Proxies::read(&input(&[("NO_PROXY", value)])).is_err());
+        }
+        for value in ["127.0.0.1", "host1.example"] {
+            assert!(Proxies::read(&input(&[("NO_PROXY", value)])).is_ok());
         }
     }
     #[test]

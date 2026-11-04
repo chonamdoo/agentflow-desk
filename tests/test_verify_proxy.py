@@ -42,7 +42,8 @@ raise SystemExit(0 if ok else 1)
     {"HTTP_PROXY": "http://one:80", "http_proxy": "http://two:80"},
     {"ALL_PROXY": "socks5://proxy.example:1080"},
     {"NO_PROXY": "host/path"},
-], ids=["credentials", "query", "fragment", "port", "case-conflict", "unsupported", "invalid-bypass"])
+    {"NO_PROXY": "*,internal"},
+], ids=["credentials", "query", "fragment", "port", "case-conflict", "unsupported", "invalid-bypass", "mixed-wildcard"])
 def test_invalid_proxy_is_nonconsuming_and_never_uses_direct_network(af_bin: Path, tmp_path: Path, settings: dict):
     rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": PASS})
     vh.work(rp, body, {"work.txt": "work\n"})
@@ -211,3 +212,46 @@ def test_same_run_prefetch_retries_only_the_base_when_proxy_configuration_change
         assert f'prefetch-count={count}' in stdout and 'prefetch-base=base' in stdout
         raw = json.dumps(receipt) + sh.ledger_path(rp, body['run']).read_text()
         assert all(value not in raw for value in GOOD.values()) and 'http://proxy.example:3129' not in raw
+
+
+@pytest.mark.parametrize('domains,expected', [(12, 'green'), (90, 'unavailable')], ids=['bounded-options','oversized-options'])
+def test_jvm_proxy_option_support_is_bounded_including_the_owned_tmpdir(af_bin: Path, tmp_path: Path, domains: int, expected: str):
+    jdk = fake_jdk(tmp_path / 'jdk')
+    rp, body = vh.setup(af_bin, tmp_path / 'run', [vh.gate('test', ['python3','gate.py'])], files={'gate.py': PASS},
+                        gradle={}, install_args=('--toolchain',f'java={jdk}'))
+    vh.work(rp, body, {'work.txt':'work\n'})
+    settings = {**GOOD, 'NO_PROXY': ','.join(f'host-{i:03d}.example' for i in range(domains))}
+    before = len(sh.of_type(rp, body['run'], 'attempt.reserved'))
+    vh.cont(rp, body, extra_env=settings)
+    receipt = vh.receipt(rp, body)
+    assert receipt['result'] == expected, receipt
+    if expected == 'unavailable':
+        assert receipt['provisioning']['detail'] == 'proxy_jvm_options_unsupported' and not receipt['gates']
+        assert len(sh.of_type(rp, body['run'], 'attempt.reserved')) == before
+
+
+def test_lock_provisioner_observes_proxy_env_and_only_scrubbed_failure_is_receipted(af_bin: Path, tmp_path: Path):
+    tool = tmp_path / 'toolchain' / 'uv'
+    tool.parent.mkdir()
+    tool.write_text("""#!/bin/sh
+if [ "$1" = --version ]; then echo 'uv 0.99.0-fixture'; exit 0; fi
+if [ "$HTTPS_PROXY" = http://proxy.example:3128 ] && [ "$https_proxy" = "$HTTPS_PROXY" ] && [ "$NO_PROXY" = localhost,.example.org ]; then
+ echo 'PROVISION_PROXY_ENV_OBSERVED' >&2
+fi
+printf 'proxy=%s bypass=%s\\n' "$HTTPS_PROXY" "$NO_PROXY" >&2
+exit 1
+""")
+    tool.chmod(0o755)
+    files = {'pyproject.toml': '[project]\nname="proxy-fixture"\nversion="0.0.0"\n', 'uv.lock':'version = 1\n', 'gate.py':PASS}
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate('test',['python3','gate.py'])], files=files,
+                        install_args=('--toolchain',f'uv={tool}'))
+    vh.work(rp, body, {'work.txt':'work\n'})
+    before = len(sh.of_type(rp, body['run'], 'attempt.reserved'))
+    stopped = vh.cont(rp, body, extra_env=GOOD)
+    assert vh.decision(stopped) == {'decision':'blocked','reason':'gate_unavailable'}
+    receipt = vh.receipt(rp, body)
+    assert receipt['provisioning']['kind'] == 'uv_lock' and receipt['provisioning']['result'] == 'failed'
+    detail = receipt['provisioning']['detail']
+    assert 'PROVISION_PROXY_ENV_OBSERVED' in detail and '<proxy>' in detail
+    assert all(value not in json.dumps(receipt) for value in GOOD.values())
+    assert len(sh.of_type(rp, body['run'], 'attempt.reserved')) == before

@@ -1037,19 +1037,7 @@ impl Sandbox<'_> {
             output_limit: OUTPUT_LIMIT,
         };
         match af_sandbox::execute(self.backend, &profile, &self.protect, argv, limits) {
-            Ok(mut outcome) => {
-                if let Ok(proxy) = venv::proxy::Proxies::read(&profile.env)
-                    && !proxy.env().is_empty()
-                {
-                    outcome.stdout = proxy
-                        .scrub(&String::from_utf8_lossy(&outcome.stdout))
-                        .into_bytes();
-                    outcome.stderr = proxy
-                        .scrub(&String::from_utf8_lossy(&outcome.stderr))
-                        .into_bytes();
-                }
-                Exec::Ran(outcome)
-            }
+            Ok(outcome) => Exec::Ran(outcome),
             Err(af_sandbox::ExecError::Unavailable(_)) => {
                 Exec::Unavailable("sandbox_unavailable".into())
             }
@@ -1066,13 +1054,19 @@ fn path_str(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn kept(bytes: &[u8], layout: &Layout) -> String {
+fn kept(bytes: &[u8], layout: &Layout, env: &[(String, String)]) -> String {
     let text = String::from_utf8_lossy(&bytes[..bytes.len().min(RECEIPT_OUTPUT)]);
-    relativize::scrub(
+    let relative = relativize::scrub(
         &text,
         &path_str(&layout.checkout),
         &path_str(&layout.scratch),
-    )
+    );
+    match venv::proxy::Proxies::read(env) {
+        Ok(proxy) if proxy.env().iter().any(|(_, value)| !value.is_empty()) => {
+            proxy.scrub(&relative)
+        }
+        _ => relative,
+    }
 }
 
 fn rel_of(root: &str) -> String {
@@ -1283,7 +1277,7 @@ fn provision_lock(
             "uv sync exited {:?}{}: {}",
             o.exit_code,
             if o.timed_out { " (timed out)" } else { "" },
-            kept(&o.stderr, sb.layout).trim()
+            kept(&o.stderr, sb.layout, base_env).trim()
         )),
         Exec::Unavailable(r) => Some(r),
     };
@@ -1348,7 +1342,7 @@ fn provision_npm(
             "npm ci exited {:?}{}: {}",
             o.exit_code,
             if o.timed_out { " (timed out)" } else { "" },
-            kept(&o.stderr, sb.layout).trim()
+            kept(&o.stderr, sb.layout, base_env).trim()
         )),
         Exec::Unavailable(r) => Some(r),
     };
@@ -1483,17 +1477,13 @@ fn jvm_setup(
             format!("-Djava.io.tmpdir={}", path_str(&layout.tmp)),
         ),
     ];
-    let proxy_options = venv::proxy::Proxies::read(job.inherited)
-        .and_then(|proxy| proxy.java_options())
+    let options = env
+        .iter_mut()
+        .find(|(key, _)| key == "JAVA_TOOL_OPTIONS")
+        .expect("generated Java options");
+    options.1 = venv::proxy::Proxies::read(job.inherited)
+        .and_then(|proxy| proxy.java_tool_options(&options.1))
         .map_err(str::to_owned)?;
-    if !proxy_options.is_empty() {
-        let options = env
-            .iter_mut()
-            .find(|(key, _)| key == "JAVA_TOOL_OPTIONS")
-            .expect("generated Java options");
-        options.1.push(' ');
-        options.1.push_str(&proxy_options.join(" "));
-    }
     if let Some(sdk) = sdk {
         env.push(("ANDROID_HOME".to_owned(), path_str(&sdk.path)));
         read_dirs.extend(sdk.read_dirs.iter().cloned());
@@ -1601,7 +1591,11 @@ fn gradle_prefetch(
     let Some(base) = job.base.as_deref() else {
         return json!({"result": "not_run", "base": null, "reason": "no_base"});
     };
-    let marker = layout.cache.join(format!("gradle-prefetch.{base}.done"));
+    let proxy = match venv::proxy::Proxies::read(env) {
+        Ok(proxy) => proxy,
+        Err(detail) => return json!({"result":"not_run", "base":base, "reason":detail}),
+    };
+    let marker = layout.cache.join(proxy.prefetch_marker(base));
     if fs::symlink_metadata(&marker).is_ok_and(|m| m.is_file()) {
         return json!({"result": "cached", "base": base});
     }
@@ -2059,8 +2053,8 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
             .map(|c| json!({"name": c.name, "classname": c.classname, "outcome": c.outcome.name()}))
             .collect::<Vec<_>>()
     );
-    receipt["stdout"] = json!(kept(&o.stdout, layout));
-    receipt["stderr"] = json!(kept(&o.stderr, layout));
+    receipt["stdout"] = json!(kept(&o.stdout, layout, cx.base_env));
+    receipt["stderr"] = json!(kept(&o.stderr, layout, cx.base_env));
     GateRun {
         receipt,
         required: g.required,
@@ -2204,7 +2198,7 @@ fn host_probes(
                 probe["exit_code"] = json!(o.exit_code);
                 probe["signal"] = json!(o.signal);
                 probe["timed_out"] = json!(o.timed_out);
-                probe["stderr"] = json!(kept(&o.stderr, sb.layout));
+                probe["stderr"] = json!(kept(&o.stderr, sb.layout, env));
                 if !ok {
                     probe["result"] = json!("failed");
                     failed = true;
@@ -2293,7 +2287,7 @@ fn run_stack(
                         probe["exit_code"] = json!(o.exit_code);
                         probe["signal"] = json!(o.signal);
                         probe["timed_out"] = json!(o.timed_out);
-                        probe["stderr"] = json!(kept(&o.stderr, &layout));
+                        probe["stderr"] = json!(kept(&o.stderr, &layout, &base_env));
                         if !ok {
                             probe["result"] = json!("failed");
                             toolchain_unreadable = true;
@@ -2430,7 +2424,9 @@ fn verify_pass(
     };
     let proxy_check = venv::proxy::Proxies::read(job.inherited).and_then(|proxy| {
         if stacks.iter().any(|s| s.gradle.is_some()) {
-            proxy.java_options().map(|_| ())
+            proxy
+                .java_tool_options(&format!("-Djava.io.tmpdir={}", path_str(&layout.tmp)))
+                .map(|_| ())
         } else {
             Ok(())
         }
@@ -2730,7 +2726,7 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
     let mut appended = Vec::new();
     let mut cleanup_failed = false;
     let tools = Toolchain::of(cx.record);
-    let inherited: Vec<(String, String)> = std::env::vars().collect();
+    let inherited = venv::proxy::inherited(std::env::vars_os());
     let inherited_path = std::env::var("PATH").unwrap_or_default();
     let backend = af_sandbox::probe();
     let view = af_sandbox::system_view();
