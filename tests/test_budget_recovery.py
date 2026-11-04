@@ -62,7 +62,7 @@ def test_resultless_error_envelope_preserves_observed_overrun(af_bin, tmp_path):
     env = rh.config(tmp_path, {"claude": {"stdout_b64": base64.b64encode(raw).decode(), "plain": True}})
     vh.cont(rp, body, extra_env=env)
     calls = reviewer_costs(rp, body)
-    assert any(c["usd"] == 0.7 and c["status"] == "observed" for c in calls)
+    assert any(c.get("usd") == 0.7 and c["status"] == "observed" for c in calls)
     out = vh.cont(rp, body, extra_env=env)
     assert vh.decision(out) == {"decision": "blocked", "reason": "budget"}, (out.stdout, out.stderr)
     assert len(rh.launches(rp)) == 2
@@ -104,7 +104,7 @@ def test_interrupt_preserves_already_observed_cost_without_adopting_reviews(af_b
         out, err = proc.communicate(timeout=20)
         assert proc.returncode == 130, (out, err)
         calls = reviewer_costs(rp, body)
-        assert any(c["usd"] == 0.9 and c["status"] == "observed" for c in calls)
+        assert any(c.get("usd") == 0.9 and c["status"] == "observed" for c in calls)
         assert rh.reviews(rp, body) == []
         out = vh.cont(rp, body)
         assert vh.decision(out) == {"decision": "blocked", "reason": "budget"}, (out.stdout, out.stderr)
@@ -239,3 +239,21 @@ def test_interrupted_outage_cost_does_not_masquerade_as_provider_recovery(af_bin
         assert {e["call_id"] for e in errors} <= observed
     finally:
         stop(proc)
+
+
+@pytest.mark.parametrize("response_failed", [False, True])
+def test_cost_recovery_requires_the_same_call_to_have_no_provider_error(af_bin, tmp_path, response_failed):
+    """Independent ledger oracle: USD zero alone is neither failure nor success."""
+    import ledger_fixture as lf
+    from test_budget_admission import at_review, cost, final
+    calls = [cost("old", status="incomplete", reserved=0.5),
+             lf.provider_error("old", "rate_limit", kind="reviewer", task=None, attempt=None),
+             cost("old", usd=0), cost("new", status="incomplete", reserved=0.5)]
+    if response_failed:
+        calls.append(lf.provider_error("new", "rate_limit", kind="reviewer", task=None, attempt=None))
+    calls.append(cost("new", usd=0))
+    body = final(at_review(af_bin, tmp_path, calls, total=10, each=0.5))
+    if response_failed:
+        assert body["reason"] == "provider_unavailable"
+    else:
+        assert body == {"decision": "review"}
