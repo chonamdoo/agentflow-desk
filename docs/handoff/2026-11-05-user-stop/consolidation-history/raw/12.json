@@ -1,0 +1,211 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "issue": {
+    "url": "https://github.com/chonamdoo/agentFlow/issues/12",
+    "title": "[에픽] agentFlow v2 — 결정론적 제어기 · 격리 작업 공간 · 플러그형 워크플로",
+    "issue_number": 12,
+    "body": "## 목적\nv1(`chonamdoo/agent-flow`) 재설계. 결정론적 제어기 · 격리 작업 공간 · 플러그형 워크플로를 **검증된 프로덕트**로 만든다. 설계 정본: [`docs/design/agent-flow-v2-design.md`](https://github.com/chonamdoo/agentFlow/blob/main/docs/design/agent-flow-v2-design.md). 원본 에픽 `chonamdoo/agent-flow#468`의 사본과 적대적 리뷰 12건은 [`docs/epic/`](https://github.com/chonamdoo/agentFlow/tree/main/docs/epic)·[`docs/reviews/`](https://github.com/chonamdoo/agentFlow/tree/main/docs/reviews).\n\n## 현재 상태\n2026-10-28 갱신: 코드 구현은 진행 중이며, `bc604b6` 기준 검토와 빌드·관련 테스트를 수행했다. 최종 설계 보완 v2.10.15 §33은 PR #33에서 검토하며, 스킬 주입·압축 복구·제품 품질의 미해결 구현/검증은 #30·#31·#32로 추적한다. 같은 날 §33 적대적 재검토(브랜치 `claude/final-design-review-cgmhu6`, PR #33 head 위 1 커밋)로 `render.submitted` 제출 관측·`session.generation`·재주입 `compact|resume`만·S2 system 층 footer(사용자 확정)·인코딩 `start` 검사·`unreadable → io`를 확정했고 #30–#32 수용 조건에 반영했다. \"다른 모델에서도 동일 효과\"·\"프로덕트 수준\"은 아직 **주장할 수 없다** — 아래 순서와 §33의 측정 기준을 통과해야 말할 수 있다.\n\n## 순서와 하위 이슈\n| 순서 | 이슈 | 그 뒤 말할 수 있는 것 |\n|---|---|---|\n| 1 | #1 설계 v2 적대적 리뷰 | 설계 결함 제거 |\n| 2 | #2 ledger·`af`·INV / #3 비용 ledger / #4 Stop gate / #5 클라우드·CI | 안전 불변식이 코드로 성립, 비용이 처음부터 측정됨 |\n| 2′ | #30 1a 필수 입력 무결성·`render.submitted`·팀 정책 | pin→render→제출이 digest로 닫힘, 스킬 주입이 자기신고 없이 증명됨 |\n| 3 | #7 선행 측정(2단계 누락 분류·criteria recall·세션 kill·하위 모델) | 전제 검증 |\n| 3′ | #31 1b compact/resume 재주입·`session.generation`·host conformance | 압축 뒤 유지가 `observed|unknown`으로 정직하게 표시됨 |\n| 4 | #6 L1 arm 사전등록·측정 | Opus 5.5에서의 효과 |\n| 5 | #8 workspace plane(N=수십) | 동시성 신뢰성 |\n| 6 | #9 L2 arm | 병렬 효과 |\n| 7 | #10 composition registry / #32 C-skill 제품 품질·토큰 효율 비교(af on/off) | 이긴 것만 붙이기, 동급 주장의 측정 근거 |\n| 8 | #11 v1 migration | 설치본 전환 |\n\nv1에 남는 작업(0단계, v1 PR): `chonamdoo/agent-flow#467` OMP 매핑, 수동 `worktree remove` ignored 손실, 관측 git fsmonitor/hooksPath, comment-checker 옵션 4.\n\n## 불변 조건\n- v1은 `chonamdoo/agent-flow#409` 실험 종료까지 변경 없음. L1/L2 arm 코드만 experiment branch에 `--kit` 고정 후 추가.\n- 회귀 원장(`chonamdoo/agent-flow` `maintainer/regression-ledger/ledger.md`) 계약은 설계 §18 대응표대로 guard로 옮긴다.\n- 메모리 엔진·Temporal·clone 기본값·실시간 공유 root 도입 없음.\n\n## 완료 기준\n- [ ] #1–#5 종료, CI green\n- [ ] #30 — §33.6 1a 수용 조건 통과(`bundle.observed` 3상태·`start` 인코딩 검사·`render.submitted`·`prefix_bytes` 분리), 결함 주입 9건이 RED guard로 저장소에 있음\n- [ ] #31 — §33.6 1b 수용 조건 통과, host 버전별 conformance와 합성 fixture 별도 보고\n- [ ] L1 사전등록 가설 판정(통과/inconclusive/기각) 기록\n- [ ] 하위 모델 1개에서 같은 arm 측정\n- [ ] N=32 동시성·장애 주입 행렬(설계 §14.1) 통과\n- [ ] v1 설치본 업그레이드 fixture 통과\n- [ ] #32 — af on/off 비교 실험 사전등록·측정 결과(`inconclusive` 포함) 기록\n\n<!-- skill-context-assurance-2026-10-28 -->\n## 최종 설계 보완 — 스킬 컨텍스트 수명·제품 품질\n\n설계 PR: https://github.com/chonamdoo/agentFlow/pull/33 · 재검토 반영 브랜치: `claude/final-design-review-cgmhu6`\n\n[최종 설계 v2.10.15 §33](``https://github.com/chonamdoo/agentFlow/blob/feat/design-skill-context-assurance/docs/design/agent-flow-v2-design.md#33-제품-품질과-스킬-컨텍스트-수명-계약-2026-10-28-설계-보완``) · [Astra·Fable 5.1 통합 처분](https://github.com/chonamdoo/agentFlow/blob/feat/design-skill-context-assurance/docs/reviews/skill-context-assurance-2026-10-28.md)\n\n- [ ] #30 — 1a 필수 입력 무결성·팀 lock/shadow·manifest 의존 폐쇄·byte-exact 검증·`render.submitted`\n- [ ] #31 — 1b compact/resume 후 현재 owner 원문 재주입·`session.generation`·host conformance\n- [ ] #32 — C-skill 제품 품질·압축 내성·토큰 효율 비교 실험 사전등록(1순위 비교군 af on/off)\n\n선택·렌더·채널 제출·요청 포함 관측·행동 효과를 분리한다. 압축 이후 pin bundle+ledger+제어기 snapshot에서 최신 상태를 재구성하며, marker·takeaway·동일 session만으로 전달을 면제하지 않는다. 기존 INV-1–9와 host 비의존 완료 판정을 유지한다. reviewer launcher는 1a PR 12(미머지), 자동 SessionStart 복구는 1b, worker launcher는 3단계다.\n\n설계 문서 게시로 구현 과제를 완료 처리하지 않는다. 코드 기준 검증은 musl 빌드 성공, 관련 pytest 210 passed / 1 failed(Landlock 미지원) / 1 skipped(CAP_CHOWN 필요)다. Moru 문서 unittest 55 passed 및 합성 helper 반례는 비교 근거이며 실제 host 압축 복구·제품 동급 성능의 증거가 아니다. PR #33 CI는 Actions 결제 한도로 2026-11-01 재실행 예정이다.\n",
+    "state": "open",
+    "user": {
+      "login": "chonamdoo",
+      "name": "chonamdoo",
+      "email": null,
+      "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+      "id": 6761814
+    },
+    "assignees": null,
+    "labels": [
+      {
+        "name": "epic",
+        "color": "5319E7",
+        "description": "상위 추적 이슈"
+      }
+    ],
+    "milestone": null,
+    "state_reason": null,
+    "comments": 8,
+    "created_at": "2026-10-27T01:35:24Z",
+    "updated_at": "2026-11-02T03:16:28Z",
+    "closed_at": null,
+    "display_url": "https://github.com/chonamdoo/agentFlow/issues/12",
+    "display_title": "[에픽] agentFlow v2 — 결정론적 제어기 · 격리 작업 공간 · 플러그형 워크플로"
+  },
+  "comments": [
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/12#issuecomment-6431631807",
+      "body": "## v1 참조 자산 이관 완료\n\n`references/v1@b421c977/` (읽기 전용 스냅샷, [README](https://github.com/chonamdoo/agentFlow/blob/main/references/v1%40b421c977/README.md)):\n- 회귀 원장 `regression-ledger/ledger.md` + `bug-ledger.json` + **guard 인덱스 923개 → 테스트 정의 위치**\n- 원장이 인용하는 guard 테스트 소스 97파일(읽기용)\n- PR 368건 인덱스(merged 335, 기준 b421c977 포함 321 — merged ≠ 포함) · 이슈 104건 인덱스\n- v1 `AGENTS.md`(Gotchas), `verification-policy.md`, improvement-history\n- `workflows/*.yaml`, `profiles/`, `templates/`, `hooks/`, `skills/`(77)\n\nAGENTS.md 규칙: 모든 작업 전 원장 대조, PR 본문에 `원장 #N — 유지|변경(사유)`, 유지 계약은 원문 guard를 읽고 v2 테스트를 먼저 작성.\n\n",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6431631807,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<h2 dir=\"auto\">v1 참조 자산 이관 완료</h2>\n<p dir=\"auto\"><code class=\"notranslate\">references/v1@b421c977/</code> (읽기 전용 스냅샷, <a href=\"https://github.com/chonamdoo/agentFlow/blob/main/references/v1%40b421c977/README.md\">README</a>):</p>\n<ul dir=\"auto\">\n<li>회귀 원장 <code class=\"notranslate\">regression-ledger/ledger.md</code> + <code class=\"notranslate\">bug-ledger.json</code> + <strong>guard 인덱스 923개 → 테스트 정의 위치</strong></li>\n<li>원장이 인용하는 guard 테스트 소스 97파일(읽기용)</li>\n<li>PR 368건 인덱스(merged 335, 기준 b421c977 포함 321 — merged ≠ 포함) · 이슈 104건 인덱스</li>\n<li>v1 <code class=\"notranslate\">AGENTS.md</code>(Gotchas), <code class=\"notranslate\">verification-policy.md</code>, improvement-history</li>\n<li><code class=\"notranslate\">workflows/*.yaml</code>, <code class=\"notranslate\">profiles/</code>, <code class=\"notranslate\">templates/</code>, <code class=\"notranslate\">hooks/</code>, <code class=\"notranslate\">skills/</code>(77)</li>\n</ul>\n<p dir=\"auto\">AGENTS.md 규칙: 모든 작업 전 원장 대조, PR 본문에 <code class=\"notranslate\">원장 #N — 유지|변경(사유)</code>, 유지 계약은 원문 guard를 읽고 v2 테스트를 먼저 작성.</p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/12#issuecomment-6446349084",
+      "body": "## 설계 진행 기록 (2026-10-27) — v2.2 → v2.9, 1a 개발 착수\n\n브랜치 `claude/gifted-dijkstra-8nh89k`(설계 정본 `docs/design/agent-flow-v2-design.md`). 모든 결정은 설계 담당 모델 초안 → 다른 모델 적대적 리뷰(원문 `docs/reviews/`) → r1 처분 → 정본 반영을 거쳤다.\n\n### 버전별 반영\n| 버전 | 내용 | 근거 |\n|---|---|---|\n| v2.2–v2.3 | 회귀 원장 275건 전수 대응표(`docs/regression-ledger/v2-mapping.md`), 1단계 차단 공백 처분(INV-3′, 제어기 git config 격리, Landlock 2종, 실행 파일 4등급) | `proposals/stage1-gaps-recommendation.md` |\n| v2.4 | §10 조립형 composition graph(정적 그래프·pin, 닫힌 kind, 엣지 class, V07, `default` 없음) | `proposals/composition-graph.md` |\n| v2.5 | 구현 언어 **Rust 단일 static 바이너리 `af`**, guard는 pytest black-box, GitHub Release + install.sh, 1a/1b 분할, architecture-lint 1단계 제외 | `proposals/packaging-install.md` |\n| v2.6 | R11 run 중 대화형 추가 요구·계획 변경(`spec.observed`, recorder, revision 엣지, C-mid 하네스) | `proposals/midrun-conversation.md` |\n| v2.7 | R12 다중 host(Claude·Codex·OMP·Pi·generic, 정확성은 host에 없음, conformance) + R13 멀티 작업 내성(INV-7·8·9, take-over = attempt 회전, 등록은 host 중립·로컬, 팀 공유는 `team.yaml` 하나) | `proposals/multi-host.md`, `multi-work.md` |\n| v2.8 | R14 팀·자체 스킬 노드 attach, 두 층 render(안정 prefix → 가변 suffix, 프롬프트 캐시), 전달 등급 `guaranteed/hook/offered`, PreCompact 재주입 철회 → SessionStart(compact) | `proposals/skill-sources.md` |\n| v2.9 | R15 스킬 프로비저닝(탐지=제안, 선택=선언, `start` 1회 pin) + 형식 검증(exec `proof-check`, 5단계 candidate) / 전체 공백 리뷰 처분(provider 장애 비소비, 모델 identity·fallback 금지, 골든 render·토큰 회귀 게이트, 스키마 자산 등) | `proposals/skill-provisioning-verification.md`, `product-gaps.md` |\n\n외부 조사: JetBrains ThinkRail(`docs/references/thinkrail-7c9150c.md`), oh-my-pi 프롬프트 캐시 구성, Anthropic·Theorem 형식 검증(수치·스킬 이름 정정 — R15 r1 K-F1).\n\n### 사용자 확정 결정\n- 1단계 브랜치 `feat/1-*` 허용 · P15 architecture-lint 1단계 제외 · G25 PR lifecycle은 별도 PR run 그래프 · D15·D19 잠정안 유지 · 구현 언어 Rust.\n- 잠정 기본값 전체 목록: 정본 **§31**(사용자 확인 대기, 바꾸면 해당 § 동시 개정).\n\n### 1a 개발 계획 (정본 §20.2)\n`scaffold → ledger-core → host-adapter → install-min → boundary-hooks → profile-yaml → start-ws → verify-evidence → review-landlock → cost-graph → midrun-recorder → midrun-revision → multi-work-recovery → skill-attach → stack-detect` (15 PR). 각 PR은 대응표 1a 행 guard를 RED로 먼저 쓰고 구현 → 코드 리뷰 2건 → 수정·검증 → PR.\n1a 종료 조건: Linux x86_64 `install.sh` 설치본에서 Landlock fixture reviewer로 `done`, INV-1~9·recovery·concurrency, 대응표 1a 166행 guard 전수.\n- PR1 `feat/1-scaffold`: 구현·코드 리뷰 2건 반영 완료(push됨).\n\n### 하위 이슈 본문과 어긋나는 점(정정 필요)\n- agentFlow#2: `record`/`reconcile` 동사 삭제(→ spool·`continue`), 범위가 1a PR 2·10·13으로 분산.\n- agentFlow#4: L1-min은 §17 재정의(2단계 harness), Stop hook·`-p` smoke는 1b.\n- agentFlow#5: 언어 Rust·git ≥ 2.43·API 키는 worker에 전달(§13), `af export`는 1b.\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6446349084,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<h2 dir=\"auto\">설계 진행 기록 (2026-10-27) — v2.2 → v2.9, 1a 개발 착수</h2>\n<p dir=\"auto\">브랜치 <code class=\"notranslate\">claude/gifted-dijkstra-8nh89k</code>(설계 정본 <code class=\"notranslate\">docs/design/agent-flow-v2-design.md</code>). 모든 결정은 설계 담당 모델 초안 → 다른 모델 적대적 리뷰(원문 <code class=\"notranslate\">docs/reviews/</code>) → r1 처분 → 정본 반영을 거쳤다.</p>\n<h3 dir=\"auto\">버전별 반영</h3>\n<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>버전</th>\n<th>내용</th>\n<th>근거</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>v2.2–v2.3</td>\n<td>회귀 원장 275건 전수 대응표(<code class=\"notranslate\">docs/regression-ledger/v2-mapping.md</code>), 1단계 차단 공백 처분(INV-3′, 제어기 git config 격리, Landlock 2종, 실행 파일 4등급)</td>\n<td><code class=\"notranslate\">proposals/stage1-gaps-recommendation.md</code></td>\n</tr>\n<tr>\n<td>v2.4</td>\n<td>§10 조립형 composition graph(정적 그래프·pin, 닫힌 kind, 엣지 class, V07, <code class=\"notranslate\">default</code> 없음)</td>\n<td><code class=\"notranslate\">proposals/composition-graph.md</code></td>\n</tr>\n<tr>\n<td>v2.5</td>\n<td>구현 언어 <strong>Rust 단일 static 바이너리 <code class=\"notranslate\">af</code></strong>, guard는 pytest black-box, GitHub Release + install.sh, 1a/1b 분할, architecture-lint 1단계 제외</td>\n<td><code class=\"notranslate\">proposals/packaging-install.md</code></td>\n</tr>\n<tr>\n<td>v2.6</td>\n<td>R11 run 중 대화형 추가 요구·계획 변경(<code class=\"notranslate\">spec.observed</code>, recorder, revision 엣지, C-mid 하네스)</td>\n<td><code class=\"notranslate\">proposals/midrun-conversation.md</code></td>\n</tr>\n<tr>\n<td>v2.7</td>\n<td>R12 다중 host(Claude·Codex·OMP·Pi·generic, 정확성은 host에 없음, conformance) + R13 멀티 작업 내성(INV-7·8·9, take-over = attempt 회전, 등록은 host 중립·로컬, 팀 공유는 <code class=\"notranslate\">team.yaml</code> 하나)</td>\n<td><code class=\"notranslate\">proposals/multi-host.md</code>, <code class=\"notranslate\">multi-work.md</code></td>\n</tr>\n<tr>\n<td>v2.8</td>\n<td>R14 팀·자체 스킬 노드 attach, 두 층 render(안정 prefix → 가변 suffix, 프롬프트 캐시), 전달 등급 <code class=\"notranslate\">guaranteed/hook/offered</code>, PreCompact 재주입 철회 → SessionStart(compact)</td>\n<td><code class=\"notranslate\">proposals/skill-sources.md</code></td>\n</tr>\n<tr>\n<td>v2.9</td>\n<td>R15 스킬 프로비저닝(탐지=제안, 선택=선언, <code class=\"notranslate\">start</code> 1회 pin) + 형식 검증(exec <code class=\"notranslate\">proof-check</code>, 5단계 candidate) / 전체 공백 리뷰 처분(provider 장애 비소비, 모델 identity·fallback 금지, 골든 render·토큰 회귀 게이트, 스키마 자산 등)</td>\n<td><code class=\"notranslate\">proposals/skill-provisioning-verification.md</code>, <code class=\"notranslate\">product-gaps.md</code></td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<p dir=\"auto\">외부 조사: JetBrains ThinkRail(<code class=\"notranslate\">docs/references/thinkrail-7c9150c.md</code>), oh-my-pi 프롬프트 캐시 구성, Anthropic·Theorem 형식 검증(수치·스킬 이름 정정 — R15 r1 K-F1).</p>\n<h3 dir=\"auto\">사용자 확정 결정</h3>\n<ul dir=\"auto\">\n<li>1단계 브랜치 <code class=\"notranslate\">feat/1-*</code> 허용 · P15 architecture-lint 1단계 제외 · G25 PR lifecycle은 별도 PR run 그래프 · D15·D19 잠정안 유지 · 구현 언어 Rust.</li>\n<li>잠정 기본값 전체 목록: 정본 <strong>§31</strong>(사용자 확인 대기, 바꾸면 해당 § 동시 개정).</li>\n</ul>\n<h3 dir=\"auto\">1a 개발 계획 (정본 §20.2)</h3>\n<p dir=\"auto\"><code class=\"notranslate\">scaffold → ledger-core → host-adapter → install-min → boundary-hooks → profile-yaml → start-ws → verify-evidence → review-landlock → cost-graph → midrun-recorder → midrun-revision → multi-work-recovery → skill-attach → stack-detect</code> (15 PR). 각 PR은 대응표 1a 행 guard를 RED로 먼저 쓰고 구현 → 코드 리뷰 2건 → 수정·검증 → PR.<br>\n1a 종료 조건: Linux x86_64 <code class=\"notranslate\">install.sh</code> 설치본에서 Landlock fixture reviewer로 <code class=\"notranslate\">done</code>, INV-1~9·recovery·concurrency, 대응표 1a 166행 guard 전수.</p>\n<ul dir=\"auto\">\n<li>PR1 <code class=\"notranslate\">feat/1-scaffold</code>: 구현·코드 리뷰 2건 반영 완료(push됨).</li>\n</ul>\n<h3 dir=\"auto\">하위 이슈 본문과 어긋나는 점(정정 필요)</h3>\n<ul dir=\"auto\">\n<li>agentFlow#2: <code class=\"notranslate\">record</code>/<code class=\"notranslate\">reconcile</code> 동사 삭제(→ spool·<code class=\"notranslate\">continue</code>), 범위가 1a PR 2·10·13으로 분산.</li>\n<li>agentFlow#4: L1-min은 §17 재정의(2단계 harness), Stop hook·<code class=\"notranslate\">-p</code> smoke는 1b.</li>\n<li>agentFlow#5: 언어 Rust·git ≥ 2.43·API 키는 worker에 전달(§13), <code class=\"notranslate\">af export</code>는 1b.</li>\n</ul>\n<hr>\n<p dir=\"auto\"><em>Generated by <a href=\"https://claude.ai/code\" rel=\"nofollow\">Claude Code</a></em></p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/12#issuecomment-6455109726",
+      "body": "## 1a 진행 현황 (2026-10-27)\n\n| PR | 브랜치 | 상태 |\n|---|---|---|\n| 1 scaffold | `feat/1-scaffold` | chonamdoo/agentFlow#14 — CI green |\n| 2 ledger-core | `feat/1-ledger-core` | chonamdoo/agentFlow#15 — 리뷰 2회 반영, lock 초기화 경합 수정, CI green |\n| 3 host-adapter | `feat/1-host-adapter` | chonamdoo/agentFlow#16 — 리뷰 3회 반영, CI green |\n| 4 install-min | `feat/1-install-min` | 리뷰 2회차 수정 중(abort 격리·recover 트랜잭션·journal 위조 방지) |\n| 8 sandbox-landlock | `feat/1-sandbox-landlock` | 리뷰 4회차 수정 중(#321 사전 검사 마운트 경계) |\n| 6 profile-yaml | `feat/1-profile-yaml` | 개발 시작 |\n| 5·7·9–17 | — | 3·4 머지 경로 확보 후 순서대로 |\n\n설계 정정(코드보다 먼저): v2.10.1 → **v2.10.4** — §5 lock 초기화·`provider.error` 관측 규칙, §6 진단 명령(`af host`·`af sandbox`), §9 sandbox(최소 ABI 3·`setsid`·scope·subreaper·#321 사전 거부), §14.1 설치 손상 복구(`install --recover`·write-ahead journal), §16.2 `pricing.json` 스키마, G45(verify 자손 `/proc/self`). 기록은 설계 §32.4–§32.6.\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6455109726,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<h2 dir=\"auto\">1a 진행 현황 (2026-10-27)</h2>\n<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>PR</th>\n<th>브랜치</th>\n<th>상태</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1 scaffold</td>\n<td><code class=\"notranslate\">feat/1-scaffold</code></td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6062539781\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/14\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/14/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/14\">#14</a> — CI green</td>\n</tr>\n<tr>\n<td>2 ledger-core</td>\n<td><code class=\"notranslate\">feat/1-ledger-core</code></td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6064266982\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/15\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/15/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/15\">#15</a> — 리뷰 2회 반영, lock 초기화 경합 수정, CI green</td>\n</tr>\n<tr>\n<td>3 host-adapter</td>\n<td><code class=\"notranslate\">feat/1-host-adapter</code></td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6066195916\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/16\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/16/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/16\">#16</a> — 리뷰 3회 반영, CI green</td>\n</tr>\n<tr>\n<td>4 install-min</td>\n<td><code class=\"notranslate\">feat/1-install-min</code></td>\n<td>리뷰 2회차 수정 중(abort 격리·recover 트랜잭션·journal 위조 방지)</td>\n</tr>\n<tr>\n<td>8 sandbox-landlock</td>\n<td><code class=\"notranslate\">feat/1-sandbox-landlock</code></td>\n<td>리뷰 4회차 수정 중(#321 사전 검사 마운트 경계)</td>\n</tr>\n<tr>\n<td>6 profile-yaml</td>\n<td><code class=\"notranslate\">feat/1-profile-yaml</code></td>\n<td>개발 시작</td>\n</tr>\n<tr>\n<td>5·7·9–17</td>\n<td>—</td>\n<td>3·4 머지 경로 확보 후 순서대로</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<p dir=\"auto\">설계 정정(코드보다 먼저): v2.10.1 → <strong>v2.10.4</strong> — §5 lock 초기화·<code class=\"notranslate\">provider.error</code> 관측 규칙, §6 진단 명령(<code class=\"notranslate\">af host</code>·<code class=\"notranslate\">af sandbox</code>), §9 sandbox(최소 ABI 3·<code class=\"notranslate\">setsid</code>·scope·subreaper·#321 사전 거부), §14.1 설치 손상 복구(<code class=\"notranslate\">install --recover</code>·write-ahead journal), §16.2 <code class=\"notranslate\">pricing.json</code> 스키마, G45(verify 자손 <code class=\"notranslate\">/proc/self</code>). 기록은 설계 §32.4–§32.6.</p>\n<hr>\n<p dir=\"auto\"><em>Generated by <a href=\"https://claude.ai/code\" rel=\"nofollow\">Claude Code</a></em></p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/12#issuecomment-6458226343",
+      "body": "## 1a 완료 후 버그 탐색 단계 (결정)\n\n1a PR 17개가 모두 끝난 뒤 버그 탐색 전용 단계를 별도 PR로 진행한다(설계 §20.2 \"1a 완료 후 검증 단계\").\n\n1. `cargo-fuzz` target\n   - strict YAML 로더(PR 6)\n   - 셸 판정기(PR 5)\n   - HostEvent 정규화(PR 3)\n   - ledger 읽기(PR 2)\n   - 스택 탐지(PR 7)\n2. Kani bounded model checking\n   - 대상: `af-core`의 `next()` 결정성(INV-1/2), hash chain(INV-6), `secret_shaped()`, `detect()`\n3. 공개 후 fuzz target이 갖춰지면 [Theorem OSS Verify](https://github.com/theorem-labs/oss-verify) 등록을 검토한다.\n   - curated 등록 프로그램이고, 결과는 담당자에게 비공개로 통보된다.\n   - 근거: [Anthropic formal verification](https://www.anthropic.com/research/formal-verification) — C/C++ 바이너리 대상 Rocq 증명, Rust 사례는 Verus.\n\n발견된 버그는 각 영역의 회귀 guard로 고정한다.\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6458226343,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<h2 dir=\"auto\">1a 완료 후 버그 탐색 단계 (결정)</h2>\n<p dir=\"auto\">1a PR 17개가 모두 끝난 뒤 버그 탐색 전용 단계를 별도 PR로 진행한다(설계 §20.2 \"1a 완료 후 검증 단계\").</p>\n<ol dir=\"auto\">\n<li><code class=\"notranslate\">cargo-fuzz</code> target\n<ul dir=\"auto\">\n<li>strict YAML 로더(PR 6)</li>\n<li>셸 판정기(PR 5)</li>\n<li>HostEvent 정규화(PR 3)</li>\n<li>ledger 읽기(PR 2)</li>\n<li>스택 탐지(PR 7)</li>\n</ul>\n</li>\n<li>Kani bounded model checking\n<ul dir=\"auto\">\n<li>대상: <code class=\"notranslate\">af-core</code>의 <code class=\"notranslate\">next()</code> 결정성(INV-1/2), hash chain(INV-6), <code class=\"notranslate\">secret_shaped()</code>, <code class=\"notranslate\">detect()</code></li>\n</ul>\n</li>\n<li>공개 후 fuzz target이 갖춰지면 <a href=\"https://github.com/theorem-labs/oss-verify\">Theorem OSS Verify</a> 등록을 검토한다.\n<ul dir=\"auto\">\n<li>curated 등록 프로그램이고, 결과는 담당자에게 비공개로 통보된다.</li>\n<li>근거: <a href=\"https://www.anthropic.com/research/formal-verification\" rel=\"nofollow\">Anthropic formal verification</a> — C/C++ 바이너리 대상 Rocq 증명, Rust 사례는 Verus.</li>\n</ul>\n</li>\n</ol>\n<p dir=\"auto\">발견된 버그는 각 영역의 회귀 guard로 고정한다.</p>\n<hr>\n<p dir=\"auto\"><em>Generated by <a href=\"https://claude.ai/code\" rel=\"nofollow\">Claude Code</a></em></p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/12#issuecomment-6470443927",
+      "body": "## 진행 기록 (2026-10-28 저녁)\n\nPR #33(`feat/design-skill-context-assurance`)이 설계 문서 PR에서 설계 + #30 첫 구현으로 커졌다. CI는 Actions 결제 한도로 2026-11-01 재실행 예정.\n\n| 커밋 | 내용 |\n|---|---|\n| `0f0d569`·`0041d17` | §33 적대적 재검토 반영 — `render.submitted`·`session.generation`·재주입 `compact\\|resume`·S2 system 층 footer(사용자 확정) |\n| `192596c` | #30 render 입력 무결성 — prompt 사본 pin·`unreadable → io`·`start` 인코딩 검사·`prefix_bytes`·token 표지 |\n| `91df4ed` | #30 팀 lock·shadow·`local_detach`·미지원 source/manifest 거부 + §33.7 감싼 lifecycle 명령 안내 |\n| `f2045d1` | §33.8 hook 정책 host 공통 잣대 + §18.2 G46 |\n\n검증: pytest 1284 passed / 1 skipped, clippy 0 경고, Codex review(0.165.0) 2회 지적 없음.\n\nv1 실사용 사고(감싼 `agent-flow continue 2>&1 | head`로 binding이 조용히 실패해 단계 파일 쓰기가 막히고 worktree 정리까지 오진)는 v2에서도 같은 무신호 통과로 재현됐다. 1a 안내는 들어갔고 남은 처분은 §33.8 (1)–(3)(#30)·(4)(#31)이다.\n\n---\n_Generated by [Claude Code](https://claude.ai/code)_",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6470443927,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<h2 dir=\"auto\">진행 기록 (2026-10-28 저녁)</h2>\n<p dir=\"auto\">PR <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6078715193\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/33\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/33/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/33\">#33</a>(<code class=\"notranslate\">feat/design-skill-context-assurance</code>)이 설계 문서 PR에서 설계 + <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6078713298\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/30\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/30/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/30\">#30</a> 첫 구현으로 커졌다. CI는 Actions 결제 한도로 2026-11-01 재실행 예정.</p>\n<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>커밋</th>\n<th>내용</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><code class=\"notranslate\">0f0d569</code>·<code class=\"notranslate\">0041d17</code></td>\n<td>§33 적대적 재검토 반영 — <code class=\"notranslate\">render.submitted</code>·<code class=\"notranslate\">session.generation</code>·재주입 <code class=\"notranslate\">compact|resume</code>·S2 system 층 footer(사용자 확정)</td>\n</tr>\n<tr>\n<td><code class=\"notranslate\">192596c</code></td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6078713298\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/30\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/30/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/30\">#30</a> render 입력 무결성 — prompt 사본 pin·<code class=\"notranslate\">unreadable → io</code>·<code class=\"notranslate\">start</code> 인코딩 검사·<code class=\"notranslate\">prefix_bytes</code>·token 표지</td>\n</tr>\n<tr>\n<td><code class=\"notranslate\">91df4ed</code></td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6078713298\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/30\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/30/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/30\">#30</a> 팀 lock·shadow·<code class=\"notranslate\">local_detach</code>·미지원 source/manifest 거부 + §33.7 감싼 lifecycle 명령 안내</td>\n</tr>\n<tr>\n<td><code class=\"notranslate\">f2045d1</code></td>\n<td>§33.8 hook 정책 host 공통 잣대 + §18.2 G46</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<p dir=\"auto\">검증: pytest 1284 passed / 1 skipped, clippy 0 경고, Codex review(0.165.0) 2회 지적 없음.</p>\n<p dir=\"auto\">v1 실사용 사고(감싼 <code class=\"notranslate\">agent-flow continue 2&gt;&amp;1 | head</code>로 binding이 조용히 실패해 단계 파일 쓰기가 막히고 worktree 정리까지 오진)는 v2에서도 같은 무신호 통과로 재현됐다. 1a 안내는 들어갔고 남은 처분은 §33.8 (1)–(3)(<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6078713298\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/30\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/30/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/30\">#30</a>)·(4)(<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6078713848\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/31\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/31/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/31\">#31</a>)이다.</p>\n<hr>\n<p dir=\"auto\"><em>Generated by <a href=\"https://claude.ai/code\" rel=\"nofollow\">Claude Code</a></em></p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/12#issuecomment-6554627441",
+      "body": "## 동결 후 후보 추가 — 모델 접근 경로(구독 로그인과 API 과금) (2026-11-01)\n\n제안 PR: #76 (`docs/design/proposals/model-access.md`, 동결 결정표 M1·M2). 문서만이고 Stage C v2 뒤에 다룬다.\n\n- **M1 (do)**: provider별 `access`(`subscription|api_key|bearer|cloud:<p>|inherit`)를 `start`에서 pin하고, launcher가 그 mode의 인증 env만 넘긴다. `cost.call`에 `access`·`billing`을 기록하고, profile effort에 `max`를 더하고, doctor가 자격 원천을 env 이름으로 보인다. 1a reviewer와 3단계 #8 worker launcher가 같은 pin을 쓴다.\n- **M2 (defer)**: CLI 없는 직접 Messages API provider. #74 같은 잣대 비교와 #8에서 판단한다.\n\n배치: 순서표 2′(1a reviewer 경로) 후속과 5(#8 worker launcher)에 걸친다.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6554627441,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<h2 dir=\"auto\">동결 후 후보 추가 — 모델 접근 경로(구독 로그인과 API 과금) (2026-11-01)</h2>\n<p dir=\"auto\">제안 PR: <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6144191866\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/76\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/76/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/76\">#76</a> (<code class=\"notranslate\">docs/design/proposals/model-access.md</code>, 동결 결정표 M1·M2). 문서만이고 Stage C v2 뒤에 다룬다.</p>\n<ul dir=\"auto\">\n<li><strong>M1 (do)</strong>: provider별 <code class=\"notranslate\">access</code>(<code class=\"notranslate\">subscription|api_key|bearer|cloud:&lt;p&gt;|inherit</code>)를 <code class=\"notranslate\">start</code>에서 pin하고, launcher가 그 mode의 인증 env만 넘긴다. <code class=\"notranslate\">cost.call</code>에 <code class=\"notranslate\">access</code>·<code class=\"notranslate\">billing</code>을 기록하고, profile effort에 <code class=\"notranslate\">max</code>를 더하고, doctor가 자격 원천을 env 이름으로 보인다. 1a reviewer와 3단계 <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051244623\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/8\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/8/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/8\">#8</a> worker launcher가 같은 pin을 쓴다.</li>\n<li><strong>M2 (defer)</strong>: CLI 없는 직접 Messages API provider. <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6131386041\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/74\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/74/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/74\">#74</a> 같은 잣대 비교와 #8에서 판단한다.</li>\n</ul>\n<p dir=\"auto\">배치: 순서표 2′(1a reviewer 경로) 후속과 5(<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051244623\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/8\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/8/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/8\">#8</a> worker launcher)에 걸친다.</p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/12#issuecomment-6554795002",
+      "body": "## 갱신 — 모델 접근 경로: 검토함, 넣지 않음 (2026-11-01)\n\n앞 댓글의 M1·M2는 독립 적대적 리뷰 2건(Fable 5.1·GPT-6.1-sol, #76) 결과 **둘 다 넣지 않는다**. API 과금 사용은 지금도 provider CLI의 env 키로 된다. 새 API provider(직접 Messages API·API-native CLI)는 이 단계 범위를 넘는다(네트워크 IO 0 원칙·두 번째 런타임·reviewer 독립성). 남은 것은 정본 §16.1 문장 정정(#76)과 동결 후 `review_auth:` 표시 결함 1건이다.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6554795002,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<h2 dir=\"auto\">갱신 — 모델 접근 경로: 검토함, 넣지 않음 (2026-11-01)</h2>\n<p dir=\"auto\">앞 댓글의 M1·M2는 독립 적대적 리뷰 2건(Fable 5.1·GPT-6.1-sol, <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6144191866\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/76\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/76/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/76\">#76</a>) 결과 <strong>둘 다 넣지 않는다</strong>. API 과금 사용은 지금도 provider CLI의 env 키로 된다. 새 API provider(직접 Messages API·API-native CLI)는 이 단계 범위를 넘는다(네트워크 IO 0 원칙·두 번째 런타임·reviewer 독립성). 남은 것은 정본 §16.1 문장 정정(<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6144191866\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/76\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/76/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/76\">#76</a>)과 동결 후 <code class=\"notranslate\">review_auth:</code> 표시 결함 1건이다.</p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/12#issuecomment-6568188217",
+      "body": "## 진행 기록 (2026-11-01 – 11-02)\n\n| 항목 | 결과 |\n|---|---|\n| CI 복구 | ubuntu-24.04 AppArmor userns 제한으로 pytest 3 job red → #78(sysctl step). required 8개 green |\n| `main` 보호(동결 P1 집행) | required 8개·admin 포함·force push/삭제 금지 |\n| darwin job | #81 `continue-on-error`(이식 PR이 지운다, 동결 P4) |\n| #75 adopt 교착 | #79 — v2는 교착 없음(§7.1 계약), 다른 저장소 설치본 `start` 거부 결함 수정, guard 3개. 이슈 닫음 |\n| §16.1 문장 정정 | #77(#76 잔여) |\n| 외부 코드 리뷰 공백 리뷰 | `docs/reviews/code-review-gap-2026-11-02.md` — 제품 제안 0건. P1 벤치 전제 결함만 채택 |\n| Stage C v2 산출물 보존 | #80 `--retain`(export tar + 판정 sha 포함 bundle), 동결 P1 행 개정 |\n| 등록 pin 파일 | #82 `evals/skills/stage_c_v2_pins.json` + 분석 코드 불일치 시 rc 2 — 로컬 tag 대신 저장소가 등록 기준. Stage C v2 전 사람 조치 0 |\n| 이슈 정리 | #2·#30·#75 닫음, #3·#4·#5·#31에 남은 항목(전부 실 host·예산 필요) 기록 |\n| Stage C 뒤 추적 | #83 `review_auth` 표시 결함, #84 `team_pin_changed` 범위 |\n\n**다음**: Stage C v2 실행(S1 승인, 상한 $2,000). treatment·봉인은 그대로이고 하네스는 pin 파일로 자기 검사한다.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6568188217,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<h2 dir=\"auto\">진행 기록 (2026-11-01 – 11-02)</h2>\n<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>항목</th>\n<th>결과</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>CI 복구</td>\n<td>ubuntu-24.04 AppArmor userns 제한으로 pytest 3 job red → <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6148165716\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/78\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/78/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/78\">#78</a>(sysctl step). required 8개 green</td>\n</tr>\n<tr>\n<td><code class=\"notranslate\">main</code> 보호(동결 P1 집행)</td>\n<td>required 8개·admin 포함·force push/삭제 금지</td>\n</tr>\n<tr>\n<td>darwin job</td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6154670804\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/81\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/81/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/81\">#81</a> <code class=\"notranslate\">continue-on-error</code>(이식 PR이 지운다, 동결 P4)</td>\n</tr>\n<tr>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6143161238\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/75\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/75/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/75\">#75</a> adopt 교착</td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6148483160\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/79\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/79/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/79\">#79</a> — v2는 교착 없음(§7.1 계약), 다른 저장소 설치본 <code class=\"notranslate\">start</code> 거부 결함 수정, guard 3개. 이슈 닫음</td>\n</tr>\n<tr>\n<td>§16.1 문장 정정</td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6147516392\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/77\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/77/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/77\">#77</a>(<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6144191866\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/76\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/76/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/76\">#76</a> 잔여)</td>\n</tr>\n<tr>\n<td>외부 코드 리뷰 공백 리뷰</td>\n<td><code class=\"notranslate\">docs/reviews/code-review-gap-2026-11-02.md</code> — 제품 제안 0건. P1 벤치 전제 결함만 채택</td>\n</tr>\n<tr>\n<td>Stage C v2 산출물 보존</td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6154455202\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/80\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/80/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/80\">#80</a> <code class=\"notranslate\">--retain</code>(export tar + 판정 sha 포함 bundle), 동결 P1 행 개정</td>\n</tr>\n<tr>\n<td>등록 pin 파일</td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6154817386\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/82\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/82/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/82\">#82</a> <code class=\"notranslate\">evals/skills/stage_c_v2_pins.json</code> + 분석 코드 불일치 시 rc 2 — 로컬 tag 대신 저장소가 등록 기준. Stage C v2 전 사람 조치 0</td>\n</tr>\n<tr>\n<td>이슈 정리</td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051242828\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/2\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/2/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/2\">#2</a>·<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6078713298\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/30\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/30/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/30\">#30</a>·<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6143161238\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/75\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/75/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/75\">#75</a> 닫음, <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051243093\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/3\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/3/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/3\">#3</a>·<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051243419\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/4\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/4/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/4\">#4</a>·<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051243722\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/5\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/5/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/5\">#5</a>·#31에 남은 항목(전부 실 host·예산 필요) 기록</td>\n</tr>\n<tr>\n<td>Stage C 뒤 추적</td>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6155514188\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/83\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/83/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/83\">#83</a> <code class=\"notranslate\">review_auth</code> 표시 결함, <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6155516151\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/84\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/84/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/84\">#84</a> <code class=\"notranslate\">team_pin_changed</code> 범위</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<p dir=\"auto\"><strong>다음</strong>: Stage C v2 실행(S1 승인, 상한 $2,000). treatment·봉인은 그대로이고 하네스는 pin 파일로 자기 검사한다.</p>"
+    }
+  ]
+}

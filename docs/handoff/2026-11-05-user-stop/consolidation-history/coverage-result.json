@@ -1,0 +1,21 @@
+{
+  "issues": 28,
+  "comments": 53,
+  "requirements": 419,
+  "expected_final_open": [
+    12
+  ],
+  "mutants_rejected": [
+    "missing-issue",
+    "duplicate-issue",
+    "wrong-repository",
+    "invented-issue",
+    "dropped-requirement",
+    "dropped-epic-subrequirement",
+    "close-master",
+    "consolidation-means-complete",
+    "closed-source-checkbox-auto-completed"
+  ],
+  "master_sha256": "36b34bf7eea25f0d45a5b61f81a27a809320086c920cd09bdaecb3ae19a96039",
+  "semantic_limit": "Coverage and exact retention, not automatic proof of requirement correctness or product completion"
+}

@@ -1,0 +1,22 @@
+{
+  "scope": "Native authority-assumption demonstrator in TWO disposable ordinary repos; NOT yet a registered managed task or an OS-worker exploit. This shows initialabsence of assets is insufficient if new profile grants private .git writes. No user/repo source or accounts touched.",
+  "binary_source_sha": "c2159901a21056edd46444d4a77871e7ee239a64",
+  "fixture": "/tmp/af-task-kit-plant-lo88epis",
+  "payload": "unmodified host /usr/bin/touch copied to worker-controlled kit/bin/af",
+  "payload_sha256": "b6936efadcd64198cb2f62578bdc4dad5699fd5af8129b7606367c98767a3c4d",
+  "worker_controlled_json_updated": [
+    ".git/agent-flow/kit/install.journal.json",
+    ".git/agent-flow/kit/kit.json"
+  ],
+  "origin": {
+    "returncode": 0,
+    "untrusted_executable_wrote_status_marker": true
+  },
+  "genuine_controller_installed": {
+    "returncode": 0,
+    "untrusted_executable_wrote_status_marker": false
+  },
+  "raw_log": "/tmp/agentFlow-v2-audit/evidence/private-task-planted-kit-native.log",
+  "raw_sha256": "709e714b189ca544568858ceb78123ed4d84035fd995aa8ccbd4858d51779888",
+  "registered_managed_task": false
+}

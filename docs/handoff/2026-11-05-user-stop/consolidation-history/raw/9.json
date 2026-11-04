@@ -1,0 +1,34 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "issue": {
+    "url": "https://github.com/chonamdoo/agentFlow/issues/9",
+    "title": "4단계: L2 arm — harness 확장(worker 회계·채점 tree·승인) + 측정",
+    "issue_number": 9,
+    "body": "## 범위 (설계 §17 L2)\n전제: L1이 S/거짓 완료에서 V를 넘을 때만.\n- usage wrapper `kind:\"worker\"`, run HOME transcript를 pins·integrity·오염 입력에\n- integration worktree를 `select_checkout` 대상으로\n- turn 내 `af run-tasks --until-idle`, claude worker만\n- 승인은 `status_json.approval_command`로 `drive`가 처리\n\n## 완료 조건\n- [ ] 사전등록(벽시계·성공까지 시간 포함)\n- [ ] 측정 결과 기록\n\n",
+    "state": "open",
+    "user": {
+      "login": "chonamdoo",
+      "name": "chonamdoo",
+      "email": null,
+      "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+      "id": 6761814
+    },
+    "assignees": null,
+    "labels": [
+      {
+        "name": "stage-4",
+        "color": "BFD4F2",
+        "description": "L2 arm"
+      }
+    ],
+    "milestone": null,
+    "state_reason": null,
+    "comments": 0,
+    "created_at": "2026-10-27T01:34:54Z",
+    "updated_at": "2026-10-27T01:34:54Z",
+    "closed_at": null,
+    "display_url": "https://github.com/chonamdoo/agentFlow/issues/9",
+    "display_title": "4단계: L2 arm — harness 확장(worker 회계·채점 tree·승인) + 측정"
+  },
+  "comments": []
+}

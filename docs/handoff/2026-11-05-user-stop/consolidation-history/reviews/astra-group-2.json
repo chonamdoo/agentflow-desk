@@ -1,0 +1,491 @@
+{
+  "reviewer": "Astra group 2 independent adversarial source/code review",
+  "coverage": {
+    "repository": "chonamdoo/agentFlow",
+    "numbers": [
+      3,
+      4,
+      6,
+      7,
+      9,
+      75,
+      90,
+      94,
+      99
+    ],
+    "read_complete": true,
+    "unread_ranges": [],
+    "raw_packet": "/workspace/reviews/agentFlow-v2-consolidation-20261105/packets/group-2.md",
+    "packet_sha256": "dc87b40da3f214d3ce818c67cb14cdab3653e0a10593951211404ddb6dff88b3",
+    "packet_bytes": 188325,
+    "packet_lines": 2176,
+    "bodies": 9,
+    "comments": 9,
+    "ranges": [
+      {
+        "number": 3,
+        "start": 1,
+        "end": 26,
+        "comments": 1
+      },
+      {
+        "number": 4,
+        "start": 27,
+        "end": 59,
+        "comments": 2
+      },
+      {
+        "number": 6,
+        "start": 60,
+        "end": 82,
+        "comments": 0
+      },
+      {
+        "number": 7,
+        "start": 83,
+        "end": 103,
+        "comments": 0
+      },
+      {
+        "number": 9,
+        "start": 104,
+        "end": 125,
+        "comments": 0
+      },
+      {
+        "number": 75,
+        "start": 126,
+        "end": 197,
+        "comments": 1
+      },
+      {
+        "number": 90,
+        "start": 198,
+        "end": 213,
+        "comments": 0
+      },
+      {
+        "number": 94,
+        "start": 214,
+        "end": 2125,
+        "comments": 5
+      },
+      {
+        "number": 99,
+        "start": 2126,
+        "end": 2176,
+        "comments": 0
+      }
+    ],
+    "source_limits": [
+      "All assigned raw issue/comment text read in ordered nontruncated packet slices, including all #94 leaderboard rows. No live web refetch or Google independent reproduction.",
+      "Canonical design read by relevant sections/excerpts, not all 2616 lines; some broad exploratory outputs truncated, so no claim of full design/source-tree reading.",
+      "No other current reviewer outputs read; no sealed corpus/solution/canary or private scorer inspection.",
+      "No direct tests/builds, product edits, network writes, commits or additional model calls. Only assigned review outputs written.",
+      "Current WIP diff statically read; parent-executed T4 RED/GREEN XML and Rust result lines directly inspected after parent update. Actual Landlock ENOSYS status remains contract evidence, not reviewer execution."
+    ]
+  },
+  "issues": [
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 3,
+      "title": "1단계: 비용 ledger (`cost.call` 레코드, usage wrapper, `agent-flow cost`)",
+      "classification": "proposed-not-implemented",
+      "retained_requirements": [
+        "All controller-launched model CLI calls need a cost.call before launch and exactly one terminal observation per call_id, including failed/interrupted calls; host sessions need bounded read-only transcript observation.",
+        "Preserve requested versus observed model, effort, kit/pricing digest, attempt/task/node attribution, missing tokens and USD as null, not zero; API list-price estimates are distinct from subscription billing.",
+        "Provide af cost --run and --since, call/attempt/task/stage or node/kind grouping, attribution coverage and missingness ratios; sum terminal observations without counting incomplete plus final as two calls.",
+        "Keep run budget --budget and AF_JOB_BUDGET_USD job budget requirement; define unknown-cost and overshoot behavior before enabling managed launch and block new spend with reason budget and rc 2.",
+        "Parse actual pinned provider formats: Claude JSON is implemented; current Codex reviewer uses stderr total tokens, while future managed-worker JSON/turn.completed parsing needs separate evidence.",
+        "Preserve same-unit successful-completed-pair comparison against V, including reviewer costs, cached tokens, pricing epoch, coverage and uncertainty; missing cost cannot support benefit claims."
+      ],
+      "current_implementation": "Partial: interp::host_call and confirm_host_calls implement host attempt accounting; af-review usage parser reads Claude JSON and Codex stderr totals; status --summary contains ended-run cost summary. This is bounded accounting, not the requested cost CLI or spending control.",
+      "proposed_or_unsupported": "af cost is only a reserved KNOWN verb: parse() has no cost arm and rejects it; run-tasks likewise. budget_usd occurs in policy/type/declaration validation, with no runtime enforcement call path found. Tests named before_spawn exercise host reservation, not managed worker OS spawn. OMP/Pi usage and provider billing remain limited.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/3",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/main.rs#L294",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/main.rs#L750",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/interp.rs#L51",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/interp.rs#L1422",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-review/src/usage.rs#L1",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-core/src/policy.rs#L116",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/tests/test_cost.py#L299",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/tests/test_cost.py#L336",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L653"
+      ],
+      "test_evidence_grade": "STATIC code and guard assertions read; historical issue comment reports guards, no new test execution. Not evidence of all-provider or budget coverage.",
+      "uncertainty": "Reverse absence claim only with a reachable committed cost command/enforcement path and black-box spend traces. Host window currently uses reservation timestamp to confirmation, rather than proving worker.started-to-exited attribution for a spawned worker. Exact future budget envelope and unavoidable in-flight overspend need specification.",
+      "recommended_disposition": "close-as-consolidated only after every retained requirement and limitation is mapped into existing #12 and read back",
+      "master_section": "#12 / 비용·예산·관측 및 효과 측정"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 4,
+      "title": "1단계: L1-min gate — 커밋 sha clean-checkout verify 재실행 + 미커밋 차단 (V의 gate 스크립트 교체)",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "Retain L1-min delta: rerun pinned case/profile verification on a temporary clean checkout of committed SHA and reject uncommitted work.",
+        "Preserve pre-recorded incomplete receipt, exact tree binding and before/after tree-integrity checks; zero executed test cases fail (skipped does not count). Build-only gates without JUnit are a distinct contract.",
+        "Keep actual claude -p Stop and SessionStart/compact/resume smoke tied to CLI version and observable hook effects; broader n>=3 host conformance stays a separate residual.",
+        "Honor comment 1 correction: original criteria/advisory/cap/EVAL-STATUS manipulation requirements are withdrawn for L1-min; do not reintroduce stop_unresolved or claim Stop rewrites final completion text.",
+        "Distinguish L1 experimental gate-only contract from current v2 run.done contract requiring pinned verify, SPEC and independent review evidence."
+      ],
+      "current_implementation": "verify materializes committed SHA through private git/index, pre-records incomplete, provisions and brackets clean checkout; zero-executed tests covered by positive and negative guards. stopgate blocks once only on a controller step or unreported commit, notes user/handoff/blocked states. Design §33.13 records real historical Claude 2.1.312 print-mode binding and compact/resume reinjection smoke.",
+      "proposed_or_unsupported": "Latest issue comment overstates the absence of all host smoke: some historical smoke exists. It does not establish current-version full conformance or actual Stop behavior in every relevant state. L1 arm benefit remains unmeasured here; Stop cannot control EVAL-STATUS.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/4",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/verify.rs#L5",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/verify.rs#L1080",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/tests/test_verify_zero_executed.py#L73",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/stopgate.rs#L1",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/stopgate.rs#L113",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L2528",
+        "https://github.com/chonamdoo/agentFlow/issues/4#issuecomment-6432209212"
+      ],
+      "test_evidence_grade": "STATIC guards and call path; HISTORICAL recorded real-host smoke in canonical design, not rerun; current host conformance UNVERIFIED.",
+      "uncertainty": "Parent must attach exact Stop smoke transcript/CLI pin before marking that subrequirement complete. Landlock unavailable on this host is a blocked environment, not a pass or permission to disable enforcement.",
+      "recommended_disposition": "close-as-consolidated only after every retained requirement and limitation is mapped into existing #12 and read back",
+      "master_section": "#12 / 결정론적 완료 계약·host 적합성"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 6,
+      "title": "L1-min·L1-crit arm 사전등록 (v1 experiment branch에 `GATE_ARMS` 패턴으로 추가)",
+      "classification": "measurement-gap",
+      "retained_requirements": [
+        "Preserve separate L1-min (clean committed checkout plus dirty block) and L1-crit (previous approved SPEC read-only in second-stage prompt) mechanisms.",
+        "Preregister V primary and A secondary controls; success, false complete, false block, cost <=1.2x V, strata and applicability, n/margins/inconclusive and unchanged R/B/C.",
+        "Pin kit/CLI/model/effort/harness and scoring/completion contract; account for gate-only L1 versus full v2 done when comparing.",
+        "Include criteria recall audit in independent scoring and preserve prior chain ordering as historical experimental dependency.",
+        "Carry the experiment intent into v2-owned evaluation; v1 experiment-branch PR instruction is superseded by current v2-only/read-only-v1 authorization, not an instruction to resume v1 development."
+      ],
+      "current_implementation": "Canonical §17 retains the arm definitions and why ledger is not part of L1; current product is a ledger-based stage1 implementation. No docs/measurement/L1-prereg.md exists in inspected local main. Existing C-skill on/native/off is a different experiment.",
+      "proposed_or_unsupported": "No verified L1-min/L1-crit preregistered execution or results supplied here. Do not treat Stage C partial results, existing fixture guards or a v1 branch name as proof of L1 success.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/6",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L662",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L929",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-core/src/graph.rs#L1"
+      ],
+      "test_evidence_grade": "STATIC design and repository inventory; requested L1 experiment UNVERIFIED, no model runs performed.",
+      "uncertainty": "An existing immutable preregistration and raw paired results could change the status. If implementing the preserved experiments would require changing frozen Stage C, run them as a separately pinned successor instead.",
+      "recommended_disposition": "close-as-consolidated only after every retained requirement and limitation is mapped into existing #12 and read back",
+      "master_section": "#12 / 사전등록·L1 비교 및 평가 계보"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 7,
+      "title": "설계와 별도로 먼저 잴 것: 2단계 누락 분류·criteria recall·세션 kill 장애 주입·하위 모델 축",
+      "classification": "measurement-gap",
+      "retained_requirements": [
+        "Keep second-stage omission classification per hidden check: newly introduced, regression of previous behavior, or outside explicit specification.",
+        "Keep criterion recall mapping from each independent acceptance requirement to SPEC criteria; avoid quietly redefining task truth from model-authored SPEC.",
+        "Preserve session-kill versus handoff sub-arm with preregistered cut points, same saved work/permissions and bounded budget.",
+        "Keep lower-tier-model replication as a scoped applicability check, with exact model and effort, no fallback, not a blanket model-independent claim.",
+        "Separate actual compaction, ordinary resume/new session and OS process termination; report reached/unreached conditions and recoverable work loss, not merely surviving ledger state."
+      ],
+      "current_implementation": "Stage1 has ledger recovery, handoff/context projection and historical compact/resume smoke. Those support mechanism feasibility. Neither this issue nor inspected current source supplies a complete per-hidden-check omission audit or lower-tier comparative result.",
+      "proposed_or_unsupported": "No opening of sealed task/solution bodies is authorized; implement evaluator-side auditing in a separate controlled evaluation. Do not rerun v1 or equate SIGKILL with actual compaction or power loss.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/7",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L671",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L673",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L2528",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/live.rs#L1",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/live.rs#L84"
+      ],
+      "test_evidence_grade": "STATIC mechanism + HISTORICAL documented smoke; comparison/audit results UNVERIFIED.",
+      "uncertainty": "Only independently scored preserved traces under matched conditions can establish why omissions occur or that a lower tier preserves quality. A recovered marker or model self-report is insufficient.",
+      "recommended_disposition": "close-as-consolidated only after every retained requirement and limitation is mapped into existing #12 and read back",
+      "master_section": "#12 / context 연속성·복구와 독립 oracle 측정"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 9,
+      "title": "4단계: L2 arm — harness 확장(worker 회계·채점 tree·승인) + 측정",
+      "classification": "proposed-not-implemented",
+      "retained_requirements": [
+        "Preserve L2 evaluation for decomposition, parallel/sequential scheduling, separate task workspaces, integration and completion; user-required product capabilities remain work even if a measurement is inconclusive.",
+        "Before L2 measurement, retain explicit L1 evidence/go-no-go rationale and preregister core-v2 treatment/policy envelope; do not promote default based on unmeasured superiority.",
+        "Worker usage wrapper kind=worker; include run HOME transcripts in pins/integrity/contamination scanning with secrets protected.",
+        "Score exactly the committed integration worktree and preserve that artifact through the chain, not an arbitrary worker checkout.",
+        "Bound run-tasks --until-idle under host timeout, initial Claude worker support and controller-owned approval through status_json.approval_command.",
+        "Report wall clock and time to successful completion, resource/spend and task/process/filesystem effects with independent oracle controls."
+      ],
+      "current_implementation": "Current parse() lacks run-tasks. Stage1 graph declares broader Kind enum but loads built-in core-stage1. interp Effect::Reserve appends host reservation and cost.call then renders; no managed worker launch is demonstrated by Spawn. Existing integration checkout, verification/reviewer supervision and bounded action receipts are useful prerequisites.",
+      "proposed_or_unsupported": "Task-workspace scheduling, managed-worker launch/termination, worker sandbox/ref authority, dependency readiness, integration and L2 harness/results remain future. Neither independent reviewer launch nor durable approve/takeover receipt provides writer enrollment, cancellation, external effect fencing or whole-continue idempotency.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/9",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/main.rs#L294",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-core/src/graph.rs#L1",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/interp.rs#L1422",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L668",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L289",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L222"
+      ],
+      "test_evidence_grade": "STATIC dispatch and graph evidence; L2 and actual managed-worker product behavior UNVERIFIED.",
+      "uncertainty": "A bounded one-worker launcher may precede task workspaces only as an exclusive existing integration-workspace stage1 capability, with explicit enforcement grade, durable reservation/token and process identity, no duplicate respawn after uncertain launch, verified termination before takeover, usage capture, host identity isolation and black-box crash/escape checks. This is not N>1 support. OS containment must be established before claiming protected managed writers.",
+      "recommended_disposition": "close-as-consolidated only after every retained requirement and limitation is mapped into existing #12 and read back",
+      "master_section": "#12 / 관리형 CLI 작업자→task workspace·분해·병렬→L2 평가"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 75,
+      "title": "bug(v2): worktree adopt가 등록 대상 경로를 등록 전에 차단하는 교착 방지",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "Valid unadopted linked worktree can enter through host guard and start --reuse-existing-worktree without pre-registration deadlock when no run is active.",
+        "Preserve dirty work and evidence bytes; allow-dirty does not bypass repository identity, active-run, ownership, symlink/forged-path checks.",
+        "Keep adoption state outside worker-writable checkout; recheck ownership under creation lock; refusal must leave no partial state preventing retry.",
+        "Preserve two preblock rules and four lifecycle exemptions; no broad worktree/path exception, no reset/clean/overwrite.",
+        "After adoption preserve leader/sibling write protection and compound/fake-launcher refusal; original app-qa failure remains unreproduced absent original error/rc."
+      ],
+      "current_implementation": "Merged #79 (2726a86, implementation 4b5e91a) is in current history. start verifies installation common_dir against current repository; checks active runs/ownership and rechecks under creation lock. Three v2 black-box guards cover actual guard→CLI→binding success, byte-preserving refusals/retry, and post-adoption boundaries.",
+      "proposed_or_unsupported": "Closed does not prove original v1 app-qa incident diagnosed. No v1 repair is in scope; reuse existing v2 regression tests and require specific v2 evidence for reopening.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/75",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/start.rs#L157",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/start.rs#L2590",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/start.rs#L3476",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/tests/test_boundary.py#L628",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/tests/test_boundary.py#L650",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/tests/test_boundary.py#L684",
+        "https://github.com/chonamdoo/agentFlow/issues/75#issuecomment-6568178053"
+      ],
+      "test_evidence_grade": "STATIC code and full relevant v2 guard assertions; HISTORICAL issue reports merged fix/guards. No fresh execution.",
+      "uncertainty": "Reopen only if installed-v2 positive or negative control violates bytes/authority contract; absence of original error cannot justify broad guard weakening.",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 / 회귀 원장·workspace 채택 완료 이력"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 90,
+      "title": "flaky: test_an_interrupted_continue_kills_its_reviewers… 병렬 부하에서 마지막 continue stdout 비어 JSONDecodeError",
+      "classification": "implemented-bounded",
+      "retained_requirements": [
+        "Interrupted continue must terminate reviewer groups/escaped descendants and produce no approve evidence from interrupted jobs.",
+        "Next review job must confirm earlier reviewers ended before launching replacements; identify process by pid plus start_time to avoid PID reuse mistakes.",
+        "Treat unreaped Linux Z/X/x zombie as ended even under non-reaping ancestor; do not mistake its proc entry for an executing reviewer.",
+        "Keep concurrent continue ownership/one review job and retain stdout/rc diagnostics on regression under parallel load."
+      ],
+      "current_implementation": "History identifies #92 merge 8742615 with fix ee0a28a. supervise::stat_is_running excludes zombie/dead process states while checking start_time. review::end_earlier_reviewers uses this function. Regression test deliberately creates non-reaping ancestor, SIGKILLs supervisor, then expects next continue to finish without live old reviewer.",
+      "proposed_or_unsupported": "Original body conjecture that a second unseen reviewer caused the race is not the final diagnosis. Do not reopen solely from stale body. Linux test is not Mac parity proof and process termination is not power-loss durability.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/90",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-sandbox/src/supervise.rs#L139",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/review.rs#L364",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/tests/test_review.py#L1165",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/tests/test_review.py#L1220"
+      ],
+      "test_evidence_grade": "STATIC production path and deterministic black-box fixture; HISTORICAL original failures and merged fix, no fresh runs or CI-log inspection.",
+      "uncertainty": "Reverse keep-closed with supported-Linux reproduction that leaves an executing previous reviewer or aborts next job after a zombie-only survivor. Mac equivalence must be validated separately at the user final step.",
+      "recommended_disposition": "keep-closed",
+      "master_section": "#12 / 회귀 원장·reviewer 프로세스 종료 완료 이력"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 94,
+      "title": "Android Bench 원문·Astra 적대적 리뷰 전체 보관 — Fable 교차 검토",
+      "classification": "intentional-limit",
+      "retained_requirements": [
+        "Preserve exact body, prior parent/Astra reasoning and all 5 full source comments, including all three leaderboard fragments and source SHA values; do not delete history during consolidation.",
+        "Complete independent cross-review of every candidate: partial completion core scoring; universal Android gate/visual LLM judge; Harbor/private-30-task reuse/fixed five repeats; failure classification and model/effort/harness pins; scoped lifecycle/persistence/accessibility oracle.",
+        "Keep facts, official claims, prior interpretation and unknowns separate. Source snapshots are reader text/Markdown, not HTML DOM or all trajectories.",
+        "Retain primary pass versus partial-progress distinction, implementation-independent test oracle, anti-cheating/negative/mutant controls and resource normalization by success/completion.",
+        "Retain observed 9/13/6/2 versus 10/13/5/2 category discrepancy and no-conversion-pass wording versus Opus BlueWallet 2/5; causes remain unknown.",
+        "Add further directly observed discrepancy: methodology says five runs per task, but all Qwen3.8 Max task rows use /4. Do not silently impute a fifth run or infer why missing.",
+        "No new benchmark/platform project or core gate is approved; no retroactive frozen Stage C change. An Android oracle addition is conditional on a demonstrated missed explicit SPEC requirement and normal/near-miss controls."
+      ],
+      "current_implementation": "Public app harness declares build/unit-test gates, calls external private chain_score and arch_score, and records S/H/R/B plus architecture partial metrics. Existing contracts preserve full done versus external success distinction. This supports retaining the archive and zero unconditional product additions, not declaring complete Android runtime coverage.",
+      "proposed_or_unsupported": "Cannot prove private scorer lacks lifecycle tests; cannot infer Google repeat consistency equals accuracy; cannot reuse unavailable private dataset. Neither 5 repeats nor 16 CPUs/72GB/500GB is a universal agentFlow requirement. Candidate classification: core partial score/replacement rejected; universal gate/LLM visual required rejected; Harbor/private task reuse/fixed repeats unsupported and out-of-scope; pins and completion separation covered at contract level with implementation gaps tracked under #3; failure taxonomy duplication deferred absent misclassification; scoped Android runtime oracle conditional unknown.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/94",
+        "https://github.com/chonamdoo/agentFlow/issues/94#issuecomment-6580598839",
+        "https://github.com/chonamdoo/agentFlow/issues/94#issuecomment-6580600372",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/evals/skills/lumi_app_pilot.py#L53",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/evals/skills/lumi_app_pilot.py#L181",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/evals/skills/lumi_app_pilot.py#L264",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/docs/design/agent-flow-v2-design.md#L2384"
+      ],
+      "test_evidence_grade": "FULL RAW source and historic review input read; STATIC public harness; Google measurements are official claims, independently unreplicated. This is current Astra analysis only; no claim that Fable agrees.",
+      "uncertainty": "Reverse zero-new-code recommendation only with an explicit current task requirement missed by existing scorer, independent correct solutions accepted and narrowly broken variants rejected, and cost/coverage advantage over unchanged evaluation. Parent records actual Fable disagreements before closing.",
+      "recommended_disposition": "close-as-consolidated only after every retained requirement and limitation is mapped into existing #12 and read back",
+      "master_section": "#12 / 외부 참고·Android Bench 판단 보관 및 조건부 재검토"
+    },
+    {
+      "repository": "chonamdoo/agentFlow",
+      "number": 99,
+      "title": "af install: 새 저장소에서 kit 자신의 `!` 예외 줄을 \"exclude hides a team-tracked path\"로 경고(오탐) + af render 무토큰 빈 출력 안내 부재",
+      "classification": "active-v2-defect",
+      "retained_requirements": [
+        "Fresh and repeated installs must not warn that negated Git ignore exceptions hide trackable team/spec files.",
+        "Preserve real positive-ignore warning with exact source/pattern/path and no changes to user ignore bytes; genuine ignored path is checked using Git as external oracle.",
+        "Parse verbose check-ignore negation semantics robustly, including unambiguous pattern/path fields; do not remove all warnings or special-case only kit-owned lines.",
+        "Preserve no/invalid attempt token => empty render stdout and rc 0; no author render content or digest leak to another/reviewer context.",
+        "Keep optional stderr-only generic withheld-output diagnostic as a separately decided UX proposal after design change and confidentiality controls, not a required security fix.",
+        "Carry schema asset inventory consistency with new command-request schema as a separate current-WIP guard correction; do not confuse test inventory drift with install defect."
+      ],
+      "current_implementation": "At local integration 7749d61 and remote main lineage install.rs loops every verbose check-ignore line into a warning, so negated patterns trigger false warning. Parent WIP at /workspace/agentFlow-release-validation (same base HEAD, uncommitted) switches to -v -z --stdin records and skips pattern starting !; adds fresh/reinstall and genuine .gitignore positive-control guards and explicit schema inventory. render_cmd.rs token withholding matches intended contract. Parent supplied final RED/GREEN artifacts after this static review: baseline product checkpoint ecb20a9 failed both new semantic guards; current WIP passes complete test_install.py across Python 3.11/3.12/3.13 (91 each, zero skip). Artifact summaries were directly read by this reviewer.",
+      "proposed_or_unsupported": "Fix remains uncommitted WIP at review cutoff, not a main fix; current passing tests are parent-executed and artifact-verified. Optional diagnostic has not been implemented and is not necessary to restore confidentiality. WIP negative control uses higher-precedence tracked .gitignore; semantic acceptance is genuine effective ignore, not necessarily issue body’s exact behind-kit line layout.",
+      "evidence": [
+        "https://github.com/chonamdoo/agentFlow/issues/99",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-install/src/install.rs#L2659",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/render_cmd.rs#L4",
+        "https://github.com/chonamdoo/agentFlow/blob/7749d61b305348ef307a2141529e38d4bcc1f534/crates/af-cli/src/render_cmd.rs#L92",
+        "/workspace/agentFlow-release-validation/crates/af-install/src/install.rs:2661 (uncommitted WIP based on 7749d61b305348ef307a2141529e38d4bcc1f534)",
+        "/workspace/agentFlow-release-validation/tests/test_install.py:434 (uncommitted WIP)",
+        "/workspace/reviews/t4-release-red.xml",
+        "/workspace/reviews/t4-release-3.11.xml",
+        "/workspace/reviews/t4-release-3.12.xml",
+        "/workspace/reviews/t4-release-3.13.xml",
+        "/workspace/reviews/t4-release-rust.log"
+      ],
+      "test_evidence_grade": "STATIC baseline/WIP code; PARENT-EXECUTED CURRENT ARTIFACTS independently read (not reviewer execution): t4-release-red.xml 2 tests/2 failures; t4-release-3.11.xml, -3.12.xml, -3.13.xml each 91 tests/0 failures/0 errors/0 skips; t4-release-rust.log reports 355 passing unit tests. Parent also reports fmt and all-target clippy success.",
+      "uncertainty": "Parent should attach final local commit/diff digest after integration. Current semantic positive/negative Git controls are green in all three Python matrices; this discharges the install regression at tested WIP, not at unchanged main. Optional generic stderr diagnostic still needs confidentiality/design decision and no content/digest leak.",
+      "recommended_disposition": "close-as-consolidated only after every retained requirement and limitation is mapped into existing #12 and read back",
+      "master_section": "#12 / 즉시 결함 #99·설치 진단·render 의도적 한계"
+    }
+  ],
+  "findings": [
+    {
+      "id": "G2-F1",
+      "severity": "high",
+      "issues": [
+        3,
+        9
+      ],
+      "title": "Cost recording must not erase the missing cost command and budget contract",
+      "counterexample": "main.rs KNOWN includes cost and run-tasks, but parse() has neither; interp reservation records host cost rather than launching a worker. A type budget_usd and a before_spawn-named host fixture are not execution proof.",
+      "conditional_conclusion": "Preserve incomplete cost CLI, null-aware attribution and launch-time budget enforcement in #12; current ledger mechanism can be kept without claiming completion.",
+      "external_oracle": "A deterministic fake CLI with independent invocation log and metered responses: exactly once terminal accounting, interrupted call retained as unknown; at/below/above budget and unknown usage controls; concurrent reservations cannot overspend by unbounded launches.",
+      "minimal_change": "Implement read-only ledger aggregation first; define budget envelope/unknown behavior and enforce at launch boundary with measured in-flight overshoot, before parallel workers.",
+      "reversal_evidence": "Reachable committed CLI/enforcement path plus black-box spend effects under duplicate/crash/interleaving.",
+      "cost_risk": "Aggregation low cost; spend enforcement needs reservation semantics and real provider limits. A claimed hard cap from post-hoc transcript observation is false."
+    },
+    {
+      "id": "G2-F2",
+      "severity": "high",
+      "issues": [
+        4,
+        6,
+        7,
+        9
+      ],
+      "title": "Do not turn obsolete v1 arm instructions or inconclusive benefit into loss of v2 product scope",
+      "counterexample": "Issue #4 comment 1 retracts EVAL-STATUS conditions; design §17 L1-min has one reviewer and V cap, while current v2 done requires two independent reviewers. Those are different completion treatments.",
+      "conditional_conclusion": "Maintain L1/L2 experimental intent and criteria recall in a v2-owned separately pinned successor. User-requested selection/decomposition/parallel/CLI/context verification development proceeds; default promotion and comparative claims require the registered independent evidence.",
+      "external_oracle": "Same workload, CLI, permissions and explicit completion definition; fixed independent task oracle and normal/negative/mutant controls; missing cost and unreached compact remain inconclusive.",
+      "minimal_change": "Master mapping labels original v1 implementation location superseded and distinguishes gate-only L1 from full v2 completion; no v1 edits and no frozen cohort mutation.",
+      "reversal_evidence": "Actual immutable comparable arm results with complete accounting and independent outcomes can support promotion.",
+      "cost_risk": "Separate runs spend money; prioritize missing product/safety prerequisites and deterministic checks before another paid campaign."
+    },
+    {
+      "id": "G2-F3",
+      "severity": "medium",
+      "issues": [
+        4
+      ],
+      "title": "Historical hook smoke exists but is not full current host conformance",
+      "counterexample": "Canonical §33.13 records actual -p hook binding, SessionStart resume/compact and reinjection, so “no host smoke at all” is outdated; current stopgate intentionally holds once and permits user waits.",
+      "conditional_conclusion": "Carry exact remaining Stop/current-host scenarios, version pins and n>=3 catalog evidence; do not repeat all historic smoke or weaken stop behavior to satisfy withdrawn conditions.",
+      "external_oracle": "Host transcript and OS/tool effects tied to hook invocation; wrong-owner, missing stop_hook_active, true active-chain, pending user/handoff and blocked controls; actual compact distinct from kill.",
+      "minimal_change": "Evidence-status correction in #12, then smallest missing supported-host validation by parent.",
+      "reversal_evidence": "Existing pinned full catalog traces may discharge residuals; a deterministic supported-version failure becomes a defect.",
+      "cost_risk": "Host smoke is paid and version sensitive; fixture tests do not prove delivery/retention."
+    },
+    {
+      "id": "G2-F4",
+      "severity": "medium",
+      "issues": [
+        99
+      ],
+      "title": "Known install false-warning fix is still isolated WIP",
+      "counterexample": "Verbose check-ignore prints ! exceptions; baseline emits all lines, while WIP skips negated pattern field in NUL-separated records.",
+      "conditional_conclusion": "Accept minimal patch direction with parent-executed RED plus green positive/negative controls now artifact-verified (91 install tests each on Python 3.11/3.12/3.13, zero skips). Local main remains 7749d61; mark fixed only at final integrated commit.",
+      "external_oracle": "Git check-ignore effective result and git add trackability on fresh/reinstall; real ignore warns exactly once and original ignore bytes survive; invalid token never emits render.",
+      "minimal_change": "Record tested WIP/diff digest and locally commit/integrate; optional render message is a separate decision.",
+      "reversal_evidence": "A true positive ignore omitted or negated line still warned would reject the patch.",
+      "cost_risk": "Small local change, no benchmark or new provider calls needed."
+    },
+    {
+      "id": "G2-F5",
+      "severity": "medium",
+      "issues": [
+        75,
+        90
+      ],
+      "title": "Closed regression items have current code evidence; preserve tests instead of reopening stale hypotheses",
+      "counterexample": "#75 checks installed repository identity and locked adoption; #90 recognizes Z/X/x as ended and creates non-reaping ancestor in its regression. Original incident conjectures are not current findings.",
+      "conditional_conclusion": "Keep closed history and map retained contracts into #12. A supported-platform byte/process counterexample is required to reopen.",
+      "external_oracle": "Worktree file bytes and ownership/claims before-after; OS process states/pid-start pairs, no overlap and no approve from interrupted job.",
+      "minimal_change": "Retain guards in local required validation. Mac run remains user-last and no terminal-mac.",
+      "reversal_evidence": "Reproduction on supported installed v2 contradicting either effect oracle.",
+      "cost_risk": "Linux guards may require actual sandbox support; ENOSYS/skips do not certify process or filesystem containment."
+    },
+    {
+      "id": "G2-F6",
+      "severity": "low",
+      "issues": [
+        94
+      ],
+      "title": "Android archive has an additional denominator inconsistency, no implementation mandate",
+      "counterexample": "Methodology says five independent runs; Qwen3.8 Max leaderboard shows /4 for every task, alongside already-corrected category/conversion mismatches.",
+      "conditional_conclusion": "Archive an evidence correction with cause unknown. Keep zero unconditional product additions, and leave private scorer coverage unknown.",
+      "external_oracle": "Full stored source snapshots support wording/denominator discrepancy only. Any future Android test must accept independent correct solutions and reject narrowly broken required behavior.",
+      "minimal_change": "Add correction and candidate dispositions to #12 with links back to full #94 archive; leave original snapshot untouched.",
+      "reversal_evidence": "Authoritative explanation resolves discrepancy; actual missed explicit SPEC behavior may justify a narrow successor oracle, never retroactive Stage C changes.",
+      "cost_risk": "No current implementation/spend. Harbor/AVD adoption has unproven maintenance/resource benefit."
+    },
+    {
+      "id": "G2-F7",
+      "severity": "high",
+      "issues": [
+        9
+      ],
+      "title": "One supervised worker can be an incremental stage, with explicit limits",
+      "counterexample": "Design §7.1 already permits one claude -p in int workspace, but current Effect::Reserve plus render and reviewer sandbox do not give a managed worker launcher or write enforcement.",
+      "conditional_conclusion": "An exclusive one-worker stage may precede task workspaces if it preserves current stage1 int-workspace authority and labels enforcement none honestly; claiming protected managed writers requires a working worker sandbox/ref boundary. N>1 requires separate task workspaces and integration ownership.",
+      "external_oracle": "Independent PID/process-tree and filesystem observers; reserve-before-launch crash seams, duplicate continue, stale token, takeover/cancel, leader/sibling writes and preserved uncommitted work. Do not substitute ledger self-reports for OS effects.",
+      "minimal_change": "Define execution contract → one worker supervisor and cost lifecycle → independent recovery/containment proof → task workspaces and DAG → measured L2.",
+      "reversal_evidence": "If no supported backend or safe git/ref arrangement exists for one int worker, keep external host session as supported profile and implement necessary workspace isolation first.",
+      "cost_risk": "No default distributed runtime/HA/SSO/tenancy. Bounded approve/takeover receipts do not solve external launch effect exactly-once; unknown launch must not blindly respawn."
+    }
+  ],
+  "execution_order": [
+    "1. #12 source mapping first: retain every requirement, correction and closed regression history; explicit remote-main/local-main/WIP/frozen pins. Close open duplicates only after parent coverage/readback.",
+    "2. Finish isolated #99 install fix and schema inventory verification, then local integration; do not modify original dirty checkout or frozen experiment assets.",
+    "3. Preserve #75/#90 guards and supported-Linux verify/host checks; record absent backend as unavailable, not pass. Resolve only missing exact host evidence instead of redoing all historic smoke.",
+    "4. Read-only cost reporting and attribution/null coverage; specify runtime/job budgets and independent launch accounting before managed/parallel spend.",
+    "5. Implement and verify one managed worker if bounded prerequisites hold, then task workspaces, dependency-aware sequential/parallel dispatch, integration/ref isolation, cancellation/recovery and worker accounting. Retain workflow/composition/skills/context goals throughout.",
+    "6. Reconcile frozen Stage C raw validity/completeness/loss before benefit conclusions; later L1/criteria-recall/kill/lower-tier/L2 evaluations use separately pinned conditions and independent task oracle. #94 stays reference, no new Android benchmark project.",
+    "7. User performs Mac validation last. No terminal-mac. Respect remote code/PR publication pause through 2026-12-02; local work authorized."
+  ],
+  "limits": {
+    "repository_pins": {
+      "repository": "chonamdoo/agentFlow",
+      "remote_main": "76653a015ca33abbc706f0d6d2e417d46ed17531",
+      "local_main": "7749d61b305348ef307a2141529e38d4bcc1f534",
+      "current_worktree": "/workspace/agentFlow-release-validation",
+      "frozen": "4cb0eb9985d099eadcead62c6ab3f11fea13560c",
+      "v1_reference_only": "chonamdoo/agent-flow@b421c9771eabb24482b78865cba163c17a382318",
+      "user_timezone": "Asia/Seoul",
+      "user_date": "2026-11-05",
+      "target_master_issue": 12
+    },
+    "direct_execution": "No tests executed. All current implementation conclusions are static code/caller/guard analysis.",
+    "historical_execution": "Issue bodies/comments and canonical design record earlier tests/smokes; not relabeled as new execution or complete current support.",
+    "unverified": [
+      "Real current host Stop conformance",
+      "L1/L2 paired benefit",
+      "lower-tier applicability",
+      "private scorer Android runtime coverage",
+      "Mac runtime parity",
+      "whole-continue/external launch idempotency",
+      "final #99 local integration commit/diff identity"
+    ],
+    "support_profile": "Current integrated code: local stage1 single bound integration-workspace session; Linux reviewer/verify supervision where required sandbox is actually supported. Current environment ENOSYS is not full runtime acceptance. No N>1 managed writers, HA/SSO/tenancy requirement invented.",
+    "branch_limits": "Remote 76653a0 != local 7749d61 != original unmerged 2acf052 (dirty files untouched); #99 WIP is same local base with uncommitted changes. Frozen Stage C 4cb0eb9 remains separate. Branch history read; unmerged Mac/skills/Gradle branch implementation not fully audited.",
+    "private_evidence": "No private-eval source opened by this reviewer; contract Stage C 420/600+3, P1 loss and missing spend are contextual claims, not independently re-counted.",
+    "parent_execution": "Parent T4 artifacts directly read: baseline two new tests RED; three Python install matrices 91/91 each with no skips; Rust 355 pass. Initial unrelated stale schema inventory assertion was reported by parent and corrected to explicit five asset paths plus digest checks; no full product completion claim."
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "issue": {
+    "url": "https://github.com/chonamdoo/agentFlow/issues/1",
+    "title": "설계 v2 적대적 리뷰 1라운드 (§4–§9·§14 집중)",
+    "issue_number": 1,
+    "body": "## 목적\n`docs/design/agent-flow-v2-design.md` v2 자체는 아직 적대적 리뷰를 거치지 않았다(리뷰된 것은 v0). §4.2 reconcile 분류, §5 CAS·저장 primitive, §7.3 lock 분리·hook index, §9 verify 조건, §14 장애 행렬을 공격한다.\n\n## 방법\n- 독립 리뷰어 ≥2(서로 다른 모델), 동일 입력(설계 v2 + `docs/reviews/*` + v1 base commit b421c977).\n- 출력: severity / 위치(§) / 주장 / 반박 근거 / 대안. `[추정]` 표기.\n\n## 완료 조건\n- [ ] critical/high 지적이 설계에 반영되거나 명시적으로 기각(사유 기록)\n- [ ] 리뷰 원문을 `docs/reviews/design-v2-*.md`로 커밋\n\n",
+    "state": "closed",
+    "user": {
+      "login": "chonamdoo",
+      "name": "chonamdoo",
+      "email": null,
+      "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+      "id": 6761814
+    },
+    "assignees": null,
+    "labels": [
+      {
+        "name": "review",
+        "color": "FBCA04",
+        "description": "적대적 리뷰"
+      }
+    ],
+    "milestone": null,
+    "state_reason": "completed",
+    "comments": 2,
+    "created_at": "2026-10-27T01:34:40Z",
+    "updated_at": "2026-10-27T02:22:13Z",
+    "closed_at": "2026-10-27T02:22:13Z",
+    "display_url": "https://github.com/chonamdoo/agentFlow/issues/1",
+    "display_title": "설계 v2 적대적 리뷰 1라운드 (§4–§9·§14 집중)"
+  },
+  "comments": [
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/1#issuecomment-6432159647",
+      "body": "## 1라운드 완료 → 설계 v2.1 (commit 541732b)\n\n리뷰 4건(`docs/reviews/design-v2-{state,workspace}-{opus55,gpt61-sol}.md`), 입력에 회귀 원장 + guard 인덱스 923 포함. 4명 전원 **Request Changes**. 반영 기록은 설계 §23.\n\n### 원장 계약을 깨고 있던 곳 (전부 수정)\n| 원장 | 깨진 방식 | 수정 |\n|---|---|---|\n| #87·#89·#165 | `reconcile`이 lifecycle 면제 밖 → drift 상태에서 교착; 면제에 넣으면 #165 위반 | `reconcile` 삭제. 관측=`status`(읽기 전용), 기록+전진=`continue` |\n| #372 | `af`가 별도 바이너리면 lifecycle 인식·own-abort·harness 접두어 전부 깨짐 | `af` = 설치 launcher alias |\n| #371 | task ws에서 abort → 형제·integration까지 종료 | run abort는 leader/int에서만 |\n| #65·#86·#152 | run 1개 ↔ N+1 worktree를 v1 binding이 표현 못 함 | int만 v1 형식 claim, task worker는 의도적 unbound |\n| #140 | lock 통합안이 \"생성이 정리를 막지 않음\" 퇴행; \"한 flock\" 서술 자체가 오류 | 기존 lock 구조 유지 |\n| #91·#126·#129·#211 | v1 cleanup은 checkout당 run 1개·leader HEAD 증명 전제 → task ws 영구 잔류 | v2 정리 계약 신설(int 브랜치 OID 증명) |\n| #159·#142 | `plan_worktree`는 base를 profile로 고정, 충돌 시 재base는 위반 | `base_oid` 인자 신설, 충돌은 gen+1 새 ws |\n| #216·#226·#368 | 활성 run 중 install 허용 → hook/launcher가 bundle 밖이라 INV-2 깨짐 | 차단 복원 |\n| #178 / #25·#28·#30 | review cap이 통과 조건으로 뒤집힘 / 2+ approve 삭제 | cap=차단, approve 필수 |\n| #118·#134 | `test:`/`symbol:`/`manual` verifier 의미 소실 | `evidence.spec` 신설 |\n| #162·#370 | 초기 SPEC에 사람 승인 요구 | baseline 무승인, `authorized_by`/`recorded_by` 분리 |\n| #291·#290·#216 | `status_json` 키가 v1과 다름 | v1 emitter 바이트 호환 |\n| #102·#326·#181 | bearer token으로 `exit_code=0` 위조 가능; hook은 sandbox 안이라 state root 쓰기 불가 | `record` 삭제, worktree spool(untrusted), gate 입력 아님 |\n| #232·#344 | SessionStart render가 reviewer 세션에 author 산출물 주입 | token 없으면 빈 출력 |\n| #228 | Stop hook 시간 상한 vs verify 재실행 | verify는 `continue`에서 |\n| #39 | comment-checker 옵션 4는 버그가 아니라 계약 변경 | 0단계에서 제외(`agent-flow#472`는 #409 후) |\n\n### 설계 내부 결함 (수정)\n- token이 결정적 + spawn 후 append → fencing 불성립 → **reserve-then-spawn**(`attempt.reserved{nonce}` CAS)\n- sandbox ref 허용 \"own branch+objects\"로는 `git add`부터 실패, Landlock은 디렉터리 단위 → worktree gitdir + `refs/heads/af/<run>/<task>/`\n- Stop hook은 `EVAL-STATUS`를 못 바꿈 → **L1 재정의**: `L1-min = V + 커밋 sha clean-checkout 재검증 + 미커밋 차단`, `L1-crit = V + 2단계에 1단계 SPEC read-only 첨부`. ledger는 L2부터\n- \"YAML 1:1 변환\" 철회(full-feature phase 24·routes 11). B/C/D는 v1 그대로\n- `eval_status`를 `maintainer/`에 두면 설치본이 못 읽음 → 배포 자산으로. \"코드 변경 없음\" 철회\n- 상태 기계 간선(blocked 진입/abort/conflict), `max_plan_revs`, null 비용 → `blocked(budget_unknown)`\n- \"API 키 비전달\" 주장 철회\n\n### 남은 것\n- §18 커버리지: 원장 275 중 인용 ~40 → #2 선행 조건으로 영역별 전수 대응표\n- guard가 white-box → v2 guard는 black-box로 재작성\n- 미검증: `-p` Stop/SessionStart hook, Bash timeout, Codex headless hook, Landlock 실측, shallow `--is-ancestor`\n\n2라운드는 §18 전수 대응표 작성 뒤 §4–§9 재검토로.\n\n",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6432159647,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<h2 dir=\"auto\">1라운드 완료 → 설계 v2.1 (commit <a class=\"commit-link\" data-hovercard-type=\"commit\" data-hovercard-url=\"https://github.com/chonamdoo/agentFlow/commit/541732be41cb471175c93ebfc77cd3879ff841b4/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/commit/541732be41cb471175c93ebfc77cd3879ff841b4\"><tt>541732b</tt></a>)</h2>\n<p dir=\"auto\">리뷰 4건(<code class=\"notranslate\">docs/reviews/design-v2-{state,workspace}-{opus55,gpt61-sol}.md</code>), 입력에 회귀 원장 + guard 인덱스 923 포함. 4명 전원 <strong>Request Changes</strong>. 반영 기록은 설계 §23.</p>\n<h3 dir=\"auto\">원장 계약을 깨고 있던 곳 (전부 수정)</h3>\n<markdown-accessiblity-table><table role=\"table\">\n<thead>\n<tr>\n<th>원장</th>\n<th>깨진 방식</th>\n<th>수정</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6156643781\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/87\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/87/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/87\">#87</a>·<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6161261555\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/89\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/89/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/89\">#89</a>·#165</td>\n<td><code class=\"notranslate\">reconcile</code>이 lifecycle 면제 밖 → drift 상태에서 교착; 면제에 넣으면 #165 위반</td>\n<td><code class=\"notranslate\">reconcile</code> 삭제. 관측=<code class=\"notranslate\">status</code>(읽기 전용), 기록+전진=<code class=\"notranslate\">continue</code></td>\n</tr>\n<tr>\n<td>#372</td>\n<td><code class=\"notranslate\">af</code>가 별도 바이너리면 lifecycle 인식·own-abort·harness 접두어 전부 깨짐</td>\n<td><code class=\"notranslate\">af</code> = 설치 launcher alias</td>\n</tr>\n<tr>\n<td>#371</td>\n<td>task ws에서 abort → 형제·integration까지 종료</td>\n<td>run abort는 leader/int에서만</td>\n</tr>\n<tr>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6113095209\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/65\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/65/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/65\">#65</a>·<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6156323794\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/86\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/86/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/86\">#86</a>·#152</td>\n<td>run 1개 ↔ N+1 worktree를 v1 binding이 표현 못 함</td>\n<td>int만 v1 형식 claim, task worker는 의도적 unbound</td>\n</tr>\n<tr>\n<td>#140</td>\n<td>lock 통합안이 \"생성이 정리를 막지 않음\" 퇴행; \"한 flock\" 서술 자체가 오류</td>\n<td>기존 lock 구조 유지</td>\n</tr>\n<tr>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6162177637\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/91\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/91/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/91\">#91</a>·#126·#129·#211</td>\n<td>v1 cleanup은 checkout당 run 1개·leader HEAD 증명 전제 → task ws 영구 잔류</td>\n<td>v2 정리 계약 신설(int 브랜치 OID 증명)</td>\n</tr>\n<tr>\n<td>#159·#142</td>\n<td><code class=\"notranslate\">plan_worktree</code>는 base를 profile로 고정, 충돌 시 재base는 위반</td>\n<td><code class=\"notranslate\">base_oid</code> 인자 신설, 충돌은 gen+1 새 ws</td>\n</tr>\n<tr>\n<td>#216·#226·#368</td>\n<td>활성 run 중 install 허용 → hook/launcher가 bundle 밖이라 INV-2 깨짐</td>\n<td>차단 복원</td>\n</tr>\n<tr>\n<td>#178 / <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6076198707\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/25\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/25/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/25\">#25</a>·<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6077635251\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/28\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/28/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/28\">#28</a>·<a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6078713298\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/30\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/30/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/30\">#30</a></td>\n<td>review cap이 통과 조건으로 뒤집힘 / 2+ approve 삭제</td>\n<td>cap=차단, approve 필수</td>\n</tr>\n<tr>\n<td>#118·#134</td>\n<td><code class=\"notranslate\">test:</code>/<code class=\"notranslate\">symbol:</code>/<code class=\"notranslate\">manual</code> verifier 의미 소실</td>\n<td><code class=\"notranslate\">evidence.spec</code> 신설</td>\n</tr>\n<tr>\n<td>#162·#370</td>\n<td>초기 SPEC에 사람 승인 요구</td>\n<td>baseline 무승인, <code class=\"notranslate\">authorized_by</code>/<code class=\"notranslate\">recorded_by</code> 분리</td>\n</tr>\n<tr>\n<td>#291·#290·#216</td>\n<td><code class=\"notranslate\">status_json</code> 키가 v1과 다름</td>\n<td>v1 emitter 바이트 호환</td>\n</tr>\n<tr>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6185501434\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/102\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/102/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/102\">#102</a>·#326·#181</td>\n<td>bearer token으로 <code class=\"notranslate\">exit_code=0</code> 위조 가능; hook은 sandbox 안이라 state root 쓰기 불가</td>\n<td><code class=\"notranslate\">record</code> 삭제, worktree spool(untrusted), gate 입력 아님</td>\n</tr>\n<tr>\n<td>#232·#344</td>\n<td>SessionStart render가 reviewer 세션에 author 산출물 주입</td>\n<td>token 없으면 빈 출력</td>\n</tr>\n<tr>\n<td>#228</td>\n<td>Stop hook 시간 상한 vs verify 재실행</td>\n<td>verify는 <code class=\"notranslate\">continue</code>에서</td>\n</tr>\n<tr>\n<td><a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6102849854\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/39\" data-hovercard-type=\"pull_request\" data-hovercard-url=\"/chonamdoo/agentFlow/pull/39/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/pull/39\">#39</a></td>\n<td>comment-checker 옵션 4는 버그가 아니라 계약 변경</td>\n<td>0단계에서 제외(<code class=\"notranslate\">agent-flow#472</code>는 #409 후)</td>\n</tr>\n</tbody>\n</table></markdown-accessiblity-table>\n<h3 dir=\"auto\">설계 내부 결함 (수정)</h3>\n<ul dir=\"auto\">\n<li>token이 결정적 + spawn 후 append → fencing 불성립 → <strong>reserve-then-spawn</strong>(<code class=\"notranslate\">attempt.reserved{nonce}</code> CAS)</li>\n<li>sandbox ref 허용 \"own branch+objects\"로는 <code class=\"notranslate\">git add</code>부터 실패, Landlock은 디렉터리 단위 → worktree gitdir + <code class=\"notranslate\">refs/heads/af/&lt;run&gt;/&lt;task&gt;/</code></li>\n<li>Stop hook은 <code class=\"notranslate\">EVAL-STATUS</code>를 못 바꿈 → <strong>L1 재정의</strong>: <code class=\"notranslate\">L1-min = V + 커밋 sha clean-checkout 재검증 + 미커밋 차단</code>, <code class=\"notranslate\">L1-crit = V + 2단계에 1단계 SPEC read-only 첨부</code>. ledger는 L2부터</li>\n<li>\"YAML 1:1 변환\" 철회(full-feature phase 24·routes 11). B/C/D는 v1 그대로</li>\n<li><code class=\"notranslate\">eval_status</code>를 <code class=\"notranslate\">maintainer/</code>에 두면 설치본이 못 읽음 → 배포 자산으로. \"코드 변경 없음\" 철회</li>\n<li>상태 기계 간선(blocked 진입/abort/conflict), <code class=\"notranslate\">max_plan_revs</code>, null 비용 → <code class=\"notranslate\">blocked(budget_unknown)</code></li>\n<li>\"API 키 비전달\" 주장 철회</li>\n</ul>\n<h3 dir=\"auto\">남은 것</h3>\n<ul dir=\"auto\">\n<li>§18 커버리지: 원장 275 중 인용 ~40 → <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051242828\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/2\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/2/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/2\">#2</a> 선행 조건으로 영역별 전수 대응표</li>\n<li>guard가 white-box → v2 guard는 black-box로 재작성</li>\n<li>미검증: <code class=\"notranslate\">-p</code> Stop/SessionStart hook, Bash timeout, Codex headless hook, Landlock 실측, shallow <code class=\"notranslate\">--is-ancestor</code></li>\n</ul>\n<p dir=\"auto\">2라운드는 §18 전수 대응표 작성 뒤 §4–§9 재검토로.</p>"
+    },
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/1#issuecomment-6432160030",
+      "body": "1라운드 반영 완료(v2.1). 2라운드는 #2 선행 조건(§18 전수 대응표) 뒤 별도 이슈로.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6432160030,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<p dir=\"auto\">1라운드 반영 완료(v2.1). 2라운드는 <a class=\"issue-link js-issue-link\" data-error-text=\"Failed to load title\" data-id=\"6051242828\" data-permission-text=\"Title is private\" data-url=\"https://github.com/chonamdoo/agentFlow/issues/2\" data-hovercard-type=\"issue\" data-hovercard-url=\"/chonamdoo/agentFlow/issues/2/hovercard\" href=\"https://github.com/chonamdoo/agentFlow/issues/2\">#2</a> 선행 조건(§18 전수 대응표) 뒤 별도 이슈로.</p>"
+    }
+  ]
+}
