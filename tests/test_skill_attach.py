@@ -765,3 +765,49 @@ def test_review_preflight_keeps_inline_form_and_no_hook_estimate(af_bin: Path, t
     }
     assert "W-HOOK" not in _codes(preview["warnings"])
     assert _staging(rp) == []
+
+
+def test_preflight_basis_explains_the_long_spec_gap(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, 'basis-skill', '# rules\n' + 'rule\n' * 700)
+    preview = _json(_skill(rp, 'attach', 'basis-skill', '--node', 'work', '--dry-run'))
+    basis = preview['hook_estimate_basis']
+    assert basis == {'kind': 'lower_bound', 'spec': 'not_supplied', 'variable_suffix': 'excluded', 'full_delivery_guaranteed': False}
+    assert preview['render_preview']['after']['work']['hook_estimate_bytes'] < 10000
+    _json(_skill(rp, 'attach', 'basis-skill', '--node', 'work'))
+    assert _check(rp)['hook_estimate_basis'] == basis
+    spec = '# SPEC\n\n' + ''.join(f'- S{i}: {"w" * 700} (verify: test test_s{i})\n' for i in range(1, 9))
+    started, _ = sh.ok_start(rp, '--spec', str(sh.spec_file(rp, spec)))
+    assert any(b['code'] == 'W-HOOK' and 'work' in b['text'] for b in started['banners'])
+    _abort(rp, started['run'])
+
+
+def test_plan_hook_warning_does_not_apply_work_node_admission(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path)
+    for skill in range(4):
+        name = f'large-plan-index-{skill}'
+        directory = _local(rp, name, 'x' * 5000)
+        for n in range(100):
+            (directory / f'reference-{n:03d}-{"x" * 100}.md').write_text('guide\n')
+        _json(_skill(rp, 'attach', name, '--node', 'plan'))
+    preview = _check(rp)
+    assert preview['render_preview']['plan']['hook_estimate_bytes'] > 32000
+    assert 'W-HOOK' in _codes(preview['warnings'])
+    started, _ = sh.ok_start(rp)
+    assert any(b['code'] == 'W-HOOK' and 'node plan ' in b['text'] for b in started['banners'])
+    assert sh.one(rp, started['run'], 'bundle.pinned')['skills_form']['plan'] == 'index'
+    _abort(rp, started['run'])
+
+
+def test_detach_preview_keeps_independent_before_and_after_forms(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, 'detach-index', 'x' * 5000)
+    _json(_skill(rp, 'attach', 'detach-index', '--node', 'work'))
+    before_staging = _staging(rp)
+    before_files = _outside_staging(rp)
+    preview = _json(_skill(rp, 'detach', 'detach-index', '--node', 'work', '--dry-run'))
+    before = preview['render_preview']['before']['work']
+    after = preview['render_preview']['after']['work']
+    assert before['form'] == 'index' and after['form'] == 'inline'
+    assert before['hook_estimate_bytes'] > after['hook_estimate_bytes']
+    assert _staging(rp) == before_staging and _outside_staging(rp) == before_files

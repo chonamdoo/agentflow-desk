@@ -3425,7 +3425,10 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             .find(|r| r["type"] == "spec.baselined")
             .and_then(|r| r["payload"]["artifact_digest"].as_str().map(str::to_owned));
         for node in &loaded.expanded.graph.nodes {
-            if node.kind != af_core::graph::Kind::AgentStep {
+            if !matches!(
+                node.kind,
+                af_core::graph::Kind::AgentStep | af_core::graph::Kind::Plan
+            ) {
                 continue;
             }
             let Some((floor, skill_bytes)) = node_render_floor(
@@ -3442,7 +3445,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             ) else {
                 continue;
             };
-            if floor.est_tokens() > max {
+            if node.kind == af_core::graph::Kind::AgentStep && floor.est_tokens() > max {
                 let mut r = refuse(
                     "V27",
                     format!(
@@ -3465,7 +3468,9 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             if let Some(warning) = hook_warning(&node.name, &floor, skill_bytes) {
                 banners.push(warning.banner());
             }
-            if floor.est_tokens_with_headroom() > max {
+            if node.kind == af_core::graph::Kind::AgentStep
+                && floor.est_tokens_with_headroom() > max
+            {
                 banners.push(banner(
                     "W-V27",
                     format!(

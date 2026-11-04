@@ -458,6 +458,10 @@ pub(crate) fn treatment(t: &Target, decls: &Decls, set: &Set) -> String {
     )
 }
 
+fn hook_estimate_basis() -> Value {
+    json!({"kind": "lower_bound", "spec": "not_supplied", "variable_suffix": "excluded", "full_delivery_guaranteed": false})
+}
+
 /// Display-only lower bound: the next run's UUID has a fixed width; SPEC
 /// content and growing invocation suffixes are not supplied to this command.
 fn render_preview(
@@ -793,6 +797,7 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
         "ops": ops.iter().map(|o| Value::Object(o.clone())).collect::<Vec<_>>(),
         "resolved": {"before": before.rows(), "after": after.rows()},
         "render_preview": {"before": render_before, "after": render_after},
+        "hook_estimate_basis": hook_estimate_basis(),
         "budget": {"before": before.budget(), "after": after.budget(),
                    "per_skill": after.per_skill, "per_node": after.per_node},
         "treatment": {"before": treatment(&t, &decls, &before), "after": treatment(&t, &decls, &after)},
@@ -864,6 +869,7 @@ pub(crate) fn check_report(
         "warnings": values(&warnings),
         "nodes": set.rows(),
         "render_preview": render,
+        "hook_estimate_basis": hook_estimate_basis(),
         "budget": set.budget(),
         "per_skill": set.per_skill,
         "per_node": set.per_node,
