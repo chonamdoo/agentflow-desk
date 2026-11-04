@@ -789,7 +789,7 @@ mod tests {
         let outside = tree.0.join("outside");
         assert!(check_roots(std::slice::from_ref(&outside), &writable).is_ok());
         let missing = outside.join("absent-authority");
-        let error = check_roots(&[missing.clone()], &writable)
+        let error = check_roots(std::slice::from_ref(&missing), &writable)
             .expect_err("missing authority root was accepted");
         assert_eq!(error.name, missing);
         assert!(matches!(error.reason, Reason::Unresolvable(_)));
