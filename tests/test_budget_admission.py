@@ -102,12 +102,15 @@ def test_start_budget_cannot_silently_choose_a_call_ceiling(af_bin, tmp_path):
     assert sh.residue(rp) == before
 
 
-def real_run(af_bin, tmp_path, *, total=1.0):
+def real_run(af_bin, tmp_path, *, total=1.0, retry_backoff=None):
     import review_helpers as rh
     import verify_helpers as vh
     paths = rh.write_fixture(tmp_path)
     rp = sh.setup(af_bin, tmp_path, install_args=rh.install_args(paths))
     sh.team(rp, f"schema: 1\nprofile: generic\npolicy_envelope:\n  controller_budget:\n    run_usd: {total}\n    call_usd: 0.5\n")
+    if retry_backoff is not None:
+        path = rp.leader / ".agent-flow" / "team.yaml"
+        sh.team(rp, path.read_text() + f"  provider_retry:\n    max: 3\n    backoff_s: [{retry_backoff}]\n")
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
     sh.to_work(rp, body["run"], ws=sh.ws_of(body))
     vh.work(rp, body, {"flag.txt": "budget test\n"})

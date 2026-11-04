@@ -215,3 +215,27 @@ def test_resultless_unpriced_envelope_remains_unobserved_and_never_zero(af_bin, 
     assert any(c["status"] == "unobserved" and c["usd"] is None for c in claude)
     report = sh.report(sh.af(rp, "cost", "--run", body["run"]))
     assert report["summary"]["usd"] is None
+
+
+def test_interrupted_outage_cost_does_not_masquerade_as_provider_recovery(af_bin, tmp_path):
+    rp, body = real_run(af_bin, tmp_path, total=10, retry_backoff=0)
+    error = {"usd": 0, "exit": 1, "envelope": {"subtype": "error_during_execution",
+             "is_error": True, "error_status": 429}}
+    first = vh.cont(rp, body, extra_env=rh.config(tmp_path, {"claude": error}, "first-outage.json"))
+    assert vh.decision(first)["reason"] == "provider_unavailable", (first.stdout, first.stderr)
+    pids = {c["pid"] for c in rh.launches(rp, "codex")}
+    proc = spawn(rp, body, rh.config(tmp_path, {"claude": error, "codex": {"sleep": 60}}, "next-outage.json"))
+    try:
+        assert until(lambda: any(c["pid"] not in pids for c in rh.launches(rp, "codex")))
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=20)
+        assert proc.returncode == 130, (out, err)
+        errors = [r["payload"] for r in sh.records(rp, body["run"]) if r["type"] == "provider.error"]
+        assert len(errors) == 2 and all(e["category"] == "rate_limit" for e in errors)
+        replay = sh.report(sh.af(rp, "replay", "--run", body["run"]))
+        assert replay["final"]["reason"] == "provider_unavailable"
+        calls = reviewer_costs(rp, body)
+        observed = {c["call_id"] for c in calls if c["status"] == "observed" and c["usd"] == 0}
+        assert {e["call_id"] for e in errors} <= observed
+    finally:
+        stop(proc)
