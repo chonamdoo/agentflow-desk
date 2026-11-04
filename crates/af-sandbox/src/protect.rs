@@ -612,6 +612,12 @@ pub fn check(parents: &[PathBuf], _writable: &[OwnedFd]) -> Result<(), Conflict>
     }
 }
 
+/// Check whole controller-owned roots against every granted writable FD.
+/// Managed launches require this in addition to host configuration checks.
+pub fn check_roots(protected: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    check(protected, writable)
+}
+
 /// Candidates that may launch: none without a backend, and none whose
 /// protected names conflict with the writable set.
 pub fn launchable_checked<T>(
@@ -642,6 +648,30 @@ mod tests {
             }
             Tree(std::fs::canonicalize(root).unwrap())
         }
+    }
+
+    #[test]
+    fn whole_protected_roots_and_aliases_cannot_overlap_writable_rules() {
+        let tree = Tree::new("whole-roots");
+        let writable = |path: &Path| vec![OwnedFd::from(std::fs::File::open(path).unwrap())];
+        let home = tree.0.join("home");
+        let outside = tree.0.join("outside");
+        assert!(check_roots(std::slice::from_ref(&outside), &writable(&home)).is_ok());
+        // Host-config-name-only checks cannot establish whole-root separation.
+        assert!(check(std::slice::from_ref(&home), &writable(&home)).is_ok());
+        assert!(check_roots(std::slice::from_ref(&home), &writable(&home)).is_err());
+        let nested = home.join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(check_roots(std::slice::from_ref(&home), &writable(&nested)).is_err());
+        assert!(check_roots(std::slice::from_ref(&nested), &writable(&home)).is_err());
+        let alias = tree.0.join("alias");
+        symlink(&home, &alias).unwrap();
+        assert!(check_roots(&[alias], &writable(&home)).is_err());
+        let file = outside.join("controller-record");
+        std::fs::write(&file, "controller bytes").unwrap();
+        let hardlink = home.join("worker-name");
+        std::fs::hard_link(&file, &hardlink).unwrap();
+        assert!(check_roots(&[file], &writable(&hardlink)).is_err());
     }
 
     impl Drop for Tree {
