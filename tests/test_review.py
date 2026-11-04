@@ -760,14 +760,14 @@ def test_local_reviewer_policy_reaches_the_launcher_after_reinstall(af_bin: Path
 
 
 def test_reviewer_prompt_carries_spec_ids_and_verifiers_only(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §9·product-gaps G-P6(reviewer 프롬프트에는 spec 항목의 id + verifier만 — 요구문 본문은 detached checkout의 artifact 경로로; 두 층 render(prefix = 규칙·angle 템플릿·attach 스킬, suffix = 대상 sha·diff 기준) + `render.emitted{role: reviewer, delivery: guaranteed, channel: argv}`)."""
+    """원장 해당 없음 — 설계 §9·product-gaps G-P6(reviewer 프롬프트에는 spec 항목의 id + verifier만 — 요구문 본문은 detached checkout의 artifact 경로로; 두 층 render(prefix = 규칙·angle 템플릿·attach 스킬, suffix = 대상 sha·diff 기준) + `render.emitted{role: reviewer}` — 전달 등급은 provider별, `test_reviewer_render_records_what_each_launcher_actually_carries`)."""
     rp, body, _ = rh.setup(af_bin, tmp_path, spec="# SPEC\n\n" + rh.SECRET_REQUIREMENT)
     sha, _ = rh.to_review(rp, body, rh.config(tmp_path, {}))
     emitted = rh.reviewer_renders(rp, body)
     assert len(emitted) == 2
     base = next(r["payload"]["base_oid"] for r in vh.records(rp, body) if r["type"] == "ws.allocated")
     for e in emitted:
-        assert (e["role"], e["delivery"], e["channel"]) == ("reviewer", "guaranteed", "argv")
+        assert e["role"] == "reviewer"
         text = rh.render_text(rp, e)
         assert _sha(text.encode()) == e["render_digest"]
         assert "PINEAPPLE-REQUIREMENT-TEXT" not in text
@@ -811,6 +811,71 @@ def test_reviewer_prompt_resolves_skills_against_its_own_host(af_bin: Path, tmp_
     for launch in rh.launches(rp):
         received = "".join(launch["files"].values()) + " ".join(launch["argv"])
         assert "FIXTURE-SKILL-BODY" in received and "HOST-COPY-BODY" not in received
+
+
+def _inject_block(name: str, rel: str, text: str) -> str:
+    raw = text.encode()
+    return f"<<<inject {name}/{rel} {_sha(raw)} {len(raw)}>>>\n{text}<<<end inject {name}/{rel}>>>"
+
+
+@pytest.mark.parametrize("damage", [None, "changed", "missing"])
+def test_requires_docs_are_injected_for_author_and_each_reviewer(af_bin: Path, tmp_path: Path, damage):
+    """원장 #233 — 변경(유지분: `requires_docs` → manifest `inject[]` 폐쇄를 author·각 reviewer에 주입) / #209 — 유지 — 설계 §9 `evidence.review`·§11 R14·§33.9: review 노드에 붙은 스킬의 `inject` 파일은 worker P3와 같은 `<<<inject …>>>` 블록으로 각 reviewer prefix에 바이트 그대로 들어가고 `render.emitted.skills[].bytes`가 그 합을 센다; bundle 사본 `skill-<name>.inject-<k>.md`가 pin과 다르거나 없으면 reviewer 기동 0·`blocked(bundle_invalid)`."""
+    skill = "---\nname: fixture-review-skill\n---\nFIXTURE-SKILL-BODY\n"
+    one, two = "# checklist\nCHECKLIST-ONE\n", "# arch\nARCH-RULES-TWO\n"
+    paths = rh.write_fixture(tmp_path)
+    base = "notes/fixture-review-skill/"
+    rp = sh.setup(af_bin, tmp_path, files={
+        "gate.py": rh.PASS_GATE, base + "SKILL.md": skill, base + "checklist.md": one,
+        base + "refs/arch.md": two,
+        base + "manifest.yaml": "name: fixture-review-skill\ninject: [SKILL.md, checklist.md, refs/arch.md]\n",
+    }, install_args=rh.install_args(paths))
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml", rh.profile_yaml())
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "skills:\n  - {name: fixture-review-skill, source: path, path: notes/fixture-review-skill}\n"
+             "attach:\n  core-stage1@1:\n    review: [fixture-review-skill]\n")
+    spec = sh.write(tmp_path / "spec.md", rh.SPEC)
+    body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(spec))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
+    bundle = lf.run_dir(rp.common, body["run"]) / "bundle"
+    assert (bundle / "skill-fixture-review-skill.inject-2.md").read_text() == two
+    if damage == "changed":
+        (bundle / "skill-fixture-review-skill.inject-2.md").write_text("TAMPERED\n")
+    elif damage == "missing":
+        (bundle / "skill-fixture-review-skill.inject-1.md").unlink()
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {}))
+    if damage:
+        assert rh.decision(result) == {"decision": "blocked", "reason": "bundle_invalid"}, result.stdout
+        assert rh.launches(rp) == [] and rh.reviewer_renders(rp, body) == []
+        return
+    blocks = [_inject_block("fixture-review-skill", "checklist.md", one),
+              _inject_block("fixture-review-skill", "refs/arch.md", two)]
+    emitted = rh.reviewer_renders(rp, body)
+    assert len(emitted) == 2
+    for e in emitted:
+        assert e["skills"][0]["bytes"] == len(skill.encode()) + len(one.encode()) + len(two.encode())
+        text = rh.render_text(rp, e)
+        at = [text.index(b) for b in blocks]
+        assert text.index("FIXTURE-SKILL-BODY") < at[0] < at[1]
+    for launch in rh.launches(rp):
+        received = "".join(launch["files"].values())
+        assert "CHECKLIST-ONE" in received and "ARCH-RULES-TWO" in received
+
+
+def test_reviewer_render_records_what_each_launcher_actually_carries(af_bin: Path, tmp_path: Path):
+    """원장 #209·#232 — 유지(reviewer 프롬프트의 argv·artifact·digest 일치, review 기록 스키마) — 설계 §8.3·§9 기록(2026-11-04, #102 P2): reviewer `render.emitted`의 전달 등급은 provider launcher가 실제로 나르는 방식이다 — Claude는 prefix가 `--append-system-prompt-file`(`system_append`·`argv`·`guaranteed`)이고 suffix는 요청문이 가리키는 파일(`suffix_delivery: offered`); Codex는 요청문이 두 파일을 가리킬 뿐이라 `user_message`·`requested_file_read`·`offered`/`offered`. 일률 `guaranteed`를 기록하지 않는다."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    rh.to_review(rp, body, rh.config(tmp_path, {}))
+    seen = {}
+    for e in rh.reviewer_renders(rp, body):
+        provider = e["render_ref"]["path"].split("-review-")[1].split("-")[0]
+        seen[provider] = (e["placement"], e["channel"], e["delivery"], e["suffix_delivery"])
+    assert seen == {
+        "claude": ("system_append", "argv", "guaranteed", "offered"),
+        "codex": ("user_message", "requested_file_read", "offered", "offered"),
+    }
+    assert all("--append-system-prompt-file" in launch["argv"] for launch in rh.launches(rp, "claude"))
+    assert all("--append-system-prompt-file" not in launch["argv"] for launch in rh.launches(rp, "codex"))
 
 
 def test_review_angle_attach_is_checked_against_the_pinned_profile(af_bin: Path, tmp_path: Path):

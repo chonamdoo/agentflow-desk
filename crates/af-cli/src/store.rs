@@ -139,6 +139,37 @@ impl RunDir {
         self.replace_ledger(lock, bytes)
     }
 
+    /// Walk one component at a time: NOFOLLOW on a slash-containing name
+    /// protects only its last component. Keep each verified parent fd.
+    fn subdir(&self, path: &str, create: bool) -> io::Result<OwnedFd> {
+        let parts: Vec<_> = path.split('/').collect();
+        if parts
+            .iter()
+            .any(|part| part.is_empty() || *part == "." || *part == "..")
+        {
+            return Err(io::Error::other(format!(
+                "{path}: not a plain relative path"
+            )));
+        }
+        let mut parent = self.dir.try_clone()?;
+        for part in parts {
+            if create {
+                match rustix::fs::mkdirat(&parent, part, Mode::from_raw_mode(0o700)) {
+                    Ok(()) => fsync(&parent)?,
+                    Err(rustix::io::Errno::EXIST) => {}
+                    Err(errno) => return Err(errno.into()),
+                }
+            }
+            parent = openat(&parent, part, DIR_FLAGS, Mode::empty())?;
+        }
+        Ok(parent)
+    }
+
+    /// Create `subdir` and its parents (0700), without following any symlink.
+    pub fn ensure_dir(&self, _lock: &RunLock, subdir: &str) -> io::Result<()> {
+        self.subdir(subdir, true).map(|_| ())
+    }
+
     /// Write `bytes` as `<subdir>/<name>` of the run directory (0700 dir,
     /// 0600 file; staging + fsync + rename). Never the ledger (INV-6).
     pub fn write_in(
@@ -148,11 +179,7 @@ impl RunDir {
         name: &str,
         bytes: &[u8],
     ) -> io::Result<()> {
-        match rustix::fs::mkdirat(&self.dir, subdir, Mode::from_raw_mode(0o700)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(errno) => return Err(errno.into()),
-        }
-        let sub = openat(&self.dir, subdir, DIR_FLAGS, Mode::empty())?;
+        let sub = self.subdir(subdir, true)?;
         let tmp = format!(".{name}.tmp-{}", std::process::id());
         let fd = openat(
             &sub,
@@ -177,10 +204,10 @@ impl RunDir {
     /// The bytes of `<subdir>/<name>` (`None` when absent; never follows a
     /// symlink and never reads a non-regular file).
     pub fn read_in(&self, subdir: &str, name: &str) -> io::Result<Option<Vec<u8>>> {
-        let sub = match openat(&self.dir, subdir, DIR_FLAGS, Mode::empty()) {
+        let sub = match self.subdir(subdir, false) {
             Ok(fd) => fd,
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(errno) => return Err(errno.into()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error),
         };
         let fd = match openat(
             &sub,
@@ -719,6 +746,43 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_sidecars_never_walk_an_intermediate_symlink() {
+        let root = std::env::temp_dir().join(format!("af-store-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000003";
+        let run_path = root.join("agent-flow/runs").join(run);
+        let outside = root.join("outside");
+        std::fs::create_dir_all(run_path.join("bundle")).unwrap();
+        std::fs::create_dir_all(outside.join("big")).unwrap();
+        std::fs::write(outside.join("big/SKILL.md"), b"pinned bytes\n").unwrap();
+        std::os::unix::fs::symlink(&outside, run_path.join("bundle/skills")).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+        let lock = dir.lock().unwrap();
+        assert!(dir.read_in("bundle/skills/big", "SKILL.md").is_err());
+        assert!(dir.ensure_dir(&lock, "bundle/skills/newdir").is_err());
+        assert!(!outside.join("newdir").exists());
+        assert!(
+            dir.write_in(&lock, "bundle/skills/big", "new", b"bad")
+                .is_err()
+        );
+        assert!(!outside.join("big/new").exists());
+        assert_eq!(
+            std::fs::read(outside.join("big/SKILL.md")).unwrap(),
+            b"pinned bytes\n"
+        );
+        dir.ensure_dir(&lock, "bundle/real/deep").unwrap();
+        dir.write_in(&lock, "bundle/real/deep", "good", b"ok")
+            .unwrap();
+        assert_eq!(
+            dir.read_in("bundle/real/deep", "good").unwrap(),
+            Some(b"ok".to_vec())
+        );
+        assert!(dir.ensure_dir(&lock, "bundle/new/../escape").is_err());
+        assert!(!run_path.join("bundle/new").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn a_lock_initialisation_interrupted_after_the_first_link_resumes() {

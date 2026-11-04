@@ -13,13 +13,16 @@
 //! checkout (G-P6: an agent- or person-authored string never enters the
 //! reviewer prompt).
 
-use af_core::render::{Render, skill_close, skill_open};
+use af_core::render::{Render, inject_block, skill_close, skill_open};
 
 /// One attached skill body.
 pub struct Skill<'a> {
     pub name: &'a str,
     pub sha256: &'a str,
     pub body: &'a [u8],
+    /// Manifest `inject` files beyond SKILL.md, `(path, sha256, body)` in
+    /// pin order — the same blocks as the worker P3 (§9 `evidence.review`).
+    pub inject: Vec<(&'a str, &'a str, &'a [u8])>,
 }
 
 /// What the caller read.
@@ -85,6 +88,13 @@ pub fn render(inputs: &Inputs<'_>) -> Render {
             prefix.push_str(&String::from_utf8_lossy(s.body));
             if !s.body.ends_with(b"\n") {
                 prefix.push('\n');
+            }
+            for (path, sha, body) in &s.inject {
+                // The caller checked each copy against its pin (V22).
+                prefix.push_str(&inject_block(s.name, path, sha, body).unwrap_or_else(|| {
+                    inject_block(s.name, path, sha, String::from_utf8_lossy(body).as_bytes())
+                        .expect("utf-8")
+                }));
             }
             prefix.push_str(&skill_close(s.name, s.sha256));
             prefix.push('\n');
@@ -177,6 +187,7 @@ mod tests {
                 name: "s",
                 sha256: "ab",
                 body,
+                inject: Vec::new(),
             }],
         ));
         let open = skill_open("s", "ab", body.len());

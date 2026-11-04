@@ -34,8 +34,11 @@
 //! or a final `/.` requires a directory (a regular file there is `ENOTDIR`).
 
 use std::ffi::{OsStr, OsString};
-use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
+use std::os::fd::OwnedFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -261,6 +264,7 @@ pub fn within_mounted(object: &Facts, mounted_below: &[(u64, PathBuf)]) -> bool 
         .any(|(dev, root)| object.id.0 == *dev && object.fs_path.starts_with(root))
 }
 
+#[cfg(target_os = "linux")]
 fn unescape_mountinfo(bytes: &[u8]) -> PathBuf {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
@@ -284,6 +288,7 @@ fn unescape_mountinfo(bytes: &[u8]) -> PathBuf {
     PathBuf::from(OsStr::from_bytes(&out))
 }
 
+#[cfg(target_os = "linux")]
 /// One `/proc/self/mountinfo` line: id, device, mount root, mount point.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountLine {
@@ -293,12 +298,14 @@ pub struct MountLine {
     pub point: PathBuf,
 }
 
+#[cfg(target_os = "linux")]
 fn parse_dev(field: &[u8]) -> Option<u64> {
     let text = std::str::from_utf8(field).ok()?;
     let (major, minor) = text.split_once(':')?;
     Some(libc::makedev(major.parse().ok()?, minor.parse().ok()?))
 }
 
+#[cfg(target_os = "linux")]
 /// Parse mountinfo as bytes: separators and ids are ASCII, path fields are
 /// restored as raw bytes, so a non-UTF-8 mount point elsewhere is harmless.
 pub fn parse_mountinfo(table: &[u8]) -> Vec<MountLine> {
@@ -316,14 +323,17 @@ pub fn parse_mountinfo(table: &[u8]) -> Vec<MountLine> {
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 fn read_mountinfo() -> Result<Vec<MountLine>, String> {
     let table = std::fs::read("/proc/self/mountinfo")
         .map_err(|error| format!("/proc/self/mountinfo: {error}"))?;
     Ok(parse_mountinfo(&table))
 }
 
+#[cfg(target_os = "linux")]
 const DELETED_SUFFIX: &[u8] = b" (deleted)";
 
+#[cfg(target_os = "linux")]
 fn metadata_of(fd: BorrowedFd<'_>) -> Result<std::fs::Metadata, String> {
     let raw = fd.as_raw_fd();
     let owned = fd
@@ -334,6 +344,7 @@ fn metadata_of(fd: BorrowedFd<'_>) -> Result<std::fs::Metadata, String> {
         .map_err(|error| format!("fd {raw}: {error}"))
 }
 
+#[cfg(target_os = "linux")]
 fn open_path(path: &Path, flags: libc::c_int) -> Result<OwnedFd, String> {
     std::fs::OpenOptions::new()
         .read(true)
@@ -343,6 +354,7 @@ fn open_path(path: &Path, flags: libc::c_int) -> Result<OwnedFd, String> {
         .map_err(|error| format!("{}: {error}", path.display()))
 }
 
+#[cfg(target_os = "linux")]
 /// Deleted means `nlink == 0`, or a ` (deleted)` mark that the name does not
 /// back: a directory really named `… (deleted)` reopens to the same object.
 fn is_deleted(shown: &Path, meta: &std::fs::Metadata) -> bool {
@@ -357,6 +369,7 @@ fn is_deleted(shown: &Path, meta: &std::fs::Metadata) -> bool {
         .unwrap_or(true)
 }
 
+#[cfg(target_os = "linux")]
 /// Facts of an open descriptor, read now.
 pub fn facts_of(fd: BorrowedFd<'_>, mounts: &[MountLine]) -> Result<Facts, String> {
     let raw = fd.as_raw_fd();
@@ -396,15 +409,18 @@ pub fn facts_of(fd: BorrowedFd<'_>, mounts: &[MountLine]) -> Result<Facts, Strin
     })
 }
 
+#[cfg(target_os = "linux")]
 /// Facts of the object at a symlink-free path, read now.
 fn facts_at(path: &Path, mounts: &[MountLine]) -> Result<Facts, String> {
     let fd = open_path(path, libc::O_NOFOLLOW)?;
     facts_of(std::os::fd::AsFd::as_fd(&fd), mounts)
 }
 
+#[cfg(target_os = "linux")]
 /// Bound on `..` steps (deeper than any real hierarchy).
 const MAX_ANCESTORS: usize = 4096;
 
+#[cfg(target_os = "linux")]
 /// Walk `..` from the descriptor (from the parent path for a non-directory)
 /// to `/`, crossing mount boundaries as the kernel does.
 fn namespace_ancestors(fd: BorrowedFd<'_>, facts: &Facts) -> Result<Vec<ObjectId>, String> {
@@ -436,6 +452,7 @@ fn namespace_ancestors(fd: BorrowedFd<'_>, facts: &Facts) -> Result<Vec<ObjectId
     Err(format!("{}: too many ancestors", facts.shown.display()))
 }
 
+#[cfg(target_os = "linux")]
 fn root_of(fd: &OwnedFd, mounts: &[MountLine]) -> Result<Root, Conflict> {
     let borrowed = std::os::fd::AsFd::as_fd(fd);
     let facts = facts_of(borrowed, mounts)
@@ -479,6 +496,7 @@ fn unresolvable(name: &Path, why: String) -> Conflict {
     conflict(name, name, Path::new(""), Reason::Unresolvable(why))
 }
 
+#[cfg(target_os = "linux")]
 fn check_name(name: &Path, writable: &[Root], mounts: &[MountLine]) -> Result<(), Conflict> {
     let resolution = resolve(name).map_err(|why| unresolvable(name, why))?;
     let mut walked = Vec::with_capacity(resolution.walked.len() + 1);
@@ -522,6 +540,7 @@ fn check_name(name: &Path, writable: &[Root], mounts: &[MountLine]) -> Result<()
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 /// Refuse when a host configuration name under a protected parent cannot be
 /// shown separate from the writable set (see the module documentation).
 /// `writable` are the descriptors of every write rule actually granted.
@@ -539,6 +558,60 @@ pub fn check(parents: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> 
     Ok(())
 }
 
+/// The real path a descriptor names now (`F_GETPATH`).
+#[cfg(target_os = "macos")]
+fn fd_path(fd: &OwnedFd) -> Result<PathBuf, String> {
+    use std::os::fd::AsRawFd as _;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize + 1];
+    // SAFETY: F_GETPATH writes a NUL-terminated path of at most PATH_MAX bytes.
+    let rc = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+    if rc < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    Ok(PathBuf::from(OsStr::from_bytes(&buf[..end])))
+}
+
+/// macOS (§32.x feat/1b-darwin-port, Seatbelt): writes into a protected
+/// host configuration name are denied by the profile itself (its last
+/// rules), so the only launch that cannot be kept safe is a writable root
+/// that lies beneath a protected name — the denial would cut the run's own
+/// write set. That is refused before anything runs (`ContainsWritable`).
+#[cfg(target_os = "macos")]
+pub fn check(parents: &[PathBuf], writable: &[OwnedFd]) -> Result<(), Conflict> {
+    let mut roots = Vec::with_capacity(writable.len());
+    for fd in writable {
+        let path = fd_path(fd).map_err(|why| unresolvable(Path::new("<writable root>"), why))?;
+        roots.push(std::fs::canonicalize(&path).unwrap_or(path));
+    }
+    for parent in parents {
+        let base = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.clone());
+        for name in HOST_CONFIG_NAMES {
+            let named = base.join(name);
+            let target = std::fs::canonicalize(&named).ok();
+            for protected in std::iter::once(&named).chain(target.as_ref()) {
+                if let Some(root) = roots.iter().find(|root| root.starts_with(protected)) {
+                    return Err(conflict(&named, protected, root, Reason::ContainsWritable));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// No separation check on this system: it refuses, so nothing is launched
+/// without one.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn check(parents: &[PathBuf], _writable: &[OwnedFd]) -> Result<(), Conflict> {
+    match parents.first() {
+        None => Ok(()),
+        Some(parent) => Err(unresolvable(
+            parent,
+            "the host configuration separation check is not available on this system".into(),
+        )),
+    }
+}
+
 /// Candidates that may launch: none without a backend, and none whose
 /// protected names conflict with the writable set.
 pub fn launchable_checked<T>(
@@ -551,6 +624,7 @@ pub fn launchable_checked<T>(
         .collect()
 }
 
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
     use super::*;

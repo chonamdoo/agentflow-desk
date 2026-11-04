@@ -130,6 +130,7 @@ def test_render_golden_corpus_is_byte_stable(af_bin: Path, tmp_path: Path, case:
     for token in (None, "0" * 64):
         empty = run.render(token)
         assert empty.returncode == 0 and empty.stdout == ""
+        assert empty.stderr == "render withheld: a current attempt token is required\n"
 
 
 def _gate(*args: str) -> subprocess.CompletedProcess[str]:
@@ -490,13 +491,15 @@ def test_a_render_over_the_host_context_limit_is_submitted_as_suffix_plus_pointe
     rp = sh.setup(af_bin, tmp_path)
     skill = rp.leader / ".agent-flow" / "local-skills" / "big"
     skill.mkdir(parents=True)
-    (skill / "SKILL.md").write_text("# big\n" + "Rule text that makes the skill long. " * 340 + "\n", encoding="utf-8")
+    # Inline-sized (§32.x `feat/1b-skill-index`: ≤ 4096 B stays in P3); the long SPEC makes the rest.
+    (skill / "SKILL.md").write_text("# big\n" + "Rule text that makes the skill long. " * 100 + "\n", encoding="utf-8")
     sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
              "skills:\n  - name: big\n    source: path\n    path: .agent-flow/local-skills/big\n"
              "attach:\n  core-stage1@1:\n    work: [big]\n")
-    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    spec = "# SPEC\n\n" + "".join(f"- S{i}: {'w' * 700} (verify: test test_s{i})\n" for i in range(1, 9))
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, spec)))
     run, ws = body["run"], sh.ws_of(body)
-    sh.to_work(rp, run, ws=ws)
+    sh.to_work(rp, run, sh.plan_body([f"S{i}" for i in range(1, 9)]), ws=ws)
     plain = sh.af(rp, "continue", "--run", run, cwd=ws)
     owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
     assert owner.returncode == 0, owner.stderr

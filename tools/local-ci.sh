@@ -9,8 +9,8 @@
 #   Linux:  rust cargo-deny build-linux-x64 build-linux-arm64
 #           landlock pytest install-smoke v1-roundtrip install-smoke-npm
 #   macOS:  rust cargo-deny build-darwin-arm64
-#   Optional: darwin-check (the current workflow allows the unported Mac job
-#             to fail; request this check explicitly when changing that port).
+#   Optional: darwin-check (cross-compilation checks the port's types;
+#             runtime/sandbox acceptance runs on the user's Mac last).
 #
 # Each job is pass, fail, partial (every step that ran passed, one could not
 # run here) or not run — with the reason: a tool this machine lacks is never

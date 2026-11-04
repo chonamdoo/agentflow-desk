@@ -683,11 +683,18 @@ fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (St
         entry_dir: fd,
         rel: format!("worktrees/{entry}/index.lock"),
         display,
-        dev: st.st_dev,
+        dev: dev_id(st.st_dev),
         ino: st.st_ino,
         mtime,
         age,
     }))
+}
+
+/// `st_dev` as an identity value (`u64` on Linux, `i32` on macOS — §32.x
+/// feat/1b-darwin-port; only ever compared for equality).
+#[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+fn dev_id(dev: rustix::fs::Dev) -> u64 {
+    dev as u64
 }
 
 impl StaleLock {
@@ -699,7 +706,9 @@ impl StaleLock {
             Err(rustix::io::Errno::NOENT) => return Ok(()),
             Err(e) => return Err((format!("{}: {e}", self.display.display()), 1)),
             Ok(st)
-                if st.st_dev != self.dev || st.st_ino != self.ino || st.st_mtime != self.mtime =>
+                if dev_id(st.st_dev) != self.dev
+                    || st.st_ino != self.ino
+                    || st.st_mtime != self.mtime =>
             {
                 return Err((
                     format!(
@@ -1913,6 +1922,7 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
             "retention": retention(&w.common, &w.leader, &view.run, records, silent),
         }),
     };
+    row["skills_read"] = skills_read(records);
     row["elapsed"] = project::elapsed(records);
     row["kit_version"] = json!({"running": VERSION, "pinned": pinned_kit(records)});
     if view.claim && !view.active {
@@ -2546,4 +2556,54 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
     }
     Ok((line(&body), 0))
+}
+
+/// §32.x `feat/1b-skill-index`: for the latest worker render of an index
+/// node, each skill's SKILL.md read as observed — `full`, `partial` or
+/// `unobserved` (no host read report; not "unread"). Display only: never a
+/// completion proof or a `next()` input (#181). `null` without such a render.
+fn skills_read(records: &[af_core::ledger::Record]) -> Value {
+    let Some((invocation, attempt, names)) = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) if e.role == af_core::record::RenderRole::Worker => Some((
+            e.invocation.clone(),
+            e.attempt,
+            e.skills
+                .iter()
+                .filter(|s| s.form.as_deref() == Some("index"))
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>(),
+        )),
+        _ => None,
+    }) else {
+        return Value::Null;
+    };
+    if names.is_empty() {
+        return Value::Null;
+    }
+    let mut out = Map::new();
+    for name in names {
+        let seen: Vec<_> = records
+            .iter()
+            .filter_map(|r| match &r.payload {
+                Payload::SkillRead(x)
+                    if x.invocation == invocation
+                        && x.attempt == attempt
+                        && x.skill == name
+                        && x.file == "SKILL.md" =>
+                {
+                    Some(x.coverage)
+                }
+                _ => None,
+            })
+            .collect();
+        let state = if seen.contains(&af_core::record::ReadCoverage::Full) {
+            "full"
+        } else if seen.is_empty() {
+            "unobserved"
+        } else {
+            "partial"
+        };
+        out.insert(name, json!(state));
+    }
+    Value::Object(out)
 }
