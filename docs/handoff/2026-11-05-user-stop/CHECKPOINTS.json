@@ -7,7 +7,7 @@
   "unaccepted_N1_candidate": "4834974723ca4e5005a903f16ba7e9100a085852",
   "N1_active_code_merged": false,
   "reason": "Latest Opus recheck still has MEDIUM R1 and R2 before connection; preceding user security constraint retained. Full work preserved as inactive patch and Git refs instead of enabling unaccepted entry/relay code.",
-  "N1_patch_sha256": "b1cdbae0d169fd9a5882f461b9bc7b2ef87379b790111424bf0293d35df55ceb",
+  "N1_patch_sha256": "155ea687bb099c624968cdb905ada82972334b4b3ca51bdd61c0180a151e430e",
   "preserved_evidence": {
     "reviews/opus55-managed-n1-primitives.json": {
       "sha256": "dca8decc57d43ff8e8ea3d149fdf0813a427a2953f72134eb7e9c13b0546a195",
@@ -61,5 +61,7 @@
   "remote_code_push": false,
   "deployment": false,
   "mac_test": "notrun; userlast; no automatic continuation",
-  "retention_gap": "Original managed RED pytest94 fixtures removed by default pytest keep3 during later97; original logs/JUnit/source/binary preserved, partial archive retained. Fresh retained rerun had not been completed before user stop. Do not report lost fixtures as fully preserved."
+  "retention_gap": "Original managed RED pytest94 fixtures removed by default pytest keep3 during later97; original logs/JUnit/source/binary preserved, partial archive retained. Fresh retained rerun had not been completed before user stop. Do not report lost fixtures as fully preserved.",
+  "N1_patch_base": "299dcbd68ed52b75778ebc0f13c10898cf9a9901",
+  "N1_patch_scope": "N1-only change from common ancestor299dcbd to4834974; does not reverse accepted T13. Prefer isolated Git merge of candidate into currentmain to combine safely. Do not apply automatically."
 }

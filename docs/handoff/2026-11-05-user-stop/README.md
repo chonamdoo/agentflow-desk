@@ -9,7 +9,7 @@
 - 검증된 실행 코드 기준: local main `62d3f0c2cc4253971ad14637da62b584a40222ec`.
 - 원격 main 기록: `76653a015ca33abbc706f0d6d2e417d46ed17531`. 이번 정리에서 코드 push·PR·배포를 하지 않는다.
 - 미수용 N1 후보: `4834974723ca4e5005a903f16ba7e9100a085852`. 최신 Opus 검토에서 남은 지적이 있어 실행 코드로 main에 합치지 않는다. 이는 사용자의 앞선 보안 제약을 유지하기 위한 처분이다.
-- 대신 **N1 전체 차이를 비활성 패치** [N1_UNMERGED_4834974.patch](N1_UNMERGED_4834974.patch)로 이 기록과 함께 main에 커밋·병합한다. 원래 N1 브랜치·중간 커밋·고장 변형 브랜치도 보존한다. 패치 저장은 기능 활성화나 보안 수용을 뜻하지 않는다.
+- 대신 **공통 조상 `299dcbd` → N1 `4834974` 차이를 비활성 패치** [N1_UNMERGED_4834974.patch](N1_UNMERGED_4834974.patch)로 이 기록과 함께 main에 커밋·병합한다. 원래 N1 브랜치·중간 커밋·고장 변형 브랜치도 보존한다. 패치 저장은 기능 활성화나 보안 수용을 뜻하지 않는다. 현재 main에만 있는 검증된 T13 변경을 되돌리는 tree 전환 패치가 아니며, 재개할 때는 별도 worktree에서 Git merge로 두 계보를 결합해야 한다.
 - [CHECKPOINTS.json](CHECKPOINTS.json)에 패치 SHA-256, 증거 파일 해시, 범위와 중단 상태를 기록했다. [LOCAL_REFS.txt](LOCAL_REFS.txt)는 보존 시점 로컬 ref 목록이다. 고장 변형은 의도적으로 잘못 만든 시험 자료이며 실행 코드에 합치지 않는다.
 - 원본 `/workspace/agentFlow`의 `2acf052623a0bf4988af75b94a6ea9d268c0a7a7`과 기존 수정 6개 파일은 그대로 보존했다. Stage C 동결 `4cb0eb9985d099eadcead62c6ab3f11fea13560c`도 변경하지 않았다.
 
@@ -115,3 +115,7 @@ Opus 5.5의 source `4834974` 재검토는 **조건부이며 CLI 연결 전 요�
 - 중단 당시 새 managed CLI/ledger 연결·실제 취소/완전 종료·handoff/collect 통합·DAG/병렬·다중 CLI·registry/full-feature·앱 비교·전체 CI/패키징·Mac 수용은 완료하지 않았다. 기록·문서·library 검증 완료를 전체 개발 완료로 표시하지 않는다.
 
 **상태: 사용자 요청으로 중단. 추가 개발·검토·시험·자동 재개·원격 코드 발행·배포 없음.**
+
+## Claude 인계
+
+[CLAUDE_HANDOFF.md](CLAUDE_HANDOFF.md)에 읽을 순서·분기/병합 방법·재현 자료·환경 제약을 정리했다. [START_PROMPT_KO.txt](START_PROMPT_KO.txt)는 사용자가 새 Claude 세션에서 재개를 지시할 때 붙여 넣을 요청문이다. 준비가 자동 재개나 Claude 실행을 뜻하지 않는다. 인증 정보는 인계하지 않는다.
