@@ -1453,7 +1453,7 @@ fn emit_render(
         })
         .collect();
     // §32.x `feat/1b-skill-index`: an index node's skills are named, not
-    // carried — `form: index`, and the inline budget does not count them.
+    // carried — `form: index`; the §11 budget still counts their pinned bytes.
     let index_node = bundle
         .as_ref()
         .and_then(|b| b.skills_form.get(&inv_path))
@@ -1464,11 +1464,7 @@ fn emit_render(
             s["form"] = json!("index");
         }
     }
-    let used: u64 = if index_node {
-        0
-    } else {
-        skills.iter().filter_map(|s| s["bytes"].as_u64()).sum()
-    };
+    let used: u64 = skills.iter().filter_map(|s| s["bytes"].as_u64()).sum();
     let per_node_max = 128 * 1024;
     let rel = format!("runs/{run}/render/{name}");
     let mut payload = json!({

@@ -90,7 +90,8 @@ def test_a_node_over_the_inline_bound_renders_an_index_of_its_pinned_skill_direc
     assert "read big/SKILL.md big/rules.md" in context
     assert (base / "big" / "SKILL.md").read_text() == body
     emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
-    assert emitted["skills"][0]["form"] == "index" and emitted["budget"]["used"] == 0
+    assert emitted["skills"][0]["form"] == "index"
+    assert emitted["budget"]["used"] == len(body.encode()) + len(rules.encode())
     (tree / "references" / "guide.md").write_text("tampered\n", encoding="utf-8")
     result = sh.af(rp, "continue", "--run", run, cwd=ws)
     assert sh.report(result)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}

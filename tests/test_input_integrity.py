@@ -341,9 +341,11 @@ def test_start_warns_when_a_node_render_cannot_fit_the_claude_hook_limit(af_bin:
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
     assert "W-HOOK" not in [b["code"] for b in body["banners"]], body["banners"]
     sh.af(rp, "abort", "--run", body["run"])
-    _skill_dir(rp, "big", "# big\n" + "line of rules\n" * 900)
+    # An inline-sized skill (≤ 4096 B, §32.x `feat/1b-skill-index`) and a long SPEC.
+    _skill_dir(rp, "big", "# big\n" + "line of rules\n" * 280)
     _declare(rp, ["big"], ["big"])
-    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    spec = "# SPEC\n\n" + "".join(f"- S{i}: {'w' * 700} (verify: test test_s{i})\n" for i in range(1, 9))
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, spec)))
     found = [b for b in body["banners"] if b["code"] == "W-HOOK"]
     assert len(found) == 1 and "10000 B" in found[0]["text"] and "nothing is blocked" in found[0]["text"]
     assert sh.one(rp, body["run"], "bundle.pinned")["skills_placements"]["work"][0][0] == "big"
