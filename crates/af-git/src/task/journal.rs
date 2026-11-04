@@ -301,7 +301,7 @@ impl Journal {
         }
         Ok(())
     }
-    fn check_allocation(&self, intent: &Intent, allocation: &Allocation) -> io::Result<()> {
+    fn check_allocation_binding(&self, intent: &Intent, allocation: &Allocation) -> io::Result<()> {
         self.check_intent(intent)?;
         let request = &intent.request;
         if allocation.path != request.parent.join(&request.name)
@@ -312,6 +312,10 @@ impl Journal {
         {
             return Err(invalid("prepared allocation differs from its intent"));
         }
+        Ok(())
+    }
+    fn check_allocation(&self, intent: &Intent, allocation: &Allocation) -> io::Result<()> {
+        self.check_allocation_binding(intent, allocation)?;
         let root = Dir::open(&allocation.path)?;
         let git = root.child(".git".as_ref())?;
         let objects = git.child("objects".as_ref())?;
@@ -326,7 +330,7 @@ impl Journal {
         objects.verify()?;
         Ok(())
     }
-    fn prepared(&self, intent: &Intent) -> io::Result<Option<Prepared>> {
+    fn recorded_prepared(&self, intent: &Intent) -> io::Result<Option<Prepared>> {
         self.check_intent(intent)?;
         let Some(bytes) = self.read("prepared.json")? else {
             return Ok(None);
@@ -336,8 +340,32 @@ impl Journal {
         if prepared.schema != 1 || &prepared.intent != intent {
             return Err(invalid("unsupported or conflicting allocation preparation"));
         }
-        self.check_allocation(intent, &prepared.allocation)?;
+        self.check_allocation_binding(intent, &prepared.allocation)?;
         Ok(Some(prepared))
+    }
+    fn prepared(&self, intent: &Intent) -> io::Result<Option<Prepared>> {
+        let prepared = self.recorded_prepared(intent)?;
+        if let Some(value) = &prepared {
+            self.check_allocation(intent, &value.allocation)?;
+        }
+        Ok(prepared)
+    }
+    /// Observe the published, immutable allocation identity without opening
+    /// worker-mutable root/Git/objects. This grants no adoption, launch, stop
+    /// proof or collection permission. External anchors/records must validate.
+    pub fn registered_allocation(&self, intent: &Intent) -> io::Result<Option<Allocation>> {
+        let prepared = self.recorded_prepared(intent)?;
+        let manifest = self.read("manifest.json")?;
+        match (prepared, manifest) {
+            (_, None) => Ok(None),
+            (Some(prepared), Some(bytes)) if bytes == encode(&prepared)? => {
+                if self.read("prepared.json")?.as_deref() != Some(bytes.as_slice()) {
+                    return Err(invalid("manifest and preparation bytes differ"));
+                }
+                Ok(Some(prepared.allocation))
+            }
+            _ => Err(invalid("manifest has no matching immutable preparation")),
+        }
     }
     pub fn prepare(&self, git: &Git, intent: &Intent) -> io::Result<Preparation> {
         if let Some(prepared) = self.prepared(intent)? {
@@ -396,7 +424,14 @@ impl Journal {
         intent: &Intent,
         allocation: &Allocation,
     ) -> io::Result<Option<LaunchOwner>> {
-        let prepared = self.launch_prepared(intent, allocation)?;
+        if self.registered_allocation(intent)?.as_ref() != Some(allocation) {
+            return Err(invalid("launch owner has no matching published allocation"));
+        }
+        let prepared = Prepared {
+            schema: 1,
+            intent: intent.clone(),
+            allocation: allocation.clone(),
+        };
         let Some(bytes) = self.read("launch.json")? else {
             return Ok(None);
         };

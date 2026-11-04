@@ -398,6 +398,58 @@ fn immutable_launch_owner_survives_a_live_workers_private_git_replacement() {
         .unwrap();
         assert_eq!(outcome.exit_code, Some(0), "{outcome:?}");
     });
+    let expected = expected.into_inner().unwrap().unwrap();
+    let launch_bytes = fs::read(root.join("journal/launch.json")).unwrap();
+    assert_eq!(
+        journal.registered_allocation(&intent).unwrap(),
+        Some(allocation.clone())
+    );
+    assert!(
+        journal.manifest(&intent).is_err(),
+        "prelaunch Git identity checks remain strict"
+    );
+    assert!(
+        journal
+            .claim_launch(&intent, &allocation, expected.clone())
+            .is_err(),
+        "diagnostic owner is never a relaunch permit"
+    );
+    fs::rename(&allocation.path, root.join("preserved-worker-root")).unwrap();
+    fs::create_dir(&allocation.path).unwrap();
+    assert_eq!(
+        journal.launch_owner(&intent, &allocation).unwrap(),
+        Some(expected.clone()),
+        "a replaced worker root cannot erase its original owner"
+    );
+    assert!(journal.manifest(&intent).is_err());
+    assert_eq!(
+        fs::read(root.join("journal/launch.json")).unwrap(),
+        launch_bytes,
+        "diagnostics never rewrite ownership"
+    );
+    let prepared = root.join("journal/prepared.json");
+    let preparation_bytes = fs::read(&prepared).unwrap();
+    fs::write(&prepared, b"{broken").unwrap();
+    assert!(journal.registered_allocation(&intent).is_err());
+    assert!(
+        journal.launch_owner(&intent, &allocation).is_err(),
+        "external corruption must still refuse"
+    );
+    fs::write(&prepared, &preparation_bytes).unwrap();
+    fs::rename(
+        root.join("source/.git"),
+        root.join("source/preserved-common"),
+    )
+    .unwrap();
+    fs::create_dir(root.join("source/.git")).unwrap();
+    assert!(
+        journal.launch_owner(&intent, &allocation).is_err(),
+        "external controller anchor replacement must refuse"
+    );
+    assert_eq!(
+        fs::read(root.join("journal/launch.json")).unwrap(),
+        launch_bytes
+    );
     drop(journal);
     fs::remove_dir_all(root).unwrap();
 }
