@@ -15,6 +15,33 @@ fn managed_worker_profile_child() {
         return;
     }
     assert!(std::env::var_os("AF_CONTROLLER_ENV_CANARY").is_none());
+    if let Ok(targets) = std::env::var("AF_WORKER_METADATA_PROBE") {
+        // U1: metadata operations on controller-owned paths, from inside the
+        // worker. Each result is raw rc/errno; the parent observes the effect.
+        for target in targets.split('\n') {
+            let (label, path) = target.split_once('=').unwrap();
+            let c = std::ffi::CString::new(path).unwrap();
+            let last = |rc: libc::c_int| {
+                if rc == 0 {
+                    0
+                } else {
+                    std::io::Error::last_os_error().raw_os_error().unwrap()
+                }
+            };
+            let chmod = last(unsafe { libc::chmod(c.as_ptr(), 0) });
+            let utimes =
+                last(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), 0) });
+            let name = c"user.af_u1_probe";
+            let setxattr = last(unsafe {
+                libc::setxattr(c.as_ptr(), name.as_ptr(), c"1".as_ptr().cast(), 1, 0)
+            });
+            let chown = last(unsafe { libc::chown(c.as_ptr(), 54321, u32::MAX) });
+            println!(
+                "METADATA_PROBE {label} chmod_errno={chmod} utimes_errno={utimes} setxattr_errno={setxattr} chown_errno={chown}"
+            );
+        }
+        return;
+    }
     if let Ok(pid) = std::env::var("AF_WORKER_SIGNAL_SENTINEL_PID") {
         let pid: libc::pid_t = pid.parse().unwrap();
         assert!(pid > 1);
@@ -490,5 +517,119 @@ fn managed_worker_signal_scope_matches_the_actual_backend() {
     }
     println!("ACTUAL_MANAGED_SIGNAL_SCOPE backend={backend:?}: {helper_line}");
     drop(sentinel);
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+#[ignore = "requires actual OS sandbox backend; measures metadata reach on disposable fixture paths (U1)"]
+fn managed_worker_metadata_reach_on_controller_paths_is_measured() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let backend = af_sandbox::probe();
+    assert!(backend.is_available());
+    let root = std::env::temp_dir().join(format!("af-managed-metadata-os-{}", std::process::id()));
+    assert!(!root.exists());
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let paths = signal_paths(&root);
+    for path in [&paths.checkout, &paths.provider_home, &paths.scratch]
+        .into_iter()
+        .chain(paths.protection.roots().iter())
+    {
+        fs::create_dir_all(path).unwrap();
+    }
+    let journal = paths.protection.allocation_journal.clone();
+    let record = journal.join("intent.json");
+    fs::write(&record, b"{}").unwrap();
+    let common = paths.protection.controller_common.clone();
+    // Records first: a directory chmod would otherwise confound later lookups.
+    let targets = [
+        ("record", record.clone()),
+        ("controller_common", common.clone()),
+        ("journal", journal.clone()),
+    ];
+    let before: Vec<_> = targets
+        .iter()
+        .map(|(_, p)| {
+            let m = fs::symlink_metadata(p).unwrap();
+            (m.mode() & 0o7777, m.uid(), m.mtime_nsec(), m.mtime())
+        })
+        .collect();
+    let mut profile =
+        af_sandbox::managed_worker_profile(&paths, &af_sandbox::system_view()).unwrap();
+    let spec = targets
+        .iter()
+        .map(|(l, p)| format!("{l}={}", p.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    profile.env.extend([
+        ("AF_WORKER_PROFILE_CHILD".into(), "1".into()),
+        ("AF_WORKER_METADATA_PROBE".into(), spec),
+    ]);
+    let out = af_sandbox::execute_admitted(
+        backend,
+        &profile,
+        &[],
+        &[
+            paths.input_files[0].clone().into_os_string(),
+            "--exact".into(),
+            "managed_worker_profile_child".into(),
+            "--nocapture".into(),
+        ],
+        Limits {
+            timeout: Duration::from_secs(10),
+            grace: Duration::from_secs(1),
+            output_limit: 8192,
+        },
+        &mut |identity| {
+            identity.boot_epoch.require_current()?;
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    // Independent observation by the parent, then restoration; containers
+    // first, so a worker-made mode 000 directory cannot hide its records.
+    for ((label, path), (mode, uid, nsec, sec)) in targets.iter().zip(&before).rev() {
+        let m = fs::symlink_metadata(path).unwrap();
+        let mut xattr = [0u8; 8];
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        let got = unsafe {
+            libc::getxattr(
+                c.as_ptr(),
+                c"user.af_u1_probe".as_ptr(),
+                xattr.as_mut_ptr().cast(),
+                8,
+            )
+        };
+        let line = text
+            .lines()
+            .find_map(|l| {
+                l.find(&format!("METADATA_PROBE {label} "))
+                    .map(|at| &l[at..])
+            })
+            .expect("probe line");
+        println!(
+            "U1 backend={backend:?} {line} parent_mode_before={mode:o} parent_mode_after={:o} uid_before={uid} uid_after={} mtime_changed={} xattr_present={}",
+            m.mode() & 0o7777,
+            m.uid(),
+            (m.mtime(), m.mtime_nsec()) != (*sec, *nsec),
+            got > 0
+        );
+        // Consistency of the two observers, and the shape property R1 relies
+        // on: the worker cannot make a controller path foreign-owned.
+        assert_eq!(
+            line.contains("chmod_errno=0 "),
+            m.mode() & 0o7777 == 0 && *mode != 0,
+            "{line}"
+        );
+        assert_eq!(m.uid(), *uid, "worker changed the owner of {label}: {line}");
+        assert!(!line.contains("chown_errno=0"), "{line}");
+        fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+        if got > 0 {
+            unsafe { libc::removexattr(c.as_ptr(), c"user.af_u1_probe".as_ptr()) };
+        }
+    }
     fs::remove_dir_all(&root).unwrap();
 }

@@ -651,7 +651,13 @@ fn spawn_admitted(
             }
             // A failed chdir/setsid occurs before the handshake writes its PID.
             // EOF is a symptom; preserve the actual child-side spawn error.
+            // The inverse: the parent refused before the callback (identity,
+            // interrupt) and closed the gate, so the child's ECANCELED is
+            // only the symptom of that refusal (R3).
             return match spawned {
+                Err(child) if child.raw_os_error() == Some(libc::ECANCELED) => {
+                    Err(SpawnFailure::Admission(error))
+                }
                 Err(error) => Err(SpawnFailure::Spawn(error)),
                 Ok(_) => Err(SpawnFailure::Admission(error)),
             };

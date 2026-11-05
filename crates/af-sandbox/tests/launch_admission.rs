@@ -279,3 +279,59 @@ fn admission_refusal_is_distinct_from_a_spawn_errno() {
         "{outcome:?}"
     );
 }
+
+/// R3: a supervisor refusal before the callback (here an interrupt) reports
+/// its own reason, not the child's ECANCELED symptom. Runs in a re-executed
+/// helper so the raised SIGINT and installed handlers stay out of this process.
+#[test]
+fn pre_callback_supervisor_refusal_reports_its_reason_not_ecanceled() {
+    if let Some(dir) = std::env::var_os("AF_R3_HELPER_DIR") {
+        let dir = PathBuf::from(dir);
+        supervise::interrupt_handlers(true);
+        unsafe { libc::raise(libc::SIGINT) };
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(&dir)
+            .args(["-c", "touch must-not-execute"]);
+        let mut called = false;
+        let result = supervise::run_admitted(command, limits(), || Ok(()), &mut |_| {
+            called = true;
+            Ok(())
+        });
+        println!(
+            "R3 called={called} marker={} result={:?}",
+            dir.join("must-not-execute").exists(),
+            result
+                .as_ref()
+                .map(|o| o.spawn_errno)
+                .map_err(|e| e.raw_os_error())
+        );
+        return;
+    }
+    let _serial = SERIAL.lock().unwrap();
+    let f = Fixture::new();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "pre_callback_supervisor_refusal_reports_its_reason_not_ecanceled",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("AF_R3_HELPER_DIR", &f.0)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let line = text
+        .lines()
+        .find_map(|l| l.find("R3 called=").map(|at| &l[at..]))
+        .unwrap_or_else(|| panic!("{text}{}", String::from_utf8_lossy(&out.stderr)));
+    assert!(!f.0.join("must-not-execute").exists(), "{line}");
+    assert_eq!(
+        line,
+        format!(
+            "R3 called=false marker=false result=Err(Some({}))",
+            libc::EINTR
+        ),
+        "parent refusal reason must win over the child's ECANCELED"
+    );
+}

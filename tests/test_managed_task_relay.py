@@ -302,3 +302,27 @@ def test_fd_exhaustion_during_registration_lookup_never_relays(af_bin: Path, tmp
     assert outcomes[-1][1] == 2, "ample fds: registered checkout refuses"
     assert outcomes[-1][4], "ample fds: ordinary control really relays its own payload"
     assert ih.tree_state(journal) == before
+
+
+def test_forged_path_only_record_refuses_its_subtree_without_relay(af_bin: Path, tmp_path: Path):
+    """R4 (§7.2 decision): a same-uid, schema-valid record whose request.parent
+    names an ordinary subdirectory anchors by path. Its subtree refuses (hook:
+    no judgement); nothing relays, and the repository root keeps ordinary
+    dispatch."""
+    home, controller, checkout = _fixture(af_bin, tmp_path)
+    sub = checkout / "sub"
+    (sub / "x").mkdir(parents=True)
+    forged = sub / ".af-managed-task"
+    forged.mkdir()
+    fake_id = {"dev": 1, "ino": 1}
+    request = {"common": str(controller / ".git"), "parent": str(sub), "name": "checkout", "generation": 1,
+               "base": "0" * 40, "branch": "refs/heads/af/run/task/head", "limits": {"bytes": 1, "files": 1}}
+    _json(forged / "intent.json", {"schema": 1, "request": request, "controller": fake_id, "parent": fake_id, "journal": fake_id})
+    status = ih.run(af_bin, "status", cwd=sub / "x", home=home)
+    assert not (sub / "x" / "status").exists() and not (checkout / "status").exists(), "forged subtree relayed"
+    assert status.returncode == 2 and "managed_task_workspace" in status.stderr, status.stderr
+    hook = ih.run(af_bin, "hook", "pre-tool-use", cwd=sub / "x", home=home, stdin="{}")
+    assert hook.returncode == 0 and "no judgement made" in hook.stderr, (hook.returncode, hook.stderr)
+    assert not (sub / "x" / "status").exists()
+    root = ih.run(af_bin, "status", cwd=checkout, home=home)
+    assert root.returncode == 0 and (checkout / "status").is_file(), "repository root keeps ordinary dispatch"
