@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -558,37 +559,50 @@ pub fn managed_cwd(cwd: &Path) -> io::Result<Option<ManagedCwd>> {
             continue;
         };
         let journal_path = parent_path.join(MANAGED_JOURNAL);
-        match std::fs::symlink_metadata(&journal_path) {
+        let entry = match std::fs::symlink_metadata(&journal_path) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error),
-            Ok(_) => {}
-        }
-        // An ordinary entry with this name is not authority. Establish an
-        // external identity/path anchor before damage can close dispatch.
-        let (Ok(parent), Ok(journal)) = (Dir::open(parent_path), Dir::open(&journal_path)) else {
+            Ok(entry) => entry,
+        };
+        // An ordinary entry with this name is not authority. The *shape* of a
+        // registration (self-owned real directories, as the writer creates
+        // them) is decided from metadata; once the shape matches, a failure to
+        // observe it is uncertainty, never absence (§7.2, R1).
+        let me = rustix::process::getuid().as_raw();
+        if !entry.file_type().is_dir()
+            || entry.uid() != me
+            || std::fs::symlink_metadata(parent_path)?.uid() != me
+        {
             continue;
+        }
+        let (parent, journal) = match (Dir::open(parent_path), Dir::open(&journal_path)) {
+            (Ok(parent), Ok(journal)) => (parent, journal),
+            (Err(error), _) | (_, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                continue;
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
         };
         let parent_id = identity(&parent.fd)?;
         let journal_id = identity(&journal.fd)?;
-        let anchored = ["intent.json", "prepared.json", "manifest.json"]
-            .iter()
-            .any(|name| {
-                let Ok(bytes) = read_registration(&journal, name) else {
-                    return false;
-                };
-                let intent = if *name == "intent.json" {
-                    serde_json::from_slice::<Intent>(&bytes).ok()
-                } else {
-                    serde_json::from_slice::<Prepared>(&bytes)
-                        .ok()
-                        .map(|p| p.intent)
-                };
-                intent.is_some_and(|intent| {
-                    intent.parent == parent_id
-                        || intent.journal == journal_id
-                        || intent.request.parent == parent_path
-                })
+        let mut anchored = false;
+        for name in ["intent.json", "prepared.json", "manifest.json"] {
+            if !registration_shaped(&journal, name)? {
+                continue;
+            }
+            let bytes = read_registration(&journal, name)?;
+            let intent = if name == "intent.json" {
+                serde_json::from_slice::<Intent>(&bytes).ok()
+            } else {
+                serde_json::from_slice::<Prepared>(&bytes)
+                    .ok()
+                    .map(|p| p.intent)
+            };
+            anchored |= intent.is_some_and(|intent| {
+                intent.parent == parent_id
+                    || intent.journal == journal_id
+                    || intent.request.parent == parent_path
             });
+        }
         if !anchored {
             continue;
         }
@@ -650,6 +664,24 @@ pub fn managed_cwd(cwd: &Path) -> io::Result<Option<ManagedCwd>> {
     }
     Ok(None)
 }
+/// Whether `name` in a self-owned journal has the shape the writer produces
+/// (a single-link, self-owned regular file within the record bound). Absence
+/// and other shapes are `false`; any other observation failure is `Err`.
+fn registration_shaped(dir: &Dir, name: &str) -> io::Result<bool> {
+    let stat = match rf::statat(&dir.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(
+        rf::FileType::from_raw_mode(stat.st_mode) == rf::FileType::RegularFile
+            && stat.st_uid == rustix::process::getuid().as_raw()
+            && stat.st_nlink == 1
+            && stat.st_size >= 0
+            && stat.st_size as u64 <= MAX_RECORD,
+    )
+}
+
 fn read_registration(dir: &Dir, name: &str) -> io::Result<Vec<u8>> {
     dir.verify()?;
     let fd = rf::openat(

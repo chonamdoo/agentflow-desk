@@ -234,3 +234,70 @@ def test_external_loss_of_sibling_registration_is_a_documented_discovery_limit(a
         # discovery loss means no managed refusal, not guaranteed relay of an
         # installation whose own path has changed.
         assert not (checkout / "status").exists()
+
+
+# R1 (§7.2 discovery): an anchored registration that cannot be *observed* is
+# uncertainty, never absence. The oracle is the external effect of the planted
+# native payload (`touch status`), not af's own classification logic.
+
+def _restore_modes(paths: list[Path]):
+    for path in paths:
+        path.chmod(0o700 if path.is_dir() else 0o600)
+
+
+@pytest.mark.parametrize("unreadable", ["journal", "records"])
+def test_unreadable_anchored_registration_refuses_and_never_relays(af_bin: Path, tmp_path: Path, unreadable: str):
+    import os
+    if os.geteuid() == 0:
+        pytest.skip("mode 000 does not deny root; run this guard as an unprivileged user (CI runner)")
+    home, controller, checkout = _fixture(af_bin, tmp_path)
+    journal = _register(controller, checkout)
+    before = ih.tree_state(journal)
+    targets = [journal] if unreadable == "journal" else [journal / n for n in ("intent.json", "prepared.json", "manifest.json")]
+    for path in targets:
+        path.chmod(0o000)
+    try:
+        for binary in [af_bin, ih.installed_binary(controller)]:
+            result = ih.run(binary, "status", cwd=checkout, home=home)
+            assert not (checkout / "status").exists(), (unreadable, "planted kit executed", result.stderr)
+            assert result.returncode == 2, (unreadable, result.returncode, result.stderr)
+            assert "managed_task_workspace" in result.stderr, result.stderr
+    finally:
+        _restore_modes(targets)
+    assert ih.tree_state(journal) == before, "refusal lookup must be read-only"
+
+
+def _limited_run(binary: Path, nofile: int, **kw):
+    import resource
+    import subprocess
+    def limit():
+        resource.setrlimit(resource.RLIMIT_NOFILE, (nofile, nofile))
+    return subprocess.run([str(binary), "status"], cwd=kw["cwd"], env=ih.env(kw["home"], None, path="/usr/bin:/bin"),
+                          capture_output=True, text=True, timeout=60, check=False, preexec_fn=limit)
+
+
+def test_fd_exhaustion_during_registration_lookup_never_relays(af_bin: Path, tmp_path: Path):
+    home, controller, checkout = _fixture(af_bin, tmp_path)
+    journal = _register(controller, checkout)
+    before = ih.tree_state(journal)
+    other_container = tmp_path / "ordinary"
+    other_container.mkdir()
+    other = ih.make_repo(other_container / "checkout")
+    _plant(af_bin, other, home)
+    outcomes = []
+    for nofile in range(4, 96):
+        registered = _limited_run(af_bin, nofile, cwd=checkout, home=home)
+        escaped = (checkout / "status").exists()
+        ordinary = _limited_run(af_bin, nofile, cwd=other, home=home)
+        ran = (other / "status").exists()
+        if ran:
+            (other / "status").unlink()
+        outcomes.append((nofile, registered.returncode, escaped, ordinary.returncode, ran))
+        assert not escaped, ("planted kit executed under fd pressure", nofile, registered.stderr)
+        # I3: an ordinary repository without the registration name never
+        # becomes a managed refusal because of fd pressure.
+        assert "managed_task_workspace" not in ordinary.stderr, (nofile, ordinary.stderr)
+    print("outcomes(nofile, reg_rc, reg_escaped, ord_rc, ord_ran):", outcomes)
+    assert outcomes[-1][1] == 2, "ample fds: registered checkout refuses"
+    assert outcomes[-1][4], "ample fds: ordinary control really relays its own payload"
+    assert ih.tree_state(journal) == before

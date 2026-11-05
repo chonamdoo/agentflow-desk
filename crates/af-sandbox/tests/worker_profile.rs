@@ -2,6 +2,7 @@
 //! --ignored --exact managed_worker_profile_confines_private_data_and_owner_first
 //! on the actual Landlock/Seatbelt host. Helper-only success is not OS evidence.
 use af_sandbox::{ManagedProtection, ManagedWorkerPaths, supervise::Limits};
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -74,6 +75,7 @@ fn managed_worker_profile_child() {
 #[test]
 #[ignore = "requires actual supported OS sandbox backend; native host capability is not simulated"]
 fn managed_worker_profile_confines_private_data_and_owner_first() {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let backend = af_sandbox::probe();
     assert!(backend.is_available(), "real OS sandbox required");
     let root = std::env::temp_dir().join(format!("af-managed-worker-os-{}", std::process::id()));
@@ -278,57 +280,19 @@ fn managed_worker_profile_confines_private_data_and_owner_first() {
 /// The minimum managed contract is filesystem confinement, not signal scope on
 /// Linux ABI3–5. Measure a real disposable target rather than inferring kernel
 /// behaviour from ABI metadata. No actual controller is signalled.
+/// The supervisor half of the signal-scope measurement (R2). It runs in a
+/// separate re-executed process so that `run`'s precondition holds: the
+/// supervising process has no other children, and its cleanup of its own
+/// children can never reach the sentinel, which the *test process* owns.
 #[test]
-#[ignore = "requires actual OS sandbox backend; measures only a disposable same-uid sentinel"]
-fn managed_worker_signal_scope_matches_the_actual_backend() {
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::{Command, Stdio};
-    let backend = af_sandbox::probe();
-    assert!(backend.is_available());
-    let root = std::env::temp_dir().join(format!("af-managed-signal-os-{}", std::process::id()));
-    assert!(!root.exists());
-    fs::create_dir(&root).unwrap();
-    let root = root.canonicalize().unwrap();
-    let paths = ManagedWorkerPaths {
-        checkout: root.join("checkout"),
-        provider_home: root.join("home"),
-        scratch: root.join("scratch"),
-        toolchain_dirs: vec![],
-        input_files: vec![std::env::current_exe().unwrap().canonicalize().unwrap()],
-        protection: ManagedProtection {
-            controller_common: root.join("controller"),
-            controller_runtime: root.join("runtime"),
-            controller_kit: root.join("kit"),
-            leader: root.join("leader"),
-            integration: root.join("int"),
-            allocation_journal: root.join("journal"),
-            peer_provider_homes: vec![],
-        },
+fn managed_worker_signal_supervisor_helper() {
+    let Some(root) = std::env::var_os("AF_SIGNAL_HELPER_ROOT") else {
+        return;
     };
-    for path in [&paths.checkout, &paths.provider_home, &paths.scratch]
-        .into_iter()
-        .chain(paths.protection.roots().iter())
-    {
-        fs::create_dir_all(path).unwrap();
-    }
-    struct Sentinel(std::process::Child);
-    impl Drop for Sentinel {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let mut sentinel = Sentinel(
-        Command::new("/bin/sleep")
-            .arg("30")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
-    assert!(sentinel.0.try_wait().unwrap().is_none());
-    let pid = sentinel.0.id();
+    let root = PathBuf::from(root);
+    let pid: u32 = std::env::var("AF_SIGNAL_HELPER_SENTINEL").unwrap().parse().unwrap();
+    let backend = af_sandbox::probe();
+    let paths = signal_paths(&root);
     let mut profile =
         af_sandbox::managed_worker_profile(&paths, &af_sandbox::system_view()).unwrap();
     profile.env.extend([
@@ -359,28 +323,126 @@ fn managed_worker_signal_scope_matches_the_actual_backend() {
         },
     )
     .unwrap();
-    assert_eq!(out.exit_code, Some(0), "{out:?}");
-    let text = String::from_utf8(out.stdout).unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text
+        .lines()
+        .find_map(|l| l.find("SIGNAL_SCOPE").map(|at| &l[at..]))
+        .unwrap_or("SIGNAL_SCOPE missing");
+    println!(
+        "HELPER pid={} worker_pid={:?} exit={:?} escaped={} unreaped={} backend={backend:?} {line}",
+        std::process::id(),
+        out.pid,
+        out.exit_code,
+        out.escaped,
+        out.unreaped
+    );
+}
+
+fn signal_paths(root: &Path) -> ManagedWorkerPaths {
+    ManagedWorkerPaths {
+        checkout: root.join("checkout"),
+        provider_home: root.join("home"),
+        scratch: root.join("scratch"),
+        toolchain_dirs: vec![],
+        input_files: vec![std::env::current_exe().unwrap().canonicalize().unwrap()],
+        protection: ManagedProtection {
+            controller_common: root.join("controller"),
+            controller_runtime: root.join("runtime"),
+            controller_kit: root.join("kit"),
+            leader: root.join("leader"),
+            integration: root.join("int"),
+            allocation_journal: root.join("journal"),
+            peer_provider_homes: vec![],
+        },
+    }
+}
+
+fn ppid_of(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[test]
+#[ignore = "requires actual OS sandbox backend; measures only a disposable same-uid sentinel"]
+fn managed_worker_signal_scope_matches_the_actual_backend() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::{Command, Stdio};
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let backend = af_sandbox::probe();
+    assert!(backend.is_available());
+    let root = std::env::temp_dir().join(format!("af-managed-signal-os-{}", std::process::id()));
+    assert!(!root.exists());
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let paths = signal_paths(&root);
+    for path in [&paths.checkout, &paths.provider_home, &paths.scratch]
+        .into_iter()
+        .chain(paths.protection.roots().iter())
+    {
+        fs::create_dir_all(path).unwrap();
+    }
+    struct Sentinel(std::process::Child);
+    impl Drop for Sentinel {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    // The owner (this process) spawns the sentinel; only the owner reaps it.
+    let mut sentinel = Sentinel(
+        Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = sentinel.0.id();
+    assert_eq!(ppid_of(pid), Some(std::process::id()), "owner is the sentinel's parent");
+    let helper = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "managed_worker_signal_supervisor_helper", "--nocapture", "--test-threads=1"])
+        .env("AF_SIGNAL_HELPER_ROOT", &root)
+        .env("AF_SIGNAL_HELPER_SENTINEL", pid.to_string())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&helper.stdout).into_owned();
+    println!("OWNER pid={} sentinel={pid} sentinel_ppid={:?}\n{text}", std::process::id(), ppid_of(pid));
+    assert!(helper.status.success(), "{text}{}", String::from_utf8_lossy(&helper.stderr));
+    let helper_line = text
+        .lines()
+        .find_map(|l| l.find("HELPER pid=").map(|at| &l[at..]))
+        .expect("helper report");
+    assert!(helper_line.contains("exit=Some(0)") && helper_line.contains("escaped=false"), "{helper_line}");
+    // The sentinel was never the helper's child, so the supervisor's own
+    // cleanup could not end it; any change of state below is the worker's.
+    let state = sentinel.0.try_wait().unwrap();
     match backend {
         af_sandbox::Backend::Landlock { abi } if abi < af_sandbox::SCOPE_ABI => {
-            assert!(
-                text.contains("SIGNAL_SCOPE zero=0 errno=0 term=0 errno=0"),
-                "{text}"
-            );
-            assert_eq!(sentinel.0.wait().unwrap().signal(), Some(libc::SIGTERM));
+            assert!(helper_line.contains("SIGNAL_SCOPE zero=0 errno=0 term=0 errno=0"), "{helper_line}");
+            let status = match state {
+                Some(status) => status,
+                None => sentinel.0.wait().unwrap(),
+            };
+            assert_eq!(status.signal(), Some(libc::SIGTERM), "unscoped worker really signalled");
         }
         _ => {
             assert!(
-                text.contains(&format!(
+                helper_line.contains(&format!(
                     "SIGNAL_SCOPE zero=-1 errno={} term=-1 errno={}",
                     libc::EPERM,
                     libc::EPERM
                 )),
-                "{text}"
+                "{helper_line}"
             );
-            assert!(sentinel.0.try_wait().unwrap().is_none());
+            assert!(state.is_none(), "scoped worker must not end the sentinel: {state:?}");
+            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0, "sentinel alive for owner");
+            sentinel.0.kill().unwrap();
+            assert_eq!(sentinel.0.wait().unwrap().signal(), Some(libc::SIGKILL), "ended only by owner cleanup");
         }
     }
-    println!("ACTUAL_MANAGED_SIGNAL_SCOPE backend={backend:?}: {text}");
+    println!("ACTUAL_MANAGED_SIGNAL_SCOPE backend={backend:?}: {helper_line}");
     drop(sentinel);
+    fs::remove_dir_all(&root).unwrap();
 }
