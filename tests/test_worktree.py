@@ -314,3 +314,32 @@ def test_manifest_publish_failure_preserves_ownership_and_base(af_bin: Path, tmp
     # A torn write never replaces the claim: staging files are not the claim.
     leftovers = [p.name for p in claim.parent.iterdir()]
     assert leftovers == ["active"]
+
+
+@pytest.mark.parametrize("change", ["tracked_edit", "untracked_new", "tracked_delete"])
+def test_a_leader_change_through_any_channel_blocks_the_next_continue(af_bin: Path, tmp_path: Path, change: str):
+    """원장 #86·#65 — 유지(경계는 binding 기준이며 1단계 leader 보호의 보장은 채널 무관 관측이다).
+
+    사전 차단은 두 규칙(§7.2)만 두고 도구 종류별 예외를 늘리지 않는다. 그래서 MCP 같은 어휘 밖
+    도구나 host가 직접 한 쓰기도 막는 것은 판정기가 아니라 leader 관측(`leader.observed` →
+    `leader_status_drift`)이다. 이 guard는 변화가 어떤 채널로 왔는지 묻지 않고, 변화 자체가 다음
+    `continue`를 막으며 af가 leader를 되돌리지 않는다(탐지 전용, v1 #97)는 성질을 고정한다.
+    """
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    body, _ = sh.ok_start(rp)
+    run, ws = body["run"], sh.ws_of(body)
+    first = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert sh.report(first)["decision"]["decision"] != "blocked", first.stdout
+    if change == "tracked_edit":
+        (rp.leader / "pyproject.toml").write_text("[project]\nname = \"changed\"\n")
+    elif change == "untracked_new":
+        (rp.leader / "written-by-another-tool.py").write_text("x\n")
+    else:
+        (rp.leader / "pyproject.toml").unlink()
+    after = ih.tree_state(rp.leader, skip=(".git", ".agent-flow"))
+    blocked = sh.af(rp, "continue", "--run", run, cwd=ws)
+    report = sh.report(blocked)
+    assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+    assert report["decision"] == {"decision": "blocked", "reason": "leader_status_drift"}, report
+    assert report["observed"]["leader"] == "recorded"
+    assert ih.tree_state(rp.leader, skip=(".git", ".agent-flow")) == after, "detection never repairs the leader"
