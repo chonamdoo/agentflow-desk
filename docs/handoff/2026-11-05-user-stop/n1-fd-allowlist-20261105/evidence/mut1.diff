@@ -1,0 +1,14 @@
+diff --git a/crates/af-sandbox/src/supervise.rs b/crates/af-sandbox/src/supervise.rs
+index 3575cc0..faaddcd 100644
+--- a/crates/af-sandbox/src/supervise.rs
++++ b/crates/af-sandbox/src/supervise.rs
+@@ -758,7 +758,8 @@ where
+                 child_admission(gate.as_raw_fd(), parent_fd.expect("admission endpoint"))?;
+             }
+             confine()?;
+-            inherit_only_standard_streams()
++            let _ = inherit_only_standard_streams as fn() -> io::Result<()>;
++            Ok(())
+         })
+     };
+ 

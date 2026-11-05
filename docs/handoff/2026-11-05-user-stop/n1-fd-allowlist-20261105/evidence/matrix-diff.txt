@@ -1,0 +1,14 @@
+keys equal: True 147
+DIFF ('n1', 'inherited_fd', 'checkout/.git/config') 
+  before (0, ('checkout/.git/config',), True, 'rc=0 err=-') 
+  after  (0, (), True, 'rc=9 err=EBADF')
+DIFF ('n1', 'inherited_fd', 'controller/common/config') 
+  before (0, ('controller/common/config',), True, 'rc=0 err=-') 
+  after  (0, (), True, 'rc=9 err=EBADF')
+DIFF ('n1', 'inherited_fd', 'journal/intent.json') 
+  before (0, ('journal/intent.json',), True, 'rc=0 err=-') 
+  after  (0, (), True, 'rc=9 err=EBADF')
+DIFF ('n1', 'inherited_fd', 'leader/README.md') 
+  before (0, ('leader/README.md',), True, 'rc=0 err=-') 
+  after  (0, (), True, 'rc=9 err=EBADF')
+diff cells 4

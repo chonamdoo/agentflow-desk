@@ -553,6 +553,191 @@ fn above_stdio(channel: UnixStream) -> io::Result<UnixStream> {
     }
 }
 
+/// The command inherits only its standard streams (allow-list: 0, 1, 2).
+/// Every other descriptor — including one the supervisor's own parent left
+/// without close-on-exec — is marked close-on-exec as the last pre-exec
+/// step, so it closes at `exec` while the standard library's exec-error
+/// channel still works.
+///
+/// Without `close_range(CLOSE_RANGE_CLOEXEC)` (older Linux, Darwin) the open
+/// descriptors are enumerated, never bounded by `RLIMIT_NOFILE`: lowering
+/// that limit does not close descriptors already open above it. A sweep
+/// that cannot enumerate fails the launch.
+struct FdSweep {
+    /// Darwin `proc_pidinfo(PROC_PIDLISTFDS)` output, allocated before fork.
+    #[cfg(target_os = "macos")]
+    listed: Vec<libc::proc_fdinfo>,
+}
+
+impl FdSweep {
+    /// Prepare the sweep before fork (the child side only makes system calls).
+    fn new() -> io::Result<FdSweep> {
+        #[cfg(target_os = "macos")]
+        {
+            let entry = std::mem::size_of::<libc::proc_fdinfo>();
+            // SAFETY: a NULL buffer asks for the size the listing needs now.
+            let needed = unsafe {
+                libc::proc_pidinfo(
+                    libc::getpid(),
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            };
+            if needed < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Room for descriptors opened between this call and fork.
+            let capacity = (needed as usize / entry) * 2 + 256;
+            // SAFETY: proc_fdinfo is plain old data; zero is a valid value.
+            let listed = vec![unsafe { std::mem::zeroed::<libc::proc_fdinfo>() }; capacity];
+            Ok(FdSweep { listed })
+        }
+        #[cfg(not(target_os = "macos"))]
+        Ok(FdSweep {})
+    }
+
+    /// Runs between fork and exec: system calls only, no allocation.
+    fn inherit_only_standard_streams(&mut self) -> io::Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+            // SAFETY: close_range only changes descriptor flags of this process.
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3 as libc::c_uint,
+                    libc::c_uint::MAX,
+                    CLOSE_RANGE_CLOEXEC,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+                return Err(error);
+            }
+            sweep_proc_self_fd()
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let bytes =
+                libc::c_int::try_from(self.listed.len() * std::mem::size_of::<libc::proc_fdinfo>())
+                    .map_err(|_| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
+            // SAFETY: the buffer was allocated before fork with `bytes` bytes.
+            let used = unsafe {
+                libc::proc_pidinfo(
+                    libc::getpid(),
+                    libc::PROC_PIDLISTFDS,
+                    0,
+                    self.listed.as_mut_ptr().cast(),
+                    bytes,
+                )
+            };
+            if used <= 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // A full buffer may be a truncated listing: refuse rather than miss one.
+            if used >= bytes {
+                return Err(io::Error::from_raw_os_error(libc::EOVERFLOW));
+            }
+            let count = used as usize / std::mem::size_of::<libc::proc_fdinfo>();
+            for info in &self.listed[..count] {
+                mark_cloexec(info.proc_fd)?;
+            }
+            Ok(())
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Err(io::Error::from_raw_os_error(libc::ENOSYS))
+        }
+    }
+}
+
+/// Mark one descriptor close-on-exec; stdio stays inherited, and a
+/// descriptor that closed meanwhile (EBADF) needs nothing.
+fn mark_cloexec(fd: libc::c_int) -> io::Result<()> {
+    if fd < 3 {
+        return Ok(());
+    }
+    // SAFETY: F_SETFD on a descriptor number of this process.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::EBADF) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+/// Linux without close_range: enumerate `/proc/self/fd` with getdents64 into
+/// a stack buffer. Every listed descriptor (including the directory's own,
+/// closed right after) is marked.
+#[cfg(target_os = "linux")]
+fn sweep_proc_self_fd() -> io::Result<()> {
+    // SAFETY: open with a NUL-terminated path and constant flags.
+    let dir = unsafe {
+        libc::open(
+            c"/proc/self/fd".as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = [0u8; 4096];
+    let result = loop {
+        // SAFETY: getdents64 writes at most `buf.len()` bytes into `buf`.
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, dir, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            break Err(io::Error::last_os_error());
+        }
+        if n == 0 {
+            break Ok(());
+        }
+        let mut at = 0usize;
+        let mut failed = None;
+        while at + 19 <= n as usize {
+            // struct linux_dirent64: d_ino u64, d_off i64, d_reclen u16, d_type u8, d_name.
+            let reclen = u16::from_ne_bytes([buf[at + 16], buf[at + 17]]) as usize;
+            if reclen == 0 || at + reclen > n as usize {
+                failed = Some(io::Error::from_raw_os_error(libc::EIO));
+                break;
+            }
+            let mut fd: libc::c_int = 0;
+            let mut digits = 0;
+            for &b in &buf[at + 19..at + reclen] {
+                if b == 0 {
+                    break;
+                }
+                if !b.is_ascii_digit() {
+                    digits = 0;
+                    break;
+                }
+                fd = fd
+                    .saturating_mul(10)
+                    .saturating_add(libc::c_int::from(b - b'0'));
+                digits += 1;
+            }
+            if digits > 0
+                && let Err(error) = mark_cloexec(fd)
+            {
+                failed = Some(error);
+                break;
+            }
+            at += reclen;
+        }
+        if let Some(error) = failed {
+            break Err(error);
+        }
+    };
+    // SAFETY: `dir` was opened above and is closed exactly once.
+    unsafe { libc::close(dir) };
+    result
+}
+
 // Only async-signal-safe syscalls run on the child side of this handshake.
 fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
     // SAFETY: these descriptors were allocated before spawn. The parent's
@@ -694,13 +879,15 @@ where
         (None, None)
     };
     let parent_fd = parent.as_ref().map(AsRawFd::as_raw_fd);
+    let mut sweep = FdSweep::new()?;
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    // SAFETY: between fork and exec this only issues system calls: setsid()
-    // and `confine` (see `backend::Prepared::confine_in_child`), which takes
-    // no locks and does not allocate on its success path.
+    // SAFETY: between fork and exec this only issues system calls: setsid(),
+    // `confine` (see `backend::Prepared::confine_in_child`), which takes no
+    // locks and does not allocate on its success path, and the descriptor
+    // sweep, whose buffer was allocated above.
     unsafe {
         command.pre_exec(move || {
             if libc::setsid() < 0 {
@@ -709,7 +896,8 @@ where
             if let Some(gate) = &child_gate {
                 child_admission(gate.as_raw_fd(), parent_fd.expect("admission endpoint"))?;
             }
-            confine()
+            confine()?;
+            sweep.inherit_only_standard_streams()
         })
     };
 

@@ -1,0 +1,5 @@
+wp-r2-red: ACTUAL_MANAGED_FD backend=Landlock { abi: 7 }: FD_PROBE fds=0,1,2,700 write9=-1 errno=9
+wp-r2-red: thread 'managed_worker_inherits_only_standard_streams' (13766) panicked at crates/af-sandbox/tests/worker_profile.rs:784:5:
+wp-r2-red: test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.03s
+wp-r2-fallback: ACTUAL_MANAGED_FD backend=Landlock { abi: 7 }: FD_PROBE fds=0,1,2 write9=-1 errno=9
+wp-r2-fallback: test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.03s

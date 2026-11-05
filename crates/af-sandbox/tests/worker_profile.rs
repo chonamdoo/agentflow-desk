@@ -52,6 +52,28 @@ fn managed_worker_profile_child() {
         }
         return;
     }
+    if std::env::var_os("AF_WORKER_FD_PROBE").is_some() {
+        // Report every descriptor the worker received, then try the one a
+        // parent left open on a protected file.
+        // Probe each descriptor number with F_GETFD: no filesystem access,
+        // so the listing works under every backend's profile (Seatbelt
+        // denies /dev/fd reads). The bound covers the high fixture fd.
+        let fds: Vec<String> = (0..2048)
+            .filter(|&fd| unsafe { libc::fcntl(fd, libc::F_GETFD) } >= 0)
+            .map(|fd: libc::c_int| fd.to_string())
+            .collect();
+        let wrote = unsafe { libc::write(9, b"leak".as_ptr().cast(), 4) };
+        let errno = if wrote < 0 {
+            std::io::Error::last_os_error().raw_os_error().unwrap()
+        } else {
+            0
+        };
+        println!(
+            "FD_PROBE fds={} write9={wrote} errno={errno}",
+            fds.join(",")
+        );
+        return;
+    }
     if let Ok(pid) = std::env::var("AF_WORKER_SIGNAL_SENTINEL_PID") {
         let pid: libc::pid_t = pid.parse().unwrap();
         assert!(pid > 1);
@@ -648,5 +670,117 @@ fn managed_worker_metadata_reach_on_controller_paths_is_measured() {
             unsafe { libc::removexattr(c.as_ptr(), c"user.af_u1_probe".as_ptr()) };
         }
     }
+    fs::remove_dir_all(&root).unwrap();
+}
+
+/// The worker inherits only its standard streams (allow-list, §7.1a). A
+/// descriptor the supervisor's own parent left open without close-on-exec
+/// (here a protected file opened read-write as fd 9) never reaches it.
+#[test]
+#[ignore = "requires actual OS sandbox backend"]
+fn managed_worker_inherits_only_standard_streams() {
+    use std::os::fd::AsRawFd;
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let backend = af_sandbox::probe();
+    assert!(backend.is_available());
+    let root = std::env::temp_dir().join(format!("af-managed-fd-os-{}", std::process::id()));
+    assert!(!root.exists());
+    fs::create_dir(&root).unwrap();
+    let root = root.canonicalize().unwrap();
+    let paths = signal_paths(&root);
+    for path in [&paths.checkout, &paths.provider_home, &paths.scratch]
+        .into_iter()
+        .chain(paths.protection.roots().iter())
+    {
+        fs::create_dir_all(path).unwrap();
+    }
+    let protected = paths.protection.controller_common.join("config");
+    fs::write(&protected, b"base\n").unwrap();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&protected)
+        .unwrap();
+    // A parent-supplied descriptor: fd 9, inheritable (no FD_CLOEXEC).
+    assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), 9) }, 9);
+    assert_eq!(unsafe { libc::fcntl(9, libc::F_SETFD, 0) }, 0);
+    // A second one above the soft RLIMIT_NOFILE the launch runs under:
+    // lowering the limit does not close descriptors already open above it,
+    // so no sweep may stop at the limit (#109 review). The soft limit is
+    // raised first so the high descriptor can be created (macOS defaults
+    // to 256), then lowered for the launch.
+    const HIGH: libc::c_int = 700;
+    let mut saved = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut saved) },
+        0
+    );
+    assert!(
+        saved.rlim_max > HIGH as libc::rlim_t,
+        "hard RLIMIT_NOFILE {} cannot hold the fixture descriptor {HIGH}",
+        saved.rlim_max
+    );
+    let raised = libc::rlimit {
+        rlim_cur: saved.rlim_cur.max(HIGH as libc::rlim_t + 1),
+        rlim_max: saved.rlim_max,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) }, 0);
+    assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), HIGH) }, HIGH);
+    assert_eq!(unsafe { libc::fcntl(HIGH, libc::F_SETFD, 0) }, 0);
+    let lowered = libc::rlimit {
+        rlim_cur: 128,
+        rlim_max: saved.rlim_max,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
+    let mut profile =
+        af_sandbox::managed_worker_profile(&paths, &af_sandbox::system_view()).unwrap();
+    profile.env.extend([
+        ("AF_WORKER_PROFILE_CHILD".into(), "1".into()),
+        ("AF_WORKER_FD_PROBE".into(), "1".into()),
+    ]);
+    let out = af_sandbox::execute_admitted(
+        backend,
+        &profile,
+        &[],
+        &[
+            paths.input_files[0].clone().into_os_string(),
+            "--exact".into(),
+            "managed_worker_profile_child".into(),
+            "--nocapture".into(),
+        ],
+        Limits {
+            timeout: Duration::from_secs(10),
+            grace: Duration::from_secs(1),
+            output_limit: 8192,
+        },
+        &mut |identity| identity.boot_epoch.require_current(),
+    )
+    .unwrap();
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
+    unsafe { libc::close(9) };
+    unsafe { libc::close(HIGH) };
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let line = text
+        .lines()
+        .find_map(|l| l.find("FD_PROBE ").map(|at| &l[at..]))
+        .unwrap_or_else(|| panic!("{text}"));
+    println!("ACTUAL_MANAGED_FD backend={backend:?}: {line}");
+    assert_eq!(out.exit_code, Some(0), "{out:?}");
+    assert_eq!(
+        fs::read(&protected).unwrap(),
+        b"base\n",
+        "worker wrote through an inherited descriptor: {line}"
+    );
+    let fds = line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .trim_start_matches("fds=");
+    let mut kept: Vec<i32> = fds.split(',').map(|n| n.parse().unwrap()).collect();
+    kept.sort();
+    assert_eq!(kept, [0, 1, 2], "only stdio may be inherited: {line}");
     fs::remove_dir_all(&root).unwrap();
 }
