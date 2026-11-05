@@ -290,7 +290,10 @@ fn managed_worker_signal_supervisor_helper() {
         return;
     };
     let root = PathBuf::from(root);
-    let pid: u32 = std::env::var("AF_SIGNAL_HELPER_SENTINEL").unwrap().parse().unwrap();
+    let pid: u32 = std::env::var("AF_SIGNAL_HELPER_SENTINEL")
+        .unwrap()
+        .parse()
+        .unwrap();
     let backend = af_sandbox::probe();
     let paths = signal_paths(&root);
     let mut profile =
@@ -359,7 +362,12 @@ fn signal_paths(root: &Path) -> ManagedWorkerPaths {
 
 fn ppid_of(pid: u32) -> Option<u32> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse().ok()
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
 }
 
 #[test]
@@ -399,33 +407,60 @@ fn managed_worker_signal_scope_matches_the_actual_backend() {
             .unwrap(),
     );
     let pid = sentinel.0.id();
-    assert_eq!(ppid_of(pid), Some(std::process::id()), "owner is the sentinel's parent");
+    assert_eq!(
+        ppid_of(pid),
+        Some(std::process::id()),
+        "owner is the sentinel's parent"
+    );
     let helper = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "managed_worker_signal_supervisor_helper", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "managed_worker_signal_supervisor_helper",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .env("AF_SIGNAL_HELPER_ROOT", &root)
         .env("AF_SIGNAL_HELPER_SENTINEL", pid.to_string())
         .stdin(Stdio::null())
         .output()
         .unwrap();
     let text = String::from_utf8_lossy(&helper.stdout).into_owned();
-    println!("OWNER pid={} sentinel={pid} sentinel_ppid={:?}\n{text}", std::process::id(), ppid_of(pid));
-    assert!(helper.status.success(), "{text}{}", String::from_utf8_lossy(&helper.stderr));
+    println!(
+        "OWNER pid={} sentinel={pid} sentinel_ppid={:?}\n{text}",
+        std::process::id(),
+        ppid_of(pid)
+    );
+    assert!(
+        helper.status.success(),
+        "{text}{}",
+        String::from_utf8_lossy(&helper.stderr)
+    );
     let helper_line = text
         .lines()
         .find_map(|l| l.find("HELPER pid=").map(|at| &l[at..]))
         .expect("helper report");
-    assert!(helper_line.contains("exit=Some(0)") && helper_line.contains("escaped=false"), "{helper_line}");
+    assert!(
+        helper_line.contains("exit=Some(0)") && helper_line.contains("escaped=false"),
+        "{helper_line}"
+    );
     // The sentinel was never the helper's child, so the supervisor's own
     // cleanup could not end it; any change of state below is the worker's.
     let state = sentinel.0.try_wait().unwrap();
     match backend {
         af_sandbox::Backend::Landlock { abi } if abi < af_sandbox::SCOPE_ABI => {
-            assert!(helper_line.contains("SIGNAL_SCOPE zero=0 errno=0 term=0 errno=0"), "{helper_line}");
+            assert!(
+                helper_line.contains("SIGNAL_SCOPE zero=0 errno=0 term=0 errno=0"),
+                "{helper_line}"
+            );
             let status = match state {
                 Some(status) => status,
                 None => sentinel.0.wait().unwrap(),
             };
-            assert_eq!(status.signal(), Some(libc::SIGTERM), "unscoped worker really signalled");
+            assert_eq!(
+                status.signal(),
+                Some(libc::SIGTERM),
+                "unscoped worker really signalled"
+            );
         }
         _ => {
             assert!(
@@ -436,10 +471,21 @@ fn managed_worker_signal_scope_matches_the_actual_backend() {
                 )),
                 "{helper_line}"
             );
-            assert!(state.is_none(), "scoped worker must not end the sentinel: {state:?}");
-            assert_eq!(unsafe { libc::kill(pid as libc::pid_t, 0) }, 0, "sentinel alive for owner");
+            assert!(
+                state.is_none(),
+                "scoped worker must not end the sentinel: {state:?}"
+            );
+            assert_eq!(
+                unsafe { libc::kill(pid as libc::pid_t, 0) },
+                0,
+                "sentinel alive for owner"
+            );
             sentinel.0.kill().unwrap();
-            assert_eq!(sentinel.0.wait().unwrap().signal(), Some(libc::SIGKILL), "ended only by owner cleanup");
+            assert_eq!(
+                sentinel.0.wait().unwrap().signal(),
+                Some(libc::SIGKILL),
+                "ended only by owner cleanup"
+            );
         }
     }
     println!("ACTUAL_MANAGED_SIGNAL_SCOPE backend={backend:?}: {helper_line}");

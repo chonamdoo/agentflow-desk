@@ -240,9 +240,9 @@ def test_external_loss_of_sibling_registration_is_a_documented_discovery_limit(a
 # uncertainty, never absence. The oracle is the external effect of the planted
 # native payload (`touch status`), not af's own classification logic.
 
-def _restore_modes(paths: list[Path]):
-    for path in paths:
-        path.chmod(0o700 if path.is_dir() else 0o600)
+def _restore_modes(modes: dict[Path, int]):
+    for path, mode in modes.items():
+        path.chmod(mode)
 
 
 @pytest.mark.parametrize("unreadable", ["journal", "records"])
@@ -254,6 +254,7 @@ def test_unreadable_anchored_registration_refuses_and_never_relays(af_bin: Path,
     journal = _register(controller, checkout)
     before = ih.tree_state(journal)
     targets = [journal] if unreadable == "journal" else [journal / n for n in ("intent.json", "prepared.json", "manifest.json")]
+    modes = {path: path.stat().st_mode & 0o7777 for path in targets}
     for path in targets:
         path.chmod(0o000)
     try:
@@ -263,7 +264,7 @@ def test_unreadable_anchored_registration_refuses_and_never_relays(af_bin: Path,
             assert result.returncode == 2, (unreadable, result.returncode, result.stderr)
             assert "managed_task_workspace" in result.stderr, result.stderr
     finally:
-        _restore_modes(targets)
+        _restore_modes(modes)
     assert ih.tree_state(journal) == before, "refusal lookup must be read-only"
 
 
