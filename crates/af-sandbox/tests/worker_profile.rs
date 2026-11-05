@@ -31,10 +31,20 @@ fn managed_worker_profile_child() {
             let chmod = last(unsafe { libc::chmod(c.as_ptr(), 0) });
             let utimes =
                 last(unsafe { libc::utimensat(libc::AT_FDCWD, c.as_ptr(), std::ptr::null(), 0) });
-            let name = c"user.af_u1_probe";
+            // xattr signatures differ on Darwin; that backend is unmeasured here.
+            #[cfg(target_os = "linux")]
             let setxattr = last(unsafe {
-                libc::setxattr(c.as_ptr(), name.as_ptr(), c"1".as_ptr().cast(), 1, 0)
-            });
+                libc::setxattr(
+                    c.as_ptr(),
+                    c"user.af_u1_probe".as_ptr(),
+                    c"1".as_ptr().cast(),
+                    1,
+                    0,
+                )
+            })
+            .to_string();
+            #[cfg(not(target_os = "linux"))]
+            let setxattr = "unmeasured";
             let chown = last(unsafe { libc::chown(c.as_ptr(), 54321, u32::MAX) });
             println!(
                 "METADATA_PROBE {label} chmod_errno={chmod} utimes_errno={utimes} setxattr_errno={setxattr} chown_errno={chown}"
@@ -593,16 +603,22 @@ fn managed_worker_metadata_reach_on_controller_paths_is_measured() {
     // first, so a worker-made mode 000 directory cannot hide its records.
     for ((label, path), (mode, uid, nsec, sec)) in targets.iter().zip(&before).rev() {
         let m = fs::symlink_metadata(path).unwrap();
-        let mut xattr = [0u8; 8];
+        #[cfg(target_os = "linux")]
         let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        let got = unsafe {
-            libc::getxattr(
-                c.as_ptr(),
-                c"user.af_u1_probe".as_ptr(),
-                xattr.as_mut_ptr().cast(),
-                8,
-            )
+        #[cfg(target_os = "linux")]
+        let got = {
+            let mut xattr = [0u8; 8];
+            unsafe {
+                libc::getxattr(
+                    c.as_ptr(),
+                    c"user.af_u1_probe".as_ptr(),
+                    xattr.as_mut_ptr().cast(),
+                    8,
+                )
+            }
         };
+        #[cfg(not(target_os = "linux"))]
+        let got: isize = -1;
         let line = text
             .lines()
             .find_map(|l| {
@@ -627,6 +643,7 @@ fn managed_worker_metadata_reach_on_controller_paths_is_measured() {
         assert_eq!(m.uid(), *uid, "worker changed the owner of {label}: {line}");
         assert!(!line.contains("chown_errno=0"), "{line}");
         fs::set_permissions(path, fs::Permissions::from_mode(*mode)).unwrap();
+        #[cfg(target_os = "linux")]
         if got > 0 {
             unsafe { libc::removexattr(c.as_ptr(), c"user.af_u1_probe".as_ptr()) };
         }
