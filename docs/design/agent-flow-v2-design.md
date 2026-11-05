@@ -327,9 +327,20 @@ stateDiagram-v2
 
   그래서 호출자 소유의 `.af-managed-task` 디렉터리나 record를 읽을 수 없는 일반 폴더도 거부된다. 이것은 의도한 Unknown이다. 이름·소유자·실제 디렉터리 모양이 모두 맞아야 하므로 이름만으로 막는 회귀(F1)가 아니다. guard는 `test_unreadable_anchored_registration_refuses_and_never_relays`와 `test_fd_exhaustion_during_registration_lookup_never_relays`다.
 
-  **worker 메타데이터 도달(U1 실측, Linux Landlock ABI 7, root·비root)**: managed worker profile 안에서 chmod와 utimensat은 journal·record·controller common의 mode와 mtime을 바꾼다. Landlock은 이 둘을 중재하지 않는다. chown은 EPERM(capability 제거), setxattr는 EACCES이며 소유자는 바뀌지 않는다.
+  **worker 메타데이터 도달(U1 실측, Linux Landlock ABI 7, root·비root; 2026-11-05 정정)**: managed worker profile 안에서 chmod와 utimensat은 journal·record·controller common의 mode와 mtime을 바꾼다. user xattr의 setxattr도 leader·controller common·journal의 xattr를 바꾼다(아래 새 측정). Landlock은 이 셋을 중재하지 않는다. chown은 EPERM(capability 제거)이고, 소유자는 바뀌지 않는다.
+
+  이전 기록의 "setxattr는 EACCES"는 측정 오염이었다. guard probe가 같은 파일에 `chmod(path, 0)`을 먼저 하고(`worker_profile.rs:31`) 그 뒤에 setxattr를 시도했다(`:36`). 쓰기 권한이 사라진 뒤라 EACCES가 나왔다. guard는 setxattr 값을 단언하지 않으므로, 그 줄의 setxattr 필드는 근거로 쓰지 않는다. 공격마다 새 fixture로 다시 쟀다(비root, 바깥 관측자가 xattr까지 전후 비교). 그 결과 leader·controller common·journal 세 대상 모두 setxattr가 성공했다. 원시 기록은 research [`7c254c7` `evidence/matrix-results.jsonl`](https://github.com/chonamdoo/agentFlow/blob/7c254c72ef288cfd3c06a34fb6e6f8c3efbe6f5d/docs/research/codex-isolation-20261105/evidence/matrix-results.jsonl)의 `n1 × setxattr` 행이다. 해석은 [`codex-isolation-2026-11.md` §2·§4](https://github.com/chonamdoo/agentFlow/blob/7c254c72ef288cfd3c06a34fb6e6f8c3efbe6f5d/docs/research/codex-isolation-2026-11.md)에 있다.
 
   따라서 "record를 읽을 수 없게 만드는 것"은 **worker 도달 범위 안**이다. 그 결과는 위 규칙대로 거부와 controller cwd 진단으로 닫힌다. 가용성 손실이며 relay도 실행도 아니다. 수정 전 후보 `4834974`에서는 제한된 프로세스의 chmod 000 하나로 일반 relay가 심어진 kit을 실행했다(이슈 #12 기록). guard는 `crates/af-sandbox/tests/worker_profile.rs::managed_worker_metadata_reach_on_controller_paths_is_measured`이며, 실제 backend 전용이고 chown 실패와 소유자 불변을 단언한다.
+
+  **결정(조건부 채택, 미구현)**: 3단계 managed worker에 읽기 전용 bind mount namespace 층을 **바깥**에 두고, N1 Landlock은 **안쪽**에 유지한다. 같은 실측에서 읽기 전용 bind는 chmod·utimes·setxattr를 EROFS로 막았다. 따라서 U1 계열을 예외 규칙 없이 닫는다. 순서가 중요하다. N1 안에서는 user namespace·bwrap이 실패한다(`uid_map` EACCES). 반면 bwrap 바깥 + Landlock 안쪽, bwrap 안의 bwrap은 동작했다([`nest-channels.log`](https://github.com/chonamdoo/agentFlow/blob/7c254c72ef288cfd3c06a34fb6e6f8c3efbe6f5d/docs/research/codex-isolation-20261105/evidence/nest-channels.log)).
+
+  - 조건 1: 비특권 user namespace를 쓸 수 없는 호스트에서는 실행을 거부한다(fail-closed). 이 거부는 **미검증**이다.
+  - 조건 2: 쓰기 루트 안의 사적 `.git` 쓰기는 N1 계약대로 허용한다.
+
+  이 층이 구현되기 전까지 U1은 위처럼 거부와 진단으로만 닫힌다.
+
+  **남는 한계**: worker 바깥에서 같은 uid로 도는 daemon이 대신 쓰는 경로는 두 층 모두 막지 못한다. 실측에서 pathname UDS는 두 층을 모두 통과했다. TCP는 네트워크를 공유하면 통과하고, `--unshare-net`이면 막혔다. 이것은 격리 범위 밖으로 명시한다. 막으려면 uid 분리 같은 별도 구조 결정이 필요하다. 그 밖에 fail-closed, TOCTOU, U1 복구, ABI 3–5, Seatbelt, 실제 host CLI의 종단 간 동작은 미측정이다.
 
   **경로만 맞춘 자기 주장 record(N1 R4 처분)**: 같은 uid의 쓰기 주체가 일반 저장소 하위 `<sub>/.af-managed-task/`에 schema-valid record를 만들고 `request.parent`를 `<sub>`로 적을 수 있다. 이 record는 경로 anchor로 인정한다. 그 하위 cwd에서 일반 명령은 `managed_task_workspace` rc 2가 되고, `af hook`은 판단 없음(rc 0)이 된다. 어느 쪽도 relay나 실행으로 바뀌지 않는다.
 
