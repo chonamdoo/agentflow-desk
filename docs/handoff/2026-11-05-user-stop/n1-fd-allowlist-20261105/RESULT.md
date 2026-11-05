@@ -118,3 +118,17 @@
 **P2 — 시험의 `/proc/self/fd`가 macOS에서 panic**
 - 시험 probe가 Linux에서는 `/proc/self/fd`, 그 밖에서는 `/dev/fd`를 나열하도록 바꿨다.
 - Darwin 실제 실행은 사용자 Mac 시험까지 **미검증**이다.
+
+### 2차 리뷰 대응 (`c2d0782`에 대한 Codex 리뷰 P2 2건, 둘 다 시험 코드 결함)
+- **Darwin probe**: Seatbelt 프로필은 `/dev/fd` 읽기를 허용하지 않는다. 그래서 probe를 `fcntl(fd, F_GETFD)`로 0..2048 번호를 확인하는 방식으로 바꿨다. 파일 시스템에 접근하지 않으므로 모든 backend에서 같다. 기대값은 정확히 `[0, 1, 2]`다(listing용 fd가 생기지 않는다).
+- **soft 한도**: 시작 soft 한도가 700 이하(macOS 기본 256)이면 `dup2(…, 700)`가 실패했다.
+  - 이제 soft 한도를 먼저 올린 뒤 fd 700을 만들고, launch 전에 128로 낮춘다.
+  - hard 한도가 700 이하이면 그 이유를 명시하고 실패한다.
+
+| 빌드(새 시험) | sha256 | 결과 |
+|---|---|---|
+| 수정본 | `980176c0…` | 4/4 pass. soft 256으로 시작한 경우(`prlimit --nofile=256:<hard>`)에도 `fds=0,1,2`로 pass |
+| 수정 전 fallback 강제 | `1d1d9ea1…` | RED: `fds=0,1,2,700`, fail |
+| 수정본 열거 fallback 강제 | `86cae071…` | GREEN: `fds=0,1,2` |
+
+clippy는 Linux 0, `aarch64-apple-darwin` 0이다. Darwin 실제 실행은 여전히 미검증이다.
