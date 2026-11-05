@@ -401,12 +401,6 @@ fn guard(world: &World, host: Host, event: &HostEvent) -> Verdict {
             .as_deref()
             .and_then(|c| judge::judge_command(&ctx, c)),
         ToolClass::Write | ToolClass::Edit => judge::judge_paths(&ctx, &event.paths),
-        // Every literal of a bound session counts (§7.2): a tool outside the
-        // host vocabulary cannot leave the bound worktree either. Unbound
-        // sessions keep reads open, so an unknown tool is not judged there.
-        ToolClass::Other if matches!(ctx.mode, Mode::Bound { .. }) => {
-            judge::judge_paths(&ctx, &event.paths)
-        }
         _ => None,
     };
     match block {

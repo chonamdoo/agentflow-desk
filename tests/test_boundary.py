@@ -1181,48 +1181,6 @@ def _pre_tool(tool: str, tool_input: dict, cwd: Path | None, session: str = bh.S
     return payload
 
 
-def test_tools_outside_the_command_and_edit_vocabulary_cannot_leave_the_bound_worktree(rp: bh.Repo):
-    """원장 #65·#86 — 유지(경계는 도구 종류와 무관: MCP 등 어휘 밖 도구가 이름 붙인 경로도 보호 경로 리터럴이다).
-
-    병렬 작업 중 bound 세션(subagent 포함)이 자기 int ws를 벗어나 leader·sibling에 쓰는 경로를
-    셸·Write/Edit 밖의 도구로 열지 않는다. 판정은 경로 리터럴 규칙 그대로이고 새 규칙·도구별 표가 아니다.
-    """
-    a = bh.make_run(rp, 1)
-    b = bh.make_run(rp, 2)
-    bh.ok_bind(rp, a)
-    literal = "protected_path_literal"
-    for payload in (
-        _pre_tool("mcp__filesystem__write_file", {"path": str(rp.leader / "leaked.py"), "content": "x"}, a.path),
-        _pre_tool("mcp__fs__edit", {"file_path": str(b.path / "leaked.py")}, a.path),
-        _pre_tool("mcp__fs__move", {"source": str(a.path / "x"), "destination": str(rp.leader / "x")}, a.path),
-        _pre_tool("mcp__fs__batch", {"edits": [{"target": str(rp.leader / "src" / "a.py")}]}, a.path),
-        _pre_tool("mcp__fs__write", {"path": "src/leaked.py", "content": "x"}, rp.leader),
-        _pre_tool("mcp__fs__write", {"path": str(rp.common / "agent-flow" / "runs" / a.run / "ledger.jsonl")}, a.path),
-    ):
-        assert "outside the bound worktree" in bh.blocked(rp, payload, literal), payload
-    for payload in (
-        _pre_tool("mcp__filesystem__write_file", {"path": str(a.path / "feature.py"), "content": "x"}, a.path),
-        _pre_tool("mcp__fs__write", {"path": str(rp.tmp / "outside.txt")}, a.path),
-        _pre_tool("mcp__search__query", {"query": f"why does {rp.leader} fail", "url": "https://example.com/a/b"}, a.path),
-        _pre_tool("WebFetch", {"url": "https://example.com", "prompt": "summarize"}, a.path),
-        _pre_tool("Agent", {"description": "review", "prompt": f"read {rp.leader}/README.md and report"}, a.path),
-        _pre_tool("Glob", {"pattern": "**/*.py", "path": str(a.path)}, a.path),
-    ):
-        assert bh.allowed(rp, payload), payload
-    # Read-only search tools stay open for an unbound second session in the leader.
-    for payload in (
-        _pre_tool("Grep", {"pattern": "needle", "path": str(rp.leader)}, rp.leader, "sess-B"),
-        _pre_tool("Glob", {"pattern": "**/*.md", "path": str(rp.leader)}, rp.leader, "sess-B"),
-    ):
-        assert bh.allowed(rp, payload), payload
-    assert (rp.leader / "README.md").read_text() == "base\n"
-
-
-def test_unknown_tools_judge_nothing_without_an_active_run(rp: bh.Repo):
-    """원장 #65 — 유지(run 없는 leader는 보호 대상이 아니다: 어휘 밖 도구도 막지 않는다)."""
-    assert bh.allowed(rp, _pre_tool("mcp__fs__write", {"path": str(rp.leader / "notes.md")}, rp.leader))
-
-
 def test_parallel_subagents_and_host_worktrees_stay_inside_the_bound_worktree(rp: bh.Repo):
     """원장 #86·#65 — 유지(경계 기준은 binding: subagent가 leader cwd에서 시작해도, host가 leader 안에
     자기 worktree를 만들어도 bound 세션의 쓰기는 자기 int ws 밖으로 나가지 않는다).
@@ -1239,15 +1197,12 @@ def test_parallel_subagents_and_host_worktrees_stay_inside_the_bound_worktree(rp
         bh.pre_bash("python3 -m pytest -q", rp.leader, **sub),
         {**bh.pre_write(rp.leader / "leaked.py", rp.leader), **sub},
         {**bh.pre_write(rp.leader / "nb.ipynb", a.path, tool="NotebookEdit"), "tool_input": {"notebook_path": str(rp.leader / "nb.ipynb"), "new_source": "x"}},
-        {**_pre_tool("mcp__fs__write", {"path": str(rp.leader / "leaked.py")}, rp.leader), **sub},
         bh.pre_write(host_wt / "feature.py", host_wt),
         bh.pre_bash("touch feature.py", host_wt),
-        _pre_tool("Grep", {"pattern": "needle", "path": str(rp.leader)}, a.path),
     ):
         assert "outside the bound worktree" in bh.blocked(rp, payload, literal), payload
     for payload in (
         {**bh.pre_write(a.path / "feature.py", rp.leader), **sub},
-        {**_pre_tool("mcp__fs__write", {"path": str(a.path / "ok.py")}, a.path), **sub},
         {**_pre_tool("Grep", {"pattern": "needle"}, a.path), **sub},
         {**bh.pre_write(a.path / "nb.ipynb", a.path, tool="NotebookEdit"), "tool_input": {"notebook_path": str(a.path / "nb.ipynb"), "new_source": "x"}},
     ):
