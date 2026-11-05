@@ -470,6 +470,30 @@ fn first_present<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a V
     keys.iter().find_map(|key| map.get(*key))
 }
 
+/// Path literals of a non-vocabulary tool input (see the caller).
+fn other_paths(key: &str, value: &Value, depth: usize, out: &mut Vec<String>) {
+    const MAX_DEPTH: usize = 32;
+    if depth > MAX_DEPTH {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            let single = !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control());
+            let path = single && (s.starts_with('/') || PATH_KEYS.contains(&key));
+            if path && !out.contains(s) {
+                out.push(s.clone());
+            }
+        }
+        Value::Array(items) => items
+            .iter()
+            .for_each(|item| other_paths(key, item, depth + 1, out)),
+        Value::Object(map) => map
+            .iter()
+            .for_each(|(k, v)| other_paths(k, v, depth + 1, out)),
+        _ => {}
+    }
+}
+
 fn string_field(map: &Map<String, Value>, key: &str) -> Option<String> {
     match map.get(key) {
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
@@ -701,6 +725,16 @@ pub fn normalize(host: Host, raw: &[u8]) -> Option<HostEvent> {
             {
                 paths.push(path);
             }
+        }
+    }
+    // A tool outside the adapter's vocabulary (an MCP server tool, a newer
+    // host tool) can still name a path. Its literals are the path keys at any
+    // depth and every whitespace-free absolute path string; prose, URLs and
+    // relative words are not paths. The boundary judges them like any other
+    // literal; there is no per-tool table (§7.2).
+    if let (ToolClass::Other, Some(input)) = (tool.class, input) {
+        for (key, value) in input {
+            other_paths(key, value, 0, &mut paths);
         }
     }
 
