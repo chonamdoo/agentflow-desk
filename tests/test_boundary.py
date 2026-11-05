@@ -1221,3 +1221,35 @@ def test_tools_outside_the_command_and_edit_vocabulary_cannot_leave_the_bound_wo
 def test_unknown_tools_judge_nothing_without_an_active_run(rp: bh.Repo):
     """원장 #65 — 유지(run 없는 leader는 보호 대상이 아니다: 어휘 밖 도구도 막지 않는다)."""
     assert bh.allowed(rp, _pre_tool("mcp__fs__write", {"path": str(rp.leader / "notes.md")}, rp.leader))
+
+
+def test_parallel_subagents_and_host_worktrees_stay_inside_the_bound_worktree(rp: bh.Repo):
+    """원장 #86·#65 — 유지(경계 기준은 binding: subagent가 leader cwd에서 시작해도, host가 leader 안에
+    자기 worktree를 만들어도 bound 세션의 쓰기는 자기 int ws 밖으로 나가지 않는다).
+
+    판정 매트릭스(boundary-leader-20261105/MATRIX.md)의 subagent·NotebookEdit·host worktree 칸.
+    """
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    host_wt = ih.linked_worktree(rp.leader, rp.leader / ".claude" / "worktrees" / "agent-1", "agent-1")
+    literal = "protected_path_literal"
+    sub = {"agent_id": "agent-1"}
+    for payload in (
+        bh.pre_bash("touch x", rp.leader, **sub),
+        bh.pre_bash("python3 -m pytest -q", rp.leader, **sub),
+        {**bh.pre_write(rp.leader / "leaked.py", rp.leader), **sub},
+        {**bh.pre_write(rp.leader / "nb.ipynb", a.path, tool="NotebookEdit"), "tool_input": {"notebook_path": str(rp.leader / "nb.ipynb"), "new_source": "x"}},
+        {**_pre_tool("mcp__fs__write", {"path": str(rp.leader / "leaked.py")}, rp.leader), **sub},
+        bh.pre_write(host_wt / "feature.py", host_wt),
+        bh.pre_bash("touch feature.py", host_wt),
+        _pre_tool("Grep", {"pattern": "needle", "path": str(rp.leader)}, a.path),
+    ):
+        assert "outside the bound worktree" in bh.blocked(rp, payload, literal), payload
+    for payload in (
+        {**bh.pre_write(a.path / "feature.py", rp.leader), **sub},
+        {**_pre_tool("mcp__fs__write", {"path": str(a.path / "ok.py")}, a.path), **sub},
+        {**_pre_tool("Grep", {"pattern": "needle"}, a.path), **sub},
+        {**bh.pre_write(a.path / "nb.ipynb", a.path, tool="NotebookEdit"), "tool_input": {"notebook_path": str(a.path / "nb.ipynb"), "new_source": "x"}},
+    ):
+        assert bh.allowed(rp, payload), payload
+    assert (rp.leader / "README.md").read_text() == "base\n"
