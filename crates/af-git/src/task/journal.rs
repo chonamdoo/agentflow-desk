@@ -1,14 +1,19 @@
 //! Durable controller-owned task generation allocation, before worker launch.
 //!
-//! This records allocation ownership, not launch ownership or process death.
+//! Allocation and launch-once ownership are durable; process death still
+//! requires independent supervision evidence before collection.
 use super::{Allocation, Dir, Git, Identity, Limits, component, identity, invalid, oid, task_ref};
 use rustix::fs::{self as rf, AtFlags, FlockOperation, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Reserved sibling journal of a managed generation's private `checkout/`.
+pub const MANAGED_JOURNAL: &str = ".af-managed-task";
 
 const MAX_RECORD: u64 = 256 * 1024;
 static STAGING: AtomicU64 = AtomicU64::new(0);
@@ -48,11 +53,48 @@ pub enum Preparation {
         path: PathBuf,
     },
 }
+/// A process named without relying on a reusable PID alone. The caller must
+/// observe these fields from the held child / its exclusive supervisor.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Process {
+    pub pid: u32,
+    pub start_time: u64,
+    pub pgid: u32,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct LaunchOwner {
+    pub boot_epoch: String,
+    pub attempt: u64,
+    pub invocation: String,
+    pub supervisor: Process,
+    pub child: Process,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Launch {
+    schema: u32,
+    prepared: Prepared,
+    owner: LaunchOwner,
+}
+
+/// Only a newly published record permits the caller to release its held child.
+/// An existing record is an observation, even when the requested bytes match.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchClaim {
+    Granted,
+    Existing(LaunchOwner),
+}
+
 /// One controller-owned directory per generation. The launcher must keep this
 /// directory outside all worker write scopes; its lock file is never unlinked.
 pub struct Journal {
     dir: Dir,
     lock: OwnedFd,
+    cleanup_staging: bool,
 }
 impl Journal {
     pub fn open(path: &Path) -> io::Result<Self> {
@@ -74,7 +116,11 @@ impl Journal {
         rf::flock(&lock, FlockOperation::NonBlockingLockExclusive)?;
         rf::fsync(&lock)?;
         rf::fsync(&dir.fd)?;
-        let journal = Self { dir, lock };
+        let journal = Self {
+            dir,
+            lock,
+            cleanup_staging: true,
+        };
         journal.verify()?;
         Ok(journal)
     }
@@ -106,22 +152,32 @@ impl Journal {
             Err(error) => return Err(error.into()),
         };
         regular_owned(&fd)?;
-        let before = rf::fstat(&fd)?;
+        let mut before = rf::fstat(&fd)?;
         if before.st_nlink != 1 {
-            // A crash may leave the atomic publication staging link. Accept
-            // exactly that sibling, never an unexplained external hardlink.
-            let own_staging = before.st_nlink == 2
-                && self.dir.names(4096)?.iter().any(|entry| {
-                    entry.starts_with(".stage-")
-                        && rf::statat(&self.dir.fd, entry, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(
-                            |s| {
-                                (s.st_dev, s.st_ino, s.st_mode)
-                                    == (before.st_dev, before.st_ino, before.st_mode)
-                            },
-                        )
-                });
-            if !own_staging {
-                return Err(invalid("allocation record has foreign links"));
+            if !self.cleanup_staging {
+                return Err(invalid(
+                    "owner observation encountered an unfinished publication",
+                ));
+            }
+            // Under the exclusive lease, finish the exact crash-left atomic
+            // publication. Unknown external hardlinks remain a refusal.
+            let staging = self.dir.names(4096)?.into_iter().find(|entry| {
+                entry.starts_with(".stage-")
+                    && rf::statat(&self.dir.fd, entry, AtFlags::SYMLINK_NOFOLLOW).is_ok_and(|s| {
+                        (s.st_dev, s.st_ino, s.st_mode)
+                            == (before.st_dev, before.st_ino, before.st_mode)
+                    })
+            });
+            match (before.st_nlink, staging) {
+                (2, Some(staging)) => {
+                    rf::unlinkat(&self.dir.fd, staging, AtFlags::empty())?;
+                    rf::fsync(&self.dir.fd)?;
+                    before = rf::fstat(&fd)?;
+                    if before.st_nlink != 1 {
+                        return Err(invalid("allocation staging link did not converge"));
+                    }
+                }
+                _ => return Err(invalid("allocation record has foreign links")),
             }
         }
         let mut input = File::from(fd);
@@ -261,7 +317,7 @@ impl Journal {
         }
         Ok(())
     }
-    fn check_allocation(&self, intent: &Intent, allocation: &Allocation) -> io::Result<()> {
+    fn check_allocation_binding(&self, intent: &Intent, allocation: &Allocation) -> io::Result<()> {
         self.check_intent(intent)?;
         let request = &intent.request;
         if allocation.path != request.parent.join(&request.name)
@@ -272,6 +328,10 @@ impl Journal {
         {
             return Err(invalid("prepared allocation differs from its intent"));
         }
+        Ok(())
+    }
+    fn check_allocation(&self, intent: &Intent, allocation: &Allocation) -> io::Result<()> {
+        self.check_allocation_binding(intent, allocation)?;
         let root = Dir::open(&allocation.path)?;
         let git = root.child(".git".as_ref())?;
         let objects = git.child("objects".as_ref())?;
@@ -286,7 +346,7 @@ impl Journal {
         objects.verify()?;
         Ok(())
     }
-    fn prepared(&self, intent: &Intent) -> io::Result<Option<Prepared>> {
+    fn recorded_prepared(&self, intent: &Intent) -> io::Result<Option<Prepared>> {
         self.check_intent(intent)?;
         let Some(bytes) = self.read("prepared.json")? else {
             return Ok(None);
@@ -296,8 +356,32 @@ impl Journal {
         if prepared.schema != 1 || &prepared.intent != intent {
             return Err(invalid("unsupported or conflicting allocation preparation"));
         }
-        self.check_allocation(intent, &prepared.allocation)?;
+        self.check_allocation_binding(intent, &prepared.allocation)?;
         Ok(Some(prepared))
+    }
+    fn prepared(&self, intent: &Intent) -> io::Result<Option<Prepared>> {
+        let prepared = self.recorded_prepared(intent)?;
+        if let Some(value) = &prepared {
+            self.check_allocation(intent, &value.allocation)?;
+        }
+        Ok(prepared)
+    }
+    /// Observe the published, immutable allocation identity without opening
+    /// worker-mutable root/Git/objects. This grants no adoption, launch, stop
+    /// proof or collection permission. External anchors/records must validate.
+    pub fn registered_allocation(&self, intent: &Intent) -> io::Result<Option<Allocation>> {
+        let prepared = self.recorded_prepared(intent)?;
+        let manifest = self.read("manifest.json")?;
+        match (prepared, manifest) {
+            (_, None) => Ok(None),
+            (Some(prepared), Some(bytes)) if bytes == encode(&prepared)? => {
+                if self.read("prepared.json")?.as_deref() != Some(bytes.as_slice()) {
+                    return Err(invalid("manifest and preparation bytes differ"));
+                }
+                Ok(Some(prepared.allocation))
+            }
+            _ => Err(invalid("manifest has no matching immutable preparation")),
+        }
     }
     pub fn prepare(&self, git: &Git, intent: &Intent) -> io::Result<Preparation> {
         if let Some(prepared) = self.prepared(intent)? {
@@ -342,6 +426,79 @@ impl Journal {
         self.check_allocation(intent, allocation)?;
         Ok(())
     }
+    fn launch_prepared(&self, intent: &Intent, allocation: &Allocation) -> io::Result<Prepared> {
+        if self.manifest(intent)?.as_ref() != Some(allocation) {
+            return Err(invalid("launch requires its published allocation manifest"));
+        }
+        self.prepared(intent)?
+            .ok_or_else(|| invalid("launch has no durable preparation"))
+    }
+    /// Read the immutable owner without treating a missing receipt or dead
+    /// supervisor as proof that the generation is safe to reuse or collect.
+    pub fn launch_owner(
+        &self,
+        intent: &Intent,
+        allocation: &Allocation,
+    ) -> io::Result<Option<LaunchOwner>> {
+        if self.registered_allocation(intent)?.as_ref() != Some(allocation) {
+            return Err(invalid("launch owner has no matching published allocation"));
+        }
+        let prepared = Prepared {
+            schema: 1,
+            intent: intent.clone(),
+            allocation: allocation.clone(),
+        };
+        let Some(bytes) = self.read("launch.json")? else {
+            return Ok(None);
+        };
+        let launch: Launch = serde_json::from_slice(&bytes)
+            .map_err(|_| invalid("corrupt launch ownership record"))?;
+        if launch.schema != 2 || launch.prepared != prepared {
+            return Err(invalid("conflicting launch ownership record"));
+        }
+        validate_owner(&launch.owner)?;
+        Ok(Some(launch.owner))
+    }
+    /// Called while the identified child is waiting before exec. Errors can
+    /// leave a durable receipt: they never authorize release or a retry launch.
+    /// Keep this journal's exclusive lock through the admission callback.
+    pub fn claim_launch(
+        &self,
+        intent: &Intent,
+        allocation: &Allocation,
+        owner: LaunchOwner,
+    ) -> io::Result<LaunchClaim> {
+        validate_owner(&owner)?;
+        let prepared = self.launch_prepared(intent, allocation)?;
+        if self.dir.path != intent.request.parent.join(MANAGED_JOURNAL)
+            || intent.request.name != "checkout"
+        {
+            return Err(invalid(
+                "launch requires the canonical managed registration layout",
+            ));
+        }
+        let scope = managed_cwd(&allocation.path)?
+            .ok_or_else(|| invalid("launch allocation is not externally registered"))?;
+        if scope.checkout != allocation.path
+            || scope.controller != allocation.controller_path
+            || scope.generation != intent.request.generation
+        {
+            return Err(invalid("launch registration differs from its allocation"));
+        }
+        if let Some(existing) = self.launch_owner(intent, allocation)? {
+            return Ok(LaunchClaim::Existing(existing));
+        }
+        let launch = Launch {
+            schema: 2,
+            prepared,
+            owner,
+        };
+        self.write_once("launch.json", &encode(&launch)?)?;
+        if self.launch_owner(intent, allocation)?.as_ref() != Some(&launch.owner) {
+            return Err(invalid("published launch ownership changed"));
+        }
+        Ok(LaunchClaim::Granted)
+    }
     pub fn manifest(&self, intent: &Intent) -> io::Result<Option<Allocation>> {
         self.check_intent(intent)?;
         let Some(bytes) = self.read("manifest.json")? else {
@@ -355,6 +512,234 @@ impl Journal {
         }
         Ok(Some(prepared.allocation))
     }
+}
+/// Observe ownership independently of the writer's exclusive lease. All opens
+/// are no-create and read-only, records must be complete single-link objects,
+/// and no fsync, staging cleanup, flock or mutable task-Git access occurs.
+/// This is a diagnostic only: no result grants stop, adoption or relaunch.
+pub fn observe_launch_owner(
+    path: &Path,
+    intent: &Intent,
+    allocation: &Allocation,
+) -> io::Result<Option<LaunchOwner>> {
+    let dir = Dir::open(path)?;
+    let lock = rf::openat(
+        &dir.fd,
+        "allocation.lock",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let observer = Journal {
+        dir,
+        lock,
+        cleanup_staging: false,
+    };
+    observer.verify()?;
+    observer.launch_owner(intent, allocation)
+}
+
+/// A refusal context, never permission to execute a local installation or
+/// adopt a task. Mutable `.git` content is deliberately not inspected.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedCwd {
+    pub checkout: PathBuf,
+    pub controller: PathBuf,
+    pub generation: u32,
+    pub run: String,
+}
+
+/// Read the controller-owned sibling registration before any repository-local
+/// executable lookup. Copies with a different external parent/journal identity
+/// are not registrations; damage to an anchored registration is uncertainty.
+/// No lock, filesystem write or Git execution occurs here.
+pub fn managed_cwd(cwd: &Path) -> io::Result<Option<ManagedCwd>> {
+    let cwd = std::fs::canonicalize(cwd)?;
+    for checkout in cwd.ancestors() {
+        let Some(parent_path) = checkout.parent() else {
+            continue;
+        };
+        let journal_path = parent_path.join(MANAGED_JOURNAL);
+        let entry = match std::fs::symlink_metadata(&journal_path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+            Ok(entry) => entry,
+        };
+        // An ordinary entry with this name is not authority. The *shape* of a
+        // registration (self-owned real directories, as the writer creates
+        // them) is decided from metadata; once the shape matches, a failure to
+        // observe it is uncertainty, never absence (§7.2, R1).
+        let me = rustix::process::getuid().as_raw();
+        if !entry.file_type().is_dir()
+            || entry.uid() != me
+            || std::fs::symlink_metadata(parent_path)?.uid() != me
+        {
+            continue;
+        }
+        let (parent, journal) = match (Dir::open(parent_path), Dir::open(&journal_path)) {
+            (Ok(parent), Ok(journal)) => (parent, journal),
+            (Err(error), _) | (_, Err(error)) if error.kind() == io::ErrorKind::NotFound => {
+                continue;
+            }
+            (Err(error), _) | (_, Err(error)) => return Err(error),
+        };
+        let parent_id = identity(&parent.fd)?;
+        let journal_id = identity(&journal.fd)?;
+        let mut anchored = false;
+        for name in ["intent.json", "prepared.json", "manifest.json"] {
+            if !registration_shaped(&journal, name)? {
+                continue;
+            }
+            let bytes = read_registration(&journal, name)?;
+            let intent = if name == "intent.json" {
+                serde_json::from_slice::<Intent>(&bytes).ok()
+            } else {
+                serde_json::from_slice::<Prepared>(&bytes)
+                    .ok()
+                    .map(|p| p.intent)
+            };
+            anchored |= intent.is_some_and(|intent| {
+                intent.parent == parent_id
+                    || intent.journal == journal_id
+                    || intent.request.parent == parent_path
+            });
+        }
+        if !anchored {
+            continue;
+        }
+        let manifest = read_registration(&journal, "manifest.json")?;
+        let prepared: Prepared = serde_json::from_slice(&manifest)
+            .map_err(|_| invalid("managed registration is corrupt"))?;
+        if prepared.intent.parent != parent_id || prepared.intent.journal != journal_id {
+            return Err(invalid("anchored managed registration identity changed"));
+        }
+        let request = &prepared.intent.request;
+        let allocation = &prepared.allocation;
+        if request.parent != parent_path {
+            return Err(invalid("managed generation container moved"));
+        }
+        if prepared.schema != 1
+            || prepared.intent.schema != 1
+            || request.name != "checkout"
+            || request.generation == 0
+            || allocation.path != checkout
+            || allocation.base != request.base
+            || allocation.branch != request.branch
+            || allocation.controller_path != request.common
+            || allocation.controller_identity != prepared.intent.controller
+        {
+            return Err(invalid(
+                "managed registration conflicts with its allocation",
+            ));
+        }
+        oid(&request.base)?;
+        task_ref(&request.branch)?;
+        if read_registration(&journal, "prepared.json")? != encode(&prepared)?
+            || read_registration(&journal, "intent.json")? != encode(&prepared.intent)?
+        {
+            return Err(invalid("managed registration has no matching preparation"));
+        }
+        let root = Dir::open(checkout)?;
+        let controller = Dir::open(&allocation.controller_path)?;
+        if identity(&root.fd)? != allocation.root_identity
+            || identity(&controller.fd)? != allocation.controller_identity
+            || allocation.controller_path.starts_with(checkout)
+        {
+            return Err(invalid("managed registration directory identity changed"));
+        }
+        root.verify()?;
+        controller.verify()?;
+        journal.verify()?;
+        parent.verify()?;
+        let run = allocation
+            .branch
+            .split('/')
+            .nth(3)
+            .ok_or_else(|| invalid("invalid managed task ref"))?;
+        return Ok(Some(ManagedCwd {
+            checkout: checkout.to_owned(),
+            controller: allocation.controller_path.clone(),
+            generation: request.generation,
+            run: run.to_owned(),
+        }));
+    }
+    Ok(None)
+}
+/// Whether `name` in a self-owned journal has the shape the writer produces
+/// (a single-link, self-owned regular file within the record bound). Absence
+/// and other shapes are `false`; any other observation failure is `Err`.
+fn registration_shaped(dir: &Dir, name: &str) -> io::Result<bool> {
+    let stat = match rf::statat(&dir.fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(
+        rf::FileType::from_raw_mode(stat.st_mode) == rf::FileType::RegularFile
+            && stat.st_uid == rustix::process::getuid().as_raw()
+            && stat.st_nlink == 1
+            && stat.st_size >= 0
+            && stat.st_size as u64 <= MAX_RECORD,
+    )
+}
+
+fn read_registration(dir: &Dir, name: &str) -> io::Result<Vec<u8>> {
+    dir.verify()?;
+    let fd = rf::openat(
+        &dir.fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    regular_owned(&fd)?;
+    let before = rf::fstat(&fd)?;
+    if before.st_nlink != 1 || before.st_size < 0 || before.st_size as u64 > MAX_RECORD {
+        return Err(invalid("unsafe managed registration record"));
+    }
+    let mut file = File::from(fd);
+    let mut bytes = Vec::new();
+    Read::by_ref(&mut file)
+        .take(MAX_RECORD + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_RECORD
+        || !super::same_stat(&before, &rf::fstat(&file)?)
+        || !super::same_stat(
+            &before,
+            &rf::statat(&dir.fd, name, AtFlags::SYMLINK_NOFOLLOW)?,
+        )
+    {
+        return Err(invalid("managed registration changed during observation"));
+    }
+    dir.verify()?;
+    Ok(bytes)
+}
+
+fn validate_owner(owner: &LaunchOwner) -> io::Result<()> {
+    component(&owner.invocation)?;
+    let epoch = owner
+        .boot_epoch
+        .strip_prefix("linux:")
+        .or_else(|| owner.boot_epoch.strip_prefix("darwin:"))
+        .ok_or_else(|| invalid("missing or unsupported launch boot epoch"))?;
+    if epoch.len() != 32
+        || epoch
+            .bytes()
+            .any(|b| !b.is_ascii_digit() && !(b'a'..=b'f').contains(&b))
+        || epoch.bytes().all(|b| b == b'0')
+    {
+        return Err(invalid("invalid launch boot epoch"));
+    }
+    let valid = |p: Process| {
+        p.pid > 0 && p.pid <= i32::MAX as u32 && p.pgid > 0 && p.pgid <= i32::MAX as u32
+    };
+    if owner.attempt == 0
+        || !valid(owner.supervisor)
+        || !valid(owner.child)
+        || owner.child.pid != owner.child.pgid
+        || owner.supervisor.pid == owner.child.pid
+    {
+        return Err(invalid("invalid exclusive launch ownership"));
+    }
+    Ok(())
 }
 fn regular_owned(fd: &impl std::os::fd::AsFd) -> io::Result<()> {
     let stat = rf::fstat(fd)?;

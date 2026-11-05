@@ -133,6 +133,9 @@ fn parse_exec(args: &[OsString]) -> Result<ExecRequest, String> {
     let checkout = checkout.ok_or("--checkout is required")?;
     let scratch = scratch.ok_or("--scratch is required")?;
     match kind {
+        ProfileKind::ManagedWorker => {
+            return Err("managed-worker requires the allocation-owning launcher".into());
+        }
         ProfileKind::Verify => {
             if cache.is_none() {
                 return Err("--profile verify requires --cache".into());
@@ -200,6 +203,9 @@ pub fn run(command: SandboxCommand) -> Reply {
         return usage_error(&format!("not a directory: {}", missing.display()));
     }
     let profile = match request.kind {
+        ProfileKind::ManagedWorker => {
+            return usage_error("managed-worker requires the allocation-owning launcher");
+        }
         ProfileKind::Verify => af_sandbox::verify_profile(
             &VerifyPaths {
                 checkout: request.checkout.clone(),

@@ -338,3 +338,72 @@ fn prepared_receipt_requires_syncable_private_git_metadata() {
     ));
     fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn external_managed_registration_is_readonly_and_ignores_mutable_private_git() {
+    use af_git::task::journal::{MANAGED_JOURNAL, managed_cwd};
+    let (root, mut request, ctl) = fixture("managed-registration");
+    fs::rename(root.join("journal"), root.join(MANAGED_JOURNAL)).unwrap();
+    request.name = "checkout".into();
+    let journal = Journal::open(&root.join(MANAGED_JOURNAL)).unwrap();
+    let intent = journal.begin(request).unwrap();
+    let a = ready(journal.prepare(&ctl, &intent).unwrap());
+    assert!(
+        managed_cwd(&a.path).is_err(),
+        "unpublished registration is uncertain"
+    );
+    journal.publish(&intent, &a).unwrap();
+    let original = fs::read(root.join(MANAGED_JOURNAL).join("manifest.json")).unwrap();
+    let scope = managed_cwd(&a.path).unwrap().unwrap();
+    assert_eq!(scope.checkout, a.path);
+    assert_eq!(scope.controller, a.controller_path);
+    assert_eq!(scope.generation, 1);
+    assert_eq!(scope.run, "run");
+    fs::rename(a.path.join(".git"), a.path.join("worker-mutated-git")).unwrap();
+    fs::create_dir(a.path.join(".git")).unwrap();
+    assert_eq!(
+        managed_cwd(&a.path).unwrap(),
+        Some(scope.clone()),
+        "private Git cannot erase external registration"
+    );
+    std::os::unix::fs::symlink(&a.path, root.join("alias")).unwrap();
+    fs::create_dir(a.path.join("nested")).unwrap();
+    assert_eq!(
+        managed_cwd(&root.join("alias/nested")).unwrap(),
+        Some(scope)
+    );
+    // The ordinary control must be outside the anchored generation container.
+    // A sibling inside that container is itself an uncertain moved task root.
+    let other = root.with_extension("ordinary");
+    let _ = fs::remove_dir_all(&other);
+    fs::create_dir_all(other.join("checkout")).unwrap();
+    fs::create_dir(other.join(MANAGED_JOURNAL)).unwrap();
+    for name in ["intent.json", "prepared.json", "manifest.json"] {
+        fs::copy(
+            root.join(MANAGED_JOURNAL).join(name),
+            other.join(MANAGED_JOURNAL).join(name),
+        )
+        .unwrap();
+    }
+    assert!(
+        managed_cwd(&other.join("checkout")).unwrap().is_none(),
+        "exact copied records cannot claim other inodes"
+    );
+    assert_eq!(
+        fs::read(root.join(MANAGED_JOURNAL).join("manifest.json")).unwrap(),
+        original
+    );
+    fs::rename(&a.path, root.join("preserved")).unwrap();
+    fs::create_dir(&a.path).unwrap();
+    assert!(
+        managed_cwd(&a.path).is_err(),
+        "replaced registered root remains uncertain"
+    );
+    assert_eq!(
+        fs::read(root.join(MANAGED_JOURNAL).join("manifest.json")).unwrap(),
+        original
+    );
+    drop(journal);
+    fs::remove_dir_all(other).unwrap();
+    fs::remove_dir_all(root).unwrap();
+}

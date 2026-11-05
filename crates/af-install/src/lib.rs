@@ -144,6 +144,11 @@ fn stale_warning(record: &KitRecord) -> Option<String> {
 }
 
 pub fn relay(cwd: &Path) -> Relay {
+    match af_git::task::journal::managed_cwd(cwd) {
+        Ok(Some(_)) => return Relay::Unverified("managed task data cannot supply a controller installation; use the registered controller workspace".into()),
+        Err(_) => return Relay::Unverified("managed task registration cannot be verified; use the controller workspace for status or recovery".into()),
+        Ok(None) => {}
+    }
     if let Some(own) = self_installation() {
         return match own {
             // One fd: the file verify_binary() opened and checked must be the

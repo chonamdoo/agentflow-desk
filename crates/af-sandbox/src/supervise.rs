@@ -21,7 +21,8 @@
 //! truncation flag never changes the exit status or `timed_out`.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -485,15 +486,214 @@ where
 /// [`run`], telling `on_start` the child's `(pid, start_time)` once it runs
 /// (a caller records it so a later process can confirm it is gone).
 pub fn run_observed<F>(
-    mut command: Command,
+    command: Command,
     limits: Limits,
-    mut confine: F,
+    confine: F,
     on_start: &mut dyn FnMut(u32, Option<u64>),
 ) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
+    run_inner(command, limits, confine, on_start, None)
+}
+
+/// An identified child waiting before confinement and exec. Its new session
+/// and process group both have `pid` as their identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub boot_epoch: crate::epoch::BootEpoch,
+    pub pid: u32,
+    pub start_time: u64,
+    pub pgid: u32,
+}
+
+impl ProcessIdentity {
+    /// Durable managed recovery must reject a foreign/unobserved boot epoch
+    /// before consulting a reusable PID/start pair. An error means unknown.
+    pub fn still_running(self) -> io::Result<bool> {
+        self.boot_epoch.require_current()?;
+        Ok(still_running(self.pid, self.start_time))
+    }
+}
+
+/// Hold the child before exec until `admit` accepts its identity. A managed
+/// caller must durably publish exclusive ownership in that callback. An error,
+/// panic, or loss of the parent closes the gate without running worker code.
+/// This primitive does not publish an ownership receipt itself.
+pub fn run_admitted<F>(
+    command: Command,
+    limits: Limits,
+    confine: F,
+    admit: &mut dyn FnMut(ProcessIdentity) -> io::Result<()>,
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    run_inner(command, limits, confine, &mut |_, _| {}, Some(admit))
+}
+
+type Admission<'a> = &'a mut dyn FnMut(ProcessIdentity) -> io::Result<()>;
+
+fn above_stdio(channel: UnixStream) -> io::Result<UnixStream> {
+    if channel.as_raw_fd() > libc::STDERR_FILENO {
+        return Ok(channel);
+    }
+    loop {
+        // SAFETY: duplicate an owned, open descriptor before any fork. The
+        // new descriptor belongs to the returned stream and is close-on-exec.
+        let fd = unsafe { libc::fcntl(channel.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd >= 0 {
+            // SAFETY: successful fcntl returned a new exclusively owned fd.
+            return Ok(unsafe { UnixStream::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+// Only async-signal-safe syscalls run on the child side of this handshake.
+fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
+    // SAFETY: these descriptors were allocated before spawn. The parent's
+    // endpoint must not survive in the child: parent death must yield EOF.
+    unsafe { libc::close(parent_fd) };
+    let pid = std::process::id().to_ne_bytes();
+    let mut written = 0;
+    while written < pid.len() {
+        // SAFETY: the remaining initialized bytes are valid for this write.
+        let n = unsafe { libc::write(fd, pid[written..].as_ptr().cast(), pid.len() - written) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        written += usize::try_from(n).unwrap_or(0);
+    }
+    let mut release = 0_u8;
+    loop {
+        // SAFETY: release is a writable byte; the descriptor remains open.
+        let n = unsafe { libc::read(fd, (&raw mut release).cast(), 1) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        return if n == 1 && release == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(libc::ECANCELED))
+        };
+    }
+}
+
+enum SpawnFailure {
+    Spawn(io::Error),
+    Admission(io::Error),
+}
+
+fn spawn_admitted(
+    mut command: Command,
+    channel: UnixStream,
+    boot_epoch: crate::epoch::BootEpoch,
+    admit: Admission<'_>,
+) -> Result<std::process::Child, SpawnFailure> {
+    use std::io::{Read, Write};
+    // Command::spawn waits for exec. Run that wait on a scoped thread so the
+    // controller can publish the child's ownership while exec is still held.
+    std::thread::scope(move |scope| {
+        // A local owner ensures unwinding the callback closes the channel
+        // BEFORE scope joins the blocked spawn thread.
+        let mut channel = channel;
+        let spawn = scope.spawn(move || command.spawn());
+        let mut callback_ran = false;
+        let accepted = (|| {
+            let mut bytes = [0_u8; 4];
+            channel.read_exact(&mut bytes)?;
+            let pid = u32::from_ne_bytes(bytes);
+            let start_time =
+                start_time_of(pid).ok_or_else(|| io::Error::other("child identity unavailable"))?;
+            let raw_pid = libc::pid_t::try_from(pid)
+                .map_err(|_| io::Error::other("child identity invalid"))?;
+            // SAFETY: read-only process-group observation of the waiting child.
+            if pid == 0 || unsafe { libc::getpgid(raw_pid) } != raw_pid {
+                return Err(io::Error::other("child process group unavailable"));
+            }
+            if interrupted() {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            callback_ran = true;
+            admit(ProcessIdentity {
+                boot_epoch,
+                pid,
+                start_time,
+                pgid: pid,
+            })?;
+            if interrupted() {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            channel.write_all(&[1])
+        })();
+        drop(channel);
+        let spawned = spawn
+            .join()
+            .map_err(|_| SpawnFailure::Spawn(io::Error::other("spawn thread failed")))?;
+        if let Err(error) = accepted {
+            if callback_ran {
+                return Err(SpawnFailure::Admission(error));
+            }
+            // A failed chdir/setsid occurs before the handshake writes its PID.
+            // EOF is a symptom; preserve the actual child-side spawn error.
+            // The inverse: the parent refused before the callback (identity,
+            // interrupt) and closed the gate, so the child's ECANCELED is
+            // only the symptom of that refusal (R3).
+            return match spawned {
+                Err(child) if child.raw_os_error() == Some(libc::ECANCELED) => {
+                    Err(SpawnFailure::Admission(error))
+                }
+                Err(error) => Err(SpawnFailure::Spawn(error)),
+                Ok(_) => Err(SpawnFailure::Admission(error)),
+            };
+        }
+        spawned.map_err(SpawnFailure::Spawn)
+    })
+}
+
+fn run_inner<F>(
+    mut command: Command,
+    limits: Limits,
+    mut confine: F,
+    on_start: &mut dyn FnMut(u32, Option<u64>),
+    admit: Option<Admission<'_>>,
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    // Observe before creating a child. Failure never falls back to a bare
+    // PID/start receipt; legacy observed executions do not use this path.
+    let boot_epoch = admit
+        .as_ref()
+        .map(|_| crate::epoch::current())
+        .transpose()?;
     become_subreaper()?;
+    let (parent, child_gate) = if admit.is_some() {
+        let (parent, child) = UnixStream::pair()?;
+        // Command installs its standard streams before pre_exec. Endpoints
+        // allocated as 0/1/2 would be replaced, so pin both above stdio.
+        let parent = above_stdio(parent)?;
+        let child = above_stdio(child)?;
+        (Some(parent), Some(child))
+    } else {
+        (None, None)
+    };
+    let parent_fd = parent.as_ref().map(AsRawFd::as_raw_fd);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -506,15 +706,32 @@ where
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
+            if let Some(gate) = &child_gate {
+                child_admission(gate.as_raw_fd(), parent_fd.expect("admission endpoint"))?;
+            }
             confine()
         })
     };
 
-    let mut child = match command.spawn() {
+    let spawned = if let Some(admit) = admit {
+        spawn_admitted(
+            command,
+            parent.expect("admission endpoint"),
+            boot_epoch.expect("admission epoch"),
+            admit,
+        )
+    } else {
+        command.spawn().map_err(SpawnFailure::Spawn)
+    };
+    let mut child = match spawned {
         Ok(child) => child,
-        Err(error) => {
+        Err(SpawnFailure::Admission(error)) => return Err(error),
+        Err(SpawnFailure::Spawn(error)) => {
+            let Some(errno) = error.raw_os_error() else {
+                return Err(error);
+            };
             return Ok(Outcome {
-                spawn_errno: Some(error.raw_os_error().unwrap_or(0)),
+                spawn_errno: Some(errno),
                 ..Outcome::default()
             });
         }

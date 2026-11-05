@@ -699,6 +699,28 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    // A managed checkout is mutable worker data, including its private Git.
+    // Refuse before self-handled mutations and before either relay shortcut.
+    // This external, read-only lookup never trusts task-local kit metadata.
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("--version" | "help" | "--help")
+    ) {
+        let scope = std::env::current_dir()
+            .map_err(|_| ())
+            .and_then(|cwd| af_git::task::journal::managed_cwd(&cwd).map_err(|_| ()));
+        let why = match scope {
+            Ok(Some(scope)) => Some(format!("managed_task_workspace: controller commands must run from the registered controller or integration workspace; there use af status, af continue, or af abort --run {}", scope.run)),
+            Err(()) => Some("managed_task_workspace: external task registration is unavailable; use the controller workspace for status, continue, or abort".to_owned()),
+            Ok(None) => None,
+        };
+        if let Some(why) = why {
+            if args.first().is_some_and(|arg| arg == "hook") {
+                return write_all("", &format!("af hook: {why}; no judgement made\n"), 0);
+            }
+            return write_all("", &format!("af: {why}\n"), 2);
+        }
+    }
     if relayable(&args) {
         let relay = match std::env::current_dir() {
             Ok(cwd) => af_install::relay(&cwd),
