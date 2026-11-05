@@ -553,6 +553,54 @@ fn above_stdio(channel: UnixStream) -> io::Result<UnixStream> {
     }
 }
 
+/// The command inherits only its standard streams (allow-list: 0, 1, 2).
+/// Every other descriptor — including one the supervisor's own parent left
+/// without close-on-exec — is marked close-on-exec as the last pre-exec
+/// step, so it closes at `exec` while the standard library's exec-error
+/// channel still works. Runs between fork and exec: system calls only.
+fn inherit_only_standard_streams() -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        const CLOSE_RANGE_CLOEXEC: libc::c_uint = 1 << 2;
+        // SAFETY: close_range only changes descriptor flags of this process.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_close_range,
+                3 as libc::c_uint,
+                libc::c_uint::MAX,
+                CLOSE_RANGE_CLOEXEC,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(error.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+            return Err(error);
+        }
+    }
+    // Kernels without close_range(CLOSE_RANGE_CLOEXEC), and Darwin.
+    let mut limit = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: getrlimit writes the structure it is given.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = libc::c_int::try_from(limit.rlim_cur.min(1 << 20)).unwrap_or(1 << 20);
+    for fd in 3..end {
+        // SAFETY: F_SETFD on a descriptor number; EBADF (not open) is fine.
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EBADF) {
+                return Err(error);
+            }
+        }
+    }
+    Ok(())
+}
+
 // Only async-signal-safe syscalls run on the child side of this handshake.
 fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
     // SAFETY: these descriptors were allocated before spawn. The parent's
@@ -709,7 +757,8 @@ where
             if let Some(gate) = &child_gate {
                 child_admission(gate.as_raw_fd(), parent_fd.expect("admission endpoint"))?;
             }
-            confine()
+            confine()?;
+            inherit_only_standard_streams()
         })
     };
 
