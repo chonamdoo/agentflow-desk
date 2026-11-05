@@ -16,9 +16,13 @@
 //! and abstract sockets); see [`backend`] for what it does not mediate.
 
 pub mod backend;
+pub mod epoch;
+#[cfg(target_os = "linux")]
+pub mod landlock;
 pub mod network;
 pub mod profile;
 pub mod protect;
+pub mod seatbelt;
 pub mod supervise;
 
 use std::ffi::OsString;
@@ -28,7 +32,8 @@ use std::process::Command;
 pub use backend::{Backend, PrepareError, REQUIRED_ABI, SCOPE_ABI, launchable, probe};
 pub use network::{ISOLATION_FAILED_ERRNO, Network};
 pub use profile::{
-    Profile, ProfileKind, ReviewerPaths, SystemView, VerifyPaths, reviewer_profile, verify_profile,
+    ManagedProtection, ManagedWorkerPaths, Profile, ProfileKind, ReviewerPaths, SystemView,
+    VerifyPaths, managed_worker_profile, reviewer_profile, verify_profile,
 };
 pub use protect::{Conflict, launchable_checked};
 pub use supervise::{KILL_GRACE, Limits, Outcome, interrupt_handlers, interrupted, still_running};
@@ -48,6 +53,13 @@ impl std::fmt::Display for ExecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ExecError::Unavailable(backend) => match backend.abi() {
+                None if cfg!(target_os = "macos") => {
+                    write!(
+                        f,
+                        "sandbox backend unavailable: {} does not run",
+                        seatbelt::SANDBOX_EXEC
+                    )
+                }
                 Some(abi) => write!(
                     f,
                     "sandbox backend unavailable: landlock abi {abi} < {REQUIRED_ABI}"
@@ -110,15 +122,74 @@ pub fn execute_observed(
     limits: Limits,
     on_start: &mut dyn FnMut(u32, Option<u64>),
 ) -> Result<Outcome, ExecError> {
+    execute_started(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        Start::Observed(on_start),
+    )
+}
+
+/// [`execute`] with a pre-exec ownership admission gate (§7.1a). Backend and
+/// protected-path checks finish before a child is created; its callback must
+/// durably publish exclusive ownership before returning success.
+pub fn execute_admitted(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    admit: &mut dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()>,
+) -> Result<Outcome, ExecError> {
+    execute_started(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        Start::Admitted(admit),
+    )
+}
+
+enum Start<'a> {
+    Observed(&'a mut dyn FnMut(u32, Option<u64>)),
+    Admitted(&'a mut dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()>),
+}
+
+fn execute_started(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    start: Start<'_>,
+) -> Result<Outcome, ExecError> {
+    if profile.kind == ProfileKind::ManagedWorker
+        && (!matches!(&start, Start::Admitted(_))
+            || profile.protected_roots.is_empty()
+            || profile.inherit_env)
+    {
+        return Err(ExecError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "managed worker requires pre-exec ownership, external protection and explicit environment",
+        )));
+    }
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
     let Some((program, args)) = argv.split_first() else {
         return Err(ExecError::Io(std::io::Error::other("empty argv")));
     };
-    let mut prepared = backend::prepare(backend, profile).map_err(ExecError::Prepare)?;
+    let mut prepared =
+        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
     // Checked against the descriptors the rules are built from (§9 (e)).
     protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
+    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
+    // Seatbelt wraps the command line (`sandbox-exec -p …`); Landlock keeps it.
+    let (program, args) = prepared.command_line(program, args);
     let mut command = Command::new(program);
     command.args(args).current_dir(&profile.cwd);
     if !profile.inherit_env {
@@ -127,12 +198,17 @@ pub fn execute_observed(
     for (key, value) in &profile.env {
         command.env(key, value);
     }
-    supervise::run_observed(
-        command,
-        limits,
-        move || prepared.confine_in_child(),
-        on_start,
-    )
+    match start {
+        Start::Observed(on_start) => supervise::run_observed(
+            command,
+            limits,
+            move || prepared.confine_in_child(),
+            on_start,
+        ),
+        Start::Admitted(admit) => {
+            supervise::run_admitted(command, limits, move || prepared.confine_in_child(), admit)
+        }
+    }
     .map_err(ExecError::Io)
 }
 
@@ -188,15 +264,13 @@ fn json_opt<T: std::fmt::Display>(value: Option<T>) -> String {
 
 /// The probe as one JSON object with sorted keys.
 pub fn probe_json(backend: Backend) -> String {
-    let profiles: Vec<String> = launchable(backend, ProfileKind::ALL.to_vec())
+    let profiles: Vec<String> = launchable(backend, ProfileKind::DIAGNOSTIC.to_vec())
         .iter()
         .map(|kind| format!("\"{}\"", kind.name()))
         .collect();
-    let name = if backend.is_available() {
-        "\"landlock\""
-    } else {
-        "null"
-    };
+    let name = backend
+        .name()
+        .map_or_else(|| "null".to_owned(), |n| format!("\"{n}\""));
     format!(
         "{{\"abi\": {}, \"backend\": {name}, \"launchable_profiles\": [{}], \"required_abi\": {REQUIRED_ABI}, \"scope\": {}}}",
         json_opt(backend.abi()),
@@ -238,6 +312,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn review_managed_profile_requires_pre_exec_owner_and_protection() {
+        let mut profile = reviewer_profile(&ReviewerPaths {
+            checkout: "/".into(),
+            scratch: "/tmp/private-worker".into(),
+            provider_state: "/tmp/private-home".into(),
+        });
+        profile.kind = ProfileKind::ManagedWorker;
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(1),
+            grace: KILL_GRACE,
+            output_limit: 1024,
+        };
+        let mut called = false;
+        let observed = execute_observed(
+            Backend::Unavailable { abi: None },
+            &profile,
+            &[],
+            &["/bin/true".into()],
+            limits,
+            &mut |_, _| called = true,
+        );
+        assert!(!called);
+        assert!(
+            matches!(observed, Err(ExecError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{observed:?}"
+        );
+        let admitted = execute_admitted(
+            Backend::Unavailable { abi: None },
+            &profile,
+            &[],
+            &["/bin/true".into()],
+            limits,
+            &mut |_| {
+                called = true;
+                Ok(())
+            },
+        );
+        assert!(!called);
+        assert!(
+            matches!(admitted, Err(ExecError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+            "{admitted:?}"
+        );
+    }
+
+    #[test]
     fn probe_without_backend_lists_no_launchable_profile() {
         assert_eq!(
             probe_json(backend::classify_abi(0)),
@@ -272,6 +391,23 @@ mod tests {
         for unavailable in [backend::classify_abi(0), backend::classify_abi(2)] {
             let result = execute(unavailable, &profile, &[], &["/bin/true".into()], limits);
             assert!(matches!(result, Err(ExecError::Unavailable(_))));
+            let mut admitted = false;
+            let result = execute_admitted(
+                unavailable,
+                &profile,
+                &[],
+                &["/bin/true".into()],
+                limits,
+                &mut |_| {
+                    admitted = true;
+                    Ok(())
+                },
+            );
+            assert!(matches!(result, Err(ExecError::Unavailable(_))));
+            assert!(
+                !admitted,
+                "unavailable sandbox must not claim launch ownership"
+            );
         }
     }
 
@@ -294,6 +430,108 @@ mod tests {
             "network_isolation_failed"
         );
         assert_eq!(errno_name(libc::EPERM), "EPERM");
+    }
+
+    /// macOS Seatbelt (§32.x feat/1b-darwin-port step 3): a verify-shaped
+    /// profile reads only its rules, writes only its writable roots, keeps a
+    /// protected host configuration name unwritable even inside a writable
+    /// root, and an isolated child has no network. Runs on the macOS CI
+    /// runner only.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn seatbelt_confines_reads_writes_protected_names_and_network() {
+        let backend = backend::probe();
+        assert_eq!(backend, Backend::Seatbelt, "sandbox-exec must run on macOS");
+        let base = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("af-seatbelt-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (checkout, cache, scratch, outside) = (
+            base.join("checkout"),
+            base.join("cache"),
+            base.join("scratch"),
+            base.join("outside"),
+        );
+        for dir in [
+            &checkout,
+            &cache,
+            &scratch,
+            &outside,
+            &scratch.join(".claude"),
+        ] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(outside.join("secret.txt"), "no\n").unwrap();
+        std::fs::write(checkout.join("in.txt"), "yes\n").unwrap();
+        let mut profile = verify_profile(
+            &VerifyPaths {
+                checkout: checkout.clone(),
+                cache,
+                scratch: scratch.clone(),
+                toolchain_dirs: Vec::new(),
+            },
+            &system_view(),
+        );
+        let limits = Limits {
+            timeout: std::time::Duration::from_secs(20),
+            grace: KILL_GRACE,
+            output_limit: 8192,
+        };
+        let sh = |script: String| -> Vec<OsString> {
+            vec!["/bin/sh".into(), "-c".into(), script.into()]
+        };
+        let run = |profile: &Profile, script: String| {
+            execute(
+                backend,
+                profile,
+                std::slice::from_ref(&scratch),
+                &sh(script),
+                limits,
+            )
+            .unwrap()
+        };
+        let ok = run(
+            &profile,
+            format!(
+                "cat {}/in.txt && echo w > {}/w.txt",
+                checkout.display(),
+                scratch.display()
+            ),
+        );
+        assert_eq!(
+            ok.exit_code,
+            Some(0),
+            "{:?}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        assert!(scratch.join("w.txt").is_file());
+        let read = run(&profile, format!("cat {}/secret.txt", outside.display()));
+        assert_ne!(
+            read.exit_code,
+            Some(0),
+            "a read outside the rules is denied"
+        );
+        let write = run(&profile, format!("echo x > {}/x.txt", outside.display()));
+        assert_ne!(
+            write.exit_code,
+            Some(0),
+            "a write outside the writable roots is denied"
+        );
+        assert!(!outside.join("x.txt").exists());
+        let protected = run(
+            &profile,
+            format!("echo x > {}/.claude/settings.json", scratch.display()),
+        );
+        assert_ne!(
+            protected.exit_code,
+            Some(0),
+            "a protected name stays unwritable inside a writable root"
+        );
+        assert!(!scratch.join(".claude/settings.json").exists());
+        profile.network = Network::Isolated;
+        let net = run(&profile, "/usr/bin/nc -z -G 3 1.1.1.1 443".to_owned());
+        assert_ne!(net.exit_code, Some(0), "an isolated child has no network");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// An isolated profile runs in a network namespace of its own, or not at

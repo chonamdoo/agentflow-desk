@@ -30,6 +30,7 @@
 mod claim;
 mod compose;
 mod conformance;
+mod cost;
 mod decl;
 mod doctor;
 mod events;
@@ -69,6 +70,7 @@ mod watch;
 
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -89,7 +91,11 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af start --composition <id> [options] \
                      | af status [--run <uuidv7> | --worktree int-<run>] [--summary] \
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
-                     [--approve <token>] [--clear-stale-lock] | af abort [--run <uuidv7>] \
+                     [--approve <token>] [--clear-stale-lock] \
+                     | af continue --command <file|-> | af continue --resolve-command <uuidv7> \
+                     | af continue --inspect-action approve|takeover | af continue --command-schema \
+                     | af cost (--run <uuidv7> | --since <UTC timestamp>) [--by kind|attempt|task|node|path|stage|model|composition|strata|run] \
+                     | af abort [--run <uuidv7>] \
                      | af verify-done [--run <uuidv7> | --worktree int-<run>] \
                      | af install [options] | af uninstall [--root <dir>] [--purge-state [--apply]] \
                      | af gc [--apply] | af doctor [--refresh] \
@@ -196,6 +202,7 @@ enum Command {
     Replay(String),
     ReplayExport(String),
     Export(export::ExportOpts),
+    Cost(cost::Opts),
     Start(Vec<String>),
     Continue(lifecycle::ContinueOpts),
     Decl(decl::DeclCommand),
@@ -306,7 +313,9 @@ fn parse(args: &[String]) -> Option<Command> {
             Some(Command::ReplayExport((*file).to_owned()))
         }
         ["export", rest @ ..] => export::parse(rest).map(Command::Export),
+        ["cost", rest @ ..] => cost::parse(rest).map(Command::Cost),
         ["start", ..] => Some(Command::Start(args[1..].to_vec())),
+        ["continue", "--command-schema"] => Some(Command::Schema("command-request")),
         ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
         ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
@@ -353,7 +362,19 @@ fn relayable(args: &[String]) -> bool {
 /// Replace this process with `file` (a verified fd): argv and stdin are
 /// passed unchanged (#137). Returns only on failure.
 fn exec_fd(file: &std::fs::File, argv0: &OsString, args: &[OsString]) -> io::Error {
-    let path = format!("/proc/self/fd/{}", file.as_raw_fd());
+    // Linux runs the verified inode through its fd. macOS has no fexecve:
+    // the fd's current path (F_GETPATH) is run — the window between the
+    // check and the exec is the port's recorded TOCTOU (§32.x feat/1b-darwin-port).
+    #[cfg(target_os = "linux")]
+    let path = std::ffi::OsString::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    #[cfg(not(target_os = "linux"))]
+    let path = match rustix::fs::getpath(file) {
+        Ok(p) => {
+            use std::os::unix::ffi::OsStrExt as _;
+            std::ffi::OsString::from(std::ffi::OsStr::from_bytes(p.as_bytes()))
+        }
+        Err(e) => return e.into(),
+    };
     std::process::Command::new(path)
         .arg0(argv0)
         .args(args)
@@ -449,7 +470,8 @@ fn delegate_install(record: &af_install::kitjson::KitRecord, args: &[String]) ->
     if origin_version.is_none() || origin_version < installed_version {
         return unavailable("is older than the installed kit (or has no recorded version)");
     }
-    let same = std::fs::metadata("/proc/self/exe")
+    let same = af_install::self_exe()
+        .and_then(std::fs::metadata)
         .ok()
         .zip(file.metadata().ok())
         .is_some_and(|(a, b)| {
@@ -492,9 +514,11 @@ fn install(args: &[String]) -> Outcome {
     }
     let cwd = cwd()?;
     let exe =
-        std::fs::read_link("/proc/self/exe").map_err(|e| (format!("/proc/self/exe: {e}"), 1))?;
+        af_install::self_exe_resolved().map_err(|e| (format!("this executable's path: {e}"), 1))?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-    let bytes = std::fs::read("/proc/self/exe").map_err(|e| (format!("/proc/self/exe: {e}"), 1))?;
+    let bytes = af_install::self_exe()
+        .and_then(std::fs::read)
+        .map_err(|e| (format!("this executable's bytes: {e}"), 1))?;
     let origin = inst::Origin {
         path: &exe,
         bytes: &bytes,
@@ -627,6 +651,7 @@ fn run(command: &Command) -> Outcome {
         Command::Replay(run) => replay(run),
         Command::ReplayExport(file) => export::replay_export(file),
         Command::Export(opts) => export::run(opts),
+        Command::Cost(opts) => cost::run(opts),
         Command::Start(args) => start::run(args).map(|(t, c)| (with_receipt("start", t, c), c)),
         Command::Continue(opts) => {
             lifecycle::continue_cmd(opts).map(|(t, c)| (with_receipt("continue", t, c), c))
@@ -674,6 +699,28 @@ fn main() -> ExitCode {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    // A managed checkout is mutable worker data, including its private Git.
+    // Refuse before self-handled mutations and before either relay shortcut.
+    // This external, read-only lookup never trusts task-local kit metadata.
+    if !matches!(
+        args.first().map(String::as_str),
+        Some("--version" | "help" | "--help")
+    ) {
+        let scope = std::env::current_dir()
+            .map_err(|_| ())
+            .and_then(|cwd| af_git::task::journal::managed_cwd(&cwd).map_err(|_| ()));
+        let why = match scope {
+            Ok(Some(scope)) => Some(format!("managed_task_workspace: controller commands must run from the registered controller or integration workspace; there use af status, af continue, or af abort --run {}", scope.run)),
+            Err(()) => Some("managed_task_workspace: external task registration is unavailable; use the controller workspace for status, continue, or abort".to_owned()),
+            Ok(None) => None,
+        };
+        if let Some(why) = why {
+            if args.first().is_some_and(|arg| arg == "hook") {
+                return write_all("", &format!("af hook: {why}; no judgement made\n"), 0);
+            }
+            return write_all("", &format!("af: {why}\n"), 2);
+        }
+    }
     if relayable(&args) {
         let relay = match std::env::current_dir() {
             Ok(cwd) => af_install::relay(&cwd),

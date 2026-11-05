@@ -1,4 +1,4 @@
-//! The two Landlock allow-list profiles as pure data (design §9).
+//! The Landlock allow-list profiles as pure data (design §9).
 //!
 //! A profile is the list of path-beneath rules the child is confined to.
 //! Landlock is deny-by-default: anything no rule names is unreadable and
@@ -16,23 +16,27 @@ use std::path::{Path, PathBuf};
 pub enum ProfileKind {
     /// `evidence.verify`: enumerated read set + checkout, run cache, scratch.
     Verify,
+    /// Managed implementation worker; only the owner-recording launcher uses it.
+    ManagedWorker,
     /// reviewer: `/` read + scratch and provider state home write.
     Reviewer,
 }
 
 impl ProfileKind {
-    /// Every profile, sorted by name.
-    pub const ALL: [ProfileKind; 2] = [ProfileKind::Reviewer, ProfileKind::Verify];
+    /// Profiles supported by the public diagnostic CLI, sorted by name.
+    /// ManagedWorker requires allocation/owner admission and is internal.
+    pub const DIAGNOSTIC: [ProfileKind; 2] = [ProfileKind::Reviewer, ProfileKind::Verify];
 
     pub fn name(self) -> &'static str {
         match self {
             ProfileKind::Verify => "verify",
             ProfileKind::Reviewer => "reviewer",
+            ProfileKind::ManagedWorker => "managed-worker",
         }
     }
 
     pub fn from_name(name: &str) -> Option<ProfileKind> {
-        ProfileKind::ALL
+        ProfileKind::DIAGNOSTIC
             .into_iter()
             .find(|kind| kind.name() == name)
     }
@@ -79,6 +83,9 @@ pub struct Profile {
     /// inherit by default; the controller verify isolates `network: none`
     /// gates.
     pub network: crate::network::Network,
+    /// Whole external authority roots; execute always checks these against
+    /// the actual writable rule descriptors before starting any child.
+    pub protected_roots: Vec<PathBuf>,
 }
 
 /// Top-level names that exist under `/` and `/etc` on this host.
@@ -131,6 +138,19 @@ pub const VERIFY_ETC_ENTRIES: [&str; 15] = [
     "resolv.conf",
     "ssl",
     "timezone",
+];
+
+/// macOS system entries of the verify read set (§32.x feat/1b-darwin-port):
+/// the OS (`/System`, the dyld shared cache), the Command Line Tools behind
+/// the `/usr/bin/git`·`python3` shims and their `xcode-select` link, and the
+/// time zone data `/etc/localtime` points into —
+/// `[추정: macOS CI 실측으로 가감]`. Missing entries are skipped.
+pub const MACOS_SYSTEM_READ: [&str; 5] = [
+    "/System",
+    "/Library/Developer/CommandLineTools",
+    "/private/var/db/xcode_select_link",
+    "/private/var/select",
+    "/private/var/db/timezone",
 ];
 
 /// Environment the verify profile sets (§9 v2.10.2 (f)).
@@ -211,6 +231,11 @@ pub fn verify_profile(paths: &VerifyPaths, view: &SystemView) -> Profile {
     for name in etc {
         rules.push(system(format!("/etc/{name}"), Access::Read));
     }
+    if cfg!(target_os = "macos") {
+        for path in MACOS_SYSTEM_READ {
+            rules.push(system(path, Access::Read));
+        }
+    }
     rules.extend(device_rules());
     for dir in &paths.toolchain_dirs {
         rules.push(run_path(dir, Access::Read));
@@ -229,6 +254,7 @@ pub fn verify_profile(paths: &VerifyPaths, view: &SystemView) -> Profile {
             .collect(),
         inherit_env: true,
         network: crate::network::Network::Inherit,
+        protected_roots: Vec::new(),
     }
 }
 
@@ -248,7 +274,130 @@ pub fn reviewer_profile(paths: &ReviewerPaths) -> Profile {
         env: Vec::new(),
         inherit_env: true,
         network: crate::network::Network::Inherit,
+        protected_roots: Vec::new(),
     }
+}
+
+/// Private worker paths supplied by the allocation-owning controller.
+/// Every protected authority root must be supplied explicitly; these are
+/// whole roots (not merely the host configuration names below a parent).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedWorkerPaths {
+    pub checkout: PathBuf,
+    pub provider_home: PathBuf,
+    pub scratch: PathBuf,
+    pub toolchain_dirs: Vec<PathBuf>,
+    pub input_files: Vec<PathBuf>,
+    pub protection: ManagedProtection,
+}
+
+/// Authority directories supplied from controller-owned run/allocation data.
+/// These mandatory fields prevent an omitted category becoming an empty deny set.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedProtection {
+    pub controller_common: PathBuf,
+    pub controller_runtime: PathBuf,
+    pub controller_kit: PathBuf,
+    pub leader: PathBuf,
+    pub integration: PathBuf,
+    pub allocation_journal: PathBuf,
+    pub peer_provider_homes: Vec<PathBuf>,
+}
+
+impl ManagedProtection {
+    pub fn roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![
+            self.controller_common.clone(),
+            self.controller_runtime.clone(),
+            self.controller_kit.clone(),
+            self.leader.clone(),
+            self.integration.clone(),
+            self.allocation_journal.clone(),
+        ];
+        roots.extend(self.peer_provider_homes.iter().cloned());
+        roots
+    }
+}
+
+/// An implementation worker never inherits the controller's environment or
+/// reviewer-wide read access. Authentication/validated proxy additions are
+/// supplied later by the trusted adapter, never copied wholesale from env.
+pub fn managed_worker_profile(
+    paths: &ManagedWorkerPaths,
+    view: &SystemView,
+) -> Result<Profile, &'static str> {
+    let protected = paths.protection.roots();
+    if [&paths.checkout, &paths.provider_home, &paths.scratch]
+        .into_iter()
+        .chain(paths.toolchain_dirs.iter())
+        .chain(paths.input_files.iter())
+        .chain(protected.iter())
+        .any(|path| !path.is_absolute())
+    {
+        return Err("managed worker paths must be absolute");
+    }
+    // Profile environment is UTF-8: refuse instead of sending a lossy HOME or
+    // TMPDIR that could select a different installation/provider state path.
+    paths
+        .provider_home
+        .to_str()
+        .ok_or("managed provider home is not UTF-8")?;
+    paths
+        .scratch
+        .to_str()
+        .ok_or("managed scratch path is not UTF-8")?;
+    let mut profile = verify_profile(
+        &VerifyPaths {
+            checkout: paths.checkout.clone(),
+            cache: paths.provider_home.clone(),
+            scratch: paths.scratch.clone(),
+            toolchain_dirs: paths.toolchain_dirs.clone(),
+        },
+        view,
+    );
+    // Reuse only enumerated system/toolchain reads; no global /dev/shm writes.
+    profile.rules.retain(|rule| rule.access == Access::Read);
+    profile.rules.extend(
+        DEVICE_FILES
+            .iter()
+            .map(|path| system(*path, Access::Device)),
+    );
+    for path in [&paths.checkout, &paths.provider_home, &paths.scratch] {
+        profile.rules.push(run_path(path, Access::ReadWrite));
+    }
+    for path in &paths.input_files {
+        profile.rules.push(run_path(path, Access::Read));
+    }
+    profile.kind = ProfileKind::ManagedWorker;
+    profile.inherit_env = false;
+    profile.env = vec![
+        ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+        ("HOME".into(), paths.provider_home.display().to_string()),
+        (
+            "XDG_CONFIG_HOME".into(),
+            paths.provider_home.join(".config").display().to_string(),
+        ),
+        (
+            "XDG_CACHE_HOME".into(),
+            paths.provider_home.join(".cache").display().to_string(),
+        ),
+        (
+            "XDG_STATE_HOME".into(),
+            paths
+                .provider_home
+                .join(".local/state")
+                .display()
+                .to_string(),
+        ),
+        ("TMPDIR".into(), paths.scratch.display().to_string()),
+        ("TMP".into(), paths.scratch.display().to_string()),
+        ("TEMP".into(), paths.scratch.display().to_string()),
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+    ];
+    profile.protected_roots = protected;
+    Ok(profile)
 }
 
 impl Profile {
@@ -439,10 +588,94 @@ mod tests {
     }
 
     #[test]
+    fn managed_worker_has_private_writes_and_exact_environment() {
+        let paths = ManagedWorkerPaths {
+            checkout: "/generation/checkout".into(),
+            provider_home: "/generation/home".into(),
+            scratch: "/generation/scratch".into(),
+            toolchain_dirs: vec!["/pinned/provider".into()],
+            input_files: vec!["/input/render".into()],
+            protection: ManagedProtection {
+                controller_common: "/controller/.git".into(),
+                controller_runtime: "/runtime/run".into(),
+                controller_kit: "/controller/.git/agent-flow/kit".into(),
+                leader: "/leader".into(),
+                integration: "/integration".into(),
+                allocation_journal: "/generation/.af-managed-task".into(),
+                peer_provider_homes: vec!["/peer/home".into()],
+            },
+        };
+        let profile = managed_worker_profile(&paths, &view()).unwrap();
+        assert_eq!(profile.kind, ProfileKind::ManagedWorker);
+        assert!(!profile.inherit_env);
+        assert_eq!(profile.cwd, paths.checkout);
+        assert_eq!(profile.protected_roots, paths.protection.roots());
+        let writes: Vec<_> = profile
+            .rules
+            .iter()
+            .filter(|r| r.access == Access::ReadWrite)
+            .map(|r| r.path.clone())
+            .collect();
+        assert_eq!(
+            writes,
+            [
+                paths.checkout.clone(),
+                paths.provider_home.clone(),
+                paths.scratch.clone()
+            ]
+        );
+        assert!(
+            !profile
+                .rules
+                .iter()
+                .any(|r| r.path == Path::new("/") || r.path == Path::new(DEV_SHM))
+        );
+        assert!(
+            profile
+                .rules
+                .contains(&run_path(Path::new("/input/render"), Access::Read))
+        );
+        assert!(
+            profile
+                .rules
+                .contains(&run_path(Path::new("/pinned/provider"), Access::Read))
+        );
+        assert!(
+            profile
+                .env
+                .contains(&("HOME".into(), paths.provider_home.display().to_string()))
+        );
+        assert!(
+            profile
+                .env
+                .contains(&("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()))
+        );
+        assert!(
+            profile
+                .env
+                .contains(&("TMPDIR".into(), paths.scratch.display().to_string()))
+        );
+        assert_eq!(
+            ProfileKind::from_name("managed-worker"),
+            None,
+            "not an ownerless public diagnostic execution mode"
+        );
+        let mut invalid = paths.clone();
+        invalid.scratch = "relative".into();
+        assert!(managed_worker_profile(&invalid, &view()).is_err());
+        use std::os::unix::ffi::OsStringExt;
+        invalid.scratch = std::ffi::OsString::from_vec(b"/scratch-\xff".to_vec()).into();
+        assert!(managed_worker_profile(&invalid, &view()).is_err());
+    }
+
+    #[test]
     fn profile_names_round_trip_and_are_sorted() {
-        let names: Vec<&str> = ProfileKind::ALL.iter().map(|kind| kind.name()).collect();
+        let names: Vec<&str> = ProfileKind::DIAGNOSTIC
+            .iter()
+            .map(|kind| kind.name())
+            .collect();
         assert_eq!(names, ["reviewer", "verify"]);
-        for kind in ProfileKind::ALL {
+        for kind in ProfileKind::DIAGNOSTIC {
             assert_eq!(ProfileKind::from_name(kind.name()), Some(kind));
         }
         assert_eq!(ProfileKind::from_name("none"), None);

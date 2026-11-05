@@ -373,6 +373,11 @@ def test_java_and_android_sdk_are_explicit_directory_pins_checked_like_executabl
     ("{read_dirs: [/a/../b]}", False),
     ("{read_dirs: [/a, /a]}", False),
     ("{read_dirs: [7]}", False),
+    # §32.x feat/1b-gradle-prefetch (#103 안 A2): a boolean only.
+    ("{prefetch: true}", True),
+    ("{prefetch: false}", True),
+    ("{prefetch: yes-please}", False),
+    ("{prefetch: [true]}", False),
 ])
 def test_provision_gradle_is_a_closed_mapping_with_an_absolute_or_home_path(af_bin, tmp_path: Path, gradle, accepted):
     """원장 #300 — 유지(profile YAML은 모든 층이 닫혀 있다) / 설계 §32.x `feat/1a-jvm-android-verify`·`feat/1a-gradle-home-provision`: `provision.gradle`은 키 `ro_dep_cache`·`wrapper_dists`(절대 경로 또는 `~/…`, `..` 없음)·`init_scripts`(그런 경로의 목록, basename은 `.gradle`/`.gradle.kts`, 서로 다르고 제어기 스크립트 이름이 아님)만 갖는 mapping이다."""
@@ -878,3 +883,86 @@ def test_opt_in_real_jdk_and_gradle_gate_is_green_under_the_verify_profile(af_bi
     # The user's Gradle home is untouched (no lock, no marker, no install written there).
     assert {p: p.stat().st_mtime_ns for p in stamp} == stamp
     assert sorted(p.name for p in REAL_DIST.iterdir()) == sorted(p.name for p in stamp if p.parent == REAL_DIST)
+
+
+@pytest.mark.parametrize(("files", "init", "robolectric"), [
+    pytest.param({}, None, False, id="gradle_stack"),
+    pytest.param({"gradle/libs.versions.toml": 'robolectric = "4.14.1"\n'}, None, True, id="robolectric_unset"),
+    pytest.param({"app/build.gradle.kts": 'testImplementation("org.robolectric:robolectric:4.14.1")\n'},
+                 "systemProperty 'robolectric.offline', 'true'\n", False, id="robolectric_offline_pinned"),
+])
+def test_start_warns_what_offline_gradle_verify_cannot_classify_yet(af_bin, tmp_path: Path, files, init, robolectric):
+    """원장 #286 — 유지(verify 환경은 대상 sha에서 만든다; 경고는 gate·Decision을 바꾸지 않는다) — 설계 §32.x `feat/1a-gradle-home-provision` 한계(#103, 안 D): `provision.gradle`을 선언한 스택마다 `start`가 `W-GRADLE-OFFLINE`(RO 캐시에 없는 의존성은 아직 `fail`·rework로 기록됨 — 먼저 gate task를 밖에서 한 번 돌려 캐시를 채운다)을 내고, Gradle 파일이 Robolectric을 쓰는데 pin된 init script 어디에도 `robolectric.offline`이 없으면 `W-ROBOLECTRIC`을 더 낸다; 선언이 없는 스택에는 둘 다 없다. 경고 전용 — run은 생긴다."""
+    jdk = fake_jdk(tmp_path / "jdk")
+    gradle: dict = {}
+    if init is not None:
+        script = tmp_path / "team-gradle" / "robolectric.gradle"
+        script.parent.mkdir()
+        script.write_text(init)
+        gradle["init_scripts"] = [str(script)]
+    rp, body = vh.setup(af_bin, tmp_path / "run", [vh.gate("test", ["python3", "-c", "pass"])],
+                        files=files, gradle=gradle, install_args=("--toolchain", f"java={jdk}"))
+    codes = [b["code"] for b in body["banners"]]
+    assert codes.count("W-GRADLE-OFFLINE") == 1 and "#103" in json.dumps(body["banners"])
+    assert ("W-ROBOLECTRIC" in codes) is robolectric
+    _, plain = vh.setup(af_bin, tmp_path / "plain", [vh.gate("test", ["python3", "-c", "pass"])], files=files)
+    assert not {"W-GRADLE-OFFLINE", "W-ROBOLECTRIC"} & {b["code"] for b in plain["banners"]}
+
+
+# --- the base-commit dependency prefetch (§32.x feat/1b-gradle-prefetch, #103 안 A2) -----------------
+
+# A fake wrapper. In the base checkout (no WORK-ONLY.txt) it "downloads" a dependency into the
+# Gradle home, recording which tree it ran on and how often, and exits 3 (an exit the prefetch
+# never judges). In the agent's commit it is the gate: green only when the dependency is cached.
+PREFETCH_GRADLEW = r"""#!/bin/sh
+home="$GRADLE_USER_HOME"
+if [ -f WORK-ONLY.txt ]; then
+  if [ -f "$home/caches/fake-dep.jar" ]; then echo "dep from $(cat "$home/caches/fake-dep.jar")"; exit 0; fi
+  echo "Could not resolve fake-dep (offline)"; exit 1
+fi
+mkdir -p "$home/caches"
+cat VERSION > "$home/caches/fake-dep.jar"
+n=$(cat "$home/prefetch-count" 2>/dev/null || echo 0)
+echo $((n + 1)) > "$home/prefetch-count"
+exit 3
+"""
+
+
+def _prefetch_run(af_bin, tmp_path: Path, prefetch: bool):
+    jdk = fake_jdk(tmp_path / "jdk")
+    rp = sh.setup(af_bin, tmp_path, files={"VERSION": "base\n"}, install_args=("--toolchain", f"java={jdk}"))
+    wrapper = rp.leader / "gradlew"
+    wrapper.write_text(PREFETCH_GRADLEW)
+    wrapper.chmod(0o755)
+    sh.commit_all(rp, "base with gradlew")
+    gates = [vh.gate("build", ["./gradlew", "assembleDebug"])]
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
+             vh.profile_yaml(gates, gradle={"prefetch": prefetch}))
+    body, _ = sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp)))
+    sh.to_work(rp, body["run"], ws=sh.ws_of(body))
+    return rp, body
+
+
+def test_gradle_prefetch_fills_the_run_cache_from_the_base_commit_once(af_bin, tmp_path: Path):
+    """원장 #286 — 유지(verify 환경은 대상 sha에서 만들고 gate 판정 입력은 대상 sha 그대로) — 설계 §32.x `feat/1b-gradle-prefetch`(#103 안 A2): `provision.gradle.prefetch: true`면 첫 verify의 provisioning이 run의 base commit(에이전트 commit이 아님)을 별도 checkout에 추출해 `gradlew` gate를 같은 인자로 1회 돌려 run Gradle 홈 캐시를 채우고(exit code는 판정에 쓰지 않음), 그 다음 gate는 대상 sha에서 그 캐시로 `green`; 같은 run의 다음 verify는 `cached`로 다시 돌지 않는다. 선언이 없으면 같은 gate는 `fail`(오늘의 동작)."""
+    rp, body = _prefetch_run(af_bin, tmp_path / "on", True)
+    vh.work(rp, body, {"VERSION": "agent\n", "WORK-ONLY.txt": "x\n"})
+    vh.cont(rp, body)
+    rec = vh.receipt(rp, body)
+    prefetch = rec["provisioning"]["gradle"]["prefetch"]
+    base = next(r["payload"]["integration_base_oid"] for r in vh.records(rp, body) if r["type"] == "run.created")
+    assert prefetch["result"] == "ran" and prefetch["base"] == base, prefetch
+    assert prefetch["gates"] == [{"id": "build", "exit_code": 3, "timed_out": False}], prefetch
+    assert vh.results(rp, body)[-1]["payload"]["result"] == "green", rec
+    assert "dep from base" in json.dumps(vh.gate_of(rec, "build")), vh.gate_of(rec, "build")
+    vh.work(rp, body, {"WORK-ONLY.txt": "y\n"})
+    vh.cont(rp, body)
+    again = vh.receipt(rp, body)["provisioning"]["gradle"]["prefetch"]
+    assert again == {"result": "cached", "base": base}, again
+    assert vh.results(rp, body)[-1]["payload"]["result"] == "green"
+
+    rp2, body2 = _prefetch_run(af_bin, tmp_path / "off", False)
+    vh.work(rp2, body2, {"VERSION": "agent\n", "WORK-ONLY.txt": "x\n"})
+    vh.cont(rp2, body2)
+    assert "prefetch" not in vh.receipt(rp2, body2)["provisioning"]["gradle"]
+    assert vh.results(rp2, body2)[-1]["payload"]["result"] == "fail"

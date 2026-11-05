@@ -471,6 +471,7 @@ struct Lifecycle {
     verb: String,
     worktree: Option<String>,
     take_over: bool,
+    command: bool,
 }
 
 fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<Lifecycle> {
@@ -497,6 +498,7 @@ fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<
         verb: (*words.get(1)?).to_owned(),
         worktree: None,
         take_over: false,
+        command: false,
     };
     let mut k = 2;
     while k < words.len() {
@@ -506,6 +508,10 @@ fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<
                 k += 1;
             }
             "--take-over" => out.take_over = true,
+            "--command" if words.get(k + 1).is_some() => {
+                out.command = true;
+                k += 1;
+            }
             w if w.starts_with("--worktree=") => {
                 out.worktree = Some(w["--worktree=".len()..].to_owned())
             }
@@ -723,7 +729,15 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         );
     }
     if let Some(token) = &takeover_line {
-        if !lifecycle.take_over || lifecycle.worktree.as_deref() != Some(ws_name.as_str()) {
+        let receipted = lifecycle.verb == "continue"
+            && lifecycle.command
+            && line("continue_receipt").is_some_and(|marker| {
+                crate::lifecycle::command_binding_receipt(&fresh, &run, &marker)
+            })
+            && dir.confirm_durable(&_lock).is_ok();
+        if !(lifecycle.take_over || receipted)
+            || lifecycle.worktree.as_deref() != Some(ws_name.as_str())
+        {
             return fail(format!(
                 "a take-over binds only `af continue --worktree {ws_name} --take-over` (explicit --worktree)"
             ));
@@ -1410,6 +1424,57 @@ fn spool_hook(world: &World, host: Host, event: &HostEvent) -> Result<(), String
         .map_err(|e| format!("cannot append to the spool of {}: {e}", ws.display()))
 }
 
+/// §32.x `feat/1b-skill-index`: a successful host `Read` of a pinned skill
+/// file of the bound run goes into the ws spool `reads.jsonl` as
+/// `{schema, session_id, attempt_hint, file: <skill>/<path>, offset, limit}`;
+/// `continue` turns it into `skill.read`. Any other read writes nothing.
+fn spool_read(world: &World, host: Host, event: &HostEvent, raw: &[u8]) -> Result<(), String> {
+    if event.event != EventKind::PostTool || event.tool.class != ToolClass::Read {
+        return Ok(());
+    }
+    let Session::Bound(b) = session(world, host, event) else {
+        return Ok(());
+    };
+    let skills = canonical(
+        &world
+            .common
+            .join("agent-flow")
+            .join("runs")
+            .join(&b.run)
+            .join("bundle")
+            .join("skills"),
+    );
+    let Some(file) = event.paths.first().and_then(|p| {
+        canonical(Path::new(p))
+            .strip_prefix(&skills)
+            .ok()
+            .map(|rel| rel.to_string_lossy().into_owned())
+    }) else {
+        return Ok(());
+    };
+    let input = serde_json::from_slice::<Value>(raw).ok();
+    let number = |key: &str| input.as_ref().and_then(|v| v["tool_input"][key].as_u64());
+    // Claude reports what it returned (`tool_response.file{content,
+    // startLine, numLines, totalLines}`, measured 2.1.318): the range, and
+    // the content's digest — never the text itself.
+    let returned = input.as_ref().map(|v| &v["tool_response"]["file"]);
+    let shown = |key: &str| returned.and_then(|f| f[key].as_u64());
+    let content_sha = returned
+        .and_then(|f| f["content"].as_str())
+        .map(|c| af_core::ledger::sha256_hex(c.as_bytes()));
+    let line = json!({
+        "schema": 1, "session_id": event.session_id, "attempt_hint": b.attempt,
+        "file": file, "offset": number("offset"), "limit": number("limit"),
+        "start_line": shown("startLine"), "num_lines": shown("numLines"),
+        "total_lines": shown("totalLines"), "content_sha256": content_sha,
+    });
+    let mut bytes = serde_json::to_vec(&line).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    let ws = canonical(Path::new(&b.checkout));
+    spool::append_named(&ws, spool::READS, &bytes)
+        .map_err(|e| format!("cannot append to the read spool of {}: {e}", ws.display()))
+}
+
 /// The changes of one edit tool call, from the payload's tool input (host
 /// vocabulary input keys): a whole write, an edit (`old`/`new`, also each
 /// of `edits[]`), or an `apply_patch` patch — Codex's heredoc command, a
@@ -1682,6 +1747,11 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
         "prompt-context" => prompt_context(&world, host, &event),
         "spool-command-run" => {
             if let Err(why) = spool_hook(&world, host, &event) {
+                let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");
+            }
+            if let Ok(bytes) = &raw
+                && let Err(why) = spool_read(&world, host, &event, bytes)
+            {
                 let _ = writeln!(io::stderr().lock(), "af hook spool-command-run: {why}");
             }
             Verdict::Allow

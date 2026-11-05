@@ -42,7 +42,7 @@ use crate::{VERSION, claim, decl, project, stack};
 
 pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--spec <file>] \
                          [--profile <id>[:<root>]] [--model <role>=<name>]… [--allow-dirty] \
-                         [--reuse-existing-worktree] [--no-approval]";
+                         [--reuse-existing-worktree] [--no-approval] [--budget <USD>]";
 
 pub const RENDER_FORMAT: &str = af_core::render::RENDER_FORMAT;
 const LOADER_FORMAT: &str = af_core::graph::LOADER_FORMAT;
@@ -54,6 +54,7 @@ pub struct Options {
     spec: Option<String>,
     profile: Option<String>,
     models: Vec<String>,
+    budget: Option<f64>,
     allow_dirty: bool,
     reuse: bool,
     no_approval: bool,
@@ -75,6 +76,13 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--spec" if o.spec.is_none() => o.spec = Some(value(arg)?),
             "--profile" if o.profile.is_none() => o.profile = Some(value(arg)?),
             "--model" => o.models.push(value(arg)?),
+            "--budget" if o.budget.is_none() => {
+                let raw = value(arg)?;
+                o.budget =
+                    Some(usd_number(&raw).ok_or_else(|| {
+                        "--budget needs a finite nonnegative USD amount".to_owned()
+                    })?);
+            }
             "--allow-dirty" if !o.allow_dirty => o.allow_dirty = true,
             "--reuse-existing-worktree" if !o.reuse => o.reuse = true,
             "--no-approval" if !o.no_approval && !o.harness => o.no_approval = true,
@@ -83,6 +91,39 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         }
     }
     Ok(o)
+}
+
+fn usd_number(raw: &str) -> Option<f64> {
+    let usd = raw.parse::<f64>().ok()?;
+    af_core::budget::cap_micros(usd).map(|_| usd)
+}
+
+/// Apply only new-run lowering constraints; no runtime policy mutation.
+fn pin_controller_budget(opts: &Options, limits: &mut af_core::policy::Limits) -> R<Option<f64>> {
+    let Some(budget) = limits.controller_budget.as_mut() else {
+        return if opts.budget.is_some() {
+            Err(refuse(
+                "budget_configuration",
+                "--budget requires an explicit policy_envelope.controller_budget with run_usd and call_usd; nothing was written",
+            ))
+        } else {
+            Ok(None)
+        };
+    };
+    if let Some(requested) = opts.budget {
+        budget.run_usd = budget.run_usd.min(requested);
+    }
+    if let Some(raw) = std::env::var_os("AF_JOB_BUDGET_USD") {
+        let amount = raw.to_str().and_then(usd_number).ok_or_else(|| {
+            refuse(
+                "budget_configuration",
+                "AF_JOB_BUDGET_USD must be a finite nonnegative USD ceiling; nothing was written",
+            )
+        })?;
+        budget.job_ceiling_usd = Some(amount);
+        budget.run_usd = budget.run_usd.min(amount);
+    }
+    Ok(opts.budget.filter(|requested| *requested > budget.run_usd))
 }
 
 /// A refusal: rc, stable code, one-line message and extra report keys.
@@ -1442,6 +1483,216 @@ struct Overlay {
     eval_custom: Option<Value>,
     copies: Vec<(String, Vec<u8>)>,
     banners: Vec<Value>,
+    set: crate::skillset::Set,
+    /// §32.x `feat/1b-skill-index`: `{node: index}` (empty = all inline).
+    forms: Map<String, Value>,
+    /// The T inputs the index nodes add.
+    index: Option<Value>,
+}
+
+/// The bytes an index node's skills add to its render: the P3 rule and
+/// index blocks plus the S6 path lines (§32.x `feat/1b-skill-index`).
+fn index_floor(
+    set: &crate::skillset::Set,
+    skills: &serde_json::Map<String, Value>,
+    node: &str,
+    skills_dir: &str,
+) -> usize {
+    let mut total = af_core::render::SKILL_INDEX_RULE.len();
+    for (name, _) in set.nodes.get(node).into_iter().flatten() {
+        let Some(s) = set.skills.get(name) else {
+            continue;
+        };
+        let files: Vec<(String, String, u64)> = skills[name]["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|f| {
+                (
+                    f["path"].as_str().unwrap_or("").to_owned(),
+                    f["sha256"].as_str().unwrap_or("").to_owned(),
+                    f["bytes"].as_u64().unwrap_or(0),
+                )
+            })
+            .collect();
+        let inject: Vec<(String, String, Vec<u8>)> = s
+            .inject
+            .iter()
+            .map(|(p, b)| (p.clone(), af_core::ledger::sha256_hex(b), b.clone()))
+            .collect();
+        let body = af_core::render::SkillBody {
+            name,
+            sha256: &s.sha256,
+            body: &s.bytes,
+            cause: "",
+            tier: s.tier,
+            inject: inject
+                .iter()
+                .map(|(p, h, b)| (p.as_str(), h.as_str(), b.as_slice()))
+                .collect(),
+            index: None,
+        };
+        let refs: Vec<(&str, &str, u64)> = files
+            .iter()
+            .map(|(p, h, b)| (p.as_str(), h.as_str(), *b))
+            .collect();
+        total += af_core::render::skill_index_block(&body, &refs).len();
+        // S6: ` · read <name>/SKILL.md` and ` <name>/<inject>` per skill.
+        total += name.len() + 17;
+        total += inject
+            .iter()
+            .map(|(p, _, _)| name.len() + p.len() + 2)
+            .sum::<usize>();
+    }
+    // S6: `skill files: <dir>/` once.
+    total + skills_dir.len() + 15
+}
+
+/// Shared next-start floor for V27 and skill preflight. Callers supply the
+/// captured companion pins; start never rereads a mutable skill directory here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn node_render_floor(
+    loaded: &crate::compose::Loaded,
+    node: &af_core::graph::Node,
+    set: &crate::skillset::Set,
+    forms: &serde_json::Map<String, Value>,
+    skills: &serde_json::Map<String, Value>,
+    items: &[af_core::record::SpecItem],
+    digest: Option<&str>,
+    copy_dir: &str,
+    subagents: af_core::policy::Subagents,
+    reviewers: usize,
+) -> Option<(af_core::render::Floor, usize)> {
+    let reference = node.param_str("prompt_ref").unwrap_or("");
+    let prompt = loaded
+        .prompts
+        .iter()
+        .find(|(r, _)| r == reference)
+        .map(|(r, b)| (r.as_str(), *b));
+    let mut floor = af_core::render::floor(
+        &node.name,
+        node.kind,
+        prompt,
+        &[],
+        (!items.is_empty()).then_some((1, items)),
+        digest.map(|d| (".agent-flow/spec.md", d)),
+        &[],
+        reviewers.max(2),
+        copy_dir,
+        subagents,
+    )?;
+    let skill_bytes = if forms.contains_key(&node.name) {
+        index_floor(
+            set,
+            skills,
+            &node.name,
+            &format!("{copy_dir}/../bundle/skills"),
+        )
+    } else {
+        set.nodes
+            .get(&node.name)
+            .into_iter()
+            .flatten()
+            .filter_map(|(name, _)| set.skills.get(name))
+            .map(|s| {
+                s.bytes.len() + 160 + s.inject.iter().map(|(_, b)| b.len() + 160).sum::<usize>()
+            })
+            .sum()
+    };
+    if skill_bytes > 0 {
+        floor.sections.push(("skills", skill_bytes));
+    }
+    Some((floor, skill_bytes))
+}
+
+pub(crate) fn hook_warning(
+    node: &str,
+    floor: &af_core::render::Floor,
+    skill_bytes: usize,
+) -> Option<crate::skillset::Finding> {
+    let cap = af_host::caps::capabilities(af_host::Host::Claude)
+        .and_then(|c| c.inject_render.max_bytes)
+        .and_then(|m| usize::try_from(m).ok())
+        .filter(|cap| floor.bytes() > *cap)?;
+    Some(crate::skillset::Finding {
+        code: "W-HOOK",
+        refusal: None,
+        message: format!(
+            "hook size: node {node} render floor ≈{} B (skills {skill_bytes} B) > the Claude hook context limit {cap} B — in a stage-1 Claude session that render goes as a file pointer and only the variable suffix is inline (`render.submitted.scope: suffix`); an estimate, nothing is blocked",
+            floor.bytes()
+        ),
+    })
+}
+
+/// Decide each agent-step node's skill form and pin the index nodes'
+/// skill directories (§32.x `feat/1b-skill-index`): companion files go into
+/// `skills[name].files`, and SKILL.md, the inject files and the companions
+/// are copied at `bundle/skills/<name>/<path>`.
+fn index_overlay(ctx: &Ctx, overlay: &mut Overlay, loaded: &crate::compose::Loaded) {
+    let steps: Vec<&str> = loaded
+        .expanded
+        .graph
+        .nodes
+        .iter()
+        .filter(|n| {
+            matches!(
+                n.kind,
+                af_core::graph::Kind::AgentStep | af_core::graph::Kind::Plan
+            )
+        })
+        .map(|n| n.name.as_str())
+        .collect();
+    overlay.forms = overlay.set.forms(|node| steps.contains(&node));
+    let mut file_inputs = serde_json::Map::new();
+    let mut copies = Vec::new();
+    let mut banners = Vec::new();
+    for s in overlay.set.indexed(&overlay.forms) {
+        let (files, mut skipped) = crate::skillset::companions(&ctx.leader, s);
+        // T, the pin and the copies must describe the same captured bytes.
+        // A second directory scan can race a local companion edit.
+        file_inputs.insert(
+            s.name.clone(),
+            json!(crate::skillset::companion_digest(&files)),
+        );
+        // A skipped path enters the pin and a banner: never a secret-shaped one.
+        skipped.retain(|(path, _)| af_core::secret::secret_shaped(path).is_none());
+        let name = &s.name;
+        copies.push((format!("skills/{name}/SKILL.md"), s.bytes.clone()));
+        for (path, bytes) in s.inject.iter().chain(&files) {
+            copies.push((format!("skills/{name}/{path}"), bytes.clone()));
+        }
+        if let Some(pin) = overlay.skills.get_mut(name) {
+            if !files.is_empty() {
+                pin["files"] = crate::skillset::companion_pin(&files);
+            }
+            if !skipped.is_empty() {
+                pin["skipped"] = Value::Array(
+                    skipped
+                        .iter()
+                        .map(|(path, reason)| json!({"path": path, "reason": reason}))
+                        .collect(),
+                );
+            }
+        }
+        if !skipped.is_empty() {
+            banners.push(banner(
+                "W-SKILL-FILES",
+                format!(
+                    "skill {name}: {} companion file(s) not pinned ({}) — the index names only the pinned files",
+                    skipped.len(),
+                    skipped
+                        .iter()
+                        .map(|(p, r)| format!("{p}: {r}"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+    }
+    overlay.index = (!overlay.forms.is_empty())
+        .then(|| json!({"skill_forms": overlay.forms, "skill_files": file_inputs}));
+    overlay.copies.extend(copies);
+    overlay.banners.extend(banners);
 }
 
 /// The attach overlay of `comp` (the resolver `af skill` shares,
@@ -1539,6 +1790,9 @@ fn overlay(ctx: &Ctx, decls: &Decls, comp: &Composition) -> R<Overlay> {
         eval_custom,
         copies,
         banners,
+        set,
+        forms: Map::new(),
+        index: None,
     })
 }
 
@@ -2432,6 +2686,65 @@ fn pin_init_scripts(p: &Pinned, roots: &[PathBuf]) -> R<(Vec<Value>, Vec<BundleC
     Ok((pins, copies))
 }
 
+/// The stack's Gradle files that name Robolectric (the version catalog and
+/// the build scripts up to three directories down; display only).
+fn uses_robolectric(root: &Path) -> bool {
+    let mut stack = vec![(root.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && depth < 3 && !name.starts_with('.') && name != "build" {
+                stack.push((entry.path(), depth + 1));
+            } else if kind.is_file()
+                && (name == "libs.versions.toml" || name.starts_with("build.gradle"))
+                && std::fs::read(entry.path())
+                    .is_ok_and(|b| String::from_utf8_lossy(&b).contains("robolectric"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// #103 (design §32.x `feat/1a-gradle-home-provision` 한계): what verify
+/// cannot classify yet, said before the run starts. Warnings only — the
+/// gates, their offline mode and the Decision are unchanged.
+fn gradle_offline_banners(p: &Pinned, leader: &Path, init: &[BundleCopy]) -> Vec<Value> {
+    if !p.profile()["provision"]["gradle"].is_object() {
+        return Vec::new();
+    }
+    let id = &p.stack.id;
+    let mut out = vec![banner(
+        "W-GRADLE-OFFLINE",
+        format!(
+            "stack {id}: verify runs Gradle offline against provision.gradle.ro_dep_cache — a dependency missing from it \
+             fails the gate as `fail` and routes to rework, not `unavailable` (#103). Fill the cache first: run the \
+             gate tasks once outside agentFlow"
+        ),
+    )];
+    let offline = init
+        .iter()
+        .any(|(_, bytes)| String::from_utf8_lossy(bytes).contains("robolectric.offline"));
+    if !offline && uses_robolectric(&leader.join(&p.stack.root)) {
+        out.push(banner(
+            "W-ROBOLECTRIC",
+            format!(
+                "stack {id}: Robolectric fetches its runtime jars while tests run — offline in verify they fail as \
+                 `fail` (#103). Copy the android-all jars under ro_dep_cache and set `robolectric.offline=true` and \
+                 `robolectric.dependency.dir=<that dir>` on Test tasks in a provision.gradle.init_scripts file"
+            ),
+        ));
+    }
+    out
+}
+
 fn banner(code: &str, text: impl Into<String>) -> Value {
     json!({"code": code, "text": text.into()})
 }
@@ -2677,24 +2990,31 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         },
     };
 
-    // §9: a required project-tool gate needs `uv.lock`@base at the stack's
-    // provision root or a profile `provision.packages` declaration.
+    // §9: a required project-tool gate needs a lock@base at the stack's
+    // provision root (`uv.lock`, or `package-lock.json` — §32.x
+    // feat/1b-node-npm-ci) or a profile `provision.packages` declaration.
     for p in &pinned {
         let declared = p.resolved.profile["provision"]["packages"]
             .as_array()
             .is_some_and(|a| !a.is_empty());
-        let lock_rel = match p.stack.provision_root.trim_end_matches('/') {
-            "." | "" => "uv.lock".to_owned(),
-            root => format!("{root}/uv.lock"),
+        let lock_rel = |name: &str| match p.stack.provision_root.trim_end_matches('/') {
+            "." | "" => name.to_owned(),
+            root => format!("{root}/{name}"),
         };
         let locked = || {
-            ctx.ctl
-                .run(
-                    &ctx.leader,
-                    gitctl::Mode::Observe,
-                    &["cat-file", "-e", &format!("{}:{lock_rel}", base.oid)],
-                )
-                .is_ok_and(|(code, _, _)| code == 0)
+            ["uv.lock", "package-lock.json"].iter().any(|name| {
+                ctx.ctl
+                    .run(
+                        &ctx.leader,
+                        gitctl::Mode::Observe,
+                        &[
+                            "cat-file",
+                            "-e",
+                            &format!("{}:{}", base.oid, lock_rel(name)),
+                        ],
+                    )
+                    .is_ok_and(|(code, _, _)| code == 0)
+            })
         };
         let undeclared: Vec<String> = p.resolved.profile["gates"]
             .as_array()
@@ -2722,11 +3042,13 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             return Err(refuse(
                 "undeclared_project_tool",
                 format!(
-                    "stack {}: required gate(s) {} run a project tool, but {lock_rel} is not in the base \
-                     commit and the profile declares no provision.packages — commit a lock or declare the \
-                     packages (design §9)",
+                    "stack {}: required gate(s) {} run a project tool, but neither {} nor {} is in the \
+                     base commit and the profile declares no provision.packages — commit a lock or declare \
+                     the packages (design §9)",
                     p.stack.id,
-                    undeclared.join(", ")
+                    undeclared.join(", "),
+                    lock_rel("uv.lock"),
+                    lock_rel("package-lock.json")
                 ),
             ));
         }
@@ -2809,8 +3131,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         }
     };
     let providers = providers(opts)?;
-    let overlay = overlay(ctx, &decls, &comp)?;
-    banners.extend(overlay.banners.iter().cloned());
+    let mut overlay = overlay(ctx, &decls, &comp)?;
     if let Some((path, _, _)) = &reused
         && let Some(b) = reuse_spec_banner(&views, path, spec.as_ref().map(|s| s.0.as_slice()))
     {
@@ -2818,10 +3139,17 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     }
     // The graph (V01–V21 on the kit asset, V19 built-in only) and the attach
     // overlay's node paths (V25·V26), before anything is written.
-    let limits: af_core::policy::Limits = serde_json::from_value(policy_pinned(&decls)?)
+    let mut policy_pinned = policy_pinned(&decls)?;
+    let mut limits: af_core::policy::Limits = serde_json::from_value(policy_pinned.clone())
         .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
+    let ineffective_budget_request = pin_controller_budget(opts, &mut limits)?;
+    if let Some(budget) = &limits.controller_budget {
+        policy_pinned["controller_budget"] = serde_json::to_value(budget).expect("serialises");
+    }
     let loaded = crate::compose::load(&comp.id, comp.version, comp.bytes, &limits)
         .map_err(|e| refuse("bundle_invalid", e))?;
+    index_overlay(ctx, &mut overlay, &loaded);
+    banners.extend(overlay.banners.iter().cloned());
     // 1a dispatches the kit generalist angle only (§32 PR 12): an attach to a
     // profile angle would never be delivered, so it is refused (V26).
     let angles = [crate::review::GENERALIST.to_owned()];
@@ -2867,6 +3195,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         if !pins.is_empty() {
             pin["gradle_init"] = Value::Array(pins);
         }
+        banners.extend(gradle_offline_banners(p, &ctx.leader, &copies));
         init_copies.extend(copies);
     }
     let run = uuidv7().map_err(|e| fail("io", format!("random: {e}")))?;
@@ -2890,7 +3219,6 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         .unwrap_or_default();
 
     // The genesis ledger.
-    let policy_pinned = policy_pinned(&decls)?;
     let pricing =
         af_core::ledger::sha256_hex(af_install::asset_bytes("pricing.json").unwrap_or(b""));
     let protocol = prompt_protocol_digest();
@@ -2932,7 +3260,13 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         host_compat["degraded_delta"] = json!({"subagents_policy": "advisory"});
     }
     let digest_source = af_core::ledger::sha256_hex(comp.bytes);
-    let treatment = treatment_digest(&digest_source, &prompts, &overlay.placements, &decls);
+    let treatment = treatment_digest(
+        &digest_source,
+        &prompts,
+        &overlay.placements,
+        &decls,
+        overlay.index.as_ref(),
+    );
     let eval_status: Value = af_install::asset_bytes("compositions/eval_status.json")
         .and_then(|b| serde_json::from_slice::<Value>(b).ok())
         .and_then(|v| v.get(&treatment).and_then(|e| e.get("status")).cloned())
@@ -2964,7 +3298,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             })
         }
     };
-    let bundle = json!({
+    let mut bundle = json!({
         "graph": {
             "id": comp.id, "version": comp.version, "digest_source": digest_source,
             "digest_expanded": loaded.expanded.digest(), "treatment_digest": treatment, "subgraphs": {},
@@ -2983,6 +3317,9 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             "effective_digest": effective_digest,
         },
     });
+    if !overlay.forms.is_empty() {
+        bundle["skills_form"] = Value::Object(overlay.forms.clone());
+    }
     // §32.x feat/1b-network-gates: the run's verify network mode, pinned once.
     let net_probe = af_sandbox::network::probe();
     let net_errno = net_probe
@@ -3044,6 +3381,16 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             None,
         ),
     ];
+    if let Some(requested) = ineffective_budget_request {
+        records.push(record(
+            "policy.override",
+            json!({"key": "controller_budget.run_usd", "value": requested,
+            "source": "cli", "effective": false}),
+            actor.clone(),
+            None,
+            None,
+        ));
+    }
     let mut spec_bytes = None;
     if let Some((bytes, items, assumptions, decision_sources)) = spec {
         let mut payload = json!({"rev": 1, "cause": "initial", "artifact_path": ".agent-flow/spec.md",
@@ -3078,53 +3425,27 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             .find(|r| r["type"] == "spec.baselined")
             .and_then(|r| r["payload"]["artifact_digest"].as_str().map(str::to_owned));
         for node in &loaded.expanded.graph.nodes {
-            if node.kind != af_core::graph::Kind::AgentStep {
+            if !matches!(
+                node.kind,
+                af_core::graph::Kind::AgentStep | af_core::graph::Kind::Plan
+            ) {
                 continue;
             }
-            let reference = node.param_str("prompt_ref").unwrap_or("");
-            let prompt = loaded
-                .prompts
-                .iter()
-                .find(|(r, _)| r == reference)
-                .map(|(r, b)| (r.as_str(), *b));
-            let Some(mut floor) = af_core::render::floor(
-                &node.name,
-                node.kind,
-                prompt,
-                &[],
-                (!items.is_empty()).then_some((1, items.as_slice())),
-                digest.as_deref().map(|d| (".agent-flow/spec.md", d)),
-                &[],
-                reviewers_n.max(2),
+            let Some((floor, skill_bytes)) = node_render_floor(
+                &loaded,
+                node,
+                &overlay.set,
+                &overlay.forms,
+                &overlay.skills,
+                &items,
+                digest.as_deref(),
                 &copy_dir,
                 limits.subagents.unwrap_or_default(),
+                reviewers_n,
             ) else {
                 continue;
             };
-            // The attached skills' pinned bytes (and their delimiters).
-            let skill_bytes: usize = overlay
-                .placements
-                .get(&node.name)
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(|p| p.get(0).and_then(Value::as_str))
-                .map(|name| {
-                    overlay
-                        .copies
-                        .iter()
-                        .filter(|(c, _)| {
-                            c == &format!("skill-{name}.md")
-                                || c.starts_with(&format!("skill-{name}.inject-"))
-                        })
-                        .map(|(_, b)| b.len() + 160)
-                        .sum::<usize>()
-                })
-                .sum();
-            if skill_bytes > 0 {
-                floor.sections.push(("skills", skill_bytes));
-            }
-            if floor.est_tokens() > max {
+            if node.kind == af_core::graph::Kind::AgentStep && floor.est_tokens() > max {
                 let mut r = refuse(
                     "V27",
                     format!(
@@ -3140,7 +3461,16 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                 );
                 return Err(r);
             }
-            if floor.est_tokens_with_headroom() > max {
+            // W-HOOK (#102 r3 6.1a, §33.13): an estimate against the Claude
+            // hook context limit — a warning only (host caps are display, never
+            // a gate or run input). Below the floor is no promise of `full`:
+            // the variable suffix grows during the run.
+            if let Some(warning) = hook_warning(&node.name, &floor, skill_bytes) {
+                banners.push(warning.banner());
+            }
+            if node.kind == af_core::graph::Kind::AgentStep
+                && floor.est_tokens_with_headroom() > max
+            {
                 banners.push(banner(
                     "W-V27",
                     format!(
@@ -3210,7 +3540,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     let reviewers = json!({
         "available": pool.len(), "required": 2,
         "pool": pool.iter().map(|r| r.provider.clone()).collect::<Vec<_>>(),
-        "backend": if backend.is_available() { json!("landlock") } else { Value::Null },
+        "backend": backend.name().map_or(Value::Null, |n| json!(n)),
     });
     banners.push(banner(
         "W-REVIEW",
@@ -3219,6 +3549,12 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                 "reviewers available: {} ({}) — they run in an isolated HOME without login files and authenticate from the environment `af continue` runs in",
                 pool.len(),
                 reviewers["pool"]
+            )
+        } else if !backend.is_available() && cfg!(target_os = "macos") {
+            format!(
+                "reviewers available: {} of 2 required — no Seatbelt sandbox backend ({} does not run); the review node will block review_unavailable",
+                pool.len(),
+                af_sandbox::seatbelt::SANDBOX_EXEC
             )
         } else if !backend.is_available() {
             format!(
@@ -3302,13 +3638,21 @@ pub(crate) fn treatment_digest(
     prompts: &Map<String, Value>,
     placements: &Map<String, Value>,
     decls: &Decls,
+    index: Option<&Value>,
 ) -> String {
-    af_core::ledger::sha256_hex(&af_core::ledger::canonical(&json!({
+    let mut input = json!({
         "graph": digest_source, "subgraphs": {}, "node_types": {}, "prompts": prompts,
         "skills": placements, "skill_rules_digest": null, "loader_format": LOADER_FORMAT,
         "render_format": RENDER_FORMAT, "prompt_protocol_digest": prompt_protocol_digest(),
         "policy_envelope": envelope(decls),
-    })))
+    });
+    // §32.x `feat/1b-skill-index`: only a run with an index node adds keys.
+    if let Some(Value::Object(extra)) = index {
+        for (k, v) in extra {
+            input[k] = v.clone();
+        }
+    }
+    af_core::ledger::sha256_hex(&af_core::ledger::canonical(&input))
 }
 
 fn eval_status_value(genesis: &[u8], run: &str) -> Value {
@@ -3723,7 +4067,15 @@ fn write_journaled(
             .map_err(|e| io_fail("bundle copy", e))?;
     }
     for (name, bytes) in plan.skill_copies.iter().chain(&plan.profile_copies) {
-        dir.write_in(run_lock, "bundle", name, bytes)
+        // `skills/<name>/<path>` keeps the skill directory's layout (§32.x
+        // `feat/1b-skill-index`).
+        let (sub, file) = match name.rsplit_once('/') {
+            Some((sub, file)) => (format!("bundle/{sub}"), file),
+            None => ("bundle".to_owned(), name.as_str()),
+        };
+        dir.ensure_dir(run_lock, &sub)
+            .map_err(|e| io_fail("bundle copy", e))?;
+        dir.write_in(run_lock, &sub, file, bytes)
             .map_err(|e| io_fail("bundle copy", e))?;
     }
     dir.write_genesis(run_lock, &genesis)

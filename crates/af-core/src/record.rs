@@ -170,6 +170,44 @@ pub enum DeltaKind {
 
 // --- payloads ---------------------------------------------------------------------------
 
+/// One synchronous internal action, fixed before dispatch (§6, #74).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ActionRef {
+    pub run: String,
+    pub head: String,
+    pub invocation: Option<String>,
+    pub attempt: u64,
+    pub kind: CommandActionKind,
+    pub input_digest: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandActionKind {
+    Approve,
+    Takeover,
+}
+
+/// Stored with its effects in the same ledger replacement. No token plaintext.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CommandApplied {
+    pub command_id: String,
+    pub payload_digest: String,
+    pub principal: String,
+    pub expected: ActionRef,
+    pub effects: Vec<Seq>,
+    pub result: CommandResult,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CommandResult {
+    Approval { ack_seq: Seq },
+    Takeover { attempt: u64, nonce_digest: String },
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RunCreated {
@@ -1111,6 +1149,10 @@ pub struct BundlePinned {
     /// pinned at `start`; `af policy override` reads only this.
     #[serde(default)]
     pub policy_envelope: Option<EnvelopePin>,
+    /// §32.x `feat/1b-skill-index`: the nodes whose skills render as an
+    /// index (value `index`); absent nodes are `inline`.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub skills_form: Map<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1184,6 +1226,20 @@ pub struct SkillPin {
     pub attached_to: Vec<AttachedTo>,
     pub locked: bool,
     pub shadowable: bool,
+    /// §32.x `feat/1b-skill-index`: the companion files of a skill placed on
+    /// an index node, copied at `bundle/skills/<name>/<path>`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<InjectFile>,
+    /// Companion files left out (`{path, reason}`, `W-SKILL-FILES`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedFile>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SkippedFile {
+    pub path: String,
+    pub reason: String,
 }
 
 /// One manifest `inject` file beyond SKILL.md (§33.9, 2026-10-28): its
@@ -1307,6 +1363,10 @@ pub struct RenderEmitted {
     pub placement: Placement,
     pub delivery: Delivery,
     pub channel: RenderChannel,
+    /// A reviewer render's suffix grade (§9 기록, #102 P2): `delivery` is
+    /// the prefix's — the layer the skills are in. Absent on worker renders.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix_delivery: Option<Delivery>,
     pub render_ref: FileRef,
     pub prompt_ref: PromptRef,
     pub skills: Vec<RenderedSkill>,
@@ -1423,6 +1483,35 @@ pub enum GenerationSource {
     Transcript,
 }
 
+/// §32.x `feat/1b-skill-index` `skill.read`: the host reported a read of a
+/// pinned skill file of this run (Claude `PostToolUse` `Read`), collected by
+/// `continue` from the ws spool `reads.jsonl`. An observation: never a
+/// completion proof, a delivery grade or a `next()` input (#181).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SkillRead {
+    pub invocation: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub attempt: Option<u64>,
+    pub skill: String,
+    /// The path in the skill directory (`SKILL.md`, an inject or companion file).
+    pub file: String,
+    pub sha256: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub offset: Option<u64>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub limit: Option<u64>,
+    pub coverage: ReadCoverage,
+    pub line: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadCoverage {
+    Full,
+    Partial,
+}
+
 /// §33.1 (2026-10-28) `render.submitted`: a channel handed the render
 /// bytes of an attempt to the host (the bind hook after its stdout write,
 /// a launcher after its argv/stdin write). Collected by `continue` from the
@@ -1467,6 +1556,9 @@ pub enum RenderChannel {
     SessionRender,
     ContinueContext,
     StdoutPath,
+    /// §9 기록 (#102 P2): the launcher's request names the render file and
+    /// the model has to read it (a Codex reviewer's layers).
+    RequestedFileRead,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1491,6 +1583,10 @@ pub struct RenderedSkill {
     pub sha256: String,
     pub bytes: u64,
     pub cause: String,
+    /// `index` when the render named the skill's pinned files instead of
+    /// carrying them (§32.x `feat/1b-skill-index`); absent = inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1556,6 +1652,9 @@ pub struct CostCall {
     /// (Codex reviewer `tokens used`, §21 2026-10-29).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub total_tokens: Option<u64>,
+    /// Durable pre-spawn reservation (§16.3); omitted on old calls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserved_usd: Option<f64>,
     pub status: CostStatus,
     #[serde(default)]
     pub attempt: Option<u64>,
@@ -1708,6 +1807,7 @@ pub enum ApproveOrReject {
 #[derive(Clone, Debug, PartialEq)]
 #[allow(clippy::large_enum_variant)]
 pub enum Payload {
+    CommandApplied(CommandApplied),
     RunCreated(RunCreated),
     SpecBaselined(SpecBaselined),
     SpecDeltaConfirmed(SpecDeltaConfirmed),
@@ -1756,6 +1856,7 @@ pub enum Payload {
     BundlePinned(BundlePinned),
     RenderEmitted(RenderEmitted),
     RenderSubmitted(RenderSubmitted),
+    SkillRead(SkillRead),
     SessionGeneration(SessionGeneration),
     SessionCompacting(SessionCompacting),
     ProviderError(ProviderError),
@@ -1822,6 +1923,7 @@ record_types! {
     "task.evidenced" => TaskEvidenced,
     "task.failed" => TaskFailed,
     "task.unknown" => TaskUnknown,
+    "command.applied" => CommandApplied,
     "integration.merged" => IntegrationMerged,
     "integration.conflict" => IntegrationConflict,
     "fan_out.joined" => FanOutJoined,
@@ -1836,6 +1938,7 @@ record_types! {
     "bundle.pinned" => BundlePinned,
     "render.emitted" => RenderEmitted,
     "render.submitted" => RenderSubmitted,
+    "skill.read" => SkillRead,
     "session.generation" => SessionGeneration,
     "session.compacting" => SessionCompacting,
     "provider.error" => ProviderError,

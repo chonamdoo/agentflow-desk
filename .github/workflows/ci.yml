@@ -95,16 +95,14 @@ jobs:
           retention-days: 7
 
   # Unsigned native build (ad-hoc signature from the linker only; no
-  # notarization, packaging r1 P4). Not required: the source does not build
-  # for macOS yet — af-sandbox (Landlock) and af-boundary (statx) are
-  # Linux-only and the relay reads /proc — until feat/1b-darwin-port.
-  # continue-on-error keeps the known failure from painting every run red
-  # (freeze sheet P4: the port waits until after Stage C v2); the port PR
-  # removes this line so a darwin regression shows again.
+  # notarization, packaging r1 P4). Not required yet. §32.x feat/1b-darwin-port
+  # builds the workspace for macOS and adds the Seatbelt backend; this job is
+  # where it really runs: the workspace tests (including the Seatbelt
+  # confinement test) and the sandbox probe. continue-on-error is gone so a
+  # darwin regression shows.
   build-darwin-arm64:
     runs-on: macos-15
-    timeout-minutes: 30
-    continue-on-error: true
+    timeout-minutes: 45
     env:
       DARWIN_TARGET: aarch64-apple-darwin
     steps:
@@ -114,6 +112,13 @@ jobs:
           rustup toolchain install
           rustup target add "$DARWIN_TARGET"
       - run: cargo build --release --locked --target "$DARWIN_TARGET"
+      - name: Workspace tests on macOS (Seatbelt confinement included)
+        run: cargo test --workspace --locked --target "$DARWIN_TARGET"
+      - name: Sandbox probe (Seatbelt expected)
+        run: |
+          out="$(sh tools/sandbox-probe-fixture.sh "target/$DARWIN_TARGET/release/af")"
+          echo "$out"
+          echo "$out" | grep -F '"backend": "seatbelt"'
       - name: Check arm64 Mach-O, record signature, --version
         run: |
           bin="target/$DARWIN_TARGET/release/af"

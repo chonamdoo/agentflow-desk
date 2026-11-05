@@ -180,7 +180,10 @@ def test_install_pins_the_embedded_pricing_table_and_schema_digests(af_bin: Path
     expected = {"pricing.json"} | {
         p.relative_to(repo / "assets").as_posix() for p in (repo / "assets" / "schemas").glob("*.json")
     }
-    assert len(expected) == 4
+    assert expected == {
+        "pricing.json", "schemas/plan-submit.schema.json", "schemas/handoff.schema.json",
+        "schemas/review-verdict.schema.json", "schemas/command-request.schema.json",
+    }
     assert set(pins) == expected
     for rel, digest in pins.items():
         assert digest == sha256(repo / "assets" / rel), rel
@@ -429,6 +432,29 @@ def test_exclude_keeps_team_pin_spec_compositions_and_project_skills_trackable(a
     assert sorted(line[3:] for line in status) == sorted(tracked)
     ih.ok_install(af_bin, leader, home)
     assert ih.exclude_lines(leader) == lines
+
+
+def test_install_does_not_warn_for_negated_ignore_matches(af_bin: Path, leader: Path, home: Path):
+    for _ in range(2):
+        result = ih.ok_install(af_bin, leader, home)
+        assert "exclude hides a team-tracked path" not in result.stdout + result.stderr
+
+
+def test_install_warns_only_for_a_path_git_actually_ignores(af_bin: Path, leader: Path, home: Path):
+    ih.ok_install(af_bin, leader, home)
+    # A tracked ignore file outranks info/exclude's negations.
+    ignore = b"/.agent-flow/spec.md\n"
+    (leader / ".gitignore").write_bytes(ignore)
+    ih.git(leader, "add", ".gitignore")
+    ih.git(leader, "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "ignore spec")
+    for _ in range(2):
+        result = ih.ok_install(af_bin, leader, home)
+        warnings = [line for line in (result.stdout + result.stderr).splitlines()
+                    if "exclude hides a team-tracked path" in line]
+        assert len(warnings) == 1, warnings
+        assert ".gitignore:1:/.agent-flow/spec.md\t.agent-flow/spec.md" in warnings[0]
+        assert ih.git(leader, "check-ignore", "--no-index", ".agent-flow/spec.md") == ".agent-flow/spec.md"
+        assert (leader / ".gitignore").read_bytes() == ignore
 
 
 def test_reinstall_leaves_tracked_tree_clean(af_bin: Path, leader: Path, home: Path):

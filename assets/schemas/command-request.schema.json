@@ -1,0 +1,30 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Bounded internal command (schema 1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "command_id", "expected", "action"],
+  "properties": {
+    "schema": {"const": 1},
+    "command_id": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+    "expected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["run", "head", "invocation", "attempt", "kind", "input_digest"],
+      "properties": {
+        "run": {"type": "string", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"},
+        "head": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "invocation": {"type": ["string", "null"]},
+        "attempt": {"type": "integer", "minimum": 0, "maximum": 18446744073709551615},
+        "kind": {"enum": ["approve", "takeover"]},
+        "input_digest": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "action": {
+      "oneOf": [
+        {"type": "object", "additionalProperties": false, "required": ["kind", "token"], "properties": {"kind": {"const": "approve"}, "token": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}},
+        {"type": "object", "additionalProperties": false, "required": ["kind"], "properties": {"kind": {"const": "takeover"}}}
+      ]
+    }
+  }
+}

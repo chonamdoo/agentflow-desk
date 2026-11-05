@@ -1171,3 +1171,40 @@ def test_separate_filesystem_mounted_beneath_a_protected_directory_is_refused(
     elsewhere.mkdir()
     control = run(elsewhere, ["/bin/true"])
     assert control.returncode == 0, control.stderr
+
+
+def _pre_tool(tool: str, tool_input: dict, cwd: Path | None, session: str = bh.SESSION) -> dict:
+    payload = {"hook_event_name": "PreToolUse", "tool_name": tool, "session_id": session,
+               "tool_use_id": "toolu_9", "tool_input": tool_input}
+    if cwd is not None:
+        payload["cwd"] = str(cwd)
+    return payload
+
+
+def test_parallel_subagents_and_host_worktrees_stay_inside_the_bound_worktree(rp: bh.Repo):
+    """원장 #86·#65 — 유지(경계 기준은 binding: subagent가 leader cwd에서 시작해도, host가 leader 안에
+    자기 worktree를 만들어도 bound 세션의 쓰기는 자기 int ws 밖으로 나가지 않는다).
+
+    판정 매트릭스(boundary-leader-20261105/MATRIX.md)의 subagent·NotebookEdit·host worktree 칸.
+    """
+    a = bh.make_run(rp, 1)
+    bh.ok_bind(rp, a)
+    host_wt = ih.linked_worktree(rp.leader, rp.leader / ".claude" / "worktrees" / "agent-1", "agent-1")
+    literal = "protected_path_literal"
+    sub = {"agent_id": "agent-1"}
+    for payload in (
+        bh.pre_bash("touch x", rp.leader, **sub),
+        bh.pre_bash("python3 -m pytest -q", rp.leader, **sub),
+        {**bh.pre_write(rp.leader / "leaked.py", rp.leader), **sub},
+        {**bh.pre_write(rp.leader / "nb.ipynb", a.path, tool="NotebookEdit"), "tool_input": {"notebook_path": str(rp.leader / "nb.ipynb"), "new_source": "x"}},
+        bh.pre_write(host_wt / "feature.py", host_wt),
+        bh.pre_bash("touch feature.py", host_wt),
+    ):
+        assert "outside the bound worktree" in bh.blocked(rp, payload, literal), payload
+    for payload in (
+        {**bh.pre_write(a.path / "feature.py", rp.leader), **sub},
+        {**_pre_tool("Grep", {"pattern": "needle"}, a.path), **sub},
+        {**bh.pre_write(a.path / "nb.ipynb", a.path, tool="NotebookEdit"), "tool_input": {"notebook_path": str(a.path / "nb.ipynb"), "new_source": "x"}},
+    ):
+        assert bh.allowed(rp, payload), payload
+    assert (rp.leader / "README.md").read_text() == "base\n"

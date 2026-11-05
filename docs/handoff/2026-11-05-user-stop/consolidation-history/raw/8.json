@@ -1,0 +1,34 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "issue": {
+    "url": "https://github.com/chonamdoo/agentFlow/issues/8",
+    "title": "3단계: workspace plane — integration ws(v1 claim)·task ws(`base_oid`)·sandbox ref 허용 집합·worker launcher·`run-tasks`·v2 정리 계약",
+    "issue_number": 8,
+    "body": "## 범위 (설계 §6–§8, §7.3)\n- integration worktree = 유일 run-state worktree(채점·PR 소스)\n- task worktree: v1 `worktree create` 계약(중앙 루트·adopt·machine config·local skill·원자 manifest) 계약 테스트 먼저 이관\n- lock 분리: repo(create/remove/integrate) / run(ledger) / task(없음)\n- hook index(`index.json`)로 PreToolUse survey O(1); 부재 시 전수 survey fallback\n- worker launcher: `start_new_session`, `(pid,start_time,pgid)`, darwin `proc_pidinfo`, attempt token(HMAC, 단일 사용)\n- `af run-tasks --max-parallel N --until-idle` foreground 감독, daemon 없음\n- 관측 git에 `-c core.fsmonitor=false -c core.hooksPath=/dev/null`\n\n## 완료 조건\n- [ ] `test_leader_is_byte_identical_across_parallel_run`(N=16), `test_stale_attempt_token_is_rejected`, `test_owner_liveness_detects_pid_reuse_on_darwin`, `test_reconcile_never_guesses_exit_code`\n- [ ] N=2/4/8/16/32 hook p95 측정 기록\n\n",
+    "state": "open",
+    "user": {
+      "login": "chonamdoo",
+      "name": "chonamdoo",
+      "email": null,
+      "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+      "id": 6761814
+    },
+    "assignees": null,
+    "labels": [
+      {
+        "name": "stage-3",
+        "color": "BFD4F2",
+        "description": "병렬 인프라"
+      }
+    ],
+    "milestone": null,
+    "state_reason": null,
+    "comments": 0,
+    "created_at": "2026-10-27T01:34:53Z",
+    "updated_at": "2026-10-27T02:25:53Z",
+    "closed_at": null,
+    "display_url": "https://github.com/chonamdoo/agentFlow/issues/8",
+    "display_title": "3단계: workspace plane — integration ws(v1 claim)·task ws(`base_oid`)·sandbox ref 허용 집합·worker launcher·`run-tasks`·v2 정리 계약"
+  },
+  "comments": []
+}

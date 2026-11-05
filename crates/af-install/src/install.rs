@@ -2658,10 +2658,38 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
     }
     // A user line that hides a team-tracked file is a diagnosis, not a block.
     if let Some(git) = git.as_deref() {
-        let mut args = vec!["check-ignore", "--no-index", "-v", "--"];
-        args.extend(exclude::TRACKABLE);
-        if let Ok(o) = controller_git(git, &leader, &args) {
-            for line in String::from_utf8_lossy(&o.stdout).lines() {
+        let ignored = (|| -> io::Result<std::process::Output> {
+            let mut child = controller_git_command(git, &leader)
+                .args(["check-ignore", "--no-index", "-v", "-z", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            let mut input = child.stdin.take().expect("piped stdin");
+            let paths = format!("{}\0", exclude::TRACKABLE.join("\0"));
+            let written = io::Write::write_all(&mut input, paths.as_bytes());
+            drop(input);
+            let output = child.wait_with_output()?;
+            written?;
+            Ok(output)
+        })();
+        if let Ok(o) = ignored {
+            // -v includes negated matches; -z keeps pattern and path unambiguous.
+            let fields: Vec<_> = o.stdout.split(|b| *b == 0).collect();
+            for entry in fields.chunks_exact(4) {
+                let [source, number, pattern, path] = entry else {
+                    unreachable!()
+                };
+                if pattern.starts_with(b"!") {
+                    continue;
+                }
+                let line = format!(
+                    "{}:{}:{}\t{}",
+                    String::from_utf8_lossy(source),
+                    String::from_utf8_lossy(number),
+                    String::from_utf8_lossy(pattern),
+                    String::from_utf8_lossy(path),
+                );
                 out.say(format!(
                     "warning: exclude hides a team-tracked path — {line} (remove or narrow that \
                      line; the kit block keeps it trackable only when nothing else ignores its \

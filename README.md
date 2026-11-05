@@ -20,7 +20,7 @@
 
 ## 상태
 
-설계 완료, 구현 0. 다음: 설계 v2 적대적 리뷰 → 1단계(ledger · `af next/record/verify-done` · Stop gate · cost ledger) → L1 arm 사전등록.
+구현·검증 진행 중이다. #74의 승인·takeover 단일 action receipt와 로컬 검증 범위는 [구현 후속 기록](docs/reviews/issue74-redelivery-2026-11-04/COMMAND_IMPLEMENTATION.md)을 따른다. 이 경계의 검증을 전체 제품·managed 실행·배포 완료로 취급하지 않는다.
 
 ## 개발 환경
 

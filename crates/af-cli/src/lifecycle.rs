@@ -323,12 +323,24 @@ fn token_of(dir: &RunDir, run: &str, records: &[Record]) -> Option<String> {
 
 // --- continue --------------------------------------------------------------------------
 
+#[path = "command.rs"]
+mod command;
+
+pub(crate) fn command_binding_receipt(records: &[Record], run: &str, marker: &str) -> bool {
+    command::binding_receipt(records, run, marker)
+}
+
 #[derive(Debug, Default)]
 pub struct ContinueOpts {
     pub select: Select,
     pub take_over: bool,
     pub approve: Option<String>,
     pub clear_stale_lock: bool,
+    pub command: Option<String>,
+    pub resolve_command: Option<String>,
+    pub inspect_action: Option<String>,
+    /// Internal observation phase for a bounded command; not a CLI flag.
+    observe_only: bool,
 }
 
 pub fn parse_continue(args: &[&str]) -> Option<ContinueOpts> {
@@ -354,9 +366,35 @@ pub fn parse_continue(args: &[&str]) -> Option<ContinueOpts> {
             }
             "--take-over" if !o.take_over => o.take_over = true,
             "--clear-stale-lock" if !o.clear_stale_lock => o.clear_stale_lock = true,
+            "--command" if o.command.is_none() => {
+                o.command = Some((*args.get(i + 1)?).to_owned());
+                i += 1;
+            }
+            "--resolve-command" if o.resolve_command.is_none() => {
+                let id = args.get(i + 1)?;
+                if !crate::is_uuidv7(id) {
+                    return None;
+                }
+                o.resolve_command = Some((*id).to_owned());
+                i += 1;
+            }
+            "--inspect-action" if o.inspect_action.is_none() => {
+                let kind = args.get(i + 1)?;
+                if !matches!(*kind, "approve" | "takeover") {
+                    return None;
+                }
+                o.inspect_action = Some((*kind).to_owned());
+                i += 1;
+            }
             _ => return None,
         }
         i += 1;
+    }
+    let modes = usize::from(o.command.is_some())
+        + usize::from(o.resolve_command.is_some())
+        + usize::from(o.inspect_action.is_some());
+    if modes > 1 || (modes > 0 && (o.take_over || o.approve.is_some() || o.clear_stale_lock)) {
+        return None;
     }
     Some(o)
 }
@@ -645,11 +683,18 @@ fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (St
         entry_dir: fd,
         rel: format!("worktrees/{entry}/index.lock"),
         display,
-        dev: st.st_dev,
+        dev: dev_id(st.st_dev),
         ino: st.st_ino,
         mtime,
         age,
     }))
+}
+
+/// `st_dev` as an identity value (`u64` on Linux, `i32` on macOS — §32.x
+/// feat/1b-darwin-port; only ever compared for equality).
+#[allow(clippy::unnecessary_cast, clippy::cast_sign_loss)]
+fn dev_id(dev: rustix::fs::Dev) -> u64 {
+    dev as u64
 }
 
 impl StaleLock {
@@ -661,7 +706,9 @@ impl StaleLock {
             Err(rustix::io::Errno::NOENT) => return Ok(()),
             Err(e) => return Err((format!("{}: {e}", self.display.display()), 1)),
             Ok(st)
-                if st.st_dev != self.dev || st.st_ino != self.ino || st.st_mtime != self.mtime =>
+                if dev_id(st.st_dev) != self.dev
+                    || st.st_ino != self.ino
+                    || st.st_mtime != self.mtime =>
             {
                 return Err((
                     format!(
@@ -686,6 +733,9 @@ fn canonical(path: &Path) -> PathBuf {
 
 pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let w = here()?;
+    if opts.command.is_some() || opts.resolve_command.is_some() || opts.inspect_action.is_some() {
+        return command::run(&w, opts);
+    }
     let views = runsel::all(&w.leader, &w.common);
     if opts.take_over && opts.select.worktree.is_none() {
         return Err((
@@ -1000,39 +1050,12 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         .map(|(_, p, _, _)| p.clone())
         .filter(|_| observed.get("ws") == Some(&json!(WsState::Present)));
     let run_root = w.common.join("agent-flow").join("runs").join(&run);
-    // --take-over (U1): the attempt rotation is the single commit point.
-    let mut takeover_line = None;
-    if opts.take_over {
-        // §35 4 (review C1): the previous session's handoff is collected
-        // against its own attempt before the rotation, so a blocking
-        // decision it declared is not lost to a binding mismatch.
-        crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
-        let (task, attempt) = latest_attempt(&wr.records).unwrap_or(("t1".to_owned(), 0));
-        let next = attempt + 1;
-        let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
-        let mut payload = json!({
-            "task": task, "attempt": next, "nonce": nonce, "cause": "takeover",
-            "principal": principal.kind(), "recorded_by": principal::recorded_by_agent(),
-        });
-        if attempt > 0 {
-            payload["supersedes_attempt"] = json!(attempt);
-        }
-        wr.push(rec("attempt.reserved", payload, Some(&task), Some(next)))?;
-        wr.push(rec(
-            "cost.call",
-            start::host_cost_call(next),
-            Some(&task),
-            Some(next),
-        ))?;
-        takeover_line = Some(format!(
-            "{next}:{}",
-            af_core::ledger::sha256_hex(nonce.as_bytes())
-        ));
-    }
-
+    // Collect the existing attempt before approval and any rotation (§35 4):
+    // a refused token must never rotate or execute the next action.
     // The collect half (§16.2 cost confirmation, G-P16 handoff checkpoints).
     crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
     // Reviewer calls whose job died before their result (§14.1, §32.x PR 15).
+    crate::review::end_budget_orphans(&wr.records, &run, "continue or abort")?;
     let orphans = crate::review::orphaned_calls(&wr.records, &run);
     if !orphans.is_empty() {
         observed.insert("orphaned_calls".into(), json!(orphans.len()));
@@ -1044,6 +1067,9 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     // Every block is the ledger's (INV-1·2): `replay` decides the same.
     let decide = |records: &[Record]| af_core::next::fold(records).decide();
     let mut decision = decide(&wr.records);
+    if let Some(limit) = project::budget_enforcement(&wr.records) {
+        observed.insert("controller_launch_admission".into(), limit);
+    }
     let mut approval_refused = false;
     let cap_due = af_core::next::fold(&wr.records).revision_ack_due();
     if let (Some(token), Some((count, digest))) = (&opts.approve, cap_due) {
@@ -1090,11 +1116,38 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             _ => approval_refused = true,
         }
     }
+    // --take-over (U1): the attempt rotation is the single commit point.
+    let mut takeover_line = None;
+    if opts.take_over && !approval_refused {
+        let (task, attempt) = latest_attempt(&wr.records).unwrap_or(("t1".to_owned(), 0));
+        let next = attempt + 1;
+        let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
+        let mut payload = json!({
+            "task": task, "attempt": next, "nonce": nonce, "cause": "takeover",
+            "principal": principal.kind(), "recorded_by": principal::recorded_by_agent(),
+        });
+        if attempt > 0 {
+            payload["supersedes_attempt"] = json!(attempt);
+        }
+        wr.push(rec("attempt.reserved", payload, Some(&task), Some(next)))?;
+        wr.push(rec(
+            "cost.call",
+            start::host_cost_call(next),
+            Some(&task),
+            Some(next),
+        ))?;
+        takeover_line = Some(format!(
+            "{next}:{}",
+            af_core::ledger::sha256_hex(nonce.as_bytes())
+        ));
+        crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
+    }
+
     // The interpreter's effects (§6 continue 전체): edges, the host
     // attempt, render, done — until it needs a verify, a reviewer or a person.
     let root = w.common.join("agent-flow").join("runs").join(&run);
     // A take-over is the attempt rotation only: no advance (§6 U1 "전진 0").
-    let mut driven = if opts.take_over {
+    let mut driven = if opts.take_over || approval_refused || opts.observe_only {
         crate::interp::Driven::default()
     } else {
         crate::interp::advance(&mut wr, &dir, &root, &run)?
@@ -1118,7 +1171,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             )
     ) || matches!(&decision, Decision::Blocked(Blocked::GraphDeclared { node, key })
         if node == "verify" && key == "error");
-    let job = if reevaluate {
+    let job = if reevaluate && !approval_refused && !opts.observe_only {
         af_core::next::verify_job(&wr.records)
     } else {
         None
@@ -1210,7 +1263,9 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         }
         _ => false,
     };
-    let review_job = if !opts.take_over
+    let review_job = if !approval_refused
+        && !opts.observe_only
+        && !opts.take_over
         && (respawn
             || matches!(
                 &decision,
@@ -1242,6 +1297,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                     protect,
                 };
                 let ran = crate::review::run(&cx, &invocation, &sha, min);
+                crate::review::budget_pause("after_review_return");
                 wr.acquire()?;
                 let ran = ran?;
                 wr.appended.extend(&ran.appended);
@@ -1255,7 +1311,13 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                         af_review::launch::auth_env(provider).join(" or ")
                     );
                 }
-                let seen = if ran.busy { "in_progress" } else { "ran" };
+                let seen = if ran.busy {
+                    "in_progress"
+                } else if ran.deferred {
+                    "not_launched"
+                } else {
+                    "ran"
+                };
                 observed.insert("review".into(), json!(seen));
                 let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                 driven.edges += more.edges;
@@ -1364,7 +1426,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let code = if approval_refused {
         let _ = std::io::Write::write_all(
             &mut std::io::stderr().lock(),
-            b"af: the approval token does not approve the current report or revision cap (refused; nothing recorded)\n",
+            b"af: the approval token does not approve the current report or revision cap (refused; approval and step execution skipped)\n",
         );
         2
     } else {
@@ -1871,6 +1933,7 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
             "retention": retention(&w.common, &w.leader, &view.run, records, silent),
         }),
     };
+    row["skills_read"] = skills_read(records);
     row["elapsed"] = project::elapsed(records);
     row["kit_version"] = json!({"running": VERSION, "pinned": pinned_kit(records)});
     if view.claim && !view.active {
@@ -2489,6 +2552,7 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     let released = claim::release(&w.leader, &run)
         .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
     // The run's verify directories go with it (§14.1 v2.10.13).
+    crate::review::end_budget_orphans(&read.ledger.records, &run, "abort")?;
     verify::remove_run_dirs(&read.ledger.records, &run);
     drop(lock);
     let mut body =
@@ -2504,4 +2568,54 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
     }
     Ok((line(&body), 0))
+}
+
+/// §32.x `feat/1b-skill-index`: for the latest worker render of an index
+/// node, each skill's SKILL.md read as observed — `full`, `partial` or
+/// `unobserved` (no host read report; not "unread"). Display only: never a
+/// completion proof or a `next()` input (#181). `null` without such a render.
+fn skills_read(records: &[af_core::ledger::Record]) -> Value {
+    let Some((invocation, attempt, names)) = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) if e.role == af_core::record::RenderRole::Worker => Some((
+            e.invocation.clone(),
+            e.attempt,
+            e.skills
+                .iter()
+                .filter(|s| s.form.as_deref() == Some("index"))
+                .map(|s| s.name.clone())
+                .collect::<Vec<_>>(),
+        )),
+        _ => None,
+    }) else {
+        return Value::Null;
+    };
+    if names.is_empty() {
+        return Value::Null;
+    }
+    let mut out = Map::new();
+    for name in names {
+        let seen: Vec<_> = records
+            .iter()
+            .filter_map(|r| match &r.payload {
+                Payload::SkillRead(x)
+                    if x.invocation == invocation
+                        && x.attempt == attempt
+                        && x.skill == name
+                        && x.file == "SKILL.md" =>
+                {
+                    Some(x.coverage)
+                }
+                _ => None,
+            })
+            .collect();
+        let state = if seen.contains(&af_core::record::ReadCoverage::Full) {
+            "full"
+        } else if seen.is_empty() {
+            "unobserved"
+        } else {
+            "partial"
+        };
+        out.insert(name, json!(state));
+    }
+    Value::Object(out)
 }

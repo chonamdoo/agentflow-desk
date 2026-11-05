@@ -451,11 +451,44 @@ impl State {
             }),
             Payload::ProviderError(error) => {
                 if !error.category.consumes_attempt() && !self.superseded(record) {
-                    let key = (self.active_id(), error.kind, record.task.clone());
+                    // Opt-in collection can retain an error after its job
+                    // was superseded. Bind it only to a prior explicit call
+                    // owner, never to the later invocation or a model label.
+                    let owner = self
+                        .policy()
+                        .filter(|p| p.limits.controller_budget.is_some())
+                        .and_then(|_| {
+                            self.records.iter().find_map(|prior| {
+                                let Payload::CostCall(call) = &prior.payload else {
+                                    return None;
+                                };
+                                let attempt = call.attempt.or(prior.attempt);
+                                if call.call_id != error.call_id
+                                    || success_slot_kind(call.kind) != error.kind
+                                    || call.attempt.zip(prior.attempt).is_some_and(|(a, b)| a != b)
+                                    || prior
+                                        .task
+                                        .as_ref()
+                                        .zip(record.task.as_ref())
+                                        .is_some_and(|(a, b)| a != b)
+                                    || attempt.zip(record.attempt).is_some_and(|(a, b)| a != b)
+                                {
+                                    return None;
+                                }
+                                Some((
+                                    Some(call.node_invocation.clone()?),
+                                    prior.task.clone().or_else(|| record.task.clone()),
+                                    attempt.or(record.attempt),
+                                ))
+                            })
+                        });
+                    let (invocation, task, attempt) = owner
+                        .unwrap_or_else(|| (self.active_id(), record.task.clone(), record.attempt));
+                    let key = (invocation, error.kind, task);
                     let slot = self.slots.entry(key).or_default();
                     slot.errors = slot.errors.saturating_add(1);
                     slot.last_seq = record.seq;
-                    slot.last_attempt = record.attempt;
+                    slot.last_attempt = attempt;
                     slot.category = Some(error.category);
                     slot.retry_after_s = error.retry_after_s;
                     slot.error_calls.insert(error.call_id.clone());
@@ -556,6 +589,20 @@ impl State {
             .map(|(_, s)| s)
             .max_by_key(|s| s.last_seq)
         {
+            // A provider retry is another admitted launch, not a bypass
+            // around the immutable allowance. Keep its block replayable.
+            if let Some(inv) = self.active()
+                && let Some(node) = exp.node(&inv.path)
+                && node.kind == Kind::Review
+                && !crate::budget::pending_review(&self.records, &inv.id)
+                && let Err(blocked) = crate::budget::admission(
+                    &self.records,
+                    policy.limits.controller_budget.as_ref(),
+                    node.param_u64("min_approvals").unwrap_or(2).max(2),
+                )
+            {
+                return Next::just(Decision::Blocked(blocked));
+            }
             let retry = &policy.limits.provider_retry;
             let max = self
                 .effective("provider_retry.max", &policy.limits)
@@ -1602,6 +1649,15 @@ impl State {
                 adopted,
                 spec_checked: None,
             };
+        }
+        if !crate::budget::pending_review(&self.records, &inv.id)
+            && let Err(blocked) = crate::budget::admission(
+                &self.records,
+                policy.limits.controller_budget.as_ref(),
+                min,
+            )
+        {
+            return Step::Block(blocked);
         }
         // An unusable verdict is retried once without consuming a round.
         if unavailable >= 2 {

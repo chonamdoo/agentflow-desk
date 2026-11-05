@@ -529,6 +529,12 @@ CONTROLLED = {
     ("SkillPin", "host_delivery"), ("SkillPin", "sha256"), ("SkillPin", "shadows"),
     # §33.9: a manifest inject path (validated inside the skill dir, like FileRef.path) and its digest.
     ("InjectFile", "path"), ("InjectFile", "sha256"),
+    # §32.x feat/1b-skill-index: the index-node form (`index`), a rendered skill's form, a
+    # skipped companion's path inside the skill dir (secret-shaped ones are dropped at start)
+    # and closed reason, and `skill.read` fields matched against the pin before append.
+    ("BundlePinned", "skills_form"), ("RenderedSkill", "form"),
+    ("SkippedFile", "path"), ("SkippedFile", "reason"),
+    ("SkillRead", "file"), ("SkillRead", "invocation"), ("SkillRead", "sha256"), ("SkillRead", "skill"),
     ("SkillPin", "tier"), ("SpecBaselined", "artifact_digest"), ("SpecBaselined", "artifact_path"),
     ("SpecChecked", "missing"), ("SpecDeltaConfirmed", "artifact_digest"),
     ("SpecDeltaConfirmed", "delta_digest"),

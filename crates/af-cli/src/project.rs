@@ -87,6 +87,8 @@ pub fn next_command(ws: &str, decision: &Decision) -> Option<String> {
         | Decision::Wait {
             on: af_core::WaitOn::RunAborted,
         } => None,
+        Decision::Blocked(Blocked::Budget) => Some(format!("af abort --worktree {ws}")),
+        Decision::Blocked(Blocked::BudgetUnknown) => Some(format!("af continue --worktree {ws}")),
         Decision::Blocked(_)
         | Decision::Wait {
             on: af_core::WaitOn::SpecDeltaPending | af_core::WaitOn::UserDecisionPending,
@@ -198,6 +200,20 @@ fn decision_detail(ws: &str, records: &[Record]) -> Option<String> {
 
 pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
     match decision {
+        Decision::Blocked(Blocked::Budget) => {
+            return Some(format!(
+                "the immutable controller launch allowance cannot admit another batch; \
+                 run `af abort --worktree {ws}`; a new run is a user decision, \
+                 and does not change this run's recorded costs"
+            ));
+        }
+        Decision::Blocked(Blocked::BudgetUnknown) => {
+            return Some(format!(
+                "controller cost has no reservation or usable observation; \
+                 run `af continue --worktree {ws}` to collect genuine observations; \
+                 unknown cost cannot be treated as zero"
+            ));
+        }
         Decision::Wait {
             on: af_core::WaitOn::SpecDeltaPending,
         } => return pending_detail(ws, records),
@@ -316,7 +332,19 @@ fn report(records: &[Record], decision: &Decision) -> Value {
     }
 }
 
-/// The v1 `status_json` object (exactly the v1 keys, §5).
+/// Opt-in admission limits; absent for every default-off run.
+pub fn budget_enforcement(records: &[Record]) -> Option<Value> {
+    af_core::next::fold(records)
+        .policy()?
+        .limits
+        .controller_budget?;
+    Some(json!({
+        "coverage": "controller_spawned_only", "billing_hard_cap": false,
+        "provider_cap_support": {"claude": "advisory_flag", "codex": "none"}
+    }))
+}
+
+/// The v1 keys (§5), with opt-in controller admission limits only.
 pub fn status_json(
     run: &str,
     ws: &str,
@@ -324,7 +352,7 @@ pub fn status_json(
     decision: &Decision,
     token: Option<&str>,
 ) -> Value {
-    json!({
+    let mut body = json!({
         "status": status_word(decision),
         "run": run,
         "task": task(records),
@@ -335,7 +363,11 @@ pub fn status_json(
         "report": report(records, decision),
         "next_command": next_command(ws, decision),
         "approval_command": approval_command(ws, decision, token),
-    })
+    });
+    if let Some(limit) = budget_enforcement(records) {
+        body["controller_launch_admission"] = limit;
+    }
+    body
 }
 
 /// The v1 lines after the report: `status_json:`, `next_command:` and,

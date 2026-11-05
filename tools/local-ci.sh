@@ -1,0 +1,251 @@
+#!/bin/sh
+# Local CI: the jobs of .github/workflows/ci.yml, run on this machine with the
+# same commands, while remote GitHub work is paused before 2026-12-02
+# (user decision 2026-11-04). Nothing here publishes.
+#
+#   sh tools/local-ci.sh [job ...]
+#
+# Jobs (default: required jobs this system can run):
+#   Linux:  rust cargo-deny build-linux-x64 build-linux-arm64
+#           landlock pytest install-smoke v1-roundtrip install-smoke-npm
+#   macOS:  rust cargo-deny build-darwin-arm64
+#   Optional: darwin-check (cross-compilation checks the port's types;
+#             runtime/sandbox acceptance runs on the user's Mac last).
+#
+# Each job is pass, fail, partial (every step that ran passed, one could not
+# run here) or not run — with the reason: a tool this machine lacks is never
+# counted as a pass. The report goes to stdout and to
+# target/local-ci/<short sha>/report.md; the exit code is 1 when any job failed.
+# Environment: LOCAL_CI_PYTHONS="3.11 3.12 3.13" (pytest matrix, default: the
+# versions uv can find), CARGO_DENY (path to cargo-deny, default: PATH).
+
+set -u
+# Keep compilation within a small cloud machine's memory budget; an explicit
+# caller setting takes precedence. This changes parallelism, not the checks.
+CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-2}
+export CARGO_BUILD_JOBS
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root" || exit 2
+os=$(uname -s)
+sha=$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)
+dirty=$(git status --porcelain --untracked-files=no 2>/dev/null | head -1)
+out="$root/target/local-ci/$sha"
+mkdir -p "$out"
+work=$(mktemp -d "${TMPDIR:-/tmp}/af-local-ci.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+report="$out/report.md"
+: > "$out/results.tsv"
+
+linux_x64=x86_64-unknown-linux-musl
+linux_arm64=aarch64-unknown-linux-musl
+darwin=aarch64-apple-darwin
+
+record() { # job status detail
+    printf '%s\t%s\t%s\n' "$1" "$2" "$3" >> "$out/results.tsv"
+    printf '[local-ci] %-18s %-8s %s\n' "$1" "$2" "$3"
+}
+
+run_job() { # job function
+    job=$1
+    log="$out/$job.log"
+    start=$(date +%s)
+    reason=""
+    "$2" > "$log" 2>&1
+    rc=$?
+    secs=$(( $(date +%s) - start ))
+    if [ "$rc" -eq 0 ]; then
+        record "$job" pass "${secs}s"
+    elif [ "$rc" -eq 77 ]; then
+        record "$job" "not run" "$(tail -n 1 "$log")"
+    elif [ "$rc" -eq 78 ]; then
+        record "$job" "partial" "${secs}s — passed, but not run: $(tail -n 1 "$log")"
+    else
+        record "$job" fail "${secs}s — see $log"
+    fi
+}
+
+skip() { echo "$1"; exit 77; }
+# Every step that ran passed, but one could not run here (the last line says
+# which): shown as "partial", never as a plain pass.
+partial() { echo "$1"; exit 78; }
+
+af_x64() { echo "$root/target/$linux_x64/release/af"; }
+
+job_rust() (
+    set -e
+    cargo fmt --all --check
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    cargo test --workspace --locked
+)
+
+# ci.yml runs it inside the rust job; here it is its own job so that a missing
+# cargo-deny shows as "not run", never as part of a pass.
+job_cargo_deny() (
+    deny=${CARGO_DENY:-$(command -v cargo-deny || true)}
+    [ -n "$deny" ] || skip "cargo-deny not installed (cargo install cargo-deny --locked --version 0.20.2)"
+    "$deny" --version
+    "$deny" check
+)
+
+job_build_linux_x64() (
+    set -e
+    cargo build --release --locked --target "$linux_x64"
+    bin=$(af_x64)
+    sh tools/check-release-binary.sh "$bin"
+    echo "size_bytes=$(stat -c %s "$bin")"
+    "$bin" --version
+)
+
+job_build_linux_arm64() (
+    rustup target list --installed 2>/dev/null | grep -qx "$linux_arm64" \
+        || skip "rust target $linux_arm64 not installed (rustup target add $linux_arm64)"
+    set -e
+    # As ci.yml's job env: Rust's bundled rust-lld links the self-contained target.
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=rust-lld cargo build --release --locked --target "$linux_arm64"
+    bin="$root/target/$linux_arm64/release/af"
+    sh tools/check-release-binary.sh "$bin"
+    file -b "$bin" | grep -F "ARM aarch64"
+    if command -v qemu-aarch64-static > /dev/null 2>&1; then
+        version=$(awk -F '"' '/^\[workspace\.package\]/{s=1;next} /^\[/{s=0} s&&/^version/{print $2;exit}' Cargo.toml)
+        test "$(qemu-aarch64-static "$bin" --version)" = "af $version"
+    else
+        partial "--version under qemu (qemu-aarch64-static not installed)"
+    fi
+)
+
+# Linux stand-in for the macOS runner's compile: the workspace type-checks for
+# macOS (no SDK, so no link and no run — build-darwin-arm64 on a Mac does that).
+job_darwin_check() (
+    rustup target list --installed 2>/dev/null | grep -qx "$darwin" \
+        || skip "rust target $darwin not installed (rustup target add $darwin)"
+    set -e
+    cargo clippy --workspace --all-targets --locked --target "$darwin" -- -D warnings
+)
+
+job_build_darwin_arm64() (
+    set -e
+    cargo build --release --locked --target "$darwin"
+    cargo test --workspace --locked --target "$darwin"
+    bin="$root/target/$darwin/release/af"
+    probe=$(sh tools/sandbox-probe-fixture.sh "$bin")
+    echo "$probe"
+    echo "$probe" | grep -F '"backend": "seatbelt"'
+    file -b "$bin" | grep -F "arm64"
+    "$bin" --version
+)
+
+job_landlock() (
+    python3 -I tools/landlock-abi-probe.py 2
+)
+
+pythons() {
+    if [ -n "${LOCAL_CI_PYTHONS:-}" ]; then echo "$LOCAL_CI_PYTHONS"; return; fi
+    for v in 3.11 3.12 3.13; do
+        uv python find "$v" > /dev/null 2>&1 && printf '%s ' "$v"
+    done
+}
+
+job_pytest() (
+    command -v uv > /dev/null 2>&1 || skip "uv not installed"
+    bin=$(af_x64)
+    [ -x "$bin" ] || skip "no $bin (run build-linux-x64 first)"
+    versions=$(pythons)
+    [ -n "$versions" ] || skip "no Python 3.11–3.13 found by uv"
+    failed=0
+    for v in $versions; do
+        echo "== pytest on Python $v"
+        AF_BIN="$bin" uv run --python "$v" --project tests --locked pytest -q -p no:cacheprovider \
+            --basetemp "$work/pytest-$v" || failed=1
+        rm -rf "$work/pytest-$v"
+    done
+    echo "python versions: $versions"
+    exit "$failed"
+)
+
+job_install_smoke() (
+    bin=$(af_x64)
+    [ -x "$bin" ] || skip "no $bin (run build-linux-x64 first)"
+    set -e
+    t="$work/install-smoke"
+    mkdir -p "$t"
+    version=$("$bin" --version | cut -d ' ' -f 2)
+    sh tools/release-dry-run.sh --bin "$bin" --out "$t/dist"
+    (cd "$t/dist" && sha256sum -c SHA256SUMS)
+    sh "$t/dist/install.sh" --prefix "$t/prefix" --base-url "file://$t/dist" "$version"
+    launcher="$t/prefix/bin/agent-flow-kit"
+    test "$("$launcher" --version)" = "af $version"
+    cmp "$bin" "$t/prefix/share/agent-flow/versions/$version/af"
+    repo="$t/smoke-repo"
+    git init -q -b main "$repo"
+    git -C "$repo" -c user.name=ci -c user.email=ci@example.invalid commit -q --allow-empty -m init
+    "$launcher" install --root "$repo"
+    (cd "$repo" && "$launcher" kit assets --list > /dev/null)
+    (cd "$repo" && .agent-flow/bin/af status)
+    expected=$(sha256sum "$bin" | cut -d ' ' -f 1)
+    recorded=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binary"]["sha256"])' \
+        "$repo/.git/agent-flow/kit/kit.json")
+    test "$recorded" = "$expected"
+    git -C "$repo" worktree add -q -b smoke-wt "$t/smoke-wt"
+    (cd "$t/smoke-wt" && "$launcher" install) | grep -F "worktree install skipped: $repo"
+    test ! -e "$t/smoke-wt/.agent-flow"
+    installed="$t/prefix/share/agent-flow/versions/$version/af"
+    AF_BIN="$installed" uv run --project tests --locked pytest -q -p no:cacheprovider \
+        --basetemp "$t/pytest" "tests/test_review.py::test_done_requires_two_independent_reviewer_approvals"
+)
+
+job_v1_roundtrip() (
+    bin=$(af_x64)
+    [ -x "$bin" ] || skip "no $bin (run build-linux-x64 first)"
+    sh tools/v1-roundtrip.sh "$bin" "$work/v1-roundtrip"
+)
+
+job_install_smoke_npm() (
+    command -v node > /dev/null 2>&1 && command -v npm > /dev/null 2>&1 || skip "node/npm not installed"
+    bin=$(af_x64)
+    [ -x "$bin" ] || skip "no $bin (run build-linux-x64 first)"
+    set -e
+    node --version
+    npm --version
+    python3 -I tools/npm-pack-dry-run.py --allow-partial --bin "$linux_x64=$bin" --out "$work/npm"
+    sh tools/install-smoke-npm.sh "$work/npm" "$work/npm-smoke"
+)
+
+if [ "$os" = "Darwin" ]; then
+    all="rust cargo-deny build-darwin-arm64"
+else
+    all="rust cargo-deny build-linux-x64 build-linux-arm64 landlock pytest install-smoke v1-roundtrip install-smoke-npm"
+fi
+jobs=${*:-$all}
+
+for job in $jobs; do
+    case "$job" in
+        rust) run_job rust job_rust ;;
+        cargo-deny) run_job "$job" job_cargo_deny ;;
+        build-linux-x64) run_job "$job" job_build_linux_x64 ;;
+        build-linux-arm64) run_job "$job" job_build_linux_arm64 ;;
+        darwin-check) run_job "$job" job_darwin_check ;;
+        build-darwin-arm64) run_job "$job" job_build_darwin_arm64 ;;
+        landlock) run_job "$job" job_landlock ;;
+        pytest) run_job "$job" job_pytest ;;
+        install-smoke) run_job "$job" job_install_smoke ;;
+        v1-roundtrip) run_job "$job" job_v1_roundtrip ;;
+        install-smoke-npm) run_job "$job" job_install_smoke_npm ;;
+        *) record "$job" fail "unknown job" ;;
+    esac
+done
+
+{
+    echo "# local CI — $sha${dirty:+ (uncommitted changes)}"
+    echo
+    echo "$(uname -sm) · $(date -u +%Y-%m-%dT%H:%M:%SZ) · local checks; remote work paused before 2026-12-02"
+    echo
+    echo "| job | result | detail |"
+    echo "|---|---|---|"
+    awk -F '\t' '{printf "| %s | %s | %s |\n", $1, $2, $3}' "$out/results.tsv"
+} > "$report"
+echo
+cat "$report"
+echo
+echo "report: $report"
+if awk -F '	' '$2 == "fail" {found = 1} END {exit !found}' "$out/results.tsv"; then exit 1; fi
+exit 0

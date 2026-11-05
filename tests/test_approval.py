@@ -13,6 +13,8 @@ import hashlib
 import re
 from pathlib import Path
 
+import pytest
+
 import boundary_helpers as bh
 import ledger_fixture as lf
 import start_helpers as sh
@@ -77,6 +79,9 @@ def test_next_command_can_approve_only_the_displayed_artifact(af_bin: Path, tmp_
     (rp.leader / "README.md").write_text("a second edit\n")
     stale = sh.af(rp, "continue", "--run", run, "--approve", token, cwd=ws, extra_env=HOST)
     assert stale.returncode == 2
+    assert sh.report(stale)["appended"]  # the changed report was observed
+    assert "approval and step execution skipped" in stale.stderr
+    assert "nothing recorded" not in stale.stderr
     assert not sh.of_type(rp, run, "approval.leader_drift_ack")
     fresh = _token(sh.lines(stale)["approval_command"])
     assert fresh != token
@@ -113,6 +118,116 @@ def test_parallel_continues_yield_one_valid_token_for_one_report(af_bin: Path, t
         tokens.add(_token(line[0].split(": ", 1)[1]))
     assert tokens == {_token(sh.lines(blocked)["approval_command"])}
     assert len(sh.of_type(rp, run, "leader.observed")) == 2  # baseline + the one change
+
+
+def test_valid_approval_can_still_take_over_the_reported_worktree(af_bin: Path, tmp_path: Path):
+    """§6: combining valid approval and takeover preserves both operations."""
+    rp, body, blocked = _drifted(af_bin, tmp_path)
+    run = body["run"]
+    token = _token(sh.lines(blocked)["approval_command"])
+    result = sh.af(rp, "continue", "--worktree", body["ws"]["name"],
+                   "--approve", token, "--take-over", extra_env=HOST)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(sh.of_type(rp, run, "approval.leader_drift_ack")) == 1
+    assert len(sh.of_type(rp, run, "attempt.reserved")) == 2
+    assert "binding_takeover" in sh.lines(result)
+    assert not sh.of_type(rp, run, "edge.taken")
+
+
+def test_refusal_reports_step_skipped_even_when_requested_lock_recovery_is_recorded(af_bin: Path, tmp_path: Path):
+    """§6: explicit lock recovery may record, while refused approval cannot rotate."""
+    import os
+
+    rp, body, _ = _drifted(af_bin, tmp_path)
+    run = body["run"]
+    lock = rp.common / "worktrees" / f"int-{run}" / "index.lock"
+    lock.write_text("")
+    os.utime(lock, (1_700_000_000, 1_700_000_000))
+    refused = sh.af(rp, "continue", "--worktree", f"int-{run}", "--take-over", "--clear-stale-lock",
+                    "--approve", "invalid", cwd=sh.ws_of(body), extra_env=HOST)
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert not lock.exists() and len(sh.of_type(rp, run, "ws.lock_cleared")) == 1
+    assert not sh.of_type(rp, run, "approval.leader_drift_ack")
+    assert len(sh.of_type(rp, run, "attempt.reserved")) == 1
+    assert not sh.of_type(rp, run, "edge.taken")
+    assert "binding_takeover" not in sh.lines(refused)
+    assert "approval and step execution skipped" in refused.stderr
+    assert "nothing recorded" not in refused.stderr
+
+
+@pytest.mark.parametrize("token_kind", ["applied", "forged"])
+@pytest.mark.parametrize("delayed_plan", [False, True])
+@pytest.mark.parametrize("take_over", [False, True])
+def test_refused_approval_never_executes_a_new_action(af_bin: Path, tmp_path: Path,
+                                                    token_kind, delayed_plan, take_over):
+    """원장 #169·#291 — 유지: 승인 거부 뒤 전진/회전 0, 정상 새 명령은 진행 (#74)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, "- S1: the work (verify: manual)\n")))
+    run, ws = body["run"], sh.ws_of(body)
+    (rp.leader / "README.md").write_text("the user edits the leader\n")
+    blocked = sh.af(rp, "continue", "--run", run, extra_env=HOST)
+    token = _token(sh.lines(blocked)["approval_command"])
+    first = sh.af(rp, "continue", "--run", run, "--approve", token, extra_env=HOST)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert sh.of_type(rp, run, "edge.taken")[-1]["payload"]["to_path"] == "plan"
+    # The first successful response is lost. Other legitimate work may arrive
+    # before its old approval command is redelivered.
+    if delayed_plan:
+        plan = sh.submit_plan(rp, run, extra_env=HOST)
+        assert plan.returncode == 0, plan.stdout + plan.stderr
+    before = sh.ledger_path(rp, run).read_bytes()
+    extra = ("--take-over",) if take_over else ()
+    refused = sh.af(rp, "continue", "--worktree", body["ws"]["name"], "--approve",
+                    token if token_kind == "applied" else "not-a-valid-approval-token",
+                    *extra, extra_env=HOST)
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert sh.ledger_path(rp, run).read_bytes() == before
+    assert sh.report(refused)["appended"] == []
+    assert "continue_receipt" not in sh.lines(refused)
+    assert "binding_takeover" not in sh.lines(refused)
+    assert len(sh.of_type(rp, run, "approval.leader_drift_ack")) == 1
+    # A fresh command remains usable: neither blanket refusal nor a stuck run
+    # can satisfy this guard. No implementation imports or forged ledger facts.
+    if not delayed_plan:
+        assert sh.submit_plan(rp, run, extra_env=HOST).returncode == 0
+    if take_over:
+        rotated = sh.af(rp, "continue", "--worktree", body["ws"]["name"], "--take-over", extra_env=HOST)
+        assert rotated.returncode == 0, rotated.stdout + rotated.stderr
+        assert len(sh.of_type(rp, run, "attempt.reserved")) == 2
+    resumed = sh.af(rp, "continue", "--run", run, extra_env=HOST)
+    assert resumed.returncode == 0, resumed.stdout + resumed.stderr
+    assert sh.of_type(rp, run, "edge.taken")[-1]["payload"]["to_path"] == "work"
+    assert sh.af(rp, "replay", "--run", run).returncode == 0
+
+
+@pytest.mark.parametrize("phase", ["verify", "review"])
+def test_refused_approval_does_not_start_controller_jobs(af_bin: Path, tmp_path: Path, phase):
+    """§6: a refused token must not run a standing verify/review job either."""
+    import graph_helpers as gh
+    import subprocess
+
+    repo = gh.repo(af_bin, tmp_path)
+    sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+    rows = gh.at_work()
+    rows += [gh.tree(sha), lf.edge_taken("i3", "exited", "verify", "i4")]
+    if phase == "review":
+        rows += [gh.verify(sha), lf.edge_taken("i4", "green", "review", "i5")]
+    run = gh.Run(af_bin, repo, 1, rows)
+    before = run.ledger.read_bytes()
+    refused = gh.af(af_bin, run.repo, "continue", "--run", run.run, "--approve", "invalid", extra=HOST)
+    assert refused.returncode == 2, refused.stdout + refused.stderr
+    assert run.ledger.read_bytes() == before
+    assert sh.report(refused)["appended"] == []
+    assert "verify" not in sh.report(refused)["observed"]
+    assert "review" not in sh.report(refused)["observed"]
+    # The same fixture without the token reaches the controller job. This
+    # ledger fixture has no profile copy or providers: verify reports the
+    # missing copy, review records unavailable slots. No real gates/models run.
+    normal = run.cont()
+    if phase == "verify":
+        assert sh.report(normal)["observed"]["verify"] == "profile_copy_invalid"
+    else:
+        assert "evidence.review" in run.types(), normal.stdout + normal.stderr
 
 
 def test_tripwire_passes_once_the_reported_status_is_approved(af_bin: Path, tmp_path: Path):

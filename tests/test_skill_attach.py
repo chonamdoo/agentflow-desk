@@ -712,3 +712,102 @@ def test_a_local_detach_of_a_dependency_only_skill_is_refused_not_silently_reatt
     checked = _check(rp, 2)
     assert "V25" in _codes(checked["errors"]) and "outer" in json.dumps(checked["errors"])
     assert sh.refused(sh.start(rp))["refused"] == "skill_dependency"  # §33.9 (merge with main #30)
+
+@pytest.mark.parametrize(("size", "form"), [(256, "inline"), (4096, "inline"), (4097, "index")])
+def test_attach_and_check_preview_the_same_node_form_as_start(af_bin: Path, tmp_path: Path, size: int, form: str):
+    """§32.x skill-index/T9: additive preview uses the next start's 4096-byte rule."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "preview-skill", "x" * size)
+    before = _outside_staging(rp)
+    preview = _json(_skill(rp, "attach", "preview-skill", "--node", "work", "--dry-run"))
+    node = preview["render_preview"]["after"]["work"]
+    assert node["form"] == form
+    assert isinstance(node["hook_estimate_bytes"], int) and node["hook_estimate_bytes"] > 0
+    assert preview["budget"]["after"]["work"] == size
+    assert _staging(rp) == [] and _outside_staging(rp) == before
+    _json(_skill(rp, "attach", "preview-skill", "--node", "work"))
+    checked = _check(rp)
+    assert checked["render_preview"]["work"] == node
+    started, _ = sh.ok_start(rp)
+    pinned = sh.one(rp, started["run"], "bundle.pinned")
+    assert pinned.get("skills_form", {}).get("work", "inline") == form
+    _abort(rp, started["run"])
+
+
+def test_companion_index_floor_warns_without_blocking_and_matches_start(af_bin: Path, tmp_path: Path):
+    """§33.13/T9: many companion paths exceed the hook cap; this stays a warning."""
+    rp = sh.setup(af_bin, tmp_path)
+    directory = _local(rp, "preview-index", "x" * 5000)
+    for n in range(100):
+        (directory / f"reference-{n:03d}-{'x' * 80}.md").write_text("guide\n")
+    preview = _json(_skill(rp, "attach", "preview-index", "--node", "work", "--dry-run"))
+    node = preview["render_preview"]["after"]["work"]
+    assert node["form"] == "index" and 10000 < node["hook_estimate_bytes"] < 32000
+    assert "W-HOOK" in _codes(preview["warnings"]) and preview["errors"] == []
+    assert _staging(rp) == []
+    _json(_skill(rp, "attach", "preview-index", "--node", "work"))
+    checked = _check(rp)
+    assert checked["ok"] and checked["render_preview"]["work"] == node
+    assert "W-HOOK" in _codes(checked["warnings"])
+    started, _ = sh.ok_start(rp)
+    warning = [b for b in started["banners"] if b["code"] == "W-HOOK"]
+    assert len(warning) == 1 and f"≈{node['hook_estimate_bytes']} B" in warning[0]["text"]
+    _abort(rp, started["run"])
+
+
+def test_review_preflight_keeps_inline_form_and_no_hook_estimate(af_bin: Path, tmp_path: Path):
+    """Review has its separate channel; its size never switches it to an index."""
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, "review-preview", "x" * 6000)
+    preview = _json(_skill(rp, "attach", "review-preview", "--node", "review", "--dry-run"))
+    assert preview["render_preview"]["after"]["review"] == {
+        "form": "inline", "hook_estimate_bytes": None,
+    }
+    assert "W-HOOK" not in _codes(preview["warnings"])
+    assert _staging(rp) == []
+
+
+def test_preflight_basis_explains_the_long_spec_gap(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, 'basis-skill', '# rules\n' + 'rule\n' * 700)
+    preview = _json(_skill(rp, 'attach', 'basis-skill', '--node', 'work', '--dry-run'))
+    basis = preview['hook_estimate_basis']
+    assert basis == {'kind': 'lower_bound', 'spec': 'not_supplied', 'variable_suffix': 'excluded', 'full_delivery_guaranteed': False}
+    assert preview['render_preview']['after']['work']['hook_estimate_bytes'] < 10000
+    _json(_skill(rp, 'attach', 'basis-skill', '--node', 'work'))
+    assert _check(rp)['hook_estimate_basis'] == basis
+    spec = '# SPEC\n\n' + ''.join(f'- S{i}: {"w" * 700} (verify: test test_s{i})\n' for i in range(1, 9))
+    started, _ = sh.ok_start(rp, '--spec', str(sh.spec_file(rp, spec)))
+    assert any(b['code'] == 'W-HOOK' and 'work' in b['text'] for b in started['banners'])
+    _abort(rp, started['run'])
+
+
+def test_plan_hook_warning_does_not_apply_work_node_admission(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path)
+    for skill in range(4):
+        name = f'large-plan-index-{skill}'
+        directory = _local(rp, name, 'x' * 5000)
+        for n in range(100):
+            (directory / f'reference-{n:03d}-{"x" * 100}.md').write_text('guide\n')
+        _json(_skill(rp, 'attach', name, '--node', 'plan'))
+    preview = _check(rp)
+    assert preview['render_preview']['plan']['hook_estimate_bytes'] > 32000
+    assert 'W-HOOK' in _codes(preview['warnings'])
+    started, _ = sh.ok_start(rp)
+    assert any(b['code'] == 'W-HOOK' and 'node plan ' in b['text'] for b in started['banners'])
+    assert sh.one(rp, started['run'], 'bundle.pinned')['skills_form']['plan'] == 'index'
+    _abort(rp, started['run'])
+
+
+def test_detach_preview_keeps_independent_before_and_after_forms(af_bin: Path, tmp_path: Path):
+    rp = sh.setup(af_bin, tmp_path)
+    _local(rp, 'detach-index', 'x' * 5000)
+    _json(_skill(rp, 'attach', 'detach-index', '--node', 'work'))
+    before_staging = _staging(rp)
+    before_files = _outside_staging(rp)
+    preview = _json(_skill(rp, 'detach', 'detach-index', '--node', 'work', '--dry-run'))
+    before = preview['render_preview']['before']['work']
+    after = preview['render_preview']['after']['work']
+    assert before['form'] == 'index' and after['form'] == 'inline'
+    assert before['hook_estimate_bytes'] > after['hook_estimate_bytes']
+    assert _staging(rp) == before_staging and _outside_staging(rp) == before_files

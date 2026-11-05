@@ -24,6 +24,7 @@ pub struct Registration {
 }
 
 /// The birth time of `path` in nanoseconds, when the filesystem reports it.
+#[cfg(target_os = "linux")]
 pub fn btime_ns(path: &Path) -> Option<u64> {
     use rustix::fs::{AtFlags, CWD, StatxFlags};
     let st = rustix::fs::statx(CWD, path, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::BTIME).ok()?;
@@ -33,6 +34,15 @@ pub fn btime_ns(path: &Path) -> Option<u64> {
     let secs = u64::try_from(st.stx_btime.tv_sec).ok()?;
     secs.checked_mul(1_000_000_000)?
         .checked_add(u64::from(st.stx_btime.tv_nsec))
+}
+
+/// The birth time of `path` in nanoseconds (`st_birthtime`, not following
+/// a final symlink; §32.x feat/1b-darwin-port).
+#[cfg(not(target_os = "linux"))]
+pub fn btime_ns(path: &Path) -> Option<u64> {
+    let created = fs::symlink_metadata(path).ok()?.created().ok()?;
+    let since = created.duration_since(std::time::UNIX_EPOCH).ok()?;
+    u64::try_from(since.as_nanos()).ok()
 }
 
 fn canonical(path: &Path) -> Option<PathBuf> {

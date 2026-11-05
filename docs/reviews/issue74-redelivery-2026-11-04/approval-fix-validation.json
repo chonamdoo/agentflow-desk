@@ -1,0 +1,96 @@
+{
+  "base_sha": "76653a015ca33abbc706f0d6d2e417d46ed17531",
+  "implementation_sha": "9d043f03f3560cac6470157b6fc3ba5dd25ca1c6",
+  "implementation_pr": "https://github.com/chonamdoo/agentFlow/pull/107",
+  "binary_sha256": "90cfa48fab08d1284114f9be20ccb7cef556eeebf59ebfb20779c709d087d384",
+  "review": {
+    "is_error": false,
+    "subtype": "success",
+    "duration_ms": 419058,
+    "num_turns": 33,
+    "modelUsage": {
+      "claude-fable-5-1": {
+        "inputTokens": 194,
+        "outputTokens": 28379,
+        "cacheReadInputTokens": 680725,
+        "cacheCreationInputTokens": 199180,
+        "webSearchRequests": 0,
+        "costUSD": 5.57467125,
+        "contextWindow": 1000000,
+        "maxOutputTokens": 64000,
+        "cacheCreationEphemeral5mInputTokens": 0,
+        "cacheCreationEphemeral1hInputTokens": 199180,
+        "canonicalModel": "claude-fable-5-1",
+        "provider": "firstParty",
+        "costBasis": "list"
+      }
+    },
+    "total_cost_usd": 5.57467125,
+    "requested_model": "claude-fable-5-1",
+    "authentication": "Claude subscription OAuth",
+    "scope": "Read-only code review, no tests run by Fable",
+    "cost_interpretation": "List-price estimate, not actual subscription charge"
+  },
+  "review_diff_sha256": "854260bbc978be98e447cc98ac23651353bdb5a199f1f9044eb1b0d0a61d8c7b",
+  "checks": {
+    "new_boundaries_on_base": {
+      "passed": 2,
+      "failed": 8,
+      "meaning": "expected failures reproduce the defect; not a regression in the base tree"
+    },
+    "focused_pytest_on_head": {
+      "passed": 24,
+      "failed": 0
+    },
+    "rust_workspace_after_control_flow_fix": {
+      "passed": 355,
+      "failed": 0
+    },
+    "rust_af_cli_after_final_message_change": {
+      "passed": 58,
+      "failed": 0,
+      "subset_of_workspace_tests": true
+    },
+    "fmt": "passed",
+    "clippy_workspace_all_targets": "passed",
+    "musl_release": "passed",
+    "github_actions": "no runs observed; not verified"
+  },
+  "commands": [
+    "cargo build --release --locked --target x86_64-unknown-linux-musl",
+    "cargo fmt --all --check",
+    "cargo clippy --workspace --all-targets --locked -- -D warnings",
+    "cargo test --workspace --locked",
+    "cargo test -p af-cli --locked",
+    "AF_BIN=<built-af> python -m pytest -q tests/test_approval.py tests/test_revision.py::test_revision_cap_is_blocked_and_resolved_only_by_user_ack_until_acks_run_out tests/test_revision.py::test_recovery_matrix_revision_cap_row tests/test_cli_lifecycle.py::test_takeover_is_an_attempt_rotation_with_a_single_commit_point tests/test_cli_lifecycle.py::test_clear_stale_lock_removes_only_this_runs_index_lock_under_the_ledger_lock_and_records_a_fact tests/test_review_loop.py::test_take_over_collects_the_previous_sessions_handoff_before_rotating"
+  ],
+  "test_environment": {
+    "python": "Python 3.12.14",
+    "pytest": "9.1.1",
+    "rust": "1.97.0",
+    "host_marker": "synthetic CLAUDECODE=1; no real AuthN/provider CLI coverage"
+  },
+  "scope": "Approval refusal safety fix only. Stable command/action receipt and automatic redelivery remain unimplemented.",
+  "junit_artifacts": [
+    {
+      "path": "approval-fix-pytest-red.xml",
+      "role": "base expected failures",
+      "sha256": "820c52fb6b63cf7f05d45432e3051e5fbab93c917cd865f5d87395086eefb20f",
+      "bytes": 19788,
+      "tests": 10,
+      "failures": 8,
+      "errors": 0,
+      "skipped": 0
+    },
+    {
+      "path": "approval-fix-pytest-green.xml",
+      "role": "final head focused tests",
+      "sha256": "eb24be2168a630e162d2c9b74dea0d04dd148fae722b5f7fb9646b18c1ee865d",
+      "bytes": 3372,
+      "tests": 24,
+      "failures": 0,
+      "errors": 0,
+      "skipped": 0
+    }
+  ]
+}

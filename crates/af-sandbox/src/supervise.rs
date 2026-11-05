@@ -21,7 +21,8 @@
 //! truncation flag never changes the exit status or `timed_out`.
 
 use std::io;
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -84,6 +85,7 @@ pub fn parse_ppid(stat: &str) -> Option<u32> {
 }
 
 /// Pids whose parent is this process (including unreaped zombies).
+#[cfg(target_os = "linux")]
 fn own_children() -> Vec<libc::pid_t> {
     let me = std::process::id();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -131,6 +133,7 @@ fn kill_remaining_children(limit: Duration) -> (bool, bool) {
 }
 
 /// The start time of a live (or not yet reaped) process.
+#[cfg(target_os = "linux")]
 pub fn start_time_of(pid: u32) -> Option<u64> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_start_time(&stat)
@@ -141,18 +144,144 @@ pub fn start_time_of(pid: u32) -> Option<u64> {
 /// `X`) has ended: only its table entry waits for a parent that may never
 /// reap it (a non-reaping PID 1 of a container adopts the orphans of a
 /// killed supervisor), and its pid is not reused before that.
+#[cfg(target_os = "linux")]
 pub fn still_running(pid: u32, start_time: u64) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat"))
         .is_ok_and(|stat| stat_is_running(&stat, start_time))
 }
 
 /// [`still_running`] on a `/proc/<pid>/stat` line.
+#[cfg(target_os = "linux")]
 fn stat_is_running(stat: &str, start_time: u64) -> bool {
     let ended = stat
         .rfind(')')
         .and_then(|at| stat[at + 1..].split_whitespace().next())
         .is_none_or(|state| matches!(state, "Z" | "X" | "x"));
     !ended && parse_start_time(stat) == Some(start_time)
+}
+
+// --- macOS (§32.x feat/1b-darwin-port): libproc instead of /proc -----------------------
+
+/// `pbi_status` of a zombie (`<sys/proc.h>` `SZOMB`).
+#[cfg(target_os = "macos")]
+const SZOMB: u32 = 5;
+
+/// `proc_bsdinfo` of `pid`, or `None` when it is gone.
+#[cfg(target_os = "macos")]
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let pid = libc::c_int::try_from(pid).ok()?;
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
+    let got = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::addr_of_mut!(info).cast(),
+            size,
+        )
+    };
+    (got == size).then_some(info)
+}
+
+/// Pids whose parent is this process (including unreaped zombies).
+#[cfg(target_os = "macos")]
+fn own_children() -> Vec<libc::pid_t> {
+    let me = libc::c_int::try_from(std::process::id()).unwrap_or(0);
+    let mut buf = vec![0 as libc::pid_t; 4096];
+    let bytes = libc::c_int::try_from(buf.len() * std::mem::size_of::<libc::pid_t>()).unwrap_or(0);
+    // SAFETY: proc_listchildpids fills at most `bytes` bytes of `buf`.
+    let n = unsafe { libc::proc_listchildpids(me, buf.as_mut_ptr().cast(), bytes) };
+    let count = usize::try_from(n).unwrap_or(0).min(buf.len());
+    buf.truncate(count);
+    buf.retain(|pid| *pid > 0);
+    buf
+}
+
+/// The start time of a live (or not yet reaped) process: microseconds since
+/// the epoch (an identity value — only ever compared for equality, §6).
+#[cfg(target_os = "macos")]
+pub fn start_time_of(pid: u32) -> Option<u64> {
+    let info = bsd_info(pid)?;
+    Some(info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+/// Whether `(pid, start_time)` still names a running, non-zombie process.
+#[cfg(target_os = "macos")]
+pub fn still_running(pid: u32, start_time: u64) -> bool {
+    bsd_info(pid).is_some_and(|info| {
+        info.pbi_status != SZOMB
+            && info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec == start_time
+    })
+}
+
+/// macOS has no child subreaper: a descendant that leaves the group and is
+/// re-parented to launchd is not seen here (it stays inside the sandbox it
+/// inherited; §32.x feat/1b-darwin-port records the gap).
+#[cfg(target_os = "macos")]
+fn become_subreaper() -> io::Result<()> {
+    Ok(())
+}
+
+/// The processes of session `sid` or process group `sid` (a reviewer leads
+/// its own session), zombies excluded. Moved here from `af-cli` (§32.x
+/// feat/1b-darwin-port) so that each system reads its own process table.
+#[cfg(target_os = "linux")]
+pub fn session_members(sid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.split_whitespace().collect();
+        // state ppid pgrp session …
+        if fields.first() == Some(&"Z") {
+            continue;
+        }
+        if fields.get(3).and_then(|s| s.parse::<u32>().ok()) == Some(sid)
+            || fields.get(2).and_then(|s| s.parse::<u32>().ok()) == Some(sid)
+        {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// [`session_members`] on macOS: every pid from `proc_listallpids` whose
+/// session or process group is `sid`, zombies excluded.
+#[cfg(target_os = "macos")]
+pub fn session_members(sid: u32) -> Vec<u32> {
+    let Ok(want) = libc::pid_t::try_from(sid) else {
+        return Vec::new();
+    };
+    let mut buf = vec![0 as libc::pid_t; 16384];
+    let bytes = libc::c_int::try_from(buf.len() * std::mem::size_of::<libc::pid_t>()).unwrap_or(0);
+    // SAFETY: proc_listallpids fills at most `bytes` bytes of `buf`.
+    let n = unsafe { libc::proc_listallpids(buf.as_mut_ptr().cast(), bytes) };
+    let count = usize::try_from(n).unwrap_or(0).min(buf.len());
+    buf.truncate(count);
+    buf.into_iter()
+        .filter(|pid| *pid > 0)
+        .filter_map(|pid| u32::try_from(pid).ok())
+        .filter(|pid| {
+            bsd_info(*pid).is_some_and(|info| {
+                info.pbi_status != SZOMB
+                    && (libc::pid_t::try_from(info.pbi_pgid).ok() == Some(want)
+                        // SAFETY: getsid(2) on a pid; -1 for a gone process.
+                        || unsafe { libc::getsid(libc::pid_t::try_from(*pid).unwrap_or(-1)) } == want)
+            })
+        })
+        .collect()
 }
 
 fn errno() -> i32 {
@@ -172,6 +301,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn become_subreaper() -> io::Result<()> {
     // SAFETY: prctl with constant integer arguments.
     if unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } != 0 {
@@ -356,15 +486,214 @@ where
 /// [`run`], telling `on_start` the child's `(pid, start_time)` once it runs
 /// (a caller records it so a later process can confirm it is gone).
 pub fn run_observed<F>(
-    mut command: Command,
+    command: Command,
     limits: Limits,
-    mut confine: F,
+    confine: F,
     on_start: &mut dyn FnMut(u32, Option<u64>),
 ) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
+    run_inner(command, limits, confine, on_start, None)
+}
+
+/// An identified child waiting before confinement and exec. Its new session
+/// and process group both have `pid` as their identifier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProcessIdentity {
+    pub boot_epoch: crate::epoch::BootEpoch,
+    pub pid: u32,
+    pub start_time: u64,
+    pub pgid: u32,
+}
+
+impl ProcessIdentity {
+    /// Durable managed recovery must reject a foreign/unobserved boot epoch
+    /// before consulting a reusable PID/start pair. An error means unknown.
+    pub fn still_running(self) -> io::Result<bool> {
+        self.boot_epoch.require_current()?;
+        Ok(still_running(self.pid, self.start_time))
+    }
+}
+
+/// Hold the child before exec until `admit` accepts its identity. A managed
+/// caller must durably publish exclusive ownership in that callback. An error,
+/// panic, or loss of the parent closes the gate without running worker code.
+/// This primitive does not publish an ownership receipt itself.
+pub fn run_admitted<F>(
+    command: Command,
+    limits: Limits,
+    confine: F,
+    admit: &mut dyn FnMut(ProcessIdentity) -> io::Result<()>,
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    run_inner(command, limits, confine, &mut |_, _| {}, Some(admit))
+}
+
+type Admission<'a> = &'a mut dyn FnMut(ProcessIdentity) -> io::Result<()>;
+
+fn above_stdio(channel: UnixStream) -> io::Result<UnixStream> {
+    if channel.as_raw_fd() > libc::STDERR_FILENO {
+        return Ok(channel);
+    }
+    loop {
+        // SAFETY: duplicate an owned, open descriptor before any fork. The
+        // new descriptor belongs to the returned stream and is close-on-exec.
+        let fd = unsafe { libc::fcntl(channel.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+        if fd >= 0 {
+            // SAFETY: successful fcntl returned a new exclusively owned fd.
+            return Ok(unsafe { UnixStream::from_raw_fd(fd) });
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+// Only async-signal-safe syscalls run on the child side of this handshake.
+fn child_admission(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
+    // SAFETY: these descriptors were allocated before spawn. The parent's
+    // endpoint must not survive in the child: parent death must yield EOF.
+    unsafe { libc::close(parent_fd) };
+    let pid = std::process::id().to_ne_bytes();
+    let mut written = 0;
+    while written < pid.len() {
+        // SAFETY: the remaining initialized bytes are valid for this write.
+        let n = unsafe { libc::write(fd, pid[written..].as_ptr().cast(), pid.len() - written) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
+        written += usize::try_from(n).unwrap_or(0);
+    }
+    let mut release = 0_u8;
+    loop {
+        // SAFETY: release is a writable byte; the descriptor remains open.
+        let n = unsafe { libc::read(fd, (&raw mut release).cast(), 1) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        return if n == 1 && release == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(libc::ECANCELED))
+        };
+    }
+}
+
+enum SpawnFailure {
+    Spawn(io::Error),
+    Admission(io::Error),
+}
+
+fn spawn_admitted(
+    mut command: Command,
+    channel: UnixStream,
+    boot_epoch: crate::epoch::BootEpoch,
+    admit: Admission<'_>,
+) -> Result<std::process::Child, SpawnFailure> {
+    use std::io::{Read, Write};
+    // Command::spawn waits for exec. Run that wait on a scoped thread so the
+    // controller can publish the child's ownership while exec is still held.
+    std::thread::scope(move |scope| {
+        // A local owner ensures unwinding the callback closes the channel
+        // BEFORE scope joins the blocked spawn thread.
+        let mut channel = channel;
+        let spawn = scope.spawn(move || command.spawn());
+        let mut callback_ran = false;
+        let accepted = (|| {
+            let mut bytes = [0_u8; 4];
+            channel.read_exact(&mut bytes)?;
+            let pid = u32::from_ne_bytes(bytes);
+            let start_time =
+                start_time_of(pid).ok_or_else(|| io::Error::other("child identity unavailable"))?;
+            let raw_pid = libc::pid_t::try_from(pid)
+                .map_err(|_| io::Error::other("child identity invalid"))?;
+            // SAFETY: read-only process-group observation of the waiting child.
+            if pid == 0 || unsafe { libc::getpgid(raw_pid) } != raw_pid {
+                return Err(io::Error::other("child process group unavailable"));
+            }
+            if interrupted() {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            callback_ran = true;
+            admit(ProcessIdentity {
+                boot_epoch,
+                pid,
+                start_time,
+                pgid: pid,
+            })?;
+            if interrupted() {
+                return Err(io::Error::from_raw_os_error(libc::EINTR));
+            }
+            channel.write_all(&[1])
+        })();
+        drop(channel);
+        let spawned = spawn
+            .join()
+            .map_err(|_| SpawnFailure::Spawn(io::Error::other("spawn thread failed")))?;
+        if let Err(error) = accepted {
+            if callback_ran {
+                return Err(SpawnFailure::Admission(error));
+            }
+            // A failed chdir/setsid occurs before the handshake writes its PID.
+            // EOF is a symptom; preserve the actual child-side spawn error.
+            // The inverse: the parent refused before the callback (identity,
+            // interrupt) and closed the gate, so the child's ECANCELED is
+            // only the symptom of that refusal (R3).
+            return match spawned {
+                Err(child) if child.raw_os_error() == Some(libc::ECANCELED) => {
+                    Err(SpawnFailure::Admission(error))
+                }
+                Err(error) => Err(SpawnFailure::Spawn(error)),
+                Ok(_) => Err(SpawnFailure::Admission(error)),
+            };
+        }
+        spawned.map_err(SpawnFailure::Spawn)
+    })
+}
+
+fn run_inner<F>(
+    mut command: Command,
+    limits: Limits,
+    mut confine: F,
+    on_start: &mut dyn FnMut(u32, Option<u64>),
+    admit: Option<Admission<'_>>,
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    // Observe before creating a child. Failure never falls back to a bare
+    // PID/start receipt; legacy observed executions do not use this path.
+    let boot_epoch = admit
+        .as_ref()
+        .map(|_| crate::epoch::current())
+        .transpose()?;
     become_subreaper()?;
+    let (parent, child_gate) = if admit.is_some() {
+        let (parent, child) = UnixStream::pair()?;
+        // Command installs its standard streams before pre_exec. Endpoints
+        // allocated as 0/1/2 would be replaced, so pin both above stdio.
+        let parent = above_stdio(parent)?;
+        let child = above_stdio(child)?;
+        (Some(parent), Some(child))
+    } else {
+        (None, None)
+    };
+    let parent_fd = parent.as_ref().map(AsRawFd::as_raw_fd);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -377,15 +706,32 @@ where
             if libc::setsid() < 0 {
                 return Err(io::Error::last_os_error());
             }
+            if let Some(gate) = &child_gate {
+                child_admission(gate.as_raw_fd(), parent_fd.expect("admission endpoint"))?;
+            }
             confine()
         })
     };
 
-    let mut child = match command.spawn() {
+    let spawned = if let Some(admit) = admit {
+        spawn_admitted(
+            command,
+            parent.expect("admission endpoint"),
+            boot_epoch.expect("admission epoch"),
+            admit,
+        )
+    } else {
+        command.spawn().map_err(SpawnFailure::Spawn)
+    };
+    let mut child = match spawned {
         Ok(child) => child,
-        Err(error) => {
+        Err(SpawnFailure::Admission(error)) => return Err(error),
+        Err(SpawnFailure::Spawn(error)) => {
+            let Some(errno) = error.raw_os_error() else {
+                return Err(error);
+            };
             return Ok(Outcome {
-                spawn_errno: Some(error.raw_os_error().unwrap_or(0)),
+                spawn_errno: Some(errno),
                 ..Outcome::default()
             });
         }
@@ -514,6 +860,24 @@ mod tests {
         assert!(!still_running(pid, start + 1));
     }
 
+    /// macOS (§32.x feat/1b-darwin-port): an exited, not yet reaped child is
+    /// a zombie — no longer running under its `(pid, start_time)`.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unreaped_exited_child_is_no_longer_running() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id();
+        let start = start_time_of(pid).expect("child info");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while still_running(pid, start) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!still_running(pid, start));
+        assert!(own_children().contains(&libc::pid_t::try_from(pid).unwrap()));
+        child.wait().unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_zombie_is_no_longer_running() {
         let running = "4242 (fixture) odd) name) S 1 4242 4242 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 1000 10";

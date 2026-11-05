@@ -1,0 +1,54 @@
+[
+  {
+    "failures": [],
+    "view": {
+      "record_count": 11,
+      "tail_hash": "7a5b9e69b79259197d30eb441ae90b7df80167e067ac71cfde6ff1e11ae6334a",
+      "chain_valid": true,
+      "attempts": [
+        1,
+        2
+      ],
+      "takeovers": [
+        2
+      ],
+      "edges": [],
+      "run_done": 0,
+      "unobserved_cost_calls": 1
+    },
+    "contract_false_done": false,
+    "outcome_false_complete": null,
+    "outcome_reason": "No business task completed in this boundary fixture",
+    "case": "normal",
+    "engine": "actual Temporal devserver",
+    "fault": null
+  },
+  {
+    "failures": [
+      "logical_command_effect_count"
+    ],
+    "view": {
+      "record_count": 14,
+      "tail_hash": "e7c3035defd482542c2273cb37370f966ac70763ed0c83738dbf07495d1f0f67",
+      "chain_valid": true,
+      "attempts": [
+        1,
+        2,
+        3
+      ],
+      "takeovers": [
+        2,
+        3
+      ],
+      "edges": [],
+      "run_done": 0,
+      "unobserved_cost_calls": 2
+    },
+    "contract_false_done": false,
+    "outcome_false_complete": null,
+    "outcome_reason": "No business task completed in this boundary fixture",
+    "case": "ack-lost",
+    "engine": "actual Temporal devserver",
+    "fault": "synthetic completion-response-loss exception"
+  }
+]

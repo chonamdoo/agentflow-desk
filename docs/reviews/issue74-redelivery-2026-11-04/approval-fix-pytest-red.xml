@@ -1,0 +1,261 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="0" failures="8" skipped="0" tests="10" time="2.804" timestamp="2026-11-04T12:52:52.581624+00:00" hostname="f441b1d8bc20"><testcase classname="tests.test_approval" name="test_refused_approval_never_executes_a_new_action[False-False-applied]" time="0.342" /><testcase classname="tests.test_approval" name="test_refused_approval_never_executes_a_new_action[False-False-forged]" time="0.344" /><testcase classname="tests.test_approval" name="test_refused_approval_never_executes_a_new_action[False-True-applied]" time="0.296"><failure message="assert b'{&quot;actor&quot;:{&quot;...r.emitted&quot;}\n' == b'{&quot;actor&quot;:{&quot;...validated&quot;}\n'&#10;  &#10;  Use -v to get more diff">af_bin = PosixPath('/workspace/reviews/issue74-depth-20261104/build/x86_64-unknown-linux-musl/release/af')
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-10/test_refused_approval_never_ex2')
+token_kind = 'applied', delayed_plan = True, take_over = False
+
+    @pytest.mark.parametrize("token_kind", ["applied", "forged"])
+    @pytest.mark.parametrize("delayed_plan", [False, True])
+    @pytest.mark.parametrize("take_over", [False, True])
+    def test_refused_approval_never_executes_a_new_action(af_bin: Path, tmp_path: Path,
+                                                        token_kind, delayed_plan, take_over):
+        """원장 #169·#291 — 유지: 승인 거부 뒤 전진/회전 0, 정상 새 명령은 진행 (#74)."""
+        rp = sh.setup(af_bin, tmp_path, files=PY)
+        body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, "- S1: the work (verify: manual)\n")))
+        run, ws = body["run"], sh.ws_of(body)
+        (rp.leader / "README.md").write_text("the user edits the leader\n")
+        blocked = sh.af(rp, "continue", "--run", run, extra_env=HOST)
+        token = _token(sh.lines(blocked)["approval_command"])
+        first = sh.af(rp, "continue", "--run", run, "--approve", token, extra_env=HOST)
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert sh.of_type(rp, run, "edge.taken")[-1]["payload"]["to_path"] == "plan"
+        # The first successful response is lost. Other legitimate work may arrive
+        # before its old approval command is redelivered.
+        if delayed_plan:
+            plan = sh.submit_plan(rp, run, extra_env=HOST)
+            assert plan.returncode == 0, plan.stdout + plan.stderr
+        before = sh.ledger_path(rp, run).read_bytes()
+        extra = ("--take-over",) if take_over else ()
+        refused = sh.af(rp, "continue", "--worktree", body["ws"]["name"], "--approve",
+                        token if token_kind == "applied" else "not-a-valid-approval-token",
+                        *extra, extra_env=HOST)
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+&gt;       assert sh.ledger_path(rp, run).read_bytes() == before
+E       assert b'{"actor":{"...r.emitted"}\n' == b'{"actor":{"...validated"}\n'
+E         
+E         Use -v to get more diff
+
+tests/test_approval.py:163: AssertionError</failure></testcase><testcase classname="tests.test_approval" name="test_refused_approval_never_executes_a_new_action[False-True-forged]" time="0.273"><failure message="assert b'{&quot;actor&quot;:{&quot;...r.emitted&quot;}\n' == b'{&quot;actor&quot;:{&quot;...validated&quot;}\n'&#10;  &#10;  Use -v to get more diff">af_bin = PosixPath('/workspace/reviews/issue74-depth-20261104/build/x86_64-unknown-linux-musl/release/af')
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-10/test_refused_approval_never_ex3')
+token_kind = 'forged', delayed_plan = True, take_over = False
+
+    @pytest.mark.parametrize("token_kind", ["applied", "forged"])
+    @pytest.mark.parametrize("delayed_plan", [False, True])
+    @pytest.mark.parametrize("take_over", [False, True])
+    def test_refused_approval_never_executes_a_new_action(af_bin: Path, tmp_path: Path,
+                                                        token_kind, delayed_plan, take_over):
+        """원장 #169·#291 — 유지: 승인 거부 뒤 전진/회전 0, 정상 새 명령은 진행 (#74)."""
+        rp = sh.setup(af_bin, tmp_path, files=PY)
+        body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, "- S1: the work (verify: manual)\n")))
+        run, ws = body["run"], sh.ws_of(body)
+        (rp.leader / "README.md").write_text("the user edits the leader\n")
+        blocked = sh.af(rp, "continue", "--run", run, extra_env=HOST)
+        token = _token(sh.lines(blocked)["approval_command"])
+        first = sh.af(rp, "continue", "--run", run, "--approve", token, extra_env=HOST)
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert sh.of_type(rp, run, "edge.taken")[-1]["payload"]["to_path"] == "plan"
+        # The first successful response is lost. Other legitimate work may arrive
+        # before its old approval command is redelivered.
+        if delayed_plan:
+            plan = sh.submit_plan(rp, run, extra_env=HOST)
+            assert plan.returncode == 0, plan.stdout + plan.stderr
+        before = sh.ledger_path(rp, run).read_bytes()
+        extra = ("--take-over",) if take_over else ()
+        refused = sh.af(rp, "continue", "--worktree", body["ws"]["name"], "--approve",
+                        token if token_kind == "applied" else "not-a-valid-approval-token",
+                        *extra, extra_env=HOST)
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+&gt;       assert sh.ledger_path(rp, run).read_bytes() == before
+E       assert b'{"actor":{"...r.emitted"}\n' == b'{"actor":{"...validated"}\n'
+E         
+E         Use -v to get more diff
+
+tests/test_approval.py:163: AssertionError</failure></testcase><testcase classname="tests.test_approval" name="test_refused_approval_never_executes_a_new_action[True-False-applied]" time="0.267"><failure message="assert b'{&quot;actor&quot;:{&quot;...cost.call&quot;}\n' == b'{&quot;actor&quot;:{&quot;...r.emitted&quot;}\n'&#10;  &#10;  Use -v to get more diff">af_bin = PosixPath('/workspace/reviews/issue74-depth-20261104/build/x86_64-unknown-linux-musl/release/af')
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-10/test_refused_approval_never_ex4')
+token_kind = 'applied', delayed_plan = False, take_over = True
+
+    @pytest.mark.parametrize("token_kind", ["applied", "forged"])
+    @pytest.mark.parametrize("delayed_plan", [False, True])
+    @pytest.mark.parametrize("take_over", [False, True])
+    def test_refused_approval_never_executes_a_new_action(af_bin: Path, tmp_path: Path,
+                                                        token_kind, delayed_plan, take_over):
+        """원장 #169·#291 — 유지: 승인 거부 뒤 전진/회전 0, 정상 새 명령은 진행 (#74)."""
+        rp = sh.setup(af_bin, tmp_path, files=PY)
+        body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, "- S1: the work (verify: manual)\n")))
+        run, ws = body["run"], sh.ws_of(body)
+        (rp.leader / "README.md").write_text("the user edits the leader\n")
+        blocked = sh.af(rp, "continue", "--run", run, extra_env=HOST)
+        token = _token(sh.lines(blocked)["approval_command"])
+        first = sh.af(rp, "continue", "--run", run, "--approve", token, extra_env=HOST)
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert sh.of_type(rp, run, "edge.taken")[-1]["payload"]["to_path"] == "plan"
+        # The first successful response is lost. Other legitimate work may arrive
+        # before its old approval command is redelivered.
+        if delayed_plan:
+            plan = sh.submit_plan(rp, run, extra_env=HOST)
+            assert plan.returncode == 0, plan.stdout + plan.stderr
+        before = sh.ledger_path(rp, run).read_bytes()
+        extra = ("--take-over",) if take_over else ()
+        refused = sh.af(rp, "continue", "--worktree", body["ws"]["name"], "--approve",
+                        token if token_kind == "applied" else "not-a-valid-approval-token",
+                        *extra, extra_env=HOST)
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+&gt;       assert sh.ledger_path(rp, run).read_bytes() == before
+E       assert b'{"actor":{"...cost.call"}\n' == b'{"actor":{"...r.emitted"}\n'
+E         
+E         Use -v to get more diff
+
+tests/test_approval.py:163: AssertionError</failure></testcase><testcase classname="tests.test_approval" name="test_refused_approval_never_executes_a_new_action[True-False-forged]" time="0.271"><failure message="assert b'{&quot;actor&quot;:{&quot;...cost.call&quot;}\n' == b'{&quot;actor&quot;:{&quot;...r.emitted&quot;}\n'&#10;  &#10;  Use -v to get more diff">af_bin = PosixPath('/workspace/reviews/issue74-depth-20261104/build/x86_64-unknown-linux-musl/release/af')
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-10/test_refused_approval_never_ex5')
+token_kind = 'forged', delayed_plan = False, take_over = True
+
+    @pytest.mark.parametrize("token_kind", ["applied", "forged"])
+    @pytest.mark.parametrize("delayed_plan", [False, True])
+    @pytest.mark.parametrize("take_over", [False, True])
+    def test_refused_approval_never_executes_a_new_action(af_bin: Path, tmp_path: Path,
+                                                        token_kind, delayed_plan, take_over):
+        """원장 #169·#291 — 유지: 승인 거부 뒤 전진/회전 0, 정상 새 명령은 진행 (#74)."""
+        rp = sh.setup(af_bin, tmp_path, files=PY)
+        body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, "- S1: the work (verify: manual)\n")))
+        run, ws = body["run"], sh.ws_of(body)
+        (rp.leader / "README.md").write_text("the user edits the leader\n")
+        blocked = sh.af(rp, "continue", "--run", run, extra_env=HOST)
+        token = _token(sh.lines(blocked)["approval_command"])
+        first = sh.af(rp, "continue", "--run", run, "--approve", token, extra_env=HOST)
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert sh.of_type(rp, run, "edge.taken")[-1]["payload"]["to_path"] == "plan"
+        # The first successful response is lost. Other legitimate work may arrive
+        # before its old approval command is redelivered.
+        if delayed_plan:
+            plan = sh.submit_plan(rp, run, extra_env=HOST)
+            assert plan.returncode == 0, plan.stdout + plan.stderr
+        before = sh.ledger_path(rp, run).read_bytes()
+        extra = ("--take-over",) if take_over else ()
+        refused = sh.af(rp, "continue", "--worktree", body["ws"]["name"], "--approve",
+                        token if token_kind == "applied" else "not-a-valid-approval-token",
+                        *extra, extra_env=HOST)
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+&gt;       assert sh.ledger_path(rp, run).read_bytes() == before
+E       assert b'{"actor":{"...cost.call"}\n' == b'{"actor":{"...r.emitted"}\n'
+E         
+E         Use -v to get more diff
+
+tests/test_approval.py:163: AssertionError</failure></testcase><testcase classname="tests.test_approval" name="test_refused_approval_never_executes_a_new_action[True-True-applied]" time="0.299"><failure message="assert b'{&quot;actor&quot;:{&quot;...cost.call&quot;}\n' == b'{&quot;actor&quot;:{&quot;...validated&quot;}\n'&#10;  &#10;  Use -v to get more diff">af_bin = PosixPath('/workspace/reviews/issue74-depth-20261104/build/x86_64-unknown-linux-musl/release/af')
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-10/test_refused_approval_never_ex6')
+token_kind = 'applied', delayed_plan = True, take_over = True
+
+    @pytest.mark.parametrize("token_kind", ["applied", "forged"])
+    @pytest.mark.parametrize("delayed_plan", [False, True])
+    @pytest.mark.parametrize("take_over", [False, True])
+    def test_refused_approval_never_executes_a_new_action(af_bin: Path, tmp_path: Path,
+                                                        token_kind, delayed_plan, take_over):
+        """원장 #169·#291 — 유지: 승인 거부 뒤 전진/회전 0, 정상 새 명령은 진행 (#74)."""
+        rp = sh.setup(af_bin, tmp_path, files=PY)
+        body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, "- S1: the work (verify: manual)\n")))
+        run, ws = body["run"], sh.ws_of(body)
+        (rp.leader / "README.md").write_text("the user edits the leader\n")
+        blocked = sh.af(rp, "continue", "--run", run, extra_env=HOST)
+        token = _token(sh.lines(blocked)["approval_command"])
+        first = sh.af(rp, "continue", "--run", run, "--approve", token, extra_env=HOST)
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert sh.of_type(rp, run, "edge.taken")[-1]["payload"]["to_path"] == "plan"
+        # The first successful response is lost. Other legitimate work may arrive
+        # before its old approval command is redelivered.
+        if delayed_plan:
+            plan = sh.submit_plan(rp, run, extra_env=HOST)
+            assert plan.returncode == 0, plan.stdout + plan.stderr
+        before = sh.ledger_path(rp, run).read_bytes()
+        extra = ("--take-over",) if take_over else ()
+        refused = sh.af(rp, "continue", "--worktree", body["ws"]["name"], "--approve",
+                        token if token_kind == "applied" else "not-a-valid-approval-token",
+                        *extra, extra_env=HOST)
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+&gt;       assert sh.ledger_path(rp, run).read_bytes() == before
+E       assert b'{"actor":{"...cost.call"}\n' == b'{"actor":{"...validated"}\n'
+E         
+E         Use -v to get more diff
+
+tests/test_approval.py:163: AssertionError</failure></testcase><testcase classname="tests.test_approval" name="test_refused_approval_never_executes_a_new_action[True-True-forged]" time="0.298"><failure message="assert b'{&quot;actor&quot;:{&quot;...cost.call&quot;}\n' == b'{&quot;actor&quot;:{&quot;...validated&quot;}\n'&#10;  &#10;  Use -v to get more diff">af_bin = PosixPath('/workspace/reviews/issue74-depth-20261104/build/x86_64-unknown-linux-musl/release/af')
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-10/test_refused_approval_never_ex7')
+token_kind = 'forged', delayed_plan = True, take_over = True
+
+    @pytest.mark.parametrize("token_kind", ["applied", "forged"])
+    @pytest.mark.parametrize("delayed_plan", [False, True])
+    @pytest.mark.parametrize("take_over", [False, True])
+    def test_refused_approval_never_executes_a_new_action(af_bin: Path, tmp_path: Path,
+                                                        token_kind, delayed_plan, take_over):
+        """원장 #169·#291 — 유지: 승인 거부 뒤 전진/회전 0, 정상 새 명령은 진행 (#74)."""
+        rp = sh.setup(af_bin, tmp_path, files=PY)
+        body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, "- S1: the work (verify: manual)\n")))
+        run, ws = body["run"], sh.ws_of(body)
+        (rp.leader / "README.md").write_text("the user edits the leader\n")
+        blocked = sh.af(rp, "continue", "--run", run, extra_env=HOST)
+        token = _token(sh.lines(blocked)["approval_command"])
+        first = sh.af(rp, "continue", "--run", run, "--approve", token, extra_env=HOST)
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert sh.of_type(rp, run, "edge.taken")[-1]["payload"]["to_path"] == "plan"
+        # The first successful response is lost. Other legitimate work may arrive
+        # before its old approval command is redelivered.
+        if delayed_plan:
+            plan = sh.submit_plan(rp, run, extra_env=HOST)
+            assert plan.returncode == 0, plan.stdout + plan.stderr
+        before = sh.ledger_path(rp, run).read_bytes()
+        extra = ("--take-over",) if take_over else ()
+        refused = sh.af(rp, "continue", "--worktree", body["ws"]["name"], "--approve",
+                        token if token_kind == "applied" else "not-a-valid-approval-token",
+                        *extra, extra_env=HOST)
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+&gt;       assert sh.ledger_path(rp, run).read_bytes() == before
+E       assert b'{"actor":{"...cost.call"}\n' == b'{"actor":{"...validated"}\n'
+E         
+E         Use -v to get more diff
+
+tests/test_approval.py:163: AssertionError</failure></testcase><testcase classname="tests.test_approval" name="test_refused_approval_does_not_start_controller_jobs[verify]" time="0.128"><failure message="AssertionError: assert 'verify' not in {'binding': 'unbound', 'bundle': 'same', 'leader': 'none', 'verify': 'profile_copy_invalid'}">af_bin = PosixPath('/workspace/reviews/issue74-depth-20261104/build/x86_64-unknown-linux-musl/release/af')
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-10/test_refused_approval_does_not0')
+phase = 'verify'
+
+    @pytest.mark.parametrize("phase", ["verify", "review"])
+    def test_refused_approval_does_not_start_controller_jobs(af_bin: Path, tmp_path: Path, phase):
+        """§6: a refused token must not run a standing verify/review job either."""
+        import graph_helpers as gh
+        import subprocess
+    
+        repo = gh.repo(af_bin, tmp_path)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        rows = gh.at_work()
+        rows += [gh.tree(sha), lf.edge_taken("i3", "exited", "verify", "i4")]
+        if phase == "review":
+            rows += [gh.verify(sha), lf.edge_taken("i4", "green", "review", "i5")]
+        run = gh.Run(af_bin, repo, 1, rows)
+        before = run.ledger.read_bytes()
+        refused = gh.af(af_bin, run.repo, "continue", "--run", run.run, "--approve", "invalid", extra=HOST)
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+        assert run.ledger.read_bytes() == before
+        assert sh.report(refused)["appended"] == []
+&gt;       assert "verify" not in sh.report(refused)["observed"]
+E       AssertionError: assert 'verify' not in {'binding': 'unbound', 'bundle': 'same', 'leader': 'none', 'verify': 'profile_copy_invalid'}
+
+tests/test_approval.py:200: AssertionError</failure></testcase><testcase classname="tests.test_approval" name="test_refused_approval_does_not_start_controller_jobs[review]" time="0.133"><failure message="assert b'{&quot;actor&quot;:{&quot;...n.blocked&quot;}\n' == b'{&quot;actor&quot;:{&quot;...dge.taken&quot;}\n'&#10;  &#10;  Use -v to get more diff">af_bin = PosixPath('/workspace/reviews/issue74-depth-20261104/build/x86_64-unknown-linux-musl/release/af')
+tmp_path = PosixPath('/tmp/pytest-of-agent/pytest-10/test_refused_approval_does_not1')
+phase = 'review'
+
+    @pytest.mark.parametrize("phase", ["verify", "review"])
+    def test_refused_approval_does_not_start_controller_jobs(af_bin: Path, tmp_path: Path, phase):
+        """§6: a refused token must not run a standing verify/review job either."""
+        import graph_helpers as gh
+        import subprocess
+    
+        repo = gh.repo(af_bin, tmp_path)
+        sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        rows = gh.at_work()
+        rows += [gh.tree(sha), lf.edge_taken("i3", "exited", "verify", "i4")]
+        if phase == "review":
+            rows += [gh.verify(sha), lf.edge_taken("i4", "green", "review", "i5")]
+        run = gh.Run(af_bin, repo, 1, rows)
+        before = run.ledger.read_bytes()
+        refused = gh.af(af_bin, run.repo, "continue", "--run", run.run, "--approve", "invalid", extra=HOST)
+        assert refused.returncode == 2, refused.stdout + refused.stderr
+&gt;       assert run.ledger.read_bytes() == before
+E       assert b'{"actor":{"...n.blocked"}\n' == b'{"actor":{"...dge.taken"}\n'
+E         
+E         Use -v to get more diff
+
+tests/test_approval.py:198: AssertionError</failure></testcase></testsuite></testsuites>

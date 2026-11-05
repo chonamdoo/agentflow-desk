@@ -39,10 +39,38 @@ use include_dir::{Dir, DirEntry, include_dir};
 
 use kitjson::{Installed, KitRecord, Layout};
 
+/// The path naming this process's executable (§32.x feat/1b-darwin-port):
+/// on Linux the `/proc/self/exe` magic link, which reads the running inode
+/// even if its name was replaced; elsewhere the canonical
+/// `std::env::current_exe()` — a name, so a replacement after `exec` is not
+/// seen (the recorded TOCTOU window of the port).
+pub fn self_exe() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        Ok(std::path::PathBuf::from("/proc/self/exe"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::fs::canonicalize(std::env::current_exe()?)
+    }
+}
+
+/// The resolved file path of this process's executable.
+pub fn self_exe_resolved() -> std::io::Result<std::path::PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::read_link("/proc/self/exe")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        self_exe()
+    }
+}
+
 /// The installation whose `kit/bin/af` this process runs, if any: the
 /// record next to the executable (`None` when this is not a kit binary).
 pub fn self_installation() -> Option<Installed> {
-    let exe = std::fs::read_link("/proc/self/exe").ok()?;
+    let exe = self_exe_resolved().ok()?;
     let bin = exe.parent()?;
     let kit = bin.parent()?;
     if bin.file_name()? != "bin" || kit.file_name()? != "kit" || exe.file_name()? != "af" {
@@ -95,7 +123,7 @@ fn self_moved(record: &KitRecord) -> bool {
 /// `kit.stale_origin` uses the same judgement).
 pub fn stale_origin(record: &KitRecord) -> Option<(String, String)> {
     let installed = record.str_at("kit", "artifact_digest")?;
-    let bytes = std::fs::read("/proc/self/exe").ok()?;
+    let bytes = std::fs::read(self_exe().ok()?).ok()?;
     let here = fsutil::sha256_hex(&bytes);
     (here != installed).then(|| (installed.to_owned(), here))
 }
@@ -116,6 +144,11 @@ fn stale_warning(record: &KitRecord) -> Option<String> {
 }
 
 pub fn relay(cwd: &Path) -> Relay {
+    match af_git::task::journal::managed_cwd(cwd) {
+        Ok(Some(_)) => return Relay::Unverified("managed task data cannot supply a controller installation; use the registered controller workspace".into()),
+        Err(_) => return Relay::Unverified("managed task registration cannot be verified; use the controller workspace for status or recovery".into()),
+        Ok(None) => {}
+    }
     if let Some(own) = self_installation() {
         return match own {
             // One fd: the file verify_binary() opened and checked must be the

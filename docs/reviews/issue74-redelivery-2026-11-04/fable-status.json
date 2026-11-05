@@ -1,0 +1,120 @@
+{
+  "status": "completed",
+  "requested_model": "claude-fable-5-1",
+  "observed_models": [
+    "claude-fable-5-1"
+  ],
+  "authentication": "Claude subscription OAuth",
+  "fallback_used": false,
+  "prior_blocked_attempt": "fable-attempt-result.json is historical: inference did not run on that attempt.",
+  "successful_model_runs": [
+    {
+      "run": "retry-2101",
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 90,
+      "duration_ms": 484497,
+      "duration_api_ms": 484104,
+      "total_cost_usd": 7.238788749999999,
+      "modelUsage": {
+        "claude-fable-5-1": {
+          "inputTokens": 356,
+          "outputTokens": 34714,
+          "cacheReadInputTokens": 1482915,
+          "cacheCreationInputTokens": 256440,
+          "webSearchRequests": 0,
+          "costUSD": 7.238788749999999,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 64000,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 256440,
+          "canonicalModel": "claude-fable-5-1",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "terminal_reason": "completed",
+      "requested_model": "claude-fable-5-1",
+      "observed_models": [
+        "claude-fable-5-1"
+      ],
+      "authentication": "Claude subscription OAuth",
+      "cost_interpretation": "CLI list-price estimate, NOT observed subscription charge or product TCO",
+      "full_transcript_sha256": "4ba99d0d91ce277394986359dcebcba15334303a5d39da538652d24ed745e0cf",
+      "full_transcript_publication": "Not distributed: includes third-party article text and internal model transcript; tool index and executed fixture raw outputs are retained instead."
+    },
+    {
+      "run": "followup",
+      "type": "result",
+      "subtype": "success",
+      "is_error": false,
+      "num_turns": 61,
+      "duration_ms": 173830,
+      "duration_api_ms": 173374,
+      "total_cost_usd": 2.858426,
+      "modelUsage": {
+        "claude-fable-5-1": {
+          "inputTokens": 322,
+          "outputTokens": 13848,
+          "cacheReadInputTokens": 636264,
+          "cacheCreationInputTokens": 100187,
+          "webSearchRequests": 0,
+          "costUSD": 2.858426,
+          "contextWindow": 1000000,
+          "maxOutputTokens": 64000,
+          "cacheCreationEphemeral5mInputTokens": 0,
+          "cacheCreationEphemeral1hInputTokens": 100187,
+          "canonicalModel": "claude-fable-5-1",
+          "provider": "firstParty",
+          "costBasis": "list"
+        }
+      },
+      "terminal_reason": "completed",
+      "requested_model": "claude-fable-5-1",
+      "observed_models": [
+        "claude-fable-5-1"
+      ],
+      "authentication": "Claude subscription OAuth",
+      "cost_interpretation": "CLI list-price estimate, NOT observed subscription charge or product TCO",
+      "full_transcript_sha256": "921af12e0ead767fd0512b98775dccf2f377361629d481040bd88783ead3e2ae",
+      "full_transcript_publication": "Not distributed: includes third-party article text and internal model transcript; tool index and executed fixture raw outputs are retained instead."
+    }
+  ],
+  "execution_counts": [
+    {
+      "group": "fable-independent-run",
+      "executor": "Fable initial",
+      "fixtures": 9,
+      "continue_calls": 16,
+      "replay_calls": 9,
+      "sigkill_exits": 2,
+      "plan_submit_calls": 2
+    },
+    {
+      "group": "fable-approval-probe",
+      "executor": "Codex parent",
+      "fixtures": 4,
+      "continue_calls": 12,
+      "replay_calls": 4,
+      "sigkill_exits": 0,
+      "plan_submit_calls": 3
+    },
+    {
+      "group": "fable-approval-independent",
+      "executor": "Fable follow-up",
+      "fixtures": 3,
+      "continue_calls": 9,
+      "replay_calls": 3,
+      "sigkill_exits": 0,
+      "plan_submit_calls": 2
+    }
+  ],
+  "review_corrections": [
+    "Initial F-2 response-only recommendation retracted by follow-up execution.",
+    "case.json principal=ci is fixture metadata constant; default run.created is unpinned.",
+    "false_block and human_recovery_actions constants are not measured rates."
+  ],
+  "parent_followup": "Forged-token probe and independent approval-artifact checker executed by Codex after Fable follow-up; not attributed to Fable.",
+  "product_implementation": "not changed; verification harness and evidence only"
+}

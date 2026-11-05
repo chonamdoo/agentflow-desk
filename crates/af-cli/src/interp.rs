@@ -824,6 +824,127 @@ fn collect_submissions(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<us
     Ok(added)
 }
 
+/// Move the read spool `<ws>/.agent-flow-scratch/reads.jsonl` into
+/// `skill.read` facts (§32.x `feat/1b-skill-index`): a line names a file of
+/// an index node's pinned skill copy; it is kept only from a session of this
+/// run's binding log, for a recorded attempt, and for a pinned file (its
+/// digest is the pin's). Untrusted routing data; each line is taken once.
+fn collect_reads(l: &mut impl Ledger, root: &Path, ws: &Path) -> Result<usize, Fail> {
+    let path = ws
+        .join(".agent-flow-scratch")
+        .join(af_boundary::spool::READS);
+    let bytes = match af_install::fsutil::read_regular(&path) {
+        Ok(Some(bytes)) => bytes,
+        _ => return Ok(0),
+    };
+    let next_line = spool_watermark(l.records(), |p| match p {
+        Payload::SkillRead(r) => Some(r.line),
+        _ => None,
+    });
+    let Some(bundle) = l.records().iter().find_map(|r| match &r.payload {
+        Payload::BundlePinned(b) => Some(b.clone()),
+        _ => None,
+    }) else {
+        return Ok(0);
+    };
+    let (Some(common), Some(run)) = (
+        root.parent().and_then(Path::parent).and_then(Path::parent),
+        root.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Ok(0);
+    };
+    let bound: Vec<String> = af_boundary::binding::read_run(common, run)
+        .into_iter()
+        .map(|b| b.session_id)
+        .collect();
+    let Ok(dir) = RunDir::open(common, run) else {
+        return Ok(0);
+    };
+    let mut added = 0;
+    for (index, text) in bytes.split(|b| *b == b'\n').enumerate() {
+        let index = index as u64;
+        if index < next_line || text.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_slice::<Value>(text) else {
+            continue;
+        };
+        let session_ok = v["session_id"].as_str().is_some_and(|s| {
+            bound.iter().any(|b| b == s) && af_core::secret::secret_shaped(s).is_none()
+        });
+        let (true, 1, Some(attempt), Some(file)) = (
+            session_ok,
+            v["schema"].as_u64().unwrap_or(0),
+            v["attempt_hint"].as_u64(),
+            v["file"].as_str(),
+        ) else {
+            continue;
+        };
+        let Some((skill, rel)) = file.split_once('/') else {
+            continue;
+        };
+        let Some(pin) = bundle.skills.get(skill) else {
+            continue;
+        };
+        let want = if rel == "SKILL.md" {
+            Some(pin.sha256.clone())
+        } else {
+            pin.inject
+                .iter()
+                .chain(&pin.files)
+                .find(|f| f.path == rel)
+                .map(|f| f.sha256.clone())
+        };
+        let Some(sha) = want else {
+            continue;
+        };
+        let Some(_copy) = read_tree_copy(&dir, skill, rel)
+            .ok()
+            .flatten()
+            .filter(|b| sha256_hex(b) == sha)
+        else {
+            continue;
+        };
+        let (invocation, task) = match l.records().iter().rev().find_map(|r| match &r.payload {
+            Payload::RenderEmitted(e)
+                if e.attempt == Some(attempt) && e.role == af_core::record::RenderRole::Worker =>
+            {
+                Some((e.invocation.clone(), r.task.clone()))
+            }
+            _ => None,
+        }) {
+            Some((inv, Some(task))) => (inv, task),
+            _ => continue,
+        };
+        let offset = v["offset"].as_u64();
+        let limit = v["limit"].as_u64();
+        // The request and local copy cannot establish what the host returned.
+        // Require both an explicit complete range and matching returned bytes;
+        // missing metadata stays conservatively non-full (§32.x, #181).
+        let reported = match (
+            v["start_line"].as_u64(),
+            v["num_lines"].as_u64(),
+            v["total_lines"].as_u64(),
+        ) {
+            (Some(start), Some(n), Some(total)) => Some(start == 1 && total > 0 && n == total),
+            _ => None,
+        };
+        let same_bytes = v["content_sha256"].as_str().map(|d| d == sha);
+        let whole = reported == Some(true) && same_bytes == Some(true);
+        let coverage = if whole { "full" } else { "partial" };
+        l.push(rec(
+            "skill.read",
+            json!({"invocation": invocation, "attempt": attempt, "skill": skill, "file": rel,
+                   "sha256": sha, "offset": offset, "limit": limit, "coverage": coverage,
+                   "line": index}),
+            Some(&task),
+            Some(attempt),
+        ))?;
+        added += 1;
+    }
+    Ok(added)
+}
+
 /// One past the highest spool line a fact kind recorded (0 when none):
 /// one watermark per fact kind, so a line that yields several facts resumes
 /// the missing ones after a crash between appends (Codex review P2).
@@ -881,6 +1002,10 @@ pub fn collect(
         let submitted = collect_submissions(l, root, ws)?;
         if submitted > 0 {
             observed.insert("render_submitted".into(), json!(submitted));
+        }
+        let read = collect_reads(l, root, ws)?;
+        if read > 0 {
+            observed.insert("skill_read".into(), json!(read));
         }
     }
     if let Some(ws) = ws
@@ -961,7 +1086,41 @@ pub fn skill_copies_state(dir: &RunDir, records: &[Record]) -> BundleState {
             }
         }
     }
+    // §32.x `feat/1b-skill-index`: an index node's directory copies too.
+    for (node, form) in &bundle.skills_form {
+        if form != "index" {
+            continue;
+        }
+        for (name, sha, _, _) in bundle.skills_placements.get(node).into_iter().flatten() {
+            let Some(pin) = bundle.skills.get(name) else {
+                continue;
+            };
+            let files = std::iter::once(("SKILL.md", sha.as_str()))
+                .chain(
+                    pin.inject
+                        .iter()
+                        .map(|f| (f.path.as_str(), f.sha256.as_str())),
+                )
+                .chain(
+                    pin.files
+                        .iter()
+                        .map(|f| (f.path.as_str(), f.sha256.as_str())),
+                );
+            for (path, want) in files {
+                state = worse(state, member_state(read_tree_copy(dir, name, path), want));
+            }
+        }
+    }
     state
+}
+
+/// `bundle/skills/<name>/<path>` (§32.x `feat/1b-skill-index`).
+pub fn read_tree_copy(dir: &RunDir, name: &str, path: &str) -> std::io::Result<Option<Vec<u8>>> {
+    let sub = format!("bundle/skills/{name}");
+    match path.rsplit_once('/') {
+        Some((d, f)) => dir.read_in(&format!("{sub}/{d}"), f),
+        None => dir.read_in(&sub, path),
+    }
 }
 
 /// The bundle copy of the `k`-th (0-based) inject file of skill `name`
@@ -1088,6 +1247,8 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
         .unwrap_or_default();
     type Inject = Vec<(String, String, Vec<u8>)>;
     let mut bodies: Vec<(String, String, Vec<u8>, String, String, Inject)> = Vec::new();
+    let mut indexed: std::collections::BTreeMap<String, Vec<af_core::record::InjectFile>> =
+        std::collections::BTreeMap::new();
     for (name, sha, _, _) in &placed {
         // Never an empty or altered body under the pinned digest.
         let body = dir
@@ -1120,8 +1281,31 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
                 .filter(|b| sha256_hex(b) == file.sha256)?;
             inject.push((file.path.clone(), file.sha256.clone(), bytes));
         }
+        // §32.x `feat/1b-skill-index`: an index node names the pinned
+        // directory copy — every file of it must be its pin, or no render.
+        if bundle.skills_form.get(&inv.path).map(String::as_str) == Some("index") {
+            let same = |rel: &str, want: &str| {
+                read_tree_copy(dir, name, rel)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|b| sha256_hex(&b) == want)
+            };
+            if !same("SKILL.md", sha) || inject.iter().any(|(p, sha, _)| !same(p, sha)) {
+                return None;
+            }
+            let companions = pin.map(|p| p.files.clone()).unwrap_or_default();
+            if companions.iter().any(|f| !same(&f.path, &f.sha256)) {
+                return None;
+            }
+            indexed.insert(name.clone(), companions);
+        }
         bodies.push((name.clone(), sha.clone(), body, cause, tier, inject));
     }
+    let skills_dir = root
+        .join("bundle")
+        .join("skills")
+        .to_string_lossy()
+        .into_owned();
     let skills = bodies
         .iter()
         .map(|(name, sha, body, cause, tier, inject)| SkillBody {
@@ -1134,6 +1318,13 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
                 .iter()
                 .map(|(path, sha, bytes)| (path.as_str(), sha.as_str(), bytes.as_slice()))
                 .collect(),
+            index: indexed.get(name).map(|files| render::SkillIndex {
+                dir: skills_dir.as_str(),
+                files: files
+                    .iter()
+                    .map(|f| (f.path.as_str(), f.sha256.as_str(), f.bytes))
+                    .collect(),
+            }),
         })
         .collect();
     let plan = state.records().iter().rev().find_map(|r| match &r.payload {
@@ -1265,6 +1456,18 @@ fn emit_render(
             })
         })
         .collect();
+    // §32.x `feat/1b-skill-index`: an index node's skills are named, not
+    // carried — `form: index`; the §11 budget still counts their pinned bytes.
+    let index_node = bundle
+        .as_ref()
+        .and_then(|b| b.skills_form.get(&inv_path))
+        .is_some_and(|f| f == "index");
+    let mut skills = skills;
+    if index_node {
+        for s in &mut skills {
+            s["form"] = json!("index");
+        }
+    }
     let used: u64 = skills.iter().filter_map(|s| s["bytes"].as_u64()).sum();
     let per_node_max = 128 * 1024;
     let rel = format!("runs/{run}/render/{name}");

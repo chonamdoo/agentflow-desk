@@ -1,0 +1,57 @@
+{
+  "repository": "chonamdoo/agentFlow",
+  "issue": {
+    "url": "https://github.com/chonamdoo/agentFlow/issues/3",
+    "title": "1단계: 비용 ledger (`cost.call` 레코드, usage wrapper, `agent-flow cost`)",
+    "issue_number": 3,
+    "body": "## 범위 (설계 §16.2)\n- 모든 CLI 호출(controller·worker·reviewer·router)을 usage wrapper로 감싸 `cost.call {kind, model, effort, tokens, usd|null, attempt}` 기록\n- `pricing.json` digest pin. 미가격 모델은 `null`(0 아님)\n- `af cost --run <id>`(호출·attempt·task·단계별, 귀속률, null 비율), `af cost --since`\n- run 예산 `--budget`, job 예산 `AF_JOB_BUDGET_USD` → 초과 시 `blocked(budget)` 종료 코드 2\n\n## 완료 조건\n- [ ] Claude CLI `--output-format json` usage 행 파싱 + Codex `--json` `turn.completed` usage 파싱\n- [ ] 귀속 창이 `worker.started~exited`로 한정되는 테스트\n- [ ] V arm 관측값($4–6/run)과 같은 단위로 비교 가능한 출력\n\n",
+    "state": "open",
+    "user": {
+      "login": "chonamdoo",
+      "name": "chonamdoo",
+      "email": null,
+      "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+      "id": 6761814
+    },
+    "assignees": null,
+    "labels": [
+      {
+        "name": "stage-1",
+        "color": "BFD4F2",
+        "description": "ledger·af·Stop gate·cost"
+      }
+    ],
+    "milestone": null,
+    "state_reason": null,
+    "comments": 1,
+    "created_at": "2026-10-27T01:34:44Z",
+    "updated_at": "2026-11-02T03:15:50Z",
+    "closed_at": null,
+    "display_url": "https://github.com/chonamdoo/agentFlow/issues/3",
+    "display_title": "1단계: 비용 ledger (`cost.call` 레코드, usage wrapper, `agent-flow cost`)"
+  },
+  "comments": [
+    {
+      "url": "https://github.com/chonamdoo/agentFlow/issues/3#issuecomment-6568180210",
+      "body": "상태(2026-11-02): `cost.call` 선기록·확정, host transcript 관측(null≠0), 미가격 null, 창 경계는 `tests/test_cost.py`에 guard가 있다. 본문과 다른 점: Codex usage는 `--json turn.completed`가 아니라 stderr `tokens used` 줄(`af-review/src/usage.rs` `codex_total_tokens`)에서 읽는다 — reviewer 경로 한정. 3단계 worker spawn의 usage 파싱과 'V arm 관측값과 같은 단위 비교'는 아직이다(측정은 Stage C 보고가 담당). 열어 둔다.",
+      "user": {
+        "login": "chonamdoo",
+        "name": "chonamdoo",
+        "email": null,
+        "avatar_url": "https://avatars.githubusercontent.com/u/6761814?v=4",
+        "id": 6761814
+      },
+      "id": 6568180210,
+      "pull_request_review_id": null,
+      "in_reply_to_id": null,
+      "created_at": null,
+      "updated_at": null,
+      "review": null,
+      "side": null,
+      "line": null,
+      "start_line": null,
+      "path": null,
+      "body_html": "<p dir=\"auto\">상태(2026-11-02): <code class=\"notranslate\">cost.call</code> 선기록·확정, host transcript 관측(null≠0), 미가격 null, 창 경계는 <code class=\"notranslate\">tests/test_cost.py</code>에 guard가 있다. 본문과 다른 점: Codex usage는 <code class=\"notranslate\">--json turn.completed</code>가 아니라 stderr <code class=\"notranslate\">tokens used</code> 줄(<code class=\"notranslate\">af-review/src/usage.rs</code> <code class=\"notranslate\">codex_total_tokens</code>)에서 읽는다 — reviewer 경로 한정. 3단계 worker spawn의 usage 파싱과 'V arm 관측값과 같은 단위 비교'는 아직이다(측정은 Stage C 보고가 담당). 열어 둔다.</p>"
+    }
+  ]
+}
