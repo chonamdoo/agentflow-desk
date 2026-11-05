@@ -130,3 +130,80 @@ ABI 3–5 분기(`zero=0 term=0`, sentinel이 SIGTERM으로 끝남)는 이 커�
 - `.af-managed-task` 이름이 없는 일반 저장소에서 `managed_task_workspace`가 나오는 경우.
 - F1 대조군(`empty`·`file`·`garbage`·`symlink`·복사본)이 차단되는 경우.
 - 수정한 signal 시험에서 sentinel의 부모가 helper로 바뀌거나, scope 제거 변형이 통과하는 경우.
+
+## 2차 진행 — 연결 전 조건의 나머지 (같은 날, 사용자 "이어서 진행해 병합도 하고")
+
+커밋은 `f01791a`(U1·R3·R4·R5)와 `a7e77b9`(U1 시험의 Darwin 빌드)입니다. 환경과 모델은 1차와 같습니다. 이번에도 독립 리뷰는 하지 않았습니다.
+
+### R1 남은 조건 — EIO·ENOMEM 실주입
+`strace -e inject=openat:error=<E>:when=N`으로 openat 1–60번째마다 한 번씩 주입했습니다(EIO와 ENOMEM 각각, 바이너리당 120회).
+
+| 바이너리 | rc 0(거부 우회) | rc 2(거부) |
+|---|---|---|
+| 결합 `01cf2c0` | **26회**: parent·journal `Dir::open`의 모든 구성요소 N=13–25, EIO·ENOMEM 각각 | 94회 |
+| 수정 `fafab66` | **0회** | 120회 |
+
+- 우회된 경우 stdout은 등록 checkout을 `layout: leader`인 일반 저장소로 본 `af status` JSON이었습니다.
+- strace로 추적한 실행에서는 수정 전에도 심어진 payload의 execve가 관측되지 않았습니다. 원인은 확인하지 못했습니다. 그래서 이 증거는 "거부 우회(일반 저장소로 오판)"로만 셉니다. payload 실행 증거는 1차의 fd·mode 000 관측입니다.
+- 주의: openat 순번은 실행 방식(셸과 Python, trace 집합)에 따라 바뀝니다. 그래서 각 행마다 실제로 주입된 syscall 줄(`INJECTED`)을 함께 기록했습니다.
+
+### U1 — 측정함, **재현됨**
+- 시험: `worker_profile.rs::managed_worker_metadata_reach_on_controller_paths_is_measured`(실제 backend 전용).
+- 실제 Landlock ABI 7, managed-worker profile, root와 비root.
+
+| 동작 | 결과 | 부모의 독립 관측 |
+|---|---|---|
+| chmod(000) | **0(성공)** | journal 755→0, record 644→0, controller_common 755→0 |
+| utimensat | **0(성공)** | mtime 변경 |
+| setxattr | EACCES | xattr 없음 |
+| chown | EPERM | uid 불변 |
+
+- 측정 순서를 바로잡았습니다. 처음 실행에서는 journal을 먼저 000으로 바꾸는 바람에 record 결과(EACCES)가 오염됐고, 그 결과는 버렸습니다. 지금은 record를 먼저 측정하고 부모는 역순으로 관측합니다.
+- **끝에서 끝까지 사슬**(비root, 보존된 등록 fixture를 그 자리에서 사용): Landlock으로 실제 제한된 같은 uid 프로세스(`af sandbox exec --profile verify`, `scope: true`)가 `chmod 000 journal`을 실행한 뒤 샌드박스 밖에서 `af status`를 돌렸습니다.
+  - 수정 전: rc 0, **심어진 payload 실행**.
+  - 수정 후: rc 2 `managed_task_workspace`, 실행 안 됨.
+  - 가장 먼저 시도한 방식은 fixture를 복사한 것이었는데, 경로가 바뀌어 "다른 위치의 복사본 = 일반 폴더" 대조가 됐습니다. 사슬 증거로 세지 않았습니다.
+- 처분: 정본 §7.2를 고쳤습니다. 메타데이터 동작은 worker가 닿을 수 있는 범위 안이고, 그 결과는 거부로 닫힙니다(가용성 손실이지 relay가 아님). F4의 "worker write 밖" 문구는 이동과 제거에만 남겼습니다.
+
+### R4 — 정본 §7.2 처분 + 특성화 시험
+- 처분: 경로만 맞춘 자기 주장 record는 경로 anchor로 인정합니다. 그 하위 경로는 `af status` rc 2, `af hook`은 판단 없음(rc 0)이 되고, relay와 실행은 일어나지 않습니다. 저장소 루트는 일반 dispatch를 유지합니다.
+- 시험 `test_forged_path_only_record_refuses_its_subtree_without_relay`: 수정 전과 수정 후 모두 통과합니다. 기존 후보의 동작을 고정하는 시험입니다.
+- **변형**(경로 anchor 제거, `af-mutant-r4-narrow`): 이 시험과 기존 `replaced_container` 거부 시험이 **함께 실패**했습니다. 경로 anchor를 좁히면 같은 경로 container 교체 시 심어진 kit을 거부하던 방어가 깨진다는 뜻이고, 이것이 처분의 근거입니다.
+- 이 처분은 사용자의 "이어서 진행" 지시에 따라 구현자가 고른 권고안입니다. 별도 사용자 확인이나 독립 리뷰는 없었습니다.
+
+### R3 — 수정
+- RED(`fafab66` 상태): helper에서 SIGINT로 interrupted 상태를 만든 뒤 `run_admitted`를 호출했습니다. 결과는 `Ok(spawn_errno=125 ECANCELED)`였고, admit은 호출되지 않았으며 marker도 없었습니다.
+- 수정: callback 전 분기에서 자식의 ECANCELED는 증상으로 보고 부모 쪽 원인(`Admission`)을 반환합니다.
+- GREEN: `Err(EINTR)`. `launch_admission` 8/8 통과했고, 기존 chdir ENOENT(실제 자식 오류가 우선) 대조도 유지됩니다.
+
+### F9 역변형 기록
+- 원래 변형 ref(`mutants/3-observer-*`)는 이 환경에 없어서 같은 의미로 다시 만들었습니다.
+- 기준 observer 시험은 통과했습니다.
+- lock CREATE 변형: `task_launch.rs:650`에서 검출됐습니다(없는 lock을 다시 만듦).
+- flock 변형: writer lease 때문에 `WouldBlock`(errno 11)이 나서 검출됐습니다.
+
+### R5
+원장 #314 guard에 6개를 추가했습니다.
+- 리뷰가 지적한 3개: `test_unanchored_managed_name_keeps_ordinary_dispatch`, `test_external_loss_of_sibling_registration_is_a_documented_discovery_limit`, `launch_refuses_unregistered_layout_before_publishing_owner`
+- 새로 쓴 R1·R4 guard 3개
+
+`managed_registration_limit` 문구도 갱신했고 `regen.py`로 md를 다시 만들었습니다. `test_dev_config` 38/38은 static release로 통과했습니다. debug 바이너리에서 나온 strip·artifact 검사 실패 3개는 세지 않았습니다.
+
+### 2차 검증 범위
+- fmt 통과.
+- clippy(`-D warnings`): Linux musl workspace 전체 + all-targets 통과, Darwin aarch64 `af-git`·`af-sandbox` 통과. Darwin은 컴파일 검사일 뿐입니다.
+- crate 4개: 통과 211, 실패 1. 실패한 것은 root에서만 실패하는 기존 `task_git` 시험입니다.
+- 실제 OS ignored 시험 4/4 통과(Landlock ABI 7): `task_launch` 후보 바이너리 시험, `worker_profile`의 confines·signal·metadata.
+- 전체 pytest(비root, static release `f01791a`, sha256 `d106b345…`): 수집 2,107개 중 **통과 2,101, 실패 5, 건너뜀 1**. 실패 5개는 1차와 같은 집합이며, 기준 `62d3`에서도 똑같이 실패합니다.
+
+### 2차 결론
+- 리뷰가 정한 연결 전 조건은 **Linux에서는 충족**됩니다.
+  - R1: RED/GREEN 기록. fd, mode 000, EIO·ENOMEM 주입, U1 사슬
+  - R2: 수정한 signal 시험을 실제 backend에서 실행
+  - U1: 실측 → 정본 수정 → R1이 거부로 닫음
+  - R4: 정본 처분과 특성화 시험
+  - 실제 worker OS 시험 기록
+  - F9 역변형 2개 기록
+  - blocking 아닌 R3·R5도 정리했습니다.
+- **여전히 미측정**: Landlock ABI 3–5, macOS Seatbelt 전체(F7·U2), 재부팅·전원 상실·다른 PID namespace, 실제 managed CLI·stop·collection·adoption 연결(별도 미완료 작업).
+- N1 primitive는 CLI에 연결되지 않은 library 수준입니다. 이 기록은 v2 전체 완료가 아닙니다.
