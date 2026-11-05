@@ -93,3 +93,28 @@
 - `close_range`가 없는 실제 구커널(<5.11)
 - 장기 실행 worker가 exec 뒤 스스로 연 fd: 범위 밖이다.
 - 같은 uid daemon의 UDS·TCP 대리 쓰기: 범위 밖 한계다(research 결론).
+
+## 8. PR #109 리뷰 대응 (Codex 리뷰 2건)
+
+**P1 — fallback 루프가 `RLIMIT_NOFILE` soft 한도에서 멈춤**
+- 지적은 사실이다. 한도를 낮춰도 이미 열린 그 위의 fd는 닫히지 않는다. 그래서 `close_range`가 없는 경로(구커널 Linux, Darwin)에서 보호 파일 fd가 새어 나갈 수 있었다.
+- 수정: 한도로 상한을 추정하지 않고 **열린 fd를 실제로 나열**한다. 나열에 실패하면 launch를 실패시킨다.
+  - Linux: `/proc/self/fd`를 `getdents64`로 읽는다. 버퍼는 스택에 두고, pre_exec 안에서는 syscall만 쓴다.
+  - Darwin: `proc_pidinfo(PROC_PIDLISTFDS)`를 쓴다. 버퍼는 fork 전에 할당한다. 버퍼가 가득 차면 목록이 잘렸을 수 있으므로 EOVERFLOW로 거부한다.
+- 시험 보강: `managed_worker_inherits_only_standard_streams`가 fd 9와 함께 **soft 한도(128)보다 위인 fd 700**도 보호 파일로 열어 두고 실행한다.
+
+| 빌드 | sha256 | 결과 |
+|---|---|---|
+| 수정 전 fallback 강제(`p1-red-old-fallback.diff`, close_range 호출 없음) | `295ef6cc…` | **RED**: `fds=0,1,2,3,700`. fd 700이 worker로 넘어감 |
+| 수정본 열거 fallback 강제(`p1-fallback-only.diff`, close_range 호출 없음) | `e15bdcb6…` | GREEN: `fds=0,1,2,3`, 4/4 pass |
+| 수정본(close_range 경로) | `f592a3ea…` | GREEN: 4/4 pass |
+
+- 무효 1회: 처음 만든 두 변형은 `close_range`를 호출한 뒤 반환값만 무시했다. 그래서 대체 경로에 닿기 전에 이미 정리가 끝났다(`c959a161…`, `d2633b75…`). 결과로 쓰지 않았다.
+- 회귀 확인
+  - `cargo test -p af-sandbox` 54 pass
+  - fmt 0
+  - clippy Linux 0, `aarch64-apple-darwin` 0
+
+**P2 — 시험의 `/proc/self/fd`가 macOS에서 panic**
+- 시험 probe가 Linux에서는 `/proc/self/fd`, 그 밖에서는 `/dev/fd`를 나열하도록 바꿨다.
+- Darwin 실제 실행은 사용자 Mac 시험까지 **미검증**이다.

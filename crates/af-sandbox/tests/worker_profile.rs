@@ -55,7 +55,13 @@ fn managed_worker_profile_child() {
     if std::env::var_os("AF_WORKER_FD_PROBE").is_some() {
         // Report every descriptor the worker received, then try the one a
         // parent left open on a protected file.
-        let fds: Vec<String> = fs::read_dir("/proc/self/fd")
+        // Linux procfs; Darwin lists open descriptors under /dev/fd.
+        let listing = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        let fds: Vec<String> = fs::read_dir(listing)
             .unwrap()
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .collect();
@@ -701,6 +707,25 @@ fn managed_worker_inherits_only_standard_streams() {
     // A parent-supplied descriptor: fd 9, inheritable (no FD_CLOEXEC).
     assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), 9) }, 9);
     assert_eq!(unsafe { libc::fcntl(9, libc::F_SETFD, 0) }, 0);
+    // A second one above the soft RLIMIT_NOFILE the launch runs under:
+    // lowering the limit does not close descriptors already open above it,
+    // so no sweep may stop at the limit (#109 review).
+    const HIGH: libc::c_int = 700;
+    assert_eq!(unsafe { libc::dup2(file.as_raw_fd(), HIGH) }, HIGH);
+    assert_eq!(unsafe { libc::fcntl(HIGH, libc::F_SETFD, 0) }, 0);
+    let mut saved = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    assert_eq!(
+        unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut saved) },
+        0
+    );
+    let lowered = libc::rlimit {
+        rlim_cur: 128,
+        rlim_max: saved.rlim_max,
+    };
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &lowered) }, 0);
     let mut profile =
         af_sandbox::managed_worker_profile(&paths, &af_sandbox::system_view()).unwrap();
     profile.env.extend([
@@ -725,7 +750,9 @@ fn managed_worker_inherits_only_standard_streams() {
         &mut |identity| identity.boot_epoch.require_current(),
     )
     .unwrap();
+    assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &saved) }, 0);
     unsafe { libc::close(9) };
+    unsafe { libc::close(HIGH) };
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let line = text
         .lines()
@@ -745,7 +772,7 @@ fn managed_worker_inherits_only_standard_streams() {
         .trim_start_matches("fds=");
     let mut kept: Vec<i32> = fds.split(',').map(|n| n.parse().unwrap()).collect();
     kept.sort();
-    // 0..=2 plus the descriptor read_dir itself holds on /proc/self/fd.
+    // 0..=2 plus the descriptor read_dir itself holds on the listing.
     assert_eq!(kept.len(), 4, "only stdio may be inherited: {line}");
     assert_eq!(&kept[..3], &[0, 1, 2], "{line}");
     fs::remove_dir_all(&root).unwrap();
