@@ -102,6 +102,60 @@ struct Collected {
 pub const GENERALIST: &str = "correctness";
 const TEMPLATE: &str = "templates/_shared/review/correctness.md";
 
+/// The CA bundle variables a reviewer gets, pointed at the controller's
+/// copy (#111 P1): Node reads `NODE_EXTRA_CA_CERTS`, OpenSSL/rustls clients
+/// `SSL_CERT_FILE`. A bundle is public certificate data; the original's
+/// directory is never named in the reviewer's read set.
+const REVIEWER_CA_ENV: [&str; 2] = ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"];
+const REVIEWER_CA_MAX: u64 = 8 * 1024 * 1024;
+
+/// Environment entries and CA copies handed to one reviewer.
+type Handed = (Vec<(String, String)>, Vec<PathBuf>);
+
+/// What `continue` hands one reviewer besides its profile's own
+/// environment (#111 P1·P2): the provider's authentication keys by name
+/// (`launch::auth_env`), the validated proxy settings, and the CA bundle
+/// variables pointed at copies under `review-<n>/ca-<provider>/` (returned
+/// as files to read). Nothing else of `continue`'s environment — not
+/// `AF_ATTEMPT_TOKEN`, not `AGENT_FLOW_STATE_ROOT` — reaches it. An invalid
+/// proxy or an unreadable CA bundle refuses the launch (no fallback).
+fn reviewer_handed(
+    base_dir: &Path,
+    provider: &str,
+) -> Result<Handed, &'static str> {
+    let mut env: Vec<(String, String)> = Vec::new();
+    for key in launch::auth_env(provider) {
+        if let Ok(value) = std::env::var(key)
+            && !value.is_empty()
+        {
+            env.push(((*key).to_owned(), value));
+        }
+    }
+    let proxies = af_evidence::env::proxy::Proxies::read(&af_evidence::env::proxy::inherited(
+        std::env::vars_os(),
+    ))?;
+    env.extend(proxies.env().iter().cloned());
+    let mut files = Vec::new();
+    for key in REVIEWER_CA_ENV {
+        let Some(source) = std::env::var_os(key).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        let meta = fs::metadata(&source).map_err(|_| "reviewer_ca_unreadable")?;
+        if !meta.is_file() || meta.len() > REVIEWER_CA_MAX {
+            return Err("reviewer_ca_unreadable");
+        }
+        let bytes = fs::read(&source).map_err(|_| "reviewer_ca_unreadable")?;
+        let dir = base_dir.join(format!("ca-{provider}"));
+        fs::create_dir_all(&dir).map_err(|_| "reviewer_ca_unwritable")?;
+        let copy = dir.join(format!("{key}.pem"));
+        fs::write(&copy, &bytes).map_err(|_| "reviewer_ca_unwritable")?;
+        let shown = copy.to_str().ok_or("reviewer_ca_unwritable")?.to_owned();
+        env.push((key.to_owned(), shown));
+        files.push(copy);
+    }
+    Ok((env, files))
+}
+
 /// A provider's subscription login copied into the reviewer's provider home
 /// for one job (design §21, 2026-10-29 user decision): the reviewer never
 /// reads or writes the user's HOME; the controller copies the login in,
@@ -1166,27 +1220,31 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 let scratch = base_dir.join(format!("scratch-{}", slot.reviewer.provider));
                 let home = base_dir.join(format!("home-{}", slot.reviewer.provider));
                 let made = fs::create_dir_all(&scratch).and_then(|()| fs::create_dir_all(&home));
-                match made {
-                    Err(_) => None,
-                    Ok(()) => {
-                        let mut profile = af_sandbox::reviewer_profile(&ReviewerPaths {
-                            checkout: checkout.clone(),
-                            scratch: scratch.clone(),
-                            provider_state: home.clone(),
-                        });
-                        let home_s = home.to_string_lossy().into_owned();
-                        profile.env.push(("HOME".into(), home_s.clone()));
-                        for key in [
-                            "XDG_CONFIG_HOME",
-                            "XDG_CACHE_HOME",
-                            "XDG_DATA_HOME",
-                            "XDG_STATE_HOME",
-                        ] {
-                            profile.env.push((key.into(), home_s.clone()));
-                        }
-                        profile
-                            .env
-                            .push(("TMPDIR".into(), scratch.to_string_lossy().into_owned()));
+                let handed = made
+                    .ok()
+                    .and_then(|()| reviewer_handed(&base_dir, &slot.reviewer.provider).ok());
+                match handed {
+                    None => None,
+                    Some((handed_env, ca_files)) => {
+                        let mut input_files = vec![prefix_file.clone(), suffix_file.clone()];
+                        input_files.extend(ca_files);
+                        let mut profile = af_sandbox::reviewer_profile(
+                            &ReviewerPaths {
+                                checkout: checkout.clone(),
+                                scratch: scratch.clone(),
+                                provider_state: home.clone(),
+                                toolchain_dirs: slot
+                                    .pin
+                                    .path
+                                    .parent()
+                                    .map(Path::to_path_buf)
+                                    .into_iter()
+                                    .collect(),
+                                input_files,
+                            },
+                            &af_sandbox::system_view(),
+                        );
+                        profile.env.extend(handed_env);
                         let mut argv: Vec<OsString> = vec![slot.pin.path.clone().into_os_string()];
                         if slot.reviewer.provider == "claude"
                             && let Some(cap) = reserved_usd

@@ -10,9 +10,18 @@ the reviewed sha and records one ``evidence.review`` per reviewer.
 
 The fixture is a plain subprocess that prints a review (design §9: "정상
 verdict subprocess"). What it prints and how it exits comes from the JSON
-file named by ``AF_FIXTURE_REVIEW`` in the environment ``continue`` runs
-with (the reviewer inherits it): ``{"<provider>"|"*": {"stdout": text,
-"stdout_b64": base64, "stderr": text, "plain": bool (Claude: no JSON envelope), "envelope": {fields over Claude's result envelope}, "usd": n, "tokens": "1,234", "refresh": text (written to $CODEX_HOME/auth.json), "exit": n, "sleep": s, "child": bool}}``. Each launch
+file ``review.json`` next to the pinned executable — the pin directory is
+the one test-controlled place the reviewer profile lets it read (the
+reviewer gets no environment of ``continue``'s, #111 P1): ``{"<provider>"|"*": {"stdout": text,
+"stdout_b64": base64, "stderr": text, "plain": bool (Claude: no JSON envelope), "envelope": {fields over Claude's result envelope}, "usd": n, "tokens": "1,234", "refresh": text (written to $CODEX_HOME/auth.json), "exit": n, "sleep": s, "child": bool,
+"probe": [path], "probe_base": [relative path], "marker": text, "exec": [argv], "create": [path]}}`` —
+``probe`` opens each path for reading (``{ppid}`` = the supervisor's pid) and logs only
+``read``/``read:marker`` or the errno name, never the bytes; ``probe_base`` does the same (listing a
+directory) for paths relative to the parent of the reviewer's HOME (its ``review-<n>``); ``exec`` runs one
+command (in ``exec_cwd``) and logs its exit code and whether ``marker`` was in its stdout; ``create`` tries to create each
+file and logs ``created`` (then removes it) or the errno name; ``env_paths`` logs, for each named key,
+its value and whether that file reads; ``env_values`` logs the named keys' values (fixture values only).
+Each launch
 also writes what it received — ``argv``, ``cwd``, ``HOME``, the prompt files
 it was handed — to ``$HOME/fixture-<provider>-<n>.json`` (the reviewer's
 provider state home, the one place the profile lets it write), so a guard
@@ -48,14 +57,14 @@ import verify_helpers as vh
 PROVIDERS = ("claude", "codex")
 
 FIXTURE = r'''#!/usr/bin/python3 -I
-import base64, json, os, subprocess, sys, time
+import base64, errno, json, os, subprocess, sys, time
 name = os.path.basename(sys.argv[0])
 if sys.argv[1:] == ["--version"]:
     print("fixture-reviewer 1.0.0")
     raise SystemExit(0)
 spec = {}
-config = os.environ.get("AF_FIXTURE_REVIEW")
-if config:
+config = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0])), "review.json")
+if os.path.exists(config):
     with open(config) as handle:
         table = json.load(handle)
     spec = table.get(name, table.get("*", {}))
@@ -80,6 +89,61 @@ if codex_home:
     if spec.get("refresh") is not None:
         with open(os.path.join(codex_home, "auth.json"), "w") as handle:
             handle.write(spec["refresh"])
+marker = spec.get("marker", "").encode()
+probes = {}
+for raw in spec.get("probe", []):
+    path = raw.replace("{ppid}", str(os.getppid()))
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+        probes[raw] = "read:marker" if marker and marker in data else "read"
+    except OSError as error:
+        probes[raw] = errno.errorcode.get(error.errno, str(error.errno))
+seen["probes"] = probes
+base_probes = {}
+for rel in spec.get("probe_base", []):
+    try:
+        path = os.path.join(os.path.dirname(home), rel)
+        if os.path.isdir(path):
+            os.listdir(path)
+        else:
+            with open(path, "rb") as handle:
+                handle.read(1)
+        base_probes[rel] = "read"
+    except OSError as error:
+        base_probes[rel] = errno.errorcode.get(error.errno, str(error.errno))
+seen["probes_base"] = base_probes
+created = {}
+for path in spec.get("create", []):
+    try:
+        with open(path, "x") as handle:
+            handle.write("x")
+        os.unlink(path)
+        created[path] = "created"
+    except OSError as error:
+        created[path] = errno.errorcode.get(error.errno, str(error.errno))
+seen["created"] = created
+env_paths = {}
+for key in spec.get("env_paths", []):
+    value = os.environ.get(key)
+    if value is None:
+        env_paths[key] = None
+        continue
+    try:
+        with open(value, "rb") as handle:
+            data = handle.read()
+        state = "read:marker" if marker and marker in data else "read"
+    except OSError as error:
+        state = errno.errorcode.get(error.errno, str(error.errno))
+    env_paths[key] = {"value": value, "read": state}
+seen["env_paths"] = env_paths
+seen["env_values"] = {key: os.environ.get(key) for key in spec.get("env_values", [])}
+if spec.get("exec"):
+    try:
+        done = subprocess.run(spec["exec"], cwd=spec.get("exec_cwd"), capture_output=True, timeout=60)
+        seen["exec"] = {"rc": done.returncode, "marker": bool(marker) and marker in done.stdout}
+    except OSError as error:
+        seen["exec"] = {"rc": None, "errno": errno.errorcode.get(error.errno, str(error.errno))}
 if spec.get("child"):
     subprocess.Popen(["/bin/sleep", "60"], start_new_session=True)
 n = 0
@@ -191,9 +255,20 @@ def setup(af_bin: Path, tmp_path: Path, *, providers: tuple[str, ...] = PROVIDER
 
 
 def config(tmp_path: Path, table: dict, name: str = "fixture-review.json") -> dict:
-    path = tmp_path / name
-    path.write_text(json.dumps(table), encoding="utf-8")
-    return {"AF_FIXTURE_REVIEW": str(path)}
+    """Set what the fixture reviewers under ``tmp_path`` do from now on.
+
+    The table goes to ``review.json`` in every fixture pin directory of this
+    test (``tmp_path/fixture-bin`` and one level down); the last call wins,
+    for the next launch. The reviewer reads no environment of ``continue``'s
+    (#111 P1), so nothing is returned for the environment: the empty dict
+    keeps the callers' ``extra_env=`` shape. ``name`` is kept for callers
+    and only names the copy written next to ``tmp_path`` for a reader."""
+    text = json.dumps(table)
+    (tmp_path / name).write_text(text, encoding="utf-8")
+    fixture_dir(tmp_path).mkdir(parents=True, exist_ok=True)
+    for directory in [fixture_dir(tmp_path), *sorted(tmp_path.glob("*/fixture-bin"))]:
+        (directory / "review.json").write_text(text, encoding="utf-8")
+    return {}
 
 
 def to_review(rp: bh.Repo, body: dict, extra_env: dict | None = None):

@@ -215,11 +215,16 @@ pub fn run(command: SandboxCommand) -> Reply {
             },
             &af_sandbox::system_view(),
         ),
-        ProfileKind::Reviewer => af_sandbox::reviewer_profile(&ReviewerPaths {
-            checkout: request.checkout.clone(),
-            scratch: request.scratch.clone(),
-            provider_state: request.provider_state.clone().unwrap_or_default(),
-        }),
+        ProfileKind::Reviewer => af_sandbox::reviewer_profile(
+            &ReviewerPaths {
+                checkout: request.checkout.clone(),
+                scratch: request.scratch.clone(),
+                provider_state: request.provider_state.clone().unwrap_or_default(),
+                toolchain_dirs: Vec::new(),
+                input_files: Vec::new(),
+            },
+            &af_sandbox::system_view(),
+        ),
     };
     let limits = Limits {
         timeout: Duration::from_millis(request.timeout_ms),

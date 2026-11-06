@@ -168,9 +168,9 @@ pub fn argv(r: &Reviewer, checkout: &str, prefix: &str, suffix: &str) -> Vec<Str
 /// from the environment `continue` runs in).
 pub fn auth_env(provider: &str) -> &'static [&'static str] {
     match provider {
-        // The reviewer inherits the environment `continue` runs in
-        // (`reviewer_profile` `inherit_env`), so a bearer token reaches it
-        // too (#76 r1, #83).
+        // The reviewer inherits nothing of `continue`'s environment
+        // (#111 P1); these keys are handed to it by name when set, so a
+        // bearer token still reaches it (#76 r1, #83).
         "claude" => &[
             "ANTHROPIC_API_KEY",
             "ANTHROPIC_AUTH_TOKEN",

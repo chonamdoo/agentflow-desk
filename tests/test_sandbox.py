@@ -64,9 +64,15 @@ def test_landlock_profile_is_allow_list_and_denies_outside_paths(af_bin: Path, l
     """원장 해당 없음 — 설계 §9(G-P8·r2 G6)·§20.2 PR 8: 두 profile은 allow-list이고 열거 밖 경로를 거부한다.
 
     verify: reads only the enumerated system set plus checkout, run cache and
-    scratch, and writes only checkout, cache and scratch. reviewer: reads
-    ``/`` and writes only scratch and the provider state home; the reviewed
-    checkout is read-only. Denials are checked on disk, not only by exit code.
+    scratch, and writes only checkout, cache and scratch. reviewer (#111 P1):
+    reads the same enumerated system set plus the reviewed checkout, and
+    writes only scratch and the provider state home; the reviewed checkout is
+    read-only. Denials are checked on disk, not only by exit code.
+
+    The reviewer half used to pin ``read outside`` and ``list root`` as
+    allowed (the reviewer read ``/``). #111 P1 changed the contract: a
+    reviewer reads only what it is handed, so both are now denials, and the
+    unenumerated ``/etc`` entry and ``/etc`` listing are denied as for verify.
     """
     for directory in (layout.checkout, layout.cache, layout.scratch, layout.provider_state, layout.outside):
         (directory / "fixture-file").write_text("fixture-original", "utf-8")
@@ -97,8 +103,15 @@ def test_landlock_profile_is_allow_list_and_denies_outside_paths(af_bin: Path, l
 
     reviewer_ops = {
         "read checkout": (read_op(layout.checkout / "fixture-file"), True),
-        "read outside": (read_op(layout.outside / "fixture-file"), True),
-        "list root": (list_op(Path("/")), True),
+        "read system binary": (read_op(Path("/bin/sh")), True),
+        "read enumerated etc entry": (read_op(Path("/etc/passwd")), True),
+        "read dev null": (read_op(Path("/dev/null")), True),
+        "read outside": (read_op(layout.outside / "fixture-file"), False),
+        "list outside": (list_op(layout.outside), False),
+        "list root": (list_op(Path("/")), False),
+        "list etc": (list_op(Path("/etc")), False),
+        "read etc entry outside the enumeration": (read_op(Path("/etc/hostname")), False),
+        "read cache": (read_op(layout.cache / "fixture-file"), False),
         "write scratch": (append_op(layout.scratch / "fixture-file"), True),
         "write provider state": (write_op(layout.provider_state / "fixture-new"), True),
         "write checkout": (append_op(layout.checkout / "fixture-file"), False),

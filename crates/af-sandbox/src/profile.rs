@@ -18,7 +18,8 @@ pub enum ProfileKind {
     Verify,
     /// Managed implementation worker; only the owner-recording launcher uses it.
     ManagedWorker,
-    /// reviewer: `/` read + scratch and provider state home write.
+    /// reviewer: enumerated read set + reviewed checkout (read), handed
+    /// files, scratch and provider state home (write); explicit environment.
     Reviewer,
 }
 
@@ -106,13 +107,20 @@ pub struct VerifyPaths {
     pub toolchain_dirs: Vec<PathBuf>,
 }
 
-/// Paths of one reviewer execution.
+/// Paths of one reviewer execution (#111 P1). The reviewer reads exactly
+/// these and the enumerated system set; nothing of the controller's —
+/// ledger, worktrees, login originals, the rest of `review-<n>` — is named.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReviewerPaths {
-    /// The detached checkout under review; readable through `/`, not writable.
+    /// The detached checkout under review: readable, not writable.
     pub checkout: PathBuf,
     pub scratch: PathBuf,
     pub provider_state: PathBuf,
+    /// The pinned provider executable's own directory (never its parent).
+    pub toolchain_dirs: Vec<PathBuf>,
+    /// Single files the controller hands the reviewer: the prompt layers and
+    /// the controller's copy of a CA bundle (read only).
+    pub input_files: Vec<PathBuf>,
 }
 
 /// Top-level system directories of the verify read set (§9 v2.10). `/lib*`
@@ -258,21 +266,67 @@ pub fn verify_profile(paths: &VerifyPaths, view: &SystemView) -> Profile {
     }
 }
 
-/// The reviewer profile: `/` read, devices, and read-write scratch and
-/// provider state home only. HOME, the leader, the worktree and the reviewed
-/// checkout are not writable (ledger #197).
-pub fn reviewer_profile(paths: &ReviewerPaths) -> Profile {
-    let mut rules = vec![system("/", Access::Read)];
-    rules.extend(device_rules());
-    rules.push(run_path(&paths.scratch, Access::ReadWrite));
-    rules.push(run_path(&paths.provider_state, Access::ReadWrite));
+/// The reviewer profile (#111 P1, the managed worker's shape): the verify
+/// system read set and the provider pin directory, the device files, the
+/// reviewed checkout and the handed files read-only, and scratch and the
+/// provider state home read-write. No `/` read, no `/dev/shm`, `/proc/self`
+/// only, and an environment of named keys: `continue`'s own (its attempt
+/// token, state root, any credential it holds) never reaches a reviewer;
+/// the caller adds the provider's authentication, proxy and CA keys by name.
+pub fn reviewer_profile(paths: &ReviewerPaths, view: &SystemView) -> Profile {
+    let mut profile = verify_profile(
+        &VerifyPaths {
+            checkout: paths.checkout.clone(),
+            cache: paths.provider_state.clone(),
+            scratch: paths.scratch.clone(),
+            toolchain_dirs: paths.toolchain_dirs.clone(),
+        },
+        view,
+    );
+    // Keep the enumerated reads only (drops verify's writable run paths and
+    // `/dev/shm`); the device files come back as file rules.
+    profile.rules.retain(|rule| rule.access == Access::Read);
+    profile.rules.extend(
+        DEVICE_FILES
+            .iter()
+            .map(|path| system(*path, Access::Device)),
+    );
+    profile.rules.push(run_path(&paths.checkout, Access::Read));
+    for path in &paths.input_files {
+        profile.rules.push(run_path(path, Access::Read));
+    }
+    for path in [&paths.scratch, &paths.provider_state] {
+        profile.rules.push(run_path(path, Access::ReadWrite));
+    }
+    let home = paths.provider_state.display().to_string();
+    let scratch = paths.scratch.display().to_string();
+    let mut env: Vec<(String, String)> = vec![
+        ("PATH".into(), "/usr/bin:/bin:/usr/sbin:/sbin".into()),
+        ("HOME".into(), home.clone()),
+    ];
+    for key in [
+        "XDG_CONFIG_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+    ] {
+        env.push((key.into(), home.clone()));
+    }
+    for key in ["TMPDIR", "TMP", "TEMP"] {
+        env.push((key.into(), scratch.clone()));
+    }
+    env.extend([
+        ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
+        ("GIT_TERMINAL_PROMPT".into(), "0".into()),
+    ]);
     Profile {
         kind: ProfileKind::Reviewer,
-        rules,
-        proc_self: false,
+        rules: profile.rules,
+        proc_self: true,
         cwd: paths.checkout.clone(),
-        env: Vec::new(),
-        inherit_env: true,
+        env,
+        inherit_env: false,
         network: crate::network::Network::Inherit,
         protected_roots: Vec::new(),
     }
@@ -562,29 +616,105 @@ mod tests {
         assert!(!paths.contains(&"/usr"));
     }
 
+    /// #111 P1 replaces the earlier pin of this profile (`rules[0] == "/"`
+    /// read, checkout read "through `/` only", no `/proc/self`): that fixed
+    /// the controller's whole filesystem — run ledgers, worktree handoffs,
+    /// login originals, `/dev/shm` — as reviewer-readable. The contract now
+    /// is the managed worker's: enumerated reads, named environment.
     #[test]
-    fn reviewer_reads_root_and_writes_scratch_and_provider_state_only() {
-        let profile = reviewer_profile(&ReviewerPaths {
-            checkout: PathBuf::from("/run/fixture/checkout"),
-            scratch: PathBuf::from("/run/fixture/scratch"),
-            provider_state: PathBuf::from("/run/fixture/provider-state"),
-        });
-        assert_eq!(profile.rules[0], system("/", Access::Read));
-        let run_writes: Vec<&str> = profile
+    fn reviewer_reads_only_its_enumerated_paths_and_gets_a_named_environment() {
+        let profile = reviewer_profile(
+            &ReviewerPaths {
+                checkout: PathBuf::from("/run/fixture/checkout"),
+                scratch: PathBuf::from("/run/fixture/review-1/scratch-x"),
+                provider_state: PathBuf::from("/run/fixture/review-1/home-x"),
+                toolchain_dirs: vec![PathBuf::from("/opt/fixture-provider/bin")],
+                input_files: vec![
+                    PathBuf::from("/run/fixture/review-1/prompt-prefix.md"),
+                    PathBuf::from("/run/fixture/review-1/ca/SSL_CERT_FILE.pem"),
+                ],
+            },
+            &view(),
+        );
+        let paths = rule_paths(&profile);
+        for denied in [
+            "/",
+            "/etc",
+            "/opt",
+            "/home",
+            "/root",
+            "/tmp",
+            "/var",
+            "/proc",
+            "/dev",
+            "/dev/shm",
+            "/run/fixture",
+            "/run/fixture/review-1",
+        ] {
+            assert!(!paths.contains(&denied), "{denied}");
+        }
+        assert!(!paths.contains(&"/etc/gitconfig"));
+        // The verify system set is the read base, nothing wider.
+        let verify = verify_profile(&verify_paths(), &view());
+        let system_reads: Vec<&Rule> = verify
             .rules
             .iter()
-            .filter(|rule| rule.access == Access::ReadWrite && rule.required)
-            .map(|rule| rule.path.to_str().unwrap())
+            .filter(|rule| rule.access == Access::Read && !rule.required)
             .collect();
+        for rule in &system_reads {
+            assert!(profile.rules.contains(rule), "{rule:?}");
+        }
+        let mut by_access: Vec<(&str, Access, bool)> = profile
+            .rules
+            .iter()
+            .filter(|rule| !(rule.access == Access::Read && !rule.required))
+            .map(|rule| (rule.path.to_str().unwrap(), rule.access, rule.required))
+            .collect();
+        by_access.sort_unstable_by_key(|(path, _, _)| *path);
+        let mut expected = vec![
+            ("/dev/full", Access::Device, false),
+            ("/dev/null", Access::Device, false),
+            ("/dev/random", Access::Device, false),
+            ("/dev/tty", Access::Device, false),
+            ("/dev/urandom", Access::Device, false),
+            ("/dev/zero", Access::Device, false),
+            ("/opt/fixture-provider/bin", Access::Read, true),
+            ("/run/fixture/checkout", Access::Read, true),
+            (
+                "/run/fixture/review-1/ca/SSL_CERT_FILE.pem",
+                Access::Read,
+                true,
+            ),
+            ("/run/fixture/review-1/home-x", Access::ReadWrite, true),
+            ("/run/fixture/review-1/prompt-prefix.md", Access::Read, true),
+            ("/run/fixture/review-1/scratch-x", Access::ReadWrite, true),
+        ];
+        expected.sort_unstable_by_key(|(path, _, _)| *path);
+        assert_eq!(by_access, expected);
+        assert!(profile.proc_self);
+        assert!(!profile.inherit_env);
+        assert_eq!(profile.cwd, PathBuf::from("/run/fixture/checkout"));
+        let keys: Vec<&str> = profile.env.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
-            run_writes,
-            ["/run/fixture/scratch", "/run/fixture/provider-state"]
+            keys,
+            [
+                "PATH",
+                "HOME",
+                "XDG_CONFIG_HOME",
+                "XDG_CACHE_HOME",
+                "XDG_DATA_HOME",
+                "XDG_STATE_HOME",
+                "TMPDIR",
+                "TMP",
+                "TEMP",
+                "GIT_CONFIG_NOSYSTEM",
+                "GIT_CONFIG_GLOBAL",
+                "GIT_TERMINAL_PROMPT",
+            ]
         );
-        assert!(
-            !rule_paths(&profile).contains(&"/run/fixture/checkout"),
-            "the reviewed checkout is read through `/` only"
-        );
-        assert!(!profile.proc_self);
+        let writable = profile.writable_roots();
+        assert!(!writable.contains(&PathBuf::from("/dev/shm")));
+        assert!(!writable.contains(&PathBuf::from("/run/fixture/checkout")));
     }
 
     #[test]
