@@ -1,0 +1,15 @@
+FIX 9 passed in 278.75s (0:04:38)
+M1 6 failed, 3 passed in 311.21s (0:05:11)
+FAILED tests/test_reviewer_reads.py::test_reviewer_cannot_read_run_state_logins_or_the_supervisor_outside_its_paths
+FAILED tests/test_reviewer_reads.py::test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task
+FAILED tests/test_reviewer_reads.py::test_reviewer_cannot_read_controller_files_beside_its_own_review_paths
+FAILED tests/test_reviewer_reads.py::test_reviewer_has_no_shared_memory_directory
+FAILED tests/test_reviewer_reads.py::test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name
+FAILED tests/test_sandbox.py::test_landlock_profile_is_allow_list_and_denies_outside_paths
+M2 2 failed, 7 passed in 272.95s (0:04:32)
+FAILED tests/test_reviewer_reads.py::test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task
+FAILED tests/test_reviewer_reads.py::test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name
+M3 1 failed, 8 passed in 273.79s (0:04:33)
+FAILED tests/test_reviewer_reads.py::test_reviewer_cannot_read_controller_files_beside_its_own_review_paths
+M4 1 failed, 8 passed in 285.30s (0:04:45)
+FAILED tests/test_reviewer_reads.py::test_reviewer_has_no_shared_memory_directory
