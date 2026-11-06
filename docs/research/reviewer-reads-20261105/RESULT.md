@@ -123,6 +123,25 @@ fixture reviewer는 다섯 커널 모두에서 verdict(`approve` ×2, run `done`
 CPU) — 최적화 없는 debug 빌드의 kit 처리가 TCG에서 느린 것. 그래서 VM은 release 빌드로 돌렸다. `AF_TEST_TIMEOUT_SCALE`(기본 1)은
 그 진단 과정에서 시험 도우미에 남겼다(`e4b9454`).
 
+### local CI(`tools/local-ci.sh`, root로 실행)
+
+1차 `1916bda`(`target/local-ci/1916bdabc49e`): rust fail(아래 root 전용 1건), cargo-deny not run(미설치), build-linux-x64 pass,
+build-linux-arm64 **partial**(qemu-aarch64-static 없음 — `--version` 미실행), landlock pass, pytest **fail** — Python 3.11·3.12·3.13 각각
+4 failed / 2109 passed / 3 skipped, install-smoke·v1-roundtrip·install-smoke-npm pass. pytest 실패 4건의 처리:
+
+| 실패 | 원인 | 처리 |
+|---|---|---|
+| `test_boundary.py::test_protected_target_under_dev_shm_is_refused[reviewer-existing·dangling]` | "두 profile 모두 `/dev/shm` RW"라는 옛 계약 고정 — reviewer는 이제 `/dev/shm` 규칙이 없어 대조 대상이 없다 | verify 쪽은 그대로, reviewer 쪽은 "링크를 통한 쓰기 EACCES·대상 불변" 시험으로 교체(`e306be7`) |
+| `recovery/test_provider_recovery.py::test_fixture_provider_529_twice_then_done_on_attempt_1` | fixture 설정이 파일이 되어 마지막 `rh.config`가 이김 — 시험이 healthy 표를 미리 써 두었다 | healthy 표를 그 job 직전에 쓰게 순서만 바꿈(`e306be7`); 같은 모양(여러 표를 미리 잡아 두기)의 시험은 AST로 전수 확인 — 이것 하나 |
+| `test_boundary_attacks.py::test_every_free_string_field_of_the_schema_is_checked` | **기존 실패**: 기준 바이너리 `170b83d`에서도 같은 단언(스키마 문자열 필드 분류 누락)으로 실패, 이 시험 파일은 변경 없음 | 이 PR 범위 밖 — 손대지 않음 |
+
+rust job의 실패 1건 `af-git` `object_info_is_bounded_and_unreadable_info_fails_closed`는 **root 전용**이다: `chmod 0` 디렉터리를
+root는 읽는다. 같은 시험 바이너리를 afnr로 돌리면 통과(root면 실패) — N1 local CI(`5b8e6addff83`)에도 같은 실패가 있다. cargo는 첫
+실패 바이너리에서 멈추므로 `cargo test --workspace --no-fail-fast`를 따로 돌렸다: **429 passed / 1 failed(위 1건) / 5 ignored**
+(`evidence/cargo-test-no-fail-fast.log`).
+
+2차 `e306be7`: (실행 뒤 채움)
+
 ## 7. 미검증
 
 - **Seatbelt(macOS)**: reviewer profile의 macOS 경로는 `MACOS_SYSTEM_READ`를 verify에서 그대로 물려받을 뿐, 실행하지 않았다.
