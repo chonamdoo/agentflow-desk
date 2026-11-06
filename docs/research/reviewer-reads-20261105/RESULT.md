@@ -100,7 +100,28 @@ M3·M4는 pytest 하나씩만 깨진다. M2는 env 계약 시험 둘(P2 음성·
 
 ## 6. 커널 차이(VM 5종), local CI, 실제 smoke
 
-(아래 §6은 실행 뒤 채운다.)
+### VM 5종(virtme-ng/QEMU TCG, Ubuntu 커널, 시험은 afnr)
+
+`tools/vm-reviewer.sh`·`tools/run-reviewer.sh`. 시험 = `tests/test_reviewer_reads.py` 5 + `test_sandbox.py::test_landlock_profile…`.
+바이너리는 같은 커밋(`8cc6c8a`)의 **release 빌드** `af-g-FIX-release` sha256 `15e51a7a4864ede37aeed101e504e9a4aea576fd35955e0d6c1a8c028e085c28`
+(호스트에서 같은 6개 통과 확인 뒤 사용).
+
+| 커널 | Landlock ABI | 결과 |
+|---|---|---|
+| 6.5.0-45 | 3 | 6 passed (129 s) |
+| 6.8.0-147 | 4 | 6 passed (159 s) |
+| 6.11.0-29 | 5 | 6 passed (158 s) |
+| 6.14.0-37 | 6 | 6 passed (158 s) |
+| 6.17.0-42 | 7 | 6 passed (165 s) |
+
+fixture reviewer는 다섯 커널 모두에서 verdict(`approve` ×2, run `done`)를 냈고 canary는 모두 EACCES였다. ABI별 차이는 관측되지
+않았다 — 새 profile이 쓰는 권한은 ABI 3의 파일 권한(읽기·실행·쓰기·truncate)과 장치 파일 규칙뿐이다.
+
+**무효 실행 2회(통과도 실패도 아님, `evidence/vm/`에 보존)**: debug 바이너리(f20a14be…)로 6.5에서 돌린 두 번은 reviewer에 닿지
+못했다 — 시험 도우미의 `af install`이 60 s(1차)·360 s(2차, `AF_TEST_TIMEOUT_SCALE=6`) 안에 끝나지 않았다. 원인 측정
+(`evidence/vm/installprobe.log`): 같은 VM에서 `af install --ci`는 rc 0으로 끝나지만 **582 s**가 걸리고 strace 기록은 529줄(대기 없음,
+CPU) — 최적화 없는 debug 빌드의 kit 처리가 TCG에서 느린 것. 그래서 VM은 release 빌드로 돌렸다. `AF_TEST_TIMEOUT_SCALE`(기본 1)은
+그 진단 과정에서 시험 도우미에 남겼다(`e4b9454`).
 
 ## 7. 미검증
 

@@ -119,10 +119,7 @@ type Handed = (Vec<(String, String)>, Vec<PathBuf>);
 /// as files to read). Nothing else of `continue`'s environment — not
 /// `AF_ATTEMPT_TOKEN`, not `AGENT_FLOW_STATE_ROOT` — reaches it. An invalid
 /// proxy or an unreadable CA bundle refuses the launch (no fallback).
-fn reviewer_handed(
-    base_dir: &Path,
-    provider: &str,
-) -> Result<Handed, &'static str> {
+fn reviewer_handed(base_dir: &Path, provider: &str) -> Result<Handed, &'static str> {
     let mut env: Vec<(String, String)> = Vec::new();
     for key in launch::auth_env(provider) {
         if let Ok(value) = std::env::var(key)
