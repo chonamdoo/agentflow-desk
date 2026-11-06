@@ -140,7 +140,13 @@ root는 읽는다. 같은 시험 바이너리를 afnr로 돌리면 통과(root�
 실패 바이너리에서 멈추므로 `cargo test --workspace --no-fail-fast`를 따로 돌렸다: **429 passed / 1 failed(위 1건) / 5 ignored**
 (`evidence/cargo-test-no-fail-fast.log`).
 
-2차 `e306be7`: (실행 뒤 채움)
+2차 `e306be7`(최종 코드 head; 이후 커밋은 docs만): rust fail(같은 root 전용 1건), cargo-deny not run, build-linux-x64 pass,
+build-linux-arm64 partial(같은 이유), landlock pass, pytest **Python 3.11·3.12·3.13 각각 1 failed / 2112 passed / 3 skipped** —
+남은 1건은 위 기존 실패 `test_boundary_attacks`뿐, install-smoke·v1-roundtrip·install-smoke-npm pass
+(`evidence/local-ci/{1916bda,e306be7}-results.tsv`).
+
+**local CI 판정: 이 변경이 만든 실패 0건.** 남은 fail 표시는 기존 실패(pytest 1)와 root 전용 실패(rust 1)이며, not run(cargo-deny)·
+partial(arm64 `--version`)은 통과로 세지 않는다.
 
 ## 7. 미검증
 
