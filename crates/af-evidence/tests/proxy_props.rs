@@ -112,8 +112,14 @@ fn host(r: &mut Rng) -> String {
         1 => format!("[{}]", r.pick(V6)),
         _ => {
             let base = name(r, 1);
-            if r.chance(40) {
+            let base = if r.chance(40) {
                 format!("{}.{base}", r.pick(LABELS))
+            } else {
+                base
+            };
+            // The dotted (fully qualified) destination spelling (#113 review).
+            if r.chance(30) {
+                format!("{base}.")
             } else {
                 base
             }
@@ -161,10 +167,29 @@ fn curl_match(token: &str, host: &str) -> bool {
     if token.parse::<std::net::IpAddr>().is_ok() {
         return token.parse::<std::net::IpAddr>().ok() == unbracket(&host).parse().ok();
     }
+    let host = host.strip_suffix('.').unwrap_or(&host);
     let t = token.to_ascii_lowercase();
     let t = t.strip_prefix('.').unwrap_or(&t);
     let t = t.strip_suffix('.').unwrap_or(t);
     !t.is_empty() && (host == t || host.ends_with(&format!(".{t}")))
+}
+
+/// The one pre-existing gap the translation keeps: curl ignores a destination's trailing dot for
+/// every name token, while an undotted token translates to undotted patterns only, so the JVM
+/// proxies the dotted spelling (`a.test` vs `http://a.test./`). Emitting both spellings for every
+/// name would double the patterns and pass the 1023 B `JAVA_TOOL_OPTIONS` bound for ordinary
+/// NO_PROXY lists; that trade-off is a design decision (follow-up), so the gap is pinned here
+/// rather than hidden: P2 expects exactly this and nothing else to differ.
+fn known_gap(token: &str, host: &str) -> bool {
+    host.ends_with('.')
+        && token != "*"
+        && !token.starts_with('[')
+        && token.parse::<std::net::IpAddr>().is_err()
+        && !token.ends_with('.')
+}
+
+fn expected_jvm(token: &str, host: &str) -> bool {
+    curl_match(token, host) && !known_gap(token, host)
 }
 
 /// The JVM's reading of `http.nonProxyHosts` patterns for a host (see the module doc).
@@ -241,7 +266,7 @@ fn p2_translated_jvm_bypass_agrees_with_curl_for_every_accepted_token() {
                 .expect("a token of a translatable list is translatable");
             for h in &hosts {
                 assert_eq!(
-                    curl_match(t, h),
+                    expected_jvm(t, h),
                     jvm_match(&one, h),
                     "case {case}: token {t:?} host {h:?} -> nonProxyHosts {one:?}"
                 );
@@ -249,9 +274,9 @@ fn p2_translated_jvm_bypass_agrees_with_curl_for_every_accepted_token() {
             }
         }
         for h in &hosts {
-            let curl = tokens(&value).iter().any(|t| curl_match(t, h));
+            let expected = tokens(&value).iter().any(|t| expected_jvm(t, h));
             assert_eq!(
-                curl,
+                expected,
                 jvm_match(&patterns, h),
                 "case {case}: list {value:?} host {h:?} -> {patterns:?}"
             );
@@ -291,6 +316,10 @@ fn p2_models_match_the_offline_client_observations() {
         ("*.trail.test.", "a.trail.test", false),
         ("UPPER.test", "upper.test", true),
         ("plain.test", "notplain.test", false),
+        ("trail.test", "trail.test.", false),
+        ("*.trail.test", "a.trail.test.", false),
+        ("trail.test.", "trail.test.", true),
+        ("*.trail.test.", "a.trail.test.", true),
     ];
     for (p, h, want) in jvm {
         assert_eq!(jvm_match(&[(*p).to_owned()], h), *want, "jvm {p:?} {h:?}");
@@ -324,4 +353,19 @@ fn p3_java_options_never_drops_an_accepted_token() {
         ok > 500,
         "the generator must reach translatable lists ({ok})"
     );
+}
+
+#[test]
+fn p2_known_gap_is_only_an_undotted_name_token_with_a_dotted_destination() {
+    let one = |t: &str| non_proxy_hosts(&read(t).unwrap()).unwrap();
+    // The gap, as observed offline (curl 8.5.0 bypasses, JDK 21 proxies).
+    assert!(
+        curl_match("plain.test", "plain.test.") && !jvm_match(&one("plain.test"), "plain.test.")
+    );
+    // A dotted token covers both destination spellings (the #113 review regression).
+    for h in ["trail.test", "trail.test.", "a.trail.test", "a.trail.test."] {
+        assert!(jvm_match(&one("trail.test."), h), "{h}");
+    }
+    // IP and wildcard tokens are not part of the gap.
+    assert!(!known_gap("192.0.2.7", "x.") && !known_gap("*", "x.") && !known_gap("::1", "x."));
 }

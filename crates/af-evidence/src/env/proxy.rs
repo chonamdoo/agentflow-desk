@@ -288,11 +288,20 @@ impl Proxies {
                     names.push(entry.to_owned());
                 } else {
                     let name = entry.strip_prefix('.').unwrap_or(entry);
-                    let name = name.strip_suffix('.').unwrap_or(name);
+                    let (name, dotted) = name
+                        .strip_suffix('.')
+                        .map_or((name, false), |bare| (bare, true));
                     if !host(name) {
                         return Err("proxy_jvm_bypass_unsupported");
                     }
                     names.extend([name.to_owned(), format!("*.{name}")]);
+                    // curl also bypasses the dotted destination spelling; a dotted token keeps
+                    // the dotted patterns it had (#113 review). For an undotted token the dotted
+                    // destination stays proxied in the JVM — a pre-existing limit pinned in
+                    // tests/proxy_props.rs (doubling every name would pass the 1023 B bound).
+                    if dotted {
+                        names.extend([format!("{name}."), format!("*.{name}.")]);
+                    }
                 }
             }
             options.push(format!("-Dhttp.nonProxyHosts={}", names.join("|")));
@@ -570,7 +579,7 @@ mod tests {
         );
     }
     #[test]
-    fn a_trailing_dot_name_translates_to_the_name_curl_matches() {
+    fn a_trailing_dot_name_translates_to_both_destination_spellings_curl_matches() {
         let p = Proxies::read(&input(&[
             ("HTTPS_PROXY", "http://proxy.example:3128"),
             ("NO_PROXY", "trail.example.,.lead.example."),
@@ -578,8 +587,9 @@ mod tests {
         .unwrap();
         assert!(
             p.java_options().unwrap().contains(
-                &"-Dhttp.nonProxyHosts=trail.example|*.trail.example|lead.example|*.lead.example"
+                &("-Dhttp.nonProxyHosts=trail.example|*.trail.example|trail.example.|*.trail.example.|"
                     .to_owned()
+                    + "lead.example|*.lead.example|lead.example.|*.lead.example.")
             )
         );
     }
