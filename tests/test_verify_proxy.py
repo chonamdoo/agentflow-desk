@@ -86,6 +86,8 @@ raise SystemExit(0 if ok else 1)
 @pytest.mark.parametrize('settings,detail', [
     ({'HTTPS_PROXY': 'https://proxy.example:443'}, 'proxy_jvm_tls_transport_unsupported'),
     ({**GOOD, 'NO_PROXY': '10.0.0.0/8'}, 'proxy_jvm_bypass_unsupported'),
+    # curl ignores a bracketed IPv6 token; the JVM would bypass it (D3 P2, crates/af-evidence/tests/proxy_props.rs).
+    ({**GOOD, 'NO_PROXY': 'localhost,[::1]'}, 'proxy_jvm_bypass_unsupported'),
 ])
 def test_unsupported_jvm_proxy_is_environment_unavailable(af_bin: Path, tmp_path: Path, settings: dict, detail: str):
     jdk = fake_jdk(tmp_path / 'jdk')
