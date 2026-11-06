@@ -313,11 +313,14 @@ def _done_run(af_bin: Path, tmp: Path, host: str) -> tuple[bh.Repo, dict]:
 def test_ld_c18_claude_and_generic_runs_reach_done_with_one_projection(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §32.x C18·C08·multi r1 §4.1 (c)·K1 (a) 판정 동등성: 같은 시나리오를 Claude·Codex·OMP(hook 발화·spool)와 generic(`--hosts none`, hook 0)으로 돌리면 모두 `done`에 닿고 투영 schema 1이 같다."""
     projections = {}
-    for host in ("claude", "codex", "omp", "generic"):
-        rp, body = _done_run(af_bin, tmp_path / host, host)
+    for i, host in enumerate(("claude", "codex", "omp", "generic")):
+        # Equal-length roots: render pointers name absolute run-dir paths (§34 r1 8, #111 P3),
+        # so `render.emitted` byte counts follow the root's length, not the host.
+        root = tmp_path / f"host{i}"
+        rp, body = _done_run(af_bin, root, host)
         records = vh.records(rp, body)
         rows = cl.replay_rows(rp.binary, rp.leader, rp.home, body["run"])
-        projections[host] = cl.projection(records, rows, root=tmp_path / host, run=body["run"],
+        projections[host] = cl.projection(records, rows, root=root, run=body["run"],
                                           run_dir=lf.run_dir(rp.common, body["run"]), ws=sh.ws_of(body))
         if host != "generic":
             # The hooks really ran (bind, then spool); 1a never collects the spool into the

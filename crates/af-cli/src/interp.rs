@@ -960,16 +960,29 @@ type Excerpt = render::HandoffExcerpt;
 
 /// The latest valid handoff from its run-dir snapshot: `(attempt,
 /// objective, [(label, text)])` — remaining criteria and accepted decisions.
-fn handoff_excerpt(records: &[Record], dir: &RunDir) -> Option<Excerpt> {
+/// A snapshot that is gone or broke its digest is `(attempt, why)` (#111 P4):
+/// named in S5, never silently dropped and never carried.
+fn handoff_excerpt(
+    records: &[Record],
+    dir: &RunDir,
+) -> Option<Result<Excerpt, (u64, &'static str)>> {
     let (attempt, digest) = records.iter().rev().find_map(|r| match &r.payload {
         Payload::HandoffWritten(h) if h.valid => Some((r.attempt?, h.sha256.clone())),
         _ => None,
     })?;
-    let bytes = dir.read_in("handoff", &format!("{digest}.json")).ok()??;
+    let bytes = match dir.read_in("handoff", &format!("{digest}.json")) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Some(Err((attempt, "missing"))),
+        Err(_) => return Some(Err((attempt, "unreadable"))),
+    };
     if sha256_hex(&bytes) != digest {
-        return None;
+        return Some(Err((attempt, "changed")));
     }
-    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(handoff_lines(attempt, &bytes).ok_or((attempt, "unreadable")))
+}
+
+fn handoff_lines(attempt: u64, bytes: &[u8]) -> Option<Excerpt> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
     let objective = value["objective"].as_str()?.to_owned();
     let mut lines = Vec::new();
     for item in value["remaining_criteria"].as_array().into_iter().flatten() {
@@ -1327,20 +1340,6 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
             }),
         })
         .collect();
-    let plan = state.records().iter().rev().find_map(|r| match &r.payload {
-        Payload::PlanValidated(p) => Some(p.rev),
-        _ => None,
-    });
-    let mut files = Vec::new();
-    if let Some(rev) = plan
-        && let Ok(Some(bytes)) = dir.read_in("plan", &format!("{rev}.json"))
-    {
-        files.push((
-            format!("runs/{run}/plan/{rev}.json"),
-            sha256_hex(&bytes),
-            Some(bytes.len() as u64),
-        ));
-    }
     let inputs = Inputs {
         run,
         prompt: match (&prompt_ref, &prompt) {
@@ -1349,7 +1348,8 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
         },
         skills,
         gates: crate::verify::gate_lines(dir, state.records()),
-        files,
+        files: Vec::new(),
+        plan: plan_copy(state.records(), dir, root),
         handoff: handoff_excerpt(state.records(), dir),
         delivery: "offered",
         copy_dir: &copy_dir(root),
@@ -1357,6 +1357,61 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
         receipts: verify_receipts(dir, state),
     };
     render::render(state, &inputs)
+}
+
+/// #111 P3: the latest validated plan read from `runs/<run>/plan/<rev>.json`
+/// against the digest its `plan.proposed` recorded (the record right before
+/// that `plan.validated`), with the write_scope verify enforces. `None`: no
+/// plan validated yet.
+fn plan_copy(records: &[Record], dir: &RunDir, root: &Path) -> Option<render::PlanInput> {
+    let at = records
+        .iter()
+        .rposition(|r| matches!(r.payload, Payload::PlanValidated(_)))?;
+    let Payload::PlanValidated(validated) = &records[at].payload else {
+        return None;
+    };
+    let rev = validated.rev;
+    let digest = records[..at].iter().rev().find_map(|r| match &r.payload {
+        Payload::PlanProposed(p) => Some(p.plan_digest.clone()),
+        _ => None,
+    });
+    let Some(digest) = digest else {
+        return Some(Err((rev, "missing")));
+    };
+    let bytes = match dir.read_in("plan", &format!("{rev}.json")) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return Some(Err((rev, "missing"))),
+        Err(_) => return Some(Err((rev, "unreadable"))),
+    };
+    if sha256_hex(&bytes) != digest {
+        return Some(Err((rev, "changed")));
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Some(Err((rev, "unreadable")));
+    };
+    // What verify enforces (`verify.rs` write_scope check): the union of every
+    // task's entries — the execution task is not bound to a plan task.
+    let mut scope: Vec<String> = Vec::new();
+    for task in value["tasks"].as_array().into_iter().flatten() {
+        for entry in task["write_scope"].as_array().into_iter().flatten() {
+            if let Some(entry) = entry.as_str()
+                && !scope.iter().any(|seen| seen == entry)
+            {
+                scope.push(entry.to_owned());
+            }
+        }
+    }
+    let path = std::fs::canonicalize(root)
+        .unwrap_or_else(|_| root.to_path_buf())
+        .join("plan")
+        .join(format!("{rev}.json"));
+    Some(Ok(render::PlanCopy {
+        rev,
+        path: path.to_string_lossy().into_owned(),
+        sha256: digest,
+        bytes: bytes.len() as u64,
+        scope,
+    }))
 }
 
 fn render_name(invocation: &str, attempt: Option<u64>) -> String {
