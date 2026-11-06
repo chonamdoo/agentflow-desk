@@ -592,12 +592,12 @@ def _plan_work(af_bin: Path, tmp_path: Path):
 
 
 def test_work_render_inlines_the_current_tasks_write_scope_and_pins_the_plan_pointer(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — #111 P3: worker의 boundary hook은 `runs/<run>/render`만 읽게 하므로 plan 파일 포인터는 작업자가 열 수 없다. 현재 task의 write_scope를 S2에 tagged data 블록으로 싣고, S4 포인터는 절대 경로 + ledger `plan.proposed.plan_digest`로 고정한다."""
+    """원장 해당 없음 — #111 P3: worker의 boundary hook은 `runs/<run>/render`만 읽게 하므로 plan 파일 포인터는 작업자가 열 수 없다. verify가 강제하는 write_scope(모든 task의 합집합)를 S2에 tagged data 블록으로 싣고, S4 포인터는 절대 경로 + ledger `plan.proposed.plan_digest`로 고정한다."""
     rp, run, _ = _plan_work(af_bin, tmp_path)
     text = _render_task(rp, run)
     _, suffix = _layers(text)
     s2 = suffix.split("## This invocation", 1)[1].split("\n## ", 1)[0]
-    assert '<plan-task id="t1" source="agent" rev="1">' in s2, s2
+    assert '<plan-scope rev="1" source="agent">' in s2, s2
     assert "write_scope: src/**\n" in s2 and "write_scope: tests/test_flag.py\n" in s2, s2
     assert "see the plan file below" not in s2
     digest = sh.of_type(rp, run, "plan.proposed")[-1]["payload"]["plan_digest"]
@@ -605,6 +605,22 @@ def test_work_render_inlines_the_current_tasks_write_scope_and_pins_the_plan_poi
     assert hashlib.sha256(plan_file.read_bytes()).hexdigest() == digest
     files = suffix.split("\n## Files\n", 1)[1].split("\n## ", 1)[0]
     assert f"- {plan_file} sha256 {digest} bytes {plan_file.stat().st_size} (plan rev 1)\n" in files, files
+
+
+def test_the_rendered_write_scope_is_the_one_verify_enforces_for_any_task_ids(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — #111 P3 리뷰(#114): 실행 task는 `start`의 상수 `t1`이고 plan task와 결속되지 않으며, verify는 모든 plan task write_scope의 합집합으로 검사한다. 그래서 render는 task id와 무관하게 그 합집합을 plan 순서·중복 없이 싣는다."""
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    # core-stage1 pins max_tasks 1, so one task whose id is not the execution task's `t1`;
+    # the union over several tasks is the same code path (interp.rs plan_copy).
+    plan = {"schema": 1, "spec_rev": 1, "tasks": [
+        {"task_id": "implement", "title": "code", "criteria": ["S1"],
+         "write_scope": ["src/**", "shared.cfg", "docs/**", "shared.cfg"]}]}
+    sh.to_work(rp, run, plan, ws=ws)
+    s2 = _render_task(rp, run).split("## This invocation", 1)[1].split("\n## ", 1)[0]
+    block = s2.split('<plan-scope rev="1" source="agent">\n', 1)[1].split("</plan-scope>", 1)[0]
+    assert block == "write_scope: src/**\nwrite_scope: shared.cfg\nwrite_scope: docs/**\n", s2
 
 
 @pytest.mark.parametrize("damage,why", [("changed", "changed"), ("missing", "missing")])
@@ -626,7 +642,7 @@ def test_a_plan_copy_that_breaks_its_ledger_digest_is_named_unavailable_not_carr
     assert sh.report(sh.cont(rp, run))["decision"] == {"decision": "render"}
     text = _render_task(rp, run)
     assert f"write_scope: plan rev 1 unavailable ({why})\n" in text, text
-    assert "../../etc" not in text and "<plan-task id=" not in text and str(plan_file) not in text
+    assert "../../etc" not in text and "<plan-scope rev=" not in text and str(plan_file) not in text
 
 
 @pytest.mark.parametrize("damage,why", [("changed", "changed"), ("missing", "missing")])

@@ -1361,8 +1361,8 @@ pub fn render_now(dir: &RunDir, run: &str, state: &State, root: &Path) -> Option
 
 /// #111 P3: the latest validated plan read from `runs/<run>/plan/<rev>.json`
 /// against the digest its `plan.proposed` recorded (the record right before
-/// that `plan.validated`), with the current attempt's task. `None`: no plan
-/// validated yet.
+/// that `plan.validated`), with the write_scope verify enforces. `None`: no
+/// plan validated yet.
 fn plan_copy(records: &[Record], dir: &RunDir, root: &Path) -> Option<render::PlanInput> {
     let at = records
         .iter()
@@ -1389,22 +1389,18 @@ fn plan_copy(records: &[Record], dir: &RunDir, root: &Path) -> Option<render::Pl
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
         return Some(Err((rev, "unreadable")));
     };
-    let current = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::AttemptReserved(a) => Some(a.task.clone()),
-        _ => None,
-    });
-    let task = current.and_then(|id| {
-        let task = value["tasks"]
-            .as_array()?
-            .iter()
-            .find(|t| t["task_id"].as_str() == Some(id.as_str()))?;
-        let scope = task["write_scope"]
-            .as_array()?
-            .iter()
-            .filter_map(|w| w.as_str().map(str::to_owned))
-            .collect();
-        Some((id, scope))
-    });
+    // What verify enforces (`verify.rs` write_scope check): the union of every
+    // task's entries — the execution task is not bound to a plan task.
+    let mut scope: Vec<String> = Vec::new();
+    for task in value["tasks"].as_array().into_iter().flatten() {
+        for entry in task["write_scope"].as_array().into_iter().flatten() {
+            if let Some(entry) = entry.as_str()
+                && !scope.iter().any(|seen| seen == entry)
+            {
+                scope.push(entry.to_owned());
+            }
+        }
+    }
     let path = std::fs::canonicalize(root)
         .unwrap_or_else(|_| root.to_path_buf())
         .join("plan")
@@ -1414,7 +1410,7 @@ fn plan_copy(records: &[Record], dir: &RunDir, root: &Path) -> Option<render::Pl
         path: path.to_string_lossy().into_owned(),
         sha256: digest,
         bytes: bytes.len() as u64,
-        task,
+        scope,
     }))
 }
 
