@@ -274,21 +274,34 @@ impl Proxies {
         }
         if let Some(bypass) = &self.bypass {
             let mut names = Vec::new();
+            // Each token keeps the meaning curl gives it (D3 P2, tests/proxy_props.rs): a
+            // bracketed IPv6 token matches nothing in curl but would bypass in the JVM, so it
+            // is not translatable; a name's trailing dot is dropped (curl ignores it, the JVM
+            // pattern would not match the bare name).
             for entry in bypass.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                let ip = entry
-                    .strip_prefix('[')
-                    .and_then(|s| s.strip_suffix(']'))
-                    .unwrap_or(entry);
-                if ip.parse::<std::net::Ipv6Addr>().is_ok() {
-                    names.push(format!("[{ip}]"));
-                } else if entry == "*" || ip.parse::<std::net::Ipv4Addr>().is_ok() {
+                if entry.starts_with('[') {
+                    return Err("proxy_jvm_bypass_unsupported");
+                }
+                if entry.parse::<std::net::Ipv6Addr>().is_ok() {
+                    names.push(format!("[{entry}]"));
+                } else if entry == "*" || entry.parse::<std::net::Ipv4Addr>().is_ok() {
                     names.push(entry.to_owned());
                 } else {
                     let name = entry.strip_prefix('.').unwrap_or(entry);
+                    let (name, dotted) = name
+                        .strip_suffix('.')
+                        .map_or((name, false), |bare| (bare, true));
                     if !host(name) {
                         return Err("proxy_jvm_bypass_unsupported");
                     }
                     names.extend([name.to_owned(), format!("*.{name}")]);
+                    // curl also bypasses the dotted destination spelling; a dotted token keeps
+                    // the dotted patterns it had (#113 review). For an undotted token the dotted
+                    // destination stays proxied in the JVM — a pre-existing limit pinned in
+                    // tests/proxy_props.rs (doubling every name would pass the 1023 B bound).
+                    if dotted {
+                        names.extend([format!("{name}."), format!("*.{name}.")]);
+                    }
                 }
             }
             options.push(format!("-Dhttp.nonProxyHosts={}", names.join("|")));
@@ -378,7 +391,7 @@ mod tests {
         let p = Proxies::read(&input(&[
             ("https_proxy", "http://proxy.example:3128/"),
             ("HTTP_PROXY", "http://[::1]"),
-            ("NO_PROXY", "localhost,.example.org,127.0.0.1,[::1]"),
+            ("NO_PROXY", "localhost,.example.org,127.0.0.1,::1"),
         ]))
         .unwrap();
         assert!(
@@ -536,19 +549,49 @@ mod tests {
         }
     }
     #[test]
-    fn bare_and_bracketed_ipv6_use_the_same_java_selector_pattern() {
-        for value in ["2001:db8::1", "[2001:db8::1]"] {
-            let p = Proxies::read(&input(&[
+    fn bare_ipv6_uses_the_bracketed_java_selector_and_a_bracketed_token_is_unsupported() {
+        // curl matches a bare IPv6 token against the host and ignores a bracketed one, while the
+        // JVM would honour both: only the bare form keeps its meaning (D3 P2, tests/proxy_props.rs).
+        let read = |value| {
+            Proxies::read(&input(&[
                 ("HTTPS_PROXY", "http://proxy.example:3128"),
                 ("NO_PROXY", value),
             ]))
-            .unwrap();
-            assert!(
-                p.java_options()
-                    .unwrap()
-                    .contains(&"-Dhttp.nonProxyHosts=[2001:db8::1]".to_owned())
+            .unwrap()
+        };
+        assert!(
+            read("2001:db8::1")
+                .java_options()
+                .unwrap()
+                .contains(&"-Dhttp.nonProxyHosts=[2001:db8::1]".to_owned())
+        );
+        for value in ["[2001:db8::1]", "a.example,[::1]"] {
+            assert_eq!(
+                read(value).java_options().err(),
+                Some("proxy_jvm_bypass_unsupported")
             );
         }
+        assert!(
+            read("[::1]")
+                .env()
+                .iter()
+                .any(|(k, v)| k == "NO_PROXY" && v == "[::1]")
+        );
+    }
+    #[test]
+    fn a_trailing_dot_name_translates_to_both_destination_spellings_curl_matches() {
+        let p = Proxies::read(&input(&[
+            ("HTTPS_PROXY", "http://proxy.example:3128"),
+            ("NO_PROXY", "trail.example.,.lead.example."),
+        ]))
+        .unwrap();
+        assert!(
+            p.java_options().unwrap().contains(
+                &("-Dhttp.nonProxyHosts=trail.example|*.trail.example|trail.example.|*.trail.example.|"
+                    .to_owned()
+                    + "lead.example|*.lead.example|lead.example.|*.lead.example.")
+            )
+        );
     }
     #[test]
     fn diagnostic_scrub_covers_normalized_urls_overlap_and_property_forms() {
