@@ -99,8 +99,10 @@ def test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task(af_bin
         [launch] = rh.launches(rp, provider)
         keys = set(launch["env_keys"])
         assert not keys & {"AF_ATTEMPT_TOKEN", "AGENT_FLOW_STATE_ROOT", "AF_REVIEWER_CANARY"}, (provider, keys)
+        # The property is that the worker render never reaches the reviewer.
+        # Its exit code is not: without a token `af render` still answers (rc 0, no task text), and
+        # whether the reviewer can exec `af` at all is the read set's business (#111 P1).
         assert launch["exec"].get("marker") is not True, (provider, launch["exec"])
-        assert launch["exec"]["rc"] != 0, (provider, launch["exec"])
 
 
 def test_reviewer_cannot_read_controller_files_beside_its_own_review_paths(af_bin: Path, tmp_path: Path):
