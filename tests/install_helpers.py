@@ -86,7 +86,9 @@ def run(binary: Path, *args: str, cwd: Path, home: Path, extra_env: dict | None 
         input=stdin,
         capture_output=True,
         text=True,
-        timeout=timeout,
+        # A slow host (an emulated VM guest) may scale every command bound;
+        # the default is the bound as written.
+        timeout=timeout * float(os.environ.get("AF_TEST_TIMEOUT_SCALE", "1")),
         check=False,
     )
 
