@@ -1,0 +1,44 @@
+== 6.5.0-45-generic nproc=4
+f20a14be940ec1ada0e2033d85b414a74148326ef4a8431cc34ff465ac938e4a  /opt/af-c2/af-g-FIX
+
+real	0m5.474s
+user	0m2.248s
+sys	0m0.892s
+repo-ok
+install rc=0 secs=582
+installed agent-flow 2.0.0-alpha.0 into /tmp/ip.E1N2/r (generation 1)
+wrote: .agent-flow/profiles/generic.yaml
+wrote: .agent-flow/skills/agent-flow/SKILL.md
+wrote: .agent-flow/skills/agent-flow/manifest.yaml
+wrote: .agent-flow/templates/_shared/review/correctness.md
+271   02:18:50.542763 <... clone3 resumed>) = 276
+276   02:18:50.544518 <... execve resumed>) = 0
+271   02:18:50.552419 fcntl(6, F_GETFD) = 0x1 (flags FD_CLOEXEC)
+276   02:18:50.556829 openat(AT_FDCWD, "/etc/ld.so.cache", O_RDONLY|O_CLOEXEC) = 3
+276   02:18:50.563909 openat(AT_FDCWD, "/lib/x86_64-linux-gnu/libpcre2-8.so.0", O_RDONLY|O_CLOEXEC) = 3
+276   02:18:50.580398 openat(AT_FDCWD, "/lib/x86_64-linux-gnu/libz.so.1", O_RDONLY|O_CLOEXEC) = 3
+276   02:18:50.590827 openat(AT_FDCWD, "/lib/x86_64-linux-gnu/libc.so.6", O_RDONLY|O_CLOEXEC) = 3
+276   02:18:50.633467 openat(AT_FDCWD, "/dev/null", O_RDWR) = 3
+276   02:18:50.652592 openat(AT_FDCWD, "/tmp/ip.E1N2/r/.git/agent-flow/gitconfig", O_RDONLY) = 3
+276   02:18:50.670812 openat(AT_FDCWD, "/tmp/ip.E1N2/r/.git/HEAD", O_RDONLY) = 3
+276   02:18:50.678658 openat(AT_FDCWD, ".git/config", O_RDONLY) = 3
+276   02:18:50.688985 openat(AT_FDCWD, "/tmp/ip.E1N2/r/.git/agent-flow/gitconfig", O_RDONLY) = 3
+276   02:18:50.693964 openat(AT_FDCWD, ".git/config", O_RDONLY) = 3
+276   02:18:50.702207 openat(AT_FDCWD, "/tmp/ip.E1N2/r/.git/agent-flow/gitconfig", O_RDONLY) = 3
+276   02:18:50.707304 openat(AT_FDCWD, ".git/config", O_RDONLY) = 3
+276   02:18:50.719134 openat(AT_FDCWD, ".git/info/exclude", O_RDONLY) = 3
+276   02:18:50.732806 openat(AT_FDCWD, ".gitignore", O_RDONLY|O_NOFOLLOW) = -1 ENOENT (No such file or directory)
+276   02:18:50.739137 openat(AT_FDCWD, ".agent-flow/.gitignore", O_RDONLY|O_NOFOLLOW) = -1 ENOENT (No such file or directory)
+276   02:18:50.759946 openat(AT_FDCWD, ".agent-flow/compositions/.gitignore", O_RDONLY|O_NOFOLLOW) = -1 ENOENT (No such file or directory)
+276   02:18:50.768768 openat(AT_FDCWD, ".agent-flow/node-types/.gitignore", O_RDONLY|O_NOFOLLOW) = -1 ENOENT (No such file or directory)
+276   02:18:50.773060 openat(AT_FDCWD, ".agent-flow/project-skills/.gitignore", O_RDONLY|O_NOFOLLOW) = -1 ENOENT (No such file or directory)
+276   02:18:50.775526 openat(AT_FDCWD, ".agent-flow/project-skills/x/.gitignore", O_RDONLY|O_NOFOLLOW) = -1 ENOENT (No such file or directory)
+276   02:18:50.782905 exit_group(0)     = ?
+276   02:18:50.788343 +++ exited with 0 +++
+271   02:18:50.790552 --- SIGCHLD {si_signo=SIGCHLD, si_code=CLD_EXITED, si_pid=276, si_uid=30033, si_status=0, si_utime=4 /* 0.04 s */, si_stime=7 /* 0.07 s */} ---
+271   02:18:50.793369 wait4(276, [{WIFEXITED(s) && WEXITSTATUS(s) == 0}], 0, NULL) = 276
+271   02:18:50.818132 fcntl(4, F_GETFD) = 0x1 (flags FD_CLOEXEC)
+271   02:18:50.820633 fcntl(3, F_GETFD) = 0x1 (flags FD_CLOEXEC)
+271   02:18:50.879234 exit_group(0)     = ?
+271   02:18:50.887966 +++ exited with 0 +++
+529

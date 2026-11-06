@@ -1,0 +1,340 @@
+FFFFFE                                                                   [100%]
+==================================== ERRORS ====================================
+_ ERROR at setup of test_landlock_profile_is_allow_list_and_denies_outside_paths _
+
+af_bin = PosixPath('/opt/af-c2/af-g-FIX')
+tmp_path = PosixPath('/tmp/gvm.qj1G/pt/test_landlock_profile_is_allow0')
+
+    @pytest.fixture
+    def layout(af_bin: Path, tmp_path: Path) -> Layout:
+>       return installed_layout(af_bin, tmp_path)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_sandbox.py:28: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/sandbox_helpers.py:70: in installed_layout
+    ih.install_repo(af_bin, root)
+tests/install_helpers.py:41: in install_repo
+    result = subprocess.run([str(af_bin), "install", "--ci", *args], cwd=repo,
+/usr/lib/python3.13/subprocess.py:557: in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:1223: in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:2156: in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <Popen: returncode: -9 args: ['/opt/af-c2/af-g-FIX', 'install', '--ci']>
+endtime = 422.143853738, orig_timeout = 60, stdout_seq = [], stderr_seq = []
+skip_check_and_raise = False
+
+    def _check_timeout(self, endtime, orig_timeout, stdout_seq, stderr_seq,
+                       skip_check_and_raise=False):
+        """Convenience for checking if a timeout has expired."""
+        if endtime is None:
+            return
+        if skip_check_and_raise or _time() > endtime:
+>           raise TimeoutExpired(
+                    self.args, orig_timeout,
+                    output=b''.join(stdout_seq) if stdout_seq else None,
+                    stderr=b''.join(stderr_seq) if stderr_seq else None)
+E           subprocess.TimeoutExpired: Command '['/opt/af-c2/af-g-FIX', 'install', '--ci']' timed out after 60 seconds
+
+/usr/lib/python3.13/subprocess.py:1270: TimeoutExpired
+=================================== FAILURES ===================================
+_ test_reviewer_cannot_read_run_state_logins_or_the_supervisor_outside_its_paths _
+
+af_bin = PosixPath('/opt/af-c2/af-g-FIX')
+tmp_path = PosixPath('/tmp/gvm.qj1G/pt/test_reviewer_cannot_read_run_0')
+
+    def test_reviewer_cannot_read_run_state_logins_or_the_supervisor_outside_its_paths(af_bin: Path, tmp_path: Path):
+        """#111 P1 RED/GREEN — reviewer 자리의 프로세스는 run 디렉터리 ledger, 작업 worktree의 handoff.json,
+        제어기 HOME의 Codex 로그인(reviewer 사본의 원본), 감독자(`continue`)의 /proc/<pid>/environ을 읽지 못한다(EACCES).
+        열거 읽기 목록 밖이기 때문이다 — 차단 목록이 아니다. reviewer는 그래도 verdict를 낸다.
+        (/proc/<pid>/environ은 `/` 읽기 profile에서도 EACCES였다: Landlock이 domain 밖 프로세스에 대한 ptrace
+        접근을 막는다 — 여기서는 그 성질이 `/proc/self`만 여는 profile에서도 유지됨을 고정한다.)"""
+>       rp, body = _setup(af_bin, tmp_path)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_reviewer_reads.py:66: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/test_reviewer_reads.py:36: in _setup
+    rp, body, _ = rh.setup(af_bin, tmp_path, spec="# SPEC\n\n" + rh.SECRET_REQUIREMENT)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/review_helpers.py:249: in setup
+    rp = sh.setup(af_bin, tmp_path, files=files, install_args=install_args(paths))
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/start_helpers.py:54: in setup
+    ih.ok_install(af_bin, leader, home, *install_args)
+tests/install_helpers.py:100: in ok_install
+    result = install(af_bin, leader, home, *args, **kw)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/install_helpers.py:96: in install
+    return run(af_bin, "install", *args, cwd=cwd or leader, home=home, **kw)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/install_helpers.py:81: in run
+    return subprocess.run(
+/usr/lib/python3.13/subprocess.py:557: in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:1223: in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:2156: in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <Popen: returncode: -9 args: ['/opt/af-c2/af-g-FIX', 'install', '--toolchain...>
+endtime = 107.81789964800001, orig_timeout = 60, stdout_seq = []
+stderr_seq = [], skip_check_and_raise = False
+
+    def _check_timeout(self, endtime, orig_timeout, stdout_seq, stderr_seq,
+                       skip_check_and_raise=False):
+        """Convenience for checking if a timeout has expired."""
+        if endtime is None:
+            return
+        if skip_check_and_raise or _time() > endtime:
+>           raise TimeoutExpired(
+                    self.args, orig_timeout,
+                    output=b''.join(stdout_seq) if stdout_seq else None,
+                    stderr=b''.join(stderr_seq) if stderr_seq else None)
+E           subprocess.TimeoutExpired: Command '['/opt/af-c2/af-g-FIX', 'install', '--toolchain', 'claude=/tmp/gvm.qj1G/pt/test_reviewer_cannot_read_run_0/fixture-bin/claude', '--toolchain', 'codex=/tmp/gvm.qj1G/pt/test_reviewer_cannot_read_run_0/fixture-bin/codex']' timed out after 60 seconds
+
+/usr/lib/python3.13/subprocess.py:1270: TimeoutExpired
+____ test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task _____
+
+af_bin = PosixPath('/opt/af-c2/af-g-FIX')
+tmp_path = PosixPath('/tmp/gvm.qj1G/pt/test_reviewer_environment_is_e0')
+
+    def test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task(af_bin: Path, tmp_path: Path):
+        """#111 P2 RED/GREEN — `continue`가 AF_ATTEMPT_TOKEN·AGENT_FLOW_STATE_ROOT를 가진 채 돌아도
+        reviewer 환경에는 둘 다 없고(명시 env 목록, inherit_env=false), reviewer 자리에서
+        `af render --task t1`은 worker 과제 render(요구문 본문)를 받지 못한다."""
+>       rp, body = _setup(af_bin, tmp_path)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_reviewer_reads.py:85: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/test_reviewer_reads.py:36: in _setup
+    rp, body, _ = rh.setup(af_bin, tmp_path, spec="# SPEC\n\n" + rh.SECRET_REQUIREMENT)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/review_helpers.py:249: in setup
+    rp = sh.setup(af_bin, tmp_path, files=files, install_args=install_args(paths))
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/start_helpers.py:54: in setup
+    ih.ok_install(af_bin, leader, home, *install_args)
+tests/install_helpers.py:100: in ok_install
+    result = install(af_bin, leader, home, *args, **kw)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/install_helpers.py:96: in install
+    return run(af_bin, "install", *args, cwd=cwd or leader, home=home, **kw)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/install_helpers.py:81: in run
+    return subprocess.run(
+/usr/lib/python3.13/subprocess.py:557: in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:1223: in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:2156: in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <Popen: returncode: -9 args: ['/opt/af-c2/af-g-FIX', 'install', '--toolchain...>
+endtime = 172.495624888, orig_timeout = 60, stdout_seq = [], stderr_seq = []
+skip_check_and_raise = False
+
+    def _check_timeout(self, endtime, orig_timeout, stdout_seq, stderr_seq,
+                       skip_check_and_raise=False):
+        """Convenience for checking if a timeout has expired."""
+        if endtime is None:
+            return
+        if skip_check_and_raise or _time() > endtime:
+>           raise TimeoutExpired(
+                    self.args, orig_timeout,
+                    output=b''.join(stdout_seq) if stdout_seq else None,
+                    stderr=b''.join(stderr_seq) if stderr_seq else None)
+E           subprocess.TimeoutExpired: Command '['/opt/af-c2/af-g-FIX', 'install', '--toolchain', 'claude=/tmp/gvm.qj1G/pt/test_reviewer_environment_is_e0/fixture-bin/claude', '--toolchain', 'codex=/tmp/gvm.qj1G/pt/test_reviewer_environment_is_e0/fixture-bin/codex']' timed out after 60 seconds
+
+/usr/lib/python3.13/subprocess.py:1270: TimeoutExpired
+____ test_reviewer_cannot_read_controller_files_beside_its_own_review_paths ____
+
+af_bin = PosixPath('/opt/af-c2/af-g-FIX')
+tmp_path = PosixPath('/tmp/gvm.qj1G/pt/test_reviewer_cannot_read_cont0')
+
+    def test_reviewer_cannot_read_controller_files_beside_its_own_review_paths(af_bin: Path, tmp_path: Path):
+        """#111 P1 — reviewer는 자기 `review-<n>` 안에서도 자기에게 건넨 경로만 읽는다: `review-<n>` 자체와
+        제어기의 `ctl/`(reviewer pid 기록) 목록, 먼저 돈 다른 reviewer의 provider 상태 home은 EACCES다(디렉터리째 허용 아님)."""
+>       rp, body = _setup(af_bin, tmp_path)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_reviewer_reads.py:111: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/test_reviewer_reads.py:36: in _setup
+    rp, body, _ = rh.setup(af_bin, tmp_path, spec="# SPEC\n\n" + rh.SECRET_REQUIREMENT)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/review_helpers.py:249: in setup
+    rp = sh.setup(af_bin, tmp_path, files=files, install_args=install_args(paths))
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/start_helpers.py:54: in setup
+    ih.ok_install(af_bin, leader, home, *install_args)
+tests/install_helpers.py:100: in ok_install
+    result = install(af_bin, leader, home, *args, **kw)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/install_helpers.py:96: in install
+    return run(af_bin, "install", *args, cwd=cwd or leader, home=home, **kw)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/install_helpers.py:81: in run
+    return subprocess.run(
+/usr/lib/python3.13/subprocess.py:557: in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:1223: in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:2156: in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <Popen: returncode: -9 args: ['/opt/af-c2/af-g-FIX', 'install', '--toolchain...>
+endtime = 235.321122528, orig_timeout = 60, stdout_seq = [], stderr_seq = []
+skip_check_and_raise = False
+
+    def _check_timeout(self, endtime, orig_timeout, stdout_seq, stderr_seq,
+                       skip_check_and_raise=False):
+        """Convenience for checking if a timeout has expired."""
+        if endtime is None:
+            return
+        if skip_check_and_raise or _time() > endtime:
+>           raise TimeoutExpired(
+                    self.args, orig_timeout,
+                    output=b''.join(stdout_seq) if stdout_seq else None,
+                    stderr=b''.join(stderr_seq) if stderr_seq else None)
+E           subprocess.TimeoutExpired: Command '['/opt/af-c2/af-g-FIX', 'install', '--toolchain', 'claude=/tmp/gvm.qj1G/pt/test_reviewer_cannot_read_cont0/fixture-bin/claude', '--toolchain', 'codex=/tmp/gvm.qj1G/pt/test_reviewer_cannot_read_cont0/fixture-bin/codex']' timed out after 60 seconds
+
+/usr/lib/python3.13/subprocess.py:1270: TimeoutExpired
+_________________ test_reviewer_has_no_shared_memory_directory _________________
+
+af_bin = PosixPath('/opt/af-c2/af-g-FIX')
+tmp_path = PosixPath('/tmp/gvm.qj1G/pt/test_reviewer_has_no_shared_me0')
+
+    def test_reviewer_has_no_shared_memory_directory(af_bin: Path, tmp_path: Path):
+        """#111 P1 — reviewer profile에는 `/dev/shm`이 없다: 다른 프로세스가 둔 canary를 읽지 못하고(EACCES)
+        거기에 쓰지도 못한다. 장치 파일(/dev/null 등)은 그대로다."""
+>       rp, body = _setup(af_bin, tmp_path)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_reviewer_reads.py:134: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/test_reviewer_reads.py:36: in _setup
+    rp, body, _ = rh.setup(af_bin, tmp_path, spec="# SPEC\n\n" + rh.SECRET_REQUIREMENT)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/review_helpers.py:249: in setup
+    rp = sh.setup(af_bin, tmp_path, files=files, install_args=install_args(paths))
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/start_helpers.py:54: in setup
+    ih.ok_install(af_bin, leader, home, *install_args)
+tests/install_helpers.py:100: in ok_install
+    result = install(af_bin, leader, home, *args, **kw)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/install_helpers.py:96: in install
+    return run(af_bin, "install", *args, cwd=cwd or leader, home=home, **kw)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/install_helpers.py:81: in run
+    return subprocess.run(
+/usr/lib/python3.13/subprocess.py:557: in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:1223: in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:2156: in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <Popen: returncode: -9 args: ['/opt/af-c2/af-g-FIX', 'install', '--toolchain...>
+endtime = 297.987625638, orig_timeout = 60, stdout_seq = [], stderr_seq = []
+skip_check_and_raise = False
+
+    def _check_timeout(self, endtime, orig_timeout, stdout_seq, stderr_seq,
+                       skip_check_and_raise=False):
+        """Convenience for checking if a timeout has expired."""
+        if endtime is None:
+            return
+        if skip_check_and_raise or _time() > endtime:
+>           raise TimeoutExpired(
+                    self.args, orig_timeout,
+                    output=b''.join(stdout_seq) if stdout_seq else None,
+                    stderr=b''.join(stderr_seq) if stderr_seq else None)
+E           subprocess.TimeoutExpired: Command '['/opt/af-c2/af-g-FIX', 'install', '--toolchain', 'claude=/tmp/gvm.qj1G/pt/test_reviewer_has_no_shared_me0/fixture-bin/claude', '--toolchain', 'codex=/tmp/gvm.qj1G/pt/test_reviewer_has_no_shared_me0/fixture-bin/codex']' timed out after 60 seconds
+
+/usr/lib/python3.13/subprocess.py:1270: TimeoutExpired
+_ test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name _
+
+af_bin = PosixPath('/opt/af-c2/af-g-FIX')
+tmp_path = PosixPath('/tmp/gvm.qj1G/pt/test_reviewer_gets_its_own_aut0')
+
+    def test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name(
+            af_bin: Path, tmp_path: Path):
+        """#111 P1 — 명시 env 목록의 양성 쪽: 각 reviewer는 자기 provider의 인증 키만(`launch::auth_env`),
+        검증된 proxy 설정, 그리고 CA 변수를 받는다. CA 변수는 원본 경로가 아니라 제어기가 `review-<n>/ca-<provider>/`에
+        둔 사본을 가리키고 reviewer는 그 사본만 읽는다(원본 디렉터리는 읽기 목록 밖: EACCES)."""
+>       rp, body = _setup(af_bin, tmp_path)
+                   ^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_reviewer_reads.py:156: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+tests/test_reviewer_reads.py:36: in _setup
+    rp, body, _ = rh.setup(af_bin, tmp_path, spec="# SPEC\n\n" + rh.SECRET_REQUIREMENT)
+                  ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/review_helpers.py:249: in setup
+    rp = sh.setup(af_bin, tmp_path, files=files, install_args=install_args(paths))
+         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/start_helpers.py:54: in setup
+    ih.ok_install(af_bin, leader, home, *install_args)
+tests/install_helpers.py:100: in ok_install
+    result = install(af_bin, leader, home, *args, **kw)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/install_helpers.py:96: in install
+    return run(af_bin, "install", *args, cwd=cwd or leader, home=home, **kw)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+tests/install_helpers.py:81: in run
+    return subprocess.run(
+/usr/lib/python3.13/subprocess.py:557: in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:1223: in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+/usr/lib/python3.13/subprocess.py:2156: in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+self = <Popen: returncode: -9 args: ['/opt/af-c2/af-g-FIX', 'install', '--toolchain...>
+endtime = 360.397334728, orig_timeout = 60, stdout_seq = [], stderr_seq = []
+skip_check_and_raise = False
+
+    def _check_timeout(self, endtime, orig_timeout, stdout_seq, stderr_seq,
+                       skip_check_and_raise=False):
+        """Convenience for checking if a timeout has expired."""
+        if endtime is None:
+            return
+        if skip_check_and_raise or _time() > endtime:
+>           raise TimeoutExpired(
+                    self.args, orig_timeout,
+                    output=b''.join(stdout_seq) if stdout_seq else None,
+                    stderr=b''.join(stderr_seq) if stderr_seq else None)
+E           subprocess.TimeoutExpired: Command '['/opt/af-c2/af-g-FIX', 'install', '--toolchain', 'claude=/tmp/gvm.qj1G/pt/test_reviewer_gets_its_own_aut0/fixture-bin/claude', '--toolchain', 'codex=/tmp/gvm.qj1G/pt/test_reviewer_gets_its_own_aut0/fixture-bin/codex']' timed out after 60 seconds
+
+/usr/lib/python3.13/subprocess.py:1270: TimeoutExpired
+=========================== short test summary info ============================
+ERROR tests/test_sandbox.py::test_landlock_profile_is_allow_list_and_denies_outside_paths
+FAILED tests/test_reviewer_reads.py::test_reviewer_cannot_read_run_state_logins_or_the_supervisor_outside_its_paths
+FAILED tests/test_reviewer_reads.py::test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task
+FAILED tests/test_reviewer_reads.py::test_reviewer_cannot_read_controller_files_beside_its_own_review_paths
+FAILED tests/test_reviewer_reads.py::test_reviewer_has_no_shared_memory_directory
+FAILED tests/test_reviewer_reads.py::test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name
+5 failed, 1 error in 379.45s (0:06:19)
