@@ -1,0 +1,9 @@
+rust	fail	4s — see /home/user/g-wt/target/local-ci/e306be7c17d0/rust.log
+cargo-deny	not run	cargo-deny not installed (cargo install cargo-deny --locked --version 0.20.2)
+build-linux-x64	pass	0s
+build-linux-arm64	partial	0s — passed, but not run: --version under qemu (qemu-aarch64-static not installed)
+landlock	pass	0s
+pytest	fail	3084s — see /home/user/g-wt/target/local-ci/e306be7c17d0/pytest.log
+install-smoke	pass	6s
+v1-roundtrip	pass	2s
+install-smoke-npm	pass	3s

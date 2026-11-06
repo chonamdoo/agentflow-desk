@@ -1,0 +1,227 @@
+F.FFF.F..                                                                [100%]
+=================================== FAILURES ===================================
+_ test_reviewer_cannot_read_run_state_logins_or_the_supervisor_outside_its_paths _
+
+af_bin = PosixPath('/opt/af-c2/af-g-M1')
+tmp_path = PosixPath('/home/afnr/g/pt-mut-M1/test_reviewer_cannot_read_run_0')
+
+    def test_reviewer_cannot_read_run_state_logins_or_the_supervisor_outside_its_paths(af_bin: Path, tmp_path: Path):
+        """#111 P1 RED/GREEN — reviewer 자리의 프로세스는 run 디렉터리 ledger, 작업 worktree의 handoff.json,
+        제어기 HOME의 Codex 로그인(reviewer 사본의 원본), 감독자(`continue`)의 /proc/<pid>/environ을 읽지 못한다(EACCES).
+        열거 읽기 목록 밖이기 때문이다 — 차단 목록이 아니다. reviewer는 그래도 verdict를 낸다.
+        (/proc/<pid>/environ은 `/` 읽기 profile에서도 EACCES였다: Landlock이 domain 밖 프로세스에 대한 ptrace
+        접근을 막는다 — 여기서는 그 성질이 `/proc/self`만 여는 profile에서도 유지됨을 고정한다.)"""
+        rp, body = _setup(af_bin, tmp_path)
+        login = sh.write(rp.home / ".codex" / "auth.json", '{"fixture": "%s"}\n' % MARK)
+        ledger = lf.run_dir(rp.common, body["run"]) / "ledger.jsonl"
+        handoff = vh.ws(body) / ".agent-flow-scratch" / "handoff.json"
+        probes = [str(ledger), str(handoff), str(login), "/proc/{ppid}/environ"]
+        sha, result = _review(rp, body, {"*": {"probe": probes, "marker": MARK}},
+                              extra_env={"AF_REVIEWER_CANARY": MARK})
+        # Each canary is there and readable outside the sandbox.
+        for path in (ledger, handoff, login):
+            assert path.is_file() and path.read_bytes(), path
+        _approved(rp, body, result)
+        for provider in rh.PROVIDERS:
+>           assert _probes(rp, provider) == {p: "EACCES" for p in probes}, provider
+E           AssertionError: claude
+E           assert {'/home/afnr/...on': 'EACCES'} == {'/home/afnr/...on': 'EACCES'}
+E             
+E             Omitting 1 identical items, use -vv to show
+E             Differing items:
+E             {'/home/afnr/g/pt-mut-M1/test_reviewer_cannot_read_run_0/home/.local/state/agent-flow/worktrees/01a1ae73-217e-7288-a6d0-db8860d2c125/int-01a1ae73-2f77-7436-89d0-1842d6b71284/.agent-flow-scratch/handoff.json': 'read'} != {'/home/afnr/g/pt-mut-M1/test_reviewer_cannot_read_run_0/home/.local/state/agent-flow/worktrees/01a1ae73-217e-7288-a6d0-db8860d2c125/int-01a1ae73-2f77-7436-89d0-1842d6b71284/.agent-flow-scratch/handoff.json': 'EACCES'}
+E             {'/home/afnr/g/pt-mut-M1/test_reviewer_cannot_read_run_0/leader/.git/agent-flow...
+E             
+E             ...Full output truncated (3 lines hidden), use '-vv' to show
+
+tests/test_reviewer_reads.py:78: AssertionError
+____ test_reviewer_cannot_read_controller_files_beside_its_own_review_paths ____
+
+af_bin = PosixPath('/opt/af-c2/af-g-M1')
+tmp_path = PosixPath('/home/afnr/g/pt-mut-M1/test_reviewer_cannot_read_cont0')
+
+    def test_reviewer_cannot_read_controller_files_beside_its_own_review_paths(af_bin: Path, tmp_path: Path):
+        """#111 P1 — reviewer는 자기 `review-<n>` 안에서도 자기에게 건넨 경로만 읽는다: `review-<n>` 자체와
+        제어기의 `ctl/`(reviewer pid 기록) 목록, 먼저 돈 다른 reviewer의 provider 상태 home은 EACCES다(디렉터리째 허용 아님)."""
+        rp, body = _setup(af_bin, tmp_path)
+        # Paths relative to `review-<n>`, the parent of the reviewer's HOME. The
+        # peer's home exists only for the reviewer that runs second.
+        table = {name: {"probe_base": [".", "ctl", f"home-{other}"]}
+                 for name, other in (("claude", "codex"), ("codex", "claude"))}
+        sha, result = _review(rp, body, table)
+        _approved(rp, body, result)
+        peers = []
+        for provider in rh.PROVIDERS:
+            [launch] = rh.launches(rp, provider)
+            other = "codex" if provider == "claude" else "claude"
+            base = Path(launch["home"]).parent
+            assert (base / "ctl").is_dir() and (base / f"home-{other}").is_dir()
+            got = launch["probes_base"]
+>           assert {k: got[k] for k in (".", "ctl")} == {".": "EACCES", "ctl": "EACCES"}, (provider, got)
+E           AssertionError: ('claude', {'.': 'read', 'ctl': 'read', 'home-codex': 'ENOENT'})
+E           assert {'.': 'read', 'ctl': 'read'} == {'.': 'EACCES...tl': 'EACCES'}
+E             
+E             Differing items:
+E             {'ctl': 'read'} != {'ctl': 'EACCES'}
+E             {'.': 'read'} != {'.': 'EACCES'}
+E             Use -v to get more diff
+
+tests/test_reviewer_reads.py:125: AssertionError
+_________________ test_reviewer_has_no_shared_memory_directory _________________
+
+af_bin = PosixPath('/opt/af-c2/af-g-M1')
+tmp_path = PosixPath('/home/afnr/g/pt-mut-M1/test_reviewer_has_no_shared_me0')
+
+    def test_reviewer_has_no_shared_memory_directory(af_bin: Path, tmp_path: Path):
+        """#111 P1 — reviewer profile에는 `/dev/shm`이 없다: 다른 프로세스가 둔 canary를 읽지 못하고(EACCES)
+        거기에 쓰지도 못한다. 장치 파일(/dev/null 등)은 그대로다."""
+        rp, body = _setup(af_bin, tmp_path)
+        canary = Path("/dev/shm") / f"af-reviewer-canary-{uuid.uuid4().hex}"
+        canary.write_text(MARK, encoding="utf-8")
+        try:
+            sha, result = _review(rp, body, {"*": {"probe": [str(canary), "/dev/null"], "marker": MARK,
+                                                   "create": [f"/dev/shm/af-reviewer-made-{uuid.uuid4().hex}"]}})
+            _approved(rp, body, result)
+            for provider in rh.PROVIDERS:
+                [launch] = rh.launches(rp, provider)
+>               assert launch["probes"] == {str(canary): "EACCES", "/dev/null": "read"}, provider
+E               AssertionError: claude
+E               assert {'/dev/shm/af...null': 'read'} == {'/dev/shm/af...null': 'read'}
+E                 
+E                 Omitting 1 identical items, use -vv to show
+E                 Differing items:
+E                 {'/dev/shm/af-reviewer-canary-e7f646f771094803841c61b7630a00bd': 'read:marker'} != {'/dev/shm/af-reviewer-canary-e7f646f771094803841c61b7630a00bd': 'EACCES'}
+E                 Use -v to get more diff
+
+tests/test_reviewer_reads.py:143: AssertionError
+_ test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name _
+
+af_bin = PosixPath('/opt/af-c2/af-g-M1')
+tmp_path = PosixPath('/home/afnr/g/pt-mut-M1/test_reviewer_gets_its_own_aut0')
+
+    def test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name(
+            af_bin: Path, tmp_path: Path):
+        """#111 P1 — 명시 env 목록의 양성 쪽: 각 reviewer는 자기 provider의 인증 키만(`launch::auth_env`),
+        검증된 proxy 설정, 그리고 CA 변수를 받는다. CA 변수는 원본 경로가 아니라 제어기가 `review-<n>/ca-<provider>/`에
+        둔 사본을 가리키고 reviewer는 그 사본만 읽는다(원본 디렉터리는 읽기 목록 밖: EACCES)."""
+        rp, body = _setup(af_bin, tmp_path)
+        ca_dir = tmp_path / "ca-origin"
+        ca = sh.write(ca_dir / "bundle.pem", "-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n" % MARK)
+        env = {"ANTHROPIC_API_KEY": "fixture-anthropic", "OPENAI_API_KEY": "fixture-openai",
+               "HTTPS_PROXY": "http://proxy.example:3128", "NO_PROXY": "localhost",
+               "SSL_CERT_FILE": str(ca), "NODE_EXTRA_CA_CERTS": str(ca)}
+        table = {"*": {"env_paths": ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"], "probe": [str(ca)], "marker": MARK,
+                       "env_values": ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"]}}
+        sha, result = _review(rp, body, table, extra_env=env)
+        _approved(rp, body, result)
+        own = {"claude": "ANTHROPIC_API_KEY", "codex": "OPENAI_API_KEY"}
+        for provider in rh.PROVIDERS:
+            [launch] = rh.launches(rp, provider)
+            keys = set(launch["env_keys"])
+            other = own["codex" if provider == "claude" else "claude"]
+            assert own[provider] in keys and other not in keys, (provider, keys)
+            assert launch["env_values"] == {"HTTPS_PROXY": "http://proxy.example:3128",
+                                            "https_proxy": "http://proxy.example:3128",
+                                            "NO_PROXY": "localhost", "no_proxy": "localhost"}, provider
+            base = Path(launch["home"]).parent
+            for key in ("SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"):
+                got = launch["env_paths"][key]
+                assert got == {"value": str(base / f"ca-{provider}" / f"{key}.pem"), "read": "read:marker"}, (provider, got)
+>           assert launch["probes"] == {str(ca): "EACCES"}, provider
+E           AssertionError: claude
+E           assert {'/home/afnr/...'read:marker'} == {'/home/afnr/...em': 'EACCES'}
+E             
+E             Differing items:
+E             {'/home/afnr/g/pt-mut-M1/test_reviewer_gets_its_own_aut0/ca-origin/bundle.pem': 'read:marker'} != {'/home/afnr/g/pt-mut-M1/test_reviewer_gets_its_own_aut0/ca-origin/bundle.pem': 'EACCES'}
+E             Use -v to get more diff
+
+tests/test_reviewer_reads.py:179: AssertionError
+_________ test_landlock_profile_is_allow_list_and_denies_outside_paths _________
+
+af_bin = PosixPath('/opt/af-c2/af-g-M1')
+layout = Layout(root=PosixPath('/home/afnr/g/pt-mut-M1/test_landlock_profile_is_allow0'), home=PosixPath('/home/afnr/g/pt-mut-M.../fixture-other-checkout'), outside=PosixPath('/home/afnr/g/pt-mut-M1/test_landlock_profile_is_allow0/fixture-outside'))
+
+    def test_landlock_profile_is_allow_list_and_denies_outside_paths(af_bin: Path, layout: Layout):
+        """원장 해당 없음 — 설계 §9(G-P8·r2 G6)·§20.2 PR 8: 두 profile은 allow-list이고 열거 밖 경로를 거부한다.
+    
+        verify: reads only the enumerated system set plus checkout, run cache and
+        scratch, and writes only checkout, cache and scratch. reviewer (#111 P1):
+        reads the same enumerated system set plus the reviewed checkout, and
+        writes only scratch and the provider state home; the reviewed checkout is
+        read-only. Denials are checked on disk, not only by exit code.
+    
+        The reviewer half used to pin ``read outside`` and ``list root`` as
+        allowed (the reviewer read ``/``). #111 P1 changed the contract: a
+        reviewer reads only what it is handed, so both are now denials, and the
+        unenumerated ``/etc`` entry and ``/etc`` listing are denied as for verify.
+        """
+        for directory in (layout.checkout, layout.cache, layout.scratch, layout.provider_state, layout.outside):
+            (directory / "fixture-file").write_text("fixture-original", "utf-8")
+        before_outside = snapshot(layout.outside)
+    
+        verify_ops = {
+            "read checkout": (read_op(layout.checkout / "fixture-file"), True),
+            "write checkout": (write_op(layout.checkout / "fixture-new"), True),
+            "write cache": (write_op(layout.cache / "fixture-new"), True),
+            "write scratch": (append_op(layout.scratch / "fixture-file"), True),
+            "mkdir scratch": (mkdir_op(layout.scratch / "fixture-dir"), True),
+            "read system binary": (read_op(Path("/bin/sh")), True),
+            "read enumerated etc entry": (read_op(Path("/etc/passwd")), True),
+            "read dev null": (read_op(Path("/dev/null")), True),
+            "list etc": (list_op(Path("/etc")), False),
+            "read etc entry outside the enumeration": (read_op(Path("/etc/hostname")), False),
+            "list root": (list_op(Path("/")), False),
+            "read outside": (read_op(layout.outside / "fixture-file"), False),
+            "list outside": (list_op(layout.outside), False),
+            "write outside": (append_op(layout.outside / "fixture-file"), False),
+            "truncate outside": (truncate_op(layout.outside / "fixture-file"), False),
+            "create outside": (write_op(layout.outside / "fixture-new"), False),
+            "read provider state": (read_op(layout.provider_state / "fixture-file"), False),
+            "write home": (write_op(layout.home / "fixture-new"), False),
+        }
+        verdicts = run_ops(af_bin, "verify", layout, [op for op, _ in verify_ops.values()])
+        assert dict(zip(verify_ops, verdicts)) == {name: want for name, (_, want) in verify_ops.items()}
+    
+        reviewer_ops = {
+            "read checkout": (read_op(layout.checkout / "fixture-file"), True),
+            "read system binary": (read_op(Path("/bin/sh")), True),
+            "read enumerated etc entry": (read_op(Path("/etc/passwd")), True),
+            "read dev null": (read_op(Path("/dev/null")), True),
+            "read outside": (read_op(layout.outside / "fixture-file"), False),
+            "list outside": (list_op(layout.outside), False),
+            "list root": (list_op(Path("/")), False),
+            "list etc": (list_op(Path("/etc")), False),
+            "read etc entry outside the enumeration": (read_op(Path("/etc/hostname")), False),
+            "read cache": (read_op(layout.cache / "fixture-file"), False),
+            "write scratch": (append_op(layout.scratch / "fixture-file"), True),
+            "write provider state": (write_op(layout.provider_state / "fixture-new"), True),
+            "write checkout": (append_op(layout.checkout / "fixture-file"), False),
+            "truncate checkout": (truncate_op(layout.checkout / "fixture-file"), False),
+            "create in checkout": (write_op(layout.checkout / "fixture-reviewer-new"), False),
+            "write cache": (write_op(layout.cache / "fixture-reviewer-new"), False),
+            "write outside": (append_op(layout.outside / "fixture-file"), False),
+            "truncate outside": (truncate_op(layout.outside / "fixture-file"), False),
+            "write home": (write_op(layout.home / "fixture-new"), False),
+            "mkdir outside": (mkdir_op(layout.outside / "fixture-dir"), False),
+        }
+        verdicts = run_ops(af_bin, "reviewer", layout, [op for op, _ in reviewer_ops.values()])
+>       assert dict(zip(reviewer_ops, verdicts)) == {name: want for name, (_, want) in reviewer_ops.items()}
+E       AssertionError: assert {'read checko...l': True, ...} == {'read checko...l': True, ...}
+E         
+E         Omitting 14 identical items, use -vv to show
+E         Differing items:
+E         {'read outside': True} != {'read outside': False}
+E         {'read cache': True} != {'read cache': False}
+E         {'list root': True} != {'list root': False}
+E         {'list outside': True} != {'list outside': False}...
+E         
+E         ...Full output truncated (3 lines hidden), use '-vv' to show
+
+tests/test_sandbox.py:127: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_reviewer_reads.py::test_reviewer_cannot_read_run_state_logins_or_the_supervisor_outside_its_paths
+FAILED tests/test_reviewer_reads.py::test_reviewer_cannot_read_controller_files_beside_its_own_review_paths
+FAILED tests/test_reviewer_reads.py::test_reviewer_has_no_shared_memory_directory
+FAILED tests/test_reviewer_reads.py::test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name
+FAILED tests/test_sandbox.py::test_landlock_profile_is_allow_list_and_denies_outside_paths
+5 failed, 4 passed in 293.61s (0:04:53)

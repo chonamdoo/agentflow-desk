@@ -313,11 +313,16 @@ mod tests {
 
     #[test]
     fn review_managed_profile_requires_pre_exec_owner_and_protection() {
-        let mut profile = reviewer_profile(&ReviewerPaths {
-            checkout: "/".into(),
-            scratch: "/tmp/private-worker".into(),
-            provider_state: "/tmp/private-home".into(),
-        });
+        let mut profile = reviewer_profile(
+            &ReviewerPaths {
+                checkout: "/".into(),
+                scratch: "/tmp/private-worker".into(),
+                provider_state: "/tmp/private-home".into(),
+                toolchain_dirs: Vec::new(),
+                input_files: Vec::new(),
+            },
+            &system_view(),
+        );
         profile.kind = ProfileKind::ManagedWorker;
         let limits = Limits {
             timeout: std::time::Duration::from_secs(1),
@@ -378,11 +383,16 @@ mod tests {
 
     #[test]
     fn execute_refuses_to_run_without_a_backend() {
-        let profile = reviewer_profile(&ReviewerPaths {
-            checkout: "/".into(),
-            scratch: "/nonexistent-fixture-scratch".into(),
-            provider_state: "/nonexistent-fixture-state".into(),
-        });
+        let profile = reviewer_profile(
+            &ReviewerPaths {
+                checkout: "/".into(),
+                scratch: "/nonexistent-fixture-scratch".into(),
+                provider_state: "/nonexistent-fixture-state".into(),
+                toolchain_dirs: Vec::new(),
+                input_files: Vec::new(),
+            },
+            &system_view(),
+        );
         let limits = Limits {
             timeout: std::time::Duration::from_secs(1),
             grace: KILL_GRACE,
@@ -545,11 +555,16 @@ mod tests {
         }
         let scratch = std::env::temp_dir().join(format!("af-sandbox-net-{}", std::process::id()));
         std::fs::create_dir_all(&scratch).unwrap();
-        let mut profile = reviewer_profile(&ReviewerPaths {
-            checkout: "/".into(),
-            scratch: scratch.clone(),
-            provider_state: scratch.clone(),
-        });
+        let mut profile = reviewer_profile(
+            &ReviewerPaths {
+                checkout: "/".into(),
+                scratch: scratch.clone(),
+                provider_state: scratch.clone(),
+                toolchain_dirs: Vec::new(),
+                input_files: Vec::new(),
+            },
+            &system_view(),
+        );
         let limits = Limits {
             timeout: std::time::Duration::from_secs(10),
             grace: KILL_GRACE,

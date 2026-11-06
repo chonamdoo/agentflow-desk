@@ -1,0 +1,12 @@
+== kernel 6.5.0-45-generic
+landlock_abi 3
+15e51a7a4864ede37aeed101e504e9a4aea576fd35955e0d6c1a8c028e085c28  /opt/af-c2/af-g-FIX-release
+pytest rc=0
+PASSED tests/test_reviewer_reads.py::test_reviewer_cannot_read_run_state_logins_or_the_supervisor_outside_its_paths
+PASSED tests/test_reviewer_reads.py::test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task
+PASSED tests/test_reviewer_reads.py::test_reviewer_cannot_read_controller_files_beside_its_own_review_paths
+PASSED tests/test_reviewer_reads.py::test_reviewer_has_no_shared_memory_directory
+PASSED tests/test_reviewer_reads.py::test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name
+PASSED tests/test_sandbox.py::test_landlock_profile_is_allow_list_and_denies_outside_paths
+6 passed in 128.84s (0:02:08)
+== done 6.5.0-45-generic

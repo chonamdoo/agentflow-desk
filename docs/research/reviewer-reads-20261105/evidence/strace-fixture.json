@@ -1,0 +1,1041 @@
+{
+ "source": "strace -f -qq -s 256 -e trace=%file,%process (reviewer process tree only)",
+ "root_prefix": "@T",
+ "roots": 4,
+ "pids": 4,
+ "paths": {
+  "/etc/alternatives/python3": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/etc/ld.so.cache": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/etc/ld.so.preload": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "access"
+   ]
+  },
+  "/etc/localtime": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/libc.so.6": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/libexpat.so.1": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/libm.so.6": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/lib/x86_64-linux-gnu/libz.so.1": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/proc/sys/vm/overcommit_memory": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "open"
+   ]
+  },
+  "/usr/bin/lib/python3.13/lib-dynload": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/bin/lib/python3.13/os.py": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/bin/lib/python3.13/os.pyc": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/bin/lib/python313.zip": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/bin/pybuilddir.txt": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/bin/python3": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/usr/bin/python3.13": {
+   "ok": 0,
+   "errno": {
+    "EINVAL": 4
+   },
+   "calls": [
+    "readlink"
+   ]
+  },
+  "/usr/bin/python3.13._pth": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/bin/python3._pth": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/bin/pyvenv.cfg": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 8
+   },
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/usr/lib": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13": {
+   "ok": 112,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/_weakrefset.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/base64.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/contextlib.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/copyreg.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/enum.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/functools.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/keyword.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/locale.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/operator.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/reprlib.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/selectors.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/signal.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/sitecustomize.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/struct.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/subprocess.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/threading.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/types.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/__pycache__/warnings.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/_weakrefset.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/base64.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/collections/__init__.abi3.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/collections/__init__.cpython-313-x86_64-linux-gnu.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/collections/__init__.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/collections/__init__.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/collections/__pycache__/__init__.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/contextlib.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/copyreg.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/dist-packages": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings": {
+   "ok": 24,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/__init__.abi3.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/__init__.cpython-313-x86_64-linux-gnu.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/__init__.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/__init__.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/__pycache__/__init__.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/__pycache__/aliases.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/__pycache__/utf_8.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/__pycache__/utf_8_sig.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/aliases.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/utf_8.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/encodings/utf_8_sig.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/enum.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/functools.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/json": {
+   "ok": 24,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/json/__init__.abi3.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/json/__init__.cpython-313-x86_64-linux-gnu.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/json/__init__.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/json/__init__.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/json/__pycache__/__init__.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/json/__pycache__/decoder.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/json/__pycache__/encoder.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/json/__pycache__/scanner.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/json/decoder.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/json/encoder.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/json/scanner.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/keyword.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/lib-dynload": {
+   "ok": 32,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/lib-dynload/_json.cpython-313-x86_64-linux-gnu.so": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/locale.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/operator.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/os.py": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/re": {
+   "ok": 28,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/re/__init__.abi3.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/re/__init__.cpython-313-x86_64-linux-gnu.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/re/__init__.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/re/__init__.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/re/__pycache__/__init__.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/re/__pycache__/_casefix.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/re/__pycache__/_compiler.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/re/__pycache__/_constants.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/re/__pycache__/_parser.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3.13/re/_casefix.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/re/_compiler.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/re/_constants.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/re/_parser.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/reprlib.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/selectors.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/signal.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/sitecustomize.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/struct.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/subprocess.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/threading.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/types.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3.13/warnings.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3/dist-packages": {
+   "ok": 28,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/usr/lib/python3/dist-packages/_distutils_hack/__init__.abi3.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3/dist-packages/_distutils_hack/__init__.cpython-313-x86_64-linux-gnu.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3/dist-packages/_distutils_hack/__init__.py": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3/dist-packages/_distutils_hack/__init__.so": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 4
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/lib/python3/dist-packages/_distutils_hack/__pycache__/__init__.cpython-313.pyc": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "/usr/lib/python3/dist-packages/distutils-precedence.pth": {
+   "ok": 8,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/usr/lib/python313.zip": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 12
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "/usr/local/lib/python3.13/dist-packages": {
+   "ok": 28,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "/usr/pyvenv.cfg": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 8
+   },
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "@T/claims/fixture-bin/claude": {
+   "ok": 5,
+   "errno": {},
+   "calls": [
+    "execve",
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "@T/claims/fixture-bin/codex": {
+   "ok": 5,
+   "errno": {},
+   "calls": [
+    "execve",
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "@T/claims/fixture-review.json": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "@T/claims/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout": {
+   "ok": 5,
+   "errno": {},
+   "calls": [
+    "chdir",
+    "getcwd",
+    "newfstatat"
+   ]
+  },
+  "@T/claims/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/fixture-claude-0.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@T/claims/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/fixture-claude-0.json.tmp": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@T/claims/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-codex/fixture-codex-0.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@T/claims/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-codex/fixture-codex-0.json.tmp": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@T/claims/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/prompt-prefix.md": {
+   "ok": 6,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "@T/claims/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/prompt-suffix.md": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "@T/fixture-bin/claude": {
+   "ok": 5,
+   "errno": {},
+   "calls": [
+    "execve",
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "@T/fixture-bin/codex": {
+   "ok": 5,
+   "errno": {},
+   "calls": [
+    "execve",
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "@T/fixture-review.json": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat"
+   ]
+  },
+  "@T/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/checkout": {
+   "ok": 5,
+   "errno": {},
+   "calls": [
+    "chdir",
+    "getcwd",
+    "newfstatat"
+   ]
+  },
+  "@T/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/fixture-claude-0.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@T/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-claude/fixture-claude-0.json.tmp": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@T/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-codex/fixture-codex-0.json": {
+   "ok": 0,
+   "errno": {
+    "ENOENT": 1
+   },
+   "calls": [
+    "newfstatat"
+   ]
+  },
+  "@T/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/home-codex/fixture-codex-0.json.tmp": {
+   "ok": 2,
+   "errno": {},
+   "calls": [
+    "openat",
+    "rename"
+   ]
+  },
+  "@T/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/prompt-prefix.md": {
+   "ok": 6,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  },
+  "@T/home/.local/state/agent-flow/verify/<id>/<id>/review-<n>/prompt-suffix.md": {
+   "ok": 4,
+   "errno": {},
+   "calls": [
+    "newfstatat",
+    "openat"
+   ]
+  }
+ }
+}

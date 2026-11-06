@@ -1,0 +1,66 @@
+.F..F....                                                                [100%]
+=================================== FAILURES ===================================
+____ test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task _____
+
+af_bin = PosixPath('/opt/af-c2/af-g-M2')
+tmp_path = PosixPath('/home/afnr/g/pt-mut-M2/test_reviewer_environment_is_e0')
+
+    def test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task(af_bin: Path, tmp_path: Path):
+        """#111 P2 RED/GREEN — `continue`가 AF_ATTEMPT_TOKEN·AGENT_FLOW_STATE_ROOT를 가진 채 돌아도
+        reviewer 환경에는 둘 다 없고(명시 env 목록, inherit_env=false), reviewer 자리에서
+        `af render --task t1`은 worker 과제 render(요구문 본문)를 받지 못한다."""
+        rp, body = _setup(af_bin, tmp_path)
+        token = sh.attempt_token(rp, body["run"])
+        state_root = str(sh.state_root(rp))
+        # The token is good outside the reviewer: the worker render carries the requirement text.
+        outside = sh.af(rp, "render", "--task", "t1", "--run", body["run"],
+                        extra_env={"AF_ATTEMPT_TOKEN": token, "AGENT_FLOW_STATE_ROOT": state_root})
+        assert outside.returncode == 0 and "PINEAPPLE-REQUIREMENT-TEXT" in outside.stdout, outside.stdout + outside.stderr
+        render = [str(af_bin), "render", "--task", "t1", "--run", body["run"]]
+        sha, result = _review(rp, body, {"*": {"exec": render, "exec_cwd": str(rp.leader),
+                                                     "marker": "PINEAPPLE-REQUIREMENT-TEXT"}},
+                              extra_env={"AF_ATTEMPT_TOKEN": token, "AGENT_FLOW_STATE_ROOT": state_root,
+                                         "AF_REVIEWER_CANARY": MARK})
+        _approved(rp, body, result)
+        for provider in rh.PROVIDERS:
+            [launch] = rh.launches(rp, provider)
+            keys = set(launch["env_keys"])
+>           assert not keys & {"AF_ATTEMPT_TOKEN", "AGENT_FLOW_STATE_ROOT", "AF_REVIEWER_CANARY"}, (provider, keys)
+E           AssertionError: ('claude', {'AF_ATTEMPT_TOKEN', 'AF_REVIEWER_CANARY', 'AGENT_FLOW_STATE_ROOT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_TERMINAL_PROMPT', ...})
+E           assert not ({'AF_ATTEMPT_TOKEN', 'AF_REVIEWER_CANARY', 'AGENT_FLOW_STATE_ROOT', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_TERMINAL_PROMPT', ...} & {'AF_ATTEMPT_TOKEN', 'AF_REVIEWER_CANARY', 'AGENT_FLOW_STATE_ROOT'})
+
+tests/test_reviewer_reads.py:101: AssertionError
+_ test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name _
+
+af_bin = PosixPath('/opt/af-c2/af-g-M2')
+tmp_path = PosixPath('/home/afnr/g/pt-mut-M2/test_reviewer_gets_its_own_aut0')
+
+    
+    
+    def test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name(
+            af_bin: Path, tmp_path: Path):
+        """#111 P1 — 명시 env 목록의 양성 쪽: 각 reviewer는 자기 provider의 인증 키만(`launch::auth_env`),
+        검증된 proxy 설정, 그리고 CA 변수를 받는다. CA 변수는 원본 경로가 아니라 제어기가 `review-<n>/ca-<provider>/`에
+        둔 사본을 가리키고 reviewer는 그 사본만 읽는다(원본 디렉터리는 읽기 목록 밖: EACCES)."""
+        rp, body = _setup(af_bin, tmp_path)
+        ca_dir = tmp_path / "ca-origin"
+        ca = sh.write(ca_dir / "bundle.pem", "-----BEGIN CERTIFICATE-----\n%s\n-----END CERTIFICATE-----\n" % MARK)
+        env = {"ANTHROPIC_API_KEY": "fixture-anthropic", "OPENAI_API_KEY": "fixture-openai",
+               "HTTPS_PROXY": "http://proxy.example:3128", "NO_PROXY": "localhost",
+               "SSL_CERT_FILE": str(ca), "NODE_EXTRA_CA_CERTS": str(ca)}
+        table = {"*": {"env_paths": ["SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS"], "probe": [str(ca)], "marker": MARK,
+                       "env_values": ["HTTPS_PROXY", "https_proxy", "NO_PROXY", "no_proxy"]}}
+        sha, result = _review(rp, body, table, extra_env=env)
+        _approved(rp, body, result)
+        own = {"claude": "ANTHROPIC_API_KEY", "codex": "OPENAI_API_KEY"}
+        for provider in rh.PROVIDERS:
+            [launch] = rh.launches(rp, provider)
+>           keys = set(launch["env_keys"])
+E           AssertionError: ('claude', {'ANTHROPIC_API_KEY', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_TERMINAL_PROMPT', 'HOME', 'HTTPS_PROXY', ...})
+E           assert ('ANTHROPIC_API_KEY' in {'ANTHROPIC_API_KEY', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_TERMINAL_PROMPT', 'HOME', 'HTTPS_PROXY', ...} and 'OPENAI_API_KEY' not in {'ANTHROPIC_API_KEY', 'GIT_CONFIG_GLOBAL', 'GIT_CONFIG_NOSYSTEM', 'GIT_TERMINAL_PROMPT', 'HOME', 'HTTPS_PROXY', ...})
+
+tests/test_reviewer_reads.py:169: AssertionError
+=========================== short test summary info ============================
+FAILED tests/test_reviewer_reads.py::test_reviewer_environment_is_explicit_and_cannot_render_a_worker_task
+FAILED tests/test_reviewer_reads.py::test_reviewer_gets_its_own_auth_keys_the_proxy_and_a_controller_copy_of_the_ca_by_name
+2 failed, 7 passed in 272.95s (0:04:32)
