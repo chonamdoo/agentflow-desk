@@ -975,12 +975,15 @@ def test_writable_root_beneath_a_protected_directory_is_refused(
 
 
 @pytest.mark.parametrize("target_exists", (True, False), ids=("existing", "dangling"))
-@pytest.mark.parametrize("profile", PROFILES)
+@pytest.mark.parametrize("profile", ("verify",))
 def test_protected_target_under_dev_shm_is_refused(af_bin: Path, layout: Layout, profile: str, target_exists: bool):
     """원장 #321 — 유지(대조 대상은 실제 부여되는 모든 쓰기 규칙 — `/dev/shm` 같은 비필수 RW 포함 — 설계 §9 v2.10.3 (e)).
 
     ``HOME/.claude -> /dev/shm/fixture-<random>`` (existing or dangling):
-    both profiles grant ``/dev/shm`` read-write, so the launch is refused.
+    verify grants ``/dev/shm`` read-write, so the launch is refused. The
+    reviewer half of this guard used to assert the same refusal; since #111 P1
+    the reviewer profile grants no ``/dev/shm`` rule, so there is nothing to
+    compare against — the next guard pins what replaces it.
     """
     shm = Path("/dev/shm")
     assert shm.is_dir(), "the guard host must provide /dev/shm"
@@ -990,6 +993,32 @@ def test_protected_target_under_dev_shm_is_refused(af_bin: Path, layout: Layout,
             target.mkdir()
         (layout.home / ".claude").symlink_to(target, target_is_directory=True)
         _assert_refused(af_bin, layout, profile, (layout.home,), "/dev/shm")
+    finally:
+        shutil.rmtree(target, ignore_errors=True)
+
+
+@pytest.mark.parametrize("target_exists", (True, False), ids=("existing", "dangling"))
+def test_reviewer_has_no_dev_shm_rule_so_a_host_link_into_it_stays_unwritable(
+    af_bin: Path, layout: Layout, target_exists: bool
+):
+    """원장 #321 — 변경(#111 P1: reviewer profile에 `/dev/shm` 규칙이 없다 — 대조할 쓰기 규칙이 없으니 기동은 거부되지 않고,
+    ``HOME/.claude -> /dev/shm/<target>`` 링크를 통한 쓰기는 EACCES로 막혀 대상은 생기지도 바뀌지도 않는다)."""
+    shm = Path("/dev/shm")
+    assert shm.is_dir(), "the guard host must provide /dev/shm"
+    target = shm / f"fixture-host-state-{uuid.uuid4().hex}"
+    try:
+        if target_exists:
+            target.mkdir()
+        (layout.home / ".claude").symlink_to(target, target_is_directory=True)
+        link = layout.home / ".claude"
+        script = (f"mkdir -p {shlex.quote(str(link))} 2>/dev/null; "
+                  f"printf x > {shlex.quote(str(link / 'settings.json'))} 2>/dev/null && echo wrote || echo denied")
+        result = sandbox_run(af_bin, "reviewer", layout, ["/bin/sh", "-c", script], protect_parents=(layout.home,))
+        assert result.returncode == 0, (result.returncode, result.stdout, result.stderr)
+        outcome = json.loads(result.stdout.splitlines()[-1])
+        assert outcome["exit_code"] == 0 and outcome["stdout"].strip() == "denied", outcome
+        assert target.exists() is target_exists
+        assert not (target / "settings.json").exists()
     finally:
         shutil.rmtree(target, ignore_errors=True)
 

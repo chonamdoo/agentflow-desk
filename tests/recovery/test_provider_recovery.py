@@ -51,8 +51,9 @@ def _errors(rp, body) -> list[dict]:
 def test_fixture_provider_529_twice_then_done_on_attempt_1(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §20.2 1a 종료 조건 (8)·§14.1 G-P1·§32.x PR 15: fixture reviewer(Claude)가 두 job 연속 529(`overloaded`)를 내면 각 `continue`가 `provider.error{kind: reviewer}`를 남기고 `blocked(provider_unavailable{overloaded, exhausted: false})` exit 2(그 slot의 `evidence.review` 없음, attempt·round 비소비) — 셋째 `continue`가 backoff 뒤 재spawn해 두 승인으로 `done`; `provider.error` 정확히 2건, `attempt.reserved` 1건(attempt 1), 마지막 Claude `cost.call`의 `model_requested == model_observed`, `replay` `reproduced`."""
     rp, body, _ = _setup(af_bin, tmp_path, [0])
+    # The fixture table is a file the next launch reads (`rh.config`), so each
+    # table is set just before the jobs it is for.
     outage = rh.config(tmp_path, {"claude": {**OVERLOADED, "model": MODEL}}, "outage.json")
-    healthy = rh.config(tmp_path, {"claude": {"model": MODEL}}, "healthy.json")
     _, first = rh.to_review(rp, body, outage)
     for result in (first, vh.cont(rp, body, extra_env=outage)):
         decision = rh.decision(result)
@@ -65,6 +66,7 @@ def test_fixture_provider_529_twice_then_done_on_attempt_1(af_bin: Path, tmp_pat
     assert all(e["observed_from"] == "result" and e["observed_at"].endswith("Z") for e in errors)
     # The outage made no claude review (not even an unreadable one).
     assert "claude" not in [r["payload"]["reviewer"] for r in rh.reviews(rp, body)]
+    healthy = rh.config(tmp_path, {"claude": {"model": MODEL}}, "healthy.json")
     done = vh.cont(rp, body, extra_env=healthy)
     assert rh.decision(done) == {"decision": "done"}, done.stdout + done.stderr
     assert len(_errors(rp, body)) == 2
