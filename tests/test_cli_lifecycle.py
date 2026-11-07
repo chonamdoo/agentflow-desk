@@ -943,6 +943,33 @@ def test_work_committed_before_the_work_node_is_entered_still_exits_the_first_ro
     assert records[exited["facts"][0]]["payload"]["sha"] == head  # the early commit is this round's work
 
 
+def test_work_committed_and_observed_at_the_plan_node_still_exits_the_first_round(af_bin, tmp_path):
+    """원장 #291 — 유지(조용한 막힘 0) — 설계 §32.14 agent_step 종료 키(2026-11-07 개정, Stage 3 파일럿 실관측 3/6 run): 세션이 plan을 내기 **전에** 작업을 commit하고 `continue`가 그 tree를 plan 노드에서 기록하면, `plan.validated`부터 여는 창으로는 그 commit이 work의 시작점이 되어 첫 라운드가 끝나지 않는다(유효한 handoff 뒤에도 `render` — 교착). 첫 라운드의 창은 plan 노드 진입부터다: spec commit(그 전)은 여전히 시작점이고, plan 노드에서 기록된 commit은 이 노드의 작업이라 handoff 뒤 `continue`가 `exited`로 verify에 간다. rework 라운드 규칙은 그대로."""
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.commit_spec(rp, ws)
+    assert sh.cont(rp, run).returncode == 0  # spec → plan
+    (ws / "feature.txt").write_text("done\n", encoding="utf-8")
+    rp.git("add", "feature.txt", cwd=ws)
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "work before the plan", cwd=ws)
+    head = rp.git("rev-parse", "HEAD", cwd=ws).strip()
+    sh.cont(rp, run)  # still the plan node: the early commit is recorded here
+    trees = [r for r in sh.records(rp, run) if r["type"] == "evidence.tree"]
+    assert trees and trees[-1]["payload"]["sha"] == head
+    assert sh.submit_plan(rp, run).returncode == 0
+    assert sh.cont(rp, run).returncode in (0, 2)  # plan → work
+    scratch = ws / ".agent-flow-scratch"
+    scratch.mkdir(exist_ok=True)
+    (scratch / "handoff.json").write_text(json.dumps(sh.handoff_doc(rp, run, ws, "early", open_decisions=[])))
+    sh.cont(rp, run)
+    edges = [r["payload"] for r in sh.records(rp, run) if r["type"] == "edge.taken"]
+    assert any(e["key"] == "exited" for e in edges), [e["key"] for e in edges]
+    records = {r["seq"]: r for r in sh.records(rp, run)}
+    [exited] = [e for e in edges if e["key"] == "exited"]
+    assert records[exited["facts"][0]]["payload"]["sha"] == head
+
+
 # --- §18 R12·R13 / §10 names closed by `feat/1a-guard-coherence` (design §32.x) -------------
 
 
