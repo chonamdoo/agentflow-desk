@@ -2624,6 +2624,41 @@ fn remove_tree(root: &Path) -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
+/// The stacks of `sha` whose verify job runs now: a job directory whose
+/// owner is alive, named by the seq of the job's first `incomplete`
+/// pre-record; the job's pre-records are that record and the `incomplete`
+/// records of `sha` appended with it (consecutive seqs).
+fn in_flight(root: &Path, records: &[Record], sha: &str) -> std::collections::BTreeSet<String> {
+    let mut busy = std::collections::BTreeSet::new();
+    let Ok(entries) = fs::read_dir(root) else {
+        return busy;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(first) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if !owner_of(&path).is_some_and(|(pid, start)| af_sandbox::still_running(pid, start)) {
+            continue;
+        }
+        for r in records.iter().skip_while(|r| r.seq < first) {
+            match &r.payload {
+                Payload::EvidenceVerify(v)
+                    if v.sha == sha && v.result == VerifyResult::Incomplete =>
+                {
+                    busy.insert(v.stack_id.clone().unwrap_or_else(|| "default".to_owned()));
+                }
+                _ => break,
+            }
+        }
+    }
+    busy
+}
+
 fn owner_of(dir: &Path) -> Option<(u32, u64)> {
     let text = fs::read_to_string(dir.join("ctl").join("owner")).ok()?;
     let (pid, start) = text.trim().split_once(':')?;
@@ -2817,8 +2852,16 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
             .map(|(_, u)| u)
             .unwrap_or_default();
         let pins = pinned_stacks(&records);
+        let root = run_root(&records, cx.run)?;
+        // 2026-11-07 (Stage 3b): a job of the same `(sha, stack)` that a live
+        // owner is running is not started again — two jobs on one Gradle home
+        // and cache made start failures and a dead daemon into `fail`.
+        let busy = in_flight(&root, &records, sha);
         let mut members: Vec<StackProfile> = Vec::new();
-        for id in group.iter().filter(|id| unsettled.contains(id)) {
+        for id in group
+            .iter()
+            .filter(|id| unsettled.contains(id) && !busy.contains(id.as_str()))
+        {
             let Some(stack) = pins
                 .iter()
                 .find(|p| &p.id == id)
@@ -2835,7 +2878,6 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         if members.is_empty() {
             continue;
         }
-        let root = run_root(&records, cx.run)?;
         sweep(&root, false);
         let n = members.len();
         let jobs = append_held(
