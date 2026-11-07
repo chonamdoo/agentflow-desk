@@ -1344,13 +1344,24 @@ impl State {
             r.seq < inv.entered
                 && matches!(&r.payload, Payload::EdgeTaken(e) if e.to_path == inv.path)
         });
+        // 2026-11-07 (Stage 3 pilot, 3/6 on runs): a session that commits its
+        // work before it submits the plan has that tree recorded at the plan
+        // node; a window opened at `plan.validated` made that commit the
+        // round's start, so a valid handoff never left the node. The first
+        // round's window opens at the plan node's entry — the spec commit
+        // (recorded before it) stays the start.
         let floor = if rework {
             inv.entered
         } else {
-            inv.inputs
-                .get("plan.validated")
-                .copied()
-                .map_or(inv.entered, |v| v.min(inv.entered))
+            match self.last_entry_of(Kind::Plan, inv.entered) {
+                // A graph without a plan node: the bound `plan.validated`, else entry.
+                0 => inv
+                    .inputs
+                    .get("plan.validated")
+                    .copied()
+                    .map_or(inv.entered, |v| v.min(inv.entered)),
+                plan_entry => plan_entry,
+            }
         };
         let start = self
             .records
