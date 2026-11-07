@@ -275,18 +275,13 @@ pub fn show(opts: &ShowOpts) -> Outcome {
                 2,
             ));
         }
+        // A read outside the run lock: the digest-exact diagnostic copy is shown
+        // in place of a broken copy, never written back (#111 P5).
         let copy = review
             .output
             .as_ref()
             .map_or(af_core::render::CopyRead::Missing, |o| {
-                if !o.sha256.bytes().all(|b| b.is_ascii_hexdigit()) || o.sha256.len() != 64 {
-                    return af_core::render::CopyRead::Unreadable;
-                }
-                match dir.read_in("render", &interp::review_copy_name(&o.sha256)) {
-                    Ok(Some(bytes)) => af_core::render::CopyRead::Bytes(bytes),
-                    Ok(None) => af_core::render::CopyRead::Missing,
-                    Err(_) => af_core::render::CopyRead::Unreadable,
-                }
+                interp::read_review_copy(&dir, &o.sha256, [seq])
             });
         out.push_str(&af_core::render::show_block(
             &review.reviewer,

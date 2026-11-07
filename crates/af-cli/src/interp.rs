@@ -1171,7 +1171,9 @@ fn read_prompt(dir: &RunDir, reference: &str) -> std::io::Result<Option<Vec<u8>>
 
 /// What the run directory holds for each review copy the render names
 /// (`render/review-<sha256>.txt`, §34 r1 3·4): read, never trusted — the
-/// render compares the digest.
+/// render compares the digest. Only the copy itself: its text is carried only
+/// when the `copy:` path the render names holds it (#111 P5 restores it first,
+/// under the lock, in [`restore_review_copies`]).
 fn review_copies(dir: &RunDir, state: &State) -> Vec<(String, render::CopyRead)> {
     let Some(src) = render::rework_sources(state) else {
         return Vec::new();
@@ -1179,18 +1181,82 @@ fn review_copies(dir: &RunDir, state: &State) -> Vec<(String, render::CopyRead)>
     src.copies()
         .into_iter()
         .map(|sha| {
-            // A name is only ever a digest (never a path).
-            if !is_hex(&sha, 64) {
-                return (sha, render::CopyRead::Unreadable);
-            }
-            let read = match dir.read_in("render", &review_copy_name(&sha)) {
-                Ok(Some(bytes)) => render::CopyRead::Bytes(bytes),
-                Ok(None) => render::CopyRead::Missing,
-                Err(_) => render::CopyRead::Unreadable,
-            };
+            let read = read_review_copy(dir, &sha, std::iter::empty());
             (sha, read)
         })
         .collect()
+}
+
+/// `(seq, sha256)` of every recorded review output a rework render names.
+fn review_seqs(src: &render::ReworkSources) -> Vec<(u64, String)> {
+    src.reviews
+        .iter()
+        .chain(&src.approvals)
+        .filter_map(|(seq, _, output)| output.as_ref().map(|o| (*seq, o.sha256.clone())))
+        .collect()
+}
+
+fn seqs_of<'a>(seqs: &'a [(u64, String)], sha: &'a str) -> impl Iterator<Item = u64> + 'a {
+    seqs.iter()
+        .filter(move |(_, s)| s == sha)
+        .map(|(seq, _)| *seq)
+}
+
+/// The review copy of `sha256` (§34 r1 3): the content-addressed copy when it
+/// holds those bytes, else the first diagnostic copy `review/<seq>.txt` of a
+/// review that recorded this digest and holds exactly those bytes (#111 P5:
+/// the same reviewer output is kept twice, #234), else what the copy read
+/// gave (the render names it unavailable). Never bytes of another digest.
+pub fn read_review_copy(
+    dir: &RunDir,
+    sha256: &str,
+    seqs: impl IntoIterator<Item = u64>,
+) -> render::CopyRead {
+    // A name is only ever a digest (never a path).
+    if !is_hex(sha256, 64) {
+        return render::CopyRead::Unreadable;
+    }
+    let copy = match dir.read_in("render", &review_copy_name(sha256)) {
+        Ok(Some(bytes)) if sha256_hex(&bytes) == sha256 => return render::CopyRead::Bytes(bytes),
+        Ok(Some(bytes)) => render::CopyRead::Bytes(bytes),
+        Ok(None) => render::CopyRead::Missing,
+        Err(_) => render::CopyRead::Unreadable,
+    };
+    for seq in seqs {
+        if let Ok(Some(bytes)) = dir.read_in("review", &format!("{seq}.txt"))
+            && sha256_hex(&bytes) == sha256
+        {
+            return render::CopyRead::Bytes(bytes);
+        }
+    }
+    copy
+}
+
+/// #111 P5: before a rework render is built (under the run lock), rewrite
+/// each named review copy that is not its recorded bytes from a digest-exact
+/// diagnostic copy, so the render's `copy:` path names the right bytes. A copy
+/// that cannot be restored stays as it is (the render names it unavailable);
+/// a failed write changes no fact (#234).
+fn restore_review_copies(l: &impl Ledger, dir: &RunDir, state: &State) {
+    let Some(src) = render::rework_sources(state) else {
+        return;
+    };
+    let seqs = review_seqs(&src);
+    for sha in src.copies() {
+        if !is_hex(&sha, 64) {
+            continue;
+        }
+        let intact = matches!(dir.read_in("render", &review_copy_name(&sha)),
+            Ok(Some(bytes)) if sha256_hex(&bytes) == sha);
+        if intact {
+            continue;
+        }
+        if let render::CopyRead::Bytes(bytes) = read_review_copy(dir, &sha, seqs_of(&seqs, &sha))
+            && sha256_hex(&bytes) == sha
+        {
+            let _ = l.write("render", &review_copy_name(&sha), &bytes);
+        }
+    }
 }
 
 /// The receipts `verify/<seq>.json` of the failing verify facts the rework
@@ -1465,6 +1531,7 @@ fn emit_render(
             "summary": summary(usize::try_from(e.prefix_bytes).ok().and_then(|n| text.get(n..)).unwrap_or("")),
         })));
     }
+    restore_review_copies(l, dir, &state);
     let Some(r) = render_now(dir, run, &state, root) else {
         return Ok(None);
     };
