@@ -33,6 +33,8 @@ import json
 import re
 from pathlib import Path
 
+import pytest
+
 import boundary_helpers as bh
 import graph_helpers as gh
 import ledger_fixture as lf
@@ -318,6 +320,91 @@ def test_missing_or_changed_review_copy_is_named_and_render_task_falls_back_to_t
     broken = run.render(run.token())
     assert (broken.returncode, broken.stdout) == (0, "")
     assert "render unavailable: reconstructed bytes differ (review copy changed?)" in broken.stderr
+
+
+def _diagnostic(run: gh.Run, seq: int) -> Path:
+    return lf.run_dir(run.common, run.run) / "review" / f"{seq}.txt"
+
+
+@pytest.mark.parametrize("damage", ["missing", "changed"])
+def test_a_broken_review_copy_is_restored_from_the_digest_exact_diagnostic_copy(
+        af_bin: Path, tmp_path: Path, damage: str):
+    """원장 #234 — 유지(사본은 fact가 아니다) — #111 P5: `render/review-<sha256>.txt`가 없거나 기록 digest와 다르고 같은 review의 진단 사본 `review/<seq>.txt`가 그 digest와 **정확히** 같으면, `continue`가 render를 만들기 전에(run lock 안) 그 바이트로 사본을 복구한다 — 본문이 다시 실리고 render의 사본 경로가 맞는 바이트를 가리킨다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _at_review(af_bin, repo, 1)
+    raw = b"must-fix: restore me\n\nverdict: request-changes\n"
+    run.add(_review(run, lf.SHA_B, "request-changes", "fixture-a", raw))
+    seq = _seq_of(run, "fixture-a", "request-changes")
+    diag = _diagnostic(run, seq)
+    diag.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    diag.write_bytes(raw)
+    copy = _copy_path(run, _sha(raw))
+    if damage == "missing":
+        copy.unlink()
+    else:
+        copy.write_bytes(b"other bytes\n")
+    assert run.decision() == {"decision": "render"}
+    section = _section(_render(run))
+    assert "must-fix: restore me" in section and "review text unavailable" not in section, section
+    assert copy.read_bytes() == raw
+    assert f"copy: {copy.resolve()} sha256 {_sha(raw)}" in section
+
+
+def test_a_diagnostic_copy_that_also_breaks_the_digest_restores_nothing(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — #111 P5: 진단 사본도 digest와 다르면 복구하지 않는다 — 지금처럼 `review text unavailable (changed)`이고 사본 파일은 틀린 바이트로 덮이지 않는다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _at_review(af_bin, repo, 1)
+    raw = b"must-fix: the real text\n\nverdict: request-changes\n"
+    run.add(_review(run, lf.SHA_B, "request-changes", "fixture-a", raw))
+    diag = _diagnostic(run, _seq_of(run, "fixture-a", "request-changes"))
+    diag.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    diag.write_bytes(b"must-fix: forged text\n\nverdict: request-changes\n")
+    copy = _copy_path(run, _sha(raw))
+    copy.write_bytes(b"other bytes\n")
+    assert run.decision() == {"decision": "render"}
+    section = _section(_render(run))
+    assert UNAVAILABLE.format(why="changed", who="fixture-a") in section, section
+    assert "forged text" not in section and "real text" not in section
+    assert copy.read_bytes() == b"other bytes\n"
+
+
+def test_review_show_reads_the_digest_exact_diagnostic_copy_when_the_copy_is_gone(af_bin: Path, tmp_path: Path):
+    """원장 #232 — 유지(token 있는 세션에만) — #111 P5: `af review show`는 lock 밖의 읽기라 복구하지 않고, 사본이 없을 때 digest가 같은 진단 사본의 바이트를 보여 준다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _at_review(af_bin, repo, 1)
+    raw = b"must-fix: shown from the diagnostic copy\n\nverdict: request-changes\n"
+    run.add(_review(run, lf.SHA_B, "request-changes", "fixture-a", raw))
+    seq = _seq_of(run, "fixture-a", "request-changes")
+    assert run.decision() == {"decision": "render"}
+    diag = _diagnostic(run, seq)
+    diag.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    diag.write_bytes(raw)
+    copy = _copy_path(run, _sha(raw))
+    copy.unlink()
+    shown = gh.af(af_bin, repo, "review", "show", "--seq", str(seq), "--run", run.run,
+                  extra={"AF_ATTEMPT_TOKEN": run.token()})
+    assert shown.returncode == 0, shown.stderr
+    assert "shown from the diagnostic copy" in shown.stdout and "unavailable" not in shown.stdout, shown.stdout
+    assert not copy.exists()
+
+
+def test_review_show_never_shows_a_diagnostic_copy_of_another_digest(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — #111 P5: 사본이 없고 진단 사본이 기록 digest와 다르면 `af review show`도 그 바이트를 보여 주지 않고 `review text unavailable (missing)`이다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _at_review(af_bin, repo, 1)
+    raw = b"must-fix: the recorded text\n\nverdict: request-changes\n"
+    run.add(_review(run, lf.SHA_B, "request-changes", "fixture-a", raw))
+    seq = _seq_of(run, "fixture-a", "request-changes")
+    assert run.decision() == {"decision": "render"}
+    diag = _diagnostic(run, seq)
+    diag.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    diag.write_bytes(b"must-fix: forged diagnostic text\n\nverdict: request-changes\n")
+    _copy_path(run, _sha(raw)).unlink()
+    shown = gh.af(af_bin, repo, "review", "show", "--seq", str(seq), "--run", run.run,
+                  extra={"AF_ATTEMPT_TOKEN": run.token()})
+    assert shown.returncode == 0, shown.stderr
+    assert UNAVAILABLE.format(why="missing", who="fixture-a") in shown.stdout, shown.stdout
+    assert "forged diagnostic text" not in shown.stdout
 
 
 def test_secret_shaped_review_lines_are_withheld_line_by_line(af_bin: Path, tmp_path: Path):
