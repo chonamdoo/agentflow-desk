@@ -109,8 +109,21 @@ const TEMPLATE: &str = "templates/_shared/review/correctness.md";
 const REVIEWER_CA_ENV: [&str; 2] = ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"];
 const REVIEWER_CA_MAX: u64 = 8 * 1024 * 1024;
 
-/// Environment entries and CA copies handed to one reviewer.
-type Handed = (Vec<(String, String)>, Vec<PathBuf>);
+/// Environment entries, files to read (CA copies, a session token file) and
+/// a host session's token bytes (kept in memory for the output check, never
+/// written) handed to one reviewer.
+type Handed = (Vec<(String, String)>, Vec<PathBuf>, Option<HostSession>);
+
+/// A host-managed Claude session handed to a reviewer (Stage 3 D2 follow-up).
+struct HostSession {
+    /// The directory of the token file, denied to the reviewer's file tools.
+    dir: String,
+    /// The token bytes (trimmed), only to refuse output that holds them.
+    token: Vec<u8>,
+}
+
+/// Largest session token file read.
+const SESSION_TOKEN_MAX: u64 = 64 * 1024;
 
 /// What `continue` hands one reviewer besides its profile's own
 /// environment (#111 P1·P2): the provider's authentication keys by name
@@ -128,11 +141,50 @@ fn reviewer_handed(base_dir: &Path, provider: &str) -> Result<Handed, &'static s
             env.push(((*key).to_owned(), value));
         }
     }
+    let mut files = Vec::new();
+    // A host-managed Claude session: only when no key authenticates.
+    let session = if provider == "claude"
+        && env.is_empty()
+        && std::env::var_os("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST").is_some_and(|v| !v.is_empty())
+    {
+        let named = std::env::var_os("CLAUDE_SESSION_INGRESS_TOKEN_FILE")
+            .filter(|v| !v.is_empty())
+            .ok_or("reviewer_session_unreadable")?;
+        let path = fs::canonicalize(&named).map_err(|_| "reviewer_session_unreadable")?;
+        let meta = fs::metadata(&path).map_err(|_| "reviewer_session_unreadable")?;
+        if !meta.is_file() || meta.len() > SESSION_TOKEN_MAX {
+            return Err("reviewer_session_unreadable");
+        }
+        let bytes = fs::read(&path).map_err(|_| "reviewer_session_unreadable")?;
+        let token = bytes.trim_ascii().to_vec();
+        let dir = path
+            .parent()
+            .and_then(Path::to_str)
+            .ok_or("reviewer_session_unreadable")?
+            .to_owned();
+        for key in launch::CLAUDE_HOST_SESSION_ENV {
+            if let Ok(value) = std::env::var(key)
+                && !value.is_empty()
+            {
+                let value = if key == "CLAUDE_SESSION_INGRESS_TOKEN_FILE" {
+                    path.to_str()
+                        .ok_or("reviewer_session_unreadable")?
+                        .to_owned()
+                } else {
+                    value
+                };
+                env.push((key.to_owned(), value));
+            }
+        }
+        files.push(path);
+        Some(HostSession { dir, token })
+    } else {
+        None
+    };
     let proxies = af_evidence::env::proxy::Proxies::read(&af_evidence::env::proxy::inherited(
         std::env::vars_os(),
     ))?;
     env.extend(proxies.env().iter().cloned());
-    let mut files = Vec::new();
     for key in REVIEWER_CA_ENV {
         let Some(source) = std::env::var_os(key).filter(|v| !v.is_empty()) else {
             continue;
@@ -150,7 +202,7 @@ fn reviewer_handed(base_dir: &Path, provider: &str) -> Result<Handed, &'static s
         env.push((key.to_owned(), shown));
         files.push(copy);
     }
-    Ok((env, files))
+    Ok((env, files, session))
 }
 
 /// A provider's subscription login copied into the reviewer's provider home
@@ -1212,6 +1264,8 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             superseded = true;
             break;
         }
+        // The token of a host session handed to this reviewer (output check).
+        let mut session_token: Option<Vec<u8>> = None;
         let outcome = match (&materialized, &written, &diff) {
             (Ok(()), Ok(()), Ok(_)) => {
                 let scratch = base_dir.join(format!("scratch-{}", slot.reviewer.provider));
@@ -1222,9 +1276,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                     .and_then(|()| reviewer_handed(&base_dir, &slot.reviewer.provider).ok());
                 match handed {
                     None => None,
-                    Some((handed_env, ca_files)) => {
+                    Some((handed_env, read_files, session)) => {
                         let mut input_files = vec![prefix_file.clone(), suffix_file.clone()];
-                        input_files.extend(ca_files);
+                        input_files.extend(read_files);
                         let mut profile = af_sandbox::reviewer_profile(
                             &ReviewerPaths {
                                 checkout: checkout.clone(),
@@ -1243,6 +1297,11 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                         );
                         profile.env.extend(handed_env);
                         let mut argv: Vec<OsString> = vec![slot.pin.path.clone().into_os_string()];
+                        if let Some(s) = session {
+                            // Before `-p`: the variadic option ends at the next flag.
+                            argv.extend(launch::claude_session_deny(&s.dir).map(OsString::from));
+                            session_token = Some(s.token);
+                        }
                         if slot.reviewer.provider == "claude"
                             && let Some(cap) = reserved_usd
                         {
@@ -1319,12 +1378,35 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         {
             unauthenticated.push(slot.reviewer.provider.clone());
         }
+        // A reviewer whose output holds the host session's credential is never
+        // kept (Stage 3 D2 follow-up): no text, no copy, `unavailable`, and no
+        // string read from that output reaches a fact — the model name from
+        // `modelUsage` and an outage's `request_id` are dropped (#116 review);
+        // the numeric usage stays.
+        let leaked = session_token.as_deref().is_some_and(|token| {
+            outcome.as_ref().is_some_and(|o| {
+                launch::holds_secret(&o.stdout, token) || launch::holds_secret(&o.stderr, token)
+            })
+        });
+        if leaked {
+            eprintln!(
+                "af continue: reviewer {} output withheld: it holds the host session credential",
+                slot.reviewer.provider
+            );
+        }
         // §21 2026-10-29: Claude's result envelope (its `result` is the
         // review text; not an envelope = unreadable), Codex's token line.
         let claude = (slot.reviewer.provider == "claude")
             .then(|| outcome.as_ref().and_then(|o| usage::claude_json(&o.stdout)))
             .flatten()
             .filter(|c| budget.is_some() || c.text.is_some());
+        let claude = claude.map(|mut c| {
+            if leaked {
+                c.model = None;
+                c.text = None;
+            }
+            c
+        });
         let review_text: Option<Vec<u8>> = match slot.reviewer.provider.as_str() {
             "claude" => claude
                 .as_ref()
@@ -1332,6 +1414,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 .map(|s| s.as_bytes().to_vec()),
             _ => outcome.as_ref().map(|o| o.stdout.clone()),
         };
+        let review_text = if leaked { None } else { review_text };
         let codex_tokens = (slot.reviewer.provider == "codex")
             .then(|| {
                 outcome
@@ -1368,6 +1451,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 ),
             _ => None,
         };
+        let outage = outage.map(|mut obs| {
+            if leaked {
+                obs.request_id = None;
+            }
+            obs
+        });
         let fact = match &outage {
             Some(obs) if !obs.category.consumes_attempt() => None,
             _ => {

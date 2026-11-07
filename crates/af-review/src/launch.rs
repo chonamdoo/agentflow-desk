@@ -181,6 +181,42 @@ pub fn auth_env(provider: &str) -> &'static [&'static str] {
     }
 }
 
+/// A host-managed Claude Code session (Stage 3 D2 follow-up): the variables a
+/// Claude reviewer gets **by name** when `CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST`
+/// is set and no [`auth_env`] key is. None of them holds the credential — the
+/// CLI reads it from the file `CLAUDE_SESSION_INGRESS_TOKEN_FILE` names, and
+/// that file alone joins the reviewer's read set.
+pub const CLAUDE_HOST_SESSION_ENV: [&str; 5] = [
+    "CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST",
+    "CLAUDE_SESSION_INGRESS_TOKEN_FILE",
+    "ANTHROPIC_BASE_URL",
+    "CLAUDE_CODE_ORGANIZATION_UUID",
+    "CLAUDE_CODE_ACCOUNT_UUID",
+];
+
+/// The Claude argv words that deny the reviewer's own file tools the
+/// directory holding the session token (an absolute-path permission rule,
+/// `//` prefix). The CLI's own authentication read is not a tool call.
+pub fn claude_session_deny(token_dir: &str) -> [String; 2] {
+    [
+        "--disallowedTools".to_owned(),
+        format!("Read(/{token_dir}/**)"),
+    ]
+}
+
+/// Whether `out` holds the session credential `token`, or a 16-byte prefix
+/// or suffix of it (a partial copy is still a leak).
+pub fn holds_secret(out: &[u8], token: &[u8]) -> bool {
+    if token.is_empty() {
+        return false;
+    }
+    let found = |needle: &[u8]| out.windows(needle.len()).any(|w| w == needle);
+    if found(token) {
+        return true;
+    }
+    token.len() > 16 && (found(&token[..16]) || found(&token[token.len() - 16..]))
+}
+
 /// Whether a reviewer that did not end cleanly failed to authenticate — a
 /// display-only classification (the fact stays `unavailable`). The Claude
 /// phrases are `[추정]` (not reproducible in the development container).
@@ -234,6 +270,31 @@ pub fn codex_outage(stderr: &[u8]) -> Option<(af_core::taxonomy::ProviderCategor
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_session_token_is_found_whole_or_by_a_16_byte_prefix_or_suffix() {
+        let token = b"fake-session-token-0123456789abcdef";
+        assert!(holds_secret(
+            b"x fake-session-token-0123456789abcdef y",
+            token
+        ));
+        assert!(holds_secret(b"prefix fake-session-tok", token));
+        assert!(holds_secret(b"suffix 0123456789abcdef.", token));
+        assert!(!holds_secret(b"fake-session-to 3456789abcdef", token));
+        assert!(!holds_secret(b"anything", b""));
+        assert!(holds_secret(b"short tok", b"tok"));
+    }
+
+    #[test]
+    fn the_session_deny_rule_is_an_absolute_read_rule_for_the_token_directory() {
+        assert_eq!(
+            claude_session_deny("/home/claude/.claude/remote"),
+            [
+                "--disallowedTools".to_owned(),
+                "Read(//home/claude/.claude/remote/**)".to_owned()
+            ]
+        );
+    }
+
     use super::*;
 
     fn r(provider: &str, model: Option<&str>) -> Reviewer {
