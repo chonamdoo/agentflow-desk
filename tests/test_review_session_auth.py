@@ -120,3 +120,24 @@ def test_without_the_managed_host_flag_nothing_is_handed(af_bin: Path, tmp_path:
     claude = _launch(rp, "claude")
     assert not any(k in claude["env_keys"] for k in SESSION_KEYS), claude["env_keys"]
     assert claude["probes"][str(token)] == "EACCES"
+
+
+def test_credential_bearing_reviewer_metadata_is_withheld_too(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — Stage 3 D2 후속(#116 Codex 리뷰 P1): 토큰이 리뷰 텍스트가 아니라 Claude envelope의 `modelUsage` 키나 `api_retry`의 `request_id`에 있어도 `cost.call.model_observed`·`provider.error.request_id`로 ledger에 들어가지 않는다 — 감지되면 그 문자열 metadata를 버리고 숫자 사용량만 남긴다."""
+    retry = json.dumps({"type": "system", "subtype": "api_retry", "error_status": 429,
+                        "retry_delay_ms": 1000, "request_id": TOKEN})
+    cases = [{"stdout": "ok\n\nverdict: approve\n", "model": TOKEN},       # modelUsage key
+             {"stdout": retry + "\n", "plain": True, "exit": 1}]          # api_retry request_id
+    for n, spec in enumerate(cases):
+        root = tmp_path / f"case{n}"
+        root.mkdir()
+        env, _, _ = _session(root)
+        rp, body, _ = rh.setup(af_bin, root)
+        rh.config(root, {"claude": spec, "codex": {"stdout": "ok\n\nverdict: approve\n"}})
+        _, result = rh.to_review(rp, body, env)
+        run_dir = lf.run_dir(rp.common, body["run"])
+        for path in run_dir.rglob("*"):
+            if path.is_file():
+                assert TOKEN[:16].encode() not in path.read_bytes(), (n, path)
+        assert TOKEN not in result.stdout + result.stderr
+        assert "output withheld" in result.stderr, (n, result.stderr)

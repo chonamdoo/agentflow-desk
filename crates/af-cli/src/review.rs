@@ -1378,21 +1378,11 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         {
             unauthenticated.push(slot.reviewer.provider.clone());
         }
-        // §21 2026-10-29: Claude's result envelope (its `result` is the
-        // review text; not an envelope = unreadable), Codex's token line.
-        let claude = (slot.reviewer.provider == "claude")
-            .then(|| outcome.as_ref().and_then(|o| usage::claude_json(&o.stdout)))
-            .flatten()
-            .filter(|c| budget.is_some() || c.text.is_some());
-        let review_text: Option<Vec<u8>> = match slot.reviewer.provider.as_str() {
-            "claude" => claude
-                .as_ref()
-                .and_then(|c| c.text.as_ref())
-                .map(|s| s.as_bytes().to_vec()),
-            _ => outcome.as_ref().map(|o| o.stdout.clone()),
-        };
         // A reviewer whose output holds the host session's credential is never
-        // kept: no text, no copy, `unavailable` (Stage 3 D2 follow-up).
+        // kept (Stage 3 D2 follow-up): no text, no copy, `unavailable`, and no
+        // string read from that output reaches a fact — the model name from
+        // `modelUsage` and an outage's `request_id` are dropped (#116 review);
+        // the numeric usage stays.
         let leaked = session_token.as_deref().is_some_and(|token| {
             outcome.as_ref().is_some_and(|o| {
                 launch::holds_secret(&o.stdout, token) || launch::holds_secret(&o.stderr, token)
@@ -1404,6 +1394,26 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 slot.reviewer.provider
             );
         }
+        // §21 2026-10-29: Claude's result envelope (its `result` is the
+        // review text; not an envelope = unreadable), Codex's token line.
+        let claude = (slot.reviewer.provider == "claude")
+            .then(|| outcome.as_ref().and_then(|o| usage::claude_json(&o.stdout)))
+            .flatten()
+            .filter(|c| budget.is_some() || c.text.is_some());
+        let claude = claude.map(|mut c| {
+            if leaked {
+                c.model = None;
+                c.text = None;
+            }
+            c
+        });
+        let review_text: Option<Vec<u8>> = match slot.reviewer.provider.as_str() {
+            "claude" => claude
+                .as_ref()
+                .and_then(|c| c.text.as_ref())
+                .map(|s| s.as_bytes().to_vec()),
+            _ => outcome.as_ref().map(|o| o.stdout.clone()),
+        };
         let review_text = if leaked { None } else { review_text };
         let codex_tokens = (slot.reviewer.provider == "codex")
             .then(|| {
@@ -1441,6 +1451,12 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 ),
             _ => None,
         };
+        let outage = outage.map(|mut obs| {
+            if leaked {
+                obs.request_id = None;
+            }
+            obs
+        });
         let fact = match &outage {
             Some(obs) if !obs.category.consumes_attempt() => None,
             _ => {
