@@ -328,3 +328,18 @@ path.write_text(json.dumps(handoff))
     row = next(r for r in sh.report(sh.af(rp, "status", "--run", body["run"]))["runs"] if r["run"] == body["run"])
     assert row["recovery"]["class"] == "abort_only" and row["recovery"]["state"] == "managed_unknown"
     assert Path(allocation["path"]).is_dir()
+
+
+def test_managed_worker_provider_gets_the_isolation_flags_that_stand_in_for_bare(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — #12 K6′(2026-11-08): 구독 spawn 경로는 `--bare`(OAuth 미사용)를 쓰지 않는다. 대신 reviewer와 같은 provider launcher의 격리 플래그가 저장소 확장(사용자 config·project doc·skill 지시)을 끈다. Codex worker의 실제 argv에 그 플래그가 있어야 한다."""
+    program = mh.FINISH.replace(
+        'git("add", "result.txt")',
+        'Path("argv.json").write_text(json.dumps(sys.argv[1:]))\ngit("add", "result.txt", "argv.json")', 1)
+    rp, body = mh.setup(af_bin, tmp_path, program)
+    process = mh.start(rp, body)
+    mh.allocated(rp, body)
+    result = mh.finish(process)
+    argv = json.loads(subprocess.check_output(
+        ["git", "--git-dir", str(rp.common), "show", f"{result['candidate']}:argv.json"], text=True))
+    for flag in ("--ignore-user-config", "project_doc_max_bytes=0", "skills.include_instructions=false", "--ephemeral"):
+        assert flag in argv, argv
