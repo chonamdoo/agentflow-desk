@@ -66,6 +66,7 @@ mod start;
 mod stopgate;
 mod store;
 mod summary;
+mod test_first;
 mod verify;
 mod watch;
 

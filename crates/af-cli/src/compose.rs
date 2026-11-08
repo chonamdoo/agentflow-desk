@@ -174,6 +174,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_shipped_bugfix_asset_is_the_builtin_graph_and_validates() {
+        let bytes = af_install::asset_bytes("compositions/bugfix/1.yaml").expect("embedded");
+        let limits = af_decl::policy::kit_defaults();
+        let loaded = load("bugfix", 1, bytes, &limits).expect("loads");
+        let builtin = graph::builtin("bugfix", 1).expect("built in");
+        assert_eq!(loaded.expanded, graph::expand(&builtin));
+        // A bug-fix graph that skips the gate (work exits to verify) is not
+        // the built-in graph: V19 refuses it.
+        let skipped = String::from_utf8_lossy(bytes).replace(
+            "work:       {exited: test_first}",
+            "work:       {exited: verify}",
+        );
+        assert!(load("bugfix", 1, skipped.as_bytes(), &limits).is_err());
+    }
+
+    #[test]
     fn the_shipped_core_stage1_asset_is_the_builtin_graph() {
         let bytes = af_install::asset_bytes("compositions/core-stage1/1.yaml").expect("embedded");
         let limits = af_decl::policy::kit_defaults();

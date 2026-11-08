@@ -1,0 +1,27 @@
+# bugfix@1 — the stage-1 bug-fix graph (proposal docs/design/proposals/bugfix-evidence-graph.md).
+# Same nodes as core-stage1@1 plus a controller test_first gate between work
+# and verify: the reproduction test must be absent or failing at the base,
+# failing at a test-only commit (RED) and passing at HEAD (GREEN). The kit
+# binary holds the same graph as data (V19); the kit tests keep the two equal.
+id: bugfix
+version: 1
+kind: graph
+description: bug-fix run — spec, one-task plan with its reproduction test, work, controller RED/GREEN check, verify, two reviewers, spec check, done
+entry: spec
+nodes:
+  spec:       {kind: spec, phase: spec_pending}
+  plan:       {kind: plan, phase: planned, max_tasks: 1, collector: true, rounds_max: policy.max_plan_revs}
+  work:       {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/work.md, collector: true, rounds_max: policy.review_rounds_max}
+  test_first: {kind: test_first, phase: verifying}
+  verify:     {kind: verify, phase: verifying, scope: run}
+  review:     {kind: review, phase: verifying, scope: run, min_approvals: 2}
+  spec_check: {kind: spec_check, phase: verifying}
+  done:       {kind: done, disposition: pr}
+routes:
+  spec:       {baselined: plan}
+  plan:       {validated: work}
+  work:       {exited: test_first}
+  test_first: {green: verify, missing: work}
+  verify:     {green: review, fail: work, error: '@blocked'}
+  review:     {approve: spec_check, request-changes: work}
+  spec_check: {met: done, unmet: plan}
