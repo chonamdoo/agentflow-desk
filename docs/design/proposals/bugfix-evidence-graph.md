@@ -81,6 +81,7 @@ routes:
 4. 판정과 무관하게 `evidence.test_first`를 한 건 append한다. 결속 실패는 `red: null` 또는 `green.sha`가 HEAD와 다르게 기록돼 해석기가 `missing`(rework → `work`)을 낸다.
 - 결속 실패는 `policy.integrity: warn`을 타지 않는다(§4 기존 규칙).
 - probe는 verify job과 같은 sandbox·toolchain·provision 경로를 쓴다. 새 실행 경로를 만들지 않는다.
+- 구현 기록(part 2, `crates/af-cli/src/test_first.rs`·`verify::probe`): (i) run의 spec artifact(`spec.baselined.artifact_path`, 작업 트리 `.agent-flow/spec.md`)는 RED diff와 GREEN의 "closure 밖 변경"에서 뺀다 — worker가 커밋하는 제어기 고정 파일이라 테스트도 수정도 아니고, 빼지 않으면 1단계 run의 RED는 항상 closure 밖을 건드린다. (ii) 결속 실패는 `green.sha: ""`로 기록한다(스키마에 판정 필드가 없다; `repair`는 `red: null`이 정상이라 `green.sha`만이 `missing` 신호다). 실패 사유는 `continue` 출력 `observed.test_first`(`missing:<사유>`)에만 남는다. (iii) `policy.max_red_probes` 키는 아직 없어 kit 상수 2를 쓴다. (iv) spool `red_candidate` 힌트는 미배선(후보는 diff 규칙으로만 고른다). (v) probe의 verify는 같은 sha·tree의 비-flaky `green|fail` receipt를 재사용하고 `evidence.spec`·`evidence.integrity`는 만들지 않는다(verify 노드 job의 몫); HEAD는 verify 노드에서 한 번 더 돈다(§9 integration verify 무캐시).
 
 ### 3.3 실패 모드
 | 모드 | 예 | 처리 |

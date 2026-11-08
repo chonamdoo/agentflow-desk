@@ -464,6 +464,7 @@ struct StackProfile {
     gates: Vec<Gate>,
     packages: Vec<String>,
     test_paths: Vec<String>,
+    test_config_paths: Vec<String>,
     /// `provision.gradle` (§32.x feat/1a-jvm-android-verify): `Some` makes
     /// the stack a JVM stack.
     gradle: Option<GradleDecl>,
@@ -483,7 +484,7 @@ struct GradleDecl {
     prefetch: bool,
 }
 
-fn pinned_stacks(records: &[Record]) -> Vec<StackPin> {
+pub(crate) fn pinned_stacks(records: &[Record]) -> Vec<StackPin> {
     records
         .iter()
         .find_map(|r| match &r.payload {
@@ -615,6 +616,7 @@ fn stack_profile(dir: &RunDir, pin: &StackPin) -> Option<StackProfile> {
         gates,
         packages: strings(&p["provision"]["packages"]),
         test_paths: strings(&p["test_paths"]),
+        test_config_paths: strings(&p["test_config_paths"]),
         gradle,
     })
 }
@@ -2758,6 +2760,30 @@ pub fn control_unavailable(sha: &str, stacks: &[String]) -> Vec<Map<String, Valu
 }
 
 pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> {
+    run_as(cx, sha, stacks, false)
+}
+
+/// The `test_first` probe's verify of `sha` (proposal
+/// `bugfix-evidence-graph.md` §3.2): the same pinned gates, sandbox and
+/// provisioning as [`run`], for a sha that is not the verify job's (the
+/// task's base, a RED candidate, HEAD). A stack that already holds a
+/// non-flaky `green|fail` receipt of `(sha, tree)` is reused, not re-run.
+/// No `evidence.spec` or `evidence.integrity` is derived: those belong to
+/// the verify node's job.
+pub fn probe(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> {
+    run_as(cx, sha, stacks, true)
+}
+
+/// Whether `(sha, tree, stack)` holds a reusable probe result.
+pub(crate) fn settled(records: &[Record], sha: &str, tree: &str, stack: &str) -> bool {
+    records.iter().any(|r| {
+        matches!(&r.payload, Payload::EvidenceVerify(v)
+            if v.sha == sha && v.tree_hash == tree && v.stack_id.as_deref() == Some(stack)
+                && !v.flaky && matches!(v.result, VerifyResult::Green | VerifyResult::Fail))
+    })
+}
+
+fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result<Ran, Fail> {
     let mut appended = Vec::new();
     let mut cleanup_failed = false;
     let tools = Toolchain::of(cx.record);
@@ -2847,10 +2873,18 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         }
         // Re-validate each job at its reservation (v2.10.13 re-review): the
         // `(sha, stack)` must still be unsettled now, under the lock.
-        let unsettled = af_core::next::verify_job(&records)
-            .filter(|(now, _)| now == sha)
-            .map(|(_, u)| u)
-            .unwrap_or_default();
+        let unsettled = if probe {
+            stacks
+                .iter()
+                .filter(|id| !settled(&records, sha, &expected_tree, id))
+                .cloned()
+                .collect()
+        } else {
+            af_core::next::verify_job(&records)
+                .filter(|(now, _)| now == sha)
+                .map(|(_, u)| u)
+                .unwrap_or_default()
+        };
         let pins = pinned_stacks(&records);
         let root = run_root(&records, cx.run)?;
         // 2026-11-07 (Stage 3b): a job of the same `(sha, stack)` that a live
@@ -2973,7 +3007,9 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         }
         let records = read_locked(cx.dir, cx.run)?;
         let mut facts = toolchain_facts(&records, &tools, &used);
-        facts.extend(spec_facts_when_settled(cx, &records, sha, &expected_tree));
+        if !probe {
+            facts.extend(spec_facts_when_settled(cx, &records, sha, &expected_tree));
+        }
         if !facts.is_empty() {
             let n = facts.len();
             appended.extend(append_held(cx.dir, &lock, cx.run, facts, &vec![None; n])?);
@@ -2988,7 +3024,8 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         matches!(&r.payload, Payload::EvidenceIntegrity(i)
             if i.sha == sha && i.tree_hash.as_deref() == Some(expected_tree.as_str()))
     });
-    if !ended(&records)
+    if !probe
+        && !ended(&records)
         && !recorded
         && let Some(fact) = integrity_fact(cx, &records, sha, &expected_tree)
     {
@@ -3000,6 +3037,34 @@ pub fn run(cx: &Context<'_>, sha: &str, stacks: &[String]) -> Result<Ran, Fail> 
         bundle_ok: true,
         cleanup_failed,
     })
+}
+
+/// `test_closure = test_paths[] ∪ test_config_paths[]` of the pinned
+/// profiles (§9 `evidence.test_first`), each part falling back to the kit
+/// defaults when no pinned profile declares it.
+pub(crate) fn test_closure(dir: &RunDir, records: &[Record]) -> Vec<String> {
+    let profiles: Vec<StackProfile> = pinned_stacks(records)
+        .iter()
+        .filter_map(|p| stack_profile(dir, p))
+        .collect();
+    let mut tests: Vec<String> = profiles.iter().flat_map(|s| s.test_paths.clone()).collect();
+    if tests.is_empty() {
+        tests = DEFAULT_TEST_PATHS.iter().map(|s| (*s).to_owned()).collect();
+    }
+    let mut config: Vec<String> = profiles
+        .iter()
+        .flat_map(|s| s.test_config_paths.clone())
+        .collect();
+    if config.is_empty() {
+        config = af_evidence::test_first::DEFAULT_CONFIG_PATHS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+    }
+    tests.extend(config);
+    tests.sort();
+    tests.dedup();
+    tests
 }
 
 /// The kit's default test paths when no pinned profile declares
@@ -3350,7 +3415,7 @@ fn append_series(
 }
 
 /// The JUnit cases of the required gates that ran, from a kept receipt.
-fn receipt_cases(dir: &RunDir, seq: u64) -> Vec<junit::Case> {
+pub(crate) fn receipt_cases(dir: &RunDir, seq: u64) -> Vec<junit::Case> {
     let Some(receipt) = dir
         .read_in("verify", &format!("{seq}.json"))
         .ok()

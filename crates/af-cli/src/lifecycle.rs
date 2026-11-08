@@ -1196,6 +1196,58 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         crate::interp::advance(&mut wr, &dir, &root, &run)?
     };
     decision = decide(&wr.records);
+    // The controller RED/GREEN probe (proposal bugfix-evidence-graph §3.2):
+    // the wait at a `test_first` invocation without a bound
+    // `evidence.test_first` — verify the base, the RED candidates and HEAD
+    // on the verify job's path, record one, and advance on it.
+    let probe_job = if opts.take_over || approval_refused || opts.observe_only {
+        None
+    } else {
+        af_core::next::test_first_job(&wr.records)
+    };
+    if let Some((invocation, head)) = probe_job {
+        match (ctl.as_ref(), af_install::self_installation()) {
+            (Some(ctl), Some(Installed::Present(record))) => {
+                wr.release();
+                let mut protect: Vec<PathBuf> = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .into_iter()
+                    .collect();
+                protect.push(w.leader.clone());
+                if let Some((_, path, _, _)) = &ws {
+                    protect.push(path.clone());
+                }
+                let cx = verify::Context {
+                    dir: &dir,
+                    run: &run,
+                    leader: &w.leader,
+                    common: &w.common,
+                    ctl,
+                    record: &record,
+                    protect,
+                };
+                let probed = crate::test_first::probe(&cx, &invocation, &head);
+                wr.acquire()?;
+                let probed = probed?;
+                wr.appended.extend(&probed.appended);
+                observed.insert("test_first".into(), json!(probed.outcome));
+                if probed.recorded {
+                    let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
+                    driven.edges += more.edges;
+                    if more.render.is_some() {
+                        driven.render = more.render;
+                    }
+                    if more.leader_ff.is_some() {
+                        driven.leader_ff = more.leader_ff;
+                    }
+                }
+                decision = decide(&wr.records);
+            }
+            _ => {
+                observed.insert("test_first".into(), json!("control_unavailable"));
+            }
+        }
+    }
     let mut verify_block = false;
     // A blocked verify outcome the ledger already records: re-running it
     // with the same outcome is the same blocked episode (§6: the same

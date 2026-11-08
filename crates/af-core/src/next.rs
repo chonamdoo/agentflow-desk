@@ -1057,9 +1057,8 @@ impl State {
     /// `test_first` (§9, v2.10.14): the controller's `evidence.test_first`
     /// bound to this invocation and the latest tree decides `green` (RED
     /// recorded for `new`, GREEN at the latest sha) or `missing`; without
-    /// one there is no step yet — the probe runner arrives with the first
-    /// composition that attaches the node (V12·V19 keep it out of a
-    /// stage-1 bundle until then).
+    /// one there is no step yet: `continue` runs the controller RED/GREEN
+    /// probe ([`State::test_first_job`]) and records one.
     fn test_first_step(&self, inv: &Invocation) -> Step {
         let sha = self.latest_tree().map(|(_, s)| s);
         let found = self.window(inv).rev().find_map(|r| match &r.payload {
@@ -1909,6 +1908,21 @@ impl State {
         let st = self.verify_state(&policy, from)?;
         (!st.unsettled.is_empty()).then_some((st.sha, st.unsettled))
     }
+
+    /// The `test_first` probe `continue` should run now (proposal
+    /// `bugfix-evidence-graph.md` §3.2): the active `test_first`
+    /// invocation without a bound `evidence.test_first`, and the latest
+    /// clean tree's sha (HEAD).
+    pub fn test_first_job(&self) -> Option<(String, String)> {
+        let exp = self.graph()?;
+        let inv = self.active()?;
+        if exp.node(&inv.path)?.kind != Kind::TestFirst {
+            return None;
+        }
+        let (_, sha) = self.latest_tree()?;
+        matches!(self.test_first_step(inv), Step::Wait(WaitOn::NoHandler))
+            .then(|| (inv.id.clone(), sha))
+    }
 }
 
 /// Attach the pending (pre-agent_step) attempts to the agent_step
@@ -2031,6 +2045,12 @@ pub fn fold(records: &[Record]) -> State {
 /// The verify `continue` should run for `records` (see [`State::verify_job`]).
 pub fn verify_job(records: &[Record]) -> Option<(String, Vec<String>)> {
     fold(records).verify_job()
+}
+
+/// The `test_first` probe `continue` should run for `records` (see
+/// [`State::test_first_job`]).
+pub fn test_first_job(records: &[Record]) -> Option<(String, String)> {
+    fold(records).test_first_job()
 }
 
 /// The Decision of a read ledger: the read error wins (damage is never
@@ -2290,6 +2310,46 @@ mod tests {
             tf_step(vec![tf_tree("g"), tf_evidence("i9", "repair", false, "g")]),
             Some("green")
         );
+    }
+
+    /// The `test_first` probe appends `evidence.verify` for the base and the
+    /// RED candidates (proposal bugfix-evidence-graph §3.2): a receipt of
+    /// another sha, or of HEAD before the verify invocation was entered,
+    /// is never the verify node's HEAD receipt.
+    #[test]
+    fn probe_receipts_of_other_shas_never_settle_the_head_verify() {
+        let verify = |sha: &str, result: &str| {
+            rec(
+                "evidence.verify",
+                json!({"sha": sha, "tree_hash": sha, "result": result, "stack_id": "s", "flaky": false}),
+            )
+        };
+        let read = read(
+            &ledger(vec![
+                verify("a", "green"),
+                verify("r", "fail"),
+                tf_tree("g"),
+                verify("g", "green"),
+            ]),
+            RUN,
+        );
+        assert!(read.error.is_none(), "{:?}", read.error);
+        let state = fold(&read.ledger.records);
+        let mut policy = state.policy().expect("pinned");
+        policy.stacks = serde_json::from_value(json!([{
+            "id": "s", "profile": "p", "digest": "d", "root": ".", "provision_root": ".",
+            "depends_on": [], "gates_always": false, "selected_by": "explicit",
+            "overrides_team": false, "ignored_overrides": [], "signals": []}]))
+        .expect("a stack pin");
+        let head_at = read.ledger.records.len() as Seq;
+        // From the start: only HEAD's own receipt settles HEAD.
+        let st = state.verify_state(&policy, 0).expect("a tree");
+        assert_eq!(st.sha, "g");
+        assert_eq!(st.receipts, vec![head_at]);
+        // From an invocation entered after the probe: nothing is settled.
+        let st = state.verify_state(&policy, head_at).expect("a tree");
+        assert_eq!(st.unsettled, vec!["s".to_owned()]);
+        assert!(st.keys.is_empty() && st.receipts.is_empty());
     }
 
     #[test]
