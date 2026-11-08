@@ -478,3 +478,14 @@ def test_declaration_digest_covers_team_local_and_staging(af_bin, tmp_path: Path
     dh.write(root / ".agent-flow" / "team.yaml", "# a comment does not change the declaration\nschema: 1\n"
              "profile: generic\npolicy_envelope:\n  stacks: {allow_override: [local, staging]}\n")
     assert _stacks(af_bin, root)["declaration_digest"] == first
+
+
+def test_gradle_profiles_put_their_build_scripts_in_the_test_closure():
+    """원장 해당 없음 — §9 `evidence.test_first`(#12 T, 2026-11-08): Gradle 스택은 build script가 어떤 테스트를 돌릴지 정한다. 그래서 JVM 프로필은 `test_config_paths`에 build script와 version catalog를 선언한다. 선언이 없으면 test closure가 pytest 기본값으로 떨어져 build script로 테스트를 끄는 우회를 RED/GREEN 결속이 보지 못한다."""
+    import pathlib
+    import yaml
+    root = pathlib.Path(__file__).resolve().parent.parent / "assets" / "profiles"
+    for name in ("android", "spring", "ktor"):
+        profile = yaml.safe_load((root / f"{name}.yaml").read_text())
+        config = profile.get("test_config_paths") or []
+        assert "**/build.gradle.kts" in config and "gradle/libs.versions.toml" in config, (name, config)
