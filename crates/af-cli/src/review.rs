@@ -205,6 +205,47 @@ fn reviewer_handed(base_dir: &Path, provider: &str) -> Result<Handed, &'static s
     Ok((env, files, session))
 }
 
+/// Codex usage of one reviewer job: the rollout files under its `CODEX_HOME`
+/// (`sessions/**/rollout-*.jsonl`), read for the job's window with the host
+/// adapter's parser (§32.x `feat/1b-codex-omp-adapters`). `None` when no
+/// rollout is there or nothing in it was observed.
+fn codex_rollout_usage(dir: &Path, since: &str, until: &str) -> Option<af_host::usage::HostUsage> {
+    fn walk(dir: &Path, out: &mut Vec<PathBuf>, depth: u8) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let path = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() && depth < 4 => walk(&path, out, depth + 1),
+                Ok(t)
+                    if t.is_file()
+                        && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            n.starts_with("rollout-") && n.ends_with(".jsonl")
+                        }) =>
+                {
+                    out.push(path);
+                }
+                _ => {}
+            }
+        }
+    }
+    let window = af_host::usage::Window::parse(since, until)?;
+    let pricing = crate::host::pricing().ok()?;
+    let mut files = Vec::new();
+    walk(&dir.join("sessions"), &mut files, 0);
+    files.sort();
+    let mut bytes = Vec::new();
+    for f in files {
+        bytes.extend(fs::read(f).ok()?);
+        bytes.push(b'\n');
+    }
+    let view = af_host::usage::collect_usage(af_host::Host::Codex, &bytes, window, &pricing);
+    (view.usage.status == CostStatus::Observed
+        || view.usage.status == CostStatus::ObservedFromTranscript)
+        .then_some(view.usage)
+}
+
 /// A provider's subscription login copied into the reviewer's provider home
 /// for one job (design §21, 2026-10-29 user decision): the reviewer never
 /// reads or writes the user's HOME; the controller copies the login in,
@@ -1266,6 +1307,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         }
         // The token of a host session handed to this reviewer (output check).
         let mut session_token: Option<Vec<u8>> = None;
+        // Codex's per-response token split, read from the job's own rollout
+        // before its home is released (the stderr total stays as before).
+        let mut codex_rollout: Option<af_host::usage::HostUsage> = None;
         let outcome = match (&materialized, &written, &diff) {
             (Ok(()), Ok(()), Ok(_)) => {
                 let scratch = base_dir.join(format!("scratch-{}", slot.reviewer.provider));
@@ -1352,6 +1396,11 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                         )
                         .ok();
                         if let Some(l) = login {
+                            // The home is this job's alone and the provider has
+                            // exited: the window is open-ended (a second-truncated
+                            // end would drop the last second's responses).
+                            codex_rollout =
+                                codex_rollout_usage(&l.dir, &started, "9999-12-31T23:59:59Z");
                             l.finish();
                         }
                         out
@@ -1499,6 +1548,18 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         });
         if let Some(total) = codex_tokens {
             call["total_tokens"] = json!(total);
+        }
+        // Unpriced (no OpenAI price is pinned): `usd` stays null; the split is
+        // the raw material a pinned price table can turn into dollars later.
+        if let Some(u) = &codex_rollout {
+            call["input_tokens"] = json!(u.input_tokens);
+            call["cache_read_input_tokens"] = json!(u.cache_read_input_tokens);
+            call["output_tokens"] = json!(u.output_tokens);
+            call["usd"] = json!(u.usd);
+            if !leaked {
+                call["model_observed"] = json!(u.model_observed);
+            }
+            call["status"] = json!("observed");
         }
         let call = verify::rec("cost.call", call);
         // The diagnostic copy is what the parser read (Claude: the `result`).

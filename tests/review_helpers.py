@@ -13,7 +13,7 @@ verdict subprocess"). What it prints and how it exits comes from the JSON
 file ``review.json`` next to the pinned executable — the pin directory is
 the one test-controlled place the reviewer profile lets it read (the
 reviewer gets no environment of ``continue``'s, #111 P1): ``{"<provider>"|"*": {"stdout": text,
-"stdout_b64": base64, "stderr": text, "plain": bool (Claude: no JSON envelope), "envelope": {fields over Claude's result envelope}, "usd": n, "tokens": "1,234", "refresh": text (written to $CODEX_HOME/auth.json), "exit": n, "sleep": s, "child": bool,
+"stdout_b64": base64, "stderr": text, "plain": bool (Claude: no JSON envelope), "envelope": {fields over Claude's result envelope}, "usd": n, "tokens": "1,234", "refresh": text (written to $CODEX_HOME/auth.json), "rollout": [lines] (a Codex rollout written under $CODEX_HOME/sessions, timestamps now), "exit": n, "sleep": s, "child": bool,
 "probe": [path], "probe_base": [relative path], "marker": text, "exec": [argv], "create": [path]}}`` —
 ``probe`` opens each path for reading (``{ppid}`` = the supervisor's pid) and logs only
 ``read``/``read:marker`` or the errno name, never the bytes; ``probe_base`` does the same (listing a
@@ -89,6 +89,18 @@ if codex_home:
     if spec.get("refresh") is not None:
         with open(os.path.join(codex_home, "auth.json"), "w") as handle:
             handle.write(spec["refresh"])
+    if spec.get("rollout"):
+        # A captured rollout (0.165.0) re-stamped to now, where Codex writes it.
+        import datetime
+        day = os.path.join(codex_home, "sessions", "2026", "11", "08")
+        os.makedirs(day, exist_ok=True)
+        now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        with open(os.path.join(day, "rollout-fixture.jsonl"), "w") as out:
+            for line in spec["rollout"]:
+                if line.strip():
+                    entry = json.loads(line)
+                    entry["timestamp"] = now
+                    out.write(json.dumps(entry) + "\n")
 marker = spec.get("marker", "").encode()
 probes = {}
 for raw in spec.get("probe", []):
