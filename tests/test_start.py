@@ -302,7 +302,8 @@ def test_attached_kit_skill_is_pinned_in_the_bundle_overlay(af_bin: Path, tmp_pa
 
 
 @pytest.mark.parametrize("config", (["extensions.worktreeConfig", "true"], ["core.logAllRefUpdates", "false"],
-                                    ["core.fsmonitor", "/tmp/x"], ["core.hooksPath", "hooks2"]))
+                                    ["core.fsmonitor", "/tmp/x"], ["core.hooksPath", "hooks2"],
+                                    ["filter.local.clean", "cat"], ["filter.local.smudge", "cat"]))
 def test_repositories_the_run_cannot_observe_are_refused(af_bin: Path, tmp_path: Path, config):
     """원장 해당 없음 — 설계 §7.1 (2): `extensions.worktreeConfig`·`core.logAllRefUpdates=false`·실행 파일을 지정하는 repo config(`policy.repo_config_executables: refuse`)는 rc 2, 잔류 0."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
@@ -359,3 +360,22 @@ def test_stage1_graph_is_the_only_loadable_composition(af_bin: Path, tmp_path: P
     graph = sh.one(rp, body["run"], "bundle.pinned")["graph"]
     assert (graph["id"], graph["version"]) == ("core-stage1", 1)
     assert graph["digest_expanded"] == lf.CORE_STAGE1_EXPANDED, graph
+
+
+def test_managed_full_model_pin_does_not_relax_stage_one_alias_validation(af_bin: Path, tmp_path: Path):
+    """Explicit managed provider/model pin is separate from the price catalogue."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    before = sh.residue(rp)
+    cases = [([], "worker=codex:gpt-6.1-sol"),
+             (["--managed"], "worker=gpt-6.1-sol"),
+             (["--managed"], "worker=codex:sonnet"),
+             (["--managed"], "worker=claude:opus"),
+             (["--managed"], "worker=claude:fable"),
+             (["--managed"], "reviewer=codex:gpt-6.1-sol")]
+    for flags, model in cases:
+        assert sh.refused(sh.start(rp, *flags, "--model", model))["refused"] == "unknown_model"
+        assert sh.residue(rp) == before
+    body, _ = sh.ok_start(rp, "--managed", "--model", "worker=codex:gpt-6.1-sol")
+    created = sh.one(rp, body["run"], "run.created")
+    assert created["managed_worker"] is True
+    assert created["providers"] == [{"role": "worker", "model": "codex:gpt-6.1-sol"}]

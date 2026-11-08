@@ -712,6 +712,44 @@ impl Git {
         .map_err(PublicationError::Unknown)?;
         Ok(())
     }
+    /// Controller-only FF: verify the published exact task candidate and CAS
+    /// the owned integration ref without dereferencing a symbolic alias.
+    pub fn advance_integration(
+        &self,
+        quarantine: &Quarantine,
+        expected: &str,
+    ) -> std::result::Result<(), PublicationError> {
+        oid(expected)?;
+        let refs = self.publication_refs(quarantine)?;
+        if refs.task.as_deref() != Some(quarantine.candidate.as_str())
+            || refs.integration.as_deref() != Some(expected)
+        {
+            return Err(invalid("integration CAS precondition changed").into());
+        }
+        let controller = Dir::open(&quarantine.controller_path)?;
+        if identity(&controller.fd)? != quarantine.controller_identity {
+            return Err(invalid("controller identity changed").into());
+        }
+        let run = quarantine
+            .branch
+            .split('/')
+            .nth(3)
+            .ok_or_else(|| invalid("missing run"))?;
+        let integration = format!("refs/heads/int-{run}");
+        reject_symbolic_ref(&controller, &integration)?;
+        reject_symbolic_ref(&controller, &quarantine.branch)?;
+        let transaction = format!(
+            "start\nverify {} {}\nupdate {} {} {}\nprepare\ncommit\n",
+            quarantine.branch, quarantine.candidate, integration, quarantine.candidate, expected
+        );
+        self.run_input(
+            &controller,
+            &["--git-dir=.", "update-ref", "--no-deref", "--stdin"],
+            Some(transaction.as_bytes()),
+        )
+        .map_err(PublicationError::Unknown)?;
+        Ok(())
+    }
     /// Read actual refs from the allocation-pinned controller after an Unknown.
     /// Observation does not retry, move integration, or adopt another repository.
     pub fn publication_refs(&self, quarantine: &Quarantine) -> Result<PublicationRefs> {

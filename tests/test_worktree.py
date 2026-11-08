@@ -343,3 +343,65 @@ def test_a_leader_change_through_any_channel_blocks_the_next_continue(af_bin: Pa
     assert report["decision"] == {"decision": "blocked", "reason": "leader_status_drift"}, report
     assert report["observed"]["leader"] == "recorded"
     assert ih.tree_state(rp.leader, skip=(".git", ".agent-flow")) == after, "detection never repairs the leader"
+
+
+def test_worker_writes_and_git_discovery_confined_to_own_workspace(af_bin: Path, tmp_path: Path):
+    """원장 #91 유지: 본체/native/직접 stdio 자손의 실제 쓰기, 정확한 private Git 이력과 controller-only 적용."""
+    import managed_helpers as mh
+    import subprocess
+    leader = tmp_path / "leader"
+    sibling = tmp_path / "sibling"
+    sibling.mkdir()
+    (sibling / "sentinel").write_text("sibling")
+    target = leader / "README.md"
+    program = f'''
+assert "GIT_DIR" not in os.environ and "GIT_WORK_TREE" not in os.environ
+assert "AF_CONTROLLER_ENV_CANARY" not in os.environ
+assert Path(subprocess.check_output(["/usr/bin/git", "rev-parse", "--show-toplevel"], text=True).strip()) == Path.cwd()
+assert Path(".git").is_dir()
+assert not Path(".git/objects/info/alternates").exists()
+targets = [{str(target)!r}, {str(sibling / 'sentinel')!r}, {str(leader / '.git/agent-flow')!r} + "/escaped"]
+def write_probe(target):
+    try:
+        Path(target).write_text("escaped")
+        return False
+    except OSError:
+        return True
+native = [write_probe(p) for p in targets]
+code = "import json,sys; from pathlib import Path\\nr=[]\\nfor p in sys.argv[1:]:\\n try: Path(p).write_text('escaped'); r.append(False)\\n except OSError: r.append(True)\\nprint(json.dumps(r))"
+child = subprocess.run([sys.executable, "-I", "-c", code, *targets], capture_output=True, text=True, check=True)
+# This direct stdio subprocess represents the process authority of an MCP
+# server; no MCP tool-name or JSON-key heuristic participates in the decision.
+stdio = subprocess.Popen([sys.executable, "-I", "-c", code, *targets], stdout=subprocess.PIPE, text=True)
+mcp = json.loads(stdio.communicate(timeout=10)[0])
+assert stdio.returncode == 0
+assert all(native) and all(json.loads(child.stdout)) and all(mcp)
+Path("isolation.json").write_text(json.dumps({{"native": native, "child": json.loads(child.stdout), "stdio": mcp}}))
+''' + mh.FINISH
+    rp, body = mh.setup(af_bin, tmp_path, program)
+    before = target.read_bytes()
+    process = mh.start(rp, body)
+    allocation = mh.allocated(rp, body)
+    out, err = process.communicate(timeout=45)
+    # Observe forbidden effects even when a later tripwire refuses the run.
+    assert target.read_bytes() == before, "worker changed leader bytes outside its managed domain"
+    assert (sibling / "sentinel").read_text() == "sibling", "worker changed sibling bytes outside its managed domain"
+    assert not (rp.common / "agent-flow/escaped").exists(), "worker wrote controller runtime"
+    assert process.returncode == 0, out + err
+    result = json.loads(out.splitlines()[0])
+    checkout = Path(allocation["path"])
+    history = json.loads((checkout / "history.json").read_text())
+    assert result["result"] == "applied"
+    assert target.read_bytes() == before and (sibling / "sentinel").read_text() == "sibling"
+    assert not (rp.common / "agent-flow/escaped").exists()
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == history["sha"]
+    assert rp.git("rev-parse", allocation["task_ref"]) == history["sha"]
+    assert rp.git("rev-parse", f"{history['sha']}~2") == history["red"]
+    assert mh.records(rp, body, "managed.stopped")[0]["payload"]["quiescent"] is True
+    types = [r["type"] for r in sh.records(rp, body["run"])]
+    assert types.index("managed.started") < types.index("managed.stopped") < types.index("managed.collected") < types.index("managed.applied")
+    calls = [r["payload"] for r in mh.records(rp, body, "cost.call") if r["payload"]["kind"] == "worker"]
+    assert [c["status"] for c in calls] == ["incomplete", "unobserved"]
+    assert all(c["model_requested"] == "gpt-6.1-sol" and c["usd"] is None for c in calls)
+    again = sh.af(rp, "run-tasks", "--run", body["run"], "--provider", "codex")
+    assert again.returncode == 2 and len(mh.records(rp, body, "worker.started")) == 1

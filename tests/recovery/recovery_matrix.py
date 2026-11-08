@@ -34,7 +34,7 @@ ABORT_ONLY_REASONS = frozenset({
     "schema_ahead", "timeout",
 })
 ABORT_ONLY_CONDITIONAL = {"revision_cap": "acks_exhausted"}
-ABORT_ONLY_STATES = frozenset({"git_missing", "runtime_replaced"})
+ABORT_ONLY_STATES = frozenset({"git_missing", "managed_unknown", "runtime_replaced"})
 
 
 def row(cls: str, exits: list[str], guards: list[str], producer: str | None = None) -> dict:
@@ -209,3 +209,5 @@ WAIT_STATES: dict[str, dict] = {
     "no_handler": {"exits": [], "guards": [],
                    "producer": "a handler-less kind of a later stage — the 1a graph has none"},
 }
+
+STATES["managed_unknown"] = _abort(["test_managed_worker::test_dead_supervisor_does_not_authorize_collection_or_relaunch"])

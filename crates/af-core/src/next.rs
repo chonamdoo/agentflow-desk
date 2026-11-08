@@ -581,6 +581,19 @@ impl State {
         if let Some(blocked) = self.leader.blocked() {
             return Next::just(Decision::Blocked(blocked));
         }
+        // A missing stop acknowledgement is Unknown, never implicit exit.
+        // Only controller collection/application can release this generation.
+        if self
+            .records
+            .iter()
+            .any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
+            && !self
+                .records
+                .iter()
+                .any(|r| matches!(r.payload, Payload::ManagedApplied(_)))
+        {
+            return Next::just(Decision::Blocked(Blocked::UnknownUnresolved));
+        }
         let active = self.active_id();
         if let Some(slot) = self
             .slots
@@ -1292,6 +1305,15 @@ impl State {
     }
 
     fn agent_step(&self, exp: &Expanded, policy: &Policy, inv: &Invocation) -> Step {
+        // This CLI unit owns one work invocation and cannot reserve a retry
+        // or generation for a re-entered work node, even after application.
+        if self
+            .records
+            .iter()
+            .any(|r| matches!(&r.payload, Payload::ManagedAllocated(a) if a.invocation != inv.id))
+        {
+            return Step::Block(Blocked::UnknownUnresolved);
+        }
         let owned = self.owned_attempts(exp, inv);
         let next_attempt = |task: &str| self.latest_attempt.get(task).copied().unwrap_or(0) + 1;
         let Some((seq, latest)) = owned.last().cloned() else {
@@ -1308,6 +1330,17 @@ impl State {
                 },
             );
         };
+        if self
+            .records
+            .iter()
+            .any(|r| matches!(&r.payload, Payload::RunCreated(c) if c.managed_worker == Some(true)))
+            && !self
+                .records
+                .iter()
+                .any(|r| matches!(&r.payload, Payload::ManagedApplied(a) if a.invocation == inv.id))
+        {
+            return Step::Need(Decision::Spawn, Effect::None);
+        }
         let failed = self.records.iter().any(|r| {
             r.seq > seq
                 && matches!(r.payload, Payload::TaskFailed(_))
@@ -2391,6 +2424,43 @@ mod tests {
         }
         assert_ne!(digest, "0".repeat(64));
         assert_eq!(blocked(&out), Some(Blocked::BundleInvalid));
+    }
+
+    #[test]
+    fn managed_reentry_blocks_before_reserving_another_attempt() {
+        let bytes = ledger(vec![
+            rec(
+                "managed.allocated",
+                json!({"generation": 1, "invocation": "work-first", "attempt": 3, "path": "/task", "base_oid": "a", "task_ref": "refs/heads/af/r/t1/head", "expected_integration": "a", "manifest_digest": "d"}),
+            ),
+            rec(
+                "managed.applied",
+                json!({"generation": 1, "invocation": "work-first", "attempt": 3, "candidate": "c"}),
+            ),
+            rec(
+                "node.entered",
+                json!({"invocation": "work-second", "path": "work", "kind": "agent_step", "scope": "task", "cause": "start", "inputs": {}}),
+            ),
+        ]);
+        let read = read(&bytes, RUN);
+        assert!(read.error.is_none(), "{:?}", read.error);
+        let state = fold(&read.ledger.records);
+        let step = state.agent_step(
+            &state.graph().unwrap(),
+            &state.policy().unwrap(),
+            state.active().unwrap(),
+        );
+        assert!(matches!(step, Step::Block(Blocked::UnknownUnresolved)));
+        assert_eq!(
+            crate::recovery::of_decision(
+                &read.ledger.records,
+                &Decision::Blocked(Blocked::UnknownUnresolved)
+            ),
+            Some((
+                crate::recovery::Class::AbortOnly,
+                vec![crate::recovery::Exit::Abort]
+            ))
+        );
     }
 
     #[test]

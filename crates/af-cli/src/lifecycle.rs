@@ -731,6 +731,18 @@ fn canonical(path: &Path) -> PathBuf {
     std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+pub(crate) fn observe_for_managed(run: &str) -> Result<(), (String, u8)> {
+    let opts = ContinueOpts {
+        select: Select {
+            run: Some(run.into()),
+            worktree: None,
+        },
+        observe_only: true,
+        ..Default::default()
+    };
+    continue_cmd(&opts).map(|_| ())
+}
+
 pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let w = here()?;
     if opts.command.is_some() || opts.resolve_command.is_some() || opts.inspect_action.is_some() {
@@ -746,7 +758,17 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(&w, &views, &run)?;
     let dir = open_run(&w.common, &run)?;
-    let read = read_records(&dir)?;
+    let root = w.common.join("agent-flow").join("runs").join(&run);
+    let mut read = read_records(&dir)?;
+    if !opts.observe_only
+        && !opts.take_over
+        && read.error.is_none()
+        && crate::managed::has_collectible(&read.ledger.records)
+    {
+        observe_for_managed(&run)?;
+        crate::managed::collect_for_continue(&run)?;
+        read = read_records(&dir)?;
+    }
     if read.error.is_some() {
         // Damage and newer schemas are reported, never written to.
         let decision = af_core::decide_read(&read);
@@ -763,6 +785,13 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 "run {run} was started by kit {pinned}; this kit is {VERSION} — continue it with the kit \
                  that started it, or `af abort --run {run}` (status, abort and replay run on any kit)"
             ),
+            2,
+        ));
+    }
+    if opts.take_over && crate::managed::enabled(&read.ledger.records) {
+        return Err((
+            "managed attempts are controller-owned; takeover is not supported by the first unit"
+                .into(),
             2,
         ));
     }
@@ -897,7 +926,19 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     if let (Some((_, path, true, _)), Some(ctl)) = (ws.as_ref(), ctl.as_ref())
         && observed.get("ws") == Some(&json!(WsState::Present))
     {
-        match verify::observe_tree(ctl, path, &wr.records) {
+        let tree = if crate::managed::enabled(&wr.records) {
+            crate::managed::observe_tree(
+                ctl,
+                &dir,
+                wr.lock.as_ref().expect("held"),
+                &root,
+                path,
+                &wr.records,
+            )
+        } else {
+            verify::observe_tree(ctl, path, &wr.records)
+        };
+        match tree {
             Ok(Some(tree)) => {
                 if verify::tree_is_new(&wr.records, &tree) {
                     wr.push(rec("evidence.tree", tree, None, None))?;
@@ -908,6 +949,9 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             }
             Ok(None) => {
                 observed.insert("tree".into(), json!("none"));
+            }
+            Err(_) if crate::managed::enabled(&wr.records) => {
+                return Err(("managed integration observation unavailable; no launch or result progression; generation preserved".into(), 2));
             }
             Err(_) => {
                 observed.insert("tree".into(), json!("unmeasured"));
@@ -1145,7 +1189,6 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
 
     // The interpreter's effects (§6 continue 전체): edges, the host
     // attempt, render, done — until it needs a verify, a reviewer or a person.
-    let root = w.common.join("agent-flow").join("runs").join(&run);
     // A take-over is the attempt rotation only: no advance (§6 U1 "전진 0").
     let mut driven = if opts.take_over || approval_refused || opts.observe_only {
         crate::interp::Driven::default()
@@ -1413,7 +1456,11 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             Payload::EvidenceTree(t) => Some(!t.clean),
             _ => None,
         });
-        if dirty == Some(true)
+        if dirty == Some(true) && crate::managed::enabled(&records) {
+            eprintln!(
+                "tree_hint: dirty — commit the integration changes, then run af continue again"
+            );
+        } else if dirty == Some(true)
             && let (Some(ctl), Some((_, path, _, _))) = (ctl.as_ref(), ws.as_ref())
             && let Some(hint) = crate::verify::tree_hint(ctl, path)
         {
@@ -2485,6 +2532,7 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     {
         return foreign();
     }
+    crate::managed::abort_stop(&run);
     let lock = match dir.lock() {
         Ok(lock) => lock,
         Err(e) => {

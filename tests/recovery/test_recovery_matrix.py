@@ -51,7 +51,7 @@ def design_abort_only() -> tuple[set[str], set[str], set[str]]:
     section = _design().split("### 32.x — PR 15(`feat/1-multi-work-recovery`) 구현 확정", 1)[1]
     reasons = re.search(r"사유 13개 `\{([^}]+)\}`", section)
     conditional = re.search(r"조건부 1개 `([a-z_]+)`", section)
-    states = re.search(r"상태 2개 `\{([^}]+)\}`", section)
+    states = re.search(r"상태 3개 `\{([^}]+)\}`", section)
     assert reasons and conditional and states
     split = lambda text: {re.sub(r"\(.*\)$", "", x.strip()) for x in text.split(",")}  # noqa: E731
     return split(reasons.group(1)), {conditional.group(1)}, split(states.group(1))
@@ -101,7 +101,7 @@ def test_every_blocked_reason_is_resume_closed_or_in_the_abort_only_enumeration(
 
 
 def test_abort_only_set_equals_the_fixed_enumeration(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 설계 §4.3 INV-9 "abort-only 집합이 커지면 guard가 RED"·§32.x PR 15·G44: abort-only = 사유 13 + 조건부 `revision_cap` + 상태 `{git_missing, runtime_replaced}` — 설계 문단·사전등록 matrix·바이너리 `abort_only`가 같다."""
+    """원장 해당 없음 — 설계 §4.3 INV-9 "abort-only 집합이 커지면 guard가 RED"·§32.x PR 15·G44: abort-only = 사유 13 + 조건부 `revision_cap` + 상태 `{git_missing, managed_unknown, runtime_replaced}` — 설계 문단·사전등록 matrix·바이너리 `abort_only`가 같다."""
     reasons, conditional, states = design_abort_only()
     assert reasons == rm.ABORT_ONLY_REASONS and len(reasons) == 13
     assert conditional == set(rm.ABORT_ONLY_CONDITIONAL)

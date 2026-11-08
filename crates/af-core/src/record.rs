@@ -211,6 +211,9 @@ pub enum CommandResult {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RunCreated {
+    /// New-run opt-in for the bounded managed worker CLI (§7.1a).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_worker: Option<bool>,
     pub kit_version: String,
     pub render_format: String,
     pub pricing_digest: String,
@@ -612,6 +615,75 @@ pub struct WorkerStarted {
     pub start_time: Option<u64>,
     #[serde(default)]
     pub pgid: Option<u32>,
+}
+
+/// Controller-authored generation allocation; never a worker completion claim.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedAllocated {
+    pub generation: u32,
+    pub invocation: String,
+    pub attempt: u64,
+    pub path: String,
+    pub base_oid: String,
+    pub task_ref: String,
+    pub expected_integration: String,
+    pub manifest_digest: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedStarted {
+    pub generation: u32,
+    pub invocation: String,
+    pub attempt: u64,
+    pub provider: String,
+    pub model_requested: String,
+    pub provider_path: String,
+    pub provider_version: String,
+    pub provider_digest: String,
+    pub argv_digest: String,
+    pub boot_epoch: String,
+    pub namespace_dev: u64,
+    pub namespace_ino: u64,
+    pub supervisor_pid: u32,
+    pub supervisor_start: u64,
+}
+
+/// Only the original live supervisor may attest to descendant quiescence.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedStopped {
+    pub generation: u32,
+    pub invocation: String,
+    pub attempt: u64,
+    pub quiescent: bool,
+    pub exit_code: Option<i32>,
+    pub signal: Option<i32>,
+    pub interrupted: bool,
+    pub timed_out: bool,
+    pub escaped: bool,
+    pub output_truncated: bool,
+    pub spawn_errno: Option<i32>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedCollected {
+    pub generation: u32,
+    pub invocation: String,
+    pub attempt: u64,
+    pub candidate: String,
+    pub handoff_digest: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedApplied {
+    pub generation: u32,
+    pub invocation: String,
+    pub attempt: u64,
+    pub candidate: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -1826,6 +1898,11 @@ pub enum Payload {
     AttemptReserved(AttemptReserved),
     AttemptCancelled(AttemptCancelled),
     WorkerStarted(WorkerStarted),
+    ManagedAllocated(ManagedAllocated),
+    ManagedStarted(ManagedStarted),
+    ManagedStopped(ManagedStopped),
+    ManagedCollected(ManagedCollected),
+    ManagedApplied(ManagedApplied),
     WorkerTurnStarted(WorkerTurn),
     WorkerTurnEnded(WorkerTurn),
     WorkerExited(WorkerExited),
@@ -1908,6 +1985,11 @@ record_types! {
     "attempt.reserved" => AttemptReserved,
     "attempt.cancelled" => AttemptCancelled,
     "worker.started" => WorkerStarted,
+    "managed.allocated" => ManagedAllocated,
+    "managed.started" => ManagedStarted,
+    "managed.stopped" => ManagedStopped,
+    "managed.collected" => ManagedCollected,
+    "managed.applied" => ManagedApplied,
     "worker.turn_started" => WorkerTurnStarted,
     "worker.turn_ended" => WorkerTurnEnded,
     "worker.exited" => WorkerExited,

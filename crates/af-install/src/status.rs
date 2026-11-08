@@ -344,6 +344,12 @@ fn recovery(
         None => Value::Null,
         Some((class, exits)) => {
             let mut out = json!({"class": class, "exits": exits});
+            if af_core::recovery::managed_unknown(records.unwrap_or(&[])) {
+                out["state"] = json!("managed_unknown");
+                out["detail"] = json!(
+                    "managed stop authority is unproven or the bounded generation is exhausted; abort preserves generation and owner; abort is not stop or cleanup proof"
+                );
+            }
             if *decision == af_core::Decision::Blocked(af_core::Blocked::LedgerCorrupt) {
                 out["state"] = json!("ledger_corrupt");
             }

@@ -1,0 +1,330 @@
+"""Stop, fencing and Unknown contracts through the installed af binary."""
+from __future__ import annotations
+import json
+import os
+import signal
+import subprocess
+from pathlib import Path
+import install_helpers as ih
+import start_helpers as sh
+import managed_helpers as mh
+
+
+def test_cancel_fences_late_output_and_preserves_user_leader(af_bin: Path, tmp_path: Path):
+    rp, body = mh.setup(af_bin, tmp_path, mh.FINISH + '\nPath("ready").write_text("ready")\ntime.sleep(60)\n')
+    process = mh.start(rp, body)
+    allocation = mh.allocated(rp, body)
+    checkout = Path(allocation["path"])
+    mh.wait(lambda: (checkout / "ready").exists())
+    (rp.leader / "README.md").write_text("user edit\n")
+    result = sh.af(rp, "cancel", "--run", body["run"], "--task", "t1")
+    assert result.returncode == 0, result.stdout + result.stderr
+    process.communicate(timeout=30)
+    assert not mh.records(rp, body, "managed.applied") and not mh.records(rp, body, "managed.collected")
+    assert (rp.leader / "README.md").read_text() == "user edit\n"
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == allocation["expected_integration"]
+    assert checkout.is_dir()
+    assert sh.af(rp, "run-tasks", "--collect", "--run", body["run"]).returncode == 2
+
+
+def test_dead_supervisor_does_not_authorize_collection_or_relaunch(af_bin: Path, tmp_path: Path):
+    rp, body = mh.setup(af_bin, tmp_path, mh.FINISH + '\nPath("ready").write_text(str(os.getpid()))\ntime.sleep(60)\n')
+    process = mh.start(rp, body)
+    allocation = mh.allocated(rp, body)
+    checkout = Path(allocation["path"])
+    child = int(mh.wait(lambda: (checkout / "ready").read_text() if (checkout / "ready").exists() else None))
+    process.kill()
+    process.communicate(timeout=10)
+    try:
+        collect = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
+        assert collect.returncode == 2 and "unknown" in (collect.stdout + collect.stderr).lower()
+        retry = sh.af(rp, "run-tasks", "--run", body["run"], "--provider", "codex")
+        assert retry.returncode == 2
+        assert not mh.records(rp, body, "managed.stopped") and not mh.records(rp, body, "managed.applied")
+        assert len(mh.records(rp, body, "worker.started")) == 1
+        status = sh.report(sh.af(rp, "status", "--run", body["run"]))
+        row = next(r for r in status["runs"] if r["run"] == body["run"])
+        assert row["decision"] == {"decision": "blocked", "reason": "unknown_unresolved"}
+        assert row["recovery"]["class"] == "abort_only"
+    finally:
+        os.kill(child, signal.SIGKILL)
+
+
+def test_descendant_outliving_provider_is_stopped_before_collection(af_bin: Path, tmp_path: Path):
+    program = '''
+child = subprocess.Popen([sys.executable, "-I", "-c", "import os,time; from pathlib import Path; Path('descendant').write_text(str(os.getpid())); time.sleep(60)"], start_new_session=True)
+while not Path("descendant").exists(): time.sleep(.01)
+''' + mh.FINISH
+    rp, body = mh.setup(af_bin, tmp_path, program)
+    process = mh.start(rp, body)
+    allocation = mh.allocated(rp, body)
+    checkout = Path(allocation["path"])
+    child = int(mh.wait(lambda: (checkout / "descendant").read_text() if (checkout / "descendant").exists() else None))
+    process.communicate(timeout=30)
+    stopped = mh.records(rp, body, "managed.stopped")[0]["payload"]
+    assert stopped["quiescent"] and stopped["escaped"]
+    assert not Path(f"/proc/{child}").exists()
+    assert not mh.records(rp, body, "managed.applied")
+
+
+import pytest
+
+
+def _paused(process):
+    path = Path(f"/proc/{process.pid}/status")
+    return path.exists() and any(line.startswith("State:") and "T" in line for line in path.read_text().splitlines())
+
+
+@pytest.mark.parametrize("cut", ["stopped", "task_ref", "int_ref", "checkout"])
+def test_stop_and_application_ack_loss_resumes_exact_candidate_once(af_bin: Path, tmp_path: Path, cut):
+    rp, body = mh.setup(af_bin, tmp_path)
+    process = mh.start(rp, body, {"AF_TEST_MANAGED_PAUSE": cut})
+    allocation = mh.allocated(rp, body)
+    mh.wait(lambda: _paused(process))
+    process.kill()
+    process.communicate(timeout=10)
+    checkout = Path(allocation["path"])
+    candidate = json.loads((checkout / "history.json").read_text())["sha"]
+    assert mh.records(rp, body, "managed.stopped")[0]["payload"]["quiescent"]
+    assert not mh.records(rp, body, "managed.applied")
+    result = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sh.report(result)["candidate"] == candidate
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == candidate
+    types = [r["type"] for r in sh.records(rp, body["run"])]
+    assert types.count("managed.applied") == types.count("worker.started") == 1
+    assert types.count("managed.collected") == 1
+    result = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
+    assert result.returncode == 0 and sh.report(result)["result"] == "already_applied"
+    assert len(mh.records(rp, body, "managed.applied")) == 1
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == candidate
+
+
+def test_changed_integration_head_is_preserved_instead_of_adopting_late_result(af_bin: Path, tmp_path: Path):
+    rp, body = mh.setup(af_bin, tmp_path)
+    process = mh.start(rp, body, {"AF_TEST_MANAGED_PAUSE": "stopped"})
+    allocation = mh.allocated(rp, body)
+    mh.wait(lambda: _paused(process))
+    process.kill()
+    process.communicate(timeout=10)
+    ws = sh.ws_of(body)
+    (ws / "user.txt").write_text("user work\n")
+    rp.git("add", "user.txt", cwd=ws)
+    rp.git("-c", "user.name=u", "-c", "user.email=u@e", "commit", "-q", "-m", "user change", cwd=ws)
+    moved = ih.git(ws, "rev-parse", "HEAD")
+    result = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert ih.git(ws, "rev-parse", "HEAD") == moved and (ws / "user.txt").read_text() == "user work\n"
+    assert not mh.records(rp, body, "managed.applied")
+    assert Path(allocation["path"]).is_dir()
+
+
+def test_late_handoff_binding_cannot_be_adopted(af_bin: Path, tmp_path: Path):
+    rp, body = mh.setup(af_bin, tmp_path)
+    process = mh.start(rp, body, {"AF_TEST_MANAGED_PAUSE": "stopped"})
+    allocation = mh.allocated(rp, body)
+    mh.wait(lambda: _paused(process))
+    process.kill()
+    process.communicate(timeout=10)
+    path = Path(allocation["path"]) / ".agent-flow-scratch/handoff.json"
+    value = json.loads(path.read_text())
+    value["binding"]["attempt"] -= 1
+    path.write_text(json.dumps(value))
+    result = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == allocation["expected_integration"]
+    assert result.returncode == 2 and "stale_binding" in result.stderr
+    assert not mh.records(rp, body, "managed.collected") and not mh.records(rp, body, "managed.applied")
+    row = next(r for r in sh.report(sh.af(rp, "status", "--run", body["run"]))["runs"] if r["run"] == body["run"])
+    assert row["recovery"]["class"] == "abort_only" and row["recovery"]["state"] == "managed_unknown"
+
+
+def test_wrong_cancel_task_cannot_stop_or_reassign_the_worker(af_bin: Path, tmp_path: Path):
+    rp, body = mh.setup(af_bin, tmp_path, 'Path("ready").write_text("ready")\ntime.sleep(60)\n')
+    process = mh.start(rp, body)
+    allocation = mh.allocated(rp, body)
+    mh.wait(lambda: (Path(allocation["path"]) / "ready").exists())
+    try:
+        result = sh.af(rp, "cancel", "--run", body["run"], "--task", "foreign")
+        assert result.returncode == 2 and process.poll() is None
+        assert not mh.records(rp, body, "attempt.cancelled")
+        assert sh.af(rp, "continue", "--run", body["run"], "--worktree", f"int-{body['run']}", "--take-over").returncode == 2
+        assert len(mh.records(rp, body, "worker.started")) == 1
+    finally:
+        sh.af(rp, "cancel", "--run", body["run"], "--task", "t1")
+        process.communicate(timeout=30)
+
+
+def test_managed_task_name_is_explicit_and_title_is_never_a_shell_program(af_bin: Path, tmp_path: Path):
+    """원장 #144 유지: opaque task id, no lossy slug or shell delegation."""
+    marker = tmp_path / "should-not-exist"
+    title = f"로그인 화면 Figma 구현; touch {marker}"
+    rp, body = mh.setup(af_bin, tmp_path, title=title)
+    process = mh.start(rp, body)
+    allocation = mh.allocated(rp, body)
+    mh.finish(process)
+    assert allocation["task_ref"] == f"refs/heads/af/{body['run']}/t1/head"
+    assert not marker.exists()
+    assert not any("dropped" in str(r["payload"]) for r in sh.records(rp, body["run"]))
+
+
+def test_worker_git_config_hooks_and_filters_are_not_executed_by_collection(af_bin: Path, tmp_path: Path):
+    marker = tmp_path / "privileged-filter-executed"
+    poison = f'''
+git("config", "core.hooksPath", str(Path.cwd() / "evil-hooks"))
+Path("evil-hooks").mkdir()
+Path("evil-hooks/post-checkout").write_text("#!/bin/sh\\ntouch {marker}\\n")
+Path("evil-hooks/post-checkout").chmod(0o755)
+git("config", "filter.evil.smudge", "touch {marker}")
+git("config", "filter.evil.clean", "cat")
+Path(".gitattributes").write_text("result.txt filter=evil\\n")
+git("add", ".gitattributes")
+git("commit", "-q", "-m", "attributes are data")
+sha = git("rev-parse", "HEAD")
+binding["sha"] = sha
+Path(".agent-flow-scratch/handoff.json").write_text(json.dumps({{"schema": 1, "binding": binding, "objective": "fixture work", "open_decisions": [], "final": True}}))
+'''
+    rp, body = mh.setup(af_bin, tmp_path, mh.FINISH + poison)
+    # A trusted controller config with the same filter name is deliberately
+    # present too. Quarantine checkout must use /dev/null global config.
+    config = rp.common / "agent-flow/gitconfig"
+    config.write_text(config.read_text() + f'\n[filter "evil"]\n\tsmudge = touch {marker}\n')
+    process = mh.start(rp, body)
+    result = mh.finish(process)
+    assert result["result"] == "applied" and not marker.exists()
+    assert (sh.ws_of(body) / "result.txt").read_text() == "second\n"
+
+
+def test_abort_after_durable_stop_never_applies_late_result(af_bin: Path, tmp_path: Path):
+    rp, body = mh.setup(af_bin, tmp_path)
+    process = mh.start(rp, body, {"AF_TEST_MANAGED_PAUSE": "stopped"})
+    allocation = mh.allocated(rp, body)
+    mh.wait(lambda: _paused(process))
+    process.kill()
+    process.communicate(timeout=10)
+    (rp.leader / "README.md").write_text("user leader edit\n")
+    result = sh.af(rp, "abort", "--run", body["run"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    result = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
+    assert result.returncode == 2
+    assert not mh.records(rp, body, "managed.applied")
+    assert not mh.records(rp, body, "managed.collected")
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == allocation["expected_integration"]
+    assert Path(allocation["path"]).is_dir()
+    assert (rp.leader / "README.md").read_text() == "user leader edit\n"
+
+
+def test_ignored_user_file_after_ref_ack_loss_is_never_overwritten(af_bin: Path, tmp_path: Path):
+    rp, body = mh.setup(af_bin, tmp_path)
+    process = mh.start(rp, body, {"AF_TEST_MANAGED_PAUSE": "int_ref"})
+    allocation = mh.allocated(rp, body)
+    mh.wait(lambda: _paused(process))
+    process.kill()
+    process.communicate(timeout=10)
+    ws = sh.ws_of(body)
+    exclude = rp.common / "info/exclude"
+    exclude.write_text(exclude.read_text() + "\nresult.txt\n")
+    (ws / "result.txt").write_text("user ignored bytes\n")
+    candidate = ih.git(ws, "rev-parse", "HEAD")
+    result = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert (ws / "result.txt").read_text() == "user ignored bytes\n"
+    assert ih.git(ws, "rev-parse", "HEAD") == candidate
+    assert not mh.records(rp, body, "managed.applied")
+    assert Path(allocation["path"]).is_dir()
+
+
+def test_collection_ack_recovery_observes_through_sterile_git_view(af_bin: Path, tmp_path: Path):
+    global_marker = tmp_path / "global-filter"
+    global_command = f"sh -c 'touch {global_marker}; cat'"
+    def configure(rp):
+        config = rp.common / "agent-flow/gitconfig"
+        config.write_text(config.read_text() + f'\n[filter "global"]\n\tclean = {json.dumps(global_command)}\n\tsmudge = {json.dumps(global_command)}\n')
+    poison = """
+Path(".gitattributes").write_text("result.txt filter=global\\n")
+git("add", ".gitattributes")
+git("commit", "-q", "-m", "attributes remain data")
+binding["sha"] = git("rev-parse", "HEAD")
+Path(".agent-flow-scratch/handoff.json").write_text(json.dumps({"schema": 1, "binding": binding, "objective": "fixture work", "open_decisions": [], "final": True}))
+"""
+    rp, body = mh.setup(af_bin, tmp_path, mh.FINISH + poison, configure=configure)
+    process = mh.start(rp, body, {"AF_TEST_MANAGED_PAUSE": "checkout"})
+    mh.allocated(rp, body)
+    mh.wait(lambda: _paused(process))
+    process.kill()
+    process.communicate(timeout=10)
+    assert not global_marker.exists()
+    # Require a content recheck while preserving the exact candidate bytes.
+    # A warm stat cache can otherwise hide an executable clean filter.
+    result_path = sh.ws_of(body) / "result.txt"
+    stat = result_path.stat()
+    os.utime(result_path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 2_000_000_000))
+    index = Path(ih.git(sh.ws_of(body), "rev-parse", "--path-format=absolute", "--git-path", "index"))
+    index_digest = ih.sha256(index)
+    result = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
+    assert not global_marker.exists(), "forbidden outside marker created by privileged Git while observing candidate attributes"
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert ih.sha256(index) == index_digest, "read-only collection observation refreshed the actual integration index"
+    assert len(mh.records(rp, body, "managed.applied")) == 1
+    (sh.ws_of(body) / "result.txt").write_text("user dirty bytes\n")
+    sh.af(rp, "continue", "--run", body["run"])
+    assert not global_marker.exists()
+    assert not mh.records(rp, body, "evidence.tree")[-1]["payload"]["clean"]
+
+
+def test_controller_records_managed_handoff_for_existing_continuation(af_bin: Path, tmp_path: Path):
+    rp, body = mh.setup(af_bin, tmp_path)
+    process = mh.start(rp, body)
+    mh.allocated(rp, body)
+    result = mh.finish(process)
+    checkpoints = mh.records(rp, body, "handoff.written")
+    assert len(checkpoints) == 1
+    assert checkpoints[0]["payload"]["valid"] and checkpoints[0]["payload"]["final"]
+    assert any(r["payload"]["sha"] == result["candidate"] and r["payload"]["clean"]
+               for r in mh.records(rp, body, "evidence.tree"))
+
+
+@pytest.mark.parametrize("bad", ["missing", "schema"])
+def test_stopped_invalid_handoff_is_abort_only_without_relaunch(af_bin: Path, tmp_path: Path, bad):
+    tail = '\nPath(".agent-flow-scratch/handoff.json").unlink()\n' if bad == "missing" else '\nPath(".agent-flow-scratch/handoff.json").write_text("{")\n'
+    rp, body = mh.setup(af_bin, tmp_path, mh.FINISH + tail)
+    process = mh.start(rp, body)
+    allocation = mh.allocated(rp, body)
+    process.communicate(timeout=45)
+    assert process.returncode == 2
+    assert mh.records(rp, body, "managed.stopped")[0]["payload"]["quiescent"]
+    assert mh.records(rp, body, "task.failed")[0]["payload"]["cause"] == "invalid_output"
+    row = next(r for r in sh.report(sh.af(rp, "status", "--run", body["run"]))["runs"] if r["run"] == body["run"])
+    assert row["recovery"]["class"] == "abort_only" and row["recovery"]["state"] == "managed_unknown"
+    assert sh.af(rp, "run-tasks", "--collect", "--run", body["run"]).returncode == 2
+    assert sh.af(rp, "run-tasks", "--run", body["run"], "--provider", "codex").returncode == 2
+    assert len(mh.records(rp, body, "worker.started")) == 1
+    assert not mh.records(rp, body, "managed.applied")
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == allocation["expected_integration"]
+
+
+def test_first_unit_open_decisions_refuses_before_publication(af_bin: Path, tmp_path: Path):
+    tail = '''
+path = Path(".agent-flow-scratch/handoff.json")
+handoff = json.loads(path.read_text())
+handoff["open_decisions"] = [{"id": "need-user", "question": "Choose behavior", "options": ["A", "B"], "blocking": True}]
+path.write_text(json.dumps(handoff))
+'''
+    rp, body = mh.setup(af_bin, tmp_path, mh.FINISH + tail)
+    process = mh.start(rp, body)
+    allocation = mh.allocated(rp, body)
+    out, err = process.communicate(timeout=45)
+    # Refuse the unsupported declaration before either ref can publish it,
+    # even if a later continuation would reject the now-open decision.
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == allocation["expected_integration"]
+    task_ref = subprocess.run(["/usr/bin/git", "show-ref", "--verify", "--quiet", allocation["task_ref"]], cwd=rp.leader, capture_output=True, timeout=10)
+    assert task_ref.returncode == 1, "unsupported handoff published a task ref"
+    assert process.returncode == 2, out + err
+    assert "managed first unit unsupported open_decisions; generation preserved" in err
+    assert mh.records(rp, body, "managed.stopped")[0]["payload"]["quiescent"]
+    assert mh.records(rp, body, "task.failed")[0]["payload"]["cause"] == "invalid_output"
+    assert not mh.records(rp, body, "managed.collected")
+    assert not mh.records(rp, body, "managed.applied")
+    assert not mh.records(rp, body, "decision.opened")
+    row = next(r for r in sh.report(sh.af(rp, "status", "--run", body["run"]))["runs"] if r["run"] == body["run"])
+    assert row["recovery"]["class"] == "abort_only" and row["recovery"]["state"] == "managed_unknown"
+    assert Path(allocation["path"]).is_dir()
