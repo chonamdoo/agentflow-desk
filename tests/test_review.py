@@ -1365,6 +1365,31 @@ def test_codex_reviewer_uses_the_subscription_login_copy_and_writes_back_a_refre
     assert "codex_home" not in rh.launches(keyed_rp, "codex")[0]
 
 
+def test_codex_reviewer_cost_splits_tokens_from_its_own_rollout(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — #12 비용 측정 보완(2026-11-08): 구독 로그인 Codex reviewer의 `cost.call`은 stderr 합계(`total_tokens`)에 더해, 그 job의 `CODEX_HOME` rollout에서 입력(비캐시)·캐시 읽기·출력 토큰과 관측 모델을 기록한다. 가격표에 OpenAI 모델이 없으므로 `usd`는 null이다. rollout이 없으면 분할 칸은 null로 남는다."""
+    rollout = Path(__file__).parent / "fixtures" / "host" / "codex_rollout.jsonl"
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    original = rp.home / ".codex" / "auth.json"
+    original.parent.mkdir(parents=True)
+    original.write_text('{"tokens": "ORIGINAL"}', encoding="utf-8")
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {"codex": {"tokens": "2,345", "rollout": rollout.read_text().splitlines()}}))
+    assert rh.decision(result) == {"decision": "done"}, result.stdout + result.stderr
+    [codex] = [r["payload"] for r in vh.records(rp, body) if r["type"] == "cost.call"
+               and r["payload"]["kind"] == "reviewer" and r["payload"]["status"] != "incomplete"
+               and r["payload"].get("total_tokens") is not None]
+    assert codex["total_tokens"] == 2345 and codex["usd"] is None and codex["status"] == "observed"
+    assert (codex["input_tokens"], codex["cache_read_input_tokens"], codex["output_tokens"]) == (16, 4, 10)
+    assert codex["model_observed"] == "mock-model"
+
+    bare_rp, bare_body, _ = rh.setup(af_bin, tmp_path / "bare")
+    (bare_rp.home / ".codex").mkdir(parents=True)
+    (bare_rp.home / ".codex" / "auth.json").write_text("{}", encoding="utf-8")
+    rh.to_review(bare_rp, bare_body, rh.config(tmp_path / "bare", {"codex": {"tokens": "2,345"}}))
+    [bare] = [r["payload"] for r in vh.records(bare_rp, bare_body) if r["type"] == "cost.call"
+              and r["payload"].get("total_tokens") is not None]
+    assert bare["input_tokens"] is None and bare["output_tokens"] is None and bare["total_tokens"] == 2345
+
+
 def test_reviewer_cost_is_observed_from_claude_json_and_codex_token_line(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §16.2·§21(2026-10-29): Claude reviewer는 `--output-format json` — `result`가 리뷰 본문(진단 사본도 그 본문), `total_cost_usd`·usage·model이 `cost.call` observed; JSON이 아닌 Claude 출력은 approve가 아니다(fail-closed); Codex는 stderr `tokens used` 합계를 `total_tokens`로, usd null."""
     rp, body, _ = rh.setup(af_bin, tmp_path)
