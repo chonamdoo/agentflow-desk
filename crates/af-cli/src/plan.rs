@@ -207,6 +207,7 @@ fn schema_errors(v: &Value) -> Vec<Value> {
                         "write_scope",
                         "depends_on",
                         "notes",
+                        "test_first",
                     ]
                     .contains(&key.as_str())
                     {
@@ -269,6 +270,9 @@ fn schema_errors(v: &Value) -> Vec<Value> {
                 if let Some(notes) = t.get("notes") {
                     string_len(notes, &format!("{path}.notes"), 0, 1024, &mut e);
                 }
+                if let Some(tf) = t.get("test_first") {
+                    test_first_errors(tf, &format!("{path}.test_first"), &mut e);
+                }
             }
         }
         Some(Value::Array(_)) => e.push("$.tasks", "array of at least 1 item(s)", "array of 0"),
@@ -276,6 +280,43 @@ fn schema_errors(v: &Value) -> Vec<Value> {
         None => e.push("$.tasks", "array", "missing"),
     }
     e.0
+}
+
+/// `test_first: {kind: new|repair, test_ids: [1..16 strings]}` (proposal
+/// `bugfix-evidence-graph.md` §3.1): which test the controller's RED/GREEN
+/// check targets — a target, never evidence.
+fn test_first_errors(v: &Value, path: &str, e: &mut Errors) {
+    let Some(o) = v.as_object() else {
+        e.push(path, "object", type_name(v));
+        return;
+    };
+    for key in o.keys() {
+        if !["kind", "test_ids"].contains(&key.as_str()) {
+            e.push(
+                &format!("{path}.{}", scrub(key)),
+                "no such key",
+                "unknown key",
+            );
+        }
+    }
+    match o.get("kind").and_then(Value::as_str) {
+        Some("new" | "repair") => {}
+        _ => e.push(
+            &format!("{path}.kind"),
+            "\"new\" or \"repair\"",
+            o.get("kind").map_or("missing", type_name),
+        ),
+    }
+    match o.get("test_ids").and_then(Value::as_array) {
+        Some(ids) if (1..=16).contains(&ids.len()) => {
+            string_list(o.get("test_ids"), &format!("{path}.test_ids"), 1, 256, e)
+        }
+        _ => e.push(
+            &format!("{path}.test_ids"),
+            "array of 1–16 test ids",
+            o.get("test_ids").map_or("missing", type_name),
+        ),
+    }
 }
 
 /// Every free string of the plan with its path (the G-P7 check).
@@ -336,13 +377,18 @@ fn def_digest(task: &Value, items: &BTreeMap<String, Value>) -> String {
             json!({"id": id, "content_digest": sha256_hex(&canonical(&content))})
         })
         .collect();
-    sha256_hex(&canonical(&json!({
+    let mut def = json!({
         "criteria": criteria,
         "write_scope": task["write_scope"],
         "depends_on": task.get("depends_on").cloned().unwrap_or_else(|| json!([])),
         "verify": null,
         "workspace": "integration",
-    })))
+    });
+    // Only a task that names its test carries the key (older digests stay).
+    if let Some(tf) = task.get("test_first") {
+        def["test_first"] = tf.clone();
+    }
+    sha256_hex(&canonical(&def))
 }
 
 fn read_input(file: &str) -> Result<Vec<u8>, (String, u8)> {
@@ -445,6 +491,21 @@ fn judge(bytes: &[u8], records: &[Record]) -> Judged {
                 .and_then(|n| n.param_u64("max_tasks"))
         })
         .unwrap_or(1);
+    // A graph with a `test_first` node needs every task to name its test.
+    let gated = state
+        .graph()
+        .is_some_and(|g| g.graph.nodes.iter().any(|n| n.kind == Kind::TestFirst));
+    if gated {
+        let missing: Vec<Value> = tasks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.get("test_first").is_none())
+            .map(|(i, _)| json!({"path": format!("$.tasks[{i}].test_first"), "expected": "the task's reproduction test (this graph has a test_first gate)", "got": "missing"}))
+            .collect();
+        if !missing.is_empty() {
+            return Judged::Reject(reject("schema_invalid", missing));
+        }
+    }
     if tasks.len() as u64 > max_tasks {
         return Judged::Reject(reject(
             "max_tasks",

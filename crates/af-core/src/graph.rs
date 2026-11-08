@@ -1587,11 +1587,41 @@ pub fn core_stage1() -> Graph {
     }
 }
 
+/// `bugfix@1`: `core-stage1@1` with a controller `test_first` gate between
+/// `work` and `verify` (proposal `bugfix-evidence-graph.md`).
+pub fn bugfix_stage1() -> Graph {
+    let mut g = core_stage1();
+    g.id = "bugfix".into();
+    let at = g
+        .nodes
+        .iter()
+        .position(|n| n.name == "verify")
+        .expect("verify");
+    g.nodes
+        .insert(at, node("test_first", Kind::TestFirst, Some("verifying")));
+    g.edges = vec![
+        edge("spec", "baselined", "plan"),
+        edge("plan", "validated", "work"),
+        edge("work", "exited", "test_first"),
+        edge("test_first", "green", "verify"),
+        edge("test_first", "missing", "work"),
+        edge("verify", "green", "review"),
+        edge("verify", "fail", "work"),
+        edge("verify", "error", BLOCKED),
+        edge("review", "approve", "spec_check"),
+        edge("review", "request-changes", "work"),
+        edge("spec_check", "met", "done"),
+        edge("spec_check", "unmet", "plan"),
+    ];
+    g
+}
+
 /// The built-in graph `id@version`, if this kit ships it (V19: the only
 /// graphs a stage-1 bundle loads).
 pub fn builtin(id: &str, version: u64) -> Option<Graph> {
     match (id, version) {
         ("core-stage1", 1) => Some(core_stage1()),
+        ("bugfix", 1) => Some(bugfix_stage1()),
         _ => None,
     }
 }
