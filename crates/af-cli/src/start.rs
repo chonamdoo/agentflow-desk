@@ -42,7 +42,7 @@ use crate::{VERSION, claim, decl, project, stack};
 
 pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--spec <file>] \
                          [--profile <id>[:<root>]] [--model <role>=<name>]… [--allow-dirty] \
-                         [--reuse-existing-worktree] [--no-approval] [--budget <USD>]";
+                         [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed]";
 
 pub const RENDER_FORMAT: &str = af_core::render::RENDER_FORMAT;
 const LOADER_FORMAT: &str = af_core::graph::LOADER_FORMAT;
@@ -60,6 +60,7 @@ pub struct Options {
     no_approval: bool,
     /// §35 6 (H1): the scenario harness pins `run.created.principal: harness`.
     harness: bool,
+    managed: bool,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -72,6 +73,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
                 .ok_or_else(|| format!("{flag} needs a value"))
         };
         match arg.as_str() {
+            "--managed" if !o.managed => o.managed = true,
             "--composition" if o.composition.is_none() => o.composition = Some(value(arg)?),
             "--spec" if o.spec.is_none() => o.spec = Some(value(arg)?),
             "--profile" if o.profile.is_none() => o.profile = Some(value(arg)?),
@@ -1283,7 +1285,26 @@ fn providers(opts: &Options) -> R<Vec<Value>> {
                 format!("--model {role} given twice"),
             ));
         }
-        let full = if names.iter().any(|n| n == name) {
+        let full = if opts.managed && role == "worker" && name.contains(':') {
+            let (provider, full) = name.split_once(':').unwrap();
+            let valid = matches!(provider, "claude" | "codex")
+                && (3..=128).contains(&full.len())
+                && full.as_bytes()[0].is_ascii_alphanumeric()
+                && full
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+                && full.contains('-')
+                && full.bytes().any(|b| b.is_ascii_digit())
+                && !aliases.contains_key(full)
+                && af_core::secret::secret_shaped(full).is_none();
+            if !valid {
+                return Err(refuse(
+                    "unknown_model",
+                    "managed worker model requires provider:full-model-id (claude or codex); no aliases or secret-shaped values",
+                ));
+            }
+            name.to_owned()
+        } else if names.iter().any(|n| n == name) {
             name.to_owned()
         } else if let Some(full) = aliases.get(name) {
             full.clone()
@@ -3342,6 +3363,15 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "verify_network_probe": {"available": net_errno.is_none(), "errno": net_errno},
         "repo_id": repo_id,
     });
+    if opts.managed {
+        if opts.reuse {
+            return Err(refuse(
+                "managed_layout",
+                "managed runs create their own integration workspace",
+            ));
+        }
+        created["managed_worker"] = json!(true);
+    }
     if opts.no_approval {
         // D10: the run's principal is pinned; no later session approves for it.
         created["principal"] = json!("ci");

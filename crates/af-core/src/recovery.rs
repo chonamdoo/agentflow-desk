@@ -62,7 +62,7 @@ pub const ABORT_ONLY_REASONS: &[&str] = &[
 pub const ABORT_ONLY_CONDITIONAL: &[(&str, &str)] = &[("revision_cap", "acks_exhausted")];
 
 /// Abort-only states that are not a `blocked` reason (sorted).
-pub const ABORT_ONLY_STATES: &[&str] = &["git_missing", "runtime_replaced"];
+pub const ABORT_ONLY_STATES: &[&str] = &["git_missing", "managed_unknown", "runtime_replaced"];
 
 /// The reason name of a `blocked` value (its serde tag).
 pub fn reason(blocked: &Blocked) -> &'static str {
@@ -135,11 +135,51 @@ pub fn classify(blocked: &Blocked, acks_left: bool) -> (Class, &'static [Exit]) 
     (Class::ResumeClosed, exits)
 }
 
+/// The bounded managed CLI never recovers missing stop authority from PID
+/// liveness. Safe persisted stop receipts can be collected by `continue`.
+pub fn managed_unknown(records: &[Record]) -> bool {
+    use crate::record::Payload;
+    let pending = records
+        .iter()
+        .any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
+        && !records
+            .iter()
+            .any(|r| matches!(r.payload, Payload::ManagedApplied(_)));
+    let invalidated = records.iter().any(|r| {
+        matches!(
+            r.payload,
+            Payload::AttemptCancelled(_) | Payload::ProviderError(_) | Payload::TaskFailed(_)
+        )
+    });
+    let stopped = records.iter().any(|r| matches!(&r.payload, Payload::ManagedStopped(s)
+        if s.quiescent && s.exit_code == Some(0) && s.signal.is_none() && !s.interrupted && !s.timed_out && !s.escaped && !s.output_truncated && s.spawn_errno.is_none()));
+    let exhausted = records
+        .iter()
+        .find_map(|r| match &r.payload {
+            Payload::ManagedAllocated(a) => Some(a),
+            _ => None,
+        })
+        .is_some_and(|a| {
+            let state = crate::next::fold(records);
+            state.active().is_some_and(|inv| {
+                inv.id != a.invocation
+                    && state
+                        .graph()
+                        .and_then(|g| g.node(&inv.path).map(|n| n.kind))
+                        == Some(crate::graph::Kind::AgentStep)
+            })
+        });
+    pending && (invalidated || !stopped) || exhausted
+}
+
 /// The recovery of a run's Decision: `None` when it is not blocked.
 pub fn of_decision(records: &[Record], decision: &Decision) -> Option<(Class, Vec<Exit>)> {
     let Decision::Blocked(blocked) = decision else {
         return None;
     };
+    if *blocked == Blocked::UnknownUnresolved && managed_unknown(records) {
+        return Some((Class::AbortOnly, alloc::vec![Exit::Abort]));
+    }
     let acks_left =
         *blocked == Blocked::RevisionCap && crate::next::fold(records).revision_ack_due().is_some();
     let (class, exits) = classify(blocked, acks_left);

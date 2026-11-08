@@ -680,6 +680,22 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
 pub fn secret_field(unsealed: &Map<String, Value>) -> Option<String> {
     let kind = unsealed.get("type").and_then(Value::as_str).unwrap_or("");
     let payload = unsealed.get("payload")?;
+    if kind == "managed.started" {
+        for key in [
+            "provider",
+            "model_requested",
+            "provider_path",
+            "provider_version",
+        ] {
+            if payload
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|text| secret_shaped(text).is_some())
+            {
+                return Some(format!("payload.{key}"));
+            }
+        }
+    }
     if kind == "evidence.command" {
         let argv: Vec<String> = payload
             .get("argv")

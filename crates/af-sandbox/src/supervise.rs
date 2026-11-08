@@ -60,6 +60,9 @@ pub struct Outcome {
     pub spawn_errno: Option<i32>,
     /// Group members still present after SIGKILL and the reap limit.
     pub unreaped: bool,
+    /// Kernel ECHILD after group/reparented-descendant cleanup, from the
+    /// original live Linux subreaper (not a PID liveness inference).
+    pub quiescent: bool,
     /// Descendants that had left the group were found (and killed) after it
     /// was gone — the command did not end with its own process group.
     pub escaped: bool,
@@ -130,6 +133,28 @@ fn kill_remaining_children(limit: Duration) -> (bool, bool) {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A kernel observation, never an unreadable `/proc` mapped to absence.
+/// The caller must be the original exclusive child subreaper.
+#[cfg(target_os = "linux")]
+fn no_children() -> bool {
+    let mut status = 0;
+    loop {
+        // SAFETY: wait only on this process's children, without blocking.
+        let rc = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG) };
+        if rc > 0 {
+            continue;
+        }
+        if rc < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        return rc < 0 && errno() == libc::ECHILD;
+    }
+}
+#[cfg(not(target_os = "linux"))]
+fn no_children() -> bool {
+    false
 }
 
 /// The start time of a live (or not yet reaped) process.
@@ -1021,6 +1046,7 @@ where
         unreaped,
         escaped,
         interrupted: was_interrupted,
+        quiescent: gone && group.status.is_some() && no_children(),
         stdout: out.kept,
         stderr: err.kept,
     })

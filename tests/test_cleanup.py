@@ -59,3 +59,24 @@ def test_lookup_and_removal_use_git_registry_path_not_normalized_name(af_bin: Pa
     assert sh.start(rp).returncode == 1
     (rp.leader / ".agent-flow" / "runs").unlink()
     assert sh.worktree_list(rp) == listed and odd.is_dir()
+
+
+def test_unmerged_or_uncommitted_workspace_is_never_removed(af_bin: Path, tmp_path: Path):
+    """원장 #91/#140 유지: abort는 stop/cleanup 증거가 아니며 private 미머지/미커밋 자료·owner를 보존."""
+    import managed_helpers as mh
+    program = mh.FINISH + '\nPath("uncommitted.txt").write_text("keep")\ntime.sleep(60)\n'
+    rp, body = mh.setup(af_bin, tmp_path, program)
+    process = mh.start(rp, body)
+    allocation = mh.allocated(rp, body)
+    checkout = Path(allocation["path"])
+    mh.wait(lambda: (checkout / "uncommitted.txt").exists())
+    sha = ih.git(checkout, "rev-parse", "HEAD")
+    assert sha != allocation["base_oid"]
+    abort = sh.af(rp, "abort", "--run", body["run"])
+    assert abort.returncode == 0, abort.stdout + abort.stderr
+    process.communicate(timeout=30)
+    assert checkout.is_dir() and (checkout / "uncommitted.txt").read_text() == "keep"
+    assert ih.git(checkout, "rev-parse", "HEAD") == sha
+    assert (checkout.parent / ".af-managed-task/launch.json").is_file()
+    assert not mh.records(rp, body, "managed.applied")
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == allocation["expected_integration"]

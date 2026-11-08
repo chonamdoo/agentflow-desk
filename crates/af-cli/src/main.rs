@@ -44,6 +44,7 @@ mod journal;
 mod leader_ff;
 mod lifecycle;
 mod live;
+mod managed;
 mod observe;
 mod picker;
 mod plan;
@@ -88,7 +89,10 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
                      | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> | af replay --export <file> \
                      | af export --run <uuidv7> --out <file> [--redact-free-text] [--support] \
-                     | af start --composition <id> [options] \
+                     | af start --composition <id> [--managed] [options] \
+                     | af run-tasks --run <uuidv7> --provider claude|codex \
+                     | af run-tasks --collect --run <uuidv7> \
+                     | af cancel --run <uuidv7> (--task <id>|--all) \
                      | af status [--run <uuidv7> | --worktree int-<run>] [--summary] \
                      | af continue [--run <uuidv7>] [--worktree int-<run>] [--take-over] \
                      [--approve <token>] [--clear-stale-lock] \
@@ -195,6 +199,7 @@ const HOOK_NAMES: [&str; 10] = [
 ];
 
 enum Command {
+    Managed(managed::Options),
     Version,
     KitAssetsList,
     BoundaryDumpConstants,
@@ -314,6 +319,8 @@ fn parse(args: &[String]) -> Option<Command> {
         }
         ["export", rest @ ..] => export::parse(rest).map(Command::Export),
         ["cost", rest @ ..] => cost::parse(rest).map(Command::Cost),
+        ["run-tasks", rest @ ..] => managed::parse_run(rest).map(Command::Managed),
+        ["cancel", rest @ ..] => managed::parse_cancel(rest).map(Command::Managed),
         ["start", ..] => Some(Command::Start(args[1..].to_vec())),
         ["continue", "--command-schema"] => Some(Command::Schema("command-request")),
         ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
@@ -652,6 +659,7 @@ fn run(command: &Command) -> Outcome {
         Command::ReplayExport(file) => export::replay_export(file),
         Command::Export(opts) => export::run(opts),
         Command::Cost(opts) => cost::run(opts),
+        Command::Managed(opts) => managed::run(opts),
         Command::Start(args) => start::run(args).map(|(t, c)| (with_receipt("start", t, c), c)),
         Command::Continue(opts) => {
             lifecycle::continue_cmd(opts).map(|(t, c)| (with_receipt("continue", t, c), c))

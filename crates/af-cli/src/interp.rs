@@ -515,7 +515,7 @@ fn current_binding(records: &[Record], attempt: u64) -> Value {
 /// Why a handoff is invalid (closed words: `handoff.written.reason` is
 /// checked like every free string, and these carry no agent text); when
 /// valid, the clean tree sha it is bound to.
-fn handoff_invalid(
+pub(crate) fn handoff_invalid(
     records: &[Record],
     bytes: &[u8],
     binding: &Value,
@@ -531,7 +531,7 @@ fn handoff_invalid(
 }
 
 /// The ledger-free checks of a handoff's bytes.
-fn handoff_shape(bytes: &[u8]) -> Option<&'static str> {
+pub(crate) fn handoff_shape(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() > HANDOFF_MAX {
         return Some("too_large");
     }
@@ -572,6 +572,14 @@ fn collect_handoff(l: &mut impl Ledger, ws: &Path) -> Result<Option<Value>, Fail
         Ok(Some(bytes)) => bytes,
         _ => return Ok(None),
     };
+    collect_handoff_bytes(l, bytes)
+}
+
+/// The same controller collection for already bounded, stopped managed input.
+pub(crate) fn collect_handoff_bytes(
+    l: &mut impl Ledger,
+    bytes: Vec<u8>,
+) -> Result<Option<Value>, Fail> {
     let Some((task, attempt)) = l.records().iter().rev().find_map(|r| match &r.payload {
         Payload::AttemptReserved(a) => Some((a.task.clone(), a.attempt)),
         _ => None,
@@ -1749,6 +1757,11 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     Some(&task),
                     Some(attempt),
                 ))?;
+                if crate::managed::enabled(l.records()) {
+                    // Reserve the token here, but only the managed launcher
+                    // owns/spawns the implementation attempt and its cost.
+                    break;
+                }
                 carry_owner(root, run, previous, attempt, &nonce);
                 l.push(rec(
                     "cost.call",

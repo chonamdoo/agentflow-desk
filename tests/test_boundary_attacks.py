@@ -551,6 +551,18 @@ CONTROLLED = {
     ("ToolchainObserved", "tool"), ("ToolchainObserved", "version"), ("User", "login"),
     ("BundleObserved", "digest"), ("WsIdentity", "entry"), ("WorkerExited", "result_subtype"), ("WorkerTurn", "tree_hash"),
     ("WsLockCleared", "path"), ("WsLockCleared", "ws"), ("WsObserved", "identity"), ("WsObserved", "ws"),
+    # §7.1a: controller-selected allocation paths, ids, object digests and
+    # provenance from install/model pins (secret checked before recording).
+    ("ManagedAllocated", "invocation"), ("ManagedAllocated", "path"),
+    ("ManagedAllocated", "base_oid"), ("ManagedAllocated", "task_ref"),
+    ("ManagedAllocated", "expected_integration"), ("ManagedAllocated", "manifest_digest"),
+    ("ManagedStarted", "invocation"), ("ManagedStarted", "provider"),
+    ("ManagedStarted", "model_requested"), ("ManagedStarted", "provider_path"),
+    ("ManagedStarted", "provider_version"), ("ManagedStarted", "provider_digest"),
+    ("ManagedStarted", "argv_digest"), ("ManagedStarted", "boot_epoch"),
+    ("ManagedStopped", "invocation"), ("ManagedCollected", "invocation"),
+    ("ManagedCollected", "candidate"), ("ManagedCollected", "handoff_digest"),
+    ("ManagedApplied", "invocation"), ("ManagedApplied", "candidate"),
     ("WsReleased", "ws"),
     # §32.x feat/1b-multi 2: the carried registration file (adapter constant) and its digest.
     ("WsHostRegistration", "file"), ("WsHostRegistration", "digest"),
