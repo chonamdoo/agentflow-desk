@@ -118,19 +118,35 @@ pub fn judge(
              run `{resume}`."
         ));
     }
+    // 2026-11-08 (#12 O-12, Stage 3 pilot: 4 of 6 on runs ended on a note at
+    // a render of their own step): a render of this session's plan or work
+    // blocks once too, naming the step; the next stop in the chain notes.
+    if decision == Decision::Render {
+        let step = if node_kind(records) == Some(Kind::Plan) {
+            format!(
+                "its plan at node {} — `af plan submit <file>` then `{resume}`",
+                node_path(records)
+            )
+        } else {
+            format!(
+                "its work at node {} (nothing new committed) — commit it, write the handoff and run `{resume}`",
+                node_path(records)
+            )
+        };
+        if active == Some(false) {
+            return Verdict::StopBlock(format!(
+                "agent-flow stop-gate: run {run} waits for this session's step: {step}. Do that step before \
+                 you end; this hook blocks once per stop."
+            ));
+        }
+        return Verdict::StopNote(format!(
+            "agent-flow stop-gate: not blocking again (one block per stop) — run {run} waits for this \
+             session's step: {step}; ending the session now leaves the run there (`{status}`)."
+        ));
+    }
     let detail = crate::project::detail(ws, records, &decision);
     let reason = crate::project::reason_word(&decision);
     let message = match &decision {
-        Decision::Render if node_kind(records) == Some(Kind::Plan) => format!(
-            "agent-flow: run {run} waits for this session's plan at node {} — `af plan submit <file>` then `{resume}`; \
-             ending the session now leaves the run there (`{status}`).",
-            node_path(records)
-        ),
-        Decision::Render => format!(
-            "agent-flow: run {run} waits for this session's work at node {} (nothing new committed) — commit it, \
-             write the handoff and run `{resume}`; ending the session now leaves the run there (`{status}`).",
-            node_path(records)
-        ),
         Decision::Wait {
             on: WaitOn::SpecDeltaPending | WaitOn::UserDecisionPending,
         } => format!(
