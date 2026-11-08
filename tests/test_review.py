@@ -878,6 +878,18 @@ def test_reviewer_render_records_what_each_launcher_actually_carries(af_bin: Pat
     assert all("--append-system-prompt-file" not in launch["argv"] for launch in rh.launches(rp, "codex"))
 
 
+def test_a_failed_reviewer_keeps_its_delivery_plan_but_never_its_success_facts(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — #102 P2 guard 보완(#12 O-10, 2026-11-08): reviewer `render.emitted`의 전달 등급은 emit 시점의 **계획**이라 실패한 provider도 성공과 같은 등급을 적는다. 그래서 실패는 같은 invocation의 `evidence.review`(`unavailable`)로 드러나야 하고 성공 판정(approve)이나 `run.done`을 남기지 않는다. 승인 줄을 출력하고 exit 1로 끝난 Claude reviewer가 그 경우다. 지원하지 않는 provider는 launcher가 없어(`PROVIDERS`) render 자체가 생기지 않는다."""
+    rp, body, _ = rh.setup(af_bin, tmp_path)
+    _, result = rh.to_review(rp, body, rh.config(tmp_path, {"claude": {"stdout": "verdict: approve\n", "exit": 1}}))
+    renders = {e["render_ref"]["path"].split("-review-")[1].split("-")[0]: e for e in rh.reviewer_renders(rp, body)}
+    assert renders["claude"]["delivery"] == "guaranteed"  # the plan, not a receipt
+    assert _verdicts(rp, body)["claude"] == ["unavailable"], result.stdout + result.stderr
+    assert _verdicts(rp, body)["codex"] == ["approve"]
+    assert "run.done" not in [r["type"] for r in vh.records(rp, body)]
+    assert rh.decision(result) != {"decision": "done"}
+
+
 def test_review_angle_attach_is_checked_against_the_pinned_profile(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §10.5 V26·R14 §2.3(attach 대상 kind ∈ {agent_step, review}; `review:<angle>`의 angle은 pinned profile `review_angles` ∪ kit generalist(`correctness`)에 있어야 한다 — 없으면 `start` 오류, run 미생성; generalist angle attach는 모든 reviewer 프롬프트에 들어간다)."""
     skill = "---\nname: fixture-angle-skill\n---\nangle body\n"

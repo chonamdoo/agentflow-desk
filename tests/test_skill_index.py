@@ -167,6 +167,8 @@ def test_a_host_read_of_a_pinned_skill_file_is_an_observation_only(af_bin: Path,
     tree = _bundle(rp, run) / "skills" / "big"
     before = sh.report(sh.af(rp, "continue", "--run", run, cwd=ws))["decision"]
     assert _status_row(rp, run)["skills_read"] == {"big": "unobserved"}
+    # #102 P3c (#12 O-09): a full submission of an index render is not the body.
+    assert _status_row(rp, run)["render"]["skill_bodies"] == "pointers"
     _read(rp, ws, tree / "SKILL.md")
     _read(rp, ws, tree / "references" / "guide.md", offset=1, limit=1)
     _read(rp, ws, rp.leader / ".agent-flow" / "local-skills" / "big" / "SKILL.md")
