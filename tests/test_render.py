@@ -427,7 +427,7 @@ def test_a_submitted_render_is_recorded_only_after_the_hook_wrote_it(af_bin: Pat
     rp, run, ws = _real_work(af_bin, tmp_path)
     plain = sh.af(rp, "continue", "--run", run, cwd=ws)
     row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
-    assert row["render"] == {"delivery": "offered", "submitted": "none", "retention": "unknown"}
+    assert row["render"] == {"delivery": "offered", "submitted": "none", "skill_bodies": "none", "retention": "unknown"}
     owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
     assert owner.returncode == 0 and owner.stdout, owner.stderr
     second = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-second")
@@ -448,7 +448,7 @@ def test_a_submitted_render_is_recorded_only_after_the_hook_wrote_it(af_bin: Pat
     assert [r["type"] for r in sh.records(rp, run)].count("render.submitted") == 1  # collected once
     row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
     # session-render is registered (§33.10): the submission of generation 0 is observed.
-    assert row["render"] == {"delivery": "offered", "submitted": "continue_context", "retention": "observed"}
+    assert row["render"] == {"delivery": "offered", "submitted": "continue_context", "skill_bodies": "none", "retention": "observed"}
 
 
 def test_render_prefix_is_identical_across_runs_with_the_same_treatment_and_spec_rev(af_bin: Path, tmp_path: Path):

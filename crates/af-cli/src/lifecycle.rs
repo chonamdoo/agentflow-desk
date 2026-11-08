@@ -1925,11 +1925,31 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         }),
         _ => None,
     });
+    // #102 P3c: a `full` submission carries the whole render, which is not
+    // the skills' bodies when the render names their pinned files instead
+    // (index form) — say which, so `full` is not read as "bodies delivered".
+    let skill_bodies = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) => {
+            let index = e
+                .skills
+                .iter()
+                .filter(|s| s.form.as_deref() == Some("index"))
+                .count();
+            Some(match (e.skills.len(), index) {
+                (0, _) => "none",
+                (_, 0) => "inline",
+                (n, i) if n == i => "pointers",
+                _ => "mixed",
+            })
+        }
+        _ => None,
+    });
     row["render"] = match delivery {
         None => Value::Null,
         Some(delivery) => json!({
             "delivery": delivery,
             "submitted": submitted.unwrap_or_else(|| json!("none")),
+            "skill_bodies": skill_bodies,
             "retention": retention(&w.common, &w.leader, &view.run, records, silent),
         }),
     };
