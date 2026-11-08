@@ -1088,4 +1088,91 @@ mod tests {
         assert!(none.is_empty());
         assert!(found.to_string().starts_with("protected_target_writable: "));
     }
+
+    // #12 O-19: each test below kills one survivor of the cargo-mutants run
+    // on this file (2026-11-07 `2546f66` missed.txt; re-run 2026-11-08).
+
+    #[test]
+    fn the_root_alone_resolves_to_the_root() {
+        // `push_parts`: a lone `/` is not "a trailing slash after a name".
+        let got = resolve(Path::new("/")).unwrap();
+        assert_eq!(got.path, PathBuf::from("/"));
+        assert!(got.exists && got.links.is_empty());
+        assert_eq!(got.walked, vec![PathBuf::from("/")]);
+    }
+
+    #[test]
+    fn a_lookup_error_other_than_not_found_is_an_error_not_a_missing_name() {
+        // `resolve`: ENAMETOOLONG is not ENOENT — the name is not "absent".
+        let tree = Tree::new("enametoolong");
+        let long = tree.0.join("outside").join("n".repeat(300));
+        assert!(resolve(&long).is_err());
+        assert!(resolve(&tree.0.join("outside/absent")).is_ok_and(|r| !r.exists));
+    }
+
+    #[test]
+    fn a_mountinfo_line_needs_five_fields() {
+        assert!(parse_mountinfo(b"1 2 0:5 /").is_empty());
+        assert_eq!(parse_mountinfo(b"1 2 0:5 / /m").len(), 1);
+    }
+
+    #[test]
+    fn opened_paths_are_path_only_and_close_on_exec() {
+        let tree = Tree::new("open-flags");
+        for flags in [0, libc::O_NOFOLLOW] {
+            let fd = open_path(&tree.0.join("home"), flags).unwrap();
+            let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+            // SAFETY: fcntl queries on a descriptor this test owns.
+            let (fd_flags, fl) = unsafe {
+                (
+                    libc::fcntl(raw, libc::F_GETFD),
+                    libc::fcntl(raw, libc::F_GETFL),
+                )
+            };
+            assert!(fd_flags & libc::FD_CLOEXEC != 0, "close-on-exec");
+            assert!(fl & libc::O_PATH != 0, "path-only");
+        }
+    }
+
+    #[test]
+    fn a_caller_flag_reaches_the_open() {
+        // `open_path`: O_NOFOLLOW opens the link itself, not its target.
+        let tree = Tree::new("open-nofollow");
+        let link = tree.0.join("link");
+        symlink(tree.0.join("home"), &link).unwrap();
+        let fd = open_path(&link, libc::O_NOFOLLOW).unwrap();
+        let meta = std::fs::File::from(fd).metadata().unwrap();
+        assert!(meta.file_type().is_symlink());
+    }
+
+    #[test]
+    fn a_live_name_that_is_not_the_object_is_not_a_deleted_mark() {
+        // `is_deleted`: only a ` (deleted)` suffix triggers the reopen check.
+        let tree = Tree::new("not-deleted");
+        let home = tree.0.join("home");
+        let other = std::fs::symlink_metadata(tree.0.join("outside")).unwrap();
+        assert!(!is_deleted(&home, &other));
+    }
+
+    #[test]
+    fn mounts_below_a_root_are_its_mounted_subtrees_but_not_its_own_mount() {
+        let tree = Tree::new("mounted-below");
+        let home = tree.0.join("home");
+        let mut mounts = read_mountinfo().unwrap();
+        let own = MountLine {
+            id: b"9001".to_vec(),
+            dev: Some(7),
+            root: PathBuf::from("/own"),
+            point: home.clone(),
+        };
+        let below = MountLine {
+            id: b"9002".to_vec(),
+            dev: Some(8),
+            root: PathBuf::from("/sub"),
+            point: home.join("mnt"),
+        };
+        mounts.extend([own, below]);
+        let root = root_of(&open(&home), &mounts).unwrap();
+        assert_eq!(root.mounted_below, vec![(8, PathBuf::from("/sub"))]);
+    }
 }
