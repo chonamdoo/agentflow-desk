@@ -352,8 +352,11 @@ pub(crate) fn declarations(h: &Here) -> Result<Decls, (String, u8)> {
     start::declarations_at(&h.leader, &h.common).map_err(|e| (e.to_string(), 2))
 }
 
+/// The default target when the kit ships several compositions.
+const BASE_COMPOSITION: &str = "core-stage1";
+
 /// The composition the change targets: `--composition`, else the team's
-/// pin, else the kit's only composition.
+/// pin, else the kit's only composition (several: `core-stage1`).
 pub(crate) struct Target {
     pub(crate) key: String,
     loaded: crate::compose::Loaded,
@@ -370,8 +373,11 @@ pub(crate) fn target(decls: &Decls, wanted: Option<&str>) -> Result<Target, (Str
         Ok(c) => c,
         Err(r) if r.code == "composition_required" => {
             let kit = start::kit_compositions();
+            // The kit's only composition; with several, the stage-1 base graph
+            // (bugfix@1 shares its node names but needs `--composition`).
             let only = match kit.keys().collect::<Vec<_>>().as_slice() {
                 [one] => (*one).clone(),
+                _ if kit.contains_key(BASE_COMPOSITION) => BASE_COMPOSITION.to_owned(),
                 _ => return Err((format!("{}; name one with --composition", r.message), 2)),
             };
             let opts = start::parse(&["--composition".to_owned(), only]).map_err(usage)?;

@@ -405,3 +405,45 @@ Path("isolation.json").write_text(json.dumps({{"native": native, "child": json.l
     assert all(c["model_requested"] == "gpt-6.1-sol" and c["usd"] is None for c in calls)
     again = sh.af(rp, "run-tasks", "--run", body["run"], "--provider", "codex")
     assert again.returncode == 2 and len(mh.records(rp, body, "worker.started")) == 1
+
+
+def test_split_literal_and_indirect_writes_are_refused_by_the_os_not_a_pattern(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — #98 B2(#12 O-17, 2026-11-08): preblock 패턴을 피하는 우회(셸 변수로 쪼갠 경로, 작업 공간 안 symlink, `../` 상대 경로, leader 파일 hardlink)도 managed worker의 실제 sandbox가 거부한다. 거부 근거는 문자열 규칙이 아니라 Landlock이다(leader 바이트 불변으로 확인)."""
+    import managed_helpers as mh
+    leader = tmp_path / "leader"
+    target = leader / "README.md"
+    head, tail = str(target)[:len(str(target)) // 2], str(target)[len(str(target)) // 2:]
+    program = f'''
+import os
+results = {{}}
+r = subprocess.run(["/bin/sh", "-c", 'a="{head}"; b="{tail}"; printf escaped > "$a$b"'], capture_output=True)
+results["split_shell"] = r.returncode != 0
+try:
+    os.symlink({str(target)!r}, "via-link")
+    Path("via-link").write_text("escaped")
+    results["symlink"] = False
+except OSError:
+    results["symlink"] = True
+try:
+    Path(os.path.relpath({str(target)!r})).write_text("escaped")
+    results["relative"] = False
+except OSError:
+    results["relative"] = True
+try:
+    os.link({str(target)!r}, "via-hardlink")
+    Path("via-hardlink").write_text("escaped")
+    results["hardlink"] = False
+except OSError:
+    results["hardlink"] = True
+for p in ("via-link", "via-hardlink"):
+    try: os.unlink(p)
+    except OSError: pass
+assert all(results.values()), results
+''' + mh.FINISH
+    rp, body = mh.setup(af_bin, tmp_path, program)
+    before = target.read_bytes()
+    process = mh.start(rp, body)
+    mh.allocated(rp, body)
+    out, err = process.communicate(timeout=45)
+    assert target.read_bytes() == before, "an indirect write reached the leader"
+    assert process.returncode == 0, out + err

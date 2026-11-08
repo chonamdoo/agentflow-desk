@@ -182,6 +182,16 @@ def test_a_host_read_of_a_pinned_skill_file_is_an_observation_only(af_bin: Path,
         ("big", "SKILL.md", "partial", None, None)]  # returned bytes are not the pin
     assert reads[0]["sha256"] == _sha(body)
     assert _status_row(rp, run)["skills_read"] == {"big": "full"}
+    # L-A (#12): a compaction after the read leaves it stale until read again.
+    compact = {"session_id": "sess-owner", "cwd": str(ws), "hook_event_name": "SessionStart",
+               "source": "compact", "transcript_path": str(rp.tmp / "transcript.jsonl")}
+    assert bh.hook(rp, "session-render", compact, cwd=ws).returncode == 0
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert any(r["type"] == "session.generation" for r in sh.records(rp, run))
+    assert _status_row(rp, run)["skills_read"] == {"big": "read_before_compact"}
+    _read(rp, ws, tree / "SKILL.md")
+    sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert _status_row(rp, run)["skills_read"] == {"big": "full"}
 
 
 @pytest.mark.parametrize("relative", ["skills", "skills/big", "skills/big/references"])
