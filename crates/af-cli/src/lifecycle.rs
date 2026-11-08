@@ -2691,7 +2691,8 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
 }
 
 /// §32.x `feat/1b-skill-index`: for the latest worker render of an index
-/// node, each skill's SKILL.md read as observed — `full`, `partial` or
+/// node, each skill's SKILL.md read as observed — `full`, `partial`,
+/// `read_before_compact` (read, but a compaction came after) or
 /// `unobserved` (no host read report; not "unread"). Display only: never a
 /// completion proof or a `next()` input (#181). `null` without such a render.
 fn skills_read(records: &[af_core::ledger::Record]) -> Value {
@@ -2712,9 +2713,24 @@ fn skills_read(records: &[af_core::ledger::Record]) -> Value {
     if names.is_empty() {
         return Value::Null;
     }
+    // L-A (#12, 2026-11-08): a compaction after a read can drop what was
+    // read from the session's context — only reads after the latest
+    // compaction generation count; earlier ones show as `read_before_compact`.
+    let compacted = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::SessionGeneration(g)
+                if g.cause == af_core::record::GenerationCause::Compact =>
+            {
+                Some(r.seq)
+            }
+            _ => None,
+        })
+        .unwrap_or(0);
     let mut out = Map::new();
     for name in names {
-        let seen: Vec<_> = records
+        let all: Vec<(u64, _)> = records
             .iter()
             .filter_map(|r| match &r.payload {
                 Payload::SkillRead(x)
@@ -2723,17 +2739,24 @@ fn skills_read(records: &[af_core::ledger::Record]) -> Value {
                         && x.skill == name
                         && x.file == "SKILL.md" =>
                 {
-                    Some(x.coverage)
+                    Some((r.seq, x.coverage))
                 }
                 _ => None,
             })
             .collect();
+        let seen: Vec<_> = all
+            .iter()
+            .filter(|(seq, _)| *seq > compacted)
+            .map(|(_, c)| *c)
+            .collect();
         let state = if seen.contains(&af_core::record::ReadCoverage::Full) {
             "full"
-        } else if seen.is_empty() {
-            "unobserved"
-        } else {
+        } else if !seen.is_empty() {
             "partial"
+        } else if !all.is_empty() {
+            "read_before_compact"
+        } else {
+            "unobserved"
         };
         out.insert(name, json!(state));
     }

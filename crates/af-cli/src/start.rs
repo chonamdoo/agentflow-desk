@@ -1626,20 +1626,32 @@ pub(crate) fn node_render_floor(
     Some((floor, skill_bytes))
 }
 
+/// The floor under-counts the real bound render by 1.2–2.4 KB (#12 L,
+/// 2026-11-08: five attach sets, `start` estimate vs the hook output); this
+/// margin makes all five measured cases classify right (warned ⇔ the render
+/// left `full`).
+const HOOK_ESTIMATE_GAP: usize = 2500;
+
 pub(crate) fn hook_warning(
     node: &str,
     floor: &af_core::render::Floor,
     skill_bytes: usize,
 ) -> Option<crate::skillset::Finding> {
+    // The measured gap came from skill-attached nodes only (#12 L).
+    let gap = if skill_bytes > 0 {
+        HOOK_ESTIMATE_GAP
+    } else {
+        0
+    };
     let cap = af_host::caps::capabilities(af_host::Host::Claude)
         .and_then(|c| c.inject_render.max_bytes)
         .and_then(|m| usize::try_from(m).ok())
-        .filter(|cap| floor.bytes() > *cap)?;
+        .filter(|cap| floor.bytes() + gap > *cap)?;
     Some(crate::skillset::Finding {
         code: "W-HOOK",
         refusal: None,
         message: format!(
-            "hook size: node {node} render floor ≈{} B (skills {skill_bytes} B) > the Claude hook context limit {cap} B — in a stage-1 Claude session that render goes as a file pointer and only the variable suffix is inline (`render.submitted.scope: suffix`); an estimate, nothing is blocked",
+            "hook size: node {node} render floor ≈{} B (skills {skill_bytes} B) + the measured estimate gap {gap} B > the Claude hook context limit {cap} B — in a stage-1 Claude session that render goes as a file pointer and only the variable suffix is inline (`render.submitted.scope: suffix`); an estimate, nothing is blocked",
             floor.bytes()
         ),
     })
@@ -4182,6 +4194,27 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hook_warning_classifies_the_measured_attach_sets() {
+        // (#12 L) start estimate → actual scope: 9,508 suffix, 8,201 suffix,
+        // 16,474 pointer warn; 6,808 full, 5,172 full do not.
+        let floor = |b| af_core::render::Floor {
+            sections: vec![("all", b)],
+            headroom_needed: 0,
+        };
+        for warned in [9508, 8201, 16474] {
+            assert!(
+                hook_warning("work", &floor(warned), 1).is_some(),
+                "{warned}"
+            );
+        }
+        for quiet in [6808, 5172] {
+            assert!(hook_warning("work", &floor(quiet), 1).is_none(), "{quiet}");
+        }
+        // No skills attached: no measured gap, the plain floor decides.
+        assert!(hook_warning("plan", &floor(9508), 0).is_none());
+    }
 
     #[test]
     fn spec_items_are_strict() {
