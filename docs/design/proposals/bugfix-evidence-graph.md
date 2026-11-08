@@ -91,7 +91,7 @@ routes:
 | closure 우회 | conftest/`pytest.ini`로 item을 비움 | closure blob이 RED와 GREEN에서 같아야 한다. closure가 바뀌면 RED 무효(기존 규칙) |
 | 수정 없는 GREEN | 테스트만 고쳐 통과 | "closure 밖 변경 ≥ 1"과 closure blob 불변 |
 | RED 후보 과다 비용 | 큰 저장소의 verify | `max_red_probes`(기본 2)로 상한. 초과면 `missing` |
-| JVM/Gradle | Android 앱(우리 mutant 재료) | `test_closure`의 기본값은 Python 경로다. Gradle 프로필에 `test_paths: ["**/src/test/**", "**/src/androidTest/**"]`, `test_config_paths: ["**/build.gradle.kts", "gradle/libs.versions.toml"]`를 선언해야 한다(미선언 + `test_first` 그래프 = `start` 거부, 기존 규칙) |
+| JVM/Gradle | Android 앱(우리 mutant 재료) | `android`·`spring`·`ktor` 프로필은 `test_paths`(`**/src/test/**` 등)와 `test_config_paths`(build script·`settings.gradle(.kts)`·`gradle/libs.versions.toml`)를 선언한다(2026-11-08). 대가: 수정 commit이 build script를 바꾸면 GREEN이 `ClosureChanged`로 실패하고, 새 RED가 필요하다. 반대로 build script로 테스트를 끄는 우회는 막힌다 |
 
 ## 4. V19 선택지
 
