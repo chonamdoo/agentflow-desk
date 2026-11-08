@@ -559,10 +559,11 @@ def test_stop_gate_blocks_once_when_the_controller_has_a_pending_step(af_bin, tm
 
 
 def test_stop_gate_blocks_on_an_unreported_work_commit(af_bin, tmp_path: Path):
-    """원장 #228 — 유지 / 설계 §22 불채택("Stop gate 1회 차단 + `.finished` 마커") — 설계 §32.x `feat/1b-hooks-3`: work render에서 새 commit이 없으면 막지 않고 알림만(계속 일하라고 강요하지 않는다); int ws HEAD가 run이 기록한 tree와 다르면(보고되지 않은 commit) 한 번 막아 `af continue`를 시키며, 그 판단은 git 프로세스 없이 파일만 읽는다."""
+    """원장 #228 — 유지 / 설계 §22 불채택("Stop gate 1회 차단 + `.finished` 마커"; 상태 쓰기 없는 1회 상한은 유지) — 설계 §32.x `feat/1b-hooks-3` 2026-11-08 개정(#12 O-12, Stage 3 파일럿: on 6 run 중 4 run이 이 세션의 단계가 남은 render에서 알림만 받고 끝났다): work render에서 새 commit이 없어도 한 번 막아 할 일(commit·handoff·`af continue`)을 시키고, 같은 연쇄의 다음 Stop은 막지 않는다; int ws HEAD가 run이 기록한 tree와 다르면(보고되지 않은 commit) 그 commit을 이름으로 대며 한 번 막는다; 판단은 git 프로세스 없이 파일만 읽는다."""
     rp, body, run, ws = _owned_work(af_bin, tmp_path)
-    note = _notes(_stop(rp, ws, "sess-owner"))
-    assert f"af continue --worktree int-{run}" in note and "commit" in note
+    reason = _blocks(_stop(rp, ws, "sess-owner"))
+    assert f"af continue --worktree int-{run}" in reason and "commit" in reason
+    assert "not blocking again" in _notes(_stop(rp, ws, "sess-owner", active=True))
     sha = _commit(rp, ws)
     reason = _blocks(_stop(rp, ws, "sess-owner"))
     assert sha[:12] in reason and f"af continue --worktree int-{run}" in reason
@@ -572,6 +573,23 @@ def test_stop_gate_blocks_on_an_unreported_work_commit(af_bin, tmp_path: Path):
     # The run has seen that commit now: the same stop no longer blocks on it.
     after = _stop(rp, ws, "sess-owner")
     assert after.returncode == 0 and (after.stdout == "" or "decision" not in json.loads(after.stdout))
+
+
+def test_stop_gate_blocks_once_at_a_plan_render_of_its_own_session(af_bin, tmp_path: Path):
+    """원장 #228 — 유지(1회 상한·쓰기 0) — 설계 §32.x `feat/1b-hooks-3` 2026-11-08 개정(#12 O-12, Stage 3 파일럿 P01·Stage 3b B001: 빌더가 plan을 내지 않고 끝냈다): 활성 노드가 이 세션의 plan이면 한 번 막아 `af plan submit <file>` 뒤 `af continue`를 시키고, 같은 연쇄의 다음 Stop(`stop_hook_active: true`)이나 그 필드가 없는 payload는 알림만 낸다; ledger는 바뀌지 않는다."""
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.commit_spec(rp, ws)
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)  # spec → plan
+    owner = sh.bind_output(rp, plain, f"af continue --run {run}", ws, "sess-owner")
+    assert owner.returncode == 0, owner.stderr
+    ledger = _ledger(rp, run)
+    reason = _blocks(_stop(rp, ws, "sess-owner"))
+    assert "af plan submit" in reason and f"af continue --worktree int-{run}" in reason
+    for active in (True, None):
+        assert "not blocking again" in _notes(_stop(rp, ws, "sess-owner", active=active))
+    assert _ledger(rp, run) == ledger
 
 
 def test_stop_gate_never_blocks_a_wait_on_the_user_or_the_handoff(af_bin, tmp_path: Path):

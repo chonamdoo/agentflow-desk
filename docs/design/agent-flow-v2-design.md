@@ -2306,7 +2306,7 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
     | `done`·`wait(run_aborted)` | 0 |
     | 제어기 단계가 남음: `spawn`·`verify`·`probe`·`review`·`merge`·`advance` | **막기** — `af continue --worktree <ws>`(단일 직접 호출) |
     | `render`이고 활성 노드가 `agent_step`이며 int ws의 HEAD(파일 읽기: `.git` → `HEAD` → ref)가 이 invocation의 마지막 `evidence.tree.sha`(없으면 진입 sha·`integration_base_oid`)와 다름 — 보고되지 않은 commit | **막기** — 같은 명령 |
-    | 그 밖의 `render`(plan 노드·새 commit 없음) | 알림 — "이 세션의 작업을 기다린다: commit 뒤 `af continue`; 지금 끝내면 run은 그 노드에 머문다" |
+    | 그 밖의 `render`(plan 노드·새 commit 없음) | **막기(1회)** — plan이면 "`af plan submit <file>` 뒤 `af continue`", work면 "commit·handoff 뒤 `af continue`"; 같은 연쇄의 다음 Stop은 알림(2026-11-08 개정, #12 O-12: Stage 3 파일럿 on 6 run 중 4 run이 이 세션의 단계가 남은 render에서 알림만 받고 끝났다 — 원래 "계속 일하라고 강요하지 않는다"는 판단을 실측으로 뒤집음. guard `test_stop_gate_blocks_on_an_unreported_work_commit`(개정)·`test_stop_gate_blocks_once_at_a_plan_render_of_its_own_session`) |
     | `wait(spec_delta_pending)`·`wait(user_decision_pending)` | 알림 — `status.detail` 그대로(사용자에게 묻고 recorder로 기록하라는 문장; hook은 답하지 않는다) |
     | `wait(handoff_pending)` | 알림 — attestation detail 그대로(§35 4) |
     | `blocked(*)`·`pause`·`wait(no_handler)` | 알림 — 사유 + detail(없으면 `af status --worktree <ws>`) |
