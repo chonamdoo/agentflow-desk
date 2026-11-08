@@ -1202,7 +1202,13 @@ fn bounded(
         emitted.render_digest,
         bytes.len()
     );
-    let with_suffix = format!("{pointer}{}", elided.as_deref().unwrap_or(suffix));
+    // #111 U1: the suffix carries data blocks; the rule that they are data
+    // lives in the prefix, which the pointer leaves in the file — restate it.
+    let with_suffix = format!(
+        "{pointer}{}\n{}",
+        af_core::render::DATA_RULE,
+        elided.as_deref().unwrap_or(suffix)
+    );
     if with_suffix.len() + reserve <= max {
         (with_suffix, "suffix")
     } else {
@@ -1810,7 +1816,7 @@ mod rework_tests {
 
     #[test]
     fn bounded_steps_from_full_to_reasons_elided_to_suffix_to_pointer() {
-        let prefix = "P".repeat(600) + "\n";
+        let prefix = "P".repeat(2000) + "\n";
         let text = format!("{prefix}{}", suffix());
         let e = emitted(prefix.len());
         let path = Path::new("/c/agent-flow/runs/r/render/i6-2.md");
@@ -1818,7 +1824,8 @@ mod rework_tests {
         let (short, scope) = bounded(&text, &e, path, 0, text.len() - 1);
         assert_eq!(scope, "reasons_elided");
         assert!(short.starts_with(&prefix) && !short.contains("body one"));
-        let (tail, scope) = bounded(&text, &e, path, 0, 700);
+        let rule = af_core::render::DATA_RULE.len() + 1;
+        let (tail, scope) = bounded(&text, &e, path, 0, 700 + rule);
         assert_eq!(scope, "suffix");
         assert!(
             tail.starts_with(RENDER_POINTER)
@@ -1826,6 +1833,10 @@ mod rework_tests {
                 && tail.contains("copy: /p")
         );
         assert_eq!(bounded(&text, &e, path, 0, 50).1, "pointer");
+        // #111 U1 (#12 O-03): the data rule lives in the prefix; a bounded
+        // scope that drops the prefix but keeps the suffix's data blocks
+        // restates it, so the blocks are never inline without it.
+        assert!(tail.contains("<review-output") && tail.contains(af_core::render::DATA_RULE));
         // A render without reasons goes straight from full to suffix.
         let plain = format!("{prefix}\n---\n\n## Next\nnext\n");
         assert_eq!(
