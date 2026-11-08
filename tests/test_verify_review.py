@@ -514,3 +514,27 @@ def test_a_checkout_that_cannot_be_materialized_is_recorded_against_the_tree(af_
     assert (final["result"], final["reason"]) == ("error", "checkout_failed")
     assert final["tree_hash"] == tree
     assert vh.decision(result) == {"decision": "blocked", "reason": "graph_declared", "node": "verify", "key": "error"}
+
+
+SLOW_PASS = vh.gate_script("""
+import time
+time.sleep(4)
+junit([('test_ok', 'passed')])
+""")
+
+
+def test_a_second_continue_never_starts_a_second_verify_of_the_same_sha_while_one_runs(af_bin, tmp_path: Path):
+    """원장 해당 없음 — 설계 §9 verify job 결속(v2.10.13) 개정(2026-11-07, Stage 3b 실관측): 같은 `(sha, stack)`의 verify job이 살아 있는 owner로 도는 동안 다른 `continue`(예: stop-gate가 막은 뒤 세션이 부른 것)는 두 번째 job을 띄우지 않는다 — `incomplete`를 새로 쓰지 않고 그 job의 결과를 기다리는 verify 결정만 낸다. 두 job이 같은 Gradle 홈·캐시를 동시에 쓰면 시작 실패·daemon 사망이 `fail` 영수증이 되어 녹색 코드가 rework로 간다(실측: 두 영수증 중 하나는 build·test green)."""
+    rp, body = vh.setup(af_bin, tmp_path, [vh.gate("test", ["python3", "gate.py"])], files={"gate.py": SLOW_PASS})
+    head = vh.work(rp, body, {"a.txt": "a\n"})
+    first = _spawn_continue(rp, body)
+    try:
+        assert _wait_for(lambda: any(r["payload"]["result"] == "incomplete" and r["payload"]["sha"] == head
+                                     for r in vh.of_type(rp, body, "evidence.verify")))
+        second = vh.cont(rp, body)
+        assert second.returncode in (0, 2), second.stdout + second.stderr  # 2: no reviewers in this fixture
+    finally:
+        first.communicate(timeout=120)
+    verifies = [r["payload"] for r in vh.of_type(rp, body, "evidence.verify") if r["payload"]["sha"] == head]
+    assert [v["result"] for v in verifies].count("incomplete") == 1, [v["result"] for v in verifies]
+    assert [v["result"] for v in verifies if v["result"] != "incomplete"] == ["green"], verifies
