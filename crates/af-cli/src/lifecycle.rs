@@ -1199,13 +1199,18 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     // The controller RED/GREEN probe (proposal bugfix-evidence-graph §3.2):
     // the wait at a `test_first` invocation without a bound
     // `evidence.test_first` — verify the base, the RED candidates and HEAD
-    // on the verify job's path, record one, and advance on it.
+    // on the verify job's path, record one, and advance on it. The refactor
+    // contract probe (proposal refactor-contract-graph §3.2) is the same
+    // wait at a `contract` invocation: the base and HEAD, one
+    // `evidence.contract`.
     let probe_job = if opts.take_over || approval_refused || opts.observe_only {
         None
     } else {
         af_core::next::test_first_job(&wr.records)
+            .map(|(i, h)| ("test_first", i, h))
+            .or_else(|| af_core::next::contract_job(&wr.records).map(|(i, h)| ("contract", i, h)))
     };
-    if let Some((invocation, head)) = probe_job {
+    if let Some((probe_kind, invocation, head)) = probe_job {
         match (ctl.as_ref(), af_install::self_installation()) {
             (Some(ctl), Some(Installed::Present(record))) => {
                 wr.release();
@@ -1226,12 +1231,18 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                     record: &record,
                     protect,
                 };
-                let probed = crate::test_first::probe(&cx, &invocation, &head);
+                let probed = if probe_kind == "contract" {
+                    crate::contract::probe(&cx, &invocation, &head)
+                        .map(|p| (p.appended, p.outcome, p.recorded))
+                } else {
+                    crate::test_first::probe(&cx, &invocation, &head)
+                        .map(|p| (p.appended, p.outcome, p.recorded))
+                };
                 wr.acquire()?;
-                let probed = probed?;
-                wr.appended.extend(&probed.appended);
-                observed.insert("test_first".into(), json!(probed.outcome));
-                if probed.recorded {
+                let (appended, outcome, recorded) = probed?;
+                wr.appended.extend(&appended);
+                observed.insert(probe_kind.into(), json!(outcome));
+                if recorded {
                     let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                     driven.edges += more.edges;
                     if more.render.is_some() {
@@ -1244,7 +1255,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 decision = decide(&wr.records);
             }
             _ => {
-                observed.insert("test_first".into(), json!("control_unavailable"));
+                observed.insert(probe_kind.into(), json!("control_unavailable"));
             }
         }
     }

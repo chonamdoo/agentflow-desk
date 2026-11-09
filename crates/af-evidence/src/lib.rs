@@ -14,11 +14,13 @@
 //! - [`env`]: the verify environment (allowlist ∩ non-secret, scratch HOME).
 //! - [`spec`]: `evidence.spec` for `test` and `symbol` verifiers.
 //! - [`test_first`]: the RED/GREEN binding of `evidence.test_first`.
+//! - [`contract`]: the refactor contract of `evidence.contract`.
 //! - [`glob`] and [`write_scope`]: `write_scope_violation{paths[]}`.
 
 #![forbid(unsafe_code)]
 
 pub mod changed;
+pub mod contract;
 pub mod env;
 pub mod gate;
 pub mod glob;

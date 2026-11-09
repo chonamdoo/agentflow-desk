@@ -77,7 +77,7 @@ fn plan_task(cx: &Context<'_>, records: &[Record]) -> Option<(String, Kind, Vec<
     })
 }
 
-fn git(cx: &Context<'_>, args: &[&str]) -> Result<Vec<u8>, Fail> {
+pub(crate) fn git(cx: &Context<'_>, args: &[&str]) -> Result<Vec<u8>, Fail> {
     cx.ctl
         .observe(cx.leader, args)
         .map_err(|e| (format!("test_first probe: git {}: {e}", args[0]), 1))
@@ -91,7 +91,12 @@ fn tree_of(cx: &Context<'_>, sha: &str) -> Result<String, Fail> {
 /// The paths of `git diff base sha` (no renames), minus the run's spec
 /// artifact (a controller-pinned file the worker commits, §9 R11 D-R14:
 /// neither a test nor a fix).
-fn changed(cx: &Context<'_>, base: &str, sha: &str, spec: &[String]) -> Result<Vec<String>, Fail> {
+pub(crate) fn changed(
+    cx: &Context<'_>,
+    base: &str,
+    sha: &str,
+    spec: &[String],
+) -> Result<Vec<String>, Fail> {
     let out = git(
         cx,
         &[
@@ -113,7 +118,7 @@ fn changed(cx: &Context<'_>, base: &str, sha: &str, spec: &[String]) -> Result<V
 }
 
 /// `(path, blob)` of every closure file at `sha` (`git ls-tree`).
-fn closure_blobs(
+pub(crate) fn closure_blobs(
     cx: &Context<'_>,
     sha: &str,
     closure: &[String],
@@ -182,7 +187,7 @@ fn run_of(
 
 /// Verify `sha` (reusing a settled receipt) and read it back; `None` when
 /// a profile copy is not the pinned one.
-fn verified(
+pub(crate) fn verified(
     cx: &Context<'_>,
     stacks: &[String],
     sha: &str,

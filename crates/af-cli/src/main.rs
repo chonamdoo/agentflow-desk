@@ -30,6 +30,7 @@
 mod claim;
 mod compose;
 mod conformance;
+mod contract;
 mod cost;
 mod decl;
 mod doctor;

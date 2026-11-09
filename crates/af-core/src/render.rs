@@ -35,8 +35,8 @@ use crate::ledger::{Record, sha256_hex};
 use crate::next::{State, spec_latest};
 use crate::policy::Subagents;
 use crate::record::{
-    EdgeClass, EvidenceVerify, Payload, ReviewOutput, ReviewVerdict, ReworkReasons, Seq, SpecItem,
-    VerifierKind, VerifyResult,
+    EdgeClass, EvidenceContract, EvidenceVerify, Payload, ReviewOutput, ReviewVerdict,
+    ReworkReasons, Seq, SpecItem, VerifierKind, VerifyResult,
 };
 
 /// The binary's render format (a measured identifier, G-P4: any change to
@@ -661,8 +661,11 @@ pub struct ReworkSources {
     pub reviews: Vec<(Seq, String, Option<ReviewOutput>)>,
     /// `(seq, reviewer, output)` of the window's approvals (pointers only).
     pub approvals: Vec<(Seq, String, Option<ReviewOutput>)>,
-    /// Every failing verify receipt of the edge facts and the window, ascending.
+    /// Every failing verify receipt of the edge facts and the window, ascending
+    /// (from a `contract` node: HEAD's only).
     pub verify: Vec<(Seq, EvidenceVerify)>,
+    /// The `evidence.contract` the edge was taken on (from a `contract` node).
+    pub contract: Option<(Seq, EvidenceContract)>,
 }
 
 impl ReworkSources {
@@ -707,7 +710,7 @@ pub fn rework_sources(state: &State) -> Option<ReworkSources> {
     }
     let from = state.invocation(&edge.from_invocation)?;
     let from_kind = exp.node(&from.path)?.kind;
-    if !matches!(from_kind, Kind::Review | Kind::Verify) {
+    if !matches!(from_kind, Kind::Review | Kind::Verify | Kind::Contract) {
         return None;
     }
     let window = || {
@@ -734,12 +737,21 @@ pub fn rework_sources(state: &State) -> Option<ReworkSources> {
             }
         }
     }
+    let contract = records.iter().find_map(|r| match &r.payload {
+        Payload::EvidenceContract(c)
+            if from_kind == Kind::Contract && edge.facts.contains(&r.seq) =>
+        {
+            Some((r.seq, c.clone()))
+        }
+        _ => None,
+    });
     let mut verify: Vec<(Seq, EvidenceVerify)> = Vec::new();
     for r in records {
         let named = edge.facts.contains(&r.seq) || (r.seq > from.entered && r.seq < edge_seq);
         if let Payload::EvidenceVerify(v) = &r.payload
             && named
             && v.result == VerifyResult::Fail
+            && contract.as_ref().is_none_or(|(_, c)| c.head.sha == v.sha)
         {
             verify.push((r.seq, v.clone()));
         }
@@ -751,6 +763,7 @@ pub fn rework_sources(state: &State) -> Option<ReworkSources> {
         reviews,
         approvals,
         verify,
+        contract,
     })
 }
 
@@ -951,6 +964,22 @@ fn rework_section(
         truncated: false,
         failing_cases: 0,
     };
+    // A contract rework names its broken conditions (controller codes).
+    if let Some((seq, c)) = &src.contract {
+        let codes: Vec<&str> = c.broken.iter().map(|b| b.name()).collect();
+        let what = if codes.is_empty() {
+            "probed at another sha than HEAD".to_owned()
+        } else {
+            codes.join(", ")
+        };
+        out.push_str(&format!(
+            "- contract seq {seq}: broken — {what} (base {}, head {}; {} of {} base-passing case(s) did not pass at HEAD)\n",
+            c.base.sha.chars().take(12).collect::<String>(),
+            c.head.sha.chars().take(12).collect::<String>(),
+            c.cases_lost,
+            c.base_cases
+        ));
+    }
     // The verify lines first take their share of the total cap.
     let mut verify_lines = Vec::new();
     let mut used = 0usize;

@@ -867,6 +867,58 @@ pub struct TestFirstGreen {
     pub verify_seq: Seq,
 }
 
+/// `evidence.contract` (proposal `refactor-contract-graph.md` §3.2): the
+/// controller's refactor contract probe of one `contract` invocation — the
+/// base and HEAD verify receipts, the closure blobs and the diff, judged
+/// by `af_evidence::contract`. `broken` empty and `head.sha` = the latest
+/// tree is `held`; anything else is `broken`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceContract {
+    pub task: String,
+    pub node_invocation: String,
+    pub closure_digest: String,
+    pub base: ContractSide,
+    pub head: ContractSide,
+    /// Base-passing cases (`classname::name`), counted.
+    pub base_cases: u64,
+    /// Base-passing cases that did not pass at HEAD, counted.
+    pub cases_lost: u64,
+    pub broken: Vec<ContractBroken>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ContractSide {
+    pub sha: String,
+    /// The latest verify receipt seq of the sha (0: none).
+    pub verify_seq: Seq,
+}
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ContractBroken {
+    BaseNotGreen,
+    HeadNotGreen,
+    NoBaseCases,
+    CasesLost,
+    ClosureChanged,
+    NothingOutsideClosure,
+}
+
+impl ContractBroken {
+    pub fn name(self) -> &'static str {
+        match self {
+            ContractBroken::BaseNotGreen => "base_not_green",
+            ContractBroken::HeadNotGreen => "head_not_green",
+            ContractBroken::NoBaseCases => "no_base_cases",
+            ContractBroken::CasesLost => "cases_lost",
+            ContractBroken::ClosureChanged => "closure_changed",
+            ContractBroken::NothingOutsideClosure => "nothing_outside_closure",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceSpec {
@@ -1909,6 +1961,7 @@ pub enum Payload {
     EvidenceCommand(EvidenceCommand),
     EvidenceVerify(EvidenceVerify),
     EvidenceTestFirst(EvidenceTestFirst),
+    EvidenceContract(EvidenceContract),
     EvidenceSpec(EvidenceSpec),
     EvidenceReview(EvidenceReview),
     EvidenceTree(EvidenceTree),
@@ -1996,6 +2049,7 @@ record_types! {
     "evidence.command" => EvidenceCommand,
     "evidence.verify" => EvidenceVerify,
     "evidence.test_first" => EvidenceTestFirst,
+    "evidence.contract" => EvidenceContract,
     "evidence.spec" => EvidenceSpec,
     "evidence.review" => EvidenceReview,
     "evidence.tree" => EvidenceTree,
