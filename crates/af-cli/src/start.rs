@@ -1105,6 +1105,47 @@ const BUILD_TOOL_MARKERS: [(&str, &str); 5] = [
     ("gradle", "settings.gradle.kts"),
 ];
 
+/// A graph with a `test_first` or `contract` node judges its evidence on the
+/// test closure (§9 `evidence.test_first`, proposal refactor-contract-graph
+/// §3.2). The kit's default closure describes Python test layouts, so a JVM
+/// stack (`provision.gradle`) must declare `test_paths[]` and
+/// `test_config_paths[]` itself: the defaults would match none of its test
+/// files and every RED/contract check would fail closed in a loop.
+/// Decision 2026-11-10 (#12 W); Python stacks keep the kit defaults.
+fn closure_declared(loaded: &crate::compose::Loaded, pinned: &[Pinned]) -> R<()> {
+    let gated = loaded.expanded.graph.nodes.iter().any(|n| {
+        matches!(
+            n.kind,
+            af_core::graph::Kind::TestFirst | af_core::graph::Kind::Contract
+        )
+    });
+    if !gated {
+        return Ok(());
+    }
+    for p in pinned {
+        let profile = p.profile();
+        if !profile["provision"]["gradle"].is_object() {
+            continue;
+        }
+        let missing: Vec<&str> = ["test_paths", "test_config_paths"]
+            .into_iter()
+            .filter(|k| profile[*k].as_array().is_none_or(|a| a.is_empty()))
+            .collect();
+        if !missing.is_empty() {
+            return Err(refuse(
+                "test_closure_undeclared",
+                format!(
+                    "stack {}: a graph with a test_first or contract node needs {} declared \
+                     in the profile (a JVM stack has no kit default) — nothing was written",
+                    p.stack.id,
+                    missing.join(" and ")
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Whether a gate calls a JVM build tool (`gradlew`·`gradle`·`mvnw`·`mvn`).
 fn calls_jvm_build_tool(gate: &Value) -> bool {
     gate["command"][0].as_str().is_some_and(|w| {
@@ -3194,6 +3235,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         r.extra.insert("errors".into(), json!([f]));
         return Err(r);
     }
+    closure_declared(&loaded, &pinned)?;
     let prompts: Map<String, Value> = loaded
         .prompts
         .iter()

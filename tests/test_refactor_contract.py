@@ -126,14 +126,23 @@ def test_refactor_that_fails_or_drops_a_base_passing_test_is_broken(af_bin: Path
     assert ct["broken"] == ["cases_lost"] and ct["cases_lost"] == 1, ct
 
 
-def test_refactor_from_a_red_base_is_broken(af_bin: Path, tmp_path: Path):
-    """제안 refactor-contract-graph §3.2 1 — base가 필수 gate에서 green이 아니면 계약의 출발점이 없다: `base_not_green`으로 `broken`."""
+def test_refactor_from_a_red_base_blocks_for_the_user(af_bin: Path, tmp_path: Path):
+    """제안 refactor-contract-graph §3.2 1 + 결정 2026-11-10 — base가 필수 gate에서 green이 아니면 계약의 출발점이 없다.
+    work가 고쳐서 성립시킬 수 없으므로 rework 라운드를 쓰지 않고 `contract.base_red → @blocked`로 멈춘다
+    (`blocked(graph_declared{node: contract, key: base_red})`). 다시 `continue`해도 같은 차단이고 work로 돌아가지 않는다."""
     rp, body = _setup(af_bin, tmp_path, {"BROKEN": "x\n"})
     vh.work(rp, body, {"src/lib.txt": "# tidied\nanswer=42\n"}, "refactor")
-    result = vh.cont(rp, body)
-    assert result.returncode == 0, result.stdout + result.stderr
-    ct = _broken(rp, body)
+    first = vh.cont(rp, body)
+    [ct] = _contract(rp, body)
     assert "base_not_green" in ct["broken"], ct
+    blocked = {"decision": "blocked", "reason": "graph_declared", "node": "contract", "key": "base_red"}
+    assert vh.decision(first) == blocked, first.stdout + first.stderr
+    assert [r["payload"]["reason"] for r in vh.of_type(rp, body, "run.blocked")] == ["graph_declared"]
+    assert "broken" not in _keys_from_contract(rp, body)
+    again = vh.cont(rp, body)
+    assert vh.decision(again) == blocked
+    assert len(_contract(rp, body)) == 1  # no second probe, no rework round
+    assert not vh.of_type(rp, body, "run.done")
 
 
 def test_refactor_that_changes_nothing_is_broken(af_bin: Path, tmp_path: Path):

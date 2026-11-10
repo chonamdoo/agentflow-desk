@@ -22,7 +22,7 @@ routes:
   spec:       {baselined: plan}
   plan:       {validated: work}
   work:       {exited: contract}
-  contract:   {held: verify, broken: work}
+  contract:   {held: verify, broken: work, base_red: '@blocked'}
   verify:     {green: review, fail: work, error: '@blocked'}
   review:     {approve: spec_check, request-changes: work}
   spec_check: {met: done, unmet: plan}

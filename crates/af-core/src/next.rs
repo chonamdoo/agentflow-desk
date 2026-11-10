@@ -1100,8 +1100,18 @@ impl State {
             None => Step::Wait(WaitOn::NoHandler),
             Some((seq, e)) => {
                 let held = e.broken.is_empty() && sha.as_deref() == Some(e.head.sha.as_str());
+                // A red base is no starting point for a contract: work cannot
+                // make it hold, so the run stops for the user (`@blocked`)
+                // instead of spending rework rounds (decision 2026-11-10).
+                let base_red = e.broken.contains(&crate::record::ContractBroken::BaseNotGreen);
                 Step::Emit {
-                    key: if held { "held" } else { "broken" },
+                    key: if held {
+                        "held"
+                    } else if base_red {
+                        "base_red"
+                    } else {
+                        "broken"
+                    },
                     facts: vec![seq],
                     adopted: if held {
                         vec![(seq, e.head.sha.clone())]

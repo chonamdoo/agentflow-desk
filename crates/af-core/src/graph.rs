@@ -119,7 +119,7 @@ impl Kind {
     pub fn rework(self) -> &'static [&'static str] {
         match self {
             Kind::TestFirst => &["missing"],
-            Kind::Contract => &["broken"],
+            Kind::Contract => &["broken", "base_red"],
             Kind::Verify => &["fail", "error"],
             Kind::Review => &["request-changes"],
             Kind::SpecCheck => &["unmet"],
@@ -1641,6 +1641,7 @@ pub fn refactor_stage1() -> Graph {
         edge("work", "exited", "contract"),
         edge("contract", "held", "verify"),
         edge("contract", "broken", "work"),
+        edge("contract", "base_red", BLOCKED),
         edge("verify", "green", "review"),
         edge("verify", "fail", "work"),
         edge("verify", "error", BLOCKED),

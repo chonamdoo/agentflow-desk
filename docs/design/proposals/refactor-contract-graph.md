@@ -12,7 +12,7 @@
 |---|---|
 | V19: kit은 내장 그래프와 전개본이 같은 composition만 실행한다. 내장 그래프는 `core-stage1@1`·`bugfix@1` 둘이다 | `crates/af-cli/src/compose.rs` `load`, `crates/af-core/src/graph.rs` `builtin` |
 | 제어기 probe 배선이 있다: `continue`가 증거 노드의 `wait{no_handler}`에서 `verify::probe`로 base·HEAD를 검증하고 레코드 한 건을 쓴다 | `crates/af-cli/src/test_first.rs`, `lifecycle.rs` |
-| `test_closure` = profile `test_paths[]` ∪ `test_config_paths[]`. 미선언이면 kit 기본값이다(설계 §9는 "미선언 + `test_first` 요구 composition은 `start` 거부"라고 적었지만 `start`에 그 거부는 없다) | `verify.rs` `test_closure` |
+| `test_closure` = profile `test_paths[]` ∪ `test_config_paths[]`. 미선언이면 kit 기본값이다. 기본값은 Python 배치이므로, `test_first`·`contract` 노드가 있는 그래프에서 JVM 스택(`provision.gradle`)이 둘 중 하나라도 선언하지 않으면 `start`가 `test_closure_undeclared`로 거부한다(결정 2026-11-10, #12 W; `start.rs` `closure_declared`). Python 스택은 기본값을 쓴다 | `verify.rs` `test_closure` |
 | JUnit case는 `classname`과 `name`을 가진다. 판정은 이 둘로 case를 식별한다 | `af_evidence::junit::Case` |
 | `done` 전제(V10)는 고정이다. verify는 모든 그래프에서 `done` 지배 노드다(V09) | `graph.rs` validator |
 
@@ -51,7 +51,7 @@ routes:
   spec:       {baselined: plan}
   plan:       {validated: work}
   work:       {exited: contract}
-  contract:   {held: verify, broken: work}
+  contract:   {held: verify, broken: work, base_red: '@blocked'}
   verify:     {green: review, fail: work, error: '@blocked'}
   review:     {approve: spec_check, request-changes: work}
   spec_check: {met: done, unmet: plan}
@@ -87,7 +87,7 @@ routes:
 | 테스트가 동작을 덮지 않음 | 바뀐 동작에 테스트가 없음 | 이 gate는 막지 못한다. 계약은 "기존 테스트 집합"뿐이다. review가 남는 방어선이다. 측정에서 S로 드러난다 |
 | 테스트 약화 | assert 삭제, skip 추가 | closure blob 불변이 막는다(`closure_changed`). gate 결과에서 case가 빠지면 `cases_lost` |
 | closure 밖 테스트 조작 | build script로 테스트 집합을 줄임 | `test_config_paths`를 선언한 프로필(JVM 셋)은 `closure_changed`. 선언이 없는 프로필은 kit 기본값만 본다. 그래도 사라진 case는 `cases_lost`로 걸린다 |
-| red 출발점 | base에서 이미 실패하는 테스트 | `base_not_green`. 리팩터를 시작할 수 없다. 이 run은 사용자가 base를 고치거나 다른 composition을 고를 때까지 `work`로 돌아온다(rework round를 소비한다) |
+| red 출발점 | base에서 이미 실패하는 테스트 | `base_not_green` → `contract.base_red → @blocked`(`graph_declared{node: contract, key: base_red}`). work가 고쳐서 성립시킬 수 없으므로 rework round를 쓰지 않고 사용자에게 멈춘다(결정 2026-11-10, #12 W). 사용자가 base를 고치거나 다른 composition을 고른다 |
 | flaky | 순서 의존 테스트 | flaky receipt는 정상 종료가 아니다(`run_of`). base 또는 HEAD가 not green이 된다 |
 | 빈 변경 | 빈 commit | `nothing_outside_closure` |
 
@@ -96,7 +96,7 @@ routes:
 
 ## 5. 모델 0회 검증(이 변경에서 수행)
 1. `refactor@1` validator 발견 0건(`graph.rs` `the_builtin_refactor_graph_passes_its_own_validator`, `compose.rs` `the_shipped_refactor_asset_is_the_builtin_graph_and_validates`). `work → verify` 변형과 `broken → verify` 변형은 내장과 달라 `load`에서 거부된다.
-2. fixture host smoke(`tests/test_refactor_contract.py`): (a) 순수 리팩터 → `held` → verify → `done`, (b) 테스트 파일 수정 → `closure_changed`, (c) base 통과 테스트 실패 → `head_not_green`·`cases_lost`, 보고에서 삭제 → `cases_lost`, (d) red base → `base_not_green`, (e) 빈 commit → `nothing_outside_closure`. (b)–(e)는 `work`로 돌아가고 review·`done`에 닿지 않는다.
+2. fixture host smoke(`tests/test_refactor_contract.py`): (a) 순수 리팩터 → `held` → verify → `done`, (b) 테스트 파일 수정 → `closure_changed`, (c) base 통과 테스트 실패 → `head_not_green`·`cases_lost`, 보고에서 삭제 → `cases_lost`, (d) red base → `base_not_green` → `@blocked`(두 번째 `continue`도 같은 차단, probe 1회, work 재진입 없음), (e) 빈 commit → `nothing_outside_closure`. (b)·(c)·(e)는 `work`로 돌아가고, (b)–(e) 모두 review·`done`에 닿지 않는다.
 3. 고장 변형: (M1) 판정이 closure 비교를 건너뜀, (M2) 해석기가 `broken`도 `held`로 라우팅, (M3) 그래프 YAML이 `work → verify` 직행 — 각각 guard가 실패해야 한다. 결과는 변경 기록에 남긴다.
 
 ## 6. 측정 설계(사전등록은 비공개 저장소에, 실행은 승인 뒤)
