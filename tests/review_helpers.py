@@ -313,10 +313,20 @@ def launches(rp: bh.Repo, provider: str | None = None) -> list[dict]:
     A launch log can vanish between the listing and the read: the next
     review job removes an interrupted job's `review-<n>` directory before it
     starts (`af-cli` review.rs). Such a log is not visible any more and is
-    skipped, the same as if the listing had come a moment later."""
+    skipped, the same as if the listing had come a moment later. The same
+    removal can also happen while the listing walks that directory; the
+    walk then starts over, as if it had begun after the removal."""
     root = sh.state_root(rp)
     pattern = f"fixture-{provider}-*.json" if provider else "fixture-*.json"
-    found = sorted(root.rglob(pattern), key=lambda p: (p.name.rsplit("-", 1)[0], int(p.stem.rsplit("-", 1)[1])))
+    for _ in range(50):
+        try:
+            listed = list(root.rglob(pattern))
+            break
+        except FileNotFoundError:
+            continue
+    else:
+        raise AssertionError(f"the state root kept changing under every listing of {root}")
+    found = sorted(listed, key=lambda p: (p.name.rsplit("-", 1)[0], int(p.stem.rsplit("-", 1)[1])))
     out = []
     for p in found:
         try:
