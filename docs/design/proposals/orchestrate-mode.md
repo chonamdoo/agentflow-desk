@@ -1,0 +1,156 @@
+# orchestrate 모드: 리드가 분해하고 병렬 worker가 실행한다 (설계, 2026-11-11)
+
+상태: **제안**(#12 T). 채택·라운드 상한·재배정 경로·조각별 라우팅·병합은 사용자 결정이다. 이 문서는 구현도 측정도 뜻하지 않는다. **이 기능이 필요한지는 비공개 저장소의 필요 분석(need-analysis)에서 따로 측정 중이며, 성공·포기 기준은 구현 전에 사전등록한다. 이 설계는 기능이 만들어진다고 가정하지 않는다.** 바탕은 `parallel-fanout.md`(`parallel@1`)이고, 그 문서의 사실 표·MAST 대조·fault injection을 그대로 물려받는다. 여기서는 달라지는 것만 적는다.
+
+## 0. 질문과 판정 규칙
+- 사용자 요구(2026-11-11 취지): pstack처럼 리드(오케스트레이터) 에이전트가 일을 나누어 병렬 worker에게 주고 결과를 모은다.
+- 질문: 오케스트레이터 분해 + 병렬 실행이 같은 과제에서 단일 worker보다 S·거짓 완료율을 나쁘게 하지 않고 wall time을 줄이는가.
+- 원칙: **오케스트레이터의 분해는 권고(plan)다.** 쓰기 범위 분리, worker 격리·상한, join·통합, 통합 tree의 verify는 제어기가 강제한다. 오케스트레이터는 worker를 완료로 표시하지 못한다.
+
+### 동기 예 (사용자가 보여 준 다른 세션의 UI 과제)
+```
+리드가 화면 수정 작업을 화면별 묶음 4개로 나눴다:
+  분석 화면 / 계정 화면 / 성능·키·LLM 화면 / 운영 화면  → 묶음마다 에이전트 1개, 병렬
+시작 전에 두 가지를 고정했다:
+  "공유 사이드바는 그대로 둔다"            → 공유 파일을 어느 묶음도 쓰지 않는다(동결)
+  "공유 결정 표는 한 화면 안에만 둔다"      → 공유 산출물을 정확히 한 묶음에 배정
+약점: 분리는 리드의 말로만 지켜졌고, 각 묶음의 완료는 그 에이전트의 "끝났다"였다.
+```
+- 화면별 묶음 = **서로소인 파일 집합**으로 묶기다. 병렬 조각이 충돌하는 곳은 공유 파일(레이아웃·사이드바·router·공유 컴포넌트·빌드 설정)이다.
+- 이 예가 얼마나 자주 적용되는지는 필요 분석의 방법(과거 변경의 파일 겹침으로 독립 그룹 수를 센다)으로 잰다. 이 문서는 그 빈도를 가정하지 않는다.
+
+### 규칙 S (제어기 검사): 공유 파일은 정확히 한 조각에 배정되거나 동결된다
+- plan에 선택 필드 `frozen: [path|glob]`(run 수준, fan-out 동안 어느 조각도 쓰지 못하는 집합)를 둔다.
+- plan validator: (1) 모든 조각 쌍의 `write_scope` 교집합 ∅(`parallel-fanout.md` §3.1 P2 보수 규칙 — 공유 경로도 똑같이 센다. 두 조각이 사이드바를 범위에 넣으면 `write_scope_overlap`). (2) 어느 조각의 `write_scope`도 `frozen`과 겹치지 않는다(`write_scope_frozen`).
+- 실행: 가지 수거 때 `changed_paths ∩ frozen ≠ ∅`이면 `task.failed{write_scope}`(범위 밖과 같은 경로), 미게시.
+- 예와의 차이: 예에서는 리드의 말과 각 에이전트의 "끝"이 전부였다. 여기서는 분리를 plan 단계에서 제어기가 거부하고, 실제 diff를 수거 때 다시 보고, worker는 완료를 선언하지 않으며(`exit(evidenced)`는 task verify에서 제어기가 계산), 통합 tree를 제어기가 verify한다.
+
+## 1. 사실 (main `7d3ab7d`에서 확인)
+`parallel-fanout.md` §1에 더해:
+
+| 사실 | 위치 |
+|---|---|
+| 1단계 plan은 bound host 세션이 `af plan submit`으로 낸다. 스키마는 `additionalProperties: false`이고 task 상태·완료 필드가 없다 | `assets/schemas/plan-submit.schema.json`, `crates/af-cli/src/plan.rs` |
+| plan 노드는 collector이고 `rounds_max: policy.max_plan_revs`(기본 2)다. `spec_check.unmet → plan`·`review.request-changes → plan`이 rework 라운드다 | 설계 §10.3, `graph.rs` `core_stage1` |
+| 같은 내용의 재제출은 `plan.rejected{no_change}`, 누적 거부는 `max_plan_submissions`(기본 5) → `attempt_cap` | 설계 §10.1 `plan` 행 |
+| `fan_out` 중첩은 금지다(V12) | 설계 §10.5 V12 |
+| plan task에 `kind`·`test_first` 필드: `test_first`는 main 스키마에 있다. 설계 §4는 "`test_first` 요구 task는 `kind` 선언 필수"라 적었으나 `kind`는 스키마에 없다 | `plan-submit.schema.json`, `bugfix-evidence-graph.md` §1 |
+| 설계는 `task-tdd@1`(work → test_first → verify → review → exit)을 task subgraph로 적어 두었다 | 설계 §10.3 |
+
+## 2. 오케스트레이터가 정하는 것 vs 제어기가 강제하는 것
+
+| 항목 | 오케스트레이터(권고·라우팅) | 제어기(증거·강제) |
+|---|---|---|
+| 탐색 | 코드를 읽고 무엇을 나눌지 판단 | `survey` 노드의 "보고서만" 규칙(코드 변경 0, `figure-out-graph.md` §3.1의 `findings` kind) |
+| 분해 | plan rev: task·`write_scope`·`frozen`·criteria·(조각별 흐름) | 규칙 S, P1–P4, criteria 전부 배정 |
+| 배정·실행 | — | managed worker 격리, `max_parallel`, spawn 순서 |
+| 조각 완료 | 말할 수 없다(명령이 없다) | `exit(evidenced)`를 task verify에서 계산 |
+| 재배정 | 다음 plan rev에 실패 조각을 다시 쪼갠다 | 라운드·attempt·fuel·예산 상한 |
+| 통합·verify | — | 결정적 merge, 통합 tree verify, review 2, spec_check |
+| 코드 작성 | **하지 않는다**(추천) | survey의 `code_changed` 거부, fan_out 중 int 이동은 `int_moved` |
+
+오케스트레이터가 쓸 수 있는 입력은 `af plan submit`·survey 보고서 commit·§35 결정 답뿐이다. task 사실(`task.*`·`exit`·`integration.*`)을 쓰는 명령은 없다.
+
+## 3. plain fan-out과 다른 점
+- **분해 시점**: plain fan-out은 처음 plan 한 번이다. orchestrate는 `survey`(탐색, 보고서만) 뒤에 plan을 내고, 통합 결과를 본 뒤 다음 라운드 plan을 낸다(동적 분해).
+- **라운드**: 라운드 = plan rev 하나 + 그 fan-out·통합·verify. 다음 라운드는 기존 rework 엣지(`verify_run.fail`·`review_run.request-changes`·`spec_check.unmet` → `plan`)로만 열린다. 새 rev의 조각 base는 int HEAD다. 앞 라운드에서 merge된 commit은 int 브랜치에 남는다.
+- **재배정**: (a) 라운드 안: 조각의 retry(`max_attempts`)와 `integrate.conflict` retry(기존). (b) 라운드 사이: 상한에 닿은 조각을 다음 rev에서 다시 쪼갠다. 지금 kind 집합에서는 조각 상한 = run blocked(abort-only)라 (b)의 입구가 없다. 입구를 열려면 `fan_out`에 rework key `partial`(실패 조각 목록과 함께 → `plan`)을 더해야 한다. 이는 kind 변경이고 첫 단위에 넣지 않는다(§8 결정 3).
+- **깊이**: 1. 조각 안에서 다시 오케스트레이트하지 않는다(`fan_out` 중첩 금지 V12, task scope는 `plan submit` 권한 없음).
+- **상한과 graph_fuel**: 라운드 ≤ 1 + `max_plan_revs`. 라운드당 조각 ≤ `max_tasks`, 동시 ≤ `max_parallel`. worker spawn 총수 ≤ (1 + `max_plan_revs`) × `max_tasks` × (1 + `review_rounds_max`) × (1 + `max_attempts`)(+ conflict retry, `max_attempts` 안). `max_node_invocations ≤ fuel_bound`(설계 §10.2 식; task 항 `× max_tasks`, plan collector 항이 라운드를 덮는다). 예산은 run allowance + 호출당 reservation(§16.3)이고 오케스트레이터(host 세션)의 비용은 host 관측(`kind=host`)으로 따로 남는다.
+- **오케스트레이터는 코드를 쓰지 않는다(추천)**: 조정만 한다. 근거: 오케스트레이터가 int에 쓰면 통합 순서·범위 검사 밖의 변경이 생기고, 그 변경은 어느 조각의 `write_scope`에도 속하지 않는다. survey는 보고서만, fan-out 동안 int는 제어기 전용이다.
+
+## 4. 그래프 (첫 단위)
+```yaml
+id: orchestrate
+version: 1
+kind: graph
+entry: spec
+nodes:
+  spec:       {kind: spec, phase: spec_pending}
+  survey:     {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/orchestrate-survey.md,
+               collector: true, rounds_max: policy.review_rounds_max}
+  findings:   {kind: findings, phase: planned}
+  plan:       {kind: plan, phase: planned, max_tasks: 2, collector: true, rounds_max: policy.max_plan_revs}
+  fan_out:    {kind: fan_out, phase: executing, each: {subgraph: task-verify@1}}
+  integrate:  {kind: integrate, phase: integrating}
+  verify_run: {kind: verify, phase: verifying, scope: run}
+  review_run: {kind: review, phase: verifying, scope: run, min_approvals: 2}
+  spec_check: {kind: spec_check, phase: verifying}
+  done:       {kind: done, disposition: pr}
+routes:
+  spec:       {baselined: survey}
+  survey:     {exited: findings}
+  findings:   {bound: plan, unbound: survey}
+  plan:       {validated: fan_out}
+  fan_out:    {joined: integrate}
+  integrate:  {merged: verify_run, conflict: fan_out}     # retry
+  verify_run: {green: review_run, fail: plan, error: '@blocked'}   # 다음 라운드
+  review_run: {approve: spec_check, request-changes: plan}
+  spec_check: {met: done, unmet: plan}
+```
+- `parallel@1`과의 차이: `survey`·`findings` 노드, `verify_run.fail → plan`(라운드 재분해). 조각 subgraph는 같다.
+- survey 보고서(`.agent-flow/findings.md`)는 int에 commit되고 PR diff에 남는다(spec과 같은 run 산출물). 빼는 안은 §8 결정 5.
+
+### 4.1 조각별 라우터 (이후 단위)
+`work-type-router.md`의 "에이전트가 흐름을 고른다"를 조각 단위로 적용한다.
+```yaml
+  fan_out: {kind: fan_out, phase: executing,
+            each: {by_flow: {feature: task-verify@1, bugfix: task-tdd@1, refactor: task-contract@1}}}
+```
+- plan task에 `flow: feature|bugfix|refactor`(닫힌 enum)를 둔다. `bugfix` 조각은 `test_first` 필드가 필수다(기존 규칙). 전개본에 세 변형이 모두 정적으로 들어가고(digest pin), 인스턴스 path에 변형이 붙는다. 데이터가 고르는 것은 인스턴스 수에 더해 **변형**이다. 설계 K1("실행 중 유일한 동적 형상은 인스턴스 수")의 확장이므로 사용자 결정이다.
+- 안전 근거는 라우터 §4의 성질 P와 같다: 모든 변형 ⊇ `task-verify@1`, run 수준 `done` 전제 불변. 조각별 `figure-out`은 두지 않는다(조각은 코드를 낸다. 조사는 survey의 몫이다).
+
+## 5. 실패 모드
+| 모드 | 제어기 결과 | INV-9 |
+|---|---|---|
+| 나쁜 분해(겹침·공유 파일 중복 배정) | `plan.rejected{write_scope_overlap}` 또는 `{write_scope_frozen}`, spawn 0 | 재제출 → 소진 시 `attempt_cap` abort-only |
+| worker가 범위·동결 집합 밖에 씀 | `task.failed{write_scope}`, 미게시, retry | 소진 시 `attempt_cap{task}` abort-only |
+| 오케스트레이터가 같은 조각을 끝없이 재배정 | 같은 plan → `no_change` 거부 누적 → `attempt_cap`. 다른 plan을 계속 → 라운드 상한 → `plan_revs_exhausted`. 전체 → `graph_fuel`·`budget` | 전부 abort-only(상한 계열) |
+| 오케스트레이터가 코드를 씀 | survey: `findings.unbound{code_changed}`. fan-out 중 int commit: `blocked(int_moved)` | rework / 재평가형 |
+| 부분 완료(조각 하나 상한) | join 없음, run blocked(`resume_to` = 그 인스턴스). 첫 단위는 재배정 입구가 없다 | abort-only. generation·게시 ref 보존 |
+| worker SIGKILL | `parallel-fanout.md` §3.7과 같다 | retry 또는 `managed_unknown` |
+| 통합 tree red | `verify_run.fail → plan`(다음 라운드, 라운드 상한 소비) | 소진 시 `plan_revs_exhausted` abort-only |
+
+## 6. MAST 대조 (오케스트레이터에 특유한 행만)
+출처와 확인 방법은 `parallel-fanout.md` §5와 같다(Cemri 외, arXiv:2503.13657 v3, 부록 A). 나머지 모드는 그 표를 따른다.
+
+| MAST 모드 | 이 설계에서 막는 것 | 등급 |
+|---|---|---|
+| FM-1.2 Disobey role specification(오케스트레이터가 worker 일을 함) | survey `code_changed`, fan-out 중 `int_moved` | 제어기 |
+| FM-1.3 Step repetition(같은 조각 재배정) | `no_change` 거부, 라운드·fuel·예산 상한 | 제어기(상한까지는 허용) |
+| FM-1.5 Unaware of termination conditions(오케스트레이터가 끝을 모름) | 끝은 `done` 고정 전제와 상한뿐 | 제어기 |
+| FM-2.3 Task derailment(분해가 과제에서 벗어남) | criteria 전부 배정·spec_check | 제어기(배정 형식). 분해의 질은 **없음** |
+| FM-2.4 Information withholding(survey 결과가 worker에 안 감) | survey 보고서를 조각 render에 넣는 것은 프롬프트다 | 프롬프트 |
+| FM-3.1 Premature termination(오케스트레이터가 일부만 보고 끝냄) | join all, `done` 전제 | 제어기 |
+| FM-3.3 Incorrect verification(리드가 worker의 "끝"을 믿음) | worker의 "끝"은 입력이 아니다. 통합 tree verify | 제어기 |
+
+## 7. 모델 0회 검증 계획
+`parallel-fanout.md` §6의 F1–F11을 모두 물려받고 다음을 더한다(fake provider·fixture host, 모델 호출 0).
+
+| # | 주입·시나리오 | 기대 제어기 결과 | 깨는 변형 |
+|---|---|---|---|
+| O1 | 동기 예 축소판: 두 화면 조각 + `frozen: [src/layout/Sidebar.tsx]` | 두 조각 evidenced → 통합 → verify → done. 사이드바 blob 불변 | — |
+| O2 | 두 조각이 모두 사이드바를 `write_scope`에 넣음 | `plan.rejected{write_scope_overlap}`, spawn 0 | 공유 경로를 겹침 검사에서 뺀다 |
+| O3 | 조각 범위가 `frozen`과 겹침 | `plan.rejected{write_scope_frozen}` | frozen 검사 제거 |
+| O4 | 조각 worker가 실행 중 사이드바를 씀(범위 밖·동결) | `task.failed{write_scope}`, 미게시 | 수거 검사에서 frozen 생략 |
+| O5 | **재배정 루프**: 오케스트레이터 fixture가 같은 조각을 매 라운드 다시 낸다(같은 plan, 그리고 task_id만 바꾼 plan) | 같은 plan은 `no_change` → `attempt_cap`. 바꾼 plan은 라운드 상한 → `plan_revs_exhausted`. provider 실행 수 ≤ §3 식 | plan collector round 계산 제거, 또는 `no_change`가 제출 수를 소비하지 않음 |
+| O6 | survey가 코드를 commit | `findings.unbound{code_changed}` → survey | `findings` probe의 범위 비교 생략 |
+| O7 | 오케스트레이터가 worker 완료를 주장(handoff에 "t2 done") | Decision 불변. t2는 task verify 전 `exit` 0 | handoff 문구를 exit 입력으로 읽는다 |
+| O8 | 통합 tree red | `verify_run.fail → plan`(라운드 +1) | fail이 rework round를 소비하지 않음 |
+
+## 8. 측정 계획 (사전등록은 비공개 저장소에, 실행은 승인 뒤)
+- 필요 분석이 먼저다: 과거 변경의 파일 겹침으로 독립 그룹 수를 세어, 공유 파일을 한 조각에 배정·동결하면 몇 그룹으로 나뉘는지 본다. 사전등록한 기준 아래면 구현하지 않는다.
+- 비교: orchestrate(`orchestrate@1`) vs **단일 worker**(managed 단일 task run, 같은 빌더·리뷰어·예산). 같은 과제.
+- 주 지표: S 통과율, 거짓 완료율, 과제당 비용(오케스트레이터 host 비용 포함, 결측은 null), wall time. 보조: 라운드 수, `write_scope_overlap`·`write_scope_frozen` 거부 수, 가지 범위 위반 수, 통합 tree red 수, 상한 분포.
+- 판정 숫자·표본 수는 사전등록에 적는다. 이 문서는 숫자를 정하지 않는다.
+
+## 9. 가장 작은 첫 단위와 사용자 결정
+첫 단위: `parallel-fanout.md` §8 첫 단위 위에 `survey`·`findings` 노드, `frozen` 필드와 규칙 S, `verify_run.fail → plan`, 라운드 ≤ 1 + `max_plan_revs`(기본 2이면 3). 조각별 라우터·`partial` 재배정·`depends_on`은 없다. guard는 §7 O1–O8 + 물려받은 F1–F11.
+
+사용자 결정:
+1. 채택 여부(필요 분석 뒤). 별도 그래프(`orchestrate@1`)로 둘지, `parallel@1`에 survey를 붙일지.
+2. 오케스트레이터 코드 작성 금지(추천) 확정.
+3. 라운드 사이 재배정 입구(`fan_out.partial` rework key) 도입 시점.
+4. 조각별 라우터(§4.1)와 K1 확장 승인.
+5. survey 보고서를 PR diff에 남길지(spec과 같은 취급) 뺄지.
+6. `frozen`을 plan 필드로 둘지, 팀 선언(`team.yaml`)의 고정 공유 경로 목록으로도 받을지.

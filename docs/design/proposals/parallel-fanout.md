@@ -1,0 +1,211 @@
+# 병렬 실행: plan task의 fan-out/join (설계, 2026-11-11)
+
+상태: **제안**(#12 T). 채택·첫 단위 범위·verify 실패 경로·예산 분배·병합은 사용자 결정이다. 이 문서는 구현도 측정도 뜻하지 않는다. **이 기능이 필요한지는 비공개 저장소의 필요 분석(need-analysis)에서 따로 측정 중이며, 성공·포기 기준은 구현 전에 사전등록한다. 이 설계는 기능이 만들어진다고 가정하지 않는다.** 오케스트레이터가 분해·재배정하는 모드는 형제 문서 `orchestrate-mode.md`다.
+
+## 0. 질문과 판정 규칙
+- 사용자 요구(2026-11-11 취지): 독립적인 plan task를 병렬로 실행한다. 설계 §0.1 R4("병렬 분해 여부는 에이전트가 판단. 각 작업은 별도 공간, 메인은 merge 전까지 무영향, 1..N")의 3단계 구현이다.
+- 질문: 병렬 실행이 같은 과제에서 S 통과율·거짓 완료율을 나빠지게 하지 않고 wall time을 줄이는가. 비용은 얼마나 늘어나는가.
+- 원칙: 분해(plan)는 에이전트의 진술이고 라우팅이다. 병렬로 돌려도 되는지(쓰기 범위 분리), 각 가지의 결과, join, 통합, 통합 tree의 verify는 **제어기가** 확인한다. 어떤 에이전트도 task를 완료로 표시하지 못한다.
+- 근거로 인정하는 것은 `bugfix-evidence-graph.md` §0과 같다.
+
+## 1. 사실 (main `7d3ab7d`에서 확인)
+
+| 사실 | 위치 |
+|---|---|
+| `fan_out`·`integrate` kind는 enum에 있다. 단계는 **3**이다. emits: `fan_out` forward `joined`, `integrate` forward `merged`·retry `conflict`. requires: `fan_out` ← `plan.validated`, `integrate` ← `fan_out.joined`. 둘 다 HEAD를 움직이는 kind다(V09′) | `crates/af-core/src/graph.rs` 48–64·100–140·156–175·177–210행 |
+| V12가 1단계 bundle에서 단계 > 1 kind와 `scope: task`를 capability 오류로 거부한다. `agent_step.workspace`는 `integration`만 허용한다 | `graph.rs` 1125–1156행 |
+| `fan_out`의 `each`(task subgraph) 파라미터를 받는 곳이 없다. `kind_params`는 `max_tasks`·`workspace`·`prompt_ref`·`skills`·`min_approvals`·`disposition`뿐이라 `each`는 V01 오류다 | `graph.rs` `kind_params`(384행) |
+| `subgraph`·`exit` kind는 **5단계**다. 설계의 3단계 `core-v2@1`은 `fan_out.each: {subgraph: task-core@1}`(exits `[evidenced]`)을 쓴다. 3단계에 task subgraph 전개가 필요한데 kind 단계표와 맞지 않는다 | `graph.rs` 167행, 설계 §10.3 `core-v2@1` |
+| 해석기는 `fan_out`·`integrate`에 핸들러가 없다(`wait{no_handler}`) | `crates/af-core/src/next.rs` 1052행 |
+| managed CLI는 run당 task 1·generation 1·child 1이다. 다른 invocation의 `managed.allocated`가 있으면 `agent_step`이 `unknown_unresolved`로 막는다 | `crates/af-cli/src/managed.rs` 머리말, `next.rs` 1309–1315행, 설계 §7.1a |
+| managed 통합은 task ref 게시 + expected int HEAD CAS 뒤 **FF**만 한다. 제어기 merge(`--no-ff`)는 구현이 없다 | 설계 §7.1a "Managed CLI 첫 단위", `crates/af-git/src/task.rs`, `grep 'no-ff' crates` = 0건 |
+| plan validator는 `max_tasks`·`write_scope` 경로 형식(절대·탈출 거부)만 본다. task 쌍의 `write_scope` 교집합 검사(설계 V35 (i) `write_scope_overlap`)는 구현이 없다 | `crates/af-cli/src/plan.rs` 15–16·484–575행 |
+| `write_scope_violation`은 1단계에서 **기록만** 한다(`enforcement: none`, kit 규칙 warn). 검사 대상은 모든 task `write_scope`의 합집합이다 | `crates/af-evidence/src/write_scope.rs` 1–5행, `next.rs` 1831행, `crates/af-core/src/render.rs` 159행 |
+| `policy.max_parallel`(설계 §7.3 기본 8)은 코드에 없다 | `grep max_parallel crates` = 0건 |
+| 설계는 join을 **all**만 둔다(quorum·any 기각). 인스턴스 blocked는 run blocked로 전파되고, 다른 인스턴스의 running worker는 죽이지 않고 새 spawn만 멈춘다. `integrate.conflict → fan_out`은 retry(충돌 task만 gen+1·base=int HEAD·attempt+1) | 설계 composition-graph §7.2, 설계 §7.4 |
+| 통합 verify는 캐시를 쓰지 않는다(새 sha에서 profile gates 전부) | 설계 §7.4·§9 |
+| 예산 admission은 run lock 안의 durable 선예약이라 동시 launch가 같은 잔액을 두 번 쓰지 못한다 | 설계 §16.3 |
+
+## 2. 증거 vs 라우팅
+
+| 단계 | 증거(제어기 확인) | 라우팅(에이전트·지시) | 이번 범위 |
+|---|---|---|---|
+| 분해 | 없음(분해가 좋은지는 판정 불가) | 에이전트가 plan에 task·`write_scope`·criteria를 적는다 | 예(라우팅) |
+| 병렬 가능 | plan validator: task 쌍 `write_scope` 교집합 ∅(보수 규칙 §3.1), wildcard 없음, task 수 ≤ `max_tasks` | — | **예** |
+| 가지 격리 | managed generation별 독립 저장소·Landlock(§7.1a) | — | 예(기존 기반) |
+| 가지 범위 | 수거 시 base..candidate `changed_paths` ⊆ 그 task의 `write_scope` | "자기 범위 밖을 바꾸지 마라" | **예** |
+| 가지 결과 | task scope verify receipt(그 가지 sha) | — | **예** |
+| 완료 표시 | `exit(evidenced)`는 제어기가 task verify green에서 계산 | 에이전트의 handoff·"끝났다"는 입력이 아니다 | 예 |
+| join | 모든 인스턴스 `exit(evidenced)` → `fan_out.joined` | — | **예** |
+| 통합 | 제어기 merge(결정적 순서), CAS, 충돌은 `integration.conflict` | — | **예** |
+| 통합 결과 | run scope verify(int HEAD, 캐시 없음)·integrity·review 2·spec_check | — | 예(기존 노드) |
+
+## 3. 설계
+
+### 3.1 병렬 전제조건 (plan validator, `fan_out`이 있는 그래프만)
+- **P1** task 수 ≤ 노드 `max_tasks`(첫 단위 2).
+- **P2 쓰기 범위 분리(V35 (i) 구현)**: `depends_on` 관계가 없는 모든 task 쌍에서 겹침이 없어야 한다. 글롭 교집합은 일반적으로 정확히 판정할 수 없으므로 **보수 규칙**을 쓴다. 겹침 = (a) base sha의 tracked 경로 중 두 패턴에 모두 맞는 것이 있다, 또는 (b) 두 패턴의 리터럴 접두(첫 글롭 문자 앞까지의 디렉터리)가 같거나 한쪽이 다른 쪽의 접두다. (b)는 base에 없는 새 파일의 충돌을 막는다. 거짓 양성(실제로는 안 겹치는데 거부)은 허용한다. 거부: `plan.rejected{write_scope_overlap, pair: [t1, t2]}`.
+- **P2′ 공유 파일**: 레이아웃·router·공유 컴포넌트·빌드 설정 같은 공유 경로도 P2에서 똑같이 센다. 공유 파일은 정확히 한 task에 배정되거나 plan의 `frozen[]`에 들어가 어느 task도 쓰지 못한다(규칙 S, `orchestrate-mode.md` §0).
+- **P3** `write_scope`에 `**`·`**/*`(전체)가 있으면 병렬 plan에서 거부한다(`write_scope_wildcard`). 1단계의 배너 규칙(`is_wildcard`)을 거부로 올린다.
+- **P4** 첫 단위는 `depends_on`을 받지 않는다(`depends_on_unsupported`). 의존 task는 중간 통합이 필요하다(앞 task 결과가 뒤 task base에 있어야 한다). 순차 작업은 `core-stage1@1`로 한다. 이후 단위에서 위상 순 실행 + 단계별 통합을 연다.
+- 입력은 plan JSON과 base sha의 tracked 경로 목록뿐이다(INV-1). "독립적인가" 같은 산문 판단은 넣지 않는다.
+
+### 3.2 가지 실행과 격리
+- 가지마다 managed worker 하나: generation별 독립 Git 저장소(base = run 시작의 int HEAD), 사적 HEAD·index·objects, Landlock 쓰기 경계, 깨끗한 HOME(설계 §7.1a, `managed-task-git.md`). leader·int·다른 가지 저장소에 쓰기 권한이 없다.
+- 동시 실행 수 ≤ `policy.max_parallel`(첫 단위 2, pin). spawn 순서는 `task_id` 사전 순(결정적).
+- 가지 안의 task verify는 run 수준 **verify lock**으로 한 번에 하나씩 돈다(포트·캐시·Gradle home 공유 충돌 회피, 설계 §7.3의 resources 선언은 이후). wall time 일부를 잃는 대신 verify 결과가 동시성에 의존하지 않는다.
+- 가지 범위 검사: 수거(collect) 뒤, task ref 게시 **전에** 제어기가 base..candidate의 `changed_paths`를 그 task `write_scope`(+ 암묵 `.agent-flow/spec.md`는 가지에서 제외 — spec은 run 수준 산출물이다)와 비교한다. 밖의 경로가 있으면 `task.failed{reason: write_scope}`, 후보 미게시, generation 보존. retry(attempt+1, 새 generation)는 `max_attempts` 안에서. task scope에서는 `write_scope_violation`이 **차단**이다(1단계 run scope의 warn은 그대로).
+
+### 3.3 join과 통합
+- join은 all: 모든 인스턴스가 `exit(evidenced)`일 때만 `fan_out.joined`.
+- 통합 순서: `task_id` 사전 순(P4로 `depends_on`이 없으므로 위상 순 = 사전 순). 완료 시각은 입력이 아니다.
+- 첫 가지: int HEAD == base이면 FF(기존 managed 경로). 다음 가지: 제어기가 int ws에서 `merge --no-ff`. 제어기 소유 sterile Git 설정(hooks·rerere·사용자 merge driver·`.gitattributes`의 사용자 정의 driver 실행 없음, 설정되지 않은 driver는 기본 text merge)으로, merge commit 메시지·author는 고정 템플릿(`af integrate <run> <task>`). 각 merge 전후 expected int HEAD CAS.
+- 충돌: `integration.conflict{task}` → retry 엣지 → `fan_out`. 충돌 task만 새 generation(base = 현재 int HEAD)·attempt+1. 이미 merge된 가지는 다시 돌지 않는다. `max_attempts` 소진은 `attempt_cap`(abort-only). P2·가지 범위 검사가 맞으면 텍스트 충돌은 생기지 않아야 한다. 충돌 발생은 그 자체로 P2나 범위 검사의 결함 신호이며 guard가 센다(§6 F3).
+- **verify는 통합 tree에서**: `verify_run`(run scope)이 int HEAD에서 profile gates 전부를 캐시 없이 돈다. 가지 verify receipt는 다른 sha라 쓰지 않는다(INV-5). integrity·spec·review·spec_check도 int HEAD 기준이다.
+
+### 3.4 review와 spec_check
+- 첫 단위는 **task scope review를 두지 않는다.** run scope review(2명)가 base..int HEAD 전체 diff를 본다. V10은 run review만 요구한다. task review(가지마다 2명)는 비용이 가지 수에 비례하고, 통합 뒤 상호작용을 보지 못한다. 설계 §10.3 `task-core@1`의 task review는 이후 비교 대상으로 남긴다.
+- spec_check: plan이 모든 criterion을 task에 배정한다(기존 validator `unassigned_criteria`). 판정은 int HEAD의 `evidence.spec`으로 run 수준에서 한다.
+- `review_run.request-changes`·`spec_check.unmet` → `plan`(새 plan rev, 수정 task). 새 rev의 task base는 int HEAD다. 앞 rev의 인스턴스 사실은 무효화되지만 int 브랜치의 merge된 commit은 그대로다.
+
+### 3.5 예산과 상한 (가지별)
+| 상한 | 값의 출처 | 도달 시 |
+|---|---|---|
+| 가지당 retry | `policy.max_attempts`(task invocation마다) | `attempt_cap{task}` abort-only |
+| 가지당 rework 라운드 | task `work` collector `rounds_max`(`review_rounds_max`) | `rework_cap{task}` abort-only |
+| 동시 가지 | `policy.max_parallel`(신규 pin 키) | 대기(차단 아님) |
+| 가지 wall time | managed worker timeout(기존) | `task.failed(timeout)` → retry |
+| run 전체 노드 진입 | `max_node_invocations ≤ fuel_bound`, task 노드 항 `× max_tasks`(설계 §10.2 식 그대로) | `graph_fuel` abort-only |
+| 모델 비용 | run allowance + 호출당 reservation(§16.3). 가지별 USD 분할은 첫 단위에 없음 | `blocked(budget)` abort-only. 이미 도는 가지는 죽이지 않는다 |
+- 비용 귀속: `cost.call.node_invocation`이 인스턴스 path(`…/fan_out[t1]/task-verify/work`)를 가진다. 가지별 비용은 집계로 본다.
+
+### 3.6 그래프 (첫 단위)
+```yaml
+id: parallel
+version: 1
+kind: graph
+entry: spec
+nodes:
+  spec:       {kind: spec, phase: spec_pending}
+  plan:       {kind: plan, phase: planned, max_tasks: 2, collector: true, rounds_max: policy.max_plan_revs}
+  fan_out:    {kind: fan_out, phase: executing, each: {subgraph: task-verify@1}}
+  integrate:  {kind: integrate, phase: integrating}
+  verify_run: {kind: verify, phase: verifying, scope: run}
+  review_run: {kind: review, phase: verifying, scope: run, min_approvals: 2}
+  spec_check: {kind: spec_check, phase: verifying}
+  done:       {kind: done, disposition: pr}
+routes:
+  spec:       {baselined: plan}
+  plan:       {validated: fan_out}
+  fan_out:    {joined: integrate}
+  integrate:  {merged: verify_run, conflict: fan_out}     # retry
+  verify_run: {green: review_run, fail: '@blocked', error: '@blocked'}
+  review_run: {approve: spec_check, request-changes: plan}
+  spec_check: {met: done, unmet: plan}
+```
+```yaml
+id: task-verify
+version: 1
+kind: subgraph
+scope: task
+entry: work
+exits: [evidenced]
+nodes:
+  work:   {kind: agent_step, workspace: task, prompt_ref: prompts/task.md, collector: true, rounds_max: policy.review_rounds_max}
+  verify: {kind: verify, scope: task}
+  ok:     {kind: exit, name: evidenced}
+routes:
+  work:   {exited: verify}
+  verify: {green: ok, fail: work, error: '@blocked'}
+```
+- `verify.error`는 가지에서도 `@blocked`다(G-P10: 환경 사유는 rework가 아니다). 설계 §10.3 `task-core@1`의 `error: work`와 다르다.
+- `verify_run.fail`(각 가지는 green인데 합치면 red — 의미 충돌)은 첫 단위에서 `@blocked`(사용자 결정)다. 대안은 `fail: plan`(수정 task를 담은 새 plan rev, `max_plan_revs` 상한)이다. §9 결정 4.
+- 순환: run `fan_out → integrate → fan_out`(retry), `plan → … → plan`(rework 2), task `work → verify → work`(rework). 모두 rework·retry 엣지로 끊기고 잔여는 선형이다(V07).
+
+### 3.7 실패 모드와 INV-9 복구 닫힘
+| 모드 | 제어기 결과 | 상태 계열(INV-9) |
+|---|---|---|
+| plan의 쓰기 범위 겹침 | `plan.rejected{write_scope_overlap}`, spawn 0 | 재제출(resume). `max_plan_submissions` 소진은 `attempt_cap` abort-only |
+| 가지가 범위 밖에 씀 | `task.failed{write_scope}`, 미게시, generation 보존 → retry | 소진 시 `attempt_cap{task}` abort-only |
+| 가지 하나 red | 그 가지만 `verify.fail → work` | 소진 시 `rework_cap{task}` abort-only. 다른 가지는 끝까지 돌고 join에서 대기 |
+| 가지 worker 사망(SIGKILL) | supervisor가 살아 있으면 정지 확인 뒤 `managed.stopped(quiescent)` + handoff 없음 → `task.failed` → retry. supervisor도 죽으면 stop receipt 없음 → `managed_unknown` | retry는 resume, `managed_unknown`은 기존 abort-only. 어느 쪽도 부분 산출물을 채택하지 않는다 |
+| 부분 완료(한 가지 evidenced, 다른 가지 상한) | join 없음. run blocked(상한 사유, `resume_to` = 그 인스턴스) | abort-only. abort는 모든 generation·게시된 task ref를 보존한다(#91·#140). int는 움직이지 않았다 |
+| 텍스트 충돌 | `integration.conflict → fan_out`(retry) | 소진 시 `attempt_cap` abort-only |
+| merge CAS 실패·결과 불명 | 재관측(`PublicationError::Unknown`과 같은 규칙) | resume(`continue`) |
+| 통합 tree red | `verify_run.fail → @blocked`(graph_declared) | 재평가형(`continue`가 다시 verify). 코드가 그대로면 같은 결과라 실질은 사용자 `abort` |
+| host 세션이 fan_out 중 int에 commit | int HEAD가 제어기 기록과 다름 → `blocked(int_moved)`(신규, 재평가형) | 사용자의 자기 git 동작(int를 기록된 HEAD로)으로 resume 또는 `abort` |
+- 새 blocked 사유는 `int_moved` 하나다. 상한 사유는 기존 것을 쓰되 `task` 필드를 단다. recovery matrix(`tests/recovery/`)에 행을 더한다.
+
+## 4. 바뀌는 불변식·V 규칙
+| 항목 | 변경 |
+|---|---|
+| V12 | kit 내장 그래프 `parallel@1`에 한해 `fan_out`·`integrate`·`scope: task`·`workspace: task`·`fan_out.each`의 task subgraph(`exit` 포함) 전개를 허용(3단계 capability). 사용자 그래프의 `subgraph` 일반 전개는 5단계 그대로 |
+| V01 | `fan_out.each: {subgraph: <id>@<v>}` 파라미터 추가. 대상은 kit 내장 subgraph뿐 |
+| V19 | 유지(내장 그래프만). `graph::builtin`에 `parallel@1`, subgraph 내장 목록에 `task-verify@1` |
+| V35 (i) | plan validator에 구현(§3.1 P2 보수 규칙). P3·P4 추가 |
+| `write_scope_violation` | task scope에서 차단(수거 시 미게시). run scope 1단계 warn 불변 |
+| §7.1a managed | task 1·child 1 → task ≤ `max_tasks`, 동시 child ≤ `max_parallel`. `next.rs`의 "다른 invocation의 allocation이면 `unknown_unresolved`" 규칙을 task·invocation별로 일반화 |
+| INV-4·INV-7 | 문장 불변. task당 running attempt ≤ 1, ws당 running attempt ≤ 1. fan_out 중 int ws에는 worker binding이 없다(제어기 전용) |
+| INV-8 | 불변. 가지는 같은 run 안이다 |
+| INV-9 | 문장 불변. 새 상태(`int_moved`·task 필드 붙은 상한)를 resume-closed / abort-only로 열거 |
+| V09′ | 불변(`fan_out`·`integrate`는 이미 HEAD 이동 kind). `verify_run`이 `integrate` 뒤에 있다 |
+| V14 | 불변(식에 task 항이 이미 있다). `max_parallel`은 fuel과 무관 |
+
+## 5. MAST 실패 분류와의 대조
+출처: Cemri 외, "Why Do Multi-Agent LLM Systems Fail?", arXiv:2503.13657 v3(2025-10-26 개정), 부록 A의 MAST(3범주 14모드). 2026-11-11 원문(arxiv.org/html/2503.13657v3)에서 범주·모드 이름을 확인했다. 정의 요약은 원문을 옮긴 것이고 우리 해석이 아니다. "막는 것" 열은 우리 설계의 기구이며 MAST 저자의 주장이 아니다.
+
+| MAST 모드 | 이 설계에서 막는 것 | 등급 |
+|---|---|---|
+| FC1 System Design Issues — FM-1.1 Disobey task specification | criteria 배정(validator), int HEAD의 `evidence.spec`·spec_check, verify | 제어기(형식·gate). criteria의 의미 충족은 review(모델) |
+| FM-1.2 Disobey role specification | 가지는 Landlock·독립 저장소로 자기 generation 밖에 쓰지 못하고, 범위 밖 변경은 미게시. 가지는 plan·통합 권한이 없다 | 제어기(OS·수거 검사) |
+| FM-1.3 Step repetition | retry·rework 라운드 상한, `graph_fuel` | 제어기(상한). 상한 안의 반복은 막지 않는다 |
+| FM-1.4 Loss of conversation history | 상태는 ledger뿐(INV-6). worker 대화가 잘려도 다음 render가 ledger에서 재구성 | 제어기(상태). 모델 내부 손실 자체는 못 막음 |
+| FM-1.5 Unaware of termination conditions | 종료는 제어기가 계산(`exit(evidenced)`·`joined`·`done`). worker의 "끝" 선언은 입력이 아니다 | 제어기 |
+| FC2 Inter-Agent Misalignment — FM-2.1 Conversation reset | 가지 사이 대화가 없다. 진행은 ledger 사실이라 재시작이 진행을 잃지 않는다 | 제어기(구조) |
+| FM-2.2 Fail to ask for clarification | §35 open decision 채널(1b, run scope). task scope worker의 결정 채널은 미설계 | 프롬프트 + run scope 한정 제어기. 가지는 **없음** |
+| FM-2.3 Task derailment | 가지 범위 검사(`write_scope`), 통합 review | 제어기(경로 범위). 범위 안의 엉뚱한 작업은 review(모델) |
+| FM-2.4 Information withholding | 가지 사이 정보 교환을 설계상 두지 않는다(분리가 전제). 분해가 정보를 빠뜨리면 통합 verify·review에서 드러난다 | 없음(예방). 사후 탐지만 |
+| FM-2.5 Ignored other agent's input | 해당 경로 없음(가지는 서로의 입력을 받지 않는다). reviewer 사유는 §34 Rework reasons로 전달 | 프롬프트 |
+| FM-2.6 Reasoning-action mismatch | 행동(diff)만 증거다. 추론 서술은 입력이 아니다 | 제어기(서술 무시). 불일치 탐지는 없음 |
+| FC3 Task Verification — FM-3.1 Premature termination | join all, `done` 고정 전제(V10), 부분 완료는 차단 | 제어기 |
+| FM-3.2 No or incomplete verification | 가지 verify + 통합 tree verify(캐시 없음), run review 2 | 제어기(verify 실행). 테스트가 덮지 않는 부분은 막지 못함 |
+| FM-3.3 Incorrect verification | verify gate는 profile 고정(원칙 1), integrity(테스트 삭제·skip·assert 약화) | 제어기 일부. 테스트 자체가 틀린 경우는 못 막음 |
+
+## 6. 모델 0회 검증 계획 (fault injection 포함)
+fake provider(정해진 commit을 만드는 스크립트 worker)와 fixture reviewer로 돈다. 모델 호출 0.
+
+| # | 주입·시나리오 | 기대 제어기 결과 | 깨는 변형(이 변형에서 guard가 실패해야 한다) |
+|---|---|---|---|
+| F1 | 정상 2가지(분리 범위) | 두 가지 evidenced → FF + 제어기 merge → `verify_run` receipt sha == int HEAD → review → `done`. leader 불변 | 통합 verify가 가지 receipt를 재사용(캐시) |
+| F2 | **worker SIGKILL**(가지 t2가 파일 절반을 쓰고 commit 하나를 만든 뒤 child를 SIGKILL) | supervisor 생존: `managed.stopped(quiescent=true)`, handoff 없음 → `task.failed` → 새 generation retry. 죽은 generation의 commit은 어느 ref에도 게시되지 않고 디렉터리는 보존. `continue`로 run 전진(INV-9 resume) | 수거가 stop receipt·유효 handoff 없이 후보를 import한다 |
+| F2′ | supervisor까지 SIGKILL | stop receipt 없음 → `managed_unknown`(abort-only), import 0, 같은 generation 재spawn 0. `abort` 뒤 generation 보존 | PID 소멸을 정지 증거로 읽어 수거한다 |
+| F3a | **plan의 쓰기 범위 겹침**(`src/a/**`와 `src/a/b.rs`) | `plan.rejected{write_scope_overlap, pair}`, fake provider 실행 수 0 | 겹침 검사 제거, 또는 (b) 접두 규칙 제거(새 파일 겹침 fixture로) |
+| F3b | **실행 중 겹침**: plan은 분리, worker t1이 t2 범위 파일을 씀 | 수거 시 `task.failed{write_scope}`, 후보 미게시, retry. 소진 시 `attempt_cap{task}` | task scope 범위 검사를 warn으로 둔다 |
+| F4 | **merge 순서 property test**: 분리 범위 k가지(k ≤ 4)의 모든 순열로 통합 | 모든 순열의 최종 `tree_hash`가 같다. 충돌 fixture(검사를 우회해 주입한 겹침)에서는 모든 순열이 **같은 task에서 같은 `integration.conflict`**를 낸다. 실제 순서는 항상 `task_id` 순이며 완료 시각을 뒤섞어도 Decision 열이 같다 | 완료 시각 순 merge, 또는 겹침 경로에서 "ours"를 고르는 merge 전략 |
+| F5 | 가지 하나 red | 그 가지만 rework, 다른 가지 재spawn 0, join 대기 | join이 첫 evidenced에서 `joined` |
+| F6 | 각 가지 green, 합치면 red(의미 충돌 fixture) | `verify_run.fail → @blocked`, `done` 0 | verify_run 생략·가지 receipt 채택 |
+| F7 | 텍스트 충돌(fixture ledger 주입) | `integration.conflict` → 충돌 task만 gen+1·attempt+1, base = int HEAD. 반복 시 `attempt_cap` | retry가 attempt를 소비하지 않음(무한 루프) |
+| F8 | 제어기 crash: 첫 merge 뒤·두 번째 merge 전 | `continue`가 같은 결과로 재개, 같은 가지 이중 merge 0 | CAS 없는 merge |
+| F9 | 예산이 launch 하나분 | 둘째 launch `blocked(budget)`, provider 실행 1 | 예약 없이 동시 launch |
+| F10 | fan_out 중 host 세션이 int에 commit | `blocked(int_moved)` | int HEAD 관측 생략 |
+| F11 | `af composition validate parallel` | 발견 0. `verify_run` 비지배·`integrate` 생략 변형은 V09·V12로 거부 | — |
+
+## 7. 측정 계획 (사전등록은 비공개 저장소에, 실행은 승인 뒤)
+- 필요 분석(비공개)이 병렬화 가능한 과제의 비율과 기대 이득을 먼저 낸다. 이득이 사전등록한 포기 기준 아래면 구현하지 않는다.
+- 과제: 분리된 두 하위 작업으로 나눌 수 있는 과제 + 숨은 채점기 S.
+- 비교: `parallel@1`(2가지) vs **managed 단일 task run**(같은 worker launch 경로, 같은 빌더·리뷰어·예산). host 세션 `core-stage1@1`과 비교하면 병렬 효과와 managed 경로 효과가 섞인다.
+- 주 지표: S 통과율, 거짓 완료율, 과제당 비용, wall time. 보조: `write_scope_overlap` 거부율, 가지 범위 위반 수, `integration.conflict` 수, 통합 verify 실패율(가지는 green), 상한 도달 분포.
+- 판정 숫자·표본 수·시드 고정 모의 검정력은 사전등록에 적는다. 이 문서는 숫자를 정하지 않는다.
+
+## 8. 가장 작은 첫 단위
+`parallel@1` + `task-verify@1`, `max_tasks: 2`, `max_parallel: 2`, `depends_on` 거부, task review 없음, task verify 직렬, Linux Landlock ABI ≥ 6의 managed worker만(§7.1a 지원 조건 그대로). 필요한 구현: V12·V01 확장과 subgraph 내장 전개(kit 한정), plan validator P2–P4, `fan_out`·`integrate` 핸들러, managed N ≤ 2 스케줄러, 수거 시 범위 검사, 제어기 merge, `int_moved`. guard는 §6의 F1–F11, 깨는 변형은 각 행의 마지막 열이다.
+
+## 9. 사용자 결정 항목
+1. 채택 여부(필요 분석 결과를 본 뒤).
+2. 첫 단위 범위(§8)와 `max_parallel` 기본값.
+3. `depends_on` 지원 시점(첫 단위 거부 추천).
+4. 통합 tree red의 경로: `@blocked`(첫 단위 추천) / `fail: plan`(수정 task를 담은 새 plan rev).
+5. task scope review를 둘지(첫 단위 없음 추천, 이후 비교).
+6. 가지별 USD 분할 상한을 둘지(첫 단위 없음, run allowance + 호출당 reservation만).
+7. task verify 직렬화 유지 / profile `resources` 선언 뒤 병렬화.
+8. P2 보수 규칙의 거짓 양성(실제로 안 겹치는 plan의 거부)을 받아들이는가.

@@ -2566,6 +2566,9 @@ PR 16(§20.2 행: staging 층 `af skill attach|detach|add --dry-run`·`list|show
   - **B3**: 서로 다른 두 run의 verify와 review job을 동시에 돌린 결과가 각 run을 단독으로 돌린 결과와 같다. guard `test_two_runs_verify_and_review_at_once_as_they_do_alone`(한 run은 approve, 다른 run은 request-changes. 3회 통과). 이 guard를 깨는 변형은 만들지 않았다. 지금의 격리를 확인하는 시험이다. "개발 guard suite 두 개를 동시에 돌려 비교"는 수행하지 않았다.
 - **넘긴 것**: Codex·OMP의 읽기 관측(셸 `cat`/`sed`는 경로 추출이 휴리스틱이라 1b 밖), 3단계 spawned worker의 형식(argv 소유 경로는 상한이 달라 형식을 다시 정한다), 상수의 profile/팀 override.
 
+### 32.x — 작업 유형 라우터·figure-out·병렬 fan-out·orchestrate 제안 (2026-11-11, **제안**, 미구현)
+- 에이전트의 composition 선택(권고 기록, V19 내장만): `docs/design/proposals/work-type-router.md`. 조사 그래프 `figure-out@1`(`done(report)`, 사람 결정으로 끝남): `docs/design/proposals/figure-out-graph.md`. plan task 병렬 실행 `parallel@1`: `docs/design/proposals/parallel-fanout.md`. 리드 분해 + 병렬 worker: `docs/design/proposals/orchestrate-mode.md`. 필요 여부는 비공개 필요 분석으로 따로 측정하며 이 절은 구현을 뜻하지 않는다.
+
 ## 33. 제품 품질과 스킬 컨텍스트 수명 계약 (2026-10-28 설계 보완)
 
 **상태: 사용자 요구에 따른 설계 계약. 구현·실 host conformance·성능 검증 완료를 뜻하지 않는다.** 팀과 다양한 프로젝트에서 사용하는 제품으로서 안정성·정확성·유연성·확장성·토큰 효율을 함께 만족해야 한다. 특히 최초 스킬 주입과 압축 후 유지·복구를 별도 검증 대상으로 삼는다. 이 절은 §0 R12/R14·I1–I12, §8.2–§8.3, §11, §16, §19–§21을 보강하며 기존 INV-1–9와 완료 판정을 유지한다. 이전의 포괄적인 ‘모델 도달 보장’ 문장은 아래 증거 범위로 제한한다.
