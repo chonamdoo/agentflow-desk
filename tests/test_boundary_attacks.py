@@ -492,6 +492,12 @@ CONTROLLED = {
     # proposal refactor-contract-graph §3.2: controller ids, digest and probed shas.
     ("EvidenceContract", "closure_digest"), ("EvidenceContract", "node_invocation"),
     ("EvidenceContract", "task"), ("ContractSide", "sha"),
+    # proposal figure-out-graph §3.1·§4: controller ids, the probed sha, the report blob and digests
+    # (the report text and outside paths never enter the ledger, only counts).
+    ("EvidenceFindings", "node_invocation"), ("EvidenceFindings", "sha"),
+    ("EvidenceFindings", "blob_oid"), ("EvidenceFindings", "sha256"),
+    ("ApprovalFindings", "node_invocation"), ("ApprovalFindings", "display_sha256"),
+    ("ApprovalFindings", "text_sha256"),
     ("EvidenceTree", "changed_paths_digest"), ("EvidenceTree", "sha"), ("EvidenceTree", "tree_hash"), ("EvidenceVerify", "sha"),
     ("EvidenceVerify", "stack_id"), ("EvidenceVerify", "tree_hash"), ("FileRef", "path"),
     ("FileRef", "sha256"), ("GraphPin", "digest_expanded"), ("GraphPin", "digest_source"), ("GraphPin", "id"),
