@@ -580,6 +580,11 @@ CONTROLLED = {
     # proposal work-type-router §3.4: routing-table ids (`<id>@<v>`, checked against the kit table at
     # `start`) and the UUIDv7 of an aborted run of the same repository.
     ("RouteRecorded", "choice"), ("RouteRecorded", "considered"), ("RouteRecorded", "supersedes"),
+    # §21 #74 command receipts (`continue --command`): the request's UUIDv7 `command_id` and its `ActionRef`,
+    # which must equal the controller's current reference (run, tail hash, `i<N>` invocation, digest), plus the
+    # controller's sha256 of the request and the derived closed principal (human|harness|ci).
+    ("ActionRef", "run"), ("ActionRef", "head"), ("ActionRef", "invocation"), ("ActionRef", "input_digest"),
+    ("CommandApplied", "command_id"), ("CommandApplied", "payload_digest"), ("CommandApplied", "principal"),
 }
 
 
