@@ -184,6 +184,25 @@ def test_a_backgrounded_review_call_is_followed_by_the_render_at_the_next_tool_c
     assert _context(_post(rp, ws, "git status --short")) == ""
 
 
+@pytest.mark.parametrize("shape", ["pipe", "status_pipe"])
+def test_a_subagents_wrapped_lifecycle_call_neither_receives_nor_uses_up_the_owners_render(af_bin: Path,
+                                                                                         tmp_path: Path,
+                                                                                         shape: str):
+    """원장 #232 — 유지(render·token은 최신 attempt의 owner 세션에만) / #39 결(서브에이전트는 귀속을 바꾸지 않는다, INV-7(iii)) — 설계 §33.7(2026-11-12 개정, 서브에이전트 규칙은 두 전달 경로 모두): rework render(attempt 2)가 owner에게 아직 넘어가지 않은 상태에서 owner 세션의 서브에이전트(owner의 `session_id` + `agent_id`)가 `af continue`를 파이프로 감싸거나 `af status`를 감싸 실행해도 그 PostToolUse에는 render·리뷰 지적·attempt 2 token이 없고 spool에 제출이 남지 않는다 — 서브에이전트의 컨텍스트는 owner와 따로라 그 호출에 넘긴 render는 owner에게 닿지 않는다; 그 뒤 owner 세션(`agent_id` 없음)의 다음 도구 호출 뒤에 render와 attempt 2 token이 넘어간다."""
+    rp, body, run, ws, review = _rework_pending(af_bin, tmp_path)
+    command = WRAPPED[shape].format(ws=f"int-{run}", path=ws)
+    output = review.stdout
+    if shape == "status_pipe":
+        output = sh.af(rp, "status", "--worktree", f"int-{run}", cwd=ws).stdout
+    secret_bits = (_token(rp, run, 2), REASONS, FINDING)
+    before = _spool(ws)
+    result = _post(rp, ws, command, stdout=output, agent_id="agent-1")
+    assert not any(bit in result.stdout + result.stderr for bit in secret_bits), result.stdout[:400]
+    assert (result.returncode, result.stdout) == (0, ""), (result.stdout, result.stderr)
+    assert _spool(ws) == before  # nothing recorded as handed to the owner session
+    _is_rework_render(rp, run, ws, _context(_post(rp, ws, "git status --short")))
+
+
 def test_render_and_review_show_name_what_works_and_the_rework_line_points_to_no_refused_command(
         af_bin: Path, tmp_path: Path):
     """원장 #232 — 유지(token 없는 `af render --task`·`af review show`는 빈 stdout·rc 0) / #291 — 유지(조용한 막힘 0: 출력이 다음 행동을 말한다) — 설계 §8.3·§33.7(2026-11-12 개정, Stage 3b 진단: rework 줄이 그 시점에 반드시 거절되는 `af render --task t1`을 가리켰고, `af review show`는 이유 없이 빈 출력이었다): rework 뒤 render가 아직 넘어가지 않은 상태에서 `continue`의 rework 줄은 token 없이 거절될 명령을 맨몸으로 가리키지 않고 `af continue --worktree <int>`를 이름 붙이며, token 없는 `af render --task t1`·`af review show`는 stdout 0·rc 0 그대로 stderr에 같은 명령을 이름 붙인다; owner 세션의 그 호출 뒤에는 render와 token이 넘어간다."""
