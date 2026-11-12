@@ -232,3 +232,8 @@ fake provider(정해진 commit을 만드는 스크립트 worker)와 fixture revi
 - **상한의 task**: 가지가 막은 `run.blocked`(`attempt_cap`·`rework_cap`·`graph_declared{fan_out[<task>]/verify, error}` 등)는 envelope `task`에 그 task를 단다. payload 형태는 바꾸지 않았다.
 - **`policy.max_parallel`**: fan_out이 있는 그래프에서만 pin(2)한다. launcher 쪽 admission이고 `next()`의 입력이 아니다. `af run-tasks --run <id> --provider <p>`(--task 없음)는 기다리는 가지를 `task_id` 순으로 각자의 `run-tasks --task` supervisor 프로세스로 띄운다.
 - **`int_moved`**: 재평가형(출구 `git`, `continue`). 설계 §6 열거가 34가 된다.
+
+### 10.1 검증 기록 (2026-11-12, 로컬, 모델 0회)
+- guard: `tests/test_parallel.py` 27개(F1–F11, P1·P4·P8, 완료 표시 금지)는 base(`36cfa19`)에서 모두 실패(F11은 `each` V01, 나머지는 `unknown_composition`), 구현 뒤 모두 통과. af-boundary P1 단위 guard는 base에서 자기 이유("attempt 1 … is no longer the latest")로 실패.
+- 깨는 변형(각각 적용·재빌드·guard 실행·복원): F1 통합 verify가 가지 receipt 채택(통합 verify job 없음) → F1·F6 실패; F2 stop receipt·유효 handoff 없이 import → F2 실패; F2′ PID 소멸을 정지로 읽음 → F2′ 실패; F3a 겹침 검사 제거 → 두 겹침 fixture 실패, (b) 접두 규칙 제거 → 새 파일 fixture 실패; F3b 범위 검사 warn → F3b 실패; F4 완료 순 → af-core 순서 시험 실패, 입력 순 merge·`-X ours` → 충돌 permutation 시험 실패; F5 첫 evidenced에서 join → F5 실패; F7 retry가 attempt를 쓰지 않음 → F7 실패; F8 CAS 없음 → `recorded:*` 두 cut 실패(`moved:*`는 CAS와 무관); F9 선예약 없음 → 두 launch 모두 실행되어 F9 실패; F10 int HEAD 관측 생략 → F10 실패; P1 run 전체 latest attempt → P1 e2e·단위 실패; P8 공유 round → P8 e2e·단위 실패; P4 gitlink 허용 → P4 실패; receipt 결과 무시 exit → 완료 표시 금지 guard 실패.
+- pytest 전체(파일 하나씩): base 집합 2212행과 같고 `test_parallel.py` 27개가 더해졌다. 실패 3개는 base와 같은 환경 사유(`test_dev_config` 2, `test_unix_socket_by_pathname_is_not_mediated`).
