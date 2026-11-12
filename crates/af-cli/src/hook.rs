@@ -556,6 +556,12 @@ fn wrapped_lifecycle(
         return Verdict::Allow;
     };
     if let Session::Bound(b) = session(world, host, event) {
+        // A subagent's payload carries the owner's session id: its call
+        // neither receives the owner's render nor uses it up, and it is not
+        // unbound, so nothing is said (§33.7, 2026-11-12).
+        if event.agent_id.is_some() {
+            return Verdict::Allow;
+        }
         return owner_render(world, host, &b);
     }
     let rerun = next
