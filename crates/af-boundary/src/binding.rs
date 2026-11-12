@@ -274,3 +274,194 @@ pub fn not_live(
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    //! Unit brief P1 (A-8, C-7, G-1): attempts are reserved per task. A
+    //! reservation for another task never kills or replaces the live binding
+    //! of this one; only a newer attempt of the binding's own task does.
+    use super::*;
+    use crate::snapshot::Snapshot;
+    use serde_json::{Map, Value, json};
+
+    const RUN: &str = "0192f3a4-5b6c-7000-8000-000000000009";
+
+    fn rec(
+        kind: &str,
+        payload: Value,
+        task: Option<&str>,
+        attempt: Option<u64>,
+    ) -> Map<String, Value> {
+        let mut r = json!({"ts": "t", "type": kind, "run": RUN, "schema": 1,
+                           "actor": {"kind": "controller"}, "payload": payload});
+        if let Some(t) = task {
+            r["task"] = json!(t);
+        }
+        if let Some(a) = attempt {
+            r["attempt"] = json!(a);
+        }
+        r.as_object().cloned().unwrap()
+    }
+
+    fn records(extra: &[Map<String, Value>]) -> Vec<Record> {
+        let created = rec(
+            "run.created",
+            json!({"kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                   "prompt_protocol_digest": "d", "providers": [],
+                   "host_compat": {"host": "claude", "registered": true, "roles": []},
+                   "enforcement": "none", "integration_base_oid": "a", "cost": {"coverage": "c"},
+                   "security_digest": "S"}),
+            None,
+            None,
+        );
+        let mut bytes = af_core::ledger::seal_genesis(RUN, created).unwrap();
+        for r in extra {
+            let line = af_core::seal_next(&bytes, RUN, r.clone()).unwrap();
+            bytes.extend_from_slice(&line);
+        }
+        let read = af_core::read(&bytes, RUN);
+        assert!(read.error.is_none(), "{:?}", read.error);
+        read.ledger.records
+    }
+
+    fn reserve(task: &str, attempt: u64, nonce: &str) -> Map<String, Value> {
+        rec(
+            "attempt.reserved",
+            json!({"task": task, "attempt": attempt, "nonce": nonce, "cause": "initial"}),
+            Some(task),
+            Some(attempt),
+        )
+    }
+
+    /// A registered linked checkout `<root>/<name>` of `<root>/common`.
+    fn checkout(root: &Path, name: &str) -> (PathBuf, Registration) {
+        let common = root.join("common");
+        let entry = common.join("worktrees").join(name);
+        fs::create_dir_all(&entry).unwrap();
+        let path = root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(".git"), format!("gitdir: {}\n", entry.display())).unwrap();
+        fs::write(
+            entry.join("gitdir"),
+            format!("{}\n", path.join(".git").display()),
+        )
+        .unwrap();
+        let reg = repo::registration(&common, &path).expect("registered");
+        (path, reg)
+    }
+
+    fn bind(
+        session: &str,
+        ws: &str,
+        path: &Path,
+        reg: &Registration,
+        attempt: u64,
+        nonce: &str,
+        seq: u64,
+    ) -> Binding {
+        Binding {
+            schema: SCHEMA,
+            host: "claude".into(),
+            session_id: session.into(),
+            run: RUN.into(),
+            ws: ws.into(),
+            checkout: path.display().to_string(),
+            registration: reg.clone(),
+            attempt,
+            nonce_digest: af_core::ledger::sha256_hex(nonce.as_bytes()),
+            seq,
+            bound_at: "t".into(),
+            leader_snapshot: Snapshot {
+                format: 1,
+                head: None,
+                reflog_len: 0,
+                status: None,
+                security: String::new(),
+                surface: std::collections::BTreeMap::new(),
+                failure: None,
+            },
+            transcript_path: None,
+        }
+    }
+
+    #[test]
+    fn a_reservation_for_another_task_keeps_the_live_binding_of_this_task() {
+        let root = std::env::temp_dir().join(format!("af-binding-p1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (ws1, reg1) = checkout(&root, "ws1");
+        let (ws2, reg2) = checkout(&root, "ws2");
+        let common = root.join("common");
+        let allocated = |ws: &str, path: &Path| {
+            rec(
+                "ws.allocated",
+                json!({"ws": ws, "kind": "task", "path": path.display().to_string(),
+                       "branch": format!("refs/heads/{ws}"), "base_oid": "a"}),
+                None,
+                None,
+            )
+        };
+        let base = vec![allocated("ws1", &ws1), allocated("ws2", &ws2)];
+        let s1 = bind("S1", "ws1", &ws1, &reg1, 1, "n-t1-1", 1);
+        let s2 = bind("S2", "ws2", &ws2, &reg2, 1, "n-t2-1", 2);
+
+        // t1 reserved and S1 bound to ws1: live.
+        let r1 = records(&[base.clone(), vec![reserve("t1", 1, "n-t1-1")]].concat());
+        assert_eq!(
+            not_live(&s1, Some(&r1), true, &common, std::slice::from_ref(&s1)),
+            None
+        );
+
+        // t2 reserved (its own attempt 1): S1 stays live, S2 is live.
+        let r2 = records(
+            &[
+                base.clone(),
+                vec![reserve("t1", 1, "n-t1-1"), reserve("t2", 1, "n-t2-1")],
+            ]
+            .concat(),
+        );
+        let all = [s1.clone(), s2.clone()];
+        assert_eq!(
+            not_live(&s1, Some(&r2), true, &common, &all),
+            None,
+            "t2's reservation killed t1's binding"
+        );
+        assert_eq!(not_live(&s2, Some(&r2), true, &common, &all), None);
+
+        // t1 rotates to attempt 2 (its owner carried): t2's binding stays live,
+        // the carried S1 binding is live and the superseded t1 attempt is not.
+        let r3 = records(
+            &[
+                base.clone(),
+                vec![
+                    reserve("t1", 1, "n-t1-1"),
+                    reserve("t2", 1, "n-t2-1"),
+                    reserve("t1", 2, "n-t1-2"),
+                ],
+            ]
+            .concat(),
+        );
+        let s1b = bind("S1", "ws1", &ws1, &reg1, 2, "n-t1-2", 3);
+        let all = [s1.clone(), s2.clone(), s1b.clone()];
+        assert_eq!(
+            not_live(&s2, Some(&r3), true, &common, &all),
+            None,
+            "t1's retry killed t2's binding"
+        );
+        assert_eq!(not_live(&s1b, Some(&r3), true, &common, &all), None);
+        assert!(not_live(&s1, Some(&r3), true, &common, &all).is_some());
+
+        // A forged binding naming t2's attempt number with t1's nonce owns nothing.
+        let forged = bind("S3", "ws2", &ws2, &reg2, 1, "n-t1-1", 4);
+        assert!(
+            not_live(
+                &forged,
+                Some(&r3),
+                true,
+                &common,
+                &[s2.clone(), forged.clone()]
+            )
+            .is_some()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}

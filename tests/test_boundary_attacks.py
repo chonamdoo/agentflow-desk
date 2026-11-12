@@ -500,6 +500,12 @@ CONTROLLED = {
     ("EvidenceFindings", "blob_oid"), ("EvidenceFindings", "sha256"),
     ("ApprovalFindings", "node_invocation"), ("ApprovalFindings", "display_sha256"),
     ("ApprovalFindings", "text_sha256"),
+    # proposal parallel-fanout §3.1·§3.2: the validated task ids of an overlapping pair; the controller's
+    # published branch candidate (invocation id, shas, the controller-built task ref, the controller's
+    # base..candidate changed paths in the evidence.tree escape form and their digest).
+    ("PlanRejected", "pair"), ("TaskPublished", "invocation"), ("TaskPublished", "candidate"),
+    ("TaskPublished", "tree_hash"), ("TaskPublished", "base_oid"), ("TaskPublished", "task_ref"),
+    ("TaskPublished", "changed_paths"), ("TaskPublished", "changed_paths_digest"),
     ("EvidenceTree", "changed_paths_digest"), ("EvidenceTree", "sha"), ("EvidenceTree", "tree_hash"), ("EvidenceVerify", "sha"),
     ("EvidenceVerify", "stack_id"), ("EvidenceVerify", "tree_hash"), ("FileRef", "path"),
     ("FileRef", "sha256"), ("GraphPin", "digest_expanded"), ("GraphPin", "digest_source"), ("GraphPin", "id"),
