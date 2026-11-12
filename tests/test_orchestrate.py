@@ -538,7 +538,7 @@ def test_o5_renamed_slices_every_round_end_at_the_round_cap(af_bin: Path, tmp_pa
             assert decision(result) == {"decision": "render"} and active_path(rp, body) == "plan", result.stdout
     assert decision(result) == {"decision": "blocked", "reason": "plan_revs_exhausted"}, result.stdout
     assert status_row(rp, body)["recovery"]["class"] == "abort_only"
-    fails = [(e["round"], e["collector"]) for e in run_edges(rp, body, "fail")]
+    fails = [(e.get("round"), e["collector"]) for e in run_edges(rp, body, "fail")]
     assert fails == [(n, "plan") for n in range(1, rounds)], fails
     assert [v["payload"]["rev"] for v in records(rp, body, "plan.validated")] == list(range(1, rounds + 1))
     refused = submit(rp, body, slices(rounds + 1))
@@ -560,7 +560,7 @@ def test_o6_a_survey_that_commits_code_is_unbound_and_returns_to_survey(af_bin: 
     findings = [f["payload"] for f in records(rp, body, "evidence.findings")]
     assert [f["unbound"] for f in findings] == [["code_changed"]] and findings[0]["outside_paths"] == 1, findings
     back = run_edges(rp, body, "unbound")
-    assert [(e["to_path"], e["class"], e["collector"], e["round"]) for e in back] == [("survey", "rework", "survey", 1)]
+    assert [(e["to_path"], e["class"], e["collector"], e.get("round")) for e in back] == [("survey", "rework", "survey", 1)]
     assert active_path(rp, body) == "survey"
     session = [(r["payload"]["task"], r["payload"]["attempt"]) for r in records(rp, body, "attempt.reserved")]
     assert session == [("_run", 1), ("_run", 2)], session
@@ -644,7 +644,7 @@ finish()
     assert not [b for b in records(rp, body, "run.blocked") if b["payload"]["reason"] != "unknown_unresolved"]
     assert not records(rp, body, "evidence.review")
     fail = run_edges(rp, body, "fail")
-    assert [(e["from_path"], e["to_path"], e["class"], e["collector"], e["round"]) for e in fail] == [
+    assert [(e["from_path"], e["to_path"], e["class"], e["collector"], e.get("round")) for e in fail] == [
         ("verify_run", "plan", "rework", "plan", 1)], fail
     round_one = int_git(rp, body, "rev-parse", "HEAD")
     assert records(rp, body, "integration.merged")[-1]["payload"]["sha"] == round_one
@@ -747,7 +747,7 @@ def test_o9_the_orchestrators_session_stays_bound_and_receives_the_next_rounds_r
     assert done_with(launch(rp, body))[0] == 0
     red = sh.cont(rp, run)  # the controller's continue: task verify, join, integration, red verify_run
     assert decision(red) == {"decision": "render"} and active_path(rp, body) == "plan", red.stdout + red.stderr
-    assert [(e["key"], e["round"]) for e in run_edges(rp, body, "fail")] == [("fail", 1)]
+    assert [(e["key"], e.get("round")) for e in run_edges(rp, body, "fail")] == [("fail", 1)]
     reserved = [(r["task"], r["payload"]["attempt"]) for r in records(rp, body, "attempt.reserved")]
     assert reserved == [("_run", 1), ("a1", 1), ("b1", 1), ("a1", 2)], reserved
     branch_tokens = [token(rp, run, t, n) for t, n in reserved[1:]]
