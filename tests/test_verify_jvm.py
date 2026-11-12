@@ -966,3 +966,29 @@ def test_gradle_prefetch_fills_the_run_cache_from_the_base_commit_once(af_bin, t
     vh.cont(rp2, body2)
     assert "prefetch" not in vh.receipt(rp2, body2)["provisioning"]["gradle"]
     assert vh.results(rp2, body2)[-1]["payload"]["result"] == "fail"
+
+
+def test_a_closure_gated_graph_refuses_a_jvm_stack_without_a_declared_test_closure(af_bin, tmp_path: Path):
+    """결정 2026-11-10(#12 W) / 설계 §9 `evidence.test_first`, 제안 refactor-contract-graph §3.2: `test_first`·`contract`
+    노드가 있는 그래프(`bugfix@1`·`refactor@1`)는 증거를 test closure로 판정한다. kit 기본 closure는 Python 배치라
+    JVM 스택(`provision.gradle`)의 테스트 파일과 맞지 않으므로, 그 profile이 `test_paths`·`test_config_paths`를
+    선언하지 않으면 `start`가 거부한다(`test_closure_undeclared`, 아무것도 쓰지 않음). `core-stage1`은 closure를 쓰지
+    않으므로 같은 profile로 시작한다. 선언하면 두 그래프도 시작한다."""
+    jdk = fake_jdk(tmp_path / "jdk")
+    rp = sh.setup(af_bin, tmp_path / "run", files={"gate.py": JVM_GATE, "mode.txt": "pass\n"},
+                  install_args=("--toolchain", f"java={jdk}"))
+    profile = rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml"
+    undeclared = vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])], gradle={})
+    sh.write(profile, undeclared)
+    spec = str(sh.spec_file(rp))
+    for comp in ("bugfix@1", "refactor@1"):
+        body = sh.refused(sh.start(rp, "--profile", vh.PROFILE, "--spec", spec, composition=comp))
+        assert body["refused"] == "test_closure_undeclared", body
+        assert "test_paths and test_config_paths" in body["message"], body
+    sh.ok_start(rp, "--profile", vh.PROFILE, "--spec", spec, composition="core-stage1@1")
+    # Declaring both closure parts lets the closure-gated graphs start (fresh leader: one live run per repo).
+    rp2 = sh.setup(af_bin, tmp_path / "run2", files={"gate.py": JVM_GATE, "mode.txt": "pass\n"},
+                   install_args=("--toolchain", f"java={jdk}"))
+    sh.write(rp2.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
+             undeclared + 'test_paths: ["**/src/test/**"]\ntest_config_paths: ["**/build.gradle.kts"]\n')
+    sh.ok_start(rp2, "--profile", vh.PROFILE, "--spec", str(sh.spec_file(rp2)), composition="bugfix@1")

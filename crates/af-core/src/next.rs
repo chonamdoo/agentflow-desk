@@ -1049,6 +1049,7 @@ impl State {
             Kind::SpecCheck => self.spec_check_step(),
             Kind::Done => self.done_step(policy, inv),
             Kind::TestFirst => self.test_first_step(inv),
+            Kind::Contract => self.contract_step(inv),
             // No stage-1 handler (V12·V19 keep these out of a stage-1 bundle).
             _ => Step::Wait(WaitOn::NoHandler),
         }
@@ -1075,6 +1076,47 @@ impl State {
                     facts: vec![seq],
                     adopted: if bound {
                         vec![(seq, e.green.sha.clone())]
+                    } else {
+                        Vec::new()
+                    },
+                    spec_checked: None,
+                }
+            }
+        }
+    }
+
+    /// `contract` (proposal `refactor-contract-graph.md` §3.2): the
+    /// controller's `evidence.contract` bound to this invocation decides
+    /// `held` (no broken condition, probed at the latest tree's sha) or
+    /// `broken`; without one there is no step yet: `continue` runs the
+    /// controller contract probe ([`State::contract_job`]) and records one.
+    fn contract_step(&self, inv: &Invocation) -> Step {
+        let sha = self.latest_tree().map(|(_, s)| s);
+        let found = self.window(inv).rev().find_map(|r| match &r.payload {
+            Payload::EvidenceContract(e) if e.node_invocation == inv.id => Some((r.seq, e)),
+            _ => None,
+        });
+        match found {
+            None => Step::Wait(WaitOn::NoHandler),
+            Some((seq, e)) => {
+                let held = e.broken.is_empty() && sha.as_deref() == Some(e.head.sha.as_str());
+                // A red base is no starting point for a contract: work cannot
+                // make it hold, so the run stops for the user (`@blocked`)
+                // instead of spending rework rounds (decision 2026-11-10).
+                let base_red = e
+                    .broken
+                    .contains(&crate::record::ContractBroken::BaseNotGreen);
+                Step::Emit {
+                    key: if held {
+                        "held"
+                    } else if base_red {
+                        "base_red"
+                    } else {
+                        "broken"
+                    },
+                    facts: vec![seq],
+                    adopted: if held {
+                        vec![(seq, e.head.sha.clone())]
                     } else {
                         Vec::new()
                     },
@@ -1925,6 +1967,22 @@ impl State {
     }
 }
 
+impl State {
+    /// The `contract` probe `continue` should run now (proposal
+    /// `refactor-contract-graph.md` §3.2): the active `contract` invocation
+    /// without a bound `evidence.contract`, and the latest clean tree's sha.
+    pub fn contract_job(&self) -> Option<(String, String)> {
+        let exp = self.graph()?;
+        let inv = self.active()?;
+        if exp.node(&inv.path)?.kind != Kind::Contract {
+            return None;
+        }
+        let (_, sha) = self.latest_tree()?;
+        matches!(self.contract_step(inv), Step::Wait(WaitOn::NoHandler))
+            .then(|| (inv.id.clone(), sha))
+    }
+}
+
 /// Attach the pending (pre-agent_step) attempts to the agent_step
 /// invocation entered at `path`; returns the new owner.
 fn enter(
@@ -2051,6 +2109,12 @@ pub fn verify_job(records: &[Record]) -> Option<(String, Vec<String>)> {
 /// [`State::test_first_job`]).
 pub fn test_first_job(records: &[Record]) -> Option<(String, String)> {
     fold(records).test_first_job()
+}
+
+/// The `contract` probe `continue` should run for `records` (see
+/// [`State::contract_job`]).
+pub fn contract_job(records: &[Record]) -> Option<(String, String)> {
+    fold(records).contract_job()
 }
 
 /// The Decision of a read ledger: the read error wins (damage is never
@@ -2309,6 +2373,92 @@ mod tests {
         assert_eq!(
             tf_step(vec![tf_tree("g"), tf_evidence("i9", "repair", false, "g")]),
             Some("green")
+        );
+    }
+
+    fn ct_evidence(invocation: &str, head: &str, broken: &[&str]) -> Map<String, Value> {
+        rec(
+            "evidence.contract",
+            json!({"task": "t1", "node_invocation": invocation, "closure_digest": "d",
+                   "base": {"sha": "a", "verify_seq": 1}, "head": {"sha": head, "verify_seq": 2},
+                   "base_cases": 2, "cases_lost": 0, "broken": broken}),
+        )
+    }
+
+    fn ct_step(extra: Vec<Map<String, Value>>) -> Option<&'static str> {
+        let read = read(&ledger(extra), RUN);
+        assert!(read.error.is_none(), "{:?}", read.error);
+        let state = fold(&read.ledger.records);
+        let inv = Invocation {
+            id: "i9".into(),
+            path: "contract".into(),
+            entered: 0,
+            inputs: BTreeMap::new(),
+            via: None,
+        };
+        match state.contract_step(&inv) {
+            Step::Emit { key, .. } => Some(key),
+            Step::Wait(WaitOn::NoHandler) => None,
+            _ => panic!("unexpected step"),
+        }
+    }
+
+    /// Proposal refactor-contract-graph §3.2·§5: `held` only from a bound
+    /// controller record with no broken condition at the latest tree.
+    #[test]
+    fn contract_holds_only_on_a_bound_unbroken_record_at_head() {
+        // No controller record: no step (`continue` runs the probe).
+        assert_eq!(ct_step(vec![tf_tree("g")]), None);
+        assert_eq!(
+            ct_step(vec![tf_tree("g"), ct_evidence("i9", "g", &[])]),
+            Some("held")
+        );
+        // Every broken condition but a red base routes `broken`.
+        for why in [
+            "head_not_green",
+            "no_base_cases",
+            "cases_lost",
+            "closure_changed",
+            "nothing_outside_closure",
+        ] {
+            assert_eq!(
+                ct_step(vec![tf_tree("g"), ct_evidence("i9", "g", &[why])]),
+                Some("broken"),
+                "{why}"
+            );
+        }
+        assert_eq!(
+            ct_step(vec![
+                tf_tree("g"),
+                ct_evidence("i9", "g", &["head_not_green", "cases_lost"])
+            ]),
+            Some("broken")
+        );
+        // A red base routes `base_red` (→ `@blocked`, decision 2026-11-10),
+        // alone or with other conditions: work cannot make it hold.
+        assert_eq!(
+            ct_step(vec![
+                tf_tree("g"),
+                ct_evidence("i9", "g", &["base_not_green"])
+            ]),
+            Some("base_red")
+        );
+        assert_eq!(
+            ct_step(vec![
+                tf_tree("g"),
+                ct_evidence("i9", "g", &["base_not_green", "head_not_green"])
+            ]),
+            Some("base_red")
+        );
+        // Probed at another sha (HEAD moved since): broken.
+        assert_eq!(
+            ct_step(vec![tf_tree("g"), ct_evidence("i9", "x", &[])]),
+            Some("broken")
+        );
+        // Another invocation's record is not this one's.
+        assert_eq!(
+            ct_step(vec![tf_tree("g"), ct_evidence("i8", "g", &[])]),
+            None
         );
     }
 

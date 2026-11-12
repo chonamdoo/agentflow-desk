@@ -50,6 +50,7 @@ pub enum Kind {
     Plan,
     AgentStep,
     TestFirst,
+    Contract,
     Verify,
     Review,
     SpecCheck,
@@ -68,6 +69,7 @@ const KINDS: &[(&str, Kind)] = &[
     ("plan", Kind::Plan),
     ("agent_step", Kind::AgentStep),
     ("test_first", Kind::TestFirst),
+    ("contract", Kind::Contract),
     ("verify", Kind::Verify),
     ("review", Kind::Review),
     ("spec_check", Kind::SpecCheck),
@@ -101,6 +103,7 @@ impl Kind {
             Kind::Plan => &["validated"],
             Kind::AgentStep => &["exited"],
             Kind::TestFirst | Kind::Verify => &["green"],
+            Kind::Contract => &["held"],
             Kind::Review => &["approve"],
             Kind::SpecCheck => &["met"],
             Kind::Approval => &["approve", "skipped"],
@@ -116,6 +119,7 @@ impl Kind {
     pub fn rework(self) -> &'static [&'static str] {
         match self {
             Kind::TestFirst => &["missing"],
+            Kind::Contract => &["broken", "base_red"],
             Kind::Verify => &["fail", "error"],
             Kind::Review => &["request-changes"],
             Kind::SpecCheck => &["unmet"],
@@ -159,6 +163,7 @@ impl Kind {
             | Kind::Plan
             | Kind::AgentStep
             | Kind::TestFirst
+            | Kind::Contract
             | Kind::Verify
             | Kind::Review
             | Kind::SpecCheck
@@ -178,7 +183,7 @@ impl Kind {
     pub fn requires(self) -> &'static [&'static str] {
         match self {
             Kind::Plan | Kind::AgentStep => &["spec.baselined"],
-            Kind::TestFirst | Kind::Verify => &["evidence.tree"],
+            Kind::TestFirst | Kind::Contract | Kind::Verify => &["evidence.tree"],
             Kind::Review => &["evidence.tree", "evidence.verify"],
             Kind::SpecCheck => &["evidence.verify", "evidence.spec"],
             Kind::FanOut => &["plan.validated"],
@@ -202,6 +207,7 @@ impl Kind {
             Kind::Plan => &["plan.validated"],
             Kind::AgentStep => &["evidence.tree", "worker.exited"],
             Kind::TestFirst => &["evidence.test_first"],
+            Kind::Contract => &["evidence.contract"],
             Kind::Verify => &["evidence.verify", "evidence.spec", "evidence.integrity"],
             Kind::Review => &["evidence.review"],
             Kind::SpecCheck => &["spec.checked"],
@@ -1616,12 +1622,44 @@ pub fn bugfix_stage1() -> Graph {
     g
 }
 
+/// `refactor@1`: `core-stage1@1` with a controller `contract` gate between
+/// `work` and `verify` (proposal `refactor-contract-graph.md`): the existing
+/// test set green at the base and at HEAD, the test closure unchanged.
+pub fn refactor_stage1() -> Graph {
+    let mut g = core_stage1();
+    g.id = "refactor".into();
+    let at = g
+        .nodes
+        .iter()
+        .position(|n| n.name == "verify")
+        .expect("verify");
+    g.nodes
+        .insert(at, node("contract", Kind::Contract, Some("verifying")));
+    g.edges = vec![
+        edge("spec", "baselined", "plan"),
+        edge("plan", "validated", "work"),
+        edge("work", "exited", "contract"),
+        edge("contract", "held", "verify"),
+        edge("contract", "broken", "work"),
+        edge("contract", "base_red", BLOCKED),
+        edge("verify", "green", "review"),
+        edge("verify", "fail", "work"),
+        edge("verify", "error", BLOCKED),
+        edge("review", "approve", "spec_check"),
+        edge("review", "request-changes", "work"),
+        edge("spec_check", "met", "done"),
+        edge("spec_check", "unmet", "plan"),
+    ];
+    g
+}
+
 /// The built-in graph `id@version`, if this kit ships it (V19: the only
 /// graphs a stage-1 bundle loads).
 pub fn builtin(id: &str, version: u64) -> Option<Graph> {
     match (id, version) {
         ("core-stage1", 1) => Some(core_stage1()),
         ("bugfix", 1) => Some(bugfix_stage1()),
+        ("refactor", 1) => Some(refactor_stage1()),
         _ => None,
     }
 }
@@ -1702,6 +1740,35 @@ mod tests {
                 "spec_check",
                 "done"
             ]
+        );
+    }
+
+    #[test]
+    fn the_builtin_refactor_graph_passes_its_own_validator() {
+        let exp = expand(&refactor_stage1());
+        assert_eq!(validate(&exp, Some(&limits())), Vec::new());
+        assert_eq!(
+            order(&exp),
+            [
+                "spec",
+                "plan",
+                "work",
+                "contract",
+                "verify",
+                "review",
+                "spec_check",
+                "done"
+            ]
+        );
+        // `contract.broken` is a rework edge back to the work collector.
+        assert!(exp.edges.iter().any(|e| e.from == "contract"
+            && e.key == "broken"
+            && e.to == "work"
+            && e.class == Class::Rework));
+        assert_eq!(builtin("refactor", 1), Some(refactor_stage1()));
+        assert_ne!(
+            expand(&refactor_stage1()).digest(),
+            expand(&bugfix_stage1()).digest()
         );
     }
 

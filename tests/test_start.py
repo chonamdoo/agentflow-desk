@@ -354,7 +354,7 @@ def test_stage1_graph_is_the_only_loadable_composition(af_bin: Path, tmp_path: P
     sh.commit_all(rp, "repository compositions")
     before = sh.residue(rp)
     refused = sh.refused(sh.start(rp, composition="mine"))
-    assert refused["refused"] == "unknown_composition" and refused["available"] == ["bugfix", "core-stage1"], refused
+    assert refused["refused"] == "unknown_composition" and refused["available"] == ["bugfix", "core-stage1", "refactor"], refused
     assert sh.residue(rp) == before
     body, _ = sh.ok_start(rp)
     graph = sh.one(rp, body["run"], "bundle.pinned")["graph"]

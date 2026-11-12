@@ -190,6 +190,41 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_refactor_asset_is_the_builtin_graph_and_validates() {
+        let bytes = af_install::asset_bytes("compositions/refactor/1.yaml").expect("embedded");
+        let limits = af_decl::policy::kit_defaults();
+        let loaded = load("refactor", 1, bytes, &limits).expect("loads");
+        let builtin = graph::builtin("refactor", 1).expect("built in");
+        assert_eq!(loaded.expanded, graph::expand(&builtin));
+        assert!(graph::validate(&loaded.expanded, Some(&limits)).is_empty());
+        // A refactor graph that skips the gate (work exits to verify), routes
+        // a broken contract forward, or sends a red base back to work instead
+        // of blocking, is not the built-in graph: V19 refuses it.
+        let text = String::from_utf8_lossy(bytes);
+        for (from, to) in [
+            (
+                "work:       {exited: contract}",
+                "work:       {exited: verify}",
+            ),
+            (
+                "contract:   {held: verify, broken: work, base_red: '@blocked'}",
+                "contract:   {held: verify, broken: verify, base_red: '@blocked'}",
+            ),
+            (
+                "contract:   {held: verify, broken: work, base_red: '@blocked'}",
+                "contract:   {held: verify, broken: work, base_red: work}",
+            ),
+        ] {
+            assert!(text.contains(from), "{from}");
+            let changed = text.replace(from, to);
+            assert!(
+                load("refactor", 1, changed.as_bytes(), &limits).is_err(),
+                "{to}"
+            );
+        }
+    }
+
+    #[test]
     fn the_shipped_core_stage1_asset_is_the_builtin_graph() {
         let bytes = af_install::asset_bytes("compositions/core-stage1/1.yaml").expect("embedded");
         let limits = af_decl::policy::kit_defaults();
