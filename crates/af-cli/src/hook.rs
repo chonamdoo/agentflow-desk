@@ -731,6 +731,12 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         binding::not_live(o, Some(&fresh), info.claim, &world.common, &all).is_none()
     });
     if owner.as_ref().is_some_and(|o| o.session_id == session_id) && owner_live {
+        // A subagent's call (`agent_id`) neither receives the owner's render
+        // nor uses it up (§33.7, 2026-11-12); the owner gets it after its
+        // own next call.
+        if event.agent_id.is_some() {
+            return Verdict::Allow;
+        }
         // The owner's own call is idempotent; it gets the current render —
         // or one reference line when it already holds it (R14).
         let held = holds_render(world, host, &run, &fresh, &ws_path, &session_id);
@@ -806,6 +812,8 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
         transcript_path: event.transcript_path.clone(),
     };
     match binding::append(&world.common, &new) {
+        // The binding stands; a subagent's call gets no render (§33.7).
+        Ok(()) if event.agent_id.is_some() => Verdict::Allow,
         Ok(()) => with_session(
             owner_context(&dir, &world.common, &run, &fresh, &ws_path, "", None),
             &new.session_id,
