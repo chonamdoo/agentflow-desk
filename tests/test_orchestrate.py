@@ -722,9 +722,11 @@ def test_o9_the_orchestrators_session_stays_bound_and_receives_the_next_rounds_r
     세션은 run의 자기 attempt(`_run` 1)에 결속돼 survey·plan render를 받는다. fan-out(조각 attempt 예약 t1·t2)·통합·red
     verify 뒤에도 같은 세션이 그 attempt의 live owner이고, 다음 라운드의 plan rework render는 그 세션의 다음 도구 호출 뒤에
     한 번 넘어간다 — `af render --task _run`과 같은 바이트와 `_run` attempt token이고, 어느 조각 attempt의 token도 아니다.
-    다른 세션·owner의 서브에이전트 호출은 받지도 써 버리지도 않는다. 같은 세션이 plan rev 2를 내고 다음 라운드가 done까지
-    간다."""
-    rp, body = setup(af_bin, tmp_path, gate_py=RED_FIRST_ROUND, report=None)
+    다른 세션·owner의 서브에이전트 호출은 받지도 써 버리지도 않는다. 1라운드에서 조각 a1이 retry해(a1 attempt 2) run 전체의
+    최신 attempt 번호가 세션의 것과 달라도, 세션의 직접 `af continue`(bind hook)는 그 세션을 조각 attempt에 결속하지 않는다
+    (`hook.rs` bind의 비교는 세션 task의 최신 attempt). 같은 세션이 plan rev 2를 내고 다음 라운드가 done까지 간다."""
+    worker = "if TASK == 'a1' and ATTEMPT == 1:\n    raise SystemExit(3)\nown()\nfinish()\n"
+    rp, body = setup(af_bin, tmp_path, worker=worker, gate_py=RED_FIRST_ROUND, report=None)
     run, ws = body["run"], sh.ws_of(body)
     first = sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws)
     bound = _context(_post(rp, ws, f"af continue --worktree int-{run}", stdout=first.stdout))
@@ -740,11 +742,18 @@ def test_o9_the_orchestrators_session_stays_bound_and_receives_the_next_rounds_r
     spawn = sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws)
     assert decision(spawn) == {"decision": "spawn"}, spawn.stdout
     assert _context(_post(rp, ws, f"af continue --worktree int-{run}", stdout=spawn.stdout)) == ""
+    done_with(launch(rp, body))  # a1's first generation crashes: task.failed, a retry
+    assert decision(sh.cont(rp, run)) == {"decision": "spawn"}
     assert done_with(launch(rp, body))[0] == 0
     red = sh.cont(rp, run)  # the controller's continue: task verify, join, integration, red verify_run
     assert decision(red) == {"decision": "render"} and active_path(rp, body) == "plan", red.stdout + red.stderr
     assert [(e["key"], e["round"]) for e in run_edges(rp, body, "fail")] == [("fail", 1)]
-    branch_tokens = [token(rp, run, t, 1) for t in ("a1", "b1")]
+    reserved = [(r["task"], r["payload"]["attempt"]) for r in records(rp, body, "attempt.reserved")]
+    assert reserved == [("_run", 1), ("a1", 1), ("b1", 1), ("a1", 2)], reserved
+    branch_tokens = [token(rp, run, t, n) for t, n in reserved[1:]]
+    session_nonce = hashlib.sha256(
+        [r["payload"]["nonce"] for r in records(rp, body, "attempt.reserved") if r["task"] == "_run"][0].encode()
+    ).hexdigest()
 
     before = _spool(ws)
     assert _context(_post(rp, ws, "git log --oneline -1", session=OTHER)) == ""
@@ -759,8 +768,13 @@ def test_o9_the_orchestrators_session_stays_bound_and_receives_the_next_rounds_r
     assert "af plan submit" in context
     assert len(_spool(ws)) == len(before) + 1
     assert _context(_post(rp, ws, "git status --short")) == ""
-    owners = {b["session_id"] for b in bh.bindings(rp) if b["run"] == run}
-    assert owners == {OWNER}, owners
+    # The session's own direct lifecycle call (the bind hook path) gets the same render and token and binds
+    # nothing new: never to a slice's attempt (the run-wide latest is a1's attempt 2).
+    direct = sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws)
+    again_ctx = _context(_post(rp, ws, f"af continue --worktree int-{run}", stdout=direct.stdout))
+    assert f"AF_ATTEMPT_TOKEN={session_token}" in again_ctx and not any(t in again_ctx for t in branch_tokens)
+    mine = [(b["session_id"], b["attempt"], b["nonce_digest"]) for b in bh.bindings(rp) if b["run"] == run]
+    assert set(mine) == {(OWNER, 1, session_nonce)}, mine
     row = next(r for r in bh.status(rp)["runs"] if r["run"] == run)
     assert row.get("bound_session") == OWNER, row
 
