@@ -13,6 +13,8 @@ import ledger_fixture as lf
 import start_helpers as sh
 
 HOST = {"CLAUDECODE": "1"}
+# Secret-shaped for `secret_shaped()` (a GitHub token: `ghp_` + 30 or more alphanumerics).
+SECRET = "ghp_" + "a1B2c3D4e5" * 4
 
 
 def setup(af_bin, tmp_path, kind):
@@ -182,7 +184,7 @@ def test_fresh_approval_checks_current_principal_and_report(af_bin, tmp_path):
     assert not sh.of_type(rp, body["run"], "approval.leader_drift_ack")
 
 
-@pytest.mark.parametrize("mutation", ["nonce", "principal", "effects", "action_ref"])
+@pytest.mark.parametrize("mutation", ["nonce", "principal", "effects", "action_ref", "payload_digest"])
 def test_valid_hash_receipt_mutations_resolve_unknown(af_bin, tmp_path, mutation):
     import hashlib
     import graph_helpers as gh
@@ -198,6 +200,8 @@ def test_valid_hash_receipt_mutations_resolve_unknown(af_bin, tmp_path, mutation
         receipt["principal"] = "harness"
     elif mutation == "effects":
         receipt["effects"] = [1, 2]
+    elif mutation == "payload_digest":
+        receipt["payload_digest"] = SECRET
     else:
         receipt["expected"]["invocation"] = "different"
         value = {k: v for k, v in receipt["expected"].items() if k != "input_digest"}
@@ -226,6 +230,70 @@ def test_closed_request_schema_rejects_before_writing(af_bin, tmp_path, change):
     before = sh.ledger_path(rp, body["run"]).read_bytes()
     assert apply(rp, body, path).returncode == 2
     assert sh.ledger_path(rp, body["run"]).read_bytes() == before
+
+
+def test_request_strings_enter_the_receipt_only_as_checked_controller_values(af_bin, tmp_path):
+    """원장 해당 없음 — 설계 §5·§13(d)·§21(#74): `command.applied`와 그 `ActionRef`의 String 필드는 통제 값이다.
+    요청이 대는 `command_id`·`expected.{run, head, input_digest}`는 모양(UUIDv7·소문자 hex 64)을 검사하고,
+    `expected.invocation`은 모양 검사 없이 제어기가 지금 계산한 ActionRef와 같아야 하며(`input_digest`를 맞춰도
+    Superseded), `principal`·`payload_digest`는 요청이 댈 수 없다(제어기가 유도·계산). 비밀 모양·잘못된 값은
+    rc 2이고 원장은 바이트 그대로다 — writer의 공통 비밀 검사 밖인 이 필드들을 분류 guard가 통제 값으로 두는 근거."""
+    import hashlib
+    import re
+
+    rp, body, _ = setup(af_bin, tmp_path, "takeover")
+    path, doc = request(rp, body, "takeover")
+    ledger = sh.ledger_path(rp, body["run"])
+    before = ledger.read_bytes()
+    ref = doc["expected"]
+
+    def digest(value):
+        return hashlib.sha256(lf.canonical(value)).hexdigest()
+
+    def refused(field, value, *, rebind=False):
+        bad = json.loads(json.dumps(doc))
+        *parents, name = field.split(".")
+        node = bad
+        for parent in parents:
+            node = node[parent]
+        node[name] = value
+        if rebind:
+            bad["expected"]["input_digest"] = digest({k: v for k, v in bad["expected"].items() if k != "input_digest"})
+        path.write_text(json.dumps(bad))
+        out = apply(rp, body, path)
+        assert out.returncode == 2, (field, value, out.stdout + out.stderr)
+        assert SECRET not in out.stdout + out.stderr, field
+        assert ledger.read_bytes() == before, (field, value)
+        return out
+
+    v4 = doc["command_id"][:14] + "4" + doc["command_id"][15:]
+    for field, value in (("command_id", SECRET), ("command_id", v4), ("command_id", doc["command_id"].upper()),
+                         ("expected.run", SECRET), ("expected.run", ref["run"].upper()),
+                         ("expected.head", SECRET), ("expected.head", ref["head"].upper()),
+                         ("expected.input_digest", SECRET), ("expected.input_digest", ref["input_digest"].upper()),
+                         ("expected.invocation", SECRET),
+                         # derived by the controller, never taken from the request (closed schema)
+                         ("principal", SECRET), ("payload_digest", "0" * 64), ("expected.principal", "human")):
+        refused(field, value)
+    # A matching input digest does not carry free text in: the whole ActionRef must equal the controller's.
+    stale = refused("expected.invocation", SECRET, rebind=True)
+    assert sh.report(stale)["state"] == "superseded"
+    # The read-only lookup takes only a UUIDv7 id (argv check), so no free text names a receipt either.
+    assert sh.af(rp, "continue", "--run", body["run"], "--resolve-command", SECRET).returncode == 2
+    assert ledger.read_bytes() == before
+    entered = [r["payload"]["invocation"] if r["type"] == "node.entered" else r["payload"]["to_invocation"]
+               for r in sh.records(rp, body["run"]) if r["type"] in ("node.entered", "edge.taken")]
+
+    path.write_text(json.dumps(doc))
+    done = apply(rp, body, path)
+    assert done.returncode == 0, done.stdout + done.stderr
+    receipt = sh.one(rp, body["run"], "command.applied")
+    assert receipt["command_id"] == doc["command_id"]
+    assert receipt["expected"] == ref and ref["invocation"] == entered[-1]
+    assert re.fullmatch(r"i[1-9][0-9]*", ref["invocation"])
+    assert receipt["payload_digest"] == digest(doc)
+    assert receipt["principal"] in {"human", "harness", "ci"}
+    assert SECRET not in ledger.read_text("utf-8")
 
 
 def test_schema_and_unstarted_resolution_are_read_only(af_bin, tmp_path):
