@@ -203,6 +203,34 @@ def test_a_subagents_wrapped_lifecycle_call_neither_receives_nor_uses_up_the_own
     _is_rework_render(rp, run, ws, _context(_post(rp, ws, "git status --short")))
 
 
+@pytest.mark.parametrize("render", ["rework", "first_work"])
+def test_a_subagents_direct_continue_neither_receives_nor_uses_up_the_owners_render(af_bin: Path, tmp_path: Path,
+                                                                                     render: str):
+    """원장 #232 — 유지(render·token은 최신 attempt의 owner 세션에만) / #39 결(서브에이전트는 귀속을 바꾸지 않는다, INV-7(iii)) / multi r1 T12 — 유지(서브에이전트 호출도 binding은 부모 세션 하나) — 설계 §33.7(2026-11-12 개정, 서브에이전트 규칙은 직접 호출 경로에도): owner 세션의 서브에이전트(owner의 `session_id` + `agent_id`)가 감싸지 않은 단일 `af continue`를 실행해도 — 리뷰가 `request-changes`를 내 owner가 결속된 채 기록된 rework render(attempt 2)든, 아직 결속 전이라 그 호출이 부모 세션의 binding을 만드는 첫 work render(attempt 1)든 — 그 PostToolUse는 rc 0·출력 0이고 render·지적·token이 없으며 spool에 제출이 남지 않고, 그 attempt의 binding은 부모 세션 하나다; 그 뒤 owner 세션(`agent_id` 없음)의 다음 도구 호출 뒤에 그 render 전체와 그 attempt의 token이 넘어간다."""
+    if render == "rework":
+        rp, body, run, ws, review = _rework_pending(af_bin, tmp_path)
+        attempt, output = 2, review.stdout
+    else:
+        rp, body, _ = rh.setup(af_bin, tmp_path)
+        run, ws = body["run"], sh.ws_of(body)
+        attempt, output = 1, sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws).stdout
+    token = _token(rp, run, attempt)
+    before = _spool(ws)
+    result = _post(rp, ws, f"af continue --worktree int-{run}", stdout=output, agent_id="agent-1")
+    leaked = (token, "AF_ATTEMPT_TOKEN=", "# agentFlow · node", FINDING)
+    assert not any(bit in result.stdout + result.stderr for bit in leaked), result.stdout[:400]
+    assert (result.returncode, result.stdout) == (0, ""), (result.stdout, result.stderr)
+    assert _spool(ws) == before  # nothing recorded as handed to the owner session
+    assert [b["session_id"] for b in bh.bindings(rp) if b["attempt"] == attempt] == [OWNER]
+    context = _context(_post(rp, ws, "git status --short"))
+    if render == "rework":
+        _is_rework_render(rp, run, ws, context)
+    else:
+        rendered = sh.af(rp, "render", "--task", "t1", cwd=ws, extra_env={"AF_ATTEMPT_TOKEN": token})
+        assert rendered.returncode == 0 and "· node work (" in rendered.stdout, rendered.stderr
+        assert context.startswith(rendered.stdout) and f"AF_ATTEMPT_TOKEN={token}" in context, context[:400]
+
+
 def test_render_and_review_show_name_what_works_and_the_rework_line_points_to_no_refused_command(
         af_bin: Path, tmp_path: Path):
     """원장 #232 — 유지(token 없는 `af render --task`·`af review show`는 빈 stdout·rc 0) / #291 — 유지(조용한 막힘 0: 출력이 다음 행동을 말한다) — 설계 §8.3·§33.7(2026-11-12 개정, Stage 3b 진단: rework 줄이 그 시점에 반드시 거절되는 `af render --task t1`을 가리켰고, `af review show`는 이유 없이 빈 출력이었다): rework 뒤 render가 아직 넘어가지 않은 상태에서 `continue`의 rework 줄은 token 없이 거절될 명령을 맨몸으로 가리키지 않고 `af continue --worktree <int>`를 이름 붙이며, token 없는 `af render --task t1`·`af review show`는 stdout 0·rc 0 그대로 stderr에 같은 명령을 이름 붙인다; owner 세션의 그 호출 뒤에는 render와 token이 넘어간다."""
