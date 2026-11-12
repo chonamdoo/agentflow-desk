@@ -305,8 +305,12 @@ def _free_text_records() -> tuple[list[dict], dict[tuple[str, str], list[tuple[i
                                                  "text": c("ApprovalUserDecision", "text"),
                                                  "authorized_by": lf.AUTHORIZED, "recorded_by": lf.RECORDED},
                       who=lf.actor("agent", host="claude", session_id="sess-1"))
+    # Proposal work-type-router §3.4: the agent's route reason (a real run has it right after run.created; the
+    # position does not matter to the redaction, so it is appended to keep the indices above).
+    routed = lf.rec("route.recorded", {"schema": 1, "choice": "core-stage1@1", "considered": ["core-stage1@1"],
+                                       "reason": c("RouteRecorded", "reason"), "supersedes": None})
     records = [lf.run_created(), lf.policy_pinned(), bundle, lf.node_entered("i1", "spec", "spec"), baselined,
-               observed, confirmed, rejected, command, verify, handoff, opened, answered]
+               observed, confirmed, rejected, command, verify, handoff, opened, answered, routed]
     where = {
         ("StackPin", "id"): [(2, "/payload/profile/stacks/1/id")],
         ("StackPin", "root"): [(2, "/payload/profile/stacks/1/root")],
@@ -337,6 +341,7 @@ def _free_text_records() -> tuple[list[dict], dict[tuple[str, str], list[tuple[i
         ("DecisionOpened", "question"): [(11, "/payload/question")],
         ("DecisionOpened", "options"): [(11, "/payload/options/0")],
         ("ApprovalUserDecision", "text"): [(12, "/payload/text")],
+        ("RouteRecorded", "reason"): [(13, "/payload/reason")],
     }
     return records, where
 
