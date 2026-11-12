@@ -225,6 +225,41 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_figure_out_asset_is_the_builtin_graph_and_validates() {
+        let bytes = af_install::asset_bytes("compositions/figure-out/1.yaml").expect("embedded");
+        let limits = af_decl::policy::kit_defaults();
+        let loaded = load("figure-out", 1, bytes, &limits).expect("loads");
+        let builtin = graph::builtin("figure-out", 1).expect("built in");
+        assert_eq!(loaded.expanded, graph::expand(&builtin));
+        assert_eq!(loaded.prompts.len(), 1);
+        assert_eq!(loaded.prompts[0].0, "prompts/explore.md");
+        // A figure-out graph that skips the report check (explore exits to
+        // decide), routes an unbound report forward, sends a reject on to
+        // done, or lets CI skip the person is not the built-in graph: V19
+        // (and the validator) refuse it.
+        let text = String::from_utf8_lossy(bytes);
+        for (from, to) in [
+            ("explore:  {exited: findings}", "explore:  {exited: decide}"),
+            (
+                "findings: {bound: decide, unbound: explore}",
+                "findings: {bound: decide, unbound: decide}",
+            ),
+            (
+                "decide:   {approve: done, reject: explore, skipped: '@blocked'}",
+                "decide:   {approve: done, reject: done, skipped: '@blocked'}",
+            ),
+            ("ci: block", "ci: skip"),
+        ] {
+            assert!(text.contains(from), "{from}");
+            let changed = text.replace(from, to);
+            assert!(
+                load("figure-out", 1, changed.as_bytes(), &limits).is_err(),
+                "{to}"
+            );
+        }
+    }
+
+    #[test]
     fn the_shipped_core_stage1_asset_is_the_builtin_graph() {
         let bytes = af_install::asset_bytes("compositions/core-stage1/1.yaml").expect("embedded");
         let limits = af_decl::policy::kit_defaults();

@@ -187,12 +187,28 @@ pub enum Effect {
         artifact_digest: String,
         items: Vec<SpecItem>,
     },
-    /// `done` with its premise met: adopt the receipts and append `run.done`.
+    /// `done` with its premise met: adopt the receipts and append `run.done`
+    /// (`report`: no run-external effect, proposal figure-out-graph §3.3).
     Done {
         invocation: String,
         sha: String,
         adopted: Vec<(Seq, String)>,
+        disposition: graph::Disposition,
     },
+}
+
+/// The report an `approval` node shows and waits on (proposal
+/// figure-out-graph §3.4): the `evidence.findings` its entering edge was
+/// taken on. `continue --approve|--reject <token>` binds to `sha256`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalDue {
+    pub invocation: String,
+    pub node: String,
+    pub findings_seq: Seq,
+    pub sha: String,
+    pub blob_oid: Option<String>,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 /// The Decision and the effect `continue` carries out for it.
@@ -749,12 +765,18 @@ impl State {
         let synthetic;
         let edge = if node.kind == Kind::Done && key == "stale" {
             // The kind-fixed way back from done (v2.10.14): to the latest
-            // run-scope verify, counted in the round of its `fail` rework.
+            // run-scope verify, counted in the round of its `fail` rework —
+            // for a `done(report)`, to the latest findings, which judges the
+            // new HEAD again (proposal figure-out-graph §3.3).
+            let back = match node.disposition() {
+                graph::Disposition::Pr => Kind::Verify,
+                graph::Disposition::Report => Kind::Findings,
+            };
             let Some(to) = self
                 .invocations
                 .iter()
                 .rev()
-                .find(|i| exp.node(&i.path).is_some_and(|n| n.kind == Kind::Verify))
+                .find(|i| exp.node(&i.path).is_some_and(|n| n.kind == back))
                 .map(|i| i.path.clone())
             else {
                 return Next::just(Decision::Blocked(Blocked::BundleInvalid));
@@ -1047,9 +1069,15 @@ impl State {
             Kind::Verify => self.verify_step(policy, inv),
             Kind::Review => self.review_step(policy, inv, node),
             Kind::SpecCheck => self.spec_check_step(),
+            Kind::Done if node.disposition() == graph::Disposition::Report => {
+                self.done_report_step(policy, inv)
+            }
             Kind::Done => self.done_step(policy, inv),
             Kind::TestFirst => self.test_first_step(inv),
             Kind::Contract => self.contract_step(inv),
+            Kind::Findings => self.findings_step(inv),
+            // The figure-out approval (V11·V12 keep it to `figure-out@1`).
+            Kind::Approval => self.approval_step(exp, inv, node),
             // No stage-1 handler (V12·V19 keep these out of a stage-1 bundle).
             _ => Step::Wait(WaitOn::NoHandler),
         }
@@ -1123,6 +1151,108 @@ impl State {
                     spec_checked: None,
                 }
             }
+        }
+    }
+
+    /// `findings` (proposal `figure-out-graph.md` §3.1): the controller's
+    /// `evidence.findings` bound to this invocation decides `bound` (no
+    /// unbound code, judged at the latest tree's sha) or `unbound`; without
+    /// one there is no step yet: `continue` runs the controller findings
+    /// probe ([`State::findings_job`]) and records one.
+    fn findings_step(&self, inv: &Invocation) -> Step {
+        let sha = self.latest_tree().map(|(_, s)| s);
+        let found = self.window(inv).rev().find_map(|r| match &r.payload {
+            Payload::EvidenceFindings(e) if e.node_invocation == inv.id => Some((r.seq, e)),
+            _ => None,
+        });
+        match found {
+            None => Step::Wait(WaitOn::NoHandler),
+            Some((seq, e)) => {
+                let bound = e.unbound.is_empty()
+                    && e.sha256.is_some()
+                    && sha.as_deref() == Some(e.sha.as_str());
+                Step::Emit {
+                    key: if bound { "bound" } else { "unbound" },
+                    facts: vec![seq],
+                    adopted: if bound {
+                        vec![(seq, e.sha.clone())]
+                    } else {
+                        Vec::new()
+                    },
+                    spec_checked: None,
+                }
+            }
+        }
+    }
+
+    /// The report the active `approval` invocation shows: the bound
+    /// `evidence.findings` its entering edge names (`None`: entered without
+    /// one, or the display is not a findings node — no approval is due).
+    fn approval_display(
+        &self,
+        exp: &Expanded,
+        inv: &Invocation,
+        node: &graph::Node,
+    ) -> Option<ApprovalDue> {
+        let display = exp.node(node.param_str("display")?)?;
+        if display.kind != Kind::Findings {
+            return None;
+        }
+        let facts = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EdgeTaken(e) if e.to_invocation == inv.id && r.seq == inv.entered => {
+                Some(e.facts.clone())
+            }
+            _ => None,
+        })?;
+        self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceFindings(f)
+                if facts.contains(&r.seq) && f.unbound.is_empty() && r.seq < inv.entered =>
+            {
+                Some(ApprovalDue {
+                    invocation: inv.id.clone(),
+                    node: node.name.clone(),
+                    findings_seq: r.seq,
+                    sha: f.sha.clone(),
+                    blob_oid: f.blob_oid.clone(),
+                    bytes: f.bytes,
+                    sha256: f.sha256.clone()?,
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// `approval` (proposal `figure-out-graph.md` §3.4): a person's
+    /// `approval.findings` recorded in this invocation for exactly the
+    /// displayed report decides `approve` or `reject`; a CI run has nobody
+    /// to ask (`ci: block` → `approval_unavailable`); otherwise the run
+    /// waits for the user (no timeout).
+    fn approval_step(&self, exp: &Expanded, inv: &Invocation, node: &graph::Node) -> Step {
+        let Some(due) = self.approval_display(exp, inv, node) else {
+            return Step::Wait(WaitOn::NoHandler);
+        };
+        if self.ci_principal {
+            return Step::Block(Blocked::ApprovalUnavailable);
+        }
+        let decided = self.window(inv).rev().find_map(|r| match &r.payload {
+            Payload::ApprovalFindings(a)
+                if a.node_invocation == inv.id && a.display_sha256 == due.sha256 =>
+            {
+                Some((r.seq, a.decision))
+            }
+            _ => None,
+        });
+        match decided {
+            None => Step::Wait(WaitOn::UserDecisionPending),
+            Some((seq, decision)) => Step::Emit {
+                key: match decision {
+                    crate::record::ApproveOrReject::Approve => "approve",
+                    crate::record::ApproveOrReject::Reject => "reject",
+                },
+                facts: vec![seq],
+                adopted: Vec::new(),
+                spec_checked: None,
+            },
         }
     }
 
@@ -1929,6 +2059,103 @@ impl State {
                 invocation: inv.id.clone(),
                 sha,
                 adopted,
+                disposition: graph::Disposition::Pr,
+            },
+        )
+    }
+
+    /// The fixed `done(report)` premise (proposal figure-out-graph §3.3):
+    /// a clean tree, the bound `evidence.findings` at that sha, and the
+    /// latest person's decision on exactly that report's digest recorded
+    /// after it is `approve`; no pending spec delta and no open blocking
+    /// decision. A HEAD that moved past the approved report is `stale`
+    /// (back to findings, which judges the new HEAD) — never a done.
+    fn done_report_step(&self, policy: &Policy, inv: &Invocation) -> Step {
+        let tree_key = |r: &Record| match &r.payload {
+            Payload::EvidenceTree(t) => Some((t.sha.clone(), t.tree_hash.clone())),
+            _ => None,
+        };
+        if let Some((tree_seq, _)) = self.latest_tree()
+            && tree_seq > inv.entered
+        {
+            let at_entry = self
+                .records
+                .iter()
+                .filter(|r| r.seq < inv.entered)
+                .rev()
+                .find_map(tree_key);
+            if at_entry != self.records.iter().rev().find_map(tree_key) {
+                return Step::Emit {
+                    key: "stale",
+                    facts: vec![tree_seq],
+                    adopted: Vec::new(),
+                    spec_checked: None,
+                };
+            }
+        }
+        let Some((tree_seq, sha)) = self.latest_tree() else {
+            return Step::Block(Blocked::DoneUnmet {
+                missing: vec!["tree".to_owned()],
+            });
+        };
+        let findings = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceFindings(f) if f.sha == sha => Some((r.seq, f)),
+            _ => None,
+        });
+        let Some((findings_seq, findings)) = findings else {
+            // The approved report is not at HEAD: judge HEAD again.
+            return Step::Emit {
+                key: "stale",
+                facts: vec![tree_seq],
+                adopted: Vec::new(),
+                spec_checked: None,
+            };
+        };
+        let mut missing: Vec<String> = Vec::new();
+        let mut adopted = vec![(tree_seq, sha.clone())];
+        match (&findings.sha256, findings.unbound.is_empty()) {
+            (Some(digest), true) => {
+                adopted.push((findings_seq, sha.clone()));
+                let decision = self
+                    .records
+                    .iter()
+                    .rev()
+                    .filter(|r| r.seq > findings_seq)
+                    .find_map(|r| match &r.payload {
+                        Payload::ApprovalFindings(a) if a.display_sha256 == *digest => {
+                            Some((r.seq, a.decision))
+                        }
+                        _ => None,
+                    });
+                match decision {
+                    Some((seq, crate::record::ApproveOrReject::Approve)) => {
+                        adopted.push((seq, sha.clone()));
+                    }
+                    _ => missing.push("approval".to_owned()),
+                }
+            }
+            _ => missing.push("findings".to_owned()),
+        }
+        if crate::specdelta::pending(&self.records).is_some() {
+            missing.push("spec_delta_unconfirmed".to_owned());
+        }
+        if policy.limits.decisions.is_some() {
+            for (_, id) in crate::decisions::open_blocking(&self.records) {
+                missing.push(format!("decision:{id}"));
+            }
+        }
+        if !missing.is_empty() {
+            return Step::Block(Blocked::DoneUnmet { missing });
+        }
+        adopted.sort();
+        adopted.dedup();
+        Step::Need(
+            Decision::Done,
+            Effect::Done {
+                invocation: inv.id.clone(),
+                sha,
+                adopted,
+                disposition: graph::Disposition::Report,
             },
         )
     }
@@ -1968,6 +2195,38 @@ impl State {
 }
 
 impl State {
+    /// The `findings` probe `continue` should run now (proposal
+    /// `figure-out-graph.md` §3.1): the active `findings` invocation without
+    /// a bound `evidence.findings`. The probe reads the latest tree itself
+    /// (a dirty one is `not_clean`).
+    pub fn findings_job(&self) -> Option<String> {
+        let exp = self.graph()?;
+        let inv = self.active()?;
+        if exp.node(&inv.path)?.kind != Kind::Findings {
+            return None;
+        }
+        matches!(self.findings_step(inv), Step::Wait(WaitOn::NoHandler)).then(|| inv.id.clone())
+    }
+
+    /// The report a person is asked to decide on now: the active invocation
+    /// is an `approval` node waiting for the user on its display (proposal
+    /// `figure-out-graph.md` §3.4). `None` in every other state — a CI run
+    /// included (nobody decides there).
+    pub fn approval_due(&self) -> Option<ApprovalDue> {
+        let exp = self.graph()?;
+        let inv = self.active()?;
+        let node = exp.node(&inv.path)?;
+        if node.kind != Kind::Approval
+            || self.decide()
+                != (Decision::Wait {
+                    on: WaitOn::UserDecisionPending,
+                })
+        {
+            return None;
+        }
+        self.approval_display(&exp, inv, node)
+    }
+
     /// The `contract` probe `continue` should run now (proposal
     /// `refactor-contract-graph.md` §3.2): the active `contract` invocation
     /// without a bound `evidence.contract`, and the latest clean tree's sha.
@@ -2113,6 +2372,10 @@ pub fn test_first_job(records: &[Record]) -> Option<(String, String)> {
 
 /// The `contract` probe `continue` should run for `records` (see
 /// [`State::contract_job`]).
+pub fn findings_job(records: &[Record]) -> Option<String> {
+    fold(records).findings_job()
+}
+
 pub fn contract_job(records: &[Record]) -> Option<(String, String)> {
     fold(records).contract_job()
 }

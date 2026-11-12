@@ -1,0 +1,24 @@
+# figure-out@1 — the stage-1 investigation graph (proposal docs/design/proposals/figure-out-graph.md).
+# The result is a report and a person's decision, never a code change: the
+# worker commits only .agent-flow/findings.md (and the spec artifact), the
+# controller checks the commit's scope and the report's form, a person
+# approves or rejects exactly the displayed report, and done(report) pushes,
+# opens and fast-forwards nothing. The kit binary holds the same graph as
+# data (V19); the kit tests keep the two equal. Candidate (not measured).
+id: figure-out
+version: 1
+kind: graph
+description: investigation run — spec (the question), explore, controller report check (report-only commit, form), a person's decision, done as a report
+entry: spec
+nodes:
+  spec:     {kind: spec, phase: spec_pending}
+  explore:  {kind: agent_step, phase: executing, workspace: integration, prompt_ref: prompts/explore.md,
+             collector: true, rounds_max: policy.review_rounds_max}
+  findings: {kind: findings, phase: verifying}
+  decide:   {kind: approval, phase: deciding, display: findings, authorized_by_allowed: [human], ci: block}
+  done:     {kind: done, disposition: report}
+routes:
+  spec:     {baselined: explore}
+  explore:  {exited: findings}
+  findings: {bound: decide, unbound: explore}
+  decide:   {approve: done, reject: explore, skipped: '@blocked'}

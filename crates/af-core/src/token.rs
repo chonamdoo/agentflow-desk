@@ -112,8 +112,60 @@ pub fn revision_cap_matches(
         .is_ok()
 }
 
+fn display_mac(run_secret: &[u8], run: &str, node: &str, display_digest: &str) -> HmacSha256 {
+    let mut mac = HmacSha256::new_from_slice(run_secret).expect("HMAC accepts any key length");
+    mac.update(&canonical(&json!([
+        "approval_display",
+        run,
+        node,
+        display_digest
+    ])));
+    mac
+}
+
+/// The token of an `approval` node's display (proposal figure-out-graph
+/// §3.4, composition-graph §3.4): bound to the run, the node and the digest
+/// of the artifact shown — a token issued for other bytes approves nothing.
+/// The invocation is not in the token; the approval record names it and
+/// only counts inside that invocation's window.
+pub fn display_token(run_secret: &[u8], run: &str, node: &str, display_digest: &str) -> String {
+    hex::encode(
+        display_mac(run_secret, run, node, display_digest)
+            .finalize()
+            .into_bytes(),
+    )
+}
+
+/// Whether `presented` is the token of exactly that display (constant time).
+pub fn display_matches(
+    run_secret: &[u8],
+    run: &str,
+    node: &str,
+    display_digest: &str,
+    presented: &str,
+) -> bool {
+    let Ok(bytes) = hex::decode(presented) else {
+        return false;
+    };
+    display_mac(run_secret, run, node, display_digest)
+        .verify_slice(&bytes)
+        .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_display_token_names_one_report_of_one_node_of_one_run() {
+        let secret = b"run-secret";
+        let token = display_token(secret, "r1", "decide", "d1");
+        assert!(display_matches(secret, "r1", "decide", "d1", &token));
+        assert!(!display_matches(secret, "r1", "decide", "d2", &token));
+        assert!(!display_matches(secret, "r1", "other", "d1", &token));
+        assert!(!display_matches(secret, "r2", "decide", "d1", &token));
+        assert!(!display_matches(b"other", "r1", "decide", "d1", &token));
+        assert!(!approval_matches(secret, "r1", "d1", &token));
+    }
+
     #[test]
     fn an_approval_token_names_one_report_of_one_run() {
         let secret = b"run-secret";

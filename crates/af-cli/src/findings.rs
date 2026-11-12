@@ -1,0 +1,185 @@
+//! The controller findings probe of a `findings` node (proposal
+//! `docs/design/proposals/figure-out-graph.md` §3.1).
+//!
+//! `continue` calls [`probe`] when the active invocation is a `findings`
+//! node without a bound `evidence.findings`. Every input is a controller
+//! observation: the latest `evidence.tree` (its sha, `clean`, the changed
+//! paths of base..HEAD and their truncation flag) and the report blob
+//! `.agent-flow/findings.md` at that sha (`git ls-tree`/`cat-file` with the
+//! pinned git). The checks, in order, are fail-closed:
+//!
+//! 1. the tree is clean and names its own target, else `not_clean`;
+//! 2. the changed paths lie within the run's spec artifact and the report —
+//!    a truncated list is never judged in scope: `code_changed`;
+//! 3. the report is a regular blob at that sha, else `missing`;
+//! 4. it is 1 B ‥ [`FINDINGS_MAX`] (`too_large`), UTF-8 (`not_utf8`) and
+//!    not secret-shaped (`secret_shaped`).
+//!
+//! Exactly one `evidence.findings` is appended per probe, with ids, digests
+//! and counts only — never the report text or an outside path. A bound
+//! report's bytes are kept outside the ledger as `findings/<sha256>.md`.
+
+use std::path::Path;
+
+use af_core::ledger::{Record, sha256_hex};
+use af_core::record::{EvidenceTree, FindingsUnbound, Payload};
+use serde_json::json;
+
+use crate::gitctl::Ctl;
+use crate::interp::Ledger;
+
+type Fail = (String, u8);
+
+/// The report path (§3.1): one fixed file the worker commits.
+pub const FINDINGS_PATH: &str = ".agent-flow/findings.md";
+/// The largest report a run binds (kit constant, §3.1 "제안 64 KiB").
+pub const FINDINGS_MAX: u64 = 64 * 1024;
+
+/// The report blob at a sha, as far as the checks read it.
+#[derive(Default)]
+struct Blob {
+    oid: Option<String>,
+    bytes: u64,
+    sha256: Option<String>,
+    body: Option<Vec<u8>>,
+}
+
+/// The paths a figure-out commit may change: the run's spec artifact (every
+/// baselined path, §9 R11 D-R14) and the report.
+fn allowed(records: &[Record]) -> Vec<String> {
+    let mut out: Vec<String> = records
+        .iter()
+        .filter_map(|r| match &r.payload {
+            Payload::SpecBaselined(s) => Some(s.artifact_path.clone()),
+            _ => None,
+        })
+        .collect();
+    out.push(FINDINGS_PATH.to_owned());
+    out
+}
+
+fn git(ctl: &Ctl, ws: &Path, args: &[&str]) -> Result<Vec<u8>, Fail> {
+    ctl.observe(ws, args)
+        .map_err(|e| (format!("findings probe: git {}: {e}", args[0]), 1))
+}
+
+/// Read the report blob at `sha` and add the codes its checks give.
+fn report(
+    ctl: &Ctl,
+    ws: &Path,
+    sha: &str,
+    unbound: &mut Vec<FindingsUnbound>,
+) -> Result<Blob, Fail> {
+    let listing = git(
+        ctl,
+        ws,
+        &["ls-tree", "-z", "--full-tree", sha, "--", FINDINGS_PATH],
+    )?;
+    // `<mode> SP <type> SP <oid> TAB <path>`: a regular file only (a link
+    // or a directory at the path is no report).
+    let entry = listing
+        .split(|b| *b == 0)
+        .filter(|e| !e.is_empty())
+        .find_map(|e| {
+            let text = std::str::from_utf8(e).ok()?;
+            let (meta, path) = text.split_once('\t')?;
+            let mut parts = meta.split(' ');
+            let (mode, kind, oid) = (parts.next()?, parts.next()?, parts.next()?);
+            (path == FINDINGS_PATH && kind == "blob" && matches!(mode, "100644" | "100755"))
+                .then(|| oid.to_owned())
+        });
+    let Some(oid) = entry else {
+        unbound.push(FindingsUnbound::Missing);
+        return Ok(Blob::default());
+    };
+    let size = git(ctl, ws, &["cat-file", "-s", &oid])?;
+    let bytes: u64 = String::from_utf8_lossy(&size)
+        .trim()
+        .parse()
+        .map_err(|_| ("findings probe: git cat-file -s: no size".to_owned(), 1))?;
+    let mut blob = Blob {
+        oid: Some(oid.clone()),
+        bytes,
+        ..Blob::default()
+    };
+    if bytes == 0 || bytes > FINDINGS_MAX {
+        unbound.push(FindingsUnbound::TooLarge);
+        return Ok(blob);
+    }
+    let body = git(ctl, ws, &["cat-file", "blob", &oid])?;
+    if body.len() as u64 != bytes {
+        return Err((
+            "findings probe: git cat-file blob: size changed".to_owned(),
+            1,
+        ));
+    }
+    blob.sha256 = Some(sha256_hex(&body));
+    match std::str::from_utf8(&body) {
+        Err(_) => unbound.push(FindingsUnbound::NotUtf8),
+        Ok(text) if af_core::secret::secret_shaped(text).is_some() => {
+            unbound.push(FindingsUnbound::SecretShaped);
+        }
+        Ok(_) => blob.body = Some(body),
+    }
+    Ok(blob)
+}
+
+/// The latest `evidence.tree` (any: a dirty one is `not_clean`).
+fn latest_tree(records: &[Record]) -> Option<&EvidenceTree> {
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::EvidenceTree(t) => Some(t),
+        _ => None,
+    })
+}
+
+/// Run the probe for the `findings` invocation `invocation` against the int
+/// ws `ws` and append its `evidence.findings` (the run lock is held by the
+/// caller). Returns `bound`, `unbound:<codes>` or why nothing was recorded.
+pub fn probe(l: &mut impl Ledger, ctl: &Ctl, ws: &Path, invocation: &str) -> Result<String, Fail> {
+    let records = l.records();
+    // Still this invocation's turn (another call may have recorded it).
+    if af_core::next::findings_job(records).as_deref() != Some(invocation) {
+        return Ok("superseded".to_owned());
+    }
+    let Some(tree) = latest_tree(records).cloned() else {
+        return Ok("no_tree".to_owned());
+    };
+    let mut unbound = Vec::new();
+    let mut outside = 0u64;
+    let mut blob = Blob::default();
+    if !tree.clean || tree.sha != tree.diff.target_oid {
+        unbound.push(FindingsUnbound::NotClean);
+    } else {
+        let allowed = allowed(records);
+        outside = tree
+            .changed_paths
+            .iter()
+            .filter(|p| !allowed.contains(p))
+            .count() as u64;
+        // Fail closed: a truncated list is never judged within scope.
+        if tree.changed_paths_truncated || outside > 0 {
+            unbound.push(FindingsUnbound::CodeChanged);
+        }
+        blob = report(ctl, ws, &tree.sha, &mut unbound)?;
+    }
+    let codes: Vec<&str> = unbound.iter().map(|u| u.name()).collect();
+    let payload = json!({
+        "node_invocation": invocation,
+        "sha": tree.sha,
+        "blob_oid": blob.oid,
+        "bytes": blob.bytes,
+        "sha256": blob.sha256,
+        "outside_paths": outside,
+        "unbound": codes,
+    });
+    // The report a person will read is kept by digest, outside the ledger.
+    if let (true, Some(body), Some(digest)) = (unbound.is_empty(), &blob.body, &blob.sha256) {
+        l.write("findings", &format!("{digest}.md"), body)?;
+    }
+    l.push(crate::verify::rec("evidence.findings", payload))?;
+    Ok(if codes.is_empty() {
+        "bound".to_owned()
+    } else {
+        format!("unbound:{}", codes.join(","))
+    })
+}

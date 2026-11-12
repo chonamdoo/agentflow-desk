@@ -919,6 +919,54 @@ impl ContractBroken {
     }
 }
 
+/// `evidence.findings` (proposal `figure-out-graph.md` §3.1): the
+/// controller's one judgement of a `findings` invocation — the latest tree,
+/// the changed paths of base..HEAD against the spec artifact and the report
+/// path, and the report blob at HEAD (existence, size, UTF-8, secret shape).
+/// Only ids, digests and counts: never the report text or an outside path.
+/// `unbound` empty and `sha` = the latest tree is `bound`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct EvidenceFindings {
+    pub node_invocation: String,
+    pub sha: String,
+    /// The report blob at `sha` (`null`: none).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub blob_oid: Option<String>,
+    pub bytes: u64,
+    /// sha256 of the report bytes (`null`: not read).
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub sha256: Option<String>,
+    /// Changed paths outside the spec artifact and the report, counted.
+    pub outside_paths: u64,
+    pub unbound: Vec<FindingsUnbound>,
+}
+
+/// Why a report is not bound (a closed enum, §3.1).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingsUnbound {
+    NotClean,
+    CodeChanged,
+    Missing,
+    TooLarge,
+    NotUtf8,
+    SecretShaped,
+}
+
+impl FindingsUnbound {
+    pub fn name(self) -> &'static str {
+        match self {
+            FindingsUnbound::NotClean => "not_clean",
+            FindingsUnbound::CodeChanged => "code_changed",
+            FindingsUnbound::Missing => "missing",
+            FindingsUnbound::TooLarge => "too_large",
+            FindingsUnbound::NotUtf8 => "not_utf8",
+            FindingsUnbound::SecretShaped => "secret_shaped",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EvidenceSpec {
@@ -1179,6 +1227,19 @@ pub struct NodeAdopted {
 #[serde(deny_unknown_fields)]
 pub struct RunDone {
     pub sha: String,
+    /// `report` for a `done(report)` (proposal figure-out-graph §3.3·§4): the
+    /// run ended in a report and a person's decision, not a code change.
+    /// Absent for `pr` (the code-completion done keeps its v1 bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<DoneDisposition>,
+}
+
+/// `run.done.disposition` (only `report` is ever written).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DoneDisposition {
+    Pr,
+    Report,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1906,6 +1967,23 @@ pub struct ApprovalRevisionCapAck {
     pub delta_digest: String,
 }
 
+/// `approval.findings` (proposal `figure-out-graph.md` §3.4·§4): a person's
+/// `continue --approve|--reject <token>` at a figure-out `decide` node — the
+/// token was bound to `display_sha256`, the digest of the report shown. A
+/// reject reason is checked like every free string and kept outside the
+/// ledger; the ledger holds its digest only.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalFindings {
+    pub decision: ApproveOrReject,
+    pub node_invocation: String,
+    pub display_sha256: String,
+    pub authorized_by: AuthorizedBy,
+    pub recorded_by: RecordedBy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_sha256: Option<String>,
+}
+
 /// Stage-5 `approval.<kind>{decision: approve|reject}`.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1962,6 +2040,7 @@ pub enum Payload {
     EvidenceVerify(EvidenceVerify),
     EvidenceTestFirst(EvidenceTestFirst),
     EvidenceContract(EvidenceContract),
+    EvidenceFindings(EvidenceFindings),
     EvidenceSpec(EvidenceSpec),
     EvidenceReview(EvidenceReview),
     EvidenceTree(EvidenceTree),
@@ -1997,6 +2076,7 @@ pub enum Payload {
     ApprovalSpecItem(ApprovalSpecItem),
     ApprovalLeaderDriftAck(ApprovalLeaderDriftAck),
     ApprovalRevisionCapAck(ApprovalRevisionCapAck),
+    ApprovalFindings(ApprovalFindings),
     ApprovalDecision(ApprovalDecision),
     DecisionOpened(DecisionOpened),
     ApprovalUserDecision(ApprovalUserDecision),
@@ -2050,6 +2130,7 @@ record_types! {
     "evidence.verify" => EvidenceVerify,
     "evidence.test_first" => EvidenceTestFirst,
     "evidence.contract" => EvidenceContract,
+    "evidence.findings" => EvidenceFindings,
     "evidence.spec" => EvidenceSpec,
     "evidence.review" => EvidenceReview,
     "evidence.tree" => EvidenceTree,
@@ -2085,6 +2166,7 @@ record_types! {
     "approval.spec_item" => ApprovalSpecItem,
     "approval.leader_drift_ack" => ApprovalLeaderDriftAck,
     "approval.revision_cap_ack" => ApprovalRevisionCapAck,
+    "approval.findings" => ApprovalFindings,
     "decision.opened" => DecisionOpened,
     "approval.user_decision" => ApprovalUserDecision,
 }
@@ -2145,6 +2227,41 @@ mod tests {
         assert!(parse_payload("approval.merge", body.clone()).is_ok());
         assert!(parse_payload("approval.", body.clone()).is_err());
         assert!(parse_payload("approval.Merge", body).is_err());
+    }
+
+    #[test]
+    fn findings_records_parse_closed_and_keep_pr_done_bytes() {
+        let findings = json!({
+            "node_invocation": "i3", "sha": "b", "blob_oid": null, "bytes": 0, "sha256": null,
+            "outside_paths": 2, "unbound": ["code_changed", "missing"],
+        });
+        assert!(parse_payload("evidence.findings", findings.clone()).is_ok());
+        let mut unknown = findings.clone();
+        unknown["unbound"] = json!(["looks_fine"]);
+        assert!(parse_payload("evidence.findings", unknown).is_err());
+        let mut keyless = findings;
+        keyless.as_object_mut().unwrap().remove("blob_oid");
+        assert!(parse_payload("evidence.findings", keyless).is_err());
+        let approval = json!({
+            "decision": "reject", "node_invocation": "i4", "display_sha256": "d",
+            "authorized_by": {"kind": "human", "channel": "chat"},
+            "recorded_by": {"kind": "agent"}, "text_sha256": "t",
+        });
+        assert!(matches!(
+            parse_payload("approval.findings", approval),
+            Ok(Payload::ApprovalFindings(_))
+        ));
+        // The pr done keeps its bytes: no disposition key is written.
+        let done: RunDone = serde_json::from_value(json!({"sha": "s"})).unwrap();
+        assert_eq!(serde_json::to_value(&done).unwrap(), json!({"sha": "s"}));
+        let report = RunDone {
+            sha: "s".into(),
+            disposition: Some(DoneDisposition::Report),
+        };
+        assert_eq!(
+            serde_json::to_value(&report).unwrap(),
+            json!({"sha": "s", "disposition": "report"})
+        );
     }
 
     #[test]

@@ -317,9 +317,22 @@ fn token_of(dir: &RunDir, run: &str, records: &[Record]) -> Option<String> {
             &digest,
         ));
     }
+    // A figure-out report waiting for the person (proposal figure-out-graph
+    // §3.4): the token of exactly the displayed report digest.
+    if let Some(due) = state.approval_due() {
+        return Some(af_core::token::display_token(
+            &secret(dir)?,
+            run,
+            &due.node,
+            &due.sha256,
+        ));
+    }
     let (_, digest) = project::latest_report(records)?;
     Some(af_core::token::approval_token(&secret(dir)?, run, &digest))
 }
+
+/// The most bytes a reject reason carries (like a §35 decision answer).
+const REJECT_TEXT_MAX: usize = 512;
 
 // --- continue --------------------------------------------------------------------------
 
@@ -335,6 +348,10 @@ pub struct ContinueOpts {
     pub select: Select,
     pub take_over: bool,
     pub approve: Option<String>,
+    /// `--reject <token>` at a figure-out `decide` (proposal figure-out-graph
+    /// §3.4), with an optional `--text <reason>`.
+    pub reject: Option<String>,
+    pub text: Option<String>,
     pub clear_stale_lock: bool,
     pub command: Option<String>,
     pub resolve_command: Option<String>,
@@ -362,6 +379,14 @@ pub fn parse_continue(args: &[&str]) -> Option<ContinueOpts> {
             }
             "--approve" if o.approve.is_none() => {
                 o.approve = Some((*args.get(i + 1)?).to_owned());
+                i += 1;
+            }
+            "--reject" if o.reject.is_none() => {
+                o.reject = Some((*args.get(i + 1)?).to_owned());
+                i += 1;
+            }
+            "--text" if o.text.is_none() => {
+                o.text = Some((*args.get(i + 1)?).to_owned());
                 i += 1;
             }
             "--take-over" if !o.take_over => o.take_over = true,
@@ -393,7 +418,14 @@ pub fn parse_continue(args: &[&str]) -> Option<ContinueOpts> {
     let modes = usize::from(o.command.is_some())
         + usize::from(o.resolve_command.is_some())
         + usize::from(o.inspect_action.is_some());
-    if modes > 1 || (modes > 0 && (o.take_over || o.approve.is_some() || o.clear_stale_lock)) {
+    if modes > 1
+        || (modes > 0
+            && (o.take_over || o.approve.is_some() || o.reject.is_some() || o.clear_stale_lock))
+    {
+        return None;
+    }
+    // One decision per call; a reason only with a reject.
+    if (o.approve.is_some() && o.reject.is_some()) || (o.text.is_some() && o.reject.is_none()) {
         return None;
     }
     Some(o)
@@ -507,13 +539,28 @@ fn rework_hint(records: &[Record], appended: &[u64], ws: Option<&str>) -> Option
     gates.sort_unstable();
     gates.dedup();
     let ws = ws.unwrap_or("int-<run>");
+    // A figure-out report (proposal figure-out-graph §3.1·§3.4): what sent it back.
+    let what = match (&src.findings, &src.rejection) {
+        (Some((_, f)), _) => format!(
+            "the report is not bound ({})",
+            f.unbound
+                .iter()
+                .map(|u| u.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        (None, Some(_)) => "the user rejected the report".to_owned(),
+        (None, None) => format!(
+            "{} reviewer(s) requested changes, {} gate(s) failed",
+            src.reviews.len(),
+            gates.len()
+        ),
+    };
     Some(format!(
-        "rework: {} reviewer(s) requested changes, {} gate(s) failed — the reasons are in the new work render: \
+        "rework: {what} — the reasons are in the new work render: \
          the agent-flow hook hands it with its AF_ATTEMPT_TOKEN to the session bound to this run right after this \
          command (if the host moved this command to the background: after the next tool call), and again after \
-         each `af continue --worktree {ws}`; with that token set, `af render --task {task}` prints it",
-        src.reviews.len(),
-        gates.len()
+         each `af continue --worktree {ws}`; with that token set, `af render --task {task}` prints it"
     ))
 }
 
@@ -538,7 +585,14 @@ fn decision_hints(
         ));
     }
     let open = af_core::decisions::open_blocking(records);
+    let due = af_core::next::fold(records).approval_due();
     match decision {
+        Decision::Wait {
+            on: af_core::WaitOn::UserDecisionPending,
+        } if open.is_empty() && due.is_some() => out.push(format!(
+            "waiting for the user: the report .agent-flow/findings.md (sha256 {}) waits for their decision — af status --worktree {ws}",
+            due.as_ref().map_or("", |d| d.sha256.as_str())
+        )),
         Decision::Wait {
             on: af_core::WaitOn::UserDecisionPending,
         } => out.push(format!(
@@ -1120,8 +1174,63 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         observed.insert("controller_launch_admission".into(), limit);
     }
     let mut approval_refused = false;
+    let mut refusal: Option<&str> = None;
     let cap_due = af_core::next::fold(&wr.records).revision_ack_due();
-    if let (Some(token), Some((count, digest))) = (&opts.approve, cap_due) {
+    // A figure-out report waiting for a person (proposal figure-out-graph
+    // §3.4): the token names the run, the node and the digest of exactly
+    // the displayed report; only a human decides (`authorized_by_allowed:
+    // [human]`, the harness never answers, a CI run is blocked before this).
+    let display_due = af_core::next::fold(&wr.records).approval_due();
+    let decided = opts
+        .approve
+        .as_ref()
+        .map(|t| ("approve", t))
+        .or_else(|| opts.reject.as_ref().map(|t| ("reject", t)));
+    let display_ok = |due: &af_core::next::ApprovalDue, token: &str| {
+        principal == Principal::Human
+            && secret(&dir).is_some_and(|s| {
+                af_core::token::display_matches(&s, &run, &due.node, &due.sha256, token)
+            })
+    };
+    if let (Some((verb, token)), Some(due)) = (decided, display_due.as_ref())
+        && (verb == "reject" || cap_due.is_none())
+    {
+        let text = opts.text.as_deref();
+        let text_bad = text.is_some_and(|t| {
+            t.trim().is_empty()
+                || t.len() > REJECT_TEXT_MAX
+                || af_core::secret::secret_shaped(t).is_some()
+        });
+        if !display_ok(due, token) {
+            approval_refused = true;
+        } else if text_bad {
+            approval_refused = true;
+            refusal = Some(
+                "af: the reject reason is empty, longer than 512 bytes or secret-shaped (refused; nothing was recorded)\n",
+            );
+        } else {
+            let mut payload = json!({
+                "decision": verb, "node_invocation": due.invocation, "display_sha256": due.sha256,
+                "authorized_by": principal.authorized_by(),
+                "recorded_by": principal::recorded_by_agent(),
+            });
+            if let Some(text) = text {
+                // The reason is kept outside the ledger by digest (§3.4).
+                let digest = af_core::ledger::sha256_hex(text.as_bytes());
+                crate::interp::Ledger::write(
+                    &wr,
+                    "render",
+                    &af_core::render::reason_copy_name(&digest),
+                    text.as_bytes(),
+                )?;
+                payload["text_sha256"] = json!(digest);
+            }
+            wr.push(rec("approval.findings", payload, None, None))?;
+        }
+    } else if opts.reject.is_some() {
+        // A reject answers a displayed report only.
+        approval_refused = true;
+    } else if let (Some(token), Some((count, digest))) = (&opts.approve, cap_due) {
         // A revision cap with acks left (§10.2, R11 D-R3): the token names
         // this run, this revision count and the latest delta; a person (or
         // the scenario harness) approves, never CI.
@@ -1201,6 +1310,34 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         crate::interp::advance(&mut wr, &dir, &root, &run)?
     };
     decision = decide(&wr.records);
+    // The controller findings probe (proposal figure-out-graph §3.1): the
+    // wait at a `findings` invocation without a bound `evidence.findings` —
+    // judge the latest tree and the report blob at it, record one, advance.
+    let findings_job = if opts.take_over || approval_refused || opts.observe_only {
+        None
+    } else {
+        af_core::next::findings_job(&wr.records)
+    };
+    if let Some(invocation) = findings_job {
+        match (ctl.as_ref(), ws_live.as_deref()) {
+            (Some(ctl), Some(path)) => {
+                let outcome = crate::findings::probe(&mut wr, ctl, path, &invocation)?;
+                observed.insert("findings".into(), json!(outcome));
+                let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
+                driven.edges += more.edges;
+                if more.render.is_some() {
+                    driven.render = more.render;
+                }
+                if more.leader_ff.is_some() {
+                    driven.leader_ff = more.leader_ff;
+                }
+                decision = decide(&wr.records);
+            }
+            _ => {
+                observed.insert("findings".into(), json!("control_unavailable"));
+            }
+        }
+    }
     // The controller RED/GREEN probe (proposal bugfix-evidence-graph §3.2):
     // the wait at a `test_first` invocation without a bound
     // `evidence.test_first` — verify the base, the RED candidates and HEAD
@@ -1541,7 +1678,9 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
     let code = if approval_refused {
         let _ = std::io::Write::write_all(
             &mut std::io::stderr().lock(),
-            b"af: the approval token does not approve the current report or revision cap (refused; approval and step execution skipped)\n",
+            refusal.unwrap_or(
+                "af: the approval token does not approve the current report or revision cap (refused; approval and step execution skipped)\n",
+            ).as_bytes(),
         );
         2
     } else {
@@ -1944,6 +2083,13 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         error: None,
     });
     row["phase"] = json!(project::phase(records, &decision));
+    // A run that ended as a report (proposal figure-out-graph §3.3).
+    if let Some(disposition) = records.iter().find_map(|r| match &r.payload {
+        Payload::RunDone(d) => d.disposition,
+        _ => None,
+    }) {
+        row["disposition"] = json!(disposition);
+    }
     if let Some(bundle) = records.iter().find_map(|r| match &r.payload {
         Payload::BundlePinned(b) => Some(b),
         _ => None,

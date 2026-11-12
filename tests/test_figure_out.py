@@ -400,6 +400,7 @@ def test_a_committed_code_change_is_code_changed_and_a_revert_is_bound(af_bin: P
     assert "decide" not in _paths_entered(rp, body) and "done" not in _paths_entered(rp, body)
     assert "approval_command" not in sh.lines(result)
     assert sh.report(result)["decision"] == {"decision": "render"}
+    assert "rework: the report is not bound (code_changed) — " in result.stderr, result.stderr
     text = _worker_render(rp, body)
     seq = sh.of_type(rp, run, "evidence.findings")[0]["seq"]
     assert "## Rework reasons" in text and f"- findings seq {seq}: unbound — code_changed" in text, text
@@ -470,6 +471,7 @@ def test_a_token_of_an_earlier_report_never_approves_the_current_one(af_bin: Pat
     rejected = _decide(rp, body, "reject", old)
     assert rejected.returncode == 0, rejected.stdout + rejected.stderr
     assert sh.report(rejected)["decision"] == {"decision": "render"}
+    assert "rework: the user rejected the report — " in rejected.stderr, rejected.stderr
     assert [a["decision"] for a in _approvals(rp, body)] == ["reject"]
     _, second = _to_decide(rp, body, REPORT_B)
     current = _token(sh.lines(second)["approval_command"])

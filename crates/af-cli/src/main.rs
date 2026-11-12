@@ -36,6 +36,7 @@ mod decl;
 mod doctor;
 mod events;
 mod export;
+mod findings;
 mod gitctl;
 mod gradle;
 mod hook;

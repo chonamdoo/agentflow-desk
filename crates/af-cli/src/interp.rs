@@ -1186,13 +1186,24 @@ fn review_copies(dir: &RunDir, state: &State) -> Vec<(String, render::CopyRead)>
     let Some(src) = render::rework_sources(state) else {
         return Vec::new();
     };
-    src.copies()
+    let mut out: Vec<(String, render::CopyRead)> = src
+        .copies()
         .into_iter()
         .map(|sha| {
             let read = read_review_copy(dir, &sha, std::iter::empty());
             (sha, read)
         })
-        .collect()
+        .collect();
+    // A reject reason (proposal figure-out-graph §3.4): its copy by digest.
+    if let Some(sha) = src.reason().filter(|s| is_hex(s, 64)) {
+        let read = match dir.read_in("render", &render::reason_copy_name(&sha)) {
+            Ok(Some(bytes)) => render::CopyRead::Bytes(bytes),
+            Ok(None) => render::CopyRead::Missing,
+            Err(_) => render::CopyRead::Unreadable,
+        };
+        out.push((sha, read));
+    }
+    out
 }
 
 /// `(seq, sha256)` of every recorded review output a rework render names.
@@ -1807,6 +1818,7 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 invocation,
                 sha,
                 adopted,
+                disposition,
             } => {
                 for (seq, sha) in adopted {
                     if adopted_in_open_tail(l.records(), &invocation, seq, &sha) {
@@ -1820,6 +1832,18 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     ))?;
                 }
                 confirm_host_calls(l, root, true)?;
+                if disposition == af_core::graph::Disposition::Report {
+                    // A report is not a code change (proposal figure-out-graph
+                    // §3.3): no push, no PR and no leader fast-forward — the
+                    // leader is never even looked at; the run is DONE.
+                    l.push(rec(
+                        "run.done",
+                        json!({"sha": sha, "disposition": "report"}),
+                        None,
+                        None,
+                    ))?;
+                    break;
+                }
                 // §7.4 `leader_ff: on_done` — under this lock, before the
                 // terminal record (a record after `run.done` would un-end it).
                 let ff = crate::leader_ff::attempt(l.records(), root, run, &sha);

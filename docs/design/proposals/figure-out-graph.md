@@ -176,3 +176,21 @@ guard(fixture host, 모델 호출 0):
 4. `done.disposition: report`와 V09·V10 적용 범위 변경(V10r) 승인.
 5. 보고서 형식 검사 범위: 존재·크기·UTF-8·비밀(추천) / + 필수 절 제목 / + 인용 경로 실재 검사.
 6. findings review(reviewer 2명이 보고서를 읽음)를 둘지. 모델 진술이라 이해의 증거가 되지 않고 비용이 든다. 추천은 두지 않음.
+
+## 10. 구현 기록 (2026-11-12, 브랜치 `graph-figure-out`, 첫 단위)
+§9 결정(사용자 지시): 1 kit 내장 `figure-out@1`·`eval_status: candidate`(refactor@1과 같이 `eval_status.json`에 없으면 candidate) · 2 안 (i) · 3 `approval` kind(이 그래프만) · 4 `done.disposition: pr | report` + V10r · 5 존재·크기·UTF-8·비밀 · 6 reviewer 없음.
+
+설계와 다르게 정한 것(`pr` 경로 보장 유지·새 그래프 fail-closed 원칙):
+- **V12 예외의 범위**: `approval`·`findings`는 전개본이 내장 `figure-out@1`의 전개와 **바이트까지 같을 때만** 1단계에서 허용한다(id·version만 같은 사본도 V12). 일반 그래프의 `approval` 거부 문구는 그대로다.
+- **disposition 판독**: `report`라고 정확히 선언한 `done`만 report다. 그 밖(키 없음 포함)은 `pr`로 읽는다(더 엄한 계약). 선언 값은 V01이 `pr|report`로 닫는다.
+- **token 결속**: §3.4의 `(run, invocation, digest)` 대신 `(run, 노드 경로, 표시 digest)`로 결속한다. invocation은 `approval.findings.node_invocation`에 남고 그 invocation 창 안의 기록만 센다. 이유: 라운드마다 invocation이 바뀌어 invocation 결속만으로도 옛 token이 거부되므로, §7 M3(digest 미결속)을 guard 5가 잡을 수 없다. 이 결속에서는 digest가 유일한 라운드별 요소라 M3가 관측 가능하다. 같은 바이트를 다시 제출하면 같은 token이 그 바이트를 승인한다(사람은 바이트에 대해 결정한다).
+- **`approval.findings`에 token을 기록하지 않는다**: 기존 ack 레코드(`approval.leader_drift_ack` 등)와 같이 digest만 둔다. 사유 텍스트는 비밀 검사·512 B 상한 뒤 run 디렉터리 `render/reason-<sha256>.txt` 사본으로 두고 ledger에는 `text_sha256`만 둔다.
+- **대기 Decision**: 새 `wait.on`을 만들지 않고 `wait{user_decision_pending}`을 쓴다(복구 행렬·하네스 `waiting_user_decision`·stop-gate가 그대로 맞는다). `approval_command`는 figure-out 표시가 있을 때만 붙는다(§35 결정 대기는 그대로 token 없음).
+- **`done(report)`의 stale**: 승인된 보고서가 HEAD에 없으면(HEAD가 움직였으면) `done_unmet`의 막다른 길 대신 kind 고정 `stale`로 최신 `findings`에 되돌아간다(explore collector의 round를 쓴다).
+- **RENDER_FORMAT·`protocol_text`는 올리지 않는다**: refactor@1은 rework 줄을 더하고 `two-layer/8`로 올렸지만, 이 단위는 기존 그래프의 golden render를 바이트 그대로 둔다(브리프). 새 줄(`findings seq N: unbound — …`, `decide seq N: reject — …`)은 figure-out render에서만 나온다.
+- **bounded `--command` approve**: figure-out 승인은 받지 않는다(기존 검사대로 거부 — fail-closed). `continue --approve|--reject`만 받는다.
+- **guard 8(하네스 집계)**: 집계 코드 `evals/skills/harness/runner.py`는 이 저장소에 있지만 Stage C v2 pin(`stage_c_v2_pins.json`의 `analysis_files`)에 묶인 동결 파일이고(AGENTS.md "Stage C v2 동결 … 핀에 새 변경을 넣지 않는다"), 하네스는 `core-stage1`만 시작한다. 이 단위는 고치지 않는다. 제어기 쪽은 `run.done.disposition: report`로 구별 가능하게 남긴다. 측정 단위가 재등록과 함께 넣어야 한다.
+- **작은 정함**: `run.done.disposition`은 `report`일 때만 쓴다(`pr` run의 `run.done` 바이트는 그대로). reject 사유는 §35 답과 같은 512 B 상한. `af status`의 run 행은 `report`로 끝난 run에 `disposition: report`를 단다(v1 `status_json` 키는 그대로). 보고서 상한 `FINDINGS_MAX`는 제안값 64 KiB.
+- **표시 문구**: `continue`의 stderr `rework:` 줄은 figure-out에서 원인(`the report is not bound (<코드>)`·`the user rejected the report`)을 말한다. 다른 그래프의 문구는 그대로다.
+
+검증(로컬, 모델 0회): §7 guard 1–7(`tests/test_figure_out.py`)이 구현 전 base에서 전부 실패하고(그래프 부재·validator 거부) 구현 뒤 전부 통과한다. 고장 변형은 각각 이름 붙은 guard를 실패시킨다 — M1(probe가 밖 경로 비교를 건너뜀) → guard 3 `unbound == ["code_changed"]`; M2(V09를 disposition과 무관하게 면제) → `core-stage1` 무-verify 변형에 `V09` 없음(V08만); M3(token이 digest에 결속되지 않음) → guard 5 두 라운드 token이 같음; M4(`done(report)` 전제에서 승인 제외) → fixture ledger가 `done_unmet{approval}` 대신 `done`; M5(잘린 목록을 통과로 읽음) → 잘림 fixture가 `code_changed` 대신 `bound`. guard 2의 e2e 부분은 M4에 둔감하다(그래프가 `decide`를 거쳐서만 `done`에 들어간다) — M4는 같은 guard의 fixture ledger 부분이 잡는다.

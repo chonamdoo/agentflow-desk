@@ -34,7 +34,7 @@ pub fn phase(records: &[Record], decision: &Decision) -> &'static str {
     match path.and_then(|p| p.rsplit('/').next()) {
         Some("spec") => "spec_pending",
         Some("plan") => "planned",
-        Some("work" | "fan_out") => "executing",
+        Some("work" | "fan_out" | "explore") => "executing",
         Some("integrate") => "integrating",
         Some(_) => "verifying",
         None => "created",
@@ -102,11 +102,32 @@ pub fn next_command(ws: &str, decision: &Decision) -> Option<String> {
 /// the token only when one is due).
 pub fn approval_command(ws: &str, decision: &Decision, token: Option<&str>) -> Option<String> {
     match (decision, token) {
-        (Decision::Blocked(Blocked::LeaderStatusDrift | Blocked::RevisionCap), Some(token)) => {
-            Some(format!("af continue --worktree {ws} --approve {token}"))
-        }
+        (Decision::Blocked(Blocked::LeaderStatusDrift | Blocked::RevisionCap), Some(token))
+        | (
+            Decision::Wait {
+                on: af_core::WaitOn::UserDecisionPending,
+            },
+            Some(token),
+        ) => Some(format!("af continue --worktree {ws} --approve {token}")),
         _ => None,
     }
+}
+
+/// The figure-out report waiting for the person (proposal figure-out-graph
+/// §3.4): where to read it and how the decision is recorded (no token here:
+/// it is in `approval_command` only).
+fn report_detail(records: &[Record]) -> Option<String> {
+    let due = af_core::next::fold(records).approval_due()?;
+    Some(format!(
+        "the report .agent-flow/findings.md at commit {} (blob {}, {} bytes, sha256 {}) waits for the \
+         user's decision: show it to them; once they decide in the chat, run approval_command to \
+         approve it, or the same command with --reject in place of --approve (and --text <why>) to send \
+         it back — this records their decision, never yours",
+        short(&due.sha),
+        due.blob_oid.as_deref().map_or_else(String::new, short),
+        due.bytes,
+        due.sha256
+    ))
 }
 
 pub fn latest_report(records: &[Record]) -> Option<(u64, String)> {
@@ -219,7 +240,7 @@ pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Optio
         } => return pending_detail(ws, records),
         Decision::Wait {
             on: af_core::WaitOn::UserDecisionPending,
-        } => return decision_detail(ws, records),
+        } => return decision_detail(ws, records).or_else(|| report_detail(records)),
         Decision::Wait {
             on: af_core::WaitOn::HandoffPending,
         } => {
@@ -240,6 +261,19 @@ pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Optio
     };
     if *blocked == Blocked::ApprovalUnavailable {
         let ci = " (this run's principal is ci: nobody can confirm it here — restore or abort)";
+        let at_decide = af_core::next::fold(records).active().is_some_and(|inv| {
+            af_core::next::fold(records)
+                .graph()
+                .and_then(|exp| exp.node(&inv.path).map(|n| n.kind))
+                == Some(af_core::graph::Kind::Approval)
+        });
+        if at_decide {
+            return Some(
+                "the report waits for a person's decision; this run's principal is ci: nobody can \
+                 decide here — abort the run"
+                    .to_owned(),
+            );
+        }
         return pending_detail(ws, records)
             .map(|d| format!("{d}{ci}"))
             .or_else(|| {
@@ -352,6 +386,16 @@ pub fn status_json(
     decision: &Decision,
     token: Option<&str>,
 ) -> Value {
+    // The wait at a figure-out decide carries its token; every other user
+    // wait (a §35 decision) has none.
+    let token = token.filter(|_| {
+        !matches!(
+            decision,
+            Decision::Wait {
+                on: af_core::WaitOn::UserDecisionPending
+            }
+        ) || af_core::next::fold(records).approval_due().is_some()
+    });
     let mut body = json!({
         "status": status_word(decision),
         "run": run,
