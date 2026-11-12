@@ -22,6 +22,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 import subprocess
 import tarfile
 from pathlib import Path
@@ -325,7 +326,7 @@ def _first_difference(a, b, path: str = "$") -> str | None:
     if type(a) is not type(b):
         return f"{path}: {json.dumps(a)[:300]} != {json.dumps(b)[:300]}"
     if isinstance(a, dict):
-        for key in sorted(set(a) | set(b)):
+        for key in sorted(set(a) | set(b), key=lambda k: (k != "records", k)):  # the ledger's records first
             if key not in a or key not in b:
                 return f"{path}.{key}: only in {'the first' if key in a else 'the second'}"
             found = _first_difference(a[key], b[key], f"{path}.{key}")
@@ -339,6 +340,21 @@ def _first_difference(a, b, path: str = "$") -> str | None:
                 return found
         return None if len(a) == len(b) else f"{path}: {len(a)} items != {len(b)} items"
     return None if a == b else f"{path}: {json.dumps(a)[:300]} != {json.dumps(b)[:300]}"
+
+
+def _explain(a: dict, b: dict) -> str:
+    """The first difference of two column sets, with both decision records when it is inside one."""
+    where = _first_difference(a, b) or "no difference"
+    found = re.match(r"\$\.records\[(\d+)\]", where)
+    if found:
+        i = int(found.group(1))
+
+        def summary(r: dict) -> str:
+            payload = r["payload"]
+            return f"{r['type']} {payload.get('key', '')}->{payload.get('to_path', '')} {payload.get('class', '')}"
+
+        return f"{where} ({summary(a['records'][i])} vs {summary(b['records'][i])})"
+    return where
 
 
 def test_the_route_record_never_changes_a_decision(af_bin: Path, tmp_path: Path):
@@ -368,7 +384,7 @@ def test_the_route_record_never_changes_a_decision(af_bin: Path, tmp_path: Path)
     for name in ("route_long", "route_supersedes"):
         assert _bytes(columns[name]) == _bytes(reference), (
             f"{name} decided differently from route_short: the content of route.recorded changed a decision — "
-            f"{_first_difference(columns[name], reference)}")
+            f"{_explain(columns[name], reference)}")
     # Without the record (only the record removed, and an explicit run): the same bytes once the record's row is
     # taken out and the later seqs move down by one.
     projected = _without_route_row(reference)
@@ -376,7 +392,7 @@ def test_the_route_record_never_changes_a_decision(af_bin: Path, tmp_path: Path)
         theirs = dict(columns[name], decisions_sha256=None)
         assert _bytes(theirs) == _bytes(projected), (
             f"{name} decided differently from route_short: the presence of route.recorded changed a decision — "
-            f"{_first_difference(theirs, projected)}")
+            f"{_explain(theirs, projected)}")
 
     # The guard is not vacuous: the run went through every key of core-stage1 and ended done, replay reproduced it.
     assert reference["route_seqs"] == [2], reference["route_seqs"]
@@ -415,33 +431,41 @@ def _dominators(entry: str, nodes: list[str], edges: list[tuple[str, str]]) -> d
     return dom
 
 
-def _expanded(af_bin: Path, ident: str) -> tuple[dict, list[str]]:
-    """The kit asset of ``ident`` (`<id>@<v>`) through `decl check composition`: the expansion and the finding codes."""
+def _expanded(af_bin: Path, ident: str) -> tuple[dict, list[str], dict]:
+    """The kit asset of ``ident`` (`<id>@<v>`): its expansion and finding codes through `decl check composition`
+    (no expansion when the validator refuses it), and the declared graph as written (YAML)."""
     gid, version = ident.split("@")
-    result = dh.check(af_bin, "composition", REPO / "assets" / "compositions" / gid / f"{version}.yaml")
+    asset = REPO / "assets" / "compositions" / gid / f"{version}.yaml"
+    result = dh.check(af_bin, "composition", asset)
     body = json.loads(result.stdout)
-    return body.get("expanded") or {}, [e["code"] for e in body.get("errors", [])]
+    raw = yaml.safe_load(asset.read_text(encoding="utf-8")) if asset.is_file() else {}
+    return body.get("expanded") or {}, [e["code"] for e in body.get("errors", [])], raw or {}
 
 
-def _property_p(core: dict, graph: dict) -> list[str]:
-    """Why ``graph`` breaks P (proposal §4): every core-stage1 node with its attributes, the same done node, and a
-    run-scope verify, review and spec_check dominating done."""
+def _property_p(core: dict, graph: dict, raw: dict) -> list[str]:
+    """Why a code graph breaks P (proposal §4): every core-stage1 node with its attributes (the expansion; by name
+    and kind when the validator refused the graph), the same done node, and a run-scope verify, review and
+    spec_check dominating done on the declared routes (read from the YAML, independent of the validator)."""
     problems = []
-    theirs = {n["name"]: n for n in graph.get("nodes", [])}
-    for node in core["nodes"]:
-        if theirs.get(node["name"]) != node:
-            problems.append(f"core-stage1 node {node['name']} is not in the graph as it is in core-stage1")
-    dones = [n for n in graph.get("nodes", []) if n["kind"] == "done"]
-    core_done = [n for n in core["nodes"] if n["kind"] == "done"]
-    if dones != core_done:
-        problems.append(f"the done node differs from core-stage1's: {dones}")
-    if not dones:
-        return problems
-    names = list(theirs)
-    edges = [(e["from"], e["to"]) for e in graph.get("edges", [])]
-    dom = _dominators(graph["entry"], names, edges).get(dones[0]["name"], set())
+    if graph.get("nodes"):
+        theirs = {n["name"]: n for n in graph["nodes"]}
+        same = [(n, theirs.get(n["name"]) == n) for n in core["nodes"]]
+    else:
+        declared = raw.get("nodes") or {}
+        same = [(n, (declared.get(n["name"]) or {}).get("kind") == n["kind"]) for n in core["nodes"]]
+    for node, kept in same:
+        if not kept:
+            problems.append(f"core-stage1 node {node['name']} ({node['kind']}) is not in the graph as in core-stage1")
+            if node["kind"] == "done":
+                problems.append("the done node differs from core-stage1's")
+    declared = raw.get("nodes") or {}
+    dones = [name for name, n in declared.items() if n.get("kind") == "done"]
+    if len(dones) != 1:
+        return problems + [f"the graph declares {len(dones)} done nodes"]
+    edges = [(frm, to) for frm, keys in (raw.get("routes") or {}).items() for to in (keys or {}).values()]
+    dom = _dominators(raw.get("entry", ""), list(declared), edges).get(dones[0], set())
     for kind in ("verify", "review", "spec_check"):
-        if not any(theirs[d]["kind"] == kind and theirs[d]["scope"] == "run" for d in dom):
+        if not any(declared[d].get("kind") == kind and declared[d].get("scope", "run") == "run" for d in dom):
             problems.append(f"no run-scope {kind} dominates done")
     return problems
 
@@ -465,37 +489,38 @@ def test_the_routing_table_is_the_kit_graphs_and_its_code_graphs_keep_property_p
     assert sorted(ids) == kit and len(ids) == len(set(ids)), (
         f"the routing table lists exactly the kit's built-in graphs: table {ids}, kit {kit} "
         f"(composition list --routing rc {listed.returncode}: {listed.stderr.strip()[:200]})")
-    assert sorted(ids) == sorted(TABLE), ids
     assert listed.stdout.encode("utf-8") == ROUTING.read_bytes()
     assert listed.stderr == ""
     assert table["schema"] == 1 and set(table) == {"schema", "entries"}, table
     assert sh.residue(rp) == before
     assert sorted(str(p) for p in _files_under(rp.common / "agent-flow")) == runtime_before
 
-    core, core_codes = _expanded(af_bin, "core-stage1@1")
+    core, core_codes, core_raw = _expanded(af_bin, "core-stage1@1")
     assert core_codes == [] and core["nodes"], core_codes
     problems = []
     for entry in entries:
         ident = entry["id"]
         assert set(entry) <= {"id", "ends_in", "use_when", "gate", "wrong_choice"}, entry
         assert entry["ends_in"] in ("pr", "report") and entry["use_when"] and entry["gate"], entry
-        graph, codes = _expanded(af_bin, ident)
+        graph, codes, raw = _expanded(af_bin, ident)
         if codes:
             problems.append(f"{ident}: the validator reports {codes}")
-        dones = [n for n in graph.get("nodes", []) if n["kind"] == "done"]
-        disposition = dones[0]["params"].get("disposition") if dones else None
+        dones = [n for n in (raw.get("nodes") or {}).values() if n.get("kind") == "done"]
+        disposition = dones[0].get("disposition", "pr") if len(dones) == 1 else None
         if disposition != entry["ends_in"]:
             problems.append(f"{ident}: the table says ends_in {entry['ends_in']}, its done is {disposition}")
         if entry["ends_in"] == "pr":
-            problems.extend(f"{ident}: {why}" for why in _property_p(core, graph))
+            problems.extend(f"{ident}: {why}" for why in _property_p(core, graph, raw))
     assert problems == [], problems
+    # The candidate set of this unit (§9 5): the four kit graphs, three of them code graphs.
+    assert sorted(ids) == sorted(TABLE), ids
     assert sorted(e["id"] for e in entries if e["ends_in"] == "pr") == sorted(CODE_GRAPHS)
     assert [e["id"] for e in entries if e["ends_in"] == "report"] == ["figure-out@1"]
-    # The P check is not vacuous: core-stage1 without its verify (V09 in the validator) breaks it.
-    no_verify = {**core, "nodes": [n for n in core["nodes"] if n["kind"] != "verify"],
-                 "edges": [e for e in core["edges"] if "verify" not in (e["from"], e["to"])]
-                 + [{"from": "work", "to": "review", "key": "exited", "class": "forward"}]}
-    assert "no run-scope verify dominates done" in _property_p(core, no_verify)
+    # The P check is not vacuous: core-stage1 with work routed past its verify (V09 in the validator) breaks it.
+    skipped = copy.deepcopy(core_raw)
+    skipped["routes"]["work"] = {"exited": "review"}
+    assert "no run-scope verify dominates done" in _property_p(core, {}, skipped)
+    assert _property_p(core, core, core_raw) == []
 
 
 # --- guard 6: supersedes names an aborted run --------------------------------------------------------
