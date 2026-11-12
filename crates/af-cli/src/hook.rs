@@ -9,7 +9,9 @@
 //! - `guard-protected-branch` (PreToolUse): no commit/push on main/master/
 //!   develop of the checkout the command really runs in (#169).
 //! - `bind-host-worktree` (PostToolUse/Failure): binds the session from the
-//!   lifecycle output; a failed bind is exit 2 + stderr (#203).
+//!   lifecycle output; a failed bind is exit 2 + stderr (#203). After any
+//!   other call it hands the live owner session a render it has not been
+//!   handed yet (§33.7, 2026-11-12).
 //! - `worktree-tripwire` (PostToolUse/Failure): the leader against the
 //!   binding's snapshot; a change is the exit-2 stop notice (K-M6).
 //! - `spool-command-run` (PostToolUse/Failure): one redacted spool line.
@@ -525,7 +527,10 @@ fn single_lifecycle(world: &World, command: &str, cwd: Option<&Path>) -> Option<
 /// A lifecycle call wrapped in a pipe, redirect or command list never binds
 /// (#291: only a single direct call's own output is read), but it is never
 /// silent either (§33.7, 2026-10-28): an unbound session is told that no
-/// binding was recorded and given the direct command to rerun.
+/// binding was recorded and given the direct command to rerun. The live
+/// owner session needs no binding: its wrapped call gets what its direct
+/// call gets — the current render and token ([`owner_render`], §33.7
+/// 2026-11-12) — read from the binding log, never from the wrapped output.
 fn wrapped_lifecycle(
     world: &World,
     host: Host,
@@ -550,8 +555,8 @@ fn wrapped_lifecycle(
     let Some(verb) = verb else {
         return Verdict::Allow;
     };
-    if matches!(session(world, host, event), Session::Bound(_)) {
-        return Verdict::Allow;
+    if let Session::Bound(b) = session(world, host, event) {
+        return owner_render(world, host, &b);
     }
     let rerun = next
         .filter(|n| worktree_of(n).is_some())
@@ -812,23 +817,31 @@ struct Submission {
     channel: &'static str,
     cause: Option<String>,
     session_id: Option<String>,
-    /// `(invocation, attempt, sha256, bytes)` of the handed render; `None`
-    /// for a SessionStart that rendered nothing (the generation still counts).
-    render: Option<(String, u64, String, u64)>,
+    /// `(invocation, attempt, sha256, bytes, render_digest)` of the handed
+    /// render — `render_digest` is the recorded `render.emitted` digest it
+    /// stands for, whatever the scope (§33.7, 2026-11-12); `None` for a
+    /// SessionStart that rendered nothing (the generation still counts).
+    render: Option<(String, u64, String, u64, String)>,
     /// `full` | `reasons_elided` | `suffix` | `pointer` (§33.13·§34 r1 7).
     scope: &'static str,
 }
 
 impl Submission {
     fn line(&self) -> Vec<u8> {
-        let (invocation, attempt, sha256, bytes) = match &self.render {
-            Some((i, a, s, b)) => (json!(i), json!(a), json!(s), json!(b)),
-            None => (Value::Null, Value::Null, Value::Null, Value::Null),
+        let (invocation, attempt, sha256, bytes, digest) = match &self.render {
+            Some((i, a, s, b, d)) => (json!(i), json!(a), json!(s), json!(b), json!(d)),
+            None => (
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            ),
         };
         let mut out = serde_json::to_vec(&json!({
             "schema": 1, "event": self.event, "channel": self.channel, "cause": self.cause,
             "session_id": self.session_id, "invocation": invocation, "attempt": attempt,
-            "bytes": bytes, "sha256": sha256, "scope": self.scope,
+            "bytes": bytes, "sha256": sha256, "scope": self.scope, "render_digest": digest,
         }))
         .expect("serialises");
         out.push(b'\n');
@@ -882,6 +895,126 @@ fn with_session(verdict: Verdict, session_id: &str) -> Verdict {
         }
     });
     verdict
+}
+
+/// What the live owner session `b` of the latest attempt gets after its own
+/// lifecycle call, whatever its shape (§33.7, 2026-11-12): the same as after
+/// a direct call — the current render and token, or the reference line when
+/// it holds that render (R14). Nothing for any other state.
+fn owner_render(world: &World, host: Host, b: &Binding) -> Verdict {
+    let Some(records) = world
+        .run(&b.run)
+        .filter(|r| r.active)
+        .and_then(|r| r.records.as_deref())
+    else {
+        return Verdict::Allow;
+    };
+    if binding::ended(records) || binding::latest_attempt(records).attempt != b.attempt {
+        return Verdict::Allow;
+    }
+    let Ok(dir) = RunDir::open(&world.common, &b.run) else {
+        return Verdict::Allow;
+    };
+    let ws = canonical(Path::new(&b.checkout));
+    let held = holds_render(world, host, &b.run, records, &ws, &b.session_id);
+    with_session(
+        owner_context(&dir, &world.common, &b.run, records, &ws, "", held),
+        &b.session_id,
+    )
+}
+
+/// The largest render spool [`handed`] reads (lines of a few hundred bytes).
+const MAX_RENDER_SPOOL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether the ws render spool records that `emitted` was handed to
+/// `session` — in any scope (a body, an elided or pointer form, a reference
+/// line) and on any channel. A spool that is there but cannot be read counts
+/// as handed: it must not turn every later call into a render.
+fn handed(ws: &Path, session: &str, emitted: &af_core::record::RenderEmitted) -> bool {
+    let path = ws.join(spool::SCRATCH).join(spool::RENDERS);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Ok(m) if m.is_file() && m.len() <= MAX_RENDER_SPOOL_BYTES => {}
+        _ => return true,
+    }
+    let Ok(Some(bytes)) = af_install::fsutil::read_regular(&path) else {
+        return true;
+    };
+    bytes
+        .split(|b| *b == b'\n')
+        .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
+        .any(|v| {
+            // A line of an earlier kit names no digest: its body is the full
+            // render exactly when its sha256 is the recorded digest.
+            let digest = match &v["render_digest"] {
+                Value::Null => &v["sha256"],
+                d => d,
+            };
+            v["session_id"] == json!(session)
+                && v["invocation"] == json!(emitted.invocation)
+                && v["attempt"] == json!(emitted.attempt)
+                && *digest == json!(emitted.render_digest)
+        })
+}
+
+/// The render of the latest attempt that its live owner session `b` has
+/// not been handed yet (§33.7, 2026-11-12): the run renders, that attempt
+/// has a recorded render, and no spool line hands it to `b`'s session.
+fn unhanded_render<'a>(
+    b: &Binding,
+    records: &'a [Record],
+) -> Option<&'a af_core::record::RenderEmitted> {
+    use af_core::record::Payload;
+    if binding::ended(records)
+        || binding::latest_attempt(records).attempt != b.attempt
+        || af_core::next::fold(records).decide() != af_core::Decision::Render
+    {
+        return None;
+    }
+    let emitted = records.iter().rev().find_map(|r| match &r.payload {
+        Payload::RenderEmitted(e) if e.attempt == Some(b.attempt) => Some(e),
+        _ => None,
+    })?;
+    (!handed(&canonical(Path::new(&b.checkout)), &b.session_id, emitted)).then_some(emitted)
+}
+
+/// A render the live owner session of the latest attempt has not been
+/// handed yet goes out after its next tool call, whatever that call was
+/// (§33.7, 2026-11-12): a wrapped `af continue` or `af status`, a call the
+/// host moved to the background and the call after it, another `af` verb,
+/// any command or tool. The receiver is the binding-log projection (INV-7),
+/// exactly as for `session-render`: neither the call's shape nor its output
+/// is read, so no other session — unbound, another one, a taken-over owner
+/// — ever gets the render or the token. Once per render (its spool line);
+/// a subagent's call (`agent_id`) neither receives it nor uses it up.
+fn pending_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
+    if event.event != EventKind::PostTool || event.agent_id.is_some() {
+        return Verdict::Allow;
+    }
+    let Session::Bound(b) = session(world, host, event) else {
+        return Verdict::Allow;
+    };
+    let Some(records) = world
+        .run(&b.run)
+        .filter(|r| r.active)
+        .and_then(|r| r.records.as_deref())
+    else {
+        return Verdict::Allow;
+    };
+    if unhanded_render(&b, records).is_none() {
+        return Verdict::Allow;
+    }
+    let Ok(dir) = RunDir::open(&world.common, &b.run) else {
+        return Verdict::Allow;
+    };
+    let ws = canonical(Path::new(&b.checkout));
+    let verdict = owner_context(&dir, &world.common, &b.run, records, &ws, "", None);
+    // Only render bytes go out on this path: a render that cannot be
+    // reproduced is said where it is asked for, not after every call.
+    if SUBMISSION.with(|s| s.borrow().is_none()) {
+        return Verdict::Allow;
+    }
+    with_session(verdict, &b.session_id)
 }
 
 /// 1b `session-render` (§33.2 (3)·§33.10): SessionStart `compact|resume` of
@@ -1016,8 +1149,9 @@ const TOKEN_CLOSE: &str = "<<<end af attempt-token>>>";
 const RENDER_POINTER: &str = "<<<af render-pointer";
 
 /// The context the owner session of the latest attempt receives after its
-/// `continue` (design §8.3 R11 (1), v2.10.14): when the run renders, the
-/// recorded render bytes of that attempt and its attempt token (for
+/// `continue` (design §8.3 R11 (1), v2.10.14) — and, for a render it has not
+/// been handed yet, after any call (§33.7, 2026-11-12): when the run renders,
+/// the recorded render bytes of that attempt and its attempt token (for
 /// `af render --task` and `af continue`). Nothing for any other state.
 fn owner_context(
     dir: &RunDir,
@@ -1096,6 +1230,7 @@ fn owner_context(
                 reserved.attempt,
                 af_core::ledger::sha256_hex(body.as_bytes()),
                 body.len() as u64,
+                emitted.render_digest.clone(),
             )),
             scope,
         });
@@ -1588,6 +1723,7 @@ fn stop_gate(world: &World, host: Host, event: &HostEvent, active: Option<bool>)
         &canonical(Path::new(&b.checkout)),
         records,
         active,
+        unhanded_render(&b, records).is_some(),
     )
 }
 
@@ -1745,7 +1881,10 @@ pub fn run(name: &str, host_flag: Option<&str>) -> (String, u8) {
     };
     let verdict = match name {
         "guard-host-worktree" => guard(&world, host, &event),
-        "bind-host-worktree" => bind(&world, host, &event),
+        "bind-host-worktree" => match bind(&world, host, &event) {
+            Verdict::Allow => pending_render(&world, host, &event),
+            verdict => verdict,
+        },
         "worktree-tripwire" => tripwire(&world, host, &event),
         "session-render" => session_render(&world, host, &event),
         "session-compacting" => session_compacting(&world, host, &event),

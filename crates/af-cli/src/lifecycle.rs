@@ -485,8 +485,9 @@ fn latest_attempt(records: &[Record]) -> Option<(String, u64)> {
 
 /// §34 r1 10: the stderr line of a `continue` that took a rework edge into
 /// the work node — display only (the JSON report is unchanged, and nothing
-/// here is a Decision input).
-fn rework_hint(records: &[Record], appended: &[u64]) -> Option<String> {
+/// here is a Decision input). It names what brings the render (§33.7,
+/// 2026-11-12), never a command that is refused without the new token.
+fn rework_hint(records: &[Record], appended: &[u64], ws: Option<&str>) -> Option<String> {
     let took = records.iter().any(|r| {
         appended.contains(&r.seq)
             && matches!(&r.payload, Payload::EdgeTaken(e)
@@ -505,8 +506,12 @@ fn rework_hint(records: &[Record], appended: &[u64]) -> Option<String> {
         .collect();
     gates.sort_unstable();
     gates.dedup();
+    let ws = ws.unwrap_or("int-<run>");
     Some(format!(
-        "rework: {} reviewer(s) requested changes, {} gate(s) failed — the reasons are in the work render (af render --task {task})",
+        "rework: {} reviewer(s) requested changes, {} gate(s) failed — the reasons are in the new work render: \
+         the agent-flow hook hands it with its AF_ATTEMPT_TOKEN to the session bound to this run right after this \
+         command (if the host moved this command to the background: after the next tool call), and again after \
+         each `af continue --worktree {ws}`; with that token set, `af render --task {task}` prints it",
         src.reviews.len(),
         gates.len()
     ))
@@ -1487,7 +1492,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         body["render"] = render;
     }
     let mut out = line(&body);
-    if let Some(hint) = rework_hint(&records, &appended) {
+    if let Some(hint) = rework_hint(&records, &appended, ws.as_ref().map(|w| w.0.as_str())) {
         eprintln!("{hint}");
     }
     for hint in decision_hints(

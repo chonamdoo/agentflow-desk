@@ -5,7 +5,8 @@
 //! task, attempt, nonce)` of the task's latest attempt, §4.2; the bound
 //! session receives it from the bind hook, §32.14). Without a valid token
 //! the output is empty and the exit code 0 — a reviewer's or another
-//! session's context never receives the author's render (#232). While the
+//! session's context never receives the author's render (#232); one stderr
+//! line names what brings the render to the bound session (§33.7). While the
 //! run is blocked by `render_overflow` the command is refused (rc 2).
 //! With one it prints the bytes of the latest `render.emitted` of that
 //! attempt, recomputed from the ledger prefix before that record and the
@@ -91,7 +92,7 @@ pub fn run(opts: &RenderOpts) -> Outcome {
     }
     let presented = std::env::var("AF_ATTEMPT_TOKEN").unwrap_or_default();
     if !token_valid(&dir, &records, &opts.task, presented.trim()) {
-        eprintln!("render withheld: a current attempt token is required");
+        eprintln!("{}", withheld("render", &run, &records));
         return Ok((String::new(), 0));
     }
     // Blocked means blocked on the reconstruction path too (§8.3·§14.2:
@@ -115,6 +116,18 @@ pub fn run(opts: &RenderOpts) -> Outcome {
             Ok((String::new(), 0))
         }
     }
+}
+
+/// The stderr line of a call without the current attempt token (§33.7,
+/// 2026-11-12): nothing of the render, only who receives it and the command
+/// that brings it — never a command that is refused without the token.
+fn withheld(what: &str, run: &str, records: &[Record]) -> String {
+    let ws = runsel::integration_ws(records).map_or_else(|| format!("int-{run}"), |w| w.0);
+    format!(
+        "{what} withheld: a current attempt token is required — the agent-flow hook hands the render and its \
+         AF_ATTEMPT_TOKEN to the session bound to run {run} after its first tool call once the render is \
+         recorded, and again after each `af continue --worktree {ws}`"
+    )
 }
 
 /// The line for a recorded render that neither the recomputation nor the
@@ -226,7 +239,8 @@ pub fn parse_show(args: &[&str]) -> Option<ShowOpts> {
 }
 
 /// Print the full text of the reviews the render names (or `--seq`): only
-/// with the session's attempt token (#232) — without it nothing (rc 0).
+/// with the session's attempt token (#232) — without it nothing on stdout
+/// (rc 0) and the [`withheld`] line on stderr.
 pub fn show(opts: &ShowOpts) -> Outcome {
     let w = lifecycle::here()?;
     let views = runsel::all(&w.leader, &w.common);
@@ -241,6 +255,7 @@ pub fn show(opts: &ShowOpts) -> Outcome {
         _ => None,
     });
     if !task.is_some_and(|t| token_valid(&dir, &records, &t, presented.trim())) {
+        eprintln!("{}", withheld("review text", &run, &records));
         return Ok((String::new(), 0));
     }
     let seqs: Vec<u64> = match opts.seq {
