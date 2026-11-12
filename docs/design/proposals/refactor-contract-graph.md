@@ -77,7 +77,7 @@ routes:
 5. **변경**: base..HEAD에서 closure 밖 변경이 ≥ 1이어야 한다. 0이면 `nothing_outside_closure`.
 - 판정 함수는 `af_evidence::contract`(순수 함수, 조건별 양·음 단위 시험)다. probe는 `crates/af-cli/src/contract.rs`다.
 - 판정과 무관하게 `evidence.contract`를 한 건 append한다. 실패 조건은 `broken`에 모두 남는다. `continue` 출력 `observed.contract`는 `held` 또는 `broken:<코드,…>`다.
-- rework render의 `Rework reasons`에 `- contract seq N: broken — <코드>` 한 줄과 HEAD의 실패 verify receipt가 들어간다. base의 실패 receipt는 넣지 않는다.
+- rework render의 `Rework reasons`에 `- contract seq N: broken — <코드>` 한 줄과 HEAD의 실패 verify receipt가 들어간다. base의 실패 receipt는 넣지 않는다. 이 render 바이트 변경으로 `RENDER_FORMAT`은 `two-layer/8`이다(golden 코퍼스 갱신).
 - run의 spec artifact(`.agent-flow/spec.md`)는 "closure 밖 변경"에서 뺀다(`bugfix-evidence-graph.md` §3.2 (i)와 같은 이유).
 - probe는 `evidence.spec`·`evidence.integrity`를 만들지 않는다. HEAD는 verify 노드에서 한 번 더 돈다.
 

@@ -1103,7 +1103,9 @@ impl State {
                 // A red base is no starting point for a contract: work cannot
                 // make it hold, so the run stops for the user (`@blocked`)
                 // instead of spending rework rounds (decision 2026-11-10).
-                let base_red = e.broken.contains(&crate::record::ContractBroken::BaseNotGreen);
+                let base_red = e
+                    .broken
+                    .contains(&crate::record::ContractBroken::BaseNotGreen);
                 Step::Emit {
                     key: if held {
                         "held"
@@ -2411,9 +2413,8 @@ mod tests {
             ct_step(vec![tf_tree("g"), ct_evidence("i9", "g", &[])]),
             Some("held")
         );
-        // Every broken condition routes `broken`, alone or with others.
+        // Every broken condition but a red base routes `broken`.
         for why in [
-            "base_not_green",
             "head_not_green",
             "no_base_cases",
             "cases_lost",
@@ -2429,9 +2430,25 @@ mod tests {
         assert_eq!(
             ct_step(vec![
                 tf_tree("g"),
-                ct_evidence("i9", "g", &["base_not_green", "head_not_green"])
+                ct_evidence("i9", "g", &["head_not_green", "cases_lost"])
             ]),
             Some("broken")
+        );
+        // A red base routes `base_red` (→ `@blocked`, decision 2026-11-10),
+        // alone or with other conditions: work cannot make it hold.
+        assert_eq!(
+            ct_step(vec![
+                tf_tree("g"),
+                ct_evidence("i9", "g", &["base_not_green"])
+            ]),
+            Some("base_red")
+        );
+        assert_eq!(
+            ct_step(vec![
+                tf_tree("g"),
+                ct_evidence("i9", "g", &["base_not_green", "head_not_green"])
+            ]),
+            Some("base_red")
         );
         // Probed at another sha (HEAD moved since): broken.
         assert_eq!(

@@ -133,6 +133,7 @@ def test_refactor_from_a_red_base_blocks_for_the_user(af_bin: Path, tmp_path: Pa
     rp, body = _setup(af_bin, tmp_path, {"BROKEN": "x\n"})
     vh.work(rp, body, {"src/lib.txt": "# tidied\nanswer=42\n"}, "refactor")
     first = vh.cont(rp, body)
+    assert first.returncode == 2, first.stdout + first.stderr
     [ct] = _contract(rp, body)
     assert "base_not_green" in ct["broken"], ct
     blocked = {"decision": "blocked", "reason": "graph_declared", "node": "contract", "key": "base_red"}
@@ -140,7 +141,8 @@ def test_refactor_from_a_red_base_blocks_for_the_user(af_bin: Path, tmp_path: Pa
     assert [r["payload"]["reason"] for r in vh.of_type(rp, body, "run.blocked")] == ["graph_declared"]
     assert "broken" not in _keys_from_contract(rp, body)
     again = vh.cont(rp, body)
-    assert vh.decision(again) == blocked
+    assert again.returncode == 2 and vh.decision(again) == blocked
+    assert len(vh.of_type(rp, body, "run.blocked")) == 1
     assert len(_contract(rp, body)) == 1  # no second probe, no rework round
     assert not vh.of_type(rp, body, "run.done")
 

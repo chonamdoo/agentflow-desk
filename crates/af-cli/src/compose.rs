@@ -197,9 +197,9 @@ mod tests {
         let builtin = graph::builtin("refactor", 1).expect("built in");
         assert_eq!(loaded.expanded, graph::expand(&builtin));
         assert!(graph::validate(&loaded.expanded, Some(&limits)).is_empty());
-        // A refactor graph that skips the gate (work exits to verify), or
-        // routes a broken contract forward, is not the built-in graph: V19
-        // refuses it.
+        // A refactor graph that skips the gate (work exits to verify), routes
+        // a broken contract forward, or sends a red base back to work instead
+        // of blocking, is not the built-in graph: V19 refuses it.
         let text = String::from_utf8_lossy(bytes);
         for (from, to) in [
             (
@@ -207,8 +207,12 @@ mod tests {
                 "work:       {exited: verify}",
             ),
             (
-                "contract:   {held: verify, broken: work}",
-                "contract:   {held: verify, broken: verify}",
+                "contract:   {held: verify, broken: work, base_red: '@blocked'}",
+                "contract:   {held: verify, broken: verify, base_red: '@blocked'}",
+            ),
+            (
+                "contract:   {held: verify, broken: work, base_red: '@blocked'}",
+                "contract:   {held: verify, broken: work, base_red: work}",
             ),
         ] {
             assert!(text.contains(from), "{from}");
