@@ -337,6 +337,94 @@ fn free_strings(v: &Value, path: &str, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// A `write_scope_overlap` rejection naming the pair (proposal parallel-fanout §3.1 P2).
+fn reject_pair(errors: Vec<Value>, pair: [&str; 2]) -> Map<String, Value> {
+    let mut record = reject("write_scope_overlap", errors);
+    if let Some(payload) = record.get_mut("payload").and_then(Value::as_object_mut) {
+        payload.insert("pair".into(), json!(pair));
+    }
+    record
+}
+
+/// The literal prefix of a `write_scope` pattern: its segments before the
+/// first segment with a glob character (a trailing `/` names a directory).
+fn literal_prefix(pattern: &str) -> Vec<&str> {
+    pattern
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .take_while(|s| !s.contains(['*', '?', '[']))
+        .collect()
+}
+
+/// The conservative overlap rule P2 (proposal parallel-fanout §3.1): two
+/// patterns overlap when (a) a tracked path of the base matches both, or (b)
+/// one literal prefix is a prefix of the other (new files at the same place).
+/// A false positive (refusing a plan that would not collide) is accepted.
+fn overlaps(a: &str, b: &str, tracked: &[String]) -> bool {
+    let (pa, pb) = (literal_prefix(a), literal_prefix(b));
+    let n = pa.len().min(pb.len());
+    pa[..n] == pb[..n]
+        || tracked
+            .iter()
+            .any(|t| af_evidence::glob::matches(a, t) && af_evidence::glob::matches(b, t))
+}
+
+/// P2–P4 of a plan for a graph with a `fan_out` (proposal parallel-fanout
+/// §3.1): no `**`, no `depends_on` (first unit), no overlapping task pair.
+/// Inputs are the plan and the base's tracked paths only (INV-1).
+fn parallel_rejection(tasks: &[Value], tracked: &[String]) -> Option<Map<String, Value>> {
+    let scope = |t: &Value| -> Vec<String> {
+        t["write_scope"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect()
+    };
+    let wild: Vec<Value> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| af_evidence::write_scope::is_wildcard(&scope(t)))
+        .map(|(i, _)| json!({"path": format!("$.tasks[{i}].write_scope"), "expected": "a scope narrower than ** (a parallel plan)", "got": "wildcard"}))
+        .collect();
+    if !wild.is_empty() {
+        return Some(reject("write_scope_wildcard", wild));
+    }
+    let deps: Vec<Value> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.get("depends_on").and_then(Value::as_array).is_some_and(|d| !d.is_empty()))
+        .map(|(i, _)| json!({"path": format!("$.tasks[{i}].depends_on"), "expected": "no dependency (this graph runs independent tasks; use core-stage1@1 for sequential work)", "got": "dependency"}))
+        .collect();
+    if !deps.is_empty() {
+        return Some(reject("depends_on_unsupported", deps));
+    }
+    for i in 0..tasks.len() {
+        for j in i + 1..tasks.len() {
+            let (si, sj) = (scope(&tasks[i]), scope(&tasks[j]));
+            if si
+                .iter()
+                .any(|a| sj.iter().any(|b| overlaps(a, b, tracked)))
+            {
+                let (ti, tj) = (
+                    tasks[i]["task_id"].as_str().unwrap_or(""),
+                    tasks[j]["task_id"].as_str().unwrap_or(""),
+                );
+                let mut pair = [ti, tj];
+                pair.sort_unstable();
+                return Some(reject_pair(
+                    vec![
+                        json!({"path": format!("$.tasks[{i}].write_scope"), "expected": format!("disjoint from $.tasks[{j}].write_scope"), "got": "overlap"}),
+                    ],
+                    pair,
+                ));
+            }
+        }
+    }
+    None
+}
+
 fn reject(reason: &str, errors: Vec<Value>) -> Map<String, Value> {
     let errors: Vec<Value> = errors
         .into_iter()
@@ -417,7 +505,7 @@ enum Judged {
     },
 }
 
-fn judge(bytes: &[u8], records: &[Record]) -> Judged {
+fn judge(bytes: &[u8], records: &[Record], tracked: Option<&[String]>) -> Judged {
     if bytes.len() > MAX_BYTES {
         return Judged::Reject(reject(
             "schema_invalid",
@@ -574,6 +662,12 @@ fn judge(bytes: &[u8], records: &[Record]) -> Judged {
     if !errors.is_empty() {
         return Judged::Reject(reject("write_scope", errors));
     }
+    let fans_out = state
+        .graph()
+        .is_some_and(|g| g.graph.nodes.iter().any(|n| n.kind == Kind::FanOut));
+    if fans_out && let Some(rejected) = parallel_rejection(&tasks, tracked.unwrap_or_default()) {
+        return Judged::Reject(rejected);
+    }
     let item_values: BTreeMap<String, Value> = items
         .iter()
         .map(|i| {
@@ -633,6 +727,24 @@ fn judge(bytes: &[u8], records: &[Record]) -> Judged {
         tasks,
         spec_rev,
     }
+}
+
+/// The tracked paths of the integration workspace's HEAD (pinned git).
+fn tracked_paths(common: &std::path::Path, records: &[Record]) -> Option<Vec<String>> {
+    let af_install::kitjson::Installed::Present(kit) = af_install::self_installation()? else {
+        return None;
+    };
+    let ctl = crate::gitctl::Ctl::from_record(&kit, common)?;
+    let (_, ws, _, _) = runsel::integration_ws(records)?;
+    let out = ctl
+        .observe(&ws, &["ls-tree", "-r", "-z", "--name-only", "HEAD"])
+        .ok()?;
+    Some(
+        out.split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect(),
+    )
 }
 
 pub fn run(opts: &PlanOpts) -> Outcome {
@@ -706,7 +818,13 @@ pub fn run(opts: &PlanOpts) -> Outcome {
             2,
         ));
     }
-    let judged = judge(&bytes, &records);
+    // P2 (a): the tracked paths of the integration HEAD the branches start
+    // from (a graph with a fan_out only).
+    let tracked: Option<Vec<String>> = state
+        .graph()
+        .filter(|g| g.graph.nodes.iter().any(|n| n.kind == Kind::FanOut))
+        .and_then(|_| tracked_paths(&w.common, &records));
+    let judged = judge(&bytes, &records, tracked.as_deref());
     if !at_plan && !after_plan && !matches!(judged, Judged::Unchanged(_)) {
         return Err((
             format!(

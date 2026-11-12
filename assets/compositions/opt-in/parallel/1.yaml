@@ -1,0 +1,31 @@
+# parallel@1 — the first unit of plan-task fan-out and controller join
+# (proposal docs/design/proposals/parallel-fanout.md §3.6, §8). Opt-in and
+# candidate: it is not in the kit composition list or the routing table, and
+# starts only as `af start --managed --composition parallel@1`. Each task of
+# the plan (at most 2, disjoint write scopes, no depends_on) runs the kit
+# subgraph task-verify@1 in its own managed worker (at most 2 at once); the
+# controller joins (all), integrates in task_id order, and verifies, reviews
+# and spec-checks the integrated tree. The kit binary holds the same graph as
+# data (V19); the kit tests keep the two equal. Not measured.
+id: parallel
+version: 1
+kind: graph
+description: fan-out run — spec, a plan of up to two disjoint tasks, one managed worker and task verify per task, controller join and integration, verify of the integrated tree, two reviewers, spec check, done
+entry: spec
+nodes:
+  spec:       {kind: spec, phase: spec_pending}
+  plan:       {kind: plan, phase: planned, max_tasks: 2, collector: true, rounds_max: policy.max_plan_revs}
+  fan_out:    {kind: fan_out, phase: executing, each: {subgraph: task-verify@1}}
+  integrate:  {kind: integrate, phase: integrating}
+  verify_run: {kind: verify, phase: verifying, scope: run}
+  review_run: {kind: review, phase: verifying, scope: run, min_approvals: 2}
+  spec_check: {kind: spec_check, phase: verifying}
+  done:       {kind: done, disposition: pr}
+routes:
+  spec:       {baselined: plan}
+  plan:       {validated: fan_out}
+  fan_out:    {joined: integrate}
+  integrate:  {merged: verify_run, conflict: fan_out}
+  verify_run: {green: review_run, fail: '@blocked', error: '@blocked'}
+  review_run: {approve: spec_check, request-changes: plan}
+  spec_check: {met: done, unmet: plan}

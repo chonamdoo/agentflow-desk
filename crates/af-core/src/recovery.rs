@@ -100,6 +100,7 @@ pub fn reason(blocked: &Blocked) -> &'static str {
         Blocked::DecisionCap => "decision_cap",
         Blocked::ExecUnavailable => "exec_unavailable",
         Blocked::CiRepairCap => "ci_repair_cap",
+        Blocked::IntMoved => "int_moved",
     }
 }
 
@@ -122,7 +123,8 @@ pub fn classify(blocked: &Blocked, acks_left: bool) -> (Class, &'static [Exit]) 
         Blocked::LeaderHeadDrift { .. }
         | Blocked::RepoMetadataTampered
         | Blocked::DoneUnmet { .. }
-        | Blocked::ApprovalUnavailable => &[Git, Continue],
+        | Blocked::ApprovalUnavailable
+        | Blocked::IntMoved => &[Git, Continue],
         Blocked::LeaderStatusDrift => &[Approve, Git],
         Blocked::RenderOverflow { .. } | Blocked::SchemaErrorCap { .. } | Blocked::DecisionCap => {
             &[Override, Continue]
@@ -139,6 +141,39 @@ pub fn classify(blocked: &Blocked, acks_left: bool) -> (Class, &'static [Exit]) 
 /// liveness. Safe persisted stop receipts can be collected by `continue`.
 pub fn managed_unknown(records: &[Record]) -> bool {
     use crate::record::Payload;
+    // A fan-out (proposal parallel-fanout §3.7): each branch generation is
+    // judged alone — one launched without a quiescent stop receipt of its
+    // original supervisor (or cancelled) and neither failed nor published is
+    // Unknown, whatever the other branches did.
+    let fans_out = crate::next::fold(records).graph().is_some_and(|g| {
+        g.graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == crate::graph::Kind::FanOut)
+    });
+    if fans_out {
+        return records.iter().any(|r| {
+            let Payload::ManagedAllocated(a) = &r.payload else {
+                return false;
+            };
+            let mine = |s: &&Record| s.task == r.task && s.attempt == Some(a.attempt);
+            let resolved = records.iter().filter(mine).any(|s| {
+                matches!(
+                    s.payload,
+                    Payload::TaskFailed(_) | Payload::TaskPublished(_)
+                )
+            });
+            let quiescent = records
+                .iter()
+                .filter(mine)
+                .any(|s| matches!(&s.payload, Payload::ManagedStopped(x) if x.quiescent));
+            let cancelled = records.iter().any(|s| {
+                matches!(&s.payload, Payload::AttemptCancelled(c)
+                    if Some(c.task.as_str()) == r.task.as_deref() && c.attempt == a.attempt)
+            });
+            !resolved && (!quiescent || cancelled)
+        });
+    }
     let pending = records
         .iter()
         .any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))

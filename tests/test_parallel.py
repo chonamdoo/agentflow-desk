@@ -605,7 +605,7 @@ def test_f6_green_branches_whose_integration_is_red_block_without_done(af_bin: P
     assert len(records(rp, body, "task.evidenced")) == 2
     head = int_git(rp, body, "rev-parse", "HEAD")
     fails = [r["payload"] for r in records(rp, body, "evidence.verify") if r["payload"]["result"] == "fail"]
-    assert [f["sha"] for f in fails] == [head]
+    assert fails and {f["sha"] for f in fails} == {head}  # the fail series (rerun_on_fail) of the int HEAD only
     assert not records(rp, body, "evidence.review") and not records(rp, body, "run.done")
 
 
@@ -760,7 +760,9 @@ finish()
     done_with(t1)
     resumed = sh.cont(rp, body["run"])
     assert decision(resumed) == {"decision": "spawn"}, resumed.stdout
-    order = [(r["task"], r["payload"]["attempt"]) for r in records(rp, body, "attempt.reserved")]
+    # The run-level session's own attempt (`start`) is a separate task namespace (`_run`).
+    order = [(r["task"], r["payload"]["attempt"]) for r in records(rp, body, "attempt.reserved")
+             if r["task"] != "_run"]
     assert order == [("t1", 1), ("t2", 1), ("t1", 2)], order
     again = launch(rp, body, "t1")
     assert done_with(again)[0] == 0
@@ -887,7 +889,11 @@ def test_p4_work_inside_an_ignored_nested_repository_is_never_approved_as_part_o
     if cause is not None:
         failed = of_task(rp, body, "task.failed", "t1")
         assert [f["payload"]["cause"] for f in failed] == [cause], (failed, launched)
-        assert published_anywhere(rp, ih.git(first, "rev-parse", "HEAD")) == []
+        head = ih.git(first, "rev-parse", "HEAD")
+        if cause == "invalid_output":  # nothing outside the nested repository: the candidate is the base
+            assert head == allocation(rp, body, "t1")["base_oid"]
+        else:
+            assert published_anywhere(rp, head) == []
         assert not [r for r in of_task(rp, body, "task.published", "t1") if r["attempt"] == 1]
         assert (first / "src/a/vendor/lib.txt").exists()
         result = sh.cont(rp, body["run"])

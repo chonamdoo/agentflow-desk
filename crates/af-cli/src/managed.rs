@@ -32,9 +32,29 @@ const BOUNDS: Limits = Limits {
 
 #[derive(Debug)]
 pub enum Options {
-    Launch { run: String, provider: String },
-    Collect { run: String },
-    Cancel { run: String, task: Option<String> },
+    Launch {
+        run: String,
+        provider: String,
+        /// One branch of a `parallel@1` run; `None` there is the scheduler.
+        task: Option<String>,
+    },
+    Collect {
+        run: String,
+        task: Option<String>,
+    },
+    Cancel {
+        run: String,
+        task: Option<String>,
+    },
+}
+
+fn is_task_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty()
+        && b.len() <= 64
+        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
 }
 fn pairs<'a>(args: &'a [&'a str], keys: &[&str]) -> Option<Vec<(&'a str, &'a str)>> {
     if !args.len().is_multiple_of(2) {
@@ -50,16 +70,29 @@ fn pairs<'a>(args: &'a [&'a str], keys: &[&str]) -> Option<Vec<(&'a str, &'a str
     Some(out)
 }
 pub fn parse_run(args: &[&str]) -> Option<Options> {
-    if let ["--collect", "--run", run] | ["--run", run, "--collect"] = args {
-        return runsel::is_uuidv7(run).then(|| Options::Collect { run: (*run).into() });
+    if let Some(at) = args.iter().position(|a| *a == "--collect") {
+        let mut rest = args.to_vec();
+        rest.remove(at);
+        let p = pairs(&rest, &["--run", "--task"])?;
+        let run = p.iter().find(|(k, _)| *k == "--run")?.1;
+        let task = p.iter().find(|(k, _)| *k == "--task").map(|(_, v)| *v);
+        return (runsel::is_uuidv7(run) && task.is_none_or(is_task_id)).then(|| Options::Collect {
+            run: run.into(),
+            task: task.map(Into::into),
+        });
     }
-    let p = pairs(args, &["--run", "--provider"])?;
+    let p = pairs(args, &["--run", "--provider", "--task"])?;
     let get = |key| p.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
     let run = get("--run")?;
     let provider = get("--provider")?;
-    (runsel::is_uuidv7(run) && matches!(provider, "claude" | "codex")).then(|| Options::Launch {
+    let task = get("--task");
+    (runsel::is_uuidv7(run)
+        && matches!(provider, "claude" | "codex")
+        && task.is_none_or(is_task_id))
+    .then(|| Options::Launch {
         run: run.into(),
         provider: provider.into(),
+        task: task.map(Into::into),
     })
 }
 pub fn parse_cancel(args: &[&str]) -> Option<Options> {
@@ -92,6 +125,57 @@ pub fn enabled(records: &[Record]) -> bool {
     records
         .iter()
         .any(|r| matches!(&r.payload, Payload::RunCreated(c) if c.managed_worker == Some(true)))
+}
+
+/// A managed run of a graph with a `fan_out` (`parallel@1`): one managed
+/// generation per branch attempt (proposal parallel-fanout §3.2).
+pub(crate) fn parallel(records: &[Record]) -> bool {
+    enabled(records)
+        && af_core::next::fold(records).graph().is_some_and(|g| {
+            g.graph
+                .nodes
+                .iter()
+                .any(|n| n.kind == af_core::graph::Kind::FanOut)
+        })
+}
+
+/// The generation of `(task, attempt)`: its allocation record, if any.
+fn allocation_of<'a>(
+    records: &'a [Record],
+    task: &str,
+    attempt: u64,
+) -> Option<&'a ManagedAllocated> {
+    records.iter().find_map(|r| match &r.payload {
+        Payload::ManagedAllocated(a) if r.task.as_deref() == Some(task) && a.attempt == attempt => {
+            Some(a)
+        }
+        _ => None,
+    })
+}
+
+/// Branch generations launched and not yet stopped (the `max_parallel` count).
+fn running(records: &[Record]) -> usize {
+    records
+        .iter()
+        .filter(|r| {
+            matches!(&r.payload, Payload::ManagedAllocated(a)
+                if !records.iter().any(|s| s.task == r.task
+                    && matches!(&s.payload, Payload::ManagedStopped(x) if x.attempt == a.attempt)))
+        })
+        .count()
+}
+
+/// A branch generation is resolved: failed or published (`task.failed`,
+/// `task.published`) for exactly `(task, attempt)`.
+fn resolved(records: &[Record], task: &str, attempt: u64) -> bool {
+    records.iter().any(|r| {
+        r.task.as_deref() == Some(task)
+            && r.attempt == Some(attempt)
+            && matches!(
+                r.payload,
+                Payload::TaskFailed(_) | Payload::TaskPublished(_)
+            )
+    })
 }
 fn allocated(records: &[Record]) -> Option<(&str, &ManagedAllocated)> {
     records.iter().find_map(|r| match &r.payload {
@@ -302,7 +386,48 @@ fn binding(records: &[Record], invocation: &str, attempt: u64, sha: &str) -> Val
     });
     json!({"invocation": invocation, "attempt": attempt, "spec_rev": spec, "plan_rev": plan, "sha": sha})
 }
+/// A branch generation is still the one its instance waits for (proposal
+/// parallel-fanout §3.2; unit brief P1): the latest attempt *of its task*
+/// (another task's reservation never supersedes it), not cancelled, failed or
+/// published, the run not ended, and no plan or spec revision since launch.
+fn check_current_task(records: &[Record], task: &str, a: &ManagedAllocated) -> Result<(), Fail> {
+    if runsel::ended(records)
+        || cancelled(records, task, a.attempt)
+        || resolved(records, task, a.attempt)
+    {
+        return Err(unknown());
+    }
+    let latest = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::AttemptReserved(v) if v.task == task => Some(v.attempt),
+            _ => None,
+        })
+        .ok_or_else(unknown)?;
+    if latest != a.attempt {
+        return Err(unknown());
+    }
+    let launch = records
+        .iter()
+        .find(|r| matches!(&r.payload, Payload::ManagedAllocated(x) if r.task.as_deref() == Some(task) && x.attempt == a.attempt))
+        .ok_or_else(unknown)?;
+    if records.iter().any(|r| {
+        r.seq > launch.seq
+            && matches!(
+                r.payload,
+                Payload::PlanValidated(_) | Payload::SpecDeltaConfirmed(_)
+            )
+    }) {
+        return Err(unknown());
+    }
+    Ok(())
+}
+
 fn check_current(records: &[Record], task: &str, a: &ManagedAllocated) -> Result<(), Fail> {
+    if parallel(records) {
+        return check_current_task(records, task, a);
+    }
     if runsel::ended(records)
         || cancelled(records, task, a.attempt)
         || records
@@ -343,7 +468,7 @@ fn check_current(records: &[Record], task: &str, a: &ManagedAllocated) -> Result
     Ok(())
 }
 
-fn launch(cx: &Context, provider: &str) -> Outcome {
+fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     let backend = af_sandbox::probe();
     if !matches!(backend, af_sandbox::Backend::Landlock { abi } if abi >= 6) {
         return Err(fail(
@@ -353,18 +478,49 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
     let ns = namespace()?;
     let lock = cx.dir.lock().map_err(io_fail)?;
     let records = cx.read()?;
-    if allocated(&records).is_some() || runsel::ended(&records) {
+    let fan = parallel(&records);
+    if runsel::ended(&records) || (!fan && allocated(&records).is_some()) {
         return Err(fail(
             "managed generation already allocated; never re-spawn it; use --collect or status",
         ));
     }
     let state = af_core::next::fold(&records);
-    if state.decide() != af_core::Decision::Spawn {
+    // A branch launch (proposal parallel-fanout §3.2): only the attempt its
+    // instance reserved and waits for, never a launched generation again,
+    // within `policy.max_parallel` concurrent branches.
+    let spawn = match branch {
+        Some(task) if fan => {
+            let Some((inv, n)) = state.instance_spawn(task) else {
+                return Err(fail(format!(
+                    "branch {task} waits for no launch (decision {}); never re-spawn a generation; use continue or status",
+                    serde_json::to_string(&state.decide()).unwrap_or_default()
+                )));
+            };
+            let max = state
+                .policy()
+                .and_then(|p| p.limits.max_parallel)
+                .unwrap_or(1) as usize;
+            if running(&records) >= max {
+                return Err(fail(format!(
+                    "max_parallel {max} branches are running; launch {task} after one stops"
+                )));
+            }
+            Some((task.to_owned(), inv, n))
+        }
+        None if fan => {
+            return Err(fail("a parallel run launches one branch: --task <id>"));
+        }
+        _ => None,
+    };
+    if spawn.is_none() && state.decide() != af_core::Decision::Spawn {
         return Err(fail(
             "managed worker waits for trusted SPEC, a single-task plan and the work invocation; use continue",
         ));
     }
-    let inv = state.active().ok_or_else(unknown)?.id.clone();
+    let inv = match &spawn {
+        Some((_, inv, _)) => inv.clone(),
+        None => state.active().ok_or_else(unknown)?.id.clone(),
+    };
     let plan = records
         .iter()
         .rev()
@@ -381,13 +537,22 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
             _ => None,
         })
         .ok_or_else(unknown)?;
-    if plan.tasks.len() != 1 || plan.tasks[0].task_id != attempt.task {
-        return Err(fail(
-            "managed first unit requires exactly one task matching the reserved attempt",
-        ));
-    }
-    let task = attempt.task.clone();
-    let n = attempt.attempt;
+    let (task, n) = match &spawn {
+        Some((task, _, n)) => (task.clone(), *n),
+        None => {
+            if plan.tasks.len() != 1 || plan.tasks[0].task_id != attempt.task {
+                return Err(fail(
+                    "managed first unit requires exactly one task matching the reserved attempt",
+                ));
+            }
+            (attempt.task.clone(), attempt.attempt)
+        }
+    };
+    let generation: u32 = if spawn.is_some() {
+        u32::try_from(n).map_err(io_fail)?
+    } else {
+        1
+    };
     let model = records
         .iter()
         .find_map(|r| match &r.payload {
@@ -461,7 +626,7 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
     let parent = integration
         .parent()
         .ok_or_else(unknown)?
-        .join(format!("task-{}-{}-g1", cx.run, task));
+        .join(format!("task-{}-{}-g{generation}", cx.run, task));
     match fs::create_dir(&parent) {
         Ok(()) => {
             fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).map_err(io_fail)?
@@ -480,9 +645,13 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
         common: cx.w.common.clone(),
         parent: parent.clone(),
         name: "checkout".into(),
-        generation: 1,
+        generation,
         base: expected.clone(),
-        branch: format!("refs/heads/af/{}/{task}/head", cx.run),
+        branch: if spawn.is_some() {
+            format!("refs/heads/af/{}/{task}-a{n}/head", cx.run)
+        } else {
+            format!("refs/heads/af/{}/{task}/head", cx.run)
+        },
         limits: BOUNDS,
     };
     let intent = journal.begin(request).map_err(io_fail)?;
@@ -500,7 +669,7 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
     }
     let (_, _, digest) = snapshot(&parent)?;
     let a = ManagedAllocated {
-        generation: 1,
+        generation,
         invocation: inv.clone(),
         attempt: n,
         path: allocation.path.display().to_string(),
@@ -519,7 +688,11 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
     for name in ["home", "scratch"] {
         fs::create_dir(parent.join(name)).map_err(io_fail)?;
     }
-    let render = interp::render_now(&cx.dir, &cx.run, &state, &cx.root)
+    let view = match &spawn {
+        Some((task, _, _)) => state.instance_view(task).ok_or_else(unknown)?,
+        None => state.clone(),
+    };
+    let render = interp::render_now(&cx.dir, &cx.run, &view, &cx.root)
         .ok_or_else(|| fail("managed render unavailable"))?;
     let mut suffix = render.suffix.clone();
     suffix.push_str(&format!("\nManaged task checkout: {}. Commit exact work history in its private Git. Leave a schema-1 final handoff at .agent-flow-scratch/handoff.json with binding {} (replace sha with the exact final commit), objective and open_decisions: []. This first unit does not support open decisions. The handoff is a candidate, never completion evidence. No external server or host broker is supported.\n", allocation.path.display(), binding(&records, &inv, n, &expected)));
@@ -579,7 +752,7 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
             _ => None,
         })
         .ok_or_else(unknown)?;
-    let inv_path = state.active().ok_or_else(unknown)?.path.clone();
+    let inv_path = view.active().ok_or_else(unknown)?.path.clone();
     let prompt_ref = state
         .graph()
         .and_then(|g| {
@@ -613,6 +786,11 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
     let mut call = json!({"call_id": start::nonce().map_err(io_fail)?, "kind": "worker", "model_requested": model, "model_observed": null, "kit_version": VERSION, "status": "incomplete", "attempt": n, "node_invocation": inv, "started": crate::now_rfc3339(), "ended": null, "usd": null});
     if let Some(v) = reserved {
         call["reserved_usd"] = json!(v);
+    }
+    if spawn.is_some() {
+        // The durable pre-reservation under the same run lock as admission
+        // (§16.3): a concurrent branch launch reads this debit.
+        cx.append(&lock, "cost.call", call.clone(), &task, n)?;
     }
     let paths = af_sandbox::ManagedWorkerPaths {
         checkout: allocation.path.clone(),
@@ -692,8 +870,8 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
             {
                 return Err(io::Error::other("generation already launched"));
             }
-            let started = json!({"generation": 1, "invocation": inv, "attempt": n, "provider": provider, "model_requested": model, "provider_path": provider_path, "provider_version": provider_version, "provider_digest": provider_digest, "argv_digest": argv_digest, "boot_epoch": id.boot_epoch.to_string(), "namespace_dev": ns.0, "namespace_ino": ns.1, "supervisor_pid": me, "supervisor_start": start});
-            let facts = vec![
+            let started = json!({"generation": generation, "invocation": inv, "attempt": n, "provider": provider, "model_requested": model, "provider_path": provider_path, "provider_version": provider_version, "provider_digest": provider_digest, "argv_digest": argv_digest, "boot_epoch": id.boot_epoch.to_string(), "namespace_dev": ns.0, "namespace_ino": ns.1, "supervisor_pid": me, "supervisor_start": start});
+            let mut facts = vec![
                 rec("managed.started", started, &task, n),
                 rec(
                     "worker.started",
@@ -701,8 +879,10 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
                     &task,
                     n,
                 ),
-                rec("cost.call", call.clone(), &task, n),
             ];
+            if spawn.is_none() {
+                facts.push(rec("cost.call", call.clone(), &task, n));
+            }
             verify::append_held(&cx.dir, &lock, &cx.run, facts, &[])
                 .map_err(|e| io::Error::other(e.0))?;
             cx.dir.confirm_durable(&lock)?;
@@ -718,7 +898,7 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
         return Err(unknown());
     }
     let quiescent = outcome.quiescent && !outcome.unreaped && namespace()? == ns;
-    cx.append(&lock, "managed.stopped", json!({"generation": 1, "invocation": inv, "attempt": n, "quiescent": quiescent, "exit_code": outcome.exit_code, "signal": outcome.signal, "interrupted": outcome.interrupted, "timed_out": outcome.timed_out, "escaped": outcome.escaped, "output_truncated": outcome.output_truncated, "spawn_errno": outcome.spawn_errno}), &task, n)?;
+    cx.append(&lock, "managed.stopped", json!({"generation": generation, "invocation": inv, "attempt": n, "quiescent": quiescent, "exit_code": outcome.exit_code, "signal": outcome.signal, "interrupted": outcome.interrupted, "timed_out": outcome.timed_out, "escaped": outcome.escaped, "output_truncated": outcome.output_truncated, "spawn_errno": outcome.spawn_errno}), &task, n)?;
     let usage = (provider == "claude")
         .then(|| af_review::usage::claude_json(&outcome.stdout))
         .flatten();
@@ -761,7 +941,10 @@ fn launch(cx: &Context, provider: &str) -> Outcome {
     pause("stopped");
     drop(lock);
     lifecycle::observe_for_managed(&cx.run)?;
-    collect(cx)
+    match &spawn {
+        Some((task, _, _)) => collect_branch(cx, task),
+        None => collect(cx),
+    }
 }
 
 /// Only after a good stop: an explicitly absent or invalid artifact is a
@@ -1103,17 +1286,420 @@ fn collect(cx: &Context) -> Outcome {
     ))
 }
 
+/// The validated plan body's `write_scope` per task (`runs/<run>/plan/<rev>.json`
+/// under the digest its `plan.proposed` recorded): `None` when it cannot be read.
+fn plan_scopes(
+    dir: &RunDir,
+    records: &[Record],
+) -> Option<std::collections::BTreeMap<String, Vec<String>>> {
+    let at = records
+        .iter()
+        .rposition(|r| matches!(r.payload, Payload::PlanValidated(_)))?;
+    let Payload::PlanValidated(validated) = &records[at].payload else {
+        return None;
+    };
+    let digest = records[..at].iter().rev().find_map(|r| match &r.payload {
+        Payload::PlanProposed(p) => Some(p.plan_digest.clone()),
+        _ => None,
+    })?;
+    let bytes = dir
+        .read_in("plan", &format!("{}.json", validated.rev))
+        .ok()??;
+    if sha256_hex(&bytes) != digest {
+        return None;
+    }
+    let value: Value = serde_json::from_slice(&bytes).ok()?;
+    let mut out = std::collections::BTreeMap::new();
+    for task in value["tasks"].as_array()? {
+        let id = task["task_id"].as_str()?.to_owned();
+        let scope = task["write_scope"]
+            .as_array()?
+            .iter()
+            .map(|w| w.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        out.insert(id, scope);
+    }
+    Some(out)
+}
+
+/// A known branch failure after a proven stop (`task.failed{cause}`): the
+/// generation is preserved, nothing is published, the instance retries.
+fn branch_failed(
+    cx: &Context,
+    lock: &RunLock,
+    task: &str,
+    attempt: u64,
+    cause: &str,
+    message: &str,
+) -> Fail {
+    cx.append(lock, "task.failed", json!({"cause": cause}), task, attempt)
+        .err()
+        .unwrap_or_else(|| fail(format!("branch {task} attempt {attempt}: {message}; generation preserved, nothing published")))
+}
+
+/// Collect one branch generation (proposal parallel-fanout §3.2): only after
+/// the original supervisor's quiescent stop receipt. A signalled, timed-out or
+/// failed worker is `task.failed` (retry), never a candidate; a valid handoff
+/// whose base..candidate diff stays inside the task's `write_scope` (no
+/// gitlink) is published to the branch's task ref and recorded as
+/// `task.published` — a candidate, not completion. Nothing is applied to the
+/// integration workspace here: the controller integrates after the join.
+fn collect_branch(cx: &Context, task: &str) -> Outcome {
+    let lock = cx.dir.lock().map_err(io_fail)?;
+    let records = cx.read()?;
+    let n = records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::ManagedAllocated(a) if r.task.as_deref() == Some(task) => Some(a.attempt),
+            _ => None,
+        })
+        .ok_or_else(|| fail(format!("branch {task} has no launched generation")))?;
+    let a = allocation_of(&records, task, n)
+        .ok_or_else(unknown)?
+        .clone();
+    if resolved(&records, task, n) {
+        return Ok((
+            line(
+                &json!({"run": cx.run, "task": task, "attempt": n, "result": "already_collected"}),
+            ),
+            0,
+        ));
+    }
+    check_current_task(&records, task, &a)?;
+    let mine = |r: &&Record| r.task.as_deref() == Some(task) && r.attempt == Some(n);
+    let stopped = records
+        .iter()
+        .filter(mine)
+        .find_map(|r| match &r.payload {
+            Payload::ManagedStopped(s)
+                if s.generation == a.generation && s.invocation == a.invocation =>
+            {
+                Some(s.clone())
+            }
+            _ => None,
+        })
+        .ok_or_else(unknown)?;
+    // Only the original live supervisor attests quiescence; anything it did
+    // not prove stays Unknown (abort-only), never a retry or a candidate.
+    if !stopped.quiescent
+        || stopped.interrupted
+        || stopped.escaped
+        || stopped.output_truncated
+        || stopped.spawn_errno.is_some()
+    {
+        return Err(unknown());
+    }
+    let started = records
+        .iter()
+        .filter(mine)
+        .find_map(|r| match &r.payload {
+            Payload::ManagedStarted(s) => Some(s.clone()),
+            _ => None,
+        })
+        .ok_or_else(unknown)?;
+    if af_sandbox::epoch::current().map_err(io_fail)?.to_string() != started.boot_epoch
+        || namespace()? != (started.namespace_dev, started.namespace_ino)
+    {
+        return Err(unknown());
+    }
+    if records.iter().filter(mine).any(|r| matches!(&r.payload, Payload::ProviderError(p) if p.kind == af_core::taxonomy::ProviderKind::Worker)) {
+        return Err(unknown());
+    }
+    if stopped.signal.is_some() || stopped.timed_out || stopped.exit_code != Some(0) {
+        let cause = if stopped.signal.is_some() {
+            "signal"
+        } else if stopped.timed_out {
+            "timeout"
+        } else {
+            "crash"
+        };
+        return Err(branch_failed(
+            cx,
+            &lock,
+            task,
+            n,
+            cause,
+            &format!("worker stopped ({cause})"),
+        ));
+    }
+    let (intent, allocation) = matching_snapshot(&a)?;
+    let parent = allocation.path.parent().ok_or_else(unknown)?;
+    let journal = Journal::open(&parent.join(journal::MANAGED_JOURNAL)).map_err(io_fail)?;
+    let owner = journal
+        .launch_owner(&intent, &allocation)
+        .map_err(io_fail)?
+        .ok_or_else(unknown)?;
+    if owner.invocation != a.invocation
+        || owner.attempt != a.attempt
+        || owner.boot_epoch != started.boot_epoch
+        || owner.supervisor.pid != started.supervisor_pid
+        || owner.supervisor.start_time != started.supervisor_start
+    {
+        return Err(unknown());
+    }
+    let path = allocation.path.join(".agent-flow-scratch/handoff.json");
+    if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Err(branch_failed(
+            cx,
+            &lock,
+            task,
+            n,
+            "invalid_output",
+            "handoff missing after a proven stop",
+        ));
+    }
+    let bytes = bounded(&path, 16 * 1024)?;
+    if interp::handoff_shape(&bytes).is_some() {
+        return Err(branch_failed(
+            cx,
+            &lock,
+            task,
+            n,
+            "invalid_output",
+            "handoff invalid",
+        ));
+    }
+    let handoff: Value = serde_json::from_slice(&bytes).map_err(io_fail)?;
+    let Some(candidate) = handoff["binding"]["sha"].as_str().map(str::to_owned) else {
+        return Err(branch_failed(
+            cx,
+            &lock,
+            task,
+            n,
+            "invalid_output",
+            "handoff names no candidate",
+        ));
+    };
+    if handoff["final"] != true
+        || handoff["open_decisions"]
+            .as_array()
+            .is_none_or(|d| !d.is_empty())
+    {
+        return Err(branch_failed(
+            cx,
+            &lock,
+            task,
+            n,
+            "invalid_output",
+            "handoff not final or with open decisions",
+        ));
+    }
+    if let Err(reason) = interp::handoff_invalid(
+        &records,
+        &bytes,
+        &binding(&records, &a.invocation, n, &candidate),
+    ) {
+        return Err(branch_failed(
+            cx,
+            &lock,
+            task,
+            n,
+            "invalid_output",
+            &format!("handoff {reason}"),
+        ));
+    }
+    // An empty outer diff is never a candidate (unit brief P4): work that
+    // landed only in an ignored nested repository is not in it.
+    if candidate == a.base_oid {
+        return Err(branch_failed(
+            cx,
+            &lock,
+            task,
+            n,
+            "invalid_output",
+            "the candidate changes nothing",
+        ));
+    }
+    let digest = sha256_hex(&bytes);
+    let git = cx.git()?;
+    cx.dir
+        .ensure_dir(&lock, "managed-quarantine")
+        .map_err(io_fail)?;
+    let name = format!("q-{}", start::nonce().map_err(io_fail)?);
+    let quarantine = git
+        .collect_after_stop(
+            &allocation,
+            &cx.root.join("managed-quarantine"),
+            &name,
+            &candidate,
+            &candidate,
+            BOUNDS,
+        )
+        .map_err(io_fail)?;
+    if !records
+        .iter()
+        .filter(mine)
+        .any(|r| matches!(r.payload, Payload::ManagedCollected(_)))
+    {
+        cx.dir
+            .write_in(&lock, "handoff", &format!("{digest}.json"), &bytes)
+            .map_err(io_fail)?;
+        cx.append(&lock, "managed.collected", json!({"generation": a.generation, "invocation": a.invocation, "attempt": n, "candidate": candidate, "handoff_digest": digest}), task, n)?;
+    }
+    // The branch scope check (§3.2), on the quarantine's own objects through
+    // a sterile Git: every changed path inside this task's write_scope (the
+    // spec artifact is the run's, not a branch's), no gitlink (its content is
+    // not in the diff a reviewer sees), and a complete list (fail closed).
+    let sterile = Ctl {
+        path: cx.ctl.path.clone(),
+        gitconfig: PathBuf::from("/dev/null"),
+    };
+    let gitdir = format!("--git-dir={}", quarantine.path().display());
+    let raw = sterile
+        .run(
+            quarantine.path(),
+            crate::gitctl::Mode::Observe,
+            &[
+                &gitdir,
+                "diff-tree",
+                "-r",
+                "-z",
+                "--no-renames",
+                "--raw",
+                &a.base_oid,
+                &candidate,
+            ],
+        )
+        .map_err(io_fail)?;
+    if raw.0 != 0 {
+        return Err(unknown());
+    }
+    let mut changed: Vec<u8> = Vec::new();
+    let mut gitlinks: Vec<String> = Vec::new();
+    let mut fields = raw.1.split(|b| *b == 0).filter(|f| !f.is_empty());
+    while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+        let meta = String::from_utf8_lossy(meta);
+        let mut modes = meta.trim_start_matches(':').split(' ');
+        let (old, new) = (modes.next().unwrap_or(""), modes.next().unwrap_or(""));
+        if old == "160000" || new == "160000" {
+            gitlinks.push(String::from_utf8_lossy(path).into_owned());
+        }
+        changed.extend_from_slice(path);
+        changed.push(0);
+    }
+    let max = records
+        .iter()
+        .find_map(|r| match &r.payload {
+            Payload::PolicyPinned(p) => Some(p.changed_paths_max as usize),
+            _ => None,
+        })
+        .unwrap_or(10_000);
+    let paths = af_evidence::changed::changed_paths(&changed, max);
+    let scope = plan_scopes(&cx.dir, &records)
+        .and_then(|s| s.get(task).cloned())
+        .ok_or_else(|| {
+            fail("the plan body of this run cannot be read under its digest; nothing published")
+        })?;
+    let outside: Vec<&String> = paths
+        .paths
+        .iter()
+        .filter(|p| !af_evidence::glob::any(&scope, p) || gitlinks.iter().any(|g| g == *p))
+        .collect();
+    if paths.truncated || !outside.is_empty() || !gitlinks.is_empty() {
+        return Err(branch_failed(
+            cx,
+            &lock,
+            task,
+            n,
+            "write_scope",
+            &format!(
+                "{} changed path(s) outside the task's write_scope",
+                outside.len().max(1)
+            ),
+        ));
+    }
+    let tree = sterile
+        .run(
+            quarantine.path(),
+            crate::gitctl::Mode::Observe,
+            &[
+                &gitdir,
+                "rev-parse",
+                "--verify",
+                &format!("{candidate}^{{tree}}"),
+            ],
+        )
+        .map_err(io_fail)?;
+    if tree.0 != 0 {
+        return Err(unknown());
+    }
+    let tree_hash = String::from_utf8(tree.1)
+        .map_err(io_fail)?
+        .trim()
+        .to_owned();
+    let int_ref = format!("refs/heads/int-{}", cx.run);
+    let refs = git.publication_refs(&quarantine).map_err(io_fail)?;
+    match refs.task.as_deref() {
+        None => match git.publish_task(
+            &quarantine,
+            ImportGuard {
+                integration_ref: &int_ref,
+                expected_integration: &a.expected_integration,
+                task_ref: &a.task_ref,
+                expected_task: None,
+            },
+            BOUNDS,
+        ) {
+            Ok(()) => {}
+            Err(PublicationError::Unknown(_)) => {
+                let refs = git.publication_refs(&quarantine).map_err(io_fail)?;
+                if refs.task.as_deref() != Some(candidate.as_str()) {
+                    return Err(unknown());
+                }
+            }
+            Err(e) => return Err(io_fail(e)),
+        },
+        Some(found) if found == candidate => {}
+        _ => return Err(unknown()),
+    }
+    cx.append(
+        &lock,
+        "task.published",
+        json!({"generation": a.generation, "invocation": a.invocation, "attempt": n,
+               "candidate": candidate, "tree_hash": tree_hash, "base_oid": a.base_oid,
+               "task_ref": a.task_ref, "changed_paths": paths.paths,
+               "changed_paths_digest": paths.digest, "changed_paths_truncated": paths.truncated}),
+        task,
+        n,
+    )?;
+    Ok((
+        line(
+            &json!({"run": cx.run, "task": task, "attempt": n, "result": "published", "candidate": candidate,
+                     "path": a.path, "enforcement": "landlock_process_tree"}),
+        ),
+        0,
+    ))
+}
+
+/// Branch generations with a quiescent stop receipt that are neither
+/// failed nor published yet (`continue` collects them first).
+fn collectible_branches(records: &[Record]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in records {
+        if let Payload::ManagedStopped(s) = &r.payload
+            && s.quiescent
+            && let Some(task) = r.task.as_deref()
+            && !resolved(records, task, s.attempt)
+            && !out.iter().any(|t| t == task)
+        {
+            out.push(task.to_owned());
+        }
+    }
+    out
+}
+
 /// A quarantine object database plus the controller-owned integration index.
 /// No worker config or trusted-machine filter names can affect these calls.
-struct IntegrationTree<'a> {
-    ctl: &'a Ctl,
-    quarantine: &'a Path,
-    integration: &'a Path,
-    index: &'a Path,
-    objects: Option<&'a Path>,
+pub(crate) struct IntegrationTree<'a> {
+    pub(crate) ctl: &'a Ctl,
+    pub(crate) quarantine: &'a Path,
+    pub(crate) integration: &'a Path,
+    pub(crate) index: &'a Path,
+    pub(crate) objects: Option<&'a Path>,
 }
 impl IntegrationTree<'_> {
-    fn run(
+    pub(crate) fn run(
         &self,
         mode: crate::gitctl::Mode,
         args: &[&str],
@@ -1130,7 +1716,7 @@ impl IntegrationTree<'_> {
             .run_with(self.quarantine, mode, &argv, &env)
             .map_err(io_fail)
     }
-    fn clean(&self, oid: &str) -> Result<bool, Fail> {
+    pub(crate) fn clean(&self, oid: &str) -> Result<bool, Fail> {
         // Porcelain diff rechecks stale stat data but can refresh its index
         // despite GIT_OPTIONAL_LOCKS=0. Give observations a bounded private
         // copy; only the explicit read-tree checkout uses the actual index.
@@ -1332,7 +1918,11 @@ fn signal_supervisor(records: &[Record], a: &ManagedAllocated) -> Result<(), Fai
     let started = records
         .iter()
         .find_map(|r| match &r.payload {
-            Payload::ManagedStarted(s) => Some(s),
+            Payload::ManagedStarted(s)
+                if s.invocation == a.invocation && s.attempt == a.attempt =>
+            {
+                Some(s)
+            }
             _ => None,
         })
         .ok_or_else(unknown)?;
@@ -1378,7 +1968,53 @@ fn signal_supervisor(_: &[Record], _: &ManagedAllocated) -> Result<(), Fail> {
     Err(unknown())
 }
 
+/// Cancel running branch generations (one task, or all for abort): an
+/// `attempt.cancelled` and a stop request to the original supervisor only.
+fn cancel_branches(cx: &Context, requested: Option<&str>) -> Outcome {
+    let lock = cx.dir.lock().map_err(io_fail)?;
+    let records = cx.read()?;
+    if runsel::ended(&records) {
+        return Err(fail("managed run has ended; nothing signalled"));
+    }
+    let mut targets: Vec<(String, ManagedAllocated)> = Vec::new();
+    for r in &records {
+        if let Payload::ManagedAllocated(a) = &r.payload
+            && let Some(task) = r.task.as_deref()
+            && requested.is_none_or(|t| t == task)
+            && !resolved(&records, task, a.attempt)
+            && !records.iter().any(|s| {
+                s.task.as_deref() == Some(task)
+                    && matches!(&s.payload, Payload::ManagedStopped(x) if x.attempt == a.attempt)
+            })
+        {
+            targets.push((task.to_owned(), a.clone()));
+        }
+    }
+    if targets.is_empty() {
+        return Err(fail(
+            "cancel target is not a running branch of this run; nothing recorded",
+        ));
+    }
+    let mut signalled = Vec::new();
+    for (task, a) in &targets {
+        if !cancelled(&records, task, a.attempt) {
+            cx.append(&lock, "attempt.cancelled", json!({"task": task, "attempt": a.attempt, "authorized_by": crate::principal::of_run(&records).authorized_by()}), task, a.attempt)?;
+        }
+        signalled.push(signal_supervisor(&records, a).is_ok());
+    }
+    cx.dir.confirm_durable(&lock).map_err(io_fail)?;
+    Ok((
+        line(
+            &json!({"run": cx.run, "result": "cancel_requested", "signal_requested": signalled.iter().any(|s| *s), "stopped": false, "generation_preserved": true}),
+        ),
+        0,
+    ))
+}
+
 fn cancel(cx: &Context, requested: Option<&str>) -> Outcome {
+    if parallel(&cx.read()?) {
+        return cancel_branches(cx, requested);
+    }
     let lock = cx.dir.lock().map_err(io_fail)?;
     let records = cx.read()?;
     let (task, a) = allocated(&records).ok_or_else(unknown)?;
@@ -1414,27 +2050,109 @@ pub(crate) fn abort_stop(run: &str) {
 }
 
 pub(crate) fn has_collectible(records: &[Record]) -> bool {
+    if parallel(records) {
+        return !collectible_branches(records).is_empty();
+    }
     allocated(records).is_some() && !applied(records) && records.iter().any(|r| matches!(&r.payload, Payload::ManagedStopped(s) if s.quiescent && s.exit_code == Some(0) && !s.interrupted && !s.timed_out && !s.escaped && !s.output_truncated && s.spawn_errno.is_none()))
 }
 
 pub(crate) fn collect_for_continue(run: &str) -> Result<(), Fail> {
     let cx = Context::open(run)?;
+    let records = cx.read()?;
+    if parallel(&records) {
+        // A branch's failure or Unknown is its own recorded state; the run's
+        // Decision reads it, `continue` goes on.
+        for task in collectible_branches(&records) {
+            let _ = collect_branch(&cx, &task);
+        }
+        return Ok(());
+    }
     collect(&cx).map(|_| ())
+}
+
+/// The branch scheduler (`run-tasks` without `--task` on a parallel run,
+/// proposal parallel-fanout §3.2): launch every branch whose instance waits
+/// for its launch, in `task_id` order, at most `policy.max_parallel` running,
+/// each as its own `run-tasks --task` supervisor process; wait for all.
+fn schedule(cx: &Context, provider: &str) -> Outcome {
+    let records = cx.read()?;
+    let state = af_core::next::fold(&records);
+    let tasks = state.spawnable();
+    if tasks.is_empty() {
+        return Err(fail(format!(
+            "no branch waits for a launch (decision {}); use continue or status",
+            serde_json::to_string(&state.decide()).unwrap_or_default()
+        )));
+    }
+    let max = state
+        .policy()
+        .and_then(|p| p.limits.max_parallel)
+        .unwrap_or(1) as usize;
+    let room = max.saturating_sub(running(&records));
+    let exe = std::env::current_exe().map_err(io_fail)?;
+    let mut children = Vec::new();
+    for task in tasks.iter().take(room) {
+        let child = std::process::Command::new(&exe)
+            .args([
+                "run-tasks",
+                "--run",
+                &cx.run,
+                "--provider",
+                provider,
+                "--task",
+                task,
+            ])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .map_err(io_fail)?;
+        children.push(child);
+    }
+    let mut out = String::new();
+    let mut code = 0u8;
+    for child in children {
+        let done = child.wait_with_output().map_err(io_fail)?;
+        out.push_str(&String::from_utf8_lossy(&done.stdout));
+        if !done.status.success() {
+            code = 2;
+        }
+    }
+    Ok((out, code))
 }
 
 pub fn run(opts: &Options) -> Outcome {
     let run = match opts {
-        Options::Launch { run, .. } | Options::Collect { run } | Options::Cancel { run, .. } => run,
+        Options::Launch { run, .. }
+        | Options::Collect { run, .. }
+        | Options::Cancel { run, .. } => run,
     };
     let cx = Context::open(run)?;
     match opts {
         Options::Cancel { task, .. } => cancel(&cx, task.as_deref()),
-        Options::Launch { provider, .. } => {
+        Options::Launch { provider, task, .. } => {
             lifecycle::observe_for_managed(run)?;
-            launch(&cx, provider)
+            if task.is_none() && parallel(&cx.read()?) {
+                return schedule(&cx, provider);
+            }
+            launch(&cx, provider, task.as_deref())
         }
-        Options::Collect { .. } => {
+        Options::Collect { task, .. } => {
             lifecycle::observe_for_managed(run)?;
+            let records = cx.read()?;
+            if parallel(&records) {
+                let tasks = match task {
+                    Some(t) => vec![t.clone()],
+                    None => collectible_branches(&records),
+                };
+                let Some((last, rest)) = tasks.split_last() else {
+                    return Err(unknown());
+                };
+                for t in rest {
+                    let _ = collect_branch(&cx, t);
+                }
+                return collect_branch(&cx, last);
+            }
             collect(&cx)
         }
     }

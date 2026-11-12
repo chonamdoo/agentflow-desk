@@ -47,6 +47,9 @@ pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--route
 pub const RENDER_FORMAT: &str = af_core::render::RENDER_FORMAT;
 const LOADER_FORMAT: &str = af_core::graph::LOADER_FORMAT;
 const TASK: &str = "t1";
+/// The session attempt's task id of a run whose graph fans out (proposal
+/// parallel-fanout §3.2, unit brief P1).
+const SESSION_TASK_PARALLEL: &str = "_run";
 
 #[derive(Debug, Default)]
 pub struct Options {
@@ -449,8 +452,40 @@ pub(crate) fn kit_compositions() -> BTreeMap<String, Vec<u64>> {
     out
 }
 
+/// Opt-in candidate graphs (proposal parallel-fanout §8): started only by an
+/// explicit `--composition <id>@<v>`, never listed in the kit composition
+/// list or the routing table, never a team pin or a default.
+pub(crate) const OPT_IN: &[(&str, u64)] = &[("parallel", 1)];
+
+pub(crate) fn opt_in(id: &str, version: u64) -> bool {
+    OPT_IN.contains(&(id, version))
+}
+
 pub(crate) fn composition(opts: &Options, decls: &Decls) -> R<Composition> {
     let kit = kit_compositions();
+    if let Some(wanted) = &opts.composition {
+        let (id, version) = match wanted.split_once('@') {
+            Some((id, v)) => (id, v.parse::<u64>().ok()),
+            None => (wanted.as_str(), None),
+        };
+        if let Some((id, version)) = OPT_IN
+            .iter()
+            .find(|(i, v)| *i == id && version.is_none_or(|w| w == *v))
+            && !kit.contains_key(*id)
+        {
+            let bytes = af_install::asset_bytes(&format!(
+                "{}/{version}.yaml",
+                crate::compose::asset_dir(id)
+            ))
+            .expect("embedded opt-in asset");
+            return Ok(Composition {
+                id: (*id).to_owned(),
+                version: *version,
+                bytes,
+                selected_by: "explicit",
+            });
+        }
+    }
     let team_pin = decls
         .team
         .as_ref()
@@ -2935,6 +2970,17 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         return Err(route_refusal(crate::routing::without_composition(route)));
     }
     let mut comp = composition(opts, &decls)?;
+    // A fan-out branch is a managed worker only (proposal parallel-fanout §8):
+    // no host session ever owns a branch.
+    if opt_in(&comp.id, comp.version) && !opts.managed {
+        return Err(refuse(
+            "managed_required",
+            format!(
+                "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
+                comp.id, comp.version
+            ),
+        ));
+    }
     if let Some(route) = &route {
         let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
         crate::routing::bind(
@@ -3277,6 +3323,18 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     }
     let loaded = crate::compose::load(&comp.id, comp.version, comp.bytes, &limits)
         .map_err(|e| refuse("bundle_invalid", e))?;
+    // `policy.max_parallel` (proposal parallel-fanout §3.5): pinned for a
+    // graph with a fan_out only (first unit 2); every other pin is unchanged.
+    let fans_out = loaded
+        .expanded
+        .graph
+        .nodes
+        .iter()
+        .any(|n| n.kind == af_core::graph::Kind::FanOut);
+    if fans_out {
+        limits.max_parallel = Some(2);
+        policy_pinned["max_parallel"] = json!(2);
+    }
     index_overlay(ctx, &mut overlay, &loaded);
     banners.extend(overlay.banners.iter().cloned());
     // 1a dispatches the kit generalist angle only (§32 PR 12): an attach to a
@@ -3643,18 +3701,27 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         None,
         None,
     ));
+    // The run-level session's attempt. In a graph with a fan_out its task id
+    // is one no plan task can take (task ids are `[a-z0-9-]`): branch attempts
+    // are reserved per plan task and never supersede the session's (unit
+    // brief P1).
+    let session_task = if fans_out {
+        SESSION_TASK_PARALLEL
+    } else {
+        TASK
+    };
     records.push(record(
         "attempt.reserved",
-        json!({"task": TASK, "attempt": 1, "nonce": nonce, "cause": "initial"}),
+        json!({"task": session_task, "attempt": 1, "nonce": nonce, "cause": "initial"}),
         actor.clone(),
-        Some(TASK),
+        Some(session_task),
         Some(1),
     ));
     records.push(record(
         "cost.call",
         host_cost_call(1),
         actor,
-        Some(TASK),
+        Some(session_task),
         Some(1),
     ));
     let genesis = seal_all(&run, records.clone()).map_err(|why| {

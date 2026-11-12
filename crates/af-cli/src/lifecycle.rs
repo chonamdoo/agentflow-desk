@@ -1310,6 +1310,86 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         crate::interp::advance(&mut wr, &dir, &root, &run)?
     };
     decision = decide(&wr.records);
+    // A fan-out (proposal parallel-fanout §3.2·§3.3): each branch's task
+    // verify, one at a time under the run's verify lock, then — after the
+    // join — the controller integration in `task_id` order.
+    if !(opts.take_over || approval_refused || opts.observe_only)
+        && crate::managed::parallel(&wr.records)
+    {
+        let mut ran_jobs: Vec<(String, u64, String)> = Vec::new();
+        for _ in 0..16 {
+            let reevaluate = matches!(
+                &decision,
+                Decision::Verify { .. }
+                    | Decision::Blocked(
+                        Blocked::GateUnavailable
+                            | Blocked::VerifyInvalid
+                            | Blocked::RepoMetadataTampered
+                    )
+            ) || matches!(&decision, Decision::Blocked(Blocked::GraphDeclared { node, key })
+                if key == "error" && af_core::graph::instance_path(node).is_some());
+            let job = af_core::next::task_verify_job(&wr.records)
+                .filter(|_| reevaluate)
+                .filter(|(t, a, s, _)| !ran_jobs.contains(&(t.clone(), *a, s.clone())));
+            if let Some((task, attempt, sha, stacks)) = job {
+                let (Some(ctl), Some(Installed::Present(record))) =
+                    (ctl.as_ref(), af_install::self_installation())
+                else {
+                    observed.insert("task_verify".into(), json!("control_unavailable"));
+                    break;
+                };
+                wr.release();
+                let mut protect: Vec<PathBuf> = std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .into_iter()
+                    .collect();
+                protect.push(w.leader.clone());
+                if let Some((_, path, _, _)) = &ws {
+                    protect.push(path.clone());
+                }
+                let cx = verify::Context {
+                    dir: &dir,
+                    run: &run,
+                    leader: &w.leader,
+                    common: &w.common,
+                    ctl,
+                    record: &record,
+                    protect,
+                };
+                let ran = verify::task(&cx, &task, attempt, &sha, &stacks);
+                wr.acquire()?;
+                let ran = ran?;
+                wr.appended.extend(&ran.appended);
+                observed.insert("task_verify".into(), json!("ran"));
+                ran_jobs.push((task, attempt, sha));
+            } else if decision == Decision::Merge {
+                let (Some(ctl), Some((_, path, true, _))) = (ctl.as_ref(), ws.as_ref()) else {
+                    observed.insert("integrate".into(), json!("control_unavailable"));
+                    break;
+                };
+                let ran = crate::integrate::run(&crate::integrate::Cx {
+                    ctl,
+                    common: &w.common,
+                    root: &root,
+                    dir: &dir,
+                    lock: wr.lock(),
+                    run: &run,
+                    ws: path,
+                })?;
+                wr.appended.extend(&ran.appended);
+                wr.reload()?;
+                observed.insert("integrate".into(), json!(ran.outcome));
+                if ran.outcome == "int_moved" {
+                    break;
+                }
+            } else {
+                break;
+            }
+            let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
+            driven.edges += more.edges;
+            decision = decide(&wr.records);
+        }
+    }
     // The controller findings probe (proposal figure-out-graph §3.1): the
     // wait at a `findings` invocation without a bound `evidence.findings` —
     // judge the latest tree and the report blob at it, record one, advance.
@@ -1591,10 +1671,12 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             Decision::Blocked(b) => b.clone(),
             _ => unreachable!("blocked"),
         };
+        // A branch's block names its task (proposal parallel-fanout §3.7).
+        let task = af_core::next::fold(&wr.records).blocked_task();
         wr.push(rec(
             "run.blocked",
             serde_json::to_value(&blocked).expect("serialises"),
-            None,
+            task.as_deref(),
             None,
         ))?;
     }

@@ -161,6 +161,50 @@ pub fn latest_attempt(records: &[Record]) -> Latest {
         })
 }
 
+/// The task of the `attempt.reserved` whose nonce a binding names.
+pub fn task_of(records: &[Record], nonce_digest: &str) -> Option<String> {
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a)
+            if af_core::ledger::sha256_hex(a.nonce.as_bytes()) == nonce_digest =>
+        {
+            Some(a.task.clone())
+        }
+        _ => None,
+    })
+}
+
+/// The latest `attempt.reserved` of one task.
+pub fn latest_of_task(records: &[Record], task: &str) -> Latest {
+    records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::AttemptReserved(a) if a.task == task => Some(Latest {
+                attempt: a.attempt,
+                nonce_digest: af_core::ledger::sha256_hex(a.nonce.as_bytes()),
+                takeover: a.cause == AttemptCause::Takeover,
+            }),
+            _ => None,
+        })
+        .unwrap_or(Latest {
+            attempt: 0,
+            nonce_digest: String::new(),
+            takeover: false,
+        })
+}
+
+/// The latest attempt of the binding's own task (unit brief P1, A-8·C-7·
+/// G-1): attempts are reserved per task, so a reservation for another task
+/// never supersedes this binding; only a newer attempt of its task does. A
+/// binding whose nonce names no reservation is judged against the run's
+/// latest (it is then never live).
+pub fn latest_for(records: &[Record], binding: &Binding) -> Latest {
+    match task_of(records, &binding.nonce_digest) {
+        Some(task) => latest_of_task(records, &task),
+        None => latest_attempt(records),
+    }
+}
+
 /// The attempt reserved before the latest one, if any.
 pub fn previous_attempt(records: &[Record]) -> Option<u64> {
     records
@@ -255,7 +299,7 @@ pub fn not_live(
     if ended(records) {
         return Some(format!("run {} has ended", binding.run));
     }
-    let latest = latest_attempt(records);
+    let latest = latest_for(records, binding);
     if latest.attempt != binding.attempt || latest.nonce_digest != binding.nonce_digest {
         return Some(format!(
             "attempt {} of run {} is no longer the latest (now {})",

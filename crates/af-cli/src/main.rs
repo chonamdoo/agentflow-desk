@@ -41,6 +41,7 @@ mod gitctl;
 mod gradle;
 mod hook;
 mod host;
+mod integrate;
 mod interp;
 mod journal;
 mod leader_ff;

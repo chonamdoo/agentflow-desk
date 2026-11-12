@@ -113,6 +113,10 @@ pub enum Blocked {
     DecisionCap,
     ExecUnavailable,
     CiRepairCap,
+    /// Proposal parallel-fanout §3.7: during fan_out or integrate the
+    /// integration workspace is not at the HEAD the controller recorded
+    /// (re-evaluated: the user's own git action brings it back).
+    IntMoved,
 }
 
 /// Every `wait.on` name, in declaration order (§6, §35: the recovery
@@ -160,6 +164,7 @@ pub const BLOCKED_REASONS: &[&str] = &[
     "decision_cap",
     "exec_unavailable",
     "ci_repair_cap",
+    "int_moved",
 ];
 
 impl Decision {

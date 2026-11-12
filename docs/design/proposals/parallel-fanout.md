@@ -217,3 +217,18 @@ fake provider(정해진 commit을 만드는 스크립트 worker)와 fixture revi
 6. 가지별 USD 분할 상한을 둘지(첫 단위 없음, run allowance + 호출당 reservation만).
 7. task verify 직렬화 유지 / profile `resources` 선언 뒤 병렬화.
 8. P2 보수 규칙의 거짓 양성(실제로 안 겹치는 plan의 거부)을 받아들이는가.
+
+## 10. 첫 단위 구현 기록 (2026-11-12, 후보·opt-in)
+§9는 문서 추천대로 정했다(`max_tasks: 2`·`max_parallel: 2`, `depends_on` 거부, 통합 red → `@blocked`, task review 없음, 가지별 USD 분할 없음, task verify 직렬, P2 보수 규칙의 거짓 양성 수용). 구현이 §3–§6과 다르거나 §3–§6이 정하지 않은 점은 다음이다.
+- **opt-in**: 자산은 `assets/compositions/opt-in/parallel/1.yaml`·`opt-in/task-verify/1.yaml`·`opt-in/parallel/prompts/task.md`다. kit composition 목록(`available`)·라우팅 표(`routing.yaml`, 평가 corpus용으로 동결)에 없고 팀 pin·기본값이 될 수 없다. `af start --composition parallel@1 --managed`로만 시작하며 `--managed`가 없으면 `managed_required`로 거부한다. 라우팅 표 항목을 더하는 것은 별도 기록된 결정이다.
+- **인스턴스**: task 인스턴스의 invocation 경로는 `fan_out[<task>]/<node>`이고 `node.entered{scope: task, task, cause: instance|retry}`·`edge.taken`(envelope `task`)으로 기록한다. 인스턴스 invocation은 run의 active invocation이 되지 않는다(fan_out 동안 run의 active는 `fan_out`). invocation id·fuel은 run·인스턴스 invocation을 함께 센다(fan_out 없는 그래프는 그대로).
+- **세션 attempt(P1)**: fan_out이 있는 그래프에서 `start`가 예약하는 run 수준 세션 attempt의 task id는 plan task id가 될 수 없는 `_run`이다. binding의 생존은 그 binding nonce가 가리키는 task의 최신 attempt로 판정한다(`binding::latest_for`; hook의 비교 5곳도 같다). 다른 task의 예약은 binding을 죽이지 않는다. fan_out 중 host 세션의 새 bind는 다루지 않는다.
+- **게시 사실**: 수거한 가지 후보는 새 기록 `task.published{generation, invocation, attempt, candidate, tree_hash, base_oid, task_ref, changed_paths…}`다(후보이지 완료가 아니다). task ref는 attempt마다 `refs/heads/af/<run>/<task>-a<n>/head`다. 범위 밖 경로·**gitlink**(중첩 저장소 내용은 reviewer diff에 없다)·잘린 경로 목록은 `task.failed{cause: write_scope}`, 후보가 base와 같으면(바깥 diff 없음) `task.failed{cause: invalid_output}`, 둘 다 미게시·generation 보존이다.
+- **가지 worker 사망**: 원래 supervisor의 quiescent stop receipt가 있고 signal·timeout·0 아닌 종료면 `task.failed{signal|timeout|crash}` → retry(새 attempt·generation). stop receipt 없음·비quiescent·escaped·취소는 그 가지의 Unknown(abort-only `managed_unknown`). 단일 managed 경로(task 1·child 1)는 바뀌지 않았다.
+- **rework·retry 기반**: rework round와 retry의 새 generation은 그 시점의 int HEAD에서 시작한다(앞 후보 위가 아니다). round는 인스턴스 collector(`fan_out[<task>]/work`)로 세고(P8), retry는 그 plan rev에서 그 task의 `cause: retry` 예약 수로 `max_attempts`에 건다.
+- **task verify**: 후보 `(sha, tree_hash)`의 receipt(envelope `task`)만 본다. task verify receipt는 같은 내용이면 재사용될 수 있다(통합 verify만 캐시가 없다, §3.3). pin된 stack이 없으면 `gate_unavailable`이다(receipt 없는 evidenced 0). run 수준 verify lock(`runs/<run>/task-verify.lock`)으로 한 번에 하나다.
+- **통합**: 후보의 base가 현재 int HEAD면 FF(첫 가지 FF의 일반화), 아니면 제어기 merge(무균 bare view·빈 config에서 `merge-tree --write-tree`·`commit-tree`, 작성자 `agent-flow`, 메시지 `af integrate <run> <task>`, 시각은 실행 시각). 순서는 ledger 먼저: `integration.merged{sha}` 기록 → int ref CAS(`update-ref <new> <expected>`) → 이전 tree에서만 checkout. 재개는 기록된 merge의 미이동 ref를 완료하고 이동된 ref를 채택하며 다시 merge하지 않는다. 그 밖의 int 상태는 `int_moved`다. 충돌 경로(`integration.conflict`)는 P2·범위 검사가 맞으면 생길 수 없어 e2e guard는 실패 전용 seam `AF_TEST_INTEGRATE_CONFLICT=<task>`로 주입한다(§6 F7의 "fixture ledger 주입"은 af-core 단위 시험).
+- **P2 (a)·(b)**: 리터럴 접두는 첫 글롭 문자(`*`·`?`·`[`)가 있는 segment 앞까지의 segment열이고 (b)는 한쪽이 다른 쪽의 접두일 때다. 이 정의에서 (a)는 (b)에 포함된다(두 패턴에 맞는 경로가 있으면 두 리터럴 접두가 그 경로의 앞부분이다). 둘 다 구현했다.
+- **상한의 task**: 가지가 막은 `run.blocked`(`attempt_cap`·`rework_cap`·`graph_declared{fan_out[<task>]/verify, error}` 등)는 envelope `task`에 그 task를 단다. payload 형태는 바꾸지 않았다.
+- **`policy.max_parallel`**: fan_out이 있는 그래프에서만 pin(2)한다. launcher 쪽 admission이고 `next()`의 입력이 아니다. `af run-tasks --run <id> --provider <p>`(--task 없음)는 기다리는 가지를 `task_id` 순으로 각자의 `run-tasks --task` supervisor 프로세스로 띄운다.
+- **`int_moved`**: 재평가형(출구 `git`, `continue`). 설계 §6 열거가 34가 된다.

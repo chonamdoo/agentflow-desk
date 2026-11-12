@@ -1,0 +1,621 @@
+//! Controller integration of joined branches (proposal parallel-fanout §3.3).
+//!
+//! After the join, `continue` integrates the evidenced branch candidates into
+//! the run's integration branch one at a time, in `task_id` order — never in
+//! completion order. A candidate based on the current integration head
+//! fast-forwards it; any other is merged by the controller (`--no-ff`
+//! semantics: a merge commit with the head and the candidate as parents,
+//! message `af integrate <run> <task>`, the controller's fixed identity).
+//!
+//! Every merge runs in a fresh sterile view: a bare repository with an empty
+//! configuration whose object store is the controller's, under an empty
+//! global configuration — no hooks, no rerere, no user merge driver or
+//! filter, attributes are data. A conflict is `integration.conflict{paths}`
+//! for that branch (its retry), never resolved by preferring either side.
+//!
+//! Each step is ledger-first and CAS-guarded: `integration.merged{sha}` is
+//! recorded before the integration ref moves, the ref moves only from the
+//! head the ledger expects (`update-ref <ref> <new> <expected>`), and the
+//! workspace is checked out only from exactly the previous tree. A
+//! controller killed between any two of these resumes from what the ledger
+//! and the ref say — a recorded merge whose ref did not move is completed, a
+//! moved ref is adopted, never merged again; anything else is `int_moved`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use af_core::next::IntegrateJob;
+use af_core::record::Payload;
+use serde_json::{Value, json};
+
+use crate::gitctl::{Ctl, Mode};
+use crate::managed::IntegrationTree;
+use crate::store::{RunDir, RunLock};
+use crate::{start, verify};
+
+type Fail = (String, u8);
+
+fn fail(message: impl Into<String>) -> Fail {
+    (message.into(), 2)
+}
+
+/// The result of one integration step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The new integration head (the candidate itself for a fast-forward).
+    Merged(String),
+    /// The conflicted paths (sorted, unique).
+    Conflict(Vec<String>),
+}
+
+/// A sterile Git view over the controller's object store.
+pub(crate) struct View {
+    ctl: Ctl,
+    pub(crate) dir: PathBuf,
+    pub(crate) objects: PathBuf,
+}
+
+impl View {
+    /// A fresh bare view at `dir` (which must not exist) over `objects`.
+    pub(crate) fn create(git: &Path, dir: PathBuf, objects: PathBuf) -> Result<View, String> {
+        let ctl = Ctl {
+            path: git.to_path_buf(),
+            gitconfig: PathBuf::from("/dev/null"),
+        };
+        let parent = dir.parent().ok_or("view without a parent")?;
+        let target = dir.to_str().ok_or("view path is not UTF-8")?;
+        let (rc, _, err) = ctl
+            .run(
+                parent,
+                Mode::Mutate,
+                &[
+                    "init",
+                    "--bare",
+                    "--template=",
+                    "--object-format=sha1",
+                    target,
+                ],
+            )
+            .map_err(|e| e.to_string())?;
+        if rc != 0 {
+            return Err(format!("git init: {}", String::from_utf8_lossy(&err)));
+        }
+        Ok(View { ctl, dir, objects })
+    }
+
+    fn run(&self, args: &[&str]) -> Result<(i32, Vec<u8>, Vec<u8>), String> {
+        let gitdir = format!("--git-dir={}", self.dir.display());
+        let mut argv = vec![gitdir.as_str()];
+        argv.extend_from_slice(args);
+        self.ctl
+            .run_with(
+                &self.dir,
+                Mode::Mutate,
+                &argv,
+                &[("GIT_OBJECT_DIRECTORY", self.objects.as_path())],
+            )
+            .map_err(|e| e.to_string())
+    }
+
+    fn one(&self, args: &[&str]) -> Result<String, String> {
+        let (rc, out, err) = self.run(args)?;
+        if rc != 0 {
+            return Err(format!(
+                "git {}: {}",
+                args.first().copied().unwrap_or(""),
+                String::from_utf8_lossy(&err).trim()
+            ));
+        }
+        Ok(String::from_utf8_lossy(&out).trim().to_owned())
+    }
+
+    /// The tree of a commit.
+    #[cfg(test)]
+    pub(crate) fn tree_of(&self, commit: &str) -> Result<String, String> {
+        self.one(&["rev-parse", "--verify", &format!("{commit}^{{tree}}")])
+    }
+
+    /// One integration step of `candidate` (based on `base`) onto `head`.
+    pub(crate) fn step(
+        &self,
+        head: &str,
+        candidate: &str,
+        base: &str,
+        message: &str,
+    ) -> Result<Step, String> {
+        // Based on the current head: the candidate is the head's descendant.
+        if base == head {
+            return Ok(Step::Merged(candidate.to_owned()));
+        }
+        let (rc, out, err) = self.run(&[
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            "--name-only",
+            "-z",
+            head,
+            candidate,
+        ])?;
+        let mut fields = out.split(|b| *b == 0).filter(|f| !f.is_empty());
+        let tree = fields
+            .next()
+            .map(|t| String::from_utf8_lossy(t).trim().to_owned())
+            .unwrap_or_default();
+        match rc {
+            0 => {
+                let commit = self.one(&[
+                    "commit-tree",
+                    &tree,
+                    "-p",
+                    head,
+                    "-p",
+                    candidate,
+                    "-m",
+                    message,
+                ])?;
+                Ok(Step::Merged(commit))
+            }
+            1 => {
+                let mut paths: Vec<String> = fields
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect();
+                paths.sort();
+                paths.dedup();
+                Ok(Step::Conflict(paths))
+            }
+            _ => Err(format!(
+                "git merge-tree: {}",
+                String::from_utf8_lossy(&err).trim()
+            )),
+        }
+    }
+}
+
+/// The integration of a set of evidenced candidates `(task, candidate,
+/// base)` onto `head`, whatever order they are given in: `task_id` order,
+/// each step as [`View::step`], stopping at the first conflict. Returns the
+/// final head and the conflict `(task, paths)`, if any (the F4 property).
+/// A conflict of an integration: `(task, paths)`.
+#[cfg(test)]
+type Conflicted = (String, Vec<String>);
+
+#[cfg(test)]
+pub(crate) fn merge_all(
+    view: &View,
+    head: &str,
+    items: &[(String, String, String)],
+    run: &str,
+) -> Result<(String, Option<Conflicted>), String> {
+    let mut ordered: Vec<&(String, String, String)> = items.iter().collect();
+    ordered.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut head = head.to_owned();
+    for (task, candidate, base) in ordered {
+        match view.step(
+            &head,
+            candidate,
+            base,
+            &format!("af integrate {run} {task}"),
+        )? {
+            Step::Merged(next) => head = next,
+            Step::Conflict(paths) => return Ok((head, Some((task.clone(), paths)))),
+        }
+    }
+    Ok((head, None))
+}
+
+/// Fail-only deterministic crash cut of an integration step
+/// (`AF_TEST_INTEGRATE_PAUSE=<recorded|moved>:<task>`); it grants nothing.
+fn pause(stage: &str, task: &str) {
+    if std::env::var("AF_TEST_INTEGRATE_PAUSE").ok().as_deref() == Some(&format!("{stage}:{task}"))
+    {
+        let _ =
+            rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::STOP);
+    }
+}
+
+/// Fail-only fault seam (`AF_TEST_INTEGRATE_CONFLICT=<task>`): that branch's
+/// step is recorded as a conflict and nothing is merged. With P2 and the
+/// branch scope check a real text conflict cannot arise (proposal §3.3).
+fn injected_conflict(task: &str) -> bool {
+    std::env::var("AF_TEST_INTEGRATE_CONFLICT").ok().as_deref() == Some(task)
+}
+
+/// What one integration job did.
+pub(crate) struct Ran {
+    pub appended: Vec<u64>,
+    pub outcome: &'static str,
+}
+
+/// What the runner needs of the run (the caller holds the run lock).
+pub(crate) struct Cx<'a> {
+    pub ctl: &'a Ctl,
+    pub common: &'a Path,
+    pub root: &'a Path,
+    pub dir: &'a RunDir,
+    pub lock: &'a RunLock,
+    pub run: &'a str,
+    pub ws: &'a Path,
+}
+
+fn record(
+    kind: &str,
+    payload: Value,
+    task: Option<&str>,
+    attempt: Option<u64>,
+) -> serde_json::Map<String, Value> {
+    start::record(kind, payload, start::controller_actor(), task, attempt)
+}
+
+/// Record the int ws tree now (`evidence.tree`, when it is new).
+fn observe(cx: &Cx<'_>) -> Result<Vec<u64>, Fail> {
+    let records = verify::read_locked(cx.dir, cx.run)?;
+    match crate::managed::observe_tree(cx.ctl, cx.dir, cx.lock, cx.root, cx.ws, &records)
+        .map_err(|e| fail(format!("integration: {e}")))?
+    {
+        Some(evidence) if verify::tree_is_new(&records, &evidence) => verify::append_held(
+            cx.dir,
+            cx.lock,
+            cx.run,
+            vec![record("evidence.tree", evidence, None, None)],
+            &[],
+        ),
+        _ => Ok(Vec::new()),
+    }
+}
+
+/// Carry out the integration the ledger asks for, step by step, until every
+/// joined branch is merged, a branch conflicts, or the integration branch is
+/// not where the ledger says (`int_moved` — nothing is overwritten).
+pub(crate) fn run(cx: &Cx<'_>) -> Result<Ran, Fail> {
+    let mut appended = Vec::new();
+    let io = |e: String| fail(format!("integration: {e}"));
+    let records = verify::read_locked(cx.dir, cx.run)?;
+    let identity = records
+        .iter()
+        .find_map(|r| match &r.payload {
+            Payload::WsAllocated(w) if w.kind == af_core::record::WsKind::Integration => {
+                w.identity.clone()
+            }
+            _ => None,
+        })
+        .ok_or_else(|| fail("integration workspace identity unrecorded"))?;
+    let entry = cx.common.join("worktrees").join(&identity.entry);
+    let meta = fs::symlink_metadata(&entry).map_err(|e| io(e.to_string()))?;
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_dir() || meta.dev() != identity.dev || meta.ino() != identity.ino {
+            return Ok(Ran {
+                appended,
+                outcome: "int_moved",
+            });
+        }
+    }
+    cx.dir
+        .ensure_dir(cx.lock, "integrate")
+        .map_err(|e| io(e.to_string()))?;
+    let name = format!("v-{}", start::nonce().map_err(|e| io(e.to_string()))?);
+    let view = View::create(
+        &cx.ctl.path,
+        cx.root.join("integrate").join(name),
+        cx.common.join("objects"),
+    )
+    .map_err(io)?;
+    let index = entry.join("index");
+    let tree = IntegrationTree {
+        ctl: &view.ctl,
+        quarantine: &view.dir,
+        integration: cx.ws,
+        index: &index,
+        objects: Some(&view.objects),
+    };
+    let int_ref = format!("refs/heads/int-{}", cx.run);
+    let head_now = || -> Result<String, Fail> {
+        let out = cx
+            .ctl
+            .observe(
+                cx.common,
+                &["--git-dir=.", "rev-parse", "--verify", &int_ref],
+            )
+            .map_err(|e| io(e.to_string()))?;
+        Ok(String::from_utf8_lossy(&out).trim().to_owned())
+    };
+    // Compare-and-swap on the integration ref: from exactly `old` only.
+    let cas = |new: &str, old: &str| -> Result<bool, Fail> {
+        let (rc, _, _) = cx
+            .ctl
+            .run(
+                cx.common,
+                Mode::Mutate,
+                &[
+                    "--git-dir=.",
+                    "update-ref",
+                    "--no-deref",
+                    &int_ref,
+                    new,
+                    old,
+                ],
+            )
+            .map_err(|e| io(e.to_string()))?;
+        Ok(rc == 0)
+    };
+    // Check out `new` over exactly the tree of `old` (never over user bytes).
+    let materialize = |old: &str, new: &str| -> Result<bool, Fail> {
+        if tree.clean(new)? {
+            return Ok(true);
+        }
+        if !tree.clean(old)? {
+            return Ok(false);
+        }
+        let (rc, _, _) = tree.run(Mode::Mutate, &["read-tree", "-m", "-u", old, new])?;
+        Ok(rc == 0 && tree.clean(new)?)
+    };
+    for _ in 0..64 {
+        let records = verify::read_locked(cx.dir, cx.run)?;
+        let Some(IntegrateJob { chain, next }) = af_core::next::integrate_job(&records) else {
+            break;
+        };
+        let Some(expected) = chain.last().cloned() else {
+            return Err(fail("integration base unrecorded"));
+        };
+        let previous = chain.len().checked_sub(2).map(|i| chain[i].clone());
+        let head = head_now()?;
+        // Bring the int ws to the head the ledger records: a recorded merge
+        // whose ref did not move yet is completed from exactly the previous
+        // head; a moved ref is adopted; anything else is not ours.
+        if head != expected {
+            match &previous {
+                Some(prev) if head == *prev && cas(&expected, prev)? => {}
+                _ => {
+                    return Ok(Ran {
+                        appended,
+                        outcome: "int_moved",
+                    });
+                }
+            }
+        }
+        let from = previous.clone().unwrap_or_else(|| expected.clone());
+        if !materialize(&from, &expected)? {
+            return Ok(Ran {
+                appended,
+                outcome: "int_moved",
+            });
+        }
+        let Some((task, attempt, candidate, base)) = next else {
+            // Every branch merged: the integration tree for verify_run.
+            appended.extend(observe(cx)?);
+            return Ok(Ran {
+                appended,
+                outcome: "merged",
+            });
+        };
+        let step = if injected_conflict(&task) {
+            Step::Conflict(Vec::new())
+        } else {
+            view.step(
+                &expected,
+                &candidate,
+                &base,
+                &format!("af integrate {} {task}", cx.run),
+            )
+            .map_err(io)?
+        };
+        match step {
+            Step::Conflict(paths) => {
+                appended.extend(verify::append_held(
+                    cx.dir,
+                    cx.lock,
+                    cx.run,
+                    vec![record(
+                        "integration.conflict",
+                        json!({"paths": paths}),
+                        Some(&task),
+                        Some(attempt),
+                    )],
+                    &[],
+                )?);
+                // The branches merged so far are the int HEAD the retry
+                // starts from: observed now, so the fan_out reads it.
+                appended.extend(observe(cx)?);
+                return Ok(Ran {
+                    appended,
+                    outcome: "conflict",
+                });
+            }
+            Step::Merged(new) => {
+                appended.extend(verify::append_held(
+                    cx.dir,
+                    cx.lock,
+                    cx.run,
+                    vec![record(
+                        "integration.merged",
+                        json!({"sha": new}),
+                        Some(&task),
+                        Some(attempt),
+                    )],
+                    &[],
+                )?);
+                pause("recorded", &task);
+                if !cas(&new, &expected)? {
+                    return Ok(Ran {
+                        appended,
+                        outcome: "int_moved",
+                    });
+                }
+                pause("moved", &task);
+                if !materialize(&expected, &new)? {
+                    return Ok(Ran {
+                        appended,
+                        outcome: "int_moved",
+                    });
+                }
+            }
+        }
+    }
+    Ok(Ran {
+        appended,
+        outcome: "merged",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    //! F4 (proposal parallel-fanout §6): merge order is a property of the
+    //! controller, not of completion order — every permutation of up to four
+    //! disjoint branches integrates to the same tree, and a conflict fixture
+    //! conflicts on the same task with the same paths in every permutation.
+    use super::*;
+    use std::process::Command;
+
+    const GIT: &str = "/usr/bin/git";
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = Command::new(GIT)
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@e",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    struct Repo {
+        root: PathBuf,
+        work: PathBuf,
+        base: String,
+    }
+
+    impl Repo {
+        fn new(name: &str) -> Repo {
+            let root =
+                std::env::temp_dir().join(format!("af-integrate-{name}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let work = root.join("work");
+            fs::create_dir_all(&work).unwrap();
+            git(&work, &["init", "-q", "-b", "main"]);
+            fs::write(work.join("shared.txt"), "one\ntwo\nthree\n").unwrap();
+            git(&work, &["add", "."]);
+            git(&work, &["commit", "-q", "-m", "base"]);
+            let base = git(&work, &["rev-parse", "HEAD"]);
+            Repo { root, work, base }
+        }
+
+        /// A branch from base writing `files`; returns its commit.
+        fn branch(&self, name: &str, files: &[(&str, &str)]) -> String {
+            git(&self.work, &["checkout", "-q", "-B", name, &self.base]);
+            for (path, text) in files {
+                fs::write(self.work.join(path), text).unwrap();
+                git(&self.work, &["add", path]);
+            }
+            git(&self.work, &["commit", "-q", "-m", name]);
+            git(&self.work, &["rev-parse", "HEAD"])
+        }
+
+        fn view(&self, n: usize) -> View {
+            View::create(
+                Path::new(GIT),
+                self.root.join(format!("view-{n}")),
+                self.work.join(".git").join("objects"),
+            )
+            .unwrap()
+        }
+    }
+
+    fn permutations(items: &[(String, String, String)]) -> Vec<Vec<(String, String, String)>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let first = rest.remove(i);
+            for mut tail in permutations(&rest) {
+                tail.insert(0, first.clone());
+                out.push(tail);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_permutation_of_disjoint_branches_integrates_to_the_same_tree() {
+        for k in 1..=4usize {
+            let repo = Repo::new(&format!("disjoint{k}"));
+            let items: Vec<(String, String, String)> = (1..=k)
+                .map(|i| {
+                    let file = format!("f{i}.txt");
+                    let text = format!("task {i}\n");
+                    let c = repo.branch(&format!("t{i}"), &[(file.as_str(), text.as_str())]);
+                    (format!("t{i}"), c, repo.base.clone())
+                })
+                .collect();
+            let mut trees = std::collections::BTreeSet::new();
+            for (n, perm) in permutations(&items).iter().enumerate() {
+                let view = repo.view(n);
+                let (head, conflict) = merge_all(&view, &repo.base, perm, "run").unwrap();
+                assert_eq!(conflict, None, "k={k} order {perm:?}");
+                trees.insert(view.tree_of(&head).unwrap());
+            }
+            assert_eq!(trees.len(), 1, "k={k}: {trees:?}");
+            let _ = fs::remove_dir_all(&repo.root);
+        }
+    }
+
+    #[test]
+    fn a_conflict_is_the_same_conflict_on_the_same_task_in_every_permutation() {
+        for k in 3..=4usize {
+            let repo = Repo::new(&format!("conflict{k}"));
+            let mut items = vec![
+                (
+                    "t1".to_owned(),
+                    repo.branch("t1", &[("a.txt", "a\n")]),
+                    repo.base.clone(),
+                ),
+                (
+                    "t2".to_owned(),
+                    repo.branch("t2", &[("shared.txt", "one\nTWO-from-t2\nthree\n")]),
+                    repo.base.clone(),
+                ),
+                (
+                    "t3".to_owned(),
+                    repo.branch("t3", &[("shared.txt", "one\nTWO-from-t3\nthree\n")]),
+                    repo.base.clone(),
+                ),
+            ];
+            if k == 4 {
+                items.push((
+                    "t4".to_owned(),
+                    repo.branch("t4", &[("d.txt", "d\n")]),
+                    repo.base.clone(),
+                ));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for (n, perm) in permutations(&items).iter().enumerate() {
+                let view = repo.view(n);
+                let (head, conflict) = merge_all(&view, &repo.base, perm, "run").unwrap();
+                seen.insert((conflict.clone(), view.tree_of(&head).unwrap()));
+                assert_eq!(
+                    conflict,
+                    Some(("t3".to_owned(), vec!["shared.txt".to_owned()])),
+                    "k={k} order {:?}",
+                    perm.iter().map(|i| i.0.as_str()).collect::<Vec<_>>()
+                );
+            }
+            assert_eq!(seen.len(), 1, "k={k}: {seen:?}");
+            let _ = fs::remove_dir_all(&repo.root);
+        }
+    }
+}

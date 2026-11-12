@@ -99,6 +99,7 @@ pub fn kit_defaults() -> Limits {
         // §7.4·§21: the leader is never moved unless the team opts in.
         leader_ff: Some(LeaderFf::Never),
         controller_budget: None,
+        max_parallel: None,
     }
 }
 

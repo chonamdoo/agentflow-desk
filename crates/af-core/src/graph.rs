@@ -383,6 +383,9 @@ pub struct ExpandedEdge {
 pub struct Expanded {
     pub graph: Graph,
     pub edges: Vec<ExpandedEdge>,
+    /// The kit subgraphs a `fan_out.each` names, expanded (empty for every
+    /// graph without a `fan_out`; proposal parallel-fanout §4 V12·V19).
+    pub subgraphs: Vec<Expanded>,
 }
 
 // --- findings ----------------------------------------------------------------------------
@@ -442,6 +445,8 @@ const NODE_KEYS: &[&str] = &[
     "display",
     "authorized_by_allowed",
     "ci",
+    "each",
+    "name",
 ];
 
 /// The parameters each kind accepts besides the common keys.
@@ -454,8 +459,31 @@ fn kind_params(kind: Kind) -> &'static [&'static str] {
         // The stage-5 approval's parameters (§10.5 V11), enabled for the
         // kit graph `figure-out@1` (proposal figure-out-graph §3·§5).
         Kind::Approval => &["display", "authorized_by_allowed", "ci"],
+        // `fan_out.each: {subgraph: <id>@<v>}` and the subgraph's `exit.name`
+        // (proposal parallel-fanout §4 V01): expanded only for kit graphs.
+        Kind::FanOut => &["each"],
+        Kind::Exit => &["name"],
         _ => &[],
     }
+}
+
+/// `fan_out.each` names a subgraph `<id>@<version>` (V01: nothing else).
+fn each_ref(value: &Value) -> Option<(String, u64)> {
+    let map = value.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    let (id, version) = map.get("subgraph")?.as_str()?.split_once('@')?;
+    let version = version.parse::<u64>().ok().filter(|v| *v >= 1)?;
+    is_graph_id(id).then(|| (id.to_owned(), version))
+}
+
+fn is_graph_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn str_at<'a>(
@@ -546,6 +574,22 @@ pub fn from_value(value: &Value) -> Result<Graph, Vec<Finding>> {
     let entry = str_at(top, "entry", "", &mut out)
         .unwrap_or_default()
         .to_owned();
+    // A `kind: subgraph` declared `scope: task` runs every node per task
+    // (proposal parallel-fanout §3.6 `task-verify@1`).
+    let task_scope = match top.get("scope") {
+        None => false,
+        Some(Value::String(s)) if s == "run" => false,
+        Some(Value::String(s)) if s == "task" && kind == "subgraph" => true,
+        Some(_) => {
+            out.push(finding(
+                "V01",
+                "scope",
+                "scope is run, or task for a subgraph".into(),
+                &["#300"],
+            ));
+            false
+        }
+    };
     let mut nodes = Vec::new();
     match top.get("nodes") {
         Some(Value::Object(map)) => {
@@ -568,7 +612,10 @@ pub fn from_value(value: &Value) -> Result<Graph, Vec<Finding>> {
                     ));
                     continue;
                 };
-                if let Some(node) = node_of(name, body, &path, &mut out) {
+                if let Some(mut node) = node_of(name, body, &path, &mut out) {
+                    if task_scope && body.get("scope").is_none() {
+                        node.scope = Scope::Task;
+                    }
                     nodes.push(node);
                 }
             }
@@ -795,6 +842,8 @@ fn node_of(
         "display",
         "authorized_by_allowed",
         "ci",
+        "each",
+        "name",
     ] {
         if let Some(value) = body.get(key) {
             if !kind_params(kind).contains(&key) {
@@ -813,6 +862,24 @@ fn node_of(
                     "V01",
                     &join(path, key),
                     format!("disposition is one of {}", DISPOSITIONS.join(", ")),
+                    &["#300"],
+                ));
+                continue;
+            }
+            if key == "each" && each_ref(value).is_none() {
+                out.push(finding(
+                    "V01",
+                    &join(path, key),
+                    "each is {subgraph: <id>@<version>}".into(),
+                    &["#300"],
+                ));
+                continue;
+            }
+            if key == "name" && !value.as_str().is_some_and(is_node_name) {
+                out.push(finding(
+                    "V01",
+                    &join(path, key),
+                    "an exit name is [a-z0-9_]+".into(),
                     &["#300"],
                 ));
                 continue;
@@ -907,9 +974,23 @@ pub fn expand(graph: &Graph) -> Expanded {
             edges.push(pseudo(&node.name, STALE_PLAN, &plan.name));
         }
     }
+    // `fan_out.each`: the kit's built-in subgraph only (V19); anything else
+    // stays unexpanded and is a V12 finding.
+    let mut subgraphs: Vec<Expanded> = Vec::new();
+    for node in graph.nodes.iter().filter(|n| n.kind == Kind::FanOut) {
+        if let Some((id, version)) = node.params.get("each").and_then(each_ref)
+            && let Some(sub) = builtin_subgraph(&id, version)
+            && !subgraphs
+                .iter()
+                .any(|s| s.graph.id == id && s.graph.version == version)
+        {
+            subgraphs.push(expand(&sub));
+        }
+    }
     Expanded {
         graph: graph.clone(),
         edges,
+        subgraphs,
     }
 }
 
@@ -928,7 +1009,7 @@ impl Expanded {
     /// The canonical form `digest_expanded` hashes.
     pub fn to_value(&self) -> Value {
         let g = &self.graph;
-        json!({
+        let mut value = json!({
             "id": g.id,
             "version": g.version,
             "kind": g.kind,
@@ -947,7 +1028,14 @@ impl Expanded {
                 "from": e.from, "key": e.key, "to": e.to, "class": e.class,
                 "collector": e.collector, "generated": e.generated,
             })).collect::<Vec<_>>(),
-        })
+        });
+        // Only a graph with a subgraph carries the key (every other digest
+        // stays what it was).
+        if !self.subgraphs.is_empty() {
+            value["subgraphs"] =
+                Value::Array(self.subgraphs.iter().map(Expanded::to_value).collect());
+        }
+        value
     }
 
     pub fn digest(&self) -> String {
@@ -960,7 +1048,23 @@ impl Expanded {
     }
 
     pub fn node(&self, name: &str) -> Option<&Node> {
+        if let Some((fan, _, sub)) = instance_path(name) {
+            return self.subgraph_of(fan)?.graph.node(sub);
+        }
         self.graph.node(name)
+    }
+
+    /// The expanded subgraph a `fan_out` node runs per task.
+    pub fn subgraph_of(&self, fan_out: &str) -> Option<&Expanded> {
+        let (id, version) = self
+            .graph
+            .node(fan_out)?
+            .params
+            .get("each")
+            .and_then(each_ref)?;
+        self.subgraphs
+            .iter()
+            .find(|s| s.graph.id == id && s.graph.version == version)
     }
 
     /// The structural fuel bound (§10.2): `Σ_node (1 + Σ_collector
@@ -968,9 +1072,14 @@ impl Expanded {
     /// max_tasks`) `+ (max_revisions + max_revision_acks) × Σ_run-scope
     /// (agent_step ? 1+max_attempts : 1)`.
     pub fn fuel_bound(&self, limits: &Limits) -> u64 {
-        let rounds: u64 = self
+        // A task subgraph's nodes are task nodes of this graph (§10.2).
+        let all: Vec<&Node> = self
             .graph
             .nodes
+            .iter()
+            .chain(self.subgraphs.iter().flat_map(|s| s.graph.nodes.iter()))
+            .collect();
+        let rounds: u64 = all
             .iter()
             .filter(|n| n.collector)
             .filter_map(|n| n.rounds_max.as_ref()?.resolve(limits))
@@ -989,9 +1098,7 @@ impl Expanded {
             .find(|n| n.kind == Kind::Plan)
             .and_then(|n| n.param_u64("max_tasks"))
             .unwrap_or(1);
-        let structural: u64 = self
-            .graph
-            .nodes
+        let structural: u64 = all
             .iter()
             .map(|n| {
                 let w = weight(n);
@@ -1209,8 +1316,22 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     // exactly as built in (proposal figure-out-graph §5): any other graph,
     // a copy that differs in one byte included, is refused them.
     let kit_figure_out = is_figure_out(exp);
+    // `fan_out`, `integrate`, `scope: task`, `workspace: task`, `exit` and the
+    // subgraph expansion run only in the kit graph `parallel@1` and its kit
+    // subgraph `task-verify@1`, exactly as built in (proposal parallel-fanout
+    // §4 V12·V19); every other graph keeps the stage-1 refusal.
+    let kit_parallel = is_parallel(exp) || is_task_verify(exp);
     for n in &g.nodes {
-        let exempt = n.kind.figure_out_only() && kit_figure_out;
+        let exempt = (n.kind.figure_out_only() && kit_figure_out)
+            || (kit_parallel && matches!(n.kind, Kind::FanOut | Kind::Integrate | Kind::Exit));
+        if n.kind == Kind::FanOut && n.params.contains_key("each") && !kit_parallel {
+            out.push(finding(
+                "V12",
+                &format!("nodes.{}.each", n.name),
+                "subgraph expansion runs only in the kit graph parallel@1".into(),
+                &[],
+            ));
+        }
         if n.kind.stage() > 1 && !exempt {
             let message = if n.kind == Kind::Findings {
                 "kind findings runs only in the kit graph figure-out@1 at stage 1".to_owned()
@@ -1223,7 +1344,7 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
             };
             out.push(finding("V12", &format!("nodes.{}", n.name), message, &[]));
         }
-        if n.scope == Scope::Task {
+        if n.scope == Scope::Task && !kit_parallel {
             out.push(finding(
                 "V12",
                 &format!("nodes.{}.scope", n.name),
@@ -1231,8 +1352,8 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
                 &[],
             ));
         }
-        if n.kind == Kind::AgentStep && n.param_str("workspace").is_some_and(|w| w != "integration")
-        {
+        let workspace_ok = |w: &str| w == "integration" || (kit_parallel && w == "task");
+        if n.kind == Kind::AgentStep && n.param_str("workspace").is_some_and(|w| !workspace_ok(w)) {
             out.push(finding(
                 "V12",
                 &format!("nodes.{}.workspace", n.name),
@@ -1331,6 +1452,29 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
                     "V05",
                     &format!("nodes.{}", n.name),
                     format!("{} is unreachable from the entry", n.name),
+                    &["#287"],
+                ));
+            }
+        }
+    }
+    if g.kind == "subgraph" {
+        // A task subgraph ends at an exit: every node reaches one.
+        let exits: Vec<&Node> = g.nodes.iter().filter(|n| n.kind == Kind::Exit).collect();
+        if exits.is_empty() {
+            out.push(finding(
+                "V06",
+                "nodes",
+                "a subgraph has at least one exit node".into(),
+                &[],
+            ));
+        }
+        for n in &g.nodes {
+            let r = reachable(&all, &n.name);
+            if !exits.iter().any(|e| r.contains(&e.name)) {
+                out.push(finding(
+                    "V05",
+                    &format!("nodes.{}", n.name),
+                    format!("{} cannot reach an exit", n.name),
                     &["#287"],
                 ));
             }
@@ -1492,9 +1636,13 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
         })
     };
 
-    // V08: requires are produced on every path (a dominating producer).
+    // V08: requires are produced on every path (a dominating producer). In a
+    // task subgraph, the facts its `fan_out` requires are the enclosing graph's.
     for n in &g.nodes {
         for need in n.requires() {
+            if g.kind == "subgraph" && matches!(*need, "spec.baselined" | "plan.validated") {
+                continue;
+            }
             let ok = dom.get(&n.name).is_some_and(|ds| {
                 ds.iter().any(|d| {
                     d != &n.name && g.node(d).is_some_and(|m| m.kind.produces().contains(need))
@@ -1686,6 +1834,29 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
                     &[],
                 ));
             }
+        }
+    }
+    // The expanded subgraphs, with their findings under `subgraphs.<id>`.
+    for sub in &exp.subgraphs {
+        for mut f in validate(sub, None) {
+            f.path = format!("subgraphs.{}.{}", sub.graph.id, f.path);
+            out.push(f);
+        }
+    }
+    // A fan_out whose `each` names no kit subgraph is never expanded (V19).
+    for n in g.nodes.iter().filter(|n| n.kind == Kind::FanOut) {
+        let named = n.params.get("each").and_then(each_ref);
+        if named
+            .as_ref()
+            .is_some_and(|(id, v)| builtin_subgraph(id, *v).is_none())
+            || (named.is_none() && kit_parallel)
+        {
+            out.push(finding(
+                "V12",
+                &format!("nodes.{}.each", n.name),
+                "fan_out.each names a kit subgraph (task-verify@1)".into(),
+                &[],
+            ));
         }
     }
     out
@@ -1894,6 +2065,129 @@ pub fn figure_out_stage1() -> Graph {
     }
 }
 
+/// `parallel@1` (proposal `parallel-fanout.md` §3.6, candidate, opt-in): the
+/// plan's tasks fan out, each through the kit subgraph `task-verify@1` in its
+/// own managed worker; the controller joins (all), integrates in `task_id`
+/// order and verifies, reviews and spec-checks the integrated tree.
+pub fn parallel_stage1() -> Graph {
+    Graph {
+        id: "parallel".into(),
+        version: 1,
+        kind: "graph".into(),
+        entry: "spec".into(),
+        nodes: vec![
+            node("spec", Kind::Spec, Some("spec_pending")),
+            collector(
+                with(
+                    node("plan", Kind::Plan, Some("planned")),
+                    "max_tasks",
+                    json!(2),
+                ),
+                "policy.max_plan_revs",
+            ),
+            with(
+                node("fan_out", Kind::FanOut, Some("executing")),
+                "each",
+                json!({"subgraph": "task-verify@1"}),
+            ),
+            node("integrate", Kind::Integrate, Some("integrating")),
+            node("verify_run", Kind::Verify, Some("verifying")),
+            with(
+                node("review_run", Kind::Review, Some("verifying")),
+                "min_approvals",
+                json!(2),
+            ),
+            node("spec_check", Kind::SpecCheck, Some("verifying")),
+            with(node("done", Kind::Done, None), "disposition", json!("pr")),
+        ],
+        edges: vec![
+            edge("spec", "baselined", "plan"),
+            edge("plan", "validated", "fan_out"),
+            edge("fan_out", "joined", "integrate"),
+            edge("integrate", "merged", "verify_run"),
+            edge("integrate", "conflict", "fan_out"),
+            edge("verify_run", "green", "review_run"),
+            edge("verify_run", "fail", BLOCKED),
+            edge("verify_run", "error", BLOCKED),
+            edge("review_run", "approve", "spec_check"),
+            edge("review_run", "request-changes", "plan"),
+            edge("spec_check", "met", "done"),
+            edge("spec_check", "unmet", "plan"),
+        ],
+    }
+}
+
+/// `task-verify@1` (proposal `parallel-fanout.md` §3.6): one task's managed
+/// work, its task-scope verify, and the exit the controller computes from
+/// the verify receipt (`evidenced`). `verify.error` is `@blocked` (G-P10).
+pub fn task_verify_subgraph() -> Graph {
+    let task = |mut n: Node| {
+        n.scope = Scope::Task;
+        n.phase = None;
+        n
+    };
+    Graph {
+        id: "task-verify".into(),
+        version: 1,
+        kind: "subgraph".into(),
+        entry: "work".into(),
+        nodes: vec![
+            collector(
+                with(
+                    with(
+                        task(node("work", Kind::AgentStep, None)),
+                        "workspace",
+                        json!("task"),
+                    ),
+                    "prompt_ref",
+                    json!("prompts/task.md"),
+                ),
+                "policy.review_rounds_max",
+            ),
+            task(node("verify", Kind::Verify, None)),
+            with(
+                task(node("ok", Kind::Exit, None)),
+                "name",
+                json!("evidenced"),
+            ),
+        ],
+        edges: vec![
+            edge("work", "exited", "verify"),
+            edge("verify", "green", "ok"),
+            edge("verify", "fail", "work"),
+            edge("verify", "error", BLOCKED),
+        ],
+    }
+}
+
+/// The kit subgraph `id@version` a `fan_out.each` may name (V19).
+pub fn builtin_subgraph(id: &str, version: u64) -> Option<Graph> {
+    match (id, version) {
+        ("task-verify", 1) => Some(task_verify_subgraph()),
+        _ => None,
+    }
+}
+
+/// Whether `exp` is exactly the expansion of the built-in `parallel@1`.
+pub fn is_parallel(exp: &Expanded) -> bool {
+    exp.graph.id == "parallel" && exp.graph.version == 1 && *exp == expand(&parallel_stage1())
+}
+
+/// Whether `exp` is exactly the expansion of the kit subgraph `task-verify@1`.
+pub fn is_task_verify(exp: &Expanded) -> bool {
+    exp.graph.id == "task-verify"
+        && exp.graph.version == 1
+        && *exp == expand(&task_verify_subgraph())
+}
+
+/// `<fan_out>[<task>]/<node>`: a task instance path (proposal parallel-fanout
+/// §3.5): `(fan_out node, task id, subgraph node)`.
+pub fn instance_path(path: &str) -> Option<(&str, &str, &str)> {
+    let (head, sub) = path.split_once("]/")?;
+    let (fan, task) = head.split_once('[')?;
+    (!fan.is_empty() && !task.is_empty() && !sub.is_empty()).then_some((fan, task, sub))
+}
+
 /// Whether `exp` is exactly the expansion of the built-in `figure-out@1`
 /// (the only graph a stage-1 kit runs `findings` and `approval` in, V12).
 pub fn is_figure_out(exp: &Expanded) -> bool {
@@ -1908,6 +2202,7 @@ pub fn builtin(id: &str, version: u64) -> Option<Graph> {
         ("bugfix", 1) => Some(bugfix_stage1()),
         ("refactor", 1) => Some(refactor_stage1()),
         ("figure-out", 1) => Some(figure_out_stage1()),
+        ("parallel", 1) => Some(parallel_stage1()),
         _ => None,
     }
 }
@@ -2194,6 +2489,113 @@ mod tests {
         assert_eq!(a, expand(&g).digest());
         g.edges[0].to = "done".into();
         assert_ne!(a, expand(&g).digest());
+    }
+
+    #[test]
+    fn the_builtin_parallel_graph_and_its_kit_subgraph_pass_the_validator() {
+        let exp = expand(&parallel_stage1());
+        assert_eq!(validate(&exp, Some(&limits())), Vec::new());
+        assert!(is_parallel(&exp));
+        assert_eq!(exp.subgraphs.len(), 1);
+        let sub = &exp.subgraphs[0];
+        assert!(is_task_verify(sub));
+        assert_eq!(validate(sub, None), Vec::new());
+        assert!(sub.graph.nodes.iter().all(|n| n.scope == Scope::Task));
+        // Instance paths resolve to the subgraph's nodes.
+        assert_eq!(
+            exp.node("fan_out[t1]/work").map(|n| n.kind),
+            Some(Kind::AgentStep)
+        );
+        assert_eq!(exp.node("fan_out[t2]/ok").map(|n| n.kind), Some(Kind::Exit));
+        assert_eq!(exp.node("nope[t1]/work"), None);
+        assert_eq!(
+            instance_path("fan_out[t1]/verify"),
+            Some(("fan_out", "t1", "verify"))
+        );
+        assert_eq!(instance_path("verify"), None);
+        let conflict = exp.edge("integrate", "conflict").unwrap();
+        assert_eq!(
+            (conflict.to.as_str(), conflict.class),
+            ("fan_out", Class::Retry)
+        );
+        let fail = sub.edge("verify", "fail").unwrap();
+        assert_eq!(
+            (fail.class, fail.collector.as_deref()),
+            (Class::Rework, Some("work"))
+        );
+        assert_eq!(sub.edge("verify", "error").unwrap().to, BLOCKED);
+        // fuel: run nodes 8 + task nodes (4 + 1 + 1) × 2, × (1 + 2 + 3), + 5 × 8.
+        assert_eq!(exp.fuel_bound(&limits()), 160);
+        assert_eq!(builtin("parallel", 1), Some(parallel_stage1()));
+        assert_eq!(
+            builtin_subgraph("task-verify", 1),
+            Some(task_verify_subgraph())
+        );
+        // Existing graphs carry no subgraph and keep their digests.
+        assert!(expand(&core_stage1()).subgraphs.is_empty());
+        assert!(expand(&core_stage1()).to_value().get("subgraphs").is_none());
+    }
+
+    #[test]
+    fn fan_out_integrate_task_scope_and_expansion_run_only_in_the_kit_parallel_graph() {
+        // A copy differing in one phase: fan_out, integrate and the
+        // expansion are V12 (proposal parallel-fanout §4).
+        let mut g = parallel_stage1();
+        g.nodes[3].phase = Some("merging".into());
+        let found = validate(&expand(&g), None);
+        let v12: Vec<&str> = found
+            .iter()
+            .filter(|f| f.code == "V12")
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(v12.contains(&"nodes.fan_out"), "{found:?}");
+        assert!(v12.contains(&"nodes.integrate"), "{found:?}");
+        assert!(v12.contains(&"nodes.fan_out.each"), "{found:?}");
+        // A user graph with a task-scope node or a task workspace keeps V12.
+        let mut g = core_stage1();
+        g.nodes[3].scope = Scope::Task;
+        assert!(codes(&g).contains(&"V12".to_owned()));
+        let mut g = core_stage1();
+        g.nodes[2].params.insert("workspace".into(), json!("task"));
+        assert!(codes(&g).contains(&"V12".to_owned()));
+        // An `each` naming no kit subgraph is never expanded (V19 → V12).
+        let mut g = parallel_stage1();
+        g.nodes[2]
+            .params
+            .insert("each".into(), json!({"subgraph": "mine@1"}));
+        let exp = expand(&g);
+        assert!(exp.subgraphs.is_empty());
+        assert!(
+            validate(&exp, None)
+                .iter()
+                .any(|f| f.code == "V12" && f.path == "nodes.fan_out.each")
+        );
+        // Without verify_run on every path to done: V09.
+        let mut g = parallel_stage1();
+        g.nodes.retain(|n| n.name != "verify_run");
+        g.edges.retain(|e| e.from != "verify_run");
+        for e in g.edges.iter_mut().filter(|e| e.to == "verify_run") {
+            e.to = "review_run".into();
+        }
+        assert!(codes(&g).contains(&"V09".to_owned()), "{:?}", codes(&g));
+    }
+
+    #[test]
+    fn each_is_a_kit_subgraph_reference_only() {
+        let bad = json!({"id": "x", "version": 1, "kind": "graph", "entry": "f",
+            "nodes": {"f": {"kind": "fan_out", "each": {"subgraph": "task-verify"}}},
+            "routes": {}});
+        let found = from_value(&bad).unwrap_err();
+        assert!(
+            found
+                .iter()
+                .any(|f| f.code == "V01" && f.path == "nodes.f.each"),
+            "{found:?}"
+        );
+        let bad = json!({"id": "x", "version": 1, "kind": "graph", "entry": "f",
+            "nodes": {"f": {"kind": "verify", "each": {"subgraph": "task-verify@1"}}},
+            "routes": {}});
+        assert!(from_value(&bad).is_err());
     }
 
     /// The golden `digest_expanded` of `core-stage1@1` the black-box fixture

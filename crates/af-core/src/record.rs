@@ -426,6 +426,10 @@ pub struct PlanTask {
 pub struct PlanRejected {
     pub reason: PlanRejectedReason,
     pub errors: Vec<SchemaError>,
+    /// `write_scope_overlap` (proposal parallel-fanout §3.1 P2): the two
+    /// validated task ids whose scopes overlap. Absent for every other reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair: Option<Vec<String>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1121,6 +1125,25 @@ pub struct EvidenceCi {
 #[serde(deny_unknown_fields)]
 pub struct TaskEvidenced {
     pub sha: String,
+}
+
+/// `task.published` (proposal parallel-fanout §3.2): after a proven stop and
+/// the controller's scope check, a branch's candidate is published to its
+/// task ref. A candidate, never completion: `exit(evidenced)` is computed
+/// from the task-scope verify receipt of exactly this sha and tree.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TaskPublished {
+    pub generation: u32,
+    pub invocation: String,
+    pub attempt: u64,
+    pub candidate: String,
+    pub tree_hash: String,
+    pub base_oid: String,
+    pub task_ref: String,
+    pub changed_paths: Vec<String>,
+    pub changed_paths_digest: String,
+    pub changed_paths_truncated: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -2071,6 +2094,7 @@ pub enum Payload {
     TaskEvidenced(TaskEvidenced),
     TaskFailed(TaskFailed),
     TaskUnknown(TaskUnknown),
+    TaskPublished(TaskPublished),
     IntegrationMerged(IntegrationMerged),
     IntegrationConflict(IntegrationConflict),
     FanOutJoined(Empty),
@@ -2162,6 +2186,7 @@ record_types! {
     "task.evidenced" => TaskEvidenced,
     "task.failed" => TaskFailed,
     "task.unknown" => TaskUnknown,
+    "task.published" => TaskPublished,
     "command.applied" => CommandApplied,
     "integration.merged" => IntegrationMerged,
     "integration.conflict" => IntegrationConflict,

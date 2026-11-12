@@ -1721,6 +1721,7 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 edge,
                 spec_checked,
                 adopted,
+                evidenced,
             } => {
                 if let Some((result, missing)) = spec_checked
                     && !in_open_tail(
@@ -1746,10 +1747,53 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                         None,
                     ))?;
                 }
+                // A task instance's exit (proposal parallel-fanout §2): the
+                // controller computes `exit(evidenced)` from the task verify
+                // receipt it adopts here, never from the worker's handoff.
+                if let Some((sha, attempt)) = &evidenced
+                    && !in_open_tail(
+                        l.records(),
+                        |p| matches!(p, Payload::TaskEvidenced(e) if e.sha == *sha),
+                    )
+                {
+                    l.push(rec(
+                        "task.evidenced",
+                        json!({"sha": sha}),
+                        edge.task.as_deref(),
+                        Some(*attempt),
+                    ))?;
+                }
+                // join (all): the fact the integrate node requires (V08).
+                if edge.key == "joined"
+                    && fold(l.records())
+                        .graph()
+                        .and_then(|g| g.node(&edge.from_path).map(|n| n.kind))
+                        == Some(af_core::graph::Kind::FanOut)
+                    && !in_open_tail(l.records(), |p| matches!(p, Payload::FanOutJoined(_)))
+                {
+                    l.push(rec("fan_out.joined", json!({}), None, None))?;
+                }
                 l.push(rec(
                     "edge.taken",
                     af_core::next::edge_payload(&edge, VERSION),
+                    edge.task.as_deref(),
                     None,
+                ))?;
+                out.edges += 1;
+            }
+            Effect::Enter {
+                task,
+                invocation,
+                path,
+                kind,
+                cause,
+                inputs,
+            } => {
+                l.push(rec(
+                    "node.entered",
+                    json!({"invocation": invocation, "path": path, "kind": kind, "scope": "task",
+                           "task": task, "cause": cause, "inputs": inputs}),
+                    Some(&task),
                     None,
                 ))?;
                 out.edges += 1;
@@ -1771,6 +1815,10 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 if crate::managed::enabled(l.records()) {
                     // Reserve the token here, but only the managed launcher
                     // owns/spawns the implementation attempt and its cost.
+                    // A fan-out reserves every branch's attempt in one pass.
+                    if fold(l.records()).fanning_out() {
+                        continue;
+                    }
                     break;
                 }
                 carry_owner(root, run, previous, attempt, &nonce);

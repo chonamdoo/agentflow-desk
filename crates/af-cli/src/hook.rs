@@ -923,7 +923,7 @@ fn owner_render(world: &World, host: Host, b: &Binding) -> Verdict {
     else {
         return Verdict::Allow;
     };
-    if binding::ended(records) || binding::latest_attempt(records).attempt != b.attempt {
+    if binding::ended(records) || binding::latest_for(records, b).attempt != b.attempt {
         return Verdict::Allow;
     }
     let Ok(dir) = RunDir::open(&world.common, &b.run) else {
@@ -980,7 +980,7 @@ fn unhanded_render<'a>(
 ) -> Option<&'a af_core::record::RenderEmitted> {
     use af_core::record::Payload;
     if binding::ended(records)
-        || binding::latest_attempt(records).attempt != b.attempt
+        || binding::latest_for(records, b).attempt != b.attempt
         || af_core::next::fold(records).decide() != af_core::Decision::Render
     {
         return None;
@@ -1097,7 +1097,7 @@ fn session_render(world: &World, host: Host, event: &HostEvent) -> Verdict {
         return event_only();
     }
     let records = read.ledger.records;
-    if binding::latest_attempt(&records).attempt != b.attempt {
+    if binding::latest_for(&records, &b).attempt != b.attempt {
         return event_only();
     }
     // §32.x feat/1b-hooks-3: the run's state now, behind the render (or
@@ -1728,7 +1728,7 @@ fn stop_gate(world: &World, host: Host, event: &HostEvent, active: Option<bool>)
     else {
         return Verdict::Allow;
     };
-    if binding::ended(records) || binding::latest_attempt(records).attempt != b.attempt {
+    if binding::ended(records) || binding::latest_for(records, &b).attempt != b.attempt {
         return Verdict::Allow;
     }
     crate::stopgate::judge(
@@ -1764,7 +1764,7 @@ fn prompt_context(world: &World, host: Host, event: &HostEvent) -> Verdict {
     else {
         return Verdict::Allow;
     };
-    if binding::ended(records) || binding::latest_attempt(records).attempt != b.attempt {
+    if binding::ended(records) || binding::latest_for(records, &b).attempt != b.attempt {
         return Verdict::Allow;
     }
     Verdict::Context(crate::live::prompt_block(&b.run, &b.ws, records))

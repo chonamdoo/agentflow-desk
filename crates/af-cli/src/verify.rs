@@ -384,8 +384,60 @@ pub fn tree_is_new(records: &[Record], payload: &Value) -> bool {
 
 // --- appends -------------------------------------------------------------------------------
 
+/// The `(task, attempt)` envelope of a branch's task-scope verify while it
+/// runs (proposal parallel-fanout §3.2): its receipts name their branch.
+static TASK_ENVELOPE: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
+
 pub(crate) fn rec(kind: &str, payload: Value) -> Map<String, Value> {
-    start::record(kind, payload, start::controller_actor(), None, None)
+    let envelope = TASK_ENVELOPE.lock().ok().and_then(|g| g.clone());
+    start::record(
+        kind,
+        payload,
+        start::controller_actor(),
+        envelope.as_ref().map(|(t, _)| t.as_str()),
+        envelope.as_ref().map(|(_, a)| *a),
+    )
+}
+
+/// The task-scope verify of a branch candidate (proposal parallel-fanout
+/// §3.2): the pinned gates on exactly `sha`, the same sandbox and
+/// provisioning as every verify, receipts in the branch's task envelope, no
+/// spec or integrity facts (those belong to the integrated tree's verify).
+/// Task verifies run one at a time under the run's verify lock (§9 decision
+/// 7): a verify result never depends on another branch's verify running.
+pub(crate) fn task(
+    cx: &Context<'_>,
+    task: &str,
+    attempt: u64,
+    sha: &str,
+    stacks: &[String],
+) -> Result<Ran, Fail> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = cx
+        .common
+        .join("agent-flow")
+        .join("runs")
+        .join(cx.run)
+        .join("task-verify.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
+        .open(&path)
+        .map_err(|e| (format!("task verify lock: {e}"), 1))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| (format!("task verify lock: {e}"), 1))?;
+    if let Ok(mut g) = TASK_ENVELOPE.lock() {
+        *g = Some((task.to_owned(), attempt));
+    }
+    let ran = run_as(cx, sha, stacks, true);
+    if let Ok(mut g) = TASK_ENVELOPE.lock() {
+        *g = None;
+    }
+    drop(file);
+    ran
 }
 
 pub(crate) fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
