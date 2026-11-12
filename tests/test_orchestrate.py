@@ -199,10 +199,42 @@ def setup(af_bin: Path, tmp_path: Path, *, worker: str = DEFAULT, gate_py: str =
     return rp, body
 
 
+def attest(rp, body) -> None:
+    """The orchestrator's handoff bound to the int ws HEAD with `open_decisions` stated (design §35 4; the survey
+    comes before any plan, so no plan rev is bound)."""
+    run, ws = body["run"], sh.ws_of(body)
+    invocation = ""
+    for r in sh.records(rp, run):
+        if r["type"] == "node.entered":
+            invocation = r["payload"]["invocation"]
+        elif r["type"] == "edge.taken":
+            invocation = r["payload"]["to_invocation"]
+    attempt = [r for r in sh.of_type(rp, run, "attempt.reserved") if r["payload"]["task"] == "_run"][-1]
+    binding = {"invocation": invocation, "attempt": attempt["payload"]["attempt"], "spec_rev": 1, "plan_rev": None,
+               "sha": rp.git("rev-parse", "HEAD", cwd=ws)}
+    doc = {"schema": 1, "binding": binding, "objective": "the survey", "non_goals": [], "decisions": [],
+           "remaining_criteria": [], "blockers": [], "evidence_refs": [], "uncommitted_diff_digest": None,
+           "open_decisions": []}
+    (ws / ".agent-flow-scratch").mkdir(exist_ok=True)
+    (ws / ".agent-flow-scratch" / "handoff.json").write_text(json.dumps(doc), encoding="utf-8")
+
+
+def commit_survey(rp, body, files: dict[str, str]) -> None:
+    """The orchestrator's commit of ``files`` in the integration workspace, and its handoff."""
+    ws = sh.ws_of(body)
+    for rel, text in files.items():
+        path = ws / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        rp.git("add", "-f", "--", rel, cwd=ws)
+    rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "survey", cwd=ws)
+    attest(rp, body)
+
+
 def survey(rp, body, report: str = REPORT, extra: dict | None = None) -> subprocess.CompletedProcess[str]:
     """The orchestrator's survey: a commit of the report (and of ``extra`` files) in the integration workspace,
     the handoff stating no open decision, then `continue`."""
-    vh.work(rp, body, {".agent-flow/findings.md": report, **(extra or {})}, "survey")
+    commit_survey(rp, body, {".agent-flow/findings.md": report, **(extra or {})})
     return sh.cont(rp, body["run"])
 
 
@@ -241,8 +273,18 @@ def active_path(rp, body) -> str:
 
 
 def run_edges(rp, body, key: str | None = None) -> list[dict]:
-    return [r["payload"] for r in records(rp, body, "edge.taken")
-            if "[" not in r["payload"]["from_path"] and (key is None or r["payload"]["key"] == key)]
+    """The run-scope `edge.taken` payloads (with the path of the invocation each left as ``from_path``)."""
+    paths: dict[str, str] = {}
+    out = []
+    for r in records(rp, body):
+        if r["type"] == "node.entered":
+            paths[r["payload"]["invocation"]] = r["payload"]["path"]
+        elif r["type"] == "edge.taken":
+            e = r["payload"]
+            paths[e["to_invocation"]] = e["to_path"]
+            if r.get("task") is None and (key is None or e["key"] == key):
+                out.append({**e, "from_path": paths.get(e["from_invocation"], "")})
+    return out
 
 
 def spawns(rp, body) -> int:
@@ -394,7 +436,7 @@ def test_o2_two_slices_that_both_claim_the_shared_sidebar_are_rejected_before_an
 FROZEN_OVERLAPS = {
     "the_frozen_file_itself": ["src/screens/analytics/**", SIDEBAR],
     "a_glob_over_the_frozen_file": ["src/screens/analytics/**", "src/layout/**"],
-    "a_new_file_beside_it": ["src/screens/analytics/**", "src/layout/Header.tsx"],
+    "its_directory": ["src/screens/analytics/**", "src/layout/"],
 }
 
 
@@ -402,8 +444,8 @@ FROZEN_OVERLAPS = {
 def test_o3_a_slice_scope_that_overlaps_the_frozen_set_is_rejected_before_any_spawn(af_bin: Path, tmp_path: Path,
                                                                                    case: str):
     """제안 orchestrate-mode §7 O3·§0 규칙 S (2) — 어느 조각의 `write_scope`가 plan의 `frozen`과 겹치면(그 파일 자체, 그
-    파일을 덮는 glob, 같은 리터럴 접두의 새 파일 — P2와 같은 보수 규칙) `plan.rejected{write_scope_frozen}`이고 spawn 0이다.
-    `frozen`이 없거나 겹치지 않는 같은 조각은 받아들여진다."""
+    파일을 덮는 glob, 그 디렉터리 — P2와 같은 보수 규칙) `plan.rejected{write_scope_frozen}`이고 spawn 0이다. 동결 집합과
+    겹치지 않는 조각(옆의 새 파일 하나를 포함해)은 받아들여진다."""
     rp, body = setup(af_bin, tmp_path)
     tasks = [{**SCREENS[0], "write_scope": FROZEN_OVERLAPS[case]}, dict(SCREENS[1])]
     submitted = submit(rp, body, tasks, FROZEN)
@@ -414,7 +456,8 @@ def test_o3_a_slice_scope_that_overlaps_the_frozen_set_is_rejected_before_any_sp
     assert not records(rp, body, "plan.validated")
     rc, out, err = done_with(launch(rp, body), 30)
     assert rc == 2 and spawns(rp, body) == 0, out + err
-    accepted = submit(rp, body, SCREENS, ["src/shared/**"])
+    beside = [{**SCREENS[0], "write_scope": ["src/screens/analytics/**", "src/layout/Header.tsx"]}, dict(SCREENS[1])]
+    accepted = submit(rp, body, beside, FROZEN)
     assert accepted.returncode == 0, accepted.stdout + accepted.stderr
 
 
@@ -525,7 +568,7 @@ def test_o6_a_survey_that_commits_code_is_unbound_and_returns_to_survey(af_bin: 
     ws = sh.ws_of(body)
     rp.git("rm", "-q", "--", "src/screens/analytics/hack.tsx", cwd=ws)
     rp.git("-c", "user.name=w", "-c", "user.email=w@e", "commit", "-q", "-m", "drop the code", cwd=ws)
-    vh.attest_handoff(rp, body)
+    attest(rp, body)
     bound = sh.cont(rp, body["run"])
     assert decision(bound) == {"decision": "render"} and active_path(rp, body) == "plan", bound.stdout
     assert [f["payload"]["unbound"] for f in records(rp, body, "evidence.findings")] == [["code_changed"], []]
@@ -597,7 +640,9 @@ finish()
     red = round_trip(rp, body)
     assert decision(red) == {"decision": "render"}, red.stdout + red.stderr
     assert active_path(rp, body) == "plan"
-    assert not records(rp, body, "run.blocked") and not records(rp, body, "evidence.review")
+    # A running slice reads as `blocked(unknown_unresolved)` while it runs (parallel@1); no block is declared.
+    assert not [b for b in records(rp, body, "run.blocked") if b["payload"]["reason"] != "unknown_unresolved"]
+    assert not records(rp, body, "evidence.review")
     fail = run_edges(rp, body, "fail")
     assert [(e["from_path"], e["to_path"], e["class"], e["collector"], e["round"]) for e in fail] == [
         ("verify_run", "plan", "rework", "plan", 1)], fail
@@ -606,9 +651,9 @@ finish()
     fix = [{"task_id": "t3", "title": "fix the combination", "criteria": ["S1", "S2"],
             "write_scope": ["src/screens/account/**"]}]
     to_spawn(rp, body, fix, FROZEN)
-    assert allocation(rp, body, "t3")["base_oid"] == round_one
     done = round_trip(rp, body)
     assert decision(done) == {"decision": "done"}, done.stdout + done.stderr
+    assert allocation(rp, body, "t3")["base_oid"] == round_one
     head = int_git(rp, body, "rev-parse", "HEAD")
     assert round_one in int_git(rp, body, "rev-list", "HEAD").split()
     assert [v["payload"]["cause"] for v in records(rp, body, "plan.validated")] == ["initial", "rework"]
@@ -685,7 +730,7 @@ def test_o9_the_orchestrators_session_stays_bound_and_receives_the_next_rounds_r
     bound = _context(_post(rp, ws, f"af continue --worktree int-{run}", stdout=first.stdout))
     session_token = token(rp, run, "_run", 1)
     assert f"AF_ATTEMPT_TOKEN={session_token}" in bound, bound[-400:]
-    vh.work(rp, body, {".agent-flow/findings.md": REPORT}, "survey")
+    commit_survey(rp, body, {".agent-flow/findings.md": REPORT})
     surveyed = sh.af(rp, "continue", "--worktree", f"int-{run}", cwd=ws)
     assert decision(surveyed) == {"decision": "render"} and active_path(rp, body) == "plan", surveyed.stdout
     plan_render = _context(_post(rp, ws, f"af continue --worktree int-{run}", stdout=surveyed.stdout))

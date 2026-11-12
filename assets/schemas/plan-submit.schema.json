@@ -9,6 +9,12 @@
   "properties": {
     "schema": {"const": 1},
     "spec_rev": {"type": "integer", "minimum": 1},
+    "frozen": {
+      "description": "orchestrate@1 only (refused as an unknown key by every other graph): paths or globs no task may write while the tasks run (rule S). No task's write_scope may overlap them; a task commit that changes one is never published.",
+      "type": "array",
+      "maxItems": 64,
+      "items": {"type": "string", "minLength": 1, "maxLength": 512}
+    },
     "tasks": {
       "type": "array",
       "minItems": 1,

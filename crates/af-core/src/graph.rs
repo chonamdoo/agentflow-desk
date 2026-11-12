@@ -1320,9 +1320,14 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     // subgraph expansion run only in the kit graph `parallel@1` and its kit
     // subgraph `task-verify@1`, exactly as built in (proposal parallel-fanout
     // §4 V12·V19); every other graph keeps the stage-1 refusal.
-    let kit_parallel = is_parallel(exp) || is_task_verify(exp);
+    // `orchestrate@1` (proposal orchestrate-mode §4, opt-in) is `parallel@1`
+    // with the survey and its `findings` check before the plan: the same
+    // exemptions, plus `findings`, for the built-in graph exactly.
+    let kit_orchestrate = is_orchestrate(exp);
+    let kit_parallel = is_parallel(exp) || is_task_verify(exp) || kit_orchestrate;
     for n in &g.nodes {
         let exempt = (n.kind.figure_out_only() && kit_figure_out)
+            || (kit_orchestrate && n.kind == Kind::Findings)
             || (kit_parallel && matches!(n.kind, Kind::FanOut | Kind::Integrate | Kind::Exit));
         if n.kind == Kind::FanOut && n.params.contains_key("each") && !kit_parallel {
             out.push(finding(
@@ -2168,6 +2173,81 @@ pub fn builtin_subgraph(id: &str, version: u64) -> Option<Graph> {
     }
 }
 
+/// `orchestrate@1` (proposal `orchestrate-mode.md` §4, candidate, opt-in):
+/// `parallel@1` led by an orchestrator — the run's host session — that
+/// surveys first (`survey`, a report-only commit the controller's `findings`
+/// check binds) and plans again after a red integrated tree
+/// (`verify_run.fail → plan`, the next round; rounds ≤ 1 + `max_plan_revs`).
+/// The slices are the same kit subgraph `task-verify@1`.
+pub fn orchestrate_stage1() -> Graph {
+    Graph {
+        id: "orchestrate".into(),
+        version: 1,
+        kind: "graph".into(),
+        entry: "spec".into(),
+        nodes: vec![
+            node("spec", Kind::Spec, Some("spec_pending")),
+            collector(
+                with(
+                    with(
+                        node("survey", Kind::AgentStep, Some("executing")),
+                        "workspace",
+                        json!("integration"),
+                    ),
+                    "prompt_ref",
+                    json!("prompts/orchestrate-survey.md"),
+                ),
+                "policy.review_rounds_max",
+            ),
+            node("findings", Kind::Findings, Some("planned")),
+            collector(
+                with(
+                    node("plan", Kind::Plan, Some("planned")),
+                    "max_tasks",
+                    json!(2),
+                ),
+                "policy.max_plan_revs",
+            ),
+            with(
+                node("fan_out", Kind::FanOut, Some("executing")),
+                "each",
+                json!({"subgraph": "task-verify@1"}),
+            ),
+            node("integrate", Kind::Integrate, Some("integrating")),
+            node("verify_run", Kind::Verify, Some("verifying")),
+            with(
+                node("review_run", Kind::Review, Some("verifying")),
+                "min_approvals",
+                json!(2),
+            ),
+            node("spec_check", Kind::SpecCheck, Some("verifying")),
+            with(node("done", Kind::Done, None), "disposition", json!("pr")),
+        ],
+        edges: vec![
+            edge("spec", "baselined", "survey"),
+            edge("survey", "exited", "findings"),
+            edge("findings", "bound", "plan"),
+            edge("findings", "unbound", "survey"),
+            edge("plan", "validated", "fan_out"),
+            edge("fan_out", "joined", "integrate"),
+            edge("integrate", "merged", "verify_run"),
+            edge("integrate", "conflict", "fan_out"),
+            edge("verify_run", "green", "review_run"),
+            edge("verify_run", "fail", "plan"),
+            edge("verify_run", "error", BLOCKED),
+            edge("review_run", "approve", "spec_check"),
+            edge("review_run", "request-changes", "plan"),
+            edge("spec_check", "met", "done"),
+            edge("spec_check", "unmet", "plan"),
+        ],
+    }
+}
+
+/// Whether `exp` is exactly the expansion of the built-in `orchestrate@1`.
+pub fn is_orchestrate(exp: &Expanded) -> bool {
+    exp.graph.id == "orchestrate" && exp.graph.version == 1 && *exp == expand(&orchestrate_stage1())
+}
+
 /// Whether `exp` is exactly the expansion of the built-in `parallel@1`.
 pub fn is_parallel(exp: &Expanded) -> bool {
     exp.graph.id == "parallel" && exp.graph.version == 1 && *exp == expand(&parallel_stage1())
@@ -2203,6 +2283,7 @@ pub fn builtin(id: &str, version: u64) -> Option<Graph> {
         ("refactor", 1) => Some(refactor_stage1()),
         ("figure-out", 1) => Some(figure_out_stage1()),
         ("parallel", 1) => Some(parallel_stage1()),
+        ("orchestrate", 1) => Some(orchestrate_stage1()),
         _ => None,
     }
 }
@@ -2578,6 +2659,61 @@ mod tests {
             e.to = "review_run".into();
         }
         assert!(codes(&g).contains(&"V09".to_owned()), "{:?}", codes(&g));
+    }
+
+    #[test]
+    fn the_builtin_orchestrate_graph_passes_and_only_it_runs_findings_with_a_fan_out() {
+        let exp = expand(&orchestrate_stage1());
+        assert_eq!(validate(&exp, Some(&limits())), Vec::new());
+        assert!(is_orchestrate(&exp) && !is_parallel(&exp));
+        assert_eq!(exp.subgraphs.len(), 1);
+        assert!(is_task_verify(&exp.subgraphs[0]));
+        // The next round (orchestrate-mode §3·§4): a red integrated tree is a
+        // rework of the plan collector; an unbound survey a rework of survey.
+        let fail = exp.edge("verify_run", "fail").unwrap();
+        assert_eq!(
+            (fail.to.as_str(), fail.class, fail.collector.as_deref()),
+            ("plan", Class::Rework, Some("plan"))
+        );
+        let unbound = exp.edge("findings", "unbound").unwrap();
+        assert_eq!(
+            (
+                unbound.to.as_str(),
+                unbound.class,
+                unbound.collector.as_deref()
+            ),
+            ("survey", Class::Rework, Some("survey"))
+        );
+        assert_eq!(
+            exp.node("fan_out[a1]/work").map(|n| n.kind),
+            Some(Kind::AgentStep)
+        );
+        // fuel: run nodes 13 + task nodes (4 + 1 + 1) × 2, × (1 + 3 + 2 + 3),
+        // + 5 × 13.
+        assert_eq!(exp.fuel_bound(&limits()), 290);
+        assert_eq!(builtin("orchestrate", 1), Some(orchestrate_stage1()));
+        // A copy differing in one phase is no kit graph: findings, fan_out,
+        // integrate and the expansion are V12 (orchestrate-mode §9 결정 1).
+        let mut g = orchestrate_stage1();
+        for n in g.nodes.iter_mut().filter(|n| n.name == "integrate") {
+            n.phase = Some("merging".into());
+        }
+        let v12: Vec<String> = validate(&expand(&g), None)
+            .into_iter()
+            .filter(|f| f.code == "V12")
+            .map(|f| f.path)
+            .collect();
+        for path in [
+            "nodes.findings",
+            "nodes.fan_out",
+            "nodes.integrate",
+            "nodes.fan_out.each",
+        ] {
+            assert!(v12.iter().any(|p| p == path), "{path}: {v12:?}");
+        }
+        // The other kit graphs keep their own exemptions only.
+        assert!(!is_orchestrate(&expand(&parallel_stage1())));
+        assert!(!is_orchestrate(&expand(&figure_out_stage1())));
     }
 
     #[test]

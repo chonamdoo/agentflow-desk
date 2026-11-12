@@ -455,7 +455,8 @@ pub(crate) fn kit_compositions() -> BTreeMap<String, Vec<u64>> {
 /// Opt-in candidate graphs (proposal parallel-fanout §8): started only by an
 /// explicit `--composition <id>@<v>`, never listed in the kit composition
 /// list or the routing table, never a team pin or a default.
-pub(crate) const OPT_IN: &[(&str, u64)] = &[("parallel", 1)];
+/// `orchestrate@1` (proposal orchestrate-mode §9 결정 1) is opt-in the same way.
+pub(crate) const OPT_IN: &[(&str, u64)] = &[("parallel", 1), ("orchestrate", 1)];
 
 pub(crate) fn opt_in(id: &str, version: u64) -> bool {
     OPT_IN.contains(&(id, version))

@@ -85,7 +85,7 @@ fn allowed(decision: &Decision, kind: Option<Kind>, ws: &str) -> String {
 /// The latest valid checkpoint of the latest attempt recorded after that
 /// attempt's latest render: `<handoff …>` lines, or the unavailable line.
 fn checkpoint(dir: &RunDir, records: &[Record]) -> Option<String> {
-    let attempt = af_boundary::binding::latest_attempt(records).attempt;
+    let attempt = af_boundary::binding::session_latest(records).attempt;
     let rendered = records
         .iter()
         .rev()
@@ -147,10 +147,8 @@ pub fn block(dir: &RunDir, run: &str, ws: &str, records: &[Record]) -> String {
         Payload::PlanValidated(p) => Some(p.rev),
         _ => None,
     });
-    let attempt = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::AttemptReserved(a) => Some(format!("{}/{}", a.task, a.attempt)),
-        _ => None,
-    });
+    let attempt =
+        af_core::next::session_reserved(records).map(|a| format!("{}/{}", a.task, a.attempt));
     let dash = |v: Option<u64>| v.map_or_else(|| "-".to_owned(), |n| n.to_string());
     let reason = crate::project::reason_word(&decision)
         .map(|r| format!(" ({r})"))

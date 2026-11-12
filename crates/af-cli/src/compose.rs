@@ -301,6 +301,21 @@ mod tests {
     }
 
     #[test]
+    fn the_shipped_opt_in_orchestrate_asset_is_the_builtin_graph() {
+        let limits = af_decl::policy::kit_defaults();
+        let bytes =
+            af_install::asset_bytes("compositions/opt-in/orchestrate/1.yaml").expect("embedded");
+        let loaded = load("orchestrate", 1, bytes, &limits).expect("loads");
+        assert_eq!(loaded.expanded, graph::expand(&graph::orchestrate_stage1()));
+        let mut refs: Vec<&str> = loaded.prompts.iter().map(|(r, _)| r.as_str()).collect();
+        refs.sort_unstable();
+        assert_eq!(refs, ["prompts/orchestrate-survey.md", "prompts/task.md"]);
+        // Not a kit composition (no routing entry, never listed).
+        assert!(!crate::start::kit_compositions().contains_key("orchestrate"));
+        assert!(crate::start::opt_in("orchestrate", 1));
+    }
+
+    #[test]
     fn the_shipped_core_stage1_asset_is_the_builtin_graph() {
         let bytes = af_install::asset_bytes("compositions/core-stage1/1.yaml").expect("embedded");
         let limits = af_decl::policy::kit_defaults();

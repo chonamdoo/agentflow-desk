@@ -724,7 +724,10 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
             ));
         }
     };
-    let latest = binding::latest_attempt(&fresh);
+    // The int ws is bound at the run's session attempt: its own task's latest,
+    // never a slice reserved after it (unit brief O9; in a graph without a
+    // fan_out every attempt is that task's).
+    let latest = binding::session_latest(&fresh);
     let all = binding::read_run(&world.common, &run);
     let owner = binding::owner(&all, &run, &ws_name, latest.attempt).cloned();
     let owner_live = owner.as_ref().is_some_and(|o| {
@@ -985,8 +988,16 @@ fn unhanded_render<'a>(
     {
         return None;
     }
+    // The render of the binding's own attempt: its task too, never a slice's
+    // render of the same attempt number (unit brief O9).
+    let task = binding::task_of(records, &b.nonce_digest);
     let emitted = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::RenderEmitted(e) if e.attempt == Some(b.attempt) => Some(e),
+        Payload::RenderEmitted(e)
+            if e.attempt == Some(b.attempt)
+                && r.task.as_deref().is_none_or(|t| Some(t) == task.as_deref()) =>
+        {
+            Some(e)
+        }
         _ => None,
     })?;
     (!handed(&canonical(Path::new(&b.checkout)), &b.session_id, emitted)).then_some(emitted)
@@ -1180,15 +1191,16 @@ fn owner_context(
     if af_core::next::fold(records).decide() != af_core::Decision::Render {
         return Verdict::Allow;
     }
-    let Some(reserved) = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::AttemptReserved(a) => Some(a.clone()),
-        _ => None,
-    }) else {
+    // The session's attempt (its task's latest): in a graph with a fan_out a
+    // slice's reservation is never the owner's render or token (unit brief O9).
+    let Some(reserved) = af_core::next::session_reserved(records).cloned() else {
         return Verdict::Allow;
     };
-    let emitted = records.iter().any(
-        |r| matches!(&r.payload, Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt)),
-    );
+    let mine = |r: &Record| r.task.as_deref().is_none_or(|t| t == reserved.task);
+    let emitted = records.iter().any(|r| {
+        matches!(&r.payload, Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt))
+            && mine(r)
+    });
     let Some(secret) = crate::lifecycle::secret(dir).filter(|_| emitted) else {
         return Verdict::Allow;
     };
@@ -1206,7 +1218,9 @@ fn owner_context(
     let token =
         af_core::token::attempt_token(&secret, &reserved.task, reserved.attempt, &reserved.nonce);
     let Some(emitted) = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt) => Some(e.clone()),
+        Payload::RenderEmitted(e) if e.attempt == Some(reserved.attempt) && mine(r) => {
+            Some(e.clone())
+        }
         _ => None,
     }) else {
         return Verdict::Allow;
@@ -1289,7 +1303,7 @@ fn holds_render(
         .iter()
         .filter(|r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == session))
         .count() as u64;
-    let attempt = binding::latest_attempt(records).attempt;
+    let attempt = binding::session_latest(records).attempt;
     records.iter().rev().find_map(|r| match &r.payload {
         Payload::RenderSubmitted(s)
             if s.attempt == Some(attempt)

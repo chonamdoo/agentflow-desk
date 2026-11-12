@@ -205,13 +205,26 @@ pub fn latest_for(records: &[Record], binding: &Binding) -> Latest {
     }
 }
 
-/// The attempt reserved before the latest one, if any.
+/// The latest attempt of the run's session task
+/// ([`af_core::next::session_task`]): the attempt a binding of the run's
+/// integration workspace belongs to. In a graph with a fan_out a slice's
+/// reservation (another task) never changes it (proposal orchestrate-mode
+/// §3, unit brief O9); in every other graph it is the run's latest attempt.
+pub fn session_latest(records: &[Record]) -> Latest {
+    match af_core::next::session_task(records) {
+        Some(task) => latest_of_task(records, task),
+        None => latest_attempt(records),
+    }
+}
+
+/// The session task's attempt reserved before its latest one, if any.
 pub fn previous_attempt(records: &[Record]) -> Option<u64> {
+    let task = af_core::next::session_task(records)?;
     records
         .iter()
         .rev()
         .filter_map(|r| match &r.payload {
-            Payload::AttemptReserved(a) => Some(a.attempt),
+            Payload::AttemptReserved(a) if a.task == task => Some(a.attempt),
             _ => None,
         })
         .nth(1)
@@ -226,7 +239,7 @@ pub fn carried_owner<'a>(
     run: &str,
     ws: &str,
 ) -> Option<&'a Binding> {
-    if latest_attempt(records).takeover {
+    if session_latest(records).takeover {
         return None;
     }
     owner(all, run, ws, previous_attempt(records)?)
@@ -506,6 +519,51 @@ mod tests {
             )
             .is_some()
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn the_session_attempt_is_its_own_tasks_latest_and_a_slice_never_supersedes_it() {
+        // orchestrate@1 (unit brief O9): `start` reserves `_run` 1, the fan-out
+        // reserves the slices, a retry rotates one of them.
+        let digest = |n: &str| af_core::ledger::sha256_hex(n.as_bytes());
+        let slices = [
+            reserve("_run", 1, "n-run-1"),
+            reserve("a1", 1, "n-a1-1"),
+            reserve("b1", 1, "n-b1-1"),
+            reserve("a1", 2, "n-a1-2"),
+        ];
+        let r = records(&slices);
+        assert_eq!(
+            latest_attempt(&r).attempt,
+            2,
+            "the run-wide latest is a slice's"
+        );
+        let latest = session_latest(&r);
+        assert_eq!(
+            (latest.attempt, latest.nonce_digest),
+            (1, digest("n-run-1"))
+        );
+        assert_eq!(previous_attempt(&r), None);
+        // The survey's rework rotates the session's own attempt: its previous
+        // one carries the owner, never a slice's attempt of the same number.
+        let r2 = records(&[slices.to_vec(), vec![reserve("_run", 2, "n-run-2")]].concat());
+        let latest = session_latest(&r2);
+        assert_eq!(
+            (latest.attempt, latest.nonce_digest),
+            (2, digest("n-run-2"))
+        );
+        assert_eq!(previous_attempt(&r2), Some(1));
+        let root = std::env::temp_dir().join(format!("af-binding-o9-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (ws, reg) = checkout(&root, "int-x");
+        let owner_binding = bind("LEAD", "int-x", &ws, &reg, 1, "n-run-1", 1);
+        let carried = carried_owner(std::slice::from_ref(&owner_binding), &r2, RUN, "int-x");
+        assert_eq!(carried.map(|b| b.session_id.as_str()), Some("LEAD"));
+        // One task (every graph without a fan_out): the session's attempt is the
+        // run's latest, as before.
+        let r3 = records(&[reserve("t1", 1, "n1"), reserve("t1", 2, "n2")]);
+        assert_eq!(session_latest(&r3), latest_attempt(&r3));
+        assert_eq!(previous_attempt(&r3), Some(1));
         let _ = fs::remove_dir_all(&root);
     }
 }

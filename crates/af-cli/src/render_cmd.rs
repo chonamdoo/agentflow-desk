@@ -169,8 +169,14 @@ pub fn reconstruct(
     root: &std::path::Path,
 ) -> Result<Option<String>, Unreproducible> {
     let attempt = latest_attempt(records, task).map(|a| a.attempt);
+    // That attempt's render — of that task too: in a graph with a fan_out
+    // another task's attempt can carry the same number (unit brief O9).
     let emitted = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::RenderEmitted(e) if e.attempt == attempt => Some((r.seq, e.clone())),
+        Payload::RenderEmitted(e)
+            if e.attempt == attempt && r.task.as_deref().is_none_or(|t| t == task) =>
+        {
+            Some((r.seq, e.clone()))
+        }
         _ => None,
     });
     let prefix: Vec<Record> = match &emitted {

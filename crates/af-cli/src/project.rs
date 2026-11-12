@@ -71,12 +71,10 @@ pub(crate) fn reason_word(decision: &Decision) -> Option<String> {
     }
 }
 
-/// The latest attempt's task (`status_json.task`).
+/// The session attempt's task (`status_json.task`): the run's host session's
+/// — in a graph with a fan_out `_run`, never a slice (unit brief O9).
 pub fn task(records: &[Record]) -> Option<String> {
-    records.iter().rev().find_map(|r| match &r.payload {
-        Payload::AttemptReserved(a) => Some(a.task.clone()),
-        _ => None,
-    })
+    af_core::next::session_reserved(records).map(|a| a.task.clone())
 }
 
 /// `next_command` (§5: pause/running → `continue`, blocked·drift → read-only

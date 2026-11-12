@@ -508,11 +508,12 @@ fn rec(kind: &str, payload: Value, task: Option<&str>, attempt: Option<u64>) -> 
     start::record(kind, payload, start::controller_actor(), task, attempt)
 }
 
+/// The run's session attempt `(task, n)`: its task's latest reservation. In
+/// a graph with a fan_out the session's task is `_run` and a slice's
+/// reservation is never the session's (unit brief O9); in every other graph
+/// every attempt is that task's — the run's latest.
 fn latest_attempt(records: &[Record]) -> Option<(String, u64)> {
-    records.iter().rev().find_map(|r| match &r.payload {
-        Payload::AttemptReserved(a) => Some((a.task.clone(), a.attempt)),
-        _ => None,
-    })
+    af_core::next::session_reserved(records).map(|a| (a.task.clone(), a.attempt))
 }
 
 /// §34 r1 10: the stderr line of a `continue` that took a rework edge into
@@ -1988,7 +1989,7 @@ fn binding_state(common: &Path, leader: &Path, run: &str, records: &[Record]) ->
 fn owner_session(common: &Path, leader: &Path, run: &str, records: &[Record]) -> Option<String> {
     let all = af_boundary::binding::read_run(common, run);
     let claim = claim::exists(leader, run);
-    let attempt = af_boundary::binding::latest_attempt(records).attempt;
+    let attempt = af_boundary::binding::session_latest(records).attempt;
     all.iter()
         .find(|b| {
             b.run == run
@@ -2033,10 +2034,10 @@ pub(crate) fn hook_silent(
     let (Some(ws), Some(_)) = (ws, owner_session(common, leader, run, records)) else {
         return false;
     };
-    let Some(reserved) = records
-        .iter()
-        .rposition(|r| matches!(r.payload, Payload::AttemptReserved(_)))
-    else {
+    let session = af_core::next::session_task(records);
+    let Some(reserved) = records.iter().rposition(
+        |r| matches!(&r.payload, Payload::AttemptReserved(a) if Some(a.task.as_str()) == session),
+    ) else {
         return false;
     };
     // A worker change: a tree sha in the attempt's window that differs from
@@ -2058,7 +2059,7 @@ pub(crate) fn hook_silent(
     if !window.iter().any(|sha| *sha != start) {
         return false;
     }
-    let attempt = af_boundary::binding::latest_attempt(records).attempt;
+    let attempt = af_boundary::binding::session_latest(records).attempt;
     let spooled = af_install::fsutil::read_regular(
         &ws.join(af_boundary::spool::SCRATCH)
             .join(af_boundary::spool::FILE),
@@ -2106,7 +2107,7 @@ fn retention(
         .iter()
         .filter(|r| matches!(&r.payload, Payload::SessionGeneration(g) if g.session_id == owner))
         .count() as u64;
-    let attempt = af_boundary::binding::latest_attempt(records).attempt;
+    let attempt = af_boundary::binding::session_latest(records).attempt;
     let observed = records.iter().any(|r| {
         matches!(&r.payload, Payload::RenderSubmitted(s)
             if s.attempt == Some(attempt) && s.generation == Some(generation)

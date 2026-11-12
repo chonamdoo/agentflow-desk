@@ -86,6 +86,9 @@ impl ProviderCategory {
 pub enum PlanRejectedReason {
     /// Proposal parallel-fanout §3.1 P2–P4 (a graph with a `fan_out` only).
     WriteScopeOverlap,
+    /// Proposal orchestrate-mode §0 rule S (2): a task's `write_scope`
+    /// overlaps the plan's `frozen` set (`orchestrate@1` only).
+    WriteScopeFrozen,
     WriteScopeWildcard,
     DependsOnUnsupported,
     SchemaInvalid,

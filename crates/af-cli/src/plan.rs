@@ -13,7 +13,11 @@
 //!   `plan-submit` schema; never counted against `max_plan_submissions`),
 //!   `secret_shaped` (a free string that looks like a credential: no text of
 //!   it reaches the ledger), `stale_spec_rev`, `max_tasks`,
-//!   `unassigned_criteria`, `bad_depends_on`, `write_scope`, `no_change`.
+//!   `unassigned_criteria`, `bad_depends_on`, `write_scope`, `no_change`;
+//!   for a graph with a `fan_out` also `write_scope_overlap`,
+//!   `write_scope_wildcard`, `depends_on_unsupported` and — `orchestrate@1`
+//!   only, whose plan may name a top-level `frozen` set (proposal
+//!   orchestrate-mode §0 rule S) — `write_scope_frozen`.
 //!
 //! A re-sent copy of the plan the plan node has not consumed yet is a no-op
 //! (`unchanged`, nothing recorded) — distinct from `no_change`, the
@@ -167,14 +171,30 @@ fn string_list(v: Option<&Value>, path: &str, min_items: usize, max: usize, e: &
     }
 }
 
+/// The most paths a plan's `frozen` set names.
+const FROZEN_MAX: usize = 64;
+
 /// The embedded `plan-submit` schema (assets/schemas/plan-submit.schema.json).
-fn schema_errors(v: &Value) -> Vec<Value> {
+/// `frozen` is a key of an `orchestrate@1` plan only (`frozen_ok`); for every
+/// other graph it stays an unknown key.
+fn schema_errors(v: &Value, frozen_ok: bool) -> Vec<Value> {
     let mut e = Errors(Vec::new());
     let Some(top) = v.as_object() else {
         e.push("$", "object", type_name(v));
         return e.0;
     };
     for key in top.keys() {
+        if key == "frozen" && frozen_ok {
+            match top.get("frozen") {
+                Some(Value::Array(items)) if items.len() > FROZEN_MAX => e.push(
+                    "$.frozen",
+                    &format!("array of at most {FROZEN_MAX} path(s)"),
+                    format!("array of {}", items.len()),
+                ),
+                frozen => string_list(frozen, "$.frozen", 0, 512, &mut e),
+            }
+            continue;
+        }
         if !["schema", "spec_rev", "tasks"].contains(&key.as_str()) {
             e.push(&format!("$.{}", scrub(key)), "no such key", "unknown key");
         }
@@ -370,9 +390,15 @@ fn overlaps(a: &str, b: &str, tracked: &[String]) -> bool {
 }
 
 /// P2–P4 of a plan for a graph with a `fan_out` (proposal parallel-fanout
-/// §3.1): no `**`, no `depends_on` (first unit), no overlapping task pair.
-/// Inputs are the plan and the base's tracked paths only (INV-1).
-fn parallel_rejection(tasks: &[Value], tracked: &[String]) -> Option<Map<String, Value>> {
+/// §3.1): no `**`, no `depends_on` (first unit), no overlapping task pair;
+/// then rule S (2) (proposal orchestrate-mode §0): no task scope overlaps
+/// the plan's `frozen` set, by the same conservative rule. Inputs are the
+/// plan and the base's tracked paths only (INV-1).
+fn parallel_rejection(
+    tasks: &[Value],
+    frozen: &[String],
+    tracked: &[String],
+) -> Option<Map<String, Value>> {
     let scope = |t: &Value| -> Vec<String> {
         t["write_scope"]
             .as_array()
@@ -422,7 +448,31 @@ fn parallel_rejection(tasks: &[Value], tracked: &[String]) -> Option<Map<String,
             }
         }
     }
+    let frozen_overlaps: Vec<Value> = tasks
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| {
+            scope(t)
+                .iter()
+                .any(|a| frozen.iter().any(|f| overlaps(a, f, tracked)))
+        })
+        .map(|(i, _)| json!({"path": format!("$.tasks[{i}].write_scope"), "expected": "disjoint from $.frozen (no slice writes a frozen path)", "got": "overlap"}))
+        .collect();
+    if !frozen_overlaps.is_empty() {
+        return Some(reject("write_scope_frozen", frozen_overlaps));
+    }
     None
+}
+
+/// The plan's `frozen` paths (an `orchestrate@1` plan; empty otherwise).
+pub(crate) fn frozen_of(plan: &Value) -> Vec<String> {
+    plan.get("frozen")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect()
 }
 
 fn reject(reason: &str, errors: Vec<Value>) -> Map<String, Value> {
@@ -453,8 +503,10 @@ fn reject(reason: &str, errors: Vec<Value>) -> Map<String, Value> {
 }
 
 /// `def_digest = sha256(criteria[{id, content_digest(requirement, verifier)}],
-/// write_scope, depends_on, verify, workspace)` (§5).
-fn def_digest(task: &Value, items: &BTreeMap<String, Value>) -> String {
+/// write_scope, depends_on, verify, workspace)` (§5) — plus the plan's
+/// `frozen` set when it names one (it narrows what every task may write;
+/// rule S, proposal orchestrate-mode §0).
+fn def_digest(task: &Value, items: &BTreeMap<String, Value>, frozen: &[String]) -> String {
     let criteria: Vec<Value> = task["criteria"]
         .as_array()
         .into_iter()
@@ -475,6 +527,10 @@ fn def_digest(task: &Value, items: &BTreeMap<String, Value>) -> String {
     // Only a task that names its test carries the key (older digests stay).
     if let Some(tf) = task.get("test_first") {
         def["test_first"] = tf.clone();
+    }
+    // Only a plan with a frozen set carries it (every other digest stays).
+    if !frozen.is_empty() {
+        def["frozen"] = json!(frozen);
     }
     sha256_hex(&canonical(&def))
 }
@@ -535,7 +591,10 @@ fn judge(bytes: &[u8], records: &[Record], tracked: Option<&[String]>) -> Judged
             ],
         ));
     }
-    let errors = schema_errors(&value);
+    let orchestrated = fold(records)
+        .graph()
+        .is_some_and(|g| af_core::graph::is_orchestrate(&g));
+    let errors = schema_errors(&value, orchestrated);
     if !errors.is_empty() {
         return Judged::Reject(reject("schema_invalid", errors));
     }
@@ -659,13 +718,21 @@ fn judge(bytes: &[u8], records: &[Record], tracked: Option<&[String]>) -> Judged
             }
         }
     }
+    let frozen = frozen_of(&value);
+    for (j, f) in frozen.iter().enumerate() {
+        if f.starts_with('/') || f.split('/').any(|c| c == "..") || f.contains('\0') {
+            errors.push(json!({"path": format!("$.frozen[{j}]"), "expected": "a relative path or glob inside the workspace", "got": "absolute or escaping"}));
+        }
+    }
     if !errors.is_empty() {
         return Judged::Reject(reject("write_scope", errors));
     }
     let fans_out = state
         .graph()
         .is_some_and(|g| g.graph.nodes.iter().any(|n| n.kind == Kind::FanOut));
-    if fans_out && let Some(rejected) = parallel_rejection(&tasks, tracked.unwrap_or_default()) {
+    if fans_out
+        && let Some(rejected) = parallel_rejection(&tasks, &frozen, tracked.unwrap_or_default())
+    {
         return Judged::Reject(rejected);
     }
     let item_values: BTreeMap<String, Value> = items
@@ -679,7 +746,7 @@ fn judge(bytes: &[u8], records: &[Record], tracked: Option<&[String]>) -> Judged
         .collect();
     let digested: Vec<Value> = tasks
         .iter()
-        .map(|t| json!({"task_id": t["task_id"], "def_digest": def_digest(t, &item_values)}))
+        .map(|t| json!({"task_id": t["task_id"], "def_digest": def_digest(t, &item_values, &frozen)}))
         .collect();
     let latest = records.iter().rev().find_map(|r| match &r.payload {
         Payload::PlanValidated(p) => Some(p.clone()),
@@ -800,9 +867,21 @@ pub fn run(opts: &PlanOpts) -> Outcome {
         Some((node.kind, node.scope, inv.via, has_plan))
     });
     let at_plan = active.is_some_and(|(kind, _, _, _)| kind == Kind::Plan);
-    let after_plan = active.is_some_and(|(kind, scope, _, has_plan)| {
-        has_plan && scope == af_core::graph::Scope::Run && !matches!(kind, Kind::Spec | Kind::Plan)
-    });
+    // In `orchestrate@1` a plan opens a round, and a round opens only at the
+    // plan node, through the rework edges (proposal orchestrate-mode §3): a
+    // plan sent anywhere else — during the survey, while slices run, before
+    // the integrated tree is verified — is no revision; nothing is recorded.
+    // (A revision there would skip the survey's report check or reserve new
+    // slice attempts while earlier generations may still run, INV-4.)
+    let orchestrated = state
+        .graph()
+        .is_some_and(|g| af_core::graph::is_orchestrate(&g));
+    let after_plan = !orchestrated
+        && active.is_some_and(|(kind, scope, _, has_plan)| {
+            has_plan
+                && scope == af_core::graph::Scope::Run
+                && !matches!(kind, Kind::Spec | Kind::Plan)
+        });
     // Caps first (v2.10.14): a capped plan node takes no submission.
     if at_plan
         && let af_core::Decision::Blocked(

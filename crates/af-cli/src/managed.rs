@@ -1286,12 +1286,13 @@ fn collect(cx: &Context) -> Outcome {
     ))
 }
 
-/// The validated plan body's `write_scope` per task (`runs/<run>/plan/<rev>.json`
-/// under the digest its `plan.proposed` recorded): `None` when it cannot be read.
-fn plan_scopes(
-    dir: &RunDir,
-    records: &[Record],
-) -> Option<std::collections::BTreeMap<String, Vec<String>>> {
+/// The validated plan body's `write_scope` per task and its `frozen` set
+/// (`runs/<run>/plan/<rev>.json` under the digest its `plan.proposed`
+/// recorded; `frozen` is empty for a plan without one): `None` when it cannot
+/// be read.
+type PlanScopes = (std::collections::BTreeMap<String, Vec<String>>, Vec<String>);
+
+fn plan_scopes(dir: &RunDir, records: &[Record]) -> Option<PlanScopes> {
     let at = records
         .iter()
         .rposition(|r| matches!(r.payload, Payload::PlanValidated(_)))?;
@@ -1319,7 +1320,28 @@ fn plan_scopes(
             .collect::<Option<Vec<_>>>()?;
         out.insert(id, scope);
     }
-    Some(out)
+    Some((out, crate::plan::frozen_of(&value)))
+}
+
+/// The changed paths a branch candidate may not carry (proposal parallel-
+/// fanout §3.2, orchestrate-mode §0 rule S): a path outside the task's
+/// `write_scope`, a path in the plan's `frozen` set — checked again here
+/// although the plan validator refused every scope that overlaps it — and a
+/// gitlink (its content is not in the diff a reviewer sees).
+fn not_publishable<'a>(
+    paths: &'a [String],
+    scope: &[String],
+    frozen: &[String],
+    gitlinks: &[String],
+) -> Vec<&'a String> {
+    paths
+        .iter()
+        .filter(|p| {
+            !af_evidence::glob::any(scope, p)
+                || af_evidence::glob::any(frozen, p)
+                || gitlinks.iter().any(|g| g == *p)
+        })
+        .collect()
 }
 
 /// A known branch failure after a proven stop (`task.failed{cause}`): the
@@ -1586,17 +1608,22 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
         })
         .unwrap_or(10_000);
     let paths = af_evidence::changed::changed_paths(&changed, max);
-    let scope = plan_scopes(&cx.dir, &records)
-        .and_then(|s| s.get(task).cloned())
+    let (scope, frozen) = plan_scopes(&cx.dir, &records)
+        .and_then(|(scopes, frozen)| Some((scopes.get(task).cloned()?, frozen)))
         .ok_or_else(|| {
             fail("the plan body of this run cannot be read under its digest; nothing published")
         })?;
-    let outside: Vec<&String> = paths
-        .paths
-        .iter()
-        .filter(|p| !af_evidence::glob::any(&scope, p) || gitlinks.iter().any(|g| g == *p))
-        .collect();
+    let outside = not_publishable(&paths.paths, &scope, &frozen, &gitlinks);
     if paths.truncated || !outside.is_empty() || !gitlinks.is_empty() {
+        let in_frozen = outside
+            .iter()
+            .filter(|p| af_evidence::glob::any(&frozen, p))
+            .count();
+        let frozen_note = if in_frozen > 0 {
+            format!(" ({in_frozen} in the plan's frozen set)")
+        } else {
+            String::new()
+        };
         return Err(branch_failed(
             cx,
             &lock,
@@ -1604,7 +1631,7 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
             n,
             "write_scope",
             &format!(
-                "{} changed path(s) outside the task's write_scope",
+                "{} changed path(s) outside the task's write_scope{frozen_note}",
                 outside.len().max(1)
             ),
         ));
@@ -1751,7 +1778,17 @@ impl IntegrationTree<'_> {
             crate::gitctl::Mode::Observe,
             &["ls-files", "--others", "--exclude-standard", "-z"],
         )?;
-        Ok(rc == 0 && out.is_empty())
+        // An untracked runtime record v2 itself writes (the host session's
+        // `.agent-flow-scratch/` spool and handoff — `orchestrate@1`'s
+        // orchestrator works in this workspace) is no change of the tree, as
+        // for the host's own observation (`verify::dirty`).
+        let changed = out.split(|b| *b == 0).filter(|p| !p.is_empty()).any(|p| {
+            let path = String::from_utf8_lossy(p);
+            !af_boundary::snapshot::RUNTIME_RECORD_PREFIXES
+                .iter()
+                .any(|prefix| path.starts_with(prefix))
+        });
+        Ok(rc == 0 && !changed)
     }
     fn additions_absent(&self, base: &str, candidate: &str) -> Result<bool, Fail> {
         let (rc, out, _) = self.run(
@@ -2155,5 +2192,49 @@ pub fn run(opts: &Options) -> Outcome {
             }
             collect(&cx)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::not_publishable;
+
+    fn list(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_frozen_path_is_never_published_even_inside_the_write_scope() {
+        // Proposal orchestrate-mode §0 rule S (§7 O4): the plan validator refuses
+        // every scope that overlaps `frozen`; collection holds the line again.
+        let paths = list(&["src/layout/Sidebar.tsx", "src/screens/a/x.tsx"]);
+        assert!(not_publishable(&paths, &list(&["src/**"]), &[], &[]).is_empty());
+        assert_eq!(
+            not_publishable(
+                &paths,
+                &list(&["src/**"]),
+                &list(&["src/layout/Sidebar.tsx"]),
+                &[]
+            ),
+            vec![&paths[0]]
+        );
+        assert_eq!(
+            not_publishable(&paths, &list(&["src/**"]), &list(&["src/layout/"]), &[]),
+            vec![&paths[0]]
+        );
+        // Outside the scope, and a gitlink, as before (proposal parallel-fanout §3.2).
+        assert_eq!(
+            not_publishable(&paths, &list(&["src/screens/**"]), &[], &[]),
+            vec![&paths[0]]
+        );
+        assert_eq!(
+            not_publishable(
+                &paths,
+                &list(&["src/**"]),
+                &[],
+                &list(&["src/screens/a/x.tsx"])
+            ),
+            vec![&paths[1]]
+        );
     }
 }

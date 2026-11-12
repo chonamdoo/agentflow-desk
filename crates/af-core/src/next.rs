@@ -874,6 +874,11 @@ impl State {
                 return Next::just(Decision::Blocked(match node.kind {
                     Kind::Review => Blocked::ReviewCap,
                     Kind::SpecCheck => Blocked::PlanRevsExhausted,
+                    // A red integrated tree past the round cap (`verify_run.fail
+                    // → plan`, proposal orchestrate-mode §3·§5): no round left.
+                    Kind::Verify if exp.node(&collector).is_some_and(|c| c.kind == Kind::Plan) => {
+                        Blocked::PlanRevsExhausted
+                    }
                     _ => Blocked::ReworkCap,
                 }));
             }
@@ -1353,12 +1358,10 @@ impl State {
         )
     }
 
-    /// The session's current attempt `(task, n)` (the latest reserved).
+    /// The session's current attempt `(task, n)`: the latest reserved
+    /// attempt of the session's task ([`session_reserved`]).
     fn session_attempt(&self) -> Option<(String, u64)> {
-        self.records.iter().rev().find_map(|r| match &r.payload {
-            Payload::AttemptReserved(a) => Some((a.task.clone(), a.attempt)),
-            _ => None,
-        })
+        session_reserved(&self.records).map(|a| (a.task.clone(), a.attempt))
     }
 
     fn spec_step(&self, inv: &Invocation) -> Step {
@@ -1552,10 +1555,16 @@ impl State {
                 },
             );
         };
-        if self
-            .records
-            .iter()
-            .any(|r| matches!(&r.payload, Payload::RunCreated(c) if c.managed_worker == Some(true)))
+        // A managed run launches its run-scope work as a managed worker — but
+        // in a graph with a fan_out the managed workers are the slices only:
+        // a run-scope agent_step there (`orchestrate@1`'s survey) is the
+        // orchestrator's, the run's host session (proposal orchestrate-mode
+        // §2·§3).
+        let fans_out = exp.graph.nodes.iter().any(|n| n.kind == Kind::FanOut);
+        if !fans_out
+            && self.records.iter().any(
+                |r| matches!(&r.payload, Payload::RunCreated(c) if c.managed_worker == Some(true)),
+            )
             && !self
                 .records
                 .iter()
@@ -3289,6 +3298,28 @@ impl State {
         self.fan_out_active()
             .is_some_and(|(_, _, _, node)| node.kind == Kind::FanOut)
     }
+}
+
+/// The task of the run's session attempt: the task of its first
+/// `attempt.reserved` (the one `start` reserves). In a graph with a fan_out it
+/// is `_run`, a task id no plan task can take, and no slice's reservation is
+/// ever the session's (proposal orchestrate-mode §3, unit brief O9); in every
+/// other graph every attempt of the run is this task's.
+pub fn session_task(records: &[Record]) -> Option<&str> {
+    records.iter().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) => Some(a.task.as_str()),
+        _ => None,
+    })
+}
+
+/// The latest `attempt.reserved` of the session's task ([`session_task`]):
+/// the attempt the run's host session holds now.
+pub fn session_reserved(records: &[Record]) -> Option<&crate::record::AttemptReserved> {
+    let task = session_task(records)?;
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) if a.task == task => Some(a),
+        _ => None,
+    })
 }
 
 /// The task verify `continue` should run for `records`.

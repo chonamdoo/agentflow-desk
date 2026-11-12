@@ -580,10 +580,12 @@ pub(crate) fn collect_handoff_bytes(
     l: &mut impl Ledger,
     bytes: Vec<u8>,
 ) -> Result<Option<Value>, Fail> {
-    let Some((task, attempt)) = l.records().iter().rev().find_map(|r| match &r.payload {
-        Payload::AttemptReserved(a) => Some((a.task.clone(), a.attempt)),
-        _ => None,
-    }) else {
+    // The handoff of the integration workspace is the run's host session's:
+    // its own attempt, never a slice's reservation made after it (INV-7,
+    // proposal orchestrate-mode §2, unit brief O9).
+    let Some((task, attempt)) =
+        af_core::next::session_reserved(l.records()).map(|a| (a.task.clone(), a.attempt))
+    else {
         return Ok(None);
     };
     let digest = sha256_hex(&bytes);
@@ -1518,8 +1520,12 @@ fn emit_render(
     root: &Path,
     run: &str,
     invocation: &str,
-    attempt: Option<u64>,
+    attempt: Option<(&str, u64)>,
 ) -> Result<Option<Value>, Fail> {
+    // The record names the task of the attempt it was rendered for (in a
+    // graph with a fan_out the session's `_run`, never the slice reserved
+    // last; unit brief O9).
+    let (task, attempt) = (attempt.map(|a| a.0.to_owned()), attempt.map(|a| a.1));
     let state = fold(l.records());
     let latest = l.records().iter().rev().find_map(|r| match &r.payload {
         Payload::RenderEmitted(e) if e.invocation == invocation && e.attempt == attempt => {
@@ -1627,10 +1633,6 @@ fn emit_render(
     if let Some(meta) = &r.rework {
         payload["rework_reasons"] = serde_json::to_value(meta).expect("serialises");
     }
-    let task = state.records().iter().rev().find_map(|x| match &x.payload {
-        Payload::AttemptReserved(a) => Some(a.task.clone()),
-        _ => None,
-    });
     l.push(rec(
         "render.emitted",
         payload,
@@ -1805,7 +1807,8 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 invocation,
             } => {
                 let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
-                let previous = af_boundary::binding::latest_attempt(l.records()).attempt;
+                // The attempt this one rotates from is the same task's.
+                let previous = af_boundary::binding::latest_of_task(l.records(), &task).attempt;
                 l.push(rec(
                     "attempt.reserved",
                     json!({"task": task, "attempt": attempt, "nonce": nonce, "cause": cause}),
@@ -1819,7 +1822,13 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     if fold(l.records()).fanning_out() {
                         continue;
                     }
-                    break;
+                    // In a graph with a fan_out the managed workers are the
+                    // slices: a run-scope agent_step (`orchestrate@1`'s
+                    // survey) is the host session's attempt, carried and
+                    // costed like any host attempt (orchestrate-mode §2).
+                    if !crate::managed::parallel(l.records()) {
+                        break;
+                    }
                 }
                 carry_owner(root, run, previous, attempt, &nonce);
                 l.push(rec(
@@ -1835,8 +1844,8 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 attempt,
                 ..
             } => {
-                let n = attempt.as_ref().map(|a| a.1);
-                out.render = emit_render(l, dir, root, run, &invocation, n)?;
+                let at = attempt.as_ref().map(|(t, n)| (t.as_str(), *n));
+                out.render = emit_render(l, dir, root, run, &invocation, at)?;
                 // The recorded render may overflow the budget: decide again
                 // once, then stop.
                 if fold(l.records()).decide() != Decision::Render {

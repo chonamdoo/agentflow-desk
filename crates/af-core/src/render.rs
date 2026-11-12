@@ -1431,10 +1431,16 @@ pub fn render(state: &State, inputs: &Inputs<'_>) -> Option<Render> {
         Payload::PlanValidated(p) => Some(p.rev),
         _ => None,
     });
-    let attempt = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::AttemptReserved(a) => Some((a.task.clone(), a.attempt)),
-        _ => None,
-    });
+    // The attempt of the invocation rendered: a slice instance's own task, or
+    // the session's (in a graph with a fan_out never another task's latest
+    // reservation; everywhere else every attempt is the session task's).
+    let attempt = match crate::graph::instance_path(&inv.path) {
+        Some((_, task, _)) => records.iter().rev().find_map(|r| match &r.payload {
+            Payload::AttemptReserved(a) if a.task == task => Some((a.task.clone(), a.attempt)),
+            _ => None,
+        }),
+        None => crate::next::session_reserved(records).map(|a| (a.task.clone(), a.attempt)),
+    };
     let round = records.iter().rev().find_map(|r| match &r.payload {
         Payload::EdgeTaken(e) if e.to_invocation == inv.id => e.round,
         _ => None,
