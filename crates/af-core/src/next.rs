@@ -2433,6 +2433,10 @@ enum Inst {
     Spawn,
     /// A launched generation whose stop or collection is not recorded yet.
     Running,
+    /// The instance's new attempt waits until an earlier generation of its
+    /// task — this attempt, launched before a revision gave the fan_out a new
+    /// instance of the task — has stopped (INV-4).
+    Deferred(u64),
 }
 
 /// A branch candidate the controller published (`task.published`).
@@ -2501,6 +2505,29 @@ impl State {
 
     fn next_attempt(&self, task: &str) -> u64 {
         self.latest_attempt.get(task).copied().unwrap_or(0) + 1
+    }
+
+    /// The attempt of a launched generation of `task` without the quiescent
+    /// stop receipt of its original supervisor — the only stop there is
+    /// (§3.7; PID liveness is none) — if one exists.
+    fn running_generation(&self, task: &str) -> Option<u64> {
+        let (mut launched, mut stopped) = (BTreeSet::new(), BTreeSet::new());
+        for r in self
+            .records
+            .iter()
+            .filter(|r| r.task.as_deref() == Some(task))
+        {
+            match &r.payload {
+                Payload::ManagedAllocated(a) => {
+                    launched.insert(a.attempt);
+                }
+                Payload::ManagedStopped(s) if s.quiescent => {
+                    stopped.insert(s.attempt);
+                }
+                _ => {}
+            }
+        }
+        launched.difference(&stopped).next().copied()
     }
 
     /// Retries a branch used in this plan rev (failed generations and
@@ -2628,7 +2655,7 @@ impl State {
                     act.get_or_insert((d, e));
                 }
                 Inst::Spawn => spawn = true,
-                Inst::Running => {}
+                Inst::Running | Inst::Deferred(_) => {}
             }
         }
         // An instance's block is the run's (§3.3): running generations go on,
@@ -2760,6 +2787,14 @@ impl State {
                 && self.retries(task, plan_seq) >= policy.limits.max_attempts
             {
                 return Inst::Blocked(Blocked::AttemptCap);
+            }
+            // INV-4 (design §4.3): no new attempt of a task while an earlier
+            // generation of it runs. Only a revision taken during the fan-out
+            // leaves one running (a plan or SPEC revision gives the next
+            // fan_out a new instance of the same task id): its rotation waits
+            // for the stop receipt of that generation's supervisor.
+            if let Some(running) = self.running_generation(task) {
+                return Inst::Deferred(running);
             }
             Inst::Act(
                 Decision::Spawn,
@@ -3291,6 +3326,33 @@ impl State {
                 Inst::Blocked(_)
             )
         })
+    }
+
+    /// The branch rotations the active fan_out defers now (INV-4), in
+    /// `task_id` order: `(task, the attempt still running)` for each instance
+    /// whose new attempt waits until an earlier generation of its task stops.
+    pub fn deferred_rotations(&self) -> Vec<(String, u64)> {
+        let Some((exp, policy, inv, node)) = self.fan_out_active() else {
+            return Vec::new();
+        };
+        let (Some(sub), Some((plan_seq, tasks))) =
+            (exp.subgraph_of(&node.name), self.bound_plan(&inv))
+        else {
+            return Vec::new();
+        };
+        if node.kind != Kind::FanOut {
+            return Vec::new();
+        }
+        let fuel = exp.fuel_bound(&policy.limits);
+        tasks
+            .into_iter()
+            .filter_map(|t| {
+                match self.instance(sub, &policy, &inv, &node.name, plan_seq, &t, fuel) {
+                    Inst::Deferred(n) => Some((t, n)),
+                    _ => None,
+                }
+            })
+            .collect()
     }
 
     /// Whether the active invocation is a `fan_out`.

@@ -333,6 +333,26 @@ pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Optio
         (Blocked::ClaimMissing, _) => {
             "the integration workspace is gone or was replaced; abort the run".to_owned()
         }
+        // INV-4: a branch rotation the fan-out defers until a worker launched
+        // before the run's last revision has stopped.
+        (Blocked::UnknownUnresolved, _) => {
+            let deferred = af_core::next::fold(records).deferred_rotations();
+            if deferred.is_empty() {
+                return None;
+            }
+            let waits: Vec<String> = deferred
+                .iter()
+                .map(|(task, n)| {
+                    format!("branch {task}: its new attempt waits until attempt {n} has stopped")
+                })
+                .collect();
+            format!(
+                "{} — that worker was launched before the run's last revision and still runs \
+                 (INV-4: one running attempt per task); once its supervisor records the stop, \
+                 `af continue --worktree {ws}` reserves the new attempt",
+                waits.join("; ")
+            )
+        }
         _ => return None,
     })
 }
