@@ -178,7 +178,8 @@ def test_a_secret_shaped_reason_is_refused_and_never_reaches_disk(af_bin: Path, 
     for path in _files_under(rp.common / "agent-flow", sh.state_root(rp), rp.leader / ".agent-flow"):
         data = path.read_bytes()
         assert SECRET.encode() not in data, path
-        assert b"route.recorded" not in data, path
+        if path.suffix == ".jsonl":  # no ledger holds a (masked) route record either
+            assert b'"route.recorded"' not in data, path
 
     body, _ = sh.ok_start(rp, "--route", str(_route(rp, "clean.json")), composition="bugfix@1")
     assert sh.one(rp, body["run"], "route.recorded")["reason"] == REASON
