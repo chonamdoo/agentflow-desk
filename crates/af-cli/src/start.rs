@@ -40,7 +40,7 @@ use crate::principal::{self, Principal};
 use crate::store::RunDir;
 use crate::{VERSION, claim, decl, project, stack};
 
-pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--spec <file>] \
+pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--route <file>] [--spec <file>] \
                          [--profile <id>[:<root>]] [--model <role>=<name>]… [--allow-dirty] \
                          [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed]";
 
@@ -51,6 +51,9 @@ const TASK: &str = "t1";
 #[derive(Debug, Default)]
 pub struct Options {
     composition: Option<String>,
+    /// Proposal work-type-router §3.1: the agent's `route.json` (its choice
+    /// of `--composition`, recorded as advice only).
+    route: Option<String>,
     spec: Option<String>,
     profile: Option<String>,
     models: Vec<String>,
@@ -75,6 +78,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--managed" if !o.managed => o.managed = true,
             "--composition" if o.composition.is_none() => o.composition = Some(value(arg)?),
+            "--route" if o.route.is_none() => o.route = Some(value(arg)?),
             "--spec" if o.spec.is_none() => o.spec = Some(value(arg)?),
             "--profile" if o.profile.is_none() => o.profile = Some(value(arg)?),
             "--model" => o.models.push(value(arg)?),
@@ -157,6 +161,31 @@ fn fail(code: &'static str, message: impl Into<String>) -> Refusal {
 
 fn decl_refusal(e: DeclError) -> Refusal {
     refuse("declaration", e.to_string())
+}
+
+fn route_refusal(r: crate::routing::Refused) -> Refusal {
+    refuse(r.code, r.message)
+}
+
+/// `--route <file>` (proposal work-type-router §3.1·§3.4): the file read once
+/// (at most 64 KiB) and checked against the kit routing table.
+fn read_route(ctx: &Ctx, path: &str) -> R<Value> {
+    const MAX: u64 = 64 * 1024;
+    let full = ctx.cwd.join(path);
+    let invalid = |why: String| refuse("route_invalid", format!("--route {path}: {why}"));
+    let file = fs::File::open(&full).map_err(|e| invalid(e.to_string()))?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(invalid("not a regular file".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| invalid(e.to_string()))?;
+    if bytes.len() as u64 > MAX {
+        return Err(invalid(format!("larger than {MAX} bytes")));
+    }
+    let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+    crate::routing::read(path, &bytes, &ids).map_err(route_refusal)
 }
 
 fn git_refusal(e: gitctl::Failure) -> Refusal {
@@ -2892,7 +2921,33 @@ fn reuse_spec_banner(
 fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     // Composition and declarations.
     let decls = declarations(ctx).map_err(decl_refusal)?;
-    let comp = composition(opts, &decls)?;
+    // Proposal work-type-router §3.1·§3.4: the agent's route is checked
+    // before the composition resolves (the routing table, V19 (a)), then
+    // bound to it (choice = --composition, the team pin wins, supersedes an
+    // aborted run). It changes only `selected_by` and adds `route.recorded`.
+    let route = match &opts.route {
+        None => None,
+        Some(path) => Some(read_route(ctx, path)?),
+    };
+    if let Some(route) = &route
+        && opts.composition.is_none()
+    {
+        return Err(route_refusal(crate::routing::without_composition(route)));
+    }
+    let mut comp = composition(opts, &decls)?;
+    if let Some(route) = &route {
+        let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
+        crate::routing::bind(
+            route,
+            opts.composition.as_deref(),
+            &format!("{}@{}", comp.id, comp.version),
+            team_pin,
+        )
+        .map_err(route_refusal)?;
+        crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
+            .map_err(route_refusal)?;
+        comp.selected_by = "agent";
+    }
     if let Some(min) = decls
         .team
         .as_ref()
@@ -3465,6 +3520,20 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             None,
         ),
     ];
+    // Proposal work-type-router §3.4: the agent's statement, right after
+    // `run.created` (advice only; its `reason` passes the writer's secret check).
+    if let Some(route) = &route {
+        records.insert(
+            1,
+            record(
+                "route.recorded",
+                crate::routing::payload(route),
+                actor.clone(),
+                None,
+                None,
+            ),
+        );
+    }
     if let Some(requested) = ineffective_budget_request {
         records.push(record(
             "policy.override",
@@ -3676,7 +3745,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             }
         },
     ));
-    let report = json!({
+    let mut report = json!({
         "run": run,
         "ws": {"name": ws_name, "path": ws_path.to_string_lossy(), "branch": branch, "base_oid": base.oid},
         "composition": {"id": comp.id, "version": comp.version, "selected_by": comp.selected_by},
@@ -3686,6 +3755,9 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "reviewers": reviewers,
         "spec_rev": spec_bytes.as_ref().map(|_| 1),
     });
+    if let Some(route) = &route {
+        report["route"] = crate::routing::payload(route);
+    }
     Ok(Plan {
         run,
         ws_name,

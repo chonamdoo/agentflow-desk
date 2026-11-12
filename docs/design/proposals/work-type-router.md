@@ -193,3 +193,22 @@ guard(fixture host, 모델 호출 0):
 4. 잘못된 선택의 조기 정지: 첫 `contract.broken`·`test_first.missing`에서 사용자에게 멈춤(`@blocked`) / 현행처럼 `rework_cap`까지.
 5. 첫 단위의 후보 집합: main의 두 그래프(`core-stage1@1`·`bugfix@1`)로 시작 / `refactor@1`·`figure-out@1` 병합 뒤 시작.
 6. 측정의 과제 집합·라벨 기준·예산.
+
+## 10. 첫 단위 구현 (2026-11-12, 브랜치 `graph-router`)
+머리말의 필요성 판정("현재 데이터로는 만들지 않는다")과 별개로 소유자가 이 단위를 명시적으로 요청했다. 기능은 opt-in(`--route`)이고 candidate이며 §8 측정은 하지 않았다(모델 0회). §9 결정은 다음과 같이 받았다: 1 안 A(안 B·`select` kind 없음), 2 V19 (a), 3 팀 pin이 이긴다 — 다른 choice는 `route_conflicts_team_pin`(rc 2), 허용 집합·금지 플래그 없음, 4 조기 정지 없음(`rework_cap` 그대로), 5 후보는 기준 커밋의 kit 내장 그래프 넷(`core-stage1@1`·`bugfix@1`·`refactor@1`·`figure-out@1`).
+
+**구현된 것.**
+- `assets/compositions/routing.yaml`(schema 1, `entries[{id, ends_in: pr|report, use_when, gate, wrong_choice}]`)과 `af composition list --routing`(그 바이트 그대로, 일반 명령, 쓰기 0).
+- `af start --composition <id>@<v> --route <route.json>`. 검사 순서(모두 rc 2, 쓰기 0, genesis 봉인 전): 파일·모양 `route_invalid` → 표 밖 `choice`·`considered` `route_not_in_table`(composition을 풀기 전) → `--composition` 없음 `route_choice_mismatch` → 기존 composition 해석 → `choice ≠` 해석된 `id@version` `route_choice_mismatch` → 팀 pin 불일치 `route_conflicts_team_pin` → `supersedes` `route_supersedes_not_aborted` → (기존 검사들) → genesis 봉인의 공통 비밀 검사 `secret_shaped`(필드 경로 `payload.reason`만 보고).
+- `route.recorded`(af-core `RouteRecorded`, 닫힌 필드)는 `run.created` 바로 뒤(seq 2) 1건, actor는 제어기, payload는 route 파일의 다섯 키 그대로. `bundle.pinned.graph.selected_by: agent`(enum `explicit|team_pin|agent`), `start` 보고의 `composition.selected_by`와 `route`. `reason`은 `FREE_STRING_FIELDS`·`free_strings()`에 등록되어 writer 검사·`export --redact-free-text`가 같은 목록을 쓴다.
+- `next()`에는 `route.recorded`를 읽는 경로가 없다(타입은 파싱만 되고 어느 kind도 소비하지 않는다). V13(5단계 술어)은 코드에 없으므로 설계 §10.5 V13의 참조 불가 목록에 `route.recorded`를 적었다.
+
+**설계와 다르게 정했거나 설계가 정하지 않은 것.**
+1. §1·§3.1 "팀 pin이 이긴다(지금 규칙)"와 설계 §6 `start` 행 "composition 불일치는 rc 2"는 기준 코드(`c243ce8`)와 다르다: 지금은 `--composition`이 팀 pin보다 우선하고 `selected_by: explicit`로 시작된다. "`--route` 없는 start는 지금과 같다"를 지키기 위해 이 경로는 바꾸지 않았다(별도 과제). `--route`가 있을 때만 팀 pin(`{id, version}`이든 `{path, blob_digest}`이든)과 다른 choice를 거부한다.
+2. `route.json`은 JSON이다(엄격 로더: 중복 키 거부, 64 KiB 상한). 다섯 키는 모두 있어야 한다(`supersedes: null` 포함). `considered`는 표의 id만, 최대 4개, **중복 금지**(설계는 중복을 말하지 않았다; 집합으로 읽었다). 비어 있어도 된다.
+3. `--route`는 `--composition`을 대신하지 않는다: 없으면 `route_choice_mismatch`. 비교 대상은 해석된 `id@version`이다(`--composition bugfix`도 `bugfix@1`).
+4. `supersedes`의 "aborted"는 이 저장소의 그 run ledger에 `run.aborted`가 있다는 뜻이다. 없는 run id도 같은 코드로 거부한다.
+5. 표에 `ends_in`을 더했다: 표가 P 대상(코드 그래프, `pr`)인지 밖(`figure-out@1`, `report`)인지를 스스로 말하고, kit 시험이 그 값을 그래프의 done disposition과 대조한다. P 시험은 `pr` 항목에만 적용한다.
+6. `status` 행은 `selected_by: agent`인 run에만 `composition_selected_by: "agent"`를 더한다(명시·팀 pin run의 행은 그대로 — 현행 출력 무변경). export는 ledger 사본에 pin과 기록을 그대로 싣는다.
+7. 결정 무관성 guard(§7 guard 4)는 레코드가 없는 ledger와 비교할 때 그 행을 빼고 뒤 seq를 하나씩 당긴 투영을 쓴다(`facts`·`inputs`·`receipt_ref`·replay 행의 seq만 투영; 그 밖은 바이트 그대로). 같은 배치의 route ledger끼리는 투영 없이 digest까지 비교한다.
+8. M3는 표에 P를 깨는 kit 그래프를 더하는 변형(`quick@1` = `core-stage1@1`에서 verify를 뺀 자산 + 표 항목)으로 시험했다: guard 5가 P(verify 비지배)와 validator V09를 함께 보고한다.

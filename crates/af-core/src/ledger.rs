@@ -354,6 +354,11 @@ mod tests {
                 json!({"path": "h", "sha256": "d", "checkpoint_seq": 1, "final": true,
                 "valid": false, "reason": secret})
             ),
+            (
+                "route.recorded",
+                json!({"schema": 1, "choice": "bugfix@1", "considered": ["bugfix@1"],
+                "reason": secret, "supersedes": null})
+            ),
         ];
         // every enumerated field, in the first and in a later position
         for items in [json!([item(secret)]), json!([item(ok), item(secret)])] {

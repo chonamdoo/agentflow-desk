@@ -1377,11 +1377,32 @@ pub struct GraphSource {
     pub author: String,
 }
 
+/// Who chose the run's composition (display and measurement only, never a
+/// gate input): `--composition`, the team pin, or an agent through
+/// `start --route` (proposal work-type-router §3.4).
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphSelectedBy {
     Explicit,
     TeamPin,
+    Agent,
+}
+
+/// `route.recorded` (proposal work-type-router §3.4): the agent's statement
+/// of why it chose the run's composition, recorded once right after
+/// `run.created` by `start --route`. Advice only — no handler of `next()`
+/// reads it; whether the choice was right shows in the chosen graph's own
+/// gates. `choice` and `considered` are routing-table ids (`<id>@<v>`),
+/// `reason` is free text (≤ 512 B, the common secret check), `supersedes`
+/// the UUIDv7 of an aborted run of the same repository (measurement link).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RouteRecorded {
+    pub schema: u64,
+    pub choice: String,
+    pub considered: Vec<String>,
+    pub reason: String,
+    pub supersedes: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -2080,6 +2101,7 @@ pub enum Payload {
     ApprovalDecision(ApprovalDecision),
     DecisionOpened(DecisionOpened),
     ApprovalUserDecision(ApprovalUserDecision),
+    RouteRecorded(RouteRecorded),
 }
 
 macro_rules! record_types {
@@ -2169,6 +2191,7 @@ record_types! {
     "approval.findings" => ApprovalFindings,
     "decision.opened" => DecisionOpened,
     "approval.user_decision" => ApprovalUserDecision,
+    "route.recorded" => RouteRecorded,
 }
 
 fn is_approval_kind(kind: &str) -> bool {
@@ -2262,6 +2285,28 @@ mod tests {
             serde_json::to_value(&report).unwrap(),
             json!({"sha": "s", "disposition": "report"})
         );
+    }
+
+    #[test]
+    fn route_recorded_is_a_closed_record_and_agent_is_a_selection() {
+        let route = json!({"schema": 1, "choice": "bugfix@1", "considered": ["core-stage1@1", "bugfix@1"],
+            "reason": "a reproducible defect", "supersedes": null});
+        let Ok(Payload::RouteRecorded(parsed)) = parse_payload("route.recorded", route.clone())
+        else {
+            panic!("route.recorded parses");
+        };
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), route);
+        let mut extra = route.clone();
+        extra["confidence"] = json!(0.9);
+        assert!(parse_payload("route.recorded", extra).is_err());
+        let mut wrong = route;
+        wrong["considered"] = json!("bugfix@1");
+        assert!(parse_payload("route.recorded", wrong).is_err());
+        assert_eq!(
+            serde_json::from_value::<GraphSelectedBy>(json!("agent")).unwrap(),
+            GraphSelectedBy::Agent
+        );
+        assert!(serde_json::from_value::<GraphSelectedBy>(json!("router")).is_err());
     }
 
     #[test]

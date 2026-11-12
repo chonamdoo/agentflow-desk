@@ -55,6 +55,7 @@ mod project;
 mod recorder;
 mod render_cmd;
 mod review;
+mod routing;
 mod runsel;
 mod sandbox_cmd;
 mod skill_apply;
@@ -92,7 +93,8 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
                      | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> | af replay --export <file> \
                      | af export --run <uuidv7> --out <file> [--redact-free-text] [--support] \
-                     | af start --composition <id> [--managed] [options] \
+                     | af start --composition <id> [--route <file>] [--managed] [options] \
+                     | af composition list --routing \
                      | af run-tasks --run <uuidv7> --provider claude|codex \
                      | af run-tasks --collect --run <uuidv7> \
                      | af cancel --run <uuidv7> (--task <id>|--all) \
@@ -205,6 +207,9 @@ enum Command {
     Managed(managed::Options),
     Version,
     KitAssetsList,
+    /// `composition list --routing`: the kit routing table's bytes
+    /// (proposal work-type-router §3.1·§3.3; read only, writes nothing).
+    RoutingTable,
     BoundaryDumpConstants,
     LauncherAsBare(String),
     Replay(String),
@@ -312,6 +317,7 @@ fn parse(args: &[String]) -> Option<Command> {
     match words.as_slice() {
         ["--version"] => Some(Command::Version),
         ["kit", "assets", "--list"] => Some(Command::KitAssetsList),
+        ["composition", "list", "--routing"] => Some(Command::RoutingTable),
         ["boundary", "--dump-constants"] => Some(Command::BoundaryDumpConstants),
         ["boundary", "--launcher-as-bare", word] => {
             Some(Command::LauncherAsBare((*word).to_owned()))
@@ -689,6 +695,15 @@ fn run(command: &Command) -> Outcome {
         Command::Skill(args) => skill_cmd::run(args),
         Command::Gc(apply) => gc(*apply),
         Command::Doctor(refresh) => doctor::run(*refresh),
+        Command::RoutingTable => routing::table_bytes()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .map(|text| (text.to_owned(), 0))
+            .ok_or_else(|| {
+                (
+                    format!("{} is not embedded as UTF-8 text", routing::TABLE),
+                    1,
+                )
+            }),
         other => Ok((stub(other), 0)),
     }
 }

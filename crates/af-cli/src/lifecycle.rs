@@ -2095,6 +2095,12 @@ fn row_projection(row: &mut Value, view: &RunView, w: &Where, now: i64) {
         _ => None,
     }) {
         row["composition"] = json!(format!("{}@{}", bundle.graph.id, bundle.graph.version));
+        // Proposal work-type-router §3.4: an agent's choice (`start --route`)
+        // is shown — display and measurement only; explicit and team-pinned
+        // runs keep their rows as they were.
+        if bundle.graph.selected_by == af_core::record::GraphSelectedBy::Agent {
+            row["composition_selected_by"] = json!("agent");
+        }
         row["stacks"] = json!(
             bundle
                 .profile
