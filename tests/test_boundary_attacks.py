@@ -457,6 +457,8 @@ FREE = {
     # §35 5·6: a declared decision (from a secret-checked handoff) and its answer text.
     ("DecisionOpened", "id"), ("DecisionOpened", "question"), ("DecisionOpened", "options"),
     ("ApprovalUserDecision", "text"),
+    # proposal work-type-router §3.4: the agent's reason for its composition choice (<= 512 B, advisory).
+    ("RouteRecorded", "reason"),
 }
 
 
@@ -575,6 +577,9 @@ CONTROLLED = {
     ("WsReleased", "ws"),
     # §32.x feat/1b-multi 2: the carried registration file (adapter constant) and its digest.
     ("WsHostRegistration", "file"), ("WsHostRegistration", "digest"),
+    # proposal work-type-router §3.4: routing-table ids (`<id>@<v>`, checked against the kit table at
+    # `start`) and the UUIDv7 of an aborted run of the same repository.
+    ("RouteRecorded", "choice"), ("RouteRecorded", "considered"), ("RouteRecorded", "supersedes"),
 }
 
 
@@ -601,6 +606,20 @@ def test_every_free_string_field_of_the_schema_is_checked(run_af):
     assert {tuple(x) for x in constants["free_string_fields"]} == FREE
     assert fields == FREE | CONTROLLED, (
         f"classify new schema string fields as free text or controlled: {sorted(fields ^ (FREE | CONTROLLED))}")
+
+
+def test_route_recorded_strings_are_classified_and_its_reason_is_secret_checked(run_af):
+    """원장 해당 없음 — 제안 work-type-router §3.4·설계 §5·§13(d): `route.recorded`의 String 필드는 모두 분류된다 — `reason`은
+    자유 문자열(실행 kit의 `secret_shaped()` 검사 대상), `choice`·`considered`·`supersedes`는 통제 값(표 id·aborted run의
+    UUIDv7, `start`가 모양을 검사). 기존 미분류 필드(`ActionRef`·`CommandApplied`)와 무관하게 이 레코드만 본다."""
+    constants = json.loads(run_af("boundary", "--dump-constants").stdout)
+    assert ("RouteRecorded", "reason") in {tuple(x) for x in constants["free_string_fields"]}, (
+        "the running kit's common secret check does not cover route.recorded.reason")
+    source = (REPO_ROOT / "crates" / "af-core" / "src" / "record.rs").read_text("utf-8")
+    fields = {f for f in _string_fields(source) if f[0] == "RouteRecorded"}
+    assert fields == {("RouteRecorded", n) for n in ("choice", "considered", "reason", "supersedes")}, fields
+    assert fields <= FREE | CONTROLLED and not (fields & FREE & CONTROLLED)
+    assert fields & FREE == {("RouteRecorded", "reason")}
 
 
 # --- cd recognition and semantics (H1·H2·H3) -----------------------------------------
