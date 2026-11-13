@@ -4563,3 +4563,6 @@ mod parallel_tests {
         assert_eq!(drive(&mut list).decision, Decision::Spawn);
     }
 }
+
+#[cfg(test)]
+mod revision_interleavings;

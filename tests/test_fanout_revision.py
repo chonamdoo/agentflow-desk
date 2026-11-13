@@ -26,6 +26,7 @@ for the held worker. Nothing here imports the implementation.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
 
@@ -220,18 +221,23 @@ def test_r1_a_plan_revision_during_fan_out_waits_for_the_running_generation_befo
 
 # --- R2: a confirmed SPEC revision during fan-out (`parallel@1`) ---------------------------------------------
 
+def stop_before(rp, body, task: str) -> None:
+    """INV-4 across a cancel: every newer attempt of `task` is reserved after the stop receipt of its attempt 1."""
+    stops = [r["seq"] for r in tp.of_task(rp, body, "managed.stopped", task) if r["attempt"] == 1]
+    newer = [r["seq"] for r in tp.of_task(rp, body, "attempt.reserved", task) if r["payload"]["attempt"] > 1]
+    assert not newer or (stops and min(newer) > stops[0]), (newer, stops)
+
+
 def test_r2_a_confirmed_spec_revision_during_fan_out_never_starts_a_new_attempt_beside_the_running_one(
         af_bin: Path, tmp_path: Path):
-    """설계 §4.3 INV-4·R11 §4.1·§5.1·§5.5·제안 parallel-fanout §3.7 — `parallel@1`에서 가지 t1의 첫 generation이 도는
-    동안 사용자가 SPEC 변경을 확인한다(에이전트가 int ws의 spec artifact를 고치고 `continue`가 관측, `spec confirm`이
-    `spec.delta_confirmed{rev 2}` 기록). `continue`는 `stale(spec)` revision(spec rev 2 → plan 노드)을 밟고, rev 2에 묶인
-    plan이 다음 fan_out을 연다. 그 뒤 run이 주는 모든 걸음 — `continue`, spec commit, `int_moved`의 자체 재개(사용자의
-    git이 int ws를 기록된 HEAD로 되돌림), launch — 어디에서도 그 worker가 도는 동안 t1의 새 attempt 예약·token·launch는
-    없다. 옛 generation이 멈춘 뒤에만 t1 attempt 2가 예약된다. 확인된 revision은 기록에 남고(spec rev 2), worker spawn
-    총수는 §3 상한 안이다."""
+    """설계 §4.3 INV-4·R11 §4.1·§5.1·§5.5·제안 parallel-fanout §3.7·§10.3 결정 2·4 — `parallel@1`에서 가지 t1의 첫 generation이
+    도는 동안 사용자가 t1의 기준을 바꾸는 SPEC 변경을 확인한다(에이전트가 int ws의 spec artifact를 고치고 `continue`가 관측,
+    `spec confirm`이 `spec.delta_confirmed{rev 2}` 기록). 편집은 `int_moved`가 아니라 대기이고, `continue`는 `stale(spec)`
+    revision(spec rev 2 → 제어기 SPEC commit → plan 노드)을 밟고, rev 2에 묶인 plan이 다음 fan_out을 연다. 그 fan_out은 바뀐
+    t1의 도는 attempt를 취소한다. 그 worker가 도는 동안의 모든 걸음 — `continue`, plan 제출, launch — 에서 t1의 새 attempt
+    예약·token·launch는 없고, t1 attempt 2는 그 stop receipt 뒤에만 예약된다. 바뀌지 않은 t2는 다시 돌지 않는다. run은 spec
+    rev 2로 done이고 worker spawn 총수는 상한 안이다."""
     rp, body = tp.setup(af_bin, tmp_path, worker=HOLD)
-    ws = sh.ws_of(body)
-    recorded_head = ih.git(ws, "rev-parse", "HEAD")
     tp.to_spawn(rp, body)
     held = held_fan_out(rp, body)
     try:
@@ -239,8 +245,9 @@ def test_r2_a_confirmed_spec_revision_during_fan_out_never_starts_a_new_attempt_
         held.check("continue: t2 verified")
 
         edit_spec(rp, body, "task one adds its file under src/a", "task one adds its file under src/a, twice")
-        sh.cont(rp, body["run"], extra_env=HOST)
+        pending = sh.cont(rp, body["run"], extra_env=HOST)
         held.check("continue: the delta observed")
+        assert tp.decision(pending) == {"decision": "wait", "on": "spec_delta_pending"}, pending.stdout
         confirmed = confirm(rp, body)
         held.check("spec confirm")
         assert confirmed.returncode == 0, confirmed.stdout + confirmed.stderr
@@ -253,39 +260,28 @@ def test_r2_a_confirmed_spec_revision_during_fan_out_never_starts_a_new_attempt_
                                    name="revised-plan.json")
         held.check("plan submit (spec rev 2)")
         assert replanned.returncode == 0, replanned.stdout + replanned.stderr
-        sh.cont(rp, body["run"], extra_env=HOST)
-        held.check("continue: the plan of spec rev 2")
-        sh.commit_spec(rp, ws)
-        sh.cont(rp, body["run"], extra_env=HOST)
-        held.check("continue: the SPEC committed")
-        # int_moved's own resume (proposal parallel-fanout §3.7): the user's git moves the int ws back.
-        rp.git("reset", "-q", "--hard", recorded_head, cwd=ws)
-        resumed = sh.cont(rp, body["run"], extra_env=HOST)
-        held.check("continue: the int ws at its recorded HEAD")
-        rc, out, err = tp.done_with(tp.launch(rp, body, "t1"), 60)
-        held.check("run-tasks --task t1")
-        assert rc == 2, out + err
-        if tp.decision(resumed) == {"decision": "spawn"}:
-            rc, out, err = tp.done_with(tp.launch(rp, body))
-            held.check("run-tasks (the scheduler)")
-            assert rc == 0, out + err
-        waiting = sh.cont(rp, body["run"], extra_env=HOST)
-        held.check("continue: the branches the run may launch have run")
-        assert tp.decision(waiting) == {"decision": "blocked", "reason": "unknown_unresolved"}, waiting.stdout
-        detail = deferred_detail(waiting)
-        assert "t1" in detail and "attempt 1" in detail and "stop" in detail, detail
-
-        held.release()
+        fanned = sh.cont(rp, body["run"], extra_env=HOST)
+        stop_before(rp, body, "t1")
+        assert [(c["payload"]["task"], c["payload"]["attempt"]) for c in tp.records(rp, body, "attempt.cancelled")] \
+            == [("t1", 1)], fanned.stdout + fanned.stderr
+        rc, out, err = tp.done_with(held.supervisor, 120)
         assert not alive(held.pid)
         stopped = held.stopped_seq()
+        stop_before(rp, body, "t1")
+        assert not tp.of_task(rp, body, "task.published", "t1")  # the cancelled generation's work is not adopted
         after = sh.cont(rp, body["run"], extra_env=HOST)
         assert tp.decision(after) == {"decision": "spawn"}, after.stdout + after.stderr
         reserved = tp.of_task(rp, body, "attempt.reserved", "t1")
         assert [r["payload"]["attempt"] for r in reserved] == [1, 2]
         assert reserved[1]["seq"] > stopped, (reserved[1]["seq"], stopped)
         assert [c["payload"]["rev"] for c in tp.records(rp, body, "spec.delta_confirmed")] == [2]
-        assert spawns(rp, body, "t1") == 1
+        rc, out, err = tp.done_with(tp.launch(rp, body, "t1"))
+        assert rc == 0, out + err
+        finished = sh.cont(rp, body["run"], extra_env=HOST)
+        assert tp.decision(finished) == {"decision": "done"}, finished.stdout + finished.stderr
+        assert (spawns(rp, body, "t1"), spawns(rp, body, "t2")) == (2, 1)
         assert spawns(rp, body) <= spawn_bound(rp, body)
+        tp.evidenced_only_from_receipts(rp, body)
     finally:
         finish(held)
 
@@ -294,15 +290,13 @@ def test_r2_a_confirmed_spec_revision_during_fan_out_never_starts_a_new_attempt_
 
 def test_r3_a_confirmed_spec_revision_during_orchestrate_fan_out_never_starts_a_new_attempt_beside_the_running_one(
         af_bin: Path, tmp_path: Path):
-    """설계 §4.3 INV-4·R11 §4.1·§5.1·제안 orchestrate-mode §3·§10 — `orchestrate@1`에서 조각 t1의 첫 generation이 도는
-    동안 사용자가 SPEC 변경을 확인하면 `continue`는 `stale(spec)` revision(spec rev 2 → survey)을 밟는다. 그 뒤
-    오케스트레이터 세션이 할 수 있는 모든 걸음 — survey handoff와 `continue`, plan 제출(plan 노드가 아니면 거부·기록 0),
-    `int_moved`의 자체 재개, launch — 어디에서도 그 worker가 도는 동안 t1의 새 attempt 예약·token·launch는 없고, 멈춘
-    뒤에 t1의 새 예약이 있다면 그 stop receipt 뒤다. 확인된 revision은 기록에 남고(spec rev 2), worker spawn 총수는 §3
-    상한 안이다."""
+    """설계 §4.3 INV-4·R11 §4.1·§5.1·제안 orchestrate-mode §3·§10·§10.3 — `orchestrate@1`에서 조각 t1의 첫 generation이 도는
+    동안 사용자가 SPEC 변경을 확인하면 `continue`는 `stale(spec)` revision(spec rev 2 → 제어기 SPEC commit → survey)을 밟는다.
+    survey는 stop receipt가 없는 조각에 막히고, 그동안 오케스트레이터 세션이 할 수 있는 걸음 — `continue`, plan 제출(plan
+    노드가 아니면 거부·기록 0), launch — 어디에서도 t1의 새 attempt 예약·token·launch는 없다. t1이 멈추면 survey → findings →
+    plan rev 2로 가고, t1의 새 예약은 그 stop receipt 뒤다. 확인된 revision은 기록에 남고(spec rev 2) run은 done이며 worker
+    spawn 총수는 상한 안이다."""
     rp, body = to.setup(af_bin, tmp_path, worker=HOLD)
-    ws = sh.ws_of(body)
-    recorded_head = ih.git(ws, "rev-parse", "HEAD")
     to.to_spawn(rp, body, to.SCREENS, to.FROZEN)
     held = held_fan_out(rp, body)
     try:
@@ -320,20 +314,13 @@ def test_r3_a_confirmed_spec_revision_during_orchestrate_fan_out_never_starts_a_
         assert [(e["key"], e["to_path"]) for e in revisions(rp, body)] == [("stale(spec)", "spec")]
         assert [b["payload"]["rev"] for b in tp.records(rp, body, "spec.baselined")] == [1, 2]
 
-        to.attest(rp, body)
         sh.cont(rp, body["run"], extra_env=HOST)
-        held.check("continue: the orchestrator's survey handoff")
+        held.check("continue: the survey waits for the running slice")
         before = [r["type"] for r in tp.records(rp, body)]
         replanned = sh.submit_plan(rp, body["run"], {**to.plan(to.SCREENS, to.FROZEN), "spec_rev": 2},
                                    extra_env=HOST, name="revised-plan.json")
         held.check("plan submit (spec rev 2)")
-        if replanned.returncode != 0:
-            assert replanned.returncode == 2 and [r["type"] for r in tp.records(rp, body)] == before, replanned.stderr
-        sh.cont(rp, body["run"], extra_env=HOST)
-        held.check("continue: after the plan submission")
-        rp.git("reset", "-q", "--hard", recorded_head, cwd=ws)
-        sh.cont(rp, body["run"], extra_env=HOST)
-        held.check("continue: the int ws at its recorded HEAD")
+        assert replanned.returncode == 2 and [r["type"] for r in tp.records(rp, body)] == before, replanned.stderr
         rc, out, err = tp.done_with(tp.launch(rp, body, "t1"), 60)
         held.check("run-tasks --task t1")
         assert rc == 2, out + err
@@ -346,10 +333,28 @@ def test_r3_a_confirmed_spec_revision_during_orchestrate_fan_out_never_starts_a_
         assert not alive(held.pid)
         stopped = held.stopped_seq()
         sh.cont(rp, body["run"], extra_env=HOST)
+        to.commit_survey(rp, body, {".agent-flow/findings.md": to.REPORT + "\nRevised for spec rev 2.\n"})
+        handoff = json.loads((sh.ws_of(body) / ".agent-flow-scratch" / "handoff.json").read_text())
+        handoff["binding"]["spec_rev"] = 2
+        handoff["binding"]["plan_rev"] = 1
+        (sh.ws_of(body) / ".agent-flow-scratch" / "handoff.json").write_text(json.dumps(handoff))
+        surveyed = sh.cont(rp, body["run"], extra_env=HOST)
+        assert tp.decision(surveyed) == {"decision": "render"}, surveyed.stdout + surveyed.stderr
+        replanned = sh.submit_plan(rp, body["run"], {**to.plan(to.SCREENS, to.FROZEN), "spec_rev": 2},
+                                   extra_env=HOST, name="revised-plan-2.json")
+        assert replanned.returncode == 0, replanned.stdout + replanned.stderr
+        result = sh.cont(rp, body["run"], extra_env=HOST)
+        for _ in range(4):
+            if tp.decision(result) != {"decision": "spawn"}:
+                break
+            rc, out, err = tp.done_with(tp.launch(rp, body))
+            assert rc == 0, out + err
+            result = sh.cont(rp, body["run"], extra_env=HOST)
+        assert tp.decision(result) == {"decision": "done"}, result.stdout + result.stderr
         later = [r for r in tp.of_task(rp, body, "attempt.reserved", "t1") if r["payload"]["attempt"] > 1]
-        assert all(r["seq"] > stopped for r in later), (later, stopped)
+        assert later and all(r["seq"] > stopped for r in later), (later, stopped)
         assert [c["payload"]["rev"] for c in tp.records(rp, body, "spec.delta_confirmed")] == [2]
-        assert spawns(rp, body, "t1") == 1
+        assert spawns(rp, body, "t1") == 2 and spawns(rp, body, "t2") == 1
         assert spawns(rp, body) <= spawn_bound(rp, body)
     finally:
         finish(held)
