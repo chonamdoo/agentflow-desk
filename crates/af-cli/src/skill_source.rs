@@ -1502,7 +1502,9 @@ impl<'a> Job<'a> {
     }
 
     /// Check (the next start's resolution, with the planned team.yaml and
-    /// copies) and commit; one line of JSON.
+    /// copies) and commit; one line of JSON. For `add`, `warnings` also
+    /// carries what that resolution adds and W-S8 (skill-sources §16.3); the
+    /// other verbs' output is unchanged.
     fn finish(mut self, decls: &Decls) -> Outcome {
         let h = &self.r.h;
         let staged = decls.skills_staging.clone();
@@ -1548,6 +1550,28 @@ impl<'a> Job<'a> {
                                 && !self.errors.contains(f)
                             {
                                 self.errors.push(f.clone());
+                            }
+                        }
+                        if self.verb == "add" {
+                            // skill-sources §16.3: the warnings of the
+                            // resolution this change adds (code + message,
+                            // as the staging layer — a node it does not
+                            // touch is not said again; `check` says it),
+                            // then W-S8 for each subject it attaches, on
+                            // the final set.
+                            for f in &after.warnings {
+                                if !before.warnings.contains(f) && !self.warnings.contains(f) {
+                                    self.warnings.push(f.clone());
+                                }
+                            }
+                            for op in &self.ops {
+                                if let (Some(name), Some(node)) =
+                                    (op["name"].as_str(), op["node"].as_str())
+                                    && let Some(f) =
+                                        crate::skillset::frontmatter_requires(&after, name, node)
+                                {
+                                    self.warnings.push(f);
+                                }
                             }
                         }
                         resolved = json!({"before": before.rows(), "after": after.rows()});
