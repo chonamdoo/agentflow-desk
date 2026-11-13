@@ -40,8 +40,8 @@ impl Frontmatter {
             Some(scalar) => {
                 let inner = scalar.trim().strip_prefix('[')?.strip_suffix(']')?;
                 Some(
-                    inner
-                        .split(',')
+                    split_flow(inner)
+                        .into_iter()
                         .map(list_item)
                         .filter(|item| !item.is_empty())
                         .collect(),
@@ -69,6 +69,38 @@ impl Frontmatter {
     }
 }
 
+/// The items of a flow sequence's inside: split at commas outside quotes.
+fn split_flow(inner: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let (mut start, mut quote, mut prev) = (0, None, ' ');
+    let mut chars = inner.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None if (c == '\'' || c == '"') && is_token_start(prev) => quote = Some(c),
+            None if c == ',' => {
+                items.push(&inner[start..i]);
+                start = i + 1;
+            }
+            None => {}
+        }
+        prev = c;
+    }
+    items.push(&inner[start..]);
+    items
+}
+
+/// A quote opens a quoted scalar only at the start of a token.
+fn is_token_start(prev: char) -> bool {
+    matches!(prev, ' ' | '\t' | '[' | ',' | '{')
+}
+
 /// One list item: trimmed, one pair of matching quotes removed.
 fn list_item(raw: &str) -> String {
     let item = raw.trim();
@@ -89,11 +121,22 @@ fn is_blank(line: &str) -> bool {
 }
 
 fn strip_comment(value: &str) -> &str {
-    let bytes = value.as_bytes();
-    for (i, b) in bytes.iter().enumerate() {
-        if *b == b'#' && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
-            return &value[..i];
+    let (mut quote, mut prev) = (None, ' ');
+    let mut chars = value.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == '\\' && q == '"' {
+                    chars.next();
+                } else if c == q {
+                    quote = None;
+                }
+            }
+            None if (c == '\'' || c == '"') && is_token_start(prev) => quote = Some(c),
+            None if c == '#' && (i == 0 || prev == ' ' || prev == '\t') => return &value[..i],
+            None => {}
         }
+        prev = c;
     }
     value
 }
@@ -273,7 +316,12 @@ pub fn parse_frontmatter(text: &str) -> Result<Option<Frontmatter>, String> {
                 vec![first]
             };
             let nested = first.is_empty();
-            while i < lines.len() && (is_blank(lines[i]) || indent_of(lines[i]) > 0) {
+            // A block list may sit at the key's own indent (`- a` lines).
+            while i < lines.len()
+                && (is_blank(lines[i])
+                    || indent_of(lines[i]) > 0
+                    || (nested && (lines[i] == "-" || lines[i].starts_with("- "))))
+            {
                 if !is_blank(lines[i]) {
                     parts.push(strip_comment(lines[i]).trim());
                 }
@@ -373,5 +421,33 @@ mod tests {
         // The scalar view of a list is unchanged.
         assert_eq!(fm.get("flow"), Some("[a, 'b' , \"c\"]"));
         assert_eq!(fm.get("block"), None);
+    }
+
+    fn strings(items: &[&str]) -> Option<Vec<String>> {
+        Some(items.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    #[test]
+    fn an_unindented_block_list_is_the_value_of_the_key_above() {
+        let fm = parse_frontmatter("---\nrequires:\n- a\n- b # note\nname: n\n---\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fm.list("requires"), strings(&["a", "b"]));
+        assert_eq!(fm.get("name"), Some("n"));
+        // A dash line with no key above it stays an error.
+        assert!(parse_frontmatter("---\n- a\n---\n").is_err());
+        assert!(parse_frontmatter("---\nname: n\n- a\n---\n").is_err());
+    }
+
+    #[test]
+    fn quotes_protect_commas_and_hashes_in_list_items() {
+        let fm = parse_frontmatter(
+            "---\ncomma: [\"a,b\", c, 'd,e']\nhash: [a, \"b # c\"]\nblock:\n  - \"x # y\"\n  - 'p,q'\n---\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fm.list("comma"), strings(&["a,b", "c", "d,e"]));
+        assert_eq!(fm.list("hash"), strings(&["a", "b # c"]));
+        assert_eq!(fm.list("block"), strings(&["x # y", "p,q"]));
     }
 }
