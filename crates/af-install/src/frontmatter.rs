@@ -6,13 +6,18 @@
 //! lines), single- and double-quoted, and literal `|` / folded `>` block
 //! scalars with `-`/`+` chomping, explicit indentation and more-indented
 //! lines. CRLF line ends read as LF. Nested values (mappings, sequences)
-//! are kept as "not a scalar"; only the scalar fields are exposed.
+//! are kept as "not a scalar"; the scalar fields are exposed by `get`, and
+//! a list — flow `[a, b]` or a block of `- a` lines — by `list`
+//! (skill-sources §16.3: v1's `requires`, read for W-S8 only).
 
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Frontmatter {
     fields: BTreeMap<String, Option<String>>,
+    /// The indented lines of each non-scalar field (comment stripped,
+    /// trimmed, in order), so a block list can be read back by `list`.
+    nested: BTreeMap<String, Vec<String>>,
 }
 
 impl Frontmatter {
@@ -25,6 +30,54 @@ impl Frontmatter {
     pub fn keys(&self) -> impl Iterator<Item = &str> {
         self.fields.keys().map(String::as_str)
     }
+
+    /// The list value of `key`: a flow sequence `[a, b]` (a plain scalar to
+    /// this parser) or a block sequence of `- a` lines; each item a plain or
+    /// quoted scalar, empty items dropped. `None` when absent or not a list
+    /// (another scalar, a nested mapping, a multi-line item).
+    pub fn list(&self, key: &str) -> Option<Vec<String>> {
+        match self.fields.get(key)? {
+            Some(scalar) => {
+                let inner = scalar.trim().strip_prefix('[')?.strip_suffix(']')?;
+                Some(
+                    inner
+                        .split(',')
+                        .map(list_item)
+                        .filter(|item| !item.is_empty())
+                        .collect(),
+                )
+            }
+            None => {
+                let mut items = Vec::new();
+                for line in self.nested.get(key)? {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let rest = if line == "-" {
+                        ""
+                    } else {
+                        line.strip_prefix("- ")?
+                    };
+                    let item = list_item(rest);
+                    if !item.is_empty() {
+                        items.push(item);
+                    }
+                }
+                Some(items)
+            }
+        }
+    }
+}
+
+/// One list item: trimmed, one pair of matching quotes removed.
+fn list_item(raw: &str) -> String {
+    let item = raw.trim();
+    for quote in ['\'', '"'] {
+        if item.len() >= 2 && item.starts_with(quote) && item.ends_with(quote) {
+            return item[1..item.len() - 1].to_owned();
+        }
+    }
+    item.to_owned()
 }
 
 fn indent_of(line: &str) -> usize {
@@ -179,6 +232,7 @@ pub fn parse_frontmatter(text: &str) -> Result<Option<Frontmatter>, String> {
         .ok_or_else(|| "frontmatter is not closed".to_owned())?;
     let lines = &rest[..end];
     let mut fields = BTreeMap::new();
+    let mut blocks: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
@@ -226,7 +280,12 @@ pub fn parse_frontmatter(text: &str) -> Result<Option<Frontmatter>, String> {
                 i += 1;
             }
             if nested {
-                // A nested mapping or sequence: not a scalar field.
+                // A nested mapping or sequence: not a scalar field (its
+                // lines are kept for `Frontmatter::list`).
+                blocks.insert(
+                    key.to_owned(),
+                    parts.iter().map(|p| (*p).to_owned()).collect(),
+                );
                 fields.insert(key.to_owned(), None);
                 continue;
             }
@@ -236,7 +295,10 @@ pub fn parse_frontmatter(text: &str) -> Result<Option<Frontmatter>, String> {
             return Err(format!("duplicate key {key:?}"));
         }
     }
-    Ok(Some(Frontmatter { fields }))
+    Ok(Some(Frontmatter {
+        fields,
+        nested: blocks,
+    }))
 }
 
 #[cfg(test)]
@@ -290,5 +352,26 @@ mod tests {
             .unwrap();
         assert_eq!(nested.get("meta"), None);
         assert_eq!(nested.get("name"), Some("n"));
+    }
+
+    #[test]
+    fn lists_read_in_flow_and_block_form() {
+        let fm = parse_frontmatter(
+            "---\nflow: [a, 'b' , \"c\"]\nblock:\n  - x\n  - y # note\nempty: []\nplain: words\nmeta:\n  k: v\n---\nbody\n",
+        )
+        .unwrap()
+        .unwrap();
+        fn strings(items: &[&str]) -> Option<Vec<String>> {
+            Some(items.iter().map(|s| (*s).to_owned()).collect())
+        }
+        assert_eq!(fm.list("flow"), strings(&["a", "b", "c"]));
+        assert_eq!(fm.list("block"), strings(&["x", "y"]));
+        assert_eq!(fm.list("empty"), strings(&[]));
+        assert_eq!(fm.list("plain"), None);
+        assert_eq!(fm.list("meta"), None);
+        assert_eq!(fm.list("absent"), None);
+        // The scalar view of a list is unchanged.
+        assert_eq!(fm.get("flow"), Some("[a, 'b' , \"c\"]"));
+        assert_eq!(fm.get("block"), None);
     }
 }
