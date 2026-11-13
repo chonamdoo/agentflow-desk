@@ -2817,3 +2817,25 @@ smoke 예산($50, §17) 안에서 실제 host로 잰 사실과 그 처분이다.
 - **평가**: `runner.prepare`가 `start --harness`, `FixtureHost`가 exit마다 attestation handoff(`open_decisions: []`)를 쓰고, `finalize`가 `wait{user_decision_pending|handoff_pending}`이면 결과 `extra.outcome = waiting_user_decision|waiting_handoff`; `stage_c_report`가 두 수를 따로 센다; `extra.af`에 `handoff.written`·`decision.opened` 계수.
 - **fixture 호환**: `policy.decisions`가 없는 fixture ledger(기존 guard 대부분)는 이 절 전체가 꺼진 1a 의미로 돈다; 실제 `start` run을 쓰는 guard는 test helper `vh.work`가 commit 뒤 attestation handoff를 쓴다.
 - **토큰 기준선**: golden 4벌 재생성(`two-layer/6`), `baseline.json` 6,656 → 7,626 est_tokens(측정; 증가분은 P1 동사·DATA_RULE 태그·`work.md` 문장·reviewer 템플릿 — 전부 캐시되는 prefix/템플릿). 새 golden(`work-user-decisions-max`·`review-worker-notes-max`)은 후속.
+
+---
+
+## 36. 외부 참고: Standard Agents 명세 (`standardagents/spec` @faccc8b, 2026-11-13)
+
+§22·§28과 같은 잣대로 처분했다. 명세 저장소 전체를 읽고, 같은 고장 넷(가짜 완료, 하위 작업 실패, 상위의 잘못된 합치기, 문맥 압박)을 두 시스템에 대응시켜 비교했다. 기록은 비공개 평가 저장소의 설계 감사(standard-agents)에 있다.
+
+**명세의 모양**: 모델이 도는 루프가 중심이다. run은 모델이 `sessionStop`을 부르면 끝난다. 하위 에이전트는 주입된 도구(`subagents`, `subagent_create`, `subagent_message`, `blocking` 선택, 코드 API `notifyParent`)로 만든다. 하위 결과를 합치는 규칙은 명세에 없다. 저장소에 적합성 시험이 없고, 등재된 런타임은 독점·workerd 전용인 `@standardagents/builder` 하나다.
+
+| Standard Agents 기능 | 참고할 점 | 확인해야 할 한계 | v2 반영 | 판정 |
+|---|---|---|---|---|
+| 상위 에이전트 + 특화 하위 에이전트(도구로 생성·메시지) | 사용자가 그리는 "오케스트레이터 + 하위 앱 에이전트" 그림을 그대로 표현 | 완료와 합치기를 모델이 정한다 — 하위가 "끝났다"고 하면 끝난 것(가짜 완료를 막는 장치 없음, 코드 읽기 기준) | `orchestrate@1`은 모양만 비슷하다: 조각 완료는 task verify receipt로만, 합치기·통합 verify는 제어기(§10, `next(ledger)`) | **개념만, 완료·합치기 위임은 불채택** |
+| `sessionStop`으로 run 종료 | 끝을 명시적 사건으로 둠 | 끝의 판단 주체가 모델 | v2의 `run.done`은 증거로만(INV-2) | **정반대 — 기각(비교 근거로 기록)** |
+| 다섯 기준(Domain Specific, Full Harness, Portable, Vendor Agnostic, Composable) | 외부에서 제품을 비교하는 틀 | 기준은 측정 정의 없이 제시됨 | v2 자체 점검: Domain Specific·Portable 통과, Full Harness는 의도적 불충족(모델·도구·시스템 프롬프트·대화는 host 소유), Vendor Agnostic은 host 5종 미측정이라 불충족, Composable은 팀 로컬 그래프를 `af start`가 아직 못 돌림(5단계 범위) | 확인(점검표로만 사용) |
+| 코드 선언형 에이전트·그래프(TypeScript 인터페이스 모양) | 편집기 보완과 타입 검사 | 그래프 정의가 실행 코드가 되면 프로세스 안 확장(§10.4가 막은 것)과 재현성 문제 | 정적 YAML 유지(2026-10-29 결정). 대신 `assets/compositions/_schema.json`과 시험 하나로 편집기 보완만 얻는다. 스키마 판정이 `af decl check composition`과 어긋나면 스키마를 버린다. YAML 안 스키마 주석은 `digest_source`를 바꾸므로 넣지 않는다 | **불채택(스키마 파일로 대체)** |
+
+**도입·연동하지 않는다**(사용자 승인, 2026-11-13). 다음 중 하나가 생기면 다시 검토한다.
+1. 독립된 두 번째 런타임이 명세 구현으로 등재된다.
+2. 적합성 시험이 공개된다.
+3. 동료나 사용자가 연동을 요청한다.
+
+**구조 수용 여부**(상위 + 특화 하위 에이전트 구조 중 일부를 받아들일지)는 고장 넷을 두 시스템에서 실제로 돌린 뒤, 사전에 정한 규칙으로 정한다. 받아들이더라도 원칙(제어기가 `next(ledger)`로 결정, 증거 기반 완료, 재현 가능한 결정)을 약하게 하는 조각은 받아들이지 않는다.
