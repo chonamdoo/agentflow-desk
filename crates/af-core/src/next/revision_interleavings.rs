@@ -970,6 +970,23 @@ impl World {
                 self.launches()
             ));
         }
+        // INV-9 (recovery, proposal parallel-fanout §10.3 decision 2): once every launched
+        // generation is closed — published, failed, or `task.unknown{cancelled}` after a
+        // cancel — the run never reads as managed Unknown (abort-only).
+        let launched: Vec<(String, u64)> = self
+            .rows()
+            .iter()
+            .filter_map(|r| match &r.payload {
+                Payload::ManagedAllocated(a) => r.task.clone().map(|t| (t, a.attempt)),
+                _ => None,
+            })
+            .collect();
+        if !launched.is_empty()
+            && launched.iter().all(|(t, n)| self.resolved(t, *n))
+            && recovery::managed_unknown(self.rows())
+        {
+            self.fail("recovery: every launched generation is closed, yet the run reads as managed Unknown");
+        }
         let decision = self.state.decide();
         if let Some((recovery::Class::ResumeClosed, _)) =
             recovery::of_decision(self.rows(), &decision)
