@@ -586,6 +586,8 @@ staging 층 `attach/detach/add`: **일반**(비면제; bound 자기 run·int ws 
 10. `--path`는 `name@source` 하나와는 그대로 쓴다. 여러 subject 각자의 `--path`는 만들지 않는다.
 11. 여러 subject `name@source`의 `--composition`은 지금 parse가 받는 그대로 모든 subject에 걸린다. path 형태는 지금처럼 `--composition`을 받지 않는다. usage 문자열은 지금도 `name@source`의 `--composition`을 적지 않는다(이 변경 범위 밖).
 
+12. 한 묶음은 끝 집합에서 판정한다(순차 `add`와 의도적으로 다른 점). `add x y`는 x의 `requires_skills`가 y일 때 성공할 수 있다 — `add x; add y`는 x 단계에서 y가 없어 실패한다. 같은 묶음에서 x의 폐쇄가 이미 붙이는 y를 직접도 붙여도 V25가 아니다. 단일 subject에는 차이가 없다.
+
 ### 16.6 다루지 않는 것
 - 여러 subject `attach`·`detach`, 형태가 섞인 명령의 허용(usage로 고정), subject마다의 `--path`·`--node`.
 - tarball·https·path kind source의 여러 subject(guard는 git `file://` source만 쓴다; `fetched[]`의 tarball 행·path source 무행은 구현이 단일과 같게 둔다), 원격 https.
