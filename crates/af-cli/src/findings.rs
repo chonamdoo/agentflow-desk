@@ -151,13 +151,40 @@ pub fn probe(l: &mut impl Ledger, ctl: &Ctl, ws: &Path, invocation: &str) -> Res
         unbound.push(FindingsUnbound::NotClean);
     } else {
         let allowed = allowed(records);
-        outside = tree
-            .changed_paths
-            .iter()
-            .filter(|p| !allowed.contains(p))
-            .count() as u64;
+        // Once the integration branch is the controller's (a fan-out run
+        // after its first fan_out, proposal parallel-fanout §10.3), the
+        // survey's commit is judged against the recorded integration head it
+        // stands on: the integrated branches are the controller's, never the
+        // orchestrator's code (orchestrate-mode §2).
+        let state = af_core::next::fold(records);
+        let chain = state.int_chain();
+        let (paths, truncated) = match chain.last().filter(|_| state.fanned_out()) {
+            Some(head) => {
+                let out = git(
+                    ctl,
+                    ws,
+                    &[
+                        "diff-tree",
+                        "-r",
+                        "--name-only",
+                        "-z",
+                        "--no-renames",
+                        head,
+                        &tree.sha,
+                    ],
+                )?;
+                let paths: Vec<String> = out
+                    .split(|b| *b == 0)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .collect();
+                (paths, false)
+            }
+            None => (tree.changed_paths.clone(), tree.changed_paths_truncated),
+        };
+        outside = paths.iter().filter(|p| !allowed.contains(p)).count() as u64;
         // Fail closed: a truncated list is never judged within scope.
-        if tree.changed_paths_truncated || outside > 0 {
+        if truncated || outside > 0 {
             unbound.push(FindingsUnbound::CodeChanged);
         }
         blob = report(ctl, ws, &tree.sha, &mut unbound)?;

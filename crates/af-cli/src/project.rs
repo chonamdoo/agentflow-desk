@@ -218,6 +218,27 @@ fn decision_detail(ws: &str, records: &[Record]) -> Option<String> {
 }
 
 pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
+    let own = decision_own_detail(ws, records, decision);
+    // A pending SPEC delta names its recorder command whatever else the run
+    // shows (proposal parallel-fanout §10.3 F3·F8, R11 §4.1): a block, a
+    // review or a verify in progress included — the wait and the CI block
+    // already carry it.
+    let carried = matches!(
+        decision,
+        Decision::Wait {
+            on: af_core::WaitOn::SpecDeltaPending
+        } | Decision::Blocked(Blocked::ApprovalUnavailable)
+    );
+    match (carried, pending_detail(ws, records)) {
+        (false, Some(pending)) => Some(match own {
+            Some(own) => format!("{own}; {pending}"),
+            None => pending,
+        }),
+        _ => own,
+    }
+}
+
+fn decision_own_detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
     match decision {
         Decision::Blocked(Blocked::Budget) => {
             return Some(format!(

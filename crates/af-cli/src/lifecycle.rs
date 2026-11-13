@@ -1364,11 +1364,15 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                 observed.insert("task_verify".into(), json!("ran"));
                 ran_jobs.push((task, attempt, sha));
             } else if decision == Decision::Merge {
+                // The controller's SPEC commit at a spec node a revision
+                // re-entered (proposal §10.3 decision 4), or the integration.
+                let spec = af_core::next::fold(&wr.records).spec_commit_job().is_some();
+                let what = if spec { "spec_commit" } else { "integrate" };
                 let (Some(ctl), Some((_, path, true, _))) = (ctl.as_ref(), ws.as_ref()) else {
-                    observed.insert("integrate".into(), json!("control_unavailable"));
+                    observed.insert(what.into(), json!("control_unavailable"));
                     break;
                 };
-                let ran = crate::integrate::run(&crate::integrate::Cx {
+                let cx = crate::integrate::Cx {
                     ctl,
                     common: &w.common,
                     root: &root,
@@ -1376,11 +1380,16 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
                     lock: wr.lock(),
                     run: &run,
                     ws: path,
-                })?;
+                };
+                let ran = if spec {
+                    crate::integrate::spec_commit(&cx)?
+                } else {
+                    crate::integrate::run(&cx)?
+                };
                 wr.appended.extend(&ran.appended);
                 wr.reload()?;
-                observed.insert("integrate".into(), json!(ran.outcome));
-                if ran.outcome == "int_moved" {
+                observed.insert(what.into(), json!(ran.outcome));
+                if matches!(ran.outcome, "int_moved" | "spec_pending" | "none") {
                     break;
                 }
             } else {
@@ -1388,6 +1397,47 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
             }
             let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
             driven.edges += more.edges;
+            decision = decide(&wr.records);
+        }
+    }
+    // A branch generation a SPEC revision replaced and that still runs
+    // (proposal parallel-fanout §10.3 decision 2): `attempt.cancelled` first,
+    // then the stop request to its original supervisor, which ends the
+    // process group and records the stop receipt; the task's new attempt
+    // waits for that receipt (INV-4). Asked again by every `continue` until
+    // the receipt is recorded.
+    if !(opts.take_over || approval_refused || opts.observe_only)
+        && crate::managed::parallel(&wr.records)
+    {
+        let due = af_core::next::fold(&wr.records).cancel_due();
+        if !due.is_empty() {
+            let principal = principal::of_run(&wr.records);
+            for (task, n) in &due {
+                let recorded = wr.records.iter().any(|r| {
+                    matches!(&r.payload, Payload::AttemptCancelled(c) if c.task == *task && c.attempt == *n)
+                });
+                if !recorded {
+                    wr.push(rec(
+                        "attempt.cancelled",
+                        json!({"task": task, "attempt": n, "authorized_by": principal.authorized_by()}),
+                        Some(task.as_str()),
+                        Some(*n),
+                    ))?;
+                }
+            }
+            dir.confirm_durable(wr.lock())
+                .map_err(|e| (format!("cannot confirm the cancel: {e}"), 1))?;
+            let requested: Vec<String> = due
+                .iter()
+                .map(|(task, n)| {
+                    let sent = crate::managed::stop_replaced(&wr.records, task, *n);
+                    format!(
+                        "{task}:a{n}:{}",
+                        if sent { "stop_requested" } else { "unsent" }
+                    )
+                })
+                .collect();
+            observed.insert("cancelled".into(), json!(requested));
             decision = decide(&wr.records);
         }
     }

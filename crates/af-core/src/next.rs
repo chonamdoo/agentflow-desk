@@ -714,6 +714,13 @@ impl State {
             return self.revise(&exp, &policy, &inv, &node, key, facts, fuel);
         }
         let pending = crate::specdelta::pending(&self.records).is_some();
+        // A graph with a fan_out widens the R11 §5.2 hold to every new start
+        // (proposal parallel-fanout §10.3 decision 2): while a delta waits for
+        // the user, no job (task or run verify, review, launch), no rework
+        // edge, no new attempt and no controller integration step starts —
+        // workers already running go on. Only a block of its own (a cap, a
+        // moved integration workspace, …) is still reported as one.
+        let fan_pending = pending && exp.graph.nodes.iter().any(|n| n.kind == Kind::FanOut);
         let withheld = || {
             if self.ci_principal {
                 Next::just(Decision::Blocked(Blocked::ApprovalUnavailable))
@@ -750,6 +757,17 @@ impl State {
             Step::Need(..) if node.kind == Kind::Plan && deciding => undecided(),
             Step::Wait(WaitOn::HandoffPending) if pending => withheld(),
             Step::Wait(WaitOn::HandoffPending) if deciding => undecided(),
+            Step::Need(..) | Step::Wait(_) if fan_pending => withheld(),
+            // Waiting for running workers or for the confirmation itself is
+            // the pending wait (F9: never an abort-only cap while it lasts).
+            Step::Block(Blocked::UnknownUnresolved | Blocked::DoneUnmet { .. }) if fan_pending => {
+                withheld()
+            }
+            Step::Emit { key, .. }
+                if fan_pending && exp.edge(&node.name, key).is_none_or(|e| e.to != BLOCKED) =>
+            {
+                withheld()
+            }
             Step::Need(decision, effect) => Next { decision, effect },
             Step::Block(blocked) => Next::just(Decision::Blocked(blocked)),
             Step::Wait(on) => Next::just(Decision::Wait { on }),
@@ -1401,6 +1419,9 @@ impl State {
                 },
             );
         }
+        if let Some(step) = self.spec_commit_step(inv) {
+            return step;
+        }
         match latest_seq(&self.records, |p| matches!(p, Payload::SpecBaselined(_))) {
             Some(seq) => Step::Emit {
                 key: "baselined",
@@ -1419,6 +1440,80 @@ impl State {
                 },
             ),
         }
+    }
+
+    /// Whether a `fan_out` invocation was entered before `before`: from then on
+    /// the integration workspace is the controller's (proposal parallel-fanout
+    /// §3.7, §10.1).
+    fn fanned_out_before(&self, before: Seq) -> bool {
+        let Some(exp) = self.graph() else {
+            return false;
+        };
+        self.invocations.iter().any(|i| {
+            i.entered < before && exp.node(&i.path).is_some_and(|n| n.kind == Kind::FanOut)
+        })
+    }
+
+    /// A SPEC rev confirmed once the integration branch is the controller's
+    /// reaches it as the controller's own commit (proposal parallel-fanout
+    /// §10.3 decision 4): the spec node a revision re-entered records it
+    /// (`integration.merged` without a task, ledger first, then the CAS ref
+    /// move) and emits only once the workspace is observed at it. A
+    /// confirmation recorded after that commit asks for another. `None`: no
+    /// such commit is due (no fan_out graph, no revision, or before the first
+    /// fan_out — the host session still commits the SPEC itself).
+    fn spec_commit_step(&self, inv: &Invocation) -> Option<Step> {
+        if inv.via != Some(crate::record::EdgeClass::Revision)
+            || !self.fanned_out_before(inv.entered)
+        {
+            return None;
+        }
+        if let Some(moved) = self.int_moved(true) {
+            return Some(Step::Block(moved));
+        }
+        let committed = self
+            .window(inv)
+            .rev()
+            .find(|r| r.task.is_none() && matches!(r.payload, Payload::IntegrationMerged(_)))
+            .map(|r| r.seq);
+        let confirmed = latest_seq(&self.records, |p| {
+            matches!(p, Payload::SpecDeltaConfirmed(_))
+        });
+        let chain = self.int_chain();
+        let observed = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) => Some((r.seq, t.sha.clone(), t.clean)),
+            _ => None,
+        });
+        let at_head = committed.is_some_and(|c| {
+            observed.is_some_and(|(seq, sha, clean)| clean && c < seq && chain.last() == Some(&sha))
+        });
+        let due = committed.is_none_or(|c| confirmed.is_some_and(|d| d > c));
+        (due || !at_head).then_some(Step::Need(Decision::Merge, Effect::None))
+    }
+
+    /// The SPEC commit `continue` carries out now (decision 4): the active
+    /// spec invocation needs it and nothing blocks or withholds it. `Some(
+    /// (recorded, chain))`: the commit this invocation recorded and not yet
+    /// superseded by a later confirmation (`None`: one is to be made), and the
+    /// integration heads the ledger records.
+    pub fn spec_commit_job(&self) -> Option<(Option<String>, Vec<String>)> {
+        let exp = self.graph()?;
+        let inv = self.active()?;
+        if exp.node(&inv.path)?.kind != Kind::Spec || self.next_step().decision != Decision::Merge {
+            return None;
+        }
+        let confirmed = latest_seq(&self.records, |p| {
+            matches!(p, Payload::SpecDeltaConfirmed(_))
+        });
+        let recorded = self.window(inv).rev().find_map(|r| match &r.payload {
+            Payload::IntegrationMerged(m)
+                if r.task.is_none() && confirmed.is_none_or(|d| d < r.seq) =>
+            {
+                Some(m.sha.clone())
+            }
+            _ => None,
+        });
+        Some((recorded, self.int_chain()))
     }
 
     /// The spec rev the invocation is bound to (its `inputs`, else the
@@ -1530,13 +1625,19 @@ impl State {
     }
 
     fn agent_step(&self, exp: &Expanded, policy: &Policy, inv: &Invocation) -> Step {
+        let fans_out = exp.graph.nodes.iter().any(|n| n.kind == Kind::FanOut);
         // This CLI unit owns one work invocation and cannot reserve a retry
         // or generation for a re-entered work node, even after application.
-        if self
-            .records
-            .iter()
-            .any(|r| matches!(&r.payload, Payload::ManagedAllocated(a) if a.invocation != inv.id))
-        {
+        // In a graph with a fan_out the managed generations are the slices: a
+        // run-scope agent_step (`orchestrate@1`'s survey) waits only for a
+        // slice generation without its original supervisor's quiescent stop
+        // receipt (proposal parallel-fanout §10.3, orchestrate F1) — a stopped
+        // one is no reason to wait, and the ledger only grows.
+        if self.records.iter().any(|r| {
+            matches!(&r.payload, Payload::ManagedAllocated(a)
+                if a.invocation != inv.id
+                    && (!fans_out || !self.stopped_quiescent(r.task.as_deref(), a.attempt)))
+        }) {
             return Step::Block(Blocked::UnknownUnresolved);
         }
         let owned = self.owned_attempts(exp, inv);
@@ -1560,7 +1661,6 @@ impl State {
         // a run-scope agent_step there (`orchestrate@1`'s survey) is the
         // orchestrator's, the run's host session (proposal orchestrate-mode
         // §2·§3).
-        let fans_out = exp.graph.nodes.iter().any(|n| n.kind == Kind::FanOut);
         if !fans_out
             && self.records.iter().any(
                 |r| matches!(&r.payload, Payload::RunCreated(c) if c.managed_worker == Some(true)),
@@ -2530,6 +2630,112 @@ impl State {
         launched.difference(&stopped).next().copied()
     }
 
+    /// Whether `(task, attempt)` has its original supervisor's quiescent stop
+    /// receipt (§3.7: the only stop there is).
+    fn stopped_quiescent(&self, task: Option<&str>, attempt: u64) -> bool {
+        self.records.iter().any(|r| {
+            r.task.as_deref() == task
+                && matches!(&r.payload, Payload::ManagedStopped(s) if s.attempt == attempt && s.quiescent)
+        })
+    }
+
+    /// The seq of the plan rev a task's current instance belongs to (proposal
+    /// parallel-fanout §10.3 decision 1, R11 §5.4 D-R11): a plan rev opened by
+    /// a SPEC revision (`cause: revision` bound to a newer SPEC rev than the
+    /// rev it names) keeps the instance — attempts, publication, evidence — of
+    /// a task whose definition did not change (`unchanged_from_rev`, followed
+    /// back). Every other plan rev (the first, a rework round, a plan revision
+    /// of the same SPEC rev) gives every task a new instance, as before.
+    fn task_base(&self, plan_seq: Seq, task: &str) -> Seq {
+        let plans: Vec<(Seq, &crate::record::PlanValidated)> = self
+            .records
+            .iter()
+            .filter(|r| r.seq <= plan_seq)
+            .filter_map(|r| match &r.payload {
+                Payload::PlanValidated(p) => Some((r.seq, p)),
+                _ => None,
+            })
+            .collect();
+        let Some(mut at) = plans.iter().rposition(|(seq, _)| *seq == plan_seq) else {
+            return plan_seq;
+        };
+        loop {
+            let (seq, plan) = plans[at];
+            let named = plan
+                .tasks
+                .iter()
+                .find(|t| t.task_id == task)
+                .and_then(|t| t.unchanged_from_rev)
+                .and_then(|rev| plans[..at].iter().rposition(|(_, p)| p.rev == rev));
+            match named {
+                Some(from)
+                    if plan.cause == crate::record::PlanCause::Revision
+                        && plan.spec_rev > plans[from].1.spec_rev =>
+                {
+                    at = from;
+                }
+                _ => return seq,
+            }
+        }
+    }
+
+    /// Whether a branch generation launched at `launched` (the seq of its
+    /// `managed.allocated`) is still its task's current work (decision 1):
+    /// `Some(true)` with no plan or SPEC revision since, or when the latest
+    /// plan — bound to the latest SPEC rev — keeps the task's instance from
+    /// before the launch; `Some(false)` when its task got a new instance;
+    /// `None` while a confirmed SPEC rev has no plan yet (decided once it has).
+    pub fn generation_kept(&self, task: &str, launched: Seq) -> Option<bool> {
+        let revised = self.records.iter().any(|r| {
+            r.seq > launched
+                && matches!(
+                    r.payload,
+                    Payload::PlanValidated(_) | Payload::SpecDeltaConfirmed(_)
+                )
+        });
+        if !revised {
+            return Some(true);
+        }
+        let (seq, plan) = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::PlanValidated(p) => Some((r.seq, p)),
+            _ => None,
+        })?;
+        if Some(plan.spec_rev) != spec_latest(&self.records).map(|(rev, _)| rev) {
+            return None;
+        }
+        Some(self.task_base(seq, task) < launched)
+    }
+
+    /// The running branch generations a SPEC revision replaced (decision 2):
+    /// a rotation the active fan_out defers (INV-4) whose generation was
+    /// launched before the latest confirmed SPEC rev. `continue` cancels each
+    /// (`attempt.cancelled`, then the stop request to its original
+    /// supervisor) and asks again until the stop receipt is recorded; the
+    /// task's new attempt waits for that receipt.
+    pub fn cancel_due(&self) -> Vec<(String, u64)> {
+        let Some(confirmed) = latest_seq(&self.records, |p| {
+            matches!(p, Payload::SpecDeltaConfirmed(_))
+        }) else {
+            return Vec::new();
+        };
+        self.deferred_rotations()
+            .into_iter()
+            .filter(|(task, n)| {
+                self.records.iter().any(|r| {
+                    r.seq < confirmed
+                        && r.task.as_deref() == Some(task.as_str())
+                        && matches!(&r.payload, Payload::ManagedAllocated(a) if a.attempt == *n)
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the integration workspace is the controller's: a `fan_out`
+    /// invocation was entered (proposal parallel-fanout §3.7).
+    pub fn fanned_out(&self) -> bool {
+        self.fanned_out_before(Seq::MAX)
+    }
+
     /// Retries a branch used in this plan rev (failed generations and
     /// integration conflicts; `policy.max_attempts` bounds them, §3.5).
     fn retries(&self, task: &str, plan_seq: Seq) -> u32 {
@@ -2558,8 +2764,12 @@ impl State {
     }
 
     /// The integration heads the ledger records: the int HEAD the first
-    /// fan_out started from, then every `integration.merged` result.
-    fn int_chain(&self) -> Vec<String> {
+    /// fan_out started from, then, in ledger order, every `integration.merged`
+    /// result (a branch's merge or the controller's SPEC commit, decision 4)
+    /// and every survey report commit the controller's findings probe bound
+    /// after that (`orchestrate@1`: the probe judged it against the head
+    /// before it — report and SPEC artifact only, proposal orchestrate-mode §2).
+    pub fn int_chain(&self) -> Vec<String> {
         let Some(exp) = self.graph() else {
             return Vec::new();
         };
@@ -2589,10 +2799,20 @@ impl State {
                 })
             });
         let mut chain: Vec<String> = base.into_iter().collect();
-        chain.extend(self.records.iter().filter_map(|r| match &r.payload {
-            Payload::IntegrationMerged(m) => Some(m.sha.clone()),
-            _ => None,
-        }));
+        for r in &self.records {
+            match &r.payload {
+                Payload::IntegrationMerged(m) => chain.push(m.sha.clone()),
+                Payload::EvidenceFindings(f)
+                    if r.seq > first
+                        && f.unbound.is_empty()
+                        && f.sha256.is_some()
+                        && chain.last() != Some(&f.sha) =>
+                {
+                    chain.push(f.sha.clone());
+                }
+                _ => {}
+            }
+        }
         chain
     }
 
@@ -2700,6 +2920,8 @@ impl State {
         task: &str,
         fuel: u64,
     ) -> Inst {
+        // The plan rev this task's instance belongs to (decision 1).
+        let plan_seq = self.task_base(plan_seq, task);
         let list: Vec<&Invocation> = self
             .instances
             .get(task)
@@ -3090,6 +3312,7 @@ impl State {
         }
         let mut merged = Vec::new();
         for task in &tasks {
+            let plan_seq = self.task_base(plan_seq, task);
             let Some(attempt) = self
                 .of_task(task, plan_seq)
                 .rev()
@@ -3142,6 +3365,7 @@ impl State {
         let chain = self.int_chain();
         let mut next = None;
         for task in &tasks {
+            let plan_seq = self.task_base(plan_seq, task);
             let (attempt, sha) =
                 self.of_task(task, plan_seq)
                     .rev()
@@ -3177,8 +3401,9 @@ impl State {
         if node.kind != Kind::FanOut {
             return None;
         }
-        let (plan_seq, tasks) = self.bound_plan(&inv)?;
+        let (bound, tasks) = self.bound_plan(&inv)?;
         for task in &tasks {
+            let plan_seq = self.task_base(bound, task);
             let Some(active) = self.instances.get(task).and_then(|v| v.last()) else {
                 continue;
             };

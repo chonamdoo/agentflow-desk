@@ -367,7 +367,9 @@ pub fn observe_tree(ctl: &Ctl, ws: &Path, records: &[Record]) -> Result<Option<V
 /// `(sha, clean, tree_hash)`; a base tree only replaces an earlier tree.
 pub fn tree_is_new(records: &[Record], payload: &Value) -> bool {
     let latest = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::EvidenceTree(t) => Some((t.sha.clone(), t.clean, t.tree_hash.clone())),
+        Payload::EvidenceTree(t) => {
+            Some((t.sha.clone(), t.clean, t.tree_hash.clone(), t.spec_overlay))
+        }
         _ => None,
     });
     let at_base = payload["sha"] == payload["diff"]["base_oid"];
@@ -379,6 +381,7 @@ pub fn tree_is_new(records: &[Record], payload: &Value) -> bool {
             payload["sha"].as_str().unwrap_or("").to_owned(),
             payload["clean"].as_bool().unwrap_or(false),
             payload["tree_hash"].as_str().map(str::to_owned),
+            payload["spec_overlay"].as_bool().unwrap_or(false),
         ))
 }
 

@@ -457,6 +457,271 @@ pub(crate) fn run(cx: &Cx<'_>) -> Result<Ran, Fail> {
     })
 }
 
+/// The controller's SPEC commit (proposal parallel-fanout §10.3 decision 4).
+///
+/// Once the integration branch is the controller's (after the first
+/// fan_out), a confirmed SPEC rev reaches it only as this commit: the
+/// artifact as the workspace holds it — exactly the latest rev's items, never
+/// a pending delta — on the recorded integration head, by the controller's
+/// fixed identity (`agent-flow`, message `af spec <run> rev <n>`), in a fresh
+/// sterile view. The same ledger-first, CAS-guarded steps as an integration:
+/// `integration.merged{sha}` without a task is recorded before the ref moves,
+/// the ref moves only from the recorded head, and only the index is brought
+/// to the commit (the worktree already holds its bytes; nothing of the user's
+/// is overwritten). Before that, the workspace is brought to the recorded
+/// head: the host session's own commit of the artifact on a recorded head is
+/// parked (the ref goes back to that head, the bytes stay in the index and
+/// worktree) and a recorded step whose ref did not move is completed, the
+/// artifact's change carried along. A controller killed between any two
+/// steps resumes from what the ledger and the ref say; anything else is
+/// `int_moved`.
+pub(crate) fn spec_commit(cx: &Cx<'_>) -> Result<Ran, Fail> {
+    let mut appended = Vec::new();
+    let io = |e: String| fail(format!("SPEC commit: {e}"));
+    let moved = |appended: Vec<u64>| {
+        Ok(Ran {
+            appended,
+            outcome: "int_moved",
+        })
+    };
+    let records = verify::read_locked(cx.dir, cx.run)?;
+    let Some((recorded, chain)) = af_core::next::fold(&records).spec_commit_job() else {
+        return Ok(Ran {
+            appended,
+            outcome: "none",
+        });
+    };
+    let Some(spec) = records.iter().find_map(|r| match &r.payload {
+        Payload::SpecBaselined(b) => Some(b.artifact_path.clone()),
+        _ => None,
+    }) else {
+        return Err(fail("SPEC commit: no SPEC baseline"));
+    };
+    let identity = records
+        .iter()
+        .find_map(|r| match &r.payload {
+            Payload::WsAllocated(w) if w.kind == af_core::record::WsKind::Integration => {
+                w.identity.clone()
+            }
+            _ => None,
+        })
+        .ok_or_else(|| fail("integration workspace identity unrecorded"))?;
+    let entry = cx.common.join("worktrees").join(&identity.entry);
+    let meta = fs::symlink_metadata(&entry).map_err(|e| io(e.to_string()))?;
+    {
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_dir() || meta.dev() != identity.dev || meta.ino() != identity.ino {
+            return moved(appended);
+        }
+    }
+    cx.dir
+        .ensure_dir(cx.lock, "integrate")
+        .map_err(|e| io(e.to_string()))?;
+    let name = format!("v-{}", start::nonce().map_err(|e| io(e.to_string()))?);
+    let view = View::create(
+        &cx.ctl.path,
+        cx.root.join("integrate").join(name),
+        cx.common.join("objects"),
+    )
+    .map_err(io)?;
+    let index = entry.join("index");
+    let tree = IntegrationTree {
+        ctl: &view.ctl,
+        quarantine: &view.dir,
+        integration: cx.ws,
+        index: &index,
+        objects: Some(&view.objects),
+    };
+    let int_ref = format!("refs/heads/int-{}", cx.run);
+    let head_now = || -> Result<String, Fail> {
+        let out = cx
+            .ctl
+            .observe(
+                cx.common,
+                &["--git-dir=.", "rev-parse", "--verify", &int_ref],
+            )
+            .map_err(|e| io(e.to_string()))?;
+        Ok(String::from_utf8_lossy(&out).trim().to_owned())
+    };
+    let cas = |new: &str, old: &str| -> Result<bool, Fail> {
+        let (rc, _, _) = cx
+            .ctl
+            .run(
+                cx.common,
+                Mode::Mutate,
+                &[
+                    "--git-dir=.",
+                    "update-ref",
+                    "--no-deref",
+                    &int_ref,
+                    new,
+                    old,
+                ],
+            )
+            .map_err(|e| io(e.to_string()))?;
+        Ok(rc == 0)
+    };
+    let Some(expected) = chain.last().cloned() else {
+        return Err(fail("integration base unrecorded"));
+    };
+    let previous = chain.len().checked_sub(2).map(|i| chain[i].clone());
+    let mut head = head_now()?;
+    // The host session's own commit of the artifact on a recorded head.
+    if head != expected && Some(&head) != previous.as_ref() {
+        let parent = tree.parents(&head)?.unwrap_or_default();
+        let on = match parent.as_slice() {
+            [p] if *p == expected || Some(p) == previous.as_ref() => Some(p.clone()),
+            _ => None,
+        };
+        match on {
+            Some(p)
+                if tree.changed(&p, &head)?.as_deref() == Some(&[spec.clone()][..])
+                    && cas(&p, &head)? =>
+            {
+                head = p;
+            }
+            _ => return moved(appended),
+        }
+    }
+    // A recorded step whose ref did not move: from exactly the head before.
+    if head != expected {
+        match &previous {
+            Some(prev) if head == *prev && cas(&expected, prev)? => {}
+            _ => return moved(appended),
+        }
+    }
+    // Bring the workspace to the recorded head, the artifact's change carried
+    // (a branch merge never touches the artifact: both heads hold the same).
+    let from = previous.clone().unwrap_or_else(|| expected.clone());
+    if !tree.differs_only_at(&expected, &spec)? {
+        if !tree.differs_only_at(&from, &spec)? {
+            return moved(appended);
+        }
+        let (rc, _, _) = tree.run(Mode::Mutate, &["read-tree", "-m", "-u", &from, &expected])?;
+        if rc != 0 || !tree.differs_only_at(&expected, &spec)? {
+            return moved(appended);
+        }
+    }
+    let commit = match recorded {
+        // Recorded before the controller stopped: the ref is at it now.
+        Some(sha) if sha == expected => sha,
+        Some(_) => return moved(appended),
+        None => {
+            // The artifact the workspace holds is the latest confirmed rev's
+            // exactly (a newer, unconfirmed change waits for its confirmation).
+            let path = cx.ws.join(&spec);
+            let regular = fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file());
+            let bytes = if regular { fs::read(&path).ok() } else { None };
+            let latest = af_core::next::spec_latest(&records).map(|(_, items)| items);
+            let parsed = bytes
+                .as_deref()
+                .and_then(|b| std::str::from_utf8(b).ok())
+                .and_then(|t| start::parse_spec(t).ok())
+                .and_then(|items| {
+                    items
+                        .into_iter()
+                        .map(serde_json::from_value::<af_core::record::SpecItem>)
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()
+                });
+            let (Some(bytes), Some(items), Some(latest)) = (bytes, parsed, latest) else {
+                return Ok(Ran {
+                    appended,
+                    outcome: "spec_pending",
+                });
+            };
+            if !af_core::specdelta::delta(&latest, &items).is_empty() {
+                return Ok(Ran {
+                    appended,
+                    outcome: "spec_pending",
+                });
+            }
+            let staged = view.dir.join("spec-artifact");
+            fs::write(&staged, &bytes).map_err(|e| io(e.to_string()))?;
+            let staged = staged
+                .to_str()
+                .ok_or_else(|| fail("view path is not UTF-8"))?;
+            let blob = view
+                .one(&["hash-object", "-w", "--no-filters", staged])
+                .map_err(io)?;
+            let scratch = view.dir.join("spec-index");
+            let indexed = |args: &[&str]| -> Result<String, Fail> {
+                let gitdir = format!("--git-dir={}", view.dir.display());
+                let mut argv = vec![gitdir.as_str()];
+                argv.extend_from_slice(args);
+                let (rc, out, err) = view
+                    .ctl
+                    .run_with(
+                        &view.dir,
+                        Mode::Mutate,
+                        &argv,
+                        &[
+                            ("GIT_OBJECT_DIRECTORY", view.objects.as_path()),
+                            ("GIT_INDEX_FILE", scratch.as_path()),
+                        ],
+                    )
+                    .map_err(|e| io(e.to_string()))?;
+                if rc != 0 {
+                    return Err(io(String::from_utf8_lossy(&err).trim().to_owned()));
+                }
+                Ok(String::from_utf8_lossy(&out).trim().to_owned())
+            };
+            indexed(&["read-tree", &expected])?;
+            indexed(&[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("100644,{blob},{spec}"),
+            ])?;
+            let written = indexed(&["write-tree"])?;
+            let rev = af_core::next::spec_latest(&records).map_or(0, |(rev, _)| rev);
+            let sha = view
+                .one(&[
+                    "commit-tree",
+                    &written,
+                    "-p",
+                    &expected,
+                    "-m",
+                    &format!("af spec {} rev {rev}", cx.run),
+                ])
+                .map_err(io)?;
+            appended.extend(verify::append_held(
+                cx.dir,
+                cx.lock,
+                cx.run,
+                vec![record(
+                    "integration.merged",
+                    json!({"sha": sha}),
+                    None,
+                    None,
+                )],
+                &[],
+            )?);
+            pause("recorded", "spec");
+            if !cas(&sha, &expected)? {
+                return moved(appended);
+            }
+            pause("moved", "spec");
+            sha
+        }
+    };
+    // The index to the commit (the worktree already holds its bytes; every
+    // other path is the commit's): `--reset` without `-u` never touches the
+    // worktree.
+    if !tree.differs_only_at(&commit, &spec)? {
+        return moved(appended);
+    }
+    let (rc, _, _) = tree.run(Mode::Mutate, &["read-tree", "--reset", &commit])?;
+    if rc != 0 {
+        return moved(appended);
+    }
+    appended.extend(observe(cx)?);
+    Ok(Ran {
+        appended,
+        outcome: "spec_committed",
+    })
+}
+
 #[cfg(test)]
 mod tests {
     //! F4 (proposal parallel-fanout §6): merge order is a property of the

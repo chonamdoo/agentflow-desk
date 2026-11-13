@@ -165,15 +165,16 @@ fn running(records: &[Record]) -> usize {
         .count()
 }
 
-/// A branch generation is resolved: failed or published (`task.failed`,
-/// `task.published`) for exactly `(task, attempt)`.
+/// A branch generation is resolved: failed, published or — cancelled after a
+/// SPEC revision replaced it — closed unknown (`task.failed`,
+/// `task.published`, `task.unknown`) for exactly `(task, attempt)`.
 fn resolved(records: &[Record], task: &str, attempt: u64) -> bool {
     records.iter().any(|r| {
         r.task.as_deref() == Some(task)
             && r.attempt == Some(attempt)
             && matches!(
                 r.payload,
-                Payload::TaskFailed(_) | Payload::TaskPublished(_)
+                Payload::TaskFailed(_) | Payload::TaskPublished(_) | Payload::TaskUnknown(_)
             )
     })
 }
@@ -389,7 +390,9 @@ fn binding(records: &[Record], invocation: &str, attempt: u64, sha: &str) -> Val
 /// A branch generation is still the one its instance waits for (proposal
 /// parallel-fanout §3.2; unit brief P1): the latest attempt *of its task*
 /// (another task's reservation never supersedes it), not cancelled, failed or
-/// published, the run not ended, and no plan or spec revision since launch.
+/// published, the run not ended, and no plan or spec revision since launch —
+/// unless the revisions since are a SPEC revision whose plan keeps its task's
+/// instance (§10.3 decision 1; undecided until that plan is validated).
 fn check_current_task(records: &[Record], task: &str, a: &ManagedAllocated) -> Result<(), Fail> {
     if runsel::ended(records)
         || cancelled(records, task, a.attempt)
@@ -412,16 +415,35 @@ fn check_current_task(records: &[Record], task: &str, a: &ManagedAllocated) -> R
         .iter()
         .find(|r| matches!(&r.payload, Payload::ManagedAllocated(x) if r.task.as_deref() == Some(task) && x.attempt == a.attempt))
         .ok_or_else(unknown)?;
-    if records.iter().any(|r| {
-        r.seq > launch.seq
-            && matches!(
-                r.payload,
-                Payload::PlanValidated(_) | Payload::SpecDeltaConfirmed(_)
-            )
-    }) {
+    if af_core::next::fold(records).generation_kept(task, launch.seq) != Some(true) {
         return Err(unknown());
     }
     Ok(())
+}
+
+/// The ledger as it stood when `(task, attempt)` was launched (its
+/// allocation included): the binding its worker was given.
+fn at_launch<'a>(records: &'a [Record], task: &str, attempt: u64) -> &'a [Record] {
+    let at = records.iter().position(|r| {
+        matches!(&r.payload, Payload::ManagedAllocated(x) if r.task.as_deref() == Some(task) && x.attempt == attempt)
+    });
+    at.map_or(records, |i| &records[..=i])
+}
+
+/// A generation a SPEC revision replaced and the controller cancelled
+/// (proposal parallel-fanout §10.3 decision 2): its task has a new instance
+/// since and its cancel is recorded.
+fn replaced_and_cancelled(records: &[Record], task: &str, attempt: u64) -> bool {
+    let Some(launch) = records.iter().find(|r| {
+        matches!(&r.payload, Payload::ManagedAllocated(x) if r.task.as_deref() == Some(task) && x.attempt == attempt)
+    }) else {
+        return false;
+    };
+    cancelled(records, task, attempt)
+        && records
+            .iter()
+            .any(|r| r.seq > launch.seq && matches!(r.payload, Payload::SpecDeltaConfirmed(_)))
+        && af_core::next::fold(records).generation_kept(task, launch.seq) == Some(false)
 }
 
 fn check_current(records: &[Record], task: &str, a: &ManagedAllocated) -> Result<(), Fail> {
@@ -1388,6 +1410,33 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
             0,
         ));
     }
+    // Cancelled because a SPEC revision replaced it (proposal §10.3 decision
+    // 2): once its original supervisor's quiescent stop receipt is recorded,
+    // the generation is closed as `task.unknown{cancelled}` — its output,
+    // however complete, is never read, published or adopted; the generation
+    // directory is kept.
+    if replaced_and_cancelled(&records, task, n) {
+        let stopped = records.iter().any(|r| {
+            r.task.as_deref() == Some(task)
+                && matches!(&r.payload, Payload::ManagedStopped(s) if s.attempt == n && s.quiescent)
+        });
+        if !stopped {
+            return Err(unknown());
+        }
+        cx.append(
+            &lock,
+            "task.unknown",
+            json!({"reason": "cancelled"}),
+            task,
+            n,
+        )?;
+        return Ok((
+            line(
+                &json!({"run": cx.run, "task": task, "attempt": n, "result": "cancelled", "generation_preserved": true}),
+            ),
+            0,
+        ));
+    }
     check_current_task(&records, task, &a)?;
     let mine = |r: &&Record| r.task.as_deref() == Some(task) && r.attempt == Some(n);
     let stopped = records
@@ -1507,10 +1556,12 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
             "handoff not final or with open decisions",
         ));
     }
+    // The binding the worker was given at launch: a generation a SPEC
+    // revision kept (decision 1) was bound to the revs of its launch.
     if let Err(reason) = interp::handoff_invalid(
         &records,
         &bytes,
-        &binding(&records, &a.invocation, n, &candidate),
+        &binding(at_launch(&records, task, n), &a.invocation, n, &candidate),
     ) {
         return Err(branch_failed(
             cx,
@@ -1656,13 +1707,33 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
         .trim()
         .to_owned();
     let int_ref = format!("refs/heads/int-{}", cx.run);
+    // The publication verifies the integration ref where the ledger records
+    // it: the head at launch, or — for a generation a SPEC revision kept
+    // (proposal §10.3 decision 1) — the head the controller's SPEC commit
+    // made since.
+    let launched = records
+        .iter()
+        .find(|r| matches!(&r.payload, Payload::ManagedAllocated(x) if r.task.as_deref() == Some(task) && x.attempt == n))
+        .map_or(0, |r| r.seq);
+    let expected_integration = if records
+        .iter()
+        .any(|r| r.seq > launched && matches!(r.payload, Payload::SpecDeltaConfirmed(_)))
+    {
+        af_core::next::fold(&records)
+            .int_chain()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| a.expected_integration.clone())
+    } else {
+        a.expected_integration.clone()
+    };
     let refs = git.publication_refs(&quarantine).map_err(io_fail)?;
     match refs.task.as_deref() {
         None => match git.publish_task(
             &quarantine,
             ImportGuard {
                 integration_ref: &int_ref,
-                expected_integration: &a.expected_integration,
+                expected_integration: &expected_integration,
                 task_ref: &a.task_ref,
                 expected_task: None,
             },
@@ -1790,6 +1861,129 @@ impl IntegrationTree<'_> {
         });
         Ok(rc == 0 && !changed)
     }
+    /// Whether the workspace (index, worktree and untracked files, runtime
+    /// records aside) differs from the tree of `oid` at no path but `path`
+    /// (proposal parallel-fanout §10.3 decision 4: the SPEC artifact).
+    pub(crate) fn differs_only_at(&self, oid: &str, path: &str) -> Result<bool, Fail> {
+        let index = self.quarantine.join(format!(
+            "observe-index-{}",
+            start::nonce().map_err(io_fail)?
+        ));
+        let bytes = bounded(self.index, BOUNDS.bytes)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&index)
+            .map_err(io_fail)?;
+        file.write_all(&bytes).map_err(io_fail)?;
+        let observation = IntegrationTree {
+            ctl: self.ctl,
+            quarantine: self.quarantine,
+            integration: self.integration,
+            index: &index,
+            objects: self.objects,
+        };
+        let mut names: Vec<String> = Vec::new();
+        for args in [
+            vec![
+                "diff",
+                "--cached",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                oid,
+                "--",
+            ],
+            vec![
+                "diff",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                "--no-ext-diff",
+                "--",
+            ],
+            vec!["ls-files", "--others", "--exclude-standard", "-z"],
+        ] {
+            let (rc, out, _) = observation.run(crate::gitctl::Mode::Observe, &args)?;
+            if rc != 0 {
+                return Ok(false);
+            }
+            names.extend(
+                out.split(|b| *b == 0)
+                    .filter(|p| !p.is_empty())
+                    .map(|p| String::from_utf8_lossy(p).into_owned())
+                    .filter(|p| {
+                        !af_boundary::snapshot::RUNTIME_RECORD_PREFIXES
+                            .iter()
+                            .any(|prefix| p.starts_with(prefix))
+                    }),
+            );
+        }
+        let _ = fs::remove_file(&index);
+        Ok(names.iter().all(|n| n == path))
+    }
+
+    /// The paths two commits differ at (`None`: git could not tell).
+    pub(crate) fn changed(&self, from: &str, to: &str) -> Result<Option<Vec<String>>, Fail> {
+        let (rc, out, _) = self.run(
+            crate::gitctl::Mode::Observe,
+            &[
+                "diff-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                "--no-renames",
+                from,
+                to,
+            ],
+        )?;
+        Ok((rc == 0).then(|| {
+            out.split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| String::from_utf8_lossy(p).into_owned())
+                .collect()
+        }))
+    }
+
+    /// The parents of a commit (`None`: git could not tell).
+    pub(crate) fn parents(&self, commit: &str) -> Result<Option<Vec<String>>, Fail> {
+        let (rc, out, _) = self.run(
+            crate::gitctl::Mode::Observe,
+            &["rev-list", "--parents", "-n", "1", commit],
+        )?;
+        Ok((rc == 0).then(|| {
+            String::from_utf8_lossy(&out)
+                .split_whitespace()
+                .skip(1)
+                .map(str::to_owned)
+                .collect()
+        }))
+    }
+
+    /// The recorded integration head the workspace stands on apart from the
+    /// SPEC artifact (decision 4): the head itself, or one commit on it that
+    /// changes only the artifact (the host session's own SPEC commit), with
+    /// every other path of the workspace as that head has it. Heads: the last
+    /// recorded one, and the one before while a recorded step has not moved.
+    pub(crate) fn spec_overlay_base(
+        &self,
+        heads: &[&String],
+        head: &str,
+        spec: &str,
+    ) -> Result<Option<String>, Fail> {
+        for base in heads {
+            let on_base = head == base.as_str()
+                || (self.parents(head)?.as_deref() == Some(std::slice::from_ref(*base))
+                    && self.changed(base, head)?.as_deref() == Some(&[spec.to_owned()][..]));
+            if on_base && self.differs_only_at(base, spec)? {
+                return Ok(Some((*base).clone()));
+            }
+        }
+        Ok(None)
+    }
+
     fn additions_absent(&self, base: &str, candidate: &str) -> Result<bool, Fail> {
         let (rc, out, _) = self.run(
             crate::gitctl::Mode::Observe,
@@ -1937,6 +2131,30 @@ pub(crate) fn observe_tree(
             index: &index,
             objects: Some(&objects),
         };
+        // The controller-only integration workspace of a fan-out run after
+        // its first fan_out (proposal parallel-fanout §10.3 decision 4): a
+        // change limited to the run's SPEC artifact is the run's
+        // `spec.observed`, not a moved integration branch — the tree recorded
+        // is the head it stands on, marked `spec_overlay`.
+        let state = af_core::next::fold(records);
+        let spec = records.iter().find_map(|r| match &r.payload {
+            Payload::SpecBaselined(b) => Some(b.artifact_path.clone()),
+            _ => None,
+        });
+        if parallel(records)
+            && state.fanned_out()
+            && let Some(spec) = spec
+        {
+            let chain = state.int_chain();
+            let heads: Vec<&String> = chain.iter().rev().take(2).collect();
+            let plain = heads.first().is_some_and(|h| h.as_str() == head) && tree.clean(&head)?;
+            if !plain && let Some(base) = tree.spec_overlay_base(&heads, &head, &spec)? {
+                let mut evidence = tree.evidence(records, &base)?;
+                evidence["clean"] = json!(true);
+                evidence["spec_overlay"] = json!(true);
+                return Ok(Some(evidence));
+            }
+        }
         tree.evidence(records, &head).map(Some)
     };
     observe().map_err(|e| e.0)
@@ -2003,6 +2221,16 @@ fn signal_supervisor(records: &[Record], a: &ManagedAllocated) -> Result<(), Fai
 #[cfg(not(target_os = "linux"))]
 fn signal_supervisor(_: &[Record], _: &ManagedAllocated) -> Result<(), Fail> {
     Err(unknown())
+}
+
+/// The stop request for a branch generation a SPEC revision replaced
+/// (proposal parallel-fanout §10.3 decision 2), after its `attempt.cancelled`
+/// is recorded: to its original supervisor only (the supervisor ends the
+/// process group and records the stop receipt). `false` when it could not be
+/// sent — the next `continue` asks again while the generation runs.
+pub(crate) fn stop_replaced(records: &[Record], task: &str, attempt: u64) -> bool {
+    allocation_of(records, task, attempt)
+        .is_some_and(|a| !resolved(records, task, attempt) && signal_supervisor(records, a).is_ok())
 }
 
 /// Cancel running branch generations (one task, or all for abort): an

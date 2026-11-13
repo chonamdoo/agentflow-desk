@@ -1069,8 +1069,11 @@ impl Expanded {
 
     /// The structural fuel bound (§10.2): `Σ_node (1 + Σ_collector
     /// rounds_max) × (agent_step ? 1+max_attempts : 1)` (task nodes `×
-    /// max_tasks`) `+ (max_revisions + max_revision_acks) × Σ_run-scope
-    /// (agent_step ? 1+max_attempts : 1)`.
+    /// max_tasks`) `+ (max_revisions + max_revision_acks) × Σ_node
+    /// (agent_step ? 1+max_attempts : 1)` — the revision term counts a
+    /// revision round's task instances too (`× max_tasks`, proposal
+    /// parallel-fanout §10.3 decision 5); a graph without task nodes is
+    /// unchanged.
     pub fn fuel_bound(&self, limits: &Limits) -> u64 {
         // A task subgraph's nodes are task nodes of this graph (§10.2).
         let all: Vec<&Node> = self
@@ -1111,14 +1114,17 @@ impl Expanded {
             .sum::<u64>()
             * (1 + rounds);
         let revisions = u64::from(limits.max_revisions) + u64::from(limits.max_revision_acks);
-        let run_scope: u64 = self
-            .graph
-            .nodes
+        let round: u64 = all
             .iter()
-            .filter(|n| n.scope == Scope::Run)
-            .map(weight)
+            .map(|n| {
+                if n.scope == Scope::Task {
+                    weight(n) * max_tasks
+                } else {
+                    weight(n)
+                }
+            })
             .sum();
-        structural + revisions * run_scope
+        structural + revisions * round
     }
 }
 
@@ -2605,8 +2611,10 @@ mod tests {
             (Class::Rework, Some("work"))
         );
         assert_eq!(sub.edge("verify", "error").unwrap().to, BLOCKED);
-        // fuel: run nodes 8 + task nodes (4 + 1 + 1) × 2, × (1 + 2 + 3), + 5 × 8.
-        assert_eq!(exp.fuel_bound(&limits()), 160);
+        // fuel: run nodes 8 + task nodes (4 + 1 + 1) × 2, × (1 + 2 + 3), + 5 ×
+        // (8 + 12): a revision round's task instances count too (proposal
+        // parallel-fanout §10.3 decision 5).
+        assert_eq!(exp.fuel_bound(&limits()), 220);
         assert_eq!(builtin("parallel", 1), Some(parallel_stage1()));
         assert_eq!(
             builtin_subgraph("task-verify", 1),
@@ -2689,8 +2697,9 @@ mod tests {
             Some(Kind::AgentStep)
         );
         // fuel: run nodes 13 + task nodes (4 + 1 + 1) × 2, × (1 + 3 + 2 + 3),
-        // + 5 × 13.
-        assert_eq!(exp.fuel_bound(&limits()), 290);
+        // + 5 × (13 + 12): a revision round's task instances count too
+        // (proposal parallel-fanout §10.3 decision 5).
+        assert_eq!(exp.fuel_bound(&limits()), 350);
         assert_eq!(builtin("orchestrate", 1), Some(orchestrate_stage1()));
         // A copy differing in one phase is no kit graph: findings, fan_out,
         // integrate and the expansion are V12 (orchestrate-mode §9 결정 1).

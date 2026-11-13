@@ -1041,6 +1041,13 @@ pub struct EvidenceTree {
     /// v2.10.13: the target's tree oid (verify receipts bind to it, INV-5).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree_hash: Option<String>,
+    /// A fan-out run's controller-only integration workspace that differs
+    /// from `sha` only at the run's SPEC artifact path (proposal
+    /// parallel-fanout §10.3 decision 4): `clean` then describes every other
+    /// path, and the artifact's change is the run's `spec.observed`, not a
+    /// moved integration branch. Absent otherwise.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    pub spec_overlay: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

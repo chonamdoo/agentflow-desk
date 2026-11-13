@@ -279,7 +279,9 @@ impl World {
 
     fn allocation(&self, task: &str, attempt: u64) -> Option<(u64, String, String)> {
         self.rows().iter().find_map(|r| match &r.payload {
-            Payload::ManagedAllocated(a) if r.task.as_deref() == Some(task) && a.attempt == attempt => {
+            Payload::ManagedAllocated(a)
+                if r.task.as_deref() == Some(task) && a.attempt == attempt =>
+            {
                 Some((r.seq, a.invocation.clone(), a.base_oid.clone()))
             }
             _ => None,
@@ -758,11 +760,7 @@ impl World {
                     if self.observed() != self.head() {
                         self.settle();
                     } else if at == "integrate" {
-                        if self
-                            .state
-                            .integrate_job()
-                            .is_some_and(|j| j.next.is_some())
-                        {
+                        if self.state.integrate_job().is_some_and(|j| j.next.is_some()) {
                             self.int_record();
                         } else {
                             self.settle();
@@ -807,10 +805,7 @@ impl World {
                 merge
                     && self.active_path() == "integrate"
                     && self.observed() == self.head()
-                    && self
-                        .state
-                        .integrate_job()
-                        .is_some_and(|j| j.next.is_some())
+                    && self.state.integrate_job().is_some_and(|j| j.next.is_some())
             }
             Ev::IntMove => self
                 .last_merge()
@@ -921,7 +916,9 @@ impl World {
 
     // --- the invariants ---------------------------------------------------------------------------------
 
-    fn check(&self) {
+    /// The invariants of the state; `true` when it is a `resume_closed` blocked
+    /// state (whose exit was found).
+    fn check(&self) -> bool {
         for task in TASKS {
             if self.running(task).len() > 1 {
                 self.fail(&format!(
@@ -933,10 +930,7 @@ impl World {
         for r in self.rows() {
             if let Payload::AttemptCancelled(c) = &r.payload
                 && self.of(&c.task, c.attempt, |p| {
-                    matches!(
-                        p,
-                        Payload::TaskPublished(_) | Payload::TaskEvidenced(_)
-                    )
+                    matches!(p, Payload::TaskPublished(_) | Payload::TaskEvidenced(_))
                 })
             {
                 self.fail(&format!(
@@ -992,7 +986,9 @@ impl World {
             if !moves {
                 self.fail("INV-9: a resume_closed state no event moves");
             }
+            return true;
         }
+        false
     }
 
     /// No event left: the workers end, the run is carried to its end.
@@ -1010,7 +1006,7 @@ impl World {
             for x in pending {
                 self.apply_implicit(&x);
             }
-            self.check();
+            let _ = self.check();
         }
         if !self.done() {
             self.fail("the run is not done after every event");
@@ -1022,6 +1018,7 @@ struct Stats {
     orderings: u64,
     states: u64,
     revised: u64,
+    resume_closed: u64,
 }
 
 fn explore(w: &World, stats: &mut Stats) {
@@ -1029,7 +1026,9 @@ fn explore(w: &World, stats: &mut Stats) {
     if events.is_empty() {
         let mut end = w.clone();
         end.complete();
-        end.check();
+        if end.check() {
+            stats.resume_closed += 1;
+        }
         stats.orderings += 1;
         if end.last_confirm().is_some() {
             stats.revised += 1;
@@ -1039,7 +1038,9 @@ fn explore(w: &World, stats: &mut Stats) {
     for e in events {
         let mut next = w.clone();
         next.act(e);
-        next.check();
+        if next.check() {
+            stats.resume_closed += 1;
+        }
         stats.states += 1;
         explore(&next, stats);
     }
@@ -1054,14 +1055,20 @@ fn every_ordering_of_a_spec_revision_during_a_two_task_fan_out_keeps_the_invaria
         orderings: 0,
         states: 0,
         revised: 0,
+        resume_closed: 0,
     };
-    start.check();
+    let _ = start.check();
     explore(&start, &mut stats);
     // The walk is exhaustive and deterministic: its size is a property of the events' order constraints
     // (af-core has no std and prints nothing: the counts are pinned here).
     assert_eq!(
-        (stats.orderings, stats.states, stats.revised),
-        (0, 0, 0),
-        "(orderings, states, orderings with a confirmation)"
+        (
+            stats.orderings,
+            stats.states,
+            stats.revised,
+            stats.resume_closed
+        ),
+        (160, 834, 154, 60),
+        "(orderings, states, orderings with a confirmation, resume_closed states probed)"
     );
 }

@@ -157,10 +157,13 @@ pub fn managed_unknown(records: &[Record]) -> bool {
                 return false;
             };
             let mine = |s: &&Record| s.task == r.task && s.attempt == Some(a.attempt);
+            // A generation a SPEC revision replaced and the controller
+            // cancelled is closed by `task.unknown{cancelled}` after its stop
+            // receipt (proposal parallel-fanout §10.3 decision 2).
             let resolved = records.iter().filter(mine).any(|s| {
                 matches!(
                     s.payload,
-                    Payload::TaskFailed(_) | Payload::TaskPublished(_)
+                    Payload::TaskFailed(_) | Payload::TaskPublished(_) | Payload::TaskUnknown(_)
                 )
             });
             let quiescent = records
