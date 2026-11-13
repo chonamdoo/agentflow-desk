@@ -64,7 +64,7 @@
 - **라운드**: 라운드 = plan rev 하나 + 그 fan-out·통합·verify. 다음 라운드는 기존 rework 엣지(`verify_run.fail`·`review_run.request-changes`·`spec_check.unmet` → `plan`)로만 열린다. 새 rev의 조각 base는 int HEAD다. 앞 라운드에서 merge된 commit은 int 브랜치에 남는다.
 - **재배정**: (a) 라운드 안: 조각의 retry(`max_attempts`)와 `integrate.conflict` retry(기존). (b) 라운드 사이: 상한에 닿은 조각을 다음 rev에서 다시 쪼갠다. 지금 kind 집합에서는 조각 상한 = run blocked(abort-only)라 (b)의 입구가 없다. 입구를 열려면 `fan_out`에 rework key `partial`(실패 조각 목록과 함께 → `plan`)을 더해야 한다. 이는 kind 변경이고 첫 단위에 넣지 않는다(§8 결정 3).
 - **깊이**: 1. 조각 안에서 다시 오케스트레이트하지 않는다(`fan_out` 중첩 금지 V12, task scope는 `plan submit` 권한 없음).
-- **상한과 graph_fuel**: 라운드 ≤ 1 + `max_plan_revs`. 라운드당 조각 ≤ `max_tasks`, 동시 ≤ `max_parallel`. worker spawn 총수 ≤ (1 + `max_plan_revs`) × `max_tasks` × (1 + `review_rounds_max`) × (1 + `max_attempts`)(+ conflict retry, `max_attempts` 안). `max_node_invocations ≤ fuel_bound`(설계 §10.2 식; task 항 `× max_tasks`, plan collector 항이 라운드를 덮는다). 예산은 run allowance + 호출당 reservation(§16.3)이고 오케스트레이터(host 세션)의 비용은 host 관측(`kind=host`)으로 따로 남는다.
+- **상한과 graph_fuel**: 라운드 ≤ (1 + `max_plan_revs`) × (1 + `max_revisions` + `max_revision_acks`) — rework 엣지가 연 라운드와 수정(revision)이 연 라운드(`parallel-fanout.md` §10.3 결정 5; 2026-11-13 갱신, 이전 식은 수정 라운드를 세지 않았다). 라운드당 조각 ≤ `max_tasks`, 동시 ≤ `max_parallel`. worker spawn 총수 ≤ (1 + `max_plan_revs`) × (1 + `max_revisions` + `max_revision_acks`) × `max_tasks` × (1 + `max_attempts` + `review_rounds_max`)(conflict retry는 `max_attempts` 안; retry는 plan rev·task별, rework round는 인스턴스별, §10 O11). 기본값(2·3·2·2·3·3)에서 252. `max_node_invocations ≤ fuel_bound`(설계 §10.2 식; task 항 `× max_tasks`, plan collector 항이 rework 라운드를 덮고, revision 항은 수정 라운드의 task 인스턴스도 `× max_tasks`로 센다). 예산은 run allowance + 호출당 reservation(§16.3)이고 오케스트레이터(host 세션)의 비용은 host 관측(`kind=host`)으로 따로 남는다.
 - **오케스트레이터는 코드를 쓰지 않는다(추천)**: 조정만 한다. 근거: 오케스트레이터가 int에 쓰면 통합 순서·범위 검사 밖의 변경이 생기고, 그 변경은 어느 조각의 `write_scope`에도 속하지 않는다. survey는 보고서만, fan-out 동안 int는 제어기 전용이다.
 
 ## 4. 그래프 (첫 단위)
@@ -194,3 +194,4 @@ routes:
 - 관측, 결정, 전이 표는 `parallel-fanout.md` §10.3에 있다.
 - orchestrate에 특유한 관측은 F1이다. 수정 뒤 survey의 할당 검사가 옛 라운드의 정지한 slice에 영구히 막힌다. 그런데 recovery는 그 상태를 `resume_closed`로 분류하므로 INV-9에 어긋난다.
 - 기대 결과: survey의 할당 검사는 stop receipt가 없는 generation에만 막힌다. revision은 survey → findings → plan rev로 이어진다.
+- 구현 기록은 `parallel-fanout.md` §10.4다. orchestrate에 특유한 것: survey의 할당 검사(F1), 첫 fan_out 뒤 survey 보고서 commit의 판정 기준(int head)과 int 사슬 편입, 수정 뒤 옛 조각을 survey에서 기다리는 것(취소 없음).

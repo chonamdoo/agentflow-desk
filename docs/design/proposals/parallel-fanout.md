@@ -324,3 +324,33 @@ fake provider(정해진 commit을 만드는 스크립트 worker)와 fixture revi
   - 실행 수는 상한 이하다.
 - **중단 주입**: 새 commit 지점마다 넣는다. 지점은 제어기 spec commit의 기록 뒤 ref 이동 전, ref 이동 뒤 checkout 전, 취소 기록 뒤 pgid 종료 전이다.
 - **고장 변형**: 수정마다 하나씩 넣고, 각각 겨냥한 가드가 실패해야 한다.
+
+### 10.4 구현 기록 (2026-11-13, 로컬, 모델 0회)
+§10.3의 결정 1–5를 구현했다. 기준 `48043fe`, 시험 commit `a4c1dfd`(구현 전, 기준에서 실패), 구현 commit `8bf640a`. 구현이 §10.3과 다르거나 §10.3이 정하지 않은 점은 다음이다.
+- **결정 1(안 바뀐 task 유지)**: task 인스턴스가 속한 plan rev를 task마다 계산한다(`next.rs` `task_base`). SPEC revision이 연 plan rev(`cause: revision`이고 `unchanged_from_rev`가 가리키는 rev보다 `spec_rev`가 크다)는 정의가 같은 task의 인스턴스 — attempt, 게시, evidence, 통합 — 를 거슬러 이어 쓴다. 같은 SPEC rev의 plan revision(C2, §10.2 R1)과 rework 라운드는 지금처럼 모든 task에 새 인스턴스를 준다(R1·O5·O8 불변). 수거(`check_current_task`)도 같은 규칙(`State::generation_kept`)이다. launch 뒤의 revision이 그 task를 유지하는 SPEC revision뿐이면 그 generation은 현재 작업이고, 확인된 SPEC rev의 plan이 아직 없으면 판정을 미룬다(기록 0, 다음 수거에서 다시). 유지된 generation의 handoff는 launch 때의 binding(spec·plan rev)으로 검사하고, 게시는 지금 기록된 int head를 CAS로 확인한다(그 사이 제어기 SPEC commit이 int를 옮겼다). `depends_on` 하류는 첫 단위가 `depends_on`을 거부하므로(P4) 해당이 없다.
+- **결정 2(대기 구간과 취소)**:
+  - fan_out이 있는 그래프에서 pending delta는 새 시작을 모두 보류한다. 핸들러의 `need`(task·run verify, review, launch, 제어기 int 단계), forward·rework 엣지(`@blocked` 엣지는 제외), `wait`, 그리고 worker나 확인을 기다리는 `unknown_unresolved`·`done_unmet`은 `wait(spec_delta_pending)`이다. 자기 사유가 있는 block(상한, 다른 경로가 섞인 `int_moved`)은 그대로다. fan_out이 없는 그래프는 R11 §5.2 그대로다.
+  - 취소는 확인 직후가 아니라 새 plan rev의 첫 fan_out에서 일어난다. 바뀐 task가 무엇인지는 그 plan이 정하기 때문이다. 새 인스턴스의 회전이 연기된(INV-4) task 가운데 generation이 마지막 확인 전에 launch된 것을 `continue`가 취소한다(`State::cancel_due`). 원장에 `attempt.cancelled`를 먼저 쓰고, 그다음 원래 supervisor에 정지를 요청한다(기존 `cancel_branches`의 `signal_supervisor`). supervisor가 process group을 끝내고 stop receipt를 쓴다. stop receipt가 기록될 때까지 매 `continue`가 정지를 다시 요청한다(`observed.cancelled`).
+  - stop receipt 뒤 그 generation은 `task.unknown{reason: cancelled}`로 닫힌다. 그 산출물(유효한 final handoff까지)은 읽지 않고, generation 디렉터리는 남는다. task의 새 attempt는 그 stop receipt 뒤에만 예약된다(§10.2 연기 그대로).
+  - orchestrate는 survey가 plan보다 앞서서 확인 시점에 바뀐 task를 모른다. survey는 stop receipt가 없는 옛 조각을 기다린다(취소하지 않고 drain).
+- **결정 3**: 되돌리지 않는다. 기록됐지만 ref가 옮겨지지 않은 merge(A4)는 SPEC commit 전에 기존 복구 규칙(직전 head에서만 CAS)으로 끝낸다.
+- **결정 4(SPEC이 int에 들어가는 길)**:
+  - 관측: managed int 관측(`managed::observe_tree`)은 첫 fan_out 뒤에 int ws가 기록된 head와 SPEC artifact 경로에서만 다른지 본다. 비교하는 head는 마지막 head와, 기록되고 아직 옮겨지지 않은 단계가 있으면 그 직전 head다. 다른 곳이 작업 트리·index·untracked뿐이거나, 그 head 위에 SPEC만 바꾼 host commit 하나뿐이면 그 head의 `evidence.tree`를 `clean: true, spec_overlay: true`로 기록한다(새 bool 필드, 없으면 생략). `int_moved`가 아니고, run은 `spec.observed`가 연 대기다.
+  - commit: revision으로 다시 들어온 spec 노드는 baseline 뒤 `merge` Decision으로 제어기 SPEC commit을 요구한다(`spec_commit_step`; 그 뒤의 확인은 commit을 하나 더 요구한다). `continue`(`integrate::spec_commit`)는 무균 view에서 int ws의 artifact 바이트로 기록된 head 위에 commit을 만든다. 바이트는 최신 확인 rev 항목과 정확히 같을 때만 쓰고, 아니면 대기다. 작성자는 `agent-flow`, 메시지는 `af spec <run> rev <n>`이다.
+  - 순서: `integration.merged{sha}`를 task envelope 없이 원장에 먼저 기록 → int ref CAS → index만 그 commit으로(`read-tree --reset`, worktree는 건드리지 않는다) → 관측. 새 레코드 타입은 만들지 않았다(task 없는 `integration.merged` = 제어기 SPEC commit, 사슬에 들어간다).
+  - host가 head 위에 SPEC만 commit해 두었으면 ref를 그 head로 되돌리고(내용은 index·worktree에 남는다) 제어기 commit이 대신한다. host commit은 사슬에 들어가지 않는다.
+  - 중단 seam: `AF_TEST_INTEGRATE_PAUSE=recorded:spec|moved:spec`(실패 전용, 기존 seam과 같은 규칙).
+- **결정 5**: fuel의 revision 항(`graph.rs`)은 `(max_revisions + max_revision_acks) × Σ_node 가중치`이고 task 노드는 `× max_tasks`다. fan_out 없는 그래프는 값이 같다. af-core 단위 시험의 핀(`max_attempts` 3, `max_plan_revs` 2, `review_rounds_max` 3, `max_revisions` 3, `max_revision_acks` 2)에서 parallel 160 → 220, orchestrate 290 → 350이다(af-core 단위 시험 두 값을 갱신했다). spawn 식은 `orchestrate-mode.md` §3이다. 라운드 항은 (1 + `max_plan_revs`) × (1 + `max_revisions` + `max_revision_acks`)이고, `parallel@1`도 같은 plan collector 라운드가 있어 같은 식이다.
+- **orchestrate (F1과 표가 정하지 않은 칸)**:
+  - F1: survey(`agent_step`)의 할당 검사는 fan_out 그래프에서 원래 supervisor의 quiescent stop receipt가 없는 generation에만 막힌다.
+  - 첫 fan_out 뒤의 survey 보고서 commit: findings probe는 base가 아니라 기록된 int head 대비로 판정한다(병합된 가지는 제어기의 것이다). bound 보고서 commit은 int 사슬에 들어간다. 이것이 없으면 수정 뒤 survey는 `code_changed`나 다음 fan_out의 `int_moved`로 끝난다.
+- **표시**: F3·F8 — delta가 pending이면 `status_json.detail`은 어느 Decision이든 recorder 명령을 덧붙인다(모든 그래프). C8 — 끝난 run에 대한 recorder 거부 문구가 새 run(`af start`)을 안내한다(rc 2·기록 0은 원래대로).
+- **recovery**: fan-out 분기에서 `task.unknown`도 generation을 닫는다(취소된 generation이 stop 뒤에 Unknown으로 남지 않는다).
+- **검증 (2026-11-13, 로컬, 모델 0회)**:
+  - guard: 표의 12개 시험(`tests/test_spec_revision_fanout.py`, 매개변수 포함 15개)은 `48043fe`에서 11개가 자기 이유로 실패했고 회귀 guard(A0a·A0b·O1)는 기준에서도 통과한다(바뀌지 않는 동작을 고정한다). 구현 뒤 모두 통과. 중단 e2e 3개(`recorded:spec`·`moved:spec`·`attempt.cancelled`)는 구현 뒤에 더했고 기준에서 모두 실패, `8bf640a`에서 `moved:spec`이 실패해(index가 옛 SPEC blob으로 남음) `a976cdf`가 index를 ref보다 먼저 옮기게 고쳤다. R2·R3는 옛 손실 경로 단언을 새 경로로 바꾸고 INV-4 단언은 남겼다(기준에서 실패, 구현 뒤 통과). R1은 그대로 통과.
+  - 전수 열거(`next/revision_interleavings.rs`, parallel@1·task 2개·사건 10개): 순서 160개, 상태 834개, 확인이 든 순서 154개, `resume_closed` 상태 60개를 탐색해 단언 5개 모두 성립. 실행 8.4 s. 기준에서는 "run.done … SPEC artifact rev 1"로 실패.
+  - 깨는 변형(af-core): 연기 제거 → 전수 시험 INV-4 실패; SPEC commit 제거 → 전수 시험 done rev 실패; fuel 항 되돌림 → graph 단위 시험 두 값 실패; `task.unknown` recovery 해소 제거 → 전수 시험의 고정 개수만 실패(`resume_closed` 60 → 53, 불변식 단언은 아님).
+  - 재실행 비교: fan_out 없는 그래프 원장 122개(core-stage1 101, figure-out 12, bugfix 3, refactor 6; 기준 바이너리가 만든 것)를 `af replay`로 기준·구현 바이너리에서 돌린 Decision 열(rows·checked·edges·final·decisions_sha256·verdict)이 122개 모두 바이트 같다.
+  - `cargo fmt --check`, `cargo clippy -D warnings`(af-core·af-cli·af-boundary, all targets) 깨끗. 단위 시험 af-core 86·af-boundary 27·af-cli 71 통과.
+  - pytest 전체(`8bf640a`): 기준 집합에서 빠진 것은 `test_session_render`의 live-state 1개(구현이 detail에 pending을 넣어 생김)뿐이었고 `a976cdf`가 고쳤다(그 파일 23개 통과). 실패 3개는 기준과 같은 환경 사유.
+  - 미검증: `a976cdf` 바이너리로 한 pytest 전체 1회와 af-cli 쪽 깨는 변형(pytest guard)은 이 기록 시점에 끝나지 않았다. 실제 모델 host 세션, Mac, 한 fan-out 안의 연이은 두 수정, supervisor가 취소 뒤 죽는 경우(e2e), 전수 열거의 orchestrate·R-b.
