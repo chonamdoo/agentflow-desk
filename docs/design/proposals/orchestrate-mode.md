@@ -189,3 +189,8 @@ routes:
 - **R3 확인된 spec revision**: base(`9b8a746`)에서 INV-4 위험은 생기지 않았다. revision(`stale(spec)` → spec rev 2 → survey)이 survey로 재진입하는데, run scope `agent_step`은 다른 invocation의 `managed.allocated`가 하나라도 있으면 `blocked(unknown_unresolved)`다(`next.rs` `agent_step`의 첫 검사, managed 첫 단위의 규칙). 그래서 run은 findings·plan·fan_out에 닿지 않는다. R3은 지킴이로 남기고 이 경로의 코드는 바꾸지 않았다. `parallel@1`을 위해 넣은 회전 연기(parallel-fanout §10.2)는 같은 fan_out 코드라 이 그래프에도 걸리지만, 이 경로는 거기에 닿지 않는다.
 - **찾았고 바꾸지 않은 것 — INV-9 틈**: 그 revision 뒤 run은 survey에서 `blocked(unknown_unresolved)`로 남는다. 옛 generation이 도는 동안에는 `managed_unknown`(abort-only)이다. 멈춘 뒤에는 fan-out용 `managed_unknown`이 그 generation을 Unknown으로 보지 않아(quiescent stop) `resume_closed`(출구 `continue`)로 분류되지만, `continue`는 전진하지 않는다(base에서 관측: 연속 세 번 같은 결정, 기록 0). 단일 managed 경로의 `exhausted` 항(다른 invocation의 allocation + 활성 `agent_step` → Unknown)이 fan-out 분기에는 없다. 선택지: (a) fan-out 그래프의 run scope `agent_step`(오케스트레이터의 survey, host 세션 `_run`)에는 이 allocation 검사를 걸지 않는다. 조각 예약은 회전 연기가 지킨다. 그러면 R3은 `parallel@1` R2와 같은 길(그리고 spec artifact의 `int_moved` 문제)로 간다; (b) 이 상태를 abort-only로 분류한다(`managed_unknown`의 fan-out 분기에 같은 항). 정직하지만 확인된 revision이 run을 끝낸다; (c) 첫 fan_out 뒤의 `spec confirm`을 거부한다. 셋 다 R11과 이 문서가 정하지 않은 결정이다.
 - spec artifact의 `int_moved`(첫 fan_out 뒤의 spec 편집은 다음 fan_out에서 언제나 `int_moved`)와 §3 상한 밖의 revision 라운드는 `parallel-fanout.md` §10.2와 같다. 이 그래프에서는 위 survey 틈이 먼저 걸린다.
+
+### 10.3 fan-out run 도중 spec revision (2026-11-13)
+- 관측, 결정, 전이 표는 `parallel-fanout.md` §10.3에 있다.
+- orchestrate에 특유한 관측은 F1이다. 수정 뒤 survey의 할당 검사가 옛 라운드의 정지한 slice에 영구히 막힌다. 그런데 recovery는 그 상태를 `resume_closed`로 분류하므로 INV-9에 어긋난다.
+- 기대 결과: survey의 할당 검사는 stop receipt가 없는 generation에만 막힌다. revision은 survey → findings → plan rev로 이어진다.

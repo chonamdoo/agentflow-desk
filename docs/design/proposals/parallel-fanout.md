@@ -251,3 +251,76 @@ fake provider(정해진 commit을 만드는 스크립트 worker)와 fixture revi
   - *fan-out 그래프의 spec revision은 끝까지 가지 못한다.* spec artifact(R11 D-R14)는 int ws 트리에 있는데, 첫 fan_out 뒤의 int는 제어기 전용이다(int 기록 체인의 base는 첫 fan_out 전 tree, 이후 `integration.merged`). 그래서 첫 fan_out 뒤의 spec 편집은 다음 fan_out에서 언제나 `int_moved`다. 유일한 재개(되돌림)는 artifact를 rev 1 내용으로 돌려 rev 2 대비 새 pending delta를 만든다(`fan_out.joined`·`done` 보류, 그것을 확인하면 revision이 하나 더). 확인된 revision은 기록에 남아 조용히 사라지지는 않지만, 그 spec으로 run을 끝낼 길은 없다. 선택지: (a) spec 노드의 revision 재기준(`spec.baselined{cause: revision}`)이 spec artifact만 바꾼 int commit을 기록 체인에 받아들인다(`int_moved` 규칙의 예외 하나, 그 commit이 다른 경로를 건드리지 않는지 제어기가 확인); (b) fan-out 그래프의 spec artifact를 int 트리 밖(run 기록)에 둔다(D-R14 변경, PR diff에서 spec이 빠진다); (c) 첫 fan_out 뒤의 `spec confirm`을 거부하고 새 run을 안내한다(가장 작지만 fan-out 그래프에서 R11의 "대화로 바꾼다"를 포기한다).
   - *§3 spawn 상한 밖의 라운드.* revision은 plan collector round를 쓰지 않으므로(R11 §5.1 round 비산입), revision이 연 plan rev마다 새 fan-out 라운드가 상한 식 `(1 + max_plan_revs) × …` 밖에서 열린다(최대 `max_revisions + max_revision_acks`개 더). `fuel_bound`의 revision 항도 run scope 노드만 세고 그 라운드의 task 인스턴스는 세지 않는다(구조 항의 여유가 덮을 뿐이다). 이것은 fan-out 중인지와 무관하다(어느 노드에서 낸 revision이든 같다). R1–R3의 spawn은 4·3·2로 상한 96 안이고, revision 하나짜리 시험으로는 넘지 않는다. 선택지: (a) 식을 `(1 + max_plan_revs + max_revisions + max_revision_acks) × …`로 고친다(문서만, 상한이 커진다); (b) fan-out 그래프에서 revision을 plan collector round로 센다(이 그래프에서 R11 §5.1의 비산입을 바꾼다, `plan_revs_exhausted`가 빨라진다); (c) fan-out 그래프에서 revision을 막는다.
   - 미검증: supervisor가 죽은 옛 generation 뒤의 revision(후계 연기 → `managed_unknown`), 연기 중 `af cancel`·`af abort`, 연이은 두 revision, 두 가지가 모두 연기되는 경우.
+
+### 10.3 fan-out run 도중 spec revision: 관측과 전이 표 (2026-11-13, 코드보다 먼저 커밋)
+**사용자 요구**: fan-out run 도중 spec이 바뀌면 run은 그 수정을 받아들이고, 바뀐 spec에 맞게 이어 간다. 바뀐 spec인데 옛 spec 작업이 계속되면 안 된다. 이 요구로 §10.2의 "첫 fan-out 뒤 거부" 안은 버렸다.
+**기준**: `midrun-conversation.md` §5.1–§5.5의 3단계 행이다. 그 설계가 정하지 않은 다섯 칸은 아래 "결정"으로 정했고, 사용자가 추천안 일괄 승인으로 확정했다.
+
+#### 관측 (바이너리 `d054d01`, 모델 0회)
+- **방법**: parallel@1과 orchestrate@1에서 11개 도착 시점마다 수정을 실제 사용자 경로로 넣었다. 경로는 int ws의 spec 편집 → recorder 확인 → `af continue`다. 수정 형태는 두 가지다. R-a는 t1의 기준만 바꾸고, R-b는 두 task를 모두 바꾼다.
+- **규모**: 40칸이고 모두 기록됐다. 칸마다 원장, 명령, 종료 코드, status_json, attempt, 살아 있는 worker를 남겼다. 원기록은 조정 세션의 scratch `specrev/cells/`에 있고, 비공개다.
+- **조정 세션의 확인**: 두 칸(parallel A1 R-a, orchestrate A1 R-a)은 원장을 직접 열어 확인했다.
+
+| 도착 시점 | parallel@1 (관측) | orchestrate@1 (관측) |
+|---|---|---|
+| A0a spec 단계 · A0b plan 확정 뒤 · O1 survey 중 | 새 spec으로 `done` | 새 spec으로 `done` |
+| A1 두 가지 실행 중 · A2 한 가지 게시 | **옛 spec 내용으로 `done`**(F2) | **survey에서 막혀 나갈 길 없음**(F1) |
+| A3 한 가지 통합 · A4 통합 기록만, ref 미이동 | 옛 spec 내용으로 `done`(F2) | survey에서 막힘(F1) |
+| A5 통합 verify green · A6 리뷰 진행 중 | 옛 spec 내용으로 `done`(F2). 대기 구간에 verify와 리뷰가 실행됨(F7) | survey에서 막힘(F1, F7) |
+| A7 `spec_check` met, `run.done` 전 | `blocked(rework_cap)`가 abort-only로 분류됐는데 수정은 진행됨(F9). 옛 spec 내용으로 `done` | survey에서 막힘 |
+| O2 2라운드 plan | — | survey에서 막힘(F1) |
+
+- **F2, 수정이 사라짐**: 첫 fan-out 뒤에 int ws를 편집하거나 commit하면 모두 `int_moved`가 된다. 문서화된 복구(기록된 head로 reset)를 하면 옛 spec 내용이 돌아오고, 그것이 새 delta가 된다. 결국 run은 rev 3, 곧 옛 내용으로 `done`에 도달한다.
+  - 코드: `crates/af-core/src/next.rs` `int_chain`·`int_moved`, `crates/af-cli/src/recorder.rs` `observe_spec`.
+- **F1, survey 막힘**: survey의 `agent_step`은 다른 invocation의 `managed.allocated`가 하나라도 있으면 `Block(UnknownUnresolved)`를 낸다. 원장은 추가만 하므로 이 조건은 영영 풀리지 않는다. 그런데 recovery는 이 상태를 `resume_closed[continue]`로 분류하므로 INV-9에 어긋난다.
+  - 코드: `next.rs` `agent_step`, `crates/af-core/src/recovery.rs` fan-out 분기.
+- **F3, 확인 명령이 안 보임**: `int_moved`나 `review`로 막힌 상태에서는 status에 recorder 명령이 나오지 않는다. 대기 상세는 `wait`에만 붙는다(`crates/af-cli/src/project.rs` `detail`).
+- **F4, INV-4는 지켜짐**: 40칸 모두 지켜졌다. §10.2의 지연 수정이 작동한 결과다.
+- **F5, 정의가 안 바뀐 task도 다시 실행됨**: `unchanged_from_rev` task도 새 인스턴스와 새 attempt를 받는다. 이 필드는 af-core 어디에서도 읽지 않는다. §5.4 위반이다.
+- **F6, 실행 중 attempt가 취소되지 않음**: 정의가 바뀐 task의 실행 중 attempt를 취소하지 않고 지연만 한다. `revision.running` 정책이 없다. §5.5 위반이다.
+- **F7, 대기 구간에 job이 실행됨**: 대기 구간에 run-scope verify와 review job이 실행된다. forward key는 막지만 job과 그 비용은 막지 않는다. rework 엣지도 진행된다. §5.2 위반이다.
+- **F8, 리뷰 중 대기 상세 없음**: 리뷰 진행 중에는 status에 대기 상세가 없다. §5.2 위반이다.
+- **F10, 무엇이 남는가**: 옛 리뷰 결과는 채택되지 않고 orphaned로 남는다. 옛 spec으로 통합된 commit은 int 사슬에 남는다.
+
+#### 결정 (설계가 정하지 않은 칸, 사용자 승인)
+1. **정의가 안 바뀐 task는 그대로 진행한다.** 새 인스턴스는 정의 digest가 바뀐 task와 그 `depends_on` 하류만 받는다(§5.4 D-R11 그대로).
+2. **확인 전 대기 구간**: worker는 계속 돈다. 새 run-scope verify·review job과 rework 엣지는 시작하지 않는다(§5.2 보류를 job 시작까지 넓힌다). 확인되면 영향받는 task의 실행 중 worker를 즉시 취소한다. 취소된 worker의 늦은 산출물은 채택하지 않는다. 새 attempt는 그 worker의 stop receipt 뒤에만 예약한다(§10.2 지연 유지, INV-4).
+3. **이미 통합된 옛 spec commit은 되돌리지 않는다.** int HEAD 위에서 다시 계획한다. 새 spec 기준의 `spec_check`, 통합 verify, review가 결과를 판정한다.
+4. **spec 편집이 제어기 전용 int ws에 들어가는 길**:
+   - 기록된 int head 대비 변경이 spec artifact 경로 하나뿐이면 `int_moved`가 아니라 `spec.observed`다. commit이든 작업 트리 변경이든 마찬가지다.
+   - 수정이 확인되면 제어기가 그 내용을 직접 commit한다. 작성자는 `agent-flow`이고, 원장 먼저 쓰고 그다음 ref를 CAS로 옮긴다. 그 sha는 int 사슬에 들어간다.
+   - 다른 경로가 섞이면 지금처럼 `int_moved`다.
+5. **상한**:
+   - 수정 횟수는 기존 `max_revisions` + `max_revision_acks`다.
+   - 실행 수 상한 공식에 수정으로 열리는 라운드를 넣는다. 항은 (1 + `max_revisions` + `max_revision_acks`) × `max_tasks` × (1 + `max_attempts` + `review_rounds_max`)이고, orchestrate는 plan 라운드 항을 곱한다.
+   - fuel의 revision 항은 task-scope 인스턴스도 센다.
+
+#### 전이 표 (기대 결과와 시험 이름; 시험은 구현 전에 기준에서 실패해야 한다)
+| 시점 | 기대 제어기 결과 | 시험 |
+|---|---|---|
+| 대기 구간 (A1–A7, O2, 편집 뒤 확인 전) | spec-only 편집이면 `int_moved`가 아니다. Decision은 `wait(spec_delta_pending)`이고, detail에 recorder 명령이 나온다. 새 verify·review job, rework 엣지, 새 attempt가 0개다. 실행 중 worker는 계속 돈다. | `test_rv_pending_spec_edit_is_observed_not_int_moved`, `test_rv_pending_window_starts_no_job_and_shows_the_recorder_command` |
+| A1·A2 확인 | revision 엣지를 1건 탄다. 제어기가 spec commit을 하고 그 sha를 사슬에 넣는다. plan rev 다음에 바뀐 task만 새 인스턴스를 받는다. 실행 중 attempt는 취소 기록을 남기고 pgid를 종료한다. 새 attempt는 stop receipt 뒤에만 예약한다. 바뀌지 않은 task의 attempt, 게시, evidence는 유지된다. | `test_rv_confirm_cancels_only_changed_running_tasks_and_keeps_unchanged_ones`, `test_rv_cancelled_late_output_is_never_adopted` |
+| A3·A4 확인 | 통합된 commit은 유지된다. A4는 기록된 merge의 ref 이동을 먼저 끝낸다(기존 복구). 그다음 spec commit을 하고, 바뀐 task의 새 인스턴스는 그 HEAD에서 시작한다. 이미 통합됐고 바뀌지 않은 task는 다시 실행하지 않는다. | `test_rv_after_partial_integration_keeps_merged_commits_and_reruns_only_changed_tasks` |
+| A5·A6 확인 | 옛 verify·review receipt는 채택되지 않는다(이미 그렇다). 새 verify·review는 새 HEAD에서만 실행된다. | `test_rv_old_verify_and_review_are_not_adopted_after_confirm` |
+| A7 확인 | `stale > block`이므로 revision을 탄다. recovery 분류는 그 상태를 abort-only로 보고하지 않는다. | `test_rv_pending_revision_at_done_is_resumable_not_abort_only` |
+| `run.done` 뒤 | 수정 확인은 rc 2로 거부하고 아무것도 기록하지 않는다. 안내는 새 run이다(§2.1 C8). | `test_rv_confirm_after_run_done_is_refused` |
+| orchestrate 확인 (A1–A7, O2) | revision → spec → survey로 간다. survey의 할당 검사는 stop receipt가 없는 generation에만 막힌다. 그 뒤 findings → plan rev → 위와 같은 바뀐/안 바뀐 분리를 거쳐 새 spec으로 `done`에 간다. | `test_rv_orchestrate_survey_is_not_blocked_by_quiescent_old_slices`, `test_rv_orchestrate_revision_reaches_done_under_the_new_spec` |
+| 모든 막힌 상태 | `resume_closed`로 분류한 상태에는 Decision을 바꾸는 출구가 실제로 있다(INV-9). | 아래 전수 열거 시험의 단언 |
+| 상한 | `max_revisions` + acks를 모두 쓴 run에서 `worker.started` 수가 공식 상한 이하다. | `test_rv_spawn_bound_holds_with_every_revision_used` |
+| 회귀 | A0a, A0b, O1은 지금처럼 새 spec으로 `done`에 간다. fan-out이 없는 그래프의 기존 원장은 `af replay`로 Decision이 바이트 같다. | `test_rv_pre_fan_out_revisions_unchanged`, 재실행 비교 |
+
+**전수 열거 시험** (`next()` 직접 호출, 모델 0회):
+- **사건**: task 2개에 대해 다음 사건의 모든 순서를 넣는다. 깊이는 사건당 1회다.
+  - 편집 관측, 확인
+  - t1·t2 worker 정지
+  - t1·t2 게시
+  - 통합 기록, ref 이동
+  - 제어기 spec commit의 원장 기록과 ref 이동
+- **단언** (매 단계):
+  - 한 task의 실행 중 attempt는 1개 이하다(INV-4).
+  - 취소된 attempt의 산출물은 채택되지 않는다.
+  - 확인 뒤 `done`의 spec rev는 확인된 rev 이상이고, 그 내용이 run.done sha의 artifact와 같다.
+  - `resume_closed` 상태에는 Decision을 바꾸는 사건이 있다.
+  - 실행 수는 상한 이하다.
+- **중단 주입**: 새 commit 지점마다 넣는다. 지점은 제어기 spec commit의 기록 뒤 ref 이동 전, ref 이동 뒤 checkout 전, 취소 기록 뒤 pgid 종료 전이다.
+- **고장 변형**: 수정마다 하나씩 넣고, 각각 겨냥한 가드가 실패해야 한다.
