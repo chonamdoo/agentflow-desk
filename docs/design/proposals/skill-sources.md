@@ -522,3 +522,72 @@ staging 층 `attach/detach/add`: **일반**(비면제; bound 자기 run·int ws 
 | §2 C-5 | 포인터 규율·`duplicate_read_bytes` | **수용** | §2.4 S4·§6 |
 | §2 C-6 | 측정 계획 | **수용(C-skill (c)·H-S2로 흡수; arm 전체 설계는 별도 통합)** | §6 |
 | 그 밖(provider 장애·F-04 이후) | — | **이 문서 범위 밖**(별도 통합) | — |
+
+---
+
+## 16. 부록 — `af skill add` 경고 셋과 여러 subject 추가: 계약표 (2026-11-13, 제안·미구현)
+
+상태: 유지보수자가 정한 변경(2026-11-13)을 구현 전에 고정한 계약이다. 코드는 아직 바뀌지 않았다. 표의 행마다 guard가 하나씩 `tests/test_skill_bundle_add.py`에 있고, 새 동작 행은 지금 바이너리에서 RED, 회귀 pin 행은 GREEN이다. 기준: 코드 `9bb0ed0`(스킬 코드는 `c243ce8`과 같다), 관측은 `c243ce8` release 바이너리, 모델 호출 0. 원장: #223 유지(필수 dependency는 `manifest.yaml` `requires_skills` 폐쇄로만 따라간다 — W-S8은 표시일 뿐), #64·#157·#224 유지, 그 밖 해당 없음.
+
+### 16.1 관측 — 조용히 받아들이는 세 경우
+- **(1) kit 이름을 가리는 팀 source.** `af skill add agent-flow@<source> --node work`가 rc 0, `warnings: []`다. `check`·`start`도 말하지 않는다. 같은 이름을 `.agent-flow/project-skills/`로 넣으면 W-S2 `skill "agent-flow": … hides kit`가 나온다. 원인: 해석기(`skillset::resolve`)의 팀 선언 분기는 kit에 같은 이름이 있는지 보지 않는다.
+- **(2) v1 frontmatter `requires`.** SKILL.md frontmatter의 `requires: [x]`(또는 블록 목록)는 `add`·`attach`가 경고 없이 받고, `x`는 붙지 않는다. v2는 `manifest.yaml` `requires_skills`만 따른다. frontmatter 파서(`af_install::frontmatter`)는 scalar만 내보낸다 — flow 목록은 문자열 `"[x]"`, 블록 목록은 "scalar 아님"이다.
+- **(3) per_node.** `add <name>@<source> --node N`이 N의 합을 `per_node` 위로 올려도 `warnings: []`다. `Job::finish`가 해석의 경고를 출력에 옮기지 않는다. staging 층(`attach`·`add <path>`)은 바뀐 노드가 넘으면 이미 V24를 낸다(관측: 4번째 → 5번째 스킬; 기존 guard `test_per_skill_budget_overflow_is_an_error_and_per_node_is_a_recorded_warning`). 바꾸지 않은 노드가 이미 넘어 있으면 staging 층도 다시 말하지 않고 `check`만 말한다. 그래서 "`attach`도 `warnings: []`"라는 보고는 넘는 노드를 바꾸는 `attach`에서는 재현되지 않았다.
+
+### 16.2 코드에서 읽은 구조(계약이 기대는 것)
+- `add <path>`는 staging 층이다(`skill_cmd::staging_verb`). `SkillChange` 하나를 만들고 `staging::append_all` CAS 한 번으로 쓴다. 출력 `warnings`는 바뀐 뒤 해석의 경고 중 바뀌기 전에 없던 것(code + message)이다. `append_all`은 이미 entry 여럿을 한 CAS로 붙이고, 모든 entry에 같은 `expected_declaration_digest`를 적는다.
+- `add <name>@<source>`는 설치 등급이다(`skill_source::add_from` → `Job::finish` → `af_install::txn::commit` 한 번). `Job`은 이미 여러 스킬을 담는다(`ops[]`·`fetched[]`·`trees{}`).
+- 한 트랜잭션의 순서: journal `intent`(steps = 계획 순서) → `team.yaml` → 사본 파일(스킬 이름 순) → 기록 `team-skills.json` → `committed`. 죽은 프로세스는 끝 줄 없는 intent를 남기고, 다음 쓰기 동사가 그것을 `journal.resumed`로 이어 받는다. `add`의 계획은 멱등이 아니다(이미 선언 = V28). 그래서 이어 받는 동사는 `af skill sync`다. 관측(단일 `add`를 `team.yaml` 직후에 끊음): `check` rc 2 "skills out of sync", 같은 `add` 재실행 rc 2 V28·쓰기 0, `sync` rc 0 `resumed` = 끊긴 txn, 끝 상태 = 끊기지 않은 실행.
+- 블랙박스 fault-injection hook은 없다. `txn::NO_ROLLBACK`은 `cfg(test)` 단위 시험 전용이다. guard는 journal 자신의 intent `steps`로 "첫 step 뒤에 죽은 프로세스"의 상태를 만든다.
+
+### 16.3 결정
+- **경고 규칙 하나**: 쓰기 동사의 `warnings[]` = 바뀐 뒤 해석의 경고 − 바뀌기 전 해석의 경고(code + message). staging 층이 이미 쓰는 규칙을 `add <name>@<source>`에도 쓴다. `update`·`sync`·`apply`·`remove`의 출력은 바꾸지 않는다.
+- **W-S2(팀 source)**: 팀 선언의 source가 `kit`이 아니고 kit에 같은 이름이 있으면, 해석기가 project 경로와 같은 꼴의 W-S2 `skill "<name>": <canonical path> hides kit`를 더한다. 붙은 이름만 해석하므로(두 경로 모두) `--node` 없는 `add`에는 나오지 않는다. pin(`shadows` 포함 — project 경로는 `["kit"]`를 pin하지만 여기서는 `[]` 그대로)·주입 바이트·T는 바뀌지 않는다.
+- **W-S8(새 코드 — W-S1–W-S7은 사용 중)**: 이 명령이 subject를 노드 N에 붙일 때(`add … --node N`, `attach … --node N`), subject SKILL.md frontmatter `requires`(flow `[a, b]`·블록 `- a`)의 이름 중 바뀐 뒤 N의 해석 집합(직접 + 폐쇄)에 없는 것이 있으면 (subject, N)마다 하나. 문안 예: `skill "<name>": SKILL.md frontmatter requires [a, b] — not on node "<N>"; v2 follows manifest.yaml requires_skills only`. guard는 스킬·노드·빠진 이름·`manifest.yaml`·`requires_skills`가 들어 있는지만 본다. 붙이는 것은 바뀌지 않는다.
+- **V24 per_node**: 메시지에 노드의 바이트 수가 들어 있으므로, 위 규칙으로 바뀐 노드가 끝 집합에서 넘으면(새로 넘거나 넘은 채 남거나) 늘 나오고, 바꾸지 않은 노드는 다시 나오지 않는다.
+- **여러 subject 문법**: `af skill add <subject> [<subject> …] [options]` — subject가 먼저, 옵션이 뒤(지금 parse와 같다). 형태는 첫 subject로 정하고 나머지가 다르면 usage다. "같은 subject" = 같은 스킬 이름(`name@source`의 이름, path의 마지막 구성요소). `--node`·`--dry-run`·(`name@source` 형태의) `--composition`은 모든 subject에 걸린다. 모든 subject를 검사하고 오류는 subject마다 하나씩 모은다(첫 오류에서 멈추지 않는다).
+
+### 16.4 계약표
+
+| # | 상황 | 명령 | rc | 쓰는 것 | 출력 | guard |
+|---|---|---|---|---|---|---|
+| A1 | 팀 source 스킬 이름 = kit 스킬 이름, 노드에 붙음 | `af skill add agent-flow@<s> --node work` | 0 | 지금과 같음(선언·attach·사본·기록·txn 하나); pin(`shadows: []`)·주입 바이트·T 불변 | `warnings[]`에 W-S2 `skill "agent-flow": .agent-flow/team-skills/agent-flow hides kit`(project 경로와 같은 꼴); `check` `warnings`·다음 `start` 배너에도 같은 줄 | `test_team_source_skill_named_like_a_kit_skill_warns_w_s2_like_the_project_path` |
+| A2 | 붙는 subject의 frontmatter `requires`에 바뀐 뒤 그 노드에 없는 이름 | `add <n>@<s> --node N` · `add <path> --node N` · `attach <n> --node N` | 0 | 지금과 같음 — frontmatter 이름은 붙이지 않음 | (subject, N)마다 W-S8 하나(스킬·노드·빠진 이름·"manifest.yaml requires_skills only"); 모두 N에 있으면 W-S8 없음 | `test_frontmatter_requires_missing_from_the_node_warns_w_s8_and_attaches_nothing` |
+| A3 | `add <n>@<s> --node N`이 N을 per_node 위로 올리거나 넘은 N에 더함 | `add <n>@<s> --node N` | 0 | 지금과 같음(절단·거부 없음) | `warnings[]`에 V24 `node "N" injects <b> bytes, over per_node <max> …`; 바꾸지 않은 노드는 다시 말하지 않음; `check`는 계속 말함; staging 층(`attach`·`add <path>`)은 같은 규칙 그대로 | `test_add_from_a_source_reports_the_per_node_warning_of_the_node_it_touches` |
+| B1 | subject 하나라도 오류(source에 없는 디렉터리, 받을 수 없는 source, 이름 규칙 V28, 없는 경로 V22, …) | `add <n>@<s> <n>@<s> … --node N` / `add <p> <p> … --node N` | 2 | 0 — `team.yaml`·`team-skills/`·기록·journal 줄·staging entry 없음(받은 객체가 skill cache에 남는 것은 단일과 같이 허용) | 한 줄 `SkillChange`; `errors[]`가 실패한 subject를 말함; `ops: []`(path) | `test_bundle_add_from_sources_is_all_or_nothing` · `test_bundle_add_of_paths_is_all_or_nothing` |
+| B2 | 같은 source의 subject 둘 + 다른 source 하나 | `add b@s g@o a@s --node work` | 0 | source마다 fetch ≤ 1; journal intent·committed 한 쌍, steps에 `team.yaml` 한 번 | `fetched[]` 받은 source마다 한 줄; `files[]` = `team.yaml` 하나; `journal.txn` 하나 | `test_bundle_add_from_sources_fetches_each_source_once_and_writes_once` |
+| B2′ | path 여럿 | `add p2 p1 --node work` | 0 | staging에 entry 둘을 CAS 한 번으로 — 같은 `expected_declaration_digest`, 인자 순서의 seq | `staged: [seq…]`; `expected_declaration_digest` 하나 | `test_bundle_add_of_paths_appends_its_entries_in_one_cas` |
+| B3 | 성공하는 여러 subject | `add z@s m@o a@s --node work` 대 단일 셋을 그 순서로 | 0 | 같음: `team.yaml` 바이트(선언·attach 순서 = 인자 순서, 이름 순 아님)·사본 트리·기록; path는 staging entry(`seq`·`ts`·`expected_declaration_digest` 제외) | `af skill list` 노드 집합과 다음 `start`의 pin(`skills`·`skills_placements`·`treatment_digest`·`eval_status`)이 같음 | `test_bundle_add_from_sources_equals_the_single_adds_in_argument_order` · `test_bundle_add_of_paths_equals_the_single_adds_in_argument_order` |
+| B4 | 단일 subject(세 경고가 걸리지 않음) — 회귀 pin | `add sec-review@sec --node work [--dry-run]` · `add <path> --node work [--dry-run]` | 0 | 지금과 같은 파일(`team.yaml`·사본·기록·journal 두 줄 / staging) | stdout 바이트가 지금과 같음(가림: tmp 경로·upstream commit·`team.yaml`·기록 digest·`ts`; 같은 값에 같은 표지: `treatment`·`hook_estimate_bytes`) | `test_single_subject_add_from_a_source_is_unchanged` · `test_single_subject_add_of_a_path_is_unchanged` |
+| B5a | 두 형태를 섞음(순서 무관) | `add a@s <p>` · `add <p> a@s` | 2 | 0 | usage: stdout 없음, stderr `skill: …` + usage; 한 형태의 여러 subject는 받음 | `test_bundle_add_refuses_mixed_forms_as_usage` |
+| B5b | `--path` + `name@source` 둘 이상 | `add a@s b@s --path <d>` | 2 | 0 | usage; `--path`는 `name@source` 하나와는 그대로 | `test_bundle_add_refuses_path_option_with_several_sources_as_usage` |
+| B5c | 같은 subject 두 번(같은 이름 — 다른 source·다른 tier여도) | `add a@s a@s` · `add a@s a@o` · `add <p> <p>` · `add <tier1>/x <tier2>/x` | 2 | 0 | usage; 다른 이름 둘은 받음 | `test_bundle_add_refuses_the_same_subject_twice_as_usage` |
+| B6a | 어느 subject가 이미 선언됨(V28) / path가 그 노드에 이미 붙음(V25) | `add a@s dup@s b@s --node work` · `add new old --node plan` | 2 | 0 | `errors[]` = 그 subject 하나의 V28/V25, 메시지가 그 이름을 말함, 다른 subject는 말하지 않음 | `test_bundle_add_refuses_the_whole_command_when_a_subject_is_already_there` |
+| B6b | 어느 subject가 팀 선언 이름을 local 사본으로 가림(V23) | `add a@s house-rules@s --node work`(local 사본 있음) · `add ok tr --node work`(팀이 `tr` 선언) | 2 | 0 | `errors[]` = 그 subject의 V23 | `test_bundle_add_refuses_the_whole_command_when_a_subject_shadows_a_team_declaration` |
+| B6c | 어느 subject가 per_skill 초과(V24 오류) | `add a@s big@s --node work` · `add small large --node work` | 2 | 0 | `errors[]` = 그 subject의 V24 `… per_skill …` | `test_bundle_add_refuses_the_whole_command_when_a_subject_overflows_per_skill` |
+| B7 | 경고 여럿 | `add needs-z@s agent-flow@s needs-x@s plain@s --node work`(각 220 B, per_node 600) · path 넷 `--node plan` | 0 | — | W-S2·W-S8은 subject마다; V24 per_node는 노드마다 한 번, 끝 집합에서(셋째에서 넘고 넷째가 더해도 880 B 하나 — subject마다 판정하면 둘); 같은 명령의 다른 subject가 채운 frontmatter 이름은 경고 아님 | `test_bundle_add_warns_per_subject_and_judges_per_node_once_on_the_final_set` |
+| B8 | 출력 모양 | 여러 subject 명령 | 0 | — | 한 줄 `SkillChange`, 키 = 단일 subject와 같음. `name@source`: `ops[]` subject마다 인자 순서(단일 op 키 그대로), `fetched[]` 받은 source마다(path source는 없음), `materialized[]` subject마다(이름 순), `files[]` `team.yaml` 하나, `journal{txn, resumed}` 하나, `preview`의 "사본 N" = 만든·바꾼 사본 수. path: `ops[]`·`staged[]` subject마다 인자 순서, `preview`는 모든 subject를 말함(단일 문구는 그대로) | `test_bundle_add_reports_one_skill_change_line_in_the_single_subject_shape` |
+| B9 | `team.yaml` step 뒤·사본과 기록 전에 프로세스가 죽음 | 여러 subject `add`; 이어서 `check` · 같은 `add` · `sync` | check 2 · 재실행 2 · sync 0 | 죽은 상태: `team.yaml`에 모든 subject 선언, 사본·기록 없음, 끝 줄 없는 intent; 재실행 쓰기 0; `sync`가 사본·기록을 쓰고 intent를 닫음 | `check` `errors[]`가 subject마다 "skills out of sync"; 재실행 V28 subject마다 + `journal.resumed = <txn>`; `sync` `journal.resumed = <txn>`, `materialized` created = 죽은 subject들; 끝 상태 = 끊기지 않은 실행 = 단일 연속(둘째에서 죽고 `sync`)의 끝 상태 | `test_a_bundle_add_killed_after_team_yaml_recovers_like_a_single_add` |
+| B10 | `--dry-run` | 여러 subject `--dry-run` | 0 | 0(skill cache 포함), fetch 0 | `applies: preview`·`fetched: []`·`journal.txn: null`; `composition`·`ops`·`materialized`·`resolved`·`treatment`·`files`·`warnings`·`errors`가 이어서 한 실제 실행과 같음; path: staging 0, `ops`는 `ts`만 다름 | `test_bundle_add_dry_run_writes_nothing_and_previews_the_real_change` |
+
+### 16.5 충돌과 선택(규칙과 코드 구조가 어긋난 곳)
+1. 규칙 9는 "materialization과 `team.yaml` 쓰기 사이"를 말한다. 코드는 `team.yaml`을 먼저 쓰고 사본·기록을 뒤에 쓴다. 그래서 끊기는 자리는 "`team.yaml` 뒤, 사본 전"이다. 복구 동사는 `add` 재실행이 아니라 `af skill sync`다(`add`의 계획은 멱등이 아니다 — 단일과 같다).
+2. 규칙 3의 "seq/time 필드 제외"에 `expected_declaration_digest`를 더한다. 한 CAS는 모든 entry에 미리 본 digest 하나를 적고, 단일 명령 연속은 entry마다 그때의 digest를 적는다. 이 차이가 규칙 2(B2′)의 증거다.
+3. 규칙 3의 비교에서 `warnings`·`fetched[]`·journal txn 수는 뺀다. 규칙 7(끝 집합에서 한 번)과 규칙 2(fetch·쓰기 한 번)가 단일 연속과 다르게 만든다. `materialized[]`의 순서는 이름 순(`BTreeMap`)이라 인자 순서가 아니다. 비교는 이름별로 한다.
+4. 규칙 4와 A가 겹친다. 단일 명령도 세 경고 중 하나가 걸리면 출력이 바뀐다. 회귀 pin(B4)은 세 경고가 걸리지 않는 단일 명령이다.
+5. 규칙 4의 "run마다 바뀌는 필드"에 더해, kit 빌드를 따르는 `treatment` digest·`hook_estimate_bytes`도 가린다. 스킬 변경 코드가 아니라 kit 자산·render 바닥에서 나온다. 같은 값에는 같은 표지를 붙여(before/after·dry/real 관계는 남긴다) 지금 바이너리(`c243ce8`)와 head 빌드 사이의 무관한 차이로 pin이 깨지지 않게 한다.
+6. 규칙 6의 "이미 선언된 이름(V28)"은 `name@source` 형태의 것이다. path 형태에서 같은 상황은 V25(그 노드에 이미 붙음)·V23(팀 선언을 가림)이다 — 코드가 그렇게 나눈다. 표는 둘 다 고정한다.
+7. A(3)의 "leaves (or makes)"는 이 명령이 바꾼 노드에만 적용한다. 바꾸지 않은 넘은 노드까지 매번 말하게 하면 staging 층 단일 `attach`의 출력도 바뀐다. 그 선택을 원하면 A3 행과 그 guard의 마지막 단언만 바꾼다.
+8. A(1)의 "같은 W-S2"는 경고에 한한다. project 경로는 `shadows: ["kit"]`를 pin한다. 팀 경로에 같은 것을 pin하면 "pin 불변"을 어긴다. 그래서 팀 경로는 경고만 내고 pin은 `shadows: []` 그대로 둔다.
+9. A(2)의 W-S8은 `add`·`attach`만 낸다(지시 범위). frontmatter 목록 읽기는 파서 확장이 필요하다. 지금 파서는 블록 목록을 "scalar 아님"으로 버리고 flow 목록을 문자열로 준다.
+10. `--path`는 `name@source` 하나와는 그대로 쓴다. 여러 subject 각자의 `--path`는 만들지 않는다.
+11. 여러 subject `name@source`의 `--composition`은 지금 parse가 받는 그대로 모든 subject에 걸린다. path 형태는 지금처럼 `--composition`을 받지 않는다. usage 문자열은 지금도 `name@source`의 `--composition`을 적지 않는다(이 변경 범위 밖).
+
+### 16.6 다루지 않는 것
+- 여러 subject `attach`·`detach`, 형태가 섞인 명령의 허용(usage로 고정), subject마다의 `--path`·`--node`.
+- tarball·https·path kind source의 여러 subject(guard는 git `file://` source만 쓴다; `fetched[]`의 tarball 행·path source 무행은 구현이 단일과 같게 둔다), 원격 https.
+- W-S8을 `check`·`list`·`start` 배너에서 내는 것, 폐쇄로 붙은 스킬의 frontmatter `requires`, v1 `requires_by_architecture`, 읽히지 않는 frontmatter(파서 오류는 지금처럼 경고 없이 지나간다).
+- `--node` 없이 등록만 하는 `add`의 W-S2·W-S8(해석되지 않아 두 경로 모두 말하지 않는다).
+- 바꾸지 않은 노드의 per_node 재경고(`check`가 말한다), `update`·`sync`·`apply`·`remove`의 경고 변화.
+- 동시 실행(두 여러 subject `add`가 lease로 직렬되는 것), CI principal·활성 run·linked worktree 거부(같은 `ready()` 관문이며 단일 guard가 고정한다), `team.yaml` 편집 거부(`declaration_edit`)의 여러 subject 판.
+- `team.yaml` 뒤의 다른 자리(사본 일부를 쓴 뒤, 기록 전)에서 끊긴 경우. 계획이 파일 상태에서 다시 나오므로 같은 `sync`가 닫는다고 보지만, guard는 `team.yaml` 바로 뒤 한 자리만 만든다.
