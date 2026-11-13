@@ -2984,7 +2984,9 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             let hint = if pin.get("id").is_some() {
                 format!(" (start without --composition, or with --composition {pinned})")
             } else {
-                String::new()
+                " (af start does not run a path-pinned team graph yet: change or remove `composition` in \
+                 .agent-flow/team.yaml to start a kit graph)"
+                    .to_owned()
             };
             return Err(refuse(
                 "composition_conflicts_team_pin",
