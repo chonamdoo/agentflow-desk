@@ -2,15 +2,17 @@
 //! skill-sources r1 §3.1·§5·§8; §20.2 PR 16).
 //!
 //! * `attach <name> --node <path> [--composition <id@ver>] [--local]
-//!   [--dry-run]`, `detach …` and `add <path> [--node <path>] [--dry-run]`
-//!   are the staging layer: one `SkillChange` (ops, warnings, errors, the
-//!   resolved node sets, budget and treatment before/after, a one-line
+//!   [--dry-run]`, `detach …` and `add <path> [<path> …] [--node <path>]
+//!   [--dry-run]` are the staging layer: one `SkillChange` (ops, warnings,
+//!   errors, the resolved node sets, budget and treatment before/after, a one-line
 //!   preview) computed on the declaration digest it previews; without
 //!   `--dry-run` its entries are appended to
 //!   `<common>/agent-flow/skills-staging.json` in one CAS. Nothing else is
 //!   written — not the leader, not the installation, not a run — and nothing
 //!   is fetched. A change that adds an error the next `start` would refuse
-//!   with (V22–V26) is refused here, rc 2, nothing written.
+//!   with (V22–V26) is refused here, rc 2, nothing written. Several paths
+//!   (skill-sources §16): every subject is checked, any error refuses the
+//!   whole command, and the entries go in one CAS in argument order.
 //! * `list [--node <path>] [--composition <id@ver>] [--run <id>] [--json]`,
 //!   `show <name>`, `check [--composition <id@ver>]` read the declarations
 //!   with the resolver `start` runs (`crate::skillset`); `list --run` reads
@@ -37,8 +39,8 @@ use crate::store::RunDir;
 use crate::{principal, runsel};
 
 pub const USAGE: &str = "usage: af skill attach|detach <name> --node <path> [--composition <id@ver>] \
-                         [--local] [--dry-run] | af skill add <path> [--node <path>] [--dry-run] \
-                         | af skill add <name>@<source> [--path <dir>] [--node <path>] [--dry-run] \
+                         [--local] [--dry-run] | af skill add <path> [<path> …] [--node <path>] [--dry-run] \
+                         | af skill add <name>@<source> [<name>@<source> …] [--path <dir> (one subject)] [--node <path>] [--dry-run] \
                          | af skill source add <id> --kind git|tarball|path --url <url> [--ref <ref>] [--sha256 <hex>] [--dry-run] \
                          | af skill source remove <id> [--dry-run] | af skill source list [--json] \
                          | af skill sync [--refresh] [--dry-run] | af skill update <name>|--all [--to <ref>] [--dry-run] \
@@ -73,8 +75,10 @@ pub enum Verb {
         dry_run: bool,
         detach: bool,
     },
+    /// `add <path> [<path> …]`: the subjects in argument order, one skill
+    /// name (a path's last component) once (skill-sources §16.3).
     Add {
-        path: String,
+        paths: Vec<String>,
         node: Option<String>,
         dry_run: bool,
     },
@@ -156,11 +160,17 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
     ) {
         return crate::skill_source::parse(verb, rest).map(Verb::Source);
     }
-    if verb == "add"
-        && let Some(first) = rest.first()
-        && crate::skill_source::split_from(first).is_some()
-    {
-        return crate::skill_source::parse_add_from(first, &rest[1..]).map(Verb::Source);
+    if verb == "add" {
+        // Subjects first, then options (skill-sources §16.3); the first
+        // subject decides the form and a subject of the other form is usage.
+        let count = rest.iter().take_while(|a| !a.starts_with('-')).count();
+        let (subjects, options) = rest.split_at(count);
+        return match subjects.first() {
+            Some(first) if crate::skill_source::split_from(first).is_some() => {
+                crate::skill_source::parse_add_from(subjects, options).map(Verb::Source)
+            }
+            _ => add_paths(subjects, options),
+        };
     }
     let mut it = rest.iter();
     let value = |it: &mut std::slice::Iter<'_, String>, flag: &str| -> Result<String, String> {
@@ -193,33 +203,6 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
                 local,
                 dry_run,
                 detach: verb == "detach",
-            })
-        }
-        "add" => {
-            let path = match it.next() {
-                Some(p) if !p.starts_with('-') => {
-                    clean("the skill path", p)?;
-                    if !af_decl::schema::is_rel_path(p) {
-                        return Err(format!(
-                            "add takes a normalized checkout-relative directory (no `..`, no absolute path; a skill outside the repository is 1b), got {p:?}"
-                        ));
-                    }
-                    p.clone()
-                }
-                _ => return Err("add needs a skill directory".to_owned()),
-            };
-            let (mut node, mut dry_run) = (None, false);
-            while let Some(a) = it.next() {
-                match a.as_str() {
-                    "--node" if node.is_none() => node = Some(node_arg(&value(&mut it, a)?)?),
-                    "--dry-run" if !dry_run => dry_run = true,
-                    other => return Err(format!("unexpected argument {other:?}")),
-                }
-            }
-            Ok(Verb::Add {
-                path,
-                node,
-                dry_run,
             })
         }
         "apply" => {
@@ -316,6 +299,58 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
         }
         other => Err(format!("unknown verb {other:?}")),
     }
+}
+
+/// The skill name a path subject stages: its last component.
+fn path_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// `add <path> [<path> …] [--node <path>] [--dry-run]` (skill-sources
+/// §16.3): one form — a `<name>@<source>` among the paths is usage — and
+/// one skill name once.
+fn add_paths(subjects: &[String], options: &[String]) -> Result<Verb, String> {
+    if subjects.is_empty() {
+        return Err("add needs a skill directory".to_owned());
+    }
+    let mut paths: Vec<String> = Vec::new();
+    for p in subjects {
+        clean("the skill path", p)?;
+        if crate::skill_source::split_from(p).is_some() {
+            return Err(format!(
+                "add takes subjects of one form: {p:?} is <name>@<source> among skill directories — one `af skill add` per form"
+            ));
+        }
+        if !af_decl::schema::is_rel_path(p) {
+            return Err(format!(
+                "add takes a normalized checkout-relative directory (no `..`, no absolute path; a skill outside the repository is 1b), got {p:?}"
+            ));
+        }
+        let name = path_name(p);
+        if paths.iter().any(|q| path_name(q) == name) {
+            return Err(format!(
+                "add names the skill {name:?} twice — each subject is a different skill"
+            ));
+        }
+        paths.push(p.clone());
+    }
+    let (mut node, mut dry_run) = (None, false);
+    let mut it = options.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--node" if node.is_none() => {
+                let v = it.next().ok_or_else(|| format!("{a} needs a value"))?;
+                node = Some(node_arg(v)?);
+            }
+            "--dry-run" if !dry_run => dry_run = true,
+            other => return Err(format!("unexpected argument {other:?}")),
+        }
+    }
+    Ok(Verb::Add {
+        paths,
+        node,
+        dry_run,
+    })
 }
 
 // --- where ----------------------------------------------------------------------------------
@@ -602,9 +637,8 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
     let before = full(&h, &decls, &t, &staging_now);
     let mut errors: Vec<Finding> = Vec::new();
     let mut ops: Vec<Map<String, Value>> = Vec::new();
-    let (verb_name, scope, subject, node) = match verb {
+    let (verb_name, scope, node) = match verb {
         Verb::Attach {
-            name,
             node,
             local,
             detach,
@@ -612,15 +646,9 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
         } => (
             if *detach { "detach" } else { "attach" },
             if *local { "local" } else { "team" },
-            name.clone(),
             Some(node.clone()),
         ),
-        Verb::Add { path, node, .. } => (
-            "add",
-            "local",
-            path.rsplit('/').next().unwrap_or(path).to_owned(),
-            node.clone(),
-        ),
+        Verb::Add { node, .. } => ("add", "local", node.clone()),
         _ => unreachable!(),
     };
     if let Some(node) = &node
@@ -628,29 +656,38 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
     {
         errors.push(f);
     }
-    let effective = |set: &Set, node: &str| -> Option<String> {
+    // The cause by which `name` is on `node` in `set`, if it is there.
+    let effective = |set: &Set, node: &str, name: &str| -> Option<String> {
         set.nodes.get(node).and_then(|l| {
             l.iter()
-                .find(|(n, _)| *n == subject)
+                .find(|(n, _)| n.as_str() == name)
                 .map(|(_, c)| c.clone())
         })
     };
     if errors.is_empty() {
         match verb {
-            Verb::Attach { detach: false, .. } => {
+            Verb::Attach {
+                name: subject,
+                detach: false,
+                ..
+            } => {
                 let node = node.as_deref().unwrap_or("");
-                match effective(&before, node) {
+                match effective(&before, node, subject.as_str()) {
                     Some(cause) => errors.push(Finding {
                         refusal: None,
                         code: "V25",
                         message: format!("{subject:?} is already attached to {node:?} ({cause})"),
                     }),
-                    None => ops.push(entry("attach", scope, &subject, Some(node))),
+                    None => ops.push(entry("attach", scope, subject, Some(node))),
                 }
             }
-            Verb::Attach { detach: true, .. } => {
+            Verb::Attach {
+                name: subject,
+                detach: true,
+                ..
+            } => {
                 let node = node.as_deref().unwrap_or("");
-                match effective(&before, node) {
+                match effective(&before, node, subject.as_str()) {
                     None => errors.push(Finding {
                         refusal: None,
                         code: "V25",
@@ -660,7 +697,7 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
                     }),
                     Some(cause) if cause.starts_with("dependency_of:") => {
                         let requirer = cause.trim_start_matches("dependency_of:");
-                        let locked = before.skills.get(&subject).is_some_and(|s| s.locked);
+                        let locked = before.skills.get(subject).is_some_and(|s| s.locked);
                         errors.push(Finding {
                             refusal: None,
                             code: "V25",
@@ -671,67 +708,72 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
                             },
                         });
                     }
-                    Some(_) => ops.push(entry("detach", scope, &subject, Some(node))),
+                    Some(_) => ops.push(entry("detach", scope, subject, Some(node))),
                 }
             }
-            Verb::Add { path, .. } => {
-                // Below a host skill root: never registered in place — `af
-                // skill apply` copies it into `.agent-flow/local-skills/<name>/`
-                // (copy promotion, r1 §3.1 B H-5) through the materialization
-                // safe set, so the safe set decides here already.
-                let promotion = if under_host_root(path) {
-                    match af_install::skill_source::dir_entries(&h.leader, path)
-                        .and_then(|e| e.ok_or_else(|| format!("{path} does not exist")))
-                        .and_then(af_install::skill_source::safe_tree)
-                    {
-                        Ok(_) => None,
-                        Err(why) => Some(Finding {
-                            refusal: None,
-                            code: "V23",
-                            message: format!(
-                                "{path} is under a host skill root and is copied, never registered in place; the copy is refused: {why}"
-                            ),
-                        }),
-                    }
-                } else {
-                    None
-                };
-                if let Some(f) = promotion {
-                    errors.push(f);
-                } else if !af_decl::schema::is_name(&subject) {
-                    errors.push(Finding {
-                        refusal: None,
-                        code: "V28",
-                        message: format!(
-                            "the directory name {subject:?} is not a skill name ([a-z0-9-]{{1,64}})"
-                        ),
-                    });
-                } else {
-                    // Every component read through dir fds with O_NOFOLLOW:
-                    // a symlinked parent (out of the checkout or into a host
-                    // skill root) is refused (PR 16 review).
-                    match crate::skillset::injected(&h.leader, &subject, path) {
-                        Ok((bytes, _, _)) => {
-                            if let Some(node) = node.as_deref()
-                                && let Some(cause) = effective(&before, node)
-                            {
-                                errors.push(Finding {
-                                    refusal: None,
-                                    code: "V25",
-                                    message: format!(
-                                        "{subject:?} is already attached to {node:?} ({cause})"
-                                    ),
-                                });
-                            }
-                            let mut e = entry("add", scope, &subject, node.as_deref());
-                            e.insert(
-                                "content_digest".into(),
-                                json!(af_core::ledger::sha256_hex(&bytes)),
-                            );
-                            e.insert("path".into(), json!(path));
-                            ops.push(e);
+            Verb::Add { paths, .. } => {
+                // Every subject is checked and each error kept (skill-sources
+                // §16.3); any error refuses the whole command below.
+                for path in paths {
+                    let subject = path_name(path);
+                    // Below a host skill root: never registered in place — `af
+                    // skill apply` copies it into `.agent-flow/local-skills/<name>/`
+                    // (copy promotion, r1 §3.1 B H-5) through the materialization
+                    // safe set, so the safe set decides here already.
+                    let promotion = if under_host_root(path) {
+                        match af_install::skill_source::dir_entries(&h.leader, path)
+                            .and_then(|e| e.ok_or_else(|| format!("{path} does not exist")))
+                            .and_then(af_install::skill_source::safe_tree)
+                        {
+                            Ok(_) => None,
+                            Err(why) => Some(Finding {
+                                refusal: None,
+                                code: "V23",
+                                message: format!(
+                                    "{path} is under a host skill root and is copied, never registered in place; the copy is refused: {why}"
+                                ),
+                            }),
                         }
-                        Err(f) => errors.push(f),
+                    } else {
+                        None
+                    };
+                    if let Some(f) = promotion {
+                        errors.push(f);
+                    } else if !af_decl::schema::is_name(subject) {
+                        errors.push(Finding {
+                            refusal: None,
+                            code: "V28",
+                            message: format!(
+                                "the directory name {subject:?} is not a skill name ([a-z0-9-]{{1,64}})"
+                            ),
+                        });
+                    } else {
+                        // Every component read through dir fds with O_NOFOLLOW:
+                        // a symlinked parent (out of the checkout or into a host
+                        // skill root) is refused (PR 16 review).
+                        match crate::skillset::injected(&h.leader, subject, path) {
+                            Ok((bytes, _, _)) => {
+                                if let Some(node) = node.as_deref()
+                                    && let Some(cause) = effective(&before, node, subject)
+                                {
+                                    errors.push(Finding {
+                                        refusal: None,
+                                        code: "V25",
+                                        message: format!(
+                                            "{subject:?} is already attached to {node:?} ({cause})"
+                                        ),
+                                    });
+                                }
+                                let mut e = entry("add", scope, subject, node.as_deref());
+                                e.insert(
+                                    "content_digest".into(),
+                                    json!(af_core::ledger::sha256_hex(&bytes)),
+                                );
+                                e.insert("path".into(), json!(path));
+                                ops.push(e);
+                            }
+                            Err(f) => errors.push(f),
+                        }
                     }
                 }
             }
@@ -765,34 +807,57 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
         .filter(|w| !before.warnings.contains(w))
         .cloned()
         .collect();
+    // W-S8 (skill-sources §16.3): each subject this command attaches, on the
+    // final set — a name another subject of the same command attaches is
+    // there.
+    if verb_name != "detach" {
+        for op in &ops {
+            if let (Some(name), Some(node)) = (op["name"].as_str(), op["node"].as_str())
+                && let Some(w) = skillset::frontmatter_requires(&after, name, node)
+            {
+                warnings.push(w);
+            }
+        }
+    }
     warnings.extend(hook_after.into_iter().filter(|w| !hook_before.contains(w)));
     if !errors.is_empty() {
         ops.clear();
     }
-    let preview = match ops.first() {
-        Some(op) => {
-            let name = op["name"].as_str().unwrap_or("");
-            let target_node = op["node"].as_str().unwrap_or("-");
-            let s = after.skills.get(name).or_else(|| before.skills.get(name));
-            let what = s.map_or_else(String::new, |s| {
-                format!("@{}({}, {} B)", short(&s.sha256), s.tier, s.bytes.len())
-            });
-            let action = match verb_name {
-                "detach" => "제거",
-                "add" if op["node"].is_null() => "등록",
-                _ => "추가",
-            };
-            let mut text = format!(
-                "{target_node}에 {name}{what} {action} — 다음 run부터; {}",
-                if dry_run { "preview" } else { "staged" }
-            );
-            for w in &warnings {
-                text.push_str(&format!(" · {} {}", w.code, w.message));
-            }
-            text
+    // One clause per subject in argument order (one subject: the words as
+    // before).
+    let preview = if ops.is_empty() {
+        if errors.is_empty() {
+            "변경 없음".to_owned()
+        } else {
+            format!("거부: {}", errors[0].message)
         }
-        None if errors.is_empty() => "변경 없음".to_owned(),
-        None => format!("거부: {}", errors[0].message),
+    } else {
+        let clauses: Vec<String> = ops
+            .iter()
+            .map(|op| {
+                let name = op["name"].as_str().unwrap_or("");
+                let target_node = op["node"].as_str().unwrap_or("-");
+                let s = after.skills.get(name).or_else(|| before.skills.get(name));
+                let what = s.map_or_else(String::new, |s| {
+                    format!("@{}({}, {} B)", short(&s.sha256), s.tier, s.bytes.len())
+                });
+                let action = match verb_name {
+                    "detach" => "제거",
+                    "add" if op["node"].is_null() => "등록",
+                    _ => "추가",
+                };
+                format!("{target_node}에 {name}{what} {action}")
+            })
+            .collect();
+        let mut text = format!(
+            "{} — 다음 run부터; {}",
+            clauses.join(", "),
+            if dry_run { "preview" } else { "staged" }
+        );
+        for w in &warnings {
+            text.push_str(&format!(" · {} {}", w.code, w.message));
+        }
+        text
     };
     let mut out = json!({
         "change": "skill",
@@ -1286,6 +1351,41 @@ mod tests {
             parse(&[]),
             Ok(Verb::Source(crate::skill_source::Verb::Pick))
         );
+    }
+
+    #[test]
+    fn add_takes_several_subjects_of_one_form() {
+        // skill-sources §16.3: subjects first, then options; one form; one
+        // skill name once; `--path` with one `<name>@<source>` only.
+        assert_eq!(
+            parse(&words(&["add", "a/x", "b/y", "--node", "work"])),
+            Ok(Verb::Add {
+                paths: vec!["a/x".into(), "b/y".into()],
+                node: Some("work".into()),
+                dry_run: false,
+            })
+        );
+        assert_eq!(
+            parse(&words(&["add", "x@s", "y@t", "--node", "work", "--dry-run"])),
+            Ok(Verb::Source(crate::skill_source::Verb::AddFrom {
+                subjects: vec![("x".into(), "s".into()), ("y".into(), "t".into())],
+                path: None,
+                node: Some("work".into()),
+                composition: None,
+                dry_run: true,
+            }))
+        );
+        assert!(parse(&words(&["add", "x@s", "--path", "p"])).is_ok());
+        for bad in [
+            &["add", "a/x", "x@s"][..],
+            &["add", "x@s", "a/x"],
+            &["add", "a/x", "b/x"],
+            &["add", "x@s", "x@t"],
+            &["add", "x@s", "y@s", "--path", "p"],
+            &["add", "a/x", "--node", "work", "b/y"],
+        ] {
+            assert!(parse(&words(bad)).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
