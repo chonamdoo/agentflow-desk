@@ -1,6 +1,7 @@
 //! Team skill sources (design §32.x `feat/1b-skill-sources`, §11 R14;
 //! skill-sources r1 §2.1·§3.1·§3.3·§7.1): `af skill source add|remove|list`,
-//! `af skill add <name>@<source>`, `af skill sync [--refresh]`,
+//! `af skill add <name>@<source> [<name>@<source> …]` (several subjects in
+//! one transaction, skill-sources §16), `af skill sync [--refresh]`,
 //! `af skill update <name>|--all [--to <ref>]`, `af skill search`, the TTY
 //! picker (`af skill` alone) and `af skill completion bash|zsh`.
 //!
@@ -71,9 +72,11 @@ pub enum Verb {
     SourceList {
         json: bool,
     },
+    /// `add <name>@<source> [<name>@<source> …]`: `(name, source)` in
+    /// argument order, one name once; `path` only with one subject
+    /// (skill-sources §16.3).
     AddFrom {
-        name: String,
-        source: String,
+        subjects: Vec<(String, String)>,
         path: Option<String>,
         node: Option<String>,
         composition: Option<String>,
@@ -126,10 +129,31 @@ pub fn split_from(arg: &str) -> Option<(&str, &str)> {
     (!name.contains('/') && !source.contains('/')).then_some((name, source))
 }
 
-/// `af skill add <name>@<source> [--path <p>] [--node <n>] [--composition <c>] [--dry-run]`.
-pub fn parse_add_from(arg: &str, rest: &[String]) -> Result<Verb, String> {
-    let (name, source) = split_from(arg).ok_or("add <name>@<source>")?;
-    let (name, source) = (name_arg(name)?, name_arg(source)?);
+/// `af skill add <name>@<source> [<name>@<source> …] [--path <p>] [--node <n>]
+/// [--composition <c>] [--dry-run]`: the subjects (the leading arguments not
+/// starting with `-`) and then the options (skill-sources §16.3). A subject
+/// that is a path, the same name twice, or `--path` with several subjects is
+/// a usage error.
+pub fn parse_add_from(subjects: &[String], rest: &[String]) -> Result<Verb, String> {
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    for arg in subjects {
+        let Some((name, source)) = split_from(arg) else {
+            clean("the skill path", arg)?;
+            return Err(format!(
+                "add takes subjects of one form: {arg:?} is a skill directory among <name>@<source> — one `af skill add` per form"
+            ));
+        };
+        let (name, source) = (name_arg(name)?, name_arg(source)?);
+        if pairs.iter().any(|(n, _)| *n == name) {
+            return Err(format!(
+                "add names the skill {name:?} twice — each subject is a different skill"
+            ));
+        }
+        pairs.push((name, source));
+    }
+    if pairs.is_empty() {
+        return Err("add <name>@<source>".to_owned());
+    }
     let (mut path, mut node, mut composition, mut dry_run) = (None, None, None, false);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
@@ -168,9 +192,14 @@ pub fn parse_add_from(arg: &str, rest: &[String]) -> Result<Verb, String> {
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
+    if path.is_some() && pairs.len() > 1 {
+        return Err(
+            "--path names the directory of one <name>@<source>; give several subjects without it"
+                .to_owned(),
+        );
+    }
     Ok(Verb::AddFrom {
-        name,
-        source,
+        subjects: pairs,
         path,
         node,
         composition,
@@ -1894,10 +1923,129 @@ fn source_list(as_json: bool) -> Outcome {
 
 // --- add <name>@<source> -------------------------------------------------------------------------------
 
+/// What one source holds for `add`, read once per source in a command
+/// (skill-sources §16.4 B2): the commit (git), the skill directories and —
+/// tarball, path — every entry.
+type Listing = (Option<String>, Vec<String>, Option<Vec<Entry>>);
+
+/// Read `src` for `add`: git — the source ref fetched into the cache (from
+/// the cache only under `--dry-run`); tarball — the archive (cache, else
+/// fetched); path — the directory. A fetch is recorded in `fetched`.
+fn source_listing(
+    tools: &Tools,
+    cache: Option<&Path>,
+    leader: &Path,
+    src: &Source,
+    dry_run: bool,
+    fetched: &mut Vec<Value>,
+) -> Result<Listing, String> {
+    match src.kind.as_str() {
+        "git" => {
+            let r_name = src.git_ref.as_deref().unwrap_or("");
+            let commit = if dry_run {
+                cache
+                    .and_then(|c| rev(tools, &git_cache(c, &src.url), &ref_name(r_name)))
+                    .ok_or_else(|| {
+                        format!(
+                            "--dry-run does not fetch and the cache has no {r_name} of {} — run without --dry-run",
+                            src.url
+                        )
+                    })?
+            } else {
+                let c = cache.ok_or("skill cache")?;
+                let commit = fetch_ref(tools, c, &src.url, r_name)?;
+                fetched.push(
+                    json!({"source": src.id, "kind": "git", "url": src.url, "commit": commit}),
+                );
+                commit
+            };
+            let repo = git_cache(cache.ok_or("skill cache")?, &src.url);
+            let dirs = git_skill_dirs(tools, &repo, &commit)?;
+            Ok((Some(commit), dirs, None))
+        }
+        "tarball" => {
+            let (bytes, row) = tarball(tools, cache, src, !dry_run)?;
+            fetched.extend(row);
+            let all = ss::tar_entries(&bytes)?;
+            Ok((None, ss::skill_dirs(&all), Some(all)))
+        }
+        _ => {
+            let all = path_entries(leader, src, ".")?;
+            Ok((None, ss::skill_dirs(&all), Some(all)))
+        }
+    }
+}
+
+/// The directory of `name` in what `src` holds (`--path`, else the one skill
+/// directory whose last component is `name`, else `.` when the source's top
+/// is its only skill) and its tree through the safe set.
+fn pick_dir(
+    tools: &Tools,
+    cache: Option<&Path>,
+    src: &Source,
+    listing: &Listing,
+    name: &str,
+    path: Option<&str>,
+) -> Result<(Tree, String), String> {
+    let (commit, dirs, entries) = listing;
+    let chosen = match path {
+        Some(p) => p.to_owned(),
+        None => {
+            let matching: Vec<&String> = dirs
+                .iter()
+                .filter(|d| d.rsplit('/').next() == Some(name))
+                .collect();
+            match matching.as_slice() {
+                [one] => (*one).clone(),
+                [] if *dirs == [String::new()] => ".".to_owned(),
+                _ => {
+                    return Err(format!(
+                        "name the directory with --path: {} skill directories match {name:?} in source {:?} ({})",
+                        matching.len(),
+                        src.id,
+                        if dirs.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            dirs.join(", ")
+                        }
+                    ));
+                }
+            }
+        }
+    };
+    let tree = match (src.kind.as_str(), entries) {
+        ("git", _) => {
+            let repo = git_cache(cache.ok_or("skill cache")?, &src.url);
+            let e = git_entries(tools, &repo, commit.as_deref().unwrap_or(""), &chosen)?;
+            ss::safe_tree(e)
+        }
+        (_, Some(all)) => {
+            let prefix = if chosen == "." { "" } else { chosen.as_str() };
+            ss::safe_tree(ss::below(all, prefix))
+        }
+        _ => unreachable!(),
+    }
+    .map_err(|e| format!("source {:?} {chosen}: refused by the safe set: {e}", src.id))?;
+    Ok((tree, chosen))
+}
+
+/// One subject of `add` whose source read: the planned declaration.
+struct Picked {
+    name: String,
+    src: Source,
+    chosen: String,
+    commit: Option<String>,
+    tree: Tree,
+}
+
+/// `af skill add <name>@<source> [<name>@<source> …]` (skill-sources §16):
+/// every subject is checked in argument order and each error kept (no stop
+/// at the first); each source is read once; the declarations and attaches
+/// are edited in argument order and `Job::finish` commits them with the
+/// copies in one transaction — or nothing, on any error.
 fn add_from(verb: &Verb) -> Outcome {
     let Verb::AddFrom {
-        name,
-        source,
+        subjects,
         path,
         node,
         composition,
@@ -1911,146 +2059,117 @@ fn add_from(verb: &Verb) -> Outcome {
     let tools = Tools::of(&r.record, &r.h.common);
     let mut w = Job::new("add", *dry_run, &r)?;
     w.composition = composition.clone();
-    let Some(src) = source_of(&decls, source) else {
-        w.errors.push(finding(
-            "V28",
-            format!("no source {source:?} is declared — `af skill source add {source} --kind … --url …` first"),
-        ));
-        return w.finish(&decls);
-    };
-    if decls
-        .team
-        .as_ref()
-        .and_then(|t| t.skills["skills"].as_array())
-        .is_some_and(|a| a.iter().any(|s| s["name"] == name.as_str()))
-    {
-        w.errors.push(finding(
-            "V28",
-            format!("skill {name:?} is already declared in {TEAM} — `af skill update {name}` moves its pin"),
-        ));
-        return w.finish(&decls);
-    }
-    let cache = match writing_cache(*dry_run) {
-        Ok(c) => c,
-        Err((why, _)) => {
-            w.errors.push(finding("fetch", why));
-            return w.finish(&decls);
-        }
+    let declared = |name: &str| -> bool {
+        decls
+            .team
+            .as_ref()
+            .and_then(|t| t.skills["skills"].as_array())
+            .is_some_and(|a| a.iter().any(|s| s["name"] == name))
     };
     let leader = r.h.leader.clone();
-    let picked: Result<(Tree, String, Option<String>), String> = (|| {
-        let (commit, dirs, entries): (Option<String>, Vec<String>, Option<Vec<Entry>>) = match src
-            .kind
-            .as_str()
-        {
-            "git" => {
-                let r_name = src.git_ref.as_deref().unwrap_or("");
-                let commit = if *dry_run {
-                    cache
-                            .as_deref()
-                            .and_then(|c| rev(&tools, &git_cache(c, &src.url), &ref_name(r_name)))
-                            .ok_or_else(|| {
-                                format!(
-                                    "--dry-run does not fetch and the cache has no {r_name} of {} — run without --dry-run",
-                                    src.url
-                                )
-                            })?
-                } else {
-                    let c = cache.as_deref().ok_or("skill cache")?;
-                    let commit = fetch_ref(&tools, c, &src.url, r_name)?;
-                    w.fetched.push(
-                        json!({"source": src.id, "kind": "git", "url": src.url, "commit": commit}),
-                    );
-                    commit
-                };
-                let repo = git_cache(cache.as_deref().ok_or("skill cache")?, &src.url);
-                let dirs = git_skill_dirs(&tools, &repo, &commit)?;
-                (Some(commit), dirs, None)
-            }
-            "tarball" => {
-                let (bytes, row) = tarball(&tools, cache.as_deref(), &src, !*dry_run)?;
-                w.fetched.extend(row);
-                let all = ss::tar_entries(&bytes)?;
-                (None, ss::skill_dirs(&all), Some(all))
-            }
-            _ => {
-                let all = path_entries(&leader, &src, ".")?;
-                (None, ss::skill_dirs(&all), Some(all))
-            }
+    // The cache, opened when the first subject needs it (`no_cache`: it
+    // could not be, which is said once).
+    let mut cache: Option<Option<PathBuf>> = None;
+    let mut no_cache = false;
+    let mut listings: BTreeMap<String, Result<Listing, String>> = BTreeMap::new();
+    let mut picked: Vec<Picked> = Vec::new();
+    for (name, source) in subjects {
+        let Some(src) = source_of(&decls, source) else {
+            w.errors.push(finding(
+                "V28",
+                format!("no source {source:?} is declared — `af skill source add {source} --kind … --url …` first"),
+            ));
+            continue;
         };
-        let chosen = match path {
-            Some(p) => p.clone(),
-            None => {
-                let matching: Vec<&String> = dirs
-                    .iter()
-                    .filter(|d| d.rsplit('/').next() == Some(name.as_str()))
-                    .collect();
-                match matching.as_slice() {
-                    [one] => (*one).clone(),
-                    [] if dirs == [String::new()] => ".".to_owned(),
-                    _ => {
-                        return Err(format!(
-                            "name the directory with --path: {} skill directories match {name:?} in source {:?} ({})",
-                            matching.len(),
-                            src.id,
-                            if dirs.is_empty() {
-                                "none".to_owned()
-                            } else {
-                                dirs.join(", ")
-                            }
-                        ));
-                    }
+        if declared(name.as_str()) {
+            w.errors.push(finding(
+                "V28",
+                format!("skill {name:?} is already declared in {TEAM} — `af skill update {name}` moves its pin"),
+            ));
+            continue;
+        }
+        if no_cache {
+            continue;
+        }
+        if cache.is_none() {
+            match writing_cache(*dry_run) {
+                Ok(c) => cache = Some(c),
+                Err((why, _)) => {
+                    w.errors.push(finding("fetch", why));
+                    no_cache = true;
+                    continue;
                 }
             }
-        };
-        let tree = match (&src.kind[..], &entries) {
-            ("git", _) => {
-                let repo = git_cache(cache.as_deref().ok_or("skill cache")?, &src.url);
-                let e = git_entries(&tools, &repo, commit.as_deref().unwrap_or(""), &chosen)?;
-                ss::safe_tree(e)
-            }
-            (_, Some(all)) => {
-                let prefix = if chosen == "." { "" } else { chosen.as_str() };
-                ss::safe_tree(ss::below(all, prefix))
-            }
-            _ => unreachable!(),
         }
-        .map_err(|e| format!("source {:?} {chosen}: refused by the safe set: {e}", src.id))?;
-        Ok((tree, chosen, commit))
-    })();
-    match picked {
-        Err(why) => w.errors.push(finding("fetch", why)),
-        Ok((tree, chosen, commit)) => {
-            let digest = ss::tree_digest(&tree);
-            let mut fields: Vec<(&str, String)> = vec![
-                ("name", name.clone()),
-                ("source", src.id.clone()),
-                ("path", chosen.clone()),
-            ];
-            if let Some(c) = &commit {
-                fields.push(("commit", c.clone()));
+        let dir: Option<&Path> = cache.as_ref().and_then(|c| c.as_deref());
+        let listing = listings.entry(src.id.clone()).or_insert_with(|| {
+            source_listing(&tools, dir, &leader, &src, *dry_run, &mut w.fetched)
+        });
+        match listing {
+            // A source that cannot be read is said once, whatever the
+            // number of its subjects.
+            Err(why) => {
+                let f = finding("fetch", why.clone());
+                if !w.errors.contains(&f) {
+                    w.errors.push(f);
+                }
             }
-            fields.push(("digest", digest.clone()));
-            let borrowed: Vec<(&str, &str)> =
-                fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
-            w.edit(|t| edit::seq_push(t, "skills", &borrowed));
-            if let Some(node) = node {
-                let comp = match skill_cmd::target(&decls, composition.as_deref()) {
-                    Ok(t) => t.key.clone(),
-                    Err((why, _)) => {
-                        w.errors.push(finding("V25", why));
-                        String::new()
-                    }
-                };
-                w.edit(|t| edit::list_push(t, &["attach", &comp, node], name));
-            }
-            w.ops.push(
-                json!({"op": "add", "name": name, "source": src.id, "path": chosen,
-                              "commit": commit, "digest": digest, "node": node}),
-            );
-            let rec = record_entry(&src, &chosen, commit.as_deref(), &tree);
-            w.trees.insert(name.clone(), (tree, rec));
+            Ok(l) => match pick_dir(&tools, dir, &src, l, name, path.as_deref()) {
+                Err(why) => w.errors.push(finding("fetch", why)),
+                Ok((tree, chosen)) => picked.push(Picked {
+                    name: name.clone(),
+                    src: src.clone(),
+                    chosen,
+                    commit: l.0.clone(),
+                    tree,
+                }),
+            },
         }
+    }
+    // The attach target of `--node` (one composition for every subject).
+    let comp = match node {
+        Some(_) if w.errors.is_empty() && !picked.is_empty() => {
+            match skill_cmd::target(&decls, composition.as_deref()) {
+                Ok(t) => Some(t.key.clone()),
+                Err((why, _)) => {
+                    w.errors.push(finding("V25", why));
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
+    // In argument order: the declaration, then the attach — the same edits
+    // the single commands make one after the other (§16.4 B3).
+    for Picked {
+        name,
+        src,
+        chosen,
+        commit,
+        tree,
+    } in picked
+    {
+        let digest = ss::tree_digest(&tree);
+        let mut fields: Vec<(&str, String)> = vec![
+            ("name", name.clone()),
+            ("source", src.id.clone()),
+            ("path", chosen.clone()),
+        ];
+        if let Some(c) = &commit {
+            fields.push(("commit", c.clone()));
+        }
+        fields.push(("digest", digest.clone()));
+        let borrowed: Vec<(&str, &str)> = fields.iter().map(|(k, v)| (*k, v.as_str())).collect();
+        w.edit(|t| edit::seq_push(t, "skills", &borrowed));
+        if let (Some(node), Some(comp)) = (node, &comp) {
+            w.edit(|t| edit::list_push(t, &["attach", comp.as_str(), node.as_str()], &name));
+        }
+        w.ops.push(
+            json!({"op": "add", "name": name, "source": src.id, "path": chosen,
+                          "commit": commit, "digest": digest, "node": node}),
+        );
+        let rec = record_entry(&src, &chosen, commit.as_deref(), &tree);
+        w.trees.insert(name, (tree, rec));
     }
     w.finish(&decls)
 }
