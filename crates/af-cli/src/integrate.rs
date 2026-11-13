@@ -584,9 +584,27 @@ pub(crate) fn spec_commit(cx: &Cx<'_>) -> Result<Ran, Fail> {
         }
     }
     // A recorded step whose ref did not move: from exactly the head before.
+    // This SPEC commit itself (recorded before the controller stopped): its
+    // index first, then the ref — the workspace is never left at the commit
+    // with the artifact's old index entry.
+    let own = recorded.as_ref() == Some(&expected);
     if head != expected {
         match &previous {
-            Some(prev) if head == *prev && cas(&expected, prev)? => {}
+            Some(prev) if head == *prev => {
+                if own {
+                    if !tree.differs_only_at(prev, &spec)? {
+                        return moved(appended);
+                    }
+                    let (rc, _, _) =
+                        tree.run(Mode::Mutate, &["read-tree", "--reset", &expected])?;
+                    if rc != 0 {
+                        return moved(appended);
+                    }
+                }
+                if !cas(&expected, prev)? {
+                    return moved(appended);
+                }
+            }
             _ => return moved(appended),
         }
     }
@@ -698,16 +716,19 @@ pub(crate) fn spec_commit(cx: &Cx<'_>) -> Result<Ran, Fail> {
                 &[],
             )?);
             pause("recorded", "spec");
-            if !cas(&sha, &expected)? {
+            // The index first (the worktree already holds the commit's bytes,
+            // every other path is the head's), then the ref.
+            let (rc, _, _) = tree.run(Mode::Mutate, &["read-tree", "--reset", &sha])?;
+            if rc != 0 || !cas(&sha, &expected)? {
                 return moved(appended);
             }
             pause("moved", "spec");
             sha
         }
     };
-    // The index to the commit (the worktree already holds its bytes; every
-    // other path is the commit's): `--reset` without `-u` never touches the
-    // worktree.
+    // The index at the commit (again after a resume; the worktree already
+    // holds its bytes and every other path is the commit's): `--reset`
+    // without `-u` never touches the worktree.
     if !tree.differs_only_at(&commit, &spec)? {
         return moved(appended);
     }

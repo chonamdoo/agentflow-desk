@@ -219,17 +219,23 @@ fn decision_detail(ws: &str, records: &[Record]) -> Option<String> {
 
 pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
     let own = decision_own_detail(ws, records, decision);
-    // A pending SPEC delta names its recorder command whatever else the run
-    // shows (proposal parallel-fanout §10.3 F3·F8, R11 §4.1): a block, a
-    // review or a verify in progress included — the wait and the CI block
-    // already carry it.
+    // A fan-out run (proposal parallel-fanout §10.3 F3·F8, R11 §4.1): a
+    // pending SPEC delta names its recorder command whatever else the run
+    // shows — a block of its own (`int_moved`) included; the wait and the CI
+    // block already carry it. Other graphs keep their detail as it was.
     let carried = matches!(
         decision,
         Decision::Wait {
             on: af_core::WaitOn::SpecDeltaPending
         } | Decision::Blocked(Blocked::ApprovalUnavailable)
     );
-    match (carried, pending_detail(ws, records)) {
+    let fans_out = af_core::next::fold(records).graph().is_some_and(|g| {
+        g.graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == af_core::graph::Kind::FanOut)
+    });
+    match (carried || !fans_out, pending_detail(ws, records)) {
         (false, Some(pending)) => Some(match own {
             Some(own) => format!("{own}; {pending}"),
             None => pending,
@@ -238,7 +244,14 @@ pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Optio
     }
 }
 
-fn decision_own_detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
+/// The detail of the Decision itself (without the pending SPEC delta a
+/// fan-out run's `status_json.detail` adds; the live-state block shows that
+/// on its own `pending:` line).
+pub(crate) fn decision_own_detail(
+    ws: &str,
+    records: &[Record],
+    decision: &Decision,
+) -> Option<String> {
     match decision {
         Decision::Blocked(Blocked::Budget) => {
             return Some(format!(

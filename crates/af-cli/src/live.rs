@@ -163,7 +163,7 @@ pub fn block(dir: &RunDir, run: &str, ws: &str, records: &[Record]) -> String {
         attempt.as_deref().unwrap_or("-"),
         decision_word(&decision),
     );
-    let detail = crate::project::detail(ws, records, &decision);
+    let detail = crate::project::decision_own_detail(ws, records, &decision);
     if let Some(detail) = &detail {
         out.push_str(&format!("detail: {}\n", cut(&one_line(detail), DETAIL_MAX)));
     }
