@@ -792,34 +792,39 @@ pub(crate) fn staging_verb(verb: &Verb) -> Outcome {
         staged_after.push(Value::Object(e));
     }
     let after = full(&h, &decls, &t, &staged_after);
-    if errors.is_empty() {
-        for f in &after.errors {
-            if !before.errors.contains(f) && !errors.contains(f) {
-                errors.push(f.clone());
-            }
+    // The end set of the subjects that did resolve is judged even when
+    // another subject has its own error: every error is reported (§16.3).
+    for f in &after.errors {
+        if !before.errors.contains(f) && !errors.contains(f) {
+            errors.push(f.clone());
         }
     }
     let (render_before, hook_before) = render_preview(&t, &before, &h.common);
     let (render_after, hook_after) = render_preview(&t, &after, &h.common);
-    let mut warnings: Vec<Finding> = after
-        .warnings
-        .iter()
-        .filter(|w| !before.warnings.contains(w))
-        .cloned()
-        .collect();
-    // W-S8 (skill-sources §16.3): each subject this command attaches, on the
-    // final set — a name another subject of the same command attaches is
-    // there.
-    if verb_name != "detach" {
-        for op in &ops {
-            if let (Some(name), Some(node)) = (op["name"].as_str(), op["node"].as_str())
-                && let Some(w) = skillset::frontmatter_requires(&after, name, node)
-            {
-                warnings.push(w);
+    // A refused command writes nothing, so it says nothing of the state it
+    // would have made: no after-minus-before warnings, no W-S8 (errors stay).
+    let mut warnings: Vec<Finding> = Vec::new();
+    if errors.is_empty() {
+        warnings = after
+            .warnings
+            .iter()
+            .filter(|w| !before.warnings.contains(w))
+            .cloned()
+            .collect();
+        // W-S8 (skill-sources §16.3): each subject this command attaches, on
+        // the final set — a name another subject of the same command
+        // attaches is there.
+        if verb_name != "detach" {
+            for op in &ops {
+                if let (Some(name), Some(node)) = (op["name"].as_str(), op["node"].as_str())
+                    && let Some(w) = skillset::frontmatter_requires(&after, name, node)
+                {
+                    warnings.push(w);
+                }
             }
         }
+        warnings.extend(hook_after.into_iter().filter(|w| !hook_before.contains(w)));
     }
-    warnings.extend(hook_after.into_iter().filter(|w| !hook_before.contains(w)));
     if !errors.is_empty() {
         ops.clear();
     }

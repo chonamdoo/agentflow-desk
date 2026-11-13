@@ -1451,6 +1451,10 @@ struct Job<'a> {
     errors: Vec<Finding>,
     composition: Option<String>,
     extra: Map<String, Value>,
+    /// `add` with several subjects: edit the declaration for the subjects
+    /// that resolved although another has an error, so the end set is judged
+    /// and its errors reported too (nothing is written; skill-sources §16.3).
+    collect: bool,
 }
 
 impl<'a> Job<'a> {
@@ -1474,6 +1478,7 @@ impl<'a> Job<'a> {
             errors: Vec::new(),
             composition: None,
             extra: Map::new(),
+            collect: false,
         })
     }
 
@@ -1489,7 +1494,7 @@ impl<'a> Job<'a> {
     }
 
     fn edit(&mut self, f: impl FnOnce(&str) -> Result<String, String>) {
-        if !self.errors.is_empty() {
+        if !self.errors.is_empty() && !self.collect {
             return;
         }
         match self.team_text() {
@@ -1510,7 +1515,11 @@ impl<'a> Job<'a> {
         let staged = decls.skills_staging.clone();
         let mut resolved = json!({"before": null, "after": null});
         let mut treatment = json!({"before": null, "after": null});
-        if self.errors.is_empty() {
+        // `add` judges the end set of the subjects that did resolve even when
+        // another subject has its own error, so every error is reported
+        // (skill-sources §16.3); such a refusal says nothing else of it.
+        let refused_early = !self.errors.is_empty();
+        if self.errors.is_empty() || (self.verb == "add" && !self.trees.is_empty()) {
             let team = self
                 .team_after
                 .as_ref()
@@ -1552,7 +1561,7 @@ impl<'a> Job<'a> {
                                 self.errors.push(f.clone());
                             }
                         }
-                        if self.verb == "add" {
+                        if self.verb == "add" && self.errors.is_empty() {
                             // skill-sources §16.3: the warnings of the
                             // resolution this change adds (code + message,
                             // as the staging layer — a node it does not
@@ -1574,11 +1583,13 @@ impl<'a> Job<'a> {
                                 }
                             }
                         }
-                        resolved = json!({"before": before.rows(), "after": after.rows()});
-                        treatment = json!({
-                            "before": skill_cmd::treatment(&t, decls, &before),
-                            "after": skill_cmd::treatment(&t, &new, &after),
-                        });
+                        if !refused_early {
+                            resolved = json!({"before": before.rows(), "after": after.rows()});
+                            treatment = json!({
+                                "before": skill_cmd::treatment(&t, decls, &before),
+                                "after": skill_cmd::treatment(&t, &new, &after),
+                            });
+                        }
                         self.composition = Some(t.key.clone());
                     }
                 },
@@ -1640,7 +1651,8 @@ impl<'a> Job<'a> {
             "dry_run": self.dry_run,
             "applies": if self.dry_run { "preview" } else { "now" },
             "composition": self.composition,
-            "ops": self.ops,
+            // A refused `add` applies nothing: no ops (as the path form).
+            "ops": if self.verb == "add" && !self.errors.is_empty() { json!([]) } else { json!(self.ops) },
             "fetched": self.fetched,
             "materialized": materialized,
             "resolved": resolved,
@@ -2152,17 +2164,16 @@ fn add_from(verb: &Verb) -> Outcome {
     }
     // The attach target of `--node` (one composition for every subject).
     let comp = match node {
-        Some(_) if w.errors.is_empty() && !picked.is_empty() => {
-            match skill_cmd::target(&decls, composition.as_deref()) {
-                Ok(t) => Some(t.key.clone()),
-                Err((why, _)) => {
-                    w.errors.push(finding("V25", why));
-                    None
-                }
+        Some(_) if !picked.is_empty() => match skill_cmd::target(&decls, composition.as_deref()) {
+            Ok(t) => Some(t.key.clone()),
+            Err((why, _)) => {
+                w.errors.push(finding("V25", why));
+                None
             }
-        }
+        },
         _ => None,
     };
+    w.collect = true;
     // In argument order: the declaration, then the attach — the same edits
     // the single commands make one after the other (§16.4 B3).
     for Picked {
