@@ -273,6 +273,10 @@ def test_an_explicit_composition_other_than_the_team_pin_is_refused(af_bin: Path
     body = sh.refused(sh.start(rp, composition=wanted))
     assert body["refused"] == "composition_conflicts_team_pin", body
     assert pinned in body["message"] and resolved in body["message"], body
+    if pin == CUSTOM_PIN:
+        # `start` does not run a path-pinned team graph, so the refusal must name the way out
+        # (change or remove the pin) instead of a --composition that can never match.
+        assert "path-pinned" in body["message"] and "team.yaml" in body["message"], body
     assert sh.residue(rp) == before
 
 
