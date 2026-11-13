@@ -304,6 +304,7 @@ R12 r1 §3.2대로 adapter `register`가 `skill_links[]{host, root, form: derive
 | W-S4 | attach 스킬이 host에 implicit으로 노출(팀 정책 `allow_implicit_invocation: true`·`host_delivery: implicit`·host root 원본 잔존) | 경고 | 1b |
 | W-S5 | 팀 source에 새 commit(`doctor --refresh`만) | 안내 | 1b |
 | W-S6 | 파생 사본에서 실행 의미를 제거할 수 없어 export 생략 | 경고 | 1b |
+| W-S8 | 이 명령이 붙이는 subject(`add … --node N`·`attach … --node N`)의 SKILL.md frontmatter `requires`(v1 목록 — flow `[a, b]`·블록 `- a`) 중 바뀐 뒤 N의 해석 집합(직접 + 폐쇄)에 없는 이름 — (subject, N)마다 한 번, 빠진 이름만 적는다; 아무것도 붙이지 않는다(v2는 `manifest.yaml` `requires_skills`만 따른다, 원장 #223). `check`·`list`·`start` 배너는 내지 않는다(§16) | 경고 | 1b(§16) |
 
 ### 8.2 레코드·필드
 `bundle.pinned.skills{}`·`bundle.pinned.skills_placements`·`bundle.pinned.graph.eval_status: custom{cause: attach_overlay|local_graph, overlay{team, local, staging}}`·`bundle.pinned.graph.selected_by: team_pin|explicit`·`render.emitted`(§2.6)·`evidence.integrity.flags.team_pin_changed{paths[]}`(통합)·`run.created.host_compat{placement, degraded_delta.skill_export, degraded_delta.skill_delivery}`·`cost.call{cache_creation_input_tokens, cache_read_input_tokens}`·spool `session.compacting`/`session.compacted{summary_bytes}` → `worker.exited.compactions`·journal·staging(ledger 아님). **새 `blocked` 사유 1개: `render_overflow`**(재평가형, 비소비, approval_command 없음, resume-closed — INV-9 분류·`test_abort_only_set_equals_the_fixed_enumeration` 불변). `status_json` 키 불변(스킬 줄은 `detail`/`report`).
@@ -528,6 +529,8 @@ staging 층 `attach/detach/add`: **일반**(비면제; bound 자기 run·int ws 
 ## 16. 부록 — `af skill add` 경고 셋과 여러 subject 추가: 계약표 (2026-11-13, 제안·미구현)
 
 상태: 유지보수자가 정한 변경(2026-11-13)을 구현 전에 고정한 계약이다. 코드는 아직 바뀌지 않았다. 표의 행마다 guard가 하나씩 `tests/test_skill_bundle_add.py`에 있고, 새 동작 행은 지금 바이너리에서 RED, 회귀 pin 행은 GREEN이다. 기준: 코드 `9bb0ed0`(스킬 코드는 `c243ce8`과 같다), 관측은 `c243ce8` release 바이너리, 모델 호출 0. 원장: #223 유지(필수 dependency는 `manifest.yaml` `requires_skills` 폐쇄로만 따라간다 — W-S8은 표시일 뿐), #64·#157·#224 유지, 그 밖 해당 없음.
+
+구현(2026-11-13, 브랜치 `skill-multi-add`): 코드는 썼고 빌드·guard 실행은 아직이다 — 기록은 정본 `agent-flow-v2-design.md` §32.x `skill-multi-add`.
 
 ### 16.1 관측 — 조용히 받아들이는 세 경우
 - **(1) kit 이름을 가리는 팀 source.** `af skill add agent-flow@<source> --node work`가 rc 0, `warnings: []`다. `check`·`start`도 말하지 않는다. 같은 이름을 `.agent-flow/project-skills/`로 넣으면 W-S2 `skill "agent-flow": … hides kit`가 나온다. 원인: 해석기(`skillset::resolve`)의 팀 선언 분기는 kit에 같은 이름이 있는지 보지 않는다.
