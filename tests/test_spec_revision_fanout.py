@@ -620,6 +620,74 @@ def test_rv_pending_revision_at_done_is_resumable_not_abort_only(af_bin: Path, t
         run.close()
 
 
+# --- crash cuts at the new commit points --------------------------------------------------------------------------
+
+def stopped_continue(run: Run, env: dict) -> None:
+    """A `continue` this test starts, stopped at its cut (SIGSTOP of the seam) and killed by its recorded PID."""
+    import os
+    import signal
+    p = subprocess.Popen([str(run.rp.binary), "continue", "--worktree", run.body["ws"]["name"]], cwd=run.rp.leader,
+                         env=ih.env(run.rp.home, {**HOST, **env}), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True, start_new_session=True)
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        assert p.poll() is None, p.communicate()
+        state = Path(f"/proc/{p.pid}/status").read_text().split("State:")[1].split()[0]
+        if state == "T":
+            break
+        time.sleep(0.05)
+    os.kill(p.pid, signal.SIGKILL)
+    p.communicate(timeout=30)
+
+
+@pytest.mark.parametrize("cut", ["recorded:spec", "moved:spec", "attempt.cancelled"])
+def test_rv_a_controller_killed_at_a_new_commit_point_resumes_to_the_same_end(af_bin: Path, tmp_path: Path, cut: str):
+    """제안 parallel-fanout §10.3 전수 열거 시험의 중단 주입(e2e) — 제어기 SPEC commit의 기록 뒤 ref 이동 전(`recorded:spec`),
+    ref 이동 뒤 index 전(`moved:spec`), 취소 기록 뒤 정지 요청 전(`attempt.cancelled`, 그 append 직후 SIGKILL)에 죽은
+    `continue` 다음의 `continue`는 같은 결과로 이어 간다: SPEC commit 1건(다시 만들지 않음, 사슬의 그 sha), int ws는 그 commit에서
+    깨끗하고, 취소는 다시 요청되어 t1의 옛 worker가 멈춘 뒤에만 attempt 2가 예약되며, run은 새 SPEC으로 done이다."""
+    run = parallel(af_bin, tmp_path, hold=("t1",))
+    try:
+        to_held_fan_out(run, ("t1",))
+        run.edit(S1)
+        run.cont()
+        confirmed = run.confirm()
+        assert confirmed.returncode == 0, confirmed.stdout + confirmed.stderr
+        if cut.endswith(":spec"):
+            stopped_continue(run, {"AF_TEST_INTEGRATE_PAUSE": cut})
+            assert len(run.spec_commits()) == 1
+            sha = run.spec_commits()[0]["payload"]["sha"]
+            resumed = run.cont()
+            assert len(run.spec_commits()) == 1 and run.int_head() == sha, resumed.stdout
+            assert ih.git(run.ws, "status", "--porcelain") == ""
+            assert decision(resumed) == {"decision": "render"} and run.active() == "plan", resumed.stdout
+            submitted = run.submit(tp.TWO, 2)
+            assert submitted.returncode == 0, submitted.stdout + submitted.stderr
+            run.cont()
+        else:
+            run.cont()
+            submitted = run.submit(tp.TWO, 2)
+            assert submitted.returncode == 0, submitted.stdout + submitted.stderr
+            killed = sh.cont(run.rp, run.run, extra_env={**HOST, "AF_TEST_KILL_AFTER": "attempt.cancelled"})
+            assert killed.returncode != 0
+            assert [(c["payload"]["task"], c["payload"]["attempt"]) for c in run.rows("attempt.cancelled")] \
+                == [("t1", 1)]
+            run.inv4("killed after the cancel record")
+            run.cont()  # asks for the stop again
+            run.inv4("the cancel asked again")
+        tp.wait(lambda: not alive(run.held["t1"]), 60)
+        for p in run.supervisors:
+            run.finished(p)
+        done = finish_run(run)
+        assert decision(done) == {"decision": "done"}, done.stdout + done.stderr
+        run.reserved_after_stop("t1")
+        assert len(run.spec_commits()) == 1
+        assert [(c["payload"]["task"], c["payload"]["attempt"]) for c in run.rows("attempt.cancelled")] == [("t1", 1)]
+        assert S1[1] in run.spec_at(run.rows("run.done")[0]["payload"]["sha"])
+    finally:
+        run.close()
+
+
 # --- after run.done (§2.1 C8) -------------------------------------------------------------------------------------
 
 def test_rv_confirm_after_run_done_is_refused(af_bin: Path, tmp_path: Path):
