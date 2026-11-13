@@ -2971,6 +2971,30 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         return Err(route_refusal(crate::routing::without_composition(route)));
     }
     let mut comp = composition(opts, &decls)?;
+    // Design §6 `start` (a composition mismatch is rc 2), proposal
+    // work-type-router §1: the team pin wins over an explicit --composition,
+    // an opt-in graph included. With --route, `routing::bind` makes the same
+    // check (`route_conflicts_team_pin`).
+    if route.is_none()
+        && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
+    {
+        let resolved = format!("{}@{}", comp.id, comp.version);
+        let pinned = crate::routing::pin_label(pin);
+        if pinned != resolved {
+            let hint = if pin.get("id").is_some() {
+                format!(" (start without --composition, or with --composition {pinned})")
+            } else {
+                String::new()
+            };
+            return Err(refuse(
+                "composition_conflicts_team_pin",
+                format!(
+                    "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins; \
+                     --composition asked for {resolved}{hint} — nothing was written"
+                ),
+            ));
+        }
+    }
     // A fan-out branch is a managed worker only (proposal parallel-fanout §8):
     // no host session ever owns a branch.
     if opt_in(&comp.id, comp.version) && !opts.managed {

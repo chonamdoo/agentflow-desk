@@ -203,16 +203,7 @@ pub(crate) fn bind(
         ));
     }
     if let Some(pin) = team_pin {
-        let pinned = match (
-            pin.get("id").and_then(Value::as_str),
-            pin.get("version").and_then(Value::as_u64),
-        ) {
-            (Some(id), Some(version)) => format!("{id}@{version}"),
-            _ => format!(
-                "the graph at {}",
-                pin.get("path").and_then(Value::as_str).unwrap_or("?")
-            ),
-        };
+        let pinned = pin_label(pin);
         if pinned != choice {
             return Err(refused(
                 "route_conflicts_team_pin",
@@ -223,6 +214,22 @@ pub(crate) fn bind(
         }
     }
     Ok(())
+}
+
+/// The team composition pin as `route` and `start` compare it with a
+/// resolved `<id>@<version>`: the same form, or `the graph at <path>` for a
+/// custom `{path, blob_digest}` pin (which no kit graph equals).
+pub(crate) fn pin_label(pin: &Value) -> String {
+    match (
+        pin.get("id").and_then(Value::as_str),
+        pin.get("version").and_then(Value::as_u64),
+    ) {
+        (Some(id), Some(version)) => format!("{id}@{version}"),
+        _ => format!(
+            "the graph at {}",
+            pin.get("path").and_then(Value::as_str).unwrap_or("?")
+        ),
+    }
 }
 
 /// A route given without `--composition`: the choice never stands in for it.
