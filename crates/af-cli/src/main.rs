@@ -126,7 +126,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af stack list [--run <uuidv7>] [--json] | af stack check \
                      | af stack confirm|set|remove … [--dry-run] | af stack apply [--drop <seq>] [--dry-run] \
                      | af skill attach|detach <name> --node <path> [--composition <id@ver>] [--local] [--dry-run] \
-                     | af skill add <path> [--node <path>] [--dry-run] \
+                     | af skill add <path> [<path> …] [--node <path>] [--dry-run] \
                      | af skill list [--node <path>] [--run <uuidv7>] [--json] | af skill show <name> | af skill check";
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory

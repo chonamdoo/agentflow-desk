@@ -21,7 +21,9 @@
 //! * Resolution (D-S1): a team-declared name is its declaration; a local copy
 //!   of it is V23 unless the team marked it `shadowable` (W-S2, `shadows`) —
 //!   never for a `lock`ed name or a name in a locked skill's dependency
-//!   closure. An undeclared name resolves `local > project > kit` (W-S2 when
+//!   closure. A declaration not `source: kit` of a kit skill's name warns
+//!   W-S2 `… hides kit` like the project path, pin unchanged (skill-sources
+//!   §16). An undeclared name resolves `local > project > kit` (W-S2 when
 //!   one hides another). Unregistered is V22, so is a staged `add` whose
 //!   bytes no longer have the recorded content digest.
 //! * Detach: a locked name, a team attach under `local_detach: refuse`, or a
@@ -773,7 +775,23 @@ pub fn resolve(
             }
         };
         let mut skill = match shadowing.first() {
-            None => canonical()?,
+            None => {
+                let s = canonical()?;
+                // A team declaration that is not `source: kit` hides the kit
+                // skill of the same name: the project path's W-S2, in its
+                // words (skill-sources §16.3 A1). Only the warning — the pin
+                // (`shadows`) stays as it is.
+                if decl["source"].as_str() != Some("kit") && kit_has(name) {
+                    warnings.push(finding(
+                        "W-S2",
+                        format!(
+                            "skill {name:?}: {} hides kit",
+                            s.path.as_deref().unwrap_or("kit")
+                        ),
+                    ));
+                }
+                s
+            }
             Some(c) if locked => {
                 return Err(finding(
                     "V23",
@@ -867,6 +885,41 @@ pub fn resolve(
     }
     host_original(&skill, warnings);
     Ok(skill)
+}
+
+/// W-S8 (skill-sources §16.3 A2): the names the SKILL.md frontmatter
+/// `requires` of `name` lists (v1's list, flow or block) that `node` of the
+/// final set `after` does not hold — a command attaching `name` to `node`
+/// says so, since v2 follows `manifest.yaml` `requires_skills` only. `None`
+/// when every name is there, there is no such list, `name` did not resolve
+/// or its frontmatter does not read. Nothing is attached for it.
+pub fn frontmatter_requires(after: &Set, name: &str, node: &str) -> Option<Finding> {
+    let skill = after.skills.get(name)?;
+    let text = std::str::from_utf8(&skill.bytes).ok()?;
+    let wanted = af_install::frontmatter::parse_frontmatter(text)
+        .ok()??
+        .list("requires")?;
+    let held: Vec<&str> = after
+        .nodes
+        .get(node)
+        .map(|list| list.iter().map(|(n, _)| n.as_str()).collect())
+        .unwrap_or_default();
+    let mut missing: Vec<&str> = Vec::new();
+    for w in wanted.iter().map(String::as_str) {
+        if !held.contains(&w) && !missing.contains(&w) {
+            missing.push(w);
+        }
+    }
+    if missing.is_empty() {
+        return None;
+    }
+    Some(finding(
+        "W-S8",
+        format!(
+            "skill {name:?}: SKILL.md frontmatter requires [{}] — not on node {node:?}; v2 follows manifest.yaml requires_skills only",
+            missing.join(", ")
+        ),
+    ))
 }
 
 /// W-S4′ (§32.x 1b-skill-apply): a canonical path below a host skill root —
