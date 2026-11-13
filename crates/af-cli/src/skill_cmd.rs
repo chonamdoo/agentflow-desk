@@ -1366,7 +1366,14 @@ mod tests {
             })
         );
         assert_eq!(
-            parse(&words(&["add", "x@s", "y@t", "--node", "work", "--dry-run"])),
+            parse(&words(&[
+                "add",
+                "x@s",
+                "y@t",
+                "--node",
+                "work",
+                "--dry-run"
+            ])),
             Ok(Verb::Source(crate::skill_source::Verb::AddFrom {
                 subjects: vec![("x".into(), "s".into()), ("y".into(), "t".into())],
                 path: None,
