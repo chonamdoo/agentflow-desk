@@ -904,11 +904,12 @@ pub fn frontmatter_requires(after: &Set, name: &str, node: &str) -> Option<Findi
         .get(node)
         .map(|list| list.iter().map(|(n, _)| n.as_str()).collect())
         .unwrap_or_default();
-    let missing: Vec<&str> = wanted
-        .iter()
-        .map(String::as_str)
-        .filter(|w| !held.contains(w))
-        .collect();
+    let mut missing: Vec<&str> = Vec::new();
+    for w in wanted.iter().map(String::as_str) {
+        if !held.contains(&w) && !missing.contains(&w) {
+            missing.push(w);
+        }
+    }
     if missing.is_empty() {
         return None;
     }
