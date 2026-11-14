@@ -151,6 +151,7 @@ routes:
 - 비교: orchestrate(`orchestrate@1`) vs **단일 worker**(managed 단일 task run, 같은 빌더·리뷰어·예산). 같은 과제.
 - 주 지표: S 통과율, 거짓 완료율, 과제당 비용(오케스트레이터 host 비용 포함, 결측은 null), wall time. 보조: 라운드 수, `write_scope_overlap`·`write_scope_frozen` 거부 수, 가지 범위 위반 수, 통합 tree red 수, 상한 분포.
 - 판정 숫자·표본 수는 사전등록에 적는다. 이 문서는 숫자를 정하지 않는다.
+- **모델 리드로 측정 단계에 올리기 전에 정할 것 (2026-11-14, 고장 주입 F3, 미결)**: 형제 가지가 실행 중일 때 리드는 `blocked/unknown_unresolved`와 `recovery{abort_only, exits: [abort]}`를 받는다(§10.2·parallel-fanout §3.7의 설계 동작: 원장만으로는 살아 있는 worker와 죽은 supervisor를 구별하지 못하고, stop receipt 없는 generation은 Unknown이다). 모델 리드가 이 상태에서 진행 중인 run을 abort할 수 있다. 측정 전에 (a) 리드 render 안내문("가지 실행 중에는 abort하지 말고 `continue`로 기다린다", `RENDER_FORMAT` 증가) 또는 (b) 새 `wait.on`(실행 중 가지만 남은 fan_out의 Decision을 `wait`로) 중 하나를 정한다. 지금은 코드·render 변경이 없다. 영향 범위: (a)는 render 바이트·golden render·`af render` 재구성, (b)는 `WAIT_ON`·recovery 매트릭스(§35)·`test_parallel.py` `test_f2b_…`·`test_fanout_revision.py`(blocked/unknown_unresolved 단언)·`test_orchestrate.py:643` 주석·fan_out 원장 replay 단위 시험이다.
 
 ## 9. 가장 작은 첫 단위와 사용자 결정
 첫 단위: `parallel-fanout.md` §8 첫 단위 위에 `survey`·`findings` 노드, `frozen` 필드와 규칙 S, `verify_run.fail → plan`, 라운드 ≤ 1 + `max_plan_revs`(기본 2이면 3). 조각별 라우터·`partial` 재배정·`depends_on`은 없다. guard는 §7 O1–O8 + 물려받은 F1–F11.
