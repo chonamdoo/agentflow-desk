@@ -265,3 +265,20 @@ skip(모두 환경 사유, 시험 자신의 판정):
 - F1: `AF_BIN=$PWD/target/x86_64-unknown-linux-musl/release/af uv run --project tests --locked pytest --collect-only -q` → `ERROR tests/test_composition_schema.py`, `Interrupted: 1 error during collection`.
 - F2: 출하 시험 `tests/test_skill_bundle_add.py`의 `_upstream`·`_repo`·`_skill` 도우미로 file:// git source `s`(스킬 `aa`·`bb`)를 만든 뒤 `af skill add aa@s --node work --composition core-stage1@99` → rc 2, `errors`에 같은 V25 `no composition "core-stage1@99"`가 두 개.
 - F5·F6: `git show 7e1c37c^1:crates/af-install/src/frontmatter.rs`와 `7e1c37c` 판을 한 rustc 프로그램에 `include!`해 같은 입력을 비교(위 F5 표).
+
+## 수정 계획 (2026-11-14, 사용자 지시 "전체 수정"으로 아래 추천안 채택)
+
+원칙: 결함마다 먼저 실패하는 guard(red)를 쓰고 고친다. 코드는 Sonnet-medium이 쓰고 Opus가 검토·검증한다. 모두 `claude/parallel-suite-review`에서 진행하며, PR 132·main 병합은 별도 사용자 승인 뒤에 한다.
+
+| 순서 | 항목 | 추천 수정 | 이유 |
+|---|---|---|---|
+| 1 | F1 (blocking) | `tests/pyproject.toml`에 `jsonschema`를 추가하고 `tests/uv.lock`을 갱신한다(skip·마커 격리는 택하지 않음) | 이 시험의 가치는 스키마와 제어기 판정의 일치를 매번 확인하는 데 있다. skip하면 CI에서 조용히 사라진다. `conftest.py` 원칙("없으면 skip하지 않고 실패")과 맞고, 시험 전용 순수 Python 패키지라 배포물에 영향이 없다 |
+| 2 | F2 | `Job::finish`의 V25 push에 `!self.errors.contains(&f)` 확인을 둔다. guard: 단일 subject + 없는 `--composition` → V25 정확히 1개 | 같은 함수의 다른 push들과 같은 규칙이다. 판정 위치를 옮기는 것보다 변경 범위가 가장 작다 |
+| 3 | F4 | 발췌의 줄 파싱을 `af_host::input::parse_object`로 바꾼다. guard: lone surrogate가 든 result 줄 | 분류기와 같은 파서를 써야 같은 이벤트를 본다. 지금은 겨냥한 `unknown` 사례에서 발췌가 비어 버린다 |
+| 4 | F3 | `af_review::launch`에 판정 근거 줄과 종류를 돌려주는 함수를 두고 `codex_outage`와 발췌가 함께 쓴다. guard: `unexpected status 400` 줄과 `Too Many Requests` 줄이 함께 있는 stderr | 판정 규칙을 한 곳에 둬야 다시 어긋나지 않는다 |
+| 5 | F5(a) | `strip_comment`를 이전 동작으로 되돌린다(목록 항목 따옴표 보호 시험은 조정) | 스킬 이름 `[a-z0-9-]`에는 `#`·`,`가 없어 W-S8 이득이 없다. description 파싱 회귀만 생긴다 |
+| 6 | F5(b) | 키와 같은 들여쓰기의 블록 목록 수락은 유지한다. 설계 §16에 동작 변화로 기록하고, 설치 index·export guard를 둔다 | 올바른 YAML이고 W-S8에 필요하다. 다만 index `conflicts`·W-S6 export 판정이 바뀌므로 기록해야 한다 |
+| 7 | F6 | W-S8의 빠진 이름에서 `is_name`에 맞지 않는 항목을 제외한다 | 붙일 수 없는 값을 "빠진 스킬"로 말하지 않는다 |
+| 8 | F7 | `running_note`에 `start::unsafe_dir` 확인을 두고, 같은 stack의 ts는 가장 이른 것을 쓴다 | starter의 `run_root`와 신뢰 경계를 같게 한다 |
+| 9 | F8 | `request_id`도 `clean()`을 거친다 | 설계 §35 18 문장("모든 문자열")과 코드를 일치시킨다 |
+| 10 | E1(환경) | `af-git` `task_git.rs` mode-000 시험은 euid 0이면 사유를 남기고 skip한다 | cloud 컨테이너는 root로 돈다. 이 실패가 local-ci `rust` 잡을 늘 실패시키고, 뒤쪽 crate 시험을 가린다 |
