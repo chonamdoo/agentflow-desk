@@ -1369,7 +1369,7 @@ fn not_publishable<'a>(
 /// The `worker.exited.cause` of a stop. `completed` is a success observation
 /// (it resets the provider-error counter), so a worker the time limit stopped
 /// is not `completed` even when it then exited 0. The classification of G-P3
-/// (`observed.exited.cause`, computed above from the provider output) is not
+/// (`observed.exited.cause`, computed in `launch` from the provider output) is not
 /// used here yet (docs/design/proposals/orchestrate-mode.md §8).
 fn worker_exit_cause(interrupted: bool, exit_code: Option<i32>, timed_out: bool) -> &'static str {
     if interrupted {
