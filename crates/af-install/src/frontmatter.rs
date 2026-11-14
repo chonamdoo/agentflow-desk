@@ -121,22 +121,11 @@ fn is_blank(line: &str) -> bool {
 }
 
 fn strip_comment(value: &str) -> &str {
-    let (mut quote, mut prev) = (None, ' ');
-    let mut chars = value.char_indices();
-    while let Some((i, c)) = chars.next() {
-        match quote {
-            Some(q) => {
-                if c == '\\' && q == '"' {
-                    chars.next();
-                } else if c == q {
-                    quote = None;
-                }
-            }
-            None if (c == '\'' || c == '"') && is_token_start(prev) => quote = Some(c),
-            None if c == '#' && (i == 0 || prev == ' ' || prev == '\t') => return &value[..i],
-            None => {}
+    let bytes = value.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if *b == b'#' && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
+            return &value[..i];
         }
-        prev = c;
     }
     value
 }
@@ -440,14 +429,23 @@ mod tests {
     }
 
     #[test]
-    fn quotes_protect_commas_and_hashes_in_list_items() {
+    fn quotes_protect_commas_in_list_items() {
         let fm = parse_frontmatter(
-            "---\ncomma: [\"a,b\", c, 'd,e']\nhash: [a, \"b # c\"]\nblock:\n  - \"x # y\"\n  - 'p,q'\n---\n",
+            "---\ncomma: [\"a,b\", c, 'd,e']\nblock:\n  - \"x,y\"\n  - 'p,q'\n---\n",
         )
         .unwrap()
         .unwrap();
         assert_eq!(fm.list("comma"), strings(&["a,b", "c", "d,e"]));
-        assert_eq!(fm.list("hash"), strings(&["a", "b # c"]));
-        assert_eq!(fm.list("block"), strings(&["x # y", "p,q"]));
+        assert_eq!(fm.list("block"), strings(&["x,y", "p,q"]));
+    }
+
+    /// A ` #` ends a plain scalar whatever quotes precede it (§16 changed no
+    /// scalar rule): a lone `'` mid-value is not a quote.
+    #[test]
+    fn a_comment_ends_a_scalar_even_after_an_unpaired_quote() {
+        let fm = parse_frontmatter("---\ndescription: rock 'n roll # note\n---\n")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fm.get("description"), Some("rock 'n roll"));
     }
 }

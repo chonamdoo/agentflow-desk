@@ -296,6 +296,17 @@ mod tests {
         assert!(d.stripped.is_empty());
     }
 
+    /// skill-sources §16.5 13: a block list at the key's own indent was W-S6
+    /// ("the frontmatter does not read") before §16; it derives now, the key
+    /// stripped like any other not on the allowlist.
+    #[test]
+    fn an_unindented_block_list_in_frontmatter_derives() {
+        let md = b"---\nname: x\ndescription: d\nrequires:\n- a\n- b\n---\n# x\n";
+        let d = derive("x", md, false).unwrap();
+        assert_eq!(d.stripped, vec!["requires"]);
+        assert!(String::from_utf8(d.bytes).unwrap().ends_with("---\n# x\n"));
+    }
+
     #[test]
     fn what_cannot_be_made_prompt_only_is_not_exported() {
         assert!(derive("x", b"---\nname: x\n", false).is_err());
