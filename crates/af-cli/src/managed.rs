@@ -1368,6 +1368,20 @@ fn not_publishable<'a>(
 
 /// A known branch failure after a proven stop (`task.failed{cause}`): the
 /// generation is preserved, nothing is published, the instance retries.
+/// The `task.failed.cause` of a branch worker's stop that is not a clean
+/// exit 0. Only call it for such a stop.
+fn stop_cause(stopped: &af_core::record::ManagedStopped) -> &'static str {
+    // The time limit first: the supervisor sends SIGTERM (then SIGKILL) when
+    // it expires, so a timed-out worker usually carries a signal as well.
+    if stopped.timed_out {
+        "timeout"
+    } else if stopped.signal.is_some() {
+        "signal"
+    } else {
+        "crash"
+    }
+}
+
 fn branch_failed(
     cx: &Context,
     lock: &RunLock,
@@ -1478,13 +1492,7 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
         return Err(unknown());
     }
     if stopped.signal.is_some() || stopped.timed_out || stopped.exit_code != Some(0) {
-        let cause = if stopped.signal.is_some() {
-            "signal"
-        } else if stopped.timed_out {
-            "timeout"
-        } else {
-            "crash"
-        };
+        let cause = stop_cause(&stopped);
         return Err(branch_failed(
             cx,
             &lock,
@@ -2425,7 +2433,42 @@ pub fn run(opts: &Options) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::not_publishable;
+    use super::{not_publishable, stop_cause};
+    use af_core::record::ManagedStopped;
+
+    fn stopped(exit_code: Option<i32>, signal: Option<i32>, timed_out: bool) -> ManagedStopped {
+        ManagedStopped {
+            generation: 1,
+            invocation: "i1".into(),
+            attempt: 1,
+            quiescent: true,
+            exit_code,
+            signal,
+            interrupted: false,
+            timed_out,
+            escaped: false,
+            output_truncated: false,
+            spawn_errno: None,
+        }
+    }
+
+    #[test]
+    fn a_timed_out_worker_is_a_timeout_even_though_the_supervisor_ended_it_with_a_signal() {
+        // The supervisor sets `timed_out` and sends SIGTERM (then SIGKILL after
+        // the grace), so a timed-out worker always carries a signal too: the
+        // limit is the cause, the signal is how it ended.
+        assert_eq!(stop_cause(&stopped(None, Some(15), true)), "timeout");
+        assert_eq!(stop_cause(&stopped(None, Some(9), true)), "timeout");
+        // A worker that handled SIGTERM and exited on its own after the limit.
+        assert_eq!(stop_cause(&stopped(Some(0), None, true)), "timeout");
+        assert_eq!(stop_cause(&stopped(Some(3), None, true)), "timeout");
+    }
+
+    #[test]
+    fn a_signal_without_the_time_limit_is_a_signal_and_a_plain_failure_is_a_crash() {
+        assert_eq!(stop_cause(&stopped(None, Some(9), false)), "signal");
+        assert_eq!(stop_cause(&stopped(Some(1), None, false)), "crash");
+    }
 
     fn list(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_owned()).collect()
