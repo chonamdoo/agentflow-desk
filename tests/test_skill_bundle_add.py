@@ -250,6 +250,18 @@ def test_frontmatter_requires_missing_from_the_node_warns_w_s8_and_attaches_noth
     assert _names(nodes["review"]) == ["needs-a"] and "helper-b" not in _names(nodes["plan"])
 
 
+def test_w_s8_names_only_skill_names_never_a_mapping_item(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 skill-sources §16 A2(W-S8은 "빠진 스킬"을 말한다): 블록 목록 항목이 매핑(`- name: x`)이면 스킬 이름이 아니라서 W-S8에 나오지 않는다 — 이름만 있는 목록이면 경고가 없고, 이름이 섞이면 이름만 말한다."""
+    upstream = _upstream(tmp_path, {
+        "only-mapping": _md("only-mapping", requires=("name: x",), block=True),
+        "mixed": _md("mixed", requires=("name: x", "helper-b", "Not A Name"), block=True),
+    })
+    rp = _repo(af_bin, tmp_path, "r", sources=(("src", upstream),))
+    assert _msgs(_json(_skill(rp, "add", "only-mapping@src", "--node", "work")), "W-S8") == []
+    [warning] = _msgs(_json(_skill(rp, "add", "mixed@src", "--node", "plan")), "W-S8")
+    assert "helper-b" in warning and "name: x" not in warning and "Not A Name" not in warning, warning
+
+
 def test_add_from_a_source_reports_the_per_node_warning_of_the_node_it_touches(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 skill-sources §16 A3 · r1 §8.1 V24(per_node 초과는 경고 + 기록): `add <name>@<source>`도 staging 층처럼 바뀐 노드가 끝 집합에서 넘으면(새로 넘거나 넘은 채 남으면) V24를 `warnings[]`에 낸다; 바꾸지 않은 노드는 다시 말하지 않고 `check`가 말한다; 쓰는 것은 그대로."""
     upstream = _upstream(tmp_path, {f"part-{i}": _md(f"part-{i}", size=220) for i in range(1, 6)})
@@ -679,6 +691,18 @@ def test_bundle_add_refuses_the_whole_command_when_a_subject_is_already_there(af
         before = _everything(rp)
         refused = _json(_skill(rp, "add", *subjects, "--node", node), 2)
         assert _codes(refused["errors"]) == [code] and f'"{named}"' in refused["errors"][0]["message"], refused
+        assert _everything(rp) == before, subjects
+
+
+def test_a_missing_composition_is_refused_with_one_v25_whatever_the_number_of_subjects(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 skill-sources §16 B4·B8(단일 subject 출력 불변 · subject마다 오류 하나): `--node`에 없는 `--composition`은 V25 하나 — `add_from`이 이미 낸 것을 `finish`의 해석이 다시 내지 않는다; rc 2·쓰기 0."""
+    upstream = _upstream(tmp_path, {"aa": _md("aa"), "bb": _md("bb")})
+    rp = _repo(af_bin, tmp_path, "r", sources=(("s", upstream),))
+    for subjects in [("aa@s",), ("aa@s", "bb@s")]:
+        before = _everything(rp)
+        refused = _json(_skill(rp, "add", *subjects, "--node", "work", "--composition", "core-stage1@99"), 2)
+        assert _codes(refused["errors"]) == ["V25"], (subjects, refused["errors"])
+        assert 'no composition "core-stage1@99"' in refused["errors"][0]["message"], refused
         assert _everything(rp) == before, subjects
 
 

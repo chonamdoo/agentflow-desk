@@ -116,6 +116,21 @@ def test_a_stale_owner_is_not_reported_as_running(af_bin: Path, tmp_path: Path):
     assert _ledger(rp, body) == before
 
 
+def test_a_verify_root_others_can_write_is_not_read_for_the_note(af_bin: Path, tmp_path: Path):
+    """설계 §33.14 · §5(중앙 root 검사): 표시 줄도 starter의 `run_root`와 같은 신뢰 경계를 쓴다 — verify 루트의 어느 구성요소가 group/other 쓰기 가능이면 owner 파일을 읽지 않으므로 `status`의 `reason`·`detail`은 `null`이고 원장은 그대로다."""
+    rp, body, first = _running(af_bin, tmp_path)
+    try:
+        [verify_run] = sorted((sh.state_root(rp) / "verify").glob("*/*"))
+        before = _ledger(rp, body)
+        assert _status_line(sh.af(rp, "status", "--run", body["run"]))["reason"] == "verify_running"
+        verify_run.chmod(0o775)
+        status = _status_line(sh.af(rp, "status", "--run", body["run"]))
+        assert status["status"] == "running" and status["reason"] is None and status["detail"] is None, status
+        assert _ledger(rp, body) == before
+    finally:
+        _kill(first)
+
+
 def test_the_stop_gate_says_the_verify_is_running_and_to_wait(af_bin: Path, tmp_path: Path):
     """설계 §33.14 (5): verify가 돌고 있는 동안 owner 세션의 Stop 문장은 "pending verify step"만이 아니라 verify가 돌고 있다는 것과 기다렸다 `af continue`를 다시 부르라는 것을 말하고, 쓰기는 0이다."""
     rp, body, _ = rh.setup(af_bin, tmp_path, extra_files={"gate.py": SLOW})

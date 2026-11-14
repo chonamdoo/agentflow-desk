@@ -6,7 +6,7 @@
 (c) 제어기만 보는 그래프 규칙 위반 변형 중 스키마가 잡는 수를 기록한다(통과·실패 조건 아님; 기대는 낮음).
 
 하나라도 (a)·(b)가 어긋나고 올바른 스키마로 고칠 수 없으면 스키마를 버린다(A안). 스키마는 YAML에 주석·modeline을
-넣지 않는다(바이트·digest_source 불변). `jsonschema` 패키지가 필요하다(tests/pyproject.toml 선언 밖 — 의존성 결정은 별도).
+넣지 않는다(바이트·digest_source 불변). `jsonschema` 패키지가 필요하다(tests/pyproject.toml에 선언·tests/uv.lock에 잠금 — 없으면 skip하지 않고 수집 단계에서 실패한다).
 """
 
 from __future__ import annotations

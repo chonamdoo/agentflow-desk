@@ -906,7 +906,9 @@ pub fn frontmatter_requires(after: &Set, name: &str, node: &str) -> Option<Findi
         .unwrap_or_default();
     let mut missing: Vec<&str> = Vec::new();
     for w in wanted.iter().map(String::as_str) {
-        if !held.contains(&w) && !missing.contains(&w) {
+        // A list item that is no skill name (a mapping item `name: x`) cannot
+        // be attached, so it is not a missing skill (skill-sources §16.3 A2).
+        if af_decl::schema::is_name(w) && !held.contains(&w) && !missing.contains(&w) {
             missing.push(w);
         }
     }

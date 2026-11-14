@@ -2718,7 +2718,17 @@ fn in_flight(
                 Payload::EvidenceVerify(v)
                     if v.sha == sha && v.result == VerifyResult::Incomplete =>
                 {
+                    // Two live jobs of one stack: the earliest `ts` is how
+                    // long the verify has run.
                     busy.entry(v.stack_id.clone().unwrap_or_else(|| "default".to_owned()))
+                        .and_modify(|ts: &mut String| {
+                            if crate::project::epoch_seconds(&r.ts)
+                                .zip(crate::project::epoch_seconds(ts))
+                                .is_some_and(|(new, old)| new < old)
+                            {
+                                ts.clone_from(&r.ts);
+                            }
+                        })
                         .or_insert_with(|| r.ts.clone());
                 }
                 _ => break,
@@ -2743,11 +2753,16 @@ pub(crate) fn running_note(
     if stacks.is_empty() {
         return None;
     }
-    let root = state_root()
-        .ok()?
-        .join("verify")
-        .join(repo_id(records))
-        .join(run);
+    // The starter's trust boundary (`run_root`), read-only: a component of
+    // the root that is a symlink, another user's or writable by others is
+    // not read — nothing there can say a verify runs.
+    let mut root = state_root().ok()?;
+    for part in ["verify", repo_id(records).as_str(), run] {
+        root = root.join(part);
+        if start::unsafe_dir(&root).is_some() {
+            return None;
+        }
+    }
     let busy = in_flight(&root, records, sha, Some(std::process::id()));
     let mut oldest: Option<i64> = None;
     for id in stacks {
@@ -3704,5 +3719,55 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert_eq!(starter.keys().collect::<Vec<_>>(), ["default"]);
         assert!(other.is_empty(), "{other:?}");
+    }
+
+    /// Two live jobs of one stack: the note says how long the verify has
+    /// run, so the earliest `incomplete` `ts` counts, not the one a
+    /// directory listing meets first (§33.14).
+    #[test]
+    fn in_flight_keeps_the_earliest_ts_of_a_stack_whatever_the_listing_order() {
+        let me = std::process::id();
+        let root = std::env::temp_dir().join(format!("af-in-flight-ts-{me}"));
+        let _ = fs::remove_dir_all(&root);
+        let sha = "a".repeat(40);
+        let record = |seq: u64, result: VerifyResult, ts: &str| Record {
+            seq,
+            ts: ts.to_owned(),
+            kind: "evidence.verify".to_owned(),
+            task: None,
+            attempt: None,
+            actor: serde_json::from_value(json!({"kind": "controller"})).expect("actor"),
+            payload: Payload::EvidenceVerify(af_core::record::EvidenceVerify {
+                sha: sha.clone(),
+                tree_hash: "b".repeat(40),
+                result,
+                reason: None,
+                stack_id: None,
+                flaky: false,
+                rerun_seq: None,
+                receipt: None,
+            }),
+            hash: String::new(),
+        };
+        // Eight jobs (seq 1, 3, … 15), each ended by a record that is not
+        // `incomplete`; the earliest sits at job 6, so the listing order of
+        // the directories decides what a first-seen rule would return.
+        let mut records = Vec::new();
+        for job in 0..8u64 {
+            own(&root.join((job * 2 + 1).to_string())).expect("owner file");
+            let ts = if job == 5 {
+                "2026-11-14T00:00:01Z".to_owned()
+            } else {
+                format!("2026-11-14T00:01:{:02}Z", 10 + job)
+            };
+            records.push(record(job * 2 + 1, VerifyResult::Incomplete, &ts));
+            records.push(record(job * 2 + 2, VerifyResult::Green, &ts));
+        }
+        let busy = in_flight(&root, &records, &sha, None);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            busy.get("default").map(String::as_str),
+            Some("2026-11-14T00:00:01Z")
+        );
     }
 }

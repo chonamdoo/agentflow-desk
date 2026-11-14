@@ -587,6 +587,7 @@ staging 층 `attach/detach/add`: **일반**(비면제; bound 자기 run·int ws 
 11. 여러 subject `name@source`의 `--composition`은 지금 parse가 받는 그대로 모든 subject에 걸린다. path 형태는 지금처럼 `--composition`을 받지 않는다. usage 문자열은 지금도 `name@source`의 `--composition`을 적지 않는다(이 변경 범위 밖).
 
 12. 한 묶음은 끝 집합에서 판정한다(순차 `add`와 의도적으로 다른 점). `add x y`는 x의 `requires_skills`가 y일 때 성공할 수 있다 — `add x; add y`는 x 단계에서 y가 없어 실패한다. 같은 묶음에서 x의 폐쇄가 이미 붙이는 y를 직접도 붙여도 V25가 아니다. 단일 subject에는 차이가 없다.
+13. 동작 변화 — 키와 같은 들여쓰기의 블록 목록(`requires:` 아래 들여쓰지 않은 `- a`)을 `af_install::frontmatter`가 읽는다(2026-11-14 검토 F5, W-S8의 frontmatter `requires` 읽기에 필요). 이 파서는 설치 index(`skills/index.json`의 `conflicts`·`description`)와 host export(`skill_export::derive`, W-S6)도 쓰므로 영향이 W-S8 밖에 미친다. 이전에는 그런 SKILL.md가 frontmatter 오류였다(index `conflicts`에 reason `frontmatter`, export는 W-S6으로 거부). 지금은 목록 값으로 읽혀 conflict가 없고 export도 된다(`requires` 키는 허용 목록 밖이라 export에서 벗겨진다). 그 밖의 scalar 규칙은 바꾸지 않았다: `strip_comment`는 따옴표를 인식하지 않는 이전 규칙 그대로다(`description: rock 'n roll # note` → `rock 'n roll`). guard는 `af-install`의 단위 시험 `frontmatter::an_unindented_block_list_is_the_value_of_the_key_above`·`skills::an_unindented_block_list_in_frontmatter_is_no_conflict`·`skill_export::an_unindented_block_list_in_frontmatter_derives`와 `frontmatter::a_comment_ends_a_scalar_even_after_an_unpaired_quote`다.
 
 ### 16.6 다루지 않는 것
 - 여러 subject `attach`·`detach`, 형태가 섞인 명령의 허용(usage로 고정), subject마다의 `--path`·`--node`.

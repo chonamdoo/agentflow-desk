@@ -1542,7 +1542,14 @@ impl<'a> Job<'a> {
                     format!("the edited team.yaml does not read: {e}"),
                 )),
                 Ok(new) => match skill_cmd::target(&new, self.composition.as_deref()) {
-                    Err((why, _)) => self.errors.push(finding("V25", why)),
+                    // `add_from` already said it for the same composition (once,
+                    // whatever the number of subjects; skill-sources §16.4 B4·B8).
+                    Err((why, _)) => {
+                        let f = finding("V25", why);
+                        if !self.errors.contains(&f) {
+                            self.errors.push(f);
+                        }
+                    }
                     Ok(t) => {
                         let before = skill_cmd::full(h, decls, &t, &staged);
                         let after = skill_cmd::full(h, &new, &t, &staged);

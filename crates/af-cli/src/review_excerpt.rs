@@ -11,6 +11,8 @@
 use af_core::record::ObservedFrom;
 use af_core::secret::secret_shaped;
 use af_host::collect::ProviderObservation;
+use af_host::input;
+use af_review::launch;
 use serde_json::{Map, Value, json};
 
 /// A string field's longest kept prefix.
@@ -41,13 +43,21 @@ fn text(value: Option<&Value>, leaked: bool) -> Value {
     }
 }
 
-fn common(host: &str, call_id: &str, obs: &ProviderObservation) -> Map<String, Value> {
+fn common(
+    host: &str,
+    call_id: &str,
+    obs: &ProviderObservation,
+    leaked: bool,
+) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("host".into(), json!(host));
     out.insert("call_id".into(), json!(call_id));
     out.insert("category".into(), json!(obs.category));
     out.insert("observed_from".into(), json!(obs.observed_from));
-    out.insert("request_id".into(), json!(obs.request_id));
+    out.insert(
+        "request_id".into(),
+        text(obs.request_id.as_ref().map(|id| json!(id)).as_ref(), leaked),
+    );
     out
 }
 
@@ -66,7 +76,8 @@ fn seal(mut out: Map<String, Value>, message_key: &str) -> Vec<u8> {
 pub fn claude(call_id: &str, stdout: &[u8], obs: &ProviderObservation, leaked: bool) -> Vec<u8> {
     let event = stdout
         .split(|b| *b == b'\n')
-        .filter_map(|line| serde_json::from_slice::<Map<String, Value>>(line).ok())
+        // The classifier's own parser (a truncated emoji escape is repaired).
+        .filter_map(input::parse_object)
         .rfind(|map| match obs.observed_from {
             ObservedFrom::Result => map.get("type") == Some(&json!("result")),
             ObservedFrom::ApiRetry => {
@@ -76,7 +87,7 @@ pub fn claude(call_id: &str, stdout: &[u8], obs: &ProviderObservation, leaked: b
             _ => false,
         })
         .unwrap_or_default();
-    let mut out = common("claude", call_id, obs);
+    let mut out = common("claude", call_id, obs, leaked);
     out.insert("subtype".into(), text(event.get("subtype"), false));
     out.insert(
         "is_error".into(),
@@ -104,34 +115,137 @@ pub fn claude(call_id: &str, stdout: &[u8], obs: &ProviderObservation, leaked: b
     seal(out, "message_excerpt")
 }
 
-/// A Codex reviewer's excerpt: the stderr line the outage signature matched
-/// (the order of `launch::codex_outage`), and its class.
+/// A Codex reviewer's excerpt: the stderr line the outage was decided from
+/// and its class (`launch::codex_outage_line`, the classifier's own rule).
 pub fn codex(call_id: &str, stderr: &[u8], obs: &ProviderObservation, leaked: bool) -> Vec<u8> {
-    let text_all = String::from_utf8_lossy(stderr);
-    let find = |needle: &str, digit: bool| {
-        text_all.lines().find(|line| {
-            let lower = line.to_ascii_lowercase();
-            match lower.split_once(needle) {
-                Some((_, rest)) if digit => rest.starts_with(|c: char| c.is_ascii_digit()),
-                Some(_) => true,
-                None => false,
-            }
-        })
-    };
-    let (class, line) = if let Some(line) = find("unexpected status ", true) {
-        (Some("unexpected_status"), Some(line))
-    } else if let Some(line) = find("too many requests", false) {
-        (Some("too_many_requests"), Some(line))
-    } else if let Some(line) = find("overloaded", false) {
-        (Some("overloaded"), Some(line))
-    } else {
-        (None, None)
-    };
-    let mut out = common("codex", call_id, obs);
-    out.insert("line_class".into(), json!(class));
+    let decided = launch::codex_outage_line(stderr);
+    let mut out = common("codex", call_id, obs, leaked);
+    out.insert(
+        "line_class".into(),
+        json!(decided.as_ref().map(|o| o.class)),
+    );
     out.insert(
         "line_excerpt".into(),
-        text(line.map(|l| json!(l)).as_ref(), leaked),
+        text(decided.as_ref().map(|o| json!(o.line)).as_ref(), leaked),
     );
     seal(out, "line_excerpt")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use af_core::taxonomy::ProviderCategory;
+
+    fn obs(
+        category: ProviderCategory,
+        observed_from: ObservedFrom,
+        request_id: Option<&str>,
+    ) -> ProviderObservation {
+        ProviderObservation {
+            category,
+            retry_after_s: None,
+            request_id: request_id.map(str::to_owned),
+            observed_from,
+        }
+    }
+
+    fn read(bytes: &[u8]) -> Value {
+        serde_json::from_slice(bytes).unwrap()
+    }
+
+    /// F3: the excerpt names the line the classifier decided from, not the
+    /// first `unexpected status` line (`launch::codex_outage` reads a status
+    /// that is not 429 or 5xx as no decision and goes on to `too many requests`).
+    #[test]
+    fn a_codex_excerpt_keeps_the_line_the_category_was_decided_from() {
+        let stderr =
+            b"ERROR: unexpected status 400 Bad Request\nrate: Too Many Requests, slow down\n";
+        let category = launch::codex_outage(stderr).unwrap().0;
+        assert_eq!(category, ProviderCategory::RateLimit);
+        let out = read(&codex(
+            "c1",
+            stderr,
+            &obs(category, ObservedFrom::Stderr, None),
+            false,
+        ));
+        assert_eq!(out["line_class"], "too_many_requests");
+        assert_eq!(out["line_excerpt"], "rate: Too Many Requests, slow down");
+        let status = b"noise\nERROR: unexpected status 503 Service Unavailable\n";
+        let out = read(&codex(
+            "c1",
+            status,
+            &obs(ProviderCategory::ServerError, ObservedFrom::Stderr, None),
+            false,
+        ));
+        assert_eq!(out["line_class"], "unexpected_status");
+        assert_eq!(
+            out["line_excerpt"],
+            "ERROR: unexpected status 503 Service Unavailable"
+        );
+    }
+
+    /// F4: a result line the classifier reads (a truncated emoji escape is
+    /// repaired by `input::parse_object`) is the line the excerpt reads.
+    #[test]
+    fn a_claude_excerpt_reads_a_line_with_a_lone_surrogate_like_the_classifier() {
+        let stdout =
+            br#"{"type":"result","subtype":"success","is_error":true,"result":"cut \ud83d"}"#;
+        let out = read(&claude(
+            "c1",
+            stdout,
+            &obs(ProviderCategory::Unknown, ObservedFrom::Result, None),
+            false,
+        ));
+        assert_eq!(out["subtype"], "success");
+        assert_eq!(out["is_error"], true);
+        assert!(out["message_excerpt"].is_string(), "{out}");
+    }
+
+    /// F8: `request_id` is a free string like the others (§35 18).
+    #[test]
+    fn a_secret_shaped_request_id_is_redacted_and_an_absent_one_stays_null() {
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let stdout = br#"{"type":"result","subtype":"success","is_error":true,"result":"x"}"#;
+        let out = read(&claude(
+            "c1",
+            stdout,
+            &obs(
+                ProviderCategory::Unknown,
+                ObservedFrom::Result,
+                Some(secret),
+            ),
+            false,
+        ));
+        assert_eq!(out["request_id"], REDACTED);
+        let out = read(&claude(
+            "c1",
+            stdout,
+            &obs(
+                ProviderCategory::Unknown,
+                ObservedFrom::Result,
+                Some("req_011CS"),
+            ),
+            false,
+        ));
+        assert_eq!(out["request_id"], "req_011CS");
+        let out = read(&claude(
+            "c1",
+            stdout,
+            &obs(ProviderCategory::Unknown, ObservedFrom::Result, None),
+            false,
+        ));
+        assert!(out["request_id"].is_null());
+        // A leaked call keeps no request id either.
+        let out = read(&claude(
+            "c1",
+            stdout,
+            &obs(
+                ProviderCategory::Unknown,
+                ObservedFrom::Result,
+                Some("req_011CS"),
+            ),
+            true,
+        ));
+        assert!(out["request_id"].is_null());
+    }
 }

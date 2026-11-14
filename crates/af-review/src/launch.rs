@@ -238,26 +238,63 @@ pub fn unauthenticated(provider: &str, stdout: &[u8], stderr: &[u8]) -> bool {
         .any(|s| out.contains(s) || err.contains(s))
 }
 
+/// The stderr line a Codex outage was decided from, and the signature that
+/// matched it (§35 14, 18): the evidence the classification excerpt keeps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutageLine {
+    pub category: af_core::taxonomy::ProviderCategory,
+    /// `unexpected_status` | `too_many_requests` | `overloaded`.
+    pub class: &'static str,
+    pub line: String,
+}
+
+/// The line of `text` holding byte `at` (CR of a CRLF cut).
+fn line_at(text: &str, at: usize) -> &str {
+    let from = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let to = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    text[from..to].trim_end_matches('\r')
+}
+
+/// The one decision rule of a Codex outage on stderr: the first `unexpected
+/// status <n>` whose number parses decides when it is 429 or 5xx; any other
+/// number goes on to `too many requests`, then `overloaded`. Both
+/// [`codex_outage`] and the excerpt read it, so the line kept is the line the
+/// category came from.
+pub fn codex_outage_line(stderr: &[u8]) -> Option<OutageLine> {
+    use af_core::taxonomy::ProviderCategory as C;
+    let text = String::from_utf8_lossy(stderr);
+    // ASCII lowercase keeps every byte offset.
+    let lower = text.to_ascii_lowercase();
+    const STATUS: &str = "unexpected status ";
+    let status = lower.match_indices(STATUS).find_map(|(at, _)| {
+        let rest = &lower[at + STATUS.len()..];
+        let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
+        code.parse::<u16>().ok().map(|n| (at, n))
+    });
+    let (category, class, at) = match status {
+        Some((at, 429)) => (C::RateLimit, "unexpected_status", at),
+        Some((at, 500..=599)) => (C::ServerError, "unexpected_status", at),
+        _ => match (lower.find("too many requests"), lower.find("overloaded")) {
+            (Some(at), _) => (C::RateLimit, "too_many_requests", at),
+            (None, Some(at)) => (C::Overloaded, "overloaded", at),
+            (None, None) => return None,
+        },
+    };
+    Some(OutageLine {
+        category,
+        class,
+        line: line_at(&text, at).to_owned(),
+    })
+}
+
 /// A Codex reviewer outage read from its stderr (§35 14): `(category,
 /// retry_after_s)`. The caller asks only when the call did not end cleanly
 /// and gave no verdict, after the auth signatures (`review_auth`) — a clean
 /// call's stderr (the usage lines) is never read here. The signatures are
 /// `[추정]`; anything else stays an `unavailable` verdict.
 pub fn codex_outage(stderr: &[u8]) -> Option<(af_core::taxonomy::ProviderCategory, Option<u64>)> {
-    use af_core::taxonomy::ProviderCategory as C;
-    let text = String::from_utf8_lossy(stderr);
-    let lower = text.to_ascii_lowercase();
-    let status = lower.split("unexpected status ").skip(1).find_map(|rest| {
-        let code: String = rest.chars().take_while(char::is_ascii_digit).collect();
-        code.parse::<u16>().ok()
-    });
-    let category = match status {
-        Some(429) => C::RateLimit,
-        Some(500..=599) => C::ServerError,
-        _ if lower.contains("too many requests") => C::RateLimit,
-        _ if lower.contains("overloaded") => C::Overloaded,
-        _ => return None,
-    };
+    let category = codex_outage_line(stderr)?.category;
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     let retry_after = lower.split("try again in ").skip(1).find_map(|rest| {
         let n: String = rest.chars().take_while(char::is_ascii_digit).collect();
         let tail = &rest[n.len()..];
@@ -325,6 +362,49 @@ mod tests {
             codex_outage(b"ERROR: unexpected status 400 Bad Request"),
             None
         );
+    }
+
+    #[test]
+    fn the_outage_line_is_the_line_the_category_was_decided_from() {
+        use af_core::taxonomy::ProviderCategory as C;
+        let at = |stderr: &[u8]| codex_outage_line(stderr).map(|o| (o.category, o.class, o.line));
+        let to_s = |s: &str| s.to_owned();
+        // A 400 decides nothing: the later `too many requests` line does.
+        assert_eq!(
+            at(b"ERROR: unexpected status 400 Bad Request\r\nslow: Too Many Requests\n"),
+            Some((
+                C::RateLimit,
+                "too_many_requests",
+                to_s("slow: Too Many Requests")
+            ))
+        );
+        // The first status that parses decides, with its own line.
+        assert_eq!(
+            at(b"x\nunexpected status abc\nERROR: unexpected status 503 Service Unavailable\nunexpected status 429\n"),
+            Some((
+                C::ServerError,
+                "unexpected_status",
+                to_s("ERROR: unexpected status 503 Service Unavailable")
+            ))
+        );
+        // A deciding status wins over a later `too many requests`.
+        assert_eq!(
+            at(b"unexpected status 500\nToo Many Requests\n"),
+            Some((
+                C::ServerError,
+                "unexpected_status",
+                to_s("unexpected status 500")
+            ))
+        );
+        assert_eq!(
+            at(b"the model is Overloaded now"),
+            Some((
+                C::Overloaded,
+                "overloaded",
+                to_s("the model is Overloaded now")
+            ))
+        );
+        assert_eq!(at(b"unexpected status 400\ntokens used\n"), None);
     }
 
     #[test]
