@@ -2750,9 +2750,9 @@ smoke 예산($50, §17) 안에서 실제 host로 잰 사실과 그 처분이다.
 **원인**: verify 시작자는 `evidence.verify{result: incomplete}`를 붙이고 job 디렉터리(`ctl/owner` = `pid:start`)를 소유한 채 lock을 놓고 lock 밖에서 verify를 돌린다. 동시에 들어온 `af continue`는 `in_flight`가 그 stack을 busy로 보아 건너뛰고 아무것도 붙이지 않는다 — 올바른 동작이지만 표시가 없다.
 
 **계약**
-1. **조건**: Decision이 `verify{sha, stacks}`이고, `stacks`의 **모든** stack이 같은 `sha`의 `incomplete` pre-record를 가진 job 디렉터리의 **살아 있는 owner**(`still_running(pid, start)`)에 속할 때만. 일부 stack만 busy이면 나머지를 이 호출이 시작하므로 표시하지 않는다.
+1. **조건**: Decision이 `verify{sha, stacks}`이고, `stacks`의 **모든** stack이 같은 `sha`의 `incomplete` pre-record를 가진 job 디렉터리의 **살아 있는 owner**(`still_running(pid, start)`이고 그 pid가 이 호출 자신의 프로세스가 아닌 것 — verify 시작자 자신은 "다른 프로세스"가 아니다)에 속할 때만. 일부 stack만 busy이면 나머지를 이 호출이 시작하므로 표시하지 않는다.
 2. **표시**: `status_json.reason`은 `"verify_running"`이고 `status_json.detail`은 한 줄 문장이다 — 짧은 sha(12자), stack id 목록, 그 `evidence.verify{incomplete}` 기록의 ts부터 지금까지의 경과 초(여러 stack이면 가장 오래된 것), 그리고 "run은 멈추지 않았다. 세션을 끝내지 말고 `next_command`를 다시 실행하라(호출 사이에 30–60초 기다려라)". `af continue`와 `af status`가 같은 `status_json`을 쓰므로 둘 다 같다.
-3. **불변**: 이 표시는 Decision, 원장(새 record kind 없음, busy 호출은 아무것도 붙이지 않는다), 종료 코드, `RENDER_FORMAT`, render 바이트를 바꾸지 않는다. `observed`·`appended`도 그대로다. 표시는 읽기 전용 투영이며 파일 시스템 owner 확인 외에 아무것도 쓰지 않는다.
+3. **불변**: 이 표시는 Decision, 원장(새 record kind 없음 — 표시 자체는 아무것도 붙이지 않는다. verify 시작 직후의 첫 busy 호출은 기존대로 `evidence.integrity`를 한 번 붙일 수 있고, 반복되는 busy 호출은 아무것도 붙이지 않는다), 종료 코드, `RENDER_FORMAT`, render 바이트를 바꾸지 않는다. `observed`·`appended`는 표시가 바꾸지 않는다. 표시는 읽기 전용 투영이며 파일 시스템 owner 확인 외에 아무것도 쓰지 않는다.
 4. **owner가 죽은 경우**(stale)는 지금과 똑같다 — `reason`·`detail`은 `null`이고 다음 `continue`가 그 stack을 다시 시작한다.
 5. **stop-gate**: Decision이 `verify`이고 위 조건이 참이면 pending verify 문구 대신 "verify가 돌고 있다(경과 초) — 세션을 끝내지 말고 기다렸다가 `af continue`를 다시 부르라"를 낸다. 차단 횟수 규칙(stop 체인당 한 번)과 `StopBlock`/`StopNote` 구분은 그대로다.
 
