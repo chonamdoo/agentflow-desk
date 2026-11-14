@@ -1089,3 +1089,189 @@ fn every_ordering_of_a_spec_revision_during_a_two_task_fan_out_keeps_the_invaria
         "(orderings, states, orderings with a confirmation, resume_closed states probed)"
     );
 }
+
+/// A branch worker's `provider.error` (proposal parallel-fanout §10.5): the generation it ends is closed by its
+/// own record — `task.failed{cause}` for a consuming category (that branch retries), `task.unknown{provider_error}`
+/// for any other (abort-only) — and the run never reads it as the run-level `provider_unavailable`, which no
+/// branch event could ever clear.
+mod provider_errors {
+    use super::*;
+
+    fn error(w: &mut World, task: &str, n: u64, category: &str) {
+        w.push(
+            "provider.error",
+            json!({"call_id": format!("call-{task}-{n}"), "kind": "worker", "category": category,
+                   "retry_after_s": null, "request_id": null, "observed_from": "result",
+                   "observed_at": "2026-11-14T00:00:00Z"}),
+            Some(task),
+            Some(n),
+        );
+    }
+
+    /// The original supervisor's quiescent stop of a worker that exited 1.
+    fn stop_exit_1(w: &mut World, task: &str, n: u64) {
+        let (_, invocation, _) = w.allocation(task, n).unwrap();
+        w.push(
+            "managed.stopped",
+            json!({"generation": n, "invocation": invocation, "attempt": n, "quiescent": true,
+                   "exit_code": 1, "signal": null, "interrupted": false, "timed_out": false,
+                   "escaped": false, "output_truncated": false, "spawn_errno": null}),
+            Some(task),
+            Some(n),
+        );
+    }
+
+    /// Everything the controller does for a branch until it needs a launch's outcome: entries, reservations and
+    /// the launch itself (a worker that is still running).
+    fn launch_next(w: &mut World, task: &str) {
+        for _ in 0..20 {
+            let step = w.state.next_step();
+            match step.effect {
+                Effect::Enter {
+                    task,
+                    invocation,
+                    path,
+                    kind,
+                    cause,
+                    inputs,
+                } => w.push(
+                    "node.entered",
+                    json!({"invocation": invocation, "path": path, "kind": kind, "scope": "task",
+                           "task": task, "cause": cause, "inputs": inputs}),
+                    Some(&task),
+                    None,
+                ),
+                Effect::Reserve {
+                    task,
+                    attempt,
+                    cause,
+                    ..
+                } => w.push(
+                    "attempt.reserved",
+                    json!({"task": task, "attempt": attempt,
+                           "nonce": format!("n-{task}-{attempt}"), "cause": cause}),
+                    Some(&task),
+                    Some(attempt),
+                ),
+                _ => break,
+            }
+        }
+        let (invocation, n) = w
+            .state
+            .instance_spawn(task)
+            .unwrap_or_else(|| w.fail(&format!("{task} waits for no launch")));
+        w.push(
+            "managed.allocated",
+            json!({"generation": n, "invocation": invocation, "attempt": n,
+                   "path": format!("/g/{task}-{n}"), "base_oid": "s1",
+                   "task_ref": format!("refs/heads/af/r/{task}-a{n}/head"),
+                   "expected_integration": "s1", "manifest_digest": "m"}),
+            Some(task),
+            Some(n),
+        );
+    }
+
+    /// `t2` ends well and is collected, so only `t1`'s fate decides the run.
+    fn world_with_t2_published() -> World {
+        let mut w = World::start();
+        w.stop("t2", 1);
+        w.collect("t2", 1);
+        w.drive();
+        w
+    }
+
+    fn recovery_class(w: &World) -> Option<crate::recovery::Class> {
+        crate::recovery::of_decision(w.rows(), &w.state.decide()).map(|(class, _)| class)
+    }
+
+    #[test]
+    fn a_non_consuming_worker_error_is_no_run_level_provider_unavailable() {
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.drive();
+        assert!(
+            !matches!(
+                w.state.decide(),
+                Decision::Blocked(Blocked::ProviderUnavailable { .. })
+            ),
+            "a branch's error is its own: {:?}",
+            w.state.decide()
+        );
+    }
+
+    #[test]
+    fn a_non_consuming_worker_error_closes_its_generation_as_task_unknown_and_the_run_is_abort_only() {
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        w.drive();
+        assert_eq!(w.state.decide(), Decision::Blocked(Blocked::UnknownUnresolved));
+        assert_eq!(
+            recovery_class(&w),
+            Some(crate::recovery::Class::AbortOnly),
+            "no continue can launch that branch again"
+        );
+        // It consumed nothing: the branch got no new attempt.
+        assert_eq!(w.state.next_attempt("t1"), 2);
+        assert!(w.state.instance_spawn("t1").is_none());
+    }
+
+    #[test]
+    fn a_consuming_worker_error_failed_task_retries_that_branch_with_a_new_attempt() {
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "context_limit");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.failed",
+            json!({"cause": "context_limit"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert_eq!(w.state.decide(), Decision::Spawn);
+        launch_next(&mut w, "t1");
+        assert_eq!(w.allocation("t1", 2).map(|a| a.0 > 0), Some(true));
+        // The failed attempt counts against max_attempts (2): a second failure retries once more, a third is the cap.
+        error(&mut w, "t1", 2, "max_output_tokens");
+        stop_exit_1(&mut w, "t1", 2);
+        w.push(
+            "task.failed",
+            json!({"cause": "max_output_tokens"}),
+            Some("t1"),
+            Some(2),
+        );
+        launch_next(&mut w, "t1");
+        error(&mut w, "t1", 3, "invalid_output");
+        stop_exit_1(&mut w, "t1", 3);
+        w.push(
+            "task.failed",
+            json!({"cause": "invalid_output"}),
+            Some("t1"),
+            Some(3),
+        );
+        assert_eq!(w.state.decide(), Decision::Blocked(Blocked::AttemptCap));
+    }
+
+    #[test]
+    fn a_reviewer_error_in_a_fan_out_run_is_still_provider_unavailable() {
+        let mut w = world_with_t2_published();
+        w.push(
+            "provider.error",
+            json!({"call_id": "call-rev", "kind": "reviewer", "category": "overloaded",
+                   "retry_after_s": null, "request_id": null, "observed_from": "result",
+                   "observed_at": "2026-11-14T00:00:00Z"}),
+            None,
+            None,
+        );
+        assert!(matches!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::ProviderUnavailable { .. })
+        ));
+    }
+}

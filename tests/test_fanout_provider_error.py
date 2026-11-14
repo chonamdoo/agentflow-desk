@@ -1,0 +1,189 @@
+"""`parallel@1`: a branch worker's `provider.error` closes its generation (proposal
+`docs/design/proposals/parallel-fanout.md` §10.5, 2026-11-14).
+
+Before: a worker result with a provider error made the branch collection return Unknown *without a record* — no
+`task.failed`, so the branch stayed running forever; the run said ``blocked(provider_unavailable)`` with a
+``[continue]`` that could never launch anything (the error counter only clears on a new attempt, and there was none).
+Now, after the original supervisor's quiescent stop receipt and the controller's own signal/timeout cause:
+
+- a consuming category (G-P1: ``context_limit``·``max_output_tokens``·``invalid_output``) is
+  ``task.failed{cause: <category>}`` and the branch retries with a new attempt (counted against ``max_attempts``);
+- any other category is ``task.unknown{reason: provider_error}`` — that generation only, nothing published, no new
+  attempt, ``blocked(unknown_unresolved)`` with the abort-only recovery (an automatic provider retry of a worker is
+  a separate design);
+- the attempt is never a candidate, even when the worker exited 0 with a valid handoff.
+
+The worker is a *claude* fixture (``af run-tasks --provider claude``): only the Claude adapter observes
+``provider.error`` from a worker's stdout. It prints the host's structured error result line and exits. No model
+is called. Read here: the ledger, ``continue``/``status``/``run-tasks`` reports. Nothing here imports the
+implementation.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import install_helpers as ih
+import start_helpers as sh
+import verify_helpers as vh
+
+import test_parallel as tp
+
+# The Claude host's error result line (structured fields only, design §5 provider.error rule (i)).
+ERROR = '''
+def error(kind):
+    print(json.dumps({"type": "result", "subtype": "success", "is_error": True, "error": kind}), flush=True)
+'''
+
+
+def setup(af_bin: Path, tmp_path: Path, worker: str):
+    pins = tmp_path / "fixture-bin"
+    pins.mkdir(parents=True, exist_ok=True)
+    for name in ("codex", "claude"):
+        pin = pins / name
+        pin.write_text(tp.COMBINED)
+        pin.chmod(0o755)
+    files = {"worker.py": tp.WORKER + ERROR + worker, "gate.py": tp.GATE_OK, **tp.BASE_FILES}
+    rp = sh.setup(af_bin, tmp_path, files=files,
+                  install_args=("--toolchain", f"codex={pins / 'codex'}", "--toolchain", f"claude={pins / 'claude'}"))
+    sh.write(rp.leader / ".agent-flow" / "profiles" / f"{vh.PROFILE}.yaml",
+             vh.profile_yaml([vh.gate("test", ["python3", "gate.py"])]))
+    body, _ = sh.ok_start(rp, "--managed", "--profile", vh.PROFILE, "--model", "worker=claude:claude-sonnet-5-5",
+                          "--spec", str(sh.spec_file(rp, tp.SPEC)), composition="parallel@1")
+    sh.commit_spec(rp, sh.ws_of(body))
+    first = sh.cont(rp, body["run"])
+    assert first.returncode == 0, first.stdout + first.stderr
+    tp.to_spawn(rp, body)
+    return rp, body
+
+
+def launch(rp, body, task: str) -> subprocess.Popen:
+    return subprocess.Popen([str(rp.binary), "run-tasks", "--run", body["run"], "--provider", "claude", "--task", task],
+                            cwd=rp.leader, env=ih.env(rp.home, {"GIT_DIR": str(rp.common), "GIT_WORK_TREE": str(rp.leader)}),
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+
+
+def run_branch(rp, body, task: str) -> int:
+    return tp.done_with(launch(rp, body, task))[0]
+
+
+def run_both(rp, body) -> None:
+    """Both first branches launched together (a branch that is Unknown holds every later launch)."""
+    first, second = launch(rp, body, "t1"), launch(rp, body, "t2")
+    tp.done_with(first)
+    assert tp.done_with(second)[0] == 0
+
+
+def causes(rp, body, kind: str, task: str) -> list[tuple[int, dict]]:
+    return [(r["attempt"], r["payload"]) for r in tp.of_task(rp, body, kind, task)]
+
+
+def fail_t1_once(kind: str, tail: str = "raise SystemExit(1)") -> str:
+    """t1's first attempt reports `kind` and ends as `tail`; every other attempt and t2 work normally."""
+    return f'''
+if TASK == "t1" and ATTEMPT == 1:
+    own()
+    finish()
+    error({kind!r})
+    {tail}
+own()
+finish()
+'''
+
+
+def test_a_consuming_error_fails_the_branch_which_retries_and_the_run_reaches_done(af_bin: Path, tmp_path: Path):
+    rp, body = setup(af_bin, tmp_path, fail_t1_once("context_limit"))
+    run_both(rp, body)
+    assert tp.of_task(rp, body, "provider.error", "t1"), "the worker's error is observed"
+    assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": "context_limit"})]
+    assert not tp.of_task(rp, body, "task.published", "t1")
+    assert not tp.of_task(rp, body, "task.unknown", "t1")
+    resumed = sh.cont(rp, body["run"])
+    assert tp.decision(resumed) == {"decision": "spawn"}, resumed.stdout + resumed.stderr
+    reserved = [(r["payload"]["attempt"], r["payload"]["cause"]) for r in tp.of_task(rp, body, "attempt.reserved", "t1")]
+    assert reserved == [(1, "initial"), (2, "retry")], "a consuming error is a counted retry"
+    assert run_branch(rp, body, "t1") == 0
+    finished = sh.cont(rp, body["run"])
+    assert tp.decision(finished) == {"decision": "done"}, finished.stdout + finished.stderr
+    tp.evidenced_only_from_receipts(rp, body)
+
+
+def test_a_consuming_error_with_a_valid_handoff_and_exit_0_is_never_a_candidate(af_bin: Path, tmp_path: Path):
+    rp, body = setup(af_bin, tmp_path, fail_t1_once("max_output_tokens", tail="raise SystemExit(0)"))
+    run_both(rp, body)
+    assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": "max_output_tokens"})]
+    assert not tp.of_task(rp, body, "task.published", "t1"), "a worker that reported a provider error publishes nothing"
+    assert not tp.of_task(rp, body, "managed.collected", "t1")
+
+
+def test_a_non_consuming_error_is_task_unknown_provider_error_abort_only_and_consumes_nothing(af_bin: Path, tmp_path: Path):
+    rp, body = setup(af_bin, tmp_path, fail_t1_once("overloaded"))
+    run_both(rp, body)
+    errors = tp.of_task(rp, body, "provider.error", "t1")
+    assert [e["payload"]["category"] for e in errors] == ["overloaded"]
+    stopped = [r["payload"] for r in tp.of_task(rp, body, "managed.stopped", "t1")]
+    assert len(stopped) == 1 and stopped[0]["quiescent"], stopped
+    assert causes(rp, body, "task.unknown", "t1") == [(1, {"reason": "provider_error"})]
+    assert not tp.of_task(rp, body, "task.failed", "t1") and not tp.of_task(rp, body, "task.published", "t1")
+    resumed = sh.cont(rp, body["run"])
+    row = tp.status_row(rp, body)
+    assert row["decision"] == {"decision": "blocked", "reason": "unknown_unresolved"}, (row["decision"], resumed.stdout)
+    assert row["recovery"]["class"] == "abort_only", row["recovery"]
+    # Nothing could ever launch t1 again, and nothing consumed an attempt: abort is the only exit.
+    assert [r["payload"]["attempt"] for r in tp.of_task(rp, body, "attempt.reserved", "t1")] == [1]
+    assert len(tp.of_task(rp, body, "worker.started", "t1")) == 1
+    again = sh.af(rp, "run-tasks", "--run", body["run"], "--provider", "claude", "--task", "t1")
+    assert again.returncode == 2
+    assert len(tp.of_task(rp, body, "worker.started", "t1")) == 1
+
+
+def test_a_non_consuming_error_with_exit_0_and_a_valid_handoff_is_never_a_candidate(af_bin: Path, tmp_path: Path):
+    rp, body = setup(af_bin, tmp_path, fail_t1_once("rate_limit", tail="raise SystemExit(0)"))
+    run_both(rp, body)
+    assert causes(rp, body, "task.unknown", "t1") == [(1, {"reason": "provider_error"})]
+    assert not tp.of_task(rp, body, "task.published", "t1") and not tp.of_task(rp, body, "managed.collected", "t1")
+
+
+def test_a_consuming_category_outranks_a_non_consuming_one_of_the_same_attempt(af_bin: Path, tmp_path: Path):
+    worker = '''
+if TASK == "t1" and ATTEMPT == 1:
+    error("overloaded")
+    error("context_limit")
+    raise SystemExit(1)
+own()
+finish()
+'''
+    rp, body = setup(af_bin, tmp_path, worker)
+    run_both(rp, body)
+    assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": "context_limit"})]
+    assert not tp.of_task(rp, body, "task.unknown", "t1")
+
+
+def test_a_signal_the_controller_sees_outranks_a_provider_error(af_bin: Path, tmp_path: Path):
+    worker = '''
+if TASK == "t1" and ATTEMPT == 1:
+    error("overloaded")
+    import signal
+    os.kill(os.getpid(), signal.SIGKILL)
+own()
+finish()
+'''
+    rp, body = setup(af_bin, tmp_path, worker)
+    run_both(rp, body)
+    assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": "signal"})]
+    assert not tp.of_task(rp, body, "task.unknown", "t1")
+
+
+def test_collecting_a_closed_branch_again_records_nothing_more(af_bin: Path, tmp_path: Path):
+    rp, body = setup(af_bin, tmp_path, fail_t1_once("overloaded"))
+    run_both(rp, body)
+    before = len(tp.records(rp, body))
+    for _ in range(2):
+        sh.af(rp, "run-tasks", "--collect", "--run", body["run"], "--task", "t1")
+        sh.cont(rp, body["run"])
+    closing = [r for r in tp.records(rp, body) if r["type"] in ("task.unknown", "task.failed") and r.get("task") == "t1"]
+    assert len(closing) == 1, closing
+    assert json.dumps(closing[0]["payload"]) == json.dumps({"reason": "provider_error"})
+    assert len(tp.records(rp, body, "managed.allocated")) <= 2 and before > 0
