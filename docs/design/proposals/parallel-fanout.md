@@ -354,3 +354,19 @@ fake provider(정해진 commit을 만드는 스크립트 worker)와 fixture revi
   - `cargo fmt --check`, `cargo clippy -D warnings`(af-core·af-cli·af-boundary, all targets) 깨끗. 단위 시험 af-core 86·af-boundary 27·af-cli 71 통과.
   - pytest 전체(`8bf640a`): 기준 집합에서 빠진 것은 `test_session_render`의 live-state 1개(구현이 detail에 pending을 넣어 생김)뿐이었고 `a976cdf`가 고쳤다(그 파일 23개 통과). 실패 3개는 기준과 같은 환경 사유.
   - 미검증: `a976cdf` 바이너리로 한 pytest 전체 1회와 af-cli 쪽 깨는 변형(pytest guard)은 이 기록 시점에 끝나지 않았다. 실제 모델 host 세션, Mac, 한 fan-out 안의 연이은 두 수정, supervisor가 취소 뒤 죽는 경우(e2e), 전수 열거의 orchestrate·R-b.
+
+### 10.5 가지 worker의 provider 오류 닫기 (2026-11-14, 코드보다 먼저 커밋)
+
+**문제**: 가지 worker의 결과에 `provider.error{kind: worker}`가 있으면 `collect_branch`가 시간 초과·종료 원인 검사보다 먼저 아무 기록 없이 Unknown을 냈다. 그래서 `task.failed`가 없고, `instance_work`는 quiescent 정지 + 미해결이라 그 가지를 영구히 Running으로 읽었다. 비소비 범주(`rate_limit`·`overloaded` 등)는 run 수준 provider 오류 슬롯이 `blocked(provider_unavailable)`를 내서 상태가 `[continue]`로 표시되지만, 새 attempt가 없어 슬롯이 풀리지 않고 `continue`의 수거·`instance_spawn`이 모두 거부한다. 실제로 남는 것은 abort뿐이다. 소비 범주(G-P1: `context_limit`·`max_output_tokens`·`invalid_output`)도 같은 지점에서 `task.failed`가 남지 않았다.
+
+**규칙** (사용자 결정, 2026-11-14):
+- `collect_branch` 순서: 원래 supervisor의 정지 증명(quiescent·boot epoch·namespace) → `signal`·`timeout`(제어기가 죽인 것이 provider 오류보다 우선) → `provider.error{worker}` → 0 아닌 종료(`crash`) → handoff. `provider.error`가 있는 attempt는 exit 0이어도 handoff를 읽지 않고 후보도 만들지 않는다.
+- 소비 범주(G-P1): `task.failed{cause: context_limit|max_output_tokens|invalid_output}` → 그 가지가 새 attempt·generation으로 재시도하고 `max_attempts`(`attempt_cap`)에 센다. 한 attempt에 소비 범주 오류가 있으면 비소비 오류가 함께 있어도 소비가 우선한다.
+- 비소비 범주: `task.unknown{reason: provider_error}`로 그 generation만 닫는다(attempt 비소비, 새 generation 없음, 산출물 미독). `instance_work`는 이를 `blocked(unknown_unresolved)`(abort-only)로 읽는다. 원인(범주)은 같은 attempt의 `provider.error` 레코드에 남는다.
+- fold의 provider 오류 슬롯(run 수준 `provider_unavailable`)은 fan_out 그래프의 worker·task 슬롯을 세지 않는다. 가지의 provider 오류는 가지 자신의 기록(`task.failed`·`task.unknown`)으로 판정한다. fan_out 없는 그래프의 슬롯(단일 managed·reviewer·planner)은 그대로다.
+- `task.unknown.reason`에 `provider_error`를 더한다(닫힌 enum 확장, 기존 원장은 그대로 읽힌다). recovery의 가지 해소(`task.unknown`이 generation을 닫는다)는 이미 있다.
+- 단일 managed 경로(task 1·child 1)는 바뀌지 않는다(provider 오류 → 그대로 Unknown, abort-only).
+
+**넘긴 것(별도 설계, 안 2)**: 비소비 worker 오류의 자동 재시도(`attempt.reserved{cause: provider_retry}`, `provider_retry.max`·backoff, 슬롯 attempt 이동)는 단일 managed 경로와 가지에 공통으로 한 번에 설계한다. 지금 worker용 provider 재spawn은 코드에 없다(reviewer만 있다). 그때까지 비소비 worker 오류는 abort-only이고 상태 표시가 그것을 거짓 `[continue]` 없이 말해야 한다.
+
+**guard 계획**: af-core 단위(소비→`task.failed` 뒤 새 attempt, `max_attempts` 소진 시 `attempt_cap`; 비소비→`task.unknown` + `unknown_unresolved`·abort-only 분류·`provider_unavailable` 아님; fan_out 밖 슬롯 불변), af-cli e2e(`claude` fixture worker가 error result를 출력: 소비·비소비·timeout 우선·exit 0 + error의 후보 없음·`continue` 수거 멱등). 기존 원장 replay 불변은 이 저장소 시험의 fixture·golden 전체로 확인한다.
