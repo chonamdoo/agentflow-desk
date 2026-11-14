@@ -3836,6 +3836,55 @@ mod tests {
         }
     }
 
+    fn worker_error(call_id: &str) -> Map<String, Value> {
+        let mut r = rec(
+            "provider.error",
+            json!({"call_id": call_id, "kind": "worker", "category": "rate_limit",
+                   "observed_from": "result", "observed_at": "t"}),
+        );
+        r.insert("task".into(), json!("t1"));
+        r.insert("attempt".into(), json!(1));
+        r
+    }
+
+    fn worker_exited(cause: &str) -> Map<String, Value> {
+        let mut r = rec(
+            "worker.exited",
+            json!({"exit_code": 0, "cause": cause, "compactions": 0,
+                   "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}),
+        );
+        r.insert("task".into(), json!("t1"));
+        r.insert("attempt".into(), json!(1));
+        r
+    }
+
+    #[test]
+    fn only_a_completed_worker_exit_resets_the_provider_error_counter() {
+        // `completed` is a success observation of the failed call's slot
+        // (§4.2, G-P1); any other cause (`unknown`, what a worker that exited
+        // non-zero records) leaves the error standing. A worker the time limit
+        // stopped that then exits 0 is recorded `completed` today — a known
+        // defect, docs/design/proposals/orchestrate-mode.md §8 (a).
+        let decision = |extra: Vec<Map<String, Value>>| next(&ledger(extra), RUN);
+        let unavailable = |extra: Vec<Map<String, Value>>| {
+            matches!(
+                decision(extra),
+                Decision::Blocked(Blocked::ProviderUnavailable { .. })
+            )
+        };
+        assert!(unavailable(vec![worker_error("c1")]));
+        assert!(unavailable(vec![
+            worker_error("c1"),
+            worker_exited("unknown")
+        ]));
+        // The counter is reset: the Decision is the one of the ledger with no
+        // provider error at all.
+        assert_eq!(
+            decision(vec![worker_error("c1"), worker_exited("completed")]),
+            decision(vec![])
+        );
+    }
+
     fn tf_tree(sha: &str) -> Map<String, Value> {
         rec(
             "evidence.tree",
