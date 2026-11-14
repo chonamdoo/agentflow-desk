@@ -1173,6 +1173,10 @@ pub enum UnknownReason {
     OwnerDead,
     LivenessUnavailable,
     Cancelled,
+    /// A fan_out branch worker's non-consuming `provider.error` (proposal
+    /// parallel-fanout §10.5): that generation only is closed, nothing is
+    /// published, no attempt is consumed; the run is abort-only.
+    ProviderError,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

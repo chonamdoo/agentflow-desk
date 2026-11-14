@@ -44,7 +44,7 @@ use crate::ledger::{Read, ReadError, Record, read};
 use crate::policy::{Limits, Policy};
 use crate::record::{
     AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, Payload, ReviewVerdict, Seq,
-    SpecCheckResult, SpecItem, VerifierKind, VerifyResult,
+    SpecCheckResult, SpecItem, UnknownReason, VerifierKind, VerifyResult,
 };
 use crate::stacks::affected;
 use crate::taxonomy::{PlanRejectedReason, ProviderCategory, ProviderKind, WorkerExitCause};
@@ -658,7 +658,19 @@ impl State {
         if let Some(slot) = self
             .slots
             .iter()
-            .filter(|((invocation, _, _), s)| *invocation == active && s.errors > 0)
+            // A fan_out branch's worker error is the branch's own: its
+            // generation is closed by `task.failed` / `task.unknown`
+            // (proposal parallel-fanout §10.5), and no run-level retry could
+            // clear this slot — it only clears on a new attempt's success.
+            .filter(|((invocation, kind, task), s)| {
+                *invocation == active
+                    && s.errors > 0
+                    && !(fans_out
+                        && *kind == ProviderKind::Worker
+                        && task
+                            .as_ref()
+                            .is_some_and(|t| self.instances.contains_key(t)))
+            })
             .map(|(_, s)| s)
             .max_by_key(|s| s.last_seq)
         {
@@ -3080,6 +3092,13 @@ impl State {
         ) {
             return Inst::Blocked(Blocked::UnknownUnresolved);
         }
+        // A worker's non-consuming provider error closed this generation
+        // alone (proposal parallel-fanout §10.5): no retry, no new attempt.
+        if mine().any(|r| {
+            matches!(&r.payload, Payload::TaskUnknown(u) if u.reason == UnknownReason::ProviderError)
+        }) {
+            return Inst::Blocked(Blocked::UnknownUnresolved);
+        }
         if !mine().any(|r| matches!(r.payload, Payload::ManagedAllocated(_))) {
             return Inst::Spawn;
         }
@@ -3578,6 +3597,40 @@ impl State {
                 }
             })
             .collect()
+    }
+
+    /// The branches whose latest generation a worker's non-consuming provider
+    /// error closed as Unknown (proposal parallel-fanout §10.5), in `task_id`
+    /// order: `(task, attempt, the first error's category)`.
+    pub fn provider_closed(&self) -> Vec<(String, u64, ProviderCategory)> {
+        let mut out: BTreeMap<String, (u64, ProviderCategory)> = BTreeMap::new();
+        for r in &self.records {
+            let (Payload::TaskUnknown(u), Some(task), Some(attempt)) =
+                (&r.payload, r.task.as_ref(), r.attempt)
+            else {
+                continue;
+            };
+            if u.reason != UnknownReason::ProviderError
+                || self.latest_attempt.get(task).is_some_and(|l| *l > attempt)
+            {
+                continue;
+            }
+            let category = self.records.iter().find_map(|e| match &e.payload {
+                Payload::ProviderError(p)
+                    if p.kind == ProviderKind::Worker
+                        && e.task.as_ref() == Some(task)
+                        && e.attempt == Some(attempt) =>
+                {
+                    Some(p.category)
+                }
+                _ => None,
+            });
+            out.insert(
+                task.clone(),
+                (attempt, category.unwrap_or(ProviderCategory::Unknown)),
+            );
+        }
+        out.into_iter().map(|(t, (a, c))| (t, a, c)).collect()
     }
 
     /// Whether the active invocation is a `fan_out`.

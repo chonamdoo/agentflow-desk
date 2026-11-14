@@ -1201,7 +1201,8 @@ mod provider_errors {
     }
 
     #[test]
-    fn a_non_consuming_worker_error_closes_its_generation_as_task_unknown_and_the_run_is_abort_only() {
+    fn a_non_consuming_worker_error_closes_its_generation_as_task_unknown_and_the_run_is_abort_only()
+     {
         let mut w = world_with_t2_published();
         error(&mut w, "t1", 1, "overloaded");
         stop_exit_1(&mut w, "t1", 1);
@@ -1212,7 +1213,10 @@ mod provider_errors {
             Some(1),
         );
         w.drive();
-        assert_eq!(w.state.decide(), Decision::Blocked(Blocked::UnknownUnresolved));
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
         assert_eq!(
             recovery_class(&w),
             Some(crate::recovery::Class::AbortOnly),
@@ -1221,6 +1225,38 @@ mod provider_errors {
         // It consumed nothing: the branch got no new attempt.
         assert_eq!(w.state.next_attempt("t1"), 2);
         assert!(w.state.instance_spawn("t1").is_none());
+    }
+
+    #[test]
+    fn a_branch_closed_by_a_provider_error_holds_back_every_new_launch_of_the_run() {
+        // t2 failed and waits for its retry's launch; t1's generation was closed unknown: the run cannot finish,
+        // so no more work is launched for it (the same hold as any other Unknown branch, §3.3).
+        let mut w = World::start();
+        stop_exit_1(&mut w, "t2", 1);
+        w.push(
+            "task.failed",
+            json!({"cause": "crash"}),
+            Some("t2"),
+            Some(1),
+        );
+        error(&mut w, "t1", 1, "rate_limit");
+        stop_exit_1(&mut w, "t1", 1);
+        assert_eq!(
+            w.state.decide(),
+            Decision::Spawn,
+            "before t1 is closed t2's retry can launch"
+        );
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert!(w.state.instance_spawn("t2").is_none());
     }
 
     #[test]

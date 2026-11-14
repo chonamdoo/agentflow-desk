@@ -370,7 +370,28 @@ pub(crate) fn decision_own_detail(
         // INV-4: a branch rotation the fan-out defers until a worker launched
         // before the run's last revision has stopped.
         (Blocked::UnknownUnresolved, _) => {
-            let deferred = af_core::next::fold(records).deferred_rotations();
+            let state = af_core::next::fold(records);
+            let closed = state.provider_closed();
+            if !closed.is_empty() {
+                let words: Vec<String> = closed
+                    .iter()
+                    .map(|(task, attempt, category)| {
+                        let category = serde_json::to_value(category)
+                            .ok()
+                            .and_then(|v| v.as_str().map(str::to_owned))
+                            .unwrap_or_default();
+                        format!(
+                            "branch {task}: its worker's provider error ({category}) closed attempt {attempt} as unknown"
+                        )
+                    })
+                    .collect();
+                return Some(format!(
+                    "{} — nothing is published or retried for it (an automatic provider retry of a worker is not built): \
+                     abort the run",
+                    words.join("; ")
+                ));
+            }
+            let deferred = state.deferred_rotations();
             if deferred.is_empty() {
                 return None;
             }

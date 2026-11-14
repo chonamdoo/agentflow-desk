@@ -174,7 +174,17 @@ pub fn managed_unknown(records: &[Record]) -> bool {
                 matches!(&s.payload, Payload::AttemptCancelled(c)
                     if Some(c.task.as_str()) == r.task.as_deref() && c.attempt == a.attempt)
             });
-            !resolved && (!quiescent || cancelled)
+            // A generation closed by a worker's non-consuming provider error
+            // (proposal parallel-fanout §10.5) stays Unknown while it is the
+            // task's latest attempt: no launch of that branch is left.
+            let provider_unknown = records.iter().filter(mine).any(|s| {
+                matches!(&s.payload, Payload::TaskUnknown(u)
+                    if u.reason == crate::record::UnknownReason::ProviderError)
+            }) && !records.iter().any(|s| {
+                s.task == r.task
+                    && matches!(&s.payload, Payload::AttemptReserved(n) if n.attempt > a.attempt)
+            });
+            (!resolved && (!quiescent || cancelled)) || provider_unknown
         });
     }
     let pending = records

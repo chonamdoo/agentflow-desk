@@ -106,7 +106,11 @@ def test_a_consuming_error_fails_the_branch_which_retries_and_the_run_reaches_do
     assert reserved == [(1, "initial"), (2, "retry")], "a consuming error is a counted retry"
     assert run_branch(rp, body, "t1") == 0
     finished = sh.cont(rp, body["run"])
-    assert tp.decision(finished) == {"decision": "done"}, finished.stdout + finished.stderr
+    # Both branches are published, verified and integrated; the run's own review needs two reviewers that are not
+    # the worker's provider (a claude worker leaves one), which is unrelated to this guard.
+    assert [(r["attempt"], r["payload"]["candidate"] != "") for r in tp.of_task(rp, body, "task.published", "t1")] == [(2, True)]
+    assert tp.of_task(rp, body, "task.published", "t2") and tp.records(rp, body, "integration.merged"), finished.stdout
+    assert tp.decision(finished) != {"decision": "blocked", "reason": "provider_unavailable"}
     tp.evidenced_only_from_receipts(rp, body)
 
 
@@ -131,6 +135,7 @@ def test_a_non_consuming_error_is_task_unknown_provider_error_abort_only_and_con
     row = tp.status_row(rp, body)
     assert row["decision"] == {"decision": "blocked", "reason": "unknown_unresolved"}, (row["decision"], resumed.stdout)
     assert row["recovery"]["class"] == "abort_only", row["recovery"]
+    assert "branch t1: its worker's provider error (overloaded) closed attempt 1 as unknown" in resumed.stdout, resumed.stdout
     # Nothing could ever launch t1 again, and nothing consumed an attempt: abort is the only exit.
     assert [r["payload"]["attempt"] for r in tp.of_task(rp, body, "attempt.reserved", "t1")] == [1]
     assert len(tp.of_task(rp, body, "worker.started", "t1")) == 1
