@@ -169,10 +169,16 @@ pub fn block(dir: &RunDir, run: &str, ws: &str, records: &[Record]) -> String {
     }
     // R11: a SPEC delta the user has not confirmed holds the run's exit even
     // while the node still renders (the decision is not a wait yet).
-    let closed_named = matches!(decision, Decision::Blocked(_))
-        && !af_core::next::fold(records).provider_closed().is_empty();
+    let closed_named =
+        matches!(decision, Decision::Blocked(_)) && !state.provider_closed().is_empty();
+    let carried = matches!(
+        decision,
+        Decision::Wait {
+            on: af_core::WaitOn::SpecDeltaPending
+        } | Decision::Blocked(af_core::Blocked::ApprovalUnavailable)
+    );
     let pending = crate::project::pending_detail(ws, records)
-        .filter(|_| !own_detail_carries_pending(detail.is_some(), closed_named));
+        .filter(|_| !own_detail_carries_pending(detail.is_some(), closed_named, carried));
     if let Some(pending) = &pending {
         out.push_str(&format!(
             "pending: {}\n",
@@ -203,14 +209,15 @@ pub fn block(dir: &RunDir, run: &str, ws: &str, records: &[Record]) -> String {
     out
 }
 
-/// Whether the Decision's own detail already carries the pending SPEC delta
-/// (a wait on it, `approval_unavailable`: their detail is the delta's recorder
-/// command), so the `pending:` line is not shown twice. A detail that only
-/// names a branch a provider error closed (proposal parallel-fanout §10.5)
-/// does not carry it: the delta and the user's confirmation stay on their own
-/// line.
-fn own_detail_carries_pending(has_detail: bool, closed_named: bool) -> bool {
-    has_detail && !closed_named
+/// Whether the Decision's own detail already carries the pending SPEC delta,
+/// so the `pending:` line is not shown twice. A detail that only names a
+/// branch a provider error closed (proposal parallel-fanout §10.5) does not
+/// carry it: the delta and the user's confirmation keep their own line. The
+/// Decisions whose own detail is the delta's recorder command (`carried`: a
+/// wait on it, `approval_unavailable`) carry it with or without that
+/// sentence.
+fn own_detail_carries_pending(has_detail: bool, closed_named: bool, carried: bool) -> bool {
+    has_detail && (!closed_named || carried)
 }
 
 /// The pending SPEC delta as `<kind> <spec_id>` only (design §32.x
@@ -293,12 +300,20 @@ mod pending_line_tests {
 
     #[test]
     fn a_detail_hides_the_pending_line_unless_it_only_names_a_closed_branch() {
-        // A detail of the Decision's own (a wait on the delta, a block with its advice) stands for the pending line.
-        assert!(own_detail_carries_pending(true, false));
+        // A detail of the Decision's own (a block with its advice) stands for the pending line, as it always did.
+        assert!(own_detail_carries_pending(true, false, false));
         // No detail: the pending line is shown.
-        assert!(!own_detail_carries_pending(false, false));
-        // A closed branch named beside the block: the pending SPEC delta keeps its own line and verb.
-        assert!(!own_detail_carries_pending(true, true));
-        assert!(!own_detail_carries_pending(false, true));
+        assert!(!own_detail_carries_pending(false, false, false));
+        // A closed branch named beside another block: the pending SPEC delta keeps its own line and verb.
+        assert!(!own_detail_carries_pending(true, true, false));
+        assert!(!own_detail_carries_pending(false, true, false));
+    }
+
+    #[test]
+    fn a_decision_whose_detail_is_the_deltas_command_still_carries_it_beside_a_closed_branch() {
+        // `approval_unavailable` (a CI run): its own detail already names the recorder command; the closed branch
+        // is added to it, and the pending line is not printed a second time.
+        assert!(own_detail_carries_pending(true, true, true));
+        assert!(own_detail_carries_pending(true, false, true));
     }
 }

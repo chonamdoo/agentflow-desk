@@ -257,25 +257,18 @@ pub(crate) fn decision_own_detail(
         return base;
     }
     // A branch a worker's provider error closed Unknown is named beside
-    // whatever block the run shows (proposal parallel-fanout §10.5): the
-    // recovery class agrees with it (`af_core::recovery::of_decision`).
+    // whatever block the run shows (proposal parallel-fanout §10.5); the
+    // block keeps its own recovery class and exits.
     let closed = af_core::next::fold(records).provider_closed();
-    let abort_only = matches!(
-        af_core::recovery::of_decision(records, decision),
-        Some((af_core::recovery::Class::AbortOnly, _))
-    );
-    with_closed(base, &closed, abort_only)
+    with_closed(base, &closed)
 }
 
-/// `base` (the block's own detail) with the closed branches named. Abort-only:
-/// the closed branches lead and say abort is the one exit, the block's own
-/// advice follows as what also stands. Otherwise (the block offers an approval
-/// or an override): its advice leads, and the closed branches follow with the
-/// ways to release them.
+/// `base` (the block's own detail) with the closed branches named after it.
+/// The block keeps its own class and exits; the closed branch only adds what
+/// will stop the run at `unknown_unresolved` unless a revision releases it.
 fn with_closed(
     base: Option<String>,
     closed: &[(String, u64, af_core::taxonomy::ProviderCategory)],
-    abort_only: bool,
 ) -> Option<String> {
     if closed.is_empty() {
         return base;
@@ -292,20 +285,13 @@ fn with_closed(
             )
         })
         .collect();
-    let words = words.join("; ");
-    Some(match (base, abort_only) {
-        (None, true) => format!(
-            "{words} — nothing is published or retried for it (an automatic provider retry of a worker is not built): abort the run, unless a confirmed SPEC revision gives the branch a new attempt"
-        ),
-        (Some(base), true) => format!(
-            "{words} — nothing is published or retried for it (an automatic provider retry of a worker is not built): abort the run, unless a confirmed SPEC revision gives the branch a new attempt; the block's own advice also stands: {base}"
-        ),
-        (None, false) => format!(
-            "{words} — nothing is published or retried for it; a revision that leaves the task out or gives it a new attempt releases it, otherwise abort the run"
-        ),
-        (Some(base), false) => format!(
-            "{base}; also {words} — nothing is published or retried for it; a revision that leaves the task out or gives it a new attempt releases it, otherwise abort the run"
-        ),
+    let closed = format!(
+        "{} — nothing is published or retried for it (an automatic provider retry of a worker is not built); unless a SPEC or plan revision gives it a new attempt (or drops it), the run ends at unknown_unresolved, where abort is the only exit",
+        words.join("; ")
+    );
+    Some(match base {
+        Some(base) => format!("{base}; also {closed}"),
+        None => closed,
     })
 }
 
@@ -688,53 +674,35 @@ mod closed_tests {
 
     #[test]
     fn nothing_closed_leaves_the_detail_as_it_was() {
-        assert_eq!(with_closed(None, &[], true), None);
-        assert_eq!(with_closed(Some("x".into()), &[], false), Some("x".into()));
+        assert_eq!(with_closed(None, &[]), None);
+        assert_eq!(with_closed(Some("x".into()), &[]), Some("x".into()));
     }
 
     #[test]
-    fn an_abort_only_run_leads_with_the_closed_branch_and_abort_then_the_blocks_own_advice() {
-        let alone = with_closed(None, &closed(), true).unwrap();
+    fn a_closed_branch_alone_says_what_releases_it_and_where_the_run_ends() {
+        let alone = with_closed(None, &closed()).unwrap();
         assert!(
             alone.starts_with(
                 "branch t1: its worker's provider error (overloaded) closed attempt 1 as unknown"
-            ) && alone.ends_with(
-                "abort the run, unless a confirmed SPEC revision gives the branch a new attempt"
-            ) && !alone.contains("cannot finish"),
+            ) && alone
+                .contains("unless a SPEC or plan revision gives it a new attempt (or drops it)")
+                && alone
+                    .ends_with("the run ends at unknown_unresolved, where abort is the only exit"),
             "{alone}"
-        );
-        let both = with_closed(
-            Some("run `af continue` to reserve the new attempt".into()),
-            &closed(),
-            true,
-        )
-        .unwrap();
-        let (lead, rest) = both.split_once("abort the run, unless").unwrap();
-        assert!(lead.starts_with("branch t1:"), "{both}");
-        assert!(
-            rest.contains("the block's own advice also stands: run `af continue` to reserve"),
-            "{both}"
         );
     }
 
     #[test]
-    fn a_block_that_offers_an_approval_leads_and_the_closed_branch_names_how_it_is_released() {
+    fn the_blocks_own_advice_leads_and_is_never_replaced() {
         let both = with_closed(
             Some("approve it with `af continue --approve T`".into()),
             &closed(),
-            false,
         )
         .unwrap();
         assert!(
             both.starts_with("approve it with `af continue --approve T`; also branch t1:"),
             "{both}"
         );
-        assert!(
-            both.contains(
-                "a revision that leaves the task out or gives it a new attempt releases it"
-            ),
-            "{both}"
-        );
-        assert!(!both.contains("the run cannot finish"), "{both}");
+        assert!(!both.contains("cannot finish"), "{both}");
     }
 }

@@ -1576,7 +1576,7 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
             .err()
             .unwrap_or_else(|| {
                 fail(format!(
-                    "branch {task} attempt {n}: worker provider error ({category}); closed unknown, generation preserved, nothing published; abort the run, unless a confirmed SPEC revision gives the branch a new attempt"
+                    "branch {task} attempt {n}: worker provider error ({category}); closed unknown, generation preserved, nothing published; unless a SPEC or plan revision gives the branch a new attempt (or drops it), the run ends at unknown_unresolved, where abort is the only exit"
                 ))
             }));
     }

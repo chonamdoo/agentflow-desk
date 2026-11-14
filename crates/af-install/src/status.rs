@@ -368,30 +368,20 @@ fn recovery(
 /// a stop authority nobody proved, or the bounded generation is exhausted (the
 /// single managed path's own state, tagged whatever block the run shows, as
 /// before the fan-out rules); `provider` — a branch a worker's provider error
-/// closed Unknown (its stop is proven). A provider-closed branch is tagged only
-/// when the recovery is abort-only: beside a revision cap with acks left (the
-/// approve exit takes the revision that releases it) the detail is given
-/// without the tag.
+/// closed Unknown (its stop is proven). The class and exits are the shown
+/// block's own; a closed branch is named in the detail, and tagged only when
+/// the recovery is abort-only (`unknown_unresolved`).
 fn managed_unknown_detail(
     unproven: bool,
     provider: bool,
     abort_only: bool,
 ) -> Option<(bool, String)> {
     let unproven_text = "managed stop authority is unproven or the bounded generation is exhausted; abort preserves generation and owner; abort is not stop or cleanup proof";
-    let provider_text = "a branch worker's provider error closed its generation as unknown (that stop is proven; no automatic provider retry of a worker exists)";
+    let provider_text = "a branch worker's provider error closed its generation as unknown (that stop is proven; no automatic provider retry of a worker exists); unless a SPEC or plan revision gives the branch a new attempt (or drops it), the run ends at unknown_unresolved, where abort is the only exit";
     match (unproven, provider) {
         (true, true) => Some((true, format!("{provider_text}; also {unproven_text}"))),
         (true, false) => Some((true, unproven_text.to_owned())),
-        (false, true) if abort_only => Some((
-            true,
-            format!("{provider_text}; abort preserves generation and owner"),
-        )),
-        (false, true) => Some((
-            false,
-            format!(
-                "{provider_text}; a confirmed SPEC revision that gives the branch a new attempt releases it"
-            ),
-        )),
+        (false, true) => Some((abort_only, provider_text.to_owned())),
         (false, false) => None,
     }
 }
@@ -424,26 +414,21 @@ mod managed_unknown_detail_tests {
 
     #[test]
     fn an_unproven_stop_keeps_its_state_beside_any_block_as_the_single_path_always_had() {
-        // The block's own class is not abort-only (a leader drift, say): the single managed path still tags it.
         let (tag, text) = managed_unknown_detail(true, false, false).unwrap();
         assert!(
             tag && text.starts_with("managed stop authority is unproven"),
             "{text}"
         );
-        // With a closed branch as well, both are named and the revision release is not offered over an unproven stop.
-        let (tag, both) = managed_unknown_detail(true, true, false).unwrap();
-        assert!(
-            tag && both.contains("also managed stop authority is unproven")
-                && !both.contains("releases it"),
-            "{both}"
-        );
     }
 
     #[test]
-    fn a_closed_branch_beside_a_revision_cap_is_detailed_without_the_tag() {
+    fn a_closed_branch_beside_another_block_is_detailed_without_the_tag_and_says_what_releases_it()
+    {
         let (tag, text) = managed_unknown_detail(false, true, false).unwrap();
         assert!(
-            !tag && text.contains("confirmed SPEC revision") && text.contains("releases it"),
+            !tag && text.contains(
+                "unless a SPEC or plan revision gives the branch a new attempt (or drops it)"
+            ),
             "{text}"
         );
         assert_eq!(managed_unknown_detail(false, false, true), None);

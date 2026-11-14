@@ -319,10 +319,10 @@ def test_every_consuming_category_fails_the_branch_with_its_own_cause(af_bin: Pa
     assert not tp.of_task(rp, body, "task.unknown", "t1")
 
 
-def test_a_closed_branch_is_named_whatever_block_comes_first_and_the_recovery_agrees(af_bin: Path, tmp_path: Path):
+def test_a_closed_branch_is_named_beside_whatever_block_comes_first_and_that_blocks_recovery_stands(af_bin: Path, tmp_path: Path):
     """A host commit to the integration workspace makes `int_moved` (exits git / continue) the block the run shows.
-    The branch a provider error closed Unknown still keeps the run from ever finishing: the recovery is abort-only
-    and every detail says so, instead of offering only the git / continue way out."""
+    The block keeps its own class and exits (restoring the head and a confirmed revision can still release the closed
+    branch); every detail names the branch a provider error closed Unknown and where the run ends unless it is released."""
     rp, body = setup(af_bin, tmp_path, fail_t1_once("overloaded"))
     run_both(rp, body)
     ws = sh.ws_of(body)
@@ -330,10 +330,11 @@ def test_a_closed_branch_is_named_whatever_block_comes_first_and_the_recovery_ag
     moved = sh.cont(rp, body["run"])
     assert tp.decision(moved) == {"decision": "blocked", "reason": "int_moved"}, moved.stdout + moved.stderr
     row = tp.status_row(rp, body)
-    assert row["recovery"]["class"] == "abort_only" and row["recovery"]["exits"] == ["abort"], row["recovery"]
-    for text in (moved.stdout, json.dumps(row["recovery"])):
-        assert "provider error (overloaded) closed attempt 1 as unknown" in text or "provider error closed its generation" in text, text
+    assert row["recovery"]["class"] == "resume_closed" and row["recovery"]["exits"] == ["git", "continue"], row["recovery"]
+    assert "state" not in row["recovery"], row["recovery"]
+    assert "unless a SPEC or plan revision gives the branch a new attempt (or drops it)" in row["recovery"]["detail"], row["recovery"]
     assert "branch t1: its worker's provider error (overloaded) closed attempt 1 as unknown" in moved.stdout, moved.stdout
+    assert "unless a SPEC or plan revision gives it a new attempt (or drops it)" in moved.stdout, moved.stdout
 
 
 def test_a_response_incomplete_the_provider_itself_reported_is_not_a_crash(af_bin: Path, tmp_path: Path):

@@ -228,22 +228,18 @@ pub fn of_decision(records: &[Record], decision: &Decision) -> Option<(Class, Ve
     let Decision::Blocked(blocked) = decision else {
         return None;
     };
-    if *blocked == Blocked::UnknownUnresolved && managed_unknown_unproven(records) {
+    // `unknown_unresolved` is abort-only when a generation's stop is unproven
+    // or a branch a worker's provider error closed Unknown stops the run
+    // there (proposal parallel-fanout §10.5). Any other block keeps its own
+    // class and exits: they are shown one at a time, and an approval, an
+    // override or a restored head can lead on to a revision that gives the
+    // closed branch a new attempt.
+    if *blocked == Blocked::UnknownUnresolved && managed_unknown(records) {
         return Some((Class::AbortOnly, alloc::vec![Exit::Abort]));
     }
     let acks_left =
         *blocked == Blocked::RevisionCap && crate::next::fold(records).revision_ack_due().is_some();
     let (class, exits) = classify(blocked, acks_left);
-    // A branch a worker's provider error closed Unknown is released by one
-    // thing only: a confirmed revision (a new fan_out invocation gives the
-    // task a new attempt). An approval (`leader_drift_ack`) or an override (a
-    // limit raised) makes no revision, so the run is Unknown again right
-    // after. Whatever block the fan-out shows first, abort is the exit —
-    // except a revision cap with acks left, whose `approve` is the way to
-    // take the revision (proposal parallel-fanout §10.5).
-    if provider_closed(records) && !(*blocked == Blocked::RevisionCap && acks_left) {
-        return Some((Class::AbortOnly, alloc::vec![Exit::Abort]));
-    }
     Some((class, exits.to_vec()))
 }
 

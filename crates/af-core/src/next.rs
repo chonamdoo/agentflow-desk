@@ -3603,44 +3603,86 @@ impl State {
     /// error closed as Unknown (proposal parallel-fanout §10.5), in `task_id`
     /// order: `(task, attempt, the first error's category)`.
     pub fn provider_closed(&self) -> Vec<(String, u64, ProviderCategory)> {
-        // Only the tasks of the plan the active fan_out is bound to: a task
-        // a revision dropped is no longer this run's branch.
-        let Some((_, _, inv, node)) = self.fan_out_active() else {
+        // Judged by the task's current instance of the active fan_out, as
+        // `instance()` finds it (the plan rev its task_base names, the last
+        // instance start, its work node's latest reservation) — never by the
+        // task id alone: a revision that changes the task gives it a new
+        // instance, and the old generation is no longer this fan_out's.
+        let Some((exp, _, inv, node)) = self.fan_out_active() else {
             return Vec::new();
         };
-        let Some((_, tasks)) = self.bound_plan(&inv).filter(|_| node.kind == Kind::FanOut) else {
+        if node.kind != Kind::FanOut {
+            return Vec::new();
+        }
+        let (Some(sub), Some((plan_seq, tasks))) =
+            (exp.subgraph_of(&node.name), self.bound_plan(&inv))
+        else {
             return Vec::new();
         };
-        let mut out: BTreeMap<String, (u64, ProviderCategory)> = BTreeMap::new();
-        for r in &self.records {
-            let (Payload::TaskUnknown(u), Some(task), Some(attempt)) =
-                (&r.payload, r.task.as_ref(), r.attempt)
-            else {
+        let mut out = Vec::new();
+        for task in tasks {
+            let base = self.task_base(plan_seq, &task);
+            let list: Vec<&Invocation> = self
+                .instances
+                .get(&task)
+                .map(|v| v.iter().filter(|i| i.entered > base).collect())
+                .unwrap_or_default();
+            let Some(start) = list.iter().rposition(|i| i.via.is_none()) else {
                 continue;
             };
-            if u.reason != UnknownReason::ProviderError
-                || !tasks.contains(task)
-                || self.latest_attempt.get(task).is_some_and(|l| *l > attempt)
+            let run = &list[start..];
+            let first = run[0];
+            // An integration conflict re-enters this branch for a retry.
+            if self
+                .of_task(&task, first.entered)
+                .any(|r| matches!(r.payload, Payload::IntegrationConflict(_)))
             {
                 continue;
             }
-            let category = self.records.iter().find_map(|e| match &e.payload {
+            let active = run[run.len() - 1];
+            let works = graph::instance_path(&active.path)
+                .and_then(|(_, _, name)| sub.graph.node(name))
+                .is_some_and(|n| n.kind == Kind::AgentStep);
+            if !works {
+                continue;
+            }
+            let Some((reserved, attempt)) =
+                self.of_task(&task, active.entered)
+                    .rev()
+                    .find_map(|r| match &r.payload {
+                        Payload::AttemptReserved(a) => Some((r.seq, a.attempt)),
+                        _ => None,
+                    })
+            else {
+                continue;
+            };
+            let mine = || {
+                self.of_task(&task, reserved)
+                    .filter(move |r| r.attempt == Some(attempt))
+            };
+            let closed = mine().any(|r| {
+                matches!(&r.payload, Payload::TaskUnknown(u) if u.reason == UnknownReason::ProviderError)
+            });
+            let resolved = mine().any(|r| {
+                matches!(
+                    r.payload,
+                    Payload::TaskPublished(_) | Payload::TaskFailed(_)
+                )
+            });
+            if !closed || resolved {
+                continue;
+            }
+            let category = mine().find_map(|e| match &e.payload {
                 Payload::ProviderError(p)
-                    if p.kind == ProviderKind::Worker
-                        && p.provider_reported()
-                        && e.task.as_ref() == Some(task)
-                        && e.attempt == Some(attempt) =>
+                    if p.kind == ProviderKind::Worker && p.provider_reported() =>
                 {
                     Some(p.category)
                 }
                 _ => None,
             });
-            out.insert(
-                task.clone(),
-                (attempt, category.unwrap_or(ProviderCategory::Unknown)),
-            );
+            out.push((task, attempt, category.unwrap_or(ProviderCategory::Unknown)));
         }
-        out.into_iter().map(|(t, (a, c))| (t, a, c)).collect()
+        out
     }
 
     /// Whether the active invocation is a `fan_out`.

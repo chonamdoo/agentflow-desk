@@ -100,6 +100,8 @@ struct World {
     path: Vec<Ev>,
     /// A task the next plan leaves out (a test of a plan that drops a branch).
     dropped: Option<&'static str>,
+    /// A SPEC delta the host edits right after a plan is validated, so the new fan_out's starts are held.
+    hold: bool,
 }
 
 fn controller() -> crate::record::Actor {
@@ -167,6 +169,7 @@ impl World {
             content: BTreeMap::new(),
             path: Vec::new(),
             dropped: None,
+            hold: false,
         };
         w.content.insert("b0".into(), 0);
         w.content.insert("s1".into(), 1);
@@ -599,6 +602,19 @@ impl World {
     fn drive(&mut self) {
         for _ in 0..400 {
             self.cancel_replaced();
+            // The host edits the SPEC again the moment the revision's fan_out is entered: a delta pending holds
+            // every new start of it (proposal parallel-fanout §10.3).
+            if self.hold && self.plans().len() == 2 && self.active_path() == "fan_out" {
+                self.hold = false;
+                let n = self.observations();
+                self.push(
+                    "spec.observed",
+                    json!({"observation_seq": n + 1, "artifact_digest": "A3", "delta_digest": "D3",
+                           "items": [self.delta()], "secret_shaped": false}),
+                    None,
+                    None,
+                );
+            }
             let step = self.state.next_step();
             match step.effect.clone() {
                 Effect::Edge {
@@ -1333,8 +1349,12 @@ mod provider_errors {
     }
 
     #[test]
-    fn whatever_blocks_the_run_a_closed_branch_makes_its_recovery_abort_only() {
-        let mut w = world_with_t2_published();
+    fn a_closed_branch_is_judged_by_its_current_instance_not_by_its_task_id() {
+        // t2 still runs and t1 is closed. A SPEC revision changes t1's definition only (t2 is kept): the new fan_out
+        // gives t1 a new instance (its task_base moves) that has not entered yet — a delta pending after the plan holds
+        // every new start. The old t1 generation is no longer this fan_out's closed branch.
+        let mut w = World::start();
+        w.hold = true;
         error(&mut w, "t1", 1, "overloaded");
         stop_exit_1(&mut w, "t1", 1);
         w.push(
@@ -1343,18 +1363,31 @@ mod provider_errors {
             Some("t1"),
             Some(1),
         );
-        // A different, resume-closed block comes first (a gate that is not there, as the fan-out picks it).
-        let other = Decision::Blocked(Blocked::GateUnavailable);
-        assert_eq!(
-            recovery::of_decision(w.rows(), &other).map(|(class, _)| class),
-            Some(crate::recovery::Class::AbortOnly)
+        assert!(!w.state.provider_closed().is_empty());
+        w.act(Ev::Edit);
+        w.act(Ev::Confirm);
+        w.act(Ev::SpecRecord);
+        w.act(Ev::SpecMove);
+        assert!(
+            w.plans().len() == 2,
+            "the revision's plan is validated: {:?}",
+            w.plans().len()
         );
-        assert!(recovery::managed_unknown(w.rows()));
-        assert!(!recovery::managed_unknown_unproven(w.rows()));
+        assert!(
+            w.rows().iter().all(|r| !(r.task.as_deref() == Some("t1")
+                && matches!(r.payload, Payload::AttemptReserved(ref a) if a.attempt > 1))),
+            "t1's new instance has no attempt yet"
+        );
+        assert_eq!(w.active_path(), "fan_out");
+        assert!(
+            w.state.provider_closed().is_empty(),
+            "decision {:?}",
+            w.state.decide()
+        );
     }
 
     #[test]
-    fn a_closed_branch_makes_every_block_abort_only_but_a_revision_cap_with_acks_left() {
+    fn a_closed_branch_overrides_no_blocks_own_recovery_but_unknown_unresolved_is_abort_only() {
         use crate::recovery::{Class, Exit};
         let mut w = world_with_t2_published();
         error(&mut w, "t1", 1, "overloaded");
@@ -1365,25 +1398,47 @@ mod provider_errors {
             Some("t1"),
             Some(1),
         );
-        // Only a confirmed revision releases a closed branch (a new fan_out invocation, a new attempt). An approval
-        // (`leader_drift_ack`) or an override (a limit raised) makes no revision: the run would be Unknown again.
-        for block in [
-            Blocked::LeaderStatusDrift,
-            Blocked::DecisionCap,
-            Blocked::GateUnavailable,
-            Blocked::IntMoved,
-            Blocked::UnknownUnresolved,
+        // Whatever block the run shows has its own class and exits, as blocks always do one at a time: an approval
+        // of a drift, a raised limit or a restored int HEAD can lead on to a confirmed revision that gives the closed
+        // branch a new attempt. Only `unknown_unresolved` — where the closed branch itself stops the run — is
+        // abort-only.
+        for (block, class, exits) in [
+            (
+                Blocked::LeaderStatusDrift,
+                Class::ResumeClosed,
+                vec![Exit::Approve, Exit::Git],
+            ),
+            (
+                Blocked::DecisionCap,
+                Class::ResumeClosed,
+                vec![Exit::Override, Exit::Continue],
+            ),
+            (
+                Blocked::GateUnavailable,
+                Class::ResumeClosed,
+                vec![Exit::Env, Exit::Continue],
+            ),
+            (
+                Blocked::IntMoved,
+                Class::ResumeClosed,
+                vec![Exit::Git, Exit::Continue],
+            ),
+            (
+                Blocked::UnknownUnresolved,
+                Class::AbortOnly,
+                vec![Exit::Abort],
+            ),
         ] {
             assert_eq!(
                 recovery::of_decision(w.rows(), &Decision::Blocked(block.clone())),
-                Some((Class::AbortOnly, vec![Exit::Abort])),
+                Some((class, exits)),
                 "{block:?}"
             );
         }
     }
 
     #[test]
-    fn a_revision_cap_with_acks_left_keeps_its_approve_exit_beside_a_closed_branch() {
+    fn a_revision_cap_with_acks_left_keeps_its_own_approve_exit_beside_a_closed_branch() {
         use crate::recovery::{Class, Exit};
         // max_revisions 0: the first confirmed SPEC revision is the cap, and the run's acks are left. The ack
         // (`approve`) makes the revision that gives the closed branch a new attempt.
