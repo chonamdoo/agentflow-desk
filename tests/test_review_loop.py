@@ -620,3 +620,17 @@ def test_v27_floor_excludes_capped_sections_and_reports_headroom(af_bin: Path, t
     body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, _spec(24))))
     codes = [b["code"] for b in body["banners"]]
     assert "W-V27" in codes, body["banners"]
+
+
+def test_an_open_blocking_decision_withholds_the_plan_request_until_answered(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §35 5(리뷰 M3) 변이 guard(M-21): plan 노드도 답 없는 blocking 결정이 있으면 plan 요청(`render`)을 내지 않고 `wait(user_decision_pending)`이다 — 답이 기록되어야 plan 요청이 나간다. (`Step::Need` plan 분기를 지우는 변이를 잡는다.)"""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, [lf.run_created(), lf.policy_pinned(decisions=DEC), lf.bundle_pinned(),
+                                   lf.node_entered("i1", "spec", "spec"), lf.spec_baselined(),
+                                   lf.attempt_reserved("t1", 1)])
+    assert run.decision() == {"decision": "render"}  # no decision open: the plan is asked for
+    assert run.edges()[-1]["to_path"] == "plan"  # the render came from the plan node, not the spec node
+    run.add(_opened("d1"))
+    assert run.decision() == USER_PENDING
+    run.add(_answer("d1", _seq(run, "decision.opened")))
+    assert run.decision() == {"decision": "render"}
