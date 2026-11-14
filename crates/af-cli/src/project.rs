@@ -295,10 +295,10 @@ fn with_closed(
     let words = words.join("; ");
     Some(match (base, abort_only) {
         (None, true) => format!(
-            "{words} — nothing is published or retried for it (an automatic provider retry of a worker is not built), so the run cannot finish: abort the run"
+            "{words} — nothing is published or retried for it (an automatic provider retry of a worker is not built): abort the run, unless a confirmed SPEC revision gives the branch a new attempt"
         ),
         (Some(base), true) => format!(
-            "{words} — nothing is published or retried for it (an automatic provider retry of a worker is not built), so the run cannot finish: abort the run; the block's own advice also stands: {base}"
+            "{words} — nothing is published or retried for it (an automatic provider retry of a worker is not built): abort the run, unless a confirmed SPEC revision gives the branch a new attempt; the block's own advice also stands: {base}"
         ),
         (None, false) => format!(
             "{words} — nothing is published or retried for it; a revision that leaves the task out or gives it a new attempt releases it, otherwise abort the run"
@@ -698,7 +698,9 @@ mod closed_tests {
         assert!(
             alone.starts_with(
                 "branch t1: its worker's provider error (overloaded) closed attempt 1 as unknown"
-            ) && alone.ends_with("abort the run"),
+            ) && alone.ends_with(
+                "abort the run, unless a confirmed SPEC revision gives the branch a new attempt"
+            ) && !alone.contains("cannot finish"),
             "{alone}"
         );
         let both = with_closed(
@@ -707,7 +709,7 @@ mod closed_tests {
             true,
         )
         .unwrap();
-        let (lead, rest) = both.split_once("abort the run").unwrap();
+        let (lead, rest) = both.split_once("abort the run, unless").unwrap();
         assert!(lead.starts_with("branch t1:"), "{both}");
         assert!(
             rest.contains("the block's own advice also stands: run `af continue` to reserve"),

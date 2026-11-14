@@ -22,12 +22,15 @@ implementation.
 from __future__ import annotations
 
 import json
+import os
+import signal
 import subprocess
 from pathlib import Path
 
 import pytest
 
 import install_helpers as ih
+import managed_helpers as mh
 import start_helpers as sh
 import verify_helpers as vh
 
@@ -350,3 +353,26 @@ finish()
     assert errors == [("response_incomplete", "result")], errors
     assert causes(rp, body, "task.unknown", "t1") == [(1, {"reason": "provider_error"})]
     assert not tp.of_task(rp, body, "task.failed", "t1")
+
+
+def test_a_single_managed_run_with_an_unproven_stop_beside_a_leader_drift_keeps_its_managed_unknown_state(af_bin: Path, tmp_path: Path):
+    """Not a fan-out run: the single managed path is unchanged. Its generation has no stop receipt (the supervisor
+    died), and a user edit of the leader checkout makes `leader_status_drift` the block the run shows. The recovery
+    keeps that block's own class and exits and still carries the `managed_unknown` state and its stop-authority detail,
+    as it did before the fan-out rules."""
+    rp, body = mh.setup(af_bin, tmp_path, mh.FINISH + '\nPath("ready").write_text(str(os.getpid()))\ntime.sleep(60)\n')
+    process = mh.start(rp, body)
+    checkout = Path(mh.allocated(rp, body)["path"])
+    child = int(mh.wait(lambda: (checkout / "ready").read_text() if (checkout / "ready").exists() else None))
+    process.kill()
+    process.communicate(timeout=10)
+    try:
+        (rp.leader / "worker.py").write_text((rp.leader / "worker.py").read_text() + "# a user edit\n")
+        drifted = sh.af(rp, "continue", "--run", body["run"], cwd=sh.ws_of(body))
+        assert sh.report(drifted)["decision"] == {"decision": "blocked", "reason": "leader_status_drift"}, drifted.stdout
+        row = next(r for r in sh.report(sh.af(rp, "status", "--run", body["run"]))["runs"] if r["run"] == body["run"])
+        assert row["recovery"]["class"] == "resume_closed" and row["recovery"]["exits"] == ["approve", "git"], row["recovery"]
+        assert row["recovery"]["state"] == "managed_unknown", row["recovery"]
+        assert "stop authority is unproven" in row["recovery"]["detail"], row["recovery"]
+    finally:
+        os.kill(child, signal.SIGKILL)

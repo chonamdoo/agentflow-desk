@@ -155,6 +155,11 @@ impl World {
     }
 
     fn start() -> World {
+        World::start_with_revisions(3)
+    }
+
+    /// The run of `start`, with `max_revisions` pinned as given (0: the first confirmed revision is the cap).
+    fn start_with_revisions(max_revisions: u32) -> World {
         let mut w = World {
             state: State::default(),
             seq: 0,
@@ -179,7 +184,7 @@ impl World {
         w.push(
             "policy.pinned",
             json!({"max_attempts": 2, "max_plan_revs": 2, "review_rounds_max": 2, "max_plan_submissions": 5,
-                   "max_revisions": 3, "max_revision_acks": 2, "max_node_invocations": null,
+                   "max_revisions": max_revisions, "max_revision_acks": 2, "max_node_invocations": null,
                    "provider_retry": {"max": 3, "backoff_s": [1]}, "verify": {"rerun_on_fail": 0},
                    "changed_paths_max": 10, "max_parallel": 2}),
             None,
@@ -1349,7 +1354,7 @@ mod provider_errors {
     }
 
     #[test]
-    fn a_block_that_offers_approval_or_override_keeps_its_own_recovery_beside_a_closed_branch() {
+    fn a_closed_branch_makes_every_block_abort_only_but_a_revision_cap_with_acks_left() {
         use crate::recovery::{Class, Exit};
         let mut w = world_with_t2_published();
         error(&mut w, "t1", 1, "overloaded");
@@ -1360,20 +1365,11 @@ mod provider_errors {
             Some("t1"),
             Some(1),
         );
-        // Blocks whose exits offer a user action beyond re-evaluation (approve, override) keep that class and
-        // those exits: a revision the user approves can replace the closed branch's plan, so abort is not the
-        // only word. The re-evaluation-only blocks (continue / env / git) become abort-only.
-        for (block, exits) in [
-            (Blocked::LeaderStatusDrift, vec![Exit::Approve, Exit::Git]),
-            (Blocked::DecisionCap, vec![Exit::Override, Exit::Continue]),
-        ] {
-            assert_eq!(
-                recovery::of_decision(w.rows(), &Decision::Blocked(block.clone())),
-                Some((Class::ResumeClosed, exits)),
-                "{block:?}"
-            );
-        }
+        // Only a confirmed revision releases a closed branch (a new fan_out invocation, a new attempt). An approval
+        // (`leader_drift_ack`) or an override (a limit raised) makes no revision: the run would be Unknown again.
         for block in [
+            Blocked::LeaderStatusDrift,
+            Blocked::DecisionCap,
             Blocked::GateUnavailable,
             Blocked::IntMoved,
             Blocked::UnknownUnresolved,
@@ -1384,6 +1380,34 @@ mod provider_errors {
                 "{block:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_revision_cap_with_acks_left_keeps_its_approve_exit_beside_a_closed_branch() {
+        use crate::recovery::{Class, Exit};
+        // max_revisions 0: the first confirmed SPEC revision is the cap, and the run's acks are left. The ack
+        // (`approve`) makes the revision that gives the closed branch a new attempt.
+        let mut w = World::start_with_revisions(0);
+        w.stop("t2", 1);
+        w.collect("t2", 1);
+        w.drive();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        w.act(Ev::Edit);
+        w.act(Ev::Confirm);
+        assert_eq!(w.state.decide(), Decision::Blocked(Blocked::RevisionCap));
+        assert!(w.state.revision_ack_due().is_some());
+        assert!(recovery::provider_closed(w.rows()));
+        assert_eq!(
+            recovery::of_decision(w.rows(), &w.state.decide()),
+            Some((Class::ResumeClosed, vec![Exit::Approve]))
+        );
     }
 
     #[test]

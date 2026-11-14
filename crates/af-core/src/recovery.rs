@@ -234,18 +234,14 @@ pub fn of_decision(records: &[Record], decision: &Decision) -> Option<(Class, Ve
     let acks_left =
         *blocked == Blocked::RevisionCap && crate::next::fold(records).revision_ack_due().is_some();
     let (class, exits) = classify(blocked, acks_left);
-    // A branch a worker's provider error closed Unknown keeps the run from
-    // ever finishing, whatever block the fan-out shows first: when that
-    // block's own exits only re-evaluate (continue, env, git), the one exit
-    // left is abort. A block that offers the user an approval or an override
-    // keeps its class and exits — a revision the user approves can replace
-    // the closed branch's plan (proposal parallel-fanout §10.5).
-    if provider_closed(records)
-        && class == Class::ResumeClosed
-        && exits
-            .iter()
-            .all(|e| matches!(e, Exit::Continue | Exit::Env | Exit::Git))
-    {
+    // A branch a worker's provider error closed Unknown is released by one
+    // thing only: a confirmed revision (a new fan_out invocation gives the
+    // task a new attempt). An approval (`leader_drift_ack`) or an override (a
+    // limit raised) makes no revision, so the run is Unknown again right
+    // after. Whatever block the fan-out shows first, abort is the exit —
+    // except a revision cap with acks left, whose `approve` is the way to
+    // take the revision (proposal parallel-fanout §10.5).
+    if provider_closed(records) && !(*blocked == Blocked::RevisionCap && acks_left) {
         return Some((Class::AbortOnly, alloc::vec![Exit::Abort]));
     }
     Some((class, exits.to_vec()))
