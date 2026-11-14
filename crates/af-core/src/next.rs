@@ -43,8 +43,8 @@ use crate::graph::{self, BLOCKED, Class, Expanded, Kind};
 use crate::ledger::{Read, ReadError, Record, read};
 use crate::policy::{Limits, Policy};
 use crate::record::{
-    AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, Payload, ReviewVerdict, Seq,
-    SpecCheckResult, SpecItem, UnknownReason, VerifierKind, VerifyResult,
+    AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, ObservedFrom, Payload,
+    ReviewVerdict, Seq, SpecCheckResult, SpecItem, UnknownReason, VerifierKind, VerifyResult,
 };
 use crate::stacks::affected;
 use crate::taxonomy::{PlanRejectedReason, ProviderCategory, ProviderKind, WorkerExitCause};
@@ -3603,6 +3603,14 @@ impl State {
     /// error closed as Unknown (proposal parallel-fanout §10.5), in `task_id`
     /// order: `(task, attempt, the first error's category)`.
     pub fn provider_closed(&self) -> Vec<(String, u64, ProviderCategory)> {
+        // Only the tasks of the plan the active fan_out is bound to: a task
+        // a revision dropped is no longer this run's branch.
+        let Some((_, _, inv, node)) = self.fan_out_active() else {
+            return Vec::new();
+        };
+        let Some((_, tasks)) = self.bound_plan(&inv).filter(|_| node.kind == Kind::FanOut) else {
+            return Vec::new();
+        };
         let mut out: BTreeMap<String, (u64, ProviderCategory)> = BTreeMap::new();
         for r in &self.records {
             let (Payload::TaskUnknown(u), Some(task), Some(attempt)) =
@@ -3611,6 +3619,7 @@ impl State {
                 continue;
             };
             if u.reason != UnknownReason::ProviderError
+                || !tasks.contains(task)
                 || self.latest_attempt.get(task).is_some_and(|l| *l > attempt)
             {
                 continue;
@@ -3618,6 +3627,7 @@ impl State {
             let category = self.records.iter().find_map(|e| match &e.payload {
                 Payload::ProviderError(p)
                     if p.kind == ProviderKind::Worker
+                        && p.observed_from != ObservedFrom::ApiRetry
                         && e.task.as_ref() == Some(task)
                         && e.attempt == Some(attempt) =>
                 {

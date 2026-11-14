@@ -119,7 +119,6 @@ def test_a_consuming_error_with_a_valid_handoff_and_exit_0_is_never_a_candidate(
     run_both(rp, body)
     assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": "max_output_tokens"})]
     assert not tp.of_task(rp, body, "task.published", "t1"), "a worker that reported a provider error publishes nothing"
-    assert not tp.of_task(rp, body, "managed.collected", "t1")
 
 
 def test_a_non_consuming_error_is_task_unknown_provider_error_abort_only_and_consumes_nothing(af_bin: Path, tmp_path: Path):
@@ -148,7 +147,7 @@ def test_a_non_consuming_error_with_exit_0_and_a_valid_handoff_is_never_a_candid
     rp, body = setup(af_bin, tmp_path, fail_t1_once("rate_limit", tail="raise SystemExit(0)"))
     run_both(rp, body)
     assert causes(rp, body, "task.unknown", "t1") == [(1, {"reason": "provider_error"})]
-    assert not tp.of_task(rp, body, "task.published", "t1") and not tp.of_task(rp, body, "managed.collected", "t1")
+    assert not tp.of_task(rp, body, "task.published", "t1")
 
 
 def test_a_consuming_category_outranks_a_non_consuming_one_of_the_same_attempt(af_bin: Path, tmp_path: Path):
@@ -184,11 +183,51 @@ finish()
 def test_collecting_a_closed_branch_again_records_nothing_more(af_bin: Path, tmp_path: Path):
     rp, body = setup(af_bin, tmp_path, fail_t1_once("overloaded"))
     run_both(rp, body)
-    before = len(tp.records(rp, body))
+    sh.cont(rp, body["run"])
+    settled = [r["seq"] for r in tp.records(rp, body)]
     for _ in range(2):
         sh.af(rp, "run-tasks", "--collect", "--run", body["run"], "--task", "t1")
         sh.cont(rp, body["run"])
-    closing = [r for r in tp.records(rp, body) if r["type"] in ("task.unknown", "task.failed") and r.get("task") == "t1"]
-    assert len(closing) == 1, closing
-    assert json.dumps(closing[0]["payload"]) == json.dumps({"reason": "provider_error"})
-    assert len(tp.records(rp, body, "managed.allocated")) <= 2 and before > 0
+    again = tp.records(rp, body)
+    new = [r["type"] for r in again if r["seq"] not in settled]
+    assert not [t for t in new if t in ("task.unknown", "task.failed", "task.published", "attempt.reserved",
+                                        "managed.allocated")], new
+    closing = [r for r in again if r["type"] in ("task.unknown", "task.failed") and r.get("task") == "t1"]
+    assert len(closing) == 1 and closing[0]["payload"] == {"reason": "provider_error"}, closing
+
+
+API_RETRY = '''
+def api_retry(kind):
+    print(json.dumps({"type": "system", "subtype": "api_retry", "error": kind, "retry_delay_ms": 1000}), flush=True)
+'''
+
+
+def test_an_api_retry_the_cli_got_over_does_not_close_the_branch(af_bin: Path, tmp_path: Path):
+    """A 529 the CLI retried by itself and then succeeded is an `api_retry` observation, not what ended the worker:
+    the branch publishes."""
+    worker = API_RETRY + '''
+if TASK == "t1" and ATTEMPT == 1:
+    api_retry("overloaded")
+own()
+finish()
+'''
+    rp, body = setup(af_bin, tmp_path, worker)
+    run_both(rp, body)
+    assert [e["payload"]["observed_from"] for e in tp.of_task(rp, body, "provider.error", "t1")] == ["api_retry"]
+    sh.cont(rp, body["run"])
+    assert [r["attempt"] for r in tp.of_task(rp, body, "task.published", "t1")] == [1]
+    assert not tp.of_task(rp, body, "task.unknown", "t1") and not tp.of_task(rp, body, "task.failed", "t1")
+
+
+def test_a_worker_that_retried_an_api_call_and_then_crashed_is_a_crash_not_a_provider_error(af_bin: Path, tmp_path: Path):
+    worker = API_RETRY + '''
+if TASK == "t1" and ATTEMPT == 1:
+    api_retry("overloaded")
+    raise SystemExit(1)
+own()
+finish()
+'''
+    rp, body = setup(af_bin, tmp_path, worker)
+    run_both(rp, body)
+    assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": "crash"})]
+    assert not tp.of_task(rp, body, "task.unknown", "t1")

@@ -152,6 +152,7 @@ pub fn managed_unknown(records: &[Record]) -> bool {
             .any(|n| n.kind == crate::graph::Kind::FanOut)
     });
     if fans_out {
+        let provider_closed = crate::next::fold(records).provider_closed();
         return records.iter().any(|r| {
             let Payload::ManagedAllocated(a) = &r.payload else {
                 return false;
@@ -177,13 +178,9 @@ pub fn managed_unknown(records: &[Record]) -> bool {
             // A generation closed by a worker's non-consuming provider error
             // (proposal parallel-fanout §10.5) stays Unknown while it is the
             // task's latest attempt: no launch of that branch is left.
-            let provider_unknown = records.iter().filter(mine).any(|s| {
-                matches!(&s.payload, Payload::TaskUnknown(u)
-                    if u.reason == crate::record::UnknownReason::ProviderError)
-            }) && !records.iter().any(|s| {
-                s.task == r.task
-                    && matches!(&s.payload, Payload::AttemptReserved(n) if n.attempt > a.attempt)
-            });
+            let provider_unknown = provider_closed
+                .iter()
+                .any(|(task, attempt, _)| Some(task) == r.task.as_ref() && *attempt == a.attempt);
             (!resolved && (!quiescent || cancelled)) || provider_unknown
         });
     }

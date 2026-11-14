@@ -1260,6 +1260,82 @@ mod provider_errors {
     }
 
     #[test]
+    fn a_closed_branch_is_released_by_a_later_attempt_of_its_task() {
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert_eq!(
+            w.state
+                .provider_closed()
+                .iter()
+                .map(|(t, n, _)| (t.as_str(), *n))
+                .collect::<Vec<_>>(),
+            vec![("t1", 1)]
+        );
+        // A later attempt of the task (a revision gave it a new instance) ends the Unknown.
+        w.push(
+            "attempt.reserved",
+            json!({"task": "t1", "attempt": 2, "nonce": "n-t1-2", "cause": "initial"}),
+            Some("t1"),
+            Some(2),
+        );
+        assert!(w.state.provider_closed().is_empty());
+        assert_ne!(
+            recovery_class(&w),
+            Some(crate::recovery::Class::AbortOnly),
+            "the new attempt is a launch to come"
+        );
+    }
+
+    #[test]
+    fn an_api_retry_is_not_what_ended_the_worker() {
+        let mut w = world_with_t2_published();
+        w.push(
+            "provider.error",
+            json!({"call_id": "call-t1-1", "kind": "worker", "category": "overloaded",
+                   "retry_after_s": null, "request_id": null, "observed_from": "api_retry",
+                   "observed_at": "2026-11-14T00:00:00Z"}),
+            Some("t1"),
+            Some(1),
+        );
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        // The category of a closed branch is the one that ended it: here there is none, so `unknown`.
+        assert_eq!(
+            w.state.provider_closed(),
+            vec![("t1".to_owned(), 1, ProviderCategory::Unknown)]
+        );
+    }
+
+    #[test]
+    fn a_non_worker_error_naming_a_task_is_still_provider_unavailable() {
+        let mut w = world_with_t2_published();
+        w.push(
+            "provider.error",
+            json!({"call_id": "call-rev-t1", "kind": "reviewer", "category": "overloaded",
+                   "retry_after_s": null, "request_id": null, "observed_from": "result",
+                   "observed_at": "2026-11-14T00:00:00Z"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert!(matches!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::ProviderUnavailable { .. })
+        ));
+    }
+
+    #[test]
     fn a_consuming_worker_error_failed_task_retries_that_branch_with_a_new_attempt() {
         let mut w = world_with_t2_published();
         error(&mut w, "t1", 1, "context_limit");

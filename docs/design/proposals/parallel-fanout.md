@@ -366,6 +366,10 @@ fake provider(정해진 commit을 만드는 스크립트 worker)와 fixture revi
 - fold의 provider 오류 슬롯(run 수준 `provider_unavailable`)은 fan_out 그래프의 worker·task 슬롯을 세지 않는다. 가지의 provider 오류는 가지 자신의 기록(`task.failed`·`task.unknown`)으로 판정한다. fan_out 없는 그래프의 슬롯(단일 managed·reviewer·planner)은 그대로다.
 - `task.unknown.reason`에 `provider_error`를 더한다(닫힌 enum 확장, 기존 원장은 그대로 읽힌다). recovery의 가지 해소(`task.unknown`이 generation을 닫는다)는 이미 있다.
 - 단일 managed 경로(task 1·child 1)는 바뀌지 않는다(provider 오류 → 그대로 Unknown, abort-only).
+- 판정에 쓰는 오류는 worker를 끝낸 것(`observed_from ∈ {result, exit_code, transcript}`)뿐이다. CLI가 스스로 재시도해 성공한 호출의 `api_retry` 관측은 worker를 끝낸 것이 아니므로 판정에 넣지 않는다(exit 0이면 handoff로, 0 아닌 종료면 `crash`로 간다). 닫힌 가지의 범주 표시도 같다.
+- 닫힌 가지가 abort-only인 것은 그 task의 최신 attempt이고 현재 plan에 속한 동안이다(`State::provider_closed`: recovery·status detail·`instance_work`가 같은 원장 판정을 쓴다). 개정으로 그 task가 새 attempt를 받으면 풀린다.
+- **replay**: 이 변경은 kit 버전 안에서 "같은 원장 → 같은 Decision"을 한 경우에서 바꾼다 — fan_out 그래프에서 가지 worker의 비소비 provider 오류가 있고 아직 닫히지 않은 옛 원장(이 저장소의 시험·golden에는 없다)은 `blocked(provider_unavailable)` 대신 `unknown_unresolved`/`spawn`을 낸다. 거짓 `[continue]`를 없애는 방향의 의도된 변경이다.
+- **남은 틈(기존, 이번에 안 고침)**: `managed.stopped`와 `provider.error`·`worker.exited`는 같은 락 아래의 개별 append라, 그 사이에 supervisor가 죽으면 quiescent 영수증만 남고 오류 기록이 없다. 그러면 `collect_branch`는 오류가 없다고 보고 exit 0의 handoff를 후보로 게시할 수 있다(세 기록을 한 묶음으로 쓰거나 같은 attempt의 `worker.exited`를 수거 전제로 요구하는 별도 수정).
 
 **넘긴 것(별도 설계, 안 2)**: 비소비 worker 오류의 자동 재시도(`attempt.reserved{cause: provider_retry}`, `provider_retry.max`·backoff, 슬롯 attempt 이동)는 단일 managed 경로와 가지에 공통으로 한 번에 설계한다. 지금 worker용 provider 재spawn은 코드에 없다(reviewer만 있다). 그때까지 비소비 worker 오류는 abort-only이고 상태 표시가 그것을 거짓 `[continue]` 없이 말해야 한다.
 

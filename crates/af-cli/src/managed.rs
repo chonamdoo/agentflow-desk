@@ -1501,7 +1501,13 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
         .iter()
         .filter(mine)
         .filter_map(|r| match &r.payload {
-            Payload::ProviderError(p) if p.kind == af_core::taxonomy::ProviderKind::Worker => {
+            // An `api_retry` is the CLI's own retry of a call that went on
+            // to succeed (or to fail with a result of its own): it does not
+            // say what ended the worker.
+            Payload::ProviderError(p)
+                if p.kind == af_core::taxonomy::ProviderKind::Worker
+                    && p.observed_from != af_core::record::ObservedFrom::ApiRetry =>
+            {
                 Some(p.category)
             }
             _ => None,

@@ -346,9 +346,18 @@ fn recovery(
             let mut out = json!({"class": class, "exits": exits});
             if af_core::recovery::managed_unknown(records.unwrap_or(&[])) {
                 out["state"] = json!("managed_unknown");
-                out["detail"] = json!(
-                    "managed stop authority is unproven or the bounded generation is exhausted; abort preserves generation and owner; abort is not stop or cleanup proof"
-                );
+                out["detail"] = if af_core::next::fold(records.unwrap_or(&[]))
+                    .provider_closed()
+                    .is_empty()
+                {
+                    json!(
+                        "managed stop authority is unproven or the bounded generation is exhausted; abort preserves generation and owner; abort is not stop or cleanup proof"
+                    )
+                } else {
+                    json!(
+                        "a branch worker's provider error closed its generation as unknown (its stop is proven; no automatic provider retry of a worker exists); abort preserves generation and owner"
+                    )
+                };
             }
             if *decision == af_core::Decision::Blocked(af_core::Blocked::LedgerCorrupt) {
                 out["state"] = json!("ledger_corrupt");
