@@ -98,6 +98,10 @@ struct World {
     /// The SPEC rev of the artifact each integration sha holds.
     content: BTreeMap<String, u64>,
     path: Vec<Ev>,
+    /// A task the next plan leaves out (a test of a plan that drops a branch).
+    dropped: Option<&'static str>,
+    /// A SPEC delta the host edits right after a plan is validated, so the new fan_out's starts are held.
+    hold: bool,
 }
 
 fn controller() -> crate::record::Actor {
@@ -153,12 +157,19 @@ impl World {
     }
 
     fn start() -> World {
+        World::start_with_revisions(3)
+    }
+
+    /// The run of `start`, with `max_revisions` pinned as given (0: the first confirmed revision is the cap).
+    fn start_with_revisions(max_revisions: u32) -> World {
         let mut w = World {
             state: State::default(),
             seq: 0,
             used: BTreeSet::new(),
             content: BTreeMap::new(),
             path: Vec::new(),
+            dropped: None,
+            hold: false,
         };
         w.content.insert("b0".into(), 0);
         w.content.insert("s1".into(), 1);
@@ -176,7 +187,7 @@ impl World {
         w.push(
             "policy.pinned",
             json!({"max_attempts": 2, "max_plan_revs": 2, "review_rounds_max": 2, "max_plan_submissions": 5,
-                   "max_revisions": 3, "max_revision_acks": 2, "max_node_invocations": null,
+                   "max_revisions": max_revisions, "max_revision_acks": 2, "max_node_invocations": null,
                    "provider_retry": {"max": 3, "backoff_s": [1]}, "verify": {"rerun_on_fail": 0},
                    "changed_paths_max": 10, "max_parallel": 2}),
             None,
@@ -534,6 +545,7 @@ impl World {
         };
         let tasks: Vec<Value> = [("t1", "S1"), ("t2", "S2")]
             .iter()
+            .filter(|(task, _)| Some(*task) != self.dropped)
             .map(|(task, id)| {
                 let digest = format!("{task}:{}", text(id));
                 let unchanged = previous.as_ref().and_then(|p| {
@@ -590,6 +602,19 @@ impl World {
     fn drive(&mut self) {
         for _ in 0..400 {
             self.cancel_replaced();
+            // The host edits the SPEC again the moment the revision's fan_out is entered: a delta pending holds
+            // every new start of it (proposal parallel-fanout §10.3).
+            if self.hold && self.plans().len() == 2 && self.active_path() == "fan_out" {
+                self.hold = false;
+                let n = self.observations();
+                self.push(
+                    "spec.observed",
+                    json!({"observation_seq": n + 1, "artifact_digest": "A3", "delta_digest": "D3",
+                           "items": [self.delta()], "secret_shaped": false}),
+                    None,
+                    None,
+                );
+            }
             let step = self.state.next_step();
             match step.effect.clone() {
                 Effect::Edge {
@@ -1088,4 +1113,512 @@ fn every_ordering_of_a_spec_revision_during_a_two_task_fan_out_keeps_the_invaria
         (160, 834, 154, 60),
         "(orderings, states, orderings with a confirmation, resume_closed states probed)"
     );
+}
+
+/// A branch worker's `provider.error` (proposal parallel-fanout §10.5): the generation it ends is closed by its
+/// own record — `task.failed{cause}` for a consuming category (that branch retries), `task.unknown{provider_error}`
+/// for any other (abort-only) — and the run never reads it as the run-level `provider_unavailable`, which no
+/// branch event could ever clear.
+mod provider_errors {
+    use super::*;
+
+    fn error(w: &mut World, task: &str, n: u64, category: &str) {
+        w.push(
+            "provider.error",
+            json!({"call_id": format!("call-{task}-{n}"), "kind": "worker", "category": category,
+                   "retry_after_s": null, "request_id": null, "observed_from": "result",
+                   "observed_at": "2026-11-14T00:00:00Z"}),
+            Some(task),
+            Some(n),
+        );
+    }
+
+    /// The original supervisor's quiescent stop of a worker that exited 1.
+    fn stop_exit_1(w: &mut World, task: &str, n: u64) {
+        let (_, invocation, _) = w.allocation(task, n).unwrap();
+        w.push(
+            "managed.stopped",
+            json!({"generation": n, "invocation": invocation, "attempt": n, "quiescent": true,
+                   "exit_code": 1, "signal": null, "interrupted": false, "timed_out": false,
+                   "escaped": false, "output_truncated": false, "spawn_errno": null}),
+            Some(task),
+            Some(n),
+        );
+    }
+
+    /// Everything the controller does for a branch until it needs a launch's outcome: entries, reservations and
+    /// the launch itself (a worker that is still running).
+    fn launch_next(w: &mut World, task: &str) {
+        for _ in 0..20 {
+            let step = w.state.next_step();
+            match step.effect {
+                Effect::Enter {
+                    task,
+                    invocation,
+                    path,
+                    kind,
+                    cause,
+                    inputs,
+                } => w.push(
+                    "node.entered",
+                    json!({"invocation": invocation, "path": path, "kind": kind, "scope": "task",
+                           "task": task, "cause": cause, "inputs": inputs}),
+                    Some(&task),
+                    None,
+                ),
+                Effect::Reserve {
+                    task,
+                    attempt,
+                    cause,
+                    ..
+                } => w.push(
+                    "attempt.reserved",
+                    json!({"task": task, "attempt": attempt,
+                           "nonce": format!("n-{task}-{attempt}"), "cause": cause}),
+                    Some(&task),
+                    Some(attempt),
+                ),
+                _ => break,
+            }
+        }
+        let (invocation, n) = w
+            .state
+            .instance_spawn(task)
+            .unwrap_or_else(|| w.fail(&format!("{task} waits for no launch")));
+        w.push(
+            "managed.allocated",
+            json!({"generation": n, "invocation": invocation, "attempt": n,
+                   "path": format!("/g/{task}-{n}"), "base_oid": "s1",
+                   "task_ref": format!("refs/heads/af/r/{task}-a{n}/head"),
+                   "expected_integration": "s1", "manifest_digest": "m"}),
+            Some(task),
+            Some(n),
+        );
+    }
+
+    /// `t2` ends well and is collected, so only `t1`'s fate decides the run.
+    fn world_with_t2_published() -> World {
+        let mut w = World::start();
+        w.stop("t2", 1);
+        w.collect("t2", 1);
+        w.drive();
+        w
+    }
+
+    fn recovery_class(w: &World) -> Option<crate::recovery::Class> {
+        crate::recovery::of_decision(w.rows(), &w.state.decide()).map(|(class, _)| class)
+    }
+
+    #[test]
+    fn a_non_consuming_worker_error_is_no_run_level_provider_unavailable() {
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.drive();
+        assert!(
+            !matches!(
+                w.state.decide(),
+                Decision::Blocked(Blocked::ProviderUnavailable { .. })
+            ),
+            "a branch's error is its own: {:?}",
+            w.state.decide()
+        );
+    }
+
+    #[test]
+    fn a_non_consuming_worker_error_closes_its_generation_as_task_unknown_and_the_run_is_abort_only()
+     {
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        w.drive();
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert_eq!(
+            recovery_class(&w),
+            Some(crate::recovery::Class::AbortOnly),
+            "no continue can launch that branch again"
+        );
+        // It consumed nothing: the branch got no new attempt.
+        assert_eq!(w.state.next_attempt("t1"), 2);
+        assert!(w.state.instance_spawn("t1").is_none());
+    }
+
+    #[test]
+    fn a_branch_closed_by_a_provider_error_holds_back_every_new_launch_of_the_run() {
+        // t2 failed and waits for its retry's launch; t1's generation was closed unknown: the run cannot finish,
+        // so no more work is launched for it (the same hold as any other Unknown branch, §3.3).
+        let mut w = World::start();
+        stop_exit_1(&mut w, "t2", 1);
+        w.push(
+            "task.failed",
+            json!({"cause": "crash"}),
+            Some("t2"),
+            Some(1),
+        );
+        error(&mut w, "t1", 1, "rate_limit");
+        stop_exit_1(&mut w, "t1", 1);
+        assert_eq!(
+            w.state.decide(),
+            Decision::Spawn,
+            "before t1 is closed t2's retry can launch"
+        );
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert!(w.state.instance_spawn("t2").is_none());
+    }
+
+    #[test]
+    fn a_closed_branch_is_released_by_a_later_attempt_of_its_task() {
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert_eq!(
+            w.state
+                .provider_closed()
+                .iter()
+                .map(|(t, n, _)| (t.as_str(), *n))
+                .collect::<Vec<_>>(),
+            vec![("t1", 1)]
+        );
+        // A later attempt of the task (a revision gave it a new instance) ends the Unknown.
+        w.push(
+            "attempt.reserved",
+            json!({"task": "t1", "attempt": 2, "nonce": "n-t1-2", "cause": "initial"}),
+            Some("t1"),
+            Some(2),
+        );
+        assert!(w.state.provider_closed().is_empty());
+        assert_ne!(
+            recovery_class(&w),
+            Some(crate::recovery::Class::AbortOnly),
+            "the new attempt is a launch to come"
+        );
+    }
+
+    #[test]
+    fn an_instance_a_revision_keeps_stays_closed_and_the_run_stays_at_unknown_unresolved() {
+        // t2 is closed. The SPEC revision changes S1 only: t1's running generation is replaced (its new attempt
+        // waits for the stop), and t2 — unchanged — keeps its old instance (`unchanged_from_rev`), so the closed
+        // generation is still the fan_out's: judged by the instance's task_base, not by the newest plan.
+        let mut w = World::start();
+        error(&mut w, "t2", 1, "overloaded");
+        stop_exit_1(&mut w, "t2", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t2"),
+            Some(1),
+        );
+        w.act(Ev::Edit);
+        w.act(Ev::Confirm);
+        w.act(Ev::SpecRecord);
+        w.act(Ev::SpecMove);
+        assert_eq!(w.plans().len(), 2, "the revision's plan is validated");
+        assert_eq!(
+            w.state
+                .provider_closed()
+                .iter()
+                .map(|(t, n, _)| (t.as_str(), *n))
+                .collect::<Vec<_>>(),
+            vec![("t2", 1)]
+        );
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert_eq!(
+            recovery::of_decision(w.rows(), &w.state.decide()).map(|(class, _)| class),
+            Some(crate::recovery::Class::AbortOnly)
+        );
+    }
+
+    #[test]
+    fn a_branch_a_revision_leaves_out_of_the_plan_is_no_longer_closed_unknown() {
+        // t2 still runs, so the revision's fan_out is entered while t1 has no instance in it.
+        let mut w = World::start();
+        w.dropped = Some("t1");
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert!(!w.state.provider_closed().is_empty());
+        assert!(recovery::provider_closed(w.rows()));
+        // A confirmed SPEC revision whose plan no longer has t1.
+        w.act(Ev::Edit);
+        w.act(Ev::Confirm);
+        w.act(Ev::SpecRecord);
+        w.act(Ev::SpecMove);
+        assert!(
+            w.plans()
+                .last()
+                .is_some_and(|(_, p)| p.tasks.iter().all(|t| t.task_id != "t1")),
+            "the revision's plan dropped t1"
+        );
+        assert!(w.state.provider_closed().is_empty());
+        assert!(!recovery::provider_closed(w.rows()));
+    }
+
+    #[test]
+    fn a_closed_branch_is_judged_by_its_current_instance_not_by_its_task_id() {
+        // t2 still runs and t1 is closed. A SPEC revision changes t1's definition only (t2 is kept): the new fan_out
+        // gives t1 a new instance (its task_base moves) that has not entered yet — a delta pending after the plan holds
+        // every new start. The old t1 generation is no longer this fan_out's closed branch.
+        let mut w = World::start();
+        w.hold = true;
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert!(!w.state.provider_closed().is_empty());
+        w.act(Ev::Edit);
+        w.act(Ev::Confirm);
+        w.act(Ev::SpecRecord);
+        w.act(Ev::SpecMove);
+        assert!(
+            w.plans().len() == 2,
+            "the revision's plan is validated: {:?}",
+            w.plans().len()
+        );
+        assert!(
+            w.rows().iter().all(|r| !(r.task.as_deref() == Some("t1")
+                && matches!(r.payload, Payload::AttemptReserved(ref a) if a.attempt > 1))),
+            "t1's new instance has no attempt yet"
+        );
+        assert_eq!(w.active_path(), "fan_out");
+        assert!(
+            w.state.provider_closed().is_empty(),
+            "decision {:?}",
+            w.state.decide()
+        );
+    }
+
+    #[test]
+    fn a_closed_branch_overrides_no_blocks_own_recovery_but_unknown_unresolved_is_abort_only() {
+        use crate::recovery::{Class, Exit};
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        // Whatever block the run shows has its own class and exits, as blocks always do one at a time: an approval
+        // of a drift, a raised limit or a restored int HEAD can lead on to a confirmed revision that gives the closed
+        // branch a new attempt. Only `unknown_unresolved` — where the closed branch itself stops the run — is
+        // abort-only.
+        for (block, class, exits) in [
+            (
+                Blocked::LeaderStatusDrift,
+                Class::ResumeClosed,
+                vec![Exit::Approve, Exit::Git],
+            ),
+            (
+                Blocked::DecisionCap,
+                Class::ResumeClosed,
+                vec![Exit::Override, Exit::Continue],
+            ),
+            (
+                Blocked::GateUnavailable,
+                Class::ResumeClosed,
+                vec![Exit::Env, Exit::Continue],
+            ),
+            (
+                Blocked::IntMoved,
+                Class::ResumeClosed,
+                vec![Exit::Git, Exit::Continue],
+            ),
+            (
+                Blocked::UnknownUnresolved,
+                Class::AbortOnly,
+                vec![Exit::Abort],
+            ),
+        ] {
+            assert_eq!(
+                recovery::of_decision(w.rows(), &Decision::Blocked(block.clone())),
+                Some((class, exits)),
+                "{block:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_revision_cap_with_acks_left_keeps_its_own_approve_exit_beside_a_closed_branch() {
+        use crate::recovery::{Class, Exit};
+        // max_revisions 0: the first confirmed SPEC revision is the cap, and the run's acks are left. The ack
+        // (`approve`) makes the revision that gives the closed branch a new attempt.
+        let mut w = World::start_with_revisions(0);
+        w.stop("t2", 1);
+        w.collect("t2", 1);
+        w.drive();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        w.act(Ev::Edit);
+        w.act(Ev::Confirm);
+        assert_eq!(w.state.decide(), Decision::Blocked(Blocked::RevisionCap));
+        assert!(w.state.revision_ack_due().is_some());
+        assert!(recovery::provider_closed(w.rows()));
+        assert_eq!(
+            recovery::of_decision(w.rows(), &w.state.decide()),
+            Some((Class::ResumeClosed, vec![Exit::Approve]))
+        );
+    }
+
+    #[test]
+    fn an_exit_code_observation_is_not_a_provider_report_so_the_closed_category_falls_back_to_unknown()
+     {
+        let mut w = world_with_t2_published();
+        w.push(
+            "provider.error",
+            json!({"call_id": "call-t1-1", "kind": "worker", "category": "response_incomplete",
+                   "retry_after_s": null, "request_id": null, "observed_from": "exit_code",
+                   "observed_at": "2026-11-14T00:00:00Z"}),
+            Some("t1"),
+            Some(1),
+        );
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        // No provider report names this closure: the category falls back to `unknown`.
+        assert_eq!(
+            w.state.provider_closed(),
+            vec![("t1".to_owned(), 1, ProviderCategory::Unknown)]
+        );
+    }
+
+    #[test]
+    fn an_api_retry_is_not_what_ended_the_worker() {
+        let mut w = world_with_t2_published();
+        w.push(
+            "provider.error",
+            json!({"call_id": "call-t1-1", "kind": "worker", "category": "overloaded",
+                   "retry_after_s": null, "request_id": null, "observed_from": "api_retry",
+                   "observed_at": "2026-11-14T00:00:00Z"}),
+            Some("t1"),
+            Some(1),
+        );
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        // The category of a closed branch is the one that ended it: here there is none, so `unknown`.
+        assert_eq!(
+            w.state.provider_closed(),
+            vec![("t1".to_owned(), 1, ProviderCategory::Unknown)]
+        );
+    }
+
+    #[test]
+    fn a_non_worker_error_naming_a_task_is_still_provider_unavailable() {
+        let mut w = world_with_t2_published();
+        w.push(
+            "provider.error",
+            json!({"call_id": "call-rev-t1", "kind": "reviewer", "category": "overloaded",
+                   "retry_after_s": null, "request_id": null, "observed_from": "result",
+                   "observed_at": "2026-11-14T00:00:00Z"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert!(matches!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::ProviderUnavailable { .. })
+        ));
+    }
+
+    #[test]
+    fn a_consuming_worker_error_failed_task_retries_that_branch_with_a_new_attempt() {
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "context_limit");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.failed",
+            json!({"cause": "context_limit"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert_eq!(w.state.decide(), Decision::Spawn);
+        launch_next(&mut w, "t1");
+        assert_eq!(w.allocation("t1", 2).map(|a| a.0 > 0), Some(true));
+        // The failed attempt counts against max_attempts (2): a second failure retries once more, a third is the cap.
+        error(&mut w, "t1", 2, "max_output_tokens");
+        stop_exit_1(&mut w, "t1", 2);
+        w.push(
+            "task.failed",
+            json!({"cause": "max_output_tokens"}),
+            Some("t1"),
+            Some(2),
+        );
+        launch_next(&mut w, "t1");
+        error(&mut w, "t1", 3, "invalid_output");
+        stop_exit_1(&mut w, "t1", 3);
+        w.push(
+            "task.failed",
+            json!({"cause": "invalid_output"}),
+            Some("t1"),
+            Some(3),
+        );
+        assert_eq!(w.state.decide(), Decision::Blocked(Blocked::AttemptCap));
+    }
+
+    #[test]
+    fn a_reviewer_error_in_a_fan_out_run_is_still_provider_unavailable() {
+        let mut w = world_with_t2_published();
+        w.push(
+            "provider.error",
+            json!({"call_id": "call-rev", "kind": "reviewer", "category": "overloaded",
+                   "retry_after_s": null, "request_id": null, "observed_from": "result",
+                   "observed_at": "2026-11-14T00:00:00Z"}),
+            None,
+            None,
+        );
+        assert!(matches!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::ProviderUnavailable { .. })
+        ));
+    }
 }

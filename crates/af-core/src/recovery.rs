@@ -140,6 +140,19 @@ pub fn classify(blocked: &Blocked, acks_left: bool) -> (Class, &'static [Exit]) 
 /// The bounded managed CLI never recovers missing stop authority from PID
 /// liveness. Safe persisted stop receipts can be collected by `continue`.
 pub fn managed_unknown(records: &[Record]) -> bool {
+    managed_unknown_unproven(records) || provider_closed(records)
+}
+
+/// Whether a fan_out branch's latest generation was closed Unknown by a
+/// worker's non-consuming provider error (proposal parallel-fanout §10.5):
+/// its stop is proven, but nothing can launch that branch again.
+pub fn provider_closed(records: &[Record]) -> bool {
+    !crate::next::fold(records).provider_closed().is_empty()
+}
+
+/// [`managed_unknown`] without the provider-closed branches: a generation
+/// whose stop authority is unproven (or the bounded generation is exhausted).
+pub fn managed_unknown_unproven(records: &[Record]) -> bool {
     use crate::record::Payload;
     // A fan-out (proposal parallel-fanout §3.7): each branch generation is
     // judged alone — one launched without a quiescent stop receipt of its
@@ -215,6 +228,12 @@ pub fn of_decision(records: &[Record], decision: &Decision) -> Option<(Class, Ve
     let Decision::Blocked(blocked) = decision else {
         return None;
     };
+    // `unknown_unresolved` is abort-only when a generation's stop is unproven
+    // or a branch a worker's provider error closed Unknown stops the run
+    // there (proposal parallel-fanout §10.5). Any other block keeps its own
+    // class and exits: they are shown one at a time, and an approval, an
+    // override or a restored head can lead on to a revision that gives the
+    // closed branch a new attempt.
     if *blocked == Blocked::UnknownUnresolved && managed_unknown(records) {
         return Some((Class::AbortOnly, alloc::vec![Exit::Abort]));
     }

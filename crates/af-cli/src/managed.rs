@@ -1508,10 +1508,10 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
     {
         return Err(unknown());
     }
-    if records.iter().filter(mine).any(|r| matches!(&r.payload, Payload::ProviderError(p) if p.kind == af_core::taxonomy::ProviderKind::Worker)) {
-        return Err(unknown());
-    }
-    if stopped.signal.is_some() || stopped.timed_out || stopped.exit_code != Some(0) {
+    // What stopped the worker, in the order the controller can prove it
+    // (proposal parallel-fanout §10.5): the signal or timeout it sent itself,
+    // then what the provider reported, then a plain non-zero exit.
+    if stopped.signal.is_some() || stopped.timed_out {
         let cause = stop_cause(&stopped);
         return Err(branch_failed(
             cx,
@@ -1520,6 +1520,74 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
             n,
             cause,
             &format!("worker stopped ({cause})"),
+        ));
+    }
+    // A worker's provider error, whatever its exit code: never a candidate,
+    // its handoff is not read. A consuming category (G-P1) is a counted
+    // failure of this attempt (the branch retries); any other one closes this
+    // generation alone as Unknown — an automatic worker provider retry is a
+    // separate design, so only abort is left.
+    let errors: Vec<af_core::taxonomy::ProviderCategory> = records
+        .iter()
+        .filter(mine)
+        .filter_map(|r| match &r.payload {
+            // Only what the provider itself reported ended the worker: an
+            // `api_retry` is the CLI's own retry of a call that went on, and
+            // an `exit_code` observation is a worker that started to answer
+            // and died — a crash (`provider_reported`).
+            Payload::ProviderError(p)
+                if p.kind == af_core::taxonomy::ProviderKind::Worker && p.provider_reported() =>
+            {
+                Some(p.category)
+            }
+            _ => None,
+        })
+        .collect();
+    let name = |category: af_core::taxonomy::ProviderCategory| {
+        serde_json::to_value(category)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    if !errors.is_empty() {
+        if let Some(cause) = errors
+            .iter()
+            .find(|c| c.consumes_attempt())
+            .map(|c| name(*c))
+        {
+            return Err(branch_failed(
+                cx,
+                &lock,
+                task,
+                n,
+                &cause,
+                &format!("worker reported a provider error ({cause})"),
+            ));
+        }
+        let category = name(errors[0]);
+        return Err(cx
+            .append(
+                &lock,
+                "task.unknown",
+                json!({"reason": "provider_error"}),
+                task,
+                n,
+            )
+            .err()
+            .unwrap_or_else(|| {
+                fail(format!(
+                    "branch {task} attempt {n}: worker provider error ({category}); closed unknown, generation preserved, nothing published; unless a SPEC or plan revision gives the branch a new attempt (or drops it), the run ends at unknown_unresolved, where abort is the only exit"
+                ))
+            }));
+    }
+    if stopped.exit_code != Some(0) {
+        return Err(branch_failed(
+            cx,
+            &lock,
+            task,
+            n,
+            "crash",
+            "worker stopped (crash)",
         ));
     }
     let (intent, allocation) = matching_snapshot(&a)?;

@@ -1173,6 +1173,11 @@ pub enum UnknownReason {
     OwnerDead,
     LivenessUnavailable,
     Cancelled,
+    /// A fan_out branch worker's non-consuming `provider.error` (proposal
+    /// parallel-fanout §10.5): that generation only is closed, nothing is
+    /// published, no attempt is consumed; the run stops at `unknown_unresolved`
+    /// (abort-only).
+    ProviderError,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1845,6 +1850,21 @@ pub struct ProviderError {
     pub request_id: Option<String>,
     pub observed_from: ObservedFrom,
     pub observed_at: String,
+}
+
+impl ProviderError {
+    /// Whether the provider itself reported this as what ended the call
+    /// (proposal parallel-fanout §10.5): an error result, a transcript API
+    /// error or a Codex outage line. An `api_retry` is the CLI's own retry of a
+    /// call that went on, and `exit_code` is the adapter's guess from a worker
+    /// that started to answer and died (§5 rule (iv)) — a crash, not a
+    /// provider report.
+    pub fn provider_reported(&self) -> bool {
+        matches!(
+            self.observed_from,
+            ObservedFrom::Result | ObservedFrom::Transcript | ObservedFrom::Stderr
+        )
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]

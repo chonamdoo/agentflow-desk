@@ -44,7 +44,7 @@ use crate::ledger::{Read, ReadError, Record, read};
 use crate::policy::{Limits, Policy};
 use crate::record::{
     AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, Payload, ReviewVerdict, Seq,
-    SpecCheckResult, SpecItem, VerifierKind, VerifyResult,
+    SpecCheckResult, SpecItem, UnknownReason, VerifierKind, VerifyResult,
 };
 use crate::stacks::affected;
 use crate::taxonomy::{PlanRejectedReason, ProviderCategory, ProviderKind, WorkerExitCause};
@@ -658,7 +658,19 @@ impl State {
         if let Some(slot) = self
             .slots
             .iter()
-            .filter(|((invocation, _, _), s)| *invocation == active && s.errors > 0)
+            // A fan_out branch's worker error is the branch's own: its
+            // generation is closed by `task.failed` / `task.unknown`
+            // (proposal parallel-fanout §10.5), and no run-level retry could
+            // clear this slot — it only clears on a new attempt's success.
+            .filter(|((invocation, kind, task), s)| {
+                *invocation == active
+                    && s.errors > 0
+                    && !(fans_out
+                        && *kind == ProviderKind::Worker
+                        && task
+                            .as_ref()
+                            .is_some_and(|t| self.instances.contains_key(t)))
+            })
             .map(|(_, s)| s)
             .max_by_key(|s| s.last_seq)
         {
@@ -3080,6 +3092,13 @@ impl State {
         ) {
             return Inst::Blocked(Blocked::UnknownUnresolved);
         }
+        // A worker's non-consuming provider error closed this generation
+        // alone (proposal parallel-fanout §10.5): no retry, no new attempt.
+        if mine().any(|r| {
+            matches!(&r.payload, Payload::TaskUnknown(u) if u.reason == UnknownReason::ProviderError)
+        }) {
+            return Inst::Blocked(Blocked::UnknownUnresolved);
+        }
         if !mine().any(|r| matches!(r.payload, Payload::ManagedAllocated(_))) {
             return Inst::Spawn;
         }
@@ -3578,6 +3597,92 @@ impl State {
                 }
             })
             .collect()
+    }
+
+    /// The branches whose latest generation a worker's non-consuming provider
+    /// error closed as Unknown (proposal parallel-fanout §10.5), in `task_id`
+    /// order: `(task, attempt, the first error's category)`.
+    pub fn provider_closed(&self) -> Vec<(String, u64, ProviderCategory)> {
+        // Judged by the task's current instance of the active fan_out, as
+        // `instance()` finds it (the plan rev its task_base names, the last
+        // instance start, its work node's latest reservation) — never by the
+        // task id alone: a revision that changes the task gives it a new
+        // instance, and the old generation is no longer this fan_out's.
+        let Some((exp, _, inv, node)) = self.fan_out_active() else {
+            return Vec::new();
+        };
+        if node.kind != Kind::FanOut {
+            return Vec::new();
+        }
+        let (Some(sub), Some((plan_seq, tasks))) =
+            (exp.subgraph_of(&node.name), self.bound_plan(&inv))
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for task in tasks {
+            let base = self.task_base(plan_seq, &task);
+            let list: Vec<&Invocation> = self
+                .instances
+                .get(&task)
+                .map(|v| v.iter().filter(|i| i.entered > base).collect())
+                .unwrap_or_default();
+            let Some(start) = list.iter().rposition(|i| i.via.is_none()) else {
+                continue;
+            };
+            let run = &list[start..];
+            let first = run[0];
+            // An integration conflict re-enters this branch for a retry.
+            if self
+                .of_task(&task, first.entered)
+                .any(|r| matches!(r.payload, Payload::IntegrationConflict(_)))
+            {
+                continue;
+            }
+            let active = run[run.len() - 1];
+            let works = graph::instance_path(&active.path)
+                .and_then(|(_, _, name)| sub.graph.node(name))
+                .is_some_and(|n| n.kind == Kind::AgentStep);
+            if !works {
+                continue;
+            }
+            let Some((reserved, attempt)) =
+                self.of_task(&task, active.entered)
+                    .rev()
+                    .find_map(|r| match &r.payload {
+                        Payload::AttemptReserved(a) => Some((r.seq, a.attempt)),
+                        _ => None,
+                    })
+            else {
+                continue;
+            };
+            let mine = || {
+                self.of_task(&task, reserved)
+                    .filter(move |r| r.attempt == Some(attempt))
+            };
+            let closed = mine().any(|r| {
+                matches!(&r.payload, Payload::TaskUnknown(u) if u.reason == UnknownReason::ProviderError)
+            });
+            let resolved = mine().any(|r| {
+                matches!(
+                    r.payload,
+                    Payload::TaskPublished(_) | Payload::TaskFailed(_)
+                )
+            });
+            if !closed || resolved {
+                continue;
+            }
+            let category = mine().find_map(|e| match &e.payload {
+                Payload::ProviderError(p)
+                    if p.kind == ProviderKind::Worker && p.provider_reported() =>
+                {
+                    Some(p.category)
+                }
+                _ => None,
+            });
+            out.push((task, attempt, category.unwrap_or(ProviderCategory::Unknown)));
+        }
+        out
     }
 
     /// Whether the active invocation is a `fan_out`.

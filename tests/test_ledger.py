@@ -892,7 +892,7 @@ TAXONOMY = {
         "schema_invalid", "unassigned_criteria", "bad_depends_on", "write_scope", "max_tasks",
         "stale_spec_rev", "no_change", "render_budget", "secret_shaped",
     ],
-    "task_unknown_reason": ["exit_unobserved", "owner_dead", "liveness_unavailable", "cancelled"],
+    "task_unknown_reason": ["exit_unobserved", "owner_dead", "liveness_unavailable", "cancelled", "provider_error"],
 }
 
 BLOCKED_DETAIL = {

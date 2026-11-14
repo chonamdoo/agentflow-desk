@@ -252,6 +252,50 @@ pub(crate) fn decision_own_detail(
     records: &[Record],
     decision: &Decision,
 ) -> Option<String> {
+    let base = own_detail(ws, records, decision);
+    if !matches!(decision, Decision::Blocked(_)) {
+        return base;
+    }
+    // A branch a worker's provider error closed Unknown is named beside
+    // whatever block the run shows (proposal parallel-fanout §10.5); the
+    // block keeps its own recovery class and exits.
+    let closed = af_core::next::fold(records).provider_closed();
+    with_closed(base, &closed)
+}
+
+/// `base` (the block's own detail) with the closed branches named after it.
+/// The block keeps its own class and exits; the closed branch only adds what
+/// will stop the run at `unknown_unresolved` unless a revision releases it.
+fn with_closed(
+    base: Option<String>,
+    closed: &[(String, u64, af_core::taxonomy::ProviderCategory)],
+) -> Option<String> {
+    if closed.is_empty() {
+        return base;
+    }
+    let words: Vec<String> = closed
+        .iter()
+        .map(|(task, attempt, category)| {
+            let category = serde_json::to_value(category)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!(
+                "branch {task}: its worker's provider error ({category}) closed attempt {attempt} as unknown"
+            )
+        })
+        .collect();
+    let closed = format!(
+        "{} — nothing is published or retried for it (an automatic provider retry of a worker is not built); unless a SPEC or plan revision gives it a new attempt (or drops it), the run ends at unknown_unresolved, where abort is the only exit",
+        words.join("; ")
+    );
+    Some(match base {
+        Some(base) => format!("{base}; also {closed}"),
+        None => closed,
+    })
+}
+
+fn own_detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
     match decision {
         Decision::Blocked(Blocked::Budget) => {
             return Some(format!(
@@ -617,4 +661,48 @@ pub fn elapsed(records: &[Record]) -> Value {
         "provider_wait_s": split["provider_wait"],
         "resource_wait_s": split["resource_wait"],
     })
+}
+
+#[cfg(test)]
+mod closed_tests {
+    use super::with_closed;
+    use af_core::taxonomy::ProviderCategory;
+
+    fn closed() -> Vec<(String, u64, ProviderCategory)> {
+        vec![("t1".to_owned(), 1, ProviderCategory::Overloaded)]
+    }
+
+    #[test]
+    fn nothing_closed_leaves_the_detail_as_it_was() {
+        assert_eq!(with_closed(None, &[]), None);
+        assert_eq!(with_closed(Some("x".into()), &[]), Some("x".into()));
+    }
+
+    #[test]
+    fn a_closed_branch_alone_says_what_releases_it_and_where_the_run_ends() {
+        let alone = with_closed(None, &closed()).unwrap();
+        assert!(
+            alone.starts_with(
+                "branch t1: its worker's provider error (overloaded) closed attempt 1 as unknown"
+            ) && alone
+                .contains("unless a SPEC or plan revision gives it a new attempt (or drops it)")
+                && alone
+                    .ends_with("the run ends at unknown_unresolved, where abort is the only exit"),
+            "{alone}"
+        );
+    }
+
+    #[test]
+    fn the_blocks_own_advice_leads_and_is_never_replaced() {
+        let both = with_closed(
+            Some("approve it with `af continue --approve T`".into()),
+            &closed(),
+        )
+        .unwrap();
+        assert!(
+            both.starts_with("approve it with `af continue --approve T`; also branch t1:"),
+            "{both}"
+        );
+        assert!(!both.contains("cannot finish"), "{both}");
+    }
 }
