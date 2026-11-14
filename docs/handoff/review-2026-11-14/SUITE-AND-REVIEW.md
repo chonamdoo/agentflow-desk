@@ -282,3 +282,29 @@ skip(모두 환경 사유, 시험 자신의 판정):
 | 8 | F7 | `running_note`에 `start::unsafe_dir` 확인을 두고, 같은 stack의 ts는 가장 이른 것을 쓴다 | starter의 `run_root`와 신뢰 경계를 같게 한다 |
 | 9 | F8 | `request_id`도 `clean()`을 거친다 | 설계 §35 18 문장("모든 문자열")과 코드를 일치시킨다 |
 | 10 | E1(환경) | `af-git` `task_git.rs` mode-000 시험은 euid 0이면 사유를 남기고 skip한다 | cloud 컨테이너는 root로 돈다. 이 실패가 local-ci `rust` 잡을 늘 실패시키고, 뒤쪽 crate 시험을 가린다 |
+
+## 수정 결과 (2026-11-14)
+
+코드는 Sonnet(high)이 썼고 Opus가 diff를 검토했다. 검토에서 고친 것은 F6 주석의 설계 인용(`§16.5 13` → `skill-sources §16.3 A2`) 하나다. 항목마다 guard를 먼저 쓰고 red를 확인했다. F5(b)는 이미 있던 동작이라 HEAD에서 green이고, 이전 파서로 바꿔 red를 확인했다. E1은 위 A1의 실패가 red다.
+
+| 항목 | 수정 | guard |
+|---|---|---|
+| F1 | `tests/pyproject.toml` `jsonschema>=4.23,<5`, `tests/uv.lock` 갱신(jsonschema 4.26.0과 의존 4개 추가, 기존 줄 변경 없음), 시험 docstring 갱신 | `uv run --locked pytest --collect-only` → 2,337 collected, 오류 0 |
+| F2 | `Job::finish`의 V25 push에 중복 검사 | `test_skill_bundle_add.py::test_a_missing_composition_is_refused_with_one_v25_whatever_the_number_of_subjects` |
+| F3 | `af_review::launch::codex_outage_line`(판정 근거 줄·종류)을 두고 `codex_outage`와 발췌가 함께 쓴다. 판정 규칙이 한 곳이 되었다 | `launch::tests::the_outage_line_is_the_line_the_category_was_decided_from`, `review_excerpt::tests::a_codex_excerpt_keeps_the_line_the_category_was_decided_from` |
+| F4 | 발췌 줄 파싱을 `af_host::input::parse_object`로 | `review_excerpt::tests::a_claude_excerpt_reads_a_line_with_a_lone_surrogate_like_the_classifier` |
+| F5(a) | `strip_comment`를 `7e1c37c^1`의 바이트 그대로 복원(목록 시험은 `#` 사례를 빼고 `quotes_protect_commas_in_list_items`로 이름 변경) | `frontmatter::tests::a_comment_ends_a_scalar_even_after_an_unpaired_quote` |
+| F5(b) | 수락 유지, `skill-sources.md` §16.5 13에 동작 변화 기록 | `skills::tests::an_unindented_block_list_in_frontmatter_is_no_conflict`, `skill_export::tests::an_unindented_block_list_in_frontmatter_derives` |
+| F6 | W-S8 빠진 이름에서 `is_name`에 맞지 않는 항목 제외 | `test_skill_bundle_add.py::test_w_s8_names_only_skill_names_never_a_mapping_item` |
+| F7 | `running_note`가 verify 루트 각 구성요소에 `unsafe_dir` 검사(읽기 전용). `in_flight`는 같은 stack의 가장 이른 ts | `test_verify_running.py::test_a_verify_root_others_can_write_is_not_read_for_the_note`, `verify::tests::in_flight_keeps_the_earliest_ts_of_a_stack_whatever_the_listing_order`(이 시험의 red는 디렉터리 나열 순서에 달려 우연 통과 확률 약 1/8. green은 결정적) |
+| F8 | `request_id`도 `clean()`을 거친다(없거나 leaked면 null) | `review_excerpt::tests::a_secret_shaped_request_id_is_redacted_and_an_absent_one_stays_null` |
+| E1 | euid 0이면 mode-000 사례만 사유 출력 후 건너뜀(기존 의존성 rustix 사용) | `task_git.rs::object_info_is_bounded_and_unreadable_info_fails_closed` green |
+
+계획과 다른 점: F3 이후 Codex 발췌는 분류기가 판정하지 않은 stderr에서 `line_class`·`line_excerpt`가 null이다. 발췌는 `provider.error`가 있을 때만 쓰이고, Codex의 `provider.error`는 `codex_outage`가 판정했을 때만 생기므로 실제 출력에는 차이가 없다.
+
+재검증(Opus, root 환경):
+- `cargo fmt --all --check` 통과, `cargo clippy --workspace --all-targets --locked -- -D warnings` 경고 0.
+- `cargo test --workspace --locked --no-fail-fast`: 505 통과 / 0 실패 / 5 ignored(이전 496 / 1).
+- release musl 빌드 + `check-release-binary.sh` 통과.
+- pytest 28개 파일(`test_skill*`·`test_verify*`·`test_review*`·`test_reviewer*`·`test_composition*`·`test_codex_omp_adapters`·`test_install`·`test_export`): 모두 rc 0, skip은 `test_verify_jvm`의 android-sdk 1건뿐.
+- 102개 파일 전체 재실행은 하지 않았다. 바뀐 코드가 닿는 파일만 다시 돌렸다.
