@@ -1175,7 +1175,8 @@ pub enum UnknownReason {
     Cancelled,
     /// A fan_out branch worker's non-consuming `provider.error` (proposal
     /// parallel-fanout §10.5): that generation only is closed, nothing is
-    /// published, no attempt is consumed; the run is abort-only.
+    /// published, no attempt is consumed; the run stops at `unknown_unresolved`
+    /// (abort-only).
     ProviderError,
 }
 

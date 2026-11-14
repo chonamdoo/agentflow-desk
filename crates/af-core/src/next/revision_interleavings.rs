@@ -1319,6 +1319,43 @@ mod provider_errors {
     }
 
     #[test]
+    fn an_instance_a_revision_keeps_stays_closed_and_the_run_stays_at_unknown_unresolved() {
+        // t2 is closed. The SPEC revision changes S1 only: t1's running generation is replaced (its new attempt
+        // waits for the stop), and t2 — unchanged — keeps its old instance (`unchanged_from_rev`), so the closed
+        // generation is still the fan_out's: judged by the instance's task_base, not by the newest plan.
+        let mut w = World::start();
+        error(&mut w, "t2", 1, "overloaded");
+        stop_exit_1(&mut w, "t2", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t2"),
+            Some(1),
+        );
+        w.act(Ev::Edit);
+        w.act(Ev::Confirm);
+        w.act(Ev::SpecRecord);
+        w.act(Ev::SpecMove);
+        assert_eq!(w.plans().len(), 2, "the revision's plan is validated");
+        assert_eq!(
+            w.state
+                .provider_closed()
+                .iter()
+                .map(|(t, n, _)| (t.as_str(), *n))
+                .collect::<Vec<_>>(),
+            vec![("t2", 1)]
+        );
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert_eq!(
+            recovery::of_decision(w.rows(), &w.state.decide()).map(|(class, _)| class),
+            Some(crate::recovery::Class::AbortOnly)
+        );
+    }
+
+    #[test]
     fn a_branch_a_revision_leaves_out_of_the_plan_is_no_longer_closed_unknown() {
         // t2 still runs, so the revision's fan_out is entered while t1 has no instance in it.
         let mut w = World::start();
