@@ -3861,12 +3861,15 @@ mod tests {
     #[test]
     fn only_a_completed_worker_exit_resets_the_provider_error_counter() {
         // `completed` is a success observation of the failed call's slot
-        // (§4.2, G-P1); any other cause — `unknown` is what a worker the time
-        // limit stopped records even after exit 0 — leaves the error standing.
+        // (§4.2, G-P1); any other cause (`unknown`, what a worker that exited
+        // non-zero records) leaves the error standing. A worker the time limit
+        // stopped that then exits 0 is recorded `completed` today — a known
+        // defect, docs/design/proposals/orchestrate-mode.md §8 (a).
+        let decision = |extra: Vec<Map<String, Value>>| next(&ledger(extra), RUN);
         let unavailable = |extra: Vec<Map<String, Value>>| {
             matches!(
-                blocked(&ledger(extra)),
-                Some(Blocked::ProviderUnavailable { .. })
+                decision(extra),
+                Decision::Blocked(Blocked::ProviderUnavailable { .. })
             )
         };
         assert!(unavailable(vec![worker_error("c1")]));
@@ -3874,10 +3877,12 @@ mod tests {
             worker_error("c1"),
             worker_exited("unknown")
         ]));
-        assert!(!unavailable(vec![
-            worker_error("c1"),
-            worker_exited("completed")
-        ]));
+        // The counter is reset: the Decision is the one of the ledger with no
+        // provider error at all.
+        assert_eq!(
+            decision(vec![worker_error("c1"), worker_exited("completed")]),
+            decision(vec![])
+        );
     }
 
     fn tf_tree(sha: &str) -> Map<String, Value> {
