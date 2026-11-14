@@ -179,6 +179,28 @@ mod tests {
         assert_eq!(classify(&exited(0)).0, Outcome::Green);
     }
 
+    /// Mutation guard (M-1): a gate killed by a signal, and an unreaped one,
+    /// is never green — even when the receipt it left reads clean, and a
+    /// signal death is a red gate, not an environment error.
+    #[test]
+    fn a_gate_killed_by_a_signal_is_red_never_green() {
+        let killed = Observed {
+            signal: Some(9),
+            receipt: Receipt::Parsed {
+                tests: 3,
+                executed: 3,
+                failing: 0,
+            },
+            ..Observed::default()
+        };
+        assert_eq!(classify(&killed), (Outcome::Fail, "signal_9".into()));
+        let unreaped = Observed {
+            unreaped: true,
+            ..exited(0)
+        };
+        assert_eq!(classify(&unreaped), (Outcome::Error, "unreaped".into()));
+    }
+
     #[test]
     fn timeout_and_missing_receipt_are_errors_and_zero_tests_fail() {
         let slow = Observed {
