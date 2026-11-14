@@ -1349,7 +1349,46 @@ mod provider_errors {
     }
 
     #[test]
-    fn an_exit_code_observation_is_a_crash_not_a_provider_report() {
+    fn a_block_that_offers_approval_or_override_keeps_its_own_recovery_beside_a_closed_branch() {
+        use crate::recovery::{Class, Exit};
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        // Blocks whose exits offer a user action beyond re-evaluation (approve, override) keep that class and
+        // those exits: a revision the user approves can replace the closed branch's plan, so abort is not the
+        // only word. The re-evaluation-only blocks (continue / env / git) become abort-only.
+        for (block, exits) in [
+            (Blocked::LeaderStatusDrift, vec![Exit::Approve, Exit::Git]),
+            (Blocked::DecisionCap, vec![Exit::Override, Exit::Continue]),
+        ] {
+            assert_eq!(
+                recovery::of_decision(w.rows(), &Decision::Blocked(block.clone())),
+                Some((Class::ResumeClosed, exits)),
+                "{block:?}"
+            );
+        }
+        for block in [
+            Blocked::GateUnavailable,
+            Blocked::IntMoved,
+            Blocked::UnknownUnresolved,
+        ] {
+            assert_eq!(
+                recovery::of_decision(w.rows(), &Decision::Blocked(block.clone())),
+                Some((Class::AbortOnly, vec![Exit::Abort])),
+                "{block:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_exit_code_observation_is_not_a_provider_report_so_the_closed_category_falls_back_to_unknown()
+     {
         let mut w = world_with_t2_published();
         w.push(
             "provider.error",

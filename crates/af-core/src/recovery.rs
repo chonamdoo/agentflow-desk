@@ -228,16 +228,26 @@ pub fn of_decision(records: &[Record], decision: &Decision) -> Option<(Class, Ve
     let Decision::Blocked(blocked) = decision else {
         return None;
     };
-    // Whatever blocks the run first, a branch a worker's provider error closed
-    // Unknown keeps the run from ever finishing: abort is the one exit.
-    if (*blocked == Blocked::UnknownUnresolved && managed_unknown_unproven(records))
-        || provider_closed(records)
-    {
+    if *blocked == Blocked::UnknownUnresolved && managed_unknown_unproven(records) {
         return Some((Class::AbortOnly, alloc::vec![Exit::Abort]));
     }
     let acks_left =
         *blocked == Blocked::RevisionCap && crate::next::fold(records).revision_ack_due().is_some();
     let (class, exits) = classify(blocked, acks_left);
+    // A branch a worker's provider error closed Unknown keeps the run from
+    // ever finishing, whatever block the fan-out shows first: when that
+    // block's own exits only re-evaluate (continue, env, git), the one exit
+    // left is abort. A block that offers the user an approval or an override
+    // keeps its class and exits — a revision the user approves can replace
+    // the closed branch's plan (proposal parallel-fanout §10.5).
+    if provider_closed(records)
+        && class == Class::ResumeClosed
+        && exits
+            .iter()
+            .all(|e| matches!(e, Exit::Continue | Exit::Env | Exit::Git))
+    {
+        return Some((Class::AbortOnly, alloc::vec![Exit::Abort]));
+    }
     Some((class, exits.to_vec()))
 }
 

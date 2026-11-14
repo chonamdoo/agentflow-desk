@@ -1859,9 +1859,9 @@ impl ProviderError {
     /// that started to answer and died (§5 rule (iv)) — a crash, not a
     /// provider report.
     pub fn provider_reported(&self) -> bool {
-        !matches!(
+        matches!(
             self.observed_from,
-            ObservedFrom::ApiRetry | ObservedFrom::ExitCode
+            ObservedFrom::Result | ObservedFrom::Transcript | ObservedFrom::Stderr
         )
     }
 }

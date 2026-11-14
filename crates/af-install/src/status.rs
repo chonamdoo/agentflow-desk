@@ -345,24 +345,81 @@ fn recovery(
         Some((class, exits)) => {
             let mut out = json!({"class": class, "exits": exits});
             let records = records.unwrap_or(&[]);
-            let unproven = af_core::recovery::managed_unknown_unproven(records);
-            let provider = af_core::recovery::provider_closed(records);
-            if unproven || provider {
+            if let Some(detail) = managed_unknown_detail(
+                af_core::recovery::managed_unknown_unproven(records),
+                af_core::recovery::provider_closed(records),
+                class == af_core::recovery::Class::AbortOnly,
+            ) {
                 out["state"] = json!("managed_unknown");
-                let unproven_text = "managed stop authority is unproven or the bounded generation is exhausted; abort preserves generation and owner; abort is not stop or cleanup proof";
-                let provider_text = "a branch worker's provider error closed its generation as unknown (that stop is proven; no automatic provider retry of a worker exists)";
-                out["detail"] = json!(match (unproven, provider) {
-                    (true, true) => format!("{provider_text}; also {unproven_text}"),
-                    (false, true) =>
-                        format!("{provider_text}; abort preserves generation and owner"),
-                    _ => unproven_text.to_owned(),
-                });
+                out["detail"] = json!(detail);
             }
             if *decision == af_core::Decision::Blocked(af_core::Blocked::LedgerCorrupt) {
                 out["state"] = json!("ledger_corrupt");
             }
             out
         }
+    }
+}
+
+/// The `recovery.detail` of a run with a generation the controller cannot
+/// advance (proposal parallel-fanout §10.5): `unproven` — a stop authority
+/// nobody proved, or the bounded generation is exhausted; `provider` — a
+/// branch a worker's provider error closed Unknown (its stop is proven).
+/// `abort_only` is the class the Decision's recovery carries: a block whose
+/// exits are not abort-only (an unproven stop beside another block) says
+/// nothing of it, and a provider-closed branch beside a block that offers an
+/// approval names the way to release it.
+fn managed_unknown_detail(unproven: bool, provider: bool, abort_only: bool) -> Option<String> {
+    let unproven_text = "managed stop authority is unproven or the bounded generation is exhausted; abort preserves generation and owner; abort is not stop or cleanup proof";
+    let provider_text = "a branch worker's provider error closed its generation as unknown (that stop is proven; no automatic provider retry of a worker exists)";
+    match (abort_only, unproven, provider) {
+        (true, true, true) => Some(format!("{provider_text}; also {unproven_text}")),
+        (true, false, true) => Some(format!(
+            "{provider_text}; abort preserves generation and owner"
+        )),
+        (true, true, false) => Some(unproven_text.to_owned()),
+        (false, _, true) => Some(format!(
+            "{provider_text}; this block's own exits stand, and a revision that leaves the task out or gives it a new attempt releases the branch"
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod managed_unknown_detail_tests {
+    use super::managed_unknown_detail;
+
+    #[test]
+    fn each_cause_is_named_and_none_hides_another() {
+        let both = managed_unknown_detail(true, true, true).unwrap();
+        assert!(
+            both.contains("provider error closed its generation")
+                && both.contains("also managed stop authority is unproven"),
+            "{both}"
+        );
+        let provider = managed_unknown_detail(false, true, true).unwrap();
+        assert!(
+            provider.contains("that stop is proven") && !provider.contains("unproven"),
+            "{provider}"
+        );
+        let unproven = managed_unknown_detail(true, false, true).unwrap();
+        assert!(
+            unproven.starts_with("managed stop authority is unproven")
+                && !unproven.contains("provider error"),
+            "{unproven}"
+        );
+    }
+
+    #[test]
+    fn a_block_that_is_not_abort_only_names_the_release_and_never_the_unproven_stop() {
+        let kept = managed_unknown_detail(false, true, false).unwrap();
+        assert!(
+            kept.contains("own exits stand") && kept.contains("releases the branch"),
+            "{kept}"
+        );
+        // An unproven stop beside a block with its own exits is not labelled managed_unknown.
+        assert_eq!(managed_unknown_detail(true, false, false), None);
+        assert_eq!(managed_unknown_detail(false, false, true), None);
     }
 }
 

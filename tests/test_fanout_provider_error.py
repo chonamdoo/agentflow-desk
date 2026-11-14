@@ -139,6 +139,8 @@ def test_a_non_consuming_error_is_task_unknown_provider_error_abort_only_and_con
     row = tp.status_row(rp, body)
     assert row["decision"] == {"decision": "blocked", "reason": "unknown_unresolved"}, (row["decision"], resumed.stdout)
     assert row["recovery"]["class"] == "abort_only", row["recovery"]
+    assert row["recovery"]["exits"] == ["abort"], row["recovery"]
+    assert "provider error closed its generation as unknown" in row["recovery"]["detail"], row["recovery"]
     assert "branch t1: its worker's provider error (overloaded) closed attempt 1 as unknown" in resumed.stdout, resumed.stdout
     # Nothing could ever launch t1 again, and nothing consumed an attempt: abort is the only exit.
     assert [r["payload"]["attempt"] for r in tp.of_task(rp, body, "attempt.reserved", "t1")] == [1]
@@ -312,3 +314,39 @@ def test_every_consuming_category_fails_the_branch_with_its_own_cause(af_bin: Pa
     run_both(rp, body)
     assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": category})]
     assert not tp.of_task(rp, body, "task.unknown", "t1")
+
+
+def test_a_closed_branch_is_named_whatever_block_comes_first_and_the_recovery_agrees(af_bin: Path, tmp_path: Path):
+    """A host commit to the integration workspace makes `int_moved` (exits git / continue) the block the run shows.
+    The branch a provider error closed Unknown still keeps the run from ever finishing: the recovery is abort-only
+    and every detail says so, instead of offering only the git / continue way out."""
+    rp, body = setup(af_bin, tmp_path, fail_t1_once("overloaded"))
+    run_both(rp, body)
+    ws = sh.ws_of(body)
+    rp.commit(ws, "host.txt", "host work\n", "host session commit")
+    moved = sh.cont(rp, body["run"])
+    assert tp.decision(moved) == {"decision": "blocked", "reason": "int_moved"}, moved.stdout + moved.stderr
+    row = tp.status_row(rp, body)
+    assert row["recovery"]["class"] == "abort_only" and row["recovery"]["exits"] == ["abort"], row["recovery"]
+    for text in (moved.stdout, json.dumps(row["recovery"])):
+        assert "provider error (overloaded) closed attempt 1 as unknown" in text or "provider error closed its generation" in text, text
+    assert "branch t1: its worker's provider error (overloaded) closed attempt 1 as unknown" in moved.stdout, moved.stdout
+
+
+def test_a_response_incomplete_the_provider_itself_reported_is_not_a_crash(af_bin: Path, tmp_path: Path):
+    """The contrast to the adapter's own `exit_code` guess: an error result naming `response_incomplete` is the
+    provider's report, a non-consuming category, so the branch closes Unknown even though the worker died."""
+    worker = ASSISTANT + '''
+if TASK == "t1" and ATTEMPT == 1:
+    assistant()
+    error("response_incomplete")
+    raise SystemExit(1)
+own()
+finish()
+'''
+    rp, body = setup(af_bin, tmp_path, worker)
+    run_both(rp, body)
+    errors = [(e["payload"]["category"], e["payload"]["observed_from"]) for e in tp.of_task(rp, body, "provider.error", "t1")]
+    assert errors == [("response_incomplete", "result")], errors
+    assert causes(rp, body, "task.unknown", "t1") == [(1, {"reason": "provider_error"})]
+    assert not tp.of_task(rp, body, "task.failed", "t1")

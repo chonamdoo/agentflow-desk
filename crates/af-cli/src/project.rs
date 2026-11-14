@@ -252,6 +252,64 @@ pub(crate) fn decision_own_detail(
     records: &[Record],
     decision: &Decision,
 ) -> Option<String> {
+    let base = own_detail(ws, records, decision);
+    if !matches!(decision, Decision::Blocked(_)) {
+        return base;
+    }
+    // A branch a worker's provider error closed Unknown is named beside
+    // whatever block the run shows (proposal parallel-fanout §10.5): the
+    // recovery class agrees with it (`af_core::recovery::of_decision`).
+    let closed = af_core::next::fold(records).provider_closed();
+    let abort_only = matches!(
+        af_core::recovery::of_decision(records, decision),
+        Some((af_core::recovery::Class::AbortOnly, _))
+    );
+    with_closed(base, &closed, abort_only)
+}
+
+/// `base` (the block's own detail) with the closed branches named. Abort-only:
+/// the closed branches lead and say abort is the one exit, the block's own
+/// advice follows as what also stands. Otherwise (the block offers an approval
+/// or an override): its advice leads, and the closed branches follow with the
+/// ways to release them.
+fn with_closed(
+    base: Option<String>,
+    closed: &[(String, u64, af_core::taxonomy::ProviderCategory)],
+    abort_only: bool,
+) -> Option<String> {
+    if closed.is_empty() {
+        return base;
+    }
+    let words: Vec<String> = closed
+        .iter()
+        .map(|(task, attempt, category)| {
+            let category = serde_json::to_value(category)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_owned))
+                .unwrap_or_default();
+            format!(
+                "branch {task}: its worker's provider error ({category}) closed attempt {attempt} as unknown"
+            )
+        })
+        .collect();
+    let words = words.join("; ");
+    Some(match (base, abort_only) {
+        (None, true) => format!(
+            "{words} — nothing is published or retried for it (an automatic provider retry of a worker is not built), so the run cannot finish: abort the run"
+        ),
+        (Some(base), true) => format!(
+            "{words} — nothing is published or retried for it (an automatic provider retry of a worker is not built), so the run cannot finish: abort the run; the block's own advice also stands: {base}"
+        ),
+        (None, false) => format!(
+            "{words} — nothing is published or retried for it; a revision that leaves the task out or gives it a new attempt releases it, otherwise abort the run"
+        ),
+        (Some(base), false) => format!(
+            "{base}; also {words} — nothing is published or retried for it; a revision that leaves the task out or gives it a new attempt releases it, otherwise abort the run"
+        ),
+    })
+}
+
+fn own_detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
     match decision {
         Decision::Blocked(Blocked::Budget) => {
             return Some(format!(
@@ -370,46 +428,22 @@ pub(crate) fn decision_own_detail(
         // INV-4: a branch rotation the fan-out defers until a worker launched
         // before the run's last revision has stopped.
         (Blocked::UnknownUnresolved, _) => {
-            let state = af_core::next::fold(records);
-            let closed = state.provider_closed();
-            let deferred = state.deferred_rotations();
-            let mut parts: Vec<String> = Vec::new();
-            if !closed.is_empty() {
-                let words: Vec<String> = closed
-                    .iter()
-                    .map(|(task, attempt, category)| {
-                        let category = serde_json::to_value(category)
-                            .ok()
-                            .and_then(|v| v.as_str().map(str::to_owned))
-                            .unwrap_or_default();
-                        format!(
-                            "branch {task}: its worker's provider error ({category}) closed attempt {attempt} as unknown"
-                        )
-                    })
-                    .collect();
-                parts.push(format!(
-                    "{} — nothing is published or retried for it (an automatic provider retry of a worker is not built): abort the run",
-                    words.join("; ")
-                ));
-            }
-            if !deferred.is_empty() {
-                let waits: Vec<String> = deferred
-                    .iter()
-                    .map(|(task, n)| {
-                        format!("branch {task}: its new attempt waits until attempt {n} has stopped")
-                    })
-                    .collect();
-                parts.push(format!(
-                    "{} — that worker was launched before the run's last revision and still runs \
-                     (INV-4: one running attempt per task); once its supervisor records the stop, \
-                     `af continue --worktree {ws}` reserves the new attempt",
-                    waits.join("; ")
-                ));
-            }
-            if parts.is_empty() {
+            let deferred = af_core::next::fold(records).deferred_rotations();
+            if deferred.is_empty() {
                 return None;
             }
-            parts.join("; also ")
+            let waits: Vec<String> = deferred
+                .iter()
+                .map(|(task, n)| {
+                    format!("branch {task}: its new attempt waits until attempt {n} has stopped")
+                })
+                .collect();
+            format!(
+                "{} — that worker was launched before the run's last revision and still runs \
+                 (INV-4: one running attempt per task); once its supervisor records the stop, \
+                 `af continue --worktree {ws}` reserves the new attempt",
+                waits.join("; ")
+            )
         }
         _ => return None,
     })
@@ -641,4 +675,64 @@ pub fn elapsed(records: &[Record]) -> Value {
         "provider_wait_s": split["provider_wait"],
         "resource_wait_s": split["resource_wait"],
     })
+}
+
+#[cfg(test)]
+mod closed_tests {
+    use super::with_closed;
+    use af_core::taxonomy::ProviderCategory;
+
+    fn closed() -> Vec<(String, u64, ProviderCategory)> {
+        vec![("t1".to_owned(), 1, ProviderCategory::Overloaded)]
+    }
+
+    #[test]
+    fn nothing_closed_leaves_the_detail_as_it_was() {
+        assert_eq!(with_closed(None, &[], true), None);
+        assert_eq!(with_closed(Some("x".into()), &[], false), Some("x".into()));
+    }
+
+    #[test]
+    fn an_abort_only_run_leads_with_the_closed_branch_and_abort_then_the_blocks_own_advice() {
+        let alone = with_closed(None, &closed(), true).unwrap();
+        assert!(
+            alone.starts_with(
+                "branch t1: its worker's provider error (overloaded) closed attempt 1 as unknown"
+            ) && alone.ends_with("abort the run"),
+            "{alone}"
+        );
+        let both = with_closed(
+            Some("run `af continue` to reserve the new attempt".into()),
+            &closed(),
+            true,
+        )
+        .unwrap();
+        let (lead, rest) = both.split_once("abort the run").unwrap();
+        assert!(lead.starts_with("branch t1:"), "{both}");
+        assert!(
+            rest.contains("the block's own advice also stands: run `af continue` to reserve"),
+            "{both}"
+        );
+    }
+
+    #[test]
+    fn a_block_that_offers_an_approval_leads_and_the_closed_branch_names_how_it_is_released() {
+        let both = with_closed(
+            Some("approve it with `af continue --approve T`".into()),
+            &closed(),
+            false,
+        )
+        .unwrap();
+        assert!(
+            both.starts_with("approve it with `af continue --approve T`; also branch t1:"),
+            "{both}"
+        );
+        assert!(
+            both.contains(
+                "a revision that leaves the task out or gives it a new attempt releases it"
+            ),
+            "{both}"
+        );
+        assert!(!both.contains("the run cannot finish"), "{both}");
+    }
 }
