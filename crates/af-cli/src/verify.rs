@@ -2686,10 +2686,14 @@ fn remove_tree(root: &Path) -> io::Result<()> {
 /// named by the seq of the job's first `incomplete` pre-record; the job's
 /// pre-records are that record and the `incomplete` records of `sha`
 /// appended with it (consecutive seqs).
+///
+/// `other_than`: a job owned by that pid does not count (the status note
+/// names jobs of *other* processes; the starter passes `None`).
 fn in_flight(
     root: &Path,
     records: &[Record],
     sha: &str,
+    other_than: Option<u32>,
 ) -> std::collections::BTreeMap<String, String> {
     let mut busy = std::collections::BTreeMap::new();
     let Ok(entries) = fs::read_dir(root) else {
@@ -2704,7 +2708,9 @@ fn in_flight(
         else {
             continue;
         };
-        if !owner_of(&path).is_some_and(|(pid, start)| af_sandbox::still_running(pid, start)) {
+        if !owner_of(&path).is_some_and(|(pid, start)| {
+            Some(pid) != other_than && af_sandbox::still_running(pid, start)
+        }) {
             continue;
         }
         for r in records.iter().skip_while(|r| r.seq < first) {
@@ -2742,7 +2748,7 @@ pub(crate) fn running_note(
         .join("verify")
         .join(repo_id(records))
         .join(run);
-    let busy = in_flight(&root, records, sha);
+    let busy = in_flight(&root, records, sha, Some(std::process::id()));
     let mut oldest: Option<i64> = None;
     for id in stacks {
         let at = crate::project::epoch_seconds(busy.get(id.as_str())?)?;
@@ -2988,7 +2994,7 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         // 2026-11-07 (Stage 3b): a job of the same `(sha, stack)` that a live
         // owner is running is not started again — two jobs on one Gradle home
         // and cache made start failures and a dead daemon into `fail`.
-        let busy = in_flight(&root, &records, sha);
+        let busy = in_flight(&root, &records, sha, None);
         let mut members: Vec<StackProfile> = Vec::new();
         for id in group
             .iter()
@@ -3661,5 +3667,42 @@ mod tests {
                 "{required} {enforced} {probe:?}"
             );
         }
+    }
+
+    /// §33.14: the status note names jobs of *other* processes — a job the
+    /// calling process itself owns counts as in flight for the starter
+    /// (`other_than: None`) and not for the note.
+    #[test]
+    fn in_flight_can_leave_out_the_callers_own_job() {
+        let me = std::process::id();
+        let root = std::env::temp_dir().join(format!("af-in-flight-{me}"));
+        let _ = fs::remove_dir_all(&root);
+        own(&root.join("7")).expect("owner file");
+        let record = Record {
+            seq: 7,
+            ts: "2026-11-14T00:00:00Z".to_owned(),
+            kind: "evidence.verify".to_owned(),
+            task: None,
+            attempt: None,
+            actor: serde_json::from_value(json!({"kind": "controller"})).expect("actor"),
+            payload: Payload::EvidenceVerify(af_core::record::EvidenceVerify {
+                sha: "a".repeat(40),
+                tree_hash: "b".repeat(40),
+                result: VerifyResult::Incomplete,
+                reason: None,
+                stack_id: None,
+                flaky: false,
+                rerun_seq: None,
+                receipt: None,
+            }),
+            hash: String::new(),
+        };
+        let sha = "a".repeat(40);
+        let records = [record];
+        let starter = in_flight(&root, &records, &sha, None);
+        let other = in_flight(&root, &records, &sha, Some(me));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(starter.keys().collect::<Vec<_>>(), ["default"]);
+        assert!(other.is_empty(), "{other:?}");
     }
 }
