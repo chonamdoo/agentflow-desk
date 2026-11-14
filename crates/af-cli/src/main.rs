@@ -56,6 +56,7 @@ mod project;
 mod recorder;
 mod render_cmd;
 mod review;
+mod review_excerpt;
 mod routing;
 mod runsel;
 mod sandbox_cmd;

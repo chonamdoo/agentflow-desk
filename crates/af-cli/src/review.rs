@@ -52,7 +52,8 @@ use af_sandbox::{Backend, Limits, ReviewerPaths};
 use serde_json::{Map, Value, json};
 
 use crate::gitctl::{Ctl, Mode};
-use crate::store::RunDir;
+use crate::review_excerpt;
+use crate::store::{RunDir, RunLock};
 use crate::verify::{self, Context};
 use crate::{VERSION, decl};
 
@@ -93,6 +94,8 @@ fn skill_bytes(body: &[u8], inject: &[(String, String, Vec<u8>)]) -> usize {
 struct Collected {
     review: Option<Map<String, Value>>,
     provider_error: Option<Map<String, Value>>,
+    /// §35 18: the classification excerpt kept beside the diagnostic copy.
+    excerpt: Option<Vec<u8>>,
     output: Option<Vec<u8>>,
     call: Map<String, Value>,
 }
@@ -1518,6 +1521,22 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 Some(verify::rec("evidence.review", payload))
             }
         };
+        let excerpt = outage
+            .as_ref()
+            .map(|obs| match slot.reviewer.provider.as_str() {
+                "claude" => review_excerpt::claude(
+                    &slot.call_id,
+                    outcome.as_ref().map_or(&[][..], |o| &o.stdout),
+                    obs,
+                    leaked,
+                ),
+                _ => review_excerpt::codex(
+                    &slot.call_id,
+                    outcome.as_ref().map_or(&[][..], |o| &o.stderr),
+                    obs,
+                    leaked,
+                ),
+            });
         let provider_error = outage.map(|obs| {
             verify::rec(
                 "provider.error",
@@ -1566,6 +1585,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
         results.push(Collected {
             review: fact,
             provider_error,
+            excerpt,
             output: review_text,
             call,
         });
@@ -1624,13 +1644,10 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     {
         for done in &results {
             if let Some(error) = &done.provider_error {
-                appended.extend(verify::append_held(
-                    cx.dir,
-                    &lock,
-                    cx.run,
-                    vec![error.clone()],
-                    &[None],
-                )?);
+                let seqs =
+                    verify::append_held(cx.dir, &lock, cx.run, vec![error.clone()], &[None])?;
+                keep_excerpt(cx, &lock, done.excerpt.as_deref(), &seqs);
+                appended.extend(seqs);
             }
             appended.extend(verify::append_held(
                 cx.dir,
@@ -1657,13 +1674,9 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     }
     for done in results {
         if let Some(error) = done.provider_error {
-            appended.extend(verify::append_held(
-                cx.dir,
-                &lock,
-                cx.run,
-                vec![error],
-                &[None],
-            )?);
+            let seqs = verify::append_held(cx.dir, &lock, cx.run, vec![error], &[None])?;
+            keep_excerpt(cx, &lock, done.excerpt.as_deref(), &seqs);
+            appended.extend(seqs);
         }
         if let Some(fact) = done.review {
             let seq = keep_then_append(
@@ -1705,6 +1718,17 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
     })
 }
 
+/// §35 18: the classification excerpt of the `provider.error` just appended
+/// (`seqs` = its record), beside the diagnostic copy. Its failure changes no
+/// fact and no exit code (#234).
+fn keep_excerpt(cx: &Context<'_>, lock: &RunLock, excerpt: Option<&[u8]>, seqs: &[u64]) {
+    if let (Some(bytes), Some(seq)) = (excerpt, seqs.first()) {
+        let _ = cx
+            .dir
+            .write_in(lock, "review", &format!("{seq}.provider-error.json"), bytes);
+    }
+}
+
 fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u64>, Fail> {
     let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
     let records = verify::read_locked(cx.dir, cx.run)?;
@@ -1717,13 +1741,9 @@ fn keep_observed_costs(cx: &Context<'_>, results: &[Collected]) -> Result<Vec<u6
         // recovery. Preserve its diagnostic fact before the cost, exactly
         // as normal collection does, without adopting review evidence.
         if let Some(error) = &done.provider_error {
-            appended.extend(verify::append_held(
-                cx.dir,
-                &lock,
-                cx.run,
-                vec![error.clone()],
-                &[None],
-            )?);
+            let seqs = verify::append_held(cx.dir, &lock, cx.run, vec![error.clone()], &[None])?;
+            keep_excerpt(cx, &lock, done.excerpt.as_deref(), &seqs);
+            appended.extend(seqs);
         }
         appended.extend(verify::append_held(
             cx.dir,
