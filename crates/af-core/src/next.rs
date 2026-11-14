@@ -4716,61 +4716,99 @@ mod parallel_tests {
         }
     }
 
-    /// Mutation guard (M-28): `max_node_invocations` is a hard bound — however
-    /// small it is, the run never enters more node invocations than that
-    /// (the run-level check, the edge check and both fan-out instance
-    /// checks each hold one boundary), and a roomy one blocks nothing.
+    /// Mutation guard (M-28): `max_node_invocations` is a hard bound on the
+    /// run's invocation count — however small it is, the fold never counts
+    /// more than that (the fan-out instance entry and instance edge checks
+    /// each hold their own boundary here), and a roomy pin blocks nothing.
     #[test]
-    fn graph_fuel_bounds_node_invocations_at_every_entry_point() {
-        let scenario = |fuel: Option<u64>| -> (usize, Option<Blocked>) {
+    fn graph_fuel_bounds_the_invocation_count_at_every_pin() {
+        let scenario = |fuel: Option<u64>| -> (u64, Option<Blocked>) {
             let mut list = base();
             list[0]["payload"]["max_node_invocations"] = json!(fuel);
-            let entered = |list: &[Map<String, Value>]| {
-                list.iter().filter(|r| r["type"] == "node.entered").count()
-            };
+            let count = |list: &[Map<String, Value>]| fold(&records(list)).count() as u64;
             let stop = |step: &Next| match &step.decision {
                 Decision::Blocked(b) => Some(b.clone()),
                 _ => None,
             };
             let step = drive(&mut list);
             if let Some(b) = stop(&step) {
-                return (entered(&list), Some(b));
+                return (count(&list), Some(b));
             }
             list.push(rec("plan.validated", json!({"rev": 1, "cause": "initial", "spec_rev": 1,
                 "tasks": [{"task_id": "t2", "def_digest": "d2"}, {"task_id": "t1", "def_digest": "d1"}]}), None, None));
             let step = drive(&mut list);
             if let Some(b) = stop(&step) {
-                return (entered(&list), Some(b));
+                return (count(&list), Some(b));
             }
             for (task, cand) in [("t1", "c1"), ("t2", "c2")] {
                 publish(&mut list, task, cand, "s1");
                 let step = drive(&mut list);
                 if let Some(b) = stop(&step) {
-                    return (entered(&list), Some(b));
+                    return (count(&list), Some(b));
                 }
                 verified(&mut list, task, cand, "green");
                 let step = drive(&mut list);
                 if let Some(b) = stop(&step) {
-                    return (entered(&list), Some(b));
+                    return (count(&list), Some(b));
                 }
             }
-            (entered(&list), None)
+            (count(&list), None)
         };
-        let (_, roomy) = scenario(None);
+        let (needed, roomy) = scenario(None);
         assert_eq!(roomy, None, "no fuel pin: the scenario runs through");
-        let mut blocked_at_least_once = false;
-        for fuel in 1..=12u64 {
-            let (entered, blocked) = scenario(Some(fuel));
-            assert!(
-                entered as u64 <= fuel,
-                "fuel {fuel}: {entered} invocations entered"
-            );
-            if blocked.is_some() {
-                assert_eq!(blocked, Some(Blocked::GraphFuel), "fuel {fuel}");
-                blocked_at_least_once = true;
+        for fuel in 1..needed {
+            let (count, blocked) = scenario(Some(fuel));
+            assert!(count <= fuel, "fuel {fuel}: {count} invocations counted");
+            assert_eq!(blocked, Some(Blocked::GraphFuel), "fuel {fuel}");
+        }
+        assert_eq!(scenario(Some(needed)), (needed, None), "exactly enough");
+    }
+
+    /// Mutation guard (M-28, run-level fuel): an invocation count already
+    /// past `max_node_invocations` blocks the run even when no edge is
+    /// ready — the edge-time check (`count + 1 > fuel`) never sees a spec
+    /// node that still waits for its baseline, so this layer holds alone.
+    #[test]
+    fn a_run_past_its_invocation_bound_blocks_without_any_ready_edge() {
+        let waiting = |fuel: u64| {
+            let mut list: Vec<Map<String, Value>> = base().into_iter().take(4).collect();
+            list[0]["payload"]["max_node_invocations"] = json!(fuel);
+            fold(&records(&list)).next_step().decision
+        };
+        assert_eq!(waiting(0), Decision::Blocked(Blocked::GraphFuel));
+        assert_ne!(waiting(1), Decision::Blocked(Blocked::GraphFuel));
+    }
+
+    /// Mutation guard (M-28, conflict retry cap): at `max_attempts` the
+    /// conflict that would need one more retry blocks at once — no new
+    /// instance of the branch is entered first (the reserve-time check
+    /// would catch it only after that entry).
+    #[test]
+    fn a_capped_integration_conflict_enters_no_further_instance() {
+        let entered = |list: &[Map<String, Value>]| {
+            list.iter().filter(|r| r["type"] == "node.entered").count()
+        };
+        let mut list = to_fan_out();
+        for round in 1..=6u64 {
+            let c = alloc::format!("conflict-{round}");
+            publish(&mut list, "t1", &c, "s1");
+            drive(&mut list);
+            let n = attempt(&list, "t1");
+            let before = entered(&list);
+            list.push(rec(
+                "integration.conflict",
+                json!({"paths": ["src/x"]}),
+                Some("t1"),
+                Some(n),
+            ));
+            let step = drive(&mut list);
+            if step.decision == Decision::Blocked(Blocked::AttemptCap) {
+                assert_eq!(round, 3, "max_attempts is 2: the third conflict caps");
+                assert_eq!(entered(&list), before, "the cap enters no further instance");
+                return;
             }
         }
-        assert!(blocked_at_least_once);
+        panic!("conflicts never reached attempt_cap");
     }
 
     /// P8: rework rounds are counted per branch; a verify error is
