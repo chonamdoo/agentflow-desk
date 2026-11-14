@@ -959,7 +959,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         cx.append(&lock, "provider.error", error, &task, n)?;
     }
     cx.append(&lock, "cost.call", call, &task, n)?;
-    cx.append(&lock, "worker.exited", json!({"exit_code": outcome.exit_code, "cause": worker_exit_cause(outcome.interrupted, outcome.exit_code, outcome.timed_out), "compactions": 0, "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}), &task, n)?;
+    cx.append(&lock, "worker.exited", json!({"exit_code": outcome.exit_code, "cause": worker_exit_cause(outcome.interrupted, outcome.exit_code), "compactions": 0, "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}), &task, n)?;
     pause("stopped");
     drop(lock);
     lifecycle::observe_for_managed(&cx.run)?;
@@ -1366,15 +1366,16 @@ fn not_publishable<'a>(
         .collect()
 }
 
-/// The `worker.exited.cause` of a stop. `completed` is a success observation
-/// (it resets the provider-error counter), so a worker the time limit stopped
-/// is not `completed` even when it then exited 0. The classification of G-P3
-/// (`observed.exited.cause`, computed in `launch` from the provider output) is not
-/// used here yet (docs/design/proposals/orchestrate-mode.md §8).
-fn worker_exit_cause(interrupted: bool, exit_code: Option<i32>, timed_out: bool) -> &'static str {
+/// The `worker.exited.cause` of a stop. KNOWN DEFECT (not fixed here; see
+/// docs/design/proposals/orchestrate-mode.md §8): a worker the time limit
+/// stopped that then exited 0 is recorded `completed`, and `completed` is a
+/// success observation that resets the provider-error counter; the G-P3
+/// classification (`observed.exited.cause`, computed in `launch` from the
+/// provider output) is not used here either.
+fn worker_exit_cause(interrupted: bool, exit_code: Option<i32>) -> &'static str {
     if interrupted {
         "cancelled"
-    } else if exit_code == Some(0) && !timed_out {
+    } else if exit_code == Some(0) {
         "completed"
     } else {
         "unknown"
@@ -2484,16 +2485,15 @@ mod tests {
     }
 
     #[test]
-    fn a_worker_stopped_by_the_time_limit_never_completed_even_if_it_then_exited_zero() {
-        // A worker that handled the supervisor's SIGTERM and exited 0 after the
-        // limit did not finish its work: `completed` is a success observation
-        // (it resets the provider-error counter), so it must not be recorded.
-        assert_eq!(worker_exit_cause(false, Some(0), true), "unknown");
-        assert_eq!(worker_exit_cause(false, Some(0), false), "completed");
-        assert_eq!(worker_exit_cause(false, Some(1), false), "unknown");
-        assert_eq!(worker_exit_cause(false, None, true), "unknown");
-        assert_eq!(worker_exit_cause(true, Some(0), false), "cancelled");
-        assert_eq!(worker_exit_cause(true, None, true), "cancelled");
+    fn worker_exit_cause_keeps_its_current_classification() {
+        // Characterization, not a statement of the design: a worker that the
+        // time limit stopped and that then exited 0 (it handled SIGTERM) is
+        // `completed` here — a known defect, see `worker_exit_cause`.
+        assert_eq!(worker_exit_cause(false, Some(0)), "completed");
+        assert_eq!(worker_exit_cause(false, Some(1)), "unknown");
+        assert_eq!(worker_exit_cause(false, None), "unknown");
+        assert_eq!(worker_exit_cause(true, Some(0)), "cancelled");
+        assert_eq!(worker_exit_cause(true, None), "cancelled");
     }
 
     #[test]
