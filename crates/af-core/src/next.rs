@@ -4026,6 +4026,55 @@ mod tests {
         assert!(st.keys.is_empty() && st.receipts.is_empty());
     }
 
+    /// Mutation guard (M-1/M-2/M-4/M-5): every recorded verify result takes
+    /// exactly its route — `green`/`fail`/`error` are keys (an `error` stack
+    /// stays unsettled), `incomplete` is unsettled, `unavailable` holds
+    /// `gate_unavailable`, `invalid` holds `verify_invalid` or, for
+    /// `metadata_changed`, `repo_metadata_tampered`. A red result that routed
+    /// as green, or an environment failure that routed as a rework, would
+    /// each change one row.
+    #[test]
+    fn each_verify_result_takes_exactly_its_route() {
+        let state_of = |result: &str, reason: Option<&str>| {
+            let mut payload = json!({"sha": "g", "tree_hash": "g", "result": result,
+                                     "stack_id": "s", "flaky": false});
+            if let Some(r) = reason {
+                payload["reason"] = json!(r);
+            }
+            let read = read(
+                &ledger(vec![tf_tree("g"), rec("evidence.verify", payload)]),
+                RUN,
+            );
+            assert!(read.error.is_none(), "{:?}", read.error);
+            let state = fold(&read.ledger.records);
+            let mut policy = state.policy().expect("pinned");
+            policy.stacks = serde_json::from_value(json!([{
+                "id": "s", "profile": "p", "digest": "d", "root": ".", "provision_root": ".",
+                "depends_on": [], "gates_always": false, "selected_by": "explicit",
+                "overrides_team": false, "ignored_overrides": [], "signals": []}]))
+            .expect("a stack pin");
+            let st = state.verify_state(&policy, 0).expect("a tree");
+            let keys: Vec<&str> = st.keys.iter().copied().collect();
+            (keys, st.unsettled.len(), st.receipts.len(), st.blocked)
+        };
+        assert_eq!(state_of("green", None), (vec!["green"], 0, 1, None));
+        assert_eq!(state_of("fail", None), (vec!["fail"], 0, 1, None));
+        assert_eq!(state_of("error", None), (vec!["error"], 1, 1, None));
+        assert_eq!(state_of("incomplete", None), (vec![], 1, 0, None));
+        assert_eq!(
+            state_of("unavailable", None),
+            (vec![], 1, 0, Some(Blocked::GateUnavailable))
+        );
+        assert_eq!(
+            state_of("invalid", Some("checkout_changed")),
+            (vec![], 1, 0, Some(Blocked::VerifyInvalid))
+        );
+        assert_eq!(
+            state_of("invalid", Some("metadata_changed")),
+            (vec![], 1, 0, Some(Blocked::RepoMetadataTampered))
+        );
+    }
+
     #[test]
     fn the_three_leader_axes_come_from_recorded_observations_only() {
         assert_eq!(blocked(&ledger(vec![])), None);
@@ -4667,6 +4716,63 @@ mod parallel_tests {
         }
     }
 
+    /// Mutation guard (M-28): `max_node_invocations` is a hard bound — however
+    /// small it is, the run never enters more node invocations than that
+    /// (the run-level check, the edge check and both fan-out instance
+    /// checks each hold one boundary), and a roomy one blocks nothing.
+    #[test]
+    fn graph_fuel_bounds_node_invocations_at_every_entry_point() {
+        let scenario = |fuel: Option<u64>| -> (usize, Option<Blocked>) {
+            let mut list = base();
+            list[0]["payload"]["max_node_invocations"] = json!(fuel);
+            let entered = |list: &[Map<String, Value>]| {
+                list.iter().filter(|r| r["type"] == "node.entered").count()
+            };
+            let stop = |step: &Next| match &step.decision {
+                Decision::Blocked(b) => Some(b.clone()),
+                _ => None,
+            };
+            let step = drive(&mut list);
+            if let Some(b) = stop(&step) {
+                return (entered(&list), Some(b));
+            }
+            list.push(rec("plan.validated", json!({"rev": 1, "cause": "initial", "spec_rev": 1,
+                "tasks": [{"task_id": "t2", "def_digest": "d2"}, {"task_id": "t1", "def_digest": "d1"}]}), None, None));
+            let step = drive(&mut list);
+            if let Some(b) = stop(&step) {
+                return (entered(&list), Some(b));
+            }
+            for (task, cand) in [("t1", "c1"), ("t2", "c2")] {
+                publish(&mut list, task, cand, "s1");
+                let step = drive(&mut list);
+                if let Some(b) = stop(&step) {
+                    return (entered(&list), Some(b));
+                }
+                verified(&mut list, task, cand, "green");
+                let step = drive(&mut list);
+                if let Some(b) = stop(&step) {
+                    return (entered(&list), Some(b));
+                }
+            }
+            (entered(&list), None)
+        };
+        let (_, roomy) = scenario(None);
+        assert_eq!(roomy, None, "no fuel pin: the scenario runs through");
+        let mut blocked_at_least_once = false;
+        for fuel in 1..=12u64 {
+            let (entered, blocked) = scenario(Some(fuel));
+            assert!(
+                entered as u64 <= fuel,
+                "fuel {fuel}: {entered} invocations entered"
+            );
+            if blocked.is_some() {
+                assert_eq!(blocked, Some(Blocked::GraphFuel), "fuel {fuel}");
+                blocked_at_least_once = true;
+            }
+        }
+        assert!(blocked_at_least_once);
+    }
+
     /// P8: rework rounds are counted per branch; a verify error is
     /// `@blocked` and consumes no round.
     #[test]
@@ -4738,6 +4844,46 @@ mod parallel_tests {
         // The environment returns: the same candidate verifies green.
         verified(&mut list, "t1", "c1", "green");
         assert_eq!(drive(&mut list).decision, Decision::Spawn);
+    }
+
+    /// Mutation guard (M-1/M-5): a fan-out branch's verify result that is
+    /// neither green nor a rework `fail` never settles as green — an
+    /// unavailable gate and an invalid receipt each hold their own block
+    /// and consume neither a rework round nor an attempt.
+    #[test]
+    fn a_branch_verify_that_is_unavailable_or_invalid_blocks_and_consumes_nothing() {
+        for (result, reason, expected) in [
+            ("unavailable", None, Blocked::GateUnavailable),
+            ("invalid", Some("checkout_changed"), Blocked::VerifyInvalid),
+            (
+                "invalid",
+                Some("metadata_changed"),
+                Blocked::RepoMetadataTampered,
+            ),
+        ] {
+            let mut list = to_fan_out();
+            publish(&mut list, "t1", "c1", "s1");
+            drive(&mut list);
+            let n = attempt(&list, "t1");
+            let mut payload = json!({"sha": "c1", "tree_hash": "Tc1", "result": result,
+                                     "stack_id": "default", "flaky": false});
+            if let Some(r) = reason {
+                payload["reason"] = json!(r);
+            }
+            list.push(rec("evidence.verify", payload, Some("t1"), Some(n)));
+            let step = drive(&mut list);
+            assert_eq!(
+                step.decision,
+                Decision::Blocked(expected),
+                "{result} {reason:?}"
+            );
+            assert!(
+                !records(&list).iter().any(|r| matches!(&r.payload,
+                    Payload::EdgeTaken(e) if e.class == crate::record::EdgeClass::Rework)),
+                "{result} {reason:?}"
+            );
+            assert_eq!(reserved(&list, "t1").len(), 1, "{result} {reason:?}");
+        }
     }
 
     /// No agent marks a task complete: the exit needs the green receipt of
