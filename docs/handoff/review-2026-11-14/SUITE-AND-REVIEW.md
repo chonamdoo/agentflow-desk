@@ -31,7 +31,7 @@
 
 ### A3. pytest — 파일 단위
 
-방식은 다음과 같다. `AF_BIN=<위 바이너리> uv run --project tests --locked pytest -q -p no:cacheprovider -rfEs --basetemp <파일별 디렉터리> <파일>`. 각 파일이 끝나면 basetemp를 지웠다. 두 파일씩 병렬로 돌렸다(`xargs -P 2`). 파일은 `tests/test_*.py` 102개다(`tests/` 하위 디렉터리에는 시험 파일이 없음). basetemp는 세션 scratchpad 아래의 긴 경로이고, 그래서 아래 알려진 실패가 재현됐다.
+방식은 다음과 같다. `AF_BIN=<위 바이너리> uv run --project tests --locked pytest -q -p no:cacheprovider -rfEs --basetemp <파일별 디렉터리> <파일>`. 각 파일이 끝나면 basetemp를 지웠다. 두 파일씩 병렬로 돌렸다(`xargs -P 2`). 파일은 102개다: `tests/test_*.py` 97개와 하위 디렉터리 5개(`concurrency/test_concurrency_index.py`·`test_t3_kill_seam.py`·`test_t6_four_int_ws.py`, `recovery/test_provider_recovery.py`·`test_recovery_matrix.py`; 2026-11-14 정정 — 처음 판은 하위 디렉터리에 시험이 없다고 잘못 적었다). basetemp는 세션 scratchpad 아래의 긴 경로이고, 그래서 아래 알려진 실패가 재현됐다.
 
 **합계: 102개 파일, 2,319 pass / 1 fail / 4 skip / 수집 오류 1(파일 1개 전체)**
 
@@ -307,4 +307,13 @@ skip(모두 환경 사유, 시험 자신의 판정):
 - `cargo test --workspace --locked --no-fail-fast`: 505 통과 / 0 실패 / 5 ignored(이전 496 / 1).
 - release musl 빌드 + `check-release-binary.sh` 통과.
 - pytest 28개 파일(`test_skill*`·`test_verify*`·`test_review*`·`test_reviewer*`·`test_composition*`·`test_codex_omp_adapters`·`test_install`·`test_export`): 모두 rc 0, skip은 `test_verify_jvm`의 android-sdk 1건뿐.
-- 102개 파일 전체 재실행은 하지 않았다. 바뀐 코드가 닿는 파일만 다시 돌렸다.
+
+### 수정 후 pytest 102개 파일 전체 재실행 (HEAD `e68dcf4`)
+
+방식은 A3와 같다(release musl 바이너리, 파일 단위, 파일별 basetemp는 끝나면 삭제, `-P 2`).
+
+**합계: 102개 파일, 2,332 pass / 1 fail / 4 skip / 수집 오류 0**(수정 전 2,319 / 1 / 4 / 수집 오류 1. 늘어난 13건 = 수집이 복구된 `test_composition_schema` 10건 + 새 guard 3건)
+
+- 실패 1건은 알려진 환경 실패다: `test_sandbox_hardening.py::test_unix_socket_by_pathname_is_not_mediated` — `OSError: AF_UNIX path too long`(긴 basetemp).
+- skip 4건은 수정 전과 같다(root·android-sdk 사유).
+- 그 밖의 101개 파일은 rc 0이다.
