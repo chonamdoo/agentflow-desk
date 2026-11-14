@@ -4026,7 +4026,8 @@ mod tests {
         assert!(st.keys.is_empty() && st.receipts.is_empty());
     }
 
-    /// Mutation guard (M-1/M-2/M-4/M-5): every recorded verify result takes
+    /// Mutation guard (M-1/M-5; the receipt rules M-2/M-4 live in `gate.rs`):
+    /// every recorded verify result takes
     /// exactly its route — `green`/`fail`/`error` are keys (an `error` stack
     /// stays unsettled), `incomplete` is unsettled, `unavailable` holds
     /// `gate_unavailable`, `invalid` holds `verify_invalid` or, for
@@ -4766,49 +4767,85 @@ mod parallel_tests {
 
     /// Mutation guard (M-28, run-level fuel): an invocation count already
     /// past `max_node_invocations` blocks the run even when no edge is
-    /// ready — the edge-time check (`count + 1 > fuel`) never sees a spec
-    /// node that still waits for its baseline, so this layer holds alone.
+    /// ready — the edge-time check (`count + 1 > fuel`) never sees a plan
+    /// node that still waits for its plan, so this layer holds alone. The
+    /// pin is a real one (`max_node_invocations` is at least 1): the run
+    /// sits at the plan node with two invocations (spec, plan) counted and
+    /// a fuel of 1.
     #[test]
     fn a_run_past_its_invocation_bound_blocks_without_any_ready_edge() {
-        let waiting = |fuel: u64| {
-            let mut list: Vec<Map<String, Value>> = base().into_iter().take(4).collect();
-            list[0]["payload"]["max_node_invocations"] = json!(fuel);
-            fold(&records(&list)).next_step().decision
-        };
-        assert_eq!(waiting(0), Decision::Blocked(Blocked::GraphFuel));
-        assert_ne!(waiting(1), Decision::Blocked(Blocked::GraphFuel));
+        let mut list: Vec<Map<String, Value>> = base().into_iter().take(5).collect();
+        list[0]["payload"]["max_node_invocations"] = json!(2);
+        let step = drive(&mut list);
+        assert_eq!(
+            step.decision,
+            Decision::Render,
+            "at the plan node, nothing ready"
+        );
+        assert_eq!(fold(&records(&list)).count(), 2);
+        let decision = |list: &[Map<String, Value>]| fold(&records(list)).next_step().decision;
+        assert_ne!(decision(&list), Decision::Blocked(Blocked::GraphFuel));
+        list[0]["payload"]["max_node_invocations"] = json!(1);
+        assert_eq!(decision(&list), Decision::Blocked(Blocked::GraphFuel));
     }
 
     /// Mutation guard (M-28, conflict retry cap): at `max_attempts` the
     /// conflict that would need one more retry blocks at once — no new
     /// instance of the branch is entered first (the reserve-time check
-    /// would catch it only after that entry).
+    /// would catch it only after that entry). Both branches go the
+    /// protocol's way — published, verified green, `merge` — and t1 is
+    /// integrated; then t2's candidate conflicts round after round with the
+    /// integration head observed again.
     #[test]
     fn a_capped_integration_conflict_enters_no_further_instance() {
         let entered = |list: &[Map<String, Value>]| {
             list.iter().filter(|r| r["type"] == "node.entered").count()
         };
         let mut list = to_fan_out();
-        for round in 1..=6u64 {
-            let c = alloc::format!("conflict-{round}");
-            publish(&mut list, "t1", &c, "s1");
+        for t in ["t1", "t2"] {
+            let c = alloc::format!("c-{t}");
+            publish(&mut list, t, &c, "s1");
             drive(&mut list);
-            let n = attempt(&list, "t1");
+            verified(&mut list, t, &c, "green");
+            drive(&mut list);
+        }
+        assert_eq!(drive(&mut list).decision, Decision::Merge);
+        list.push(rec(
+            "integration.merged",
+            json!({"sha": "c-t1"}),
+            Some("t1"),
+            Some(1),
+        ));
+        let head = "c-t1".to_owned();
+        for round in 1..=3u64 {
+            let n = attempt(&list, "t2");
             let before = entered(&list);
             list.push(rec(
                 "integration.conflict",
-                json!({"paths": ["src/x"]}),
-                Some("t1"),
+                json!({"paths": ["f"]}),
+                Some("t2"),
                 Some(n),
             ));
+            list.push(tree(&head, true));
             let step = drive(&mut list);
-            if step.decision == Decision::Blocked(Blocked::AttemptCap) {
-                assert_eq!(round, 3, "max_attempts is 2: the third conflict caps");
+            if round == 3 {
+                // max_attempts is 2: the third conflict is the cap.
+                assert_eq!(step.decision, Decision::Blocked(Blocked::AttemptCap));
                 assert_eq!(entered(&list), before, "the cap enters no further instance");
                 return;
             }
+            assert_eq!(step.decision, Decision::Spawn, "round {round}");
+            assert_eq!(
+                reserved(&list, "t2").last().unwrap().1,
+                "Retry",
+                "round {round}"
+            );
+            let c = alloc::format!("c-t2-{round}");
+            publish(&mut list, "t2", &c, &head);
+            drive(&mut list);
+            verified(&mut list, "t2", &c, "green");
+            assert_eq!(drive(&mut list).decision, Decision::Merge, "round {round}");
         }
-        panic!("conflicts never reached attempt_cap");
     }
 
     /// P8: rework rounds are counted per branch; a verify error is

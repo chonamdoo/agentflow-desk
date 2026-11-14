@@ -179,9 +179,9 @@ mod tests {
         assert_eq!(classify(&exited(0)).0, Outcome::Green);
     }
 
-    /// Mutation guard (M-1): a gate killed by a signal, and an unreaped or
-    /// timed-out one, is never green — even when the receipt it left reads
-    /// clean, and a signal death is a red gate, not an environment error.
+    /// Mutation guard (M-1): a gate killed by a signal, and an unreaped one,
+    /// is never green — even when the receipt it left reads clean, and a
+    /// signal death is a red gate, not an environment error.
     #[test]
     fn a_gate_killed_by_a_signal_is_red_never_green() {
         let killed = Observed {

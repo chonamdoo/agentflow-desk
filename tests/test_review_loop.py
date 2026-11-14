@@ -629,6 +629,7 @@ def test_an_open_blocking_decision_withholds_the_plan_request_until_answered(af_
                                    lf.node_entered("i1", "spec", "spec"), lf.spec_baselined(),
                                    lf.attempt_reserved("t1", 1)])
     assert run.decision() == {"decision": "render"}  # no decision open: the plan is asked for
+    assert run.edges()[-1]["to_path"] == "plan"  # the render came from the plan node, not the spec node
     run.add(_opened("d1"))
     assert run.decision() == USER_PENDING
     run.add(_answer("d1", _seq(run, "decision.opened")))
