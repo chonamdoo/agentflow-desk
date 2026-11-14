@@ -40,17 +40,23 @@ use crate::principal::{self, Principal};
 use crate::store::RunDir;
 use crate::{VERSION, claim, decl, project, stack};
 
-pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--spec <file>] \
+pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--route <file>] [--spec <file>] \
                          [--profile <id>[:<root>]] [--model <role>=<name>]… [--allow-dirty] \
                          [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed]";
 
 pub const RENDER_FORMAT: &str = af_core::render::RENDER_FORMAT;
 const LOADER_FORMAT: &str = af_core::graph::LOADER_FORMAT;
 const TASK: &str = "t1";
+/// The session attempt's task id of a run whose graph fans out (proposal
+/// parallel-fanout §3.2, unit brief P1).
+const SESSION_TASK_PARALLEL: &str = "_run";
 
 #[derive(Debug, Default)]
 pub struct Options {
     composition: Option<String>,
+    /// Proposal work-type-router §3.1: the agent's `route.json` (its choice
+    /// of `--composition`, recorded as advice only).
+    route: Option<String>,
     spec: Option<String>,
     profile: Option<String>,
     models: Vec<String>,
@@ -75,6 +81,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--managed" if !o.managed => o.managed = true,
             "--composition" if o.composition.is_none() => o.composition = Some(value(arg)?),
+            "--route" if o.route.is_none() => o.route = Some(value(arg)?),
             "--spec" if o.spec.is_none() => o.spec = Some(value(arg)?),
             "--profile" if o.profile.is_none() => o.profile = Some(value(arg)?),
             "--model" => o.models.push(value(arg)?),
@@ -157,6 +164,31 @@ fn fail(code: &'static str, message: impl Into<String>) -> Refusal {
 
 fn decl_refusal(e: DeclError) -> Refusal {
     refuse("declaration", e.to_string())
+}
+
+fn route_refusal(r: crate::routing::Refused) -> Refusal {
+    refuse(r.code, r.message)
+}
+
+/// `--route <file>` (proposal work-type-router §3.1·§3.4): the file read once
+/// (at most 64 KiB) and checked against the kit routing table.
+fn read_route(ctx: &Ctx, path: &str) -> R<Value> {
+    const MAX: u64 = 64 * 1024;
+    let full = ctx.cwd.join(path);
+    let invalid = |why: String| refuse("route_invalid", format!("--route {path}: {why}"));
+    let file = fs::File::open(&full).map_err(|e| invalid(e.to_string()))?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(invalid("not a regular file".into()));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| invalid(e.to_string()))?;
+    if bytes.len() as u64 > MAX {
+        return Err(invalid(format!("larger than {MAX} bytes")));
+    }
+    let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+    crate::routing::read(path, &bytes, &ids).map_err(route_refusal)
 }
 
 fn git_refusal(e: gitctl::Failure) -> Refusal {
@@ -420,8 +452,41 @@ pub(crate) fn kit_compositions() -> BTreeMap<String, Vec<u64>> {
     out
 }
 
+/// Opt-in candidate graphs (proposal parallel-fanout §8): started only by an
+/// explicit `--composition <id>@<v>`, never listed in the kit composition
+/// list or the routing table, never a team pin or a default.
+/// `orchestrate@1` (proposal orchestrate-mode §9 결정 1) is opt-in the same way.
+pub(crate) const OPT_IN: &[(&str, u64)] = &[("parallel", 1), ("orchestrate", 1)];
+
+pub(crate) fn opt_in(id: &str, version: u64) -> bool {
+    OPT_IN.contains(&(id, version))
+}
+
 pub(crate) fn composition(opts: &Options, decls: &Decls) -> R<Composition> {
     let kit = kit_compositions();
+    if let Some(wanted) = &opts.composition {
+        let (id, version) = match wanted.split_once('@') {
+            Some((id, v)) => (id, v.parse::<u64>().ok()),
+            None => (wanted.as_str(), None),
+        };
+        if let Some((id, version)) = OPT_IN
+            .iter()
+            .find(|(i, v)| *i == id && version.is_none_or(|w| w == *v))
+            && !kit.contains_key(*id)
+        {
+            let bytes = af_install::asset_bytes(&format!(
+                "{}/{version}.yaml",
+                crate::compose::asset_dir(id)
+            ))
+            .expect("embedded opt-in asset");
+            return Ok(Composition {
+                id: (*id).to_owned(),
+                version: *version,
+                bytes,
+                selected_by: "explicit",
+            });
+        }
+    }
     let team_pin = decls
         .team
         .as_ref()
@@ -2892,7 +2957,70 @@ fn reuse_spec_banner(
 fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     // Composition and declarations.
     let decls = declarations(ctx).map_err(decl_refusal)?;
-    let comp = composition(opts, &decls)?;
+    // Proposal work-type-router §3.1·§3.4: the agent's route is checked
+    // before the composition resolves (the routing table, V19 (a)), then
+    // bound to it (choice = --composition, the team pin wins, supersedes an
+    // aborted run). It changes only `selected_by` and adds `route.recorded`.
+    let route = match &opts.route {
+        None => None,
+        Some(path) => Some(read_route(ctx, path)?),
+    };
+    if let Some(route) = &route
+        && opts.composition.is_none()
+    {
+        return Err(route_refusal(crate::routing::without_composition(route)));
+    }
+    let mut comp = composition(opts, &decls)?;
+    // Design §6 `start` (a composition mismatch is rc 2), proposal
+    // work-type-router §1: the team pin wins over an explicit --composition,
+    // an opt-in graph included. With --route, `routing::bind` makes the same
+    // check (`route_conflicts_team_pin`).
+    if route.is_none()
+        && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
+    {
+        let resolved = format!("{}@{}", comp.id, comp.version);
+        let pinned = crate::routing::pin_label(pin);
+        if pinned != resolved {
+            let hint = if pin.get("id").is_some() {
+                format!(" (start without --composition, or with --composition {pinned})")
+            } else {
+                " (af start does not run a path-pinned team graph yet: change or remove `composition` in \
+                 .agent-flow/team.yaml to start a kit graph)"
+                    .to_owned()
+            };
+            return Err(refuse(
+                "composition_conflicts_team_pin",
+                format!(
+                    "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins; \
+                     --composition asked for {resolved}{hint} — nothing was written"
+                ),
+            ));
+        }
+    }
+    // A fan-out branch is a managed worker only (proposal parallel-fanout §8):
+    // no host session ever owns a branch.
+    if opt_in(&comp.id, comp.version) && !opts.managed {
+        return Err(refuse(
+            "managed_required",
+            format!(
+                "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
+                comp.id, comp.version
+            ),
+        ));
+    }
+    if let Some(route) = &route {
+        let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
+        crate::routing::bind(
+            route,
+            opts.composition.as_deref(),
+            &format!("{}@{}", comp.id, comp.version),
+            team_pin,
+        )
+        .map_err(route_refusal)?;
+        crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
+            .map_err(route_refusal)?;
+        comp.selected_by = "agent";
+    }
     if let Some(min) = decls
         .team
         .as_ref()
@@ -3222,6 +3350,18 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     }
     let loaded = crate::compose::load(&comp.id, comp.version, comp.bytes, &limits)
         .map_err(|e| refuse("bundle_invalid", e))?;
+    // `policy.max_parallel` (proposal parallel-fanout §3.5): pinned for a
+    // graph with a fan_out only (first unit 2); every other pin is unchanged.
+    let fans_out = loaded
+        .expanded
+        .graph
+        .nodes
+        .iter()
+        .any(|n| n.kind == af_core::graph::Kind::FanOut);
+    if fans_out {
+        limits.max_parallel = Some(2);
+        policy_pinned["max_parallel"] = json!(2);
+    }
     index_overlay(ctx, &mut overlay, &loaded);
     banners.extend(overlay.banners.iter().cloned());
     // 1a dispatches the kit generalist angle only (§32 PR 12): an attach to a
@@ -3465,6 +3605,20 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             None,
         ),
     ];
+    // Proposal work-type-router §3.4: the agent's statement, right after
+    // `run.created` (advice only; its `reason` passes the writer's secret check).
+    if let Some(route) = &route {
+        records.insert(
+            1,
+            record(
+                "route.recorded",
+                crate::routing::payload(route),
+                actor.clone(),
+                None,
+                None,
+            ),
+        );
+    }
     if let Some(requested) = ineffective_budget_request {
         records.push(record(
             "policy.override",
@@ -3574,18 +3728,27 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         None,
         None,
     ));
+    // The run-level session's attempt. In a graph with a fan_out its task id
+    // is one no plan task can take (task ids are `[a-z0-9-]`): branch attempts
+    // are reserved per plan task and never supersede the session's (unit
+    // brief P1).
+    let session_task = if fans_out {
+        SESSION_TASK_PARALLEL
+    } else {
+        TASK
+    };
     records.push(record(
         "attempt.reserved",
-        json!({"task": TASK, "attempt": 1, "nonce": nonce, "cause": "initial"}),
+        json!({"task": session_task, "attempt": 1, "nonce": nonce, "cause": "initial"}),
         actor.clone(),
-        Some(TASK),
+        Some(session_task),
         Some(1),
     ));
     records.push(record(
         "cost.call",
         host_cost_call(1),
         actor,
-        Some(TASK),
+        Some(session_task),
         Some(1),
     ));
     let genesis = seal_all(&run, records.clone()).map_err(|why| {
@@ -3676,7 +3839,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             }
         },
     ));
-    let report = json!({
+    let mut report = json!({
         "run": run,
         "ws": {"name": ws_name, "path": ws_path.to_string_lossy(), "branch": branch, "base_oid": base.oid},
         "composition": {"id": comp.id, "version": comp.version, "selected_by": comp.selected_by},
@@ -3686,6 +3849,9 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         "reviewers": reviewers,
         "spec_rev": spec_bytes.as_ref().map(|_| 1),
     });
+    if let Some(route) = &route {
+        report["route"] = crate::routing::payload(route);
+    }
     Ok(Plan {
         run,
         ws_name,

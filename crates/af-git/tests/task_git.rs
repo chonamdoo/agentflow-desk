@@ -762,6 +762,10 @@ fn ignored_pack_metadata_has_independent_type_link_and_byte_guards() {
 #[test]
 fn object_info_is_bounded_and_unreadable_info_fails_closed() {
     for unreadable in [false, true] {
+        if unreadable && rustix::process::geteuid().is_root() {
+            eprintln!("skip unreadable objects/info: mode 000 does not deny root");
+            continue;
+        }
         let (root, source, base, ctl) = setup(if unreadable {
             "info-permission"
         } else {

@@ -1,0 +1,18 @@
+# task-verify@1 — the kit subgraph each task of parallel@1 runs (proposal
+# docs/design/proposals/parallel-fanout.md §3.6): the task's managed work in
+# its own private checkout, a task-scope verify of the published candidate,
+# and the exit the controller computes from that verify receipt. A verify
+# error is the environment's (G-P10): @blocked, never a rework round.
+id: task-verify
+version: 1
+kind: subgraph
+scope: task
+entry: work
+exits: [evidenced]
+nodes:
+  work:   {kind: agent_step, workspace: task, prompt_ref: prompts/task.md, collector: true, rounds_max: policy.review_rounds_max}
+  verify: {kind: verify, scope: task}
+  ok:     {kind: exit, name: evidenced}
+routes:
+  work:   {exited: verify}
+  verify: {green: ok, fail: work, error: '@blocked'}

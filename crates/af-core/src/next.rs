@@ -151,10 +151,15 @@ pub struct EdgePlan {
     /// The run's revision count this edge makes (`class: revision` only).
     pub revision: Option<u64>,
     pub inputs: BTreeMap<String, Seq>,
+    /// The task of a task instance's edge (proposal parallel-fanout §3.5):
+    /// the record's `task` envelope. `None` for every run-scope edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
 }
 
 /// What the active handler needs `continue` to do besides appending an edge.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum Effect {
     None,
     /// `advance`: append the edge (after `spec.checked` for a `spec_check`
@@ -163,6 +168,21 @@ pub enum Effect {
         edge: EdgePlan,
         spec_checked: Option<(SpecCheckResult, Vec<String>)>,
         adopted: Vec<(Seq, String)>,
+        /// A task instance's `verify.green → exit(evidenced)`: the
+        /// controller's `task.evidenced{sha}` of `(task, attempt)`, written
+        /// before the edge (proposal parallel-fanout §2: no agent marks a
+        /// task complete; this is computed from the task verify receipt).
+        evidenced: Option<(String, u64)>,
+    },
+    /// `fan_out`: enter a task instance at its subgraph entry
+    /// (`node.entered{scope: task, task, cause: instance|retry}`).
+    Enter {
+        task: String,
+        invocation: String,
+        path: String,
+        kind: String,
+        cause: crate::record::EntryCause,
+        inputs: BTreeMap<String, Seq>,
     },
     /// `spawn` of an `agent_step` invocation: reserve this attempt.
     Reserve {
@@ -187,12 +207,28 @@ pub enum Effect {
         artifact_digest: String,
         items: Vec<SpecItem>,
     },
-    /// `done` with its premise met: adopt the receipts and append `run.done`.
+    /// `done` with its premise met: adopt the receipts and append `run.done`
+    /// (`report`: no run-external effect, proposal figure-out-graph §3.3).
     Done {
         invocation: String,
         sha: String,
         adopted: Vec<(Seq, String)>,
+        disposition: graph::Disposition,
     },
+}
+
+/// The report an `approval` node shows and waits on (proposal
+/// figure-out-graph §3.4): the `evidence.findings` its entering edge was
+/// taken on. `continue --approve|--reject <token>` binds to `sha256`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalDue {
+    pub invocation: String,
+    pub node: String,
+    pub findings_seq: Seq,
+    pub sha: String,
+    pub blob_oid: Option<String>,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 /// The Decision and the effect `continue` carries out for it.
@@ -251,6 +287,9 @@ pub struct State {
     /// `replaced` (§7.1 D-M16: the int ws itself is gone).
     lost_ws: BTreeSet<String>,
     integration_ws: BTreeSet<String>,
+    /// Task instance invocations per task, in entry order (proposal
+    /// parallel-fanout §3.5): never the run's active invocation.
+    instances: BTreeMap<String, Vec<Invocation>>,
     /// The latest `bundle.observed` is not `same` (#224, v2.10.10).
     bundle_bad: bool,
     bundle_unreadable: bool,
@@ -435,20 +474,36 @@ impl State {
             Payload::RunAborted(_) => self.terminal = Some(Terminal::Aborted),
             Payload::PolicyPinned(limits) => self.policy_pins.push(limits.clone()),
             Payload::BundlePinned(bundle) => self.bundle_pins.push(bundle.clone()),
-            Payload::NodeEntered(entered) => self.invocations.push(Invocation {
-                id: entered.invocation.clone(),
-                path: entered.path.clone(),
-                entered: record.seq,
-                inputs: entered.inputs.clone().into_iter().collect(),
-                via: None,
-            }),
-            Payload::EdgeTaken(edge) => self.invocations.push(Invocation {
-                id: edge.to_invocation.clone(),
-                path: edge.to_path.clone(),
-                entered: record.seq,
-                inputs: edge.inputs.clone().into_iter().collect(),
-                via: Some(edge.class),
-            }),
+            Payload::NodeEntered(entered) => {
+                let inv = Invocation {
+                    id: entered.invocation.clone(),
+                    path: entered.path.clone(),
+                    entered: record.seq,
+                    inputs: entered.inputs.clone().into_iter().collect(),
+                    via: None,
+                };
+                match graph::instance_path(&entered.path) {
+                    Some((_, task, _)) => {
+                        self.instances.entry(task.to_owned()).or_default().push(inv)
+                    }
+                    None => self.invocations.push(inv),
+                }
+            }
+            Payload::EdgeTaken(edge) => {
+                let inv = Invocation {
+                    id: edge.to_invocation.clone(),
+                    path: edge.to_path.clone(),
+                    entered: record.seq,
+                    inputs: edge.inputs.clone().into_iter().collect(),
+                    via: Some(edge.class),
+                };
+                match graph::instance_path(&edge.to_path) {
+                    Some((_, task, _)) => {
+                        self.instances.entry(task.to_owned()).or_default().push(inv)
+                    }
+                    None => self.invocations.push(inv),
+                }
+            }
             Payload::ProviderError(error) => {
                 if !error.category.consumes_attempt() && !self.superseded(record) {
                     // Opt-in collection can retain an error after its job
@@ -583,10 +638,15 @@ impl State {
         }
         // A missing stop acknowledgement is Unknown, never implicit exit.
         // Only controller collection/application can release this generation.
-        if self
-            .records
-            .iter()
-            .any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
+        // A graph with a `fan_out` judges each generation in its instance
+        // (proposal parallel-fanout §3.7): one unresolved generation blocks
+        // new spawns there, never another branch's collection.
+        let fans_out = exp.graph.nodes.iter().any(|n| n.kind == Kind::FanOut);
+        if !fans_out
+            && self
+                .records
+                .iter()
+                .any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
             && !self
                 .records
                 .iter()
@@ -643,7 +703,7 @@ impl State {
             .limits
             .max_node_invocations
             .map_or_else(|| exp.fuel_bound(&policy.limits), u64::from);
-        if self.invocations.len() as u64 > fuel {
+        if self.count() as u64 > fuel {
             return Next::just(Decision::Blocked(Blocked::GraphFuel));
         }
         // Handler priority stale > block > wait > emit (R11 §5.1): a run-scope
@@ -654,6 +714,13 @@ impl State {
             return self.revise(&exp, &policy, &inv, &node, key, facts, fuel);
         }
         let pending = crate::specdelta::pending(&self.records).is_some();
+        // A graph with a fan_out widens the R11 §5.2 hold to every new start
+        // (proposal parallel-fanout §10.3 decision 2): while a delta waits for
+        // the user, no job (task or run verify, review, launch), no rework
+        // edge, no new attempt and no controller integration step starts —
+        // workers already running go on. Only a block of its own (a cap, a
+        // moved integration workspace, …) is still reported as one.
+        let fan_pending = pending && exp.graph.nodes.iter().any(|n| n.kind == Kind::FanOut);
         let withheld = || {
             if self.ci_principal {
                 Next::just(Decision::Blocked(Blocked::ApprovalUnavailable))
@@ -690,6 +757,17 @@ impl State {
             Step::Need(..) if node.kind == Kind::Plan && deciding => undecided(),
             Step::Wait(WaitOn::HandoffPending) if pending => withheld(),
             Step::Wait(WaitOn::HandoffPending) if deciding => undecided(),
+            Step::Need(..) | Step::Wait(_) if fan_pending => withheld(),
+            // Waiting for running workers or for the confirmation itself is
+            // the pending wait (F9: never an abort-only cap while it lasts).
+            Step::Block(Blocked::UnknownUnresolved | Blocked::DoneUnmet { .. }) if fan_pending => {
+                withheld()
+            }
+            Step::Emit { key, .. }
+                if fan_pending && exp.edge(&node.name, key).is_none_or(|e| e.to != BLOCKED) =>
+            {
+                withheld()
+            }
             Step::Need(decision, effect) => Next { decision, effect },
             Step::Block(blocked) => Next::just(Decision::Blocked(blocked)),
             Step::Wait(on) => Next::just(Decision::Wait { on }),
@@ -749,12 +827,18 @@ impl State {
         let synthetic;
         let edge = if node.kind == Kind::Done && key == "stale" {
             // The kind-fixed way back from done (v2.10.14): to the latest
-            // run-scope verify, counted in the round of its `fail` rework.
+            // run-scope verify, counted in the round of its `fail` rework —
+            // for a `done(report)`, to the latest findings, which judges the
+            // new HEAD again (proposal figure-out-graph §3.3).
+            let back = match node.disposition() {
+                graph::Disposition::Pr => Kind::Verify,
+                graph::Disposition::Report => Kind::Findings,
+            };
             let Some(to) = self
                 .invocations
                 .iter()
                 .rev()
-                .find(|i| exp.node(&i.path).is_some_and(|n| n.kind == Kind::Verify))
+                .find(|i| exp.node(&i.path).is_some_and(|n| n.kind == back))
                 .map(|i| i.path.clone())
             else {
                 return Next::just(Decision::Blocked(Blocked::BundleInvalid));
@@ -808,12 +892,17 @@ impl State {
                 return Next::just(Decision::Blocked(match node.kind {
                     Kind::Review => Blocked::ReviewCap,
                     Kind::SpecCheck => Blocked::PlanRevsExhausted,
+                    // A red integrated tree past the round cap (`verify_run.fail
+                    // → plan`, proposal orchestrate-mode §3·§5): no round left.
+                    Kind::Verify if exp.node(&collector).is_some_and(|c| c.kind == Kind::Plan) => {
+                        Blocked::PlanRevsExhausted
+                    }
                     _ => Blocked::ReworkCap,
                 }));
             }
             round = Some(taken + 1);
         }
-        if self.invocations.len() as u64 + 1 > fuel {
+        if self.count() as u64 + 1 > fuel {
             return Next::just(Decision::Blocked(Blocked::GraphFuel));
         }
         let plan = EdgePlan {
@@ -822,12 +911,13 @@ impl State {
             key: key.to_owned(),
             facts,
             to_path: edge.to.clone(),
-            to_invocation: format!("i{}", self.invocations.len() + 1),
+            to_invocation: format!("i{}", self.count() + 1),
             class: edge.class,
             collector: edge.collector.clone(),
             round,
             revision: None,
             inputs: self.edge_inputs(exp, inv, &edge.to),
+            task: None,
         };
         Next {
             decision: Decision::Advance {
@@ -839,6 +929,7 @@ impl State {
                 edge: plan,
                 spec_checked,
                 adopted,
+                evidenced: None,
             },
         }
     }
@@ -982,7 +1073,7 @@ impl State {
         if taken + 1 > cap {
             return Next::just(Decision::Blocked(Blocked::RevisionCap));
         }
-        if self.invocations.len() as u64 + 1 > fuel {
+        if self.count() as u64 + 1 > fuel {
             return Next::just(Decision::Blocked(Blocked::GraphFuel));
         }
         let plan = EdgePlan {
@@ -991,12 +1082,13 @@ impl State {
             key: key.to_owned(),
             facts,
             to_path: edge.to.clone(),
-            to_invocation: format!("i{}", self.invocations.len() + 1),
+            to_invocation: format!("i{}", self.count() + 1),
             class: Class::Revision,
             collector: None,
             round: None,
             revision: Some(taken + 1),
             inputs: self.edge_inputs(exp, inv, &edge.to),
+            task: None,
         };
         Next {
             decision: Decision::Advance {
@@ -1008,6 +1100,7 @@ impl State {
                 edge: plan,
                 spec_checked: None,
                 adopted: Vec::new(),
+                evidenced: None,
             },
         }
     }
@@ -1047,9 +1140,18 @@ impl State {
             Kind::Verify => self.verify_step(policy, inv),
             Kind::Review => self.review_step(policy, inv, node),
             Kind::SpecCheck => self.spec_check_step(),
+            Kind::Done if node.disposition() == graph::Disposition::Report => {
+                self.done_report_step(policy, inv)
+            }
             Kind::Done => self.done_step(policy, inv),
             Kind::TestFirst => self.test_first_step(inv),
             Kind::Contract => self.contract_step(inv),
+            Kind::Findings => self.findings_step(inv),
+            // The figure-out approval (V11·V12 keep it to `figure-out@1`).
+            Kind::Approval => self.approval_step(exp, inv, node),
+            // `parallel@1` (V12·V19 keep these to the kit graph).
+            Kind::FanOut => self.fan_out_step(exp, policy, inv, node),
+            Kind::Integrate => self.integrate_step(policy, inv),
             // No stage-1 handler (V12·V19 keep these out of a stage-1 bundle).
             _ => Step::Wait(WaitOn::NoHandler),
         }
@@ -1126,6 +1228,108 @@ impl State {
         }
     }
 
+    /// `findings` (proposal `figure-out-graph.md` §3.1): the controller's
+    /// `evidence.findings` bound to this invocation decides `bound` (no
+    /// unbound code, judged at the latest tree's sha) or `unbound`; without
+    /// one there is no step yet: `continue` runs the controller findings
+    /// probe ([`State::findings_job`]) and records one.
+    fn findings_step(&self, inv: &Invocation) -> Step {
+        let sha = self.latest_tree().map(|(_, s)| s);
+        let found = self.window(inv).rev().find_map(|r| match &r.payload {
+            Payload::EvidenceFindings(e) if e.node_invocation == inv.id => Some((r.seq, e)),
+            _ => None,
+        });
+        match found {
+            None => Step::Wait(WaitOn::NoHandler),
+            Some((seq, e)) => {
+                let bound = e.unbound.is_empty()
+                    && e.sha256.is_some()
+                    && sha.as_deref() == Some(e.sha.as_str());
+                Step::Emit {
+                    key: if bound { "bound" } else { "unbound" },
+                    facts: vec![seq],
+                    adopted: if bound {
+                        vec![(seq, e.sha.clone())]
+                    } else {
+                        Vec::new()
+                    },
+                    spec_checked: None,
+                }
+            }
+        }
+    }
+
+    /// The report the active `approval` invocation shows: the bound
+    /// `evidence.findings` its entering edge names (`None`: entered without
+    /// one, or the display is not a findings node — no approval is due).
+    fn approval_display(
+        &self,
+        exp: &Expanded,
+        inv: &Invocation,
+        node: &graph::Node,
+    ) -> Option<ApprovalDue> {
+        let display = exp.node(node.param_str("display")?)?;
+        if display.kind != Kind::Findings {
+            return None;
+        }
+        let facts = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EdgeTaken(e) if e.to_invocation == inv.id && r.seq == inv.entered => {
+                Some(e.facts.clone())
+            }
+            _ => None,
+        })?;
+        self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceFindings(f)
+                if facts.contains(&r.seq) && f.unbound.is_empty() && r.seq < inv.entered =>
+            {
+                Some(ApprovalDue {
+                    invocation: inv.id.clone(),
+                    node: node.name.clone(),
+                    findings_seq: r.seq,
+                    sha: f.sha.clone(),
+                    blob_oid: f.blob_oid.clone(),
+                    bytes: f.bytes,
+                    sha256: f.sha256.clone()?,
+                })
+            }
+            _ => None,
+        })
+    }
+
+    /// `approval` (proposal `figure-out-graph.md` §3.4): a person's
+    /// `approval.findings` recorded in this invocation for exactly the
+    /// displayed report decides `approve` or `reject`; a CI run has nobody
+    /// to ask (`ci: block` → `approval_unavailable`); otherwise the run
+    /// waits for the user (no timeout).
+    fn approval_step(&self, exp: &Expanded, inv: &Invocation, node: &graph::Node) -> Step {
+        let Some(due) = self.approval_display(exp, inv, node) else {
+            return Step::Wait(WaitOn::NoHandler);
+        };
+        if self.ci_principal {
+            return Step::Block(Blocked::ApprovalUnavailable);
+        }
+        let decided = self.window(inv).rev().find_map(|r| match &r.payload {
+            Payload::ApprovalFindings(a)
+                if a.node_invocation == inv.id && a.display_sha256 == due.sha256 =>
+            {
+                Some((r.seq, a.decision))
+            }
+            _ => None,
+        });
+        match decided {
+            None => Step::Wait(WaitOn::UserDecisionPending),
+            Some((seq, decision)) => Step::Emit {
+                key: match decision {
+                    crate::record::ApproveOrReject::Approve => "approve",
+                    crate::record::ApproveOrReject::Reject => "reject",
+                },
+                facts: vec![seq],
+                adopted: Vec::new(),
+                spec_checked: None,
+            },
+        }
+    }
+
     fn window<'a>(&'a self, inv: &Invocation) -> impl DoubleEndedIterator<Item = &'a Record> + 'a {
         let entered = inv.entered;
         self.records.iter().filter(move |r| r.seq > entered)
@@ -1172,12 +1376,10 @@ impl State {
         )
     }
 
-    /// The session's current attempt `(task, n)` (the latest reserved).
+    /// The session's current attempt `(task, n)`: the latest reserved
+    /// attempt of the session's task ([`session_reserved`]).
     fn session_attempt(&self) -> Option<(String, u64)> {
-        self.records.iter().rev().find_map(|r| match &r.payload {
-            Payload::AttemptReserved(a) => Some((a.task.clone(), a.attempt)),
-            _ => None,
-        })
+        session_reserved(&self.records).map(|a| (a.task.clone(), a.attempt))
     }
 
     fn spec_step(&self, inv: &Invocation) -> Step {
@@ -1217,6 +1419,9 @@ impl State {
                 },
             );
         }
+        if let Some(step) = self.spec_commit_step(inv) {
+            return step;
+        }
         match latest_seq(&self.records, |p| matches!(p, Payload::SpecBaselined(_))) {
             Some(seq) => Step::Emit {
                 key: "baselined",
@@ -1235,6 +1440,80 @@ impl State {
                 },
             ),
         }
+    }
+
+    /// Whether a `fan_out` invocation was entered before `before`: from then on
+    /// the integration workspace is the controller's (proposal parallel-fanout
+    /// §3.7, §10.1).
+    fn fanned_out_before(&self, before: Seq) -> bool {
+        let Some(exp) = self.graph() else {
+            return false;
+        };
+        self.invocations.iter().any(|i| {
+            i.entered < before && exp.node(&i.path).is_some_and(|n| n.kind == Kind::FanOut)
+        })
+    }
+
+    /// A SPEC rev confirmed once the integration branch is the controller's
+    /// reaches it as the controller's own commit (proposal parallel-fanout
+    /// §10.3 decision 4): the spec node a revision re-entered records it
+    /// (`integration.merged` without a task, ledger first, then the CAS ref
+    /// move) and emits only once the workspace is observed at it. A
+    /// confirmation recorded after that commit asks for another. `None`: no
+    /// such commit is due (no fan_out graph, no revision, or before the first
+    /// fan_out — the host session still commits the SPEC itself).
+    fn spec_commit_step(&self, inv: &Invocation) -> Option<Step> {
+        if inv.via != Some(crate::record::EdgeClass::Revision)
+            || !self.fanned_out_before(inv.entered)
+        {
+            return None;
+        }
+        if let Some(moved) = self.int_moved(true) {
+            return Some(Step::Block(moved));
+        }
+        let committed = self
+            .window(inv)
+            .rev()
+            .find(|r| r.task.is_none() && matches!(r.payload, Payload::IntegrationMerged(_)))
+            .map(|r| r.seq);
+        let confirmed = latest_seq(&self.records, |p| {
+            matches!(p, Payload::SpecDeltaConfirmed(_))
+        });
+        let chain = self.int_chain();
+        let observed = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) => Some((r.seq, t.sha.clone(), t.clean)),
+            _ => None,
+        });
+        let at_head = committed.is_some_and(|c| {
+            observed.is_some_and(|(seq, sha, clean)| clean && c < seq && chain.last() == Some(&sha))
+        });
+        let due = committed.is_none_or(|c| confirmed.is_some_and(|d| d > c));
+        (due || !at_head).then_some(Step::Need(Decision::Merge, Effect::None))
+    }
+
+    /// The SPEC commit `continue` carries out now (decision 4): the active
+    /// spec invocation needs it and nothing blocks or withholds it. `Some(
+    /// (recorded, chain))`: the commit this invocation recorded and not yet
+    /// superseded by a later confirmation (`None`: one is to be made), and the
+    /// integration heads the ledger records.
+    pub fn spec_commit_job(&self) -> Option<(Option<String>, Vec<String>)> {
+        let exp = self.graph()?;
+        let inv = self.active()?;
+        if exp.node(&inv.path)?.kind != Kind::Spec || self.next_step().decision != Decision::Merge {
+            return None;
+        }
+        let confirmed = latest_seq(&self.records, |p| {
+            matches!(p, Payload::SpecDeltaConfirmed(_))
+        });
+        let recorded = self.window(inv).rev().find_map(|r| match &r.payload {
+            Payload::IntegrationMerged(m)
+                if r.task.is_none() && confirmed.is_none_or(|d| d < r.seq) =>
+            {
+                Some(m.sha.clone())
+            }
+            _ => None,
+        });
+        Some((recorded, self.int_chain()))
     }
 
     /// The spec rev the invocation is bound to (its `inputs`, else the
@@ -1346,13 +1625,19 @@ impl State {
     }
 
     fn agent_step(&self, exp: &Expanded, policy: &Policy, inv: &Invocation) -> Step {
+        let fans_out = exp.graph.nodes.iter().any(|n| n.kind == Kind::FanOut);
         // This CLI unit owns one work invocation and cannot reserve a retry
         // or generation for a re-entered work node, even after application.
-        if self
-            .records
-            .iter()
-            .any(|r| matches!(&r.payload, Payload::ManagedAllocated(a) if a.invocation != inv.id))
-        {
+        // In a graph with a fan_out the managed generations are the slices: a
+        // run-scope agent_step (`orchestrate@1`'s survey) waits only for a
+        // slice generation without its original supervisor's quiescent stop
+        // receipt (proposal parallel-fanout §10.3, orchestrate F1) — a stopped
+        // one is no reason to wait, and the ledger only grows.
+        if self.records.iter().any(|r| {
+            matches!(&r.payload, Payload::ManagedAllocated(a)
+                if a.invocation != inv.id
+                    && (!fans_out || !self.stopped_quiescent(r.task.as_deref(), a.attempt)))
+        }) {
             return Step::Block(Blocked::UnknownUnresolved);
         }
         let owned = self.owned_attempts(exp, inv);
@@ -1371,10 +1656,15 @@ impl State {
                 },
             );
         };
-        if self
-            .records
-            .iter()
-            .any(|r| matches!(&r.payload, Payload::RunCreated(c) if c.managed_worker == Some(true)))
+        // A managed run launches its run-scope work as a managed worker — but
+        // in a graph with a fan_out the managed workers are the slices only:
+        // a run-scope agent_step there (`orchestrate@1`'s survey) is the
+        // orchestrator's, the run's host session (proposal orchestrate-mode
+        // §2·§3).
+        if !fans_out
+            && self.records.iter().any(
+                |r| matches!(&r.payload, Payload::RunCreated(c) if c.managed_worker == Some(true)),
+            )
             && !self
                 .records
                 .iter()
@@ -1929,6 +2219,103 @@ impl State {
                 invocation: inv.id.clone(),
                 sha,
                 adopted,
+                disposition: graph::Disposition::Pr,
+            },
+        )
+    }
+
+    /// The fixed `done(report)` premise (proposal figure-out-graph §3.3):
+    /// a clean tree, the bound `evidence.findings` at that sha, and the
+    /// latest person's decision on exactly that report's digest recorded
+    /// after it is `approve`; no pending spec delta and no open blocking
+    /// decision. A HEAD that moved past the approved report is `stale`
+    /// (back to findings, which judges the new HEAD) — never a done.
+    fn done_report_step(&self, policy: &Policy, inv: &Invocation) -> Step {
+        let tree_key = |r: &Record| match &r.payload {
+            Payload::EvidenceTree(t) => Some((t.sha.clone(), t.tree_hash.clone())),
+            _ => None,
+        };
+        if let Some((tree_seq, _)) = self.latest_tree()
+            && tree_seq > inv.entered
+        {
+            let at_entry = self
+                .records
+                .iter()
+                .filter(|r| r.seq < inv.entered)
+                .rev()
+                .find_map(tree_key);
+            if at_entry != self.records.iter().rev().find_map(tree_key) {
+                return Step::Emit {
+                    key: "stale",
+                    facts: vec![tree_seq],
+                    adopted: Vec::new(),
+                    spec_checked: None,
+                };
+            }
+        }
+        let Some((tree_seq, sha)) = self.latest_tree() else {
+            return Step::Block(Blocked::DoneUnmet {
+                missing: vec!["tree".to_owned()],
+            });
+        };
+        let findings = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceFindings(f) if f.sha == sha => Some((r.seq, f)),
+            _ => None,
+        });
+        let Some((findings_seq, findings)) = findings else {
+            // The approved report is not at HEAD: judge HEAD again.
+            return Step::Emit {
+                key: "stale",
+                facts: vec![tree_seq],
+                adopted: Vec::new(),
+                spec_checked: None,
+            };
+        };
+        let mut missing: Vec<String> = Vec::new();
+        let mut adopted = vec![(tree_seq, sha.clone())];
+        match (&findings.sha256, findings.unbound.is_empty()) {
+            (Some(digest), true) => {
+                adopted.push((findings_seq, sha.clone()));
+                let decision = self
+                    .records
+                    .iter()
+                    .rev()
+                    .filter(|r| r.seq > findings_seq)
+                    .find_map(|r| match &r.payload {
+                        Payload::ApprovalFindings(a) if a.display_sha256 == *digest => {
+                            Some((r.seq, a.decision))
+                        }
+                        _ => None,
+                    });
+                match decision {
+                    Some((seq, crate::record::ApproveOrReject::Approve)) => {
+                        adopted.push((seq, sha.clone()));
+                    }
+                    _ => missing.push("approval".to_owned()),
+                }
+            }
+            _ => missing.push("findings".to_owned()),
+        }
+        if crate::specdelta::pending(&self.records).is_some() {
+            missing.push("spec_delta_unconfirmed".to_owned());
+        }
+        if policy.limits.decisions.is_some() {
+            for (_, id) in crate::decisions::open_blocking(&self.records) {
+                missing.push(format!("decision:{id}"));
+            }
+        }
+        if !missing.is_empty() {
+            return Step::Block(Blocked::DoneUnmet { missing });
+        }
+        adopted.sort();
+        adopted.dedup();
+        Step::Need(
+            Decision::Done,
+            Effect::Done {
+                invocation: inv.id.clone(),
+                sha,
+                adopted,
+                disposition: graph::Disposition::Report,
             },
         )
     }
@@ -1968,6 +2355,38 @@ impl State {
 }
 
 impl State {
+    /// The `findings` probe `continue` should run now (proposal
+    /// `figure-out-graph.md` §3.1): the active `findings` invocation without
+    /// a bound `evidence.findings`. The probe reads the latest tree itself
+    /// (a dirty one is `not_clean`).
+    pub fn findings_job(&self) -> Option<String> {
+        let exp = self.graph()?;
+        let inv = self.active()?;
+        if exp.node(&inv.path)?.kind != Kind::Findings {
+            return None;
+        }
+        matches!(self.findings_step(inv), Step::Wait(WaitOn::NoHandler)).then(|| inv.id.clone())
+    }
+
+    /// The report a person is asked to decide on now: the active invocation
+    /// is an `approval` node waiting for the user on its display (proposal
+    /// `figure-out-graph.md` §3.4). `None` in every other state — a CI run
+    /// included (nobody decides there).
+    pub fn approval_due(&self) -> Option<ApprovalDue> {
+        let exp = self.graph()?;
+        let inv = self.active()?;
+        let node = exp.node(&inv.path)?;
+        if node.kind != Kind::Approval
+            || self.decide()
+                != (Decision::Wait {
+                    on: WaitOn::UserDecisionPending,
+                })
+        {
+            return None;
+        }
+        self.approval_display(&exp, inv, node)
+    }
+
     /// The `contract` probe `continue` should run now (proposal
     /// `refactor-contract-graph.md` §3.2): the active `contract` invocation
     /// without a bound `evidence.contract`, and the latest clean tree's sha.
@@ -2100,6 +2519,1106 @@ pub fn fold(records: &[Record]) -> State {
     state
 }
 
+// --- fan-out and integration (proposal parallel-fanout §3) -------------------------------------
+
+/// What one task instance needs now (proposal parallel-fanout §3.2–§3.7).
+#[allow(clippy::large_enum_variant)]
+enum Inst {
+    /// At its exit `evidenced`: the seq of its `task.evidenced`.
+    Exited(Seq),
+    Blocked(Blocked),
+    /// A controller step: enter the instance, reserve, take an edge, verify.
+    Act(Decision, Effect),
+    /// The reserved attempt waits for its managed launch.
+    Spawn,
+    /// A launched generation whose stop or collection is not recorded yet.
+    Running,
+    /// The instance's new attempt waits until an earlier generation of its
+    /// task — this attempt, launched before a revision gave the fan_out a new
+    /// instance of the task — has stopped (INV-4).
+    Deferred(u64),
+}
+
+/// A branch candidate the controller published (`task.published`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Published {
+    pub seq: Seq,
+    pub task: String,
+    pub attempt: u64,
+    pub candidate: String,
+    pub tree_hash: String,
+    pub base_oid: String,
+    pub changed_paths: Vec<String>,
+    pub truncated: bool,
+}
+
+/// The task verify `continue` runs now: `(task, attempt, sha, stacks)`.
+pub type TaskVerifyJob = (String, u64, String, Vec<String>);
+
+/// The integration `continue` carries out now (proposal parallel-fanout
+/// §3.3): the recorded integration heads (`base, merged…`, the last is the
+/// expected int HEAD) and the next evidenced candidate to merge, in
+/// `task_id` order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntegrateJob {
+    pub chain: Vec<String>,
+    /// `(task, attempt, candidate, the int HEAD it was based on)`.
+    pub next: Option<(String, u64, String, String)>,
+}
+
+impl State {
+    /// Every invocation, run-scope and task instance (ids and fuel count both).
+    pub fn count(&self) -> usize {
+        self.invocations.len() + self.instances.values().map(Vec::len).sum::<usize>()
+    }
+
+    fn fan_out_active(&self) -> Option<(Expanded, Policy, Invocation, graph::Node)> {
+        let exp = self.graph()?;
+        let policy = self.policy()?;
+        let inv = self.active()?.clone();
+        let node = exp.node(&inv.path)?.clone();
+        Some((exp, policy, inv, node))
+    }
+
+    /// The bound plan of a fan_out/integrate invocation: its seq and task ids
+    /// in `task_id` order (the spawn and the integration order; INV-2).
+    fn bound_plan(&self, inv: &Invocation) -> Option<(Seq, Vec<String>)> {
+        let seq = self.bound_of(inv, "plan.validated");
+        let Payload::PlanValidated(p) = &self.records.iter().find(|r| r.seq == seq)?.payload else {
+            return None;
+        };
+        let mut tasks: Vec<String> = p.tasks.iter().map(|t| t.task_id.clone()).collect();
+        tasks.sort();
+        tasks.dedup();
+        Some((seq, tasks))
+    }
+
+    fn of_task<'a>(
+        &'a self,
+        task: &'a str,
+        after: Seq,
+    ) -> impl DoubleEndedIterator<Item = &'a Record> + 'a {
+        self.records
+            .iter()
+            .filter(move |r| r.seq > after && r.task.as_deref() == Some(task))
+    }
+
+    fn next_attempt(&self, task: &str) -> u64 {
+        self.latest_attempt.get(task).copied().unwrap_or(0) + 1
+    }
+
+    /// The attempt of a launched generation of `task` without the quiescent
+    /// stop receipt of its original supervisor — the only stop there is
+    /// (§3.7; PID liveness is none) — if one exists.
+    fn running_generation(&self, task: &str) -> Option<u64> {
+        let (mut launched, mut stopped) = (BTreeSet::new(), BTreeSet::new());
+        for r in self
+            .records
+            .iter()
+            .filter(|r| r.task.as_deref() == Some(task))
+        {
+            match &r.payload {
+                Payload::ManagedAllocated(a) => {
+                    launched.insert(a.attempt);
+                }
+                Payload::ManagedStopped(s) if s.quiescent => {
+                    stopped.insert(s.attempt);
+                }
+                _ => {}
+            }
+        }
+        launched.difference(&stopped).next().copied()
+    }
+
+    /// Whether `(task, attempt)` has its original supervisor's quiescent stop
+    /// receipt (§3.7: the only stop there is).
+    fn stopped_quiescent(&self, task: Option<&str>, attempt: u64) -> bool {
+        self.records.iter().any(|r| {
+            r.task.as_deref() == task
+                && matches!(&r.payload, Payload::ManagedStopped(s) if s.attempt == attempt && s.quiescent)
+        })
+    }
+
+    /// The seq of the plan rev a task's current instance belongs to (proposal
+    /// parallel-fanout §10.3 decision 1, R11 §5.4 D-R11): a plan rev opened by
+    /// a SPEC revision (`cause: revision` bound to a newer SPEC rev than the
+    /// rev it names) keeps the instance — attempts, publication, evidence — of
+    /// a task whose definition did not change (`unchanged_from_rev`, followed
+    /// back). Every other plan rev (the first, a rework round, a plan revision
+    /// of the same SPEC rev) gives every task a new instance, as before.
+    fn task_base(&self, plan_seq: Seq, task: &str) -> Seq {
+        let plans: Vec<(Seq, &crate::record::PlanValidated)> = self
+            .records
+            .iter()
+            .filter(|r| r.seq <= plan_seq)
+            .filter_map(|r| match &r.payload {
+                Payload::PlanValidated(p) => Some((r.seq, p)),
+                _ => None,
+            })
+            .collect();
+        let Some(mut at) = plans.iter().rposition(|(seq, _)| *seq == plan_seq) else {
+            return plan_seq;
+        };
+        loop {
+            let (seq, plan) = plans[at];
+            let named = plan
+                .tasks
+                .iter()
+                .find(|t| t.task_id == task)
+                .and_then(|t| t.unchanged_from_rev)
+                .and_then(|rev| plans[..at].iter().rposition(|(_, p)| p.rev == rev));
+            match named {
+                Some(from)
+                    if plan.cause == crate::record::PlanCause::Revision
+                        && plan.spec_rev > plans[from].1.spec_rev =>
+                {
+                    at = from;
+                }
+                _ => return seq,
+            }
+        }
+    }
+
+    /// Whether a branch generation launched at `launched` (the seq of its
+    /// `managed.allocated`) is still its task's current work (decision 1):
+    /// `Some(true)` with no plan or SPEC revision since, or when the latest
+    /// plan — bound to the latest SPEC rev — keeps the task's instance from
+    /// before the launch; `Some(false)` when its task got a new instance;
+    /// `None` while a confirmed SPEC rev has no plan yet (decided once it has).
+    pub fn generation_kept(&self, task: &str, launched: Seq) -> Option<bool> {
+        let revised = self.records.iter().any(|r| {
+            r.seq > launched
+                && matches!(
+                    r.payload,
+                    Payload::PlanValidated(_) | Payload::SpecDeltaConfirmed(_)
+                )
+        });
+        if !revised {
+            return Some(true);
+        }
+        let (seq, plan) = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::PlanValidated(p) => Some((r.seq, p)),
+            _ => None,
+        })?;
+        if Some(plan.spec_rev) != spec_latest(&self.records).map(|(rev, _)| rev) {
+            return None;
+        }
+        Some(self.task_base(seq, task) < launched)
+    }
+
+    /// The running branch generations a SPEC revision replaced (decision 2):
+    /// a rotation the active fan_out defers (INV-4) whose generation was
+    /// launched before the latest confirmed SPEC rev. `continue` cancels each
+    /// (`attempt.cancelled`, then the stop request to its original
+    /// supervisor) and asks again until the stop receipt is recorded; the
+    /// task's new attempt waits for that receipt.
+    pub fn cancel_due(&self) -> Vec<(String, u64)> {
+        let Some(confirmed) = latest_seq(&self.records, |p| {
+            matches!(p, Payload::SpecDeltaConfirmed(_))
+        }) else {
+            return Vec::new();
+        };
+        self.deferred_rotations()
+            .into_iter()
+            .filter(|(task, n)| {
+                self.records.iter().any(|r| {
+                    r.seq < confirmed
+                        && r.task.as_deref() == Some(task.as_str())
+                        && matches!(&r.payload, Payload::ManagedAllocated(a) if a.attempt == *n)
+                })
+            })
+            .collect()
+    }
+
+    /// Whether the integration workspace is the controller's: a `fan_out`
+    /// invocation was entered (proposal parallel-fanout §3.7).
+    pub fn fanned_out(&self) -> bool {
+        self.fanned_out_before(Seq::MAX)
+    }
+
+    /// Retries a branch used in this plan rev (failed generations and
+    /// integration conflicts; `policy.max_attempts` bounds them, §3.5).
+    fn retries(&self, task: &str, plan_seq: Seq) -> u32 {
+        self.of_task(task, plan_seq)
+            .filter(|r| matches!(&r.payload, Payload::AttemptReserved(a) if a.cause == AttemptCause::Retry))
+            .count() as u32
+    }
+
+    /// The latest candidate `task` published after `after`.
+    pub fn published(&self, task: &str, after: Seq) -> Option<Published> {
+        self.of_task(task, after)
+            .rev()
+            .find_map(|r| match &r.payload {
+                Payload::TaskPublished(p) => Some(Published {
+                    seq: r.seq,
+                    task: task.to_owned(),
+                    attempt: p.attempt,
+                    candidate: p.candidate.clone(),
+                    tree_hash: p.tree_hash.clone(),
+                    base_oid: p.base_oid.clone(),
+                    changed_paths: p.changed_paths.clone(),
+                    truncated: p.changed_paths_truncated,
+                }),
+                _ => None,
+            })
+    }
+
+    /// The integration heads the ledger records: the int HEAD the first
+    /// fan_out started from, then, in ledger order, every `integration.merged`
+    /// result (a branch's merge or the controller's SPEC commit, decision 4)
+    /// and every survey report commit the controller's findings probe bound
+    /// after that (`orchestrate@1`: the probe judged it against the head
+    /// before it — report and SPEC artifact only, proposal orchestrate-mode §2).
+    pub fn int_chain(&self) -> Vec<String> {
+        let Some(exp) = self.graph() else {
+            return Vec::new();
+        };
+        let first = self
+            .invocations
+            .iter()
+            .find(|i| exp.node(&i.path).is_some_and(|n| n.kind == Kind::FanOut))
+            .map(|i| i.entered);
+        let Some(first) = first else {
+            return Vec::new();
+        };
+        let base = self
+            .records
+            .iter()
+            .rev()
+            .filter(|r| r.seq < first)
+            .find_map(|r| match &r.payload {
+                Payload::EvidenceTree(t) => Some(t.sha.clone()),
+                _ => None,
+            })
+            .or_else(|| {
+                self.records.iter().find_map(|r| match &r.payload {
+                    Payload::WsAllocated(w) if w.kind == crate::record::WsKind::Integration => {
+                        Some(w.base_oid.clone())
+                    }
+                    _ => None,
+                })
+            });
+        let mut chain: Vec<String> = base.into_iter().collect();
+        for r in &self.records {
+            match &r.payload {
+                Payload::IntegrationMerged(m) => chain.push(m.sha.clone()),
+                Payload::EvidenceFindings(f)
+                    if r.seq > first
+                        && f.unbound.is_empty()
+                        && f.sha256.is_some()
+                        && chain.last() != Some(&f.sha) =>
+                {
+                    chain.push(f.sha.clone());
+                }
+                _ => {}
+            }
+        }
+        chain
+    }
+
+    /// `int_moved` (§3.7): the latest observation of the integration
+    /// workspace is not the recorded int HEAD, clean. While integrating, a
+    /// merge recorded after that observation, or the one recorded merge not
+    /// yet moved or checked out, is the controller's own pending step.
+    fn int_moved(&self, integrating: bool) -> Option<Blocked> {
+        let chain = self.int_chain();
+        let expected = chain.last()?;
+        let (seq, sha, clean) = self.records.iter().rev().find_map(|r| match &r.payload {
+            Payload::EvidenceTree(t) => Some((r.seq, t.sha.clone(), t.clean)),
+            _ => None,
+        })?;
+        if sha == *expected && clean {
+            return None;
+        }
+        if integrating {
+            let merged = latest_seq(&self.records, |p| {
+                matches!(p, Payload::IntegrationMerged(_))
+            });
+            let previous = chain.len().checked_sub(2).map(|i| &chain[i]);
+            if merged.is_some_and(|m| m > seq)
+                || (merged.is_some() && (sha == *expected || previous == Some(&sha)))
+            {
+                return None;
+            }
+        }
+        Some(Blocked::IntMoved)
+    }
+
+    fn fan_out_step(
+        &self,
+        exp: &Expanded,
+        policy: &Policy,
+        inv: &Invocation,
+        node: &graph::Node,
+    ) -> Step {
+        let Some(sub) = exp.subgraph_of(&node.name) else {
+            return Step::Block(Blocked::BundleInvalid);
+        };
+        let Some((plan_seq, tasks)) = self.bound_plan(inv) else {
+            return Step::Block(Blocked::BundleInvalid);
+        };
+        if let Some(moved) = self.int_moved(false) {
+            return Step::Block(moved);
+        }
+        let fuel = policy
+            .limits
+            .max_node_invocations
+            .map_or_else(|| exp.fuel_bound(&policy.limits), u64::from);
+        let (mut blocked, mut act, mut spawn, mut exits) = (None, None, false, Vec::new());
+        for task in &tasks {
+            match self.instance(sub, policy, inv, &node.name, plan_seq, task, fuel) {
+                Inst::Exited(seq) => exits.push(seq),
+                Inst::Blocked(b) => {
+                    blocked.get_or_insert(b);
+                }
+                Inst::Act(d, e) => {
+                    act.get_or_insert((d, e));
+                }
+                Inst::Spawn => spawn = true,
+                Inst::Running | Inst::Deferred(_) => {}
+            }
+        }
+        // An instance's block is the run's (§3.3): running generations go on,
+        // no new spawn starts.
+        if let Some(b) = blocked {
+            return Step::Block(b);
+        }
+        // join is all: every instance at its exit (never the first one).
+        if exits.len() == tasks.len() {
+            return Step::Emit {
+                key: "joined",
+                facts: exits,
+                adopted: Vec::new(),
+                spec_checked: None,
+            };
+        }
+        if let Some((decision, effect)) = act {
+            return Step::Need(decision, effect);
+        }
+        if spawn {
+            // The launch reserves under the run lock (§16.3): once the
+            // allowance cannot admit one more launch, no branch spawns.
+            if let Err(b) =
+                crate::budget::admission(&self.records, policy.limits.controller_budget.as_ref(), 1)
+            {
+                return Step::Block(b);
+            }
+            return Step::Need(Decision::Spawn, Effect::None);
+        }
+        // Every remaining generation is launched and not yet resolved.
+        Step::Block(Blocked::UnknownUnresolved)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn instance(
+        &self,
+        sub: &Expanded,
+        policy: &Policy,
+        fan: &Invocation,
+        fan_name: &str,
+        plan_seq: Seq,
+        task: &str,
+        fuel: u64,
+    ) -> Inst {
+        // The plan rev this task's instance belongs to (decision 1).
+        let plan_seq = self.task_base(plan_seq, task);
+        let list: Vec<&Invocation> = self
+            .instances
+            .get(task)
+            .map(|v| v.iter().filter(|i| i.entered > plan_seq).collect())
+            .unwrap_or_default();
+        let enter = |cause: crate::record::EntryCause| -> Inst {
+            if self.count() as u64 + 1 > fuel {
+                return Inst::Blocked(Blocked::GraphFuel);
+            }
+            let to = format!("{fan_name}[{task}]/{}", sub.graph.entry);
+            let kind = sub
+                .graph
+                .node(&sub.graph.entry)
+                .map_or("agent_step", |n| n.kind.name());
+            Inst::Act(
+                Decision::Advance {
+                    node: fan_name.to_owned(),
+                    key: "instance".into(),
+                    to: to.clone(),
+                },
+                Effect::Enter {
+                    task: task.to_owned(),
+                    invocation: format!("i{}", self.count() + 1),
+                    path: to,
+                    kind: kind.to_owned(),
+                    cause,
+                    inputs: fan.inputs.clone(),
+                },
+            )
+        };
+        let Some(start) = list.iter().rposition(|i| i.via.is_none()) else {
+            return enter(crate::record::EntryCause::Instance(fan.entered));
+        };
+        let run = &list[start..];
+        let first = run[0];
+        // An integration conflict of this instance's candidate: only this
+        // branch runs again, as a retry from the current int HEAD (§3.3).
+        if self
+            .of_task(task, first.entered)
+            .any(|r| matches!(r.payload, Payload::IntegrationConflict(_)))
+        {
+            if self.retries(task, plan_seq) >= policy.limits.max_attempts {
+                return Inst::Blocked(Blocked::AttemptCap);
+            }
+            return enter(crate::record::EntryCause::Retry(self.next_attempt(task)));
+        }
+        let active = run[run.len() - 1];
+        let Some((_, _, name)) = graph::instance_path(&active.path) else {
+            return Inst::Blocked(Blocked::BundleInvalid);
+        };
+        let Some(node) = sub.graph.node(name) else {
+            return Inst::Blocked(Blocked::BundleInvalid);
+        };
+        match node.kind {
+            Kind::AgentStep => {
+                self.instance_work(sub, policy, fan, active, first, plan_seq, task, fuel)
+            }
+            Kind::Verify => self.instance_verify(sub, policy, fan, active, plan_seq, task, fuel),
+            Kind::Exit => self
+                .of_task(task, first.entered)
+                .filter(|r| r.seq < active.entered)
+                .rev()
+                .find(|r| matches!(r.payload, Payload::TaskEvidenced(_)))
+                .map_or(Inst::Blocked(Blocked::BundleInvalid), |r| {
+                    Inst::Exited(r.seq)
+                }),
+            _ => Inst::Blocked(Blocked::BundleInvalid),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn instance_work(
+        &self,
+        sub: &Expanded,
+        policy: &Policy,
+        fan: &Invocation,
+        active: &Invocation,
+        first: &Invocation,
+        plan_seq: Seq,
+        task: &str,
+        fuel: u64,
+    ) -> Inst {
+        let reserve = |cause: AttemptCause| -> Inst {
+            if cause == AttemptCause::Retry
+                && self.retries(task, plan_seq) >= policy.limits.max_attempts
+            {
+                return Inst::Blocked(Blocked::AttemptCap);
+            }
+            // INV-4 (design §4.3): no new attempt of a task while an earlier
+            // generation of it runs. Only a revision taken during the fan-out
+            // leaves one running (a plan or SPEC revision gives the next
+            // fan_out a new instance of the same task id): its rotation waits
+            // for the stop receipt of that generation's supervisor.
+            if let Some(running) = self.running_generation(task) {
+                return Inst::Deferred(running);
+            }
+            Inst::Act(
+                Decision::Spawn,
+                Effect::Reserve {
+                    task: task.to_owned(),
+                    attempt: self.next_attempt(task),
+                    cause,
+                    invocation: active.id.clone(),
+                },
+            )
+        };
+        let latest = self
+            .of_task(task, active.entered)
+            .rev()
+            .find_map(|r| match &r.payload {
+                Payload::AttemptReserved(a) => Some((r.seq, a.attempt)),
+                _ => None,
+            });
+        let Some((reserved, n)) = latest else {
+            // The first reservation of an instance a conflict re-entered is
+            // that retry; any other work invocation starts an attempt.
+            let retried = active.id == first.id
+                && self.records.iter().any(|r| {
+                    r.seq == first.entered
+                        && matches!(&r.payload, Payload::NodeEntered(e)
+                            if matches!(e.cause, crate::record::EntryCause::Retry(_)))
+                });
+            return reserve(if retried {
+                AttemptCause::Retry
+            } else {
+                AttemptCause::Initial
+            });
+        };
+        let mine = || {
+            self.of_task(task, reserved)
+                .filter(move |r| r.attempt == Some(n))
+        };
+        if let Some(p) = mine().find_map(|r| match &r.payload {
+            Payload::TaskPublished(_) => Some(r.seq),
+            _ => None,
+        }) {
+            return self.instance_edge(
+                sub,
+                policy,
+                fan,
+                active,
+                task,
+                "exited",
+                vec![p],
+                None,
+                plan_seq,
+                fuel,
+            );
+        }
+        if mine().any(|r| matches!(r.payload, Payload::TaskFailed(_))) {
+            // The stop receipt came first (INV-4): a new generation retries.
+            return reserve(AttemptCause::Retry);
+        }
+        if self.records.iter().any(
+            |r| matches!(&r.payload, Payload::AttemptCancelled(c) if c.task == task && c.attempt == n),
+        ) {
+            return Inst::Blocked(Blocked::UnknownUnresolved);
+        }
+        if !mine().any(|r| matches!(r.payload, Payload::ManagedAllocated(_))) {
+            return Inst::Spawn;
+        }
+        match mine().find_map(|r| match &r.payload {
+            Payload::ManagedStopped(s) => Some(s.quiescent),
+            _ => None,
+        }) {
+            // No stop receipt from the original supervisor is never a stop.
+            None | Some(true) => Inst::Running,
+            Some(false) => Inst::Blocked(Blocked::UnknownUnresolved),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn instance_verify(
+        &self,
+        sub: &Expanded,
+        policy: &Policy,
+        fan: &Invocation,
+        active: &Invocation,
+        plan_seq: Seq,
+        task: &str,
+        fuel: u64,
+    ) -> Inst {
+        let Some(p) = self
+            .published(task, plan_seq)
+            .filter(|p| p.seq < active.entered)
+        else {
+            return Inst::Blocked(Blocked::BundleInvalid);
+        };
+        // The task-scope receipts of exactly this candidate and tree (INV-5).
+        let mut latest: BTreeMap<Option<String>, (Seq, VerifyResult, Option<String>)> =
+            BTreeMap::new();
+        for r in self.records.iter().filter(|r| r.seq > p.seq) {
+            if let Payload::EvidenceVerify(v) = &r.payload
+                && v.sha == p.candidate
+                && v.tree_hash == p.tree_hash
+            {
+                latest.insert(v.stack_id.clone(), (r.seq, v.result, v.reason.clone()));
+            }
+        }
+        let stacks = affected(
+            &policy.stacks,
+            &p.changed_paths,
+            p.truncated,
+            policy.verify_stacks,
+        );
+        // No pinned gate, no receipt: a branch is never evidenced without one.
+        if stacks.is_empty() {
+            return Inst::Blocked(Blocked::GateUnavailable);
+        }
+        let (mut pending, mut keys, mut receipts, mut held) =
+            (Vec::new(), BTreeSet::new(), Vec::new(), None);
+        for id in stacks {
+            let own = latest.get(&Some(id.clone()));
+            let any = latest.get(&None);
+            let found = match (own, any) {
+                (Some(a), Some(b)) => Some(if a.0 >= b.0 { a } else { b }),
+                (a, b) => a.or(b),
+            };
+            match found {
+                None | Some((_, VerifyResult::Incomplete, _)) => pending.push(id),
+                Some((seq, VerifyResult::Green, _)) => {
+                    keys.insert("green");
+                    receipts.push(*seq);
+                }
+                Some((seq, VerifyResult::Fail, _)) => {
+                    keys.insert("fail");
+                    receipts.push(*seq);
+                }
+                Some((seq, VerifyResult::Error, _)) => {
+                    keys.insert("error");
+                    receipts.push(*seq);
+                }
+                Some((_, VerifyResult::Invalid, reason))
+                    if reason.as_deref() == Some("metadata_changed") =>
+                {
+                    held.get_or_insert(Blocked::RepoMetadataTampered);
+                }
+                Some((_, VerifyResult::Unavailable, _)) => {
+                    held.get_or_insert(Blocked::GateUnavailable);
+                }
+                Some((_, VerifyResult::Invalid, _)) => {
+                    held.get_or_insert(Blocked::VerifyInvalid);
+                }
+            }
+        }
+        if let Some(b) = held {
+            return Inst::Blocked(b);
+        }
+        // An environment error is the declared `@blocked`, consuming nothing.
+        let key = if keys.contains("error") {
+            "error"
+        } else if !pending.is_empty() {
+            return Inst::Act(
+                Decision::Verify {
+                    sha: p.candidate.clone(),
+                    stacks: pending,
+                },
+                Effect::None,
+            );
+        } else if keys.contains("fail") {
+            "fail"
+        } else {
+            "green"
+        };
+        let evidenced = (key == "green").then(|| (p.candidate.clone(), p.attempt));
+        self.instance_edge(
+            sub, policy, fan, active, task, key, receipts, evidenced, plan_seq, fuel,
+        )
+    }
+
+    /// Take the subgraph edge `(active, key)` of one instance: `@blocked` is
+    /// the run's `graph_declared{<instance path>, key}`, a rework edge counts
+    /// this instance's own rounds (P8: never another branch's).
+    #[allow(clippy::too_many_arguments)]
+    fn instance_edge(
+        &self,
+        sub: &Expanded,
+        policy: &Policy,
+        fan: &Invocation,
+        active: &Invocation,
+        task: &str,
+        key: &str,
+        facts: Vec<Seq>,
+        evidenced: Option<(String, u64)>,
+        plan_seq: Seq,
+        fuel: u64,
+    ) -> Inst {
+        let Some((fan_name, _, name)) = graph::instance_path(&active.path) else {
+            return Inst::Blocked(Blocked::BundleInvalid);
+        };
+        let Some(edge) = sub.edge(name, key) else {
+            return Inst::Blocked(Blocked::BundleInvalid);
+        };
+        if edge.to == BLOCKED {
+            return Inst::Blocked(Blocked::GraphDeclared {
+                node: active.path.clone(),
+                key: key.to_owned(),
+            });
+        }
+        let path = |n: &str| format!("{fan_name}[{task}]/{n}");
+        let mut round = None;
+        let collector = edge.collector.as_deref().map(path);
+        if edge.class == Class::Rework {
+            let mine = collector.clone().unwrap_or_default();
+            let taken = self
+                .records
+                .iter()
+                .filter(|r| r.seq > plan_seq)
+                .filter(|r| {
+                    matches!(&r.payload, Payload::EdgeTaken(e)
+                    if e.class == crate::record::EdgeClass::Rework
+                        && e.collector.as_deref() == Some(mine.as_str()))
+                })
+                .count() as u64;
+            let max = edge
+                .collector
+                .as_deref()
+                .and_then(|c| sub.graph.node(c))
+                .and_then(|c| c.rounds_max.as_ref())
+                .and_then(|r| r.resolve(&policy.limits))
+                .unwrap_or(0);
+            if taken + 1 > max {
+                return Inst::Blocked(Blocked::ReworkCap);
+            }
+            round = Some(taken + 1);
+        }
+        if self.count() as u64 + 1 > fuel {
+            return Inst::Blocked(Blocked::GraphFuel);
+        }
+        let to = path(&edge.to);
+        Inst::Act(
+            Decision::Advance {
+                node: active.path.clone(),
+                key: key.to_owned(),
+                to: to.clone(),
+            },
+            Effect::Edge {
+                edge: EdgePlan {
+                    from_invocation: active.id.clone(),
+                    from_path: active.path.clone(),
+                    key: key.to_owned(),
+                    facts,
+                    to_path: to,
+                    to_invocation: format!("i{}", self.count() + 1),
+                    class: edge.class,
+                    collector,
+                    round,
+                    revision: None,
+                    inputs: fan.inputs.clone(),
+                    task: Some(task.to_owned()),
+                },
+                spec_checked: None,
+                adopted: Vec::new(),
+                evidenced,
+            },
+        )
+    }
+
+    fn integrate_step(&self, _policy: &Policy, inv: &Invocation) -> Step {
+        let Some((plan_seq, tasks)) = self.bound_plan(inv) else {
+            return Step::Block(Blocked::BundleInvalid);
+        };
+        if let Some(moved) = self.int_moved(true) {
+            return Step::Block(moved);
+        }
+        // A recorded merge not yet moved, checked out or observed is the
+        // controller's own pending step: never `merged` before the int ws
+        // is observed clean at the recorded head.
+        let chain = self.int_chain();
+        let at_head = self
+            .records
+            .iter()
+            .rev()
+            .find_map(|r| match &r.payload {
+                Payload::EvidenceTree(t) => Some((r.seq, t.sha.clone(), t.clean)),
+                _ => None,
+            })
+            .is_some_and(|(seq, sha, clean)| {
+                clean
+                    && chain.last() == Some(&sha)
+                    && latest_seq(&self.records, |p| {
+                        matches!(p, Payload::IntegrationMerged(_))
+                    })
+                    .is_none_or(|m| m < seq)
+            });
+        if !at_head {
+            return Step::Need(Decision::Merge, Effect::None);
+        }
+        let mut merged = Vec::new();
+        for task in &tasks {
+            let plan_seq = self.task_base(plan_seq, task);
+            let Some(attempt) = self
+                .of_task(task, plan_seq)
+                .rev()
+                .find_map(|r| match r.payload {
+                    Payload::TaskEvidenced(_) => r.attempt,
+                    _ => None,
+                })
+            else {
+                return Step::Block(Blocked::BundleInvalid);
+            };
+            let mine = |after: Seq| {
+                self.of_task(task, after)
+                    .filter(move |r| r.attempt == Some(attempt))
+            };
+            if let Some(m) =
+                mine(plan_seq).find(|r| matches!(r.payload, Payload::IntegrationMerged(_)))
+            {
+                merged.push(m.seq);
+                continue;
+            }
+            if let Some(c) =
+                mine(inv.entered).find(|r| matches!(r.payload, Payload::IntegrationConflict(_)))
+            {
+                return Step::Emit {
+                    key: "conflict",
+                    facts: vec![c.seq],
+                    adopted: Vec::new(),
+                    spec_checked: None,
+                };
+            }
+            return Step::Need(Decision::Merge, Effect::None);
+        }
+        Step::Emit {
+            key: "merged",
+            facts: merged,
+            adopted: Vec::new(),
+            spec_checked: None,
+        }
+    }
+
+    /// The integration `continue` carries out now (`None` unless the active
+    /// node is an `integrate` that needs it).
+    pub fn integrate_job(&self) -> Option<IntegrateJob> {
+        let (exp, _, inv, node) = self.fan_out_active()?;
+        if node.kind != Kind::Integrate {
+            return None;
+        }
+        let _ = exp;
+        let (plan_seq, tasks) = self.bound_plan(&inv)?;
+        let chain = self.int_chain();
+        let mut next = None;
+        for task in &tasks {
+            let plan_seq = self.task_base(plan_seq, task);
+            let (attempt, sha) =
+                self.of_task(task, plan_seq)
+                    .rev()
+                    .find_map(|r| match &r.payload {
+                        Payload::TaskEvidenced(e) => Some((r.attempt?, e.sha.clone())),
+                        _ => None,
+                    })?;
+            let done = self.of_task(task, plan_seq).any(|r| {
+                r.attempt == Some(attempt)
+                    && matches!(
+                        r.payload,
+                        Payload::IntegrationMerged(_) | Payload::IntegrationConflict(_)
+                    )
+                    && (matches!(r.payload, Payload::IntegrationMerged(_)) || r.seq > inv.entered)
+            });
+            if done {
+                continue;
+            }
+            let base = self
+                .published(task, plan_seq)
+                .filter(|p| p.attempt == attempt)?
+                .base_oid;
+            next = Some((task.clone(), attempt, sha, base));
+            break;
+        }
+        Some(IntegrateJob { chain, next })
+    }
+
+    /// The task-scope verify `continue` runs now: the first instance (in
+    /// `task_id` order) at its verify node with a stack to (re)run.
+    pub fn task_verify_job(&self) -> Option<TaskVerifyJob> {
+        let (exp, policy, inv, node) = self.fan_out_active()?;
+        if node.kind != Kind::FanOut {
+            return None;
+        }
+        let (bound, tasks) = self.bound_plan(&inv)?;
+        for task in &tasks {
+            let plan_seq = self.task_base(bound, task);
+            let Some(active) = self.instances.get(task).and_then(|v| v.last()) else {
+                continue;
+            };
+            if active.entered <= plan_seq
+                || graph::instance_path(&active.path)
+                    .map(|(_, _, n)| n)
+                    .and_then(|n| exp.subgraph_of(&node.name)?.graph.node(n))
+                    .is_none_or(|n| n.kind != Kind::Verify)
+            {
+                continue;
+            }
+            let Some(p) = self
+                .published(task, plan_seq)
+                .filter(|p| p.seq < active.entered)
+            else {
+                continue;
+            };
+            let stacks = affected(
+                &policy.stacks,
+                &p.changed_paths,
+                p.truncated,
+                policy.verify_stacks,
+            );
+            let settled = |id: &String| {
+                self.records
+                    .iter()
+                    .rev()
+                    .filter(|r| r.seq > p.seq)
+                    .find_map(|r| match &r.payload {
+                        Payload::EvidenceVerify(v)
+                            if v.sha == p.candidate
+                                && v.tree_hash == p.tree_hash
+                                && (v.stack_id.as_ref() == Some(id) || v.stack_id.is_none()) =>
+                        {
+                            Some(matches!(v.result, VerifyResult::Green | VerifyResult::Fail))
+                        }
+                        _ => None,
+                    })
+                    == Some(true)
+            };
+            let open: Vec<String> = stacks.into_iter().filter(|id| !settled(id)).collect();
+            if !open.is_empty() {
+                return Some((task.clone(), p.attempt, p.candidate, open));
+            }
+        }
+        None
+    }
+
+    /// The instance work invocation and reserved attempt a managed launch of
+    /// `task` may use now: `(invocation, attempt)` (the run Decision is
+    /// `spawn` and this instance waits for exactly that launch).
+    pub fn instance_spawn(&self, task: &str) -> Option<(String, u64)> {
+        // The run's own blocks first (terminal, observations, revisions):
+        // the fan_out node must be the one deciding.
+        let (exp, policy, inv, node) = self.fan_out_active()?;
+        if node.kind != Kind::FanOut {
+            return None;
+        }
+        match self.decide() {
+            Decision::Spawn | Decision::Advance { .. } | Decision::Verify { .. } => {}
+            Decision::Blocked(Blocked::UnknownUnresolved) => {}
+            _ => return None,
+        }
+        let sub = exp.subgraph_of(&node.name)?;
+        let (plan_seq, tasks) = self.bound_plan(&inv)?;
+        if !tasks.iter().any(|t| t == task) || self.int_moved(false).is_some() {
+            return None;
+        }
+        let fuel = exp.fuel_bound(&policy.limits);
+        // Another branch's pending controller step (an edge, a verify) does
+        // not hold this one back; any branch's block does (§3.3).
+        let mut mine = None;
+        for t in &tasks {
+            match self.instance(sub, &policy, &inv, &node.name, plan_seq, t, fuel) {
+                Inst::Blocked(_) => return None,
+                state if t == task => mine = Some(state),
+                _ => {}
+            }
+        }
+        if !matches!(mine, Some(Inst::Spawn))
+            || crate::budget::admission(&self.records, policy.limits.controller_budget.as_ref(), 1)
+                .is_err()
+        {
+            return None;
+        }
+        let active = self.instances.get(task)?.last()?;
+        let attempt = self
+            .of_task(task, active.entered)
+            .rev()
+            .find_map(|r| match &r.payload {
+                Payload::AttemptReserved(a) => Some(a.attempt),
+                _ => None,
+            })?;
+        Some((active.id.clone(), attempt))
+    }
+
+    /// The tasks whose instance waits for a managed launch now, in
+    /// `task_id` order (the scheduler's spawn order, §3.2).
+    pub fn spawnable(&self) -> Vec<String> {
+        let Some((_, _, inv, node)) = self.fan_out_active() else {
+            return Vec::new();
+        };
+        if node.kind != Kind::FanOut {
+            return Vec::new();
+        }
+        let Some((_, tasks)) = self.bound_plan(&inv) else {
+            return Vec::new();
+        };
+        tasks
+            .into_iter()
+            .filter(|t| self.instance_spawn(t).is_some())
+            .collect()
+    }
+
+    /// The fold with `task`'s current instance invocation as the active one
+    /// (the managed worker's render reads the instance node, its prompt and
+    /// its rounds; nothing else changes).
+    pub fn instance_view(&self, task: &str) -> Option<State> {
+        let active = self.instances.get(task)?.last()?.clone();
+        let mut view = self.clone();
+        view.invocations.push(active);
+        Some(view)
+    }
+
+    /// The bound plan's task ids of the active fan_out/integrate invocation.
+    pub fn plan_tasks(&self) -> Vec<String> {
+        self.active()
+            .and_then(|inv| self.bound_plan(inv))
+            .map(|(_, t)| t)
+            .unwrap_or_default()
+    }
+
+    /// The task whose instance blocks the run now (first in `task_id` order).
+    pub fn blocked_task(&self) -> Option<String> {
+        let (exp, policy, inv, node) = self.fan_out_active()?;
+        if node.kind != Kind::FanOut {
+            return None;
+        }
+        let sub = exp.subgraph_of(&node.name)?;
+        let (plan_seq, tasks) = self.bound_plan(&inv)?;
+        let fuel = exp.fuel_bound(&policy.limits);
+        tasks.into_iter().find(|t| {
+            matches!(
+                self.instance(sub, &policy, &inv, &node.name, plan_seq, t, fuel),
+                Inst::Blocked(_)
+            )
+        })
+    }
+
+    /// The branch rotations the active fan_out defers now (INV-4), in
+    /// `task_id` order: `(task, the attempt still running)` for each instance
+    /// whose new attempt waits until an earlier generation of its task stops.
+    pub fn deferred_rotations(&self) -> Vec<(String, u64)> {
+        let Some((exp, policy, inv, node)) = self.fan_out_active() else {
+            return Vec::new();
+        };
+        let (Some(sub), Some((plan_seq, tasks))) =
+            (exp.subgraph_of(&node.name), self.bound_plan(&inv))
+        else {
+            return Vec::new();
+        };
+        if node.kind != Kind::FanOut {
+            return Vec::new();
+        }
+        let fuel = exp.fuel_bound(&policy.limits);
+        tasks
+            .into_iter()
+            .filter_map(|t| {
+                match self.instance(sub, &policy, &inv, &node.name, plan_seq, &t, fuel) {
+                    Inst::Deferred(n) => Some((t, n)),
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Whether the active invocation is a `fan_out`.
+    pub fn fanning_out(&self) -> bool {
+        self.fan_out_active()
+            .is_some_and(|(_, _, _, node)| node.kind == Kind::FanOut)
+    }
+}
+
+/// The task of the run's session attempt: the task of its first
+/// `attempt.reserved` (the one `start` reserves). In a graph with a fan_out it
+/// is `_run`, a task id no plan task can take, and no slice's reservation is
+/// ever the session's (proposal orchestrate-mode §3, unit brief O9); in every
+/// other graph every attempt of the run is this task's.
+pub fn session_task(records: &[Record]) -> Option<&str> {
+    records.iter().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) => Some(a.task.as_str()),
+        _ => None,
+    })
+}
+
+/// The latest `attempt.reserved` of the session's task ([`session_task`]):
+/// the attempt the run's host session holds now.
+pub fn session_reserved(records: &[Record]) -> Option<&crate::record::AttemptReserved> {
+    let task = session_task(records)?;
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a) if a.task == task => Some(a),
+        _ => None,
+    })
+}
+
+/// The task verify `continue` should run for `records`.
+pub fn task_verify_job(records: &[Record]) -> Option<TaskVerifyJob> {
+    fold(records).task_verify_job()
+}
+
+/// The integration `continue` should carry out for `records`.
+pub fn integrate_job(records: &[Record]) -> Option<IntegrateJob> {
+    fold(records).integrate_job()
+}
+
 /// The verify `continue` should run for `records` (see [`State::verify_job`]).
 pub fn verify_job(records: &[Record]) -> Option<(String, Vec<String>)> {
     fold(records).verify_job()
@@ -2113,6 +3632,10 @@ pub fn test_first_job(records: &[Record]) -> Option<(String, String)> {
 
 /// The `contract` probe `continue` should run for `records` (see
 /// [`State::contract_job`]).
+pub fn findings_job(records: &[Record]) -> Option<String> {
+    fold(records).findings_job()
+}
+
 pub fn contract_job(records: &[Record]) -> Option<(String, String)> {
     fold(records).contract_job()
 }
@@ -2192,6 +3715,7 @@ pub fn recorded_edge(record: &Record, from_path: &str) -> Option<EdgePlan> {
         round: e.round,
         revision: e.revision,
         inputs: e.inputs.clone().into_iter().collect(),
+        task: record.task.clone(),
     })
 }
 
@@ -2786,3 +4310,484 @@ mod tests {
         assert_eq!(r2.len(), r.len());
     }
 }
+
+#[cfg(test)]
+mod parallel_tests {
+    //! `parallel@1` through fixture ledgers (proposal parallel-fanout §6):
+    //! the controller facts a launcher, verify and integration would append
+    //! are written here; every other record is what `next()` asks for.
+    use super::*;
+    use crate::ledger::seal_genesis;
+    use crate::seal_next;
+    use alloc::vec;
+    use serde_json::{Map, Value, json};
+
+    const RUN: &str = "0192f3a4-5b6c-7000-8000-00000000000a";
+
+    fn rec(
+        kind: &str,
+        payload: Value,
+        task: Option<&str>,
+        attempt: Option<u64>,
+    ) -> Map<String, Value> {
+        let mut r = json!({"ts": "t", "type": kind, "run": RUN, "schema": 1,
+                           "actor": {"kind": "controller"}, "payload": payload});
+        if let Some(t) = task {
+            r["task"] = json!(t);
+        }
+        if let Some(a) = attempt {
+            r["attempt"] = json!(a);
+        }
+        r.as_object().cloned().unwrap()
+    }
+
+    fn base() -> Vec<Map<String, Value>> {
+        let digest = graph::expand(&graph::parallel_stage1()).digest();
+        let item =
+            |id: &str| json!({"spec_id": id, "requirement": "r", "verifier": {"kind": "manual"}});
+        vec![
+            rec(
+                "policy.pinned",
+                json!({
+                "max_attempts": 2, "max_plan_revs": 2, "review_rounds_max": 2, "max_plan_submissions": 5,
+                "max_revisions": 3, "max_revision_acks": 2, "max_node_invocations": null,
+                "provider_retry": {"max": 3, "backoff_s": [1]}, "verify": {"rerun_on_fail": 0},
+                "changed_paths_max": 10, "max_parallel": 2}),
+                None,
+                None,
+            ),
+            rec(
+                "bundle.pinned",
+                json!({
+                "graph": {"id": "parallel", "version": 1, "digest_source": "d", "digest_expanded": digest,
+                          "treatment_digest": "d", "subgraphs": {}, "node_types": {}, "prompts": {},
+                          "loader_format": "1", "source": null, "eval_status": "candidate", "selected_by": "explicit"},
+                "team": null, "skills": {}, "skills_placements": {},
+                "profile": {"stacks": [{"id": "default", "profile": "p", "digest": "d", "root": ".",
+                                        "provision_root": ".", "depends_on": [], "gates_always": false,
+                                        "selected_by": "explicit", "overrides_team": false,
+                                        "ignored_overrides": [], "signals": []}],
+                            "policy": {"verify": {"stacks": "all"}, "require_gates": "warn"},
+                            "detect_rules_digest": "d", "stacks_declaration_digest": "d", "effective_digest": "d"}}),
+                None,
+                None,
+            ),
+            rec(
+                "ws.allocated",
+                json!({"ws": "int-1", "kind": "integration", "path": "/int", "branch": "refs/heads/int-1",
+                                      "base_oid": "b0", "host_registrations": null}),
+                None,
+                None,
+            ),
+            rec(
+                "node.entered",
+                json!({"invocation": "i1", "path": "spec", "kind": "spec", "scope": "run",
+                                       "cause": "start", "inputs": {}}),
+                None,
+                None,
+            ),
+            rec(
+                "spec.baselined",
+                json!({"rev": 1, "cause": "initial", "artifact_path": "s", "artifact_digest": "d",
+                                         "items": [item("S1"), item("S2")]}),
+                None,
+                None,
+            ),
+            tree("s1", true),
+        ]
+    }
+
+    fn tree(sha: &str, clean: bool) -> Map<String, Value> {
+        rec(
+            "evidence.tree",
+            json!({"sha": sha, "clean": clean, "diff": {"base_oid": "b0", "target_oid": sha},
+                                    "changed_paths": [".agent-flow/spec.md"], "changed_paths_digest": "d",
+                                    "changed_paths_truncated": false, "tree_hash": format!("T{sha}")}),
+            None,
+            None,
+        )
+    }
+
+    fn records(list: &[Map<String, Value>]) -> Vec<Record> {
+        let created = rec(
+            "run.created",
+            json!({
+            "kit_version": "x", "render_format": "r", "pricing_digest": "d", "prompt_protocol_digest": "d",
+            "providers": [], "host_compat": {"host": "claude", "registered": true, "roles": []},
+            "enforcement": "none", "integration_base_oid": "b0", "cost": {"coverage": "c"},
+            "security_digest": "S"}),
+            None,
+            None,
+        );
+        let mut bytes = seal_genesis(RUN, created).unwrap();
+        for r in list {
+            let line = seal_next(&bytes, RUN, r.clone()).unwrap();
+            bytes.extend_from_slice(&line);
+        }
+        let read = read(&bytes, RUN);
+        assert!(read.error.is_none(), "{:?}", read.error);
+        read.ledger.records
+    }
+
+    /// Carry out what `next()` asks for the way `continue` does, until it
+    /// needs a launch, a verify, a merge or is blocked.
+    fn drive(list: &mut Vec<Map<String, Value>>) -> Next {
+        for _ in 0..64 {
+            let step = fold(&records(list)).next_step();
+            match step.effect.clone() {
+                Effect::Edge { edge, evidenced, .. } => {
+                    if let Some((sha, attempt)) = evidenced {
+                        list.push(rec("task.evidenced", json!({"sha": sha}), edge.task.as_deref(), Some(attempt)));
+                    }
+                    if edge.key == "joined" {
+                        list.push(rec("fan_out.joined", json!({}), None, None));
+                    }
+                    list.push(rec("edge.taken", edge_payload(&edge, "x"), edge.task.as_deref(), None));
+                }
+                Effect::Enter { task, invocation, path, kind, cause, inputs } => list.push(rec(
+                    "node.entered",
+                    json!({"invocation": invocation, "path": path, "kind": kind, "scope": "task",
+                           "task": task, "cause": cause, "inputs": inputs}),
+                    Some(&task),
+                    None,
+                )),
+                Effect::Reserve { task, attempt, cause, .. } => list.push(rec(
+                    "attempt.reserved",
+                    json!({"task": task, "attempt": attempt, "nonce": format!("n-{task}-{attempt}"), "cause": cause}),
+                    Some(&task),
+                    Some(attempt),
+                )),
+                _ => return step,
+            }
+        }
+        panic!("no fixed point")
+    }
+
+    fn to_fan_out() -> Vec<Map<String, Value>> {
+        let mut list = base();
+        let step = drive(&mut list);
+        assert_eq!(step.decision, Decision::Render, "at the plan node");
+        list.push(rec("plan.validated", json!({"rev": 1, "cause": "initial", "spec_rev": 1,
+            "tasks": [{"task_id": "t2", "def_digest": "d2"}, {"task_id": "t1", "def_digest": "d1"}]}), None, None));
+        let step = drive(&mut list);
+        assert_eq!(step.decision, Decision::Spawn);
+        list
+    }
+
+    fn work_invocation(list: &[Map<String, Value>], task: &str) -> String {
+        let state = fold(&records(list));
+        state
+            .instances
+            .get(task)
+            .and_then(|v| v.last())
+            .map(|i| i.id.clone())
+            .unwrap()
+    }
+
+    fn attempt(list: &[Map<String, Value>], task: &str) -> u64 {
+        fold(&records(list))
+            .latest_attempt
+            .get(task)
+            .copied()
+            .unwrap()
+    }
+
+    /// The launcher's facts: allocated, stopped (quiescent) and published.
+    fn publish(list: &mut Vec<Map<String, Value>>, task: &str, candidate: &str, base: &str) {
+        let n = attempt(list, task);
+        let inv = work_invocation(list, task);
+        list.push(rec(
+            "managed.allocated",
+            json!({"generation": n, "invocation": inv, "attempt": n, "path": "/g",
+            "base_oid": base, "task_ref": format!("refs/heads/af/r/{task}-a{n}/head"),
+            "expected_integration": base, "manifest_digest": "m"}),
+            Some(task),
+            Some(n),
+        ));
+        list.push(rec("managed.stopped", json!({"generation": n, "invocation": inv, "attempt": n, "quiescent": true,
+            "exit_code": 0, "signal": null, "interrupted": false, "timed_out": false, "escaped": false,
+            "output_truncated": false, "spawn_errno": null}), Some(task), Some(n)));
+        list.push(rec(
+            "task.published",
+            json!({"generation": n, "invocation": inv, "attempt": n,
+            "candidate": candidate, "tree_hash": format!("T{candidate}"), "base_oid": base,
+            "task_ref": format!("refs/heads/af/r/{task}-a{n}/head"), "changed_paths": ["src/x"],
+            "changed_paths_digest": "d", "changed_paths_truncated": false}),
+            Some(task),
+            Some(n),
+        ));
+    }
+
+    fn verified(list: &mut Vec<Map<String, Value>>, task: &str, candidate: &str, result: &str) {
+        let n = attempt(list, task);
+        list.push(rec(
+            "evidence.verify",
+            json!({"sha": candidate, "tree_hash": format!("T{candidate}"),
+            "result": result, "stack_id": "default", "flaky": false}),
+            Some(task),
+            Some(n),
+        ));
+    }
+
+    fn reserved(list: &[Map<String, Value>], task: &str) -> Vec<(u64, String)> {
+        records(list)
+            .iter()
+            .filter_map(|r| match &r.payload {
+                Payload::AttemptReserved(a) if a.task == task => {
+                    Some((a.attempt, alloc::format!("{:?}", a.cause)))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn instances_enter_and_reserve_in_task_id_order_and_join_is_all() {
+        let mut list = to_fan_out();
+        assert_eq!(reserved(&list, "t1"), vec![(1, "Initial".into())]);
+        assert_eq!(reserved(&list, "t2"), vec![(1, "Initial".into())]);
+        // Entered in task_id order although the plan lists t2 first.
+        let entered: Vec<String> = records(&list)
+            .iter()
+            .filter_map(|r| match &r.payload {
+                Payload::NodeEntered(e) if e.scope == crate::record::Scope::Task => e.task.clone(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(entered, ["t1", "t2"]);
+        publish(&mut list, "t2", "c2", "s1");
+        let step = drive(&mut list);
+        assert_eq!(
+            step.decision,
+            Decision::Verify {
+                sha: "c2".into(),
+                stacks: vec!["default".into()]
+            }
+        );
+        verified(&mut list, "t2", "c2", "green");
+        // t2 evidenced, t1 not launched: no join on the first evidenced (F5).
+        let step = drive(&mut list);
+        assert_eq!(step.decision, Decision::Spawn);
+        let state = fold(&records(&list));
+        assert!(
+            !records(&list)
+                .iter()
+                .any(|r| matches!(r.payload, Payload::FanOutJoined(_)))
+        );
+        assert_eq!(state.instance_spawn("t1").map(|(_, n)| n), Some(1));
+        assert_eq!(state.instance_spawn("t2"), None);
+        publish(&mut list, "t1", "c1", "s1");
+        drive(&mut list);
+        verified(&mut list, "t1", "c1", "green");
+        let step = drive(&mut list);
+        assert_eq!(step.decision, Decision::Merge);
+        let job = fold(&records(&list)).integrate_job().unwrap();
+        assert_eq!(job.chain, ["s1"]);
+        assert_eq!(job.next, Some(("t1".into(), 1, "c1".into(), "s1".into())));
+    }
+
+    /// F4 (the ledger half): completion order is not an input — two ledgers
+    /// whose branches finish in opposite orders decide the same join and the
+    /// same integration order (task_id).
+    #[test]
+    fn completion_order_never_changes_the_join_or_the_integration_order() {
+        let finish = |first: &str, second: &str| {
+            let mut list = to_fan_out();
+            for t in [first, second] {
+                let c = alloc::format!("c-{t}");
+                publish(&mut list, t, &c, "s1");
+                drive(&mut list);
+                verified(&mut list, t, &c, "green");
+                drive(&mut list);
+            }
+            let state = fold(&records(&list));
+            (state.decide(), state.integrate_job().unwrap().next)
+        };
+        let a = finish("t1", "t2");
+        let b = finish("t2", "t1");
+        assert_eq!(a, b);
+        assert_eq!(a.0, Decision::Merge);
+        assert_eq!(a.1.map(|n| n.0), Some("t1".into()));
+    }
+
+    /// F7 (fixture-ledger injection): a conflict retries only that branch, as
+    /// a retry attempt; repeated conflicts end at attempt_cap.
+    #[test]
+    fn a_conflict_retries_only_that_branch_and_repeats_end_at_attempt_cap() {
+        let mut list = to_fan_out();
+        for t in ["t1", "t2"] {
+            let c = alloc::format!("c-{t}");
+            publish(&mut list, t, &c, "s1");
+            drive(&mut list);
+            verified(&mut list, t, &c, "green");
+            drive(&mut list);
+        }
+        list.push(rec(
+            "integration.merged",
+            json!({"sha": "c-t1"}),
+            Some("t1"),
+            Some(1),
+        ));
+        let mut head = "c-t1".to_owned();
+        for round in 1..=3u64 {
+            let n = attempt(&list, "t2");
+            list.push(rec(
+                "integration.conflict",
+                json!({"paths": ["f"]}),
+                Some("t2"),
+                Some(n),
+            ));
+            list.push(tree(&head, true));
+            let step = drive(&mut list);
+            if round == 3 {
+                // max_attempts 2: the third conflict is the cap.
+                assert_eq!(step.decision, Decision::Blocked(Blocked::AttemptCap));
+                assert_eq!(fold(&records(&list)).blocked_task().as_deref(), Some("t2"));
+                break;
+            }
+            assert_eq!(step.decision, Decision::Spawn, "round {round}");
+            assert_eq!(reserved(&list, "t2").last().unwrap().1, "Retry");
+            assert_eq!(reserved(&list, "t1").len(), 1, "t1 never runs again");
+            let c = alloc::format!("c-t2-{round}");
+            publish(&mut list, "t2", &c, &head);
+            drive(&mut list);
+            verified(&mut list, "t2", &c, "green");
+            let step = drive(&mut list);
+            assert_eq!(step.decision, Decision::Merge);
+            // Based on the integration head: the retried candidate is next.
+            assert_eq!(
+                fold(&records(&list))
+                    .integrate_job()
+                    .unwrap()
+                    .next
+                    .map(|n| n.3),
+                Some(head.clone())
+            );
+            head = head.clone();
+        }
+    }
+
+    /// P8: rework rounds are counted per branch; a verify error is
+    /// `@blocked` and consumes no round.
+    #[test]
+    fn rework_rounds_are_per_branch_and_a_verify_error_takes_none() {
+        let mut list = to_fan_out();
+        // review_rounds_max 2: each branch fails twice (4 rounds in all).
+        for round in 1..=2u64 {
+            for t in ["t1", "t2"] {
+                let c = alloc::format!("bad-{t}-{round}");
+                publish(&mut list, t, &c, "s1");
+                drive(&mut list);
+                verified(&mut list, t, &c, "fail");
+                let step = drive(&mut list);
+                assert_ne!(
+                    step.decision,
+                    Decision::Blocked(Blocked::ReworkCap),
+                    "{t} round {round}"
+                );
+            }
+        }
+        let rounds: Vec<(Option<String>, Option<u64>)> = records(&list)
+            .iter()
+            .filter_map(|r| match &r.payload {
+                Payload::EdgeTaken(e) if e.class == crate::record::EdgeClass::Rework => {
+                    Some((e.collector.clone(), e.round))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            rounds,
+            [
+                (Some("fan_out[t1]/work".into()), Some(1)),
+                (Some("fan_out[t2]/work".into()), Some(1)),
+                (Some("fan_out[t1]/work".into()), Some(2)),
+                (Some("fan_out[t2]/work".into()), Some(2))
+            ]
+        );
+        // A third red on t1 alone is t1's cap, not t2's.
+        publish(&mut list, "t1", "bad-t1-3", "s1");
+        drive(&mut list);
+        verified(&mut list, "t1", "bad-t1-3", "fail");
+        assert_eq!(
+            drive(&mut list).decision,
+            Decision::Blocked(Blocked::ReworkCap)
+        );
+        assert_eq!(fold(&records(&list)).blocked_task().as_deref(), Some("t1"));
+
+        // An environment error: graph_declared on that instance, no round.
+        let mut list = to_fan_out();
+        publish(&mut list, "t1", "c1", "s1");
+        drive(&mut list);
+        verified(&mut list, "t1", "c1", "error");
+        let step = drive(&mut list);
+        assert_eq!(
+            step.decision,
+            Decision::Blocked(Blocked::GraphDeclared {
+                node: "fan_out[t1]/verify".into(),
+                key: "error".into()
+            })
+        );
+        assert!(
+            !records(&list)
+                .iter()
+                .any(|r| matches!(&r.payload, Payload::EdgeTaken(e)
+            if e.class == crate::record::EdgeClass::Rework))
+        );
+        assert_eq!(reserved(&list, "t1").len(), 1);
+        // The environment returns: the same candidate verifies green.
+        verified(&mut list, "t1", "c1", "green");
+        assert_eq!(drive(&mut list).decision, Decision::Spawn);
+    }
+
+    /// No agent marks a task complete: the exit needs the green receipt of
+    /// exactly the published candidate and tree.
+    #[test]
+    fn the_exit_needs_a_green_receipt_of_exactly_the_published_candidate() {
+        let mut list = to_fan_out();
+        publish(&mut list, "t1", "c1", "s1");
+        drive(&mut list);
+        // A receipt for another tree of the same sha, or for another sha.
+        list.push(rec(
+            "evidence.verify",
+            json!({"sha": "c1", "tree_hash": "Tother", "result": "green",
+            "stack_id": "default", "flaky": false}),
+            Some("t1"),
+            Some(1),
+        ));
+        list.push(rec(
+            "evidence.verify",
+            json!({"sha": "c9", "tree_hash": "Tc9", "result": "green",
+            "stack_id": "default", "flaky": false}),
+            Some("t1"),
+            Some(1),
+        ));
+        let step = drive(&mut list);
+        assert!(
+            matches!(step.decision, Decision::Verify { ref sha, .. } if sha == "c1"),
+            "{:?}",
+            step.decision
+        );
+        assert!(
+            !records(&list)
+                .iter()
+                .any(|r| matches!(r.payload, Payload::TaskEvidenced(_)))
+        );
+    }
+
+    /// F10: the int ws observed elsewhere than the recorded head blocks.
+    #[test]
+    fn a_moved_integration_head_is_int_moved_during_fan_out() {
+        let mut list = to_fan_out();
+        list.push(tree("host", true));
+        assert_eq!(
+            drive(&mut list).decision,
+            Decision::Blocked(Blocked::IntMoved)
+        );
+        list.push(tree("s1", true));
+        assert_eq!(drive(&mut list).decision, Decision::Spawn);
+    }
+}
+
+#[cfg(test)]
+mod revision_interleavings;

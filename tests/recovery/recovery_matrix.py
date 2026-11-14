@@ -45,7 +45,7 @@ def _abort(guards: list[str], producer: str | None = None) -> dict:
     return row(ABORT, ["abort"], guards, producer)
 
 
-# --- the 33 blocked reasons (design §6; §35 added decision_cap) ------------------------------------------------
+# --- the 34 blocked reasons (design §6; §35 added decision_cap; parallel-fanout §3.7 int_moved) ------------------------------------------------
 
 REASONS: dict[str, dict] = {
     # 상한 계열 (abort-only)
@@ -121,6 +121,10 @@ REASONS: dict[str, dict] = {
         "test_evidence::test_a_new_commit_at_done_unmet_routes_back_through_verify"]),
     "approval_unavailable": row(RESUME, ["git", "continue"], [
         "test_midrun::test_ci_principal_pending_delta_is_blocked_approval_unavailable"]),
+    # 제안 parallel-fanout §3.7: fan_out·integrate 중 int HEAD가 제어기 기록과 다르다(재평가형) — 사용자의 자기 git
+    # 동작(int를 기록된 HEAD로)으로 resume.
+    "int_moved": row(RESUME, ["git", "continue"], [
+        "test_parallel::test_f10_a_host_commit_to_the_integration_workspace_during_fan_out_is_int_moved"]),
 }
 
 # The exits of `provider_unavailable` when its retries are used up.

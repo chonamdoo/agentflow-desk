@@ -57,6 +57,10 @@ pub struct Limits {
     /// §16.3 opt-in controller admission; absent preserves host workflows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_budget: Option<ControllerBudget>,
+    /// Proposal parallel-fanout §3.5: concurrent managed branches of a graph
+    /// with a `fan_out` (pinned by `start` for such a graph only; absent = 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<u32>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]

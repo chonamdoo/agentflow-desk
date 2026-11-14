@@ -34,7 +34,7 @@ pub fn phase(records: &[Record], decision: &Decision) -> &'static str {
     match path.and_then(|p| p.rsplit('/').next()) {
         Some("spec") => "spec_pending",
         Some("plan") => "planned",
-        Some("work" | "fan_out") => "executing",
+        Some("work" | "fan_out" | "explore") => "executing",
         Some("integrate") => "integrating",
         Some(_) => "verifying",
         None => "created",
@@ -71,12 +71,10 @@ pub(crate) fn reason_word(decision: &Decision) -> Option<String> {
     }
 }
 
-/// The latest attempt's task (`status_json.task`).
+/// The session attempt's task (`status_json.task`): the run's host session's
+/// — in a graph with a fan_out `_run`, never a slice (unit brief O9).
 pub fn task(records: &[Record]) -> Option<String> {
-    records.iter().rev().find_map(|r| match &r.payload {
-        Payload::AttemptReserved(a) => Some(a.task.clone()),
-        _ => None,
-    })
+    af_core::next::session_reserved(records).map(|a| a.task.clone())
 }
 
 /// `next_command` (§5: pause/running → `continue`, blocked·drift → read-only
@@ -102,11 +100,32 @@ pub fn next_command(ws: &str, decision: &Decision) -> Option<String> {
 /// the token only when one is due).
 pub fn approval_command(ws: &str, decision: &Decision, token: Option<&str>) -> Option<String> {
     match (decision, token) {
-        (Decision::Blocked(Blocked::LeaderStatusDrift | Blocked::RevisionCap), Some(token)) => {
-            Some(format!("af continue --worktree {ws} --approve {token}"))
-        }
+        (Decision::Blocked(Blocked::LeaderStatusDrift | Blocked::RevisionCap), Some(token))
+        | (
+            Decision::Wait {
+                on: af_core::WaitOn::UserDecisionPending,
+            },
+            Some(token),
+        ) => Some(format!("af continue --worktree {ws} --approve {token}")),
         _ => None,
     }
+}
+
+/// The figure-out report waiting for the person (proposal figure-out-graph
+/// §3.4): where to read it and how the decision is recorded (no token here:
+/// it is in `approval_command` only).
+fn report_detail(records: &[Record]) -> Option<String> {
+    let due = af_core::next::fold(records).approval_due()?;
+    Some(format!(
+        "the report .agent-flow/findings.md at commit {} (blob {}, {} bytes, sha256 {}) waits for the \
+         user's decision: show it to them; once they decide in the chat, run approval_command to \
+         approve it, or the same command with --reject in place of --approve (and --text <why>) to send \
+         it back — this records their decision, never yours",
+        short(&due.sha),
+        due.blob_oid.as_deref().map_or_else(String::new, short),
+        due.bytes,
+        due.sha256
+    ))
 }
 
 pub fn latest_report(records: &[Record]) -> Option<(u64, String)> {
@@ -199,6 +218,40 @@ fn decision_detail(ws: &str, records: &[Record]) -> Option<String> {
 }
 
 pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Option<String> {
+    let own = decision_own_detail(ws, records, decision);
+    // A fan-out run (proposal parallel-fanout §10.3 F3·F8, R11 §4.1): a
+    // pending SPEC delta names its recorder command whatever else the run
+    // shows — a block of its own (`int_moved`) included; the wait and the CI
+    // block already carry it. Other graphs keep their detail as it was.
+    let carried = matches!(
+        decision,
+        Decision::Wait {
+            on: af_core::WaitOn::SpecDeltaPending
+        } | Decision::Blocked(Blocked::ApprovalUnavailable)
+    );
+    let fans_out = af_core::next::fold(records).graph().is_some_and(|g| {
+        g.graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == af_core::graph::Kind::FanOut)
+    });
+    match (carried || !fans_out, pending_detail(ws, records)) {
+        (false, Some(pending)) => Some(match own {
+            Some(own) => format!("{own}; {pending}"),
+            None => pending,
+        }),
+        _ => own,
+    }
+}
+
+/// The detail of the Decision itself (without the pending SPEC delta a
+/// fan-out run's `status_json.detail` adds; the live-state block shows that
+/// on its own `pending:` line).
+pub(crate) fn decision_own_detail(
+    ws: &str,
+    records: &[Record],
+    decision: &Decision,
+) -> Option<String> {
     match decision {
         Decision::Blocked(Blocked::Budget) => {
             return Some(format!(
@@ -219,7 +272,7 @@ pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Optio
         } => return pending_detail(ws, records),
         Decision::Wait {
             on: af_core::WaitOn::UserDecisionPending,
-        } => return decision_detail(ws, records),
+        } => return decision_detail(ws, records).or_else(|| report_detail(records)),
         Decision::Wait {
             on: af_core::WaitOn::HandoffPending,
         } => {
@@ -240,6 +293,19 @@ pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Optio
     };
     if *blocked == Blocked::ApprovalUnavailable {
         let ci = " (this run's principal is ci: nobody can confirm it here — restore or abort)";
+        let at_decide = af_core::next::fold(records).active().is_some_and(|inv| {
+            af_core::next::fold(records)
+                .graph()
+                .and_then(|exp| exp.node(&inv.path).map(|n| n.kind))
+                == Some(af_core::graph::Kind::Approval)
+        });
+        if at_decide {
+            return Some(
+                "the report waits for a person's decision; this run's principal is ci: nobody can \
+                 decide here — abort the run"
+                    .to_owned(),
+            );
+        }
         return pending_detail(ws, records)
             .map(|d| format!("{d}{ci}"))
             .or_else(|| {
@@ -301,6 +367,26 @@ pub(crate) fn detail(ws: &str, records: &[Record], decision: &Decision) -> Optio
         (Blocked::ClaimMissing, _) => {
             "the integration workspace is gone or was replaced; abort the run".to_owned()
         }
+        // INV-4: a branch rotation the fan-out defers until a worker launched
+        // before the run's last revision has stopped.
+        (Blocked::UnknownUnresolved, _) => {
+            let deferred = af_core::next::fold(records).deferred_rotations();
+            if deferred.is_empty() {
+                return None;
+            }
+            let waits: Vec<String> = deferred
+                .iter()
+                .map(|(task, n)| {
+                    format!("branch {task}: its new attempt waits until attempt {n} has stopped")
+                })
+                .collect();
+            format!(
+                "{} — that worker was launched before the run's last revision and still runs \
+                 (INV-4: one running attempt per task); once its supervisor records the stop, \
+                 `af continue --worktree {ws}` reserves the new attempt",
+                waits.join("; ")
+            )
+        }
         _ => return None,
     })
 }
@@ -352,6 +438,16 @@ pub fn status_json(
     decision: &Decision,
     token: Option<&str>,
 ) -> Value {
+    // The wait at a figure-out decide carries its token; every other user
+    // wait (a §35 decision) has none.
+    let token = token.filter(|_| {
+        !matches!(
+            decision,
+            Decision::Wait {
+                on: af_core::WaitOn::UserDecisionPending
+            }
+        ) || af_core::next::fold(records).approval_due().is_some()
+    });
     let mut body = json!({
         "status": status_word(decision),
         "run": run,

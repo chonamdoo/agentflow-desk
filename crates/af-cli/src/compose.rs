@@ -50,6 +50,17 @@ pub fn check(
     }
 }
 
+/// The kit asset directory of a composition: `compositions/<id>`, or
+/// `compositions/opt-in/<id>` for an opt-in candidate (not in the kit list or
+/// the routing table; proposal parallel-fanout §8).
+pub fn asset_dir(id: &str) -> String {
+    if crate::start::OPT_IN.iter().any(|(i, _)| *i == id) {
+        format!("compositions/opt-in/{id}")
+    } else {
+        format!("compositions/{id}")
+    }
+}
+
 /// Load the kit composition `id@version` for a run (V19).
 pub fn load(id: &str, version: u64, bytes: &[u8], limits: &Limits) -> Result<Loaded, String> {
     let label = format!("kit:compositions/{id}/{version}.yaml");
@@ -71,9 +82,15 @@ pub fn load(id: &str, version: u64, bytes: &[u8], limits: &Limits) -> Result<Loa
         ));
     }
     let mut prompts = Vec::new();
-    for node in &expanded.graph.nodes {
+    // A kit subgraph's node prompts are its graph's (proposal parallel-fanout §3.6).
+    let nodes = expanded
+        .graph
+        .nodes
+        .iter()
+        .chain(expanded.subgraphs.iter().flat_map(|s| s.graph.nodes.iter()));
+    for node in nodes {
         if let Some(reference) = node.param_str("prompt_ref") {
-            let path = format!("compositions/{id}/{reference}");
+            let path = format!("{}/{reference}", asset_dir(id));
             let Some(body) = af_install::asset_bytes(&path) else {
                 return Err(format!("{label}: prompt {reference} is not embedded"));
             };
@@ -222,6 +239,80 @@ mod tests {
                 "{to}"
             );
         }
+    }
+
+    #[test]
+    fn the_shipped_figure_out_asset_is_the_builtin_graph_and_validates() {
+        let bytes = af_install::asset_bytes("compositions/figure-out/1.yaml").expect("embedded");
+        let limits = af_decl::policy::kit_defaults();
+        let loaded = load("figure-out", 1, bytes, &limits).expect("loads");
+        let builtin = graph::builtin("figure-out", 1).expect("built in");
+        assert_eq!(loaded.expanded, graph::expand(&builtin));
+        assert_eq!(loaded.prompts.len(), 1);
+        assert_eq!(loaded.prompts[0].0, "prompts/explore.md");
+        // A figure-out graph that skips the report check (explore exits to
+        // decide), routes an unbound report forward, sends a reject on to
+        // done, or lets CI skip the person is not the built-in graph: V19
+        // (and the validator) refuse it.
+        let text = String::from_utf8_lossy(bytes);
+        for (from, to) in [
+            ("explore:  {exited: findings}", "explore:  {exited: decide}"),
+            (
+                "findings: {bound: decide, unbound: explore}",
+                "findings: {bound: decide, unbound: decide}",
+            ),
+            (
+                "decide:   {approve: done, reject: explore, skipped: '@blocked'}",
+                "decide:   {approve: done, reject: done, skipped: '@blocked'}",
+            ),
+            ("ci: block", "ci: skip"),
+        ] {
+            assert!(text.contains(from), "{from}");
+            let changed = text.replace(from, to);
+            assert!(
+                load("figure-out", 1, changed.as_bytes(), &limits).is_err(),
+                "{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_shipped_opt_in_parallel_assets_are_the_builtin_graph_and_subgraph() {
+        let limits = af_decl::policy::kit_defaults();
+        let bytes =
+            af_install::asset_bytes("compositions/opt-in/parallel/1.yaml").expect("embedded");
+        let loaded = load("parallel", 1, bytes, &limits).expect("loads");
+        assert_eq!(loaded.expanded, graph::expand(&graph::parallel_stage1()));
+        assert_eq!(
+            loaded
+                .prompts
+                .iter()
+                .map(|(r, _)| r.as_str())
+                .collect::<Vec<_>>(),
+            ["prompts/task.md"]
+        );
+        let sub =
+            af_install::asset_bytes("compositions/opt-in/task-verify/1.yaml").expect("embedded");
+        let (exp, findings) = check(sub, "task-verify", None).expect("parses");
+        assert!(findings.is_empty(), "{findings:?}");
+        assert_eq!(exp, graph::expand(&graph::task_verify_subgraph()));
+        // Not a kit composition (no routing entry, never listed).
+        assert!(!crate::start::kit_compositions().contains_key("parallel"));
+    }
+
+    #[test]
+    fn the_shipped_opt_in_orchestrate_asset_is_the_builtin_graph() {
+        let limits = af_decl::policy::kit_defaults();
+        let bytes =
+            af_install::asset_bytes("compositions/opt-in/orchestrate/1.yaml").expect("embedded");
+        let loaded = load("orchestrate", 1, bytes, &limits).expect("loads");
+        assert_eq!(loaded.expanded, graph::expand(&graph::orchestrate_stage1()));
+        let mut refs: Vec<&str> = loaded.prompts.iter().map(|(r, _)| r.as_str()).collect();
+        refs.sort_unstable();
+        assert_eq!(refs, ["prompts/orchestrate-survey.md", "prompts/task.md"]);
+        // Not a kit composition (no routing entry, never listed).
+        assert!(!crate::start::kit_compositions().contains_key("orchestrate"));
+        assert!(crate::start::opt_in("orchestrate", 1));
     }
 
     #[test]

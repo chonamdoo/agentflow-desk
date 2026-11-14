@@ -97,4 +97,25 @@ mod tests {
         assert!(valid_name("house-rules") && valid_name("a1"));
         assert!(!valid_name("Bad_Name") && !valid_name("") && !valid_name(&"a".repeat(65)));
     }
+
+    /// skill-sources §16.5 13: a block list at the key's own indent was a
+    /// frontmatter conflict before §16; it is the value of the key above now.
+    #[test]
+    fn an_unindented_block_list_in_frontmatter_is_no_conflict() {
+        let leader =
+            std::env::temp_dir().join(format!("af-skills-{}-blocklist", std::process::id()));
+        let _ = fs::remove_dir_all(&leader);
+        let dir = leader.join(".agent-flow/project-skills/blk");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("SKILL.md"),
+            "---\nname: blk\ndescription: d\nrequires:\n- a\n- b\n---\n# blk\n",
+        )
+        .unwrap();
+        let index = build(&leader, &[]);
+        fs::remove_dir_all(&leader).unwrap();
+        assert_eq!(index["conflicts"], json!([]));
+        assert_eq!(index["skills"][0]["name"], "blk");
+        assert_eq!(index["skills"][0]["description"], "d");
+    }
 }

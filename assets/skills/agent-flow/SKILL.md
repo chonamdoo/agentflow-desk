@@ -126,6 +126,11 @@ plan.
 
 - `af status` is read-only. `af continue` is the one progress verb; its
   first lines summarise what to do next on every host.
+- After a tool call, the agent-flow hook hands this session the current
+  render (what to do now; after a review, the findings under 'Rework
+  reasons') and its `AF_ATTEMPT_TOKEN`: once per render, whatever you ran,
+  and again after each `af continue`. `af render --task <id>` and
+  `af review show` print it only with that token set.
 - A run belongs to one session. A second session may read and run tests but
   not edit; take over only with `af continue --take-over --worktree <int>`
   after the user agrees.

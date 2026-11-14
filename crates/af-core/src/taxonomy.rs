@@ -25,6 +25,9 @@ pub enum WorkerExitCause {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum FailedCause {
+    /// Proposal parallel-fanout §3.2: a branch candidate changed a path
+    /// outside its task's write_scope (or a gitlink): never published.
+    WriteScope,
     MaxTurns,
     Budget,
     ContextLimit,
@@ -81,6 +84,13 @@ impl ProviderCategory {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub enum PlanRejectedReason {
+    /// Proposal parallel-fanout §3.1 P2–P4 (a graph with a `fan_out` only).
+    WriteScopeOverlap,
+    /// Proposal orchestrate-mode §0 rule S (2): a task's `write_scope`
+    /// overlaps the plan's `frozen` set (`orchestrate@1` only).
+    WriteScopeFrozen,
+    WriteScopeWildcard,
+    DependsOnUnsupported,
     SchemaInvalid,
     UnassignedCriteria,
     BadDependsOn,

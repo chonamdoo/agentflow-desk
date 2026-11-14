@@ -35,8 +35,8 @@ use crate::ledger::{Record, sha256_hex};
 use crate::next::{State, spec_latest};
 use crate::policy::Subagents;
 use crate::record::{
-    EdgeClass, EvidenceContract, EvidenceVerify, Payload, ReviewOutput, ReviewVerdict,
-    ReworkReasons, Seq, SpecItem, VerifierKind, VerifyResult,
+    ApprovalFindings, EdgeClass, EvidenceContract, EvidenceFindings, EvidenceVerify, Payload,
+    ReviewOutput, ReviewVerdict, ReworkReasons, Seq, SpecItem, VerifierKind, VerifyResult,
 };
 
 /// The binary's render format (a measured identifier, G-P4: any change to
@@ -666,6 +666,12 @@ pub struct ReworkSources {
     pub verify: Vec<(Seq, EvidenceVerify)>,
     /// The `evidence.contract` the edge was taken on (from a `contract` node).
     pub contract: Option<(Seq, EvidenceContract)>,
+    /// The `evidence.findings` the edge was taken on (from a `findings`
+    /// node, proposal figure-out-graph §3.1).
+    pub findings: Option<(Seq, EvidenceFindings)>,
+    /// The person's `approval.findings{reject}` the edge was taken on (from
+    /// an `approval` node, §3.4); its reason text is a copy by digest.
+    pub rejection: Option<(Seq, ApprovalFindings)>,
 }
 
 impl ReworkSources {
@@ -681,6 +687,19 @@ impl ReworkSources {
         }
         out
     }
+
+    /// The digest of the reject reason a render reads (its copy
+    /// `render/reason-<sha256>.txt`, kept outside the ledger).
+    pub fn reason(&self) -> Option<String> {
+        self.rejection
+            .as_ref()
+            .and_then(|(_, a)| a.text_sha256.clone())
+    }
+}
+
+/// The content-addressed name of a reject reason copy under `render/`.
+pub fn reason_copy_name(sha256: &str) -> String {
+    format!("reason-{sha256}.txt")
 }
 
 /// The reasons the active invocation carries (`None`: it is not a work
@@ -710,7 +729,10 @@ pub fn rework_sources(state: &State) -> Option<ReworkSources> {
     }
     let from = state.invocation(&edge.from_invocation)?;
     let from_kind = exp.node(&from.path)?.kind;
-    if !matches!(from_kind, Kind::Review | Kind::Verify | Kind::Contract) {
+    if !matches!(
+        from_kind,
+        Kind::Review | Kind::Verify | Kind::Contract | Kind::Findings | Kind::Approval
+    ) {
         return None;
     }
     let window = || {
@@ -745,6 +767,22 @@ pub fn rework_sources(state: &State) -> Option<ReworkSources> {
         }
         _ => None,
     });
+    let findings = records.iter().find_map(|r| match &r.payload {
+        Payload::EvidenceFindings(f)
+            if from_kind == Kind::Findings && edge.facts.contains(&r.seq) =>
+        {
+            Some((r.seq, f.clone()))
+        }
+        _ => None,
+    });
+    let rejection = records.iter().find_map(|r| match &r.payload {
+        Payload::ApprovalFindings(a)
+            if from_kind == Kind::Approval && edge.facts.contains(&r.seq) =>
+        {
+            Some((r.seq, a.clone()))
+        }
+        _ => None,
+    });
     let mut verify: Vec<(Seq, EvidenceVerify)> = Vec::new();
     for r in records {
         let named = edge.facts.contains(&r.seq) || (r.seq > from.entered && r.seq < edge_seq);
@@ -764,6 +802,8 @@ pub fn rework_sources(state: &State) -> Option<ReworkSources> {
         approvals,
         verify,
         contract,
+        findings,
+        rejection,
     })
 }
 
@@ -979,6 +1019,46 @@ fn rework_section(
             c.cases_lost,
             c.base_cases
         ));
+    }
+    // A findings rework names its unbound codes (controller codes, counts).
+    if let Some((seq, f)) = &src.findings {
+        let codes: Vec<&str> = f.unbound.iter().map(|u| u.name()).collect();
+        let what = if codes.is_empty() {
+            "judged at another sha than HEAD".to_owned()
+        } else {
+            codes.join(", ")
+        };
+        out.push_str(&format!(
+            "- findings seq {seq}: unbound — {what} (commit {}; {} changed path(s) outside the spec artifact and .agent-flow/findings.md)\n",
+            f.sha.chars().take(12).collect::<String>(),
+            f.outside_paths
+        ));
+    }
+    // A rejected report: the person's reason, a data block from its copy.
+    if let Some((seq, a)) = &src.rejection {
+        out.push_str(&format!(
+            "- decide seq {seq}: reject — the user rejected the report (sha256 {})\n",
+            a.display_sha256.chars().take(12).collect::<String>()
+        ));
+        if let Some(sha) = &a.text_sha256 {
+            let text = match inputs.copies.iter().find(|(s, _)| s == sha) {
+                Some((_, CopyRead::Bytes(b))) if sha256_hex(b) == *sha => {
+                    String::from_utf8(b.clone()).map_err(|_| "unreadable")
+                }
+                Some((_, CopyRead::Bytes(_))) => Err("changed"),
+                Some((_, CopyRead::Unreadable)) => Err("unreadable"),
+                Some((_, CopyRead::Missing)) | None => Err("missing"),
+            };
+            match text {
+                Ok(text) => {
+                    out.push_str(&answer_open("decide", *seq, "human"));
+                    out.push_str(&data(&text));
+                    out.push('\n');
+                    out.push_str(ANSWER_CLOSE);
+                }
+                Err(why) => out.push_str(&format!("  the reason is unavailable ({why})\n")),
+            }
+        }
     }
     // The verify lines first take their share of the total cap.
     let mut verify_lines = Vec::new();
@@ -1351,10 +1431,16 @@ pub fn render(state: &State, inputs: &Inputs<'_>) -> Option<Render> {
         Payload::PlanValidated(p) => Some(p.rev),
         _ => None,
     });
-    let attempt = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::AttemptReserved(a) => Some((a.task.clone(), a.attempt)),
-        _ => None,
-    });
+    // The attempt of the invocation rendered: a slice instance's own task, or
+    // the session's (in a graph with a fan_out never another task's latest
+    // reservation; everywhere else every attempt is the session task's).
+    let attempt = match crate::graph::instance_path(&inv.path) {
+        Some((_, task, _)) => records.iter().rev().find_map(|r| match &r.payload {
+            Payload::AttemptReserved(a) if a.task == task => Some((a.task.clone(), a.attempt)),
+            _ => None,
+        }),
+        None => crate::next::session_reserved(records).map(|a| (a.task.clone(), a.attempt)),
+    };
     let round = records.iter().rev().find_map(|r| match &r.payload {
         Payload::EdgeTaken(e) if e.to_invocation == inv.id => e.round,
         _ => None,

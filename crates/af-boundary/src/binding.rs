@@ -161,13 +161,70 @@ pub fn latest_attempt(records: &[Record]) -> Latest {
         })
 }
 
-/// The attempt reserved before the latest one, if any.
+/// The task of the `attempt.reserved` whose nonce a binding names.
+pub fn task_of(records: &[Record], nonce_digest: &str) -> Option<String> {
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::AttemptReserved(a)
+            if af_core::ledger::sha256_hex(a.nonce.as_bytes()) == nonce_digest =>
+        {
+            Some(a.task.clone())
+        }
+        _ => None,
+    })
+}
+
+/// The latest `attempt.reserved` of one task.
+pub fn latest_of_task(records: &[Record], task: &str) -> Latest {
+    records
+        .iter()
+        .rev()
+        .find_map(|r| match &r.payload {
+            Payload::AttemptReserved(a) if a.task == task => Some(Latest {
+                attempt: a.attempt,
+                nonce_digest: af_core::ledger::sha256_hex(a.nonce.as_bytes()),
+                takeover: a.cause == AttemptCause::Takeover,
+            }),
+            _ => None,
+        })
+        .unwrap_or(Latest {
+            attempt: 0,
+            nonce_digest: String::new(),
+            takeover: false,
+        })
+}
+
+/// The latest attempt of the binding's own task (unit brief P1, A-8·C-7·
+/// G-1): attempts are reserved per task, so a reservation for another task
+/// never supersedes this binding; only a newer attempt of its task does. A
+/// binding whose nonce names no reservation is judged against the run's
+/// latest (it is then never live).
+pub fn latest_for(records: &[Record], binding: &Binding) -> Latest {
+    match task_of(records, &binding.nonce_digest) {
+        Some(task) => latest_of_task(records, &task),
+        None => latest_attempt(records),
+    }
+}
+
+/// The latest attempt of the run's session task
+/// ([`af_core::next::session_task`]): the attempt a binding of the run's
+/// integration workspace belongs to. In a graph with a fan_out a slice's
+/// reservation (another task) never changes it (proposal orchestrate-mode
+/// §3, unit brief O9); in every other graph it is the run's latest attempt.
+pub fn session_latest(records: &[Record]) -> Latest {
+    match af_core::next::session_task(records) {
+        Some(task) => latest_of_task(records, task),
+        None => latest_attempt(records),
+    }
+}
+
+/// The session task's attempt reserved before its latest one, if any.
 pub fn previous_attempt(records: &[Record]) -> Option<u64> {
+    let task = af_core::next::session_task(records)?;
     records
         .iter()
         .rev()
         .filter_map(|r| match &r.payload {
-            Payload::AttemptReserved(a) => Some(a.attempt),
+            Payload::AttemptReserved(a) if a.task == task => Some(a.attempt),
             _ => None,
         })
         .nth(1)
@@ -182,7 +239,7 @@ pub fn carried_owner<'a>(
     run: &str,
     ws: &str,
 ) -> Option<&'a Binding> {
-    if latest_attempt(records).takeover {
+    if session_latest(records).takeover {
         return None;
     }
     owner(all, run, ws, previous_attempt(records)?)
@@ -255,7 +312,7 @@ pub fn not_live(
     if ended(records) {
         return Some(format!("run {} has ended", binding.run));
     }
-    let latest = latest_attempt(records);
+    let latest = latest_for(records, binding);
     if latest.attempt != binding.attempt || latest.nonce_digest != binding.nonce_digest {
         return Some(format!(
             "attempt {} of run {} is no longer the latest (now {})",
@@ -273,4 +330,240 @@ pub fn not_live(
         return Some(format!("the registration of {} changed", binding.ws));
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit brief P1 (A-8, C-7, G-1): attempts are reserved per task. A
+    //! reservation for another task never kills or replaces the live binding
+    //! of this one; only a newer attempt of the binding's own task does.
+    use super::*;
+    use crate::snapshot::Snapshot;
+    use serde_json::{Map, Value, json};
+
+    const RUN: &str = "0192f3a4-5b6c-7000-8000-000000000009";
+
+    fn rec(
+        kind: &str,
+        payload: Value,
+        task: Option<&str>,
+        attempt: Option<u64>,
+    ) -> Map<String, Value> {
+        let mut r = json!({"ts": "t", "type": kind, "run": RUN, "schema": 1,
+                           "actor": {"kind": "controller"}, "payload": payload});
+        if let Some(t) = task {
+            r["task"] = json!(t);
+        }
+        if let Some(a) = attempt {
+            r["attempt"] = json!(a);
+        }
+        r.as_object().cloned().unwrap()
+    }
+
+    fn records(extra: &[Map<String, Value>]) -> Vec<Record> {
+        let created = rec(
+            "run.created",
+            json!({"kit_version": "x", "render_format": "r", "pricing_digest": "d",
+                   "prompt_protocol_digest": "d", "providers": [],
+                   "host_compat": {"host": "claude", "registered": true, "roles": []},
+                   "enforcement": "none", "integration_base_oid": "a", "cost": {"coverage": "c"},
+                   "security_digest": "S"}),
+            None,
+            None,
+        );
+        let mut bytes = af_core::ledger::seal_genesis(RUN, created).unwrap();
+        for r in extra {
+            let line = af_core::seal_next(&bytes, RUN, r.clone()).unwrap();
+            bytes.extend_from_slice(&line);
+        }
+        let read = af_core::read(&bytes, RUN);
+        assert!(read.error.is_none(), "{:?}", read.error);
+        read.ledger.records
+    }
+
+    fn reserve(task: &str, attempt: u64, nonce: &str) -> Map<String, Value> {
+        rec(
+            "attempt.reserved",
+            json!({"task": task, "attempt": attempt, "nonce": nonce, "cause": "initial"}),
+            Some(task),
+            Some(attempt),
+        )
+    }
+
+    /// A registered linked checkout `<root>/<name>` of `<root>/common`.
+    fn checkout(root: &Path, name: &str) -> (PathBuf, Registration) {
+        let common = root.join("common");
+        let entry = common.join("worktrees").join(name);
+        fs::create_dir_all(&entry).unwrap();
+        let path = root.join(name);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join(".git"), format!("gitdir: {}\n", entry.display())).unwrap();
+        fs::write(
+            entry.join("gitdir"),
+            format!("{}\n", path.join(".git").display()),
+        )
+        .unwrap();
+        let reg = repo::registration(&common, &path).expect("registered");
+        (path, reg)
+    }
+
+    fn bind(
+        session: &str,
+        ws: &str,
+        path: &Path,
+        reg: &Registration,
+        attempt: u64,
+        nonce: &str,
+        seq: u64,
+    ) -> Binding {
+        Binding {
+            schema: SCHEMA,
+            host: "claude".into(),
+            session_id: session.into(),
+            run: RUN.into(),
+            ws: ws.into(),
+            checkout: path.display().to_string(),
+            registration: reg.clone(),
+            attempt,
+            nonce_digest: af_core::ledger::sha256_hex(nonce.as_bytes()),
+            seq,
+            bound_at: "t".into(),
+            leader_snapshot: Snapshot {
+                format: 1,
+                head: None,
+                reflog_len: 0,
+                status: None,
+                security: String::new(),
+                surface: std::collections::BTreeMap::new(),
+                failure: None,
+            },
+            transcript_path: None,
+        }
+    }
+
+    #[test]
+    fn a_reservation_for_another_task_keeps_the_live_binding_of_this_task() {
+        let root = std::env::temp_dir().join(format!("af-binding-p1-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (ws1, reg1) = checkout(&root, "ws1");
+        let (ws2, reg2) = checkout(&root, "ws2");
+        let common = root.join("common");
+        let allocated = |ws: &str, path: &Path| {
+            rec(
+                "ws.allocated",
+                json!({"ws": ws, "kind": "task", "path": path.display().to_string(),
+                       "branch": format!("refs/heads/{ws}"), "base_oid": "a"}),
+                None,
+                None,
+            )
+        };
+        let base = vec![allocated("ws1", &ws1), allocated("ws2", &ws2)];
+        let s1 = bind("S1", "ws1", &ws1, &reg1, 1, "n-t1-1", 1);
+        let s2 = bind("S2", "ws2", &ws2, &reg2, 1, "n-t2-1", 2);
+
+        // t1 reserved and S1 bound to ws1: live.
+        let r1 = records(&[base.clone(), vec![reserve("t1", 1, "n-t1-1")]].concat());
+        assert_eq!(
+            not_live(&s1, Some(&r1), true, &common, std::slice::from_ref(&s1)),
+            None
+        );
+
+        // t2 reserved (its own attempt 1): S1 stays live, S2 is live.
+        let r2 = records(
+            &[
+                base.clone(),
+                vec![reserve("t1", 1, "n-t1-1"), reserve("t2", 1, "n-t2-1")],
+            ]
+            .concat(),
+        );
+        let all = [s1.clone(), s2.clone()];
+        assert_eq!(
+            not_live(&s1, Some(&r2), true, &common, &all),
+            None,
+            "t2's reservation killed t1's binding"
+        );
+        assert_eq!(not_live(&s2, Some(&r2), true, &common, &all), None);
+
+        // t1 rotates to attempt 2 (its owner carried): t2's binding stays live,
+        // the carried S1 binding is live and the superseded t1 attempt is not.
+        let r3 = records(
+            &[
+                base.clone(),
+                vec![
+                    reserve("t1", 1, "n-t1-1"),
+                    reserve("t2", 1, "n-t2-1"),
+                    reserve("t1", 2, "n-t1-2"),
+                ],
+            ]
+            .concat(),
+        );
+        let s1b = bind("S1", "ws1", &ws1, &reg1, 2, "n-t1-2", 3);
+        let all = [s1.clone(), s2.clone(), s1b.clone()];
+        assert_eq!(
+            not_live(&s2, Some(&r3), true, &common, &all),
+            None,
+            "t1's retry killed t2's binding"
+        );
+        assert_eq!(not_live(&s1b, Some(&r3), true, &common, &all), None);
+        assert!(not_live(&s1, Some(&r3), true, &common, &all).is_some());
+
+        // A forged binding naming t2's attempt number with t1's nonce owns nothing.
+        let forged = bind("S3", "ws2", &ws2, &reg2, 1, "n-t1-1", 4);
+        assert!(
+            not_live(
+                &forged,
+                Some(&r3),
+                true,
+                &common,
+                &[s2.clone(), forged.clone()]
+            )
+            .is_some()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn the_session_attempt_is_its_own_tasks_latest_and_a_slice_never_supersedes_it() {
+        // orchestrate@1 (unit brief O9): `start` reserves `_run` 1, the fan-out
+        // reserves the slices, a retry rotates one of them.
+        let digest = |n: &str| af_core::ledger::sha256_hex(n.as_bytes());
+        let slices = [
+            reserve("_run", 1, "n-run-1"),
+            reserve("a1", 1, "n-a1-1"),
+            reserve("b1", 1, "n-b1-1"),
+            reserve("a1", 2, "n-a1-2"),
+        ];
+        let r = records(&slices);
+        assert_eq!(
+            latest_attempt(&r).attempt,
+            2,
+            "the run-wide latest is a slice's"
+        );
+        let latest = session_latest(&r);
+        assert_eq!(
+            (latest.attempt, latest.nonce_digest),
+            (1, digest("n-run-1"))
+        );
+        assert_eq!(previous_attempt(&r), None);
+        // The survey's rework rotates the session's own attempt: its previous
+        // one carries the owner, never a slice's attempt of the same number.
+        let r2 = records(&[slices.to_vec(), vec![reserve("_run", 2, "n-run-2")]].concat());
+        let latest = session_latest(&r2);
+        assert_eq!(
+            (latest.attempt, latest.nonce_digest),
+            (2, digest("n-run-2"))
+        );
+        assert_eq!(previous_attempt(&r2), Some(1));
+        let root = std::env::temp_dir().join(format!("af-binding-o9-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (ws, reg) = checkout(&root, "int-x");
+        let owner_binding = bind("LEAD", "int-x", &ws, &reg, 1, "n-run-1", 1);
+        let carried = carried_owner(std::slice::from_ref(&owner_binding), &r2, RUN, "int-x");
+        assert_eq!(carried.map(|b| b.session_id.as_str()), Some("LEAD"));
+        // One task (every graph without a fan_out): the session's attempt is the
+        // run's latest, as before.
+        let r3 = records(&[reserve("t1", 1, "n1"), reserve("t1", 2, "n2")]);
+        assert_eq!(session_latest(&r3), latest_attempt(&r3));
+        assert_eq!(previous_attempt(&r3), Some(1));
+        let _ = fs::remove_dir_all(&root);
+    }
 }

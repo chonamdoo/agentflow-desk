@@ -28,7 +28,7 @@ pub const SECRET_REFUSAL: &str = "secret_shaped: ";
 /// Every free-text field of schema 1, as `(struct, field)` — the fields
 /// [`secret_field`] checks (design §5 enumeration, v2.10.8 all free
 /// `reason`s). A guard compares this list with the schema's String fields.
-pub const FREE_STRING_FIELDS: [(&str, &str); 26] = [
+pub const FREE_STRING_FIELDS: [(&str, &str); 27] = [
     ("ApprovalUserDecision", "text"),
     ("DecisionOpened", "id"),
     ("DecisionOpened", "options"),
@@ -37,6 +37,7 @@ pub const FREE_STRING_FIELDS: [(&str, &str); 26] = [
     ("EvidenceVerify", "reason"),
     ("HandoffWritten", "reason"),
     ("ProfilePolicy", "require_gates_reason"),
+    ("RouteRecorded", "reason"),
     ("SchemaError", "expected"),
     ("SchemaError", "got"),
     ("SchemaError", "path"),
@@ -665,7 +666,9 @@ pub fn free_strings<'a>(kind: &str, payload: &'a Value) -> Vec<(String, &'a str)
                 out.push(("payload.text".to_string(), text));
             }
         }
-        "evidence.verify" | "handoff.written" => {
+        // Proposal work-type-router §3.4: the agent's reason for its
+        // composition choice (advisory, free text).
+        "evidence.verify" | "handoff.written" | "route.recorded" => {
             if let Some(text) = field(payload, "reason") {
                 out.push(("payload.reason".to_string(), text));
             }
@@ -871,6 +874,11 @@ mod tests {
             ),
             ("evidence.verify", json!({"reason": "r"})),
             ("handoff.written", json!({"reason": secret})),
+            (
+                "route.recorded",
+                json!({"schema": 1, "choice": "bugfix@1", "considered": [], "reason": "r",
+                "supersedes": null}),
+            ),
             (
                 "decision.opened",
                 json!({"id": "D1", "question": secret, "options": ["a", "b"], "blocking": true,

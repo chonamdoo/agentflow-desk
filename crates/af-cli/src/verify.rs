@@ -367,7 +367,9 @@ pub fn observe_tree(ctl: &Ctl, ws: &Path, records: &[Record]) -> Result<Option<V
 /// `(sha, clean, tree_hash)`; a base tree only replaces an earlier tree.
 pub fn tree_is_new(records: &[Record], payload: &Value) -> bool {
     let latest = records.iter().rev().find_map(|r| match &r.payload {
-        Payload::EvidenceTree(t) => Some((t.sha.clone(), t.clean, t.tree_hash.clone())),
+        Payload::EvidenceTree(t) => {
+            Some((t.sha.clone(), t.clean, t.tree_hash.clone(), t.spec_overlay))
+        }
         _ => None,
     });
     let at_base = payload["sha"] == payload["diff"]["base_oid"];
@@ -379,13 +381,66 @@ pub fn tree_is_new(records: &[Record], payload: &Value) -> bool {
             payload["sha"].as_str().unwrap_or("").to_owned(),
             payload["clean"].as_bool().unwrap_or(false),
             payload["tree_hash"].as_str().map(str::to_owned),
+            payload["spec_overlay"].as_bool().unwrap_or(false),
         ))
 }
 
 // --- appends -------------------------------------------------------------------------------
 
+/// The `(task, attempt)` envelope of a branch's task-scope verify while it
+/// runs (proposal parallel-fanout §3.2): its receipts name their branch.
+static TASK_ENVELOPE: std::sync::Mutex<Option<(String, u64)>> = std::sync::Mutex::new(None);
+
 pub(crate) fn rec(kind: &str, payload: Value) -> Map<String, Value> {
-    start::record(kind, payload, start::controller_actor(), None, None)
+    let envelope = TASK_ENVELOPE.lock().ok().and_then(|g| g.clone());
+    start::record(
+        kind,
+        payload,
+        start::controller_actor(),
+        envelope.as_ref().map(|(t, _)| t.as_str()),
+        envelope.as_ref().map(|(_, a)| *a),
+    )
+}
+
+/// The task-scope verify of a branch candidate (proposal parallel-fanout
+/// §3.2): the pinned gates on exactly `sha`, the same sandbox and
+/// provisioning as every verify, receipts in the branch's task envelope, no
+/// spec or integrity facts (those belong to the integrated tree's verify).
+/// Task verifies run one at a time under the run's verify lock (§9 decision
+/// 7): a verify result never depends on another branch's verify running.
+pub(crate) fn task(
+    cx: &Context<'_>,
+    task: &str,
+    attempt: u64,
+    sha: &str,
+    stacks: &[String],
+) -> Result<Ran, Fail> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = cx
+        .common
+        .join("agent-flow")
+        .join("runs")
+        .join(cx.run)
+        .join("task-verify.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .mode(0o600)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC).bits() as i32)
+        .open(&path)
+        .map_err(|e| (format!("task verify lock: {e}"), 1))?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
+        .map_err(|e| (format!("task verify lock: {e}"), 1))?;
+    if let Ok(mut g) = TASK_ENVELOPE.lock() {
+        *g = Some((task.to_owned(), attempt));
+    }
+    let ran = run_as(cx, sha, stacks, true);
+    if let Ok(mut g) = TASK_ENVELOPE.lock() {
+        *g = None;
+    }
+    drop(file);
+    ran
 }
 
 pub(crate) fn read_locked(dir: &RunDir, run: &str) -> Result<Vec<Record>, Fail> {
@@ -2626,12 +2681,21 @@ fn remove_tree(root: &Path) -> io::Result<()> {
     fs::remove_dir_all(root)
 }
 
-/// The stacks of `sha` whose verify job runs now: a job directory whose
-/// owner is alive, named by the seq of the job's first `incomplete`
-/// pre-record; the job's pre-records are that record and the `incomplete`
-/// records of `sha` appended with it (consecutive seqs).
-fn in_flight(root: &Path, records: &[Record], sha: &str) -> std::collections::BTreeSet<String> {
-    let mut busy = std::collections::BTreeSet::new();
+/// The stacks of `sha` whose verify job runs now, each with the `ts` of the
+/// job's `incomplete` pre-record: a job directory whose owner is alive,
+/// named by the seq of the job's first `incomplete` pre-record; the job's
+/// pre-records are that record and the `incomplete` records of `sha`
+/// appended with it (consecutive seqs).
+///
+/// `other_than`: a job owned by that pid does not count (the status note
+/// names jobs of *other* processes; the starter passes `None`).
+fn in_flight(
+    root: &Path,
+    records: &[Record],
+    sha: &str,
+    other_than: Option<u32>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut busy = std::collections::BTreeMap::new();
     let Ok(entries) = fs::read_dir(root) else {
         return busy;
     };
@@ -2644,7 +2708,9 @@ fn in_flight(root: &Path, records: &[Record], sha: &str) -> std::collections::BT
         else {
             continue;
         };
-        if !owner_of(&path).is_some_and(|(pid, start)| af_sandbox::still_running(pid, start)) {
+        if !owner_of(&path).is_some_and(|(pid, start)| {
+            Some(pid) != other_than && af_sandbox::still_running(pid, start)
+        }) {
             continue;
         }
         for r in records.iter().skip_while(|r| r.seq < first) {
@@ -2652,13 +2718,66 @@ fn in_flight(root: &Path, records: &[Record], sha: &str) -> std::collections::BT
                 Payload::EvidenceVerify(v)
                     if v.sha == sha && v.result == VerifyResult::Incomplete =>
                 {
-                    busy.insert(v.stack_id.clone().unwrap_or_else(|| "default".to_owned()));
+                    // Two live jobs of one stack: the earliest `ts` is how
+                    // long the verify has run.
+                    busy.entry(v.stack_id.clone().unwrap_or_else(|| "default".to_owned()))
+                        .and_modify(|ts: &mut String| {
+                            if crate::project::epoch_seconds(&r.ts)
+                                .zip(crate::project::epoch_seconds(ts))
+                                .is_some_and(|(new, old)| new < old)
+                            {
+                                ts.clone_from(&r.ts);
+                            }
+                        })
+                        .or_insert_with(|| r.ts.clone());
                 }
                 _ => break,
             }
         }
     }
     busy
+}
+
+/// §33.14: the one-line note for a `Verify` decision whose every stack is
+/// run by a live verify of another process; `None` otherwise. Reads the
+/// ledger records and the owner files only — it creates and writes nothing.
+pub(crate) fn running_note(
+    records: &[Record],
+    run: &str,
+    decision: &af_core::Decision,
+    next_command: Option<&str>,
+) -> Option<String> {
+    let af_core::Decision::Verify { sha, stacks } = decision else {
+        return None;
+    };
+    if stacks.is_empty() {
+        return None;
+    }
+    // The starter's trust boundary (`run_root`), read-only: a component of
+    // the root that is a symlink, another user's or writable by others is
+    // not read — nothing there can say a verify runs.
+    let mut root = state_root().ok()?;
+    for part in ["verify", repo_id(records).as_str(), run] {
+        root = root.join(part);
+        if start::unsafe_dir(&root).is_some() {
+            return None;
+        }
+    }
+    let busy = in_flight(&root, records, sha, Some(std::process::id()));
+    let mut oldest: Option<i64> = None;
+    for id in stacks {
+        let at = crate::project::epoch_seconds(busy.get(id.as_str())?)?;
+        oldest = Some(oldest.map_or(at, |o| o.min(at)));
+    }
+    let now = crate::project::epoch_seconds(&crate::now_rfc3339())?;
+    let elapsed = (now - oldest?).max(0);
+    let next = next_command.unwrap_or("af continue");
+    Some(format!(
+        "verify is running in another process (sha {}, stack {}, started {elapsed}s ago); the run is not \
+         stuck — do not end the session; run `{next}` again (wait 30-60 s between calls)",
+        sha.chars().take(12).collect::<String>(),
+        stacks.join(", ")
+    ))
 }
 
 fn owner_of(dir: &Path) -> Option<(u32, u64)> {
@@ -2890,11 +3009,11 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         // 2026-11-07 (Stage 3b): a job of the same `(sha, stack)` that a live
         // owner is running is not started again — two jobs on one Gradle home
         // and cache made start failures and a dead daemon into `fail`.
-        let busy = in_flight(&root, &records, sha);
+        let busy = in_flight(&root, &records, sha, None);
         let mut members: Vec<StackProfile> = Vec::new();
         for id in group
             .iter()
-            .filter(|id| unsettled.contains(id) && !busy.contains(id.as_str()))
+            .filter(|id| unsettled.contains(id) && !busy.contains_key(id.as_str()))
         {
             let Some(stack) = pins
                 .iter()
@@ -3563,5 +3682,92 @@ mod tests {
                 "{required} {enforced} {probe:?}"
             );
         }
+    }
+
+    /// §33.14: the status note names jobs of *other* processes — a job the
+    /// calling process itself owns counts as in flight for the starter
+    /// (`other_than: None`) and not for the note.
+    #[test]
+    fn in_flight_can_leave_out_the_callers_own_job() {
+        let me = std::process::id();
+        let root = std::env::temp_dir().join(format!("af-in-flight-{me}"));
+        let _ = fs::remove_dir_all(&root);
+        own(&root.join("7")).expect("owner file");
+        let record = Record {
+            seq: 7,
+            ts: "2026-11-14T00:00:00Z".to_owned(),
+            kind: "evidence.verify".to_owned(),
+            task: None,
+            attempt: None,
+            actor: serde_json::from_value(json!({"kind": "controller"})).expect("actor"),
+            payload: Payload::EvidenceVerify(af_core::record::EvidenceVerify {
+                sha: "a".repeat(40),
+                tree_hash: "b".repeat(40),
+                result: VerifyResult::Incomplete,
+                reason: None,
+                stack_id: None,
+                flaky: false,
+                rerun_seq: None,
+                receipt: None,
+            }),
+            hash: String::new(),
+        };
+        let sha = "a".repeat(40);
+        let records = [record];
+        let starter = in_flight(&root, &records, &sha, None);
+        let other = in_flight(&root, &records, &sha, Some(me));
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(starter.keys().collect::<Vec<_>>(), ["default"]);
+        assert!(other.is_empty(), "{other:?}");
+    }
+
+    /// Two live jobs of one stack: the note says how long the verify has
+    /// run, so the earliest `incomplete` `ts` counts, not the one a
+    /// directory listing meets first (§33.14).
+    #[test]
+    fn in_flight_keeps_the_earliest_ts_of_a_stack_whatever_the_listing_order() {
+        let me = std::process::id();
+        let root = std::env::temp_dir().join(format!("af-in-flight-ts-{me}"));
+        let _ = fs::remove_dir_all(&root);
+        let sha = "a".repeat(40);
+        let record = |seq: u64, result: VerifyResult, ts: &str| Record {
+            seq,
+            ts: ts.to_owned(),
+            kind: "evidence.verify".to_owned(),
+            task: None,
+            attempt: None,
+            actor: serde_json::from_value(json!({"kind": "controller"})).expect("actor"),
+            payload: Payload::EvidenceVerify(af_core::record::EvidenceVerify {
+                sha: sha.clone(),
+                tree_hash: "b".repeat(40),
+                result,
+                reason: None,
+                stack_id: None,
+                flaky: false,
+                rerun_seq: None,
+                receipt: None,
+            }),
+            hash: String::new(),
+        };
+        // Eight jobs (seq 1, 3, … 15), each ended by a record that is not
+        // `incomplete`; the earliest sits at job 6, so the listing order of
+        // the directories decides what a first-seen rule would return.
+        let mut records = Vec::new();
+        for job in 0..8u64 {
+            own(&root.join((job * 2 + 1).to_string())).expect("owner file");
+            let ts = if job == 5 {
+                "2026-11-14T00:00:01Z".to_owned()
+            } else {
+                format!("2026-11-14T00:01:{:02}Z", 10 + job)
+            };
+            records.push(record(job * 2 + 1, VerifyResult::Incomplete, &ts));
+            records.push(record(job * 2 + 2, VerifyResult::Green, &ts));
+        }
+        let busy = in_flight(&root, &records, &sha, None);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            busy.get("default").map(String::as_str),
+            Some("2026-11-14T00:00:01Z")
+        );
     }
 }

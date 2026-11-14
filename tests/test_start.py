@@ -253,6 +253,81 @@ def test_start_requires_a_composition_unless_the_team_pins_one(af_bin: Path, tmp
     assert team["digest"] == hashlib.sha256((rp.leader / ".agent-flow/team.yaml").read_bytes()).hexdigest()
 
 
+TEAM_PIN = "schema: 1\ncomposition: {id: core-stage1, version: 1}\n"
+CUSTOM_PIN = "schema: 1\ncomposition: {path: .agent-flow/compositions/ours.yaml, blob_digest: " + "a" * 64 + "}\n"
+
+
+@pytest.mark.parametrize("pin,pinned", ((TEAM_PIN, "core-stage1@1"), (CUSTOM_PIN, ".agent-flow/compositions/ours.yaml")),
+                         ids=("id_pin", "path_pin"))
+@pytest.mark.parametrize("wanted,resolved", (("bugfix@1", "bugfix@1"), ("bugfix", "bugfix@1"),
+                                             ("figure-out@1", "figure-out@1")))
+def test_an_explicit_composition_other_than_the_team_pin_is_refused(af_bin: Path, tmp_path: Path, pin, pinned,
+                                                                    wanted, resolved):
+    """원장 해당 없음 — 설계 §6 `start`(팀 pin 파일 1회 읽기, composition 불일치는 rc 2)·제안 work-type-router §1·§10(팀 pin이
+    이긴다): 팀 pin이 있으면 그와 다른 `--composition`은 조용히 pin을 덮지 않고 rc 2 `composition_conflicts_team_pin`이다.
+    본문은 pin과 (해석된) 요청을 함께 말하고 잔류 0이다. `{path, blob_digest}` pin에도 kit 그래프는 다르다(`--route`의
+    `route_conflicts_team_pin`과 같은 비교)."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    _team(rp, pin)
+    before = sh.residue(rp)
+    body = sh.refused(sh.start(rp, composition=wanted))
+    assert body["refused"] == "composition_conflicts_team_pin", body
+    assert pinned in body["message"] and resolved in body["message"], body
+    if pin == CUSTOM_PIN:
+        # `start` does not run a path-pinned team graph, so the refusal must name the way out
+        # (change or remove the pin) instead of a --composition that can never match.
+        assert "path-pinned" in body["message"] and "team.yaml" in body["message"], body
+    assert sh.residue(rp) == before
+
+
+@pytest.mark.parametrize("wanted", ("core-stage1@1", "core-stage1"))
+def test_an_explicit_composition_equal_to_the_team_pin_starts_as_an_explicit_choice(af_bin: Path, tmp_path: Path,
+                                                                                    wanted):
+    """원장 해당 없음 — 설계 §6 `start`·제안 work-type-router §10 3: 팀 pin과 같은 `--composition`(버전 생략은 kit에서 해석한
+    `id@version`으로 비교)은 시작되고 `selected_by`는 지금처럼 `explicit`이다 — 선택 출처는 사용자가 준 인자이고 pin은 그것을
+    제한할 뿐이다(`--route`가 pin과 같으면 `team_pin`이 아니라 `agent`인 것과 같은 규칙). 회귀 guard — 기준 커밋에서도 통과한다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    _team(rp, TEAM_PIN)
+    body, _ = sh.ok_start(rp, composition=wanted)
+    graph = sh.one(rp, body["run"], "bundle.pinned")["graph"]
+    assert (graph["id"], graph["version"], graph["selected_by"]) == ("core-stage1", 1, "explicit")
+    assert body["composition"] == {"id": "core-stage1", "version": 1, "selected_by": "explicit"}
+
+
+@pytest.mark.parametrize("wanted", ("parallel@1", "orchestrate@1", "orchestrate"))
+def test_an_opt_in_composition_against_a_team_pin_is_refused(af_bin: Path, tmp_path: Path, wanted):
+    """원장 해당 없음 — 설계 §6 `start`(composition 불일치는 rc 2)·제안 parallel-fanout §8·orchestrate-mode §9 결정 1(opt-in
+    그래프는 팀 pin이 될 수 없다): 팀 pin이 있으면 opt-in 그래프의 명시 선택도 `--managed` 여부와 무관하게 rc 2
+    `composition_conflicts_team_pin`이고 잔류 0이다 — pin 거부가 `managed_required`보다 먼저다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    _team(rp, TEAM_PIN)
+    before = sh.residue(rp)
+    for extra in (("--managed",), ()):
+        body = sh.refused(sh.start(rp, *extra, composition=wanted))
+        assert body["refused"] == "composition_conflicts_team_pin", (extra, body)
+        assert "core-stage1@1" in body["message"] and wanted.split("@")[0] + "@1" in body["message"], body
+        assert sh.residue(rp) == before
+
+
+def test_without_a_team_pin_every_explicit_composition_starts_as_before(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §6 `start`·§10.6: 팀 pin이 없으면 지금 경로는 그대로다 — kit 그래프와 opt-in 그래프(`--managed`)의
+    명시 선택은 `selected_by: explicit`로 시작되고, opt-in은 `--managed` 없이 `managed_required`다. 회귀 guard — 기준 커밋에서도
+    통과한다."""
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    for wanted, graph_id in (("core-stage1@1", "core-stage1"), ("core-stage1", "core-stage1"),
+                             ("bugfix@1", "bugfix"), ("refactor@1", "refactor"), ("figure-out@1", "figure-out"),
+                             ("parallel@1", "parallel"), ("orchestrate", "orchestrate")):
+        extra = ("--managed",) if graph_id in ("parallel", "orchestrate") else ()
+        if extra:
+            before = sh.residue(rp)
+            assert sh.refused(sh.start(rp, composition=wanted))["refused"] == "managed_required"
+            assert sh.residue(rp) == before
+        body, _ = sh.ok_start(rp, *extra, composition=wanted)
+        graph = sh.one(rp, body["run"], "bundle.pinned")["graph"]
+        assert (graph["id"], graph["version"], graph["selected_by"]) == (graph_id, 1, "explicit"), wanted
+        sh.af(rp, "abort", "--run", body["run"])
+
+
 def test_team_kit_min_version_above_the_running_kit_is_refused(af_bin: Path, tmp_path: Path):
     """원장 해당 없음 — 설계 §6 `start`·§16: `kit.min_version` 미달은 rc 2, 잔류 0."""
     rp = sh.setup(af_bin, tmp_path, files=PY)
@@ -354,7 +429,7 @@ def test_stage1_graph_is_the_only_loadable_composition(af_bin: Path, tmp_path: P
     sh.commit_all(rp, "repository compositions")
     before = sh.residue(rp)
     refused = sh.refused(sh.start(rp, composition="mine"))
-    assert refused["refused"] == "unknown_composition" and refused["available"] == ["bugfix", "core-stage1", "refactor"], refused
+    assert refused["refused"] == "unknown_composition" and refused["available"] == ["bugfix", "core-stage1", "figure-out", "refactor"], refused
     assert sh.residue(rp) == before
     body, _ = sh.ok_start(rp)
     graph = sh.one(rp, body["run"], "bundle.pinned")["graph"]

@@ -51,6 +51,7 @@ pub enum Kind {
     AgentStep,
     TestFirst,
     Contract,
+    Findings,
     Verify,
     Review,
     SpecCheck,
@@ -70,6 +71,7 @@ const KINDS: &[(&str, Kind)] = &[
     ("agent_step", Kind::AgentStep),
     ("test_first", Kind::TestFirst),
     ("contract", Kind::Contract),
+    ("findings", Kind::Findings),
     ("verify", Kind::Verify),
     ("review", Kind::Review),
     ("spec_check", Kind::SpecCheck),
@@ -104,6 +106,7 @@ impl Kind {
             Kind::AgentStep => &["exited"],
             Kind::TestFirst | Kind::Verify => &["green"],
             Kind::Contract => &["held"],
+            Kind::Findings => &["bound"],
             Kind::Review => &["approve"],
             Kind::SpecCheck => &["met"],
             Kind::Approval => &["approve", "skipped"],
@@ -120,6 +123,7 @@ impl Kind {
         match self {
             Kind::TestFirst => &["missing"],
             Kind::Contract => &["broken", "base_red"],
+            Kind::Findings => &["unbound"],
             Kind::Verify => &["fail", "error"],
             Kind::Review => &["request-changes"],
             Kind::SpecCheck => &["unmet"],
@@ -169,9 +173,17 @@ impl Kind {
             | Kind::SpecCheck
             | Kind::Done => 1,
             Kind::FanOut | Kind::Integrate => 3,
-            Kind::Approval | Kind::Exec | Kind::Subgraph | Kind::Exit => 5,
+            // `findings` and the stage-5 `approval` run at stage 1 only in the
+            // kit graph `figure-out@1` (V12, proposal figure-out-graph §5).
+            Kind::Findings | Kind::Approval | Kind::Exec | Kind::Subgraph | Kind::Exit => 5,
             Kind::CiWatch => 6,
         }
+    }
+
+    /// Kinds a stage-1 kit runs inside the built-in `figure-out@1` only
+    /// (V12; every other graph is refused them, proposal figure-out-graph §5).
+    pub fn figure_out_only(self) -> bool {
+        matches!(self, Kind::Findings | Kind::Approval)
     }
 
     /// Kinds that move HEAD (V09′).
@@ -183,19 +195,14 @@ impl Kind {
     pub fn requires(self) -> &'static [&'static str] {
         match self {
             Kind::Plan | Kind::AgentStep => &["spec.baselined"],
-            Kind::TestFirst | Kind::Contract | Kind::Verify => &["evidence.tree"],
+            Kind::TestFirst | Kind::Contract | Kind::Findings | Kind::Verify => &["evidence.tree"],
             Kind::Review => &["evidence.tree", "evidence.verify"],
             Kind::SpecCheck => &["evidence.verify", "evidence.spec"],
             Kind::FanOut => &["plan.validated"],
             Kind::Integrate => &["fan_out.joined"],
-            // The done premise is fixed by the kind (§9, V10).
-            Kind::Done => &[
-                "evidence.tree",
-                "evidence.verify",
-                "evidence.spec",
-                "evidence.review",
-                "spec.checked",
-            ],
+            // The done premise is fixed by the kind (§9, V10) — this is the
+            // `disposition: pr` premise; [`Node::requires`] gives `report`'s.
+            Kind::Done => DONE_PR_REQUIRES,
             _ => &[],
         }
     }
@@ -208,6 +215,7 @@ impl Kind {
             Kind::AgentStep => &["evidence.tree", "worker.exited"],
             Kind::TestFirst => &["evidence.test_first"],
             Kind::Contract => &["evidence.contract"],
+            Kind::Findings => &["evidence.findings"],
             Kind::Verify => &["evidence.verify", "evidence.spec", "evidence.integrity"],
             Kind::Review => &["evidence.review"],
             Kind::SpecCheck => &["spec.checked"],
@@ -218,6 +226,35 @@ impl Kind {
         }
     }
 }
+
+/// The fixed premise of a `done` node with `disposition: pr` (§9, V10).
+const DONE_PR_REQUIRES: &[&str] = &[
+    "evidence.tree",
+    "evidence.verify",
+    "evidence.spec",
+    "evidence.review",
+    "spec.checked",
+];
+
+/// The fixed premise of a `done` node with `disposition: report` (proposal
+/// figure-out-graph §3.3; the approval of the bound report is V10r (a) and
+/// the interpreter's `done(report)` premise).
+const DONE_REPORT_REQUIRES: &[&str] = &["evidence.tree", "evidence.findings"];
+
+/// What a `done` node ends the run as (the closed enum of proposal
+/// figure-out-graph §3.3): `pr` is a code change (the §9 premise, push·PR·
+/// `leader_ff`), `report` is a report and a person's decision with no run-
+/// external effect. Anything but the exact declared `report` reads as `pr`,
+/// the stricter contract (V01 refuses other values at load).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Disposition {
+    Pr,
+    Report,
+}
+
+/// The values `done.disposition` may take (V01).
+pub const DISPOSITIONS: &[&str] = &["pr", "report"];
 
 // --- the model ---------------------------------------------------------------------------
 
@@ -282,6 +319,24 @@ impl Node {
     pub fn param_str(&self, key: &str) -> Option<&str> {
         self.params.get(key).and_then(Value::as_str)
     }
+
+    /// The disposition of a `done` node (`pr` unless it declares `report`).
+    pub fn disposition(&self) -> Disposition {
+        if self.kind == Kind::Done && self.param_str("disposition") == Some("report") {
+            Disposition::Report
+        } else {
+            Disposition::Pr
+        }
+    }
+
+    /// The fact types this node requires on every path from the entry (V08):
+    /// the kind's, except `done`, whose premise is fixed by its disposition.
+    pub fn requires(&self) -> &'static [&'static str] {
+        match (self.kind, self.disposition()) {
+            (Kind::Done, Disposition::Report) => DONE_REPORT_REQUIRES,
+            (kind, _) => kind.requires(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -328,6 +383,9 @@ pub struct ExpandedEdge {
 pub struct Expanded {
     pub graph: Graph,
     pub edges: Vec<ExpandedEdge>,
+    /// The kit subgraphs a `fan_out.each` names, expanded (empty for every
+    /// graph without a `fan_out`; proposal parallel-fanout §4 V12·V19).
+    pub subgraphs: Vec<Expanded>,
 }
 
 // --- findings ----------------------------------------------------------------------------
@@ -384,6 +442,11 @@ const NODE_KEYS: &[&str] = &[
     "skills",
     "min_approvals",
     "disposition",
+    "display",
+    "authorized_by_allowed",
+    "ci",
+    "each",
+    "name",
 ];
 
 /// The parameters each kind accepts besides the common keys.
@@ -393,8 +456,34 @@ fn kind_params(kind: Kind) -> &'static [&'static str] {
         Kind::AgentStep => &["workspace", "prompt_ref", "skills"],
         Kind::Review => &["min_approvals", "skills"],
         Kind::Done => &["disposition"],
+        // The stage-5 approval's parameters (§10.5 V11), enabled for the
+        // kit graph `figure-out@1` (proposal figure-out-graph §3·§5).
+        Kind::Approval => &["display", "authorized_by_allowed", "ci"],
+        // `fan_out.each: {subgraph: <id>@<v>}` and the subgraph's `exit.name`
+        // (proposal parallel-fanout §4 V01): expanded only for kit graphs.
+        Kind::FanOut => &["each"],
+        Kind::Exit => &["name"],
         _ => &[],
     }
+}
+
+/// `fan_out.each` names a subgraph `<id>@<version>` (V01: nothing else).
+fn each_ref(value: &Value) -> Option<(String, u64)> {
+    let map = value.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    let (id, version) = map.get("subgraph")?.as_str()?.split_once('@')?;
+    let version = version.parse::<u64>().ok().filter(|v| *v >= 1)?;
+    is_graph_id(id).then(|| (id.to_owned(), version))
+}
+
+fn is_graph_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn str_at<'a>(
@@ -485,6 +574,22 @@ pub fn from_value(value: &Value) -> Result<Graph, Vec<Finding>> {
     let entry = str_at(top, "entry", "", &mut out)
         .unwrap_or_default()
         .to_owned();
+    // A `kind: subgraph` declared `scope: task` runs every node per task
+    // (proposal parallel-fanout §3.6 `task-verify@1`).
+    let task_scope = match top.get("scope") {
+        None => false,
+        Some(Value::String(s)) if s == "run" => false,
+        Some(Value::String(s)) if s == "task" && kind == "subgraph" => true,
+        Some(_) => {
+            out.push(finding(
+                "V01",
+                "scope",
+                "scope is run, or task for a subgraph".into(),
+                &["#300"],
+            ));
+            false
+        }
+    };
     let mut nodes = Vec::new();
     match top.get("nodes") {
         Some(Value::Object(map)) => {
@@ -507,7 +612,10 @@ pub fn from_value(value: &Value) -> Result<Graph, Vec<Finding>> {
                     ));
                     continue;
                 };
-                if let Some(node) = node_of(name, body, &path, &mut out) {
+                if let Some(mut node) = node_of(name, body, &path, &mut out) {
+                    if task_scope && body.get("scope").is_none() {
+                        node.scope = Scope::Task;
+                    }
                     nodes.push(node);
                 }
             }
@@ -731,6 +839,11 @@ fn node_of(
         "skills",
         "min_approvals",
         "disposition",
+        "display",
+        "authorized_by_allowed",
+        "ci",
+        "each",
+        "name",
     ] {
         if let Some(value) = body.get(key) {
             if !kind_params(kind).contains(&key) {
@@ -738,6 +851,35 @@ fn node_of(
                     "V01",
                     &join(path, key),
                     format!("{} does not take {key}", kind.name()),
+                    &["#300"],
+                ));
+                continue;
+            }
+            // `done.disposition` is the closed enum `pr | report` (proposal
+            // figure-out-graph §3.3): an unknown value is never a default.
+            if key == "disposition" && !value.as_str().is_some_and(|d| DISPOSITIONS.contains(&d)) {
+                out.push(finding(
+                    "V01",
+                    &join(path, key),
+                    format!("disposition is one of {}", DISPOSITIONS.join(", ")),
+                    &["#300"],
+                ));
+                continue;
+            }
+            if key == "each" && each_ref(value).is_none() {
+                out.push(finding(
+                    "V01",
+                    &join(path, key),
+                    "each is {subgraph: <id>@<version>}".into(),
+                    &["#300"],
+                ));
+                continue;
+            }
+            if key == "name" && !value.as_str().is_some_and(is_node_name) {
+                out.push(finding(
+                    "V01",
+                    &join(path, key),
+                    "an exit name is [a-z0-9_]+".into(),
                     &["#300"],
                 ));
                 continue;
@@ -832,9 +974,23 @@ pub fn expand(graph: &Graph) -> Expanded {
             edges.push(pseudo(&node.name, STALE_PLAN, &plan.name));
         }
     }
+    // `fan_out.each`: the kit's built-in subgraph only (V19); anything else
+    // stays unexpanded and is a V12 finding.
+    let mut subgraphs: Vec<Expanded> = Vec::new();
+    for node in graph.nodes.iter().filter(|n| n.kind == Kind::FanOut) {
+        if let Some((id, version)) = node.params.get("each").and_then(each_ref)
+            && let Some(sub) = builtin_subgraph(&id, version)
+            && !subgraphs
+                .iter()
+                .any(|s| s.graph.id == id && s.graph.version == version)
+        {
+            subgraphs.push(expand(&sub));
+        }
+    }
     Expanded {
         graph: graph.clone(),
         edges,
+        subgraphs,
     }
 }
 
@@ -853,7 +1009,7 @@ impl Expanded {
     /// The canonical form `digest_expanded` hashes.
     pub fn to_value(&self) -> Value {
         let g = &self.graph;
-        json!({
+        let mut value = json!({
             "id": g.id,
             "version": g.version,
             "kind": g.kind,
@@ -872,7 +1028,14 @@ impl Expanded {
                 "from": e.from, "key": e.key, "to": e.to, "class": e.class,
                 "collector": e.collector, "generated": e.generated,
             })).collect::<Vec<_>>(),
-        })
+        });
+        // Only a graph with a subgraph carries the key (every other digest
+        // stays what it was).
+        if !self.subgraphs.is_empty() {
+            value["subgraphs"] =
+                Value::Array(self.subgraphs.iter().map(Expanded::to_value).collect());
+        }
+        value
     }
 
     pub fn digest(&self) -> String {
@@ -885,17 +1048,41 @@ impl Expanded {
     }
 
     pub fn node(&self, name: &str) -> Option<&Node> {
+        if let Some((fan, _, sub)) = instance_path(name) {
+            return self.subgraph_of(fan)?.graph.node(sub);
+        }
         self.graph.node(name)
+    }
+
+    /// The expanded subgraph a `fan_out` node runs per task.
+    pub fn subgraph_of(&self, fan_out: &str) -> Option<&Expanded> {
+        let (id, version) = self
+            .graph
+            .node(fan_out)?
+            .params
+            .get("each")
+            .and_then(each_ref)?;
+        self.subgraphs
+            .iter()
+            .find(|s| s.graph.id == id && s.graph.version == version)
     }
 
     /// The structural fuel bound (§10.2): `Σ_node (1 + Σ_collector
     /// rounds_max) × (agent_step ? 1+max_attempts : 1)` (task nodes `×
-    /// max_tasks`) `+ (max_revisions + max_revision_acks) × Σ_run-scope
-    /// (agent_step ? 1+max_attempts : 1)`.
+    /// max_tasks`) `+ (max_revisions + max_revision_acks) × Σ_node
+    /// (agent_step ? 1+max_attempts : 1)` — the revision term counts a
+    /// revision round's task instances too (`× max_tasks`, proposal
+    /// parallel-fanout §10.3 decision 5); a graph without task nodes is
+    /// unchanged.
     pub fn fuel_bound(&self, limits: &Limits) -> u64 {
-        let rounds: u64 = self
+        // A task subgraph's nodes are task nodes of this graph (§10.2).
+        let all: Vec<&Node> = self
             .graph
             .nodes
+            .iter()
+            .chain(self.subgraphs.iter().flat_map(|s| s.graph.nodes.iter()))
+            .collect();
+        let rounds: u64 = all
             .iter()
             .filter(|n| n.collector)
             .filter_map(|n| n.rounds_max.as_ref()?.resolve(limits))
@@ -914,9 +1101,7 @@ impl Expanded {
             .find(|n| n.kind == Kind::Plan)
             .and_then(|n| n.param_u64("max_tasks"))
             .unwrap_or(1);
-        let structural: u64 = self
-            .graph
-            .nodes
+        let structural: u64 = all
             .iter()
             .map(|n| {
                 let w = weight(n);
@@ -929,14 +1114,17 @@ impl Expanded {
             .sum::<u64>()
             * (1 + rounds);
         let revisions = u64::from(limits.max_revisions) + u64::from(limits.max_revision_acks);
-        let run_scope: u64 = self
-            .graph
-            .nodes
+        let round: u64 = all
             .iter()
-            .filter(|n| n.scope == Scope::Run)
-            .map(weight)
+            .map(|n| {
+                if n.scope == Scope::Task {
+                    weight(n) * max_tasks
+                } else {
+                    weight(n)
+                }
+            })
             .sum();
-        structural + revisions * run_scope
+        structural + revisions * round
     }
 }
 
@@ -1091,7 +1279,8 @@ fn cycles(adj: &Adj) -> Vec<Vec<String>> {
     t.out
 }
 
-/// The static validator for stage 1 (§10.5 V03–V10·V12·V14·V20·V21; V01·V02
+/// The static validator for stage 1 (§10.5 V03–V12·V14·V20·V21 and V10r of
+/// proposal figure-out-graph §3.3; V01·V02
 /// are the loader's). `limits` checks V14's fuel bound against the pinned
 /// policy when given.
 pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
@@ -1129,20 +1318,44 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     }
 
     // V12 (stage 1): kinds and scopes beyond stage 1 are capability errors.
+    // `findings` and `approval` run only in the kit graph `figure-out@1`,
+    // exactly as built in (proposal figure-out-graph §5): any other graph,
+    // a copy that differs in one byte included, is refused them.
+    let kit_figure_out = is_figure_out(exp);
+    // `fan_out`, `integrate`, `scope: task`, `workspace: task`, `exit` and the
+    // subgraph expansion run only in the kit graph `parallel@1` and its kit
+    // subgraph `task-verify@1`, exactly as built in (proposal parallel-fanout
+    // §4 V12·V19); every other graph keeps the stage-1 refusal.
+    // `orchestrate@1` (proposal orchestrate-mode §4, opt-in) is `parallel@1`
+    // with the survey and its `findings` check before the plan: the same
+    // exemptions, plus `findings`, for the built-in graph exactly.
+    let kit_orchestrate = is_orchestrate(exp);
+    let kit_parallel = is_parallel(exp) || is_task_verify(exp) || kit_orchestrate;
     for n in &g.nodes {
-        if n.kind.stage() > 1 {
+        let exempt = (n.kind.figure_out_only() && kit_figure_out)
+            || (kit_orchestrate && n.kind == Kind::Findings)
+            || (kit_parallel && matches!(n.kind, Kind::FanOut | Kind::Integrate | Kind::Exit));
+        if n.kind == Kind::FanOut && n.params.contains_key("each") && !kit_parallel {
             out.push(finding(
                 "V12",
-                &format!("nodes.{}", n.name),
+                &format!("nodes.{}.each", n.name),
+                "subgraph expansion runs only in the kit graph parallel@1".into(),
+                &[],
+            ));
+        }
+        if n.kind.stage() > 1 && !exempt {
+            let message = if n.kind == Kind::Findings {
+                "kind findings runs only in the kit graph figure-out@1 at stage 1".to_owned()
+            } else {
                 format!(
                     "kind {} needs stage {} (this kit runs stage 1)",
                     n.kind.name(),
                     n.kind.stage()
-                ),
-                &[],
-            ));
+                )
+            };
+            out.push(finding("V12", &format!("nodes.{}", n.name), message, &[]));
         }
-        if n.scope == Scope::Task {
+        if n.scope == Scope::Task && !kit_parallel {
             out.push(finding(
                 "V12",
                 &format!("nodes.{}.scope", n.name),
@@ -1150,8 +1363,8 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
                 &[],
             ));
         }
-        if n.kind == Kind::AgentStep && n.param_str("workspace").is_some_and(|w| w != "integration")
-        {
+        let workspace_ok = |w: &str| w == "integration" || (kit_parallel && w == "task");
+        if n.kind == Kind::AgentStep && n.param_str("workspace").is_some_and(|w| !workspace_ok(w)) {
             out.push(finding(
                 "V12",
                 &format!("nodes.{}.workspace", n.name),
@@ -1255,6 +1468,29 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
             }
         }
     }
+    if g.kind == "subgraph" {
+        // A task subgraph ends at an exit: every node reaches one.
+        let exits: Vec<&Node> = g.nodes.iter().filter(|n| n.kind == Kind::Exit).collect();
+        if exits.is_empty() {
+            out.push(finding(
+                "V06",
+                "nodes",
+                "a subgraph has at least one exit node".into(),
+                &[],
+            ));
+        }
+        for n in &g.nodes {
+            let r = reachable(&all, &n.name);
+            if !exits.iter().any(|e| r.contains(&e.name)) {
+                out.push(finding(
+                    "V05",
+                    &format!("nodes.{}", n.name),
+                    format!("{} cannot reach an exit", n.name),
+                    &["#287"],
+                ));
+            }
+        }
+    }
     if let [done] = dones.as_slice() {
         for n in &g.nodes {
             if !reachable(&all, &n.name).contains(&done.name) {
@@ -1265,6 +1501,46 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
                     &["#287"],
                 ));
             }
+        }
+    }
+
+    // V11 (§10.5, the parameters of a figure-out approval): a person
+    // decides (`authorized_by_allowed ⊆ {human}`), a CI run blocks
+    // (`ci: block`) and the display is a findings node of the graph.
+    for n in g.nodes.iter().filter(|n| n.kind == Kind::Approval) {
+        let path = format!("nodes.{}", n.name);
+        let humans = n
+            .params
+            .get("authorized_by_allowed")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|v| v.as_str() == Some("human")));
+        if !humans {
+            out.push(finding(
+                "V11",
+                &join(&path, "authorized_by_allowed"),
+                "authorized_by_allowed is a non-empty list of human".into(),
+                &[],
+            ));
+        }
+        if n.param_str("ci") != Some("block") {
+            out.push(finding(
+                "V11",
+                &join(&path, "ci"),
+                "ci is block (nobody approves for a CI run)".into(),
+                &[],
+            ));
+        }
+        let shown = n
+            .param_str("display")
+            .and_then(|d| g.node(d))
+            .is_some_and(|d| d.kind == Kind::Findings);
+        if !shown {
+            out.push(finding(
+                "V11",
+                &join(&path, "display"),
+                "display names a findings node of this graph".into(),
+                &[],
+            ));
         }
     }
 
@@ -1371,9 +1647,13 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
         })
     };
 
-    // V08: requires are produced on every path (a dominating producer).
+    // V08: requires are produced on every path (a dominating producer). In a
+    // task subgraph, the facts its `fan_out` requires are the enclosing graph's.
     for n in &g.nodes {
-        for need in n.kind.requires() {
+        for need in n.requires() {
+            if g.kind == "subgraph" && matches!(*need, "spec.baselined" | "plan.validated") {
+                continue;
+            }
             let ok = dom.get(&n.name).is_some_and(|ds| {
                 ds.iter().any(|d| {
                     d != &n.name && g.node(d).is_some_and(|m| m.kind.produces().contains(need))
@@ -1394,8 +1674,11 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
     }
 
     if let [done] = dones.as_slice() {
+        // V09·V10 bind the code-completion `done` (`disposition: pr`); a
+        // `report` done is V10r instead (proposal figure-out-graph §3.3).
+        let pr = done.disposition() == Disposition::Pr;
         // V09: a run-scope verify dominates done.
-        if !dominated_by(&done.name, Kind::Verify) {
+        if pr && !dominated_by(&done.name, Kind::Verify) {
             out.push(finding(
                 "V09",
                 &format!("nodes.{}", done.name),
@@ -1440,7 +1723,7 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
             ));
         }
         for kind in [Kind::Review, Kind::SpecCheck] {
-            if !dominated_by(&done.name, kind) {
+            if pr && !dominated_by(&done.name, kind) {
                 out.push(finding(
                     "V10",
                     &format!("nodes.{}", done.name),
@@ -1456,6 +1739,67 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
                     &format!("nodes.{}.min_approvals", r.name),
                     "min_approvals < 2".into(),
                     &["#25", "#28", "#30"],
+                ));
+            }
+        }
+        // V10r (proposal figure-out-graph §3.3): a report ends in a person's
+        // decision on the bound report — (a) a run-scope findings and an
+        // approval dominate done, (b) nothing moves HEAD after the last
+        // findings on a path to done, (c) no code-completion kind.
+        if !pr {
+            for kind in [Kind::Findings, Kind::Approval] {
+                if !dominated_by(&done.name, kind) {
+                    out.push(finding(
+                        "V10r",
+                        &format!("nodes.{}", done.name),
+                        format!(
+                            "a report done needs a run-scope {} on every path to it",
+                            kind.name()
+                        ),
+                        &[],
+                    ));
+                }
+            }
+            let forward = adjacency(g, exp.edges.iter().filter(|e| e.class == Class::Forward));
+            for f in g
+                .nodes
+                .iter()
+                .filter(|n| n.kind == Kind::Findings && n.scope == Scope::Run)
+            {
+                for m in reachable(&forward, &f.name) {
+                    let Some(node) = g.node(&m) else { continue };
+                    if !node.kind.moves_head() {
+                        continue;
+                    }
+                    let mut without: Adj = forward.clone();
+                    for n in g.nodes.iter().filter(|n| n.kind == Kind::Findings) {
+                        without.insert(n.name.clone(), Vec::new());
+                    }
+                    if reachable(&without, &m).contains(&done.name) {
+                        out.push(finding(
+                            "V10r",
+                            &format!("nodes.{m}"),
+                            format!("{m} moves HEAD after findings {} on a path to done", f.name),
+                            &[],
+                        ));
+                    }
+                }
+            }
+            for n in g.nodes.iter().filter(|n| {
+                matches!(
+                    n.kind,
+                    Kind::Verify | Kind::Review | Kind::SpecCheck | Kind::FanOut | Kind::Integrate
+                )
+            }) {
+                out.push(finding(
+                    "V10r",
+                    &format!("nodes.{}", n.name),
+                    format!(
+                        "a report graph carries no code-completion kind ({} is {})",
+                        n.name,
+                        n.kind.name()
+                    ),
+                    &[],
                 ));
             }
         }
@@ -1501,6 +1845,29 @@ pub fn validate(exp: &Expanded, limits: Option<&Limits>) -> Vec<Finding> {
                     &[],
                 ));
             }
+        }
+    }
+    // The expanded subgraphs, with their findings under `subgraphs.<id>`.
+    for sub in &exp.subgraphs {
+        for mut f in validate(sub, None) {
+            f.path = format!("subgraphs.{}.{}", sub.graph.id, f.path);
+            out.push(f);
+        }
+    }
+    // A fan_out whose `each` names no kit subgraph is never expanded (V19).
+    for n in g.nodes.iter().filter(|n| n.kind == Kind::FanOut) {
+        let named = n.params.get("each").and_then(each_ref);
+        if named
+            .as_ref()
+            .is_some_and(|(id, v)| builtin_subgraph(id, *v).is_none())
+            || (named.is_none() && kit_parallel)
+        {
+            out.push(finding(
+                "V12",
+                &format!("nodes.{}.each", n.name),
+                "fan_out.each names a kit subgraph (task-verify@1)".into(),
+                &[],
+            ));
         }
     }
     out
@@ -1653,6 +2020,266 @@ pub fn refactor_stage1() -> Graph {
     g
 }
 
+/// `figure-out@1` (proposal `figure-out-graph.md` §3, candidate): an
+/// investigation that ends in a report and a person's decision, never in a
+/// code change — `spec → explore → findings → decide(approval) →
+/// done(report)`. No plan node (V21), no verify or review (V10r).
+pub fn figure_out_stage1() -> Graph {
+    Graph {
+        id: "figure-out".into(),
+        version: 1,
+        kind: "graph".into(),
+        entry: "spec".into(),
+        nodes: vec![
+            node("spec", Kind::Spec, Some("spec_pending")),
+            collector(
+                with(
+                    with(
+                        node("explore", Kind::AgentStep, Some("executing")),
+                        "workspace",
+                        json!("integration"),
+                    ),
+                    "prompt_ref",
+                    json!("prompts/explore.md"),
+                ),
+                "policy.review_rounds_max",
+            ),
+            node("findings", Kind::Findings, Some("verifying")),
+            with(
+                with(
+                    with(
+                        node("decide", Kind::Approval, Some("deciding")),
+                        "display",
+                        json!("findings"),
+                    ),
+                    "authorized_by_allowed",
+                    json!(["human"]),
+                ),
+                "ci",
+                json!("block"),
+            ),
+            with(
+                node("done", Kind::Done, None),
+                "disposition",
+                json!("report"),
+            ),
+        ],
+        edges: vec![
+            edge("spec", "baselined", "explore"),
+            edge("explore", "exited", "findings"),
+            edge("findings", "bound", "decide"),
+            edge("findings", "unbound", "explore"),
+            edge("decide", "approve", "done"),
+            edge("decide", "reject", "explore"),
+            edge("decide", "skipped", BLOCKED),
+        ],
+    }
+}
+
+/// `parallel@1` (proposal `parallel-fanout.md` §3.6, candidate, opt-in): the
+/// plan's tasks fan out, each through the kit subgraph `task-verify@1` in its
+/// own managed worker; the controller joins (all), integrates in `task_id`
+/// order and verifies, reviews and spec-checks the integrated tree.
+pub fn parallel_stage1() -> Graph {
+    Graph {
+        id: "parallel".into(),
+        version: 1,
+        kind: "graph".into(),
+        entry: "spec".into(),
+        nodes: vec![
+            node("spec", Kind::Spec, Some("spec_pending")),
+            collector(
+                with(
+                    node("plan", Kind::Plan, Some("planned")),
+                    "max_tasks",
+                    json!(2),
+                ),
+                "policy.max_plan_revs",
+            ),
+            with(
+                node("fan_out", Kind::FanOut, Some("executing")),
+                "each",
+                json!({"subgraph": "task-verify@1"}),
+            ),
+            node("integrate", Kind::Integrate, Some("integrating")),
+            node("verify_run", Kind::Verify, Some("verifying")),
+            with(
+                node("review_run", Kind::Review, Some("verifying")),
+                "min_approvals",
+                json!(2),
+            ),
+            node("spec_check", Kind::SpecCheck, Some("verifying")),
+            with(node("done", Kind::Done, None), "disposition", json!("pr")),
+        ],
+        edges: vec![
+            edge("spec", "baselined", "plan"),
+            edge("plan", "validated", "fan_out"),
+            edge("fan_out", "joined", "integrate"),
+            edge("integrate", "merged", "verify_run"),
+            edge("integrate", "conflict", "fan_out"),
+            edge("verify_run", "green", "review_run"),
+            edge("verify_run", "fail", BLOCKED),
+            edge("verify_run", "error", BLOCKED),
+            edge("review_run", "approve", "spec_check"),
+            edge("review_run", "request-changes", "plan"),
+            edge("spec_check", "met", "done"),
+            edge("spec_check", "unmet", "plan"),
+        ],
+    }
+}
+
+/// `task-verify@1` (proposal `parallel-fanout.md` §3.6): one task's managed
+/// work, its task-scope verify, and the exit the controller computes from
+/// the verify receipt (`evidenced`). `verify.error` is `@blocked` (G-P10).
+pub fn task_verify_subgraph() -> Graph {
+    let task = |mut n: Node| {
+        n.scope = Scope::Task;
+        n.phase = None;
+        n
+    };
+    Graph {
+        id: "task-verify".into(),
+        version: 1,
+        kind: "subgraph".into(),
+        entry: "work".into(),
+        nodes: vec![
+            collector(
+                with(
+                    with(
+                        task(node("work", Kind::AgentStep, None)),
+                        "workspace",
+                        json!("task"),
+                    ),
+                    "prompt_ref",
+                    json!("prompts/task.md"),
+                ),
+                "policy.review_rounds_max",
+            ),
+            task(node("verify", Kind::Verify, None)),
+            with(
+                task(node("ok", Kind::Exit, None)),
+                "name",
+                json!("evidenced"),
+            ),
+        ],
+        edges: vec![
+            edge("work", "exited", "verify"),
+            edge("verify", "green", "ok"),
+            edge("verify", "fail", "work"),
+            edge("verify", "error", BLOCKED),
+        ],
+    }
+}
+
+/// The kit subgraph `id@version` a `fan_out.each` may name (V19).
+pub fn builtin_subgraph(id: &str, version: u64) -> Option<Graph> {
+    match (id, version) {
+        ("task-verify", 1) => Some(task_verify_subgraph()),
+        _ => None,
+    }
+}
+
+/// `orchestrate@1` (proposal `orchestrate-mode.md` §4, candidate, opt-in):
+/// `parallel@1` led by an orchestrator — the run's host session — that
+/// surveys first (`survey`, a report-only commit the controller's `findings`
+/// check binds) and plans again after a red integrated tree
+/// (`verify_run.fail → plan`, the next round; rounds ≤ 1 + `max_plan_revs`).
+/// The slices are the same kit subgraph `task-verify@1`.
+pub fn orchestrate_stage1() -> Graph {
+    Graph {
+        id: "orchestrate".into(),
+        version: 1,
+        kind: "graph".into(),
+        entry: "spec".into(),
+        nodes: vec![
+            node("spec", Kind::Spec, Some("spec_pending")),
+            collector(
+                with(
+                    with(
+                        node("survey", Kind::AgentStep, Some("executing")),
+                        "workspace",
+                        json!("integration"),
+                    ),
+                    "prompt_ref",
+                    json!("prompts/orchestrate-survey.md"),
+                ),
+                "policy.review_rounds_max",
+            ),
+            node("findings", Kind::Findings, Some("planned")),
+            collector(
+                with(
+                    node("plan", Kind::Plan, Some("planned")),
+                    "max_tasks",
+                    json!(2),
+                ),
+                "policy.max_plan_revs",
+            ),
+            with(
+                node("fan_out", Kind::FanOut, Some("executing")),
+                "each",
+                json!({"subgraph": "task-verify@1"}),
+            ),
+            node("integrate", Kind::Integrate, Some("integrating")),
+            node("verify_run", Kind::Verify, Some("verifying")),
+            with(
+                node("review_run", Kind::Review, Some("verifying")),
+                "min_approvals",
+                json!(2),
+            ),
+            node("spec_check", Kind::SpecCheck, Some("verifying")),
+            with(node("done", Kind::Done, None), "disposition", json!("pr")),
+        ],
+        edges: vec![
+            edge("spec", "baselined", "survey"),
+            edge("survey", "exited", "findings"),
+            edge("findings", "bound", "plan"),
+            edge("findings", "unbound", "survey"),
+            edge("plan", "validated", "fan_out"),
+            edge("fan_out", "joined", "integrate"),
+            edge("integrate", "merged", "verify_run"),
+            edge("integrate", "conflict", "fan_out"),
+            edge("verify_run", "green", "review_run"),
+            edge("verify_run", "fail", "plan"),
+            edge("verify_run", "error", BLOCKED),
+            edge("review_run", "approve", "spec_check"),
+            edge("review_run", "request-changes", "plan"),
+            edge("spec_check", "met", "done"),
+            edge("spec_check", "unmet", "plan"),
+        ],
+    }
+}
+
+/// Whether `exp` is exactly the expansion of the built-in `orchestrate@1`.
+pub fn is_orchestrate(exp: &Expanded) -> bool {
+    exp.graph.id == "orchestrate" && exp.graph.version == 1 && *exp == expand(&orchestrate_stage1())
+}
+
+/// Whether `exp` is exactly the expansion of the built-in `parallel@1`.
+pub fn is_parallel(exp: &Expanded) -> bool {
+    exp.graph.id == "parallel" && exp.graph.version == 1 && *exp == expand(&parallel_stage1())
+}
+
+/// Whether `exp` is exactly the expansion of the kit subgraph `task-verify@1`.
+pub fn is_task_verify(exp: &Expanded) -> bool {
+    exp.graph.id == "task-verify"
+        && exp.graph.version == 1
+        && *exp == expand(&task_verify_subgraph())
+}
+
+/// `<fan_out>[<task>]/<node>`: a task instance path (proposal parallel-fanout
+/// §3.5): `(fan_out node, task id, subgraph node)`.
+pub fn instance_path(path: &str) -> Option<(&str, &str, &str)> {
+    let (head, sub) = path.split_once("]/")?;
+    let (fan, task) = head.split_once('[')?;
+    (!fan.is_empty() && !task.is_empty() && !sub.is_empty()).then_some((fan, task, sub))
+}
+
+/// Whether `exp` is exactly the expansion of the built-in `figure-out@1`
+/// (the only graph a stage-1 kit runs `findings` and `approval` in, V12).
+pub fn is_figure_out(exp: &Expanded) -> bool {
+    exp.graph.id == "figure-out" && exp.graph.version == 1 && *exp == expand(&figure_out_stage1())
+}
+
 /// The built-in graph `id@version`, if this kit ships it (V19: the only
 /// graphs a stage-1 bundle loads).
 pub fn builtin(id: &str, version: u64) -> Option<Graph> {
@@ -1660,6 +2287,9 @@ pub fn builtin(id: &str, version: u64) -> Option<Graph> {
         ("core-stage1", 1) => Some(core_stage1()),
         ("bugfix", 1) => Some(bugfix_stage1()),
         ("refactor", 1) => Some(refactor_stage1()),
+        ("figure-out", 1) => Some(figure_out_stage1()),
+        ("parallel", 1) => Some(parallel_stage1()),
+        ("orchestrate", 1) => Some(orchestrate_stage1()),
         _ => None,
     }
 }
@@ -1773,6 +2403,109 @@ mod tests {
     }
 
     #[test]
+    fn the_builtin_figure_out_graph_passes_its_own_validator() {
+        let exp = expand(&figure_out_stage1());
+        assert_eq!(validate(&exp, Some(&limits())), Vec::new());
+        assert!(is_figure_out(&exp));
+        assert_eq!(
+            order(&exp),
+            ["spec", "explore", "findings", "decide", "done"]
+        );
+        // Both cycles enter the explore collector by a rework key.
+        for (from, key) in [("findings", "unbound"), ("decide", "reject")] {
+            let e = exp.edge(from, key).expect("edge");
+            assert_eq!(
+                (e.to.as_str(), e.class, e.collector.as_deref()),
+                ("explore", Class::Rework, Some("explore"))
+            );
+        }
+        // No plan node: only `stale(spec)` revision edges (4 run-scope nodes).
+        assert_eq!(exp.edges.iter().filter(|e| e.generated).count(), 4);
+        // fuel_bound = (1 + 4 + 1 + 1 + 1) × (1 + 3) + (3 + 2) × 8 = 72.
+        assert_eq!(exp.fuel_bound(&limits()), 72);
+        assert_eq!(builtin("figure-out", 1), Some(figure_out_stage1()));
+        let done = exp.node("done").expect("done");
+        assert_eq!(done.disposition(), Disposition::Report);
+        assert_eq!(done.requires(), DONE_REPORT_REQUIRES);
+        assert_eq!(
+            exp.node("done").map(|n| n.kind.requires()),
+            Some(DONE_PR_REQUIRES)
+        );
+    }
+
+    fn codes(g: &Graph) -> Vec<String> {
+        validate(&expand(g), None)
+            .into_iter()
+            .map(|f| f.code)
+            .collect()
+    }
+
+    #[test]
+    fn report_never_relaxes_a_pr_graph() {
+        // A pr graph without verify is still V09 (M2).
+        let mut g = core_stage1();
+        g.nodes.retain(|n| n.name != "verify");
+        g.edges.retain(|e| e.from != "verify");
+        for e in g.edges.iter_mut().filter(|e| e.from == "work") {
+            e.to = "review".into();
+        }
+        assert!(codes(&g).contains(&"V09".to_owned()), "{:?}", codes(&g));
+        // The pr graph relabelled `report` is V10r on every count.
+        let mut g = core_stage1();
+        g.nodes[6]
+            .params
+            .insert("disposition".into(), json!("report"));
+        let found = codes(&g);
+        assert!(!found.contains(&"V09".to_owned()), "{found:?}");
+        assert_eq!(
+            found.iter().filter(|c| *c == "V10r").count(),
+            5,
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn findings_and_approval_run_only_in_the_builtin_figure_out_graph() {
+        let mut g = figure_out_stage1();
+        g.nodes[3].phase = Some("waiting".into());
+        assert_eq!(codes(&g), ["V12", "V12"]);
+        // Skipping the findings node is V10r (a) (and leaves it unreachable).
+        let mut g = figure_out_stage1();
+        g.edges[1].to = "decide".into();
+        let found = codes(&g);
+        assert!(found.contains(&"V10r".to_owned()), "{found:?}");
+        // A HEAD-moving node after findings on a path to done is V10r (b).
+        let mut g = figure_out_stage1();
+        g.nodes.push(with(
+            with(
+                node("polish", Kind::AgentStep, Some("executing")),
+                "workspace",
+                json!("integration"),
+            ),
+            "prompt_ref",
+            json!("prompts/explore.md"),
+        ));
+        g.edges[4].to = "polish".into();
+        g.edges.push(edge("polish", "exited", "done"));
+        let found = validate(&expand(&g), None);
+        assert!(
+            found
+                .iter()
+                .any(|f| f.code == "V10r" && f.path == "nodes.polish"),
+            "{found:?}"
+        );
+        // V11: a person decides, CI blocks, the display is a findings node.
+        let mut g = figure_out_stage1();
+        g.nodes[3]
+            .params
+            .insert("authorized_by_allowed".into(), json!(["human", "harness"]));
+        g.nodes[3].params.insert("ci".into(), json!("skip"));
+        g.nodes[3].params.insert("display".into(), json!("explore"));
+        let found = codes(&g);
+        assert_eq!(found.iter().filter(|c| *c == "V11").count(), 3, "{found:?}");
+    }
+
+    #[test]
     fn a_rework_key_into_a_non_collector_on_a_cycle_is_v07() {
         let mut g = core_stage1();
         g.nodes[2].collector = false;
@@ -1843,6 +2576,171 @@ mod tests {
         assert_eq!(a, expand(&g).digest());
         g.edges[0].to = "done".into();
         assert_ne!(a, expand(&g).digest());
+    }
+
+    #[test]
+    fn the_builtin_parallel_graph_and_its_kit_subgraph_pass_the_validator() {
+        let exp = expand(&parallel_stage1());
+        assert_eq!(validate(&exp, Some(&limits())), Vec::new());
+        assert!(is_parallel(&exp));
+        assert_eq!(exp.subgraphs.len(), 1);
+        let sub = &exp.subgraphs[0];
+        assert!(is_task_verify(sub));
+        assert_eq!(validate(sub, None), Vec::new());
+        assert!(sub.graph.nodes.iter().all(|n| n.scope == Scope::Task));
+        // Instance paths resolve to the subgraph's nodes.
+        assert_eq!(
+            exp.node("fan_out[t1]/work").map(|n| n.kind),
+            Some(Kind::AgentStep)
+        );
+        assert_eq!(exp.node("fan_out[t2]/ok").map(|n| n.kind), Some(Kind::Exit));
+        assert_eq!(exp.node("nope[t1]/work"), None);
+        assert_eq!(
+            instance_path("fan_out[t1]/verify"),
+            Some(("fan_out", "t1", "verify"))
+        );
+        assert_eq!(instance_path("verify"), None);
+        let conflict = exp.edge("integrate", "conflict").unwrap();
+        assert_eq!(
+            (conflict.to.as_str(), conflict.class),
+            ("fan_out", Class::Retry)
+        );
+        let fail = sub.edge("verify", "fail").unwrap();
+        assert_eq!(
+            (fail.class, fail.collector.as_deref()),
+            (Class::Rework, Some("work"))
+        );
+        assert_eq!(sub.edge("verify", "error").unwrap().to, BLOCKED);
+        // fuel: run nodes 8 + task nodes (4 + 1 + 1) × 2, × (1 + 2 + 3), + 5 ×
+        // (8 + 12): a revision round's task instances count too (proposal
+        // parallel-fanout §10.3 decision 5).
+        assert_eq!(exp.fuel_bound(&limits()), 220);
+        assert_eq!(builtin("parallel", 1), Some(parallel_stage1()));
+        assert_eq!(
+            builtin_subgraph("task-verify", 1),
+            Some(task_verify_subgraph())
+        );
+        // Existing graphs carry no subgraph and keep their digests.
+        assert!(expand(&core_stage1()).subgraphs.is_empty());
+        assert!(expand(&core_stage1()).to_value().get("subgraphs").is_none());
+    }
+
+    #[test]
+    fn fan_out_integrate_task_scope_and_expansion_run_only_in_the_kit_parallel_graph() {
+        // A copy differing in one phase: fan_out, integrate and the
+        // expansion are V12 (proposal parallel-fanout §4).
+        let mut g = parallel_stage1();
+        g.nodes[3].phase = Some("merging".into());
+        let found = validate(&expand(&g), None);
+        let v12: Vec<&str> = found
+            .iter()
+            .filter(|f| f.code == "V12")
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(v12.contains(&"nodes.fan_out"), "{found:?}");
+        assert!(v12.contains(&"nodes.integrate"), "{found:?}");
+        assert!(v12.contains(&"nodes.fan_out.each"), "{found:?}");
+        // A user graph with a task-scope node or a task workspace keeps V12.
+        let mut g = core_stage1();
+        g.nodes[3].scope = Scope::Task;
+        assert!(codes(&g).contains(&"V12".to_owned()));
+        let mut g = core_stage1();
+        g.nodes[2].params.insert("workspace".into(), json!("task"));
+        assert!(codes(&g).contains(&"V12".to_owned()));
+        // An `each` naming no kit subgraph is never expanded (V19 → V12).
+        let mut g = parallel_stage1();
+        g.nodes[2]
+            .params
+            .insert("each".into(), json!({"subgraph": "mine@1"}));
+        let exp = expand(&g);
+        assert!(exp.subgraphs.is_empty());
+        assert!(
+            validate(&exp, None)
+                .iter()
+                .any(|f| f.code == "V12" && f.path == "nodes.fan_out.each")
+        );
+        // Without verify_run on every path to done: V09.
+        let mut g = parallel_stage1();
+        g.nodes.retain(|n| n.name != "verify_run");
+        g.edges.retain(|e| e.from != "verify_run");
+        for e in g.edges.iter_mut().filter(|e| e.to == "verify_run") {
+            e.to = "review_run".into();
+        }
+        assert!(codes(&g).contains(&"V09".to_owned()), "{:?}", codes(&g));
+    }
+
+    #[test]
+    fn the_builtin_orchestrate_graph_passes_and_only_it_runs_findings_with_a_fan_out() {
+        let exp = expand(&orchestrate_stage1());
+        assert_eq!(validate(&exp, Some(&limits())), Vec::new());
+        assert!(is_orchestrate(&exp) && !is_parallel(&exp));
+        assert_eq!(exp.subgraphs.len(), 1);
+        assert!(is_task_verify(&exp.subgraphs[0]));
+        // The next round (orchestrate-mode §3·§4): a red integrated tree is a
+        // rework of the plan collector; an unbound survey a rework of survey.
+        let fail = exp.edge("verify_run", "fail").unwrap();
+        assert_eq!(
+            (fail.to.as_str(), fail.class, fail.collector.as_deref()),
+            ("plan", Class::Rework, Some("plan"))
+        );
+        let unbound = exp.edge("findings", "unbound").unwrap();
+        assert_eq!(
+            (
+                unbound.to.as_str(),
+                unbound.class,
+                unbound.collector.as_deref()
+            ),
+            ("survey", Class::Rework, Some("survey"))
+        );
+        assert_eq!(
+            exp.node("fan_out[a1]/work").map(|n| n.kind),
+            Some(Kind::AgentStep)
+        );
+        // fuel: run nodes 13 + task nodes (4 + 1 + 1) × 2, × (1 + 3 + 2 + 3),
+        // + 5 × (13 + 12): a revision round's task instances count too
+        // (proposal parallel-fanout §10.3 decision 5).
+        assert_eq!(exp.fuel_bound(&limits()), 350);
+        assert_eq!(builtin("orchestrate", 1), Some(orchestrate_stage1()));
+        // A copy differing in one phase is no kit graph: findings, fan_out,
+        // integrate and the expansion are V12 (orchestrate-mode §9 결정 1).
+        let mut g = orchestrate_stage1();
+        for n in g.nodes.iter_mut().filter(|n| n.name == "integrate") {
+            n.phase = Some("merging".into());
+        }
+        let v12: Vec<String> = validate(&expand(&g), None)
+            .into_iter()
+            .filter(|f| f.code == "V12")
+            .map(|f| f.path)
+            .collect();
+        for path in [
+            "nodes.findings",
+            "nodes.fan_out",
+            "nodes.integrate",
+            "nodes.fan_out.each",
+        ] {
+            assert!(v12.iter().any(|p| p == path), "{path}: {v12:?}");
+        }
+        // The other kit graphs keep their own exemptions only.
+        assert!(!is_orchestrate(&expand(&parallel_stage1())));
+        assert!(!is_orchestrate(&expand(&figure_out_stage1())));
+    }
+
+    #[test]
+    fn each_is_a_kit_subgraph_reference_only() {
+        let bad = json!({"id": "x", "version": 1, "kind": "graph", "entry": "f",
+            "nodes": {"f": {"kind": "fan_out", "each": {"subgraph": "task-verify"}}},
+            "routes": {}});
+        let found = from_value(&bad).unwrap_err();
+        assert!(
+            found
+                .iter()
+                .any(|f| f.code == "V01" && f.path == "nodes.f.each"),
+            "{found:?}"
+        );
+        let bad = json!({"id": "x", "version": 1, "kind": "graph", "entry": "f",
+            "nodes": {"f": {"kind": "verify", "each": {"subgraph": "task-verify@1"}}},
+            "routes": {}});
+        assert!(from_value(&bad).is_err());
     }
 
     /// The golden `digest_expanded` of `core-stage1@1` the black-box fixture

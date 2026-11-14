@@ -70,7 +70,7 @@ def constants(af_bin: Path, tmp_path: Path) -> dict:
 def test_recovery_matrix_covers_every_blocked_reason_of_the_design_and_the_binary(af_bin: Path, tmp_path: Path):
     """원장 #87 — 유지(복구 명령은 모든 blocked 상태에서 통과 — 그 "모든"의 전수성) — 설계 §19 recovery matrix·§32.x PR 15 커버리지 guard: matrix 사유 행 집합 == §6 열거(33, §35 `decision_cap`) == 바이너리 `blocked_reasons` — 사유가 하나 늘거나 빠지면 RED."""
     reasons = design_reasons()
-    assert len(reasons) == 33 and len(set(reasons)) == 33
+    assert len(reasons) == 34 and len(set(reasons)) == 34
     assert set(rm.REASONS) == set(reasons)
     dumped = constants(af_bin, tmp_path)["blocked_reasons"]
     assert dumped == sorted(dumped) and set(dumped) == set(reasons)

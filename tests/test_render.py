@@ -144,7 +144,8 @@ def test_render_golden_corpus_is_byte_stable(af_bin: Path, tmp_path: Path, case:
     for token in (None, "0" * 64):
         empty = run.render(token)
         assert empty.returncode == 0 and empty.stdout == ""
-        assert empty.stderr == "render withheld: a current attempt token is required\n"
+        assert empty.stderr.startswith("render withheld: a current attempt token is required — ")
+        assert empty.stderr.count("\n") == 1 and "af continue --worktree " in empty.stderr
 
 
 def _gate(*args: str) -> subprocess.CompletedProcess[str]:

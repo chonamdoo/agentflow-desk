@@ -457,6 +457,8 @@ FREE = {
     # §35 5·6: a declared decision (from a secret-checked handoff) and its answer text.
     ("DecisionOpened", "id"), ("DecisionOpened", "question"), ("DecisionOpened", "options"),
     ("ApprovalUserDecision", "text"),
+    # proposal work-type-router §3.4: the agent's reason for its composition choice (<= 512 B, advisory).
+    ("RouteRecorded", "reason"),
 }
 
 
@@ -492,6 +494,18 @@ CONTROLLED = {
     # proposal refactor-contract-graph §3.2: controller ids, digest and probed shas.
     ("EvidenceContract", "closure_digest"), ("EvidenceContract", "node_invocation"),
     ("EvidenceContract", "task"), ("ContractSide", "sha"),
+    # proposal figure-out-graph §3.1·§4: controller ids, the probed sha, the report blob and digests
+    # (the report text and outside paths never enter the ledger, only counts).
+    ("EvidenceFindings", "node_invocation"), ("EvidenceFindings", "sha"),
+    ("EvidenceFindings", "blob_oid"), ("EvidenceFindings", "sha256"),
+    ("ApprovalFindings", "node_invocation"), ("ApprovalFindings", "display_sha256"),
+    ("ApprovalFindings", "text_sha256"),
+    # proposal parallel-fanout §3.1·§3.2: the validated task ids of an overlapping pair; the controller's
+    # published branch candidate (invocation id, shas, the controller-built task ref, the controller's
+    # base..candidate changed paths in the evidence.tree escape form and their digest).
+    ("PlanRejected", "pair"), ("TaskPublished", "invocation"), ("TaskPublished", "candidate"),
+    ("TaskPublished", "tree_hash"), ("TaskPublished", "base_oid"), ("TaskPublished", "task_ref"),
+    ("TaskPublished", "changed_paths"), ("TaskPublished", "changed_paths_digest"),
     ("EvidenceTree", "changed_paths_digest"), ("EvidenceTree", "sha"), ("EvidenceTree", "tree_hash"), ("EvidenceVerify", "sha"),
     ("EvidenceVerify", "stack_id"), ("EvidenceVerify", "tree_hash"), ("FileRef", "path"),
     ("FileRef", "sha256"), ("GraphPin", "digest_expanded"), ("GraphPin", "digest_source"), ("GraphPin", "id"),
@@ -569,6 +583,14 @@ CONTROLLED = {
     ("WsReleased", "ws"),
     # §32.x feat/1b-multi 2: the carried registration file (adapter constant) and its digest.
     ("WsHostRegistration", "file"), ("WsHostRegistration", "digest"),
+    # proposal work-type-router §3.4: routing-table ids (`<id>@<v>`, checked against the kit table at
+    # `start`) and the UUIDv7 of an aborted run of the same repository.
+    ("RouteRecorded", "choice"), ("RouteRecorded", "considered"), ("RouteRecorded", "supersedes"),
+    # §21 #74 command receipts (`continue --command`): the request's UUIDv7 `command_id` and its `ActionRef`,
+    # which must equal the controller's current reference (run, tail hash, `i<N>` invocation, digest), plus the
+    # controller's sha256 of the request and the derived closed principal (human|harness|ci).
+    ("ActionRef", "run"), ("ActionRef", "head"), ("ActionRef", "invocation"), ("ActionRef", "input_digest"),
+    ("CommandApplied", "command_id"), ("CommandApplied", "payload_digest"), ("CommandApplied", "principal"),
 }
 
 
@@ -595,6 +617,20 @@ def test_every_free_string_field_of_the_schema_is_checked(run_af):
     assert {tuple(x) for x in constants["free_string_fields"]} == FREE
     assert fields == FREE | CONTROLLED, (
         f"classify new schema string fields as free text or controlled: {sorted(fields ^ (FREE | CONTROLLED))}")
+
+
+def test_route_recorded_strings_are_classified_and_its_reason_is_secret_checked(run_af):
+    """원장 해당 없음 — 제안 work-type-router §3.4·설계 §5·§13(d): `route.recorded`의 String 필드는 모두 분류된다 — `reason`은
+    자유 문자열(실행 kit의 `secret_shaped()` 검사 대상), `choice`·`considered`·`supersedes`는 통제 값(표 id·aborted run의
+    UUIDv7, `start`가 모양을 검사). 기존 미분류 필드(`ActionRef`·`CommandApplied`)와 무관하게 이 레코드만 본다."""
+    constants = json.loads(run_af("boundary", "--dump-constants").stdout)
+    assert ("RouteRecorded", "reason") in {tuple(x) for x in constants["free_string_fields"]}, (
+        "the running kit's common secret check does not cover route.recorded.reason")
+    source = (REPO_ROOT / "crates" / "af-core" / "src" / "record.rs").read_text("utf-8")
+    fields = {f for f in _string_fields(source) if f[0] == "RouteRecorded"}
+    assert fields == {("RouteRecorded", n) for n in ("choice", "considered", "reason", "supersedes")}, fields
+    assert fields <= FREE | CONTROLLED and not (fields & FREE & CONTROLLED)
+    assert fields & FREE == {("RouteRecorded", "reason")}
 
 
 # --- cd recognition and semantics (H1·H2·H3) -----------------------------------------

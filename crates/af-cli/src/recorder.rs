@@ -376,7 +376,11 @@ fn locked_records(f: &Frame) -> Result<(Vec<Record>, Principal), (String, u8)> {
         )));
     }
     if runsel::ended(&records) {
-        return Err(refuse(format!("run {} has ended", f.run)));
+        // A change after the run ended is a new run (R11 §2.1 C8).
+        return Err(refuse(format!(
+            "run {} has ended: it takes no SPEC or plan change — a change now is a new run (`af start`)",
+            f.run
+        )));
     }
     let principal = principal::of_run(&records);
     if principal == Principal::Ci {

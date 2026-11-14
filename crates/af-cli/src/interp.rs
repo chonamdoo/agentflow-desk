@@ -580,10 +580,12 @@ pub(crate) fn collect_handoff_bytes(
     l: &mut impl Ledger,
     bytes: Vec<u8>,
 ) -> Result<Option<Value>, Fail> {
-    let Some((task, attempt)) = l.records().iter().rev().find_map(|r| match &r.payload {
-        Payload::AttemptReserved(a) => Some((a.task.clone(), a.attempt)),
-        _ => None,
-    }) else {
+    // The handoff of the integration workspace is the run's host session's:
+    // its own attempt, never a slice's reservation made after it (INV-7,
+    // proposal orchestrate-mode §2, unit brief O9).
+    let Some((task, attempt)) =
+        af_core::next::session_reserved(l.records()).map(|a| (a.task.clone(), a.attempt))
+    else {
         return Ok(None);
     };
     let digest = sha256_hex(&bytes);
@@ -1186,13 +1188,24 @@ fn review_copies(dir: &RunDir, state: &State) -> Vec<(String, render::CopyRead)>
     let Some(src) = render::rework_sources(state) else {
         return Vec::new();
     };
-    src.copies()
+    let mut out: Vec<(String, render::CopyRead)> = src
+        .copies()
         .into_iter()
         .map(|sha| {
             let read = read_review_copy(dir, &sha, std::iter::empty());
             (sha, read)
         })
-        .collect()
+        .collect();
+    // A reject reason (proposal figure-out-graph §3.4): its copy by digest.
+    if let Some(sha) = src.reason().filter(|s| is_hex(s, 64)) {
+        let read = match dir.read_in("render", &render::reason_copy_name(&sha)) {
+            Ok(Some(bytes)) => render::CopyRead::Bytes(bytes),
+            Ok(None) => render::CopyRead::Missing,
+            Err(_) => render::CopyRead::Unreadable,
+        };
+        out.push((sha, read));
+    }
+    out
 }
 
 /// `(seq, sha256)` of every recorded review output a rework render names.
@@ -1507,8 +1520,12 @@ fn emit_render(
     root: &Path,
     run: &str,
     invocation: &str,
-    attempt: Option<u64>,
+    attempt: Option<(&str, u64)>,
 ) -> Result<Option<Value>, Fail> {
+    // The record names the task of the attempt it was rendered for (in a
+    // graph with a fan_out the session's `_run`, never the slice reserved
+    // last; unit brief O9).
+    let (task, attempt) = (attempt.map(|a| a.0.to_owned()), attempt.map(|a| a.1));
     let state = fold(l.records());
     let latest = l.records().iter().rev().find_map(|r| match &r.payload {
         Payload::RenderEmitted(e) if e.invocation == invocation && e.attempt == attempt => {
@@ -1616,10 +1633,6 @@ fn emit_render(
     if let Some(meta) = &r.rework {
         payload["rework_reasons"] = serde_json::to_value(meta).expect("serialises");
     }
-    let task = state.records().iter().rev().find_map(|x| match &x.payload {
-        Payload::AttemptReserved(a) => Some(a.task.clone()),
-        _ => None,
-    });
     l.push(rec(
         "render.emitted",
         payload,
@@ -1710,6 +1723,7 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 edge,
                 spec_checked,
                 adopted,
+                evidenced,
             } => {
                 if let Some((result, missing)) = spec_checked
                     && !in_open_tail(
@@ -1735,10 +1749,53 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                         None,
                     ))?;
                 }
+                // A task instance's exit (proposal parallel-fanout §2): the
+                // controller computes `exit(evidenced)` from the task verify
+                // receipt it adopts here, never from the worker's handoff.
+                if let Some((sha, attempt)) = &evidenced
+                    && !in_open_tail(
+                        l.records(),
+                        |p| matches!(p, Payload::TaskEvidenced(e) if e.sha == *sha),
+                    )
+                {
+                    l.push(rec(
+                        "task.evidenced",
+                        json!({"sha": sha}),
+                        edge.task.as_deref(),
+                        Some(*attempt),
+                    ))?;
+                }
+                // join (all): the fact the integrate node requires (V08).
+                if edge.key == "joined"
+                    && fold(l.records())
+                        .graph()
+                        .and_then(|g| g.node(&edge.from_path).map(|n| n.kind))
+                        == Some(af_core::graph::Kind::FanOut)
+                    && !in_open_tail(l.records(), |p| matches!(p, Payload::FanOutJoined(_)))
+                {
+                    l.push(rec("fan_out.joined", json!({}), None, None))?;
+                }
                 l.push(rec(
                     "edge.taken",
                     af_core::next::edge_payload(&edge, VERSION),
+                    edge.task.as_deref(),
                     None,
+                ))?;
+                out.edges += 1;
+            }
+            Effect::Enter {
+                task,
+                invocation,
+                path,
+                kind,
+                cause,
+                inputs,
+            } => {
+                l.push(rec(
+                    "node.entered",
+                    json!({"invocation": invocation, "path": path, "kind": kind, "scope": "task",
+                           "task": task, "cause": cause, "inputs": inputs}),
+                    Some(&task),
                     None,
                 ))?;
                 out.edges += 1;
@@ -1750,7 +1807,8 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 invocation,
             } => {
                 let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
-                let previous = af_boundary::binding::latest_attempt(l.records()).attempt;
+                // The attempt this one rotates from is the same task's.
+                let previous = af_boundary::binding::latest_of_task(l.records(), &task).attempt;
                 l.push(rec(
                     "attempt.reserved",
                     json!({"task": task, "attempt": attempt, "nonce": nonce, "cause": cause}),
@@ -1760,7 +1818,17 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 if crate::managed::enabled(l.records()) {
                     // Reserve the token here, but only the managed launcher
                     // owns/spawns the implementation attempt and its cost.
-                    break;
+                    // A fan-out reserves every branch's attempt in one pass.
+                    if fold(l.records()).fanning_out() {
+                        continue;
+                    }
+                    // In a graph with a fan_out the managed workers are the
+                    // slices: a run-scope agent_step (`orchestrate@1`'s
+                    // survey) is the host session's attempt, carried and
+                    // costed like any host attempt (orchestrate-mode §2).
+                    if !crate::managed::parallel(l.records()) {
+                        break;
+                    }
                 }
                 carry_owner(root, run, previous, attempt, &nonce);
                 l.push(rec(
@@ -1776,8 +1844,8 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 attempt,
                 ..
             } => {
-                let n = attempt.as_ref().map(|a| a.1);
-                out.render = emit_render(l, dir, root, run, &invocation, n)?;
+                let at = attempt.as_ref().map(|(t, n)| (t.as_str(), *n));
+                out.render = emit_render(l, dir, root, run, &invocation, at)?;
                 // The recorded render may overflow the budget: decide again
                 // once, then stop.
                 if fold(l.records()).decide() != Decision::Render {
@@ -1807,6 +1875,7 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 invocation,
                 sha,
                 adopted,
+                disposition,
             } => {
                 for (seq, sha) in adopted {
                     if adopted_in_open_tail(l.records(), &invocation, seq, &sha) {
@@ -1820,6 +1889,18 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     ))?;
                 }
                 confirm_host_calls(l, root, true)?;
+                if disposition == af_core::graph::Disposition::Report {
+                    // A report is not a code change (proposal figure-out-graph
+                    // §3.3): no push, no PR and no leader fast-forward — the
+                    // leader is never even looked at; the run is DONE.
+                    l.push(rec(
+                        "run.done",
+                        json!({"sha": sha, "disposition": "report"}),
+                        None,
+                        None,
+                    ))?;
+                    break;
+                }
                 // §7.4 `leader_ff: on_done` — under this lock, before the
                 // terminal record (a record after `run.done` would un-end it).
                 let ff = crate::leader_ff::attempt(l.records(), root, run, &sha);
