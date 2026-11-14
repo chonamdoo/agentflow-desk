@@ -43,8 +43,8 @@ use crate::graph::{self, BLOCKED, Class, Expanded, Kind};
 use crate::ledger::{Read, ReadError, Record, read};
 use crate::policy::{Limits, Policy};
 use crate::record::{
-    AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, ObservedFrom, Payload,
-    ReviewVerdict, Seq, SpecCheckResult, SpecItem, UnknownReason, VerifierKind, VerifyResult,
+    AttemptCause, BundlePinned, CostKind, CostStatus, DeltaKind, Payload, ReviewVerdict, Seq,
+    SpecCheckResult, SpecItem, UnknownReason, VerifierKind, VerifyResult,
 };
 use crate::stacks::affected;
 use crate::taxonomy::{PlanRejectedReason, ProviderCategory, ProviderKind, WorkerExitCause};
@@ -3627,7 +3627,7 @@ impl State {
             let category = self.records.iter().find_map(|e| match &e.payload {
                 Payload::ProviderError(p)
                     if p.kind == ProviderKind::Worker
-                        && p.observed_from != ObservedFrom::ApiRetry
+                        && p.provider_reported()
                         && e.task.as_ref() == Some(task)
                         && e.attempt == Some(attempt) =>
                 {

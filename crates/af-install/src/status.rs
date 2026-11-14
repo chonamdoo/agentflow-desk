@@ -344,20 +344,19 @@ fn recovery(
         None => Value::Null,
         Some((class, exits)) => {
             let mut out = json!({"class": class, "exits": exits});
-            if af_core::recovery::managed_unknown(records.unwrap_or(&[])) {
+            let records = records.unwrap_or(&[]);
+            let unproven = af_core::recovery::managed_unknown_unproven(records);
+            let provider = af_core::recovery::provider_closed(records);
+            if unproven || provider {
                 out["state"] = json!("managed_unknown");
-                out["detail"] = if af_core::next::fold(records.unwrap_or(&[]))
-                    .provider_closed()
-                    .is_empty()
-                {
-                    json!(
-                        "managed stop authority is unproven or the bounded generation is exhausted; abort preserves generation and owner; abort is not stop or cleanup proof"
-                    )
-                } else {
-                    json!(
-                        "a branch worker's provider error closed its generation as unknown (its stop is proven; no automatic provider retry of a worker exists); abort preserves generation and owner"
-                    )
-                };
+                let unproven_text = "managed stop authority is unproven or the bounded generation is exhausted; abort preserves generation and owner; abort is not stop or cleanup proof";
+                let provider_text = "a branch worker's provider error closed its generation as unknown (that stop is proven; no automatic provider retry of a worker exists)";
+                out["detail"] = json!(match (unproven, provider) {
+                    (true, true) => format!("{provider_text}; also {unproven_text}"),
+                    (false, true) =>
+                        format!("{provider_text}; abort preserves generation and owner"),
+                    _ => unproven_text.to_owned(),
+                });
             }
             if *decision == af_core::Decision::Blocked(af_core::Blocked::LedgerCorrupt) {
                 out["state"] = json!("ledger_corrupt");

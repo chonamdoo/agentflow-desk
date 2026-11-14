@@ -1531,39 +1531,40 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
         .iter()
         .filter(mine)
         .filter_map(|r| match &r.payload {
-            // An `api_retry` is the CLI's own retry of a call that went on
-            // to succeed (or to fail with a result of its own): it does not
-            // say what ended the worker.
+            // Only what the provider itself reported ended the worker: an
+            // `api_retry` is the CLI's own retry of a call that went on, and
+            // an `exit_code` observation is a worker that started to answer
+            // and died — a crash (`provider_reported`).
             Payload::ProviderError(p)
-                if p.kind == af_core::taxonomy::ProviderKind::Worker
-                    && p.observed_from != af_core::record::ObservedFrom::ApiRetry =>
+                if p.kind == af_core::taxonomy::ProviderKind::Worker && p.provider_reported() =>
             {
                 Some(p.category)
             }
             _ => None,
         })
         .collect();
+    let name = |category: af_core::taxonomy::ProviderCategory| {
+        serde_json::to_value(category)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
     if !errors.is_empty() {
-        use af_core::taxonomy::ProviderCategory as Category;
-        if let Some(cause) = errors.iter().find_map(|c| match c {
-            Category::ContextLimit => Some("context_limit"),
-            Category::MaxOutputTokens => Some("max_output_tokens"),
-            Category::InvalidOutput => Some("invalid_output"),
-            _ => None,
-        }) {
+        if let Some(cause) = errors
+            .iter()
+            .find(|c| c.consumes_attempt())
+            .map(|c| name(*c))
+        {
             return Err(branch_failed(
                 cx,
                 &lock,
                 task,
                 n,
-                cause,
+                &cause,
                 &format!("worker reported a provider error ({cause})"),
             ));
         }
-        let category = serde_json::to_value(errors[0])
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default();
+        let category = name(errors[0]);
         return Err(cx
             .append(
                 &lock,

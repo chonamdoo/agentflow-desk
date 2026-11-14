@@ -25,6 +25,8 @@ import json
 import subprocess
 from pathlib import Path
 
+import pytest
+
 import install_helpers as ih
 import start_helpers as sh
 import verify_helpers as vh
@@ -70,8 +72,11 @@ def run_branch(rp, body, task: str) -> int:
 
 
 def run_both(rp, body) -> None:
-    """Both first branches launched together (a branch that is Unknown holds every later launch)."""
-    first, second = launch(rp, body, "t1"), launch(rp, body, "t2")
+    """Both first branches launched, the healthy one first and observed started (a branch that is Unknown holds
+    every later launch, so two Popen calls in a row would race the healthy branch's launch)."""
+    second = launch(rp, body, "t2")
+    tp.wait(lambda: tp.of_task(rp, body, "worker.started", "t2"))
+    first = launch(rp, body, "t1")
     tp.done_with(first)
     assert tp.done_with(second)[0] == 0
 
@@ -219,7 +224,53 @@ finish()
     assert not tp.of_task(rp, body, "task.unknown", "t1") and not tp.of_task(rp, body, "task.failed", "t1")
 
 
-def test_a_worker_that_retried_an_api_call_and_then_crashed_is_a_crash_not_a_provider_error(af_bin: Path, tmp_path: Path):
+ASSISTANT = '''
+def assistant():
+    print(json.dumps({"type": "assistant", "message": {"role": "assistant", "content": []}}), flush=True)
+'''
+
+
+def test_a_worker_that_started_to_answer_and_died_without_a_result_is_a_crash_that_retries(af_bin: Path, tmp_path: Path):
+    """The adapter's `response_incomplete` guess (observed from the exit code, §5 rule (iv)) is not something the
+    provider reported: the branch is a counted crash that retries, not an abort-only provider error."""
+    worker = ASSISTANT + '''
+if TASK == "t1" and ATTEMPT == 1:
+    assistant()
+    raise SystemExit(1)
+own()
+finish()
+'''
+    rp, body = setup(af_bin, tmp_path, worker)
+    run_both(rp, body)
+    errors = tp.of_task(rp, body, "provider.error", "t1")
+    assert [(e["payload"]["category"], e["payload"]["observed_from"]) for e in errors] == [("response_incomplete", "exit_code")]
+    assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": "crash"})]
+    assert not tp.of_task(rp, body, "task.unknown", "t1")
+    resumed = sh.cont(rp, body["run"])
+    assert tp.decision(resumed) == {"decision": "spawn"}, resumed.stdout
+    reserved = [(r["payload"]["attempt"], r["payload"]["cause"]) for r in tp.of_task(rp, body, "attempt.reserved", "t1")]
+    assert reserved == [(1, "initial"), (2, "retry")]
+
+
+def test_an_api_retry_and_then_a_death_without_a_result_is_a_crash(af_bin: Path, tmp_path: Path):
+    worker = API_RETRY + ASSISTANT + '''
+if TASK == "t1" and ATTEMPT == 1:
+    api_retry("overloaded")
+    assistant()
+    raise SystemExit(1)
+own()
+finish()
+'''
+    rp, body = setup(af_bin, tmp_path, worker)
+    run_both(rp, body)
+    observed = [e["payload"]["observed_from"] for e in tp.of_task(rp, body, "provider.error", "t1")]
+    assert observed == ["api_retry", "exit_code"], observed
+    assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": "crash"})]
+    assert not tp.of_task(rp, body, "task.unknown", "t1")
+
+
+def test_an_api_retry_alone_and_then_a_plain_exit_1_is_a_crash(af_bin: Path, tmp_path: Path):
+    """No assistant line: the adapter observes only the `api_retry`."""
     worker = API_RETRY + '''
 if TASK == "t1" and ATTEMPT == 1:
     api_retry("overloaded")
@@ -230,4 +281,34 @@ finish()
     rp, body = setup(af_bin, tmp_path, worker)
     run_both(rp, body)
     assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": "crash"})]
+    assert not tp.of_task(rp, body, "task.unknown", "t1")
+
+
+def test_an_api_retry_then_a_terminal_provider_error_with_exit_0_closes_the_branch_unknown(af_bin: Path, tmp_path: Path):
+    """The result the provider reported decides, not the earlier retry: `rate_limit` closes the branch even though the
+    worker exited 0 with a valid handoff."""
+    worker = API_RETRY + '''
+if TASK == "t1" and ATTEMPT == 1:
+    own()
+    finish()
+    api_retry("overloaded")
+    error("rate_limit")
+    raise SystemExit(0)
+own()
+finish()
+'''
+    rp, body = setup(af_bin, tmp_path, worker)
+    run_both(rp, body)
+    assert [e["payload"]["observed_from"] for e in tp.of_task(rp, body, "provider.error", "t1")] == ["api_retry", "result"]
+    assert causes(rp, body, "task.unknown", "t1") == [(1, {"reason": "provider_error"})]
+    assert not tp.of_task(rp, body, "task.published", "t1")
+    resumed = sh.cont(rp, body["run"])
+    assert "provider error (rate_limit)" in resumed.stdout, resumed.stdout
+
+
+@pytest.mark.parametrize("category", ["context_limit", "max_output_tokens", "invalid_output"])
+def test_every_consuming_category_fails_the_branch_with_its_own_cause(af_bin: Path, tmp_path: Path, category: str):
+    rp, body = setup(af_bin, tmp_path, fail_t1_once(category))
+    run_both(rp, body)
+    assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": category})]
     assert not tp.of_task(rp, body, "task.unknown", "t1")

@@ -372,6 +372,8 @@ pub(crate) fn decision_own_detail(
         (Blocked::UnknownUnresolved, _) => {
             let state = af_core::next::fold(records);
             let closed = state.provider_closed();
+            let deferred = state.deferred_rotations();
+            let mut parts: Vec<String> = Vec::new();
             if !closed.is_empty() {
                 let words: Vec<String> = closed
                     .iter()
@@ -385,28 +387,29 @@ pub(crate) fn decision_own_detail(
                         )
                     })
                     .collect();
-                return Some(format!(
-                    "{} — nothing is published or retried for it (an automatic provider retry of a worker is not built): \
-                     abort the run",
+                parts.push(format!(
+                    "{} — nothing is published or retried for it (an automatic provider retry of a worker is not built): abort the run",
                     words.join("; ")
                 ));
             }
-            let deferred = state.deferred_rotations();
-            if deferred.is_empty() {
+            if !deferred.is_empty() {
+                let waits: Vec<String> = deferred
+                    .iter()
+                    .map(|(task, n)| {
+                        format!("branch {task}: its new attempt waits until attempt {n} has stopped")
+                    })
+                    .collect();
+                parts.push(format!(
+                    "{} — that worker was launched before the run's last revision and still runs \
+                     (INV-4: one running attempt per task); once its supervisor records the stop, \
+                     `af continue --worktree {ws}` reserves the new attempt",
+                    waits.join("; ")
+                ));
+            }
+            if parts.is_empty() {
                 return None;
             }
-            let waits: Vec<String> = deferred
-                .iter()
-                .map(|(task, n)| {
-                    format!("branch {task}: its new attempt waits until attempt {n} has stopped")
-                })
-                .collect();
-            format!(
-                "{} — that worker was launched before the run's last revision and still runs \
-                 (INV-4: one running attempt per task); once its supervisor records the stop, \
-                 `af continue --worktree {ws}` reserves the new attempt",
-                waits.join("; ")
-            )
+            parts.join("; also ")
         }
         _ => return None,
     })

@@ -1851,6 +1851,21 @@ pub struct ProviderError {
     pub observed_at: String,
 }
 
+impl ProviderError {
+    /// Whether the provider itself reported this as what ended the call
+    /// (proposal parallel-fanout §10.5): an error result, a transcript API
+    /// error or a Codex outage line. An `api_retry` is the CLI's own retry of a
+    /// call that went on, and `exit_code` is the adapter's guess from a worker
+    /// that started to answer and died (§5 rule (iv)) — a crash, not a
+    /// provider report.
+    pub fn provider_reported(&self) -> bool {
+        !matches!(
+            self.observed_from,
+            ObservedFrom::ApiRetry | ObservedFrom::ExitCode
+        )
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ObservedFrom {

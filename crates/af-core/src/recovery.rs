@@ -140,6 +140,19 @@ pub fn classify(blocked: &Blocked, acks_left: bool) -> (Class, &'static [Exit]) 
 /// The bounded managed CLI never recovers missing stop authority from PID
 /// liveness. Safe persisted stop receipts can be collected by `continue`.
 pub fn managed_unknown(records: &[Record]) -> bool {
+    managed_unknown_unproven(records) || provider_closed(records)
+}
+
+/// Whether a fan_out branch's latest generation was closed Unknown by a
+/// worker's non-consuming provider error (proposal parallel-fanout §10.5):
+/// its stop is proven, but nothing can launch that branch again.
+pub fn provider_closed(records: &[Record]) -> bool {
+    !crate::next::fold(records).provider_closed().is_empty()
+}
+
+/// [`managed_unknown`] without the provider-closed branches: a generation
+/// whose stop authority is unproven (or the bounded generation is exhausted).
+pub fn managed_unknown_unproven(records: &[Record]) -> bool {
     use crate::record::Payload;
     // A fan-out (proposal parallel-fanout §3.7): each branch generation is
     // judged alone — one launched without a quiescent stop receipt of its
@@ -152,7 +165,6 @@ pub fn managed_unknown(records: &[Record]) -> bool {
             .any(|n| n.kind == crate::graph::Kind::FanOut)
     });
     if fans_out {
-        let provider_closed = crate::next::fold(records).provider_closed();
         return records.iter().any(|r| {
             let Payload::ManagedAllocated(a) = &r.payload else {
                 return false;
@@ -175,13 +187,7 @@ pub fn managed_unknown(records: &[Record]) -> bool {
                 matches!(&s.payload, Payload::AttemptCancelled(c)
                     if Some(c.task.as_str()) == r.task.as_deref() && c.attempt == a.attempt)
             });
-            // A generation closed by a worker's non-consuming provider error
-            // (proposal parallel-fanout §10.5) stays Unknown while it is the
-            // task's latest attempt: no launch of that branch is left.
-            let provider_unknown = provider_closed
-                .iter()
-                .any(|(task, attempt, _)| Some(task) == r.task.as_ref() && *attempt == a.attempt);
-            (!resolved && (!quiescent || cancelled)) || provider_unknown
+            !resolved && (!quiescent || cancelled)
         });
     }
     let pending = records
@@ -222,7 +228,11 @@ pub fn of_decision(records: &[Record], decision: &Decision) -> Option<(Class, Ve
     let Decision::Blocked(blocked) = decision else {
         return None;
     };
-    if *blocked == Blocked::UnknownUnresolved && managed_unknown(records) {
+    // Whatever blocks the run first, a branch a worker's provider error closed
+    // Unknown keeps the run from ever finishing: abort is the one exit.
+    if (*blocked == Blocked::UnknownUnresolved && managed_unknown_unproven(records))
+        || provider_closed(records)
+    {
         return Some((Class::AbortOnly, alloc::vec![Exit::Abort]));
     }
     let acks_left =

@@ -98,6 +98,8 @@ struct World {
     /// The SPEC rev of the artifact each integration sha holds.
     content: BTreeMap<String, u64>,
     path: Vec<Ev>,
+    /// A task the next plan leaves out (a test of a plan that drops a branch).
+    dropped: Option<&'static str>,
 }
 
 fn controller() -> crate::record::Actor {
@@ -159,6 +161,7 @@ impl World {
             used: BTreeSet::new(),
             content: BTreeMap::new(),
             path: Vec::new(),
+            dropped: None,
         };
         w.content.insert("b0".into(), 0);
         w.content.insert("s1".into(), 1);
@@ -534,6 +537,7 @@ impl World {
         };
         let tasks: Vec<Value> = [("t1", "S1"), ("t2", "S2")]
             .iter()
+            .filter(|(task, _)| Some(*task) != self.dropped)
             .map(|(task, id)| {
                 let digest = format!("{task}:{}", text(id));
                 let unchanged = previous.as_ref().and_then(|p| {
@@ -1290,6 +1294,82 @@ mod provider_errors {
             recovery_class(&w),
             Some(crate::recovery::Class::AbortOnly),
             "the new attempt is a launch to come"
+        );
+    }
+
+    #[test]
+    fn a_branch_a_revision_leaves_out_of_the_plan_is_no_longer_closed_unknown() {
+        // t2 still runs, so the revision's fan_out is entered while t1 has no instance in it.
+        let mut w = World::start();
+        w.dropped = Some("t1");
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        assert!(!w.state.provider_closed().is_empty());
+        assert!(recovery::provider_closed(w.rows()));
+        // A confirmed SPEC revision whose plan no longer has t1.
+        w.act(Ev::Edit);
+        w.act(Ev::Confirm);
+        w.act(Ev::SpecRecord);
+        w.act(Ev::SpecMove);
+        assert!(
+            w.plans()
+                .last()
+                .is_some_and(|(_, p)| p.tasks.iter().all(|t| t.task_id != "t1")),
+            "the revision's plan dropped t1"
+        );
+        assert!(w.state.provider_closed().is_empty());
+        assert!(!recovery::provider_closed(w.rows()));
+    }
+
+    #[test]
+    fn whatever_blocks_the_run_a_closed_branch_makes_its_recovery_abort_only() {
+        let mut w = world_with_t2_published();
+        error(&mut w, "t1", 1, "overloaded");
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        // A different, resume-closed block comes first (a gate that is not there, as the fan-out picks it).
+        let other = Decision::Blocked(Blocked::GateUnavailable);
+        assert_eq!(
+            recovery::of_decision(w.rows(), &other).map(|(class, _)| class),
+            Some(crate::recovery::Class::AbortOnly)
+        );
+        assert!(recovery::managed_unknown(w.rows()));
+        assert!(!recovery::managed_unknown_unproven(w.rows()));
+    }
+
+    #[test]
+    fn an_exit_code_observation_is_a_crash_not_a_provider_report() {
+        let mut w = world_with_t2_published();
+        w.push(
+            "provider.error",
+            json!({"call_id": "call-t1-1", "kind": "worker", "category": "response_incomplete",
+                   "retry_after_s": null, "request_id": null, "observed_from": "exit_code",
+                   "observed_at": "2026-11-14T00:00:00Z"}),
+            Some("t1"),
+            Some(1),
+        );
+        stop_exit_1(&mut w, "t1", 1);
+        w.push(
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            Some("t1"),
+            Some(1),
+        );
+        // No provider report names this closure: the category falls back to `unknown`.
+        assert_eq!(
+            w.state.provider_closed(),
+            vec![("t1".to_owned(), 1, ProviderCategory::Unknown)]
         );
     }
 
