@@ -3836,6 +3836,50 @@ mod tests {
         }
     }
 
+    fn worker_error(call_id: &str) -> Map<String, Value> {
+        let mut r = rec(
+            "provider.error",
+            json!({"call_id": call_id, "kind": "worker", "category": "rate_limit",
+                   "observed_from": "result", "observed_at": "t"}),
+        );
+        r.insert("task".into(), json!("t1"));
+        r.insert("attempt".into(), json!(1));
+        r
+    }
+
+    fn worker_exited(cause: &str) -> Map<String, Value> {
+        let mut r = rec(
+            "worker.exited",
+            json!({"exit_code": 0, "cause": cause, "compactions": 0,
+                   "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}),
+        );
+        r.insert("task".into(), json!("t1"));
+        r.insert("attempt".into(), json!(1));
+        r
+    }
+
+    #[test]
+    fn only_a_completed_worker_exit_resets_the_provider_error_counter() {
+        // `completed` is a success observation of the failed call's slot
+        // (§4.2, G-P1); any other cause — `unknown` is what a worker the time
+        // limit stopped records even after exit 0 — leaves the error standing.
+        let unavailable = |extra: Vec<Map<String, Value>>| {
+            matches!(
+                blocked(&ledger(extra)),
+                Some(Blocked::ProviderUnavailable { .. })
+            )
+        };
+        assert!(unavailable(vec![worker_error("c1")]));
+        assert!(unavailable(vec![
+            worker_error("c1"),
+            worker_exited("unknown")
+        ]));
+        assert!(!unavailable(vec![
+            worker_error("c1"),
+            worker_exited("completed")
+        ]));
+    }
+
     fn tf_tree(sha: &str) -> Map<String, Value> {
         rec(
             "evidence.tree",

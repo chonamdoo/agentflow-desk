@@ -959,7 +959,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         cx.append(&lock, "provider.error", error, &task, n)?;
     }
     cx.append(&lock, "cost.call", call, &task, n)?;
-    cx.append(&lock, "worker.exited", json!({"exit_code": outcome.exit_code, "cause": if outcome.interrupted { "cancelled" } else if outcome.exit_code == Some(0) { "completed" } else { "unknown" }, "compactions": 0, "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}), &task, n)?;
+    cx.append(&lock, "worker.exited", json!({"exit_code": outcome.exit_code, "cause": worker_exit_cause(outcome.interrupted, outcome.exit_code, outcome.timed_out), "compactions": 0, "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}), &task, n)?;
     pause("stopped");
     drop(lock);
     lifecycle::observe_for_managed(&cx.run)?;
@@ -1366,9 +1366,28 @@ fn not_publishable<'a>(
         .collect()
 }
 
+/// The `worker.exited.cause` of a stop. `completed` is a success observation
+/// (it resets the provider-error counter), so a worker the time limit stopped
+/// is not `completed` even when it then exited 0. The classification of G-P3
+/// (`observed.exited.cause`, computed above from the provider output) is not
+/// used here yet (docs/design/proposals/orchestrate-mode.md §8).
+fn worker_exit_cause(interrupted: bool, exit_code: Option<i32>, timed_out: bool) -> &'static str {
+    if interrupted {
+        "cancelled"
+    } else if exit_code == Some(0) && !timed_out {
+        "completed"
+    } else {
+        "unknown"
+    }
+}
+
 /// The `task.failed.cause` of a branch worker's stop that is not a clean
 /// exit 0. Only call it for such a stop.
 fn stop_cause(stopped: &af_core::record::ManagedStopped) -> &'static str {
+    debug_assert!(
+        stopped.timed_out || stopped.signal.is_some() || stopped.exit_code != Some(0),
+        "stop_cause is for a stop that is not a clean exit 0"
+    );
     // The time limit first: the supervisor sends SIGTERM (then SIGKILL) when
     // it expires, so a timed-out worker usually carries a signal as well.
     if stopped.timed_out {
@@ -2433,7 +2452,7 @@ pub fn run(opts: &Options) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{not_publishable, stop_cause};
+    use super::{not_publishable, stop_cause, worker_exit_cause};
     use af_core::record::ManagedStopped;
 
     fn stopped(exit_code: Option<i32>, signal: Option<i32>, timed_out: bool) -> ManagedStopped {
@@ -2462,6 +2481,19 @@ mod tests {
         // A worker that handled SIGTERM and exited on its own after the limit.
         assert_eq!(stop_cause(&stopped(Some(0), None, true)), "timeout");
         assert_eq!(stop_cause(&stopped(Some(3), None, true)), "timeout");
+    }
+
+    #[test]
+    fn a_worker_stopped_by_the_time_limit_never_completed_even_if_it_then_exited_zero() {
+        // A worker that handled the supervisor's SIGTERM and exited 0 after the
+        // limit did not finish its work: `completed` is a success observation
+        // (it resets the provider-error counter), so it must not be recorded.
+        assert_eq!(worker_exit_cause(false, Some(0), true), "unknown");
+        assert_eq!(worker_exit_cause(false, Some(0), false), "completed");
+        assert_eq!(worker_exit_cause(false, Some(1), false), "unknown");
+        assert_eq!(worker_exit_cause(false, None, true), "unknown");
+        assert_eq!(worker_exit_cause(true, Some(0), false), "cancelled");
+        assert_eq!(worker_exit_cause(true, None, true), "cancelled");
     }
 
     #[test]
