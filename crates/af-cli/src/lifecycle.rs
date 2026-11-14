@@ -565,6 +565,17 @@ fn rework_hint(records: &[Record], appended: &[u64], ws: Option<&str>) -> Option
     ))
 }
 
+/// §33.14: a verify of another process is still running — say so in
+/// `status_json` (`reason`, `detail`); nothing else changes.
+fn mark_verify_running(status: &mut Value, records: &[Record], run: &str, decision: &Decision) {
+    if let Some(note) =
+        crate::verify::running_note(records, run, decision, status["next_command"].as_str())
+    {
+        status["reason"] = json!("verify_running");
+        status["detail"] = json!(note);
+    }
+}
+
 /// §35 8: the stderr lines of the decision channel — display only.
 fn decision_hints(
     records: &[Record],
@@ -1777,7 +1788,8 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         let token = (principal == Principal::Human)
             .then(|| token_of(&dir, &run, &records))
             .flatten();
-        let status = project::status_json(&run, name, &records, &decision, token.as_deref());
+        let mut status = project::status_json(&run, name, &records, &decision, token.as_deref());
+        mark_verify_running(&mut status, &records, &run, &decision);
         out.push_str(&project::v1_lines(&status));
         if binding == "unbound" {
             // §33.8 (2): a session left unbound (no hook, or a wrapped call)
@@ -2449,7 +2461,8 @@ pub fn status_cmd(opts: &StatusOpts) -> Outcome {
             let token = (principal == Principal::Human)
                 .then(|| token_of(&dir, run, records))
                 .flatten();
-            let status = project::status_json(run, name, records, &decision, token.as_deref());
+            let mut status = project::status_json(run, name, records, &decision, token.as_deref());
+            mark_verify_running(&mut status, records, run, &decision);
             tail = project::v1_lines(&status);
         }
         if let Some(rows) = report["runs"].as_array_mut()
