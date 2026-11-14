@@ -1366,8 +1366,6 @@ fn not_publishable<'a>(
         .collect()
 }
 
-/// A known branch failure after a proven stop (`task.failed{cause}`): the
-/// generation is preserved, nothing is published, the instance retries.
 /// The `task.failed.cause` of a branch worker's stop that is not a clean
 /// exit 0. Only call it for such a stop.
 fn stop_cause(stopped: &af_core::record::ManagedStopped) -> &'static str {
@@ -1382,6 +1380,8 @@ fn stop_cause(stopped: &af_core::record::ManagedStopped) -> &'static str {
     }
 }
 
+/// A known branch failure after a proven stop (`task.failed{cause}`): the
+/// generation is preserved, nothing is published, the instance retries.
 fn branch_failed(
     cx: &Context,
     lock: &RunLock,
@@ -2455,7 +2455,7 @@ mod tests {
     #[test]
     fn a_timed_out_worker_is_a_timeout_even_though_the_supervisor_ended_it_with_a_signal() {
         // The supervisor sets `timed_out` and sends SIGTERM (then SIGKILL after
-        // the grace), so a timed-out worker always carries a signal too: the
+        // the grace), so a timed-out worker usually carries a signal too: the
         // limit is the cause, the signal is how it ended.
         assert_eq!(stop_cause(&stopped(None, Some(15), true)), "timeout");
         assert_eq!(stop_cause(&stopped(None, Some(9), true)), "timeout");
