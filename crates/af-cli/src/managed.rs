@@ -920,7 +920,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         return Err(unknown());
     }
     let quiescent = outcome.quiescent && !outcome.unreaped && namespace()? == ns;
-    cx.append(&lock, "managed.stopped", json!({"generation": generation, "invocation": inv, "attempt": n, "quiescent": quiescent, "exit_code": outcome.exit_code, "signal": outcome.signal, "interrupted": outcome.interrupted, "timed_out": outcome.timed_out, "escaped": outcome.escaped, "output_truncated": outcome.output_truncated, "spawn_errno": outcome.spawn_errno}), &task, n)?;
+    let stopped = json!({"generation": generation, "invocation": inv, "attempt": n, "quiescent": quiescent, "exit_code": outcome.exit_code, "signal": outcome.signal, "interrupted": outcome.interrupted, "timed_out": outcome.timed_out, "escaped": outcome.escaped, "output_truncated": outcome.output_truncated, "spawn_errno": outcome.spawn_errno});
     let usage = (provider == "claude")
         .then(|| af_review::usage::claude_json(&outcome.stdout))
         .flatten();
@@ -951,15 +951,28 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         af_host::Host::Codex
     };
     let observed = af_host::collect::collect(host, &outcome.stdout, end);
+    // Everything the stop receipt needs is computed above; the errors come
+    // from `outcome.stdout` before any append. Appends run under the one held
+    // run lock, each durable before the next (`append_locked` replaces the
+    // ledger file), so a crash leaves a record-boundary prefix of this order:
+    // provider.error* -> cost.call -> worker.exited -> managed.stopped.
+    // The stop receipt is last, the commit marker: a prefix without it is an
+    // unproven stop (Unknown, never a false candidate); with it, the
+    // generation's errors, cost and exit are all already on the ledger.
+    let mut errors = Vec::new();
     for error in &observed.provider_errors {
         let mut error = serde_json::to_value(error).map_err(io_fail)?;
         error["call_id"] = call["call_id"].clone();
         error["kind"] = json!("worker");
         error["observed_at"] = json!(crate::now_rfc3339());
+        errors.push(error);
+    }
+    for error in errors {
         cx.append(&lock, "provider.error", error, &task, n)?;
     }
     cx.append(&lock, "cost.call", call, &task, n)?;
     cx.append(&lock, "worker.exited", json!({"exit_code": outcome.exit_code, "cause": worker_exit_cause(outcome.interrupted, outcome.exit_code), "compactions": 0, "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}), &task, n)?;
+    cx.append(&lock, "managed.stopped", stopped, &task, n)?;
     pause("stopped");
     drop(lock);
     lifecycle::observe_for_managed(&cx.run)?;

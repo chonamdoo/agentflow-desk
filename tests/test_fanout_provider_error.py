@@ -160,88 +160,6 @@ def test_a_non_consuming_error_with_exit_0_and_a_valid_handoff_is_never_a_candid
     assert not tp.of_task(rp, body, "task.published", "t1")
 
 
-class KnownGapFalseCandidate(AssertionError):
-    """Raised only by the known-gap guard's final check, so its `xfail(raises=…)` never hides a broken precondition."""
-
-
-def expect_followup(result: subprocess.CompletedProcess[str], what: str, *, results: tuple[str, ...] = ()) -> None:
-    """A follow-up CLI call of the known-gap guard answered as intended (a plain AssertionError otherwise, never
-    `KnownGapFalseCandidate`, so a broken CLI call fails the strict xfail instead of hiding inside it). Messages carry
-    only the exit code, the key count and fixed-key booleans, never output text or key names (it may carry ledger payloads)."""
-    first = result.stdout.splitlines()[0] if result.stdout else ""
-    try:
-        report = json.loads(first)
-    except ValueError:
-        report = None
-    if not isinstance(report, dict):
-        raise AssertionError(f"{what}: exit {result.returncode}, the first output line is not a JSON report")
-    if "error" in report or result.returncode not in (0, 2):
-        raise AssertionError(
-            f"{what}: exit {result.returncode}, {len(report)} keys; has_error={'error' in report}, "
-            f"has_decision={isinstance(report.get('decision'), dict)}, has_result={'result' in report}")
-    # `continue` here ends blocked (exit 2, no reviewer in the fixture) with a decision; `--collect` answers `result`.
-    if results:
-        if report.get("result") not in results or result.returncode != 0:
-            got = report.get("result")
-            raise AssertionError(f"{what}: exit {result.returncode}, result is {type(got).__name__}, one of the expected values: {got in results}")
-    elif not isinstance(report.get("decision"), dict):
-        raise AssertionError(f"{what}: exit {result.returncode}, no decision in the report ({len(report)} keys; has_decision={isinstance(report.get('decision'), dict)}, has_result={'result' in report}, has_error={'error' in report})")
-
-
-@pytest.mark.xfail(strict=True, raises=KnownGapFalseCandidate, reason="§10.5 남은 틈: managed.stopped 뒤 supervisor crash → 오류 worker 산출물이 후보·통합됨 (harness PREREG d)")
-def test_a_supervisor_that_dies_after_the_stop_receipt_leaves_no_false_candidate_known_gap(af_bin: Path, tmp_path: Path):
-    """Pre-registered RED guard (`crates/af-core/src/next/HARNESS-PREREG.md` §4; proposal §10.5 "남은 틈").
-
-    The supervisor appends `managed.stopped`, then each `provider.error`, then `cost.call`, then `worker.exited` as
-    separate appends. If it dies right after `managed.stopped` (the `AF_TEST_KILL_AFTER=managed.stopped` seam, given
-    to t1's supervisor only), only the quiescent stop receipt is left. `collect_branch` then sees no provider error
-    and, the worker having exited 0 with a valid handoff, publishes a candidate: a false candidate for a worker that
-    reported a provider error. The rule "a worker that reported a provider error is never a candidate" holds only
-    when that record exists. This asserts the CORRECT behaviour and is expected to fail on current code."""
-    rp, body = setup(af_bin, tmp_path, fail_t1_once("overloaded", tail="raise SystemExit(0)"))
-    second = launch(rp, body, "t2")
-    tp.wait(lambda: tp.of_task(rp, body, "worker.started", "t2"))
-    first = launch(rp, body, "t1", {"AF_TEST_KILL_AFTER": "managed.stopped"})
-    code, _, _ = tp.done_with(first)
-    second_code = tp.done_with(second)[0]
-    # No bare `assert` over records or CLI output below: pytest's assertion rewriting would print the evaluated
-    # expressions (payloads, stdout). Messages carry only counts, kinds, seq, attempt and exit codes.
-    if second_code != 0:
-        raise AssertionError(f"t2's supervisor exit {second_code}")
-    if code != -signal.SIGKILL:
-        raise AssertionError(f"t1's supervisor must die at the seam, exit {code}")
-    stopped = [r["payload"] for r in tp.of_task(rp, body, "managed.stopped", "t1")]
-    stop_ok = len(stopped) == 1 and bool(stopped[0]["quiescent"]) and stopped[0].get("exit_code") == 0
-    if not stop_ok:
-        raise AssertionError(
-            f"precondition: t1 has {len(stopped)} managed.stopped, first quiescent={bool(stopped[0]['quiescent']) if stopped else None}, "
-            f"exit_code_zero={stopped[0].get('exit_code') == 0 if stopped else None}")
-    # A fix that writes provider.error before managed.stopped trips this precondition by design; the message names the seam.
-    n_error = len(tp.of_task(rp, body, "provider.error", "t1"))
-    if n_error:
-        raise AssertionError(f"precondition: the seam (after managed.stopped) hit after provider.error ({n_error} records)")
-    n_exited = len(tp.of_task(rp, body, "worker.exited", "t1"))
-    if n_exited:
-        raise AssertionError(f"precondition: the seam (after managed.stopped) hit after worker.exited ({n_exited} records)")
-    followups = []
-    for i in range(2):
-        followups.append((sh.cont(rp, body["run"]), f"continue #{i + 1}", ()))
-        followups.append((
-            sh.af(rp, "run-tasks", "--collect", "--run", body["run"], "--task", "t1"),
-            f"run-tasks --collect #{i + 1}", ("collected", "already_collected")))
-    followups.append((sh.cont(rp, body["run"]), "continue #3", ()))
-    ledger = [(r["seq"], r["type"], r.get("attempt")) for r in tp.records(rp, body) if r.get("task") == "t1"]
-    published = [r for r in tp.of_task(rp, body, "task.published", "t1") if r["attempt"] == 1]
-    if published:
-        # Only here do the follow-ups matter: an unexpected CLI error after the false publish must fail the strict
-        # xfail as an error, not hide inside the XFAIL. When nothing is published the test XPASSes (strict: the gap is fixed).
-        for result, what, results in followups:
-            expect_followup(result, what, results=results)
-        raise KnownGapFalseCandidate(
-            "a worker that reported a provider error (overloaded) became a candidate because the supervisor died after "
-            f"managed.stopped and before provider.error; t1 records after collection (seq, kind, attempt): {ledger}")
-
-
 def test_a_consuming_category_outranks_a_non_consuming_one_of_the_same_attempt(af_bin: Path, tmp_path: Path):
     worker = '''
 if TASK == "t1" and ATTEMPT == 1:
@@ -459,3 +377,162 @@ def test_a_single_managed_run_with_an_unproven_stop_beside_a_leader_drift_keeps_
         assert "stop authority is unproven" in row["recovery"]["detail"], row["recovery"]
     finally:
         os.kill(child, signal.SIGKILL)
+
+
+# --- managed-stop-order A' (docs/design/proposals/managed-stop-order.md §3 A', §7): the stop receipt is written LAST --------
+#
+# Order after the fix: provider.error* -> cost.call -> worker.exited -> managed.stopped (the commit marker). These
+# guards assert that CORRECT behaviour and fail on the old order (managed.stopped first). Messages carry only counts,
+# kinds, seq, attempt, exit codes and booleans: never ledger payloads, key names or paths (no bare `assert` over records).
+
+W1 = fail_t1_once("overloaded", tail="raise SystemExit(0)")
+W2 = '''
+if TASK == "t1" and ATTEMPT == 1:
+    own()
+    finish()
+    error("overloaded")
+    error("context_limit")
+    raise SystemExit(0)
+own()
+finish()
+'''
+WORKERS = {"W1": (W1, 1), "W2": (W2, 2)}
+
+
+def need(ok: bool, message: str) -> None:
+    if not ok:
+        raise AssertionError(message)
+
+
+def t1_attempt1(rp, body, kind: str) -> list[dict]:
+    return [r for r in tp.of_task(rp, body, kind, "t1") if r.get("attempt") == 1]
+
+
+def reap(process: subprocess.Popen | None) -> None:
+    """Kill the supervisor's whole process group if anything of it is still alive, then reap it (no-op once it exited)."""
+    if process is None:
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    try:
+        process.communicate(timeout=10)
+    except Exception:
+        process.kill()
+        process.wait()
+
+
+def die_at(af_bin: Path, tmp_path: Path, worker: str, seam: dict[str, str]):
+    """t2 runs healthy to its end first; t1's supervisor gets the kill seam and must die by SIGKILL at it."""
+    rp, body = setup(af_bin, tmp_path, worker)
+    first = second = None
+    try:
+        second = launch(rp, body, "t2")
+        tp.wait(lambda: tp.of_task(rp, body, "worker.started", "t2"))
+        first = launch(rp, body, "t1", seam)
+        code = tp.done_with(first)[0]
+        second_code = tp.done_with(second)[0]
+        need(second_code == 0, f"t2's supervisor exit {second_code}")
+        need(code == -signal.SIGKILL, f"t1's supervisor must die at the seam, exit {code}")
+    finally:
+        reap(first)
+        reap(second)
+    return rp, body
+
+
+def nothing_published(rp, body) -> None:
+    for kind in ("task.published", "task.evidenced"):
+        n = len(t1_attempt1(rp, body, kind))
+        need(n == 0, f"{n} {kind} records for t1 attempt 1")
+    n = len(tp.records(rp, body, "integration.merged"))
+    need(n == 0, f"{n} integration.merged records")
+
+
+def final_cost_call(rp, body) -> None:
+    n = len([r for r in t1_attempt1(rp, body, "cost.call") if r["payload"].get("status") != "incomplete"])
+    need(n == 1, f"{n} final (non-incomplete) cost.call records for t1 attempt 1, expected 1")
+
+
+def abort_only_unknown(rp, body) -> None:
+    # A `continue` first: `status` alone still shows t2's advance (same as test_parallel f2b).
+    sh.cont(rp, body["run"])
+    row = tp.status_row(rp, body)
+    need(row["decision"] == {"decision": "blocked", "reason": "unknown_unresolved"},
+         f"decision is unknown_unresolved: {row['decision'] == {'decision': 'blocked', 'reason': 'unknown_unresolved'}}")
+    need(row["recovery"]["class"] == "abort_only", f"recovery is abort_only: {row['recovery']['class'] == 'abort_only'}")
+    need(row["recovery"].get("state") == "managed_unknown", f"state is managed_unknown: {row['recovery'].get('state') == 'managed_unknown'}")
+
+
+def test_a_supervisor_that_dies_between_two_provider_errors_leaves_no_stop_receipt_and_publishes_nothing(af_bin: Path, tmp_path: Path):
+    rp, body = die_at(af_bin, tmp_path, W2, {"AF_TEST_KILL_AFTER": "provider.error"})
+    n_errors = len(t1_attempt1(rp, body, "provider.error"))
+    need(n_errors == 1, f"{n_errors} provider.error records for t1 attempt 1, expected 1 (the seam fires after the first)")
+    n_stop = len(t1_attempt1(rp, body, "managed.stopped"))
+    need(n_stop == 0, f"{n_stop} managed.stopped records for t1 attempt 1, expected 0 (the stop receipt is written last)")
+    nothing_published(rp, body)
+    abort_only_unknown(rp, body)
+
+
+@pytest.mark.parametrize("seam", [{"AF_TEST_KILL_AFTER": "worker.exited"}, {"AF_TEST_KILL_BEFORE": "managed.stopped"}],
+                         ids=["after_worker_exited", "before_managed_stopped"])
+@pytest.mark.parametrize("which", ["W1", "W2"])
+def test_a_supervisor_that_dies_with_everything_but_the_stop_receipt_written_leaves_no_stop(af_bin: Path, tmp_path: Path, which: str, seam: dict[str, str]):
+    worker, expected = WORKERS[which]
+    rp, body = die_at(af_bin, tmp_path, worker, seam)
+    n_errors = len(t1_attempt1(rp, body, "provider.error"))
+    need(n_errors == expected, f"{n_errors} provider.error records for t1 attempt 1, expected {expected} (all of the worker's errors)")
+    n_exited = len(t1_attempt1(rp, body, "worker.exited"))
+    need(n_exited == 1, f"{n_exited} worker.exited records for t1 attempt 1, expected 1")
+    n_stop = len(t1_attempt1(rp, body, "managed.stopped"))
+    need(n_stop == 0, f"{n_stop} managed.stopped records for t1 attempt 1, expected 0")
+    final_cost_call(rp, body)
+    nothing_published(rp, body)
+    abort_only_unknown(rp, body)
+
+
+@pytest.mark.parametrize("which", ["W1", "W2"])
+def test_a_supervisor_that_dies_right_after_the_stop_receipt_is_closed_by_continue_from_its_recorded_errors(af_bin: Path, tmp_path: Path, which: str):
+    worker, expected = WORKERS[which]
+    rp, body = die_at(af_bin, tmp_path, worker, {"AF_TEST_KILL_AFTER": "managed.stopped"})
+    n_errors = len(t1_attempt1(rp, body, "provider.error"))
+    need(n_errors == expected, f"precondition: {n_errors} provider.error records for t1 attempt 1, expected {expected} before any follow-up")
+    n_stop = len(t1_attempt1(rp, body, "managed.stopped"))
+    need(n_stop == 1, f"precondition: {n_stop} managed.stopped records for t1 attempt 1, expected 1")
+    final_cost_call(rp, body)
+    # What the run actually reaches once the stop receipt is closed from the recorded errors: W1's non-consuming error
+    # closes as task.unknown (blocked: unknown_unresolved, exit 2); W2's consuming error closes as task.failed (retry: spawn, exit 0).
+    want_rc, want_decision = (2, {"decision": "blocked", "reason": "unknown_unresolved"}) if which == "W1" else (0, {"decision": "spawn"})
+    for i in range(2):
+        result = sh.cont(rp, body["run"])
+        need(result.returncode == want_rc, f"continue #{i + 1}: exit {result.returncode}, expected {want_rc}")
+        first_line = result.stdout.splitlines()[0] if result.stdout else ""
+        try:
+            report = json.loads(first_line)
+        except ValueError:
+            report = None
+        need(isinstance(report, dict), f"continue #{i + 1}: first stdout line is a JSON object: False")
+        need("error" not in report, f"continue #{i + 1}: report carries an error: True")
+        need(report.get("decision") == want_decision, f"continue #{i + 1}: decision differs from the expected {want_decision}")
+        collected = sh.af(rp, "run-tasks", "--collect", "--run", body["run"], "--task", "t1")
+        need(collected.returncode == 0, f"run-tasks --collect #{i + 1}: exit {collected.returncode}, expected 0")
+        try:
+            got = json.loads(collected.stdout.splitlines()[0]).get("result")
+        except (ValueError, IndexError, AttributeError):
+            got = None
+        need(got == "already_collected", f"run-tasks --collect #{i + 1}: result is already_collected: False")
+    nothing_published(rp, body)
+    n_errors = len(t1_attempt1(rp, body, "provider.error"))
+    need(n_errors == expected, f"{n_errors} provider.error records after the follow-ups, expected {expected}")
+    closed = [r for r in tp.records(rp, body) if r.get("task") == "t1" and r.get("attempt") == 1 and r["type"] in ("task.unknown", "task.failed")]
+    if which == "W1":
+        need([r["type"] for r in closed] == ["task.unknown"], f"closing records for t1 attempt 1 (kinds): {[r['type'] for r in closed]}")
+        need(closed[0]["payload"] == {"reason": "provider_error"}, "task.unknown reason is provider_error: False")
+        need([r["attempt"] for r in tp.of_task(rp, body, "attempt.reserved", "t1")] == [1], "a non-consuming error reserves no new attempt")
+    else:
+        need([r["type"] for r in closed] == ["task.failed"], f"closing records for t1 attempt 1 (kinds): {[r['type'] for r in closed]}")
+        need(closed[0]["payload"] == {"cause": "context_limit"}, "task.failed cause is context_limit: False")
+        categories = [r["payload"].get("category") for r in t1_attempt1(rp, body, "provider.error")]
+        need(categories == ["overloaded", "context_limit"], f"provider.error categories for t1 attempt 1 (in order): {categories}, expected ['overloaded', 'context_limit']")
+        reserved = [r["attempt"] for r in tp.of_task(rp, body, "attempt.reserved", "t1")]
+        need(reserved == [1, 2], f"attempt.reserved attempts for t1: {reserved}")

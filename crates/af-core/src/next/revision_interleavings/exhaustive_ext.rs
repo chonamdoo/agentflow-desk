@@ -50,9 +50,25 @@ enum Outcome {
     Err,
     /// A provider error that consumes an attempt (`context_limit`): the generation is failed.
     Fail,
-    /// The worker reported a provider error and exited 0, but its supervisor died right after `managed.stopped`:
-    /// no `provider.error`, no `worker.exited` (the ground truth is `Err`; scenario E).
-    ErrCrash,
+    /// The worker hit a non-consuming provider error (ground truth `Err`), but its supervisor died after writing
+    /// only the first `k` (0..=3) of its three end records (scenario E; `k = 3`: everything written, the supervisor
+    /// dies before anything collects it).
+    CrashErr(u8),
+    /// As `CrashErr`, with a consuming provider error (ground truth `Fail`).
+    CrashFail(u8),
+}
+
+impl Outcome {
+    /// `(ground truth, end records written, supervisor dies)` of an outcome that is not `Ok`.
+    fn end_shape(self) -> (Outcome, usize, bool) {
+        match self {
+            Outcome::Err => (Outcome::Err, 3, false),
+            Outcome::Fail => (Outcome::Fail, 3, false),
+            Outcome::CrashErr(k) => (Outcome::Err, usize::from(k), true),
+            Outcome::CrashFail(k) => (Outcome::Fail, usize::from(k), true),
+            Outcome::Ok => unreachable!("an ok end has no error records"),
+        }
+    }
 }
 
 /// The events of the extended walk. Each kind happens at most once (the outcome is a variant of the kind).
@@ -128,7 +144,7 @@ enum Scenario {
     B,
     C,
     D,
-    /// A supervisor that dies right after `managed.stopped` (the pre-registered RED guard's model).
+    /// A supervisor that dies after any number (0..=3) of its end records (PREREG §7).
     E,
     /// Scenario E without the supervisor crash: the rest of its space (`Edit`, `Confirm`, `End1 ∈ {Ok, Err}`, `End2`).
     EClean,
@@ -149,7 +165,11 @@ impl Scenario {
             Scenario::B => e.extend([Xe::End2(Ok), Xe::LeaderEdit, Xe::LeaderAck]),
             Scenario::C => e.extend([Xe::End2(Ok), Xe::IntDrift, Xe::IntRestore]),
             Scenario::D => e.extend([Xe::End2(Ok), Xe::Edit2, Xe::Confirm2]),
-            Scenario::E => e.extend([Xe::End1(Outcome::ErrCrash), Xe::End2(Ok)]),
+            Scenario::E => {
+                e.extend((0..=3).map(|k| Xe::End1(Outcome::CrashErr(k))));
+                e.extend((0..=3).map(|k| Xe::End1(Outcome::CrashFail(k))));
+                e.push(Xe::End2(Ok));
+            }
             Scenario::EClean => e.extend([Xe::End2(Ok)]),
         }
         e
@@ -174,6 +194,11 @@ struct XWorld {
     needs_exited: bool,
     /// The integration workspace is off the recorded head (the user's edit).
     drifted: bool,
+    /// Supervisors that died `(task, attempt)`: their generation never gets a stop receipt afterwards.
+    dead: BTreeSet<(String, u64)>,
+    /// Write the supervisor's end records in the pre-A′ order (stop receipt, errors, `worker.exited`). Only the
+    /// mutation check turns it on.
+    old_order: bool,
 }
 
 fn rows_of<'a>(
@@ -517,7 +542,7 @@ fn p2_check(state: &State) -> Result<(), String> {
 }
 
 impl XWorld {
-    fn start(scenario: Scenario, needs_exited: bool) -> XWorld {
+    fn start(scenario: Scenario, needs_exited: bool, old_order: bool) -> XWorld {
         let mut w = World::start();
         // The controller's SPEC commit and integration steps happen inline here (their crash split is covered by
         // the base walk).
@@ -530,14 +555,16 @@ impl XWorld {
             truth: BTreeMap::new(),
             needs_exited,
             drifted: false,
+            dead: BTreeSet::new(),
+            old_order,
         };
         x.leader_observed("R1");
         x.drive();
         x
     }
 
-    fn replay(scenario: Scenario, needs_exited: bool, path: &[Xe]) -> XWorld {
-        let mut x = XWorld::start(scenario, needs_exited);
+    fn replay(scenario: Scenario, needs_exited: bool, old_order: bool, path: &[Xe]) -> XWorld {
+        let mut x = XWorld::start(scenario, needs_exited, old_order);
         for e in path {
             x.act(*e);
         }
@@ -581,7 +608,13 @@ impl XWorld {
                 format!("{}|{:?}|{:?}|{:?}\n", r.kind, r.task, r.attempt, r.payload).as_bytes(),
             );
         }
-        h.update(format!("{:?}|{:?}|{}", self.used, self.truth, self.drifted).as_bytes());
+        h.update(
+            format!(
+                "{:?}|{:?}|{}|{:?}",
+                self.used, self.truth, self.drifted, self.dead
+            )
+            .as_bytes(),
+        );
         h.finalize().into()
     }
 
@@ -603,7 +636,7 @@ impl XWorld {
 
     // --- the generations' ends and their collection -------------------------------------------------
 
-    /// The supervisor's `worker.exited` after its stop receipt and its provider errors.
+    /// The supervisor's `worker.exited`.
     fn exited(&mut self, task: &str, n: u64, exit_code: Option<i64>, cause: &str) {
         self.w.push(
             "worker.exited",
@@ -614,53 +647,81 @@ impl XWorld {
         );
     }
 
-    /// A clean stop (or the end of a cancelled process group): the stop receipt, then `worker.exited`.
+    /// A clean stop (or the end of a cancelled process group), in the supervisor's A′ order: `worker.exited`, then
+    /// the stop receipt as the commit marker (the old order writes the receipt first).
     fn stop_clean(&mut self, task: &str, n: u64) {
         let cancelled = self.w.cancelled(task, n);
-        self.w.stop(task, n);
-        if cancelled {
-            self.exited(task, n, None, "cancelled");
+        let (code, cause) = if cancelled {
+            (None, "cancelled")
         } else {
-            self.exited(task, n, Some(0), "completed");
+            (Some(0), "completed")
+        };
+        if self.old_order {
+            self.w.stop(task, n);
+            self.exited(task, n, code, cause);
+        } else {
+            self.exited(task, n, code, cause);
+            self.w.stop(task, n);
         }
     }
 
-    /// The end of a branch's first worker with its outcome, in the supervisor's order: `managed.stopped`, the
-    /// worker's `provider.error`, `worker.exited`. A supervisor that dies after the stop receipt writes nothing more
-    /// (`ErrCrash`).
+    /// The end of a branch's first worker with its outcome, in the supervisor's A′ order: the worker's
+    /// `provider.error`, `worker.exited`, `managed.stopped` last (the stop receipt is the commit marker). The model
+    /// writes no `cost.call` (it sits between the error and `worker.exited` in the product and no model rule reads
+    /// it). A supervisor that dies after `k` of the three records writes nothing more and never stops later. With
+    /// `old_order` the records come as stop receipt, error, `worker.exited` (the pre-A′ order, mutation check only).
     fn end(&mut self, task: &str, o: Outcome) {
         if self.w.cancelled(task, 1) || o == Outcome::Ok {
             self.stop_clean(task, 1);
             return;
         }
-        self.truth.insert((task.to_string(), 1), o);
-        if o == Outcome::ErrCrash {
-            self.w.stop(task, 1);
-            return;
-        }
+        let (truth, written, dies) = o.end_shape();
+        self.truth.insert((task.to_string(), 1), truth);
+        // A crashed supervisor's worker reported the error yet exited 0 (what a stop receipt alone shows).
+        let code: i64 = if dies { 0 } else { 1 };
         let (_, invocation, _) = self.w.allocation(task, 1).unwrap();
-        self.w.push(
-            "managed.stopped",
-            json!({"generation": 1, "invocation": invocation, "attempt": 1, "quiescent": true,
-                   "exit_code": 1, "signal": null, "interrupted": false, "timed_out": false,
-                   "escaped": false, "output_truncated": false, "spawn_errno": null}),
-            Some(task),
-            Some(1),
-        );
-        let category = if o == Outcome::Err {
+        let category = if truth == Outcome::Err {
             "overloaded"
         } else {
             "context_limit"
         };
-        self.w.push(
-            "provider.error",
-            json!({"call_id": format!("call-{task}-1"), "kind": "worker", "category": category,
-                   "retry_after_s": null, "request_id": null, "observed_from": "result",
-                   "observed_at": "2026-11-14T00:00:00Z"}),
-            Some(task),
-            Some(1),
-        );
-        self.exited(task, 1, Some(1), "unknown");
+        #[derive(Clone, Copy)]
+        enum Rec {
+            Error,
+            Exited,
+            Stop,
+        }
+        let order = if self.old_order {
+            [Rec::Stop, Rec::Error, Rec::Exited]
+        } else {
+            [Rec::Error, Rec::Exited, Rec::Stop]
+        };
+        for rec in order.into_iter().take(written) {
+            match rec {
+                Rec::Error => self.w.push(
+                    "provider.error",
+                    json!({"call_id": format!("call-{task}-1"), "kind": "worker", "category": category,
+                           "retry_after_s": null, "request_id": null, "observed_from": "result",
+                           "observed_at": "2026-11-14T00:00:00Z"}),
+                    Some(task),
+                    Some(1),
+                ),
+                // The product's `worker_exit_cause` (af-cli `managed.rs`): exit 0 is "completed", else "unknown"
+                // (never "cancelled": `interrupted` is false in these variants).
+                Rec::Exited => self.exited(task, 1, Some(code), if code == 0 { "completed" } else { "unknown" }),
+                Rec::Stop => self.w.push(
+                    "managed.stopped",
+                    json!({"generation": 1, "invocation": invocation, "attempt": 1, "quiescent": true,
+                           "exit_code": code, "signal": null, "interrupted": false, "timed_out": false,
+                           "escaped": false, "output_truncated": false, "spawn_errno": null}),
+                    Some(task),
+                    Some(1),
+                ),
+            }
+        }
+        if dies {
+            self.dead.insert((task.to_string(), 1));
+        }
     }
 
     /// Whether a stopped generation can be collected now (the base rule; a collector that needs `worker.exited`
@@ -1127,6 +1188,10 @@ impl XWorld {
                     continue;
                 }
                 if !self.w.stopped(task, n) {
+                    // A dead supervisor's generation never gets a stop receipt.
+                    if self.dead.contains(&(task.to_string(), n)) {
+                        continue;
+                    }
                     out.push((task.to_string(), n, false));
                 } else if self.collectible(task, n) {
                     out.push((task.to_string(), n, true));
@@ -1471,7 +1536,11 @@ fn check_prefixes(parent: &State, new: &[Record], at: &XWorld, report: &mut Repo
 }
 
 fn bfs(scenario: Scenario, prefixes: bool, needs_exited: bool) -> Report {
-    let start = XWorld::start(scenario, needs_exited);
+    bfs_with(scenario, prefixes, needs_exited, false)
+}
+
+fn bfs_with(scenario: Scenario, prefixes: bool, needs_exited: bool, old_order: bool) -> Report {
+    let start = XWorld::start(scenario, needs_exited, old_order);
     let mut report = Report::default();
     let mut visited: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     let mut nodes = vec![Node::default()];
@@ -1610,7 +1679,7 @@ fn bfs(scenario: Scenario, prefixes: bool, needs_exited: bool) -> Report {
             }
             Some(recovery::Class::AbortOnly) => {
                 if noedit[i] {
-                    let w = XWorld::replay(scenario, needs_exited, &n.path);
+                    let w = XWorld::replay(scenario, needs_exited, old_order, &n.path);
                     w.fail("P1: an abort-only state reaches run.done without a new SPEC edit");
                 }
                 report.abort_only += 1;
@@ -1722,30 +1791,32 @@ fn scenario_d_two_revisions_in_one_fan_out() {
     );
 }
 
-/// Scenario E, the model-side mirror of the pre-registered RED guard (`HARNESS-PREREG.md` §4): the worker reported a
-/// provider error and exited 0, but its supervisor died right after `managed.stopped` — no `provider.error`, no
-/// `worker.exited`. `collect_branch`'s rule (from the ledger alone) publishes that generation, so S10 ("a generation
-/// whose worker hit a provider error is never `task.published`") fails, already at `[End1(ErrCrash)]`. This test
-/// expects that failure at that ordering; once the collection rule changes so that the walk passes, `should_panic`
-/// is unmet and the test starts failing — then turn it into a plain pass.
+/// Scenario E under A′ (`HARNESS-PREREG.md` §7): the supervisor dies after writing 0, 1, 2 or 3 of its end records
+/// `[provider.error, worker.exited, managed.stopped]`, for a non-consuming and a consuming provider error. Every
+/// crash point passes S10, INV-9, S7 and the rest: before the stop receipt the generation is unproven (abort-only
+/// `unknown_unresolved`), after it the collector sees the error and closes it Unknown/failed, never published.
 #[test]
-#[should_panic(
-    expected = "yet its generation is task.published [scenario E, ordering: [End1(ErrCrash)]]"
-)]
-fn scenario_e_supervisor_crash_known_gap() {
-    let _ = bfs(Scenario::E, false, false);
+fn scenario_e_every_supervisor_crash_point_is_safe() {
+    let r = bfs(Scenario::E, false, false);
+    assert_eq!(walk(&r), PIN_E, "{r:#?}");
 }
 
-/// Scenario E with the candidate fix: a collector that refuses (records nothing for) a generation with no
-/// `worker.exited`. Prediction (pre-registration §4) confirmed: af-core still reads that generation as running
-/// (`unknown_unresolved`, `resume_closed [continue]`), and nothing moves it, so INV-9 fails at
-/// `[End1(ErrCrash), End2(Ok)]`: the fix must change af-core's recovery judgement too.
+/// With A′ a stop receipt implies `worker.exited`, so the collector that also requires `worker.exited` coincides
+/// with the base collector: the same space, the same counts.
+#[test]
+fn scenario_e_collect_requires_worker_exited() {
+    let r = bfs(Scenario::E, false, true);
+    assert_eq!(walk(&r), PIN_E, "{r:#?}");
+}
+
+/// Mutation check: the pre-A′ order (stop receipt first) fails S10 when the supervisor dies right after the stop
+/// receipt — the receipt alone says exit 0, so the generation is collected as published.
 #[test]
 #[should_panic(
-    expected = "INV-9: a resume_closed state no event moves [scenario E, ordering: [End1(ErrCrash), End2(Ok)]]"
+    expected = "yet its generation is task.published [scenario E, ordering: [End1(CrashErr(1))]]"
 )]
-fn scenario_e_collect_requires_worker_exited() {
-    let _ = bfs(Scenario::E, false, true);
+fn scenario_e_old_order_is_caught() {
+    let _ = bfs_with(Scenario::E, false, false, true);
 }
 
 /// The rest of scenario E's space (no supervisor crash) passes every property, with the base collection rule.
@@ -1761,6 +1832,14 @@ fn scenario_e_without_the_crash_passes() {
 fn scenario_e_without_the_crash_passes_with_worker_exited_required() {
     let r = bfs(Scenario::EClean, false, true);
     assert_eq!(walk(&r), PIN_E_CLEAN, "{r:#?}");
+}
+
+/// Scenario E with every record boundary cut, including a prefix with `provider.error` and `worker.exited` but no
+/// stop receipt (A′ order) and every crash point.
+#[test]
+fn scenario_e_prefixes() {
+    let r = bfs_with(Scenario::E, true, false, false);
+    assert_eq!((walk(&r), r.prefixes), (PIN_E, PIN_E_PREFIXES), "{r:#?}");
 }
 
 #[test]
@@ -1795,6 +1874,8 @@ const PIN_A_PREFIXES: u64 = 11494;
 const PIN_B_PREFIXES: u64 = 12707;
 const PIN_C_PREFIXES: u64 = 12631;
 const PIN_D_PREFIXES: u64 = 1898;
+const PIN_E: Walk = (192, 199, 74, 4, 0, 4, 0);
+const PIN_E_PREFIXES: u64 = 2236;
 const PIN_E_CLEAN: Walk = (52, 51, 20, 2, 0, 2, 0);
 
 #[test]

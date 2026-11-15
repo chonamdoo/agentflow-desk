@@ -188,11 +188,59 @@ cargo-mutants(전체 af-core lib, §6.2 (c) 사전등록 실행) 결과를 본 �
   §10.5 "class·exits는 언제나 지금 Decision 자신의 것… abort-only는 Decision이 unknown_unresolved일 때만". `classify` 표를
   믿으며, 모형이 닿는 사유(leader_status_drift, int_moved)는 설계 문서의 exits로 따로 고정한다.
 
+## 7. 사전등록 v3 — A′ 구현에 따른 모형 변경 (2026-11-15, 모형을 바꾸기 전에 커밋)
+
+사용자 결정(`docs/design/proposals/managed-stop-order.md`): supervisor 종료 기록 순서를 `provider.error`* → `cost.call` →
+`worker.exited` → `managed.stopped`로 바꾼다(A′). 하니스 모형을 다음처럼 바꾼다.
+
+- 모형 supervisor(`XWorld::end`, `stop_clean`)의 순서를 A′로: 오류 → `worker.exited` → `managed.stopped`(모형은
+  `cost.call`을 쓰지 않는다).
+- supervisor 생존 여부를 상태(와 중복 제거 키)에 넣는다. 죽은 supervisor의 generation에는 이후 어떤 사건도 stop을 쓰지 않는다
+  (지금 `implicit()`가 허용하는 "나중의 stop"을 금지).
+- 시나리오 E의 crash를 종료 순서의 모든 경계로 넓힌다: 오류 결과(Err: 비소비 1개, Fail: 소비 1개) × crash 지점(종료 기록 0, 1,
+  2, 3개를 쓴 뒤 죽음; 3 = stop까지 쓴 뒤 죽음, 이후 다음 `continue`가 수거). 그리고 옛 순서 모형(변이 대조용 스위치).
+
+예측(모형을 바꾸기 전):
+
+1. A′ 모형에서 E의 모든 crash 지점이 S10(오류 worker 미게시)·INV-9·S7을 지킨다. stop 전 crash는 끝 상태가 AbortOnly
+   `unknown_unresolved`(stop 미증명), stop 뒤 crash는 Err → `task.unknown{provider_error}`, Fail → `task.failed{context_limit}`.
+   `scenario_e_supervisor_crash_known_gap`(should_panic)은 통과 시험으로 바뀐다.
+2. `needs_exited` 수거기도 A′ 모형에서 통과한다(stop이 있으면 `worker.exited`도 있으므로 두 수거기가 같다).
+   `scenario_e_collect_requires_worker_exited`(should_panic)도 통과 시험으로 바뀐다.
+3. 옛 순서 스위치를 켠 모형(= af-cli 순서 되돌림의 모형판 변이)은 stop 뒤 crash에서 S10으로 실패한다(지금 E와 같은 반례).
+4. A–D의 상태 수·간선·잎·class 집계(`PIN_A`–`PIN_D`)와 prefix 수는 바뀌지 않는다(사건 구조는 같고 한 사건 안의 레코드 순서만
+   바뀐다). 바뀌면 원인을 적는다. E 새 공간의 상태 수는 수치로 예측하지 않는다(처음 실행 값으로 고정).
+5. af-cli e2e: 새 seam 시험(KILL_AFTER=provider.error·worker.exited, KILL_BEFORE=managed.stopped, KILL_AFTER=managed.stopped,
+   단일 경로 포함)은 현재 코드에서 RED, A′ 구현 뒤 GREEN. af-cli 순서를 옛 순서로 되돌린 수동 변이에서 다시 RED.
+
+### 7.1 결과 (모형 변경 뒤)
+
+| 예측 | 결과 |
+|---|---|
+| 1. E 모든 crash 지점이 S10·INV-9·S7을 지킨다 | 성립. E(A′): 상태 192, 간선 199, 중복 8, 잎 74(`PIN_E`). 끝 상태 `done` 36, AbortOnly `unknown_unresolved` 38. resume_closed 0. unproven stop AbortOnly 83(죽은 supervisor의 stop 전 crash 포함). `scenario_e_every_supervisor_crash_point_is_safe` 통과 |
+| 2. `needs_exited` 수거기도 통과 | 성립. 같은 walk·같은 수(`PIN_E`). 두 수거기가 A′에서 일치 |
+| 3. 옛 순서 스위치는 stop 뒤 crash에서 S10 실패 | 성립. `[End1(CrashErr(1))]`(옛 순서에서 stop만 쓰고 죽음)에서 "worker hit a provider error … yet its generation is task.published"(`scenario_e_old_order_is_caught`, should_panic) |
+| 4. A–D 고정값·prefix 수 불변 | 성립. `PIN_A`–`PIN_D`, `*_PREFIXES`, 부가 고정값 모두 그대로. `PIN_E_CLEAN` 그대로 |
+
+- E prefix 절단(`scenario_e_prefixes`): 2236 prefix(`PIN_E_PREFIXES`), 새 순서의 모든 레코드 경계(오류+`worker.exited`만 있고 stop 없는
+  prefix 포함)에서 prefix 검사 통과.
+- 모형에서 죽은 supervisor의 generation은 이후 stop을 받지 않는다(`dead`가 상태 키에 들어간다). 그래서 crash 뒤의 세계에서 수거·
+  `continue`·다른 가지 진행을 사건으로 하는 BFS가 끝까지 돈다(절단된 세계에서의 복구 탐색).
+- 예측 5(e2e): 성립. 새 seam 시험 9개(fan-out 7: KILL_AFTER=provider.error 두 오류 사이, KILL_AFTER=worker.exited W1·W2,
+  KILL_BEFORE=managed.stopped W1·W2, KILL_AFTER=managed.stopped W1·W2; 단일 경로 2)는 A′ 전 코드에서 9/9 RED, A′ 뒤 9/9 GREEN,
+  af-cli를 A′ 전 순서로 되돌린 수동 변이에서 다시 9/9 RED. 긍정 단언: W1은 `task.unknown{provider_error}`로, W2는
+  `task.failed{context_limit}`과 attempt 2 예약으로 닫히고, 어느 경우도 게시 없음. 단일 경로는 기록 추가·`managed.applied` 없이
+  `continue`가 `unknown_unresolved`로 실패.
+- 기존 RED 가드(`…_known_gap`, xfail strict)와 `KnownGapFalseCandidate`는 제거했다(위 KILL_AFTER=managed.stopped W1 시험이 같은
+  seam을 긍정 단언으로 대신한다). 원문은 `e73d505`의 `tests/test_fanout_provider_error.py`에 있다. 재현 원장은 구 순서의 증거로
+  남긴다(fixture README).
+
 ## 5. 결과 (2026-11-15)
 
 하니스 코드는 `revision_interleavings/exhaustive_ext.rs`, 씨앗 도구는 `crates/af-cli/examples/harness_seeds.rs` +
 `tools/harness/seed-check.sh`, RED 가드는 `tests/test_fanout_provider_error.py`, 재현 원장은
-`tests/fixtures/harness/known_gap_supervisor_crash.ledger.jsonl`(+ `README.md`)이다. 제품 코드는 바꾸지 않았다.
+`tests/fixtures/harness/known_gap_supervisor_crash.ledger.jsonl`(+ `README.md`)이다. 제품 코드는 바꾸지 않았다. (이 절은 당시
+기록이다. 그 뒤 A′ 구현으로 RED 가드는 긍정 단언 시험으로 바뀌고 제품 코드가 바뀌었다 — §7·§7.1 참조.)
 
 ### 5.1 사전등록 대 결과
 
@@ -204,7 +252,7 @@ cargo-mutants(전체 af-core lib, §6.2 (c) 사전등록 실행) 결과를 본 �
 | (a) 영역 밖 검출률 | ≤ 30% | 0/5 | 적중 |
 | (c) cargo-mutants 생존(전체 af-core lib) | ≤ 35% | 54/175 = 30.9% (caught 121, missed 54, unviable 15, timeout 0; 190개, 80분, -j 2) | 적중 |
 | (c) 하니스 시험만 생존 | ≤ 60% | 80/175 = 45.7% (caught 95, missed 80, unviable 15; 2시간, `exhaustive_ext` 필터) | 적중 |
-| (d) RED 가드 | 현재 코드에서 실패 | 실패 확인(거짓 후보: t1 attempt 1이 `task.published`→`task.evidenced`→`integration.merged`). `xfail(strict=True, raises=KnownGapFalseCandidate)`로 표지 | 적중 |
+| (d) RED 가드(당시, §7.1 참조) | 현재 코드에서 실패 | 실패 확인(거짓 후보: t1 attempt 1이 `task.published`→`task.evidenced`→`integration.merged`). `xfail(strict=True, raises=KnownGapFalseCandidate)`로 표지 | 적중 |
 | 커버리지(line, 새 하니스만) | 35–60% | next.rs 제품 줄(`#[cfg(test)]` 앞) 1667/2749 = 60.6% | 경계 바로 위(빗나감, +0.6pp) |
 | 씨앗 거짓 경보(사전등록 기준 S8) | 0 | 95개 원장 중 43개가 S8-real에 걸렸다(40개 실행 중 worker의 unproven stop prefix, 3개 `bundle.pinned` 전 prefix) | 빗나감 |
 | 씨앗 거짓 경보(§6.3 사후 좁힘 기준) | — | 95개, 위반 0 | 판정 아님(결과를 본 뒤 고친 기준) |
@@ -311,7 +359,7 @@ line 커버리지로는 새 하니스가 거의 아무것도 더하지 않는다
 
 ### 5.7 발견한 반례와 재현
 
-1. **supervisor crash 뒤 거짓 후보(§10.5 남은 틈, 알려진 틈의 실측)**. 모형: `scenario_e_supervisor_crash_known_gap`
+1. **supervisor crash 뒤 거짓 후보(§10.5 남은 틈, 알려진 틈의 실측)** — 2026-11-15 A′로 해결(§7.1; 아래 시험 이름은 당시의 것). 모형: `scenario_e_supervisor_crash_known_gap`
    (should_panic, 순서 `[End1(ErrCrash)]`, S10 "generation is task.published"). e2e: `tests/test_fanout_provider_error.py::
    test_a_supervisor_that_dies_after_the_stop_receipt_leaves_no_false_candidate_known_gap`(xfail strict). 재현 원장:
    `tests/fixtures/harness/known_gap_supervisor_crash.ledger.jsonl` — t1: seq 35 `managed.stopped`(quiescent, exit 0), 36
@@ -353,6 +401,10 @@ line 커버리지로는 새 하니스가 거의 아무것도 더하지 않는다
   도구의 귀속은 envelope와 payload가 같은 입력에서 이들 모두와 동등하다. 다르거나 envelope가 payload의 값을 빠뜨린 원장은
   `inconsistent`로 판정하지 않고 거부한다(rc 2). 그래서 core reader는 받지만 이 도구는 거부하는 원장이 있다(의도된 분류).
 - `HARNESS_DEBUG` 출력(레코드 kind 등)은 디버그 전용이다. 비공개 원장 결과를 공유할 때는 쓰지 않는다.
+- (A′ 뒤) 모형은 취소된 generation의 supervisor crash를 탐색하지 않는다: 취소된 generation에는 비정상 종료 사건이 열리지 않고
+  `end`가 `stop_clean`을 쓴다(A′ 전부터의 범위 한계). 기대 결과는 abort-only다.
+- (A′ 뒤) kit VERSION을 올리지 않았으므로 구 binary로 진행 중이던 run을 새 binary가 이어받을 수 있다. 결정대로 "업그레이드
+  전에 진행 중 run을 끝낸다"는 운영 규칙만이 막는다(managed-stop-order.md 4절).
 - 3b·M1 원장 씨앗은 조정 세션이 돌린다(`tools/harness/seed-check.sh <ledger...>`, 출력은 색인·run id·위반 id만).
 
 ### 5.10 실제 비공개 원장 씨앗 (조정 세션이 실행)
