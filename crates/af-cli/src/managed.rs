@@ -986,16 +986,26 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
 
 /// Only after a good stop: an explicitly absent or invalid artifact is a
 /// known output failure, never a claim that the worker did not execute.
-fn invalid_output(cx: &Context, lock: &RunLock, task: &str, attempt: u64, message: &str) -> Fail {
+fn invalid_output(
+    cx: &Context,
+    lock: &RunLock,
+    task: &str,
+    attempt: u64,
+    message: &str,
+) -> Outcome {
     cx.append(
         lock,
         "task.failed",
         json!({"cause": "invalid_output"}),
         task,
         attempt,
-    )
-    .err()
-    .unwrap_or_else(|| fail(message))
+    )?;
+    Ok((
+        line(
+            &json!({"run": cx.run, "task": task, "attempt": attempt, "result": "closed", "cause": "invalid_output", "detail": message, "generation_preserved": true}),
+        ),
+        2,
+    ))
 }
 
 fn collect(cx: &Context) -> Outcome {
@@ -1005,6 +1015,21 @@ fn collect(cx: &Context) -> Outcome {
     if applied(&records) {
         return Ok((
             line(&json!({"run": cx.run, "result": "already_applied"})),
+            0,
+        ));
+    }
+    if !parallel(&records)
+        && let Some(cause) = records.iter().rev().find_map(|r| match &r.payload {
+            Payload::TaskFailed(f) if r.attempt == Some(a.attempt) => {
+                serde_json::to_value(f.cause).ok()
+            }
+            _ => None,
+        })
+    {
+        return Ok((
+            line(
+                &json!({"run": cx.run, "task": task, "attempt": a.attempt, "result": "already_closed", "cause": cause}),
+            ),
             0,
         ));
     }
@@ -1050,12 +1075,32 @@ fn collect(cx: &Context) -> Outcome {
             _ => None,
         })
         .ok_or_else(unknown)?;
-    if af_sandbox::epoch::current().map_err(io_fail)?.to_string() != started.boot_epoch
-        || namespace()? != (started.namespace_dev, started.namespace_ino)
-    {
+    // A changed boot gives no authority to read the generation: a clean exit 0
+    // stop without a worker provider error is closed by the ledger alone
+    // (`task.failed{unknown}`, nothing read); another PID namespace of the same
+    // boot closes nothing.
+    let host = host_change(started)?;
+    if records.iter().any(|r| matches!(&r.payload, Payload::ProviderError(p) if p.kind == af_core::taxonomy::ProviderKind::Worker) && r.attempt == Some(a.attempt)) {
         return Err(unknown());
     }
-    if records.iter().any(|r| matches!(&r.payload, Payload::ProviderError(p) if p.kind == af_core::taxonomy::ProviderKind::Worker) && r.attempt == Some(a.attempt)) { return Err(unknown()); }
+    if matches!(host, Host::NamespaceChanged) {
+        return Err(namespace_changed());
+    }
+    if matches!(host, Host::BootChanged) {
+        cx.append(
+            &lock,
+            "task.failed",
+            json!({"cause": "unknown"}),
+            task,
+            a.attempt,
+        )?;
+        return Ok((
+            line(
+                &json!({"run": cx.run, "task": task, "attempt": a.attempt, "result": "closed", "cause": "unknown", "detail": "boot changed after the stop was recorded; the result was not read", "generation_preserved": true}),
+            ),
+            2,
+        ));
+    }
     let (intent, allocation) = matching_snapshot(a)?;
     let parent = allocation.path.parent().ok_or_else(unknown)?;
     let journal = Journal::open(&parent.join(journal::MANAGED_JOURNAL)).map_err(io_fail)?;
@@ -1073,49 +1118,48 @@ fn collect(cx: &Context) -> Outcome {
     }
     let path = allocation.path.join(".agent-flow-scratch/handoff.json");
     if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        return Err(invalid_output(
+        return invalid_output(
             cx,
             &lock,
             task,
             a.attempt,
             "managed handoff missing after proven stop; generation preserved",
-        ));
+        );
     }
     let bytes = bounded(&path, 16 * 1024)?;
     if interp::handoff_shape(&bytes).is_some() {
-        return Err(invalid_output(
+        return invalid_output(
             cx,
             &lock,
             task,
             a.attempt,
             "managed handoff invalid; private generation preserved",
-        ));
+        );
     }
     let handoff: Value = serde_json::from_slice(&bytes).map_err(io_fail)?;
     let candidate = handoff["binding"]["sha"].as_str().ok_or_else(unknown)?;
     if handoff["final"] != true {
-        return Err(invalid_output(
+        return invalid_output(
             cx,
             &lock,
             task,
             a.attempt,
             "managed handoff is not final; generation preserved",
-        ));
+        );
     }
-    interp::handoff_invalid(
+    if let Err(reason) = interp::handoff_invalid(
         &records,
         &bytes,
         &binding(&records, &a.invocation, a.attempt, candidate),
-    )
-    .map_err(|reason| {
-        invalid_output(
+    ) {
+        return invalid_output(
             cx,
             &lock,
             task,
             a.attempt,
             &format!("managed handoff {reason}; generation preserved"),
-        )
-    })?;
+        );
+    }
     // This bounded unit cannot atomically publish a handoff checkpoint and
     // several decision facts. Do not publish either ref for that unsupported
     // output; stage1's handoff/decision protocol remains unchanged.
@@ -1123,13 +1167,13 @@ fn collect(cx: &Context) -> Outcome {
         .as_array()
         .is_none_or(|d| !d.is_empty())
     {
-        return Err(invalid_output(
+        return invalid_output(
             cx,
             &lock,
             task,
             a.attempt,
             "managed first unit unsupported open_decisions; generation preserved",
-        ));
+        );
     }
     let digest = sha256_hex(&bytes);
     let previous = records.iter().find_map(|r| match &r.payload {
@@ -1464,7 +1508,10 @@ fn stop_cause(stopped: &af_core::record::ManagedStopped) -> &'static str {
 }
 
 /// A known branch failure after a proven stop (`task.failed{cause}`): the
-/// generation is preserved, nothing is published, the instance retries.
+/// generation is preserved, nothing is published, the instance retries. The
+/// close is a resolved result (`result: "closed"` on stdout, exit 2 as a
+/// failed branch always had); only a refused or failed append is an error
+/// (stderr).
 fn branch_failed(
     cx: &Context,
     lock: &RunLock,
@@ -1472,10 +1519,40 @@ fn branch_failed(
     attempt: u64,
     cause: &str,
     message: &str,
-) -> Fail {
-    cx.append(lock, "task.failed", json!({"cause": cause}), task, attempt)
-        .err()
-        .unwrap_or_else(|| fail(format!("branch {task} attempt {attempt}: {message}; generation preserved, nothing published")))
+) -> Outcome {
+    cx.append(lock, "task.failed", json!({"cause": cause}), task, attempt)?;
+    Ok((
+        line(
+            &json!({"run": cx.run, "task": task, "attempt": attempt, "result": "closed", "cause": cause, "detail": message, "generation_preserved": true}),
+        ),
+        2,
+    ))
+}
+
+/// What the collector observes of the host compared with the one that
+/// launched the generation (`managed.started`): the boot epoch first; the PID
+/// namespace only when the boot is the same.
+enum Host {
+    Same,
+    /// A successfully observed, well-formed boot epoch that differs: no
+    /// authority to read the generation, the ledger alone closes it.
+    BootChanged,
+    /// Same boot, another PID namespace: nothing is closed.
+    NamespaceChanged,
+}
+fn host_change(started: &af_core::record::ManagedStarted) -> Result<Host, Fail> {
+    if af_sandbox::epoch::current().map_err(io_fail)?.to_string() != started.boot_epoch {
+        return Ok(Host::BootChanged);
+    }
+    if namespace()? != (started.namespace_dev, started.namespace_ino) {
+        return Ok(Host::NamespaceChanged);
+    }
+    Ok(Host::Same)
+}
+fn namespace_changed() -> Fail {
+    fail(
+        "managed worker: this command runs in another PID namespace than the one that launched the generation (same boot); nothing was recorded and the result was not read; collect from the original PID namespace, or abort",
+    )
 }
 
 /// Collect one branch generation (proposal parallel-fanout §3.2): only after
@@ -1566,24 +1643,25 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
             _ => None,
         })
         .ok_or_else(unknown)?;
-    if af_sandbox::epoch::current().map_err(io_fail)?.to_string() != started.boot_epoch
-        || namespace()? != (started.namespace_dev, started.namespace_ino)
-    {
-        return Err(unknown());
+    // A changed boot closes by the ledger alone below (the generation is
+    // never read); another PID namespace of the same boot closes nothing.
+    let host = host_change(&started)?;
+    if matches!(host, Host::NamespaceChanged) {
+        return Err(namespace_changed());
     }
     // What stopped the worker, in the order the controller can prove it
     // (proposal parallel-fanout §10.5): the signal or timeout it sent itself,
     // then what the provider reported, then a plain non-zero exit.
     if stopped.signal.is_some() || stopped.timed_out {
         let cause = stop_cause(&stopped);
-        return Err(branch_failed(
+        return branch_failed(
             cx,
             &lock,
             task,
             n,
             cause,
             &format!("worker stopped ({cause})"),
-        ));
+        );
     }
     // A worker's provider error, whatever its exit code: never a candidate,
     // its handoff is not read. A consuming category (G-P1) is a counted
@@ -1618,40 +1696,44 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
             .find(|c| c.consumes_attempt())
             .map(|c| name(*c))
         {
-            return Err(branch_failed(
+            return branch_failed(
                 cx,
                 &lock,
                 task,
                 n,
                 &cause,
                 &format!("worker reported a provider error ({cause})"),
-            ));
+            );
         }
         let category = name(errors[0]);
-        return Err(cx
-            .append(
-                &lock,
-                "task.unknown",
-                json!({"reason": "provider_error"}),
-                task,
-                n,
-            )
-            .err()
-            .unwrap_or_else(|| {
-                fail(format!(
-                    "branch {task} attempt {n}: worker provider error ({category}); closed unknown, generation preserved, nothing published; unless a SPEC or plan revision gives the branch a new attempt (or drops it), the run ends at unknown_unresolved, where abort is the only exit"
-                ))
-            }));
+        cx.append(
+            &lock,
+            "task.unknown",
+            json!({"reason": "provider_error"}),
+            task,
+            n,
+        )?;
+        return Ok((
+            line(
+                &json!({"run": cx.run, "task": task, "attempt": n, "result": "closed_unknown", "reason": "provider_error", "detail": format!("worker provider error ({category}); closed unknown, generation preserved, nothing published; unless a SPEC or plan revision gives the branch a new attempt (or drops it), the run ends at unknown_unresolved, where abort is the only exit"), "generation_preserved": true}),
+            ),
+            2,
+        ));
     }
     if stopped.exit_code != Some(0) {
-        return Err(branch_failed(
+        return branch_failed(cx, &lock, task, n, "crash", "worker stopped (crash)");
+    }
+    // Clean exit 0, nothing the provider reported: the result would have to be
+    // read from the generation, which a changed boot gives no authority for.
+    if matches!(host, Host::BootChanged) {
+        return branch_failed(
             cx,
             &lock,
             task,
             n,
-            "crash",
-            "worker stopped (crash)",
-        ));
+            "unknown",
+            "boot changed after the stop was recorded; the result was not read",
+        );
     }
     let (intent, allocation) = matching_snapshot(&a)?;
     let parent = allocation.path.parent().ok_or_else(unknown)?;
@@ -1670,50 +1752,43 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
     }
     let path = allocation.path.join(".agent-flow-scratch/handoff.json");
     if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
-        return Err(branch_failed(
+        return branch_failed(
             cx,
             &lock,
             task,
             n,
             "invalid_output",
             "handoff missing after a proven stop",
-        ));
+        );
     }
     let bytes = bounded(&path, 16 * 1024)?;
     if interp::handoff_shape(&bytes).is_some() {
-        return Err(branch_failed(
-            cx,
-            &lock,
-            task,
-            n,
-            "invalid_output",
-            "handoff invalid",
-        ));
+        return branch_failed(cx, &lock, task, n, "invalid_output", "handoff invalid");
     }
     let handoff: Value = serde_json::from_slice(&bytes).map_err(io_fail)?;
     let Some(candidate) = handoff["binding"]["sha"].as_str().map(str::to_owned) else {
-        return Err(branch_failed(
+        return branch_failed(
             cx,
             &lock,
             task,
             n,
             "invalid_output",
             "handoff names no candidate",
-        ));
+        );
     };
     if handoff["final"] != true
         || handoff["open_decisions"]
             .as_array()
             .is_none_or(|d| !d.is_empty())
     {
-        return Err(branch_failed(
+        return branch_failed(
             cx,
             &lock,
             task,
             n,
             "invalid_output",
             "handoff not final or with open decisions",
-        ));
+        );
     }
     // The binding the worker was given at launch: a generation a SPEC
     // revision kept (decision 1) was bound to the revs of its launch.
@@ -1722,26 +1797,26 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
         &bytes,
         &binding(at_launch(&records, task, n), &a.invocation, n, &candidate),
     ) {
-        return Err(branch_failed(
+        return branch_failed(
             cx,
             &lock,
             task,
             n,
             "invalid_output",
             &format!("handoff {reason}"),
-        ));
+        );
     }
     // An empty outer diff is never a candidate (unit brief P4): work that
     // landed only in an ignored nested repository is not in it.
     if candidate == a.base_oid {
-        return Err(branch_failed(
+        return branch_failed(
             cx,
             &lock,
             task,
             n,
             "invalid_output",
             "the candidate changes nothing",
-        ));
+        );
     }
     let digest = sha256_hex(&bytes);
     let git = cx.git()?;
@@ -1834,7 +1909,7 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
         } else {
             String::new()
         };
-        return Err(branch_failed(
+        return branch_failed(
             cx,
             &lock,
             task,
@@ -1844,7 +1919,7 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
                 "{} changed path(s) outside the task's write_scope{frozen_note}",
                 outside.len().max(1)
             ),
-        ));
+        );
     }
     let tree = sterile
         .run(
@@ -1927,6 +2002,19 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
         ),
         0,
     ))
+}
+
+/// Every branch that has a launched generation, in launch order.
+fn launched_branches(records: &[Record]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in records {
+        if let (Payload::ManagedAllocated(_), Some(task)) = (&r.payload, r.task.as_deref())
+            && !out.iter().any(|t| t == task)
+        {
+            out.push(task.to_owned());
+        }
+    }
+    out
 }
 
 /// Branch generations with a quiescent stop receipt that are neither
@@ -2521,21 +2609,76 @@ pub(crate) fn has_collectible(records: &[Record]) -> bool {
     if parallel(records) {
         return !collectible_branches(records).is_empty();
     }
-    allocated(records).is_some() && !applied(records) && records.iter().any(|r| matches!(&r.payload, Payload::ManagedStopped(s) if s.quiescent && s.exit_code == Some(0) && !s.interrupted && !s.timed_out && !s.escaped && !s.output_truncated && s.spawn_errno.is_none()))
+    let Some((_, a)) = allocated(records) else {
+        return false;
+    };
+    // An attempt a collector already closed (`task.failed`, also the
+    // invalid_output close) is not collected again: `continue` reports the
+    // run's Decision.
+    let closed = records
+        .iter()
+        .any(|r| r.attempt == Some(a.attempt) && matches!(r.payload, Payload::TaskFailed(_)));
+    !closed && !applied(records) && records.iter().any(|r| matches!(&r.payload, Payload::ManagedStopped(s) if s.quiescent && s.exit_code == Some(0) && !s.interrupted && !s.timed_out && !s.escaped && !s.output_truncated && s.spawn_errno.is_none()))
 }
 
-pub(crate) fn collect_for_continue(run: &str) -> Result<(), Fail> {
+/// One branch's collection as a report row: `closed`/`closed_unknown` (a
+/// close appended), `published`/`already_collected`/... (the collector's own
+/// `result`), or `refused` with the message (nothing was recorded).
+fn branch_row(run: &str, records: &[Record], task: &str, outcome: Outcome) -> Value {
+    match outcome {
+        Ok((text, _)) => text
+            .lines()
+            .next()
+            .and_then(|l| serde_json::from_str::<Value>(l).ok())
+            .filter(Value::is_object)
+            .unwrap_or_else(|| json!({"task": task, "result": "collected"})),
+        Err((message, _)) => json!({
+            "run": run,
+            "task": task,
+            "attempt": latest_attempt(records, task),
+            "result": "refused",
+            "message": message,
+        }),
+    }
+}
+
+/// The attempt of a branch's latest generation (None before any launch).
+fn latest_attempt(records: &[Record], task: &str) -> Option<u64> {
+    records.iter().rev().find_map(|r| match &r.payload {
+        Payload::ManagedAllocated(a) if r.task.as_deref() == Some(task) => Some(a.attempt),
+        _ => None,
+    })
+}
+
+/// `continue`'s collection before it reads the Decision. A fan-out branch's
+/// close or refusal is its own recorded state, the run's Decision reads it and
+/// `continue` goes on; every branch is attempted and the closes and refusals
+/// are returned for the report's `collected` field.
+/// The single path returns its own close as one row (same shape as a fan-out
+/// row); any other result returns no row, and a refusal there is the error.
+pub(crate) fn collect_for_continue(run: &str) -> Result<Vec<Value>, Fail> {
     let cx = Context::open(run)?;
     let records = cx.read()?;
     if parallel(&records) {
-        // A branch's failure or Unknown is its own recorded state; the run's
-        // Decision reads it, `continue` goes on.
-        for task in collectible_branches(&records) {
-            let _ = collect_branch(&cx, &task);
-        }
-        return Ok(());
+        return Ok(collectible_branches(&records)
+            .iter()
+            .map(|task| branch_row(&cx.run, &records, task, collect_branch(&cx, task)))
+            .filter(|row| {
+                matches!(
+                    row["result"].as_str(),
+                    Some("closed" | "closed_unknown" | "refused")
+                )
+            })
+            .collect());
     }
-    collect(&cx).map(|_| ())
+    let row = branch_row(&cx.run, &records, "", Ok(collect(&cx)?));
+    Ok(
+        if matches!(row["result"].as_str(), Some("closed" | "closed_unknown")) {
+            vec![row]
+        } else {
+            Vec::new()
+        },
+    )
 }
 
 /// The branch scheduler (`run-tasks` without `--task` on a parallel run,
@@ -2609,17 +2752,48 @@ pub fn run(opts: &Options) -> Outcome {
             lifecycle::observe_for_managed(run)?;
             let records = cx.read()?;
             if parallel(&records) {
-                let tasks = match task {
-                    Some(t) => vec![t.clone()],
-                    None => collectible_branches(&records),
-                };
-                let Some((last, rest)) = tasks.split_last() else {
-                    return Err(unknown());
-                };
-                for t in rest {
-                    let _ = collect_branch(&cx, t);
+                // One contract: `--task` is the single-branch form (a refusal
+                // is a stderr error); without it every branch is a report row.
+                if let Some(t) = task {
+                    return collect_branch(&cx, t);
                 }
-                return collect_branch(&cx, last);
+                let mut tasks = collectible_branches(&records);
+                if tasks.is_empty() {
+                    // Nothing collectible: every launched branch is either
+                    // already resolved (a summary, exit 0) or still unresolved
+                    // without a quiescent stop (refused rows, exit 2).
+                    let launched = launched_branches(&records);
+                    if launched.is_empty() {
+                        return Err(unknown());
+                    }
+                    let (done, open): (Vec<String>, Vec<String>) =
+                        launched.into_iter().partition(|t| {
+                            latest_attempt(&records, t).is_some_and(|n| resolved(&records, t, n))
+                        });
+                    if open.is_empty() {
+                        return Ok((
+                            line(
+                                &json!({"run": cx.run, "result": "already_collected", "tasks": done}),
+                            ),
+                            0,
+                        ));
+                    }
+                    tasks = open;
+                }
+                // Every branch is collected whatever the others did; each
+                // row is one line, a refusal is exit 2 but never hides a close.
+                let mut out = String::new();
+                let mut code = 0u8;
+                for t in &tasks {
+                    let outcome = collect_branch(&cx, t);
+                    if outcome.is_err() {
+                        code = 2;
+                    } else if let Ok((_, c)) = &outcome {
+                        code = code.max(*c);
+                    }
+                    out.push_str(&line(&branch_row(&cx.run, &records, t, outcome)));
+                }
+                return Ok((out, code));
             }
             collect(&cx)
         }

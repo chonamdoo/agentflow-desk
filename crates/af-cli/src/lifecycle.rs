@@ -815,6 +815,50 @@ pub(crate) fn observe_for_managed(run: &str) -> Result<(), (String, u8)> {
 }
 
 pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
+    let mut collected = Vec::new();
+    match continue_run(opts, &mut collected) {
+        Ok(outcome) => Ok(with_collected(outcome, collected)),
+        Err(error) => {
+            // A later error must not lose the closes this call already
+            // recorded: they are durable, so they are reported on stdout
+            // before the error (stderr, same exit code) as today.
+            if !collected.is_empty() {
+                // A failing stdout (closed pipe, /dev/full) must not panic
+                // (release aborts): the original error and its exit code win.
+                let mut out = io::stdout().lock();
+                let text = line(&json!({"collected": collected}));
+                if io::Write::write_all(&mut out, text.as_bytes())
+                    .and_then(|()| io::Write::flush(&mut out))
+                    .is_err()
+                {
+                    eprintln!("af: could not write the collected report to stdout");
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+/// A fan-out `continue` that collected branches reports each one (a close, a
+/// refusal) in the report's `collected` array; the report is
+/// otherwise unchanged.
+fn with_collected((text, code): (String, u8), collected: Vec<Value>) -> (String, u8) {
+    if collected.is_empty() {
+        return (text, code);
+    }
+    // The report is the first line; later lines (status hints) stay as they are.
+    let (first, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+    let Ok(mut report) = serde_json::from_str::<Value>(first) else {
+        return (text, code);
+    };
+    let Some(map) = report.as_object_mut() else {
+        return (text, code);
+    };
+    map.insert("collected".into(), Value::Array(collected));
+    (format!("{}{rest}", line(&report)), code)
+}
+
+fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     let w = here()?;
     if opts.command.is_some() || opts.resolve_command.is_some() || opts.inspect_action.is_some() {
         return command::run(&w, opts);
@@ -837,7 +881,7 @@ pub fn continue_cmd(opts: &ContinueOpts) -> Outcome {
         && crate::managed::has_collectible(&read.ledger.records)
     {
         observe_for_managed(&run)?;
-        crate::managed::collect_for_continue(&run)?;
+        collected.extend(crate::managed::collect_for_continue(&run)?);
         read = read_records(&dir)?;
     }
     if read.error.is_some() {

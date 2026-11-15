@@ -74,14 +74,15 @@ def run_branch(rp, body, task: str) -> int:
     return tp.done_with(launch(rp, body, task))[0]
 
 
-def run_both(rp, body) -> None:
+def run_both(rp, body) -> int:
     """Both first branches launched, the healthy one first and observed started (a branch that is Unknown holds
     every later launch, so two Popen calls in a row would race the healthy branch's launch)."""
     second = launch(rp, body, "t2")
     tp.wait(lambda: tp.of_task(rp, body, "worker.started", "t2"))
     first = launch(rp, body, "t1")
-    tp.done_with(first)
+    first_rc = tp.done_with(first)[0]
     assert tp.done_with(second)[0] == 0
+    return first_rc
 
 
 def causes(rp, body, kind: str, task: str) -> list[tuple[int, dict]]:
@@ -103,7 +104,7 @@ finish()
 
 def test_a_consuming_error_fails_the_branch_which_retries_and_the_run_reaches_done(af_bin: Path, tmp_path: Path):
     rp, body = setup(af_bin, tmp_path, fail_t1_once("context_limit"))
-    run_both(rp, body)
+    assert run_both(rp, body) == 2, "a consuming close is a closed, unresolved branch (exit 2)"
     assert tp.of_task(rp, body, "provider.error", "t1"), "the worker's error is observed"
     assert causes(rp, body, "task.failed", "t1") == [(1, {"cause": "context_limit"})]
     assert not tp.of_task(rp, body, "task.published", "t1")
@@ -131,7 +132,7 @@ def test_a_consuming_error_with_a_valid_handoff_and_exit_0_is_never_a_candidate(
 
 def test_a_non_consuming_error_is_task_unknown_provider_error_abort_only_and_consumes_nothing(af_bin: Path, tmp_path: Path):
     rp, body = setup(af_bin, tmp_path, fail_t1_once("overloaded"))
-    run_both(rp, body)
+    assert run_both(rp, body) == 2, "a non-consuming close is a closed, unresolved branch (exit 2)"
     errors = tp.of_task(rp, body, "provider.error", "t1")
     assert [e["payload"]["category"] for e in errors] == ["overloaded"]
     stopped = [r["payload"] for r in tp.of_task(rp, body, "managed.stopped", "t1")]

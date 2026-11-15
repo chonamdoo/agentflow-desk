@@ -56,19 +56,121 @@ enum Outcome {
     CrashErr(u8),
     /// As `CrashErr`, with a consuming provider error (ground truth `Fail`).
     CrashFail(u8),
+    /// Scenario H: the worker exited 0 with no error and the supervisor wrote every end record, then died
+    /// (ground truth: ok).
+    CrashOk,
+    /// Scenario H: killed by a signal (no exit code), no provider error; all records written, supervisor dead.
+    CrashSignal,
+    /// Scenario H: the supervisor's timeout killed it (`timed_out` and a signal).
+    CrashTimeout,
+    /// Scenario H: a non-zero exit with no provider error.
+    CrashExit,
+    /// Scenario H: signalled, and the worker had also reported a non-consuming provider error (the signal wins).
+    CrashSigErr,
+}
+
+/// What the supervisor wrote for an outcome that is not `Ok`.
+struct EndShape {
+    /// Ground truth for S10 (absent: the worker really succeeded).
+    truth: Option<Outcome>,
+    /// The worker's provider-reported error category.
+    category: Option<&'static str>,
+    /// Exit code in `worker.exited` and the stop receipt.
+    exit: Option<i64>,
+    signal: Option<i64>,
+    timed_out: bool,
+    /// How many of the end records the supervisor wrote before it died (or all of them).
+    written: usize,
+    dies: bool,
 }
 
 impl Outcome {
-    /// `(ground truth, end records written, supervisor dies)` of an outcome that is not `Ok`.
-    fn end_shape(self) -> (Outcome, usize, bool) {
+    fn end_shape(self) -> EndShape {
+        let base = |truth, category, exit, written, dies| EndShape {
+            truth,
+            category,
+            exit,
+            signal: None,
+            timed_out: false,
+            written,
+            dies,
+        };
         match self {
-            Outcome::Err => (Outcome::Err, 3, false),
-            Outcome::Fail => (Outcome::Fail, 3, false),
-            Outcome::CrashErr(k) => (Outcome::Err, usize::from(k), true),
-            Outcome::CrashFail(k) => (Outcome::Fail, usize::from(k), true),
+            Outcome::Err => base(Some(Outcome::Err), Some("overloaded"), Some(1), 3, false),
+            Outcome::Fail => base(
+                Some(Outcome::Fail),
+                Some("context_limit"),
+                Some(1),
+                3,
+                false,
+            ),
+            // A crashed supervisor's worker reported the error yet exited 0 (what a stop receipt alone shows).
+            Outcome::CrashErr(k) => base(
+                Some(Outcome::Err),
+                Some("overloaded"),
+                Some(0),
+                usize::from(k),
+                true,
+            ),
+            Outcome::CrashFail(k) => base(
+                Some(Outcome::Fail),
+                Some("context_limit"),
+                Some(0),
+                usize::from(k),
+                true,
+            ),
+            Outcome::CrashOk => base(None, None, Some(0), 3, true),
+            Outcome::CrashExit => base(Some(self), None, Some(1), 3, true),
+            Outcome::CrashSignal => EndShape {
+                signal: Some(9),
+                ..base(Some(self), None, None, 3, true)
+            },
+            Outcome::CrashTimeout => EndShape {
+                signal: Some(9),
+                timed_out: true,
+                ..base(Some(self), None, None, 3, true)
+            },
+            Outcome::CrashSigErr => EndShape {
+                signal: Some(9),
+                ..base(Some(self), Some("overloaded"), None, 3, true)
+            },
             Outcome::Ok => unreachable!("an ok end has no error records"),
         }
     }
+}
+
+/// The collector of scenario H (PREREG §8) after the host changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum CollectorMode {
+    /// Today's af-cli: after any host change a generation launched before it is refused with no record.
+    #[default]
+    Current,
+    /// F5′: after a boot change close by the ledger alone; after a namespace-only change refuse.
+    F5,
+}
+
+/// Scenario H's configuration (every other scenario leaves it at the default).
+#[derive(Clone, Copy, Debug, Default)]
+struct HCfg {
+    mode: CollectorMode,
+    /// `HostBoot` is an event.
+    boot: bool,
+    /// `HostNs` is an event.
+    ns: bool,
+    /// Mutation check: judge provider errors before the signal/timeout.
+    errors_first: bool,
+    /// Mutation check: re-allow `End` for a generation whose supervisor died (the unfixed enable condition).
+    dead_ends: bool,
+}
+
+/// The host as the collector sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Host {
+    Same,
+    /// The boot epoch changed.
+    Boot,
+    /// Same boot, the PID namespace changed (permanently).
+    Ns,
 }
 
 /// The events of the extended walk. Each kind happens at most once (the outcome is a variant of the kind).
@@ -94,6 +196,9 @@ enum Xe {
     /// The user moves the integration workspace off the recorded head, and restores it.
     IntDrift,
     IntRestore,
+    /// Scenario H: the boot epoch changes / the PID namespace changes (after t1's stop receipt, before its collection).
+    HostBoot,
+    HostNs,
 }
 
 /// An event kind without its outcome: the key of "used".
@@ -111,6 +216,8 @@ enum Slot {
     LeaderAck,
     IntDrift,
     IntRestore,
+    HostBoot,
+    HostNs,
 }
 
 impl Xe {
@@ -128,6 +235,8 @@ impl Xe {
             Xe::LeaderAck => Slot::LeaderAck,
             Xe::IntDrift => Slot::IntDrift,
             Xe::IntRestore => Slot::IntRestore,
+            Xe::HostBoot => Slot::HostBoot,
+            Xe::HostNs => Slot::HostNs,
         }
     }
 
@@ -148,10 +257,38 @@ enum Scenario {
     E,
     /// Scenario E without the supervisor crash: the rest of its space (`Edit`, `Confirm`, `End1 ∈ {Ok, Err}`, `End2`).
     EClean,
+    /// Fan-out where t1's supervisor dies after its stop receipt and the host may change before the collection
+    /// (PREREG §8).
+    H,
 }
 
 impl Scenario {
-    fn events(self) -> Vec<Xe> {
+    fn events(self, h: HCfg) -> Vec<Xe> {
+        if self == Scenario::H {
+            use Outcome::{
+                CrashErr, CrashExit, CrashFail, CrashOk, CrashSigErr, CrashSignal, CrashTimeout,
+            };
+            let mut e: Vec<Xe> = [
+                CrashOk,
+                CrashErr(3),
+                CrashFail(3),
+                CrashSignal,
+                CrashTimeout,
+                CrashExit,
+                CrashSigErr,
+            ]
+            .into_iter()
+            .map(Xe::End1)
+            .collect();
+            e.extend([Xe::End2(Outcome::Ok), Xe::Pub1]);
+            if h.boot {
+                e.push(Xe::HostBoot);
+            }
+            if h.ns {
+                e.push(Xe::HostNs);
+            }
+            return e;
+        }
         use Outcome::{Err, Fail, Ok};
         let mut e = vec![Xe::Edit, Xe::Confirm, Xe::End1(Ok), Xe::End1(Err)];
         match self {
@@ -171,6 +308,7 @@ impl Scenario {
                 e.push(Xe::End2(Ok));
             }
             Scenario::EClean => e.extend([Xe::End2(Ok)]),
+            Scenario::H => unreachable!("returned above"),
         }
         e
     }
@@ -196,9 +334,16 @@ struct XWorld {
     drifted: bool,
     /// Supervisors that died `(task, attempt)`: their generation never gets a stop receipt afterwards.
     dead: BTreeSet<(String, u64)>,
+    /// How many records the ledger held when each supervisor died: no `managed.stopped` of that generation may follow.
+    dead_at: BTreeMap<(String, u64), usize>,
     /// Write the supervisor's end records in the pre-A′ order (stop receipt, errors, `worker.exited`). Only the
     /// mutation check turns it on.
     old_order: bool,
+    h: HCfg,
+    /// Scenario H: the host now.
+    host: Host,
+    /// The generations whose stop receipt was recorded before the host changed (their `managed.started` epoch is the old one).
+    stale: BTreeSet<(String, u64)>,
 }
 
 fn rows_of<'a>(
@@ -542,7 +687,7 @@ fn p2_check(state: &State) -> Result<(), String> {
 }
 
 impl XWorld {
-    fn start(scenario: Scenario, needs_exited: bool, old_order: bool) -> XWorld {
+    fn start(scenario: Scenario, needs_exited: bool, old_order: bool, h: HCfg) -> XWorld {
         let mut w = World::start();
         // The controller's SPEC commit and integration steps happen inline here (their crash split is covered by
         // the base walk).
@@ -556,15 +701,25 @@ impl XWorld {
             needs_exited,
             drifted: false,
             dead: BTreeSet::new(),
+            dead_at: BTreeMap::new(),
             old_order,
+            h,
+            host: Host::Same,
+            stale: BTreeSet::new(),
         };
         x.leader_observed("R1");
         x.drive();
         x
     }
 
-    fn replay(scenario: Scenario, needs_exited: bool, old_order: bool, path: &[Xe]) -> XWorld {
-        let mut x = XWorld::start(scenario, needs_exited, old_order);
+    fn replay(
+        scenario: Scenario,
+        needs_exited: bool,
+        old_order: bool,
+        h: HCfg,
+        path: &[Xe],
+    ) -> XWorld {
+        let mut x = XWorld::start(scenario, needs_exited, old_order, h);
         for e in path {
             x.act(*e);
         }
@@ -610,8 +765,8 @@ impl XWorld {
         }
         h.update(
             format!(
-                "{:?}|{:?}|{}|{:?}",
-                self.used, self.truth, self.drifted, self.dead
+                "{:?}|{:?}|{}|{:?}|{:?}|{:?}",
+                self.used, self.truth, self.drifted, self.dead, self.host, self.stale
             )
             .as_bytes(),
         );
@@ -675,53 +830,70 @@ impl XWorld {
             self.stop_clean(task, 1);
             return;
         }
-        let (truth, written, dies) = o.end_shape();
-        self.truth.insert((task.to_string(), 1), truth);
-        // A crashed supervisor's worker reported the error yet exited 0 (what a stop receipt alone shows).
-        let code: i64 = if dies { 0 } else { 1 };
+        let shape = o.end_shape();
+        if let Some(t) = shape.truth {
+            self.truth.insert((task.to_string(), 1), t);
+        }
+        let (written, dies, code) = (shape.written, shape.dies, shape.exit);
         let (_, invocation, _) = self.w.allocation(task, 1).unwrap();
-        let category = if truth == Outcome::Err {
-            "overloaded"
-        } else {
-            "context_limit"
-        };
         #[derive(Clone, Copy)]
         enum Rec {
             Error,
             Exited,
             Stop,
         }
-        let order = if self.old_order {
-            [Rec::Stop, Rec::Error, Rec::Exited]
+        let mut order = if self.old_order {
+            vec![Rec::Stop, Rec::Error, Rec::Exited]
         } else {
-            [Rec::Error, Rec::Exited, Rec::Stop]
+            vec![Rec::Error, Rec::Exited, Rec::Stop]
         };
+        if shape.category.is_none() {
+            order.retain(|r| !matches!(r, Rec::Error));
+        }
         for rec in order.into_iter().take(written) {
             match rec {
                 Rec::Error => self.w.push(
                     "provider.error",
-                    json!({"call_id": format!("call-{task}-1"), "kind": "worker", "category": category,
+                    json!({"call_id": format!("call-{task}-1"), "kind": "worker", "category": shape.category.unwrap(),
                            "retry_after_s": null, "request_id": null, "observed_from": "result",
                            "observed_at": "2026-11-14T00:00:00Z"}),
                     Some(task),
                     Some(1),
                 ),
-                // The product's `worker_exit_cause` (af-cli `managed.rs`): exit 0 is "completed", else "unknown"
-                // (never "cancelled": `interrupted` is false in these variants). The model's variants never have
-                // `timed_out` (it is false in every `managed.stopped` here), so exit 0 -> "completed" matches the product.
-                Rec::Exited => self.exited(task, 1, Some(code), if code == 0 { "completed" } else { "unknown" }),
+                // The product's `worker_exit_cause` (af-cli `managed.rs`, A1 #142): a stop the time limit caused is
+                // "unknown" even at exit 0; otherwise exit 0 is "completed", else "unknown" (never "cancelled":
+                // `interrupted` is false in these variants).
+                Rec::Exited => self.exited(
+                    task,
+                    1,
+                    code,
+                    if !shape.timed_out && code == Some(0) {
+                        "completed"
+                    } else {
+                        "unknown"
+                    },
+                ),
                 Rec::Stop => self.w.push(
                     "managed.stopped",
                     json!({"generation": 1, "invocation": invocation, "attempt": 1, "quiescent": true,
-                           "exit_code": code, "signal": null, "interrupted": false, "timed_out": false,
-                           "escaped": false, "output_truncated": false, "spawn_errno": null}),
+                           "exit_code": code, "signal": shape.signal, "interrupted": false,
+                           "timed_out": shape.timed_out, "escaped": false, "output_truncated": false,
+                           "spawn_errno": null}),
                     Some(task),
                     Some(1),
                 ),
             }
         }
         if dies {
-            self.dead.insert((task.to_string(), 1));
+            self.mark_dead(task, 1);
+        }
+    }
+
+    /// The supervisor of `(task, n)` died now: its generation never gets a stop receipt afterwards.
+    fn mark_dead(&mut self, task: &str, n: u64) {
+        let at = self.w.rows().len();
+        if self.dead.insert((task.to_string(), n)) {
+            self.dead_at.insert((task.to_string(), n), at);
         }
     }
 
@@ -736,8 +908,10 @@ impl XWorld {
     }
 
     /// The collection rule of `collect_branch` (af-cli `managed.rs`), from the ledger alone: cancelled → unknown,
-    /// replaced → nothing, a worker's `provider.error` (a consuming category → `task.failed{category}`, any other
-    /// → `task.unknown{provider_error}`), a non-zero exit → `task.failed{crash}`, else published.
+    /// replaced → nothing, then the judgment order timeout > signal > worker provider errors (a consuming category →
+    /// `task.failed{category}`, any other → `task.unknown{provider_error}`) > crash (`task.failed{crash}`) >
+    /// published, with the boot rule: a changed boot (the result is not read) closes `task.failed{unknown}` in place
+    /// of publishing. A generation launched before a namespace-only change is refused with no record.
     fn collect(&mut self, task: &str, n: u64) {
         let (alloc, invocation, base) = self.w.allocation(task, n).unwrap();
         if self.w.cancelled(task, n) {
@@ -747,6 +921,13 @@ impl XWorld {
                 Some(task),
                 Some(n),
             );
+            return;
+        }
+        // A generation launched before the host changed (`managed.started`'s epoch is the old one).
+        let stale = self.host != Host::Same && self.stale.contains(&(task.to_string(), n));
+        let boot_judged = stale && self.host == Host::Boot && self.h.mode == CollectorMode::F5;
+        if stale && !boot_judged {
+            // Today's af-cli (any host change) and F5′ after a namespace-only change: refuse, no record.
             return;
         }
         if self.w.kept(task, alloc) != Some(true) {
@@ -762,10 +943,11 @@ impl XWorld {
                 _ => None,
             })
             .collect();
-        let exit = rows_of(self.w.rows(), task, n).find_map(|r| match &r.payload {
-            Payload::ManagedStopped(s) => Some(s.exit_code),
+        let stop = rows_of(self.w.rows(), task, n).find_map(|r| match &r.payload {
+            Payload::ManagedStopped(s) => Some(s.clone()),
             _ => None,
         });
+        let exit = stop.as_ref().map(|s| s.exit_code);
         let name = |c: crate::taxonomy::ProviderCategory| {
             serde_json::to_value(c)
                 .unwrap()
@@ -773,48 +955,60 @@ impl XWorld {
                 .unwrap()
                 .to_string()
         };
-        if let Some(c) = errors.iter().find(|c| c.consumes_attempt()) {
-            self.w.push(
-                "task.failed",
-                json!({"cause": name(*c)}),
-                Some(task),
-                Some(n),
-            );
+        // The judgment order of `collect_branch`: timeout (beats signal) → signal → the worker's provider errors
+        // (first consuming category, else non-consuming only → unknown) → crash → (host unchanged: published;
+        // boot changed: `task.failed{unknown}`, F5′).
+        let sig = stop.as_ref().and_then(|s| {
+            if s.timed_out {
+                Some(("task.failed", json!({"cause": "timeout"})))
+            } else if s.signal.is_some() {
+                Some(("task.failed", json!({"cause": "signal"})))
+            } else {
+                None
+            }
+        });
+        let err = if let Some(c) = errors.iter().find(|c| c.consumes_attempt()) {
+            Some(("task.failed", json!({"cause": name(*c)})))
         } else if !errors.is_empty() {
-            self.w.push(
-                "task.unknown",
-                json!({"reason": "provider_error"}),
-                Some(task),
-                Some(n),
-            );
-        } else if exit != Some(Some(0)) {
-            self.w.push(
-                "task.failed",
-                json!({"cause": "crash"}),
-                Some(task),
-                Some(n),
-            );
+            Some(("task.unknown", json!({"reason": "provider_error"})))
         } else {
-            let candidate = format!("c-{task}-{n}");
-            let rev = self.w.content[&base];
-            self.w.content.insert(candidate.clone(), rev);
-            self.w.push(
-                "task.published",
-                json!({"generation": n, "invocation": invocation, "attempt": n, "candidate": candidate,
-                       "tree_hash": format!("T{candidate}"), "base_oid": base,
-                       "task_ref": format!("refs/heads/af/r/{task}-a{n}/head"),
-                       "changed_paths": ["src/x"], "changed_paths_digest": "d",
-                       "changed_paths_truncated": false}),
-                Some(task),
-                Some(n),
-            );
+            None
+        };
+        let first = if self.h.errors_first {
+            err.or(sig)
+        } else {
+            sig.or(err)
+        };
+        let verdict = first
+            .or_else(|| (exit != Some(Some(0))).then(|| ("task.failed", json!({"cause": "crash"}))))
+            .or_else(|| boot_judged.then(|| ("task.failed", json!({"cause": "unknown"}))));
+        if let Some((kind, payload)) = verdict {
+            self.w.push(kind, payload, Some(task), Some(n));
+            return;
         }
+        let candidate = format!("c-{task}-{n}");
+        let rev = self.w.content[&base];
+        self.w.content.insert(candidate.clone(), rev);
+        self.w.push(
+            "task.published",
+            json!({"generation": n, "invocation": invocation, "attempt": n, "candidate": candidate,
+                   "tree_hash": format!("T{candidate}"), "base_oid": base,
+                   "task_ref": format!("refs/heads/af/r/{task}-a{n}/head"),
+                   "changed_paths": ["src/x"], "changed_paths_digest": "d",
+                   "changed_paths_truncated": false}),
+            Some(task),
+            Some(n),
+        );
     }
 
     /// The controller's collection of every collectible stopped generation.
     fn collect_ready(&mut self) {
         for task in TASKS {
             for n in 1..=8u64 {
+                // Scenario H: the dead supervisor's t1 is collected by the `Pub1` event (a window for the host).
+                if self.scenario == Scenario::H && task == "t1" && n == 1 {
+                    continue;
+                }
                 if self.w.allocation(task, n).is_some() && self.collectible(task, n) {
                     self.collect(task, n);
                 }
@@ -1055,7 +1249,7 @@ impl XWorld {
 
     fn enabled(&self) -> Vec<Xe> {
         self.scenario
-            .events()
+            .events(self.h)
             .into_iter()
             .filter(|e| !self.used.contains(&e.slot()) && self.can(*e))
             .collect()
@@ -1076,6 +1270,8 @@ impl XWorld {
                 let t = task(if matches!(e, Xe::End1(_)) { 1 } else { 2 });
                 self.w.allocation(t, 1).is_some()
                     && !self.w.stopped(t, 1)
+                    // A dead supervisor (a reboot killed it with its worker) ends nothing and writes no receipt.
+                    && (self.h.dead_ends || !self.dead.contains(&(t.to_string(), 1)))
                     && (o == Outcome::Ok || !self.w.cancelled(t, 1))
             }
             Xe::Pub1 | Xe::Pub2 => self.collectible(task(if e == Xe::Pub1 { 1 } else { 2 }), 1),
@@ -1086,6 +1282,9 @@ impl XWorld {
                     && self.w.observed() == self.w.head()
             }
             Xe::IntRestore => self.drifted,
+            Xe::HostBoot | Xe::HostNs => {
+                self.host == Host::Same && self.w.stopped("t1", 1) && !self.w.resolved("t1", 1)
+            }
         }
     }
 
@@ -1175,6 +1374,35 @@ impl XWorld {
                 self.w.settle();
                 self.drifted = false;
             }
+            Xe::HostBoot | Xe::HostNs => {
+                self.host = if e == Xe::HostBoot {
+                    Host::Boot
+                } else {
+                    Host::Ns
+                };
+                // Only a generation that already has its stop receipt is collected later from another host
+                // state. A generation whose supervisor is still alive collects in its own namespace (a host
+                // namespace event leaves it alone); a reboot kills a running worker before any stop receipt, so
+                // its supervisor is dead and no stop ever comes.
+                let all: Vec<(String, u64)> = [("t1", 1u64), ("t2", 1)]
+                    .into_iter()
+                    .chain((2..=8).flat_map(|n| [("t1", n), ("t2", n)]))
+                    .filter(|(t, n)| self.w.allocation(t, *n).is_some())
+                    .map(|(t, n)| (t.to_string(), n))
+                    .collect();
+                self.stale = all
+                    .iter()
+                    .filter(|(t, n)| self.w.stopped(t, *n))
+                    .cloned()
+                    .collect();
+                if e == Xe::HostBoot {
+                    for (t, n) in all {
+                        if !self.w.stopped(&t, n) {
+                            self.mark_dead(&t, n);
+                        }
+                    }
+                }
+            }
         }
         self.drive();
     }
@@ -1243,6 +1471,17 @@ impl XWorld {
                 self.fail(&format!("the cancelled {task} attempt {n} was integrated"));
             }
         }
+        for ((task, n), at) in &self.dead_at {
+            if rows[*at..].iter().any(|r| {
+                matches!(r.payload, Payload::ManagedStopped(_))
+                    && r.task.as_deref() == Some(task.as_str())
+                    && r.attempt == Some(*n)
+            }) {
+                self.fail(&format!(
+                    "H: the dead supervisor's {task}/{n} got a stop receipt after its death"
+                ));
+            }
+        }
         for ((task, n), o) in &self.truth {
             if *o != Outcome::Ok
                 && self
@@ -1259,6 +1498,7 @@ impl XWorld {
                 "{task}/{n} has a provider-reported worker error and a task.published"
             ));
         }
+        self.check_close_records();
         let decision = self.w.state.decide();
         if matches!(
             decision,
@@ -1321,6 +1561,70 @@ impl XWorld {
         // (Every cancel the harness would push is a deferred rotation allocated before the confirmation, so P4's
         // equality already implies it is in `cancel_due`.)
         recovery::of_decision(rows, &self.w.state.decide()).map(|(class, _)| class)
+    }
+
+    /// How a generation was closed: `task.published`, `task.failed{cause}` or `task.unknown{reason}`.
+    fn closes(&self, task: &str, n: u64) -> Vec<String> {
+        rows_of(self.w.rows(), task, n)
+            .filter_map(|r| match &r.payload {
+                Payload::TaskPublished(_) => Some("task.published".to_string()),
+                Payload::TaskFailed(f) => Some(format!("task.failed{{{:?}}}", f.cause)),
+                Payload::TaskUnknown(u) => Some(format!("task.unknown{{{:?}}}", u.reason)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// At most one close record per `(task, attempt)`; in scenario H the dead supervisor's t1/1 is closed exactly as
+    /// its ground truth says (PREREG §8: timeout > signal > provider errors > crash > unknown/published).
+    fn check_close_records(&self) {
+        for task in TASKS {
+            for n in 1..=8u64 {
+                let c = self.closes(task, n);
+                if c.len() > 1 {
+                    self.fail(&format!("{task}/{n} has {} close records: {c:?}", c.len()));
+                }
+            }
+        }
+        if self.scenario != Scenario::H {
+            return;
+        }
+        let got = self.closes("t1", 1);
+        let Some(got) = got.first() else { return };
+        let boot = self.host == Host::Boot && self.stale.contains(&("t1".to_string(), 1));
+        let want = match self.truth.get(&("t1".to_string(), 1)) {
+            None if boot => "task.failed{Unknown}",
+            None => "task.published",
+            Some(Outcome::Err) => "task.unknown{ProviderError}",
+            Some(Outcome::Fail) => "task.failed{ContextLimit}",
+            Some(Outcome::CrashSignal | Outcome::CrashSigErr) => "task.failed{Signal}",
+            Some(Outcome::CrashTimeout) => "task.failed{Timeout}",
+            Some(Outcome::CrashExit) => "task.failed{Crash}",
+            Some(o) => unreachable!("{o:?} is not a scenario H truth"),
+        };
+        if got != want {
+            self.fail(&format!(
+                "H: t1/1 was closed {got}, its ground truth ({:?}) says {want}",
+                self.truth.get(&("t1".to_string(), 1))
+            ));
+        }
+    }
+
+    /// Scenario H, at a leaf: every stopped generation got exactly one close record.
+    fn check_one_close_each(&self) {
+        for task in TASKS {
+            for n in 1..=8u64 {
+                if self.w.allocation(task, n).is_some()
+                    && self.w.stopped(task, n)
+                    && self.closes(task, n).len() != 1
+                {
+                    self.fail(&format!(
+                        "H: {task}/{n} is stopped with {:?} close records",
+                        self.closes(task, n)
+                    ));
+                }
+            }
+        }
     }
 
     /// The recovery class of a Decision of this world.
@@ -1386,7 +1690,7 @@ impl XWorld {
     /// `unknown_unresolved`.
     fn complete(&mut self) {
         self.used
-            .extend(self.scenario.events().iter().map(|e| e.slot()));
+            .extend(self.scenario.events(self.h).iter().map(|e| e.slot()));
         for _ in 0..32 {
             if self.w.done() {
                 return;
@@ -1541,7 +1845,21 @@ fn bfs(scenario: Scenario, prefixes: bool, needs_exited: bool) -> Report {
 }
 
 fn bfs_with(scenario: Scenario, prefixes: bool, needs_exited: bool, old_order: bool) -> Report {
-    let start = XWorld::start(scenario, needs_exited, old_order);
+    bfs_core(scenario, prefixes, needs_exited, old_order, HCfg::default())
+}
+
+fn bfs_h(h: HCfg, prefixes: bool) -> Report {
+    bfs_core(Scenario::H, prefixes, false, false, h)
+}
+
+fn bfs_core(
+    scenario: Scenario,
+    prefixes: bool,
+    needs_exited: bool,
+    old_order: bool,
+    h: HCfg,
+) -> Report {
+    let start = XWorld::start(scenario, needs_exited, old_order, h);
     let mut report = Report::default();
     let mut visited: BTreeMap<[u8; 32], usize> = BTreeMap::new();
     let mut nodes = vec![Node::default()];
@@ -1625,6 +1943,9 @@ fn bfs_with(scenario: Scenario, prefixes: bool, needs_exited: bool, old_order: b
                 check_prefixes(&w.w.state, &end.w.rows()[from..], &end, &mut report);
             }
             let _ = end.check_full();
+            if scenario == Scenario::H {
+                end.check_one_close_each();
+            }
             let done = end.w.done();
             nodes[id].leaf_done = Some(done);
             report.leaves += 1;
@@ -1680,7 +2001,7 @@ fn bfs_with(scenario: Scenario, prefixes: bool, needs_exited: bool, old_order: b
             }
             Some(recovery::Class::AbortOnly) => {
                 if noedit[i] {
-                    let w = XWorld::replay(scenario, needs_exited, old_order, &n.path);
+                    let w = XWorld::replay(scenario, needs_exited, old_order, h, &n.path);
                     w.fail("P1: an abort-only state reaches run.done without a new SPEC edit");
                 }
                 report.abort_only += 1;
@@ -1878,6 +2199,93 @@ const PIN_D_PREFIXES: u64 = 1898;
 const PIN_E: Walk = (192, 199, 74, 4, 0, 4, 0);
 const PIN_E_PREFIXES: u64 = 2236;
 const PIN_E_CLEAN: Walk = (52, 51, 20, 2, 0, 2, 0);
+
+const PIN_H: Walk = (93, 92, 42, 5, 28, 0, 4);
+const PIN_H_PREFIXES: u64 = 1049;
+
+const H_BOOT_F5: HCfg = HCfg {
+    mode: CollectorMode::F5,
+    boot: true,
+    ns: false,
+    errors_first: false,
+    dead_ends: false,
+};
+
+/// Mutation check of the dead-supervisor rule: with `End` re-allowed for a dead generation, End1(CrashOk) → HostBoot
+/// → End2(Ok) writes a stop receipt after the reboot, and the independent check in `check_base` fails it.
+#[test]
+#[should_panic(expected = "H: the dead supervisor's t2/1 got a stop receipt after its death")]
+fn scenario_h_a_dead_supervisor_never_writes_a_stop_receipt() {
+    let _ = bfs_h(
+        HCfg {
+            dead_ends: true,
+            ..H_BOOT_F5
+        },
+        false,
+    );
+}
+
+/// Scenario H, today's collector (PREREG §8, prediction 1): after a boot change a stopped, uncollected t1 is refused
+/// with no record, so no event moves a `resume_closed` state.
+#[test]
+#[should_panic(
+    expected = "INV-9: a resume_closed state no event moves [scenario H, ordering: [End1(CrashOk), End2(Ok), HostBoot]]"
+)]
+fn scenario_h_current_collector_stalls_after_a_boot_change() {
+    let _ = bfs_h(
+        HCfg {
+            mode: CollectorMode::Current,
+            ..H_BOOT_F5
+        },
+        false,
+    );
+}
+
+/// Prediction 2: F5′ closes every variant after a boot change (S10, INV-9, S7, one close record each).
+#[test]
+fn scenario_h_f5_closes_every_variant_after_a_boot_change() {
+    let r = bfs_h(H_BOOT_F5, false);
+    assert_eq!(walk(&r), PIN_H, "{r:#?}");
+    assert_eq!((r.leaves, r.leaves_abort_only), (42, 12), "{r:#?}");
+}
+
+/// Prediction 3: F5′ does not help a permanent namespace change (the partial fix; F2′ + F7 are next).
+#[test]
+#[should_panic(
+    expected = "INV-9: a resume_closed state no event moves [scenario H, ordering: [End1(CrashOk), End2(Ok), HostNs]]"
+)]
+fn scenario_h_f5_still_stalls_after_a_permanent_namespace_change() {
+    let _ = bfs_h(
+        HCfg {
+            boot: false,
+            ns: true,
+            ..H_BOOT_F5
+        },
+        false,
+    );
+}
+
+#[test]
+fn scenario_h_prefixes() {
+    let r = bfs_h(H_BOOT_F5, true);
+    assert_eq!((walk(&r), r.prefixes), (PIN_H, PIN_H_PREFIXES), "{r:#?}");
+}
+
+/// Mutation check: a collector that judges the worker's provider errors before the signal closes a signalled
+/// worker with a non-consuming error `task.unknown`, not `task.failed{signal}` (PREREG §8 order).
+#[test]
+#[should_panic(
+    expected = "H: t1/1 was closed task.unknown{ProviderError}, its ground truth (Some(CrashSigErr)) says task.failed{Signal}"
+)]
+fn scenario_h_f5_order_matters() {
+    let _ = bfs_h(
+        HCfg {
+            errors_first: true,
+            ..H_BOOT_F5
+        },
+        false,
+    );
+}
 
 #[test]
 fn only_a_quiescent_stop_ends_a_running_generation() {

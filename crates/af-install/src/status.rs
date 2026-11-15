@@ -349,6 +349,7 @@ fn recovery(
                 af_core::recovery::managed_unknown_unproven(records),
                 af_core::recovery::provider_closed(records),
                 class == af_core::recovery::Class::AbortOnly,
+                result_unread(records),
             ) {
                 if tag {
                     out["state"] = json!("managed_unknown");
@@ -363,6 +364,26 @@ fn recovery(
     }
 }
 
+/// A single managed attempt the collector closed `task.failed{cause: unknown}`
+/// (the boot changed after its stop receipt; its result was never read).
+fn result_unread(records: &[af_core::ledger::Record]) -> bool {
+    use af_core::record::Payload;
+    use af_core::taxonomy::FailedCause;
+    let fans_out = af_core::next::fold(records).graph().is_some_and(|g| {
+        g.graph
+            .nodes
+            .iter()
+            .any(|n| n.kind == af_core::graph::Kind::FanOut)
+    });
+    !fans_out
+        && records.iter().any(
+            |r| matches!(&r.payload, Payload::TaskFailed(f) if f.cause == FailedCause::Unknown),
+        )
+        && records
+            .iter()
+            .any(|r| matches!(r.payload, Payload::ManagedAllocated(_)))
+}
+
 /// The `recovery.state` tag and `recovery.detail` of a run with a generation
 /// the controller cannot advance (proposal parallel-fanout §10.5): `unproven` —
 /// a stop authority nobody proved, or the bounded generation is exhausted (the
@@ -375,8 +396,15 @@ fn managed_unknown_detail(
     unproven: bool,
     provider: bool,
     abort_only: bool,
+    unread: bool,
 ) -> Option<(bool, String)> {
-    let unproven_text = "managed stop authority is unproven or the bounded generation is exhausted; abort preserves generation and owner; abort is not stop or cleanup proof";
+    let unproven_text = if unread && !provider {
+        // The stop is proven; the collector closed the attempt without
+        // reading the generation because the boot epoch changed.
+        "the worker's result was not read: the boot changed after its stop was recorded, so the collector closed the attempt (task.failed, cause unknown) without reading the generation (the stop is proven; the generation is preserved); abort preserves generation and owner; abort is not stop or cleanup proof"
+    } else {
+        "managed stop authority is unproven or the bounded generation is exhausted; abort preserves generation and owner; abort is not stop or cleanup proof"
+    };
     let provider_text = "a branch worker's provider error closed its generation as unknown (that stop is proven; no automatic provider retry of a worker exists); unless a SPEC or plan revision gives the branch a new attempt (or drops it), the run ends at unknown_unresolved, where abort is the only exit";
     match (unproven, provider) {
         (true, true) => Some((true, format!("{provider_text}; also {unproven_text}"))),
@@ -392,19 +420,19 @@ mod managed_unknown_detail_tests {
 
     #[test]
     fn each_cause_is_named_and_none_hides_another() {
-        let (tag, both) = managed_unknown_detail(true, true, true).unwrap();
+        let (tag, both) = managed_unknown_detail(true, true, true, false).unwrap();
         assert!(tag);
         assert!(
             both.contains("provider error closed its generation")
                 && both.contains("also managed stop authority is unproven"),
             "{both}"
         );
-        let (tag, provider) = managed_unknown_detail(false, true, true).unwrap();
+        let (tag, provider) = managed_unknown_detail(false, true, true, false).unwrap();
         assert!(
             tag && provider.contains("that stop is proven") && !provider.contains("unproven"),
             "{provider}"
         );
-        let (tag, unproven) = managed_unknown_detail(true, false, true).unwrap();
+        let (tag, unproven) = managed_unknown_detail(true, false, true, false).unwrap();
         assert!(
             tag && unproven.starts_with("managed stop authority is unproven")
                 && !unproven.contains("provider error"),
@@ -414,7 +442,7 @@ mod managed_unknown_detail_tests {
 
     #[test]
     fn an_unproven_stop_keeps_its_state_beside_any_block_as_the_single_path_always_had() {
-        let (tag, text) = managed_unknown_detail(true, false, false).unwrap();
+        let (tag, text) = managed_unknown_detail(true, false, false, false).unwrap();
         assert!(
             tag && text.starts_with("managed stop authority is unproven"),
             "{text}"
@@ -424,15 +452,15 @@ mod managed_unknown_detail_tests {
     #[test]
     fn a_closed_branch_beside_another_block_is_detailed_without_the_tag_and_says_what_releases_it()
     {
-        let (tag, text) = managed_unknown_detail(false, true, false).unwrap();
+        let (tag, text) = managed_unknown_detail(false, true, false, false).unwrap();
         assert!(
             !tag && text.contains(
                 "unless a SPEC or plan revision gives the branch a new attempt (or drops it)"
             ),
             "{text}"
         );
-        assert_eq!(managed_unknown_detail(false, false, true), None);
-        assert_eq!(managed_unknown_detail(false, false, false), None);
+        assert_eq!(managed_unknown_detail(false, false, true, false), None);
+        assert_eq!(managed_unknown_detail(false, false, false, false), None);
     }
 }
 

@@ -147,10 +147,32 @@ def test_late_handoff_binding_cannot_be_adopted(af_bin: Path, tmp_path: Path):
     path.write_text(json.dumps(value))
     result = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
     assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == allocation["expected_integration"]
-    assert result.returncode == 2 and "stale_binding" in result.stderr
+    assert result.returncode == 2 and "stale_binding" in result.stdout
+    closed = json.loads(result.stdout.splitlines()[0])
+    assert (closed["result"], closed["cause"]) == ("closed", "invalid_output"), closed
     assert not mh.records(rp, body, "managed.collected") and not mh.records(rp, body, "managed.applied")
     row = next(r for r in sh.report(sh.af(rp, "status", "--run", body["run"]))["runs"] if r["run"] == body["run"])
     assert row["recovery"]["class"] == "abort_only" and row["recovery"]["state"] == "managed_unknown"
+
+
+def test_continue_reports_a_stale_binding_close_in_collected(af_bin: Path, tmp_path: Path):
+    rp, body = mh.setup(af_bin, tmp_path)
+    process = mh.start(rp, body, {"AF_TEST_MANAGED_PAUSE": "stopped"})
+    allocation = mh.allocated(rp, body)
+    mh.wait(lambda: _paused(process))
+    process.kill()
+    process.communicate(timeout=10)
+    path = Path(allocation["path"]) / ".agent-flow-scratch/handoff.json"
+    value = json.loads(path.read_text())
+    value["binding"]["attempt"] -= 1
+    path.write_text(json.dumps(value))
+    result = sh.af(rp, "continue", "--run", body["run"])
+    report = json.loads(result.stdout.splitlines()[0]) if result.stdout else {}
+    rows = report.get("collected")
+    assert isinstance(rows, list) and len(rows) == 1, "collected is not exactly one row"
+    row = rows[0]
+    assert (row.get("result"), row.get("cause")) == ("closed", "invalid_output"), "collected row is not closed/invalid_output"
+    assert "stale_binding" in str(row.get("detail")), "collected row detail lacks the stale_binding category"
 
 
 def test_wrong_cancel_task_cannot_stop_or_reassign_the_worker(af_bin: Path, tmp_path: Path):
@@ -304,13 +326,16 @@ def test_stopped_invalid_handoff_is_abort_only_without_relaunch(af_bin: Path, tm
     rp, body = mh.setup(af_bin, tmp_path, mh.FINISH + tail)
     process = mh.start(rp, body)
     allocation = mh.allocated(rp, body)
+    allocated_task = mh.records(rp, body, "managed.allocated")[0]["task"]
     process.communicate(timeout=45)
     assert process.returncode == 2
     assert mh.records(rp, body, "managed.stopped")[0]["payload"]["quiescent"]
     assert mh.records(rp, body, "task.failed")[0]["payload"]["cause"] == "invalid_output"
     row = next(r for r in sh.report(sh.af(rp, "status", "--run", body["run"]))["runs"] if r["run"] == body["run"])
     assert row["recovery"]["class"] == "abort_only" and row["recovery"]["state"] == "managed_unknown"
-    assert sh.af(rp, "run-tasks", "--collect", "--run", body["run"]).returncode == 2
+    repeat = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
+    assert repeat.returncode == 0, repeat.stdout + repeat.stderr
+    assert json.loads(repeat.stdout.splitlines()[0]) == {"run": body["run"], "task": allocated_task, "attempt": allocation["attempt"], "result": "already_closed", "cause": "invalid_output"}
     assert sh.af(rp, "run-tasks", "--run", body["run"], "--provider", "codex").returncode == 2
     assert len(mh.records(rp, body, "worker.started")) == 1
     assert not mh.records(rp, body, "managed.applied")
@@ -334,7 +359,9 @@ path.write_text(json.dumps(handoff))
     task_ref = subprocess.run(["/usr/bin/git", "show-ref", "--verify", "--quiet", allocation["task_ref"]], cwd=rp.leader, capture_output=True, timeout=10)
     assert task_ref.returncode == 1, "unsupported handoff published a task ref"
     assert process.returncode == 2, out + err
-    assert "managed first unit unsupported open_decisions; generation preserved" in err
+    report = json.loads(out.splitlines()[0])
+    assert (report["result"], report["cause"], report["attempt"]) == ("closed", "invalid_output", allocation["attempt"]), report
+    assert report["generation_preserved"] is True and "unsupported open_decisions" in report["detail"], report
     assert mh.records(rp, body, "managed.stopped")[0]["payload"]["quiescent"]
     assert mh.records(rp, body, "task.failed")[0]["payload"]["cause"] == "invalid_output"
     assert not mh.records(rp, body, "managed.collected")

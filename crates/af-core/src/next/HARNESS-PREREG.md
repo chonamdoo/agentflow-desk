@@ -235,6 +235,64 @@ cargo-mutants(전체 af-core lib, §6.2 (c) 사전등록 실행) 결과를 본 �
   seam을 긍정 단언으로 대신한다). 원문은 `e73d505`의 `tests/test_fanout_provider_error.py`에 있다. 재현 원장은 구 순서의 증거로
   남긴다(fixture README).
 
+## 8. 사전등록 v4 — host 변경 사건 (2026-11-15, 모형을 바꾸기 전에 커밋)
+
+사용자 결정(`docs/design/proposals/managed-host-change-stall.md`): F5′ + F3을 구현한다. 하니스 모형에 다음을 더한다.
+
+- 새 시나리오 H(fan-out, t1·t2): t1의 supervisor가 stop receipt까지 쓰고 수거 전에 죽는 crash 변형(결과: 깨끗한 exit 0, 비소비
+  오류, 소비 오류, signal, timeout+signal, crash; 각각 A′ 순서로 stop receipt까지 기록)과, 그 뒤의 환경 사건 `HostBoot`(boot
+  epoch 변경)·`HostNs`(같은 boot의 PID namespace 변경, 영구). t2는 정상(Ok).
+- 수거기 모형 두 판: (a) **지금 동작** — host 변경 뒤에는 기록 없이 거부, (b) **F5′** — boot 변경이면 원장 판정 순서(timeout >
+  signal > 공급자 보고 오류(첫 소비 범주 / 비소비만이면 `task.unknown{provider_error}`) > crash > `task.failed{unknown}`)로 닫고,
+  namespace만 다르면 기록 없이 거부.
+- `max_attempts` 여유가 있으면 `task.failed` 뒤 새 attempt, 없으면 `attempt_cap`.
+
+예측(모형을 바꾸기 전):
+
+1. (a) 지금 동작 모형: `HostBoot` 뒤 stop·미수거 t1에서 INV-9 위반("a resume_closed state no event moves"). 첫 반례 순서는 깨끗한
+   exit 0 변형 + `HostBoot`. (should_panic으로 고정)
+2. (b) F5′ 모형 + `HostBoot`: 모든 변형이 S10·INV-9·S7을 지킨다. 끝 상태는 `done`(재배정된 attempt가 통과) 또는 AbortOnly
+   `blocked`(비소비 오류 → `unknown_unresolved`, 또는 `attempt_cap`). 각 변형의 닫힘 기록은 정확히 하나다.
+3. (b) F5′ 모형 + `HostNs`(영구): INV-9 위반이 **남는다**(부분 해결의 확인; F2′ + F7은 다음 항목). should_panic으로 고정한다.
+4. A–E의 고정값(`PIN_A`–`PIN_E`, prefix 수, `PIN_E_CLEAN`)은 바뀌지 않는다(새 사건은 H에만 연다).
+5. e2e(af-cli): RED 시험(`tests/test_host_change_stall.py`)은 현재 main에서 RED이고 구현 뒤 GREEN이다. af-cli를 "boot 변경이면
+   기록 없이 거부"로 되돌린 수동 변이에서 다시 RED.
+
+
+### 8.1 결과 (모형 변경 뒤)
+
+| 예측 | 결과 |
+|---|---|
+| 1. 지금 동작 모형은 `HostBoot` 뒤 INV-9 위반 | 성립. 첫 반례 순서는 `[End1(CrashOk), End2(Ok), HostBoot]`(예측은 t2 종료 전 순서였다 — t2가 아직 돌면 그 암묵적 stop이 Decision을 움직여 INV-9가 성립하므로, 위반은 t2가 끝난 뒤에 나온다). `scenario_h_current_collector_stalls_after_a_boot_change`(should_panic) |
+| 2. F5′ 모형 + `HostBoot`는 S10·INV-9·S7을 지키고 닫힘은 1회 | 성립. `PIN_H` = (114, 113, 49, 7, 35, 0, 5). 잎 49: `done` 42, AbortOnly `unknown_unresolved` 7(비소비 오류 변형 → `task.unknown{provider_error}`). `attempt_cap` 끝은 0(`max_attempts` 2에서 실패 하나 뒤의 attempt 2가 늘 통과하므로 도달하지 않음 — 이 경우는 e2e로 본다). 닫힘 기록: 모든 시나리오에서 (task, attempt)마다 최대 1개, H의 잎에서는 stop 된 generation마다 정확히 1개이고 변형의 기대 닫힘(ground truth)과 일치 |
+| 3. F5′ + `HostNs`(영구)는 INV-9 위반 잔존 | 성립. `[End1(CrashOk), End2(Ok), HostNs]`(should_panic). 부분 해결의 확인 |
+| 4. A–E 고정값 불변 | 성립(`PIN_A`–`PIN_E`, `PIN_E_CLEAN`, 모든 prefix 수, 부가 고정값) |
+
+- H prefix 절단: 1414(`PIN_H_PREFIXES`; 처음 1492, 검토 뒤 살아 있는 supervisor의 generation을 stale로 보지 않고 `HostBoot`가 stop
+  전 supervisor를 죽이게 고쳐 1414. `PIN_H`와 should_panic 순서는 그대로).
+- 판정 순서 변이: 공급자 오류를 signal보다 먼저 보는 모형 스위치에서 "t1/1 was closed task.unknown{ProviderError}, its ground truth
+  says task.failed{Signal}"로 실패(`scenario_h_f5_order_matters`, should_panic). S10만으로는 이 순서를 볼 수 없고, 닫힘 기록의
+  ground truth 검사가 잡는다(t1 변형에 signal + 비소비 오류 `CrashSigErr`를 더했다).
+- 모형 변경: 수거기 모형의 판정을 timeout > signal > 공급자 오류 > crash > 게시로 맞췄다(예전 모형은 signal을 crash로 다뤘다;
+  A–E에는 영향 없음). 상태 키에 host 상태와 stale(host 사건 전에 launch된 generation) 집합을 넣었다(A–E에서는 상수).
+- **결과 정정 (Codex 검토, 모형 결함 수정 후 재산출)**: 처음 판의 H 모형은 `HostBoot`가 stop 전 supervisor를 죽인 뒤에도 그
+  generation의 종료 사건(`End2` 등)을 막지 않았다. 그래서 `[End1(CrashOk), HostBoot, End2(Ok)]`처럼 죽은 supervisor가 뒤늦게 stop
+  receipt를 쓰고 게시되는, 실제로는 불가능한 경로가 열거에 섞였다. 죽은 generation의 종료 사건을 금지하고, "죽은 supervisor의
+  generation에 죽은 뒤 stop receipt가 생기지 않는다"를 독립 검사로 더했다(`scenario_h_a_dead_supervisor_never_writes_a_stop_receipt`,
+  그 금지를 끈 스위치에서 should_panic). 위 표의 예측 판정(1–4)은 그대로 성립한다. 값만 바뀐다.
+
+  | | 수정 전 | 수정 후 |
+  |---|---|---|
+  | `PIN_H` | (114, 113, 49, 7, 35, 0, 5) | (93, 92, 42, 5, 28, 0, 4) |
+  | `PIN_H_PREFIXES` | 1414 | 1049 |
+  | 잎(끝 상태) | 49 = `done` 42 + AbortOnly 7 | 42 = `done` 30 + AbortOnly 12 |
+
+  should_panic 세 개(지금 동작의 boot 정지, namespace 정지, 판정 순서 변이)의 순서·문구는 그대로다.
+- 예측 5(e2e): 성립. `tests/test_host_change_stall.py` 59개 — 현재 main에서 36 RED·23 guard, F5′+F3 구현 뒤 59/59 GREEN. 수동
+  변이: boot 변경에서 기록 없이 거부(지금 동작)로 되돌리면 33개 RED(나머지는 guard와 F3 반환 계약만 필요한 시험), 판정 순서를
+  공급자 오류 먼저로 바꾸면 4개 RED(`signal_beats_error`, `signal_beats_consuming_error`, `timeout_beats_error`,
+  `test_fanout_provider_error::test_a_signal_the_controller_sees_outranks_a_provider_error`).
+
 ## 5. 결과 (2026-11-15)
 
 하니스 코드는 `revision_interleavings/exhaustive_ext.rs`, 씨앗 도구는 `crates/af-cli/examples/harness_seeds.rs` +
