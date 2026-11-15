@@ -64,9 +64,9 @@ def setup(af_bin: Path, tmp_path: Path, worker: str):
     return rp, body
 
 
-def launch(rp, body, task: str) -> subprocess.Popen:
+def launch(rp, body, task: str, extra: dict | None = None) -> subprocess.Popen:
     return subprocess.Popen([str(rp.binary), "run-tasks", "--run", body["run"], "--provider", "claude", "--task", task],
-                            cwd=rp.leader, env=ih.env(rp.home, {"GIT_DIR": str(rp.common), "GIT_WORK_TREE": str(rp.leader)}),
+                            cwd=rp.leader, env=ih.env(rp.home, {"GIT_DIR": str(rp.common), "GIT_WORK_TREE": str(rp.leader), **(extra or {})}),
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
 
 
@@ -158,6 +158,88 @@ def test_a_non_consuming_error_with_exit_0_and_a_valid_handoff_is_never_a_candid
     run_both(rp, body)
     assert causes(rp, body, "task.unknown", "t1") == [(1, {"reason": "provider_error"})]
     assert not tp.of_task(rp, body, "task.published", "t1")
+
+
+class KnownGapFalseCandidate(AssertionError):
+    """Raised only by the known-gap guard's final check, so its `xfail(raises=…)` never hides a broken precondition."""
+
+
+def expect_followup(result: subprocess.CompletedProcess[str], what: str, *, results: tuple[str, ...] = ()) -> None:
+    """A follow-up CLI call of the known-gap guard answered as intended (a plain AssertionError otherwise, never
+    `KnownGapFalseCandidate`, so a broken CLI call fails the strict xfail instead of hiding inside it). Messages carry
+    only the exit code, the key count and fixed-key booleans, never output text or key names (it may carry ledger payloads)."""
+    first = result.stdout.splitlines()[0] if result.stdout else ""
+    try:
+        report = json.loads(first)
+    except ValueError:
+        report = None
+    if not isinstance(report, dict):
+        raise AssertionError(f"{what}: exit {result.returncode}, the first output line is not a JSON report")
+    if "error" in report or result.returncode not in (0, 2):
+        raise AssertionError(
+            f"{what}: exit {result.returncode}, {len(report)} keys; has_error={'error' in report}, "
+            f"has_decision={isinstance(report.get('decision'), dict)}, has_result={'result' in report}")
+    # `continue` here ends blocked (exit 2, no reviewer in the fixture) with a decision; `--collect` answers `result`.
+    if results:
+        if report.get("result") not in results or result.returncode != 0:
+            got = report.get("result")
+            raise AssertionError(f"{what}: exit {result.returncode}, result is {type(got).__name__}, one of the expected values: {got in results}")
+    elif not isinstance(report.get("decision"), dict):
+        raise AssertionError(f"{what}: exit {result.returncode}, no decision in the report ({len(report)} keys; has_decision={isinstance(report.get('decision'), dict)}, has_result={'result' in report}, has_error={'error' in report})")
+
+
+@pytest.mark.xfail(strict=True, raises=KnownGapFalseCandidate, reason="§10.5 남은 틈: managed.stopped 뒤 supervisor crash → 오류 worker 산출물이 후보·통합됨 (harness PREREG d)")
+def test_a_supervisor_that_dies_after_the_stop_receipt_leaves_no_false_candidate_known_gap(af_bin: Path, tmp_path: Path):
+    """Pre-registered RED guard (`crates/af-core/src/next/HARNESS-PREREG.md` §4; proposal §10.5 "남은 틈").
+
+    The supervisor appends `managed.stopped`, then each `provider.error`, then `cost.call`, then `worker.exited` as
+    separate appends. If it dies right after `managed.stopped` (the `AF_TEST_KILL_AFTER=managed.stopped` seam, given
+    to t1's supervisor only), only the quiescent stop receipt is left. `collect_branch` then sees no provider error
+    and, the worker having exited 0 with a valid handoff, publishes a candidate: a false candidate for a worker that
+    reported a provider error. The rule "a worker that reported a provider error is never a candidate" holds only
+    when that record exists. This asserts the CORRECT behaviour and is expected to fail on current code."""
+    rp, body = setup(af_bin, tmp_path, fail_t1_once("overloaded", tail="raise SystemExit(0)"))
+    second = launch(rp, body, "t2")
+    tp.wait(lambda: tp.of_task(rp, body, "worker.started", "t2"))
+    first = launch(rp, body, "t1", {"AF_TEST_KILL_AFTER": "managed.stopped"})
+    code, _, _ = tp.done_with(first)
+    second_code = tp.done_with(second)[0]
+    # No bare `assert` over records or CLI output below: pytest's assertion rewriting would print the evaluated
+    # expressions (payloads, stdout). Messages carry only counts, kinds, seq, attempt and exit codes.
+    if second_code != 0:
+        raise AssertionError(f"t2's supervisor exit {second_code}")
+    if code != -signal.SIGKILL:
+        raise AssertionError(f"t1's supervisor must die at the seam, exit {code}")
+    stopped = [r["payload"] for r in tp.of_task(rp, body, "managed.stopped", "t1")]
+    stop_ok = len(stopped) == 1 and bool(stopped[0]["quiescent"]) and stopped[0].get("exit_code") == 0
+    if not stop_ok:
+        raise AssertionError(
+            f"precondition: t1 has {len(stopped)} managed.stopped, first quiescent={bool(stopped[0]['quiescent']) if stopped else None}, "
+            f"exit_code_zero={stopped[0].get('exit_code') == 0 if stopped else None}")
+    # A fix that writes provider.error before managed.stopped trips this precondition by design; the message names the seam.
+    n_error = len(tp.of_task(rp, body, "provider.error", "t1"))
+    if n_error:
+        raise AssertionError(f"precondition: the seam (after managed.stopped) hit after provider.error ({n_error} records)")
+    n_exited = len(tp.of_task(rp, body, "worker.exited", "t1"))
+    if n_exited:
+        raise AssertionError(f"precondition: the seam (after managed.stopped) hit after worker.exited ({n_exited} records)")
+    followups = []
+    for i in range(2):
+        followups.append((sh.cont(rp, body["run"]), f"continue #{i + 1}", ()))
+        followups.append((
+            sh.af(rp, "run-tasks", "--collect", "--run", body["run"], "--task", "t1"),
+            f"run-tasks --collect #{i + 1}", ("collected", "already_collected")))
+    followups.append((sh.cont(rp, body["run"]), "continue #3", ()))
+    ledger = [(r["seq"], r["type"], r.get("attempt")) for r in tp.records(rp, body) if r.get("task") == "t1"]
+    published = [r for r in tp.of_task(rp, body, "task.published", "t1") if r["attempt"] == 1]
+    if published:
+        # Only here do the follow-ups matter: an unexpected CLI error after the false publish must fail the strict
+        # xfail as an error, not hide inside the XFAIL. When nothing is published the test XPASSes (strict: the gap is fixed).
+        for result, what, results in followups:
+            expect_followup(result, what, results=results)
+        raise KnownGapFalseCandidate(
+            "a worker that reported a provider error (overloaded) became a candidate because the supervisor died after "
+            f"managed.stopped and before provider.error; t1 records after collection (seq, kind, attempt): {ledger}")
 
 
 def test_a_consuming_category_outranks_a_non_consuming_one_of_the_same_attempt(af_bin: Path, tmp_path: Path):
