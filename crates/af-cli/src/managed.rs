@@ -855,7 +855,9 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         &[],
         &argv,
         supervise::Limits {
-            timeout: Duration::from_secs(3600),
+            timeout: Duration::from_secs(limit_from(
+                seam_value(|key| std::env::var(key).ok()).as_deref(),
+            )),
             grace: Duration::from_secs(1),
             output_limit: 1024 * 1024,
         },
@@ -971,7 +973,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         cx.append(&lock, "provider.error", error, &task, n)?;
     }
     cx.append(&lock, "cost.call", call, &task, n)?;
-    cx.append(&lock, "worker.exited", json!({"exit_code": outcome.exit_code, "cause": worker_exit_cause(outcome.interrupted, outcome.exit_code), "compactions": 0, "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}), &task, n)?;
+    cx.append(&lock, "worker.exited", json!({"exit_code": outcome.exit_code, "cause": worker_exit_cause(outcome.interrupted, outcome.timed_out, outcome.exit_code), "compactions": 0, "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}), &task, n)?;
     cx.append(&lock, "managed.stopped", stopped, &task, n)?;
     pause("stopped");
     drop(lock);
@@ -1389,15 +1391,53 @@ fn not_publishable<'a>(
         .collect()
 }
 
-/// The `worker.exited.cause` of a stop. KNOWN DEFECT (not fixed here; see
-/// docs/design/proposals/orchestrate-mode.md §8): a worker the time limit
-/// stopped that then exited 0 is recorded `completed`, and `completed` is a
-/// success observation that resets the provider-error counter; the G-P3
+/// The managed worker time limit in seconds when no test seam applies.
+const WORKER_TIME_LIMIT_S: u64 = 3600;
+
+/// The managed worker time limit in seconds: 3600, or the test seam's value
+/// when it parses as a `u64` above 0 and is shorter (`min(value, 3600)`). The
+/// seam can only shorten the limit, never lengthen it, so it cannot grant
+/// execution time or results. It is not strictly "fail only": a timeout in a
+/// fan-out branch is a counted, costed retry (`task.failed{timeout}`).
+/// `0`, a parse failure and `None` give 3600. Pure, so a unit test needs no
+/// process env.
+fn limit_from(seam: Option<&str>) -> u64 {
+    seam.and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .map_or(WORKER_TIME_LIMIT_S, |v| v.min(WORKER_TIME_LIMIT_S))
+}
+
+/// The value of the managed time limit test seam
+/// (`AF_TEST_MANAGED_TIMEOUT_S`), read through `get`. Only a build with the
+/// default-off `test-seams` feature of af-cli reads it (for e2e tests); every
+/// other build, including release and production, never looks at the
+/// environment and returns `None`, and the variable name is not in the binary.
+/// Release and production builds must not enable the feature.
+#[cfg(feature = "test-seams")]
+fn seam_value(get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    get("AF_TEST_MANAGED_TIMEOUT_S")
+}
+
+/// See the `test-seams` variant: without the feature there is no reader.
+#[cfg(not(feature = "test-seams"))]
+fn seam_value(_get: impl Fn(&str) -> Option<String>) -> Option<String> {
+    None
+}
+
+/// The `worker.exited.cause` of a stop. A worker the time limit stopped is
+/// `unknown` even when it then exited 0 (it handled SIGTERM): the controller
+/// ended it, so the exit code is not a success observation, and `completed`
+/// would reset the provider-error counter. The order is the same as
+/// `collect_branch`'s judgement (interrupted first, then the time limit),
+/// then exit 0. The G-P3
 /// classification (`observed.exited.cause`, computed in `launch` from the
-/// provider output) is not used here either.
-fn worker_exit_cause(interrupted: bool, exit_code: Option<i32>) -> &'static str {
+/// provider output) is still not used here (docs/design/proposals/
+/// managed-timeout-exit0.md, A5, deferred).
+fn worker_exit_cause(interrupted: bool, timed_out: bool, exit_code: Option<i32>) -> &'static str {
     if interrupted {
         "cancelled"
+    } else if timed_out {
+        "unknown"
     } else if exit_code == Some(0) {
         "completed"
     } else {
@@ -2588,7 +2628,7 @@ pub fn run(opts: &Options) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{not_publishable, stop_cause, worker_exit_cause};
+    use super::{limit_from, not_publishable, seam_value, stop_cause, worker_exit_cause};
     use af_core::record::ManagedStopped;
 
     fn stopped(exit_code: Option<i32>, signal: Option<i32>, timed_out: bool) -> ManagedStopped {
@@ -2620,15 +2660,56 @@ mod tests {
     }
 
     #[test]
-    fn worker_exit_cause_keeps_its_current_classification() {
-        // Characterization, not a statement of the design: a worker that the
-        // time limit stopped and that then exited 0 (it handled SIGTERM) is
-        // `completed` here — a known defect, see `worker_exit_cause`.
-        assert_eq!(worker_exit_cause(false, Some(0)), "completed");
-        assert_eq!(worker_exit_cause(false, Some(1)), "unknown");
-        assert_eq!(worker_exit_cause(false, None), "unknown");
-        assert_eq!(worker_exit_cause(true, Some(0)), "cancelled");
-        assert_eq!(worker_exit_cause(true, None), "cancelled");
+    fn worker_exit_cause_is_not_completed_when_the_time_limit_stopped_the_worker() {
+        // (interrupted, timed_out, exit_code)
+        assert_eq!(worker_exit_cause(false, false, Some(0)), "completed");
+        assert_eq!(worker_exit_cause(false, false, Some(1)), "unknown");
+        assert_eq!(worker_exit_cause(false, false, None), "unknown");
+        // A worker the time limit stopped that then exited 0 (it handled
+        // SIGTERM) is not a completion.
+        assert_eq!(worker_exit_cause(false, true, Some(0)), "unknown");
+        assert_eq!(worker_exit_cause(false, true, Some(1)), "unknown");
+        assert_eq!(worker_exit_cause(false, true, None), "unknown");
+        assert_eq!(worker_exit_cause(true, false, Some(0)), "cancelled");
+        assert_eq!(worker_exit_cause(true, false, None), "cancelled");
+        // The two never hold together (supervise.rs); the order is fixed.
+        assert_eq!(worker_exit_cause(true, true, Some(0)), "cancelled");
+    }
+
+    #[test]
+    fn limit_from_is_3600_unless_a_seam_value_shortens_it() {
+        assert_eq!(limit_from(None), 3600);
+        assert_eq!(limit_from(Some("0")), 3600);
+        assert_eq!(limit_from(Some("x")), 3600);
+        assert_eq!(limit_from(Some("-1")), 3600);
+        assert_eq!(limit_from(Some("3601")), 3600);
+        assert_eq!(limit_from(Some("999999999999")), 3600);
+        assert_eq!(limit_from(Some("2")), 2);
+        assert_eq!(limit_from(Some("3600")), 3600);
+    }
+
+    #[cfg(not(feature = "test-seams"))]
+    #[test]
+    fn the_default_build_ignores_the_time_limit_seam() {
+        // Whatever the environment says, a build without `test-seams` has no
+        // reader: the lookup is never even consulted.
+        assert_eq!(seam_value(|_| Some("2".into())), None);
+        assert_eq!(
+            limit_from(seam_value(|_| Some("2".into())).as_deref()),
+            3600
+        );
+    }
+
+    #[cfg(feature = "test-seams")]
+    #[test]
+    fn the_test_seams_build_reads_only_the_time_limit_seam() {
+        assert_eq!(seam_value(|_| Some("2".into())), Some("2".into()));
+        assert_eq!(
+            seam_value(|key| (key == "AF_TEST_MANAGED_TIMEOUT_S").then(|| "2".into())),
+            Some("2".into())
+        );
+        assert_eq!(seam_value(|_| None), None);
+        assert_eq!(limit_from(seam_value(|_| Some("2".into())).as_deref()), 2);
     }
 
     #[test]

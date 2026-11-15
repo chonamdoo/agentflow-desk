@@ -707,7 +707,8 @@ impl XWorld {
                     Some(1),
                 ),
                 // The product's `worker_exit_cause` (af-cli `managed.rs`): exit 0 is "completed", else "unknown"
-                // (never "cancelled": `interrupted` is false in these variants).
+                // (never "cancelled": `interrupted` is false in these variants). The model's variants never have
+                // `timed_out` (it is false in every `managed.stopped` here), so exit 0 -> "completed" matches the product.
                 Rec::Exited => self.exited(task, 1, Some(code), if code == 0 { "completed" } else { "unknown" }),
                 Rec::Stop => self.w.push(
                     "managed.stopped",

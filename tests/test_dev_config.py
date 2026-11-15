@@ -244,6 +244,42 @@ def test_ci_release_binary_check_judges_file_output_exactly(
     assert (result.returncode == 0) is accepted, result.stdout + result.stderr
 
 
+STATIC_STRIPPED = "ELF 64-bit LSB pie executable, x86-64, version 1 (SYSV), static-pie linked, BuildID[sha1]=ab, stripped"
+SEAM_MESSAGE = "contains the test seam AF_TEST_MANAGED_TIMEOUT_S"
+
+
+@pytest.mark.parametrize(
+    ("content", "seam_found"),
+    (
+        (b"\x7fELF.....AF_TEST_MANAGED_TIMEOUT_S.....", True),
+        (b"\x7fELF.....AF_TEST_MANAGED_TIMEOUT_S", True),
+        (b"\x7fELF.....AF_TEST_MANAGED_TIMEOUT.....", False),
+        (b"\x7fELF.....no test reader here.....", False),
+    ),
+    ids=("seam-in-the-middle", "seam-at-the-end", "near-miss-name", "no-seam"),
+)
+def test_ci_release_binary_check_rejects_a_test_seams_build(
+    repo: Path, tmp_path: Path, content: bytes, seam_found: bool
+):
+    """원장 해당 없음 — managed-timeout-exit0 §4.2.1: 출시 게이트(`check-release-binary.sh`)는 `test-seams` 기능 빌드(`AF_TEST_MANAGED_TIMEOUT_S`를 담은 바이너리)를 거부한다.
+
+    No build: a stub `file` reports a static, stripped ELF, so the static/stripped checks pass and the seam scan alone
+    decides the verdict on a small synthetic file.
+    """
+    fake_bin = tmp_path / "fakebin"
+    fake_bin.mkdir()
+    shim = fake_bin / "file"
+    shim.write_text(f"#!/bin/sh\necho '{STATIC_STRIPPED}'\n")
+    shim.chmod(0o755)
+    target = tmp_path / "af"
+    target.write_bytes(content)
+    result = _check_release_binary(repo, target, f"{fake_bin}:/usr/bin:/bin")
+    assert (SEAM_MESSAGE in result.stderr) is seam_found, result.stdout + result.stderr
+    assert (result.returncode != 0) is seam_found, result.stdout + result.stderr
+    if seam_found:
+        assert "not releasable" in result.stderr
+
+
 
 MAPPING_PR_COUNT = 17  # design §20.2: the 1a plan has 17 PRs
 MAPPING_1A_ROWS = 166  # design §20.2 / 1a exit condition (2)

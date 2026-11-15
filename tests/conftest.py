@@ -4,6 +4,21 @@ The guards drive the real ``af`` binary. It is located through ``AF_BIN``
 (an absolute path) or, when unset, through the cargo build outputs of this
 checkout. The guards never build the binary themselves and never skip when it
 is missing: a missing binary is a failure.
+
+Two binaries are in play:
+
+* ``AF_BIN`` (absolute path): the DEFAULT build, as released
+  (``cargo build --release --locked --target x86_64-unknown-linux-musl``).
+  Everything uses it, and ``tests/test_test_seams.py`` fails when it contains a
+  test-seam reader.
+* ``AF_SEAM_BIN`` (absolute path): a build with the default-off ``test-seams``
+  feature of af-cli (``cargo build --release --locked --target
+  x86_64-unknown-linux-musl --features af-cli/test-seams``). Copy it out of
+  ``target/`` before the next default build, which overwrites the same output
+  path. Only the seam e2e tests (``tests/test_managed_timeout_exit0.py``) use
+  it; without it they are skipped locally and FAIL under CI (``CI`` set to a non-empty value other than 0/false/no/off,
+  case-insensitive; GitHub sets ``CI=true``), with the build command in the message.
+  ``tools/local-ci.sh pytest`` builds and sets both.
 """
 
 from __future__ import annotations

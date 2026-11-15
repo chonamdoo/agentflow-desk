@@ -12,6 +12,9 @@
 #   Optional: darwin-check (cross-compilation checks the port's types;
 #             runtime/sandbox acceptance runs on the user's Mac last).
 #
+# The pytest job also builds the af-cli `test-seams` feature binary (AF_SEAM_BIN) for the seam e2e, then restores
+# the default build at the shared output path (AF_BIN stays the default build).
+#
 # Each job is pass, fail, partial (every step that ran passed, one could not
 # run here) or not run — with the reason: a tool this machine lacks is never
 # counted as a pass. The report goes to stdout and to
@@ -75,7 +78,10 @@ job_rust() (
     set -e
     cargo fmt --all --check
     cargo clippy --workspace --all-targets --locked -- -D warnings
+    # The default-off test-seams feature code is never built by the workspace commands above: lint and test it too.
+    cargo clippy -p af-cli --all-targets --locked --features test-seams -- -D warnings
     cargo test --workspace --locked
+    cargo test -p af-cli --locked --features test-seams
 )
 
 # ci.yml runs it inside the rust job; here it is its own job so that a missing
@@ -151,10 +157,53 @@ job_pytest() (
     [ -x "$bin" ] || skip "no $bin (run build-linux-x64 first)"
     versions=$(pythons)
     [ -n "$versions" ] || skip "no Python 3.11–3.13 found by uv"
+    # AF_BIN is the default build (tests/test_test_seams.py fails if it has a test-seam reader). The seam e2e
+    # (tests/test_managed_timeout_exit0.py) needs a build with the default-off test-seams feature, named by
+    # AF_SEAM_BIN. Both builds share one output path, so: build the feature binary and copy it out, rebuild the
+    # default, then copy the default out (both copies come from the same tree). Whatever happens, the shared path
+    # must end as a default build for the jobs after this one.
+    default="$work/af-default"
+    seam="$work/af-seams"
+    # Restore on any exit (failure, interrupt): rebuild the default at the shared path. $bin is a hard link into
+    # cargo's deps cache, so never cp over it (that would overwrite the cached artifact in place and poison it);
+    # cargo build replaces it with a fresh link, and the fallback removes it first and then copies the backup. A
+    # restore that fails both ways leaves the shared path unusable for the jobs after this one, so it fails the job
+    # (the EXIT trap turns a success into exit 1; an earlier failure keeps its own code).
+    default_ok=0
+    restore() {
+        cargo build --release --locked --target "$linux_x64" && return 0
+        echo "restore: the default rebuild failed; falling back to the backup copy"
+        rm -f "$bin"
+        if [ "$default_ok" -eq 1 ] && cp "$default" "$bin"; then
+            echo "restore: the shared output path now holds the backup copy of the default build"
+            return 0
+        fi
+        echo "restore: FAILED; the shared output path does not hold a default build"
+        return 1
+    }
+    # The EXIT trap ignores the signals first: a second INT/TERM/HUP must not run `exit 130` inside it and skip restore.
+    trap 'rc=$?; trap "" INT TERM HUP; restore || { [ "$rc" -ne 0 ] || rc=1; }; exit "$rc"' EXIT
+    trap 'exit 130' INT TERM HUP
+    seam_built=1
+    cargo build --release --locked --target "$linux_x64" --features af-cli/test-seams \
+        && cp "$bin" "$seam" || seam_built=0
+    cargo build --release --locked --target "$linux_x64" || { echo "default rebuild failed"; exit 1; }
+    if grep -qa AF_TEST_MANAGED_TIMEOUT_S "$bin"; then
+        echo "the default build contains the test seam"
+        exit 1
+    fi
+    if cp "$bin" "$default"; then
+        default_ok=1
+    else
+        rm -f "$default"
+        echo "the backup copy of the default build failed"
+        exit 1
+    fi
+    [ "$seam_built" -eq 1 ] || { echo "the test-seams feature build failed"; exit 1; }
     failed=0
     for v in $versions; do
         echo "== pytest on Python $v"
-        AF_BIN="$bin" uv run --python "$v" --project tests --locked pytest -q -p no:cacheprovider \
+        AF_BIN="$default" AF_SEAM_BIN="$seam" uv run --python "$v" --project tests --locked pytest -q -p no:cacheprovider \
             --basetemp "$work/pytest-$v" || failed=1
         rm -rf "$work/pytest-$v"
     done

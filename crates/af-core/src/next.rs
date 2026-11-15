@@ -3974,8 +3974,8 @@ mod tests {
         // `completed` is a success observation of the failed call's slot
         // (§4.2, G-P1); any other cause (`unknown`, what a worker that exited
         // non-zero records) leaves the error standing. A worker the time limit
-        // stopped that then exits 0 is recorded `completed` today — a known
-        // defect, docs/design/proposals/orchestrate-mode.md §8 (a).
+        // stopped that then exits 0 is recorded `unknown` by the product
+        // (managed-timeout-exit0.md A1), so this reset does not apply to it.
         let decision = |extra: Vec<Map<String, Value>>| next(&ledger(extra), RUN);
         let unavailable = |extra: Vec<Map<String, Value>>| {
             matches!(
@@ -3993,6 +3993,60 @@ mod tests {
         assert_eq!(
             decision(vec![worker_error("c1"), worker_exited("completed")]),
             decision(vec![])
+        );
+    }
+
+    /// The end records of a managed attempt the time limit stopped, which then
+    /// exited 0 (managed-timeout-exit0.md): `managed.stopped{timed_out, exit 0}`
+    /// and, since A1, `worker.exited{unknown}` — not `completed`.
+    fn timed_out_stop(task: &str, invocation: &str) -> Vec<Map<String, Value>> {
+        let task_rec = |kind: &str, payload: Value| {
+            let mut r = rec(kind, payload);
+            r.insert("task".into(), json!(task));
+            r.insert("attempt".into(), json!(1));
+            r
+        };
+        let mut error = worker_error("c1");
+        error.insert("task".into(), json!(task));
+        vec![
+            task_rec(
+                "managed.allocated",
+                json!({"generation": 1, "invocation": invocation, "attempt": 1, "path": "/g",
+                       "base_oid": "a", "task_ref": "refs/heads/af/r/x-a1/head",
+                       "expected_integration": "a", "manifest_digest": "m"}),
+            ),
+            error,
+            task_rec(
+                "cost.call",
+                json!({"call_id": "c1", "kind": "worker", "model_requested": null, "kit_version": "x",
+                       "status": "observed", "attempt": 1, "node_invocation": invocation}),
+            ),
+            task_rec(
+                "worker.exited",
+                json!({"exit_code": 0, "cause": "unknown", "compactions": 0,
+                       "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}),
+            ),
+            task_rec(
+                "managed.stopped",
+                json!({"generation": 1, "invocation": invocation, "attempt": 1, "quiescent": true,
+                       "exit_code": 0, "signal": null, "interrupted": false, "timed_out": true,
+                       "escaped": false, "output_truncated": false, "spawn_errno": null}),
+            ),
+        ]
+    }
+
+    #[test]
+    fn a_timed_out_managed_stop_with_a_worker_error_is_unknown_unresolved_not_provider_unavailable()
+    {
+        // Single managed graph (no fan_out): the generation has no
+        // `managed.applied`, so the run is `unknown_unresolved`. The worker's
+        // non-consuming `provider.error` stands (`worker.exited` is
+        // `unknown`, never the `completed` that resets it), but the
+        // unresolved generation is judged first: never `provider_unavailable`
+        // (managed-timeout-exit0.md §2).
+        assert_eq!(
+            blocked(&ledger(timed_out_stop("t1", "i1"))),
+            Some(Blocked::UnknownUnresolved)
         );
     }
 
@@ -4799,6 +4853,86 @@ mod parallel_tests {
     /// F4 (the ledger half): completion order is not an input — two ledgers
     /// whose branches finish in opposite orders decide the same join and the
     /// same integration order (task_id).
+    /// The end records of a branch attempt the time limit stopped, which then
+    /// exited 0, with the worker's non-consuming `provider.error`
+    /// (managed-timeout-exit0.md §2): the collector closes the generation with
+    /// `task.failed{timeout}` and the cause is `unknown`, never `completed`.
+    fn timed_out_branch(list: &mut Vec<Map<String, Value>>, task: &str, with_failed: bool) {
+        let n = attempt(list, task);
+        let inv = work_invocation(list, task);
+        list.push(rec(
+            "managed.allocated",
+            json!({"generation": n, "invocation": inv, "attempt": n, "path": "/g",
+            "base_oid": "s1", "task_ref": format!("refs/heads/af/r/{task}-a{n}/head"),
+            "expected_integration": "s1", "manifest_digest": "m"}),
+            Some(task),
+            Some(n),
+        ));
+        list.push(rec(
+            "provider.error",
+            json!({"call_id": "c1", "kind": "worker", "category": "rate_limit",
+                   "observed_from": "result", "observed_at": "t"}),
+            Some(task),
+            Some(n),
+        ));
+        list.push(rec(
+            "cost.call",
+            json!({"call_id": "c1", "kind": "worker", "model_requested": null, "kit_version": "x",
+                   "status": "observed", "attempt": n, "node_invocation": inv}),
+            Some(task),
+            Some(n),
+        ));
+        list.push(rec(
+            "worker.exited",
+            json!({"exit_code": 0, "cause": "unknown", "compactions": 0,
+                   "spool": {"records": 0, "torn": 0, "dup": 0, "late": 0}}),
+            Some(task),
+            Some(n),
+        ));
+        list.push(rec(
+            "managed.stopped",
+            json!({"generation": n, "invocation": inv, "attempt": n, "quiescent": true,
+                   "exit_code": 0, "signal": null, "interrupted": false, "timed_out": true,
+                   "escaped": false, "output_truncated": false, "spawn_errno": null}),
+            Some(task),
+            Some(n),
+        ));
+        if with_failed {
+            list.push(rec(
+                "task.failed",
+                json!({"cause": "timeout"}),
+                Some(task),
+                Some(n),
+            ));
+        }
+    }
+
+    #[test]
+    fn a_timed_out_branch_with_a_worker_error_never_blocks_the_run_as_provider_unavailable() {
+        // Fan-out: the branch's worker error is the branch's own (closed by
+        // `task.failed{timeout}`, parallel-fanout §10.5); the run-level
+        // provider-slot check ignores it, so the run carries on: the branch
+        // is retried (attempt 2, `spawn`). Before the stop is collected, the
+        // generation is simply running — not blocked either.
+        let mut list = to_fan_out();
+        timed_out_branch(&mut list, "t1", false);
+        let step = drive(&mut list);
+        assert!(
+            !matches!(
+                step.decision,
+                Decision::Blocked(Blocked::ProviderUnavailable { .. })
+            ),
+            "{:?}",
+            step.decision
+        );
+        let mut list = to_fan_out();
+        timed_out_branch(&mut list, "t1", true);
+        let step = drive(&mut list);
+        assert_eq!(step.decision, Decision::Spawn);
+        assert_eq!(reserved(&list, "t1").last().map(|r| r.0), Some(2));
+        assert_eq!(reserved(&list, "t2").len(), 1, "t2 is not touched");
+    }
+
     #[test]
     fn completion_order_never_changes_the_join_or_the_integration_order() {
         let finish = |first: &str, second: &str| {
