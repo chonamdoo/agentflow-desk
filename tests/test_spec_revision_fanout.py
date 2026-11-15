@@ -454,6 +454,66 @@ def test_rv_confirm_cancels_only_changed_running_tasks_and_keeps_unchanged_ones(
         run.close()
 
 
+def test_rv_spec_commit_is_not_stopped_by_a_file_ignored_only_through_the_common_exclude(af_bin: Path,
+                                                                                         tmp_path: Path):
+    """C1 — 원장 해당 없음 — 설계: 통합 view(`integrate::run`·`integrate::spec_commit`)는 관찰자와 같은 `<common>/info/exclude`를
+    본다. 이 시험은 `spec_commit`(제어기의 SPEC commit, 결정 4)을 지킨다: 두 가지가 도는 동안 `<common>/info/exclude`에만 패턴을
+    더하고 그 파일을 int ws에 둔 채(host 설치가 아니라 직접 만든 같은 상태라서 SPEC commit이 실제로 도는 경로다) R-a를
+    확인하면, SPEC commit은 위 `test_rv_confirm_cancels_only_changed_running_tasks…`와 같이 기록되고(작성자 `agent-flow`,
+    부모 = 기록된 int head) run은 같은 끝(done, 통합 순서 SPEC·t1·t2)에 닿는다. 무시된 파일은 바이트 그대로이고 int 이력에
+    들어가지 않는다. 통합 view가 규칙을 못 보면 SPEC commit이 `int_moved`로 끝나고 기록 없이 같은 `merge`가 되풀이된다:
+    그래서 `continue`는 모두 `start_helpers.repeats_work_without_progress`를 거친다."""
+    run = parallel(af_bin, tmp_path, hold=("t1", "t2"))
+    steps: list = []
+
+    def cont() -> subprocess.CompletedProcess[str]:
+        before = len(run.rows())
+        result = run.cont()
+        step = (result.returncode, decision(result) if result.returncode == 0 else {},
+                tuple(r["type"] for r in run.rows()[before:]))
+        assert not sh.repeats_work_without_progress(steps[-1] if steps else None, step), (steps[-2:], step)
+        steps.append(step)
+        return result
+
+    try:
+        to_held_fan_out(run, ("t1", "t2"))
+        recorded = run.int_head()
+        with (run.rp.common / "info" / "exclude").open("a", encoding="utf-8") as handle:
+            handle.write("local-tool.cfg\n")
+        local = run.ws / "local-tool.cfg"
+        local.write_text("user bytes\n", encoding="utf-8")
+        run.edit(S1)
+        cont()
+        confirmed = run.confirm()
+        assert confirmed.returncode == 0, confirmed.stdout + confirmed.stderr
+        cont()  # the revision, and the controller's SPEC commit this very call carries out
+        commits = run.spec_commits()
+        assert len(commits) == 1, (commits, steps)
+        assert [(e["key"], e["to_path"]) for e in run.revisions()] == [("stale(spec)", "spec")]
+        submitted = run.submit(tp.TWO, 2)
+        assert submitted.returncode == 0, submitted.stdout + submitted.stderr
+        cont()
+        author, parents = run.commit_of(commits[0]["payload"]["sha"])
+        assert author == "agent-flow" and parents == [recorded], (author, parents, recorded)
+        tp.wait(lambda: not alive(run.held["t1"]), 60)
+        run.finished(run.supervisors[0])
+        spawned = cont()
+        assert decision(spawned) == {"decision": "spawn"}, spawned.stdout + spawned.stderr
+        rc, out, err = run.finished(run.launch("t1"))
+        assert rc == 0, out + err
+        run.release("t2")
+        for p in run.supervisors:
+            run.finished(p)
+        done = finish_run(run)
+        assert decision(done) == {"decision": "done"}, done.stdout + done.stderr
+        assert run.merged() == [(None, None), ("t1", 2), ("t2", 1)]
+        assert local.read_text(encoding="utf-8") == "user bytes\n"
+        log = tp.int_git(run.rp, run.body, "log", "--format=", "--name-only", "HEAD").split()
+        assert "local-tool.cfg" not in log
+    finally:
+        run.close()
+
+
 def test_rv_cancelled_late_output_is_never_adopted(af_bin: Path, tmp_path: Path):
     """제안 parallel-fanout §10.3 결정 2·전이 표 A1·A2 — 취소된 attempt가 취소 전에 이미 commit과 유효한 final handoff를 남겨도
     (늦은 산출물) 그 산출물은 채택되지 않는다: stop receipt 뒤 그 generation은 `task.unknown{reason: cancelled}`로 닫히고,

@@ -956,3 +956,110 @@ finish()
     assert decision(finished) == {"decision": "done"}, finished.stdout + finished.stderr
     assert not [r for r in records(rp, body, "task.evidenced") if r["payload"]["sha"] == red]
     evidenced_only_from_receipts(rp, body)
+
+
+# --- C1: the integrator's view sees the same ignore meaning as the tree observer -----------------------------
+#
+# 관찰자(`managed::observe_tree`)는 `<common>/info/exclude`를 자기 view에 옮겨 `--exclude-standard`를 돌리고, 통합기
+# (`integrate::run`·`integrate::spec_commit`)의 view에는 그 파일이 없던 때가 있었다. 그러면 `info/exclude`로만 무시되는 파일
+# (설치기 exclude 블록이 가리는 codex·omp·pi의 `Cwd` 등록 사본, profile `branching.worktree_setup.copy`나 스킬 export가
+# int ws에 만든 사본)은 관찰자에게는 clean, 통합기에게는 dirty다. `materialize`가 false를 내고 `Ran{int_moved}`가 되지만 원장에는
+# 아무것도 남지 않아 Decision은 다시 `merge`다. `af continue`는 rc 0으로 같은 일을 되풀이하고 status는 `running`이다.
+# 종단 보장: `continue`는 `done`에 닿거나 기록된 `blocked`를 낸다. 같은 `merge`를 진행 기록 없이 되풀이하지 않는다
+# (`start_helpers.repeats_work_without_progress`). 무시되지 않은 사용자 untracked 파일은 지금처럼 통합을 멈추고
+# (`blocked(int_moved)`) 바이트가 그대로 남는다. 이 절의 host 열은 `orchestrate@1`과 함께 `test_orchestrate`에도 있다.
+
+HOSTS = ("claude", "codex", "omp", "pi", "generic")
+BRANCH_BYTES = "branch bytes\n"
+USER_BYTES = "user bytes\n"
+LOCAL_CFG = "local-tool.cfg"
+
+
+def to_join(af_bin: Path, tmp_path: Path, host: str = "generic", worker: str | None = None):
+    """A `parallel@1` run on a leader installed for ``host`` whose branches all finished (`run-tasks` rc 0): the next
+    `continue` integrates them."""
+    with sh.host_install(host):
+        rp, body = setup(af_bin, tmp_path, **({} if worker is None else {"worker": worker}))
+        to_spawn(rp, body)
+    rc, out, err = done_with(launch(rp, body))
+    assert rc == 0, out + err
+    return rp, body
+
+
+def continue_to_done(rp, body) -> None:
+    """`continue` reaches `done` and never returns the same `merge` again without progress evidence."""
+    assert sh.continue_without_silent_repeat(rp, body["run"])[-1][1] == sh.DONE
+
+
+def ignore_only_in_common(rp, pattern: str) -> None:
+    """Ignore ``pattern`` through the controller repository's ``info/exclude`` only (not a `.gitignore`)."""
+    with (rp.common / "info" / "exclude").open("a", encoding="utf-8") as handle:
+        handle.write(f"{pattern}\n")
+
+
+def tracked_in_history(rp, body) -> set[str]:
+    """Every path any commit of the integration branch touched."""
+    return set(int_git(rp, body, "log", "--format=", "--name-only", "HEAD").split())
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_parallel_reaches_done_on_every_installed_host(af_bin: Path, tmp_path: Path, host: str):
+    """C1 — 원장 해당 없음 — 설치된 host(claude·codex·omp·pi·generic)와 무관하게 `parallel@1`은 가지가 끝난 뒤 `continue`로
+    `done`에 닿는다. codex·omp·pi 설치는 등록 사본을 int ws에 두고 설치기 exclude 블록이 그것을 `<common>/info/exclude`로만
+    가린다: 통합 view가 그 규칙을 보지 못하면 `merge`가 기록 없이 되풀이된다(claude·generic은 그런 사본이 없어 늘 통과)."""
+    rp, body = to_join(af_bin, tmp_path, host)
+    continue_to_done(rp, body)
+
+
+def test_a_file_ignored_only_by_the_common_exclude_does_not_stop_the_merge(af_bin: Path, tmp_path: Path):
+    """C1 — 원장 해당 없음 — host와 무관한 같은 상태. 가지가 끝난 뒤 `<common>/info/exclude`에만 패턴을 더하고 그 패턴의
+    untracked 파일을 int ws에 둔다(profile `branching.worktree_setup.copy`의 복사(start.rs `carry`)나 스킬 export 복사가 만드는
+    상태와 같다: `info/exclude`로만 무시되는 사본). `continue`는 `done`에 닿고 파일은 바이트 그대로 남으며 int 이력에는
+    들어가지 않는다."""
+    rp, body = to_join(af_bin, tmp_path)
+    ignore_only_in_common(rp, LOCAL_CFG)
+    local = sh.ws_of(body) / LOCAL_CFG
+    local.write_text(USER_BYTES, encoding="utf-8")
+    continue_to_done(rp, body)
+    assert local.read_text(encoding="utf-8") == USER_BYTES
+    assert LOCAL_CFG not in tracked_in_history(rp, body)
+
+
+@pytest.mark.parametrize("source", ["gitignore", "info_exclude"])
+def test_an_ignored_untracked_file_at_a_branch_path_is_replaced_by_the_branch_content(af_bin: Path, tmp_path: Path,
+                                                                                      source: str):
+    """C1 — 원장 해당 없음 — 통합이 가져오는 가지 경로에 int ws의 무시된 untracked 파일이 있으면, git ≥2.35의
+    `read-tree -m -u`는 무시된 파일을 버려도 되는 것으로 보고 가지의 tracked 내용으로 덮는다. 종단은 `done`이고 그 경로는
+    가지의 내용이다. main에서 `.gitignore`(`src/a/vendor/`)로 무시되는 경로는 이미 그렇게 동작한다(`gitignore` 변형은 수정
+    전에도 통과). 이 변경은 `info/exclude`로만 무시되는 경로(`info_exclude` 변형, 가지가 끝난 뒤에 패턴을 더한다)에 같은
+    현행 규칙을 준다. '사용자 바이트는 덮이지 않는다'는 보장은 무시되지 않은 untracked 파일에 대해 성립하고, 그 경우는
+    아래 대조 시험이 지킨다. 무시된 경로를 대신 보호해야 하는지는 이 변경의 범위 밖인 열린 설계 질문이고 따로 기록한다."""
+    path = "src/a/vendor/tool.cfg" if source == "gitignore" else "src/a/tool.cfg"
+    worker = (f"own()\nif TASK == 't1':\n"
+              f"    Path({path!r}).parent.mkdir(parents=True, exist_ok=True)\n"
+              f"    Path({path!r}).write_text({BRANCH_BYTES!r})\n"
+              f"    git('add', '-f', '--', {path!r})\n    git('commit', '-q', '-m', 'ignored path')\n"
+              f"finish()\n")
+    rp, body = to_join(af_bin, tmp_path, worker=worker)
+    if source == "info_exclude":
+        ignore_only_in_common(rp, path)
+    held = sh.ws_of(body) / path
+    held.parent.mkdir(parents=True, exist_ok=True)
+    held.write_text(USER_BYTES, encoding="utf-8")
+    continue_to_done(rp, body)
+    assert held.read_text(encoding="utf-8") == BRANCH_BYTES
+    assert path in tracked_in_history(rp, body)
+
+
+def test_a_user_file_that_nothing_ignores_still_stops_the_merge_with_a_record(af_bin: Path, tmp_path: Path):
+    """C1 대조(수정 전후 모두 통과) — 원장 해당 없음 — int ws의 무시되지 않은 untracked 사용자 파일은 통합을 멈추고 기록된
+    `blocked(int_moved)`가 된다. 파일은 그대로이고, 치우면 `continue`가 `done`에 닿는다. untracked 검사를 통째로 끄는
+    고침은 이 시험이 잡는다."""
+    rp, body = to_join(af_bin, tmp_path)
+    mine = sh.ws_of(body) / "users-own-file.txt"
+    mine.write_text(USER_BYTES, encoding="utf-8")
+    assert decision(sh.cont(rp, body["run"])) == {"decision": "blocked", "reason": "int_moved"}
+    assert sh.of_type(rp, body["run"], "run.blocked")[-1]["payload"] == {"reason": "int_moved"}
+    assert mine.read_text(encoding="utf-8") == USER_BYTES
+    mine.unlink()
+    continue_to_done(rp, body)

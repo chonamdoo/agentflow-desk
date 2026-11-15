@@ -296,10 +296,12 @@ pub(crate) fn run(cx: &Cx<'_>) -> Result<Ran, Fail> {
     let name = format!("v-{}", start::nonce().map_err(|e| io(e.to_string()))?);
     let view = View::create(
         &cx.ctl.path,
-        cx.root.join("integrate").join(name),
+        cx.root.join("integrate").join(&name),
         cx.common.join("objects"),
     )
     .map_err(io)?;
+    // The same ignore meaning as the tree observer's view (managed.rs).
+    crate::managed::carry_exclude(cx.dir, cx.lock, cx.common, &format!("integrate/{name}"))?;
     let index = entry.join("index");
     let tree = IntegrationTree {
         ctl: &view.ctl,
@@ -338,7 +340,11 @@ pub(crate) fn run(cx: &Cx<'_>) -> Result<Ran, Fail> {
             .map_err(|e| io(e.to_string()))?;
         Ok(rc == 0)
     };
-    // Check out `new` over exactly the tree of `old` (never over user bytes).
+    // Check out `new` over exactly the tree of `old`. A workspace that is not
+    // clean at `old` (a non-ignored untracked file, a change) is never written.
+    // An ignored untracked file (`.gitignore` or `<common>/info/exclude`, the
+    // same rule as the tree observer's) at a path `new` tracks is replaced by
+    // `new`'s content: `read-tree -m -u` treats ignored files as expendable.
     let materialize = |old: &str, new: &str| -> Result<bool, Fail> {
         if tree.clean(new)? {
             return Ok(true);
@@ -520,10 +526,12 @@ pub(crate) fn spec_commit(cx: &Cx<'_>) -> Result<Ran, Fail> {
     let name = format!("v-{}", start::nonce().map_err(|e| io(e.to_string()))?);
     let view = View::create(
         &cx.ctl.path,
-        cx.root.join("integrate").join(name),
+        cx.root.join("integrate").join(&name),
         cx.common.join("objects"),
     )
     .map_err(io)?;
+    // The same ignore meaning as the tree observer's view (managed.rs).
+    crate::managed::carry_exclude(cx.dir, cx.lock, cx.common, &format!("integrate/{name}"))?;
     let index = entry.join("index");
     let tree = IntegrationTree {
         ctl: &view.ctl,

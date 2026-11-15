@@ -16,6 +16,7 @@ host session binds from. Nothing here imports the implementation.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
@@ -53,6 +54,26 @@ def setup(af_bin: Path, tmp_path: Path, *, files: dict[str, str] | None = None,
     repo.git("-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "files")
     ih.ok_install(af_bin, leader, home, *install_args)
     return repo
+
+
+@contextlib.contextmanager
+def host_install(host: str):
+    """Within this block every ``setup`` of this module also gets the host selection of ``conformance_ld.INSTALL_ARGS``
+    (``--hosts codex`` …; ``claude`` is the default install, ``generic`` is ``--hosts none``). The fixtures of the
+    fan-out and managed suites install their leader through ``start_helpers.setup``, so wrapping it selects the host
+    without changing those fixtures."""
+    import conformance_ld as cl
+
+    original = setup
+
+    def patched(af_bin, tmp_path, *, files=None, install_args=()):
+        return original(af_bin, tmp_path, files=files, install_args=(*install_args, *cl.INSTALL_ARGS[host]))
+
+    globals()["setup"] = patched
+    try:
+        yield
+    finally:
+        globals()["setup"] = original
 
 
 def af(repo: bh.Repo, *args: str, cwd: Path | None = None, extra_env: dict | None = None,
@@ -149,6 +170,58 @@ def submit_plan(repo: bh.Repo, run: str, plan: dict | None = None, *, cwd: Path 
 
 def cont(repo: bh.Repo, run: str, *args: str, extra_env: dict | None = None) -> subprocess.CompletedProcess[str]:
     return af(repo, "continue", "--run", run, *args, extra_env=extra_env)
+
+
+# What `continue` itself carries out within the call, by Decision, and the ledger record types that are progress for it.
+# `merge`: `lifecycle.rs` (``decision == Decision::Merge``) runs `integrate::run`/`integrate::spec_commit` before it
+# returns, and those append `integration.merged` or `integration.conflict` when they get anywhere.
+SYNCHRONOUS_WORK = {"merge": ("integration.merged", "integration.conflict")}
+BLOCK_RECORD = "run.blocked"
+DONE = {"decision": "done"}
+# One `continue`: (exit code, Decision JSON — `{}` when it printed no report, ledger record types it appended).
+Step = tuple[int, dict, tuple[str, ...]]
+
+
+def repeats_work_without_progress(previous: Step | None, step: Step) -> bool:
+    """Contract: a `continue` whose Decision is work that call itself must carry out synchronously (today: `merge`)
+    must not return that same Decision with rc 0 again without progress evidence (for `merge`: a new
+    `integration.merged` or `integration.conflict` record), an explicit wait (another Decision), a recorded block
+    (`run.blocked`) or an error (rc != 0). Any other appended record (e.g. a diagnostic `evidence.tree`) is not
+    progress. True: ``step`` breaks the contract after ``previous``.
+
+    Precondition: the steps are plain `af continue` calls. The controller's internal observe-only pass
+    (`ContinueOpts.observe_only`, used by command receipts and managed collection) skips the integration
+    (`lifecycle.rs`), so a repeated `merge` there is no breach; this predicate does not know the mode.
+
+    The contract is deliberately narrow. `continue` legitimately repeats the same response with no record while it
+    waits for user work, an approval or a running worker/reviewer, at `done`, and a standing `blocked` is not
+    re-recorded (`next.rs` `needs_blocked_record`). None of those is a Decision `continue` must work out itself, so
+    none is checked here."""
+    if previous is None:
+        return False
+    (prev_rc, prev_decision, _), (rc, decision, appended) = previous, step
+    work = SYNCHRONOUS_WORK.get(decision.get("decision", ""))
+    if work is None or rc != 0 or prev_rc != 0 or decision != prev_decision:
+        return False
+    return not any(kind in (*work, BLOCK_RECORD) for kind in appended)
+
+
+def continue_without_silent_repeat(repo: bh.Repo, run: str, limit: int = 4, *, extra_env: dict | None = None) -> list[Step]:
+    """Drive `continue` (at most ``limit`` times, stopping at `done`) and return the steps. Fails as soon as a step
+    breaks `repeats_work_without_progress`: the run stands still and says nothing."""
+    steps: list[Step] = []
+    for _ in range(limit):
+        before = len(records(repo, run))
+        result = cont(repo, run, extra_env=extra_env)
+        decision = report(result)["decision"] if result.returncode == 0 else {}
+        step: Step = (result.returncode, decision, tuple(r["type"] for r in records(repo, run)[before:]))
+        assert not repeats_work_without_progress(steps[-1] if steps else None, step), (
+            f"`continue` returns {decision} again (rc 0) with no progress record: appended {list(step[2])}; "
+            f"{result.stdout}{result.stderr}")
+        steps.append(step)
+        if decision == DONE:
+            break
+    return steps
 
 
 SPEC_PATH = ".agent-flow/spec.md"

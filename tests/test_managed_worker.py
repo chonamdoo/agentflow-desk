@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 from pathlib import Path
+import pytest
 import install_helpers as ih
 import start_helpers as sh
 import managed_helpers as mh
@@ -25,6 +26,22 @@ def test_cancel_fences_late_output_and_preserves_user_leader(af_bin: Path, tmp_p
     assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == allocation["expected_integration"]
     assert checkout.is_dir()
     assert sh.af(rp, "run-tasks", "--collect", "--run", body["run"]).returncode == 2
+
+
+@pytest.mark.parametrize("host", ["claude", "codex", "omp", "pi", "generic"])
+def test_default_managed_single_task_applies_its_candidate_on_every_installed_host(af_bin: Path, tmp_path: Path, host: str):
+    """C1 — 원장 해당 없음 — 설치된 host(claude·codex·omp·pi·generic)와 무관하게 기본 managed 단일 task(`af run-tasks`)는 후보를
+    int ws에 적용한다(rc 0, int ws HEAD가 후보). 수집은 quarantine(`managed-quarantine/q-<nonce>`, `init --bare --template=`이라
+    `info/exclude`가 없다)를 int ws의 `IntegrationTree` git-dir로 삼아 `clean`·`additions_absent`로 덮어써도 되는지 판단한다.
+    codex·omp·pi 설치는 등록 사본을 int ws에 두고 설치기 exclude 블록이 그것을 `<common>/info/exclude`로만 가리므로, quarantine이
+    그 규칙을 보지 못하면 rc 2 `managed integration has user changes; nothing overwritten`로 후보가 적용되지 않는다
+    (claude·generic은 그런 사본이 없어 늘 통과)."""
+    with sh.host_install(host):
+        rp, body = mh.setup(af_bin, tmp_path)
+    result = mh.finish(mh.start(rp, body))
+    candidate = result["candidate"]
+    assert ih.git(sh.ws_of(body), "rev-parse", "HEAD") == candidate
+    assert len(mh.records(rp, body, "managed.applied")) == 1
 
 
 def test_dead_supervisor_does_not_authorize_collection_or_relaunch(af_bin: Path, tmp_path: Path):
@@ -66,8 +83,6 @@ while not Path("descendant").exists(): time.sleep(.01)
     assert not Path(f"/proc/{child}").exists()
     assert not mh.records(rp, body, "managed.applied")
 
-
-import pytest
 
 
 def _paused(process):

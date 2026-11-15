@@ -995,3 +995,23 @@ def uuid7() -> uuid.UUID:
     raw[6] = (raw[6] & 0x0F) | 0x70
     raw[8] = (raw[8] & 0x3F) | 0x80
     return uuid.UUID(bytes=bytes(raw))
+
+
+# --- C1: the integrator's view sees the same ignore meaning as the tree observer ---------------------------------
+
+HOSTS = ("claude", "codex", "omp", "pi", "generic")
+
+
+@pytest.mark.parametrize("host", HOSTS)
+def test_orchestrate_reaches_done_on_every_installed_host(af_bin: Path, tmp_path: Path, host: str):
+    """C1 — 원장 해당 없음 — 설치된 host(claude·codex·omp·pi·generic)와 무관하게 `orchestrate@1`은 가지가 끝난 뒤 `continue`로
+    `done`에 닿는다. orchestrator 세션이 int ws에서 일하므로(`managed.rs` `IntegrationTree::clean`의 runtime record 예외)
+    codex·omp·pi 설치의 등록 사본도 int ws에 있고, 설치기 exclude 블록이 그것을 `<common>/info/exclude`로만 가린다: 통합
+    view가 그 규칙을 보지 못하면 `merge`가 기록 없이 되풀이된다(claude·generic은 그런 사본이 없어 늘 통과). 다른 C1 시험
+    (`info/exclude` 전용 파일·무시된 경로·사용자 파일 대조)은 `test_parallel`에 있다."""
+    with sh.host_install(host):
+        rp, body = setup(af_bin, tmp_path)
+        to_spawn(rp, body, SCREENS, FROZEN)
+    rc, out, err = done_with(launch(rp, body))
+    assert rc == 0, out + err
+    assert sh.continue_without_silent_repeat(rp, body["run"])[-1][1] == sh.DONE

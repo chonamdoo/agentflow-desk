@@ -373,6 +373,39 @@ def test_continue_without_run_at_leader_selects_the_single_active_run(af_bin: Pa
     assert none.returncode == 2 and none.stdout == "" and "no active run" in none.stderr
 
 
+def test_the_no_silent_repeat_contract_is_narrow(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 공통 계약(`start_helpers.repeats_work_without_progress`; `lifecycle.rs`의 `decision == Decision::Merge`
+    분기는 그 호출이 통합을 직접 수행한다): `continue` 자신이 그 호출 안에서 끝내야 하는 일(오늘은 `merge`)을 Decision으로 낸
+    뒤, 진행 증거(`integration.merged`/`integration.conflict`)·명시적 대기(다른 Decision)·기록된 `run.blocked`·오류(rc≠0) 없이
+    같은 Decision을 rc 0으로 다시 내면 위반이다. 임의의 다른 기록(진단 `evidence.tree`)은 진행 증거가 아니다. 계약은 좁다:
+    사용자 작업·승인·실행 중 worker/reviewer를 기다리는 `continue`는 기록 없이 같은 응답을 되풀이해도 된다
+    (`next.rs` `needs_blocked_record`: 서 있는 blocked는 다시 기록하지 않는다)."""
+    # (a) A stage-1 run waiting for host work: the same standing response twice with no record is fine.
+    rp, body, _ = _started(af_bin, tmp_path)
+    steps = sh.continue_without_silent_repeat(rp, body["run"], limit=3)
+    assert len(steps) == 3 and {s[0] for s in steps} == {0}
+    assert steps[-1][1] == steps[-2][1] != sh.DONE and steps[-1][2] == (), steps
+    # (b) The predicate on fabricated steps.
+    merge, wait = {"decision": "merge"}, {"decision": "wait"}
+    first = (0, merge, ("integration.merged",))
+
+    def repeats(rc: int, decision: dict, *appended: str, previous=first) -> bool:
+        return sh.repeats_work_without_progress(previous, (rc, decision, appended))
+
+    assert repeats(0, merge)  # nothing recorded
+    assert repeats(0, merge, "evidence.tree")  # a diagnostic record is not progress
+    assert repeats(0, merge, "evidence.tree", "cost.call")
+    assert not repeats(0, merge, "integration.merged")
+    assert not repeats(0, merge, "evidence.tree", "integration.conflict")
+    assert not repeats(0, merge, "run.blocked")
+    assert not repeats(2, {})  # an error
+    assert not repeats(0, wait)  # an explicit wait
+    assert not repeats(0, {"decision": "blocked", "reason": "int_moved"}, "run.blocked")
+    assert not sh.repeats_work_without_progress(None, (0, merge, ()))  # nothing to repeat yet
+    standing = (0, {"decision": "render"}, ())
+    assert not sh.repeats_work_without_progress(standing, standing)  # waiting for host work is no work of `continue`
+
+
 def test_status_and_continue_use_the_pinned_profile(af_bin: Path, tmp_path: Path):
     """원장 #238 — 유지(status·완료 판정은 runner와 같은 런타임 profile — v2: start가 pin한 profile; 이후 env·profile 파일 변경이 선택을 바꾸지 않는다)."""
     rp, a, _ = _started(af_bin, tmp_path)

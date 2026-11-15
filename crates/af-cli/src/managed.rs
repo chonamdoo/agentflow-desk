@@ -1213,6 +1213,16 @@ fn collect(cx: &Context) -> Outcome {
         path: cx.ctl.path.clone(),
         gitconfig: PathBuf::from("/dev/null"),
     };
+    // This quarantine is the Git directory of the integration observation
+    // below: it sees the same `info/exclude` ignore meaning as the tree
+    // observer and the integrator's view (`carry_exclude`). Only pattern bytes
+    // are added; af-git reads the quarantine's objects and refs, never this.
+    carry_exclude(
+        &cx.dir,
+        &lock,
+        &cx.w.common,
+        &format!("managed-quarantine/{name}"),
+    )?;
     let tree = IntegrationTree {
         ctl: &sterile,
         quarantine: quarantine.path(),
@@ -2150,9 +2160,39 @@ impl IntegrationTree<'_> {
     }
 }
 
+/// Give the private metadata view at `<run dir>/<view>` the repository's
+/// ignore meaning: `<common>/info/exclude` becomes the view's `info/exclude`
+/// (none when the repository has none). Patterns are data; neither config nor
+/// attributes are imported. Both observers of the integration workspace
+/// (`observe_tree` and the integrator's `integrate::run`/`spec_commit`) call
+/// this, so a path ignored only through `info/exclude` is clean or dirty to
+/// all of them alike.
+pub(crate) fn carry_exclude(
+    dir: &RunDir,
+    lock: &RunLock,
+    common: &Path,
+    view: &str,
+) -> Result<(), Fail> {
+    let exclude = common.join("info/exclude");
+    match fs::symlink_metadata(&exclude) {
+        Ok(_) => dir
+            .write_in(
+                lock,
+                &format!("{view}/info"),
+                "exclude",
+                &bounded(&exclude, 1024 * 1024)?,
+            )
+            .map_err(io_fail),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_fail(e)),
+    }
+}
+
 /// Managed int content observations must not combine candidate attributes
 /// with trusted global or common-local filter commands. This fresh private
-/// metadata view reads only explicit controller objects, index and worktree.
+/// metadata view reads only explicit controller objects, index and worktree,
+/// and the same `info/exclude` ignore meaning as the integrator's view
+/// (`carry_exclude`).
 pub(crate) fn observe_tree(
     ctl: &Ctl,
     dir: &RunDir,
@@ -2204,21 +2244,7 @@ pub(crate) fn observe_tree(
         if rc != 0 {
             return Err(unknown());
         }
-        // Exclusion patterns are data; preserve the integration's ignore
-        // semantics without importing any config or attributes commands.
-        let exclude = common.join("info/exclude");
-        match fs::symlink_metadata(&exclude) {
-            Ok(_) => dir
-                .write_in(
-                    lock,
-                    &format!("managed-observe/{name}/info"),
-                    "exclude",
-                    &bounded(&exclude, 1024 * 1024)?,
-                )
-                .map_err(io_fail)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(io_fail(e)),
-        }
+        carry_exclude(dir, lock, common, &format!("managed-observe/{name}"))?;
         let objects = common.join("objects");
         let tree = IntegrationTree {
             ctl: &sterile,

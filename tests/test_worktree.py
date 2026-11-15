@@ -345,6 +345,58 @@ def test_a_leader_change_through_any_channel_blocks_the_next_continue(af_bin: Pa
     assert ih.tree_state(rp.leader, skip=(".git", ".agent-flow")) == after, "detection never repairs the leader"
 
 
+def test_a_write_or_delete_in_a_registered_checkout_outside_the_leader_is_not_observed(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 현 범위 고정(leader가 아닌 등록 checkout은 제어기의 관측 범위 밖이다; 그 checkout의 사전 차단은 원장 #65·#86의 guard가 따로 지킨다) — 설계 §7.2 "write_scope 강제는 OS sandbox에서만… 탐지도 leader만"의 범위 선언과 "병렬 에이전트가 각자 worktree에서 일하는 형태의 보장은 커널이다" 항목을 고정한다.
+
+    active run 중 leader의 linked worktree(leader 밖 등록 checkout)에 파일을 쓰고 tracked 파일 하나를 지워도
+    다음 `continue`는 같은 Decision을 보고하고, 원장에 그 checkout을 언급하는 레코드를 더하지 않으며, `observed`도 언급하지
+    않고 `status`는 쓰기 전과 같다(`status`는 그 checkout을 등록 목록에 올릴 뿐 내용은 보지 않는다)(채널을 가리지 않는 위 guard는 leader 변화만 `leader_status_drift`로 막는다). 그 checkout에 대한 1단계의
+    보호는 사전 차단 hook의 조기 경고뿐이고(tests/test_boundary.py) 보장이 아니다. 보장은 3단계 managed worker의 커널
+    경계다. 이 guard는 그 선언이 지금의 동작과 같다는 것을 고정하는 것이지 바람직하다는 주장이 아니다.
+
+    이 guard가 뒤집혀야 하는 변경: 관측을 leader 밖 등록 checkout으로 넓히는 것. 그것은 구현이 아니라 설계 §7.2·보호
+    집합(INV-3′)의 변경이 먼저이며, 그때 이 guard를 새 범위에 맞게 고친다.
+    """
+    rp = sh.setup(af_bin, tmp_path, files=PY)
+    body, _ = sh.ok_start(rp)
+    run, ws = body["run"], sh.ws_of(body)
+    other = ih.linked_worktree(rp.leader, tmp_path / "other-checkout", "other")
+    assert str(other) in sh.worktree_list(rp)
+    assert (other / "pyproject.toml").is_file()
+
+    def step() -> tuple[dict, list[dict]]:
+        before = len(sh.records(rp, run))
+        result = sh.af(rp, "continue", "--run", run, cwd=ws)
+        return sh.report(result), sh.records(rp, run)[before:]
+
+    settled, _ = step()
+    assert settled["decision"]["decision"] != "blocked", settled
+    control, control_new = step()  # nothing changed since: the reference this continue answers with
+    leader_before = ih.tree_state(rp.leader, skip=(".git", ".agent-flow"))
+    status_before = sh.af(rp, "status", "--run", run, cwd=ws).stdout  # lists the checkout as registered, nothing of its content
+
+    (other / "written-by-the-run.txt").write_text("x\n")
+    (other / "pyproject.toml").unlink()
+    after_state = ih.tree_state(other, skip=(".git",))
+    assert "written-by-the-run.txt" in after_state and "pyproject.toml" not in after_state
+    after, new = step()
+
+    assert after["decision"] == control["decision"], (after, control)
+    assert after.get("observed") == control.get("observed"), (after.get("observed"), control.get("observed"))
+    assert [r["type"] for r in new] == [r["type"] for r in control_new], [r["type"] for r in new]
+    for text in (json.dumps(after), *(json.dumps(r) for r in new)):
+        assert "other-checkout" not in text and "written-by-the-run" not in text, text[:300]
+    status_after = sh.af(rp, "status", "--run", run, cwd=ws).stdout
+    assert status_after == status_before and "written-by-the-run" not in status_after
+    assert ih.tree_state(rp.leader, skip=(".git", ".agent-flow")) == leader_before
+    assert ih.tree_state(other, skip=(".git",)) == after_state, "detection is not repair either"
+
+    # Contrast: the same kind of change in the leader itself is observed, so the silence above is about scope.
+    (rp.leader / "pyproject.toml").write_text("[project]\nname = \"changed\"\n")
+    drifted, _ = step()
+    assert drifted["decision"] == {"decision": "blocked", "reason": "leader_status_drift"}, drifted
+
+
 def test_worker_writes_and_git_discovery_confined_to_own_workspace(af_bin: Path, tmp_path: Path):
     """원장 #91 유지: 본체/native/직접 stdio 자손의 실제 쓰기, 정확한 private Git 이력과 controller-only 적용."""
     import managed_helpers as mh
