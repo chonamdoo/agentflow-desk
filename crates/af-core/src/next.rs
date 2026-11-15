@@ -2831,7 +2831,13 @@ impl State {
     /// `int_moved` (§3.7): the latest observation of the integration
     /// workspace is not the recorded int HEAD, clean. While integrating, a
     /// merge recorded after that observation, or the one recorded merge not
-    /// yet moved or checked out, is the controller's own pending step.
+    /// yet moved or checked out, is the controller's own pending step. The
+    /// latter is only ever a CLEAN observation of the previous head: the
+    /// observer describes a workspace whose content is exactly the previous
+    /// head's tree (a recorded step whose ref has not moved, or moved and
+    /// not yet checked out) as that commit, clean. A dirty observation (a
+    /// user's bytes in the workspace) is no pending step of the controller's
+    /// and blocks; it ends when the bytes are gone.
     fn int_moved(&self, integrating: bool) -> Option<Blocked> {
         let chain = self.int_chain();
         let expected = chain.last()?;
@@ -2848,7 +2854,7 @@ impl State {
             });
             let previous = chain.len().checked_sub(2).map(|i| &chain[i]);
             if merged.is_some_and(|m| m > seq)
-                || (merged.is_some() && (sha == *expected || previous == Some(&sha)))
+                || (merged.is_some() && clean && previous == Some(&sha))
             {
                 return None;
             }
@@ -5147,6 +5153,58 @@ mod parallel_tests {
             !records(&list)
                 .iter()
                 .any(|r| matches!(r.payload, Payload::TaskEvidenced(_)))
+        );
+    }
+
+    /// While integrating, a recorded merge not yet moved or checked out is
+    /// the controller's own pending step only as a CLEAN observation of the
+    /// previous head (the observer describes the previous head's tree so);
+    /// any dirty observation, at either head, is `int_moved` (a user's bytes
+    /// in the workspace are no step of the controller's).
+    #[test]
+    fn a_dirty_observation_during_integration_is_int_moved_a_clean_previous_head_is_not() {
+        let mut list = to_fan_out();
+        for t in ["t1", "t2"] {
+            let c = alloc::format!("c-{t}");
+            publish(&mut list, t, &c, "s1");
+            drive(&mut list);
+            verified(&mut list, t, &c, "green");
+            drive(&mut list);
+        }
+        assert_eq!(drive(&mut list).decision, Decision::Merge);
+        list.push(rec(
+            "integration.merged",
+            json!({"sha": "c-t1"}),
+            Some("t1"),
+            Some(1),
+        ));
+        for (sha, clean, blocked) in [
+            ("s1", true, false),
+            ("s1", false, true),
+            ("c-t1", false, true),
+            ("s1", true, false),
+        ] {
+            list.push(tree(sha, clean));
+            let decision = drive(&mut list).decision;
+            if blocked {
+                assert_eq!(
+                    decision,
+                    Decision::Blocked(Blocked::IntMoved),
+                    "{sha} {clean}"
+                );
+            } else {
+                assert_eq!(decision, Decision::Merge, "{sha} {clean}");
+            }
+        }
+        // Observed clean at the recorded head: the next branch is merged.
+        list.push(tree("c-t1", true));
+        assert_eq!(drive(&mut list).decision, Decision::Merge);
+        assert_eq!(
+            fold(&records(&list))
+                .integrate_job()
+                .and_then(|j| j.next)
+                .map(|n| n.0),
+            Some("t2".into())
         );
     }
 

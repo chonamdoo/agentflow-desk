@@ -2072,15 +2072,22 @@ impl IntegrationTree<'_> {
     /// SPEC artifact (decision 4): the head itself, or one commit on it that
     /// changes only the artifact (the host session's own SPEC commit), with
     /// every other path of the workspace as that head has it. Heads: the last
-    /// recorded one, and the one before while a recorded step has not moved.
+    /// recorded one, and the one before while a recorded step has not moved
+    /// or not been checked out.
     pub(crate) fn spec_overlay_base(
         &self,
         heads: &[&String],
         head: &str,
         spec: &str,
     ) -> Result<Option<String>, Fail> {
-        for base in heads {
+        for (n, base) in heads.iter().enumerate() {
+            // The head before the last one is also what the workspace stands
+            // on while the last recorded merge's ref has moved and its
+            // checkout has not: HEAD is the last head, the index and the
+            // worktree are still the previous head's (a SPEC edit on them
+            // is the host session's, as on any other head).
             let on_base = head == base.as_str()
+                || (n > 0 && heads.first().is_some_and(|last| head == last.as_str()))
                 || (self.parents(head)?.as_deref() == Some(std::slice::from_ref(*base))
                     && self.changed(base, head)?.as_deref() == Some(&[spec.to_owned()][..]));
             if on_base && self.differs_only_at(base, spec)? {
@@ -2253,6 +2260,27 @@ pub(crate) fn observe_tree(
             index: &index,
             objects: Some(&objects),
         };
+        // A recorded merge whose ref has moved but whose checkout has not
+        // happened: the workspace stands on the new head and still holds
+        // exactly the previous head's tree. That content belongs to the
+        // previous commit, so it is recorded as that commit, clean — the
+        // controller's own pending step. A workspace with anything else
+        // (a user's untracked file, an edit) is recorded as it is, dirty:
+        // `int_moved` is told by the content, never by the head alone.
+        if parallel(records)
+            && records
+                .iter()
+                .any(|r| matches!(r.payload, Payload::IntegrationMerged(_)))
+        {
+            let chain = af_core::next::fold(records).int_chain();
+            if let [.., previous, last] = chain.as_slice()
+                && last.as_str() == head
+                && !tree.clean(&head)?
+                && tree.clean(previous)?
+            {
+                return tree.evidence(records, previous).map(Some);
+            }
+        }
         // The controller-only integration workspace of a fan-out run after
         // its first fan_out (proposal parallel-fanout §10.3 decision 4): a
         // change limited to the run's SPEC artifact is the run's
