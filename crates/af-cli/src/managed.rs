@@ -543,6 +543,15 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         Some((_, inv, _)) => inv.clone(),
         None => state.active().ok_or_else(unknown)?.id.clone(),
     };
+    // The render files are named by this invocation (`managed-<inv>-<n>…`); a
+    // name that is empty or could leave the `render/` directory is never written.
+    if inv.is_empty()
+        || !inv
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(fail("managed invocation id is not a render file name"));
+    }
     let plan = records
         .iter()
         .rev()
@@ -718,16 +727,21 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         .ok_or_else(|| fail("managed render unavailable"))?;
     let mut suffix = render.suffix.clone();
     suffix.push_str(&format!("\nManaged task checkout: {}. Commit exact work history in its private Git. Leave a schema-1 final handoff at .agent-flow-scratch/handoff.json with binding {} (replace sha with the exact final commit), objective and open_decisions: []. This first unit does not support open decisions. The handoff is a candidate, never completion evidence. No external server or host broker is supported.\n", allocation.path.display(), binding(&records, &inv, n, &expected)));
-    let prefix_name = "managed-prefix.md";
-    let suffix_name = "managed-suffix.md";
+    // One set of names per launch: a sibling branch's launch (another process
+    // in the same run) or a later attempt never replaces the file this
+    // worker's argv, its sandbox input rules and its `render_ref` name.
+    let stem = format!("managed-{inv}-{n}");
+    let prefix_name = format!("{stem}-prefix.md");
+    let suffix_name = format!("{stem}-suffix.md");
+    let combined_name = format!("{stem}.md");
     cx.dir
-        .write_in(&lock, "render", prefix_name, render.prefix.as_bytes())
+        .write_in(&lock, "render", &prefix_name, render.prefix.as_bytes())
         .map_err(io_fail)?;
     cx.dir
-        .write_in(&lock, "render", suffix_name, suffix.as_bytes())
+        .write_in(&lock, "render", &suffix_name, suffix.as_bytes())
         .map_err(io_fail)?;
-    let prefix = cx.root.join("render").join(prefix_name);
-    let suffix_path = cx.root.join("render").join(suffix_name);
+    let prefix = cx.root.join("render").join(&prefix_name);
+    let suffix_path = cx.root.join("render").join(&suffix_name);
     let reviewer = af_review::launch::Reviewer {
         provider: provider.into(),
         model: Some(model.clone()),
@@ -765,7 +779,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     }
     let combined = format!("{}{}", render.prefix, suffix);
     cx.dir
-        .write_in(&lock, "render", "managed.md", combined.as_bytes())
+        .write_in(&lock, "render", &combined_name, combined.as_bytes())
         .map_err(io_fail)?;
     let bundle = records
         .iter()
@@ -800,7 +814,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         return Err(fail("managed render_overflow; no worker launched"));
     }
     let (placement, channel, delivery, _) = af_review::launch::delivery(provider);
-    cx.append(&lock, "render.emitted", json!({"invocation": inv, "attempt": n, "role": "worker", "render_digest": sha256_hex(combined.as_bytes()), "prefix_digest": sha256_hex(render.prefix.as_bytes()), "suffix_digest": sha256_hex(suffix.as_bytes()), "prefix_bytes": render.prefix.len(), "suffix_bytes": suffix.len(), "est_tokens": estimated, "placement": placement, "delivery": delivery, "channel": channel, "suffix_delivery": "guaranteed", "render_ref": {"path": format!("runs/{}/render/managed.md", cx.run), "sha256": sha256_hex(combined.as_bytes())}, "prompt_ref": {"ref": prompt_ref, "sha256": bundle.graph.prompts.get(&prompt_ref)}, "skills": skills, "budget": {"per_node_max": 131072, "used": used, "over": used > 131072}, "truncated": [], "kit_version": VERSION}), &task, n)?;
+    cx.append(&lock, "render.emitted", json!({"invocation": inv, "attempt": n, "role": "worker", "render_digest": sha256_hex(combined.as_bytes()), "prefix_digest": sha256_hex(render.prefix.as_bytes()), "suffix_digest": sha256_hex(suffix.as_bytes()), "prefix_bytes": render.prefix.len(), "suffix_bytes": suffix.len(), "est_tokens": estimated, "placement": placement, "delivery": delivery, "channel": channel, "suffix_delivery": "guaranteed", "render_ref": {"path": format!("runs/{}/render/{combined_name}", cx.run), "sha256": sha256_hex(combined.as_bytes())}, "prompt_ref": {"ref": prompt_ref, "sha256": bundle.graph.prompts.get(&prompt_ref)}, "skills": skills, "budget": {"per_node_max": 131072, "used": used, "over": used > 131072}, "truncated": [], "kit_version": VERSION}), &task, n)?;
     if af_core::secret::argv_secret(&args).is_some() {
         return Err(fail("secret_shaped managed argv rejected before launch"));
     }

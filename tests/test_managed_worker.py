@@ -9,6 +9,8 @@ import pytest
 import install_helpers as ih
 import start_helpers as sh
 import managed_helpers as mh
+import graph_helpers as gh
+import ledger_fixture as lf
 
 
 def test_cancel_fences_late_output_and_preserves_user_leader(af_bin: Path, tmp_path: Path):
@@ -323,8 +325,22 @@ def _collected_then_dirtied(af_bin: Path, tmp_path: Path):
     return rp, body
 
 
+def _managed_copy(rp, run: str) -> Path:
+    """The run-directory copy the latest managed `render.emitted` records (`render_ref.path`): its per-launch name."""
+    emitted = [r["payload"] for r in sh.of_type(rp, run, "render.emitted")
+               if r["payload"]["render_ref"]["path"].rpartition("/")[2].startswith("managed")]
+    assert emitted, sh.of_type(rp, run, "render.emitted")
+    prefix = f"runs/{run}/render/"
+    path = emitted[-1]["render_ref"]["path"]
+    assert path.startswith(prefix) and "/" not in path[len(prefix):], path
+    return sh.ledger_path(rp, run).parent / "render" / path[len(prefix):]
+
+
 def test_continue_with_an_unrecomputable_managed_render_copy_is_blocked_bundle_invalid(af_bin: Path, tmp_path: Path):
-    """원장 해당 없음 — 현재 동작을 고정하는 특성화 시험이다(요구가 아니다): managed render의 digest는 원장 prefix에서 다시 계산한 본문이 아니라 prefix + managed 접미부라, `render/managed.md`가 없어지면 `continue`는 사본을 다시 만들지 못하고 그 판정으로는 원장에 아무것도 덧붙이지 않고(`continue`가 먼저 하는 dirty tree 관찰 `evidence.tree` 한 건만 남는다) `blocked(bundle_invalid)`로 닫는다(fail-closed). 시작마다 따로 이름 붙인 managed 사본은 나중 계획이며, 그때 이 시험은 바뀐다.
+    """원장 해당 없음 — managed render의 digest는 원장 prefix에서 다시 계산한 본문이 아니라 prefix + managed 접미부라, 그 `render.emitted`가
+    기록한 `render_ref.path`의 사본(시작마다 따로 이름 붙은 `render/managed-<invocation>-<attempt>.md`)이 없어지면 `continue`는 사본을
+    다시 만들지 못하고 그 판정으로는 원장에 아무것도 덧붙이지 않고(`continue`가 먼저 하는 dirty tree 관찰 `evidence.tree` 한 건만
+    남는다) `blocked(bundle_invalid)`로 닫는다(fail-closed). 사본의 바이트를 되돌리면 같은 run은 `render`다.
 
     The one `evidence.tree` record appended is the work-tree observation `continue` makes before the
     render step (the control run appends the same one); it is not a render or blocked record.
@@ -332,7 +348,8 @@ def test_continue_with_an_unrecomputable_managed_render_copy_is_blocked_bundle_i
     rp, body = _collected_then_dirtied(af_bin, tmp_path)
     run = body["run"]
     ledger = sh.ledger_path(rp, run)
-    managed = ledger.parent / "render" / "managed.md"
+    managed = _managed_copy(rp, run)
+    assert managed.name != "managed.md" and managed.name.startswith("managed-"), managed
     saved = managed.read_bytes()
     managed.unlink()
     before = ledger.read_bytes()
@@ -352,6 +369,53 @@ def test_continue_with_an_unrecomputable_managed_render_copy_is_blocked_bundle_i
     assert control.returncode == 0, control.stdout + control.stderr
     assert sh.report(control)["decision"] == {"decision": "render"}, control.stdout
     assert managed.read_bytes() == saved
+
+
+def _as_old_format_ledger(rp, run: str) -> Path:
+    """The same run as an older kit wrote it: the managed render's copy is the fixed-name `render/managed.md` and
+    its `render.emitted.render_ref.path` says so (the ledger format is the same; only that value differs)."""
+    copy = _managed_copy(rp, run)
+    old = copy.with_name("managed.md")
+    old_ref = f"runs/{run}/render/managed.md"
+    rows = gh.strip(sh.records(rp, run))
+    changed = 0
+    for row in rows:
+        ref = row["payload"].get("render_ref") if row["type"] == "render.emitted" else None
+        if ref and ref["path"].rpartition("/")[2] == copy.name:
+            ref["path"] = old_ref
+            changed += 1
+    assert changed == 1
+    sh.ledger_path(rp, run).write_bytes(lf.ledger_bytes(lf.seal(run, rows)))
+    copy.rename(old)
+    return old
+
+
+@pytest.mark.parametrize("copy", ["present", "missing"])
+def test_continue_keeps_the_copy_or_blocked_behaviour_for_an_old_format_managed_render_ref(af_bin: Path, tmp_path: Path, copy):
+    """원장 해당 없음 — 호환: 시작마다 이름을 붙이기 전 kit이 쓴 원장(`render.emitted.render_ref.path`가 `runs/<run>/render/managed.md`)은
+    지금도 같은 규칙으로 읽는다. 사본이 있고 digest가 맞으면 `render`(사본 그대로), 없으면 `blocked(bundle_invalid)`이며 그 판정으로
+    원장에 덧붙는 것은 `continue`의 dirty tree 관찰 `evidence.tree` 한 건뿐이다. 원장 형식은 같고 `render_ref.path`의 값만 다르다."""
+    rp, body = _collected_then_dirtied(af_bin, tmp_path)
+    run = body["run"]
+    ledger = sh.ledger_path(rp, run)
+    old = _as_old_format_ledger(rp, run)
+    saved = old.read_bytes()
+    assert sh.af(rp, "replay", "--run", run).returncode == 0
+    if copy == "missing":
+        old.unlink()
+    before = ledger.read_bytes()
+    result = sh.af(rp, "continue", "--run", run)
+    after = ledger.read_bytes()
+    assert after.startswith(before)
+    assert [json.loads(line)["type"] for line in after[len(before):].splitlines()] == ["evidence.tree"], after[len(before):]
+    if copy == "present":
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert sh.report(result)["decision"] == {"decision": "render"}, result.stdout
+        assert old.read_bytes() == saved
+    else:
+        assert result.returncode == 2, result.stdout + result.stderr
+        assert sh.report(result)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}, result.stdout
+        assert not old.exists(), "the managed copy was recomputed from the ledger prefix"
 
 
 def test_controller_records_managed_handoff_for_existing_continuation(af_bin: Path, tmp_path: Path):
