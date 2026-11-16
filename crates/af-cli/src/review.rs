@@ -528,6 +528,56 @@ fn end_earlier_reviewers(root: &Path) -> bool {
     }
 }
 
+/// What ending the reviewers of a run's verify directories found (see
+/// [`end_reviewers_by_id`]).
+#[derive(Debug, Default)]
+pub(crate) struct ReviewersEnded {
+    /// Reviewer receipts whose process was confirmed gone.
+    pub ended: usize,
+    /// Run roots where that could not be confirmed: their receipts stay.
+    pub unconfirmed: Vec<PathBuf>,
+}
+
+impl ReviewersEnded {
+    /// `ended` / `unconfirmed` for the `abort` output; `None` when no job
+    /// directory held a reviewer receipt.
+    pub(crate) fn state(&self) -> Option<&'static str> {
+        if !self.unconfirmed.is_empty() {
+            Some("unconfirmed")
+        } else if self.ended > 0 {
+            Some("ended")
+        } else {
+            None
+        }
+    }
+}
+
+/// `abort` of a run whose ledger cannot be read: "end the reviewer, then
+/// sweep" (as a review job does, INV-4) for every `<state>/verify/*/<run>`
+/// without the records that would name the repository. A job directory
+/// whose owner is gone but whose reviewer still runs keeps its receipt until
+/// that reviewer is confirmed ended (a root where it is not is reported in
+/// `unconfirmed` — the caller leaves it whole).
+pub(crate) fn end_reviewers_by_id(run: &str) -> ReviewersEnded {
+    end_reviewers_in(&verify::run_roots_by_id(run), end_earlier_reviewers)
+}
+
+fn end_reviewers_in(roots: &[PathBuf], end: impl Fn(&Path) -> bool) -> ReviewersEnded {
+    let mut out = ReviewersEnded::default();
+    for root in roots {
+        let receipts = recorded_reviewers(root).len();
+        if receipts == 0 {
+            continue;
+        }
+        if end(root) {
+            out.ended += receipts;
+        } else {
+            out.unconfirmed.push(root.clone());
+        }
+    }
+    out
+}
+
 /// An exhausted allowance must not bypass ending a dead owner's calls.
 /// Failure preserves the PID receipts for another supported recovery try.
 pub fn end_budget_orphans(records: &[Record], run: &str, retry_command: &str) -> Result<(), Fail> {
@@ -1810,6 +1860,44 @@ mod tests {
         let _ = fs::remove_dir_all(&d);
         fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// `abort` without a ledger: a run root whose reviewer cannot be confirmed
+    /// ended is reported (and left whole by the caller); one without a reviewer
+    /// receipt is not asked at all.
+    #[test]
+    fn a_run_root_whose_reviewer_cannot_be_ended_is_reported_unconfirmed() {
+        let base = dir("reviewers-by-id");
+        let receipt_root = base.join("with");
+        let plain_root = base.join("without");
+        let me = std::process::id();
+        let start = af_sandbox::supervise::start_time_of(me).unwrap();
+        // A job whose owner is gone; its reviewer receipt names a live process (this test).
+        fs::create_dir_all(receipt_root.join("review-1/ctl")).unwrap();
+        fs::write(receipt_root.join("review-1/ctl/owner"), "4194304:1").unwrap();
+        fs::write(
+            receipt_root.join("review-1/ctl/reviewer-claude"),
+            format!("{me}:{start}"),
+        )
+        .unwrap();
+        fs::create_dir_all(plain_root.join("job/ctl")).unwrap();
+        fs::write(plain_root.join("job/ctl/owner"), "4194304:1").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let roots = [receipt_root.clone(), plain_root];
+        let ended = end_reviewers_in(&roots, |root| {
+            asked.borrow_mut().push(root.to_path_buf());
+            false
+        });
+        assert_eq!(asked.into_inner(), vec![receipt_root.clone()]);
+        assert_eq!(ended.unconfirmed, vec![receipt_root.clone()]);
+        assert_eq!(ended.ended, 0);
+        assert_eq!(ended.state(), Some("unconfirmed"));
+        // The receipt is still there for the next try.
+        assert!(receipt_root.join("review-1/ctl/reviewer-claude").is_file());
+        let ended = end_reviewers_in(&roots, |_| true);
+        assert_eq!((ended.ended, ended.state()), (1, Some("ended")));
+        assert_eq!(end_reviewers_in(&[], |_| true).state(), None);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

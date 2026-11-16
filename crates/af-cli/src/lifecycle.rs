@@ -163,6 +163,19 @@ pub(crate) fn open_error(common: &Path, run: &str, e: &io::Error) -> (String, u8
     (format!("cannot open run {run}: {e}"), 1)
 }
 
+/// Fold a later `advance` into what `continue` already drove: edges add up, and
+/// a render (or a blocked render) the later pass produced replaces the earlier
+/// one as a pair, so the answer names the last render the run reached. The
+/// `leader_ff` observation is not part of this fold (the fan-out loop never
+/// produced one; the other call sites merge it themselves).
+fn merge_more(driven: &mut crate::interp::Driven, more: crate::interp::Driven) {
+    driven.edges += more.edges;
+    if more.render.is_some() || more.render_blocked.is_some() {
+        driven.render = more.render;
+        driven.render_blocked = more.render_blocked;
+    }
+}
+
 fn ctl(common: &Path) -> Option<Ctl> {
     match af_install::self_installation() {
         Some(Installed::Present(record)) => Ctl::from_record(&record, common),
@@ -1451,7 +1464,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                 break;
             }
             let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
-            driven.edges += more.edges;
+            merge_more(&mut driven, more);
             decision = decide(&wr.records);
         }
     }
@@ -1511,8 +1524,9 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                 observed.insert("findings".into(), json!(outcome));
                 let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                 driven.edges += more.edges;
-                if more.render.is_some() {
+                if more.render.is_some() || more.render_blocked.is_some() {
                     driven.render = more.render;
+                    driven.render_blocked = more.render_blocked;
                 }
                 if more.leader_ff.is_some() {
                     driven.leader_ff = more.leader_ff;
@@ -1573,8 +1587,9 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                 if recorded {
                     let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                     driven.edges += more.edges;
-                    if more.render.is_some() {
+                    if more.render.is_some() || more.render_blocked.is_some() {
                         driven.render = more.render;
+                        driven.render_blocked = more.render_blocked;
                     }
                     if more.leader_ff.is_some() {
                         driven.leader_ff = more.leader_ff;
@@ -1643,8 +1658,9 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                     observed.insert("verify".into(), json!("ran"));
                     let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                     driven.edges += more.edges;
-                    if more.render.is_some() {
+                    if more.render.is_some() || more.render_blocked.is_some() {
                         driven.render = more.render;
+                        driven.render_blocked = more.render_blocked;
                     }
                     if more.leader_ff.is_some() {
                         driven.leader_ff = more.leader_ff;
@@ -1755,8 +1771,9 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                 observed.insert("review".into(), json!(seen));
                 let more = crate::interp::advance(&mut wr, &dir, &root, &run)?;
                 driven.edges += more.edges;
-                if more.render.is_some() {
+                if more.render.is_some() || more.render_blocked.is_some() {
                     driven.render = more.render;
+                    driven.render_blocked = more.render_blocked;
                 }
                 if more.leader_ff.is_some() {
                     driven.leader_ff = more.leader_ff;
@@ -1788,6 +1805,16 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     }
     if let Some(ff) = driven.leader_ff.take() {
         observed.insert("leader_ff".into(), json!(ff));
+    }
+    // A recorded render whose copy is not its recorded bytes and cannot be
+    // rewritten from the ledger is answered `blocked`, never `render` over a
+    // missing or other file. Nothing is appended for it: the ledger already
+    // holds the fact, and the next `continue` re-evaluates.
+    if decision == Decision::Render
+        && let Some(blocked) = driven.render_blocked.take()
+    {
+        driven.render = None;
+        decision = Decision::Blocked(blocked);
     }
     let records = wr.records.clone();
     let appended = wr.appended.clone();
@@ -2693,28 +2720,57 @@ fn close_start_journal(w: &Where, run: &str) -> Result<Option<Value>, (String, u
 /// abort-only `runtime_replaced`). The lock cannot be trusted, so it is not
 /// taken: once every spawned worker the ledger records has ended, the run
 /// directory is moved whole to `<common>/agent-flow/archive/replaced/<run>-<n>/`
-/// (same filesystem, outside `runs/`) and the claim is released.
+/// (same filesystem, outside `runs/`) and the claim is released. A ledger name
+/// that is not a regular file has no records to name a worker: the directory is
+/// moved without that check (`workers: "unknown"`, §14.1) — but a reviewer a
+/// receipt names is ended first, and one whose end is not confirmed stops the
+/// abort (rc 2, nothing moved, the claim kept: the same `abort` retries).
 fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
-    let bytes = dir
-        .read_ledger()
+    let unreadable = dir
+        .ledger_not_regular()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
-    let records = af_core::read(&bytes, run).ledger.records;
-    for record in &records {
-        if let Payload::WorkerStarted(started) = &record.payload
-            && started.kind == af_core::record::WorkerKind::Spawned
-            && let (Some(pid), Some(start)) = (started.pid, started.start_time)
-            && af_sandbox::still_running(pid, start)
-        {
+    let mut records = Vec::new();
+    if unreadable.is_none() {
+        let bytes = dir
+            .read_ledger()
+            .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+        records = af_core::read(&bytes, run).ledger.records;
+        for record in &records {
+            if let Payload::WorkerStarted(started) = &record.payload
+                && started.kind == af_core::record::WorkerKind::Spawned
+                && let (Some(pid), Some(start)) = (started.pid, started.start_time)
+                && af_sandbox::still_running(pid, start)
+            {
+                return Err((
+                    format!(
+                        "run {run}: its run lock was replaced (runtime_replaced) and worker pid {pid} the ledger \
+                         records is still running — end that process (an environment action), then run \
+                         `af abort --run {run}` again; nothing was moved"
+                    ),
+                    2,
+                ));
+            }
+        }
+    }
+    // Without records no worker is named, but a reviewer is: it is ended BEFORE
+    // anything moves, so an end that cannot be confirmed leaves the run and its
+    // claim where the same `abort` finds them (INV-4, INV-9).
+    let reviewers = if unreadable.is_some() {
+        let reviewers = crate::review::end_reviewers_by_id(run);
+        if !reviewers.unconfirmed.is_empty() {
             return Err((
                 format!(
-                    "run {run}: its run lock was replaced (runtime_replaced) and worker pid {pid} the ledger \
-                     records is still running — end that process (an environment action), then run \
+                    "run {run}: its run lock was replaced (runtime_replaced) and a reviewer process \
+                     could not be confirmed ended — end that process (an environment action), then run \
                      `af abort --run {run}` again; nothing was moved"
                 ),
                 2,
             ));
         }
-    }
+        Some(reviewers)
+    } else {
+        None
+    };
     let archive = w.common.join("agent-flow").join("archive").join("replaced");
     std::fs::create_dir_all(&archive)
         .map_err(|e| (format!("cannot create {}: {e}", archive.display()), 1))?;
@@ -2733,9 +2789,15 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
     };
     let released = claim::release(&w.leader, run)
         .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
-    verify::remove_run_dirs(&records, run);
     let mut body =
         json!({"run": run, "action": action, "appended": [], "claim_released": released});
+    if let Some(reviewers) = &reviewers {
+        // No records name the repository or the workers (§14.1); the reviewers
+        // are already ended.
+        finish_unreadable_run_cleanup(run, &mut body, reviewers);
+    } else {
+        verify::remove_run_dirs(&records, run);
+    }
     if action == "replaced_archived" {
         body["archive"] = json!(target.to_string_lossy());
     }
@@ -2875,7 +2937,8 @@ fn archive_entry(
 /// repository; from a linked checkout only the run its ledger allocates
 /// (#371·#372, INV-8). A damaged ledger is never modified (INV-6): its bytes
 /// are kept beside it and sealed into the archive, and the sidecar terminal
-/// marker `aborted.json` is written. All under the run lock.
+/// marker `aborted.json` is written. All under the run lock. A ledger name that
+/// is not a regular file gets the marker only (`abort_unreadable_ledger`).
 pub fn abort_cmd(sel: &Select) -> Outcome {
     let w = here()?;
     let views = runsel::all(&w.leader, &w.common);
@@ -2950,9 +3013,20 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
             if af_install::status::lock_replaced(&path) {
                 return abort_replaced(&w, &run, &dir, &path);
             }
-            return Err((format!("run lock: {e}"), 1));
+            return Err((
+                format!("run lock: {e} — nothing was changed; run `af abort --run {run}` again"),
+                1,
+            ));
         }
     };
+    // A ledger name that is not a regular file (a directory, a link ...):
+    // there is nothing to read, copy or seal (INV-6) — only the marker.
+    if let Some(unreadable) = dir
+        .ledger_not_regular()
+        .map_err(|e| (format!("cannot read ledger: {e}"), 1))?
+    {
+        return abort_unreadable_ledger(&w, &run, &dir, &lock, unreadable);
+    }
     let bytes = dir
         .read_ledger()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
@@ -2991,16 +3065,17 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
                     1,
                 )
             })?;
-            let marker = json!({
-                "run": run,
-                "last_valid_hash": read.ledger.tail_hash(),
-                "valid_records": read.ledger.records.len(),
-                "kind": kind,
-                "corrupt": kind == "corrupt",
-                "archive": "ledger.corrupt.jsonl",
-                "sealed": sealed.to_string_lossy(),
-                "ts": crate::now_rfc3339(),
-            });
+            let marker = aborted_marker(
+                &run,
+                &EndedLedger {
+                    last_valid_hash: Some(read.ledger.tail_hash()),
+                    valid_records: read.ledger.records.len(),
+                    kind,
+                    archive: Some("ledger.corrupt.jsonl"),
+                    sealed: Some(&sealed),
+                    unreadable: None,
+                },
+            );
             archive = Some(sealed);
             dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes())
                 .map_err(|e| (format!("cannot write aborted.json: {e}"), 1))?;
@@ -3044,6 +3119,123 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     if action == "marker_written" {
         // The sealed archive of a damaged ledger (`null`: no state root).
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
+    }
+    Ok((line(&body), 0))
+}
+
+/// The sidecar terminal marker `aborted.json` (§14.1): the one construction of
+/// both `abort` branches that end a run whose ledger cannot be replayed (a
+/// damaged chain, a ledger name that is not a regular file), so their fields
+/// cannot diverge.
+struct EndedLedger<'a> {
+    last_valid_hash: Option<&'a str>,
+    valid_records: usize,
+    kind: &'a str,
+    /// The sealed copy kept beside the ledger and in the archive (`None`: nothing was copied).
+    archive: Option<&'a str>,
+    sealed: Option<&'a Path>,
+    /// `directory|symlink|fifo|socket|device`: what the ledger name is.
+    unreadable: Option<&'a str>,
+}
+
+fn aborted_marker(run: &str, ended: &EndedLedger<'_>) -> Value {
+    let mut marker = json!({
+        "run": run,
+        "last_valid_hash": ended.last_valid_hash,
+        "valid_records": ended.valid_records,
+        "kind": ended.kind,
+        "corrupt": ended.kind == "corrupt",
+        "archive": ended.archive,
+        "sealed": ended.sealed.map(|p| p.to_string_lossy().into_owned()),
+        "ts": crate::now_rfc3339(),
+    });
+    if let Some(kind) = ended.unreadable {
+        marker["unreadable"] = json!(kind);
+    }
+    marker
+}
+
+/// The verify directories of a run whose ledger cannot be read (no record
+/// names the repository or the processes): a reviewer whose job owner is gone
+/// is ended first, then the directories whose owner ended are removed — "end
+/// the reviewer, then sweep" as a review job does (INV-4). A run root where the
+/// reviewer's end cannot be confirmed stays whole, receipts included
+/// (`reviewers: "unconfirmed"`, the same `abort` again retries). Adds
+/// `workers: "unknown"` (and `reviewers` when a receipt was found) to `body`.
+fn unreadable_run_cleanup(run: &str, body: &mut Value) {
+    let reviewers = crate::review::end_reviewers_by_id(run);
+    finish_unreadable_run_cleanup(run, body, &reviewers);
+}
+
+/// [`unreadable_run_cleanup`] after the reviewers were ended (`abort_replaced`
+/// ends them before it moves the run directory).
+fn finish_unreadable_run_cleanup(
+    run: &str,
+    body: &mut Value,
+    reviewers: &crate::review::ReviewersEnded,
+) {
+    verify::remove_ended_run_dirs_by_id(run, &reviewers.unconfirmed);
+    body["workers"] = json!("unknown");
+    if let Some(state) = reviewers.state() {
+        body["reviewers"] = json!(state);
+    }
+    if !reviewers.unconfirmed.is_empty() {
+        eprintln!(
+            "af: run {run}: a reviewer process could not be confirmed ended, so its PID receipt \
+             was kept; run `af abort --run {run}` again"
+        );
+    }
+    eprintln!(
+        "af: run {run}: the ledger could not be read, so the end of its worker processes was not \
+         confirmed; ending any process that remains is an environment action"
+    );
+}
+
+/// `abort` of a run whose `ledger.jsonl` exists but is not a regular file
+/// (§14.1 damaged-ledger terminal marker). Under the run lock, nothing is
+/// read, copied or moved (INV-6): the sidecar `aborted.json` names the end
+/// (`last_valid_hash`/`archive`/`sealed` null, `unreadable` = what the entry
+/// is), the claim is released and a committed start journal is closed. Without
+/// records the worker processes cannot be named, so their end is not confirmed
+/// (`workers: "unknown"`); a reviewer is ended before the verify directories
+/// whose owner is gone are removed ([`unreadable_run_cleanup`]).
+fn abort_unreadable_ledger(
+    w: &Where,
+    run: &str,
+    dir: &RunDir,
+    lock: &RunLock,
+    unreadable: &str,
+) -> Outcome {
+    let action = if dir.has("aborted.json") {
+        "already_aborted"
+    } else {
+        let marker = aborted_marker(
+            run,
+            &EndedLedger {
+                last_valid_hash: None,
+                valid_records: 0,
+                kind: "corrupt",
+                archive: None,
+                sealed: None,
+                unreadable: Some(unreadable),
+            },
+        );
+        dir.write_sidecar(lock, "aborted.json", line(&marker).as_bytes())
+            .map_err(|e| (format!("cannot write aborted.json: {e}"), 1))?;
+        "marker_written"
+    };
+    let released = claim::release(&w.leader, run)
+        .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
+    let mut body =
+        json!({"run": run, "action": action, "appended": [], "claim_released": released});
+    unreadable_run_cleanup(run, &mut body);
+    if crate::journal::exists(&w.common, run) {
+        crate::journal::close_committed(&w.common, run)
+            .map_err(|e| (format!("cannot close the start journal: {e}"), 1))?;
+        body["start_journal"] = json!("closed");
+    }
+    if action == "marker_written" {
+        body["archive"] = Value::Null;
     }
     Ok((line(&body), 0))
 }
@@ -3119,4 +3311,62 @@ fn skills_read(records: &[af_core::ledger::Record]) -> Value {
         out.insert(name, json!(state));
     }
     Value::Object(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::merge_more;
+    use crate::interp::Driven;
+    use af_core::Blocked;
+    use serde_json::json;
+
+    #[test]
+    fn merge_more_replaces_render_and_render_blocked_and_adds_edges() {
+        let mut driven = Driven {
+            render: Some(json!({"old": true})),
+            render_blocked: None,
+            edges: 1,
+            leader_ff: Some("kept".into()),
+        };
+        let more = Driven {
+            render: None,
+            render_blocked: Some(Blocked::BundleInvalid),
+            edges: 2,
+            leader_ff: Some("ignored".into()),
+        };
+        merge_more(&mut driven, more);
+        assert_eq!(driven.edges, 3);
+        assert!(
+            driven.render.is_none(),
+            "the later pass replaces the render pair"
+        );
+        assert_eq!(driven.render_blocked, Some(Blocked::BundleInvalid));
+        assert_eq!(driven.leader_ff.as_deref(), Some("kept"));
+
+        let more = Driven {
+            render: Some(json!({"new": true})),
+            ..Driven::default()
+        };
+        merge_more(&mut driven, more);
+        assert_eq!(driven.render, Some(json!({"new": true})));
+        assert!(driven.render_blocked.is_none());
+    }
+
+    #[test]
+    fn merge_more_keeps_the_earlier_render_when_the_later_pass_has_none() {
+        let mut driven = Driven {
+            render: Some(json!({"old": true})),
+            edges: 1,
+            ..Driven::default()
+        };
+        merge_more(
+            &mut driven,
+            Driven {
+                edges: 1,
+                ..Driven::default()
+            },
+        );
+        assert_eq!(driven.edges, 2);
+        assert_eq!(driven.render, Some(json!({"old": true})));
+    }
 }

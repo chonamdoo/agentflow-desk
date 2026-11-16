@@ -11,6 +11,7 @@
 //! first error, and callers turn that error into `blocked(ledger_corrupt)` or
 //! `blocked(schema_ahead)` — never into an empty run.
 
+use alloc::collections::BTreeSet;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use serde_json::{Map, Value};
@@ -87,7 +88,13 @@ fn corrupt(line: usize, detail: impl ToString) -> ReadError {
     }
 }
 
-fn read_line(bytes: &[u8], line: usize, run: &str, ledger: &Ledger) -> Result<Record, ReadError> {
+fn read_line(
+    bytes: &[u8],
+    line: usize,
+    run: &str,
+    ledger: &Ledger,
+    entered: &mut BTreeSet<String>,
+) -> Result<Record, ReadError> {
     if bytes.is_empty() {
         return Err(corrupt(line, "blank line"));
     }
@@ -132,6 +139,27 @@ fn read_line(bytes: &[u8], line: usize, run: &str, ledger: &Ledger) -> Result<Re
         ));
     }
     let payload = parse_payload(&envelope.kind, envelope.payload).map_err(|e| corrupt(line, e))?;
+    // A render describes an invocation the run entered (`node.entered` or the
+    // `to_invocation` of an `edge.taken`) earlier in the ledger; one naming
+    // an invocation nothing entered points at nothing.
+    match &payload {
+        Payload::NodeEntered(e) => {
+            entered.insert(e.invocation.clone());
+        }
+        Payload::EdgeTaken(e) => {
+            entered.insert(e.to_invocation.clone());
+        }
+        Payload::RenderEmitted(e) if !entered.contains(&e.invocation) => {
+            return Err(corrupt(
+                line,
+                alloc::format!(
+                    "render.emitted names invocation {:?} that was never entered",
+                    e.invocation
+                ),
+            ));
+        }
+        _ => {}
+    }
     Ok(Record {
         seq: envelope.seq,
         ts: envelope.ts,
@@ -155,6 +183,7 @@ pub fn read(bytes: &[u8], run: &str) -> Read {
     }
     let mut rest = bytes;
     let mut line = 0;
+    let mut entered = BTreeSet::new();
     while !rest.is_empty() {
         line += 1;
         let Some(end) = rest.iter().position(|b| *b == b'\n') else {
@@ -163,7 +192,7 @@ pub fn read(bytes: &[u8], run: &str) -> Read {
                 error: Some(corrupt(line, "last record has no line end")),
             };
         };
-        match read_line(&rest[..end], line, run, &ledger) {
+        match read_line(&rest[..end], line, run, &ledger, &mut entered) {
             Ok(record) => ledger.records.push(record),
             Err(error) => {
                 return Read {

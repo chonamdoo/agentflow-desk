@@ -27,6 +27,7 @@ import pytest
 
 import graph_helpers as gh
 import ledger_fixture as lf
+import start_helpers as sh
 
 ROOT = Path(__file__).resolve().parent.parent
 GOLDEN = ROOT / "tests" / "golden" / "render"
@@ -146,6 +147,65 @@ def test_render_golden_corpus_is_byte_stable(af_bin: Path, tmp_path: Path, case:
         assert empty.returncode == 0 and empty.stdout == ""
         assert empty.stderr.startswith("render withheld: a current attempt token is required — ")
         assert empty.stderr.count("\n") == 1 and "af continue --worktree " in empty.stderr
+
+
+def test_the_golden_corpus_digest_is_pinned_to_the_render_format(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §10.6·§19 product-gaps G-P4: 골든 render 코퍼스의 파일별 sha256 표(`baseline.json`의 `corpus`)가 코퍼스 바이트와 바이너리가 pin하는 `render_format`에 묶인다 — 코퍼스를 고치면(`AF_UPDATE_GOLDEN=1` 포함) 표와 `render_format`을 함께 올려야 하고, 갱신 경로가 표를 대신 고쳐 주지 않는다.
+
+    The table is the second key a corpus change has to turn: the byte-stability
+    guard alone lets ``AF_UPDATE_GOLDEN=1`` rewrite a golden file silently.
+    """
+    baseline_path = GOLDEN / "baseline.json"
+    baseline = json.loads(baseline_path.read_text("utf-8"))
+    table = baseline["corpus"]
+    assert set(table) == {"render_format", "files"}, sorted(table)
+
+    # 1. The corpus on disk is exactly the pinned set of bytes.
+    on_disk = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+               for p in GOLDEN.iterdir() if p.name != "baseline.json"}
+    assert sorted(on_disk) == sorted(table["files"]), (
+        "the golden files and baseline.json corpus.files differ in names; update both together with render_format")
+    for name, digest in sorted(on_disk.items()):
+        assert digest == table["files"][name], (
+            f"{name}: sha256 {digest} is not the pinned {table['files'][name]}; a golden-corpus change is a "
+            "render_format change — raise render_format and re-pin corpus in baseline.json")
+
+    # 2. The pinned format is the one the binary emits (`run.created.render_format`, design §5).
+    rp = sh.setup(af_bin, tmp_path / "start", files={"pyproject.toml": "[project]\nname = \"x\"\n"})
+    body, _ = sh.ok_start(rp)
+    emitted = sh.one(rp, body["run"], "run.created")["render_format"]
+    assert baseline["render_format"] == table["render_format"] == emitted, (
+        baseline["render_format"], table["render_format"], emitted)
+
+    # 3. The update path never writes baseline.json. The path is the golden test's inline
+    # `AF_UPDATE_GOLDEN=1` branch, which writes only `GOLDEN / <case>.md`; GOLDEN derives from
+    # this file's location, so the update runs in a scratch copy of the guard sources (the
+    # repo's golden files and baseline.json are never touched): stale the copied golden files,
+    # run the golden test there with the update on, and expect them regenerated to the pinned
+    # bytes while baseline.json (bytes) stays as copied.
+    scratch = tmp_path / "update"
+    guards = scratch / "tests"
+    guards.mkdir(parents=True)
+    for src in Path(__file__).resolve().parent.glob("*.py"):
+        (guards / src.name).write_bytes(src.read_bytes())
+    for shared in ("assets", "tools"):  # read-only inputs the module resolves against its ROOT
+        (scratch / shared).symlink_to(ROOT / shared, target_is_directory=True)
+    golden = guards / "golden" / "render"
+    golden.mkdir(parents=True)
+    for src in GOLDEN.iterdir():
+        (golden / src.name).write_bytes(src.read_bytes())
+    baseline_bytes = (golden / "baseline.json").read_bytes()
+    for name in table["files"]:
+        (golden / name).write_text("stale\n", encoding="utf-8")
+    env = {**os.environ, "AF_UPDATE_GOLDEN": "1", "AF_BIN": str(af_bin), "PYTHONDONTWRITEBYTECODE": "1"}
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "--rootdir", str(guards),
+         str(guards / "test_render.py"), "-k", "test_render_golden_corpus_is_byte_stable"],
+        cwd=guards, env=env, capture_output=True, text=True, timeout=600, check=False)
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (golden / "baseline.json").read_bytes() == baseline_bytes, "AF_UPDATE_GOLDEN=1 rewrote baseline.json"
+    regenerated = {n: hashlib.sha256((golden / n).read_bytes()).hexdigest() for n in table["files"]}
+    assert regenerated == table["files"], "the update path did not regenerate the pinned golden bytes"
 
 
 def _gate(*args: str) -> subprocess.CompletedProcess[str]:
@@ -530,6 +590,56 @@ def test_a_render_over_the_host_context_limit_is_submitted_as_suffix_plus_pointe
     assert submitted["scope"] == "suffix" and submitted["sha256"] != emitted["render_digest"]
     row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
     assert row["render"]["submitted"] == "continue_context(suffix)" and row["render"]["retention"] == "unknown"
+
+
+def test_a_pointer_render_is_not_handed_over_while_the_copy_it_names_is_not_the_recorded_bytes(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §33.13·§5 `render.emitted{render_ref}`(파생 파일은 원장의 digest로 고정): hook 출력이 host 한도를 넘어 suffix + render 파일 포인터가 되는 render라도, 포인터가 가리키는 run 디렉터리 사본이 없거나 기록 digest와 다른 바이트이면 hook은 없는 파일·다른 파일을 가리키는 포인터를 건네지 않고 `render unavailable: the run-directory copy is not the recorded bytes — run `af continue` to restore it` 한 줄(재구성 바이트가 다르다는 거짓 문구가 아니다)을 세션에 알린다(차단하지 않는다, rc 0); `continue`는 사본을 다시 쓰고 그 뒤의 hook은 포인터를 건넨다.
+
+    The render is over the host limit (as in the suffix+pointer guard above).
+    Its copy is deleted, then overwritten with other bytes, before the bind
+    hook runs: the context names the unavailable render and has no
+    `render-pointer`; nothing is submitted. After `continue` restored the
+    copy, the next bind hook hands the pointer.
+    """
+    rp = sh.setup(af_bin, tmp_path)
+    skill = rp.leader / ".agent-flow" / "local-skills" / "big"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("# big\n" + "Rule text that makes the skill long. " * 100 + "\n", encoding="utf-8")
+    sh.write(rp.leader / ".agent-flow" / "skills.local.yaml",
+             "skills:\n  - name: big\n    source: path\n    path: .agent-flow/local-skills/big\n"
+             "attach:\n  core-stage1@1:\n    work: [big]\n")
+    spec = "# SPEC\n\n" + "".join(f"- S{i}: {'w' * 700} (verify: test test_s{i})\n" for i in range(1, 9))
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp, spec)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, sh.plan_body([f"S{i}" for i in range(1, 9)]), ws=ws)
+    emitted = [r["payload"] for r in sh.records(rp, run) if r["type"] == "render.emitted"][-1]
+    assert emitted["prefix_bytes"] + emitted["suffix_bytes"] > 10000
+    copy = rp.common / "agent-flow" / emitted["render_ref"]["path"]
+    line = "render unavailable: the run-directory copy is not the recorded bytes — run `af continue` to restore it"
+    command = f"af continue --run {run}"
+    # `continue` restores the copy, so its output is taken once and replayed to the hook.
+    plain = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert plain.returncode == 0, plain.stderr
+    for broken in (None, b"not the render\n"):
+        if broken is None:
+            copy.unlink()
+        else:
+            copy.write_bytes(broken)
+        owner = sh.bind_output(rp, plain, command, ws, "sess-owner")
+        assert owner.returncode == 0, owner.stderr
+        assert owner.stdout.strip(), owner.stderr
+        context = json.loads(owner.stdout)["hookSpecificOutput"]["additionalContext"]
+        assert line in context and line in owner.stderr, (owner.stdout, owner.stderr)
+        assert "reconstructed bytes differ" not in context + owner.stderr, (context, owner.stderr)
+        assert "<<<af render-pointer " not in context, context
+        assert (not copy.exists()) if broken is None else copy.read_bytes() == broken
+        assert not [r for r in sh.records(rp, run) if r["type"] == "render.submitted"]
+    restored = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert restored.returncode == 0, restored.stderr
+    assert hashlib.sha256(copy.read_bytes()).hexdigest() == emitted["render_digest"]
+    owner = sh.bind_output(rp, restored, command, ws, "sess-owner")
+    assert owner.returncode == 0, owner.stderr
+    assert "<<<af render-pointer " in json.loads(owner.stdout)["hookSpecificOutput"]["additionalContext"]
 
 
 def test_a_skill_attached_to_the_plan_node_is_in_the_plan_render_and_a_verify_node_refuses_it(af_bin: Path, tmp_path: Path):

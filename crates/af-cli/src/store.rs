@@ -275,6 +275,28 @@ impl RunDir {
         Ok(bytes)
     }
 
+    /// What the ledger name is when it exists as something other than a
+    /// regular file: `directory|symlink|fifo|socket|device` (`other` for a
+    /// type none of those names). One no-follow `fstatat`, nothing opened (so a
+    /// FIFO cannot block). `None` for a regular file and for an absent name;
+    /// other errors are returned.
+    pub fn ledger_not_regular(&self) -> io::Result<Option<&'static str>> {
+        use rustix::fs::FileType;
+        match statat(&self.dir, LEDGER, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(match FileType::from_raw_mode(st.st_mode) {
+                FileType::RegularFile => None,
+                FileType::Directory => Some("directory"),
+                FileType::Symlink => Some("symlink"),
+                FileType::Fifo => Some("fifo"),
+                FileType::Socket => Some("socket"),
+                FileType::CharacterDevice | FileType::BlockDevice => Some("device"),
+                _ => Some("other"),
+            }),
+            Err(rustix::io::Errno::NOENT) => Ok(None),
+            Err(errno) => Err(errno.into()),
+        }
+    }
+
     /// The ledger's `(dev, ino, size, mtime_s, mtime_ns)` without reading it
     /// (`None`: absent) — what `status --watch` compares between reads
     /// (§32.x feat/1b-observability 1: one `fstatat`, no lock).
@@ -746,6 +768,62 @@ fn walk(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// §14.1: the ledger name's kind, from one no-follow `fstatat` — a regular
+    /// file (even an unreadable one) and an absent name are not "not regular".
+    #[test]
+    fn the_ledger_name_kind_is_read_without_following_or_opening_it() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = std::env::temp_dir().join(format!("af-store-kind-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let run = "0192f3a4-5b6c-7000-8000-000000000004";
+        let run_path = root.join("agent-flow/runs").join(run);
+        std::fs::create_dir_all(&run_path).unwrap();
+        let dir = RunDir::open(&root, run).unwrap();
+        let ledger = run_path.join(LEDGER);
+        assert_eq!(dir.ledger_not_regular().unwrap(), None, "absent");
+        std::fs::write(&ledger, b"{}\n").unwrap();
+        assert_eq!(dir.ledger_not_regular().unwrap(), None, "regular");
+        std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert_eq!(
+            dir.ledger_not_regular().unwrap(),
+            None,
+            "unreadable regular"
+        );
+        std::fs::remove_file(&ledger).unwrap();
+        std::fs::create_dir(&ledger).unwrap();
+        assert_eq!(dir.ledger_not_regular().unwrap(), Some("directory"));
+        std::fs::remove_dir(&ledger).unwrap();
+        symlink(root.join("missing"), &ledger).unwrap();
+        assert_eq!(
+            dir.ledger_not_regular().unwrap(),
+            Some("symlink"),
+            "dangling"
+        );
+        std::fs::remove_file(&ledger).unwrap();
+        std::fs::write(root.join("target"), b"{}\n").unwrap();
+        symlink(root.join("target"), &ledger).unwrap();
+        assert_eq!(
+            dir.ledger_not_regular().unwrap(),
+            Some("symlink"),
+            "to a file"
+        );
+        std::fs::remove_file(&ledger).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &ledger,
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+        assert_eq!(dir.ledger_not_regular().unwrap(), Some("fifo"));
+        std::fs::remove_file(&ledger).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(&ledger).unwrap();
+        assert_eq!(dir.ledger_not_regular().unwrap(), Some("socket"));
+        drop(_socket);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn nested_sidecars_never_walk_an_intermediate_symlink() {

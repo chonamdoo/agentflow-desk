@@ -129,6 +129,24 @@ def _line_ops():
     }
 
 
+def _takeover_rerender(rerendered: str) -> list[dict]:
+    """A work render, a take-over attempt rotation and the new attempt's render (`continue --take-over`
+    reserves attempt 2 with `cause: takeover`; the next `continue` renders that attempt to
+    `<invocation>-<attempt>.md`). The renders carry the work channel `continue` records (`stdout_path`,
+    `offered`). The second render names `rerendered` (`i3`: the entered work invocation)."""
+
+    def render(invocation: str, attempt: int) -> dict:
+        record = lf.render_emitted(invocation, attempt)
+        record["payload"].update({"placement": "stdout_path", "channel": "stdout_path", "delivery": "offered",
+                                  "render_ref": {"path": f"runs/x/render/{invocation}-{attempt}.md",
+                                                 "sha256": lf.DIGEST}})
+        return record
+
+    rotated = lf.attempt_reserved("t1", 2, cause="takeover")
+    rotated["payload"]["supersedes_attempt"] = 1
+    return [render("i3", 1), rotated, render(rerendered, 2)]
+
+
 def _record_ops():
     """Mutations of sealed records that are re-sealed, so only the schema can catch them."""
 
@@ -168,10 +186,19 @@ def _record_ops():
     def unknown_enum_value(records):
         records[8]["payload"]["cause"] = "magic"
 
+    def dangling_invocation(records):
+        # The take-over re-render pair of `_takeover_rerender`, with the second render naming `i4`, an
+        # invocation no `node.entered`/`edge.taken` of the ledger ever entered (an internal reference that points
+        # at nothing). Its control (`_assert_the_takeover_rerender_of_an_entered_invocation_is_valid`) is the same
+        # ledger, record for record and line for line, with the second render naming the entered `i3`.
+        # Every field has the right shape, and the chain is re-sealed.
+        assert all("i4" not in (r["payload"].get("invocation"), r["payload"].get("to_invocation")) for r in records)
+        records[-1:-1] = [{**r, "run": records[0]["run"]} for r in _takeover_rerender("i4")]
+
     return {fn.__name__: fn for fn in (
         unknown_type, unknown_envelope_field, unknown_payload_field, missing_payload_field, wrong_type,
         first_is_not_run_created, second_run_created, foreign_run_id, schema_zero, schema_missing,
-        payload_not_object, unknown_enum_value)}
+        payload_not_object, unknown_enum_value, dangling_invocation)}
 
 
 def _chain_ops():
@@ -216,11 +243,14 @@ def _chain_ops():
         delete_middle, modify_payload, modify_and_rehash_one, swap_lines, duplicate_line, seq_gap, wrong_genesis)}
 
 
-def _assert_corrupt_and_untouched(af_bin, repo, run, ledger, before):
+def _assert_corrupt_and_untouched(af_bin, repo, run, ledger, before, line=None):
     code, body, stdout = _replay(af_bin, repo, run)
     assert code == 2, stdout
     assert body["final"] == _blocked("ledger_corrupt")
     assert body["error"]["kind"] == "ledger_corrupt"
+    if line is not None:
+        # the damage is reported where it is (the 1-based line of the offending record), not elsewhere
+        assert body["error"]["line"] == line, body["error"]
     assert body["verdict"] == "unverifiable"
     assert '"runs":[]' not in stdout.replace(" ", "")
     assert body["final"]["decision"] != "wait"
@@ -257,7 +287,8 @@ def test_unknown_or_malformed_records_are_corruption_not_defaults(af_bin: Path, 
     """원장 해당 없음 — 설계 §5(serde `deny_unknown_fields`, schema 1 레코드 전수)·G-P15: 미지 타입·키·누락 필드는 기본값이 아니라 손상.
 
     The records are re-sealed after the edit, so the chain is intact and only
-    the closed schema can reject them.
+    the closed schema (and, for `dangling_invocation`, the references between
+    records) can reject them; the error names the offending record's line.
     """
     run = lf.run_id(1)
     records = lf.seal(run, PROVIDER_BLOCKED_RUN)
@@ -266,7 +297,24 @@ def test_unknown_or_malformed_records_are_corruption_not_defaults(af_bin: Path, 
     ledger = lf.run_dir(_common(repo), run) / "ledger.jsonl"
     ledger.parent.mkdir(parents=True, mode=0o700)
     ledger.write_bytes(lf.ledger_bytes(resealed))
-    _assert_corrupt_and_untouched(af_bin, repo, run, ledger, ledger.read_bytes())
+    line = None
+    if case == "dangling_invocation":
+        line = 1 + next(i for i, r in enumerate(resealed)
+                        if r["type"] == "render.emitted" and r["payload"]["invocation"] == "i4")
+        _assert_the_takeover_rerender_of_an_entered_invocation_is_valid(af_bin, repo, line)
+    _assert_corrupt_and_untouched(af_bin, repo, run, ledger, ledger.read_bytes(), line=line)
+
+
+def _assert_the_takeover_rerender_of_an_entered_invocation_is_valid(af_bin, repo, line):
+    """The matched control of `dangling_invocation`: the same records at the same lines, except that the
+    second render names the entered `i3`. It is a valid ledger, so only the dangling reference can make the
+    other one corrupt."""
+    run = lf.run_id(2)
+    records = PROVIDER_BLOCKED_RUN[:-1] + _takeover_rerender("i3") + [PROVIDER_BLOCKED_RUN[-1]]
+    assert records[line - 1]["type"] == "render.emitted" and records[line - 1]["payload"]["invocation"] == "i3"
+    lf.write_run(_common(repo), run, records)
+    code, body, stdout = _replay(af_bin, repo, run)
+    assert code == 0 and body["verdict"] == "reproduced" and body["error"] is None, stdout
 
 
 def _reseal_keep_run(records: list[dict]) -> list[dict]:
@@ -1345,3 +1393,222 @@ def test_an_unreadable_bundle_copy_is_io_and_the_same_run_resumes(af_bin: Path, 
     mismatch = lf.rec("bundle.observed", {"state": "mismatch", "digest": None})
     _, invalid = _final(af_bin, repo, base + [mismatch], n=3)
     assert invalid["final"] == _blocked("bundle_invalid")
+
+
+def test_a_missing_render_copy_never_yields_a_render_decision_that_points_at_nothing(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §5 `render.emitted{render_ref{path, sha256}}`(파생 파일은 원장의 digest로 고정)·§4.3 INV-9·§14.1: 원장이 `render_ref.path`로 가리키는 run 디렉터리 사본이 없을 때 `continue`가 rc 0 `render` Decision으로 존재하지 않는 경로를 알려 주면 안 된다.
+
+    A real run is rendered at its work node (`render.emitted` recorded, copy
+    written). The copy is deleted. `continue` is run four times, alternately
+    without and with the attempt token (the token makes it print the render's
+    `path`/`sha256`). Each call either answers rc 0 `render` and then the
+    recorded copy exists again with the bytes of the recorded `render_digest`
+    (and, for token calls, the printed `path`/`sha256` name it), or refuses with
+    rc != 0 and a printed `blocked` Decision whose reason is in the closed
+    enumeration (INV-9: a refusal names a state with an exit; a bare rc 1, a
+    signal or a `render` Decision with rc != 0 is not one). It never answers
+    rc 0 `render` while the copy the ledger points at is gone. Each call only
+    appends to the ledger as the previous call left it, and never past a
+    forward edge.
+    """
+    import start_helpers as sh
+
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    token = {"AF_ATTEMPT_TOKEN": sh.attempt_token(rp, run)}
+    emitted = [r["payload"] for r in sh.of_type(rp, run, "render.emitted")][-1]
+    render_copy = rp.common / "agent-flow" / emitted["render_ref"]["path"]
+    assert render_copy.is_file() and hashlib.sha256(render_copy.read_bytes()).hexdigest() == emitted["render_digest"]
+    # the fixture's own control: with the copy in place `continue` prints the render and its digest
+    control = sh.report(sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=token))
+    assert control["decision"] == {"decision": "render"}
+    assert Path(control["render"]["path"]).read_bytes() == render_copy.read_bytes()
+    assert control["render"]["sha256"] == emitted["render_digest"]
+
+    constants = json.loads(_af(af_bin, tmp_path, "boundary", "--dump-constants", env=_env(tmp_path)).stdout)
+    render_copy.unlink()
+    ledger = sh.ledger_path(rp, run)
+    before = ledger.read_bytes()
+    for call, env in enumerate(({}, token, {}, token), 1):
+        result = sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=env)
+        out = f"call {call} ({'token' if env else 'no token'}): rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+        shown = sh.report(result) if result.stdout.strip() else {}
+        decision = shown.get("decision", {})
+        if result.returncode == 0 and decision.get("decision") == "render":
+            assert render_copy.is_file(), f"`continue` answers rc 0 `render` while the recorded copy {render_copy} is gone; {out}"
+            assert hashlib.sha256(render_copy.read_bytes()).hexdigest() == emitted["render_digest"], out
+            if env:
+                assert "render" in shown, out
+                assert Path(shown["render"]["path"]).is_file(), f"`render.path` points at nothing; {out}"
+                assert hashlib.sha256(Path(shown["render"]["path"]).read_bytes()).hexdigest() == shown["render"]["sha256"] == emitted["render_digest"], out
+        else:
+            assert result.returncode > 0, out
+            assert decision.get("decision") == "blocked", f"a refusal without a `blocked` Decision; {out}"
+            assert decision.get("reason") in constants["blocked_reasons"], out
+        after = ledger.read_bytes()
+        assert after.startswith(before), f"the ledger is append-only; {out}"
+        assert not {"edge.taken", "run.done"} & {r["type"] for r in lf.read_records(ledger)[len(before.splitlines()):]}, out
+        before = after
+
+
+def _work_render(af_bin: Path, tmp_path: Path):
+    """A real run rendered at its work node: `(rp, run, ws, token env, emitted payload, copy path)`."""
+    import start_helpers as sh
+
+    rp = sh.setup(af_bin, tmp_path)
+    body, _ = sh.ok_start(rp, "--spec", str(sh.spec_file(rp)))
+    run, ws = body["run"], sh.ws_of(body)
+    sh.to_work(rp, run, ws=ws)
+    token = {"AF_ATTEMPT_TOKEN": sh.attempt_token(rp, run)}
+    emitted = [r["payload"] for r in sh.of_type(rp, run, "render.emitted")][-1]
+    copy_path = rp.common / "agent-flow" / emitted["render_ref"]["path"]
+    assert hashlib.sha256(copy_path.read_bytes()).hexdigest() == emitted["render_digest"]
+    return rp, run, ws, token, emitted, copy_path
+
+
+def test_a_render_copy_with_other_bytes_is_rewritten_to_the_recorded_digest_without_a_record(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §5 `render.emitted{render_ref{path, sha256}}`(파생 파일은 원장의 digest로 고정)·§8.3(render 입력은 ledger + pin된 bundle뿐): run 디렉터리의 render 사본이 기록과 다른 바이트로 바뀌어 있으면 `continue`는 같은 입력으로 render를 다시 계산해 digest가 `render_digest`와 같을 때 사본을 기록된 바이트로 되돌리고 rc 0 `render`로 답한다 — 다른 바이트를 가리키는 `render`를 내지 않으며 원장에는 아무것도 덧붙이지 않는다.
+
+    A real run is rendered at its work node. The copy is overwritten with other
+    bytes. `continue` (without and with the attempt token, twice each) answers
+    rc 0 `render`; afterwards the copy holds the bytes of the recorded
+    `render_digest` (the token calls print that path and digest), and the
+    ledger bytes are exactly as they were before the call: no append at all.
+    """
+    import start_helpers as sh
+
+    rp, run, ws, token, emitted, render_copy = _work_render(af_bin, tmp_path)
+    ledger = sh.ledger_path(rp, run)
+    control = sh.report(sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=token))
+    assert control["decision"] == {"decision": "render"}
+    for other in (b"", b"not the render\n", render_copy.read_bytes() + b"tail\n"):
+        for call, env in enumerate(({}, token, {}, token), 1):
+            render_copy.write_bytes(other)
+            before = ledger.read_bytes()
+            result = sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=env)
+            out = f"other={other[:12]!r} call {call}: rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+            assert result.returncode == 0, out
+            shown = sh.report(result)
+            assert shown["decision"] == {"decision": "render"}, out
+            assert hashlib.sha256(render_copy.read_bytes()).hexdigest() == emitted["render_digest"], out
+            if env:
+                assert Path(shown["render"]["path"]).read_bytes() == render_copy.read_bytes(), out
+                assert shown["render"]["sha256"] == emitted["render_digest"], out
+            assert ledger.read_bytes() == before, f"`continue` appended while only rewriting a copy; {out}"
+
+
+def test_a_render_copy_that_is_a_symlink_or_a_fifo_is_replaced_by_the_recorded_bytes(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §4.3 INV-9·§5 `render.emitted{render_ref}`: render 사본 자리가 읽을 수 없는 항목(다른 바이트를 가진 파일로 가는 symlink, FIFO)이면 `continue`가 `io`를 되풀이해 사람이 runtime root를 고쳐야만 빠지는 상태가 되면 안 된다 — 같은 입력으로 다시 계산한 digest가 `render_digest`와 같으면 그 이름을 따라가지 않고 정규 파일로 교체해 rc 0 `render`로 답한다.
+
+    A real run is rendered at its work node. The copy is replaced by (a) a
+    symlink to a file holding other bytes and (b) a FIFO. `continue` (without
+    and with the attempt token) answers rc 0 `render`; the copy is then a
+    regular file (not a link) holding the recorded `render_digest`, the symlink
+    target keeps its bytes (never followed or written through), and the ledger
+    bytes are unchanged (no record).
+    """
+    import start_helpers as sh
+
+    rp, run, ws, token, emitted, render_copy = _work_render(af_bin, tmp_path)
+    ledger = sh.ledger_path(rp, run)
+    outside = tmp_path / "outside-target"
+    for kind in ("symlink", "fifo"):
+        for env in ({}, token):
+            render_copy.unlink(missing_ok=True)
+            if kind == "symlink":
+                outside.write_bytes(b"other bytes\n")
+                render_copy.symlink_to(outside)
+            else:
+                os.mkfifo(render_copy)
+            before = ledger.read_bytes()
+            result = sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=env)
+            out = f"{kind} {'token' if env else 'no token'}: rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+            assert result.returncode == 0, out
+            shown = sh.report(result)
+            assert shown["decision"] == {"decision": "render"}, out
+            assert render_copy.is_file() and not render_copy.is_symlink(), out
+            assert hashlib.sha256(render_copy.read_bytes()).hexdigest() == emitted["render_digest"], out
+            if kind == "symlink":
+                assert outside.read_bytes() == b"other bytes\n", f"the symlink target was written through; {out}"
+            if env:
+                assert shown["render"]["sha256"] == emitted["render_digest"], out
+            assert ledger.read_bytes() == before, out
+
+
+def test_a_render_that_cannot_be_recomputed_to_its_recorded_digest_is_blocked_and_never_written(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §4.3 INV-9·§14.1·§8.3: 사본이 없고(또는 다르고) 같은 입력으로 다시 계산한 render의 digest가 기록 `render_digest`와 다르면(render가 읽는 plan 사본 `runs/<run>/plan/<rev>.json`이 바뀜) `continue`는 rc > 0과 닫힌 열거 안의 사유를 가진 `blocked` Decision으로 답하고, 틀린 바이트를 사본으로 쓰지 않으며 원장에는 `edge.taken`·`run.done`을 덧붙이지 않는다; 입력을 되돌리면 같은 run이 `continue`로 전진해 사본이 기록된 바이트로 다시 생긴다.
+
+    The work-node render reads the validated plan copy, which no bundle
+    observation re-checks. The plan copy is changed and the render copy is
+    deleted (then overwritten with other bytes). `continue`, with and without
+    the token, refuses with a printed `blocked` Decision (rc > 0, reason in
+    `boundary --dump-constants`), writes nothing to the copy, carries no
+    `render` and only appends to the ledger. Restoring the plan copy lets the
+    next `continue` answer `render` and the copy holds the recorded digest.
+    """
+    import start_helpers as sh
+
+    rp, run, ws, token, emitted, render_copy = _work_render(af_bin, tmp_path)
+    constants = json.loads(_af(af_bin, tmp_path, "boundary", "--dump-constants", env=_env(tmp_path)).stdout)
+    plan_copies = sorted((rp.common / "agent-flow" / "runs" / run / "plan").glob("*.json"))
+    assert plan_copies, "the fixture has a validated plan copy"
+    plan = plan_copies[-1]
+    plan_bytes = plan.read_bytes()
+    ledger = sh.ledger_path(rp, run)
+    for tamper in (None, b"not the render\n"):
+        plan.write_bytes(plan_bytes + b" ")
+        if tamper is None:
+            render_copy.unlink()
+        else:
+            render_copy.write_bytes(tamper)
+        before = ledger.read_bytes()
+        for call, env in enumerate(({}, token, {}, token), 1):
+            result = sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=env)
+            out = f"tamper={tamper!r} call {call}: rc={result.returncode} stdout={result.stdout!r} stderr={result.stderr!r}"
+            assert result.returncode > 0, out
+            shown = sh.report(result)
+            decision = shown["decision"]
+            assert decision["decision"] == "blocked" and decision["reason"] in constants["blocked_reasons"], out
+            assert "render" not in shown, out
+            if tamper is None:
+                assert not render_copy.exists(), f"a copy was written although the render cannot be reproduced; {out}"
+            else:
+                assert render_copy.read_bytes() == tamper, out
+            after = ledger.read_bytes()
+            assert after.startswith(before), out
+            assert not {"edge.taken", "run.done"} & {r["type"] for r in lf.read_records(ledger)[len(before.splitlines()):]}, out
+            before = after
+    plan.write_bytes(plan_bytes)
+    healed = sh.af(rp, "continue", "--run", run, cwd=ws, extra_env=token)
+    assert healed.returncode == 0, healed.stderr
+    assert sh.report(healed)["decision"] == {"decision": "render"}
+    assert hashlib.sha256(render_copy.read_bytes()).hexdigest() == emitted["render_digest"]
+
+
+def test_known_mismatch_an_unrecomputable_render_copy_blocks_continue_while_status_still_shows_render(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §8.3 "render 입력" 불릿의 알려진 한계 — 알려진 불일치(현재 동작의 특성화 테스트, 바람직한 상태를 주장하지 않는다): render가 읽는 plan 사본이 바뀌고 render 사본이 없어 기록 digest까지 다시 계산할 수 없으면 `continue`는 rc > 0 `blocked(bundle_invalid)`로 답하지만, `status`·`replay`는 ledger만으로 Decision을 계산하므로 같은 run을 여전히 `render`로 보인다(`recovery`는 null). 둘을 맞추는 변경이 들어오면 이 테스트가 먼저 RED가 되어 설계 문장과 함께 고치게 한다.
+
+    The plan copy is changed and the render copy deleted. `continue` is
+    `blocked(bundle_invalid)` with rc 2 and appends nothing; the `af status`
+    row of the run has `decision == render`, `recovery == null` and
+    `af replay` ends in `final == render` (rc 0).
+    """
+    import start_helpers as sh
+
+    rp, run, ws, token, emitted, render_copy = _work_render(af_bin, tmp_path)
+    plan = sorted((rp.common / "agent-flow" / "runs" / run / "plan").glob("*.json"))[-1]
+    plan.write_bytes(plan.read_bytes() + b" ")
+    render_copy.unlink()
+    ledger = sh.ledger_path(rp, run)
+    before = ledger.read_bytes()
+    blocked = sh.af(rp, "continue", "--run", run, cwd=ws)
+    assert blocked.returncode == 2, blocked.stderr
+    assert sh.report(blocked)["decision"] == _blocked("bundle_invalid")
+    assert ledger.read_bytes() == before and not render_copy.exists()
+    row = {r["run"]: r for r in sh.report(sh.af(rp, "status", cwd=rp.leader))["runs"]}[run]
+    assert row["decision"] == {"decision": "render"} and row["recovery"] is None, row
+    replayed = sh.af(rp, "replay", "--run", run)
+    assert replayed.returncode == 0, replayed.stderr
+    assert json.loads(replayed.stdout)["final"] == {"decision": "render"}

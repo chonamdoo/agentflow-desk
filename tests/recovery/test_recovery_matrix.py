@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import subprocess
 from pathlib import Path
 
@@ -281,6 +282,181 @@ def test_a_replaced_run_lock_is_abort_only_and_abort_archives_the_run(af_bin: Pa
     assert run.run not in [r["run"] for r in listed]
 
 
+# What a ledger name that is not a regular file can be, and the `unreadable` kind the marker names for it.
+NON_REGULAR = {"empty_directory": "directory", "directory_with_files": "directory",
+               "symlink_to_a_ledger": "symlink", "dangling_symlink": "symlink", "fifo": "fifo"}
+
+
+def _make_ledger_non_regular(run, outside: Path, kind: str) -> None:
+    """Replace the run's `ledger.jsonl` by an object of `kind`. A link points outside `runs/` (`outside`)."""
+    original = run.ledger.read_bytes()
+    run.ledger.unlink()
+    outside.mkdir(parents=True, exist_ok=True)
+    if kind == "empty_directory":
+        run.ledger.mkdir(mode=0o700)
+    elif kind == "directory_with_files":
+        run.ledger.mkdir(mode=0o700)
+        (run.ledger / "inner.jsonl").write_bytes(original)
+        (run.ledger / "sub").mkdir()
+        (run.ledger / "sub" / "note").write_text("kept\n")
+    elif kind == "symlink_to_a_ledger":
+        (outside / "ledger.jsonl").write_bytes(original)  # a valid ledger a followed link would read
+        run.ledger.symlink_to(outside / "ledger.jsonl")
+    elif kind == "dangling_symlink":
+        run.ledger.symlink_to(outside / "missing.jsonl")
+    elif kind == "fifo":
+        os.mkfifo(run.ledger, 0o600)
+    else:
+        raise AssertionError(kind)
+
+
+def _object_state(path: Path):
+    """What `path` is, without following it or opening a FIFO: type, inode, and (a directory) its tree or
+    (a link) its text and, when it exists, the bytes of what it points at."""
+    st = path.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        target = path.resolve()
+        return ("symlink", st.st_ino, os.readlink(path), target.read_bytes() if target.is_file() else None)
+    if stat.S_ISDIR(st.st_mode):
+        return ("directory", st.st_ino, _tree_bytes(path))
+    return ("fifo" if stat.S_ISFIFO(st.st_mode) else "other", st.st_ino)
+
+
+def _abort_within(af_bin: Path, repo: Path, run: str, seconds: int = 20) -> subprocess.CompletedProcess[str]:
+    """`af abort --run` that must not wait (a FIFO ledger must not block it)."""
+    return subprocess.run([str(af_bin), "abort", "--run", run], cwd=repo, env=gh.env(repo), capture_output=True,
+                          text=True, timeout=seconds, check=False)
+
+
+def _run_with_a_non_regular_ledger(af_bin: Path, tmp_path: Path, kind: str = "empty_directory"):
+    """A fixture run whose `ledger.jsonl` is replaced by an object of `kind`."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, _base())
+    _make_ledger_non_regular(run, tmp_path / "outside", kind)
+    return repo, run
+
+
+@pytest.mark.parametrize("kind", NON_REGULAR)
+def test_a_ledger_path_that_is_not_a_regular_file_has_an_exit_that_works(af_bin: Path, tmp_path: Path, kind: str):
+    """원장 해당 없음 — 설계 §4.3 INV-9(모든 장애 상태는 사람이 runtime root 아래 파일을 고치지 않고 나갈 수 있다)·§14.1 ledger 손상 행: `ledger.jsonl` 자리가 빈 디렉터리(정규 파일 아님)인 run은 abort-only이고 그 출구 `abort`가 실제로 동작한다.
+
+    The ledger of a fixture run is replaced by a non-regular object (`kind`: an empty
+    directory (0700), a directory with files, a link to a valid ledger outside `runs/`, a
+    dangling link, a FIFO). `status`
+    lists the run as active with `recovery{abort_only, [abort]}` (the ledger-damage
+    row). `continue` refuses (rc != 0) and changes nothing under the run directory.
+    `af abort --run` then ends the run (rc 0) with the damaged-ledger terminal
+    marker `aborted.json` in the run directory, and `status` no longer lists it
+    as active. What else `abort` leaves in the run directory is not asserted here.
+    """
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, _base())
+    directory = run.ledger.parent
+    _make_ledger_non_regular(run, tmp_path / "outside", kind)
+    before = _tree_bytes(directory)
+
+    row = _status_row(af_bin, repo, run.run)
+    assert row["active"] is True, row
+    assert row["recovery"] is not None, row
+    assert {k: row["recovery"][k] for k in ("class", "exits")} == {"class": rm.ABORT, "exits": ["abort"]}, row
+    assert _tree_bytes(directory) == before
+    cont = run.cont()
+    assert cont.returncode > 0, cont.stdout + cont.stderr
+    assert _tree_bytes(directory) == before, (cont.stdout, cont.stderr)
+    aborted = gh.af(af_bin, repo, "abort", "--run", run.run)
+    assert aborted.returncode == 0, (
+        f"status names `abort` as the exit ({row['recovery']}) but `af abort --run` fails: "
+        f"rc={aborted.returncode} stdout={aborted.stdout!r} stderr={aborted.stderr!r}")
+    # the damaged-ledger terminal marker (§14.1): the run directory stays and names its end
+    assert directory.is_dir() and (directory / "aborted.json").is_file(), sorted(p.name for p in directory.iterdir())
+    after = gh.af(af_bin, repo, "status")
+    assert after.returncode == 0, after.stderr
+    listed = {r["run"]: r for r in json.loads(after.stdout.splitlines()[0])["runs"]}
+    assert run.run not in listed or (listed[run.run]["active"] is False and listed[run.run]["recovery"] is None), \
+        listed.get(run.run)
+
+
+@pytest.mark.parametrize("kind", NON_REGULAR)
+def test_aborting_a_run_whose_ledger_is_not_a_regular_file_twice_keeps_the_first_marker(af_bin: Path, tmp_path: Path,
+                                                                                         kind: str):
+    """원장 해당 없음 — 설계 §14.1 ledger 손상 종결 마커(정규 파일 아닌 ledger 항목): 두 번째 `abort`도 rc 0이고 `already_aborted`이며 `aborted.json`은 바이트 그대로다(멱등) — 어느 쪽도 ledger 자리를 건드리지 않는다(INV-6).
+
+    Aborting the same run twice: both calls exit 0, the second reports
+    `already_aborted`, and the marker bytes do not change.
+    """
+    repo, run = _run_with_a_non_regular_ledger(af_bin, tmp_path, kind)
+    marker_path = run.ledger.parent / "aborted.json"
+    object_before = _object_state(run.ledger)
+    first = _abort_within(af_bin, repo, run.run)
+    assert first.returncode == 0, first.stdout + first.stderr
+    assert json.loads(first.stdout.splitlines()[0])["action"] == "marker_written"
+    marker = marker_path.read_bytes()
+    tree = _tree_bytes(run.ledger.parent)
+    second = _abort_within(af_bin, repo, run.run)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert json.loads(second.stdout.splitlines()[0])["action"] == "already_aborted"
+    assert marker_path.read_bytes() == marker
+    assert _tree_bytes(run.ledger.parent) == tree
+    assert _object_state(run.ledger) == object_before
+
+
+@pytest.mark.parametrize("kind", NON_REGULAR)
+def test_a_marker_for_a_ledger_that_is_not_a_regular_file_ends_the_run_everywhere(af_bin: Path, tmp_path: Path,
+                                                                                   kind: str):
+    """원장 해당 없음 — 설계 §14.1 ledger 손상 종결 마커: 마커가 있으면 `status`는 그 run을 활성·복구 후보로 보이지 않고 `continue`는 거절하며 run 디렉터리에 아무것도 쓰지 않는다 — install도 같은 종결 판정을 쓴다.
+
+    After the marker exists `status` shows the run neither active nor with a
+    recovery, `continue` refuses and the run directory is byte-identical.
+    """
+    repo, run = _run_with_a_non_regular_ledger(af_bin, tmp_path, kind)
+    aborted = _abort_within(af_bin, repo, run.run)
+    assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+    tree = _tree_bytes(run.ledger.parent)
+    row = _status_row(af_bin, repo, run.run)
+    assert row["active"] is False and row["recovery"] is None, row
+    cont = run.cont()
+    assert cont.returncode > 0, cont.stdout + cont.stderr
+    assert _tree_bytes(run.ledger.parent) == tree, (cont.stdout, cont.stderr)
+    installed = subprocess.run([str(af_bin), "install", "--ci"], cwd=repo, capture_output=True, text=True,
+                               env=gh.env(repo.parent), timeout=60, check=False)
+    assert installed.returncode == 0, installed.stdout + installed.stderr
+
+
+@pytest.mark.parametrize("kind", NON_REGULAR)
+def test_abort_of_a_ledger_that_is_not_a_regular_file_says_it_did_not_confirm_the_workers(af_bin: Path,
+                                                                                          tmp_path: Path, kind: str):
+    """원장 해당 없음 — 설계 §14.1 ledger 손상 종결 마커: 정규 파일 아닌 ledger 항목의 `abort` 출력은 기존 필드(`run`·`action`·`appended`·`claim_released`·`archive`)에 `workers: "unknown"`을 더하고 마커는 `last_valid_hash`·`archive`·`sealed`가 null, `unreadable`이 그 항목의 종류(`directory|symlink|fifo|socket|device`)다 — 복사·봉인·이동은 없고 링크는 따라가지 않는다.
+
+    stdout's first line stays one JSON object; stderr names the unconfirmed worker
+    exit. The marker carries no hash, archive or seal and names the kind of the
+    ledger entry, and `abort` created no `ledger.corrupt.jsonl` and no archive
+    directory. A link is not followed (what it points at is unchanged); a FIFO
+    does not make `abort` wait.
+    """
+    repo, run = _run_with_a_non_regular_ledger(af_bin, tmp_path, kind)
+    directory = run.ledger.parent
+    claim = _claim(repo, run.run)
+    before = {p.name for p in directory.iterdir()}
+    object_before = _object_state(run.ledger)
+    aborted = _abort_within(af_bin, repo, run.run)
+    assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+    assert not claim.exists()
+    body = json.loads(aborted.stdout.splitlines()[0])
+    assert body == {"run": run.run, "action": "marker_written", "appended": [], "claim_released": True,
+                    "workers": "unknown", "archive": None}, body
+    assert "worker" in aborted.stderr and "not confirmed" in aborted.stderr, aborted.stderr
+    marker = json.loads((directory / "aborted.json").read_text())
+    ts = marker.pop("ts")
+    assert isinstance(ts, str) and ts
+    assert marker == {"run": run.run, "last_valid_hash": None, "valid_records": 0, "kind": "corrupt", "corrupt": True,
+                      "archive": None, "sealed": None, "unreadable": NON_REGULAR[kind]}, marker
+    # besides the marker only the run lock's own files may appear (taking the lock creates them)
+    assert {p.name for p in directory.iterdir()} - before <= {"aborted.json", "ledger.lock", "ledger.lock.anchor"}
+    assert not (directory / "ledger.corrupt.jsonl").exists() and not (directory / "archive").exists()
+    assert _object_state(run.ledger) == object_before
+    assert not (repo / ".git" / "agent-flow" / "archive").exists()
+
+
 def _claim(repo: Path, run: str) -> Path:
     """The run's claim as `start` publishes it (only its presence is read here)."""
     directory = repo / ".agent-flow" / "runs" / run
@@ -440,3 +616,220 @@ def test_recovery_matrix_covers_wait_states(af_bin: Path, tmp_path: Path):
             assert entry["guards"], name
         assert guard_index.missing(entry["guards"]) == [], name
     assert "abort" in rm.WAIT_STATES["user_decision_pending"]["exits"]
+
+
+def test_abort_of_a_ledger_that_is_not_a_regular_file_removes_only_the_verify_dirs_whose_owner_ended(
+        af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §14.1 ledger 손상 종결 마커(정규 파일 아닌 ledger 항목)·v2.10.13 verify 디렉터리 정리: 기록이 없어 누가 돌았는지 알 수 없으므로 `abort`는 소유 프로세스가 끝난 verify 디렉터리만 지우고 살아 있는 소유자의 것은 남긴다 — 소유자가 끝난 뒤 다시 부른 `abort`가 남은 것과 빈 run 루트를 지운다.
+
+    The run's verify directories live under the state root. One owned by a live
+    process survives the first abort; the second abort (after the owner ended)
+    removes it together with the then-empty run root.
+    """
+    repo, run = _run_with_a_non_regular_ledger(af_bin, tmp_path)
+    root = repo / ".local" / "state" / "agent-flow" / "verify" / "unknown" / run.run
+    gone = subprocess.Popen(["/bin/true"])
+    gone.wait()
+    live = subprocess.Popen(["/bin/sleep", "60"])
+    try:
+        for name, owner in (("ended", f"{gone.pid}:1"), ("running", f"{live.pid}:{_start_time(live.pid)}")):
+            (root / name / "ctl").mkdir(parents=True)
+            (root / name / "ctl" / "owner").write_text(owner)
+        first = gh.af(af_bin, repo, "abort", "--run", run.run)
+        assert first.returncode == 0, first.stdout + first.stderr
+        assert sorted(p.name for p in root.iterdir()) == ["running"]
+    finally:
+        live.kill()
+        live.wait()
+    second = gh.af(af_bin, repo, "abort", "--run", run.run)
+    assert second.returncode == 0, second.stdout + second.stderr
+    assert json.loads(second.stdout.splitlines()[0])["action"] == "already_aborted"
+    assert not root.exists()
+
+
+def test_abort_of_a_ledger_that_is_not_a_regular_file_ends_a_live_reviewer_before_its_receipt_goes(
+        af_bin: Path, tmp_path: Path):
+    """원장 #244·#246 — 유지(INV-4: reviewer는 종료를 확인한 뒤에야 그 PID 영수증이 지워진다 — "reviewer 종료 → sweep" 순서) — 설계 §14.1 ledger 손상 종결 마커(정규 파일 아닌 ledger 항목)·v2.10.13 verify 디렉터리 정리: owner(`continue`)는 죽었지만 reviewer 프로세스가 살아 있는 job 디렉터리는 `abort`가 그 reviewer 세션을 끝낸 뒤에 지우고, 출력은 `reviewers: "ended"`를 더한다 — 영수증만 지워 reviewer를 최대 1800 s 방치하지 않는다.
+
+    A verify job directory under the state root whose owner process is gone but
+    whose recorded reviewer (a session leader holding a PID receipt) still runs.
+    `abort` ends that reviewer, removes the job directory and the empty run root and
+    reports `reviewers: "ended"`. Without a reviewer receipt the field is absent.
+    """
+    repo, run = _run_with_a_non_regular_ledger(af_bin, tmp_path)
+    root = repo / ".local" / "state" / "agent-flow" / "verify" / "unknown" / run.run
+    gone = subprocess.Popen(["/bin/true"])
+    gone.wait()
+    reviewer = subprocess.Popen(["/bin/sleep", "600"], start_new_session=True)
+    try:
+        (root / "review-3" / "ctl").mkdir(parents=True)
+        (root / "review-3" / "ctl" / "owner").write_text(f"{gone.pid}:1")
+        receipt = root / "review-3" / "ctl" / "reviewer-claude"
+        receipt.write_text(f"{reviewer.pid}:{_start_time(reviewer.pid)}")
+        (root / "plain").mkdir()  # a dead job without any reviewer
+        (root / "plain" / "note").write_text("x")
+        assert reviewer.poll() is None
+        aborted = _abort_within(af_bin, repo, run.run)
+        assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+        body = json.loads(aborted.stdout.splitlines()[0])
+        assert body["reviewers"] == "ended", body
+        assert body["workers"] == "unknown" and body["action"] == "marker_written", body
+        # the reviewer is gone (reaped here: a killed child is a zombie until waited for) before the receipt is
+        assert reviewer.wait(timeout=20) == -9
+        assert not root.exists(), sorted(p.name for p in root.iterdir())
+    finally:
+        if reviewer.poll() is None:
+            reviewer.kill()
+            reviewer.wait()
+
+
+def _run_with_a_replaced_lock(af_bin: Path, tmp_path: Path, kind: str):
+    """The fixture run of the replaced-lock guard, its ledger replaced by an object of `kind`."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = gh.Run(af_bin, repo, 1, _base())
+    directory = run.ledger.parent
+    lf.make_lock(directory)
+    (directory / "ledger.lock").unlink()
+    (directory / "ledger.lock").write_bytes(b"")  # another inode under the lock name
+    _make_ledger_non_regular(run, tmp_path / "outside", kind)
+    return repo, run, directory
+
+
+@pytest.mark.parametrize("kind", NON_REGULAR)
+def test_a_replaced_run_lock_with_a_ledger_that_is_not_a_regular_file_is_archived_without_a_worker_check(
+        af_bin: Path, tmp_path: Path, kind: str):
+    """원장 #140 — 유지(교체된 lock은 믿지 않는다 — 쓰기 0; 링크는 따라가지 않는다) — 설계 G44·§14.1 `runtime_replaced` 행·§32.x PR 15: lock이 교체된 run의 `ledger.jsonl`이 정규 파일이 아니면(디렉터리·링크·FIFO) 읽을 기록이 없어 worker 종료를 확인할 수 없다 — `abort`는 rc 1이 아니라 worker 확인 없이 run 디렉터리를 `archive/replaced/<run>-<n>/`로 옮기고(항목 자체가 그대로 — 링크의 대상은 불변) claim을 해제하며 출력에 `workers: "unknown"`과 stderr 안내를 남긴다; 두 번째 `abort`는 정규 ledger의 같은 경로와 같다(run도 claim도 없으니 rc 2 `no such run`, 아무것도 바뀌지 않음).
+
+    The archived run directory holds the same ledger object it had (same type
+    and inode; a link is the link, not its target). The second `abort` finds
+    neither run directory nor claim — the answer the regular-ledger path gives —
+    and changes nothing.
+    """
+    repo, run, directory = _run_with_a_replaced_lock(af_bin, tmp_path, kind)
+    claim = _claim(repo, run.run)
+    object_before = _object_state(run.ledger)
+    row = _status_row(af_bin, repo, run.run)
+    assert row["recovery"] == {"class": rm.ABORT, "exits": ["abort"], "state": "runtime_replaced"}, row
+    aborted = _abort_within(af_bin, repo, run.run)
+    assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+    body = json.loads(aborted.stdout.splitlines()[0])
+    archived = repo / ".git" / "agent-flow" / "archive" / "replaced" / f"{run.run}-1"
+    assert body == {"run": run.run, "action": "replaced_archived", "appended": [], "claim_released": True,
+                    "archive": str(archived), "workers": "unknown"}, body
+    assert "worker" in aborted.stderr and "not confirmed" in aborted.stderr, aborted.stderr
+    assert not directory.exists() and not claim.exists()
+    assert _object_state(archived / "ledger.jsonl") == object_before
+    assert (archived / "secret").is_file()  # the whole run directory moved
+    listed = json.loads(gh.af(af_bin, repo, "status").stdout.splitlines()[0])["runs"]
+    assert run.run not in [r["run"] for r in listed]
+    again = _abort_within(af_bin, repo, run.run)
+    assert again.returncode == 2 and "no such run" in again.stderr, again.stdout + again.stderr
+    assert _object_state(archived / "ledger.jsonl") == object_before
+    assert not (repo / ".git" / "agent-flow" / "archive" / "replaced" / f"{run.run}-2").exists()
+
+
+def _verify_run_root(repo: Path, run: str) -> Path:
+    return repo / ".local" / "state" / "agent-flow" / "verify" / "unknown" / run
+
+
+def _reviewer_receipt(root: Path, reviewer: subprocess.Popen, owner_pid: int) -> Path:
+    """A verify job whose owner is gone and whose reviewer receipt names `reviewer`."""
+    (root / "review-3" / "ctl").mkdir(parents=True)
+    (root / "review-3" / "ctl" / "owner").write_text(f"{owner_pid}:1")
+    receipt = root / "review-3" / "ctl" / "reviewer-claude"
+    receipt.write_text(f"{reviewer.pid}:{_start_time(reviewer.pid)}")
+    return receipt
+
+
+def test_a_replaced_run_lock_with_a_ledger_that_is_not_a_regular_file_ends_a_live_reviewer_before_the_run_moves(
+        af_bin: Path, tmp_path: Path):
+    """원장 #140·#244 — 유지(교체된 lock은 믿지 않는다; INV-4: reviewer 종료 확인 → sweep) — 설계 G44·§14.1 `runtime_replaced` 행: lock이 교체되고 ledger 항목이 정규 파일이 아닌 run의 `abort`는 run 디렉터리를 옮기기 **전에** 살아 있는 reviewer 세션을 끝내고, 끝을 확인하면 옮겨 claim을 해제하고 verify 디렉터리를 지우며 출력에 `workers: "unknown"`·`reviewers: "ended"`를 더한다.
+
+    A verify job whose owner is gone but whose reviewer (a session leader with a
+    PID receipt) still runs: the reviewer is gone, the run directory is archived,
+    the claim is released and the verify directories are removed.
+    """
+    repo, run, directory = _run_with_a_replaced_lock(af_bin, tmp_path, "empty_directory")
+    claim = _claim(repo, run.run)
+    root = _verify_run_root(repo, run.run)
+    gone = subprocess.Popen(["/bin/true"])
+    gone.wait()
+    reviewer = subprocess.Popen(["/bin/sleep", "600"], start_new_session=True)
+    try:
+        _reviewer_receipt(root, reviewer, gone.pid)
+        aborted = _abort_within(af_bin, repo, run.run)
+        assert aborted.returncode == 0, aborted.stdout + aborted.stderr
+        body = json.loads(aborted.stdout.splitlines()[0])
+        archived = repo / ".git" / "agent-flow" / "archive" / "replaced" / f"{run.run}-1"
+        assert body == {"run": run.run, "action": "replaced_archived", "appended": [], "claim_released": True,
+                        "archive": str(archived), "workers": "unknown", "reviewers": "ended"}, body
+        assert reviewer.wait(timeout=20) == -9  # ended (and reaped here) before the receipt went
+        assert not directory.exists() and not claim.exists() and archived.is_dir()
+        assert not root.exists(), sorted(p.name for p in root.iterdir())
+    finally:
+        if reviewer.poll() is None:
+            reviewer.kill()
+            reviewer.wait()
+
+
+def test_a_replaced_run_lock_with_a_ledger_that_is_not_a_regular_file_keeps_the_run_when_a_reviewer_cannot_be_ended(
+        af_bin: Path, tmp_path: Path):
+    """원장 #140·#244 — 유지(INV-4·INV-9: 환경 조치 뒤 같은 명령으로 전진 — 되돌릴 수 없는 이동 전에 reviewer 종료를 확인한다) — 설계 G44·§14.1 `runtime_replaced` 행: 교체된 lock + 정규 파일 아닌 ledger의 `abort`에서 reviewer의 끝을 확인하지 못하면(영수증이 세션 리더가 아닌 살아 있는 프로세스를 가리킴) rc 2이고 run 디렉터리·claim·PID 영수증을 그대로 둔다; stderr가 그 프로세스를 끝내고(환경 조치) `af abort --run <run>`을 다시 부르라고 말한다. 프로세스를 끝낸 뒤 같은 `abort`가 rc 0으로 옮긴다 — 출구가 막히지 않는다.
+
+    The receipt names a live process that leads neither a session nor a process
+    group, so the reviewer-ending step cannot confirm its end (it waits its
+    allowance out). Nothing moves; after the test ends the process, the same
+    `abort` archives the run and sweeps the verify directories.
+    """
+    repo, run, directory = _run_with_a_replaced_lock(af_bin, tmp_path, "empty_directory")
+    claim = _claim(repo, run.run)
+    root = _verify_run_root(repo, run.run)
+    object_before = _object_state(run.ledger)
+    gone = subprocess.Popen(["/bin/true"])
+    gone.wait()
+    reviewer = subprocess.Popen(["/bin/sleep", "600"])  # in this test's own session and group
+    try:
+        receipt = _reviewer_receipt(root, reviewer, gone.pid)
+        receipt_before = receipt.read_text()
+        first = _abort_within(af_bin, repo, run.run, seconds=60)
+        assert first.returncode == 2, first.stdout + first.stderr
+        assert f"af abort --run {run.run}" in first.stderr and "nothing was moved" in first.stderr, first.stderr
+        assert reviewer.poll() is None
+        assert directory.is_dir() and claim.is_file() and _object_state(run.ledger) == object_before
+        assert receipt.read_text() == receipt_before
+        assert not (repo / ".git" / "agent-flow" / "archive").exists()
+        reviewer.kill()
+        reviewer.wait()
+        second = _abort_within(af_bin, repo, run.run)
+        assert second.returncode == 0, second.stdout + second.stderr
+        body = json.loads(second.stdout.splitlines()[0])
+        archived = repo / ".git" / "agent-flow" / "archive" / "replaced" / f"{run.run}-1"
+        assert body["action"] == "replaced_archived" and body["claim_released"] is True, body
+        assert body["workers"] == "unknown" and body["reviewers"] == "ended", body
+        assert not directory.exists() and not claim.exists() and _object_state(archived / "ledger.jsonl") == object_before
+        assert not root.exists(), sorted(p.name for p in root.iterdir())
+    finally:
+        if reviewer.poll() is None:
+            reviewer.kill()
+            reviewer.wait()
+
+
+def test_a_replaced_run_lock_with_a_regular_ledger_that_cannot_be_read_still_fails(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §14.1 `runtime_replaced` 행: worker 확인 없이 옮기는 분기는 ledger 항목이 정규 파일이 아닌 경우만이다 — 정규 파일인데 읽을 수 없는 ledger(권한 0)는 rc 1이고 아무것도 옮기지 않는다.
+
+    The ledger is a regular file with mode 000 (skipped when the process can read it
+    anyway, e.g. root): `abort` exits 1 and the run directory stays where it is.
+    """
+    repo, run, directory = _run_with_a_replaced_lock(af_bin, tmp_path, "empty_directory")
+    run.ledger.rmdir()
+    run.ledger.write_bytes(b"{}\n")
+    run.ledger.chmod(0)
+    try:
+        if os.access(run.ledger, os.R_OK):
+            pytest.skip("the ledger is readable despite mode 000 (privileged user)")
+        aborted = _abort_within(af_bin, repo, run.run)
+        assert aborted.returncode == 1, aborted.stdout + aborted.stderr
+        assert "cannot read ledger" in aborted.stderr, aborted.stderr
+        assert directory.is_dir() and not (repo / ".git" / "agent-flow" / "archive").exists()
+    finally:
+        run.ledger.chmod(0o600)

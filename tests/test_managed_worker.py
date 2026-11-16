@@ -308,6 +308,52 @@ Path(".agent-flow-scratch/handoff.json").write_text(json.dumps({"schema": 1, "bi
     assert not mh.records(rp, body, "evidence.tree")[-1]["payload"]["clean"]
 
 
+def _collected_then_dirtied(af_bin: Path, tmp_path: Path):
+    """A managed run whose collection applied, with the integration workspace dirtied so `continue` reaches the render step."""
+    rp, body = mh.setup(af_bin, tmp_path)
+    process = mh.start(rp, body, {"AF_TEST_MANAGED_PAUSE": "checkout"})
+    mh.allocated(rp, body)
+    mh.wait(lambda: _paused(process))
+    process.kill()
+    process.communicate(timeout=10)
+    result = sh.af(rp, "run-tasks", "--collect", "--run", body["run"])
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert len(mh.records(rp, body, "managed.applied")) == 1
+    (sh.ws_of(body) / "result.txt").write_text("user dirty bytes\n")
+    return rp, body
+
+
+def test_continue_with_an_unrecomputable_managed_render_copy_is_blocked_bundle_invalid(af_bin: Path, tmp_path: Path):
+    """원장 해당 없음 — 현재 동작을 고정하는 특성화 시험이다(요구가 아니다): managed render의 digest는 원장 prefix에서 다시 계산한 본문이 아니라 prefix + managed 접미부라, `render/managed.md`가 없어지면 `continue`는 사본을 다시 만들지 못하고 그 판정으로는 원장에 아무것도 덧붙이지 않고(`continue`가 먼저 하는 dirty tree 관찰 `evidence.tree` 한 건만 남는다) `blocked(bundle_invalid)`로 닫는다(fail-closed). 시작마다 따로 이름 붙인 managed 사본은 나중 계획이며, 그때 이 시험은 바뀐다.
+
+    The one `evidence.tree` record appended is the work-tree observation `continue` makes before the
+    render step (the control run appends the same one); it is not a render or blocked record.
+    """
+    rp, body = _collected_then_dirtied(af_bin, tmp_path)
+    run = body["run"]
+    ledger = sh.ledger_path(rp, run)
+    managed = ledger.parent / "render" / "managed.md"
+    saved = managed.read_bytes()
+    managed.unlink()
+    before = ledger.read_bytes()
+    blocked = sh.af(rp, "continue", "--run", run)
+    assert blocked.returncode == 2, blocked.stdout + blocked.stderr
+    assert sh.report(blocked)["decision"] == {"decision": "blocked", "reason": "bundle_invalid"}, blocked.stdout
+    # `continue` first observes the dirtied tree (one `evidence.tree`, as in the control below);
+    # the refusal itself appends nothing: no render, no bundle fact, no block record.
+    after = ledger.read_bytes()
+    assert after.startswith(before)
+    assert [json.loads(line)["type"] for line in after[len(before):].splitlines()] == ["evidence.tree"], after[len(before):]
+    assert len(sh.of_type(rp, run, "render.emitted")) == 2
+    assert not managed.exists(), "the managed copy was recomputed from the ledger prefix"
+    # Control: the same run with the recorded bytes back does not answer bundle_invalid.
+    managed.write_bytes(saved)
+    control = sh.af(rp, "continue", "--run", run)
+    assert control.returncode == 0, control.stdout + control.stderr
+    assert sh.report(control)["decision"] == {"decision": "render"}, control.stdout
+    assert managed.read_bytes() == saved
+
+
 def test_controller_records_managed_handoff_for_existing_continuation(af_bin: Path, tmp_path: Path):
     rp, body = mh.setup(af_bin, tmp_path)
     process = mh.start(rp, body)

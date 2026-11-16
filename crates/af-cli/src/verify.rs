@@ -2822,21 +2822,48 @@ pub fn remove_run_dirs(records: &[Record], run: &str) {
 /// `abort` without a readable ledger (a replaced run path, G44): the run's
 /// verify directories under every repository id (run ids are unique).
 pub fn remove_run_dirs_by_id(run: &str) {
+    remove_by_id(run, true);
+}
+
+/// `abort` of a run whose ledger path is not a regular file: no record says
+/// which processes ran, so only the verify directories whose owner process is
+/// gone are removed (a live owner's directory stays). `keep` names run roots
+/// that stay whole — those whose earlier reviewers could not be confirmed ended
+/// (their PID receipts are what a later try reads).
+pub fn remove_ended_run_dirs_by_id(run: &str, keep: &[PathBuf]) {
+    remove_ended_in(&run_roots_by_id(run), keep);
+}
+
+fn remove_ended_in(roots: &[PathBuf], keep: &[PathBuf]) {
+    for root in roots.iter().filter(|r| !keep.contains(r)) {
+        sweep(root, false);
+        // Only an empty run directory goes (`remove_dir` refuses the rest).
+        let _ = fs::remove_dir(root);
+    }
+}
+
+/// `<state>/verify/<repo_id>/<run>/` for every repository id that has one
+/// (run ids are unique; a link in its place is not one).
+pub(crate) fn run_roots_by_id(run: &str) -> Vec<PathBuf> {
     let Ok(state) = state_root() else {
-        return;
+        return Vec::new();
     };
     let Ok(repos) = fs::read_dir(state.join("verify")) else {
-        return;
+        return Vec::new();
     };
-    for repo in repos.flatten() {
-        if !repo.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
-        let root = repo.path().join(run);
-        if fs::symlink_metadata(&root).is_ok_and(|m| m.is_dir()) {
-            sweep(&root, true);
-            let _ = fs::remove_dir(&root);
-        }
+    repos
+        .flatten()
+        .filter(|repo| repo.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|repo| repo.path().join(run))
+        .filter(|root| fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()))
+        .collect()
+}
+
+fn remove_by_id(run: &str, all: bool) {
+    for root in run_roots_by_id(run) {
+        sweep(&root, all);
+        // Only an empty run directory goes (`remove_dir` refuses the rest).
+        let _ = fs::remove_dir(&root);
     }
 }
 
@@ -3659,6 +3686,24 @@ fn spec_facts(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `abort` without a ledger: a run root kept for an unconfirmed reviewer
+    /// stays whole (receipt included) while another root's ended jobs go.
+    #[test]
+    fn a_kept_run_root_is_not_swept_and_the_others_are() {
+        let base = std::env::temp_dir().join(format!("af-keep-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let (kept, swept) = (base.join("kept"), base.join("swept"));
+        for root in [&kept, &swept] {
+            fs::create_dir_all(root.join("job/ctl")).unwrap();
+            fs::write(root.join("job/ctl/owner"), "4194304:1").unwrap();
+            fs::write(root.join("job/ctl/reviewer-claude"), "4194304:1").unwrap();
+        }
+        remove_ended_in(&[kept.clone(), swept.clone()], std::slice::from_ref(&kept));
+        assert!(kept.join("job/ctl/reviewer-claude").is_file());
+        assert!(!swept.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
 
     /// §32.x feat/1b-network-gates: the effective network of a gate.
     #[test]

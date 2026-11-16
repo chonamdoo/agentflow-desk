@@ -1230,6 +1230,14 @@ fn owner_context(
         reserved.task
     );
     let (mut body, mut scope) = bounded_render(&bytes, &emitted, common, marker.len() + live.len());
+    // A pointer names the run-directory copy: never handed over while that
+    // copy is not the recorded bytes (the hook holds no run lock to rewrite
+    // it; `af continue` does). The session is told, nothing blocks.
+    if matches!(scope, "suffix" | "pointer") && !copy_is_recorded(dir, run, &emitted) {
+        let line = crate::render_cmd::COPY_NOT_RECORDED;
+        let _ = writeln!(io::stderr().lock(), "{line}");
+        return Verdict::Context(format!("{line}\n"));
+    }
     // R14 (§8.3 두 채널, §32.x feat/1b-hooks-3): the same full bytes the
     // session already holds in this generation go out as one reference line.
     if scope == "full"
@@ -1264,6 +1272,18 @@ fn owner_context(
         });
     });
     Verdict::Context(format!("{body}{live}{marker}"))
+}
+
+/// Whether the run-directory copy of a recorded render holds its recorded
+/// bytes (`render_digest`).
+fn copy_is_recorded(dir: &RunDir, run: &str, emitted: &af_core::record::RenderEmitted) -> bool {
+    emitted
+        .render_ref
+        .path
+        .strip_prefix(&format!("runs/{run}/render/"))
+        .filter(|name| !name.is_empty() && !name.contains('/'))
+        .and_then(|name| dir.read_in("render", name).ok().flatten())
+        .is_some_and(|bytes| af_core::ledger::sha256_hex(&bytes) == emitted.render_digest)
 }
 
 /// The head of the reference line of a render the session holds (R14).

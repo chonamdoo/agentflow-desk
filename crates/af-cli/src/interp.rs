@@ -22,11 +22,11 @@
 
 use std::path::Path;
 
-use af_core::Decision;
 use af_core::ledger::{Record, sha256_hex};
 use af_core::next::{Effect, State, fold};
 use af_core::record::{BundleState, CostKind, CostStatus, Payload};
 use af_core::render::{self, Inputs, SkillBody};
+use af_core::{Blocked, Decision};
 use serde_json::{Map, Value, json};
 
 use crate::store::RunDir;
@@ -1521,7 +1521,7 @@ fn emit_render(
     run: &str,
     invocation: &str,
     attempt: Option<(&str, u64)>,
-) -> Result<Option<Value>, Fail> {
+) -> Result<Emitted, Fail> {
     // The record names the task of the attempt it was rendered for (in a
     // graph with a fan_out the session's `_run`, never the slice reserved
     // last; unit brief O9).
@@ -1544,21 +1544,25 @@ fn emit_render(
                 )
         })
     });
-    let already = latest.filter(|_| !decided_since).map(|(_, e)| e);
-    if let Some(e) = already {
+    let already = latest.filter(|_| !decided_since);
+    if let Some((seq, e)) = already {
+        let bytes = match recorded_copy(l, dir, root, run, seq, &e) {
+            Ok(bytes) => bytes,
+            Err(blocked) => return Ok(Emitted::Unavailable(blocked)),
+        };
+        let text = String::from_utf8_lossy(&bytes);
         let path = dir_path(root, &e.render_ref.path);
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        return Ok(Some(json!({
+        return Ok(Emitted::Render(Some(json!({
             "path": path.to_string_lossy(), "sha256": e.render_digest, "est_tokens": e.est_tokens,
             "prefix_digest": e.prefix_digest, "delivery": e.delivery,
             // The recorded layer length splits the layers (§33.3): a skill
             // body's own Markdown rule is never the boundary.
             "summary": summary(usize::try_from(e.prefix_bytes).ok().and_then(|n| text.get(n..)).unwrap_or("")),
-        })));
+        }))));
     }
     restore_review_copies(l, dir, &state);
     let Some(r) = render_now(dir, run, &state, root) else {
-        return Ok(None);
+        return Ok(Emitted::Render(None));
     };
     let bytes = r.bytes();
     let name = if decided_since {
@@ -1640,10 +1644,73 @@ fn emit_render(
         attempt,
     ))?;
     let path = dir_path(root, &rel);
-    Ok(Some(json!({
+    Ok(Emitted::Render(Some(json!({
         "path": path.to_string_lossy(), "sha256": r.digest(), "est_tokens": r.est_tokens(),
         "prefix_digest": r.prefix_digest(), "delivery": "offered", "summary": summary(&r.suffix),
-    })))
+    }))))
+}
+
+/// What [`emit_render`] answered.
+enum Emitted {
+    /// The render summary (`None`: nothing renders at this node).
+    Render(Option<Value>),
+    /// A recorded render whose copy is not the recorded bytes and cannot be
+    /// made so: `continue` answers this `blocked` Decision, not a `render`
+    /// that points at a missing or other file.
+    Unavailable(Blocked),
+}
+
+/// The bytes of a recorded render, with its run-directory copy holding them.
+/// A copy that is the recorded `render_digest` is read as it is. Otherwise the
+/// render is recomputed from the ledger before its record and the pinned
+/// bundle (the same inputs `af render --task` reconstructs from); only when
+/// that recomputation has the recorded digest is the copy rewritten (no
+/// record: the fact already exists). A render the kit cannot reproduce is
+/// `bundle_invalid` (a pin that cannot be reproduced); a copy that cannot be
+/// read is recomputed like a missing one, and one that cannot be replaced (a
+/// directory under its name) is the re-evaluable `io`. Never the stored bytes under
+/// another digest, never an empty body.
+fn recorded_copy(
+    l: &impl Ledger,
+    dir: &RunDir,
+    root: &Path,
+    run: &str,
+    seq: u64,
+    e: &af_core::record::RenderEmitted,
+) -> Result<Vec<u8>, Blocked> {
+    let Some(name) = e
+        .render_ref
+        .path
+        .strip_prefix(&format!("runs/{run}/render/"))
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+    else {
+        return Err(Blocked::BundleInvalid);
+    };
+    // A copy that cannot be read (a symlink, FIFO or directory where the
+    // regular file belongs) is not the recorded bytes either; the same
+    // recomputation decides, and its atomic write replaces a symlink or FIFO
+    // by name without following or opening it (INV-9: the exit is
+    // `continue`, not a person editing the runtime root). Only a directory the
+    // rename cannot replace stays `io`, below.
+    if let Ok(Some(bytes)) = dir.read_in("render", name)
+        && sha256_hex(&bytes) == e.render_digest
+    {
+        return Ok(bytes);
+    }
+    let prefix: Vec<Record> = l
+        .records()
+        .iter()
+        .filter(|r| r.seq < seq)
+        .cloned()
+        .collect();
+    let state = fold(&prefix);
+    restore_review_copies(l, dir, &state);
+    let bytes = render_now(dir, run, &state, root)
+        .map(|r| r.bytes().into_bytes())
+        .filter(|b| sha256_hex(b) == e.render_digest)
+        .ok_or(Blocked::BundleInvalid)?;
+    l.write("render", name, &bytes).map_err(|_| Blocked::Io)?;
+    Ok(bytes)
 }
 
 fn dir_path(root: &Path, rel: &str) -> std::path::PathBuf {
@@ -1658,6 +1725,10 @@ fn dir_path(root: &Path, rel: &str) -> std::path::PathBuf {
 #[derive(Default)]
 pub struct Driven {
     pub render: Option<Value>,
+    /// The recorded render's copy is not its recorded bytes and cannot be
+    /// rewritten from the ledger: `continue` answers this `blocked` instead
+    /// of the `render` Decision (no record is appended for it).
+    pub render_blocked: Option<Blocked>,
     pub edges: usize,
     /// `observed.leader_ff` of the done transition (§32.x feat/1b-multi 3).
     pub leader_ff: Option<String>,
@@ -1845,7 +1916,10 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 ..
             } => {
                 let at = attempt.as_ref().map(|(t, n)| (t.as_str(), *n));
-                out.render = emit_render(l, dir, root, run, &invocation, at)?;
+                match emit_render(l, dir, root, run, &invocation, at)? {
+                    Emitted::Render(render) => out.render = render,
+                    Emitted::Unavailable(blocked) => out.render_blocked = Some(blocked),
+                }
                 // The recorded render may overflow the budget: decide again
                 // once, then stop.
                 if fold(l.records()).decide() != Decision::Render {

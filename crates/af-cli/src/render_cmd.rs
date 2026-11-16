@@ -135,6 +135,10 @@ fn withheld(what: &str, run: &str, records: &[Record]) -> String {
 pub const UNREPRODUCIBLE: &str =
     "render unavailable: reconstructed bytes differ (review copy changed?)";
 
+/// The line for a render whose bytes are reproduced but whose run-directory
+/// copy is not the recorded bytes: the hook holds no run lock to rewrite it.
+pub const COPY_NOT_RECORDED: &str = "render unavailable: the run-directory copy is not the recorded bytes — run `af continue` to restore it";
+
 /// The recorded render digest is reproduced by neither the recomputation
 /// nor the stored render file.
 #[derive(Debug)]
