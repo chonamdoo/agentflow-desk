@@ -102,6 +102,8 @@ struct World {
     dropped: Option<&'static str>,
     /// A SPEC delta the host edits right after a plan is validated, so the new fan_out's starts are held.
     hold: bool,
+    /// A later attempt whose stopped worker is left uncollected (a test of a ledger waiting for its collection).
+    uncollected: Option<(&'static str, u64)>,
 }
 
 fn controller() -> crate::record::Actor {
@@ -170,6 +172,7 @@ impl World {
             path: Vec::new(),
             dropped: None,
             hold: false,
+            uncollected: None,
         };
         w.content.insert("b0".into(), 0);
         w.content.insert("s1".into(), 1);
@@ -466,7 +469,9 @@ impl World {
         if n > 1 {
             // A later attempt's worker runs to its end at once.
             self.stop(task, n);
-            self.collect(task, n);
+            if !self.uncollected.is_some_and(|(t, m)| t == task && m == n) {
+                self.collect(task, n);
+            }
         }
     }
 
@@ -1110,7 +1115,7 @@ fn every_ordering_of_a_spec_revision_during_a_two_task_fan_out_keeps_the_invaria
             stats.revised,
             stats.resume_closed
         ),
-        (160, 834, 154, 60),
+        (160, 834, 154, 66),
         "(orderings, states, orderings with a confirmation, resume_closed states probed)"
     );
 }
@@ -1620,6 +1625,795 @@ mod provider_errors {
             w.state.decide(),
             Decision::Blocked(Blocked::ProviderUnavailable { .. })
         ));
+    }
+}
+
+/// A generation a SPEC revision replaced and the controller cancelled, whose original supervisor recorded its
+/// quiescent stop receipt, only waits for its collection (`task.unknown{cancelled}`, proposal parallel-fanout §10.3
+/// decision 2): it is not unproven, so the recovery view shows the run's own class and exits, not abort-only. The
+/// guarantee is only that the old instance does not block `next()` progress. It does not say `continue` closes it:
+/// once the task's new attempt is allocated the CLI collector (latest allocation only) leaves the old one open, and
+/// it may report `collected[].result=refused` for the newest one. A manual cancel, a cancel without a receipt and a
+/// cancel with a non-quiescent receipt stay unproven; so does a ledger where another unresolved branch generation
+/// holds a quiescent receipt the collector refuses (`ManagedStopped::collector_accepts`), as `continue` can never close
+/// that generation there (INV-9). That refusal check counts only each task's current generation: its latest
+/// allocation, not replaced by a SPEC revision (what `collect_branch` and `check_current_task` read). A stale
+/// generation a later allocation or a revision replaced is never collected, so its receipt does not keep the run
+/// abort-only.
+mod superseded_cancel {
+    use super::*;
+    use crate::recovery::{Class, Exit};
+
+    fn path(events: &[Ev]) -> World {
+        let mut w = World::start();
+        for e in events {
+            w.act(*e);
+        }
+        w
+    }
+
+    /// The revision is planned and t1/1 cancelled while both workers still run.
+    fn replaced() -> World {
+        path(&[Ev::Edit, Ev::Confirm, Ev::SpecRecord, Ev::SpecMove])
+    }
+
+    fn unproven(w: &World) -> bool {
+        recovery::managed_unknown_unproven(w.rows())
+    }
+
+    fn recovery(w: &World) -> Option<(Class, Vec<Exit>)> {
+        recovery::of_decision(w.rows(), &w.state.decide())
+    }
+
+    fn cancel(w: &mut World, task: &str, n: u64) {
+        w.push(
+            "attempt.cancelled",
+            json!({"task": task, "attempt": n,
+                   "authorized_by": {"kind": "human", "channel": "chat"}}),
+            Some(task),
+            Some(n),
+        );
+    }
+
+    /// `t1/1` waits for its collection: replaced, cancelled and stopped; `t2/1` is stopped and kept.
+    fn assert_waits_for_collection(w: &World) {
+        assert!(w.cancelled("t1", 1) && w.stopped("t1", 1) && !w.resolved("t1", 1));
+        // `drive` launched t1/2 right after t1/1's receipt (INV-4 allows it now): t1's current instance is the new
+        // one, so `next()` no longer reads t1/1. Only that is guaranteed: the old instance does not block `next()`
+        // progress. The CLI collector reads only a task's latest allocation, so it does not close t1/1; its receipt
+        // stays in `collectible_branches`, and the collector may pick t1/2 and report `collected[].result=refused`.
+        assert!(w.allocation("t1", 2).is_some(), "{:?}", w.path);
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved),
+            "{:?}",
+            w.path
+        );
+        assert!(!unproven(w), "{:?}", w.path);
+        assert_eq!(
+            recovery(w),
+            Some((Class::ResumeClosed, vec![Exit::Continue])),
+            "{:?}",
+            w.path
+        );
+    }
+
+    /// The SPEC commit and the revised plan cancel t1/1 first; its receipt (interrupted) follows, in either order.
+    fn orders() -> [[Ev; 6]; 2] {
+        [
+            [
+                Ev::Edit,
+                Ev::Confirm,
+                Ev::SpecRecord,
+                Ev::SpecMove,
+                Ev::Stop1,
+                Ev::Stop2,
+            ],
+            [
+                Ev::Edit,
+                Ev::Confirm,
+                Ev::SpecRecord,
+                Ev::SpecMove,
+                Ev::Stop2,
+                Ev::Stop1,
+            ],
+        ]
+    }
+
+    #[test]
+    fn a_replaced_and_cancelled_generation_with_a_quiescent_receipt_waits_for_collection() {
+        for order in orders() {
+            assert_waits_for_collection(&path(&order));
+        }
+    }
+
+    #[test]
+    fn collecting_the_kept_branch_reaches_done() {
+        for order in orders() {
+            let mut w = path(&order);
+            w.act(Ev::Pub2);
+            assert!(
+                !matches!(w.state.decide(), Decision::Blocked(_)),
+                "{:?}: {:?}",
+                w.path,
+                w.state.decide()
+            );
+            // The rest is the controller's own steps; t1/1's collection (`task.unknown{cancelled}`) is one.
+            w.complete();
+            assert!(w.done(), "{:?}", w.path);
+        }
+    }
+
+    /// Models an attempt-addressed collection (the model's `collect("t1", 1)`); the CLI collector reads only a
+    /// task's latest allocation.
+    #[test]
+    fn collecting_the_replaced_generation_records_unknown_cancelled_and_publishes_nothing_of_it() {
+        let mut w = path(&orders()[0]);
+        w.act(Ev::Pub1);
+        assert!(w.of("t1", 1, |p| matches!(
+            p,
+            Payload::TaskUnknown(u) if u.reason == UnknownReason::Cancelled
+        )));
+        assert!(!w.of("t1", 1, |p| matches!(
+            p,
+            Payload::TaskPublished(_) | Payload::TaskEvidenced(_)
+        )));
+        assert!(!unproven(&w));
+    }
+
+    #[test]
+    fn a_manual_cancel_without_a_spec_revision_stays_unproven() {
+        // No SPEC revision replaced t1/1, so the collector closes nothing: `next()` blocks the run as Unknown
+        // (a cancelled branch generation never resumes) and no `continue` can end it.
+        let mut w = World::start();
+        cancel(&mut w, "t1", 1);
+        w.stop("t1", 1);
+        w.stop("t2", 1);
+        w.drive();
+        assert!(unproven(&w));
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert_eq!(recovery(&w), Some((Class::AbortOnly, vec![Exit::Abort])));
+    }
+
+    #[test]
+    fn a_replaced_cancel_without_a_stop_receipt_stays_unproven() {
+        let mut w = replaced();
+        assert!(w.cancelled("t1", 1) && !w.stopped("t1", 1));
+        w.stop("t2", 1);
+        w.drive();
+        assert!(unproven(&w));
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert_eq!(recovery(&w), Some((Class::AbortOnly, vec![Exit::Abort])));
+    }
+
+    #[test]
+    fn a_replaced_cancel_with_a_non_quiescent_receipt_stays_unproven() {
+        let mut w = replaced();
+        let (_, invocation, _) = w.allocation("t1", 1).unwrap();
+        w.push(
+            "managed.stopped",
+            json!({"generation": 1, "invocation": invocation, "attempt": 1, "quiescent": false,
+                   "exit_code": null, "signal": 9, "interrupted": true, "timed_out": false,
+                   "escaped": false, "output_truncated": false, "spawn_errno": null}),
+            Some("t1"),
+            Some(1),
+        );
+        w.stop("t2", 1);
+        w.drive();
+        assert!(unproven(&w));
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert_eq!(recovery(&w), Some((Class::AbortOnly, vec![Exit::Abort])));
+    }
+
+    fn launched(w: &World, task: &str) -> u64 {
+        w.allocation(task, 1).unwrap().0
+    }
+
+    #[test]
+    fn a_manual_cancel_of_a_kept_task_after_a_revision_stays_unproven() {
+        // t2's instance survives the revision (`generation_kept` is `Some(true)`): its cancel is the host's, not the
+        // revision's, so no collection closes it. `next()` still blocks the run as Unknown (a cancelled branch
+        // generation never resumes) and the recovery view stays abort-only.
+        let mut w = replaced();
+        assert_eq!(
+            w.state.generation_kept("t2", launched(&w, "t2")),
+            Some(true)
+        );
+        cancel(&mut w, "t2", 1);
+        w.stop("t2", 1);
+        w.stop("t1", 1);
+        w.drive();
+        assert!(!replaced_and_cancelled(w.rows(), "t2", 1));
+        assert!(replaced_and_cancelled(w.rows(), "t1", 1));
+        assert!(unproven(&w));
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert_eq!(recovery(&w), Some((Class::AbortOnly, vec![Exit::Abort])));
+    }
+
+    #[test]
+    fn a_cancel_while_a_confirmed_revision_has_no_plan_yet_stays_unproven() {
+        // The window of decision 1's `None`: a SPEC rev is confirmed but its plan is not validated, so no generation
+        // is known to be replaced. A cancel and a quiescent receipt there are not the revision's.
+        let mut w = path(&[Ev::Edit, Ev::Confirm]);
+        assert_eq!(w.state.generation_kept("t1", launched(&w, "t1")), None);
+        cancel(&mut w, "t1", 1);
+        w.stop("t1", 1);
+        w.stop("t2", 1);
+        assert_eq!(w.state.generation_kept("t1", launched(&w, "t1")), None);
+        assert!(!replaced_and_cancelled(w.rows(), "t1", 1));
+        assert!(unproven(&w));
+        // The run is not blocked yet: it waits on the SPEC commit and the plan, so there is no recovery view.
+        assert!(!matches!(w.state.decide(), Decision::Blocked(_)));
+        assert_eq!(recovery(&w), None);
+    }
+
+    #[test]
+    fn a_plan_revision_without_a_spec_confirmation_is_no_replacement() {
+        // `generation_kept` is `Some(false)` after a plan that gives t1 a new instance, but no
+        // `spec.delta_confirmed` came after the launch: the cancel is not a SPEC revision's.
+        let mut w = World::start();
+        w.push(
+            "plan.validated",
+            json!({"rev": 2, "cause": "revision", "spec_rev": 1, "tasks": [
+                {"task_id": "t1", "def_digest": "t1:changed", "unchanged_from_rev": null},
+                {"task_id": "t2", "def_digest": format!("t2:{S2}"), "unchanged_from_rev": 1}]}),
+            None,
+            None,
+        );
+        assert_eq!(
+            w.state.generation_kept("t1", launched(&w, "t1")),
+            Some(false)
+        );
+        cancel(&mut w, "t1", 1);
+        w.stop("t1", 1);
+        assert!(!replaced_and_cancelled(w.rows(), "t1", 1));
+        assert!(unproven(&w));
+    }
+
+    /// t1/1 is replaced, cancelled and stopped (its receipt is the supervisor's SIGKILL one), t1/2 is launched, and
+    /// the kept branch t2/1 ended with a quiescent receipt (a clean one with `patch` applied), uncollected.
+    fn kept_branch_ended_with(patch: Value) -> World {
+        let mut w = path(&[
+            Ev::Edit,
+            Ev::Confirm,
+            Ev::SpecRecord,
+            Ev::SpecMove,
+            Ev::Stop1,
+        ]);
+        assert!(replaced_and_cancelled(w.rows(), "t1", 1) && w.stopped("t1", 1));
+        assert!(w.allocation("t1", 2).is_some() && !w.resolved("t1", 1));
+        assert!(!w.cancelled("t2", 1) && !w.stopped("t2", 1), "{:?}", w.path);
+        let (_, invocation, _) = w.allocation("t2", 1).unwrap();
+        let mut receipt = json!({"generation": 1, "invocation": invocation, "attempt": 1, "quiescent": true,
+                                 "exit_code": 0, "signal": null, "interrupted": false, "timed_out": false,
+                                 "escaped": false, "output_truncated": false, "spawn_errno": null});
+        for (k, v) in patch.as_object().unwrap() {
+            receipt[k] = v.clone();
+        }
+        w.push("managed.stopped", receipt, Some("t2"), Some(1));
+        w.drive();
+        assert!(w.stopped("t2", 1) && !w.resolved("t2", 1) && !w.resolved("t1", 1));
+        w
+    }
+
+    #[test]
+    fn a_kept_branch_with_a_receipt_the_collector_refuses_keeps_the_run_abort_only() {
+        // The CLI collector refuses an interrupted receipt (`Err(unknown())`) every time, so `continue` would close
+        // nothing here: the exemption of t1/1 must not turn this ledger into `ResumeClosed[continue]` (INV-9).
+        let w =
+            kept_branch_ended_with(json!({"exit_code": null, "signal": 15, "interrupted": true}));
+        assert!(unproven(&w), "{:?}", w.path);
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved)
+        );
+        assert_eq!(recovery(&w), Some((Class::AbortOnly, vec![Exit::Abort])));
+    }
+
+    #[test]
+    fn each_flag_the_collector_refuses_keeps_the_run_abort_only() {
+        for patch in [
+            json!({"interrupted": true}),
+            json!({"escaped": true}),
+            json!({"output_truncated": true}),
+            json!({"spawn_errno": 2}),
+        ] {
+            let w = kept_branch_ended_with(patch.clone());
+            assert!(unproven(&w), "{patch}");
+            assert_eq!(
+                recovery(&w),
+                Some((Class::AbortOnly, vec![Exit::Abort])),
+                "{patch}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_kept_branch_with_a_clean_receipt_keeps_waiting_for_collection() {
+        // Control: the same ledger with a receipt the collector accepts, including one the collector turns into
+        // `task.failed` (a signal, a timeout, a non-zero exit), keeps the exemption.
+        for patch in [
+            json!({}),
+            json!({"exit_code": 1}),
+            json!({"exit_code": null, "signal": 9}),
+            json!({"timed_out": true}),
+        ] {
+            let w = kept_branch_ended_with(patch.clone());
+            assert!(!unproven(&w), "{patch}");
+            assert_eq!(
+                w.state.decide(),
+                Decision::Blocked(Blocked::UnknownUnresolved),
+                "{patch}"
+            );
+            assert_eq!(
+                recovery(&w),
+                Some((Class::ResumeClosed, vec![Exit::Continue])),
+                "{patch}"
+            );
+        }
+    }
+
+    /// `kept_branch_ended_with(interrupted)`, but t1/2 (the new instance of the replaced task) stopped clean and is
+    /// still uncollected: `continue` can collect and publish it while t2/1's refused receipt keeps its branch running.
+    fn refused_kept_branch_beside_an_uncollected_new_generation() -> World {
+        let mut w = World::start();
+        w.uncollected = Some(("t1", 2));
+        for e in [
+            Ev::Edit,
+            Ev::Confirm,
+            Ev::SpecRecord,
+            Ev::SpecMove,
+            Ev::Stop1,
+        ] {
+            w.act(e);
+        }
+        assert!(w.allocation("t1", 2).is_some() && w.stopped("t1", 2) && !w.resolved("t1", 2));
+        assert!(replaced_and_cancelled(w.rows(), "t1", 1) && !w.resolved("t1", 1));
+        let (_, invocation, _) = w.allocation("t2", 1).unwrap();
+        w.push(
+            "managed.stopped",
+            json!({"generation": 1, "invocation": invocation, "attempt": 1, "quiescent": true,
+                   "exit_code": null, "signal": 15, "interrupted": true, "timed_out": false,
+                   "escaped": false, "output_truncated": false, "spawn_errno": null}),
+            Some("t2"),
+            Some(1),
+        );
+        w
+    }
+
+    #[test]
+    fn a_refused_receipt_beside_a_collectible_generation_is_not_abort_only() {
+        // `continue` collects t1/2 (`collect_branch` reads t1's latest allocation), and `next()` then moves t1 on
+        // to verify while t2/1's refused receipt only keeps its own branch running. Abort-only would hide that exit.
+        let w = refused_kept_branch_beside_an_uncollected_new_generation();
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved),
+            "{:?}",
+            w.path
+        );
+        assert!(!unproven(&w), "{:?}", w.path);
+        assert_eq!(
+            recovery(&w),
+            Some((Class::ResumeClosed, vec![Exit::Continue])),
+            "{:?}",
+            w.path
+        );
+        // `continue`'s collection of t1/2 moves t1 on (its edges are taken), though the run stays blocked on t2/1's
+        // refused receipt: the view hid no exit `continue` has.
+        let mut w = w;
+        let edges = |w: &World| {
+            w.rows()
+                .iter()
+                .filter(|r| {
+                    r.task.as_deref() == Some("t1") && matches!(r.payload, Payload::EdgeTaken(_))
+                })
+                .count()
+        };
+        let before = edges(&w);
+        w.collect("t1", 2);
+        w.drive();
+        assert!(w.resolved("t1", 2) && edges(&w) > before, "{:?}", w.path);
+    }
+
+    #[test]
+    fn a_dropped_replaced_task_with_a_refused_receipt_beside_it_is_abort_only() {
+        // t1/1 is replaced and cancelled and the host edits the SPEC again, so the pending delta holds t1/2's start
+        // and t1/1 stays t1's latest allocation. t2/1 stops with a receipt the collector refuses. Rev 3 then drops t1
+        // and keeps t2. `continue` closes t1/1 as `task.unknown{cancelled}`, but `next()` reads only a provider-error
+        // `task.unknown`, so that close changes nothing: the run stays blocked and `continue` cannot move it. The
+        // replaced generation is not collectible, so the refused t2/1 makes the view abort-only (INV-9). The World
+        // reaches this pre-close ledger; in the CLI the supervisor closes its replaced-and-cancelled branch right after
+        // the receipt, so it needs the supervisor to die in between. After the close the view falls back to the
+        // pre-existing lone-refused-receipt gap (`..._classified_as_before`).
+        let mut w = replaced();
+        assert!(w.cancelled("t1", 1) && w.allocation("t1", 2).is_none());
+        // The host edits the SPEC again: the pending delta holds t1/2's start (the World's `hold` path, here pushed
+        // after the cancel because `drive` records no cancel while a delta is pending).
+        let n = w.observations();
+        w.push(
+            "spec.observed",
+            json!({"observation_seq": n + 1, "artifact_digest": "A3", "delta_digest": "D3",
+                   "items": [w.delta()], "secret_shaped": false}),
+            None,
+            None,
+        );
+        w.act(Ev::Stop1);
+        // t1/1: replaced, cancelled, stopped with the supervisor's SIGKILL receipt, still t1's latest allocation.
+        assert!(replaced_and_cancelled(w.rows(), "t1", 1) && w.stopped("t1", 1));
+        assert!(
+            w.allocation("t1", 2).is_none() && !w.resolved("t1", 1),
+            "{:?}",
+            w.path
+        );
+        assert!(w.rows().iter().any(|r| r.task.as_deref() == Some("t1")
+            && matches!(&r.payload, Payload::ManagedStopped(x)
+                if x.quiescent && x.interrupted && x.signal == Some(9))));
+        assert!(
+            crate::specdelta::pending(w.rows()).is_some(),
+            "the hold's delta is pending"
+        );
+        // t2/1: a quiescent receipt the collector refuses.
+        let (_, invocation, _) = w.allocation("t2", 1).unwrap();
+        w.push(
+            "managed.stopped",
+            json!({"generation": 1, "invocation": invocation, "attempt": 1, "quiescent": true,
+                   "exit_code": null, "signal": 15, "interrupted": true, "timed_out": false,
+                   "escaped": false, "output_truncated": false, "spawn_errno": null}),
+            Some("t2"),
+            Some(1),
+        );
+        // Rev 3: the host deletes S1 and confirms it; the plan drops t1 and keeps t2.
+        w.dropped = Some("t1");
+        let delta = json!({"kind": "deleted", "spec_id": "S1", "requirement_before": S1_NEW,
+                           "requirement_after": null, "verifier": {"kind": "test", "target": "test_s1"}});
+        let n = w.observations();
+        w.push(
+            "spec.observed",
+            json!({"observation_seq": n + 1, "artifact_digest": "A4", "delta_digest": "D4",
+                   "items": [delta.clone()], "secret_shaped": false}),
+            None,
+            None,
+        );
+        w.push(
+            "spec.delta_confirmed",
+            json!({"rev": 3, "supersedes_rev": 2, "items": [delta], "delta_digest": "D4",
+                   "artifact_digest": "A4", "authorized_by": {"kind": "human", "channel": "chat"},
+                   "recorded_by": {"kind": "agent"}}),
+            None,
+            None,
+        );
+        w.push(
+            "spec.observed",
+            json!({"observation_seq": n + 2, "artifact_digest": "A4", "delta_digest": null,
+                   "items": [], "secret_shaped": false}),
+            None,
+            None,
+        );
+        w.drive();
+        assert_eq!(
+            w.plans().len(),
+            3,
+            "rev 3's plan is validated: {:?}",
+            w.path
+        );
+        assert!(
+            w.plans()
+                .last()
+                .is_some_and(|(_, p)| p.tasks.iter().all(|t| t.task_id != "t1")
+                    && p.tasks.iter().any(|t| t.task_id == "t2")),
+            "rev 3's plan drops t1 and keeps t2"
+        );
+        assert!(replaced_and_cancelled(w.rows(), "t1", 1) && !w.resolved("t1", 1));
+        assert!(w.allocation("t1", 2).is_none(), "{:?}", w.path);
+        assert!(w.stopped("t2", 1) && !w.resolved("t2", 1) && !w.cancelled("t2", 1));
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved),
+            "{:?}",
+            w.path
+        );
+        assert!(unproven(&w), "{:?}", w.path);
+        assert_eq!(
+            recovery(&w),
+            Some((Class::AbortOnly, vec![Exit::Abort])),
+            "{:?}",
+            w.path
+        );
+    }
+
+    const S2_NEW: &str = "task two adds its file under src/b, twice";
+
+    /// The path of `kept_branch_ended_with(interrupted)` plus a second SPEC revision that keeps t1 and changes t2: the
+    /// stale t2/1 (interrupted receipt, quiescent, never cancelled, so it does not block t2's new reservation) is
+    /// replaced by t2/2, which stopped cleanly and waits for its collection.
+    fn second_revision_replaces_the_refused_branch() -> World {
+        let mut w =
+            kept_branch_ended_with(json!({"exit_code": null, "signal": 15, "interrupted": true}));
+        let t2_launch = w.allocation("t2", 1).unwrap().0;
+        assert_eq!(w.state.generation_kept("t2", t2_launch), Some(true));
+        w.uncollected = Some(("t2", 2));
+        let delta = json!({"kind": "modified", "spec_id": "S2", "requirement_before": S2,
+                           "requirement_after": S2_NEW, "verifier": {"kind": "test", "target": "test_s2"}});
+        let n = w.observations();
+        w.push(
+            "spec.observed",
+            json!({"observation_seq": n + 1, "artifact_digest": "A3", "delta_digest": "D3",
+                   "items": [delta.clone()], "secret_shaped": false}),
+            None,
+            None,
+        );
+        w.push(
+            "spec.delta_confirmed",
+            json!({"rev": 3, "supersedes_rev": 2, "items": [delta], "delta_digest": "D3",
+                   "artifact_digest": "A3", "authorized_by": {"kind": "human", "channel": "chat"},
+                   "recorded_by": {"kind": "agent"}}),
+            None,
+            None,
+        );
+        w.push(
+            "spec.observed",
+            json!({"observation_seq": n + 2, "artifact_digest": "A3", "delta_digest": null,
+                   "items": [], "secret_shaped": false}),
+            None,
+            None,
+        );
+        w.drive();
+        w
+    }
+
+    #[test]
+    fn a_stale_refused_receipt_of_a_replaced_kept_branch_does_not_keep_the_run_abort_only() {
+        // t1/1 is replaced and cancelled (the exemption); t2/1 ended with a receipt the collector refuses, but the next
+        // SPEC revision replaced t2 too, and t2/2 is its latest generation. `collect_branch` reads only the latest
+        // allocation of a task, so it collects t2/2 and never looks at t2/1: `continue` can close the run.
+        let w = second_revision_replaces_the_refused_branch();
+        let t2_old = w.allocation("t2", 1).unwrap().0;
+        assert_eq!(w.state.generation_kept("t2", t2_old), Some(false));
+        // Rev 3 keeps t1 (so t1/2 is still current) and t2/2 carries a receipt the collector accepts.
+        let t1_new = w.allocation("t1", 2).unwrap().0;
+        let t2_new = w.allocation("t2", 2).unwrap().0;
+        assert_eq!(w.state.generation_kept("t1", t1_new), Some(true));
+        assert_eq!(w.state.generation_kept("t2", t2_new), Some(true));
+        assert!(w.rows().iter().any(|r| r.task.as_deref() == Some("t2")
+            && r.attempt == Some(2)
+            && matches!(&r.payload, Payload::ManagedStopped(x) if x.collector_accepts())));
+        assert!(w.allocation("t2", 2).is_some() && w.allocation("t2", 3).is_none());
+        assert!(w.stopped("t2", 2) && !w.resolved("t2", 2) && !w.cancelled("t2", 1));
+        assert!(w.stopped("t2", 1) && !w.resolved("t2", 1) && w.resolved("t1", 2));
+        assert!(replaced_and_cancelled(w.rows(), "t1", 1) && !w.resolved("t1", 1));
+        assert_eq!(
+            w.state.decide(),
+            Decision::Blocked(Blocked::UnknownUnresolved),
+            "{:?}",
+            w.path
+        );
+        assert!(!unproven(&w), "{:?}", w.path);
+        assert_eq!(
+            recovery(&w),
+            Some((Class::ResumeClosed, vec![Exit::Continue])),
+            "{:?}",
+            w.path
+        );
+    }
+
+    #[test]
+    fn a_replaced_refused_branch_with_no_new_generation_yet_is_not_refused() {
+        // A predicate test: the ledger before t2/2 is launched (its reservation is recorded, so `decide()` is `Spawn`
+        // and the recovery view is not consulted). t2/1 is still t2's latest allocation but the revision replaced it
+        // (`generation_kept == Some(false)`), so the collector refuses it for being replaced (`check_current_task`)
+        // whatever its receipt says. It must not count as a refusal, so the exemption of t1/1 stays; t1/1 is not
+        // collectible either (t1/2 is its task's latest and is published), so only the `generation_kept` clause
+        // separates this from abort-only.
+        let w = second_revision_replaces_the_refused_branch();
+        let (launch2, _, _) = w.allocation("t2", 2).unwrap();
+        let before: Vec<Record> = w
+            .rows()
+            .iter()
+            .filter(|r| r.seq < launch2)
+            .cloned()
+            .collect();
+        let t2_old = w.allocation("t2", 1).unwrap().0;
+        assert_eq!(fold(&before).generation_kept("t2", t2_old), Some(false));
+        assert!(
+            !before
+                .iter()
+                .any(|r| matches!(r.payload, Payload::ManagedAllocated(_))
+                    && r.task.as_deref() == Some("t2")
+                    && r.seq > t2_old)
+        );
+        assert!(replaced_and_cancelled(&before, "t1", 1));
+        assert!(
+            before.iter().any(|r| r.task.as_deref() == Some("t1")
+                && matches!(r.payload, Payload::TaskPublished(_)))
+        );
+        assert_eq!(fold(&before).decide(), Decision::Spawn);
+        assert!(!recovery::managed_unknown_unproven(&before));
+    }
+
+    #[test]
+    fn a_refused_receipt_of_a_non_latest_generation_is_not_abort_only() {
+        // A ledger-level case (a later allocation of a kept task while its earlier one is unresolved is not one
+        // `next()` produces): the collector reads t2's latest allocation t2/2, whose receipt is clean, and never
+        // looks at t2/1. t2/1 is still `generation_kept == Some(true)`, so only "latest" excludes it.
+        let mut w =
+            kept_branch_ended_with(json!({"exit_code": null, "signal": 15, "interrupted": true}));
+        assert!(unproven(&w));
+        let t2_old = w.allocation("t2", 1).unwrap().0;
+        // The reservation the collector requires before it reads a later generation (`check_current_task`).
+        w.push(
+            "attempt.reserved",
+            json!({"task": "t2", "attempt": 2, "nonce": "n-t2-2", "cause": "retry"}),
+            Some("t2"),
+            Some(2),
+        );
+        w.push(
+            "managed.allocated",
+            json!({"generation": 2, "invocation": "i-t2-2", "attempt": 2, "path": "/g/t2-2",
+                   "base_oid": "b0", "task_ref": "refs/heads/af/r/t2-a2/head",
+                   "expected_integration": "b0", "manifest_digest": "m"}),
+            Some("t2"),
+            Some(2),
+        );
+        w.push(
+            "managed.stopped",
+            json!({"generation": 2, "invocation": "i-t2-2", "attempt": 2, "quiescent": true,
+                   "exit_code": 0, "signal": null, "interrupted": false, "timed_out": false,
+                   "escaped": false, "output_truncated": false, "spawn_errno": null}),
+            Some("t2"),
+            Some(2),
+        );
+        assert_eq!(w.state.generation_kept("t2", t2_old), Some(true));
+        assert!(!unproven(&w), "{:?}", w.path);
+        // The same once t2/2 is collected too: nothing is collectible then, so the "latest" clause alone keeps the
+        // stale t2/1 refusal from making the run abort-only.
+        w.push(
+            "task.published",
+            json!({"generation": 2, "invocation": "i-t2-2", "attempt": 2, "candidate": "c-t2-2",
+                   "tree_hash": "Tc-t2-2", "base_oid": "b0", "task_ref": "refs/heads/af/r/t2-a2/head",
+                   "changed_paths": ["src/x"], "changed_paths_digest": "d",
+                   "changed_paths_truncated": false}),
+            Some("t2"),
+            Some(2),
+        );
+        assert!(w.resolved("t2", 2) && !w.resolved("t2", 1));
+        assert!(!unproven(&w), "{:?}", w.path);
+    }
+
+    #[test]
+    fn a_refused_receipt_without_a_replaced_generation_is_classified_as_before() {
+        // The guard applies only where the exemption does. A lone interrupted receipt of a kept branch with no
+        // replaced generation is not judged here: it is `managed_unknown_unproven == false` as before the exemption
+        // (a pre-existing gap — the collector refuses it, so `continue` closes nothing; tracked apart from this fix).
+        let mut w = World::start();
+        w.stop("t1", 1);
+        let (_, invocation, _) = w.allocation("t2", 1).unwrap();
+        w.push(
+            "managed.stopped",
+            json!({"generation": 1, "invocation": invocation, "attempt": 1, "quiescent": true,
+                   "exit_code": null, "signal": 15, "interrupted": true, "timed_out": false,
+                   "escaped": false, "output_truncated": false, "spawn_errno": null}),
+            Some("t2"),
+            Some(1),
+        );
+        assert!(
+            !w.rows()
+                .iter()
+                .any(|r| matches!(r.payload, Payload::SpecDeltaConfirmed(_)))
+        );
+        assert!(!unproven(&w));
+    }
+
+    #[test]
+    fn the_collector_accepts_only_a_clean_quiescent_receipt() {
+        let w = kept_branch_ended_with(json!({}));
+        let receipt = |w: &World| {
+            w.rows()
+                .iter()
+                .find_map(|r| match &r.payload {
+                    Payload::ManagedStopped(s) if r.task.as_deref() == Some("t2") => {
+                        Some(s.clone())
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let clean = receipt(&w);
+        assert!(clean.collector_accepts());
+        // A signal, a timeout and a non-zero exit are collected as `task.failed`, not refused.
+        for accepted in [
+            crate::record::ManagedStopped {
+                exit_code: Some(1),
+                ..clean.clone()
+            },
+            crate::record::ManagedStopped {
+                signal: Some(9),
+                ..clean.clone()
+            },
+            crate::record::ManagedStopped {
+                timed_out: true,
+                ..clean.clone()
+            },
+        ] {
+            assert!(accepted.collector_accepts(), "{accepted:?}");
+        }
+        for refused in [
+            crate::record::ManagedStopped {
+                quiescent: false,
+                ..clean.clone()
+            },
+            crate::record::ManagedStopped {
+                interrupted: true,
+                ..clean.clone()
+            },
+            crate::record::ManagedStopped {
+                escaped: true,
+                ..clean.clone()
+            },
+            crate::record::ManagedStopped {
+                output_truncated: true,
+                ..clean.clone()
+            },
+            crate::record::ManagedStopped {
+                spawn_errno: Some(2),
+                ..clean.clone()
+            },
+        ] {
+            assert!(!refused.collector_accepts(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn a_plan_revision_after_a_confirmed_spec_without_a_cancel_is_no_replacement() {
+        // A ledger-level negative: the replaced ledger with its `attempt.cancelled` records removed. A SPEC revision
+        // was confirmed after the launch and the new plan gives t1 a new instance, but no cancel is recorded, so the
+        // generation is not "replaced and cancelled" and gets no exemption. (The CLI collector would not close it
+        // either: it is not the kept current generation.)
+        let full = path(&orders()[0]);
+        assert!(replaced_and_cancelled(full.rows(), "t1", 1));
+        let uncancelled: Vec<Record> = full
+            .rows()
+            .iter()
+            .filter(|r| !matches!(r.payload, Payload::AttemptCancelled(_)))
+            .cloned()
+            .collect();
+        let launch = full.allocation("t1", 1).unwrap().0;
+        assert!(
+            uncancelled
+                .iter()
+                .any(|r| r.seq > launch && matches!(r.payload, Payload::SpecDeltaConfirmed(_)))
+        );
+        assert_eq!(
+            fold(&uncancelled).generation_kept("t1", launch),
+            Some(false)
+        );
+        assert!(!replaced_and_cancelled(&uncancelled, "t1", 1));
+    }
+
+    #[test]
+    fn replaced_and_cancelled_is_true_only_for_a_replaced_cancelled_generation() {
+        let w = path(&orders()[0]);
+        assert!(replaced_and_cancelled(w.rows(), "t1", 1));
+        // t2/1 is kept (its task's instance is unchanged) and was never cancelled.
+        assert!(!replaced_and_cancelled(w.rows(), "t2", 1));
+        // t1/2 (the new instance's attempt) is launched and published here, but never cancelled.
+        assert!(!replaced_and_cancelled(w.rows(), "t1", 2));
+
+        let mut manual = World::start();
+        cancel(&mut manual, "t1", 1);
+        assert!(!replaced_and_cancelled(manual.rows(), "t1", 1));
     }
 }
 

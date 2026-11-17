@@ -2055,7 +2055,7 @@ fn scenario_a_provider_errors_and_a_revision() {
             r.abort_only_unproven_stop,
             r.abort_only_unproven_stop_reach_done
         ),
-        (91, 4, 62, 38),
+        (95, 4, 47, 34),
         "{r:#?}"
     );
 }
@@ -2188,7 +2188,7 @@ fn scenario_d_prefixes() {
     assert_eq!((walk(&r), r.prefixes), (PIN_D, PIN_D_PREFIXES), "{r:#?}");
 }
 
-const PIN_A: Walk = (1082, 1081, 426, 255, 181, 9, 91);
+const PIN_A: Walk = (1082, 1081, 426, 262, 189, 9, 95);
 const PIN_B: Walk = (791, 790, 302, 14, 204, 14, 8);
 const PIN_C: Walk = (791, 790, 302, 14, 204, 14, 8);
 const PIN_D: Walk = (108, 107, 42, 2, 0, 2, 0);

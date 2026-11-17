@@ -671,6 +671,24 @@ pub struct ManagedStopped {
     pub spawn_errno: Option<i32>,
 }
 
+impl ManagedStopped {
+    /// Whether the branch collector accepts this stop receipt (proposal
+    /// parallel-fanout §3.2): only the original supervisor's quiescent receipt,
+    /// without an interruption, an escape, truncated output or a spawn error.
+    /// A signal, a timeout or a non-zero exit is still accepted (the collector
+    /// then closes the generation by its cause, e.g. `task.failed`). The branch
+    /// collector (`collect_branch`) and the recovery view
+    /// (`managed_unknown_unproven`) share this one judgement so they cannot
+    /// drift; the single-path rules keep their own stricter checks.
+    pub fn collector_accepts(&self) -> bool {
+        self.quiescent
+            && !self.interrupted
+            && !self.escaped
+            && !self.output_truncated
+            && self.spawn_errno.is_none()
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct ManagedCollected {

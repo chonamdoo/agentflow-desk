@@ -430,22 +430,6 @@ fn at_launch<'a>(records: &'a [Record], task: &str, attempt: u64) -> &'a [Record
     at.map_or(records, |i| &records[..=i])
 }
 
-/// A generation a SPEC revision replaced and the controller cancelled
-/// (proposal parallel-fanout §10.3 decision 2): its task has a new instance
-/// since and its cancel is recorded.
-fn replaced_and_cancelled(records: &[Record], task: &str, attempt: u64) -> bool {
-    let Some(launch) = records.iter().find(|r| {
-        matches!(&r.payload, Payload::ManagedAllocated(x) if r.task.as_deref() == Some(task) && x.attempt == attempt)
-    }) else {
-        return false;
-    };
-    cancelled(records, task, attempt)
-        && records
-            .iter()
-            .any(|r| r.seq > launch.seq && matches!(r.payload, Payload::SpecDeltaConfirmed(_)))
-        && af_core::next::fold(records).generation_kept(task, launch.seq) == Some(false)
-}
-
 fn check_current(records: &[Record], task: &str, a: &ManagedAllocated) -> Result<(), Fail> {
     if parallel(records) {
         return check_current_task(records, task, a);
@@ -1603,7 +1587,7 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
     // the generation is closed as `task.unknown{cancelled}` — its output,
     // however complete, is never read, published or adopted; the generation
     // directory is kept.
-    if replaced_and_cancelled(&records, task, n) {
+    if af_core::next::replaced_and_cancelled(&records, task, n) {
         let stopped = records.iter().any(|r| {
             r.task.as_deref() == Some(task)
                 && matches!(&r.payload, Payload::ManagedStopped(s) if s.attempt == n && s.quiescent)
@@ -1641,12 +1625,7 @@ fn collect_branch(cx: &Context, task: &str) -> Outcome {
         .ok_or_else(unknown)?;
     // Only the original live supervisor attests quiescence; anything it did
     // not prove stays Unknown (abort-only), never a retry or a candidate.
-    if !stopped.quiescent
-        || stopped.interrupted
-        || stopped.escaped
-        || stopped.output_truncated
-        || stopped.spawn_errno.is_some()
-    {
+    if !stopped.collector_accepts() {
         return Err(unknown());
     }
     let started = records

@@ -154,10 +154,11 @@ pub fn provider_closed(records: &[Record]) -> bool {
 /// whose stop authority is unproven (or the bounded generation is exhausted).
 pub fn managed_unknown_unproven(records: &[Record]) -> bool {
     use crate::record::Payload;
-    // A fan-out (proposal parallel-fanout §3.7): each branch generation is
-    // judged alone — one launched without a quiescent stop receipt of its
-    // original supervisor (or cancelled) and neither failed nor published is
-    // Unknown, whatever the other branches did.
+    // A fan-out (proposal parallel-fanout §3.7): a branch generation launched
+    // without a quiescent stop receipt of its original supervisor (or
+    // cancelled) and neither failed nor published is Unknown, whatever the
+    // other branches did. Only the replaced-and-cancelled exemption below
+    // looks at the other branches.
     let fans_out = crate::next::fold(records).graph().is_some_and(|g| {
         g.graph
             .nodes
@@ -165,30 +166,100 @@ pub fn managed_unknown_unproven(records: &[Record]) -> bool {
             .any(|n| n.kind == crate::graph::Kind::FanOut)
     });
     if fans_out {
-        return records.iter().any(|r| {
+        // A replaced-and-cancelled generation waiting for collection is only
+        // exempt while no other unresolved generation holds a quiescent
+        // receipt the collector refuses: `continue` can never close that one.
+        // The run is abort-only (INV-9) only when no generation is collectible
+        // as defined below (closing the exempt one moves nothing): if any
+        // task's latest kept generation is collectible,
+        // `continue` collects it and `next()` moves on, so the refused branch
+        // (it stays `Running`, not blocked) does not hide that exit. Only a
+        // task's current generation counts either way: the collector reads
+        // each task's latest allocation alone and refuses a replaced one
+        // (`check_current_task`), so a stale generation a later allocation or a
+        // SPEC revision replaced is never collected and never blocks the run.
+        let state = crate::next::fold(records);
+        let mut exempt = false;
+        let mut refused = false;
+        let mut collectible = false;
+        for r in records {
             let Payload::ManagedAllocated(a) = &r.payload else {
-                return false;
+                continue;
             };
             let mine = |s: &&Record| s.task == r.task && s.attempt == Some(a.attempt);
-            // A generation a SPEC revision replaced and the controller
-            // cancelled is closed by `task.unknown{cancelled}` after its stop
-            // receipt (proposal parallel-fanout §10.3 decision 2).
             let resolved = records.iter().filter(mine).any(|s| {
                 matches!(
                     s.payload,
                     Payload::TaskFailed(_) | Payload::TaskPublished(_) | Payload::TaskUnknown(_)
                 )
             });
+            if resolved {
+                continue;
+            }
             let quiescent = records
                 .iter()
                 .filter(mine)
                 .any(|s| matches!(&s.payload, Payload::ManagedStopped(x) if x.quiescent));
+            if !quiescent {
+                return true;
+            }
+            // The collector picks the task's latest `ManagedAllocated` only.
+            let latest = records.iter().rev().find_map(|s| match &s.payload {
+                Payload::ManagedAllocated(x) if s.task == r.task => Some(x.attempt),
+                _ => None,
+            }) == Some(a.attempt);
             let cancelled = records.iter().any(|s| {
                 matches!(&s.payload, Payload::AttemptCancelled(c)
                     if Some(c.task.as_str()) == r.task.as_deref() && c.attempt == a.attempt)
             });
-            !resolved && (!quiescent || cancelled)
-        });
+            if cancelled {
+                // A generation a SPEC revision replaced and the controller
+                // cancelled, with its original supervisor's quiescent stop
+                // receipt, is waiting for collection (`task.unknown{cancelled}`,
+                // proposal parallel-fanout §10.3 decision 2), not unproven; a
+                // manual cancel, a cancel with no receipt or a non-quiescent
+                // receipt stays unproven.
+                if r.task.as_deref().is_some_and(|task| {
+                    crate::next::replaced_and_cancelled(records, task, a.attempt)
+                }) {
+                    // The collector may close it as `task.unknown{cancelled}`, but `next()` reads
+                    // `TaskUnknown` only for a provider error, so that close moves nothing and the
+                    // generation is never collectible.
+                    exempt = true;
+                    continue;
+                }
+                return true;
+            }
+            if !latest {
+                continue;
+            }
+            // The collector closes the latest generation only while the plan
+            // keeps it (`generation_kept == Some(true)`, `check_current_task`;
+            // `None` is refused). `None` cannot occur while a generation is
+            // exempt, since `replaced_and_cancelled` needs `Some(false)`, which
+            // needs the latest plan's spec_rev to equal the latest SPEC rev for
+            // the whole ledger; so this is the collector's own test, not a
+            // narrower one.
+            let kept = r
+                .task
+                .as_deref()
+                .is_some_and(|task| state.generation_kept(task, r.seq) == Some(true));
+            if !kept {
+                continue;
+            }
+            let receipts = || {
+                records
+                    .iter()
+                    .filter(mine)
+                    .filter_map(|s| match &s.payload {
+                        Payload::ManagedStopped(x) if x.quiescent => Some(x),
+                        _ => None,
+                    })
+            };
+            refused |= receipts().any(|x| !x.collector_accepts());
+            collectible |= receipts().any(|x| x.collector_accepts());
+        }
+        return exempt && refused && !collectible;
     }
     let pending = records
         .iter()

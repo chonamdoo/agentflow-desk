@@ -497,3 +497,56 @@ unviable 5. 이 묶음의 원래 생존 27개 중 17개를 새로 잡았다(`gen
 S13은 사전등록 실행의 생존을 하나도 새로 잡지 않았다(겨냥한 237행 변이는 이미 잡혀 있었다 — 5.5의 잘못 읽음). S13의 몫은
 설계 문서가 고정한 exits(leader_status_drift → [approve, git], int_moved → [git, continue])를 `classify`와 따로 지키는 것이다
 (`classify`의 leader_status_drift exits 순서를 바꾼 수동 변이를 S13만 잡았다).
+
+### 5.11 수거 대기 표시 수정 뒤 고정값 이동 (2026-11-16, 사후 기록 — 사전등록 아님)
+
+`recovery::managed_unknown_unproven`의 fan-out 분기가 "SPEC 개정으로 대체된 취소(`next::replaced_and_cancelled`, 수거기와
+같은 술어) + 원래 supervisor의 quiescent stop receipt + 미수거" generation을 미증명이 아닌 **수거 대기**로 본다(설계 §14.1 행).
+표시만 바뀌고 `next()`·사건 구조는 같다. 수정 전후 `cargo test -p af-core --lib next::revision_interleavings`(기준 `7089398`
+36 passed, rc 0; 수정 뒤 고정값 갱신 전 3개만 고정값 단언으로 실패, 불변식 패닉 0).
+
+| 고정값 | 전 | 후 | 바뀐 이유 |
+|---|---|---|---|
+| 원 전수 시험 `resume_closed states probed` | 60 | 66 | 대체된 취소 + stop + 미수거 상태가 `ResumeClosed[continue]`가 되어 INV-9 탐침 대상이 됨(모두 출구 찾음) |
+| `PIN_A` abort_only(S8 대상) | 255 | 262 | unproven stop 제외 15개 중 7개가 제외에서 빠져 S8 대상이 됨 — 다른 가지가 provider로 닫혀(`provider_closed`) 여전히 AbortOnly. S8 반례 0 그대로 |
+| `PIN_A` resume_closed | 181 | 189 | 나머지 8개가 `ResumeClosed[continue]` |
+| `PIN_A` resume_closed_without_done = 완화 1 | 91 | 95 | 새 4개는 기존 91개와 같은 꼴: 수거(t2의 provider 오류 generation)가 Decision은 두고 class만 AbortOnly로 바꿈 |
+| A unproven stop 제외 / 그중 done 도달 | 62 / 38 | 47 / 34 | 위 15개가 빠짐 |
+
+바뀌지 않은 것: A 상태 1082·간선 1081·잎 426·`released_by_new_edit` 9·완화 2 4, `PIN_A_PREFIXES` 11494, `PIN_B`–`PIN_E`,
+`PIN_E_CLEAN`, `PIN_H`, 모든 prefix 수, 원 전수 시험의 순서 160·상태 834·확인 순서 154. S3(취소 산출물 비채택)·INV-4·S8(현재
+제외 규칙 그대로) 위반 0.
+
+검토 뒤 보강(수거기가 거절하는 receipt): 면제를 "다른 미해결 가지 generation에 수거기가 거절하는 quiescent receipt가 없을 때"로 좁혔다
+(`ManagedStopped::collector_accepts`, 수거기와 같은 술어). 이 모형의 stop은 취소된 generation에만 `interrupted`를 쓰고 가지의 나머지
+receipt는 깨끗하므로 전수 고정값은 움직이지 않았다(`cargo test -p af-core --lib next::revision_interleavings` 전 46 passed → 후 52
+passed, 새 시험 6개, 위 고정값 전부 그대로, 불변식 패닉 0). 새 시험은 전수 탐색 밖의 손으로 만든 ledger다.
+
+두 번째 검토 보강(현재 generation만 셈): 수거기가 거절하는 receipt 검사를 각 task의 현재 generation으로 좁혔다. 그 generation이 task의
+최신 `ManagedAllocated`이고 `generation_kept != Some(false)`일 때만 거절로 센다(수거기는 최신 할당만 읽고 `check_current_task`가
+대체된 것을 거절). 뒤의 할당이나 두 번째 SPEC 개정이 대체한 옛 가지의 receipt가 새 가지의 수거를 막는 거짓 abort-only를 없앤다.
+전수 고정값은 움직이지 않았다(`cargo test -p af-core --lib next::revision_interleavings` 52 → 55 passed, 새 시험 3개, 위 고정값 전부
+그대로, 불변식 패닉 0). 새 시험 셋은 전수 탐색 밖의 손으로 만든 ledger다(두 번째 개정은 `World`가 표현하지 못해 레코드를 직접 붙였고,
+`World::uncollected`는 그 시험이 한 attempt의 수거를 미루는 데만 쓴다).
+
+세 번째 검토 보강(수거할 것이 없을 때만 abort-only): 수거기가 거절하는 receipt가 있어도 어느 task의 최신 generation이 수거 가능하면
+(`continue`가 수거해 `next()`가 앞으로 감) 거짓 abort-only였다. 거절을 abort-only로 세는 조건에 "수거 가능한 최신 generation 없음"을
+더했다. 수거 가능은 최신 할당 + 미해결 + quiescent receipt + `collector_accepts` + `generation_kept == Some(true)`다. (이 문단의 "대체·취소됨" 항은 틀렸다. 네 번째 검토 보강에서 뺐다.)
+거절 검사의 `generation_kept` 조건도 `!= Some(false)`에서 수거기와 같은 `== Some(true)`로 바꿨다(면제가 있는 동안 `None`은 생기지
+않아 동치). 전수 고정값은 움직이지 않았다(`cargo test -p af-core --lib next::revision_interleavings` 55 → 57 passed, 새 시험 2개, 위
+고정값 전부 그대로, 불변식 패닉 0). 같은 검토에서 한 시험(`..._with_no_new_generation_yet_is_not_refused`)을 판정 시험으로 고쳤고(그 ledger의
+`decide()`는 `Spawn`), 비최신 시험에 `attempt.reserved`를 더하고 t2/2를 닫은 변형을 더했다(수거 가능한 t2/2가 "최신" 조건을 가리지
+않도록). 그 변형은 처음에 t2/2를 `task.unknown{cancelled}`로 닫았는데, 취소되지 않은 유지 generation에는 CLI가 쓰지 않는 레코드라 다음 보강에서 `task.published`로 바꿨다.
+
+네 번째 검토 보강(대체된 취소 generation은 수거 가능이 아니다): 세 번째 보강의 "대체·취소됨" 항을 뺐다. 수거기는 그 generation을 `task.unknown{cancelled}`로
+닫지만 `next()`는 `TaskUnknown`을 provider 오류에서만 읽으므로 그 닫힘은 판정을 움직이지 않는다. 개정된 계획이 그 task를 뺐으면 `continue`는 아무것도
+옮기지 못한다. 그래서 `collectible |= latest` 줄을 지웠다. 새 시험 `a_dropped_replaced_task_with_a_refused_receipt_beside_it_is_abort_only`는
+t1/1 대체·취소, 두 번째 편집으로 t1/2 시작 보류, t1/1 정지, t2/1 거절 receipt, rev 3이 t1을 뺌의 순서이고 `Blocked(UnknownUnresolved)`와 AbortOnly를
+고정한다. 이 줄을 되살리면 그 시험만 실패한다. 판정이 `Spawn`이라 표시가 쓰이지 않던 시험
+`a_refused_receipt_beside_the_replaced_latest_generation_is_not_abort_only`는 지웠다(새 시험이 같은 술어를 World 모형에서 닿는 입력으로 고정한다. CLI에서는 supervisor가 receipt 직후 대체·취소된 자기 가지를 닫으므로, 닫기 전 원장은 그 사이에 supervisor가 죽어야 생긴다).
+t2/2 변형은 `task.published`로 닫는다. `..._beside_a_collectible_generation_...`은 t1/2를 수거하면 t1의 edge가 나아감을 단언한다.
+`cargo test -p af-core --lib next::revision_interleavings` 57 passed → 57 passed(시험 하나 추가, 하나 삭제), 고정값 전부 그대로, 불변식 패닉 0.
+
+이 고정값은 `STRICT_INV9=false`이고 수거 모형이 CLI가 아니다. 그러므로 엄격한 INV-9의 보증도, CLI의 모든 입력(예: 수거기가
+거절하는 receipt, task의 최신 할당만 수거하는 동작)에 대한 보증도 아니다. 위 수가 같다는 것은 이 모형의 사건 집합에서 표시가
+그대로라는 뜻일 뿐이다.

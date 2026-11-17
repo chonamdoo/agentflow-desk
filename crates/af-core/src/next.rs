@@ -2578,6 +2578,24 @@ pub struct IntegrateJob {
     pub next: Option<(String, u64, String, String)>,
 }
 
+/// A generation a SPEC revision replaced and the controller cancelled
+/// (proposal parallel-fanout §10.3 decision 2): its task has a new instance
+/// since ([`State::generation_kept`] is `Some(false)`) and its cancel is
+/// recorded. The one judgement the collector and the recovery view share.
+pub fn replaced_and_cancelled(records: &[Record], task: &str, attempt: u64) -> bool {
+    let Some(launch) = records.iter().find(|r| {
+        matches!(&r.payload, Payload::ManagedAllocated(x) if r.task.as_deref() == Some(task) && x.attempt == attempt)
+    }) else {
+        return false;
+    };
+    records.iter().any(|r| {
+        matches!(&r.payload, Payload::AttemptCancelled(c) if c.task == task && c.attempt == attempt)
+    }) && records
+        .iter()
+        .any(|r| r.seq > launch.seq && matches!(r.payload, Payload::SpecDeltaConfirmed(_)))
+        && fold(records).generation_kept(task, launch.seq) == Some(false)
+}
+
 impl State {
     /// Every invocation, run-scope and task instance (ids and fuel count both).
     pub fn count(&self) -> usize {
