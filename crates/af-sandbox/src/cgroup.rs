@@ -70,41 +70,28 @@ impl From<InitError> for io::Error {
     }
 }
 
-const DIR_NOFOLLOW_FLAGS: OFlags = OFlags::RDONLY
+const DIR_BASE_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
-#[cfg(target_os = "linux")]
+const DIR_NOFOLLOW_FLAGS: OFlags = DIR_BASE_FLAGS.union(OFlags::NOFOLLOW);
+
+/// Open an existing directory allowing normal resolution on ancestral base
+/// components (e.g. `/home -> /var/home`, `/var -> /private/var`, matching
+/// `store.rs`) while enforcing `O_NOFOLLOW` on the target directory itself.
 fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("path must be absolute without '..': {}", path.display()),
+        ));
+    }
     open(path, DIR_NOFOLLOW_FLAGS, Mode::empty()).map_err(io::Error::from)
 }
 
-/// Open an absolute directory path component-by-component with `O_NOFOLLOW` so
-/// no intermediate or final symlink is followed.
-fn open_dir_walk_nofollow(path: &Path) -> io::Result<OwnedFd> {
-    if !path.is_absolute() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("path must be absolute: {}", path.display()),
-        ));
-    }
-    let mut fd = open(c"/", DIR_NOFOLLOW_FLAGS, Mode::empty())?;
-    for comp in path.components() {
-        match comp {
-            Component::RootDir | Component::CurDir => continue,
-            Component::Normal(name) => {
-                fd = openat(&fd, name, DIR_NOFOLLOW_FLAGS, Mode::empty())?;
-            }
-            Component::ParentDir | Component::Prefix(_) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("unsafe path component in {}", path.display()),
-                ));
-            }
-        }
-    }
-    Ok(fd)
+#[cfg(target_os = "linux")]
+fn open_base_dir(path: &Path) -> io::Result<OwnedFd> {
+    open(path, DIR_BASE_FLAGS, Mode::empty()).map_err(io::Error::from)
 }
 
 fn validate_abs_no_parent(path: &Path, label: &str) -> io::Result<()> {
@@ -125,7 +112,7 @@ pub(crate) fn read_scope_json_validated(
     allow_missing_dir: bool,
     require_state_root: bool,
 ) -> io::Result<Option<ScopeJson>> {
-    let dir_fd = match open_dir_walk_nofollow(dir) {
+    let dir_fd = match open_dir_nofollow(dir) {
         Ok(fd) => fd,
         Err(e) if allow_missing_dir && e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -194,13 +181,13 @@ mod linux {
     use std::time::{Duration, Instant};
 
     use rustix::fs::{
-        AtFlags, Dir, FileType, Mode, OFlags, fstat, fstatfs, fsync, mkdirat, open, openat,
+        AtFlags, Dir, FileType, Mode, OFlags, fstat, fstatfs, fsync, lstat, mkdirat, open, openat,
         renameat, statat, unlinkat,
     };
 
     use super::{
-        DIR_NOFOLLOW_FLAGS, GRADE_A, InitError, SCOPE_SCHEMA, ScopeJson, open_dir_nofollow,
-        read_scope_json_validated,
+        DIR_NOFOLLOW_FLAGS, GRADE_A, InitError, SCOPE_SCHEMA, ScopeJson, open_base_dir,
+        open_dir_nofollow, read_scope_json_validated,
     };
 
     const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
@@ -213,6 +200,7 @@ mod linux {
     pub struct Root {
         dir: OwnedFd,
         path: PathBuf,
+        mnt_id: u64,
         grade: String,
     }
 
@@ -221,6 +209,8 @@ mod linux {
     pub struct Scope {
         dir: OwnedFd,
         parent: OwnedFd,
+        path: PathBuf,
+        mnt_id: u64,
         name: String,
         run: String,
     }
@@ -240,9 +230,10 @@ mod linux {
         mount_point: PathBuf,
     }
 
-    /// Tracks newly created cgroup directories so a failed `init` rolls them back.
+    /// Tracks newly created cgroup directories `(parent_fd, name, st_dev, st_ino)`
+    /// so a failed `init`/`ensure_from_run` rolls back only directories it created.
     struct CreatedDirs {
-        entries: Vec<(OwnedFd, String)>,
+        entries: Vec<(OwnedFd, String, u64, u64)>,
     }
 
     impl CreatedDirs {
@@ -252,8 +243,11 @@ mod linux {
             }
         }
 
-        fn push(&mut self, parent: &OwnedFd, name: String) -> io::Result<()> {
-            self.entries.push((parent.try_clone()?, name));
+        fn push(&mut self, parent: &OwnedFd, name: String, child: &OwnedFd) -> io::Result<()> {
+            let st = fstat(child)?;
+            let cloned_parent = parent.try_clone()?;
+            self.entries
+                .push((cloned_parent, name, st.st_dev, st.st_ino));
             Ok(())
         }
 
@@ -264,8 +258,14 @@ mod linux {
 
     impl Drop for CreatedDirs {
         fn drop(&mut self) {
-            for (parent, name) in self.entries.drain(..).rev() {
-                let _ = unlinkat(&parent, name.as_str(), AtFlags::REMOVEDIR);
+            for (parent, name, st_dev, st_ino) in self.entries.drain(..).rev() {
+                if same_dir_entry_ids(&parent, name.as_str(), st_dev, st_ino)
+                    .ok()
+                    .flatten()
+                    == Some(true)
+                {
+                    let _ = unlinkat(&parent, name.as_str(), AtFlags::REMOVEDIR);
+                }
             }
         }
     }
@@ -315,14 +315,44 @@ mod linux {
         Ok((st.f_type as u64) == CGROUP2_SUPER_MAGIC)
     }
 
+    /// Resolve the kernel path of an open directory fd via `/proc/self/fd/<N>`,
+    /// returning `NotFound` if the directory itself has been unlinked.
+    ///
+    /// Checks `fstat(fd).st_nlink == 0` first, and on kernfs (where `st_nlink`
+    /// stays `2` after `rmdir`) disambiguates a trailing `" (deleted)"` suffix
+    /// by checking whether `lstat(link)` resolves to the exact same `(dev, ino)`
+    /// — so a real directory literally named `"... (deleted)"` is NOT falsely
+    /// classified as deleted.
     fn fd_kernel_path(fd: &OwnedFd) -> io::Result<PathBuf> {
+        let st = match fstat(fd) {
+            Ok(st) => st,
+            Err(errno) if is_removed_errno(errno) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "opened directory fd was removed",
+                ));
+            }
+            Err(errno) => return Err(errno.into()),
+        };
+        if st.st_nlink == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "opened directory fd has nlink=0 (deleted)",
+            ));
+        }
         let link = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
         let text = link.to_string_lossy();
         if text.ends_with(" (deleted)") {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("opened directory fd was deleted: {text}"),
-            ));
+            let still_same_live_dir = match lstat(&link) {
+                Ok(path_st) => path_st.st_dev == st.st_dev && path_st.st_ino == st.st_ino,
+                Err(_) => false,
+            };
+            if !still_same_live_dir {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("opened directory fd was deleted: {text}"),
+                ));
+            }
         }
         if !link.is_absolute() {
             return Err(io::Error::new(
@@ -331,6 +361,17 @@ mod linux {
             ));
         }
         Ok(link)
+    }
+
+    /// Return `Ok(true)` ONLY when the directory referenced by `fd` itself has
+    /// been unlinked/removed (`Ok(false)` if the directory still exists, even
+    /// if it lacks `cgroup.events`).
+    fn is_dir_gone(fd: &OwnedFd) -> io::Result<bool> {
+        match fd_kernel_path(fd) {
+            Ok(_) => Ok(false),
+            Err(e) if is_cgroup_removed_err(&e) => Ok(true),
+            Err(e) => Err(e),
+        }
     }
 
     fn fd_mount_id(fd: &OwnedFd) -> io::Result<u64> {
@@ -351,35 +392,96 @@ mod linux {
         ))
     }
 
-    /// Open an existing cgroup2 directory without creating anything.
+    /// Open an existing cgroup2 directory without creating anything, verifying
+    /// `CGROUP2_SUPER_MAGIC`, kernel path equality with `expected`, and `mnt_id`.
     /// Preserves `ErrorKind::NotFound` when the directory does not exist.
-    fn open_existing_cgroup2_dir(path: &Path) -> io::Result<OwnedFd> {
-        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+    fn open_verified_cgroup2_root(expected: &Path) -> io::Result<(OwnedFd, PathBuf, u64)> {
+        if !expected.is_absolute() || expected.components().any(|c| c == Component::ParentDir) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("invalid cgroup2 root path: {}", path.display()),
+                format!("invalid cgroup2 root path: {}", expected.display()),
             ));
         }
-        let fd = open_dir_nofollow(path)?;
+        let fd = open_dir_nofollow(expected)?;
         if !is_cgroup2_fd(&fd)? {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                format!("{} is not on a cgroup v2 filesystem", path.display()),
+                format!("{} is not on a cgroup v2 filesystem", expected.display()),
             ));
         }
-        Ok(fd)
+        let actual = fd_kernel_path(&fd)?;
+        if actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "opened cgroup2 root {} resolved to unexpected path {}",
+                    expected.display(),
+                    actual.display()
+                ),
+            ));
+        }
+        let mnt_id = fd_mount_id(&fd)?;
+        Ok((fd, actual, mnt_id))
+    }
+
+    /// Verify a child directory opened relative to a pinned `Root` or `Scope`
+    /// resides on cgroup2, on the exact same mount (`mnt_id`), and at the
+    /// exact expected subtree path (`parent_path/name`).
+    fn verify_child_cgroup2(
+        parent_mnt_id: u64,
+        parent_path: &Path,
+        name: &str,
+        child_fd: &OwnedFd,
+    ) -> io::Result<()> {
+        if !is_cgroup2_fd(child_fd)? {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("cgroup child {name:?} is not on a cgroup v2 filesystem"),
+            ));
+        }
+        let child_mnt_id = fd_mount_id(child_fd)?;
+        if child_mnt_id != parent_mnt_id {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cgroup child {name:?} is on mount {child_mnt_id}, expected pinned mount {parent_mnt_id}"
+                ),
+            ));
+        }
+        let actual = fd_kernel_path(child_fd)?;
+        let expected = parent_path.join(name);
+        if actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cgroup child {name:?} resolved to {}, outside expected {}",
+                    actual.display(),
+                    expected.display()
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Ensure `target` exists on cgroup2 without creating directories on any
-    /// non-cgroup2 filesystem. Walks existing ancestors first to prove cgroup2,
-    /// then creates missing components via `mkdirat` + `openat(O_NOFOLLOW)`,
-    /// recording newly created directories in `created` for rollback on error.
-    fn ensure_cgroup2_dir(target: &Path) -> Result<(OwnedFd, CreatedDirs), InitError> {
+    /// non-cgroup2 filesystem. Resolves existing ancestral prefix normally
+    /// (enforcing `O_NOFOLLOW` on `target` itself if it already exists), proves
+    /// cgroup2 + `mnt_id`, then creates missing components via `mkdirat` +
+    /// `openat(O_NOFOLLOW)` + `verify_child_cgroup2`, recording newly created
+    /// directories in `created` for rollback on error.
+    fn ensure_cgroup2_dir(
+        target: &Path,
+    ) -> Result<(OwnedFd, PathBuf, u64, CreatedDirs), InitError> {
         validate_root_path(target)?;
         let mut cur = target.to_path_buf();
         let mut missing_rev: Vec<String> = Vec::new();
         loop {
-            match open_dir_nofollow(&cur) {
+            let open_res = if missing_rev.is_empty() {
+                open_dir_nofollow(&cur)
+            } else {
+                open_base_dir(&cur)
+            };
+            match open_res {
                 Ok(fd) => {
                     match is_cgroup2_fd(&fd) {
                         Ok(true) => {}
@@ -396,13 +498,24 @@ mod linux {
                             )));
                         }
                     }
+                    let base_mnt_id = fd_mount_id(&fd).map_err(|e| {
+                        InitError::NoScope(format!(
+                            "cannot read mount id for {}: {e}",
+                            cur.display()
+                        ))
+                    })?;
+                    let mut cur_path = fd_kernel_path(&fd).map_err(|e| {
+                        InitError::NoScope(format!(
+                            "cannot resolve kernel path for {}: {e}",
+                            cur.display()
+                        ))
+                    })?;
                     let mut parent = fd;
                     let mut created = CreatedDirs::new();
                     for comp in missing_rev.iter().rev() {
+                        let mut did_create = false;
                         match mkdirat(&parent, comp.as_str(), Mode::from_raw_mode(0o755)) {
-                            Ok(()) => {
-                                created.push(&parent, comp.clone()).map_err(InitError::Io)?;
-                            }
+                            Ok(()) => did_create = true,
                             Err(rustix::io::Errno::EXIST) => {}
                             Err(errno) => {
                                 let e: io::Error = errno.into();
@@ -413,21 +526,59 @@ mod linux {
                                 )));
                             }
                         }
-                        parent = openat(&parent, comp.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty())
-                            .map_err(|e| {
-                                InitError::NoScope(format!(
-                                    "cannot open created cgroup2 directory {}: {e}",
-                                    target.display()
-                                ))
-                            })?;
+                        let child =
+                            match openat(&parent, comp.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty())
+                            {
+                                Ok(child_fd) => child_fd,
+                                Err(errno) => {
+                                    if did_create {
+                                        let _ =
+                                            unlinkat(&parent, comp.as_str(), AtFlags::REMOVEDIR);
+                                    }
+                                    let e: io::Error = errno.into();
+                                    return Err(InitError::NoScope(format!(
+                                        "cannot open created cgroup2 directory {}: {e}",
+                                        target.display()
+                                    )));
+                                }
+                            };
+                        if let Err(e) = verify_child_cgroup2(base_mnt_id, &cur_path, comp, &child) {
+                            if did_create
+                                && let Ok(st) = fstat(&child)
+                                && same_dir_entry_ids(&parent, comp.as_str(), st.st_dev, st.st_ino)
+                                    .ok()
+                                    .flatten()
+                                    == Some(true)
+                            {
+                                let _ = unlinkat(&parent, comp.as_str(), AtFlags::REMOVEDIR);
+                            }
+                            return Err(InitError::NoScope(format!(
+                                "created cgroup2 directory {} failed verification: {e}",
+                                target.display()
+                            )));
+                        }
+                        if did_create && let Err(e) = created.push(&parent, comp.clone(), &child) {
+                            match fstat(&child) {
+                                Ok(st)
+                                    if same_dir_entry_ids(
+                                        &parent,
+                                        comp.as_str(),
+                                        st.st_dev,
+                                        st.st_ino,
+                                    )
+                                    .ok()
+                                    .flatten()
+                                        != Some(true) => {}
+                                _ => {
+                                    let _ = unlinkat(&parent, comp.as_str(), AtFlags::REMOVEDIR);
+                                }
+                            }
+                            return Err(InitError::Io(e));
+                        }
+                        cur_path = cur_path.join(comp);
+                        parent = child;
                     }
-                    if !is_cgroup2_fd(&parent).unwrap_or(false) {
-                        return Err(InitError::NoScope(format!(
-                            "{} is not on a cgroup v2 filesystem",
-                            target.display()
-                        )));
-                    }
-                    return Ok((parent, created));
+                    return Ok((parent, cur_path, base_mnt_id, created));
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     let Some(name) = cur.file_name().and_then(|s| s.to_str()) else {
@@ -454,36 +605,53 @@ mod linux {
         }
     }
 
-    /// Create missing components of `state` starting from `/` using `O_NOFOLLOW`
-    /// at every step, returning an open fd to `state`. Refuses any symlink
-    /// component along the path (ledger #140).
-    fn ensure_state_dir_nofollow(state: &Path) -> io::Result<OwnedFd> {
-        if !state.is_absolute() {
+    /// Open or create `state` allowing standard ancestral symlinks (e.g.
+    /// `/home -> /var/home`, matching `store.rs`) while enforcing `O_NOFOLLOW`
+    /// on `state` itself and every newly created sub-component beneath the
+    /// nearest existing ancestor, fsyncing each parent after `mkdirat` (ledger #140).
+    fn ensure_state_dir(state: &Path) -> io::Result<OwnedFd> {
+        if !state.is_absolute() || state.components().any(|c| c == Component::ParentDir) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("state directory must be absolute: {}", state.display()),
+                format!(
+                    "state directory must be absolute without '..': {}",
+                    state.display()
+                ),
             ));
         }
-        let mut dir = open(c"/", DIR_NOFOLLOW_FLAGS, Mode::empty())?;
-        for comp in state.components() {
-            match comp {
-                Component::RootDir | Component::CurDir => continue,
-                Component::Normal(name) => {
-                    match mkdirat(&dir, name, Mode::from_raw_mode(0o700)) {
-                        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-                        Err(errno) => return Err(errno.into()),
+        let mut cur = state.to_path_buf();
+        let mut missing_rev: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            let open_res = if missing_rev.is_empty() {
+                open_dir_nofollow(&cur)
+            } else {
+                open_base_dir(&cur)
+            };
+            match open_res {
+                Ok(mut parent) => {
+                    for comp in missing_rev.iter().rev() {
+                        match mkdirat(&parent, comp.as_os_str(), Mode::from_raw_mode(0o700)) {
+                            Ok(()) => fsync(&parent)?,
+                            Err(rustix::io::Errno::EXIST) => {}
+                            Err(errno) => return Err(errno.into()),
+                        }
+                        parent =
+                            openat(&parent, comp.as_os_str(), DIR_NOFOLLOW_FLAGS, Mode::empty())?;
                     }
-                    dir = openat(&dir, name, DIR_NOFOLLOW_FLAGS, Mode::empty())?;
+                    return Ok(parent);
                 }
-                Component::ParentDir | Component::Prefix(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("unsafe path component in {}", state.display()),
-                    ));
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    let Some(name) = cur.file_name() else {
+                        return Err(e);
+                    };
+                    missing_rev.push(name.to_os_string());
+                    if !cur.pop() {
+                        return Err(e);
+                    }
                 }
+                Err(e) => return Err(e),
             }
         }
-        Ok(dir)
     }
 
     fn unescape_mountinfo(raw: &str) -> String {
@@ -510,17 +678,21 @@ mod linux {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    fn split_ascii_ws(s: &str) -> impl Iterator<Item = &str> {
+        s.split([' ', '\t']).filter(|part| !part.is_empty())
+    }
+
     fn parse_mountinfo(text: &str) -> Vec<Cgroup2Mount> {
         let mut out = Vec::new();
-        for line in text.lines() {
+        for line in text.split('\n') {
             let Some((left, right)) = line.split_once(" - ") else {
                 continue;
             };
-            let mut rparts = right.split_whitespace();
+            let mut rparts = split_ascii_ws(right);
             if rparts.next() != Some("cgroup2") {
                 continue;
             }
-            let lparts: Vec<&str> = left.split_whitespace().collect();
+            let lparts: Vec<&str> = split_ascii_ws(left).collect();
             if lparts.len() < 5 {
                 continue;
             }
@@ -537,12 +709,11 @@ mod linux {
     }
 
     /// Parse the `0::` unified cgroup v2 path from `/proc/self/cgroup`.
-    /// Only strips trailing line endings (`\r`/`\n`), never whitespace inside
-    /// or at the end of a cgroup/leaf name.
+    /// Splits strictly on `\n` (never stripping `\r` or trailing spaces).
     fn parse_self_cgroup_v2(text: &str) -> Option<String> {
-        text.lines()
+        text.split('\n')
             .find_map(|line| line.strip_prefix("0::"))
-            .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
+            .map(str::to_owned)
     }
 
     fn mount_covers_cgroup(mount_root: &str, cgroup_rel: &str) -> bool {
@@ -553,7 +724,11 @@ mod linux {
         cgroup_rel == mr || cgroup_rel.starts_with(&format!("{mr}/"))
     }
 
-    fn default_root_from_proc(mountinfo: &str, self_cgroup: &str) -> Result<PathBuf, InitError> {
+    fn select_default_root(
+        mountinfo: &str,
+        self_cgroup: &str,
+        mut verify_self_dir: impl FnMut(&Cgroup2Mount, &Path) -> bool,
+    ) -> Result<PathBuf, InitError> {
         let mounts = parse_mountinfo(mountinfo);
         if mounts.is_empty() {
             return Err(InitError::NoScope(
@@ -565,42 +740,75 @@ mod linux {
                 "unified cgroup v2 entry (0::) not found in /proc/self/cgroup".into(),
             )
         })?;
-        // Prefer full root mount (`/`, preferring `/sys/fs/cgroup`), otherwise
-        // select the most specific cgroup2 mount covering `self_cg`. Never fall
-        // back blindly to an unrelated mount.
-        let mount = mounts
+        // Collect all mounts covering `self_cg`, preferring full root mount
+        // (`/`, `/sys/fs/cgroup` first), then most-specific covering mount.
+        let mut candidates: Vec<&Cgroup2Mount> = mounts
             .iter()
-            .filter(|m| m.mount_root == "/")
-            .min_by_key(|m| m.mount_point != Path::new("/sys/fs/cgroup"))
-            .or_else(|| {
-                mounts
-                    .iter()
-                    .filter(|m| mount_covers_cgroup(&m.mount_root, &self_cg))
-                    .max_by_key(|m| m.mount_root.len())
-            })
-            .ok_or_else(|| {
-                InitError::NoScope(format!(
-                    "no cgroup v2 mount in /proc/self/mountinfo covers caller cgroup {self_cg:?}"
-                ))
-            })?;
-        let rel = if mount.mount_root == "/" {
-            self_cg.trim_start_matches('/')
-        } else {
-            let mr = mount.mount_root.trim_end_matches('/');
-            self_cg
-                .strip_prefix(mr)
-                .unwrap_or("")
-                .trim_start_matches('/')
-        };
-        if rel.is_empty() {
-            Ok(mount.mount_point.join("afdesk"))
-        } else {
-            let self_dir = mount.mount_point.join(rel);
-            Ok(self_dir
-                .parent()
-                .unwrap_or(&mount.mount_point)
-                .join("afdesk"))
+            .filter(|m| mount_covers_cgroup(&m.mount_root, &self_cg))
+            .collect();
+        if candidates.is_empty() {
+            return Err(InitError::NoScope(format!(
+                "no cgroup v2 mount in /proc/self/mountinfo covers caller cgroup {self_cg:?}"
+            )));
         }
+        candidates.sort_by_key(|m| {
+            if m.mount_root == "/" {
+                (
+                    0u8,
+                    usize::from(m.mount_point != Path::new("/sys/fs/cgroup")),
+                    0usize,
+                )
+            } else {
+                (1u8, 0usize, usize::MAX - m.mount_root.len())
+            }
+        });
+
+        let mut saw_no_parent = false;
+        for mount in candidates {
+            let rel = if mount.mount_root == "/" {
+                self_cg.trim_start_matches('/')
+            } else {
+                let mr = mount.mount_root.trim_end_matches('/');
+                self_cg
+                    .strip_prefix(mr)
+                    .unwrap_or("")
+                    .trim_start_matches('/')
+            };
+            if rel.is_empty() {
+                saw_no_parent = true;
+                continue;
+            }
+            let self_dir = mount.mount_point.join(rel);
+            if !verify_self_dir(mount, &self_dir) {
+                continue;
+            }
+            if let Some(parent) = self_dir.parent() {
+                return Ok(parent.join("afdesk"));
+            }
+            saw_no_parent = true;
+        }
+        if saw_no_parent {
+            return Err(InitError::NoScope(format!(
+                "caller cgroup {self_cg:?} is at a cgroup v2 mount root with no visible parent; pass --root explicitly"
+            )));
+        }
+        Err(InitError::NoScope(format!(
+            "no verified cgroup v2 mount in /proc/self/mountinfo matches caller cgroup {self_cg:?}"
+        )))
+    }
+
+    fn default_root_from_live_proc() -> Result<PathBuf, InitError> {
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| InitError::NoScope(format!("cannot read /proc/self/mountinfo: {e}")))?;
+        let self_cg = fs::read_to_string("/proc/self/cgroup")
+            .map_err(|e| InitError::NoScope(format!("cannot read /proc/self/cgroup: {e}")))?;
+        select_default_root(&mountinfo, &self_cg, |mount, self_dir| {
+            let Ok(fd) = open_dir_nofollow(self_dir) else {
+                return false;
+            };
+            is_cgroup2_fd(&fd).unwrap_or(false)
+                && fd_mount_id(&fd).is_ok_and(|id| id == mount.mount_id)
+        })
     }
 
     fn read_at(dir: &OwnedFd, name: &CStr) -> io::Result<String> {
@@ -719,19 +927,42 @@ mod linux {
         Ok(pids)
     }
 
+    /// Return `Ok(true)` if `dir` has `populated 0` OR if `dir` itself is
+    /// confirmed removed (`is_dir_gone`). Returns `Ok(false)` when `populated 1`.
+    /// NEVER treats a missing `cgroup.events` on a still-existing directory
+    /// (such as the cgroup2 hierarchy root) as empty.
+    fn check_empty_or_gone(dir: &OwnedFd) -> io::Result<bool> {
+        match populated_at(dir) {
+            Ok(false) => Ok(true),
+            Ok(true) => Ok(false),
+            Err(e) if is_cgroup_removed_err(&e) => {
+                if is_dir_gone(dir)? {
+                    Ok(true)
+                } else {
+                    Err(e)
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Write `1` to `cgroup.kill`. If `cgroup.kill` returns `ENOENT`/`ENODEV`,
-    /// never assume empty: confirm via `populated_at(dir)` (`populated 0`, or
-    /// `cgroup.events` also removed with `ENOENT`/`ENODEV`). Returns `Ok(true)`
-    /// if confirmed already empty/removed, `Ok(false)` if kill was written.
+    /// never assume empty: confirm `dir` itself is gone or `populated 0`.
+    /// Returns `Ok(true)` if confirmed already empty/removed, `Ok(false)` if
+    /// kill was written.
     fn write_kill_or_confirm_empty(dir: &OwnedFd) -> io::Result<bool> {
         match write_at(dir, c"cgroup.kill", b"1") {
             Ok(()) => Ok(false),
-            Err(e) if is_cgroup_removed_err(&e) => match populated_at(dir) {
-                Ok(false) => Ok(true),
-                Err(e2) if is_cgroup_removed_err(&e2) => Ok(true),
-                Ok(true) => Err(e),
-                Err(e2) => Err(e2),
-            },
+            Err(e) if is_cgroup_removed_err(&e) => {
+                if is_dir_gone(dir)? {
+                    return Ok(true);
+                }
+                match check_empty_or_gone(dir) {
+                    Ok(true) => Ok(true),
+                    Ok(false) => Err(e),
+                    Err(e2) => Err(e2),
+                }
+            }
             Err(e) => Err(e),
         }
     }
@@ -739,12 +970,9 @@ mod linux {
     fn kill_dirfd(dir: &OwnedFd, deadline: Instant) -> io::Result<bool> {
         // First confirm current populated state; if already empty or deleted,
         // return true immediately. If the deadline has already expired while
-        // still populated, do not issue a kill past the deadline.
-        match populated_at(dir) {
-            Ok(false) => return Ok(true),
-            Err(e) if is_cgroup_removed_err(&e) => return Ok(true),
-            Err(e) => return Err(e),
-            Ok(true) => {}
+        // still populated, skip issuing a kill past the deadline.
+        if check_empty_or_gone(dir)? {
+            return Ok(true);
         }
 
         let start = Instant::now();
@@ -760,11 +988,8 @@ mod linux {
 
         let mut retried = false;
         loop {
-            match populated_at(dir) {
-                Ok(false) => return Ok(true),
-                Err(e) if is_cgroup_removed_err(&e) => return Ok(true),
-                Err(e) => return Err(e),
-                Ok(true) => {}
+            if check_empty_or_gone(dir)? {
+                return Ok(true);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -775,11 +1000,8 @@ mod linux {
                 if write_kill_or_confirm_empty(dir)? {
                     return Ok(true);
                 }
-                match populated_at(dir) {
-                    Ok(false) => return Ok(true),
-                    Err(e) if is_cgroup_removed_err(&e) => return Ok(true),
-                    Err(e) => return Err(e),
-                    Ok(true) => {}
+                if check_empty_or_gone(dir)? {
+                    return Ok(true);
                 }
             }
             let next_wakeup = if !retried {
@@ -795,6 +1017,20 @@ mod linux {
         }
     }
 
+    fn same_dir_entry_ids(
+        parent: &OwnedFd,
+        name: &str,
+        st_dev: u64,
+        st_ino: u64,
+    ) -> io::Result<Option<bool>> {
+        let current = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(errno) if is_removed_errno(errno) => return Ok(None),
+            Err(errno) => return Err(errno.into()),
+        };
+        Ok(Some(current.st_dev == st_dev && current.st_ino == st_ino))
+    }
+
     /// Check whether `parent/name` still refers to the same inode as `dir`.
     /// Returns `Ok(None)` when `parent/name` is already gone (`ENOENT`/`ENODEV`),
     /// `Ok(Some(true))` when it matches, and `Ok(Some(false))` when a different
@@ -805,14 +1041,7 @@ mod linux {
             Err(errno) if is_removed_errno(errno) => return Ok(None),
             Err(errno) => return Err(errno.into()),
         };
-        let current = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(st) => st,
-            Err(errno) if is_removed_errno(errno) => return Ok(None),
-            Err(errno) => return Err(errno.into()),
-        };
-        Ok(Some(
-            current.st_dev == mine.st_dev && current.st_ino == mine.st_ino,
-        ))
+        same_dir_entry_ids(parent, name, mine.st_dev, mine.st_ino)
     }
 
     fn list_child_dirs(dir: &OwnedFd) -> io::Result<Vec<String>> {
@@ -848,8 +1077,12 @@ mod linux {
         Ok(names)
     }
 
-    fn write_scope_json(state: &Path, cfg: &ScopeJson) -> io::Result<()> {
-        let state_fd = ensure_state_dir_nofollow(state)?;
+    fn write_scope_json(
+        state: &Path,
+        cfg: &ScopeJson,
+        on_published: impl FnOnce(),
+    ) -> io::Result<()> {
+        let state_fd = ensure_state_dir(state)?;
         let mut bytes =
             serde_json::to_vec(cfg).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         bytes.push(b'\n');
@@ -870,23 +1103,51 @@ mod linux {
             }
         };
 
+        let mut published = false;
         let res = (|| -> io::Result<()> {
             let mut file = File::from(tmp_fd);
             file.write_all(&bytes)?;
             file.sync_all()?;
             renameat(&state_fd, tmp_name.as_str(), &state_fd, "scope.json")?;
+            published = true;
+            on_published();
             fsync(&state_fd)?;
             Ok(())
         })();
-        if res.is_err() {
+        if !published && res.is_err() {
             let _ = unlinkat(&state_fd, tmp_name.as_str(), AtFlags::empty());
         }
         res
     }
 
+    fn check_cgroup_type_valid(
+        dir: &OwnedFd,
+        level: &str,
+        root_path: &Path,
+    ) -> Result<(), InitError> {
+        match read_at(dir, c"cgroup.type") {
+            Ok(ty) => {
+                let trimmed = ty.trim();
+                if trimmed == "domain invalid" || trimmed == "threaded" {
+                    return Err(InitError::NoScope(format!(
+                        "{level} cgroup.type under {} is {trimmed:?} (cannot host domain processes)",
+                        root_path.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(InitError::NoScope(format!(
+                "{level} cgroup.type is not readable under {}: {e}",
+                root_path.display()
+            ))),
+        }
+    }
+
     /// Probe Grade A controls at 2 levels (`<root>/.afdesk-init-probe-.../leaf`)
     /// so delegated roots whose own top-level `cgroup.kill`/`cgroup.freeze` are
-    /// root-owned work (#10/#17), while `cgroup.max.depth=1` is rejected.
+    /// root-owned work (#10/#17), while `cgroup.max.depth=1` and `domain invalid`
+    /// subtrees are rejected. Propagates probe cleanup errors if the probe passed.
     fn probe_cgroup2_controls(root_fd: &OwnedFd, root_path: &Path) -> Result<(), InitError> {
         let probe_name = format!(
             ".afdesk-init-probe-{}-{}",
@@ -916,7 +1177,9 @@ mod linux {
                 ))
             })?;
 
-            // Scope level (level 1): cgroup.kill, cgroup.freeze, cgroup.events.
+            // Scope level (level 1): cgroup.type, cgroup.kill, cgroup.freeze, cgroup.events.
+            check_cgroup_type_valid(&probe_fd, "scope", root_path)?;
+
             openat(
                 &probe_fd,
                 c"cgroup.kill",
@@ -966,7 +1229,7 @@ mod linux {
             })?;
 
             // Leaf level (level 2): verify `run-<id>/<leaf>` depth is allowed
-            // and leaf controls are accessible.
+            // and leaf controls are accessible and domain-valid.
             mkdirat(&probe_fd, c"leaf", Mode::from_raw_mode(0o755)).map_err(|errno| {
                 let e: io::Error = errno.into();
                 InitError::NoScope(format!(
@@ -983,6 +1246,7 @@ mod linux {
                             root_path.display()
                         ))
                     })?;
+                check_cgroup_type_valid(&leaf_fd, "leaf", root_path)?;
                 openat(
                     &leaf_fd,
                     c"cgroup.procs",
@@ -1023,12 +1287,32 @@ mod linux {
                 })?;
                 Ok(())
             })();
-            let _ = unlinkat(&probe_fd, c"leaf", AtFlags::REMOVEDIR);
-            leaf_result
+            let leaf_cleanup = match unlinkat(&probe_fd, c"leaf", AtFlags::REMOVEDIR) {
+                Ok(()) => Ok(()),
+                Err(errno) if is_removed_errno(errno) => Ok(()),
+                Err(errno) => Err(io::Error::from(errno)),
+            };
+            leaf_result?;
+            leaf_cleanup.map_err(|e| {
+                InitError::NoScope(format!(
+                    "failed to remove probe leaf under {}: {e}",
+                    root_path.display()
+                ))
+            })
         })();
 
-        let _ = unlinkat(root_fd, probe_name.as_str(), AtFlags::REMOVEDIR);
-        probe_result
+        let probe_cleanup = match unlinkat(root_fd, probe_name.as_str(), AtFlags::REMOVEDIR) {
+            Ok(()) => Ok(()),
+            Err(errno) if is_removed_errno(errno) => Ok(()),
+            Err(errno) => Err(io::Error::from(errno)),
+        };
+        probe_result?;
+        probe_cleanup.map_err(|e| {
+            InitError::NoScope(format!(
+                "failed to remove probe directory under {}: {e}",
+                root_path.display()
+            ))
+        })
     }
 
     fn check_proc_locks_readable(path: &Path) -> Result<(), InitError> {
@@ -1041,13 +1325,19 @@ mod linux {
     }
 
     fn check_landlock_ruleset() -> Result<(), InitError> {
-        use ::landlock::{ABI, AccessFs, Ruleset, RulesetAttr as _};
+        use ::landlock::{ABI, AccessFs, CompatLevel, Compatible as _, Ruleset, RulesetAttr as _};
         let created = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
             .handle_access(AccessFs::from_write(ABI::V3))
             .map_err(|e| InitError::NoScope(format!("landlock ruleset configuration failed: {e}")))?
             .create()
             .map_err(|e| InitError::NoScope(format!("landlock ruleset creation failed: {e}")))?;
-        drop(created);
+        let fd: Option<OwnedFd> = created.into();
+        if fd.is_none() {
+            return Err(InitError::NoScope(
+                "landlock kernel returned no ruleset fd".to_owned(),
+            ));
+        }
         Ok(())
     }
 
@@ -1096,29 +1386,13 @@ mod linux {
                 validate_root_path(path)?;
                 path.to_path_buf()
             }
-            None => {
-                let mountinfo = fs::read_to_string("/proc/self/mountinfo").map_err(|e| {
-                    InitError::NoScope(format!("cannot read /proc/self/mountinfo: {e}"))
-                })?;
-                let self_cg = fs::read_to_string("/proc/self/cgroup").map_err(|e| {
-                    InitError::NoScope(format!("cannot read /proc/self/cgroup: {e}"))
-                })?;
-                default_root_from_proc(&mountinfo, &self_cg)?
-            }
+            None => default_root_from_live_proc()?,
         };
 
         // Run cheap non-mutating Grade A checks before creating any cgroup dirs.
         check_grade_a_non_mutating(proc_locks_path, backend, test_ruleset)?;
 
-        let (dir, mut created) = ensure_cgroup2_dir(&target)?;
-        // Derive the stored absolute path directly from the opened fd via
-        // /proc/self/fd/<N> to prevent any path-swap TOCTOU (ledger #140).
-        let canonical = fd_kernel_path(&dir).map_err(|e| {
-            InitError::NoScope(format!(
-                "cannot resolve opened cgroup2 fd for {}: {e}",
-                target.display()
-            ))
-        })?;
+        let (dir, canonical, mnt_id, mut created) = ensure_cgroup2_dir(&target)?;
         probe_cgroup2_controls(&dir, &canonical)?;
 
         let cfg = ScopeJson {
@@ -1128,12 +1402,14 @@ mod linux {
             state_root: None,
             path_env: None,
         };
-        write_scope_json(state, &cfg).map_err(InitError::Io)?;
-        created.disarm();
+        // Disarm rollback the instant `renameat` publishes `scope.json` so a
+        // subsequent `fsync(&state_fd)` failure never removes the published root.
+        write_scope_json(state, &cfg, || created.disarm()).map_err(InitError::Io)?;
 
         Ok(Root {
             dir,
             path: canonical,
+            mnt_id,
             grade: GRADE_A.to_owned(),
         })
     }
@@ -1226,47 +1502,56 @@ mod linux {
             else {
                 return Ok(None);
             };
-            let root_fd = open_existing_cgroup2_dir(&cfg.root)?;
-            let actual_path = fd_kernel_path(&root_fd).unwrap_or(cfg.root);
+            let (root_fd, actual_path, mnt_id) = open_verified_cgroup2_root(&cfg.root)?;
             Ok(Some(Root {
                 dir: root_fd,
                 path: actual_path,
+                mnt_id,
                 grade: cfg.grade,
             }))
         }
 
         /// Open a run's pinned scope from `<run_dir>/scope.json`, recreating
-        /// the cgroup2 root directory if it vanished after a reboot and
-        /// re-probing Grade A controls (CONTRACTS.md §4.2, called by `af scope exec`).
+        /// the cgroup2 root directory if it vanished after a reboot, and ALWAYS
+        /// re-verifying Grade A prerequisites and controls (CONTRACTS.md §4.2,
+        /// called by `af scope exec`).
         pub fn ensure_from_run(run_dir: &Path) -> Result<Option<Root>, InitError> {
-            let Some(cfg) =
-                read_scope_json_validated(run_dir, false, true).map_err(InitError::Io)?
+            let Some(cfg) = read_scope_json_validated(run_dir, false, true).map_err(|e| {
+                if e.kind() == io::ErrorKind::Unsupported {
+                    InitError::NoScope(e.to_string())
+                } else {
+                    InitError::Io(e)
+                }
+            })?
             else {
                 return Ok(None);
             };
-            match open_existing_cgroup2_dir(&cfg.root) {
-                Ok(fd) => {
-                    let actual_path = fd_kernel_path(&fd).unwrap_or(cfg.root);
+            check_grade_a_non_mutating(Path::new("/proc/locks"), crate::probe(), true)?;
+            match open_verified_cgroup2_root(&cfg.root) {
+                Ok((fd, actual_path, mnt_id)) => {
+                    probe_cgroup2_controls(&fd, &actual_path)?;
                     Ok(Some(Root {
                         dir: fd,
                         path: actual_path,
+                        mnt_id,
                         grade: cfg.grade,
                     }))
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    check_grade_a_non_mutating(Path::new("/proc/locks"), crate::probe(), true)?;
-                    let (fd, mut created) = ensure_cgroup2_dir(&cfg.root)?;
-                    let actual_path = fd_kernel_path(&fd).map_err(|err| {
-                        InitError::NoScope(format!(
-                            "cannot resolve recreated cgroup2 root {}: {err}",
-                            cfg.root.display()
-                        ))
-                    })?;
+                    let (fd, actual_path, mnt_id, mut created) = ensure_cgroup2_dir(&cfg.root)?;
+                    if actual_path != cfg.root {
+                        return Err(InitError::NoScope(format!(
+                            "recreated cgroup2 root {} resolved to unexpected path {}",
+                            cfg.root.display(),
+                            actual_path.display()
+                        )));
+                    }
                     probe_cgroup2_controls(&fd, &actual_path)?;
                     created.disarm();
                     Ok(Some(Root {
                         dir: fd,
                         path: actual_path,
+                        mnt_id,
                         grade: cfg.grade,
                     }))
                 }
@@ -1300,6 +1585,7 @@ mod linux {
             Ok(Root {
                 dir: self.dir.try_clone()?,
                 path: self.path.clone(),
+                mnt_id: self.mnt_id,
                 grade: self.grade.clone(),
             })
         }
@@ -1313,15 +1599,12 @@ mod linux {
                 Err(errno) => return Err(errno.into()),
             }
             let dir = openat(&self.dir, name.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty())?;
-            if !is_cgroup2_fd(&dir)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "scope is not on cgroup v2",
-                ));
-            }
+            verify_child_cgroup2(self.mnt_id, &self.path, &name, &dir)?;
             Ok(Scope {
                 dir,
                 parent: self.dir.try_clone()?,
+                path: self.path.join(&name),
+                mnt_id: self.mnt_id,
                 name,
                 run: run.to_owned(),
             })
@@ -1336,15 +1619,12 @@ mod linux {
                 Err(errno) if is_removed_errno(errno) => return Ok(None),
                 Err(errno) => return Err(errno.into()),
             };
-            if !is_cgroup2_fd(&dir)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "scope is not on cgroup v2",
-                ));
-            }
+            verify_child_cgroup2(self.mnt_id, &self.path, &name, &dir)?;
             Ok(Some(Scope {
                 dir,
                 parent: self.dir.try_clone()?,
+                path: self.path.join(&name),
+                mnt_id: self.mnt_id,
                 name,
                 run: run.to_owned(),
             }))
@@ -1373,12 +1653,7 @@ mod linux {
                 DIR_NOFOLLOW_FLAGS,
                 Mode::empty(),
             )?;
-            if !is_cgroup2_fd(&dir)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "start scope is not on cgroup v2",
-                ));
-            }
+            verify_child_cgroup2(self.mnt_id, &self.path, &prefix, &dir)?;
             Ok(Leaf {
                 dir,
                 parent: self.dir.try_clone()?,
@@ -1399,12 +1674,7 @@ mod linux {
                 Err(errno) if is_removed_errno(errno) => return Ok(None),
                 Err(errno) => return Err(errno.into()),
             };
-            if !is_cgroup2_fd(&dir)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "start scope is not on cgroup v2",
-                ));
-            }
+            verify_child_cgroup2(self.mnt_id, &self.path, &prefix, &dir)?;
             Ok(Some(Leaf {
                 dir,
                 parent: self.dir.try_clone()?,
@@ -1438,6 +1708,8 @@ mod linux {
             Ok(Scope {
                 dir: self.dir.try_clone()?,
                 parent: self.parent.try_clone()?,
+                path: self.path.clone(),
+                mnt_id: self.mnt_id,
                 name: self.name.clone(),
                 run: self.run.clone(),
             })
@@ -1451,12 +1723,7 @@ mod linux {
                 Err(errno) => return Err(errno.into()),
             }
             let dir = openat(&self.dir, name, DIR_NOFOLLOW_FLAGS, Mode::empty())?;
-            if !is_cgroup2_fd(&dir)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "leaf is not on cgroup v2",
-                ));
-            }
+            verify_child_cgroup2(self.mnt_id, &self.path, name, &dir)?;
             Ok(Leaf {
                 dir,
                 parent: self.dir.try_clone()?,
@@ -1472,12 +1739,7 @@ mod linux {
                 Err(errno) if is_removed_errno(errno) => return Ok(None),
                 Err(errno) => return Err(errno.into()),
             };
-            if !is_cgroup2_fd(&dir)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "leaf is not on cgroup v2",
-                ));
-            }
+            verify_child_cgroup2(self.mnt_id, &self.path, name, &dir)?;
             Ok(Some(Leaf {
                 dir,
                 parent: self.dir.try_clone()?,
@@ -1492,11 +1754,10 @@ mod linux {
             for name in names {
                 match openat(&self.dir, name.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty()) {
                     Ok(dir) => {
-                        if !is_cgroup2_fd(&dir)? {
-                            return Err(io::Error::new(
-                                io::ErrorKind::Unsupported,
-                                "leaf is not on cgroup v2",
-                            ));
+                        match verify_child_cgroup2(self.mnt_id, &self.path, &name, &dir) {
+                            Ok(()) => {}
+                            Err(e) if is_cgroup_removed_err(&e) => continue,
+                            Err(e) => return Err(e),
                         }
                         out.push(Leaf {
                             dir,
@@ -1572,19 +1833,28 @@ mod linux {
 
         /// Confirm `populated() == false`, remove empty leaves first (keeping
         /// any returning `EBUSY`), verify inode identity against `self.dir`,
-        /// then `rmdir` this scope. Returns `true` if removed or already gone.
+        /// then `rmdir` this scope. Returns `true` if removed or already gone,
+        /// `false` if populated, busy, or replaced by a different inode.
+        /// Callers managing run lifecycle serialize create vs remove under the
+        /// run lock / ownership boundary.
         pub fn remove(&self) -> io::Result<bool> {
             match self.populated() {
                 Ok(true) => return Ok(false),
                 Ok(false) => {}
-                Err(e) if is_cgroup_removed_err(&e) => return Ok(true),
+                Err(e) if is_cgroup_removed_err(&e) => {
+                    if is_dir_gone(&self.dir)? {
+                        return Ok(true);
+                    }
+                    return Err(e);
+                }
                 Err(e) => return Err(e),
             }
             for leaf in self.leaves()? {
                 let _ = leaf.remove()?;
             }
             match same_dir_entry(&self.parent, &self.name, &self.dir)? {
-                None | Some(false) => return Ok(true),
+                None => return Ok(true),
+                Some(false) => return Ok(false),
                 Some(true) => {}
             }
             match unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR) {
@@ -1641,15 +1911,24 @@ mod linux {
             kill_dirfd(&self.dir, deadline)
         }
 
+        /// Confirm `populated() == false` and inode identity before `rmdir`.
+        /// Returns `false` if populated, busy, or replaced by a different inode.
+        /// Lifecycle callers serialize create vs remove under the run lock.
         pub fn remove(&self) -> io::Result<bool> {
             match populated_at(&self.dir) {
                 Ok(true) => return Ok(false),
                 Ok(false) => {}
-                Err(e) if is_cgroup_removed_err(&e) => return Ok(true),
+                Err(e) if is_cgroup_removed_err(&e) => {
+                    if is_dir_gone(&self.dir)? {
+                        return Ok(true);
+                    }
+                    return Err(e);
+                }
                 Err(e) => return Err(e),
             }
             match same_dir_entry(&self.parent, &self.name, &self.dir)? {
-                None | Some(false) => return Ok(true),
+                None => return Ok(true),
+                Some(false) => return Ok(false),
                 Some(true) => {}
             }
             match unlinkat(&self.parent, self.name.as_str(), AtFlags::REMOVEDIR) {
@@ -1685,17 +1964,13 @@ mod linux {
         mountinfo: &str,
     ) -> Option<String> {
         let mounts = parse_mountinfo(mountinfo);
-        let chosen = if let Some(id) = mount_id {
-            mounts.iter().find(|m| m.mount_id == id)
-        } else {
-            None
-        }
-        .or_else(|| {
-            mounts
+        let chosen = match mount_id {
+            Some(id) => mounts.iter().find(|m| m.mount_id == id)?,
+            None => mounts
                 .iter()
                 .filter(|m| root_path == m.mount_point || root_path.starts_with(&m.mount_point))
-                .max_by_key(|m| m.mount_point.as_os_str().len())
-        })?;
+                .max_by_key(|m| m.mount_point.as_os_str().len())?,
+        };
         root_cgroup_rel_for_mount(root_path, chosen)
     }
 
@@ -1740,10 +2015,15 @@ mod linux {
     /// `root`, resolving `root` via its opened fd (`/proc/self/fd` + `mnt_id`).
     pub fn self_scope_rel(root: &Root) -> io::Result<Option<String>> {
         let fd_path = fd_kernel_path(&root.dir)?;
-        let mnt_id = fd_mount_id(&root.dir).ok();
+        let mnt_id = fd_mount_id(&root.dir)?;
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
         let proc_cg = fs::read_to_string("/proc/self/cgroup")?;
-        Ok(relative_under_root(&fd_path, mnt_id, &mountinfo, &proc_cg))
+        Ok(relative_under_root(
+            &fd_path,
+            Some(mnt_id),
+            &mountinfo,
+            &proc_cg,
+        ))
     }
 
     /// Return `(run, leaf)` if the calling process's `/proc/self/cgroup` is inside
@@ -1760,27 +2040,51 @@ mod linux {
         fn mountinfo_and_default_root_parsing() {
             let mi = "35 29 0:30 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:8 - cgroup2 cgroup2 rw,nsdelegate\n";
             assert_eq!(
-                default_root_from_proc(mi, "0::/user.slice/user-501.slice/session-4.scope")
-                    .unwrap(),
+                select_default_root(
+                    mi,
+                    "0::/user.slice/user-501.slice/session-4.scope",
+                    |_, _| true,
+                )
+                .unwrap(),
                 PathBuf::from("/sys/fs/cgroup/user.slice/user-501.slice/afdesk")
             );
-            assert_eq!(
-                default_root_from_proc(mi, "0::/").unwrap(),
-                PathBuf::from("/sys/fs/cgroup/afdesk")
-            );
-            assert!(
-                default_root_from_proc("35 29 0:1 / /proc rw - proc proc rw\n", "0::/").is_err()
-            );
+            // Caller at mount root (rel.is_empty()) has no visible parent -> NoScope.
+            assert!(matches!(
+                select_default_root(mi, "0::/", |_, _| true),
+                Err(InitError::NoScope(_))
+            ));
+            assert!(matches!(
+                select_default_root("35 29 0:1 / /proc rw - proc proc rw\n", "0::/a", |_, _| {
+                    true
+                }),
+                Err(InitError::NoScope(_))
+            ));
             // Unrelated bind mount must NOT be chosen as fallback.
             let sub_only = "40 29 0:30 /other /mnt/other-cg rw - cgroup2 cgroup2 rw\n";
             assert!(
-                default_root_from_proc(sub_only, "0::/user.slice/session-1.scope").is_err(),
+                select_default_root(sub_only, "0::/user.slice/session-1.scope", |_, _| true)
+                    .is_err(),
                 "unrelated cgroup2 mount must be refused"
             );
-            // Matching sub-mount works.
+            // Caller at sub-mount root (rel.is_empty()) -> NoScope.
+            assert!(matches!(
+                select_default_root(sub_only, "0::/other", |_, _| true),
+                Err(InitError::NoScope(_))
+            ));
+            // Matching sub-mount with visible parent works.
             assert_eq!(
-                default_root_from_proc(sub_only, "0::/other/work/shell").unwrap(),
+                select_default_root(sub_only, "0::/other/work/shell", |_, _| true).unwrap(),
                 PathBuf::from("/mnt/other-cg/work/afdesk")
+            );
+            // Mount verifier rejecting mismatched mnt_id refuses mount.
+            assert!(matches!(
+                select_default_root(sub_only, "0::/other/work/shell", |_, _| false),
+                Err(InitError::NoScope(_))
+            ));
+            // When mount_id is Some(missing_id), root_cgroup_rel_from must NOT fall back to path match.
+            assert_eq!(
+                root_cgroup_rel_from(Path::new("/sys/fs/cgroup/afdesk"), Some(9999), mi),
+                None
             );
         }
 
@@ -1906,8 +2210,23 @@ mod linux {
                 state_root: None,
                 path_env: None,
             };
-            assert!(write_scope_json(&link_state, &cfg).is_err());
+            assert!(write_scope_json(&link_state, &cfg, || {}).is_err());
             assert!(!real_state.join("scope.json").exists());
+
+            // Ancestral symlink (e.g. /home -> /var/home) succeeds while
+            // enforcing O_NOFOLLOW on newly created sub-components.
+            let real_home = tmp.join("real-home");
+            fs::create_dir_all(&real_home).unwrap();
+            let home_link = tmp.join("home-link");
+            std::os::unix::fs::symlink(&real_home, &home_link).unwrap();
+            let nested_state = home_link.join("nested").join("state");
+            let mut disarmed = false;
+            write_scope_json(&nested_state, &cfg, || disarmed = true).unwrap();
+            assert!(disarmed);
+            let read_back = read_scope_json_validated(&nested_state, false, false)
+                .unwrap()
+                .expect("scope.json readable through ancestral symlink");
+            assert_eq!(read_back, cfg);
 
             let _ = fs::remove_dir_all(&tmp);
         }
@@ -1980,6 +2299,70 @@ mod linux {
             let res_exp = kill_dirfd(&fd, expired);
             assert!(!res_exp.unwrap());
 
+            // Existing directory missing cgroup.events must NEVER return Ok(true).
+            let no_events = tmp.join("no-events");
+            fs::create_dir_all(&no_events).unwrap();
+            let no_events_fd = open_dir_nofollow(&no_events).unwrap();
+            assert!(!is_dir_gone(&no_events_fd).unwrap());
+            assert!(
+                check_empty_or_gone(&no_events_fd).is_err(),
+                "existing dir missing cgroup.events must error, never Ok(true)"
+            );
+            assert!(
+                kill_dirfd(&no_events_fd, Instant::now() + Duration::from_secs(1)).is_err(),
+                "kill_dirfd on existing dir missing cgroup.events must error"
+            );
+
+            // A real directory literally named "... (deleted)" is NOT treated as deleted.
+            let lit_del = tmp.join("keep (deleted)");
+            fs::create_dir_all(&lit_del).unwrap();
+            let lit_fd = open_dir_nofollow(&lit_del).unwrap();
+            assert!(!is_dir_gone(&lit_fd).unwrap());
+            assert_eq!(fd_kernel_path(&lit_fd).unwrap(), lit_del);
+
+            // An actually unlinked directory IS detected as gone.
+            let gone_dir = tmp.join("to-remove");
+            fs::create_dir_all(&gone_dir).unwrap();
+            let gone_fd = open_dir_nofollow(&gone_dir).unwrap();
+            fs::remove_dir(&gone_dir).unwrap();
+            assert!(is_dir_gone(&gone_fd).unwrap());
+            assert!(check_empty_or_gone(&gone_fd).unwrap());
+
+            // Non-grade-A scope.json maps to InitError::NoScope in ensure_from_run.
+            let run_bad_grade = tmp.join("run-grade-b");
+            fs::create_dir_all(&run_bad_grade).unwrap();
+            fs::write(
+                run_bad_grade.join("scope.json"),
+                format!(
+                    r#"{{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"B","state_root":"{}"}}"#,
+                    tmp.display()
+                ),
+            )
+            .unwrap();
+            assert!(matches!(
+                Root::ensure_from_run(&run_bad_grade),
+                Err(InitError::NoScope(_))
+            ));
+
+            // Leaf::remove returns Ok(false) when inode was replaced at parent/name.
+            let parent_dir2 = tmp.join("replace-parent-2");
+            let leaf_dir2 = parent_dir2.join("leaf-b");
+            fs::create_dir_all(&leaf_dir2).unwrap();
+            fs::write(leaf_dir2.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
+            let leaf_handle2 = Leaf {
+                dir: open_dir_nofollow(&leaf_dir2).unwrap(),
+                parent: open_dir_nofollow(&parent_dir2).unwrap(),
+                name: "leaf-b".to_owned(),
+            };
+            let moved = parent_dir2.join("leaf-b-old");
+            fs::rename(&leaf_dir2, &moved).unwrap();
+            fs::create_dir(&leaf_dir2).unwrap();
+            assert!(
+                !leaf_handle2.remove().unwrap(),
+                "remove() must return Ok(false) when name now points to a different inode"
+            );
+            assert!(leaf_dir2.is_dir(), "new directory must NOT be removed");
+
             let _ = fs::remove_dir_all(&tmp);
         }
     }
@@ -2036,7 +2419,14 @@ mod stub {
         }
 
         pub fn ensure_from_run(run_dir: &Path) -> Result<Option<Root>, InitError> {
-            match read_scope_json_validated(run_dir, false, true).map_err(InitError::Io)? {
+            let res = read_scope_json_validated(run_dir, false, true).map_err(|e| {
+                if e.kind() == io::ErrorKind::Unsupported {
+                    InitError::NoScope(e.to_string())
+                } else {
+                    InitError::Io(e)
+                }
+            })?;
+            match res {
                 None => Ok(None),
                 Some(_) => Err(InitError::NoScope(
                     "cgroups v2 are only supported on Linux".to_owned(),
@@ -2195,3 +2585,86 @@ mod stub {
 pub use linux::{Leaf, Root, Scope, join_self_hint, self_leaf, self_scope_rel};
 #[cfg(not(target_os = "linux"))]
 pub use stub::{Leaf, Root, Scope, join_self_hint, self_leaf, self_scope_rel};
+
+#[cfg(test)]
+mod common_tests {
+    use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn read_scope_json_allows_ancestral_symlink_and_rejects_bad_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "af-k1-common-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let real_parent = tmp.join("real-parent");
+        let state = real_parent.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let sym_parent = tmp.join("sym-parent");
+        std::os::unix::fs::symlink(&real_parent, &sym_parent).unwrap();
+        let via_sym = sym_parent.join("state");
+
+        // Missing scope.json -> Ok(None).
+        assert_eq!(read_scope_json(&via_sym).unwrap(), None);
+
+        // Valid scope.json read through symlinked ancestor -> Ok(Some).
+        let json =
+            r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"A","state_root":"/tmp/state"}"#;
+        fs::write(state.join("scope.json"), json).unwrap();
+        let cfg = read_scope_json_validated(&via_sym, false, true)
+            .unwrap()
+            .expect("valid scope.json");
+        assert_eq!(cfg.root, PathBuf::from("/sys/fs/cgroup/afdesk"));
+        assert_eq!(cfg.grade, GRADE_A);
+
+        // Symlinked final state directory itself is rejected (ELOOP).
+        let sym_state = tmp.join("sym-state");
+        std::os::unix::fs::symlink(&state, &sym_state).unwrap();
+        assert!(read_scope_json_validated(&sym_state, false, false).is_err());
+
+        // Unsupported grade -> ErrorKind::Unsupported.
+        fs::write(
+            state.join("scope.json"),
+            r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"B","state_root":"/tmp/state"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            read_scope_json_validated(&via_sym, false, true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_stub_validates_scope_json_and_maps_no_scope() {
+        let tmp = std::env::temp_dir().join(format!(
+            "af-k1-stub-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        assert!(Root::from_template(&tmp).unwrap().is_none());
+        fs::write(tmp.join("scope.json"), "{broken").unwrap();
+        assert!(Root::from_template(&tmp).is_err());
+        fs::write(
+            tmp.join("scope.json"),
+            r#"{"schema":1,"root":"/sys/fs/cgroup/afdesk","grade":"B","state_root":"/tmp/state"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Root::ensure_from_run(&tmp),
+            Err(InitError::NoScope(_))
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

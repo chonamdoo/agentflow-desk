@@ -258,15 +258,79 @@ def test_scope_init_refuses_unusable_cgroup_root_with_exit_78(af_bin: Path, tmp_
         assert res.stderr.splitlines()[0].startswith("af: no_scope:")
         assert not (state_root / "scope.json").exists()
     finally:
-        try:
-            shallow.rmdir()
-        except OSError:
-            pass
+        # Must succeed cleanly without masking leftover probe directories.
+        shallow.rmdir()
+
+
+def test_scope_init_rolls_back_created_dirs_on_probe_failure(af_bin: Path, tmp_path: Path):
+    parent = _writable_cgroup_parent()
+    base = parent / f"afdesk-rollback-base-{os.getpid()}"
+    base.mkdir()
+    nested_mid = base / "mid"
+    nested_root = nested_mid / "root"
+    state_root = tmp_path / "state"
+    try:
+        # Allow creating mid/root (depth 2 under base) + scope probe (depth 3),
+        # but block leaf probe (depth 4) so ensure_cgroup2_dir creates mid+root
+        # and probe_cgroup2_controls fails -> both mid and root must roll back!
+        (base / "cgroup.max.depth").write_text("3\n", "utf-8")
+        res = _run_scope(
+            af_bin,
+            ["init", "--root", str(nested_root)],
+            state_root=state_root,
+            cwd=tmp_path,
+        )
+        assert res.returncode == 78, f"expected 78, got {res.returncode}: {res.stderr}"
+        assert res.stderr.splitlines()[0].startswith("af: no_scope:")
+        assert not nested_root.exists(), "created root must be rolled back on probe failure"
+        assert not nested_mid.exists(), "created intermediate dir must be rolled back on probe failure"
+        assert not (state_root / "scope.json").exists()
+    finally:
+        # Fails loudly if rollback or probe cleanup left anything behind.
+        base.rmdir()
+
+
+def test_scope_init_allows_ancestral_symlink_state_root(af_bin: Path, tmp_path: Path):
+    parent = _writable_cgroup_parent()
+    cg_root = parent / f"afdesk-anc-sym-{os.getpid()}"
+    real_home = tmp_path / "real-home"
+    real_home.mkdir()
+    home_link = tmp_path / "home-link"
+    home_link.symlink_to(real_home)
+    state_root = home_link / "nested" / "state"
+    try:
+        res = _run_scope(
+            af_bin,
+            ["init", "--root", str(cg_root)],
+            state_root=state_root,
+            cwd=tmp_path,
+        )
+        assert res.returncode == 0, f"expected 0 through ancestral symlink: {res.stderr}"
+        assert (real_home / "nested" / "state" / "scope.json").is_file()
+    finally:
+        cg_root.rmdir()
+
+
+def test_scope_init_io_error_exits_1_and_rolls_back(af_bin: Path, tmp_path: Path):
+    parent = _writable_cgroup_parent()
+    cg_root = parent / f"afdesk-io-err-{os.getpid()}"
+    # A regular file where state_root directory is expected triggers an I/O error (exit 1).
+    not_a_dir = tmp_path / "state-is-file"
+    not_a_dir.write_text("not a directory", "utf-8")
+    res = _run_scope(
+        af_bin,
+        ["init", "--root", str(cg_root)],
+        state_root=not_a_dir,
+        cwd=tmp_path,
+    )
+    assert res.returncode == 1, f"expected 1 on I/O error, got {res.returncode}: {res.stderr}"
+    assert res.stderr.splitlines()[0].startswith("af: scope init:")
+    assert not cg_root.exists(), "created cgroup root must roll back when scope.json write fails"
 
 
 def test_scope_init_rejects_bad_args_with_exit_2(af_bin: Path, tmp_path: Path):
     state_root = tmp_path / "state"
-    for bad in (["init", "--bogus"], ["init", "--root"]):
+    for bad in (["init", "--bogus"], ["init", "--root"], ["init", "--root", "--bogus"]):
         res = _run_scope(af_bin, bad, state_root=state_root, cwd=tmp_path)
         assert res.returncode == 2, f"args={bad} rc={res.returncode} stderr={res.stderr}"
         assert "installation could not be" not in res.stderr

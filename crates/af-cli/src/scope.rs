@@ -27,7 +27,7 @@ pub fn parse(args: &[&str]) -> Option<ScopeCommand> {
         match rest[i] {
             "--root" => {
                 let val = *rest.get(i + 1)?;
-                if val.is_empty() || root.is_some() {
+                if val.is_empty() || val.starts_with("--") || root.is_some() {
                     return None;
                 }
                 root = Some(PathBuf::from(val));
@@ -93,6 +93,7 @@ mod tests {
             &["exec"][..],
             &["init", "--root"][..],
             &["init", "--root", ""][..],
+            &["init", "--root", "--bogus"][..],
             &["init", "--root", "/a", "--root", "/b"][..],
             &["init", "--unknown"][..],
         ] {

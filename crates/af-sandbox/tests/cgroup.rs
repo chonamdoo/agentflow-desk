@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -34,6 +35,24 @@ impl ChildGuard {
 
     fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
         self.0.take().expect("child already waited").wait()
+    }
+
+    fn wait_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let child = self.0.as_mut().expect("child already waited");
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(status) = child.try_wait()? {
+                self.0 = None;
+                return Ok(Some(status));
+            }
+            if Instant::now() >= deadline {
+                return Ok(None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -205,7 +224,7 @@ fn ensure_delegated_and_run(test_name: &str, f: impl FnOnce(&TestEnv)) {
     }
 
     let exe = std::env::current_exe().expect("current_exe");
-    let output = Command::new("systemd-run")
+    let mut child = Command::new("systemd-run")
         .args([
             "--user",
             "--scope",
@@ -215,19 +234,52 @@ fn ensure_delegated_and_run(test_name: &str, f: impl FnOnce(&TestEnv)) {
         ])
         .arg(&exe)
         .args(["--exact", test_name, "--nocapture"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .unwrap_or_else(|e| {
             panic!(
                 "caller is not root or inside a delegated cgroup ({:?}), and systemd-run --user failed: {e}",
                 self_cgroup_rel()
             )
         });
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut out_pipe = child.stdout.take().expect("piped stdout");
+    let mut err_pipe = child.stderr.take().expect("piped stderr");
+    let out_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = err_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("try_wait systemd-run") {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let out = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
+            let err = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
+            panic!(
+                "delegated systemd-run of {test_name} timed out after 30s:\nstdout:\n{out}\nstderr:\n{err}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stdout_bytes = out_reader.join().unwrap_or_default();
+    let stderr_bytes = err_reader.join().unwrap_or_default();
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     assert!(
-        output.status.success() && stdout.contains("1 passed"),
+        status.success() && stdout.contains("1 passed"),
         "delegated run of {test_name} did not execute and pass 1 test (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
-        output.status.code(),
+        status.code(),
     );
 }
 
@@ -540,7 +592,13 @@ fn kill_empties() {
             .kill(Instant::now() + Duration::from_secs(5))
             .expect("kill");
         assert!(emptied, "kill() must return true");
-        let _ = child.wait();
+        let reaped = child
+            .wait_timeout(Duration::from_secs(5))
+            .expect("wait_timeout after kill");
+        assert!(
+            reaped.is_some(),
+            "killed child must exit promptly (avoid hang on regression)"
+        );
         assert!(!scope.populated().expect("populated after kill"));
         assert!(leaf.members().expect("members after kill").is_empty());
         assert!(scope.remove().expect("remove"));
