@@ -120,7 +120,18 @@ fn kit_checks(layout: &Layout, record: &KitRecord, out: &mut Vec<Check>) {
             ));
         }
         let binary = std::fs::canonicalize(record.binary_path()).ok();
-        for link in record.links() {
+        let mut links = record.links();
+        if record.has_capability("afdesk/1") {
+            let leader_afx = layout.leader.join(".agent-flow/bin/afx");
+            if !links.contains(&leader_afx) {
+                links.push(leader_afx);
+            }
+            let kit_afx = layout.common.join("agent-flow/kit/bin/afx");
+            if !links.contains(&kit_afx) {
+                links.push(kit_afx);
+            }
+        }
+        for link in links {
             let subject = link
                 .strip_prefix(&layout.leader)
                 .map_or_else(|_| link.display().to_string(), |p| p.display().to_string());
@@ -1078,18 +1089,45 @@ pub fn run(refresh: bool) -> Outcome {
     Ok((line(&body), code))
 }
 
-fn attach_scope_fields(body: &mut Value, leader: &Path, common: &Path, cwd: &Path, mut req_pending: Vec<Value>) {
+fn attach_scope_fields(
+    body: &mut Value,
+    leader: &Path,
+    common: &Path,
+    cwd: &Path,
+    mut req_pending: Vec<Value>,
+) {
     let scope = crate::scope::doctor_scope_json(leader, common, cwd);
     let self_info = crate::scope::doctor_self_json();
-    req_pending.extend(crate::scope::pending_cleanup_entries(leader, common));
+    let mut seen_runs = std::collections::BTreeSet::new();
+    for entry in crate::board::pending_run_cleanups_ro(leader, common) {
+        if let Some(r) = entry["run"].as_str() {
+            seen_runs.insert(r.to_owned());
+        }
+        req_pending.push(entry);
+    }
+    for entry in crate::scope::pending_cleanup_entries(leader, common) {
+        if entry["run"].as_str().is_some_and(|r| seen_runs.contains(r)) {
+            continue;
+        }
+        req_pending.push(entry);
+    }
     let pending = Value::Array(req_pending);
+    let recovery = json!({"timer": crate::control::systemd_user_timer_available()});
+    let limits = json!([
+        "no_outside_call",
+        "run_without_scope_template",
+        "grade_c_d",
+        "managed_task",
+    ]);
     if let Some(doc) = body
         .as_object_mut()
         .and_then(|obj| obj.get_mut("doctor"))
         .and_then(Value::as_object_mut)
     {
         doc.insert("scope".to_owned(), scope);
+        doc.insert("recovery".to_owned(), recovery);
         doc.insert("self".to_owned(), self_info);
+        doc.insert("limits".to_owned(), limits);
         doc.insert("pending_cleanup".to_owned(), pending);
     }
 }

@@ -39,9 +39,8 @@ pub use profile::{
 pub use protect::{Conflict, launchable_checked};
 pub use supervise::{
     KILL_GRACE, LeafAdmission, LeafCleanupStatus, LeafPostCleanup, Limits, Outcome,
-    PostCleanupReason, StdioMode, interrupt_handlers, interrupted, run_admitted_in_leaf,
-    spawn_detached,
-    spawn_with_pdeathsig, still_running,
+    PostCleanupReason, StdioMode, current_user_login_shell, interrupt_handlers, interrupted,
+    run_admitted_in_leaf, spawn_detached, spawn_with_pdeathsig, still_running,
 };
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13.
@@ -577,24 +576,12 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "test-seams"))]
     #[test]
     fn seam_disable_parser_validates_known_devices() {
-        assert_eq!(parse_disable_spec(None, "landlock").unwrap(), false);
-        assert_eq!(parse_disable_spec(Some("   "), "landlock").unwrap(), false);
-        assert_eq!(
-            parse_disable_spec(Some("start_scope_unique"), "start_scope_unique").unwrap(),
-            true
-        );
-        assert_eq!(
-            parse_disable_spec(Some("landlock"), "landlock").unwrap(),
-            true
-        );
-        assert_eq!(
-            parse_disable_spec(Some("guard, landlock"), "landlock").unwrap(),
-            true
-        );
-        assert_eq!(
-            parse_disable_spec(Some("guard"), "landlock").unwrap(),
-            false
-        );
+        assert!(!parse_disable_spec(None, "landlock").unwrap());
+        assert!(!parse_disable_spec(Some("   "), "landlock").unwrap());
+        assert!(parse_disable_spec(Some("start_scope_unique"), "start_scope_unique").unwrap());
+        assert!(parse_disable_spec(Some("landlock"), "landlock").unwrap());
+        assert!(parse_disable_spec(Some("guard, landlock"), "landlock").unwrap());
+        assert!(!parse_disable_spec(Some("guard"), "landlock").unwrap());
         assert!(parse_disable_spec(Some("bogus_device"), "landlock").is_err());
         assert!(parse_disable_spec(Some("landlock,,guard"), "landlock").is_err());
         assert!(parse_disable_spec(Some(",landlock"), "landlock").is_err());

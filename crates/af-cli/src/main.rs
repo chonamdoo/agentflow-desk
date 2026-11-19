@@ -28,6 +28,7 @@
 #![forbid(unsafe_code)]
 
 mod abort_request;
+mod board;
 mod claim;
 mod compose;
 mod conformance;
@@ -55,6 +56,7 @@ mod picker;
 mod plan;
 mod principal;
 mod project;
+mod publish;
 mod recorder;
 mod render_cmd;
 mod review;
@@ -76,6 +78,7 @@ mod stopgate;
 mod store;
 mod summary;
 mod test_first;
+mod tools;
 mod verify;
 mod watch;
 
@@ -138,7 +141,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 40] = [
+const KNOWN: [&str; 43] = [
     "abort",
     "boundary",
     "cancel",
@@ -178,13 +181,16 @@ const KNOWN: [&str; 40] = [
     "work",
     "worktree",
     "help",
+    "publish",
+    "reconcile",
+    "tools",
     "--version",
 ];
 
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 10] = [
+const SELF_HANDLED: [&str; 12] = [
     "--version",
     "install",
     "uninstall",
@@ -195,6 +201,8 @@ const SELF_HANDLED: [&str; 10] = [
     "scope",
     "work",
     "abort",
+    "reconcile",
+    "tools",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -242,6 +250,9 @@ enum Command {
     Install(Vec<String>),
     Uninstall(Vec<String>),
     Status(lifecycle::StatusOpts),
+    Publish(publish::PublishOpts),
+    Tools(tools::ToolsCommand),
+    Reconcile(Vec<String>),
     Schema(&'static str),
     PlanSubmit(plan::PlanOpts),
     Render(render_cmd::RenderOpts),
@@ -363,6 +374,9 @@ fn parse(args: &[String]) -> Option<Command> {
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
         ["uninstall", ..] => Some(Command::Uninstall(args[1..].to_vec())),
         ["status", rest @ ..] => lifecycle::parse_status(rest).map(Command::Status),
+        ["publish", rest @ ..] => publish::parse(rest).map(Command::Publish),
+        ["tools", rest @ ..] => tools::parse_tools(rest).map(Command::Tools),
+        ["reconcile", ..] => Some(Command::Reconcile(args[1..].to_vec())),
         ["spec", rest @ ..] => recorder::parse_spec(rest).map(Command::Recorder),
         ["policy", rest @ ..] => recorder::parse_policy(rest).map(Command::Recorder),
         ["decision", rest @ ..] => recorder::parse_decision(rest).map(Command::Recorder),
@@ -701,6 +715,7 @@ fn run(command: &Command) -> Outcome {
             | Command::Gc(true)
             | Command::Stack(_)
             | Command::Skill(_)
+            | Command::Publish(_)
     ) {
         control::sweep_current_repo();
     }
@@ -739,7 +754,10 @@ fn run(command: &Command) -> Outcome {
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
         Command::Uninstall(args) => uninstall(args),
-        Command::Status(sel) if sel.board => control::status_board_cmd(sel),
+        Command::Status(sel) if sel.board => board::status_board_cmd(sel),
+        Command::Publish(opts) => publish::run(opts),
+        Command::Tools(cmd) => tools::run(cmd),
+        Command::Reconcile(args) => control::reconcile_cmd(args),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))
@@ -812,8 +830,15 @@ fn main() -> ExitCode {
         }
     }
     if relayable(&args) {
+        // Legacy `af status` (without `--board`) stays on the baseline relay/RECOVERY path (#87)
+        // so old kits without `afdesk/1` can still report legacy status; all other relay verbs
+        // (including `status --board`, `continue`, `start`, `publish`) require `afdesk/1` (§14).
+        let is_legacy_status =
+            args.first().is_some_and(|a| a == "status") && !args.iter().any(|a| a == "--board");
+        let required_cap =
+            (!is_legacy_status && !seams::disabled("relay_capability")).then_some("afdesk/1");
         let relay = match std::env::current_dir() {
-            Ok(cwd) => af_install::relay(&cwd),
+            Ok(cwd) => af_install::relay_with_cap(&cwd, required_cap),
             Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
         };
         let (word, why) = match relay {
@@ -829,6 +854,23 @@ fn main() -> ExitCode {
                     path.display()
                 );
                 return ExitCode::from(1);
+            }
+            af_install::Relay::KitTooOld {
+                required,
+                installed,
+            } => {
+                if args[0] == "hook" {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "af hook: kit_too_old: installed kit lacks capability {required:?} (has {installed:?}); no judgement made"
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af: kit_too_old: installed kit lacks required capability {required:?} (installed: {installed:?}) — run `af install` to upgrade"
+                );
+                return ExitCode::from(78);
             }
             af_install::Relay::NotFound(why) => ("found", why),
             af_install::Relay::Unverified(why) => ("verified", why),

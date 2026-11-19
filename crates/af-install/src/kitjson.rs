@@ -124,6 +124,21 @@ impl KitRecord {
     pub fn generation(&self) -> u64 {
         self.value["generation"].as_u64().expect("validated")
     }
+    /// Capabilities advertised in `kit.capabilities` (CONTRACTS.md §14).
+    pub fn capabilities(&self) -> Vec<&str> {
+        self.value
+            .get("kit")
+            .and_then(|k| k.get("capabilities"))
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// True when `kit.capabilities` contains `cap` (CONTRACTS.md §14).
+    pub fn has_capability(&self, cap: &str) -> bool {
+        self.capabilities().contains(&cap)
+    }
+
     pub fn version(&self) -> &str {
         self.value["kit"]["version"].as_str().expect("validated")
     }

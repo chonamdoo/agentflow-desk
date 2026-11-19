@@ -2174,42 +2174,7 @@ fn resolve_default_work_argv(
     pinned_state: Option<&Path>,
     provider: &str,
 ) -> Result<Vec<String>, (String, u8)> {
-    let state = match pinned_state {
-        Some(p) => p.to_path_buf(),
-        None => {
-            let env = af_install::state_root::Env::from_process();
-            af_install::state_root::state_root(&env)
-                .map_err(|e| (format!("no_scope: cannot resolve state root: {e}"), 78))?
-        }
-    };
-    let tools_path = state.join("tools.lock.json");
-    let raw = fs::read_to_string(&tools_path).map_err(|_| {
-        (
-            "no_tools: tools.lock.json is missing; run `af tools resolve` first".to_owned(),
-            78,
-        )
-    })?;
-    let val: Value = serde_json::from_str(&raw).map_err(|e| {
-        (
-            format!("no_tools: invalid tools.lock.json ({e}); run `af tools resolve`"),
-            78,
-        )
-    })?;
-    let provider_path = val
-        .get("providers")
-        .and_then(|p| p.get(provider))
-        .and_then(|c| c.get("path"))
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            (
-                format!(
-                    "no_tools: provider {provider:?} is not configured in tools.lock.json; run `af tools resolve`"
-                ),
-                78,
-            )
-        })?;
-    Ok(vec![provider_path.to_owned()])
+    crate::tools::resolve_work_provider(pinned_state, provider)
 }
 
 struct GatedRequest<'a> {

@@ -104,6 +104,11 @@ pub enum Relay {
     /// installed binary called directly (same fd checks, never the inode
     /// alone).
     Unverified(String),
+    /// Installed kit verified but lacks required capability (CONTRACTS.md §14 -> exit 78).
+    KitTooOld {
+        required: String,
+        installed: Vec<String>,
+    },
 }
 
 /// The installed binary runs from a place other than its recorded path
@@ -144,6 +149,12 @@ fn stale_warning(record: &KitRecord) -> Option<String> {
 }
 
 pub fn relay(cwd: &Path) -> Relay {
+    relay_with_cap(cwd, None)
+}
+
+/// Resolve relay target like [`relay`], additionally enforcing `required_cap`
+/// against `kit.json`'s `kit.capabilities` (CONTRACTS.md §14).
+pub fn relay_with_cap(cwd: &Path, required_cap: Option<&str>) -> Relay {
     match af_git::task::journal::managed_cwd(cwd) {
         Ok(Some(_)) => return Relay::Unverified("managed task data cannot supply a controller installation; use the registered controller workspace".into()),
         Err(_) => return Relay::Unverified("managed task registration cannot be verified; use the controller workspace for status or recovery".into()),
@@ -185,7 +196,21 @@ pub fn relay(cwd: &Path) -> Relay {
                 return Relay::Unverified(status::moved(&from));
             }
             match launcher::verify_binary(&record) {
-                Ok(file) => Relay::Exec(file, record.binary_path(), stale_warning(&record)),
+                Ok(file) => {
+                    if let Some(cap) = required_cap
+                        && !record.has_capability(cap)
+                    {
+                        return Relay::KitTooOld {
+                            required: cap.to_owned(),
+                            installed: record
+                                .capabilities()
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect(),
+                        };
+                    }
+                    Relay::Exec(file, record.binary_path(), stale_warning(&record))
+                }
                 Err(why) => Relay::Unverified(why),
             }
         }

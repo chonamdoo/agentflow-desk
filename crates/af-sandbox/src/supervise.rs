@@ -667,6 +667,26 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
+/// Return the current user's login shell from `getpwuid(getuid())` (CONTRACTS.md §14).
+pub fn current_user_login_shell() -> Option<String> {
+    // SAFETY: `getuid()` is always safe. `getpwuid()` returns either NULL or a pointer to a
+    // static passwd struct whose `pw_shell` field is a NUL-terminated C string (or NULL).
+    // We copy the bytes immediately into an owned String before returning.
+    unsafe {
+        let uid = libc::getuid();
+        let pw = libc::getpwuid(uid);
+        if pw.is_null() {
+            return None;
+        }
+        let shell_ptr = (*pw).pw_shell;
+        if shell_ptr.is_null() {
+            return None;
+        }
+        let shell = std::ffi::CStr::from_ptr(shell_ptr).to_str().ok()?.trim();
+        (!shell.is_empty()).then(|| shell.to_owned())
+    }
+}
+
 /// Whether an interrupt arrived since the handlers were installed.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)

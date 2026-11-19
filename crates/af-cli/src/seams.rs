@@ -84,7 +84,7 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "start_scope",
     "start_scope_unique",
     "origin_single_run",
-    "start_scope_unique",
+    "relay_capability",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -499,7 +499,7 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 40);
-        assert_eq!(devices.len(), 27);
+        assert_eq!(devices.len(), 28);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(devices.contains("origin_single_run"));

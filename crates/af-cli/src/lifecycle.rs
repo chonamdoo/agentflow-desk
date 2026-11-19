@@ -3229,7 +3229,10 @@ pub fn abort_cmd_with_opts(
             let durable = crate::scope::publish_abort_intent(
                 &w.common,
                 &run,
-                match cause { Some("hold") => af_core::record::AbortCause::Hold, _ => af_core::record::AbortCause::User },
+                match cause {
+                    Some("hold") => af_core::record::AbortCause::Hold,
+                    _ => af_core::record::AbortCause::User,
+                },
             )
             .map_err(map_intent_err)?;
             if !durable {
@@ -3253,9 +3256,15 @@ pub fn abort_cmd_with_opts(
     let mut pending: Vec<String> = Vec::new();
     let intent_published = !crate::seams::disabled("intent");
     if intent_published {
-        let durable =
-            crate::scope::publish_abort_intent(&w.common, &run, match cause { Some("hold") => af_core::record::AbortCause::Hold, _ => af_core::record::AbortCause::User })
-                .map_err(map_intent_err)?;
+        let durable = crate::scope::publish_abort_intent(
+            &w.common,
+            &run,
+            match cause {
+                Some("hold") => af_core::record::AbortCause::Hold,
+                _ => af_core::record::AbortCause::User,
+            },
+        )
+        .map_err(map_intent_err)?;
         if !durable {
             pending.push("intent_durability".to_owned());
         }
@@ -3284,7 +3293,9 @@ pub fn abort_cmd_with_opts(
         None => crate::managed::abort_stop(&run),
     }
     let lock_wait = match deadline {
-        Some(d) => d.saturating_duration_since(std::time::Instant::now()).min(std::time::Duration::from_secs(5)),
+        Some(d) => d
+            .saturating_duration_since(std::time::Instant::now())
+            .min(std::time::Duration::from_secs(5)),
         None => std::time::Duration::from_secs(5),
     };
     let lock = match dir.lock_timeout(lock_wait) {

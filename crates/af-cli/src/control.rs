@@ -118,7 +118,17 @@ pub struct PrOpened {
     pub run: String,
     pub sha: String,
     pub url: String,
+    #[serde(default)]
     pub number: u64,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PrMerged {
+    pub run: String,
+    pub sha: String,
+    #[serde(default)]
+    pub observed: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +137,7 @@ pub enum ControlPayload {
     StartRequested(StartRequested),
     StartCancelled(StartCancelled),
     PrOpened(PrOpened),
+    PrMerged(PrMerged),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +158,7 @@ pub struct ControlState {
     pub request_order: Vec<String>,
     pub cancelled_by_id: BTreeMap<String, StartCancelled>,
     pub prs_by_run: BTreeMap<String, PrOpened>,
+    pub merged_prs_by_run: BTreeMap<String, PrMerged>,
 }
 
 impl ControlState {
@@ -409,6 +421,23 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                 }
                 state.prs_by_run.insert(p.run.clone(), p.clone());
                 ControlPayload::PrOpened(p)
+            }
+            "pr.merged" => {
+                let p: PrMerged = serde_json::from_value(payload_val.clone())
+                    .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if !crate::is_uuidv7(&p.run) {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid pr.merged run {:?}",
+                        p.run
+                    )));
+                }
+                if p.sha.is_empty() {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: empty pr.merged sha"
+                    )));
+                }
+                state.merged_prs_by_run.insert(p.run.clone(), p.clone());
+                ControlPayload::PrMerged(p)
             }
             other => {
                 return Err(ControlError::Corrupt(format!(
@@ -1540,30 +1569,6 @@ fn self_under_root_checked(root_path: &Path) -> Result<bool, String> {
     }))
 }
 
-/// True when the current process is inside a `worker-*` or `task-*` leaf under a `run-*` or
-/// `role-*` scope (CONTRACTS.md §5.3(1): worker/task leaves are never `human`).
-#[cfg(target_os = "linux")]
-pub fn self_in_worker_or_task_leaf() -> bool {
-    let Ok(cg) = self_cgroup_v2_path() else {
-        return true;
-    };
-    let segs: Vec<&str> = cg.split('/').filter(|s| !s.is_empty()).collect();
-    for pair in segs.windows(2) {
-        let (parent, child) = (pair[0], pair[1]);
-        if (parent.starts_with("run-") || parent.starts_with("role-"))
-            && (child.starts_with("worker-") || child.starts_with("task-"))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn self_in_worker_or_task_leaf() -> bool {
-    false
-}
-
 /// Checked caller scope classification (CONTRACTS.md §5.3(1), #125 B2, #124 #2):
 /// - `Ok(true)`: confirmed inside a `run-*`, `role-*`, or `start-*` cgroup.
 /// - `Ok(false)`: confirmed outside all active scopes.
@@ -1955,13 +1960,12 @@ fn request_guard_is_valid_inner(common: &Path, require_pid_file: bool) -> bool {
     let Ok(Some((dir_fd, lock_file))) = open_guard_lock_file_ro(common) else {
         return false;
     };
-    match lock_file.try_lock() {
-        Ok(()) => false,
-        Err(std::fs::TryLockError::WouldBlock) => {
-            inspect_guard_holder(&dir_fd, &lock_file, require_pid_file) == GuardHolderState::Valid
-        }
-        Err(_) => false,
+    // Strictly read-only (CONTRACTS.md §3.7, §6.6): inspect `/proc/locks` FLOCK holder
+    // without ever calling `flock()` / `try_lock()`.
+    if lock_file_flock_holder_pid(&lock_file).is_none() {
+        return false;
     }
+    inspect_guard_holder(&dir_fd, &lock_file, require_pid_file) == GuardHolderState::Valid
 }
 
 /// Ensure a valid single-instance detached request guard is running within `deadline`
@@ -2357,96 +2361,452 @@ pub fn pending_request_cleanups(common: &Path) -> Result<Vec<Value>, ControlErro
     Ok(out)
 }
 
-/// Minimal read-only `af status --board` stub required by K7's acceptance suite.
-/// Full board/card/PR/scope projection belongs to K20 (`board.rs`).
-pub fn status_board_cmd(opts: &crate::lifecycle::StatusOpts) -> Result<(String, u8), (String, u8)> {
-    let cwd = crate::cwd()?;
-    let common = af_git::common_dir(&cwd)
-        .map_err(|_| ("status --board: not inside a git repository".to_owned(), 2))?;
-    let ctl_state = match read(&common) {
-        Ok(s) => s.unwrap_or_default(),
-        Err(e) => return Err((format!("status --board: {e}"), 1)),
-    };
+/// Strictly read-only, FIFO/symlink-safe bounded file reader (CONTRACTS.md §3.7, §6.6).
+pub fn read_regular_file_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let fd = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let st = fstat(&fd).map_err(io::Error::from)?;
+    if (st.st_mode & 0o170000) != 0o100000 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut file = File::from(fd);
+    let mut buf = Vec::new();
+    Read::by_ref(&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "file exceeds maximum allowed size",
+        ));
+    }
+    Ok(buf)
+}
 
-    let mut runs = Vec::new();
-    let runs_dir = common.join("agent-flow").join("runs");
-    if let Ok(entries) = fs::read_dir(&runs_dir) {
+/// Strictly read-only `/proc/locks` `FLOCK` holder PID for an already-opened regular lock file.
+/// Never calls `flock()` or `try_lock()`.
+#[cfg(target_os = "linux")]
+pub fn lock_file_flock_holder_pid(file: &File) -> Option<u32> {
+    let st = fstat(file).ok()?;
+    if (st.st_mode & 0o170000) != 0o100000 {
+        return None;
+    }
+    let dev = st.st_dev;
+    let major = rustix::fs::major(dev);
+    let minor = rustix::fs::minor(dev);
+    let ino = st.st_ino;
+    flock_holder_pid(major, minor, ino)
+}
+
+/// Non-Linux fallback for [`lock_file_flock_holder_pid`].
+#[cfg(not(target_os = "linux"))]
+pub fn lock_file_flock_holder_pid(_file: &File) -> Option<u32> {
+    None
+}
+
+/// True when `pid` is alive and NOT stopped (`T`/`t`) or zombie/dead (`Z`/`X`/`x`),
+/// matching optional `start_time` and `boot_id` (CONTRACTS.md §6.6).
+#[cfg(target_os = "linux")]
+pub fn pid_is_alive_not_stopped(pid: u32, start_time: Option<u64>, boot_id: Option<&str>) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if let Some(bid) = boot_id
+        && !bid.is_empty()
+    {
+        let cur = current_boot_id();
+        if !cur.is_empty() && cur != bid {
+            return false;
+        }
+    }
+    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return false;
+    };
+    let Some(close) = stat.rfind(')') else {
+        return false;
+    };
+    let state = stat[close + 1..].trim_start().as_bytes().first().copied();
+    if matches!(state, None | Some(b'T' | b't' | b'Z' | b'X' | b'x')) {
+        return false;
+    }
+    if let Some(expected_st) = start_time
+        && expected_st > 0
+        && af_sandbox::supervise::start_time_of(pid) != Some(expected_st)
+    {
+        return false;
+    }
+    true
+}
+
+/// Non-Linux fallback for [`pid_is_alive_not_stopped`].
+#[cfg(not(target_os = "linux"))]
+pub fn pid_is_alive_not_stopped(
+    _pid: u32,
+    _start_time: Option<u64>,
+    _boot_id: Option<&str>,
+) -> bool {
+    false
+}
+
+/// Strictly read-only inspection of a lock file (`ledger.lock`) and its `.owner` sidecar
+/// for `af status --board` (CONTRACTS.md §3.7). Never calls `flock()` / `try_lock()`,
+/// never follows symlinks, never blocks on FIFOs, and cross-checks `.owner` against the
+/// actual `/proc/locks` `FLOCK` holder PID, `start_time`, and `boot_id`.
+pub fn read_lock_status_ro(lock_path: &Path) -> Value {
+    let Some(parent) = lock_path.parent() else {
+        return json!({"held": false});
+    };
+    let Some(name) = lock_path.file_name().and_then(|n| n.to_str()) else {
+        return json!({"held": false});
+    };
+    let Ok(dir_fd) = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return json!({"held": false});
+    };
+    let Ok(fd) = openat(
+        &dir_fd,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return json!({"held": false});
+    };
+    let file = File::from(fd);
+    let Some(holder_pid) = lock_file_flock_holder_pid(&file) else {
+        return json!({"held": false});
+    };
+    let owner_name = format!("{name}.owner");
+    let owner = read_owner_in_dir(&dir_fd, &owner_name);
+    let boot = current_boot_id();
+    let live_st = af_sandbox::supervise::start_time_of(holder_pid);
+    if let Some(o) = owner
+        && o.pid == holder_pid
+        && (boot.is_empty() || o.boot_id == boot)
+        && (o.start_time == 0 || live_st == Some(o.start_time))
+    {
+        let age_s = if o.since_boottime_ns > 0 {
+            boottime_ns().saturating_sub(o.since_boottime_ns) / 1_000_000_000
+        } else {
+            0
+        };
+        return json!({
+            "held": true,
+            "pid": o.pid,
+            "verb": o.verb,
+            "age_s": age_s,
+        });
+    }
+    json!({
+        "held": true,
+        "pid": holder_pid,
+    })
+}
+
+/// True if a valid run-level recovery guard currently holds `<run_dir>/guard.lock`
+/// (CONTRACTS.md §6.6; strictly read-only, never calls `try_lock()`, FIFO/symlink-safe).
+#[derive(Deserialize)]
+struct RunGuardPidMeta {
+    pid: u32,
+    #[serde(default)]
+    start_time: u64,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[serde(default)]
+    since_boottime_ns: u64,
+    #[serde(default)]
+    boot_id: String,
+}
+
+pub fn run_guard_is_valid(run_dir: &Path) -> bool {
+    let Ok(dir_fd) = rustix::fs::open(
+        run_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(fd) = openat(
+        &dir_fd,
+        "guard.lock",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let file = File::from(fd);
+    let Some(holder_pid) = lock_file_flock_holder_pid(&file) else {
+        return false;
+    };
+    let pid_path = run_dir.join("guard.pid");
+    let Ok(bytes) = read_regular_file_limited(&pid_path, MAX_OWNER_BYTES) else {
+        return false;
+    };
+    let Ok(meta) = serde_json::from_slice::<RunGuardPidMeta>(&bytes) else {
+        return false;
+    };
+    if meta.pid != holder_pid {
+        return false;
+    }
+    let boot = (!meta.boot_id.is_empty()).then_some(meta.boot_id.as_str());
+    let st = (meta.start_time > 0).then_some(meta.start_time);
+    if !pid_is_alive_not_stopped(meta.pid, st, boot) {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    if !crate::seams::disabled("guard_validity") {
+        let now = boottime_ns();
+        let age = now.saturating_sub(meta.since_boottime_ns);
+        if meta.since_boottime_ns > 0 && age >= GUARD_MAX_AGE_NS {
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(target_os = "linux")]
+fn run_systemctl_bounded(args: &[&str], timeout: Duration) -> Option<i32> {
+    let mut child = std::process::Command::new("systemctl")
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let dl = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code(),
+            Ok(None) => {
+                if Instant::now() >= dl {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+/// True if `systemd --user` is actively running and reachable (exit code `0` ONLY, bounded 2s
+/// timeout; CONTRACTS.md §3.10, §6.6).
+pub fn systemd_user_timer_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        run_systemctl_bounded(&["--user", "is-system-running"], Duration::from_secs(2)) == Some(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// True if `<run_dir>/timer.unit` is a regular file and `systemctl --user is-active` reports
+/// exit code `0` within 2s (CONTRACTS.md §6.6; FIFO/symlink-safe).
+pub fn timer_unit_is_active(run_dir: &Path) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Ok(bytes) = read_regular_file_limited(&run_dir.join("timer.unit"), 4096) else {
+            return false;
+        };
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return false;
+        };
+        let unit = text.trim();
+        if unit.is_empty() || unit.starts_with('-') || unit.bytes().any(|b| b == 10 || b == 0) {
+            return false;
+        }
+        run_systemctl_bounded(
+            &["--user", "is-active", "--quiet", unit],
+            Duration::from_secs(2),
+        ) == Some(0)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = run_dir;
+        false
+    }
+}
+
+/// `self: {exe, sha256, version}` of the actual executing handler binary (CONTRACTS.md §3.7, §3.10, §14).
+pub fn self_info_json() -> Value {
+    let exe_resolved = af_install::self_exe_resolved()
+        .or_else(|_| std::env::current_exe())
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let sha256 = af_install::self_exe()
+        .ok()
+        .and_then(|p| fs::read(p).ok())
+        .map(|bytes| sha256_hex(&bytes))
+        .unwrap_or_default();
+    json!({
+        "exe": exe_resolved,
+        "sha256": sha256,
+        "version": crate::VERSION,
+    })
+}
+
+/// `af reconcile [--run <id> | --all] [--timeout <s>] [--end-workers] [--rearm]`
+/// (never relays; works even with no kit or baseline kit per CONTRACTS.md §3.6, §6.3, §14).
+pub fn reconcile_cmd(args: &[String]) -> Result<(String, u8), (String, u8)> {
+    let mut target_run: Option<String> = None;
+    let mut all = false;
+    let mut timeout_s: u64 = 30;
+    let mut end_workers = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--all" => all = true,
+            "--end-workers" => end_workers = true,
+            "--rearm" => {}
+            "--run" => {
+                i += 1;
+                let Some(id) = args.get(i) else {
+                    return Err(("invalid_args: --run requires a run id".to_owned(), 2));
+                };
+                if target_run.is_some() || !crate::is_uuidv7(id) {
+                    return Err((format!("invalid_args: invalid --run {id:?}"), 2));
+                }
+                target_run = Some(id.clone());
+            }
+            "--timeout" => {
+                i += 1;
+                let Some(v) = args.get(i).and_then(|s| s.parse::<u64>().ok()) else {
+                    return Err(("invalid_args: --timeout requires seconds".to_owned(), 2));
+                };
+                timeout_s = v;
+            }
+            other => {
+                return Err((format!("invalid_args: unknown reconcile flag {other:?}"), 2));
+            }
+        }
+        i += 1;
+    }
+    if target_run.is_some() && all {
+        return Err((
+            "invalid_args: --run and --all cannot be combined".to_owned(),
+            2,
+        ));
+    }
+
+    let w = crate::lifecycle::here()?;
+    let dl = deadline_from_secs(timeout_s);
+
+    // Control ledger corruption must NEVER be silently treated as converged.
+    let ctl = read(&w.common).map_err(|e| (format!("reconcile: control ledger error: {e}"), 1))?;
+
+    let runs_dir = w.common.join("agent-flow").join("runs");
+    if let Some(ref rid) = target_run {
+        let run_exists = fs::symlink_metadata(runs_dir.join(rid)).is_ok()
+            || ctl
+                .as_ref()
+                .is_some_and(|c| c.request_for_run(rid).is_some());
+        if !run_exists {
+            return Err((format!("no such run: {rid}"), 2));
+        }
+    }
+
+    // 1. Sweep tombstoned pre-genesis requests.
+    sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
+
+    // 2. Reconcile target run(s) honestly using K3's run reconciliation engine.
+    let mut run_ids = Vec::new();
+    if let Some(ref rid) = target_run {
+        if fs::symlink_metadata(runs_dir.join(rid)).is_ok() {
+            run_ids.push(rid.clone());
+        }
+    } else if let Ok(entries) = fs::read_dir(&runs_dir) {
         let mut names: Vec<String> = entries
             .flatten()
             .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|n| crate::runsel::is_uuidv7(n))
             .collect();
         names.sort();
-        for run in names {
-            if let Some(ref only) = opts.select.run
-                && only != &run
-            {
+        run_ids = names;
+    }
+
+    for rid in &run_ids {
+        let run_dir = runs_dir.join(rid);
+        let desired = run_desired(&w.common, rid);
+        if desired == "aborted" {
+            let _ = crate::scope::reconcile_aborted_run_outcome(&w.leader, &w.common, rid, dl);
+        } else if desired == "done"
+            && (end_workers || fs::symlink_metadata(run_dir.join("abort.intent")).is_ok())
+            && let crate::scope::RunScopeLookup::Active { scope, .. } =
+                crate::scope::lookup_run_scope(&w.common, rid)
+        {
+            let _ = scope.thaw();
+            let _ = crate::scope::kill_scope(&scope, &w.common, rid, dl);
+            if let Ok(leaves) = scope.leaves() {
+                for leaf in leaves {
+                    let _ = leaf.remove();
+                }
+            }
+            let _ = scope.remove();
+            let _ = crate::scope::remove_all_receipts_checked(&w.common, rid);
+            let pinned_sr = af_sandbox::cgroup::read_scope_json(&run_dir)
+                .ok()
+                .flatten()
+                .and_then(|sj| sj.state_root);
+            let recs = read_run_ledger_checked(&w.common, rid)
+                .ok()
+                .flatten()
+                .map(|b| af_core::ledger::read(&b, rid).ledger.records)
+                .unwrap_or_default();
+            let _ = crate::scope::remove_run_verify_and_caches(
+                &w.common,
+                rid,
+                pinned_sr.as_deref(),
+                &recs,
+            );
+        }
+    }
+
+    // 3. Re-evaluate remaining pending cleanups honestly (both runs and requests).
+    let mut pending: Vec<Value> = crate::board::pending_run_cleanups_ro(&w.leader, &w.common)
+        .into_iter()
+        .filter(|entry| {
+            target_run
+                .as_deref()
+                .is_none_or(|rid| entry["run"].as_str() == Some(rid))
+        })
+        .collect();
+    let req_pending = pending_request_cleanups(&w.common)
+        .map_err(|e| (format!("reconcile: control ledger error: {e}"), 1))?;
+    for entry in req_pending {
+        if let Some(ref rid) = target_run {
+            let matches_run = ctl
+                .as_ref()
+                .and_then(|c| entry["request_id"].as_str().and_then(|id| c.request(id)))
+                .is_some_and(|r| r.run == *rid);
+            if !matches_run {
                 continue;
             }
-            if !ledger_exists(&common, &run) {
-                continue;
-            }
-            let desired = run_desired(&common, &run);
-            let (origin, request_id) = run_created_meta(&common, &run);
-            runs.push(json!({
-                "run": run,
-                "desired": desired,
-                "origin": origin,
-                "request_id": request_id,
-            }));
         }
+        pending.push(entry);
     }
 
-    let guard_ok = request_guard_is_valid(&common);
-    let mut requests = Vec::new();
-    for req_id in &ctl_state.request_order {
-        let Some(req) = ctl_state.requests_by_id.get(req_id) else {
-            continue;
-        };
-        if ledger_exists(&common, &req.run) {
-            continue;
-        }
-        let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let pending = pending_for_request(&common, req, cancelled, true);
-        let mut recovery = Vec::new();
-        if !pending.is_empty() && guard_ok {
-            recovery.push("guard");
-        }
-        requests.push(json!({
-            "request_id": req.request_id,
-            "origin": req.origin,
-            "run": req.run,
-            "state": if cancelled { "cancelled" } else { "queued" },
-            "cleanup": {"pending": pending, "recovery": recovery},
-        }));
-    }
-
-    let mut cards_by_origin: BTreeMap<String, Value> = BTreeMap::new();
-    for req_id in &ctl_state.request_order {
-        let Some(req) = ctl_state.requests_by_id.get(req_id) else {
-            continue;
-        };
-        if req.origin.is_empty() {
-            continue;
-        }
-        let has_genesis = ledger_exists(&common, &req.run);
-        cards_by_origin.insert(
-            req.origin.clone(),
-            json!({
-                "origin": req.origin,
-                "request_id": req.request_id,
-                "run": if has_genesis { Some(&req.run) } else { None },
-            }),
-        );
-    }
-    let cards: Vec<Value> = cards_by_origin.into_values().collect();
-
+    let converged = pending.is_empty();
     let body = json!({
-        "schema": "af-board/1",
-        "runs": runs,
-        "requests": requests,
-        "cards": cards,
+        "run": target_run,
+        "converged": converged,
+        "pending": pending,
     });
-    Ok((crate::line(&body), 0))
+    Ok((crate::line(&body), if converged { 0 } else { 4 }))
 }
 
 #[cfg(test)]
