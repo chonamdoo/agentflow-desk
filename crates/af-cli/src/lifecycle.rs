@@ -508,6 +508,10 @@ impl Writer<'_> {
                 self.reload()?;
                 Ok(seq)
             }
+            Err(AppendError::AbortedIntent) => Err((
+                "run_not_live: run has pending abort intent; nothing more appended".to_owned(),
+                2,
+            )),
             Err(AppendError::Conflict) => Err((
                 "the ledger changed under the run lock; nothing more appended".to_owned(),
                 1,
@@ -1003,6 +1007,33 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         appended: Vec::new(),
     };
     wr.reload()?;
+    // CONTRACTS.md §6.5: if abort.intent is present under run.lock, never proceed.
+    // Out-of-scope callers promote first; in-scope callers refuse directly without promoting.
+    if crate::scope::intent_pending(&dir, &wr.records) {
+        if !principal::is_in_scope(Some(&w.common), Some(&run)) {
+            let bytes = dir
+                .read_ledger()
+                .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+            let fresh_read = af_core::read(&bytes, &run);
+            let scope_opt = crate::scope::resolve_run_scope(&w.common, &run)
+                .ok()
+                .flatten()
+                .and_then(|r| r.root.open_scope(&run).ok().flatten());
+            let _ = crate::scope::promote_intent_locked(
+                &dir,
+                &w.common,
+                &run,
+                wr.lock(),
+                &fresh_read,
+                principal,
+                scope_opt.as_ref(),
+            )?;
+        }
+        return Err((
+            format!("run_not_live: run {run} has pending abort intent"),
+            2,
+        ));
+    }
     let mut observed = Map::new();
     // A start that died after its commit point left its journal: the run's
     // own `continue` closes it under the run lock (§6 3차 리뷰).
@@ -3017,30 +3048,49 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     // CONTRACTS.md §3.5, §4.3, §5.3: in-scope abort publishes abort.intent only
     // (never touches cgroup files) and returns exit code 4 for supervisor takeover.
     if principal::is_in_scope(Some(&w.common), Some(&run)) {
-        crate::scope::publish_abort_intent(&run_path, &run, "user")
-            .map_err(|e| (format!("cannot publish abort.intent: {e}"), 1))?;
+        let durable =
+            crate::scope::publish_abort_intent(&w.common, &run, af_core::record::AbortCause::User)
+                .map_err(|e| (format!("cannot publish abort.intent: {e}"), 1))?;
+        let mut pending = vec!["promote"];
+        if !durable {
+            pending.push("intent_durability");
+        }
         let body = json!({
             "accepted": true,
             "run": run,
-            "pending": ["promote"],
+            "pending": pending,
             "recovery": ["supervisor"],
         });
         return Ok((line(&body), 4));
     }
 
+    let mut pending: Vec<String> = Vec::new();
     if !crate::seams::disabled("intent") {
-        let _ = crate::scope::publish_abort_intent(&run_path, &run, "user");
+        let durable =
+            crate::scope::publish_abort_intent(&w.common, &run, af_core::record::AbortCause::User)
+                .map_err(|e| (format!("cannot publish abort.intent: {e}"), 1))?;
+        if !durable {
+            pending.push("intent_durability".to_owned());
+        }
     }
 
-    let resolved_scope = crate::scope::resolve_run_scope(&w.common, &run)
-        .ok()
-        .flatten();
+    let (resolved_scope, active_scope) = match crate::scope::resolve_run_scope(&w.common, &run) {
+        Ok(Some(r)) => match r.root.open_scope(&run) {
+            Ok(sc) => (Some(r), sc),
+            Err(_) => {
+                pending.push("scope".to_owned());
+                (Some(r), None)
+            }
+        },
+        Ok(None) => (None, None),
+        Err(_) => {
+            pending.push("scope".to_owned());
+            (None, None)
+        }
+    };
     let pinned_state_root = resolved_scope
         .as_ref()
         .and_then(|r| r.json.state_root.clone());
-    let active_scope = resolved_scope
-        .as_ref()
-        .and_then(|r| r.root.open_scope(&run).ok().flatten());
     if let Some(sc) = &active_scope {
         let _ = sc.freeze_nowait();
         crate::seams::fault("abort.frozen")?;
@@ -3061,10 +3111,11 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
                 return abort_replaced(&w, &run, &dir, &run_path);
             }
             if e.kind() == io::ErrorKind::TimedOut {
+                pending.push("lock_holder".to_owned());
                 let body = json!({
                     "accepted": true,
                     "run": run,
-                    "pending": ["lock_holder"],
+                    "pending": pending,
                     "recovery": ["next_af_call"],
                 });
                 return Ok((line(&body), 4));
@@ -3141,15 +3192,24 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     } else if runsel::ended(&read.ledger.records) {
         "already_ended"
     } else {
-        if let Some(sc) = &active_scope {
-            let _ = sc.freeze_nowait();
-            if !crate::seams::disabled("frozen_wait")
-                && sc
-                    .wait_frozen(std::time::Instant::now() + std::time::Duration::from_secs(5))
-                    .unwrap_or(false)
-            {
-                crate::seams::fault("freeze.confirmed")?;
-            }
+        // CONTRACTS.md §6.4 step 5 & §6.5: confirm `frozen 1` under run.lock BEFORE
+        // appending `run.aborted`. If unconfirmed after retry kill, drop lock and exit 4.
+        let frozen_ok = crate::scope::confirm_frozen_for_abort(
+            active_scope.as_ref(),
+            &w.common,
+            &run,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )?;
+        if !frozen_ok {
+            drop(lock);
+            pending.push("promote".to_owned());
+            let body = json!({
+                "accepted": true,
+                "run": run,
+                "pending": pending,
+                "recovery": ["next_af_call"],
+            });
+            return Ok((line(&body), 4));
         }
         match dir.append_locked(
             &lock,
@@ -3162,16 +3222,20 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
                 if let Some(sc) = &active_scope
                     && !crate::seams::disabled("empty_under_lock")
                 {
-                    let _ = crate::scope::kill_scope(
+                    let emptied = crate::scope::kill_scope(
                         sc,
                         &w.common,
                         &run,
                         std::time::Instant::now() + std::time::Duration::from_secs(5),
-                    );
+                    )
+                    .unwrap_or(false);
+                    if !emptied {
+                        pending.push("leaf".to_owned());
+                    }
                 }
                 "recorded"
             }
-            Err(AppendError::Conflict) => {
+            Err(AppendError::Conflict) | Err(AppendError::AbortedIntent) => {
                 return Err((
                     "the ledger changed under the run lock; nothing appended".to_owned(),
                     1,
@@ -3191,11 +3255,27 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         &read.ledger.records,
     );
     drop(lock);
-    crate::scope::remove_all_receipts(&w.common, &run);
-    if let Some(sc) = &active_scope {
-        let _ = sc.remove();
+    if crate::scope::remove_all_receipts_checked(&w.common, &run).is_err() {
+        pending.push("receipt".to_owned());
     }
-    crate::scope::remove_stale_intent_tmps(&run_path);
+    if let Some(sc) = &active_scope
+        && !sc.remove().unwrap_or(false)
+    {
+        pending.push("rmdir".to_owned());
+    }
+    crate::scope::remove_stale_intent_tmps(&w.common, &run);
+    if !pending.is_empty() {
+        let body = json!({
+            "accepted": true,
+            "run": run,
+            "action": action,
+            "appended": appended,
+            "claim_released": released,
+            "pending": pending,
+            "recovery": ["next_af_call"],
+        });
+        return Ok((line(&body), 4));
+    }
     let mut body =
         json!({"run": run, "action": action, "appended": appended, "claim_released": released});
     // A start that died after its commit point left its journal: closed here.

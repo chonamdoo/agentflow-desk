@@ -68,6 +68,9 @@ pub enum AppendError {
     /// The tail moved since the caller read it (or no longer reads as a
     /// valid ledger): recompute the Decision.
     Conflict,
+    /// `abort.intent` is present on this run; non-abort records are refused
+    /// (CONTRACTS.md §2.3, §6.5).
+    AbortedIntent,
     Io(io::Error),
 }
 
@@ -594,6 +597,9 @@ impl RunDir {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        if kind != "run.aborted" && self.has("abort.intent") {
+            return Err(AppendError::AbortedIntent);
+        }
         let line = af_core::seal_next(&current, &self.run, unsealed)
             .map_err(|why| AppendError::Io(io::Error::other(why)))?;
         let mut next = current;
@@ -629,6 +635,9 @@ impl RunDir {
                     .to_owned()
             })
             .collect();
+        if kinds.iter().any(|k| k != "run.aborted") && self.has("abort.intent") {
+            return Err(AppendError::AbortedIntent);
+        }
         for record in records {
             let line = af_core::seal_next(&bytes, &self.run, record).map_err(io::Error::other)?;
             bytes.extend_from_slice(&line);

@@ -611,11 +611,11 @@ pub fn spawn_with_pdeathsig(cmd: &mut Command) -> io::Result<std::process::Child
     cmd.spawn()
 }
 
-/// Whether an interrupt arrived since the handlers were installed.
-/// Send `SIGSTOP` directly to the calling thread (`raise(SIGSTOP)` -> `tgkill`
-/// on Linux) so a multi-threaded process stops before returning from a `:hang`
-/// fault seam rather than racing past subsequent instructions while another
-/// thread initiates group-stop.
+/// Trigger a process-wide group-stop by sending `SIGSTOP` directly to the
+/// calling thread (`raise(SIGSTOP)` -> `tgkill` on Linux), so the calling
+/// thread enters group-stop before returning instead of racing ahead while
+/// another thread handles a process-directed `SIGSTOP`. Separate child
+/// processes are not stopped.
 pub fn stop_self_thread() {
     // SAFETY: POSIX `raise(SIGSTOP)` is async-signal-safe and targets the
     // calling thread (`tgkill(pid, tid, SIGSTOP)` on Linux).
@@ -624,6 +624,23 @@ pub fn stop_self_thread() {
     }
 }
 
+/// Duplicate an inherited file descriptor with `FD_CLOEXEC` set atomically
+/// (`fcntl(fd, F_DUPFD_CLOEXEC, 0)`), preserving open file flags (`O_APPEND`)
+/// and supporting pipes, regular files, and Unix sockets.
+pub fn dup_fd_to_file(fd: i32) -> io::Result<std::fs::File> {
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(libc::EBADF));
+    }
+    // SAFETY: `F_DUPFD_CLOEXEC` duplicates an existing fd or returns -1/EBADF.
+    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if duped < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `duped` is a newly created, uniquely owned fd.
+    Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(duped) })
+}
+
+/// Whether an interrupt arrived since the handlers were installed.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
@@ -1812,6 +1829,7 @@ impl<'a> PostCleanupRunner<'a> {
         &self,
         reason: PostCleanupReason,
         exact_pid: u32,
+        exact_start_time: u64,
         spawn_done: &AtomicBool,
     ) -> io::Result<LeafCleanupStatus> {
         let taken = self
@@ -1877,9 +1895,11 @@ impl<'a> PostCleanupRunner<'a> {
                 while !spawn_done.load(Ordering::Acquire) && Instant::now() < unblock_deadline {
                     if let Some((ppid, _, _)) = ppid_and_pgrp_of(exact_pid)
                         && ppid == std::process::id()
+                        && start_time_of(exact_pid) == Some(exact_start_time)
                         && let Ok(raw) = libc::pid_t::try_from(exact_pid)
                     {
-                        // SAFETY: signaling only our own verified direct child.
+                        // SAFETY: signaling only our own verified pre-exec direct
+                        // child (matched by both ppid and start_time), never the leaf.
                         unsafe {
                             let _ = libc::kill(raw, libc::SIGKILL);
                         }
@@ -2229,6 +2249,7 @@ fn spawn_admitted_in_leaf(
                             let _ = post_cleanup.run_for_phase2(
                                 PostCleanupReason::ParentDied,
                                 exact_pid,
+                                identity.start_time,
                                 spawn_done_ref,
                             );
                             return Ok((
@@ -2248,6 +2269,7 @@ fn spawn_admitted_in_leaf(
                                     let _ = post_cleanup.run_for_phase2(
                                         PostCleanupReason::Interrupted,
                                         exact_pid,
+                                        identity.start_time,
                                         spawn_done_ref,
                                     );
                                     return Ok((
@@ -2263,6 +2285,7 @@ fn spawn_admitted_in_leaf(
                                 let _ = post_cleanup.run_for_phase2(
                                     PostCleanupReason::Interrupted,
                                     exact_pid,
+                                    identity.start_time,
                                     spawn_done_ref,
                                 );
                                 return Ok((
@@ -2278,6 +2301,7 @@ fn spawn_admitted_in_leaf(
                             let _ = post_cleanup.run_for_phase2(
                                 PostCleanupReason::TimedOut,
                                 exact_pid,
+                                identity.start_time,
                                 spawn_done_ref,
                             );
                             return Ok((

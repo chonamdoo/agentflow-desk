@@ -933,6 +933,10 @@ pub fn run(opts: &PlanOpts) -> Outcome {
                     .unwrap_or_default();
                 Ok((seq, hash))
             }
+            Err(AppendError::AbortedIntent) => Err((
+                "run_not_live: run has pending abort intent; nothing appended".to_owned(),
+                2,
+            )),
             Err(AppendError::Conflict) => Err((
                 "the ledger changed under the run lock; nothing appended".to_owned(),
                 1,

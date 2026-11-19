@@ -303,6 +303,7 @@ fn latest_artifact_digest(records: &[Record]) -> Option<String> {
 // --- the common recorder frame ---------------------------------------------------------------
 
 struct Frame {
+    common: PathBuf,
     run: String,
     dir: RunDir,
     ws: PathBuf,
@@ -348,6 +349,7 @@ fn frame(worktree: &str, run: Option<&str>, allow_leader: bool) -> Result<Frame,
         .max_by_key(|b| b.seq)
         .map(|b| b.session_id);
     Ok(Frame {
+        common: w.common,
         run,
         dir,
         ws,
@@ -382,7 +384,7 @@ fn locked_records(f: &Frame) -> Result<(Vec<Record>, Principal), (String, u8)> {
             f.run
         )));
     }
-    let principal = principal::of_run(&records);
+    let principal = principal::of_run_scoped(Some(&f.common), Some(&f.run), &records);
     if principal == Principal::Ci {
         return Err(refuse(
             "a recorder writes a human (chat) or harness decision; this call's principal is ci \
@@ -429,6 +431,10 @@ fn append(
         .map_or(af_core::GENESIS.to_owned(), |r| r.hash.clone());
     match f.dir.append_locked(lock, record, &tail) {
         Ok(seq) => Ok(seq),
+        Err(AppendError::AbortedIntent) => Err((
+            "run_not_live: run has pending abort intent; nothing appended".to_owned(),
+            2,
+        )),
         Err(AppendError::Conflict) => Err((
             "the ledger changed under the run lock; nothing appended".to_owned(),
             1,

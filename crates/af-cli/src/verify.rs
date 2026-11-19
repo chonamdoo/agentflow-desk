@@ -489,6 +489,12 @@ pub(crate) fn append_held(
         }
         match dir.append_locked(lock, record, read.ledger.tail_hash()) {
             Ok(seq) => seqs.push(seq),
+            Err(AppendError::AbortedIntent) => {
+                return Err((
+                    "run_not_live: run has pending abort intent; nothing more appended".into(),
+                    2,
+                ));
+            }
             Err(AppendError::Conflict) => {
                 return Err((
                     "the ledger changed under the run lock; nothing more appended".into(),

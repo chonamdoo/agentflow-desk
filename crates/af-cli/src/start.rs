@@ -4752,10 +4752,10 @@ fn write_journaled(
         dir.write_in(run_lock, &sub, file, bytes)
             .map_err(|e| io_fail("bundle copy", e))?;
     }
-    dir.write_genesis(run_lock, &genesis)
-        .map_err(|e| io_fail("ledger", e))?;
     crate::scope::pin_run_scope(common, &plan.run, run_lock)
         .map_err(|e| io_fail("scope pin", e))?;
+    dir.write_genesis(run_lock, &genesis)
+        .map_err(|e| io_fail("ledger", e))?;
     // The commit point (§6 v2.10.11): from here the run exists.
     if fault("kill_after_genesis") {
         std::process::abort();

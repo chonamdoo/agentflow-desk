@@ -1054,15 +1054,14 @@ fn attach_scope_fields(body: &mut Value, leader: &Path, common: &Path, cwd: &Pat
     let scope = crate::scope::doctor_scope_json(leader, common, cwd);
     let self_info = crate::scope::doctor_self_json();
     let pending = Value::Array(crate::scope::pending_cleanup_entries(leader, common));
-    if let Some(obj) = body.as_object_mut() {
-        obj.insert("scope".to_owned(), scope.clone());
-        obj.insert("self".to_owned(), self_info.clone());
-        obj.insert("pending_cleanup".to_owned(), pending.clone());
-        if let Some(doc) = obj.get_mut("doctor").and_then(Value::as_object_mut) {
-            doc.insert("scope".to_owned(), scope);
-            doc.insert("self".to_owned(), self_info);
-            doc.insert("pending_cleanup".to_owned(), pending);
-        }
+    if let Some(doc) = body
+        .as_object_mut()
+        .and_then(|obj| obj.get_mut("doctor"))
+        .and_then(Value::as_object_mut)
+    {
+        doc.insert("scope".to_owned(), scope);
+        doc.insert("self".to_owned(), self_info);
+        doc.insert("pending_cleanup".to_owned(), pending);
     }
 }
 

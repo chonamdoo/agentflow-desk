@@ -97,6 +97,7 @@ pub enum PrincipalKind {
     Human,
     Harness,
     Ci,
+    Worker,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +106,7 @@ pub enum Channel {
     Chat,
     Harness,
     Ci,
+    Worker,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -1295,15 +1297,31 @@ pub enum DoneDisposition {
     Report,
 }
 
+/// Why a run was aborted (CONTRACTS.md §2.1).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AbortCause {
+    User,
+    Hold,
+}
+
+/// How `run.aborted` was written (CONTRACTS.md §2.1).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AbortVia {
+    Command,
+    Promotion,
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct RunAborted {
     pub authorized_by: AuthorizedBy,
     pub recorded_by: RecordedBy,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cause: Option<String>,
+    pub cause: Option<AbortCause>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub via: Option<String>,
+    pub via: Option<AbortVia>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold_gen: Option<u64>,
 }

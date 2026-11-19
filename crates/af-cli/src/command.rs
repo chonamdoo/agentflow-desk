@@ -434,11 +434,18 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
     if pinned_kit(&read.ledger.records).is_some_and(|v| v != VERSION) {
         return answer("rejected", "run belongs to a different kit version", 2);
     }
-    let principal = principal::of_run(&read.ledger.records);
+    let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
     let next = read.ledger.records.len() as u64 + 1;
     let mut batch = Vec::new();
     let result = match request.action {
         Action::Approve { token } => {
+            if principal::is_in_scope(Some(&w.common), Some(&run)) {
+                return answer(
+                    "rejected",
+                    "approval cannot be executed from inside an execution scope",
+                    2,
+                );
+            }
             let fold = af_core::next::fold(&read.ledger.records);
             if let Some((count, digest)) = fold.revision_ack_due() {
                 if !matches!(principal, Principal::Human | Principal::Harness)
@@ -554,6 +561,11 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             }
             applied(&receipt, true)
         }
+        Err(AppendError::AbortedIntent) => answer(
+            "rejected",
+            "run_not_live: run has pending abort intent; no next action attempted",
+            2,
+        ),
         Err(AppendError::Conflict) => {
             answer("superseded", "ledger moved; no next action attempted", 2)
         }

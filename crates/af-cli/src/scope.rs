@@ -1,5 +1,5 @@
 //! Execution scope management, admission gate, and worker supervision
-//! (CONTRACTS.md §3.2, §4.1–§4.5, §5.1, §5.3–§5.4, §6.2, §11, §14).
+//! (CONTRACTS.md §3.2, §4.1–§4.5, §5.1, §5.3–§5.4, §6.2, §6.4–§6.5, §11, §14).
 //!
 //! Subcommands:
 //! - `af scope init [--root <dir>]`: validates Grade A prerequisites and writes
@@ -14,21 +14,25 @@
 //!   runs interactively (`--stdio inherit`) in the run's integration worktree.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::io::{self, Read, Write};
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use af_core::ledger::Record;
+use af_core::record::AbortCause;
 use af_sandbox::cgroup::{
     GRADE_A, InitError, Leaf, Root, SCOPE_SCHEMA, Scope, ScopeJson, join_self_hint, read_scope_json,
 };
 use af_sandbox::supervise::{
     LeafAdmission, LeafCleanupStatus, Limits, PostCleanupReason, ProcessIdentity, StdioMode,
-    interrupt_handlers, run_admitted_in_leaf, start_time_of, still_running,
+    dup_fd_to_file, interrupt_handlers, run_admitted_in_leaf, start_time_of, still_running,
+};
+use rustix::fs::{
+    AtFlags, Dir, Mode, OFlags, fsync, linkat, mkdirat, open, openat, renameat, unlinkat,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -49,6 +53,9 @@ const GATE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Gate step 4 wait for a live old supervisor to finish cleanup (CONTRACTS.md §5.1, §12).
 const LIVE_SUPERVISOR_WAIT: Duration = Duration::from_secs(2);
 
+/// Gate step 4 bounded overall deadline for orphan leaf cleanup.
+const ORPHAN_CLEANUP_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Gate step 5 join confirmation deadline (CONTRACTS.md §5.1, §12).
 const JOIN_CONFIRM_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -61,8 +68,8 @@ const KILL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Freeze confirmation timeout (CONTRACTS.md §12).
 const FREEZE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Supervisor `abort.intent` polling interval (CONTRACTS.md §4.5: <= 0.5s).
-const SUP_WATCH_INTERVAL: Duration = Duration::from_millis(100);
+/// Supervisor `abort.intent` polling interval (CONTRACTS.md §4.5: 0.5s).
+const SUP_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Supervisor intent takeover reconciliation cap when only lock_holder remains (§4.5, §12).
 const SUP_RECONCILE_CAP: Duration = Duration::from_secs(60);
@@ -75,6 +82,8 @@ const WORKER_SIGNAL_GRACE: Duration = Duration::from_secs(2);
 
 /// Pipe mode capture limit per stream (4 MiB).
 const PIPE_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 // --- CLI parsing ---------------------------------------------------------------------------
 
@@ -295,10 +304,11 @@ pub struct LeafReceipt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AbortIntent {
     pub schema: u32,
     pub run: String,
-    pub cause: String,
+    pub cause: AbortCause,
     pub ts: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
@@ -310,6 +320,13 @@ pub enum DesiredState {
     Done,
     Live,
     Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconcileOutcome {
+    Converged,
+    LockHolderPending,
+    Pending(Vec<String>),
 }
 
 #[derive(Debug)]
@@ -349,10 +366,64 @@ fn current_ppid() -> u32 {
     rustix::process::getppid().map_or(1, |p| p.as_raw_nonzero().get() as u32)
 }
 
+fn next_tmp_seq() -> u64 {
+    TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+// --- Dirfd no-follow helpers (CONTRACTS.md §4.4, hardened against symlink races) -----------
+
+fn dir_nofollow_flags() -> OFlags {
+    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
+}
+
+fn open_run_dirfd(common: &Path, run: &str) -> io::Result<OwnedFd> {
+    if !runsel::is_uuidv7(run) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid run id",
+        ));
+    }
+    let af_dir = open(
+        common.join("agent-flow"),
+        dir_nofollow_flags(),
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let runs_dir =
+        openat(&af_dir, "runs", dir_nofollow_flags(), Mode::empty()).map_err(io::Error::from)?;
+    openat(&runs_dir, run, dir_nofollow_flags(), Mode::empty()).map_err(io::Error::from)
+}
+
+fn open_scope_receipts_dirfd(run_fd: &OwnedFd, create: bool) -> io::Result<Option<OwnedFd>> {
+    match openat(run_fd, "scope", dir_nofollow_flags(), Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => {
+            if !create {
+                return Ok(None);
+            }
+            match mkdirat(run_fd, "scope", Mode::from_raw_mode(0o700)) {
+                Ok(()) => {}
+                Err(me) if io::Error::from(me).kind() == io::ErrorKind::AlreadyExists => {}
+                Err(me) => return Err(io::Error::from(me)),
+            }
+            let fd = openat(run_fd, "scope", dir_nofollow_flags(), Mode::empty())
+                .map_err(io::Error::from)?;
+            fsync(run_fd).map_err(io::Error::from)?;
+            Ok(Some(fd))
+        }
+        Err(e) => Err(io::Error::from(e)),
+    }
+}
+
+fn valid_leaf_name(leaf: &str) -> bool {
+    !leaf.is_empty() && leaf != "." && leaf != ".." && !leaf.contains('/') && !leaf.contains('\0')
+}
+
 // --- Run scope.json pinning and resolution (CONTRACTS.md §4.2) -----------------------------
 
 /// Pin `<state>/scope.json` into `<run_dir>/scope.json` with `state_root` during
-/// `af start` genesis (under `run.lock`). Never overwrites an existing file.
+/// `af start` genesis preparation (under `run.lock`, BEFORE `write_genesis`).
+/// Never overwrites an existing file.
 pub fn pin_run_scope(common: &Path, run: &str, lock: &RunLock) -> io::Result<()> {
     let env = af_install::state_root::Env::from_process();
     let Ok(state) = af_install::state_root::state_root(&env) else {
@@ -371,9 +442,18 @@ pub fn pin_run_scope(common: &Path, run: &str, lock: &RunLock) -> io::Result<()>
     dir.write_sidecar(lock, "scope.json", &bytes)
 }
 
+fn map_scope_json_err(e: io::Error) -> InitError {
+    if e.kind() == io::ErrorKind::Unsupported {
+        InitError::NoScope(e.to_string())
+    } else {
+        InitError::Io(e)
+    }
+}
+
 /// Resolve a run's execution scope strictly from `<run_dir>/scope.json`
 /// (recreating the root directory after reboot if needed via `Root::ensure_from_run`).
 ///
+/// Unsupported grade in `scope.json` maps to `InitError::NoScope` (exit 78).
 /// When `AF_TEST_DISABLE=run_scope_pin` is active (test builds only), falls back
 /// to the caller's `<state>/scope.json` template so `test_scope_pinned_to_run`
 /// fails when the pinning guard is disabled.
@@ -384,88 +464,206 @@ pub fn resolve_run_scope(common: &Path, run: &str) -> Result<Option<ResolvedScop
         let Ok(state) = af_install::state_root::state_root(&env) else {
             return Ok(None);
         };
-        let Some(sj) = read_scope_json(&state).map_err(InitError::Io)? else {
+        let Some(sj) = read_scope_json(&state).map_err(map_scope_json_err)? else {
             return Ok(None);
         };
-        let Some(root) = Root::from_template(&state).map_err(InitError::Io)? else {
+        if sj.grade != GRADE_A {
+            return Err(InitError::NoScope(format!(
+                "unsupported scope grade {:?}",
+                sj.grade
+            )));
+        }
+        let Some(root) = Root::from_template(&state).map_err(map_scope_json_err)? else {
             return Ok(None);
         };
         return Ok(Some(ResolvedScope { root, json: sj }));
     }
 
-    let Some(sj) = read_scope_json(&run_dir).map_err(InitError::Io)? else {
-        return Ok(None);
-    };
     let Some(root) = Root::ensure_from_run(&run_dir)? else {
         return Ok(None);
     };
+    let Some(sj) = read_scope_json(&run_dir).map_err(map_scope_json_err)? else {
+        return Ok(None);
+    };
+    if sj.grade != GRADE_A {
+        return Err(InitError::NoScope(format!(
+            "unsupported scope grade {:?}",
+            sj.grade
+        )));
+    }
     Ok(Some(ResolvedScope { root, json: sj }))
 }
 
-// --- Receipt I/O (CONTRACTS.md §4.4) -------------------------------------------------------
+// --- Receipt I/O (CONTRACTS.md §4.4, strictly dirfd + O_NOFOLLOW + fsync) ------------------
 
-fn receipts_dir(common: &Path, run: &str) -> PathBuf {
-    common
-        .join("agent-flow")
-        .join("runs")
-        .join(run)
-        .join("scope")
-}
-
-fn receipt_path(common: &Path, run: &str, leaf: &str) -> PathBuf {
-    receipts_dir(common, run).join(format!("{leaf}.json"))
-}
-
-pub fn read_receipt(common: &Path, run: &str, leaf: &str) -> Option<LeafReceipt> {
-    let bytes = fs::read(receipt_path(common, run, leaf)).ok()?;
-    serde_json::from_slice(&bytes).ok()
-}
-
-pub fn write_receipt(common: &Path, run: &str, receipt: &LeafReceipt) -> io::Result<()> {
-    let dir = receipts_dir(common, run);
-    if !dir.exists() {
-        fs::create_dir_all(&dir)?;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+/// Read `<run_dir>/scope/<leaf>.json` without following symlinks.
+/// Returns `Ok(None)` ONLY when the `scope` dir or `<leaf>.json` does not exist.
+/// Returns `Err(...)` on symlink (`ELOOP`), permission/I/O error, or corrupt JSON.
+pub fn read_receipt_checked(
+    common: &Path,
+    run: &str,
+    leaf: &str,
+) -> io::Result<Option<LeafReceipt>> {
+    if !valid_leaf_name(leaf) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid leaf name: {leaf:?}"),
+        ));
     }
-    let tmp = dir.join(format!("{}.json.tmp.{}", receipt.leaf, std::process::id()));
-    let final_path = dir.join(format!("{}.json", receipt.leaf));
+    let run_fd = open_run_dirfd(common, run)?;
+    let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
+        return Ok(None);
+    };
+    let name = format!("{leaf}.json");
+    let fd = match openat(
+        &scope_fd,
+        &name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io::Error::from(e)),
+    };
+    let mut file = File::from(fd);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let receipt: LeafReceipt = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("corrupt receipt {name}: {e}"),
+        )
+    })?;
+    if receipt.schema != RECEIPT_SCHEMA || receipt.run != run || receipt.leaf != leaf {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("receipt {name} metadata mismatch"),
+        ));
+    }
+    Ok(Some(receipt))
+}
+
+/// Atomically write `<run_dir>/scope/<leaf>.json` using dirfd + `O_CREAT|O_EXCL|O_NOFOLLOW`
+/// + unique temp name + file `fsync` + `renameat` + directory `fsync`.
+pub fn write_receipt(common: &Path, run: &str, receipt: &LeafReceipt) -> io::Result<()> {
+    if !valid_leaf_name(&receipt.leaf) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid leaf name: {:?}", receipt.leaf),
+        ));
+    }
+    let run_fd = open_run_dirfd(common, run)?;
+    let scope_fd = open_scope_receipts_dirfd(&run_fd, true)?
+        .ok_or_else(|| io::Error::other("cannot open or create scope receipts dir"))?;
+
+    let stamp = self_process_stamp();
+    let seq = next_tmp_seq();
+    let tmp_name = format!(
+        ".{}.json.tmp.{}.{}.{}",
+        receipt.leaf, stamp.pid, stamp.start_time, seq
+    );
+    let final_name = format!("{}.json", receipt.leaf);
+
     let mut bytes = serde_json::to_vec(receipt).map_err(io::Error::other)?;
     bytes.push(b'\n');
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+
+    let tmp_fd = openat(
+        &scope_fd,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(io::Error::from)?;
+    let write_res = (|| -> io::Result<()> {
+        let mut f = File::from(tmp_fd);
         f.write_all(&bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = unlinkat(&scope_fd, &tmp_name, AtFlags::empty());
+        return Err(e);
     }
-    fs::rename(&tmp, &final_path)?;
-    sync_dir(&dir);
+    if let Err(e) = renameat(&scope_fd, &tmp_name, &scope_fd, &final_name) {
+        let _ = unlinkat(&scope_fd, &tmp_name, AtFlags::empty());
+        return Err(io::Error::from(e));
+    }
+    fsync(&scope_fd).map_err(io::Error::from)?;
     Ok(())
 }
 
-pub fn remove_receipt(common: &Path, run: &str, leaf: &str) {
-    let _ = fs::remove_file(receipt_path(common, run, leaf));
+/// Remove `<run_dir>/scope/<leaf>.json` via dirfd + `unlinkat` + `fsync`.
+pub fn remove_receipt_checked(common: &Path, run: &str, leaf: &str) -> io::Result<()> {
+    if !valid_leaf_name(leaf) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid leaf name: {leaf:?}"),
+        ));
+    }
+    let run_fd = match open_run_dirfd(common, run) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
+        return Ok(());
+    };
+    let name = format!("{leaf}.json");
+    match unlinkat(&scope_fd, &name, AtFlags::empty()) {
+        Ok(()) => {}
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io::Error::from(e)),
+    }
+    fsync(&scope_fd).map_err(io::Error::from)?;
+    Ok(())
 }
 
-pub fn remove_all_receipts(common: &Path, run: &str) {
-    let dir = receipts_dir(common, run);
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "json")
-                || path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.contains(".json.tmp."))
-            {
-                let _ = fs::remove_file(path);
-            }
+/// Remove all receipt files under `<run_dir>/scope/` via dirfd + `O_NOFOLLOW`
+/// without walking symlinks, then remove the empty `scope` directory.
+pub fn remove_all_receipts_checked(common: &Path, run: &str) -> io::Result<()> {
+    let run_fd = match open_run_dirfd(common, run) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
+        return Ok(());
+    };
+    let mut to_remove: Vec<String> = Vec::new();
+    let dir_iter = Dir::read_from(&scope_fd).map_err(io::Error::from)?;
+    for entry in dir_iter {
+        let entry = entry.map_err(io::Error::from)?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        if name.ends_with(".json") || name.contains(".json.tmp.") {
+            to_remove.push(name.to_owned());
         }
     }
-    let _ = fs::remove_dir(&dir);
+    for name in to_remove {
+        match unlinkat(&scope_fd, &name, AtFlags::empty()) {
+            Ok(()) => {}
+            Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(io::Error::from(e)),
+        }
+    }
+    fsync(&scope_fd).map_err(io::Error::from)?;
+    drop(scope_fd);
+    match unlinkat(&run_fd, "scope", AtFlags::REMOVEDIR) {
+        Ok(()) => {
+            fsync(&run_fd).map_err(io::Error::from)?;
+        }
+        Err(e)
+            if matches!(
+                io::Error::from(e).kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty
+            ) => {}
+        Err(e) => return Err(io::Error::from(e)),
+    }
+    Ok(())
 }
 
 /// Whether the supervisor recorded in `receipt` is still running on this boot
@@ -475,10 +673,26 @@ pub fn receipt_supervisor_alive(receipt: &LeafReceipt) -> bool {
         && still_running(receipt.supervisor.pid, receipt.supervisor.start_time)
 }
 
-fn sync_dir(path: &Path) {
-    if let Ok(dir) = File::open(path) {
-        let _ = dir.sync_all();
+fn has_any_receipt(common: &Path, run: &str) -> io::Result<bool> {
+    let run_fd = match open_run_dirfd(common, run) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e),
+    };
+    let Some(scope_fd) = open_scope_receipts_dirfd(&run_fd, false)? else {
+        return Ok(false);
+    };
+    let dir_iter = Dir::read_from(&scope_fd).map_err(io::Error::from)?;
+    for entry in dir_iter {
+        let entry = entry.map_err(io::Error::from)?;
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        if name != "." && name != ".." && name.ends_with(".json") {
+            return Ok(true);
+        }
     }
+    Ok(false)
 }
 
 // --- Abort intent & desired state (CONTRACTS.md §2.3, §2.4, §6.2, §6.5) -------------------
@@ -503,57 +717,100 @@ pub fn desired_state(dir: &RunDir, read: &af_core::ledger::Read) -> DesiredState
     DesiredState::Live
 }
 
-pub fn read_abort_intent(run_dir: &Path) -> Option<AbortIntent> {
-    let bytes = fs::read(run_dir.join("abort.intent")).ok()?;
-    serde_json::from_slice(&bytes).ok()
+/// Read and strictly validate `<run_dir>/abort.intent` via dirfd + `O_NOFOLLOW`.
+/// Validates `schema == 1`, `run == expected_run`, and closed `AbortCause` enum.
+pub fn read_abort_intent(common: &Path, run: &str) -> io::Result<Option<AbortIntent>> {
+    let run_fd = open_run_dirfd(common, run)?;
+    let fd = match openat(
+        &run_fd,
+        "abort.intent",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io::Error::from(e)),
+    };
+    let mut file = File::from(fd);
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let intent: AbortIntent = serde_json::from_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid abort.intent: {e}"),
+        )
+    })?;
+    if intent.schema != INTENT_SCHEMA || intent.run != run {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "abort.intent schema or run mismatch",
+        ));
+    }
+    Ok(Some(intent))
 }
 
-/// Atomically publish `<run_dir>/abort.intent` via temp file + `fsync` + `hard_link`
-/// + directory `fsync` (CONTRACTS.md §2.3, §6.4 step 2).
+/// Atomically publish `<run_dir>/abort.intent` via dirfd + `O_CREAT|O_EXCL|O_NOFOLLOW`
+/// + `fsync` file + `linkat` + directory `fsync` (CONTRACTS.md §2.3, §6.4 step 2).
 ///
 /// Returns `Ok(true)` if durable (`fsync` succeeded or skipped by seam), or `Ok(false)`
-/// if `link()` succeeded but directory `fsync` failed (`intent_durability`).
-pub fn publish_abort_intent(run_dir: &Path, run: &str, cause: &str) -> io::Result<bool> {
+/// if `linkat` succeeded but directory `fsync` failed (`intent_durability`).
+pub fn publish_abort_intent(common: &Path, run: &str, cause: AbortCause) -> io::Result<bool> {
+    let run_fd = open_run_dirfd(common, run)?;
     let stamp = self_process_stamp();
+    let seq = next_tmp_seq();
     let intent = AbortIntent {
         schema: INTENT_SCHEMA,
         run: run.to_owned(),
-        cause: cause.to_owned(),
+        cause,
         ts: now_unix_secs(),
         pid: Some(stamp.pid),
     };
     let mut bytes = serde_json::to_vec(&intent).map_err(io::Error::other)?;
     bytes.push(b'\n');
 
-    let tmp_name = format!("abort.intent.{}.{}.tmp", stamp.pid, stamp.start_time);
-    let tmp_path = run_dir.join(&tmp_name);
-    let final_path = run_dir.join("abort.intent");
-
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    let tmp_name = format!(
+        "abort.intent.{}.{}.{}.tmp",
+        stamp.pid, stamp.start_time, seq
+    );
+    let tmp_fd = openat(
+        &run_fd,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )
+    .map_err(io::Error::from)?;
+    let write_res = (|| -> io::Result<()> {
+        let mut f = File::from(tmp_fd);
         f.write_all(&bytes)?;
         f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+        return Err(e);
     }
 
-    match fs::hard_link(&tmp_path, &final_path) {
+    match linkat(
+        &run_fd,
+        &tmp_name,
+        &run_fd,
+        "abort.intent",
+        AtFlags::empty(),
+    ) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) if io::Error::from(e).kind() == io::ErrorKind::AlreadyExists => {}
         Err(e) => {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
+            let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+            return Err(io::Error::from(e));
         }
     }
     seams::fault("abort.intent_linked").map_err(|(m, _)| io::Error::other(m))?;
-    let _ = fs::remove_file(&tmp_path);
+    let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
 
     let durable = if seams::disabled("intent_fsync") {
         true
     } else {
-        match File::open(run_dir).and_then(|d| d.sync_all()) {
+        match fsync(&run_fd) {
             Ok(()) => {
                 seams::fault("abort.intent_synced").map_err(|(m, _)| io::Error::other(m))?;
                 true
@@ -565,19 +822,58 @@ pub fn publish_abort_intent(run_dir: &Path, run: &str, cause: &str) -> io::Resul
     Ok(durable)
 }
 
+/// Confirm `frozen 1` on `scope` under `run.lock` before recording `run.aborted`
+/// (CONTRACTS.md §6.4 step 5, §6.5). Retries `kill_scope` + freeze once on timeout.
+///
+/// Returns `Ok(true)` ONLY when `frozen 1` is confirmed (or `scope` is `None`,
+/// or `AF_TEST_DISABLE=frozen_wait` is active). Returns `Ok(false)` if freeze
+/// write fails or `frozen 1` is not reached — caller MUST NOT write `run.aborted`.
+pub fn confirm_frozen_for_abort(
+    scope: Option<&Scope>,
+    common: &Path,
+    run: &str,
+    deadline: Instant,
+) -> Result<bool, (String, u8)> {
+    let Some(sc) = scope else {
+        return Ok(true);
+    };
+    if sc.freeze_nowait().is_err() {
+        return Ok(false);
+    }
+    if seams::disabled("frozen_wait") {
+        return Ok(true);
+    }
+    if sc.wait_frozen(deadline).unwrap_or(false) {
+        seams::fault("freeze.confirmed")?;
+        return Ok(true);
+    }
+    // Retry kill once, then re-confirm freeze (CONTRACTS.md §6.4 step 5).
+    let retry_dl = Instant::now() + Duration::from_secs(2);
+    let _ = kill_scope(sc, common, run, retry_dl);
+    if sc.freeze_nowait().is_err() {
+        return Ok(false);
+    }
+    if sc.wait_frozen(retry_dl).unwrap_or(false) {
+        seams::fault("freeze.confirmed")?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn aborted_promotion_record(
     run: &str,
     principal: Principal,
-    cause: Option<&str>,
+    cause: AbortCause,
 ) -> Map<String, Value> {
     let actor = json!({"kind": "controller", "user": {"uid": rustix::process::getuid().as_raw()}});
+    // Omit default `cause: "user"` per CONTRACTS.md §2(1); always record `via: "promotion"`.
     let mut payload = json!({
         "authorized_by": principal.authorized_by(),
         "recorded_by": {"kind": "controller"},
         "via": "promotion",
     });
-    if let Some(c) = cause {
-        payload["cause"] = json!(c);
+    if cause != AbortCause::User {
+        payload["cause"] = json!(cause);
     }
     let mut record = start::record("run.aborted", payload, actor, None, None);
     record.insert("run".into(), json!(run));
@@ -586,6 +882,10 @@ fn aborted_promotion_record(
 
 /// Promote a pending `abort.intent` into `run.aborted{via: "promotion"}` while
 /// holding `run.lock` (CONTRACTS.md §6.5). Callers MUST be out-of-scope.
+///
+/// Returns `Ok(true)` if `run.aborted` was recorded (or already ended),
+/// `Ok(false)` if `frozen 1` could not be confirmed (caller MUST NOT treat the
+/// run as promoted).
 pub fn promote_intent_locked(
     dir: &RunDir,
     common: &Path,
@@ -596,25 +896,23 @@ pub fn promote_intent_locked(
     scope: Option<&Scope>,
 ) -> Result<bool, (String, u8)> {
     if !intent_pending(dir, &read.ledger.records) {
+        return Ok(true);
+    }
+    let frozen_ok = confirm_frozen_for_abort(scope, common, run, Instant::now() + FREEZE_TIMEOUT)?;
+    if !frozen_ok {
         return Ok(false);
     }
-    if let Some(sc) = scope {
-        let _ = sc.freeze_nowait();
-        if !seams::disabled("frozen_wait") {
-            let frozen = sc
-                .wait_frozen(Instant::now() + FREEZE_TIMEOUT)
-                .unwrap_or(false);
-            if frozen {
-                seams::fault("freeze.confirmed")?;
-            }
+    let cause = match read_abort_intent(common, run) {
+        Ok(Some(intent)) => intent.cause,
+        Ok(None) => AbortCause::User,
+        Err(e) => {
+            return Err((format!("invalid abort.intent for run {run}: {e}"), 1));
         }
-    }
-    let run_dir = common.join("agent-flow").join("runs").join(run);
-    let cause = read_abort_intent(&run_dir).map(|i| i.cause);
-    let rec = aborted_promotion_record(run, principal, cause.as_deref());
+    };
+    let rec = aborted_promotion_record(run, principal, cause);
     match dir.append_locked(lock, rec, read.ledger.tail_hash()) {
         Ok(_seq) => Ok(true),
-        Err(AppendError::Conflict) => Err((
+        Err(AppendError::Conflict) | Err(AppendError::AbortedIntent) => Err((
             "the ledger changed under the run lock during promotion".to_owned(),
             1,
         )),
@@ -625,7 +923,7 @@ pub fn promote_intent_locked(
 // --- Scope / Leaf Kill Helpers (respecting AF_TEST_DISABLE=cgroup_kill) --------------------
 
 fn fallback_kill_direct_child(common: &Path, run: &str, leaf_name: &str) {
-    if let Some(receipt) = read_receipt(common, run, leaf_name)
+    if let Ok(Some(receipt)) = read_receipt_checked(common, run, leaf_name)
         && let Some(child) = receipt.child
         && let Some(pid) = rustix::process::Pid::from_raw(child.pid as i32)
     {
@@ -636,19 +934,17 @@ fn fallback_kill_direct_child(common: &Path, run: &str, leaf_name: &str) {
 pub fn kill_leaf(leaf: &Leaf, common: &Path, run: &str, deadline: Instant) -> io::Result<bool> {
     if seams::disabled("cgroup_kill") {
         fallback_kill_direct_child(common, run, leaf.name());
-        return Ok(leaf.members().map_or(true, |m| m.is_empty()));
+        return Ok(leaf.members()?.is_empty());
     }
     leaf.kill(deadline)
 }
 
 pub fn kill_scope(scope: &Scope, common: &Path, run: &str, deadline: Instant) -> io::Result<bool> {
     if seams::disabled("cgroup_kill") {
-        if let Ok(leaves) = scope.leaves() {
-            for leaf in &leaves {
-                fallback_kill_direct_child(common, run, leaf.name());
-            }
+        for leaf in scope.leaves()? {
+            fallback_kill_direct_child(common, run, leaf.name());
         }
-        return Ok(!scope.populated().unwrap_or(false));
+        return Ok(!scope.populated()?);
     }
     scope.kill(deadline)
 }
@@ -689,54 +985,112 @@ pub fn remove_run_verify_and_caches(
     }
 }
 
-pub fn remove_stale_intent_tmps(run_dir: &Path) {
-    let Ok(entries) = fs::read_dir(run_dir) else {
+pub fn remove_stale_intent_tmps(common: &Path, run: &str) {
+    let Ok(run_fd) = open_run_dirfd(common, run) else {
         return;
     };
-    for entry in entries.flatten() {
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+    let Ok(dir_iter) = Dir::read_from(&run_fd) else {
+        return;
+    };
+    let mut to_remove: Vec<String> = Vec::new();
+    for entry in dir_iter.flatten() {
+        let Ok(name) = entry.file_name().to_str() else {
             continue;
         };
         if let Some(inner) = name
             .strip_prefix("abort.intent.")
             .and_then(|s| s.strip_suffix(".tmp"))
         {
-            let dead = match inner.split_once('.') {
-                Some((pid_s, start_s)) => match (pid_s.parse::<u32>(), start_s.parse::<u64>()) {
-                    (Ok(pid), Ok(st)) => !still_running(pid, st),
-                    _ => true,
-                },
-                None => true,
+            let mut parts = inner.split('.');
+            let dead = match (
+                parts.next().and_then(|s| s.parse::<u32>().ok()),
+                parts.next().and_then(|s| s.parse::<u64>().ok()),
+            ) {
+                (Some(pid), Some(st)) => !still_running(pid, st),
+                _ => true,
             };
             if dead {
-                let _ = fs::remove_file(entry.path());
+                to_remove.push(name.to_owned());
             }
         }
     }
+    for name in to_remove {
+        let _ = unlinkat(&run_fd, &name, AtFlags::empty());
+    }
+}
+
+fn write_corrupt_aborted_marker(
+    dir: &RunDir,
+    lock: &RunLock,
+    run: &str,
+    read: &af_core::ledger::Read,
+) -> io::Result<()> {
+    if dir.has("aborted.json") {
+        return Ok(());
+    }
+    let kind = if matches!(read.error, Some(af_core::ReadError::SchemaAhead { .. })) {
+        "schema_ahead"
+    } else {
+        "corrupt"
+    };
+    let marker = json!({
+        "run": run,
+        "last_valid_hash": read.ledger.tail_hash(),
+        "valid_records": read.ledger.records.len(),
+        "kind": kind,
+        "corrupt": kind == "corrupt",
+        "archive": Value::Null,
+        "sealed": Value::Null,
+        "ts": crate::now_rfc3339(),
+    });
+    dir.write_sidecar(lock, "aborted.json", line(&marker).as_bytes())
 }
 
 /// Converge an aborted (or intent-pending) run (CONTRACTS.md §6.2 steps 0–8).
-/// Returns `Ok(true)` if converged, `Ok(false)` if work remains (e.g. lock_holder).
-pub fn reconcile_aborted_run(
+/// Returns exact [`ReconcileOutcome`] distinguishing `Converged`, `LockHolderPending`
+/// (eligible for 60s supervisor wait per §4.5), and `Pending(items)`.
+pub fn reconcile_aborted_run_outcome(
     leader: &Path,
     common: &Path,
     run: &str,
     deadline: Instant,
-) -> Result<bool, String> {
-    let run_dir = common.join("agent-flow").join("runs").join(run);
-    if !run_dir.is_dir() {
-        return Ok(true);
-    }
+) -> Result<ReconcileOutcome, String> {
+    let run_fd = match open_run_dirfd(common, run) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(ReconcileOutcome::Converged),
+        Err(e) => return Err(format!("open run dir {run}: {e}")),
+    };
+
+    let mut pending: Vec<String> = Vec::new();
+
     // Step 0: durable intent dir fsync.
-    if run_dir.join("abort.intent").exists() && !seams::disabled("intent_fsync") {
-        sync_dir(&run_dir);
+    if common
+        .join("agent-flow")
+        .join("runs")
+        .join(run)
+        .join("abort.intent")
+        .exists()
+        && !seams::disabled("intent_fsync")
+        && fsync(&run_fd).is_err()
+    {
+        pending.push("intent_durability".to_owned());
     }
 
-    let resolved = resolve_run_scope(common, run).ok().flatten();
+    let (resolved, scope) = match resolve_run_scope(common, run) {
+        Ok(Some(r)) => match r.root.open_scope(run) {
+            Ok(sc) => (Some(r), sc),
+            Err(_) => {
+                pending.push("scope".to_owned());
+                (Some(r), None)
+            }
+        },
+        Ok(None) => (None, None),
+        Err(_) => {
+            pending.push("scope".to_owned());
+            (None, None)
+        }
+    };
     let pinned_state_root = resolved.as_ref().and_then(|r| r.json.state_root.as_deref());
-    let scope = resolved
-        .as_ref()
-        .and_then(|r| r.root.open_scope(run).ok().flatten());
 
     // Step 1: lockless scope kill.
     if let Some(sc) = &scope {
@@ -746,26 +1100,64 @@ pub fn reconcile_aborted_run(
         seams::fault("reconcile.killed").map_err(|(m, _)| m)?;
     }
 
-    // Step 2: acquire run.lock, promote intent if pending, confirm empty under lock, release claim.
+    // Step 2: acquire run.lock, promote intent (or write aborted.json on corrupt ledger),
+    // confirm empty under lock, release claim.
     let dir = RunDir::open(common, run).map_err(|e| format!("open run {run}: {e}"))?;
     let lock_wait = deadline
         .saturating_duration_since(Instant::now())
         .min(GATE_LOCK_TIMEOUT);
     let lock = match dir.lock_timeout(lock_wait) {
         Ok(lock) => lock,
-        Err(_) => return Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            return Ok(ReconcileOutcome::LockHolderPending);
+        }
+        Err(e) => return Err(format!("lock run {run}: {e}")),
     };
 
-    let bytes = dir
-        .read_ledger()
-        .map_err(|e| format!("read ledger {run}: {e}"))?;
+    let bytes = match dir.read_ledger() {
+        Ok(b) => b,
+        Err(_) => {
+            drop(lock);
+            pending.push("ledger_unreadable".to_owned());
+            return Ok(ReconcileOutcome::Pending(pending));
+        }
+    };
     let read = af_core::read(&bytes, run);
     let principal = principal::of_run_scoped(Some(common), Some(run), &read.ledger.records);
 
-    if read.error.is_none() && intent_pending(&dir, &read.ledger.records) {
-        promote_intent_locked(&dir, common, run, &lock, &read, principal, scope.as_ref())
-            .map_err(|(m, _)| m)?;
-        seams::fault("reconcile.promoted").map_err(|(m, _)| m)?;
+    let mut promoted_or_ended = true;
+    if read.error.is_some() {
+        if dir.has("abort.intent") && !dir.has("aborted.json") {
+            if confirm_frozen_for_abort(
+                scope.as_ref(),
+                common,
+                run,
+                Instant::now() + FREEZE_TIMEOUT,
+            )
+            .map_err(|(m, _)| m)?
+            {
+                if write_corrupt_aborted_marker(&dir, &lock, run, &read).is_err() {
+                    promoted_or_ended = false;
+                    pending.push("promote".to_owned());
+                } else {
+                    seams::fault("reconcile.promoted").map_err(|(m, _)| m)?;
+                }
+            } else {
+                promoted_or_ended = false;
+                pending.push("promote".to_owned());
+            }
+        }
+    } else if intent_pending(&dir, &read.ledger.records) {
+        match promote_intent_locked(&dir, common, run, &lock, &read, principal, scope.as_ref()) {
+            Ok(true) => {
+                seams::fault("reconcile.promoted").map_err(|(m, _)| m)?;
+            }
+            Ok(false) => {
+                promoted_or_ended = false;
+                pending.push("promote".to_owned());
+            }
+            Err((m, _)) => return Err(m),
+        }
     }
 
     let mut empty_confirmed = true;
@@ -776,39 +1168,89 @@ pub fn reconcile_aborted_run(
             empty_confirmed = kill_scope(sc, common, run, kill_dl).unwrap_or(false);
             seams::fault("reconcile.emptied").map_err(|(m, _)| m)?;
         } else {
-            empty_confirmed = !sc.populated().unwrap_or(false);
+            empty_confirmed = !sc.populated().unwrap_or(true);
         }
     }
+    if !empty_confirmed {
+        pending.push("leaf".to_owned());
+    }
 
-    let _ = claim::release(leader, run);
+    if claim::release(leader, run).is_err() {
+        pending.push("claim".to_owned());
+    }
     seams::fault("reconcile.claim").map_err(|(m, _)| m)?;
     let records_for_cleanup = read.ledger.records;
     drop(lock);
 
-    if !empty_confirmed {
-        return Ok(false);
+    if !empty_confirmed || !promoted_or_ended {
+        return Ok(ReconcileOutcome::Pending(pending));
     }
 
     // Step 3: verify dirs, caches, receipts.
     remove_run_verify_and_caches(common, run, pinned_state_root, &records_for_cleanup);
-    remove_all_receipts(common, run);
+    if remove_all_receipts_checked(common, run).is_err() {
+        pending.push("receipt".to_owned());
+    }
 
     // Step 5: close committed start journal if still present.
-    if crate::journal::exists(common, run) {
-        let _ = crate::journal::close_committed(common, run);
+    if crate::journal::exists(common, run) && crate::journal::close_committed(common, run).is_err()
+    {
+        pending.push("start_journal".to_owned());
     }
 
     // Step 7: remove empty leaves and scope dir.
-    let mut scope_removed = true;
     if let Some(sc) = &scope {
-        scope_removed = sc.remove().unwrap_or(false);
+        match sc.remove() {
+            Ok(true) => {}
+            _ => pending.push("rmdir".to_owned()),
+        }
         seams::fault("reconcile.rmdir").map_err(|(m, _)| m)?;
     }
 
     // Step 8: stale temp files.
-    remove_stale_intent_tmps(&run_dir);
+    remove_stale_intent_tmps(common, run);
 
-    Ok(scope_removed)
+    if pending.is_empty() {
+        Ok(ReconcileOutcome::Converged)
+    } else {
+        Ok(ReconcileOutcome::Pending(pending))
+    }
+}
+
+/// Drive `reconcile_aborted_run_outcome` to convergence, retrying up to 60s
+/// ONLY when `LockHolderPending` (CONTRACTS.md §4.5, §12).
+fn drive_intent_takeover(leader: &Path, common: &Path, run: &str) -> LeafCleanupStatus {
+    let lock_cap = Instant::now() + SUP_RECONCILE_CAP;
+    loop {
+        match reconcile_aborted_run_outcome(leader, common, run, lock_cap) {
+            Ok(ReconcileOutcome::Converged) => {
+                return LeafCleanupStatus {
+                    emptied: true,
+                    removed: true,
+                };
+            }
+            Ok(ReconcileOutcome::LockHolderPending) if Instant::now() < lock_cap => {
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Ok(ReconcileOutcome::LockHolderPending) => {
+                return LeafCleanupStatus {
+                    emptied: false,
+                    removed: false,
+                };
+            }
+            Ok(ReconcileOutcome::Pending(items)) => {
+                let emptied = !items.iter().any(|w| w == "leaf" || w == "scope");
+                let removed = emptied && !items.iter().any(|w| w == "rmdir");
+                return LeafCleanupStatus { emptied, removed };
+            }
+            Err(_) => {
+                return LeafCleanupStatus {
+                    emptied: false,
+                    removed: false,
+                };
+            }
+        }
+    }
 }
 
 /// Out-of-scope sweep of other runs with pending `abort.intent` (CONTRACTS.md §6.6).
@@ -845,7 +1287,6 @@ pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, bu
         if Instant::now() >= deadline {
             break;
         }
-        // Only sweep runs that still have pending work (intent_pending or residue/scope).
         let Ok(dir) = RunDir::open(common, &run_id) else {
             continue;
         };
@@ -854,7 +1295,7 @@ pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, bu
                 let read = af_core::read(&bytes, &run_id);
                 intent_pending(&dir, &read.ledger.records)
                     || claim::exists(leader, &run_id)
-                    || receipts_dir(common, &run_id).exists()
+                    || has_any_receipt(common, &run_id).unwrap_or(true)
                     || resolve_run_scope(common, &run_id)
                         .ok()
                         .flatten()
@@ -864,7 +1305,7 @@ pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, bu
             Err(_) => true,
         };
         if needs_work {
-            let _ = reconcile_aborted_run(leader, common, &run_id, deadline);
+            let _ = reconcile_aborted_run_outcome(leader, common, &run_id, deadline);
         }
     }
 }
@@ -874,7 +1315,7 @@ pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, bu
 fn run_init(root_arg: Option<&Path>) -> Outcome {
     if principal::is_in_scope(None, None) {
         return Err((
-            "in_scope: cannot run `af scope init` from inside an execution scope".to_owned(),
+            "scope init: cannot run `af scope init` from inside an execution scope".to_owned(),
             2,
         ));
     }
@@ -914,9 +1355,10 @@ fn write_status_line(target: Option<&StatusTarget>, payload: &Value) -> io::Resu
             Ok(())
         }
         StatusTarget::Fd(fd) => {
-            let mut f = OpenOptions::new()
-                .write(true)
-                .open(format!("/proc/self/fd/{fd}"))?;
+            let raw = i32::try_from(*fd).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "status fd out of range")
+            })?;
+            let mut f = dup_fd_to_file(raw)?;
             f.write_all(text.as_bytes())?;
             f.flush()?;
             Ok(())
@@ -978,20 +1420,27 @@ fn locate_repo() -> Result<RepoCtx, (String, u8)> {
     })
 }
 
+fn map_lock_err(status: Option<&StatusTarget>, run: &str, err: io::Error) -> (String, u8) {
+    if err.kind() == io::ErrorKind::TimedOut {
+        let _ = write_status_line(status, &json!({"scope": "refused", "code": "busy"}));
+        (format!("busy: timed out waiting for run lock on {run}"), 3)
+    } else {
+        (format!("run lock on {run}: {err}"), 1)
+    }
+}
+
 fn run_exec(opts: &ScopeExecOpts) -> Outcome {
     let expected_ppid = current_ppid();
     let repo = locate_repo()?;
 
     if principal::is_in_scope(Some(&repo.common), Some(&opts.run)) {
-        return refuse(
-            opts.status.as_ref(),
-            "in_scope",
+        return Err((
+            "scope exec: cannot run `af scope exec` from inside an execution scope".to_owned(),
             2,
-            "cannot run `af scope exec` from inside an execution scope",
-        );
+        ));
     }
 
-    // Resolve pinned run scope FIRST (exit 78 if started without scope.json).
+    // Resolve pinned run scope FIRST (exit 78 if started without scope.json or unsupported grade).
     let resolved = match resolve_run_scope(&repo.common, &opts.run) {
         Ok(Some(r)) => r,
         Ok(None) => {
@@ -1033,18 +1482,10 @@ fn run_exec(opts: &ScopeExecOpts) -> Outcome {
         Duration::from_secs(2),
     );
 
-    // Gate Step 1: run.lock with 5s deadline.
-    let lock = match dir.lock_timeout(GATE_LOCK_TIMEOUT) {
-        Ok(lock) => lock,
-        Err(_) => {
-            return refuse(
-                opts.status.as_ref(),
-                "busy",
-                3,
-                format!("timed out waiting for run lock on {}", opts.run),
-            );
-        }
-    };
+    // Gate Step 1: run.lock with 5s deadline (only TimedOut -> 3 busy; other I/O -> 1).
+    let lock = dir
+        .lock_timeout(GATE_LOCK_TIMEOUT)
+        .map_err(|e| map_lock_err(opts.status.as_ref(), &opts.run, e))?;
 
     execute_gated(
         &repo,
@@ -1096,7 +1537,7 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
 
     if principal::is_in_scope(Some(&repo.common), Some(&run)) {
         return Err((
-            "in_scope: cannot run `af work` from inside an execution scope".to_owned(),
+            "work: cannot run `af work` from inside an execution scope".to_owned(),
             2,
         ));
     }
@@ -1116,7 +1557,9 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
     };
 
     let argv = if opts.argv.is_empty() {
-        resolve_default_work_argv(resolved.json.state_root.as_deref())?
+        let provider =
+            requested_provider_for_run(&repo.common, &run).unwrap_or_else(|| "claude".to_owned());
+        resolve_default_work_argv(resolved.json.state_root.as_deref(), &provider)?
     } else {
         opts.argv.clone()
     };
@@ -1139,12 +1582,9 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
 
     // CONTRACTS.md §3.2: acquire run.lock, read session task + latest attempt,
     // and hold THAT SAME lock through the gate.
-    let lock = match dir.lock_timeout(GATE_LOCK_TIMEOUT) {
-        Ok(lock) => lock,
-        Err(_) => {
-            return Err((format!("busy: timed out waiting for run lock on {run}"), 3));
-        }
-    };
+    let lock = dir
+        .lock_timeout(GATE_LOCK_TIMEOUT)
+        .map_err(|e| map_lock_err(None, &run, e))?;
 
     let bytes = dir
         .read_ledger()
@@ -1173,7 +1613,34 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
     )
 }
 
-fn resolve_default_work_argv(pinned_state: Option<&Path>) -> Result<Vec<String>, (String, u8)> {
+/// Read `start.requested.provider` for `run` from the repo control ledger
+/// (`<common>/agent-flow/control.jsonl`) if present (CONTRACTS.md §3.2).
+fn requested_provider_for_run(common: &Path, run: &str) -> Option<String> {
+    let path = common.join("agent-flow").join("control.jsonl");
+    let raw = fs::read_to_string(path).ok()?;
+    let mut found: Option<String> = None;
+    for line_str in raw.lines() {
+        let Ok(val) = serde_json::from_str::<Value>(line_str) else {
+            continue;
+        };
+        if val.get("type").and_then(Value::as_str) != Some("start.requested") {
+            continue;
+        }
+        let payload = val.get("payload").unwrap_or(&val);
+        if payload.get("run").and_then(Value::as_str) == Some(run)
+            && let Some(p) = payload.get("provider").and_then(Value::as_str)
+            && !p.is_empty()
+        {
+            found = Some(p.to_owned());
+        }
+    }
+    found
+}
+
+fn resolve_default_work_argv(
+    pinned_state: Option<&Path>,
+    provider: &str,
+) -> Result<Vec<String>, (String, u8)> {
     let state = match pinned_state {
         Some(p) => p.to_path_buf(),
         None => {
@@ -1197,14 +1664,15 @@ fn resolve_default_work_argv(pinned_state: Option<&Path>) -> Result<Vec<String>,
     })?;
     let provider_path = val
         .get("providers")
-        .and_then(|p| p.get("claude"))
+        .and_then(|p| p.get(provider))
         .and_then(|c| c.get("path"))
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| {
             (
-                "no_tools: claude provider is not configured in tools.lock.json; run `af tools resolve`"
-                    .to_owned(),
+                format!(
+                    "no_tools: provider {provider:?} is not configured in tools.lock.json; run `af tools resolve`"
+                ),
                 78,
             )
         })?;
@@ -1232,16 +1700,12 @@ fn execute_gated(
 ) -> Outcome {
     seams::fault("scope.locked")?;
 
-    // Helper closure to validate step 2 (desired == live + promotion) and step 3 (task/attempt).
-    let scope = resolved
-        .root
-        .scope(req.run)
-        .map_err(|e| (format!("scope exec: cannot open scope: {e}"), 1))?;
-
+    // Steps 2–4 MUST NOT create `run-<id>` cgroup before passing validation (#108 M7):
+    // use `open_scope` (no mkdir!) until Step 5!
     let (task, attempt) = {
         let mut live_sup_deadline: Option<Instant> = None;
+        let orphan_deadline = Instant::now() + ORPHAN_CLEANUP_DEADLINE;
         loop {
-            // Re-read ledger under current `lock`.
             let bytes = dir
                 .read_ledger()
                 .map_err(|e| (format!("scope exec: cannot read ledger: {e}"), 1))?;
@@ -1252,26 +1716,33 @@ fn execute_gated(
             // Step 2: check desired == live; promote pending intent if present.
             if !seams::disabled("spawn_gate") {
                 if intent_pending(dir, &read.ledger.records) {
-                    let _ = promote_intent_locked(
+                    let existing_scope = resolved
+                        .root
+                        .open_scope(req.run)
+                        .map_err(|e| (format!("scope exec: open scope: {e}"), 1))?;
+                    let promoted = promote_intent_locked(
                         dir,
                         &repo.common,
                         req.run,
                         &lock,
                         &read,
                         principal,
-                        Some(&scope),
-                    );
+                        existing_scope.as_ref(),
+                    )?;
                     drop(lock);
-                    return refuse(
-                        req.status,
-                        "run_not_live",
-                        2,
-                        format!("run {} has pending abort intent (promoted)", req.run),
-                    );
+                    let detail = if promoted {
+                        format!("run {} has pending abort intent (promoted)", req.run)
+                    } else {
+                        format!(
+                            "run {} has pending abort intent (freeze unconfirmed; promotion deferred)",
+                            req.run
+                        )
+                    };
+                    return refuse(req.status, "run_not_live", 2, detail);
                 }
                 match desired_state(dir, &read) {
                     DesiredState::Live => {}
-                    DesiredState::Aborted | DesiredState::Done | DesiredState::Unknown => {
+                    DesiredState::Aborted | DesiredState::Done => {
                         drop(lock);
                         return refuse(
                             req.status,
@@ -1279,6 +1750,16 @@ fn execute_gated(
                             2,
                             format!("run {} is not live", req.run),
                         );
+                    }
+                    DesiredState::Unknown => {
+                        drop(lock);
+                        return Err((
+                            format!(
+                                "scope exec: ledger for run {} is unreadable or damaged",
+                                req.run
+                            ),
+                            1,
+                        ));
                     }
                 }
             }
@@ -1329,23 +1810,30 @@ fn execute_gated(
                 },
             };
 
-            // Step 4: check existing `worker-*` leaves.
-            // - Any populated leaf with live supervisor -> `already_running`.
-            // - Any empty leaf with live supervisor (when `!gate_live_sup`) -> wait up to 2s
-            //   (dropping `run.lock` briefly so the old supervisor can acquire `run.lock` to clean up),
-            //   then re-acquire `run.lock` and re-check steps 2–4. If still live after 2s -> `already_running`.
-            // - Any leaf whose supervisor is dead (or missing receipt) -> orphan -> kill & remove, re-check.
-            let leaves = scope
-                .leaves()
-                .map_err(|e| (format!("scope exec: cannot list leaves: {e}"), 1))?;
+            // Step 4: inspect existing `worker-*` leaves via `open_scope` (NO mkdir!).
+            let existing_scope = resolved
+                .root
+                .open_scope(req.run)
+                .map_err(|e| (format!("scope exec: open scope: {e}"), 1))?;
+            let leaves = match &existing_scope {
+                Some(sc) => sc
+                    .leaves()
+                    .map_err(|e| (format!("scope exec: cannot list leaves: {e}"), 1))?,
+                None => Vec::new(),
+            };
+
             let mut need_wait_for_old_sup = false;
             let mut cleared_orphan = false;
             for existing in leaves {
                 if !existing.name().starts_with("worker-") {
                     continue;
                 }
-                let populated = existing.populated().unwrap_or(false);
-                let receipt = read_receipt(&repo.common, req.run, existing.name());
+                // Propagate `populated()` errors rather than treating unreadable leaves as empty!
+                let populated = existing
+                    .populated()
+                    .map_err(|e| (format!("scope exec: cannot read leaf populated: {e}"), 1))?;
+                let receipt = read_receipt_checked(&repo.common, req.run, existing.name())
+                    .map_err(|e| (format!("scope exec: cannot read receipt: {e}"), 1))?;
                 let sup_alive = receipt.as_ref().is_some_and(receipt_supervisor_alive);
 
                 if populated {
@@ -1358,23 +1846,51 @@ fn execute_gated(
                             format!("worker leaf {} already has active members", existing.name()),
                         );
                     }
-                    // Populated leaf with dead/zombie/missing supervisor -> orphan! Clear it.
-                    let _ = kill_leaf(
-                        &existing,
-                        &repo.common,
-                        req.run,
-                        Instant::now() + KILL_TIMEOUT,
-                    );
-                    let _ = existing.remove();
-                    remove_receipt(&repo.common, req.run, existing.name());
-                    cleared_orphan = true;
+                    if Instant::now() >= orphan_deadline {
+                        drop(lock);
+                        return Err((
+                            format!(
+                                "scope exec: timed out clearing orphan leaf {}",
+                                existing.name()
+                            ),
+                            1,
+                        ));
+                    }
+                    let rem = orphan_deadline.saturating_duration_since(Instant::now());
+                    let emptied = kill_leaf(&existing, &repo.common, req.run, Instant::now() + rem)
+                        .map_err(|e| (format!("scope exec: kill orphan leaf: {e}"), 1))?;
+                    let removed = if emptied {
+                        existing
+                            .remove()
+                            .map_err(|e| (format!("scope exec: remove orphan leaf: {e}"), 1))?
+                    } else {
+                        false
+                    };
+                    if emptied && removed {
+                        // Delete receipt ONLY AFTER leaf is confirmed empty and removed!
+                        remove_receipt_checked(&repo.common, req.run, existing.name())
+                            .map_err(|e| (format!("scope exec: remove orphan receipt: {e}"), 1))?;
+                        cleared_orphan = true;
+                    } else {
+                        drop(lock);
+                        return Err((
+                            format!(
+                                "scope exec: failed to empty/remove orphan leaf {} (emptied={emptied}, removed={removed})",
+                                existing.name()
+                            ),
+                            1,
+                        ));
+                    }
                 } else if sup_alive && !seams::disabled("gate_live_sup") {
-                    // Empty leaf, but old supervisor is still alive and cleaning up!
                     need_wait_for_old_sup = true;
                 } else if !sup_alive {
-                    // Empty orphan leaf with dead supervisor: clean up stale dir & receipt.
-                    let _ = existing.remove();
-                    remove_receipt(&repo.common, req.run, existing.name());
+                    let removed = existing
+                        .remove()
+                        .map_err(|e| (format!("scope exec: remove empty orphan leaf: {e}"), 1))?;
+                    if removed {
+                        remove_receipt_checked(&repo.common, req.run, existing.name())
+                            .map_err(|e| (format!("scope exec: remove orphan receipt: {e}"), 1))?;
+                    }
                 }
             }
 
@@ -1384,7 +1900,8 @@ fn execute_gated(
             if need_wait_for_old_sup {
                 let dl =
                     *live_sup_deadline.get_or_insert_with(|| Instant::now() + LIVE_SUPERVISOR_WAIT);
-                if Instant::now() >= dl {
+                let now = Instant::now();
+                if now >= dl {
                     drop(lock);
                     return refuse(
                         req.status,
@@ -1393,19 +1910,32 @@ fn execute_gated(
                         "previous worker supervisor is still finishing cleanup",
                     );
                 }
-                // Release run.lock briefly so the old supervisor can acquire run.lock for §4.5 cleanup!
+                // Release run.lock briefly so old supervisor can complete §4.5 cleanup,
+                // capping lock re-acquisition strictly to the remaining 2s budget!
                 drop(lock);
-                std::thread::sleep(Duration::from_millis(50));
-                lock = match dir.lock_timeout(GATE_LOCK_TIMEOUT) {
+                std::thread::sleep(
+                    Duration::from_millis(50).min(dl.saturating_duration_since(now)),
+                );
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return refuse(
+                        req.status,
+                        "already_running",
+                        2,
+                        "previous worker supervisor is still finishing cleanup",
+                    );
+                }
+                lock = match dir.lock_timeout(rem) {
                     Ok(l) => l,
-                    Err(_) => {
+                    Err(e) if e.kind() == io::ErrorKind::TimedOut => {
                         return refuse(
                             req.status,
-                            "busy",
-                            3,
-                            format!("timed out re-acquiring run lock on {}", req.run),
+                            "already_running",
+                            2,
+                            "previous worker supervisor held lock past 2s cleanup wait",
                         );
                     }
+                    Err(e) => return Err((format!("run lock on {}: {e}", req.run), 1)),
                 };
                 continue;
             }
@@ -1413,7 +1943,11 @@ fn execute_gated(
         }
     };
 
-    // Step 5: create leaf `worker-<attempt>`, write `preparing` receipt, build child command.
+    // Step 5: ONLY NOW create `run-<id>` scope and `worker-<attempt>` leaf, write `preparing` receipt.
+    let scope = resolved
+        .root
+        .scope(req.run)
+        .map_err(|e| (format!("scope exec: cannot create scope: {e}"), 1))?;
     let leaf_name = format!("worker-{attempt}");
     let leaf = scope.leaf(&leaf_name).map_err(|e| {
         (
@@ -1454,9 +1988,10 @@ fn execute_gated(
         &resolved.json,
     );
 
-    // Prepare watcher thread (activated strictly inside `after_admit_byte`).
+    // Prepare watcher thread (activated strictly inside `after_admit_byte`, 0.5s interval per §4.5,
+    // Condvar-notified on exit so normal teardown never stalls waiting for the 500ms sleep).
     let watch_active = Arc::new(AtomicBool::new(false));
-    let watch_stop = Arc::new(AtomicBool::new(false));
+    let watch_stop = Arc::new((Mutex::new(false), Condvar::new()));
     let intent_triggered = Arc::new(AtomicBool::new(false));
     let run_dir_path = repo.common.join("agent-flow").join("runs").join(req.run);
 
@@ -1471,18 +2006,31 @@ fn execute_gated(
         let common_c = repo.common.clone();
         let run_c = req.run.to_owned();
         Some(std::thread::spawn(move || {
-            while !ws.load(Ordering::Acquire) {
+            let (lock, cv) = &*ws;
+            let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while !*stopped {
                 if wa.load(Ordering::Acquire) && intent_path.exists() {
                     it.store(true, Ordering::Release);
-                    let _ = kill_leaf(
+                    drop(stopped);
+                    let emptied = kill_leaf(
                         &watch_leaf,
                         &common_c,
                         &run_c,
                         Instant::now() + KILL_TIMEOUT,
-                    );
-                    break;
+                    )
+                    .unwrap_or(false);
+                    if emptied {
+                        break;
+                    }
+                    stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if *stopped {
+                        break;
+                    }
                 }
-                std::thread::sleep(SUP_WATCH_INTERVAL);
+                let (guard, _) = cv
+                    .wait_timeout(stopped, SUP_WATCH_INTERVAL)
+                    .unwrap_or_else(|e| e.into_inner());
+                stopped = guard;
             }
         }))
     } else {
@@ -1491,6 +2039,7 @@ fn execute_gated(
 
     // Hold `run.lock` across `admit(...)` (Step 6) and release it inside `after_admit_byte` (Step 7).
     let lock_slot = Mutex::new(Some(lock));
+    let admitted_child: Mutex<Option<ProcessStamp>> = Mutex::new(None);
     let refused_step6 = AtomicBool::new(false);
     let intent_seen_step6 = AtomicBool::new(false);
     let confine = !seams::disabled("landlock");
@@ -1507,10 +2056,15 @@ fn execute_gated(
 
     let mut post_cleanup =
         |leaf_ref: &Leaf, reason: PostCleanupReason| -> io::Result<LeafCleanupStatus> {
-            watch_stop.store(true, Ordering::Release);
+            {
+                let (lock, cv) = &*watch_stop;
+                if let Ok(mut stopped) = lock.lock() {
+                    *stopped = true;
+                }
+                cv.notify_all();
+            }
 
-            // Intent takeover path (§4.5): if abort.intent appeared (and sup_watch is enabled),
-            // kill our leaf and drive reconciliation to convergence before exiting.
+            // Fast intent takeover path (§4.5).
             let saw_intent = intent_triggered.load(Ordering::Acquire) || dir.has("abort.intent");
             if saw_intent && !seams::disabled("sup_watch") {
                 let _ = kill_leaf(
@@ -1519,20 +2073,7 @@ fn execute_gated(
                     req.run,
                     Instant::now() + KILL_TIMEOUT,
                 );
-                let cap_deadline = Instant::now() + SUP_RECONCILE_CAP;
-                loop {
-                    match reconcile_aborted_run(&repo.leader, &repo.common, req.run, cap_deadline) {
-                        Ok(true) => break,
-                        Ok(false) if Instant::now() < cap_deadline => {
-                            std::thread::sleep(Duration::from_millis(150));
-                        }
-                        _ => break,
-                    }
-                }
-                return Ok(LeafCleanupStatus {
-                    emptied: true,
-                    removed: true,
-                });
+                return Ok(drive_intent_takeover(&repo.leader, &repo.common, req.run));
             }
 
             // Normal (no-intent) cleanup path (§4.5).
@@ -1548,8 +2089,14 @@ fn execute_gated(
                     Instant::now() + KILL_TIMEOUT,
                 )
                 .unwrap_or(false);
-                let removed = leaf_ref.remove().unwrap_or(false);
-                remove_receipt(&repo.common, req.run, leaf_ref.name());
+                let removed = if emptied {
+                    leaf_ref.remove().unwrap_or(false)
+                } else {
+                    false
+                };
+                if emptied && removed {
+                    let _ = remove_receipt_checked(&repo.common, req.run, leaf_ref.name());
+                }
                 return Ok(LeafCleanupStatus { emptied, removed });
             }
 
@@ -1561,9 +2108,33 @@ fn execute_gated(
                 });
             };
 
-            // Re-check receipt ownership under run.lock.
-            let owned = read_receipt(&repo.common, req.run, leaf_ref.name())
-                .is_some_and(|r| r.supervisor == sup_stamp && r.boot_id == boot_id);
+            // RE-CHECK `abort.intent` WHILE HOLDING `run.lock` (#108 M10) so intent published
+            // right after child exit or during lock wait is never missed!
+            if dir.has("abort.intent") && !seams::disabled("sup_watch") {
+                drop(cleanup_lock);
+                let _ = kill_leaf(
+                    leaf_ref,
+                    &repo.common,
+                    req.run,
+                    Instant::now() + KILL_TIMEOUT,
+                );
+                return Ok(drive_intent_takeover(&repo.leader, &repo.common, req.run));
+            }
+
+            // Verify receipt ownership under `run.lock` (both supervisor stamp AND child stamp!).
+            let expected_child = admitted_child.lock().ok().and_then(|g| *g);
+            let owned = match read_receipt_checked(&repo.common, req.run, leaf_ref.name()) {
+                Ok(Some(r)) => {
+                    r.supervisor == sup_stamp
+                        && r.boot_id == boot_id
+                        && match (expected_child, r.child) {
+                            (Some(exp), Some(actual)) => exp == actual,
+                            (Some(_), None) => false,
+                            (None, _) => true,
+                        }
+                }
+                Ok(None) | Err(_) => false,
+            };
             if !owned {
                 drop(cleanup_lock);
                 return Ok(LeafCleanupStatus {
@@ -1579,8 +2150,14 @@ fn execute_gated(
                 Instant::now() + KILL_TIMEOUT,
             )
             .unwrap_or(false);
-            let removed = leaf_ref.remove().unwrap_or(false);
-            remove_receipt(&repo.common, req.run, leaf_ref.name());
+            let removed = if emptied {
+                leaf_ref.remove().unwrap_or(false)
+            } else {
+                false
+            };
+            if emptied && removed {
+                let _ = remove_receipt_checked(&repo.common, req.run, leaf_ref.name());
+            }
             drop(cleanup_lock);
             Ok(LeafCleanupStatus { emptied, removed })
         };
@@ -1601,6 +2178,14 @@ fn execute_gated(
             }
         }
 
+        let child_stamp = ProcessStamp {
+            pid: child.pid,
+            start_time: child.start_time,
+        };
+        if let Ok(mut g) = admitted_child.lock() {
+            *g = Some(child_stamp);
+        }
+
         // Step 6 passed: write `admitted` receipt, then flush status line BEFORE exec!
         let admitted_receipt = LeafReceipt {
             schema: RECEIPT_SCHEMA,
@@ -1613,10 +2198,7 @@ fn execute_gated(
             supervisor: sup_stamp,
             boot_id: boot_id.clone(),
             created,
-            child: Some(ProcessStamp {
-                pid: child.pid,
-                start_time: child.start_time,
-            }),
+            child: Some(child_stamp),
             argv0: Some(req.argv[0].clone()),
         };
         write_receipt(&repo.common, req.run, &admitted_receipt)?;
@@ -1646,11 +2228,29 @@ fn execute_gated(
 
     let run_result = run_admitted_in_leaf(cmd, limits, admission, &mut admit);
 
-    // Ensure lock is released and watcher thread is joined on all exit paths.
+    // On pre-admission error, remove our preparing receipt STRICTLY WHILE STILL HOLDING
+    // `run.lock` (BEFORE releasing `lock_slot` and joining watcher — #108 M9)!
+    if run_result.is_err()
+        && let Ok(guard) = lock_slot.lock()
+        && guard.is_some()
+        && let Ok(Some(r)) = read_receipt_checked(&repo.common, req.run, &leaf_name)
+        && r.supervisor == sup_stamp
+        && r.boot_id == boot_id
+    {
+        let _ = remove_receipt_checked(&repo.common, req.run, &leaf_name);
+    }
+
+    // Now release lock and join watcher cleanly.
     if let Ok(mut guard) = lock_slot.lock() {
         let _ = guard.take();
     }
-    watch_stop.store(true, Ordering::Release);
+    {
+        let (lock, cv) = &*watch_stop;
+        if let Ok(mut stopped) = lock.lock() {
+            *stopped = true;
+        }
+        cv.notify_all();
+    }
     if let Some(handle) = watcher_handle {
         let _ = handle.join();
     }
@@ -1677,20 +2277,15 @@ fn execute_gated(
             Ok((String::new(), code))
         }
         Err(e) => {
-            // Remove preparing receipt on pre-admission failure/refusal.
-            remove_receipt(&repo.common, req.run, &leaf_name);
             if refused_step6.load(Ordering::Acquire) {
                 let _ = write_status_line(
                     req.status,
                     &json!({"scope": "refused", "code": "run_not_live"}),
                 );
-                if intent_seen_step6.load(Ordering::Acquire) && !seams::disabled("sup_watch") {
-                    let _ = reconcile_aborted_run(
-                        &repo.leader,
-                        &repo.common,
-                        req.run,
-                        Instant::now() + Duration::from_secs(10),
-                    );
+                // CONTRACTS.md §5.1 step 6: if Step 6 saw `abort.intent`, this process
+                // drives full convergence takeover cleanly (regardless of `sup_watch`!).
+                if intent_seen_step6.load(Ordering::Acquire) {
+                    let _ = drive_intent_takeover(&repo.leader, &repo.common, req.run);
                 }
                 return Err((
                     format!("run_not_live: run {} became non-live before admit", req.run),
@@ -1838,7 +2433,8 @@ pub fn doctor_self_json() -> Value {
     })
 }
 
-/// Read-only scan of runs in `common` that still have pending abort/cleanup work.
+/// Read-only scan of runs in `common` that still have pending abort/cleanup work,
+/// including ledger I/O failures and leftover cgroup scopes (`#108` M17).
 pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
     let runs_dir = common.join("agent-flow").join("runs");
     let Ok(entries) = fs::read_dir(&runs_dir) else {
@@ -1862,21 +2458,32 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
             continue;
         }
         let mut pending: Vec<String> = Vec::new();
-        if let Ok(bytes) = dir.read_ledger() {
-            let read = af_core::read(&bytes, &run_id);
-            if intent_pending(&dir, &read.ledger.records) {
-                pending.push("promote".to_owned());
+        match dir.read_ledger() {
+            Ok(bytes) => {
+                let read = af_core::read(&bytes, &run_id);
+                if intent_pending(&dir, &read.ledger.records) {
+                    pending.push("promote".to_owned());
+                }
+            }
+            Err(_) => {
+                pending.push("ledger_unreadable".to_owned());
             }
         }
         if claim::exists(leader, &run_id) {
             pending.push("claim".to_owned());
         }
-        if receipts_dir(common, &run_id)
-            .read_dir()
-            .ok()
-            .is_some_and(|mut it| it.any(|e| e.is_ok()))
-        {
+        if has_any_receipt(common, &run_id).unwrap_or(true) {
             pending.push("receipt".to_owned());
+        }
+        let run_dir = runs_dir.join(&run_id);
+        if let Ok(Some(root)) = Root::from_run(&run_dir)
+            && let Ok(Some(sc)) = root.open_scope(&run_id)
+        {
+            if sc.populated().unwrap_or(true) {
+                pending.push("leaf".to_owned());
+            } else {
+                pending.push("rmdir".to_owned());
+            }
         }
         if !pending.is_empty() {
             out.push(json!({
@@ -2007,7 +2614,6 @@ mod tests {
         );
 
         for bad in [
-            // Missing `--` or empty argv
             &[
                 "exec",
                 "--run",
@@ -2027,7 +2633,6 @@ mod tests {
                 "1",
                 "--",
             ][..],
-            // Both status-fd and status-file
             &[
                 "exec",
                 "--run",
@@ -2043,7 +2648,6 @@ mod tests {
                 "--",
                 "true",
             ][..],
-            // Invalid role
             &[
                 "exec",
                 "--run",
@@ -2055,7 +2659,6 @@ mod tests {
                 "--",
                 "true",
             ][..],
-            // Invalid stdio
             &[
                 "exec",
                 "--run",
@@ -2117,5 +2720,28 @@ mod tests {
         assert!(!s.contains("child"));
         assert!(!s.contains("argv0"));
         assert_eq!(serde_json::from_str::<LeafReceipt>(&s).unwrap(), prep);
+    }
+
+    #[test]
+    fn promotion_record_omits_default_user_cause_and_sets_via_promotion() {
+        let rec_user = aborted_promotion_record(SAMPLE_RUN, Principal::Human, AbortCause::User);
+        assert_eq!(rec_user["payload"]["via"], json!("promotion"));
+        assert!(rec_user["payload"].get("cause").is_none());
+
+        let rec_hold = aborted_promotion_record(SAMPLE_RUN, Principal::Human, AbortCause::Hold);
+        assert_eq!(rec_hold["payload"]["via"], json!("promotion"));
+        assert_eq!(rec_hold["payload"]["cause"], json!("hold"));
+    }
+
+    #[test]
+    fn abort_intent_rejects_unknown_cause_and_fields() {
+        let bad = r#"{"schema":1,"run":"0194b8c0-1234-7000-8000-000000000001","cause":"sk-secret","ts":1}"#;
+        assert!(serde_json::from_str::<AbortIntent>(bad).is_err());
+        let ok =
+            r#"{"schema":1,"run":"0194b8c0-1234-7000-8000-000000000001","cause":"user","ts":1}"#;
+        assert_eq!(
+            serde_json::from_str::<AbortIntent>(ok).unwrap().cause,
+            AbortCause::User
+        );
     }
 }
