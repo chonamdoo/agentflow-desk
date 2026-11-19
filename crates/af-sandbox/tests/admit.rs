@@ -374,6 +374,7 @@ fn handle_helper_if_set() -> bool {
             std::process::exit(0);
         }
         "supervisor_host" => {
+            let expected_ppid = u32::try_from(unsafe { libc::getppid() }).unwrap_or(0);
             let state_dir = PathBuf::from(std::env::var_os(HELPER_ROOT_ENV).expect("HELPER_ROOT"));
             let run = std::env::var(HELPER_RUN_ENV).expect("HELPER_RUN");
             let leaf_name = std::env::var(HELPER_LEAF_ENV).expect("HELPER_LEAF");
@@ -386,12 +387,8 @@ fn handle_helper_if_set() -> bool {
             let scope = root.scope(&run).unwrap();
             let leaf = scope.leaf(&leaf_name).unwrap();
             let cmd = self_helper_cmd("child_survives_exec", &child_mode, &dir);
-            let opts = LeafAdmission {
-                leaf: &leaf,
-                stdio,
-                confine: false,
-                join_timeout: Duration::from_secs(5),
-            };
+            let opts = LeafAdmission::new(&leaf, stdio, false, Duration::from_secs(5))
+                .with_expected_ppid(expected_ppid);
             let outcome = supervise::run_admitted_in_leaf(
                 cmd,
                 Limits {
@@ -401,6 +398,9 @@ fn handle_helper_if_set() -> bool {
                 },
                 opts,
                 &mut |id| {
+                    if stdio == StdioMode::Inherit {
+                        assert_eq!(id.pgid, 0, "Inherit mode must not expose supervisor PGID");
+                    }
                     fs::write(
                         dir.join("admitted.id"),
                         format!("{} {}\n", id.pid, id.start_time),
@@ -408,6 +408,12 @@ fn handle_helper_if_set() -> bool {
                 },
             )
             .expect("run_admitted_in_leaf");
+            if stdio == StdioMode::Inherit {
+                assert_eq!(
+                    outcome.pgid, None,
+                    "Inherit Outcome.pgid must be None to avoid exposing supervisor PGID"
+                );
+            }
             std::process::exit(outcome.exit_code.unwrap_or(0));
         }
         "parent_spawns_supervisor" => {
@@ -516,12 +522,7 @@ fn handle_helper_if_set() -> bool {
                 let outcome = supervise::run_admitted_in_leaf(
                     cmd,
                     default_limits(),
-                    LeafAdmission {
-                        leaf: &leaf_a,
-                        stdio: StdioMode::Pipe,
-                        confine: true,
-                        join_timeout: Duration::from_secs(5),
-                    },
+                    LeafAdmission::new(&leaf_a, StdioMode::Pipe, true, Duration::from_secs(5)),
                     &mut |_| Ok(()),
                 )
                 .expect("run_admitted_in_leaf");
@@ -575,21 +576,33 @@ fn handle_helper_if_set() -> bool {
             std::process::exit(0);
         }
         "spawn_moved_outside_and_exit" => {
+            use std::os::unix::ffi::OsStrExt;
             let outside_procs =
                 PathBuf::from(std::env::var_os(HELPER_OTHER_LEAF_ENV).expect("outside_procs"));
+            let procs_c =
+                std::ffi::CString::new(outside_procs.as_os_str().as_bytes()).expect("CString");
             let mut sub = Command::new("sleep");
             sub.arg("60")
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let procs_clone = outside_procs.clone();
+            // SAFETY: pre-allocated CString + raw async-signal-safe syscalls only.
             unsafe {
                 sub.pre_exec(move || {
                     if libc::setsid() == -1 {
                         return Err(std::io::Error::last_os_error());
                     }
-                    let mut f = fs::OpenOptions::new().write(true).open(&procs_clone)?;
-                    f.write_all(b"0")?;
+                    let fd = libc::open(procs_c.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                    if fd < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let zero: [u8; 1] = *b"0";
+                    let written = libc::write(fd, zero.as_ptr().cast(), 1);
+                    let err = std::io::Error::last_os_error();
+                    libc::close(fd);
+                    if written != 1 {
+                        return Err(err);
+                    }
                     Ok(())
                 });
             }
@@ -599,16 +612,249 @@ fn handle_helper_if_set() -> bool {
             fs::write(dir.join("outside.id"), format!("{pid} {st}\n")).unwrap();
             std::process::exit(0);
         }
+        "isolated_kill_outside_runner" => {
+            let state_dir = PathBuf::from(std::env::var_os(HELPER_ROOT_ENV).expect("HELPER_ROOT"));
+            let root = Root::from_template(&state_dir).unwrap().expect("root");
+            let scope = root.scope("no-touch-out").unwrap();
+            let leaf = scope.leaf("worker-1").unwrap();
+            let outside_scope = root.scope("outside-run").unwrap();
+            let outside_leaf = outside_scope.leaf("bystander").unwrap();
+
+            let pg_bystander = ChildGuard::new(
+                Command::new("sleep")
+                    .arg("60")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn pg bystander"),
+            );
+            let b_pid = pg_bystander.id();
+            let b_st = supervise::start_time_of(b_pid).expect("bystander start_time");
+
+            let outside_procs = root
+                .path()
+                .join("run-outside-run")
+                .join("bystander")
+                .join("cgroup.procs");
+            let mut cmd = self_helper_cmd(
+                "kill_does_not_touch_outside_leaf",
+                "spawn_moved_outside_and_exit",
+                &dir,
+            );
+            cmd.env(HELPER_OTHER_LEAF_ENV, &outside_procs);
+
+            let outcome = supervise::run_admitted_in_leaf(
+                cmd,
+                default_limits(),
+                LeafAdmission::new(&leaf, StdioMode::Inherit, false, Duration::from_secs(5)),
+                &mut |_| Ok(()),
+            )
+            .expect("run_admitted_in_leaf");
+            assert_eq!(outcome.exit_code, Some(0));
+
+            let (moved_pid, moved_st) =
+                read_pid_start(&dir.join("outside.id")).expect("outside.id");
+            assert!(
+                still_running(moved_pid, moved_st),
+                "process moved outside the leaf must NOT be killed by Grade A leaf cleanup"
+            );
+            assert!(
+                still_running(b_pid, b_st),
+                "outside process sharing supervisor process group must NOT be killed"
+            );
+
+            let _ = outside_leaf.kill(Instant::now() + Duration::from_secs(3));
+            let _ = outside_scope.remove();
+            drop(pg_bystander);
+            std::process::exit(0);
+        }
         "tty_echo_child" => {
             let is_tty = unsafe { libc::isatty(0) };
+            let fg_pgrp = unsafe { libc::tcgetpgrp(0) };
+            let my_pgrp = unsafe { libc::getpgrp() };
+            let tcgetpgrp_match = i32::from(fg_pgrp == my_pgrp && fg_pgrp > 0);
             let mut line = String::new();
             std::io::stdin().read_line(&mut line).expect("read_line");
             println!(
-                "ISATTY={is_tty} ECHO={}",
+                "ISATTY={is_tty} TCGETPGRP_MATCH={tcgetpgrp_match} ECHO={}",
                 line.trim_end_matches(['\r', '\n'])
             );
             std::io::stdout().flush().unwrap();
             std::process::exit(0);
+        }
+        "try_clone3_into_cgroup" => {
+            use std::os::unix::ffi::OsStrExt;
+            const CLONE_INTO_CGROUP: u64 = 0x2000_00000;
+            #[repr(C)]
+            struct CloneArgs {
+                flags: u64,
+                pidfd: u64,
+                child_tid: u64,
+                parent_tid: u64,
+                exit_signal: u64,
+                stack: u64,
+                stack_size: u64,
+                tls: u64,
+                set_tid: u64,
+                set_tid_size: u64,
+                cgroup: u64,
+            }
+            let target_dir =
+                PathBuf::from(std::env::var_os(HELPER_OTHER_LEAF_ENV).expect("target_dir"));
+            let c_path =
+                std::ffi::CString::new(target_dir.as_os_str().as_bytes()).expect("CString");
+            let cg_fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            assert!(cg_fd >= 0, "O_PATH open on target leaf dir failed");
+            let args = CloneArgs {
+                flags: CLONE_INTO_CGROUP,
+                pidfd: 0,
+                child_tid: 0,
+                parent_tid: 0,
+                exit_signal: libc::SIGCHLD as u64,
+                stack: 0,
+                stack_size: 0,
+                tls: 0,
+                set_tid: 0,
+                set_tid_size: 0,
+                cgroup: cg_fd as u64,
+            };
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_clone3,
+                    (&args as *const CloneArgs) as libc::c_long,
+                    std::mem::size_of::<CloneArgs>() as libc::c_long,
+                )
+            };
+            if rc == 0 {
+                unsafe { libc::_exit(0) };
+            }
+            let clone3_err = if rc < 0 {
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            } else {
+                let mut status: libc::c_int = 0;
+                unsafe { libc::waitpid(rc as libc::pid_t, &mut status, 0) };
+                0
+            };
+            unsafe { libc::close(cg_fd) };
+            let thread_ok = std::thread::spawn(|| 42u32).join().unwrap_or(0) == 42;
+            println!("CLONE3_ERR={clone3_err} THREAD_OK={thread_ok}");
+            std::process::exit(0);
+        }
+        "ancestor_inode_alias_runner" => {
+            // Mount both a cgroup2 alias at `dir/cg-sibling` (so `dir` enters
+            // the Landlock ancestor walk) AND a bind mount of `/sys/fs` at
+            // `dir/sysfs-alias` (a direct sibling in `dir` sharing `/sys/fs`'s
+            // inode!). Without `(st_dev, st_ino)` deduplication, Landlock would
+            // attach a write rule directly to `/sys/fs`'s inode and bypass
+            // `/sys/fs/cgroup` write blocking!
+            let alias_sysfs = dir.join("sysfs-alias");
+            let alias_cg = dir.join("cg-sibling");
+            let wt = dir.join("worktree");
+            fs::create_dir_all(&alias_sysfs).unwrap();
+            fs::create_dir_all(&alias_cg).unwrap();
+            fs::create_dir_all(&wt).unwrap();
+            let st1 = Command::new("mount")
+                .args(["-t", "cgroup2", "none"])
+                .arg(&alias_cg)
+                .status()
+                .expect("mount -t cgroup2");
+            assert!(st1.success(), "mount -t cgroup2 failed");
+            let st2 = Command::new("mount")
+                .args(["--bind", "/sys/fs"])
+                .arg(&alias_sysfs)
+                .status()
+                .expect("mount --bind /sys/fs");
+            assert!(st2.success(), "mount --bind /sys/fs failed");
+
+            let run_result = std::panic::catch_unwind(|| {
+                let base = PathBuf::from("/sys/fs/cgroup");
+                let env = TestEnv::new(&base, "inode-alias");
+                let scope = env.root.scope("inode-run").unwrap();
+                let leaf_a = scope.leaf("leaf-a").unwrap();
+                let leaf_b = scope.leaf("leaf-b").unwrap();
+
+                let rel_b = env
+                    .root
+                    .path()
+                    .strip_prefix(&base)
+                    .unwrap()
+                    .join("run-inode-run")
+                    .join("leaf-b")
+                    .join("cgroup.procs");
+                let primary_procs = base.join(&rel_b);
+                assert!(primary_procs.exists(), "primary_procs missing");
+
+                let mut cmd = self_helper_cmd(
+                    "worker_cannot_migrate_via_ancestor_inode_alias",
+                    "try_alias_migrate",
+                    &dir,
+                );
+                cmd.env(HELPER_EXTRA_ENV, &wt)
+                    .env(HELPER_LEAF_ENV, &primary_procs)
+                    .env(HELPER_OTHER_LEAF_ENV, &primary_procs);
+                let outcome = supervise::run_admitted_in_leaf(
+                    cmd,
+                    default_limits(),
+                    LeafAdmission::new(&leaf_a, StdioMode::Pipe, true, Duration::from_secs(5)),
+                    &mut |_| Ok(()),
+                )
+                .expect("run_admitted_in_leaf");
+                assert_eq!(
+                    outcome.exit_code,
+                    Some(0),
+                    "stderr={}",
+                    String::from_utf8_lossy(&outcome.stderr)
+                );
+                let out = String::from_utf8_lossy(&outcome.stdout);
+                assert!(
+                    out.contains(&format!("PRIMARY_ERR={}", libc::EACCES)),
+                    "primary cgroup2 write must STILL fail with EACCES despite /sys/fs bind alias: {out}"
+                );
+                assert_eq!(fs::read_to_string(wt.join("work.txt")).unwrap(), "ok\n");
+                let _ = leaf_b.remove();
+                let _ = scope.remove();
+            });
+            let _ = Command::new("umount").arg(&alias_sysfs).status();
+            let _ = Command::new("umount").arg(&alias_cg).status();
+            let _ = fs::remove_dir(&alias_sysfs);
+            let _ = fs::remove_dir(&alias_cg);
+            match run_result {
+                Ok(()) => std::process::exit(0),
+                Err(_) => std::process::exit(1),
+            }
+        }
+        "inherit_cgroup_stdio_runner" => {
+            let state_dir = PathBuf::from(std::env::var_os(HELPER_ROOT_ENV).expect("HELPER_ROOT"));
+            let root = Root::from_template(&state_dir).unwrap().expect("root");
+            let scope = root.scope("stdio-cg").unwrap();
+            let leaf_a = scope.leaf("leaf-a").unwrap();
+            let cmd = self_helper_cmd("inherit_refuses_cgroup_stdio_fd", "touch_marker", &dir);
+            let res = supervise::run_admitted_in_leaf(
+                cmd,
+                default_limits(),
+                LeafAdmission::new(&leaf_a, StdioMode::Inherit, true, Duration::from_secs(5)),
+                &mut |_| Ok(()),
+            );
+            match res {
+                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                    assert!(
+                        scope.open_leaf("leaf-a").unwrap().is_none(),
+                        "refused leaf must be removed"
+                    );
+                    assert!(
+                        !dir.join("executed").exists(),
+                        "child must not execute when stdio holds cgroup2 fd"
+                    );
+                    std::process::exit(0);
+                }
+                other => panic!("expected PermissionDenied, got {other:?}"),
+            }
         }
         other => panic!("unknown helper mode: {other}"),
     }
@@ -638,12 +884,7 @@ fn child_survives_exec() {
         let outcome = supervise::run_admitted_in_leaf(
             cmd,
             default_limits(),
-            LeafAdmission {
-                leaf: &leaf,
-                stdio: StdioMode::Pipe,
-                confine: false,
-                join_timeout: Duration::from_secs(5),
-            },
+            LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(5)),
             &mut move |id| {
                 let f = Arc::clone(&flag);
                 let l = leaf_obs.try_clone()?;
@@ -688,12 +929,7 @@ fn child_is_in_leaf_before_exec() {
         let outcome = supervise::run_admitted_in_leaf(
             cmd,
             default_limits(),
-            LeafAdmission {
-                leaf: &leaf,
-                stdio: StdioMode::Pipe,
-                confine: false,
-                join_timeout: Duration::from_secs(5),
-            },
+            LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(5)),
             &mut |_| Ok(()),
         )
         .expect("run_admitted_in_leaf");
@@ -731,12 +967,7 @@ fn join_seen_while_frozen() {
         let outcome = supervise::run_admitted_in_leaf(
             cmd,
             default_limits(),
-            LeafAdmission {
-                leaf: &leaf,
-                stdio: StdioMode::Pipe,
-                confine: false,
-                join_timeout: Duration::from_secs(5),
-            },
+            LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(5)),
             &mut |id| {
                 assert!(
                     scope.frozen()?,
@@ -778,15 +1009,12 @@ fn no_exec_without_admit() {
         let res = supervise::run_admitted_in_leaf(
             cmd,
             default_limits(),
-            LeafAdmission {
-                leaf: &leaf,
-                stdio: StdioMode::Pipe,
-                confine: false,
-                join_timeout: Duration::from_secs(5),
-            },
+            LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(5)),
             &mut |_id| {
-                // Kill the leaf without sending admission byte and refuse admission.
-                let _ = leaf.kill(Instant::now() + Duration::from_secs(3));
+                // Hold for 1s BEFORE refusing without sending the admission byte:
+                // if the admission gate is disabled, the child execs and creates
+                // the marker file during this window, failing the test.
+                std::thread::sleep(Duration::from_secs(1));
                 Err(std::io::Error::other("admission refused"))
             },
         );
@@ -796,7 +1024,10 @@ fn no_exec_without_admit() {
             !dir.join("executed").exists(),
             "child command must NEVER execute without admission byte"
         );
-        let _ = leaf.remove();
+        assert!(
+            scope.open_leaf("worker-1").unwrap().is_none(),
+            "refused admission must remove the leaf directory"
+        );
         let _ = scope.remove();
     });
 }
@@ -829,18 +1060,19 @@ fn supervisor_sigkill_kills_child() {
         assert!(still_running(child_pid, child_st));
         assert!(leaf.members().unwrap().contains(&child_pid));
 
-        // SIGKILL the supervisor directly.
+        // SIGKILL the supervisor directly and start the 1s timer immediately.
+        let kill_at = Instant::now();
         unsafe {
             libc::kill(libc::pid_t::try_from(sup.id()).unwrap(), libc::SIGKILL);
         }
-        let _ = sup.wait_timeout(Duration::from_secs(3));
-
+        let deadline = kill_at + Duration::from_secs(1);
         assert!(
-            wait_until(Duration::from_secs(1), || !still_running(
-                child_pid, child_st
-            )),
+            wait_until(deadline.saturating_duration_since(Instant::now()), || {
+                !still_running(child_pid, child_st)
+            }),
             "direct child must die within 1s of supervisor SIGKILL (PR_SET_PDEATHSIG)"
         );
+        let _ = sup.wait_timeout(Duration::from_secs(2));
     });
 }
 
@@ -860,12 +1092,7 @@ fn supervisor_exit_empties_leaf() {
         let outcome = supervise::run_admitted_in_leaf(
             cmd,
             default_limits(),
-            LeafAdmission {
-                leaf: &leaf,
-                stdio: StdioMode::Pipe,
-                confine: false,
-                join_timeout: Duration::from_secs(5),
-            },
+            LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(5)),
             &mut |_| Ok(()),
         )
         .expect("run_admitted_in_leaf");
@@ -913,19 +1140,20 @@ fn parent_death_ends_leaf() {
         let (child_pid, child_st) = read_pid_start(&dir.join("child.id")).expect("child.id");
         assert!(still_running(child_pid, child_st));
 
-        // SIGKILL the supervisor's parent!
+        // SIGKILL the supervisor's parent and start the 2s timer immediately!
+        let kill_at = Instant::now();
         unsafe {
             libc::kill(libc::pid_t::try_from(parent.id()).unwrap(), libc::SIGKILL);
         }
-        let _ = parent.wait_timeout(Duration::from_secs(3));
-
+        let deadline = kill_at + Duration::from_secs(2);
         assert!(
-            wait_until(Duration::from_secs(2), || {
+            wait_until(deadline.saturating_duration_since(Instant::now()), || {
                 scope.open_leaf("worker-1").is_ok_and(|l| l.is_none())
                     && !scope.populated().unwrap_or(true)
             }),
             "leaf must be emptied and removed within 2s of supervisor parent SIGKILL"
         );
+        let _ = parent.wait_timeout(Duration::from_secs(2));
         assert!(!still_running(child_pid, child_st));
     });
 }
@@ -955,12 +1183,7 @@ fn worker_cannot_migrate() {
         let outcome = supervise::run_admitted_in_leaf(
             cmd,
             default_limits(),
-            LeafAdmission {
-                leaf: &leaf_a,
-                stdio: StdioMode::Pipe,
-                confine: true,
-                join_timeout: Duration::from_secs(5),
-            },
+            LeafAdmission::new(&leaf_a, StdioMode::Pipe, true, Duration::from_secs(5)),
             &mut |_| Ok(()),
         )
         .expect("run_admitted_in_leaf");
@@ -997,6 +1220,65 @@ fn worker_cannot_migrate() {
     });
 }
 
+fn run_unshare_mount_helper(test_name: &str, mode: &str, dir: &Path) {
+    let exe = std::env::current_exe().expect("current_exe");
+    let mut cmd = if unsafe { libc::geteuid() } == 0 {
+        let mut c = Command::new("unshare");
+        c.args(["-m", "--", "env"]);
+        c
+    } else {
+        let mut c = Command::new("sudo");
+        // Explicitly pass helper env + AF_TEST_DISABLE through `env` so
+        // sudo's default env_reset never strips them.
+        c.args(["-n", "unshare", "-m", "--", "env"]);
+        c
+    };
+    cmd.arg(format!("{HELPER_MODE_ENV}={mode}"))
+        .arg(format!("{HELPER_DIR_ENV}={}", dir.display()));
+    if let Ok(disable) = std::env::var("AF_TEST_DISABLE") {
+        cmd.arg(format!("AF_TEST_DISABLE={disable}"));
+    }
+    cmd.arg(&exe)
+        .args(["--exact", test_name, "--nocapture"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = ChildGuard::new(cmd.spawn().expect("spawn unshare mount helper"));
+    let status = child
+        .wait_timeout(Duration::from_secs(15))
+        .expect("wait unshare helper");
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    if let Some(c) = child.0.as_mut() {
+        if let Some(mut s) = c.stdout.take() {
+            let _ = s.read_to_end(&mut stdout);
+        }
+        if let Some(mut s) = c.stderr.take() {
+            let _ = s.read_to_end(&mut stderr);
+        }
+        if status.is_none() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "{test_name} unshare mount helper timed out after 15s:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr)
+        )
+    });
+    assert!(
+        status.success(),
+        "{test_name} failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        status.code(),
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
+}
+
 #[test]
 fn worker_cannot_migrate_via_alias_mount() {
     if handle_helper_if_set() {
@@ -1009,106 +1291,44 @@ fn worker_cannot_migrate_via_alias_mount() {
     ));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-
-    let exe = std::env::current_exe().expect("current_exe");
-    let mut cmd = if unsafe { libc::geteuid() } == 0 {
-        let mut c = Command::new("unshare");
-        c.args(["-m", "--"]);
-        c
-    } else {
-        let mut c = Command::new("sudo");
-        c.args(["-n", "unshare", "-m", "--"]);
-        c
-    };
-    cmd.arg(&exe)
-        .args([
-            "--exact",
-            "worker_cannot_migrate_via_alias_mount",
-            "--nocapture",
-        ])
-        .env(HELPER_MODE_ENV, "alias_mount_runner")
-        .env(HELPER_DIR_ENV, &dir);
-    if let Ok(disable) = std::env::var("AF_TEST_DISABLE") {
-        cmd.env("AF_TEST_DISABLE", disable);
-    }
-    let out = cmd
-        .output()
-        .expect("spawn alias_mount_runner via unshare -m");
-    let _ = fs::remove_dir_all(&dir);
-    assert!(
-        out.status.success(),
-        "alias mount test failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
-        out.status.code(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    run_unshare_mount_helper(
+        "worker_cannot_migrate_via_alias_mount",
+        "alias_mount_runner",
+        &dir,
     );
 }
 
 #[test]
 fn kill_does_not_touch_outside_leaf() {
     ensure_delegated_and_run("kill_does_not_touch_outside_leaf", |env| {
-        let scope = env.root.scope("no-touch-out").unwrap();
-        let leaf = scope.leaf("worker-1").unwrap();
-        let outside_scope = env.root.scope("outside-run").unwrap();
-        let outside_leaf = outside_scope.leaf("bystander").unwrap();
         let dir = env.state_dir.join("work");
         fs::create_dir_all(&dir).unwrap();
 
-        // 1. Sibling bystander sharing the supervisor's process group (outside the leaf).
-        let pg_bystander = ChildGuard::new(
-            Command::new("sleep")
-                .arg("60")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-                .expect("spawn pg bystander"),
-        );
-        let b_pid = pg_bystander.id();
-        let b_st = supervise::start_time_of(b_pid).expect("bystander start_time");
-
-        // 2. Child (unconfined) spawns a setsid descendant moved to outside_leaf, then exits.
-        let outside_procs = env
-            .root
-            .path()
-            .join("run-outside-run")
-            .join("bystander")
-            .join("cgroup.procs");
         let mut cmd = self_helper_cmd(
             "kill_does_not_touch_outside_leaf",
-            "spawn_moved_outside_and_exit",
+            "isolated_kill_outside_runner",
             &dir,
         );
-        cmd.env(HELPER_OTHER_LEAF_ENV, &outside_procs);
-
-        let outcome = supervise::run_admitted_in_leaf(
-            cmd,
-            default_limits(),
-            LeafAdmission {
-                leaf: &leaf,
-                stdio: StdioMode::Inherit,
-                confine: false,
-                join_timeout: Duration::from_secs(5),
-            },
-            &mut |_| Ok(()),
-        )
-        .expect("run_admitted_in_leaf");
-        assert_eq!(outcome.exit_code, Some(0));
-
-        let (moved_pid, moved_st) = read_pid_start(&dir.join("outside.id")).expect("outside.id");
+        cmd.env(HELPER_ROOT_ENV, &env.state_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("spawn isolated_kill_outside_runner");
         assert!(
-            still_running(moved_pid, moved_st),
-            "process moved outside the leaf must NOT be killed by Grade A leaf cleanup"
+            out.status.success(),
+            "isolated_kill_outside_runner failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
         );
-        assert!(
-            still_running(b_pid, b_st),
-            "outside process sharing supervisor process group must NOT be killed"
-        );
-
-        // Teardown outside test processes cleanly.
-        let _ = outside_leaf.kill(Instant::now() + Duration::from_secs(3));
-        let _ = outside_scope.remove();
-        drop(pg_bystander);
     });
 }
 
@@ -1204,8 +1424,237 @@ fn tty_roundtrip() {
         drop(master_write);
         let transcript = rx.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
         assert!(
-            transcript.contains("ISATTY=1") && transcript.contains("ECHO=hello-k2-tty"),
-            "expected ISATTY=1 and ECHO=hello-k2-tty over PTY, got {transcript:?}"
+            transcript.contains("ISATTY=1")
+                && transcript.contains("TCGETPGRP_MATCH=1")
+                && transcript.contains("ECHO=hello-k2-tty"),
+            "expected ISATTY=1, TCGETPGRP_MATCH=1, and ECHO=hello-k2-tty over PTY, got {transcript:?}"
         );
     });
+}
+
+#[test]
+fn worker_cannot_migrate_via_clone3() {
+    ensure_delegated_and_run("worker_cannot_migrate_via_clone3", |env| {
+        let scope = env.root.scope("clone3").unwrap();
+        let leaf_a = scope.leaf("worker-1").unwrap();
+        let leaf_b = scope.leaf("worker-2").unwrap();
+        let dir = env.state_dir.join("work");
+        fs::create_dir_all(&dir).unwrap();
+
+        let target_dir = env.root.path().join("run-clone3").join("worker-2");
+        let mut cmd = self_helper_cmd(
+            "worker_cannot_migrate_via_clone3",
+            "try_clone3_into_cgroup",
+            &dir,
+        );
+        cmd.env(HELPER_OTHER_LEAF_ENV, &target_dir);
+
+        let outcome = supervise::run_admitted_in_leaf(
+            cmd,
+            default_limits(),
+            LeafAdmission::new(&leaf_a, StdioMode::Pipe, true, Duration::from_secs(5)),
+            &mut |_| Ok(()),
+        )
+        .expect("run_admitted_in_leaf");
+        assert_eq!(
+            outcome.exit_code,
+            Some(0),
+            "stderr={}",
+            String::from_utf8_lossy(&outcome.stderr)
+        );
+        let out = String::from_utf8_lossy(&outcome.stdout);
+        assert!(
+            out.contains(&format!("CLONE3_ERR={}", libc::ENOSYS)),
+            "confined worker calling clone3(CLONE_INTO_CGROUP) must get ENOSYS: {out}"
+        );
+        assert!(
+            out.contains("THREAD_OK=true"),
+            "normal std::thread::spawn must continue working via glibc clone() fallback: {out}"
+        );
+        let _ = leaf_b.remove();
+        let _ = scope.remove();
+    });
+}
+
+#[test]
+fn worker_cannot_migrate_via_ancestor_inode_alias() {
+    if handle_helper_if_set() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "afdesk-k2-inode-alias-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    run_unshare_mount_helper(
+        "worker_cannot_migrate_via_ancestor_inode_alias",
+        "ancestor_inode_alias_runner",
+        &dir,
+    );
+}
+
+#[test]
+fn inherit_refuses_cgroup_stdio_fd() {
+    ensure_delegated_and_run("inherit_refuses_cgroup_stdio_fd", |env| {
+        let scope = env.root.scope("stdio-cg").unwrap();
+        let _leaf_a = scope.leaf("leaf-a").unwrap();
+        let leaf_b = scope.leaf("leaf-b").unwrap();
+        let dir = env.state_dir.join("work");
+        fs::create_dir_all(&dir).unwrap();
+
+        let cg_procs = env
+            .root
+            .path()
+            .join("run-stdio-cg")
+            .join("leaf-b")
+            .join("cgroup.procs");
+        let cg_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&cg_procs)
+            .expect("open cgroup.procs");
+
+        let mut cmd = self_helper_cmd(
+            "inherit_refuses_cgroup_stdio_fd",
+            "inherit_cgroup_stdio_runner",
+            &dir,
+        );
+        cmd.env(HELPER_ROOT_ENV, &env.state_dir)
+            .stdin(Stdio::from(cg_file))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let out = cmd.output().expect("spawn inherit_cgroup_stdio_runner");
+        assert!(
+            out.status.success(),
+            "inherit_cgroup_stdio_runner failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let _ = leaf_b.remove();
+        let _ = scope.remove();
+    });
+}
+
+#[test]
+fn frozen_timeout_does_not_hang_spawn() {
+    ensure_delegated_and_run("frozen_timeout_does_not_hang_spawn", |env| {
+        let scope = env.root.scope("frozen-to").unwrap();
+        let leaf = scope.leaf("worker-1").unwrap();
+        let dir = env.state_dir.join("work");
+        fs::create_dir_all(&dir).unwrap();
+
+        scope.freeze_nowait().expect("freeze_nowait");
+        assert!(
+            scope
+                .wait_frozen(Instant::now() + Duration::from_secs(3))
+                .expect("wait_frozen"),
+            "scope must freeze"
+        );
+
+        let t0 = Instant::now();
+        let cmd = self_helper_cmd("frozen_timeout_does_not_hang_spawn", "touch_marker", &dir);
+        let res = supervise::run_admitted_in_leaf(
+            cmd,
+            Limits {
+                timeout: Duration::from_secs(3),
+                grace: Duration::from_secs(1),
+                output_limit: 4096,
+            },
+            LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(2)),
+            &mut |_id| Err(std::io::Error::other("refuse frozen child")),
+        );
+        assert!(res.is_err(), "refusal on frozen leaf must return Err");
+        assert!(
+            t0.elapsed() < Duration::from_secs(4),
+            "frozen leaf refusal must not hang Command::spawn(): {:?}",
+            t0.elapsed()
+        );
+        assert!(!dir.join("executed").exists());
+        assert!(
+            scope.open_leaf("worker-1").unwrap().is_none(),
+            "leaf must be removed after frozen refusal"
+        );
+
+        let leaf2 = scope.leaf("worker-2").unwrap();
+        let t1 = Instant::now();
+        let cmd2 = self_helper_cmd("frozen_timeout_does_not_hang_spawn", "touch_marker", &dir);
+        let res2 = supervise::run_admitted_in_leaf(
+            cmd2,
+            Limits {
+                timeout: Duration::from_millis(300),
+                grace: Duration::from_secs(1),
+                output_limit: 4096,
+            },
+            LeafAdmission::new(&leaf2, StdioMode::Pipe, false, Duration::from_secs(2)),
+            &mut |_id| Ok(()),
+        );
+        assert!(
+            t1.elapsed() < Duration::from_secs(4),
+            "post-admit frozen child must not hang past timeout: {:?}",
+            t1.elapsed()
+        );
+        let _ = res2;
+        assert!(
+            scope.open_leaf("worker-2").unwrap().is_none(),
+            "leaf-2 must be removed after post-admit frozen abort"
+        );
+        assert!(!scope.populated().unwrap());
+        let _ = scope.thaw();
+        let _ = scope.remove();
+    });
+}
+
+#[test]
+fn execute_admitted_in_leaf_validates_managed_worker_profile() {
+    ensure_delegated_and_run(
+        "execute_admitted_in_leaf_validates_managed_worker_profile",
+        |env| {
+            let scope = env.root.scope("mw-val").unwrap();
+            let leaf = scope.leaf("worker-1").unwrap();
+            let mut profile = af_sandbox::Profile {
+                kind: af_sandbox::ProfileKind::ManagedWorker,
+                cwd: env.state_dir.clone(),
+                rules: Vec::new(),
+                protected_roots: Vec::new(),
+                env: Vec::new(),
+                inherit_env: false,
+                network: af_sandbox::Network::Inherit,
+                proc_self: false,
+            };
+            let backend = af_sandbox::probe();
+            let r1 = af_sandbox::execute_admitted_in_leaf(
+                backend,
+                &profile,
+                &[],
+                &[std::ffi::OsString::from("/bin/true")],
+                default_limits(),
+                LeafAdmission::new(&leaf, StdioMode::Pipe, true, Duration::from_secs(2)),
+                &mut |_| Ok(()),
+            );
+            assert!(
+                matches!(r1, Err(af_sandbox::ExecError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+                "empty protected_roots must be rejected as InvalidInput: {r1:?}"
+            );
+            profile.protected_roots.push(env.state_dir.clone());
+            profile.inherit_env = true;
+            let r2 = af_sandbox::execute_admitted_in_leaf(
+                backend,
+                &profile,
+                &[],
+                &[std::ffi::OsString::from("/bin/true")],
+                default_limits(),
+                LeafAdmission::new(&leaf, StdioMode::Pipe, true, Duration::from_secs(2)),
+                &mut |_| Ok(()),
+            );
+            assert!(
+                matches!(r2, Err(af_sandbox::ExecError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+                "inherit_env=true ManagedWorker must be rejected as InvalidInput: {r2:?}"
+            );
+            let _ = leaf.remove();
+            let _ = scope.remove();
+        },
+    );
 }

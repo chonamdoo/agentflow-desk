@@ -6,6 +6,8 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use ::landlock::{
@@ -376,10 +378,9 @@ impl Prepared {
     }
 }
 
-const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+pub(crate) const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 
-fn unescape_mountinfo(raw: &str) -> String {
-    let bytes = raw.as_bytes();
+fn unescape_mountinfo_bytes(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -398,37 +399,47 @@ fn unescape_mountinfo(raw: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
-/// Extract all `cgroup2` mount points from `/proc/self/mountinfo` (including
-/// primary mount and any alias/bind mounts), normalized and deduplicated with
-/// descendants of already-excluded mounts collapsed.
-pub fn parse_cgroup2_mount_points(mountinfo: &str) -> Vec<PathBuf> {
-    let mut raw: Vec<PathBuf> = Vec::new();
-    for line in mountinfo.split('\n') {
-        let Some((left, right)) = line.split_once(" - ") else {
+fn split_mountinfo_sep(line: &[u8]) -> Option<(&[u8], &[u8])> {
+    let sep = b" - ";
+    line.windows(sep.len())
+        .position(|w| w == sep)
+        .map(|idx| (&line[..idx], &line[idx + sep.len()..]))
+}
+
+fn parse_all_mountinfo_bytes(mountinfo: &[u8]) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut entries = Vec::new();
+    for line in mountinfo.split(|&b| b == b'\n') {
+        let Some((left, right)) = split_mountinfo_sep(line) else {
             continue;
         };
-        let fs_type = right.split([' ', '\t']).find(|part| !part.is_empty());
-        if fs_type != Some("cgroup2") {
+        let Some(fs_type) = right
+            .split(|&b| b == b' ' || b == b'\t')
+            .find(|part| !part.is_empty())
+        else {
             continue;
-        }
-        let lparts: Vec<&str> = left
-            .split([' ', '\t'])
+        };
+        let lparts: Vec<&[u8]> = left
+            .split(|&b| b == b' ' || b == b'\t')
             .filter(|part| !part.is_empty())
             .collect();
         if lparts.len() < 5 {
             continue;
         }
-        let mp = PathBuf::from(unescape_mountinfo(lparts[4]));
+        let raw_mp = unescape_mountinfo_bytes(lparts[4]);
+        let mp = PathBuf::from(OsStr::from_bytes(&raw_mp));
         if mp.is_absolute() {
-            raw.push(mp);
+            entries.push((mp, fs_type.to_vec()));
         }
     }
+    entries
+}
+
+fn collapse_nested_mounts(mut raw: Vec<PathBuf>) -> Vec<PathBuf> {
     raw.sort();
     raw.dedup();
-    // Drop any mount point that is already beneath an earlier excluded mount point.
     let mut pruned: Vec<PathBuf> = Vec::new();
     for mp in raw {
         if pruned.iter().any(|earlier| mp.starts_with(earlier)) {
@@ -437,6 +448,25 @@ pub fn parse_cgroup2_mount_points(mountinfo: &str) -> Vec<PathBuf> {
         pruned.push(mp);
     }
     pruned
+}
+
+/// Extract all `cgroup2` mount points from raw `/proc/self/mountinfo` bytes
+/// (including primary mount and any alias/bind mounts), preserving arbitrary
+/// non-UTF-8 mount paths and collapsing descendants of excluded mounts.
+pub fn parse_cgroup2_mount_points_bytes(mountinfo: &[u8]) -> Vec<PathBuf> {
+    let raw: Vec<PathBuf> = parse_all_mountinfo_bytes(mountinfo)
+        .into_iter()
+        .filter(|(_, fs_type)| fs_type == b"cgroup2")
+        .map(|(mp, _)| mp)
+        .collect();
+    collapse_nested_mounts(raw)
+}
+
+/// Extract all `cgroup2` mount points from `/proc/self/mountinfo` (including
+/// primary mount and any alias/bind mounts), normalized and deduplicated with
+/// descendants of already-excluded mounts collapsed.
+pub fn parse_cgroup2_mount_points(mountinfo: &str) -> Vec<PathBuf> {
+    parse_cgroup2_mount_points_bytes(mountinfo.as_bytes())
 }
 
 /// Compute the set of strict ancestor directories (including `/`) that must be
@@ -456,13 +486,121 @@ fn strict_ancestors(excluded: &[PathBuf]) -> BTreeSet<PathBuf> {
     ancestors
 }
 
+#[allow(clippy::unnecessary_cast)]
+fn path_inode_nofollow(path: &Path) -> Option<(u64, u64)> {
+    let fd = open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = fstat(&fd).ok()?;
+    Some((st.st_dev as u64, st.st_ino as u64))
+}
+
+#[repr(C)]
+struct SockFilter {
+    code: u16,
+    jt: u8,
+    jf: u8,
+    k: u32,
+}
+
+#[repr(C)]
+struct SockFprog {
+    len: u16,
+    filter: *const SockFilter,
+}
+
+/// Install a minimal, zero-allocation seccomp-BPF filter returning `ENOSYS` on
+/// `SYS_clone3` (preventing `clone3(CLONE_INTO_CGROUP)` from bypassing Landlock
+/// via an `O_PATH` cgroup dirfd while glibc transparently falls back to
+/// `clone()`). Caller must already have `PR_SET_NO_NEW_PRIVS` set.
+fn install_clone3_enosys_seccomp() -> io::Result<()> {
+    const BPF_LD: u16 = 0x00;
+    const BPF_W: u16 = 0x00;
+    const BPF_ABS: u16 = 0x20;
+    const BPF_ALU: u16 = 0x04;
+    const BPF_AND: u16 = 0x50;
+    const BPF_K: u16 = 0x00;
+    const BPF_JMP: u16 = 0x05;
+    const BPF_JEQ: u16 = 0x10;
+    const BPF_RET: u16 = 0x06;
+    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
+    const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
+    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    const SECCOMP_SET_MODE_FILTER: libc::c_long = 1;
+
+    // `SYS_clone3` is 435 across Linux architectures (asm-generic unified
+    // numbering >= 424; x32 sets X32_SYSCALL_BIT which we mask off).
+    let clone3_nr = libc::SYS_clone3 as u32;
+    let filter = [
+        // A = seccomp_data.nr (offset 0)
+        SockFilter {
+            code: BPF_LD | BPF_W | BPF_ABS,
+            jt: 0,
+            jf: 0,
+            k: 0,
+        },
+        // A &= !X32_SYSCALL_BIT
+        SockFilter {
+            code: BPF_ALU | BPF_AND | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: !X32_SYSCALL_BIT,
+        },
+        // if A == SYS_clone3 -> next instruction; else -> ALLOW
+        SockFilter {
+            code: BPF_JMP | BPF_JEQ | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: clone3_nr,
+        },
+        // return ENOSYS
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ERRNO | ((libc::ENOSYS as u32) & 0x0000_ffff),
+        },
+        // return ALLOW
+        SockFilter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: SECCOMP_RET_ALLOW,
+        },
+    ];
+    let prog = SockFprog {
+        len: filter.len() as u16,
+        filter: filter.as_ptr(),
+    };
+    // SAFETY: `prog` points to a valid stack-allocated BPF filter with 5
+    // instructions; `SYS_seccomp(SECCOMP_SET_MODE_FILTER, 0, &prog)` is
+    // async-signal-safe with zero heap allocation.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_seccomp,
+            SECCOMP_SET_MODE_FILTER,
+            0 as libc::c_long,
+            (&prog as *const SockFprog) as libc::c_long,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO));
+    }
+    Ok(())
+}
+
 /// Pre-built Landlock ruleset blocking filesystem writes to ALL `cgroup2` mount
-/// points visible in `/proc/self/mountinfo` while allowing writes on every
-/// sibling subtree from `/` down to each mount point (CONTRACTS.md §5.4).
+/// points visible in `/proc/self/mountinfo` (and bind-mount aliases sharing an
+/// inode with any `cgroup2` mount or its ancestors) while allowing writes on
+/// every sibling subtree from `/` down to each mount point (CONTRACTS.md §5.4).
 ///
 /// Constructed in the supervisor before `fork()`; [`apply_in_child`] issues
-/// only async-signal-safe syscalls (`prctl(PR_SET_NO_NEW_PRIVS)` and
-/// `landlock_restrict_self`) with zero heap allocation.
+/// only async-signal-safe syscalls (`prctl(PR_SET_NO_NEW_PRIVS)`,
+/// `landlock_restrict_self`, and `seccomp(SECCOMP_SET_MODE_FILTER)` returning
+/// `ENOSYS` for `SYS_clone3`) with zero heap allocation.
 pub struct CgroupWriteBlock {
     ruleset_fd: OwnedFd,
 }
@@ -478,18 +616,75 @@ impl CgroupWriteBlock {
                 backend.abi()
             )));
         }
-        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+        let mountinfo_bytes = std::fs::read("/proc/self/mountinfo")
             .map_err(|e| PrepareError::Ruleset(format!("cannot read /proc/self/mountinfo: {e}")))?;
-        let excluded = parse_cgroup2_mount_points(&mountinfo);
-        if excluded.is_empty() {
+        let all_mounts = parse_all_mountinfo_bytes(&mountinfo_bytes);
+        let initial_cgroup2: Vec<PathBuf> = all_mounts
+            .iter()
+            .filter(|(_, fs_type)| fs_type == b"cgroup2")
+            .map(|(mp, _)| mp.clone())
+            .collect();
+        let mut excluded_vec = collapse_nested_mounts(initial_cgroup2);
+        if excluded_vec.is_empty() {
             return Err(PrepareError::Ruleset(
                 "no cgroup2 mount point found in /proc/self/mountinfo".to_owned(),
             ));
         }
-        if excluded.iter().any(|p| p == Path::new("/")) {
+        if excluded_vec.iter().any(|p| p == Path::new("/")) {
             return Err(PrepareError::Ruleset(
                 "refusing to build cgroup2 write block with '/' mounted as cgroup2".to_owned(),
             ));
+        }
+
+        // Fixed-point inode exclusion: Landlock rules attach to inodes, so a
+        // bind-mount alias of any cgroup2 mount OR any of its ancestor inodes
+        // (e.g. `/sys/fs` bind-mounted elsewhere) must never receive a write
+        // rule either.
+        let mut excluded_set: BTreeSet<PathBuf> = excluded_vec.iter().cloned().collect();
+        let mut ancestors = strict_ancestors(&excluded_vec);
+        let mut blocked_inodes: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for path in excluded_set.iter().chain(ancestors.iter()) {
+            if let Some(id) = path_inode_nofollow(path) {
+                blocked_inodes.insert(id);
+            }
+        }
+        loop {
+            let mut added = false;
+            for (mp, _) in &all_mounts {
+                if mp == Path::new("/") || excluded_set.contains(mp) || ancestors.contains(mp) {
+                    continue;
+                }
+                if let Some(id) = path_inode_nofollow(mp)
+                    && blocked_inodes.contains(&id)
+                {
+                    excluded_set.insert(mp.clone());
+                    let mut cur = mp.as_path();
+                    while let Some(parent) = cur.parent() {
+                        let pbuf = parent.to_path_buf();
+                        if ancestors.insert(pbuf.clone())
+                            && let Some(pid) = path_inode_nofollow(&pbuf)
+                        {
+                            blocked_inodes.insert(pid);
+                        }
+                        if parent == Path::new("/") {
+                            break;
+                        }
+                        cur = parent;
+                    }
+                    added = true;
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        excluded_vec = collapse_nested_mounts(excluded_set.into_iter().collect());
+        let excluded_set: BTreeSet<PathBuf> = excluded_vec.iter().cloned().collect();
+        let ancestors = strict_ancestors(&excluded_vec);
+        for path in excluded_set.iter().chain(ancestors.iter()) {
+            if let Some(id) = path_inode_nofollow(path) {
+                blocked_inodes.insert(id);
+            }
         }
 
         let write_dir_rights = AccessFs::from_write(ABI::V3);
@@ -501,9 +696,6 @@ impl CgroupWriteBlock {
             .map_err(ruleset_error)?
             .create()
             .map_err(ruleset_error)?;
-
-        let excluded_set: BTreeSet<PathBuf> = excluded.iter().cloned().collect();
-        let ancestors = strict_ancestors(&excluded);
 
         for dir in &ancestors {
             let entries = std::fs::read_dir(dir).map_err(|e| PrepareError::Path {
@@ -551,6 +743,12 @@ impl CgroupWriteBlock {
                 if ftype.is_symlink() {
                     continue;
                 }
+                // Never attach a write rule to any inode shared with a cgroup2
+                // mount or its ancestors (prevents bind-alias inode bypass).
+                #[allow(clippy::unnecessary_cast)]
+                if blocked_inodes.contains(&(st.st_dev as u64, st.st_ino as u64)) {
+                    continue;
+                }
                 // Defense-in-depth: never allow writes on any cgroup2 fd even
                 // if mounted concurrently after reading mountinfo.
                 #[allow(clippy::unnecessary_cast)]
@@ -578,25 +776,35 @@ impl CgroupWriteBlock {
         Ok(Self { ruleset_fd })
     }
 
-    /// Enforce the pre-built cgroup2 write block on the calling process.
-    /// Runs in the child between `fork` and `exec`: async-signal-safe, zero
-    /// heap allocation.
+    /// Enforce the pre-built cgroup2 write block and `clone3 -> ENOSYS`
+    /// seccomp filter on the calling process. Runs in the child between `fork`
+    /// and `exec`: async-signal-safe, zero heap allocation.
     pub fn apply_in_child(&self) -> io::Result<()> {
-        // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) takes integer constants.
-        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) takes c_ulong args.
+        if unsafe {
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        } != 0
+        {
             return Err(io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO));
         }
         // SAFETY: landlock_restrict_self(fd, 0) operates on our valid owned ruleset fd.
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_landlock_restrict_self,
-                self.ruleset_fd.as_raw_fd(),
-                0u32,
+                self.ruleset_fd.as_raw_fd() as libc::c_long,
+                0 as libc::c_long,
             )
         };
         if rc != 0 {
             return Err(io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO));
         }
+        install_clone3_enosys_seccomp()?;
         Ok(())
     }
 }
@@ -676,6 +884,22 @@ mod tests {
     fn handled_rights_include_refer_from_the_minimum_abi() {
         assert!(AccessFs::from_all(TARGET_ABI).contains(AccessFs::Refer));
         assert_eq!(std::mem::size_of::<PathBeneathAttr>(), 12);
+    }
+
+    #[test]
+    fn parse_cgroup2_mount_points_bytes_tolerates_non_utf8_unrelated_mounts() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"10 1 0:9 / /mnt/bad\xffname rw - tmpfs tmpfs rw\n");
+        raw.extend_from_slice(b"28 22 0:26 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 rw\n");
+        raw.extend_from_slice(b"99 22 0:26 / /tmp/alias\\040cg rw - cgroup2 cgroup2 rw\n");
+        let mounts = parse_cgroup2_mount_points_bytes(&raw);
+        assert_eq!(
+            mounts,
+            vec![
+                PathBuf::from("/sys/fs/cgroup"),
+                PathBuf::from("/tmp/alias cg")
+            ]
+        );
     }
 
     #[test]

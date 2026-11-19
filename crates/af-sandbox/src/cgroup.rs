@@ -2050,6 +2050,14 @@ mod linux {
             })
         }
 
+        /// Return `(st_dev, st_ino)` for this leaf directory fd so in-process
+        /// admission can serialize concurrent spawns targeting the exact same leaf.
+        #[allow(clippy::unnecessary_cast)]
+        pub(crate) fn dir_id(&self) -> io::Result<(u64, u64)> {
+            let st = rustix::fs::fstat(&self.dir).map_err(io::Error::from)?;
+            Ok((st.st_dev as u64, st.st_ino as u64))
+        }
+
         /// Join the calling process to this leaf by writing `"0"` to
         /// `cgroup.procs`. Async-signal-safe (zero heap allocation, pure
         /// syscalls) so it is safe to call inside `pre_exec`.

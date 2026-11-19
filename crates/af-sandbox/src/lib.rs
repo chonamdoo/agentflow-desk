@@ -188,6 +188,14 @@ pub fn execute_admitted_in_leaf(
     leaf_opts: supervise::LeafAdmission<'_>,
     admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send),
 ) -> Result<Outcome, ExecError> {
+    if profile.kind == ProfileKind::ManagedWorker
+        && (profile.protected_roots.is_empty() || profile.inherit_env)
+    {
+        return Err(ExecError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "managed worker requires pre-exec ownership, external protection and explicit environment",
+        )));
+    }
     if !backend.is_available() {
         return Err(ExecError::Unavailable(backend));
     }
@@ -208,13 +216,17 @@ pub fn execute_admitted_in_leaf(
     for (key, value) in &profile.env {
         command.env(key, value);
     }
-    supervise::run_admitted_in_leaf_confined(
-        command,
-        limits,
-        leaf_opts,
-        move || prepared.confine_in_child(),
-        admit,
-    )
+    // SAFETY: `Prepared::confine_in_child` is pre-built before `fork` and only
+    // invokes async-signal-safe syscalls with zero heap allocation on success.
+    unsafe {
+        supervise::run_admitted_in_leaf_confined(
+            command,
+            limits,
+            leaf_opts,
+            move || prepared.confine_in_child(),
+            admit,
+        )
+    }
     .map_err(ExecError::Io)
 }
 
