@@ -1,10 +1,16 @@
-//! The CLI principal (design §13 D-R15, v2.10.10 order): who a recorder or
-//! lifecycle call acts for. It is derived, never an argument:
+//! The CLI principal (design §13 D-R15, v2.10.10 order, extended by
+//! CONTRACTS.md §5.3): who a recorder or lifecycle call acts for. It is
+//! derived, never an argument:
 //!
+//! 0. **Scope-first (§5.3(1)):** if `/proc/self/cgroup` is inside a
+//!    `worker-*` or `task-*` leaf under the run's (or template's) scope root,
+//!    the caller is [`Principal::Worker`] — NEVER [`Principal::Human`],
+//!    regardless of `AF_HUMAN_SURFACE`, `CLAUDECODE`, or `tty`;
 //! 1. a run whose `run.created.principal` is `ci` (`--no-approval`) stays `ci`;
-//! 2. a host session marker the host adapter declares (af-host
-//!    `Host::session_markers`: claude `CLAUDECODE`, generic
-//!    `AF_HOST_SESSION`) is the human at the chat — even inside `CI`;
+//! 2. `AF_HUMAN_SURFACE=1` (§5.3(2)) or a host session marker the host adapter
+//!    declares (af-host `Host::session_markers`: claude `CLAUDECODE`, generic
+//!    `AF_HOST_SESSION`) is the human — even inside `CI` (note `Principal::host`
+//!    returns `None` for `AF_HUMAN_SURFACE=1`);
 //! 3. `CI` is `ci`;
 //! 4. a terminal is the human;
 //! 5. otherwise `ci`.
@@ -12,6 +18,7 @@
 //! `actor.kind` is a self-report; the audit record is `authorized_by` (§13).
 
 use std::io::IsTerminal;
+use std::path::Path;
 
 use af_core::ledger::Record;
 use af_core::record::{Payload, PrincipalKind};
@@ -24,14 +31,105 @@ pub enum Principal {
     /// D-R15): recorded as `harness`, distinct from a human approval.
     Harness,
     Ci,
+    /// A process running inside a `worker-*` or `task-*` cgroup leaf
+    /// (CONTRACTS.md §5.3(1)). Never a human principal; cannot obtain or
+    /// redeem human approval tokens.
+    Worker,
+}
+
+/// Classification of the calling process's own cgroup relative to the scope
+/// root (CONTRACTS.md §5.3(1)).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopeClass {
+    /// Inside `run-<run>/worker-*` or `run-<run>/task-*`.
+    WorkerLeaf,
+    /// Inside `run-<run>/control-*`, `verify-*`, `provision-*`, `review-*`, etc.
+    ControlOrTaskLeaf,
+    /// Inside `role-*` (M2).
+    RoleScope,
+    /// Inside `start-*` (§4.6).
+    StartScope,
+    /// Outside any af scope.
+    Outside,
 }
 
 fn set(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
 
+fn human_surface() -> bool {
+    std::env::var_os("AF_HUMAN_SURFACE").is_some_and(|v| v == "1")
+}
+
 fn session_host() -> Option<af_host::Host> {
     af_host::session_host(set)
+}
+
+/// Classify `/proc/self/cgroup` relative to `<run_dir>/scope.json` (when
+/// `common` and `run` are known) or template `<state>/scope.json`
+/// (CONTRACTS.md §5.3(1)).
+pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
+    let root = resolve_scope_root_for_classification(common, run);
+    let Some(root) = root else {
+        return ScopeClass::Outside;
+    };
+    let Ok(Some(rel)) = af_sandbox::cgroup::self_scope_rel(&root) else {
+        return ScopeClass::Outside;
+    };
+    classify_relative_cgroup(&rel)
+}
+
+fn resolve_scope_root_for_classification(
+    common: Option<&Path>,
+    run: Option<&str>,
+) -> Option<af_sandbox::cgroup::Root> {
+    if let (Some(common), Some(run)) = (common, run)
+        && !crate::seams::disabled("run_scope_pin")
+    {
+        let run_dir = common.join("agent-flow").join("runs").join(run);
+        if let Ok(Some(r)) = af_sandbox::cgroup::Root::from_run(&run_dir) {
+            return Some(r);
+        }
+    }
+    let env = af_install::state_root::Env::from_process();
+    if let Ok(state) = af_install::state_root::state_root(&env)
+        && let Ok(Some(r)) = af_sandbox::cgroup::Root::from_template(&state)
+    {
+        return Some(r);
+    }
+    None
+}
+
+fn classify_relative_cgroup(rel: &str) -> ScopeClass {
+    let trimmed = rel.trim_start_matches('/');
+    let mut parts = trimmed.split('/');
+    let Some(first) = parts.next() else {
+        return ScopeClass::Outside;
+    };
+    if first.starts_with("run-") {
+        if let Some(leaf) = parts.next() {
+            if leaf.starts_with("worker-") || leaf.starts_with("task-") {
+                return ScopeClass::WorkerLeaf;
+            }
+            if !leaf.is_empty() {
+                return ScopeClass::ControlOrTaskLeaf;
+            }
+        }
+        return ScopeClass::ControlOrTaskLeaf;
+    }
+    if first.starts_with("role-") {
+        return ScopeClass::RoleScope;
+    }
+    if first.starts_with("start-") {
+        return ScopeClass::StartScope;
+    }
+    ScopeClass::Outside
+}
+
+/// Whether the calling process is inside ANY af scope (`run-*/...`, `role-*`,
+/// `start-*`, CONTRACTS.md §5.3(1)).
+pub fn is_in_scope(common: Option<&Path>, run: Option<&str>) -> bool {
+    !matches!(classify_scope(common, run), ScopeClass::Outside)
 }
 
 /// Whether a host session marker is set (§35 6: `start --harness` refuses it).
@@ -39,9 +137,17 @@ pub fn session_marker() -> bool {
     session_host().is_some()
 }
 
-/// The principal of a call outside any run (`start`, steps 2–5).
+/// The principal of a call outside any run (`start`, steps 0, 2–5).
 pub fn derive() -> Principal {
-    if session_host().is_some() {
+    derive_scoped(None, None)
+}
+
+/// Scope-aware principal derivation (CONTRACTS.md §5.3).
+pub fn derive_scoped(common: Option<&Path>, run: Option<&str>) -> Principal {
+    if classify_scope(common, run) == ScopeClass::WorkerLeaf {
+        return Principal::Worker;
+    }
+    if human_surface() || session_host().is_some() {
         return Principal::Human;
     }
     if set("CI") {
@@ -54,8 +160,16 @@ pub fn derive() -> Principal {
     }
 }
 
-/// The principal of a call on a run (step 1, then [`derive`]).
+/// The principal of a call on a run (step 0 scope-first, step 1 run pin, then [`derive`]).
 pub fn of_run(records: &[Record]) -> Principal {
+    of_run_scoped(None, None, records)
+}
+
+/// Scope-aware principal of a call on a specific run (CONTRACTS.md §5.3(1)).
+pub fn of_run_scoped(common: Option<&Path>, run: Option<&str>, records: &[Record]) -> Principal {
+    if classify_scope(common, run) == ScopeClass::WorkerLeaf {
+        return Principal::Worker;
+    }
     let pinned = records.iter().find_map(|r| match &r.payload {
         Payload::RunCreated(c) => c.principal,
         _ => None,
@@ -63,7 +177,7 @@ pub fn of_run(records: &[Record]) -> Principal {
     match pinned {
         Some(PrincipalKind::Ci) => Principal::Ci,
         Some(PrincipalKind::Harness) => Principal::Harness,
-        _ => derive(),
+        _ => derive_scoped(common, run),
     }
 }
 
@@ -73,20 +187,25 @@ impl Principal {
             Principal::Human => "human",
             Principal::Harness => "harness",
             Principal::Ci => "ci",
+            Principal::Worker => "worker",
         }
     }
 
     /// `authorized_by{kind, channel, session_id, turn_ref}` (§5).
     pub fn authorized_by(self) -> Value {
-        let channel = match self {
-            Principal::Human => "chat",
-            Principal::Harness => "harness",
-            Principal::Ci => "ci",
+        // Run ledger `AuthorizedBy` (`af-core/src/record.rs`) accepts
+        // `human|harness|ci` and `chat|harness|ci` for backward compatibility
+        // (CONTRACTS.md §2). A worker leaf is a non-human harness caller.
+        let (kind, channel) = match self {
+            Principal::Human => ("human", "chat"),
+            Principal::Harness | Principal::Worker => ("harness", "harness"),
+            Principal::Ci => ("ci", "ci"),
         };
-        json!({"kind": self.kind(), "channel": channel, "session_id": null, "turn_ref": null})
+        json!({"kind": kind, "channel": channel, "session_id": null, "turn_ref": null})
     }
 
     /// The host the call came from, when a host session marker says so.
+    /// `AF_HUMAN_SURFACE=1` intentionally yields `None` (CONTRACTS.md §5.3(2)).
     pub fn host(self) -> Option<&'static str> {
         session_host().map(af_host::Host::name)
     }
@@ -101,4 +220,36 @@ pub fn recorded_by_agent() -> Value {
 /// the audit trail a recorder can actually give).
 pub fn recorded_by(session_id: Option<&str>) -> Value {
     json!({"kind": "agent", "session_id": session_id, "host": session_host().map(af_host::Host::name)})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_relative_cgroup_matches_contracts_5_3() {
+        assert_eq!(
+            classify_relative_cgroup("run-abc/worker-1"),
+            ScopeClass::WorkerLeaf
+        );
+        assert_eq!(
+            classify_relative_cgroup("/run-abc/task-t1-1"),
+            ScopeClass::WorkerLeaf
+        );
+        assert_eq!(
+            classify_relative_cgroup("run-abc/control-123"),
+            ScopeClass::ControlOrTaskLeaf
+        );
+        assert_eq!(
+            classify_relative_cgroup("run-abc/verify-1"),
+            ScopeClass::ControlOrTaskLeaf
+        );
+        assert_eq!(classify_relative_cgroup("role-pm-1"), ScopeClass::RoleScope);
+        assert_eq!(
+            classify_relative_cgroup("start-0196"),
+            ScopeClass::StartScope
+        );
+        assert_eq!(classify_relative_cgroup("other"), ScopeClass::Outside);
+        assert_eq!(classify_relative_cgroup(""), ScopeClass::Outside);
+    }
 }

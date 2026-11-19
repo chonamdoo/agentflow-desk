@@ -1300,6 +1300,12 @@ pub enum DoneDisposition {
 pub struct RunAborted {
     pub authorized_by: AuthorizedBy,
     pub recorded_by: RecordedBy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_gen: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

@@ -126,7 +126,8 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
                      | af decl stacks | af stack detect [--json] [--max-depth N] \
                      | af sandbox probe | af sandbox exec ... \
-                     | af scope init [--root <dir>] \
+                     | af scope init [--root <dir>] | af scope exec --run <uuidv7> --role worker [--task <id>] --attempt <n> [--stdio inherit|pipe] [--status-fd <fd>|--status-file <path>] -- <argv…> \
+                     | af work [--run <uuidv7>] [-- <argv…>] \
                      | af stack list [--run <uuidv7>] [--json] | af stack check \
                      | af stack confirm|set|remove … [--dry-run] | af stack apply [--drop <seq>] [--dry-run] \
                      | af skill attach|detach <name> --node <path> [--composition <id@ver>] [--local] [--dry-run] \
@@ -135,7 +136,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 39] = [
+const KNOWN: [&str; 40] = [
     "abort",
     "boundary",
     "cancel",
@@ -172,6 +173,7 @@ const KNOWN: [&str; 39] = [
     "supervise",
     "uninstall",
     "verify-done",
+    "work",
     "worktree",
     "help",
     "--version",
@@ -180,7 +182,7 @@ const KNOWN: [&str; 39] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 8] = [
+const SELF_HANDLED: [&str; 10] = [
     "--version",
     "install",
     "uninstall",
@@ -189,6 +191,8 @@ const SELF_HANDLED: [&str; 8] = [
     "boundary",
     "host",
     "scope",
+    "work",
+    "abort",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -230,6 +234,7 @@ enum Command {
     Continue(lifecycle::ContinueOpts),
     Decl(decl::DeclCommand),
     Scope(scope::ScopeCommand),
+    Work(scope::WorkOpts),
     Abort(lifecycle::Select),
     VerifyDone(lifecycle::Select),
     Install(Vec<String>),
@@ -349,6 +354,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
         ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
         ["scope", rest @ ..] => scope::parse(rest).map(Command::Scope),
+        ["work", rest @ ..] => scope::parse_work(rest).map(Command::Work),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
         ["verify-done", rest @ ..] => lifecycle::parse_verify_done(rest).map(Command::VerifyDone),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
@@ -692,6 +698,7 @@ fn run(command: &Command) -> Outcome {
         }
         Command::Decl(command) => decl::run(command),
         Command::Scope(command) => scope::run(command),
+        Command::Work(opts) => scope::run_work(opts),
         Command::Abort(sel) => lifecycle::abort_cmd(sel),
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
@@ -950,6 +957,9 @@ mod tests {
         assert!(KNOWN.contains(&"sandbox"));
         assert!(KNOWN.contains(&"scope"));
         assert!(!relayable(&words(&["scope", "init"])));
+        assert!(!relayable(&words(&["work"])));
+        assert!(!relayable(&words(&["abort"])));
+        assert!(KNOWN.contains(&"work"));
         assert!(matches!(
             parse(&words(&["scope", "init"])),
             Some(Command::Scope(_))

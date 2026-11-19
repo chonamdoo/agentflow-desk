@@ -82,6 +82,7 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "sup_identity",
     "gate_live_sup",
     "start_scope",
+    "start_scope_unique",
     "origin_single_run",
 ];
 
@@ -196,7 +197,7 @@ mod imp {
                 std::process::exit(137);
             }
             Some(FaultAction::Hang) => {
-                let _ = kill_process(getpid(), Signal::STOP);
+                af_sandbox::supervise::stop_self_thread();
                 Ok(())
             }
             Some(FaultAction::Fail) => Err((format!("injected fault: {point}"), 1)),
@@ -214,7 +215,7 @@ mod imp {
                 std::process::exit(137);
             }
             Ok(Some(FaultAction::Hang)) => {
-                let _ = kill_process(getpid(), Signal::STOP);
+                af_sandbox::supervise::stop_self_thread();
                 false
             }
             Ok(None) => false,
@@ -497,10 +498,11 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 40);
-        assert_eq!(devices.len(), 26);
+        assert_eq!(devices.len(), 27);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(devices.contains("origin_single_run"));
+        assert!(devices.contains("start_scope_unique"));
     }
 
     #[cfg(not(feature = "test-seams"))]

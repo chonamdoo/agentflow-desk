@@ -1013,7 +1013,8 @@ pub fn run(refresh: bool) -> Outcome {
             "agent-flow is not installed in this repository (`af install`)",
             "af install",
         ));
-        let (body, code) = body(false, hosts, checks);
+        let (mut body, code) = body(false, hosts, checks);
+        attach_scope_fields(&mut body, &leader, &common, &cwd);
         return Ok((line(&body), code));
     };
     kit_checks(&layout, &record, &mut checks);
@@ -1044,8 +1045,25 @@ pub fn run(refresh: bool) -> Outcome {
     if let Err(why) = pricing_checks(&runs, profile.as_ref(), today(), &mut checks) {
         checks.push(failed("pricing", &why));
     }
-    let (body, code) = body(true, hosts, checks);
+    let (mut body, code) = body(true, hosts, checks);
+    attach_scope_fields(&mut body, &leader, &common, &cwd);
     Ok((line(&body), code))
+}
+
+fn attach_scope_fields(body: &mut Value, leader: &Path, common: &Path, cwd: &Path) {
+    let scope = crate::scope::doctor_scope_json(leader, common, cwd);
+    let self_info = crate::scope::doctor_self_json();
+    let pending = Value::Array(crate::scope::pending_cleanup_entries(leader, common));
+    if let Some(obj) = body.as_object_mut() {
+        obj.insert("scope".to_owned(), scope.clone());
+        obj.insert("self".to_owned(), self_info.clone());
+        obj.insert("pending_cleanup".to_owned(), pending.clone());
+        if let Some(doc) = obj.get_mut("doctor").and_then(Value::as_object_mut) {
+            doc.insert("scope".to_owned(), scope);
+            doc.insert("self".to_owned(), self_info);
+            doc.insert("pending_cleanup".to_owned(), pending);
+        }
+    }
 }
 
 // --- v1 residue (§32.x feat/1b-uninstall-v1) ------------------------------------------------

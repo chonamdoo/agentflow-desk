@@ -923,7 +923,18 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
             2,
         ));
     }
-    let principal = principal::of_run(&read.ledger.records);
+    let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
+    // Out-of-scope sweep of other runs with pending abort intent (CONTRACTS.md §5.3, §6.6).
+    if !principal::is_in_scope(Some(&w.common), Some(&run))
+        || crate::seams::disabled("inleaf_no_sweep")
+    {
+        crate::scope::sweep_other_runs(
+            &w.leader,
+            &w.common,
+            Some(&run),
+            std::time::Duration::from_secs(2),
+        );
+    }
     let ctl = ctl(&w.common);
     let ws = runsel::integration_ws(&read.ledger.records);
     // --clear-stale-lock is called from the run's int ws (or with
@@ -983,6 +994,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         measured = measure_leader(&w, ctl.as_ref(), wanted);
         rounds += 1;
     };
+    crate::seams::fault("continue.locked")?;
     let mut wr = Writer {
         dir: &dir,
         lock: Some(lock),
@@ -1475,7 +1487,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     {
         let due = af_core::next::fold(&wr.records).cancel_due();
         if !due.is_empty() {
-            let principal = principal::of_run(&wr.records);
+            let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &wr.records);
             for (task, n) in &due {
                 let recorded = wr.records.iter().any(|r| {
                     matches!(&r.payload, Payload::AttemptCancelled(c) if c.task == *task && c.attempt == *n)
@@ -2524,7 +2536,7 @@ pub fn status_cmd(opts: &StatusOpts) -> Outcome {
                     )),
                 );
             }
-            let principal = principal::of_run(records);
+            let principal = principal::of_run_scoped(Some(&w.common), Some(run), records);
             let token = (principal == Principal::Human)
                 .then(|| token_of(&dir, run, records))
                 .flatten();
@@ -3001,13 +3013,61 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     {
         return foreign();
     }
+    let run_path = w.common.join("agent-flow").join("runs").join(&run);
+    // CONTRACTS.md §3.5, §4.3, §5.3: in-scope abort publishes abort.intent only
+    // (never touches cgroup files) and returns exit code 4 for supervisor takeover.
+    if principal::is_in_scope(Some(&w.common), Some(&run)) {
+        crate::scope::publish_abort_intent(&run_path, &run, "user")
+            .map_err(|e| (format!("cannot publish abort.intent: {e}"), 1))?;
+        let body = json!({
+            "accepted": true,
+            "run": run,
+            "pending": ["promote"],
+            "recovery": ["supervisor"],
+        });
+        return Ok((line(&body), 4));
+    }
+
+    if !crate::seams::disabled("intent") {
+        let _ = crate::scope::publish_abort_intent(&run_path, &run, "user");
+    }
+
+    let resolved_scope = crate::scope::resolve_run_scope(&w.common, &run)
+        .ok()
+        .flatten();
+    let pinned_state_root = resolved_scope
+        .as_ref()
+        .and_then(|r| r.json.state_root.clone());
+    let active_scope = resolved_scope
+        .as_ref()
+        .and_then(|r| r.root.open_scope(&run).ok().flatten());
+    if let Some(sc) = &active_scope {
+        let _ = sc.freeze_nowait();
+        crate::seams::fault("abort.frozen")?;
+        let _ = crate::scope::kill_scope(
+            sc,
+            &w.common,
+            &run,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        );
+        crate::seams::fault("abort.killed")?;
+    }
+
     crate::managed::abort_stop(&run);
-    let lock = match dir.lock() {
+    let lock = match dir.lock_timeout(std::time::Duration::from_secs(5)) {
         Ok(lock) => lock,
         Err(e) => {
-            let path = w.common.join("agent-flow").join("runs").join(&run);
-            if af_install::status::lock_replaced(&path) {
-                return abort_replaced(&w, &run, &dir, &path);
+            if af_install::status::lock_replaced(&run_path) {
+                return abort_replaced(&w, &run, &dir, &run_path);
+            }
+            if e.kind() == io::ErrorKind::TimedOut {
+                let body = json!({
+                    "accepted": true,
+                    "run": run,
+                    "pending": ["lock_holder"],
+                    "recovery": ["next_af_call"],
+                });
+                return Ok((line(&body), 4));
             }
             return Err((
                 format!("run lock: {e} — nothing was changed; run `af abort --run {run}` again"),
@@ -3015,6 +3075,7 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
             ));
         }
     };
+    crate::seams::fault("abort.locked")?;
     // A ledger name that is not a regular file (a directory, a link ...):
     // there is nothing to read, copy or seal (INV-6) — only the marker.
     if let Some(unreadable) = dir
@@ -3027,7 +3088,7 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         .read_ledger()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
     let read = af_core::read(&bytes, &run);
-    let principal = principal::of_run(&read.ledger.records);
+    let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
     let mut appended = Vec::new();
     let mut archive = None;
     let action = if read.error.is_some() {
@@ -3080,6 +3141,16 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     } else if runsel::ended(&read.ledger.records) {
         "already_ended"
     } else {
+        if let Some(sc) = &active_scope {
+            let _ = sc.freeze_nowait();
+            if !crate::seams::disabled("frozen_wait")
+                && sc
+                    .wait_frozen(std::time::Instant::now() + std::time::Duration::from_secs(5))
+                    .unwrap_or(false)
+            {
+                crate::seams::fault("freeze.confirmed")?;
+            }
+        }
         match dir.append_locked(
             &lock,
             aborted_record(&run, principal),
@@ -3087,6 +3158,17 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         ) {
             Ok(seq) => {
                 appended.push(seq);
+                crate::seams::fault("abort.recorded")?;
+                if let Some(sc) = &active_scope
+                    && !crate::seams::disabled("empty_under_lock")
+                {
+                    let _ = crate::scope::kill_scope(
+                        sc,
+                        &w.common,
+                        &run,
+                        std::time::Instant::now() + std::time::Duration::from_secs(5),
+                    );
+                }
                 "recorded"
             }
             Err(AppendError::Conflict) => {
@@ -3102,8 +3184,18 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
     // The run's verify directories go with it (§14.1 v2.10.13).
     crate::review::end_budget_orphans(&read.ledger.records, &run, "abort")?;
-    verify::remove_run_dirs(&read.ledger.records, &run);
+    crate::scope::remove_run_verify_and_caches(
+        &w.common,
+        &run,
+        pinned_state_root.as_deref(),
+        &read.ledger.records,
+    );
     drop(lock);
+    crate::scope::remove_all_receipts(&w.common, &run);
+    if let Some(sc) = &active_scope {
+        let _ = sc.remove();
+    }
+    crate::scope::remove_stale_intent_tmps(&run_path);
     let mut body =
         json!({"run": run, "action": action, "appended": appended, "claim_released": released});
     // A start that died after its commit point left its journal: closed here.

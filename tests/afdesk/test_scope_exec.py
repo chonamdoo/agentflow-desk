@@ -1,0 +1,1387 @@
+"""K3 (#5) black-box acceptance tests for `af scope exec`, `af work`, execution gate,
+principal scope-first rules, and supervisor intent watch (SPEC/M0.md §4 K3, CONTRACTS.md
+§3.2, §4.2, §4.4–§4.5, §5.1, §5.3–§5.4, §11, §13–§14).
+
+All tests use tests/afdesk/harness.py (zero direct ledger/marker/cgroup writes, zero skip/xfail).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import termios
+import time
+
+import pytest
+
+from afdesk import harness
+
+FAKE_WORKER = Path(__file__).resolve().parent / "fake_worker.py"
+HUMAN_ENV = {"AF_HUMAN_SURFACE": "1"}
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _wait_file(path: Path, timeout_s: float = 10.0) -> str:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if path.is_file():
+            data = path.read_text(encoding="utf-8", errors="replace")
+            if data.strip():
+                return data
+        time.sleep(0.05)
+    raise AssertionError(f"timed out waiting for non-empty file {path}")
+
+
+def _read_status_lines(path: Path) -> list[dict]:
+    if not path.is_file():
+        return []
+    out = []
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line:
+            out.append(json.loads(line))
+    return out
+
+
+def _with_inherited_disable(extra: dict[str, str] | None = None) -> dict[str, str]:
+    merged = dict(extra or {})
+    outer = os.environ.get("AF_TEST_DISABLE", "").strip()
+    if outer:
+        existing = merged.get("AF_TEST_DISABLE", "").strip()
+        parts = [p for p in (existing.split(",") if existing else []) if p]
+        for item in outer.split(","):
+            item = item.strip()
+            if item and item not in parts:
+                parts.append(item)
+        merged["AF_TEST_DISABLE"] = ",".join(parts)
+    return merged
+
+
+def _first_stderr_line(stderr: str) -> str:
+    for line in stderr.splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
+
+
+def _proc_stat_state(pid: int) -> str | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    idx = stat.rfind(")")
+    if idx < 0:
+        return None
+    fields = stat[idx + 1 :].split()
+    return fields[0] if fields else None
+
+
+def _pid_alive(pid: int) -> bool:
+    st = _proc_stat_state(pid)
+    return st is not None and st != "Z"
+
+
+def _leaf_dir(scope_root: Path, run_id: str, leaf: str = "worker-1") -> Path:
+    return scope_root / f"run-{run_id}" / leaf
+
+
+def _receipt_path(common: Path, run_id: str, leaf: str = "worker-1") -> Path:
+    return common / "agent-flow" / "runs" / run_id / "scope" / f"{leaf}.json"
+
+
+def _setup_scoped_run(
+    tmp_path: Path,
+    *,
+    binary: Path | None = None,
+    name: str = "repo",
+    extra_env: dict[str, str] | None = None,
+):
+    """Create a repo, initialize a Grade A scope root, and start one live run."""
+    af_bin = binary or harness.seam_af_bin()
+    repo_dir = tmp_path / name
+    ctx = harness.new_repo(repo_dir, binary=af_bin, home=tmp_path / f"{name}-home", state_root=tmp_path / f"{name}-state")
+    sroot = harness.scope_root(home=ctx.home, state_root=ctx.state_root, binary=af_bin)
+    started = harness.start_run(ctx, binary=af_bin, env=extra_env)
+    assert started.result.returncode == 0, started.result.stdout + started.result.stderr
+    assert started.run_id and started.ws_path
+    return ctx, sroot, started
+
+
+# 1. test_gate_admits_attempt_1
+def test_gate_admits_attempt_1(tmp_path: Path) -> None:
+    af_bin = harness.default_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    try:
+        run_id = started.run_id
+        assert run_id is not None
+        status_file = tmp_path / "status.jsonl"
+        probe_out = tmp_path / "child_probe.json"
+        child_script = (
+            "import json, pathlib, sys; "
+            f"st = pathlib.Path({str(status_file)!r}).read_text() if pathlib.Path({str(status_file)!r}).exists() else \"\"; "
+            "cg = pathlib.Path(\"/proc/self/cgroup\").read_text(); "
+            f"pathlib.Path({str(probe_out)!r}).write_text(json.dumps({{\"status_before_output\": st, \"cgroup\": cg}})); "
+            "print(\"CHILD_FIRST_OUTPUT\", flush=True)"
+        )
+        res = harness.run_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--status-file",
+                str(status_file),
+                "--",
+                sys.executable,
+                "-c",
+                child_script,
+            ],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        probe = json.loads(probe_out.read_text(encoding="utf-8"))
+        # Status line `admitted` MUST be written BEFORE child's first output.
+        assert "\"admitted\"" in probe["status_before_output"], probe
+        assert f"/run-{run_id}/worker-1" in probe["cgroup"], probe["cgroup"]
+        lines = _read_status_lines(status_file)
+        assert len(lines) == 1
+        assert lines[0]["scope"] == "admitted"
+        assert lines[0]["run"] == run_id
+        assert lines[0]["leaf"] == "worker-1"
+        assert isinstance(lines[0]["pid"], int) and lines[0]["pid"] > 0
+    finally:
+        harness.cleanup_scope_root(sroot)
+
+
+# 2. test_gate_stale_attempt
+def test_gate_stale_attempt(tmp_path: Path) -> None:
+    af_bin = harness.default_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    try:
+        run_id = started.run_id
+        assert run_id is not None
+        for bad_attempt in ("0", "2"):
+            status_file = tmp_path / f"status-{bad_attempt}.jsonl"
+            res = harness.run_af_env(
+                [
+                    "scope",
+                    "exec",
+                    "--run",
+                    run_id,
+                    "--role",
+                    "worker",
+                    "--attempt",
+                    bad_attempt,
+                    "--status-file",
+                    str(status_file),
+                    "--",
+                    "true",
+                ],
+                cwd=ctx.path,
+                home=ctx.home,
+                state_root=ctx.state_root,
+                binary=af_bin,
+            )
+            assert res.returncode == 2, f"attempt {bad_attempt}: {res.stdout} {res.stderr}"
+            assert _first_stderr_line(res.stderr).startswith("af: stale_attempt:"), res.stderr
+            lines = _read_status_lines(status_file)
+            assert lines and lines[0]["scope"] == "refused" and lines[0]["code"] == "stale_attempt"
+            assert not _leaf_dir(sroot, run_id, f"worker-{bad_attempt}").exists()
+    finally:
+        harness.cleanup_scope_root(sroot)
+
+
+# 3. test_gate_single_worker
+def test_gate_single_worker(tmp_path: Path) -> None:
+    af_bin = harness.default_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    proc = None
+    try:
+        run_id = started.run_id
+        assert run_id is not None
+        ready = tmp_path / "worker1.ready"
+        proc = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                "-c",
+                f"import pathlib, time; pathlib.Path({str(ready)!r}).write_text(\"ok\"); time.sleep(30)",
+            ],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        _wait_file(ready, timeout_s=10.0)
+
+        status2 = tmp_path / "status2.jsonl"
+        res2 = harness.run_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--status-file",
+                str(status2),
+                "--",
+                "true",
+            ],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert res2.returncode == 2, res2.stdout + res2.stderr
+        assert _first_stderr_line(res2.stderr).startswith("af: already_running:"), res2.stderr
+        lines = _read_status_lines(status2)
+        assert lines and lines[0]["scope"] == "refused" and lines[0]["code"] == "already_running"
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        harness.cleanup_scope_root(sroot)
+
+
+# 4. test_gate_run_not_live
+def test_gate_run_not_live(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    try:
+        run_id = started.run_id
+        assert run_id is not None
+        ab = harness.run_af_env(
+            ["abort", "--run", run_id],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert ab.returncode == 0, ab.stdout + ab.stderr
+        ledger_path = ctx.common / "agent-flow" / "runs" / run_id / "ledger.jsonl"
+        before_bytes = ledger_path.read_bytes()
+
+        res = harness.run_af_env(
+            ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--", "true"],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env=_with_inherited_disable(),
+        )
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert _first_stderr_line(res.stderr).startswith("af: run_not_live:"), res.stderr
+        assert ledger_path.read_bytes() == before_bytes, "refusal must not modify ledger"
+    finally:
+        harness.cleanup_scope_root(sroot)
+
+
+# 5. test_gate_promotes_then_refuses
+def test_gate_promotes_then_refuses(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    try:
+        run_id = started.run_id
+        assert run_id is not None
+        fault_log = tmp_path / "fault.log"
+        # Publish intent only, then die at abort.intent_written:kill.
+        ab = harness.run_af_env(
+            ["abort", "--run", run_id],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env={
+                "AF_TEST_FAULT": "abort.intent_written:kill",
+                "AF_TEST_FAULT_LOG": str(fault_log),
+                "AF_TEST_DISABLE": "sweep",
+            },
+        )
+        assert ab.returncode != 0
+        harness.wait_fault(fault_log, "abort.intent_written", timeout=5.0)
+        assert (ctx.common / "agent-flow" / "runs" / run_id / "abort.intent").exists()
+
+        res = harness.run_af_env(
+            ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--", "true"],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env={"AF_TEST_DISABLE": "sweep"},
+        )
+        assert res.returncode == 2, res.stdout + res.stderr
+        assert _first_stderr_line(res.stderr).startswith("af: run_not_live:"), res.stderr
+        recs = harness.ledger_records(ctx.common, run_id)
+        aborted = [r for r in recs if r.get("type") == "run.aborted"]
+        assert aborted, f"expected promoted run.aborted in ledger: {recs}"
+        assert aborted[-1]["payload"].get("via") == "promotion", aborted[-1]
+    finally:
+        harness.cleanup_scope_root(sroot)
+
+
+# 6. test_gate_rechecks_intent_before_admit
+def test_gate_rechecks_intent_before_admit(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    gate_proc = None
+    abort_proc = None
+    try:
+        run_id = started.run_id
+        assert run_id is not None
+        gate_log = tmp_path / "gate.fault.log"
+        abort_log = tmp_path / "abort.fault.log"
+        status_file = tmp_path / "status.jsonl"
+        marker = tmp_path / "child_executed"
+
+        # 1. Pause gate at scope.joined:hang (after child joined leaf, before step 6 recheck).
+        gate_proc = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--status-file",
+                str(status_file),
+                "--",
+                sys.executable,
+                "-c",
+                f"import pathlib; pathlib.Path({str(marker)!r}).write_text(\"RAN\")",
+            ],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env=_with_inherited_disable({
+                "AF_TEST_FAULT": "scope.joined:hang",
+                "AF_TEST_FAULT_LOG": str(gate_log),
+            }),
+        )
+        hit = harness.wait_fault(gate_log, "scope.joined", timeout=10.0)
+
+        # 2. While gate is paused, publish abort.intent and pause abort at abort.intent_written:hang.
+        abort_proc = harness.popen_af_env(
+            ["abort", "--run", run_id],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env={
+                "AF_TEST_FAULT": "abort.intent_written:hang",
+                "AF_TEST_FAULT_LOG": str(abort_log),
+            },
+        )
+        abort_hit = harness.wait_fault(abort_log, "abort.intent_written", timeout=10.0)
+
+        # 3. Resume gate -> step 6 MUST see abort.intent, kill leaf, refuse without exec!
+        os.kill(hit.pid, signal.SIGCONT)
+        out, err = gate_proc.communicate(timeout=15.0)
+        assert gate_proc.returncode == 2, f"out={out} err={err}"
+        assert not marker.exists(), "child MUST NOT execute when intent appeared before admit!"
+        lines = _read_status_lines(status_file)
+        assert lines and lines[0]["scope"] == "refused" and lines[0]["code"] == "run_not_live", lines
+
+        # Resume abort cleanly.
+        os.kill(abort_hit.pid, signal.SIGCONT)
+        abort_proc.communicate(timeout=15.0)
+    finally:
+        for p in (gate_proc, abort_proc):
+            if p is not None and p.poll() is None:
+                try:
+                    os.kill(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.wait(timeout=5)
+        harness.cleanup_scope_root(sroot)
+
+
+# 7. test_gate_busy
+def test_gate_busy(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    holder = None
+    try:
+        run_id = started.run_id
+        assert run_id is not None
+        fault_log = tmp_path / "holder.fault.log"
+        holder = harness.popen_af_env(
+            ["continue", "--run", run_id],
+            cwd=started.ws_path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env={
+                "AF_TEST_FAULT": "continue.locked:hang",
+                "AF_TEST_FAULT_LOG": str(fault_log),
+            },
+        )
+        hit = harness.wait_fault(fault_log, "continue.locked", timeout=10.0)
+
+        t0 = time.monotonic()
+        res = harness.run_af_env(
+            ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--", "true"],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            timeout=20.0,
+        )
+        elapsed = time.monotonic() - t0
+        assert res.returncode == 3, f"expected 3 (busy), got {res.returncode}: {res.stdout} {res.stderr}"
+        assert _first_stderr_line(res.stderr).startswith("af: busy:"), res.stderr
+        assert 4.5 <= elapsed <= 10.0, f"expected ~5-7s lock timeout, got {elapsed:.2f}s"
+
+        os.kill(hit.pid, signal.SIGCONT)
+        holder.communicate(timeout=15.0)
+    finally:
+        if holder is not None and holder.poll() is None:
+            try:
+                os.kill(holder.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            holder.wait(timeout=5)
+        harness.cleanup_scope_root(sroot)
+
+
+# 8. test_refusal_codes
+def test_refusal_codes(tmp_path: Path) -> None:
+    af_bin = harness.default_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    try:
+        run_id = started.run_id
+        assert run_id is not None
+        # stale_attempt
+        r_stale = harness.run_af_env(
+            ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "9", "--", "true"],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert r_stale.returncode == 2
+        assert _first_stderr_line(r_stale.stderr).startswith("af: stale_attempt:"), r_stale.stderr
+
+        # already_running
+        ready = tmp_path / "rc.ready"
+        p = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                "-c",
+                f"import pathlib, time; pathlib.Path({str(ready)!r}).write_text(\"ok\"); time.sleep(30)",
+            ],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        try:
+            _wait_file(ready)
+            r_dup = harness.run_af_env(
+                ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--", "true"],
+                cwd=ctx.path,
+                home=ctx.home,
+                state_root=ctx.state_root,
+                binary=af_bin,
+            )
+            assert r_dup.returncode == 2
+            assert _first_stderr_line(r_dup.stderr).startswith("af: already_running:"), r_dup.stderr
+        finally:
+            p.terminate()
+            p.wait(timeout=10)
+
+        # run_not_live
+        ab = harness.run_af_env(
+            ["abort", "--run", run_id],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert ab.returncode == 0
+        r_dead = harness.run_af_env(
+            ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--", "true"],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert r_dead.returncode == 2
+        assert _first_stderr_line(r_dead.stderr).startswith("af: run_not_live:"), r_dead.stderr
+    finally:
+        harness.cleanup_scope_root(sroot)
+
+
+# 9. test_orphan_leaf_is_cleared
+def test_orphan_leaf_is_cleared(tmp_path: Path) -> None:
+    af_bin = harness.default_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    sup = None
+    try:
+        run_id = started.run_id
+        assert run_id is not None
+        report = tmp_path / "orphan.json"
+        sup = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                str(FAKE_WORKER),
+                "--setsid-children",
+                "1",
+                "--report",
+                str(report),
+            ],
+            cwd=started.ws_path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        data = json.loads(_wait_file(report, timeout_s=10.0))
+        worker_pid = data["pid"]
+        child_pids = data["child_pids"]
+        assert len(child_pids) == 1
+        assert _pid_alive(child_pids[0])
+
+        # SIGKILL both worker and supervisor -> leaves orphan setsid child in leaf.
+        os.kill(worker_pid, signal.SIGKILL)
+        os.kill(sup.pid, signal.SIGKILL)
+        sup.wait(timeout=5)
+        sup = None
+        assert _pid_alive(child_pids[0]), "setsid child should survive worker+supervisor SIGKILL"
+
+        # Next scope exec MUST clear orphan leaf (killing old setsid child) and succeed.
+        res = harness.run_af_env(
+            ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--stdio", "pipe", "--", "true"],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert not _pid_alive(child_pids[0]), f"orphan setsid child {child_pids[0]} still alive!"
+    finally:
+        if sup is not None and sup.poll() is None:
+            sup.kill()
+            sup.wait(timeout=5)
+        harness.cleanup_scope_root(sroot)
+
+
+# 10. test_child_env
+def test_child_env(tmp_path: Path) -> None:
+    raw_bin = harness.default_af_bin()
+    sup_dir = tmp_path / "sup-bin"
+    sup_dir.mkdir(parents=True, exist_ok=True)
+    af_bin = sup_dir / "af"
+    shutil.copy2(raw_bin, af_bin)
+    af_bin.chmod(0o755)
+    repo_dir = tmp_path / "env-repo"
+    home_dir = tmp_path / "env-home"
+    xdg_state = tmp_path / "xdg-state"
+    expected_state = xdg_state / "agent-flow"
+    ctx = harness.new_repo(repo_dir, binary=af_bin, home=home_dir, state_root=expected_state)
+    sroot = harness.scope_root(home=ctx.home, state_root=ctx.state_root, binary=af_bin)
+    try:
+        started = harness.start_run(ctx, binary=af_bin)
+        assert started.result.returncode == 0
+        run_id = started.run_id
+        assert run_id is not None
+
+        probe_file = tmp_path / "env_probe.json"
+        script = (
+            "import json, os, pathlib, subprocess; "
+            f"doc = subprocess.run([\"af\", \"doctor\"], cwd={str(started.ws_path)!r}, capture_output=True, text=True); "
+            f"pathlib.Path({str(probe_file)!r}).write_text(json.dumps({{"
+            "\"AGENT_FLOW_STATE_ROOT\": os.environ.get(\"AGENT_FLOW_STATE_ROOT\"), "
+            "\"AF_RUN\": os.environ.get(\"AF_RUN\"), "
+            "\"AF_SCOPE_LEAF\": os.environ.get(\"AF_SCOPE_LEAF\"), "
+            "\"DBUS_PRESENT\": \"DBUS_SESSION_BUS_ADDRESS\" in os.environ, "
+            "\"PATH\": os.environ.get(\"PATH\", \"\"), "
+            "\"doctor_rc\": doc.returncode, "
+            "\"doctor_out\": doc.stdout"
+            "}))"
+        )
+        # Invoke supervisor with XDG_STATE_HOME ONLY (no AGENT_FLOW_STATE_ROOT) + DBUS set.
+        env = os.environ.copy()
+        env.pop("AGENT_FLOW_STATE_ROOT", None)
+        env["HOME"] = str(home_dir)
+        env["XDG_STATE_HOME"] = str(xdg_state)
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/tmp/fake-dbus-sock"
+        res = subprocess.run(
+            [
+                str(af_bin),
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                "-c",
+                script,
+            ],
+            cwd=str(ctx.path),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        probe = json.loads(probe_file.read_text(encoding="utf-8"))
+        assert Path(probe["AGENT_FLOW_STATE_ROOT"]).resolve() == expected_state.resolve(), probe
+        assert probe["AF_RUN"] == run_id, probe
+        assert probe["AF_SCOPE_LEAF"] == "worker-1", probe
+        assert probe["DBUS_PRESENT"] is False, probe
+        assert probe["PATH"].split(":")[0] == str(af_bin.parent), probe["PATH"]
+        doc = json.loads(probe["doctor_out"])
+        assert doc["self"]["sha256"] == _sha256_file(af_bin), doc["self"]
+    finally:
+        harness.cleanup_scope_root(sroot)
+
+
+# 11. test_worker_leaf_is_not_human
+def test_worker_leaf_is_not_human(tmp_path: Path) -> None:
+    af_bin = harness.default_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    try:
+        run_id = started.run_id
+        assert run_id is not None and started.ws_path is not None
+        # Trigger leader drift approval block.
+        (ctx.path / "README.md").write_text("user edited leader\n", encoding="utf-8")
+        outside_blocked = harness.run_af_env(
+            ["continue", "--run", run_id],
+            cwd=started.ws_path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env=HUMAN_ENV,
+        )
+        assert outside_blocked.returncode == 2, outside_blocked.stdout + outside_blocked.stderr
+        m = re.search(r"approval_command:\s+af continue --worktree \S+ --approve ([0-9a-f]{64})", outside_blocked.stdout)
+        assert m, f"expected approval_command outside leaf: {outside_blocked.stdout}"
+        token = m.group(1)
+
+        # Inside worker leaf (even with AF_HUMAN_SURFACE=1 and CLAUDECODE=1!):
+        # (a) `af continue` must NOT receive approval token;
+        # (b) `af continue --approve <token>` MUST be refused!
+        leaf_probe = tmp_path / "leaf_approve.json"
+        child_script = (
+            "import json, os, pathlib, subprocess; "
+            "env = os.environ.copy(); env[\"AF_HUMAN_SURFACE\"] = \"1\"; env[\"CLAUDECODE\"] = \"1\"; "
+            f"c1 = subprocess.run([{str(af_bin)!r}, \"continue\", \"--run\", {run_id!r}], cwd={str(started.ws_path)!r}, env=env, capture_output=True, text=True); "
+            f"c2 = subprocess.run([{str(af_bin)!r}, \"continue\", \"--run\", {run_id!r}, \"--approve\", {token!r}], cwd={str(started.ws_path)!r}, env=env, capture_output=True, text=True); "
+            f"pathlib.Path({str(leaf_probe)!r}).write_text(json.dumps({{\"c1_rc\": c1.returncode, \"c1_out\": c1.stdout, \"c2_rc\": c2.returncode, \"c2_out\": c2.stdout, \"c2_err\": c2.stderr}}))"
+        )
+        res = harness.run_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                "-c",
+                child_script,
+            ],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env=HUMAN_ENV,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        data = json.loads(leaf_probe.read_text(encoding="utf-8"))
+        status_line = next(ln for ln in data["c1_out"].splitlines() if ln.startswith("status_json: "))
+        status_obj = json.loads(status_line.split("status_json: ", 1)[1])
+        assert status_obj["approval_command"] is None, f"worker leaf leaked approval_command: {status_obj}"
+        assert token not in data["c1_out"], f"worker leaf leaked raw token: {data}"
+        assert data["c2_rc"] == 2, f"worker leaf must NOT approve: {data}"
+        recs = harness.ledger_records(ctx.common, run_id)
+        assert not [r for r in recs if r.get("type") == "approval.leader_drift_ack"], recs
+
+        # Outside leaf with human principal: same token MUST succeed!
+        ok = harness.run_af_env(
+            ["continue", "--run", run_id, "--approve", token],
+            cwd=started.ws_path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env=HUMAN_ENV,
+        )
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+        recs_after = harness.ledger_records(ctx.common, run_id)
+        assert [r for r in recs_after if r.get("type") == "approval.leader_drift_ack"], recs_after
+    finally:
+        harness.cleanup_scope_root(sroot)
+
+
+# 12. test_supervisor_takes_over_on_intent
+def test_supervisor_takes_over_on_intent(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    sup = None
+    try:
+        run_id = started.run_id
+        assert run_id is not None and started.ws_path is not None
+        report = tmp_path / "sup_takeover.json"
+        # Fake worker inside leaf calls `af abort --run <run>` (publishes intent & exits 4)
+        # while keeping a setsid child alive. Harness calls NOTHING else!
+        sup = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                str(FAKE_WORKER),
+                "--setsid-children",
+                "1",
+                "--run",
+                run_id,
+                "--af-bin",
+                str(af_bin),
+                "--call",
+                f"{af_bin} abort --run {run_id}",
+                "--report",
+                str(report),
+            ],
+            cwd=started.ws_path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env=_with_inherited_disable(),
+        )
+        data = json.loads(_wait_file(report, timeout_s=10.0))
+        pids = [data["pid"], *data["child_pids"]]
+
+        # Within 30s, supervisor's sup_watch must detect abort.intent and converge P1a-P3!
+        sup.wait(timeout=30.0)
+        scope_dir = sroot / f"run-{run_id}"
+        harness.wait_until(lambda: harness.p1a_members_dead(pids, scope_dir), timeout_s=10.0)
+        harness.wait_until(lambda: harness.p1b_scope_and_cwd_clear(scope_dir, started.ws_path), timeout_s=10.0)
+        harness.wait_until(
+            lambda: harness.p2_no_residue(ctx.common, ctx.state_root, run_id, leader=ctx.path),
+            timeout_s=10.0,
+        )
+        ok, why = harness.p3_ledger_aborted(af_bin, ctx.path, ctx.common, run_id, state_root=ctx.state_root, home=ctx.home)
+        assert ok, why
+    finally:
+        if sup is not None and sup.poll() is None:
+            sup.kill()
+            sup.wait(timeout=5)
+        harness.cleanup_scope_root(sroot)
+
+
+# 13. test_work_reads_latest_and_is_interactive
+def test_work_reads_latest_and_is_interactive(tmp_path: Path) -> None:
+    af_bin = harness.default_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    master_fd, slave_fd = pty.openpty()
+    proc = None
+    try:
+        run_id = started.run_id
+        assert run_id is not None and started.ws_path is not None
+        receipt_copy = tmp_path / "seen_receipt.json"
+        receipt_src = _receipt_path(ctx.common, run_id, "worker-1")
+        script = (
+            "import os, pathlib, sys; "
+            f"pathlib.Path({str(receipt_copy)!r}).write_text(pathlib.Path({str(receipt_src)!r}).read_text()); "
+            "is_tty = int(os.isatty(0)); "
+            "fg_ok = int(os.tcgetpgrp(0) == os.getpgrp()); "
+            "cwd = os.getcwd(); "
+            "print(f\"READY {is_tty} {fg_ok} {cwd}\", flush=True); "
+            "line = sys.stdin.readline().strip(); "
+            "print(f\"ECHO:{line}\", flush=True)"
+        )
+        env = harness._build_env(
+            {"AF_HUMAN_SURFACE": "1"},
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
+        def _attach_ctty() -> None:
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        proc = subprocess.Popen(
+            [str(af_bin), "work", "--run", run_id, "--", sys.executable, "-c", script],
+            cwd=str(ctx.path),
+            env=env,
+            stdin=slave_fd,
+            stdout=slave_fd,
+            stderr=slave_fd,
+            preexec_fn=_attach_ctty,
+            close_fds=True,
+        )
+        os.close(slave_fd)
+        slave_fd = -1
+
+        transcript = ""
+        sent = False
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            r, _, _ = select.select([master_fd], [], [], 0.1)
+            if r:
+                try:
+                    chunk = os.read(master_fd, 4096).decode("utf-8", errors="replace")
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                transcript += chunk
+                if not sent and "READY " in transcript:
+                    os.write(master_fd, b"hello-af-work\n")
+                    sent = True
+                if "ECHO:hello-af-work" in transcript:
+                    break
+            elif proc.poll() is not None:
+                break
+
+        rc = proc.wait(timeout=10.0)
+        assert rc == 0, f"af work rc={rc}, transcript={transcript!r}"
+        assert "READY 1 1 " in transcript, transcript
+        assert str(started.ws_path.resolve()) in transcript, transcript
+        assert "ECHO:hello-af-work" in transcript, transcript
+        rec = json.loads(receipt_copy.read_text(encoding="utf-8"))
+        assert rec["state"] == "admitted"
+        assert rec["attempt"] == 1
+        assert rec["run"] == run_id
+    finally:
+        if slave_fd >= 0:
+            os.close(slave_fd)
+        os.close(master_fd)
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        harness.cleanup_scope_root(sroot)
+
+
+# 14. test_root_is_same_from_anywhere
+def test_root_is_same_from_anywhere(tmp_path: Path) -> None:
+    af_bin = harness.default_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    try:
+        run_id = started.run_id
+        assert run_id is not None and started.ws_path is not None
+
+        # Shell 1 (current cgroup)
+        d1 = harness.run_af_env(
+            ["doctor"],
+            cwd=started.ws_path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert d1.returncode in (0, 1), d1.stdout + d1.stderr
+        root1 = json.loads(d1.stdout)["scope"]["root"]
+
+        # Shell 2 (inside a different sibling cgroup via systemd-run --user --scope)
+        d2_env = harness._build_env(
+            {
+                k: os.environ[k]
+                for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS")
+                if k in os.environ
+            },
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
+        d2 = subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                "--",
+                str(af_bin),
+                "doctor",
+            ],
+            cwd=str(started.ws_path),
+            env=d2_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert d2.returncode in (0, 1), d2.stdout + d2.stderr
+        root2 = json.loads(d2.stdout)["scope"]["root"]
+
+        # Shell 3 (inside worker leaf via af scope exec)
+        d3_out = tmp_path / "doctor_in_leaf.json"
+        script = (
+            "import pathlib, subprocess; "
+            f"r = subprocess.run([{str(af_bin)!r}, \"doctor\"], cwd={str(started.ws_path)!r}, capture_output=True, text=True); "
+            f"pathlib.Path({str(d3_out)!r}).write_text(r.stdout)"
+        )
+        r3 = harness.run_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                "-c",
+                script,
+            ],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert r3.returncode == 0, r3.stdout + r3.stderr
+        root3 = json.loads(d3_out.read_text(encoding="utf-8"))["scope"]["root"]
+
+        assert Path(root1).resolve() == sroot.resolve()
+        assert root1 == root2 == root3, (root1, root2, root3)
+    finally:
+        harness.cleanup_scope_root(sroot)
+
+
+# 15. test_scope_pinned_to_run
+def test_scope_pinned_to_run(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    sup = None
+    try:
+        run_id = started.run_id
+        assert run_id is not None and started.ws_path is not None
+        report = tmp_path / "pinned.json"
+        sup = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                str(FAKE_WORKER),
+                "--setsid-children",
+                "1",
+                "--report",
+                str(report),
+            ],
+            cwd=started.ws_path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        data = json.loads(_wait_file(report, timeout_s=10.0))
+        pids = [data["pid"], *data["child_pids"]]
+
+        # SIGKILL supervisor (worker dies via PDEATHSIG, setsid child stays in leaf).
+        os.kill(sup.pid, signal.SIGKILL)
+        sup.wait(timeout=5)
+        sup = None
+        assert _pid_alive(data["child_pids"][0])
+
+        # Terminal B: DIFFERENT AGENT_FLOW_STATE_ROOT with NO template scope.json!
+        state_b = tmp_path / "state-terminal-b"
+        state_b.mkdir(parents=True, exist_ok=True)
+        ab = harness.run_af_env(
+            ["abort", "--run", run_id],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=state_b,
+            binary=af_bin,
+            env=_with_inherited_disable(),
+        )
+        assert ab.returncode == 0, ab.stdout + ab.stderr
+        scope_dir = sroot / f"run-{run_id}"
+        ok1, why1 = harness.p1a_members_dead(pids, scope_dir)
+        assert ok1, why1
+        ok2, why2 = harness.p1b_scope_and_cwd_clear(scope_dir, started.ws_path)
+        assert ok2, why2
+        ok3, why3 = harness.p2_no_residue(ctx.common, ctx.state_root, run_id, leader=ctx.path)
+        assert ok3, why3
+        ok4, why4 = harness.p3_ledger_aborted(af_bin, ctx.path, ctx.common, run_id, state_root=ctx.state_root, home=ctx.home)
+        assert ok4, why4
+    finally:
+        if sup is not None and sup.poll() is None:
+            sup.kill()
+            sup.wait(timeout=5)
+        harness.cleanup_scope_root(sroot)
+
+
+# 16. test_no_scope_run_is_78
+def test_no_scope_run_is_78(tmp_path: Path) -> None:
+    af_bin = harness.default_af_bin()
+    ctx = harness.new_repo(
+        tmp_path / "noscope-repo",
+        binary=af_bin,
+        home=tmp_path / "noscope-home",
+        state_root=tmp_path / "noscope-state",
+    )
+    # Start WITHOUT af scope init (no template scope.json).
+    started = harness.start_run(ctx, binary=af_bin)
+    assert started.result.returncode == 0, started.result.stdout + started.result.stderr
+    run_id = started.run_id
+    assert run_id is not None
+
+    r_exec = harness.run_af_env(
+        ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--", "true"],
+        cwd=ctx.path,
+        home=ctx.home,
+        state_root=ctx.state_root,
+        binary=af_bin,
+    )
+    assert r_exec.returncode == 78, r_exec.stdout + r_exec.stderr
+    assert _first_stderr_line(r_exec.stderr).startswith("af: no_scope:"), r_exec.stderr
+
+    r_work = harness.run_af_env(
+        ["work", "--run", run_id, "--", "true"],
+        cwd=ctx.path,
+        home=ctx.home,
+        state_root=ctx.state_root,
+        binary=af_bin,
+    )
+    assert r_work.returncode == 78, r_work.stdout + r_work.stderr
+    assert _first_stderr_line(r_work.stderr).startswith("af: no_scope:"), r_work.stderr
+
+    r_abort = harness.run_af_env(
+        ["abort", "--run", run_id],
+        cwd=ctx.path,
+        home=ctx.home,
+        state_root=ctx.state_root,
+        binary=af_bin,
+    )
+    assert r_abort.returncode == 0, r_abort.stdout + r_abort.stderr
+
+
+# 17. test_zombie_supervisor_is_dead
+def test_zombie_supervisor_is_dead(tmp_path: Path) -> None:
+    af_bin = harness.default_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    keeper = None
+    try:
+        run_id = started.run_id
+        assert run_id is not None and started.ws_path is not None
+        report = tmp_path / "zombie_worker.json"
+        sup_pid_file = tmp_path / "zombie_sup.pid"
+
+        # Spawn a parent helper that launches `af scope exec` and deliberately
+        # does NOT wait() on it after we SIGKILL the supervisor -> zombie `Z`!
+        keeper_script = (
+            "import os, pathlib, subprocess, sys, time; "
+            f"p = subprocess.Popen([{str(af_bin)!r}, \"scope\", \"exec\", \"--run\", {run_id!r}, \"--role\", \"worker\", \"--attempt\", \"1\", \"--stdio\", \"pipe\", \"--\", {sys.executable!r}, {str(FAKE_WORKER)!r}, \"--setsid-children\", \"1\", \"--report\", {str(report)!r}], cwd={str(ctx.path)!r}); "
+            f"pathlib.Path({str(sup_pid_file)!r}).write_text(str(p.pid)); "
+            "time.sleep(60)"
+        )
+        keeper = subprocess.Popen(
+            [sys.executable, "-c", keeper_script],
+            env=harness._build_env(None, home=ctx.home, state_root=ctx.state_root),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        sup_pid = int(_wait_file(sup_pid_file, timeout_s=10.0).strip())
+        data = json.loads(_wait_file(report, timeout_s=10.0))
+        orphan_child = data["child_pids"][0]
+
+        os.kill(sup_pid, signal.SIGKILL)
+        # Wait until supervisor is a zombie `Z`.
+        harness.wait_until(
+            lambda: (_proc_stat_state(sup_pid) == "Z", f"state={_proc_stat_state(sup_pid)}"),
+            timeout_s=5.0,
+        )
+
+        # Gate MUST see zombie supervisor as dead via still_running(), clear orphan leaf, and admit!
+        res = harness.run_af_env(
+            ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--stdio", "pipe", "--", "true"],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert not _pid_alive(orphan_child)
+    finally:
+        if keeper is not None and keeper.poll() is None:
+            keeper.kill()
+            keeper.wait(timeout=5)
+        harness.cleanup_scope_root(sroot)
+
+
+# 18. test_old_supervisor_does_not_kill_new_worker
+def test_old_supervisor_does_not_kill_new_worker(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, started = _setup_scoped_run(tmp_path, binary=af_bin)
+    old_sup = None
+    new_sup = None
+    try:
+        run_id = started.run_id
+        assert run_id is not None
+        old_log = tmp_path / "old_sup.fault.log"
+
+        # 1. Launch old supervisor that hangs right after worker exits, before cleanup.
+        old_sup = harness.popen_af_env(
+            ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--stdio", "pipe", "--", "true"],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env=_with_inherited_disable({
+                "AF_TEST_FAULT": "sup.child_exited:hang",
+                "AF_TEST_FAULT_LOG": str(old_log),
+            }),
+        )
+        old_hit = harness.wait_fault(old_log, "sup.child_exited", timeout=10.0)
+
+        # 2. Normal gate waits ~2s for live old supervisor, then refuses with already_running!
+        t0 = time.monotonic()
+        r_refuse = harness.run_af_env(
+            ["scope", "exec", "--run", run_id, "--role", "worker", "--attempt", "1", "--", "true"],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env=_with_inherited_disable(),
+        )
+        elapsed = time.monotonic() - t0
+        assert r_refuse.returncode == 2, r_refuse.stdout + r_refuse.stderr
+        assert _first_stderr_line(r_refuse.stderr).startswith("af: already_running:"), r_refuse.stderr
+        assert elapsed >= 1.8, f"gate step 4 should wait ~2s for live old supervisor, got {elapsed:.2f}s"
+
+        # 3. With AF_TEST_DISABLE=gate_live_sup, new worker attaches to the SAME leaf name!
+        new_ready = tmp_path / "new_worker.pid"
+        new_sup = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                "-c",
+                f"import os, pathlib, time; pathlib.Path({str(new_ready)!r}).write_text(str(os.getpid())); time.sleep(30)",
+            ],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env={"AF_TEST_DISABLE": "gate_live_sup"},
+        )
+        new_worker_pid = int(_wait_file(new_ready, timeout_s=10.0).strip())
+        assert _pid_alive(new_worker_pid)
+
+        # 4. Resume old supervisor -> MUST see receipt belongs to new supervisor, kill NOTHING!
+        os.kill(old_hit.pid, signal.SIGCONT)
+        old_sup.communicate(timeout=10.0)
+        old_sup = None
+        time.sleep(0.3)
+        assert _pid_alive(new_worker_pid), "old supervisor MUST NOT kill new worker (sup_identity)!"
+        assert new_sup.poll() is None
+    finally:
+        for p in (old_sup, new_sup):
+            if p is not None and p.poll() is None:
+                try:
+                    os.kill(p.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                p.wait(timeout=5)
+        harness.cleanup_scope_root(sroot)
+
+
+# 19. test_inscope_af_does_not_sweep
+def test_inscope_af_does_not_sweep(tmp_path: Path) -> None:
+    af_bin = harness.seam_af_bin()
+    ctx, sroot, run_a = _setup_scoped_run(tmp_path, binary=af_bin, name="sweep-repo")
+    sup_b = None
+    try:
+        run_a_id = run_a.run_id
+        assert run_a_id is not None and run_a.ws_path is not None
+        # Start second live run B in the same repo.
+        run_b = harness.start_run(ctx, binary=af_bin)
+        assert run_b.result.returncode == 0, run_b.result.stdout + run_b.result.stderr
+        run_b_id = run_b.run_id
+        assert run_b_id is not None and run_b.ws_path is not None
+
+        # Start worker inside run B's leaf BEFORE aborting run A so run B's outer
+        # `scope exec` does not sweep run A before the in-leaf `af continue` runs.
+        ready_file = tmp_path / "worker_b.ready"
+        go_file = tmp_path / "worker_b.go"
+        inleaf_out = tmp_path / "inleaf_continue.json"
+        script = (
+            "import json, pathlib, subprocess, time\n"
+            f"pathlib.Path({str(ready_file)!r}).write_text('READY')\n"
+            f"go = pathlib.Path({str(go_file)!r})\n"
+            "deadline = time.monotonic() + 20.0\n"
+            "while not go.exists() and time.monotonic() < deadline:\n"
+            "    time.sleep(0.02)\n"
+            f"r = subprocess.run([{str(af_bin)!r}, 'continue', '--run', {run_b_id!r}], cwd={str(run_b.ws_path)!r}, capture_output=True, text=True)\n"
+            f"pathlib.Path({str(inleaf_out)!r}).write_text(json.dumps({{'rc': r.returncode, 'out': r.stdout, 'err': r.stderr}}))\n"
+        )
+        sup_b = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run_b_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                sys.executable,
+                "-c",
+                script,
+            ],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env=_with_inherited_disable(),
+        )
+        _wait_file(ready_file, timeout_s=10.0)
+
+        # Put run A into "intent-only, no live actor" state while worker B is already in leaf.
+        fault_log = tmp_path / "run_a_abort.log"
+        ab = harness.run_af_env(
+            ["abort", "--run", run_a_id],
+            cwd=ctx.path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+            env={
+                "AF_TEST_FAULT": "abort.intent_written:kill",
+                "AF_TEST_FAULT_LOG": str(fault_log),
+                "AF_TEST_DISABLE": "guard,sup_watch,timer",
+            },
+        )
+        assert ab.returncode != 0
+        harness.wait_fault(fault_log, "abort.intent_written", timeout=5.0)
+        intent_a = ctx.common / "agent-flow" / "runs" / run_a_id / "abort.intent"
+        assert intent_a.exists()
+
+        # Trigger worker inside run B's leaf to call `af continue --run <run_b>`.
+        # It MUST succeed without EACCES and MUST NOT sweep run A!
+        go_file.write_text("GO", encoding="utf-8")
+        out_b, err_b = sup_b.communicate(timeout=20.0)
+        assert sup_b.returncode == 0, out_b + err_b
+        inleaf = json.loads(inleaf_out.read_text(encoding="utf-8"))
+        assert inleaf["rc"] == 0, inleaf
+        assert "EACCES" not in inleaf["err"] and "Permission denied" not in inleaf["err"], inleaf
+        # Run A must STILL have its pending intent untouched!
+        assert intent_a.exists(), "in-scope af MUST NOT sweep another run's pending intent!"
+        recs_a_before = harness.ledger_records(ctx.common, run_a_id)
+        assert not [r for r in recs_a_before if r.get("type") == "run.aborted"], recs_a_before
+
+        # Now ONE out-of-scope af verb converges run A to P1a-P3!
+        out_verb = harness.run_af_env(
+            ["continue", "--run", run_b_id],
+            cwd=run_b.ws_path,
+            home=ctx.home,
+            state_root=ctx.state_root,
+            binary=af_bin,
+        )
+        assert out_verb.returncode == 0, out_verb.stdout + out_verb.stderr
+        ok_p3, why_p3 = harness.p3_ledger_aborted(af_bin, ctx.path, ctx.common, run_a_id, state_root=ctx.state_root, home=ctx.home)
+        assert ok_p3, why_p3
+        ok_p2, why_p2 = harness.p2_no_residue(ctx.common, ctx.state_root, run_a_id, leader=ctx.path)
+        assert ok_p2, why_p2
+    finally:
+        if sup_b is not None and sup_b.poll() is None:
+            sup_b.kill()
+            sup_b.wait(timeout=5)
+        harness.cleanup_scope_root(sroot)

@@ -612,6 +612,18 @@ pub fn spawn_with_pdeathsig(cmd: &mut Command) -> io::Result<std::process::Child
 }
 
 /// Whether an interrupt arrived since the handlers were installed.
+/// Send `SIGSTOP` directly to the calling thread (`raise(SIGSTOP)` -> `tgkill`
+/// on Linux) so a multi-threaded process stops before returning from a `:hang`
+/// fault seam rather than racing past subsequent instructions while another
+/// thread initiates group-stop.
+pub fn stop_self_thread() {
+    // SAFETY: POSIX `raise(SIGSTOP)` is async-signal-safe and targets the
+    // calling thread (`tgkill(pid, tid, SIGSTOP)` on Linux).
+    unsafe {
+        libc::raise(libc::SIGSTOP);
+    }
+}
+
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
 }
