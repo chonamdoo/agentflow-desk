@@ -422,6 +422,10 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
     ) {
         return result;
     }
+    // CONTRACTS.md §6.5: check `abort.intent` immediately under `run.lock` before applying a new action.
+    if let Err((msg, code)) = crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock) {
+        return answer(if code == 2 { "superseded" } else { "unknown" }, &msg, code);
+    }
     if reference(&run, &read, request.action.kind()) != request.expected
         || runsel::ended(&read.ledger.records)
     {
@@ -483,6 +487,14 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             CommandResult::Approval { ack_seq: next }
         }
         Action::Takeover {} => {
+            if principal == Principal::Worker || principal::is_in_scope(Some(&w.common), Some(&run))
+            {
+                return answer(
+                    "rejected",
+                    "takeover cannot be executed from inside an execution scope",
+                    2,
+                );
+            }
             if opts.select.worktree.is_none() {
                 return answer("rejected", "takeover requires --worktree", 2);
             }
@@ -540,6 +552,7 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
                 let mut writer = Writer {
                     dir: &dir,
                     lock: Some(lock),
+                    commit_gate: None,
                     run: run.clone(),
                     records: Vec::new(),
                     appended: Vec::new(),
@@ -561,11 +574,14 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             }
             applied(&receipt, true)
         }
-        Err(AppendError::AbortedIntent) => answer(
-            "rejected",
-            "run_not_live: run has pending abort intent; no next action attempted",
-            2,
-        ),
+        Err(AppendError::AbortedIntent) => {
+            let _ = crate::scope::check_intent_under_lock(&dir, &w.common, &run, &lock);
+            answer(
+                "superseded",
+                "run_not_live: run has pending abort intent; no next action attempted",
+                2,
+            )
+        }
         Err(AppendError::Conflict) => {
             answer("superseded", "ledger moved; no next action attempted", 2)
         }

@@ -14,8 +14,9 @@
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, linkat, openat, renameat, statat, unlinkat};
 use serde_json::{Map, Value};
@@ -28,6 +29,11 @@ pub const LOCK: &str = "ledger.lock";
 /// A hard link to the lock file made when the lock is created: it pins the
 /// lock inode so a replaced lock file is detected (#140).
 pub const LOCK_ANCHOR: &str = "ledger.lock.anchor";
+/// Serialization lock between `abort.intent` publication and ledger commits
+/// (CONTRACTS.md §2.3, M0 I10).
+pub const COMMIT_GATE: &str = "commit.gate";
+/// Default timeout for acquiring `commit.gate` (CONTRACTS.md §2.3: 1s -> busy).
+pub const COMMIT_GATE_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn replaced(what: &str) -> io::Error {
     io::Error::other(format!(
@@ -56,12 +62,71 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
 /// An open run directory.
 pub struct RunDir {
     dir: OwnedFd,
+    common: PathBuf,
     run: String,
 }
 
 /// The held run lock. Dropping it releases the lock.
 pub struct RunLock {
     _file: File,
+}
+
+/// The held `commit.gate` flock serializing `abort.intent` publication with
+/// ledger commits (CONTRACTS.md §2.3). Dropping it releases the lock.
+pub struct CommitGateLock {
+    _file: File,
+}
+
+/// Acquire `<run_dir>/commit.gate` flock via `dir_fd` with `O_NOFOLLOW` and
+/// regular-file verification, bounded by `timeout` (CONTRACTS.md §2.3).
+/// Returns `Ok(None)` when `AF_TEST_DISABLE=commit_gate` is active (test builds only).
+pub fn lock_commit_gate_in(
+    dir_fd: &OwnedFd,
+    timeout: Duration,
+) -> io::Result<Option<CommitGateLock>> {
+    if crate::seams::disabled("commit_gate") {
+        return Ok(None);
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let fd = match openat(
+            dir_fd,
+            COMMIT_GATE,
+            OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::LOOP) => {
+                return Err(io::Error::other("commit.gate is a symlink"));
+            }
+            Err(errno) => return Err(errno.into()),
+        };
+        let held = fstat(&fd)?;
+        if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
+            return Err(io::Error::other("commit.gate is not a regular file"));
+        }
+        let file = File::from(fd);
+        match file.try_lock() {
+            Ok(()) => {
+                let now = statat(dir_fd, COMMIT_GATE, AtFlags::SYMLINK_NOFOLLOW)?;
+                if now.st_dev != held.st_dev || now.st_ino != held.st_ino {
+                    return Err(io::Error::other(
+                        "commit.gate was replaced while waiting for it",
+                    ));
+                }
+                return Ok(Some(CommitGateLock { _file: file }));
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {}
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "commit.gate is held; try again",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 pub enum AppendError {
@@ -89,6 +154,16 @@ impl RunDir {
         Ok(original.st_dev == fresh.st_dev && original.st_ino == fresh.st_ino)
     }
 
+    /// Repository common git dir for this run.
+    pub fn common(&self) -> &Path {
+        &self.common
+    }
+
+    /// Acquire `<run_dir>/commit.gate` flock (CONTRACTS.md §2.3).
+    pub fn lock_commit_gate(&self, timeout: Duration) -> io::Result<Option<CommitGateLock>> {
+        lock_commit_gate_in(&self.dir, timeout)
+    }
+
     /// Open `<common>/agent-flow/runs/<run>/`. `NotFound` means no such run.
     pub fn open(common: &Path, run: &str) -> io::Result<RunDir> {
         let base = rustix::fs::open(
@@ -101,6 +176,7 @@ impl RunDir {
         let dir = openat(&runs, run, DIR_FLAGS, Mode::empty())?;
         Ok(RunDir {
             dir,
+            common: common.to_path_buf(),
             run: run.to_owned(),
         })
     }
@@ -125,6 +201,7 @@ impl RunDir {
         let dir = openat(&runs, run, DIR_FLAGS, Mode::empty())?;
         Ok(RunDir {
             dir,
+            common: common.to_path_buf(),
             run: run.to_owned(),
         })
     }
@@ -572,9 +649,19 @@ impl RunDir {
         statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW).is_ok()
     }
 
+    /// Checked existence test for `name` (no symlink following): returns `Ok(false)`
+    /// ONLY on `ENOENT`; propagates `EACCES`/`EIO`/etc. (fail-closed).
+    pub fn has_checked(&self, name: &str) -> io::Result<bool> {
+        match statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => Ok(true),
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(errno) => Err(errno.into()),
+        }
+    }
+
     /// Write a sidecar next to the ledger (never the ledger itself: INV-6).
     pub fn write_sidecar(&self, lock: &RunLock, name: &str, bytes: &[u8]) -> io::Result<()> {
-        assert!(name != LEDGER && name != LOCK && name != LOCK_ANCHOR);
+        assert!(name != LEDGER && name != LOCK && name != LOCK_ANCHOR && name != COMMIT_GATE);
         self.replace_file(lock, name, bytes)
     }
 
@@ -587,6 +674,28 @@ impl RunDir {
         unsealed: Map<String, Value>,
         expected_prev_hash: &str,
     ) -> Result<u64, AppendError> {
+        self.append_locked_inner(lock, unsealed, expected_prev_hash, false)
+    }
+
+    /// Like [`append_locked`], for a caller that ALREADY holds `commit.gate`
+    /// (e.g. `Effect::Done` serializing leader fast-forward with `run.done`).
+    pub fn append_locked_with_gate(
+        &self,
+        lock: &RunLock,
+        unsealed: Map<String, Value>,
+        expected_prev_hash: &str,
+        gate_already_held: bool,
+    ) -> Result<u64, AppendError> {
+        self.append_locked_inner(lock, unsealed, expected_prev_hash, gate_already_held)
+    }
+
+    fn append_locked_inner(
+        &self,
+        lock: &RunLock,
+        unsealed: Map<String, Value>,
+        expected_prev_hash: &str,
+        gate_already_held: bool,
+    ) -> Result<u64, AppendError> {
         let current = self.read_ledger()?;
         let read = af_core::read(&current, &self.run);
         if read.error.is_some() || read.ledger.tail_hash() != expected_prev_hash {
@@ -597,15 +706,33 @@ impl RunDir {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        if kind != "run.aborted" && self.has("abort.intent") {
-            return Err(AppendError::AbortedIntent);
-        }
         let line = af_core::seal_next(&current, &self.run, unsealed)
             .map_err(|why| AppendError::Io(io::Error::other(why)))?;
         let mut next = current;
         next.extend_from_slice(&line);
+
+        // CONTRACTS.md §2.3 & M0 I10: serialize non-abort ledger commits against
+        // `publish_abort_intent` via `commit.gate`, check `abort.intent` under the gate,
+        // fire `append.checked` (§13), and hold the gate across `replace_ledger`!
+        let _commit_gate = if kind != "run.aborted" {
+            let gate = if gate_already_held {
+                None
+            } else {
+                self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?
+            };
+            if self.has_checked("abort.intent")? {
+                return Err(AppendError::AbortedIntent);
+            }
+            crate::seams::fault("append.checked")
+                .map_err(|(m, _)| AppendError::Io(io::Error::other(m)))?;
+            gate
+        } else {
+            None
+        };
+
         kill_seam("AF_TEST_KILL_BEFORE", &kind);
         self.replace_ledger(lock, &next)?;
+        drop(_commit_gate);
         kill_seam("AF_TEST_KILL_AFTER", &kind);
         Ok(read.ledger.records.len() as u64 + 1)
     }
@@ -635,13 +762,21 @@ impl RunDir {
                     .to_owned()
             })
             .collect();
-        if kinds.iter().any(|k| k != "run.aborted") && self.has("abort.intent") {
-            return Err(AppendError::AbortedIntent);
-        }
         for record in records {
             let line = af_core::seal_next(&bytes, &self.run, record).map_err(io::Error::other)?;
             bytes.extend_from_slice(&line);
         }
+        let _commit_gate = if kinds.iter().any(|k| k != "run.aborted") {
+            let gate = self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?;
+            if self.has_checked("abort.intent")? {
+                return Err(AppendError::AbortedIntent);
+            }
+            crate::seams::fault("append.checked")
+                .map_err(|(m, _)| AppendError::Io(io::Error::other(m)))?;
+            gate
+        } else {
+            None
+        };
         for kind in &kinds {
             kill_seam("AF_TEST_KILL_BEFORE", kind);
         }
@@ -662,6 +797,7 @@ impl RunDir {
             let _ = unlinkat(&self.dir, name.as_str(), AtFlags::empty());
         }
         committed?;
+        drop(_commit_gate);
         // Bind the lock for the whole replacement, including the kill seam.
         let _ = lock;
         for kind in &kinds {

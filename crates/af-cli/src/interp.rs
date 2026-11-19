@@ -41,6 +41,13 @@ pub trait Ledger {
     fn push(&mut self, record: Map<String, Value>) -> Result<u64, Fail>;
     /// Write `runs/<run>/<subdir>/<name>` durably (under the run lock).
     fn write(&self, subdir: &str, name: &str, bytes: &[u8]) -> Result<(), Fail>;
+    /// Acquire `commit.gate` and verify no `abort.intent` is pending BEFORE
+    /// running external commit-coupled side effects (`leader_ff::attempt` before `run.done`).
+    fn begin_done_commit_gate(&mut self) -> Result<(), Fail> {
+        Ok(())
+    }
+    /// Release `commit.gate` held by [`begin_done_commit_gate`].
+    fn end_done_commit_gate(&mut self) {}
 }
 
 fn rec(kind: &str, payload: Value, task: Option<&str>, attempt: Option<u64>) -> Map<String, Value> {
@@ -1985,19 +1992,28 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 }
                 // §7.4 `leader_ff: on_done` — under this lock, before the
                 // terminal record (a record after `run.done` would un-end it).
-                let ff = crate::leader_ff::attempt(l.records(), root, run, &sha);
-                if let crate::leader_ff::Outcome::Skipped(reason) = ff
-                    && !in_open_tail(l.records(), |p| matches!(p, Payload::LeaderFfSkipped(_)))
-                {
-                    l.push(rec(
-                        "leader_ff.skipped",
-                        json!({"reason": reason}),
-                        None,
-                        None,
-                    ))?;
-                }
-                out.leader_ff = ff.observed();
-                l.push(rec("run.done", json!({"sha": sha}), None, None))?;
+                // CONTRACTS.md §2.3 / M0 I10: hold `commit.gate` and verify no `abort.intent`
+                // BEFORE leader Git fast-forward and across `run.done` commit so `abort.intent`
+                // cannot race between Git fast-forward and `run.done`.
+                l.begin_done_commit_gate()?;
+                let done_res = (|| -> Result<(), Fail> {
+                    let ff = crate::leader_ff::attempt(l.records(), root, run, &sha);
+                    if let crate::leader_ff::Outcome::Skipped(reason) = ff
+                        && !in_open_tail(l.records(), |p| matches!(p, Payload::LeaderFfSkipped(_)))
+                    {
+                        l.push(rec(
+                            "leader_ff.skipped",
+                            json!({"reason": reason}),
+                            None,
+                            None,
+                        ))?;
+                    }
+                    out.leader_ff = ff.observed();
+                    l.push(rec("run.done", json!({"sha": sha}), None, None))?;
+                    Ok(())
+                })();
+                l.end_done_commit_gate();
+                done_res?;
                 break;
             }
             Effect::None => break,

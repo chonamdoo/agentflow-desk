@@ -19,8 +19,12 @@
 //! `actor.kind` is a self-report; the audit record is `authorized_by` (§13).
 
 use std::collections::BTreeSet;
-use std::io::IsTerminal;
+#[cfg(not(test))]
+use std::collections::HashMap;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
+#[cfg(not(test))]
+use std::sync::{Mutex, OnceLock};
 
 use af_core::ledger::Record;
 use af_core::record::{Payload, PrincipalKind};
@@ -53,6 +57,9 @@ pub enum ScopeClass {
     StartScope,
     /// Outside any af scope.
     Outside,
+    /// Scope classification failed (unreadable `/proc/self/cgroup` or corrupt/unreadable
+    /// `scope.json`). Treated as fail-closed (never `Outside`, never `Human`).
+    Error,
 }
 
 fn set(name: &str) -> bool {
@@ -75,37 +82,89 @@ fn session_host() -> Option<af_host::Host> {
 ///    targeting a run pinned to root B (or clearing `AGENT_FLOW_STATE_ROOT`)
 ///    cannot escape in-scope classification (CONTRACTS.md §5.3(1)).
 pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
-    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut check_root = |root: af_sandbox::cgroup::Root| -> Option<ScopeClass> {
-        if !seen_paths.insert(root.path().to_path_buf()) {
-            return None;
+    #[cfg(not(test))]
+    {
+        type ScopeCacheKey = (Option<PathBuf>, Option<String>);
+        static CACHE: OnceLock<Mutex<HashMap<ScopeCacheKey, ScopeClass>>> = OnceLock::new();
+        let key = (common.map(Path::to_path_buf), run.map(str::to_owned));
+        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = map.lock()
+            && let Some(&cached) = guard.get(&key)
+        {
+            return cached;
         }
-        let Ok(Some(rel)) = af_sandbox::cgroup::self_scope_rel(&root) else {
-            return None;
+        let computed = classify_scope_uncached(common, run);
+        if let Ok(mut guard) = map.lock() {
+            guard.insert(key, computed);
+        }
+        computed
+    }
+    #[cfg(test)]
+    {
+        classify_scope_uncached(common, run)
+    }
+}
+
+fn classify_scope_uncached(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
+    let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut saw_error = false;
+    let mut check_root =
+        |root: af_sandbox::cgroup::Root, saw_err: &mut bool| -> Option<ScopeClass> {
+            if !seen_paths.insert(root.path().to_path_buf()) {
+                return None;
+            }
+            match af_sandbox::cgroup::self_scope_rel(&root) {
+                Ok(Some(rel)) => {
+                    let cls = classify_relative_cgroup(&rel);
+                    (!matches!(cls, ScopeClass::Outside)).then_some(cls)
+                }
+                Ok(None) => None,
+                Err(e) if e.kind() == io::ErrorKind::Unsupported => None,
+                Err(_) => {
+                    *saw_err = true;
+                    None
+                }
+            }
         };
-        let cls = classify_relative_cgroup(&rel);
-        (!matches!(cls, ScopeClass::Outside)).then_some(cls)
-    };
 
     // 1. Target run's pinned scope.json.
     if let (Some(common), Some(run)) = (common, run)
         && !crate::seams::disabled("run_scope_pin")
     {
         let run_dir = common.join("agent-flow").join("runs").join(run);
-        if let Ok(Some(r)) = af_sandbox::cgroup::Root::from_run(&run_dir)
-            && let Some(cls) = check_root(r)
-        {
-            return cls;
+        match af_sandbox::cgroup::Root::from_run(&run_dir) {
+            Ok(Some(r)) => {
+                if let Some(cls) = check_root(r, &mut saw_error) {
+                    return cls;
+                }
+            }
+            Ok(None) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+                ) => {}
+            Err(_) => saw_error = true,
         }
     }
 
     // 2. Caller's template scope.json.
     let env = af_install::state_root::Env::from_process();
-    if let Ok(state) = af_install::state_root::state_root(&env)
-        && let Ok(Some(r)) = af_sandbox::cgroup::Root::from_template(&state)
-        && let Some(cls) = check_root(r)
-    {
-        return cls;
+    if let Ok(state) = af_install::state_root::state_root(&env) {
+        match af_sandbox::cgroup::Root::from_template(&state) {
+            Ok(Some(r)) => {
+                if let Some(cls) = check_root(r, &mut saw_error) {
+                    return cls;
+                }
+            }
+            Ok(None) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+                ) => {}
+            Err(_) => saw_error = true,
+        }
     }
 
     // 3. Any pinned run scope.json in the repository (covers cross-root targeting
@@ -117,21 +176,38 @@ pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
     });
     if let Some(repo_common) = inferred_common {
         let runs_dir = repo_common.join("agent-flow").join("runs");
-        if let Ok(entries) = std::fs::read_dir(&runs_dir) {
-            for entry in entries.flatten() {
-                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                    continue;
-                }
-                if let Ok(Some(r)) = af_sandbox::cgroup::Root::from_run(&entry.path())
-                    && let Some(cls) = check_root(r)
-                {
-                    return cls;
+        match std::fs::read_dir(&runs_dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                        continue;
+                    }
+                    match af_sandbox::cgroup::Root::from_run(&entry.path()) {
+                        Ok(Some(r)) => {
+                            if let Some(cls) = check_root(r, &mut saw_error) {
+                                return cls;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+                            ) => {}
+                        Err(_) => saw_error = true,
+                    }
                 }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => saw_error = true,
         }
     }
 
-    ScopeClass::Outside
+    if saw_error {
+        ScopeClass::Error
+    } else {
+        ScopeClass::Outside
+    }
 }
 
 fn classify_relative_cgroup(rel: &str) -> ScopeClass {
@@ -308,5 +384,19 @@ mod tests {
             Principal::Harness.authorized_by(),
             json!({"kind": "harness", "channel": "harness", "session_id": null, "turn_ref": null})
         );
+    }
+
+    #[test]
+    fn corrupt_run_scope_json_fails_closed_as_error_never_human() {
+        let tmp = std::env::temp_dir().join(format!("af-principal-err-{}", std::process::id()));
+        let run = "0194b8c0-1234-7000-8000-000000000099";
+        let run_dir = tmp.join("agent-flow").join("runs").join(run);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::write(run_dir.join("scope.json"), b"{corrupt json").unwrap();
+        let cls = classify_scope(Some(&tmp), Some(run));
+        assert_eq!(cls, ScopeClass::Error);
+        assert!(is_in_scope(Some(&tmp), Some(run)));
+        assert_eq!(derive_scoped(Some(&tmp), Some(run)), Principal::Worker);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

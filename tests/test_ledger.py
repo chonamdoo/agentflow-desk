@@ -1363,7 +1363,7 @@ def test_interrupted_lock_initialization_is_resume_closed(af_bin: Path, repo: Pa
     lock, anchor = directory / "ledger.lock", directory / "ledger.lock.anchor"
     assert lock.stat().st_ino == anchor.stat().st_ino == inode
     assert lock.stat().st_nlink == 2
-    assert sorted(p.name for p in directory.iterdir()) == ["bundle", "ledger.jsonl", "ledger.lock", "ledger.lock.anchor"]
+    assert sorted(p.name for p in directory.iterdir()) == ["bundle", "commit.gate", "ledger.jsonl", "ledger.lock", "ledger.lock.anchor"]
     code, body, _ = _replay(af_bin, repo, run)
     assert code == 0 and body["verdict"] == "reproduced"
 

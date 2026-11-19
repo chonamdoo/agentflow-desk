@@ -2483,7 +2483,8 @@ pub fn criterion_receipt(
         Payload::ApprovalSpecItem(a)
             if digest.as_deref() == Some(a.item_digest.as_str())
                 && a.spec_id == item.spec_id
-                && a.spec_rev <= rev =>
+                && a.spec_rev <= rev
+                && a.authorized_by.kind != crate::record::PrincipalKind::Worker =>
         {
             Some((r.seq, true))
         }

@@ -2594,10 +2594,76 @@ fn cancel(cx: &Context, requested: Option<&str>) -> Outcome {
 
 /// Own-abort keeps its existing authorization; this is only a best-effort
 /// stop request, never permission to delete a private generation or relaunch.
+///
+/// Uses a non-blocking read + bounded lock (never blocks indefinitely on `dir.lock()`)
+/// and ALWAYS signals the managed supervisor(s) even when `abort.intent` has already
+/// been published by `af abort` (never aborted early by `AppendError::AbortedIntent`).
 pub(crate) fn abort_stop(run: &str) {
-    if let Ok(cx) = Context::open(run) {
-        let _ = cancel(&cx, None);
+    let Ok(cx) = Context::open(run) else {
+        return;
+    };
+    let Ok(records) = cx.read() else {
+        return;
+    };
+    if runsel::ended(&records) {
+        return;
     }
+    let has_intent = cx.dir.has_checked("abort.intent").unwrap_or(true);
+    if parallel(&records) {
+        let mut targets: Vec<(String, ManagedAllocated)> = Vec::new();
+        for r in &records {
+            if let Payload::ManagedAllocated(a) = &r.payload
+                && let Some(task) = r.task.as_deref()
+                && !resolved(&records, task, a.attempt) && !records.iter().any(|s| {
+                s.task.as_deref() == Some(task)
+                    && matches!(&s.payload, Payload::ManagedStopped(x) if x.attempt == a.attempt)
+            }) {
+                targets.push((task.to_owned(), a.clone()));
+            }
+        }
+        if targets.is_empty() {
+            return;
+        }
+        if !has_intent && let Ok(lock) = cx.dir.lock_timeout(Duration::from_secs(5)) {
+            for (task, a) in &targets {
+                if !cancelled(&records, task, a.attempt) {
+                    let _ = cx.append(
+                        &lock,
+                        "attempt.cancelled",
+                        json!({"task": task, "attempt": a.attempt, "authorized_by": crate::principal::of_run(&records).authorized_by()}),
+                        task,
+                        a.attempt,
+                    );
+                }
+            }
+            let _ = cx.dir.confirm_durable(&lock);
+        }
+        for (_, a) in &targets {
+            let _ = signal_supervisor(&records, a);
+        }
+        return;
+    }
+
+    let Some((task, a)) = allocated(&records) else {
+        return;
+    };
+    if applied(&records) {
+        return;
+    }
+    if !has_intent
+        && !cancelled(&records, task, a.attempt)
+        && let Ok(lock) = cx.dir.lock_timeout(Duration::from_secs(5))
+    {
+        let _ = cx.append(
+            &lock,
+            "attempt.cancelled",
+            json!({"task": task, "attempt": a.attempt, "authorized_by": crate::principal::of_run(&records).authorized_by()}),
+            task,
+            a.attempt,
+        );
+        let _ = cx.dir.confirm_durable(&lock);
+    }
+    let _ = signal_supervisor(&records, a);
 }
 
 pub(crate) fn has_collectible(records: &[Record]) -> bool {

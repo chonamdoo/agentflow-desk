@@ -465,6 +465,7 @@ pub(crate) fn append_held(
 ) -> Result<Vec<u64>, Fail> {
     let mut seqs = Vec::new();
     for (i, mut record) in records.into_iter().enumerate() {
+        crate::scope::check_intent_under_lock(dir, dir.common(), run, lock)?;
         record.insert("run".into(), json!(run));
         let bytes = dir
             .read_ledger()
@@ -490,6 +491,7 @@ pub(crate) fn append_held(
         match dir.append_locked(lock, record, read.ledger.tail_hash()) {
             Ok(seq) => seqs.push(seq),
             Err(AppendError::AbortedIntent) => {
+                let _ = crate::scope::check_intent_under_lock(dir, dir.common(), run, lock);
                 return Err((
                     "run_not_live: run has pending abort intent; nothing more appended".into(),
                     2,
@@ -3013,8 +3015,10 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
     }
     let mut used: Vec<&'static str> = Vec::new();
     for (_, group) in &groups {
-        // Under the lock: sweep abandoned directories, re-check, pre-record.
+        // Under the lock: check pending abort.intent FIRST (before sweeping or reserving!),
+        // then sweep abandoned directories, re-check, pre-record.
         let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+        crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
         let records = read_locked(cx.dir, cx.run)?;
         if ended(&records) {
             return Ok(Ran {
