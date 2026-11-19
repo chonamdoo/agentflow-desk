@@ -2,8 +2,9 @@
 
 Advances a started run through spec -> plan -> work -> verify -> review ->
 spec_check -> run.done using only normal session verbs (`af continue`,
-`af plan submit`, `af status`, `af verify-done`), git commits, and handoff
-attestation inside the worktree. Never invokes `af run-tasks`.
+`af plan submit`, `af status`, `af verify-done`), git commits, controller-
+rendered prompt files, and handoff attestation inside the worktree.
+Never invokes `af run-tasks` and never reads `ledger.jsonl` directly.
 """
 
 from __future__ import annotations
@@ -12,7 +13,7 @@ import argparse
 import json
 import os
 from pathlib import Path
-import shutil
+import re
 import subprocess
 import sys
 from typing import Mapping
@@ -22,6 +23,12 @@ if str(TESTS_ROOT) not in sys.path:
     sys.path.insert(0, str(TESTS_ROOT))
 
 from afdesk import harness  # noqa: E402
+
+_RENDER_HEADER_RE = re.compile(
+    r"run\s+(?P<run>\S+)\s+·\s+node\s+(?P<node>\S+)\s+\((?P<phase>[^)]+)\)\s+·\s+"
+    r"invocation\s+(?P<inv>\S+)\s+·\s+spec rev\s+(?P<spec_rev>\d+)\s+·\s+"
+    r"plan rev\s+(?P<plan_rev>\d+|-)\s+·\s+attempt\s+(?P<task>[^/]+)/(?P<attempt>\d+)"
+)
 
 
 def _git(cwd: Path, *args: str, commit_date: str | None = None) -> str:
@@ -36,18 +43,19 @@ def _common_dir(repo_or_ws: Path) -> Path:
     return p if p.is_absolute() else (repo_or_ws / p).resolve()
 
 
-def _resolve_af_bin(af_bin: Path | str | None, common: Path) -> Path:
+def _resolve_af_bin(
+    af_bin: Path | str | None,
+    common: Path,
+    merged_env: Mapping[str, str | None],
+) -> Path:
     if af_bin is not None:
         return Path(af_bin)
-    env_bin = os.environ.get("AF_BIN")
+    env_bin = merged_env.get("AF_BIN") or os.environ.get("AF_BIN")
     if env_bin:
         return Path(env_bin)
     kit_bin = common / "agent-flow" / "kit" / "bin" / "af"
     if kit_bin.is_file() and os.access(kit_bin, os.X_OK):
         return kit_bin
-    which = shutil.which("af")
-    if which:
-        return Path(which)
     return harness.default_af_bin()
 
 
@@ -69,35 +77,31 @@ def _query_status(
     return runs[0]["run"], runs[0]
 
 
-def _binding_metadata_from_ledger(common: Path, run_id: str) -> dict:
-    """Read-only lookup for handoff binding fields not emitted by `af status`."""
-    invocation = ""
-    attempt = 1
-    plan_rev: int | None = None
-    spec_revs = [1]
-    ws_path: Path | None = None
-    for rec in harness.ledger_records(common, run_id):
-        kind = rec.get("type")
-        payload = rec.get("payload", {})
-        if kind == "ws.allocated" and payload.get("path"):
-            ws_path = Path(payload["path"])
-        elif kind == "node.entered":
-            invocation = payload.get("invocation", invocation)
-        elif kind == "edge.taken":
-            invocation = payload.get("to_invocation", invocation)
-        elif kind == "attempt.reserved":
-            attempt = int(payload.get("attempt", attempt))
-        elif kind == "plan.validated":
-            plan_rev = int(payload.get("rev", 1))
-        elif kind in ("spec.baselined", "spec.delta_confirmed"):
-            spec_revs.append(int(payload.get("rev", 1)))
-    return {
-        "ws_path": ws_path,
-        "invocation": invocation,
-        "attempt": attempt,
-        "plan_rev": plan_rev,
-        "spec_rev": max(spec_revs),
-    }
+def _render_binding_metadata(common: Path, run_id: str) -> dict:
+    """Parse `{invocation, attempt, spec_rev, plan_rev}` from the latest controller render prompt."""
+    render_dir = common / "agent-flow" / "runs" / run_id / "render"
+    if not render_dir.is_dir():
+        return {"invocation": "", "attempt": 1, "spec_rev": 1, "plan_rev": None}
+    candidates = [p for p in render_dir.glob("*.md") if "-review-" not in p.name]
+
+    def sort_key(path: Path) -> tuple[int, int, str]:
+        m = re.match(r"^i(\d+)-(\d+)\.md$", path.name)
+        if m:
+            return (int(m.group(1)), int(m.group(2)), path.name)
+        return (0, 0, path.name)
+
+    for rfile in reversed(sorted(candidates, key=sort_key)):
+        text = rfile.read_text(encoding="utf-8", errors="replace")
+        m = _RENDER_HEADER_RE.search(text)
+        if m:
+            prev = m.group("plan_rev")
+            return {
+                "invocation": m.group("inv"),
+                "attempt": int(m.group("attempt")),
+                "spec_rev": int(m.group("spec_rev")),
+                "plan_rev": int(prev) if prev.isdigit() else None,
+            }
+    return {"invocation": "", "attempt": 1, "spec_rev": 1, "plan_rev": None}
 
 
 def _handoff_doc(ws_path: Path, meta: dict) -> dict:
@@ -137,14 +141,29 @@ def drive_session(
     assert mode in ("done", "first-continue"), f"unsupported mode: {mode!r}"
     anchor = Path(repo_or_ws).resolve()
     common = _common_dir(anchor)
-    resolved_bin = _resolve_af_bin(af_bin, common)
-    resolved_state = Path(state_root) if state_root is not None else (
-        Path(os.environ["AGENT_FLOW_STATE_ROOT"]) if os.environ.get("AGENT_FLOW_STATE_ROOT") else None
-    )
-    resolved_home = Path(home) if home is not None else (
-        Path(os.environ["HOME"]) if os.environ.get("HOME") else None
-    )
     merged_env = harness.inherited_test_env(env)
+    resolved_bin = _resolve_af_bin(af_bin, common, merged_env)
+
+    env_state = merged_env.get("AGENT_FLOW_STATE_ROOT")
+    resolved_state = (
+        Path(state_root)
+        if state_root is not None
+        else (
+            Path(env_state)
+            if env_state
+            else (Path(os.environ["AGENT_FLOW_STATE_ROOT"]) if os.environ.get("AGENT_FLOW_STATE_ROOT") else None)
+        )
+    )
+    env_home = merged_env.get("HOME")
+    resolved_home = (
+        Path(home)
+        if home is not None
+        else (
+            Path(env_home)
+            if env_home
+            else (Path(os.environ["HOME"]) if os.environ.get("HOME") else None)
+        )
+    )
 
     def af_cmd(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         return harness.run_af_env(
@@ -157,14 +176,12 @@ def drive_session(
             home=resolved_home,
         )
 
-    rid = run_id or os.environ.get("AF_RUN")
+    rid = run_id or merged_env.get("AF_RUN") or os.environ.get("AF_RUN")
     rid, status_row = _query_status(af_cmd, rid, anchor)
 
-    ws_raw = status_row.get("ws_path") or (
-        status_row.get("ws", {}).get("path") if isinstance(status_row.get("ws"), dict) else None
-    )
-    meta = _binding_metadata_from_ledger(common, rid)
-    ws_path = Path(ws_raw) if ws_raw else (meta["ws_path"] or anchor)
+    ws_info = status_row.get("ws") if isinstance(status_row.get("ws"), dict) else {}
+    ws_raw = ws_info.get("path")
+    ws_path = Path(ws_raw) if ws_raw else anchor
 
     decision_obj = status_row.get("decision") or {}
     if decision_obj.get("decision") == "done":
@@ -190,36 +207,41 @@ def drive_session(
                 commit_date=commit_date,
             )
 
-    # 2. Reach work node (`spec -> plan -> work`) when no plan has been validated yet.
-    if meta["plan_rev"] is None:
-        step1 = af_cmd("continue", "--run", rid, cwd=ws_path)
-        assert step1.returncode == 0, step1.stdout + step1.stderr
+    # 2. Reach work node (`spec -> plan -> work`) using `af status` phase + `af continue` + `af plan submit`.
+    phase = status_row.get("phase")
+    if phase not in ("executing", "verifying", "reviewing", "done"):
+        if phase != "planned":
+            step1 = af_cmd("continue", "--run", rid, cwd=ws_path)
+            assert step1.returncode == 0, step1.stdout + step1.stderr
+            _, status_row = _query_status(af_cmd, rid, ws_path)
+            phase = status_row.get("phase")
 
-        meta = _binding_metadata_from_ledger(common, rid)
-        scratch = ws_path / ".agent-flow-scratch"
-        scratch.mkdir(parents=True, exist_ok=True)
-        plan_file = scratch / f"driver-plan-{rid}.json"
-        plan_doc = {
-            "schema": 1,
-            "spec_rev": meta["spec_rev"],
-            "tasks": [
-                {
-                    "task_id": "t1",
-                    "title": "the work",
-                    "criteria": ["S1"],
-                    "write_scope": ["**"],
-                }
-            ],
-        }
-        try:
-            plan_file.write_text(json.dumps(plan_doc), encoding="utf-8")
-            submitted = af_cmd("plan", "submit", str(plan_file), "--run", rid, cwd=ws_path)
-            assert submitted.returncode == 0, submitted.stdout + submitted.stderr
-        finally:
-            plan_file.unlink(missing_ok=True)
+        if phase == "planned":
+            meta = _render_binding_metadata(common, rid)
+            scratch = ws_path / ".agent-flow-scratch"
+            scratch.mkdir(parents=True, exist_ok=True)
+            plan_file = scratch / f"driver-plan-{rid}.json"
+            plan_doc = {
+                "schema": 1,
+                "spec_rev": meta["spec_rev"],
+                "tasks": [
+                    {
+                        "task_id": "t1",
+                        "title": "the work",
+                        "criteria": ["S1"],
+                        "write_scope": ["**"],
+                    }
+                ],
+            }
+            try:
+                plan_file.write_text(json.dumps(plan_doc), encoding="utf-8")
+                submitted = af_cmd("plan", "submit", str(plan_file), "--run", rid, cwd=ws_path)
+                assert submitted.returncode == 0, submitted.stdout + submitted.stderr
+            finally:
+                plan_file.unlink(missing_ok=True)
 
-        step2 = af_cmd("continue", "--run", rid, cwd=ws_path)
-        assert step2.returncode == 0, step2.stdout + step2.stderr
+            step2 = af_cmd("continue", "--run", rid, cwd=ws_path)
+            assert step2.returncode == 0, step2.stdout + step2.stderr
 
     # 3. Commit work output (`flag.txt`) and bind handoff with open_decisions=[].
     flag_file = ws_path / "flag.txt"
@@ -240,7 +262,8 @@ def drive_session(
             commit_date=commit_date,
         )
 
-    meta = _binding_metadata_from_ledger(common, rid)
+    meta = _render_binding_metadata(common, rid)
+    assert meta["invocation"], f"could not parse invocation from controller render files for run {rid}"
     scratch = ws_path / ".agent-flow-scratch"
     scratch.mkdir(parents=True, exist_ok=True)
     (scratch / "handoff.json").write_text(

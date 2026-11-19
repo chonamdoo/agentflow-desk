@@ -4170,7 +4170,7 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     ));
     records.push(record(
         "cost.call",
-        host_cost_call(1),
+        host_cost_call(1).map_err(|e| fail("io", format!("random: {e}")))?,
         actor,
         Some(session_task),
         Some(1),
@@ -4353,15 +4353,15 @@ fn nonce_secret() -> R<String> {
 
 /// The pre-record of a host-session attempt (`cost.call{kind: host,
 /// incomplete}`, §16.2: the usage is observed from the transcript later).
-pub fn host_cost_call(attempt: u64) -> Value {
-    json!({
-        "call_id": nonce().unwrap_or_default(),
+pub fn host_cost_call(attempt: u64) -> io::Result<Value> {
+    Ok(json!({
+        "call_id": nonce()?,
         "kind": "host",
         "model_requested": null,
         "kit_version": VERSION,
         "status": "incomplete",
         "attempt": attempt,
-    })
+    }))
 }
 
 /// The fault seam of the write phase (design §19 T3 kill-injection seam):

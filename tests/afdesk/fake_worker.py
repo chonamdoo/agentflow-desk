@@ -128,7 +128,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.hold_index_lock:
             lock_file = _git_dir(Path.cwd()) / "index.lock"
-            held_lock_fd = os.open(lock_file, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+            held_lock_fd = os.open(lock_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
             fcntl.flock(held_lock_fd, fcntl.LOCK_EX)
             os.write(held_lock_fd, f"{os.getpid()}\n".encode("ascii"))
             index_lock_path = str(lock_file)
@@ -178,12 +178,14 @@ def main(argv: list[str] | None = None) -> int:
                 while deadline is None or time.monotonic() < deadline:
                     pid = os.fork()
                     if pid == 0:
-                        # Log inside child before exit so killing the parent after fork()
-                        # cannot drop a successful fork from fork_log (M0.md §6.3 P7).
-                        ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-                        os.write(log_fd, f"{os.getpid()} {ns}\n".encode("ascii"))
                         os._exit(0)
-                    os.waitpid(pid, 0)
+                    # Log immediately upon fork() return in parent so timestamp reflects
+                    # actual fork completion without child scheduling skew (M0.md §6.2/P7).
+                    ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+                    os.write(log_fd, f"{pid} {ns}\n".encode("ascii"))
+                    _, status = os.waitpid(pid, 0)
+                    if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
+                        raise RuntimeError(f"fork-loop child {pid} exited abnormally: status={status}")
                     time.sleep(0.001)
             finally:
                 os.close(log_fd)

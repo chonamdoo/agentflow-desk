@@ -99,16 +99,28 @@ fn path_identity(path: &Path) -> (u64, Option<u64>) {
 }
 
 #[cfg(feature = "test-seams")]
-fn effective_identity_with(
-    mode: Option<&std::ffi::OsStr>,
-    path: &Path,
-    real_ino: u64,
-    real_btime_ns: Option<u64>,
-) -> (u64, Option<u64>) {
-    if mode.is_some_and(|v| v == "path") {
-        return path_identity(path);
+fn parse_identity_mode(raw: Option<&std::ffi::OsStr>) -> Result<bool, String> {
+    let Some(val) = raw.filter(|v| !v.is_empty()) else {
+        return Ok(false);
+    };
+    match val.to_str() {
+        Some("path") => Ok(true),
+        Some(other) => Err(format!(
+            "invalid AF_TEST_IDENTITY={other:?} (only 'path' is supported)"
+        )),
+        None => Err("invalid non-UTF-8 AF_TEST_IDENTITY".to_owned()),
     }
-    (real_ino, real_btime_ns)
+}
+
+#[cfg(feature = "test-seams")]
+fn identity_mode_active() -> bool {
+    match parse_identity_mode(std::env::var_os("AF_TEST_IDENTITY").as_deref()) {
+        Ok(active) => active,
+        Err(msg) => {
+            eprintln!("af: {msg}");
+            std::process::exit(1);
+        }
+    }
 }
 
 #[cfg(feature = "test-seams")]
@@ -117,12 +129,10 @@ fn effective_identity(
     real_ino: u64,
     real_btime_ns: Option<u64>,
 ) -> (u64, Option<u64>) {
-    effective_identity_with(
-        std::env::var_os("AF_TEST_IDENTITY").as_deref(),
-        path,
-        real_ino,
-        real_btime_ns,
-    )
+    if identity_mode_active() {
+        return path_identity(path);
+    }
+    (real_ino, real_btime_ns)
 }
 
 #[cfg(not(feature = "test-seams"))]
@@ -136,9 +146,12 @@ fn effective_identity(
 }
 
 /// Whether `entry_path` (`<common>/worktrees/<entry>`) matches a recorded
-/// `ws.allocated.identity` (`dev`, `ino`, optional `btime_ns`), honoring
-/// `AF_TEST_IDENTITY=path` under `test-seams` with zero canonicalization
-/// overhead in default builds.
+/// `ws.allocated.identity`.
+///
+/// In default builds (and when `AF_TEST_IDENTITY` is unset), this preserves the
+/// exact baseline `dev` + `ino` check with zero `canonical()` or `btime_ns`
+/// overhead. Under `AF_TEST_IDENTITY=path` (`test-seams` only), both synthetic
+/// `ino` and `btime_ns` derived from the canonical path are validated.
 pub fn entry_matches(
     entry_path: &Path,
     expected_dev: u64,
@@ -149,11 +162,15 @@ pub fn entry_matches(
     if !meta.is_dir() {
         return Ok(false);
     }
-    let real_btime = expected_btime_ns.and_then(|_| btime_ns(entry_path));
-    let (ino, actual_btime) = effective_identity(entry_path, meta.ino(), real_btime);
-    Ok(meta.dev() == expected_dev
-        && ino == expected_ino
-        && expected_btime_ns.is_none_or(|exp| actual_btime == Some(exp)))
+    #[cfg(feature = "test-seams")]
+    if identity_mode_active() {
+        let (ino, actual_btime) = path_identity(entry_path);
+        return Ok(meta.dev() == expected_dev
+            && ino == expected_ino
+            && expected_btime_ns.is_none_or(|exp| actual_btime == Some(exp)));
+    }
+    let _ = expected_btime_ns;
+    Ok(meta.dev() == expected_dev && meta.ino() == expected_ino)
 }
 
 /// Every registered checkout (the leader and `<common>/worktrees/*`), canonical.
@@ -241,42 +258,39 @@ mod seam_tests {
     use super::*;
 
     #[test]
-    fn entry_matches_checks_directory_and_btime() {
+    fn entry_matches_preserves_baseline_dev_ino_and_validates_identity_mode() {
         let dir =
             std::env::temp_dir().join(format!("af-boundary-repo-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let meta = fs::symlink_metadata(&dir).unwrap();
-        let real_bt = btime_ns(&dir);
+
         #[cfg(not(feature = "test-seams"))]
         {
-            assert!(entry_matches(&dir, meta.dev(), meta.ino(), real_bt).unwrap());
-            assert!(!entry_matches(&dir, meta.dev(), meta.ino() ^ 1, real_bt).unwrap());
-            if let Some(bt) = real_bt {
-                assert!(
-                    !entry_matches(&dir, meta.dev(), meta.ino(), Some(bt.wrapping_add(1))).unwrap()
-                );
-            }
+            // Baseline checks dev+ino only and does not fail on btime_ns mismatches/absence.
+            assert!(entry_matches(&dir, meta.dev(), meta.ino(), Some(12345)).unwrap());
+            assert!(entry_matches(&dir, meta.dev(), meta.ino(), None).unwrap());
+            assert!(!entry_matches(&dir, meta.dev(), meta.ino() ^ 1, None).unwrap());
         }
         #[cfg(feature = "test-seams")]
         {
-            let (det_ino, det_bt) = effective_identity_with(
-                Some(std::ffi::OsStr::new("path")),
-                &dir,
-                meta.ino(),
-                real_bt,
+            assert_eq!(parse_identity_mode(None), Ok(false));
+            assert_eq!(
+                parse_identity_mode(Some(std::ffi::OsStr::new(""))),
+                Ok(false)
             );
+            assert_eq!(
+                parse_identity_mode(Some(std::ffi::OsStr::new("path"))),
+                Ok(true)
+            );
+            assert!(parse_identity_mode(Some(std::ffi::OsStr::new("invalid"))).is_err());
+
+            let (det_ino, det_bt) = path_identity(&dir);
             assert!(det_bt.is_some());
-            assert_eq!(
-                effective_identity_with(Some(std::ffi::OsStr::new("path")), &dir, 0, None),
-                (det_ino, det_bt)
-            );
-            assert_eq!(
-                effective_identity_with(None, &dir, meta.ino(), real_bt),
-                (meta.ino(), real_bt)
-            );
-            if std::env::var_os("AF_TEST_IDENTITY").is_none_or(|v| v != "path") {
-                assert!(entry_matches(&dir, meta.dev(), meta.ino(), real_bt).unwrap());
+            assert_eq!(path_identity(&dir), (det_ino, det_bt));
+            if std::env::var_os("AF_TEST_IDENTITY").is_none_or(|v| v.is_empty()) {
+                assert!(entry_matches(&dir, meta.dev(), meta.ino(), Some(999_999)).unwrap());
+                assert!(!entry_matches(&dir, meta.dev(), meta.ino() ^ 1, None).unwrap());
             }
         }
         let _ = fs::remove_dir_all(&dir);

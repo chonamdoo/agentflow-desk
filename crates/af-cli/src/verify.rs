@@ -2769,7 +2769,7 @@ pub(crate) fn running_note(
         let at = crate::project::epoch_seconds(busy.get(id.as_str())?)?;
         oldest = Some(oldest.map_or(at, |o| o.min(at)));
     }
-    let now = crate::project::epoch_seconds(&crate::now_rfc3339())?;
+    let now = crate::project::epoch_seconds(&crate::seams::clock_now_or_wall())?;
     let elapsed = (now - oldest?).max(0);
     let next = next_command.unwrap_or("af continue");
     Some(format!(

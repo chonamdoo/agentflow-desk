@@ -105,6 +105,18 @@ mod imp {
         Fail,
     }
 
+    pub fn env_utf8(name: &str) -> Result<Option<String>, String> {
+        let Some(raw) = std::env::var_os(name) else {
+            return Ok(None);
+        };
+        if raw.is_empty() {
+            return Ok(None);
+        }
+        raw.into_string()
+            .map(Some)
+            .map_err(|_| format!("non-UTF-8 value in {name}"))
+    }
+
     pub fn monotonic_ns() -> u128 {
         let ts = clock_gettime(ClockId::Monotonic);
         let secs = u128::try_from(ts.tv_sec).unwrap_or(0);
@@ -124,11 +136,16 @@ mod imp {
         if !FAULT_POINTS.contains(&point) {
             return Err(format!("unknown fault point: {point}"));
         }
+        if spec.trim().is_empty() {
+            return Ok(None);
+        }
         let mut matched: Option<FaultAction> = None;
         for item in spec.split(',') {
             let trimmed = item.trim();
             if trimmed.is_empty() {
-                continue;
+                return Err(format!(
+                    "malformed empty segment in AF_TEST_FAULT: {spec:?}"
+                ));
             }
             let Some((name_raw, action_raw)) = trimmed.split_once(':') else {
                 return Err(format!(
@@ -145,6 +162,11 @@ mod imp {
                 "fail" => FaultAction::Fail,
                 other => return Err(format!("unknown AF_TEST_FAULT action {other:?} for {name}")),
             };
+            if name == "ledger.corrupt_on_read" && action != FaultAction::Fail {
+                return Err(format!(
+                    "AF_TEST_FAULT point ledger.corrupt_on_read supports only :fail (got :{action_raw})"
+                ));
+            }
             if name == point && matched.is_none() {
                 matched = Some(action);
             }
@@ -152,19 +174,23 @@ mod imp {
         Ok(matched)
     }
 
-    pub fn fault(point: &str) -> Result<(), (String, u8)> {
+    fn evaluate_fault(point: &str) -> Result<Option<FaultAction>, String> {
         if !FAULT_POINTS.contains(&point) {
-            return Err((format!("unknown fault point: {point}"), 1));
+            return Err(format!("unknown fault point: {point}"));
         }
         if let Some(path) = std::env::var_os("AF_TEST_FAULT_LOG").filter(|v| !v.is_empty())
             && let Err(e) = write_fault_log(Path::new(&path), point)
         {
-            return Err((format!("AF_TEST_FAULT_LOG write failed: {e}"), 1));
+            return Err(format!("AF_TEST_FAULT_LOG write failed: {e}"));
         }
-        let Ok(spec) = std::env::var("AF_TEST_FAULT") else {
-            return Ok(());
+        let Some(spec) = env_utf8("AF_TEST_FAULT")? else {
+            return Ok(None);
         };
-        let action = parse_fault_action(&spec, point).map_err(|e| (e, 1))?;
+        parse_fault_action(&spec, point)
+    }
+
+    pub fn fault(point: &str) -> Result<(), (String, u8)> {
+        let action = evaluate_fault(point).map_err(|e| (e, 1))?;
         match action {
             Some(FaultAction::Kill) => {
                 let _ = kill_process(getpid(), Signal::KILL);
@@ -179,6 +205,27 @@ mod imp {
         }
     }
 
+    /// Returns `true` ONLY when `AF_TEST_FAULT` explicitly matched `FaultAction::Fail`
+    /// for `point`. Configuration/parse/log errors exit 1 loudly rather than returning `true`.
+    pub fn fault_fail(point: &str) -> bool {
+        match evaluate_fault(point) {
+            Ok(Some(FaultAction::Fail)) => true,
+            Ok(Some(FaultAction::Kill)) => {
+                let _ = kill_process(getpid(), Signal::KILL);
+                std::process::exit(137);
+            }
+            Ok(Some(FaultAction::Hang)) => {
+                let _ = kill_process(getpid(), Signal::STOP);
+                false
+            }
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("af: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     pub fn try_disabled_in(spec: Option<&str>, device: &str) -> Result<bool, String> {
         if !DISABLE_DEVICES.contains(&device) {
             return Err(format!("unknown AF_TEST_DISABLE device: {device}"));
@@ -186,11 +233,16 @@ mod imp {
         let Some(raw) = spec else {
             return Ok(false);
         };
+        if raw.trim().is_empty() {
+            return Ok(false);
+        }
         let mut found = false;
         for part in raw.split(',') {
             let trimmed = part.trim();
             if trimmed.is_empty() {
-                continue;
+                return Err(format!(
+                    "malformed empty segment in AF_TEST_DISABLE: {raw:?}"
+                ));
             }
             if !DISABLE_DEVICES.contains(&trimmed) {
                 return Err(format!("unknown AF_TEST_DISABLE device in env: {trimmed}"));
@@ -203,7 +255,14 @@ mod imp {
     }
 
     pub fn disabled(device: &str) -> bool {
-        match try_disabled_in(std::env::var("AF_TEST_DISABLE").ok().as_deref(), device) {
+        let spec = match env_utf8("AF_TEST_DISABLE") {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("af: {e}");
+                std::process::exit(1);
+            }
+        };
+        match try_disabled_in(spec.as_deref(), device) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("af: {e}");
@@ -224,6 +283,17 @@ mod imp {
         Ok(crate::rfc3339(secs))
     }
 
+    pub fn try_clock_now_from(
+        clock_path: Option<&OsStr>,
+        wall: impl FnOnce() -> String,
+    ) -> io::Result<String> {
+        let Some(path) = clock_path.filter(|v| !v.is_empty()) else {
+            return Ok(wall());
+        };
+        let secs = af_install::repoid::atomic_peek_u64(Path::new(path), Duration::from_secs(5))?;
+        Ok(crate::rfc3339(secs))
+    }
+
     pub fn record_ts_or_else(fallback: impl FnOnce() -> String) -> String {
         let clock = std::env::var_os("AF_TEST_CLOCK");
         match try_record_ts_from(clock.as_deref(), fallback) {
@@ -235,17 +305,46 @@ mod imp {
         }
     }
 
-    pub fn lock_deadline_from(raw: Option<&str>, default: u64) -> u64 {
-        raw.and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|v| *v > 0)
-            .map_or(default, |v| v.min(default))
+    pub fn clock_now_or_wall() -> String {
+        let clock = std::env::var_os("AF_TEST_CLOCK");
+        match try_clock_now_from(clock.as_deref(), crate::now_rfc3339) {
+            Ok(ts) => ts,
+            Err(e) => {
+                eprintln!("af: AF_TEST_CLOCK peek failed: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    pub fn try_lock_deadline_from(raw: Option<&str>, default: u64) -> Result<u64, String> {
+        let Some(text) = raw.filter(|v| !v.is_empty()) else {
+            return Ok(default);
+        };
+        let parsed = text
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("invalid AF_TEST_LOCK_DEADLINE_S={text:?}: {e}"))?;
+        if parsed == 0 {
+            return Err("invalid AF_TEST_LOCK_DEADLINE_S: must be >= 1".to_owned());
+        }
+        Ok(parsed.min(default))
     }
 
     pub fn lock_deadline_secs(default: u64) -> u64 {
-        lock_deadline_from(
-            std::env::var("AF_TEST_LOCK_DEADLINE_S").ok().as_deref(),
-            default,
-        )
+        let raw = match env_utf8("AF_TEST_LOCK_DEADLINE_S") {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("af: {e}");
+                std::process::exit(1);
+            }
+        };
+        match try_lock_deadline_from(raw.as_deref(), default) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("af: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     pub fn lock_deadline(default: Duration) -> Duration {
@@ -268,6 +367,11 @@ mod imp {
     }
 
     #[inline]
+    pub fn fault_fail(_point: &str) -> bool {
+        false
+    }
+
+    #[inline]
     pub fn disabled(_device: &str) -> bool {
         false
     }
@@ -275,6 +379,11 @@ mod imp {
     #[inline]
     pub fn record_ts_or_else(fallback: impl FnOnce() -> String) -> String {
         fallback()
+    }
+
+    #[inline]
+    pub fn clock_now_or_wall() -> String {
+        crate::now_rfc3339()
     }
 
     #[inline]
@@ -294,10 +403,11 @@ pub fn fault(point: &str) -> Result<(), (String, u8)> {
     imp::fault(point)
 }
 
-/// Convenience fault check for paths where `:fail` triggers a boolean condition.
+/// Returns `true` ONLY when `AF_TEST_FAULT` explicitly matched `:fail` for `point`
+/// (configuration/parse/log errors exit 1 loudly instead of returning `true`).
 #[allow(dead_code)]
 pub fn fault_fail(point: &str) -> bool {
-    imp::fault(point).is_err()
+    imp::fault_fail(point)
 }
 
 /// Whether `device` (from [`DISABLE_DEVICES`]) is turned off via `AF_TEST_DISABLE`.
@@ -317,6 +427,13 @@ pub fn record_ts() -> String {
 /// verbatim in default builds and when `AF_TEST_CLOCK` is unset.
 pub fn record_ts_or(fallback: &str) -> String {
     imp::record_ts_or_else(|| fallback.to_owned())
+}
+
+/// Non-mutating read of the current `AF_TEST_CLOCK` value (without incrementing),
+/// or real wall clock when unset / in default builds. Keeps `host_usage` windows
+/// and `verify::running_note` elapsed times on the same clock domain as ledger `ts`.
+pub fn clock_now_or_wall() -> String {
+    imp::clock_now_or_wall()
 }
 
 /// Random bytes covered by `AF_TEST_ID_SEED` (under `test-seams`) or `/dev/urandom`.
@@ -380,14 +497,16 @@ mod tests {
     #[test]
     fn default_build_stubs_are_noops() {
         assert!(fault("seams.selftest").is_ok());
+        assert!(!fault_fail("ledger.corrupt_on_read"));
         assert!(!disabled("guard"));
         assert_eq!(lock_deadline_secs(60), 60);
         assert_eq!(record_ts_or("2026-01-01T00:00:00Z"), "2026-01-01T00:00:00Z");
+        assert!(crate::project::epoch_seconds(&clock_now_or_wall()).is_some());
     }
 
     #[cfg(feature = "test-seams")]
     #[test]
-    fn seam_helpers_validate_names_and_fail_loudly_on_bad_clock() {
+    fn seam_helpers_validate_names_fail_only_and_non_mutating_clock_window() {
         assert_eq!(
             imp::parse_fault_action(
                 "abort.start:kill, seams.selftest:hang , abort.frozen:fail",
@@ -399,9 +518,27 @@ mod tests {
             imp::parse_fault_action("abort.start:fail", "abort.frozen"),
             Ok(None)
         );
+        assert_eq!(
+            imp::parse_fault_action("ledger.corrupt_on_read:fail", "ledger.corrupt_on_read"),
+            Ok(Some(imp::FaultAction::Fail))
+        );
+        // §13: ledger.corrupt_on_read accepts :fail ONLY.
+        assert!(
+            imp::parse_fault_action("ledger.corrupt_on_read:kill", "ledger.corrupt_on_read")
+                .is_err()
+        );
+        assert!(
+            imp::parse_fault_action("ledger.corrupt_on_read:hang", "ledger.corrupt_on_read")
+                .is_err()
+        );
+        // Unknown points, unknown actions, and empty comma segments fail loudly.
         assert!(imp::parse_fault_action("abort.start:fail", "unknown.point").is_err());
         assert!(imp::parse_fault_action("bogus.point:kill", "seams.selftest").is_err());
-        assert!(imp::parse_fault_action("abort.start:bogus", "abort.start").is_err());
+        assert!(imp::parse_fault_action("abort.start:kil", "abort.start").is_err());
+        assert!(
+            imp::parse_fault_action("abort.start:fail,,abort.frozen:hang", "abort.start").is_err()
+        );
+        assert!(imp::parse_fault_action(",abort.start:fail", "abort.start").is_err());
 
         assert_eq!(
             imp::try_disabled_in(Some("guard, sup_watch"), "sup_watch"),
@@ -410,24 +547,39 @@ mod tests {
         assert_eq!(imp::try_disabled_in(Some("guard"), "sweep"), Ok(false));
         assert!(imp::try_disabled_in(Some("guard"), "bogus_device").is_err());
         assert!(imp::try_disabled_in(Some("bogus_device"), "guard").is_err());
+        assert!(imp::try_disabled_in(Some("guard,,sweep"), "guard").is_err());
 
-        assert_eq!(imp::lock_deadline_from(Some("3"), 60), 3);
-        assert_eq!(imp::lock_deadline_from(Some("120"), 60), 60);
-        assert_eq!(imp::lock_deadline_from(Some("0"), 60), 60);
+        assert_eq!(imp::try_lock_deadline_from(None, 60), Ok(60));
+        assert_eq!(imp::try_lock_deadline_from(Some(""), 60), Ok(60));
+        assert_eq!(imp::try_lock_deadline_from(Some("3"), 60), Ok(3));
+        assert_eq!(imp::try_lock_deadline_from(Some("120"), 60), Ok(60));
+        assert!(imp::try_lock_deadline_from(Some("0"), 60).is_err());
+        assert!(imp::try_lock_deadline_from(Some("abc"), 60).is_err());
 
         let dir = std::env::temp_dir().join(format!("af-seams-unit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let clock_path = dir.join("clock");
         assert!(imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).is_err());
+        assert!(imp::try_clock_now_from(Some(clock_path.as_os_str()), || "fb".into()).is_err());
+
         std::fs::write(&clock_path, "1700000000\n").unwrap();
-        let t1 = imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).unwrap();
+        let since = imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).unwrap();
         let t2 = imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).unwrap();
-        assert_ne!(t1, t2);
+        assert_ne!(since, t2);
+        // Non-mutating peek stays in same clock domain (`since <= until`) and never increments.
+        let until =
+            imp::try_clock_now_from(Some(clock_path.as_os_str()), || "wall".into()).unwrap();
         assert_eq!(
             std::fs::read_to_string(&clock_path).unwrap(),
             "1700000002\n"
         );
+        // host_usage window & verify::running_note elapsed domain consistency.
+        assert!(af_host::usage::Window::parse(&since, &until).is_some());
+        let elapsed = crate::project::epoch_seconds(&until).unwrap()
+            - crate::project::epoch_seconds(&since).unwrap();
+        assert_eq!(elapsed, 2);
+
         assert_eq!(imp::try_record_ts_from(None, || "fb".into()).unwrap(), "fb");
         std::fs::write(&clock_path, "corrupt").unwrap();
         assert!(imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).is_err());

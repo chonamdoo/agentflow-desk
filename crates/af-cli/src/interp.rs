@@ -48,12 +48,12 @@ fn rec(kind: &str, payload: Value, task: Option<&str>, attempt: Option<u64>) -> 
 }
 
 /// The host pre-record of attempt `attempt` (§16.2: confirmed later).
-pub fn host_call(attempt: u64, invocation: Option<&str>) -> Value {
-    let mut call = start::host_cost_call(attempt);
+pub fn host_call(attempt: u64, invocation: Option<&str>) -> std::io::Result<Value> {
+    let mut call = start::host_cost_call(attempt)?;
     if let Some(inv) = invocation {
         call["node_invocation"] = json!(inv);
     }
-    call
+    Ok(call)
 }
 
 /// The pre-records of `cost.call` still open: `(call_id, kind, task,
@@ -119,7 +119,7 @@ fn host_usage(
         Payload::AttemptReserved(a) if a.attempt == attempt => Some(r.ts.clone()),
         _ => None,
     })?;
-    let until = crate::now_rfc3339();
+    let until = crate::seams::clock_now_or_wall();
     let window = af_host::usage::Window::parse(&since, &until)?;
     let bytes = match crate::host::transcript_bytes(binding.transcript_path.as_deref()?)? {
         Ok(bytes) => bytes,
@@ -1902,12 +1902,9 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     }
                 }
                 carry_owner(root, run, previous, attempt, &nonce);
-                l.push(rec(
-                    "cost.call",
-                    host_call(attempt, Some(&invocation)),
-                    Some(&task),
-                    Some(attempt),
-                ))?;
+                let call_payload = host_call(attempt, Some(&invocation))
+                    .map_err(|e| (format!("random: {e}"), 1))?;
+                l.push(rec("cost.call", call_payload, Some(&task), Some(attempt)))?;
                 confirm_host_calls(l, root, false)?;
             }
             Effect::Render {

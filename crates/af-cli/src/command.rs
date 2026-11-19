@@ -496,7 +496,7 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
             ));
             batch.push(rec(
                 "cost.call",
-                start::host_cost_call(rotated),
+                start::host_cost_call(rotated).map_err(|e| (format!("random: {e}"), 1))?,
                 Some(&task),
                 Some(rotated),
             ));

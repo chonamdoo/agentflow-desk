@@ -52,6 +52,12 @@ def _setup_fixture_repo(
 def test_default_build_ignores_new_seams(tmp_path: Path):
     ok_p6, why_p6 = harness.p6_harness_no_direct_writes()
     assert ok_p6, why_p6
+    # Verify AST P6 checker catches multi-line variable writes to forbidden targets.
+    bad_ok, _ = harness.check_p6_source(
+        'p = run_dir / "ledger.jsonl"\np.write_text("x")\n',
+        "synthetic_p6_test.py",
+    )
+    assert not bad_ok, "P6 AST checker must fail on multi-line write to ledger.jsonl"
 
     default_af = harness.default_af_bin()
     state_root = tmp_path / "state"
@@ -261,9 +267,11 @@ def test_identity_seam(tmp_path: Path):
     seam_af = harness.seam_af_bin()
     base = tmp_path / "same-root"
 
-    def run_and_extract_ws_allocated(use_identity_seam: bool) -> bytes:
+    def run_and_extract_ws_allocated(use_identity_seam: bool, *, hold_dummy: Path | None = None) -> bytes:
         shutil.rmtree(base, ignore_errors=True)
         base.mkdir(parents=True, exist_ok=True)
+        if hold_dummy is not None:
+            hold_dummy.mkdir(parents=True, exist_ok=True)
         repo_dir = base / "repo"
         home = base / "home"
         state_root = base / "state"
@@ -280,7 +288,7 @@ def test_identity_seam(tmp_path: Path):
         repo = harness.new_repo(repo_dir, env=env, binary=seam_af, state_root=state_root, home=home)
         started = harness.start_run(repo, env=env, binary=seam_af, state_root=state_root, home=home)
         if use_identity_seam:
-            # Also exercise the read/compare path (`af status` & `af continue`) under AF_TEST_IDENTITY=path.
+            # Exercise the read/compare path (`af status` & `af continue`) under AF_TEST_IDENTITY=path.
             st = harness.run_af_env(
                 ["status", "--run", started.run_id],
                 env=env,
@@ -291,7 +299,7 @@ def test_identity_seam(tmp_path: Path):
             )
             assert st.returncode == 0, st.stdout + st.stderr
             row = harness.parse_report(st)["runs"][0]
-            assert row.get("ws_live") is True or row.get("observed_now", {}).get("ws") != "replaced", row
+            assert row["ws"]["live"] is True and row["ws"]["present"] is True, row
             cont = harness.run_af_env(
                 ["continue", "--run", started.run_id],
                 env=env,
@@ -316,7 +324,7 @@ def test_identity_seam(tmp_path: Path):
     # Disable verification: without AF_TEST_IDENTITY=path, real inode/btime differ.
     no_seam_1 = run_and_extract_ws_allocated(False)
     time.sleep(0.01)
-    no_seam_2 = run_and_extract_ws_allocated(False)
+    no_seam_2 = run_and_extract_ws_allocated(False, hold_dummy=tmp_path / "inode-shift-pin")
     assert no_seam_1 != no_seam_2
 
 

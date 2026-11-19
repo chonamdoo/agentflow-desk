@@ -1359,7 +1359,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         wr.push(rec("attempt.reserved", payload, Some(&task), Some(next)))?;
         wr.push(rec(
             "cost.call",
-            start::host_cost_call(next),
+            start::host_cost_call(next).map_err(|e| (format!("random: {e}"), 1))?,
             Some(&task),
             Some(next),
         ))?;
