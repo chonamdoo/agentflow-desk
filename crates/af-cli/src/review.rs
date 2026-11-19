@@ -1350,7 +1350,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             "render_format": af_core::render::RENDER_FORMAT,
             "managed_hooks_present": managed_hooks_present(&slot.reviewer.provider),
         });
-        let started = crate::seams::record_ts();
+        let wall_started = crate::now_rfc3339();
         if af_sandbox::interrupted() {
             break;
         }
@@ -1453,7 +1453,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                             // exited: the window is open-ended (a second-truncated
                             // end would drop the last second's responses).
                             codex_rollout =
-                                codex_rollout_usage(&l.dir, &started, "9999-12-31T23:59:59Z");
+                                codex_rollout_usage(&l.dir, &wall_started, "9999-12-31T23:59:59Z");
                             l.finish();
                         }
                         out
@@ -1462,7 +1462,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             }
             _ => None,
         };
-        let ended = crate::seams::record_ts();
+        let wall_ended = crate::now_rfc3339();
         // Judged only when the process ended by itself, cleanly, with its
         // whole group gone and nothing left behind (#33·#244·#246).
         let clean = outcome.as_ref().is_some_and(|o| {
@@ -1592,7 +1592,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
                 "provider.error",
                 json!({"call_id": slot.call_id, "kind": "reviewer", "category": obs.category,
                        "retry_after_s": obs.retry_after_s, "request_id": obs.request_id,
-                       "observed_from": obs.observed_from, "observed_at": ended}),
+                       "observed_from": obs.observed_from, "observed_at": wall_ended}),
             )
         });
         let observed = claude.as_ref().is_some_and(|c| {
@@ -1613,7 +1613,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             "output_tokens": claude.as_ref().and_then(|c| c.output_tokens),
             "usd": claude.as_ref().and_then(|c| c.usd),
             "status": if observed { "observed" } else { "unobserved" },
-            "node_invocation": invocation, "started": started, "ended": ended,
+            "node_invocation": invocation, "started": crate::seams::record_ts_or(&wall_started), "ended": crate::seams::record_ts_or(&wall_ended),
         });
         if let Some(total) = codex_tokens {
             call["total_tokens"] = json!(total);

@@ -89,13 +89,14 @@ pub const DISABLE_DEVICES: &[&str] = &[
 mod imp {
     use std::ffi::OsStr;
     use std::fs::OpenOptions;
-    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::io::{self, Write};
     use std::path::Path;
     use std::time::Duration;
 
-    use rustix::fs::FlockOperation;
     use rustix::process::{Signal, getpid, kill_process};
     use rustix::time::{ClockId, clock_gettime};
+
+    use super::{DISABLE_DEVICES, FAULT_POINTS};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum FaultAction {
@@ -111,45 +112,60 @@ mod imp {
         secs.saturating_mul(1_000_000_000).saturating_add(nsec)
     }
 
-    pub fn write_fault_log(path: &Path, point: &str) {
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
-            let pid = getpid().as_raw_nonzero().get();
-            let ns = monotonic_ns();
-            let line = format!("{point} {pid} {ns}\n");
-            let _ = file.write_all(line.as_bytes());
-        }
+    pub fn write_fault_log(path: &Path, point: &str) -> io::Result<()> {
+        let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+        let pid = getpid().as_raw_nonzero().get();
+        let ns = monotonic_ns();
+        let line = format!("{point} {pid} {ns}\n");
+        file.write_all(line.as_bytes())
     }
 
-    pub fn parse_fault_action(spec: &str, point: &str) -> Option<FaultAction> {
+    pub fn parse_fault_action(spec: &str, point: &str) -> Result<Option<FaultAction>, String> {
+        if !FAULT_POINTS.contains(&point) {
+            return Err(format!("unknown fault point: {point}"));
+        }
+        let mut matched: Option<FaultAction> = None;
         for item in spec.split(',') {
             let trimmed = item.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            let Some((name, action)) = trimmed.split_once(':') else {
-                continue;
+            let Some((name_raw, action_raw)) = trimmed.split_once(':') else {
+                return Err(format!(
+                    "malformed AF_TEST_FAULT entry (expected <point>:<action>): {trimmed}"
+                ));
             };
-            if name.trim() != point {
-                continue;
+            let name = name_raw.trim();
+            if !FAULT_POINTS.contains(&name) {
+                return Err(format!("unknown AF_TEST_FAULT point: {name}"));
             }
-            match action.trim() {
-                "kill" => return Some(FaultAction::Kill),
-                "hang" => return Some(FaultAction::Hang),
-                "fail" => return Some(FaultAction::Fail),
-                _ => {}
+            let action = match action_raw.trim() {
+                "kill" => FaultAction::Kill,
+                "hang" => FaultAction::Hang,
+                "fail" => FaultAction::Fail,
+                other => return Err(format!("unknown AF_TEST_FAULT action {other:?} for {name}")),
+            };
+            if name == point && matched.is_none() {
+                matched = Some(action);
             }
         }
-        None
+        Ok(matched)
     }
 
     pub fn fault(point: &str) -> Result<(), (String, u8)> {
-        if let Some(path) = std::env::var_os("AF_TEST_FAULT_LOG").filter(|v| !v.is_empty()) {
-            write_fault_log(Path::new(&path), point);
+        if !FAULT_POINTS.contains(&point) {
+            return Err((format!("unknown fault point: {point}"), 1));
+        }
+        if let Some(path) = std::env::var_os("AF_TEST_FAULT_LOG").filter(|v| !v.is_empty())
+            && let Err(e) = write_fault_log(Path::new(&path), point)
+        {
+            return Err((format!("AF_TEST_FAULT_LOG write failed: {e}"), 1));
         }
         let Ok(spec) = std::env::var("AF_TEST_FAULT") else {
             return Ok(());
         };
-        match parse_fault_action(&spec, point) {
+        let action = parse_fault_action(&spec, point).map_err(|e| (e, 1))?;
+        match action {
             Some(FaultAction::Kill) => {
                 let _ = kill_process(getpid(), Signal::KILL);
                 std::process::exit(137);
@@ -163,37 +179,60 @@ mod imp {
         }
     }
 
-    pub fn disabled_in(spec: Option<&str>, device: &str) -> bool {
-        spec.is_some_and(|raw| raw.split(',').any(|part| part.trim() == device))
+    pub fn try_disabled_in(spec: Option<&str>, device: &str) -> Result<bool, String> {
+        if !DISABLE_DEVICES.contains(&device) {
+            return Err(format!("unknown AF_TEST_DISABLE device: {device}"));
+        }
+        let Some(raw) = spec else {
+            return Ok(false);
+        };
+        let mut found = false;
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if !DISABLE_DEVICES.contains(&trimmed) {
+                return Err(format!("unknown AF_TEST_DISABLE device in env: {trimmed}"));
+            }
+            if trimmed == device {
+                found = true;
+            }
+        }
+        Ok(found)
     }
 
     pub fn disabled(device: &str) -> bool {
-        disabled_in(std::env::var("AF_TEST_DISABLE").ok().as_deref(), device)
-    }
-
-    pub fn record_ts_from(clock_path: Option<&OsStr>) -> String {
-        let Some(path) = clock_path.filter(|v| !v.is_empty()) else {
-            return crate::now_rfc3339();
-        };
-        if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path)
-            && rustix::fs::flock(&file, FlockOperation::LockExclusive).is_ok()
-        {
-            let mut raw = String::new();
-            if file.read_to_string(&mut raw).is_ok()
-                && let Ok(secs) = raw.trim().parse::<u64>()
-                && file.set_len(0).is_ok()
-                && file.seek(SeekFrom::Start(0)).is_ok()
-                && file.write_all(format!("{}\n", secs + 1).as_bytes()).is_ok()
-                && file.flush().is_ok()
-            {
-                return crate::rfc3339(secs);
+        match try_disabled_in(std::env::var("AF_TEST_DISABLE").ok().as_deref(), device) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("af: {e}");
+                std::process::exit(1);
             }
         }
-        crate::now_rfc3339()
     }
 
-    pub fn record_ts() -> String {
-        record_ts_from(std::env::var_os("AF_TEST_CLOCK").as_deref())
+    pub fn try_record_ts_from(
+        clock_path: Option<&OsStr>,
+        fallback: impl FnOnce() -> String,
+    ) -> io::Result<String> {
+        let Some(path) = clock_path.filter(|v| !v.is_empty()) else {
+            return Ok(fallback());
+        };
+        let secs =
+            af_install::repoid::atomic_next_u64(Path::new(path), false, Duration::from_secs(5))?;
+        Ok(crate::rfc3339(secs))
+    }
+
+    pub fn record_ts_or_else(fallback: impl FnOnce() -> String) -> String {
+        let clock = std::env::var_os("AF_TEST_CLOCK");
+        match try_record_ts_from(clock.as_deref(), fallback) {
+            Ok(ts) => ts,
+            Err(e) => {
+                eprintln!("af: AF_TEST_CLOCK failed: {e}");
+                std::process::exit(1);
+            }
+        }
     }
 
     pub fn lock_deadline_from(raw: Option<&str>, default: u64) -> u64 {
@@ -234,8 +273,8 @@ mod imp {
     }
 
     #[inline]
-    pub fn record_ts() -> String {
-        crate::now_rfc3339()
+    pub fn record_ts_or_else(fallback: impl FnOnce() -> String) -> String {
+        fallback()
     }
 
     #[inline]
@@ -270,7 +309,14 @@ pub fn disabled(device: &str) -> bool {
 /// Deterministic ledger record `ts` via `AF_TEST_CLOCK` when set, else real UTC RFC3339.
 /// Never replaces `now_secs()` or non-ledger wall-clock reads.
 pub fn record_ts() -> String {
-    imp::record_ts()
+    imp::record_ts_or_else(crate::now_rfc3339)
+}
+
+/// Returns a deterministic timestamp from `AF_TEST_CLOCK` when configured (for
+/// ledger-only timestamp fields like `cost.call.{started,ended}`), or `fallback`
+/// verbatim in default builds and when `AF_TEST_CLOCK` is unset.
+pub fn record_ts_or(fallback: &str) -> String {
+    imp::record_ts_or_else(|| fallback.to_owned())
 }
 
 /// Random bytes covered by `AF_TEST_ID_SEED` (under `test-seams`) or `/dev/urandom`.
@@ -336,46 +382,64 @@ mod tests {
         assert!(fault("seams.selftest").is_ok());
         assert!(!disabled("guard"));
         assert_eq!(lock_deadline_secs(60), 60);
+        assert_eq!(record_ts_or("2026-01-01T00:00:00Z"), "2026-01-01T00:00:00Z");
     }
 
     #[cfg(feature = "test-seams")]
     #[test]
-    fn seam_helpers_parse_faults_devices_clock_and_deadlines() {
+    fn seam_helpers_validate_names_and_fail_loudly_on_bad_clock() {
         assert_eq!(
             imp::parse_fault_action(
-                "abort.start:kill, seams.selftest:hang , x:fail",
+                "abort.start:kill, seams.selftest:hang , abort.frozen:fail",
                 "seams.selftest"
             ),
-            Some(imp::FaultAction::Hang)
+            Ok(Some(imp::FaultAction::Hang))
         );
-        assert_eq!(imp::parse_fault_action("a:fail", "b"), None);
-        assert!(imp::disabled_in(Some("guard, sup_watch"), "sup_watch"));
-        assert!(!imp::disabled_in(Some("guard"), "sweep"));
+        assert_eq!(
+            imp::parse_fault_action("abort.start:fail", "abort.frozen"),
+            Ok(None)
+        );
+        assert!(imp::parse_fault_action("abort.start:fail", "unknown.point").is_err());
+        assert!(imp::parse_fault_action("bogus.point:kill", "seams.selftest").is_err());
+        assert!(imp::parse_fault_action("abort.start:bogus", "abort.start").is_err());
+
+        assert_eq!(
+            imp::try_disabled_in(Some("guard, sup_watch"), "sup_watch"),
+            Ok(true)
+        );
+        assert_eq!(imp::try_disabled_in(Some("guard"), "sweep"), Ok(false));
+        assert!(imp::try_disabled_in(Some("guard"), "bogus_device").is_err());
+        assert!(imp::try_disabled_in(Some("bogus_device"), "guard").is_err());
+
         assert_eq!(imp::lock_deadline_from(Some("3"), 60), 3);
         assert_eq!(imp::lock_deadline_from(Some("120"), 60), 60);
         assert_eq!(imp::lock_deadline_from(Some("0"), 60), 60);
 
-        let clock_path =
-            std::env::temp_dir().join(format!("af-seams-clock-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("af-seams-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clock_path = dir.join("clock");
+        assert!(imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).is_err());
         std::fs::write(&clock_path, "1700000000\n").unwrap();
-        let t1 = imp::record_ts_from(Some(clock_path.as_os_str()));
-        let t2 = imp::record_ts_from(Some(clock_path.as_os_str()));
+        let t1 = imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).unwrap();
+        let t2 = imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).unwrap();
         assert_ne!(t1, t2);
         assert_eq!(
             std::fs::read_to_string(&clock_path).unwrap(),
             "1700000002\n"
         );
-        let _ = std::fs::remove_file(&clock_path);
+        assert_eq!(imp::try_record_ts_from(None, || "fb".into()).unwrap(), "fb");
+        std::fs::write(&clock_path, "corrupt").unwrap();
+        assert!(imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).is_err());
 
-        let log_path = std::env::temp_dir().join(format!("af-seams-log-{}", std::process::id()));
-        let _ = std::fs::remove_file(&log_path);
-        imp::write_fault_log(&log_path, "seams.selftest");
+        let log_path = dir.join("fault.log");
+        imp::write_fault_log(&log_path, "seams.selftest").unwrap();
         let logged = std::fs::read_to_string(&log_path).unwrap();
         let cols: Vec<&str> = logged.split_whitespace().collect();
         assert_eq!(cols.len(), 3);
         assert_eq!(cols[0], "seams.selftest");
         assert!(cols[1].parse::<u32>().is_ok());
         assert!(cols[2].parse::<u128>().unwrap() > 0);
-        let _ = std::fs::remove_file(&log_path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

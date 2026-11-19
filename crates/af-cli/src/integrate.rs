@@ -280,7 +280,7 @@ pub(crate) fn run(cx: &Cx<'_>) -> Result<Ran, Fail> {
         })
         .ok_or_else(|| fail("integration workspace identity unrecorded"))?;
     let entry = cx.common.join("worktrees").join(&identity.entry);
-    if !af_boundary::repo::entry_matches(&entry, identity.dev, identity.ino)
+    if !af_boundary::repo::entry_matches(&entry, identity.dev, identity.ino, identity.btime_ns)
         .map_err(|e| io(e.to_string()))?
     {
         return Ok(Ran {
@@ -511,7 +511,7 @@ pub(crate) fn spec_commit(cx: &Cx<'_>) -> Result<Ran, Fail> {
         })
         .ok_or_else(|| fail("integration workspace identity unrecorded"))?;
     let entry = cx.common.join("worktrees").join(&identity.entry);
-    if !af_boundary::repo::entry_matches(&entry, identity.dev, identity.ino)
+    if !af_boundary::repo::entry_matches(&entry, identity.dev, identity.ino, identity.btime_ns)
         .map_err(|e| io(e.to_string()))?
     {
         return moved(appended);

@@ -18,7 +18,14 @@ if str(TESTS_ROOT) not in sys.path:
 from afdesk import harness  # noqa: E402
 
 
-def _setup_fixture_repo(repo_dir: Path, *, binary: Path, state_root: Path, home: Path, env: dict | None = None):
+def _setup_fixture_repo(
+    repo_dir: Path,
+    *,
+    binary: Path,
+    state_root: Path,
+    home: Path,
+    env: dict | None = None,
+):
     fixtures = harness.write_fixture_reviewers(repo_dir.parent / "fixture-bin", {})
     files = {
         "gate.py": harness.PASS_GATE_SCRIPT,
@@ -43,6 +50,9 @@ def _setup_fixture_repo(repo_dir: Path, *, binary: Path, state_root: Path, home:
 
 
 def test_default_build_ignores_new_seams(tmp_path: Path):
+    ok_p6, why_p6 = harness.p6_harness_no_direct_writes()
+    assert ok_p6, why_p6
+
     default_af = harness.default_af_bin()
     state_root = tmp_path / "state"
     home = tmp_path / "home"
@@ -88,14 +98,16 @@ def test_clock_only_on_ts(tmp_path: Path):
             "AF_TEST_IDENTITY": "path",
         }
         repo = harness.new_repo(repo_dir, env=env, binary=seam_af, state_root=state_root, home=home)
-        before_status_clock = clock_file.read_text(encoding="utf-8")
+        before_status_clock = int(clock_file.read_text(encoding="utf-8").strip())
         for _ in range(status_calls):
             st = harness.run_af_env(["status"], env=env, cwd=repo_dir, binary=seam_af, state_root=state_root, home=home)
             assert st.returncode == 0, st.stdout + st.stderr
-        assert clock_file.read_text(encoding="utf-8") == before_status_clock, (
-            "af status must not consume AF_TEST_CLOCK ticks"
+        assert int(clock_file.read_text(encoding="utf-8").strip()) == before_status_clock, (
+            "af status before start must not advance AF_TEST_CLOCK"
         )
         started = harness.start_run(repo, env=env, binary=seam_af, state_root=state_root, home=home)
+        after_start_clock = int(clock_file.read_text(encoding="utf-8").strip())
+        assert after_start_clock > before_status_clock, "af start must advance AF_TEST_CLOCK for ledger ts"
         for _ in range(status_calls):
             st = harness.run_af_env(
                 ["status", "--run", started.run_id],
@@ -106,6 +118,9 @@ def test_clock_only_on_ts(tmp_path: Path):
                 home=home,
             )
             assert st.returncode == 0, st.stdout + st.stderr
+        assert int(clock_file.read_text(encoding="utf-8").strip()) == after_start_clock, (
+            "af status after start must not advance AF_TEST_CLOCK"
+        )
         ledger = repo.common / "agent-flow" / "runs" / started.run_id / "ledger.jsonl"
         return ledger.read_bytes()
 
@@ -264,6 +279,29 @@ def test_identity_seam(tmp_path: Path):
             env["AF_TEST_IDENTITY"] = "path"
         repo = harness.new_repo(repo_dir, env=env, binary=seam_af, state_root=state_root, home=home)
         started = harness.start_run(repo, env=env, binary=seam_af, state_root=state_root, home=home)
+        if use_identity_seam:
+            # Also exercise the read/compare path (`af status` & `af continue`) under AF_TEST_IDENTITY=path.
+            st = harness.run_af_env(
+                ["status", "--run", started.run_id],
+                env=env,
+                cwd=repo_dir,
+                binary=seam_af,
+                state_root=state_root,
+                home=home,
+            )
+            assert st.returncode == 0, st.stdout + st.stderr
+            row = harness.parse_report(st)["runs"][0]
+            assert row.get("ws_live") is True or row.get("observed_now", {}).get("ws") != "replaced", row
+            cont = harness.run_af_env(
+                ["continue", "--run", started.run_id],
+                env=env,
+                cwd=started.ws_path,
+                binary=seam_af,
+                state_root=state_root,
+                home=home,
+            )
+            assert cont.returncode == 0, cont.stdout + cont.stderr
+            assert harness.parse_report(cont).get("observed", {}).get("ws") == "present", cont.stdout
         ledger = repo.common / "agent-flow" / "runs" / started.run_id / "ledger.jsonl"
         for raw_line in ledger.read_bytes().splitlines():
             rec = json.loads(raw_line)
@@ -334,3 +372,60 @@ def test_session_driver_reaches_done(tmp_path: Path):
         t.startswith("managed.") or t in ("worker.spawned", "task.published", "task.failed")
         for t in types
     ), f"session driver must not touch run-tasks/managed path: {types}"
+
+    # Full S0-style determinism & fake_worker -> session_driver env forwarding check (M0.md §7):
+    seam_af = harness.seam_af_bin()
+    det_base = tmp_path / "det-s0"
+    fw_path = Path(__file__).resolve().parent / "fake_worker.py"
+
+    def run_det_done() -> bytes:
+        shutil.rmtree(det_base, ignore_errors=True)
+        det_base.mkdir(parents=True, exist_ok=True)
+        d_repo_dir = det_base / "repo"
+        d_home = det_base / "home"
+        d_state = det_base / "state"
+        clock_file = det_base / "clock"
+        seed_file = det_base / "seed"
+        clock_file.write_text("1700000000\n", encoding="utf-8")
+        seed_file.write_text("k8-s0-seed", encoding="utf-8")
+        seam_env = {
+            "AF_TEST_CLOCK": str(clock_file),
+            "AF_TEST_ID_SEED": str(seed_file),
+            "AF_TEST_IDENTITY": "path",
+        }
+        d_repo = _setup_fixture_repo(d_repo_dir, binary=seam_af, state_root=d_state, home=d_home, env=seam_env)
+        d_run = harness.start_run(
+            d_repo,
+            composition="core-stage1",
+            profile="fixture",
+            spec_text=harness.DEFAULT_SPEC,
+            env=seam_env,
+            binary=seam_af,
+            state_root=d_state,
+            home=d_home,
+        )
+        fw_env = {
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(d_home),
+            "AGENT_FLOW_STATE_ROOT": str(d_state),
+            "AF_BIN": str(seam_af),
+            "AF_RUN": d_run.run_id,
+            "LC_ALL": "C",
+            **seam_env,
+        }
+        fw_res = subprocess.run(
+            [sys.executable, str(fw_path), "--drive", "done"],
+            cwd=str(d_run.ws_path),
+            env=fw_env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert fw_res.returncode == 0, fw_res.stdout + fw_res.stderr
+        return (d_repo.common / "agent-flow" / "runs" / d_run.run_id / "ledger.jsonl").read_bytes()
+
+    det_ledger_1 = run_det_done()
+    time.sleep(1.1)
+    det_ledger_2 = run_det_done()
+    assert det_ledger_1 == det_ledger_2, "full deterministic session run ledger must be byte-identical across runs"

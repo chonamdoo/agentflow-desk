@@ -46,52 +46,148 @@ fn counter_path_for_seed(seed_path: &Path) -> PathBuf {
 }
 
 #[cfg(feature = "test-seams")]
-pub fn seeded_random_bytes(n: usize) -> io::Result<Option<Vec<u8>>> {
-    use std::io::{Seek, SeekFrom, Write};
+/// Crash-safe monotonic counter update backed by a sibling `.lock` file with
+/// bounded lock wait and atomic `O_EXCL` staging + `fsync` + `rename` + dir
+/// `fsync` (never truncates the value file in place).
+pub fn atomic_next_u64(
+    value_path: &Path,
+    create_if_missing: bool,
+    lock_timeout: std::time::Duration,
+) -> io::Result<u64> {
+    use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::time::{Duration, Instant};
 
+    let parent = value_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if create_if_missing {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    } else if !parent.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("counter parent directory missing: {}", parent.display()),
+        ));
+    }
+
+    let file_name = value_path
+        .file_name()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("counter path has no filename: {}", value_path.display()),
+            )
+        })?
+        .to_string_lossy();
+    let lock_path = parent.join(format!(".{file_name}.lock"));
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&lock_path)?;
+
+    let deadline = Instant::now() + lock_timeout;
+    loop {
+        match rustix::fs::flock(
+            &lock_file,
+            rustix::fs::FlockOperation::NonBlockingLockExclusive,
+        ) {
+            Ok(()) => break,
+            Err(err) if err == rustix::io::Errno::WOULDBLOCK || err == rustix::io::Errno::INTR => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "timed out waiting for counter lock {} after {:?}",
+                            lock_path.display(),
+                            lock_timeout
+                        ),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(err) => return Err(io::Error::from_raw_os_error(err.raw_os_error())),
+        }
+    }
+
+    let current: u64 = match fs::read_to_string(value_path) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("corrupt empty counter file {}", value_path.display()),
+                ));
+            }
+            trimmed.parse::<u64>().map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("invalid counter file {}: {e}", value_path.display()),
+                )
+            })?
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound && create_if_missing => 0,
+        Err(e) => return Err(e),
+    };
+
+    let next_val = current.checked_add(1).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("counter overflow in {}", value_path.display()),
+        )
+    })?;
+
+    let pid = std::process::id();
+    let mut suffix: u64 = 0;
+    let (tmp_path, mut tmp_file) = loop {
+        let candidate = parent.join(format!(".{file_name}.tmp-{pid}-{suffix}"));
+        match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(f) => break (candidate, f),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                suffix = suffix.saturating_add(1);
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    let write_res = (|| -> io::Result<()> {
+        tmp_file.write_all(format!("{next_val}\n").as_bytes())?;
+        tmp_file.sync_all()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, value_path)?;
+        let dir_fd = fs::File::open(parent)?;
+        dir_fd.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    drop(lock_file);
+    Ok(current)
+}
+
+#[cfg(feature = "test-seams")]
+pub fn seeded_random_bytes(n: usize) -> io::Result<Option<Vec<u8>>> {
     let Some(seed_var) = std::env::var_os("AF_TEST_ID_SEED").filter(|v| !v.is_empty()) else {
         return Ok(None);
     };
     let seed_path = Path::new(&seed_var);
     let seed = fs::read(seed_path)?;
     let counter_path = counter_path_for_seed(seed_path);
-    if let Some(parent) = counter_path.parent() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-    }
-    let mut file = fs::OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(&counter_path)?;
-    rustix::fs::flock(&file, rustix::fs::FlockOperation::LockExclusive)
-        .map_err(|e| io::Error::from_raw_os_error(e.raw_os_error()))?;
-
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)?;
-    let counter: u64 = if raw.trim().is_empty() {
-        0
-    } else {
-        raw.trim().parse::<u64>().map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "invalid AF_TEST_ID_SEED counter {}: {e}",
-                    counter_path.display()
-                ),
-            )
-        })?
-    };
-
-    file.set_len(0)?;
-    file.seek(SeekFrom::Start(0))?;
-    file.write_all(format!("{}\n", counter + 1).as_bytes())?;
-    file.flush()?;
+    let counter = atomic_next_u64(&counter_path, true, std::time::Duration::from_secs(5))?;
 
     let mut out = Vec::with_capacity(n);
     let mut block: u64 = 0;
@@ -295,4 +391,72 @@ pub fn resolve(common: &Path) -> io::Result<String> {
 /// The id after `install` (§3): [`resolve`].
 pub fn ensure_for_install(common: &Path) -> io::Result<String> {
     resolve(common)
+}
+
+#[cfg(all(test, feature = "test-seams"))]
+mod atomic_counter_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn atomic_next_u64_is_crash_safe_and_fails_loudly_on_corrupt_or_timeout() {
+        let dir = std::env::temp_dir().join(format!("af-repoid-counter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p = dir.join("counter");
+        assert_eq!(
+            atomic_next_u64(&p, false, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(
+            atomic_next_u64(&p, true, Duration::from_secs(1)).unwrap(),
+            0
+        );
+        assert_eq!(
+            atomic_next_u64(&p, true, Duration::from_secs(1)).unwrap(),
+            1
+        );
+        assert_eq!(fs::read_to_string(&p).unwrap(), "2\n");
+
+        fs::write(&p, "").unwrap();
+        assert_eq!(
+            atomic_next_u64(&p, true, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs::write(&p, "not-a-number\n").unwrap();
+        assert_eq!(
+            atomic_next_u64(&p, false, Duration::from_secs(1))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        fs::write(&p, "10\n").unwrap();
+        let lock_file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(".counter.lock"))
+            .unwrap();
+        rustix::fs::flock(&lock_file, rustix::fs::FlockOperation::LockExclusive).unwrap();
+        assert_eq!(
+            atomic_next_u64(&p, false, Duration::from_millis(20))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+        drop(lock_file);
+        assert_eq!(
+            atomic_next_u64(&p, false, Duration::from_secs(1)).unwrap(),
+            10
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

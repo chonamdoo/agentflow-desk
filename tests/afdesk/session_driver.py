@@ -51,53 +51,36 @@ def _resolve_af_bin(af_bin: Path | str | None, common: Path) -> Path:
     return harness.default_af_bin()
 
 
-def _resolve_run_id(
+def _query_status(
+    af_cmd,
     run_id: str | None,
-    *,
-    af_bin: Path,
     cwd: Path,
-    env: Mapping[str, str | None] | None,
-    state_root: Path | None,
-    home: Path | None,
-) -> str:
-    if run_id:
-        return run_id
-    env_run = os.environ.get("AF_RUN")
-    if env_run:
-        return env_run
-    res = harness.run_af_env(
-        ["status"],
-        env=env,
-        cwd=cwd,
-        binary=af_bin,
-        state_root=state_root,
-        home=home,
-    )
+) -> tuple[str, dict]:
+    args = ["status", "--run", run_id] if run_id else ["status"]
+    res = af_cmd(*args, cwd=cwd)
     assert res.returncode == 0, res.stdout + res.stderr
     report = harness.parse_report(res)
     runs = report.get("runs") or []
+    if run_id:
+        matches = [r for r in runs if r.get("run") == run_id]
+        assert len(matches) == 1, f"expected run {run_id!r} in status output, got {runs!r}"
+        return run_id, matches[0]
     assert len(runs) == 1, f"expected 1 run when --run is omitted, got {runs!r}"
-    return runs[0]["run"]
+    return runs[0]["run"], runs[0]
 
 
-def _read_ledger(common: Path, run_id: str) -> list[dict]:
-    return harness.ledger_records(common, run_id)
-
-
-def _ledger_state(records: list[dict]) -> dict:
-    ws_path: Path | None = None
+def _binding_metadata_from_ledger(common: Path, run_id: str) -> dict:
+    """Read-only lookup for handoff binding fields not emitted by `af status`."""
     invocation = ""
     attempt = 1
     plan_rev: int | None = None
     spec_revs = [1]
-    done = False
-    for rec in records:
+    ws_path: Path | None = None
+    for rec in harness.ledger_records(common, run_id):
         kind = rec.get("type")
         payload = rec.get("payload", {})
-        if kind == "ws.allocated":
-            raw = payload.get("path")
-            if raw:
-                ws_path = Path(raw)
+        if kind == "ws.allocated" and payload.get("path"):
+            ws_path = Path(payload["path"])
         elif kind == "node.entered":
             invocation = payload.get("invocation", invocation)
         elif kind == "edge.taken":
@@ -108,27 +91,24 @@ def _ledger_state(records: list[dict]) -> dict:
             plan_rev = int(payload.get("rev", 1))
         elif kind in ("spec.baselined", "spec.delta_confirmed"):
             spec_revs.append(int(payload.get("rev", 1)))
-        elif kind == "run.done":
-            done = True
     return {
         "ws_path": ws_path,
         "invocation": invocation,
         "attempt": attempt,
         "plan_rev": plan_rev,
         "spec_rev": max(spec_revs),
-        "done": done,
     }
 
 
-def _handoff_doc(ws_path: Path, state: dict) -> dict:
+def _handoff_doc(ws_path: Path, meta: dict) -> dict:
     sha = _git(ws_path, "rev-parse", "HEAD")
     return {
         "schema": 1,
         "binding": {
-            "invocation": state["invocation"],
-            "attempt": state["attempt"],
-            "spec_rev": state["spec_rev"],
-            "plan_rev": state["plan_rev"] if state["plan_rev"] is not None else 1,
+            "invocation": meta["invocation"],
+            "attempt": meta["attempt"],
+            "spec_rev": meta["spec_rev"],
+            "plan_rev": meta["plan_rev"] if meta["plan_rev"] is not None else 1,
             "sha": sha,
         },
         "objective": "the work",
@@ -164,20 +144,12 @@ def drive_session(
     resolved_home = Path(home) if home is not None else (
         Path(os.environ["HOME"]) if os.environ.get("HOME") else None
     )
-
-    rid = _resolve_run_id(
-        run_id,
-        af_bin=resolved_bin,
-        cwd=anchor,
-        env=env,
-        state_root=resolved_state,
-        home=resolved_home,
-    )
+    merged_env = harness.inherited_test_env(env)
 
     def af_cmd(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         return harness.run_af_env(
             args,
-            env=env,
+            env=merged_env,
             cwd=cwd,
             timeout=timeout,
             binary=resolved_bin,
@@ -185,9 +157,17 @@ def drive_session(
             home=resolved_home,
         )
 
-    state = _ledger_state(_read_ledger(common, rid))
-    ws_path = state["ws_path"] or anchor
-    if state["done"]:
+    rid = run_id or os.environ.get("AF_RUN")
+    rid, status_row = _query_status(af_cmd, rid, anchor)
+
+    ws_raw = status_row.get("ws_path") or (
+        status_row.get("ws", {}).get("path") if isinstance(status_row.get("ws"), dict) else None
+    )
+    meta = _binding_metadata_from_ledger(common, rid)
+    ws_path = Path(ws_raw) if ws_raw else (meta["ws_path"] or anchor)
+
+    decision_obj = status_row.get("decision") or {}
+    if decision_obj.get("decision") == "done":
         vd = af_cmd("verify-done", "--run", rid, cwd=ws_path)
         assert vd.returncode == 0, vd.stdout + vd.stderr
         return {"run": rid, "ws": str(ws_path), "mode": mode, "decision": "done"}
@@ -211,17 +191,17 @@ def drive_session(
             )
 
     # 2. Reach work node (`spec -> plan -> work`) when no plan has been validated yet.
-    if state["plan_rev"] is None:
+    if meta["plan_rev"] is None:
         step1 = af_cmd("continue", "--run", rid, cwd=ws_path)
         assert step1.returncode == 0, step1.stdout + step1.stderr
 
-        state = _ledger_state(_read_ledger(common, rid))
+        meta = _binding_metadata_from_ledger(common, rid)
         scratch = ws_path / ".agent-flow-scratch"
         scratch.mkdir(parents=True, exist_ok=True)
         plan_file = scratch / f"driver-plan-{rid}.json"
         plan_doc = {
             "schema": 1,
-            "spec_rev": state["spec_rev"],
+            "spec_rev": meta["spec_rev"],
             "tasks": [
                 {
                     "task_id": "t1",
@@ -260,11 +240,11 @@ def drive_session(
             commit_date=commit_date,
         )
 
-    state = _ledger_state(_read_ledger(common, rid))
+    meta = _binding_metadata_from_ledger(common, rid)
     scratch = ws_path / ".agent-flow-scratch"
     scratch.mkdir(parents=True, exist_ok=True)
     (scratch / "handoff.json").write_text(
-        json.dumps(_handoff_doc(ws_path, state)),
+        json.dumps(_handoff_doc(ws_path, meta)),
         encoding="utf-8",
     )
 

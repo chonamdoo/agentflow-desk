@@ -16,7 +16,7 @@ TESTS_ROOT = Path(__file__).resolve().parent.parent
 if str(TESTS_ROOT) not in sys.path:
     sys.path.insert(0, str(TESTS_ROOT))
 
-from afdesk import session_driver  # noqa: E402
+from afdesk import harness, session_driver  # noqa: E402
 
 
 def _ignore_term_signals() -> None:
@@ -40,6 +40,21 @@ def _spawn_detached(cmd: list[str], *, cwd: str | None = None, ignore_hup: bool 
         close_fds=True,
     )
     return proc.pid
+
+
+def _cleanup_children(pids: list[int]) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            pass
+    for pid in pids:
+        try:
+            os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            pass
 
 
 def _git_dir(cwd: Path) -> Path:
@@ -75,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--silent", action="store_true")
     parser.add_argument("--report", default=None)
     parser.add_argument("--exit-after", type=float, default=None)
+    parser.add_argument("--keep-children-on-exit", action="store_true")
     parser.add_argument("--run", default=None)
     parser.add_argument("--af-bin", default=None)
     args = parser.parse_args(argv)
@@ -98,92 +114,103 @@ def main(argv: list[str] | None = None) -> int:
     files_created: list[str] = []
     held_lock_fd: int | None = None
     index_lock_path: str | None = None
+    exited_with_error = False
 
-    for _ in range(args.setsid_children):
-        child_pids.append(_spawn_detached(["/bin/sleep", "600"]))
+    try:
+        for _ in range(args.setsid_children):
+            child_pids.append(_spawn_detached(["/bin/sleep", "600"]))
 
-    if args.nohup_child:
-        child_pids.append(_spawn_detached(["/bin/sleep", "600"], ignore_hup=True))
+        if args.nohup_child:
+            child_pids.append(_spawn_detached(["/bin/sleep", "600"], ignore_hup=True))
 
-    if args.chdir_child:
-        child_pids.append(_spawn_detached(["/bin/sleep", "600"], cwd=args.chdir_child))
+        if args.chdir_child:
+            child_pids.append(_spawn_detached(["/bin/sleep", "600"], cwd=args.chdir_child))
 
-    if args.hold_index_lock:
-        lock_file = _git_dir(Path.cwd()) / "index.lock"
-        held_lock_fd = os.open(lock_file, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
-        fcntl.flock(held_lock_fd, fcntl.LOCK_EX)
-        os.write(held_lock_fd, f"{os.getpid()}\n".encode("ascii"))
-        index_lock_path = str(lock_file)
-        files_created.append(index_lock_path)
+        if args.hold_index_lock:
+            lock_file = _git_dir(Path.cwd()) / "index.lock"
+            held_lock_fd = os.open(lock_file, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o644)
+            fcntl.flock(held_lock_fd, fcntl.LOCK_EX)
+            os.write(held_lock_fd, f"{os.getpid()}\n".encode("ascii"))
+            index_lock_path = str(lock_file)
+            files_created.append(index_lock_path)
 
-    if args.fork_log:
-        files_created.append(args.fork_log)
+        if args.fork_log:
+            files_created.append(args.fork_log)
 
-    report: dict = {
-        "pid": os.getpid(),
-        "child_pids": child_pids,
-        "all_pids": [os.getpid(), *child_pids],
-        "files": files_created,
-        "index_lock": index_lock_path,
-        "calls": [],
-        "call_exit_code": None,
-        "drive_result": None,
-    }
-    _write_report(report_path, report)
-
-    for cmd in args.call:
-        res = subprocess.run(cmd, shell=True, check=False)
-        report["calls"].append({"cmd": cmd, "exit_code": res.returncode})
-        report["call_exit_code"] = res.returncode
+        report: dict = {
+            "pid": os.getpid(),
+            "child_pids": child_pids,
+            "all_pids": [os.getpid(), *child_pids],
+            "files": files_created,
+            "index_lock": index_lock_path,
+            "calls": [],
+            "call_exit_code": None,
+            "drive_result": None,
+        }
         _write_report(report_path, report)
 
-    if args.drive is not None:
-        drive_out = session_driver.drive_session(
-            Path.cwd(),
-            run_id=args.run,
-            af_bin=args.af_bin,
-            mode=args.drive,
-        )
-        report["drive_result"] = drive_out
-        _write_report(report_path, report)
+        for cmd in args.call:
+            res = subprocess.run(cmd, shell=True, check=False)
+            report["calls"].append({"cmd": cmd, "exit_code": res.returncode})
+            report["call_exit_code"] = res.returncode
+            _write_report(report_path, report)
 
-    deadline = (start_mono + args.exit_after) if args.exit_after is not None else None
+        if args.drive is not None:
+            drive_out = session_driver.drive_session(
+                Path.cwd(),
+                run_id=args.run,
+                af_bin=args.af_bin,
+                mode=args.drive,
+                env=harness.inherited_test_env(),
+            )
+            report["drive_result"] = drive_out
+            _write_report(report_path, report)
 
-    if args.fork_loop:
-        if not args.fork_log:
-            raise SystemExit("--fork-loop requires --fork-log")
-        log_path = Path(args.fork_log)
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        log_fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644)
-        try:
-            while deadline is None or time.monotonic() < deadline:
-                pid = os.fork()
-                if pid == 0:
-                    os._exit(0)
-                ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
-                os.write(log_fd, f"{pid} {ns}\n".encode("ascii"))
-                os.waitpid(pid, 0)
-                time.sleep(0.001)
-        finally:
-            os.close(log_fd)
-    elif deadline is not None:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            time.sleep(min(remaining, 0.25))
-    elif args.drive is None and (
-        args.ignore_term
-        or args.hold_index_lock
-        or args.setsid_children > 0
-        or args.nohup_child
-        or args.chdir_child is not None
-    ):
-        while True:
-            time.sleep(1.0)
+        deadline = (start_mono + args.exit_after) if args.exit_after is not None else None
 
-    if held_lock_fd is not None:
-        os.close(held_lock_fd)
+        if args.fork_loop:
+            if not args.fork_log:
+                raise SystemExit("--fork-loop requires --fork-log")
+            log_path = Path(args.fork_log)
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_fd = os.open(log_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND, 0o644)
+            try:
+                while deadline is None or time.monotonic() < deadline:
+                    pid = os.fork()
+                    if pid == 0:
+                        # Log inside child before exit so killing the parent after fork()
+                        # cannot drop a successful fork from fork_log (M0.md §6.3 P7).
+                        ns = time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+                        os.write(log_fd, f"{os.getpid()} {ns}\n".encode("ascii"))
+                        os._exit(0)
+                    os.waitpid(pid, 0)
+                    time.sleep(0.001)
+            finally:
+                os.close(log_fd)
+        elif deadline is not None:
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(remaining, 0.25))
+        elif args.drive is None and (
+            args.ignore_term
+            or args.hold_index_lock
+            or args.setsid_children > 0
+            or args.nohup_child
+            or args.chdir_child is not None
+        ):
+            while True:
+                time.sleep(1.0)
+    except BaseException:
+        exited_with_error = True
+        raise
+    finally:
+        if held_lock_fd is not None:
+            os.close(held_lock_fd)
+        if child_pids and (exited_with_error or (args.exit_after is not None and not args.keep_children_on_exit)):
+            _cleanup_children(child_pids)
+
     return 0
 
 

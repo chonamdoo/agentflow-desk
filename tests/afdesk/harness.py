@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -26,6 +27,22 @@ BUILD_OUTPUTS = (
 DETERMINISTIC_COMMIT_DATE = "2026-01-01T00:00:00Z"
 DEFAULT_SPEC = "- S1: adds a flag (verify: test test_flag)\n"
 DEFAULT_COMPOSITION = "core-stage1"
+
+FORWARDED_TEST_VARS = (
+    "AF_TEST_MANAGED_TIMEOUT_S",
+    "AF_TEST_FAULT",
+    "AF_TEST_FAULT_LOG",
+    "AF_TEST_CLOCK",
+    "AF_TEST_IDENTITY",
+    "AF_TEST_ID_SEED",
+    "AF_TEST_LOCK_DEADLINE_S",
+    "AF_TEST_DISABLE",
+    "AF_RUN",
+    "AF_SCOPE_LEAF",
+    "AF_BIN",
+    "AF_SEAM_BIN",
+    "AF_HUMAN_SURFACE",
+)
 
 PASS_GATE_SCRIPT = """import pathlib
 import sys
@@ -171,6 +188,20 @@ def old_af_bin() -> Path:
     return _require_executable(configured, "AF_OLD_BIN")
 
 
+def inherited_test_env(
+    overrides: Mapping[str, str | os.PathLike[str] | None] | None = None,
+) -> dict[str, str | None]:
+    """Collect active AF_TEST_* and worker scope env vars from os.environ, then overlay overrides."""
+    collected: dict[str, str | None] = {}
+    for key, val in os.environ.items():
+        if key in FORWARDED_TEST_VARS or key.startswith("AF_TEST_"):
+            collected[key] = val
+    if overrides:
+        for key, val in overrides.items():
+            collected[key] = None if val is None else os.fspath(val)
+    return collected
+
+
 def _resolve_binary(binary: Path | str | None) -> Path:
     return default_af_bin() if binary is None else _require_executable(binary, "binary")
 
@@ -185,14 +216,23 @@ def _build_env(
         "PATH": "/usr/bin:/bin",
         "LC_ALL": "C",
     }
-    resolved_home = home or (env.get("HOME") if env else None) or os.environ.get("HOME")
-    if resolved_home:
-        merged["HOME"] = os.fspath(resolved_home)
-    if state_root is not None:
-        sr_path = Path(state_root)
+    resolved_home = home or (env.get("HOME") if env else None)
+    if not resolved_home:
+        raise AssertionError(
+            "harness requires an isolated HOME (pass home=... or env={'HOME': ...}; never falls back to host $HOME)"
+        )
+    home_path = Path(resolved_home)
+    home_path.mkdir(parents=True, exist_ok=True, mode=0o755)
+    os.chmod(home_path, 0o755)
+    merged["HOME"] = os.fspath(home_path)
+
+    resolved_state = state_root or (env.get("AGENT_FLOW_STATE_ROOT") if env else None)
+    if resolved_state is not None:
+        sr_path = Path(resolved_state)
         sr_path.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(sr_path, 0o700)
         merged["AGENT_FLOW_STATE_ROOT"] = os.fspath(sr_path)
+
     if env:
         for key, value in env.items():
             if value is None:
@@ -254,9 +294,28 @@ def popen_af_env(
     )
 
 
+def parse_reports(result: subprocess.CompletedProcess[str]) -> list[dict]:
+    """Parse every standalone JSON object line emitted on stdout."""
+    reports: list[dict] = []
+    for raw in result.stdout.splitlines():
+        line = raw.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            reports.append(parsed)
+    return reports
+
+
 def parse_report(result: subprocess.CompletedProcess[str]) -> dict:
-    first = result.stdout.splitlines()[0] if result.stdout else ""
-    return json.loads(first)
+    """Parse the final JSON object report line on stdout (skips K7's earlier `{"requested":...}` line)."""
+    reports = parse_reports(result)
+    if not reports:
+        raise json.JSONDecodeError("no JSON object report line in stdout", result.stdout, 0)
+    return reports[-1]
 
 
 def run_git(
@@ -471,21 +530,42 @@ def _self_cgroup_rel() -> str:
     return ""
 
 
+def _cgroup_joinable(candidate: Path, self_rel: str) -> tuple[bool, str]:
+    if not candidate.is_dir():
+        return False, f"{candidate} is not a directory"
+    if not os.access(candidate, os.W_OK | os.X_OK):
+        return False, f"{candidate} is not writable/executable"
+    procs = candidate / "cgroup.procs"
+    if not procs.exists() or not os.access(procs, os.W_OK):
+        return False, f"{procs} is not writable"
+    if os.geteuid() != 0:
+        cg_root = Path("/sys/fs/cgroup")
+        try:
+            cand_rel = "/" + str(candidate.resolve().relative_to(cg_root))
+        except ValueError:
+            return False, f"{candidate} is not under /sys/fs/cgroup"
+        if not (self_rel == cand_rel or self_rel.startswith(cand_rel + "/")):
+            return False, (
+                f"current cgroup {self_rel!r} is not inside {cand_rel!r} "
+                "(unprivileged join_self requires common-ancestor delegation; run inside systemd-run --user --scope)"
+            )
+    return True, "ok"
+
+
 def default_cgroup_parent() -> Path:
+    self_rel = _self_cgroup_rel()
     configured = os.environ.get("AF_TEST_CGROUP_ROOT")
     if configured:
         p = Path(configured)
-        if p.is_dir() and os.access(p, os.W_OK | os.X_OK):
+        ok, why = _cgroup_joinable(p, self_rel)
+        if ok:
             return p
-        raise AssertionError(f"AF_TEST_CGROUP_ROOT is not a writable directory: {configured!r}")
+        raise AssertionError(f"AF_TEST_CGROUP_ROOT unusable: {why}")
 
     uid = os.getuid()
     user_svc = Path(f"/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service")
     afdesk_dev = Path("/sys/fs/cgroup/afdesk-dev")
-    self_rel = _self_cgroup_rel()
 
-    # Prefer the delegated subtree that already contains this process so unprivileged
-    # join_self satisfies Linux cgroup v2 common-ancestor delegation checks.
     if self_rel.startswith(f"/user.slice/user-{uid}.slice/user@{uid}.service"):
         ordered = [user_svc, afdesk_dev]
     elif self_rel.startswith("/afdesk-dev"):
@@ -493,12 +573,13 @@ def default_cgroup_parent() -> Path:
     else:
         ordered = [user_svc, afdesk_dev]
 
+    reasons: list[str] = []
     for candidate in ordered:
-        if candidate.is_dir() and os.access(candidate, os.W_OK | os.X_OK):
+        ok, why = _cgroup_joinable(candidate, self_rel)
+        if ok:
             return candidate
-    raise AssertionError(
-        "no writable delegated cgroup v2 directory found (checked AF_TEST_CGROUP_ROOT, user@.service, /sys/fs/cgroup/afdesk-dev)"
-    )
+        reasons.append(why)
+    raise AssertionError(f"no joinable delegated cgroup v2 directory found: {'; '.join(reasons)}")
 
 
 def scope_root(
@@ -509,6 +590,10 @@ def scope_root(
     home: Path | str | None = None,
     env: Mapping[str, str | os.PathLike[str] | None] | None = None,
 ) -> Path:
+    if state_root is None and (not env or "AGENT_FLOW_STATE_ROOT" not in env):
+        raise AssertionError("scope_root requires an isolated state_root (never writes to host $HOME)")
+    if home is None and (not env or "HOME" not in env):
+        raise AssertionError("scope_root requires an isolated home (never falls back to host $HOME)")
     parent_path = Path(parent) if parent is not None else default_cgroup_parent()
     root = Path(tempfile.mkdtemp(prefix="afdesk-scope-", dir=str(parent_path)))
     res = run_af_env(
@@ -557,9 +642,7 @@ def _proc_state(pid: int) -> str | None:
     stat_path = Path(f"/proc/{pid}/stat")
     try:
         raw = stat_path.read_text(encoding="utf-8", errors="replace")
-    except FileNotFoundError:
-        return None
-    except ProcessLookupError:
+    except (FileNotFoundError, ProcessLookupError):
         return None
     rparen = raw.rfind(")")
     if rparen == -1:
@@ -578,11 +661,26 @@ def p1a_members_dead(pids: Sequence[int], scope_dir: Path | None = None) -> tupl
         return False, f"live member pids remain: {live}"
     if scope_dir is not None and scope_dir.exists():
         events_file = scope_dir / "cgroup.events"
-        if events_file.exists():
-            text = events_file.read_text(encoding="utf-8", errors="replace")
-            if "populated 0" not in text.splitlines():
-                return False, f"scope {scope_dir} still populated: {text!r}"
+        if not events_file.exists():
+            return False, f"scope {scope_dir} exists without cgroup.events"
+        text = events_file.read_text(encoding="utf-8", errors="replace")
+        populated = None
+        for line in text.splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0] == "populated":
+                populated = parts[1]
+                break
+        if populated != "0":
+            return False, f"scope {scope_dir} still populated ({populated!r}): {text!r}"
     return True, "ok"
+
+
+def _normalize_worktree_prefix(worktree: Path) -> str:
+    if worktree.exists():
+        return str(worktree.resolve())
+    if worktree.parent.exists():
+        return str(worktree.parent.resolve() / worktree.name)
+    return os.path.normpath(os.path.abspath(str(worktree)))
 
 
 def p1b_scope_and_cwd_clear(
@@ -595,8 +693,8 @@ def p1b_scope_and_cwd_clear(
     scope = scope_root_dir / f"run-{run_id}"
     if scope.exists():
         return False, f"scope directory still exists: {scope}"
-    if worktree is not None and worktree.exists():
-        resolved_wt = worktree.resolve()
+    if worktree is not None:
+        prefix = _normalize_worktree_prefix(worktree)
         ignored = {os.getpid()} | (ignore_pids or set())
         for entry in Path("/proc").iterdir():
             if not entry.name.isdigit():
@@ -605,14 +703,31 @@ def p1b_scope_and_cwd_clear(
             if pid in ignored:
                 continue
             try:
-                cwd = Path(os.readlink(entry / "cwd")).resolve()
+                raw_cwd = os.readlink(entry / "cwd")
             except OSError:
                 continue
-            if cwd == resolved_wt or resolved_wt in cwd.parents:
+            cleaned_cwd = raw_cwd[:-len(" (deleted)")] if raw_cwd.endswith(" (deleted)") else raw_cwd
+            if cleaned_cwd == prefix or cleaned_cwd.startswith(prefix + "/"):
                 st = _proc_state(pid)
                 if st is not None and st != "Z":
-                    return False, f"pid {pid} ({st}) still has cwd inside {resolved_wt}: {cwd}"
+                    return False, f"pid {pid} ({st}) still has cwd inside {prefix}: {raw_cwd}"
     return True, "ok"
+
+
+def _infer_repo_id(common: Path, run_id: str) -> str | None:
+    repo_id_file = common / "agent-flow" / "repo-id"
+    if repo_id_file.is_file():
+        val = repo_id_file.read_text(encoding="utf-8").strip()
+        if val:
+            return val
+    ledger = common / "agent-flow" / "runs" / run_id / "ledger.jsonl"
+    if ledger.is_file():
+        for rec in ledger_records(common, run_id):
+            if rec.get("type") == "run.created":
+                rid = rec.get("payload", {}).get("repo_id")
+                if isinstance(rid, str) and rid:
+                    return rid
+    return None
 
 
 def p2_no_residue(
@@ -623,6 +738,7 @@ def p2_no_residue(
     repo_id: str | None = None,
     leader: Path | None = None,
     index_lock: Path | None = None,
+    index_lock_existed: bool = False,
 ) -> tuple[bool, str]:
     run_dir = common / "agent-flow" / "runs" / run_id
     lock_file = run_dir / "ledger.lock"
@@ -640,10 +756,14 @@ def p2_no_residue(
                     pass
         finally:
             os.close(fd)
-    if leader is not None:
-        claim = leader / ".agent-flow" / "runs" / run_id / "active"
-        if claim.exists():
-            return False, f"claim file still exists: {claim}"
+
+    resolved_leader = leader if leader is not None else (common.parent if common.name == ".git" else None)
+    if resolved_leader is None:
+        return False, "p2_no_residue requires leader path (cannot infer from non-standard common dir)"
+    claim = resolved_leader / ".agent-flow" / "runs" / run_id / "active"
+    if claim.exists():
+        return False, f"claim file still exists: {claim}"
+
     if run_dir.exists():
         for name in ("guard.pid", "timer.unit"):
             if (run_dir / name).exists():
@@ -656,12 +776,27 @@ def p2_no_residue(
         scope_dir = run_dir / "scope"
         if scope_dir.is_dir() and any(scope_dir.glob("*.json")):
             return False, f"scope receipts remain in {scope_dir}"
-    if index_lock is not None and index_lock.exists():
-        return False, f"index.lock still exists: {index_lock}"
-    if repo_id is not None:
-        verify_dir = state_root / "verify" / repo_id / run_id
-        if verify_dir.exists():
-            return False, f"verify directory remains: {verify_dir}"
+
+    if index_lock is not None:
+        if not index_lock_existed:
+            return False, f"index_lock {index_lock} was not confirmed to exist prior to injection"
+        if index_lock.exists():
+            return False, f"index.lock still exists: {index_lock}"
+
+    resolved_repo_id = repo_id if repo_id is not None else _infer_repo_id(common, run_id)
+    if resolved_repo_id is None:
+        return False, "p2_no_residue could not determine repo_id for verify directory check"
+    verify_dir = state_root / "verify" / resolved_repo_id / run_id
+    if verify_dir.exists():
+        return False, f"verify directory remains: {verify_dir}"
+
+    run_cache = common / "agent-flow" / "cache" / run_id
+    if run_cache.exists():
+        return False, f"run cache remains: {run_cache}"
+    state_cache = state_root / "cache" / run_id
+    if state_cache.exists():
+        return False, f"state run cache remains: {state_cache}"
+
     start_journal = common / "agent-flow" / "starts" / f"{run_id}.json"
     if start_journal.exists():
         return False, f"start journal remains: {start_journal}"
@@ -704,38 +839,98 @@ def p4_stays_dead(
     duration_s: float = 60.0,
     interval_s: float = 2.0,
     stimulate: Callable[[], None] | None = None,
+    allow_no_stimulate: bool = False,
 ) -> tuple[bool, str]:
+    if stimulate is None and not allow_no_stimulate:
+        return False, "p4_stays_dead requires a stimulate callback (X19); pass allow_no_stimulate=True only in unit tests"
+    scope = scope_root_dir / f"run-{run_id}"
     deadline = time.monotonic() + duration_s
     while True:
-        scope = scope_root_dir / f"run-{run_id}"
         if scope.exists():
             return False, f"scope {scope} reappeared"
         if stimulate is not None:
             stimulate()
+            if scope.exists():
+                return False, f"scope {scope} reappeared immediately after stimulate()"
         if time.monotonic() >= deadline:
             return True, "ok"
         time.sleep(min(interval_s, max(0.0, deadline - time.monotonic())))
 
 
 def p5_no_failure_record_on_refusal(
+    returncode: int,
     stdout: str,
     stderr: str,
     common: Path,
     run_id: str,
     *,
     verb: str,
+    expected_ledger_len: int | None = None,
+    expected_codes: Sequence[str] | None = None,
 ) -> tuple[bool, str]:
+    if returncode not in (2, 3):
+        return False, f"expected refusal exit code 2 or 3, got {returncode}"
+    code: str | None = None
     if verb == "work":
-        if not stderr.startswith("af: "):
-            return False, f"expected stderr starting with 'af: ', got {stderr!r}"
+        first_err = stderr.splitlines()[0] if stderr else ""
+        m = re.match(r"^af: ([a-z0-9_]+)(?::|\s|$)", first_err)
+        if not m:
+            return False, f"expected stderr starting with 'af: <code>', got {first_err!r}"
+        code = m.group(1)
     else:
-        lines = stdout.splitlines()
-        if not any("refused" in line for line in lines):
-            return False, f"expected 'refused' status line in stdout, got {stdout!r}"
+        refused_obj = None
+        for line in stdout.splitlines():
+            s = line.strip()
+            if not s.startswith("{"):
+                continue
+            try:
+                obj = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict) and obj.get("scope") == "refused":
+                refused_obj = obj
+                break
+        if refused_obj is None:
+            return False, f"expected JSON status line with scope=refused, got {stdout!r}"
+        raw_code = refused_obj.get("code")
+        if not isinstance(raw_code, str) or not raw_code:
+            return False, f"refused status line missing code: {refused_obj!r}"
+        code = raw_code
+
+    if expected_codes is not None and code not in expected_codes:
+        return False, f"refusal code {code!r} not in expected {list(expected_codes)!r}"
+    if code == "busy" and returncode != 3:
+        return False, f"busy refusal must exit 3, got {returncode}"
+
     recs = ledger_records(common, run_id)
     aborted_idx = [i for i, r in enumerate(recs) if r.get("type") == "run.aborted"]
     if len(aborted_idx) != 1 or aborted_idx[0] != len(recs) - 1:
-        return False, f"unexpected records after run.aborted: {[r.get('type') for r in recs]}"
+        return False, f"unexpected records relative to run.aborted: {[r.get('type') for r in recs]}"
+    if expected_ledger_len is not None and len(recs) != expected_ledger_len:
+        return False, f"ledger grew during refusal: len={len(recs)}, expected={expected_ledger_len}"
+    return True, "ok"
+
+
+def p6_harness_no_direct_writes(afdesk_dir: Path | None = None) -> tuple[bool, str]:
+    """Static guard (M0.md §6.3 P6): harness/driver code never writes ledger, markers, claims, or cgroup files."""
+    target_dir = afdesk_dir if afdesk_dir is not None else Path(__file__).resolve().parent
+    forbidden_targets = (
+        r"(ledger\.jsonl|control\.jsonl|abort\.intent|aborted\.json|"
+        r"commit\.gate|cgroup\.(procs|kill|freeze|events|subtree_control))"
+    )
+    write_ops = r"""(write_text|write_bytes|O_WRONLY|O_RDWR|O_CREAT|open\([^\)]*["'][wa+])"""
+    pattern_a = re.compile(f"{forbidden_targets}.*{write_ops}")
+    pattern_b = re.compile(f"{write_ops}.*{forbidden_targets}")
+    for filename in ("harness.py", "session_driver.py"):
+        fpath = target_dir / filename
+        if not fpath.is_file():
+            return False, f"missing harness file {fpath}"
+        for lineno, line in enumerate(fpath.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                continue
+            if pattern_a.search(line) or pattern_b.search(line):
+                return False, f"P6 violation in {filename}:{lineno}: {line.strip()}"
     return True, "ok"
 
 
@@ -744,6 +939,8 @@ def p7_no_fork_after_recorded(
     fault_log: Path,
     target_points: tuple[str, ...] = ("abort.recorded", "reconcile.promoted"),
 ) -> tuple[bool, str]:
+    if not fault_log.is_file():
+        return False, f"fault_log missing: {fault_log}"
     recorded_ns: int | None = None
     for line in fault_log.read_text(encoding="utf-8", errors="replace").splitlines():
         parts = line.split()
@@ -752,10 +949,19 @@ def p7_no_fork_after_recorded(
             break
     if recorded_ns is None:
         return False, f"none of {target_points} found in {fault_log}"
-    for line in fork_log.read_text(encoding="utf-8", errors="replace").splitlines():
+    if not fork_log.is_file():
+        return False, f"fork_log missing: {fork_log}"
+    fork_count = 0
+    for lineno, line in enumerate(fork_log.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if not line.strip():
+            continue
         parts = line.split()
-        if len(parts) == 2:
-            fork_ns = int(parts[1])
-            if fork_ns >= recorded_ns:
-                return False, f"fork at {fork_ns} >= recorded at {recorded_ns}"
+        if len(parts) != 2:
+            return False, f"malformed fork_log line {lineno}: {line!r}"
+        fork_ns = int(parts[1])
+        fork_count += 1
+        if fork_ns >= recorded_ns:
+            return False, f"fork at {fork_ns} >= recorded at {recorded_ns}"
+    if fork_count == 0:
+        return False, f"fork_log is empty: {fork_log}"
     return True, "ok"
