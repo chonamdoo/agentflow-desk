@@ -5,10 +5,15 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::path::Path;
 
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+
 use ::landlock::{
-    ABI, Access as _, AccessFs, BitFlags, PathBeneath, PathFd, PathFdError, Ruleset,
-    RulesetAttr as _, RulesetCreated, RulesetCreatedAttr as _, RulesetError, RulesetStatus, Scope,
+    ABI, Access as _, AccessFs, BitFlags, CompatLevel, Compatible as _, PathBeneath, PathFd,
+    PathFdError, Ruleset, RulesetAttr as _, RulesetCreated, RulesetCreatedAttr as _, RulesetError,
+    RulesetStatus, Scope,
 };
+use rustix::fs::{FileType, Mode, OFlags, fstat, fstatfs, open};
 
 use crate::backend::{Backend, PrepareError, RESTRICT_FAILED_ERRNO, classify_abi};
 use crate::profile::{Access, Profile};
@@ -371,6 +376,231 @@ impl Prepared {
     }
 }
 
+const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
+
+fn unescape_mountinfo(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Extract all `cgroup2` mount points from `/proc/self/mountinfo` (including
+/// primary mount and any alias/bind mounts), normalized and deduplicated with
+/// descendants of already-excluded mounts collapsed.
+pub fn parse_cgroup2_mount_points(mountinfo: &str) -> Vec<PathBuf> {
+    let mut raw: Vec<PathBuf> = Vec::new();
+    for line in mountinfo.split('\n') {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let fs_type = right.split([' ', '\t']).find(|part| !part.is_empty());
+        if fs_type != Some("cgroup2") {
+            continue;
+        }
+        let lparts: Vec<&str> = left
+            .split([' ', '\t'])
+            .filter(|part| !part.is_empty())
+            .collect();
+        if lparts.len() < 5 {
+            continue;
+        }
+        let mp = PathBuf::from(unescape_mountinfo(lparts[4]));
+        if mp.is_absolute() {
+            raw.push(mp);
+        }
+    }
+    raw.sort();
+    raw.dedup();
+    // Drop any mount point that is already beneath an earlier excluded mount point.
+    let mut pruned: Vec<PathBuf> = Vec::new();
+    for mp in raw {
+        if pruned.iter().any(|earlier| mp.starts_with(earlier)) {
+            continue;
+        }
+        pruned.push(mp);
+    }
+    pruned
+}
+
+/// Compute the set of strict ancestor directories (including `/`) that must be
+/// walked from `/` down to every excluded mount point.
+fn strict_ancestors(excluded: &[PathBuf]) -> BTreeSet<PathBuf> {
+    let mut ancestors = BTreeSet::new();
+    for path in excluded {
+        let mut cur = path.as_path();
+        while let Some(parent) = cur.parent() {
+            ancestors.insert(parent.to_path_buf());
+            if parent == Path::new("/") {
+                break;
+            }
+            cur = parent;
+        }
+    }
+    ancestors
+}
+
+/// Pre-built Landlock ruleset blocking filesystem writes to ALL `cgroup2` mount
+/// points visible in `/proc/self/mountinfo` while allowing writes on every
+/// sibling subtree from `/` down to each mount point (CONTRACTS.md §5.4).
+///
+/// Constructed in the supervisor before `fork()`; [`apply_in_child`] issues
+/// only async-signal-safe syscalls (`prctl(PR_SET_NO_NEW_PRIVS)` and
+/// `landlock_restrict_self`) with zero heap allocation.
+pub struct CgroupWriteBlock {
+    ruleset_fd: OwnedFd,
+}
+
+impl CgroupWriteBlock {
+    /// Prepare the Landlock cgroup2 write-blocking ruleset on the supervisor side.
+    pub fn prepare() -> Result<Self, PrepareError> {
+        let backend = probe();
+        if !backend.is_available() {
+            return Err(PrepareError::Ruleset(format!(
+                "landlock ABI >= {} required for cgroup2 write blocking (got {:?})",
+                crate::REQUIRED_ABI,
+                backend.abi()
+            )));
+        }
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo")
+            .map_err(|e| PrepareError::Ruleset(format!("cannot read /proc/self/mountinfo: {e}")))?;
+        let excluded = parse_cgroup2_mount_points(&mountinfo);
+        if excluded.is_empty() {
+            return Err(PrepareError::Ruleset(
+                "no cgroup2 mount point found in /proc/self/mountinfo".to_owned(),
+            ));
+        }
+        if excluded.iter().any(|p| p == Path::new("/")) {
+            return Err(PrepareError::Ruleset(
+                "refusing to build cgroup2 write block with '/' mounted as cgroup2".to_owned(),
+            ));
+        }
+
+        let write_dir_rights = AccessFs::from_write(ABI::V3);
+        let write_file_rights = write_dir_rights & AccessFs::from_file(ABI::V3);
+
+        let mut ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(write_dir_rights)
+            .map_err(ruleset_error)?
+            .create()
+            .map_err(ruleset_error)?;
+
+        let excluded_set: BTreeSet<PathBuf> = excluded.iter().cloned().collect();
+        let ancestors = strict_ancestors(&excluded);
+
+        for dir in &ancestors {
+            let entries = std::fs::read_dir(dir).map_err(|e| PrepareError::Path {
+                path: dir.display().to_string(),
+                reason: format!("cannot enumerate ancestor dir for landlock siblings: {e}"),
+            })?;
+            for entry in entries {
+                let entry = match entry {
+                    Ok(e) => e,
+                    Err(_) => continue,
+                };
+                let child = entry.path();
+                if excluded_set.contains(&child) || ancestors.contains(&child) {
+                    continue;
+                }
+                // Open with O_PATH | O_NOFOLLOW | O_CLOEXEC: never follow
+                // symlinks (a symlink pointing into cgroup2 must never receive
+                // a write rule).
+                let fd = match open(
+                    &child,
+                    OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(
+                        rustix::io::Errno::NOENT
+                        | rustix::io::Errno::LOOP
+                        | rustix::io::Errno::ACCESS
+                        | rustix::io::Errno::PERM
+                        | rustix::io::Errno::NXIO
+                        | rustix::io::Errno::NODEV,
+                    ) => continue,
+                    Err(errno) => {
+                        return Err(PrepareError::Path {
+                            path: child.display().to_string(),
+                            reason: io::Error::from(errno).to_string(),
+                        });
+                    }
+                };
+                let st = match fstat(&fd) {
+                    Ok(st) => st,
+                    Err(_) => continue,
+                };
+                let ftype = FileType::from_raw_mode(st.st_mode);
+                if ftype.is_symlink() {
+                    continue;
+                }
+                // Defense-in-depth: never allow writes on any cgroup2 fd even
+                // if mounted concurrently after reading mountinfo.
+                #[allow(clippy::unnecessary_cast)]
+                if fstatfs(&fd).is_ok_and(|fs| (fs.f_type as u64) == CGROUP2_SUPER_MAGIC) {
+                    continue;
+                }
+                let allowed = if ftype.is_dir() {
+                    write_dir_rights
+                } else {
+                    write_file_rights
+                };
+                if allowed.is_empty() {
+                    continue;
+                }
+                ruleset = ruleset
+                    .add_rule(PathBeneath::new(fd, allowed))
+                    .map_err(ruleset_error)?;
+            }
+        }
+
+        let ruleset_fd: Option<OwnedFd> = ruleset.into();
+        let ruleset_fd = ruleset_fd.ok_or_else(|| {
+            PrepareError::Ruleset("kernel returned no landlock ruleset fd".to_owned())
+        })?;
+        Ok(Self { ruleset_fd })
+    }
+
+    /// Enforce the pre-built cgroup2 write block on the calling process.
+    /// Runs in the child between `fork` and `exec`: async-signal-safe, zero
+    /// heap allocation.
+    pub fn apply_in_child(&self) -> io::Result<()> {
+        // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) takes integer constants.
+        if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+            return Err(io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO));
+        }
+        // SAFETY: landlock_restrict_self(fd, 0) operates on our valid owned ruleset fd.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_landlock_restrict_self,
+                self.ruleset_fd.as_raw_fd(),
+                0u32,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +676,25 @@ mod tests {
     fn handled_rights_include_refer_from_the_minimum_abi() {
         assert!(AccessFs::from_all(TARGET_ABI).contains(AccessFs::Refer));
         assert_eq!(std::mem::size_of::<PathBeneathAttr>(), 12);
+    }
+
+    #[test]
+    fn parse_cgroup2_mount_points_handles_aliases_spaces_and_nesting() {
+        let mi = "35 29 0:30 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:8 - cgroup2 cgroup2 rw,nsdelegate\n41 29 0:1 / /proc rw - proc proc rw\n62 29 0:30 / /tmp/alias\\040cg rw - cgroup2 none rw\n63 29 0:30 /sub /tmp/alias\\040cg/nested rw - cgroup2 none rw\n64 29 0:30 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
+        let pts = parse_cgroup2_mount_points(mi);
+        assert_eq!(
+            pts,
+            vec![
+                PathBuf::from("/sys/fs/cgroup"),
+                PathBuf::from("/tmp/alias cg"),
+            ]
+        );
+        let anc = strict_ancestors(&pts);
+        assert!(anc.contains(Path::new("/")));
+        assert!(anc.contains(Path::new("/sys")));
+        assert!(anc.contains(Path::new("/sys/fs")));
+        assert!(anc.contains(Path::new("/tmp")));
+        assert!(!anc.contains(Path::new("/sys/fs/cgroup")));
+        assert!(!anc.contains(Path::new("/tmp/alias cg")));
     }
 }

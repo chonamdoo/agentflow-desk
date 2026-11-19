@@ -18,5 +18,9 @@ serde_json = { workspace = true, features = ["std"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock.workspace = true
 
+[features]
+# Off by default; enables test-only disable hooks (e.g. AF_TEST_DISABLE=landlock).
+test-seams = []
+
 [lints]
 workspace = true

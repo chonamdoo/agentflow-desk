@@ -38,9 +38,26 @@ pub use profile::{
 };
 pub use protect::{Conflict, launchable_checked};
 pub use supervise::{
-    KILL_GRACE, Limits, Outcome, interrupt_handlers, interrupted, spawn_with_pdeathsig,
-    still_running,
+    KILL_GRACE, LeafAdmission, Limits, Outcome, StdioMode, interrupt_handlers, interrupted,
+    run_admitted_in_leaf, spawn_with_pdeathsig, still_running,
 };
+
+/// Test-only disable seam (`AF_TEST_DISABLE=<comma-separated>`). Compiled out
+/// completely in default builds so no `AF_TEST_*` strings exist in release
+/// binaries.
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+pub(crate) fn seam_disabled(device: &str) -> bool {
+    let Ok(val) = std::env::var("AF_TEST_DISABLE") else {
+        return false;
+    };
+    val.split(',').any(|part| part.trim() == device)
+}
+
+#[cfg(all(target_os = "linux", not(feature = "test-seams")))]
+#[inline]
+pub(crate) fn seam_disabled(_device: &str) -> bool {
+    false
+}
 
 /// Why a sandboxed execution did not start.
 #[derive(Debug)]
@@ -145,7 +162,7 @@ pub fn execute_admitted(
     protected_parents: &[std::path::PathBuf],
     argv: &[OsString],
     limits: Limits,
-    admit: &mut dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()>,
+    admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send),
 ) -> Result<Outcome, ExecError> {
     execute_started(
         backend,
@@ -157,9 +174,53 @@ pub fn execute_admitted(
     )
 }
 
+/// [`execute_admitted`] inside a Grade A cgroup v2 [`cgroup::Leaf`] (CONTRACTS.md
+/// §4.5, §5.1, §5.4). Forks on the calling thread, joins the leaf before `exec`,
+/// applies profile confinement (and optional §5.4 cgroup2 write-blocking), waits
+/// for the parent to observe membership in `leaf.members()` and send the admission
+/// byte, and cleans up via `leaf.kill()` -> `leaf.remove()` only.
+pub fn execute_admitted_in_leaf(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    leaf_opts: supervise::LeafAdmission<'_>,
+    admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send),
+) -> Result<Outcome, ExecError> {
+    if !backend.is_available() {
+        return Err(ExecError::Unavailable(backend));
+    }
+    let Some((program, args)) = argv.split_first() else {
+        return Err(ExecError::Io(std::io::Error::other("empty argv")));
+    };
+    let mut prepared =
+        backend::prepare(backend, profile, protected_parents).map_err(ExecError::Prepare)?;
+    protect::check(protected_parents, prepared.writable_roots()).map_err(ExecError::Protected)?;
+    protect::check_roots(&profile.protected_roots, prepared.writable_roots())
+        .map_err(ExecError::Protected)?;
+    let (program, args) = prepared.command_line(program, args);
+    let mut command = Command::new(program);
+    command.args(args).current_dir(&profile.cwd);
+    if !profile.inherit_env {
+        command.env_clear();
+    }
+    for (key, value) in &profile.env {
+        command.env(key, value);
+    }
+    supervise::run_admitted_in_leaf_confined(
+        command,
+        limits,
+        leaf_opts,
+        move || prepared.confine_in_child(),
+        admit,
+    )
+    .map_err(ExecError::Io)
+}
+
 enum Start<'a> {
     Observed(&'a mut dyn FnMut(u32, Option<u64>)),
-    Admitted(&'a mut dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()>),
+    Admitted(&'a mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send)),
 }
 
 fn execute_started(

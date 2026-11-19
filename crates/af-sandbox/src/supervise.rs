@@ -87,6 +87,23 @@ pub fn parse_ppid(stat: &str) -> Option<u32> {
     rest.split_whitespace().nth(1)?.parse().ok()
 }
 
+/// Parse the process group id (field 5) out of a `/proc/<pid>/stat` line.
+#[cfg(target_os = "linux")]
+fn parse_pgrp(stat: &str) -> Option<u32> {
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(2)?.parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn ppid_and_pgrp_of(pid: u32) -> Option<(u32, u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    Some((
+        parse_ppid(&stat)?,
+        parse_pgrp(&stat)?,
+        parse_start_time(&stat)?,
+    ))
+}
+
 /// Pids whose parent is this process (including unreaped zombies).
 #[cfg(target_os = "linux")]
 fn own_children() -> Vec<libc::pid_t> {
@@ -578,7 +595,7 @@ pub fn run_admitted<F>(
     command: Command,
     limits: Limits,
     confine: F,
-    admit: &mut dyn FnMut(ProcessIdentity) -> io::Result<()>,
+    admit: &mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send),
 ) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
@@ -586,7 +603,81 @@ where
     run_inner(command, limits, confine, &mut |_, _| {}, Some(admit))
 }
 
-type Admission<'a> = &'a mut dyn FnMut(ProcessIdentity) -> io::Result<()>;
+/// Standard stream handling for Grade A leaf admission (CONTRACTS.md §4.5, M0 K2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StdioMode {
+    /// Inherit stdin/stdout/stderr and controlling terminal without `setsid()`.
+    Inherit,
+    /// Redirect stdin from `/dev/null`, capture stdout/stderr pipes, and start a new session.
+    Pipe,
+}
+
+/// Parameters for Grade A leaf-admitted execution (CONTRACTS.md §4.5, §5.1, §5.4).
+pub struct LeafAdmission<'a> {
+    pub leaf: &'a crate::cgroup::Leaf,
+    pub stdio: StdioMode,
+    /// When `true`, install §5.4 Landlock cgroup2 write-blocking in `pre_exec`.
+    pub confine: bool,
+    /// Maximum time the parent waits to observe the child PID in `leaf.members()`.
+    pub join_timeout: Duration,
+}
+
+/// Run `command` admitted inside a Grade A cgroup v2 leaf (CONTRACTS.md §4.5,
+/// §5.1 steps 5–7, §5.4).
+///
+/// - Forks on the calling (main) thread so `PR_SET_PDEATHSIG(SIGKILL)` binds to
+///   the supervisor thread rather than an ephemeral scoped thread.
+/// - Child `pre_exec` order: `PR_SET_PDEATHSIG(SIGKILL)` -> `getppid()` check ->
+///   `leaf.join_self()` -> optional §5.4 Landlock cgroup2 write-blocking ->
+///   wait for admission byte -> close-on-exec fd sweep.
+/// - Parent observes child membership via `leaf.members()` (works even when the
+///   scope is frozen) before running `admit` and sending the admission byte.
+/// - Supervisor sets `PR_SET_PDEATHSIG(SIGTERM)` on itself and polls `getppid()`
+///   for parent death, and cleans up via `leaf.kill()` -> `leaf.remove()` ONLY
+///   (never signaling process groups or calling `kill_remaining_children`).
+pub fn run_admitted_in_leaf(
+    command: Command,
+    limits: Limits,
+    opts: LeafAdmission<'_>,
+    admit: &mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send),
+) -> io::Result<Outcome> {
+    run_admitted_in_leaf_confined(command, limits, opts, || Ok(()), admit)
+}
+
+/// [`run_admitted_in_leaf`] with an additional `pre_exec` confinement hook
+/// (used by [`crate::execute_admitted_in_leaf`]).
+#[cfg(target_os = "linux")]
+pub fn run_admitted_in_leaf_confined<F>(
+    command: Command,
+    limits: Limits,
+    opts: LeafAdmission<'_>,
+    confine_extra: F,
+    admit: &mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send),
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    run_leaf_inner(command, limits, opts, confine_extra, admit)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn run_admitted_in_leaf_confined<F>(
+    _command: Command,
+    _limits: Limits,
+    _opts: LeafAdmission<'_>,
+    _confine_extra: F,
+    _admit: &mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send),
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Grade A cgroup v2 leaf admission is only supported on Linux",
+    ))
+}
+
+type Admission<'a> = &'a mut (dyn FnMut(ProcessIdentity) -> io::Result<()> + Send);
 
 fn above_stdio(channel: UnixStream) -> io::Result<UnixStream> {
     if channel.as_raw_fd() > libc::STDERR_FILENO {
@@ -838,6 +929,32 @@ enum SpawnFailure {
     Admission(io::Error),
 }
 
+/// Wait for the single admission release byte (`1`) on `fd`, closing the
+/// parent's endpoint first. Async-signal-safe, zero heap allocation.
+#[cfg(target_os = "linux")]
+fn child_wait_admit(fd: RawFd, parent_fd: RawFd) -> io::Result<()> {
+    // SAFETY: descriptors allocated before spawn; parent's endpoint must not
+    // survive in the child so parent death yields EOF immediately.
+    unsafe { libc::close(parent_fd) };
+    let mut release = 0_u8;
+    loop {
+        // SAFETY: `release` is a valid 1-byte buffer on this stack frame.
+        let n = unsafe { libc::read(fd, (&raw mut release).cast(), 1) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        return if n == 1 && release == 1 {
+            Ok(())
+        } else {
+            Err(io::Error::from_raw_os_error(libc::ECANCELED))
+        };
+    }
+}
+
 fn spawn_admitted(
     mut command: Command,
     channel: UnixStream,
@@ -845,63 +962,544 @@ fn spawn_admitted(
     admit: Admission<'_>,
 ) -> Result<std::process::Child, SpawnFailure> {
     use std::io::{Read, Write};
-    // Command::spawn waits for exec. Run that wait on a scoped thread so the
-    // controller can publish the child's ownership while exec is still held.
-    std::thread::scope(move |scope| {
-        // A local owner ensures unwinding the callback closes the channel
-        // BEFORE scope joins the blocked spawn thread.
-        let mut channel = channel;
-        let spawn = scope.spawn(move || command.spawn());
-        let mut callback_ran = false;
-        let accepted = (|| {
-            let mut bytes = [0_u8; 4];
-            channel.read_exact(&mut bytes)?;
-            let pid = u32::from_ne_bytes(bytes);
-            let start_time =
-                start_time_of(pid).ok_or_else(|| io::Error::other("child identity unavailable"))?;
-            let raw_pid = libc::pid_t::try_from(pid)
-                .map_err(|_| io::Error::other("child identity invalid"))?;
-            // SAFETY: read-only process-group observation of the waiting child.
-            if pid == 0 || unsafe { libc::getpgid(raw_pid) } != raw_pid {
-                return Err(io::Error::other("child process group unavailable"));
+    // Calling (main) thread runs `command.spawn()` so `PR_SET_PDEATHSIG` binds
+    // to this long-lived thread, while the scoped thread runs the admission
+    // handshake and callback (CONTRACTS.md §4.5, M0 K2 #1).
+    std::thread::scope(|scope| {
+        let admit_thread = scope.spawn(move || -> (bool, io::Result<()>) {
+            // Local owner ensures unwinding the callback closes `channel`
+            // BEFORE `scope` finishes, unblocking `command.spawn()` immediately.
+            let mut channel = channel;
+            let mut callback_ran = false;
+            let res = (|| {
+                let mut bytes = [0_u8; 4];
+                channel.read_exact(&mut bytes)?;
+                let pid = u32::from_ne_bytes(bytes);
+                let start_time = start_time_of(pid)
+                    .ok_or_else(|| io::Error::other("child identity unavailable"))?;
+                let raw_pid = libc::pid_t::try_from(pid)
+                    .map_err(|_| io::Error::other("child identity invalid"))?;
+                // SAFETY: read-only process-group observation of the waiting child.
+                if pid == 0 || unsafe { libc::getpgid(raw_pid) } != raw_pid {
+                    return Err(io::Error::other("child process group unavailable"));
+                }
+                if interrupted() {
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+                callback_ran = true;
+                admit(ProcessIdentity {
+                    boot_epoch,
+                    pid,
+                    start_time,
+                    pgid: pid,
+                })?;
+                if interrupted() {
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+                channel.write_all(&[1])
+            })();
+            drop(channel);
+            (callback_ran, res)
+        });
+
+        let spawned = command.spawn();
+        // Drop `command` immediately so the parent's copy of `child_gate`
+        // inside `pre_exec` closes on early spawn failure, waking `admit_thread`.
+        drop(command);
+
+        let (callback_ran, accepted) = match admit_thread.join() {
+            Ok(pair) => pair,
+            Err(payload) => {
+                if let Ok(mut child) = spawned {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                std::panic::resume_unwind(payload);
             }
-            if interrupted() {
-                return Err(io::Error::from_raw_os_error(libc::EINTR));
-            }
-            callback_ran = true;
-            admit(ProcessIdentity {
-                boot_epoch,
-                pid,
-                start_time,
-                pgid: pid,
-            })?;
-            if interrupted() {
-                return Err(io::Error::from_raw_os_error(libc::EINTR));
-            }
-            channel.write_all(&[1])
-        })();
-        drop(channel);
-        let spawned = spawn
-            .join()
-            .map_err(|_| SpawnFailure::Spawn(io::Error::other("spawn thread failed")))?;
+        };
+
         if let Err(error) = accepted {
+            if let Ok(mut child) = spawned {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(SpawnFailure::Admission(error));
+            }
             if callback_ran {
                 return Err(SpawnFailure::Admission(error));
             }
-            // A failed chdir/setsid occurs before the handshake writes its PID.
-            // EOF is a symptom; preserve the actual child-side spawn error.
-            // The inverse: the parent refused before the callback (identity,
-            // interrupt) and closed the gate, so the child's ECANCELED is
-            // only the symptom of that refusal (R3).
             return match spawned {
                 Err(child) if child.raw_os_error() == Some(libc::ECANCELED) => {
                     Err(SpawnFailure::Admission(error))
                 }
                 Err(error) => Err(SpawnFailure::Spawn(error)),
-                Ok(_) => Err(SpawnFailure::Admission(error)),
+                Ok(_) => unreachable!(),
             };
         }
         spawned.map_err(SpawnFailure::Spawn)
+    })
+}
+
+/// RAII guard installing `on_interrupt` for SIGINT/SIGTERM/SIGHUP if they are
+/// currently `SIG_DFL` (so `PR_SET_PDEATHSIG(SIGTERM)` triggers clean Grade A
+/// leaf teardown rather than immediate termination), restoring prior handlers
+/// on drop.
+#[cfg(target_os = "linux")]
+struct TempSigState {
+    refs: usize,
+    saved: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+#[cfg(target_os = "linux")]
+static TEMP_SIG_LOCK: std::sync::Mutex<TempSigState> = std::sync::Mutex::new(TempSigState {
+    refs: 0,
+    saved: Vec::new(),
+});
+
+#[cfg(target_os = "linux")]
+struct TempInterruptGuard;
+
+#[cfg(target_os = "linux")]
+impl TempInterruptGuard {
+    fn install() -> Self {
+        let mut guard = TEMP_SIG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.refs == 0 {
+            let mut installed_any = false;
+            let handler = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                // SAFETY: querying and installing an atomic-only signal handler.
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(sig, std::ptr::null(), &mut old) == 0
+                        && old.sa_sigaction == libc::SIG_DFL
+                    {
+                        let mut action: libc::sigaction = std::mem::zeroed();
+                        action.sa_sigaction = handler;
+                        libc::sigemptyset(&mut action.sa_mask);
+                        if libc::sigaction(sig, &action, std::ptr::null_mut()) == 0 {
+                            guard.saved.push((sig, old));
+                            installed_any = true;
+                        }
+                    }
+                }
+            }
+            if installed_any {
+                INTERRUPTED.store(false, Ordering::SeqCst);
+            }
+        }
+        guard.refs += 1;
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TempInterruptGuard {
+    fn drop(&mut self) {
+        let mut guard = TEMP_SIG_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.refs = guard.refs.saturating_sub(1);
+        if guard.refs == 0 {
+            for (sig, old) in guard.saved.drain(..) {
+                // SAFETY: restoring previously saved sigaction.
+                unsafe {
+                    libc::sigaction(sig, &old, std::ptr::null_mut());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn channel_peer_closed(fd: RawFd) -> bool {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLHUP | libc::POLLERR,
+        revents: 0,
+    };
+    // SAFETY: valid single pollfd on stack.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0
+}
+
+#[cfg(target_os = "linux")]
+fn wait_child_in_leaf(
+    leaf: &crate::cgroup::Leaf,
+    my_pid: u32,
+    pre_existing: &[u32],
+    channel_fd: RawFd,
+    deadline: Instant,
+    boot_epoch: crate::epoch::BootEpoch,
+) -> io::Result<ProcessIdentity> {
+    let mut poll_step = Duration::from_micros(100);
+    let max_step = Duration::from_millis(5);
+    loop {
+        let members = leaf.members()?;
+        for pid in members {
+            if pre_existing.contains(&pid) {
+                continue;
+            }
+            if let Some((ppid, pgid, start_time)) = ppid_and_pgrp_of(pid)
+                && ppid == my_pid
+            {
+                return Ok(ProcessIdentity {
+                    boot_epoch,
+                    pid,
+                    start_time,
+                    pgid,
+                });
+            }
+        }
+        if interrupted() {
+            return Err(io::Error::from_raw_os_error(libc::EINTR));
+        }
+        if channel_peer_closed(channel_fd) {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "child exited before appearing in leaf.members()",
+            ));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "timed out waiting for child pid in leaf.members()",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        std::thread::sleep(poll_step.min(remaining));
+        poll_step = (poll_step * 2).min(max_step);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct LeafAbortGuard<'a> {
+    leaf: &'a crate::cgroup::Leaf,
+    armed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LeafAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_admitted_in_leaf(
+    mut command: Command,
+    channel: UnixStream,
+    leaf: &crate::cgroup::Leaf,
+    pre_existing: &[u32],
+    join_timeout: Duration,
+    boot_epoch: crate::epoch::BootEpoch,
+    admit: Admission<'_>,
+) -> Result<(std::process::Child, ProcessIdentity), SpawnFailure> {
+    use std::io::Write;
+    let my_pid = std::process::id();
+    let deadline = Instant::now() + join_timeout;
+
+    std::thread::scope(|scope| {
+        let admit_thread = scope.spawn(move || -> (bool, bool, io::Result<ProcessIdentity>) {
+            let mut channel = channel;
+            let mut abort_guard = LeafAbortGuard { leaf, armed: true };
+            let mut callback_ran = false;
+            let mut callback_ok = false;
+
+            let res = (|| -> io::Result<ProcessIdentity> {
+                let identity = wait_child_in_leaf(
+                    leaf,
+                    my_pid,
+                    pre_existing,
+                    channel.as_raw_fd(),
+                    deadline,
+                    boot_epoch,
+                )?;
+                if interrupted() {
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+                callback_ran = true;
+                admit(identity)?;
+                callback_ok = true;
+                if interrupted() {
+                    return Err(io::Error::from_raw_os_error(libc::EINTR));
+                }
+                channel.write_all(&[1])?;
+                abort_guard.armed = false;
+                Ok(identity)
+            })();
+
+            // Close channel before LeafAbortGuard drops so unfrozen children
+            // exit cleanly on EOF, and frozen children are killed by leaf.kill().
+            drop(channel);
+            drop(abort_guard);
+            (callback_ran, callback_ok, res)
+        });
+
+        let spawned = command.spawn();
+        drop(command);
+
+        let (callback_ran, callback_ok, accepted) = match admit_thread.join() {
+            Ok(tuple) => tuple,
+            Err(payload) => {
+                if let Ok(mut child) = spawned {
+                    let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+                    let _ = child.wait();
+                }
+                std::panic::resume_unwind(payload);
+            }
+        };
+
+        match accepted {
+            Ok(identity) => match spawned {
+                Ok(child) => Ok((child, identity)),
+                Err(err) => {
+                    let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+                    Err(SpawnFailure::Spawn(err))
+                }
+            },
+            Err(error) => {
+                if let Ok(mut child) = spawned {
+                    let _ = leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+                    let _ = child.wait();
+                    return Err(SpawnFailure::Admission(error));
+                }
+                if callback_ran && !callback_ok {
+                    return Err(SpawnFailure::Admission(error));
+                }
+                match spawned {
+                    Err(child) if child.raw_os_error() == Some(libc::ECANCELED) => {
+                        Err(SpawnFailure::Admission(error))
+                    }
+                    Err(child) => Err(SpawnFailure::Spawn(child)),
+                    Ok(_) => unreachable!(),
+                }
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn reap_direct_child(pid: libc::pid_t, status: &mut Option<libc::c_int>) {
+    if status.is_some() {
+        return;
+    }
+    let mut raw: libc::c_int = 0;
+    loop {
+        // SAFETY: non-blocking waitpid on our own direct child pid.
+        let rc = unsafe { libc::waitpid(pid, &mut raw, libc::WNOHANG) };
+        if rc == pid {
+            *status = Some(raw);
+            return;
+        }
+        if rc < 0 && errno() == libc::EINTR {
+            continue;
+        }
+        return;
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_leaf_inner<F>(
+    mut command: Command,
+    limits: Limits,
+    opts: LeafAdmission<'_>,
+    mut confine_extra: F,
+    admit: Admission<'_>,
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    let boot_epoch = crate::epoch::current()?;
+    // Supervisor parent-death protection (CONTRACTS.md §4.5, M0 K2 #6):
+    // capture parent PID, install SIGTERM handler if SIG_DFL, set
+    // PR_SET_PDEATHSIG(SIGTERM), and re-verify getppid() immediately.
+    let initial_ppid = unsafe { libc::getppid() };
+    let _sig_guard = TempInterruptGuard::install();
+    // SAFETY: prctl(PR_SET_PDEATHSIG, SIGTERM) takes constant integers.
+    if unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::getppid() } != initial_ppid {
+        let _ = opts.leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+        let _ = opts.leaf.remove();
+        return Err(io::Error::from_raw_os_error(libc::EINTR));
+    }
+
+    let cgroup_block = if opts.confine && !crate::seam_disabled("landlock") {
+        Some(
+            crate::landlock::CgroupWriteBlock::prepare()
+                .map_err(|e| io::Error::other(e.to_string()))?,
+        )
+    } else {
+        None
+    };
+
+    let pre_existing = opts.leaf.members()?;
+    let leaf_for_child = opts.leaf.try_clone()?;
+
+    let (parent, child_gate) = UnixStream::pair()?;
+    let parent = above_stdio(parent)?;
+    let child_gate = above_stdio(child_gate)?;
+    let parent_fd = parent.as_raw_fd();
+    let mut sweep = FdSweep::new()?;
+    let parent_pid = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    let make_session = opts.stdio == StdioMode::Pipe;
+
+    match opts.stdio {
+        StdioMode::Inherit => {
+            command
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+        }
+        StdioMode::Pipe => {
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+        }
+    }
+
+    // SAFETY: Every operation inside `pre_exec` is async-signal-safe with zero
+    // heap allocation on the success path: optional setsid(), prctl(PDEATHSIG),
+    // getppid()/_exit(127), leaf.join_self() ("0" -> cgroup.procs), Landlock
+    // prctl+syscall, single-byte admission read, extra confinement, fd sweep.
+    unsafe {
+        command.pre_exec(move || {
+            if make_session && libc::setsid() < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(127);
+            }
+            leaf_for_child.join_self()?;
+            if let Some(block) = &cgroup_block {
+                block.apply_in_child()?;
+            }
+            child_wait_admit(child_gate.as_raw_fd(), parent_fd)?;
+            confine_extra()?;
+            sweep.inherit_only_standard_streams()
+        });
+    }
+
+    let (mut child, identity) = match spawn_admitted_in_leaf(
+        command,
+        parent,
+        opts.leaf,
+        &pre_existing,
+        opts.join_timeout,
+        boot_epoch,
+        admit,
+    ) {
+        Ok(pair) => pair,
+        Err(SpawnFailure::Admission(error)) => return Err(error),
+        Err(SpawnFailure::Spawn(error)) => {
+            let _ = opts.leaf.kill(Instant::now() + KILL_REAP_LIMIT);
+            let _ = opts.leaf.remove();
+            let Some(errno) = error.raw_os_error() else {
+                return Err(error);
+            };
+            return Ok(Outcome {
+                spawn_errno: Some(errno),
+                ..Outcome::default()
+            });
+        }
+    };
+
+    let started = Instant::now();
+    let pid = identity.pid;
+    let raw_pid = libc::pid_t::try_from(pid).unwrap_or(libc::pid_t::MAX);
+    let mut out = Stream::new(child.stdout.take().map(OwnedFd::from));
+    let mut err = Stream::new(child.stderr.take().map(OwnedFd::from));
+    for stream in [&out, &err] {
+        if let Some(fd) = &stream.fd {
+            set_nonblocking(fd.as_raw_fd())?;
+        }
+    }
+
+    let mut child_status: Option<libc::c_int> = None;
+    let mut timed_out = false;
+    let mut was_interrupted = false;
+    let mut interrupt_grace_deadline: Option<Instant> = None;
+
+    loop {
+        out.drain(limits.output_limit);
+        err.drain(limits.output_limit);
+        reap_direct_child(raw_pid, &mut child_status);
+        if child_status.is_some() {
+            break;
+        }
+        let now = Instant::now();
+        // Poll parent liveness (at least every 1s; 20ms loop catches within 20ms).
+        if unsafe { libc::getppid() } != initial_ppid {
+            was_interrupted = true;
+            break;
+        }
+        if interrupted() {
+            was_interrupted = true;
+            if opts.stdio == StdioMode::Inherit {
+                // CONTRACTS.md §4.5: in Inherit mode the terminal also signals
+                // the child; wait up to 2s before Grade A leaf cleanup.
+                let grace = Duration::from_secs(2).min(limits.grace);
+                let dl = *interrupt_grace_deadline.get_or_insert(now + grace);
+                if now >= dl {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if now.duration_since(started) >= limits.timeout {
+            timed_out = true;
+            break;
+        }
+        wait_readable(&[&out, &err], POLL_INTERVAL_MS);
+    }
+
+    // Grade A cleanup (CONTRACTS.md §4.3, M0 K2 #5): leaf.kill() -> leaf.remove()
+    // ONLY. Never send process-group signals or call kill_remaining_children().
+    let emptied = opts.leaf.kill(Instant::now() + KILL_REAP_LIMIT)?;
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
+    while child_status.is_none() && Instant::now() < reap_deadline {
+        reap_direct_child(raw_pid, &mut child_status);
+        if child_status.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = opts.leaf.remove()?;
+
+    out.drain(limits.output_limit);
+    err.drain(limits.output_limit);
+    drop(child);
+
+    let (exit_code, signal) = match child_status {
+        Some(status) if libc::WIFEXITED(status) => (Some(libc::WEXITSTATUS(status)), None),
+        Some(status) if libc::WIFSIGNALED(status) => (None, Some(libc::WTERMSIG(status))),
+        _ => (None, None),
+    };
+    Ok(Outcome {
+        pid: Some(pid),
+        pgid: Some(identity.pgid),
+        start_time: Some(identity.start_time),
+        exit_code,
+        signal,
+        timed_out,
+        output_truncated: out.truncated || err.truncated,
+        spawn_errno: None,
+        unreaped: !emptied,
+        escaped: false,
+        interrupted: was_interrupted,
+        quiescent: emptied && child_status.is_some(),
+        stdout: out.kept,
+        stderr: err.kept,
     })
 }
 
