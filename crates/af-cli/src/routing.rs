@@ -84,20 +84,25 @@ pub(crate) fn split(ident: &str) -> Option<(&str, u64)> {
 pub(crate) struct Refused {
     pub(crate) code: &'static str,
     pub(crate) message: String,
+    /// Extra machine-readable report keys (`team_pin`); empty for the rest.
+    pub(crate) extra: Map<String, Value>,
 }
 
 fn refused(code: &'static str, message: impl Into<String>) -> Refused {
     Refused {
         code,
         message: message.into(),
+        extra: Map::new(),
     }
 }
 
-/// Read and check `route.json` against the routing table (`ids`): the
+/// Read and check a route record against the routing table (`ids`): the
 /// closed shape (`route_invalid`) and V19 (a) (`route_not_in_table`).
-/// Returns the `route.recorded` payload (the file's object, key for key).
+/// `label` names where it came from in messages (`--route <file>`,
+/// `--flow/--reason`). Returns the `route.recorded` payload (the record's
+/// object, key for key).
 pub(crate) fn read(label: &str, bytes: &[u8], ids: &[String]) -> Result<Value, Refused> {
-    let invalid = |why: String| refused("route_invalid", format!("--route {label}: {why}"));
+    let invalid = |why: String| refused("route_invalid", format!("{label}: {why}"));
     let doc = yaml::load_json(bytes, label, 0)
         .map_err(|e| invalid(format!("not a JSON object ({e})")))?
         .to_json();
@@ -165,7 +170,7 @@ pub(crate) fn read(label: &str, bytes: &[u8], ids: &[String]) -> Result<Value, R
         return Err(refused(
             "route_not_in_table",
             format!(
-                "--route {label}: choice {choice:?} is not in the kit routing table ({table}); the router picks kit graphs only (V19)"
+                "{label}: choice {choice:?} is not in the kit routing table ({table}); the router picks kit graphs only (V19)"
             ),
         ));
     }
@@ -173,7 +178,7 @@ pub(crate) fn read(label: &str, bytes: &[u8], ids: &[String]) -> Result<Value, R
         return Err(refused(
             "route_not_in_table",
             format!(
-                "--route {label}: considered lists {id:?}, which is not in the kit routing table ({table})"
+                "{label}: considered lists {id:?}, which is not in the kit routing table ({table})"
             ),
         ));
     }
@@ -189,6 +194,7 @@ pub(crate) fn bind(
     explicit: Option<&str>,
     resolved: &str,
     team_pin: Option<&Value>,
+    ids: &[String],
 ) -> Result<(), Refused> {
     let choice = route["choice"].as_str().unwrap_or("");
     if explicit.is_none() {
@@ -205,12 +211,14 @@ pub(crate) fn bind(
     if let Some(pin) = team_pin {
         let pinned = pin_label(pin);
         if pinned != choice {
-            return Err(refused(
+            let mut r = refused(
                 "route_conflicts_team_pin",
                 format!(
                     "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins; the route chose {choice}"
                 ),
-            ));
+            );
+            r.extra.insert("team_pin".into(), team_pin_value(pin, ids));
+            return Err(r);
         }
     }
     Ok(())
@@ -230,6 +238,57 @@ pub(crate) fn pin_label(pin: &Value) -> String {
             pin.get("path").and_then(Value::as_str).unwrap_or("?")
         ),
     }
+}
+
+/// The `team_pin` key of a team-pin refusal: the pin's label and whether an
+/// agent can route to it (the label is an id of the routing table `ids`; a
+/// path-pinned graph never is).
+pub(crate) fn team_pin_value(pin: &Value, ids: &[String]) -> Value {
+    let label = pin_label(pin);
+    let routable = ids.contains(&label);
+    json!({"label": label, "routable": routable})
+}
+
+/// How the routing table says `id` ends (`pr` or `report`); `None` when the
+/// id is not in the table.
+pub(crate) fn ends_in(id: &str) -> Option<String> {
+    let bytes = table_bytes()?;
+    let doc = yaml::load(bytes, &format!("kit:{TABLE}"), 0)
+        .ok()?
+        .to_json();
+    doc["entries"]
+        .as_array()?
+        .iter()
+        .find(|e| e["id"].as_str() == Some(id))
+        .and_then(|e| e["ends_in"].as_str().map(str::to_owned))
+}
+
+/// `composition list --routing --brief`: one line per table entry,
+/// `<id>\t<ends_in>\t<use_when>`, in table order.
+pub(crate) fn brief() -> Result<String, String> {
+    table_ids()?;
+    let bytes = table_bytes().ok_or_else(|| format!("{TABLE} is not embedded"))?;
+    let doc = yaml::load(bytes, &format!("kit:{TABLE}"), 0)
+        .map_err(|e| e.to_string())?
+        .to_json();
+    let mut out = String::new();
+    for entry in doc["entries"].as_array().into_iter().flatten() {
+        let field = |key: &str| {
+            entry[key]
+                .as_str()
+                .unwrap_or("")
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        out.push_str(&format!(
+            "{}\t{}\t{}\n",
+            field("id"),
+            field("ends_in"),
+            field("use_when")
+        ));
+    }
+    Ok(out)
 }
 
 /// A route given without `--composition`: the choice never stands in for it.
@@ -330,9 +389,13 @@ mod tests {
     fn a_route_file_is_closed_and_names_table_ids_only() {
         let ids = ids();
         let ok = br#"{"schema": 1, "choice": "bugfix@1", "considered": ["bugfix@1"], "reason": "r", "supersedes": null}"#;
-        let route = read("r.json", ok, &ids).unwrap();
+        let route = read("--route r.json", ok, &ids).unwrap();
         assert_eq!(payload(&route)["choice"], json!("bugfix@1"));
-        let bad = |text: &str| read("r.json", text.as_bytes(), &ids).unwrap_err().code;
+        let bad = |text: &str| {
+            read("--route r.json", text.as_bytes(), &ids)
+                .unwrap_err()
+                .code
+        };
         assert_eq!(bad("[]"), "route_invalid");
         assert_eq!(
             bad(
@@ -364,32 +427,76 @@ mod tests {
     #[test]
     fn the_choice_is_the_composition_and_the_team_pin_wins() {
         let route = json!({"choice": "bugfix@1"});
-        assert!(bind(&route, Some("bugfix@1"), "bugfix@1", None).is_ok());
+        assert!(bind(&route, Some("bugfix@1"), "bugfix@1", None, &ids()).is_ok());
         assert_eq!(
-            bind(&route, None, "bugfix@1", None).unwrap_err().code,
+            bind(&route, None, "bugfix@1", None, &ids())
+                .unwrap_err()
+                .code,
             "route_choice_mismatch"
         );
         assert_eq!(
-            bind(&route, Some("core-stage1@1"), "core-stage1@1", None)
+            bind(&route, Some("core-stage1@1"), "core-stage1@1", None, &ids())
                 .unwrap_err()
                 .code,
             "route_choice_mismatch"
         );
         let pin = json!({"id": "core-stage1", "version": 1});
         assert_eq!(
-            bind(&route, Some("bugfix@1"), "bugfix@1", Some(&pin))
+            bind(&route, Some("bugfix@1"), "bugfix@1", Some(&pin), &ids())
                 .unwrap_err()
                 .code,
             "route_conflicts_team_pin"
         );
         let same = json!({"id": "bugfix", "version": 1});
-        assert!(bind(&route, Some("bugfix@1"), "bugfix@1", Some(&same)).is_ok());
+        assert!(bind(&route, Some("bugfix@1"), "bugfix@1", Some(&same), &ids()).is_ok());
         let custom = json!({"path": ".agent-flow/compositions/x.yaml", "blob_digest": "d"});
         assert_eq!(
-            bind(&route, Some("bugfix@1"), "bugfix@1", Some(&custom))
+            bind(&route, Some("bugfix@1"), "bugfix@1", Some(&custom), &ids())
                 .unwrap_err()
                 .code,
             "route_conflicts_team_pin"
         );
+    }
+
+    #[test]
+    fn the_team_pin_value_says_whether_the_pin_is_routable() {
+        let ids = ids();
+        let kit = json!({"id": "core-stage1", "version": 1});
+        assert_eq!(
+            team_pin_value(&kit, &ids),
+            json!({"label": "core-stage1@1", "routable": true})
+        );
+        // A kit graph outside the routing table, and a version the table lacks, cannot be routed to.
+        let opt_in = json!({"id": "parallel", "version": 1});
+        assert_eq!(
+            team_pin_value(&opt_in, &ids),
+            json!({"label": "parallel@1", "routable": false})
+        );
+        let v2 = json!({"id": "bugfix", "version": 2});
+        assert_eq!(team_pin_value(&v2, &ids)["routable"], json!(false));
+        let custom = json!({"path": ".agent-flow/compositions/x.yaml", "blob_digest": "d"});
+        assert_eq!(
+            team_pin_value(&custom, &ids),
+            json!({"label": "the graph at .agent-flow/compositions/x.yaml", "routable": false})
+        );
+        // The refusal of `bind` carries the same value.
+        let route = json!({"choice": "bugfix@1"});
+        let refused = bind(&route, Some("bugfix@1"), "bugfix@1", Some(&kit), &ids).unwrap_err();
+        assert_eq!(refused.extra["team_pin"], team_pin_value(&kit, &ids));
+    }
+
+    #[test]
+    fn the_brief_table_has_one_tab_separated_line_per_entry() {
+        let brief = brief().unwrap();
+        let ids = ids();
+        let lines: Vec<&str> = brief.lines().collect();
+        assert_eq!(lines.len(), ids.len());
+        for (line, id) in lines.iter().zip(&ids) {
+            let cols: Vec<&str> = line.split('\t').collect();
+            assert_eq!(cols.len(), 3, "{line}");
+            assert_eq!(cols[0], id);
+            assert!(matches!(cols[1], "pr" | "report") && !cols[2].is_empty());
+        }
+        assert!(brief.ends_with('\n'));
     }
 }

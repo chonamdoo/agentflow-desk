@@ -32,6 +32,10 @@ pub struct Measured {
     pub snapshot: Snapshot,
     pub report_digest: String,
     pub status_paths: Vec<String>,
+    /// Porcelain entries that are not exempt, counted on the raw bytes, and
+    /// whether any such path is not UTF-8 (`status_paths` is lossy).
+    pub status_raw_entries: usize,
+    pub status_non_utf8: bool,
 }
 
 /// Capture the leader; `Err(detail)` when the status axis is unmeasured.
@@ -50,6 +54,8 @@ pub fn measure(leader: &Path, common: &Path, ctl: &Ctl) -> Result<Measured, Stri
         .map(|m| m.keys().cloned().collect())
         .unwrap_or_default();
     Ok(Measured {
+        status_raw_entries: snapshot.raw_status.entries,
+        status_non_utf8: snapshot.raw_status.non_utf8,
         snapshot,
         report_digest,
         status_paths,
@@ -98,6 +104,7 @@ pub fn accepted(common: &Path, records: &[Record]) -> Option<Snapshot> {
         security: observed.security_digest.clone(),
         surface: Default::default(),
         failure: None,
+        raw_status: Default::default(),
     })
 }
 

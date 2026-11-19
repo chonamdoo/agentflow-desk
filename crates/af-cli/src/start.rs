@@ -40,7 +40,8 @@ use crate::principal::{self, Principal};
 use crate::store::RunDir;
 use crate::{VERSION, claim, decl, project, stack};
 
-pub const USAGE: &str = "usage: af start --composition <id>[@<version>] [--route <file>] [--spec <file>] \
+pub const USAGE: &str = "usage: af start (--composition <id>[@<version>] [--route <file>] | \
+                         --flow <id>@<version> --reason <text>) [--spec <file>] \
                          [--profile <id>[:<root>]] [--model <role>=<name>]… [--allow-dirty] \
                          [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed]";
 
@@ -57,6 +58,12 @@ pub struct Options {
     /// Proposal work-type-router §3.1: the agent's `route.json` (its choice
     /// of `--composition`, recorded as advice only).
     route: Option<String>,
+    /// Auto-assembly (proposal auto-assemble §3): `--flow <id>@<v> --reason
+    /// <text>` is `--composition <flow>` with an in-memory route record
+    /// `{schema 1, choice: flow, considered: [], reason, supersedes: null}`.
+    /// `composition` then holds the flow.
+    flow: Option<String>,
+    reason: Option<String>,
     spec: Option<String>,
     profile: Option<String>,
     models: Vec<String>,
@@ -82,6 +89,8 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--managed" if !o.managed => o.managed = true,
             "--composition" if o.composition.is_none() => o.composition = Some(value(arg)?),
             "--route" if o.route.is_none() => o.route = Some(value(arg)?),
+            "--flow" if o.flow.is_none() => o.flow = Some(value(arg)?),
+            "--reason" if o.reason.is_none() => o.reason = Some(value(arg)?),
             "--spec" if o.spec.is_none() => o.spec = Some(value(arg)?),
             "--profile" if o.profile.is_none() => o.profile = Some(value(arg)?),
             "--model" => o.models.push(value(arg)?),
@@ -98,6 +107,15 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--harness" if !o.harness && !o.no_approval => o.harness = true,
             other => return Err(format!("unexpected argument {other:?}")),
         }
+    }
+    if o.flow.is_some() || o.reason.is_some() {
+        if o.flow.is_none() || o.reason.is_none() {
+            return Err("--flow and --reason are given together".to_owned());
+        }
+        if o.composition.is_some() || o.route.is_some() {
+            return Err("--flow with --reason replaces --composition and --route".to_owned());
+        }
+        o.composition = o.flow.clone();
     }
     Ok(o)
 }
@@ -167,7 +185,9 @@ fn decl_refusal(e: DeclError) -> Refusal {
 }
 
 fn route_refusal(r: crate::routing::Refused) -> Refusal {
-    refuse(r.code, r.message)
+    let mut refusal = refuse(r.code, r.message);
+    refusal.extra = r.extra;
+    refusal
 }
 
 /// `--route <file>` (proposal work-type-router §3.1·§3.4): the file read once
@@ -188,7 +208,301 @@ fn read_route(ctx: &Ctx, path: &str) -> R<Value> {
         return Err(invalid(format!("larger than {MAX} bytes")));
     }
     let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
-    crate::routing::read(path, &bytes, &ids).map_err(route_refusal)
+    crate::routing::read(&format!("--route {path}"), &bytes, &ids).map_err(route_refusal)
+}
+
+/// `--flow <id>@<v> --reason <text>`: the route record `start` builds itself,
+/// checked by the same path as a `--route` file (closed shape, 512-byte
+/// reason, routing table, secret check at append).
+fn flow_route(flow: &str, reason: &str) -> R<Value> {
+    let doc = json!({
+        "schema": 1,
+        "choice": flow,
+        "considered": [],
+        "reason": reason,
+        "supersedes": null,
+    });
+    let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+    crate::routing::read("--flow/--reason", doc.to_string().as_bytes(), &ids).map_err(route_refusal)
+}
+
+/// The C0 spec path: the one file a start may exempt from its dirty check.
+const C0_SPEC: &str = ".agent-flow/spec.md";
+/// The most bytes of an exempt spec the start reads (a larger one is not
+/// exempt: `dirty_leader`). The snapshot hashes any size by streaming.
+const SPEC_EXEMPT_MAX: u64 = 1024 * 1024;
+
+/// This start as a command (argv words), rebuilt from the parsed options
+/// (never from the raw words, which cannot tell a flag from a value that looks
+/// like one): `af start --flow <flow> --reason <r>` — or `--composition <c>
+/// [--route <r>]` when the start did not use `--flow` — and then every other
+/// option given, in a fixed order. `flow` replaces the `--flow` value (a string,
+/// or the `{"answer_of": key}` object an agent fills). `None` when the start
+/// has neither flow nor composition, or when any string word is secret-shaped:
+/// the refusal is printed before the genesis secret check, so it must not echo
+/// a credential.
+fn start_command(opts: &Options, flow: Option<Value>) -> Option<Vec<Value>> {
+    let mut words: Vec<Value> = vec![json!("af"), json!("start")];
+    match (&opts.flow, &opts.reason, &opts.composition) {
+        (Some(own), Some(reason), _) => {
+            words.extend([
+                json!("--flow"),
+                flow.unwrap_or_else(|| json!(own)),
+                json!("--reason"),
+                json!(reason),
+            ]);
+        }
+        (None, _, Some(composition)) => {
+            words.extend([json!("--composition"), json!(composition)]);
+            if let Some(route) = &opts.route {
+                words.extend([json!("--route"), json!(route)]);
+            }
+        }
+        _ => return None,
+    }
+    let mut pair = |flag: &str, value: &str| words.extend([json!(flag), json!(value)]);
+    if let Some(spec) = &opts.spec {
+        pair("--spec", spec);
+    }
+    if let Some(profile) = &opts.profile {
+        pair("--profile", profile);
+    }
+    for model in &opts.models {
+        pair("--model", model);
+    }
+    if let Some(budget) = opts.budget {
+        pair("--budget", &budget.to_string());
+    }
+    for (on, flag) in [
+        (opts.allow_dirty, "--allow-dirty"),
+        (opts.reuse, "--reuse-existing-worktree"),
+        (opts.no_approval, "--no-approval"),
+        (opts.harness, "--harness"),
+        (opts.managed, "--managed"),
+    ] {
+        if on {
+            words.push(json!(flag));
+        }
+    }
+    words
+        .iter()
+        .filter_map(Value::as_str)
+        .all(|w| af_core::secret::secret_shaped(w).is_none())
+        .then_some(words)
+}
+
+/// A team-pin refusal's guidance (proposal auto-assemble §3.6 D6, §3.7): when
+/// the start used `--flow` and the pin is a routing-table id, between two code
+/// flows (`ends_in: pr` both) the `retry` argv is the same start with the pin;
+/// when the result kind changes (report ↔ code, outside property P) it is an
+/// `ask` whose only choice is the pin or `stop` (recommended) and whose `then`
+/// is the one command that starts the pin's flow — the original start is not
+/// part of it.
+fn pin_guidance(r: &mut Refusal, opts: &Options) {
+    if opts.flow.is_none() {
+        return;
+    }
+    let Some(label) = r
+        .extra
+        .get("team_pin")
+        .filter(|p| p["routable"] == json!(true))
+        .and_then(|p| p["label"].as_str())
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let flow = opts.flow.as_deref().unwrap_or("");
+    let (Some(want), Some(pinned)) = (
+        crate::routing::ends_in(flow),
+        crate::routing::ends_in(&label),
+    ) else {
+        return;
+    };
+    if want == "pr" && pinned == "pr" {
+        if let Some(argv) = start_command(opts, Some(json!(label))) {
+            r.extra.insert("retry".into(), json!(argv));
+        }
+    } else if let Some(command) = start_command(opts, Some(json!({"answer_of": "c1"}))) {
+        r.extra.insert(
+            "ask".into(),
+            json!({
+                "question": format!(
+                    "The team pins {label} (ends in a {pinned}) and the team pin wins, but this request chose {flow} (ends in a {want}). Start the team's flow instead?"
+                ),
+                "choices": [{"key": "c1", "label": "flow", "options": [label, "stop"], "recommended": "stop"}],
+                "then": [command],
+            }),
+        );
+    }
+}
+
+/// The ambiguous-stacks `ask` built by `select` carries the confirmation only;
+/// the start it unblocks belongs after it in `then` (rebuilt from the parsed
+/// options), so an agent runs the list once and never re-issues the start. A
+/// start that cannot be rebuilt safely (secret-shaped word) drops the `ask`.
+fn finish_stack_ask(r: &mut Refusal, opts: &Options) {
+    if r.code != "ambiguous_stacks" {
+        return;
+    }
+    let Some(then) = r
+        .extra
+        .get_mut("ask")
+        .and_then(|a| a.get_mut("then"))
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    match start_command(opts, None) {
+        Some(command) => then.push(json!(command)),
+        None => {
+            r.extra.remove("ask");
+        }
+    }
+}
+
+/// Every string of a JSON value, for the secret check of a report.
+pub(crate) fn any_secret(value: &Value) -> bool {
+    match value {
+        Value::String(s) => af_core::secret::secret_shaped(s).is_some(),
+        Value::Array(items) => items.iter().any(any_secret),
+        Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| af_core::secret::secret_shaped(k).is_some() || any_secret(v)),
+        _ => false,
+    }
+}
+
+/// The refusals that carry guidance or detection detail (`ambiguous_stacks`,
+/// the two team-pin conflicts) hold strings that came from the project (root
+/// names, a team pin, a `--composition`). When any string of the report —
+/// message included — is secret-shaped, the guidance, the candidates and the
+/// options are dropped and the message says so; code, rc and residue stay.
+fn scrub_report(r: &mut Refusal) {
+    scrub_report_for(r, "start");
+}
+
+/// The line that closes a withheld message: it names the way out, no value.
+pub(crate) fn withheld_message(short: &str, again: &str) -> String {
+    format!(
+        "{short}; a value in the report is secret-shaped, so its details are withheld — nothing was written\nfix the secret-shaped value in the repository or declaration and {again} again"
+    )
+}
+
+/// [`scrub_report`] for a verb that says `again` (`start`, `confirm`).
+pub(crate) fn scrub_report_for(r: &mut Refusal, again: &str) {
+    let short = match r.code {
+        "ambiguous_stacks" => "stack detection is ambiguous",
+        "route_conflicts_team_pin" | "composition_conflicts_team_pin" => {
+            "the team pin conflicts with the requested flow"
+        }
+        _ => return,
+    };
+    let extra = Value::Object(r.extra.clone());
+    if af_core::secret::secret_shaped(&r.message).is_none() && !any_secret(&extra) {
+        return;
+    }
+    for key in ["ask", "retry", "select_options", "candidates"] {
+        r.extra.remove(key);
+    }
+    if r.extra.get("team_pin").is_some_and(any_secret) {
+        r.extra.remove("team_pin");
+    }
+    r.message = withheld_message(short, again);
+}
+
+/// `path` with `.` and `..` resolved by the words alone: no filesystem
+/// access, no symlink followed. `None` when `..` leaves the root.
+fn lexical(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        match part {
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {
+                out.push(part.as_os_str());
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            std::path::Component::Normal(name) => out.push(name),
+        }
+    }
+    Some(out)
+}
+
+/// D8 (proposal auto-assemble §3.7): the dirty check exempts the leader's
+/// dirt iff it is exactly one raw `git status` entry (UTF-8, counted on the
+/// bytes before paths turn lossy), the one status path is the fixed C0 spec
+/// path, and `--spec` resolves to that path by words alone (cwd-relative,
+/// `.`/`..` handled, no canonicalisation).
+fn spec_dirty_exemption(
+    leader: &Path,
+    cwd: &Path,
+    spec: Option<&str>,
+    paths: &[String],
+    raw_entries: usize,
+    non_utf8: bool,
+) -> bool {
+    let ([only], Some(spec), 1, false) = (paths, spec, raw_entries, non_utf8) else {
+        return false;
+    };
+    let (Some(full), Some(leader)) = (lexical(&cwd.join(spec)), lexical(leader)) else {
+        return false;
+    };
+    only == C0_SPEC && full.strip_prefix(&leader).ok() == Some(Path::new(C0_SPEC))
+}
+
+/// The bytes of `<leader>/<rel>`, opened once: the leader directory with
+/// `O_NOFOLLOW|O_DIRECTORY`, each directory component with `openat` and the
+/// same flags, the file with `O_NOFOLLOW`, and `fstat` must say regular file.
+/// No path is resolved twice, so a swap of a component for a symlink after
+/// the snapshot cannot send the read elsewhere.
+fn read_nofollow(leader: &Path, rel: &str, max: u64) -> std::io::Result<Vec<u8>> {
+    use rustix::fs::{FileType, Mode, OFlags, fstat, open, openat};
+    let io = std::io::Error::from;
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = open(leader, dir_flags, Mode::empty()).map_err(io)?;
+    let parts: Vec<&str> = rel.split('/').collect();
+    let Some((file, dirs)) = parts.split_last() else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    for part in dirs {
+        dir = openat(&dir, *part, dir_flags, Mode::empty()).map_err(io)?;
+    }
+    let fd = openat(
+        &dir,
+        *file,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io)?;
+    let stat = fstat(&fd).map_err(io)?;
+    if !FileType::from_raw_mode(stat.st_mode).is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    if u64::try_from(stat.st_size).is_ok_and(|size| size > max) {
+        return Err(std::io::Error::other("larger than the exempt spec limit"));
+    }
+    let mut bytes = Vec::new();
+    fs::File::from(fd).take(max + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max {
+        return Err(std::io::Error::other("larger than the exempt spec limit"));
+    }
+    Ok(bytes)
+}
+
+/// The exempt spec's bytes, read once with [`read_nofollow`], and required to
+/// hash to the digest the same snapshot recorded for the path
+/// (`<xy>:<sha256>`): a mismatch means the file changed after the snapshot.
+fn read_exempt_spec(leader: &Path, status_value: Option<&str>) -> Result<Vec<u8>, &'static str> {
+    let bytes = read_nofollow(leader, C0_SPEC, SPEC_EXEMPT_MAX).map_err(|_| "unreadable")?;
+    let expected = status_value.and_then(|v| v.split_once(':')).map(|(_, h)| h);
+    if expected == Some(af_core::ledger::sha256_hex(&bytes).as_str()) {
+        Ok(bytes)
+    } else {
+        Err("changed")
+    }
 }
 
 fn git_refusal(e: gitctl::Failure) -> Refusal {
@@ -842,6 +1156,77 @@ fn select(profile: Option<&str>, decls: &Decls, report: &Report) -> R<Selection>
         );
         r.extra
             .insert("candidates".into(), candidates_value(report));
+        // Proposal auto-assemble §3.4 K2·§3.6 B3: `select_options` is what
+        // `af stack confirm --from-detect --select` takes, one per ambiguous
+        // candidate. `ask` is one choice per ambiguous root (recommended: the
+        // most signals within that root, ties → first); `then` selects every
+        // confirmed (exact) candidate too, because `confirm` replaces the
+        // staged selection with the set it is given.
+        let ambiguous: Vec<_> = report
+            .candidates
+            .iter()
+            .filter(|c| c.confidence == Confidence::Ambiguous && c.profile.is_some())
+            .collect();
+        let option = |c: &&af_core::detect::Candidate| {
+            format!("{}:{}", c.profile.as_deref().unwrap_or(""), c.root)
+        };
+        let options: Vec<String> = ambiguous.iter().map(option).collect();
+        if !options.is_empty() {
+            r.extra.insert("select_options".into(), json!(options));
+            let mut roots: Vec<&str> = Vec::new();
+            for c in &ambiguous {
+                if !roots.contains(&c.root.as_str()) {
+                    roots.push(&c.root);
+                }
+            }
+            let mut confirm: Vec<Value> =
+                ["af", "stack", "confirm", "--from-detect", "--each-root"]
+                    .iter()
+                    .map(|w| json!(w))
+                    .collect();
+            for c in &report.candidates {
+                if c.confidence == Confidence::Exact && c.profile.is_some() {
+                    confirm.push(json!("--select"));
+                    confirm.push(json!(option(&c)));
+                }
+            }
+            let mut choices = Vec::new();
+            for (i, root) in roots.iter().enumerate() {
+                let own: Vec<_> = ambiguous.iter().filter(|c| c.root == *root).collect();
+                let mut best = 0;
+                for (k, c) in own.iter().enumerate() {
+                    if c.signals.len() > own[best].signals.len() {
+                        best = k;
+                    }
+                }
+                let key = format!("c{}", i + 1);
+                choices.push(json!({
+                    "key": key,
+                    "label": root,
+                    "options": own.iter().map(|c| option(c)).collect::<Vec<_>>(),
+                    "recommended": option(own[best]),
+                }));
+                confirm.push(json!("--select"));
+                confirm.push(json!({"answer_of": key}));
+            }
+            if confirm
+                .iter()
+                .filter_map(Value::as_str)
+                .all(|w| af_core::secret::secret_shaped(w).is_none())
+            {
+                r.extra.insert(
+                    "ask".into(),
+                    json!({
+                        "question": format!(
+                            "Which stack does each of these project roots use? ({})",
+                            roots.join(", ")
+                        ),
+                        "choices": choices,
+                        "then": [confirm],
+                    }),
+                );
+            }
+        }
         return Err(r);
     }
     let exact: Vec<Chosen> = report
@@ -2961,9 +3346,10 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     // before the composition resolves (the routing table, V19 (a)), then
     // bound to it (choice = --composition, the team pin wins, supersedes an
     // aborted run). It changes only `selected_by` and adds `route.recorded`.
-    let route = match &opts.route {
-        None => None,
-        Some(path) => Some(read_route(ctx, path)?),
+    let route = match (&opts.route, &opts.flow, &opts.reason) {
+        (Some(path), _, _) => Some(read_route(ctx, path)?),
+        (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
+        _ => None,
     };
     if let Some(route) = &route
         && opts.composition.is_none()
@@ -2988,13 +3374,17 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
                  .agent-flow/team.yaml to start a kit graph)"
                     .to_owned()
             };
-            return Err(refuse(
+            let mut r = refuse(
                 "composition_conflicts_team_pin",
                 format!(
                     "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins; \
                      --composition asked for {resolved}{hint} — nothing was written"
                 ),
-            ));
+            );
+            let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+            r.extra
+                .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
+            return Err(r);
         }
     }
     // A fan-out branch is a managed worker only (proposal parallel-fanout §8):
@@ -3010,13 +3400,19 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     }
     if let Some(route) = &route {
         let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
+        let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
         crate::routing::bind(
             route,
             opts.composition.as_deref(),
             &format!("{}@{}", comp.id, comp.version),
             team_pin,
+            &ids,
         )
-        .map_err(route_refusal)?;
+        .map_err(|r| {
+            let mut refusal = route_refusal(r);
+            pin_guidance(&mut refusal, opts);
+            refusal
+        })?;
         crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
             .map_err(route_refusal)?;
         comp.selected_by = "agent";
@@ -3128,14 +3524,47 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
             format!("the leader could not be observed: {e}"),
         )
     })?;
+    // D8 (proposal auto-assemble §3.7): the one dirty path may be the fixed
+    // C0 spec; judged on this snapshot, and its bytes are read once, here.
+    let mut exempt_spec: Option<Vec<u8>> = None;
     if !measured.status_paths.is_empty() && !opts.allow_dirty {
-        return Err(refuse(
-            "dirty_leader",
-            format!(
-                "the leader has uncommitted changes ({}); commit or stash them, or pass --allow-dirty",
-                measured.status_paths.join(", ")
-            ),
-        ));
+        let dirty = || {
+            refuse(
+                "dirty_leader",
+                format!(
+                    "the leader has uncommitted changes ({}); commit or stash them, or pass --allow-dirty",
+                    measured.status_paths.join(", ")
+                ),
+            )
+        };
+        if !spec_dirty_exemption(
+            &ctx.leader,
+            &ctx.cwd,
+            opts.spec.as_deref(),
+            &measured.status_paths,
+            measured.status_raw_entries,
+            measured.status_non_utf8,
+        ) {
+            return Err(dirty());
+        }
+        let value = measured
+            .snapshot
+            .status
+            .as_ref()
+            .and_then(|m| m.get(C0_SPEC))
+            .map(String::as_str);
+        match read_exempt_spec(&ctx.leader, value) {
+            Ok(bytes) => exempt_spec = Some(bytes),
+            Err("changed") => {
+                return Err(refuse(
+                    "dirty_leader",
+                    format!(
+                        "the spec {C0_SPEC} changed while start ran; start again — nothing was created"
+                    ),
+                ));
+            }
+            Err(_) => return Err(dirty()),
+        }
     }
 
     // Stacks: detection (a proposal), then the selection order (shared with
@@ -3156,7 +3585,11 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         opts.profile.as_deref(),
         &decls,
         previous.as_ref(),
-    )?;
+    )
+    .map_err(|mut r| {
+        finish_stack_ask(&mut r, opts);
+        r
+    })?;
     let first = pinned.first().ok_or_else(no_stacks)?;
 
     // Base and target (#159; #208 on reuse).
@@ -3274,9 +3707,17 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     let spec = match &opts.spec {
         None => None,
         Some(path) => {
-            let path = ctx.cwd.join(path);
-            let bytes = fs::read(&path)
-                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+            // An exempted spec is the bytes read once at the dirty check (the
+            // path was never resolved a second time).
+            let (path, bytes) = match exempt_spec.take() {
+                Some(bytes) => (ctx.leader.join(C0_SPEC), bytes),
+                None => {
+                    let path = ctx.cwd.join(path);
+                    let bytes = fs::read(&path)
+                        .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+                    (path, bytes)
+                }
+            };
             let text = String::from_utf8(bytes.clone())
                 .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
             let doc = parse_spec_doc(&text)
@@ -4381,7 +4822,8 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     })();
     match outcome {
         Ok(out) => Ok(out),
-        Err(r) => {
+        Err(mut r) => {
+            scrub_report(&mut r);
             let mut body = Map::new();
             body.insert("refused".into(), json!(r.code));
             body.insert("message".into(), json!(r.message));
@@ -4422,6 +4864,415 @@ mod tests {
         }
         // No skills attached: no measured gap, the plain floor decides.
         assert!(hook_warning("plan", &floor(9508), 0).is_none());
+    }
+
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| (*w).to_owned()).collect()
+    }
+
+    #[test]
+    fn flow_replaces_composition_and_route_and_needs_a_reason() {
+        let ok = parse(&args(&["--flow", "bugfix@1", "--reason", "why"])).unwrap();
+        assert_eq!(ok.composition.as_deref(), Some("bugfix@1"));
+        assert!(ok.route.is_none());
+        for bad in [
+            &["--flow", "bugfix@1"][..],
+            &["--reason", "why"],
+            &[
+                "--flow",
+                "bugfix@1",
+                "--reason",
+                "w",
+                "--composition",
+                "bugfix@1",
+            ],
+            &["--flow", "bugfix@1", "--reason", "w", "--route", "r.json"],
+        ] {
+            assert!(parse(&args(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    fn pinned(label: &str, routable: bool) -> Refusal {
+        let mut r = refuse("route_conflicts_team_pin", "m");
+        r.extra.insert(
+            "team_pin".into(),
+            json!({"label": label, "routable": routable}),
+        );
+        r
+    }
+
+    #[test]
+    fn the_retry_is_rebuilt_from_the_parsed_options() {
+        let opts = parse(&args(&[
+            "--no-approval",
+            "--flow",
+            "bugfix@1",
+            "--reason",
+            "--flow",
+            "--budget",
+            "3",
+            "--model",
+            "worker=codex:a",
+            "--model",
+            "reviewer=claude:b",
+            "--spec",
+            "my spec.md",
+            "--profile",
+            "python:web",
+            "--managed",
+        ]))
+        .unwrap();
+        let want = json!([
+            "af",
+            "start",
+            "--flow",
+            "core-stage1@1",
+            "--reason",
+            "--flow",
+            "--spec",
+            "my spec.md",
+            "--profile",
+            "python:web",
+            "--model",
+            "worker=codex:a",
+            "--model",
+            "reviewer=claude:b",
+            "--budget",
+            "3",
+            "--no-approval",
+            "--managed"
+        ]);
+        assert_eq!(
+            json!(start_command(&opts, Some(json!("core-stage1@1"))).unwrap()),
+            want
+        );
+        // A --composition start is rebuilt as itself (the stack ask's second command).
+        let plain = parse(&args(&[
+            "--composition",
+            "bugfix@1",
+            "--route",
+            "r.json",
+            "--spec",
+            "s.md",
+        ]))
+        .unwrap();
+        assert_eq!(
+            json!(start_command(&plain, None).unwrap()),
+            json!([
+                "af",
+                "start",
+                "--composition",
+                "bugfix@1",
+                "--route",
+                "r.json",
+                "--spec",
+                "s.md"
+            ])
+        );
+        // A reason that looks like a placeholder is still a plain string.
+        let odd = parse(&args(&["--flow", "bugfix@1", "--reason", "{c1}"])).unwrap();
+        assert_eq!(
+            json!(start_command(&odd, Some(json!({"answer_of": "c1"}))).unwrap()),
+            json!(["af", "start", "--flow", {"answer_of": "c1"}, "--reason", "{c1}"])
+        );
+    }
+
+    #[test]
+    fn a_secret_shaped_word_leaves_out_the_command_the_retry_and_the_ask() {
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        for words in [
+            vec!["--flow", "bugfix@1", "--reason", &secret],
+            vec!["--flow", "bugfix@1", "--reason", "r", "--model", &secret],
+            vec!["--flow", "bugfix@1", "--reason", "r", "--spec", &secret],
+            vec!["--composition", &secret],
+        ] {
+            let opts = parse(&args(&words)).unwrap();
+            assert_eq!(start_command(&opts, None), None, "{words:?}");
+            for pin in ["core-stage1@1", "figure-out@1"] {
+                let mut r = pinned(pin, true);
+                pin_guidance(&mut r, &opts);
+                assert!(!r.extra.contains_key("retry") && !r.extra.contains_key("ask"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_secret_shaped_report_loses_its_details_and_keeps_its_code() {
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let mut r = refuse(
+            "ambiguous_stacks",
+            format!("stack detection is ambiguous ({secret}:x)"),
+        );
+        r.extra
+            .insert("candidates".into(), json!([{"root": secret}]));
+        r.extra
+            .insert("select_options".into(), json!([format!("python:{secret}")]));
+        r.extra
+            .insert("ask".into(), json!({"choices": [{"label": secret}]}));
+        scrub_report(&mut r);
+        assert_eq!(r.code, "ambiguous_stacks");
+        assert_eq!(r.rc, 2);
+        assert!(r.extra.is_empty(), "{:?}", r.extra);
+        assert!(r.message.contains("withheld") && !r.message.contains("ghp_"));
+        // A secret only in a nested string of `team_pin` drops it too; clean reports are untouched.
+        let mut r = pinned(&secret, true);
+        r.extra.insert("retry".into(), json!(["af"]));
+        scrub_report(&mut r);
+        assert!(r.extra.is_empty());
+        let mut clean = pinned("core-stage1@1", true);
+        clean.extra.insert("retry".into(), json!(["af", "start"]));
+        scrub_report(&mut clean);
+        assert!(clean.extra.contains_key("retry") && clean.extra.contains_key("team_pin"));
+        // Other refusals are not touched.
+        let mut other = refuse("dirty_leader", secret.clone());
+        scrub_report(&mut other);
+        assert_eq!(other.message, secret);
+    }
+
+    #[test]
+    fn a_team_pin_is_a_retry_between_code_flows_and_a_question_across_result_kinds() {
+        let code = parse(&args(&["--flow", "bugfix@1", "--reason", "r"])).unwrap();
+        let mut r = pinned("core-stage1@1", true);
+        pin_guidance(&mut r, &code);
+        assert_eq!(
+            r.extra["retry"],
+            json!(["af", "start", "--flow", "core-stage1@1", "--reason", "r"])
+        );
+        assert!(!r.extra.contains_key("ask"));
+        // report -> code: a question, `stop` recommended, `then` is one command
+        // (the pin's start) whose flow is the answer marker.
+        let report = parse(&args(&["--flow", "figure-out@1", "--reason", "r"])).unwrap();
+        let mut r = pinned("core-stage1@1", true);
+        pin_guidance(&mut r, &report);
+        assert!(!r.extra.contains_key("retry"));
+        assert_eq!(
+            r.extra["ask"]["choices"],
+            json!([{"key": "c1", "label": "flow", "options": ["core-stage1@1", "stop"], "recommended": "stop"}])
+        );
+        assert_eq!(
+            r.extra["ask"]["then"],
+            json!([["af", "start", "--flow", {"answer_of": "c1"}, "--reason", "r"]])
+        );
+        // code -> report is the same question.
+        let mut r = pinned("figure-out@1", true);
+        pin_guidance(&mut r, &code);
+        assert!(r.extra.contains_key("ask") && !r.extra.contains_key("retry"));
+        // An unroutable pin, or a start without --flow: no guidance.
+        let mut r = pinned("the graph at x.yaml", false);
+        pin_guidance(&mut r, &code);
+        assert!(!r.extra.contains_key("retry") && !r.extra.contains_key("ask"));
+        let plain = parse(&args(&["--composition", "bugfix@1"])).unwrap();
+        let mut r = pinned("core-stage1@1", true);
+        pin_guidance(&mut r, &plain);
+        assert!(!r.extra.contains_key("retry") && !r.extra.contains_key("ask"));
+    }
+
+    #[test]
+    fn the_stack_ask_gets_the_original_start_as_its_last_command() {
+        let opts = parse(&args(&[
+            "--flow", "bugfix@1", "--reason", "r", "--spec", "s.md",
+        ]))
+        .unwrap();
+        let mut r = refuse("ambiguous_stacks", "m");
+        r.extra.insert(
+            "ask".into(),
+            json!({"question": "q", "choices": [], "then": [["af", "stack", "confirm"]]}),
+        );
+        finish_stack_ask(&mut r, &opts);
+        assert_eq!(
+            r.extra["ask"]["then"],
+            json!([
+                ["af", "stack", "confirm"],
+                [
+                    "af", "start", "--flow", "bugfix@1", "--reason", "r", "--spec", "s.md"
+                ]
+            ])
+        );
+        // A start that cannot be rebuilt safely drops the ask.
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let leaky = parse(&args(&["--flow", "bugfix@1", "--reason", &secret])).unwrap();
+        let mut r = refuse("ambiguous_stacks", "m");
+        r.extra.insert("ask".into(), json!({"then": [["af"]]}));
+        finish_stack_ask(&mut r, &leaky);
+        assert!(!r.extra.contains_key("ask"));
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("af-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn paths_resolve_by_words_without_the_filesystem() {
+        let l = |p: &str| lexical(Path::new(p)).map(|p| p.to_string_lossy().into_owned());
+        assert_eq!(l("/a/b/./c/../d").as_deref(), Some("/a/b/d"));
+        assert_eq!(l("/a/../../b"), None);
+        assert_eq!(l("/a/nowhere/../x").as_deref(), Some("/a/x"));
+    }
+
+    #[test]
+    fn only_the_fixed_c0_path_as_the_one_raw_entry_is_exempt() {
+        let leader = Path::new("/work/leader");
+        let one = [C0_SPEC.to_owned()];
+        let exempt = |cwd: &str, given: Option<&str>, paths: &[String], raw: usize, bad: bool| {
+            spec_dirty_exemption(leader, Path::new(cwd), given, paths, raw, bad)
+        };
+        let here = "/work/leader";
+        assert!(exempt(here, Some(".agent-flow/spec.md"), &one, 1, false));
+        assert!(exempt(
+            here,
+            Some("./x/../.agent-flow/spec.md"),
+            &one,
+            1,
+            false
+        ));
+        assert!(exempt(
+            "/",
+            Some("/work/leader/.agent-flow/spec.md"),
+            &one,
+            1,
+            false
+        ));
+        assert!(exempt(
+            "/work/leader/.agent-flow",
+            Some("spec.md"),
+            &one,
+            1,
+            false
+        ));
+        // Raw facts: two raw entries behind one lossy key, or a non-UTF-8 path, are not one path.
+        assert!(!exempt(here, Some(".agent-flow/spec.md"), &one, 2, false));
+        assert!(!exempt(here, Some(".agent-flow/spec.md"), &one, 1, true));
+        assert!(!exempt(here, Some(".agent-flow/spec.md"), &one, 0, false));
+        // Only that path: not another tracked file, not a second dirty path, not an outside path, not no --spec.
+        let other = ["README.md".to_owned()];
+        assert!(!exempt(here, Some("README.md"), &other, 1, false));
+        let skill = [".agent-flow/project-skills/x/SKILL.md".to_owned()];
+        assert!(!exempt(
+            here,
+            Some(".agent-flow/project-skills/x/SKILL.md"),
+            &skill,
+            1,
+            false
+        ));
+        assert!(!exempt(
+            here,
+            Some(".agent-flow/spec.md"),
+            &[C0_SPEC.to_owned(), "a".into()],
+            1,
+            false
+        ));
+        assert!(!exempt(here, Some(".agent-flow/spec.md"), &[], 1, false));
+        assert!(!exempt(
+            here,
+            Some("/elsewhere/.agent-flow/spec.md"),
+            &one,
+            1,
+            false
+        ));
+        assert!(!exempt(
+            here,
+            Some("../.agent-flow/spec.md"),
+            &one,
+            1,
+            false
+        ));
+        assert!(!exempt(here, None, &one, 1, false));
+    }
+
+    #[test]
+    fn the_exempt_spec_is_read_once_without_following_a_symlink() {
+        let root = scratch("spec-nofollow");
+        let leader = root.join("leader");
+        fs::create_dir_all(leader.join(".agent-flow")).unwrap();
+        fs::write(leader.join(C0_SPEC), "the spec").unwrap();
+        assert_eq!(
+            read_nofollow(&leader, C0_SPEC, SPEC_EXEMPT_MAX).unwrap(),
+            b"the spec"
+        );
+        // The final component is a symlink.
+        fs::remove_file(leader.join(C0_SPEC)).unwrap();
+        fs::write(root.join("outside.md"), "elsewhere").unwrap();
+        std::os::unix::fs::symlink(root.join("outside.md"), leader.join(C0_SPEC)).unwrap();
+        assert!(read_nofollow(&leader, C0_SPEC, SPEC_EXEMPT_MAX).is_err());
+        // A directory component is a symlink to a real directory holding a spec.
+        fs::remove_file(leader.join(C0_SPEC)).unwrap();
+        fs::remove_dir(leader.join(".agent-flow")).unwrap();
+        fs::create_dir_all(root.join("real")).unwrap();
+        fs::write(root.join("real/spec.md"), "elsewhere").unwrap();
+        std::os::unix::fs::symlink(root.join("real"), leader.join(".agent-flow")).unwrap();
+        assert!(read_nofollow(&leader, C0_SPEC, SPEC_EXEMPT_MAX).is_err());
+        // Larger than the limit: refused by size, before and while reading.
+        fs::remove_file(leader.join(".agent-flow")).ok();
+        let _ = fs::remove_dir_all(leader.join(".agent-flow"));
+        fs::create_dir_all(leader.join(".agent-flow")).unwrap();
+        fs::write(leader.join(C0_SPEC), vec![b'x'; 11]).unwrap();
+        assert_eq!(read_nofollow(&leader, C0_SPEC, 11).unwrap().len(), 11);
+        assert!(read_nofollow(&leader, C0_SPEC, 10).is_err());
+        let _ = fs::remove_dir_all(leader.join(".agent-flow"));
+        fs::create_dir_all(leader.join(".agent-flow")).unwrap();
+        let at_limit = vec![b'y'; SPEC_EXEMPT_MAX as usize];
+        fs::write(leader.join(C0_SPEC), &at_limit).unwrap();
+        assert_eq!(
+            read_exempt_spec(
+                &leader,
+                Some(&format!("??:{}", af_core::ledger::sha256_hex(&at_limit)))
+            )
+            .unwrap()
+            .len() as u64,
+            SPEC_EXEMPT_MAX
+        );
+        fs::write(
+            leader.join(C0_SPEC),
+            vec![b'y'; SPEC_EXEMPT_MAX as usize + 1],
+        )
+        .unwrap();
+        assert!(read_nofollow(&leader, C0_SPEC, SPEC_EXEMPT_MAX).is_err());
+        assert_eq!(
+            read_exempt_spec(&leader, Some("??:x")),
+            Err("unreadable"),
+            "an oversize spec is unreadable for the exemption, not merely changed"
+        );
+        // Not a regular file (a directory in its place), and a missing file.
+        fs::remove_file(leader.join(C0_SPEC)).unwrap();
+        fs::create_dir_all(leader.join(C0_SPEC)).unwrap();
+        assert!(read_nofollow(&leader, C0_SPEC, SPEC_EXEMPT_MAX).is_err());
+        fs::remove_dir_all(leader.join(".agent-flow")).unwrap();
+        assert!(read_nofollow(&leader, C0_SPEC, SPEC_EXEMPT_MAX).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_exempt_spec_must_hash_to_what_the_snapshot_recorded() {
+        let root = scratch("spec-hash");
+        let leader = root.join("leader");
+        fs::create_dir_all(leader.join(".agent-flow")).unwrap();
+        fs::write(leader.join(C0_SPEC), "the spec").unwrap();
+        let sha = af_core::ledger::sha256_hex(b"the spec");
+        assert_eq!(
+            read_exempt_spec(&leader, Some(&format!("??:{sha}"))).unwrap(),
+            b"the spec"
+        );
+        // The content was swapped after the snapshot: refused, whatever the other bytes are.
+        fs::write(leader.join(C0_SPEC), "a swapped spec").unwrap();
+        assert_eq!(
+            read_exempt_spec(&leader, Some(&format!("??:{sha}"))),
+            Err("changed")
+        );
+        // No recorded digest, or an unreadable file, is no exemption either.
+        assert_eq!(read_exempt_spec(&leader, None), Err("changed"));
+        assert_eq!(
+            read_exempt_spec(&leader, Some("??:unreadable")),
+            Err("changed")
+        );
+        fs::remove_file(leader.join(C0_SPEC)).unwrap();
+        assert_eq!(
+            read_exempt_spec(&leader, Some(&format!("??:{sha}"))),
+            Err("unreadable")
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

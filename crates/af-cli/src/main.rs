@@ -95,8 +95,8 @@ pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --dump-constants \
                      | af boundary --launcher-as-bare <word> | af replay --run <uuidv7> | af replay --export <file> \
                      | af export --run <uuidv7> --out <file> [--redact-free-text] [--support] \
-                     | af start --composition <id> [--route <file>] [--managed] [options] \
-                     | af composition list --routing \
+                     | af start (--composition <id> [--route <file>] | --flow <id>@<v> --reason <text>) [--managed] [options] \
+                     | af composition list --routing [--brief] \
                      | af run-tasks --run <uuidv7> --provider claude|codex \
                      | af run-tasks --collect --run <uuidv7> \
                      | af cancel --run <uuidv7> (--task <id>|--all) \
@@ -212,6 +212,9 @@ enum Command {
     /// `composition list --routing`: the kit routing table's bytes
     /// (proposal work-type-router §3.1·§3.3; read only, writes nothing).
     RoutingTable,
+    /// `composition list --routing --brief`: one line per entry
+    /// (`<id>\t<ends_in>\t<use_when>`).
+    RoutingBrief,
     BoundaryDumpConstants,
     LauncherAsBare(String),
     Replay(String),
@@ -320,6 +323,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["--version"] => Some(Command::Version),
         ["kit", "assets", "--list"] => Some(Command::KitAssetsList),
         ["composition", "list", "--routing"] => Some(Command::RoutingTable),
+        ["composition", "list", "--routing", "--brief"] => Some(Command::RoutingBrief),
         ["boundary", "--dump-constants"] => Some(Command::BoundaryDumpConstants),
         ["boundary", "--launcher-as-bare", word] => {
             Some(Command::LauncherAsBare((*word).to_owned()))
@@ -706,6 +710,7 @@ fn run(command: &Command) -> Outcome {
                     1,
                 )
             }),
+        Command::RoutingBrief => routing::brief().map(|text| (text, 0)).map_err(|e| (e, 1)),
         other => Ok((stub(other), 0)),
     }
 }

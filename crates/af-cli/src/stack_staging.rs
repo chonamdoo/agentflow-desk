@@ -8,7 +8,7 @@
 //! * `check` — V29–V31 over team ∪ local ∪ staging + detection + catalogue:
 //!   errors are what the next `start` would refuse, warnings its W-P
 //!   banners. Writes nothing.
-//! * `confirm --from-detect [--select <profile>[:<root>]]… [--dry-run]`,
+//! * `confirm --from-detect [--each-root] [--select <profile>[:<root>]]… [--dry-run]`,
 //!   `set <id> --profile <p> --root <path> [--provision-root <path>]
 //!   [--depends-on <id>]… [--gates-always] [--local] [--dry-run]`,
 //!   `remove <id> [--dry-run]` — the staging layer: one `StackChange`
@@ -49,7 +49,7 @@ use crate::{principal, runsel, stack};
 
 pub const USAGE: &str = "usage: af stack detect [--json] [--max-depth N] \
                          | af stack list [--run <uuidv7>] [--json] | af stack check \
-                         | af stack confirm --from-detect [--select <profile>[:<root>]]… [--dry-run] \
+                         | af stack confirm --from-detect [--each-root] [--select <profile>[:<root>]]… [--dry-run] \
                          | af stack set <id> --profile <p> --root <path> [--provision-root <path>] \
                          [--depends-on <id>]… [--gates-always] [--local] [--dry-run] \
                          | af stack remove <id> [--dry-run] \
@@ -79,6 +79,9 @@ pub enum Verb {
     Confirm {
         select: Vec<String>,
         dry_run: bool,
+        /// Every detected root (confirmed or ambiguous, damaged ones aside)
+        /// must be selected exactly once (proposal auto-assemble §3.7).
+        each_root: bool,
     },
     Set {
         stack: Value,
@@ -168,9 +171,11 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
         },
         "confirm" => {
             let (mut from, mut dry_run, mut select) = (false, false, Vec::<String>::new());
+            let mut each_root = false;
             while let Some(a) = it.next() {
                 match a.as_str() {
                     "--from-detect" if !from => from = true,
+                    "--each-root" if !each_root => each_root = true,
                     "--dry-run" if !dry_run => dry_run = true,
                     "--select" => {
                         let s = value(&mut it, a)?;
@@ -185,7 +190,11 @@ pub fn parse(args: &[String]) -> Result<Verb, String> {
             if !from {
                 return Err("confirm needs --from-detect".to_owned());
             }
-            Ok(Verb::Confirm { select, dry_run })
+            Ok(Verb::Confirm {
+                select,
+                dry_run,
+                each_root,
+            })
         }
         "set" => {
             let id = match it.next() {
@@ -406,6 +415,15 @@ pub(crate) fn preview(
 }
 
 pub(crate) fn refusal_value(r: &Refusal) -> Value {
+    // A refusal that carries project strings (root names, a pin) never echoes
+    // a secret-shaped one: the details go, the way out stays (no value).
+    let mut r = Refusal {
+        rc: r.rc,
+        code: r.code,
+        message: r.message.clone(),
+        extra: r.extra.clone(),
+    };
+    start::scrub_report_for(&mut r, "confirm");
     let mut v = json!({"code": r.code, "message": r.message});
     for (k, item) in &r.extra {
         v[k] = item.clone();
@@ -894,6 +912,7 @@ fn confirm_ops(
     h: &Here,
     decls: &Decls,
     select: &[String],
+    each_root: bool,
     picked: &mut Vec<String>,
 ) -> Result<Vec<Op>, (Value, Option<Value>)> {
     let depth = decls
@@ -991,7 +1010,7 @@ fn confirm_ops(
                     .to_owned(),
             ));
         }
-        usable
+        usable.clone()
     } else {
         let mut out: Vec<&af_core::detect::Candidate> = Vec::new();
         for word in select {
@@ -1035,6 +1054,34 @@ fn confirm_ops(
         }
         out
     };
+    // `--each-root`: `confirm` replaces the staged selection with the set it
+    // is given, so a set that leaves a detected root out (or takes one twice)
+    // would drop a stack the agent never meant to drop.
+    if each_root {
+        let mut roots: Vec<&str> = Vec::new();
+        for c in &usable {
+            if !roots.contains(&c.root.as_str()) {
+                roots.push(&c.root);
+            }
+        }
+        for root in roots {
+            match chosen.iter().filter(|c| c.root == root).count() {
+                1 => {}
+                0 => {
+                    return Err(fail(
+                        "selector",
+                        format!("--each-root: the detected root {root:?} is not selected"),
+                    ));
+                }
+                _ => {
+                    return Err(fail(
+                        "selector",
+                        format!("--each-root: the detected root {root:?} is selected twice"),
+                    ));
+                }
+            }
+        }
+    }
     let single = chosen.len() == 1;
     let current = staged_view(decls);
     // A candidate already declared with the same (profile, root) keeps its
@@ -1136,7 +1183,9 @@ fn staging_verb(verb: &Verb) -> Outcome {
     let mut candidates: Option<Value> = None;
     let mut picked: Vec<String> = Vec::new();
     let ops: Vec<Op> = match verb {
-        Verb::Confirm { select, .. } => match confirm_ops(&h, &decls, select, &mut picked) {
+        Verb::Confirm {
+            select, each_root, ..
+        } => match confirm_ops(&h, &decls, select, *each_root, &mut picked) {
             Ok(ops) => ops,
             Err((e, c)) => {
                 errors.push(e);
@@ -1298,6 +1347,17 @@ fn staging_verb(verb: &Verb) -> Outcome {
         out["picked"] = json!(picked);
     }
     if !out["errors"].as_array().is_some_and(Vec::is_empty) {
+        if name == "confirm" && start::any_secret(&out) {
+            // The detection (root names), a selector or any preview detail may
+            // hold a secret-shaped string: report the first code, nothing else.
+            let code = out["errors"][0]["code"].clone();
+            out = json!({
+                "change": "stack", "verb": name, "dry_run": dry_run, "ops": [],
+                "errors": [{"code": code, "message": start::withheld_message(
+                    "the stack confirmation was refused", "confirm")}],
+                "warnings": [],
+            });
+        }
         return Ok((line(&out), 2));
     }
     if dry_run {
@@ -1334,12 +1394,80 @@ fn staging_verb(verb: &Verb) -> Outcome {
 
 /// `af stack <verb> …` other than `detect`.
 pub fn run(args: &[String]) -> Outcome {
+    let outcome = run_verb(args);
+    // `confirm` reads project text (root names, declaration keys) and echoes
+    // parts of it; whatever path it returns by — a refusal report, a schema
+    // error, a usage error — passes this one boundary before it is printed.
+    if args.first().is_some_and(|verb| verb == "confirm") {
+        return scrub_confirm(outcome);
+    }
+    outcome
+}
+
+fn run_verb(args: &[String]) -> Outcome {
     let verb = parse(args).map_err(usage)?;
     match &verb {
         Verb::List { run, json } => list(run.as_deref(), *json),
         Verb::Check => check(),
         Verb::Apply { drop, dry_run } => crate::stack_apply::run(*drop, *dry_run),
         _ => staging_verb(&verb),
+    }
+}
+
+/// Whether any text of a confirm output is secret-shaped: the raw text, and
+/// every string of each JSON line (a key counts too).
+fn output_has_secret(text: &str) -> bool {
+    af_core::secret::secret_shaped(text).is_some()
+        || text
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+            .any(|v| start::any_secret(&v))
+}
+
+/// The single exit of `af stack confirm`: an output with a secret-shaped
+/// string is replaced by the code and a value-free message (a clean output
+/// passes byte for byte).
+fn scrub_confirm(outcome: Outcome) -> Outcome {
+    let message = start::withheld_message("the stack confirmation was refused", "confirm");
+    match outcome {
+        // A success (rc 0) was applied or previewed: say that, without the
+        // values — never "refused".
+        Ok((text, 0)) if output_has_secret(&text) => {
+            let first = text
+                .lines()
+                .find_map(|l| serde_json::from_str::<Value>(l).ok())
+                .unwrap_or(Value::Null);
+            let dry_run = first["dry_run"].as_bool();
+            let applied = if dry_run == Some(true) {
+                "previewed"
+            } else {
+                "applied"
+            };
+            let out = json!({
+                "change": "stack", "verb": "confirm", "dry_run": dry_run,
+                "staged": dry_run == Some(false) && first.get("staged").is_some(),
+                "ops_count": first["ops"].as_array().map(Vec::len),
+                "details_withheld": true,
+                "message": format!(
+                    "the confirmation was {applied}; a value in the report is secret-shaped, so its details are withheld — run `af stack list` to review"
+                ),
+            });
+            Ok((line(&out), 0))
+        }
+        Ok((text, rc)) if output_has_secret(&text) => {
+            let code = text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find_map(|v| v["errors"][0]["code"].as_str().map(str::to_owned))
+                .unwrap_or_else(|| "secret_shaped".to_owned());
+            let out = json!({
+                "change": "stack", "verb": "confirm", "ops": [],
+                "errors": [{"code": code, "message": message}], "warnings": [],
+            });
+            Ok((line(&out), rc))
+        }
+        Err((text, rc)) if output_has_secret(&text) => Err((format!("stack: {message}"), rc)),
+        other => other,
     }
 }
 
@@ -1352,6 +1480,71 @@ mod tests {
     }
 
     const ID: &str = "0192f3a4-5b6c-7000-8000-000000000001";
+
+    #[test]
+    fn the_confirm_boundary_withholds_a_secret_and_passes_a_clean_output_unchanged() {
+        let secret = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
+        let clean = Ok((line(&json!({"errors": [{"code": "x", "message": "m"}]})), 2));
+        assert_eq!(scrub_confirm(clean.clone()), clean);
+        let clean_err: Outcome = Err(("stack: unknown keys: a, b".to_owned(), 2));
+        assert_eq!(scrub_confirm(clean_err.clone()), clean_err);
+        // A usage/schema error text, a refusal report, even a success line.
+        let Err((text, rc)) = scrub_confirm(Err((format!("x.yaml:2: unknown keys: {secret}"), 2)))
+        else {
+            panic!("an error stays an error");
+        };
+        assert!(
+            !text.contains("ghp_") && text.contains("withheld") && rc == 2,
+            "{text}"
+        );
+        let report = line(
+            &json!({"errors": [{"code": "selector", "message": "m"}], "candidates": [{"root": secret}]}),
+        );
+        let Ok((text, rc)) = scrub_confirm(Ok((report, 2))) else {
+            panic!("a report stays a report");
+        };
+        assert!(
+            !text.contains("ghp_") && text.contains("\"selector\"") && rc == 2,
+            "{text}"
+        );
+        // A success stays a success (rc 0): staged or previewed, never "refused", no value.
+        let applied = line(
+            &json!({"dry_run": false, "staged": [1], "ops": [{"op": "set"}, {"op": "remove"}], "source_checkout": secret}),
+        );
+        let Ok((text, rc)) = scrub_confirm(Ok((applied, 0))) else {
+            panic!("a report stays a report");
+        };
+        let body: Value = serde_json::from_str(text.trim()).unwrap();
+        assert!(
+            !text.contains("ghp_") && !text.contains("refused") && rc == 0,
+            "{text}"
+        );
+        assert_eq!(body["details_withheld"], json!(true));
+        assert_eq!(
+            (body["staged"].clone(), body["ops_count"].clone()),
+            (json!(true), json!(2))
+        );
+        assert!(body["message"].as_str().unwrap().contains("applied"));
+        let preview =
+            line(&json!({"dry_run": true, "ops": [{"op": "set"}], "source_checkout": secret}));
+        let Ok((text, rc)) = scrub_confirm(Ok((preview, 0))) else {
+            panic!("a report stays a report");
+        };
+        let body: Value = serde_json::from_str(text.trim()).unwrap();
+        assert!(
+            !text.contains("ghp_") && rc == 0 && body["staged"] == json!(false),
+            "{text}"
+        );
+        assert!(body["message"].as_str().unwrap().contains("previewed"));
+        // An unparseable success still reports truthfully.
+        let Ok((text, rc)) = scrub_confirm(Ok((format!("done {secret}\n"), 0))) else {
+            panic!("a report stays a report");
+        };
+        assert!(
+            !text.contains("ghp_") && rc == 0 && text.contains("details_withheld"),
+            "{text}"
+        );
+    }
 
     #[test]
     fn options_are_exact_and_paths_are_checkout_relative() {
@@ -1380,8 +1573,32 @@ mod tests {
             ])),
             Ok(Verb::Confirm {
                 select: vec!["python:.".to_owned()],
-                dry_run: true
+                dry_run: true,
+                each_root: false
             })
+        );
+        assert_eq!(
+            parse(&words(&[
+                "confirm",
+                "--from-detect",
+                "--each-root",
+                "--select",
+                "python:."
+            ])),
+            Ok(Verb::Confirm {
+                select: vec!["python:.".to_owned()],
+                dry_run: false,
+                each_root: true
+            })
+        );
+        assert!(
+            parse(&words(&[
+                "confirm",
+                "--from-detect",
+                "--each-root",
+                "--each-root"
+            ]))
+            .is_err()
         );
         let Ok(Verb::Set { stack, local, .. }) = parse(&words(&[
             "set",

@@ -436,6 +436,7 @@ mod tests {
                 security: String::new(),
                 surface: std::collections::BTreeMap::new(),
                 failure: None,
+                raw_status: Default::default(),
             },
             transcript_path: None,
         }

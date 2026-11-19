@@ -70,7 +70,34 @@ pub struct Snapshot {
     /// stores the observation, not the failure).
     #[serde(skip)]
     pub failure: Option<GitFailure>,
+    /// What `git status` listed before paths were made lossy strings and
+    /// before the exempt filter (never serialized, never compared: the
+    /// ledger, the binding and every digest are unchanged).
+    #[serde(skip)]
+    pub raw_status: RawStatus,
 }
+
+/// Raw facts of the status axis (proposal auto-assemble §3.7 B): the lossy
+/// map `status` can fold two distinct raw paths (`spec\xff.md` and
+/// `spec\u{fffd}.md`) into one key, so the count of entries that passed the
+/// exempt filter and whether any of those paths was not UTF-8 are kept apart.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RawStatus {
+    /// Porcelain entries that are not exempt (computed on the raw entries).
+    pub entries: usize,
+    /// Any such entry's path bytes (or a flagged tracked file's) are not UTF-8.
+    pub non_utf8: bool,
+}
+
+/// A raw fact never makes two snapshots differ (it is not part of what a
+/// binding or a drift compares).
+impl PartialEq for RawStatus {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for RawStatus {}
 
 /// A git call of the snapshot that did not answer (#111): a spawn failure,
 /// a timeout or a non-zero exit, with whether it was lock contention (#112).
@@ -362,7 +389,7 @@ impl Cache {
             self.new.insert(key.to_owned(), entry);
             return sha;
         }
-        let digest = digest_content(|| fs::read(path));
+        let digest = digest_file(path);
         if is_sha(&digest) && probe.ctime_ns != 0 {
             self.new.insert(key.to_owned(), stamp(digest.clone()));
         }
@@ -426,11 +453,50 @@ pub fn digest_content(read: impl FnOnce() -> io::Result<Vec<u8>>) -> String {
     }
 }
 
+/// The sha256 of a file's bytes, streamed through a bounded buffer: the same
+/// lowercase hex as `sha256_hex` over its content, and the same `unreadable`
+/// sentinel as [`digest_content`] when it cannot be read. No size limit — the
+/// observation means what it meant before, with bounded memory.
+pub fn digest_file(path: &Path) -> String {
+    use io::Read;
+    let Ok(mut file) = fs::File::open(path) else {
+        return "unreadable".into();
+    };
+    let mut hasher = af_core::ledger::StreamHasher::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => return hasher.finish_hex(),
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return "unreadable".into(),
+        }
+    }
+}
+
 fn exempt(rel: &str) -> bool {
     rel.rsplit('/').next() == Some(EXEMPT_NAME)
         || RUNTIME_RECORD_PREFIXES
             .iter()
             .any(|p| rel.starts_with(p) || format!("{rel}/") == *p)
+}
+
+/// The raw facts of `git status --porcelain=v1 -z` output: how many entries
+/// are not exempt, and whether any of their paths is not valid UTF-8.
+pub fn raw_status_of(bytes: &[u8]) -> RawStatus {
+    let mut raw = RawStatus::default();
+    for entry in bytes.split(|b| *b == 0) {
+        if entry.len() < 4 || entry[2] != b' ' {
+            continue;
+        }
+        let path = &entry[3..];
+        if exempt(&String::from_utf8_lossy(path)) {
+            continue;
+        }
+        raw.entries += 1;
+        raw.non_utf8 |= std::str::from_utf8(path).is_err();
+    }
+    raw
 }
 
 /// Parse `git status --porcelain=v1 -z --no-renames` output.
@@ -572,6 +638,7 @@ pub fn capture(
         Sweep::TrackedOnly => "--untracked-files=no",
     };
     let mut failure: Option<GitFailure>;
+    let mut raw_status = RawStatus::default();
     let status = match git {
         None => {
             failure = Some(GitFailure {
@@ -595,6 +662,7 @@ pub fn capture(
             failure = failure_of(&answer, "status");
             match answer {
                 Some((0, out, _)) => {
+                    raw_status = raw_status_of(&out);
                     let mut map = BTreeMap::new();
                     for (xy, rel) in parse_status(&out) {
                         if exempt(&rel) {
@@ -629,6 +697,9 @@ pub fn capture(
                             continue;
                         }
                         let rel = String::from_utf8_lossy(&entry[2..]).into_owned();
+                        if std::str::from_utf8(&entry[2..]).is_err() && !exempt(&rel) {
+                            raw_status.non_utf8 = true;
+                        }
                         if exempt(&rel)
                             || map.contains_key(&rel)
                             || fs::symlink_metadata(leader.join(&rel)).is_err()
@@ -665,6 +736,7 @@ pub fn capture(
         security: security_digest(common),
         surface,
         failure,
+        raw_status,
     }
 }
 
@@ -935,6 +1007,55 @@ mod tests {
         ] {
             assert!(!exempt(rel), "{rel}");
         }
+    }
+
+    #[test]
+    fn the_streaming_file_digest_is_the_sha256_of_the_bytes() {
+        let dir = std::env::temp_dir().join(format!("af-digest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Empty, shorter than a buffer, exactly a buffer, and several buffers plus a tail.
+        for len in [0usize, 5, 64 * 1024, 3 * 64 * 1024 + 17] {
+            let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            let file = dir.join(format!("f{len}"));
+            fs::write(&file, &bytes).unwrap();
+            assert_eq!(
+                digest_file(&file),
+                af_core::ledger::sha256_hex(&bytes),
+                "{len}"
+            );
+            assert_eq!(
+                digest_file(&file),
+                digest_content(|| fs::read(&file)),
+                "{len}"
+            );
+        }
+        assert_eq!(digest_file(&dir.join("absent")), "unreadable");
+        assert_eq!(
+            digest_file(&dir),
+            "unreadable",
+            "a directory cannot be read as a file"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_status_counts_entries_before_paths_turn_lossy() {
+        // Two distinct raw paths that one lossy string folds together.
+        let out = b"?? docs/spec\xff.md\0?? docs/spec\xef\xbf\xbd.md\0";
+        assert_eq!(parse_status(out).len(), 2);
+        let keys: std::collections::BTreeSet<String> =
+            parse_status(out).into_iter().map(|(_, p)| p).collect();
+        assert_eq!(keys.len(), 1, "the lossy map folds them");
+        let raw = raw_status_of(out);
+        assert_eq!((raw.entries, raw.non_utf8), (2, true));
+        // One clean path; exempt entries are not counted; short junk is skipped.
+        let raw = raw_status_of(
+            b"?? .agent-flow/spec.md\0?? sub/.DS_Store\0?? .agent-flow/runs/x/active\0x\0",
+        );
+        assert_eq!((raw.entries, raw.non_utf8), (1, false));
+        // Two snapshots never differ by a raw fact.
+        assert_eq!(RawStatus::default(), raw);
     }
 
     #[test]

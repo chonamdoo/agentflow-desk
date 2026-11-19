@@ -224,13 +224,92 @@ def test_skill_metadata_parser_is_defined_once(repo: Path):
 
 
 def test_entry_skill_writes_the_spec_in_a_conversation_before_any_run(repo: Path):
-    """원장 해당 없음 — 설계 §11 C0(2026-10-29 spec-entry D′; 원본 mattpocock/skills grilling): 사실은 직접 찾고 결정만 추천 답과 함께 라운드로 묻고, 무응답·'그냥 진행'은 `## Assumptions`에 출처와 기록, 열린 질문은 항목이 아니며, 확인 뒤 `af start --spec`."""
+    """원장 해당 없음 — 설계 §11 C0(2026-10-29 spec-entry D′; 원본 mattpocock/skills grilling): 사실은 직접 찾고 결정만 추천 답과 함께 라운드로 묻고, 무응답·'그냥 진행'은 `## Assumptions`에 출처와 기록, 열린 질문은 항목이 아니며, 확인 뒤 `af start --flow … --spec`(자동 조립 이후 `--composition`은 스킬이 아니라 제어기 계약이다)."""
     rules = _rules(repo)
     section = rules[rules.index("**C0"):rules.index("**C1")]
     assert re.search(r"never ask for a fact you can look up", section, re.I)
     assert re.search(r"recommended answer", section, re.I)
     assert re.search(r"at most three rounds of at most five", section, re.I)
     for needle in ("## Assumptions", "(source: agent)", "(source: user)", "(source: doc", "## Decision Sources",
-                   "af start --composition", "--spec .agent-flow/spec.md", "(verify: open)"):
+                   "af start --flow", "--spec .agent-flow/spec.md", "(verify: open)"):
         assert needle in section, needle
     assert re.search(r"forbidden", section, re.I) and re.search(r"before the run exists", section, re.I)
+
+
+SKILL_MAX_BYTES = 8239  # main's size before auto-assembly: the entry skill must not grow
+
+
+def _c0(repo: Path) -> str:
+    rules = _rules(repo)
+    return " ".join(rules[rules.index("**C0"):rules.index("**C1")].split())
+
+
+def test_entry_skill_does_not_grow_beyond_main(repo: Path):
+    """원장 해당 없음 — 제안 auto-assemble(검토 조건): 결정적 단계는 스킬 산문이 아니라 제어기 flag·필드로 옮긴다 — SKILL.md 전체 크기는
+    자동 조립 전 main의 8,239 B를 넘지 않는다."""
+    assert len((repo / "assets" / ENTRY).read_bytes()) <= SKILL_MAX_BYTES
+
+
+def test_entry_skill_c0_assembles_the_run_from_what_the_user_says(repo: Path):
+    """원장 해당 없음 — 제안 auto-assemble §3·D1·D2: C0은 사용자가 말한 일에서 run을 조립한다 — `af composition list --routing --brief`로
+    흐름을 고르고 `af start --flow <id>@<v> --reason`으로 시작하며(route 파일 형식은 스킬에 없다), 흐름 id·profile 이름을 사용자에게
+    묻지 않고, 명세와 고른 흐름을 함께 보여 주고 확인 한 번으로 시작하고, 거부는 `ask`(질문·choices + `then` 명령 목록의 `answer_of` 치환, 답 `stop`은 아무것도 실행하지 않음)나 `retry`(argv)가
+    말하는 대로 처리하고, 시작되면 처음 요청이 `af continue` 요청을 겸한다(존재 검사; 실제 에이전트가 따르는지는 측정 대상)."""
+    section = _c0(repo)
+    for needle in ("af composition list --routing --brief", "af start --flow", "--reason", "--spec .agent-flow/spec.md",
+                   "`ask`", "`then`", "`retry`", "`answer_of`", "`stop`", "af continue"):
+        assert needle in section, needle
+    assert "route.json" not in _rules(repo)
+    assert re.search(r"never ask the user (for|to choose) a (flow|composition) id or (a )?profile", section, re.I), section
+    assert re.search(r"show the spec together with the chosen flow", section, re.I), section
+    assert re.search(r"one confirmation", section, re.I), section
+    assert re.search(r"original request counts as asking to continue", section, re.I), section
+    assert re.search(r"until a pause needs the user", section, re.I), section
+    # The start never carries a stack, managed or model flag the user did not name.
+    assert re.search(r"`--profile`[^.]*`--managed`[^.]*`--model`[^.]*unless the user named", section), section
+
+
+def test_entry_skill_keeps_opt_in_flows_and_paid_workers_out_of_automatic_assembly(repo: Path):
+    """원장 해당 없음 — 제안 auto-assemble §3.3·D3·D4: `parallel@1`·`orchestrate@1`은 사용자가 이름을 말하지 않으면 고르지 않고,
+    말하면 managed(유료) worker에 대해 질문 한 번을 하고, 예라고 하면 `af start --composition <id>@1 --managed --spec …`로 시작한다."""
+    section = _c0(repo)
+    assert "parallel@1" in section and "orchestrate@1" in section
+    assert "af start --composition <id>@1 --managed --spec .agent-flow/spec.md" in section  # the approved command
+    assert re.search(r"never (pick|choose)[^.]*unless the user names", section, re.I), section
+    assert re.search(r"one question", section, re.I) and "managed" in section and "paid" in section, section
+
+
+def test_entry_skill_runs_exactly_one_start_after_the_confirmation(repo: Path):
+    """원장 해당 없음 — 제안 auto-assemble §3.7 (F): C0의 순서는 명세·흐름 확인 → start **하나만**이다 — opt-in 승인 명령
+    (`af start --composition <id>@1 --managed …`)도 확인 단계 뒤에 나오고 `--flow` start와 택일이며, `ask`는 `then`의 명령을 차례로 실행하라고
+    하고(원래 start를 다시 부르라는 말은 없다) 답 `stop`은 아무것도 실행하지 않는다."""
+    section = _c0(repo)
+    confirm = section.index("one confirmation")
+    managed = section.index("af start --composition <id>@1 --managed --spec .agent-flow/spec.md")
+    flow = section.index("af start --flow")
+    assert confirm < managed and confirm < flow, (confirm, managed, flow)
+    assert re.search(r"exactly one start", section, re.I), section
+    assert re.search(r"run each `then` command in order", section), section
+    assert re.search(r"`stop` runs nothing", section), section
+    assert not re.search(r"then the same start again|same start again", section, re.I), section
+
+
+def test_entry_skill_stops_a_then_list_at_the_first_failure_and_keeps_the_staging(repo: Path):
+    """원장 해당 없음 — 제안 auto-assemble §3.8: `then` 명령은 차례로 실행하고 첫 nonzero에서 멈추고 그 출력을 보고한다(규칙이 스킬에 있다).
+    confirm이 성공하고 뒤의 start가 거부되면 staging은 되돌리지 않고 사용자에게 한 줄로 알리며 새 거부를 같은 규칙으로 다룬다."""
+    section = _c0(repo)
+    assert re.search(r"stop at the first command that exits nonzero and report its output", section), section
+    assert re.search(r"\bstaged\b", section) and re.search(r"keep (the|it)", section, re.I), section
+    assert re.search(r"same rule", section), section
+
+
+def test_entry_skill_rule_4_suggests_install_and_never_runs_it_unasked(repo: Path):
+    """원장 해당 없음 — 제안 auto-assemble r6(Codex cx-auto4, 규칙 4의 압축이 뜻을 바꿨다): 규칙 4는 `af install`을 **제안**할 뿐이다 — `af status`가
+    설치를 missing·damaged·pending recovery로 보고할 때만 제안하고, 세션 시작이나 무관한 명령 실패 때문에 실행하지 않는다. 규칙은
+    "Run `af install`"로 시작하지 않는다."""
+    rules = _rules(repo)
+    rule = " ".join(rules[rules.index("\n4. "):rules.index("\n5. ")].split())
+    assert not rule.startswith("4. Run `af install`"), rule
+    assert re.search(r"suggest it only when `af status` reports", rule), rule
+    assert re.search(r"(do not|never) run `af install` because a session started or an unrelated command failed",
+                     rule, re.I), rule

@@ -69,6 +69,25 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// An incremental sha256: the same lowercase hex as [`sha256_hex`] over the
+/// concatenated chunks, without holding the bytes (a bounded buffer).
+#[derive(Default)]
+pub struct StreamHasher(Sha256);
+
+impl StreamHasher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.0.update(chunk);
+    }
+
+    pub fn finish_hex(self) -> String {
+        hex::encode(self.0.finalize())
+    }
+}
+
 /// Canonical JSON bytes of a value (keys sorted: `serde_json::Map` is
 /// ordered, compact output).
 pub fn canonical(value: &Value) -> Vec<u8> {
