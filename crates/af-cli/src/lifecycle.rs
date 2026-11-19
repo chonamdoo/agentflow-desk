@@ -1356,13 +1356,9 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         if attempt > 0 {
             payload["supersedes_attempt"] = json!(attempt);
         }
+        let call_payload = start::host_cost_call(next).map_err(|e| (format!("random: {e}"), 1))?;
         wr.push(rec("attempt.reserved", payload, Some(&task), Some(next)))?;
-        wr.push(rec(
-            "cost.call",
-            start::host_cost_call(next).map_err(|e| (format!("random: {e}"), 1))?,
-            Some(&task),
-            Some(next),
-        ))?;
+        wr.push(rec("cost.call", call_payload, Some(&task), Some(next)))?;
         takeover_line = Some(format!(
             "{next}:{}",
             af_core::ledger::sha256_hex(nonce.as_bytes())

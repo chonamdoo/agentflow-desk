@@ -186,7 +186,6 @@ def main(argv: list[str] | None = None) -> int:
                     _, status = os.waitpid(pid, 0)
                     if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
                         raise RuntimeError(f"fork-loop child {pid} exited abnormally: status={status}")
-                    time.sleep(0.001)
             finally:
                 os.close(log_fd)
         elif deadline is not None:

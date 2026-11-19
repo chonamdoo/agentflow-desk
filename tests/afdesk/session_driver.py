@@ -14,8 +14,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Mapping
 
 TESTS_ROOT = Path(__file__).resolve().parent.parent
@@ -77,34 +79,51 @@ def _query_status(
     return runs[0]["run"], runs[0]
 
 
-def _render_binding_metadata(common: Path, run_id: str) -> dict:
-    """Parse `{invocation, attempt, spec_rev, plan_rev}` from the latest controller render prompt."""
+_RENDER_FILE_RE = re.compile(r"^i(\d+)-(\d+)(?:-r(\d+))?\.md$")
+
+
+def _render_binding_metadata(
+    common: Path,
+    run_id: str,
+    *,
+    expected_phase: str | None = None,
+) -> dict:
+    """Parse `{invocation, attempt, spec_rev, plan_rev, phase}` from the latest matching controller render prompt."""
     render_dir = common / "agent-flow" / "runs" / run_id / "render"
-    if not render_dir.is_dir():
-        return {"invocation": "", "attempt": 1, "spec_rev": 1, "plan_rev": None}
-    candidates = [p for p in render_dir.glob("*.md") if "-review-" not in p.name]
+    assert render_dir.is_dir(), f"controller render directory missing for run {run_id}: {render_dir}"
+    matched_files: list[tuple[tuple[int, int, int, str], Path]] = []
+    for p in render_dir.glob("*.md"):
+        fm = _RENDER_FILE_RE.match(p.name)
+        if not fm:
+            continue
+        key = (int(fm.group(1)), int(fm.group(2)), int(fm.group(3) or 0), p.name)
+        matched_files.append((key, p))
 
-    def sort_key(path: Path) -> tuple[int, int, str]:
-        m = re.match(r"^i(\d+)-(\d+)\.md$", path.name)
-        if m:
-            return (int(m.group(1)), int(m.group(2)), path.name)
-        return (0, 0, path.name)
-
-    for rfile in reversed(sorted(candidates, key=sort_key)):
+    matched_files.sort(key=lambda item: item[0], reverse=True)
+    for _key, rfile in matched_files:
         text = rfile.read_text(encoding="utf-8", errors="replace")
         m = _RENDER_HEADER_RE.search(text)
-        if m:
-            prev = m.group("plan_rev")
-            return {
-                "invocation": m.group("inv"),
-                "attempt": int(m.group("attempt")),
-                "spec_rev": int(m.group("spec_rev")),
-                "plan_rev": int(prev) if prev.isdigit() else None,
-            }
-    return {"invocation": "", "attempt": 1, "spec_rev": 1, "plan_rev": None}
+        if not m:
+            continue
+        if m.group("run") != run_id:
+            continue
+        if expected_phase is not None and m.group("phase") != expected_phase:
+            continue
+        prev = m.group("plan_rev")
+        return {
+            "invocation": m.group("inv"),
+            "attempt": int(m.group("attempt")),
+            "spec_rev": int(m.group("spec_rev")),
+            "plan_rev": int(prev) if prev.isdigit() else None,
+            "phase": m.group("phase"),
+        }
+    raise AssertionError(
+        f"no controller render prompt matching run={run_id!r} phase={expected_phase!r} in {render_dir}"
+    )
 
 
 def _handoff_doc(ws_path: Path, meta: dict) -> dict:
+    assert meta.get("plan_rev") is not None, f"render metadata missing plan_rev: {meta!r}"
     sha = _git(ws_path, "rev-parse", "HEAD")
     return {
         "schema": 1,
@@ -112,7 +131,7 @@ def _handoff_doc(ws_path: Path, meta: dict) -> dict:
             "invocation": meta["invocation"],
             "attempt": meta["attempt"],
             "spec_rev": meta["spec_rev"],
-            "plan_rev": meta["plan_rev"] if meta["plan_rev"] is not None else 1,
+            "plan_rev": meta["plan_rev"],
             "sha": sha,
         },
         "objective": "the work",
@@ -135,6 +154,7 @@ def drive_session(
     env: Mapping[str, str | os.PathLike[str] | None] | None = None,
     state_root: Path | str | None = None,
     home: Path | str | None = None,
+    spec_rev: int | None = None,
     timeout: float = 120.0,
     commit_date: str = harness.DETERMINISTIC_COMMIT_DATE,
 ) -> dict:
@@ -155,16 +175,50 @@ def drive_session(
         )
     )
     env_home = merged_env.get("HOME")
-    resolved_home = (
-        Path(home)
-        if home is not None
-        else (
-            Path(env_home)
-            if env_home
-            else (Path(os.environ["HOME"]) if os.environ.get("HOME") else None)
-        )
-    )
+    temp_home: Path | None = None
+    if home is not None:
+        resolved_home = Path(home)
+    elif env_home:
+        resolved_home = Path(env_home)
+    else:
+        # Never fall back to os.environ["HOME"] (prevents touching/chmodding real $HOME or credentials).
+        temp_home = Path(tempfile.mkdtemp(prefix="afdesk-driver-home-"))
+        os.chmod(temp_home, 0o700)
+        resolved_home = temp_home
 
+    try:
+        return _drive_session_with_home(
+            anchor=anchor,
+            common=common,
+            merged_env=merged_env,
+            resolved_bin=resolved_bin,
+            resolved_state=resolved_state,
+            resolved_home=resolved_home,
+            run_id=run_id,
+            mode=mode,
+            spec_rev=spec_rev,
+            timeout=timeout,
+            commit_date=commit_date,
+        )
+    finally:
+        if temp_home is not None:
+            shutil.rmtree(temp_home, ignore_errors=True)
+
+
+def _drive_session_with_home(
+    *,
+    anchor: Path,
+    common: Path,
+    merged_env: Mapping[str, str | None],
+    resolved_bin: Path,
+    resolved_state: Path | None,
+    resolved_home: Path,
+    run_id: str | None,
+    mode: str,
+    spec_rev: int | None,
+    timeout: float,
+    commit_date: str,
+) -> dict:
     def af_cmd(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
         return harness.run_af_env(
             args,
@@ -181,7 +235,11 @@ def drive_session(
 
     ws_info = status_row.get("ws") if isinstance(status_row.get("ws"), dict) else {}
     ws_raw = ws_info.get("path")
-    ws_path = Path(ws_raw) if ws_raw else anchor
+    assert isinstance(ws_raw, str) and ws_raw, (
+        f"af status for run {rid} did not report ws.path: {status_row!r}"
+    )
+    ws_path = Path(ws_raw)
+    assert ws_path.is_dir(), f"reported ws.path does not exist: {ws_path}"
 
     decision_obj = status_row.get("decision") or {}
     if decision_obj.get("decision") == "done":
@@ -217,13 +275,17 @@ def drive_session(
             phase = status_row.get("phase")
 
         if phase == "planned":
-            meta = _render_binding_metadata(common, rid)
+            resolved_spec_rev = (
+                spec_rev
+                if spec_rev is not None
+                else _render_binding_metadata(common, rid, expected_phase="planned")["spec_rev"]
+            )
             scratch = ws_path / ".agent-flow-scratch"
             scratch.mkdir(parents=True, exist_ok=True)
             plan_file = scratch / f"driver-plan-{rid}.json"
             plan_doc = {
                 "schema": 1,
-                "spec_rev": meta["spec_rev"],
+                "spec_rev": resolved_spec_rev,
                 "tasks": [
                     {
                         "task_id": "t1",
@@ -262,7 +324,7 @@ def drive_session(
             commit_date=commit_date,
         )
 
-    meta = _render_binding_metadata(common, rid)
+    meta = _render_binding_metadata(common, rid, expected_phase="executing")
     assert meta["invocation"], f"could not parse invocation from controller render files for run {rid}"
     scratch = ws_path / ".agent-flow-scratch"
     scratch.mkdir(parents=True, exist_ok=True)
@@ -312,6 +374,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--repo", default=".", help="Leader repo or worktree directory")
     parser.add_argument("--run", default=None, help="Run UUIDv7 (defaults to AF_RUN or single active run)")
     parser.add_argument("--af-bin", default=None, help="Path to af binary")
+    parser.add_argument("--home", default=None, help="Isolated HOME directory (defaults to ephemeral 0700 tempdir)")
+    parser.add_argument("--state-root", default=None, help="Override AGENT_FLOW_STATE_ROOT")
+    parser.add_argument("--spec-rev", type=int, default=None, help="Explicit spec_rev (otherwise read from render header)")
     parser.add_argument("--mode", choices=("done", "first-continue"), default="done")
     args = parser.parse_args(argv)
 
@@ -320,6 +385,9 @@ def main(argv: list[str] | None = None) -> int:
         run_id=args.run,
         af_bin=args.af_bin,
         mode=args.mode,
+        state_root=args.state_root,
+        home=args.home,
+        spec_rev=args.spec_rev,
     )
     print(json.dumps(result))
     return 0

@@ -1880,13 +1880,24 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 let nonce = start::nonce().map_err(|e| (format!("random: {e}"), 1))?;
                 // The attempt this one rotates from is the same task's.
                 let previous = af_boundary::binding::latest_of_task(l.records(), &task).attempt;
+                let managed_enabled = crate::managed::enabled(l.records());
+                let skip_host_cost = managed_enabled
+                    && (fold(l.records()).fanning_out() || !crate::managed::parallel(l.records()));
+                let call_payload = if skip_host_cost {
+                    None
+                } else {
+                    Some(
+                        host_call(attempt, Some(&invocation))
+                            .map_err(|e| (format!("random: {e}"), 1))?,
+                    )
+                };
                 l.push(rec(
                     "attempt.reserved",
                     json!({"task": task, "attempt": attempt, "nonce": nonce, "cause": cause}),
                     Some(&task),
                     Some(attempt),
                 ))?;
-                if crate::managed::enabled(l.records()) {
+                if managed_enabled {
                     // Reserve the token here, but only the managed launcher
                     // owns/spawns the implementation attempt and its cost.
                     // A fan-out reserves every branch's attempt in one pass.
@@ -1902,9 +1913,9 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     }
                 }
                 carry_owner(root, run, previous, attempt, &nonce);
-                let call_payload = host_call(attempt, Some(&invocation))
-                    .map_err(|e| (format!("random: {e}"), 1))?;
-                l.push(rec("cost.call", call_payload, Some(&task), Some(attempt)))?;
+                if let Some(call_payload) = call_payload {
+                    l.push(rec("cost.call", call_payload, Some(&task), Some(attempt)))?;
+                }
                 confirm_host_calls(l, root, false)?;
             }
             Effect::Render {

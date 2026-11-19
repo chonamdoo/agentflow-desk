@@ -148,30 +148,11 @@ fn parse_counter_file(value_path: &Path, create_if_missing: bool) -> io::Result<
 }
 
 #[cfg(feature = "test-seams")]
-/// Non-mutating counter read backed by the same sibling `.lock`, `O_NOFOLLOW | O_NONBLOCK`,
-/// and regular-file validation as [`atomic_next_u64`].
-pub fn atomic_peek_u64(value_path: &Path, lock_timeout: std::time::Duration) -> io::Result<u64> {
-    let parent = value_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if !parent.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("counter parent directory missing: {}", parent.display()),
-        ));
-    }
-    let file_name = value_path
-        .file_name()
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("counter path has no filename: {}", value_path.display()),
-            )
-        })?
-        .to_string_lossy();
-    let base = file_name.trim_start_matches('.');
-    let _lock = lock_sibling(parent, base, lock_timeout)?;
+/// Lockless, non-mutating counter read using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`
+/// and regular-file validation. Because [`atomic_next_u64`] publishes via atomic
+/// `rename`, a lockless read sees a complete prior or next value without ever
+/// creating a `.lock` file during read-only commands such as `af status`.
+pub fn atomic_peek_u64(value_path: &Path) -> io::Result<u64> {
     parse_counter_file(value_path, false)
 }
 
@@ -261,8 +242,15 @@ pub fn atomic_next_u64(
 
 #[cfg(feature = "test-seams")]
 pub fn seeded_random_bytes(n: usize) -> io::Result<Option<Vec<u8>>> {
-    let Some(seed_var) = std::env::var_os("AF_TEST_ID_SEED").filter(|v| !v.is_empty()) else {
-        return Ok(None);
+    let seed_var = match std::env::var("AF_TEST_ID_SEED") {
+        Ok(v) if !v.is_empty() => v,
+        Ok(_) | Err(std::env::VarError::NotPresent) => return Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "AF_TEST_ID_SEED is not valid UTF-8",
+            ));
+        }
     };
     let seed_path = Path::new(&seed_var);
     let seed = read_regular_nofollow(seed_path)?;
@@ -499,9 +487,13 @@ mod atomic_counter_tests {
         // Lock file must NOT have double dots (`..af-test-id-counter.lock`).
         assert!(dir.join(".af-test-id-counter.lock").is_file());
         assert!(!dir.join("..af-test-id-counter.lock").exists());
-        // Peek reads without incrementing.
-        assert_eq!(atomic_peek_u64(&p, Duration::from_secs(1)).unwrap(), 1);
-        assert_eq!(atomic_peek_u64(&p, Duration::from_secs(1)).unwrap(), 1);
+        // Lockless peek reads without incrementing and never creates a `.lock` file.
+        let ro_path = dir.join("readonly-clock");
+        fs::write(&ro_path, "42\n").unwrap();
+        assert_eq!(atomic_peek_u64(&ro_path).unwrap(), 42);
+        assert!(!dir.join(".readonly-clock.lock").exists());
+        assert_eq!(atomic_peek_u64(&p).unwrap(), 1);
+        assert_eq!(atomic_peek_u64(&p).unwrap(), 1);
         assert_eq!(
             atomic_next_u64(&p, true, Duration::from_secs(1)).unwrap(),
             1

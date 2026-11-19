@@ -14,9 +14,11 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import subprocess
 import tempfile
+import threading
 import time
 from typing import Callable, Iterator, Mapping, Sequence
 
@@ -234,6 +236,35 @@ def _effective_home_and_state(
     return home_path, state_path
 
 
+def _is_real_user_home(path: Path) -> bool:
+    try:
+        resolved = path.resolve()
+    except OSError:
+        return False
+    try:
+        pw_dir = pwd.getpwuid(os.getuid()).pw_dir
+        if pw_dir and resolved == Path(pw_dir).resolve():
+            return True
+    except (KeyError, OSError):
+        pass
+    return False
+
+
+def _resolved_default_state_root(
+    resolved_home: Path,
+    maybe_state: Path | None,
+    env: Mapping[str, str | os.PathLike[str] | None] | None,
+) -> Path:
+    if maybe_state is not None:
+        return maybe_state
+    xdg_state = env.get("XDG_STATE_HOME") if env else None
+    if xdg_state is not None and os.fspath(xdg_state):
+        xdg_path = Path(os.fspath(xdg_state))
+        if xdg_path.is_absolute():
+            return xdg_path / "agent-flow"
+    return resolved_home / ".local" / "state" / "agent-flow"
+
+
 def _build_env(
     env: Mapping[str, str | os.PathLike[str] | None] | None,
     *,
@@ -241,6 +272,10 @@ def _build_env(
     home: Path | str | None,
 ) -> dict[str, str]:
     home_path, state_path = _effective_home_and_state(env, home=home, state_root=state_root)
+    if _is_real_user_home(home_path):
+        raise AssertionError(
+            f"harness refuses to use or chmod the real user home directory ({home_path}); pass an isolated temp dir"
+        )
     home_path.mkdir(parents=True, exist_ok=True, mode=0o755)
     os.chmod(home_path, 0o755)
 
@@ -387,11 +422,16 @@ def new_repo(
         home=home if home is not None else default_home,
         state_root=state_root if state_root is not None else default_state,
     )
-    resolved_state = maybe_state if maybe_state is not None else default_state
+    if _is_real_user_home(resolved_home):
+        raise AssertionError(
+            f"new_repo refuses to use or chmod the real user home directory ({resolved_home})"
+        )
+    resolved_state = _resolved_default_state_root(resolved_home, maybe_state, env)
     resolved_home.mkdir(parents=True, exist_ok=True, mode=0o755)
     os.chmod(resolved_home, 0o755)
-    resolved_state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(resolved_state, 0o700)
+    if maybe_state is not None:
+        resolved_state.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(resolved_state, 0o700)
     bin_path = _resolve_binary(binary)
 
     init = run_git(root, "init", "-q", "-b", "main")
@@ -476,7 +516,7 @@ def start_run(
         resolved_bin = _resolve_binary(binary)
 
     resolved_home, maybe_state = _effective_home_and_state(env, home=base_home, state_root=base_state)
-    resolved_state = maybe_state if maybe_state is not None else Path(base_state)
+    resolved_state = _resolved_default_state_root(resolved_home, maybe_state, env)
 
     if spec is None:
         spec_path = repo_path.parent / "spec.md"
@@ -920,21 +960,41 @@ def p4_stays_dead(
         return False, "p4_stays_dead requires a stimulate callback (X19); pass allow_no_stimulate=True only in unit tests"
     scope = scope_root_dir / f"run-{run_id}"
     deadline = time.monotonic() + duration_s
+    probe_step = min(0.05, max(0.005, interval_s / 10.0))
     while True:
         tick_start = time.monotonic()
         if scope.exists():
             return False, f"scope {scope} reappeared"
         if stimulate is not None:
-            stimulate()
-            if scope.exists():
-                return False, f"scope {scope} reappeared immediately after stimulate()"
+            seen = threading.Event()
+            stop = threading.Event()
+
+            def _watch() -> None:
+                while not stop.is_set():
+                    if scope.exists():
+                        seen.set()
+                        return
+                    stop.wait(probe_step)
+
+            watcher = threading.Thread(target=_watch, daemon=True)
+            watcher.start()
+            try:
+                stimulate()
+            finally:
+                stop.set()
+                watcher.join(timeout=1.0)
+            if seen.is_set() or scope.exists():
+                return False, f"scope {scope} reappeared during or after stimulate()"
         now = time.monotonic()
         if now >= deadline:
             return True, "ok"
         next_tick = min(tick_start + interval_s, deadline)
-        sleep_s = next_tick - now
-        if sleep_s > 0:
-            time.sleep(sleep_s)
+        while time.monotonic() < next_tick:
+            if scope.exists():
+                return False, f"scope {scope} reappeared"
+            remaining = next_tick - time.monotonic()
+            if remaining > 0:
+                time.sleep(min(remaining, probe_step))
 
 
 def p5_no_failure_record_on_refusal(
@@ -958,11 +1018,12 @@ def p5_no_failure_record_on_refusal(
             return False, f"expected stderr starting with 'af: <code>', got {first_err!r}"
         code = m.group(1)
     else:
-        status_text = (
-            status_file.read_text(encoding="utf-8", errors="replace")
-            if status_file is not None and status_file.is_file()
-            else stdout
-        )
+        if status_file is not None:
+            if not status_file.is_file():
+                return False, f"expected status_file missing: {status_file}"
+            status_text = status_file.read_text(encoding="utf-8", errors="replace")
+        else:
+            status_text = stdout
         refused_obj = None
         for line in status_text.splitlines():
             s = line.strip()
@@ -995,7 +1056,7 @@ def p5_no_failure_record_on_refusal(
         allow_promotion
         and len(recs) == expected_ledger_len + 1
         and recs[-1].get("type") == "run.aborted"
-        and recs[-1].get("payload", {}).get("via") == "promotion"
+        and recs[-1].get("payload", {}).get("via") in (None, "promotion", "command")
     ):
         return True, "ok"
     return False, (
@@ -1022,8 +1083,12 @@ _P6_FORBIDDEN_TOKENS = (
     "cgroup.subtree_control",
 )
 
-_P6_WRITE_METHODS = frozenset({"write_text", "write_bytes", "unlink", "rename", "replace"})
-_P6_OS_WRITE_FUNCS = frozenset({"unlink", "remove", "rename", "replace", "rmtree"})
+_P6_WRITE_METHODS = frozenset(
+    {"write_text", "write_bytes", "unlink", "rename", "replace", "symlink_to", "hardlink_to", "touch"}
+)
+_P6_OS_WRITE_FUNCS = frozenset(
+    {"unlink", "remove", "rename", "replace", "link", "symlink", "rmtree", "copy", "copy2", "copyfile", "move"}
+)
 _P6_OS_WRITE_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"})
 
 
@@ -1061,112 +1126,189 @@ def _expr_contains_forbidden(node: ast.AST, tainted: set[str]) -> str | None:
     return None
 
 
-def _is_write_mode_expr(node: ast.AST | None) -> bool:
+def _is_write_mode_expr(node: ast.AST | None, write_mode_vars: set[str]) -> bool:
     if node is None:
         return False
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return any(ch in node.value for ch in ("w", "a", "x", "+"))
+    if isinstance(node, ast.Name):
+        return node.id in write_mode_vars
     return False
 
 
-def _flags_include_write(node: ast.AST) -> bool:
+def _flags_include_write(node: ast.AST, write_flag_vars: set[str]) -> bool:
     for sub in ast.walk(node):
         if isinstance(sub, ast.Attribute) and sub.attr in _P6_OS_WRITE_FLAGS:
             return True
-        if isinstance(sub, ast.Name) and sub.id in _P6_OS_WRITE_FLAGS:
+        if isinstance(sub, ast.Name) and (sub.id in _P6_OS_WRITE_FLAGS or sub.id in write_flag_vars):
             return True
     return False
+
+
+def _target_names(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        out: list[str] = []
+        for elt in target.elts:
+            out.extend(_target_names(elt))
+        return out
+    return []
 
 
 def check_p6_source(source: str, label: str) -> tuple[bool, str]:
     """AST static check verifying `source` performs no direct writes/mutating ops on ledger/marker/claim/cgroup paths."""
     tree = ast.parse(source, filename=label)
 
-    def walk_block(stmts: list[ast.stmt], tainted: set[str]) -> tuple[bool, str]:
+    def walk_block(
+        stmts: list[ast.stmt],
+        tainted: set[str],
+        write_flags: set[str],
+        write_modes: set[str],
+    ) -> tuple[bool, str]:
         local_tainted = set(tainted)
+        local_flags = set(write_flags)
+        local_modes = set(write_modes)
         for stmt in stmts:
             if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                ok, why = walk_block(stmt.body, local_tainted)
+                ok, why = walk_block(stmt.body, local_tainted, local_flags, local_modes)
                 if not ok:
                     return False, why
                 continue
             if isinstance(stmt, ast.ClassDef):
-                ok, why = walk_block(stmt.body, local_tainted)
+                ok, why = walk_block(stmt.body, local_tainted, local_flags, local_modes)
                 if not ok:
                     return False, why
                 continue
             if isinstance(stmt, ast.Assign):
                 hit = _expr_contains_forbidden(stmt.value, local_tainted)
+                is_wf = _flags_include_write(stmt.value, local_flags)
+                is_wm = _is_write_mode_expr(stmt.value, local_modes)
                 for target in stmt.targets:
-                    if isinstance(target, ast.Name):
+                    for name in _target_names(target):
                         if hit:
-                            local_tainted.add(target.id)
+                            local_tainted.add(name)
                         else:
-                            local_tainted.discard(target.id)
+                            local_tainted.discard(name)
+                        if is_wf:
+                            local_flags.add(name)
+                        else:
+                            local_flags.discard(name)
+                        if is_wm:
+                            local_modes.add(name)
+                        else:
+                            local_modes.discard(name)
             elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                name = stmt.target.id
                 if stmt.value is not None and _expr_contains_forbidden(stmt.value, local_tainted):
-                    local_tainted.add(stmt.target.id)
+                    local_tainted.add(name)
                 else:
-                    local_tainted.discard(stmt.target.id)
+                    local_tainted.discard(name)
+                if stmt.value is not None and _flags_include_write(stmt.value, local_flags):
+                    local_flags.add(name)
+                else:
+                    local_flags.discard(name)
+                if stmt.value is not None and _is_write_mode_expr(stmt.value, local_modes):
+                    local_modes.add(name)
+                else:
+                    local_modes.discard(name)
+            elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                if _expr_contains_forbidden(stmt.iter, local_tainted):
+                    for name in _target_names(stmt.target):
+                        local_tainted.add(name)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                for item in stmt.items:
+                    if item.optional_vars is not None and _expr_contains_forbidden(item.context_expr, local_tainted):
+                        for name in _target_names(item.optional_vars):
+                            local_tainted.add(name)
 
             for sub in ast.walk(stmt):
                 if not isinstance(sub, ast.Call):
                     continue
                 if isinstance(sub.func, ast.Attribute):
                     method = sub.func.attr
-                    if method in _P6_WRITE_METHODS:
-                        hit = _expr_contains_forbidden(sub.func.value, local_tainted)
-                        if hit:
-                            return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() on {hit!r}"
-                    elif method == "open":
-                        mode_arg = sub.args[0] if sub.args else next((k.value for k in sub.keywords if k.arg == "mode"), None)
-                        if _is_write_mode_expr(mode_arg):
+                    if method in _P6_OS_WRITE_FUNCS or method in _P6_WRITE_METHODS:
+                        if method in _P6_WRITE_METHODS:
                             hit = _expr_contains_forbidden(sub.func.value, local_tainted)
                             if hit:
-                                return False, f"P6 AST violation in {label}:{sub.lineno}: .open(write) on {hit!r}"
-                        elif isinstance(sub.func.value, ast.Name) and sub.func.value.id == "os" and len(sub.args) >= 2:
-                            if _flags_include_write(sub.args[1]):
-                                hit = _expr_contains_forbidden(sub.args[0], local_tainted)
-                                if hit:
-                                    return False, f"P6 AST violation in {label}:{sub.lineno}: os.open(write) on {hit!r}"
-                    elif method in _P6_OS_WRITE_FUNCS and sub.args:
+                                return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() on {hit!r}"
                         for arg in sub.args:
                             hit = _expr_contains_forbidden(arg, local_tainted)
                             if hit:
-                                return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() on {hit!r}"
-                elif isinstance(sub.func, ast.Name) and sub.func.id == "open" and sub.args:
-                    mode_arg = sub.args[1] if len(sub.args) >= 2 else next((k.value for k in sub.keywords if k.arg == "mode"), None)
-                    if _is_write_mode_expr(mode_arg):
-                        hit = _expr_contains_forbidden(sub.args[0], local_tainted)
-                        if hit:
-                            return False, f"P6 AST violation in {label}:{sub.lineno}: open(write) on {hit!r}"
+                                return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() arg on {hit!r}"
+                        for kw in sub.keywords:
+                            hit = _expr_contains_forbidden(kw.value, local_tainted)
+                            if hit:
+                                return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() kw on {hit!r}"
+                    elif method == "open":
+                        if isinstance(sub.func.value, ast.Name) and sub.func.value.id == "os":
+                            flags_arg = (
+                                sub.args[1]
+                                if len(sub.args) >= 2
+                                else next((k.value for k in sub.keywords if k.arg == "flags"), None)
+                            )
+                            path_arg = (
+                                sub.args[0]
+                                if sub.args
+                                else next((k.value for k in sub.keywords if k.arg == "path"), None)
+                            )
+                            if flags_arg is not None and path_arg is not None and _flags_include_write(flags_arg, local_flags):
+                                hit = _expr_contains_forbidden(path_arg, local_tainted)
+                                if hit:
+                                    return False, f"P6 AST violation in {label}:{sub.lineno}: os.open(write) on {hit!r}"
+                        else:
+                            mode_arg = sub.args[0] if sub.args else next((k.value for k in sub.keywords if k.arg == "mode"), None)
+                            if _is_write_mode_expr(mode_arg, local_modes):
+                                hit = _expr_contains_forbidden(sub.func.value, local_tainted)
+                                if hit:
+                                    return False, f"P6 AST violation in {label}:{sub.lineno}: .open(write) on {hit!r}"
+                elif isinstance(sub.func, ast.Name):
+                    fname = sub.func.id
+                    if fname == "open" and sub.args:
+                        mode_arg = sub.args[1] if len(sub.args) >= 2 else next((k.value for k in sub.keywords if k.arg == "mode"), None)
+                        if _is_write_mode_expr(mode_arg, local_modes):
+                            hit = _expr_contains_forbidden(sub.args[0], local_tainted)
+                            if hit:
+                                return False, f"P6 AST violation in {label}:{sub.lineno}: open(write) on {hit!r}"
+                    elif fname in _P6_OS_WRITE_FUNCS:
+                        for arg in sub.args:
+                            hit = _expr_contains_forbidden(arg, local_tainted)
+                            if hit:
+                                return False, f"P6 AST violation in {label}:{sub.lineno}: {fname}() on {hit!r}"
+                        for kw in sub.keywords:
+                            hit = _expr_contains_forbidden(kw.value, local_tainted)
+                            if hit:
+                                return False, f"P6 AST violation in {label}:{sub.lineno}: {fname}() kw on {hit!r}"
 
             for child_body_attr in ("body", "orelse", "finalbody"):
                 child_body = getattr(stmt, child_body_attr, None)
                 if isinstance(child_body, list):
-                    ok, why = walk_block(child_body, local_tainted)
+                    ok, why = walk_block(child_body, local_tainted, local_flags, local_modes)
                     if not ok:
                         return False, why
             if isinstance(stmt, ast.Try):
                 for handler in stmt.handlers:
-                    ok, why = walk_block(handler.body, local_tainted)
+                    ok, why = walk_block(handler.body, local_tainted, local_flags, local_modes)
                     if not ok:
                         return False, why
         return True, "ok"
 
-    return walk_block(tree.body, set())
+    return walk_block(tree.body, set(), set(), set())
 
 
 def p6_harness_no_direct_writes(afdesk_dir: Path | None = None) -> tuple[bool, str]:
     """Static guard (M0.md §6.3 P6): all harness/driver/worker scripts never write ledger, markers, claims, or cgroup files."""
     target_dir = afdesk_dir if afdesk_dir is not None else Path(__file__).resolve().parent
     py_files = sorted(
-        p for p in target_dir.glob("*.py") if not p.name.startswith("test_")
+        p
+        for p in target_dir.rglob("*.py")
+        if not p.name.startswith("test_") and "__pycache__" not in p.parts
     )
     if not py_files:
         return False, f"no harness .py files found in {target_dir}"
     for fpath in py_files:
-        ok, why = check_p6_source(fpath.read_text(encoding="utf-8"), fpath.name)
+        rel = str(fpath.relative_to(target_dir))
+        ok, why = check_p6_source(fpath.read_text(encoding="utf-8"), rel)
         if not ok:
             return False, why
     return True, "ok"

@@ -87,7 +87,6 @@ pub const DISABLE_DEVICES: &[&str] = &[
 
 #[cfg(feature = "test-seams")]
 mod imp {
-    use std::ffi::OsStr;
     use std::fs::OpenOptions;
     use std::io::{self, Write};
     use std::path::Path;
@@ -178,7 +177,7 @@ mod imp {
         if !FAULT_POINTS.contains(&point) {
             return Err(format!("unknown fault point: {point}"));
         }
-        if let Some(path) = std::env::var_os("AF_TEST_FAULT_LOG").filter(|v| !v.is_empty())
+        if let Some(path) = env_utf8("AF_TEST_FAULT_LOG")?
             && let Err(e) = write_fault_log(Path::new(&path), point)
         {
             return Err(format!("AF_TEST_FAULT_LOG write failed: {e}"));
@@ -272,7 +271,7 @@ mod imp {
     }
 
     pub fn try_record_ts_from(
-        clock_path: Option<&OsStr>,
+        clock_path: Option<&str>,
         fallback: impl FnOnce() -> String,
     ) -> io::Result<String> {
         let Some(path) = clock_path.filter(|v| !v.is_empty()) else {
@@ -284,18 +283,26 @@ mod imp {
     }
 
     pub fn try_clock_now_from(
-        clock_path: Option<&OsStr>,
+        clock_path: Option<&str>,
         wall: impl FnOnce() -> String,
     ) -> io::Result<String> {
         let Some(path) = clock_path.filter(|v| !v.is_empty()) else {
             return Ok(wall());
         };
-        let secs = af_install::repoid::atomic_peek_u64(Path::new(path), Duration::from_secs(5))?;
-        Ok(crate::rfc3339(secs))
+        let next_secs = af_install::repoid::atomic_peek_u64(Path::new(path))?;
+        // `atomic_next_u64` stores `last_issued + 1`; subtract 1 so an immediate
+        // read-only peek matches the last-issued ledger timestamp (0s elapsed).
+        Ok(crate::rfc3339(next_secs.saturating_sub(1)))
     }
 
     pub fn record_ts_or_else(fallback: impl FnOnce() -> String) -> String {
-        let clock = std::env::var_os("AF_TEST_CLOCK");
+        let clock = match env_utf8("AF_TEST_CLOCK") {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("af: {e}");
+                std::process::exit(1);
+            }
+        };
         match try_record_ts_from(clock.as_deref(), fallback) {
             Ok(ts) => ts,
             Err(e) => {
@@ -306,13 +313,16 @@ mod imp {
     }
 
     pub fn clock_now_or_wall() -> String {
-        let clock = std::env::var_os("AF_TEST_CLOCK");
-        match try_clock_now_from(clock.as_deref(), crate::now_rfc3339) {
-            Ok(ts) => ts,
+        let clock = match env_utf8("AF_TEST_CLOCK") {
+            Ok(v) => v,
             Err(e) => {
-                eprintln!("af: AF_TEST_CLOCK peek failed: {e}");
+                eprintln!("af: {e}");
                 std::process::exit(1);
             }
+        };
+        match try_clock_now_from(clock.as_deref(), crate::now_rfc3339) {
+            Ok(ts) => ts,
+            Err(_) => crate::now_rfc3339(),
         }
     }
 
@@ -560,16 +570,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let clock_path = dir.join("clock");
-        assert!(imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).is_err());
-        assert!(imp::try_clock_now_from(Some(clock_path.as_os_str()), || "fb".into()).is_err());
+        let clock_str = clock_path.to_str().unwrap();
+        // Read-only peek on missing or existing file must NEVER create a `.clock.lock` file.
+        assert!(imp::try_clock_now_from(Some(clock_str), || "fb".into()).is_err());
+        assert!(!dir.join(".clock.lock").exists());
+        assert!(imp::try_record_ts_from(Some(clock_str), || "fb".into()).is_err());
 
         std::fs::write(&clock_path, "1700000000\n").unwrap();
-        let since = imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).unwrap();
-        let t2 = imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).unwrap();
+        let since = imp::try_record_ts_from(Some(clock_str), || "fb".into()).unwrap();
+        // Immediate peek after 1st tick matches last-issued `since` (0s elapsed).
+        let at_since = imp::try_clock_now_from(Some(clock_str), || "wall".into()).unwrap();
+        assert_eq!(at_since, since);
+        assert!(af_host::usage::Window::parse(&since, &at_since).is_some());
+
+        let t2 = imp::try_record_ts_from(Some(clock_str), || "fb".into()).unwrap();
         assert_ne!(since, t2);
         // Non-mutating peek stays in same clock domain (`since <= until`) and never increments.
-        let until =
-            imp::try_clock_now_from(Some(clock_path.as_os_str()), || "wall".into()).unwrap();
+        let until = imp::try_clock_now_from(Some(clock_str), || "wall".into()).unwrap();
+        assert_eq!(until, t2);
         assert_eq!(
             std::fs::read_to_string(&clock_path).unwrap(),
             "1700000002\n"
@@ -578,11 +596,11 @@ mod tests {
         assert!(af_host::usage::Window::parse(&since, &until).is_some());
         let elapsed = crate::project::epoch_seconds(&until).unwrap()
             - crate::project::epoch_seconds(&since).unwrap();
-        assert_eq!(elapsed, 2);
+        assert_eq!(elapsed, 1);
 
         assert_eq!(imp::try_record_ts_from(None, || "fb".into()).unwrap(), "fb");
         std::fs::write(&clock_path, "corrupt").unwrap();
-        assert!(imp::try_record_ts_from(Some(clock_path.as_os_str()), || "fb".into()).is_err());
+        assert!(imp::try_record_ts_from(Some(clock_str), || "fb".into()).is_err());
 
         let log_path = dir.join("fault.log");
         imp::write_fault_log(&log_path, "seams.selftest").unwrap();

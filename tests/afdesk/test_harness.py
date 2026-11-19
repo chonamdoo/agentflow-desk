@@ -52,12 +52,15 @@ def _setup_fixture_repo(
 def test_default_build_ignores_new_seams(tmp_path: Path):
     ok_p6, why_p6 = harness.p6_harness_no_direct_writes()
     assert ok_p6, why_p6
-    # Verify AST P6 checker catches multi-line variable writes to forbidden targets.
-    bad_ok, _ = harness.check_p6_source(
+    # Verify AST P6 checker catches multi-line writes, os.replace, Path.replace, and indirect os.open flags.
+    for snippet in (
         'p = run_dir / "ledger.jsonl"\np.write_text("x")\n',
-        "synthetic_p6_test.py",
-    )
-    assert not bad_ok, "P6 AST checker must fail on multi-line write to ledger.jsonl"
+        'p = run_dir / "ledger.jsonl"\nos.replace(tmp_file, p)\n',
+        'p = run_dir / "ledger.jsonl"\nPath(tmp_file).replace(p)\n',
+        'flags = os.O_WRONLY | os.O_CREAT\np = run_dir / "abort.intent"\nos.open(p, flags)\n',
+    ):
+        bad_ok, _ = harness.check_p6_source(snippet, "synthetic_p6_test.py")
+        assert not bad_ok, f"P6 AST checker must fail on forbidden write snippet: {snippet!r}"
 
     default_af = harness.default_af_bin()
     state_root = tmp_path / "state"
