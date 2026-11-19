@@ -464,3 +464,26 @@ def test_release_dry_run_packs_every_target_into_one_sums_file(repo: Path, af_bi
     twice = build_release(repo, af_bin, tmp_path / "w", extra=("--bin", f"{TARGET}={af_bin}"))
     assert twice.returncode == 1 and "given twice" in twice.stderr
     assert not any((tmp_path / d).exists() for d in ("x", "y", "z", "w"))
+
+
+@pytest.mark.parametrize("keyed", (False, True), ids=("bare-path", "target-keyed"))
+def test_release_dry_run_refuses_a_bin_path_with_a_newline(repo: Path, af_bin: Path, tmp_path: Path, keyed: bool):
+    """원장 해당 없음 — 설계 §32.x feat/1b-packaging(`tools/release-dry-run.sh` 줄바꿈 거부): `--bin` 값에 줄바꿈이 있으면(실제로 존재하는 실행 파일이어도) 거부하고 종료 코드 1, 출력 디렉터리는 만들지 않는다. 줄바꿈이 "<target> <path>" 목록 줄을 위조하는 길을 막는다."""
+    tricky = tmp_path / f"af\n{TARGET} forged"
+    shutil.copy(af_bin, tricky)
+    tricky.chmod(0o755)
+    assert tricky.is_file() and "\n" in tricky.name
+    value = f"{TARGET}={tricky}" if keyed else str(tricky)
+    out = tmp_path / "dist"
+    result = subprocess.run(
+        ["sh", str(repo / "tools" / "release-dry-run.sh"), "--bin", value, "--out", str(out)],
+        cwd=repo,
+        env={"PATH": "/usr/bin:/bin", "LC_ALL": "C", "SOURCE_DATE_EPOCH": "0"},
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "release-dry-run: --bin path must not contain a newline" in result.stderr
+    assert not out.exists()

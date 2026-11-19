@@ -102,6 +102,33 @@ def write_json(path: Path, value: dict) -> bytes:
     return data
 
 
+def assert_backup_precedes_write(leader: Path, live_rel: str, backup: Path, original: bytes) -> None:
+    """The backup was taken from the ORIGINAL bytes, before the live file was rewritten.
+
+    Evidence: (1) the backup file's bytes equal ``original`` captured before the run and the live
+    file now differs, so a copy of the new content (or of nothing) cannot pass; (2) the install
+    journal is write-ahead and ordered, so the backup step must come before the live-file step, and
+    the live step's ``old_digest`` must be the digest of ``original``. Limit: stdout prints its
+    ``backup:`` lines only after the writes, and the journal is the product's own intent record, not
+    a syscall trace -- the order is proven as far as the product's write-ahead log is honest.
+    """
+    live = leader / live_rel
+    digest = hashlib.sha256(original).hexdigest()
+    assert backup.read_bytes() == original
+    assert live.read_bytes() != original, "the live file must have been rewritten for this to prove anything"
+    journal = json.loads((ih.kit_dir(leader) / "install.journal.json").read_text("utf-8"))
+    assert journal["state"] == "committed", journal["state"]
+    paths = [step["path"] for step in journal["steps"]]
+    backup_rel = str(backup.relative_to(leader))
+    assert paths.count(backup_rel) == 1 and paths.count(live_rel) == 1, paths
+    backup_step = journal["steps"][paths.index(backup_rel)]
+    live_step = journal["steps"][paths.index(live_rel)]
+    assert paths.index(backup_rel) < paths.index(live_rel), f"the backup was not written before {live_rel}: {paths}"
+    assert backup_step["old_digest"] is None and backup_step["new_digest"] == digest, backup_step
+    assert live_step["old_digest"] == digest, live_step
+    assert live_step["new_digest"] == hashlib.sha256(live.read_bytes()).hexdigest() != digest, live_step
+
+
 def commands(path: Path) -> list[str]:
     return [c for _, c in ih.managed_commands(json.loads(path.read_text("utf-8")))]
 
@@ -513,7 +540,7 @@ def test_remove_v1_registrations_removes_only_exact_entries_after_a_backup(af_bi
         "permissions": {"allow": ["Bash(ls)"]},
     }
     backups = leader / ".agent-flow" / "backups" / str(gen) / "host"
-    assert (backups / ".claude" / "settings.json").read_bytes() == original
+    assert_backup_precedes_write(leader, ".claude/settings.json", backups / ".claude" / "settings.json", original)
     assert (backups / ".codex" / "hooks.json").read_bytes() == codex_bytes
     assert not codex.exists(), "a file holding only v1 entries stays"
     lines = result.stdout.splitlines()
@@ -524,6 +551,25 @@ def test_remove_v1_registrations_removes_only_exact_entries_after_a_backup(af_bi
     # The next install sees no residue and needs no flag.
     again = ih.ok_install(af_bin, leader, home)
     assert "v1 registration" not in again.stdout + again.stderr
+
+
+def test_remove_v1_registrations_backs_up_a_local_settings_file_that_loses_v1_entries(
+        af_bin: Path, leader: Path, home: Path):
+    """원장 #42 — 유지(custom 항목·다른 키 보존, 원본 백업 먼저) — 설계 §32.x `feat/1b-uninstall-v1`: v1 항목을 잃는 machine-local `.claude/settings.local.json`도 쓰기 전에 byte-exact로 백업한다(공유 `.claude/settings.json`과 같은 규칙, 백업은 local 파일 경로에 붙는다)."""
+    settings = leader / ".claude" / "settings.local.json"
+    original = write_json(settings, v1_settings(leader))
+    result = ih.ok_install(af_bin, leader, home, "--remove-v1-registrations")
+    gen = ih.kit_json(leader)["generation"]
+    backup = leader / ".agent-flow" / "backups" / str(gen) / "host" / ".claude" / "settings.local.json"
+    assert_backup_precedes_write(leader, ".claude/settings.local.json", backup, original)
+    assert not (leader / ".claude" / "settings.json").exists()
+    assert f"backup: {backup.relative_to(leader)}" in result.stdout.splitlines(), result.stdout
+    assert f"removed v1 registration: .claude/settings.local.json PreToolUse: " \
+           f"{v1_command(leader, 'guard-protected-branch.sh')}" in result.stdout.splitlines(), result.stdout
+    after = json.loads(settings.read_text("utf-8"))
+    assert after["permissions"] == {"allow": ["Bash(ls)"]}
+    assert CUSTOM in after["hooks"]["PreToolUse"][0]["hooks"]
+    assert not [c for _, c in ih.managed_commands(after) if ".agent-flow/scripts/hooks/" in c], after
 
 
 def test_remove_v1_registrations_refuses_inexact_residue_and_tracked_files(af_bin: Path, leader: Path,

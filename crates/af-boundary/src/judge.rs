@@ -1778,4 +1778,86 @@ mod tests {
         assert!(judge_command(&c, "af continue --run r2").is_some());
         assert!(judge_command(&c, "echo hi").is_some());
     }
+
+    fn norm(text: &str) -> String {
+        normalize(Path::new(text)).to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn normalize_folds_dot_dotdot_and_repeated_separators_lexically() {
+        for (input, want) in [
+            ("/a/b/c", "/a/b/c"),
+            ("/a/./b", "/a/b"),
+            ("/a/b/../c", "/a/c"),
+            ("/a/b/..", "/a"),
+            ("/a//b///c", "/a/b/c"),
+            ("/a/b/", "/a/b"),
+            ("/./a/./b/.", "/a/b"),
+            ("/a/b/../../c", "/c"),
+            ("/a/../b/../c", "/c"),
+            ("/", "/"),
+            ("/.", "/"),
+            ("a/b/../c", "a/c"),
+            ("a/./b", "a/b"),
+            ("./a/b", "a/b"),
+            ("././a", "a"),
+        ] {
+            assert_eq!(norm(input), want, "normalize({input:?})");
+        }
+    }
+
+    #[test]
+    fn normalize_never_climbs_above_the_root() {
+        for (input, want) in [
+            ("/..", "/"),
+            ("/../..", "/"),
+            ("/a/../..", "/"),
+            ("/a/../../b", "/b"),
+            ("/../a", "/a"),
+            ("/a/b/../../../../c", "/c"),
+        ] {
+            assert_eq!(norm(input), want, "normalize({input:?})");
+        }
+    }
+
+    // What this proves: the RESULT of `normalize` is purely lexical, i.e. it is
+    // the same whether or not the path exists and a symlink is never resolved.
+    // What it cannot prove: that `normalize` makes no filesystem call at all.
+    // A stray `let _ = std::fs::metadata(path);` whose result is discarded
+    // leaves the output unchanged, and a unit test has no portable way to
+    // observe a syscall (no seccomp/ptrace/mount hook without product changes),
+    // so "no filesystem access" itself is only the doc comment's promise.
+    #[test]
+    fn normalize_is_lexical_and_never_resolves_symlinks() {
+        // A path that does not exist normalises like any other.
+        assert_eq!(
+            norm("/af-no-such-dir-4d1c/x/../y/./z"),
+            "/af-no-such-dir-4d1c/y/z"
+        );
+        // A symlink is not resolved: `link/..` is the link's lexical parent
+        // (the scratch dir), not the parent of its target (`real`).
+        let root = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir");
+        let dir = root.join(format!("af-judge-normalize-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real/sub")).expect("scratch dirs");
+        std::os::unix::fs::symlink(dir.join("real/sub"), dir.join("link")).expect("symlink");
+        assert_eq!(normalize(&dir.join("link")), dir.join("link"));
+        assert_eq!(normalize(&dir.join("link").join(".")), dir.join("link"));
+        let through_link = dir.join("link").join("..").join("x");
+        assert_eq!(normalize(&through_link), dir.join("x"));
+        assert_ne!(
+            std::fs::canonicalize(dir.join("link").join(".."))
+                .expect("the filesystem resolves the link")
+                .join("x"),
+            dir.join("x"),
+            "the filesystem would have resolved it differently"
+        );
+        // The same holds when the symlink dangles.
+        std::os::unix::fs::symlink(dir.join("gone"), dir.join("dangling")).expect("symlink");
+        assert_eq!(
+            normalize(&dir.join("dangling").join("..").join("y")),
+            dir.join("y")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

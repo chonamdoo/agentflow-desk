@@ -2795,7 +2795,9 @@ pub fn run(opts: &Options) -> Outcome {
 
 #[cfg(test)]
 mod tests {
-    use super::{limit_from, not_publishable, seam_value, stop_cause, worker_exit_cause};
+    use super::{
+        bounded, bounded_as, limit_from, not_publishable, seam_value, stop_cause, worker_exit_cause,
+    };
     use af_core::record::ManagedStopped;
 
     fn stopped(exit_code: Option<i32>, signal: Option<i32>, timed_out: bool) -> ManagedStopped {
@@ -2812,6 +2814,266 @@ mod tests {
             output_truncated: false,
             spawn_errno: None,
         }
+    }
+
+    /// A scratch directory under a canonical temp root (no symlink in its own
+    /// path, which `bounded` would refuse) that removes itself.
+    struct Scratch(std::path::PathBuf);
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let root = std::fs::canonicalize(std::env::temp_dir()).expect("canonical temp dir");
+            let dir = root.join(format!("af-managed-bounded-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("scratch dir");
+            Self(dir)
+        }
+    }
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `bounded` is `bounded_as(.., false)`; the `root_tool` mode (a trusted
+    /// root-owned tool, `true`) loosens only the owner check, so every other
+    /// refusal must hold in BOTH modes and each test below runs them all.
+    const MODES: [bool; 2] = [false, true];
+
+    #[test]
+    fn bounded_returns_the_exact_bytes_of_a_regular_file_within_the_limit() {
+        let dir = Scratch::new("regular");
+        let file = dir.0.join("input.txt");
+        let bytes: &[u8] = b"exact\nbytes\x00\xff";
+        std::fs::write(&file, bytes).expect("write");
+        assert_eq!(bounded(&file, 64).expect("a regular file"), bytes);
+        // The limit is inclusive: a file of exactly `limit` bytes is read.
+        let limit = bytes.len() as u64;
+        assert_eq!(bounded(&file, limit).expect("at the limit"), bytes);
+        for root_tool in MODES {
+            assert_eq!(
+                bounded_as(&file, 64, root_tool).expect("a regular file"),
+                bytes,
+                "root_tool = {root_tool}"
+            );
+            assert_eq!(
+                bounded_as(&file, limit, root_tool).expect("at the limit"),
+                bytes,
+                "root_tool = {root_tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_refuses_a_file_over_the_limit() {
+        let dir = Scratch::new("oversize");
+        let file = dir.0.join("input.txt");
+        std::fs::write(&file, vec![b'x'; 11]).expect("write");
+        assert!(bounded(&file, 10).is_err(), "limit + 1 bytes");
+        assert!(bounded(&file, 11).is_ok(), "exactly the limit");
+        assert!(
+            bounded(&file, 0).is_err(),
+            "a zero limit refuses any content"
+        );
+        for root_tool in MODES {
+            assert!(
+                bounded_as(&file, 10, root_tool).is_err(),
+                "limit + 1 bytes, root_tool = {root_tool}"
+            );
+            assert!(
+                bounded_as(&file, 11, root_tool).is_ok(),
+                "exactly the limit, root_tool = {root_tool}"
+            );
+            assert!(
+                bounded_as(&file, 0, root_tool).is_err(),
+                "a zero limit refuses any content, root_tool = {root_tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_refuses_a_symlink_as_the_last_component() {
+        let dir = Scratch::new("last-link");
+        let target = dir.0.join("target.txt");
+        std::fs::write(&target, b"secret").expect("write");
+        let link = dir.0.join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        for root_tool in MODES {
+            assert!(
+                bounded_as(&link, 64, root_tool).is_err(),
+                "a final symlink is not followed, root_tool = {root_tool}"
+            );
+            assert!(
+                bounded_as(&target, 64, root_tool).is_ok(),
+                "the target itself is readable, root_tool = {root_tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_refuses_a_symlink_in_a_middle_component() {
+        let dir = Scratch::new("middle-link");
+        let real = dir.0.join("real");
+        std::fs::create_dir_all(&real).expect("dir");
+        std::fs::write(real.join("input.txt"), b"secret").expect("write");
+        let link = dir.0.join("linked");
+        std::os::unix::fs::symlink(&real, &link).expect("symlink");
+        for root_tool in MODES {
+            assert!(
+                bounded_as(&link.join("input.txt"), 64, root_tool).is_err(),
+                "a symlinked directory is not followed, root_tool = {root_tool}"
+            );
+            assert!(
+                bounded_as(&real.join("input.txt"), 64, root_tool).is_ok(),
+                "the same file by its real path is readable, root_tool = {root_tool}"
+            );
+        }
+    }
+
+    #[test]
+    fn bounded_refuses_a_file_with_a_second_hard_link() {
+        let dir = Scratch::new("hard-link");
+        let file = dir.0.join("input.txt");
+        std::fs::write(&file, b"data").expect("write");
+        for root_tool in MODES {
+            assert!(
+                bounded_as(&file, 64, root_tool).is_ok(),
+                "one link, root_tool = {root_tool}"
+            );
+        }
+        let second = dir.0.join("alias.txt");
+        std::fs::hard_link(&file, &second).expect("hard link");
+        assert!(bounded(&file, 64).is_err(), "nlink = 2 by the first name");
+        for root_tool in MODES {
+            assert!(
+                bounded_as(&file, 64, root_tool).is_err(),
+                "nlink = 2 by the first name, root_tool = {root_tool}"
+            );
+            assert!(
+                bounded_as(&second, 64, root_tool).is_err(),
+                "nlink = 2 by the second name, root_tool = {root_tool}"
+            );
+        }
+    }
+
+    // The owner rule: a file owned by the caller is read in both modes; a file
+    // owned by uid 0 is read only when `root_tool` is set; a file owned by any
+    // other uid is refused in both modes. Which cases can be built depends on
+    // who runs the tests, so the rule is split by what is always possible, and
+    // no part can pass without having run: a missing precondition is a failure
+    // (or an `#[ignore]` that the test summary counts as ignored), never an
+    // early `return` that libtest reports as ok.
+
+    /// A plain file owned by uid 0 that this process neither created nor can
+    /// link: a canonical path (no symlink on the way), nlink 1, readable.
+    fn uid_zero_system_file() -> Option<std::path::PathBuf> {
+        use std::os::unix::fs::MetadataExt;
+        // macOS: /etc is a symlink to /private/etc, so only the latter is canonical.
+        [
+            "/etc/passwd",
+            "/etc/hostname",
+            "/etc/group",
+            "/etc/shells",
+            "/private/etc/passwd",
+            "/private/etc/group",
+            "/private/etc/shells",
+        ]
+        .into_iter()
+        .map(std::path::PathBuf::from)
+        .find(|path| {
+            std::fs::canonicalize(path).is_ok_and(|real| &real == path)
+                && std::fs::metadata(path)
+                    .is_ok_and(|m| m.is_file() && m.uid() == 0 && m.nlink() == 1)
+                && std::fs::File::open(path).is_ok()
+        })
+    }
+
+    #[test]
+    fn a_uid_zero_system_file_for_the_owner_tests_exists_on_this_machine() {
+        // The non-root owner cases need such a file; if a machine has none this
+        // fails (with the reason) instead of letting those cases drop out.
+        assert!(
+            uid_zero_system_file().is_some(),
+            "none of the /etc or /private/etc candidates (passwd, hostname, group, shells) is a canonical plain \
+             file owned by uid 0 with nlink 1: the owner tests cannot build their uid-0 file"
+        );
+    }
+
+    #[test]
+    fn a_file_owned_by_the_caller_is_read_in_both_modes() {
+        let dir = Scratch::new("owner-own");
+        let own = dir.0.join("own.txt");
+        std::fs::write(&own, b"mine").expect("write");
+        let mut executed = 0;
+        for root_tool in MODES {
+            assert!(
+                bounded_as(&own, 64, root_tool).is_ok(),
+                "the caller's own file, root_tool = {root_tool}"
+            );
+            executed += 1;
+        }
+        assert_eq!(executed, MODES.len(), "both modes ran");
+    }
+
+    #[test]
+    fn a_file_of_another_owner_is_refused_without_root_tool_and_for_a_root_caller_in_both_modes() {
+        use std::os::unix::fs::MetadataExt;
+        let caller = rustix::process::getuid().as_raw();
+        let dir = Scratch::new("owner-other");
+        let mut refused = 0;
+        if caller == 0 {
+            // uid 0 IS the caller here, so the uid-0 acceptance cannot be told
+            // apart from the caller-owned one (see the ignored test below);
+            // the other-uid case is built with `chown`, and `root_tool` does
+            // not accept it.
+            let other = dir.0.join("other.txt");
+            std::fs::write(&other, b"theirs").expect("write");
+            std::os::unix::fs::chown(&other, Some(65534), Some(65534)).expect("chown to nobody");
+            assert_eq!(std::fs::metadata(&other).expect("stat").uid(), 65534);
+            for root_tool in MODES {
+                assert!(
+                    bounded_as(&other, 64, root_tool).is_err(),
+                    "a file of another uid is refused, root_tool = {root_tool}"
+                );
+                refused += 1;
+            }
+            assert_eq!(refused, MODES.len(), "the root branch ran in both modes");
+        } else {
+            // As a non-root user no file can be chowned: the uid-0 file is an
+            // existing system file. Without `root_tool` it is another owner's.
+            let file =
+                uid_zero_system_file().expect("a uid-0 system file (see the precondition test)");
+            assert!(
+                bounded_as(&file, 16 * 1024 * 1024, false).is_err(),
+                "a uid-0 file is refused for a non-root caller without root_tool"
+            );
+            refused += 1;
+            assert_eq!(refused, 1, "the non-root branch ran");
+        }
+        assert!(refused >= 1, "no refusal case was executed");
+    }
+
+    #[test]
+    #[ignore = "needs a NON-ROOT runner and a plain uid-0 file under /etc (as root, uid 0 is the caller and acceptance cannot be told apart from ownership); run with --ignored"]
+    fn root_tool_accepts_a_uid_zero_file_for_a_non_root_caller_and_still_applies_the_limit() {
+        let caller = rustix::process::getuid().as_raw();
+        assert_ne!(
+            caller, 0,
+            "this test only means something as a non-root caller; run it with --ignored as a non-root user"
+        );
+        let file = uid_zero_system_file().expect("a uid-0 system file (see the precondition test)");
+        let limit = 16 * 1024 * 1024;
+        assert!(
+            bounded_as(&file, limit, false).is_err(),
+            "a uid-0 file is refused for a non-root caller without root_tool"
+        );
+        assert!(
+            bounded_as(&file, limit, true).is_ok(),
+            "a uid-0 file is accepted with root_tool"
+        );
+        assert!(
+            bounded_as(&file, 0, true).is_err(),
+            "root_tool does not lift the size limit"
+        );
     }
 
     #[test]

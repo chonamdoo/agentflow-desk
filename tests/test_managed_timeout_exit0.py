@@ -55,6 +55,7 @@ from __future__ import annotations
 import os
 import signal
 import subprocess
+import time
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -160,12 +161,12 @@ def need(ok: bool, message: str) -> None:
         raise AssertionError(message)
 
 
-def reap(process: subprocess.Popen, started) -> int | None:
+def reap(process: subprocess.Popen, started, wait_s: float = WAIT_S) -> int | None:
     """Wait for the supervisor; on overrun kill its process group and each worker group ``started()`` names (read
     then: the supervisor starts the worker in a new session, so killing the supervisor leaves it running). If
     ``started()`` raises, the supervisor's group is still killed (and the workers it could not name are not); None."""
     try:
-        process.communicate(timeout=WAIT_S)
+        process.communicate(timeout=wait_s)
         return process.returncode
     except subprocess.TimeoutExpired:
         groups = [process.pid]
@@ -180,6 +181,63 @@ def reap(process: subprocess.Popen, started) -> int | None:
                 pass
         process.communicate(timeout=30)
         return None
+
+
+def _alive(pid: int) -> bool:
+    """A process that has not exited (a zombie nobody reaped yet counts as dead)."""
+    try:
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(") ", 1)[1].split()[0]
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return state != "Z"
+
+
+def _wait_dead(pid: int, seconds: float = 10.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not _alive(pid):
+            return True
+        time.sleep(0.05)
+    return not _alive(pid)
+
+
+@pytest.mark.parametrize("named_worker", (False, True), ids=("started-raises", "started-names-a-worker-group"))
+def test_reap_kills_the_supervisor_group_on_overrun_even_when_started_fails(tmp_path: Path, named_worker: bool):
+    """원장 해당 없음 — 시험 도우미 `reap`의 성질(`docs/design/proposals/managed-timeout-exit0.md`): 감독자가 시간 안에 끝나지 않으면, `started()`가 예외를 던져도(원장 읽기 실패) 감독자 프로세스 그룹은 죽이고 `None`을 돌려준다. `started()`가 이름 붙인 worker 그룹은(읽을 수 있을 때) 함께 죽인다."""
+    sleeper_file = tmp_path / "sleeper.pid"
+    worker_file = tmp_path / "worker.pid"
+    # The "supervisor": a shell with a sleeping child in its own (new-session) group; for the named case it also
+    # starts a worker in a further new session, as the real supervisor does.
+    script = f"sleep 300 & echo $! > {sleeper_file}; "
+    if named_worker:
+        script += f"setsid sh -c 'echo $$ > {worker_file}; exec sleep 300' & "
+    script += "wait"
+    process = subprocess.Popen(["sh", "-c", script], start_new_session=True,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and not (
+            sleeper_file.exists() and sleeper_file.read_text().strip()
+            and (not named_worker or (worker_file.exists() and worker_file.read_text().strip()))):
+        time.sleep(0.02)
+    sleeper = int(sleeper_file.read_text())
+    worker = int(worker_file.read_text()) if named_worker else None
+    assert _alive(sleeper) and (worker is None or _alive(worker))
+    try:
+        if named_worker:
+            started = lambda: [{"payload": {"pgid": worker}}]  # noqa: E731 — the worker is its own group leader
+        else:
+            def started():
+                raise OSError("unreadable ledger")
+
+        assert reap(process, started, wait_s=0.5) is None
+        assert process.poll() is not None, "the supervisor was left running"
+        assert _wait_dead(sleeper), "the supervisor's group survived (its child is still alive)"
+        if worker is not None:
+            assert _wait_dead(worker), "the worker group started() named survived"
+    finally:
+        for pid in (sleeper, worker):
+            if pid is not None and _alive(pid):
+                os.kill(pid, signal.SIGKILL)
 
 
 def stopped_by_the_limit(stops: list[dict]) -> None:

@@ -670,3 +670,129 @@ def test_completion_script_lists_the_verbs(af_bin: Path, tmp_path: Path):
                             capture_output=True, check=False)
     assert syntax.returncode == 0, syntax.stderr
     assert _skill(rp, "completion", "fish").returncode == 2
+
+
+# --- the environment the network tools inherit (#150) ---------------------------------------------------------
+
+# The caller's variables the network git/curl may keep (positive controls: they prove the probe sees the child's env).
+NET_KEPT = {"HTTPS_PROXY": "http://127.0.0.1:9", "SSL_CERT_FILE": "/nonexistent-ca.pem", "SSH_AUTH_SOCK": "/nonexistent-agent"}
+# Variables a caller can set that must never reach a network tool: git and curl read them as configuration.
+NET_LEAKS = {"GIT_DIR": "/nonexistent-git-dir", "CURL_HOME": "/nonexistent-curl-home", "AF_TEST_LEAK": "leak"}
+# What the shell running the fake tool adds on its own.
+SHELL_KEYS = {"PWD", "OLDPWD", "SHLVL", "_"}
+# Everything a child may carry: the controller's fixed variables plus at most the ``NET_ENV`` list (a subset of it today).
+NET_ALLOWED = {
+    "git": {"PATH", "LC_ALL", "HOME", "GIT_CONFIG_NOSYSTEM", "GIT_NO_REPLACE_OBJECTS", "GIT_GRAFT_FILE",
+            "GIT_TERMINAL_PROMPT", "GIT_CONFIG_GLOBAL"},
+    "curl": {"PATH", "LC_ALL"},
+}
+NET_ENV = {"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy",
+           "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "GIT_SSL_CAINFO", "GIT_SSL_CAPATH",
+           "REQUESTS_CA_BUNDLE", "SSH_AUTH_SOCK", "XDG_CONFIG_HOME", "USER"}
+
+FAKE_GIT = """#!/bin/sh
+# Transparent for local calls; a network call (the protocol allow-list marks it) records its environment KEYS and fails.
+case " $* " in
+*" protocol.https.allow=always "*)
+    {{ echo "== git"; /usr/bin/env | cut -d= -f1 | sort; }} >> {log}
+    echo "fatal: fake network" >&2
+    exit 1
+    ;;
+esac
+exec /usr/bin/git "$@"
+"""
+FAKE_CURL = """#!/bin/sh
+# Transparent for the install-time `--version` probe; the download (it has --proto) records its env KEYS and fails.
+case " $* " in
+*" --proto "*)
+    {{ echo "== curl"; /usr/bin/env | cut -d= -f1 | sort; }} >> {log}
+    echo "curl: (7) fake network" >&2
+    exit 7
+    ;;
+esac
+exec /usr/bin/curl "$@"
+"""
+
+
+def _fake_tool(directory: Path, name: str, template: str, log: Path) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(template.format(log=log), encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _net_children_env_keys(af_bin: Path, tmp_path: Path, caller: dict[str, str]) -> dict[str, set[str]]:
+    """Run a git-source and a tarball-source ``source add`` whose network tools are fakes that dump their env keys.
+
+    The tools are the pinned ones (``kit.json`` ``toolchain.git``/``curl``): the child's ``PATH`` is fixed by the
+    controller, so the fakes are pinned with ``--toolchain`` rather than put on the caller's ``PATH``.
+    """
+    log = tmp_path / "net-env.log"
+    toolbin = tmp_path / "toolbin"
+    git = _fake_tool(toolbin, "git", FAKE_GIT, log)
+    curl = _fake_tool(toolbin, "curl", FAKE_CURL, log)
+    rp = sh.setup(af_bin, tmp_path, install_args=("--toolchain", f"git={git}", "--toolchain", f"curl={curl}"))
+    assert ih.kit_json(rp.leader)["toolchain"]["git"]["path"] == str(git)
+    env = {**HOST, **caller}
+    _skill(rp, "source", "add", "net-git", "--kind", "git", "--url", "https://example.invalid/skills.git",
+           "--ref", "main", env=env)
+    _skill(rp, "source", "add", "net-tar", "--kind", "tarball", "--url", "http://127.0.0.1:9/skills.tar.gz", env=env)
+    seen: dict[str, set[str]] = {}
+    tool = None
+    for line in log.read_text("utf-8").splitlines():
+        if line.startswith("== "):
+            tool = line[3:]
+            seen.setdefault(tool, set())
+        else:
+            seen[tool].add(line)
+    assert set(seen) == {"git", "curl"}, f"a network tool was not reached: {sorted(seen)}"
+    return {tool: keys - SHELL_KEYS for tool, keys in seen.items()}
+
+
+# The caller sets every variable below; ``NET_ENV`` decides which of them the children keep.
+NET_CALLER = {**NET_KEPT, **NET_LEAKS, "XDG_CONFIG_HOME": "/nonexistent-xdg", "USER": "someone"}
+# Variables ``NET_ENV`` lists although its comment claims "nothing else of the caller's" (#150).
+NET_COMMENT_VIOLATIONS = {"XDG_CONFIG_HOME", "USER"}
+
+
+@pytest.fixture(scope="module")
+def net_children_keys(af_bin: Path, tmp_path_factory: pytest.TempPathFactory) -> dict[str, set[str]]:
+    """Env keys of the git and curl children for ``NET_CALLER``.
+
+    A failure to collect them must not look like the expected #150 failure: pytest applies an xfail mark to setup
+    errors too, and the xfail below expects ``AssertionError``, so this fixture raises ``RuntimeError`` instead.
+    """
+    try:
+        return _net_children_env_keys(af_bin, tmp_path_factory.mktemp("net-env"), NET_CALLER)
+    except AssertionError as error:
+        raise RuntimeError(f"the network-tool environment probe failed: {error}") from error
+
+
+def test_network_tools_do_not_inherit_git_curl_or_unlisted_caller_variables(net_children_keys: dict[str, set[str]]):
+    """원장 해당 없음 — #150·설계 §32.x `feat/1b-skill-sources`(`skill_source.rs` `NET_ENV`): 네트워크 git·curl 자식은 호출자 환경에서 프록시·CA·ssh agent 목록만 물려받는다 — `GIT_DIR`·`CURL_HOME`·임의 변수는 자식에 닿지 않는다(양성 대조: 허용 목록의 변수는 닿는다)."""
+    for tool, keys in net_children_keys.items():
+        assert not keys & set(NET_LEAKS), (tool, sorted(keys & set(NET_LEAKS)))
+        assert set(NET_KEPT) <= keys, (tool, "the probe does not see the proxy/CA/agent variables the child keeps", sorted(keys))
+        assert {"PATH", "LC_ALL"} <= keys
+        assert keys <= NET_ALLOWED[tool] | NET_ENV, (tool, sorted(keys - NET_ALLOWED[tool] - NET_ENV))
+
+
+def test_network_tools_carry_exactly_the_kept_caller_variables_plus_xdg_config_home_and_user_today(
+        net_children_keys: dict[str, set[str]]):
+    """원장 해당 없음 — #150·설계 §32.x `feat/1b-skill-sources`: 오늘의 동작을 그대로 고정한다 — 네트워크 자식의 환경 키는 호출자가 준 것 중 `NET_KEPT`에 `XDG_CONFIG_HOME`·`USER`를 더한 집합이고(그 밖의 호출자 변수는 없다), 나머지는 제어기가 고정한 변수뿐이다. 둘이 사라지면 이 시험이 RED가 되어 아래 strict xfail과 함께 #150 결정을 알린다."""
+    caller_keys = set(NET_CALLER)
+    for tool, keys in net_children_keys.items():
+        assert keys & caller_keys == set(NET_KEPT) | NET_COMMENT_VIOLATIONS, (tool, sorted(keys & caller_keys))
+        assert keys - caller_keys <= NET_ALLOWED[tool], (tool, sorted(keys - caller_keys - NET_ALLOWED[tool]))
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="#150: NET_ENV itself lists XDG_CONFIG_HOME and USER, "
+                   "so the network tools inherit them although the comment says 'nothing else of the caller's'; "
+                   "XPASSes only when NET_ENV stops passing them (then correct the comment or shrink the list, "
+                   "and drop this xfail)")
+def test_network_tools_inherit_nothing_beyond_proxy_ca_and_agent_as_the_comment_claims(
+        net_children_keys: dict[str, set[str]]):
+    """원장 해당 없음 — #150·설계 §32.x `feat/1b-skill-sources`(`NET_ENV` 주석 "the proxy, the CA bundle and the ssh agent — nothing else of the caller's"): 주석 문언대로 `XDG_CONFIG_HOME`·`USER`는 자식에 닿지 않아야 한다. 지금은 `NET_ENV` 목록이 둘을 포함해 닿으므로 strict xfail이다 — 자식 환경 수집(fixture)과 그 밖의 모든 단언은 위 일반 시험이 맡고, 여기서 실패할 수 있는 것은 아래 두 키 단언 하나뿐이며, `NET_ENV`가 두 키를 더 이상 넘기지 않을 때만 XPASS(strict라 실패로 보고)된다. 주석을 읽는 시험이 아니다."""
+    for tool, keys in net_children_keys.items():
+        assert not keys & NET_COMMENT_VIOLATIONS, (tool, sorted(keys & NET_COMMENT_VIOLATIONS))

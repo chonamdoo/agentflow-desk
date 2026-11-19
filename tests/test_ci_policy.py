@@ -239,3 +239,151 @@ def test_probe_fixture_dispatches_real_binary_without_installing_the_caller(repo
     assert {p.name for p in home.iterdir()} == {"sentinel"}
     assert (home / "sentinel").read_bytes() == b"preserve host home\n"
     assert list(temporary.iterdir()) == [], "the installed disposable fixture was removed"
+
+
+def _sh_env(*, path: str = "/usr/bin:/bin") -> dict[str, str]:
+    import os
+
+    env = {key: os.environ[key] for key in ("HOME", "LANG", "LC_ALL", "TMPDIR") if key in os.environ}
+    return {**env, "PATH": path}
+
+
+@pytest.mark.parametrize(
+    ("rc", "status"),
+    ((0, "pass"), (1, "fail"), (77, "not run"), (78, "partial")),
+)
+def test_local_ci_run_job_records_each_exit_code_as_its_own_status(repo: Path, tmp_path: Path, rc: int, status: str):
+    """원장 해당 없음 — 설계 §local-ci: 돌지 못한 단계가 있으면 job은 "partial"이고 pass가 아니다(exit 78 → partial, 77 → not run, 0만 pass, 그 밖은 fail).
+
+    ``tools/local-ci-lib.sh`` is sourced in ``sh`` with a fake job function.
+    For 77 and 78 the job calls the library's own ``skip`` / ``partial``
+    helpers (not a literal ``exit``), so a helper that stopped exiting with the
+    right code — or stopped exiting at all — changes the recorded row. The
+    command after the helper must never run, and the reason line must land in
+    the record detail.
+    """
+    import subprocess
+
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "results.tsv").write_text("", encoding="utf-8")
+    after = out / "after"
+    step = {77: 'skip "reason-line"', 78: 'partial "reason-line"'}.get(rc, f'echo "reason-line"; exit {rc}')
+    script = (
+        'set -u\n'
+        f'out={out}\n'
+        f'. {repo / "tools/local-ci-lib.sh"}\n'
+        f'job_fake() (echo "step one ran"; {step}; echo SHOULD-NOT-RUN >> "{after}")\n'
+        'run_job fake job_fake\n'
+    )
+    result = subprocess.run(["sh", "-c", script], env=_sh_env(), capture_output=True, text=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    rows = [line.split("\t") for line in (out / "results.tsv").read_text("utf-8").splitlines()]
+    assert len(rows) == 1 and rows[0][:2] == ["fake", status], rows
+    assert not after.exists(), "the command after skip/partial/exit must not run"
+    if rc == 78:
+        assert rows[0][2].endswith("passed, but not run: reason-line"), rows
+    if rc == 77:
+        assert rows[0][2] == "reason-line", rows
+    assert (status == "pass") == (rc == 0)
+
+
+def test_local_ci_missing_cargo_deny_is_not_run_and_never_a_pass(repo: Path, tmp_path: Path):
+    """원장 해당 없음 — 설계 §local-ci: cargo-deny가 없으면 job은 "not run"이고 pass에 섞이지 않으며 종료 코드는 0이다.
+
+    The real ``tools/local-ci.sh`` (with its lib) is copied into a scratch git
+    repository and run for the ``cargo-deny`` job only, with ``CARGO_DENY``
+    empty and a ``PATH`` that lacks ``cargo-deny``.
+    """
+    import shutil
+    import subprocess
+
+    project = tmp_path / "project"
+    (project / "tools").mkdir(parents=True)
+    for name in ("local-ci.sh", "local-ci-lib.sh"):
+        shutil.copy(repo / "tools" / name, project / "tools" / name)
+    subprocess.run(["git", "init", "-q", str(project)], check=True, timeout=30)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    for tool in ("git", "uname", "dirname", "head", "tail", "mkdir", "mktemp", "rm", "date", "awk", "cat", "sh"):
+        found = shutil.which(tool, path="/usr/bin:/bin")
+        assert found, tool
+        (bindir / tool).symlink_to(found)
+    assert shutil.which("cargo-deny", path=str(bindir)) is None
+    env = {**_sh_env(path=str(bindir)), "CARGO_DENY": "", "TMPDIR": str(tmp_path)}
+    result = subprocess.run(
+        ["sh", "tools/local-ci.sh", "cargo-deny"], cwd=project, env=env, capture_output=True, text=True, timeout=60
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    tsv = next((project / "target" / "local-ci").glob("*/results.tsv"))
+    rows = [line.split("\t") for line in tsv.read_text("utf-8").splitlines()]
+    assert [row[:2] for row in rows] == [["cargo-deny", "not run"]], rows
+    assert "cargo-deny not installed" in rows[0][2]
+    assert "| cargo-deny | not run |" in result.stdout
+    assert not any(row[1] == "pass" for row in rows)
+
+
+SENTINEL = "LEDGER-PAYLOAD-SENTINEL"
+
+
+@pytest.mark.parametrize(
+    ("last_line", "reassembled"),
+    (
+        ("============ 12 passed, 1 xfailed in 3.21s ============", "12 passed, 1 xfailed in 3.21s"),
+        ("3 failed, 9 passed, 2 warnings in 10.00s (0:00:10)", "3 failed, 9 passed, 2 warnings in 10.00s"),
+        ("1 error in 0.50s", "1 error in 0.50s"),
+        (f"12 passed in 3.2s {SENTINEL}", "<no pytest summary>"),
+        (f"{SENTINEL} 12 passed in 3.2s", "<no pytest summary>"),
+        (f"12 passed, {SENTINEL} in 3.2s", "<no pytest summary>"),
+        (f"12 {SENTINEL} in 3.2s", "<no pytest summary>"),
+        (f"FAILED tests/test_x.py::test_y - AssertionError: {SENTINEL}", "<no pytest summary>"),
+        (f"E   AssertionError: {SENTINEL}", "<no pytest summary>"),
+        ("", "<no pytest summary>"),
+    ),
+    ids=("passed-xfailed", "failed-warnings-timing", "error", "trailing-text", "leading-text", "inner-text",
+         "word-for-count", "failure-line", "traceback-line", "empty"),
+)
+@pytest.mark.parametrize("pytest_rc", (0, 1))
+def test_seed_check_reassembles_only_count_tokens_of_the_pytest_summary(
+        repo: Path, tmp_path: Path, last_line: str, reassembled: str, pytest_rc: int):
+    """원장 해당 없음 — 하니스 `tools/harness/seed-check.sh`(헤더 주석): pytest의 마지막 줄에서 개수·상태 토큰만 다시 조립해 stderr에 찍고, 그 밖의 텍스트(원장 payload를 실을 수 있는 traceback 포함)는 어떤 출력에도 싣지 않는다. 엄격 파싱에 실패하면 `<no pytest summary>`.
+
+    The real script runs from a scratch copy: ``cargo`` is a no-op fake, the
+    ``harness_seeds`` example is a fake executable, and ``PYTEST`` is a fake that
+    prints earlier lines carrying a sentinel plus the parametrised last line.
+    """
+    import shutil
+    import subprocess
+
+    project = tmp_path / "project"
+    (project / "tools" / "harness").mkdir(parents=True)
+    shutil.copy(repo / "tools" / "harness" / "seed-check.sh", project / "tools" / "harness" / "seed-check.sh")
+    example = project / "target" / "debug" / "examples" / "harness_seeds"
+    example.parent.mkdir(parents=True)
+    example.write_text("#!/bin/sh\necho seeds-checked\nexit 0\n", encoding="utf-8")
+    example.chmod(0o755)
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    cargo = bindir / "cargo"
+    cargo.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    cargo.chmod(0o755)
+    output = tmp_path / "pytest-output.txt"
+    output.write_text(f"E   KeyError: {SENTINEL}\n.F.\n{last_line}" + ("\n" if last_line else ""), encoding="utf-8")
+    fake = bindir / "fake-pytest"
+    fake.write_text(f"#!/bin/sh\ncat {output}\nexit {pytest_rc}\n", encoding="utf-8")
+    fake.chmod(0o755)
+    env = {
+        "PATH": f"{bindir}:/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "PYTEST": str(fake),
+        "HARNESS_SEED_DIR": str(tmp_path / "seeds"),
+    }
+    result = subprocess.run(["bash", str(project / "tools" / "harness" / "seed-check.sh")], cwd=tmp_path, env=env,
+                            capture_output=True, text=True, timeout=60)
+    assert SENTINEL not in result.stdout + result.stderr
+    assert result.stdout == "seeds-checked\n"
+    expected = ["seed dir set", f"pytest rc={pytest_rc}: {reassembled}"]
+    if pytest_rc:
+        expected.append(f"pytest failed (rc={pytest_rc}): seed ledgers are clean but the suites are not")
+    assert result.stderr.splitlines() == expected, result.stderr
+    assert result.returncode == (1 if pytest_rc else 0)
