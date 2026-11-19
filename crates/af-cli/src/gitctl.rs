@@ -136,7 +136,7 @@ impl Ctl {
             command.env("HOME", home);
         }
         let what = args.first().copied().unwrap_or("");
-        let mut child = command.spawn().map_err(|e| Failure {
+        let mut child = af_sandbox::spawn_with_pdeathsig(&mut command).map_err(|e| Failure {
             detail: format!("git {what}: cannot run {}: {e}", self.path.display()),
         })?;
         let mut stdout = child.stdout.take().expect("piped");

@@ -1013,7 +1013,9 @@ pub fn run(refresh: bool) -> Outcome {
             "agent-flow is not installed in this repository (`af install`)",
             "af install",
         ));
-        let (body, code) = body(false, hosts, checks);
+        let (mut body, code) = body(false, hosts, checks);
+        body["doctor"]["pending_cleanup"] =
+            json!(crate::control::pending_request_cleanups(&common));
         return Ok((line(&body), code));
     };
     kit_checks(&layout, &record, &mut checks);
@@ -1044,7 +1046,8 @@ pub fn run(refresh: bool) -> Outcome {
     if let Err(why) = pricing_checks(&runs, profile.as_ref(), today(), &mut checks) {
         checks.push(failed("pricing", &why));
     }
-    let (body, code) = body(true, hosts, checks);
+    let (mut body, code) = body(true, hosts, checks);
+    body["doctor"]["pending_cleanup"] = json!(crate::control::pending_request_cleanups(&common));
     Ok((line(&body), code))
 }
 

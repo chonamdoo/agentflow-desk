@@ -27,10 +27,12 @@
 //! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
+mod abort_request;
 mod claim;
 mod compose;
 mod conformance;
 mod contract;
+mod control;
 mod cost;
 mod decl;
 mod doctor;
@@ -180,7 +182,7 @@ const KNOWN: [&str; 39] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 8] = [
+const SELF_HANDLED: [&str; 9] = [
     "--version",
     "install",
     "uninstall",
@@ -189,6 +191,7 @@ const SELF_HANDLED: [&str; 8] = [
     "boundary",
     "host",
     "scope",
+    "abort",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -230,7 +233,7 @@ enum Command {
     Continue(lifecycle::ContinueOpts),
     Decl(decl::DeclCommand),
     Scope(scope::ScopeCommand),
-    Abort(lifecycle::Select),
+    Abort(lifecycle::AbortOpts),
     VerifyDone(lifecycle::Select),
     Install(Vec<String>),
     Uninstall(Vec<String>),
@@ -680,6 +683,16 @@ pub(crate) fn exit_code(decision: &Decision) -> u8 {
 }
 
 fn run(command: &Command) -> Outcome {
+    if matches!(
+        command,
+        Command::Start(_)
+            | Command::Continue(_)
+            | Command::Abort(_)
+            | Command::PlanSubmit(_)
+            | Command::Recorder(_)
+    ) {
+        control::sweep_current_repo();
+    }
     match command {
         Command::Replay(run) => replay(run),
         Command::ReplayExport(file) => export::replay_export(file),
@@ -692,11 +705,18 @@ fn run(command: &Command) -> Outcome {
         }
         Command::Decl(command) => decl::run(command),
         Command::Scope(command) => scope::run(command),
-        Command::Abort(sel) => lifecycle::abort_cmd(sel),
+        Command::Abort(opts) => {
+            if opts.request.is_some() || opts.origin.is_some() {
+                abort_request::run(opts)
+            } else {
+                lifecycle::abort_cmd(&opts.select)
+            }
+        }
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
         Command::Uninstall(args) => uninstall(args),
+        Command::Status(sel) if sel.board => control::status_board_cmd(sel),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))

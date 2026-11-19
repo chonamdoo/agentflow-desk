@@ -252,6 +252,12 @@ pub struct RunCreated {
     /// (absent in runs of earlier kits).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verify_network_probe: Option<NetworkProbe>,
+    /// M0 K7 (CONTRACTS.md §2.1): origin tag (e.g. `card:<id>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    /// M0 K7 (CONTRACTS.md §2.1): idempotent start request UUID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
 }
 
 /// A network isolation probe: whether it worked, and the errno symbol of
@@ -1300,6 +1306,12 @@ pub enum DoneDisposition {
 pub struct RunAborted {
     pub authorized_by: AuthorizedBy,
     pub recorded_by: RecordedBy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold_gen: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]

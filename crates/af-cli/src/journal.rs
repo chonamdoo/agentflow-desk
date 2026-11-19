@@ -734,6 +734,40 @@ pub fn close(ctl: &Ctl, leader: &Path, common: &Path, run: &str) -> Result<Value
     Ok(body)
 }
 
+/// Roll back a start journal under caller-held `worktree-create.lock` (CONTRACTS.md
+/// §3.4 step 6, §3.5 step 3). Unlike [`close`], if `undo` leaves any entries in `left`,
+/// the journal is kept open on disk with `last_error` updated so later sweep/abort sees it.
+pub fn rollback_request(
+    ctl: &Ctl,
+    leader: &Path,
+    common: &Path,
+    run: &str,
+) -> Result<Undone, String> {
+    let found = list(leader, common).into_iter().find(|(r, _)| r == run);
+    let journal = match found {
+        Some((_, Found::Valid(j))) => Some(*j),
+        Some((_, Found::Damaged(_))) => derived(leader, common, run),
+        None => None,
+    };
+    let run_lock = match crate::store::RunDir::open(common, run) {
+        Ok(dir) => Some(dir.lock().map_err(|e| format!("run lock: {e}"))?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot open run {run}: {e}")),
+    };
+    let done = match &journal {
+        Some(j) => j.undo(ctl, leader, common, Mode::Abort),
+        None => Undone::default(),
+    };
+    drop(run_lock);
+    if done.committed || done.left.is_empty() {
+        remove(common, run).map_err(|e| format!("cannot remove start journal: {e}"))?;
+    } else if let Some(mut j) = journal {
+        j.last_error = Some(done.left.join("; "));
+        let _ = j.save(common);
+    }
+    Ok(done)
+}
+
 /// The journal a damaged one stands for, from what the run id derives.
 fn derived(leader: &Path, common: &Path, run: &str) -> Option<Journal> {
     let expect = Expect::of(leader, common);

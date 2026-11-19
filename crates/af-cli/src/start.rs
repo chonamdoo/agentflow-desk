@@ -43,7 +43,8 @@ use crate::{VERSION, claim, decl, project, stack};
 pub const USAGE: &str = "usage: af start (--composition <id>[@<version>] [--route <file>] | \
                          --flow <id>@<version> --reason <text>) [--spec <file>] \
                          [--profile <id>[:<root>]] [--model <role>=<name>]… [--allow-dirty] \
-                         [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed]";
+                         [--reuse-existing-worktree] [--no-approval] [--budget <USD>] [--managed] \
+                         [--request-id <uuid>] [--origin <origin>] [--title <text>] [--provider claude|codex]";
 
 pub const RENDER_FORMAT: &str = af_core::render::RENDER_FORMAT;
 const LOADER_FORMAT: &str = af_core::graph::LOADER_FORMAT;
@@ -74,6 +75,11 @@ pub struct Options {
     /// §35 6 (H1): the scenario harness pins `run.created.principal: harness`.
     harness: bool,
     managed: bool,
+    /// M0 K7 (CONTRACTS.md §3.4): idempotent request UUID, origin tag, title, provider.
+    request_id: Option<String>,
+    origin: Option<String>,
+    title: Option<String>,
+    provider: Option<String>,
 }
 
 pub fn parse(args: &[String]) -> Result<Options, String> {
@@ -105,6 +111,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--reuse-existing-worktree" if !o.reuse => o.reuse = true,
             "--no-approval" if !o.no_approval && !o.harness => o.no_approval = true,
             "--harness" if !o.harness && !o.no_approval => o.harness = true,
+            "--request-id" if o.request_id.is_none() => o.request_id = Some(value(arg)?),
+            "--origin" if o.origin.is_none() => o.origin = Some(value(arg)?),
+            "--title" if o.title.is_none() => o.title = Some(value(arg)?),
+            "--provider" if o.provider.is_none() => o.provider = Some(value(arg)?),
             other => return Err(format!("unexpected argument {other:?}")),
         }
     }
@@ -2917,6 +2927,9 @@ fn carry(leader: &Path, ws: &Path, patterns: &[String]) -> Value {
 
 struct Plan {
     run: String,
+    request_id: Option<String>,
+    origin: Option<String>,
+    scope_root: Option<String>,
     ws_name: String,
     ws_path: PathBuf,
     reuse: bool,
@@ -3322,7 +3335,12 @@ fn reuse_spec_banner(
     ))
 }
 
-fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
+fn plan(
+    opts: &Options,
+    ctx: &Ctx,
+    preallocated_run: Option<String>,
+    scope_root: Option<String>,
+) -> R<Plan> {
     // Composition and declarations.
     let decls = declarations(ctx).map_err(decl_refusal)?;
     // Proposal work-type-router §3.1·§3.4: the agent's route is checked
@@ -3837,7 +3855,10 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
         banners.extend(gradle_offline_banners(p, &ctx.leader, &copies));
         init_copies.extend(copies);
     }
-    let run = uuidv7().map_err(|e| fail("io", format!("random: {e}")))?;
+    let run = match preallocated_run {
+        Some(id) => id,
+        None => uuidv7().map_err(|e| fail("io", format!("random: {e}")))?,
+    };
     let ws_name = format!("int-{run}");
     let (ws_path, branch, reuse) = match &reused {
         Some((path, branch, _)) => (path.clone(), branch.clone(), true),
@@ -3999,6 +4020,12 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     }
     if created["providers"].is_null() {
         created["providers"] = json!([]);
+    }
+    if let Some(origin) = &opts.origin {
+        created["origin"] = json!(origin);
+    }
+    if let Some(request_id) = &opts.request_id {
+        created["request_id"] = json!(request_id);
     }
     let head = observe::head_oid(&measured.snapshot);
     let nonce = nonce().map_err(|e| fail("io", format!("random: {e}")))?;
@@ -4278,6 +4305,9 @@ fn plan(opts: &Options, ctx: &Ctx) -> R<Plan> {
     }
     Ok(Plan {
         run,
+        request_id: opts.request_id.clone(),
+        origin: opts.origin.clone(),
+        scope_root,
         ws_name,
         ws_path,
         reuse,
@@ -4518,24 +4548,405 @@ fn recheck_adoption(ctx: &Ctx, plan: &Plan) -> R<()> {
     Ok(())
 }
 
-/// The write phase: under the creation lock, interrupted starts are undone,
+enum WriteOutcome {
+    Committed(Value, Vec<u8>),
+    AlreadyCommitted(String),
+}
+
+fn seam_fault(point: &str) -> R<()> {
+    crate::seams::fault(point).map_err(|(msg, rc)| Refusal {
+        rc,
+        code: "fault",
+        message: msg,
+        extra: Map::new(),
+    })
+}
+
+/// Step 0 (CONTRACTS.md §3.4): validate ALL text & request arguments BEFORE touching control.jsonl.
+fn validate_step0(opts: &Options, ctx: &Ctx) -> R<()> {
+    if let Some(req_id) = &opts.request_id
+        && !crate::control::valid_uuid(req_id)
+    {
+        return Err(refuse(
+            "invalid_request_id",
+            format!("--request-id {req_id:?} is not a valid UUID — nothing was recorded"),
+        ));
+    }
+    if let Some(origin) = &opts.origin
+        && !crate::control::valid_origin(origin)
+    {
+        return Err(refuse(
+            "invalid_origin",
+            format!(
+                "--origin {origin:?} must match ^[a-z]+:[A-Za-z0-9_-]{{1,64}}$ — nothing was recorded"
+            ),
+        ));
+    }
+    if let Some(provider) = &opts.provider
+        && !crate::control::valid_provider(provider)
+    {
+        return Err(refuse(
+            "invalid_provider",
+            format!("--provider {provider:?} must be `claude` or `codex` — nothing was recorded"),
+        ));
+    }
+    let text_fields: [(&str, Option<&str>); 8] = [
+        ("--title", opts.title.as_deref()),
+        ("--reason", opts.reason.as_deref()),
+        ("--origin", opts.origin.as_deref()),
+        ("--flow", opts.flow.as_deref()),
+        ("--composition", opts.composition.as_deref()),
+        ("--profile", opts.profile.as_deref()),
+        ("--spec", opts.spec.as_deref()),
+        ("--route", opts.route.as_deref()),
+    ];
+    for (flag, val) in text_fields {
+        if let Some(text) = val
+            && af_core::secret::secret_shaped(text).is_some()
+        {
+            return Err(refuse(
+                "secret_shaped",
+                format!("{flag} is secret-shaped — nothing was recorded"),
+            ));
+        }
+    }
+    for model in &opts.models {
+        if af_core::secret::secret_shaped(model).is_some() {
+            return Err(refuse(
+                "secret_shaped",
+                "--model is secret-shaped — nothing was recorded",
+            ));
+        }
+    }
+    // Validate flow/composition exists before writing control.jsonl.
+    if let Some(comp) = &opts.composition {
+        let kit = kit_compositions();
+        let (id, version) = match comp.split_once('@') {
+            Some((id, v)) => (id, Some(v)),
+            None => (comp.as_str(), None),
+        };
+        let valid_opt_in = OPT_IN
+            .iter()
+            .any(|(i, v)| *i == id && version.is_none_or(|w| w.parse::<u64>().ok() == Some(*v)));
+        let valid_kit = kit.get(id).is_some_and(|versions| {
+            version.is_none_or(|w| {
+                w.parse::<u64>()
+                    .ok()
+                    .is_some_and(|vn| versions.contains(&vn))
+            })
+        });
+        if !valid_opt_in && !valid_kit {
+            return Err(refuse(
+                "unknown_composition",
+                format!("unknown composition {comp:?} — nothing was recorded"),
+            ));
+        }
+    }
+    // Check spec file for secret_shaped lines before writing control.jsonl.
+    if let Some(spec_arg) = &opts.spec {
+        let path = ctx.cwd.join(spec_arg);
+        if let Ok(bytes) = fs::read(&path)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Ok(doc) = parse_spec_doc(text)
+        {
+            for (i, item) in doc.items.iter().enumerate() {
+                if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or(""))
+                    .is_some()
+                {
+                    return Err(refuse(
+                        "secret_shaped",
+                        format!(
+                            "spec.baselined.payload.items[{i}].requirement is secret-shaped — nothing was recorded"
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+enum PreparedRequest {
+    AlreadyCommitted(String),
+    Proceed {
+        run_id: Option<String>,
+        scope_root: Option<String>,
+    },
+}
+
+/// Steps 1-5 and 5a (CONTRACTS.md §3.4, §4.6).
+fn prepare_request(opts: &Options, ctx: &Ctx) -> R<PreparedRequest> {
+    let state = state_root()?;
+    let template_scope_root = af_sandbox::cgroup::Root::from_template(&state)
+        .ok()
+        .flatten()
+        .map(|r| r.path().to_string_lossy().into_owned());
+
+    if opts.request_id.is_none() && opts.origin.is_none() {
+        return Ok(PreparedRequest::Proceed {
+            run_id: None,
+            scope_root: template_scope_root,
+        });
+    }
+
+    let ctl_lock = crate::control::TimedLock::acquire(
+        &crate::control::control_lock_path(&ctx.common),
+        "start",
+        std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+        None,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => Refusal {
+            rc: 3,
+            code: "busy",
+            message: m,
+            extra: Map::new(),
+        },
+        crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
+    })?;
+
+    let ctl_state = crate::control::read(&ctx.common)
+        .map_err(|e| fail("io", format!("{e}")))?
+        .unwrap_or_default();
+
+    // Step 2: tombstone check.
+    if let Some(req_id) = &opts.request_id
+        && ctl_state.cancellation(req_id).is_some()
+    {
+        return Err(refuse(
+            "start_cancelled",
+            format!("start request {req_id} was cancelled"),
+        ));
+    }
+
+    // Step 3: existing start.requested for this request_id.
+    let existing = opts
+        .request_id
+        .as_deref()
+        .and_then(|id| ctl_state.request(id))
+        .cloned();
+    if let Some(ref req) = existing
+        && crate::control::ledger_exists(&ctx.common, &req.run)
+    {
+        drop(ctl_lock);
+        return Ok(PreparedRequest::AlreadyCommitted(req.run.clone()));
+    }
+
+    // Step 4: origin conflict check (single pending request / single non-terminal run per origin).
+    if let Some(origin) = &opts.origin {
+        if let Some(latest) = ctl_state.latest_request_for_origin(origin)
+            && opts.request_id.as_deref() != Some(latest.request_id.as_str())
+        {
+            let has_genesis = crate::control::ledger_exists(&ctx.common, &latest.run);
+            let is_tombstoned = ctl_state.cancellation(&latest.request_id).is_some();
+            if !has_genesis && !is_tombstoned {
+                return Err(refuse(
+                    "conflict_state",
+                    format!(
+                        "origin {origin} already has an in-flight start request {}",
+                        latest.request_id
+                    ),
+                ));
+            }
+            if has_genesis && !crate::seams::disabled("origin_single_run") {
+                let d = crate::control::run_desired(&ctx.common, &latest.run);
+                if d != "aborted" && d != "done" {
+                    return Err(refuse(
+                        "conflict_state",
+                        format!(
+                            "origin {origin} already has a non-terminal run {} ({d})",
+                            latest.run
+                        ),
+                    ));
+                }
+            }
+        }
+        if !crate::seams::disabled("origin_single_run") {
+            let exclude = existing.as_ref().map(|r| r.run.as_str());
+            if crate::control::has_live_run_for_origin(&ctx.common, origin, exclude) {
+                return Err(refuse(
+                    "conflict_state",
+                    format!("origin {origin} already has a non-terminal run"),
+                ));
+            }
+        }
+    }
+
+    let Some(req_id) = opts.request_id.as_deref() else {
+        drop(ctl_lock);
+        return Ok(PreparedRequest::Proceed {
+            run_id: None,
+            scope_root: template_scope_root,
+        });
+    };
+
+    // Step 5: allocate or reuse run_id, append `start.requested`, release control.lock, flush requested line.
+    let (run_id, scope_root, origin_str) = match existing {
+        Some(req) => (req.run, req.scope_root.or(template_scope_root), req.origin),
+        None => {
+            let run = uuidv7().map_err(|e| fail("io", format!("random: {e}")))?;
+            let origin_str = opts.origin.clone().unwrap_or_default();
+            let mut payload = json!({
+                "request_id": req_id,
+                "origin": origin_str,
+                "run": run,
+                "by": ctx.principal.kind(),
+            });
+            if let Some(title) = &opts.title {
+                payload["title"] = json!(title);
+            }
+            if let Some(provider) = &opts.provider {
+                payload["provider"] = json!(provider);
+            }
+            if let Some(sr) = &template_scope_root {
+                payload["scope_root"] = json!(sr);
+            }
+            crate::control::append_under_lock(&ctx.common, &ctl_lock, "start.requested", payload)
+                .map_err(|e| fail("io", format!("{e}")))?;
+            (run, template_scope_root, origin_str)
+        }
+    };
+    drop(ctl_lock);
+
+    let req_line = crate::line(&json!({
+        "requested": req_id,
+        "origin": origin_str,
+        "run": run_id,
+    }));
+    {
+        let mut out = io::stdout().lock();
+        let _ = out.write_all(req_line.as_bytes());
+        let _ = out.flush();
+    }
+    seam_fault("start.requested")?;
+
+    // Step 5a: join start scope `start-<req[..12]>` (CONTRACTS.md §4.6).
+    if !crate::seams::disabled("start_scope")
+        && let Some(ref sr) = scope_root
+        && !crate::control::self_in_scope(Some(&state), Some(sr))
+        && let Some(root) = crate::control::open_root_for_scope(Some(&state), Some(sr))
+    {
+        let start_leaf = root
+            .start_scope(req_id)
+            .map_err(|e| fail("io", format!("start scope: {e}")))?;
+        if start_leaf.populated().unwrap_or(false) {
+            if crate::control::start_scope_has_live_starter(&ctx.common, &start_leaf) {
+                return Err(Refusal {
+                    rc: 3,
+                    code: "busy",
+                    message: format!(
+                        "start request {req_id} already has a live starter in its start scope"
+                    ),
+                    extra: Map::new(),
+                });
+            }
+            let _ = start_leaf.kill(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        }
+        start_leaf
+            .join_self()
+            .map_err(|e| fail("io", format!("start scope join: {e}")))?;
+        seam_fault("start.scope_joined")?;
+    }
+
+    seam_fault("start.before_create_lock")?;
+
+    Ok(PreparedRequest::Proceed {
+        run_id: Some(run_id),
+        scope_root,
+    })
+}
+
+/// Build the idempotent rc 0 start report from an already-committed run ledger.
+fn existing_run_report(ctx: &Ctx, run: &str) -> R<(String, u8)> {
+    let ledger_path = ctx
+        .common
+        .join("agent-flow")
+        .join("runs")
+        .join(run)
+        .join("ledger.jsonl");
+    let genesis = fs::read(&ledger_path).map_err(|e| fail("io", format!("ledger: {e}")))?;
+    let read = af_core::read(&genesis, run);
+    let decision = af_core::decide_read(&read);
+    let ws_alloc = read.ledger.records.iter().find_map(|r| match &r.payload {
+        af_core::record::Payload::WsAllocated(w) => Some(w),
+        _ => None,
+    });
+    let ws_name = ws_alloc
+        .map(|w| w.ws.clone())
+        .unwrap_or_else(|| format!("int-{run}"));
+    let ws_json = match ws_alloc {
+        Some(w) => json!({
+            "name": w.ws,
+            "path": w.path,
+            "branch": w.branch,
+            "base_oid": w.base_oid,
+        }),
+        None => json!({"name": ws_name}),
+    };
+    let report = json!({
+        "run": run,
+        "ws": ws_json,
+        "decision": serde_json::to_value(&decision).expect("serialises"),
+        "idempotent": true,
+    });
+    let status = project::status_json(run, &ws_name, &read.ledger.records, &decision, None);
+    let mut out = crate::line(&report);
+    out.push_str(&project::v1_lines(&status));
+    Ok((out, crate::exit_code(&decision)))
+}
+
+/// Write `<run_dir>/scope.json` when a template `<state>/scope.json` exists (CONTRACTS.md §4.2).
+fn write_run_scope_json(
+    common: &Path,
+    run: &str,
+    state: &Path,
+    scope_root: Option<&str>,
+) -> io::Result<()> {
+    let root_path = match scope_root {
+        Some(r) => r.to_owned(),
+        None => match af_sandbox::cgroup::read_scope_json(state)? {
+            Some(cfg) => cfg.root.to_string_lossy().into_owned(),
+            None => return Ok(()),
+        },
+    };
+    let run_dir = common.join("agent-flow").join("runs").join(run);
+    let body = json!({
+        "schema": 1,
+        "root": root_path,
+        "grade": "A",
+        "state_root": state.to_string_lossy(),
+    });
+    let bytes = serde_json::to_vec(&body).expect("serialises");
+    let tmp = run_dir.join(format!(".scope.json.tmp-{}", std::process::id()));
+    let write_res = (|| -> io::Result<()> {
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, run_dir.join("scope.json"))?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+/// The write phase: under the creation lock (caller-held), interrupted starts are undone,
 /// the adoption is re-checked, and every effect is journaled before it is
 /// taken. Returns the setup report and the sealed genesis ledger.
-fn write(ctx: &Ctx, plan: &Plan) -> R<(Value, Vec<u8>)> {
+fn write_with_lock(
+    ctx: &Ctx,
+    plan: &Plan,
+    _create_lock: &crate::control::TimedLock,
+) -> R<WriteOutcome> {
     let io_fail = |what: &str, e: io::Error| fail("io", format!("{what}: {e}"));
     if fault("delay_before_write") {
         std::thread::sleep(std::time::Duration::from_millis(1500));
     }
-    // Serialize workspace creation of the repository (T6).
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(journal::lock_path(&ctx.common))
-        .map_err(|e| io_fail("worktree-create.lock", e))?;
-    lock.lock()
-        .map_err(|e| io_fail("worktree-create.lock", e))?;
     // Interrupted starts of other processes are only reported (§6 3차 리뷰):
     // `af abort --run <id>` undoes them.
     recheck_adoption(ctx, plan)?;
@@ -4560,27 +4971,38 @@ fn write(ctx: &Ctx, plan: &Plan) -> R<(Value, Vec<u8>)> {
         .map_err(|e| io_fail("start journal", e))?;
     let mut held = None;
     let result = write_journaled(ctx, plan, &mut j, &mut held);
-    if result.is_err() {
-        if fault("fail_before_claim_slow") {
-            std::thread::sleep(std::time::Duration::from_millis(1500));
+    match &result {
+        Err(refusal) if refusal.code == "start_cancelled" => {
+            // CONTRACTS.md §3.4 step 7: tombstoned starter MUST NOT self-rollback
+            // (it cannot confirm start_scope is empty; out-of-scope abort/sweep cleans up).
+            drop(held);
         }
-        // Undo exactly what the journal names while still holding the run
-        // lock (§6 3차 리뷰); what this process cannot undo stays journaled
-        // for `abort --run` (resume-closed).
-        let done = j.undo(&ctx.ctl, &ctx.leader, &ctx.common, journal::Mode::InProcess);
-        if done.committed || done.left.is_empty() {
+        Err(_) => {
+            if fault("fail_before_claim_slow") {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+            // Undo exactly what the journal names while still holding the run
+            // lock (§6 3차 리뷰); what this process cannot undo stays journaled
+            // for `abort --run` (resume-closed).
+            let done = j.undo(&ctx.ctl, &ctx.leader, &ctx.common, journal::Mode::InProcess);
+            if done.committed || done.left.is_empty() {
+                let _ = j.finish(&ctx.common);
+            } else {
+                j.last_error = Some(done.left.join("; "));
+                let _ = j.save(&ctx.common);
+            }
+            drop(held);
+        }
+        Ok(WriteOutcome::AlreadyCommitted(_)) => {
+            drop(held);
             let _ = j.finish(&ctx.common);
-        } else {
-            j.last_error = Some(done.left.join("; "));
-            let _ = j.save(&ctx.common);
         }
-        drop(held);
-    } else {
-        drop(held);
-        j.finish(&ctx.common)
-            .map_err(|e| io_fail("start journal", e))?;
+        Ok(WriteOutcome::Committed(_, _)) => {
+            drop(held);
+            j.finish(&ctx.common)
+                .map_err(|e| io_fail("start journal", e))?;
+        }
     }
-    drop(lock);
     result
 }
 
@@ -4589,7 +5011,7 @@ fn write_journaled(
     plan: &Plan,
     j: &mut Journal,
     held: &mut Option<crate::store::RunLock>,
-) -> R<(Value, Vec<u8>)> {
+) -> R<WriteOutcome> {
     let io_fail = |what: &str, e: io::Error| fail("io", format!("{what}: {e}"));
     let common = &ctx.common;
     if !plan.reuse {
@@ -4639,6 +5061,7 @@ fn write_journaled(
             std::process::abort();
         }
     }
+    seam_fault("start.worktree")?;
     let registration = af_boundary::repo::registration(common, &plan.ws_path).ok_or_else(|| {
         fail(
             "io",
@@ -4752,12 +5175,64 @@ fn write_journaled(
         dir.write_in(run_lock, &sub, file, bytes)
             .map_err(|e| io_fail("bundle copy", e))?;
     }
-    dir.write_genesis(run_lock, &genesis)
-        .map_err(|e| io_fail("ledger", e))?;
+    // Step 7 (CONTRACTS.md §3.4): re-acquire control.lock before genesis, re-check
+    // tombstone / idempotent genesis / origin conflict, then write genesis + scope.json.
+    if plan.request_id.is_some() || plan.origin.is_some() {
+        let ctl_lock = crate::control::TimedLock::acquire(
+            &crate::control::control_lock_path(common),
+            "start-genesis",
+            std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+            None,
+        )
+        .map_err(|e| match e {
+            crate::control::LockError::Busy(m) => Refusal {
+                rc: 3,
+                code: "busy",
+                message: m,
+                extra: Map::new(),
+            },
+            crate::control::LockError::Io(ioe) => io_fail("control.lock", ioe),
+        })?;
+        let ctl_state = crate::control::read(common)
+            .map_err(|e| fail("io", format!("{e}")))?
+            .unwrap_or_default();
+        if let Some(req_id) = &plan.request_id
+            && ctl_state.cancellation(req_id).is_some()
+        {
+            return Err(refuse(
+                "start_cancelled",
+                format!("start request {req_id} was cancelled before genesis"),
+            ));
+        }
+        if crate::control::ledger_exists(common, &plan.run) {
+            return Ok(WriteOutcome::AlreadyCommitted(plan.run.clone()));
+        }
+        if let Some(origin) = &plan.origin
+            && !crate::seams::disabled("origin_single_run")
+            && crate::control::has_live_run_for_origin(common, origin, Some(&plan.run))
+        {
+            return Err(refuse(
+                "conflict_state",
+                format!("origin {origin} already has a non-terminal run"),
+            ));
+        }
+        seam_fault("start.final_checked")?;
+        write_run_scope_json(common, &plan.run, &plan.state, plan.scope_root.as_deref())
+            .map_err(|e| io_fail("scope.json", e))?;
+        dir.write_genesis(run_lock, &genesis)
+            .map_err(|e| io_fail("ledger", e))?;
+        drop(ctl_lock);
+    } else {
+        write_run_scope_json(common, &plan.run, &plan.state, plan.scope_root.as_deref())
+            .map_err(|e| io_fail("scope.json", e))?;
+        dir.write_genesis(run_lock, &genesis)
+            .map_err(|e| io_fail("ledger", e))?;
+    }
     // The commit point (§6 v2.10.11): from here the run exists.
     if fault("kill_after_genesis") {
         std::process::abort();
     }
+    seam_fault("start.genesis")?;
     j.genesis_digest = Some(af_core::ledger::sha256_hex(&genesis));
     j.save(common).map_err(|e| io_fail("start journal", e))?;
     if fault("fail_before_claim") || fault("fail_before_claim_slow") {
@@ -4773,15 +5248,86 @@ fn write_journaled(
     j.claim = true;
     j.save(common).map_err(|e| io_fail("start journal", e))?;
     claim::publish(&ctx.leader, &plan.run, &bytes).map_err(|e| io_fail("claim", e))?;
-    Ok((setup, genesis))
+    Ok(WriteOutcome::Committed(setup, genesis))
 }
 
 pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
     let opts = parse(args).map_err(|e| (format!("start: {e}\n{USAGE}"), 2))?;
     let outcome = (|| -> R<(String, u8)> {
         let ctx = context(&opts)?;
-        let plan = plan(&opts, &ctx)?;
-        let (setup, genesis) = write(&ctx, &plan)?;
+        // Step 0: validate all args before touching control.jsonl.
+        validate_step0(&opts, &ctx)?;
+        // Steps 1-5 & 5a: request registration, origin conflict check, start scope.
+        let (pre_run, scope_root) = match prepare_request(&opts, &ctx)? {
+            PreparedRequest::AlreadyCommitted(run_id) => {
+                return existing_run_report(&ctx, &run_id);
+            }
+            PreparedRequest::Proceed { run_id, scope_root } => (run_id, scope_root),
+        };
+        // Step 6: acquire worktree-create.lock (60s + .owner), re-check tombstone/genesis,
+        // roll back any dead starter's journal before touching worktree.
+        let create_lock = crate::control::TimedLock::acquire(
+            &journal::lock_path(&ctx.common),
+            "start",
+            std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+            None,
+        )
+        .map_err(|e| match e {
+            crate::control::LockError::Busy(m) => Refusal {
+                rc: 3,
+                code: "busy",
+                message: m,
+                extra: Map::new(),
+            },
+            crate::control::LockError::Io(ioe) => {
+                fail("io", format!("worktree-create.lock: {ioe}"))
+            }
+        })?;
+        if let Some(ref req_id) = opts.request_id {
+            let ctl_state = crate::control::read(&ctx.common)
+                .map_err(|e| fail("io", format!("{e}")))?
+                .unwrap_or_default();
+            if ctl_state.cancellation(req_id).is_some() {
+                drop(create_lock);
+                return Err(refuse(
+                    "start_cancelled",
+                    format!("start request {req_id} was cancelled"),
+                ));
+            }
+            if let Some(ref rid) = pre_run {
+                if crate::control::ledger_exists(&ctx.common, rid) {
+                    drop(create_lock);
+                    return existing_run_report(&ctx, rid);
+                }
+                if journal::exists(&ctx.common, rid) {
+                    let undone = journal::rollback_request(&ctx.ctl, &ctx.leader, &ctx.common, rid)
+                        .map_err(|e| fail("io", format!("start journal rollback: {e}")))?;
+                    if undone.committed {
+                        drop(create_lock);
+                        return existing_run_report(&ctx, rid);
+                    }
+                    if !undone.left.is_empty() {
+                        drop(create_lock);
+                        return Err(fail(
+                            "io",
+                            format!(
+                                "incomplete rollback of previous start journal for {rid}: {}",
+                                undone.left.join("; ")
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        let plan = plan(&opts, &ctx, pre_run, scope_root)?;
+        let write_outcome = write_with_lock(&ctx, &plan, &create_lock)?;
+        drop(create_lock);
+        let (setup, genesis) = match write_outcome {
+            WriteOutcome::AlreadyCommitted(run_id) => {
+                return existing_run_report(&ctx, &run_id);
+            }
+            WriteOutcome::Committed(setup, genesis) => (setup, genesis),
+        };
         for note in setup["host_notes"].as_array().into_iter().flatten() {
             if let Some(note) = note.as_str() {
                 eprintln!("start: {note}");

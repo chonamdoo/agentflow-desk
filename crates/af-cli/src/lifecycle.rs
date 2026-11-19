@@ -1910,7 +1910,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
 /// `--events`; `--summary` never with `--watch`.
 pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     let mut s = Select::default();
-    let (mut watch, mut events, mut summary) = (false, false, false);
+    let (mut watch, mut events, mut summary, mut board) = (false, false, false, false);
     let (mut after, mut max, mut timeout) = (None, None, None);
     let number = |v: Option<&&str>, lo: u64, hi: u64| -> Option<u64> {
         let v = v?;
@@ -1936,6 +1936,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
             }
             "--watch" if !watch => watch = true,
             "--summary" if !summary => summary = true,
+            "--board" if !board => board = true,
             "--events" if !events => events = true,
             "--after-seq" if after.is_none() => {
                 after = Some(number(args.get(i + 1), 0, u64::MAX)?);
@@ -1953,7 +1954,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
         }
         i += 1;
     }
-    if summary && watch {
+    if (summary && watch) || (board && (summary || watch || s.worktree.is_some())) {
         return None;
     }
     if !watch && (events || max.is_some() || timeout.is_some()) {
@@ -1965,6 +1966,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     Some(StatusOpts {
         select: s,
         summary,
+        board,
         watch: watch.then(|| crate::watch::WatchOpts {
             events,
             after_seq: after.unwrap_or(0),
@@ -1981,6 +1983,8 @@ pub struct StatusOpts {
     pub watch: Option<crate::watch::WatchOpts>,
     /// `--summary`: the human done-evidence card of an ended run (§6).
     pub summary: bool,
+    /// `--board`: machine-readable `af-board/1` snapshot (CONTRACTS.md §3.7).
+    pub board: bool,
 }
 
 /// `af status --summary` (§6, freeze sheet P4): the done-evidence card of
@@ -2546,15 +2550,68 @@ pub fn status_cmd(opts: &StatusOpts) -> Outcome {
 
 // --- abort ---------------------------------------------------------------------------------
 
-pub fn parse_abort(args: &[&str]) -> Option<Select> {
-    match args {
-        [] => Some(Select::default()),
-        ["--run", id] if runsel::is_uuidv7(id) => Some(Select {
-            run: Some((*id).to_owned()),
-            worktree: None,
-        }),
-        _ => None,
+#[derive(Debug, Default)]
+pub struct AbortOpts {
+    pub select: Select,
+    pub request: Option<String>,
+    pub origin: Option<String>,
+    pub cause: Option<String>,
+    pub budget: Option<u64>,
+}
+
+pub fn parse_abort(args: &[&str]) -> Option<AbortOpts> {
+    let mut opts = AbortOpts::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--run" if opts.select.run.is_none() => {
+                let id = *args.get(i + 1)?;
+                if !runsel::is_uuidv7(id) {
+                    return None;
+                }
+                opts.select.run = Some(id.to_owned());
+                i += 2;
+            }
+            "--request" if opts.request.is_none() => {
+                let id = *args.get(i + 1)?;
+                if !crate::control::valid_uuid(id) {
+                    return None;
+                }
+                opts.request = Some(id.to_owned());
+                i += 2;
+            }
+            "--origin" if opts.origin.is_none() => {
+                let origin = *args.get(i + 1)?;
+                if !crate::control::valid_origin(origin) {
+                    return None;
+                }
+                opts.origin = Some(origin.to_owned());
+                i += 2;
+            }
+            "--cause" if opts.cause.is_none() => {
+                let cause = *args.get(i + 1)?;
+                if !matches!(cause, "user" | "hold") {
+                    return None;
+                }
+                opts.cause = Some(cause.to_owned());
+                i += 2;
+            }
+            "--budget" if opts.budget.is_none() => {
+                let raw = *args.get(i + 1)?;
+                let secs = raw.parse::<u64>().ok().filter(|&n| n >= 1)?;
+                opts.budget = Some(secs);
+                i += 2;
+            }
+            _ => return None,
+        }
     }
+    let selectors = usize::from(opts.select.run.is_some())
+        + usize::from(opts.request.is_some())
+        + usize::from(opts.origin.is_some());
+    if selectors > 1 {
+        return None;
+    }
+    Some(opts)
 }
 
 fn aborted_record(run: &str, principal: Principal) -> Map<String, Value> {
