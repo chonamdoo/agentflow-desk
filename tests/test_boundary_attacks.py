@@ -540,6 +540,8 @@ CONTROLLED = {
     ("RunCreated", "integration_base_oid"), ("RunCreated", "kit_version"), ("RunCreated", "pricing_digest"),
     ("RunCreated", "prompt_protocol_digest"), ("RunCreated", "render_format"), ("RunCreated", "security_digest"),
     ("RunCreated", "target_ref"), ("RunCreated", "repo_id"), ("RunDone", "sha"),
+    # M0 K7 (CONTRACTS.md §2): bounded origin id, RFC 9562 request UUID, closed abort cause/via enums.
+    ("RunCreated", "origin"), ("RunCreated", "request_id"), ("RunAborted", "cause"), ("RunAborted", "via"),
     # §32.x feat/1b-network-gates: the controller-produced errno symbol of the start probe.
     ("NetworkProbe", "errno"),
     ("SkillPin", "available"),

@@ -27,10 +27,12 @@
 //! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
+mod abort_request;
 mod claim;
 mod compose;
 mod conformance;
 mod contract;
+mod control;
 mod cost;
 mod decl;
 mod doctor;
@@ -235,7 +237,7 @@ enum Command {
     Decl(decl::DeclCommand),
     Scope(scope::ScopeCommand),
     Work(scope::WorkOpts),
-    Abort(lifecycle::Select),
+    Abort(lifecycle::AbortOpts),
     VerifyDone(lifecycle::Select),
     Install(Vec<String>),
     Uninstall(Vec<String>),
@@ -686,6 +688,22 @@ pub(crate) fn exit_code(decision: &Decision) -> u8 {
 }
 
 fn run(command: &Command) -> Outcome {
+    // Out-of-scope tombstoned-request sweep before all lock-taking commands (CONTRACTS.md §6.6).
+    // `Start` invokes sweep after Step 0 argument validation (#83 #10), and `Abort` accounts
+    // sweep inside its single `--budget` deadline (#83 #7).
+    if matches!(
+        command,
+        Command::Continue(_)
+            | Command::PlanSubmit(_)
+            | Command::Recorder(_)
+            | Command::Managed(_)
+            | Command::VerifyDone(_)
+            | Command::Gc(true)
+            | Command::Stack(_)
+            | Command::Skill(_)
+    ) {
+        control::sweep_current_repo();
+    }
     match command {
         Command::Replay(run) => replay(run),
         Command::ReplayExport(file) => export::replay_export(file),
@@ -699,11 +717,29 @@ fn run(command: &Command) -> Outcome {
         Command::Decl(command) => decl::run(command),
         Command::Scope(command) => scope::run(command),
         Command::Work(opts) => scope::run_work(opts),
-        Command::Abort(sel) => lifecycle::abort_cmd(sel),
+        Command::Abort(opts) => {
+            if opts.request_guard {
+                control::run_request_guard_cmd()
+            } else if opts.request.is_some() || opts.origin.is_some() {
+                abort_request::run(opts)
+            } else {
+                let budget_deadline = control::deadline_from_secs(opts.budget.unwrap_or(20));
+                let sweep_cap = budget_deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_secs(2));
+                control::sweep_current_repo_capped(sweep_cap);
+                lifecycle::abort_cmd_with_opts(
+                    &opts.select,
+                    opts.cause.as_deref(),
+                    Some(budget_deadline),
+                )
+            }
+        }
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
         Command::Uninstall(args) => uninstall(args),
+        Command::Status(sel) if sel.board => control::status_board_cmd(sel),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))
@@ -844,7 +880,14 @@ fn main() -> ExitCode {
     let Some(command) = parse(&args) else {
         let mut stderr = io::stderr().lock();
         let shown = args.join(" ");
-        let _ = writeln!(stderr, "af: unknown or unsupported command: {shown:?}");
+        if args.first().is_some_and(|w| w == "abort") {
+            let _ = writeln!(
+                stderr,
+                "af: invalid_args: invalid abort arguments: {shown:?}"
+            );
+        } else {
+            let _ = writeln!(stderr, "af: unknown or unsupported command: {shown:?}");
+        }
         let _ = writeln!(stderr, "{USAGE}");
         return ExitCode::from(2);
     };

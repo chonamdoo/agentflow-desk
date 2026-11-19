@@ -40,6 +40,7 @@ pub use protect::{Conflict, launchable_checked};
 pub use supervise::{
     KILL_GRACE, LeafAdmission, LeafCleanupStatus, LeafPostCleanup, Limits, Outcome,
     PostCleanupReason, StdioMode, interrupt_handlers, interrupted, run_admitted_in_leaf,
+    spawn_detached,
     spawn_with_pdeathsig, still_running,
 };
 

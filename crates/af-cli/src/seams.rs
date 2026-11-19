@@ -54,7 +54,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "reconcile.emptied",
 ];
 
-/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 22 devices).
+/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 23 devices).
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
 pub const DISABLE_DEVICES: &[&str] = &[
     "sweep",
@@ -84,6 +84,7 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "start_scope",
     "start_scope_unique",
     "origin_single_run",
+    "start_scope_unique",
 ];
 
 #[cfg(feature = "test-seams")]

@@ -640,6 +640,33 @@ pub fn dup_fd_to_file(fd: i32) -> io::Result<std::fs::File> {
     Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(duped) })
 }
 
+/// Spawn `cmd` detached as a double-forked grandchild in its own session (`setsid`) with
+/// stdio redirected to `/dev/null`, immediately reaping the intermediate child so callers
+/// never accumulate zombie guard processes (CONTRACTS.md §6.6, #114 #3).
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid()`, `fork()`, and `_exit()` are async-signal-safe with zero heap
+    // allocation. The intermediate child exits 0 immediately after spawning the grandchild;
+    // the parent reaps the intermediate child via `child.wait()` below.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            match libc::fork() {
+                -1 => Err(io::Error::last_os_error()),
+                0 => Ok(()),
+                _ => libc::_exit(0),
+            }
+        });
+    }
+    let mut intermediate = cmd.spawn()?;
+    let _ = intermediate.wait();
+    Ok(())
+}
+
 /// Whether an interrupt arrived since the handlers were installed.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
