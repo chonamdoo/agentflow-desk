@@ -124,12 +124,22 @@ fn eq_ignore_case(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-fn token_char(c: u8) -> bool {
+/// The minimum length of the value after a `Bearer`/`Basic` header word:
+/// `Bearer <x>` is secret-shaped when `<x>` is a [`credential_like`] word of
+/// at least this many token characters. Shared with the export scanner
+/// (`af export`, check 4c) so the two cannot drift.
+pub const HEADER_VALUE_MIN_LEN: usize = 8;
+
+/// Whether a byte is a character of a credential value
+/// (`[A-Za-z0-9._~+/=-]`). Public so the export scanner reads the same class.
+pub fn token_char(c: u8) -> bool {
     c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.' | b'~' | b'+' | b'/' | b'=')
 }
 
-/// A word that looks like a credential value: `min`+ token characters.
-fn credential_like(word: &str, min: usize) -> bool {
+/// A word that looks like a credential value: `min`+ token characters, not a
+/// `<redacted:…>` marker, after trimming `" ' , ;` off its edges. Public so
+/// the export scanner applies the same exclusions.
+pub fn credential_like(word: &str, min: usize) -> bool {
     let word = word.trim_matches(|c| matches!(c, '"' | '\'' | ',' | ';'));
     !redacted(word) && word.len() >= min && word.bytes().all(token_char)
 }
@@ -148,6 +158,76 @@ fn alnum_dash_underscore(b: u8) -> bool {
 
 /// A token prefix, the class of its body bytes and the minimum body length.
 type Prefix = (&'static str, fn(u8) -> bool, usize);
+
+/// The JWT rule of [`token_pattern`]: from an `eyJ` candidate, three runs of
+/// `[A-Za-z0-9_-]` of at least 10 bytes, each but the last followed by a `.`.
+///
+/// Linear in the text over all candidates. Every candidate used to read the
+/// whole run it starts in (`run_len`), which is Θ(n²) for `eyJ_eyJ_eyJ_…`
+/// (each `eyJ` sits after a non-alphanumeric `_`, so each is a candidate, and
+/// all lie in one run). Two facts remove that, and neither changes a verdict
+/// (see `the_linear_jwt_scan_gives_the_verdicts_of_the_original_loop`):
+///
+/// * a candidate's first run ends where the run it lies in ends, so the last
+///   run found is reused for every later candidate inside it;
+/// * what follows the first run depends only on where that run ends, so the
+///   verdict of the rest of the chain is kept for that end offset.
+///
+/// This fixes only the JWT rule. It is not a claim that `secret_shaped` is
+/// linear: other rules were not measured for every input shape.
+struct JwtScan<'a> {
+    bytes: &'a [u8],
+    /// `[from, to)` is a stretch of `[A-Za-z0-9_-]` that ends at `to` (the
+    /// next byte is outside the class, or the text ends).
+    run: (usize, usize),
+    /// `(end of a first run, whether two more runs complete the chain)`.
+    tail: Option<(usize, bool)>,
+}
+
+impl<'a> JwtScan<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            run: (0, 0),
+            tail: None,
+        }
+    }
+
+    /// Whether a JWT-shaped chain starts at `start`.
+    fn shaped_at(&mut self, start: usize) -> bool {
+        let (from, to) = self.run;
+        let first = if from <= start && start < to {
+            to - start
+        } else {
+            let n = run_len(self.bytes, start, alnum_dash_underscore);
+            self.run = (start, start + n);
+            n
+        };
+        first >= 10 && self.rest_after(start + first)
+    }
+
+    /// Whether, after a first run that ends at `end`, two more runs of at
+    /// least 10 bytes follow, each behind a `.`.
+    fn rest_after(&mut self, end: usize) -> bool {
+        if let Some((at, found)) = self.tail
+            && at == end
+        {
+            return found;
+        }
+        let mut at = end;
+        let mut more = 0;
+        while more < 2 && self.bytes.get(at) == Some(&b'.') {
+            let n = run_len(self.bytes, at + 1, alnum_dash_underscore);
+            if n < 10 {
+                break;
+            }
+            more += 1;
+            at += 1 + n;
+        }
+        self.tail = Some((end, more == 2));
+        more == 2
+    }
+}
 
 /// Known token patterns anywhere in `text`.
 fn token_pattern(text: &str) -> Option<&'static str> {
@@ -171,6 +251,7 @@ fn token_pattern(text: &str) -> Option<&'static str> {
         ("xoxp-", alnum_dash_underscore, 10),
         ("xoxa-", alnum_dash_underscore, 10),
     ];
+    let mut jwt = JwtScan::new(bytes);
     for (start, _) in text.char_indices() {
         // A pattern starts at a word boundary.
         if start > 0 && alnum(bytes[start - 1]) {
@@ -194,24 +275,8 @@ fn token_pattern(text: &str) -> Option<&'static str> {
         if rest.starts_with("AIza") && run_len(bytes, start + 4, alnum_dash_underscore) >= 35 {
             return Some("token_pattern");
         }
-        if rest.starts_with("eyJ") {
-            let mut at = start;
-            let mut parts = 0;
-            loop {
-                let n = run_len(bytes, at, alnum_dash_underscore);
-                if n < 10 {
-                    break;
-                }
-                parts += 1;
-                at += n;
-                if parts == 3 || at >= bytes.len() || bytes[at] != b'.' {
-                    break;
-                }
-                at += 1;
-            }
-            if parts == 3 {
-                return Some("token_pattern");
-            }
+        if rest.starts_with("eyJ") && jwt.shaped_at(start) {
+            return Some("token_pattern");
         }
     }
     None
@@ -242,7 +307,22 @@ fn url_userinfo(text: &str) -> bool {
 
 /// The kind of a `key=value` credential assignment inside `word` (as a
 /// whole word or inside a URL query), with the byte offset of its value.
+///
+/// Linear in `word`. The end of each value is the first of `& ;,` after its
+/// `=`; it used to be searched from every `=` to the end of the word, which
+/// is Θ(m²) for `a=a=a=…` (no terminator). The search result is reused while
+/// it still lies after the current `=`: the first terminator at or after a
+/// position is also the first one after any later position up to it.
+///
+/// The quadratic path predates the export decoding (it was reachable with any
+/// 16 MiB single-word `a=a=…` file). Decoding in `af export` widened the
+/// exposure: `a\x3da\x3d…` and `a\u003da\u003d…` spell the same word, and
+/// the whole-text and per-string-literal checks hand `secret_shaped` one long
+/// word at a time. The result of every call is unchanged by the fix (see
+/// `the_linear_assignment_gives_the_verdicts_of_the_quadratic_one`).
 fn assignment(word: &str) -> Option<(&'static str, usize)> {
+    // `(searched from, first terminator at or after it)`.
+    let mut terminator: Option<(usize, Option<usize>)> = None;
     for (eq, _) in word.match_indices('=') {
         // The key starts after the last character outside `[A-Za-z0-9_-]`,
         // which may be several bytes long.
@@ -255,9 +335,17 @@ fn assignment(word: &str) -> Option<(&'static str, usize)> {
         if key.is_empty() {
             continue;
         }
-        let value_end = word[eq + 1..]
-            .find(['&', ' ', ';', ','])
-            .map_or(word.len(), |i| eq + 1 + i);
+        let first = match terminator {
+            Some((from, found)) if from <= eq + 1 && found.is_none_or(|at| at > eq) => found,
+            _ => {
+                let found = word[eq + 1..]
+                    .find(['&', ' ', ';', ','])
+                    .map(|i| eq + 1 + i);
+                terminator = Some((eq + 1, found));
+                found
+            }
+        };
+        let value_end = first.unwrap_or(word.len());
         let value = &word[eq + 1..value_end];
         if clean_value(value) {
             continue;
@@ -309,7 +397,7 @@ fn word_secret(prev: Option<&str>, word: &str) -> Option<&'static str> {
             return Some("password");
         }
         if let Some(kind) = header_kind(prev)
-            && (kind == "authorization" || credential_like(word, 8))
+            && (kind == "authorization" || credential_like(word, HEADER_VALUE_MIN_LEN))
             && !eq_ignore_case(word, "bearer")
             && !eq_ignore_case(word, "basic")
         {
@@ -987,6 +1075,339 @@ mod tests {
         let (out, changed) = redact_argv(&argv(&["Ј=", "é_TOKEN=abc"]));
         assert!(changed);
         assert_eq!(out, argv(&["Ј=", "é_TOKEN=<redacted:env_secret>"]));
+    }
+
+    /// The pre-change `assignment` (value end searched from every `=` to the
+    /// end of the word, Θ(m²) on `a=a=a=…`), kept as the reference the linear
+    /// one must agree with on every input.
+    fn assignment_reference(word: &str) -> Option<(&'static str, usize)> {
+        for (eq, _) in word.match_indices('=') {
+            let key_start = word[..eq]
+                .char_indices()
+                .rev()
+                .find(|(_, c)| !(c.is_ascii_alphanumeric() || *c == '_' || *c == '-'))
+                .map_or(0, |(i, c)| i + c.len_utf8());
+            let key = &word[key_start..eq];
+            if key.is_empty() {
+                continue;
+            }
+            let value_end = word[eq + 1..]
+                .find(['&', ' ', ';', ','])
+                .map_or(word.len(), |i| eq + 1 + i);
+            let value = &word[eq + 1..value_end];
+            if clean_value(value) {
+                continue;
+            }
+            if key.starts_with('-') {
+                if SECRET_FLAGS.iter().any(|f| eq_ignore_case(f, key)) {
+                    return Some(("password", eq + 1));
+                }
+                continue;
+            }
+            let lower: String = key.to_ascii_lowercase();
+            if SECRET_KEYS.iter().any(|k| *k == lower) {
+                return Some((
+                    if lower.contains("pass") || lower == "pwd" {
+                        "password"
+                    } else {
+                        "token"
+                    },
+                    eq + 1,
+                ));
+            }
+            if SECRET_ENV_NAMES.contains(&lower.as_str())
+                || (SECRET_NAME_SUFFIXES.iter().any(|s| lower.ends_with(s)) && lower.len() > 4)
+            {
+                return Some(("env_secret", eq + 1));
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn the_linear_assignment_gives_the_verdicts_of_the_quadratic_one() {
+        // Representative inputs, pinned.
+        for (word, expected) in [
+            ("a=a=a=a", None),
+            ("a=a=a=", None),
+            ("token=abc", Some(("token", 6))),
+            ("a=b&token=abc", Some(("token", 10))),
+            ("a=b;password=x,k=v", Some(("password", 13))),
+            ("a=a=a=a&token=x", Some(("token", 14))),
+            ("x=token=y&z", Some(("token", 8))),
+            ("-p=x", None),
+            ("--password=x", Some(("password", 11))),
+            ("MY_SECRET=1&b=2", Some(("env_secret", 10))),
+            ("a=&b=&token=", None),
+            ("é_TOKEN=abc", Some(("env_secret", 9))),
+        ] {
+            assert_eq!(assignment(word), expected, "{word}");
+            assert_eq!(assignment_reference(word), expected, "{word}");
+        }
+        // Every combination of up to four pieces (all 0-, 1-, 2-, 3- and
+        // 4-piece sequences) over keys, `=`, the value terminators (`&`, space,
+        // `;`, `,`), markers and a non-ASCII key character, then 20,000
+        // pseudo-random 14-piece sequences of the same pieces.
+        let pieces = [
+            "=",
+            "a",
+            "-",
+            "_",
+            "&",
+            " ",
+            ";",
+            ",",
+            "token",
+            "password",
+            "x_key",
+            "-p",
+            "--password",
+            "é",
+            REDACTED_PREFIX,
+        ];
+        let mut words = vec![String::new()];
+        let mut frontier = vec![String::new()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for base in &frontier {
+                for piece in pieces {
+                    let mut word = base.clone();
+                    word.push_str(piece);
+                    next.push(word);
+                }
+            }
+            words.extend(next.iter().cloned());
+            frontier = next;
+        }
+        let mut state: u64 = 0x2545_F491_4F6C_DD1D;
+        for _ in 0..20_000 {
+            let mut word = String::new();
+            for _ in 0..14 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                word.push_str(pieces[(state >> 33) as usize % pieces.len()]);
+            }
+            words.push(word);
+        }
+        for word in &words {
+            assert_eq!(assignment(word), assignment_reference(word), "{word}");
+        }
+    }
+
+    /// The JWT loop of `token_pattern` before it was made linear (every
+    /// candidate read its runs from scratch), kept as the reference
+    /// `JwtScan` must agree with at every offset.
+    fn jwt_reference(bytes: &[u8], start: usize) -> bool {
+        let mut at = start;
+        let mut parts = 0;
+        loop {
+            let n = run_len(bytes, at, alnum_dash_underscore);
+            if n < 10 {
+                break;
+            }
+            parts += 1;
+            at += n;
+            if parts == 3 || at >= bytes.len() || bytes[at] != b'.' {
+                break;
+            }
+            at += 1;
+        }
+        parts == 3
+    }
+
+    /// Alphabet of the JWT differential texts. None of the other
+    /// `token_pattern` rules (`sk-`, `ghp_`, `AKIA`, `AIza`, `xox*-`,
+    /// `glpat-`, `npm_`, a PEM header) can be spelled with these characters,
+    /// so on such a text `token_pattern` fires iff the JWT rule does.
+    const JWT_ALPHABET: &str = "eyJ_.a-é !x";
+
+    #[test]
+    fn the_linear_jwt_scan_gives_the_verdicts_of_the_original_loop() {
+        // Returns whether some `eyJ` candidate of `text` is JWT-shaped.
+        let check = |text: &str| -> bool {
+            let bytes = text.as_bytes();
+            // One scan shared by all offsets, ascending as `token_pattern`
+            // asks, then descending and a fresh scan each: the memo may only
+            // change the speed, never the answer.
+            let mut up = JwtScan::new(bytes);
+            let mut down = JwtScan::new(bytes);
+            for start in (0..=bytes.len()).filter(|i| text.is_char_boundary(*i)) {
+                let expected = jwt_reference(bytes, start);
+                assert_eq!(up.shaped_at(start), expected, "{text:?} at {start}");
+                assert_eq!(
+                    JwtScan::new(bytes).shaped_at(start),
+                    expected,
+                    "{text:?} at {start}"
+                );
+            }
+            for start in (0..=bytes.len())
+                .rev()
+                .filter(|i| text.is_char_boundary(*i))
+            {
+                assert_eq!(
+                    down.shaped_at(start),
+                    jwt_reference(bytes, start),
+                    "{text:?} at {start} (descending)"
+                );
+            }
+            // And through the public rule, both ways: a text is JWT-shaped
+            // there iff some `eyJ` candidate at a word boundary is (no other
+            // rule can fire on the fixtures below: they use only the
+            // characters of `JWT_ALPHABET` plus the base64 letters of the
+            // first fixtures, none of which spells another prefix).
+            let any = text.char_indices().any(|(i, _)| {
+                (i == 0 || !alnum(bytes[i - 1]))
+                    && text[i..].starts_with("eyJ")
+                    && jwt_reference(bytes, i)
+            });
+            assert_eq!(
+                token_pattern(text),
+                if any { Some("token_pattern") } else { None },
+                "{text:?}"
+            );
+            any
+        };
+        for (text, expected) in [
+            ("eyJhbGciOiJI.eyJzdWIiOiIx.abcdefghij", true),
+            ("eyJhbGciOiJI.eyJzdWIiOiIx.abcdefghi", false),
+            ("eyJhbGciOiJI.eyJzdWIiOiIx.", false),
+            ("eyJhbGciOiJI.eyJzdWIiOiIx", false),
+            ("eyJ_eyJ_eyJ_eyJ_", false),
+            ("eyJ_eyJ_eyJ_.eyJ_eyJ_eyJ_.eyJ_eyJ_eyJ_", true),
+            ("x eyJhbGciOiJI.eyJzdWIiOiIx.abcdefghij y", true),
+        ] {
+            assert_eq!(token_pattern(text).is_some(), expected, "{text}");
+            assert_eq!(check(text), expected, "{text}");
+        }
+        // Generated texts must stay inside `JWT_ALPHABET`.
+        let generated = |text: &str| -> bool {
+            assert!(text.chars().all(|c| JWT_ALPHABET.contains(c)), "{text:?}");
+            check(text)
+        };
+        let mut positives = 0usize;
+        let mut total = 0usize;
+        // Part 1, exhaustive over short pieces (at most 25 bytes: below the
+        // 32-byte minimum of a JWT, so every case is negative; it covers the
+        // boundary and memo logic on short, dense texts).
+        let pieces = ["eyJ", "_", ".", "a", "-", "aaaaa", "é", " ", "!"];
+        let mut frontier = vec![String::new()];
+        for _ in 0..5 {
+            let mut next = Vec::new();
+            for base in &frontier {
+                for piece in pieces {
+                    next.push(format!("{base}{piece}"));
+                }
+            }
+            for text in &next {
+                total += 1;
+                positives += usize::from(generated(text));
+            }
+            frontier = next;
+        }
+        let short_positives = positives;
+        assert_eq!(short_positives, 0, "25 bytes cannot hold a JWT");
+        // Part 2, exhaustive over structured chains that CAN be positive:
+        // three runs of 9, 10 or 11 bytes (below / at / above the minimum per
+        // run), each filled either with plain letters or with `eyJ_eyJ_…`
+        // (several candidates inside one run, which share the first-run memo
+        // and the tail memo: a hit with success when the chain is complete, a
+        // hit with failure when a later run is short), joined by `.`, `..`,
+        // `.!` or a space, behind none, a spaced or a glued prefix and
+        // followed by none, a dot or a fourth run.
+        let fill = |style: usize, n: usize| -> String {
+            if style == 0 {
+                "a".repeat(n)
+            } else {
+                let mut run = "eyJ_".repeat(n / 4 + 1);
+                run.truncate(n);
+                run
+            }
+        };
+        let mut chain_positives = 0usize;
+        let mut chain_total = 0usize;
+        for lens in [9usize, 10, 11]
+            .into_iter()
+            .flat_map(|a| [9usize, 10, 11].map(move |b| (a, b)))
+            .flat_map(|(a, b)| [9usize, 10, 11].map(move |c| [a, b, c]))
+        {
+            for styles in 0..8usize {
+                for sep in [".", "..", ".!", " "] {
+                    for prefix in ["", "x ", "x_", "x-"] {
+                        for suffix in ["", ".", ".aaaaaaaaaa", "!"] {
+                            let mut text = String::from(prefix);
+                            for (k, n) in lens.iter().enumerate() {
+                                let mut run = fill((styles >> k) & 1, *n);
+                                if k == 0 && (styles & 1) == 0 {
+                                    // The first run is a candidate itself.
+                                    run.replace_range(0..3, "eyJ");
+                                }
+                                text.push_str(&run);
+                                if k < 2 {
+                                    text.push_str(sep);
+                                }
+                            }
+                            text.push_str(suffix);
+                            chain_total += 1;
+                            chain_positives += usize::from(generated(&text));
+                        }
+                    }
+                }
+            }
+        }
+        total += chain_total;
+        positives += chain_positives;
+        // Both verdicts are well represented: the chains with every run at
+        // least 10 bytes behind plain `.` are positive, the rest negative.
+        assert!(
+            chain_positives >= 1000 && chain_positives < chain_total / 2,
+            "{chain_positives} of {chain_total}"
+        );
+        // Part 3, pseudo-random texts (mostly negative, as before).
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for _ in 0..16 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                text.push_str(pieces[(state >> 33) as usize % pieces.len()]);
+            }
+            total += 1;
+            positives += usize::from(generated(&text));
+        }
+        // Part 4, pseudo-random chains of 8..=13-byte runs with candidates
+        // dropped inside them, so positives and near-misses mix freely.
+        let runs = ["aaaaaaaa", "a", "eyJ", "eyJ_", "_", "-", "aa", "é"];
+        let mut random_positives = 0usize;
+        for _ in 0..20_000 {
+            let mut text = String::new();
+            for part in 0..3 {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let mut run = String::new();
+                while run.len() < 8 + (state >> 40) as usize % 6 {
+                    state = state
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    run.push_str(runs[(state >> 33) as usize % runs.len()]);
+                }
+                text.push_str(&run);
+                if part < 2 {
+                    text.push('.');
+                }
+            }
+            total += 1;
+            let hit = generated(&text);
+            random_positives += usize::from(hit);
+            positives += usize::from(hit);
+        }
+        assert!(random_positives >= 500, "{random_positives}");
+        assert!(
+            positives >= 2_000 && positives < total,
+            "{positives} of {total}"
+        );
     }
 
     #[test]

@@ -259,6 +259,463 @@ def test_export_never_carries_secrets_or_anything_outside_the_run_file_set(af_bi
     assert exported[seq - 1]["payload"]["reason"] == "<redacted:secret_shaped>"
 
 
+def test_export_omits_json_companions_whose_escaped_secret_survives_a_lone_surrogate(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d)·§32.x `feat/1b-export` 비밀 검사(스킬 동반 파일, `bundle/skills/…`): JSON 이스케이프로만 적힌 토큰(`\\u0067hp_…`)은 같은 파일에 외톨이 surrogate(`\\ud800`)가 있어도 — `.jsonl`의 한 줄이든 여러 줄 `.json`의 다른 줄이든 — 아카이브에 실리지 않고 `manifest.omitted`에 `secret_shaped`로 남으며, 문법이 깨진 JSON도 이스케이프를 풀어 같은 검사를 받는다. 기존 `bundle/skills/<name>/` 직접 기록 방식(비밀 기록 fixture와 동일)이다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    skill = _run_dir(run) / "bundle" / "skills" / "companion"
+    skill.mkdir(parents=True, exist_ok=True, mode=0o700)
+    token = "ghp_" + "A" * 36  # synthetic canary
+    escaped = "\\u0067hp_" + "A" * 36  # decodes to `token`
+    files = {
+        "line.jsonl": '{"note": "\\ud800", "k": "' + escaped + '"}\n',
+        "pretty.json": '{\n  "lone": "\\ud800",\n  "k": "' + escaped + '"\n}\n',
+        "broken.json": '{"lone": "\\ud800", "k": "' + escaped + '"',
+        "clean.json": '{"lone": "\\ud800", "k": "harmless"}\n',
+    }
+    for name, text in files.items():
+        (skill / name).write_text(text)
+    out = _out(tmp_path, "companions.tar")
+    _ok(run, out)
+    data = _all_bytes(out)
+    for needle in (token.encode(), escaped.encode(), b"\\u0067hp_"):
+        assert needle not in data, needle
+    members = _members(out)
+    omitted = {o["path"]: o for o in _manifest(out)["omitted"]}
+    for name in ("line.jsonl", "pretty.json", "broken.json"):
+        path = f"bundle/skills/companion/{name}"
+        assert path not in members, path
+        assert omitted[path]["reason"] == "secret_shaped" and "sha256" not in omitted[path], path
+    assert "bundle/skills/companion/clean.json" in members
+
+
+# Synthetic canary pieces: `ghp_` + 36 `A`s, written with an escape for its first letter.
+CANARY = "ghp_" + "A" * 36
+ESC_U = "\\u0067hp_" + "A" * 36  # \u0067 == g
+ESC_X = "\\x67hp_" + "A" * 36  # \x67 == g
+
+
+def _companions(run: gh.Run, files: dict[str, str], tmp_path: Path, name: str = "companions.tar"):
+    """Write ``files`` under the run's ``bundle/skills/companion/`` and export; returns (archive bytes, members, omitted by path)."""
+    skill = _run_dir(run) / "bundle" / "skills" / "companion"
+    skill.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for rel, text in files.items():
+        (skill / rel).write_text(text)
+    out = _out(tmp_path, name)
+    _ok(run, out)
+    omitted = {o["path"]: o for o in _manifest(out)["omitted"]}
+    return _all_bytes(out), _members(out), omitted
+
+
+def _assert_omitted(members: dict, omitted: dict, names, prefix: str = "bundle/skills/companion/") -> None:
+    leaked = [n for n in names if prefix + n in members]
+    wrong = [n for n in names if omitted.get(prefix + n, {}).get("reason") != "secret_shaped"
+             or "sha256" in omitted[prefix + n]]
+    assert not leaked, f"exported although secret-shaped: {leaked}"
+    assert not wrong, f"not listed as omitted secret_shaped: {wrong}"
+
+
+def test_export_omits_json_companions_whose_escaped_secret_hides_behind_key_collisions(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): 파싱 결과에 의존하지 않는다 — 수선된 외톨이 surrogate 키 둘(`\\ud800`·`\\ud801`, 둘 다 U+FFFD)이나 중복 키 때문에 파서가 이스케이프로 적힌 값을 버려도(`{"\\ud800":"<토큰>","\\ud801":"ok"}`) 원문 이스케이프를 푼 검사가 파일을 `secret_shaped`로 제외한다(Codex 반례)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "collide.json": '{"\\ud800": "' + ESC_U + '", "\\ud801": "ok"}\n',
+        "dup.json": '{"a": "' + ESC_U + '", "a": "ok"}\n',
+        "collide.jsonl": '{"\\ud800": "' + ESC_U + '", "\\ud801": "ok"}\n',
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    for needle in (CANARY.encode(), ESC_U.encode(), b"\\u0067hp_"):
+        assert needle not in data, needle
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_omits_companions_of_any_format_whose_token_hides_behind_an_escape(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): 확장자와 무관하게(YAML·TOML·JS·JSONC·JSON5·대문자 `.JSON`) `\\uXXXX`·`\\xHH`로 적은 토큰은 이스케이프를 푼 텍스트 검사로 `secret_shaped` 제외된다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "u.yaml": f'key: "{ESC_U}"\n',
+        "x.yaml": f'key: "{ESC_X}"\n',
+        "u.toml": f'key = "{ESC_U}"\n',
+        "u.js": f"const k = '{ESC_U}';\n",
+        "x.ts": f"const k = '{ESC_X}';\n",
+        "UPPER.JSON": '{"k": "' + ESC_U + '"}\n',
+        "c.jsonc": '// note\n{"k": "' + ESC_U + '"}\n',
+        "five.json5": "{k: '" + ESC_U + "'}\n",
+        "pair.yaml": 'key: "\\ud83d\\ude00 ' + ESC_U + '"\n',
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    for needle in (CANARY.encode(), ESC_U.encode(), ESC_X.encode()):
+        assert needle not in data, needle
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_omits_companions_whose_multi_word_secret_spans_lines(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): `Authorization: Bearer` 뒤 줄에 값이 오는 파일은 줄 단위 검사로는 값이 단독 줄이라 통과하지만, 줄 나눔 없는 전체 텍스트(원문, 그리고 이스케이프 `\\n`을 푼 텍스트) 검사가 `secret_shaped`로 제외한다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    value = "Q9v3LmW2pR7xTz5KaB8c"  # synthetic, credential-like, no known prefix
+    files = {
+        "multi.md": f"curl -H Authorization: Bearer\n{value}\n",
+        "escaped.json": '{"cmd": "Authorization: Bearer\\n' + value + '"}\n',
+        "wrapped.yaml": f'cmd: "Authorization: \\u0042earer\\n{value}"\n',
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    assert value.encode() not in data
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_keeps_companions_with_harmless_escapes(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d) 거짓 양성 대조: 비밀이 아닌 이스케이프(`caf\\u00e9`, `line\\nbreak`, `\\x41`)만 가진 동반 파일은 그대로 실린다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "ok.json": '{"name": "caf\\u00e9", "text": "line\\nbreak", "lone": "\\ud800"}\n',
+        "ok.yaml": 'name: "caf\\u00e9 \\x41"\ntext: "line\\nbreak"\n',
+        "ok.js": "const s = 'caf\\u00e9\\nline';\n",
+    }
+    _, members, omitted = _companions(run, files, tmp_path)
+    for name, text in files.items():
+        assert members.get(f"bundle/skills/companion/{name}") == text.encode(), (name, omitted)
+
+
+BEARER = "Bearer Q9v3LmW2pR7xTz5KaB8c"  # synthetic, credential-like value behind a header word
+BEARER_VALUE = "Q9v3LmW2pR7xTz5KaB8c"
+
+
+def test_export_omits_json_companions_whose_context_secret_hides_behind_key_collisions(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): 문맥형 비밀(`Bearer <값>`)도 파서가 키 충돌로 버리면 안 된다 — `{"\\ud800":"Bearer …","\\ud801":"ok"}`(수선된 두 키가 모두 U+FFFD)와 일반 중복 키 `{"a":"Bearer …","a":"ok"}`; 이 파일에서 `Bearer`는 JSON 구두점에 붙은 낱말이라 원문·이스케이프 해제 전체 텍스트 검사가 못 보지만, 문자열 리터럴 단위 검사와 중복 키 검사가 제외한다(Codex cx-exp2 반례)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "collide.json": '{"\\ud800":"' + BEARER + '","\\ud801":"ok"}\n',
+        "dup.json": '{"a":"' + BEARER + '","a":"ok"}\n',
+        "collide.jsonl": '{"\\ud800":"' + BEARER + '","\\ud801":"ok"}\n',
+        "dup.jsonl": '{"a":"' + BEARER + '","a":"ok"}\n',
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    assert BEARER_VALUE.encode() not in data
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_omits_json_like_companions_whose_context_secret_a_parser_never_sees(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): 문자열 리터럴 단위 검사 — 파싱되지 않는 JSON류(`.jsonc` 주석·`.json5` 홑따옴표 값·후행 쉼표로 깨진 `.json`·대문자 확장자)의 `"Bearer <값>"` 리터럴은 전체 텍스트에서는 `{"k":"Bearer`처럼 구두점에 붙어 단독 낱말이 아니지만, 리터럴을 따로 풀어 검사하면 `secret_shaped`다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "c.jsonc": '// note\n{"k":"' + BEARER + '"}\n',
+        "five.json5": "{k: 'x', \"h\":\"" + BEARER + "\"}\n",
+        "broken.json": '{"k":"' + BEARER + '",}\n',
+        "UPPER.JSONC": '{"k":"' + BEARER + '"}\n',
+        "esc.jsonc": '{"k":"\\u0042earer ' + BEARER_VALUE + '"}\n',
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    assert BEARER_VALUE.encode() not in data
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_omits_jsonc_json5_companions_whose_secret_literal_follows_a_stray_quote(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): `.jsonc`·`.json5`는 주석(`//`, `/* */`)과 홑따옴표 문자열을 아는 어휘 검사로 본다 — 주석이나 홑따옴표 문자열 안의 `"`는 경계가 아니다. 이전 검사는 그 `"`를 다른 따옴표와 짝지어 `"Bearer <값>"` 리터럴을 단독으로 보지 못했고(전체 텍스트에서는 `{"k":"Bearer`처럼 구두점에 붙는다), 홑따옴표 값 `'Bearer <값>'`도 놓쳤다(Codex cx-exp3 반례). 닫히지 않은 블록 주석·문자열은 상태가 모호하므로 fail-closed로 제외한다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    obj = '{"k":"' + BEARER + '"}\n'
+    files = {
+        "line.jsonc": '// "\n' + obj,
+        "LINE.JSONC": '// "\n' + obj,
+        "block.jsonc": '/* " */\n' + obj,
+        "pair.jsonc": '// "\n' + obj.rstrip("\n") + ' // "\n',
+        "blockpair.jsonc": '/* " */\n' + obj.rstrip("\n") + ' /* " */\n',
+        "note.json5": "{note:'\"',k:\"" + BEARER + "\"}\n",
+        "single.json5": "{k:'" + BEARER + "'}\n",
+        "inline.jsonc": '{"k":1} /*' + BEARER + '*/\n',
+        "open_block.jsonc": '/* "\n' + obj,
+        "open_string.json5": "{k:'" + BEARER,
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    assert BEARER_VALUE.encode() not in data
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_keeps_jsonc_json5_companions_with_quotes_inside_comments_and_strings(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d) 거짓 양성 대조: 주석·홑따옴표 문자열 안의 `"`, 문자열 안의 `//`·`/*`처럼 무해한 `.jsonc`·`.json5`는 그대로 실린다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "ok.jsonc": '// say "hi"\n/* it\'s " */\n{"a": "x" /* " */, "b": "y"} // "\n',
+        "ok.json5": "{note:'\"', k:\"ok\", 'q':'it\\'s'}\n",
+        "strings.jsonc": '{"a": "//not a comment", "b": "/* nor this"}\n',
+    }
+    _, members, omitted = _companions(run, files, tmp_path)
+    for name, text in files.items():
+        assert members.get(f"bundle/skills/companion/{name}") == text.encode(), (name, omitted)
+
+
+def test_export_omits_json_and_jsonl_companions_with_comments_whose_secret_literal_follows_a_stray_quote(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): `.json`·`.jsonl`에 주석이 있으면 유효한 JSON이 아니라 문서·줄 파싱이 모두 실패하므로 파서 쪽 검사가 돌지 않고, 큰따옴표만 보는 검사는 주석 속 `"`에 어긋난다. 그래서 `.json`·`.jsonl`도 주석·홑따옴표를 아는 어휘 검사를 함께 돌려 어느 쪽이든 비밀 모양 조각을 찾으면 제외한다(Codex cx-exp4 반례: 앞 줄 `// "`와 뒤 `// "`가 짝지어 둘째 줄 파싱 폴백까지 실패)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    obj = '{"k":"' + BEARER + '"}'
+    files = {
+        "leak.json": '// "\n' + obj + ' // "\n',
+        "LEAK.JSON": '// "\n' + obj + ' // "\n',
+        "leak.jsonl": '// "\n' + obj + ' // "\n',
+        "LEAK.JSONL": '// "\n' + obj + ' // "\n',
+        "nonl.json": '// "\n' + obj + ' // "',
+        "block.json": '/* " */\n' + obj + ' /* " */\n',
+        "block.jsonl": '/* " */\n' + obj + ' /* " */\n',
+        "single.json": "{k:'" + BEARER + "'}\n",
+        "single.jsonl": "{k:'" + BEARER + "'}\n",
+        "inline.json": '{"k":1} /*' + BEARER + '*/\n',
+        "note.jsonl": "{note:'\"',k:\"" + BEARER + "\"}\n",
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    assert BEARER_VALUE.encode() not in data
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_omits_json_family_companions_with_json_fragments_in_comment_bodies_and_backtick_strings(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): 주석 본문 속 JSON 조각(`// {"k":"Bearer <값>"}`, `/* "{"k":"Bearer <값>"}" */`)과 백틱 문자열(`{k:`Bearer <값>`}`)에서는 `Bearer`가 따옴표·구두점에 붙어 단독 낱말이 아니고 큰따옴표 짝도 어긋난다. JSON 계열(`.json`·`.jsonl`·`.jsonc`·`.json5`)은 구두점·주석 표지를 공백으로 바꾼 사본(원문·이스케이프 해제본)도 검사하고, 주석 본문 안의 큰따옴표 리터럴도 따로 검사해 제외한다(Codex cx-exp5 반례). BOM이 앞에 붙어도 같다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    obj = '{"k":"' + BEARER + '"}'
+    files = {
+        "line.jsonc": '// "\n// ' + obj + ' // "\n',
+        "LINE.JSON": '// "\n// ' + obj + ' // "\n',
+        "line.jsonl": '// "\n// ' + obj + ' // "\n',
+        "block.jsonc": '/* "' + obj + '" */\n',
+        "block.json5": '{"a":1} /* "' + obj + '" */\n',
+        "tick.json": "{k:`" + BEARER + "`}\n",
+        "tick.json5": '{"k":`' + BEARER + '`}\n',
+        "bom_line.jsonc": "\ufeff// \"\n// " + obj + ' // "\n',
+        "bom_block.json": '\ufeff/* "' + obj + '" */\n',
+        "bom_tick.json5": "\ufeff{k:`" + BEARER + "`}\n",
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    assert BEARER_VALUE.encode() not in data
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_omits_json_family_companions_with_a_comment_marker_inside_the_header_value(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): `/`는 토큰 문자라 `Bearer Q9v3//LmW2pR7xTz5KaB8c`의 `//`는 값의 일부다. 주석 표지를 공백으로 바꾸기만 하면 `Bearer` 뒤 조각이 4자로 줄어 놓치므로, JSON 계열은 표지를 남긴 사본(4b-2)도 검사해 제외한다(Codex cx-exp6 반례)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    value = "Q9v3//LmW2pR7xTz5KaB8c"
+    obj = '{"k":"Bearer ' + value + '"}'
+    basic = '{"k":"Basic dXNlcjpwYXNz//c2VjcmV0"}'
+    files = {
+        "block.jsonc": '/* "' + obj + '" */\n',
+        "BLOCK.JSON": '/* "' + obj + '" */\n',
+        "block.json5": '{"a":1} /* "' + obj + '" */\n',
+        "block.jsonl": '/* "' + obj + '" */\n',
+        "line.jsonc": '// "\n// ' + obj + ' // "\n',
+        "tick.json5": "{k:`Bearer " + value + "`}\n",
+        "basic.jsonc": '/* "' + basic + '" */\n',
+        "bom.json": '\ufeff/* "' + obj + '" */\n',
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    assert value.encode() not in data
+    assert b"dXNlcjpwYXNz//c2VjcmV0" not in data
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_omits_json_family_companions_with_a_comment_marker_glued_to_the_edge_of_a_header_secret(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): 주석 표지가 헤더 낱말 앞(`//Bearer`)이나 값 끝(`…c/*`)에 붙고 값 안에도 `//`가 있으면 4b-1(표지를 공백으로)은 값을 4자로 끊고 4b-2(표지 유지)는 `//Bearer`를 낱말로 못 읽는다. 4b-3(낱말 가장자리의 `/`·`*`만 떼어 냄)이 이 둘을 잡는다(Codex cx-exp7 반례). 값 안의 `//`가 없는 경우·`Authorization:`·`--password` 형도 같다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    value = "Q9v3//LmW2pR7xTz5KaB8c"
+    files = {
+        "lead.jsonc": "{} /* //Bearer " + value + " */\n",
+        "trail.json5": '{"k":"Bearer ' + value + '/*"}\n',
+        "both.jsonl": '{"k":"//Bearer ' + value + '*/"}\n',
+        "basic.json": '{} /* /*Basic dXN//lcjpwYXNzc2VjcmV0// */\n',
+        "auth.jsonc": "{} /* //Authorization: Zk3//mNp7xTz5 */\n",
+        "flag.JSONC": "{} /* //--password hun//ter2x */\n",
+        "bom.json": "\ufeff{} /* //Bearer " + value + " */\n",
+        "escaped.jsonc": '{"k":"\\/\\/Bearer Q9v3\\/\\/LmW2pR7xTz5KaB8c"}\n',
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    assert value.encode() not in data
+    assert b"dXN//lcjpwYXNzc2VjcmV0" not in data
+    assert b"Zk3//mNp7xTz5" not in data
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_omits_json_family_companions_whose_header_value_no_word_split_copy_reads(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): 낱말을 쪼개는 사본(4b-1·4b-2·4b-3)은 구두점·`//`·표지가 맞붙는 방식마다 틈이 났다. `//Bearer Q9//v3//`는 값이 정확히 8자인데 4b-1이 `//`에서 끊고 4b-3이 끝의 `//`를 떼어 6자가 되며, `//Bearer Q9v3//…c:`는 값 끝의 `:`가 토큰 문자가 아니다(Codex cx-exp8 반례). 검사 4c(문맥 스캐너)는 아무것도 쪼개지 않고 문맥 낱말 뒤의 구분자 연속과 토큰 문자 8자 이상을 본다(`bearer`·`basic`은 구분자만 있으면 되고, `token`·`authorization`은 구분자 연속에 `=`나 `:`가 있어야 한다 — af-core의 `token=`·`authorization:` 규칙과 같다)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "b3.jsonc": "{} /* //Bearer Q9//v3// */\n",
+        "b4.json5": "{} /* //Bearer Q9v3//LmW2pR7xTz5KaB8c: */\n",
+        "basic.json": "{} /* //Basic dXN//lcjpwYXNzc2VjcmV0:*/\n",
+        "token.jsonl": '{"k": "//token: Q9v3//LmW2pR7xTz5KaB8c)"}\n',
+        "auth.JSONC": "{} /* //Authorization: Zk3//mNp7xTz5: */\n",
+        "bom.json": "\ufeff{} /* //Bearer Q9//v3// */\n",
+        "eq.json": '{"k":"token =Q9v3LmW2"}\n',
+        "escaped.jsonc": '{"k":"\\u0042earer\\nQ9//v3//"}\n',
+    }
+    data, members, omitted = _companions(run, files, tmp_path)
+    assert b"Q9//v3//" not in data
+    assert b"Q9v3//LmW2pR7xTz5KaB8c" not in data
+    assert b"dXN//lcjpwYXNzc2VjcmV0" not in data
+    assert b"Zk3//mNp7xTz5" not in data
+    assert b"=Q9v3LmW2" not in data
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_keeps_json_family_companions_with_token_or_authorization_prose(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d) 거짓 양성 대조: `token`·`authorization`은 구분자 연속에 `=`나 `:`가 있을 때만 문맥 낱말이다(af-core의 `token=`·`authorization:`). 산문(`token required…`, `authorization configuration`)과 낱말 목록은 제외되지 않는다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "ok1.json": '{"d": "The token required to get the next page", "e": "authorization configuration"}\n',
+        "ok2.jsonc": '{"kind": ["kind", "token"], "properties": {}} // token rotation schedule\n',
+        "ok3.jsonl": '{"headers": ["Authorization", "Content-Type"]}\n',
+    }
+    _, members, omitted = _companions(run, files, tmp_path)
+    for name, text in files.items():
+        assert members.get(f"bundle/skills/companion/{name}") == text.encode(), (name, omitted)
+
+
+def test_export_keeps_harmless_json_family_companions_with_comment_markers_at_word_edges(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d) 거짓 양성 대조: 헤더 낱말 뒤에 값이 오지 않는 글에서 낱말 가장자리의 `//`·`/*`·`*/`·`**`를 떼어도 제외되지 않는다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "ok1.jsonc": "/* //see */ {\"a\": 1}\n",
+        "ok2.json5": '{"a": 1} /* **bold** and //note and /*x*/ */\n',
+        "ok3.json": '{"glob": "src/**/*.rs", "u": "//host/share//dir//"}\n',
+        "ok4.jsonl": '{"scheme": "basic"} // //basic\n',
+    }
+    _, members, omitted = _companions(run, files, tmp_path)
+    for name, text in files.items():
+        assert members.get(f"bundle/skills/companion/{name}") == text.encode(), (name, omitted)
+
+
+def test_export_keeps_harmless_json_family_companions_with_comment_markers_inside_words(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d) 거짓 양성 대조: 헤더 낱말 없이 낱말 안에 `//`·`/*`가 든 경로·URL·glob은 표지를 남긴 사본까지 검사해도 그대로 실린다. `ghp_` 몸통(영숫자만)이 표지로 끊긴 것은 토큰 규칙상 토큰이 아니다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    cut_ghp = "ghp_" + "A" * 15 + "//" + "A" * 21
+    files = {
+        "ok1.jsonc": '// see https://example.com/a//b/c//d; glob src/**/*.rs\n{"a": 1}\n',
+        "ok2.json5": '/* "{"url":"https://example.com/very//long//path"}" */\n{"a": 1}\n',
+        "ok3.json": '{"scheme": "https://host.example/a//b", "b": "basic usage"}\n',
+        "ok4.jsonc": '/* "{"k":"' + cut_ghp + '"}" */\n',
+    }
+    _, members, omitted = _companions(run, files, tmp_path)
+    for name, text in files.items():
+        assert members.get(f"bundle/skills/companion/{name}") == text.encode(), (name, omitted)
+
+
+def test_export_keeps_harmless_jsonc_companions_with_json_fragments_in_comments(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d) 거짓 양성 대조: 비밀 모양 낱말 쌍이 없는 JSON 조각(`// {"k":"v"}`, `/* "{"k":"v"}" */`)이 든 주석과 백틱 문자열은, 구두점 정규화 검사를 함께 돌려도 그대로 실린다(BOM 포함)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "ok1.jsonc": '// "\n// {"k":"v"} // "\n{"a": 1}\n',
+        "ok2.jsonc": '/* "{"k":"v"}" */\n{"a": 1}\n',
+        "ok3.json5": "{k:`plain text`}\n",
+        "ok4.jsonc": '\ufeff{"a": 1} // {"mode": "strict", "list": [1, 2]}\n',
+    }
+    _, members, omitted = _companions(run, files, tmp_path)
+    for name, text in files.items():
+        assert members.get(f"bundle/skills/companion/{name}") == text.encode(), (name, omitted)
+
+
+def test_export_keeps_valid_json_and_jsonl_companions_with_urls_and_comment_markers_inside_strings(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d) 거짓 양성 대조: 유효한 `.json`·`.jsonl`의 문자열 안 `//`(URL)·`/*`·`*/`·홑따옴표는 주석이나 문자열 경계가 아니므로 어휘 검사를 함께 돌려도 그대로 실린다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "urls.json": '{"home": "https://example.com/a//b?q=1", "glob": "src/**/*.rs", "open": "/*", "close": "*/", "apos": "it\'s", "q": "say \\"hi\\" // no"}\n',
+        "urls.jsonl": '{"u": "https://x"}\n{"g": "/*", "h": "//"}\n{"q": "\'"}\n',
+    }
+    _, members, omitted = _companions(run, files, tmp_path)
+    for name, text in files.items():
+        assert members.get(f"bundle/skills/companion/{name}") == text.encode(), (name, omitted)
+
+
+def test_export_omits_json_companions_with_duplicate_keys_even_when_every_value_is_harmless(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): 의도적 fail-closed(거짓 양성 감수) — 같은 객체의 중복 키(철자가 같거나 짝 없는 surrogate 수선 뒤 같아진 키)는 파서가 앞 값을 버리는 곳이라 값이 전부 무해해도 파일을 `secret_shaped`로 제외한다; 같은 키 이름이 서로 다른 객체·배열 원소에 있는 것은 중복이 아니다(아래 대조 시험)."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "dup.json": '{"a": "x", "a": "y"}\n',
+        "collapsed.json": '{"\\ud800": "x", "\\ud801": "y"}\n',
+        "nested.json": '{"o": {"k": 1, "k": 2}}\n',
+        "inarray.json": '{"l": [{"k": 1}, {"k": 1, "j": 2, "k": 3}]}\n',
+        "escaped.json": '{"a": 1, "\\u0061": 2}\n',
+        "line.jsonl": '{"ok": 1}\n{"a": 1, "a": 2}\n',
+    }
+    _, members, omitted = _companions(run, files, tmp_path)
+    _assert_omitted(members, omitted, files)
+
+
+def test_export_keeps_json_companions_without_duplicate_keys_and_with_harmless_values(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d) 거짓 양성 대조: 중복 키가 없고 값이 무해한 JSON(같은 키 이름이 다른 객체·배열 원소에 반복, 중첩, 문자열 안의 따옴표·역슬래시·`{}`·`:`)은 그대로 실린다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {
+        "ok.json": '{"a": {"k": 1}, "b": {"k": 2}, "l": [{"k": 1}, {"k": 2}], "s": "q \\" {a:1, a:2} \\\\"}\n',
+        "ok.jsonl": '{"a": 1}\n{"a": 2}\n',
+        "ok.jsonc": '// c\n{"a": "x", "b": "y"}\n',
+    }
+    _, members, omitted = _companions(run, files, tmp_path)
+    for name, text in files.items():
+        assert members.get(f"bundle/skills/companion/{name}") == text.encode(), (name, omitted)
+
+
+def test_export_omits_markdown_companions_with_a_header_word_before_a_plain_word_known_false_positive(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d): 알려진 거짓 양성, 의도적 fail-closed — 전체 텍스트 검사는 줄 끝 `Basic` 다음 줄의 낱말(`examples`)을 값으로 읽어 평범한 Markdown(`Basic\\nexamples`)도 `secret_shaped`로 제외한다. 이 시험은 현재 동작을 고정해 어느 쪽이든 바뀌면 드러나게 한다."""
+    repo = gh.repo(af_bin, tmp_path)
+    run = _rework_run(af_bin, repo, 1)
+    files = {"known.md": "# Notes\n\nBasic\nexamples\n"}
+    _, members, omitted = _companions(run, files, tmp_path)
+    _assert_omitted(members, omitted, files)
+
+
+def test_a_started_skill_companion_with_an_escaped_secret_is_omitted_from_the_export(af_bin: Path, tmp_path: Path):
+    """원장 #381 — 비해당 유지 — 설계 §13(d)·§32.x `feat/1b-skill-index`: 제품 경로(`af skill attach` → `companions()` → pin → `start`의 `bundle/skills/<skill>/` 복사 → `af export`)로 들어온 동반 파일 중 이스케이프로만 적힌 토큰(키 충돌 JSON·YAML·대문자 `.JSON`·여러 줄 Bearer; export는 `bundle/skills/<skill>/` 바로 아래 파일만 싣고 더 깊은 하위 폴더는 `too_deep`로 제외한다)은 아카이브에 실리지 않고 `manifest.omitted`에 `secret_shaped`로 남으며, 무해한 이스케이프 파일은 실린다."""
+    import start_helpers as sh
+
+    rp = sh.setup(af_bin, tmp_path)
+    directory = rp.leader / ".agent-flow" / "local-skills" / "big"
+    directory.mkdir(parents=True)
+    (directory / "SKILL.md").write_text("# big\n" + "rule line for the index form\n" * 200)  # > 4096 B: index form
+    value = "Q9v3LmW2pR7xTz5KaB8c"
+    bad = {
+        "collide.json": '{"\\ud800": "' + ESC_U + '", "\\ud801": "ok"}\n',
+        "dup.json": '{"a": "' + ESC_U + '", "a": "ok"}\n',
+        "u.yaml": f'key: "{ESC_X}"\n',
+        "UPPER.JSON": '{"k": "' + ESC_U + '"}\n',
+        "multi.md": f"Authorization: Bearer\n{value}\n",
+    }
+    good = {"ok.json": '{"name": "caf\\u00e9", "text": "line\\nbreak"}\n'}
+    for rel, text in {**bad, **good}.items():
+        (directory / rel).write_text(text)
+    attached = sh.af(rp, "skill", "attach", "big", "--node", "work")
+    assert attached.returncode == 0, attached.stdout + attached.stderr
+    started, _ = sh.ok_start(rp)
+    run = started["run"]
+    pinned = sh.one(rp, run, "bundle.pinned")
+    assert pinned["skills_form"] == {"work": "index"}
+    assert {f["path"] for f in pinned["skills"]["big"]["files"]} == set(bad) | set(good)
+    copied = rp.common / "agent-flow" / "runs" / run / "bundle" / "skills" / "big"
+    assert all((copied / rel).read_text() == text for rel, text in {**bad, **good}.items())
+    out = _out(tmp_path, "real-path.tar")
+    result = sh.af(rp, "export", "--run", run, "--out", str(out))
+    assert result.returncode == 0, result.stdout + result.stderr
+    data = out.read_bytes()
+    for needle in (CANARY.encode(), ESC_U.encode(), ESC_X.encode(), value.encode(), b"\\u0067hp_", b"\\x67hp_"):
+        assert needle not in data, needle
+    members = _members(out)
+    omitted = {o["path"]: o for o in _manifest(out)["omitted"]}
+    _assert_omitted(members, omitted, bad, prefix="bundle/skills/big/")
+    assert "bundle/skills/big/ok.json" in members
+
+
 # --- redaction completeness against the FREE_STRING_FIELDS registry ----------------------------
 
 def _canary(struct: str, field: str) -> str:
