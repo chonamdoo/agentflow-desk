@@ -512,10 +512,70 @@ struct SockFprog {
     filter: *const SockFilter,
 }
 
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+    fnv1a_update(FNV_OFFSET_BASIS, bytes)
+}
+
+/// Async-signal-safe, zero-allocation re-hash of `/proc/self/mountinfo` right
+/// before `landlock_restrict_self` to catch TOCTOU mount changes between
+/// `CgroupWriteBlock::prepare()` and child confinement.
+fn verify_mountinfo_unchanged(expected_hash: u64) -> io::Result<()> {
+    // SAFETY: static NUL-terminated path literal.
+    let fd = unsafe {
+        libc::open(
+            c"/proc/self/mountinfo".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO));
+    }
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut buf = [0u8; 4096];
+    let ok = loop {
+        // SAFETY: `buf` is a valid stack buffer.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+        if n > 0 {
+            hash = fnv1a_update(hash, &buf[..n as usize]);
+            continue;
+        }
+        if n == 0 {
+            break true;
+        }
+        if io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break false;
+    };
+    // SAFETY: closing our valid opened fd.
+    unsafe { libc::close(fd) };
+    if !ok || hash != expected_hash {
+        return Err(io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO));
+    }
+    Ok(())
+}
+
 /// Install a minimal, zero-allocation seccomp-BPF filter returning `ENOSYS` on
-/// `SYS_clone3` (preventing `clone3(CLONE_INTO_CGROUP)` from bypassing Landlock
-/// via an `O_PATH` cgroup dirfd while glibc transparently falls back to
-/// `clone()`). Caller must already have `PR_SET_NO_NEW_PRIVS` set.
+/// `SYS_clone3`.
+///
+/// Defense-in-depth for CONTRACTS.md §4.3 / §5.4 (IMPLEMENTER-GUIDE §3.11):
+/// Linux `clone3(CLONE_INTO_CGROUP)` accepts an `O_PATH` cgroup dirfd and
+/// checks DAC `inode_permission` rather than Landlock write mediation. Blocking
+/// `SYS_clone3` with `ENOSYS` closes that escape while glibc transparently
+/// falls back to `clone()`. Verifies `seccomp_data.arch` against the host ABI
+/// (and compat ABI on x86_64/aarch64) and normalizes `SYS_clone3` with
+/// `!X32_SYSCALL_BIT`. Caller must already have `PR_SET_NO_NEW_PRIVS` set.
 fn install_clone3_enosys_seccomp() -> io::Result<()> {
     const BPF_LD: u16 = 0x00;
     const BPF_W: u16 = 0x00;
@@ -530,61 +590,140 @@ fn install_clone3_enosys_seccomp() -> io::Result<()> {
     const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
     const X32_SYSCALL_BIT: u32 = 0x4000_0000;
     const SECCOMP_SET_MODE_FILTER: libc::c_long = 1;
+    const OFFSET_NR: u32 = 0;
+    const OFFSET_ARCH: u32 = 4;
 
-    // `SYS_clone3` is 435 across Linux architectures (asm-generic unified
-    // numbering >= 424; x32 sets X32_SYSCALL_BIT which we mask off).
-    let clone3_nr = libc::SYS_clone3 as u32;
-    let filter = [
-        // A = seccomp_data.nr (offset 0)
-        SockFilter {
-            code: BPF_LD | BPF_W | BPF_ABS,
-            jt: 0,
-            jf: 0,
-            k: 0,
-        },
-        // A &= !X32_SYSCALL_BIT
-        SockFilter {
-            code: BPF_ALU | BPF_AND | BPF_K,
-            jt: 0,
-            jf: 0,
-            k: !X32_SYSCALL_BIT,
-        },
-        // if A == SYS_clone3 -> next instruction; else -> ALLOW
-        SockFilter {
-            code: BPF_JMP | BPF_JEQ | BPF_K,
-            jt: 0,
-            jf: 1,
-            k: clone3_nr,
-        },
-        // return ENOSYS
-        SockFilter {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k: SECCOMP_RET_ERRNO | ((libc::ENOSYS as u32) & 0x0000_ffff),
-        },
-        // return ALLOW
-        SockFilter {
-            code: BPF_RET | BPF_K,
-            jt: 0,
-            jf: 0,
-            k: SECCOMP_RET_ALLOW,
-        },
-    ];
-    let prog = SockFprog {
-        len: filter.len() as u16,
-        filter: filter.as_ptr(),
-    };
-    // SAFETY: `prog` points to a valid stack-allocated BPF filter with 5
-    // instructions; `SYS_seccomp(SECCOMP_SET_MODE_FILTER, 0, &prog)` is
-    // async-signal-safe with zero heap allocation.
-    let rc = unsafe {
-        libc::syscall(
-            libc::SYS_seccomp,
-            SECCOMP_SET_MODE_FILTER,
-            0 as libc::c_long,
-            (&prog as *const SockFprog) as libc::c_long,
-        )
+    // Normalize both incoming `nr` and comparison constant so x32 targets
+    // (where `SYS_clone3` includes `X32_SYSCALL_BIT`) compare identically.
+    // `SYS_clone3` is 435 on aarch64, arm, x86_64, i386, and x32 (after mask).
+    let clone3_nr = (libc::SYS_clone3 as u32) & !X32_SYSCALL_BIT;
+    let ret_enosys = SECCOMP_RET_ERRNO | ((libc::ENOSYS as u32) & 0x0000_ffff);
+
+    #[cfg(target_arch = "aarch64")]
+    const ARCHS: Option<(u32, u32)> = Some((0xC000_00B7, 0x4000_0028)); // AUDIT_ARCH_AARCH64, AUDIT_ARCH_ARM
+    #[cfg(target_arch = "x86_64")]
+    const ARCHS: Option<(u32, u32)> = Some((0xC000_003E, 0x4000_0003)); // AUDIT_ARCH_X86_64, AUDIT_ARCH_I386
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    const ARCHS: Option<(u32, u32)> = None;
+
+    let rc = if let Some((arch_native, arch_compat)) = ARCHS {
+        let filter = [
+            // 0: A = seccomp_data.arch
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_ARCH,
+            },
+            // 1: if arch == native -> 3; else -> 2
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 1,
+                jf: 0,
+                k: arch_native,
+            },
+            // 2: if arch == compat -> 3; else -> 6 (ENOSYS fail-closed on unknown ABI)
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 3,
+                k: arch_compat,
+            },
+            // 3: A = seccomp_data.nr
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_NR,
+            },
+            // 4: A &= !X32_SYSCALL_BIT
+            SockFilter {
+                code: BPF_ALU | BPF_AND | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: !X32_SYSCALL_BIT,
+            },
+            // 5: if A == clone3_nr -> 6 (ENOSYS); else -> 7 (ALLOW)
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: clone3_nr,
+            },
+            // 6: return ENOSYS
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: ret_enosys,
+            },
+            // 7: return ALLOW
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ];
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        // SAFETY: `prog` points to a valid 8-instruction stack BPF program.
+        unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                0 as libc::c_long,
+                (&prog as *const SockFprog) as libc::c_long,
+            )
+        }
+    } else {
+        let filter = [
+            SockFilter {
+                code: BPF_LD | BPF_W | BPF_ABS,
+                jt: 0,
+                jf: 0,
+                k: OFFSET_NR,
+            },
+            SockFilter {
+                code: BPF_ALU | BPF_AND | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: !X32_SYSCALL_BIT,
+            },
+            SockFilter {
+                code: BPF_JMP | BPF_JEQ | BPF_K,
+                jt: 0,
+                jf: 1,
+                k: clone3_nr,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: ret_enosys,
+            },
+            SockFilter {
+                code: BPF_RET | BPF_K,
+                jt: 0,
+                jf: 0,
+                k: SECCOMP_RET_ALLOW,
+            },
+        ];
+        let prog = SockFprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr(),
+        };
+        // SAFETY: `prog` points to a valid 5-instruction stack BPF program.
+        unsafe {
+            libc::syscall(
+                libc::SYS_seccomp,
+                SECCOMP_SET_MODE_FILTER,
+                0 as libc::c_long,
+                (&prog as *const SockFprog) as libc::c_long,
+            )
+        }
     };
     if rc != 0 {
         return Err(io::Error::from_raw_os_error(RESTRICT_FAILED_ERRNO));
@@ -592,17 +731,86 @@ fn install_clone3_enosys_seccomp() -> io::Result<()> {
     Ok(())
 }
 
+/// Probe in a short-lived forked child that `PR_SET_NO_NEW_PRIVS` +
+/// `SECCOMP_SET_MODE_FILTER` (`clone3 -> ENOSYS`) is permitted by the kernel
+/// and host policy. Used by Grade A `Root::init` so hosts blocking seccomp
+/// fail clearly with `no_scope` (exit 78) rather than at worker spawn time.
+pub(crate) fn probe_clone3_seccomp() -> Result<(), String> {
+    // SAFETY: the child executes only async-signal-safe syscalls
+    // (`prctl`, `syscall(SYS_seccomp)`, `_exit`) with zero heap allocation.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(format!(
+            "cannot fork seccomp probe child: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    if pid == 0 {
+        // SAFETY: async-signal-safe prctl + seccomp + _exit.
+        let nnp = unsafe {
+            libc::prctl(
+                libc::PR_SET_NO_NEW_PRIVS,
+                1 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+                0 as libc::c_ulong,
+            )
+        };
+        if nnp != 0 {
+            unsafe { libc::_exit(2) };
+        }
+        let code = match install_clone3_enosys_seccomp() {
+            Ok(()) => 0,
+            Err(_) => 3,
+        };
+        unsafe { libc::_exit(code) };
+    }
+    let mut status: libc::c_int = 0;
+    loop {
+        // SAFETY: reaping our direct probe child.
+        let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if rc == pid {
+            break;
+        }
+        if rc < 0 && io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Err(format!(
+            "waitpid on seccomp probe child failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+        Ok(())
+    } else {
+        Err(
+            "seccomp filter (SECCOMP_SET_MODE_FILTER for clone3 restriction) is not available"
+                .to_owned(),
+        )
+    }
+}
+
 /// Pre-built Landlock ruleset blocking filesystem writes to ALL `cgroup2` mount
 /// points visible in `/proc/self/mountinfo` (and bind-mount aliases sharing an
 /// inode with any `cgroup2` mount or its ancestors) while allowing writes on
 /// every sibling subtree from `/` down to each mount point (CONTRACTS.md §5.4).
 ///
+/// Mount-topology assumption: Landlock `PathBeneath` rules inherit across mount
+/// boundaries. [`apply_in_child`] re-hashes `/proc/self/mountinfo` immediately
+/// before `landlock_restrict_self` (failing closed if mount topology changed
+/// between `prepare()` and child confinement), and `PR_SET_NO_NEW_PRIVS`
+/// prevents the confined worker from calling `mount(2)`. The host/container
+/// mount namespace is assumed not to add new `cgroup2` mounts beneath worker-
+/// writable directories after the worker is launched.
+///
 /// Constructed in the supervisor before `fork()`; [`apply_in_child`] issues
-/// only async-signal-safe syscalls (`prctl(PR_SET_NO_NEW_PRIVS)`,
-/// `landlock_restrict_self`, and `seccomp(SECCOMP_SET_MODE_FILTER)` returning
-/// `ENOSYS` for `SYS_clone3`) with zero heap allocation.
+/// only async-signal-safe syscalls (`open`/`read`/`close` mountinfo check,
+/// `prctl(PR_SET_NO_NEW_PRIVS)`, `landlock_restrict_self`, and
+/// `seccomp(SECCOMP_SET_MODE_FILTER)` returning `ENOSYS` for `SYS_clone3`)
+/// with zero heap allocation.
 pub struct CgroupWriteBlock {
     ruleset_fd: OwnedFd,
+    mountinfo_hash: u64,
 }
 
 impl CgroupWriteBlock {
@@ -618,6 +826,7 @@ impl CgroupWriteBlock {
         }
         let mountinfo_bytes = std::fs::read("/proc/self/mountinfo")
             .map_err(|e| PrepareError::Ruleset(format!("cannot read /proc/self/mountinfo: {e}")))?;
+        let mountinfo_hash = fnv1a_bytes(&mountinfo_bytes);
         let all_mounts = parse_all_mountinfo_bytes(&mountinfo_bytes);
         let initial_cgroup2: Vec<PathBuf> = all_mounts
             .iter()
@@ -711,9 +920,6 @@ impl CgroupWriteBlock {
                 if excluded_set.contains(&child) || ancestors.contains(&child) {
                     continue;
                 }
-                // Open with O_PATH | O_NOFOLLOW | O_CLOEXEC: never follow
-                // symlinks (a symlink pointing into cgroup2 must never receive
-                // a write rule).
                 let fd = match open(
                     &child,
                     OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -743,14 +949,10 @@ impl CgroupWriteBlock {
                 if ftype.is_symlink() {
                     continue;
                 }
-                // Never attach a write rule to any inode shared with a cgroup2
-                // mount or its ancestors (prevents bind-alias inode bypass).
                 #[allow(clippy::unnecessary_cast)]
                 if blocked_inodes.contains(&(st.st_dev as u64, st.st_ino as u64)) {
                     continue;
                 }
-                // Defense-in-depth: never allow writes on any cgroup2 fd even
-                // if mounted concurrently after reading mountinfo.
                 #[allow(clippy::unnecessary_cast)]
                 if fstatfs(&fd).is_ok_and(|fs| (fs.f_type as u64) == CGROUP2_SUPER_MAGIC) {
                     continue;
@@ -773,13 +975,18 @@ impl CgroupWriteBlock {
         let ruleset_fd = ruleset_fd.ok_or_else(|| {
             PrepareError::Ruleset("kernel returned no landlock ruleset fd".to_owned())
         })?;
-        Ok(Self { ruleset_fd })
+        Ok(Self {
+            ruleset_fd,
+            mountinfo_hash,
+        })
     }
 
     /// Enforce the pre-built cgroup2 write block and `clone3 -> ENOSYS`
-    /// seccomp filter on the calling process. Runs in the child between `fork`
-    /// and `exec`: async-signal-safe, zero heap allocation.
+    /// seccomp filter on the calling process. Re-verifies `/proc/self/mountinfo`
+    /// has not changed since [`prepare`]. Runs in the child between `fork` and
+    /// `exec`: async-signal-safe, zero heap allocation.
     pub fn apply_in_child(&self) -> io::Result<()> {
+        verify_mountinfo_unchanged(self.mountinfo_hash)?;
         // SAFETY: prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) takes c_ulong args.
         if unsafe {
             libc::prctl(

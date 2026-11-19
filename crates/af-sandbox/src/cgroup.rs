@@ -1524,6 +1524,9 @@ mod linux {
     ) -> Result<(), InitError> {
         check_proc_locks_readable(proc_locks_path)?;
         check_landlock(backend, test_ruleset)?;
+        if test_ruleset {
+            crate::landlock::probe_clone3_seccomp().map_err(InitError::NoScope)?;
+        }
         Ok(())
     }
 

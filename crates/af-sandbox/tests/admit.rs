@@ -1244,24 +1244,48 @@ fn run_unshare_mount_helper(test_name: &str, mode: &str, dir: &Path) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let mut child = ChildGuard::new(cmd.spawn().expect("spawn unshare mount helper"));
+    let mut raw_child = cmd.spawn().expect("spawn unshare mount helper");
+    let raw_pid = raw_child.id();
+    let out_pipe = raw_child.stdout.take();
+    let err_pipe = raw_child.stderr.take();
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = out_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        let _ = out_tx.send(buf);
+    });
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut s) = err_pipe {
+            let _ = s.read_to_end(&mut buf);
+        }
+        let _ = err_tx.send(buf);
+    });
+
+    let mut child = ChildGuard::new(raw_child);
     let status = child
         .wait_timeout(Duration::from_secs(15))
         .expect("wait unshare helper");
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    if let Some(c) = child.0.as_mut() {
-        if let Some(mut s) = c.stdout.take() {
-            let _ = s.read_to_end(&mut stdout);
-        }
-        if let Some(mut s) = c.stderr.take() {
-            let _ = s.read_to_end(&mut stderr);
-        }
-        if status.is_none() {
-            let _ = c.kill();
+    if status.is_none() {
+        // Kill FIRST before reading output so a hung helper cannot block EOF.
+        if let Some(c) = child.0.as_mut() {
+            if c.kill().is_err() && unsafe { libc::geteuid() } != 0 {
+                let _ = Command::new("sudo")
+                    .args(["-n", "kill", "-9", &raw_pid.to_string()])
+                    .status();
+            }
             let _ = c.wait();
         }
     }
+    let stdout = out_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let stderr = err_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
     let _ = fs::remove_dir_all(dir);
     let status = status.unwrap_or_else(|| {
         panic!(
@@ -1436,26 +1460,52 @@ fn tty_roundtrip() {
 fn worker_cannot_migrate_via_clone3() {
     ensure_delegated_and_run("worker_cannot_migrate_via_clone3", |env| {
         let scope = env.root.scope("clone3").unwrap();
+        let leaf_unconf = scope.leaf("worker-unconf").unwrap();
         let leaf_a = scope.leaf("worker-1").unwrap();
         let leaf_b = scope.leaf("worker-2").unwrap();
         let dir = env.state_dir.join("work");
         fs::create_dir_all(&dir).unwrap();
 
         let target_dir = env.root.path().join("run-clone3").join("worker-2");
+
+        // 1. Baseline check (confine=false): prove this host kernel actually
+        // supports `clone3(CLONE_INTO_CGROUP)` (returns 0, NOT ENOSYS) so the
+        // confined assertion strictly proves K2's seccomp filter is active.
+        let mut unconf_cmd = self_helper_cmd(
+            "worker_cannot_migrate_via_clone3",
+            "try_clone3_into_cgroup",
+            &dir,
+        );
+        unconf_cmd.env(HELPER_OTHER_LEAF_ENV, &target_dir);
+        let unconf_out = supervise::run_admitted_in_leaf(
+            unconf_cmd,
+            default_limits(),
+            LeafAdmission::new(&leaf_unconf, StdioMode::Pipe, false, Duration::from_secs(5)),
+            &mut |_| Ok(()),
+        )
+        .expect("unconfined run_admitted_in_leaf");
+        assert_eq!(unconf_out.exit_code, Some(0));
+        let unconf_stdout = String::from_utf8_lossy(&unconf_out.stdout);
+        assert!(
+            unconf_stdout.contains("CLONE3_ERR=0"),
+            "unconfined baseline must confirm kernel supports clone3(CLONE_INTO_CGROUP): {unconf_stdout}"
+        );
+
+        // 2. Confined run (confine=true): K2 seccomp filter MUST return ENOSYS
+        // while normal thread creation succeeds via glibc clone() fallback.
         let mut cmd = self_helper_cmd(
             "worker_cannot_migrate_via_clone3",
             "try_clone3_into_cgroup",
             &dir,
         );
         cmd.env(HELPER_OTHER_LEAF_ENV, &target_dir);
-
         let outcome = supervise::run_admitted_in_leaf(
             cmd,
             default_limits(),
             LeafAdmission::new(&leaf_a, StdioMode::Pipe, true, Duration::from_secs(5)),
             &mut |_| Ok(()),
         )
-        .expect("run_admitted_in_leaf");
+        .expect("confined run_admitted_in_leaf");
         assert_eq!(
             outcome.exit_code,
             Some(0),
@@ -1554,6 +1604,8 @@ fn frozen_timeout_does_not_hang_spawn() {
             "scope must freeze"
         );
 
+        let refuse_reached = Arc::new(AtomicBool::new(false));
+        let refuse_flag = Arc::clone(&refuse_reached);
         let t0 = Instant::now();
         let cmd = self_helper_cmd("frozen_timeout_does_not_hang_spawn", "touch_marker", &dir);
         let res = supervise::run_admitted_in_leaf(
@@ -1564,7 +1616,14 @@ fn frozen_timeout_does_not_hang_spawn() {
                 output_limit: 4096,
             },
             LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(2)),
-            &mut |_id| Err(std::io::Error::other("refuse frozen child")),
+            &mut |_id| {
+                refuse_flag.store(true, Ordering::SeqCst);
+                Err(std::io::Error::other("refuse frozen child"))
+            },
+        );
+        assert!(
+            refuse_reached.load(Ordering::SeqCst),
+            "denial callback must be reached for frozen child"
         );
         assert!(res.is_err(), "refusal on frozen leaf must return Err");
         assert!(
@@ -1579,6 +1638,8 @@ fn frozen_timeout_does_not_hang_spawn() {
         );
 
         let leaf2 = scope.leaf("worker-2").unwrap();
+        let admit_reached = Arc::new(AtomicBool::new(false));
+        let admit_flag = Arc::clone(&admit_reached);
         let t1 = Instant::now();
         let cmd2 = self_helper_cmd("frozen_timeout_does_not_hang_spawn", "touch_marker", &dir);
         let res2 = supervise::run_admitted_in_leaf(
@@ -1589,14 +1650,26 @@ fn frozen_timeout_does_not_hang_spawn() {
                 output_limit: 4096,
             },
             LeafAdmission::new(&leaf2, StdioMode::Pipe, false, Duration::from_secs(2)),
-            &mut |_id| Ok(()),
+            &mut |_id| {
+                admit_flag.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        );
+        assert!(
+            admit_reached.load(Ordering::SeqCst),
+            "admit callback must be reached before post-admit frozen timeout"
         );
         assert!(
             t1.elapsed() < Duration::from_secs(4),
             "post-admit frozen child must not hang past timeout: {:?}",
             t1.elapsed()
         );
-        let _ = res2;
+        let out2 = res2.expect("post-admit frozen timeout must return Outcome");
+        assert!(
+            out2.timed_out && out2.exit_code.is_none() && out2.quiescent,
+            "expected timed_out quiescent Outcome after post-admit frozen kill, got {out2:?}"
+        );
+        assert!(!dir.join("executed").exists());
         assert!(
             scope.open_leaf("worker-2").unwrap().is_none(),
             "leaf-2 must be removed after post-admit frozen abort"
@@ -1653,7 +1726,90 @@ fn execute_admitted_in_leaf_validates_managed_worker_profile() {
                 matches!(r2, Err(af_sandbox::ExecError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
                 "inherit_env=true ManagedWorker must be rejected as InvalidInput: {r2:?}"
             );
+            profile.inherit_env = false;
+            let r3 = af_sandbox::execute_admitted_in_leaf(
+                backend,
+                &profile,
+                &[],
+                &[std::ffi::OsString::from("/bin/true")],
+                default_limits(),
+                LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(2)),
+                &mut |_| Ok(()),
+            );
+            assert!(
+                matches!(r3, Err(af_sandbox::ExecError::Io(ref e)) if e.kind() == std::io::ErrorKind::InvalidInput),
+                "confine=false ManagedWorker must be rejected as InvalidInput: {r3:?}"
+            );
             let _ = leaf.remove();
+            let _ = scope.remove();
+        },
+    );
+}
+
+#[test]
+fn post_admission_verified_cleanup_hook_controls_teardown() {
+    ensure_delegated_and_run(
+        "post_admission_verified_cleanup_hook_controls_teardown",
+        |env| {
+            let scope = env.root.scope("verified-hook").unwrap();
+            let leaf = scope.leaf("worker-1").unwrap();
+            let dir = env.state_dir.join("work");
+            fs::create_dir_all(&dir).unwrap();
+
+            // Child spawns a setsid grandchild inside the leaf and exits.
+            // Our verified hook simulates CONTRACTS.md §4.5 "receipt belongs to
+            // a new supervisor": it declines to kill/remove, proving af-sandbox
+            // does NOT bypass the hook with blind leaf.kill()/leaf.remove().
+            let mut hook_reason = None;
+            let cmd = self_helper_cmd(
+                "post_admission_verified_cleanup_hook_controls_teardown",
+                "spawn_setsid_grandchild_and_exit",
+                &dir,
+            );
+            let mut hook = |_leaf: &af_sandbox::cgroup::Leaf,
+                            reason: af_sandbox::PostCleanupReason| {
+                hook_reason = Some(reason);
+                Ok(af_sandbox::LeafCleanupStatus {
+                    emptied: false,
+                    removed: false,
+                })
+            };
+            let outcome = supervise::run_admitted_in_leaf(
+                cmd,
+                default_limits(),
+                LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(5))
+                    .with_post_cleanup(&mut hook),
+                &mut |_| Ok(()),
+            )
+            .expect("run_admitted_in_leaf with verified hook");
+
+            assert_eq!(outcome.exit_code, Some(0));
+            assert_eq!(
+                hook_reason,
+                Some(af_sandbox::PostCleanupReason::ChildExited)
+            );
+            assert!(
+                !outcome.quiescent,
+                "declined cleanup must not report quiescent=true"
+            );
+            assert!(
+                outcome.unreaped,
+                "declined cleanup must report unreaped=true"
+            );
+
+            let (gpid, gst) = read_pid_start(&dir.join("grandchild.id")).expect("grandchild.id");
+            assert!(
+                still_running(gpid, gst),
+                "af-sandbox must NOT kill leaf members when verified cleanup hook declines"
+            );
+            assert!(
+                scope.open_leaf("worker-1").unwrap().is_some(),
+                "af-sandbox must NOT remove leaf when verified cleanup hook declines"
+            );
+
+            // Now clean up explicitly.
+            assert!(leaf.kill(Instant::now() + Duration::from_secs(3)).unwrap());
+            assert!(leaf.remove().unwrap());
             let _ = scope.remove();
         },
     );

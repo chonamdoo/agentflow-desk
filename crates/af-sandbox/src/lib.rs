@@ -38,25 +38,97 @@ pub use profile::{
 };
 pub use protect::{Conflict, launchable_checked};
 pub use supervise::{
-    KILL_GRACE, LeafAdmission, Limits, Outcome, StdioMode, interrupt_handlers, interrupted,
-    run_admitted_in_leaf, spawn_with_pdeathsig, still_running,
+    KILL_GRACE, LeafAdmission, LeafCleanupStatus, LeafPostCleanup, Limits, Outcome,
+    PostCleanupReason, StdioMode, interrupt_handlers, interrupted, run_admitted_in_leaf,
+    spawn_with_pdeathsig, still_running,
 };
 
-/// Test-only disable seam (`AF_TEST_DISABLE=<comma-separated>`). Compiled out
-/// completely in default builds so no `AF_TEST_*` strings exist in release
-/// binaries.
+/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13.
 #[cfg(all(target_os = "linux", feature = "test-seams"))]
-pub(crate) fn seam_disabled(device: &str) -> bool {
-    let Ok(val) = std::env::var("AF_TEST_DISABLE") else {
-        return false;
+const KNOWN_DISABLE_DEVICES: &[&str] = &[
+    "sweep",
+    "guard",
+    "timer",
+    "sup_watch",
+    "spawn_gate",
+    "cgroup_kill",
+    "intent",
+    "lock_evidence",
+    "frozen_wait",
+    "pre_record_kill",
+    "gate_recheck",
+    "commit_gate",
+    "relock_recheck",
+    "landlock",
+    "control_leaf",
+    "sweep_handover",
+    "sweep_requests",
+    "run_scope_pin",
+    "intent_fsync",
+    "guard_validity",
+    "inleaf_no_sweep",
+    "empty_under_lock",
+    "sup_identity",
+    "gate_live_sup",
+    "start_scope",
+    "origin_single_run",
+];
+
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+fn parse_disable_spec(spec: Option<&str>, device: &str) -> std::io::Result<bool> {
+    if !KNOWN_DISABLE_DEVICES.contains(&device) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("unknown AF_TEST_DISABLE query device: {device}"),
+        ));
+    }
+    let Some(spec) = spec.filter(|v| !v.is_empty()) else {
+        return Ok(false);
     };
-    val.split(',').any(|part| part.trim() == device)
+    let mut matched = false;
+    for raw in spec.split(',') {
+        let token = raw.trim();
+        if token.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "empty device segment in AF_TEST_DISABLE",
+            ));
+        }
+        if !KNOWN_DISABLE_DEVICES.contains(&token) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown device in AF_TEST_DISABLE: {token}"),
+            ));
+        }
+        if token == device {
+            matched = true;
+        }
+    }
+    Ok(matched)
+}
+
+/// Test-only disable seam (`AF_TEST_DISABLE=<comma-separated>`). Compiled out
+/// completely in default builds so no new `AF_TEST_*` strings exist in release
+/// binaries. Validates device names against CONTRACTS.md §13 so typos fail
+/// loudly rather than silently returning `false`.
+#[cfg(all(target_os = "linux", feature = "test-seams"))]
+pub(crate) fn seam_disabled_checked(device: &str) -> std::io::Result<bool> {
+    let Some(raw) = std::env::var_os("AF_TEST_DISABLE") else {
+        return parse_disable_spec(None, device);
+    };
+    let spec = raw.into_string().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "non-UTF-8 value in AF_TEST_DISABLE",
+        )
+    })?;
+    parse_disable_spec(Some(&spec), device)
 }
 
 #[cfg(all(target_os = "linux", not(feature = "test-seams")))]
 #[inline]
-pub(crate) fn seam_disabled(_device: &str) -> bool {
-    false
+pub(crate) fn seam_disabled_checked(_device: &str) -> std::io::Result<bool> {
+    Ok(false)
 }
 
 /// Why a sandboxed execution did not start.
@@ -189,11 +261,11 @@ pub fn execute_admitted_in_leaf(
     admit: &mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send),
 ) -> Result<Outcome, ExecError> {
     if profile.kind == ProfileKind::ManagedWorker
-        && (profile.protected_roots.is_empty() || profile.inherit_env)
+        && (profile.protected_roots.is_empty() || profile.inherit_env || !leaf_opts.confine)
     {
         return Err(ExecError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            "managed worker requires pre-exec ownership, external protection and explicit environment",
+            "managed worker requires pre-exec ownership, external protection, explicit environment and cgroup write confinement",
         )));
     }
     if !backend.is_available() {
@@ -496,6 +568,27 @@ mod tests {
                 "unavailable sandbox must not claim launch ownership"
             );
         }
+    }
+
+    #[cfg(all(target_os = "linux", feature = "test-seams"))]
+    #[test]
+    fn seam_disable_parser_validates_known_devices() {
+        assert_eq!(parse_disable_spec(None, "landlock").unwrap(), false);
+        assert_eq!(
+            parse_disable_spec(Some("landlock"), "landlock").unwrap(),
+            true
+        );
+        assert_eq!(
+            parse_disable_spec(Some("guard, landlock"), "landlock").unwrap(),
+            true
+        );
+        assert_eq!(
+            parse_disable_spec(Some("guard"), "landlock").unwrap(),
+            false
+        );
+        assert!(parse_disable_spec(Some("bogus_device"), "landlock").is_err());
+        assert!(parse_disable_spec(Some("landlock,,guard"), "landlock").is_err());
+        assert!(parse_disable_spec(Some(",landlock"), "landlock").is_err());
     }
 
     #[test]
