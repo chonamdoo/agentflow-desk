@@ -76,17 +76,53 @@ const DIR_BASE_FLAGS: OFlags = OFlags::RDONLY
 
 const DIR_NOFOLLOW_FLAGS: OFlags = DIR_BASE_FLAGS.union(OFlags::NOFOLLOW);
 
-/// Open an existing directory allowing normal resolution on ancestral base
-/// components (e.g. `/home -> /var/home`, `/var -> /private/var`, matching
-/// `store.rs`) while enforcing `O_NOFOLLOW` on the target directory itself.
-fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
-    if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+/// Normalize an absolute path into its normal components, rejecting relative
+/// paths, `..`, or platform prefixes. Strips trailing `/` and `.` components
+/// so callers cannot bypass final-component `O_NOFOLLOW` (Linux `path_resolution(7)`).
+fn split_abs_normal_components(path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    if !path.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("path must be absolute without '..': {}", path.display()),
+            format!("path must be absolute: {}", path.display()),
         ));
     }
-    open(path, DIR_NOFOLLOW_FLAGS, Mode::empty()).map_err(io::Error::from)
+    let mut normals = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => continue,
+            Component::Normal(name) => normals.push(name.to_os_string()),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsafe path component in {}", path.display()),
+                ));
+            }
+        }
+    }
+    Ok(normals)
+}
+
+/// Open an existing directory allowing normal resolution on ancestral base
+/// components (e.g. `/home -> /var/home`, `/var -> /private/var`, matching
+/// `store.rs`) while strictly enforcing `O_NOFOLLOW` on the final component
+/// via `openat(parent, final_name, O_NOFOLLOW)` — immune to trailing `/` or `/.`.
+fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
+    let mut normals = split_abs_normal_components(path)?;
+    let Some(final_name) = normals.pop() else {
+        return open(c"/", DIR_NOFOLLOW_FLAGS, Mode::empty()).map_err(io::Error::from);
+    };
+    let mut parent_path = PathBuf::from("/");
+    for part in normals {
+        parent_path.push(part);
+    }
+    let parent_fd = open(&parent_path, DIR_BASE_FLAGS, Mode::empty())?;
+    openat(
+        &parent_fd,
+        final_name.as_os_str(),
+        DIR_NOFOLLOW_FLAGS,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)
 }
 
 #[cfg(target_os = "linux")]
@@ -187,7 +223,7 @@ mod linux {
 
     use super::{
         DIR_NOFOLLOW_FLAGS, GRADE_A, InitError, SCOPE_SCHEMA, ScopeJson, open_base_dir,
-        open_dir_nofollow, read_scope_json_validated,
+        open_dir_nofollow, read_scope_json_validated, split_abs_normal_components,
     };
 
     const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
@@ -232,15 +268,23 @@ mod linux {
 
     /// Tracks newly created cgroup directories `(parent_fd, name, st_dev, st_ino)`
     /// so a failed `init`/`ensure_from_run` rolls back only directories it created.
+    /// When `published_guard` is set, `Drop` verifies `scope.json` was not
+    /// concurrently published pointing to the same root by another caller.
     struct CreatedDirs {
         entries: Vec<(OwnedFd, String, u64, u64)>,
+        published_guard: Option<(PathBuf, PathBuf)>,
     }
 
     impl CreatedDirs {
         fn new() -> Self {
             Self {
                 entries: Vec::new(),
+                published_guard: None,
             }
+        }
+
+        fn guard_against_published(&mut self, scope_dir: PathBuf, canonical_root: PathBuf) {
+            self.published_guard = Some((scope_dir, canonical_root));
         }
 
         fn push(&mut self, parent: &OwnedFd, name: String, child: &OwnedFd) -> io::Result<()> {
@@ -253,11 +297,24 @@ mod linux {
 
         fn disarm(&mut self) {
             self.entries.clear();
+            self.published_guard = None;
         }
     }
 
     impl Drop for CreatedDirs {
         fn drop(&mut self) {
+            if self.entries.is_empty() {
+                return;
+            }
+            if let Some((scope_dir, canonical_root)) = &self.published_guard
+                && read_scope_json_validated(scope_dir, true, false)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|cfg| cfg.root == *canonical_root)
+            {
+                self.entries.clear();
+                return;
+            }
             for (parent, name, st_dev, st_ino) in self.entries.drain(..).rev() {
                 if same_dir_entry_ids(&parent, name.as_str(), st_dev, st_ino)
                     .ok()
@@ -343,15 +400,21 @@ mod linux {
         let link = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
         let text = link.to_string_lossy();
         if text.ends_with(" (deleted)") {
-            let still_same_live_dir = match lstat(&link) {
-                Ok(path_st) => path_st.st_dev == st.st_dev && path_st.st_ino == st.st_ino,
-                Err(_) => false,
-            };
-            if !still_same_live_dir {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("opened directory fd was deleted: {text}"),
-                ));
+            match lstat(&link) {
+                Ok(path_st) if path_st.st_dev == st.st_dev && path_st.st_ino == st.st_ino => {}
+                Ok(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("opened directory fd was deleted: {text}"),
+                    ));
+                }
+                Err(errno) if is_removed_errno(errno) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("opened directory fd was deleted: {text}"),
+                    ));
+                }
+                Err(errno) => return Err(errno.into()),
             }
         }
         if !link.is_absolute() {
@@ -363,14 +426,29 @@ mod linux {
         Ok(link)
     }
 
-    /// Return `Ok(true)` ONLY when the directory referenced by `fd` itself has
-    /// been unlinked/removed (`Ok(false)` if the directory still exists, even
-    /// if it lacks `cgroup.events`).
+    /// Return `Ok(true)` ONLY when the directory referenced by `fd` itself is
+    /// confirmed unlinked/removed (`st_nlink == 0`, or `/proc/self/fd` has
+    /// `" (deleted)"` and `lstat` specifically returns `ENOENT`/`ENODEV` or a
+    /// different `(dev, ino)`). Propagates `EACCES`/`EPERM`/missing-`/proc`
+    /// errors instead of conflating them with deletion.
     fn is_dir_gone(fd: &OwnedFd) -> io::Result<bool> {
-        match fd_kernel_path(fd) {
-            Ok(_) => Ok(false),
-            Err(e) if is_cgroup_removed_err(&e) => Ok(true),
-            Err(e) => Err(e),
+        let st = match fstat(fd) {
+            Ok(st) => st,
+            Err(errno) if is_removed_errno(errno) => return Ok(true),
+            Err(errno) => return Err(errno.into()),
+        };
+        if st.st_nlink == 0 {
+            return Ok(true);
+        }
+        let link = fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+        let text = link.to_string_lossy();
+        if !text.ends_with(" (deleted)") {
+            return Ok(false);
+        }
+        match lstat(&link) {
+            Ok(path_st) => Ok(path_st.st_dev != st.st_dev || path_st.st_ino != st.st_ino),
+            Err(errno) if is_removed_errno(errno) => Ok(true),
+            Err(errno) => Err(errno.into()),
         }
     }
 
@@ -471,9 +549,16 @@ mod linux {
     /// directories in `created` for rollback on error.
     fn ensure_cgroup2_dir(
         target: &Path,
+        expected_mnt_id: Option<u64>,
     ) -> Result<(OwnedFd, PathBuf, u64, CreatedDirs), InitError> {
         validate_root_path(target)?;
-        let mut cur = target.to_path_buf();
+        let normals = split_abs_normal_components(target).map_err(|e| {
+            InitError::NoScope(format!("invalid scope root {}: {e}", target.display()))
+        })?;
+        let mut cur = PathBuf::from("/");
+        for part in normals {
+            cur.push(part);
+        }
         let mut missing_rev: Vec<String> = Vec::new();
         loop {
             let open_res = if missing_rev.is_empty() {
@@ -504,6 +589,14 @@ mod linux {
                             cur.display()
                         ))
                     })?;
+                    if let Some(expected) = expected_mnt_id
+                        && base_mnt_id != expected
+                    {
+                        return Err(InitError::NoScope(format!(
+                            "cgroup2 root {} resolved to mount {base_mnt_id}, expected caller mount {expected}",
+                            cur.display()
+                        )));
+                    }
                     let mut cur_path = fd_kernel_path(&fd).map_err(|e| {
                         InitError::NoScope(format!(
                             "cannot resolve kernel path for {}: {e}",
@@ -610,16 +703,11 @@ mod linux {
     /// on `state` itself and every newly created sub-component beneath the
     /// nearest existing ancestor, fsyncing each parent after `mkdirat` (ledger #140).
     fn ensure_state_dir(state: &Path) -> io::Result<OwnedFd> {
-        if !state.is_absolute() || state.components().any(|c| c == Component::ParentDir) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "state directory must be absolute without '..': {}",
-                    state.display()
-                ),
-            ));
+        let normals = split_abs_normal_components(state)?;
+        let mut cur = PathBuf::from("/");
+        for part in normals {
+            cur.push(part);
         }
-        let mut cur = state.to_path_buf();
         let mut missing_rev: Vec<std::ffi::OsString> = Vec::new();
         loop {
             let open_res = if missing_rev.is_empty() {
@@ -728,7 +816,7 @@ mod linux {
         mountinfo: &str,
         self_cgroup: &str,
         mut verify_self_dir: impl FnMut(&Cgroup2Mount, &Path) -> bool,
-    ) -> Result<PathBuf, InitError> {
+    ) -> Result<(PathBuf, u64), InitError> {
         let mounts = parse_mountinfo(mountinfo);
         if mounts.is_empty() {
             return Err(InitError::NoScope(
@@ -783,7 +871,7 @@ mod linux {
                 continue;
             }
             if let Some(parent) = self_dir.parent() {
-                return Ok(parent.join("afdesk"));
+                return Ok((parent.join("afdesk"), mount.mount_id));
             }
             saw_no_parent = true;
         }
@@ -797,7 +885,7 @@ mod linux {
         )))
     }
 
-    fn default_root_from_live_proc() -> Result<PathBuf, InitError> {
+    fn default_root_from_live_proc() -> Result<(PathBuf, u64), InitError> {
         let mountinfo = fs::read_to_string("/proc/self/mountinfo")
             .map_err(|e| InitError::NoScope(format!("cannot read /proc/self/mountinfo: {e}")))?;
         let self_cg = fs::read_to_string("/proc/self/cgroup")
@@ -947,20 +1035,16 @@ mod linux {
     }
 
     /// Write `1` to `cgroup.kill`. If `cgroup.kill` returns `ENOENT`/`ENODEV`,
-    /// never assume empty: confirm `dir` itself is gone or `populated 0`.
-    /// Returns `Ok(true)` if confirmed already empty/removed, `Ok(false)` if
-    /// kill was written.
+    /// return `Ok(true)` ONLY if `dir` itself is confirmed gone (`is_dir_gone`);
+    /// a still-existing directory missing `cgroup.kill` always returns `Err`.
     fn write_kill_or_confirm_empty(dir: &OwnedFd) -> io::Result<bool> {
         match write_at(dir, c"cgroup.kill", b"1") {
             Ok(()) => Ok(false),
             Err(e) if is_cgroup_removed_err(&e) => {
                 if is_dir_gone(dir)? {
-                    return Ok(true);
-                }
-                match check_empty_or_gone(dir) {
-                    Ok(true) => Ok(true),
-                    Ok(false) => Err(e),
-                    Err(e2) => Err(e2),
+                    Ok(true)
+                } else {
+                    Err(e)
                 }
             }
             Err(e) => Err(e),
@@ -1144,14 +1228,85 @@ mod linux {
         }
     }
 
+    fn proc_stat_start_time(pid: u32) -> Option<(char, u64)> {
+        let text = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let close = text.rfind(')')?;
+        let rest = text.get(close + 2..)?;
+        let mut fields = rest.split_ascii_whitespace();
+        let state = fields.next()?.chars().next()?;
+        // Field 3 is state (index 0 here); field 22 (starttime) is index 19.
+        let start = fields.nth(18)?.parse::<u64>().ok()?;
+        Some((state, start))
+    }
+
+    fn probe_owner_is_dead(name: &str) -> bool {
+        let Some(rest) = name.strip_prefix(".afdesk-init-probe-") else {
+            return false;
+        };
+        let parts: Vec<&str> = rest.split('-').collect();
+        match parts.as_slice() {
+            // Current format: .afdesk-init-probe-<pid>-<start_time>-<seq>
+            [pid_s, start_s, _seq] => {
+                let (Ok(pid), Ok(start)) = (pid_s.parse::<u32>(), start_s.parse::<u64>()) else {
+                    return false;
+                };
+                match proc_stat_start_time(pid) {
+                    None => true,
+                    Some((state, cur_start)) => cur_start != start || state == 'Z',
+                }
+            }
+            // Legacy 2-part format: .afdesk-init-probe-<pid>-<seq>
+            [pid_s, _seq] => {
+                let Ok(pid) = pid_s.parse::<u32>() else {
+                    return false;
+                };
+                match proc_stat_start_time(pid) {
+                    None => true,
+                    Some((state, _)) => state == 'Z',
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Best-effort cleanup of orphaned `.afdesk-init-probe-*` directories left
+    /// behind by previously killed `init`/`ensure_from_run` calls so a root
+    /// with tight `cgroup.max.descendants` (e.g. 2) is not permanently wedged.
+    fn cleanup_stale_probes(root_fd: &OwnedFd) {
+        let Ok(children) = list_child_dirs(root_fd) else {
+            return;
+        };
+        for name in children {
+            if !probe_owner_is_dead(&name) {
+                continue;
+            }
+            let Ok(probe_fd) = openat(root_fd, name.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty())
+            else {
+                continue;
+            };
+            if !matches!(populated_at(&probe_fd), Ok(false)) {
+                continue;
+            }
+            if let Ok(sub_dirs) = list_child_dirs(&probe_fd) {
+                for sub in sub_dirs {
+                    let _ = unlinkat(&probe_fd, sub.as_str(), AtFlags::REMOVEDIR);
+                }
+            }
+            let _ = unlinkat(root_fd, name.as_str(), AtFlags::REMOVEDIR);
+        }
+    }
+
     /// Probe Grade A controls at 2 levels (`<root>/.afdesk-init-probe-.../leaf`)
     /// so delegated roots whose own top-level `cgroup.kill`/`cgroup.freeze` are
     /// root-owned work (#10/#17), while `cgroup.max.depth=1` and `domain invalid`
-    /// subtrees are rejected. Propagates probe cleanup errors if the probe passed.
+    /// subtrees are rejected. Cleans stale dead probes first and propagates
+    /// probe cleanup errors if the probe passed.
     fn probe_cgroup2_controls(root_fd: &OwnedFd, root_path: &Path) -> Result<(), InitError> {
+        cleanup_stale_probes(root_fd);
+        let self_pid = std::process::id();
+        let self_start = proc_stat_start_time(self_pid).map_or(0, |(_, s)| s);
         let probe_name = format!(
-            ".afdesk-init-probe-{}-{}",
-            std::process::id(),
+            ".afdesk-init-probe-{self_pid}-{self_start}-{}",
             SEQ.fetch_add(1, Ordering::Relaxed)
         );
         mkdirat(root_fd, probe_name.as_str(), Mode::from_raw_mode(0o755)).map_err(|errno| {
@@ -1381,18 +1536,22 @@ mod linux {
         backend: crate::Backend,
         test_ruleset: bool,
     ) -> Result<Root, InitError> {
-        let target = match root {
+        let (target, expected_mnt_id) = match root {
             Some(path) => {
                 validate_root_path(path)?;
-                path.to_path_buf()
+                (path.to_path_buf(), None)
             }
-            None => default_root_from_live_proc()?,
+            None => {
+                let (path, mnt_id) = default_root_from_live_proc()?;
+                (path, Some(mnt_id))
+            }
         };
 
         // Run cheap non-mutating Grade A checks before creating any cgroup dirs.
         check_grade_a_non_mutating(proc_locks_path, backend, test_ruleset)?;
 
-        let (dir, canonical, mnt_id, mut created) = ensure_cgroup2_dir(&target)?;
+        let (dir, canonical, mnt_id, mut created) = ensure_cgroup2_dir(&target, expected_mnt_id)?;
+        created.guard_against_published(state.to_path_buf(), canonical.clone());
         probe_cgroup2_controls(&dir, &canonical)?;
 
         let cfg = ScopeJson {
@@ -1538,7 +1697,8 @@ mod linux {
                     }))
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    let (fd, actual_path, mnt_id, mut created) = ensure_cgroup2_dir(&cfg.root)?;
+                    let (fd, actual_path, mnt_id, mut created) =
+                        ensure_cgroup2_dir(&cfg.root, None)?;
                     if actual_path != cfg.root {
                         return Err(InitError::NoScope(format!(
                             "recreated cgroup2 root {} resolved to unexpected path {}",
@@ -1546,7 +1706,15 @@ mod linux {
                             actual_path.display()
                         )));
                     }
-                    probe_cgroup2_controls(&fd, &actual_path)?;
+                    // For ensure_from_run, `run_dir/scope.json` already pins
+                    // `cfg.root`; keep the recreated root if probe succeeds or
+                    // if another caller concurrently started using it.
+                    if let Err(err) = probe_cgroup2_controls(&fd, &actual_path) {
+                        if list_child_dirs(&fd).is_ok_and(|c| !c.is_empty()) {
+                            created.disarm();
+                        }
+                        return Err(err);
+                    }
                     created.disarm();
                     Ok(Some(Root {
                         dir: fd,
@@ -1843,7 +2011,10 @@ mod linux {
                 Ok(false) => {}
                 Err(e) if is_cgroup_removed_err(&e) => {
                     if is_dir_gone(&self.dir)? {
-                        return Ok(true);
+                        return Ok(matches!(
+                            same_dir_entry(&self.parent, &self.name, &self.dir)?,
+                            None | Some(true)
+                        ));
                     }
                     return Err(e);
                 }
@@ -1920,7 +2091,10 @@ mod linux {
                 Ok(false) => {}
                 Err(e) if is_cgroup_removed_err(&e) => {
                     if is_dir_gone(&self.dir)? {
-                        return Ok(true);
+                        return Ok(matches!(
+                            same_dir_entry(&self.parent, &self.name, &self.dir)?,
+                            None | Some(true)
+                        ));
                     }
                     return Err(e);
                 }
@@ -1983,7 +2157,6 @@ mod linux {
         proc_cgroup: &str,
     ) -> Option<String> {
         let self_cg = parse_self_cgroup_v2(proc_cgroup)?;
-        let self_cg = self_cg.strip_suffix(" (deleted)").unwrap_or(&self_cg);
         let root_cg = root_cgroup_rel_from(root_path, mount_id, mountinfo)?;
         let suffix = if root_cg == "/" {
             self_cg.strip_prefix('/')?
@@ -2046,7 +2219,10 @@ mod linux {
                     |_, _| true,
                 )
                 .unwrap(),
-                PathBuf::from("/sys/fs/cgroup/user.slice/user-501.slice/afdesk")
+                (
+                    PathBuf::from("/sys/fs/cgroup/user.slice/user-501.slice/afdesk"),
+                    35
+                )
             );
             // Caller at mount root (rel.is_empty()) has no visible parent -> NoScope.
             assert!(matches!(
@@ -2074,7 +2250,7 @@ mod linux {
             // Matching sub-mount with visible parent works.
             assert_eq!(
                 select_default_root(sub_only, "0::/other/work/shell", |_, _| true).unwrap(),
-                PathBuf::from("/mnt/other-cg/work/afdesk")
+                (PathBuf::from("/mnt/other-cg/work/afdesk"), 40)
             );
             // Mount verifier rejecting mismatched mnt_id refuses mount.
             assert!(matches!(
@@ -2115,6 +2291,18 @@ mod linux {
             assert_eq!(
                 parse_run_leaf(&rel_ws),
                 Some(("0192f3a4".to_owned(), "leaf ".to_owned()))
+            );
+            // Literal " (deleted)" in a live leaf name is NOT stripped.
+            let rel_del = relative_under_root(
+                root,
+                Some(35),
+                mi,
+                "0::/afdesk-dev/afdesk/run-0192f3a4/leaf (deleted)\n",
+            )
+            .unwrap();
+            assert_eq!(
+                parse_run_leaf(&rel_del),
+                Some(("0192f3a4".to_owned(), "leaf (deleted)".to_owned()))
             );
             // Nested sub-cgroup inside a leaf still identifies the leaf.
             let nested = relative_under_root(
@@ -2211,6 +2399,15 @@ mod linux {
                 path_env: None,
             };
             assert!(write_scope_json(&link_state, &cfg, || {}).is_err());
+            assert!(
+                write_scope_json(
+                    &PathBuf::from(format!("{}/", link_state.display())),
+                    &cfg,
+                    || {}
+                )
+                .is_err()
+            );
+            assert!(write_scope_json(&link_state.join("."), &cfg, || {}).is_err());
             assert!(!real_state.join("scope.json").exists());
 
             // Ancestral symlink (e.g. /home -> /var/home) succeeds while
@@ -2362,6 +2559,71 @@ mod linux {
                 "remove() must return Ok(false) when name now points to a different inode"
             );
             assert!(leaf_dir2.is_dir(), "new directory must NOT be removed");
+
+            // Leaf::remove also returns Ok(false) when orig dir was deleted AND replaced by a new dir.
+            let parent_dir3 = tmp.join("replace-parent-3");
+            let leaf_dir3 = parent_dir3.join("leaf-c");
+            fs::create_dir_all(&leaf_dir3).unwrap();
+            let leaf_handle3 = Leaf {
+                dir: open_dir_nofollow(&leaf_dir3).unwrap(),
+                parent: open_dir_nofollow(&parent_dir3).unwrap(),
+                name: "leaf-c".to_owned(),
+            };
+            fs::remove_dir(&leaf_dir3).unwrap();
+            fs::create_dir(&leaf_dir3).unwrap();
+            assert!(
+                !leaf_handle3.remove().unwrap(),
+                "remove() must return Ok(false) when deleted dir was replaced by new inode"
+            );
+            assert!(leaf_dir3.is_dir(), "replacement directory must remain");
+
+            // write_kill_or_confirm_empty rejects missing cgroup.kill on live dir even when populated 0.
+            let empty_no_kill = tmp.join("empty-no-kill");
+            fs::create_dir_all(&empty_no_kill).unwrap();
+            fs::write(
+                empty_no_kill.join("cgroup.events"),
+                "populated 0\nfrozen 0\n",
+            )
+            .unwrap();
+            let empty_no_kill_fd = open_dir_nofollow(&empty_no_kill).unwrap();
+            assert!(
+                write_kill_or_confirm_empty(&empty_no_kill_fd).is_err(),
+                "missing cgroup.kill on live dir must error even when populated 0"
+            );
+
+            // CreatedDirs::drop does NOT unlink a root concurrently published in scope.json.
+            let guard_state = tmp.join("guard-state");
+            let guard_root = tmp.join("guard-root");
+            fs::create_dir_all(&guard_state).unwrap();
+            fs::create_dir_all(&guard_root).unwrap();
+            let guard_parent_fd = open_dir_nofollow(&tmp).unwrap();
+            let guard_root_fd = open_dir_nofollow(&guard_root).unwrap();
+            let guard_cfg = ScopeJson {
+                schema: SCOPE_SCHEMA,
+                root: guard_root.clone(),
+                grade: GRADE_A.to_owned(),
+                state_root: None,
+                path_env: None,
+            };
+            write_scope_json(&guard_state, &guard_cfg, || {}).unwrap();
+            {
+                let mut cd = CreatedDirs::new();
+                cd.push(&guard_parent_fd, "guard-root".to_owned(), &guard_root_fd)
+                    .unwrap();
+                cd.guard_against_published(guard_state.clone(), guard_root.clone());
+            }
+            assert!(
+                guard_root.is_dir(),
+                "CreatedDirs::drop must NOT delete a root concurrently published in scope.json"
+            );
+
+            // Stale probe owner detection.
+            assert!(probe_owner_is_dead(".afdesk-init-probe-4000000-1-0"));
+            let my_pid = std::process::id();
+            let my_start = proc_stat_start_time(my_pid).unwrap().1;
+            assert!(!probe_owner_is_dead(&format!(
+                ".afdesk-init-probe-{my_pid}-{my_start}-0"
+            )));
 
             let _ = fs::remove_dir_all(&tmp);
         }
@@ -2622,10 +2884,19 @@ mod common_tests {
         assert_eq!(cfg.root, PathBuf::from("/sys/fs/cgroup/afdesk"));
         assert_eq!(cfg.grade, GRADE_A);
 
-        // Symlinked final state directory itself is rejected (ELOOP).
+        // Symlinked final state directory itself is rejected (ELOOP), including trailing / and /.
         let sym_state = tmp.join("sym-state");
         std::os::unix::fs::symlink(&state, &sym_state).unwrap();
         assert!(read_scope_json_validated(&sym_state, false, false).is_err());
+        assert!(
+            read_scope_json_validated(
+                &PathBuf::from(format!("{}/", sym_state.display())),
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(read_scope_json_validated(&sym_state.join("."), false, false).is_err());
 
         // Unsupported grade -> ErrorKind::Unsupported.
         fs::write(

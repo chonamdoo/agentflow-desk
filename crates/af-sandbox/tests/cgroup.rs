@@ -33,8 +33,19 @@ impl ChildGuard {
         self.0.as_ref().expect("child already waited").id()
     }
 
-    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
-        self.0.take().expect("child already waited").wait()
+    fn wait_bounded(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        match self.wait_timeout(Duration::from_secs(5))? {
+            Some(status) => Ok(status),
+            None => {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "child did not exit within 5s timeout",
+                ))
+            }
+        }
     }
 
     fn wait_timeout(
@@ -60,7 +71,13 @@ impl Drop for ChildGuard {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
             let _ = child.kill();
-            let _ = child.wait();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
     }
 }
@@ -142,7 +159,11 @@ fn self_cgroup_rel() -> Option<String> {
 }
 
 fn is_writable_dir(path: &Path) -> bool {
-    let probe = path.join(format!(".k1-probe-{}", std::process::id()));
+    let probe = path.join(format!(
+        ".k1-probe-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
     match fs::create_dir(&probe) {
         Ok(()) => {
             let _ = fs::remove_dir(&probe);
@@ -246,15 +267,17 @@ fn ensure_delegated_and_run(test_name: &str, f: impl FnOnce(&TestEnv)) {
         });
     let mut out_pipe = child.stdout.take().expect("piped stdout");
     let mut err_pipe = child.stderr.take().expect("piped stderr");
-    let out_reader = std::thread::spawn(move || {
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = out_pipe.read_to_end(&mut buf);
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_reader = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = err_pipe.read_to_end(&mut buf);
-        buf
+        let _ = err_tx.send(buf);
     });
     let deadline = Instant::now() + Duration::from_secs(30);
     let status = loop {
@@ -263,17 +286,33 @@ fn ensure_delegated_and_run(test_name: &str, f: impl FnOnce(&TestEnv)) {
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            let _ = child.wait();
-            let out = String::from_utf8_lossy(&out_reader.join().unwrap_or_default()).into_owned();
-            let err = String::from_utf8_lossy(&err_reader.join().unwrap_or_default()).into_owned();
+            let reap_deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < reap_deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let out_b = out_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_default();
+            let err_b = err_rx
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap_or_default();
+            let out = String::from_utf8_lossy(&out_b).into_owned();
+            let err = String::from_utf8_lossy(&err_b).into_owned();
             panic!(
                 "delegated systemd-run of {test_name} timed out after 30s:\nstdout:\n{out}\nstderr:\n{err}"
             );
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stdout_bytes = out_reader.join().unwrap_or_default();
-    let stderr_bytes = err_reader.join().unwrap_or_default();
+    let stdout_bytes = out_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
+    let stderr_bytes = err_rx
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap_or_default();
     let stdout = String::from_utf8_lossy(&stdout_bytes);
     let stderr = String::from_utf8_lossy(&stderr_bytes);
     assert!(
@@ -509,7 +548,7 @@ fn escaped_children_stay() {
             &leaf,
         ));
         let child_pid = child.id();
-        let status = child.wait().expect("wait initial helper");
+        let status = child.wait_bounded().expect("wait initial helper");
         assert!(status.success());
 
         assert!(wait_until(Duration::from_secs(3), || {
@@ -670,7 +709,7 @@ fn wait_frozen_is_stable() {
                 .kill(Instant::now() + Duration::from_secs(5))
                 .expect("kill")
         );
-        let _ = child.wait();
+        let _ = child.wait_bounded();
         assert!(scope.remove().expect("remove"));
     });
 }
@@ -728,7 +767,7 @@ fn late_joiner_arrives_frozen() {
             "late joiner did not write marker after thaw"
         );
         assert_eq!(fs::read(&marker).unwrap(), b"written");
-        let status = child.wait().expect("wait child");
+        let status = child.wait_bounded().expect("wait child");
         assert!(status.success());
         assert!(scope.remove().expect("remove"));
     });
@@ -766,7 +805,7 @@ fn scope_empty_uses_populated() {
                 .kill(Instant::now() + Duration::from_secs(5))
                 .expect("kill")
         );
-        let _ = child.wait();
+        let _ = child.wait_bounded();
         assert!(!scope.populated().expect("populated false after kill"));
         assert!(scope.remove().expect("remove"));
 
@@ -790,6 +829,6 @@ fn scope_empty_uses_populated() {
             "leaf with only a zombie must report populated 0"
         );
         assert!(scope2.remove().expect("remove zombie scope"));
-        let _ = zchild.wait();
+        let _ = zchild.wait_bounded();
     });
 }

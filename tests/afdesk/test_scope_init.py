@@ -137,7 +137,16 @@ def test_scope_init_without_root_uses_parent_of_self_cgroup(af_bin: Path, tmp_pa
     mount = _cgroup2_mount()
     assert mount is not None
     rel = _self_cgroup_rel().lstrip("/")
-    self_parent = (mount / rel).parent if rel else mount
+    if not rel:
+        # Caller is at cgroup mount root (`0::/`) with no visible parent:
+        # `af scope init` without `--root` must refuse with exit 78 (`no_scope`).
+        res = _run_scope(af_bin, ["init"], state_root=state_root, cwd=tmp_path)
+        assert res.returncode == 78, f"expected 78 at mount root 0::/, got {res.returncode}: {res.stderr}"
+        assert res.stderr.splitlines()[0].startswith("af: no_scope:")
+        assert not (state_root / "scope.json").exists()
+        return
+
+    self_parent = (mount / rel).parent
     if _is_writable_dir(self_parent):
         expected_afdesk = self_parent / "afdesk"
         existed_before = expected_afdesk.exists()
@@ -363,3 +372,32 @@ def test_scope_does_not_relay(af_bin: Path, tmp_path: Path):
             cg_root.rmdir()
         except OSError:
             pass
+
+
+def test_scope_init_cleans_stale_dead_probe_under_max_descendants(af_bin: Path, tmp_path: Path):
+    parent = _writable_cgroup_parent()
+    cg_root = parent / f"afdesk-stale-probe-{os.getpid()}"
+    stale_probe = cg_root / ".afdesk-init-probe-4000000-1-0"
+    stale_leaf = stale_probe / "leaf"
+    state_root = tmp_path / "state"
+    cg_root.mkdir()
+    try:
+        stale_leaf.mkdir(parents=True)
+        # Tight descendant cap: only 2 descendants allowed (1 scope + 1 leaf probe).
+        # Without stale-probe cleanup, the new 2-level probe would fail with ENOSPC/EAGAIN.
+        (cg_root / "cgroup.max.descendants").write_text("2\n", "utf-8")
+        res = _run_scope(
+            af_bin,
+            ["init", "--root", str(cg_root)],
+            state_root=state_root,
+            cwd=tmp_path,
+        )
+        assert res.returncode == 0, f"expected 0 after stale probe cleanup: {res.stderr}"
+        assert not stale_probe.exists(), "dead stale probe must be cleaned up"
+        assert (state_root / "scope.json").is_file()
+    finally:
+        if stale_leaf.exists():
+            stale_leaf.rmdir()
+        if stale_probe.exists():
+            stale_probe.rmdir()
+        cg_root.rmdir()
