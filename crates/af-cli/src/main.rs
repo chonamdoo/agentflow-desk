@@ -60,6 +60,7 @@ mod review_excerpt;
 mod routing;
 mod runsel;
 mod sandbox_cmd;
+mod scope;
 mod seams;
 mod skill_apply;
 mod skill_cmd;
@@ -125,6 +126,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
                      | af decl check <kind> <path> | af decl profile <id> [--stack <id>] \
                      | af decl stacks | af stack detect [--json] [--max-depth N] \
                      | af sandbox probe | af sandbox exec ... \
+                     | af scope init [--root <dir>] \
                      | af stack list [--run <uuidv7>] [--json] | af stack check \
                      | af stack confirm|set|remove … [--dry-run] | af stack apply [--drop <seq>] [--dry-run] \
                      | af skill attach|detach <name> --node <path> [--composition <id@ver>] [--local] [--dry-run] \
@@ -133,7 +135,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 38] = [
+const KNOWN: [&str; 39] = [
     "abort",
     "boundary",
     "cancel",
@@ -161,6 +163,7 @@ const KNOWN: [&str; 38] = [
     "run",
     "run-tasks",
     "sandbox",
+    "scope",
     "skill",
     "spec",
     "stack",
@@ -177,7 +180,7 @@ const KNOWN: [&str; 38] = [
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 7] = [
+const SELF_HANDLED: [&str; 8] = [
     "--version",
     "install",
     "uninstall",
@@ -185,6 +188,7 @@ const SELF_HANDLED: [&str; 7] = [
     "help",
     "boundary",
     "host",
+    "scope",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -225,6 +229,7 @@ enum Command {
     Start(Vec<String>),
     Continue(lifecycle::ContinueOpts),
     Decl(decl::DeclCommand),
+    Scope(scope::ScopeCommand),
     Abort(lifecycle::Select),
     VerifyDone(lifecycle::Select),
     Install(Vec<String>),
@@ -343,6 +348,7 @@ fn parse(args: &[String]) -> Option<Command> {
         ["continue", "--command-schema"] => Some(Command::Schema("command-request")),
         ["continue", rest @ ..] => lifecycle::parse_continue(rest).map(Command::Continue),
         ["decl", rest @ ..] => decl::parse(rest).map(Command::Decl),
+        ["scope", rest @ ..] => scope::parse(rest).map(Command::Scope),
         ["abort", rest @ ..] => lifecycle::parse_abort(rest).map(Command::Abort),
         ["verify-done", rest @ ..] => lifecycle::parse_verify_done(rest).map(Command::VerifyDone),
         ["install", ..] => Some(Command::Install(args[1..].to_vec())),
@@ -685,6 +691,7 @@ fn run(command: &Command) -> Outcome {
             lifecycle::continue_cmd(opts).map(|(t, c)| (with_receipt("continue", t, c), c))
         }
         Command::Decl(command) => decl::run(command),
+        Command::Scope(command) => scope::run(command),
         Command::Abort(sel) => lifecycle::abort_cmd(sel),
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
@@ -941,6 +948,12 @@ mod tests {
         assert!(relayable(&words(&["frobnicate"])));
         assert!(relayable(&words(&["sandbox", "probe"])));
         assert!(KNOWN.contains(&"sandbox"));
+        assert!(KNOWN.contains(&"scope"));
+        assert!(!relayable(&words(&["scope", "init"])));
+        assert!(matches!(
+            parse(&words(&["scope", "init"])),
+            Some(Command::Scope(_))
+        ));
         let hooks = &af_install::claude::HOOKS_WITH_PROMPT_CONTEXT;
         assert_eq!(HOOK_NAMES.len(), hooks.len());
         for (name, hook) in HOOK_NAMES.iter().zip(hooks.iter()) {

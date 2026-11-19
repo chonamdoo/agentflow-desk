@@ -10,6 +10,9 @@ repository.workspace = true
 
 [dependencies]
 libc.workspace = true
+rustix = { workspace = true, features = ["std", "fs", "process"] }
+serde = { workspace = true, features = ["std", "derive"] }
+serde_json = { workspace = true, features = ["std"] }
 
 # Landlock is Linux only (design §32.x feat/1b-darwin-port).
 [target.'cfg(target_os = "linux")'.dependencies]
