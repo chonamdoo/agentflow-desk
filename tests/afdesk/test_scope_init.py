@@ -1,8 +1,8 @@
 """Tests for `af scope init` (M0 K1, CONTRACTS.md §3.2, §4.1, §4.2, §14).
 
-Self-contained black-box tests using `af_bin` from `tests/conftest.py` (until K8
-harness lands). Never modifies ledger or cgroup files directly except creating a
-temporary test directory under a delegated cgroup2 root for `--root` testing.
+Black-box tests integrated with K8 `tests/afdesk/harness.py`. Never modifies
+ledger or cgroup files directly except creating disposable test directories
+under a delegated cgroup2 root for `--root` testing.
 """
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ import subprocess
 from pathlib import Path
 
 import pytest
+
+from . import harness
 
 
 def _cgroup2_mount() -> Path | None:
@@ -73,22 +75,14 @@ def _run_scope(
     cwd: Path,
     extra_env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    env = {
-        "PATH": "/usr/bin:/bin",
-        "HOME": str(state_root.parent),
-        "LC_ALL": "C",
-        "AGENT_FLOW_STATE_ROOT": str(state_root),
-    }
-    if extra_env:
-        env.update(extra_env)
-    return subprocess.run(
-        [str(af_bin), "scope", *args],
+    return harness.run_af_env(
+        ["scope", *args],
+        env=extra_env,
         cwd=cwd,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+        timeout=30.0,
+        binary=af_bin,
+        state_root=state_root,
+        home=state_root.parent,
     )
 
 
@@ -326,11 +320,20 @@ def test_scope_init_io_error_exits_1_and_rolls_back(af_bin: Path, tmp_path: Path
     # A regular file where state_root directory is expected triggers an I/O error (exit 1).
     not_a_dir = tmp_path / "state-is-file"
     not_a_dir.write_text("not a directory", "utf-8")
-    res = _run_scope(
-        af_bin,
-        ["init", "--root", str(cg_root)],
-        state_root=not_a_dir,
+    # Invoke directly because harness._build_env pre-creates state_root as a dir.
+    res = subprocess.run(
+        [str(af_bin), "scope", "init", "--root", str(cg_root)],
         cwd=tmp_path,
+        env={
+            "PATH": "/usr/bin:/bin",
+            "HOME": str(tmp_path),
+            "LC_ALL": "C",
+            "AGENT_FLOW_STATE_ROOT": str(not_a_dir),
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
     )
     assert res.returncode == 1, f"expected 1 on I/O error, got {res.returncode}: {res.stderr}"
     assert res.stderr.splitlines()[0].startswith("af: scope init:")

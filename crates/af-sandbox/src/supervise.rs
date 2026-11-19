@@ -494,6 +494,35 @@ pub fn interrupt_handlers(install: bool) {
     }
 }
 
+/// Spawn `cmd` with `PR_SET_PDEATHSIG(SIGKILL)` installed in the child before
+/// `exec` (Linux; non-Linux spawns directly). If the parent already died
+/// between `fork` and `prctl` (re-parented to PID 1 or a subreaper), the child
+/// exits immediately with code 127.
+#[cfg(target_os = "linux")]
+pub fn spawn_with_pdeathsig(cmd: &mut Command) -> io::Result<std::process::Child> {
+    let parent_pid = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
+    // SAFETY: `prctl(PR_SET_PDEATHSIG, SIGKILL)`, `getppid`, and `_exit` are
+    // async-signal-safe with zero heap allocation.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() != parent_pid {
+                libc::_exit(127);
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
+/// Spawn `cmd` directly on non-Linux hosts without `PR_SET_PDEATHSIG`.
+#[cfg(not(target_os = "linux"))]
+pub fn spawn_with_pdeathsig(cmd: &mut Command) -> io::Result<std::process::Child> {
+    cmd.spawn()
+}
+
 /// Whether an interrupt arrived since the handlers were installed.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)
