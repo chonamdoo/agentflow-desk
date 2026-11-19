@@ -1808,45 +1808,55 @@ mod linux {
                 .collect())
         }
 
-        /// Create (if absent) and open a start scope (`start-<prefix12>`, CONTRACTS.md §4.6).
+        /// Create (if absent) and open a start scope (`start-<request_id>`, CONTRACTS.md §4.6).
         pub fn start_scope(&self, request_id: &str) -> io::Result<Leaf> {
-            let prefix = start_scope_name(request_id)?;
-            match mkdirat(&self.dir, prefix.as_str(), Mode::from_raw_mode(0o755)) {
+            self.start_scope_with_prefix(request_id, false)
+        }
+
+        /// Create (if absent) and open a start scope (`start-<request_id>`, or legacy 12-char
+        /// prefix when `legacy_prefix_12` is set by the `start_scope_unique` test seam).
+        pub fn start_scope_with_prefix(
+            &self,
+            request_id: &str,
+            legacy_prefix_12: bool,
+        ) -> io::Result<Leaf> {
+            let name = start_scope_name(request_id, legacy_prefix_12)?;
+            match mkdirat(&self.dir, name.as_str(), Mode::from_raw_mode(0o755)) {
                 Ok(()) | Err(rustix::io::Errno::EXIST) => {}
                 Err(errno) => return Err(errno.into()),
             }
-            let dir = openat(
-                &self.dir,
-                prefix.as_str(),
-                DIR_NOFOLLOW_FLAGS,
-                Mode::empty(),
-            )?;
-            verify_child_cgroup2(self.mnt_id, &self.path, &prefix, &dir)?;
+            let dir = openat(&self.dir, name.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty())?;
+            verify_child_cgroup2(self.mnt_id, &self.path, &name, &dir)?;
             Ok(Leaf {
                 dir,
                 parent: self.dir.try_clone()?,
-                name: prefix,
+                name,
             })
         }
 
-        /// Open an existing start scope (`start-<prefix12>`) without creating it.
+        /// Open an existing start scope (`start-<request_id>`) without creating it.
         pub fn open_start_scope(&self, request_id: &str) -> io::Result<Option<Leaf>> {
-            let prefix = start_scope_name(request_id)?;
-            let dir = match openat(
-                &self.dir,
-                prefix.as_str(),
-                DIR_NOFOLLOW_FLAGS,
-                Mode::empty(),
-            ) {
+            self.open_start_scope_with_prefix(request_id, false)
+        }
+
+        /// Open an existing start scope (`start-<request_id>`, or legacy 12-char prefix when
+        /// `legacy_prefix_12` is set by the `start_scope_unique` test seam) without creating it.
+        pub fn open_start_scope_with_prefix(
+            &self,
+            request_id: &str,
+            legacy_prefix_12: bool,
+        ) -> io::Result<Option<Leaf>> {
+            let name = start_scope_name(request_id, legacy_prefix_12)?;
+            let dir = match openat(&self.dir, name.as_str(), DIR_NOFOLLOW_FLAGS, Mode::empty()) {
                 Ok(fd) => fd,
                 Err(errno) if is_removed_errno(errno) => return Ok(None),
                 Err(errno) => return Err(errno.into()),
             };
-            verify_child_cgroup2(self.mnt_id, &self.path, &prefix, &dir)?;
+            verify_child_cgroup2(self.mnt_id, &self.path, &name, &dir)?;
             Ok(Some(Leaf {
                 dir,
                 parent: self.dir.try_clone()?,
-                name: prefix,
+                name,
             }))
         }
 
@@ -1860,11 +1870,18 @@ mod linux {
         }
     }
 
-    fn start_scope_name(request_id: &str) -> io::Result<String> {
+    pub(super) fn start_scope_name(request_id: &str, legacy_prefix_12: bool) -> io::Result<String> {
         validate_component(request_id, "request_id")?;
-        let prefix: String = request_id.chars().take(12).collect();
-        validate_component(&prefix, "start_scope")?;
-        Ok(format!("start-{prefix}"))
+        let suffix = if legacy_prefix_12 {
+            let prefix: String = request_id.chars().take(12).collect();
+            validate_component(&prefix, "start_scope")?;
+            prefix
+        } else {
+            request_id.to_owned()
+        };
+        let full = format!("start-{suffix}");
+        validate_component(&full, "start_scope")?;
+        Ok(full)
     }
 
     impl Scope {
@@ -2737,7 +2754,23 @@ mod stub {
             unsupported()
         }
 
+        pub fn start_scope_with_prefix(
+            &self,
+            _request_id: &str,
+            _legacy_prefix_12: bool,
+        ) -> io::Result<Leaf> {
+            unsupported()
+        }
+
         pub fn open_start_scope(&self, _request_id: &str) -> io::Result<Option<Leaf>> {
+            unsupported()
+        }
+
+        pub fn open_start_scope_with_prefix(
+            &self,
+            _request_id: &str,
+            _legacy_prefix_12: bool,
+        ) -> io::Result<Option<Leaf>> {
             unsupported()
         }
 
@@ -2937,5 +2970,28 @@ mod common_tests {
             Err(InitError::NoScope(_))
         ));
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn start_scope_name_uses_full_uuid_by_default_and_prefix_only_when_legacy() {
+        let r1 = "01960000-0000-7000-8000-000000000001";
+        let r2 = "01960000-0000-7000-8000-000000000002";
+        assert_eq!(
+            super::linux::start_scope_name(r1, false).unwrap(),
+            format!("start-{r1}")
+        );
+        assert_ne!(
+            super::linux::start_scope_name(r1, false).unwrap(),
+            super::linux::start_scope_name(r2, false).unwrap()
+        );
+        assert_eq!(
+            super::linux::start_scope_name(r1, true).unwrap(),
+            "start-01960000-000"
+        );
+        assert_eq!(
+            super::linux::start_scope_name(r1, true).unwrap(),
+            super::linux::start_scope_name(r2, true).unwrap()
+        );
     }
 }

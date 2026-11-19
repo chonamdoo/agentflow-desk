@@ -1,6 +1,7 @@
 """K7 acceptance tests: start --request-id/--origin, pre-genesis cancel, repo control ledger.
 
-Covers all 16 required tests from SPEC/M0.md §4 K7 and CONTRACTS.md §2, §3.4, §3.5, §4.6, §5.3(2).
+Covers all 18 required tests from SPEC/M0.md §4 K7 (including Design Change #62) and
+CONTRACTS.md §2, §3.4, §3.5, §4.6, §5.3, §6.5, §6.6, §11.
 """
 
 from __future__ import annotations
@@ -9,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import shutil
 import signal
 import subprocess
@@ -63,21 +65,57 @@ def _spec_file(base: Path) -> Path:
 
 def _wait_requested_line(proc: subprocess.Popen[str], timeout: float = 30.0) -> dict:
     assert proc.stdout is not None
+    fd = proc.stdout.fileno()
+    buf = b""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        line = proc.stdout.readline()
-        if not line:
+        rem = max(0.0, deadline - time.monotonic())
+        ready, _, _ = select.select([fd], [], [], min(0.1, rem))
+        if not ready:
             if proc.poll() is not None:
                 err = proc.stderr.read() if proc.stderr else ""
-                raise AssertionError(f"start exited {proc.returncode} before emitting requested line: {err}")
+                raise AssertionError(
+                    f"start exited {proc.returncode} before emitting requested line: {err}"
+                )
+            continue
+        chunk = os.read(fd, 4096)
+        if not chunk:
+            if proc.poll() is not None:
+                err = proc.stderr.read() if proc.stderr else ""
+                raise AssertionError(
+                    f"start exited {proc.returncode} before emitting requested line: {err}"
+                )
             time.sleep(0.01)
             continue
-        stripped = line.strip()
-        if stripped.startswith("{"):
-            obj = json.loads(stripped)
-            if "requested" in obj:
-                return obj
+        buf += chunk
+        while b"\n" in buf:
+            raw_line, buf = buf.split(b"\n", 1)
+            stripped = raw_line.decode("utf-8", errors="replace").strip()
+            if stripped.startswith("{"):
+                obj = json.loads(stripped)
+                if "requested" in obj:
+                    return obj
     raise AssertionError("timed out waiting for {requested:...} stdout line")
+
+
+def _kill_pid(pid: int | None) -> None:
+    if pid is None or pid <= 1:
+        return
+    try:
+        os.kill(pid, signal.SIGCONT)
+    except OSError:
+        pass
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _first_stderr_line(stderr: str) -> str:
+    for line in stderr.splitlines():
+        if line.strip():
+            return line.strip()
+    return ""
 
 
 def _cleanup_proc(proc: subprocess.Popen[str]) -> None:
@@ -181,29 +219,8 @@ def test_start_idempotent_concurrent(tmp_path: Path):
     spec = _spec_file(tmp_path)
     fault_log = tmp_path / "fault.log"
 
-    p1 = harness.popen_af_env(
-        [
-            "start",
-            "--composition",
-            harness.DEFAULT_COMPOSITION,
-            "--spec",
-            str(spec),
-            "--request-id",
-            req,
-            "--origin",
-            "card:conc1",
-        ],
-        env=_with_outer_disable({"AF_TEST_FAULT": "start.worktree:hang", "AF_TEST_FAULT_LOG": str(fault_log)}),
-        cwd=repo.path,
-        binary=seam_af,
-        state_root=state,
-        home=home,
-    )
-    try:
-        req_line = _wait_requested_line(p1)
-        harness.wait_fault(fault_log, "start.worktree", timeout=30.0)
-
-        p2 = harness.run_af_env(
+    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home):
+        p1 = harness.popen_af_env(
             [
                 "start",
                 "--composition",
@@ -215,21 +232,56 @@ def test_start_idempotent_concurrent(tmp_path: Path):
                 "--origin",
                 "card:conc1",
             ],
-            env={"AF_TEST_LOCK_DEADLINE_S": "2"},
+            env=_with_outer_disable({"AF_TEST_FAULT": "start.worktree:hang", "AF_TEST_FAULT_LOG": str(fault_log)}),
             cwd=repo.path,
             binary=seam_af,
             state_root=state,
             home=home,
-            timeout=30.0,
         )
-        assert p2.returncode == 3, f"expected 3 (busy), got {p2.returncode}: {p2.stdout}{p2.stderr}"
+        try:
+            req_line = _wait_requested_line(p1)
+            harness.wait_fault(fault_log, "start.scope_joined", timeout=30.0)
+            harness.wait_fault(fault_log, "start.worktree", timeout=30.0)
 
-        os.kill(p1.pid, signal.SIGCONT)
-        out1, err1 = p1.communicate(timeout=30.0)
-        assert p1.returncode == 0, out1 + err1
-        assert _run_dirs(repo.common) == [req_line["run"]]
-    finally:
-        _cleanup_proc(p1)
+            p2 = harness.run_af_env(
+                [
+                    "start",
+                    "--composition",
+                    harness.DEFAULT_COMPOSITION,
+                    "--spec",
+                    str(spec),
+                    "--request-id",
+                    req,
+                    "--origin",
+                    "card:conc1",
+                ],
+                env=_with_outer_disable({"AF_TEST_LOCK_DEADLINE_S": "2"}),
+                cwd=repo.path,
+                binary=seam_af,
+                state_root=state,
+                home=home,
+                timeout=30.0,
+            )
+            assert p2.returncode == 3, f"expected 3 (busy), got {p2.returncode}: {p2.stdout}{p2.stderr}"
+            assert _first_stderr_line(p2.stderr).startswith("af: busy:"), p2.stderr
+
+            os.kill(p1.pid, signal.SIGCONT)
+            out1, err1 = p1.communicate(timeout=30.0)
+            assert p1.returncode == 0, out1 + err1
+            assert _run_dirs(repo.common) == [req_line["run"]]
+
+            retry = harness.start_run(
+                repo,
+                request_id=req,
+                origin="card:conc1",
+                spec=spec,
+                binary=seam_af,
+                state_root=state,
+                home=home,
+            )
+            assert retry.run_id == req_line["run"]
+        finally:
+            _cleanup_proc(p1)
 
 
 def test_start_second_passes_step3_then_genesis_exists(tmp_path: Path):
@@ -334,8 +386,39 @@ def test_cancel_before_run(tmp_path: Path):
         os.kill(p.pid, signal.SIGCONT)
         out, err = p.communicate(timeout=30.0)
         assert p.returncode == 2, f"expected 2 (start_cancelled), got {p.returncode}: {out}{err}"
-        assert "start_cancelled" in out or "start_cancelled" in err, out + err
+        assert "start_cancelled" in out, out + err
+        assert _first_stderr_line(err).startswith("af: start_cancelled:"), err
         assert _run_dirs(repo.common) == []
+
+        # Also exercise `start.final_checked` race window in Step 7 (#83 #15).
+        req_fc = _req_id()
+        fc_log = tmp_path / "fc.log"
+        p_fc = harness.popen_af_env(
+            [
+                "start",
+                "--composition",
+                harness.DEFAULT_COMPOSITION,
+                "--spec",
+                str(spec),
+                "--request-id",
+                req_fc,
+                "--origin",
+                "card:fc1",
+            ],
+            env=_with_outer_disable({"AF_TEST_FAULT": "start.final_checked:hang", "AF_TEST_FAULT_LOG": str(fc_log)}),
+            cwd=repo.path,
+            binary=seam_af,
+            state_root=state,
+            home=home,
+        )
+        try:
+            _wait_requested_line(p_fc)
+            harness.wait_fault(fc_log, "start.final_checked", timeout=30.0)
+            os.kill(p_fc.pid, signal.SIGCONT)
+            out_fc, err_fc = p_fc.communicate(timeout=30.0)
+            assert p_fc.returncode == 0, out_fc + err_fc
+        finally:
+            _cleanup_proc(p_fc)
         wt_root = state / "worktrees"
         if wt_root.is_dir():
             assert not any(wt_root.rglob(f"int-{req_line['run']}"))
@@ -599,7 +682,8 @@ def test_second_start_same_origin_conflict(tmp_path: Path):
             home=home,
         )
         assert r2.returncode == 2, f"expected 2 (conflict_state), got {r2.returncode}: {r2.stdout}{r2.stderr}"
-        assert "conflict_state" in r2.stdout or "conflict_state" in r2.stderr
+        assert "conflict_state" in r2.stdout
+        assert _first_stderr_line(r2.stderr).startswith("af: conflict_state:"), r2.stderr
     finally:
         _cleanup_proc(p1)
 
@@ -659,14 +743,18 @@ def test_old_ledger_still_reads(tmp_path: Path):
     )
     assert new_replay_exp.returncode == 0, new_replay_exp.stdout + new_replay_exp.stderr
 
+    # Abort run2 with baseline AF_OLD_BIN so run.aborted omits cause/via (bidirectional compat, #83 #15).
     ab2 = harness.run_af_env(
         ["abort", "--run", run2.run_id],
         cwd=repo2.path,
-        binary=new_af,
+        binary=old_af,
         state_root=s2,
         home=h2,
     )
     assert ab2.returncode == 0, ab2.stdout + ab2.stderr
+    ab_recs = [r for r in harness.ledger_records(repo2.common, run2.run_id) if r["type"] == "run.aborted"]
+    assert len(ab_recs) == 1
+    assert "cause" not in ab_recs[0]["payload"] and "via" not in ab_recs[0]["payload"]
     reinst = harness.run_af_env(
         ["install", "--ci", "--force-managed"],
         cwd=repo2.path,
@@ -817,6 +905,7 @@ def test_tombstoned_request_journal_swept(tmp_path: Path):
             request_id=_req_id(),
             origin="card:sweep-other",
             spec=spec,
+            env=_with_outer_disable(),
             binary=seam_af,
             state_root=state,
             home=home,
@@ -896,9 +985,12 @@ if pid == 0:
             state_root=state,
             home=home,
         )
+        hook_pid: int | None = None
         try:
             req_line = _wait_requested_line(p)
             run_id = req_line["run"]
+            if "start_scope" not in os.environ.get("AF_TEST_DISABLE", "").split(","):
+                harness.wait_fault(fault_log, "start.scope_joined", timeout=30.0)
             harness.wait_fault(fault_log, "start.worktree", timeout=30.0)
 
             pid_deadline = time.monotonic() + 5.0
@@ -911,7 +1003,7 @@ if pid == 0:
             # Abort WITHOUT waking (SIGCONT) the stopped starter!
             ab = harness.run_af_env(
                 ["abort", "--request", req],
-                env={"AF_TEST_LOCK_DEADLINE_S": "2"},
+                env=_with_outer_disable({"AF_TEST_LOCK_DEADLINE_S": "2"}),
                 cwd=repo.path,
                 binary=seam_af,
                 state_root=state,
@@ -938,6 +1030,7 @@ if pid == 0:
                 assert not any((state / "worktrees").rglob(f"int-{run_id}")), "worktree reappeared!"
                 time.sleep(1.0)
         finally:
+            _kill_pid(hook_pid)
             _cleanup_proc(p)
 
 
@@ -1053,7 +1146,8 @@ def test_second_start_same_origin_while_run_live(tmp_path: Path):
         home=home,
     )
     assert dup.returncode == 2, f"expected 2 (conflict_state), got {dup.returncode}: {dup.stdout}{dup.stderr}"
-    assert "conflict_state" in dup.stdout or "conflict_state" in dup.stderr
+    assert "conflict_state" in dup.stdout
+    assert _first_stderr_line(dup.stderr).startswith("af: conflict_state:"), dup.stderr
     assert ctl_path.read_bytes() == ctl_before, "control.jsonl must not change on conflict_state"
 
     board = harness.run_af_env(["status", "--board"], cwd=repo.path, binary=seam_af, state_root=state, home=home)
@@ -1061,7 +1155,14 @@ def test_second_start_same_origin_while_run_live(tmp_path: Path):
     cards = [c for c in json.loads(board.stdout).get("cards", []) if c.get("origin") == "card:live1"]
     assert len(cards) == 1, cards
 
-    ab = harness.run_af_env(["abort", "--run", run1.run_id], cwd=repo.path, binary=seam_af, state_root=state, home=home)
+    # Cancel live run via `af abort --origin` (not `--run`, #83 #15).
+    ab = harness.run_af_env(
+        ["abort", "--origin", "card:live1"],
+        cwd=repo.path,
+        binary=seam_af,
+        state_root=state,
+        home=home,
+    )
     assert ab.returncode == 0, ab.stdout + ab.stderr
 
     run2 = harness.start_run(
@@ -1075,6 +1176,12 @@ def test_second_start_same_origin_while_run_live(tmp_path: Path):
     )
     assert run2.run_id != run1.run_id
 
+    # After second run starts for the same origin, cards[] must still contain exactly one card for it.
+    board2 = harness.run_af_env(["status", "--board"], cwd=repo.path, binary=seam_af, state_root=state, home=home)
+    assert board2.returncode == 0, board2.stdout + board2.stderr
+    cards2 = [c for c in json.loads(board2.stdout).get("cards", []) if c.get("origin") == "card:live1"]
+    assert len(cards2) == 1 and cards2[0]["run"] == run2.run_id, cards2
+
 
 def test_secret_shaped_arg_is_not_recorded(tmp_path: Path):
     af = harness.default_af_bin()
@@ -1083,7 +1190,19 @@ def test_secret_shaped_arg_is_not_recorded(tmp_path: Path):
     repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
     spec = _spec_file(tmp_path)
     ctl_path = repo.common / "agent-flow" / "control.jsonl"
-    before = ctl_path.read_bytes() if ctl_path.is_file() else None
+
+    # Seed one valid request so control.jsonl exists and we can verify byte-for-byte immutability.
+    seed = harness.start_run(
+        repo,
+        request_id=_req_id(),
+        origin="card:seed-ok",
+        spec=spec,
+        binary=af,
+        state_root=state,
+        home=home,
+    )
+    assert seed.run_id
+    before = ctl_path.read_bytes()
 
     r_title = harness.run_af_env(
         [
@@ -1105,8 +1224,8 @@ def test_secret_shaped_arg_is_not_recorded(tmp_path: Path):
         home=home,
     )
     assert r_title.returncode == 2, f"expected 2, got {r_title.returncode}: {r_title.stdout}{r_title.stderr}"
-    assert "secret_shaped" in (r_title.stdout + r_title.stderr), r_title.stdout + r_title.stderr
-    assert (ctl_path.read_bytes() if ctl_path.is_file() else None) == before
+    assert _first_stderr_line(r_title.stderr).startswith("af: secret_shaped:"), r_title.stderr
+    assert ctl_path.read_bytes() == before, "control.jsonl bytes changed on secret --title!"
 
     r_reason = harness.run_af_env(
         [
@@ -1128,5 +1247,319 @@ def test_secret_shaped_arg_is_not_recorded(tmp_path: Path):
         home=home,
     )
     assert r_reason.returncode == 2, f"expected 2, got {r_reason.returncode}: {r_reason.stdout}{r_reason.stderr}"
-    assert "secret_shaped" in (r_reason.stdout + r_reason.stderr), r_reason.stdout + r_reason.stderr
-    assert (ctl_path.read_bytes() if ctl_path.is_file() else None) == before
+    assert _first_stderr_line(r_reason.stderr).startswith("af: secret_shaped:"), r_reason.stderr
+    assert ctl_path.read_bytes() == before, "control.jsonl bytes changed on secret --reason!"
+
+    # Step 0 must also reject bad --flow and empty --origin before touching control.jsonl (#83 #10, #85 #3).
+    r_bad_flow = harness.run_af_env(
+        [
+            "start",
+            "--flow",
+            "nonexistent-flow@99",
+            "--reason",
+            "valid reason text",
+            "--spec",
+            str(spec),
+            "--request-id",
+            _req_id(),
+            "--origin",
+            "card:badflow",
+        ],
+        cwd=repo.path,
+        binary=af,
+        state_root=state,
+        home=home,
+    )
+    assert r_bad_flow.returncode == 2, r_bad_flow.stdout + r_bad_flow.stderr
+    assert ctl_path.read_bytes() == before, "control.jsonl bytes changed on invalid --flow!"
+
+    r_empty_origin = harness.run_af_env(
+        [
+            "start",
+            "--composition",
+            harness.DEFAULT_COMPOSITION,
+            "--spec",
+            str(spec),
+            "--request-id",
+            _req_id(),
+            "--origin",
+            "",
+        ],
+        cwd=repo.path,
+        binary=af,
+        state_root=state,
+        home=home,
+    )
+    assert r_empty_origin.returncode == 2, r_empty_origin.stdout + r_empty_origin.stderr
+    assert _first_stderr_line(r_empty_origin.stderr).startswith("af: invalid_origin:"), r_empty_origin.stderr
+    assert ctl_path.read_bytes() == before, "control.jsonl bytes changed on empty --origin!"
+
+
+def test_concurrent_request_scopes_isolated(tmp_path: Path):
+    """Design Change #62 (M0.md §4 K7, Model 3 S6): two requests with identical 35-char prefix
+    must get isolated start-<request_id> scopes; cancelling R2 must NOT kill R1 or its descendants.
+    Fails when AF_TEST_DISABLE=start_scope_unique."""
+    seam_af = harness.seam_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    real_git = shutil.which("git") or "/usr/bin/git"
+    wrapper = _write_hook_git_wrapper(tmp_path / "git-wrapper.sh", real_git)
+    repo = harness.new_repo(
+        tmp_path / "repo",
+        binary=seam_af,
+        state_root=state,
+        home=home,
+        install_args=("--ci", "--toolchain", f"git={wrapper}"),
+    )
+    spec = _spec_file(tmp_path)
+
+    hook_pid_file = tmp_path / "r1-hook.pid"
+    hook_file = repo.common / "hooks" / "post-checkout"
+    hook_file.parent.mkdir(parents=True, exist_ok=True)
+    hook_file.write_text(
+        f"""#!/bin/sh
+setsid sh -c 'echo $$ > "{hook_pid_file}"; sleep 60' </dev/null >/dev/null 2>&1 &
+exit 0
+""",
+        encoding="utf-8",
+    )
+    hook_file.chmod(0o755)
+
+    # Identical first 35 chars (same 16ms UUIDv7 window), differing only in char 36!
+    r1 = "0196f3a0-1111-7222-8333-444444444441"
+    r2 = "0196f3a0-1111-7222-8333-444444444442"
+    assert r1[:35] == r2[:35] and r1 != r2
+
+    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home) as scope_root:
+        flog1 = tmp_path / "r1.fault.log"
+        flog2 = tmp_path / "r2.fault.log"
+        p1 = harness.popen_af_env(
+            [
+                "start",
+                "--composition",
+                harness.DEFAULT_COMPOSITION,
+                "--spec",
+                str(spec),
+                "--request-id",
+                r1,
+                "--origin",
+                "card:iso1",
+            ],
+            env=_with_outer_disable({"AF_TEST_FAULT": "start.worktree:hang", "AF_TEST_FAULT_LOG": str(flog1)}),
+            cwd=repo.path,
+            binary=seam_af,
+            state_root=state,
+            home=home,
+        )
+        p2: subprocess.Popen[str] | None = None
+        hook_pid: int | None = None
+        try:
+            req1_line = _wait_requested_line(p1)
+            harness.wait_fault(flog1, "start.scope_joined", timeout=30.0)
+            harness.wait_fault(flog1, "start.worktree", timeout=30.0)
+
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not hook_pid_file.is_file():
+                time.sleep(0.05)
+            assert hook_pid_file.is_file(), "R1 post-checkout hook did not spawn setsid child"
+            hook_pid = int(hook_pid_file.read_text(encoding="utf-8").strip())
+
+            if "start_scope_unique" not in os.environ.get("AF_TEST_DISABLE", "").split(","):
+                assert (scope_root / f"start-{r1}").is_dir(), "expected full 36-char UUID start scope dir"
+
+            # Register R2 concurrently and pause it before start scope join; then abort R2.
+            p2 = harness.popen_af_env(
+                [
+                    "start",
+                    "--composition",
+                    harness.DEFAULT_COMPOSITION,
+                    "--spec",
+                    str(spec),
+                    "--request-id",
+                    r2,
+                    "--origin",
+                    "card:iso2",
+                ],
+                env=_with_outer_disable({"AF_TEST_FAULT": "start.requested:hang", "AF_TEST_FAULT_LOG": str(flog2)}),
+                cwd=repo.path,
+                binary=seam_af,
+                state_root=state,
+                home=home,
+            )
+            _wait_requested_line(p2)
+            harness.wait_fault(flog2, "start.requested", timeout=30.0)
+
+            ab2 = harness.run_af_env(
+                ["abort", "--request", r2],
+                env=_with_outer_disable(),
+                cwd=repo.path,
+                binary=seam_af,
+                state_root=state,
+                home=home,
+                timeout=30.0,
+            )
+            assert ab2.returncode == 0, ab2.stdout + ab2.stderr
+
+            # S6: aborting R2 MUST NOT kill R1's starter or its setsid hook descendant!
+            time.sleep(0.3)
+            assert p1.poll() is None, f"R1 starter was killed when aborting R2 (rc={p1.returncode})!"
+            try:
+                os.kill(hook_pid, 0)
+            except ProcessLookupError as exc:
+                raise AssertionError(f"R1 hook descendant {hook_pid} was killed when aborting R2!") from exc
+
+            # Resume R1 -> commits cleanly; resume R2 -> sees tombstone (rc 2).
+            os.kill(p1.pid, signal.SIGCONT)
+            out1, err1 = p1.communicate(timeout=30.0)
+            assert p1.returncode == 0, out1 + err1
+            assert req1_line["run"] in _run_dirs(repo.common)
+
+            os.kill(p2.pid, signal.SIGCONT)
+            out2, err2 = p2.communicate(timeout=30.0)
+            assert p2.returncode == 2, out2 + err2
+            assert _first_stderr_line(err2).startswith("af: start_cancelled:"), err2
+        finally:
+            _kill_pid(hook_pid)
+            _cleanup_proc(p1)
+            if p2 is not None:
+                _cleanup_proc(p2)
+
+
+def test_request_id_requires_valid_uuid(tmp_path: Path):
+    """Design Change #62 (CONTRACTS.md §3.4 step 0): non-RFC-9562 36-char UUIDs are rejected
+    immediately with rc 2 and zero bytes written to control.jsonl."""
+    af = harness.default_af_bin()
+    state = tmp_path / "state"
+    home = tmp_path / "home"
+    repo = harness.new_repo(tmp_path / "repo", binary=af, state_root=state, home=home)
+    spec = _spec_file(tmp_path)
+    ctl_path = repo.common / "agent-flow" / "control.jsonl"
+    assert not ctl_path.exists()
+
+    invalid_ids = [
+        "0196f3a0-111",  # truncated 12-char prefix
+        "not-a-uuid",
+        "../escape-uuid",
+        "0196f3a0-1111-7222-8333-44444444444",  # 35 chars
+        "0196f3a0-1111-7222-8333-44444444444g",  # non-hex char
+        "",  # empty
+    ]
+    for bad in invalid_ids:
+        res = harness.run_af_env(
+            [
+                "start",
+                "--composition",
+                harness.DEFAULT_COMPOSITION,
+                "--spec",
+                str(spec),
+                "--request-id",
+                bad,
+                "--origin",
+                "card:baduuid",
+            ],
+            cwd=repo.path,
+            binary=af,
+            state_root=state,
+            home=home,
+        )
+        assert res.returncode == 2, f"bad id {bad!r} got rc {res.returncode}: {res.stdout}{res.stderr}"
+        assert _first_stderr_line(res.stderr).startswith("af: invalid_request_id:"), res.stderr
+        assert not ctl_path.exists(), f"control.jsonl was created for invalid request_id {bad!r}"
+
+    # Verify `holder.pidfd_opened:fail` aborts holder kill cleanly without killing the starter (#83 #15).
+    seam_af = harness.seam_af_bin()
+    state_s = tmp_path / "state-seam"
+    home_s = tmp_path / "home-seam"
+    repo_s = harness.new_repo(tmp_path / "repo-seam", binary=seam_af, state_root=state_s, home=home_s)
+    req = _req_id()
+    flog = tmp_path / "pidfd.log"
+    p = harness.popen_af_env(
+        [
+            "start",
+            "--composition",
+            harness.DEFAULT_COMPOSITION,
+            "--spec",
+            str(spec),
+            "--request-id",
+            req,
+            "--origin",
+            "card:pidfd1",
+        ],
+        env={"AF_TEST_FAULT": "start.worktree:hang", "AF_TEST_FAULT_LOG": str(flog)},
+        cwd=repo_s.path,
+        binary=seam_af,
+        state_root=state_s,
+        home=home_s,
+    )
+    try:
+        _wait_requested_line(p)
+        harness.wait_fault(flog, "start.worktree", timeout=30.0)
+        ab_fail = harness.run_af_env(
+            ["abort", "--request", req, "--budget", "4"],
+            env={
+                "AF_TEST_LOCK_DEADLINE_S": "1",
+                "AF_TEST_FAULT": "holder.pidfd_opened:fail",
+                "AF_TEST_FAULT_LOG": str(flog),
+                "AF_TEST_DISABLE": "guard,timer,sup_watch",
+            },
+            cwd=repo_s.path,
+            binary=seam_af,
+            state_root=state_s,
+            home=home_s,
+            timeout=20.0,
+        )
+        harness.wait_fault(flog, "holder.pidfd_opened", timeout=10.0)
+        assert ab_fail.returncode == 4, (
+            f"expected 4 when pidfd kill aborted, got {ab_fail.returncode}: {ab_fail.stdout}{ab_fail.stderr}"
+        )
+        assert p.poll() is None, "starter must NOT be killed when holder.pidfd_opened:fail triggers!"
+    finally:
+        _cleanup_proc(p)
+
+    # Verify fail-closed: when start_scope cannot be proven empty, rollback_request MUST NOT run (#83 #1, #85 #14).
+    req_fc = _req_id()
+    state_fc = tmp_path / "state-fc"
+    with harness.scope_root_ctx(binary=seam_af, state_root=state_fc, home=home_s):
+        res_kill = harness.run_af_env(
+            [
+                "start",
+                "--composition",
+                harness.DEFAULT_COMPOSITION,
+                "--spec",
+                str(spec),
+                "--request-id",
+                req_fc,
+                "--origin",
+                "card:fcscope",
+            ],
+            env={"AF_TEST_FAULT": "start.worktree:kill"},
+            cwd=repo_s.path,
+            binary=seam_af,
+            state_root=state_fc,
+            home=home_s,
+        )
+        assert res_kill.returncode != 0
+    # After scope_root_ctx tears down the temporary delegated cgroup root, the recorded
+    # scope_root cannot be verified -> abort MUST fail closed (rc 4, pending start_scope)
+    # and MUST NOT roll back the start journal!
+    fc_rec = next(
+        r for r in _control_records(repo_s.common)
+        if r["type"] == "start.requested" and r["payload"]["request_id"] == req_fc
+    )
+    fc_run = fc_rec["payload"]["run"]
+    assert _journal_path(repo_s.common, fc_run).is_file()
+    ab_blocked = harness.run_af_env(
+        ["abort", "--request", req_fc, "--budget", "3"],
+        env={"AF_TEST_DISABLE": "guard,timer,sup_watch"},
+        cwd=repo_s.path,
+        binary=seam_af,
+        state_root=state_fc,
+        home=home_s,
+        timeout=20.0,
+    )
+    assert ab_blocked.returncode == 4, ab_blocked.stdout + ab_blocked.stderr
+    body_blocked = json.loads(ab_blocked.stdout.strip())
+    assert "start_scope" in body_blocked.get("pending", []), body_blocked
+    assert _journal_path(repo_s.common, fc_run).is_file(), (
+        "rollback_request MUST NOT run when start_scope cannot be proven empty!"
+    )

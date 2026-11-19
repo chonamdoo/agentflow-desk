@@ -1013,9 +1013,21 @@ pub fn run(refresh: bool) -> Outcome {
             "agent-flow is not installed in this repository (`af install`)",
             "af install",
         ));
+        let pending_cleanup = match crate::control::pending_request_cleanups(&common) {
+            Ok(items) => items,
+            Err(e) => {
+                checks.push(check(
+                    "control.ledger",
+                    Warning,
+                    "control.jsonl",
+                    format!("repository control ledger is corrupt or unreadable: {e}"),
+                    "inspect <common>/agent-flow/control.jsonl",
+                ));
+                Vec::new()
+            }
+        };
         let (mut body, code) = body(false, hosts, checks);
-        body["doctor"]["pending_cleanup"] =
-            json!(crate::control::pending_request_cleanups(&common));
+        body["doctor"]["pending_cleanup"] = json!(pending_cleanup);
         return Ok((line(&body), code));
     };
     kit_checks(&layout, &record, &mut checks);
@@ -1046,8 +1058,21 @@ pub fn run(refresh: bool) -> Outcome {
     if let Err(why) = pricing_checks(&runs, profile.as_ref(), today(), &mut checks) {
         checks.push(failed("pricing", &why));
     }
+    let pending_cleanup = match crate::control::pending_request_cleanups(&common) {
+        Ok(items) => items,
+        Err(e) => {
+            checks.push(check(
+                "control.ledger",
+                Warning,
+                "control.jsonl",
+                format!("repository control ledger is corrupt or unreadable: {e}"),
+                "inspect <common>/agent-flow/control.jsonl",
+            ));
+            Vec::new()
+        }
+    };
     let (mut body, code) = body(true, hosts, checks);
-    body["doctor"]["pending_cleanup"] = json!(crate::control::pending_request_cleanups(&common));
+    body["doctor"]["pending_cleanup"] = json!(pending_cleanup);
     Ok((line(&body), code))
 }
 

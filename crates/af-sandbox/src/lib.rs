@@ -38,8 +38,8 @@ pub use profile::{
 };
 pub use protect::{Conflict, launchable_checked};
 pub use supervise::{
-    KILL_GRACE, Limits, Outcome, interrupt_handlers, interrupted, spawn_with_pdeathsig,
-    still_running,
+    KILL_GRACE, Limits, Outcome, interrupt_handlers, interrupted, spawn_detached,
+    spawn_with_pdeathsig, still_running,
 };
 
 /// Why a sandboxed execution did not start.

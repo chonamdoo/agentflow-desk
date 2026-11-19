@@ -1,9 +1,10 @@
-//! Repository control ledger (`<common>/agent-flow/control.jsonl`), timed locks
-//! with owner records & `/proc/locks` holder termination (CONTRACTS.md §2.2,
-//! §3.4, §3.5, §4.6, §6.5, §6.6), and minimal `af status --board` projection
-//! for K7 request/run visibility.
+//! Repository control ledger (`<common>/agent-flow/control.jsonl`), inode-pinned
+//! timed locks with owner records & `/proc/locks` holder termination (CONTRACTS.md
+//! §2.2, §3.4, §3.5, §4.6, §6.5, §6.6), and minimal K7 board query stub.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+#[cfg(target_os = "linux")]
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -13,15 +14,31 @@ use std::time::{Duration, Instant};
 
 use af_core::ledger::{GENESIS, canonical, sha256_hex};
 use af_core::record::Payload;
-use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, linkat, openat, renameat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 pub const CONTROL_LEDGER: &str = "control.jsonl";
 pub const CONTROL_LOCK: &str = "control.lock";
 pub const DEFAULT_LOCK_SECS: u64 = 60;
+const MAX_BUDGET_SECS: u64 = 86_400;
+const GUARD_MAX_AGE_NS: u64 = 150 * 1_000_000_000;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Compute an overflow-safe absolute deadline from `secs` (clamped so `u64::MAX` never panics).
+pub fn deadline_from_secs(secs: u64) -> Instant {
+    let dur = Duration::from_secs(secs.min(MAX_BUDGET_SECS));
+    Instant::now()
+        .checked_add(dur)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(3600))
+}
+
+/// Whether the `start_scope_unique` test seam is disabled (reverting to legacy 12-char prefix
+/// to reproduce collision failures in Design Change #62 tests). Always `false` in default builds.
+pub fn use_legacy_start_scope_prefix() -> bool {
+    crate::seams::disabled("start_scope_unique")
+}
 
 /// Validate `origin` format: `^[a-z]+:[A-Za-z0-9_-]{1,64}$` (CONTRACTS.md §1).
 pub fn valid_origin(s: &str) -> bool {
@@ -38,7 +55,7 @@ pub fn valid_origin(s: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// Validate canonical 36-char hyphenated UUID (8-4-4-4-12 hex digits).
+/// Validate canonical RFC 9562 36-char hyphenated UUID (`8-4-4-4-12` hex digits).
 pub fn valid_uuid(s: &str) -> bool {
     let bytes = s.as_bytes();
     bytes.len() == 36
@@ -197,15 +214,24 @@ fn open_runtime_dir_fd(common: &Path, create: bool) -> io::Result<OwnedFd> {
 }
 
 fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
+    if bytes.is_empty() {
+        return Err(ControlError::Corrupt("control ledger is empty".to_owned()));
+    }
+    if !bytes.ends_with(b"\n") {
+        return Err(ControlError::Corrupt(
+            "control ledger is missing trailing newline".to_owned(),
+        ));
+    }
     let text = std::str::from_utf8(bytes)
         .map_err(|e| ControlError::Corrupt(format!("non-UTF-8 control ledger: {e}")))?;
+    let body = text.strip_suffix('\n').unwrap_or(text);
     let mut state = ControlState {
         raw_bytes: bytes.to_vec(),
         ..ControlState::default()
     };
     let mut expected_prev = GENESIS.to_owned();
 
-    for (idx, raw_line) in text.lines().enumerate() {
+    for (idx, raw_line) in body.split('\n').enumerate() {
         let lineno = idx + 1;
         let expected_seq = lineno as u64;
         if raw_line.is_empty() {
@@ -264,6 +290,11 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
 
         let payload = match kind.as_str() {
             "control.created" => {
+                if seq != 1 {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: duplicate control.created"
+                    )));
+                }
                 let p: ControlCreated = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
                 if p.schema != 1 {
@@ -272,20 +303,68 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                         p.schema
                     )));
                 }
+                if p.scope != "repo" {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: unexpected control scope {:?}",
+                        p.scope
+                    )));
+                }
                 ControlPayload::ControlCreated(p)
             }
             "start.requested" => {
                 let p: StartRequested = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
-                if !state.requests_by_id.contains_key(&p.request_id) {
-                    state.request_order.push(p.request_id.clone());
+                if !valid_uuid(&p.request_id) {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid request_id {:?}",
+                        p.request_id
+                    )));
                 }
+                if !crate::is_uuidv7(&p.run) {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid run id {:?}",
+                        p.run
+                    )));
+                }
+                if !p.origin.is_empty() && !valid_origin(&p.origin) {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid origin {:?}",
+                        p.origin
+                    )));
+                }
+                if let Some(ref prov) = p.provider
+                    && !valid_provider(prov)
+                {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid provider {:?}",
+                        prov
+                    )));
+                }
+                if state.requests_by_id.contains_key(&p.request_id) {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: duplicate start.requested for {}",
+                        p.request_id
+                    )));
+                }
+                state.request_order.push(p.request_id.clone());
                 state.requests_by_id.insert(p.request_id.clone(), p.clone());
                 ControlPayload::StartRequested(p)
             }
             "start.cancelled" => {
                 let p: StartCancelled = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if !valid_uuid(&p.request_id) {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid cancelled request_id {:?}",
+                        p.request_id
+                    )));
+                }
+                if !matches!(p.cause.as_str(), "user" | "hold") {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid cancellation cause {:?}",
+                        p.cause
+                    )));
+                }
                 state
                     .cancelled_by_id
                     .entry(p.request_id.clone())
@@ -295,6 +374,17 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
             "pr.opened" => {
                 let p: PrOpened = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
+                if !crate::is_uuidv7(&p.run) {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid pr.opened run {:?}",
+                        p.run
+                    )));
+                }
+                if p.sha.is_empty() {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: empty pr.opened sha"
+                    )));
+                }
                 state.prs_by_run.insert(p.run.clone(), p.clone());
                 ControlPayload::PrOpened(p)
             }
@@ -328,12 +418,12 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
     Ok(state)
 }
 
-/// Read and verify `<common>/agent-flow/control.jsonl`.
+/// Read and verify `<common>/agent-flow/control.jsonl` without following symlinks or blocking on FIFOs.
 /// Returns `Ok(None)` if the file does not exist yet.
 pub fn read(common: &Path) -> Result<Option<ControlState>, ControlError> {
-    if crate::seams::fault_fail("ledger.corrupt_on_read") {
+    if crate::seams::fault("ledger.corrupt_on_read").is_err() {
         return Err(ControlError::Corrupt(
-            "injected fault: ledger.corrupt_on_read".to_owned(),
+            "injected ledger.corrupt_on_read".to_owned(),
         ));
     }
     let dir_fd = match open_runtime_dir_fd(common, false) {
@@ -344,7 +434,7 @@ pub fn read(common: &Path) -> Result<Option<ControlState>, ControlError> {
     let fd = match openat(
         &dir_fd,
         CONTROL_LEDGER,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
@@ -366,6 +456,26 @@ pub fn read(common: &Path) -> Result<Option<ControlState>, ControlError> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(ControlError::Io)?;
     parse_control_bytes(&bytes).map(Some)
+}
+
+/// Explicitly fsync `control.jsonl` and its parent directory under `control.lock`
+/// (ensures tombstone durability on retries after a prior dir-fsync failure, #83 #6).
+pub fn sync_control_ledger(common: &Path, _lock: &TimedLock) -> io::Result<()> {
+    let dir_fd = open_runtime_dir_fd(common, false)?;
+    let fd = openat(
+        &dir_fd,
+        CONTROL_LEDGER,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let st = fstat(&fd).map_err(io::Error::from)?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        return Err(io::Error::other("control.jsonl is not a regular file"));
+    }
+    fsync(&fd).map_err(io::Error::from)?;
+    fsync(&dir_fd).map_err(io::Error::from)?;
+    Ok(())
 }
 
 fn seal_control_line(seq: u64, prev_hash: &str, kind: &str, payload: Value) -> (Vec<u8>, String) {
@@ -425,7 +535,7 @@ pub fn append_under_lock(
     let dir_fd = open_runtime_dir_fd(common, true).map_err(ControlError::Io)?;
     let existing = read(common)?;
     let mut out = Vec::new();
-    let (mut next_seq, mut prev_hash) = match existing {
+    let (next_seq, prev_hash) = match existing {
         Some(state) => {
             out.extend_from_slice(&state.raw_bytes);
             if !out.is_empty() && !out.ends_with(b"\n") {
@@ -447,8 +557,6 @@ pub fn append_under_lock(
 
     let (rec_line, _) = seal_control_line(next_seq, &prev_hash, kind, payload);
     out.extend_from_slice(&rec_line);
-    // Keep unused warnings away if extended later.
-    let _ = (&mut next_seq, &mut prev_hash);
 
     // Validate full output before atomic rename.
     let parsed = parse_control_bytes(&out)?;
@@ -456,7 +564,7 @@ pub fn append_under_lock(
     Ok(parsed)
 }
 
-// --- Timed lock with owner record & /proc/locks holder termination (§6.5) -------------------
+// --- Inode-pinned timed lock with owner record & /proc/locks holder termination (§6.5) ------
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LockOwner {
@@ -482,14 +590,31 @@ impl std::fmt::Display for LockError {
     }
 }
 
+/// Policy controlling when `TimedLock` may terminate a wedged lock holder (§6.5).
+#[derive(Clone, Copy, Debug)]
+pub enum HolderKillPolicy {
+    /// Never kill the lock holder (2s sweep, in-scope callers).
+    Never,
+    /// Kill only when `.owner` age >= 60s (or `AF_TEST_LOCK_DEADLINE_S`) AND `/proc/locks`
+    /// `FLOCK` holder matches `.owner` PID + `start_time` + `boot_id` (§6.5(c)).
+    AfterOwnerAge,
+    /// Kill after waiting `Duration` (shortened by `AF_TEST_LOCK_DEADLINE_S`) OR after
+    /// verified `.owner` age >= 60s (out-of-scope abort, §6.5(a)&(c)).
+    AfterWaitOrAge(Duration),
+    /// Kill after waiting `Duration` ONLY if the `/proc/locks` holder is stopped (`T`/`t`),
+    /// OR after verified `.owner` age >= 60s (no-scope abort, §3.5).
+    IfStoppedOrAge(Duration),
+}
+
 pub struct TimedLock {
     _file: File,
-    owner_path: PathBuf,
+    dir_fd: OwnedFd,
+    owner_name: String,
 }
 
 impl Drop for TimedLock {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.owner_path);
+        let _ = unlinkat(&self.dir_fd, &self.owner_name, AtFlags::empty());
     }
 }
 
@@ -532,22 +657,126 @@ pub fn owner_is_alive(owner: &LockOwner) -> bool {
     af_sandbox::supervise::still_running(owner.pid, owner.start_time)
 }
 
-fn write_owner_atomic(owner_path: &Path, owner: &LockOwner) {
-    let Some(parent) = owner_path.parent() else {
-        return;
-    };
-    let Some(name) = owner_path.file_name().and_then(|s| s.to_str()) else {
-        return;
-    };
+fn write_owner_atomic_in_dir(
+    dir_fd: &OwnedFd,
+    owner_name: &str,
+    owner: &LockOwner,
+) -> io::Result<()> {
+    let bytes = serde_json::to_vec(owner).map_err(io::Error::other)?;
     let pid = std::process::id();
-    let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{name}.tmp-{pid}-{n}"));
-    if let Ok(bytes) = serde_json::to_vec(owner)
-        && fs::write(&tmp, &bytes).is_ok()
-        && fs::rename(&tmp, owner_path).is_err()
-    {
-        let _ = fs::remove_file(&tmp);
+    let (tmp_name, tmp_fd) = loop {
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!(".{owner_name}.tmp-{pid}-{n}");
+        match openat(
+            dir_fd,
+            &candidate,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => break (candidate, fd),
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(errno) => return Err(errno.into()),
+        }
+    };
+    let write_res = (|| -> io::Result<()> {
+        let mut f = File::from(tmp_fd);
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        drop(f);
+        renameat(dir_fd, &tmp_name, dir_fd, owner_name).map_err(io::Error::from)?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        let _ = unlinkat(dir_fd, &tmp_name, AtFlags::empty());
     }
+    write_res
+}
+
+fn lock_replaced(name: &str, why: &str) -> io::Error {
+    io::Error::other(format!("{name} {why}"))
+}
+
+fn present_in_dir(dir_fd: &OwnedFd, name: &str) -> io::Result<Option<rustix::fs::Stat>> {
+    match statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => Ok(Some(st)),
+        Err(rustix::io::Errno::NOENT) => Ok(None),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
+fn relink_in_dir(
+    dir_fd: &OwnedFd,
+    from: &str,
+    stat: &rustix::fs::Stat,
+    to: &str,
+) -> io::Result<()> {
+    if !rustix::fs::FileType::from_raw_mode(stat.st_mode).is_file() {
+        return Err(lock_replaced(from, "is not a regular file"));
+    }
+    match linkat(dir_fd, from, dir_fd, to, AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => Ok(()),
+        Err(errno) => Err(errno.into()),
+    }
+}
+
+fn create_pinned_lock_names(
+    dir_fd: &OwnedFd,
+    lock_name: &str,
+    anchor_name: &str,
+) -> io::Result<()> {
+    let pid = std::process::id();
+    let (tmp_name, tmp_fd) = loop {
+        let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = format!(".{lock_name}.init-{pid}-{n}");
+        match openat(
+            dir_fd,
+            &candidate,
+            OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => break (candidate, fd),
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(errno) => return Err(errno.into()),
+        }
+    };
+    drop(tmp_fd);
+    let res = (|| -> io::Result<()> {
+        match linkat(dir_fd, &tmp_name, dir_fd, anchor_name, AtFlags::empty()) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::EXIST) => return Ok(()),
+            Err(errno) => return Err(errno.into()),
+        }
+        match linkat(dir_fd, &tmp_name, dir_fd, lock_name, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(errno) => return Err(errno.into()),
+        }
+        fsync(dir_fd).map_err(io::Error::from)?;
+        Ok(())
+    })();
+    let _ = unlinkat(dir_fd, &tmp_name, AtFlags::empty());
+    res
+}
+
+/// Ensure both `<lock>` and `<lock>.anchor` exist in `dir_fd` (matching `store.rs:425`, #124/#140).
+fn ensure_pinned_lock_names(
+    dir_fd: &OwnedFd,
+    lock_name: &str,
+    anchor_name: &str,
+) -> io::Result<()> {
+    for _ in 0..8 {
+        match (
+            present_in_dir(dir_fd, anchor_name)?,
+            present_in_dir(dir_fd, lock_name)?,
+        ) {
+            (Some(_), Some(_)) => return Ok(()),
+            (Some(anchor), None) => relink_in_dir(dir_fd, anchor_name, &anchor, lock_name)?,
+            (None, Some(lock)) => relink_in_dir(dir_fd, lock_name, &lock, anchor_name)?,
+            (None, None) => create_pinned_lock_names(dir_fd, lock_name, anchor_name)?,
+        }
+    }
+    Err(io::Error::other(format!(
+        "{lock_name} lock names keep changing"
+    )))
 }
 
 /// Find the PID holding an `FLOCK` on `(major, minor, ino)` from `/proc/locks`.
@@ -575,55 +804,97 @@ fn flock_holder_pid(major: u32, minor: u32, ino: u64) -> Option<u32> {
     None
 }
 
-#[cfg(not(target_os = "linux"))]
-fn flock_holder_pid(_major: u32, _minor: u32, _ino: u64) -> Option<u32> {
-    None
-}
-
 /// Terminate the lock holder identified via `/proc/locks` using `pidfd_open` +
-/// `/proc/locks` re-verification + `pidfd_send_signal(SIGKILL)` (CONTRACTS.md §6.5).
+/// `/proc/locks` re-verification + `pidfd_send_signal(SIGKILL)` + bounded `pidfd` poll
+/// (CONTRACTS.md §6.5).
+///
+/// If `expected_owner` is `Some`, verifies `/proc/locks` holder PID + `start_time` + `boot_id`
+/// match `.owner` before killing (prevents stale `.owner` from killing a new holder, #83 #3).
+/// If `require_stopped` is `true`, kills only when the holder is stopped (`T`/`t`).
 #[cfg(target_os = "linux")]
-fn kill_lock_holder(lock_file: &File) -> bool {
+fn kill_lock_holder(
+    lock_file: &File,
+    expected_owner: Option<&LockOwner>,
+    require_stopped: bool,
+    deadline: Instant,
+) -> Result<bool, LockError> {
     if crate::seams::disabled("lock_evidence") {
-        return false;
+        return Ok(false);
     }
     let Ok(st) = fstat(lock_file) else {
-        return false;
+        return Ok(false);
     };
     let dev = st.st_dev;
     let major = rustix::fs::major(dev);
     let minor = rustix::fs::minor(dev);
     let ino = st.st_ino;
     let Some(pid_raw) = flock_holder_pid(major, minor, ino) else {
-        return false;
+        return Ok(false);
     };
+    if let Some(owner) = expected_owner {
+        let boot = current_boot_id();
+        if boot.is_empty() || owner.boot_id != boot || owner.pid != pid_raw {
+            return Ok(false);
+        }
+        if af_sandbox::supervise::start_time_of(pid_raw) != Some(owner.start_time) {
+            return Ok(false);
+        }
+    }
+    if require_stopped && !pid_is_stopped(pid_raw) {
+        return Ok(false);
+    }
     let Some(pid) = rustix::process::Pid::from_raw(pid_raw as i32) else {
-        return false;
+        return Ok(false);
     };
     let Ok(pidfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) else {
-        return false;
+        return Ok(false);
     };
-    let _ = crate::seams::fault("holder.pidfd_opened");
+    // Fault point §6.5 step 3: `:fail` MUST abort the kill! (#83 #15)
+    if let Err((msg, _)) = crate::seams::fault("holder.pidfd_opened") {
+        return Err(LockError::Io(io::Error::other(msg)));
+    }
     // Step 4: re-read `/proc/locks` to confirm the same pid still holds the lock.
     if flock_holder_pid(major, minor, ino) != Some(pid_raw) {
-        return false;
+        return Ok(false);
     }
     if rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err() {
-        return false;
+        return Ok(false);
     }
-    let wait_until = Instant::now() + Duration::from_secs(2);
+    // Step 5: wait for pidfd readability bounded by min(2s, remaining budget) (§6.5, #83 #7).
+    let wait_rem = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(2));
+    let wait_until = Instant::now() + wait_rem;
     while Instant::now() < wait_until {
-        if flock_holder_pid(major, minor, ino) != Some(pid_raw) {
-            return true;
+        let slice = wait_until
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_millis(50));
+        let ts = rustix::event::Timespec {
+            tv_sec: i64::try_from(slice.as_secs()).unwrap_or(0),
+            tv_nsec: i64::from(slice.subsec_nanos()),
+        };
+        let mut fds = [rustix::event::PollFd::new(
+            &pidfd,
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&ts)) {
+            Ok(n) if n > 0 => return Ok(true),
+            Ok(_) => {}
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(_) => break,
         }
-        std::thread::sleep(Duration::from_millis(15));
     }
-    true
+    Ok(true)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn kill_lock_holder(_lock_file: &File) -> bool {
-    false
+fn kill_lock_holder(
+    _lock_file: &File,
+    _expected_owner: Option<&LockOwner>,
+    _require_stopped: bool,
+    _deadline: Instant,
+) -> Result<bool, LockError> {
+    Ok(false)
 }
 
 /// Check if a process is stopped (`T` or `t`) according to `/proc/<pid>/stat`.
@@ -645,38 +916,88 @@ pub fn pid_is_stopped(_pid: u32) -> bool {
 }
 
 impl TimedLock {
-    /// Acquire an exclusive `flock` on `lock_path` up to `timeout` (shortened by
-    /// `AF_TEST_LOCK_DEADLINE_S` in `test-seams` builds).
-    ///
-    /// If `kill_after` is `Some(wait)`, after `wait` elapses without acquiring the
-    /// lock (or if the recorded owner exceeded the holder-age deadline), the holder
-    /// is verified via `/proc/locks` and terminated per CONTRACTS.md §6.5.
+    /// Acquire an inode-pinned exclusive `flock` on `lock_path` up to `timeout`
+    /// (shortened by `AF_TEST_LOCK_DEADLINE_S` in `test-seams` builds).
     pub fn acquire(
         lock_path: &Path,
         verb: &str,
         timeout: Duration,
-        kill_after: Option<Duration>,
+        policy: HolderKillPolicy,
     ) -> Result<Self, LockError> {
-        if let Some(parent) = lock_path.parent() {
-            fs::create_dir_all(parent).map_err(LockError::Io)?;
-        }
-        let fd = rustix::fs::open(
-            lock_path,
-            OFlags::CREATE | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_raw_mode(0o600),
+        let eff_timeout = crate::seams::lock_deadline(timeout);
+        let deadline = Instant::now() + eff_timeout;
+        Self::acquire_until(lock_path, verb, deadline, policy)
+    }
+
+    /// Acquire an inode-pinned exclusive `flock` on `lock_path` bounded by an absolute `deadline`.
+    pub fn acquire_until(
+        lock_path: &Path,
+        verb: &str,
+        deadline: Instant,
+        policy: HolderKillPolicy,
+    ) -> Result<Self, LockError> {
+        let parent = lock_path.parent().ok_or_else(|| {
+            LockError::Io(io::Error::other(format!(
+                "lock path {} has no parent",
+                lock_path.display()
+            )))
+        })?;
+        let lock_name = lock_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| {
+                LockError::Io(io::Error::other(format!(
+                    "lock path {} has non-UTF-8 file name",
+                    lock_path.display()
+                )))
+            })?;
+        let anchor_name = format!("{lock_name}.anchor");
+        let owner_name = format!("{lock_name}.owner");
+
+        fs::create_dir_all(parent).map_err(LockError::Io)?;
+        let dir_fd = rustix::fs::open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
         )
         .map_err(|e| LockError::Io(e.into()))?;
-        let st = fstat(&fd).map_err(|e| LockError::Io(e.into()))?;
-        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
-            return Err(LockError::Io(io::Error::other(format!(
-                "lock path {} is not a regular file",
-                lock_path.display()
-            ))));
+        ensure_pinned_lock_names(&dir_fd, lock_name, &anchor_name).map_err(LockError::Io)?;
+
+        let fd = match openat(
+            &dir_fd,
+            lock_name,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => {
+                return Err(LockError::Io(lock_replaced(lock_name, "disappeared")));
+            }
+            Err(rustix::io::Errno::LOOP) => {
+                return Err(LockError::Io(lock_replaced(lock_name, "is a symlink")));
+            }
+            Err(errno) => return Err(LockError::Io(errno.into())),
+        };
+        let held = fstat(&fd).map_err(|e| LockError::Io(e.into()))?;
+        if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
+            return Err(LockError::Io(lock_replaced(
+                lock_name,
+                "is not a regular file",
+            )));
         }
+        let same_inode = |name: &str| {
+            statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|now| now.st_dev == held.st_dev && now.st_ino == held.st_ino)
+        };
+        if !same_inode(&anchor_name) {
+            return Err(LockError::Io(lock_replaced(
+                lock_name,
+                "is not the inode its anchor pins",
+            )));
+        }
+
         let file = File::from(fd);
-        let eff_timeout = crate::seams::lock_deadline(timeout);
         let start = Instant::now();
-        let deadline = start + eff_timeout;
         let age_limit_ns =
             crate::seams::lock_deadline_secs(DEFAULT_LOCK_SECS).saturating_mul(1_000_000_000);
         let mut killed_once = false;
@@ -684,7 +1005,12 @@ impl TimedLock {
         loop {
             match file.try_lock() {
                 Ok(()) => {
-                    let owner_path = owner_path_for(lock_path);
+                    if !(same_inode(lock_name) && same_inode(&anchor_name)) {
+                        return Err(LockError::Io(lock_replaced(
+                            lock_name,
+                            "was replaced while waiting for it",
+                        )));
+                    }
                     let pid = std::process::id();
                     let owner = LockOwner {
                         pid,
@@ -693,105 +1019,138 @@ impl TimedLock {
                         since_boottime_ns: boottime_ns(),
                         boot_id: current_boot_id(),
                     };
-                    write_owner_atomic(&owner_path, &owner);
+                    write_owner_atomic_in_dir(&dir_fd, &owner_name, &owner)
+                        .map_err(LockError::Io)?;
                     return Ok(TimedLock {
                         _file: file,
-                        owner_path,
+                        dir_fd,
+                        owner_name,
                     });
                 }
-                Err(std::fs::TryLockError::WouldBlock) => {}
-                Err(std::fs::TryLockError::Error(e)) => return Err(LockError::Io(e)),
-            }
-
-            if !killed_once && let Some(wait) = kill_after {
-                let mut should_kill = false;
-                let eff_wait = crate::seams::lock_deadline(wait).min(eff_timeout);
-                if start.elapsed() >= eff_wait {
-                    should_kill = true;
-                }
-                if !should_kill && let Some(owner) = read_owner(lock_path) {
-                    let boot = current_boot_id();
-                    let same_boot =
-                        boot.is_empty() || owner.boot_id.is_empty() || owner.boot_id == boot;
-                    if same_boot {
-                        let now_ns = boottime_ns();
-                        if now_ns.saturating_sub(owner.since_boottime_ns) > age_limit_ns {
-                            should_kill = true;
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    let now = Instant::now();
+                    if !killed_once {
+                        let owner = read_owner(lock_path);
+                        let owner_aged = owner.as_ref().is_some_and(|o| {
+                            let boot = current_boot_id();
+                            let same_boot = boot.is_empty() || o.boot_id == boot;
+                            let age = boottime_ns().saturating_sub(o.since_boottime_ns);
+                            same_boot && o.since_boottime_ns > 0 && age >= age_limit_ns
+                        });
+                        match policy {
+                            HolderKillPolicy::Never => {}
+                            HolderKillPolicy::AfterOwnerAge => {
+                                if owner_aged
+                                    && let Some(ref o) = owner
+                                    && kill_lock_holder(&file, Some(o), false, deadline)?
+                                {
+                                    killed_once = true;
+                                    continue;
+                                }
+                            }
+                            HolderKillPolicy::AfterWaitOrAge(wait) => {
+                                let eff_wait = crate::seams::lock_deadline(wait);
+                                if now.duration_since(start) >= eff_wait {
+                                    if kill_lock_holder(&file, None, false, deadline)? {
+                                        killed_once = true;
+                                        continue;
+                                    }
+                                } else if owner_aged
+                                    && let Some(ref o) = owner
+                                    && kill_lock_holder(&file, Some(o), false, deadline)?
+                                {
+                                    killed_once = true;
+                                    continue;
+                                }
+                            }
+                            HolderKillPolicy::IfStoppedOrAge(wait) => {
+                                let eff_wait = crate::seams::lock_deadline(wait);
+                                if now.duration_since(start) >= eff_wait
+                                    && kill_lock_holder(&file, None, true, deadline)?
+                                {
+                                    killed_once = true;
+                                    continue;
+                                } else if owner_aged
+                                    && let Some(ref o) = owner
+                                    && kill_lock_holder(&file, Some(o), false, deadline)?
+                                {
+                                    killed_once = true;
+                                    continue;
+                                }
+                            }
                         }
                     }
-                }
-                if should_kill {
-                    killed_once = true;
-                    if kill_lock_holder(&file) {
-                        continue;
+                    if now >= deadline {
+                        let detail = read_owner(lock_path).map_or_else(
+                            || format!("lock {} is busy", lock_path.display()),
+                            |o| {
+                                format!(
+                                    "lock {} is held by pid {} ({})",
+                                    lock_path.display(),
+                                    o.pid,
+                                    o.verb
+                                )
+                            },
+                        );
+                        return Err(LockError::Busy(detail));
                     }
+                    let nap = deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(20));
+                    std::thread::sleep(nap);
                 }
+                Err(std::fs::TryLockError::Error(e)) => return Err(LockError::Io(e)),
             }
-
-            if Instant::now() >= deadline {
-                return Err(LockError::Busy(format!(
-                    "lock {} is held; try again",
-                    lock_path.display()
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
 
-// --- Scope helpers, run desired state, tombstoned request sweep & board ---------------------
+// --- Run state & scope helpers --------------------------------------------------------------
 
+/// True if `<common>/agent-flow/runs/<run>/ledger.jsonl` exists on disk.
 pub fn ledger_exists(common: &Path, run: &str) -> bool {
-    let ledger = common
+    let p = common
         .join("agent-flow")
         .join("runs")
         .join(run)
         .join("ledger.jsonl");
-    fs::symlink_metadata(ledger).is_ok()
+    fs::symlink_metadata(p).is_ok()
 }
 
-/// Compute `desired(run)` per CONTRACTS.md §2.4 (M0: `aborted`, `done`, `live`, `unknown`).
+/// Compute `desired` for a committed run (`"live"`, `"done"`, `"aborted"`, or `"corrupt"`).
+/// Fails closed on ledger read errors after any valid prefix (#83 #13).
 pub fn run_desired(common: &Path, run: &str) -> &'static str {
     let run_dir = common.join("agent-flow").join("runs").join(run);
-    let has_aborted_marker = fs::symlink_metadata(run_dir.join("aborted.json")).is_ok();
-    let has_intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
-    let ledger_path = run_dir.join("ledger.jsonl");
-    let bytes = match fs::read(&ledger_path) {
-        Ok(b) => b,
-        Err(_) => {
-            return if has_aborted_marker || has_intent {
-                "aborted"
-            } else {
-                "unknown"
-            };
-        }
+    if fs::symlink_metadata(run_dir.join("aborted.json")).is_ok() {
+        return "aborted";
+    }
+    let intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
+    let Ok(bytes) = fs::read(run_dir.join("ledger.jsonl")) else {
+        return if intent { "aborted" } else { "corrupt" };
     };
     let read = af_core::read(&bytes, run);
-    let mut saw_aborted = false;
-    let mut saw_done = false;
+    if read.error.is_some() {
+        return if intent { "aborted" } else { "corrupt" };
+    }
+    let mut done = false;
+    let mut aborted = false;
     for rec in &read.ledger.records {
         match rec.payload {
-            Payload::RunAborted(_) => saw_aborted = true,
-            Payload::RunDone(_) => saw_done = true,
+            Payload::RunDone(_) => done = true,
+            Payload::RunAborted(_) => aborted = true,
             _ => {}
         }
     }
-    if saw_aborted || has_aborted_marker {
-        return "aborted";
+    if done {
+        "done"
+    } else if aborted || intent {
+        "aborted"
+    } else {
+        "live"
     }
-    if saw_done {
-        return "done";
-    }
-    if has_intent {
-        return "aborted";
-    }
-    if read.error.is_some() {
-        return "unknown";
-    }
-    "live"
 }
 
-/// Read `(origin, request_id)` from `run.created` of an existing run ledger.
+/// Extract `(origin, request_id)` from `run.created` in `<run>/ledger.jsonl`.
 pub fn run_created_meta(common: &Path, run: &str) -> (Option<String>, Option<String>) {
     let ledger_path = common
         .join("agent-flow")
@@ -837,63 +1196,204 @@ pub fn has_live_run_for_origin(common: &Path, origin: &str, exclude_run: Option<
 }
 
 /// Open K1's validated `cgroup::Root` for `scope_root_hint` (falling back to `<state>/scope.json`).
-pub fn open_root_for_scope(
+/// Returns `Err` on open/validation failure so callers can fail closed (#83 #1, #83 #4).
+pub fn open_root_for_scope_checked(
     state: Option<&Path>,
     scope_root_hint: Option<&str>,
-) -> Option<af_sandbox::cgroup::Root> {
-    if let Some(st) = state
-        && let Ok(Some(root)) = af_sandbox::cgroup::Root::from_template(st)
-    {
-        match scope_root_hint {
-            None => return Some(root),
-            Some(hint) if root.path() == Path::new(hint) => return Some(root),
-            Some(_) => {}
+) -> Result<Option<af_sandbox::cgroup::Root>, String> {
+    if let Some(st) = state {
+        match af_sandbox::cgroup::Root::from_template(st) {
+            Ok(Some(root)) => match scope_root_hint {
+                None => return Ok(Some(root)),
+                Some(hint) if root.path() == Path::new(hint) => return Ok(Some(root)),
+                Some(_) => {}
+            },
+            Ok(None) => {
+                if scope_root_hint.is_none() {
+                    return Ok(None);
+                }
+            }
+            Err(e) => {
+                if scope_root_hint.is_none() {
+                    return Err(format!("template scope.json error: {e}"));
+                }
+            }
         }
     }
-    let hint = scope_root_hint?;
+    let Some(hint) = scope_root_hint else {
+        return Ok(None);
+    };
     if !Path::new(hint).is_dir() {
-        return None;
+        return Err(format!("scope_root {hint:?} is not a directory"));
     }
     // Validate `hint` through K1's `Root::from_template` using a private ephemeral dir
     // so cross-state-root callers still use K1's exact mount & path verification.
     let pid = std::process::id();
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!("afdesk-scope-open-{pid}-{n}"));
-    if fs::create_dir(&tmp).is_err() {
-        return None;
-    }
+    fs::create_dir(&tmp).map_err(|e| format!("scope validation dir: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o700));
     }
     let cfg = json!({"schema": 1, "root": hint, "grade": "A"});
-    let res = if fs::write(tmp.join("scope.json"), cfg.to_string()).is_ok() {
-        af_sandbox::cgroup::Root::from_template(&tmp).ok().flatten()
-    } else {
-        None
+    let res = match fs::write(tmp.join("scope.json"), cfg.to_string()) {
+        Ok(()) => af_sandbox::cgroup::Root::from_template(&tmp)
+            .map_err(|e| format!("scope_root {hint:?} validation failed: {e}")),
+        Err(e) => Err(format!("scope validation write: {e}")),
     };
     let _ = fs::remove_file(tmp.join("scope.json"));
     let _ = fs::remove_dir(&tmp);
     res
 }
 
+/// Read current process's unified cgroup v2 path from `/proc/self/cgroup`.
+#[cfg(target_os = "linux")]
+fn self_cgroup_v2_path() -> io::Result<String> {
+    let text = fs::read_to_string("/proc/self/cgroup")?;
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            return Ok(rest.trim().to_owned());
+        }
+    }
+    Err(io::Error::other("no v2 entry in /proc/self/cgroup"))
+}
+
+/// True when the current process is inside a `worker-*` or `task-*` leaf under a `run-*` or
+/// `role-*` scope (CONTRACTS.md §5.3(1): worker/task leaves are never `human`).
+/// Fails closed (`true`) if `/proc/self/cgroup` cannot be read on Linux.
+#[cfg(target_os = "linux")]
+pub fn self_in_worker_or_task_leaf() -> bool {
+    let Ok(cg) = self_cgroup_v2_path() else {
+        return true;
+    };
+    let segs: Vec<&str> = cg.split('/').filter(|s| !s.is_empty()).collect();
+    for pair in segs.windows(2) {
+        let (parent, child) = (pair[0], pair[1]);
+        if (parent.starts_with("run-") || parent.starts_with("role-"))
+            && (child.starts_with("worker-") || child.starts_with("task-"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn self_in_worker_or_task_leaf() -> bool {
+    false
+}
+
 /// True when the current process is inside a `run-*`, `role-*`, or `start-*` cgroup
-/// under `scope_root_hint` or `<state>/scope.json` (CONTRACTS.md §5.3(1)).
-pub fn self_in_scope(state: Option<&Path>, scope_root_hint: Option<&str>) -> bool {
-    let Some(root) = open_root_for_scope(state, scope_root_hint) else {
-        return false;
+/// (CONTRACTS.md §5.3(1)). Checks `/proc/self/cgroup` segments AND every candidate root
+/// (request `scope_root_hint`, template `<state>/scope.json`, all run `scope.json`s, and
+/// `control.jsonl` `scope_root`s). Fails closed (`true`) on any lookup/parse error (#83 #4).
+#[cfg(target_os = "linux")]
+pub fn self_in_scope(
+    common: Option<&Path>,
+    state: Option<&Path>,
+    scope_root_hint: Option<&str>,
+) -> bool {
+    let Ok(cg) = self_cgroup_v2_path() else {
+        return true;
     };
-    let Ok(Some(rel)) = af_sandbox::cgroup::self_scope_rel(&root) else {
-        return false;
-    };
-    rel.starts_with("run-") || rel.starts_with("role-") || rel.starts_with("start-")
+    let segs: Vec<&str> = cg.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in &segs {
+        if let Some(id) = seg.strip_prefix("run-")
+            && valid_uuid(id)
+        {
+            return true;
+        }
+        if let Some(id) = seg.strip_prefix("start-")
+            && (valid_uuid(id)
+                || (id.len() == 12 && id.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')))
+        {
+            return true;
+        }
+    }
+    for pair in segs.windows(2) {
+        if pair[0].starts_with("role-")
+            && (pair[1].starts_with("worker-")
+                || pair[1].starts_with("task-")
+                || pair[1].starts_with("verify-")
+                || pair[1].starts_with("provision-")
+                || pair[1].starts_with("review-")
+                || pair[1].starts_with("control-"))
+        {
+            return true;
+        }
+    }
+
+    let mut candidate_roots: BTreeSet<String> = BTreeSet::new();
+    if let Some(hint) = scope_root_hint {
+        candidate_roots.insert(hint.to_owned());
+    }
+    if let Some(st) = state {
+        match af_sandbox::cgroup::read_scope_json(st) {
+            Ok(Some(cfg)) => {
+                candidate_roots.insert(cfg.root.to_string_lossy().into_owned());
+            }
+            Ok(None) => {}
+            Err(_) => return true, // fail closed on corrupt template scope.json
+        }
+    }
+    if let Some(c) = common {
+        let runs_dir = c.join("agent-flow").join("runs");
+        if let Ok(entries) = fs::read_dir(&runs_dir) {
+            for entry in entries.flatten() {
+                let run_dir = entry.path();
+                if fs::symlink_metadata(run_dir.join("scope.json")).is_ok() {
+                    match af_sandbox::cgroup::read_scope_json(&run_dir) {
+                        Ok(Some(cfg)) => {
+                            candidate_roots.insert(cfg.root.to_string_lossy().into_owned());
+                        }
+                        Ok(None) => {}
+                        Err(_) => return true, // fail closed on corrupt run scope.json
+                    }
+                }
+            }
+        }
+        if let Ok(Some(ctl)) = read(c) {
+            for req in ctl.requests_by_id.values() {
+                if let Some(ref sr) = req.scope_root {
+                    candidate_roots.insert(sr.clone());
+                }
+            }
+        }
+    }
+
+    for hint in candidate_roots {
+        let Ok(Some(root)) = open_root_for_scope_checked(state, Some(&hint)) else {
+            return true; // fail closed if a configured root cannot be opened/verified
+        };
+        match af_sandbox::cgroup::self_scope_rel(&root) {
+            Ok(Some(rel)) => {
+                if rel.starts_with("run-") || rel.starts_with("role-") || rel.starts_with("start-")
+                {
+                    return true;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return true,
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn self_in_scope(
+    _common: Option<&Path>,
+    _state: Option<&Path>,
+    _scope_root_hint: Option<&str>,
+) -> bool {
+    false
 }
 
 /// Check if any member PID of `leaf` looks like a live `af start` starter process.
 pub fn start_scope_has_live_starter(common: &Path, leaf: &af_sandbox::cgroup::Leaf) -> bool {
     let Ok(members) = leaf.members() else {
-        return false;
+        return true; // fail closed: cannot confirm absence of live starter
     };
     if members.is_empty() {
         return false;
@@ -910,7 +1410,6 @@ pub fn start_scope_has_live_starter(common: &Path, leaf: &af_sandbox::cgroup::Le
         {
             return true;
         }
-        // Check `/proc/<pid>/cmdline` for `af` + `start` (live, non-zombie).
         let Some(st) = af_sandbox::supervise::start_time_of(pid) else {
             continue;
         };
@@ -930,49 +1429,81 @@ pub fn start_scope_has_live_starter(common: &Path, leaf: &af_sandbox::cgroup::Le
     false
 }
 
+/// Prove that a request's start scope is empty (or absent), killing members first if present.
+/// Returns `Ok(())` ONLY when proven absent or `populated == 0`; returns `Err` on any error
+/// or remaining live process (fail-closed per CONTRACTS.md §3.5(1)-(3), §4.6, #83 #1, #85 #1).
+fn prove_start_scope_empty(
+    state: Option<&Path>,
+    req: &StartRequested,
+    deadline: Instant,
+) -> Result<(), String> {
+    let Some(ref sr) = req.scope_root else {
+        return Ok(());
+    };
+    let root = open_root_for_scope_checked(state, Some(sr))?
+        .ok_or_else(|| format!("start scope root {sr:?} unavailable"))?;
+    let legacy = use_legacy_start_scope_prefix();
+    let leaf = root
+        .open_start_scope_with_prefix(&req.request_id, legacy)
+        .map_err(|e| format!("open start scope: {e}"))?;
+    let Some(leaf) = leaf else {
+        return Ok(());
+    };
+    let kill_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+    let emptied = leaf
+        .kill(kill_deadline)
+        .map_err(|e| format!("start scope kill: {e}"))?;
+    if !emptied {
+        return Err("start scope kill did not converge before deadline".to_owned());
+    }
+    match leaf.populated() {
+        Ok(false) => {
+            let _ = leaf.remove();
+            Ok(())
+        }
+        Ok(true) => Err("start scope still populated after kill".to_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("start scope populated check failed: {e}")),
+    }
+}
+
 /// Clean up one tombstoned request's start scope and start journal within `deadline`.
 /// Returns a list of remaining `pending` item names (`start_scope`, `start_journal`).
+///
+/// INVARIANT (CONTRACTS.md §3.5(1)-(3), S5, #83 #1, #85 #1):
+/// `rollback_request()` is NEVER called unless `start_scope` is proven absent or `populated == 0`.
 pub fn cleanup_tombstoned_request(
     leader: &Path,
     common: &Path,
     req: &StartRequested,
     deadline: Instant,
-    allow_kill_lock_holder: bool,
+    lock_policy: HolderKillPolicy,
 ) -> Vec<String> {
     let mut pending = Vec::new();
     let state =
         af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
 
-    // 1. Kill start scope (if configured and exists) and wait for populated == 0.
-    if let Some(root) = open_root_for_scope(state.as_deref(), req.scope_root.as_deref())
-        && let Ok(Some(leaf)) = root.open_start_scope(&req.request_id)
-    {
-        let kill_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
-        let emptied = leaf.kill(kill_deadline).unwrap_or(false);
-        if emptied {
-            let _ = leaf.remove();
-        } else if leaf.populated().unwrap_or(false) {
-            pending.push("start_scope".to_owned());
+    // 1. Fail-closed start scope kill + populated == 0 proof BEFORE any worktree/journal rollback!
+    if prove_start_scope_empty(state.as_deref(), req, deadline).is_err() {
+        pending.push("start_scope".to_owned());
+        if crate::journal::exists(common, &req.run) && !ledger_exists(common, &req.run) {
+            pending.push("start_journal".to_owned());
         }
+        return pending;
     }
 
-    // 2. Acquire worktree-create.lock and roll back start journal if present.
+    // 2. Acquire worktree-create.lock (respecting caller's deadline & kill policy) and roll back journal.
     if crate::journal::exists(common, &req.run) && !ledger_exists(common, &req.run) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             pending.push("start_journal".to_owned());
             return pending;
         }
-        let kill_after = if allow_kill_lock_holder {
-            Some(Duration::from_secs(5).min(remaining / 2))
-        } else {
-            None
-        };
-        match TimedLock::acquire(
+        match TimedLock::acquire_until(
             &crate::journal::lock_path(common),
             "cleanup-request",
-            remaining,
-            kill_after,
+            deadline,
+            lock_policy,
         ) {
             Ok(_create_lock) => {
                 if ledger_exists(common, &req.run) {
@@ -988,7 +1519,9 @@ pub fn cleanup_tombstoned_request(
                         _ => None,
                     };
                     if let Some(ctl) = ctl {
-                        match crate::journal::rollback_request(&ctl, leader, common, &req.run) {
+                        match crate::journal::rollback_request(
+                            &ctl, leader, common, &req.run, deadline,
+                        ) {
                             Ok(done) if done.committed || done.left.is_empty() => {}
                             _ => pending.push("start_journal".to_owned()),
                         }
@@ -1004,9 +1537,11 @@ pub fn cleanup_tombstoned_request(
     }
 
     // Final best-effort rmdir of empty start scope after journal rollback.
-    if let Some(root) = open_root_for_scope(state.as_deref(), req.scope_root.as_deref())
-        && let Ok(Some(leaf)) = root.open_start_scope(&req.request_id)
-        && !leaf.populated().unwrap_or(true)
+    if let Some(ref sr) = req.scope_root
+        && let Ok(Some(root)) = open_root_for_scope_checked(state.as_deref(), Some(sr))
+        && let Ok(Some(leaf)) =
+            root.open_start_scope_with_prefix(&req.request_id, use_legacy_start_scope_prefix())
+        && leaf.populated().ok() == Some(false)
     {
         let _ = leaf.remove();
     }
@@ -1014,8 +1549,101 @@ pub fn cleanup_tombstoned_request(
     pending
 }
 
-/// Best-effort out-of-scope tombstoned-request sweep for the current git repo.
+// --- Detached request-cleanup guard handoff (§6.6, #83 #5, #85 #7) --------------------------
+
+fn request_guard_path(common: &Path, req_id: &str) -> PathBuf {
+    common
+        .join("agent-flow")
+        .join("starts")
+        .join(format!("{req_id}.guard.json"))
+}
+
+/// True if the current process is the recorded detached request-cleanup guard for `req_id`.
+pub fn is_self_request_guard(common: &Path, req_id: &str) -> bool {
+    let Ok(bytes) = fs::read(request_guard_path(common, req_id)) else {
+        return false;
+    };
+    let Ok(owner) = serde_json::from_slice::<LockOwner>(&bytes) else {
+        return false;
+    };
+    owner.pid == std::process::id()
+}
+
+/// Remove the guard record for `req_id` once cleanup has converged.
+pub fn clear_request_guard(common: &Path, req_id: &str) {
+    let _ = fs::remove_file(request_guard_path(common, req_id));
+}
+
+/// Whether a valid (alive, non-stopped, age < 150s) request cleanup guard is already running.
+pub fn request_guard_is_valid(common: &Path, req_id: &str) -> bool {
+    let Ok(bytes) = fs::read(request_guard_path(common, req_id)) else {
+        return false;
+    };
+    let Ok(owner) = serde_json::from_slice::<LockOwner>(&bytes) else {
+        return false;
+    };
+    if !owner_is_alive(&owner) {
+        return false;
+    }
+    if !crate::seams::disabled("guard_validity") {
+        if pid_is_stopped(owner.pid) {
+            return false;
+        }
+        let age = boottime_ns().saturating_sub(owner.since_boottime_ns);
+        if owner.since_boottime_ns > 0 && age >= GUARD_MAX_AGE_NS {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detach a single background cleanup guard (`af abort --request <req_id> --budget 120`)
+/// when a 2s sweep or budgeted abort leaves a tombstoned request unconverged (CONTRACTS.md §6.6).
+pub fn detach_request_guard(leader: &Path, common: &Path, req_id: &str) -> bool {
+    if crate::seams::disabled("guard") || crate::seams::disabled("sweep_handover") {
+        return false;
+    }
+    if is_self_request_guard(common, req_id) || request_guard_is_valid(common, req_id) {
+        return request_guard_is_valid(common, req_id);
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let starts_dir = common.join("agent-flow").join("starts");
+    let _ = fs::create_dir_all(&starts_dir);
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["abort", "--request", req_id, "--budget", "120"])
+        .current_dir(leader);
+    let Ok(child) = af_sandbox::spawn_detached(&mut cmd) else {
+        return false;
+    };
+    let pid = child.id();
+    let owner = LockOwner {
+        pid,
+        start_time: af_sandbox::supervise::start_time_of(pid).unwrap_or(0),
+        verb: "request-guard".to_owned(),
+        since_boottime_ns: boottime_ns(),
+        boot_id: current_boot_id(),
+    };
+    if let Ok(dir_fd) = rustix::fs::open(
+        &starts_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        let _ = write_owner_atomic_in_dir(&dir_fd, &format!("{req_id}.guard.json"), &owner);
+    }
+    true
+}
+
+// --- Out-of-scope tombstoned-request sweep (§6.6) -------------------------------------------
+
+/// Best-effort out-of-scope tombstoned-request sweep for the current git repo (2s cap).
 pub fn sweep_current_repo() {
+    sweep_current_repo_capped(Duration::from_secs(2));
+}
+
+/// Best-effort out-of-scope tombstoned-request sweep capped at `max_budget`.
+pub fn sweep_current_repo_capped(max_budget: Duration) {
     let Ok(cwd) = std::env::current_dir() else {
         return;
     };
@@ -1025,48 +1653,111 @@ pub fn sweep_current_repo() {
     let Some(leader) = af_install::target::leader_of(&common) else {
         return;
     };
-    sweep_tombstoned_requests(&leader, &common);
+    sweep_tombstoned_requests(&leader, &common, max_budget, None);
 }
 
 /// Out-of-scope tombstoned-request sweep called by lock-acquiring verbs (CONTRACTS.md §6.6).
-pub fn sweep_tombstoned_requests(leader: &Path, common: &Path) {
+///
+/// - Holds a short `control.lock` snapshot (`HolderKillPolicy::Never`, #83 #5).
+/// - NEVER kills lock holders (`HolderKillPolicy::Never`, #83 #3, #85 #2).
+/// - Removes empty post-genesis `start-*` scopes (§4.6, #83 #5).
+/// - Hands off any unconverged tombstoned request to a detached guard (§6.6, #83 #5).
+pub fn sweep_tombstoned_requests(
+    leader: &Path,
+    common: &Path,
+    max_budget: Duration,
+    exclude_request: Option<&str>,
+) {
     if crate::seams::disabled("sweep") || crate::seams::disabled("sweep_requests") {
+        return;
+    }
+    if max_budget.is_zero() {
         return;
     }
     let state =
         af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
-    if !crate::seams::disabled("inleaf_no_sweep") && self_in_scope(state.as_deref(), None) {
+    if !crate::seams::disabled("inleaf_no_sweep")
+        && self_in_scope(Some(common), state.as_deref(), None)
+    {
         return;
     }
-    let Ok(Some(ctl_state)) = read(common) else {
+    let sweep_deadline = Instant::now() + max_budget.min(Duration::from_secs(2));
+    // Short `control.lock` snapshot (#83 #5); skip if control.jsonl doesn't exist yet.
+    if fs::symlink_metadata(runtime_dir_path(common).join(CONTROL_LEDGER)).is_err() {
+        return;
+    }
+    let snap_deadline = sweep_deadline.min(Instant::now() + Duration::from_millis(500));
+    let Ok(ctl_lock) = TimedLock::acquire_until(
+        &control_lock_path(common),
+        "sweep",
+        snap_deadline,
+        HolderKillPolicy::Never,
+    ) else {
         return;
     };
-    let sweep_deadline = Instant::now() + Duration::from_secs(2);
+    let Ok(Some(ctl_state)) = read(common) else {
+        drop(ctl_lock);
+        return;
+    };
+    drop(ctl_lock);
+
+    let legacy = use_legacy_start_scope_prefix();
     for req_id in &ctl_state.request_order {
         if Instant::now() >= sweep_deadline {
             break;
         }
-        if !ctl_state.cancelled_by_id.contains_key(req_id) {
+        if exclude_request == Some(req_id.as_str()) {
             continue;
         }
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
             continue;
         };
         if ledger_exists(common, &req.run) {
+            // Post-genesis empty start scope cleanup (§4.6, #83 #5): remove only if empty.
+            if let Some(ref sr) = req.scope_root
+                && let Ok(Some(root)) = open_root_for_scope_checked(state.as_deref(), Some(sr))
+                && let Ok(Some(leaf)) = root.open_start_scope_with_prefix(req_id, legacy)
+                && leaf.populated().ok() == Some(false)
+            {
+                let _ = leaf.remove();
+            }
+            continue;
+        }
+        if !ctl_state.cancelled_by_id.contains_key(req_id) {
             continue;
         }
         let has_journal = crate::journal::exists(common, &req.run);
-        let has_scope = open_root_for_scope(state.as_deref(), req.scope_root.as_deref())
-            .and_then(|r| r.open_start_scope(req_id).ok().flatten())
-            .is_some();
-        if !has_journal && !has_scope {
+        let has_scope_or_err = if let Some(ref sr) = req.scope_root {
+            match open_root_for_scope_checked(state.as_deref(), Some(sr)) {
+                Ok(Some(r)) => match r.open_start_scope_with_prefix(req_id, legacy) {
+                    Ok(Some(_)) | Err(_) => true,
+                    Ok(None) => false,
+                },
+                Ok(None) => false,
+                Err(_) => true,
+            }
+        } else {
+            false
+        };
+        if !has_journal && !has_scope_or_err {
             continue;
         }
-        let _ = cleanup_tombstoned_request(leader, common, req, sweep_deadline, true);
+        let pending = cleanup_tombstoned_request(
+            leader,
+            common,
+            req,
+            sweep_deadline,
+            HolderKillPolicy::Never,
+        );
+        if pending.is_empty() {
+            clear_request_guard(common, req_id);
+        } else {
+            let _ = detach_request_guard(leader, common, req_id);
+        }
     }
 }
 
-/// Pending cleanup entries for tombstoned requests (read-only, for `af doctor` & `af status --board`).
+/// Pending cleanup entries for tombstoned requests (read-only, fail-closed on scope errors).
 pub fn pending_for_request(common: &Path, req: &StartRequested, cancelled: bool) -> Vec<String> {
     let mut pending = Vec::new();
     if !cancelled || ledger_exists(common, &req.run) {
@@ -1074,11 +1765,22 @@ pub fn pending_for_request(common: &Path, req: &StartRequested, cancelled: bool)
     }
     let state =
         af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
-    if let Some(root) = open_root_for_scope(state.as_deref(), req.scope_root.as_deref())
-        && let Ok(Some(leaf)) = root.open_start_scope(&req.request_id)
-        && leaf.populated().unwrap_or(false)
-    {
-        pending.push("start_scope".to_owned());
+    if let Some(ref sr) = req.scope_root {
+        match open_root_for_scope_checked(state.as_deref(), Some(sr)) {
+            Ok(Some(root)) => match root
+                .open_start_scope_with_prefix(&req.request_id, use_legacy_start_scope_prefix())
+            {
+                Ok(Some(leaf)) => {
+                    if !matches!(leaf.populated(), Ok(false)) {
+                        pending.push("start_scope".to_owned());
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => pending.push("start_scope".to_owned()),
+            },
+            Ok(None) => {}
+            Err(_) => pending.push("start_scope".to_owned()),
+        }
     }
     if crate::journal::exists(common, &req.run) {
         pending.push("start_journal".to_owned());
@@ -1086,9 +1788,11 @@ pub fn pending_for_request(common: &Path, req: &StartRequested, cancelled: bool)
     pending
 }
 
-pub fn pending_request_cleanups(common: &Path) -> Vec<Value> {
-    let Ok(Some(ctl_state)) = read(common) else {
-        return Vec::new();
+/// Read-only list of pending request cleanups for `af doctor`.
+/// Propagates `ControlError` so `af doctor` reports a corrupt control ledger (#83 #13).
+pub fn pending_request_cleanups(common: &Path) -> Result<Vec<Value>, ControlError> {
+    let Some(ctl_state) = read(common)? else {
+        return Ok(Vec::new());
     };
     let mut out = Vec::new();
     for req_id in &ctl_state.request_order {
@@ -1098,19 +1802,25 @@ pub fn pending_request_cleanups(common: &Path) -> Vec<Value> {
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
         let pending = pending_for_request(common, req, cancelled);
         if !pending.is_empty() {
+            let mut recovery = Vec::new();
+            if request_guard_is_valid(common, req_id) {
+                recovery.push("guard");
+            }
             out.push(json!({
                 "request_id": req.request_id,
                 "run": req.run,
                 "pending": pending,
-                "recovery": [],
+                "recovery": recovery,
             }));
         }
     }
-    out
+    Ok(out)
 }
 
-/// Minimal read-only `af status --board` (CONTRACTS.md §3.7) supporting K7 verification
-/// (expanded with full card state, leaves, self/scope details in K20).
+/// Minimal read-only `af status --board` stub required by K7's acceptance suite
+/// (`test_control_ledger_chain`, `test_cancel_kills_stopped_starter_and_descendants`,
+/// `test_second_start_same_origin_while_run_live`, `test_old_ledger_still_reads`).
+/// Full board/card/PR/scope projection belongs to K20 (`board.rs`).
 pub fn status_board_cmd(opts: &crate::lifecycle::StatusOpts) -> Result<(String, u8), (String, u8)> {
     let cwd = crate::cwd()?;
     let common = af_git::common_dir(&cwd)
@@ -1120,55 +1830,30 @@ pub fn status_board_cmd(opts: &crate::lifecycle::StatusOpts) -> Result<(String, 
         Err(e) => return Err((format!("status --board: {e}"), 1)),
     };
 
-    let filter_run = opts.select.run.as_deref();
     let mut runs = Vec::new();
-    let mut seen_runs = BTreeSet::new();
     let runs_dir = common.join("agent-flow").join("runs");
     if let Ok(entries) = fs::read_dir(&runs_dir) {
         let mut names: Vec<String> = entries
             .flatten()
-            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter_map(|e| e.file_name().into_string().ok())
             .collect();
         names.sort();
         for run in names {
-            if let Some(want) = filter_run
-                && run != want
+            if let Some(ref only) = opts.select.run
+                && only != &run
             {
                 continue;
             }
             if !ledger_exists(&common, &run) {
                 continue;
             }
-            seen_runs.insert(run.clone());
             let desired = run_desired(&common, &run);
-            let run_dir = runs_dir.join(&run);
-            let intent_pending = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok()
-                && desired != "done"
-                && fs::symlink_metadata(run_dir.join("aborted.json")).is_err()
-                && !matches!(
-                    fs::read(run_dir.join("ledger.jsonl"))
-                        .ok()
-                        .map(|b| af_core::read(&b, &run)
-                            .ledger
-                            .records
-                            .iter()
-                            .any(|r| matches!(r.payload, Payload::RunAborted(_)))),
-                    Some(true)
-                );
             let (origin, request_id) = run_created_meta(&common, &run);
-            let card_state = match desired {
-                "aborted" => "CANCELLED",
-                "done" => "READY_TO_MERGE",
-                _ => "IDLE",
-            };
             runs.push(json!({
                 "run": run,
                 "desired": desired,
-                "intent_pending": intent_pending,
                 "origin": origin,
                 "request_id": request_id,
-                "cleanup": {"pending": [], "recovery": []},
-                "card_state": card_state,
             }));
         }
     }
@@ -1183,18 +1868,20 @@ pub fn status_board_cmd(opts: &crate::lifecycle::StatusOpts) -> Result<(String, 
         }
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
         let pending = pending_for_request(&common, req, cancelled);
+        let mut recovery = Vec::new();
+        if !pending.is_empty() && request_guard_is_valid(&common, req_id) {
+            recovery.push("guard");
+        }
         requests.push(json!({
             "request_id": req.request_id,
             "origin": req.origin,
             "run": req.run,
-            "title": req.title,
-            "provider": req.provider,
             "state": if cancelled { "cancelled" } else { "queued" },
-            "cleanup": {"pending": pending, "recovery": []},
+            "cleanup": {"pending": pending, "recovery": recovery},
         }));
     }
 
-    // Build per-origin `cards[]` deduplicated by latest request/run per origin.
+    // Minimal per-origin deduplication for K7's single-card invariant.
     let mut cards_by_origin: BTreeMap<String, Value> = BTreeMap::new();
     for req_id in &ctl_state.request_order {
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
@@ -1204,50 +1891,22 @@ pub fn status_board_cmd(opts: &crate::lifecycle::StatusOpts) -> Result<(String, 
             continue;
         }
         let has_genesis = ledger_exists(&common, &req.run);
-        let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let card_state = if cancelled && !has_genesis {
-            "CANCELLED"
-        } else if !has_genesis {
-            "QUEUED"
-        } else {
-            match run_desired(&common, &req.run) {
-                "aborted" => "CANCELLED",
-                "done" => "READY_TO_MERGE",
-                _ => "IDLE",
-            }
-        };
         cards_by_origin.insert(
             req.origin.clone(),
             json!({
                 "origin": req.origin,
                 "request_id": req.request_id,
                 "run": if has_genesis { Some(&req.run) } else { None },
-                "card_state": card_state,
             }),
         );
     }
     let cards: Vec<Value> = cards_by_origin.into_values().collect();
-    let prs: Vec<Value> = ctl_state
-        .prs_by_run
-        .values()
-        .map(|p| json!({"run": p.run, "sha": p.sha, "url": p.url, "number": p.number, "merged": false}))
-        .collect();
-
-    let state_dir =
-        af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
-    let scope_val = state_dir
-        .as_deref()
-        .and_then(|s| af_sandbox::cgroup::read_scope_json(s).ok().flatten())
-        .map(|cfg| json!({"grade": cfg.grade, "root": cfg.root}))
-        .unwrap_or_else(|| json!({"grade": "none", "root": null}));
 
     let body = json!({
         "schema": "af-board/1",
         "runs": runs,
         "requests": requests,
         "cards": cards,
-        "prs": prs,
-        "scope": scope_val,
     });
     Ok((crate::line(&body), 0))
 }
@@ -1260,6 +1919,7 @@ mod tests {
     fn origin_and_uuid_validation() {
         assert!(valid_origin("card:demo-1_a"));
         assert!(valid_origin("issue:150"));
+        assert!(!valid_origin(""));
         assert!(!valid_origin("CARD:demo"));
         assert!(!valid_origin("card:"));
         assert!(!valid_origin("card:bad space"));
@@ -1267,12 +1927,19 @@ mod tests {
         assert!(!valid_origin(&format!("card:{}", "a".repeat(65))));
 
         assert!(valid_uuid("0196f3a0-1111-7222-8333-444444444444"));
+        assert!(!valid_uuid("0196f3a0-111"));
         assert!(!valid_uuid("not-a-uuid"));
         assert!(!valid_uuid("../escape"));
     }
 
     #[test]
-    fn control_ledger_append_and_detects_tampering() {
+    fn deadline_from_secs_handles_u64_max_without_panic() {
+        let d = deadline_from_secs(u64::MAX);
+        assert!(d > Instant::now());
+    }
+
+    #[test]
+    fn control_ledger_append_and_strict_validation() {
         let dir = std::env::temp_dir().join(format!("af-ctl-unit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let common = dir.join(".git");
@@ -1282,7 +1949,7 @@ mod tests {
             &control_lock_path(&common),
             "test",
             Duration::from_secs(5),
-            None,
+            HolderKillPolicy::Never,
         )
         .unwrap();
         let st1 = append_under_lock(
@@ -1302,6 +1969,33 @@ mod tests {
         assert_eq!(st1.records[1].kind, "start.requested");
         assert_eq!(st1.records[1].prev_hash, st1.records[0].hash);
 
+        // Duplicate request_id must be rejected.
+        assert!(matches!(
+            append_under_lock(
+                &common,
+                &lock,
+                "start.requested",
+                json!({
+                    "request_id": "0196f3a0-1111-7222-8333-444444444444",
+                    "origin": "card:u1",
+                    "run": "0196f3a0-3333-7333-8444-555555555555",
+                    "by": "human"
+                }),
+            ),
+            Err(ControlError::Corrupt(_))
+        ));
+
+        // Duplicate control.created must be rejected.
+        assert!(matches!(
+            append_under_lock(
+                &common,
+                &lock,
+                "control.created",
+                json!({"schema": 1, "scope": "repo"}),
+            ),
+            Err(ControlError::Corrupt(_))
+        ));
+
         let st2 = append_under_lock(
             &common,
             &lock,
@@ -1314,14 +2008,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(st2.records.len(), 3);
+        sync_control_ledger(&common, &lock).unwrap();
         drop(lock);
         assert!(!owner_path_for(&control_lock_path(&common)).exists());
 
-        // Tamper one byte in line 2 -> read() must report Corrupt.
+        // Missing trailing newline must be rejected.
         let p = control_path(&common);
-        let tampered = fs::read_to_string(&p)
-            .unwrap()
-            .replace("card:u1", "card:u2");
+        let raw = fs::read_to_string(&p).unwrap();
+        fs::write(&p, raw.trim_end_matches('\n')).unwrap();
+        assert!(matches!(read(&common), Err(ControlError::Corrupt(_))));
+
+        // Tamper one byte in line 2 -> read() must report Corrupt.
+        let tampered = raw.replace("card:u1", "card:u2");
         fs::write(&p, tampered).unwrap();
         assert!(matches!(read(&common), Err(ControlError::Corrupt(_))));
 

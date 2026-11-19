@@ -4562,14 +4562,17 @@ fn seam_fault(point: &str) -> R<()> {
     })
 }
 
-/// Step 0 (CONTRACTS.md §3.4): validate ALL text & request arguments BEFORE touching control.jsonl.
+/// Step 0 (CONTRACTS.md §3.4): validate ALL text, request, route, model, spec, and policy
+/// arguments BEFORE sweep and BEFORE touching `control.jsonl` (#83 #10, #85 #3, Design Change #62).
 fn validate_step0(opts: &Options, ctx: &Ctx) -> R<()> {
     if let Some(req_id) = &opts.request_id
         && !crate::control::valid_uuid(req_id)
     {
         return Err(refuse(
             "invalid_request_id",
-            format!("--request-id {req_id:?} is not a valid UUID — nothing was recorded"),
+            format!(
+                "--request-id {req_id:?} is not a valid RFC 9562 36-char UUID — nothing was recorded"
+            ),
         ));
     }
     if let Some(origin) = &opts.origin
@@ -4590,65 +4593,118 @@ fn validate_step0(opts: &Options, ctx: &Ctx) -> R<()> {
             format!("--provider {provider:?} must be `claude` or `codex` — nothing was recorded"),
         ));
     }
-    let text_fields: [(&str, Option<&str>); 8] = [
-        ("--title", opts.title.as_deref()),
-        ("--reason", opts.reason.as_deref()),
-        ("--origin", opts.origin.as_deref()),
-        ("--flow", opts.flow.as_deref()),
-        ("--composition", opts.composition.as_deref()),
-        ("--profile", opts.profile.as_deref()),
-        ("--spec", opts.spec.as_deref()),
-        ("--route", opts.route.as_deref()),
-    ];
-    for (flag, val) in text_fields {
-        if let Some(text) = val
-            && af_core::secret::secret_shaped(text).is_some()
-        {
-            return Err(refuse(
-                "secret_shaped",
-                format!("{flag} is secret-shaped — nothing was recorded"),
-            ));
-        }
+    if let Some(title) = &opts.title
+        && af_core::secret::secret_shaped(title).is_some()
+    {
+        return Err(refuse(
+            "secret_shaped",
+            "--title is secret-shaped — nothing was recorded",
+        ));
     }
-    for model in &opts.models {
-        if af_core::secret::secret_shaped(model).is_some() {
-            return Err(refuse(
-                "secret_shaped",
-                "--model is secret-shaped — nothing was recorded",
-            ));
+    // For K7 request/origin starts (which touch control.jsonl), run ALL Step 0 secret and
+    // static plan validations BEFORE sweep and BEFORE writing control.jsonl. Legacy starts
+    // without --request-id/--origin keep baseline `plan()` refusal ordering (e.g. team pin
+    // before seal_all secret check in `tests/test_auto_assemble.py`).
+    if opts.request_id.is_some() || opts.origin.is_some() {
+        let text_fields: [(&str, Option<&str>); 7] = [
+            ("--reason", opts.reason.as_deref()),
+            ("--origin", opts.origin.as_deref()),
+            ("--flow", opts.flow.as_deref()),
+            ("--composition", opts.composition.as_deref()),
+            ("--profile", opts.profile.as_deref()),
+            ("--spec", opts.spec.as_deref()),
+            ("--route", opts.route.as_deref()),
+        ];
+        for (flag, val) in text_fields {
+            if let Some(text) = val
+                && af_core::secret::secret_shaped(text).is_some()
+            {
+                return Err(refuse(
+                    "secret_shaped",
+                    format!("{flag} is secret-shaped — nothing was recorded"),
+                ));
+            }
         }
-    }
-    // Validate flow/composition exists before writing control.jsonl.
-    if let Some(comp) = &opts.composition {
-        let kit = kit_compositions();
-        let (id, version) = match comp.split_once('@') {
-            Some((id, v)) => (id, Some(v)),
-            None => (comp.as_str(), None),
+        for model in &opts.models {
+            if af_core::secret::secret_shaped(model).is_some() {
+                return Err(refuse(
+                    "secret_shaped",
+                    "--model is secret-shaped — nothing was recorded",
+                ));
+            }
+        }
+        let decls = declarations(ctx).map_err(decl_refusal)?;
+        let route = match (&opts.route, &opts.flow, &opts.reason) {
+            (Some(path), _, _) => Some(read_route(ctx, path)?),
+            (None, Some(flow), Some(reason)) => Some(flow_route(flow, reason)?),
+            _ => None,
         };
-        let valid_opt_in = OPT_IN
-            .iter()
-            .any(|(i, v)| *i == id && version.is_none_or(|w| w.parse::<u64>().ok() == Some(*v)));
-        let valid_kit = kit.get(id).is_some_and(|versions| {
-            version.is_none_or(|w| {
-                w.parse::<u64>()
-                    .ok()
-                    .is_some_and(|vn| versions.contains(&vn))
-            })
-        });
-        if !valid_opt_in && !valid_kit {
+        if let Some(route) = &route
+            && opts.composition.is_none()
+        {
+            return Err(route_refusal(crate::routing::without_composition(route)));
+        }
+        let comp = composition(opts, &decls)?;
+        if route.is_none()
+            && let Some(pin) = decls.team.as_ref().and_then(|t| t.json.get("composition"))
+        {
+            let resolved = format!("{}@{}", comp.id, comp.version);
+            let pinned = crate::routing::pin_label(pin);
+            if pinned != resolved {
+                let hint = if pin.get("id").is_some() {
+                    format!(" (start without --composition, or with --composition {pinned})")
+                } else {
+                    " (af start does not run a path-pinned team graph yet: change or remove `composition` in                      .agent-flow/team.yaml to start a kit graph)"
+                        .to_owned()
+                };
+                let mut r = refuse(
+                    "composition_conflicts_team_pin",
+                    format!(
+                        "the team pins {pinned} (.agent-flow/team.yaml composition) and the team pin wins;                          --composition asked for {resolved}{hint} — nothing was written"
+                    ),
+                );
+                let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+                r.extra
+                    .insert("team_pin".into(), crate::routing::team_pin_value(pin, &ids));
+                return Err(r);
+            }
+        }
+        if opt_in(&comp.id, comp.version) && !opts.managed {
             return Err(refuse(
-                "unknown_composition",
-                format!("unknown composition {comp:?} — nothing was recorded"),
+                "managed_required",
+                format!(
+                    "{}@{} runs its branches as managed workers only: start it with --managed — nothing was written",
+                    comp.id, comp.version
+                ),
             ));
         }
-    }
-    // Check spec file for secret_shaped lines before writing control.jsonl.
-    if let Some(spec_arg) = &opts.spec {
-        let path = ctx.cwd.join(spec_arg);
-        if let Ok(bytes) = fs::read(&path)
-            && let Ok(text) = std::str::from_utf8(&bytes)
-            && let Ok(doc) = parse_spec_doc(text)
-        {
+        if let Some(route) = &route {
+            let team_pin = decls.team.as_ref().and_then(|t| t.json.get("composition"));
+            let ids = crate::routing::table_ids().map_err(|e| fail("internal", e))?;
+            crate::routing::bind(
+                route,
+                opts.composition.as_deref(),
+                &format!("{}@{}", comp.id, comp.version),
+                team_pin,
+                &ids,
+            )
+            .map_err(|r| {
+                let mut refusal = route_refusal(r);
+                pin_guidance(&mut refusal, opts);
+                refusal
+            })?;
+            crate::routing::check_supersedes(route, &crate::runsel::all(&ctx.leader, &ctx.common))
+                .map_err(route_refusal)?;
+        }
+        let _ = providers(opts)?;
+        if let Some(spec_arg) = &opts.spec {
+            let path = ctx.cwd.join(spec_arg);
+            let bytes = fs::read(&path)
+                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
+            let text = String::from_utf8(bytes)
+                .map_err(|_| refuse("spec_invalid", format!("{}: not UTF-8", path.display())))?;
+            let doc = parse_spec_doc(&text)
+                .map_err(|e| refuse("spec_invalid", format!("{}: {e}", path.display())))?;
             for (i, item) in doc.items.iter().enumerate() {
                 if af_core::secret::secret_shaped(item["requirement"].as_str().unwrap_or(""))
                     .is_some()
@@ -4656,12 +4712,48 @@ fn validate_step0(opts: &Options, ctx: &Ctx) -> R<()> {
                     return Err(refuse(
                         "secret_shaped",
                         format!(
-                            "spec.baselined.payload.items[{i}].requirement is secret-shaped — nothing was recorded"
+                            "spec.baselined.payload.items[{i}].requirement is secret-shaped; remove                              the credential from the SPEC and start again — nothing was recorded"
+                        ),
+                    ));
+                }
+            }
+            let trace = doc
+                .assumptions
+                .iter()
+                .enumerate()
+                .flat_map(|(i, a)| {
+                    [
+                        (
+                            format!("assumptions[{i}].text"),
+                            a["text"].as_str().unwrap_or(""),
+                        ),
+                        (
+                            format!("assumptions[{i}].source"),
+                            a["source"].as_str().unwrap_or(""),
+                        ),
+                    ]
+                })
+                .chain(
+                    doc.decision_sources
+                        .iter()
+                        .enumerate()
+                        .map(|(i, d)| (format!("decision_sources[{i}]"), d.as_str())),
+                );
+            for (field, text) in trace {
+                if af_core::secret::secret_shaped(text).is_some() {
+                    return Err(refuse(
+                        "secret_shaped",
+                        format!(
+                            "spec.baselined.payload.{field} is secret-shaped; remove the credential                              from the SPEC and start again — nothing was recorded"
                         ),
                     ));
                 }
             }
         }
+        let policy_val = policy_pinned(&decls)?;
+        let mut limits: af_core::policy::Limits = serde_json::from_value(policy_val)
+            .map_err(|e| fail("internal", format!("policy.pinned does not parse: {e}")))?;
+        let _ = pin_controller_budget(opts, &mut limits)?;
     }
     Ok(())
 }
@@ -4675,12 +4767,12 @@ enum PreparedRequest {
 }
 
 /// Steps 1-5 and 5a (CONTRACTS.md §3.4, §4.6).
-fn prepare_request(opts: &Options, ctx: &Ctx) -> R<PreparedRequest> {
+fn prepare_request(opts: &mut Options, ctx: &Ctx) -> R<PreparedRequest> {
     let state = state_root()?;
-    let template_scope_root = af_sandbox::cgroup::Root::from_template(&state)
-        .ok()
-        .flatten()
-        .map(|r| r.path().to_string_lossy().into_owned());
+    let template_scope_root = match af_sandbox::cgroup::Root::from_template(&state) {
+        Ok(opt) => opt.map(|r| r.path().to_string_lossy().into_owned()),
+        Err(e) => return Err(fail("io", format!("scope.json: {e}"))),
+    };
 
     if opts.request_id.is_none() && opts.origin.is_none() {
         return Ok(PreparedRequest::Proceed {
@@ -4689,11 +4781,17 @@ fn prepare_request(opts: &Options, ctx: &Ctx) -> R<PreparedRequest> {
         });
     }
 
+    let in_scope = crate::control::self_in_scope(Some(&ctx.common), Some(&state), None);
+    let ctl_policy = if in_scope {
+        crate::control::HolderKillPolicy::Never
+    } else {
+        crate::control::HolderKillPolicy::AfterOwnerAge
+    };
     let ctl_lock = crate::control::TimedLock::acquire(
         &crate::control::control_lock_path(&ctx.common),
         "start",
         std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
-        None,
+        ctl_policy,
     )
     .map_err(|e| match e {
         crate::control::LockError::Busy(m) => Refusal {
@@ -4725,11 +4823,24 @@ fn prepare_request(opts: &Options, ctx: &Ctx) -> R<PreparedRequest> {
         .as_deref()
         .and_then(|id| ctl_state.request(id))
         .cloned();
-    if let Some(ref req) = existing
-        && crate::control::ledger_exists(&ctx.common, &req.run)
-    {
-        drop(ctl_lock);
-        return Ok(PreparedRequest::AlreadyCommitted(req.run.clone()));
+    if let Some(ref req) = existing {
+        if crate::control::ledger_exists(&ctx.common, &req.run) {
+            drop(ctl_lock);
+            return Ok(PreparedRequest::AlreadyCommitted(req.run.clone()));
+        }
+        // Preserve recorded origin on retry; reject explicit mismatch (#83 #11, #85 #9).
+        if let Some(ref caller_origin) = opts.origin
+            && caller_origin != &req.origin
+        {
+            return Err(refuse(
+                "conflict_state",
+                format!(
+                    "retry of request {} specified --origin {caller_origin:?}, expected {:?}",
+                    req.request_id, req.origin
+                ),
+            ));
+        }
+        opts.origin = (!req.origin.is_empty()).then(|| req.origin.clone());
     }
 
     // Step 4: origin conflict check (single pending request / single non-terminal run per origin).
@@ -4781,8 +4892,9 @@ fn prepare_request(opts: &Options, ctx: &Ctx) -> R<PreparedRequest> {
     };
 
     // Step 5: allocate or reuse run_id, append `start.requested`, release control.lock, flush requested line.
+    // On retry, preserve the originally recorded `scope_root` exactly (never adopt a new root, #83 #11).
     let (run_id, scope_root, origin_str) = match existing {
-        Some(req) => (req.run, req.scope_root.or(template_scope_root), req.origin),
+        Some(req) => (req.run, req.scope_root, req.origin),
         None => {
             let run = uuidv7().map_err(|e| fail("io", format!("random: {e}")))?;
             let origin_str = opts.origin.clone().unwrap_or_default();
@@ -4820,16 +4932,22 @@ fn prepare_request(opts: &Options, ctx: &Ctx) -> R<PreparedRequest> {
     }
     seam_fault("start.requested")?;
 
-    // Step 5a: join start scope `start-<req[..12]>` (CONTRACTS.md §4.6).
+    // Step 5a: join start scope `start-<request_id>` (CONTRACTS.md §4.6, Design Change #62).
+    // Fail closed if root validation, orphan kill, or `populated == 0` proof fails (#83 #1).
     if !crate::seams::disabled("start_scope")
         && let Some(ref sr) = scope_root
-        && !crate::control::self_in_scope(Some(&state), Some(sr))
-        && let Some(root) = crate::control::open_root_for_scope(Some(&state), Some(sr))
+        && !crate::control::self_in_scope(Some(&ctx.common), Some(&state), Some(sr))
     {
+        let root = crate::control::open_root_for_scope_checked(Some(&state), Some(sr))
+            .map_err(|e| fail("io", format!("start scope root: {e}")))?
+            .ok_or_else(|| fail("io", format!("start scope root {sr:?} unavailable")))?;
         let start_leaf = root
-            .start_scope(req_id)
+            .start_scope_with_prefix(req_id, crate::control::use_legacy_start_scope_prefix())
             .map_err(|e| fail("io", format!("start scope: {e}")))?;
-        if start_leaf.populated().unwrap_or(false) {
+        let populated = start_leaf
+            .populated()
+            .map_err(|e| fail("io", format!("start scope populated: {e}")))?;
+        if populated {
             if crate::control::start_scope_has_live_starter(&ctx.common, &start_leaf) {
                 return Err(Refusal {
                     rc: 3,
@@ -4840,7 +4958,20 @@ fn prepare_request(opts: &Options, ctx: &Ctx) -> R<PreparedRequest> {
                     extra: Map::new(),
                 });
             }
-            let _ = start_leaf.kill(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            let emptied = start_leaf
+                .kill(std::time::Instant::now() + std::time::Duration::from_secs(5))
+                .map_err(|e| fail("io", format!("start scope orphan kill: {e}")))?;
+            let still_populated = start_leaf
+                .populated()
+                .map_err(|e| fail("io", format!("start scope populated after kill: {e}")))?;
+            if !emptied || still_populated {
+                return Err(fail(
+                    "io",
+                    format!(
+                        "failed to prove start scope for request {req_id} empty before joining"
+                    ),
+                ));
+            }
         }
         start_leaf
             .join_self()
@@ -4856,7 +4987,8 @@ fn prepare_request(opts: &Options, ctx: &Ctx) -> R<PreparedRequest> {
     })
 }
 
-/// Build the idempotent rc 0 start report from an already-committed run ledger.
+/// Build the idempotent rc 0 start report from an already-committed run ledger
+/// (CONTRACTS.md §3.4 step 3: always returns exit 0 with the committed run, #83 #12).
 fn existing_run_report(ctx: &Ctx, run: &str) -> R<(String, u8)> {
     let ledger_path = ctx
         .common
@@ -4892,47 +5024,7 @@ fn existing_run_report(ctx: &Ctx, run: &str) -> R<(String, u8)> {
     let status = project::status_json(run, &ws_name, &read.ledger.records, &decision, None);
     let mut out = crate::line(&report);
     out.push_str(&project::v1_lines(&status));
-    Ok((out, crate::exit_code(&decision)))
-}
-
-/// Write `<run_dir>/scope.json` when a template `<state>/scope.json` exists (CONTRACTS.md §4.2).
-fn write_run_scope_json(
-    common: &Path,
-    run: &str,
-    state: &Path,
-    scope_root: Option<&str>,
-) -> io::Result<()> {
-    let root_path = match scope_root {
-        Some(r) => r.to_owned(),
-        None => match af_sandbox::cgroup::read_scope_json(state)? {
-            Some(cfg) => cfg.root.to_string_lossy().into_owned(),
-            None => return Ok(()),
-        },
-    };
-    let run_dir = common.join("agent-flow").join("runs").join(run);
-    let body = json!({
-        "schema": 1,
-        "root": root_path,
-        "grade": "A",
-        "state_root": state.to_string_lossy(),
-    });
-    let bytes = serde_json::to_vec(&body).expect("serialises");
-    let tmp = run_dir.join(format!(".scope.json.tmp-{}", std::process::id()));
-    let write_res = (|| -> io::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&tmp, run_dir.join("scope.json"))?;
-        Ok(())
-    })();
-    if write_res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    write_res
+    Ok((out, 0))
 }
 
 /// The write phase: under the creation lock (caller-held), interrupted starts are undone,
@@ -4981,10 +5073,19 @@ fn write_with_lock(
             if fault("fail_before_claim_slow") {
                 std::thread::sleep(std::time::Duration::from_millis(1500));
             }
+            // For K7 request/origin starts, once genesis is published under control.lock
+            // (Step 7), never delete/un-commit genesis on a subsequent claim failure (#83 #12).
+            let undo_mode = if (plan.request_id.is_some() || plan.origin.is_some())
+                && crate::control::ledger_exists(&ctx.common, &plan.run)
+            {
+                journal::Mode::Abort
+            } else {
+                journal::Mode::InProcess
+            };
             // Undo exactly what the journal names while still holding the run
             // lock (§6 3차 리뷰); what this process cannot undo stays journaled
             // for `abort --run` (resume-closed).
-            let done = j.undo(&ctx.ctl, &ctx.leader, &ctx.common, journal::Mode::InProcess);
+            let done = j.undo(&ctx.ctl, &ctx.leader, &ctx.common, undo_mode);
             if done.committed || done.left.is_empty() {
                 let _ = j.finish(&ctx.common);
             } else {
@@ -5176,13 +5277,24 @@ fn write_journaled(
             .map_err(|e| io_fail("bundle copy", e))?;
     }
     // Step 7 (CONTRACTS.md §3.4): re-acquire control.lock before genesis, re-check
-    // tombstone / idempotent genesis / origin conflict, then write genesis + scope.json.
+    // tombstone / idempotent genesis / origin conflict, then write genesis.
+    // Note: run `<run_dir>/scope.json` is owned by Track A K3 (not written by K7, #85 #6).
     if plan.request_id.is_some() || plan.origin.is_some() {
+        let in_scope = crate::control::self_in_scope(
+            Some(common),
+            Some(&plan.state),
+            plan.scope_root.as_deref(),
+        );
+        let ctl_policy = if in_scope {
+            crate::control::HolderKillPolicy::Never
+        } else {
+            crate::control::HolderKillPolicy::AfterOwnerAge
+        };
         let ctl_lock = crate::control::TimedLock::acquire(
             &crate::control::control_lock_path(common),
             "start-genesis",
             std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
-            None,
+            ctl_policy,
         )
         .map_err(|e| match e {
             crate::control::LockError::Busy(m) => Refusal {
@@ -5217,14 +5329,10 @@ fn write_journaled(
             ));
         }
         seam_fault("start.final_checked")?;
-        write_run_scope_json(common, &plan.run, &plan.state, plan.scope_root.as_deref())
-            .map_err(|e| io_fail("scope.json", e))?;
         dir.write_genesis(run_lock, &genesis)
             .map_err(|e| io_fail("ledger", e))?;
         drop(ctl_lock);
     } else {
-        write_run_scope_json(common, &plan.run, &plan.state, plan.scope_root.as_deref())
-            .map_err(|e| io_fail("scope.json", e))?;
         dir.write_genesis(run_lock, &genesis)
             .map_err(|e| io_fail("ledger", e))?;
     }
@@ -5252,37 +5360,115 @@ fn write_journaled(
 }
 
 pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
-    let opts = parse(args).map_err(|e| (format!("start: {e}\n{USAGE}"), 2))?;
+    let mut opts = parse(args).map_err(|e| (format!("start: {e}\n{USAGE}"), 2))?;
+    let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
     let outcome = (|| -> R<(String, u8)> {
         let ctx = context(&opts)?;
-        // Step 0: validate all args before touching control.jsonl.
+        // Step 0: validate ALL args before sweep and before touching control.jsonl (#83 #10).
         validate_step0(&opts, &ctx)?;
+        // Out-of-scope sweep of prior tombstoned requests AFTER Step 0 validation (CONTRACTS.md §6.6).
+        crate::control::sweep_tombstoned_requests(
+            &ctx.leader,
+            &ctx.common,
+            std::time::Duration::from_secs(2),
+            opts.request_id.as_deref(),
+        );
         // Steps 1-5 & 5a: request registration, origin conflict check, start scope.
-        let (pre_run, scope_root) = match prepare_request(&opts, &ctx)? {
+        let (pre_run, scope_root) = match prepare_request(&mut opts, &ctx)? {
             PreparedRequest::AlreadyCommitted(run_id) => {
                 return existing_run_report(&ctx, &run_id);
             }
             PreparedRequest::Proceed { run_id, scope_root } => (run_id, scope_root),
         };
-        // Step 6: acquire worktree-create.lock (60s + .owner), re-check tombstone/genesis,
-        // roll back any dead starter's journal before touching worktree.
-        let create_lock = crate::control::TimedLock::acquire(
-            &journal::lock_path(&ctx.common),
-            "start",
-            std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
-            None,
-        )
-        .map_err(|e| match e {
-            crate::control::LockError::Busy(m) => Refusal {
-                rc: 3,
-                code: "busy",
-                message: m,
-                extra: Map::new(),
-            },
-            crate::control::LockError::Io(ioe) => {
-                fail("io", format!("worktree-create.lock: {ioe}"))
+        let state = state_root()?;
+        let in_scope =
+            crate::control::self_in_scope(Some(&ctx.common), Some(&state), scope_root.as_deref());
+        let create_policy = if in_scope {
+            crate::control::HolderKillPolicy::Never
+        } else {
+            crate::control::HolderKillPolicy::AfterOwnerAge
+        };
+        let acquire_create_lock = || {
+            crate::control::TimedLock::acquire(
+                &journal::lock_path(&ctx.common),
+                "start",
+                std::time::Duration::from_secs(crate::control::DEFAULT_LOCK_SECS),
+                create_policy,
+            )
+            .map_err(|e| match e {
+                crate::control::LockError::Busy(m) => Refusal {
+                    rc: 3,
+                    code: "busy",
+                    message: m,
+                    extra: Map::new(),
+                },
+                crate::control::LockError::Io(ioe) => {
+                    fail("io", format!("worktree-create.lock: {ioe}"))
+                }
+            })
+        };
+
+        // Pre-plan fast check for retried requests: avoid planning if already committed/cancelled,
+        // and clean any leftover journal from a dead starter before planning. Do NOT hold
+        // `worktree-create.lock` across `plan()` (which calls `repoid::resolve`, #85 #13).
+        if let Some(ref req_id) = opts.request_id {
+            let ctl_state = crate::control::read(&ctx.common)
+                .map_err(|e| fail("io", format!("{e}")))?
+                .unwrap_or_default();
+            if ctl_state.cancellation(req_id).is_some() {
+                return Err(refuse(
+                    "start_cancelled",
+                    format!("start request {req_id} was cancelled"),
+                ));
             }
-        })?;
+            if let Some(ref rid) = pre_run {
+                if crate::control::ledger_exists(&ctx.common, rid) {
+                    return existing_run_report(&ctx, rid);
+                }
+                if journal::exists(&ctx.common, rid) {
+                    let rb_lock = acquire_create_lock()?;
+                    if crate::control::ledger_exists(&ctx.common, rid) {
+                        drop(rb_lock);
+                        return existing_run_report(&ctx, rid);
+                    }
+                    if journal::exists(&ctx.common, rid) {
+                        let rb_deadline =
+                            crate::control::deadline_from_secs(crate::control::DEFAULT_LOCK_SECS);
+                        let undone = journal::rollback_request(
+                            &ctx.ctl,
+                            &ctx.leader,
+                            &ctx.common,
+                            rid,
+                            rb_deadline,
+                        )
+                        .map_err(|e| fail("io", format!("start journal rollback: {e}")))?;
+                        if undone.committed {
+                            drop(rb_lock);
+                            return existing_run_report(&ctx, rid);
+                        }
+                        if !undone.left.is_empty() {
+                            drop(rb_lock);
+                            return Err(fail(
+                                "io",
+                                format!(
+                                    "incomplete rollback of previous start journal for {rid}: {}",
+                                    undone.left.join("; ")
+                                ),
+                            ));
+                        }
+                    }
+                    drop(rb_lock);
+                }
+            }
+        }
+
+        // Plan outside `worktree-create.lock` (avoids self-deadlock with `repoid::resolve`
+        // and minimizes lock hold duration, #85 #13).
+        let plan = plan(&opts, &ctx, pre_run.clone(), scope_root)?;
+
+        // Step 6: acquire worktree-create.lock (60s + .owner + >60s holder kill per §6.5(c)),
+        // re-check tombstone/genesis, roll back any dead starter's journal, then write.
+        let create_lock = acquire_create_lock()?;
         if let Some(ref req_id) = opts.request_id {
             let ctl_state = crate::control::read(&ctx.common)
                 .map_err(|e| fail("io", format!("{e}")))?
@@ -5300,8 +5486,16 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                     return existing_run_report(&ctx, rid);
                 }
                 if journal::exists(&ctx.common, rid) {
-                    let undone = journal::rollback_request(&ctx.ctl, &ctx.leader, &ctx.common, rid)
-                        .map_err(|e| fail("io", format!("start journal rollback: {e}")))?;
+                    let rb_deadline =
+                        crate::control::deadline_from_secs(crate::control::DEFAULT_LOCK_SECS);
+                    let undone = journal::rollback_request(
+                        &ctx.ctl,
+                        &ctx.leader,
+                        &ctx.common,
+                        rid,
+                        rb_deadline,
+                    )
+                    .map_err(|e| fail("io", format!("start journal rollback: {e}")))?;
                     if undone.committed {
                         drop(create_lock);
                         return existing_run_report(&ctx, rid);
@@ -5319,7 +5513,6 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 }
             }
         }
-        let plan = plan(&opts, &ctx, pre_run, scope_root)?;
         let write_outcome = write_with_lock(&ctx, &plan, &create_lock)?;
         drop(create_lock);
         let (setup, genesis) = match write_outcome {
@@ -5365,7 +5558,23 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 &mut std::io::stdout().lock(),
                 crate::line(&Value::Object(body)).as_bytes(),
             );
-            Err((format!("start: {}", r.message), r.rc))
+            // CONTRACTS.md §3.1, §11 (#83 #18, #85 #5): use `af: <code>: <msg>` on stderr
+            // for K7 request/origin refusal codes while keeping legacy `af: start: ...` intact.
+            let is_k7_code = matches!(
+                r.code,
+                "start_cancelled"
+                    | "conflict_state"
+                    | "busy"
+                    | "on_hold"
+                    | "invalid_request_id"
+                    | "invalid_origin"
+                    | "invalid_provider"
+            ) || (k7_mode && r.code == "secret_shaped");
+            if is_k7_code {
+                Err((format!("{}: {}", r.code, r.message), r.rc))
+            } else {
+                Err((format!("start: {}", r.message), r.rc))
+            }
         }
     }
 }

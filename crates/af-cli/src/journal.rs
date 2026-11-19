@@ -113,6 +113,10 @@ impl Expect {
     pub fn of(leader: &Path, common: &Path) -> Expect {
         let state =
             af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
+        Self::with_state(leader, common, state)
+    }
+
+    pub fn with_state(leader: &Path, common: &Path, state: Option<PathBuf>) -> Expect {
         let repo = af_install::repoid::read(common).ok();
         let central = match (&state, repo) {
             (Some(s), Some(r)) => Some(s.join("worktrees").join(r)),
@@ -130,6 +134,33 @@ impl Expect {
     pub fn ws_of(&self, run: &str) -> Option<PathBuf> {
         self.central.as_ref().map(|c| c.join(format!("int-{run}")))
     }
+}
+
+/// Infer the starter's `state_root` from a journal's recorded `ws` path when it matches
+/// `<state_root>/worktrees/<repo_id>/int-<run>` (so cross-state-root rollback/sweep still
+/// validates and undoes the starter's worktree rather than the caller's state root, #83 #11).
+fn infer_starter_state_root(ws: &str, common: &Path, run: &str) -> Option<PathBuf> {
+    let repo = af_install::repoid::read(common).ok()?;
+    let ws_path = Path::new(ws);
+    if !ws_path.is_absolute() {
+        return None;
+    }
+    if ws_path.file_name()?.to_str()? != format!("int-{run}") {
+        return None;
+    }
+    let repo_dir = ws_path.parent()?;
+    if repo_dir.file_name()?.to_str()? != repo {
+        return None;
+    }
+    let worktrees_dir = repo_dir.parent()?;
+    if worktrees_dir.file_name()?.to_str()? != "worktrees" {
+        return None;
+    }
+    let state_dir = worktrees_dir.parent()?;
+    if state_dir.as_os_str().is_empty() {
+        return None;
+    }
+    Some(state_dir.to_path_buf())
 }
 
 fn is_oid(s: &str) -> bool {
@@ -735,25 +766,54 @@ pub fn close(ctl: &Ctl, leader: &Path, common: &Path, run: &str) -> Result<Value
 }
 
 /// Roll back a start journal under caller-held `worktree-create.lock` (CONTRACTS.md
-/// §3.4 step 6, §3.5 step 3). Unlike [`close`], if `undo` leaves any entries in `left`,
-/// the journal is kept open on disk with `last_error` updated so later sweep/abort sees it.
+/// §3.4 step 6, §3.5 step 3) within `deadline`. Unlike [`close`], if `undo` leaves any
+/// entries in `left`, the journal is kept open on disk with `last_error` updated so later
+/// sweep/abort sees it.
 pub fn rollback_request(
     ctl: &Ctl,
     leader: &Path,
     common: &Path,
     run: &str,
+    deadline: std::time::Instant,
 ) -> Result<Undone, String> {
-    let found = list(leader, common).into_iter().find(|(r, _)| r == run);
-    let journal = match found {
-        Some((_, Found::Valid(j))) => Some(*j),
-        Some((_, Found::Damaged(_))) => derived(leader, common, run),
-        None => None,
+    let journal = if exists(common, run) {
+        let jpath = path(common, run);
+        match af_install::fsutil::read_regular(&jpath)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Journal>(&bytes).ok())
+        {
+            Some(j) => {
+                let caller_expect = Expect::of(leader, common);
+                if j.validate(run, &caller_expect).is_ok() {
+                    Some(j)
+                } else if let Some(starter_state) = infer_starter_state_root(&j.ws, common, run)
+                    && j.validate(
+                        run,
+                        &Expect::with_state(leader, common, Some(starter_state)),
+                    )
+                    .is_ok()
+                {
+                    Some(j)
+                } else {
+                    derived(leader, common, run)
+                }
+            }
+            None => derived(leader, common, run),
+        }
+    } else {
+        None
     };
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let run_lock = match crate::store::RunDir::open(common, run) {
-        Ok(dir) => Some(dir.lock().map_err(|e| format!("run lock: {e}"))?),
+        Ok(dir) => Some(
+            dir.lock_timeout(remaining)
+                .map_err(|e| format!("run lock: {e}"))?,
+        ),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("cannot open run {run}: {e}")),
     };
+    let _git_deadline = crate::gitctl::DeadlineGuard::enter(deadline);
     let done = match &journal {
         Some(j) => j.undo(ctl, leader, common, Mode::Abort),
         None => Undone::default(),

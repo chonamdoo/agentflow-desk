@@ -213,6 +213,7 @@ impl World {
         Some(Git {
             path: PathBuf::from(path),
             gitconfig: self.common.join("agent-flow").join("gitconfig"),
+            spawn_fn: Some(af_sandbox::spawn_with_pdeathsig),
         })
     }
 

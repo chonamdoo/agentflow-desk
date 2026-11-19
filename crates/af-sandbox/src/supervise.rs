@@ -523,6 +523,24 @@ pub fn spawn_with_pdeathsig(cmd: &mut Command) -> io::Result<std::process::Child
     cmd.spawn()
 }
 
+/// Spawn `cmd` detached in its own session (`setsid`) with stdio redirected to `/dev/null`,
+/// used for handing off unconverged sweep cleanups to a background guard (CONTRACTS.md §6.6).
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<std::process::Child> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // SAFETY: `setsid()` is async-signal-safe with zero heap allocation.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd.spawn()
+}
+
 /// Whether an interrupt arrived since the handlers were installed.
 pub fn interrupted() -> bool {
     INTERRUPTED.load(Ordering::SeqCst)

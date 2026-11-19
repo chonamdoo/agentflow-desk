@@ -9,6 +9,7 @@
 //! never carry it. The caller's locale never reaches git, and git's never
 //! reaches anything else (the environment is per call).
 
+use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +19,37 @@ use af_boundary::snapshot;
 use af_install::kitjson::KitRecord;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+thread_local! {
+    static CALL_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// RAII guard capping all `Ctl` git invocations on the current thread to `deadline`
+/// (CONTRACTS.md §3.5, §12).
+pub struct DeadlineGuard {
+    prev: Option<Instant>,
+}
+
+impl DeadlineGuard {
+    pub fn enter(deadline: Instant) -> Self {
+        let prev = CALL_DEADLINE.with(|c| {
+            let old = c.get();
+            let capped = match old {
+                Some(p) => p.min(deadline),
+                None => deadline,
+            };
+            c.set(Some(capped));
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        CALL_DEADLINE.with(|c| c.set(self.prev));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -79,11 +111,12 @@ impl Ctl {
         })
     }
 
-    /// The same git for the boundary snapshot (observation env).
+    /// The same git for the boundary snapshot (observation env, with PDEATHSIG).
     pub fn snapshot_git(&self) -> snapshot::Git {
         snapshot::Git {
             path: self.path.clone(),
             gitconfig: self.gitconfig.clone(),
+            spawn_fn: Some(af_sandbox::spawn_with_pdeathsig),
         }
     }
 
@@ -152,10 +185,14 @@ impl Ctl {
             buf
         });
         let start = Instant::now();
+        let call_deadline = match CALL_DEADLINE.with(Cell::get) {
+            Some(d) => (start + TIMEOUT).min(d),
+            None => start + TIMEOUT,
+        };
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if start.elapsed() < TIMEOUT => {
+                Ok(None) if Instant::now() < call_deadline => {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 _ => {

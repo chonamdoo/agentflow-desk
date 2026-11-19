@@ -184,6 +184,9 @@ pub enum Sweep {
 pub struct Git {
     pub path: PathBuf,
     pub gitconfig: PathBuf,
+    /// Optional child spawner (e.g. `af_sandbox::spawn_with_pdeathsig`) so starter
+    /// observation git children inherit parent-death protection (CONTRACTS.md §4.6).
+    pub spawn_fn: Option<fn(&mut Command) -> std::io::Result<std::process::Child>>,
 }
 
 impl Git {
@@ -235,7 +238,11 @@ impl Git {
         if let Some(home) = std::env::var_os("HOME") {
             command.env("HOME", home);
         }
-        let mut child = command.spawn().ok()?;
+        let mut child = match self.spawn_fn {
+            Some(spawner) => spawner(&mut command),
+            None => command.spawn(),
+        }
+        .ok()?;
         let mut stdout = child.stdout.take()?;
         let stderr = child.stderr.take()?;
         let reader = std::thread::spawn(move || {
@@ -1086,6 +1093,7 @@ mod tests {
         let g = Git {
             path: git,
             gitconfig: PathBuf::from("/dev/null"),
+            spawn_fn: None,
         };
         assert_eq!(g.run(&root, &["init", "-q"]).unwrap().0, 0);
         fs::write(root.join("tracked.txt"), "a\n").unwrap();

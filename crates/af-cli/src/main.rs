@@ -683,13 +683,19 @@ pub(crate) fn exit_code(decision: &Decision) -> u8 {
 }
 
 fn run(command: &Command) -> Outcome {
+    // Out-of-scope tombstoned-request sweep before all lock-taking commands (CONTRACTS.md §6.6).
+    // `Start` invokes sweep after Step 0 argument validation (#83 #10), and `Abort` accounts
+    // sweep inside its single `--budget` deadline (#83 #7).
     if matches!(
         command,
-        Command::Start(_)
-            | Command::Continue(_)
-            | Command::Abort(_)
+        Command::Continue(_)
             | Command::PlanSubmit(_)
             | Command::Recorder(_)
+            | Command::Managed(_)
+            | Command::VerifyDone(_)
+            | Command::Gc(true)
+            | Command::Stack(_)
+            | Command::Skill(_)
     ) {
         control::sweep_current_repo();
     }
@@ -709,7 +715,22 @@ fn run(command: &Command) -> Outcome {
             if opts.request.is_some() || opts.origin.is_some() {
                 abort_request::run(opts)
             } else {
-                lifecycle::abort_cmd(&opts.select)
+                let budget_deadline = control::deadline_from_secs(opts.budget.unwrap_or(20));
+                let sweep_cap = budget_deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_secs(2));
+                control::sweep_current_repo_capped(sweep_cap);
+                if opts.cause.is_none() && opts.budget.is_none() {
+                    lifecycle::abort_cmd(&opts.select)
+                } else {
+                    let rem = opts.budget.map(|_| {
+                        budget_deadline
+                            .saturating_duration_since(std::time::Instant::now())
+                            .as_secs()
+                            .max(1)
+                    });
+                    lifecycle::abort_cmd_with_opts(&opts.select, opts.cause.as_deref(), rem)
+                }
             }
         }
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),

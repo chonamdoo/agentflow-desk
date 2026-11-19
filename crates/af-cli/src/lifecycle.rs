@@ -2614,15 +2614,17 @@ pub fn parse_abort(args: &[&str]) -> Option<AbortOpts> {
     Some(opts)
 }
 
-fn aborted_record(run: &str, principal: Principal) -> Map<String, Value> {
+fn aborted_record(run: &str, principal: Principal, cause: Option<&str>) -> Map<String, Value> {
     let actor = json!({"kind": "controller", "user": {"uid": rustix::process::getuid().as_raw()}});
-    let mut record = start::record(
-        "run.aborted",
-        json!({"authorized_by": principal.authorized_by(), "recorded_by": {"kind": "controller"}}),
-        actor,
-        None,
-        None,
-    );
+    let mut payload = json!({
+        "authorized_by": principal.authorized_by(),
+        "recorded_by": {"kind": "controller"},
+    });
+    if let Some(c) = cause {
+        payload["cause"] = json!(c);
+        payload["via"] = json!("command");
+    }
+    let mut record = start::record("run.aborted", payload, actor, None, None);
     record.insert("run".into(), json!(run));
     record
 }
@@ -2993,6 +2995,10 @@ fn archive_entry(
 /// marker `aborted.json` is written. All under the run lock. A ledger name that
 /// is not a regular file gets the marker only (`abort_unreadable_ledger`).
 pub fn abort_cmd(sel: &Select) -> Outcome {
+    abort_cmd_with_opts(sel, None, None)
+}
+
+pub fn abort_cmd_with_opts(sel: &Select, cause: Option<&str>, budget: Option<u64>) -> Outcome {
     let w = here()?;
     let views = runsel::all(&w.leader, &w.common);
     let run = resolve(&w, &views, sel, true)?.expect("required");
@@ -3059,7 +3065,11 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         return foreign();
     }
     crate::managed::abort_stop(&run);
-    let lock = match dir.lock() {
+    let lock_res = match budget {
+        Some(secs) => dir.lock_timeout(std::time::Duration::from_secs(secs.min(86_400))),
+        None => dir.lock(),
+    };
+    let lock = match lock_res {
         Ok(lock) => lock,
         Err(e) => {
             let path = w.common.join("agent-flow").join("runs").join(&run);
@@ -3139,7 +3149,7 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     } else {
         match dir.append_locked(
             &lock,
-            aborted_record(&run, principal),
+            aborted_record(&run, principal, cause),
             read.ledger.tail_hash(),
         ) {
             Ok(seq) => {

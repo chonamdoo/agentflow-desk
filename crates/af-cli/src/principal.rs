@@ -39,8 +39,13 @@ pub fn session_marker() -> bool {
     session_host().is_some()
 }
 
-/// The principal of a call outside any run (`start`, steps 2–5).
+/// The principal of a call outside any run (`start`, scope-first §5.3(1) then steps 2–5).
 pub fn derive() -> Principal {
+    // CONTRACTS.md §5.3(1): a caller inside a worker/task leaf is never `human`,
+    // even if host session markers are inherited in its environment.
+    if crate::control::self_in_worker_or_task_leaf() {
+        return Principal::Ci;
+    }
     if session_host().is_some() {
         return Principal::Human;
     }
