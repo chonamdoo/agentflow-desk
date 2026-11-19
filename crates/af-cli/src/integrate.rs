@@ -280,15 +280,13 @@ pub(crate) fn run(cx: &Cx<'_>) -> Result<Ran, Fail> {
         })
         .ok_or_else(|| fail("integration workspace identity unrecorded"))?;
     let entry = cx.common.join("worktrees").join(&identity.entry);
-    let meta = fs::symlink_metadata(&entry).map_err(|e| io(e.to_string()))?;
+    if !af_boundary::repo::entry_matches(&entry, identity.dev, identity.ino)
+        .map_err(|e| io(e.to_string()))?
     {
-        use std::os::unix::fs::MetadataExt;
-        if !meta.is_dir() || meta.dev() != identity.dev || meta.ino() != identity.ino {
-            return Ok(Ran {
-                appended,
-                outcome: "int_moved",
-            });
-        }
+        return Ok(Ran {
+            appended,
+            outcome: "int_moved",
+        });
     }
     cx.dir
         .ensure_dir(cx.lock, "integrate")
@@ -513,12 +511,10 @@ pub(crate) fn spec_commit(cx: &Cx<'_>) -> Result<Ran, Fail> {
         })
         .ok_or_else(|| fail("integration workspace identity unrecorded"))?;
     let entry = cx.common.join("worktrees").join(&identity.entry);
-    let meta = fs::symlink_metadata(&entry).map_err(|e| io(e.to_string()))?;
+    if !af_boundary::repo::entry_matches(&entry, identity.dev, identity.ino)
+        .map_err(|e| io(e.to_string()))?
     {
-        use std::os::unix::fs::MetadataExt;
-        if !meta.is_dir() || meta.dev() != identity.dev || meta.ino() != identity.ino {
-            return moved(appended);
-        }
+        return moved(appended);
     }
     cx.dir
         .ensure_dir(cx.lock, "integrate")

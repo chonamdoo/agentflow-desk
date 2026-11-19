@@ -16,5 +16,9 @@ include_dir.workspace = true
 rustix = { workspace = true, features = ["std", "fs", "process"] }
 serde_json = { workspace = true, features = ["std"] }
 
+[features]
+# Test-only seam hooks; never enabled in default/release builds.
+test-seams = []
+
 [lints]
 workspace = true

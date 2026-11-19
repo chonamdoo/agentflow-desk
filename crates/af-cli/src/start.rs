@@ -2502,29 +2502,12 @@ pub fn repo_id(common: &Path) -> io::Result<String> {
 // --- ids, records ------------------------------------------------------------------------------
 
 fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
-    let mut buf = vec![0u8; n];
-    fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
-    Ok(buf)
+    crate::seams::random_bytes(n)
 }
 
 /// A UUIDv7 (ms timestamp, version 7, variant 10), lowercase.
 pub fn uuidv7() -> io::Result<String> {
-    let ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64);
-    let mut b = random_bytes(16)?;
-    b[..6].copy_from_slice(&ms.to_be_bytes()[2..]);
-    b[6] = 0x70 | (b[6] & 0x0f);
-    b[8] = 0x80 | (b[8] & 0x3f);
-    let h = hex_string(&b);
-    Ok(format!(
-        "{}-{}-{}-{}-{}",
-        &h[0..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..32]
-    ))
+    crate::seams::uuidv7()
 }
 
 fn hex_string(bytes: &[u8]) -> String {
@@ -2543,7 +2526,7 @@ pub fn record(
     attempt: Option<u64>,
 ) -> Map<String, Value> {
     let mut map = Map::new();
-    map.insert("ts".into(), json!(crate::now_rfc3339()));
+    map.insert("ts".into(), json!(crate::seams::record_ts()));
     map.insert("type".into(), json!(kind));
     map.insert("actor".into(), actor);
     map.insert("payload".into(), payload);

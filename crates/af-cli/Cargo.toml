@@ -22,7 +22,7 @@ af-host.workspace = true
 af-install.workspace = true
 af-review.workspace = true
 af-sandbox.workspace = true
-rustix = { workspace = true, features = ["std", "fs", "process", "system"] }
+rustix = { workspace = true, features = ["std", "fs", "process", "system", "time"] }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true, features = ["std"] }
 
@@ -31,7 +31,7 @@ serde_json = { workspace = true, features = ["std"] }
 # in the test-only env readers (see `managed.rs` `seam_value`); the default
 # binary has no such reader. Build for e2e: `cargo build --release --locked
 # --target x86_64-unknown-linux-musl --features af-cli/test-seams`.
-test-seams = []
+test-seams = ["af-boundary/test-seams", "af-install/test-seams"]
 
 [lints]
 workspace = true

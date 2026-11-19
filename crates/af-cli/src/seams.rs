@@ -1,0 +1,381 @@
+//! Test seams and fault-injection framework (SPEC/CONTRACTS.md §13, SPEC/M0.md K8).
+//!
+//! All new environment seam readers (`AF_TEST_FAULT`, `AF_TEST_FAULT_LOG`,
+//! `AF_TEST_CLOCK`, `AF_TEST_IDENTITY`, `AF_TEST_ID_SEED`,
+//! `AF_TEST_LOCK_DEADLINE_S`, `AF_TEST_DISABLE`) live exclusively behind the
+//! default-off `test-seams` cargo feature so release builds contain zero seam
+//! readers or env-var strings.
+
+use std::io;
+use std::time::Duration;
+
+/// All fault points registered by CONTRACTS.md §13 (40 points, including 7th-ed additions).
+#[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
+pub const FAULT_POINTS: &[&str] = &[
+    "seams.selftest",
+    "abort.start",
+    "abort.guard",
+    "abort.intent_linked",
+    "abort.intent_written",
+    "freeze.confirmed",
+    "holder.pidfd_opened",
+    "abort.frozen",
+    "abort.killed",
+    "abort.locked",
+    "abort.recorded",
+    "reconcile.killed",
+    "reconcile.promoted",
+    "reconcile.claim",
+    "reconcile.residue",
+    "reconcile.rmdir",
+    "reconcile.read",
+    "scope.locked",
+    "scope.joined",
+    "scope.admitted",
+    "start.requested",
+    "start.worktree",
+    "start.genesis",
+    "continue.locked",
+    "append.checked",
+    "verify.joined",
+    "verify.unlocked",
+    "verify.provisioned",
+    "verify.leaf_admitted",
+    "start.before_create_lock",
+    "abort.tombstoned",
+    "ledger.corrupt_on_read",
+    "abort.intent_synced",
+    "guard.started",
+    "guard.promoting",
+    "sup.child_exited",
+    "control.checked",
+    "start.scope_joined",
+    "start.final_checked",
+    "reconcile.emptied",
+];
+
+/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 22 devices).
+#[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
+pub const DISABLE_DEVICES: &[&str] = &[
+    "sweep",
+    "guard",
+    "timer",
+    "sup_watch",
+    "spawn_gate",
+    "cgroup_kill",
+    "intent",
+    "lock_evidence",
+    "frozen_wait",
+    "pre_record_kill",
+    "gate_recheck",
+    "commit_gate",
+    "relock_recheck",
+    "landlock",
+    "control_leaf",
+    "sweep_handover",
+    "sweep_requests",
+    "run_scope_pin",
+    "intent_fsync",
+    "guard_validity",
+    "inleaf_no_sweep",
+    "empty_under_lock",
+    "sup_identity",
+    "gate_live_sup",
+    "start_scope",
+    "origin_single_run",
+];
+
+#[cfg(feature = "test-seams")]
+mod imp {
+    use std::ffi::OsStr;
+    use std::fs::OpenOptions;
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::path::Path;
+    use std::time::Duration;
+
+    use rustix::fs::FlockOperation;
+    use rustix::process::{Signal, getpid, kill_process};
+    use rustix::time::{ClockId, clock_gettime};
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum FaultAction {
+        Kill,
+        Hang,
+        Fail,
+    }
+
+    pub fn monotonic_ns() -> u128 {
+        let ts = clock_gettime(ClockId::Monotonic);
+        let secs = u128::try_from(ts.tv_sec).unwrap_or(0);
+        let nsec = u128::try_from(ts.tv_nsec).unwrap_or(0);
+        secs.saturating_mul(1_000_000_000).saturating_add(nsec)
+    }
+
+    pub fn write_fault_log(path: &Path, point: &str) {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let pid = getpid().as_raw_nonzero().get();
+            let ns = monotonic_ns();
+            let line = format!("{point} {pid} {ns}\n");
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+
+    pub fn parse_fault_action(spec: &str, point: &str) -> Option<FaultAction> {
+        for item in spec.split(',') {
+            let trimmed = item.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Some((name, action)) = trimmed.split_once(':') else {
+                continue;
+            };
+            if name.trim() != point {
+                continue;
+            }
+            match action.trim() {
+                "kill" => return Some(FaultAction::Kill),
+                "hang" => return Some(FaultAction::Hang),
+                "fail" => return Some(FaultAction::Fail),
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub fn fault(point: &str) -> Result<(), (String, u8)> {
+        if let Some(path) = std::env::var_os("AF_TEST_FAULT_LOG").filter(|v| !v.is_empty()) {
+            write_fault_log(Path::new(&path), point);
+        }
+        let Ok(spec) = std::env::var("AF_TEST_FAULT") else {
+            return Ok(());
+        };
+        match parse_fault_action(&spec, point) {
+            Some(FaultAction::Kill) => {
+                let _ = kill_process(getpid(), Signal::KILL);
+                std::process::exit(137);
+            }
+            Some(FaultAction::Hang) => {
+                let _ = kill_process(getpid(), Signal::STOP);
+                Ok(())
+            }
+            Some(FaultAction::Fail) => Err((format!("injected fault: {point}"), 1)),
+            None => Ok(()),
+        }
+    }
+
+    pub fn disabled_in(spec: Option<&str>, device: &str) -> bool {
+        spec.is_some_and(|raw| raw.split(',').any(|part| part.trim() == device))
+    }
+
+    pub fn disabled(device: &str) -> bool {
+        disabled_in(std::env::var("AF_TEST_DISABLE").ok().as_deref(), device)
+    }
+
+    pub fn record_ts_from(clock_path: Option<&OsStr>) -> String {
+        let Some(path) = clock_path.filter(|v| !v.is_empty()) else {
+            return crate::now_rfc3339();
+        };
+        if let Ok(mut file) = OpenOptions::new().read(true).write(true).open(path)
+            && rustix::fs::flock(&file, FlockOperation::LockExclusive).is_ok()
+        {
+            let mut raw = String::new();
+            if file.read_to_string(&mut raw).is_ok()
+                && let Ok(secs) = raw.trim().parse::<u64>()
+                && file.set_len(0).is_ok()
+                && file.seek(SeekFrom::Start(0)).is_ok()
+                && file.write_all(format!("{}\n", secs + 1).as_bytes()).is_ok()
+                && file.flush().is_ok()
+            {
+                return crate::rfc3339(secs);
+            }
+        }
+        crate::now_rfc3339()
+    }
+
+    pub fn record_ts() -> String {
+        record_ts_from(std::env::var_os("AF_TEST_CLOCK").as_deref())
+    }
+
+    pub fn lock_deadline_from(raw: Option<&str>, default: u64) -> u64 {
+        raw.and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| *v > 0)
+            .map_or(default, |v| v.min(default))
+    }
+
+    pub fn lock_deadline_secs(default: u64) -> u64 {
+        lock_deadline_from(
+            std::env::var("AF_TEST_LOCK_DEADLINE_S").ok().as_deref(),
+            default,
+        )
+    }
+
+    pub fn lock_deadline(default: Duration) -> Duration {
+        let secs = lock_deadline_secs(default.as_secs());
+        if secs == default.as_secs() {
+            default
+        } else {
+            Duration::from_secs(secs)
+        }
+    }
+}
+
+#[cfg(not(feature = "test-seams"))]
+mod imp {
+    use std::time::Duration;
+
+    #[inline]
+    pub fn fault(_point: &str) -> Result<(), (String, u8)> {
+        Ok(())
+    }
+
+    #[inline]
+    pub fn disabled(_device: &str) -> bool {
+        false
+    }
+
+    #[inline]
+    pub fn record_ts() -> String {
+        crate::now_rfc3339()
+    }
+
+    #[inline]
+    pub fn lock_deadline_secs(default: u64) -> u64 {
+        default
+    }
+
+    #[inline]
+    pub fn lock_deadline(default: Duration) -> Duration {
+        default
+    }
+}
+
+/// Fault-injection hook (`AF_TEST_FAULT` / `AF_TEST_FAULT_LOG`).
+#[allow(dead_code)] // Called by K1-K7 packages as fault points land.
+pub fn fault(point: &str) -> Result<(), (String, u8)> {
+    imp::fault(point)
+}
+
+/// Convenience fault check for paths where `:fail` triggers a boolean condition.
+#[allow(dead_code)]
+pub fn fault_fail(point: &str) -> bool {
+    imp::fault(point).is_err()
+}
+
+/// Whether `device` (from [`DISABLE_DEVICES`]) is turned off via `AF_TEST_DISABLE`.
+#[allow(dead_code)]
+pub fn disabled(device: &str) -> bool {
+    imp::disabled(device)
+}
+
+/// Deterministic ledger record `ts` via `AF_TEST_CLOCK` when set, else real UTC RFC3339.
+/// Never replaces `now_secs()` or non-ledger wall-clock reads.
+pub fn record_ts() -> String {
+    imp::record_ts()
+}
+
+/// Random bytes covered by `AF_TEST_ID_SEED` (under `test-seams`) or `/dev/urandom`.
+pub fn random_bytes(n: usize) -> io::Result<Vec<u8>> {
+    af_install::repoid::random_bytes(n)
+}
+
+/// UUIDv7 covered entirely (including timestamp bits) by `AF_TEST_ID_SEED` when set.
+pub fn uuidv7() -> io::Result<String> {
+    af_install::repoid::uuidv7()
+}
+
+/// Shortens 60s lock/holder deadlines via `AF_TEST_LOCK_DEADLINE_S` under `test-seams`.
+#[allow(dead_code)]
+pub fn lock_deadline_secs(default: u64) -> u64 {
+    imp::lock_deadline_secs(default)
+}
+
+/// Shortens a `Duration` lock deadline via `AF_TEST_LOCK_DEADLINE_S` under `test-seams`.
+#[allow(dead_code)]
+pub fn lock_deadline(default: Duration) -> Duration {
+    imp::lock_deadline(default)
+}
+
+/// `af doctor --seam-selftest`: exercises `seams.selftest` and reports registered tables.
+#[cfg(feature = "test-seams")]
+pub fn selftest() -> Result<(String, u8), (String, u8)> {
+    use std::collections::BTreeSet;
+
+    fault("seams.selftest")?;
+    let unique_points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
+    let unique_devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
+    if unique_points.len() != FAULT_POINTS.len() || unique_devices.len() != DISABLE_DEVICES.len() {
+        return Err(("duplicate seam registration".into(), 1));
+    }
+    let body = serde_json::json!({
+        "selftest": "ok",
+        "fault_points": FAULT_POINTS.len(),
+        "disable_devices": DISABLE_DEVICES.len(),
+    });
+    Ok((format!("{body}\n"), 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn fault_points_and_devices_match_contracts_counts_and_are_unique() {
+        let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
+        let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
+        assert_eq!(points.len(), 40);
+        assert_eq!(devices.len(), 26);
+        assert!(points.contains("seams.selftest"));
+        assert!(points.contains("reconcile.emptied"));
+        assert!(devices.contains("origin_single_run"));
+    }
+
+    #[cfg(not(feature = "test-seams"))]
+    #[test]
+    fn default_build_stubs_are_noops() {
+        assert!(fault("seams.selftest").is_ok());
+        assert!(!disabled("guard"));
+        assert_eq!(lock_deadline_secs(60), 60);
+    }
+
+    #[cfg(feature = "test-seams")]
+    #[test]
+    fn seam_helpers_parse_faults_devices_clock_and_deadlines() {
+        assert_eq!(
+            imp::parse_fault_action(
+                "abort.start:kill, seams.selftest:hang , x:fail",
+                "seams.selftest"
+            ),
+            Some(imp::FaultAction::Hang)
+        );
+        assert_eq!(imp::parse_fault_action("a:fail", "b"), None);
+        assert!(imp::disabled_in(Some("guard, sup_watch"), "sup_watch"));
+        assert!(!imp::disabled_in(Some("guard"), "sweep"));
+        assert_eq!(imp::lock_deadline_from(Some("3"), 60), 3);
+        assert_eq!(imp::lock_deadline_from(Some("120"), 60), 60);
+        assert_eq!(imp::lock_deadline_from(Some("0"), 60), 60);
+
+        let clock_path =
+            std::env::temp_dir().join(format!("af-seams-clock-{}", std::process::id()));
+        std::fs::write(&clock_path, "1700000000\n").unwrap();
+        let t1 = imp::record_ts_from(Some(clock_path.as_os_str()));
+        let t2 = imp::record_ts_from(Some(clock_path.as_os_str()));
+        assert_ne!(t1, t2);
+        assert_eq!(
+            std::fs::read_to_string(&clock_path).unwrap(),
+            "1700000002\n"
+        );
+        let _ = std::fs::remove_file(&clock_path);
+
+        let log_path = std::env::temp_dir().join(format!("af-seams-log-{}", std::process::id()));
+        let _ = std::fs::remove_file(&log_path);
+        imp::write_fault_log(&log_path, "seams.selftest");
+        let logged = std::fs::read_to_string(&log_path).unwrap();
+        let cols: Vec<&str> = logged.split_whitespace().collect();
+        assert_eq!(cols.len(), 3);
+        assert_eq!(cols[0], "seams.selftest");
+        assert!(cols[1].parse::<u32>().is_ok());
+        assert!(cols[2].parse::<u128>().unwrap() > 0);
+        let _ = std::fs::remove_file(&log_path);
+    }
+}

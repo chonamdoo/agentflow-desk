@@ -1350,7 +1350,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             "render_format": af_core::render::RENDER_FORMAT,
             "managed_hooks_present": managed_hooks_present(&slot.reviewer.provider),
         });
-        let started = crate::now_rfc3339();
+        let started = crate::seams::record_ts();
         if af_sandbox::interrupted() {
             break;
         }
@@ -1462,7 +1462,7 @@ pub fn run(cx: &Context<'_>, invocation: &str, sha: &str, min: u64) -> Result<Ra
             }
             _ => None,
         };
-        let ended = crate::now_rfc3339();
+        let ended = crate::seams::record_ts();
         // Judged only when the process ended by itself, cleanly, with its
         // whole group gone and nothing left behind (#33·#244·#246).
         let clean = outcome.as_ref().is_some_and(|o| {

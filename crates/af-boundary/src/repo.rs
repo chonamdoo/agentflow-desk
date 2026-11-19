@@ -3,6 +3,7 @@
 //! §5 on-disk pointers, §7.1 checkout identity).
 
 use std::fs;
+use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -74,12 +75,55 @@ pub fn registration(common: &Path, checkout: &Path) -> Option<Registration> {
         return None;
     }
     let entry_meta = fs::metadata(&gitdir).ok()?;
+    let (ino, btime_ns) = effective_identity(&gitdir, entry_meta.ino(), btime_ns(&gitdir));
     Some(Registration {
         entry: gitdir.file_name()?.to_string_lossy().into_owned(),
         dev: entry_meta.dev(),
-        ino: entry_meta.ino(),
-        btime_ns: btime_ns(&gitdir),
+        ino,
+        btime_ns,
     })
+}
+
+#[cfg(feature = "test-seams")]
+fn effective_identity(
+    gitdir: &Path,
+    real_ino: u64,
+    real_btime_ns: Option<u64>,
+) -> (u64, Option<u64>) {
+    if std::env::var_os("AF_TEST_IDENTITY").is_some_and(|v| v == "path") {
+        let digest = af_core::ledger::sha256_bytes(gitdir.as_os_str().as_encoded_bytes());
+        let ino = u64::from_le_bytes([
+            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+        ]);
+        let btime = u64::from_le_bytes([
+            digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
+            digest[15],
+        ]);
+        return (ino, Some(btime));
+    }
+    (real_ino, real_btime_ns)
+}
+
+#[cfg(not(feature = "test-seams"))]
+fn effective_identity(
+    _gitdir: &Path,
+    real_ino: u64,
+    real_btime_ns: Option<u64>,
+) -> (u64, Option<u64>) {
+    (real_ino, real_btime_ns)
+}
+
+/// Whether `entry_path` (`<common>/worktrees/<entry>`) matches a recorded
+/// `ws.allocated.identity` (`dev`, `ino`), honoring `AF_TEST_IDENTITY=path`
+/// under `test-seams`.
+pub fn entry_matches(entry_path: &Path, expected_dev: u64, expected_ino: u64) -> io::Result<bool> {
+    let meta = fs::symlink_metadata(entry_path)?;
+    if !meta.is_dir() {
+        return Ok(false);
+    }
+    let canon = canonical(entry_path).unwrap_or_else(|| entry_path.to_path_buf());
+    let (ino, _) = effective_identity(&canon, meta.ino(), None);
+    Ok(meta.dev() == expected_dev && ino == expected_ino)
 }
 
 /// Every registered checkout (the leader and `<common>/worktrees/*`), canonical.
@@ -159,5 +203,27 @@ pub fn head(git_dir: &Path, common: &Path) -> Option<Head> {
             branch: None,
             oid: Some(text.to_owned()),
         }),
+    }
+}
+
+#[cfg(test)]
+mod seam_tests {
+    use super::*;
+
+    #[test]
+    fn entry_matches_checks_directory_and_honors_identity_feature() {
+        let dir =
+            std::env::temp_dir().join(format!("af-boundary-repo-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let meta = fs::symlink_metadata(&dir).unwrap();
+        let matches_real = entry_matches(&dir, meta.dev(), meta.ino()).unwrap();
+        #[cfg(not(feature = "test-seams"))]
+        assert!(matches_real);
+        #[cfg(feature = "test-seams")]
+        if std::env::var_os("AF_TEST_IDENTITY").is_none_or(|v| v != "path") {
+            assert!(matches_real);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

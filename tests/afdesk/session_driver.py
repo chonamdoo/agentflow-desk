@@ -1,0 +1,326 @@
+"""Session-mode run driver for agentflow-desk (M0 SPEC S37, K8).
+
+Advances a started run through spec -> plan -> work -> verify -> review ->
+spec_check -> run.done using only normal session verbs (`af continue`,
+`af plan submit`, `af status`, `af verify-done`), git commits, and handoff
+attestation inside the worktree. Never invokes `af run-tasks`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from typing import Mapping
+
+TESTS_ROOT = Path(__file__).resolve().parent.parent
+if str(TESTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(TESTS_ROOT))
+
+from afdesk import harness  # noqa: E402
+
+
+def _git(cwd: Path, *args: str, commit_date: str | None = None) -> str:
+    res = harness.run_git(cwd, *args, commit_date=commit_date)
+    assert res.returncode == 0, f"git {args} in {cwd} failed: {res.stdout}{res.stderr}"
+    return res.stdout.strip()
+
+
+def _common_dir(repo_or_ws: Path) -> Path:
+    raw = _git(repo_or_ws, "rev-parse", "--git-common-dir")
+    p = Path(raw)
+    return p if p.is_absolute() else (repo_or_ws / p).resolve()
+
+
+def _resolve_af_bin(af_bin: Path | str | None, common: Path) -> Path:
+    if af_bin is not None:
+        return Path(af_bin)
+    env_bin = os.environ.get("AF_BIN")
+    if env_bin:
+        return Path(env_bin)
+    kit_bin = common / "agent-flow" / "kit" / "bin" / "af"
+    if kit_bin.is_file() and os.access(kit_bin, os.X_OK):
+        return kit_bin
+    which = shutil.which("af")
+    if which:
+        return Path(which)
+    return harness.default_af_bin()
+
+
+def _resolve_run_id(
+    run_id: str | None,
+    *,
+    af_bin: Path,
+    cwd: Path,
+    env: Mapping[str, str | None] | None,
+    state_root: Path | None,
+    home: Path | None,
+) -> str:
+    if run_id:
+        return run_id
+    env_run = os.environ.get("AF_RUN")
+    if env_run:
+        return env_run
+    res = harness.run_af_env(
+        ["status"],
+        env=env,
+        cwd=cwd,
+        binary=af_bin,
+        state_root=state_root,
+        home=home,
+    )
+    assert res.returncode == 0, res.stdout + res.stderr
+    report = harness.parse_report(res)
+    runs = report.get("runs") or []
+    assert len(runs) == 1, f"expected 1 run when --run is omitted, got {runs!r}"
+    return runs[0]["run"]
+
+
+def _read_ledger(common: Path, run_id: str) -> list[dict]:
+    return harness.ledger_records(common, run_id)
+
+
+def _ledger_state(records: list[dict]) -> dict:
+    ws_path: Path | None = None
+    invocation = ""
+    attempt = 1
+    plan_rev: int | None = None
+    spec_revs = [1]
+    done = False
+    for rec in records:
+        kind = rec.get("type")
+        payload = rec.get("payload", {})
+        if kind == "ws.allocated":
+            raw = payload.get("path")
+            if raw:
+                ws_path = Path(raw)
+        elif kind == "node.entered":
+            invocation = payload.get("invocation", invocation)
+        elif kind == "edge.taken":
+            invocation = payload.get("to_invocation", invocation)
+        elif kind == "attempt.reserved":
+            attempt = int(payload.get("attempt", attempt))
+        elif kind == "plan.validated":
+            plan_rev = int(payload.get("rev", 1))
+        elif kind in ("spec.baselined", "spec.delta_confirmed"):
+            spec_revs.append(int(payload.get("rev", 1)))
+        elif kind == "run.done":
+            done = True
+    return {
+        "ws_path": ws_path,
+        "invocation": invocation,
+        "attempt": attempt,
+        "plan_rev": plan_rev,
+        "spec_rev": max(spec_revs),
+        "done": done,
+    }
+
+
+def _handoff_doc(ws_path: Path, state: dict) -> dict:
+    sha = _git(ws_path, "rev-parse", "HEAD")
+    return {
+        "schema": 1,
+        "binding": {
+            "invocation": state["invocation"],
+            "attempt": state["attempt"],
+            "spec_rev": state["spec_rev"],
+            "plan_rev": state["plan_rev"] if state["plan_rev"] is not None else 1,
+            "sha": sha,
+        },
+        "objective": "the work",
+        "non_goals": [],
+        "decisions": [],
+        "remaining_criteria": [],
+        "blockers": [],
+        "evidence_refs": [],
+        "uncommitted_diff_digest": None,
+        "open_decisions": [],
+    }
+
+
+def drive_session(
+    repo_or_ws: Path | str,
+    *,
+    run_id: str | None = None,
+    af_bin: Path | str | None = None,
+    mode: str = "done",
+    env: Mapping[str, str | os.PathLike[str] | None] | None = None,
+    state_root: Path | str | None = None,
+    home: Path | str | None = None,
+    timeout: float = 120.0,
+    commit_date: str = harness.DETERMINISTIC_COMMIT_DATE,
+) -> dict:
+    assert mode in ("done", "first-continue"), f"unsupported mode: {mode!r}"
+    anchor = Path(repo_or_ws).resolve()
+    common = _common_dir(anchor)
+    resolved_bin = _resolve_af_bin(af_bin, common)
+    resolved_state = Path(state_root) if state_root is not None else (
+        Path(os.environ["AGENT_FLOW_STATE_ROOT"]) if os.environ.get("AGENT_FLOW_STATE_ROOT") else None
+    )
+    resolved_home = Path(home) if home is not None else (
+        Path(os.environ["HOME"]) if os.environ.get("HOME") else None
+    )
+
+    rid = _resolve_run_id(
+        run_id,
+        af_bin=resolved_bin,
+        cwd=anchor,
+        env=env,
+        state_root=resolved_state,
+        home=resolved_home,
+    )
+
+    def af_cmd(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+        return harness.run_af_env(
+            args,
+            env=env,
+            cwd=cwd,
+            timeout=timeout,
+            binary=resolved_bin,
+            state_root=resolved_state,
+            home=resolved_home,
+        )
+
+    state = _ledger_state(_read_ledger(common, rid))
+    ws_path = state["ws_path"] or anchor
+    if state["done"]:
+        vd = af_cmd("verify-done", "--run", rid, cwd=ws_path)
+        assert vd.returncode == 0, vd.stdout + vd.stderr
+        return {"run": rid, "ws": str(ws_path), "mode": mode, "decision": "done"}
+
+    # 1. Commit .agent-flow/spec.md if present and dirty so plan/work stay clean.
+    if (ws_path / ".agent-flow" / "spec.md").is_file():
+        dirty = _git(ws_path, "status", "--porcelain", "--", ".agent-flow/spec.md")
+        if dirty:
+            _git(ws_path, "add", "-f", "--", ".agent-flow/spec.md")
+            _git(
+                ws_path,
+                "-c",
+                "user.name=w",
+                "-c",
+                "user.email=w@e",
+                "commit",
+                "-q",
+                "-m",
+                "spec",
+                commit_date=commit_date,
+            )
+
+    # 2. Reach work node (`spec -> plan -> work`) when no plan has been validated yet.
+    if state["plan_rev"] is None:
+        step1 = af_cmd("continue", "--run", rid, cwd=ws_path)
+        assert step1.returncode == 0, step1.stdout + step1.stderr
+
+        state = _ledger_state(_read_ledger(common, rid))
+        scratch = ws_path / ".agent-flow-scratch"
+        scratch.mkdir(parents=True, exist_ok=True)
+        plan_file = scratch / f"driver-plan-{rid}.json"
+        plan_doc = {
+            "schema": 1,
+            "spec_rev": state["spec_rev"],
+            "tasks": [
+                {
+                    "task_id": "t1",
+                    "title": "the work",
+                    "criteria": ["S1"],
+                    "write_scope": ["**"],
+                }
+            ],
+        }
+        try:
+            plan_file.write_text(json.dumps(plan_doc), encoding="utf-8")
+            submitted = af_cmd("plan", "submit", str(plan_file), "--run", rid, cwd=ws_path)
+            assert submitted.returncode == 0, submitted.stdout + submitted.stderr
+        finally:
+            plan_file.unlink(missing_ok=True)
+
+        step2 = af_cmd("continue", "--run", rid, cwd=ws_path)
+        assert step2.returncode == 0, step2.stdout + step2.stderr
+
+    # 3. Commit work output (`flag.txt`) and bind handoff with open_decisions=[].
+    flag_file = ws_path / "flag.txt"
+    if not flag_file.exists():
+        flag_file.write_text("x\n", encoding="utf-8")
+    if _git(ws_path, "status", "--porcelain", "--", "flag.txt"):
+        _git(ws_path, "add", "-f", "--", "flag.txt")
+        _git(
+            ws_path,
+            "-c",
+            "user.name=w",
+            "-c",
+            "user.email=w@e",
+            "commit",
+            "-q",
+            "-m",
+            "work",
+            commit_date=commit_date,
+        )
+
+    state = _ledger_state(_read_ledger(common, rid))
+    scratch = ws_path / ".agent-flow-scratch"
+    scratch.mkdir(parents=True, exist_ok=True)
+    (scratch / "handoff.json").write_text(
+        json.dumps(_handoff_doc(ws_path, state)),
+        encoding="utf-8",
+    )
+
+    # 4. Run first continue (verify -> review -> spec_check -> done for fixture).
+    cont = af_cmd("continue", "--run", rid, cwd=ws_path)
+    if mode == "first-continue":
+        decision = None
+        if cont.stdout:
+            try:
+                decision = harness.parse_report(cont).get("decision", {}).get("decision")
+            except json.JSONDecodeError:
+                decision = None
+        return {
+            "run": rid,
+            "ws": str(ws_path),
+            "mode": mode,
+            "continue_rc": cont.returncode,
+            "decision": decision,
+        }
+
+    assert cont.returncode == 0, cont.stdout + cont.stderr
+    decision = harness.parse_report(cont).get("decision", {}).get("decision")
+
+    for _ in range(6):
+        if decision == "done":
+            break
+        assert decision not in ("blocked", "aborted"), f"unexpected terminal non-done decision: {cont.stdout}"
+        cont = af_cmd("continue", "--run", rid, cwd=ws_path)
+        assert cont.returncode == 0, cont.stdout + cont.stderr
+        decision = harness.parse_report(cont).get("decision", {}).get("decision")
+
+    assert decision == "done", f"did not reach done: {cont.stdout}{cont.stderr}"
+    vd = af_cmd("verify-done", "--run", rid, cwd=ws_path)
+    assert vd.returncode == 0, vd.stdout + vd.stderr
+    vd_body = harness.parse_report(vd)
+    assert vd_body.get("verdict") == "done", vd_body
+    return {"run": rid, "ws": str(ws_path), "mode": mode, "decision": "done"}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Drive an agent-flow run in session mode (S37).")
+    parser.add_argument("--repo", default=".", help="Leader repo or worktree directory")
+    parser.add_argument("--run", default=None, help="Run UUIDv7 (defaults to AF_RUN or single active run)")
+    parser.add_argument("--af-bin", default=None, help="Path to af binary")
+    parser.add_argument("--mode", choices=("done", "first-continue"), default="done")
+    args = parser.parse_args(argv)
+
+    result = drive_session(
+        args.repo,
+        run_id=args.run,
+        af_bin=args.af_bin,
+        mode=args.mode,
+    )
+    print(json.dumps(result))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

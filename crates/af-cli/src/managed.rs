@@ -803,7 +803,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         return Err(fail("secret_shaped managed argv rejected before launch"));
     }
     let argv_digest = sha256_hex(&serde_json::to_vec(&args).map_err(io_fail)?);
-    let mut call = json!({"call_id": start::nonce().map_err(io_fail)?, "kind": "worker", "model_requested": model, "model_observed": null, "kit_version": VERSION, "status": "incomplete", "attempt": n, "node_invocation": inv, "started": crate::now_rfc3339(), "ended": null, "usd": null});
+    let mut call = json!({"call_id": start::nonce().map_err(io_fail)?, "kind": "worker", "model_requested": model, "model_observed": null, "kit_version": VERSION, "status": "incomplete", "attempt": n, "node_invocation": inv, "started": crate::seams::record_ts(), "ended": null, "usd": null});
     if let Some(v) = reserved {
         call["reserved_usd"] = json!(v);
     }
@@ -925,7 +925,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         .then(|| af_review::usage::claude_json(&outcome.stdout))
         .flatten();
     call["status"] = json!("unobserved");
-    call["ended"] = json!(crate::now_rfc3339());
+    call["ended"] = json!(crate::seams::record_ts());
     if let Some(u) = usage {
         call["status"] = json!("observed");
         call["model_observed"] = json!(u.model);
@@ -964,7 +964,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
         let mut error = serde_json::to_value(error).map_err(io_fail)?;
         error["call_id"] = call["call_id"].clone();
         error["kind"] = json!("worker");
-        error["observed_at"] = json!(crate::now_rfc3339());
+        error["observed_at"] = json!(crate::seams::record_ts());
         errors.push(error);
     }
     for error in errors {
@@ -1261,8 +1261,7 @@ fn collect(cx: &Context) -> Outcome {
         })
         .ok_or_else(unknown)?;
     let entry = cx.w.common.join("worktrees").join(&identity.entry);
-    let meta = fs::symlink_metadata(&entry).map_err(io_fail)?;
-    if !meta.is_dir() || meta.dev() != identity.dev || meta.ino() != identity.ino {
+    if !af_boundary::repo::entry_matches(&entry, identity.dev, identity.ino).map_err(io_fail)? {
         return Err(unknown());
     }
     let index = entry.join("index");
@@ -2357,8 +2356,7 @@ pub(crate) fn observe_tree(
             })
             .ok_or_else(unknown)?;
         let entry = common.join("worktrees").join(&identity.entry);
-        let meta = fs::symlink_metadata(&entry).map_err(io_fail)?;
-        if !meta.is_dir() || meta.dev() != identity.dev || meta.ino() != identity.ino {
+        if !af_boundary::repo::entry_matches(&entry, identity.dev, identity.ino).map_err(io_fail)? {
             return Err(unknown());
         }
         let index = entry.join("index");

@@ -60,6 +60,7 @@ mod review_excerpt;
 mod routing;
 mod runsel;
 mod sandbox_cmd;
+mod seams;
 mod skill_apply;
 mod skill_cmd;
 mod skill_source;
@@ -241,6 +242,8 @@ enum Command {
     Recorder(recorder::Recorder),
     Gc(bool),
     Doctor(bool),
+    #[cfg(feature = "test-seams")]
+    DoctorSeamSelftest,
 }
 
 /// A full, lowercase, hyphenated UUIDv7 (design §6 `--run <id>`).
@@ -363,6 +366,8 @@ fn parse(args: &[String]) -> Option<Command> {
         ["gc", rest @ ..] => af_install::gc::parse(rest).map(Command::Gc),
         ["doctor"] => Some(Command::Doctor(false)),
         ["doctor", "--refresh"] => Some(Command::Doctor(true)),
+        #[cfg(feature = "test-seams")]
+        ["doctor", "--seam-selftest"] => Some(Command::DoctorSeamSelftest),
         ["stack", _, ..] => Some(Command::Stack(args[1..].to_vec())),
         ["skill", ..] => Some(Command::Skill(args[1..].to_vec())),
         _ => None,
@@ -701,6 +706,8 @@ fn run(command: &Command) -> Outcome {
         Command::Skill(args) => skill_cmd::run(args),
         Command::Gc(apply) => gc(*apply),
         Command::Doctor(refresh) => doctor::run(*refresh),
+        #[cfg(feature = "test-seams")]
+        Command::DoctorSeamSelftest => seams::selftest(),
         Command::RoutingTable => routing::table_bytes()
             .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .map(|text| (text.to_owned(), 0))

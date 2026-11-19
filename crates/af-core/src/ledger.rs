@@ -65,8 +65,13 @@ pub struct Read {
 }
 
 /// Lowercase hex sha256.
+/// Lowercase raw SHA-256 digest of `bytes`.
+pub fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    hex::encode(sha256_bytes(bytes))
 }
 
 /// An incremental sha256: the same lowercase hex as [`sha256_hex`] over the
