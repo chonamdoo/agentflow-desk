@@ -2998,10 +2998,6 @@ fn archive_entry(
 /// are kept beside it and sealed into the archive, and the sidecar terminal
 /// marker `aborted.json` is written. All under the run lock. A ledger name that
 /// is not a regular file gets the marker only (`abort_unreadable_ledger`).
-pub fn abort_cmd(sel: &Select) -> Outcome {
-    abort_cmd_with_opts(sel, None, None)
-}
-
 pub fn abort_cmd_with_opts(
     sel: &Select,
     cause: Option<&str>,
@@ -3057,7 +3053,7 @@ pub fn abort_cmd_with_opts(
             }
             Ok(None) => {}
             Err(e) if crate::journal::exists(&w.common, &run) => {
-                return Err((format!("af: control_ledger: {e}\n"), 1));
+                return Err((format!("control_ledger: {e}"), 1));
             }
             Err(_) => {}
         }

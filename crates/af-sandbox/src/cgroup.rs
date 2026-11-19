@@ -1652,6 +1652,22 @@ mod linux {
             Self::from_dir(state, true, false)
         }
 
+        /// Open an already-existing cgroup2 root at `path` (read-only; never creates directories).
+        /// Returns `Ok(None)` if `path` does not exist (`NotFound`), `Ok(Some(Root))` if valid,
+        /// and `Err` if opening or cgroup2 verification fails.
+        pub fn open_existing_path(path: &Path) -> io::Result<Option<Root>> {
+            match open_verified_cgroup2_root(path) {
+                Ok((root_fd, actual_path, mnt_id)) => Ok(Some(Root {
+                    dir: root_fd,
+                    path: actual_path,
+                    mnt_id,
+                    grade: GRADE_A.to_owned(),
+                })),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        }
+
         fn from_dir(
             dir: &Path,
             allow_missing_dir: bool,
@@ -2696,6 +2712,10 @@ mod stub {
                 None => Ok(None),
                 Some(_) => unsupported(),
             }
+        }
+
+        pub fn open_existing_path(_path: &Path) -> io::Result<Option<Root>> {
+            Ok(None)
         }
 
         pub fn ensure_from_run(run_dir: &Path) -> Result<Option<Root>, InitError> {

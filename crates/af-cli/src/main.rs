@@ -722,15 +722,11 @@ fn run(command: &Command) -> Outcome {
                     .saturating_duration_since(std::time::Instant::now())
                     .min(std::time::Duration::from_secs(2));
                 control::sweep_current_repo_capped(sweep_cap);
-                if opts.cause.is_none() && opts.budget.is_none() {
-                    lifecycle::abort_cmd(&opts.select)
-                } else {
-                    lifecycle::abort_cmd_with_opts(
-                        &opts.select,
-                        opts.cause.as_deref(),
-                        opts.budget.map(|_| budget_deadline),
-                    )
-                }
+                lifecycle::abort_cmd_with_opts(
+                    &opts.select,
+                    opts.cause.as_deref(),
+                    Some(budget_deadline),
+                )
             }
         }
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),

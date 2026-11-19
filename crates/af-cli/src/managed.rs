@@ -2521,8 +2521,18 @@ pub(crate) fn stop_replaced(records: &[Record], task: &str, attempt: u64) -> boo
 
 /// Cancel running branch generations (one task, or all for abort): an
 /// `attempt.cancelled` and a stop request to the original supervisor only.
-fn cancel_branches(cx: &Context, requested: Option<&str>) -> Outcome {
-    let lock = cx.dir.lock().map_err(io_fail)?;
+fn cancel_branches(
+    cx: &Context,
+    requested: Option<&str>,
+    deadline: Option<std::time::Instant>,
+) -> Outcome {
+    let lock = match deadline {
+        Some(d) => cx
+            .dir
+            .lock_timeout(d.saturating_duration_since(std::time::Instant::now()))
+            .map_err(io_fail)?,
+        None => cx.dir.lock().map_err(io_fail)?,
+    };
     let records = cx.read()?;
     if runsel::ended(&records) {
         return Err(fail("managed run has ended; nothing signalled"));
@@ -2572,7 +2582,7 @@ fn cancel_with_deadline(
     deadline: Option<std::time::Instant>,
 ) -> Outcome {
     if parallel(&cx.read()?) {
-        return cancel_branches(cx, requested);
+        return cancel_branches(cx, requested, deadline);
     }
     let lock = match deadline {
         Some(d) => cx

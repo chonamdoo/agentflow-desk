@@ -1220,11 +1220,50 @@ def test_second_start_same_origin_while_run_live(tmp_path: Path):
     )
     assert run2.run_id != run1.run_id
 
-    # After second run starts for the same origin, cards[] must still contain exactly one card for it.
+    # After second run starts for the same origin, cards[] must still contain exactly one card for it,
+    # and read-only status --board MUST NOT create requests.guard.lock (#125 #8).
+    guard_lock = repo.common / "agent-flow" / "requests.guard.lock"
+    assert not guard_lock.exists()
     board2 = harness.run_af_env(["status", "--board"], cwd=repo.path, binary=seam_af, state_root=state, home=home)
     assert board2.returncode == 0, board2.stdout + board2.stderr
+    assert not guard_lock.exists(), "read-only status --board must not create requests.guard.lock!"
     cards2 = [c for c in json.loads(board2.stdout).get("cards", []) if c.get("origin") == "card:live1"]
     assert len(cards2) == 1 and cards2[0]["run"] == run2.run_id, cards2
+
+    # Abort run2, then start a legacy `--origin`-only run (no --request-id) for card:live1.
+    # A subsequent `--request-id` start for card:live1 MUST still detect the live legacy run (#124 M1, #125 M5).
+    ab2 = harness.run_af_env(["abort", "--origin", "card:live1"], cwd=repo.path, binary=seam_af, state_root=state, home=home)
+    assert ab2.returncode == 0, ab2.stdout + ab2.stderr
+    leg = harness.run_af_env(
+        ["start", "--composition", harness.DEFAULT_COMPOSITION, "--spec", str(spec), "--origin", "card:live1"],
+        env=_with_outer_disable(),
+        cwd=repo.path,
+        binary=seam_af,
+        state_root=state,
+        home=home,
+    )
+    assert leg.returncode == 0, leg.stdout + leg.stderr
+    dup_after_leg = harness.run_af_env(
+        [
+            "start",
+            "--composition",
+            harness.DEFAULT_COMPOSITION,
+            "--spec",
+            str(spec),
+            "--request-id",
+            _req_id(),
+            "--origin",
+            "card:live1",
+        ],
+        env=_with_outer_disable(),
+        cwd=repo.path,
+        binary=seam_af,
+        state_root=state,
+        home=home,
+    )
+    assert dup_after_leg.returncode == 2 and "conflict_state" in dup_after_leg.stdout, (
+        f"expected conflict_state against legacy --origin run, got rc={dup_after_leg.returncode}: {dup_after_leg.stdout}{dup_after_leg.stderr}"
+    )
 
 
 def test_secret_shaped_arg_is_not_recorded(tmp_path: Path):
@@ -1627,9 +1666,31 @@ def test_request_id_requires_valid_uuid(tmp_path: Path):
     )
     assert ab_up.returncode == 0, ab_up.stdout + ab_up.stderr
 
-    # Verify fail-closed on a REAL populated start-<id> (populated == 1) AND pre-genesis abort --run S5 (#113 #3, #114 #1/#12).
+    # Verify fail-closed on a REAL populated start-<id> (populated == 1 via setsid hook descendant
+    # surviving -pgid fallback when AF_TEST_DISABLE=cgroup_kill per §13) AND pre-genesis abort --run S5
+    # (#113 #3, #114 #1/#12, #124 #3).
     req_fc = _req_id()
     state_fc = tmp_path / "state-fc"
+    real_git = shutil.which("git") or "/usr/bin/git"
+    wrapper_fc = _write_hook_git_wrapper(tmp_path / "git-wrapper-fc.sh", real_git)
+    repo_fc = harness.new_repo(
+        tmp_path / "repo-fc",
+        binary=seam_af,
+        state_root=state_fc,
+        home=home_s,
+        install_args=("--ci", "--toolchain", f"git={wrapper_fc}"),
+    )
+    fc_hook_pid_file = tmp_path / "fc-hook.pid"
+    fc_hook = repo_fc.common / "hooks" / "post-checkout"
+    fc_hook.parent.mkdir(parents=True, exist_ok=True)
+    fc_hook.write_text(
+        f"""#!/bin/sh
+setsid sh -c 'echo $$ > "{fc_hook_pid_file}"; exec sleep 60' </dev/null >/dev/null 2>&1 &
+exit 0
+""",
+        encoding="utf-8",
+    )
+    fc_hook.chmod(0o755)
     flog_fc = tmp_path / "fc-populated.log"
     with harness.scope_root_ctx(binary=seam_af, state_root=state_fc, home=home_s) as fc_scope_root:
         p_fc = harness.popen_af_env(
@@ -1645,27 +1706,34 @@ def test_request_id_requires_valid_uuid(tmp_path: Path):
                 "card:fcscope",
             ],
             env={"AF_TEST_FAULT": "start.worktree:hang", "AF_TEST_FAULT_LOG": str(flog_fc)},
-            cwd=repo_s.path,
+            cwd=repo_fc.path,
             binary=seam_af,
             state_root=state_fc,
             home=home_s,
         )
+        fc_hook_pid: int | None = None
         try:
             fc_line = _wait_requested_line(p_fc)
             fc_run = fc_line["run"]
             harness.wait_fault(flog_fc, "start.scope_joined", timeout=30.0)
             harness.wait_fault(flog_fc, "start.worktree", timeout=30.0)
-            assert _journal_path(repo_s.common, fc_run).is_file()
+            dl_hk = time.monotonic() + 10.0
+            while time.monotonic() < dl_hk and not fc_hook_pid_file.is_file():
+                time.sleep(0.05)
+            assert fc_hook_pid_file.is_file(), "fc post-checkout hook did not spawn setsid child"
+            fc_hook_pid = int(fc_hook_pid_file.read_text(encoding="utf-8").strip())
+            assert _journal_path(repo_fc.common, fc_run).is_file()
             start_cg = fc_scope_root / f"start-{req_fc}"
             assert start_cg.is_dir(), f"expected live start scope {start_cg}"
             assert "populated 1" in (start_cg / "cgroup.events").read_text(encoding="utf-8")
 
-            # With cgroup_kill disabled, start-<id> stays populated == 1 -> abort --request MUST fail closed (rc 4)
+            # With cgroup_kill disabled (falls back to -pgid on starter only), setsid descendant stays
+            # alive so start-<id> remains populated == 1 -> abort --request MUST fail closed (rc 4)
             # and MUST NOT roll back the start journal!
             ab_blocked = harness.run_af_env(
                 ["abort", "--request", req_fc, "--budget", "3"],
                 env={"AF_TEST_DISABLE": "cgroup_kill,guard,timer,sup_watch"},
-                cwd=repo_s.path,
+                cwd=repo_fc.path,
                 binary=seam_af,
                 state_root=state_fc,
                 home=home_s,
@@ -1674,7 +1742,7 @@ def test_request_id_requires_valid_uuid(tmp_path: Path):
             assert ab_blocked.returncode == 4, ab_blocked.stdout + ab_blocked.stderr
             body_blocked = json.loads(ab_blocked.stdout.strip())
             assert "start_scope" in body_blocked.get("pending", []), body_blocked
-            assert _journal_path(repo_s.common, fc_run).is_file(), (
+            assert _journal_path(repo_fc.common, fc_run).is_file(), (
                 "rollback_request MUST NOT run while start-<id> has populated == 1!"
             )
 
@@ -1682,21 +1750,22 @@ def test_request_id_requires_valid_uuid(tmp_path: Path):
             ab_run_blocked = harness.run_af_env(
                 ["abort", "--run", fc_run, "--budget", "3"],
                 env={"AF_TEST_DISABLE": "cgroup_kill,guard,timer,sup_watch"},
-                cwd=repo_s.path,
+                cwd=repo_fc.path,
                 binary=seam_af,
                 state_root=state_fc,
                 home=home_s,
                 timeout=20.0,
             )
             assert ab_run_blocked.returncode == 4, ab_run_blocked.stdout + ab_run_blocked.stderr
-            assert _journal_path(repo_s.common, fc_run).is_file(), (
+            assert _journal_path(repo_fc.common, fc_run).is_file(), (
                 "pre-genesis abort --run MUST NOT bypass S5 start_scope check!"
             )
 
-            # With cgroup_kill enabled, abort --request kills start-<id>, proves populated == 0, and cleans up!
+            # With cgroup_kill enabled, abort --request kills the entire start-<id> (incl. setsid child),
+            # proves populated == 0, and cleans up!
             ab_ok = harness.run_af_env(
                 ["abort", "--request", req_fc],
-                cwd=repo_s.path,
+                cwd=repo_fc.path,
                 binary=seam_af,
                 state_root=state_fc,
                 home=home_s,
@@ -1704,6 +1773,11 @@ def test_request_id_requires_valid_uuid(tmp_path: Path):
             )
             assert ab_ok.returncode == 0, ab_ok.stdout + ab_ok.stderr
             p_fc.wait(timeout=10.0)
-            assert not _journal_path(repo_s.common, fc_run).exists()
+            assert not _journal_path(repo_fc.common, fc_run).exists()
         finally:
+            if fc_hook_pid is not None and fc_hook_pid > 1:
+                try:
+                    os.killpg(fc_hook_pid, signal.SIGKILL)
+                except OSError:
+                    _kill_pid(fc_hook_pid)
             _cleanup_proc(p_fc)

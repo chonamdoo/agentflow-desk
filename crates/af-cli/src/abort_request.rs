@@ -30,7 +30,8 @@ pub fn run_with_deadline(
 
     let state_dir =
         af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
-    let in_scope_initial = control::self_in_scope(None, state_dir.as_deref(), None);
+    let scope_initial = control::self_in_scope_checked(None, state_dir.as_deref(), None);
+    let confirmed_out_of_scope_initial = matches!(scope_initial, Ok(false));
 
     // Sweep other tombstoned requests within our remaining budget (max 2s) before acting.
     let sweep_cap = budget_deadline
@@ -38,17 +39,23 @@ pub fn run_with_deadline(
         .min(Duration::from_secs(2));
     control::sweep_tombstoned_requests(&leader, &common, sweep_cap, opts.request.as_deref());
 
-    // Acquire control.lock using overall `budget_deadline` (NOT capped at 5s!) so 5s holder-kill
-    // triggers in production builds with remaining budget for pidfd wait + re-acquisition (#113 #2).
-    let lock_policy = if in_scope_initial {
-        HolderKillPolicy::Never
+    // Out-of-scope callers use overall `budget_deadline` with `AfterWaitOrAge(5s)` (#113 #2);
+    // in-scope/unknown-scope callers cap `control.lock` wait at 5s with `Never` (§6.5, #124 #7).
+    let (ctl_lock_deadline, lock_policy) = if confirmed_out_of_scope_initial {
+        (
+            budget_deadline,
+            HolderKillPolicy::AfterWaitOrAge(Duration::from_secs(5)),
+        )
     } else {
-        HolderKillPolicy::AfterWaitOrAge(Duration::from_secs(5))
+        (
+            budget_deadline.min(Instant::now() + Duration::from_secs(5)),
+            HolderKillPolicy::Never,
+        )
     };
     let ctl_lock = TimedLock::acquire_until(
         &control_lock_path(&common),
         "abort-request",
-        budget_deadline,
+        ctl_lock_deadline,
         lock_policy,
     )
     .map_err(|e| match e {
@@ -150,11 +157,16 @@ pub fn run_with_deadline(
     // Fault point immediately after tombstone is durable (CONTRACTS.md §13).
     crate::seams::fault("abort.tombstoned")?;
 
-    // Check caller scope (§5.3, non-poisoning): in-scope callers stop here with rc 4
-    // and NEVER open or modify cgroup files (#114 #5).
-    if in_scope_initial
-        || control::self_in_scope(None, state_dir.as_deref(), req.scope_root.as_deref())
-    {
+    // Check caller scope (§5.3, non-poisoning, fail-closed on error): pass target run_dir
+    // if present (#125 B2). In-scope or scope-check-error callers stop here with rc 4 and
+    // NEVER open or modify cgroup files (#114 #5).
+    let run_dir = common.join("agent-flow").join("runs").join(&req.run);
+    let scope_after = control::self_in_scope_checked(
+        Some(&run_dir),
+        state_dir.as_deref(),
+        req.scope_root.as_deref(),
+    );
+    if !confirmed_out_of_scope_initial || !matches!(scope_after, Ok(false)) {
         let pending = control::pending_for_request(&common, &req, true, false);
         let body = json!({
             "accepted": true,
@@ -200,7 +212,7 @@ pub fn run_with_deadline(
         Ok((crate::line(&body), 0))
     } else {
         let mut recovery = Vec::new();
-        if control::ensure_request_guard(&leader, &common) {
+        if control::ensure_request_guard(&leader, &common, budget_deadline) {
             recovery.push("guard");
         }
         recovery.push("next_af_call");

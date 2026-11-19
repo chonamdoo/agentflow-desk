@@ -206,14 +206,16 @@ impl Ctl {
                 }
             }
         };
-        let out = out_rx
-            .recv_timeout(call_deadline.saturating_duration_since(Instant::now()))
-            .map_err(|_| Failure {
-                detail: format!("git {what}: timed out draining stdout"),
-            })?;
-        let err = err_rx
-            .recv_timeout(call_deadline.saturating_duration_since(Instant::now()))
-            .unwrap_or_default();
+        let drain_grace = call_deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50));
+        let out = out_rx.recv_timeout(drain_grace).map_err(|_| Failure {
+            detail: format!("git {what}: timed out draining stdout"),
+        })?;
+        let err_grace = call_deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50));
+        let err = err_rx.recv_timeout(err_grace).unwrap_or_default();
         Ok((status.code().unwrap_or(-1), out, err))
     }
 

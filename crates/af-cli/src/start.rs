@@ -4991,61 +4991,69 @@ fn prepare_request(opts: &mut Options, ctx: &Ctx, caller_in_scope: bool) -> R<Pr
     seam_fault("start.requested")?;
 
     // Step 5a: join start scope `start-<request_id>` (CONTRACTS.md §4.6, Design Change #62).
-    // Fail closed with §11 `no_scope` if active root validation fails (#113 #1/#10).
+    // Fail closed with §11 `no_scope` if scope check or active root validation fails (#113 #1/#10, #125 B2).
     if !crate::seams::disabled("start_scope")
         && let Some(ref sr) = scope_root
         && !caller_in_scope
-        && !crate::control::self_in_scope(None, Some(&state), Some(sr))
     {
-        let root = crate::control::open_root_for_scope_checked(Some(&state), Some(sr))
+        let in_scope_now = crate::control::self_in_scope_checked(None, Some(&state), Some(sr))
             .map_err(|e| Refusal {
                 rc: 78,
                 code: "no_scope",
-                message: format!("start scope root: {e}"),
-                extra: Map::new(),
-            })?
-            .ok_or_else(|| Refusal {
-                rc: 78,
-                code: "no_scope",
-                message: format!("start scope root {sr:?} unavailable"),
+                message: format!("start scope check failed: {e}"),
                 extra: Map::new(),
             })?;
-        let start_leaf = root
-            .start_scope_with_prefix(req_id, crate::control::use_legacy_start_scope_prefix())
-            .map_err(|e| fail("io", format!("start scope: {e}")))?;
-        let populated = start_leaf
-            .populated()
-            .map_err(|e| fail("io", format!("start scope populated: {e}")))?;
-        if populated {
-            if crate::control::start_scope_has_live_starter(&ctx.common, &start_leaf) {
-                return Err(Refusal {
-                    rc: 3,
-                    code: "busy",
-                    message: format!(
-                        "start request {req_id} already has a live starter in its start scope"
-                    ),
+        if !in_scope_now {
+            let root = crate::control::open_root_for_scope_checked(Some(&state), Some(sr))
+                .map_err(|e| Refusal {
+                    rc: 78,
+                    code: "no_scope",
+                    message: format!("start scope root: {e}"),
                     extra: Map::new(),
-                });
-            }
-            let emptied = start_leaf
-                .kill(std::time::Instant::now() + std::time::Duration::from_secs(5))
-                .map_err(|e| fail("io", format!("start scope orphan kill: {e}")))?;
-            let still_populated = start_leaf
+                })?
+                .ok_or_else(|| Refusal {
+                    rc: 78,
+                    code: "no_scope",
+                    message: format!("start scope root {sr:?} unavailable"),
+                    extra: Map::new(),
+                })?;
+            let start_leaf = root
+                .start_scope_with_prefix(req_id, crate::control::use_legacy_start_scope_prefix())
+                .map_err(|e| fail("io", format!("start scope: {e}")))?;
+            let populated = start_leaf
                 .populated()
-                .map_err(|e| fail("io", format!("start scope populated after kill: {e}")))?;
-            if !emptied || still_populated {
-                return Err(fail(
-                    "io",
-                    format!(
-                        "failed to prove start scope for request {req_id} empty before joining"
-                    ),
-                ));
+                .map_err(|e| fail("io", format!("start scope populated: {e}")))?;
+            if populated {
+                if crate::control::start_scope_has_live_starter(&ctx.common, &start_leaf) {
+                    return Err(Refusal {
+                        rc: 3,
+                        code: "busy",
+                        message: format!(
+                            "start request {req_id} already has a live starter in its start scope"
+                        ),
+                        extra: Map::new(),
+                    });
+                }
+                let emptied = start_leaf
+                    .kill(std::time::Instant::now() + std::time::Duration::from_secs(5))
+                    .map_err(|e| fail("io", format!("start scope orphan kill: {e}")))?;
+                let still_populated = start_leaf
+                    .populated()
+                    .map_err(|e| fail("io", format!("start scope populated after kill: {e}")))?;
+                if !emptied || still_populated {
+                    return Err(fail(
+                        "io",
+                        format!(
+                            "failed to prove start scope for request {req_id} empty before joining"
+                        ),
+                    ));
+                }
             }
+            start_leaf
+                .join_self()
+                .map_err(|e| fail("io", format!("start scope join: {e}")))?;
+            seam_fault("start.scope_joined")?;
         }
-        start_leaf
-            .join_self()
-            .map_err(|e| fail("io", format!("start scope join: {e}")))?;
-        seam_fault("start.scope_joined")?;
     }
 
     seam_fault("start.before_create_lock")?;
@@ -5142,41 +5150,59 @@ fn write_with_lock(
             drop(held);
         }
         Err(_) => {
-            // S5 (#114 #2): on ANY post-Step-5 error for a request_id, re-check control.jsonl
-            // under control.lock for a tombstone BEFORE self-rolling back!
+            // S5 (#114 #2, #125 B1): on ANY post-Step-5 error for a request_id, acquire
+            // `control.lock` (strict lock order `worktree-create.lock` -> `control.lock`)
+            // and HOLD it across `j.undo()` so no concurrent `abort --request` can write a
+            // tombstone between the check and rollback!
             let mut skip_self_rollback = false;
+            let mut held_ctl_lock = None;
             if let Some(ref req_id) = plan.request_id {
-                let ctl_check = crate::control::TimedLock::acquire(
+                match crate::control::TimedLock::acquire(
                     &crate::control::control_lock_path(&ctx.common),
                     "start-err-check",
                     std::time::Duration::from_secs(5),
                     crate::control::HolderKillPolicy::Never,
-                )
-                .ok()
-                .and_then(|_l| crate::control::read(&ctx.common).ok());
-                match ctl_check {
-                    Some(Some(st)) if st.cancellation(req_id).is_some() => {
-                        skip_self_rollback = true;
-                        result = Err(refuse(
-                            "start_cancelled",
-                            format!("start request {req_id} was cancelled"),
-                        ));
-                    }
-                    Some(_) => {}
-                    None => {
-                        // Cannot confirm absence of tombstone -> fail closed: do not self-rollback.
+                ) {
+                    Ok(ctl_lock) => match crate::control::read(&ctx.common) {
+                        Ok(Some(st)) if st.cancellation(req_id).is_some() => {
+                            skip_self_rollback = true;
+                            result = Err(refuse(
+                                "start_cancelled",
+                                format!("start request {req_id} was cancelled"),
+                            ));
+                        }
+                        Ok(_) => {
+                            if !crate::seams::disabled("start_scope")
+                                && !matches!(
+                                    crate::control::start_scope_has_foreign_members(
+                                        Some(&plan.state),
+                                        plan.scope_root.as_deref(),
+                                        req_id,
+                                    ),
+                                    Ok(false)
+                                )
+                            {
+                                skip_self_rollback = true;
+                            } else {
+                                held_ctl_lock = Some(ctl_lock);
+                            }
+                        }
+                        Err(_) => {
+                            skip_self_rollback = true;
+                        }
+                    },
+                    Err(_) => {
                         skip_self_rollback = true;
                     }
                 }
             }
             if skip_self_rollback {
+                drop(held_ctl_lock);
                 drop(held);
             } else {
                 if fault("fail_before_claim_slow") {
                     std::thread::sleep(std::time::Duration::from_millis(1500));
                 }
-                // For K7 request/origin starts, once genesis is published under control.lock
-                // (Step 7), never delete/un-commit genesis on a subsequent claim failure (#83 #12).
                 let undo_mode = if (plan.request_id.is_some() || plan.origin.is_some())
                     && crate::control::ledger_exists(&ctx.common, &plan.run)
                 {
@@ -5191,6 +5217,7 @@ fn write_with_lock(
                     j.last_error = Some(done.left.join("; "));
                     let _ = j.save(&ctx.common);
                 }
+                drop(held_ctl_lock);
                 drop(held);
             }
         }
@@ -5460,16 +5487,36 @@ fn write_journaled(
 }
 
 pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
-    let mut opts = parse(args).map_err(|e| (format!("start: {e}\n{USAGE}"), 2))?;
+    let has_k7_flag = args.iter().any(|a| {
+        a == "--request-id"
+            || a.starts_with("--request-id=")
+            || a == "--origin"
+            || a.starts_with("--origin=")
+    });
+    let mut opts = parse(args).map_err(|e| {
+        if has_k7_flag {
+            (format!("invalid_args: {e}\n{USAGE}"), 2)
+        } else {
+            (format!("start: {e}\n{USAGE}"), 2)
+        }
+    })?;
     let k7_mode = opts.request_id.is_some() || opts.origin.is_some();
     let outcome = (|| -> R<(String, u8)> {
         let ctx = context(&opts)?;
         // Step 0: validate ALL args (and canonicalize request_id) before sweep and control.jsonl.
         validate_step0(&mut opts, &ctx)?;
-        // Capture caller scope ONCE before joining our own `start-<request_id>` (#113 #5, #114 #7)
-        // so joining our own start scope does NOT disable §6.5(c) >60s holder-kill on create_lock.
+        // Capture caller scope ONCE before joining our own `start-<request_id>` (#113 #5, #114 #7, #125 B2).
         let state = state_root()?;
-        let caller_in_scope = crate::control::self_in_scope(None, Some(&state), None);
+        if let Some(why) = unsafe_dir(&state) {
+            return Err(refuse("state_root", why));
+        }
+        let caller_in_scope = crate::control::self_in_scope_checked(None, Some(&state), None)
+            .map_err(|e| Refusal {
+                rc: 78,
+                code: "no_scope",
+                message: format!("scope check failed: {e}"),
+                extra: Map::new(),
+            })?;
         // Out-of-scope sweep of prior tombstoned requests AFTER Step 0 validation (CONTRACTS.md §6.6).
         crate::control::sweep_tombstoned_requests(
             &ctx.leader,
@@ -5532,19 +5579,49 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 }
                 if journal::exists(&ctx.common, rid) {
                     let rb_lock = acquire_create_lock()?;
+                    // S5 (#125 B1): hold `control.lock` under `worktree-create.lock` while verifying
+                    // absence of tombstone and executing `rollback_request()`.
+                    let rb_ctl_lock = crate::control::TimedLock::acquire(
+                        &crate::control::control_lock_path(&ctx.common),
+                        "start-pre-rollback",
+                        std::time::Duration::from_secs(5),
+                        crate::control::HolderKillPolicy::Never,
+                    )
+                    .map_err(|e| match e {
+                        crate::control::LockError::Busy(m) => Refusal {
+                            rc: 3,
+                            code: "busy",
+                            message: m,
+                            extra: Map::new(),
+                        },
+                        crate::control::LockError::Io(ioe) => {
+                            fail("io", format!("control.lock: {ioe}"))
+                        }
+                    })?;
+                    let fresh_ctl = crate::control::read(&ctx.common)
+                        .map_err(|e| fail("io", format!("{e}")))?
+                        .unwrap_or_default();
+                    if fresh_ctl.cancellation(req_id).is_some() {
+                        drop(rb_ctl_lock);
+                        drop(rb_lock);
+                        return Err(refuse(
+                            "start_cancelled",
+                            format!("start request {req_id} was cancelled"),
+                        ));
+                    }
                     match crate::control::run_ledger_state(&ctx.common, rid) {
                         crate::control::LedgerState::Valid(_, _) => {
+                            drop(rb_ctl_lock);
                             drop(rb_lock);
                             return existing_run_report(&ctx, rid);
                         }
                         crate::control::LedgerState::Corrupt(why) => {
+                            drop(rb_ctl_lock);
                             drop(rb_lock);
                             return Err(fail("io", why));
                         }
                         crate::control::LedgerState::Absent => {}
                     }
-                    // S5 (#114 #2): under create_lock, verify no foreign/descendant members remain
-                    // in `start-<req_id>` before rolling back an abandoned journal!
                     if !crate::seams::disabled("start_scope") {
                         match crate::control::start_scope_has_foreign_members(
                             Some(&state),
@@ -5553,6 +5630,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                         ) {
                             Ok(false) => {}
                             Ok(true) => {
+                                drop(rb_ctl_lock);
                                 drop(rb_lock);
                                 return Err(Refusal {
                                     rc: 3,
@@ -5564,6 +5642,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                                 });
                             }
                             Err(why) => {
+                                drop(rb_ctl_lock);
                                 drop(rb_lock);
                                 return Err(fail("io", why));
                             }
@@ -5581,10 +5660,12 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                         )
                         .map_err(|e| fail("io", format!("start journal rollback: {e}")))?;
                         if undone.committed {
+                            drop(rb_ctl_lock);
                             drop(rb_lock);
                             return existing_run_report(&ctx, rid);
                         }
                         if !undone.left.is_empty() {
+                            drop(rb_ctl_lock);
                             drop(rb_lock);
                             return Err(fail(
                                 "io",
@@ -5595,6 +5676,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                             ));
                         }
                     }
+                    drop(rb_ctl_lock);
                     drop(rb_lock);
                 }
             }
@@ -5608,10 +5690,28 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
         // re-check tombstone/genesis, roll back any dead starter's journal, then write.
         let create_lock = acquire_create_lock()?;
         if let Some(ref req_id) = opts.request_id {
+            // S5 (#125 B1): hold `control.lock` under `worktree-create.lock` across tombstone check
+            // and any Step-6 `rollback_request()` so cancellation cannot interleave!
+            let s6_ctl_lock = crate::control::TimedLock::acquire(
+                &crate::control::control_lock_path(&ctx.common),
+                "start-step6-check",
+                std::time::Duration::from_secs(5),
+                crate::control::HolderKillPolicy::Never,
+            )
+            .map_err(|e| match e {
+                crate::control::LockError::Busy(m) => Refusal {
+                    rc: 3,
+                    code: "busy",
+                    message: m,
+                    extra: Map::new(),
+                },
+                crate::control::LockError::Io(ioe) => fail("io", format!("control.lock: {ioe}")),
+            })?;
             let ctl_state = crate::control::read(&ctx.common)
                 .map_err(|e| fail("io", format!("{e}")))?
                 .unwrap_or_default();
             if ctl_state.cancellation(req_id).is_some() {
+                drop(s6_ctl_lock);
                 drop(create_lock);
                 return Err(refuse(
                     "start_cancelled",
@@ -5621,10 +5721,12 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
             if let Some(ref rid) = pre_run {
                 match crate::control::run_ledger_state(&ctx.common, rid) {
                     crate::control::LedgerState::Valid(_, _) => {
+                        drop(s6_ctl_lock);
                         drop(create_lock);
                         return existing_run_report(&ctx, rid);
                     }
                     crate::control::LedgerState::Corrupt(why) => {
+                        drop(s6_ctl_lock);
                         drop(create_lock);
                         return Err(fail("io", why));
                     }
@@ -5639,6 +5741,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                         ) {
                             Ok(false) => {}
                             Ok(true) => {
+                                drop(s6_ctl_lock);
                                 drop(create_lock);
                                 return Err(Refusal {
                                     rc: 3,
@@ -5650,6 +5753,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                                 });
                             }
                             Err(why) => {
+                                drop(s6_ctl_lock);
                                 drop(create_lock);
                                 return Err(fail("io", why));
                             }
@@ -5666,10 +5770,12 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                     )
                     .map_err(|e| fail("io", format!("start journal rollback: {e}")))?;
                     if undone.committed {
+                        drop(s6_ctl_lock);
                         drop(create_lock);
                         return existing_run_report(&ctx, rid);
                     }
                     if !undone.left.is_empty() {
+                        drop(s6_ctl_lock);
                         drop(create_lock);
                         return Err(fail(
                             "io",
@@ -5681,6 +5787,7 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                     }
                 }
             }
+            drop(s6_ctl_lock);
         }
         let write_outcome = write_with_lock(&ctx, &plan, &create_lock, caller_in_scope)?;
         drop(create_lock);
