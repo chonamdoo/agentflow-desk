@@ -69,6 +69,15 @@ pub struct RunDir {
 /// The held run lock. Dropping it releases the lock.
 pub struct RunLock {
     _file: File,
+    owner_dir: Option<OwnedFd>,
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        if let Some(ref dir) = self.owner_dir {
+            let _ = unlinkat(dir, "ledger.lock.owner", AtFlags::empty());
+        }
+    }
 }
 
 /// The held `commit.gate` flock serializing `abort.intent` publication with
@@ -458,7 +467,17 @@ impl RunDir {
         if !(same(LOCK) && same(LOCK_ANCHOR)) {
             return Err(replaced("was replaced while waiting for it"));
         }
-        Ok(RunLock { _file: file })
+        {
+            let owner_dir = self.dir.try_clone().ok();
+            if let Some(ref d) = owner_dir {
+                let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
+                crate::control::write_owner_in_dir_best_effort(d, "ledger.lock.owner", &verb);
+            }
+            Ok(RunLock {
+                _file: file,
+                owner_dir,
+            })
+        }
     }
 
     /// [`RunDir::lock`] but giving up after `timeout` (design §32.9 L1): the
@@ -496,7 +515,19 @@ impl RunDir {
                     if !(same(LOCK) && same(LOCK_ANCHOR)) {
                         return Err(replaced("was replaced while waiting for it"));
                     }
-                    return Ok(RunLock { _file: file });
+                    let owner_dir = self.dir.try_clone().ok();
+                    if let Some(ref d) = owner_dir {
+                        let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
+                        crate::control::write_owner_in_dir_best_effort(
+                            d,
+                            "ledger.lock.owner",
+                            &verb,
+                        );
+                    }
+                    return Ok(RunLock {
+                        _file: file,
+                        owner_dir,
+                    });
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(e)) => return Err(e),

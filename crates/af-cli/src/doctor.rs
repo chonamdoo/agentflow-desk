@@ -344,7 +344,10 @@ fn pin_state(pin: &Value) -> Result<bool, String> {
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return Err(format!("{path} is not an executable file"));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    // FIFO/symlink-safe bounded read (`O_NOFOLLOW|O_NONBLOCK` on resolved canonical file, #158 M6).
+    let canon = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = crate::control::read_regular_file_limited(&canon, 256 * 1024 * 1024)
+        .map_err(|e| format!("{path}: {e}"))?;
     Ok(af_install::fsutil::sha256_hex(&bytes) == pin["sha256"].as_str().unwrap_or(""))
 }
 
@@ -1098,19 +1101,43 @@ fn attach_scope_fields(
 ) {
     let scope = crate::scope::doctor_scope_json(leader, common, cwd);
     let self_info = crate::scope::doctor_self_json();
-    let mut seen_runs = std::collections::BTreeSet::new();
-    for entry in crate::board::pending_run_cleanups_ro(leader, common) {
-        if let Some(r) = entry["run"].as_str() {
-            seen_runs.insert(r.to_owned());
+    // Union board & scope pending entries per run ID so neither hides the other (#158 M10).
+    let mut by_run: BTreeMap<
+        String,
+        (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<String>,
+        ),
+    > = BTreeMap::new();
+    let mut other_entries = Vec::new();
+    for entry in crate::board::pending_run_cleanups_ro(leader, common)
+        .into_iter()
+        .chain(crate::scope::pending_cleanup_entries(leader, common))
+    {
+        if let Some(rid) = entry["run"].as_str() {
+            let (p_set, r_set) = by_run.entry(rid.to_owned()).or_default();
+            if let Some(arr) = entry["pending"].as_array() {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    p_set.insert(item.to_owned());
+                }
+            }
+            if let Some(arr) = entry["recovery"].as_array() {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    r_set.insert(item.to_owned());
+                }
+            }
+        } else {
+            other_entries.push(entry);
         }
-        req_pending.push(entry);
     }
-    for entry in crate::scope::pending_cleanup_entries(leader, common) {
-        if entry["run"].as_str().is_some_and(|r| seen_runs.contains(r)) {
-            continue;
-        }
-        req_pending.push(entry);
+    for (rid, (p_set, r_set)) in by_run {
+        req_pending.push(json!({
+            "run": rid,
+            "pending": p_set.into_iter().collect::<Vec<_>>(),
+            "recovery": r_set.into_iter().collect::<Vec<_>>(),
+        }));
     }
+    req_pending.extend(other_entries);
     let pending = Value::Array(req_pending);
     let recovery = json!({"timer": crate::control::systemd_user_timer_available()});
     let limits = json!([

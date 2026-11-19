@@ -118,7 +118,6 @@ pub struct PrOpened {
     pub run: String,
     pub sha: String,
     pub url: String,
-    #[serde(default)]
     pub number: u64,
 }
 
@@ -419,6 +418,13 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                         "line {lineno}: empty pr.opened sha"
                     )));
                 }
+                if p.number == 0
+                    || (!p.url.starts_with("https://") && !p.url.starts_with("http://"))
+                {
+                    return Err(ControlError::Corrupt(format!(
+                        "line {lineno}: invalid pr.opened url/number"
+                    )));
+                }
                 state.prs_by_run.insert(p.run.clone(), p.clone());
                 ControlPayload::PrOpened(p)
             }
@@ -472,7 +478,7 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
 /// Read and verify `<common>/agent-flow/control.jsonl` without following symlinks or blocking on FIFOs.
 /// Returns `Ok(None)` if the file does not exist yet.
 pub fn read(common: &Path) -> Result<Option<ControlState>, ControlError> {
-    if crate::seams::fault("ledger.corrupt_on_read").is_err() {
+    if crate::seams::fault_quiet("ledger.corrupt_on_read").is_err() {
         return Err(ControlError::Corrupt(
             "injected ledger.corrupt_on_read".to_owned(),
         ));
@@ -1953,16 +1959,19 @@ fn inspect_guard_holder(
 
 /// True if a valid single-instance request guard currently holds `requests.guard.lock` (strictly read-only).
 pub fn request_guard_is_valid(common: &Path) -> bool {
-    request_guard_is_valid_inner(common, false)
+    request_guard_is_valid_inner(common, true)
 }
 
 fn request_guard_is_valid_inner(common: &Path, require_pid_file: bool) -> bool {
     let Ok(Some((dir_fd, lock_file))) = open_guard_lock_file_ro(common) else {
         return false;
     };
-    // Strictly read-only (CONTRACTS.md §3.7, §6.6): inspect `/proc/locks` FLOCK holder
+    // Strictly read-only (CONTRACTS.md §3.7, §6.6): inspect `/proc/locks` FLOCK holders
     // without ever calling `flock()` / `try_lock()`.
-    if lock_file_flock_holder_pid(&lock_file).is_none() {
+    let Ok(holders) = lock_file_flock_holders_checked(&lock_file) else {
+        return false;
+    };
+    if holders.is_empty() || !holders.iter().all(|&pid| pid_outside_scope(pid)) {
         return false;
     }
     inspect_guard_holder(&dir_fd, &lock_file, require_pid_file) == GuardHolderState::Valid
@@ -2312,10 +2321,8 @@ pub fn pending_for_request(
                 Ok(Some(root)) => match root
                     .open_start_scope_with_prefix(&req.request_id, use_legacy_start_scope_prefix())
                 {
-                    Ok(Some(leaf)) => {
-                        if !matches!(leaf.populated(), Ok(false)) {
-                            pending.push("start_scope".to_owned());
-                        }
+                    Ok(Some(_leaf)) => {
+                        pending.push("start_scope".to_owned());
                     }
                     Ok(None) => {}
                     Err(_) => pending.push("start_scope".to_owned()),
@@ -2361,6 +2368,19 @@ pub fn pending_request_cleanups(common: &Path) -> Result<Vec<Value>, ControlErro
     Ok(out)
 }
 
+/// Best-effort write of `<lock>.owner` in an already-opened directory fd (`store.rs::RunLock`, #158 M7).
+pub fn write_owner_in_dir_best_effort(dir_fd: &OwnedFd, owner_name: &str, verb: &str) {
+    let pid = std::process::id();
+    let owner = LockOwner {
+        pid,
+        start_time: af_sandbox::supervise::start_time_of(pid).unwrap_or(0),
+        verb: verb.to_owned(),
+        since_boottime_ns: boottime_ns(),
+        boot_id: current_boot_id(),
+    };
+    let _ = write_owner_atomic_in_dir(dir_fd, owner_name, &owner);
+}
+
 /// Strictly read-only, FIFO/symlink-safe bounded file reader (CONTRACTS.md §3.7, §6.6).
 pub fn read_regular_file_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
     let fd = rustix::fs::open(
@@ -2390,25 +2410,105 @@ pub fn read_regular_file_limited(path: &Path, max_bytes: u64) -> io::Result<Vec<
     Ok(buf)
 }
 
-/// Strictly read-only `/proc/locks` `FLOCK` holder PID for an already-opened regular lock file.
-/// Never calls `flock()` or `try_lock()`.
+/// Strict numeric `/proc/locks` `FLOCK` holder PID parser (#158 M7):
+/// - Skips `->` waiting lines.
+/// - Parses `<major_hex>:<minor_hex>:<ino_dec>` numerically and compares against `(major, minor, ino)`.
+/// - Requires end-offset token (`EOF` or digits) to be present.
+/// - Returns ALL matching holder PIDs (`Err` if `/proc/locks` cannot be read -> fail-closed!).
 #[cfg(target_os = "linux")]
-pub fn lock_file_flock_holder_pid(file: &File) -> Option<u32> {
-    let st = fstat(file).ok()?;
+pub fn flock_holder_pids_checked(major: u32, minor: u32, ino: u64) -> io::Result<Vec<u32>> {
+    let content = fs::read_to_string("/proc/locks")?;
+    let mut pids = Vec::new();
+    for line in content.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // Format: `<n>: FLOCK ADVISORY WRITE <pid> <maj>:<min>:<ino> <start> <end>`
+        if fields.len() < 8 {
+            continue;
+        }
+        if fields[1] == "->" || fields[1] != "FLOCK" {
+            continue;
+        }
+        let Ok(pid) = fields[4].parse::<u32>() else {
+            continue;
+        };
+        let mut dev_parts = fields[5].split(':');
+        let (Some(maj_s), Some(min_s), Some(ino_s), None) = (
+            dev_parts.next(),
+            dev_parts.next(),
+            dev_parts.next(),
+            dev_parts.next(),
+        ) else {
+            continue;
+        };
+        let (Ok(maj), Ok(min), Ok(line_ino)) = (
+            u32::from_str_radix(maj_s, 16),
+            u32::from_str_radix(min_s, 16),
+            ino_s.parse::<u64>(),
+        ) else {
+            continue;
+        };
+        if maj != major || min != minor || line_ino != ino {
+            continue;
+        }
+        let end_tok = fields[7];
+        if end_tok != "EOF" && end_tok.parse::<u64>().is_err() {
+            continue;
+        }
+        if pid > 0 && !pids.contains(&pid) {
+            pids.push(pid);
+        }
+    }
+    Ok(pids)
+}
+
+/// Strictly read-only `/proc/locks` `FLOCK` holder PIDs for an already-opened regular lock file.
+/// Never calls `flock()` or `try_lock()`. Returns `Err` if `/proc/locks` is unreadable.
+#[cfg(target_os = "linux")]
+pub fn lock_file_flock_holders_checked(file: &File) -> io::Result<Vec<u32>> {
+    let st = fstat(file).map_err(io::Error::from)?;
     if (st.st_mode & 0o170000) != 0o100000 {
-        return None;
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "lock file is not regular",
+        ));
     }
     let dev = st.st_dev;
     let major = rustix::fs::major(dev);
     let minor = rustix::fs::minor(dev);
     let ino = st.st_ino;
-    flock_holder_pid(major, minor, ino)
+    flock_holder_pids_checked(major, minor, ino)
 }
 
-/// Non-Linux fallback for [`lock_file_flock_holder_pid`].
+/// Non-Linux fallback for [`lock_file_flock_holders_checked`].
 #[cfg(not(target_os = "linux"))]
-pub fn lock_file_flock_holder_pid(_file: &File) -> Option<u32> {
-    None
+pub fn lock_file_flock_holders_checked(_file: &File) -> io::Result<Vec<u32>> {
+    Ok(Vec::new())
+}
+
+/// True when `pid`'s cgroup path is NOT inside a `run-*`, `role-*`, or `start-*` scope (#158 M7).
+#[cfg(target_os = "linux")]
+pub fn pid_outside_scope(pid: u32) -> bool {
+    let Ok(cg) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return false;
+    };
+    for line in cg.lines() {
+        if let Some(path) = line.strip_prefix("0::") {
+            for seg in path.split('/').filter(|s| !s.is_empty()) {
+                if seg.starts_with("run-") || seg.starts_with("role-") || seg.starts_with("start-")
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
+    }
+    true
+}
+
+/// Non-Linux fallback for [`pid_outside_scope`].
+#[cfg(not(target_os = "linux"))]
+pub fn pid_outside_scope(_pid: u32) -> bool {
+    true
 }
 
 /// True when `pid` is alive and NOT stopped (`T`/`t`) or zombie/dead (`Z`/`X`/`x`),
@@ -2418,11 +2518,12 @@ pub fn pid_is_alive_not_stopped(pid: u32, start_time: Option<u64>, boot_id: Opti
     if pid == 0 {
         return false;
     }
-    if let Some(bid) = boot_id
-        && !bid.is_empty()
-    {
+    if let Some(bid) = boot_id {
+        if bid.is_empty() {
+            return false;
+        }
         let cur = current_boot_id();
-        if !cur.is_empty() && cur != bid {
+        if cur.is_empty() || cur != bid {
             return false;
         }
     }
@@ -2437,8 +2538,7 @@ pub fn pid_is_alive_not_stopped(pid: u32, start_time: Option<u64>, boot_id: Opti
         return false;
     }
     if let Some(expected_st) = start_time
-        && expected_st > 0
-        && af_sandbox::supervise::start_time_of(pid) != Some(expected_st)
+        && (expected_st == 0 || af_sandbox::supervise::start_time_of(pid) != Some(expected_st))
     {
         return false;
     }
@@ -2457,8 +2557,8 @@ pub fn pid_is_alive_not_stopped(
 
 /// Strictly read-only inspection of a lock file (`ledger.lock`) and its `.owner` sidecar
 /// for `af status --board` (CONTRACTS.md §3.7). Never calls `flock()` / `try_lock()`,
-/// never follows symlinks, never blocks on FIFOs, and cross-checks `.owner` against the
-/// actual `/proc/locks` `FLOCK` holder PID, `start_time`, and `boot_id`.
+/// never follows symlinks (`O_NOFOLLOW` on parent and file), fails closed if `/proc/locks`
+/// is unreadable, and requires strict `boot_id` + non-zero `start_time` match (#158 M7).
 pub fn read_lock_status_ro(lock_path: &Path) -> Value {
     let Some(parent) = lock_path.parent() else {
         return json!({"held": false});
@@ -2468,7 +2568,7 @@ pub fn read_lock_status_ro(lock_path: &Path) -> Value {
     };
     let Ok(dir_fd) = rustix::fs::open(
         parent,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) else {
         return json!({"held": false});
@@ -2482,17 +2582,25 @@ pub fn read_lock_status_ro(lock_path: &Path) -> Value {
         return json!({"held": false});
     };
     let file = File::from(fd);
-    let Some(holder_pid) = lock_file_flock_holder_pid(&file) else {
-        return json!({"held": false});
+    let holders = match lock_file_flock_holders_checked(&file) {
+        Ok(h) => h,
+        Err(_) => {
+            return json!({"held": true, "unknown_holder": true});
+        }
     };
+    if holders.is_empty() {
+        return json!({"held": false});
+    }
     let owner_name = format!("{name}.owner");
     let owner = read_owner_in_dir(&dir_fd, &owner_name);
     let boot = current_boot_id();
-    let live_st = af_sandbox::supervise::start_time_of(holder_pid);
     if let Some(o) = owner
-        && o.pid == holder_pid
-        && (boot.is_empty() || o.boot_id == boot)
-        && (o.start_time == 0 || live_st == Some(o.start_time))
+        && holders.contains(&o.pid)
+        && o.start_time > 0
+        && !o.boot_id.is_empty()
+        && !boot.is_empty()
+        && o.boot_id == boot
+        && af_sandbox::supervise::start_time_of(o.pid) == Some(o.start_time)
     {
         let age_s = if o.since_boottime_ns > 0 {
             boottime_ns().saturating_sub(o.since_boottime_ns) / 1_000_000_000
@@ -2508,12 +2616,10 @@ pub fn read_lock_status_ro(lock_path: &Path) -> Value {
     }
     json!({
         "held": true,
-        "pid": holder_pid,
+        "pid": holders[0],
     })
 }
 
-/// True if a valid run-level recovery guard currently holds `<run_dir>/guard.lock`
-/// (CONTRACTS.md §6.6; strictly read-only, never calls `try_lock()`, FIFO/symlink-safe).
 #[derive(Deserialize)]
 struct RunGuardPidMeta {
     pid: u32,
@@ -2526,10 +2632,13 @@ struct RunGuardPidMeta {
     boot_id: String,
 }
 
+/// True if a valid run-level recovery guard currently holds `<run_dir>/guard.lock`
+/// (CONTRACTS.md §6.6; strictly read-only, never calls `try_lock()`, FIFO/symlink-safe,
+/// requires non-zero `start_time`, valid `boot_id`, and outside-scope holder).
 pub fn run_guard_is_valid(run_dir: &Path) -> bool {
     let Ok(dir_fd) = rustix::fs::open(
         run_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) else {
         return false;
@@ -2543,9 +2652,12 @@ pub fn run_guard_is_valid(run_dir: &Path) -> bool {
         return false;
     };
     let file = File::from(fd);
-    let Some(holder_pid) = lock_file_flock_holder_pid(&file) else {
+    let Ok(holders) = lock_file_flock_holders_checked(&file) else {
         return false;
     };
+    if holders.is_empty() {
+        return false;
+    }
     let pid_path = run_dir.join("guard.pid");
     let Ok(bytes) = read_regular_file_limited(&pid_path, MAX_OWNER_BYTES) else {
         return false;
@@ -2553,12 +2665,14 @@ pub fn run_guard_is_valid(run_dir: &Path) -> bool {
     let Ok(meta) = serde_json::from_slice::<RunGuardPidMeta>(&bytes) else {
         return false;
     };
-    if meta.pid != holder_pid {
+    if meta.start_time == 0
+        || meta.boot_id.is_empty()
+        || !holders.contains(&meta.pid)
+        || !pid_outside_scope(meta.pid)
+    {
         return false;
     }
-    let boot = (!meta.boot_id.is_empty()).then_some(meta.boot_id.as_str());
-    let st = (meta.start_time > 0).then_some(meta.start_time);
-    if !pid_is_alive_not_stopped(meta.pid, st, boot) {
+    if !pid_is_alive_not_stopped(meta.pid, Some(meta.start_time), Some(&meta.boot_id)) {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -2572,9 +2686,29 @@ pub fn run_guard_is_valid(run_dir: &Path) -> bool {
     true
 }
 
+/// Fixed system paths for `systemctl` — NEVER resolves from `PATH` (#158 M6).
+#[cfg(target_os = "linux")]
+fn fixed_systemctl_path() -> Option<&'static Path> {
+    use std::os::unix::fs::PermissionsExt;
+    for p in ["/usr/bin/systemctl", "/bin/systemctl"] {
+        let path = Path::new(p);
+        if let Ok(meta) = fs::metadata(path)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111 != 0)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
 #[cfg(target_os = "linux")]
 fn run_systemctl_bounded(args: &[&str], timeout: Duration) -> Option<i32> {
-    let mut child = std::process::Command::new("systemctl")
+    let bin = fixed_systemctl_path()?;
+    if timeout.is_zero() {
+        return None;
+    }
+    let mut child = std::process::Command::new(bin)
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2602,12 +2736,12 @@ fn run_systemctl_bounded(args: &[&str], timeout: Duration) -> Option<i32> {
     }
 }
 
-/// True if `systemd --user` is actively running and reachable (exit code `0` ONLY, bounded 2s
-/// timeout; CONTRACTS.md §3.10, §6.6).
+/// True if `systemd --user` is actively running and reachable (fixed system `systemctl`,
+/// exit code `0` ONLY, bounded 1s timeout; CONTRACTS.md §3.10, §6.6, #158 M6).
 pub fn systemd_user_timer_available() -> bool {
     #[cfg(target_os = "linux")]
     {
-        run_systemctl_bounded(&["--user", "is-system-running"], Duration::from_secs(2)) == Some(0)
+        run_systemctl_bounded(&["--user", "is-system-running"], Duration::from_secs(1)) == Some(0)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2615,9 +2749,9 @@ pub fn systemd_user_timer_available() -> bool {
     }
 }
 
-/// True if `<run_dir>/timer.unit` is a regular file and `systemctl --user is-active` reports
-/// exit code `0` within 2s (CONTRACTS.md §6.6; FIFO/symlink-safe).
-pub fn timer_unit_is_active(run_dir: &Path) -> bool {
+/// True if `<run_dir>/timer.unit` is a regular file and fixed system `systemctl --user is-active`
+/// reports exit code `0` within `max_wait` (CONTRACTS.md §6.6; FIFO/symlink-safe, #157 m4, #158 M6).
+pub fn timer_unit_is_active_bounded(run_dir: &Path, max_wait: Duration) -> bool {
     #[cfg(target_os = "linux")]
     {
         let Ok(bytes) = read_regular_file_limited(&run_dir.join("timer.unit"), 4096) else {
@@ -2632,12 +2766,12 @@ pub fn timer_unit_is_active(run_dir: &Path) -> bool {
         }
         run_systemctl_bounded(
             &["--user", "is-active", "--quiet", unit],
-            Duration::from_secs(2),
+            max_wait.min(Duration::from_millis(500)),
         ) == Some(0)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = run_dir;
+        let _ = (run_dir, max_wait);
         false
     }
 }
@@ -2660,19 +2794,241 @@ pub fn self_info_json() -> Value {
     })
 }
 
+const REARM_CAP: u64 = 20;
+
+fn bump_rearm_counter(common: &Path, reset: bool) -> u64 {
+    let path = common.join("agent-flow").join("reconcile.rearm");
+    if reset {
+        let _ = fs::remove_file(&path);
+        return 0;
+    }
+    let cur = read_regular_file_limited(&path, 64)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    let next = cur.saturating_add(1);
+    let _ = fs::write(
+        &path,
+        format!(
+            "{next}
+"
+        ),
+    );
+    next
+}
+
+fn push_pending_item(pending: &mut Vec<Value>, what: impl Into<String>, why: impl Into<String>) {
+    let what = what.into();
+    let why = why.into();
+    if !pending
+        .iter()
+        .any(|v| v["what"].as_str() == Some(what.as_str()))
+    {
+        pending.push(json!({"what": what, "why": why}));
+    }
+}
+
+/// Remove a single leaf under `run.lock`: kill -> confirm `populated == false` ->
+/// `Leaf::remove() == Ok(true)` -> ONLY THEN remove its receipt (`#158 B2`).
+fn kill_and_remove_leaf_locked(
+    common: &Path,
+    run_id: &str,
+    leaf: &af_sandbox::cgroup::Leaf,
+    dl: Instant,
+) -> Result<(), String> {
+    let name = leaf.name().to_owned();
+    let emptied = crate::scope::kill_leaf(leaf, common, run_id, dl)
+        .map_err(|e| format!("kill_failed:{e}"))?;
+    if !emptied || leaf.populated().unwrap_or(true) {
+        return Err("leaf_still_populated".to_owned());
+    }
+    match leaf.remove() {
+        Ok(true) => {
+            let _ = crate::scope::remove_receipt_checked(common, run_id, &name);
+            Ok(())
+        }
+        Ok(false) => Err("leaf_rmdir_busy".to_owned()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let _ = crate::scope::remove_receipt_checked(common, run_id, &name);
+            Ok(())
+        }
+        Err(e) => Err(format!("rmdir_failed:{e}")),
+    }
+}
+
+/// Reconcile one run (`aborted` / `done` / `live`) according to CONTRACTS.md §6.1–§6.3.
+fn reconcile_one_run(
+    leader: &Path,
+    common: &Path,
+    rid: &str,
+    end_workers: bool,
+    dl: Instant,
+    done_out: &mut Vec<String>,
+    pending_out: &mut Vec<Value>,
+) -> &'static str {
+    let run_dir = common.join("agent-flow").join("runs").join(rid);
+    let desired = crate::board::run_desired_ro(common, rid);
+
+    match desired {
+        "aborted" => match crate::scope::reconcile_aborted_run_outcome(leader, common, rid, dl) {
+            Ok(crate::scope::ReconcileOutcome::Converged) => {
+                done_out.push(format!("reconcile:{rid}"));
+            }
+            Ok(crate::scope::ReconcileOutcome::LockHolderPending) => {
+                push_pending_item(pending_out, "lock_holder", "run_lock_busy");
+            }
+            Ok(crate::scope::ReconcileOutcome::Pending { items, .. }) => {
+                for item in items {
+                    push_pending_item(pending_out, item, "aborted_reconcile_pending");
+                }
+            }
+            Err(e) => {
+                push_pending_item(pending_out, "reconcile_error", e.to_string());
+            }
+        },
+        "done" | "live" => {
+            let force_done_cleanup = desired == "done"
+                && (end_workers || fs::symlink_metadata(run_dir.join("abort.intent")).is_ok());
+            // CONTRACTS.md §6.1: non-aborted runs MUST acquire `run.lock` (5s cap) and re-read
+            // `desired` + `supervisor_alive` under that lock BEFORE mutating any leaf/file!
+            let dir = match crate::store::RunDir::open(common, rid) {
+                Ok(d) => d,
+                Err(e) => {
+                    push_pending_item(pending_out, "ledger_unreadable", format!("{e}"));
+                    return desired;
+                }
+            };
+            let lock_wait = dl
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(5));
+            let Ok(_lock) = dir.lock_timeout(lock_wait) else {
+                push_pending_item(pending_out, "lock_holder", "run_lock_busy");
+                return desired;
+            };
+            // Re-read desired under `run.lock` (§6.1).
+            let recheck_desired = crate::board::run_desired_ro(common, rid);
+            if recheck_desired != desired {
+                return recheck_desired;
+            }
+
+            let mut scope_emptied = false;
+            match crate::scope::lookup_run_scope(common, rid) {
+                crate::scope::RunScopeLookup::Active { scope, .. } => {
+                    if scope.frozen().unwrap_or(false) {
+                        if scope.thaw().is_ok() {
+                            done_out.push("thaw".to_owned());
+                        } else {
+                            push_pending_item(pending_out, "thaw", "thaw_failed");
+                        }
+                    }
+                    let leaves = scope.leaves().unwrap_or_default();
+                    let mut all_leaves_gone = true;
+                    for leaf in leaves {
+                        let lname = leaf.name().to_owned();
+                        let should_end = if desired == "done" {
+                            force_done_cleanup
+                                || crate::board::is_aux_leaf(&lname)
+                                || !crate::board::leaf_owner_alive_ro(common, rid, &lname)
+                        } else {
+                            // `live`: kill dead-supervisor worker leaves & dead-owner aux leaves (§6.1).
+                            !crate::board::leaf_owner_alive_ro(common, rid, &lname)
+                        };
+                        if should_end {
+                            match kill_and_remove_leaf_locked(common, rid, &leaf, dl) {
+                                Ok(()) => done_out.push(format!("leaf:{lname}")),
+                                Err(why) => {
+                                    all_leaves_gone = false;
+                                    push_pending_item(pending_out, format!("leaf:{lname}"), why);
+                                }
+                            }
+                        } else {
+                            all_leaves_gone = false;
+                        }
+                    }
+                    if force_done_cleanup && all_leaves_gone {
+                        if !scope.populated().unwrap_or(true) {
+                            match scope.remove() {
+                                Ok(true) => {
+                                    scope_emptied = true;
+                                    done_out.push("rmdir".to_owned());
+                                }
+                                Ok(false) => {
+                                    push_pending_item(pending_out, "rmdir", "scope_rmdir_busy");
+                                }
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                    scope_emptied = true;
+                                }
+                                Err(e) => {
+                                    push_pending_item(pending_out, "rmdir", format!("{e}"));
+                                }
+                            }
+                        } else {
+                            push_pending_item(pending_out, "rmdir", "scope_still_populated");
+                        }
+                    }
+                }
+                crate::scope::RunScopeLookup::NoActiveScope { .. }
+                | crate::scope::RunScopeLookup::Unscoped => {
+                    scope_emptied = true;
+                }
+                crate::scope::RunScopeLookup::Error(why) => {
+                    push_pending_item(pending_out, "scope_error", why);
+                }
+            }
+
+            // §6.2 steps 3, 5, 6, 8 for `done` with `--end-workers` / `abort.intent` ONLY after
+            // scope is confirmed empty/absent under `run.lock` (even if cgroup dir already vanished).
+            if force_done_cleanup && scope_emptied {
+                let _ = crate::scope::remove_all_receipts_checked(common, rid);
+                let pinned_sr = af_sandbox::cgroup::read_scope_json(&run_dir)
+                    .ok()
+                    .flatten()
+                    .and_then(|sj| sj.state_root);
+                let recs = read_run_ledger_checked(common, rid)
+                    .ok()
+                    .flatten()
+                    .map(|b| af_core::ledger::read(&b, rid).ledger.records)
+                    .unwrap_or_default();
+                let _ = crate::scope::remove_run_verify_and_caches(
+                    common,
+                    rid,
+                    pinned_sr.as_deref(),
+                    &recs,
+                );
+                crate::scope::remove_stale_intent_tmps(common, rid);
+                if crate::journal::exists(common, rid) {
+                    if crate::journal::close_committed(common, rid).is_ok() {
+                        done_out.push("start_journal".to_owned());
+                    } else {
+                        push_pending_item(pending_out, "start_journal", "close_committed_failed");
+                    }
+                }
+                let _ = fs::remove_file(run_dir.join("abort.intent"));
+                done_out.push("verify_dir".to_owned());
+            }
+        }
+        _ => {
+            push_pending_item(pending_out, "ledger_unreadable", "cannot_read_run_ledger");
+        }
+    }
+    desired
+}
+
 /// `af reconcile [--run <id> | --all] [--timeout <s>] [--end-workers] [--rearm]`
-/// (never relays; works even with no kit or baseline kit per CONTRACTS.md §3.6, §6.3, §14).
+/// (never relays; works even with no kit or baseline kit per CONTRACTS.md §3.6, §6.1–§6.3, §14).
 pub fn reconcile_cmd(args: &[String]) -> Result<(String, u8), (String, u8)> {
     let mut target_run: Option<String> = None;
     let mut all = false;
     let mut timeout_s: u64 = 30;
     let mut end_workers = false;
+    let mut rearm = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--all" => all = true,
             "--end-workers" => end_workers = true,
-            "--rearm" => {}
+            "--rearm" => rearm = true,
             "--run" => {
                 i += 1;
                 let Some(id) = args.get(i) else {
@@ -2704,6 +3060,15 @@ pub fn reconcile_cmd(args: &[String]) -> Result<(String, u8), (String, u8)> {
     }
 
     let w = crate::lifecycle::here()?;
+
+    // CONTRACTS.md §5.3(1) (#158 B1): in-scope callers MUST NEVER run other-run cleanup or promote!
+    if crate::principal::is_in_scope(Some(&w.common), target_run.as_deref()) {
+        return Err((
+            "in_scope: cannot run `af reconcile` from inside an execution scope".to_owned(),
+            2,
+        ));
+    }
+
     let dl = deadline_from_secs(timeout_s);
 
     // Control ledger corruption must NEVER be silently treated as converged.
@@ -2720,10 +3085,36 @@ pub fn reconcile_cmd(args: &[String]) -> Result<(String, u8), (String, u8)> {
         }
     }
 
-    // 1. Sweep tombstoned pre-genesis requests.
-    sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
+    let mut done_items: Vec<String> = Vec::new();
+    let mut pending_items: Vec<Value> = Vec::new();
 
-    // 2. Reconcile target run(s) honestly using K3's run reconciliation engine.
+    // 1. Sweep tombstoned pre-genesis requests (strictly filtered to `--run R` when specified, #158 M4).
+    if let Some(ref rid) = target_run {
+        if let Some(ref c) = ctl
+            && let Some(req) = c.request_for_run(rid)
+            && c.cancelled_by_id.contains_key(&req.request_id)
+            && !ledger_exists(&w.common, &req.run)
+        {
+            let rem = cleanup_tombstoned_request(
+                &w.leader,
+                &w.common,
+                req,
+                dl,
+                HolderKillPolicy::AfterOwnerAge,
+            );
+            if rem.is_empty() {
+                done_items.push(format!("request:{}", req.request_id));
+            } else {
+                for what in rem {
+                    push_pending_item(&mut pending_items, what, "request_cleanup_pending");
+                }
+            }
+        }
+    } else {
+        sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
+    }
+
+    // 2. Reconcile target run(s) honestly across aborted / done / live (§6.1–§6.3).
     let mut run_ids = Vec::new();
     if let Some(ref rid) = target_run {
         if fs::symlink_metadata(runs_dir.join(rid)).is_ok() {
@@ -2739,72 +3130,89 @@ pub fn reconcile_cmd(args: &[String]) -> Result<(String, u8), (String, u8)> {
         run_ids = names;
     }
 
+    let mut last_desired = "all";
     for rid in &run_ids {
-        let run_dir = runs_dir.join(rid);
-        let desired = run_desired(&w.common, rid);
-        if desired == "aborted" {
-            let _ = crate::scope::reconcile_aborted_run_outcome(&w.leader, &w.common, rid, dl);
-        } else if desired == "done"
-            && (end_workers || fs::symlink_metadata(run_dir.join("abort.intent")).is_ok())
-            && let crate::scope::RunScopeLookup::Active { scope, .. } =
-                crate::scope::lookup_run_scope(&w.common, rid)
-        {
-            let _ = scope.thaw();
-            let _ = crate::scope::kill_scope(&scope, &w.common, rid, dl);
-            if let Ok(leaves) = scope.leaves() {
-                for leaf in leaves {
-                    let _ = leaf.remove();
-                }
-            }
-            let _ = scope.remove();
-            let _ = crate::scope::remove_all_receipts_checked(&w.common, rid);
-            let pinned_sr = af_sandbox::cgroup::read_scope_json(&run_dir)
-                .ok()
-                .flatten()
-                .and_then(|sj| sj.state_root);
-            let recs = read_run_ledger_checked(&w.common, rid)
-                .ok()
-                .flatten()
-                .map(|b| af_core::ledger::read(&b, rid).ledger.records)
-                .unwrap_or_default();
-            let _ = crate::scope::remove_run_verify_and_caches(
-                &w.common,
-                rid,
-                pinned_sr.as_deref(),
-                &recs,
-            );
+        if Instant::now() >= dl {
+            push_pending_item(&mut pending_items, format!("run:{rid}"), "timeout");
+            break;
         }
+        last_desired = reconcile_one_run(
+            &w.leader,
+            &w.common,
+            rid,
+            end_workers,
+            dl,
+            &mut done_items,
+            &mut pending_items,
+        );
     }
 
-    // 3. Re-evaluate remaining pending cleanups honestly (both runs and requests).
-    let mut pending: Vec<Value> = crate::board::pending_run_cleanups_ro(&w.leader, &w.common)
-        .into_iter()
-        .filter(|entry| {
-            target_run
-                .as_deref()
-                .is_none_or(|rid| entry["run"].as_str() == Some(rid))
-        })
-        .collect();
+    // 3. Re-evaluate remaining pending cleanups honestly within remaining `--timeout` budget (§6.3).
+    let board_pending = crate::board::pending_run_cleanups_ro(&w.leader, &w.common);
+    for entry in board_pending {
+        let Some(rid) = entry["run"].as_str() else {
+            continue;
+        };
+        if target_run.as_deref().is_some_and(|t| t != rid) {
+            continue;
+        }
+        if let Some(arr) = entry["pending"].as_array() {
+            for p_what in arr.iter().filter_map(Value::as_str) {
+                push_pending_item(
+                    &mut pending_items,
+                    p_what,
+                    format!("remaining_on_run:{rid}"),
+                );
+            }
+        }
+    }
     let req_pending = pending_request_cleanups(&w.common)
         .map_err(|e| (format!("reconcile: control ledger error: {e}"), 1))?;
     for entry in req_pending {
+        let req_id = entry["request_id"].as_str().unwrap_or("");
         if let Some(ref rid) = target_run {
             let matches_run = ctl
                 .as_ref()
-                .and_then(|c| entry["request_id"].as_str().and_then(|id| c.request(id)))
+                .and_then(|c| c.request(req_id))
                 .is_some_and(|r| r.run == *rid);
             if !matches_run {
                 continue;
             }
         }
-        pending.push(entry);
+        if let Some(arr) = entry["pending"].as_array() {
+            for p_what in arr.iter().filter_map(Value::as_str) {
+                push_pending_item(
+                    &mut pending_items,
+                    p_what,
+                    format!("remaining_on_request:{req_id}"),
+                );
+            }
+        }
     }
 
-    let converged = pending.is_empty();
+    if rearm {
+        if pending_items.is_empty() {
+            bump_rearm_counter(&w.common, true);
+        } else {
+            let n = bump_rearm_counter(&w.common, false);
+            if n > REARM_CAP {
+                push_pending_item(&mut pending_items, "rearm_cap", "rearm_limit_reached");
+            }
+        }
+    }
+
+    let converged = pending_items.is_empty();
+    let desired_field = if target_run.is_some() {
+        last_desired
+    } else {
+        "all"
+    };
     let body = json!({
         "run": target_run,
+        "desired": desired_field,
+        "done": done_items,
+        "pending": pending_items,
         "converged": converged,
-        "pending": pending,
     });
     Ok((crate::line(&body), if converged { 0 } else { 4 }))
 }

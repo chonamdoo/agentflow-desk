@@ -300,6 +300,22 @@ def test_board_is_one_json_object(tmp_path: Path):
     _ = _board(repo)
     assert not repo_id_file.exists(), "status --board must NEVER recreate repo-id (repoid::read only)!"
 
+    # Must NEVER create a non-existent AGENT_FLOW_STATE_ROOT when invoked directly.
+    never_state = tmp_path / "never-created-state"
+    assert not never_state.exists()
+    raw_env = dict(os.environ)
+    raw_env["AGENT_FLOW_STATE_ROOT"] = str(never_state)
+    raw_env["HOME"] = str(home)
+    ro_res = subprocess.run(
+        [str(af), "status", "--board"],
+        cwd=str(repo.path),
+        env=raw_env,
+        capture_output=True,
+        text=True,
+    )
+    assert ro_res.returncode == 0, ro_res.stdout + ro_res.stderr
+    assert not never_state.exists(), "status --board must NEVER create AGENT_FLOW_STATE_ROOT!"
+
 
 # ---------------------------------------------------------------------------
 # 2. test_old_status_unchanged
@@ -320,24 +336,25 @@ def test_old_status_unchanged(tmp_path: Path):
     now = time.time()
     time.sleep(max(0.0, 1.02 - (now % 1.0)))
 
-    old_st = harness.run_af_env(
-        ["status", "--run", run.run_id],
-        cwd=repo.path,
-        binary=old_af,
-        state_root=state,
-        home=home,
+    raw_env = dict(os.environ)
+    raw_env["AGENT_FLOW_STATE_ROOT"] = str(state)
+    raw_env["HOME"] = str(home)
+    old_st = subprocess.run(
+        [str(old_af), "status", "--run", run.run_id],
+        cwd=str(repo.path),
+        env=raw_env,
+        capture_output=True,
     )
-    new_st = harness.run_af_env(
-        ["status", "--run", run.run_id],
-        cwd=repo.path,
-        binary=new_af,
-        state_root=state,
-        home=home,
+    new_st = subprocess.run(
+        [str(new_af), "status", "--run", run.run_id],
+        cwd=str(repo.path),
+        env=raw_env,
+        capture_output=True,
     )
     assert old_st.returncode == 0, old_st.stdout + old_st.stderr
     assert new_st.returncode == 0, new_st.stdout + new_st.stderr
     assert new_st.stdout == old_st.stdout, (
-        f"af status (without --board) output changed!\nOLD:\n{old_st.stdout}\nNEW:\n{new_st.stdout}"
+        f"af status (without --board) raw bytes changed!\nOLD:\n{old_st.stdout!r}\nNEW:\n{new_st.stdout!r}"
     )
 
 
@@ -366,7 +383,7 @@ def test_card_state_table(tmp_path: Path):
         b_idle = _board(repo, run_id=r1.run_id)
         assert b_idle["runs"][0]["card_state"] == "IDLE", b_idle["runs"][0]
 
-        # 2. WORKING (real K3 scoped worker running in leaf).
+        # 2. WORKING (real K3 scoped worker running in leaf; disable sup_watch so ABORTING stays observable).
         wproc = _spawn_scoped_worker(
             repo,
             r1.run_id,
@@ -374,6 +391,7 @@ def test_card_state_table(tmp_path: Path):
             binary=seam_af,
             state_root=state,
             home=home,
+            env={"AF_TEST_DISABLE": "sup_watch"},
         )
         try:
             b_work = _wait_board_condition(
@@ -386,7 +404,7 @@ def test_card_state_table(tmp_path: Path):
             )
             assert b_work["runs"][0]["card_state"] == "WORKING"
 
-            # 3. ABORTING (abort.intent published, not converged yet).
+            # 3. ABORTING (abort.intent published, not converged yet — strict assertion).
             ab_kill = harness.run_af_env(
                 ["abort", "--run", r1.run_id],
                 env={"AF_TEST_FAULT": "abort.intent_written:kill"},
@@ -396,9 +414,8 @@ def test_card_state_table(tmp_path: Path):
                 home=home,
             )
             assert ab_kill.returncode != 0
-            # Reconcile / kill worker via real abort -> CANCELLED.
-            b_maybe = _board(repo, run_id=r1.run_id, binary=seam_af, state_root=state, home=home)
-            assert b_maybe["runs"][0]["card_state"] in ("ABORTING", "CANCELLED"), b_maybe["runs"][0]
+            b_ab = _board(repo, run_id=r1.run_id, binary=seam_af, state_root=state, home=home)
+            assert b_ab["runs"][0]["card_state"] == "ABORTING", b_ab["runs"][0]
         finally:
             _cleanup_proc(wproc)
 
@@ -468,6 +485,89 @@ def test_card_state_table(tmp_path: Path):
         b_done = _board(repo, run_id=r2.run_id, binary=seam_af, state_root=state, home=home)
         assert b_done["runs"][0]["desired"] == "done"
         assert b_done["runs"][0]["card_state"] == "READY_TO_MERGE", b_done["runs"][0]
+
+        # 6. NEEDS_YOU (real leader drift observed by `af continue` -> waiting_on=human_approval)
+        #    and 7. BLOCKED (unreadable run ledger -> desired=unknown -> card_state=BLOCKED).
+        r3 = harness.start_run(
+            repo,
+            profile="fixture",
+            request_id=_req_id(),
+            origin="card:cs3",
+            spec=spec,
+            binary=seam_af,
+            state_root=state,
+            home=home,
+        )
+        (repo.path / "README.md").write_text("user edited leader while run is live\n", encoding="utf-8")
+        cont_ny = harness.run_af_env(
+            ["continue", "--run", r3.run_id],
+            env={"CLAUDECODE": "1"},
+            cwd=r3.ws_path,
+            binary=seam_af,
+            state_root=state,
+            home=home,
+        )
+        assert cont_ny.returncode == 2, cont_ny.stdout + cont_ny.stderr
+        b_ny = _board(repo, run_id=r3.run_id, binary=seam_af, state_root=state, home=home)
+        assert b_ny["runs"][0]["waiting_on"] == "human_approval", b_ny["runs"][0]
+        assert b_ny["runs"][0]["card_state"] == "NEEDS_YOU", b_ny["runs"][0]
+
+        harness.run_af_env(["abort", "--run", r3.run_id], cwd=repo.path, binary=seam_af, state_root=state, home=home)
+        harness.run_git(repo.path, "checkout", "--", "README.md")
+
+        # 7. BLOCKED (real abort-only `attempt_cap` via 5 semantically rejected `af plan submit` calls).
+        r4 = harness.start_run(
+            repo,
+            profile="fixture",
+            request_id=_req_id(),
+            origin="card:cs4",
+            spec=spec,
+            binary=seam_af,
+            state_root=state,
+            home=home,
+        )
+        # Single `af continue` advances to the `plan` node without completing the run.
+        c_plan = harness.run_af_env(
+            ["continue", "--run", r4.run_id],
+            env={"CLAUDECODE": "1"},
+            cwd=r4.ws_path,
+            binary=seam_af,
+            state_root=state,
+            home=home,
+        )
+        assert c_plan.returncode == 0, c_plan.stdout + c_plan.stderr
+        bad_plan = tmp_path / "bad-plan.json"
+        bad_plan.write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "spec_rev": 99,
+                    "tasks": [
+                        {
+                            "task_id": "t1",
+                            "title": "stale spec rev",
+                            "criteria": ["C1"],
+                            "write_scope": ["README.md"],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        for _ in range(5):
+            sub_res = harness.run_af_env(
+                ["plan", "submit", str(bad_plan), "--run", r4.run_id],
+                cwd=r4.ws_path,
+                binary=seam_af,
+                state_root=state,
+                home=home,
+            )
+            assert sub_res.returncode == 2, sub_res.stdout + sub_res.stderr
+            assert json.loads(sub_res.stdout)["reason"] == "stale_spec_rev", sub_res.stdout
+        b_blk = _board(repo, run_id=r4.run_id, binary=seam_af, state_root=state, home=home)
+        assert b_blk["runs"][0]["desired"] == "live", b_blk["runs"][0]
+        assert b_blk["runs"][0]["card_state"] == "BLOCKED", b_blk["runs"][0]
+        harness.run_af_env(["abort", "--run", r4.run_id], cwd=repo.path, binary=seam_af, state_root=state, home=home)
 
 
 # ---------------------------------------------------------------------------
@@ -558,19 +658,33 @@ def test_ready_only_after_done(tmp_path: Path):
             home=home,
         )
 
-        # Fake worker inside REAL K3 scope exec self-reports "done" and exits 0 -> NEVER completion.
+        # Fake worker inside REAL K3 scope exec prints "done" to stdout + writes report and exits 0 -> NEVER completion.
         report_file = tmp_path / "worker-report.txt"
-        w = _spawn_scoped_worker(
-            repo,
-            run.run_id,
-            ["--report", str(report_file), "--exit-after", "0"],
+        w = harness.popen_af_env(
+            [
+                "scope",
+                "exec",
+                "--run",
+                run.run_id,
+                "--role",
+                "worker",
+                "--attempt",
+                "1",
+                "--stdio",
+                "pipe",
+                "--",
+                "/bin/sh",
+                "-c",
+                f"echo done; printf 'done\n' > '{report_file}'",
+            ],
+            cwd=repo.path,
             binary=af,
             state_root=state,
             home=home,
         )
         out, err = w.communicate(timeout=30)
         assert w.returncode == 0, out + err
-        assert report_file.is_file()
+        assert "done" in out and report_file.is_file()
 
         b_before = _board(repo, run_id=run.run_id, binary=af, state_root=state, home=home)
         assert b_before["runs"][0]["desired"] != "done"
@@ -904,26 +1018,30 @@ def test_publish_requires_done(tmp_path: Path):
     expected_sha = json.loads(sum_res.stdout)["summary"]["sha"]
     assert expected_sha and len(expected_sha) == 40
 
-    # Missing `gh` -> exit 1 BEFORE pushing branch, nothing written to control.jsonl.
+    # Deterministic missing `gh` (empty PATH with only `git`) -> exit 1 BEFORE pushing branch.
+    git_only_bin = tmp_path / "git-only-bin"
+    git_only_bin.mkdir()
+    git_real = shutil.which("git")
+    assert git_real is not None
+    (git_only_bin / "git").symlink_to(git_real)
     no_gh = harness.run_af_env(
         ["publish", "--run", run.run_id],
-        env={"PATH": "/usr/bin:/bin"},
+        env={"PATH": str(git_only_bin)},
         cwd=repo.path,
         binary=af,
         state_root=state,
         home=home,
     )
-    if shutil.which("gh", path="/usr/bin:/bin") is None:
-        assert no_gh.returncode == 1
-        assert not any(r["type"] == "pr.opened" for r in _control_records(repo.common))
-        branch_check = subprocess.run(
-            ["git", "--git-dir", str(bare), "rev-parse", "--verify", f"refs/heads/af/{run.run_id}"],
-            capture_output=True,
-            text=True,
-        )
-        assert branch_check.returncode != 0, "branch must NOT be pushed when gh is missing!"
+    assert no_gh.returncode == 1, no_gh.stdout + no_gh.stderr
+    assert not any(r["type"] == "pr.opened" for r in _control_records(repo.common))
+    branch_check = subprocess.run(
+        ["git", "--git-dir", str(bare), "rev-parse", "--verify", f"refs/heads/af/{run.run_id}"],
+        capture_output=True,
+        text=True,
+    )
+    assert branch_check.returncode != 0, "branch must NOT be pushed when gh is missing!"
 
-    # Failing `gh` -> exit 1 and record NOTHING in control.jsonl.
+    # Failing `gh auth status` -> exit 1 BEFORE pushing branch, record NOTHING in control.jsonl.
     fail_bin = tmp_path / "fail-bin"
     fail_bin.mkdir()
     bad_gh = fail_bin / "gh"
@@ -939,14 +1057,24 @@ def test_publish_requires_done(tmp_path: Path):
     )
     assert fail_pub.returncode == 1, fail_pub.stdout + fail_pub.stderr
     assert not any(r["type"] == "pr.opened" for r in _control_records(repo.common))
+    branch_check2 = subprocess.run(
+        ["git", "--git-dir", str(bare), "rev-parse", "--verify", f"refs/heads/af/{run.run_id}"],
+        capture_output=True,
+        text=True,
+    )
+    assert branch_check2.returncode != 0, "branch must NOT be pushed when gh auth status fails!"
 
-    # Fake gh that logs invocations and returns a PR URL (and supports `pr list` adoption on retry).
+    # Fake gh that passes `auth status`, logs `pr create` invocations, and returns a PR URL.
     gh_bin = tmp_path / "gh-bin"
     gh_bin.mkdir()
     gh_log = tmp_path / "gh-calls.log"
     fake_gh = gh_bin / "gh"
     fake_gh.write_text(
-        f'#!/bin/sh\necho "$*" >> "{gh_log}"\necho "https://github.com/example/repo/pull/42"\nexit 0\n',
+        f'#!/bin/sh\n'
+        f'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi\n'
+        f'echo "$*" >> "{gh_log}"\n'
+        f'echo "https://github.com/example/repo/pull/42"\n'
+        f'exit 0\n',
         encoding="utf-8",
     )
     fake_gh.chmod(0o755)
@@ -1011,20 +1139,35 @@ def test_publish_requires_done(tmp_path: Path):
         home=home,
     )
     session_driver.drive_session(repo.path, run_id=run2.run_id, af_bin=af, mode="done", state_root=state, home=home)
+    sum2_res = harness.run_af_env(["status", "--run", run2.run_id, "--summary"], cwd=repo.path, binary=af, state_root=state, home=home)
+    assert sum2_res.returncode == 0, sum2_res.stdout + sum2_res.stderr
+    expected_sha2 = json.loads(sum2_res.stdout)["summary"]["sha"]
     adopt_bin = tmp_path / "adopt-gh-bin"
     adopt_bin.mkdir()
     adopt_gh = adopt_bin / "gh"
+    adopt_json = json.dumps(
+        [
+            {
+                "url": "https://github.com/example/repo/pull/99",
+                "number": 99,
+                "headRefName": f"af/{run2.run_id}",
+                "baseRefName": "main",
+                "headRefOid": expected_sha2,
+            }
+        ]
+    )
     adopt_gh.write_text(
-        '#!/bin/sh\n'
-        'if [ "$1" = "pr" ] && [ "$2" = "create" ]; then\n'
-        '  echo "a pull request for branch already exists" >&2\n'
-        '  exit 1\n'
-        'fi\n'
-        'if [ "$1" = "pr" ] && [ "$2" = "list" ]; then\n'
-        '  echo \'[{"url":"https://github.com/example/repo/pull/99","number":99}]\'\n'
-        '  exit 0\n'
-        'fi\n'
-        'exit 1\n',
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then exit 0; fi\n"
+        "if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"create\" ]; then\n"
+        "  echo \"a pull request for branch already exists\" >&2\n"
+        "  exit 1\n"
+        "fi\n"
+        "if [ \"$1\" = \"pr\" ] && [ \"$2\" = \"list\" ]; then\n"
+        f"  printf '%s\n' '{adopt_json}'\n"
+        "  exit 0\n"
+        "fi\n"
+        "exit 1\n",
         encoding="utf-8",
     )
     adopt_gh.chmod(0o755)
@@ -1150,6 +1293,11 @@ def test_requests_in_board(tmp_path: Path):
     seam_af = harness.seam_af_bin()
     state = tmp_path / "state"
     home = tmp_path / "home"
+    with harness.scope_root_ctx(binary=seam_af, state_root=state, home=home):
+        _test_requests_in_board_body(tmp_path, seam_af, state, home)
+
+
+def _test_requests_in_board_body(tmp_path: Path, seam_af: Path, state: Path, home: Path):
     repo = harness.new_repo(tmp_path / "repo", binary=seam_af, state_root=state, home=home)
     spec = _spec_file(tmp_path)
 
@@ -1232,10 +1380,11 @@ def test_requests_in_board(tmp_path: Path):
     finally:
         _cleanup_proc(pc)
 
-    b2 = _board(repo)
+    b2 = _board(repo, binary=seam_af, state_root=state, home=home)
     c_row = next(r for r in b2["requests"] if r["request_id"] == req_c)
     assert c_row["state"] == "cancelled"
     assert "start_journal" in c_row["cleanup"]["pending"], c_row
+    assert "start_scope" in c_row["cleanup"]["pending"], c_row
 
 
 # ---------------------------------------------------------------------------
@@ -1308,6 +1457,16 @@ def test_board_recovery_and_doctor_pending(tmp_path: Path):
             _wait_proc_state(wproc.pid, ("T", "t"))
             b_stop_sup = _board(repo, run_id=run.run_id, binary=seam_af, state_root=state, home=home)
             assert "supervisor" not in b_stop_sup["runs"][0]["cleanup"]["recovery"], b_stop_sup["runs"][0]
+
+            # Kill all recovery actors -> cleanup.recovery == [] while af doctor STILL reports pending_cleanup!
+            _cleanup_proc(wproc)
+            b_dead = _board(repo, run_id=run.run_id, binary=seam_af, state_root=state, home=home)
+            assert b_dead["runs"][0]["cleanup"]["recovery"] == [], b_dead["runs"][0]
+            assert len(b_dead["runs"][0]["cleanup"]["pending"]) > 0, b_dead["runs"][0]
+            doc_dead = harness.parse_report(
+                harness.run_af_env(["doctor"], cwd=repo.path, binary=seam_af, state_root=state, home=home)
+            )["doctor"]
+            assert any(item.get("run") == run.run_id for item in doc_dead["pending_cleanup"]), doc_dead["pending_cleanup"]
         finally:
             try:
                 os.kill(wproc.pid, signal.SIGCONT)
@@ -1341,7 +1500,13 @@ def test_abort_and_reconcile_work_without_kit(tmp_path: Path):
     ab_old = harness.run_af_env(["abort", "--run", run_old.run_id], cwd=repo_old.path, binary=new_af, state_root=state, home=home)
     assert ab_old.returncode == 0, ab_old.stdout + ab_old.stderr
     rec_old = harness.run_af_env(["reconcile", "--all"], cwd=repo_old.path, binary=new_af, state_root=state, home=home)
-    assert rec_old.returncode == 0 and json.loads(rec_old.stdout)["converged"] is True, rec_old.stdout + rec_old.stderr
+    assert rec_old.returncode == 0, rec_old.stdout + rec_old.stderr
+    rec_old_obj = json.loads(rec_old.stdout)
+    assert {"desired", "done", "pending", "converged"}.issubset(rec_old_obj.keys()), rec_old_obj
+    assert rec_old_obj["converged"] is True and rec_old_obj["pending"] == [], rec_old_obj
+    # Baseline old_af must still read the aborted ledger cleanly (#158 M17).
+    old_st_after = harness.run_af_env(["status", "--run", run_old.run_id], cwd=repo_old.path, binary=old_af, state_root=state, home=home)
+    assert old_st_after.returncode == 0, old_st_after.stdout + old_st_after.stderr
 
     # (b) Repo with `.git/agent-flow/kit` completely removed + real scoped worker running!
     state2 = tmp_path / "state2"
@@ -1385,6 +1550,10 @@ def test_abort_and_reconcile_work_without_kit(tmp_path: Path):
             rec_nk = harness.run_af_env(["reconcile", "--all"], cwd=repo_nk.path, binary=new_af, state_root=state2, home=home)
             assert rec_nk.returncode == 0, rec_nk.stdout + rec_nk.stderr
             rec_obj = json.loads(rec_nk.stdout)
+            assert {"desired", "done", "pending", "converged"}.issubset(rec_obj.keys()), rec_obj
             assert rec_obj["converged"] is True and rec_obj["pending"] == [], rec_obj
+            # Normal-exit `af abort --run` also succeeds cleanly with kit absent.
+            ab_nk_ok = harness.run_af_env(["abort", "--run", run_nk.run_id], cwd=repo_nk.path, binary=new_af, state_root=state2, home=home)
+            assert ab_nk_ok.returncode == 0, ab_nk_ok.stdout + ab_nk_ok.stderr
         finally:
             _cleanup_proc(wproc)

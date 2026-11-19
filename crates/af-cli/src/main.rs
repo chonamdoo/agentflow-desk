@@ -830,13 +830,9 @@ fn main() -> ExitCode {
         }
     }
     if relayable(&args) {
-        // Legacy `af status` (without `--board`) stays on the baseline relay/RECOVERY path (#87)
-        // so old kits without `afdesk/1` can still report legacy status; all other relay verbs
-        // (including `status --board`, `continue`, `start`, `publish`) require `afdesk/1` (§14).
-        let is_legacy_status =
-            args.first().is_some_and(|a| a == "status") && !args.iter().any(|a| a == "--board");
-        let required_cap =
-            (!is_legacy_status && !seams::disabled("relay_capability")).then_some("afdesk/1");
+        // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
+        // only SELF_HANDLED verbs (`abort`, `reconcile`, `scope`, `work`, `tools`, etc.) bypass relay.
+        let required_cap = (!seams::disabled("relay_capability")).then_some("afdesk/1");
         let relay = match std::env::current_dir() {
             Ok(cwd) => af_install::relay_with_cap(&cwd, required_cap),
             Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),

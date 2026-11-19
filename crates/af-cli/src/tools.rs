@@ -1,21 +1,15 @@
-//! `af tools resolve` and pinned `tools.lock.json` verification for `af work` (CONTRACTS.md §14).
-//!
-//! `af tools resolve` discovers and pins `af`, `claude`, and `codex` into
-//! `<state_root>/tools.lock.json` (search order: explicit flag -> current `PATH` -> `getpwuid`
-//! login shell `-lc 'command -v <name>'`).
-//! `resolve_work_provider` (called by K3's gated `scope::run_work`) reads ONLY
-//! `<state_root>/tools.lock.json` (`O_NOFOLLOW | O_NONBLOCK`, never searches `PATH`), verifies
-//! the pinned binary's live `sha256` matches the recorded digest, and exits `78` otherwise.
+//! `af tools resolve` and TOCTOU-free `tools.lock.json` verification for `af work` (CONTRACTS.md §14).
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{AtFlags, Mode, OFlags, fsync, openat, renameat, unlinkat};
+use rustix::fs::{AtFlags, Mode, OFlags, fstat, fsync, openat, renameat, unlinkat};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -37,6 +31,14 @@ pub struct ResolveOpts {
     pub af: Option<PathBuf>,
     pub claude: Option<PathBuf>,
     pub codex: Option<PathBuf>,
+}
+
+/// An already-opened, SHA-256-verified regular executable file descriptor (`#158 B11`).
+/// Keeping `fd` alive and executing via `/proc/self/fd/<fd>` closes the TOCTOU window between
+/// SHA-256 verification and `execve()`.
+pub struct VerifiedExecutable {
+    pub fd: OwnedFd,
+    pub path: PathBuf,
 }
 
 pub fn parse_tools(args: &[&str]) -> Option<ToolsCommand> {
@@ -105,7 +107,6 @@ fn find_in_login_shell(name: &str) -> Option<PathBuf> {
     {
         return None;
     }
-    // Real `getpwuid(getuid())` login shell lookup (CONTRACTS.md §14, #147 M8, #148 m6).
     let shell = af_sandbox::current_user_login_shell()?;
     let script = format!("command -v {name}");
     let out = Command::new(shell)
@@ -128,23 +129,23 @@ fn find_in_login_shell(name: &str) -> Option<PathBuf> {
 }
 
 fn resolve_one(explicit: Option<&Path>, name: &str) -> Option<PathBuf> {
-    if let Some(p) = explicit {
+    let cand = if let Some(p) = explicit {
         if is_executable_file(p) {
-            return fs::canonicalize(p).ok().or_else(|| Some(p.to_path_buf()));
+            fs::canonicalize(p).ok().unwrap_or_else(|| p.to_path_buf())
+        } else {
+            return None;
         }
-        return None;
-    }
-    if let Some(p) = find_in_path(name) {
-        return fs::canonicalize(&p).ok().or(Some(p));
-    }
-    if let Some(p) = find_in_login_shell(name) {
-        return fs::canonicalize(&p).ok().or(Some(p));
-    }
-    None
+    } else if let Some(p) = find_in_path(name) {
+        fs::canonicalize(&p).ok().unwrap_or(p)
+    } else {
+        let p = find_in_login_shell(name)?;
+        fs::canonicalize(&p).ok().unwrap_or(p)
+    };
+    // Reject non-UTF-8 paths cleanly instead of lossy-corrupting pins (#158 M13).
+    cand.to_str()?;
+    Some(cand)
 }
 
-/// Probe the version of an `af` executable. Never spoofs our own `VERSION` if an external
-/// binary fails `--version` or does not report an `af <version>` line (#147 M8).
 fn probe_af_version(path: &Path) -> Option<String> {
     if let Ok(self_exe) = af_install::self_exe_resolved()
         && self_exe == path
@@ -167,10 +168,14 @@ fn probe_af_version(path: &Path) -> Option<String> {
 }
 
 fn tool_entry(path: &Path, version: Option<&str>) -> Result<Value, String> {
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("non-UTF-8 executable path: {}", path.display()))?;
+    let bytes = control::read_regular_file_limited(path, 512 * 1024 * 1024)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
     let sha256 = af_core::ledger::sha256_hex(&bytes);
     let mut obj = json!({
-        "path": path.to_string_lossy(),
+        "path": path_str,
         "sha256": sha256,
     });
     if let Some(v) = version {
@@ -179,16 +184,89 @@ fn tool_entry(path: &Path, version: Option<&str>) -> Result<Value, String> {
     Ok(obj)
 }
 
-/// Atomic, symlink/clobber-safe write using `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`.
-fn write_atomic_json(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let dir_fd = rustix::fs::open(
+/// Validate `state_root` is an absolute path with no symlink/non-directory components where
+/// existing, then create any missing tail safely (`#158 M13` -> exit 78 on unsafe state root).
+fn ensure_safe_state_dir(dir: &Path) -> Result<OwnedFd, (String, u8)> {
+    if !dir.is_absolute() {
+        return Err((
+            format!(
+                "tools resolve: state root must be absolute: {}",
+                dir.display()
+            ),
+            78,
+        ));
+    }
+    // Check existing ancestors for symlinks or non-directories.
+    let mut cur = PathBuf::from("/");
+    for comp in dir.components() {
+        match comp {
+            std::path::Component::RootDir => continue,
+            std::path::Component::CurDir => continue,
+            std::path::Component::ParentDir => {
+                return Err((
+                    format!(
+                        "tools resolve: unsafe state root with `..`: {}",
+                        dir.display()
+                    ),
+                    78,
+                ));
+            }
+            std::path::Component::Normal(part) => {
+                cur.push(part);
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err((
+                                format!(
+                                    "tools resolve: unsafe state root component (symlink or not a directory): {}",
+                                    cur.display()
+                                ),
+                                78,
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        fs::create_dir(&cur).map_err(|ce| {
+                            (
+                                format!("tools resolve: cannot create {}: {ce}", cur.display()),
+                                1,
+                            )
+                        })?;
+                    }
+                    Err(e) => {
+                        return Err((
+                            format!("tools resolve: cannot inspect {}: {e}", cur.display()),
+                            78,
+                        ));
+                    }
+                }
+            }
+            std::path::Component::Prefix(_) => {}
+        }
+    }
+    rustix::fs::open(
         dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|e| format!("cannot open state dir {}: {e}", dir.display()))?;
+    .map_err(|e| {
+        (
+            format!(
+                "tools resolve: cannot open state dir {}: {e}",
+                dir.display()
+            ),
+            78,
+        )
+    })
+}
 
+/// Atomic, symlink/clobber-safe write using `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`.
+fn write_atomic_json(
+    dir_fd: &OwnedFd,
+    dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
     let pid = std::process::id();
     let mut tmp_name = String::new();
     let mut tmp_fd = None;
@@ -196,7 +274,7 @@ fn write_atomic_json(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), Str
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let cand = format!(".{filename}.{pid}.{seq}.tmp");
         match openat(
-            &dir_fd,
+            dir_fd,
             &cand,
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o600),
@@ -220,13 +298,13 @@ fn write_atomic_json(dir: &Path, filename: &str, bytes: &[u8]) -> Result<(), Str
             .and_then(|()| f.sync_all())
             .map_err(|e| format!("cannot write {tmp_name}: {e}"))?;
         drop(f);
-        renameat(&dir_fd, &tmp_name, &dir_fd, filename)
+        renameat(dir_fd, &tmp_name, dir_fd, filename)
             .map_err(|e| format!("cannot replace {filename}: {e}"))?;
-        fsync(&dir_fd).map_err(|e| format!("cannot sync {}: {e}", dir.display()))?;
+        fsync(dir_fd).map_err(|e| format!("cannot sync {}: {e}", dir.display()))?;
         Ok(())
     })();
     if write_res.is_err() {
-        let _ = unlinkat(&dir_fd, &tmp_name, AtFlags::empty());
+        let _ = unlinkat(dir_fd, &tmp_name, AtFlags::empty());
     }
     write_res
 }
@@ -241,6 +319,7 @@ fn run_resolve(opts: &ResolveOpts) -> Outcome {
     let env = af_install::state_root::Env::from_process();
     let state_root = af_install::state_root::state_root(&env)
         .map_err(|e| (format!("tools resolve: invalid state root: {e}"), 78))?;
+    let dir_fd = ensure_safe_state_dir(&state_root)?;
 
     let af_path = resolve_one(opts.af.as_deref(), "af");
     let claude_path = resolve_one(opts.claude.as_deref(), "claude");
@@ -278,7 +357,7 @@ fn run_resolve(opts: &ResolveOpts) -> Outcome {
         .map_err(|e| (format!("tools resolve: serialize: {e}"), 1))?;
     encoded.push(b'\n');
 
-    write_atomic_json(&state_root, TOOLS_LOCK_FILE, &encoded)
+    write_atomic_json(&dir_fd, &state_root, TOOLS_LOCK_FILE, &encoded)
         .map_err(|e| (format!("tools resolve: {e}"), 1))?;
 
     let all_found = af_resolved && claude_path.is_some() && codex_path.is_some();
@@ -303,14 +382,16 @@ fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Resolve a provider binary strictly from `<state_root>/tools.lock.json` for K3's gated
-/// `scope::run_work` (CONTRACTS.md §14). Never searches `PATH`; reads `tools.lock.json` via
-/// `O_NOFOLLOW | O_NONBLOCK` + `fstat().is_file()` and verifies the pinned binary's live
-/// `sha256` matches the recorded digest before launching.
-pub fn resolve_work_provider(
+/// TOCTOU-free provider resolution from `<state_root>/tools.lock.json` for K3's gated
+/// `scope::run_work` (CONTRACTS.md §14, `#158 B11`).
+///
+/// Opens the pinned binary with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verifies
+/// `fstat()` regular + executable bits, computes SHA-256 directly from THAT SAME open fd, and
+/// returns [`VerifiedExecutable`] so the child executes `/proc/self/fd/<fd>` without reopening.
+pub fn resolve_work_provider_fd(
     pinned_state: Option<&Path>,
     provider: &str,
-) -> Result<Vec<String>, (String, u8)> {
+) -> Result<VerifiedExecutable, (String, u8)> {
     let state = match pinned_state {
         Some(p) => p.to_path_buf(),
         None => {
@@ -368,16 +449,58 @@ pub fn resolve_work_provider(
         ));
     }
     let path = PathBuf::from(&entry.path);
-    if !path.is_absolute() || !is_executable_file(&path) {
+    if !path.is_absolute() {
         return Err((
             format!(
-                "tools_not_resolved: resolved {provider} at {} is not an executable file — run `af tools resolve`",
+                "tools_not_resolved: resolved {provider} path {} is not absolute — run `af tools resolve`",
                 path.display()
             ),
             78,
         ));
     }
-    let bin_bytes = fs::read(&path).map_err(|e| {
+    // Single open (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`) -> fstat -> SHA-256 -> exec fd!
+    let fd = rustix::fs::open(
+        &path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        (
+            format!(
+                "tools_not_resolved: cannot open resolved {provider} at {}: {e} — run `af tools resolve`",
+                path.display()
+            ),
+            78,
+        )
+    })?;
+    let st = fstat(&fd).map_err(|e| {
+        (
+            format!(
+                "tools_not_resolved: cannot stat resolved {provider} at {}: {e}",
+                path.display()
+            ),
+            78,
+        )
+    })?;
+    if (st.st_mode & 0o170000) != 0o100000 || (st.st_mode & 0o111) == 0 {
+        return Err((
+            format!(
+                "tools_not_resolved: resolved {provider} at {} is not a regular executable file — run `af tools resolve`",
+                path.display()
+            ),
+            78,
+        ));
+    }
+    // Read bytes via a dup of `fd` so the original fd stays at offset 0 for `/proc/self/fd/<fd>` exec.
+    let read_fd = fd.try_clone().map_err(|e| {
+        (
+            format!("tools_not_resolved: cannot clone fd for {provider}: {e}"),
+            78,
+        )
+    })?;
+    let mut f = File::from(read_fd);
+    let mut bin_bytes = Vec::new();
+    f.read_to_end(&mut bin_bytes).map_err(|e| {
         (
             format!(
                 "tools_not_resolved: cannot read resolved {provider} at {}: {e}",
@@ -398,7 +521,9 @@ pub fn resolve_work_provider(
             78,
         ));
     }
-    Ok(vec![entry.path.clone()])
+    // Rewind the shared file description back to offset 0 before returning `fd` for exec.
+    let _ = rustix::fs::seek(&fd, rustix::fs::SeekFrom::Start(0));
+    Ok(VerifiedExecutable { fd, path })
 }
 
 #[cfg(test)]

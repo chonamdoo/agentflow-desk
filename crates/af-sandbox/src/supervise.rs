@@ -667,6 +667,38 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
+/// Build a `Command` that executes the exact already-opened, verified regular file `fd`
+/// via `/proc/self/fd/<fd>` on Linux (clearing `FD_CLOEXEC` only in the forked child before
+/// `exec`), closing the TOCTOU window between SHA-256 verification and `execve` (#158 B11).
+#[cfg(target_os = "linux")]
+pub fn command_from_verified_fd(fd: &std::os::fd::OwnedFd, argv0: &std::path::Path) -> Command {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let raw_fd = fd.as_raw_fd();
+    let mut cmd = Command::new(format!("/proc/self/fd/{raw_fd}"));
+    cmd.arg0(argv0);
+    // SAFETY: `fcntl(raw_fd, F_SETFD, 0)` is async-signal-safe with zero heap allocation or locks.
+    unsafe {
+        cmd.pre_exec(move || {
+            let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+            if flags < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    cmd
+}
+
+/// Non-Linux fallback for [`command_from_verified_fd`].
+#[cfg(not(target_os = "linux"))]
+pub fn command_from_verified_fd(_fd: &std::os::fd::OwnedFd, argv0: &std::path::Path) -> Command {
+    Command::new(argv0)
+}
+
 /// Return the current user's login shell from `getpwuid(getuid())` (CONTRACTS.md §14).
 pub fn current_user_login_shell() -> Option<String> {
     // SAFETY: `getuid()` is always safe. `getpwuid()` returns either NULL or a pointer to a
@@ -830,6 +862,9 @@ pub struct LeafAdmission<'a> {
     /// (CONTRACTS.md §5.1 step 7: write receipt -> send admit byte -> release
     /// `run.lock`). Never invoked if admission fails or is refused.
     pub after_admit_byte: Option<&'a mut (dyn FnMut() + Send)>,
+    /// Optional verified executable fd to preserve across `FdSweep` so Linux
+    /// `/proc/self/fd/<fd>` execution works for `#!` shebang scripts as well as ELFs (#158 B11).
+    pub verified_exec_fd: Option<i32>,
 }
 
 impl<'a> LeafAdmission<'a> {
@@ -849,7 +884,15 @@ impl<'a> LeafAdmission<'a> {
             expected_ppid: None,
             post_cleanup: LeafPostCleanup::Direct,
             after_admit_byte: None,
+            verified_exec_fd: None,
         }
+    }
+
+    /// Preserve a verified read-only executable fd across `FdSweep` so `/proc/self/fd/<fd>`
+    /// execution works for `#!` shebang scripts as well as ELF binaries (#158 B11).
+    pub fn with_verified_exec_fd(mut self, fd: Option<i32>) -> Self {
+        self.verified_exec_fd = fd;
+        self
     }
 
     /// Pin the supervisor's expected parent PID so reparenting before entering
@@ -2558,6 +2601,7 @@ where
     let mut sweep = FdSweep::new()?;
     let parent_pid = libc::pid_t::try_from(std::process::id()).unwrap_or(0);
     let make_session = opts.stdio == StdioMode::Pipe;
+    let verified_exec_fd = opts.verified_exec_fd;
     let check_stdio_cgroup2 = opts.stdio == StdioMode::Inherit && enforce_cgroup_block;
 
     match opts.stdio {
@@ -2625,7 +2669,17 @@ where
             }
             child_wait_admit(child_gate.as_raw_fd(), parent_fd)?;
             confine_extra()?;
-            sweep.inherit_only_standard_streams()
+            sweep.inherit_only_standard_streams()?;
+            if let Some(exec_fd) = verified_exec_fd {
+                let flags = libc::fcntl(exec_fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(exec_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            Ok(())
         });
     }
 

@@ -73,6 +73,7 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "start_scope",
     "start_scope_unique",
     "origin_single_run",
+    "relay_capability",
 ];
 
 #[cfg(all(target_os = "linux", feature = "test-seams"))]

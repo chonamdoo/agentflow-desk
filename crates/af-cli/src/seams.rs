@@ -190,6 +190,24 @@ mod imp {
         parse_fault_action(&spec, point)
     }
 
+    /// Read-only fault check: honors `AF_TEST_FAULT` without writing `AF_TEST_FAULT_LOG` (#158 M6).
+    pub fn fault_quiet(point: &str) -> Result<(), (String, u8)> {
+        let Ok(spec) = std::env::var("AF_TEST_FAULT") else {
+            return Ok(());
+        };
+        if spec.trim().is_empty() {
+            return Ok(());
+        }
+        match parse_fault_action(&spec, point).map_err(|e| (e, 1))? {
+            Some(FaultAction::Fail) => Err((format!("injected fault {point}:fail"), 1)),
+            Some(FaultAction::Kill) => {
+                let _ = kill_process(getpid(), Signal::KILL);
+                std::process::exit(137);
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn fault(point: &str) -> Result<(), (String, u8)> {
         let action = evaluate_fault(point).map_err(|e| (e, 1))?;
         match action {
@@ -379,6 +397,11 @@ mod imp {
     }
 
     #[inline]
+    pub fn fault_quiet(_point: &str) -> Result<(), (String, u8)> {
+        Ok(())
+    }
+
+    #[inline]
     pub fn fault_fail(_point: &str) -> bool {
         false
     }
@@ -413,6 +436,11 @@ mod imp {
 #[allow(dead_code)] // Called by K1-K7 packages as fault points land.
 pub fn fault(point: &str) -> Result<(), (String, u8)> {
     imp::fault(point)
+}
+
+/// Read-only fault-injection check (`AF_TEST_FAULT` only; never writes `AF_TEST_FAULT_LOG`, #158 M6).
+pub fn fault_quiet(point: &str) -> Result<(), (String, u8)> {
+    imp::fault_quiet(point)
 }
 
 /// Returns `true` ONLY when `AF_TEST_FAULT` explicitly matched `:fail` for `point`

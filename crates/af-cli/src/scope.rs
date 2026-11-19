@@ -1212,20 +1212,39 @@ pub fn confirm_frozen_for_abort(
     Ok(false)
 }
 
+/// Return true when the repository has an installed `kit.json` that lacks the
+/// `afdesk/1` capability (baseline kit `4543c89`), so promoted `run.aborted`
+/// records stay readable by baseline `#[serde(deny_unknown_fields)]` readers (#158 M17).
+fn kit_lacks_afdesk_cap(common: &Path) -> bool {
+    let path = common.join("agent-flow").join("kit.json");
+    let Ok(bytes) = fs::read(&path) else {
+        return false;
+    };
+    match af_install::kitjson::KitRecord::parse(&bytes) {
+        Ok(rec) => !rec.has_capability("afdesk/1"),
+        Err(_) => false,
+    }
+}
+
 fn aborted_promotion_record(
     run: &str,
     principal: Principal,
     cause: AbortCause,
+    baseline_compat: bool,
 ) -> Map<String, Value> {
     let actor = json!({"kind": "controller", "user": {"uid": rustix::process::getuid().as_raw()}});
-    // Omit default `cause: "user"` per CONTRACTS.md §2(1); always record `via: "promotion"`.
+    // Omit default `cause: "user"` per CONTRACTS.md §2(1); omit `via`/`cause`
+    // only on baseline kits lacking `afdesk/1` so baseline readers can still
+    // parse the promoted ledger (#158 M17).
     let mut payload = json!({
         "authorized_by": principal.authorized_by(),
         "recorded_by": {"kind": "controller"},
-        "via": "promotion",
     });
-    if cause != AbortCause::User {
-        payload["cause"] = json!(cause);
+    if !baseline_compat {
+        payload["via"] = json!("promotion");
+        if cause != AbortCause::User {
+            payload["cause"] = json!(cause);
+        }
     }
     let mut record = start::record("run.aborted", payload, actor, None, None);
     record.insert("run".into(), json!(run));
@@ -1264,7 +1283,7 @@ pub fn promote_intent_locked(
             return Err((format!("invalid abort.intent for run {run}: {e}"), 1));
         }
     };
-    let rec = aborted_promotion_record(run, principal, cause);
+    let rec = aborted_promotion_record(run, principal, cause, kit_lacks_afdesk_cap(common));
     match dir.append_locked(lock, rec, read.ledger.tail_hash()) {
         Ok(_seq) => Ok(true),
         Err(AppendError::Conflict) | Err(AppendError::AbortedIntent) => Err((
@@ -2033,6 +2052,7 @@ fn run_exec(opts: &ScopeExecOpts) -> Outcome {
             stdio: opts.stdio,
             status: opts.status.as_ref(),
             argv: &opts.argv,
+            verified_exec: None,
             child_cwd: None,
             expected_ppid,
         },
@@ -2089,12 +2109,27 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
         Err(InitError::Io(e)) => return Err((format!("work: {e}"), 1)),
     };
 
-    let argv = if opts.argv.is_empty() {
+    let (argv, verified_exec) = if opts.argv.is_empty() {
         let provider =
-            requested_provider_for_run(&repo.common, &run).unwrap_or_else(|| "claude".to_owned());
-        resolve_default_work_argv(resolved.json.state_root.as_deref(), &provider)?
+            requested_provider_for_run(&repo.common, &run)?.unwrap_or_else(|| "claude".to_owned());
+        let verified =
+            crate::tools::resolve_work_provider_fd(resolved.json.state_root.as_deref(), &provider)?;
+        let path_str = verified
+            .path
+            .to_str()
+            .ok_or_else(|| {
+                (
+                    format!(
+                        "work: provider executable path is not valid UTF-8: {}",
+                        verified.path.display()
+                    ),
+                    78,
+                )
+            })?
+            .to_owned();
+        (vec![path_str], Some(verified))
     } else {
-        opts.argv.clone()
+        (opts.argv.clone(), None)
     };
 
     let dir = RunDir::open(&repo.common, &run).map_err(|e| {
@@ -2140,41 +2175,21 @@ pub fn run_work(opts: &WorkOpts) -> Outcome {
             stdio: StdioMode::Inherit,
             status: None,
             argv: &argv,
+            verified_exec,
             child_cwd: Some(ws_path),
             expected_ppid,
         },
     )
 }
 
-/// Read `start.requested.provider` for `run` from the repo control ledger
-/// (`<common>/agent-flow/control.jsonl`) if present (CONTRACTS.md §3.2).
-fn requested_provider_for_run(common: &Path, run: &str) -> Option<String> {
-    let path = common.join("agent-flow").join("control.jsonl");
-    let raw = fs::read_to_string(path).ok()?;
-    let mut found: Option<String> = None;
-    for line_str in raw.lines() {
-        let Ok(val) = serde_json::from_str::<Value>(line_str) else {
-            continue;
-        };
-        if val.get("type").and_then(Value::as_str) != Some("start.requested") {
-            continue;
-        }
-        let payload = val.get("payload").unwrap_or(&val);
-        if payload.get("run").and_then(Value::as_str) == Some(run)
-            && let Some(p) = payload.get("provider").and_then(Value::as_str)
-            && !p.is_empty()
-        {
-            found = Some(p.to_owned());
-        }
-    }
-    found
-}
-
-fn resolve_default_work_argv(
-    pinned_state: Option<&Path>,
-    provider: &str,
-) -> Result<Vec<String>, (String, u8)> {
-    crate::tools::resolve_work_provider(pinned_state, provider)
+/// Read `start.requested.provider` for `run` from the verified repo control
+/// ledger (`<common>/agent-flow/control.jsonl`) (CONTRACTS.md §3.2, #158 M12).
+fn requested_provider_for_run(common: &Path, run: &str) -> Result<Option<String>, (String, u8)> {
+    let ctl = crate::control::read(common)
+        .map_err(|e| (format!("work: control ledger unreadable: {e}"), 1))?;
+    Ok(ctl
+        .and_then(|c| c.request_for_run(run).and_then(|r| r.provider.clone()))
+        .filter(|p| !p.is_empty()))
 }
 
 struct GatedRequest<'a> {
@@ -2185,6 +2200,7 @@ struct GatedRequest<'a> {
     stdio: StdioMode,
     status: Option<&'a StatusTarget>,
     argv: &'a [String],
+    verified_exec: Option<crate::tools::VerifiedExecutable>,
     child_cwd: Option<PathBuf>,
     expected_ppid: u32,
 }
@@ -2549,6 +2565,7 @@ fn execute_gated(
 
     let cmd = build_worker_command(
         req.argv,
+        req.verified_exec.as_ref(),
         req.child_cwd.as_deref(),
         req.run,
         &leaf_name,
@@ -2828,10 +2845,15 @@ fn execute_gated(
         Ok(())
     };
 
+    let verified_exec_fd = req.verified_exec.as_ref().map(|v| {
+        use std::os::fd::AsRawFd;
+        v.fd.as_raw_fd()
+    });
     let admission = LeafAdmission::new(&leaf, req.stdio, confine, JOIN_CONFIRM_TIMEOUT)
         .with_expected_ppid(req.expected_ppid)
         .with_after_admit_byte(&mut after_admit)
-        .with_post_cleanup(&mut post_cleanup);
+        .with_post_cleanup(&mut post_cleanup)
+        .with_verified_exec_fd(verified_exec_fd);
 
     let limits = Limits {
         timeout: WORKER_RUN_TIMEOUT,
@@ -2915,12 +2937,17 @@ fn execute_gated(
 /// Build the child `Command` with CONTRACTS.md §5.4 environment rules.
 fn build_worker_command(
     argv: &[String],
+    verified_exec: Option<&crate::tools::VerifiedExecutable>,
     child_cwd: Option<&Path>,
     run: &str,
     leaf_name: &str,
     scope_json: &ScopeJson,
 ) -> Command {
-    let mut cmd = Command::new(&argv[0]);
+    let mut cmd = if let Some(verified) = verified_exec {
+        af_sandbox::supervise::command_from_verified_fd(&verified.fd, &verified.path)
+    } else {
+        Command::new(&argv[0])
+    };
     if argv.len() > 1 {
         cmd.args(&argv[1..]);
     }
@@ -3401,11 +3428,13 @@ mod tests {
 
     #[test]
     fn promotion_record_omits_default_user_cause_and_sets_via_promotion() {
-        let rec_user = aborted_promotion_record(SAMPLE_RUN, Principal::Human, AbortCause::User);
+        let rec_user =
+            aborted_promotion_record(SAMPLE_RUN, Principal::Human, AbortCause::User, false);
         assert_eq!(rec_user["payload"]["via"], json!("promotion"));
         assert!(rec_user["payload"].get("cause").is_none());
 
-        let rec_hold = aborted_promotion_record(SAMPLE_RUN, Principal::Human, AbortCause::Hold);
+        let rec_hold =
+            aborted_promotion_record(SAMPLE_RUN, Principal::Human, AbortCause::Hold, false);
         assert_eq!(rec_hold["payload"]["via"], json!("promotion"));
         assert_eq!(rec_hold["payload"]["cause"], json!("hold"));
     }
