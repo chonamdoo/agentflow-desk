@@ -503,7 +503,12 @@ pub(crate) fn append_held(
                     1,
                 ));
             }
-            Err(AppendError::Io(e)) => return Err((format!("cannot append: {e}"), 1)),
+            Err(AppendError::Io(e)) => {
+                if e.kind() == std::io::ErrorKind::TimedOut {
+                    return Err((format!("busy: {e}"), 3));
+                }
+                return Err((format!("cannot append: {e}"), 1));
+            }
         }
     }
     Ok(seqs)

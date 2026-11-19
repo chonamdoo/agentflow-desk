@@ -456,7 +456,13 @@ fn append(
             "the ledger changed under the run lock; nothing appended".to_owned(),
             1,
         )),
-        Err(AppendError::Io(e)) => Err((format!("cannot append: {e}"), 1)),
+        Err(AppendError::Io(e)) => {
+            if e.kind() == std::io::ErrorKind::TimedOut {
+                Err((format!("busy: {e}"), 3))
+            } else {
+                Err((format!("cannot append: {e}"), 1))
+            }
+        }
     }
 }
 

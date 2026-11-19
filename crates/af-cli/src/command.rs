@@ -585,6 +585,9 @@ fn run_inner(w: &Where, opts: &ContinueOpts) -> Outcome {
         Err(AppendError::Conflict) => {
             answer("superseded", "ledger moved; no next action attempted", 2)
         }
+        Err(AppendError::Io(ref e)) if e.kind() == std::io::ErrorKind::TimedOut => {
+            answer("busy", &format!("busy: {e}"), 3)
+        }
         Err(AppendError::Io(_)) => {
             // A rename can have committed even when directory fsync failed.
             // Reopen the canonical path; never blindly retry the effects.

@@ -75,6 +75,23 @@ pub struct RunLock {
 /// ledger commits (CONTRACTS.md §2.3). Dropping it releases the lock.
 pub struct CommitGateLock {
     _file: File,
+    dir: OwnedFd,
+    dev: i128,
+    ino: i128,
+}
+
+impl CommitGateLock {
+    /// Re-verify that `<run_dir>/commit.gate` still resolves (without following symlinks)
+    /// to the exact inode we locked (#140, #129 M3).
+    pub fn verify_inode(&self) -> io::Result<()> {
+        let now = statat(&self.dir, COMMIT_GATE, AtFlags::SYMLINK_NOFOLLOW)?;
+        if i128::from(now.st_dev) != self.dev || i128::from(now.st_ino) != self.ino {
+            return Err(io::Error::other(
+                "commit.gate was replaced while held; refusing to commit",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Acquire `<run_dir>/commit.gate` flock via `dir_fd` with `O_NOFOLLOW` and
@@ -114,7 +131,13 @@ pub fn lock_commit_gate_in(
                         "commit.gate was replaced while waiting for it",
                     ));
                 }
-                return Ok(Some(CommitGateLock { _file: file }));
+                let dir_clone = dir_fd.try_clone()?;
+                return Ok(Some(CommitGateLock {
+                    _file: file,
+                    dir: dir_clone,
+                    dev: i128::from(held.st_dev),
+                    ino: i128::from(held.st_ino),
+                }));
             }
             Err(std::fs::TryLockError::WouldBlock) => {}
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
@@ -674,7 +697,7 @@ impl RunDir {
         unsealed: Map<String, Value>,
         expected_prev_hash: &str,
     ) -> Result<u64, AppendError> {
-        self.append_locked_inner(lock, unsealed, expected_prev_hash, false)
+        self.append_locked_inner(lock, unsealed, expected_prev_hash, None)
     }
 
     /// Like [`append_locked`], for a caller that ALREADY holds `commit.gate`
@@ -684,9 +707,9 @@ impl RunDir {
         lock: &RunLock,
         unsealed: Map<String, Value>,
         expected_prev_hash: &str,
-        gate_already_held: bool,
+        held_gate: Option<&CommitGateLock>,
     ) -> Result<u64, AppendError> {
-        self.append_locked_inner(lock, unsealed, expected_prev_hash, gate_already_held)
+        self.append_locked_inner(lock, unsealed, expected_prev_hash, held_gate)
     }
 
     fn append_locked_inner(
@@ -694,7 +717,7 @@ impl RunDir {
         lock: &RunLock,
         unsealed: Map<String, Value>,
         expected_prev_hash: &str,
-        gate_already_held: bool,
+        held_gate: Option<&CommitGateLock>,
     ) -> Result<u64, AppendError> {
         let current = self.read_ledger()?;
         let read = af_core::read(&current, &self.run);
@@ -715,7 +738,7 @@ impl RunDir {
         // `publish_abort_intent` via `commit.gate`, check `abort.intent` under the gate,
         // fire `append.checked` (§13), and hold the gate across `replace_ledger`!
         let _commit_gate = if kind != "run.aborted" {
-            let gate = if gate_already_held {
+            let gate = if held_gate.is_some() {
                 None
             } else {
                 self.lock_commit_gate(COMMIT_GATE_TIMEOUT)?
@@ -730,6 +753,9 @@ impl RunDir {
             None
         };
 
+        if let Some(g) = held_gate.or(_commit_gate.as_ref()) {
+            g.verify_inode()?;
+        }
         kill_seam("AF_TEST_KILL_BEFORE", &kind);
         self.replace_ledger(lock, &next)?;
         drop(_commit_gate);
@@ -777,6 +803,9 @@ impl RunDir {
         } else {
             None
         };
+        if let Some(g) = _commit_gate.as_ref() {
+            g.verify_inode()?;
+        }
         for kind in &kinds {
             kill_seam("AF_TEST_KILL_BEFORE", kind);
         }

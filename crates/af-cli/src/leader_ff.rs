@@ -65,28 +65,74 @@ fn base_of(records: &[Record]) -> Option<String> {
     })
 }
 
+/// Undo token returned when [`attempt_reversible`] moved the leader ref,
+/// allowing `interp` to roll back the leader ref & worktree before releasing
+/// `commit.gate` if the subsequent `run.done` ledger commit fails (INV-3, #129 B1).
+pub struct FastForwardUndo {
+    ctl: Ctl,
+    leader: std::path::PathBuf,
+    branch: String,
+    base: String,
+    sha: String,
+}
+
+impl FastForwardUndo {
+    pub fn rollback(self, run: &str) {
+        let msg = format!("agent-flow: leader_ff {run} rollback (run.done failed)");
+        let _ = self.ctl.mutate(
+            &self.leader,
+            &[
+                "update-ref",
+                "-m",
+                &msg,
+                &self.branch,
+                &self.base,
+                &self.sha,
+            ],
+        );
+        let _ = self.ctl.run(
+            &self.leader,
+            Mode::Mutate,
+            &["read-tree", "-m", "-u", &self.sha, &self.base],
+        );
+    }
+}
+
 /// Try the fast-forward for the run whose runtime directory is `root`
-/// (`<common>/agent-flow/runs/<run>`) to the done `sha`.
-pub fn attempt(records: &[Record], root: &Path, run: &str, sha: &str) -> Outcome {
+/// (`<common>/agent-flow/runs/<run>`) to the done `sha`, returning an undo
+/// handle if this call actually moved the leader branch from `base` to `sha`.
+pub fn attempt_reversible(
+    records: &[Record],
+    root: &Path,
+    run: &str,
+    sha: &str,
+) -> (Outcome, Option<FastForwardUndo>) {
     if pinned(records) != LeaderFf::OnDone {
-        return Outcome::Off;
+        return (Outcome::Off, None);
     }
     let Some(common) = root.ancestors().nth(3) else {
-        return Outcome::ControlUnavailable;
+        return (Outcome::ControlUnavailable, None);
     };
     let (Some(leader), Some(af_install::kitjson::Installed::Present(record))) = (
         af_install::target::leader_of(common),
         af_install::self_installation(),
     ) else {
-        return Outcome::ControlUnavailable;
+        return (Outcome::ControlUnavailable, None);
     };
     let Some(ctl) = Ctl::from_record(&record, common) else {
-        return Outcome::ControlUnavailable;
+        return (Outcome::ControlUnavailable, None);
     };
     let Some(base) = base_of(records) else {
-        return Outcome::Skipped(LeaderFfSkipReason::LeaderMoved);
+        return (Outcome::Skipped(LeaderFfSkipReason::LeaderMoved), None);
     };
-    fast_forward(&ctl, &leader, run, &base, sha)
+    fast_forward_reversible(ctl, leader, run, &base, sha)
+}
+
+/// Try the fast-forward for the run whose runtime directory is `root`
+/// (`<common>/agent-flow/runs/<run>`) to the done `sha`.
+#[allow(dead_code)]
+pub fn attempt(records: &[Record], root: &Path, run: &str, sha: &str) -> Outcome {
+    attempt_reversible(records, root, run, sha).0
 }
 
 fn count(ctl: &Ctl, leader: &Path, args: &[&str]) -> Option<u64> {
@@ -95,27 +141,57 @@ fn count(ctl: &Ctl, leader: &Path, args: &[&str]) -> Option<u64> {
 }
 
 /// The fast-forward itself (§32.x `feat/1b-multi` 3 steps (1)–(6)).
+#[allow(dead_code)]
 pub fn fast_forward(ctl: &Ctl, leader: &Path, run: &str, base: &str, sha: &str) -> Outcome {
+    fast_forward_inner(ctl, leader, run, base, sha).0
+}
+
+fn fast_forward_reversible(
+    ctl: Ctl,
+    leader: std::path::PathBuf,
+    run: &str,
+    base: &str,
+    sha: &str,
+) -> (Outcome, Option<FastForwardUndo>) {
+    let (outcome, moved_branch) = fast_forward_inner(&ctl, &leader, run, base, sha);
+    let undo = moved_branch.map(|branch| FastForwardUndo {
+        ctl,
+        leader,
+        branch,
+        base: base.to_owned(),
+        sha: sha.to_owned(),
+    });
+    (outcome, undo)
+}
+
+fn fast_forward_inner(
+    ctl: &Ctl,
+    leader: &Path,
+    run: &str,
+    base: &str,
+    sha: &str,
+) -> (Outcome, Option<String>) {
     use LeaderFfSkipReason::*;
     // (1) the leader HEAD must be a branch.
     let Ok(head) = ctl.observe(leader, &["symbolic-ref", "-q", "HEAD"]) else {
-        return Outcome::Skipped(DetachedHead);
+        return (Outcome::Skipped(DetachedHead), None);
     };
     let branch = String::from_utf8_lossy(&head).trim().to_owned();
     if !branch.starts_with("refs/heads/") {
-        return Outcome::Skipped(DetachedHead);
+        return (Outcome::Skipped(DetachedHead), None);
     }
     let Ok(Some(now)) = ctl.commit_of(leader, &branch) else {
-        return Outcome::Skipped(LeaderMoved);
+        return (Outcome::Skipped(LeaderMoved), None);
     };
+    let mut moved = false;
     // (2) a resumed done transition: the ref moved already — the tree follows.
     if now != sha {
         // (3) the leader is still where the run started.
         if now != base {
-            return Outcome::Skipped(LeaderMoved);
+            return (Outcome::Skipped(LeaderMoved), None);
         }
         if !ctl.is_ancestor(leader, base, sha).unwrap_or(false) {
-            return Outcome::Skipped(LeaderMoved);
+            return (Outcome::Skipped(LeaderMoved), None);
         }
         // (4) no other run's commits in base..sha.
         let own = format!("refs/heads/int-{run}");
@@ -132,17 +208,17 @@ pub fn fast_forward(ctl: &Ctl, leader: &Path, run: &str, base: &str, sha: &str) 
                     .collect::<Vec<_>>()
             });
         let Ok(others) = others else {
-            return Outcome::Skipped(OtherRunCommits);
+            return (Outcome::Skipped(OtherRunCommits), None);
         };
         let range = format!("^{base}");
         let Some(all) = count(ctl, leader, &["rev-list", "--count", sha, &range]) else {
-            return Outcome::Skipped(OtherRunCommits);
+            return (Outcome::Skipped(OtherRunCommits), None);
         };
         for other in &others {
             let without = format!("^{other}");
             match count(ctl, leader, &["rev-list", "--count", sha, &range, &without]) {
                 Some(n) if n == all => {}
-                _ => return Outcome::Skipped(OtherRunCommits),
+                _ => return (Outcome::Skipped(OtherRunCommits), None),
             }
         }
         // (6′) before the CAS: the paths the ff changes must hold the base
@@ -151,7 +227,7 @@ pub fn fast_forward(ctl: &Ctl, leader: &Path, run: &str, base: &str, sha: &str) 
         // user bytes too (git's two-tree read-tree may treat ignored files
         // as expendable).
         if !leader_follows(ctl, leader, base, sha) {
-            return Outcome::Skipped(LeaderDirty);
+            return (Outcome::Skipped(LeaderDirty), None);
         }
         // (5) the CAS.
         let message = format!("agent-flow: leader_ff {run}");
@@ -159,16 +235,17 @@ pub fn fast_forward(ctl: &Ctl, leader: &Path, run: &str, base: &str, sha: &str) 
             .mutate(leader, &["update-ref", "-m", &message, &branch, sha, base])
             .is_err()
         {
-            return Outcome::Skipped(CasLost);
+            return (Outcome::Skipped(CasLost), None);
         }
+        moved = true;
     }
     // (6) the index and working tree follow; git refuses to touch user bytes.
     match ctl.run(leader, Mode::Mutate, &["read-tree", "-m", "-u", base, sha]) {
-        Ok((0, _, _)) => Outcome::FastForwarded,
+        Ok((0, _, _)) => (Outcome::FastForwarded, moved.then_some(branch)),
         _ => {
             let back = format!("agent-flow: leader_ff {run} undone (leader_dirty)");
             let _ = ctl.mutate(leader, &["update-ref", "-m", &back, &branch, base, sha]);
-            Outcome::Skipped(LeaderDirty)
+            (Outcome::Skipped(LeaderDirty), None)
         }
     }
 }

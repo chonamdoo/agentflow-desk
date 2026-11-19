@@ -544,11 +544,12 @@ impl Writer<'_> {
             .records
             .last()
             .map_or(af_core::GENESIS.to_owned(), |r| r.hash.clone());
-        let gate_held = self.commit_gate.is_some();
-        match self
-            .dir
-            .append_locked_with_gate(self.lock(), record, &tail, gate_held)
-        {
+        match self.dir.append_locked_with_gate(
+            self.lock(),
+            record,
+            &tail,
+            self.commit_gate.as_ref(),
+        ) {
             Ok(seq) => {
                 self.appended.push(seq);
                 self.reload()?;
@@ -1425,6 +1426,15 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         }
     }
     // --take-over (U1): the attempt rotation is the single commit point.
+    // CONTRACTS.md §5.3 & #129 M6: match `--command` Action::Takeover — never allow Worker/in-scope!
+    if opts.take_over
+        && (principal == Principal::Worker || principal::is_in_scope(Some(&w.common), Some(&run)))
+    {
+        return Err((
+            "takeover cannot be executed from inside an execution scope".to_owned(),
+            2,
+        ));
+    }
     let mut takeover_line = None;
     if opts.take_over && !approval_refused {
         let (task, attempt) = latest_attempt(&wr.records).unwrap_or(("t1".to_owned(), 0));
@@ -2848,6 +2858,25 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
     } else {
         None
     };
+    // Confirm any active execution scope is killed and empty BEFORE moving the run dir (#129 M4).
+    let scope_lookup = crate::scope::lookup_run_scope(&w.common, run);
+    let (empty_ok, _) = crate::scope::confirm_empty_under_lock(
+        &scope_lookup,
+        &w.common,
+        run,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    );
+    if !empty_ok {
+        return Err((
+            format!(
+                "run {run}: its run lock was replaced (runtime_replaced) and execution scope                  could not be confirmed empty — nothing was moved; run `af abort --run {run}` again"
+            ),
+            2,
+        ));
+    }
+    if let crate::scope::RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
+        let _ = sc.remove();
+    }
     let archive = w.common.join("agent-flow").join("archive").join("replaced");
     std::fs::create_dir_all(&archive)
         .map_err(|e| (format!("cannot create {}: {e}", archive.display()), 1))?;
@@ -3192,12 +3221,9 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     };
     crate::seams::fault("abort.locked")?;
 
-    // Resolve and open scope STRICTLY under `run.lock` (never reuse pre-lock snapshot,
-    // never conflate scope errors with absent scope!).
+    // Resolve and open scope STRICTLY under `run.lock` (read-only lookup, never reusing
+    // pre-lock snapshot and never conflating scope errors with absent scope!).
     let scope_lookup = crate::scope::lookup_run_scope(&w.common, &run);
-    if scope_lookup.is_error() {
-        pending.push("scope".to_owned());
-    }
     let pinned_state_root = scope_lookup
         .pinned_state_root()
         .map(std::path::Path::to_path_buf);
@@ -3219,9 +3245,17 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         }
         Ok(None) => {}
         Err(e) => {
+            // Confirm `populated 0` under `run.lock` even when ledger stat/read fails (#129 M4)!
+            let (_, mut leaf_items) = crate::scope::confirm_empty_under_lock(
+                &scope_lookup,
+                &w.common,
+                &run,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            );
             drop(lock);
             if intent_published {
                 pending.push("ledger_unreadable".to_owned());
+                pending.append(&mut leaf_items);
                 let body = json!({
                     "accepted": true,
                     "run": run,
@@ -3236,9 +3270,17 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     let bytes = match dir.read_ledger() {
         Ok(b) => b,
         Err(e) => {
+            // Confirm `populated 0` under `run.lock` even on ledger read I/O error (#129 M4)!
+            let (_, mut leaf_items) = crate::scope::confirm_empty_under_lock(
+                &scope_lookup,
+                &w.common,
+                &run,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            );
             drop(lock);
             if intent_published {
                 pending.push("ledger_unreadable".to_owned());
+                pending.append(&mut leaf_items);
                 let body = json!({
                     "accepted": true,
                     "run": run,
@@ -3263,8 +3305,15 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
             let frozen_ok =
                 crate::scope::confirm_frozen_for_abort(&scope_lookup, &w.common, &run, freeze_dl)?;
             if !frozen_ok {
+                let (_, mut leaf_items) = crate::scope::confirm_empty_under_lock(
+                    &scope_lookup,
+                    &w.common,
+                    &run,
+                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+                );
                 drop(lock);
                 pending.push("promote".to_owned());
+                pending.append(&mut leaf_items);
                 let body = json!({
                     "accepted": true,
                     "run": run,
@@ -3273,38 +3322,13 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
                 });
                 return Ok((line(&body), 4));
             }
-            if !dir.has("ledger.corrupt.jsonl")
-                && let Err(e) = dir.write_sidecar(&lock, "ledger.corrupt.jsonl", &bytes)
+            match seal_and_write_corrupt_aborted_marker(&w.common, &run, &dir, &lock, &bytes, &read)
             {
-                drop(lock);
-                if intent_published {
-                    pending.push("promote".to_owned());
-                    let body = json!({
-                        "accepted": true,
-                        "run": run,
-                        "pending": pending,
-                        "recovery": recovery_list(&w.common, &run),
-                    });
-                    return Ok((line(&body), 4));
+                Ok(sealed) => {
+                    archive = sealed;
+                    "marker_written"
                 }
-                return Err((format!("cannot archive the ledger: {e}"), 1));
-            }
-            let kind = match read.error {
-                Some(af_core::ReadError::SchemaAhead { .. }) => "schema_ahead",
-                _ => "corrupt",
-            };
-            // A seal that fails is not an abort: no marker, the claim stays,
-            // and the same command completes it (resume-closed, v2.10.10).
-            let sealed = match seal_archive(
-                &w.common,
-                &run,
-                &bytes,
-                kind,
-                read.ledger.tail_hash(),
-                read.ledger.records.len(),
-            ) {
-                Ok(s) => s,
-                Err(e) => {
+                Err(msg) => {
                     drop(lock);
                     if intent_published {
                         pending.push("promote".to_owned());
@@ -3316,42 +3340,9 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
                         });
                         return Ok((line(&body), 4));
                     }
-                    return Err((
-                        format!(
-                            "cannot seal the archive of run {run}: {e} — nothing was aborted; fix the state root \
-                             and run `af abort --run {run}` again"
-                        ),
-                        1,
-                    ));
+                    return Err((msg, 1));
                 }
-            };
-            let marker = aborted_marker(
-                &run,
-                &EndedLedger {
-                    last_valid_hash: Some(read.ledger.tail_hash()),
-                    valid_records: read.ledger.records.len(),
-                    kind,
-                    archive: Some("ledger.corrupt.jsonl"),
-                    sealed: Some(&sealed),
-                    unreadable: None,
-                },
-            );
-            archive = Some(sealed);
-            if let Err(e) = dir.write_sidecar(&lock, "aborted.json", line(&marker).as_bytes()) {
-                drop(lock);
-                if intent_published {
-                    pending.push("promote".to_owned());
-                    let body = json!({
-                        "accepted": true,
-                        "run": run,
-                        "pending": pending,
-                        "recovery": recovery_list(&w.common, &run),
-                    });
-                    return Ok((line(&body), 4));
-                }
-                return Err((format!("cannot write aborted.json: {e}"), 1));
             }
-            "marker_written"
         }
     } else if runsel::ended(&read.ledger.records) {
         "already_ended"
@@ -3418,27 +3409,13 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     // CONTRACTS.md §6.2 step 2(b) / M0 O1: confirm `populated 0` under `run.lock`
     // across ALL branches (`recorded`, `already_ended`, `marker_written`, `already_aborted`)
     // BEFORE deleting verify dirs, caches, receipts, or calling `rmdir`!
-    let empty_confirmed = match &scope_lookup {
-        crate::scope::RunScopeLookup::Active { scope: sc, .. } => {
-            if !crate::seams::disabled("empty_under_lock") {
-                crate::scope::kill_scope(
-                    sc,
-                    &w.common,
-                    &run,
-                    std::time::Instant::now() + std::time::Duration::from_secs(5),
-                )
-                .unwrap_or(false)
-            } else {
-                !sc.populated().unwrap_or(true)
-            }
-        }
-        crate::scope::RunScopeLookup::NoActiveScope { .. }
-        | crate::scope::RunScopeLookup::Unscoped => true,
-        crate::scope::RunScopeLookup::Error(_) => false,
-    };
-    if !empty_confirmed && !scope_lookup.is_error() {
-        pending.push("leaf".to_owned());
-    }
+    let (empty_confirmed, mut leaf_items) = crate::scope::confirm_empty_under_lock(
+        &scope_lookup,
+        &w.common,
+        &run,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    );
+    pending.append(&mut leaf_items);
 
     let released = match claim::release(&w.leader, &run) {
         Ok(r) => r,
@@ -3455,7 +3432,7 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         && let Err(e) = crate::review::end_budget_orphans(&read.ledger.records, &run, "abort")
     {
         if intent_published {
-            pending.push("review_orphans".to_owned());
+            pending.push("verify_dir".to_owned());
         } else {
             return Err(e);
         }
@@ -3524,6 +3501,57 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
     }
     Ok((line(&body), 0))
+}
+
+/// Unified corrupt/schema-ahead ledger archival, sealing, and `aborted.json` marker
+/// writer shared by `af abort`, `reconcile`, and `promote` (CONTRACTS.md §6.2(2)(a), #130 M3).
+pub(crate) fn seal_and_write_corrupt_aborted_marker(
+    common: &Path,
+    run: &str,
+    dir: &RunDir,
+    lock: &RunLock,
+    bytes: &[u8],
+    read: &af_core::ledger::Read,
+) -> Result<Option<PathBuf>, String> {
+    if dir.has("aborted.json") {
+        return Ok(None);
+    }
+    if !dir.has("ledger.corrupt.jsonl") {
+        dir.write_sidecar(lock, "ledger.corrupt.jsonl", bytes)
+            .map_err(|e| format!("cannot archive the ledger: {e}"))?;
+    }
+    let kind = match read.error {
+        Some(af_core::ReadError::SchemaAhead { .. }) => "schema_ahead",
+        _ => "corrupt",
+    };
+    let sealed = seal_archive(
+        common,
+        run,
+        bytes,
+        kind,
+        read.ledger.tail_hash(),
+        read.ledger.records.len(),
+    )
+    .map_err(|e| {
+        format!(
+            "cannot seal the archive of run {run}: {e} — nothing was aborted; fix the state root \
+             and run `af abort --run {run}` again"
+        )
+    })?;
+    let marker = aborted_marker(
+        run,
+        &EndedLedger {
+            last_valid_hash: Some(read.ledger.tail_hash()),
+            valid_records: read.ledger.records.len(),
+            kind,
+            archive: Some("ledger.corrupt.jsonl"),
+            sealed: Some(&sealed),
+            unreadable: None,
+        },
+    );
+    dir.write_sidecar(lock, "aborted.json", line(&marker).as_bytes())
+        .map_err(|e| format!("cannot write aborted.json: {e}"))?;
+    Ok(Some(sealed))
 }
 
 /// The sidecar terminal marker `aborted.json` (§14.1): the one construction of
@@ -3657,27 +3685,13 @@ fn abort_unreadable_ledger(
         }
         "marker_written"
     };
-    let empty_confirmed = match scope_lookup {
-        crate::scope::RunScopeLookup::Active { scope: sc, .. } => {
-            if !crate::seams::disabled("empty_under_lock") {
-                crate::scope::kill_scope(
-                    sc,
-                    &w.common,
-                    run,
-                    std::time::Instant::now() + std::time::Duration::from_secs(5),
-                )
-                .unwrap_or(false)
-            } else {
-                !sc.populated().unwrap_or(true)
-            }
-        }
-        crate::scope::RunScopeLookup::NoActiveScope { .. }
-        | crate::scope::RunScopeLookup::Unscoped => true,
-        crate::scope::RunScopeLookup::Error(_) => false,
-    };
-    if !empty_confirmed && !scope_lookup.is_error() {
-        pending.push("leaf".to_owned());
-    }
+    let (empty_confirmed, mut leaf_items) = crate::scope::confirm_empty_under_lock(
+        scope_lookup,
+        &w.common,
+        run,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    );
+    pending.append(&mut leaf_items);
     let released = match claim::release(&w.leader, run) {
         Ok(r) => r,
         Err(e) => {
@@ -3694,6 +3708,20 @@ fn abort_unreadable_ledger(
         json!({"run": run, "action": action, "appended": [], "claim_released": released});
     if empty_confirmed {
         unreadable_run_cleanup(run, &mut body);
+        let cache_verify_res = match scope_lookup {
+            crate::scope::RunScopeLookup::Unscoped => {
+                crate::scope::remove_run_caches_only(&w.common, run, None)
+            }
+            _ => crate::scope::remove_run_verify_and_caches(
+                &w.common,
+                run,
+                scope_lookup.pinned_state_root(),
+                &[],
+            ),
+        };
+        if cache_verify_res.is_err() {
+            pending.push("verify_dir".to_owned());
+        }
         if crate::scope::remove_all_receipts_checked(&w.common, run).is_err() {
             pending.push("receipt".to_owned());
         }

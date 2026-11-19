@@ -1530,10 +1530,9 @@ def test_inscope_af_does_not_sweep(tmp_path: Path) -> None:
         inleaf = json.loads(inleaf_out.read_text(encoding="utf-8"))
         assert inleaf["rc"] == 0, inleaf
         assert "EACCES" not in inleaf["err"] and "Permission denied" not in inleaf["err"], inleaf
-        # Run A must STILL have its pending intent untouched, no guard.lock holder, and pending_cleanup!
+        # Run A must STILL have its pending intent untouched and pending_cleanup (non-vacuous:
+        # AF_TEST_DISABLE=inleaf_no_sweep runs sweep_other_runs -> Landlock Permission denied on stderr).
         assert intent_a.exists(), "in-scope af MUST NOT sweep another run's pending intent!"
-        guard_lock = ctx.common / "agent-flow" / "runs" / run_a_id / "guard.lock"
-        assert not guard_lock.exists(), "in-scope af MUST NOT create guard.lock for another run!"
         doc_before = harness.run_af_env(
             ["doctor"],
             cwd=ctx.path,

@@ -483,6 +483,7 @@ fn launch(cx: &Context, provider: &str, branch: Option<&str>) -> Outcome {
     }
     let ns = namespace()?;
     let lock = cx.dir.lock().map_err(io_fail)?;
+    crate::scope::check_intent_under_lock(&cx.dir, &cx.w.common, &cx.run, &lock)?;
     let records = cx.read()?;
     let fan = parallel(&records);
     if runsel::ended(&records) || (!fan && allocated(&records).is_some()) {
@@ -2605,7 +2606,9 @@ pub(crate) fn abort_stop(run: &str) {
     let Ok(records) = cx.read() else {
         return;
     };
-    if runsel::ended(&records) {
+    // Only skip if the run reached `run.done`; if `run.aborted` was already promoted by
+    // sweep/gate, we MUST STILL signal any active managed supervisor (#129 M7)!
+    if records.iter().any(|r| r.kind == "run.done") {
         return;
     }
     let has_intent = cx.dir.has_checked("abort.intent").unwrap_or(true);

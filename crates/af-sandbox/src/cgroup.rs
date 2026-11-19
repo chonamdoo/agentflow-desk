@@ -170,7 +170,7 @@ pub(crate) fn read_scope_json_validated(
         ));
     }
     let mut bytes = Vec::new();
-    File::from(fd).read_to_end(&mut bytes)?;
+    File::from(fd).take(1 << 20).read_to_end(&mut bytes)?;
     let cfg: ScopeJson = serde_json::from_slice(&bytes).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,

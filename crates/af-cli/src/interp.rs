@@ -1992,12 +1992,13 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 }
                 // §7.4 `leader_ff: on_done` — under this lock, before the
                 // terminal record (a record after `run.done` would un-end it).
-                // CONTRACTS.md §2.3 / M0 I10: hold `commit.gate` and verify no `abort.intent`
-                // BEFORE leader Git fast-forward and across `run.done` commit so `abort.intent`
-                // cannot race between Git fast-forward and `run.done`.
+                // CONTRACTS.md §2.3 / M0 I10 / INV-3: hold `commit.gate` and verify no
+                // `abort.intent` BEFORE leader Git fast-forward and across `run.done` commit.
+                // If `run.done` commit fails after fast-forward moved the leader ref, roll back
+                // the leader ref BEFORE releasing `commit.gate` (#129 B1).
                 l.begin_done_commit_gate()?;
+                let (ff, undo) = crate::leader_ff::attempt_reversible(l.records(), root, run, &sha);
                 let done_res = (|| -> Result<(), Fail> {
-                    let ff = crate::leader_ff::attempt(l.records(), root, run, &sha);
                     if let crate::leader_ff::Outcome::Skipped(reason) = ff
                         && !in_open_tail(l.records(), |p| matches!(p, Payload::LeaderFfSkipped(_)))
                     {
@@ -2012,6 +2013,11 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     l.push(rec("run.done", json!({"sha": sha}), None, None))?;
                     Ok(())
                 })();
+                if done_res.is_err()
+                    && let Some(u) = undo
+                {
+                    u.rollback(run);
+                }
                 l.end_done_commit_gate();
                 done_res?;
                 break;

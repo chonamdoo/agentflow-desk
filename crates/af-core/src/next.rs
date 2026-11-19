@@ -443,11 +443,15 @@ impl State {
                     matches!(observed.state, BundleState::Mismatch | BundleState::Missing);
                 self.bundle_unreadable = observed.state == BundleState::Unreadable;
             }
-            Payload::ApprovalRevisionCapAck(ack) => {
+            Payload::ApprovalRevisionCapAck(ack)
+                if ack.authorized_by.kind != crate::record::PrincipalKind::Worker =>
+            {
                 self.revision_acks
                     .push((ack.revision_count, ack.delta_digest.clone()));
             }
-            Payload::ApprovalLeaderDriftAck(ack) => {
+            Payload::ApprovalLeaderDriftAck(ack)
+                if ack.authorized_by.kind != crate::record::PrincipalKind::Worker =>
+            {
                 if self.leader.reports.get(&ack.observation_seq) == Some(&ack.report_digest) {
                     self.leader.baseline_report = Some(ack.report_digest.clone());
                 }
@@ -1322,7 +1326,9 @@ impl State {
         }
         let decided = self.window(inv).rev().find_map(|r| match &r.payload {
             Payload::ApprovalFindings(a)
-                if a.node_invocation == inv.id && a.display_sha256 == due.sha256 =>
+                if a.node_invocation == inv.id
+                    && a.display_sha256 == due.sha256
+                    && a.authorized_by.kind != crate::record::PrincipalKind::Worker =>
             {
                 Some((r.seq, a.decision))
             }
@@ -2294,7 +2300,10 @@ impl State {
                     .rev()
                     .filter(|r| r.seq > findings_seq)
                     .find_map(|r| match &r.payload {
-                        Payload::ApprovalFindings(a) if a.display_sha256 == *digest => {
+                        Payload::ApprovalFindings(a)
+                            if a.display_sha256 == *digest
+                                && a.authorized_by.kind != crate::record::PrincipalKind::Worker =>
+                        {
                             Some((r.seq, a.decision))
                         }
                         _ => None,

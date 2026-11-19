@@ -19,12 +19,8 @@
 //! `actor.kind` is a self-report; the audit record is `authorized_by` (§13).
 
 use std::collections::BTreeSet;
-#[cfg(not(test))]
-use std::collections::HashMap;
 use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
-#[cfg(not(test))]
-use std::sync::{Mutex, OnceLock};
 
 use af_core::ledger::Record;
 use af_core::record::{Payload, PrincipalKind};
@@ -82,30 +78,14 @@ fn session_host() -> Option<af_host::Host> {
 ///    targeting a run pinned to root B (or clearing `AGENT_FLOW_STATE_ROOT`)
 ///    cannot escape in-scope classification (CONTRACTS.md §5.3(1)).
 pub fn classify_scope(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
-    #[cfg(not(test))]
-    {
-        type ScopeCacheKey = (Option<PathBuf>, Option<String>);
-        static CACHE: OnceLock<Mutex<HashMap<ScopeCacheKey, ScopeClass>>> = OnceLock::new();
-        let key = (common.map(Path::to_path_buf), run.map(str::to_owned));
-        let map = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Ok(guard) = map.lock()
-            && let Some(&cached) = guard.get(&key)
-        {
-            return cached;
-        }
-        let computed = classify_scope_uncached(common, run);
-        if let Ok(mut guard) = map.lock() {
-            guard.insert(key, computed);
-        }
-        computed
+    // Always verify `/proc/self/cgroup` is readable on Linux so 0 opened roots
+    // cannot mask a kernel/procfs read failure (#129 M9). Never cache across calls
+    // because K4/K7 migrate processes into `control-*`/`start-*` scopes mid-process (#130 #4).
+    #[cfg(target_os = "linux")]
+    if std::fs::read_to_string("/proc/self/cgroup").is_err() {
+        return ScopeClass::Error;
     }
-    #[cfg(test)]
-    {
-        classify_scope_uncached(common, run)
-    }
-}
 
-fn classify_scope_uncached(common: Option<&Path>, run: Option<&str>) -> ScopeClass {
     let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
     let mut saw_error = false;
     let mut check_root =
@@ -127,7 +107,7 @@ fn classify_scope_uncached(common: Option<&Path>, run: Option<&str>) -> ScopeCla
             }
         };
 
-    // 1. Target run's pinned scope.json.
+    // 1. Target run's pinned scope.json (fail closed if target run's scope.json is corrupt!).
     if let (Some(common), Some(run)) = (common, run)
         && !crate::seams::disabled("run_scope_pin")
     {
@@ -148,7 +128,7 @@ fn classify_scope_uncached(common: Option<&Path>, run: Option<&str>) -> ScopeCla
         }
     }
 
-    // 2. Caller's template scope.json.
+    // 2. Caller's template scope.json (fail closed if caller template is corrupt/unreadable!).
     let env = af_install::state_root::Env::from_process();
     if let Ok(state) = af_install::state_root::state_root(&env) {
         match af_sandbox::cgroup::Root::from_template(&state) {
@@ -167,8 +147,10 @@ fn classify_scope_uncached(common: Option<&Path>, run: Option<&str>) -> ScopeCla
         }
     }
 
-    // 3. Any pinned run scope.json in the repository (covers cross-root targeting
-    //    and callers that didn't pass `common`/`run` or cleared state_root).
+    // 3. Other pinned run scope.json entries in the repository (covers cross-root targeting
+    //    and callers that omitted `common`/`run` or cleared state_root).
+    //    CRITICAL (INV-8, INV-9, #130 B1): a corrupt/unreadable UNRELATED historical run's
+    //    scope.json MUST NOT set `saw_error` or wedge the entire repository into `Worker`!
     let inferred_common = common.map(Path::to_path_buf).or_else(|| {
         std::env::current_dir()
             .ok()
@@ -176,30 +158,17 @@ fn classify_scope_uncached(common: Option<&Path>, run: Option<&str>) -> ScopeCla
     });
     if let Some(repo_common) = inferred_common {
         let runs_dir = repo_common.join("agent-flow").join("runs");
-        match std::fs::read_dir(&runs_dir) {
-            Ok(entries) => {
-                for entry in entries.flatten() {
-                    if !entry.file_type().is_ok_and(|t| t.is_dir()) {
-                        continue;
-                    }
-                    match af_sandbox::cgroup::Root::from_run(&entry.path()) {
-                        Ok(Some(r)) => {
-                            if let Some(cls) = check_root(r, &mut saw_error) {
-                                return cls;
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e)
-                            if matches!(
-                                e.kind(),
-                                io::ErrorKind::NotFound | io::ErrorKind::Unsupported
-                            ) => {}
-                        Err(_) => saw_error = true,
-                    }
+        if let Ok(entries) = std::fs::read_dir(&runs_dir) {
+            for entry in entries.flatten() {
+                if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                if let Ok(Some(r)) = af_sandbox::cgroup::Root::from_run(&entry.path())
+                    && let Some(cls) = check_root(r, &mut saw_error)
+                {
+                    return cls;
                 }
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => saw_error = true,
         }
     }
 
@@ -397,6 +366,16 @@ mod tests {
         assert_eq!(cls, ScopeClass::Error);
         assert!(is_in_scope(Some(&tmp), Some(run)));
         assert_eq!(derive_scoped(Some(&tmp), Some(run)), Principal::Worker);
+
+        // An UNRELATED valid run (no corrupt scope.json of its own) MUST NOT be wedged
+        // into `ScopeClass::Error` by the corrupt historical run (#130 B1)!
+        let other_run = "0194b8c0-1234-7000-8000-000000000088";
+        let other_dir = tmp.join("agent-flow").join("runs").join(other_run);
+        std::fs::create_dir_all(&other_dir).unwrap();
+        assert_eq!(
+            classify_scope(Some(&tmp), Some(other_run)),
+            ScopeClass::Outside
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
