@@ -15,14 +15,22 @@ use crate::principal;
 pub fn run(opts: &AbortOpts) -> Result<(String, u8), (String, u8)> {
     // Capture a single overflow-safe budget deadline BEFORE sweep (CONTRACTS.md §3.5, §12, #83 #7).
     let budget_deadline = control::deadline_from_secs(opts.budget.unwrap_or(20));
+    run_with_deadline(opts, budget_deadline)
+}
 
+/// Entry point shared with `af abort --run <pre_genesis_run>` so pre-genesis run aborts
+/// ALWAYS execute the full §3.5 tombstone + start-scope kill + rollback sequence (#114 #1).
+pub fn run_with_deadline(
+    opts: &AbortOpts,
+    budget_deadline: Instant,
+) -> Result<(String, u8), (String, u8)> {
     let w = crate::lifecycle::here()?;
     let common = w.common.clone();
     let leader = w.leader.clone();
 
     let state_dir =
         af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
-    let in_scope_initial = control::self_in_scope(Some(&common), state_dir.as_deref(), None);
+    let in_scope_initial = control::self_in_scope(None, state_dir.as_deref(), None);
 
     // Sweep other tombstoned requests within our remaining budget (max 2s) before acting.
     let sweep_cap = budget_deadline
@@ -30,11 +38,8 @@ pub fn run(opts: &AbortOpts) -> Result<(String, u8), (String, u8)> {
         .min(Duration::from_secs(2));
     control::sweep_tombstoned_requests(&leader, &common, sweep_cap, opts.request.as_deref());
 
-    // Acquire control.lock (up to min(5s, remaining), killing stuck holder if out-of-scope).
-    let lock_rem = budget_deadline
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_secs(5));
-    let lock_deadline = Instant::now() + lock_rem;
+    // Acquire control.lock using overall `budget_deadline` (NOT capped at 5s!) so 5s holder-kill
+    // triggers in production builds with remaining budget for pidfd wait + re-acquisition (#113 #2).
     let lock_policy = if in_scope_initial {
         HolderKillPolicy::Never
     } else {
@@ -43,7 +48,7 @@ pub fn run(opts: &AbortOpts) -> Result<(String, u8), (String, u8)> {
     let ctl_lock = TimedLock::acquire_until(
         &control_lock_path(&common),
         "abort-request",
-        lock_deadline,
+        budget_deadline,
         lock_policy,
     )
     .map_err(|e| match e {
@@ -87,29 +92,24 @@ pub fn run(opts: &AbortOpts) -> Result<(String, u8), (String, u8)> {
                 )
             })?
     } else {
-        return Err(("abort: --request or --origin required".to_owned(), 2));
+        return Err(("invalid_args: --request or --origin required".to_owned(), 2));
     };
 
     // If genesis already exists for this request's run, drop control.lock and delegate to run abort
-    // (forwarding `--cause` and remaining `--budget`, #83 #14; own-abort boundary enforced there).
+    // forwarding `--cause` and exact `budget_deadline` (no sub-second truncation, #113 #8, #114 #6).
     if ledger_exists(&common, &req.run) {
         drop(ctl_lock);
-        let rem_secs = budget_deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs()
-            .max(1);
         return crate::lifecycle::abort_cmd_with_opts(
             &Select {
                 run: Some(req.run),
                 worktree: None,
             },
             opts.cause.as_deref(),
-            Some(rem_secs),
+            Some(budget_deadline),
         );
     }
 
-    // Pre-genesis own-abort boundary (#83 #9, #87/#371, INV-7/INV-8): a linked checkout
-    // cannot cancel a pre-genesis request (which has no checkout ownership yet).
+    // Pre-genesis own-abort boundary (#83 #9, #87/#371, INV-7/INV-8).
     if w.location.linked {
         drop(ctl_lock);
         return Err((
@@ -150,13 +150,12 @@ pub fn run(opts: &AbortOpts) -> Result<(String, u8), (String, u8)> {
     // Fault point immediately after tombstone is durable (CONTRACTS.md §13).
     crate::seams::fault("abort.tombstoned")?;
 
-    // Check caller scope (§5.3, fail-closed): in-scope callers stop here with rc 4 and never touch cgroups.
-    if control::self_in_scope(
-        Some(&common),
-        state_dir.as_deref(),
-        req.scope_root.as_deref(),
-    ) {
-        let pending = control::pending_for_request(&common, &req, true);
+    // Check caller scope (§5.3, non-poisoning): in-scope callers stop here with rc 4
+    // and NEVER open or modify cgroup files (#114 #5).
+    if in_scope_initial
+        || control::self_in_scope(None, state_dir.as_deref(), req.scope_root.as_deref())
+    {
+        let pending = control::pending_for_request(&common, &req, true, false);
         let body = json!({
             "accepted": true,
             "request_id": req.request_id,
@@ -169,9 +168,8 @@ pub fn run(opts: &AbortOpts) -> Result<(String, u8), (String, u8)> {
 
     // Out-of-scope cleanup:
     // 1) If scope_root exists -> prove start scope empty (`cgroup.kill` + `populated == 0`) ->
-    //    acquire create lock (with §6.5(a) 5s wait before killing holder) -> rollback journal.
-    // 2) If no scope_root -> acquire create lock without killing a live non-stopped starter
-    //    (kill only if holder is stopped after 5s wait or aged >60s), then rollback journal.
+    //    acquire create lock (5s wait before killing holder) -> rollback journal.
+    // 2) If no scope_root -> acquire create lock killing only stopped/aged holder -> rollback journal.
     let lock_policy = if req.scope_root.is_some() {
         HolderKillPolicy::AfterWaitOrAge(Duration::from_secs(5))
     } else {
@@ -182,23 +180,17 @@ pub fn run(opts: &AbortOpts) -> Result<(String, u8), (String, u8)> {
 
     // If genesis appeared concurrently before cleanup grabbed create lock, delegate to run abort!
     if ledger_exists(&common, &req.run) {
-        control::clear_request_guard(&common, &req.request_id);
-        let rem_secs = budget_deadline
-            .saturating_duration_since(Instant::now())
-            .as_secs()
-            .max(1);
         return crate::lifecycle::abort_cmd_with_opts(
             &Select {
                 run: Some(req.run),
                 worktree: None,
             },
             opts.cause.as_deref(),
-            Some(rem_secs),
+            Some(budget_deadline),
         );
     }
 
     if pending.is_empty() {
-        control::clear_request_guard(&common, &req.request_id);
         let body = json!({
             "aborted_request": req.request_id,
             "run": req.run,
@@ -208,7 +200,7 @@ pub fn run(opts: &AbortOpts) -> Result<(String, u8), (String, u8)> {
         Ok((crate::line(&body), 0))
     } else {
         let mut recovery = Vec::new();
-        if control::detach_request_guard(&leader, &common, &req.request_id) {
+        if control::ensure_request_guard(&leader, &common) {
             recovery.push("guard");
         }
         recovery.push("next_af_call");

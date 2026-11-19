@@ -712,7 +712,9 @@ fn run(command: &Command) -> Outcome {
         Command::Decl(command) => decl::run(command),
         Command::Scope(command) => scope::run(command),
         Command::Abort(opts) => {
-            if opts.request.is_some() || opts.origin.is_some() {
+            if opts.request_guard {
+                control::run_request_guard_cmd()
+            } else if opts.request.is_some() || opts.origin.is_some() {
                 abort_request::run(opts)
             } else {
                 let budget_deadline = control::deadline_from_secs(opts.budget.unwrap_or(20));
@@ -723,13 +725,11 @@ fn run(command: &Command) -> Outcome {
                 if opts.cause.is_none() && opts.budget.is_none() {
                     lifecycle::abort_cmd(&opts.select)
                 } else {
-                    let rem = opts.budget.map(|_| {
-                        budget_deadline
-                            .saturating_duration_since(std::time::Instant::now())
-                            .as_secs()
-                            .max(1)
-                    });
-                    lifecycle::abort_cmd_with_opts(&opts.select, opts.cause.as_deref(), rem)
+                    lifecycle::abort_cmd_with_opts(
+                        &opts.select,
+                        opts.cause.as_deref(),
+                        opts.budget.map(|_| budget_deadline),
+                    )
                 }
             }
         }
@@ -878,7 +878,14 @@ fn main() -> ExitCode {
     let Some(command) = parse(&args) else {
         let mut stderr = io::stderr().lock();
         let shown = args.join(" ");
-        let _ = writeln!(stderr, "af: unknown or unsupported command: {shown:?}");
+        if args.first().is_some_and(|w| w == "abort") {
+            let _ = writeln!(
+                stderr,
+                "af: invalid_args: invalid abort arguments: {shown:?}"
+            );
+        } else {
+            let _ = writeln!(stderr, "af: unknown or unsupported command: {shown:?}");
+        }
         let _ = writeln!(stderr, "{USAGE}");
         return ExitCode::from(2);
     };

@@ -1871,13 +1871,14 @@ mod linux {
     }
 
     pub(super) fn start_scope_name(request_id: &str, legacy_prefix_12: bool) -> io::Result<String> {
-        validate_component(request_id, "request_id")?;
+        let canonical = request_id.to_ascii_lowercase();
+        validate_component(&canonical, "request_id")?;
         let suffix = if legacy_prefix_12 {
-            let prefix: String = request_id.chars().take(12).collect();
+            let prefix: String = canonical.chars().take(12).collect();
             validate_component(&prefix, "start_scope")?;
             prefix
         } else {
-            request_id.to_owned()
+            canonical
         };
         let full = format!("start-{suffix}");
         validate_component(&full, "start_scope")?;
@@ -2979,6 +2980,10 @@ mod common_tests {
         let r2 = "01960000-0000-7000-8000-000000000002";
         assert_eq!(
             super::linux::start_scope_name(r1, false).unwrap(),
+            format!("start-{r1}")
+        );
+        assert_eq!(
+            super::linux::start_scope_name(&r1.to_ascii_uppercase(), false).unwrap(),
             format!("start-{r1}")
         );
         assert_ne!(

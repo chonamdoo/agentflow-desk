@@ -707,6 +707,14 @@ fn bind(world: &World, host: Host, event: &HostEvent) -> Verdict {
     }
     // Re-check the holder and publish under the run's ledger lock (§32.9):
     // the binding log is controller state, derived from the ledger here.
+    if let Some(leader) = af_install::target::leader_of(&world.common) {
+        crate::control::sweep_tombstoned_requests(
+            &leader,
+            &world.common,
+            BIND_LOCK_TIMEOUT.min(std::time::Duration::from_secs(2)),
+            None,
+        );
+    }
     let dir = match RunDir::open(&world.common, &run) {
         Ok(dir) => dir,
         Err(e) => return fail(format!("cannot open run {run}: {e}")),

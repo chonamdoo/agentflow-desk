@@ -523,22 +523,31 @@ pub fn spawn_with_pdeathsig(cmd: &mut Command) -> io::Result<std::process::Child
     cmd.spawn()
 }
 
-/// Spawn `cmd` detached in its own session (`setsid`) with stdio redirected to `/dev/null`,
-/// used for handing off unconverged sweep cleanups to a background guard (CONTRACTS.md §6.6).
-pub fn spawn_detached(cmd: &mut Command) -> io::Result<std::process::Child> {
+/// Spawn `cmd` detached as a double-forked grandchild in its own session (`setsid`) with
+/// stdio redirected to `/dev/null`, immediately reaping the intermediate child so callers
+/// never accumulate zombie guard processes (CONTRACTS.md §6.6, #114 #3).
+pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    // SAFETY: `setsid()` is async-signal-safe with zero heap allocation.
+    // SAFETY: `setsid()`, `fork()`, and `_exit()` are async-signal-safe with zero heap
+    // allocation. The intermediate child exits 0 immediately after spawning the grandchild;
+    // the parent reaps the intermediate child via `child.wait()` below.
     unsafe {
         cmd.pre_exec(|| {
             if libc::setsid() == -1 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(())
+            match libc::fork() {
+                -1 => Err(io::Error::last_os_error()),
+                0 => Ok(()),
+                _ => libc::_exit(0),
+            }
         });
     }
-    cmd.spawn()
+    let mut intermediate = cmd.spawn()?;
+    let _ = intermediate.wait();
+    Ok(())
 }
 
 /// Whether an interrupt arrived since the handlers were installed.

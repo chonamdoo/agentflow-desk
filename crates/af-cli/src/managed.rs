@@ -2563,10 +2563,24 @@ fn cancel_branches(cx: &Context, requested: Option<&str>) -> Outcome {
 }
 
 fn cancel(cx: &Context, requested: Option<&str>) -> Outcome {
+    cancel_with_deadline(cx, requested, None)
+}
+
+fn cancel_with_deadline(
+    cx: &Context,
+    requested: Option<&str>,
+    deadline: Option<std::time::Instant>,
+) -> Outcome {
     if parallel(&cx.read()?) {
         return cancel_branches(cx, requested);
     }
-    let lock = cx.dir.lock().map_err(io_fail)?;
+    let lock = match deadline {
+        Some(d) => cx
+            .dir
+            .lock_timeout(d.saturating_duration_since(std::time::Instant::now()))
+            .map_err(io_fail)?,
+        None => cx.dir.lock().map_err(io_fail)?,
+    };
     let records = cx.read()?;
     let (task, a) = allocated(&records).ok_or_else(unknown)?;
     if requested.is_some_and(|wanted| wanted != task) {
@@ -2597,6 +2611,12 @@ fn cancel(cx: &Context, requested: Option<&str>) -> Outcome {
 pub(crate) fn abort_stop(run: &str) {
     if let Ok(cx) = Context::open(run) {
         let _ = cancel(&cx, None);
+    }
+}
+
+pub(crate) fn abort_stop_until(run: &str, deadline: std::time::Instant) {
+    if let Ok(cx) = Context::open(run) {
+        let _ = cancel_with_deadline(&cx, None, Some(deadline));
     }
 }
 

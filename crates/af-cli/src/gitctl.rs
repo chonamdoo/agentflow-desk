@@ -174,15 +174,17 @@ impl Ctl {
         })?;
         let mut stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
-        let out = std::thread::spawn(move || {
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        let _out_handle = std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = stdout.read_to_end(&mut buf);
-            buf
+            let _ = out_tx.send(buf);
         });
-        let err = std::thread::spawn(move || {
+        let _err_handle = std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
-            buf
+            let _ = err_tx.send(buf);
         });
         let start = Instant::now();
         let call_deadline = match CALL_DEADLINE.with(Cell::get) {
@@ -204,8 +206,14 @@ impl Ctl {
                 }
             }
         };
-        let out = out.join().unwrap_or_default();
-        let err = err.join().unwrap_or_default();
+        let out = out_rx
+            .recv_timeout(call_deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| Failure {
+                detail: format!("git {what}: timed out draining stdout"),
+            })?;
+        let err = err_rx
+            .recv_timeout(call_deadline.saturating_duration_since(Instant::now()))
+            .unwrap_or_default();
         Ok((status.code().unwrap_or(-1), out, err))
     }
 

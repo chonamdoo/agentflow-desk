@@ -2557,9 +2557,16 @@ pub struct AbortOpts {
     pub origin: Option<String>,
     pub cause: Option<String>,
     pub budget: Option<u64>,
+    pub request_guard: bool,
 }
 
 pub fn parse_abort(args: &[&str]) -> Option<AbortOpts> {
+    if args == ["--request-guard"] {
+        return Some(AbortOpts {
+            request_guard: true,
+            ..AbortOpts::default()
+        });
+    }
     let mut opts = AbortOpts::default();
     let mut i = 0;
     while i < args.len() {
@@ -2574,10 +2581,7 @@ pub fn parse_abort(args: &[&str]) -> Option<AbortOpts> {
             }
             "--request" if opts.request.is_none() => {
                 let id = *args.get(i + 1)?;
-                if !crate::control::valid_uuid(id) {
-                    return None;
-                }
-                opts.request = Some(id.to_owned());
+                opts.request = Some(crate::control::canonicalize_uuid(id)?);
                 i += 2;
             }
             "--origin" if opts.origin.is_none() => {
@@ -2998,7 +3002,11 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     abort_cmd_with_opts(sel, None, None)
 }
 
-pub fn abort_cmd_with_opts(sel: &Select, cause: Option<&str>, budget: Option<u64>) -> Outcome {
+pub fn abort_cmd_with_opts(
+    sel: &Select,
+    cause: Option<&str>,
+    deadline: Option<std::time::Instant>,
+) -> Outcome {
     let w = here()?;
     let views = runsel::all(&w.leader, &w.common);
     let run = resolve(&w, &views, sel, true)?.expect("required");
@@ -3028,6 +3036,32 @@ pub fn abort_cmd_with_opts(sel: &Select, cause: Option<&str>, budget: Option<u64
         .join("runs")
         .join(&run)
         .join("ledger.jsonl");
+    // K7 pre-genesis S5 protection (#114 #1): if `run` belongs to a `start.requested` entry
+    // in `control.jsonl` and genesis does not exist yet, NEVER bypass §3.5 via bare
+    // `close_start_journal()` — delegate to `abort_request::run_with_deadline`!
+    if std::fs::symlink_metadata(&ledger).is_err() {
+        match crate::control::find_request_id_for_run(&w.common, &run) {
+            Ok(Some(req_id)) => {
+                let dl = deadline.unwrap_or_else(|| crate::control::deadline_from_secs(20));
+                return crate::abort_request::run_with_deadline(
+                    &AbortOpts {
+                        select: Select::default(),
+                        request: Some(req_id),
+                        origin: None,
+                        cause: cause.map(str::to_owned),
+                        budget: None,
+                        request_guard: false,
+                    },
+                    dl,
+                );
+            }
+            Ok(None) => {}
+            Err(e) if crate::journal::exists(&w.common, &run) => {
+                return Err((format!("af: control_ledger: {e}\n"), 1));
+            }
+            Err(_) => {}
+        }
+    }
     if crate::journal::exists(&w.common, &run) && std::fs::symlink_metadata(&ledger).is_err() {
         if w.location.linked {
             return foreign();
@@ -3064,9 +3098,12 @@ pub fn abort_cmd_with_opts(sel: &Select, cause: Option<&str>, budget: Option<u64
     {
         return foreign();
     }
-    crate::managed::abort_stop(&run);
-    let lock_res = match budget {
-        Some(secs) => dir.lock_timeout(std::time::Duration::from_secs(secs.min(86_400))),
+    match deadline {
+        Some(d) => crate::managed::abort_stop_until(&run, d),
+        None => crate::managed::abort_stop(&run),
+    }
+    let lock_res = match deadline {
+        Some(d) => dir.lock_timeout(d.saturating_duration_since(std::time::Instant::now())),
         None => dir.lock(),
     };
     let lock = match lock_res {

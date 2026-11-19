@@ -1016,14 +1016,15 @@ pub fn run(refresh: bool) -> Outcome {
         let pending_cleanup = match crate::control::pending_request_cleanups(&common) {
             Ok(items) => items,
             Err(e) => {
+                let msg = format!("repository control ledger is corrupt or unreadable: {e}");
                 checks.push(check(
                     "control.ledger",
                     Warning,
                     "control.jsonl",
-                    format!("repository control ledger is corrupt or unreadable: {e}"),
+                    msg.clone(),
                     "inspect <common>/agent-flow/control.jsonl",
                 ));
-                Vec::new()
+                vec![json!({"pending": ["control_ledger"], "error": msg})]
             }
         };
         let (mut body, code) = body(false, hosts, checks);
@@ -1061,14 +1062,15 @@ pub fn run(refresh: bool) -> Outcome {
     let pending_cleanup = match crate::control::pending_request_cleanups(&common) {
         Ok(items) => items,
         Err(e) => {
+            let msg = format!("repository control ledger is corrupt or unreadable: {e}");
             checks.push(check(
                 "control.ledger",
                 Warning,
                 "control.jsonl",
-                format!("repository control ledger is corrupt or unreadable: {e}"),
+                msg.clone(),
                 "inspect <common>/agent-flow/control.jsonl",
             ));
-            Vec::new()
+            vec![json!({"pending": ["control_ledger"], "error": msg})]
         }
     };
     let (mut body, code) = body(true, hosts, checks);

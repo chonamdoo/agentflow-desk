@@ -1,10 +1,9 @@
 //! Repository control ledger (`<common>/agent-flow/control.jsonl`), inode-pinned
-//! timed locks with owner records & `/proc/locks` holder termination (CONTRACTS.md
-//! §2.2, §3.4, §3.5, §4.6, §6.5, §6.6), and minimal K7 board query stub.
+//! timed locks with FIFO-safe owner records & `/proc/locks` holder termination
+//! (CONTRACTS.md §2.2, §3.4, §3.5, §4.6, §6.5, §6.6), single-instance detached
+//! request guard, and minimal K7 board query stub.
 
 use std::collections::BTreeMap;
-#[cfg(target_os = "linux")]
-use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::OwnedFd;
@@ -20,9 +19,14 @@ use serde_json::{Map, Value, json};
 
 pub const CONTROL_LEDGER: &str = "control.jsonl";
 pub const CONTROL_LOCK: &str = "control.lock";
+pub const REQUESTS_GUARD_LOCK: &str = "requests.guard.lock";
+pub const REQUESTS_GUARD_PID: &str = "requests.guard.pid";
 pub const DEFAULT_LOCK_SECS: u64 = 60;
 const MAX_BUDGET_SECS: u64 = 86_400;
+#[cfg(target_os = "linux")]
 const GUARD_MAX_AGE_NS: u64 = 150 * 1_000_000_000;
+const GUARD_LOOP_MAX_SECS: u64 = 120;
+const MAX_OWNER_BYTES: u64 = 64 * 1024;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -63,6 +67,11 @@ pub fn valid_uuid(s: &str) -> bool {
             8 | 13 | 18 | 23 => *b == b'-',
             _ => b.is_ascii_hexdigit(),
         })
+}
+
+/// Validate and canonicalize an RFC 9562 36-char UUID to lowercase (#114 #9).
+pub fn canonicalize_uuid(s: &str) -> Option<String> {
+    valid_uuid(s).then(|| s.to_ascii_lowercase())
 }
 
 /// Validate `--provider` value (`claude` or `codex`).
@@ -150,11 +159,13 @@ impl ControlState {
     }
 
     pub fn request(&self, request_id: &str) -> Option<&StartRequested> {
-        self.requests_by_id.get(request_id)
+        let key = canonicalize_uuid(request_id)?;
+        self.requests_by_id.get(&key)
     }
 
     pub fn cancellation(&self, request_id: &str) -> Option<&StartCancelled> {
-        self.cancelled_by_id.get(request_id)
+        let key = canonicalize_uuid(request_id)?;
+        self.cancelled_by_id.get(&key)
     }
 
     /// Most recent `start.requested` matching `origin`.
@@ -164,6 +175,15 @@ impl ControlState {
             .rev()
             .filter_map(|id| self.requests_by_id.get(id))
             .find(|r| r.origin == origin)
+    }
+
+    /// Find the `start.requested` entry whose allocated `run` equals `run`.
+    pub fn request_for_run(&self, run: &str) -> Option<&StartRequested> {
+        self.request_order
+            .iter()
+            .rev()
+            .filter_map(|id| self.requests_by_id.get(id))
+            .find(|r| r.run == run)
     }
 }
 
@@ -312,14 +332,15 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                 ControlPayload::ControlCreated(p)
             }
             "start.requested" => {
-                let p: StartRequested = serde_json::from_value(payload_val.clone())
+                let mut p: StartRequested = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
-                if !valid_uuid(&p.request_id) {
+                let Some(canon_req) = canonicalize_uuid(&p.request_id) else {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid request_id {:?}",
                         p.request_id
                     )));
-                }
+                };
+                p.request_id = canon_req;
                 if !crate::is_uuidv7(&p.run) {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid run id {:?}",
@@ -351,14 +372,15 @@ fn parse_control_bytes(bytes: &[u8]) -> Result<ControlState, ControlError> {
                 ControlPayload::StartRequested(p)
             }
             "start.cancelled" => {
-                let p: StartCancelled = serde_json::from_value(payload_val.clone())
+                let mut p: StartCancelled = serde_json::from_value(payload_val.clone())
                     .map_err(|e| ControlError::Corrupt(format!("line {lineno}: {e}")))?;
-                if !valid_uuid(&p.request_id) {
+                let Some(canon_req) = canonicalize_uuid(&p.request_id) else {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid cancelled request_id {:?}",
                         p.request_id
                     )));
-                }
+                };
+                p.request_id = canon_req;
                 if !matches!(p.cause.as_str(), "user" | "hold") {
                     return Err(ControlError::Corrupt(format!(
                         "line {lineno}: invalid cancellation cause {:?}",
@@ -456,6 +478,15 @@ pub fn read(common: &Path) -> Result<Option<ControlState>, ControlError> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(ControlError::Io)?;
     parse_control_bytes(&bytes).map(Some)
+}
+
+/// Look up a `request_id` for a pre-genesis `run` in `control.jsonl` (so `af abort --run`
+/// cannot bypass §3.5 start-scope cleanup, #114 #1).
+pub fn find_request_id_for_run(common: &Path, run: &str) -> Result<Option<String>, ControlError> {
+    let Some(ctl) = read(common)? else {
+        return Ok(None);
+    };
+    Ok(ctl.request_for_run(run).map(|r| r.request_id.clone()))
 }
 
 /// Explicitly fsync `control.jsonl` and its parent directory under `control.lock`
@@ -558,13 +589,12 @@ pub fn append_under_lock(
     let (rec_line, _) = seal_control_line(next_seq, &prev_hash, kind, payload);
     out.extend_from_slice(&rec_line);
 
-    // Validate full output before atomic rename.
     let parsed = parse_control_bytes(&out)?;
     write_control_atomic(&dir_fd, &out).map_err(ControlError::Io)?;
     Ok(parsed)
 }
 
-// --- Inode-pinned timed lock with owner record & /proc/locks holder termination (§6.5) ------
+// --- Inode-pinned timed lock with FIFO-safe owner records & /proc/locks holder kill (§6.5) --
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct LockOwner {
@@ -618,7 +648,8 @@ impl Drop for TimedLock {
     }
 }
 
-pub fn owner_path_for(lock_path: &Path) -> PathBuf {
+#[cfg(test)]
+fn owner_path_for(lock_path: &Path) -> PathBuf {
     let mut os = lock_path.as_os_str().to_os_string();
     os.push(".owner");
     PathBuf::from(os)
@@ -644,9 +675,37 @@ pub fn boottime_ns() -> u64 {
     }
 }
 
-pub fn read_owner(lock_path: &Path) -> Option<LockOwner> {
-    let bytes = fs::read(owner_path_for(lock_path)).ok()?;
+/// FIFO-safe, non-blocking, symlink-refusing read of a JSON `LockOwner` inside `dir_fd` (#114 #7).
+fn read_owner_in_dir(dir_fd: &OwnedFd, owner_name: &str) -> Option<LockOwner> {
+    let fd = openat(
+        dir_fd,
+        owner_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let st = fstat(&fd).ok()?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .take(MAX_OWNER_BYTES)
+        .read_to_end(&mut bytes)
+        .ok()?;
     serde_json::from_slice(&bytes).ok()
+}
+
+pub fn read_owner(lock_path: &Path) -> Option<LockOwner> {
+    let parent = lock_path.parent()?;
+    let name = lock_path.file_name()?.to_str()?;
+    let dir_fd = rustix::fs::open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    read_owner_in_dir(&dir_fd, &format!("{name}.owner"))
 }
 
 pub fn owner_is_alive(owner: &LockOwner) -> bool {
@@ -786,12 +845,8 @@ fn flock_holder_pid(major: u32, minor: u32, ino: u64) -> Option<u32> {
     let target = format!("{major:02x}:{minor:02x}:{ino}");
     let target_plain = format!("{major:x}:{minor:x}:{ino}");
     for line in text.lines() {
-        // Format: `1: FLOCK  ADVISORY  WRITE 12345 fd:01:67890 0 EOF`
         let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() < 6 {
-            continue;
-        }
-        if cols[1] != "FLOCK" {
+        if cols.len() < 6 || cols[1] != "FLOCK" {
             continue;
         }
         if (cols[5] == target || cols[5] == target_plain)
@@ -808,37 +863,52 @@ fn flock_holder_pid(major: u32, minor: u32, ino: u64) -> Option<u32> {
 /// `/proc/locks` re-verification + `pidfd_send_signal(SIGKILL)` + bounded `pidfd` poll
 /// (CONTRACTS.md §6.5).
 ///
-/// If `expected_owner` is `Some`, verifies `/proc/locks` holder PID + `start_time` + `boot_id`
-/// match `.owner` before killing (prevents stale `.owner` from killing a new holder, #83 #3).
-/// If `require_stopped` is `true`, kills only when the holder is stopped (`T`/`t`).
+/// - If `expected_owner` is `Some(o)` AND `require_owner_match` is `true` (age-based kill),
+///   verifies `/proc/locks` holder PID + `start_time` + `boot_id` match `.owner` before killing.
+/// - If `min_owner_age_ns` is `Some(min_ns)` and a valid `.owner` matches the current holder
+///   with age `< min_ns`, skips killing a brand-new holder (#114 #7).
+/// - Re-checks `Instant::now() < deadline` before sending `SIGKILL` (#114 #7).
 #[cfg(target_os = "linux")]
 fn kill_lock_holder(
     lock_file: &File,
-    expected_owner: Option<&LockOwner>,
+    owner: Option<&LockOwner>,
+    require_owner_match: bool,
+    min_owner_age_ns: Option<u64>,
     require_stopped: bool,
     deadline: Instant,
 ) -> Result<bool, LockError> {
     if crate::seams::disabled("lock_evidence") {
         return Ok(false);
     }
+    if Instant::now() >= deadline {
+        return Ok(false);
+    }
     let Ok(st) = fstat(lock_file) else {
         return Ok(false);
     };
-    let dev = st.st_dev;
-    let major = rustix::fs::major(dev);
-    let minor = rustix::fs::minor(dev);
+    let major = rustix::fs::major(st.st_dev);
+    let minor = rustix::fs::minor(st.st_dev);
     let ino = st.st_ino;
     let Some(pid_raw) = flock_holder_pid(major, minor, ino) else {
         return Ok(false);
     };
-    if let Some(owner) = expected_owner {
-        let boot = current_boot_id();
-        if boot.is_empty() || owner.boot_id != boot || owner.pid != pid_raw {
-            return Ok(false);
-        }
-        if af_sandbox::supervise::start_time_of(pid_raw) != Some(owner.start_time) {
-            return Ok(false);
-        }
+    let boot = current_boot_id();
+    let owner_matches = owner.is_some_and(|o| {
+        !boot.is_empty()
+            && o.boot_id == boot
+            && o.pid == pid_raw
+            && af_sandbox::supervise::start_time_of(pid_raw) == Some(o.start_time)
+    });
+    if require_owner_match && !owner_matches {
+        return Ok(false);
+    }
+    if let (Some(min_ns), Some(o)) = (min_owner_age_ns, owner)
+        && owner_matches
+        && o.since_boottime_ns > 0
+        && boottime_ns().saturating_sub(o.since_boottime_ns) < min_ns
+    {
+        // A newer holder acquired the lock more recently than our wait threshold.
+        return Ok(false);
     }
     if require_stopped && !pid_is_stopped(pid_raw) {
         return Ok(false);
@@ -849,18 +919,16 @@ fn kill_lock_holder(
     let Ok(pidfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) else {
         return Ok(false);
     };
-    // Fault point §6.5 step 3: `:fail` MUST abort the kill! (#83 #15)
     if let Err((msg, _)) = crate::seams::fault("holder.pidfd_opened") {
         return Err(LockError::Io(io::Error::other(msg)));
     }
-    // Step 4: re-read `/proc/locks` to confirm the same pid still holds the lock.
-    if flock_holder_pid(major, minor, ino) != Some(pid_raw) {
+    // Re-check deadline & `/proc/locks` before sending SIGKILL (#114 #7).
+    if Instant::now() >= deadline || flock_holder_pid(major, minor, ino) != Some(pid_raw) {
         return Ok(false);
     }
     if rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err() {
         return Ok(false);
     }
-    // Step 5: wait for pidfd readability bounded by min(2s, remaining budget) (§6.5, #83 #7).
     let wait_rem = deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(2));
@@ -890,7 +958,9 @@ fn kill_lock_holder(
 #[cfg(not(target_os = "linux"))]
 fn kill_lock_holder(
     _lock_file: &File,
-    _expected_owner: Option<&LockOwner>,
+    _owner: Option<&LockOwner>,
+    _require_owner_match: bool,
+    _min_owner_age_ns: Option<u64>,
     _require_stopped: bool,
     _deadline: Instant,
 ) -> Result<bool, LockError> {
@@ -910,9 +980,18 @@ pub fn pid_is_stopped(pid: u32) -> bool {
     matches!(state, Some(b'T' | b't'))
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn pid_is_stopped(_pid: u32) -> bool {
-    false
+/// Check if another process (`pid`) is inside a `run-*`, `role-*`, or `start-*` cgroup.
+#[cfg(target_os = "linux")]
+fn pid_is_in_scope(pid: u32) -> bool {
+    let Ok(text) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return true;
+    };
+    for line in text.lines() {
+        if let Some(cg) = line.strip_prefix("0::") {
+            return cgroup_path_has_scope_segment(cg.trim());
+        }
+    }
+    true
 }
 
 impl TimedLock {
@@ -1029,8 +1108,8 @@ impl TimedLock {
                 }
                 Err(std::fs::TryLockError::WouldBlock) => {
                     let now = Instant::now();
-                    if !killed_once {
-                        let owner = read_owner(lock_path);
+                    if !killed_once && !matches!(policy, HolderKillPolicy::Never) {
+                        let owner = read_owner_in_dir(&dir_fd, &owner_name);
                         let owner_aged = owner.as_ref().is_some_and(|o| {
                             let boot = current_boot_id();
                             let same_boot = boot.is_empty() || o.boot_id == boot;
@@ -1041,8 +1120,14 @@ impl TimedLock {
                             HolderKillPolicy::Never => {}
                             HolderKillPolicy::AfterOwnerAge => {
                                 if owner_aged
-                                    && let Some(ref o) = owner
-                                    && kill_lock_holder(&file, Some(o), false, deadline)?
+                                    && kill_lock_holder(
+                                        &file,
+                                        owner.as_ref(),
+                                        true,
+                                        Some(age_limit_ns),
+                                        false,
+                                        deadline,
+                                    )?
                                 {
                                     killed_once = true;
                                     continue;
@@ -1050,14 +1135,29 @@ impl TimedLock {
                             }
                             HolderKillPolicy::AfterWaitOrAge(wait) => {
                                 let eff_wait = crate::seams::lock_deadline(wait);
+                                let eff_wait_ns =
+                                    u64::try_from(eff_wait.as_nanos()).unwrap_or(u64::MAX);
                                 if now.duration_since(start) >= eff_wait {
-                                    if kill_lock_holder(&file, None, false, deadline)? {
+                                    if kill_lock_holder(
+                                        &file,
+                                        owner.as_ref(),
+                                        false,
+                                        Some(eff_wait_ns),
+                                        false,
+                                        deadline,
+                                    )? {
                                         killed_once = true;
                                         continue;
                                     }
                                 } else if owner_aged
-                                    && let Some(ref o) = owner
-                                    && kill_lock_holder(&file, Some(o), false, deadline)?
+                                    && kill_lock_holder(
+                                        &file,
+                                        owner.as_ref(),
+                                        true,
+                                        Some(age_limit_ns),
+                                        false,
+                                        deadline,
+                                    )?
                                 {
                                     killed_once = true;
                                     continue;
@@ -1065,15 +1165,26 @@ impl TimedLock {
                             }
                             HolderKillPolicy::IfStoppedOrAge(wait) => {
                                 let eff_wait = crate::seams::lock_deadline(wait);
-                                if now.duration_since(start) >= eff_wait
-                                    && kill_lock_holder(&file, None, true, deadline)?
-                                {
-                                    killed_once = true;
-                                    continue;
-                                } else if owner_aged
-                                    && let Some(ref o) = owner
-                                    && kill_lock_holder(&file, Some(o), false, deadline)?
-                                {
+                                let killed_stopped = now.duration_since(start) >= eff_wait
+                                    && kill_lock_holder(
+                                        &file,
+                                        owner.as_ref(),
+                                        false,
+                                        None,
+                                        true,
+                                        deadline,
+                                    )?;
+                                let killed_aged = !killed_stopped
+                                    && owner_aged
+                                    && kill_lock_holder(
+                                        &file,
+                                        owner.as_ref(),
+                                        true,
+                                        Some(age_limit_ns),
+                                        false,
+                                        deadline,
+                                    )?;
+                                if killed_stopped || killed_aged {
                                     killed_once = true;
                                     continue;
                                 }
@@ -1081,7 +1192,7 @@ impl TimedLock {
                         }
                     }
                     if now >= deadline {
-                        let detail = read_owner(lock_path).map_or_else(
+                        let detail = read_owner_in_dir(&dir_fd, &owner_name).map_or_else(
                             || format!("lock {} is busy", lock_path.display()),
                             |o| {
                                 format!(
@@ -1105,7 +1216,64 @@ impl TimedLock {
     }
 }
 
-// --- Run state & scope helpers --------------------------------------------------------------
+// --- FIFO-safe run ledger helpers (#114 #10, #113 #4) ---------------------------------------
+
+/// Read `<common>/agent-flow/runs/<run>/ledger.jsonl` safely (`O_NOFOLLOW | O_NONBLOCK` + regular file).
+/// Returns `Ok(None)` if run dir or ledger is absent; `Err` on symlink, FIFO, non-regular, or I/O error.
+pub fn read_run_ledger_checked(common: &Path, run: &str) -> Result<Option<Vec<u8>>, String> {
+    let run_dir = common.join("agent-flow").join("runs").join(run);
+    let dir_fd = match rustix::fs::open(
+        &run_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(errno) => return Err(format!("open run dir {run}: {}", io::Error::from(errno))),
+    };
+    let fd = match openat(
+        &dir_fd,
+        "ledger.jsonl",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => return Err(format!("run {run} ledger.jsonl is a symlink")),
+        Err(errno) => return Err(format!("open ledger {run}: {}", io::Error::from(errno))),
+    };
+    let st = fstat(&fd).map_err(|e| format!("fstat ledger {run}: {}", io::Error::from(e)))?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        return Err(format!("run {run} ledger.jsonl is not a regular file"));
+    }
+    let mut bytes = Vec::new();
+    File::from(fd)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("read ledger {run}: {e}"))?;
+    Ok(Some(bytes))
+}
+
+/// Verified state of `<common>/agent-flow/runs/<run>/ledger.jsonl` (#114 #10).
+pub enum LedgerState {
+    Absent,
+    Valid(Vec<u8>, af_core::Read),
+    Corrupt(String),
+}
+
+pub fn run_ledger_state(common: &Path, run: &str) -> LedgerState {
+    match read_run_ledger_checked(common, run) {
+        Ok(None) => LedgerState::Absent,
+        Ok(Some(bytes)) => {
+            let read = af_core::read(&bytes, run);
+            if let Some(ref err) = read.error {
+                LedgerState::Corrupt(format!("run {run} ledger error: {err:?}"))
+            } else {
+                LedgerState::Valid(bytes, read)
+            }
+        }
+        Err(why) => LedgerState::Corrupt(why),
+    }
+}
 
 /// True if `<common>/agent-flow/runs/<run>/ledger.jsonl` exists on disk.
 pub fn ledger_exists(common: &Path, run: &str) -> bool {
@@ -1118,14 +1286,14 @@ pub fn ledger_exists(common: &Path, run: &str) -> bool {
 }
 
 /// Compute `desired` for a committed run (`"live"`, `"done"`, `"aborted"`, or `"corrupt"`).
-/// Fails closed on ledger read errors after any valid prefix (#83 #13).
+/// Uses FIFO-safe `read_run_ledger_checked` and fails closed on read/parse errors (#83 #13, #114 #10).
 pub fn run_desired(common: &Path, run: &str) -> &'static str {
     let run_dir = common.join("agent-flow").join("runs").join(run);
     if fs::symlink_metadata(run_dir.join("aborted.json")).is_ok() {
         return "aborted";
     }
     let intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
-    let Ok(bytes) = fs::read(run_dir.join("ledger.jsonl")) else {
+    let Ok(Some(bytes)) = read_run_ledger_checked(common, run) else {
         return if intent { "aborted" } else { "corrupt" };
     };
     let read = af_core::read(&bytes, run);
@@ -1150,14 +1318,9 @@ pub fn run_desired(common: &Path, run: &str) -> &'static str {
     }
 }
 
-/// Extract `(origin, request_id)` from `run.created` in `<run>/ledger.jsonl`.
+/// Extract `(origin, request_id)` from `run.created` in `<run>/ledger.jsonl` (FIFO-safe).
 pub fn run_created_meta(common: &Path, run: &str) -> (Option<String>, Option<String>) {
-    let ledger_path = common
-        .join("agent-flow")
-        .join("runs")
-        .join(run)
-        .join("ledger.jsonl");
-    let Ok(bytes) = fs::read(ledger_path) else {
+    let Ok(Some(bytes)) = read_run_ledger_checked(common, run) else {
         return (None, None);
     };
     let read = af_core::read(&bytes, run);
@@ -1169,19 +1332,48 @@ pub fn run_created_meta(common: &Path, run: &str) -> (Option<String>, Option<Str
     (None, None)
 }
 
-/// Check if any existing run in `<common>/agent-flow/runs/` has `run.created.origin == origin`
-/// and is non-terminal (`desired` not `"aborted"` and not `"done"`).
-pub fn has_live_run_for_origin(common: &Path, origin: &str, exclude_run: Option<&str>) -> bool {
+/// Fast origin liveness check under `control.lock` (#113 #4, #114 #10):
+/// 1. Check `ctl_state` requests for `origin` (avoiding scanning unrelated run ledgers).
+/// 2. Only if `ctl_state` has no matching request for `origin` (an `--origin`-only run started
+///    without `--request-id`), scan `runs/` using FIFO-safe `read_run_ledger_checked`.
+pub fn has_live_run_for_origin(
+    common: &Path,
+    ctl_state: &ControlState,
+    origin: &str,
+    exclude_run: Option<&str>,
+) -> bool {
+    let mut saw_ctl_origin = false;
+    for req_id in ctl_state.request_order.iter().rev() {
+        let Some(req) = ctl_state.requests_by_id.get(req_id) else {
+            continue;
+        };
+        if req.origin != origin {
+            continue;
+        }
+        saw_ctl_origin = true;
+        if exclude_run == Some(req.run.as_str()) {
+            continue;
+        }
+        if ledger_exists(common, &req.run) {
+            let d = run_desired(common, &req.run);
+            if d != "aborted" && d != "done" {
+                return true;
+            }
+            // Only the latest committed run for this origin matters under §3.4(4)(b).
+            break;
+        }
+    }
+    if saw_ctl_origin {
+        return false;
+    }
+    // Fallback for legacy `--origin`-only runs (not recorded in `control.jsonl`).
     let runs_dir = common.join("agent-flow").join("runs");
     let Ok(entries) = fs::read_dir(runs_dir) else {
         return false;
     };
     for entry in entries.flatten() {
         let run = entry.file_name().to_string_lossy().into_owned();
-        if exclude_run == Some(run.as_str()) {
-            continue;
-        }
-        if !ledger_exists(common, &run) {
+        if exclude_run == Some(run.as_str()) || !ledger_exists(common, &run) {
             continue;
         }
         let (run_origin, _) = run_created_meta(common, &run);
@@ -1195,8 +1387,10 @@ pub fn has_live_run_for_origin(common: &Path, origin: &str, exclude_run: Option<
     false
 }
 
+// --- Scope helpers (non-poisoning §5.3(1), #113 #1/#5, #114 #5) -----------------------------
+
 /// Open K1's validated `cgroup::Root` for `scope_root_hint` (falling back to `<state>/scope.json`).
-/// Returns `Err` on open/validation failure so callers can fail closed (#83 #1, #83 #4).
+/// Returns `Err` on open/validation failure so callers can fail closed (#83 #1).
 pub fn open_root_for_scope_checked(
     state: Option<&Path>,
     scope_root_hint: Option<&str>,
@@ -1226,8 +1420,6 @@ pub fn open_root_for_scope_checked(
     if !Path::new(hint).is_dir() {
         return Err(format!("scope_root {hint:?} is not a directory"));
     }
-    // Validate `hint` through K1's `Root::from_template` using a private ephemeral dir
-    // so cross-state-root callers still use K1's exact mount & path verification.
     let pid = std::process::id();
     let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = std::env::temp_dir().join(format!("afdesk-scope-open-{pid}-{n}"));
@@ -1260,44 +1452,8 @@ fn self_cgroup_v2_path() -> io::Result<String> {
     Err(io::Error::other("no v2 entry in /proc/self/cgroup"))
 }
 
-/// True when the current process is inside a `worker-*` or `task-*` leaf under a `run-*` or
-/// `role-*` scope (CONTRACTS.md §5.3(1): worker/task leaves are never `human`).
-/// Fails closed (`true`) if `/proc/self/cgroup` cannot be read on Linux.
 #[cfg(target_os = "linux")]
-pub fn self_in_worker_or_task_leaf() -> bool {
-    let Ok(cg) = self_cgroup_v2_path() else {
-        return true;
-    };
-    let segs: Vec<&str> = cg.split('/').filter(|s| !s.is_empty()).collect();
-    for pair in segs.windows(2) {
-        let (parent, child) = (pair[0], pair[1]);
-        if (parent.starts_with("run-") || parent.starts_with("role-"))
-            && (child.starts_with("worker-") || child.starts_with("task-"))
-        {
-            return true;
-        }
-    }
-    false
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn self_in_worker_or_task_leaf() -> bool {
-    false
-}
-
-/// True when the current process is inside a `run-*`, `role-*`, or `start-*` cgroup
-/// (CONTRACTS.md §5.3(1)). Checks `/proc/self/cgroup` segments AND every candidate root
-/// (request `scope_root_hint`, template `<state>/scope.json`, all run `scope.json`s, and
-/// `control.jsonl` `scope_root`s). Fails closed (`true`) on any lookup/parse error (#83 #4).
-#[cfg(target_os = "linux")]
-pub fn self_in_scope(
-    common: Option<&Path>,
-    state: Option<&Path>,
-    scope_root_hint: Option<&str>,
-) -> bool {
-    let Ok(cg) = self_cgroup_v2_path() else {
-        return true;
-    };
+fn cgroup_path_has_scope_segment(cg: &str) -> bool {
     let segs: Vec<&str> = cg.split('/').filter(|s| !s.is_empty()).collect();
     for seg in &segs {
         if let Some(id) = seg.strip_prefix("run-")
@@ -1324,58 +1480,106 @@ pub fn self_in_scope(
             return true;
         }
     }
+    false
+}
 
-    let mut candidate_roots: BTreeSet<String> = BTreeSet::new();
-    if let Some(hint) = scope_root_hint {
-        candidate_roots.insert(hint.to_owned());
+/// Compare `/proc/self/cgroup` path directly against a cgroup root path (e.g. `/sys/fs/cgroup/...`)
+/// without creating temporary files or failing closed on deleted historical roots (#113 #1/#5).
+#[cfg(target_os = "linux")]
+fn self_cg_under_root(self_cg: &str, root_path: &Path) -> bool {
+    if !root_path.is_dir() {
+        // A non-existent directory cannot contain the live calling process (#113 #1).
+        return false;
     }
-    if let Some(st) = state {
-        match af_sandbox::cgroup::read_scope_json(st) {
+    let Ok(rel_to_mount) = root_path.strip_prefix("/sys/fs/cgroup") else {
+        return false;
+    };
+    let root_rel = format!("/{}", rel_to_mount.to_string_lossy().trim_matches('/'));
+    let self_norm = self_cg.trim_end_matches('/');
+    let rest = if root_rel == "/" {
+        self_norm.strip_prefix('/')
+    } else {
+        self_norm
+            .strip_prefix(&root_rel)
+            .and_then(|s| s.strip_prefix('/'))
+    };
+    let Some(rel) = rest else {
+        return false;
+    };
+    rel.starts_with("run-") || rel.starts_with("role-") || rel.starts_with("start-")
+}
+
+/// True when the current process is inside a `worker-*` or `task-*` leaf under a `run-*` or
+/// `role-*` scope (CONTRACTS.md §5.3(1): worker/task leaves are never `human`).
+#[cfg(target_os = "linux")]
+pub fn self_in_worker_or_task_leaf() -> bool {
+    let Ok(cg) = self_cgroup_v2_path() else {
+        return true;
+    };
+    let segs: Vec<&str> = cg.split('/').filter(|s| !s.is_empty()).collect();
+    for pair in segs.windows(2) {
+        let (parent, child) = (pair[0], pair[1]);
+        if (parent.starts_with("run-") || parent.starts_with("role-"))
+            && (child.starts_with("worker-") || child.starts_with("task-"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn self_in_worker_or_task_leaf() -> bool {
+    false
+}
+
+/// True when the current process is inside a `run-*`, `role-*`, or `start-*` cgroup
+/// (CONTRACTS.md §5.3(1)).
+///
+/// Checks ONLY:
+/// 1. `/proc/self/cgroup` directly (fails closed only if `/proc/self/cgroup` cannot be read/parsed).
+/// 2. `target_run_dir/scope.json` if provided (fails closed on corrupt JSON; missing dir/root -> `false`).
+/// 3. Template `<state>/scope.json` if provided (fails closed on corrupt JSON; missing file/root -> `false`).
+/// 4. `scope_root_hint` if provided and currently exists on disk (deleted root -> `false`).
+///
+/// NEVER scans historical `control.jsonl` entries or unrelated run directories (#113 #1, #114 #5).
+#[cfg(target_os = "linux")]
+pub fn self_in_scope(
+    target_run_dir: Option<&Path>,
+    state: Option<&Path>,
+    scope_root_hint: Option<&str>,
+) -> bool {
+    let Ok(cg) = self_cgroup_v2_path() else {
+        return true;
+    };
+    if cgroup_path_has_scope_segment(&cg) {
+        return true;
+    }
+    if let Some(hint) = scope_root_hint
+        && self_cg_under_root(&cg, Path::new(hint))
+    {
+        return true;
+    }
+    if let Some(rd) = target_run_dir {
+        match af_sandbox::cgroup::read_scope_json(rd) {
             Ok(Some(cfg)) => {
-                candidate_roots.insert(cfg.root.to_string_lossy().into_owned());
-            }
-            Ok(None) => {}
-            Err(_) => return true, // fail closed on corrupt template scope.json
-        }
-    }
-    if let Some(c) = common {
-        let runs_dir = c.join("agent-flow").join("runs");
-        if let Ok(entries) = fs::read_dir(&runs_dir) {
-            for entry in entries.flatten() {
-                let run_dir = entry.path();
-                if fs::symlink_metadata(run_dir.join("scope.json")).is_ok() {
-                    match af_sandbox::cgroup::read_scope_json(&run_dir) {
-                        Ok(Some(cfg)) => {
-                            candidate_roots.insert(cfg.root.to_string_lossy().into_owned());
-                        }
-                        Ok(None) => {}
-                        Err(_) => return true, // fail closed on corrupt run scope.json
-                    }
-                }
-            }
-        }
-        if let Ok(Some(ctl)) = read(c) {
-            for req in ctl.requests_by_id.values() {
-                if let Some(ref sr) = req.scope_root {
-                    candidate_roots.insert(sr.clone());
-                }
-            }
-        }
-    }
-
-    for hint in candidate_roots {
-        let Ok(Some(root)) = open_root_for_scope_checked(state, Some(&hint)) else {
-            return true; // fail closed if a configured root cannot be opened/verified
-        };
-        match af_sandbox::cgroup::self_scope_rel(&root) {
-            Ok(Some(rel)) => {
-                if rel.starts_with("run-") || rel.starts_with("role-") || rel.starts_with("start-")
-                {
+                if self_cg_under_root(&cg, &cfg.root) {
                     return true;
                 }
             }
             Ok(None) => {}
-            Err(_) => return true,
+            Err(_) => return true, // fail closed on corrupt target run scope.json
+        }
+    }
+    if let Some(st) = state {
+        match af_sandbox::cgroup::read_scope_json(st) {
+            Ok(Some(cfg)) => {
+                if self_cg_under_root(&cg, &cfg.root) {
+                    return true;
+                }
+            }
+            Ok(None) => {}
+            Err(_) => return true, // fail closed on corrupt template scope.json
         }
     }
     false
@@ -1383,7 +1587,7 @@ pub fn self_in_scope(
 
 #[cfg(not(target_os = "linux"))]
 pub fn self_in_scope(
-    _common: Option<&Path>,
+    _target_run_dir: Option<&Path>,
     _state: Option<&Path>,
     _scope_root_hint: Option<&str>,
 ) -> bool {
@@ -1393,7 +1597,7 @@ pub fn self_in_scope(
 /// Check if any member PID of `leaf` looks like a live `af start` starter process.
 pub fn start_scope_has_live_starter(common: &Path, leaf: &af_sandbox::cgroup::Leaf) -> bool {
     let Ok(members) = leaf.members() else {
-        return true; // fail closed: cannot confirm absence of live starter
+        return true;
     };
     if members.is_empty() {
         return false;
@@ -1429,6 +1633,31 @@ pub fn start_scope_has_live_starter(common: &Path, leaf: &af_sandbox::cgroup::Le
     false
 }
 
+/// Check if any process OTHER than `self_pid` is currently a member of `start-<req_id>`.
+/// Returns `Ok(false)` ONLY when proven no foreign members exist; `Err` on scope read failure (#114 #2).
+pub fn start_scope_has_foreign_members(
+    state: Option<&Path>,
+    scope_root: Option<&str>,
+    req_id: &str,
+) -> Result<bool, String> {
+    let Some(sr) = scope_root else {
+        return Ok(false);
+    };
+    let root = open_root_for_scope_checked(state, Some(sr))?
+        .ok_or_else(|| format!("start scope root {sr:?} unavailable"))?;
+    let Some(leaf) = root
+        .open_start_scope_with_prefix(req_id, use_legacy_start_scope_prefix())
+        .map_err(|e| format!("open start scope: {e}"))?
+    else {
+        return Ok(false);
+    };
+    let members = leaf
+        .members()
+        .map_err(|e| format!("read start scope members: {e}"))?;
+    let self_pid = std::process::id();
+    Ok(members.into_iter().any(|pid| pid != self_pid))
+}
+
 /// Prove that a request's start scope is empty (or absent), killing members first if present.
 /// Returns `Ok(())` ONLY when proven absent or `populated == 0`; returns `Err` on any error
 /// or remaining live process (fail-closed per CONTRACTS.md §3.5(1)-(3), §4.6, #83 #1, #85 #1).
@@ -1449,12 +1678,14 @@ fn prove_start_scope_empty(
     let Some(leaf) = leaf else {
         return Ok(());
     };
-    let kill_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
-    let emptied = leaf
-        .kill(kill_deadline)
-        .map_err(|e| format!("start scope kill: {e}"))?;
-    if !emptied {
-        return Err("start scope kill did not converge before deadline".to_owned());
+    if !crate::seams::disabled("cgroup_kill") {
+        let kill_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+        let emptied = leaf
+            .kill(kill_deadline)
+            .map_err(|e| format!("start scope kill: {e}"))?;
+        if !emptied {
+            return Err("start scope kill did not converge before deadline".to_owned());
+        }
     }
     match leaf.populated() {
         Ok(false) => {
@@ -1507,7 +1738,6 @@ pub fn cleanup_tombstoned_request(
         ) {
             Ok(_create_lock) => {
                 if ledger_exists(common, &req.run) {
-                    // Genesis appeared concurrently; leave run alone for run abort.
                     return pending;
                 }
                 if crate::journal::exists(common, &req.run) {
@@ -1536,7 +1766,7 @@ pub fn cleanup_tombstoned_request(
         }
     }
 
-    // Final best-effort rmdir of empty start scope after journal rollback.
+    // Final best-effort rmdir of empty start scope (including pre-join empty dirs, #113 #11).
     if let Some(ref sr) = req.scope_root
         && let Ok(Some(root)) = open_root_for_scope_checked(state.as_deref(), Some(sr))
         && let Ok(Some(leaf)) =
@@ -1549,90 +1779,208 @@ pub fn cleanup_tombstoned_request(
     pending
 }
 
-// --- Detached request-cleanup guard handoff (§6.6, #83 #5, #85 #7) --------------------------
+// --- Single-instance detached request guard (§6.6, #114 #3, #113 #6) ------------------------
 
-fn request_guard_path(common: &Path, req_id: &str) -> PathBuf {
-    common
-        .join("agent-flow")
-        .join("starts")
-        .join(format!("{req_id}.guard.json"))
+/// Open inode-pinned `requests.guard.lock` inside `<common>/agent-flow`.
+fn open_guard_lock_file(common: &Path) -> io::Result<(OwnedFd, File)> {
+    let dir_fd = open_runtime_dir_fd(common, true)?;
+    let anchor = format!("{REQUESTS_GUARD_LOCK}.anchor");
+    ensure_pinned_lock_names(&dir_fd, REQUESTS_GUARD_LOCK, &anchor)?;
+    let fd = openat(
+        &dir_fd,
+        REQUESTS_GUARD_LOCK,
+        OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let st = fstat(&fd).map_err(io::Error::from)?;
+    if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+        return Err(lock_replaced(REQUESTS_GUARD_LOCK, "is not a regular file"));
+    }
+    Ok((dir_fd, File::from(fd)))
 }
 
-/// True if the current process is the recorded detached request-cleanup guard for `req_id`.
-pub fn is_self_request_guard(common: &Path, req_id: &str) -> bool {
-    let Ok(bytes) = fs::read(request_guard_path(common, req_id)) else {
+/// Check if the currently-holding guard on `requests.guard.lock` is valid per §6.6:
+/// alive, NOT stopped (`T`/`t`), NOT in-scope, and `requests.guard.pid` age < 150s.
+#[cfg(target_os = "linux")]
+fn guard_holder_is_valid(dir_fd: &OwnedFd, lock_file: &File) -> bool {
+    let Ok(st) = fstat(lock_file) else {
         return false;
     };
-    let Ok(owner) = serde_json::from_slice::<LockOwner>(&bytes) else {
+    let Some(pid) = flock_holder_pid(
+        rustix::fs::major(st.st_dev),
+        rustix::fs::minor(st.st_dev),
+        st.st_ino,
+    ) else {
         return false;
     };
-    owner.pid == std::process::id()
-}
-
-/// Remove the guard record for `req_id` once cleanup has converged.
-pub fn clear_request_guard(common: &Path, req_id: &str) {
-    let _ = fs::remove_file(request_guard_path(common, req_id));
-}
-
-/// Whether a valid (alive, non-stopped, age < 150s) request cleanup guard is already running.
-pub fn request_guard_is_valid(common: &Path, req_id: &str) -> bool {
-    let Ok(bytes) = fs::read(request_guard_path(common, req_id)) else {
-        return false;
-    };
-    let Ok(owner) = serde_json::from_slice::<LockOwner>(&bytes) else {
-        return false;
-    };
-    if !owner_is_alive(&owner) {
+    if crate::seams::disabled("guard_validity") {
+        return true;
+    }
+    if pid_is_stopped(pid) || pid_is_in_scope(pid) {
         return false;
     }
-    if !crate::seams::disabled("guard_validity") {
-        if pid_is_stopped(owner.pid) {
-            return false;
-        }
-        let age = boottime_ns().saturating_sub(owner.since_boottime_ns);
-        if owner.since_boottime_ns > 0 && age >= GUARD_MAX_AGE_NS {
-            return false;
+    if let Some(meta) = read_owner_in_dir(dir_fd, REQUESTS_GUARD_PID) {
+        let boot = current_boot_id();
+        if !boot.is_empty() && meta.boot_id == boot && meta.pid == pid {
+            let age = boottime_ns().saturating_sub(meta.since_boottime_ns);
+            if meta.since_boottime_ns > 0 && age >= GUARD_MAX_AGE_NS {
+                return false;
+            }
         }
     }
     true
 }
 
-/// Detach a single background cleanup guard (`af abort --request <req_id> --budget 120`)
-/// when a 2s sweep or budgeted abort leaves a tombstoned request unconverged (CONTRACTS.md §6.6).
-pub fn detach_request_guard(leader: &Path, common: &Path, req_id: &str) -> bool {
+#[cfg(not(target_os = "linux"))]
+fn guard_holder_is_valid(_dir_fd: &OwnedFd, _lock_file: &File) -> bool {
+    true
+}
+
+/// True if a valid single-instance request guard currently holds `requests.guard.lock`.
+pub fn request_guard_is_valid(common: &Path) -> bool {
+    let Ok((dir_fd, lock_file)) = open_guard_lock_file(common) else {
+        return false;
+    };
+    match lock_file.try_lock() {
+        Ok(()) => false, // unlocked -> no guard running
+        Err(std::fs::TryLockError::WouldBlock) => guard_holder_is_valid(&dir_fd, &lock_file),
+        Err(_) => false,
+    }
+}
+
+/// Ensure a valid single-instance detached request guard is running (CONTRACTS.md §6.6, #114 #3).
+/// - Uses `requests.guard.lock` (`flock`) to guarantee single instance.
+/// - Kills invalid guards (stopped / in-scope / >150s) via `/proc/locks` + `pidfd`.
+/// - Spawns a double-forked grandchild (`af_sandbox::spawn_detached`, zero zombies).
+pub fn ensure_request_guard(leader: &Path, common: &Path) -> bool {
     if crate::seams::disabled("guard") || crate::seams::disabled("sweep_handover") {
         return false;
     }
-    if is_self_request_guard(common, req_id) || request_guard_is_valid(common, req_id) {
-        return request_guard_is_valid(common, req_id);
+    let Ok((dir_fd, lock_file)) = open_guard_lock_file(common) else {
+        return false;
+    };
+    match lock_file.try_lock() {
+        Ok(()) => {
+            // No guard running; release lock and spawn detached grandchild.
+            drop(lock_file);
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            if guard_holder_is_valid(&dir_fd, &lock_file) {
+                return true;
+            }
+            // Invalid guard (§6.6 step 3): terminate via `/proc/locks` + `pidfd`, then respawn.
+            let kill_dl = Instant::now() + Duration::from_secs(2);
+            let _ = kill_lock_holder(&lock_file, None, false, None, false, kill_dl);
+            drop(lock_file);
+        }
+        Err(_) => return false,
     }
     let Ok(exe) = std::env::current_exe() else {
         return false;
     };
-    let starts_dir = common.join("agent-flow").join("starts");
-    let _ = fs::create_dir_all(&starts_dir);
     let mut cmd = std::process::Command::new(exe);
-    cmd.args(["abort", "--request", req_id, "--budget", "120"])
-        .current_dir(leader);
-    let Ok(child) = af_sandbox::spawn_detached(&mut cmd) else {
-        return false;
+    cmd.args(["abort", "--request-guard"]).current_dir(leader);
+    af_sandbox::spawn_detached(&mut cmd).is_ok()
+}
+
+/// Detached single-instance request-guard loop (`af abort --request-guard`, CONTRACTS.md §6.6).
+/// Holds `requests.guard.lock` for its entire lifetime, writes `requests.guard.pid`, and reconciles
+/// all pending tombstoned requests every 2s (with 5s lock-holder kill) until all converge or 120s.
+pub fn run_request_guard_cmd() -> Result<(String, u8), (String, u8)> {
+    let w = crate::lifecycle::here()?;
+    let state =
+        af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
+    if !crate::seams::disabled("inleaf_no_sweep") && self_in_scope(None, state.as_deref(), None) {
+        return Ok((String::new(), 0));
+    }
+    let Ok((dir_fd, lock_file)) = open_guard_lock_file(&w.common) else {
+        return Ok((String::new(), 0));
     };
-    let pid = child.id();
-    let owner = LockOwner {
+    match lock_file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            // Another guard already holds `requests.guard.lock`: single-instance exit 0.
+            return Ok((String::new(), 0));
+        }
+        Err(e) => return Err((format!("requests.guard.lock: {e}"), 1)),
+    }
+    let pid = std::process::id();
+    let meta = LockOwner {
         pid,
         start_time: af_sandbox::supervise::start_time_of(pid).unwrap_or(0),
         verb: "request-guard".to_owned(),
         since_boottime_ns: boottime_ns(),
         boot_id: current_boot_id(),
     };
-    if let Ok(dir_fd) = rustix::fs::open(
-        &starts_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        let _ = write_owner_atomic_in_dir(&dir_fd, &format!("{req_id}.guard.json"), &owner);
+    if let Err(e) = write_owner_atomic_in_dir(&dir_fd, REQUESTS_GUARD_PID, &meta) {
+        return Err((format!("requests.guard.pid: {e}"), 1));
     }
-    true
+
+    let guard_deadline = Instant::now() + Duration::from_secs(GUARD_LOOP_MAX_SECS);
+    while Instant::now() < guard_deadline {
+        let snap_dl = guard_deadline.min(Instant::now() + Duration::from_secs(10));
+        let ctl_state = match TimedLock::acquire_until(
+            &control_lock_path(&w.common),
+            "request-guard",
+            snap_dl,
+            HolderKillPolicy::AfterWaitOrAge(Duration::from_secs(5)),
+        ) {
+            Ok(ctl_lock) => {
+                let st = read(&w.common).ok().flatten();
+                drop(ctl_lock);
+                st
+            }
+            Err(_) => {
+                std::thread::sleep(Duration::from_secs(2));
+                continue;
+            }
+        };
+        let Some(ctl_state) = ctl_state else {
+            break;
+        };
+        let mut any_remaining = false;
+        for req_id in &ctl_state.request_order {
+            if Instant::now() >= guard_deadline {
+                any_remaining = true;
+                break;
+            }
+            if !ctl_state.cancelled_by_id.contains_key(req_id) {
+                continue;
+            }
+            let Some(req) = ctl_state.requests_by_id.get(req_id) else {
+                continue;
+            };
+            if ledger_exists(&w.common, &req.run) {
+                continue;
+            }
+            let iter_dl = guard_deadline.min(Instant::now() + Duration::from_secs(10));
+            let lock_policy = if req.scope_root.is_some() {
+                HolderKillPolicy::AfterWaitOrAge(Duration::from_secs(5))
+            } else {
+                HolderKillPolicy::IfStoppedOrAge(Duration::from_secs(5))
+            };
+            let pending =
+                cleanup_tombstoned_request(&w.leader, &w.common, req, iter_dl, lock_policy);
+            if !pending.is_empty() {
+                any_remaining = true;
+            }
+        }
+        if !any_remaining {
+            break;
+        }
+        let nap = guard_deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(2));
+        if nap.is_zero() {
+            break;
+        }
+        std::thread::sleep(nap);
+    }
+
+    let _ = unlinkat(&dir_fd, REQUESTS_GUARD_PID, AtFlags::empty());
+    drop(lock_file);
+    Ok((String::new(), 0))
 }
 
 // --- Out-of-scope tombstoned-request sweep (§6.6) -------------------------------------------
@@ -1643,7 +1991,9 @@ pub fn sweep_current_repo() {
 }
 
 /// Best-effort out-of-scope tombstoned-request sweep capped at `max_budget`.
+/// Starts the deadline timer immediately at entry before repo/scope checks (#114 #4).
 pub fn sweep_current_repo_capped(max_budget: Duration) {
+    let sweep_deadline = Instant::now() + max_budget.min(Duration::from_secs(2));
     let Ok(cwd) = std::env::current_dir() else {
         return;
     };
@@ -1653,47 +2003,54 @@ pub fn sweep_current_repo_capped(max_budget: Duration) {
     let Some(leader) = af_install::target::leader_of(&common) else {
         return;
     };
-    sweep_tombstoned_requests(&leader, &common, max_budget, None);
+    sweep_tombstoned_requests_until(&leader, &common, sweep_deadline, None);
 }
 
 /// Out-of-scope tombstoned-request sweep called by lock-acquiring verbs (CONTRACTS.md §6.6).
-///
-/// - Holds a short `control.lock` snapshot (`HolderKillPolicy::Never`, #83 #5).
-/// - NEVER kills lock holders (`HolderKillPolicy::Never`, #83 #3, #85 #2).
-/// - Removes empty post-genesis `start-*` scopes (§4.6, #83 #5).
-/// - Hands off any unconverged tombstoned request to a detached guard (§6.6, #83 #5).
 pub fn sweep_tombstoned_requests(
     leader: &Path,
     common: &Path,
     max_budget: Duration,
     exclude_request: Option<&str>,
 ) {
+    let sweep_deadline = Instant::now() + max_budget.min(Duration::from_secs(2));
+    sweep_tombstoned_requests_until(leader, common, sweep_deadline, exclude_request);
+}
+
+fn sweep_tombstoned_requests_until(
+    leader: &Path,
+    common: &Path,
+    sweep_deadline: Instant,
+    exclude_request: Option<&str>,
+) {
     if crate::seams::disabled("sweep") || crate::seams::disabled("sweep_requests") {
         return;
     }
-    if max_budget.is_zero() {
+    if Instant::now() >= sweep_deadline {
         return;
     }
     let state =
         af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
-    if !crate::seams::disabled("inleaf_no_sweep")
-        && self_in_scope(Some(common), state.as_deref(), None)
-    {
+    if !crate::seams::disabled("inleaf_no_sweep") && self_in_scope(None, state.as_deref(), None) {
         return;
     }
-    let sweep_deadline = Instant::now() + max_budget.min(Duration::from_secs(2));
-    // Short `control.lock` snapshot (#83 #5); skip if control.jsonl doesn't exist yet.
     if fs::symlink_metadata(runtime_dir_path(common).join(CONTROL_LEDGER)).is_err() {
         return;
     }
     let snap_deadline = sweep_deadline.min(Instant::now() + Duration::from_millis(500));
-    let Ok(ctl_lock) = TimedLock::acquire_until(
+    let ctl_lock = match TimedLock::acquire_until(
         &control_lock_path(common),
         "sweep",
         snap_deadline,
         HolderKillPolicy::Never,
-    ) else {
-        return;
+    ) {
+        Ok(l) => l,
+        Err(LockError::Busy(_)) => {
+            // Snapshot lock contended during 2s sweep -> hand off to detached guard (#114 #4).
+            let _ = ensure_request_guard(leader, common);
+            return;
+        }
+        Err(_) => return,
     };
     let Ok(Some(ctl_state)) = read(common) else {
         drop(ctl_lock);
@@ -1702,10 +2059,8 @@ pub fn sweep_tombstoned_requests(
     drop(ctl_lock);
 
     let legacy = use_legacy_start_scope_prefix();
+    let mut tombstoned_targets: Vec<&StartRequested> = Vec::new();
     for req_id in &ctl_state.request_order {
-        if Instant::now() >= sweep_deadline {
-            break;
-        }
         if exclude_request == Some(req_id.as_str()) {
             continue;
         }
@@ -1713,7 +2068,7 @@ pub fn sweep_tombstoned_requests(
             continue;
         };
         if ledger_exists(common, &req.run) {
-            // Post-genesis empty start scope cleanup (§4.6, #83 #5): remove only if empty.
+            // Post-genesis empty start scope cleanup (§4.6).
             if let Some(ref sr) = req.scope_root
                 && let Ok(Some(root)) = open_root_for_scope_checked(state.as_deref(), Some(sr))
                 && let Ok(Some(leaf)) = root.open_start_scope_with_prefix(req_id, legacy)
@@ -1739,47 +2094,73 @@ pub fn sweep_tombstoned_requests(
         } else {
             false
         };
-        if !has_journal && !has_scope_or_err {
-            continue;
+        if has_journal || has_scope_or_err {
+            tombstoned_targets.push(req);
         }
-        let pending = cleanup_tombstoned_request(
-            leader,
-            common,
-            req,
-            sweep_deadline,
-            HolderKillPolicy::Never,
-        );
-        if pending.is_empty() {
-            clear_request_guard(common, req_id);
-        } else {
-            let _ = detach_request_guard(leader, common, req_id);
+    }
+
+    let total = tombstoned_targets.len();
+    let mut need_guard = false;
+    for (idx, req) in tombstoned_targets.into_iter().enumerate() {
+        let now = Instant::now();
+        if now >= sweep_deadline {
+            need_guard = true;
+            break;
         }
+        // Fair per-request time slice so 1 wedged request cannot starve later requests (#114 #4).
+        let remaining_items = (total - idx).max(1) as u32;
+        let slice = sweep_deadline
+            .saturating_duration_since(now)
+            .checked_div(remaining_items)
+            .unwrap_or_default()
+            .max(Duration::from_millis(200));
+        let item_deadline = sweep_deadline.min(now + slice);
+        let pending =
+            cleanup_tombstoned_request(leader, common, req, item_deadline, HolderKillPolicy::Never);
+        if !pending.is_empty() {
+            need_guard = true;
+        }
+    }
+    if need_guard {
+        let _ = ensure_request_guard(leader, common);
     }
 }
 
 /// Pending cleanup entries for tombstoned requests (read-only, fail-closed on scope errors).
-pub fn pending_for_request(common: &Path, req: &StartRequested, cancelled: bool) -> Vec<String> {
+/// When `check_cgroup` is `false` (in-scope caller, #114 #5), reports `"start_scope"` conservatively
+/// without opening cgroup files.
+pub fn pending_for_request(
+    common: &Path,
+    req: &StartRequested,
+    cancelled: bool,
+    check_cgroup: bool,
+) -> Vec<String> {
     let mut pending = Vec::new();
     if !cancelled || ledger_exists(common, &req.run) {
         return pending;
     }
-    let state =
-        af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
     if let Some(ref sr) = req.scope_root {
-        match open_root_for_scope_checked(state.as_deref(), Some(sr)) {
-            Ok(Some(root)) => match root
-                .open_start_scope_with_prefix(&req.request_id, use_legacy_start_scope_prefix())
-            {
-                Ok(Some(leaf)) => {
-                    if !matches!(leaf.populated(), Ok(false)) {
-                        pending.push("start_scope".to_owned());
+        if !check_cgroup {
+            pending.push("start_scope".to_owned());
+        } else {
+            let state =
+                af_install::state_root::state_root(&af_install::state_root::Env::from_process())
+                    .ok();
+            match open_root_for_scope_checked(state.as_deref(), Some(sr)) {
+                Ok(Some(root)) => match root
+                    .open_start_scope_with_prefix(&req.request_id, use_legacy_start_scope_prefix())
+                {
+                    Ok(Some(leaf)) => {
+                        if !matches!(leaf.populated(), Ok(false)) {
+                            pending.push("start_scope".to_owned());
+                        }
                     }
-                }
+                    Ok(None) => {}
+                    Err(_) => pending.push("start_scope".to_owned()),
+                },
                 Ok(None) => {}
                 Err(_) => pending.push("start_scope".to_owned()),
-            },
-            Ok(None) => {}
-            Err(_) => pending.push("start_scope".to_owned()),
+            }
         }
     }
     if crate::journal::exists(common, &req.run) {
@@ -1789,21 +2170,22 @@ pub fn pending_for_request(common: &Path, req: &StartRequested, cancelled: bool)
 }
 
 /// Read-only list of pending request cleanups for `af doctor`.
-/// Propagates `ControlError` so `af doctor` reports a corrupt control ledger (#83 #13).
+/// Propagates `ControlError` so `af doctor` reports a corrupt control ledger (#83 #13, #113 #9).
 pub fn pending_request_cleanups(common: &Path) -> Result<Vec<Value>, ControlError> {
     let Some(ctl_state) = read(common)? else {
         return Ok(Vec::new());
     };
+    let guard_ok = request_guard_is_valid(common);
     let mut out = Vec::new();
     for req_id in &ctl_state.request_order {
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
             continue;
         };
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let pending = pending_for_request(common, req, cancelled);
+        let pending = pending_for_request(common, req, cancelled, true);
         if !pending.is_empty() {
             let mut recovery = Vec::new();
-            if request_guard_is_valid(common, req_id) {
+            if guard_ok {
                 recovery.push("guard");
             }
             out.push(json!({
@@ -1817,9 +2199,7 @@ pub fn pending_request_cleanups(common: &Path) -> Result<Vec<Value>, ControlErro
     Ok(out)
 }
 
-/// Minimal read-only `af status --board` stub required by K7's acceptance suite
-/// (`test_control_ledger_chain`, `test_cancel_kills_stopped_starter_and_descendants`,
-/// `test_second_start_same_origin_while_run_live`, `test_old_ledger_still_reads`).
+/// Minimal read-only `af status --board` stub required by K7's acceptance suite.
 /// Full board/card/PR/scope projection belongs to K20 (`board.rs`).
 pub fn status_board_cmd(opts: &crate::lifecycle::StatusOpts) -> Result<(String, u8), (String, u8)> {
     let cwd = crate::cwd()?;
@@ -1858,6 +2238,7 @@ pub fn status_board_cmd(opts: &crate::lifecycle::StatusOpts) -> Result<(String, 
         }
     }
 
+    let guard_ok = request_guard_is_valid(&common);
     let mut requests = Vec::new();
     for req_id in &ctl_state.request_order {
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
@@ -1867,9 +2248,9 @@ pub fn status_board_cmd(opts: &crate::lifecycle::StatusOpts) -> Result<(String, 
             continue;
         }
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
-        let pending = pending_for_request(&common, req, cancelled);
+        let pending = pending_for_request(&common, req, cancelled, true);
         let mut recovery = Vec::new();
-        if !pending.is_empty() && request_guard_is_valid(&common, req_id) {
+        if !pending.is_empty() && guard_ok {
             recovery.push("guard");
         }
         requests.push(json!({
@@ -1881,7 +2262,6 @@ pub fn status_board_cmd(opts: &crate::lifecycle::StatusOpts) -> Result<(String, 
         }));
     }
 
-    // Minimal per-origin deduplication for K7's single-card invariant.
     let mut cards_by_origin: BTreeMap<String, Value> = BTreeMap::new();
     for req_id in &ctl_state.request_order {
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
@@ -1916,7 +2296,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn origin_and_uuid_validation() {
+    fn origin_and_uuid_validation_and_canonicalization() {
         assert!(valid_origin("card:demo-1_a"));
         assert!(valid_origin("issue:150"));
         assert!(!valid_origin(""));
@@ -1926,16 +2306,29 @@ mod tests {
         assert!(!valid_origin("nocolon"));
         assert!(!valid_origin(&format!("card:{}", "a".repeat(65))));
 
-        assert!(valid_uuid("0196f3a0-1111-7222-8333-444444444444"));
-        assert!(!valid_uuid("0196f3a0-111"));
-        assert!(!valid_uuid("not-a-uuid"));
-        assert!(!valid_uuid("../escape"));
+        assert_eq!(
+            canonicalize_uuid("0196F3A0-1111-7222-8333-444444444444").as_deref(),
+            Some("0196f3a0-1111-7222-8333-444444444444")
+        );
+        assert!(canonicalize_uuid("0196f3a0-111").is_none());
+        assert!(canonicalize_uuid("not-a-uuid").is_none());
+        assert!(canonicalize_uuid("../escape").is_none());
     }
 
     #[test]
     fn deadline_from_secs_handles_u64_max_without_panic() {
         let d = deadline_from_secs(u64::MAX);
         assert!(d > Instant::now());
+    }
+
+    #[test]
+    fn self_in_scope_ignores_deleted_historical_scope_root() {
+        // Deleted/missing root path cannot contain the live calling process (#113 #1).
+        assert!(!self_in_scope(
+            None,
+            None,
+            Some("/sys/fs/cgroup/nonexistent-deleted-root-12345")
+        ));
     }
 
     #[test]
@@ -1968,15 +2361,20 @@ mod tests {
         assert_eq!(st1.records[0].kind, "control.created");
         assert_eq!(st1.records[1].kind, "start.requested");
         assert_eq!(st1.records[1].prev_hash, st1.records[0].hash);
+        // Case-insensitive lookup finds canonicalized request_id (#114 #9).
+        assert!(
+            st1.request("0196F3A0-1111-7222-8333-444444444444")
+                .is_some()
+        );
 
-        // Duplicate request_id must be rejected.
+        // Duplicate request_id (even different case) must be rejected.
         assert!(matches!(
             append_under_lock(
                 &common,
                 &lock,
                 "start.requested",
                 json!({
-                    "request_id": "0196f3a0-1111-7222-8333-444444444444",
+                    "request_id": "0196F3A0-1111-7222-8333-444444444444",
                     "origin": "card:u1",
                     "run": "0196f3a0-3333-7333-8444-555555555555",
                     "by": "human"
