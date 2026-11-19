@@ -5,6 +5,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use af_sandbox::cgroup::{self, Leaf, Root, Scope};
@@ -18,10 +19,63 @@ const HELPER_ROOT_ENV: &str = "AF_CGROUP_HELPER_ROOT";
 
 static SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Ensures spawned child processes are killed and reaped even if an assertion
+/// panics before explicit wait().
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn id(&self) -> u32 {
+        self.0.as_ref().expect("child already waited").id()
+    }
+
+    fn wait(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        self.0.take().expect("child already waited").wait()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 struct TestEnv {
     root_path: PathBuf,
     state_dir: PathBuf,
     root: Root,
+}
+
+fn force_cleanup_cgroup_tree(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs = Vec::new();
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            subdirs.push(entry.path());
+        }
+    }
+    let _ = fs::write(dir.join("cgroup.freeze"), b"0");
+    let _ = fs::write(dir.join("cgroup.kill"), b"1");
+    for sub in &subdirs {
+        force_cleanup_cgroup_tree(sub);
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let events = fs::read_to_string(dir.join("cgroup.events")).unwrap_or_default();
+        if !events.contains("populated 1") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 impl Drop for TestEnv {
@@ -35,7 +89,10 @@ impl Drop for TestEnv {
                 }
             }
         }
-        let _ = fs::remove_dir(&self.root_path);
+        // Independent fallback teardown in case the SUT failed mid-test.
+        if self.root_path.exists() {
+            force_cleanup_cgroup_tree(&self.root_path);
+        }
         let _ = fs::remove_dir_all(&self.state_dir);
     }
 }
@@ -62,8 +119,7 @@ fn self_cgroup_rel() -> Option<String> {
     let text = fs::read_to_string("/proc/self/cgroup").ok()?;
     text.lines()
         .find_map(|line| line.strip_prefix("0::"))
-        .map(str::trim)
-        .map(str::to_owned)
+        .map(|s| s.trim_end_matches(['\r', '\n']).to_owned())
 }
 
 fn is_writable_dir(path: &Path) -> bool {
@@ -166,12 +222,12 @@ fn ensure_delegated_and_run(test_name: &str, f: impl FnOnce(&TestEnv)) {
                 self_cgroup_rel()
             )
         });
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "delegated run of {test_name} failed (status={:?}):\nstdout:\n{}\nstderr:\n{}",
+        output.status.success() && stdout.contains("1 passed"),
+        "delegated run of {test_name} did not execute and pass 1 test (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
         output.status.code(),
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
     );
 }
 
@@ -220,8 +276,10 @@ fn helper_escaped_children(dir: &Path) {
     let p1 = unsafe { libc::fork() };
     assert!(p1 >= 0, "fork p1 failed");
     if p1 == 0 {
+        if unsafe { libc::setsid() } == -1 {
+            unsafe { libc::_exit(2) };
+        }
         unsafe {
-            libc::setsid();
             libc::signal(libc::SIGHUP, libc::SIG_IGN);
         }
         loop {
@@ -236,7 +294,12 @@ fn helper_escaped_children(dir: &Path) {
     if p2 == 0 {
         unsafe {
             libc::close(rfd);
-            libc::setsid();
+        }
+        if unsafe { libc::setsid() } == -1 {
+            unsafe {
+                libc::close(wfd);
+                libc::_exit(2);
+            }
         }
         let g = unsafe { libc::fork() };
         if g < 0 {
@@ -356,19 +419,50 @@ fn escaped_children_stay() {
         fs::create_dir(&missing_run).unwrap();
         assert!(Root::from_run(&missing_run).unwrap().is_none());
 
+        // Verify Root::from_run loads a pinned run scope.json with state_root,
+        // and Root::ensure_from_run recreates a vanished cgroup2 root cleanly.
+        let run_dir = env.state_dir.join("fake-run");
+        fs::create_dir(&run_dir).unwrap();
+        let vanished = env.root_path.join("recreate-check");
+        fs::write(
+            run_dir.join("scope.json"),
+            format!(
+                r#"{{"schema":1,"root":"{}","grade":"A","state_root":"{}"}}"#,
+                vanished.display(),
+                env.state_dir.display()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            Root::from_run(&run_dir).unwrap_err().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!vanished.exists(), "from_run must not create missing root");
+        let recreated = Root::ensure_from_run(&run_dir)
+            .expect("ensure_from_run")
+            .expect("some recreated root");
+        assert_eq!(recreated.path(), vanished.as_path());
+        drop(recreated);
+        fs::remove_dir(&vanished).expect("clean recreated root");
+
         let scope: Scope = env.root.scope("test-escaped").expect("create scope");
         let leaf: Leaf = scope.leaf("worker-1").expect("create leaf");
         let dir = env.state_dir.join("work-escaped");
         fs::create_dir_all(&dir).unwrap();
 
-        let mut child =
-            spawn_helper_in_leaf("escaped_children_stay", "escaped_children", &dir, &leaf);
+        let mut child = ChildGuard::new(spawn_helper_in_leaf(
+            "escaped_children_stay",
+            "escaped_children",
+            &dir,
+            &leaf,
+        ));
+        let child_pid = child.id();
         let status = child.wait().expect("wait initial helper");
         assert!(status.success());
 
-        assert!(wait_until(Duration::from_secs(3), || dir
-            .join("pids")
-            .exists()));
+        assert!(wait_until(Duration::from_secs(3), || {
+            dir.join("pids").exists()
+        }));
         let pids_txt = fs::read_to_string(dir.join("pids")).unwrap();
         let pids: Vec<u32> = pids_txt
             .lines()
@@ -380,7 +474,7 @@ fn escaped_children_stay() {
         std::thread::sleep(Duration::from_millis(100));
         let members = leaf.members().expect("leaf members");
         assert!(
-            !members.contains(&child.id()),
+            !members.contains(&child_pid),
             "exited initial helper must not be in members: {members:?}"
         );
         for p in &pids {
@@ -429,11 +523,12 @@ fn kill_empties() {
         unsafe {
             cmd.pre_exec(move || leaf_owned.join_self());
         }
-        let mut child = cmd.spawn().expect("spawn");
+        let mut child = ChildGuard::new(cmd.spawn().expect("spawn"));
+        let child_pid = child.id();
 
         assert!(wait_until(Duration::from_secs(3), || {
             dir.join("self_leaf_ok").exists()
-                && leaf.members().is_ok_and(|m| m.contains(&child.id()))
+                && leaf.members().is_ok_and(|m| m.contains(&child_pid))
         }));
         assert_eq!(
             cgroup::self_leaf(&env.root).expect("parent self_leaf"),
@@ -466,7 +561,12 @@ fn wait_frozen_is_stable() {
         let dir = env.state_dir.join("work-freeze");
         fs::create_dir_all(&dir).unwrap();
 
-        let mut child = spawn_helper_in_leaf("wait_frozen_is_stable", "fork_loop", &dir, &leaf);
+        let mut child = ChildGuard::new(spawn_helper_in_leaf(
+            "wait_frozen_is_stable",
+            "fork_loop",
+            &dir,
+            &leaf,
+        ));
         let read_forks = || -> u64 {
             fs::read_to_string(dir.join("forks"))
                 .ok()
@@ -533,16 +633,18 @@ fn late_joiner_arrives_frozen() {
         // `Command::spawn` blocks on the CLOEXEC exec-error pipe until `exec`
         // completes; because `pre_exec` freezes the child right after
         // `join_self()`, spawn in a helper thread and observe membership via
-        // `leaf.members()` before thawing.
+        // `leaf.members()` before thawing, with a bounded channel timeout.
         let leaf_for_spawn = leaf.try_clone().expect("clone leaf");
         let dir_for_spawn = dir.clone();
-        let spawner = std::thread::spawn(move || {
-            spawn_helper_in_leaf(
+        let (tx, rx) = mpsc::channel();
+        let _spawner = std::thread::spawn(move || {
+            let child = spawn_helper_in_leaf(
                 "late_joiner_arrives_frozen",
                 "write_marker",
                 &dir_for_spawn,
                 &leaf_for_spawn,
-            )
+            );
+            let _ = tx.send(child);
         });
 
         assert!(
@@ -559,7 +661,10 @@ fn late_joiner_arrives_frozen() {
         assert!(scope.frozen().expect("scope marked frozen"));
 
         scope.thaw().expect("thaw");
-        let mut child = spawner.join().expect("spawner join");
+        let mut child = ChildGuard::new(
+            rx.recv_timeout(Duration::from_secs(5))
+                .expect("spawned child did not return after thaw"),
+        );
         assert!(
             wait_until(Duration::from_secs(3), || marker.exists()),
             "late joiner did not write marker after thaw"
@@ -579,9 +684,15 @@ fn scope_empty_uses_populated() {
         let dir = env.state_dir.join("work-pop");
         fs::create_dir_all(&dir).unwrap();
 
-        let mut child = spawn_helper_in_leaf("scope_empty_uses_populated", "sleep", &dir, &leaf);
+        let mut child = ChildGuard::new(spawn_helper_in_leaf(
+            "scope_empty_uses_populated",
+            "sleep",
+            &dir,
+            &leaf,
+        ));
+        let child_pid = child.id();
         assert!(wait_until(Duration::from_secs(3), || {
-            leaf.members().is_ok_and(|m| m.contains(&child.id()))
+            leaf.members().is_ok_and(|m| m.contains(&child_pid))
         }));
         assert!(
             scope.members().expect("scope own members").is_empty(),
@@ -603,8 +714,12 @@ fn scope_empty_uses_populated() {
 
         let scope2 = env.root.scope("test-zombie-pop").expect("scope2");
         let leaf2 = scope2.leaf("worker-1").expect("leaf2");
-        let mut zchild =
-            spawn_helper_in_leaf("scope_empty_uses_populated", "exit_zombie", &dir, &leaf2);
+        let mut zchild = ChildGuard::new(spawn_helper_in_leaf(
+            "scope_empty_uses_populated",
+            "exit_zombie",
+            &dir,
+            &leaf2,
+        ));
         let zpid = zchild.id();
         assert!(
             wait_until(Duration::from_secs(3), || proc_state(zpid) == Some('Z')),

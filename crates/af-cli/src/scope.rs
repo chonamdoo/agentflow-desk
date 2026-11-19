@@ -4,9 +4,10 @@
 //! and atomically writes `<state>/scope.json`. Missing Grade A prerequisites
 //! return exit code 78 (`no_scope`) with a diagnostic explaining what is missing.
 
+use std::io::Write;
 use std::path::PathBuf;
 
-use af_sandbox::cgroup::{InitError, Root};
+use af_sandbox::cgroup::{InitError, Root, join_self_hint};
 use serde_json::json;
 
 use crate::{Outcome, line};
@@ -29,11 +30,7 @@ pub fn parse(args: &[&str]) -> Option<ScopeCommand> {
                 if val.is_empty() || root.is_some() {
                     return None;
                 }
-                let p = PathBuf::from(val);
-                if !p.is_absolute() {
-                    return None;
-                }
-                root = Some(p);
+                root = Some(PathBuf::from(val));
                 i += 2;
             }
             _ => return None,
@@ -51,10 +48,13 @@ pub fn run(command: &ScopeCommand) -> Outcome {
 fn run_init(root_arg: Option<&std::path::Path>) -> Outcome {
     let env = af_install::state_root::Env::from_process();
     let state = af_install::state_root::state_root(&env)
-        .map_err(|e| (format!("no_scope: cannot resolve state root: {e}"), 78))?;
+        .map_err(|e| (format!("scope init: cannot resolve state root: {e}"), 1))?;
 
     match Root::init_checked(&state, root_arg) {
         Ok(root) => {
+            if let Some(hint) = join_self_hint(&root) {
+                let _ = writeln!(std::io::stderr().lock(), "af: note: {hint}");
+            }
             let body = json!({
                 "schema": af_sandbox::cgroup::SCOPE_SCHEMA,
                 "root": root.path(),
@@ -80,12 +80,19 @@ mod tests {
                 root: Some(PathBuf::from("/sys/fs/cgroup/afdesk"))
             })
         );
+        // Relative `--root` passes CLI syntax parsing so `Root::init_checked`
+        // reports `no_scope` (exit 78) cleanly.
+        assert_eq!(
+            parse(&["init", "--root", "relative/path"]),
+            Some(ScopeCommand::Init {
+                root: Some(PathBuf::from("relative/path"))
+            })
+        );
         for bad in [
             &[][..],
             &["exec"][..],
             &["init", "--root"][..],
             &["init", "--root", ""][..],
-            &["init", "--root", "relative/path"][..],
             &["init", "--root", "/a", "--root", "/b"][..],
             &["init", "--unknown"][..],
         ] {

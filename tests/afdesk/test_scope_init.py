@@ -27,18 +27,41 @@ def _cgroup2_mount() -> Path | None:
     return None
 
 
+def _self_cgroup_rel() -> str:
+    for line in Path("/proc/self/cgroup").read_text("utf-8").splitlines():
+        if line.startswith("0::"):
+            return line[3:].rstrip("\r\n")
+    return ""
+
+
+def _is_writable_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    probe = path / f".pytest-probe-{os.getpid()}"
+    try:
+        probe.mkdir()
+        probe.rmdir()
+        return True
+    except OSError:
+        return False
+
+
 def _writable_cgroup_parent() -> Path:
     mount = _cgroup2_mount()
     assert mount is not None, "cgroup v2 mount not found in /proc/self/mountinfo"
-    for candidate in (mount / "afdesk-dev", mount):
-        if candidate.is_dir():
-            probe = candidate / f".pytest-probe-{os.getpid()}"
-            try:
-                probe.mkdir()
-                probe.rmdir()
-                return candidate
-            except OSError:
-                continue
+    rel = _self_cgroup_rel().lstrip("/")
+    self_parent = (mount / rel).parent if rel else mount
+    uid = os.geteuid()
+    candidates = [
+        self_parent,
+        mount / "user.slice" / f"user-{uid}.slice" / f"user@{uid}.service" / "app.slice",
+        mount / "user.slice" / f"user-{uid}.slice" / f"user@{uid}.service",
+        mount / "afdesk-dev",
+        mount,
+    ]
+    for candidate in candidates:
+        if _is_writable_dir(candidate):
+            return candidate
     pytest.fail(f"no writable cgroup2 directory found under {mount}")
 
 
@@ -113,6 +136,25 @@ def test_scope_init_without_root_uses_parent_of_self_cgroup(af_bin: Path, tmp_pa
     state_root = tmp_path / "state"
     mount = _cgroup2_mount()
     assert mount is not None
+    rel = _self_cgroup_rel().lstrip("/")
+    self_parent = (mount / rel).parent if rel else mount
+    if _is_writable_dir(self_parent):
+        expected_afdesk = self_parent / "afdesk"
+        existed_before = expected_afdesk.exists()
+        try:
+            res = _run_scope(af_bin, ["init"], state_root=state_root, cwd=tmp_path)
+            assert res.returncode == 0, f"stderr={res.stderr!r} stdout={res.stdout!r}"
+            data = json.loads((state_root / "scope.json").read_text("utf-8"))
+            assert data == {"schema": 1, "root": str(expected_afdesk), "grade": "A"}
+        finally:
+            if not existed_before:
+                try:
+                    expected_afdesk.rmdir()
+                except OSError:
+                    pass
+        return
+
+    # Caller is outside a writable parent (e.g., login session-N.scope); wrap via systemd-run --user.
     probe = subprocess.run(
         ["systemd-run", "--user", "--scope", "--quiet", "--", "cat", "/proc/self/cgroup"],
         capture_output=True,
@@ -121,9 +163,8 @@ def test_scope_init_without_root_uses_parent_of_self_cgroup(af_bin: Path, tmp_pa
         check=False,
     )
     assert probe.returncode == 0, f"systemd-run --user unavailable: {probe.stderr}"
-    rel = probe.stdout.strip().removeprefix("0::")
-    expected_root = mount / rel.lstrip("/")
-    expected_afdesk = expected_root.parent / "afdesk"
+    u_rel = probe.stdout.rstrip("\r\n").removeprefix("0::")
+    expected_afdesk = (mount / u_rel.lstrip("/")).parent / "afdesk"
     existed_before = expected_afdesk.exists()
     try:
         res = subprocess.run(
@@ -171,16 +212,11 @@ def test_scope_init_refuses_non_cgroup2_with_exit_78(af_bin: Path, tmp_path: Pat
     assert not (state_root / "scope.json").exists()
 
 
-def test_scope_init_refuses_unwritable_parent_with_exit_78(af_bin: Path, tmp_path: Path):
-    if os.geteuid() == 0:
-        pytest.fail("must test unprivileged denial as non-root")
-    mount = _cgroup2_mount()
-    assert mount is not None
-    denied = mount / "user.slice" / f"afdesk-denied-{os.getpid()}"
+def test_scope_init_refuses_relative_root_with_exit_78(af_bin: Path, tmp_path: Path):
     state_root = tmp_path / "state"
     res = _run_scope(
         af_bin,
-        ["init", "--root", str(denied)],
+        ["init", "--root", "relative/path"],
         state_root=state_root,
         cwd=tmp_path,
     )
@@ -189,9 +225,48 @@ def test_scope_init_refuses_unwritable_parent_with_exit_78(af_bin: Path, tmp_pat
     assert not (state_root / "scope.json").exists()
 
 
+def test_scope_init_refuses_unusable_cgroup_root_with_exit_78(af_bin: Path, tmp_path: Path):
+    state_root = tmp_path / "state"
+    mount = _cgroup2_mount()
+    assert mount is not None
+    if os.geteuid() != 0:
+        denied = mount / "user.slice" / f"afdesk-denied-{os.getpid()}"
+        res = _run_scope(
+            af_bin,
+            ["init", "--root", str(denied)],
+            state_root=state_root,
+            cwd=tmp_path,
+        )
+        assert res.returncode == 78, f"expected 78, got {res.returncode}: {res.stderr}"
+        assert res.stderr.splitlines()[0].startswith("af: no_scope:")
+        assert not (state_root / "scope.json").exists()
+        return
+
+    # Root can write user.slice, so test cgroup.max.depth=1 (breaks 2-level scope/leaf probe).
+    parent = _writable_cgroup_parent()
+    shallow = parent / f"afdesk-shallow-{os.getpid()}"
+    shallow.mkdir()
+    try:
+        (shallow / "cgroup.max.depth").write_text("1\n", "utf-8")
+        res = _run_scope(
+            af_bin,
+            ["init", "--root", str(shallow)],
+            state_root=state_root,
+            cwd=tmp_path,
+        )
+        assert res.returncode == 78, f"expected 78, got {res.returncode}: {res.stderr}"
+        assert res.stderr.splitlines()[0].startswith("af: no_scope:")
+        assert not (state_root / "scope.json").exists()
+    finally:
+        try:
+            shallow.rmdir()
+        except OSError:
+            pass
+
+
 def test_scope_init_rejects_bad_args_with_exit_2(af_bin: Path, tmp_path: Path):
     state_root = tmp_path / "state"
-    for bad in (["init", "--root", "relative/path"], ["init", "--bogus"], ["init", "--root"]):
+    for bad in (["init", "--bogus"], ["init", "--root"]):
         res = _run_scope(af_bin, bad, state_root=state_root, cwd=tmp_path)
         assert res.returncode == 2, f"args={bad} rc={res.returncode} stderr={res.stderr}"
         assert "installation could not be" not in res.stderr
