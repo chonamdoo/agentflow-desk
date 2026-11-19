@@ -1,4 +1,4 @@
-# 계약 (CONTRACTS) — 5판
+# 계약 (CONTRACTS) — 6판
 
 이 파일이 인터페이스의 유일한 정의다. `M<n>.md`와 `DESIGN.md`는 여기의 이름을 쓰기만 한다. 서로 다르면 이 파일이 맞다.
 
@@ -411,7 +411,7 @@ af publish --run <run> [--base <브랜치>] [--draft]
 
 ## 7. 데스크톱과 af (M1)
 
-`M1.md`의 착수 전 설계 게이트(G1–G7)를 먼저 닫는다. 아래는 그 게이트가 바꾸지 않는 부분이다.
+착수 전 설계 게이트는 6판에서 모두 닫았다. M1 이후의 레코드, 동사, 스키마는 §15–§23에 있다. **§1–§6, §8, §11–§14는 M0의 계약이고 6판에서 바꾸지 않았다.**
 
 ### 7.1 호출기
 
@@ -434,7 +434,7 @@ export function scopeExecArgv(run: string, task: string, attempt: number, status
 
 ### 7.3 붙이기 루프
 
-`card_state == "IDLE"`인 카드에 러너가 `af scope exec`로 워커를 붙인다. 거부는 건너뛴다. 어느 카드가 대상인지의 원본은 `M1.md`의 게이트 G2가 정한다.
+`card_state == "IDLE"`이고 `host`가 이 데스크톱의 호스트 id(§15.3)인 카드에 러너가 `af scope exec`로 워커를 붙인다. 거부는 건너뛴다. 대상의 원본은 제어 원장이다(`start.requested.host`, `host.claimed`). 서버 DB에 두지 않는다.
 
 ### 7.4 세션 입출력
 
@@ -468,7 +468,7 @@ card_state(req, run):
 
 - 투영 DB(`<home>/projection.db`)는 `af status --board`의 스냅숏으로만 채운다. 지워도 된다.
 - 서버 DB의 표와 열 이름에 `abort`, `cancel`, `pause`, `hold`, `card_state`, `approval_answer`, `desired`가 들어가면 스키마 검사가 실패한다(기존 열은 허용 목록에 이유와 함께).
-- 스키마의 세부는 `M1.md`.
+- 스키마는 §20.
 
 ## 10. watch의 줄
 
@@ -549,3 +549,260 @@ card_state(req, run):
   - 그 밖의 동사는 지금대로 relay한다. 다만 relay 대상의 kit 판이 불린 실행 파일보다 낮으면 relay하지 않고 78(`kit_too_old`)로 끝난다.
   - `af status --board`와 `af doctor`의 `self`는 relay가 끝난 뒤 실제로 처리한 실행 파일이다. 시험은 경로가 아니라 이 값(해시)을 본다.
   - M0의 준비 절차는 대상 저장소의 설치본을 같은 판으로 올린다(`M0.md` C10).
+
+---
+
+# M1 이후의 계약
+
+여기서부터는 M1–M6이 더하는 것이다. M0의 구현은 이 절들을 몰라도 된다. 각 항목 끝의 (M<n>)이 들어오는 단위다.
+
+## 15. 레코드와 파일 (M1 이후)
+
+### 15.1 run 원장
+
+| 레코드 | 필드 | 쓰는 것 | 단위 |
+|---|---|---|---|
+| `run.paused` | `cause: "user" \| "hold" \| "request"`, `hold_gen?` | `af pause` | M1 |
+| `run.resumed` | — (같은 덧붙이기에서 `attempt.reserved{cause: "resume", nonce, supersedes_attempt}`) | `af resume` | M1 |
+
+`af:af-core/src/record.rs`에 두 구조체와 `AttemptCause::Resume`을 더하고, `af:af-core/src/next.rs`에서 `run.paused` 뒤에 `run.resumed`가 없으면 진행 결정을 내지 않게 한다. 옛 판의 af는 이 레코드가 있는 원장을 읽지 못한다(§2의 방침 3).
+
+### 15.2 제어 원장
+
+| 레코드 | 필드 | 쓰는 것 | 범위 | 단위 |
+|---|---|---|---|---|
+| `start.requested`(선택 필드 추가) | `host?: string`(이 카드의 워커를 붙일 호스트 id), `start_args?: string[]`(다시 부를 때 필요한 `af start`의 인자 전부. 합쳐 64 KiB까지. 넘으면 2) | `af start --request-id --host <id>` | repo | M1 |
+| `host.claimed` | `origin`, `host` | `af host claim` | repo | M1 |
+| `hold.set` | `gen`(그 원장에서 1부터 증가), `mode: "pause" \| "cancel"`, `by` | `af hold` | repo(M1), global(M3) |
+| `hold.cleared` | `gen` | `af hold --clear` | repo, global | M1, M3 |
+| `project.added` / `project.removed` | `id`(저장소 common 디렉터리 절대 경로의 sha256 앞 12자), `path` | `af project` | global | M1 |
+| `pr.merged` | `run`, `sha`, `observed: bool` | `af merge` | repo | M2 |
+
+카드의 호스트 = 그 origin의 가장 최근 `host.claimed.host`, 없으면 가장 최근 `start.requested.host`, 없으면 없음(아무 데스크톱도 붙이지 않는다. 사람이 `afx work`로 붙인다).
+
+### 15.3 파일
+
+| 파일 | 내용 | 단위 |
+|---|---|---|
+| `<run 디렉터리>/pause.request` | `{"schema":1,"run","leaf","supervisor":{"pid","start_time"},"boot_id"}`. 표지와 같은 방식으로 공개한다(임시 파일 → `link`). 워커 잎 안의 `af pause`가 쓴다 | M1 |
+| `<state>/host-id` | 이 설치의 호스트 id(uuid). 처음 필요할 때 만든다 | M1 |
+| `<state>/install/<version>/`, `<state>/install/current` | 설치본이 둔 `af`와 그 판. `current`는 심볼릭 링크(§23) | M5 |
+
+### 15.4 `desired`의 4·5번
+
+§2.4의 4번(`paused`)과 5번(`held`)이 M1에서 켜진다. 5번의 "제어 원장"은 그 저장소의 제어 원장과 전체 제어 원장 둘 다다(M3). 어느 하나라도 풀리지 않은 `hold.set`이 있으면 `held`다. 둘의 `mode`가 다르면 `cancel`이 이긴다.
+
+## 16. 동사 (M1 이후)
+
+종료 코드는 §3.1 그대로다. 아래의 모든 동사는 §6.5의 lock 규칙과 §6.6의 sweep을 따른다. `pause`, `resume`, `hold`, `cancel --task`는 중단의 길이므로 `abort`와 같이 relay하지 않는다(§14).
+
+### 16.1 `af pause`, `af resume` (M1)
+
+```
+af pause  [--run <run>] [--cause user|hold|request]
+af resume [--run <run>]
+```
+
+**`af pause`(잎 밖).** 감시자를 뗀다(§6.6) → run lock(5초. 못 잡으면 §6.5의 보유자 종료 뒤 5초. 그래도 못 잡으면 3이고 바뀐 것은 없다) → `desired == live`가 아니면 2 → 범위 동결을 쓰고 `frozen 1`을 기다린다(5초. 안 되면 동결을 풀고 3) → `run.paused`를 적는다. `pause.request`가 있으면 지운다 → lock을 놓는다 → §6.1 `paused`의 조정.
+
+**`af pause`(워커 잎 안).** `pause.request`를 공개하고 종료 코드 4로 끝난다. cgroup 파일에 쓰지 않는다. **그 잎의 감독자**가 0.5초 주기의 감시(§4.5)에서 요청을 보고, 요청의 `supervisor`가 자기와 같으면 잎 밖에서 위 절차를 `--cause request`로 한다. 살아 있는 run이 아니면 요청을 지운다.
+
+**낡은 요청.** 요청의 `supervisor`가 살아 있지 않으면(§4.4의 `supervisor_alive`) 그 요청은 무효다. 조정이 지운다. 다른 감독자는 처리하지 않는다.
+
+**`af resume`.** run lock(60초) → `desired == paused`가 아니면 2(`conflict_state`). `held`면 2(`on_hold`) → 범위에 구성원이 없고 동결이 없는지 본다. 아니면 lock을 놓고 조정을 한 번 돌린 뒤 다시 본다. 그래도 남으면 4 → `pause.request`가 있으면 지운다 → `run.resumed`와 `attempt.reserved{cause: "resume"}`을 한 번의 덧붙이기로 적는다 → 놓는다. 워커를 띄우지 않는다.
+
+일시정지에는 세대 번호가 없다. 낡은 조정은 §6.1의 규칙(lock 아래에서 `desired`와 **그 동작의 전제**를 다시 읽는다)으로 막는다. 전제란: 범위를 끝내는 동작은 "`desired`가 여전히 `paused`", 동결을 풀고 잎을 지우는 동작은 "`desired`가 여전히 `paused`이고 **범위가 비었다**"다. `desired`만 다시 읽으면 두 번째 일시정지가 기록한 직후의 살아 있는 구성원을 풀어 준다(모델 5의 I1b).
+
+### 16.2 `af hold` (M1: 저장소, M3: `--global`)
+
+```
+af hold [--global] --pause | --cancel | --clear
+```
+
+| 단계 | 하는 일 |
+|---|---|
+| 1 | 그 범위의 제어 원장 lock 아래에서 `hold.set{gen, mode}`를 적고 놓는다. 이미 풀리지 않은 보류가 있으면: 같은 `mode`면 0, `pause` 위에 `--cancel`이면 새 `hold.set`을 적는다(올리기), `cancel` 위에 `--pause`면 2 |
+| 2 | **drain.** 보류가 미치는 저장소마다(저장소 보류면 그 저장소, 전체 보류면 등록된 모든 저장소) 저장소 제어 원장 lock을 한 번 잡았다 놓는다(60초). 진행 중이던 `af start`의 최종 확인(§3.4의 7단계)이 끝나기를 기다리는 것이다 |
+| 3 | 조정(§17) |
+
+- `--clear`: 제어 원장 lock 아래에서, 풀리지 않은 보류가 `cancel`이고 그 범위에 **표지 없는 살아 있는 run**이 있으면 2(`hold_unfulfilled`). 아니면 `hold.cleared{gen}`.
+- 사람 주체만 부를 수 있다(§5.3, §18).
+
+### 16.3 `af project`, `af host`, `af gc` (M1)
+
+```
+af project add <경로> | remove <id> | list
+af host claim --origin <origin> [--host <id>]        # --host 를 생략하면 <state>/host-id
+af host id
+af gc --run <run>                                    # 끝난 run 의 워크트리를 지운다
+```
+
+- `project list`의 출력은 JSON 객체 하나다: `{"projects":[{"id","path"}]}`.
+- `gc`: `desired`가 `aborted`나 `done`이고 조정이 수렴한(`cleanup.pending`이 빈) run만. 아니면 2. 지금 코드의 워크트리 정리 경로를 부른다.
+
+### 16.4 `af status --all` (M1)
+
+```
+af status --all --board
+af status --all --watch --events
+```
+
+`--board`: `{"schema":"af-board/1","projects":[{"id","path","board":{…§3.7과 §19의 객체…}}],"global":{"hold":null|{"gen","mode"}},"self":{…}}`. `--watch --events`: 등록된 모든 저장소의 줄을 한 줄기로 내고 줄마다 `project` 필드를 더한다. 끝나는 조건은 지금의 watch와 같다. `af reconcile --all`도 등록된 모든 저장소를 돈다.
+
+### 16.5 `af scope exec`의 역할 (M2)
+
+```
+af scope exec --role pm|orchestrator --project <id> -- <argv…>
+af scope exec --run <run> --role task --task <task> --attempt <n> -- <argv…>     # af 내부(run-tasks)
+```
+
+§18.
+
+### 16.6 `af cancel --task` (넓힌다, M2), `af merge` (M2)
+
+```
+af cancel --task <task> [--run <run>]
+af merge --run <run> --expect <sha>          # 사람만
+af merge --run <run> --observed
+```
+
+- `cancel --task`: run lock 아래에서 지금처럼 `attempt.cancelled`를 적고 놓는다 → 그 task의 잎(§18.2)을 끝내고 빈 것을 확인한다 → 출력의 `stopped`는 **잎이 빈 것을 확인했을 때만** `true`다. 못 비웠으면 `false`이고 종료 코드 4.
+- `merge --expect`: 실행 직전에 PR의 head를 GitHub에서 다시 읽는다. `--expect`와 같고 그 값이 `run.done`의 sha와 같을 때만 병합하고 `pr.merged{observed:false}`를 적는다. 다르면 2(`sha_mismatch`).
+- `merge --observed`: 병합하지 않는다. PR이 병합됐고 병합된 head가 `run.done`의 sha일 때만 `pr.merged{observed:true}`를 적는다.
+
+### 16.7 동시 실행 상한 (M2)
+
+저장소 설정의 `max_live_runs`(없으면 상한 없음). `af start`는 §3.4의 7단계에서 그 저장소의 살아 있는 run 가운데 `waiting.kind`(§19)가 `human`·`provider_backoff`·`ci`가 **아닌** 것을 세어, 상한 이상이면 journal을 되돌리고 2(`at_capacity`)로 끝난다. `start.requested`는 남는다(카드는 `QUEUED`).
+
+### 16.8 더하는 거부 코드
+
+| 코드 | 어디서 | 종료 코드 | 호스트의 처리 |
+|---|---|---|---|
+| `hold_unfulfilled` | `hold --clear` | 2 | "취소가 끝나지 않은 run이 있다"를 보인다 |
+| `forbidden_role` | 역할 잎 안의 호출(§18.1) | 2 | 도구 오류로 돌려준다 |
+| `needs_human` | PM 잎에서 취소된 origin의 `start` | 2 | INBOX에 올린다 |
+| `at_capacity` | `start` | 2 | 건너뜀. 대기열 루프가 다시 본다 |
+| `attempt_cancelled` | task 게이트 | 2 | 건너뜀 |
+| `sha_mismatch` | `merge` | 2 | 화면에 알림 |
+
+## 17. 보류의 조정 (M1, M3)
+
+- `desired == held`이고 `mode == "pause"`: §6.1 `paused`와 같은 동작(끝 상태가 아닌 run의 규칙 아래에서). 원장에는 쓰지 않는다. 보류가 풀리면 그 run은 다시 `live`다.
+- `mode == "cancel"`: **이행 의무.** 조정은 그 범위의 살아 있는 run마다 표지를 공개한다(`cause: "hold"`). 그 뒤는 보통의 취소다(§6.2). 이 의무는 보류 명령이 죽어도, 누가 조정을 하든 같다. `--clear`는 의무가 남아 있으면 거절된다(§16.2). 그래서 취소 보류는 일시정지처럼 풀려 되살아나지 않는다(모델 6의 H4).
+- 역할 범위(§18.1): 보류가 미치는 프로젝트의 역할 범위를 끝낸다. 전체 보류면 Orchestrator의 범위도 끝낸다.
+- **게이트.** 실행 게이트(§5.1의 2단계), 역할 게이트(§18.1), `af start`의 2·7단계는 저장소 제어 원장과 전체 제어 원장을 모두 읽는다. 전체 제어 원장은 lock 없이 읽는다(rename으로 바뀌므로 읽기는 언제나 완전한 파일을 본다).
+- **직렬화의 보증**(모델 6의 H1): 보류 명령이 drain을 마친 뒤에는 새 run이 생기지 않는다. drain 전에 최종 확인을 지난 `af start`는 run을 만들 수 있다. 그 run은 조정이 `held`(또는 취소 의무)로 다룬다.
+
+## 18. 역할 범위, task 잎, control 잎 (M2)
+
+### 18.1 역할 범위
+
+- cgroup `<뿌리>/role-<pm|orchestrator>-<project id|global>/`. 잎은 `session-<n>` 하나다. 영수증은 `<state>/scopes/role-…/session-<n>.json`.
+- **역할 게이트.** 프로젝트 제어 원장 lock(5초) 아래에서: 그 프로젝트(와 전체)에 보류가 없다(아니면 `on_hold`). 구성원이 있는 잎이 없다(감독자가 죽은 잎은 끝내고 계속. 아니면 `already_running`). 그 뒤는 §5.1의 5–7단계와 같다(쓰기 차단 포함).
+- **수명.** 역할 세션에는 원장이 없다. 중단은 "범위를 끝낸다" 하나다(`af scope end --role pm --project <id>`, 사람만). 일시정지와 재개는 없다. 다시 띄우는 것은 호스트다. 감독자가 죽은 역할 범위는 조정이 끝낸다.
+- **호출자 유도**(§5.3에 더한다). 자기 cgroup이 `role-pm-*` 아래면 부를 수 있는 동사는 `status`, `start`뿐이다. `role-orchestrator-*` 아래면 `status`뿐이다. 그 밖은 2(`forbidden_role`). `role-pm-*` 아래의 `af start --origin X`는 X의 가장 최근 요청이 취소된 것이면(묘비, 또는 그 run이 `aborted`) 2(`needs_human`). 환경 변수로는 이 제한이 풀리지 않는다.
+
+### 18.2 task 잎
+
+- managed task의 워커(`af:af-cli/src/managed.rs:850`의 launch)는 그 run의 범위 아래 잎 `task-<task>-<attempt>`에서 뜬다. 승인 순서는 §5.1의 5–7단계다.
+- **task 게이트.** run lock 아래에서: `desired == live`, 그 `(task, attempt)`가 최신 예약이고 **`attempt.cancelled`가 없다**(아니면 `attempt_cancelled`), 그 task의 잎에 구성원이 없다.
+- 취소된 attempt의 잎에 구성원이 남아 있으면 조정이 끝낸다(§6.1 `live`의 (b)에 더한다). `af cancel --task`가 기록 뒤에 죽는 경우를 위한 것이다(모델 7의 T2).
+
+### 18.3 control 잎
+
+- 워커 잎 **밖**에서 run을 위해 일하는 af(`af continue`가 provision·verify·리뷰를 하는 동안)는 그 일을 시작하기 전에 §5.1의 1·2단계를 지나 자기 자신을 잎 `control-<pid>`에 넣는다(`join_self`). 쓰기 차단은 걸지 않는다(자기가 verify 잎을 만들어야 한다. 그 af는 워커가 아니다).
+- 그래서 취소의 끝내기가 그 af도 끝내고, 조정의 "범위가 비었다"는 그 af가 없다는 뜻이 된다. 범위 밖에 남는 것은 중단 명령, 감시자, 감독자뿐이다(모델 8의 O1).
+- `--approve`처럼 원장에 한 줄 쓰고 끝나는 호출은 들어가지 않는다. 프로세스를 띄우거나 verify 디렉터리를 만드는 경로만이다.
+
+## 19. `af-board/1`에 더하는 필드 (M1, M2)
+
+```jsonc
+// run 행
+{ "host": "…",                                  // (M1) §15.2 의 카드 호스트. 없으면 null
+  "pause_request": false,                       // (M1)
+  "waiting": { "kind": "none", "since": 0, "retry_at": null } }   // (M2) kind: none | controller | human | provider_backoff | ci
+// requests[] 의 항목
+{ "host": "…", "start_args": ["…"] }            // (M1)
+// 맨 위 수준
+{ "control": { "hold": null },                  // (M1) { "gen": 2, "mode": "pause", "scope": "repo" | "global" }
+  "cards": [ { "origin": "card:x", "title": "…", "provider": "claude", "host": "…",
+               "request_id": "…", "run": null, "card_state": "QUEUED" } ],   // (M1) origin 마다 가장 최근 요청으로 §8 을 계산
+  "roles": [ { "role": "pm", "members": 2, "supervisor_alive": true } ],     // (M2)
+  "capacity": { "max_live_runs": 2, "counted": 1 } }                         // (M2)
+```
+
+`waiting.kind == "controller"`는 "다음이 verify나 리뷰인데 그것을 돌릴 프로세스(워커 잎의 구성원, control 잎의 구성원)가 없다"다.
+
+## 20. 데스크톱의 저장 (M1)
+
+### 20.1 투영 DB (`<home>/projection.db`)
+
+```sql
+CREATE TABLE projects (id TEXT PRIMARY KEY, path TEXT);
+CREATE TABLE runs  (project TEXT, run TEXT, origin TEXT, card_state TEXT, desired TEXT, row_json TEXT, PRIMARY KEY (project, run));
+CREATE TABLE cards (project TEXT, origin TEXT, title TEXT, provider TEXT, host TEXT, request_id TEXT, run TEXT, card_state TEXT, PRIMARY KEY (project, origin));
+CREATE TABLE meta  (k TEXT PRIMARY KEY, v TEXT);
+```
+
+채우는 법은 하나다: `af status --all --board`의 스냅숏을 읽어 프로젝트 단위로 통째로 바꾼다(프로젝트마다 한 트랜잭션). 열 수 없거나 스키마가 다르면 지우고 다시 만든다.
+
+### 20.2 서버 DB
+
+- 더하는 것은 `sessions`의 표시용 열 셋뿐이다: `af_run TEXT`, `af_task TEXT`, `af_attempt INTEGER`.
+- **이 DB를 지워도 af 카드의 동작은 같다.** 붙이기 루프의 대상(§7.3), 대기열의 입력(§15.2의 `start_args`)은 제어 원장에 있다. 사라지는 것은 대화 기록과 화면 설정이다.
+- 금지 이름은 §9.
+
+## 21. 등급 C·D의 계약 (M4)
+
+| | 등급 A | 등급 C(cgroup 없는 Linux) | 등급 D(macOS) |
+|---|---|---|---|
+| 취소의 접수(표지), 새 실행의 거부, commit gate | 보증 | 보증 | 보증(commit gate의 보유자를 끝낼 수 없으면 원장이 이긴다) |
+| 프로세스 0 | 보증(워커의 후손) | **보증하지 않는다.** 하는 일: 영수증에 적힌 프로세스 그룹과 세션에 SIGTERM, 2초 뒤 SIGKILL. 그 뒤 워크트리에 cwd를 둔 프로세스 가운데 영수증의 세션 id의 후손인 것 | 같다 |
+| 동결 | 보증 | 없다. "정지 기록 전 `frozen 1`"은 "알려진 프로세스 그룹에 SIGSTOP을 보냈다"로 바뀐다 | 같다 |
+| lock 보유자 종료 | `/proc/locks` | `/proc/locks` | 보유자 기록의 pid와 시작 시각이 살아 있는 프로세스와 맞을 때만 |
+| 워커 잎 안의 판정 | cgroup | 환경 변수 `AF_SCOPE_LEAF`(속일 수 있다. 관례다) | 같다 |
+| cgroup 쓰기 차단 | Landlock | 해당 없음 | 해당 없음 |
+
+- `af-board/1`의 `scope.grade`와 `af doctor`가 등급을 낸다. 등급 C·D에서 `af abort`의 출력에는 `"guarantee":"best_effort"`가 붙는다.
+- **약속의 문구**(제품과 화면이 그대로 쓴다): "이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다."
+- 등급 C·D의 설치는 M0–M3의 행렬을 "통과"와 "한계"로만 닫는다. "한계"로 적을 수 있는 칸은 `M4.md` §5의 목록뿐이다.
+
+## 22. 게이트의 관찰 모드 (M6)
+
+프로필의 게이트에 선택 필드 `mode`를 더한다.
+
+```yaml
+gates:
+  - id: e2e
+    command: [npx, playwright, test]
+    mode: observe          # observe | enforce. 생략하면 enforce (지금의 동작)
+    timeout: 900
+```
+
+- `observe`: 게이트를 돌리고 영수증과 `evidence.verify`에 결과를 적지만, **스택의 결과 계산에서 완전히 뺀다.** `fail`, `unavailable`, 시간 초과, 영수증 없음 어느 것도 스택을 `fail`이나 `error`로 만들지 않는다(지금의 `required: false`는 시간 초과와 영수증 없음에서 `error`가 된다, `af:af-evidence/src/gate.rs:16-19`). `rerun_on_fail`도 하지 않는다.
+- 영수증의 그 게이트 항목에 `"mode":"observe"`가 남는다. `af status --run <run> --summary`의 출력에 `observed: [{gate, outcome, flaky}]`를 더한다.
+- `observe`에서 `enforce`로 올리는 것은 프로필 파일의 변경이고 사람이 한다. af가 스스로 올리지 않는다.
+- `mode`가 있는 프로필을 옛 판의 af가 읽으면 거절한다(모르는 필드). 그 프로필을 쓰는 저장소는 설치본을 올린 뒤에 쓴다.
+
+## 23. 설치본의 배치와 갱신 (M5)
+
+- 설치본은 `af`를 판마다 다른 디렉터리에 둔다: `<state>/install/<version>/af`(와 `afx` 링크). `<state>/install/current`가 지금 판을 가리킨다. `tools.lock.json`의 `af.path`는 **판 디렉터리의 실제 경로**다(`current`를 거치지 않는다).
+- **갱신.** 새 판을 새 디렉터리에 푼다 → `af tools resolve --af <새 경로>` → `current`를 바꾼다. 옛 판의 디렉터리는 **그 판을 쓰는 살아 있는 감독자가 없을 때까지** 지우지 않는다(영수증의 `supervisor`가 살아 있고 그 실행 파일이 그 디렉터리의 것이면 남긴다). 도는 run의 워커는 감독자가 넣어 준 PATH로 옛 판을 계속 쓴다. 한 run을 다루는 af가 같은 판이어야 한다는 방침(§2의 3)을 지키는 방법이다.
+- 갱신은 사람이 시작한다. 자동으로 내려받아 바꾸지 않는다. 데스크톱은 새 판이 있다는 것만 알린다.
+- 저장소의 설치본(relay 대상, §14)은 갱신 뒤 그 저장소에서 처음 `af start`를 부를 때 "설치본이 옛 판이다. `af install`을 부르라"(78 `kit_too_old`)로 드러난다. 살아 있는 run이 있는 저장소의 `af install`은 2로 거절한다(run이 끝난 뒤에 올린다).
+
+## 24. 소소한 동사와 시험 훅 (M1 이후에 더하는 것)
+
+| 동사 | 뜻 | 단위 |
+|---|---|---|
+| `af scope end --role <pm\|orchestrator> --project <id\|global>` | 그 역할 범위를 끝낸다(사람만) | M2 |
+| `af scope init --delegate` | 사용자 서비스 `afdesk-root.service`를 두고 그 cgroup 아래를 뿌리로 고정한다(`M4.md` K16) | M4 |
+| `af scope keeper` | 위 서비스의 주 프로세스. 사람이 부르지 않는다 | M4 |
+| `af scope init --grade C` | 등급 C를 강제한다(시험과, cgroup을 쓸 수 없는 환경) | M4 |
+
+`AF_TEST_DISABLE`에 더하는 장치(§13의 목록에 이어서. 전부 `test-seams` 빌드에만): `req_owner_check`(일시정지 요청의 주인 확인), `recheck_empty`(동결 해제 전에 "비었음"을 다시 확인), `hold_drain`(보류의 2단계), `hold_obligation`(취소 보류의 이행과 `--clear`의 확인), `control_leaf`(§18.3의 자기 가입), `task_gate`(§18.2의 `attempt.cancelled` 확인), `role_gate_hold`(역할 게이트의 보류 확인).
+
+장애점에 더하는 것: `pause.locked`, `pause.frozen`, `pause.recorded`, `hold.recorded`, `hold.drained`, `resume.recorded`, `cancel_task.recorded`.
+
+그 밖: `AF_TEST_BOOT_ID=<문자열>`(boot id를 이 값으로 본다). 포크의 시험 모드 `AFDESK_TEST=1`(조작 본문의 `request_id`를 쓴다. 러너와 서버가 띄우는 자식을 `<home>/spawn-log.jsonl`에 적는다). 운영 빌드의 포크는 `AFDESK_TEST`를 읽지 않는다(빌드 시점의 상수로 지운다).
+
