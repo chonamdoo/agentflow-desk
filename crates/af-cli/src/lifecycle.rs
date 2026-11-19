@@ -1512,9 +1512,8 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                     record: &record,
                     protect,
                 };
-                let ran = verify::task(&cx, &task, attempt, &sha, &stacks);
+                let ran = verify::task(&cx, &task, attempt, &sha, &stacks)?;
                 wr.acquire()?;
-                let ran = ran?;
                 wr.appended.extend(&ran.appended);
                 observed.insert("task_verify".into(), json!("ran"));
                 ran_jobs.push((task, attempt, sha));
@@ -1667,8 +1666,8 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                     crate::test_first::probe(&cx, &invocation, &head)
                         .map(|p| (p.appended, p.outcome, p.recorded))
                 };
-                wr.acquire()?;
                 let (appended, outcome, recorded) = probed?;
+                wr.acquire()?;
                 wr.appended.extend(&appended);
                 observed.insert(probe_kind.into(), json!(outcome));
                 if recorded {
@@ -1733,9 +1732,8 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                     record: &record,
                     protect,
                 };
-                let ran = verify::run(&cx, &sha, &stacks);
+                let ran = verify::run(&cx, &sha, &stacks)?;
                 wr.acquire()?;
-                let ran = ran?;
                 // Only this call's own appends (v2.10.13 job binding).
                 wr.appended.extend(&ran.appended);
                 if ran.cleanup_failed {
@@ -1833,10 +1831,9 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                     record: &record,
                     protect,
                 };
-                let ran = crate::review::run(&cx, &invocation, &sha, min);
+                let ran = crate::review::run(&cx, &invocation, &sha, min)?;
                 crate::review::budget_pause("after_review_return");
                 wr.acquire()?;
-                let ran = ran?;
                 wr.appended.extend(&ran.appended);
                 // §21 2026-10-29: a reviewer's HOME has no login files; say
                 // which provider failed to authenticate and from which env.

@@ -1054,6 +1054,12 @@ struct Sandbox<'a> {
     view: SystemView,
     layout: &'a Layout,
     protect: Vec<PathBuf>,
+    dir: &'a RunDir,
+    common: &'a Path,
+    run: &'a str,
+    scope_ctx: &'a crate::scope::WorkScopeContext,
+    job_seq: u64,
+    refused: &'a std::cell::RefCell<Option<Fail>>,
 }
 
 enum Exec {
@@ -1062,6 +1068,39 @@ enum Exec {
 }
 
 impl Sandbox<'_> {
+    fn take_refused(&self) -> Option<Fail> {
+        self.refused.borrow_mut().take()
+    }
+
+    fn has_refused(&self) -> bool {
+        self.refused.borrow().is_some()
+    }
+
+    /// Pre-flight liveness check before resolving gate argv in `layout.checkout`
+    /// so an outside `af continue` whose run was aborted returns exit 2
+    /// (`run_not_live`) even if checkout files were already removed.
+    fn preflight_gate_live(&self) -> bool {
+        if self.has_refused() || af_sandbox::interrupted() {
+            return false;
+        }
+        let crate::scope::WorkScopeContext::OutsideScoped { .. } = self.scope_ctx else {
+            return true;
+        };
+        if crate::seams::disabled("gate_recheck") || crate::seams::disabled("spawn_gate") {
+            return true;
+        }
+        if self.dir.has_checked("abort.intent").unwrap_or(false)
+            || self.dir.has_checked("aborted.json").unwrap_or(false)
+        {
+            *self.refused.borrow_mut() = Some((
+                format!("run_not_live: run {} has pending abort intent", self.run),
+                2,
+            ));
+            return false;
+        }
+        true
+    }
+
     fn run(
         &self,
         argv: &[OsString],
@@ -1070,7 +1109,34 @@ impl Sandbox<'_> {
         read_dirs: Vec<PathBuf>,
         timeout_s: u64,
     ) -> Exec {
-        self.run_net(argv, cwd, env, read_dirs, timeout_s, Network::Inherit)
+        self.run_with_leaf(
+            argv,
+            cwd,
+            env,
+            read_dirs,
+            timeout_s,
+            Network::Inherit,
+            "verify",
+        )
+    }
+
+    fn run_provision(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        env: Vec<(String, String)>,
+        read_dirs: Vec<PathBuf>,
+        timeout_s: u64,
+    ) -> Exec {
+        self.run_with_leaf(
+            argv,
+            cwd,
+            env,
+            read_dirs,
+            timeout_s,
+            Network::Inherit,
+            "provision",
+        )
     }
 
     /// [`Sandbox::run`] with the child's network (§32.x feat/1b-network-gates:
@@ -1084,6 +1150,23 @@ impl Sandbox<'_> {
         timeout_s: u64,
         network: Network,
     ) -> Exec {
+        self.run_with_leaf(argv, cwd, env, read_dirs, timeout_s, network, "verify")
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_with_leaf(
+        &self,
+        argv: &[OsString],
+        cwd: &Path,
+        env: Vec<(String, String)>,
+        read_dirs: Vec<PathBuf>,
+        timeout_s: u64,
+        network: Network,
+        role: &str,
+    ) -> Exec {
+        if self.has_refused() || af_sandbox::interrupted() {
+            return Exec::Unavailable("interrupted".into());
+        }
         if !self.backend.is_available() {
             return Exec::Unavailable("sandbox_unavailable".into());
         }
@@ -1106,7 +1189,42 @@ impl Sandbox<'_> {
             grace: af_sandbox::KILL_GRACE,
             output_limit: OUTPUT_LIMIT,
         };
-        match af_sandbox::execute(self.backend, &profile, &self.protect, argv, limits) {
+        let exec_res = match self.scope_ctx {
+            crate::scope::WorkScopeContext::OutsideScoped {
+                resolved,
+                in_control_leaf,
+                ..
+            } => {
+                let leaf_name = format!("{role}-{}", self.job_seq);
+                match crate::scope::execute_in_run_leaf(
+                    self.dir,
+                    self.common,
+                    self.run,
+                    resolved,
+                    *in_control_leaf,
+                    &leaf_name,
+                    role,
+                    self.backend,
+                    &profile,
+                    &self.protect,
+                    argv,
+                    limits,
+                    &mut |_, _| {},
+                ) {
+                    crate::scope::LeafExecResult::Ran(outcome) => Ok(outcome),
+                    crate::scope::LeafExecResult::ExecErr(err) => Err(err),
+                    crate::scope::LeafExecResult::Refused(msg, code) => {
+                        *self.refused.borrow_mut() = Some((msg, code));
+                        return Exec::Unavailable("run_not_live".into());
+                    }
+                }
+            }
+            crate::scope::WorkScopeContext::Unscoped
+            | crate::scope::WorkScopeContext::InWorkerLeaf => {
+                af_sandbox::execute(self.backend, &profile, &self.protect, argv, limits)
+            }
+        };
+        match exec_res {
             Ok(outcome) => Exec::Ran(outcome),
             Err(af_sandbox::ExecError::Unavailable(_)) => {
                 Exec::Unavailable("sandbox_unavailable".into())
@@ -1341,7 +1459,7 @@ fn provision_lock(
     );
     let _ = fs::create_dir_all(sb.layout.cache.join("uv"));
     let argv: Vec<OsString> = vec![uv.into(), "sync".into(), "--frozen".into()];
-    let detail = match sb.run(&argv, &root, env, tools.dirs(), PROVISION_TIMEOUT_S) {
+    let detail = match sb.run_provision(&argv, &root, env, tools.dirs(), PROVISION_TIMEOUT_S) {
         Exec::Ran(o) if o.exit_code == Some(0) && !o.timed_out => None,
         Exec::Ran(o) => Some(format!(
             "uv sync exited {:?}{}: {}",
@@ -1406,7 +1524,7 @@ fn provision_npm(
         "--no-audit".into(),
         "--no-fund".into(),
     ];
-    let detail = match sb.run(&argv, &root, env, read_dirs, PROVISION_TIMEOUT_S) {
+    let detail = match sb.run_provision(&argv, &root, env, read_dirs, PROVISION_TIMEOUT_S) {
         Exec::Ran(o) if o.exit_code == Some(0) && !o.timed_out => None,
         Exec::Ran(o) => Some(format!(
             "npm ci exited {:?}{}: {}",
@@ -1976,6 +2094,9 @@ fn run_gate(cx: &Ctx<'_>, prov: &mut Provisioned, g: &Gate, index: usize) -> Gat
     if cx.toolchain_unreadable {
         return unavailable(receipt, "toolchain_unreadable");
     }
+    if !cx.sb.preflight_gate_live() {
+        return unavailable(receipt, "run_not_live");
+    }
     let resolved = match resolve_word(
         &g.argv,
         &cwd,
@@ -2304,6 +2425,12 @@ fn run_stack(
         view: group.view.clone(),
         layout: &layout,
         protect: group.protect.clone(),
+        dir: group.dir,
+        common: group.common,
+        run: group.run,
+        scope_ctx: group.scope_ctx,
+        job_seq: group.job_seq,
+        refused: group.refused,
     };
     let mut base_env = scratch_env(job, &layout);
     let security_before = af_boundary::snapshot::security_digest(job.common);
@@ -2479,7 +2606,7 @@ fn verify_pass(
     sb: &Sandbox<'_>,
     stacks: &[&StackProfile],
     tag: &str,
-) -> (Vec<StackRun>, Vec<usize>) {
+) -> Result<(Vec<StackRun>, Vec<usize>), Fail> {
     let layout = sb.layout;
     let all = |result: &'static str, reason: &str, extra: &dyn Fn(&mut Value)| {
         let runs = stacks
@@ -2502,13 +2629,15 @@ fn verify_pass(
         }
     });
     if let Err(detail) = proxy_check {
-        return all("unavailable", "provisioning_failed", &|r| {
+        return Ok(all("unavailable", "provisioning_failed", &|r| {
             r["provisioning"] = json!({"result": "failed", "detail": detail});
-        });
+        }));
     }
     if let Err(e) = materialize(job.ctl, job.common, layout, job.sha) {
         let detail = relativize::scrub(&e, "", "");
-        return all("error", "checkout_failed", &|r| r["detail"] = json!(detail));
+        return Ok(all("error", "checkout_failed", &|r| {
+            r["detail"] = json!(detail)
+        }));
     }
     for dir in [&layout.tmp, &layout.junit] {
         let _ = fs::create_dir_all(dir);
@@ -2523,15 +2652,24 @@ fn verify_pass(
     );
     if before.as_deref() != Some(job.expected_tree.as_str()) {
         // The record binds to the job's tree; the observed one is in the receipt.
-        return all("invalid", "checkout_changed", &|r| {
+        return Ok(all("invalid", "checkout_changed", &|r| {
             r["observed_tree"] = json!(before)
-        });
+        }));
     }
     let root = &stacks[0].pin.provision_root;
     let uv = combine(
         provision_lock(sb, root, job.tools, &base_env),
         provision_npm(sb, root, job.tools, &base_env),
     );
+    if let Some(err) = sb.take_refused() {
+        return Err(err);
+    }
+    if af_sandbox::interrupted() {
+        return Err((
+            "interrupted; verify stopped and nothing was recorded".into(),
+            130,
+        ));
+    }
     // Provisioning (a build backend) must not have touched tracked content.
     let tracked = tracked_tree(
         job.ctl,
@@ -2545,11 +2683,11 @@ fn verify_pass(
             .as_ref()
             .map(|u| u.receipt.clone())
             .unwrap_or(Value::Null);
-        return all("invalid", "checkout_changed", &|r| {
+        return Ok(all("invalid", "checkout_changed", &|r| {
             r["provisioning"] = receipt.clone();
             r["observed_tree"] = json!(tracked);
             r["changed_by"] = json!("provisioning");
-        });
+        }));
     }
     // The baseline the gates must leave unchanged: the checkout as
     // provisioning left it (its `.venv` is the controller's own output).
@@ -2560,11 +2698,22 @@ fn verify_pass(
         job.sha,
         &format!("{tag}-baseline"),
     );
+    // CONTRACTS.md §13: fault point after provisioning finishes, before running gates.
+    crate::seams::fault("verify.provisioned")?;
     let mut runs = Vec::new();
     let mut rest = Vec::new();
     for (i, stack) in stacks.iter().enumerate() {
         let prov = provisioned(uv.as_ref(), stack);
         let (run, changed) = run_stack(job, sb, stack, prov, &baseline, tag);
+        if let Some(err) = sb.take_refused() {
+            return Err(err);
+        }
+        if af_sandbox::interrupted() {
+            return Err((
+                "interrupted; verify stopped and nothing was recorded".into(),
+                130,
+            ));
+        }
         runs.push(run);
         if changed {
             rest = (i + 1..stacks.len()).collect();
@@ -2582,7 +2731,7 @@ fn verify_pass(
             p.insert("shared_with".into(), json!(others));
         }
     }
-    (runs, rest)
+    Ok((runs, rest))
 }
 
 fn verify_payload(
@@ -2640,6 +2789,48 @@ fn state_root() -> Result<PathBuf, Fail> {
 
 /// `<state>/verify/<repo_id>/<run>/`, after the §5 checks of the central
 /// roots (no symlink, owned by us, not group/world-writable).
+/// Compute `<state>/verify/<repo_id>/<run>` strictly read-only (zero `mkdir`),
+/// preferring `<run_dir>/scope.json`'s pinned `state_root` (CONTRACTS.md §4.2).
+/// Any ancestor that already exists is checked with `start::unsafe_dir`.
+pub(crate) fn run_root_path(common: &Path, records: &[Record], run: &str) -> Result<PathBuf, Fail> {
+    let state = match crate::scope::pinned_state_root_readonly(common, run) {
+        Some(pinned) => pinned,
+        None => state_root()?,
+    };
+    let repo = repo_id(records);
+    let mut at = state;
+    for part in ["verify", repo.as_str(), run] {
+        at = at.join(part);
+        if fs::symlink_metadata(&at).is_ok()
+            && let Some(why) = start::unsafe_dir(&at)
+        {
+            return Err((format!("unsafe verify root: {why}"), 1));
+        }
+    }
+    Ok(at)
+}
+
+/// Create `<state>/verify/<repo_id>/<run>` and validate every created component.
+pub(crate) fn ensure_run_root(root: &Path) -> Result<(), Fail> {
+    let mut ancestors = Vec::new();
+    let mut cur = Some(root);
+    for _ in 0..3 {
+        if let Some(p) = cur {
+            ancestors.push(p);
+            cur = p.parent();
+        }
+    }
+    ancestors.reverse();
+    for dir in ancestors {
+        fs::create_dir_all(dir).map_err(|e| (format!("verify root: {e}"), 1))?;
+        if let Some(why) = start::unsafe_dir(dir) {
+            return Err((format!("unsafe verify root: {why}"), 1));
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)]
 pub(crate) fn run_root(records: &[Record], run: &str) -> Result<PathBuf, Fail> {
     let state = state_root()?;
     let repo = repo_id(records);
@@ -2822,6 +3013,27 @@ pub(crate) fn sweep(root: &Path, all: bool) {
     }
 }
 
+/// Lock-safe `verify::sweep` (M0.md §4 K4 #3, CONTRACTS.md §6.1): before removing an
+/// abandoned verify/review directory whose owner is dead, kills & empties any associated
+/// `verify-*` / `provision-*` / `review-*` leaf under `run.lock` and confirms `populated 0`
+/// + `rmdir` first. Leaves the directory intact if leaf cleanup cannot be confirmed.
+pub(crate) fn sweep_scoped(common: &Path, run: &str, lock: &RunLock, root: &Path, all: bool) {
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let live =
+            owner_of(&path).is_some_and(|(pid, start)| af_sandbox::still_running(pid, start));
+        if all || !live {
+            let dir_name = entry.file_name().to_string_lossy().into_owned();
+            if crate::scope::sweep_abandoned_verify_leaves(common, run, &dir_name, lock) {
+                let _ = remove_tree(&path);
+            }
+        }
+    }
+}
+
 /// `abort`: remove every verify directory of the run (§14.1 v2.10.13).
 pub fn remove_run_dirs(records: &[Record], run: &str) {
     let Ok(state) = state_root() else {
@@ -2958,7 +3170,10 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         )
         .map(|o| String::from_utf8_lossy(&o).trim().to_owned())
         .map_err(|e| (format!("cannot read the tree of {sha}: {e}"), 1))?;
-    let state = state_root()?;
+    let state = match crate::scope::pinned_state_root_readonly(cx.common, cx.run) {
+        Some(pinned) => pinned,
+        None => state_root()?,
+    };
     let mut excluded = Excluded {
         roots: af_install::toolchain::registered_worktrees(cx.common),
     };
@@ -3018,12 +3233,34 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
             None => groups.push((key, vec![id.clone()])),
         }
     }
+    struct InterruptGuard;
+    impl Drop for InterruptGuard {
+        fn drop(&mut self) {
+            af_sandbox::interrupt_handlers(false);
+        }
+    }
+    af_sandbox::interrupt_handlers(true);
+    let _interrupt_guard = InterruptGuard;
+
+    let mut scope_ctx: Option<crate::scope::WorkScopeContext> = None;
     let mut used: Vec<&'static str> = Vec::new();
     for (_, group) in &groups {
-        // Under the lock: check pending abort.intent FIRST (before sweeping or reserving!),
-        // then sweep abandoned directories, re-check, pre-record.
-        let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
-        crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+        // Under the lock (5s gate timeout -> busy 3): check ended, compute read-only
+        // verify root path, enter control-<pid> leaf BEFORE creating any dirs (CONTRACTS.md §5.2),
+        // sweep abandoned dirs lock-safely, pre-record, then release lock.
+        let lock = cx
+            .dir
+            .lock_timeout(crate::scope::GATE_LOCK_TIMEOUT)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    (
+                        format!("busy: timed out waiting for run {} lock", cx.run),
+                        3,
+                    )
+                } else {
+                    (format!("run lock: {e}"), 1)
+                }
+            })?;
         let records = read_locked(cx.dir, cx.run)?;
         if ended(&records) {
             return Ok(Ran {
@@ -3047,11 +3284,15 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                 .unwrap_or_default()
         };
         let pins = pinned_stacks(&records);
-        let root = run_root(&records, cx.run)?;
+        let root = run_root_path(cx.common, &records, cx.run)?;
         // 2026-11-07 (Stage 3b): a job of the same `(sha, stack)` that a live
         // owner is running is not started again — two jobs on one Gradle home
         // and cache made start failures and a dead daemon into `fail`.
-        let busy = in_flight(&root, &records, sha, None);
+        let busy = if root.is_dir() {
+            in_flight(&root, &records, sha, None)
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let mut members: Vec<StackProfile> = Vec::new();
         for id in group
             .iter()
@@ -3073,7 +3314,16 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         if members.is_empty() {
             continue;
         }
-        sweep(&root, false);
+        if scope_ctx.is_none() {
+            scope_ctx = Some(crate::scope::enter_control_scope_locked(
+                cx.dir, cx.common, cx.run, &lock, true,
+            )?);
+        } else {
+            crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
+        }
+        if root.is_dir() {
+            sweep_scoped(cx.common, cx.run, &lock, &root, false);
+        }
         let n = members.len();
         let jobs = append_held(
             cx.dir,
@@ -3091,13 +3341,18 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
             &vec![None; n],
         )?;
         appended.extend(&jobs);
-        let base = root.join(jobs[0].to_string());
+        let job_seq = jobs[0];
+        let base = root.join(job_seq.to_string());
+        drop(lock);
+
+        // CONTRACTS.md §13: right after releasing `run.lock`, BEFORE creating verify/cache dirs!
+        crate::seams::fault("verify.unlocked")?;
+
+        // Outside the lock: create verify & cache dirs only AFTER control-<pid> join & verify.unlocked.
+        ensure_run_root(&root)?;
         let _ = remove_tree(&base);
         fs::create_dir_all(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
         own(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
-        drop(lock);
-
-        // Outside the lock: the verify itself.
         let cache = cx.common.join("agent-flow").join("cache").join(cx.run);
         fs::create_dir_all(&cache).map_err(|e| (format!("verify cache: {e}"), 1))?;
         let rerun_on_fail = records
@@ -3107,16 +3362,26 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                 _ => None,
             })
             .unwrap_or(0);
+        let active_scope = scope_ctx
+            .as_ref()
+            .expect("scope_ctx entered before verify pass");
         let mut pass_no = 0usize;
-        let mut pass = |only: &[&StackProfile]| {
+        let mut pass = |only: &[&StackProfile]| -> Result<(Vec<StackRun>, Vec<usize>), Fail> {
             let layout = Layout::new(base.join(format!("r{pass_no}")), cache.clone());
             let tag = pass_no.to_string();
             pass_no += 1;
+            let refused = std::cell::RefCell::new(None);
             let sb = Sandbox {
                 backend,
                 view: view.clone(),
                 layout: &layout,
                 protect: cx.protect.clone(),
+                dir: cx.dir,
+                common: cx.common,
+                run: cx.run,
+                scope_ctx: active_scope,
+                job_seq,
+                refused: &refused,
             };
             let out = verify_pass(&job_cx, &sb, only, &tag);
             let _ = remove_tree(&layout.base);
@@ -3128,7 +3393,13 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         let mut pending: Vec<usize> = (0..n).collect();
         while !pending.is_empty() {
             let only: Vec<&StackProfile> = pending.iter().map(|i| &members[*i]).collect();
-            let (runs, rest) = pass(&only);
+            let (runs, rest) = match pass(&only) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = remove_tree(&base);
+                    return Err(err);
+                }
+            };
             let ran = runs.len();
             for (k, run) in runs.into_iter().enumerate() {
                 series[pending[k]].push(run);
@@ -3145,15 +3416,39 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
             while runs.last().is_some_and(|r| r.result == "fail")
                 && runs.len() <= rerun_on_fail as usize
             {
-                let (mut again, _) = pass(&[&members[i]]);
+                let (mut again, _) = match pass(&[&members[i]]) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = remove_tree(&base);
+                        return Err(err);
+                    }
+                };
                 runs.push(again.remove(0));
             }
         }
         cleanup_failed |= remove_tree(&base).is_err();
+        if af_sandbox::interrupted() {
+            return Err((
+                "interrupted; verify stopped and nothing was recorded".into(),
+                130,
+            ));
+        }
 
         // Under the lock again: append each stack's result only if its job
         // still stands.
-        let lock = cx.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+        let lock = cx
+            .dir
+            .lock_timeout(crate::scope::GATE_LOCK_TIMEOUT)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    (
+                        format!("busy: timed out waiting for run {} lock", cx.run),
+                        3,
+                    )
+                } else {
+                    (format!("run lock: {e}"), 1)
+                }
+            })?;
         let records = read_locked(cx.dir, cx.run)?;
         if ended(&records) {
             continue;

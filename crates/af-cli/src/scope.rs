@@ -49,7 +49,7 @@ pub const RECEIPT_SCHEMA: u32 = 1;
 pub const INTENT_SCHEMA: u32 = 1;
 
 /// Gate `run.lock` acquisition deadline (CONTRACTS.md §5.1 step 1, §12).
-const GATE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const GATE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Gate step 4 wait for a live old supervisor to finish cleanup (CONTRACTS.md §5.1, §12).
 const LIVE_SUPERVISOR_WAIT: Duration = Duration::from_secs(2);
@@ -3206,6 +3206,797 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
         }
     }
     out
+}
+
+// --- K4: Control Leaf, Per-Child Leaf Execution & Abandoned Leaf Sweep (CONTRACTS.md §5.2, §6.1) ---
+
+/// Read `<run_dir>/scope.json`'s pinned `state_root` strictly read-only (zero cgroup ops).
+pub fn pinned_state_root_readonly(common: &Path, run: &str) -> Option<PathBuf> {
+    if seams::disabled("run_scope_pin") {
+        return None;
+    }
+    let run_dir = common.join("agent-flow").join("runs").join(run);
+    let sj = read_scope_json(&run_dir).ok()??;
+    sj.state_root
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mountinfo_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let val =
+                ((bytes[i + 1] - b'0') << 6) | ((bytes[i + 2] - b'0') << 3) | (bytes[i + 3] - b'0');
+            out.push(val);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(target_os = "linux")]
+fn current_cgroup_procs_path(root_path: &Path) -> Option<PathBuf> {
+    let proc_cg = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let rel = proc_cg
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .map(str::trim)?;
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let mut best_mount: Option<(usize, String, PathBuf)> = None;
+    for line in mountinfo.lines() {
+        let Some((left, right)) = line.split_once(" - ") else {
+            continue;
+        };
+        let mut rfields = right.split_whitespace();
+        if rfields.next() != Some("cgroup2") {
+            continue;
+        }
+        let lfields: Vec<&str> = left.split_whitespace().collect();
+        if lfields.len() < 5 {
+            continue;
+        }
+        let mnt_root = unescape_mountinfo_path(lfields[3]);
+        let mnt_point = PathBuf::from(unescape_mountinfo_path(lfields[4]));
+        if root_path.starts_with(&mnt_point) {
+            let depth = mnt_point.as_os_str().len();
+            if best_mount.as_ref().is_none_or(|(d, _, _)| depth > *d) {
+                best_mount = Some((depth, mnt_root, mnt_point));
+            }
+        }
+    }
+    if let Some((_, mnt_root, mnt_point)) = best_mount {
+        let suffix = if mnt_root == "/" {
+            rel.trim_start_matches('/')
+        } else if let Some(rest) = rel.strip_prefix(&mnt_root) {
+            rest.trim_start_matches('/')
+        } else {
+            return Some(root_path.join("cgroup.procs"));
+        };
+        let candidate = if suffix.is_empty() {
+            mnt_point.join("cgroup.procs")
+        } else {
+            mnt_point.join(suffix).join("cgroup.procs")
+        };
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    Some(root_path.join("cgroup.procs"))
+}
+
+#[cfg(target_os = "linux")]
+fn write_self_to_cgroup_procs(procs_path: &Path) -> io::Result<()> {
+    let fd = open(
+        procs_path,
+        OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io::Error::from)?;
+    let mut file = File::from(fd);
+    file.write_all(b"0")
+}
+
+/// RAII guard for an outside `af` process that joined `control-<pid>` (CONTRACTS.md §5.2).
+/// On drop (normal exit, refusal, or interrupt), migrates this process back out of
+/// `control-<pid>` to its original cgroup, removes the receipt, and removes `control-<pid>`.
+pub struct ControlLeafGuard {
+    common: PathBuf,
+    run: String,
+    leaf_name: String,
+    leaf: Option<Leaf>,
+    #[cfg(target_os = "linux")]
+    orig_cgroup_procs: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    root_cgroup_procs: PathBuf,
+    receipt_written: bool,
+}
+
+impl ControlLeafGuard {
+    pub fn leave_and_cleanup(&mut self) {
+        let Some(leaf) = self.leaf.take() else {
+            return;
+        };
+        #[cfg(target_os = "linux")]
+        {
+            let migrated = self
+                .orig_cgroup_procs
+                .as_deref()
+                .is_some_and(|p| write_self_to_cgroup_procs(p).is_ok());
+            if !migrated {
+                let _ = write_self_to_cgroup_procs(&self.root_cgroup_procs);
+            }
+        }
+        if self.receipt_written {
+            let _ = remove_receipt_checked(&self.common, &self.run, &self.leaf_name);
+            self.receipt_written = false;
+        }
+        // Best-effort rmdir once migrated out (brief retry for kernel populated-0 lag).
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            match leaf.remove() {
+                Ok(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl Drop for ControlLeafGuard {
+    fn drop(&mut self) {
+        self.leave_and_cleanup();
+    }
+}
+
+/// Scope execution context for `verify` and `review` (CONTRACTS.md §4.3(3), §5.2).
+pub enum WorkScopeContext {
+    /// Legacy run without `<run_dir>/scope.json`: preserve exact baseline behavior.
+    Unscoped,
+    /// Caller is inside a worker/task leaf: NEVER open or write cgroup files.
+    InWorkerLeaf,
+    /// Caller is outside a worker leaf on a Grade A scoped run.
+    OutsideScoped {
+        resolved: Box<ResolvedScope>,
+        in_control_leaf: bool,
+        _control_guard: Option<Box<ControlLeafGuard>>,
+    },
+}
+
+/// Enter `control-<pid>` under an already-held `run.lock` (CONTRACTS.md §5.2 item 1).
+///
+/// - `ScopeClass::WorkerLeaf`: NEVER touches cgroup files; rejects pending `abort.intent`
+///   without promoting.
+/// - Legacy unscoped run (no `<run_dir>/scope.json`): checks `abort.intent` and returns
+///   `WorkScopeContext::Unscoped`.
+/// - Outside scoped run:
+///   1. Checks `abort.intent` (promoting while still outside) & `desired == live`.
+///   2. Emits `control.checked`.
+///   3. Unless `AF_TEST_DISABLE=control_leaf` or already in a control leaf: creates & joins
+///      `control-<pid>`, then RE-CHECKS `abort.intent` + `desired == live` STILL under `run.lock`
+///      WITHOUT promoting or freezing (`§5.2`). On refusal, leaves & removes `control-<pid>` and
+///      returns exit `2 (run_not_live)`.
+///   4. Writes `control-<pid>.json` receipt atomically and emits `verify.joined` (when requested).
+pub fn enter_control_scope_locked(
+    dir: &RunDir,
+    common: &Path,
+    run: &str,
+    lock: &RunLock,
+    emit_verify_joined: bool,
+) -> Result<WorkScopeContext, (String, u8)> {
+    let cls = principal::classify_scope(Some(common), Some(run));
+    match cls {
+        principal::ScopeClass::Error => Err((
+            "scope_error: failed to inspect cgroup scope; refusing to proceed".to_owned(),
+            1,
+        )),
+        principal::ScopeClass::WorkerLeaf
+        | principal::ScopeClass::RoleScope
+        | principal::ScopeClass::StartScope => {
+            check_intent_under_lock(dir, common, run, lock)?;
+            Ok(WorkScopeContext::InWorkerLeaf)
+        }
+        principal::ScopeClass::Outside | principal::ScopeClass::ControlOrTaskLeaf => {
+            // Fast path for legacy unscoped runs (no `<run_dir>/scope.json`).
+            let run_dir = common.join("agent-flow").join("runs").join(run);
+            if !seams::disabled("run_scope_pin") {
+                match read_scope_json(&run_dir) {
+                    Ok(None) => {
+                        check_intent_under_lock(dir, common, run, lock)?;
+                        return Ok(WorkScopeContext::Unscoped);
+                    }
+                    Ok(Some(_)) => {}
+                    Err(e) => {
+                        return Err((format!("no_scope: invalid run scope.json: {e}"), 78));
+                    }
+                }
+            }
+
+            // Step 2 (pre-join): check abort.intent (promotes ONLY if still Outside!) & desired == live.
+            check_intent_under_lock(dir, common, run, lock)?;
+            let bytes = dir
+                .read_ledger()
+                .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+            let read = af_core::read(&bytes, run);
+            if read.error.is_some() {
+                return Err((
+                    "the ledger became unreadable under the run lock".to_owned(),
+                    1,
+                ));
+            }
+            if desired_state_checked(dir, &read)
+                .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?
+                != DesiredState::Live
+            {
+                return Err((format!("run_not_live: run {run} is not live"), 2));
+            }
+
+            let resolved = match resolve_run_scope(common, run) {
+                Ok(Some(r)) => r,
+                Ok(None) => return Ok(WorkScopeContext::Unscoped),
+                Err(InitError::NoScope(msg)) => return Err((format!("no_scope: {msg}"), 78)),
+                Err(InitError::Io(e)) => return Err((format!("scope error: {e}"), 1)),
+            };
+
+            // Fault point right after lock check, BEFORE joining `control-<pid>` (CONTRACTS.md §13).
+            seams::fault("control.checked")?;
+
+            if matches!(cls, principal::ScopeClass::ControlOrTaskLeaf) {
+                return Ok(WorkScopeContext::OutsideScoped {
+                    resolved: Box::new(resolved),
+                    in_control_leaf: true,
+                    _control_guard: None,
+                });
+            }
+
+            if seams::disabled("control_leaf") {
+                return Ok(WorkScopeContext::OutsideScoped {
+                    resolved: Box::new(resolved),
+                    in_control_leaf: false,
+                    _control_guard: None,
+                });
+            }
+
+            #[cfg(target_os = "linux")]
+            let orig_cgroup_procs = current_cgroup_procs_path(resolved.root.path());
+            #[cfg(target_os = "linux")]
+            let root_cgroup_procs = resolved.root.path().join("cgroup.procs");
+
+            let my_pid = std::process::id();
+            let my_start = start_time_of(my_pid).unwrap_or(0);
+            let leaf_name = format!("control-{my_pid}");
+            let sc = resolved.root.scope(run).map_err(|e| {
+                (
+                    format!("run_not_live: cannot open scope for control leaf: {e}"),
+                    2,
+                )
+            })?;
+            let leaf = sc.leaf(&leaf_name).map_err(|e| {
+                (
+                    format!("run_not_live: cannot create control leaf {leaf_name}: {e}"),
+                    2,
+                )
+            })?;
+            if let Err(e) = leaf.join_self() {
+                let _ = leaf.remove();
+                return Err((
+                    format!("run_not_live: failed to join control leaf {leaf_name}: {e}"),
+                    2,
+                ));
+            }
+
+            let mut guard = ControlLeafGuard {
+                common: common.to_path_buf(),
+                run: run.to_owned(),
+                leaf_name: leaf_name.clone(),
+                leaf: Some(leaf),
+                #[cfg(target_os = "linux")]
+                orig_cgroup_procs,
+                #[cfg(target_os = "linux")]
+                root_cgroup_procs,
+                receipt_written: false,
+            };
+
+            // CONTRACTS.md §5.2 item 1: post-join re-check STILL holding `run.lock`,
+            // NEVER promoting `run.aborted{via: promotion}` and NEVER freezing the scope!
+            let has_intent = dir
+                .has_checked("abort.intent")
+                .map_err(|e| (format!("cannot stat abort.intent: {e}"), 1))?;
+            let has_marker = dir
+                .has_checked("aborted.json")
+                .map_err(|e| (format!("cannot stat aborted.json: {e}"), 1))?;
+            let post_live = if has_intent || has_marker {
+                false
+            } else {
+                let post_bytes = dir
+                    .read_ledger()
+                    .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
+                let post_read = af_core::read(&post_bytes, run);
+                if post_read.error.is_some() {
+                    false
+                } else {
+                    desired_state_checked(dir, &post_read)
+                        .map_err(|e| (format!("cannot inspect desired state: {e}"), 1))?
+                        == DesiredState::Live
+                }
+            };
+            if !post_live {
+                guard.leave_and_cleanup();
+                return Err((
+                    format!("run_not_live: run {run} is no longer live after joining control leaf"),
+                    2,
+                ));
+            }
+
+            let my_stamp = ProcessStamp {
+                pid: my_pid,
+                start_time: my_start,
+            };
+            let receipt = LeafReceipt {
+                schema: RECEIPT_SCHEMA,
+                state: "admitted".to_owned(),
+                run: run.to_owned(),
+                leaf: leaf_name,
+                role: "control".to_owned(),
+                task: String::new(),
+                attempt: 0,
+                supervisor: my_stamp,
+                boot_id: current_boot_id(),
+                created: now_unix_secs(),
+                child: Some(my_stamp),
+                argv0: Some("af".to_owned()),
+            };
+            if let Err(e) = write_receipt(common, run, &receipt) {
+                guard.leave_and_cleanup();
+                return Err((format!("cannot write control leaf receipt: {e}"), 1));
+            }
+            guard.receipt_written = true;
+
+            if emit_verify_joined {
+                seams::fault("verify.joined")?;
+            }
+
+            Ok(WorkScopeContext::OutsideScoped {
+                resolved: Box::new(resolved),
+                in_control_leaf: true,
+                _control_guard: Some(Box::new(guard)),
+            })
+        }
+    }
+}
+
+/// Result of running a verify/provision/review child inside a Grade A per-invocation leaf.
+pub enum LeafExecResult {
+    Ran(af_sandbox::Outcome),
+    ExecErr(af_sandbox::ExecError),
+    Refused(String, u8),
+}
+
+/// Run a sandboxed verify/provision/review child inside its own Grade A leaf
+/// (`verify-<seq>`, `provision-<seq>`, `review-<seq>-<n>`) following CONTRACTS.md §5.2 item 2
+/// (§5.1 steps 1–2–5–6–7, `StdioMode::Pipe`, `LeafPostCleanup::Verified`, lock released in
+/// `after_admit_byte`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_in_run_leaf(
+    dir: &RunDir,
+    common: &Path,
+    run: &str,
+    resolved: &ResolvedScope,
+    in_control_leaf: bool,
+    leaf_name: &str,
+    role: &str,
+    backend: af_sandbox::Backend,
+    profile: &af_sandbox::Profile,
+    protected_parents: &[PathBuf],
+    argv: &[std::ffi::OsString],
+    limits: Limits,
+    on_start: &mut (dyn FnMut(u32, Option<u64>) + Send),
+) -> LeafExecResult {
+    // Step 1: acquire run.lock (5s timeout -> busy 3).
+    let lock = match dir.lock_timeout(GATE_LOCK_TIMEOUT) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            return LeafExecResult::Refused(
+                format!("busy: timed out waiting for run {run} lock"),
+                3,
+            );
+        }
+        Err(e) => {
+            return LeafExecResult::Refused(format!("run lock: {e}"), 1);
+        }
+    };
+
+    let skip_gate_recheck = seams::disabled("gate_recheck") || seams::disabled("spawn_gate");
+
+    // Step 2: check abort.intent & desired == live under run.lock.
+    if !skip_gate_recheck {
+        let has_intent = match dir.has_checked("abort.intent") {
+            Ok(v) => v,
+            Err(e) => return LeafExecResult::Refused(format!("cannot stat abort.intent: {e}"), 1),
+        };
+        let has_marker = match dir.has_checked("aborted.json") {
+            Ok(v) => v,
+            Err(e) => return LeafExecResult::Refused(format!("cannot stat aborted.json: {e}"), 1),
+        };
+        if has_intent && !has_marker {
+            if !in_control_leaf
+                && !principal::is_in_scope(Some(common), Some(run))
+                && let Err((msg, code)) = check_intent_under_lock(dir, common, run, &lock)
+            {
+                return LeafExecResult::Refused(msg, code);
+            }
+            return LeafExecResult::Refused(
+                format!("run_not_live: run {run} has pending abort intent"),
+                2,
+            );
+        }
+        if has_marker {
+            return LeafExecResult::Refused(format!("run_not_live: run {run} is aborted"), 2);
+        }
+        let bytes = match dir.read_ledger() {
+            Ok(b) => b,
+            Err(e) => return LeafExecResult::Refused(format!("cannot read ledger: {e}"), 1),
+        };
+        let read = af_core::read(&bytes, run);
+        if read.error.is_some() {
+            return LeafExecResult::Refused(
+                "the ledger became unreadable under the run lock".to_owned(),
+                1,
+            );
+        }
+        match desired_state_checked(dir, &read) {
+            Ok(DesiredState::Live) => {}
+            Ok(_) => {
+                return LeafExecResult::Refused(format!("run_not_live: run {run} is not live"), 2);
+            }
+            Err(e) => {
+                return LeafExecResult::Refused(format!("cannot inspect desired state: {e}"), 1);
+            }
+        }
+    }
+
+    // Step 5: open/create leaf, clean any dead stale leaf with the same name, write preparing receipt.
+    let sc = match resolved.root.scope(run) {
+        Ok(sc) => sc,
+        Err(e) => return LeafExecResult::Refused(format!("scope error: {e}"), 1),
+    };
+    let leaf = match sc.leaf(leaf_name) {
+        Ok(l) => l,
+        Err(e) => return LeafExecResult::Refused(format!("create leaf {leaf_name}: {e}"), 1),
+    };
+    if leaf.populated().unwrap_or(false) {
+        let live_other = matches!(
+            read_receipt_checked(common, run, leaf_name),
+            Ok(Some(r)) if receipt_supervisor_alive(&r)
+        );
+        if live_other {
+            return LeafExecResult::Refused(
+                format!("already_running: leaf {leaf_name} has a live supervisor"),
+                2,
+            );
+        }
+        let _ = kill_leaf(&leaf, common, run, Instant::now() + KILL_TIMEOUT);
+    }
+
+    let my_pid = std::process::id();
+    let my_start = start_time_of(my_pid).unwrap_or(0);
+    let my_stamp = ProcessStamp {
+        pid: my_pid,
+        start_time: my_start,
+    };
+    let boot_id = current_boot_id();
+    let created = now_unix_secs();
+    let preparing = LeafReceipt {
+        schema: RECEIPT_SCHEMA,
+        state: "preparing".to_owned(),
+        run: run.to_owned(),
+        leaf: leaf_name.to_owned(),
+        role: role.to_owned(),
+        task: String::new(),
+        attempt: 0,
+        supervisor: my_stamp,
+        boot_id: boot_id.clone(),
+        created,
+        child: None,
+        argv0: None,
+    };
+    if let Err(e) = write_receipt(common, run, &preparing) {
+        let _ = leaf.remove();
+        return LeafExecResult::Refused(format!("write leaf receipt: {e}"), 1);
+    }
+
+    let lock_slot: Mutex<Option<RunLock>> = Mutex::new(Some(lock));
+    let refused_slot: Mutex<Option<(String, u8)>> = Mutex::new(None);
+    let argv0_safe = argv.first().and_then(|a| safe_argv0(&a.to_string_lossy()));
+
+    let mut admit = |id: ProcessIdentity| -> io::Result<()> {
+        // Step 6: re-check abort.intent & desired == live STILL under run.lock before admit byte.
+        if !skip_gate_recheck {
+            let has_intent = dir.has_checked("abort.intent")?;
+            let has_marker = dir.has_checked("aborted.json")?;
+            let still_live = if has_intent || has_marker {
+                false
+            } else {
+                let bytes = dir.read_ledger()?;
+                let read = af_core::read(&bytes, run);
+                read.error.is_none() && desired_state_checked(dir, &read)? == DesiredState::Live
+            };
+            if !still_live {
+                *refused_slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
+                    format!("run_not_live: run {run} became non-live before admitting {leaf_name}"),
+                    2,
+                ));
+                return Err(io::Error::other("run_not_live"));
+            }
+        }
+
+        let admitted = LeafReceipt {
+            schema: RECEIPT_SCHEMA,
+            state: "admitted".to_owned(),
+            run: run.to_owned(),
+            leaf: leaf_name.to_owned(),
+            role: role.to_owned(),
+            task: String::new(),
+            attempt: 0,
+            supervisor: my_stamp,
+            boot_id: boot_id.clone(),
+            created,
+            child: Some(ProcessStamp {
+                pid: id.pid,
+                start_time: id.start_time,
+            }),
+            argv0: argv0_safe.clone(),
+        };
+        write_receipt(common, run, &admitted)?;
+        on_start(id.pid, Some(id.start_time));
+        if let Err((msg, code)) = seams::fault("verify.leaf_admitted") {
+            *refused_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((msg.clone(), code));
+            return Err(io::Error::other(msg));
+        }
+        Ok(())
+    };
+
+    let mut after_admit_byte = || {
+        // Step 7: release run.lock strictly AFTER admit byte `1` is transmitted.
+        let _ = lock_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+    };
+
+    let mut post_cleanup =
+        |cleanup_leaf: &Leaf, _reason: PostCleanupReason| -> io::Result<LeafCleanupStatus> {
+            let has_intent = dir.has_checked("abort.intent").unwrap_or(false);
+            if has_intent {
+                let emptied = kill_leaf(cleanup_leaf, common, run, Instant::now() + KILL_TIMEOUT)?;
+                let removed = if emptied {
+                    cleanup_leaf.remove().is_ok()
+                } else {
+                    false
+                };
+                if removed {
+                    let _ = remove_receipt_checked(common, run, cleanup_leaf.name());
+                }
+                return Ok(LeafCleanupStatus { emptied, removed });
+            }
+
+            let Ok(_cleanup_lock) = dir.lock_timeout(CLEANUP_LOCK_TIMEOUT) else {
+                return Ok(LeafCleanupStatus {
+                    emptied: false,
+                    removed: false,
+                });
+            };
+            if !seams::disabled("sup_identity") {
+                let owned_by_me = matches!(
+                    read_receipt_checked(common, run, cleanup_leaf.name()),
+                    Ok(Some(r)) if r.supervisor == my_stamp && r.boot_id == boot_id
+                );
+                if !owned_by_me {
+                    return Ok(LeafCleanupStatus {
+                        emptied: false,
+                        removed: false,
+                    });
+                }
+            }
+            let emptied = kill_leaf(cleanup_leaf, common, run, Instant::now() + KILL_TIMEOUT)?;
+            let removed = if emptied {
+                match cleanup_leaf.remove() {
+                    Ok(_) => true,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if removed {
+                let _ = remove_receipt_checked(common, run, cleanup_leaf.name());
+            }
+            Ok(LeafCleanupStatus { emptied, removed })
+        };
+
+    // Note: `confine: false` because `verify_profile` / `reviewer_profile` already applies
+    // strict allow-list Landlock confinement in `prepared.confine_in_child()`, which forbids
+    // writing to `/sys/fs/cgroup`.
+    let leaf_opts = LeafAdmission::new(&leaf, StdioMode::Pipe, false, JOIN_CONFIRM_TIMEOUT)
+        .with_post_cleanup(&mut post_cleanup)
+        .with_after_admit_byte(&mut after_admit_byte);
+
+    let res = af_sandbox::execute_admitted_in_leaf(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        leaf_opts,
+        &mut admit,
+    );
+
+    // If admission failed before Step 7 released `run.lock`, drop lock & clean preparing receipt.
+    let pre_admit_failed = lock_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .is_some();
+    if pre_admit_failed {
+        let _ = remove_receipt_checked(common, run, leaf_name);
+        let _ = leaf.remove();
+    }
+
+    if let Some((msg, code)) = refused_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+    {
+        return LeafExecResult::Refused(msg, code);
+    }
+
+    match res {
+        Ok(outcome) => LeafExecResult::Ran(outcome),
+        Err(err) => LeafExecResult::ExecErr(err),
+    }
+}
+
+fn leaf_matches_verify_dir(leaf_name: &str, dir_name: &str) -> bool {
+    if !dir_name.is_empty() && dir_name.bytes().all(|b| b.is_ascii_digit()) {
+        let v_exact = format!("verify-{dir_name}");
+        let v_pref = format!("verify-{dir_name}-");
+        let p_exact = format!("provision-{dir_name}");
+        let p_pref = format!("provision-{dir_name}-");
+        leaf_name == v_exact
+            || leaf_name.starts_with(&v_pref)
+            || leaf_name == p_exact
+            || leaf_name.starts_with(&p_pref)
+    } else if dir_name.starts_with("review-") {
+        let r_pref = format!("{dir_name}-");
+        leaf_name == dir_name || leaf_name.starts_with(&r_pref)
+    } else {
+        false
+    }
+}
+
+/// Lock-safe leaf cleanup before `verify::sweep` deletes an abandoned verify/review directory
+/// (M0.md §4 K4 #3, CONTRACTS.md §6.1).
+///
+/// Returns `true` ONLY when every associated leaf for `dir_name` is confirmed empty and removed
+/// (or when unscoped / inside a worker leaf where cgroup files must not be touched).
+pub fn sweep_abandoned_verify_leaves(
+    common: &Path,
+    run: &str,
+    dir_name: &str,
+    _lock: &RunLock,
+) -> bool {
+    // CONTRACTS.md §4.3 / §5.3: inside a worker leaf, NEVER touch cgroup files.
+    if matches!(
+        principal::classify_scope(Some(common), Some(run)),
+        principal::ScopeClass::WorkerLeaf
+    ) {
+        return true;
+    }
+    let scope = match lookup_run_scope(common, run) {
+        RunScopeLookup::Active { scope, .. } => scope,
+        RunScopeLookup::Unscoped | RunScopeLookup::NoActiveScope { .. } => return true,
+        RunScopeLookup::Error(_) => return false,
+    };
+    let Ok(leaves) = scope.leaves() else {
+        return false;
+    };
+    let mut all_clear = true;
+    for leaf in leaves {
+        let name = leaf.name().to_owned();
+        if !leaf_matches_verify_dir(&name, dir_name) {
+            continue;
+        }
+        // Re-check receipt under `run.lock`: never kill a leaf owned by a live supervisor.
+        if let Ok(Some(receipt)) = read_receipt_checked(common, run, &name)
+            && receipt_supervisor_alive(&receipt)
+        {
+            all_clear = false;
+            continue;
+        }
+        let emptied =
+            kill_leaf(&leaf, common, run, Instant::now() + KILL_TIMEOUT).unwrap_or_default();
+        if !emptied {
+            all_clear = false;
+            continue;
+        }
+        let removed = match leaf.remove() {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if removed {
+            let _ = remove_receipt_checked(common, run, &name);
+        } else {
+            all_clear = false;
+        }
+    }
+    all_clear
+}
+
+/// Lock-safe cleanup of abandoned `review-*` leaves before a new review job launches
+/// (M0.md §4 K4, CONTRACTS.md §6.1). Returns `true` if every abandoned `review-*` leaf
+/// is confirmed empty and removed (or when unscoped / inside a worker leaf).
+pub fn sweep_abandoned_review_leaves(common: &Path, run: &str, _lock: &RunLock) -> bool {
+    if matches!(
+        principal::classify_scope(Some(common), Some(run)),
+        principal::ScopeClass::WorkerLeaf
+    ) {
+        return true;
+    }
+    let scope = match lookup_run_scope(common, run) {
+        RunScopeLookup::Active { scope, .. } => scope,
+        RunScopeLookup::Unscoped | RunScopeLookup::NoActiveScope { .. } => return true,
+        RunScopeLookup::Error(_) => return false,
+    };
+    let Ok(leaves) = scope.leaves() else {
+        return false;
+    };
+    let mut all_clear = true;
+    for leaf in leaves {
+        let name = leaf.name().to_owned();
+        if !name.starts_with("review-") {
+            continue;
+        }
+        if let Ok(Some(receipt)) = read_receipt_checked(common, run, &name)
+            && receipt_supervisor_alive(&receipt)
+        {
+            all_clear = false;
+            continue;
+        }
+        let emptied =
+            kill_leaf(&leaf, common, run, Instant::now() + KILL_TIMEOUT).unwrap_or_default();
+        if !emptied {
+            all_clear = false;
+            continue;
+        }
+        let removed = match leaf.remove() {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if removed {
+            let _ = remove_receipt_checked(common, run, &name);
+        } else {
+            all_clear = false;
+        }
+    }
+    all_clear
 }
 
 #[cfg(test)]
