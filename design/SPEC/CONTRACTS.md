@@ -1,4 +1,4 @@
-# 계약 (CONTRACTS) — 6판
+# 계약 (CONTRACTS) — 6.1판
 
 이 파일이 인터페이스의 유일한 정의다. `M<n>.md`와 `DESIGN.md`는 여기의 이름을 쓰기만 한다. 서로 다르면 이 파일이 맞다.
 
@@ -9,20 +9,44 @@
 
 ---
 
+## 0. 고장 모델 — 무엇을 견디고, 무엇에 기대고, 그 밖에서는 무엇을 약속하는가
+
+"중단은 막히지 않는다"는 이 절의 뜻으로만 쓴다. 뒤의 모든 절차와 시험은 이 절에서 나온다. 모델(`../model/abort_model.py`)의 공정성 가정 F1–F5와 같은 내용이다.
+
+**견디는 고장**(이 안에서 일어난 결함은 설계의 결함이다)
+
+| 고장 | 견디는 범위 |
+|---|---|
+| 프로세스의 죽음(SIGKILL, OOM, 전원) | af의 어떤 프로세스든(중단 명령, 감시자, 감독자, 진행 동사, starter), 워커와 그 후손이든. **몇 개든, 동시에든, 어느 단계에서든.** 안전(§M0의 I1–I10)은 무조건 성립한다. 수렴은 아래 진행 가정 아래에서 성립한다 |
+| 멈춤(SIGSTOP, 응답 없음) | lock이나 commit gate를 쥔 af가 멈춘 경우. 커널 증거로 확인해 끝낸다(§6.5). 등급 A는 그 증거(`/proc/locks`)를 읽을 수 있어야 한다(§4.1) |
+| 저장 장치 | 표지를 공개하지 못하면 취소는 **접수되지 않은 것**이다(종료 코드 1 또는 3, 바뀐 것 없음). 표지 뒤의 원장 쓰기 실패는 프로세스 0을 막지 못하고, 기록은 공간이 생긴 뒤 다음 조정이 한다. 손상된 원장은 끝 표지로 끝낸다. 읽을 수 없는 원장은 `pending`으로 남고 보인다 |
+| 시계 | 안전은 시각을 쓰지 않는다. 기한은 단조 시계다. lock 보유 나이는 `CLOCK_BOOTTIME`으로 잰다. 벽시계가 뛰어도 결과가 같다 |
+| 재부팅 | 범위가 사라진 것은 "비었다"다. 영수증과 요청 파일은 `boot_id`로 낡은 것을 가린다 |
+
+**환경의 가정**(등급 A). cgroup v2의 `cgroup.kill`·`cgroup.freeze`·`cgroup.events`, Landlock, 읽을 수 있는 `/proc/locks`, `rename`과 `link`가 원자적이고 `flock`이 되는 로컬 파일시스템, 그 run을 다루는 프로세스가 모두 같은 uid.
+
+**진행 가정**(수렴과 활성은 이것에 기댄다). 고장은 언젠가 멈춘다. 그 뒤, 정리가 남은 저장소에서 **af 호출이 한 번 온다**: lock을 잡는 아무 동사, OS 타이머, 데스크톱의 주기 호출 가운데 무엇이든. 그 한 번이면 충분하다(스스로 끝내지 못하면 감시자에게 넘긴다, §6.6).
+
+**그 밖**(견디지 않는 것). 이어받을 주체가 모두 죽었고 진행 가정도 성립하지 않는 경우. 다른 uid의 프로세스가 lock을 쥔 경우. 파일시스템이나 커널의 결함, 네트워크 파일시스템. 일부러 범위를 벗어나려는 워커(§5.4의 한계). 등급 C·D에서의 "프로세스 0"(§21).
+
+**그 밖에서의 약속.** 수렴하지 않은 상태는 **반드시 보인다**: `af status --board`의 `cleanup.pending`·`cleanup.recovery`와 `requests[].cleanup`, `af doctor`의 "정리 대기" 목록. 그리고 가정이 회복된 뒤 사람이 **`af reconcile --all` 한 번**을 부르면 끝난다. 이 둘이 수락 기준이고 시험이 있다(`M0.md` X28 (c), M0-9).
+
+---
+
 ## 1. 경로와 이름
 
 | 이름 | 뜻 |
 |---|---|
 | `<common>` | 대상 저장소의 git common 디렉터리 |
 | `<state>` | af의 상태 뿌리(`af:af-install/src/state_root.rs:63-82`의 순서) |
-| run 디렉터리 | `<common>/agent-flow/runs/<run>/`. 안에 `ledger.jsonl`, run lock 파일(지금 코드의 것), `ledger.lock.owner`(§6.5), `commit.gate`(§2.3), `abort.intent`(§2.3), `aborted.json`(기존의 끝 표지), `guard.pid` |
+| run 디렉터리 | `<common>/agent-flow/runs/<run>/`. 안에 `ledger.jsonl`, run lock 파일(지금 코드의 것), `ledger.lock.owner`(§6.5), `commit.gate`(§2.3), `abort.intent`(§2.3), `aborted.json`(기존의 끝 표지), **`scope.json`(§4.2. 그 run의 범위 위치)**, `scope/<잎>.json`(영수증, §4.4), `guard.pid`, `timer.unit`(§6.6) |
 | 저장소 제어 원장 | `<common>/agent-flow/control.jsonl`. lock은 `control.lock`, 보유자 기록은 `control.lock.owner` |
 | 전체 제어 원장 (M1) | `<state>/control.jsonl` |
 | 워크트리 | 원장의 `ws.allocated`에 등록된 통합 워크트리(보통 `int-<run>`. 기존 것을 다시 쓸 수 있다, `af:af-cli/src/start.rs:3416`). 그 git 디렉터리는 `git -C <워크트리> rev-parse --absolute-git-dir`로 얻는다 |
-| 범위 설정 | `<state>/scope.json`(§4.2). cgroup 뿌리를 고정한다 |
+| 범위 설정 | 틀은 `<state>/scope.json`(`af scope init`이 만든다). **권위 있는 것은 run마다의 `<run 디렉터리>/scope.json`**이다(§4.2) |
 | 범위 | cgroup `<뿌리>/run-<run>/` |
 | 잎 | 범위 아래의 cgroup. `worker-<attempt>`, `verify-<seq>`, `provision-<seq>`, `review-<seq>-<n>` |
-| 영수증 | `<state>/scopes/run-<run>/<잎>.json`(§4.4) |
+| 영수증 | `<run 디렉터리>/scope/<잎>.json`(§4.4). 상태 뿌리가 아니라 run 디렉터리에 둔다 |
 | `afx` | `af`를 가리키는 심볼릭 링크. `argv[0]`으로 동작이 달라지지 않는다 |
 | origin | run과 시작 요청의 꼬리표. `^[a-z]+:[A-Za-z0-9_-]{1,64}$`. 카드는 `card:<id>` |
 
@@ -65,11 +89,14 @@
 ### 2.3 취소 의사 표지와 commit gate
 
 - **표지.** 파일 `<run 디렉터리>/abort.intent`. 내용은 한 줄 JSON `{"schema":1,"run":"<run>","cause":"user","by":"<호출자 요약>"}`.
-- **공개.** 같은 디렉터리에 임시 파일(`abort.intent.<pid>.tmp`)을 쓰고 `fsync`한 뒤 `link()`로 `abort.intent`라는 이름을 붙인다. `EEXIST`는 성공이다. 임시 파일은 지운다. 디렉터리를 `fsync`한다. 그래서 **빈 표지나 반쯤 쓴 표지는 생기지 않는다.** 읽을 때 해석에 실패하면 `cause: "user"`로 본다.
+- **공개.** 같은 디렉터리에 임시 파일(`abort.intent.<pid>.<시작 시각>.tmp`)을 쓰고 `fsync`한 뒤 `link()`로 `abort.intent`라는 이름을 붙인다. `EEXIST`는 성공이다. 임시 파일은 지운다. 디렉터리를 `fsync`한다. **빈 표지나 반쯤 쓴 표지는 생기지 않는다.** `link()`와 임시 파일 삭제 사이에 죽으면 임시 파일이 남는다. 이름의 pid와 시작 시각의 프로세스가 살아 있지 않은 임시 파일은 조정이 지운다(§6.2의 8).
 - **commit gate.** 파일 `<run 디렉터리>/commit.gate`의 flock이다. 두 곳만 잡는다.
-  - 원장에 덧붙이는 쪽: `[표지가 있는지 확인 → rename]`의 두 시스템 호출 동안만. 표지가 있고 쓰려는 것이 `run.aborted`가 아니면 rename하지 않는다(§6.5).
-  - 표지를 공개하는 쪽: `link()` 동안만. 1초 안에 못 잡으면 §6.5의 방법으로 보유자를 끝내고 잡는다. 보유자를 확인할 수 없는 환경(등급 C·D)에서는 잡지 않고 `link()`한다.
-- **승자 규칙.** 원장의 순서가 정한다. `run.done`의 rename이 표지의 `link()`보다 먼저면 완료다. 표지가 먼저면 그 뒤로는 `run.aborted` 말고 어떤 레코드도 커밋되지 않는다. 등급 C·D에서 commit gate를 못 잡은 경우에만 "표지 뒤의 `run.done`"이 생길 수 있고, 그때도 원장이 이긴다(완료).
+  - 원장에 덧붙이는 쪽: `[표지가 있는지 확인 → rename]` 동안만. 표지가 있고 쓰려는 것이 `run.aborted`가 아니면 rename하지 않는다(§6.5).
+  - 표지를 공개하는 쪽: `link()` 동안만. 1초 안에 못 잡으면 §6.5의 방법으로 보유자를 끝내고 다시 1초.
+- **gate를 끝내 못 잡았을 때.**
+  - **등급 A: 표지를 공개하지 않는다.** 종료 코드 3이고 바뀐 것은 없다(취소는 접수되지 않았다. 다시 부른다). 등급 A에서는 보유자를 커널 증거로 끝낼 수 있으므로(§4.1) 이 경우는 고장 모델의 밖(다른 uid의 보유자)에서만 생긴다.
+  - 등급 C·D: gate 없이 `link()`한다. 이때만 "표지 뒤의 `run.done`"이 생길 수 있고, 원장이 이긴다(완료).
+- **승자 규칙.** 원장의 순서가 정한다. `run.done`의 rename이 표지의 `link()`보다 먼저면 완료다. 표지가 먼저면 그 뒤로는 `run.aborted` 말고 어떤 레코드도 커밋되지 않는다.
 - 표지는 지우지 않는다.
 
 ### 2.4 run의 바라는 상태 (계산)
@@ -137,7 +164,7 @@ af start … [--request-id <uuid>] [--origin <origin>] [--title <글>] [--provid
 | 3 | 그 요청의 `start.requested`가 있으면 거기 적힌 `run`을 쓴다. 그 run의 genesis가 있으면 lock을 놓고 그 run을 돌려준다(0) |
 | 4 | 같은 origin의 가장 최근 `start.requested`가 다른 요청이고 run도 묘비도 없으면 2(`conflict_state`) |
 | 5 | `start.requested`가 없으면 run id를 만들어 적는다. lock을 놓는다. 표준 출력에 `{"requested":"<request_id>","origin":"<origin>","run":"<run>"}` 한 줄을 내고 flush한다 |
-| 6 | 생성 lock(`worktree-create.lock`, `start.rs:4105`. **기한 60초**, 보유자 기록 `<파일>.owner`)을 잡는다. 그 run의 시작 journal이 이미 있으면: 보유자 기록의 starter가 살아 있으면 3(`busy`), 죽었으면 journal을 되돌리고 계속한다. 지금 코드대로 워크트리와 journal을 만든다 |
+| 6 | 생성 lock(`worktree-create.lock`, `start.rs:4105`. **기한 60초**, 보유자 기록 `<파일>.owner`)을 잡는다. **잡자마자, 워크트리에 손대기 전에** 제어 원장을 읽어 2번(묘비, 보류)과 3번(그 run의 genesis)을 다시 본다: 묘비나 보류면 2, genesis가 있으면 그 run을 돌려준다(0). 그 run의 시작 journal이 이미 있으면: 보유자 기록의 starter가 살아 있으면 3(`busy`), 죽었으면 journal을 되돌리고(`af:af-cli/src/journal.rs:702`의 함수. 생성 lock을 쥔 채 부른다. 기존 호출자는 `lifecycle.rs:2689`) 계속한다. 그 뒤 지금 코드대로 워크트리와 journal을 만든다 |
 | 7 | genesis 직전에 제어 원장 lock을 다시 잡고 **2번과 3번을 다시** 본다. 묘비나 보류면 journal을 되돌리고 2. 그 run의 genesis가 이미 있으면 그것을 돌려준다. 아니면 그 lock을 쥔 채 `run.created{origin, request_id}`를 포함한 genesis를 쓰고 놓는다 |
 | 8 | 지금의 결과 줄을 낸다 |
 
@@ -185,7 +212,8 @@ af status --board [--run <run>]
               "lock": { "held": false },               // { "held": true, "pid": 1, "verb": "continue", "age_s": 3 }
               "card_state": "WORKING" } ],             // §8
   "requests": [ { "request_id": "…", "origin": "card:x", "run": "…", "title": "…", "provider": "claude",
-                  "state": "queued" } ],               // genesis 가 없는 요청만. queued | cancelled
+                  "state": "queued",
+                  "cleanup": { "pending": [], "recovery": [] } } ],   // genesis 가 없는 요청만. state: queued | cancelled. 묘비가 있는데 journal 이 남았으면 pending 에 start_journal
   "prs": [ { "run": "…", "sha": "…", "url": "…", "merged": false } ],
   "scope": { "grade": "A", "root": "…" },
   "self": { "exe": "…", "sha256": "…", "version": "…" } }   // relay 뒤 실제로 이 명령을 처리한 실행 파일
@@ -209,7 +237,7 @@ af publish --run <run> [--base <브랜치>] [--draft]
 
 ### 3.10 `af doctor` (넓힌다)
 
-출력에 더한다: `scope: {grade, root, can_freeze, can_kill, lock_evidence, containment: "landlock" | "none"}`, `recovery: {timer: true|false}`(§6.6), `self: {exe, sha256, version}`, 그리고 보증 밖인 것의 목록(`limits`: managed task, 브로커 실행, 후속 호출 없음).
+출력에 더한다: **`pending_cleanup: [{run 또는 request_id, pending, recovery}]`**(이 저장소에서 정리가 남은 것 전부. §0의 "보인다"), `scope: {grade, root, can_freeze, can_kill, lock_evidence, containment: "landlock" | "none"}`, `recovery: {timer: true|false}`(§6.6), `self: {exe, sha256, version}`, 그리고 보증 밖인 것의 목록(`limits`: managed task, 브로커 실행, 후속 호출 없음).
 
 ---
 
@@ -219,19 +247,19 @@ af publish --run <run> [--base <브랜치>] [--draft]
 
 | 등급 | 조건 | 끝내기 | "프로세스 0"의 근거 | lock 보유자 확인 | 단위 |
 |---|---|---|---|---|---|
-| A | `scope.json`의 뿌리가 쓸 수 있는 cgroup v2이고 `cgroup.kill`·`cgroup.freeze`가 있다. 호출자가 root든 위임받은 사용자든 같다 | `cgroup.kill` | 커널(`cgroup.procs`) | `/proc/locks` | M0 |
-| C | cgroup을 쓸 수 없는 Linux | 프로세스 그룹 신호, cwd 검색 | 보장하지 않는다 | `/proc/locks` | M4 |
+| A | 범위의 뿌리가 쓸 수 있는 cgroup v2이고 `cgroup.kill`·`cgroup.freeze`·`cgroup.events`가 있다. **`/proc/locks`를 읽을 수 있다.** Landlock을 쓸 수 있다. 호출자가 root든 위임받은 사용자든 같다 | `cgroup.kill` | 커널(`cgroup.events`의 `populated 0`) | `/proc/locks` | M0 |
+| C | 위 가운데 하나라도 없다(Linux) | 프로세스 그룹 신호, cwd 검색 | 보장하지 않는다 | `/proc/locks`(있으면) | M4 |
 | D | macOS | 프로세스 그룹 신호, cwd 검색 | 보장하지 않는다 | 없다(보유자 기록만) | M4 |
 
-"B"라는 등급은 없다(4판의 A·B를 하나로 합쳤다. 위임 방식은 M4의 설치 문제이고 연산은 같다). M0는 등급 A에서만 돈다. 아니면 `af scope exec`는 78.
+"B"라는 등급은 없다. M0는 등급 A에서만 돈다. 아니면 `af scope init`이 무엇이 없는지 말하고 78로 끝나고, `af scope exec`도 78이다.
 
-### 4.2 cgroup 뿌리 — 설정에 고정한다
+### 4.2 범위의 위치 — run에 고정한다
 
-- `<state>/scope.json`: `{"schema":1,"root":"<절대 경로>","grade":"A"}`. `root`는 `afdesk` 디렉터리 자체다.
-- 만드는 것은 `af scope init`뿐이다. `--root`를 주면 그 디렉터리를(없으면 만든다), 안 주면 `/proc/self/mountinfo`의 cgroup2 마운트 아래에서 **호출자 자신의 cgroup의 부모**에 `afdesk`를 만든다. cgroup2가 아니거나 쓸 수 없으면 78. 이미 `scope.json`이 있으면 검증만 하고 그대로 둔다(`--root`가 다르면 2).
-- **모든 af 동사는 뿌리를 `scope.json`에서만 읽는다.** 호출자의 cgroup에서 다시 찾지 않는다. 환경 변수로 바꾸지 않는다. 그래서 다른 터미널, 워커 잎 안, 데스크톱에서 부른 af가 모두 같은 범위를 본다.
-- `scope.json`이 없으면 `af scope exec`·`af work`는 78(`af scope init`을 안내). `af abort`·`af reconcile`은 범위 연산을 건너뛰고 나머지를 한다.
-- 뿌리 디렉터리가 사라졌으면(재부팅) 다음 `af scope exec`가 같은 경로에 다시 만든다. 부모가 없어 만들 수 없으면 78.
+- **틀.** `<state>/scope.json`: `{"schema":1,"root":"<절대 경로>","grade":"A"}`. `root`는 `afdesk` 디렉터리 자체다. 만드는 것은 `af scope init`뿐이다. `--root`를 주면 그 디렉터리를(없으면 만든다), 안 주면 `/proc/self/mountinfo`의 cgroup2 마운트 아래에서 호출자 자신의 cgroup의 부모에 `afdesk`를 만든다. §4.1의 조건을 전부 검사한다.
+- **run의 것.** `af start`는 genesis를 쓰는 lock 구간에서 `<run 디렉터리>/scope.json`을 쓴다: 틀의 내용에 `"state_root":"<그때 해석한 상태 뿌리>"`를 더한 것. 틀이 없으면 쓰지 않는다. **한 번 쓰면 바꾸지 않는다.**
+- **모든 af 동사는 그 run의 범위를 `<run 디렉터리>/scope.json`에서만 찾는다.** 호출자의 cgroup, 호출자의 `AGENT_FLOW_STATE_ROOT`, 틀에서 다시 찾지 않는다. 그 run의 verify 디렉터리도 거기 적힌 `state_root` 아래에서 찾는다. 그래서 다른 터미널, 다른 상태 뿌리, 워커 잎 안, 데스크톱에서 부른 af가 모두 같은 범위와 같은 잔여물을 본다.
+- run에 `scope.json`이 없으면: `af scope exec`·`af work`는 78(`no_scope`. "이 run은 범위 설정 없이 시작됐다. `af scope init` 뒤에 새로 시작하라"). `af abort`·`af reconcile`은 범위 연산을 건너뛰고 나머지를 한다. 그 run에는 게이트를 지난 프로세스가 있을 수 없으므로 건너뛰어도 빠지는 것이 없다.
+- 뿌리 디렉터리가 사라졌으면(재부팅) 다음 `af scope exec`가 같은 경로에 다시 만든다. 만들 수 없으면 78.
 
 ### 4.3 잎을 다루는 연산
 
@@ -239,18 +267,18 @@ af publish --run <run> [--base <브랜치>] [--draft]
 |---|---|
 | 만들기 | `mkdir`. 이미 있으면 그대로 |
 | 가입 | 자식이 `exec` 전에 `<잎>/cgroup.procs`에 `0`을 쓴다. **남의 pid를 쓰지 않는다** |
-| 구성원 | `cgroup.procs`를 읽는다 |
+| 구성원 | 잎 하나는 `cgroup.procs`. **범위 전체가 비었는지는 `<범위>/cgroup.events`의 `populated 0`으로 본다**(하위 잎을 모두 포함한다. 범위 자신의 `cgroup.procs`는 프로세스가 잎에만 있으므로 늘 비어 있다) |
 | 동결 | `<범위>/cgroup.freeze`에 `1`. 기다리는 쪽은 `cgroup.events`의 `frozen 1`을 본다(10 ms 간격). 구성원이 없어도 쓴다 |
 | 해제 | `cgroup.freeze`에 `0` |
-| 끝내기 | `cgroup.kill`에 `1`. `cgroup.procs`가 빌 때까지 기다린다. 남은 시간의 절반이 지나도 안 비면 한 번 더 쓴다 |
-| 지우기 | 빈 것을 확인하고 `rmdir`. `EBUSY`면 남긴다 |
+| 끝내기 | `cgroup.kill`에 `1`. `cgroup.events`가 `populated 0`이 될 때까지 기다린다. 남은 시간의 절반이 지나도 안 되면 한 번 더 쓴다 |
+| 지우기 | `populated 0`을 확인하고 잎부터 `rmdir`. `EBUSY`면 남긴다 |
 
-- **잎 안의 프로세스는 cgroup 파일에 쓰지 않는다.** af가 워커 잎 안에서 불렸으면(§5.3) 이 표의 연산을 하나도 하지 않는다. 그 잎 안의 `af continue`가 띄우는 verify 게이트·provision·리뷰어는 새 잎을 만들지 않고 그 워커 잎의 구성원으로 남는다(자식이라 저절로 그렇다).
-- **신호의 대상.** 등급 A에서 af가 프로세스를 끝내는 방법은 `cgroup.kill`뿐이다. 프로세스 그룹 신호와 "입양된 자식 정리"(`af:af-sandbox/src/supervise.rs:114`, `:979`, `:1023`)는 등급 A에서 쓰지 않는다. pid에 직접 신호를 보내는 예외는 §6.5의 lock 보유자 하나다.
+- **잎 안의 프로세스는 cgroup 파일에 쓰지 않는다.** af가 워커 잎 안에서 불렸으면(§5.3) 이 표의 연산을 하나도 하지 않는다. 그 잎 안의 `af continue`가 띄우는 verify 게이트·provision·리뷰어는 새 잎을 만들지 않고 그 워커 잎의 구성원으로 남는다.
+- **신호의 대상.** 등급 A에서 af가 프로세스를 끝내는 방법은 셋뿐이다. (1) `cgroup.kill`. (2) §6.5의 lock 보유자. (3) **워커 잎 안의 af가 자기가 직접 띄운 자식의 프로세스 그룹**(게이트의 시간 초과, 인터럽트). 그 그룹의 구성원은 그 af의 후손이고, 워커의 후손은 잎을 벗어날 수 없으므로(§5.4) 같은 잎의 구성원이다. 감독자의 "입양된 자식 정리"(`af:af-sandbox/src/supervise.rs:114`, `:1023`)와 감독자가 보내는 프로세스 그룹 신호(`:979`)는 등급 A에서 쓰지 않는다.
 
 ### 4.4 영수증
 
-`<state>/scopes/run-<run>/<잎>.json`. 두 번 쓴다(원자적 rename).
+`<run 디렉터리>/scope/<잎>.json`. 두 번 쓴다(원자적 rename).
 
 ```json
 {"schema":1,"state":"preparing","run":"…","leaf":"worker-1","role":"worker","task":"t1","attempt":1,
@@ -258,7 +286,7 @@ af publish --run <run> [--base <브랜치>] [--draft]
 {"schema":1,"state":"admitted", … 위와 같고 …, "child":{"pid":1240,"start_time":567901},"argv0":"claude"}
 ```
 
-`supervisor_alive` = `boot_id`가 지금과 같고, 그 pid가 있고, 시작 시각(`/proc/<pid>/stat`의 22번째 값)이 같다. 영수증이 없는 잎은 감독자가 죽은 것으로 본다. 판정의 근거는 커널이고 영수증은 "누가 띄웠나"의 기록이다.
+`supervisor_alive` = `boot_id`가 지금과 같고, 기존의 `still_running(pid, start_time)`(`af:af-sandbox/src/supervise.rs:173`)이 참이다. 그 함수는 좀비를 죽은 것으로 본다. 직접 `/proc`을 읽어 다시 구현하지 않는다. 영수증이 없는 잎은 감독자가 죽은 것으로 본다. 판정의 근거는 커널이고 영수증은 "누가 띄웠나"의 기록이다.
 
 ### 4.5 감독자
 
@@ -292,27 +320,38 @@ af publish --run <run> [--base <브랜치>] [--draft]
 - 5와 7 사이에서 감독자가 죽으면 자식은 `PR_SET_PDEATHSIG`로 죽고, 남은 잎은 "감독자가 죽은 잎"이다(4번과 조정이 끝낸다).
 - 표지는 lock 없이 공개되므로 6번 직후에 생길 수 있다. 그 경우는 취소 절차의 끝내기(§6.4의 3단계)와 기록 뒤의 조정이 끝낸다.
 
-### 5.2 범위 밖의 af가 verify·provision·리뷰어를 띄울 때
+### 5.2 범위 밖의 af가 run을 위해 일할 때 — control 잎
 
-워커 잎 밖에서 도는 af(사람이 터미널에서 부른 `af continue`, M2의 진행 루프)는 프로세스를 띄울 때마다 5.1의 1·2·5·6·7을 한다(잎은 `verify-<seq>` 등, `--stdio pipe`). 거부면 그 프로세스를 띄우지 않고 종료 코드 2로 끝난다(원장에 더하지 않는다). 워커 잎 **안**의 af는 §4.3대로 잎을 만들지 않는다.
+워커 잎 **밖**에서 도는 af가 그 run의 verify·provision·리뷰를 하려 할 때(사람이 터미널에서 부른 `af continue`, M2의 진행 루프):
+
+1. **디렉터리를 만들거나 프로세스를 띄우기 전에** 5.1의 1·2단계를 지나 자기 자신을 잎 `control-<pid>`에 넣는다(`join_self`). 영수증을 쓴다. 쓰기 차단은 걸지 않는다(자기가 verify 잎을 만들어야 한다. 그 af는 워커가 아니다). 거부면 종료 코드 2이고 아무것도 만들지 않는다.
+2. 프로세스를 띄울 때마다 5.1의 1·2·5·6·7을 한다(잎은 `verify-<seq>` 등, `--stdio pipe`).
+3. 끝날 때 자기 잎을 지운다.
+
+- 그래서 취소의 끝내기가 그 af도 끝내고, "범위가 비었다"는 그 af가 없다는 뜻이 된다. 취소가 끝난 뒤에 깨어나 verify 디렉터리나 캐시를 다시 만드는 프로세스가 남지 않는다. 범위 밖에 남는 것은 중단 명령, 감시자, 감독자뿐이다.
+- `--approve`처럼 원장에 한 줄 쓰고 끝나는 호출은 들어가지 않는다. 그런 호출은 commit gate(§2.3)가 막는다.
+- 워커 잎 **안**의 af는 §4.3대로 잎을 만들지 않는다(이미 구성원이다).
 
 ### 5.3 호출자 유도
 
-지금의 규칙(`af:af-cli/src/principal.rs`)에 한 줄을 더한다: **자기 cgroup(`/proc/self/cgroup`)이 `scope.json`의 뿌리 아래 `run-*/worker-*`면 "워커 잎 안"이고, 사람 주체가 아니다.** 환경 변수의 표지보다 먼저 본다. 승인 토큰을 받지 못한다. 그 밖은 그대로다(사람이 건넨 토큰으로 `af continue --approve`, 사용자의 말을 적는 `af decision answer`, 자기 run의 `af abort`).
+지금의 규칙(`af:af-cli/src/principal.rs`)에 한 줄을 더한다: **자기 cgroup(`/proc/self/cgroup`)의 경로가 `…/run-<run>/worker-*`로 끝나고, 그 앞부분이 그 run의 `scope.json`의 `root`와 같으면 "워커 잎 안"이고, 사람 주체가 아니다.** 환경 변수의 표지보다 먼저 본다. 그 밖은 그대로다.
+
+- 기준 코드에서 승인(`af continue --approve <token>`)은 사람 주체를 요구한다(`af:af-cli/src/lifecycle.rs:1258`, `:1322`). 그래서 **승인은 잎 밖에서 사람이 부른다.** 워커가 건네받은 토큰으로 대신 승인하는 길은 M0에 없다(4·5판의 그 문장을 지웠다).
+- 워커 잎 안에서 되는 것: `continue`(진행), `status`, 사용자의 말을 적는 `decision answer`(기준 코드가 허용하는 범위에서), 자기 run의 `abort`.
 
 ### 5.4 워커의 환경과 차단
 
 | 항목 | 값 |
 |---|---|
-| `AGENT_FLOW_STATE_ROOT` | 감독자가 해석한 `<state>`의 절대 경로 |
+| `AGENT_FLOW_STATE_ROOT` | 그 run의 `scope.json`의 `state_root` |
 | `PATH` | 감독자 실행 파일의 디렉터리 + `:` + 원래 값 |
 | `AF_RUN`, `AF_SCOPE_LEAF` | run id, 잎 이름 |
-| `DBUS_SESSION_BUS_ADDRESS` | 지운다(사용자 서비스 관리자에게 실행을 맡기는 흔한 길을 끊는다. 보증은 아니다) |
+| `DBUS_SESSION_BUS_ADDRESS` | 지운다(보증은 아니다) |
 | `AF_TEST_*` | 시험 빌드에서만 그대로 넘긴다 |
-| **cgroup 쓰기 차단** | `pre_exec`에서 Landlock 규칙을 건다: 쓰기 계열 권한(`WRITE_FILE`, `MAKE_*`, `REMOVE_*`, `TRUNCATE`)을 다루되, cgroup2 마운트 지점을 **뺀** 모든 곳에 허용한다(`/`에서 그 마운트 지점까지의 경로를 따라 내려가며 형제 디렉터리들에 허용 규칙을 준다). 워커와 그 후손은 어떤 `cgroup.procs`에도 쓸 수 없으므로 잎을 스스로 벗어나지 못한다. `af:af-sandbox/src/landlock.rs`의 도우미를 쓴다 |
+| **cgroup 쓰기 차단** | `pre_exec`에서 Landlock 규칙을 건다: 쓰기 계열 권한(`WRITE_FILE`, `MAKE_*`, `REMOVE_*`, `TRUNCATE`)을 다루되, **`/proc/self/mountinfo`에 보이는 모든 cgroup2 마운트 지점**(파일시스템 종류가 `cgroup2`인 줄 전부. 하위 디렉터리를 다른 곳에 bind한 것도 그 줄로 나온다)을 **뺀** 곳에 허용한다. 뺄 지점마다 `/`에서 그 지점까지의 경로를 따라 내려가며 형제 디렉터리들에 허용 규칙을 준다. `af:af-sandbox/src/landlock.rs`의 도우미를 쓴다 |
 
-- **보증의 범위.** 범위가 담는 것은 워커의 후손이다. 이미 떠 있는 다른 서비스(systemd 사용자 관리자, docker 데몬, 기존 tmux 서버)에 부탁해 만든 프로세스는 후손이 아니라 담기지 않는다. 이것은 한계이고 `af doctor`가 말한다.
-- Landlock을 쓸 수 없는 커널이면 `containment: "none"`이고 M0의 수락은 닫히지 않는다.
+- **보증의 범위.** 범위가 담는 것은 워커의 후손이다. 이미 떠 있는 다른 서비스에 부탁해 만든 프로세스는 담기지 않는다(§0의 "그 밖").
+- Landlock을 쓸 수 없으면 등급 A가 아니다(§4.1).
 
 ### 5.5 시작 게이트
 
@@ -328,7 +367,7 @@ af publish --run <run> [--base <브랜치>] [--draft]
 |---|---|
 | `aborted` | §6.2. **lock 없이 한다**(끝 상태라 되돌아가지 않는다. 승격과 claim만 lock 아래) |
 | `paused`, `held` (M1) | 아래 규칙으로: 모든 잎을 끝낸다 → verify 디렉터리와 index.lock을 지운다(claim은 둔다) → 빈 잎을 지운다 → 동결을 푼다 |
-| `done` | 아래 규칙으로: 기록 없는 동결을 푼다. `verify-*`·`provision-*`·`review-*` 잎을 끝내고 지운다. 워커 잎은 `supervisor_alive`면 둔다. `--end-workers`면 끝낸다 |
+| `done` | 아래 규칙으로: 기록 없는 동결을 푼다. `verify-*`·`provision-*`·`review-*`·`control-*` 잎을 끝내고 지운다. 워커 잎은 `supervisor_alive`면 둔다. **표지가 있거나 `--end-workers`면 워커 잎도 끝내고, §6.2의 3·5·6·7·8을 한다**(원장에는 쓰지 않는다) |
 | `live` | 아래 규칙으로: (a) 범위가 동결돼 있으면 푼다 (b) `supervisor_alive`가 거짓인 워커 잎을 끝내고 지운다 (c) 주인 af가 죽은 `verify-*`·`provision-*`·`review-*` 잎을 **끝낸 뒤** 그 디렉터리를 지운다 |
 
 **끝 상태가 아닌 run의 규칙.** `desired`가 `aborted`가 아니면, 잎을 끝내거나 지우거나 동결을 푸는 동작은 **run lock을 쥔 채, 그 lock 아래에서 `desired`와 대상(잎의 `supervisor_alive`)을 다시 읽은 뒤에** 한다. 처음 읽은 것과 다르면 그만둔다. 재개(`af resume`)와 게이트도 같은 lock을 잡으므로, 낡은 조정이 재개된 run의 새 워커나 새로 붙은 워커를 끝내지 못한다. lock은 5초 기다리고(§6.5의 보유자 종료 규칙 포함), 못 잡으면 `pending`에 `lock_holder`로 남긴다.
@@ -337,16 +376,17 @@ af publish --run <run> [--base <브랜치>] [--draft]
 
 | 순서 | 동작 | 이름(§6.3) | 장애점(§13) |
 |---|---|---|---|
-| 1 | 범위에 `cgroup.kill`. 빌 때까지 기다린다 | `leaf:<잎>` | `reconcile.killed` |
-| 2 | `intent_pending`이면 §6.5의 승격 | `promote` | `reconcile.promoted` |
-| 3 | verify 디렉터리(`<state>/verify/<repo_id>/<run>/`)와 영수증을 지운다 | `verify_dir`, `receipt` | |
+| 1 | 범위에 `cgroup.kill`. `populated 0`까지 기다린다 | `leaf:<잎>` | `reconcile.killed` |
+| 2 | `intent_pending`이면 §6.5의 승격. **원장이 손상돼 승격할 수 없으면** 지금 코드의 끝 표지(`aborted.json`)를 쓴다(취소 명령만이 아니라 조정도 한다). 읽을 수 없으면(입출력 오류) `ledger_unreadable`로 남긴다 | `promote` | `reconcile.promoted` |
+| 3 | verify 디렉터리와 run별 캐시(`<state_root>/verify/<repo_id>/<run>/`와 그 run의 캐시 디렉터리), 영수증을 지운다 | `verify_dir`, `receipt` | |
 | 4 | claim을 놓는다(run lock 아래) | `claim` | `reconcile.claim` |
 | 5 | 시작 journal이 남았으면 되돌린다 | `start_journal` | |
 | 6 | index.lock을 지운다(아래) | `index_lock` | `reconcile.residue` |
 | 7 | 빈 잎과 범위를 지운다 | `rmdir` | `reconcile.rmdir` |
+| 8 | **주인이 죽은 부속 파일**을 지운다: `abort.intent.*.tmp`(이름의 pid·시작 시각이 `still_running`이 아니다), `*.owner`(그 pid가 `/proc/locks`의 보유자가 아니다), `guard.pid`와 `timer.unit`(가리키는 것이 없다) | `stale_files` | |
 
-- 3–7은 1이 "비었다"를 확인한 뒤에만 한다. `intent_pending`인 동안에는 동결을 풀지 않고 잎을 지우지 않는다.
-- **index.lock.** 위치는 그 run에 **등록된 워크트리**의 git 디렉터리 아래 `index.lock`이다(`int-<run>`이라고 가정하지 않는다). 바로 지우는 조건은 셋 모두다: (a) 범위가 비었다 (b) 그 워크트리 아래에 cwd를 둔 `git` 프로세스가 시스템에 없다(`/proc/*/cwd`와 `/proc/*/comm`. 사람이 범위 밖에서 돌린 git을 가린다) (c) 지우기 직전의 inode와 mtime이 처음 본 것과 같다. (b)가 거짓이면 지금의 나이 조건(`policy.stale_lock_min_age_s`, 없으면 30초, `af:af-cli/src/lifecycle.rs:733`의 `stale_lock`)으로 넘어가고 그때까지 `pending`이다.
+- 3–7은 1이 `populated 0`을 확인한 뒤에만 한다. `intent_pending`인 동안에는 동결을 풀지 않고 잎을 지우지 않는다.
+- **index.lock.** 위치는 그 run에 등록된 워크트리의 git 디렉터리 아래 `index.lock`이다. **지우는 조건은 셋 모두**다: (a) 범위가 `populated 0`이다 (b) 그 git 디렉터리와 관련된 `git` 프로세스가 범위 밖에 **없다**: `comm`이 `git`으로 시작하는 프로세스 가운데 cwd가 그 워크트리 아래이거나, 명령줄이나 환경(`GIT_DIR`, `GIT_WORK_TREE`, `-C`, `--git-dir`, `--work-tree`)에 그 워크트리나 git 디렉터리의 경로가 있는 것 (c) 지우기 직전의 inode와 mtime이 처음 본 것과 같다. **(b)가 거짓이면 lock이 아무리 오래됐어도 지우지 않는다**(`pending`, `why: git_running_outside_scope`). 살아 있는 남의 git을 깨뜨리지 않는다. 나이 조건(`policy.stale_lock_min_age_s`)은 등급 C·D에서만 (a) 대신 쓴다.
 
 ### 6.3 출력
 
@@ -365,7 +405,7 @@ af publish --run <run> [--base <브랜치>] [--draft]
 |---|---|---|
 | 0 | SIGPIPE·SIGHUP 무시. 워커 잎 안이면: 2단계만 하고 종료 코드 4 | `abort.start` |
 | 1 | 감시자를 뗀다(§6.6). OS 타이머를 건다(§6.6. 있을 때만) | `abort.guard` |
-| 2 | 표지를 공개한다(§2.3). 실패하면 종료 코드 1 | `abort.intent_written` |
+| 2 | 표지를 공개한다(§2.3). 쓰지 못하면 종료 코드 1. 등급 A에서 commit gate를 끝내 못 잡으면 종료 코드 3. 둘 다 **취소는 접수되지 않았고 바뀐 것이 없다** | `abort.intent_linked`, `abort.intent_written` |
 | 3 | 범위 동결을 쓰고(기다리지 않는다) 범위를 끝낸다. `scope.json`이 없으면 건너뛴다 | `abort.frozen`, `abort.killed` |
 | 4 | run lock(5초). 못 잡으면 §6.5의 보유자 종료 뒤 다시(5초). 그래도 못 잡으면 `pending: lock_holder`와 종료 코드 4 | `abort.locked` |
 | 5 | lock 아래: 원장을 읽는다. 읽을 수 없으면(입출력 오류) `pending: ledger_unreadable`과 종료 코드 4. 손상이면 지금의 끝 표지(`aborted.json`) 경로. `run.aborted`나 `run.done`이 있으면 놓는다. 없으면 동결을 다시 쓰고 `frozen 1`을 기다린 뒤(5초. 안 되면 끝내기를 한 번 더, 그래도 안 되면 놓고 4) `run.aborted{cause, via:"command"}`를 적고 놓는다 | `abort.recorded` |
@@ -379,7 +419,7 @@ af publish --run <run> [--base <브랜치>] [--draft]
 ### 6.5 lock, 보유자, 승격
 
 - **기한.** af의 모든 lock 획득에는 기한이 있다. run lock과 제어 원장 lock: 게이트 5초, 중단 5초, 그 밖 60초. 생성 lock 60초. commit gate 1초. 넘으면 종료 코드 3. 지금의 블로킹 획득(`store.rs:327-358`, `command.rs:304`, `recorder.rs:655`, `start.rs:4105`와 `rg 'dir\.lock\(\)|\.lock\(\)' crates/af-cli/src`가 내는 나머지)을 기한 있는 획득(`store.rs:364`의 `lock_timeout`)으로 바꾼다.
-- **보유자 기록.** lock을 잡은 직후 `<lock 파일>.owner`에 `{"pid","start_time","verb","since"}`(원자적 rename), 놓기 직전에 지운다. 표시와 나이 계산용이다.
+- **보유자 기록.** lock을 잡은 직후 `<lock 파일>.owner`에 `{"pid","start_time","verb","since_boottime_ns","boot_id"}`(원자적 rename), 놓기 직전에 지운다. 표시와 나이 계산용이다. 나이는 `CLOCK_BOOTTIME`으로 잰다(벽시계가 뛰어도 같다). `boot_id`가 다르면 낡은 기록이다.
 - **보유자 확인과 종료**(이 순서를 지킨다).
   1. lock 파일을 `fstat`해 `st_dev`(major:minor)와 `st_ino`를 얻는다.
   2. `/proc/locks`에서 `FLOCK`이고 `<major>:<minor>:<inode>`가 **셋 다** 같은 줄의 pid를 읽는다. 없으면 보유자가 없다(다시 잡아 본다).
@@ -394,18 +434,19 @@ af publish --run <run> [--base <브랜치>] [--draft]
 
 ### 6.6 조정을 이어받는 주체
 
-표지가 공개된 뒤(= 취소가 접수된 뒤) 조정을 끝까지 가져가는 주체다. **하나라도 살아 있으면 수렴한다.**
+표지가 공개된 뒤(= 취소가 접수된 뒤) 조정을 끝까지 가져가는 주체다. **하나라도 살아 있으면 수렴한다.** 진행 가정(§0)은 "마지막 줄 가운데 하나가 한 번은 온다"다.
 
 | 주체 | 규칙 | 있는 조건 |
 |---|---|---|
 | 중단 명령 | §6.4의 6단계 | 죽지 않았다 |
-| 감시자 | 중단 명령이 1단계에서 뗀다: `setsid`한 손자 프로세스, 표준 입출력은 `/dev/null`. 2초마다 `af reconcile --run <run> --timeout 10`. **끝나는 조건은 셋 모두다**: 중단 명령이 끝났다(pid와 시작 시각으로 본다), 표지가 없거나 조정이 수렴했다, 범위에 기록 없는 동결이 없다. 120초가 지나도 끝난다. `guard.pid`에 자기를 적고, 살아 있는 감시자가 있으면 새로 띄우지 않는다 | 죽지 않았다 |
-| 그 run의 감독자 | §4.5의 "표지를 본다" | 그 run에 살아 있는 감독자가 있다(= 끝낼 프로세스가 있는 보통의 경우) |
-| OS 타이머 | 1단계에서 `systemd-run --user --quiet --on-active=15 --unit afdesk-reconcile-<run 앞 8자> <af 절대 경로> reconcile --run <run>`를 시도한다. 실패하면(사용자 systemd 없음) 조용히 넘어간다. `af doctor`의 `recovery.timer`가 가능 여부를 말한다 | 사용자 systemd가 있다 |
-| 다음 af 호출(sweep) | run lock이나 제어 원장 lock을 잡는 모든 동사는 자기 일을 하기 전에, 같은 저장소에서 `cleanup.pending`이 비지 않은 run을 최대 2초 동안 조정한다(오래된 것부터, 실패는 무시. 2초 안에 못 끝내면 다음 호출이 잇는다) | 누군가 그 저장소에서 af를 부른다 |
+| 감시자 | `setsid`한 손자 프로세스, 표준 입출력은 `/dev/null`. 2초마다 그 run의 조정을 **완전하게** 한다(§6.5의 5초 대기와 보유자 종료 포함). **끝나는 조건은 셋 모두다**: 자기를 뗀 명령이 끝났다, 표지가 없거나 조정이 수렴했다, 범위에 기록 없는 동결이 없다. 120초가 지나도 수렴하지 못했으면 OS 타이머를 건 뒤(되면) 끝난다. `guard.pid`에 자기를 적고, 살아 있는 감시자가 있으면 새로 띄우지 않는다 | 죽지 않았다 |
+| 그 run의 감독자 | §4.5의 "표지를 본다" | 그 run에 살아 있는 감독자가 있다 |
+| 다음 af 호출(sweep) | run lock이나 제어 원장 lock을 잡는 모든 동사는 자기 일을 하기 전에, 같은 저장소에서 정리가 남은 run과 **요청**(묘비가 있는데 시작 journal이 남은 것, §3.5)을 2초 동안 조정한다. **2초 안에 수렴하지 못한 것마다 감시자를 뗀다**(살아 있는 감시자가 없으면). 그래서 후속 호출 **한 번**이면 된다: 멈춘 lock 보유자를 5초 기다려 끝내는 일은 감시자가 한다 | 누군가 그 저장소에서 af를 부른다 |
+| OS 타이머 | 표지를 공개한 명령과, 미수렴으로 끝나는 감시자가 건다: `systemd-run --user --quiet --collect --on-active=15 --unit afdesk-reconcile-<run 앞 8자> --working-directory=<저장소의 절대 경로> --setenv=AGENT_FLOW_STATE_ROOT=<그 run 의 state_root> <af 절대 경로> reconcile --run <run> --rearm`. `--rearm`은 그 조정이 미수렴으로 끝나면 같은 타이머를 다시 건다(스무 번까지). 건 것을 `<run 디렉터리>/timer.unit`에 적는다. 실패하면(사용자 systemd 없음) 조용히 넘어간다 | 사용자 systemd가 있다 |
 | 데스크톱 (M1) | 10초마다 `af reconcile --all --timeout 5` | 떠 있다 |
 
-**한계(사용자에게 보인다).** 중단 명령, 감시자, 그 run의 감독자가 모두 죽었고, OS 타이머가 없고, 그 뒤로 아무도 af를 부르지 않으면 **수렴하지 않는다.** 그때도 표지는 남아 있으므로 새 실행은 거부되고, 다음 af 호출 한 번이 이어받는다. `af abort`의 종료 코드 4 출력과 `af status --board`의 `cleanup.recovery`가 지금 살아 있는 주체를 보여 준다. 비어 있으면 "다음 af 호출이 정리한다"는 뜻이다.
+- `cleanup.recovery`는 **지금 실제로 있는 것**만 낸다: `guard`(그 pid가 `still_running`), `supervisor`(살아 있는 감독자가 있다), `timer`(`timer.unit`에 적힌 단위가 `systemctl --user is-active`로 살아 있다). 비어 있으면 "다음 af 호출이 정리한다"는 뜻이다.
+- **고장 모델의 밖**(§0): 위가 전부 없고 그 뒤로 아무도 af를 부르지 않으면 수렴하지 않는다. 그때도 표지가 있으므로 새 실행은 거부되고, 상태는 보이고, `af reconcile --all` 한 번이 끝낸다.
 
 ---
 
@@ -500,7 +541,7 @@ card_state(req, run):
 
 | 기다리는 것 | 기한 | 넘으면 |
 |---|---|---|
-| commit gate | 1초 | 보유자 종료 뒤 잡는다. 확인 불가면 잡지 않고 진행 |
+| commit gate | 1초 + 보유자 종료 뒤 1초 | 등급 A: 표지를 공개하지 않고 종료 코드 3. 등급 C·D: 잡지 않고 진행 |
 | 게이트의 run lock | 5초 | `busy` |
 | 게이트의 가입 확인 | 5초 | 잎을 끝내고 1 |
 | 중단 명령의 run lock | 5초 + 보유자 종료 뒤 5초 | 종료 코드 4 |
@@ -509,8 +550,8 @@ card_state(req, run):
 | `frozen 1` | 5초 | §6.4 |
 | 잎이 비기 | 5초 | `pending` |
 | 조정 한 번(`af reconcile`) | `--timeout`(기본 30초) | 종료 코드 4 |
-| sweep | 2초 | 그만둔다. 다음 호출이 잇는다 |
-| 감시자 | 120초 | 끝난다 |
+| sweep | 2초 | 수렴하지 못한 것마다 감시자를 뗀다 |
+| 감시자 | 120초 | OS 타이머를 걸고(되면) 끝난다. `cleanup.pending`이 남아 보인다 |
 | 감독자의 표지 조정 | 60초(남은 것이 lock 보유자뿐일 때) | 끝난다 |
 | (M1) 데스크톱 → af, 러너 응답 | `M1.md` | |
 
@@ -525,11 +566,12 @@ card_state(req, run):
 | `AF_TEST_FAULT=<지점>:kill\|fail\|hang[,…]` | 그 지점에 닿으면(= 그 이름의 일이 끝난 직후) `kill`은 자기에게 SIGKILL, `fail`은 종료 코드 1, `hang`은 자기에게 SIGSTOP |
 | `AF_TEST_FAULT_LOG=<경로>` | 지점에 닿을 때마다 `<지점> <pid> <CLOCK_MONOTONIC 나노초>` 한 줄. 하네스는 이 줄로 "그 지점에 닿았다"를 기다린다(장벽) |
 | `AF_TEST_CLOCK=<파일>` | 레코드의 `ts`를 만들 때만 파일의 정수를 읽고 1 올려 쓴다. 그 밖의 시각 읽기는 건드리지 않는다 |
+| `AF_TEST_IDENTITY=path` | `ws.allocated.identity`의 inode와 생성 시각(`af:af-cli/src/start.rs:4682`, `af:af-boundary/src/repo.rs:76`)을 그 경로의 sha256에서 만든 값으로 대신한다(쓸 때와 비교할 때 모두). 같은 절대 경로에 다시 만든 저장소의 원장이 바이트로 같아지게 한다 |
 | `AF_TEST_ID_SEED=<파일>` | 원장에 들어가는 모든 무작위 값을 `sha256(씨앗 ‖ 카운터)`에서 만든다: run id **전체**(UUIDv7의 시각 부분 포함, `start.rs:2125`), `nonce`, `call_id`, run 비밀 |
 | `AF_TEST_LOCK_DEADLINE_S=<초>` | 60초짜리 lock 기한과 보유 나이 기준을 줄인다(실시간) |
-| `AF_TEST_DISABLE=<장치>[,…]` | `spawn_gate`, `cgroup_kill`(끝내기를 프로세스 그룹 신호로), `sweep`(sweep·감시자·OS 타이머·감독자의 표지 감시를 모두 끔), `sup_watch`(감독자의 표지 감시만), `intent`(표지 없이 lock → 동결 → 기록), `lock_evidence`, `frozen_wait`(`frozen 1`을 기다리지 않음), `pre_record_kill`(§6.4의 3단계 끝내기를 건너뜀. 구성원이 살아 있는 채로 기록에 닿게 한다), `gate_recheck`(§5.1의 6단계), `commit_gate`, `relock_recheck`(§6.1의 "lock 아래에서 다시 읽기"), `landlock` |
+| `AF_TEST_DISABLE=<장치>[,…]` | **주체마다 따로 끈다**: `sweep`(다음 af 호출의 조정과 인계), `guard`(감시자를 떼지 않는다), `timer`(OS 타이머를 걸지 않는다), `sup_watch`(감독자의 표지 감시). 장치: `spawn_gate`, `cgroup_kill`(끝내기를 프로세스 그룹 신호로), `intent`(표지 없이 lock → 동결 → 기록), `lock_evidence`, `frozen_wait`, `pre_record_kill`(§6.4의 3단계 끝내기와 §6.2의 1번을 건너뛴다. 구성원이 살아 있는 채로 기록·승격에 닿게 한다), `gate_recheck`, `commit_gate`, `relock_recheck`, `landlock`, `control_leaf`(§5.2의 자기 가입), `sweep_handover`(sweep이 감시자를 떼지 않는다), `sweep_requests`(sweep이 요청을 보지 않는다), `run_scope_pin`(run의 `scope.json` 대신 호출자의 틀을 쓴다) |
 
-**장애점 이름.** `abort.start`, `abort.guard`, `abort.intent_written`, `abort.frozen`, `abort.killed`, `abort.locked`, `abort.recorded`, `reconcile.killed`, `reconcile.promoted`, `reconcile.claim`, `reconcile.residue`, `reconcile.rmdir`, `reconcile.read`(끝 상태가 아닌 run의 `desired`를 처음 읽은 직후), `scope.locked`, `scope.joined`(5단계 뒤), `scope.admitted`(6단계 뒤, 승인 바이트 전), `start.requested`, `start.worktree`, `start.genesis`, `continue.locked`(진행 동사가 run lock을 잡은 직후), `append.checked`(덧붙이기가 표지를 확인한 직후, rename 전), `verify.provisioned`, `verify.leaf_admitted`, `ledger.corrupt_on_read`(`fail`만: 원장을 읽을 때 손상된 것처럼 한다). 각 지점은 그 코드를 넣는 패키지가 함께 넣고, 그 패키지의 시험이 한 번 이상 닿는다.
+**장애점 이름.** `seams.selftest`(시험 빌드의 `af doctor --seam-selftest`가 닿는다. 하네스 자신의 시험용), `abort.start`, `abort.guard`, `abort.intent_linked`(`link()` 직후, 임시 파일을 지우기 전), `abort.intent_written`, `freeze.confirmed`(`frozen 1`을 확인한 직후. 기록·승격의 앞에 찍힌다), `holder.pidfd_opened`(§6.5의 3단계 뒤), `abort.frozen`, `abort.killed`, `abort.locked`, `abort.recorded`, `reconcile.killed`, `reconcile.promoted`, `reconcile.claim`, `reconcile.residue`, `reconcile.rmdir`, `reconcile.read`(끝 상태가 아닌 run의 `desired`를 처음 읽은 직후), `scope.locked`, `scope.joined`(5단계 뒤), `scope.admitted`(6단계 뒤, 승인 바이트 전), `start.requested`, `start.worktree`, `start.genesis`, `continue.locked`(진행 동사가 run lock을 잡은 직후), `append.checked`(덧붙이기가 표지를 확인한 직후, rename 전), `verify.joined`(control 잎에 가입한 직후), `verify.unlocked`(run lock을 놓은 직후, 디렉터리를 만들기 전), `verify.provisioned`, `verify.leaf_admitted`, `start.before_create_lock`, `abort.tombstoned`(묘비를 적은 직후), `ledger.corrupt_on_read`(`fail`만: 원장을 읽을 때 손상된 것처럼 한다). 각 지점은 그 코드를 넣는 패키지가 함께 넣고, 그 패키지의 시험이 한 번 이상 닿는다.
 
 ---
 
@@ -546,7 +588,7 @@ card_state(req, run):
 - 읽는 쪽(`af work`, M1의 호출기와 러너)은 `PATH`를 찾지 않는다. 파일이 없거나 항목이 비었으면 "`af tools resolve`를 부르라"로 끝난다(78).
 - **relay.** 기준 코드의 af는 작업 디렉터리의 저장소에 설치된 판으로 자신을 바꿔 실행할 수 있다(`af_install::relay`, `af:af-cli/src/main.rs:752`). 규칙:
   - `abort`, `reconcile`, `scope`, `work`, `tools`는 **relay하지 않는다.** 불린 실행 파일이 직접 처리한다. 중단의 길은 저장소의 설치 상태에 기대지 않는다.
-  - 그 밖의 동사는 지금대로 relay한다. 다만 relay 대상의 kit 판이 불린 실행 파일보다 낮으면 relay하지 않고 78(`kit_too_old`)로 끝난다.
+  - 그 밖의 동사는 지금대로 relay한다. 다만 relay 대상이 **기능 표지 `afdesk/1`을 갖지 않으면** relay하지 않고 78(`kit_too_old`)로 끝난다. 판 번호로는 가릴 수 없다(기준 커밋과 `main`의 판이 둘 다 `2.0.0-alpha.0`이다). 기능 표지는 설치본의 kit 선언(`af:af-install/src/lib.rs`가 읽는 것)에 `capabilities: ["afdesk/1"]`로 넣는다. 그 항목이 없는 설치본은 표지가 없는 것이다.
   - `af status --board`와 `af doctor`의 `self`는 relay가 끝난 뒤 실제로 처리한 실행 파일이다. 시험은 경로가 아니라 이 값(해시)을 본다.
   - M0의 준비 절차는 대상 저장소의 설치본을 같은 판으로 올린다(`M0.md` C10).
 
@@ -709,6 +751,8 @@ af merge --run <run> --observed
 - 취소된 attempt의 잎에 구성원이 남아 있으면 조정이 끝낸다(§6.1 `live`의 (b)에 더한다). `af cancel --task`가 기록 뒤에 죽는 경우를 위한 것이다(모델 7의 T2).
 
 ### 18.3 control 잎
+
+**6.1판에서 M0로 옮겼다. 정의는 §5.2다.** 아래는 그 요약이다.
 
 - 워커 잎 **밖**에서 run을 위해 일하는 af(`af continue`가 provision·verify·리뷰를 하는 동안)는 그 일을 시작하기 전에 §5.1의 1·2단계를 지나 자기 자신을 잎 `control-<pid>`에 넣는다(`join_self`). 쓰기 차단은 걸지 않는다(자기가 verify 잎을 만들어야 한다. 그 af는 워커가 아니다).
 - 그래서 취소의 끝내기가 그 af도 끝내고, 조정의 "범위가 비었다"는 그 af가 없다는 뜻이 된다. 범위 밖에 남는 것은 중단 명령, 감시자, 감독자뿐이다(모델 8의 O1).

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""중단·일시정지·재개의 전수 상태 탐색 모델 (DESIGN.md §4.7, SPEC/M0.md §2). 5판.
+"""중단·일시정지·재개의 전수 상태 탐색 모델 (DESIGN.md §4.7, SPEC/M0.md §2). 6.1판.
 
 TLC가 이 환경에 없어서 Python BFS로 쓴다. 모델 호출·네트워크 없음.
 실행: python3 -I abort_model.py   (표준 라이브러리만. 몇 분 걸린다)
@@ -18,9 +18,10 @@ TLC가 이 환경에 없어서 Python BFS로 쓴다. 모델 호출·네트워크
 전이는 env(사용자, 고장, 호스트·워커의 동작)와 prog(중단 명령·조정·커널·감독자·게이트의 다음 단계, 재시도) 둘이다.
 공정성 가정 (활성 성질은 이 가정 아래에서만 말한다)
   F1 고장과 사용자 조작은 언젠가 멈춘다(활성은 prog 전이만의 그래프에서 판정한다).
-  F2 표지가 접수된 뒤 조정을 이어받을 주체가 적어도 하나 있다: 중단 명령 자신, 감시자, 그 run 의 감독자,
-     또는 "그 뒤의 아무 af 호출(sweep)·OS 타이머·데스크톱의 주기 호출". 넷째가 없고 앞의 셋이 모두 죽으면
-     수렴하지 않는다. 이것은 설계의 한계이고, 아래 "F2 불성립" 설정이 그 반례를 보인다.
+  F2 (진행 가정) 고장이 멈춘 뒤, 정리가 남은 저장소에서 af 호출이 한 번 온다(lock 을 잡는 아무 동사, OS 타이머,
+     데스크톱의 주기 호출). 그 호출은 스스로 끝내지 못하면 감시자를 떼어 인계한다(후속 호출 한 번이면 충분하다).
+     이 가정이 성립하지 않고 중단 명령·감시자·감독자가 모두 죽으면 수렴하지 않는다. 이것은 고장 모델의 밖이고,
+     아래 "후속 호출 없음" 설정이 그 반례를 보인다. 그때의 약속은 "보인다, af reconcile 한 번으로 끝난다" 다.
   F3 취소를 낸 쪽은 표지가 공개될 때까지 다시 낸다(표지 뒤에는 재시도가 필요 없다).
   F4 호스트가 떠 있으면, 워커 없는 살아 있는 run에 워커 붙이기를 언젠가 다시 시도한다.
   F5 커널: 동결은 언젠가 걸리고, cgroup.kill은 끝나고, 죽은 프로세스의 flock은 풀린다.
@@ -56,7 +57,8 @@ INIT = (L, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0)
 MAXATT = 3
 
 BASE = dict(spawn_gate=True, attempt_check=True, single_check=True, cgroup=True, intent=True,
-            owner_evidence=True, guard=True, sweep=True, busy_not_failure=True,
+            owner_evidence=True, guard=True, followup=True, sweep_handover=True, control_leaf=True,
+            busy_not_failure=True,
             refusal_not_failure=True, thaw=True, freeze=True, frozen_wait=True, live_orphan=True,
             die_with_host=True, holder_deadline=True, gate_recheck=True, pdeathsig=True,
             gate_intent_check=True, commit_gate=True, recheck_under_lock=True, sup_watch=True,
@@ -94,7 +96,7 @@ def killed(s, leaf_only=False):
 def trans(s, c):
     """(label, kind, target) 목록. target 이 문자열이면 안전 위반."""
     run, att, intent, want, ck, pc, guard, worker, sup, hosted, gate, stray, frozen, lock, res, host, launch, oc, adm, dc, rk = s
-    mem = worker + gate + stray + adm + (1 if (ck == 3 and pc) else 0)
+    mem = worker + gate + stray + adm + (1 if (ck == 3 and pc) else 0) + (oc if c["control_leaf"] else 0)
     o = []
     E = lambda lab, t: o.append((lab, "env", t))
     Pg = lambda lab, t: o.append((lab, "prog", t))
@@ -109,6 +111,8 @@ def trans(s, c):
         kw = killed(s, leaf_only=leaf_only)
         if keep_sup:
             kw["sup"] = 1
+        if not leaf_only and c["control_leaf"]:
+            kw["oc"] = 0  # 범위 밖에서 일하던 af 는 control 잎의 구성원이라 함께 끝난다
         return kw
 
     # ---- 사용자 -------------------------------------------------------------
@@ -234,8 +238,12 @@ def trans(s, c):
     # 범위 밖에서 돈 af continue: job 을 lock 아래에서 적고, provision 은 lock 밖에서 한 뒤 verify 잎에 게이트를 넣는다
     if run == L and oc == 0 and lock == 0:
         E("outside:af continue 가 job 을 적고 provision 시작", U(oc=1))
+    oc_runs = oc == 1 and (can_run or not c["control_leaf"])
     if oc == 1:
         E("crash:범위 밖 af continue", U(oc=0))
+    if oc_runs and res == 0:
+        E("outside:verify 디렉터리·캐시를 만듦", U(res=1))
+    if oc_runs:
         if c["gate_recheck"]:
             if lock == 0:
                 if run == L and intent == 0 and gate == 0:
@@ -354,8 +362,9 @@ def trans(s, c):
             Pg("stop:끝남", U(pc=0, ck=0))
 
     # ---- 조정(prog). 부르는 주체가 있어야 돈다 ------------------------------------
-    rc = pc == 7 or guard == 1 or c["sweep"] or (c["sup_watch"] and sup == 1 and intent == 1)
-    if rc:
+    rc = pc == 7 or guard == 1 or (c["sup_watch"] and sup == 1 and intent == 1)
+    rcl = c["followup"] and not c["sweep_handover"]   # 변이: 후속 호출이 2초짜리 sweep 만 하고 인계하지 않는다
+    if rc or rcl:
         if stop and mem > 0 and not (run == D and intent == 0):
             if c["cgroup"]:
                 Pg("reconcile:범위 cgroup.kill → 구성원 0", U(**kill()))
@@ -368,8 +377,8 @@ def trans(s, c):
                 Pg("reconcile:승격 전에 범위 동결을 씀", U(frozen=(1 if mem > 0 else 2)))
             elif lock == 0 and fz_ok:
                 Pg("reconcile:lock 아래에서 동결을 확인하고 표지를 원장으로 승격(run.aborted)", U(run=A, want=0))
-            elif lock == 3 and c["owner_evidence"]:
-                Pg("reconcile:멈춘 lock 보유자를 커널 증거로 끝냄", U(lock=0))
+            elif lock == 3 and c["owner_evidence"] and rc:
+                Pg("reconcile:5초를 기다린 뒤 멈춘 lock 보유자를 커널 증거로 끝냄", U(lock=0))
         if run != L and mem == 0 and res:
             Pg("reconcile:범위가 빈 것을 확인하고 잔여물 제거", U(res=0))
         if (run in (A, D) or (run == P and intent == 0)) and mem == 0 and frozen >= 1:
@@ -377,13 +386,13 @@ def trans(s, c):
         if c["thaw"] and run in (L, D) and intent == 0 and frozen >= 1:
             if lock == 0:
                 Pg("reconcile:기록 없는 동결을 lock 아래에서 해제", U(frozen=0))
-            elif lock in (2, 3) and c["owner_evidence"]:
+            elif lock in (2, 3) and c["owner_evidence"] and rc:
                 Pg("reconcile:동결된(또는 멈춘) lock 보유자를 끝내고 동결 해제", U(lock=0, frozen=0))
-    if c["live_orphan"] and run == L and sup == 0 and (worker or stray) and (c["sweep"] or host == 1):
+    if c["live_orphan"] and run == L and sup == 0 and (worker or stray) and (c["followup"] or host == 1):
         Pg("gate/reconcile:lock 아래에서 감독자가 죽은 워커 잎을 끝냄", U(**kill(leaf_only=True)))
     if c["holder_deadline"] and lock == 3 and run == L and intent == 0:
         Pg("대기자:60초 넘게 lock 을 쥔 af 를 커널 증거로 끝냄", U(lock=0))
-    if guard == 1 and (pc == 0 or not c["guard_waits"]):
+    if guard == 1 and (pc == 0 or ck == 3 or not c["guard_waits"]):
         idle = run in (L, D) and intent == 0 and frozen == 0
         done = run != L and mem == 0 and res == 0 and frozen == 0 and not pend
         if idle or done:
@@ -395,7 +404,22 @@ def trans(s, c):
             Pg("F3:취소를 낸 쪽이 다시 냄", U(ck=1, pc=1))
         if host == 1 and run == L and intent == 0 and worker == 0 and launch == 0 and adm == 0:
             Pg("F4:호스트가 워커 붙이기를 다시 시도", U(launch=att))
+        if c["followup"] and c["sweep_handover"] and guard == 0 and (pc == 0 or ck == 3) and needs_cleanup(s):
+            Pg("F2:후속 af 호출(또는 타이머) → 스스로 못 끝내면 감시자를 떼어 인계", U(guard=1))
     return o
+
+
+def needs_cleanup(s):
+    """af status 가 '정리 대기' 로 보여 주는 상태인가."""
+    run, att, intent, want, ck, pc, guard, worker, sup, hosted, gate, stray, frozen, lock, res, host, launch, oc, adm, dc, rk = s
+    mem = members(s) + oc
+    if intent == 1 and (run in (L, P) or mem or res or frozen):
+        return True
+    if run in (P, A) and (mem or res or frozen):
+        return True
+    if run in (L, D) and intent == 0 and frozen:
+        return True
+    return False
 
 
 def sink_checks(s):
@@ -414,8 +438,10 @@ def sink_checks(s):
         bad.append("C")
     if (want == 1 or intent == 1) and run not in (A, D):
         bad.append("L1")
-    if intent == 1 and mem != 0:
+    if intent == 1 and (mem != 0 or oc):
         bad.append("L1e")
+    if run in (P, A) and oc and "C" not in bad:
+        bad.append("C")
     if want == 2 and run != P:
         bad.append("L1p")
     if run == L and intent == 0 and host == 1 and want == 0:
@@ -641,7 +667,7 @@ def converged2(s):
 # ---------------------------------------------------------------------------
 F3 = ["r1", "r2", "sa", "sb", "sc", "cp", "ct", "cx", "cd", "retry", "j1", "j2"]
 INIT3 = (0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0)
-BASE3 = dict(idempotent=True, tomb_check=True, by_origin=True, requested_first=True, journal_link=True)
+BASE3 = dict(idempotent=True, tomb_check=True, by_origin=True, requested_first=True, journal_link=True, sweep_sees_requests=True)
 
 
 def trans3(s, c):
@@ -704,7 +730,7 @@ def trans3(s, c):
             Pg("abort:대상 요청에 run 이 없음 → 묘비(start.cancelled). 죽은 starter 의 journal 은 되돌림", U(**kw))
         else:
             Pg("abort:대상이 이미 끝남 → 아무것도 안 함", U(**done))
-    if c["journal_link"]:
+    if c["journal_link"] and c["sweep_sees_requests"]:
         if r1 == 4 and j1 and sa == 0 and sb == 0:
             Pg("reconcile:묘비가 있는 요청 R 의 주인 없는 journal 을 되돌림", U(j1=0))
         if r2 == 4 and j2 and sc == 0:
@@ -775,12 +801,13 @@ def main():
     print("-- 겹침 확인: 꺼도 반례가 없어야 하는 보조 장치")
     for kw, name in [(dict(guard=False), "감시자 끔(지연만 늘어난다)"),
                      (dict(pdeathsig=False), "PDEATHSIG 끔(고아 잎 규칙이 덮는다)"),
-                     (dict(sup_watch=False), "감독자의 표지 감시 끔(sweep 이 덮는다)")]:
+                     (dict(sup_watch=False), "감독자의 표지 감시 끔(후속 호출이 덮는다)"),
+                     (dict(gate_recheck=False), "잎에 넣을 때의 게이트 재검사 끔(control 잎이 덮는다)")]:
         allok &= report(name, run1(dict(BASE, **kw)), F, True)
-    print("-- F2: 후속 af 호출·타이머가 한 번도 없을 때")
-    NOF = dict(BASE, sweep=False)
+    print("-- 고장 모델의 밖: 후속 af 호출·타이머가 한 번도 없을 때(진행 가정 F2 불성립)")
+    NOF = dict(BASE, followup=False)
     allok &= report("후속 호출 없음. 감시자·감독자는 죽지 않는다고 가정", run1(dict(NOF, immortal=True)), F, True)
-    allok &= report("후속 호출 없음 [한계: 반례가 나와야 한다]", run1(NOF), F, False, detail=tr)
+    allok &= report("후속 호출 없음 [고장 모델의 밖: 반례가 나와야 한다]", run1(NOF), F, False, detail=tr)
     allok &= report("  겹침: 감독자의 종료가 감시자·중단 명령에도 닿음(감독자가 이어받아 수렴한다)",
                     run1(dict(NOF, immortal=True, kill_only_leaf=False)), F, True)
     nf = 0
@@ -795,9 +822,11 @@ def main():
         (dict(attempt_check=False), "게이트의 attempt 검사 끔"),
         (dict(single_check=False), "게이트의 단일 워커 검사 끔"),
         (dict(gate_intent_check=False), "게이트의 표지 확인 끔(승인 직전 재확인 포함)"),
-        (dict(gate_recheck=False), "잎 가입 때의 게이트 재검사 끔(범위 밖 af continue)"),
+        (dict(gate_recheck=False, control_leaf=False), "잎에 넣을 때의 재검사도 control 잎도 없음(범위 밖 af continue)"),
         (dict(commit_gate=False), "commit gate 끔(표지 확인과 rename 사이가 열림)"),
         (dict(recheck_under_lock=False), "조정이 lock 아래에서 다시 읽지 않음(낡은 조정)"),
+        (dict(sweep_handover=False), "후속 호출의 sweep 이 감시자에게 인계하지 않음(2초만 시도)"),
+        (dict(control_leaf=False), "범위 밖에서 일하는 af 가 control 잎에 들어가지 않음"),
         (dict(cgroup=False), "cgroup 끔(프로세스 그룹만 종료)"),
         (dict(freeze=False, frozen_wait=False), "동결 끔"),
         (dict(frozen_wait=False), "동결 완료 대기 끔"),
@@ -837,7 +866,8 @@ def main():
           ("tomb_check", "시작의 묘비 검사 끔"),
           ("by_origin", "취소 대상을 lock 밖에서 '가장 최근 run' 으로 정함(3판)"),
           ("requested_first", "start.requested 를 먼저 적지 않음"),
-          ("journal_link", "요청에서 journal 을 찾을 수 없음(run id 를 요청에 적지 않음)")]
+          ("journal_link", "요청에서 journal 을 찾을 수 없음(run id 를 요청에 적지 않음)"),
+          ("sweep_sees_requests", "sweep·reconcile 이 genesis 없는 요청을 보지 않음(run 만 봄)")]
     for key, name in m3:
         ok = report(name, explore(trans3, INIT3, dict(BASE3, **{key: False}), sinks3), F3, False, detail=tr)
         n3 += 1 if ok else 0
