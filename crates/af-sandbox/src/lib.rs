@@ -71,6 +71,7 @@ const KNOWN_DISABLE_DEVICES: &[&str] = &[
     "sup_identity",
     "gate_live_sup",
     "start_scope",
+    "start_scope_unique",
     "origin_single_run",
 ];
 
@@ -82,7 +83,7 @@ fn parse_disable_spec(spec: Option<&str>, device: &str) -> std::io::Result<bool>
             format!("unknown AF_TEST_DISABLE query device: {device}"),
         ));
     }
-    let Some(spec) = spec.filter(|v| !v.is_empty()) else {
+    let Some(spec) = spec.filter(|v| !v.trim().is_empty()) else {
         return Ok(false);
     };
     let mut matched = false;
@@ -248,9 +249,11 @@ pub fn execute_admitted(
 
 /// [`execute_admitted`] inside a Grade A cgroup v2 [`cgroup::Leaf`] (CONTRACTS.md
 /// §4.5, §5.1, §5.4). Forks on the calling thread, joins the leaf before `exec`,
-/// applies profile confinement (and optional §5.4 cgroup2 write-blocking), waits
-/// for the parent to observe membership in `leaf.members()` and send the admission
-/// byte, and cleans up via `leaf.kill()` -> `leaf.remove()` only.
+/// applies profile confinement (and optional §5.4 cgroup2 write-blocking +
+/// `clone3 -> ENOSYS` seccomp filter), verifies exact child membership in
+/// `leaf.members()`, runs `admit` -> transmits byte `1` -> optional
+/// `after_admit_byte`, and performs post-admission cleanup strictly through
+/// `leaf_opts.post_cleanup` (`Direct` or §4.5 `Verified` hook).
 pub fn execute_admitted_in_leaf(
     backend: Backend,
     profile: &Profile,
@@ -574,6 +577,11 @@ mod tests {
     #[test]
     fn seam_disable_parser_validates_known_devices() {
         assert_eq!(parse_disable_spec(None, "landlock").unwrap(), false);
+        assert_eq!(parse_disable_spec(Some("   "), "landlock").unwrap(), false);
+        assert_eq!(
+            parse_disable_spec(Some("start_scope_unique"), "start_scope_unique").unwrap(),
+            true
+        );
         assert_eq!(
             parse_disable_spec(Some("landlock"), "landlock").unwrap(),
             true

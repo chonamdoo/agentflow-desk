@@ -1244,6 +1244,16 @@ fn run_unshare_mount_helper(test_name: &str, mode: &str, dir: &Path) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // Put the helper (and sudo/unshare descendants) in a dedicated session so
+    // timeout escalation kills the entire helper process group cleanly.
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
     let mut raw_child = cmd.spawn().expect("spawn unshare mount helper");
     let raw_pid = raw_child.id();
     let out_pipe = raw_child.stdout.take();
@@ -1270,15 +1280,20 @@ fn run_unshare_mount_helper(test_name: &str, mode: &str, dir: &Path) {
         .wait_timeout(Duration::from_secs(15))
         .expect("wait unshare helper");
     if status.is_none() {
-        // Kill FIRST before reading output so a hung helper cannot block EOF.
-        if let Some(c) = child.0.as_mut() {
-            if c.kill().is_err() && unsafe { libc::geteuid() } != 0 {
-                let _ = Command::new("sudo")
-                    .args(["-n", "kill", "-9", &raw_pid.to_string()])
-                    .status();
+        // Kill the entire helper process group (not just sudo wrapper) with
+        // bounded reaping so a hung elevated helper can never hang the test.
+        if unsafe { libc::geteuid() } == 0 {
+            if let Ok(pgid) = libc::pid_t::try_from(raw_pid) {
+                unsafe {
+                    let _ = libc::kill(-pgid, libc::SIGKILL);
+                }
             }
-            let _ = c.wait();
+        } else {
+            let _ = Command::new("sudo")
+                .args(["-n", "kill", "-9", &format!("-{raw_pid}")])
+                .status();
         }
+        let _ = child.wait_timeout(Duration::from_secs(3));
     }
     let stdout = out_rx
         .recv_timeout(Duration::from_secs(2))
@@ -1591,93 +1606,112 @@ fn inherit_refuses_cgroup_stdio_fd() {
 #[test]
 fn frozen_timeout_does_not_hang_spawn() {
     ensure_delegated_and_run("frozen_timeout_does_not_hang_spawn", |env| {
-        let scope = env.root.scope("frozen-to").unwrap();
-        let leaf = scope.leaf("worker-1").unwrap();
-        let dir = env.state_dir.join("work");
-        fs::create_dir_all(&dir).unwrap();
-
-        scope.freeze_nowait().expect("freeze_nowait");
+        let root_clone = env.root.try_clone().unwrap();
+        let state_dir = env.state_dir.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let env_root = root_clone;
+            let env_state = state_dir;
+            run_frozen_timeout_body(&env_root, &env_state);
+            let _ = done_tx.send(());
+        });
         assert!(
-            scope
-                .wait_frozen(Instant::now() + Duration::from_secs(3))
-                .expect("wait_frozen"),
-            "scope must freeze"
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "frozen_timeout_does_not_hang_spawn hung past 10s watchdog!"
         );
-
-        let refuse_reached = Arc::new(AtomicBool::new(false));
-        let refuse_flag = Arc::clone(&refuse_reached);
-        let t0 = Instant::now();
-        let cmd = self_helper_cmd("frozen_timeout_does_not_hang_spawn", "touch_marker", &dir);
-        let res = supervise::run_admitted_in_leaf(
-            cmd,
-            Limits {
-                timeout: Duration::from_secs(3),
-                grace: Duration::from_secs(1),
-                output_limit: 4096,
-            },
-            LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(2)),
-            &mut |_id| {
-                refuse_flag.store(true, Ordering::SeqCst);
-                Err(std::io::Error::other("refuse frozen child"))
-            },
-        );
-        assert!(
-            refuse_reached.load(Ordering::SeqCst),
-            "denial callback must be reached for frozen child"
-        );
-        assert!(res.is_err(), "refusal on frozen leaf must return Err");
-        assert!(
-            t0.elapsed() < Duration::from_secs(4),
-            "frozen leaf refusal must not hang Command::spawn(): {:?}",
-            t0.elapsed()
-        );
-        assert!(!dir.join("executed").exists());
-        assert!(
-            scope.open_leaf("worker-1").unwrap().is_none(),
-            "leaf must be removed after frozen refusal"
-        );
-
-        let leaf2 = scope.leaf("worker-2").unwrap();
-        let admit_reached = Arc::new(AtomicBool::new(false));
-        let admit_flag = Arc::clone(&admit_reached);
-        let t1 = Instant::now();
-        let cmd2 = self_helper_cmd("frozen_timeout_does_not_hang_spawn", "touch_marker", &dir);
-        let res2 = supervise::run_admitted_in_leaf(
-            cmd2,
-            Limits {
-                timeout: Duration::from_millis(300),
-                grace: Duration::from_secs(1),
-                output_limit: 4096,
-            },
-            LeafAdmission::new(&leaf2, StdioMode::Pipe, false, Duration::from_secs(2)),
-            &mut |_id| {
-                admit_flag.store(true, Ordering::SeqCst);
-                Ok(())
-            },
-        );
-        assert!(
-            admit_reached.load(Ordering::SeqCst),
-            "admit callback must be reached before post-admit frozen timeout"
-        );
-        assert!(
-            t1.elapsed() < Duration::from_secs(4),
-            "post-admit frozen child must not hang past timeout: {:?}",
-            t1.elapsed()
-        );
-        let out2 = res2.expect("post-admit frozen timeout must return Outcome");
-        assert!(
-            out2.timed_out && out2.exit_code.is_none() && out2.quiescent,
-            "expected timed_out quiescent Outcome after post-admit frozen kill, got {out2:?}"
-        );
-        assert!(!dir.join("executed").exists());
-        assert!(
-            scope.open_leaf("worker-2").unwrap().is_none(),
-            "leaf-2 must be removed after post-admit frozen abort"
-        );
-        assert!(!scope.populated().unwrap());
-        let _ = scope.thaw();
-        let _ = scope.remove();
+        handle
+            .join()
+            .expect("frozen_timeout_does_not_hang_spawn panicked");
     });
+}
+
+fn run_frozen_timeout_body(root: &Root, state_dir: &Path) {
+    let scope = root.scope("frozen-to").unwrap();
+    let leaf = scope.leaf("worker-1").unwrap();
+    let dir = state_dir.join("work");
+    fs::create_dir_all(&dir).unwrap();
+
+    scope.freeze_nowait().expect("freeze_nowait");
+    assert!(
+        scope
+            .wait_frozen(Instant::now() + Duration::from_secs(3))
+            .expect("wait_frozen"),
+        "scope must freeze"
+    );
+
+    let refuse_reached = Arc::new(AtomicBool::new(false));
+    let refuse_flag = Arc::clone(&refuse_reached);
+    let t0 = Instant::now();
+    let cmd = self_helper_cmd("frozen_timeout_does_not_hang_spawn", "touch_marker", &dir);
+    let res = supervise::run_admitted_in_leaf(
+        cmd,
+        Limits {
+            timeout: Duration::from_secs(3),
+            grace: Duration::from_secs(1),
+            output_limit: 4096,
+        },
+        LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(2)),
+        &mut |_id| {
+            refuse_flag.store(true, Ordering::SeqCst);
+            Err(std::io::Error::other("refuse frozen child"))
+        },
+    );
+    assert!(
+        refuse_reached.load(Ordering::SeqCst),
+        "denial callback must be reached for frozen child"
+    );
+    assert!(res.is_err(), "refusal on frozen leaf must return Err");
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "frozen leaf refusal must not hang Command::spawn(): {:?}",
+        t0.elapsed()
+    );
+    assert!(!dir.join("executed").exists());
+    assert!(
+        scope.open_leaf("worker-1").unwrap().is_none(),
+        "leaf must be removed after frozen refusal"
+    );
+
+    let leaf2 = scope.leaf("worker-2").unwrap();
+    let admit_reached = Arc::new(AtomicBool::new(false));
+    let admit_flag = Arc::clone(&admit_reached);
+    let t1 = Instant::now();
+    let cmd2 = self_helper_cmd("frozen_timeout_does_not_hang_spawn", "touch_marker", &dir);
+    let res2 = supervise::run_admitted_in_leaf(
+        cmd2,
+        Limits {
+            timeout: Duration::from_millis(300),
+            grace: Duration::from_secs(1),
+            output_limit: 4096,
+        },
+        LeafAdmission::new(&leaf2, StdioMode::Pipe, false, Duration::from_secs(2)),
+        &mut |_id| {
+            admit_flag.store(true, Ordering::SeqCst);
+            Ok(())
+        },
+    );
+    assert!(
+        admit_reached.load(Ordering::SeqCst),
+        "admit callback must be reached before post-admit frozen timeout"
+    );
+    assert!(
+        t1.elapsed() < Duration::from_secs(4),
+        "post-admit frozen child must not hang past timeout: {:?}",
+        t1.elapsed()
+    );
+    let out2 = res2.expect("post-admit frozen timeout must return Outcome");
+    assert!(
+        out2.timed_out && out2.exit_code.is_none() && out2.quiescent,
+        "expected timed_out quiescent Outcome after post-admit frozen kill, got {out2:?}"
+    );
+    assert!(!dir.join("executed").exists());
+    assert!(
+        scope.open_leaf("worker-2").unwrap().is_none(),
+        "leaf-2 must be removed after post-admit frozen abort"
+    );
+    assert!(!scope.populated().unwrap());
+    let _ = scope.thaw();
+    let _ = scope.remove();
 }
 
 #[test]
@@ -1810,6 +1844,157 @@ fn post_admission_verified_cleanup_hook_controls_teardown() {
             // Now clean up explicitly.
             assert!(leaf.kill(Instant::now() + Duration::from_secs(3)).unwrap());
             assert!(leaf.remove().unwrap());
+            let _ = scope.remove();
+        },
+    );
+}
+
+#[test]
+fn verified_hook_phase2_freeze_does_not_hang_spawn() {
+    ensure_delegated_and_run("verified_hook_phase2_freeze_does_not_hang_spawn", |env| {
+        let root_clone = env.root.try_clone().unwrap();
+        let state_dir = env.state_dir.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let scope = root_clone.scope("phase2-verified").unwrap();
+            let leaf = scope.leaf("worker-1").unwrap();
+            let dir = state_dir.join("work");
+            fs::create_dir_all(&dir).unwrap();
+
+            scope.freeze_nowait().expect("freeze_nowait");
+            assert!(
+                scope
+                    .wait_frozen(Instant::now() + Duration::from_secs(3))
+                    .expect("wait_frozen"),
+                "scope must freeze"
+            );
+
+            // Simulate a §4.5 Verified hook that cannot acquire run.lock (returns
+            // emptied: false) while the child is frozen in Phase 2 after byte 1.
+            // Supervisor MUST NOT hang Command::spawn() AND MUST NOT blindly
+            // remove the leaf directory!
+            let hook_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let hook_calls_c = Arc::clone(&hook_calls);
+            let mut hook = |_leaf: &af_sandbox::cgroup::Leaf,
+                            _reason: af_sandbox::PostCleanupReason| {
+                hook_calls_c.fetch_add(1, Ordering::SeqCst);
+                Ok(af_sandbox::LeafCleanupStatus {
+                    emptied: false,
+                    removed: false,
+                })
+            };
+            let cmd = self_helper_cmd(
+                "verified_hook_phase2_freeze_does_not_hang_spawn",
+                "touch_marker",
+                &dir,
+            );
+            let out = supervise::run_admitted_in_leaf(
+                cmd,
+                Limits {
+                    timeout: Duration::from_millis(250),
+                    grace: Duration::from_secs(1),
+                    output_limit: 4096,
+                },
+                LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(2))
+                    .with_post_cleanup(&mut hook),
+                &mut |_| Ok(()),
+            )
+            .expect("Phase 2 Verified refusal must still unblock and return Outcome");
+
+            assert!(out.timed_out, "expected timed_out=true, got {out:?}");
+            assert!(
+                !out.quiescent,
+                "declined Verified hook must report quiescent=false"
+            );
+            assert!(
+                hook_calls.load(Ordering::SeqCst) >= 2,
+                "Phase 2 watchdog should retry Verified hook before direct-child unblock"
+            );
+            assert!(
+                scope.open_leaf("worker-1").unwrap().is_some(),
+                "af-sandbox must NOT remove leaf when Verified hook declines"
+            );
+            assert!(!dir.join("executed").exists());
+
+            let _ = scope.thaw();
+            let _ = leaf.kill(Instant::now() + Duration::from_secs(3));
+            let _ = leaf.remove();
+            let _ = scope.remove();
+            let _ = done_tx.send(());
+        });
+        assert!(
+            done_rx.recv_timeout(Duration::from_secs(10)).is_ok(),
+            "verified_hook_phase2_freeze_does_not_hang_spawn hung past 10s!"
+        );
+        handle
+            .join()
+            .expect("verified_hook_phase2_freeze_does_not_hang_spawn panicked");
+    });
+}
+
+#[test]
+fn after_admit_byte_runs_strictly_after_admit_callback() {
+    ensure_delegated_and_run(
+        "after_admit_byte_runs_strictly_after_admit_callback",
+        |env| {
+            let scope = env.root.scope("step7-order").unwrap();
+            let leaf = scope.leaf("worker-1").unwrap();
+            let dir = env.state_dir.join("work");
+            fs::create_dir_all(&dir).unwrap();
+
+            let events = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+            let ev1 = Arc::clone(&events);
+            let ev2 = Arc::clone(&events);
+            let mut after_cb = move || {
+                ev2.lock().unwrap().push("after_admit_byte");
+            };
+            let cmd = self_helper_cmd(
+                "after_admit_byte_runs_strictly_after_admit_callback",
+                "touch_marker",
+                &dir,
+            );
+            let out = supervise::run_admitted_in_leaf(
+                cmd,
+                default_limits(),
+                LeafAdmission::new(&leaf, StdioMode::Pipe, false, Duration::from_secs(5))
+                    .with_after_admit_byte(&mut after_cb),
+                &mut |_| {
+                    ev1.lock().unwrap().push("admit");
+                    Ok(())
+                },
+            )
+            .expect("run_admitted_in_leaf");
+            assert_eq!(out.exit_code, Some(0));
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["admit", "after_admit_byte"],
+                "§5.1 step 7 callback must fire strictly after admit + byte 1"
+            );
+
+            // When admit refuses, after_admit_byte MUST NOT run.
+            let leaf2 = scope.leaf("worker-2").unwrap();
+            let after_called = Arc::new(AtomicBool::new(false));
+            let ac_flag = Arc::clone(&after_called);
+            let mut after_cb2 = move || {
+                ac_flag.store(true, Ordering::SeqCst);
+            };
+            let cmd2 = self_helper_cmd(
+                "after_admit_byte_runs_strictly_after_admit_callback",
+                "touch_marker",
+                &dir,
+            );
+            let res2 = supervise::run_admitted_in_leaf(
+                cmd2,
+                default_limits(),
+                LeafAdmission::new(&leaf2, StdioMode::Pipe, false, Duration::from_secs(5))
+                    .with_after_admit_byte(&mut after_cb2),
+                &mut |_| Err(std::io::Error::other("refused")),
+            );
+            assert!(res2.is_err());
+            assert!(
+                !after_called.load(Ordering::SeqCst),
+                "after_admit_byte must NOT run when admission is refused"
+            );
             let _ = scope.remove();
         },
     );
