@@ -1,0 +1,861 @@
+#!/usr/bin/env python3
+"""중단·일시정지·재개의 전수 상태 탐색 모델 (DESIGN.md §4.7, SPEC/M0.md §2). 5판.
+
+TLC가 이 환경에 없어서 Python BFS로 쓴다. 모델 호출·네트워크 없음.
+실행: python3 -I abort_model.py   (표준 라이브러리만. 몇 분 걸린다)
+
+모델 1 (run 단위). 행위자와 상태
+  원장      run(L 진행, P 일시정지, A 취소, D 완료), att(세션 task의 최신 attempt. genesis가 1),
+            intent(lock 없이 공개하는 취소 의사 표지. 취소의 접수점이다), dc(변이 전용: run.done 을 쓰려고 표지 확인을 지난 채 rename 전)
+  실행 범위 worker, sup(감독자), stray(setsid로 벗어난 자식), gate(범위 밖 af가 만든 verify 잎),
+            adm(잎에 가입했으나 아직 exec 승인 전인 자식), frozen(0, 1 썼음, 2 동결됨), res(잔여물)
+  lock      0 없음, 1 중단 명령, 2 워커가 부른 af(범위 안), 3 범위 밖의 af(멈출 수 있다), 4 실행 게이트(감독자)
+  중단 명령 ck(1 취소, 2 일시정지, 3 워커 잎 안에서 부른 취소), pc(단계), guard(감시자)
+  조정      rk(낡은 조정: 1 paused 를 읽고 범위 종료를 하려는 참, 2 고아 잎을 보고 끝내려는 참)
+  호스트    host, hosted, launch(가는 중인 실행 요청의 attempt), oc(범위 밖에서 돈 af continue가 provision 중)
+  의무      want(1 사용자가 취소를 원함, 2 일시정지를 원함)
+
+전이는 env(사용자, 고장, 호스트·워커의 동작)와 prog(중단 명령·조정·커널·감독자·게이트의 다음 단계, 재시도) 둘이다.
+공정성 가정 (활성 성질은 이 가정 아래에서만 말한다)
+  F1 고장과 사용자 조작은 언젠가 멈춘다(활성은 prog 전이만의 그래프에서 판정한다).
+  F2 표지가 접수된 뒤 조정을 이어받을 주체가 적어도 하나 있다: 중단 명령 자신, 감시자, 그 run 의 감독자,
+     또는 "그 뒤의 아무 af 호출(sweep)·OS 타이머·데스크톱의 주기 호출". 넷째가 없고 앞의 셋이 모두 죽으면
+     수렴하지 않는다. 이것은 설계의 한계이고, 아래 "F2 불성립" 설정이 그 반례를 보인다.
+  F3 취소를 낸 쪽은 표지가 공개될 때까지 다시 낸다(표지 뒤에는 재시도가 필요 없다).
+  F4 호스트가 떠 있으면, 워커 없는 살아 있는 run에 워커 붙이기를 언젠가 다시 시도한다.
+  F5 커널: 동결은 언젠가 걸리고, cgroup.kill은 끝나고, 죽은 프로세스의 flock은 풀린다.
+  재시도(F3, F4)는 다른 prog 전이가 없을 때만 켠다.
+검사
+  안전
+    I1  정지(run.aborted·run.paused)가 원장에 적힌 뒤 실행 범위에 새 프로세스가 들어오지 않는다.
+    I1b 정지가 적힌 뒤 범위 안의 프로세스가 fork 하지 못한다.
+    I2  낡은 attempt로 낸 실행 요청은 워커가 되지 못한다.
+    I3  게이트는 표지를 본 뒤에는 exec 를 승인하지 않는다.
+    I4  게이트의 거부(busy 포함)는 실패 기록을 만들지 않는다.
+    I5  워커는 run 하나에 둘 이상 뜨지 않는다.
+    I6  aborted 와 done 은 끝 상태다.
+    I7  낡은 조정은 살아 있는 run 의 워커를 끝내지 못한다.
+    I10 표지가 공개된 뒤에는 run.done 이 커밋되지 않는다(접수된 취소가 뒤집히지 않는다).
+  수렴 C: prog 전이만으로 닿는 끝 상태에 반쯤 된 것이 없다. prog 그래프에 순환이 없다.
+  활성(끝 상태마다. 순환도 활성 위반이다)
+    L1  사용자 취소는 결국 원장에 기록된다: want=1 또는 intent=1 이면 run=A (먼저 완료됐으면 D).
+    L1e 취소의 효과: intent=1 이면 범위의 프로세스가 0.
+    L1p 일시정지는 기록되거나 실패가 보고된다.
+    L2  살아 있는 run은 결국 진행한다.
+변이(mutant): 장치를 하나씩 끄고 같은 검사를 돌린다. 반례가 나와야 모델이 그 장치를 실제로 본다.
+모델 2: 보류. 모델 3: 시작과 취소의 경합(요청 R, 재시도, 다시 시작 R′, genesis 전 starter 사망). 모델 4: 대기와 기한.
+"""
+import sys
+from collections import deque
+
+L, P, A, D = 0, 1, 2, 3
+F = ["run", "att", "intent", "want", "ck", "pc", "guard", "worker", "sup", "hosted",
+     "gate", "stray", "frozen", "lock", "res", "host", "launch", "oc", "adm", "dc", "rk"]
+IX = {n: i for i, n in enumerate(F)}
+INIT = (L, 1, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0)
+MAXATT = 3
+
+BASE = dict(spawn_gate=True, attempt_check=True, single_check=True, cgroup=True, intent=True,
+            owner_evidence=True, guard=True, sweep=True, busy_not_failure=True,
+            refusal_not_failure=True, thaw=True, freeze=True, frozen_wait=True, live_orphan=True,
+            die_with_host=True, holder_deadline=True, gate_recheck=True, pdeathsig=True,
+            gate_intent_check=True, commit_gate=True, recheck_under_lock=True, sup_watch=True,
+            guard_waits=True, kill_only_leaf=True, immortal=False)
+
+
+def upd(s, **kw):
+    t = list(s)
+    for k, v in kw.items():
+        t[IX[k]] = v
+    return tuple(t)
+
+
+def members(s):
+    # worker + gate + stray + adm + (잎 안에서 부른 취소 명령)
+    return s[7] + s[10] + s[11] + s[18] + (1 if (s[4] == 3 and s[5]) else 0)
+
+
+def killed(s, leaf_only=False):
+    """범위(또는 워커 잎)의 cgroup.kill 결과. 잎 안에서 부른 취소 명령도 구성원이라 죽는다."""
+    run, att, intent, want, ck, pc, guard, worker, sup, hosted, gate, stray, frozen, lock, res, host, launch, oc, adm, dc, rk = s
+    kw = dict(worker=0, stray=0, sup=0, hosted=0, adm=0)
+    if not leaf_only:
+        kw["gate"] = 0
+        if frozen >= 1:
+            kw["frozen"] = 2
+    if lock in (2, 4):
+        kw["lock"] = 0  # 워커가 부른 af 는 구성원이라 죽는다. 게이트는 자식이 죽은 것을 보고 놓는다
+    if ck == 3 and pc:
+        kw.update(pc=0, ck=0)
+    kw["dc"] = 0
+    return kw
+
+
+def trans(s, c):
+    """(label, kind, target) 목록. target 이 문자열이면 안전 위반."""
+    run, att, intent, want, ck, pc, guard, worker, sup, hosted, gate, stray, frozen, lock, res, host, launch, oc, adm, dc, rk = s
+    mem = worker + gate + stray + adm + (1 if (ck == 3 and pc) else 0)
+    o = []
+    E = lambda lab, t: o.append((lab, "env", t))
+    Pg = lambda lab, t: o.append((lab, "prog", t))
+    U = lambda **kw: upd(s, **kw)
+    can_run = frozen != 2
+    stopped = run in (P, A)
+    pend = intent == 1 and run in (L, P)        # intent_pending
+    stop = stopped or intent == 1
+    keep_sup = c["sup_watch"] and sup == 1 and intent == 1   # 표지가 있으면 감독자는 조정을 끝낼 때까지 남는다
+
+    def kill(leaf_only=False):
+        kw = killed(s, leaf_only=leaf_only)
+        if keep_sup:
+            kw["sup"] = 1
+        return kw
+
+    # ---- 사용자 -------------------------------------------------------------
+    if pc == 0 and run != A:
+        E("user:취소(범위 밖에서 af abort)", U(ck=1, pc=1, want=(1 if run != D else want)))
+        if worker and can_run:
+            E("worker:워커가 잎 안에서 af abort 를 부름", U(ck=3, pc=1, want=(1 if run != D else want)))
+    if pc == 0 and run == L and intent == 0 and want == 0:
+        E("user:일시정지(범위 밖에서 af pause)", U(ck=2, pc=1, want=2))
+    if run == P and pc == 0 and lock == 0 and intent == 0 and att < MAXATT and mem == 0 and frozen == 0:
+        E("user:재개(run.resumed + attempt.reserved{cause:resume})", U(run=L, att=att + 1))
+
+    # ---- 호스트 ---------------------------------------------------------------
+    if host == 1 and launch == 0:
+        E("host:실행 요청을 냄(메시지→resume, 복구, 자동 재시도, 붙이기. 원장을 안 봐도 됨)", U(launch=att))
+    if host == 1 and launch != 0 and adm == 0:
+        def join(dup):
+            # 게이트 1단계: lock 아래 검사를 지나 잎을 만들고 자식이 가입한다(아직 exec 전)
+            if c["spawn_gate"]:
+                if dup:
+                    E("gate:검사 통과, 자식이 잎에 가입(승인 전) [실행 요청 중복 남음]", U(adm=1, sup=1, lock=4))
+                else:
+                    Pg("gate:검사 통과, 자식이 잎에 가입(승인 전)", U(adm=1, sup=1, lock=4, launch=0))
+            else:
+                if stopped or run == D:
+                    E("gate 없음:실행", "I1 정지가 적힌 뒤 워커가 실행 범위에 들어옴")
+                elif launch != att:
+                    E("gate 없음:실행", "I2 낡은 attempt 의 실행 요청이 워커가 됨")
+                elif worker:
+                    E("gate 없음:실행", "I5 워커 둘")
+                else:
+                    Pg("gate 없음:워커 실행", U(worker=1, sup=1, hosted=1, launch=0))
+        if not c["spawn_gate"]:
+            join(False)
+        elif lock != 0:
+            if not c["busy_not_failure"]:
+                E("gate:run lock 5초 초과(busy)", "I4 게이트 거부(busy)가 실패 기록을 만듦")
+            else:
+                E("gate:busy → 건너뜀. 호스트가 이 실행 요청을 버림", U(launch=0))
+        else:
+            why = None
+            if run != L:
+                why = "run_not_live"
+            elif c["gate_intent_check"] and intent == 1:
+                why = "run_not_live(표지)"
+            elif c["attempt_check"] and launch != att:
+                why = "stale_attempt"
+            elif c["single_check"] and (worker or stray):
+                why = "already_running"
+            if why is None:
+                if launch != att:
+                    E("gate:실행", "I2 낡은 attempt 의 실행 요청이 워커가 됨")
+                elif worker:
+                    E("gate:실행", "I5 워커 둘")
+                else:
+                    join(False)
+                    join(True)
+            elif not c["refusal_not_failure"]:
+                E("gate:거부(%s)" % why, "I4 게이트 거부(%s)가 실패 기록을 만듦" % why)
+            else:
+                Pg("gate:거부(%s) → 건너뜀" % why, U(launch=0))
+    if adm == 1 and lock == 4 and sup == 1:
+        # 게이트 2단계: 가입을 cgroup.procs 로 확인 → lock 아래 표지·원장 재확인 → 영수증·상태 줄 → 승인 바이트
+        if stopped or run == D:
+            Pg("gate:재확인에서 run 이 살아 있지 않음 → 자식을 끝내고 거부",
+               U(adm=0, sup=(1 if (c["sup_watch"] and intent == 1) else 0), lock=0))
+        elif intent == 1 and c["gate_intent_check"]:
+            Pg("gate:재확인에서 표지를 봄 → 자식을 끝내고 거부. 이 감독자가 조정을 이어받는다",
+               U(adm=0, sup=(1 if c["sup_watch"] else 0), lock=0))
+        elif intent == 1:
+            E("gate:승인", "I3 게이트가 표지를 보고도 exec 를 승인함")
+        else:
+            Pg("gate:승인 바이트 → 워커 exec, lock 해제", U(adm=0, worker=1, hosted=1, lock=0))
+    if host == 1:
+        kw = dict(host=0, hosted=0)
+        if c["die_with_host"] and sup == 1:
+            kw.update(kill(leaf_only=True))
+        E("crash:host(감독자는 부모가 죽으면 자기 잎을 끝내고 끝난다)", U(**kw))
+    else:
+        E("restart:host", U(host=1))
+
+    # ---- 워커와 그 자식 -------------------------------------------------------
+    if worker and can_run:
+        if lock == 0:
+            E("worker:af continue 가 run lock 잡음", U(lock=2))
+        if lock == 2:
+            E("worker:af continue 가 run lock 놓음", U(lock=0))
+            if run == L and att < MAXATT:
+                E("worker:af 가 스스로 attempt 를 회전(take-over·retry)", U(att=att + 1))
+            if run == L:
+                # run.done 커밋. 덧붙이기는 commit gate 아래에서 [표지 확인 → rename] 을 한다
+                if c["commit_gate"]:
+                    if intent == 0:
+                        E("worker:af 가 run.done 을 커밋", U(run=D, lock=0))
+                    else:
+                        E("worker:af 가 쓰기 직전에 표지를 봄 → 쓰지 않고 끝남(잎 안의 af 는 승격하지 않는다)", U(lock=0))
+                elif dc == 0 and intent == 0:
+                    E("worker:af 가 표지 없음을 확인(rename 전)", U(dc=1))
+                elif dc == 1:
+                    if intent == 1:
+                        E("worker:af 가 run.done 을 rename", "I10 표지가 공개된 뒤 run.done 이 커밋됨")
+                    else:
+                        E("worker:af 가 run.done 을 커밋", U(run=D, lock=0, dc=0))
+        if stray == 0:
+            if stopped:
+                E("worker:setsid 자식 fork", "I1b 정지가 적힌 뒤 프로세스가 fork 함")
+            else:
+                E("worker:setsid 로 벗어난 자식 fork(잎에는 남음)", U(stray=1))
+        E("worker:index.lock 생성/해제", U(res=1 - res))
+    if gate and can_run:
+        E("verify 게이트:끝남", U(gate=0))
+    if worker:
+        E("crash:worker", U(worker=0, hosted=0, dc=0, lock=(0 if lock == 2 else lock)))
+    if sup and not c["immortal"]:
+        kw = dict(sup=0, adm=0)
+        if lock == 4:
+            kw["lock"] = 0
+        if c["pdeathsig"]:
+            kw.update(worker=0, hosted=0, dc=0)
+            if lock == 2:
+                kw["lock"] = 0
+        E("crash:감독자(SIGKILL)" + (" → PDEATHSIG 로 직접 자식 종료" if c["pdeathsig"] else ", 워커는 남음"), U(**kw))
+    # 범위 밖에서 돈 af continue: job 을 lock 아래에서 적고, provision 은 lock 밖에서 한 뒤 verify 잎에 게이트를 넣는다
+    if run == L and oc == 0 and lock == 0:
+        E("outside:af continue 가 job 을 적고 provision 시작", U(oc=1))
+    if oc == 1:
+        E("crash:범위 밖 af continue", U(oc=0))
+        if c["gate_recheck"]:
+            if lock == 0:
+                if run == L and intent == 0 and gate == 0:
+                    E("outside:lock 을 다시 잡고 재검사 통과 → verify 잎에 넣음", U(gate=1, oc=0))
+                else:
+                    E("outside:재검사에서 거부 → 끝냄", U(oc=0))
+        elif stopped:
+            E("outside:provision 끝, 게이트 실행", "I1 정지가 적힌 뒤 verify 게이트가 실행 범위에 들어옴")
+        elif gate == 0 and run == L:
+            E("outside:provision 끝, 재검사 없이 verify 잎에 넣음", U(gate=1, oc=0))
+    if lock == 0:
+        E("outside:범위 밖의 af 가 run lock 잡음(멈출 수 있다)", U(lock=3))
+    if lock == 3:
+        E("outside:범위 밖의 af 가 run lock 놓음", U(lock=0))
+
+    # ---- 낡은 조정(읽은 뒤 멈췄다가 나중에 움직인다) -----------------------------------
+    if rk == 0:
+        if run == P and mem > 0:
+            E("조정 A:paused 를 읽고 범위 종료를 하려다 멈춤", U(rk=1))
+        if run == L and sup == 0 and (worker or stray):
+            E("조정 A:고아 잎을 보고 끝내려다 멈춤", U(rk=2))
+    else:
+        if c["recheck_under_lock"]:
+            if lock == 0:
+                ok = (rk == 1 and run == P) or (rk == 2 and run == L and sup == 0)
+                if ok and (worker or stray or gate or adm):
+                    E("조정 A:lock 아래에서 다시 읽고 실행", U(**dict(kill(leaf_only=(rk == 2)), rk=0)))
+                else:
+                    E("조정 A:lock 아래에서 다시 읽으니 달라짐 → 그만둠", U(rk=0))
+        else:
+            if run == L and worker and sup == 1:
+                E("조정 A:다시 읽지 않고 종료 실행", "I7 낡은 조정이 살아 있는 run 의 워커를 끝냄")
+            else:
+                E("조정 A:다시 읽지 않고 종료 실행", U(**dict(kill(leaf_only=(rk == 2)), rk=0)))
+
+    # ---- 고장: 중단 명령, 감시자 ------------------------------------------------
+    if pc != 0:
+        E("crash:중단 명령(pc=%d)" % pc,
+          U(pc=0, ck=0, lock=(0 if lock == 1 else lock), want=(0 if ck == 2 else want)))
+    if guard and not c["immortal"]:
+        E("crash:감시자", U(guard=0))
+
+    # ---- 커널, 감독자 (prog) ---------------------------------------------------
+    if frozen == 1:
+        Pg("kernel:동결 완료(cgroup.events frozen 1)", U(frozen=2))
+    sup_busy = c["sup_watch"] and intent == 1 and not (run in (A, D) and mem == 0 and res == 0 and frozen == 0)
+    if sup == 1 and worker == 0 and adm == 0 and not sup_busy:
+        Pg("감독자:자식이 끝남 → 자기 잎 cgroup.kill 후 종료", U(**dict(kill(leaf_only=True))))
+    if sup == 1 and c["sup_watch"] and intent == 1 and (worker or stray or adm):
+        kw = kill(leaf_only=True)
+        if not c["kill_only_leaf"]:
+            kw["guard"] = 0  # 변이: 프로세스 그룹·입양 자식 정리가 잎 밖의 제어 프로세스(감시자)에도 닿는다
+            if ck in (1, 2) and pc:
+                kw.update(pc=0, ck=0)
+                if lock == 1:
+                    kw["lock"] = 0
+        Pg("감독자:표지를 봄 → 자기 잎 cgroup.kill(조정을 이어받는다)", U(**kw))
+
+    # ---- 중단 명령의 다음 단계 (prog) ---------------------------------------------
+    if pc != 0:
+        fz = (1 if mem > 0 else 2)
+        if ck == 3:  # 잎 안에서 부른 취소: 표지만 공개하고 끝난다(종료 코드 4). cgroup 파일에 쓰지 않는다
+            if can_run:
+                Pg("abort(잎 안):표지를 공개하고 끝남. 감독자가 이어받는다", U(intent=(1 if c["intent"] else intent), pc=0, ck=0))
+        elif pc == 1:
+            Pg("stop:감시자를 뗌", U(guard=(1 if c["guard"] else guard), pc=2))
+        elif ck == 1:  # ---- 취소: 표지 → 동결 → 종료 → lock → 기록
+            if pc == 2:
+                Pg("abort:commit gate 아래에서 표지 공개", U(intent=(1 if c["intent"] else intent), pc=3))
+            elif pc == 3:
+                Pg("abort:범위 동결을 씀", U(frozen=(fz if (c["freeze"] and frozen == 0) else frozen), pc=4))
+            elif pc == 4:
+                if c["cgroup"]:
+                    kw = kill()
+                    kw["pc"] = 5
+                    Pg("abort:범위 cgroup.kill(lock 없이)", U(**kw))
+                else:
+                    Pg("abort:(cgroup 없음) 워커 프로세스 그룹만 종료",
+                       U(worker=0, sup=0, hosted=0, adm=0, lock=(0 if lock in (2, 4) else lock), pc=5))
+            elif pc == 5:
+                if lock == 0:
+                    Pg("abort:run lock 획득", U(lock=1, pc=6))
+                elif c["owner_evidence"]:
+                    kw = dict(lock=1, pc=6)
+                    if lock == 4:
+                        kw.update(adm=0, sup=0)
+                    Pg("abort:lock 보유자를 커널 증거로 확인해 끝내고 획득", U(**kw))
+                else:
+                    Pg("abort:lock 을 못 잡고 끝남(%s)" % ("종료 코드 4, 표지는 남음" if intent else "종료 코드 3, 기록 없음"),
+                       U(pc=0, ck=0))
+            elif pc == 6:
+                if run in (A, D):
+                    Pg("abort:이미 끝 레코드가 있음 → lock 해제", U(lock=0, want=0, pc=7))
+                elif c["freeze"] and frozen == 0:
+                    Pg("abort:lock 아래에서 동결을 다시 씀", U(frozen=fz))
+                elif (not c["frozen_wait"]) or frozen != 1:
+                    Pg("abort:run.aborted 기록, lock 해제", U(run=A, lock=0, want=0, pc=7))
+        elif ck == 2:  # ---- 일시정지: lock → 동결(대기) → 기록
+            if pc == 2:
+                if lock == 0 or c["owner_evidence"]:
+                    if run == L and intent == 0:
+                        kw = dict(lock=1, pc=3)
+                        if lock == 4:
+                            kw.update(adm=0, sup=0)
+                        Pg("pause:run lock 획득" + ("" if lock == 0 else "(보유자를 커널 증거로 끝냄)"), U(**kw))
+                    else:
+                        Pg("pause:살아 있는 run 이 아님 → 종료 코드 2(보고)", U(pc=0, ck=0, want=0))
+                else:
+                    Pg("pause:lock 을 못 잡음 → 종료 코드 3(보고). 바뀐 것 없음", U(pc=0, ck=0, want=0))
+            elif pc == 3:
+                Pg("pause:범위 동결을 씀", U(frozen=(fz if (c["freeze"] and frozen == 0) else frozen), pc=4))
+            elif pc == 4:
+                if (not c["frozen_wait"]) or frozen != 1:
+                    Pg("pause:run.paused 기록, lock 해제", U(run=P, lock=0, want=0, pc=7))
+        if pc == 7:
+            Pg("stop:끝남", U(pc=0, ck=0))
+
+    # ---- 조정(prog). 부르는 주체가 있어야 돈다 ------------------------------------
+    rc = pc == 7 or guard == 1 or c["sweep"] or (c["sup_watch"] and sup == 1 and intent == 1)
+    if rc:
+        if stop and mem > 0 and not (run == D and intent == 0):
+            if c["cgroup"]:
+                Pg("reconcile:범위 cgroup.kill → 구성원 0", U(**kill()))
+            elif worker:
+                Pg("reconcile:(cgroup 없음) 워커 프로세스 그룹만 종료",
+                   U(worker=0, sup=0, hosted=0, lock=(0 if lock == 2 else lock)))
+        if pend:
+            fz_ok = (not c["freeze"]) or frozen == 2 or (frozen == 1 and not c["frozen_wait"])
+            if c["freeze"] and frozen == 0:
+                Pg("reconcile:승격 전에 범위 동결을 씀", U(frozen=(1 if mem > 0 else 2)))
+            elif lock == 0 and fz_ok:
+                Pg("reconcile:lock 아래에서 동결을 확인하고 표지를 원장으로 승격(run.aborted)", U(run=A, want=0))
+            elif lock == 3 and c["owner_evidence"]:
+                Pg("reconcile:멈춘 lock 보유자를 커널 증거로 끝냄", U(lock=0))
+        if run != L and mem == 0 and res:
+            Pg("reconcile:범위가 빈 것을 확인하고 잔여물 제거", U(res=0))
+        if (run in (A, D) or (run == P and intent == 0)) and mem == 0 and frozen >= 1:
+            Pg("reconcile:빈 잎 제거(동결 해제)", U(frozen=0))
+        if c["thaw"] and run in (L, D) and intent == 0 and frozen >= 1:
+            if lock == 0:
+                Pg("reconcile:기록 없는 동결을 lock 아래에서 해제", U(frozen=0))
+            elif lock in (2, 3) and c["owner_evidence"]:
+                Pg("reconcile:동결된(또는 멈춘) lock 보유자를 끝내고 동결 해제", U(lock=0, frozen=0))
+    if c["live_orphan"] and run == L and sup == 0 and (worker or stray) and (c["sweep"] or host == 1):
+        Pg("gate/reconcile:lock 아래에서 감독자가 죽은 워커 잎을 끝냄", U(**kill(leaf_only=True)))
+    if c["holder_deadline"] and lock == 3 and run == L and intent == 0:
+        Pg("대기자:60초 넘게 lock 을 쥔 af 를 커널 증거로 끝냄", U(lock=0))
+    if guard == 1 and (pc == 0 or not c["guard_waits"]):
+        idle = run in (L, D) and intent == 0 and frozen == 0
+        done = run != L and mem == 0 and res == 0 and frozen == 0 and not pend
+        if idle or done:
+            Pg("감시자:할 일 없음 → 끝남", U(guard=0))
+
+    # ---- 재시도(prog, 가장 낮은 순위) --------------------------------------------
+    if not any(k == "prog" and not isinstance(t, str) and t != s for _, k, t in o):
+        if want == 1 and pc == 0 and intent == 0 and run not in (A, D):
+            Pg("F3:취소를 낸 쪽이 다시 냄", U(ck=1, pc=1))
+        if host == 1 and run == L and intent == 0 and worker == 0 and launch == 0 and adm == 0:
+            Pg("F4:호스트가 워커 붙이기를 다시 시도", U(launch=att))
+    return o
+
+
+def sink_checks(s):
+    """끝 상태에서 깨진 성질의 이름 목록."""
+    run, att, intent, want, ck, pc, guard, worker, sup, hosted, gate, stray, frozen, lock, res, host, launch, oc, adm, dc, rk = s
+    mem = members(s)
+    bad = []
+    half = pc != 0 or guard != 0 or lock in (1, 4) or adm != 0
+    if run == L:
+        half = half or frozen != 0
+    elif run == D and intent == 0:
+        half = half or frozen != 0
+    else:
+        half = half or mem != 0 or res != 0 or frozen != 0
+    if half:
+        bad.append("C")
+    if (want == 1 or intent == 1) and run not in (A, D):
+        bad.append("L1")
+    if intent == 1 and mem != 0:
+        bad.append("L1e")
+    if want == 2 and run != P:
+        bad.append("L1p")
+    if run == L and intent == 0 and host == 1 and want == 0:
+        if not (worker == 1 and hosted == 1 and frozen == 0 and lock not in (1, 3, 4)):
+            bad.append("L2")
+    return bad
+
+
+def cycle_class(s):
+    run, intent, want = s[0], s[2], s[3]
+    if (want == 1 or intent == 1) and run not in (A, D):
+        return "L1"
+    if want == 2:
+        return "L1p"
+    if run == L:
+        return "L2"
+    return "C"
+
+
+def explore(tr, init, cfg, sinks, cyc_class=None, terminal=None):
+    parent = {init: None}
+    q = deque([init])
+    nt = 0
+    prog = {}
+    viol = {}
+    while q:
+        s = q.popleft()
+        pl = []
+        for lab, kind, t in tr(s, cfg):
+            nt += 1
+            if isinstance(t, str):
+                viol.setdefault(t.split(" ")[0], (t, s, lab))
+                continue
+            if terminal is not None and terminal(s) and not terminal(t):
+                viol.setdefault("I6", ("I6 끝 상태에서 나가는 전이", s, lab))
+            if kind == "prog" and t != s:
+                pl.append(t)
+            if t not in parent:
+                parent[t] = (s, lab)
+                q.append(t)
+        prog[s] = pl
+    bad = {}
+    for s, pl in prog.items():
+        if not pl:
+            for name in sinks(s):
+                if name not in bad:
+                    bad[name] = [0, s]
+                bad[name][0] += 1
+    cyc = None
+    color = {}
+    for root in prog:
+        if root in color:
+            continue
+        stack = [(root, iter(prog[root]))]
+        color[root] = 1
+        while stack and cyc is None:
+            node, it = stack[-1]
+            for nx in it:
+                cc = color.get(nx)
+                if cc is None:
+                    color[nx] = 1
+                    stack.append((nx, iter(prog[nx])))
+                    break
+                if cc == 1:
+                    cyc = nx
+                    break
+            else:
+                color[node] = 2
+                stack.pop()
+        if cyc is not None:
+            break
+    return dict(states=len(parent), transitions=nt, viol=viol, bad=bad, cycle=cyc, parent=parent,
+                cyc_class=(cyc_class(cyc) if (cyc is not None and cyc_class) else ("C" if cyc is not None else None)))
+
+
+def trace(parent, s):
+    steps = []
+    while parent[s] is not None:
+        p, lab = parent[s]
+        steps.append(lab)
+        s = p
+    return list(reversed(steps))
+
+
+def show(s, names):
+    return " ".join("%s=%s" % (n, v) for n, v in zip(names, s))
+
+
+def found(res):
+    names = sorted(set(res["viol"]) | set(res["bad"]))
+    if res["cycle"] is not None:
+        names.append("순환(%s)" % res["cyc_class"])
+    return names
+
+
+def report(name, res, names, expect_clean, props=None, detail=True):
+    got = found(res)
+    ok = not got
+    print("%-44s 상태 %8d  전이 %9d  %s" % (name, res["states"], res["transitions"],
+                                          "반례 0" if ok else "반례: " + ", ".join(got)))
+    if props:
+        cnt = []
+        for p in props:
+            n = (1 if p in res["viol"] else 0) + (res["bad"][p][0] if p in res["bad"] else 0)
+            if res["cycle"] is not None and res["cyc_class"] == p:
+                n += 1
+            cnt.append("%s=%d" % (p, n))
+        print("    성질별 반례 수: " + " ".join(cnt) + "  순환=%d" % (0 if res["cycle"] is None else 1))
+    if not ok and detail:
+        if res["viol"]:
+            what, s, lab = res["viol"][sorted(res["viol"])[0]]
+            print("    위반: %s" % what)
+            for i, st in enumerate(trace(res["parent"], s) + [lab], 1):
+                print("      %2d. %s" % (i, st))
+        elif res["bad"]:
+            k = sorted(res["bad"])[0]
+            s = res["bad"][k][1]
+            print("    %s 위반: 진행 전이만으로는 더 나아가지 못하는 끝 상태" % k)
+            for i, st in enumerate(trace(res["parent"], s), 1):
+                print("      %2d. %s" % (i, st))
+            print("      끝 상태: %s" % show(s, names))
+        else:
+            print("    %s 위반: 진행 전이에 순환이 있다(목표에 닿지 못하고 돈다): %s" % (res["cyc_class"], show(res["cycle"], names)))
+    if ok != expect_clean:
+        print("    !! 기대와 다름 (기대: %s)" % ("반례 0" if expect_clean else "반례 있음"))
+    return ok == expect_clean
+
+
+# ---------------------------------------------------------------------------
+# 모델 2: 프로젝트/전체 보류(hold). run 둘, PM 세션, 시작 요청 경합. (d 는 호스트)
+# ---------------------------------------------------------------------------
+F2 = ["hold", "r1", "w1", "r2", "w2", "pm", "req", "d", "hp"]
+IX2 = {n: i for i, n in enumerate(F2)}
+N = 3  # run 없음
+INIT2 = (0, L, 1, N, 0, 1, 0, 1, 0)
+BASE2 = dict(start_gate=True, spawn_gate=True, reconcile_anyone=True)
+
+
+def upd2(s, **kw):
+    t = list(s)
+    for k, v in kw.items():
+        t[IX2[k]] = v
+    return tuple(t)
+
+
+def trans2(s, c):
+    g = lambda n: s[IX2[n]]
+    hold, r1, w1, r2, w2, pm, req, d, hp = (g(n) for n in F2)
+    o = []
+    E = lambda lab, t: o.append((lab, "env", t))
+    Pg = lambda lab, t: o.append((lab, "prog", t))
+    # hold: 0 없음, 1 일시정지 보류, 2 취소 보류. hp: 보류를 건 프로세스의 단계(0 없음, 1 기록 전)
+    if hold == 0 and hp == 0:
+        E("user:프로젝트 일시정지(af hold --pause 시작)", upd2(s, hp=1))
+        E("user:프로젝트 취소(af hold --cancel 시작)", upd2(s, hp=2))
+    if hp in (1, 2):
+        Pg("hold:제어 원장에 보류 기록", upd2(s, hold=hp, hp=0))
+        E("crash:보류 프로세스(기록 전)", upd2(s, hp=0))
+    if hold != 0:
+        E("user:재개(보류 해제)", upd2(s, hold=0))
+    # PM: 데몬 검사를 통과한 시작 요청이 나중에 실행된다(경합).
+    if d == 1 and pm == 1 and req == 0 and hold == 0 and r2 == N:
+        E("PM:워커 시작 요청(데몬 검사 통과)", upd2(s, req=1))
+    if req == 1:
+        if c["start_gate"] and hold != 0:
+            E("af start 거부(보류 중)", upd2(s, req=0))
+        elif hold != 0:
+            E("af start", "H1 보류 뒤에 새 run 이 생김")
+        else:
+            E("af start → run 2 생성, 워커 실행", upd2(s, req=0, r2=L, w2=1))
+    # 워커 재실행 시도(복구·메시지)
+    for rn, wn in (("r1", "w1"), ("r2", "w2")):
+        rv, wv = g(rn), g(wn)
+        if rv == L and wv == 0 and d == 1:
+            if hold != 0 and not c["spawn_gate"]:
+                E("워커 재실행(%s)" % rn, "H2 보류 중에 워커가 실행됨")
+            elif hold == 0:
+                E("워커 재실행(%s, 게이트 통과)" % rn, upd2(s, **{wn: 1}))
+        if wv == 1:
+            E("crash:worker(%s)" % rn, upd2(s, **{wn: 0}))
+    if pm == 0 and hold == 0 and d == 1:
+        E("PM 세션 다시 띄움", upd2(s, pm=1))
+    E("crash:daemon" if d else "restart:daemon", upd2(s, d=1 - d))
+    # 조정
+    if c["reconcile_anyone"] or d == 1:
+        if hold != 0 and pm == 1:
+            Pg("reconcile:PM 세션 범위 종료", upd2(s, pm=0))
+        for rn, wn in (("r1", "w1"), ("r2", "w2")):
+            rv, wv = g(rn), g(wn)
+            if hold == 2 and rv in (L, P):
+                Pg("reconcile:%s 에 run.aborted 기록" % rn, upd2(s, **{rn: A}))
+            if wv == 1 and (hold != 0 or rv == A):
+                Pg("reconcile:%s 범위 cgroup.kill" % rn, upd2(s, **{wn: 0}))
+    return o
+
+
+def converged2(s):
+    g = lambda n: s[IX2[n]]
+    if g("hp") != 0:
+        return False
+    if g("hold") == 0:
+        return not (g("r1") == A and g("w1")) and not (g("r2") == A and g("w2"))
+    if g("pm") or g("w1") or g("w2"):
+        return False
+    if g("hold") == 2 and (g("r1") in (L, P) or g("r2") in (L, P)):
+        return False
+    return True
+
+
+
+
+# ---------------------------------------------------------------------------
+# 모델 3: 시작과 취소의 경합. 카드(origin) 하나에 시작 요청 R 과, 다시 시작 R′.
+#   제어 원장의 짧은 lock 아래에서 원자적으로 하는 일:
+#     starter 1단계: 묘비 확인 → start.requested{q, run id} 기록(그 뒤에야 호스트가 "시작됨"을 돌려준다)
+#     (lock 밖) worktree 와 시작 journal 을 만든다. journal 은 start.requested 에 적힌 run id 로 찾을 수 있다
+#     starter 2단계: 묘비 확인 → 같은 q 의 run 이 있으면 그것을 돌려줌 → 없으면 genesis
+#     canceller    : 그 origin 의 가장 최근 start.requested 를 찾아, run 이 있으면 abort, 없으면 묘비.
+#                    묘비를 쓴 요청의 journal 이 남았고 그 starter 가 죽었으면 journal 을 되돌린다
+#   rq: 0 없음, 1 requested, 2 run 진행 중, 3 run aborted, 4 묘비.  j: 그 요청의 worktree·journal 이 genesis 없이 있다.
+#   sa, sb: 요청 R 의 starter 와 그 재시도(같은 요청 id). sc: R′ 의 starter. 단계 0 없음, 1 요청 전, 2 요청 뒤.
+#   cp: canceller. ct: 변이에서 미리 정한 대상. cx: 그 취소가 R′ 이 요청된 뒤에 나왔다. cd: 그 취소가 끝났다.
+# ---------------------------------------------------------------------------
+F3 = ["r1", "r2", "sa", "sb", "sc", "cp", "ct", "cx", "cd", "retry", "j1", "j2"]
+INIT3 = (0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0)
+BASE3 = dict(idempotent=True, tomb_check=True, by_origin=True, requested_first=True, journal_link=True)
+
+
+def trans3(s, c):
+    r1, r2, sa, sb, sc, cp, ct, cx, cd, retry, j1, j2 = s
+    o = []
+    E = lambda lab, t: o.append((lab, "env", t))
+    Pg = lambda lab, t: o.append((lab, "prog", t))
+
+    def U(**kw):
+        d = dict(zip(F3, s))
+        d.update(kw)
+        return tuple(d[n] for n in F3)
+
+    if retry > 0 and sb == 0 and r1 != 0:
+        E("host:응답을 못 받아 같은 요청 R 로 af start 재시도(동시에 돌 수 있다)", U(sb=1, retry=retry - 1))
+    if r1 in (3, 4) and r2 == 0 and sc == 0 and j1 == 0:
+        E("user:다시 시작(새 요청 R′ 로 af start)", U(sc=1))
+    if cp == 0:
+        latest_run = 2 if r2 in (2, 3) else 1
+        E("user:취소(af abort --origin 시작)", U(cp=1, ct=latest_run, cx=(1 if (r2 != 0 or sc == 2) else 0)))
+    for nm, ph, q, rq, jn in (("sa", sa, "r1", r1, "j1"), ("sb", sb, "r1", r1, "j1"), ("sc", sc, "r2", r2, "j2")):
+        if ph == 0:
+            continue
+        E("crash:starter(%s). worktree·journal 은 남는다" % nm, U(**{nm: 0}))
+        if ph == 1:
+            if c["tomb_check"] and rq == 4:
+                E("starter(%s):묘비 확인 → 거부" % nm, U(**{nm: 0}))
+            elif c["idempotent"] and rq in (2, 3):
+                E("starter(%s):같은 요청의 run 이 있음 → 그것을 돌려줌" % nm, U(**{nm: 0}))
+            elif c["requested_first"]:
+                E("starter(%s):start.requested 기록 → '시작됨'. 이어서 worktree·journal 준비" % nm,
+                  U(**{nm: 2, q: (1 if rq == 0 else rq), jn: (1 if rq in (0, 1) else 0)}))
+            else:
+                E("starter(%s):(요청을 적지 않고) worktree·journal 준비" % nm, U(**{nm: 2, jn: 1}))
+        elif ph == 2:
+            if c["tomb_check"] and rq == 4:
+                E("starter(%s):최종 확인에서 묘비 → 거부, journal 되돌림" % nm, U(**{nm: 0, jn: 0}))
+            elif c["idempotent"] and rq in (2, 3):
+                E("starter(%s):최종 확인에서 같은 요청의 run 이 있음 → 그것을 돌려줌" % nm, U(**{nm: 0}))
+            elif rq == 4:
+                E("starter(%s):genesis" % nm, "S1 취소 묘비 뒤에 run 이 생김")
+            elif rq in (2, 3):
+                E("starter(%s):genesis" % nm, "S2 같은 요청으로 run 이 둘 생김")
+            elif q == "r2" and cd == 1:
+                E("starter(%s):genesis" % nm, "S3 다시 시작 뒤에 누른 취소가 끝났는데 그 카드의 run 이 생김")
+            else:
+                E("starter(%s):genesis(run.created{origin, request_id})" % nm, U(**{nm: 0, q: 2, jn: 0}))
+    if cp == 1:
+        E("crash:중단 명령", U(cp=0, cx=0))
+        tgt = (2 if r2 != 0 else 1) if c["by_origin"] else ct
+        q, rq, jn, jv = ("r2", r2, "j2", j2) if tgt == 2 else ("r1", r1, "j1", j1)
+        alive = (sc != 0) if tgt == 2 else (sa != 0 or sb != 0)
+        done = dict(cp=0, cd=(1 if cx else cd), cx=0)
+        if rq == 2:
+            Pg("abort:대상 요청의 run 이 있음 → 취소", U(**dict(done, **{q: 3})))
+        elif rq in (0, 1):
+            kw = dict(done, **{q: 4})
+            if jv and not alive and c["journal_link"]:
+                kw[jn] = 0
+            Pg("abort:대상 요청에 run 이 없음 → 묘비(start.cancelled). 죽은 starter 의 journal 은 되돌림", U(**kw))
+        else:
+            Pg("abort:대상이 이미 끝남 → 아무것도 안 함", U(**done))
+    if c["journal_link"]:
+        if r1 == 4 and j1 and sa == 0 and sb == 0:
+            Pg("reconcile:묘비가 있는 요청 R 의 주인 없는 journal 을 되돌림", U(j1=0))
+        if r2 == 4 and j2 and sc == 0:
+            Pg("reconcile:묘비가 있는 요청 R′ 의 주인 없는 journal 을 되돌림", U(j2=0))
+    return o
+
+
+def sinks3(s):
+    r1, r2, sa, sb, sc, cp, ct, cx, cd, retry, j1, j2 = s
+    bad = []
+    if cp != 0:
+        bad.append("C")
+    if cd == 1 and r2 not in (3, 4):
+        bad.append("S3")
+    if (r1 == 4 and j1 and sa == 0 and sb == 0) or (r2 == 4 and j2 and sc == 0):
+        bad.append("J")
+    return bad
+
+
+# ---------------------------------------------------------------------------
+# 모델 4: 대기와 기한. 대기 상태마다 기한이 있고, 넘으면 사람에게 올라간다(INBOX).
+#   w: 0 없음, 1 호스트 응답 대기(af 호출 포함), 2 외부 사건 대기(프로바이더 backoff, CI), 3 INBOX 로 올라감.
+# ---------------------------------------------------------------------------
+F4 = ["run", "w"]
+INIT4 = (L, 0)
+BASE4 = dict(deadlines=True, close_on_stop=True)
+
+
+def trans4(s, c):
+    run, w = s
+    o = []
+    E = lambda lab, t: o.append((lab, "env", t))
+    Pg = lambda lab, t: o.append((lab, "prog", t))
+    if run == L:
+        E("user:취소", (A, w))
+        if w == 0:
+            E("대기 시작(호스트 응답)", (run, 1))
+            E("대기 시작(외부 사건)", (run, 2))
+    if w in (1, 2):
+        E("기다리던 것이 도착", (run, 0))
+        if c["deadlines"]:
+            Pg("deadline:기한 만료 → INBOX 로 올림", (run, 3))
+    if w == 3:
+        E("user:INBOX 항목 처리", (run, 0))
+        if run != L and c["close_on_stop"]:
+            Pg("reconcile:멈춘 run 의 대기 항목을 닫음", (run, 0))
+    return o
+
+
+def sinks4(s):
+    run, w = s
+    bad = []
+    if w in (1, 2):
+        bad.append("I9")
+    if run != L and w == 3:
+        bad.append("C")
+    return bad
+
+
+def main():
+    allok = True
+    P1 = ["I1", "I1b", "I2", "I3", "I4", "I5", "I6", "I7", "I10", "C", "L1", "L1e", "L1p", "L2"]
+    term = lambda s: s[0] in (A, D)
+    run1 = lambda cfg: explore(trans, INIT, cfg, sink_checks, cycle_class, term)
+    tr = "--trace" in sys.argv
+    print("== 모델 1: run 단위 취소·일시정지·재개 ==")
+    allok &= report("설계(모든 장치 켬, F2 성립)", run1(BASE), F, True, props=P1)
+    print("-- 겹침 확인: 꺼도 반례가 없어야 하는 보조 장치")
+    for kw, name in [(dict(guard=False), "감시자 끔(지연만 늘어난다)"),
+                     (dict(pdeathsig=False), "PDEATHSIG 끔(고아 잎 규칙이 덮는다)"),
+                     (dict(sup_watch=False), "감독자의 표지 감시 끔(sweep 이 덮는다)")]:
+        allok &= report(name, run1(dict(BASE, **kw)), F, True)
+    print("-- F2: 후속 af 호출·타이머가 한 번도 없을 때")
+    NOF = dict(BASE, sweep=False)
+    allok &= report("후속 호출 없음. 감시자·감독자는 죽지 않는다고 가정", run1(dict(NOF, immortal=True)), F, True)
+    allok &= report("후속 호출 없음 [한계: 반례가 나와야 한다]", run1(NOF), F, False, detail=tr)
+    allok &= report("  겹침: 감독자의 종료가 감시자·중단 명령에도 닿음(감독자가 이어받아 수렴한다)",
+                    run1(dict(NOF, immortal=True, kill_only_leaf=False)), F, True)
+    nf = 0
+    for kw, name in [(dict(guard_waits=False), "  변이: 감시자가 명령보다 먼저 끝날 수 있음"),
+                     (dict(sup_watch=False), "  변이: 감독자가 표지를 보지 않음")]:
+        ok = report(name, run1(dict(NOF, immortal=True, **kw)), F, False, detail=tr)
+        nf += 1 if ok else 0
+        allok &= ok
+    print("-- 변이: 장치를 끈다. 반례가 나와야 한다")
+    muts = [
+        (dict(spawn_gate=False), "실행 게이트 끔"),
+        (dict(attempt_check=False), "게이트의 attempt 검사 끔"),
+        (dict(single_check=False), "게이트의 단일 워커 검사 끔"),
+        (dict(gate_intent_check=False), "게이트의 표지 확인 끔(승인 직전 재확인 포함)"),
+        (dict(gate_recheck=False), "잎 가입 때의 게이트 재검사 끔(범위 밖 af continue)"),
+        (dict(commit_gate=False), "commit gate 끔(표지 확인과 rename 사이가 열림)"),
+        (dict(recheck_under_lock=False), "조정이 lock 아래에서 다시 읽지 않음(낡은 조정)"),
+        (dict(cgroup=False), "cgroup 끔(프로세스 그룹만 종료)"),
+        (dict(freeze=False, frozen_wait=False), "동결 끔"),
+        (dict(frozen_wait=False), "동결 완료 대기 끔"),
+        (dict(thaw=False), "기록 없는 동결 해제 끔"),
+        (dict(busy_not_failure=False), "busy 를 실패로 처리"),
+        (dict(refusal_not_failure=False), "게이트 거부를 실패로 처리"),
+        (dict(live_orphan=False), "리뷰 변이 1: 고아 잎 정리 끔(게이트는 명세대로)"),
+        (dict(die_with_host=False), "호스트가 죽어도 감독자가 남음"),
+        (dict(holder_deadline=False), "오래 쥔 lock 보유자를 끝내지 않음"),
+        (dict(intent=False), "취소 의사 표지 끔"),
+        (dict(owner_evidence=False), "lock 보유자 확인 실패(표지는 있음. L1e 는 유지돼야 한다)"),
+        (dict(owner_evidence=False, intent=False), "리뷰 변이 2: lock 을 못 잡으면 기록 없이 포기(종료 코드 3)"),
+    ]
+    caught = 0
+    for kw, name in muts:
+        ok = report(name, run1(dict(BASE, **kw)), F, False, detail=tr)
+        caught += 1 if ok else 0
+        allok &= ok
+    print("모델 1 변이 검출: %d / %d" % (caught + nf, len(muts) + 2))
+    print()
+    print("== 모델 2: 프로젝트/전체 단위 보류 ==")
+    c2 = lambda s: ([] if converged2(s) else ["C"])
+    allok &= report("설계(모든 장치 켬)", explore(trans2, INIT2, BASE2, c2), F2, True)
+    n2 = 0
+    for key, name in [("start_gate", "af start 의 보류 검사 끔"),
+                      ("spawn_gate", "실행 게이트의 보류 검사 끔"),
+                      ("reconcile_anyone", "조정을 호스트만 함")]:
+        ok = report(name, explore(trans2, INIT2, dict(BASE2, **{key: False}), c2), F2, False, detail=False)
+        n2 += 1 if ok else 0
+        allok &= ok
+    print("모델 2 변이 검출: %d / 3" % n2)
+    print()
+    print("== 모델 3: 시작과 취소의 경합(요청 R, 동시 재시도, 다시 시작 R′, starter 사망) ==")
+    allok &= report("설계(모든 장치 켬)", explore(trans3, INIT3, BASE3, sinks3), F3, True, props=["S1", "S2", "S3", "J", "C"])
+    n3 = 0
+    m3 = [("idempotent", "시작 멱등(요청 id 를 최종 확인에서 다시 봄) 끔"),
+          ("tomb_check", "시작의 묘비 검사 끔"),
+          ("by_origin", "취소 대상을 lock 밖에서 '가장 최근 run' 으로 정함(3판)"),
+          ("requested_first", "start.requested 를 먼저 적지 않음"),
+          ("journal_link", "요청에서 journal 을 찾을 수 없음(run id 를 요청에 적지 않음)")]
+    for key, name in m3:
+        ok = report(name, explore(trans3, INIT3, dict(BASE3, **{key: False}), sinks3), F3, False, detail=tr)
+        n3 += 1 if ok else 0
+        allok &= ok
+    print("모델 3 변이 검출: %d / %d" % (n3, len(m3)))
+    print()
+    print("== 모델 4: 대기와 기한 ==")
+    allok &= report("설계(모든 장치 켬)", explore(trans4, INIT4, BASE4, sinks4), F4, True, props=["I9", "C"])
+    n4 = 0
+    for key, name in [("deadlines", "대기 기한 끔"), ("close_on_stop", "멈춘 run 의 대기 항목을 닫지 않음")]:
+        ok = report(name, explore(trans4, INIT4, dict(BASE4, **{key: False}), sinks4), F4, False, detail=False)
+        n4 += 1 if ok else 0
+        allok &= ok
+    print("모델 4 변이 검출: %d / 2" % n4)
+    print()
+    print("결과: %s" % ("기대대로" if allok else "기대와 다른 항목 있음"))
+    return 0 if allok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
