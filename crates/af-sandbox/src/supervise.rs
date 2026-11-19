@@ -514,6 +514,7 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 /// and reports `interrupted`), or back to the default disposition.
 struct InterruptSigState {
     explicit_installed: bool,
+    explicit_saved: Vec<(libc::c_int, libc::sigaction)>,
     temp_refs: usize,
     saved: Vec<(libc::c_int, libc::sigaction)>,
 }
@@ -521,54 +522,74 @@ struct InterruptSigState {
 static INTERRUPT_SIG_LOCK: std::sync::Mutex<InterruptSigState> =
     std::sync::Mutex::new(InterruptSigState {
         explicit_installed: false,
+        explicit_saved: Vec::new(),
         temp_refs: 0,
         saved: Vec::new(),
     });
 
-/// Route SIGINT·SIGTERM·SIGHUP to a flag the supervision loop watches (the
-/// supervisor then ends the command's group and its escaped descendants
-/// and reports `interrupted`), or back to the default disposition.
+/// Route SIGINT·SIGTERM·SIGHUP to a flag the supervision loop watches, or
+/// restore the previous signal dispositions saved on install.
 pub fn interrupt_handlers(install: bool) {
     let mut state = INTERRUPT_SIG_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if install {
+        let was_installed = state.explicit_installed;
         state.explicit_installed = true;
-        state.saved.clear();
+        if !was_installed {
+            state.explicit_saved.clear();
+        }
         let handler = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
         for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
             // SAFETY: sigaction with a handler that only stores to an atomic.
             unsafe {
                 let mut action: libc::sigaction = std::mem::zeroed();
+                let mut prev: libc::sigaction = std::mem::zeroed();
                 action.sa_sigaction = handler;
                 libc::sigemptyset(&mut action.sa_mask);
-                libc::sigaction(sig, &action, std::ptr::null_mut());
+                if libc::sigaction(sig, &action, &mut prev) == 0 && !was_installed {
+                    state.explicit_saved.push((sig, prev));
+                }
             }
         }
     } else {
         state.explicit_installed = false;
+        let to_restore = std::mem::take(&mut state.explicit_saved);
         if state.temp_refs > 0 {
             // Keep `on_interrupt` active while scoped Grade A supervisors run,
-            // and restore `SIG_DFL` once the last scoped guard drops.
+            // and restore the previously saved dispositions once the last guard drops.
             state.saved.clear();
-            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                // SAFETY: zeroed sigaction with SIG_DFL is valid.
-                unsafe {
-                    let mut dfl: libc::sigaction = std::mem::zeroed();
-                    dfl.sa_sigaction = libc::SIG_DFL;
-                    libc::sigemptyset(&mut dfl.sa_mask);
-                    state.saved.push((sig, dfl));
+            if to_restore.is_empty() {
+                for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    // SAFETY: zeroed sigaction with SIG_DFL is valid.
+                    unsafe {
+                        let mut dfl: libc::sigaction = std::mem::zeroed();
+                        dfl.sa_sigaction = libc::SIG_DFL;
+                        libc::sigemptyset(&mut dfl.sa_mask);
+                        state.saved.push((sig, dfl));
+                    }
                 }
+            } else {
+                state.saved = to_restore;
             }
         } else {
             state.saved.clear();
-            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                // SAFETY: restoring default disposition.
-                unsafe {
-                    let mut action: libc::sigaction = std::mem::zeroed();
-                    action.sa_sigaction = libc::SIG_DFL;
-                    libc::sigemptyset(&mut action.sa_mask);
-                    libc::sigaction(sig, &action, std::ptr::null_mut());
+            if to_restore.is_empty() {
+                for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+                    // SAFETY: restoring default disposition when none was saved.
+                    unsafe {
+                        let mut action: libc::sigaction = std::mem::zeroed();
+                        action.sa_sigaction = libc::SIG_DFL;
+                        libc::sigemptyset(&mut action.sa_mask);
+                        libc::sigaction(sig, &action, std::ptr::null_mut());
+                    }
+                }
+            } else {
+                for (sig, prev) in to_restore {
+                    // SAFETY: restoring previously captured sigaction.
+                    unsafe {
+                        libc::sigaction(sig, &prev, std::ptr::null_mut());
+                    }
                 }
             }
         }
@@ -665,7 +686,22 @@ pub fn run_observed<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_inner(command, limits, confine, on_start, None)
+    run_inner(command, limits, confine, on_start, None, true)
+}
+
+/// Grade A in-worker-leaf execution (CONTRACTS.md §4.3(3)): runs `command` in
+/// its own session (`setsid`) WITHOUT `PR_SET_CHILD_SUBREAPER` and WITHOUT
+/// adopted-child PID kills; timeout/interrupt signals strictly `-pgid` only.
+pub fn run_observed_pgid_only<F>(
+    command: Command,
+    limits: Limits,
+    confine: F,
+    on_start: &mut dyn FnMut(u32, Option<u64>),
+) -> io::Result<Outcome>
+where
+    F: FnMut() -> io::Result<()> + Send + Sync + 'static,
+{
+    run_inner(command, limits, confine, on_start, None, false)
 }
 
 /// An identified child waiting before confinement and exec.
@@ -705,7 +741,7 @@ pub fn run_admitted<F>(
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
 {
-    run_inner(command, limits, confine, &mut |_, _| {}, Some(admit))
+    run_inner(command, limits, confine, &mut |_, _| {}, Some(admit), true)
 }
 
 /// Standard stream handling for Grade A leaf admission (CONTRACTS.md §4.5, M0 K2).
@@ -2737,6 +2773,7 @@ fn run_inner<F>(
     mut confine: F,
     on_start: &mut dyn FnMut(u32, Option<u64>),
     admit: Option<Admission<'_>>,
+    use_subreaper: bool,
 ) -> io::Result<Outcome>
 where
     F: FnMut() -> io::Result<()> + Send + Sync + 'static,
@@ -2747,7 +2784,9 @@ where
         .as_ref()
         .map(|_| crate::epoch::current())
         .transpose()?;
-    become_subreaper()?;
+    if use_subreaper {
+        become_subreaper()?;
+    }
     let (parent, child_gate) = if admit.is_some() {
         let (parent, child) = UnixStream::pair()?;
         // Command installs its standard streams before pre_exec. Endpoints
@@ -2875,7 +2914,11 @@ where
         }
         wait_readable(&[&out, &err], POLL_INTERVAL_MS);
     }
-    let (gone, escaped) = kill_remaining_children(KILL_REAP_LIMIT);
+    let (gone, escaped) = if use_subreaper {
+        kill_remaining_children(KILL_REAP_LIMIT)
+    } else {
+        (group.status.is_some() && group.empty(), false)
+    };
     if !gone {
         unreaped = true;
     }
@@ -2901,7 +2944,7 @@ where
         unreaped,
         escaped,
         interrupted: was_interrupted,
-        quiescent: gone && group.status.is_some() && no_children(),
+        quiescent: gone && group.status.is_some() && (!use_subreaper || no_children()),
         stdout: out.kept,
         stderr: err.kept,
     })

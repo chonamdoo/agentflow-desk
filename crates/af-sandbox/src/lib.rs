@@ -226,6 +226,45 @@ pub fn execute_observed(
     )
 }
 
+/// Grade A in-worker-leaf [`execute`] (CONTRACTS.md §4.3(3)): never calls
+/// `PR_SET_CHILD_SUBREAPER` or adopted-child PID kills; signals strictly `-pgid`.
+pub fn execute_in_worker_leaf(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+) -> Result<Outcome, ExecError> {
+    execute_observed_in_worker_leaf(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        &mut |_, _| {},
+    )
+}
+
+/// Grade A in-worker-leaf [`execute_observed`] (CONTRACTS.md §4.3(3)): never calls
+/// `PR_SET_CHILD_SUBREAPER` or adopted-child PID kills; signals strictly `-pgid`.
+pub fn execute_observed_in_worker_leaf(
+    backend: Backend,
+    profile: &Profile,
+    protected_parents: &[std::path::PathBuf],
+    argv: &[OsString],
+    limits: Limits,
+    on_start: &mut dyn FnMut(u32, Option<u64>),
+) -> Result<Outcome, ExecError> {
+    execute_started(
+        backend,
+        profile,
+        protected_parents,
+        argv,
+        limits,
+        Start::ObservedPgidOnly(on_start),
+    )
+}
+
 /// [`execute`] with a pre-exec ownership admission gate (§7.1a). Backend and
 /// protected-path checks finish before a child is created; its callback must
 /// durably publish exclusive ownership before returning success.
@@ -307,6 +346,7 @@ pub fn execute_admitted_in_leaf(
 
 enum Start<'a> {
     Observed(&'a mut dyn FnMut(u32, Option<u64>)),
+    ObservedPgidOnly(&'a mut dyn FnMut(u32, Option<u64>)),
     Admitted(&'a mut (dyn FnMut(supervise::ProcessIdentity) -> std::io::Result<()> + Send)),
 }
 
@@ -352,6 +392,12 @@ fn execute_started(
     }
     match start {
         Start::Observed(on_start) => supervise::run_observed(
+            command,
+            limits,
+            move || prepared.confine_in_child(),
+            on_start,
+        ),
+        Start::ObservedPgidOnly(on_start) => supervise::run_observed_pgid_only(
             command,
             limits,
             move || prepared.confine_in_child(),

@@ -28,27 +28,58 @@ from afdesk import harness
 PROFILE_ID = "k4verify"
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
+def _proc_stat_fields(pid: int) -> list[str] | None:
     try:
         stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
-        rparen = stat.rfind(")")
-        if rparen != -1:
-            fields = stat[rparen + 2 :].split()
-            if fields and fields[0] in ("Z", "X"):
-                return False
     except OSError:
+        return None
+    rparen = stat.rfind(")")
+    if rparen == -1:
+        return None
+    return stat[rparen + 2 :].split()
+
+
+def _pid_start_time(pid: int) -> int | None:
+    fields = _proc_stat_fields(pid)
+    if not fields or len(fields) < 20:
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
+def _pid_alive(pid: int, expected_start: int | None = None) -> bool:
+    fields = _proc_stat_fields(pid)
+    if not fields or fields[0] in ("Z", "X"):
         return False
+    if expected_start is not None:
+        if len(fields) < 20:
+            return False
+        try:
+            if int(fields[19]) != expected_start:
+                return False
+        except ValueError:
+            return False
     return True
 
 
-def _kill_pid_best_effort(pid: int) -> None:
+def _wait_stopped(pid: int, timeout: float = 10.0) -> None:
+    def _is_stopped() -> tuple[bool, str]:
+        fields = _proc_stat_fields(pid)
+        if not fields:
+            return False, f"pid {pid} vanished while waiting for SIGSTOP"
+        if fields[0] in ("T", "t"):
+            return True, "ok"
+        return False, f"pid {pid} state is {fields[0]!r}, waiting for T/t"
+
+    harness.wait_until(_is_stopped, timeout_s=timeout, interval_s=0.01)
+
+
+def _kill_pid_verified(pid: int, expected_start: int | None = None) -> None:
     if pid <= 1:
+        return
+    if not _pid_alive(pid, expected_start):
         return
     try:
         os.kill(pid, signal.SIGKILL)
@@ -73,7 +104,6 @@ def _kill_proc(proc: subprocess.Popen[str] | None) -> None:
         pass
 
 
-
 def _run_af(
     args: list[str],
     *,
@@ -90,23 +120,6 @@ def _run_af(
         state_root=ctx.state_root,
         env=harness.inherited_test_env(env),
         timeout=timeout,
-    )
-
-
-def _popen_af(
-    args: list[str],
-    *,
-    ctx: harness.RepoContext,
-    binary: Path,
-    env: dict[str, str | None] | None = None,
-) -> subprocess.Popen[str]:
-    return harness.popen_af_env(
-        args,
-        cwd=ctx.path,
-        binary=binary,
-        home=ctx.home,
-        state_root=ctx.state_root,
-        env=harness.inherited_test_env(env),
     )
 
 
@@ -173,7 +186,6 @@ def _setup_run_at_work(
     started = harness.start_run(ctx, profile=PROFILE_ID, binary=binary)
     ws = Path(started.ws_path)
 
-    # Commit the spec artifact if present, then advance spec -> plan -> work.
     spec_rel = ".agent-flow/spec.md"
     if (ws / spec_rel).is_file():
         harness.run_git(ws, "add", "-f", "--", spec_rel)
@@ -225,7 +237,6 @@ def _setup_run_at_work(
     )
     assert r3.returncode == 0, r3.stdout + r3.stderr
 
-    # Commit worker changes + valid handoff so the next `af continue` runs verify.
     for rel, content in gate_files.items():
         p = ws / rel
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -274,7 +285,9 @@ def _setup_run_at_work(
     return ctx, sroot, started
 
 
-def _assert_verify_ran_green(ctx: harness.RepoContext, run_id: str, rc: int, stdout: str, stderr: str) -> dict:
+def _assert_verify_ran_green(
+    ctx: harness.RepoContext, run_id: str, rc: int, stdout: str, stderr: str
+) -> dict:
     assert rc in (0, 2), f"unexpected continue rc={rc}: {stdout}\n{stderr}"
     receipt = _latest_verify_receipt(ctx, run_id)
     assert receipt["result"] == "green", f"expected green verify receipt, got {receipt}"
@@ -305,11 +318,18 @@ def _verify_job_dirs(ctx: harness.RepoContext, run_id: str) -> list[Path]:
     vroot = ctx.state_root / "verify"
     if not vroot.is_dir():
         return []
-    return [p for p in vroot.glob(f"*/{run_id}/*") if p.is_dir()]
+    return [p for p in vroot.glob(f"*/{run_id}/*") if p.is_dir() and not p.name.startswith(".tmp-")]
 
 
 def _run_cache_dir(ctx: harness.RepoContext, run_id: str) -> Path:
     return ctx.common / "agent-flow" / "cache" / run_id
+
+
+def _scope_receipt_files(ctx: harness.RepoContext, run_id: str) -> list[str]:
+    sdir = ctx.common / "agent-flow" / "runs" / run_id / "scope"
+    if not sdir.is_dir():
+        return []
+    return sorted(p.name for p in sdir.glob("*.json"))
 
 
 def _find_json_in_verify(ctx: harness.RepoContext, run_id: str, filename: str) -> dict | None:
@@ -393,7 +413,6 @@ def test_gate_in_worker_leaf_stays(tmp_path: Path) -> None:
     seen_verify_leaves: list[str] = []
     worker_proc: subprocess.Popen[str] | None = None
     try:
-        # Worker runs `af continue` from INSIDE worker-1 leaf.
         worker_script = tmp_path / "worker_inleaf.py"
         worker_out = tmp_path / "worker_out.json"
         worker_script.write_text(
@@ -437,7 +456,6 @@ def test_gate_in_worker_leaf_stays(tmp_path: Path) -> None:
             home=ctx.home,
             state_root=ctx.state_root,
         )
-        # Poll while worker runs to confirm no verify-* or control-* leaf appears.
         deadline = time.monotonic() + 30.0
         while worker_proc.poll() is None and time.monotonic() < deadline:
             for name in _leaf_names(sroot, started.run_id):
@@ -447,7 +465,9 @@ def test_gate_in_worker_leaf_stays(tmp_path: Path) -> None:
         out, err = worker_proc.communicate(timeout=30)
         assert worker_proc.returncode == 0, f"scope exec failed: {out}\n{err}"
         info = json.loads(worker_out.read_text(encoding="utf-8"))
-        receipt = _assert_verify_ran_green(ctx, started.run_id, info["rc"], info["stdout"], info["stderr"])
+        receipt = _assert_verify_ran_green(
+            ctx, started.run_id, info["rc"], info["stdout"], info["stderr"]
+        )
         assert not seen_verify_leaves, f"unexpected leaves created from worker leaf: {seen_verify_leaves}"
         assert f"run-{started.run_id}/worker-1" in info["worker_cg"], info["worker_cg"]
 
@@ -507,9 +527,11 @@ def test_outside_continue_uses_verify_leaf(tmp_path: Path) -> None:
         gate_cg = cg_lines[-1].split("=", 1)[1]
         prefix = f"/run-{started.run_id}/verify-"
         assert prefix in gate_cg, f"outside gate must run in verify-<seq> leaf, got {gate_cg!r}"
-        # After completion, verify-* and control-* leaves are cleaned up.
         left = [n for n in _leaf_names(sroot, started.run_id) if n.startswith(("verify-", "control-"))]
         assert not left, f"leaves left behind after outside continue: {left}"
+        assert not _scope_receipt_files(ctx, started.run_id), (
+            f"receipts left behind after outside continue: {_scope_receipt_files(ctx, started.run_id)}"
+        )
     finally:
         harness.run_af_env(
             ["abort", "--run", started.run_id],
@@ -547,8 +569,7 @@ def test_cancel_kills_gate_orphans(tmp_path: Path) -> None:
         "os.replace(tmp, dst)\n"
         "time.sleep(60)\n"
     )
-    tracked_pids: list[int] = []
-    # Case A: outside worker leaf
+    tracked_a: list[tuple[int, int | None]] = []
     ctx_a, sroot_a, started_a = _setup_run_at_work(
         tmp_path,
         gates=[{"id": "orphan", "command": ["python3", "gate.py"], "required": True, "timeout_s": 60}],
@@ -578,26 +599,35 @@ def test_cancel_kills_gate_orphans(tmp_path: Path) -> None:
 
         harness.wait_until(_got_info_a, timeout_s=20.0)
         orphan_a = int(info_a["orphan_pid"])
-        tracked_pids.extend([orphan_a, int(info_a["gate_pid"])])
+        gate_a = int(info_a["gate_pid"])
+        orphan_a_st = _pid_start_time(orphan_a)
+        gate_a_st = _pid_start_time(gate_a)
+        tracked_a.extend([(orphan_a, orphan_a_st), (gate_a, gate_a_st)])
         assert f"/run-{started_a.run_id}/verify-" in info_a["cgroup"], info_a
 
-        # SIGKILL the owner af continue; setsid orphan must survive until abort.
         os.kill(cont_a.pid, signal.SIGKILL)
         cont_a.wait(timeout=5)
-        assert _pid_alive(orphan_a), "setsid orphan died before af abort"
+        assert _pid_alive(orphan_a, orphan_a_st), "setsid orphan died before af abort"
 
         ab_a = _run_af(["abort", "--run", started_a.run_id], ctx=ctx_a, binary=af_bin)
         assert ab_a.returncode == 0, ab_a.stdout + ab_a.stderr
-        ok_a, why_a = harness.p1a_members_dead([orphan_a, int(info_a["gate_pid"])], sroot_a / f"run-{started_a.run_id}")
+        ok_a, why_a = harness.p1a_members_dead([orphan_a, gate_a], sroot_a / f"run-{started_a.run_id}")
         assert ok_a, why_a
     finally:
         _kill_proc(cont_a)
-        for pid in tracked_pids:
-            _kill_pid_best_effort(pid)
+        harness.run_af_env(
+            ["abort", "--run", started_a.run_id],
+            cwd=ctx_a.path,
+            binary=af_bin,
+            home=ctx_a.home,
+            state_root=ctx_a.state_root,
+        )
+        for pid, st in tracked_a:
+            _kill_pid_verified(pid, st)
         harness.cleanup_scope_root(sroot_a)
 
     # Case B: inside worker leaf
-    tracked_b: list[int] = []
+    tracked_b: list[tuple[int, int | None]] = []
     ctx_b, sroot_b, started_b = _setup_run_at_work(
         tmp_path,
         gates=[{"id": "orphan", "command": ["python3", "gate.py"], "required": True, "timeout_s": 60}],
@@ -610,7 +640,7 @@ def test_cancel_kills_gate_orphans(tmp_path: Path) -> None:
         worker_script = tmp_path / "worker_orphan_b.py"
         worker_meta = tmp_path / "worker_orphan_b.json"
         worker_script.write_text(
-            "import json, os, signal, subprocess, sys, time\n"
+            "import json, os, subprocess, sys, time\n"
             "p = subprocess.Popen([sys.argv[1], 'continue', '--run', sys.argv[2]], cwd=sys.argv[3])\n"
             "with open(sys.argv[4], 'w', encoding='utf-8') as f:\n"
             "    json.dump({'worker_pid': os.getpid(), 'cont_pid': p.pid}, f)\n"
@@ -657,22 +687,38 @@ def test_cancel_kills_gate_orphans(tmp_path: Path) -> None:
         wmeta = json.loads(worker_meta.read_text(encoding="utf-8"))
         cont_b_pid = int(wmeta["cont_pid"])
         orphan_b = int(info_b["orphan_pid"])
-        tracked_b.extend([orphan_b, int(info_b["gate_pid"]), cont_b_pid, int(wmeta["worker_pid"])])
+        gate_b = int(info_b["gate_pid"])
+        worker_b_pid = int(wmeta["worker_pid"])
+        orphan_b_st = _pid_start_time(orphan_b)
+        tracked_b.extend(
+            [
+                (orphan_b, orphan_b_st),
+                (gate_b, _pid_start_time(gate_b)),
+                (cont_b_pid, _pid_start_time(cont_b_pid)),
+                (worker_b_pid, _pid_start_time(worker_b_pid)),
+            ]
+        )
         assert info_b["cgroup"].endswith(f"/run-{started_b.run_id}/worker-1"), info_b
 
-        # SIGKILL the in-leaf af continue; setsid orphan stays alive inside worker-1.
         os.kill(cont_b_pid, signal.SIGKILL)
         harness.wait_until(lambda: (not _pid_alive(cont_b_pid), "cont_b still alive"), timeout_s=5.0)
-        assert _pid_alive(orphan_b), "in-leaf setsid orphan died before af abort"
+        assert _pid_alive(orphan_b, orphan_b_st), "in-leaf setsid orphan died before af abort"
 
         ab_b = _run_af(["abort", "--run", started_b.run_id], ctx=ctx_b, binary=af_bin)
         assert ab_b.returncode == 0, ab_b.stdout + ab_b.stderr
-        ok_b, why_b = harness.p1a_members_dead([orphan_b, int(info_b["gate_pid"])], sroot_b / f"run-{started_b.run_id}")
+        ok_b, why_b = harness.p1a_members_dead([orphan_b, gate_b], sroot_b / f"run-{started_b.run_id}")
         assert ok_b, why_b
     finally:
         _kill_proc(worker_b)
-        for pid in tracked_b:
-            _kill_pid_best_effort(pid)
+        harness.run_af_env(
+            ["abort", "--run", started_b.run_id],
+            cwd=ctx_b.path,
+            binary=af_bin,
+            home=ctx_b.home,
+            state_root=ctx_b.state_root,
+        )
+        for pid, st in tracked_b:
+            _kill_pid_verified(pid, st)
         harness.cleanup_scope_root(sroot_b)
 
 
@@ -706,7 +752,7 @@ def test_sigterm_during_verify_ends_gate(tmp_path: Path) -> None:
         subdir="sigterm_verify",
     )
     cont: subprocess.Popen[str] | None = None
-    tracked: list[int] = []
+    tracked: list[tuple[int, int | None]] = []
     try:
         cont = harness.popen_af_env(
             ["continue", "--run", started.run_id],
@@ -727,18 +773,24 @@ def test_sigterm_during_verify_ends_gate(tmp_path: Path) -> None:
             return False, "waiting for gate"
 
         harness.wait_until(_running, timeout_s=20.0)
-        tracked.extend([int(info["gate_pid"]), int(info["orphan_pid"])])
+        gate_pid = int(info["gate_pid"])
+        orphan_pid = int(info["orphan_pid"])
+        gate_st = _pid_start_time(gate_pid)
+        orphan_st = _pid_start_time(orphan_pid)
+        tracked.extend([(gate_pid, gate_st), (orphan_pid, orphan_st)])
         vleaves_before = [n for n in _leaf_names(sroot, started.run_id) if n.startswith("verify-")]
         assert vleaves_before, f"expected verify-* leaf before SIGTERM, got {_leaf_names(sroot, started.run_id)}"
+        recs_before_sigterm = len(harness.ledger_records(ctx.common, started.run_id))
 
         t0 = time.monotonic()
         os.kill(cont.pid, signal.SIGTERM)
 
         def _ended() -> tuple[bool, str]:
-            vleaves = [n for n in _leaf_names(sroot, started.run_id) if n.startswith("verify-")]
-            if vleaves:
-                return False, f"verify leaves still present: {vleaves}"
-            if _pid_alive(int(info["gate_pid"])) or _pid_alive(int(info["orphan_pid"])):
+            leaves = _leaf_names(sroot, started.run_id)
+            bad_leaves = [n for n in leaves if n.startswith(("verify-", "control-"))]
+            if bad_leaves:
+                return False, f"verify/control leaves still present: {bad_leaves}"
+            if _pid_alive(gate_pid, gate_st) or _pid_alive(orphan_pid, orphan_st):
                 return False, "gate or orphan still alive"
             if cont.poll() is None:
                 return False, "af continue still running"
@@ -747,11 +799,23 @@ def test_sigterm_during_verify_ends_gate(tmp_path: Path) -> None:
         harness.wait_until(_ended, timeout_s=2.0, interval_s=0.02)
         elapsed = time.monotonic() - t0
         assert elapsed <= 2.0, f"took {elapsed:.2f}s > 2s"
-        assert cont.returncode != 0
+        assert cont.returncode == 130, f"expected exit 130 on SIGTERM, got {cont.returncode}"
+        # Control & verify receipts must be cleaned up and zero post-interrupt ledger records written.
+        assert not _scope_receipt_files(ctx, started.run_id), (
+            f"receipts left behind after SIGTERM: {_scope_receipt_files(ctx, started.run_id)}"
+        )
+        recs_after = harness.ledger_records(ctx.common, started.run_id)
+        assert len(recs_after) == recs_before_sigterm, (
+            f"unexpected post-interrupt ledger records: {[r['type'] for r in recs_after[recs_before_sigterm:]]}"
+        )
+        completed_verify = [
+            r
+            for r in recs_after
+            if r["type"] == "evidence.verify" and r["payload"].get("result") != "incomplete"
+        ]
+        assert not completed_verify, f"SIGTERM must not record verify results: {completed_verify}"
     finally:
         _kill_proc(cont)
-        for pid in tracked:
-            _kill_pid_best_effort(pid)
         harness.run_af_env(
             ["abort", "--run", started.run_id],
             cwd=ctx.path,
@@ -759,23 +823,22 @@ def test_sigterm_during_verify_ends_gate(tmp_path: Path) -> None:
             home=ctx.home,
             state_root=ctx.state_root,
         )
+        for pid, st in tracked:
+            _kill_pid_verified(pid, st)
         harness.cleanup_scope_root(sroot)
 
 
 # ---------------------------------------------------------------------------
 # 5. test_outside_gate_refused_after_abort
 # ---------------------------------------------------------------------------
-def _run_outside_gate_after_abort(tmp_path: Path, *, disable_spec: str, subdir: str) -> tuple[int, str, bool]:
+def _run_step6_recheck_case(
+    tmp_path: Path, *, disable_spec: str, subdir: str
+) -> tuple[int, str, bool, bool]:
     seam_bin = harness.seam_af_bin()
     gate_py = (
-        "import json, os, time\n"
-        "home = os.environ['HOME']\n"
-        "tmp = os.path.join(home, 'gate-ran.tmp')\n"
-        "dst = os.path.join(home, 'gate-ran.json')\n"
-        "with open(tmp, 'w', encoding='utf-8') as f:\n"
-        "    json.dump({'ran': True, 'pid': os.getpid()}, f)\n"
-        "os.replace(tmp, dst)\n"
-        "time.sleep(30)\n"
+        "import json, os\n"
+        "with open(os.path.join(os.environ['HOME'], 'gate-ran.json'), 'w', encoding='utf-8') as f:\n"
+        "    json.dump({'ran': True}, f)\n"
     )
     ctx, sroot, started = _setup_run_at_work(
         tmp_path,
@@ -788,8 +851,9 @@ def _run_outside_gate_after_abort(tmp_path: Path, *, disable_spec: str, subdir: 
     abort_log = tmp_path / subdir / "abort.fault.log"
     cont_proc: subprocess.Popen[str] | None = None
     abort_proc: subprocess.Popen[str] | None = None
-    gate_ran = False
     try:
+        # Hang strictly at Step 5 (`scope.joined`, AFTER Step 2 passed, BEFORE Step 6 re-check!)
+        # so toggling ONLY `gate_recheck` (`control_leaf` vs `control_leaf,gate_recheck`) isolates Step 6!
         cont_proc = harness.popen_af_env(
             ["continue", "--run", started.run_id],
             cwd=ctx.path,
@@ -798,13 +862,13 @@ def _run_outside_gate_after_abort(tmp_path: Path, *, disable_spec: str, subdir: 
             state_root=ctx.state_root,
             env={
                 "AF_TEST_DISABLE": disable_spec,
-                "AF_TEST_FAULT": "verify.provisioned:hang",
+                "AF_TEST_FAULT": "scope.joined:hang",
                 "AF_TEST_FAULT_LOG": str(cont_log),
             },
         )
-        harness.wait_fault(cont_log, "verify.provisioned", timeout=20.0)
+        harness.wait_fault(cont_log, "scope.joined", timeout=20.0)
+        _wait_stopped(cont_proc.pid)
 
-        # Pause abort right after intent is written so checkout stays intact for the gate_recheck comparison.
         abort_proc = harness.popen_af_env(
             ["abort", "--run", started.run_id],
             cwd=ctx.path,
@@ -817,48 +881,93 @@ def _run_outside_gate_after_abort(tmp_path: Path, *, disable_spec: str, subdir: 
             },
         )
         harness.wait_fault(abort_log, "abort.intent_written", timeout=15.0)
+        _wait_stopped(abort_proc.pid)
 
-        # Resume `af continue`: with gate_recheck ON it must refuse (rc 2) without running gate.py;
-        # with gate_recheck OFF it runs gate.py and writes gate-ran.json.
         os.kill(cont_proc.pid, signal.SIGCONT)
-        if "gate_recheck" in disable_spec:
-            harness.wait_until(
-                lambda: (
-                    _find_json_in_verify(ctx, started.run_id, "gate-ran.json") is not None,
-                    "waiting for gate-ran.json when gate_recheck is disabled",
-                ),
-                timeout_s=15.0,
-            )
-            gate_ran = True
-            os.kill(abort_proc.pid, signal.SIGCONT)
-            abort_proc.communicate(timeout=20)
-            _, cont_err = cont_proc.communicate(timeout=20)
-            return cont_proc.returncode, cont_err, gate_ran
-        else:
-            _, cont_err = cont_proc.communicate(timeout=20)
-            gate_ran = _find_json_in_verify(ctx, started.run_id, "gate-ran.json") is not None
-            os.kill(abort_proc.pid, signal.SIGCONT)
-            ab_out, ab_err = abort_proc.communicate(timeout=20)
-            assert abort_proc.returncode == 0, f"abort failed: {ab_out}\n{ab_err}"
-            return cont_proc.returncode, cont_err, gate_ran
+        _, cont_err = cont_proc.communicate(timeout=20)
+        gate_ran = _find_json_in_verify(ctx, started.run_id, "gate-ran.json") is not None
+        admitted_logged = "verify.leaf_admitted" in cont_log.read_text(encoding="utf-8")
+        os.kill(abort_proc.pid, signal.SIGCONT)
+        ab_out, ab_err = abort_proc.communicate(timeout=20)
+        assert abort_proc.returncode == 0, f"abort failed: {ab_out}\n{ab_err}"
+        return cont_proc.returncode, cont_err, gate_ran, admitted_logged
     finally:
         _kill_proc(cont_proc)
         _kill_proc(abort_proc)
+        harness.run_af_env(
+            ["abort", "--run", started.run_id],
+            cwd=ctx.path,
+            binary=seam_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
         harness.cleanup_scope_root(sroot)
 
 
 def test_outside_gate_refused_after_abort(tmp_path: Path) -> None:
-    rc_on, err_on, ran_on = _run_outside_gate_after_abort(
-        tmp_path, disable_spec="control_leaf", subdir="recheck_on"
+    # Part A: M0.md verify.provisioned:hang + full `af abort` with AF_TEST_DISABLE=control_leaf.
+    seam_bin = harness.seam_af_bin()
+    gate_py = (
+        "import json, os\n"
+        "with open(os.path.join(os.environ['HOME'], 'gate-ran.json'), 'w', encoding='utf-8') as f:\n"
+        "    json.dump({'ran': True}, f)\n"
     )
-    assert not ran_on, "gate script must NOT execute when gate_recheck is enabled"
-    assert rc_on == 2, f"expected exit 2 (run_not_live), got {rc_on}; stderr={err_on!r}"
-    assert "run_not_live" in err_on, err_on
+    ctx_p, sroot_p, started_p = _setup_run_at_work(
+        tmp_path,
+        gates=[{"id": "check", "command": ["python3", "gate.py"], "required": True, "timeout_s": 30}],
+        gate_files={"gate.py": gate_py},
+        binary=seam_bin,
+        subdir="recheck_provisioned",
+    )
+    plog = tmp_path / "recheck_provisioned" / "cont.fault.log"
+    pproc: subprocess.Popen[str] | None = None
+    try:
+        pproc = harness.popen_af_env(
+            ["continue", "--run", started_p.run_id],
+            cwd=ctx_p.path,
+            binary=seam_bin,
+            home=ctx_p.home,
+            state_root=ctx_p.state_root,
+            env={
+                "AF_TEST_DISABLE": "control_leaf",
+                "AF_TEST_FAULT": "verify.provisioned:hang",
+                "AF_TEST_FAULT_LOG": str(plog),
+            },
+        )
+        harness.wait_fault(plog, "verify.provisioned", timeout=20.0)
+        _wait_stopped(pproc.pid)
+        ab = harness.run_af_env(
+            ["abort", "--run", started_p.run_id],
+            cwd=ctx_p.path,
+            binary=seam_bin,
+            home=ctx_p.home,
+            state_root=ctx_p.state_root,
+        )
+        assert ab.returncode == 0, ab.stdout + ab.stderr
+        os.kill(pproc.pid, signal.SIGCONT)
+        _, perr = pproc.communicate(timeout=20)
+        assert pproc.returncode == 2, f"expected exit 2 after abort at verify.provisioned, got {pproc.returncode}: {perr!r}"
+        assert "run_not_live" in perr, perr
+        assert _find_json_in_verify(ctx_p, started_p.run_id, "gate-ran.json") is None
+    finally:
+        _kill_proc(pproc)
+        harness.cleanup_scope_root(sroot_p)
 
-    _, _, ran_off = _run_outside_gate_after_abort(
-        tmp_path, disable_spec="control_leaf,gate_recheck", subdir="recheck_off"
+    # Part B: Strict Step 6 isolation (scope.joined:hang), toggling ONLY `gate_recheck`
+    # (`control_leaf` vs `control_leaf,gate_recheck`).
+    rc_on, err_on, ran_on, adm_on = _run_step6_recheck_case(
+        tmp_path, disable_spec="control_leaf", subdir="recheck_step6_on"
     )
-    assert ran_off, "expected gate script to run when gate_recheck is disabled"
+    assert not ran_on, "gate script must NOT execute when Step 6 gate_recheck is enabled"
+    assert not adm_on, "verify.leaf_admitted must NOT fire when Step 6 refuses"
+    assert rc_on == 2, f"expected exit 2 (run_not_live), got {rc_on}; stderr={err_on!r}"
+    assert "became non-live before admitting" in err_on, err_on
+
+    _, err_off, _, adm_off = _run_step6_recheck_case(
+        tmp_path, disable_spec="control_leaf,gate_recheck", subdir="recheck_step6_off"
+    )
+    assert adm_off, "expected verify.leaf_admitted to fire when Step 6 gate_recheck is disabled"
+    assert "became non-live before admitting" not in err_off, err_off
 
 
 # ---------------------------------------------------------------------------
@@ -883,7 +992,7 @@ def test_reviewer_cancel(tmp_path: Path) -> None:
         subdir="reviewer_cancel",
     )
     cont: subprocess.Popen[str] | None = None
-    tracked: list[int] = []
+    tracked: list[tuple[int, int | None]] = []
     try:
         cont = harness.popen_af_env(
             ["continue", "--run", started.run_id],
@@ -907,7 +1016,7 @@ def test_reviewer_cancel(tmp_path: Path) -> None:
         harness.wait_until(_reviewer_started, timeout_s=25.0)
         rpid = int(rinfo["pid"])
         rorphan = int(rinfo["orphan_pid"])
-        tracked.extend([rpid, rorphan])
+        tracked.extend([(rpid, _pid_start_time(rpid)), (rorphan, _pid_start_time(rorphan))])
         assert f"/run-{started.run_id}/review-" in rinfo["cgroup"], (
             f"outside reviewer must run in review-* leaf, got {rinfo}"
         )
@@ -924,8 +1033,15 @@ def test_reviewer_cancel(tmp_path: Path) -> None:
         assert ok_dead, why
     finally:
         _kill_proc(cont)
-        for pid in tracked:
-            _kill_pid_best_effort(pid)
+        harness.run_af_env(
+            ["abort", "--run", started.run_id],
+            cwd=ctx.path,
+            binary=af_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
+        for pid, st in tracked:
+            _kill_pid_verified(pid, st)
         harness.cleanup_scope_root(sroot)
 
 
@@ -934,7 +1050,6 @@ def test_reviewer_cancel(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 def test_sweep_kills_before_delete(tmp_path: Path) -> None:
     af_bin = harness.default_af_bin()
-    # Gate 1: spawns a setsid orphan whose cwd IS the verify checkout dir, then sleeps.
     gate_py = (
         "import json, os, subprocess, time\n"
         "orphan = subprocess.Popen(\n"
@@ -961,7 +1076,7 @@ def test_sweep_kills_before_delete(tmp_path: Path) -> None:
         subdir="sweep_kills",
     )
     cont1: subprocess.Popen[str] | None = None
-    tracked: list[int] = []
+    tracked: list[tuple[int, int | None]] = []
     try:
         cont1 = harness.popen_af_env(
             ["continue", "--run", started.run_id],
@@ -983,14 +1098,20 @@ def test_sweep_kills_before_delete(tmp_path: Path) -> None:
 
         harness.wait_until(_spawned, timeout_s=20.0)
         orphan_pid = int(info["orphan_pid"])
-        tracked.extend([orphan_pid, int(info["gate_pid"])])
+        gate_pid = int(info["gate_pid"])
+        orphan_st = _pid_start_time(orphan_pid)
+        tracked.extend([(orphan_pid, orphan_st), (gate_pid, _pid_start_time(gate_pid))])
+        abandoned_checkout = Path(info["cwd"])
+        abandoned_job_dirs = _verify_job_dirs(ctx, started.run_id)
+        assert abandoned_checkout.is_dir(), f"expected checkout {abandoned_checkout}"
+        assert abandoned_job_dirs, "expected abandoned verify job dir before kill"
 
-        # Kill owner af continue so the verify dir becomes abandoned while orphan still holds cwd inside it.
         os.kill(cont1.pid, signal.SIGKILL)
         cont1.wait(timeout=5)
-        assert _pid_alive(orphan_pid), "orphan should still be alive after owner SIGKILL"
+        assert _pid_alive(orphan_pid, orphan_st), "orphan should still be alive after owner SIGKILL"
+        # Confirm orphan's /proc/<pid>/cwd points inside the abandoned checkout directory.
+        assert Path(f"/proc/{orphan_pid}/cwd").resolve() == abandoned_checkout.resolve()
 
-        # Replace gate.py with a fast passing gate on a new commit + handoff so next `af continue` runs sweep cleanly.
         ws = Path(started.ws_path)
         fast_gate = _junit_helper() + "write_junit_pass()\n"
         (ws / "gate.py").write_text(fast_gate, encoding="utf-8")
@@ -1006,13 +1127,15 @@ def test_sweep_kills_before_delete(tmp_path: Path) -> None:
 
         cont2 = _run_af(["continue", "--run", started.run_id], ctx=ctx, binary=af_bin)
         _assert_verify_ran_green(ctx, started.run_id, cont2.returncode, cont2.stdout, cont2.stderr)
-        assert not _pid_alive(orphan_pid), (
+        assert not _pid_alive(orphan_pid, orphan_st), (
             f"verify::sweep deleted abandoned dir without killing its verify leaf first; orphan {orphan_pid} still alive"
         )
+        # Confirm the abandoned checkout/job dir was actually swept after leaf kill!
+        assert not abandoned_checkout.exists(), f"abandoned checkout still exists: {abandoned_checkout}"
+        for old_dir in abandoned_job_dirs:
+            assert not old_dir.exists(), f"abandoned verify job dir not removed: {old_dir}"
     finally:
         _kill_proc(cont1)
-        for pid in tracked:
-            _kill_pid_best_effort(pid)
         harness.run_af_env(
             ["abort", "--run", started.run_id],
             cwd=ctx.path,
@@ -1020,6 +1143,8 @@ def test_sweep_kills_before_delete(tmp_path: Path) -> None:
             home=ctx.home,
             state_root=ctx.state_root,
         )
+        for pid, st in tracked:
+            _kill_pid_verified(pid, st)
         harness.cleanup_scope_root(sroot)
 
 
@@ -1045,19 +1170,21 @@ def test_outside_continue_joins_control_leaf(tmp_path: Path) -> None:
             binary=seam_bin,
             home=ctx.home,
             state_root=ctx.state_root,
-            env=harness.inherited_test_env({
-                "AF_TEST_FAULT": "verify.joined:hang,verify.provisioned:hang",
-                "AF_TEST_FAULT_LOG": str(fault_log),
-            }),
+            env=harness.inherited_test_env(
+                {
+                    "AF_TEST_FAULT": "verify.joined:hang,verify.provisioned:hang",
+                    "AF_TEST_FAULT_LOG": str(fault_log),
+                }
+            ),
         )
         joined_hit = harness.wait_fault(fault_log, "verify.joined", timeout=20.0)
-        # 1) Process MUST already be inside control-<pid> leaf.
+        _wait_stopped(cont.pid)
+        joined_wall_ns = time.time_ns()
         control_leaf = sroot / f"run-{started.run_id}" / f"control-{cont.pid}"
         assert control_leaf.is_dir(), f"control leaf {control_leaf} not created"
         assert cont.pid in _cgroup_procs(control_leaf), (
             f"pid {cont.pid} not in {control_leaf}/cgroup.procs: {_cgroup_procs(control_leaf)}"
         )
-        # 2) NO verify dir or cache dir may exist BEFORE verify.joined!
         assert not _verify_job_dirs(ctx, started.run_id), (
             f"verify dir created BEFORE verify.joined: {_verify_job_dirs(ctx, started.run_id)}"
         )
@@ -1065,21 +1192,31 @@ def test_outside_continue_joins_control_leaf(tmp_path: Path) -> None:
             "run cache dir created BEFORE verify.joined"
         )
 
-        # Resume to verify.provisioned: still in control-<pid>, verify dir now exists.
         os.kill(cont.pid, signal.SIGCONT)
         prov_hit = harness.wait_fault(fault_log, "verify.provisioned", timeout=20.0)
+        _wait_stopped(cont.pid)
         assert cont.pid in _cgroup_procs(control_leaf), (
             f"pid {cont.pid} left control leaf during provision"
         )
-        assert _verify_job_dirs(ctx, started.run_id), "expected verify job dir to exist at verify.provisioned"
+        vdirs = _verify_job_dirs(ctx, started.run_id)
+        assert vdirs, "expected verify job dir to exist at verify.provisioned"
+        # Compare wall-clock creation time of the verify dir against verify.joined barrier.
+        dir_ctime_ns = max(d.stat().st_ctime_ns for d in vdirs)
+        assert dir_ctime_ns >= joined_wall_ns - 50_000_000, (
+            f"verify dir ctime {dir_ctime_ns} predates verify.joined {joined_wall_ns}"
+        )
         unlocked_hit = harness.wait_fault(fault_log, "verify.unlocked", timeout=5.0)
         assert joined_hit.monotonic_ns <= unlocked_hit.monotonic_ns <= prov_hit.monotonic_ns
 
-        # Resume to completion; control-<pid> leaf is cleaned up.
         os.kill(cont.pid, signal.SIGCONT)
         out, err = cont.communicate(timeout=20)
         _assert_verify_ran_green(ctx, started.run_id, cont.returncode, out, err)
+        admitted_hit = harness.wait_fault(fault_log, "verify.leaf_admitted", timeout=5.0)
+        assert prov_hit.monotonic_ns <= admitted_hit.monotonic_ns
         assert not control_leaf.exists(), f"control leaf {control_leaf} left behind after exit"
+        assert not _scope_receipt_files(ctx, started.run_id), (
+            f"receipts left behind after exit: {_scope_receipt_files(ctx, started.run_id)}"
+        )
     finally:
         _kill_proc(cont)
         harness.run_af_env(
@@ -1114,14 +1251,16 @@ def test_cancel_kills_outside_continue_without_wake(tmp_path: Path) -> None:
             binary=seam_bin,
             home=ctx.home,
             state_root=ctx.state_root,
-            env=harness.inherited_test_env({
-                "AF_TEST_FAULT": "verify.provisioned:hang",
-                "AF_TEST_FAULT_LOG": str(fault_log),
-            }),
+            env=harness.inherited_test_env(
+                {
+                    "AF_TEST_FAULT": "verify.provisioned:hang",
+                    "AF_TEST_FAULT_LOG": str(fault_log),
+                }
+            ),
         )
         harness.wait_fault(fault_log, "verify.provisioned", timeout=20.0)
+        _wait_stopped(cont.pid)
 
-        # Do NOT wake cont! af abort must kill the stopped outside continue via control-<pid>.
         ab = harness.run_af_env(
             ["abort", "--run", started.run_id],
             cwd=ctx.path,
@@ -1155,6 +1294,13 @@ def test_cancel_kills_outside_continue_without_wake(tmp_path: Path) -> None:
         assert ok3, why3
     finally:
         _kill_proc(cont)
+        harness.run_af_env(
+            ["abort", "--run", started.run_id],
+            cwd=ctx.path,
+            binary=seam_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
         harness.cleanup_scope_root(sroot)
 
 
@@ -1180,12 +1326,15 @@ def test_no_residue_recreated_after_cancel(tmp_path: Path) -> None:
             binary=seam_bin,
             home=ctx.home,
             state_root=ctx.state_root,
-            env=harness.inherited_test_env({
-                "AF_TEST_FAULT": "verify.unlocked:hang",
-                "AF_TEST_FAULT_LOG": str(fault_log),
-            }),
+            env=harness.inherited_test_env(
+                {
+                    "AF_TEST_FAULT": "verify.unlocked:hang",
+                    "AF_TEST_FAULT_LOG": str(fault_log),
+                }
+            ),
         )
         harness.wait_fault(fault_log, "verify.unlocked", timeout=20.0)
+        _wait_stopped(cont.pid)
         assert not _verify_job_dirs(ctx, started.run_id), "verify dir must not exist at verify.unlocked"
         assert not _run_cache_dir(ctx, started.run_id).exists(), "cache dir must not exist at verify.unlocked"
 
@@ -1197,6 +1346,22 @@ def test_no_residue_recreated_after_cancel(tmp_path: Path) -> None:
             state_root=ctx.state_root,
         )
         assert ab.returncode == 0, ab.stdout + ab.stderr
+        scope_dir = sroot / f"run-{started.run_id}"
+        ok1b, why1b = harness.p1b_scope_and_cwd_clear(scope_dir, started.ws_path)
+        assert ok1b, why1b
+        ok2, why2 = harness.p2_no_residue(
+            ctx.common, ctx.state_root, started.run_id, leader=ctx.path
+        )
+        assert ok2, why2
+        ok3, why3 = harness.p3_ledger_aborted(
+            seam_bin,
+            ctx.path,
+            ctx.common,
+            started.run_id,
+            state_root=ctx.state_root,
+            home=ctx.home,
+        )
+        assert ok3, why3
 
         # Send SIGCONT (no-op if control leaf killed it; wakes it if AF_TEST_DISABLE=control_leaf).
         try:
@@ -1204,8 +1369,8 @@ def test_no_residue_recreated_after_cancel(tmp_path: Path) -> None:
         except ProcessLookupError:
             pass
 
-        # Observe stability window: neither verify dir nor run cache may reappear.
-        deadline = time.monotonic() + 2.0
+        # M0.md §4 K4: observe full 60-second window (checks every 0.5s; fails fast on mutation).
+        deadline = time.monotonic() + 60.0
         while time.monotonic() < deadline:
             assert not _verify_run_dirs(ctx, started.run_id), (
                 f"verify dir reappeared after cancel: {_verify_run_dirs(ctx, started.run_id)}"
@@ -1213,10 +1378,18 @@ def test_no_residue_recreated_after_cancel(tmp_path: Path) -> None:
             assert not _run_cache_dir(ctx, started.run_id).exists(), (
                 "run cache dir reappeared after cancel"
             )
-            time.sleep(0.1)
+            assert not scope_dir.exists(), f"scope dir reappeared after cancel: {scope_dir}"
+            time.sleep(0.5)
         assert not _pid_alive(cont.pid), "stopped outside continue survived abort"
     finally:
         _kill_proc(cont)
+        harness.run_af_env(
+            ["abort", "--run", started.run_id],
+            cwd=ctx.path,
+            binary=seam_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
         harness.cleanup_scope_root(sroot)
 
 
@@ -1250,8 +1423,8 @@ def test_control_af_rechecks_after_join_and_does_not_promote(tmp_path: Path) -> 
             },
         )
         harness.wait_fault(cont_log, "control.checked", timeout=20.0)
+        _wait_stopped(cont.pid)
 
-        # Publish abort.intent ONLY (stop abort right after intent_written, before freeze/kill/record).
         ab_proc = harness.popen_af_env(
             ["abort", "--run", started.run_id],
             cwd=ctx.path,
@@ -1264,13 +1437,13 @@ def test_control_af_rechecks_after_join_and_does_not_promote(tmp_path: Path) -> 
             },
         )
         harness.wait_fault(abort_log, "abort.intent_written", timeout=15.0)
+        _wait_stopped(ab_proc.pid)
 
-        # Resume `af continue`: it joins control-<pid>, re-checks intent under lock,
-        # exits 2 WITHOUT creating verify/cache dirs, WITHOUT promoting run.aborted,
-        # and WITHOUT freezing the scope!
         os.kill(cont.pid, signal.SIGCONT)
         _, cont_err = cont.communicate(timeout=20)
-        assert cont.returncode == 2, f"expected exit 2 after post-join recheck, got {cont.returncode}; stderr={cont_err!r}"
+        assert cont.returncode == 2, (
+            f"expected exit 2 after post-join recheck, got {cont.returncode}; stderr={cont_err!r}"
+        )
         assert "run_not_live" in cont_err, cont_err
         assert not _verify_job_dirs(ctx, started.run_id), (
             f"verify dir created despite post-join refusal: {_verify_job_dirs(ctx, started.run_id)}"
@@ -1282,18 +1455,30 @@ def test_control_af_rechecks_after_join_and_does_not_promote(tmp_path: Path) -> 
         aborted_recs = [r for r in recs if r["type"] == "run.aborted"]
         assert not aborted_recs, f"control af MUST NOT promote run.aborted after join: {aborted_recs}"
 
+        # Scope MUST exist (created during join), MUST NOT be frozen, and control-<pid> leaf + receipt MUST be gone!
         scope_dir = sroot / f"run-{started.run_id}"
         freeze_file = scope_dir / "cgroup.freeze"
-        if freeze_file.exists():
-            assert freeze_file.read_text(encoding="utf-8").strip() == "0", (
-                "control af MUST NOT freeze scope after join"
-            )
+        assert freeze_file.is_file(), f"expected {freeze_file} to exist after control join"
+        assert freeze_file.read_text(encoding="utf-8").strip() == "0", (
+            "control af MUST NOT freeze scope after join"
+        )
+        control_leaf = scope_dir / f"control-{cont.pid}"
+        assert not control_leaf.exists(), f"control leaf {control_leaf} not removed after post-join refusal"
+        assert not _scope_receipt_files(ctx, started.run_id), (
+            f"control receipt must not remain after post-join refusal: {_scope_receipt_files(ctx, started.run_id)}"
+        )
 
-        # Now resume abort to finish cleanly.
         os.kill(ab_proc.pid, signal.SIGCONT)
         ab_out, ab_err = ab_proc.communicate(timeout=20)
         assert ab_proc.returncode == 0, f"abort failed: {ab_out}\n{ab_err}"
     finally:
         _kill_proc(cont)
         _kill_proc(ab_proc)
+        harness.run_af_env(
+            ["abort", "--run", started.run_id],
+            cwd=ctx.path,
+            binary=seam_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
         harness.cleanup_scope_root(sroot)

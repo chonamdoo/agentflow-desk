@@ -521,7 +521,7 @@ impl Writer<'_> {
     }
 
     fn acquire(&mut self) -> Result<(), (String, u8)> {
-        self.lock = Some(self.dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?);
+        self.lock = Some(crate::scope::acquire_run_lock(self.dir, &self.run)?);
         crate::scope::check_intent_under_lock(self.dir, self.dir.common(), &self.run, self.lock())?;
         self.reload()
     }
@@ -646,10 +646,20 @@ fn rework_hint(records: &[Record], appended: &[u64], ws: Option<&str>) -> Option
 
 /// §33.14: a verify of another process is still running — say so in
 /// `status_json` (`reason`, `detail`); nothing else changes.
-fn mark_verify_running(status: &mut Value, records: &[Record], run: &str, decision: &Decision) {
-    if let Some(note) =
-        crate::verify::running_note(records, run, decision, status["next_command"].as_str())
-    {
+fn mark_verify_running(
+    common: &Path,
+    status: &mut Value,
+    records: &[Record],
+    run: &str,
+    decision: &Decision,
+) {
+    if let Some(note) = crate::verify::running_note(
+        Some(common),
+        records,
+        run,
+        decision,
+        status["next_command"].as_str(),
+    ) {
         status["reason"] = json!("verify_running");
         status["detail"] = json!(note);
     }
@@ -1038,7 +1048,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         std::thread::sleep(std::time::Duration::from_millis(1500));
     }
     let lock = loop {
-        let lock = dir.lock().map_err(|e| (format!("run lock: {e}"), 1))?;
+        let lock = crate::scope::acquire_run_lock(&dir, &run)?;
         let now = read_records(&dir)?;
         let now_tail = now.ledger.tail_hash().to_owned();
         let moved = now_tail != tail || continue_fault("contended");
@@ -1309,8 +1319,8 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     // The collect half (§16.2 cost confirmation, G-P16 handoff checkpoints).
     crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
     // Reviewer calls whose job died before their result (§14.1, §32.x PR 15).
-    crate::review::end_budget_orphans(&wr.records, &run, "continue or abort")?;
-    let orphans = crate::review::orphaned_calls(&wr.records, &run);
+    crate::review::end_budget_orphans(&w.common, &wr.records, &run, "continue or abort")?;
+    let orphans = crate::review::orphaned_calls(&w.common, &wr.records, &run);
     if !orphans.is_empty() {
         observed.insert("orphaned_calls".into(), json!(orphans.len()));
     }
@@ -1944,7 +1954,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
             .then(|| token_of(&dir, &run, &records))
             .flatten();
         let mut status = project::status_json(&run, name, &records, &decision, token.as_deref());
-        mark_verify_running(&mut status, &records, &run, &decision);
+        mark_verify_running(&w.common, &mut status, &records, &run, &decision);
         out.push_str(&project::v1_lines(&status));
         if binding == "unbound" {
             // §33.8 (2): a session left unbound (no hook, or a wrapped call)
@@ -2617,7 +2627,7 @@ pub fn status_cmd(opts: &StatusOpts) -> Outcome {
                 .then(|| token_of(&dir, run, records))
                 .flatten();
             let mut status = project::status_json(run, name, records, &decision, token.as_deref());
-            mark_verify_running(&mut status, records, run, &decision);
+            mark_verify_running(&w.common, &mut status, records, run, &decision);
             tail = project::v1_lines(&status);
         }
         if let Some(rows) = report["runs"].as_array_mut()
@@ -2840,7 +2850,7 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
     // anything moves, so an end that cannot be confirmed leaves the run and its
     // claim where the same `abort` finds them (INV-4, INV-9).
     let reviewers = if unreadable.is_some() {
-        let reviewers = crate::review::end_reviewers_by_id(run);
+        let reviewers = crate::review::end_reviewers_by_id(Some(&w.common), run);
         if !reviewers.unconfirmed.is_empty() {
             return Err((
                 format!(
@@ -2897,9 +2907,9 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
     if let Some(reviewers) = &reviewers {
         // No records name the repository or the workers (§14.1); the reviewers
         // are already ended.
-        finish_unreadable_run_cleanup(run, &mut body, reviewers);
+        finish_unreadable_run_cleanup(Some(&w.common), run, &mut body, reviewers);
     } else {
-        verify::remove_run_dirs(&records, run);
+        verify::remove_run_dirs(&w.common, &records, run);
     }
     if action == "replaced_archived" {
         body["archive"] = json!(target.to_string_lossy());
@@ -2917,7 +2927,7 @@ fn abort_path_replaced(w: &Where, run: &str, replaced: &af_install::active::Repl
     use af_install::active::Scope;
     let released = claim::release(&w.leader, run)
         .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
-    verify::remove_run_dirs_by_id(run);
+    verify::remove_run_dirs_by_id_for(Some(&w.common), run);
     let link_target = replaced
         .link
         .as_ref()
@@ -3425,19 +3435,27 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
             }
         }
     };
+    let mut budget_orphans_ok = true;
     if read.error.is_none()
-        && let Err(e) = crate::review::end_budget_orphans(&read.ledger.records, &run, "abort")
+        && let Err(e) =
+            crate::review::end_budget_orphans(&w.common, &read.ledger.records, &run, "abort")
     {
+        budget_orphans_ok = false;
+        if matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped) {
+            drop(lock);
+            return Err(e);
+        }
         if intent_published {
             pending.push("verify_dir".to_owned());
         } else {
+            drop(lock);
             return Err(e);
         }
     }
     drop(lock);
 
     // CONTRACTS.md §6.2 steps 3–7 run STRICTLY AFTER confirming `populated 0` under lock!
-    if empty_confirmed {
+    if empty_confirmed && budget_orphans_ok {
         if crate::scope::remove_run_verify_and_caches(
             &w.common,
             &run,
@@ -3590,19 +3608,20 @@ fn aborted_marker(run: &str, ended: &EndedLedger<'_>) -> Value {
 /// reviewer's end cannot be confirmed stays whole, receipts included
 /// (`reviewers: "unconfirmed"`, the same `abort` again retries). Adds
 /// `workers: "unknown"` (and `reviewers` when a receipt was found) to `body`.
-fn unreadable_run_cleanup(run: &str, body: &mut Value) {
-    let reviewers = crate::review::end_reviewers_by_id(run);
-    finish_unreadable_run_cleanup(run, body, &reviewers);
+fn unreadable_run_cleanup(common: Option<&Path>, run: &str, body: &mut Value) {
+    let reviewers = crate::review::end_reviewers_by_id(common, run);
+    finish_unreadable_run_cleanup(common, run, body, &reviewers);
 }
 
 /// [`unreadable_run_cleanup`] after the reviewers were ended (`abort_replaced`
 /// ends them before it moves the run directory).
 fn finish_unreadable_run_cleanup(
+    common: Option<&Path>,
     run: &str,
     body: &mut Value,
     reviewers: &crate::review::ReviewersEnded,
 ) {
-    verify::remove_ended_run_dirs_by_id(run, &reviewers.unconfirmed);
+    verify::remove_ended_run_dirs_by_id_for(common, run, &reviewers.unconfirmed);
     body["workers"] = json!("unknown");
     if let Some(state) = reviewers.state() {
         body["reviewers"] = json!(state);
@@ -3704,7 +3723,7 @@ fn abort_unreadable_ledger(
     let mut body =
         json!({"run": run, "action": action, "appended": [], "claim_released": released});
     if empty_confirmed {
-        unreadable_run_cleanup(run, &mut body);
+        unreadable_run_cleanup(Some(&w.common), run, &mut body);
         let cache_verify_res = match scope_lookup {
             crate::scope::RunScopeLookup::Unscoped => {
                 crate::scope::remove_run_caches_only(&w.common, run, None)
