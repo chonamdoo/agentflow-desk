@@ -63,7 +63,7 @@
 | 범위 설정 | 틀은 `<state>/scope.json`(`af scope init`이 만든다). **권위 있는 것은 run마다의 `<run 디렉터리>/scope.json`**이다(§4.2) |
 | 범위 | cgroup `<뿌리>/run-<run>/` |
 | 잎 | 범위 아래의 cgroup. `worker-<attempt>`, `verify-<seq>`, `provision-<seq>`, `review-<seq>-<n>`, `control-<pid>`(§5.2) |
-| 시작 범위 | cgroup `<뿌리>/start-<request_id의 앞 12자>`(§4.6). genesis 전의 starter와 그 후손이 든다 |
+| 시작 범위 | cgroup `<뿌리>/start-<request_id>`(§4.6). genesis 전의 starter와 그 후손이 든다 |
 | kit | 저장소마다의 설치본 `<common>/agent-flow/kit/`(`bin/af`, `kit.json`). 기준 코드의 `af install`이 넣는다(§14, §25) |
 | `project.json` (M1) | `<common>/agent-flow/project.json`. 그 저장소가 등록된 상태 뿌리(§25.1) |
 | 영수증 | `<run 디렉터리>/scope/<잎>.json`(§4.4). 상태 뿌리가 아니라 run 디렉터리에 둔다 |
@@ -177,7 +177,7 @@ af start … [--request-id <uuid>] [--origin <origin>] [--title <글>] [--provid
 
 | 단계 | 하는 일 |
 |---|---|
-| 0 | **아무것도 적기 전에** 인자를 검증한다: 기준 코드가 genesis 전에 하는 검사(흐름 이름, `secret_shaped`, `af:af-cli/src/start.rs`의 `seal_all`이 부르는 것)를 `--title`, `--reason`, `--exec-arg`를 포함한 모든 글 인자에 먼저 건다. 걸리면 2이고 제어 원장에 아무것도 남지 않는다. (M1) 등록과 kit: §25.3, §25.4 |
+| 0 | **아무것도 적기 전에** 인자를 검증한다: 기준 코드가 genesis 전에 하는 검사(흐름 이름, `secret_shaped`, `af:af-cli/src/start.rs`의 `seal_all`이 부르는 것)를 `--title`, `--reason`, `--exec-arg`를 포함한 모든 글 인자에 먼저 건다. `--request-id`가 있으면 RFC 9562 UUID 문자열(8-4-4-4-12 16진 36자)인지도 여기서 본다(아니면 2). 걸리면 2이고 제어 원장에 아무것도 남지 않는다. (M1) 등록과 kit: §25.3, §25.4 |
 | 1 | 제어 원장 lock(60초) |
 | 2 | 보류가 있으면 2(`on_hold`). 그 요청의 묘비가 있으면 2(`start_cancelled`) |
 | 3 | 그 요청의 `start.requested`가 있으면 거기 적힌 `run`을 쓴다. 그 run의 genesis가 있으면 lock을 놓고 그 run을 돌려준다(0) |
@@ -263,7 +263,7 @@ af status --board [--run <run>]
 af publish --run <run> [--base <브랜치>] [--draft]
 ```
 
-`run.done`이 있을 때만 한다(아니면 2). 완료 sha(§3.7의 `.summary.sha`)를 브랜치 `af/<run의 앞 12자>`로 push하고 `gh pr create`를 부른다. 성공하면 제어 원장에 `pr.opened`. 이미 있으면 그것을 내고 0. `gh`가 없거나 인증이 없으면 1이고 아무것도 적지 않는다.
+`run.done`이 있을 때만 한다(아니면 2). 완료 sha(§3.7의 `.summary.sha`)를 브랜치 `af/<run>`으로 push하고 `gh pr create`를 부른다. 성공하면 제어 원장에 `pr.opened`. 제어 원장에 그 run의 `pr.opened`가 이미 있으면 그것을 내고 0. `gh`가 없거나 인증이 없으면 1이고 아무것도 적지 않는다.
 
 ### 3.9 (M1 이후) `af pause`, `af resume`, `af hold`, `af project`, `af state-root`, `af install`, `af merge`
 
@@ -345,7 +345,7 @@ af doctor [--all] [--project <id|경로>]
 
 ### 4.6 시작 범위 (시작 전 취소가 끝낼 대상)
 
-- cgroup `<뿌리>/start-<request_id의 앞 12자>`. 잎을 따로 두지 않는다(그 cgroup 자체에 가입한다). `<뿌리>`는 `start.requested.scope_root`다(§3.4의 5단계에서 틀의 `root`를 적는다. 틀이 없으면 필드가 없고 시작 범위도 없다).
+- cgroup `<뿌리>/start-<request_id>`. 잎을 따로 두지 않는다(그 cgroup 자체에 가입한다). `<뿌리>`는 `start.requested.scope_root`다(§3.4의 5단계에서 틀의 `root`를 적는다. 틀이 없으면 필드가 없고 시작 범위도 없다).
 - `--request-id`가 있는 `af start`는 5단계 뒤, 생성 lock을 잡기 전에 **자기 자신을** 거기에 넣는다(`cgroup.procs`에 `0`). 그 뒤에 띄우는 `git`과 그 훅은 모두 그 구성원이다. 들어가기 전에: 그 범위에 구성원이 있는데 살아 있는 starter(생성 lock의 보유자 기록, 또는 그 구성원 가운데 `af start`인 것)가 없으면 주인 없는 후손이므로 끝내고(`cgroup.kill`, `populated 0`) 들어간다. 살아 있는 starter가 있으면 3(`busy`).
 - 자기가 이미 어떤 범위 안이면(PM의 역할 범위 안에서 부른 `af start`) 들어가지 않는다(cgroup 파일에 쓸 수 없다). 그 starter는 그 역할 범위의 구성원으로 남는다.
 - 끝내는 것은 범위 밖의 `af abort --request|--origin`(§3.5)과 sweep(§6.6)뿐이다. genesis가 써진 요청의 시작 범위는 비어 있으면 조정이 지운다. 비어 있지 않으면(starter가 8단계를 마치는 중) 둔다.
@@ -515,7 +515,7 @@ af doctor [--all] [--project <id|경로>]
 | 감시자 | `setsid`한 손자 프로세스, 표준 입출력은 `/dev/null`. **`<run 디렉터리>/guard.lock`의 flock을 평생 쥔다**(못 잡으면 다른 감시자가 있는 것이므로 바로 끝난다). `guard.pid`에 `{"pid","start_time","since_boottime_ns","boot_id"}`를 적는다. 2초마다 그 run의 조정을 **완전하게** 한다(§6.5의 5초 대기와 보유자 종료 포함). **끝나는 조건은 둘 모두다**: 자기를 뗀 명령이 끝났다, **그 run의 `desired`에 대한 조정이 수렴했다**(§6.3의 `converged`. `aborted`만이 아니라 `paused`·`held`·`live`·`done`의 조정도 같다). 120초가 지나도 수렴하지 못했으면 OS 타이머를 건 뒤(되면) 끝난다 | 유효하다(아래) |
 | 그 run의 감독자 | §4.5의 "표지를 본다" | 그 run에 살아 있고 멈추지 않은 감독자가 있다 |
 | 다음 af 호출(sweep) | **범위 밖에서 불린**(§5.3) run lock이나 제어 원장 lock을 잡는 모든 동사는 자기 일을 하기 전에, 같은 저장소에서 정리가 남은 run과 **요청**(묘비가 있는데 시작 범위나 시작 journal이 남은 것, §3.5)을 2초 동안 조정한다. **2초 안에 수렴하지 못한 것마다 감시자를 뗀다**(유효한 감시자가 없으면). 그래서 후속 호출 **한 번**이면 된다: 멈춘 lock 보유자를 5초 기다려 끝내는 일은 감시자가 한다. (M3) 전체 보류의 의무가 남아 있으면 전체 보류의 감시자도 뗀다(§17) | 누군가 범위 밖에서 af를 부른다 |
-| OS 타이머 | 표지를 공개한 명령과, 미수렴으로 끝나는 감시자가 건다: `systemd-run --user --quiet --collect --on-active=15 --unit afdesk-reconcile-<run 앞 8자> --working-directory=<저장소의 절대 경로> --setenv=AGENT_FLOW_STATE_ROOT=<그 run 의 state_root> <af 절대 경로> reconcile --run <run> --rearm`. `--rearm`은 그 조정이 미수렴으로 끝나면 같은 타이머를 다시 건다(스무 번까지). 건 것을 `<run 디렉터리>/timer.unit`에 적는다. 실패하면(사용자 systemd 없음) 조용히 넘어간다. 재부팅을 넘기지 못한다(§0) | 사용자 systemd가 있다 |
+| OS 타이머 | 표지를 공개한 명령과, 미수렴으로 끝나는 감시자가 건다: `systemd-run --user --quiet --collect --on-active=15 --unit afdesk-reconcile-<run> --working-directory=<저장소의 절대 경로> --setenv=AGENT_FLOW_STATE_ROOT=<그 run 의 state_root> <af 절대 경로> reconcile --run <run> --rearm`. `--rearm`은 그 조정이 미수렴으로 끝나면 같은 타이머를 다시 건다(스무 번까지). 건 것을 `<run 디렉터리>/timer.unit`에 적는다. 실패하면(사용자 systemd 없음) 조용히 넘어간다. 재부팅을 넘기지 못한다(§0) | 사용자 systemd가 있다 |
 | 데스크톱 (M1) | 10초마다 `af reconcile --all --timeout 5` | 떠 있다 |
 
 - **감시자의 유효성**(멈춘 감시자, 자리를 차지한 감시자). "살아 있는 감시자가 있으면 새로 띄우지 않는다"의 "살아 있다"는 pid가 아니라 다음으로 판정한다. 감시자를 떼려는 쪽(중단 명령의 1단계, sweep, 타이머의 조정)은:
@@ -678,7 +678,7 @@ card_state(req, run):
 | `AF_TEST_IDENTITY=path` | `ws.allocated.identity`의 inode와 생성 시각(identity를 만드는 곳. `main`의 `af:af-cli/src/start.rs:4682` 부근, 4543c89에서는 `:4241-4252`. `af:af-boundary/src/repo.rs:76`)을 그 경로의 sha256에서 만든 값으로 대신한다(쓸 때와 비교할 때 모두). 같은 절대 경로에 다시 만든 저장소의 원장이 바이트로 같아지게 한다 |
 | `AF_TEST_ID_SEED=<파일>` | 원장에 들어가는 모든 무작위 값을 `sha256(씨앗 ‖ 카운터)`에서 만든다: run id **전체**(UUIDv7의 시각 부분 포함, `start.rs:2125`), `nonce`, `call_id`, run 비밀 |
 | `AF_TEST_LOCK_DEADLINE_S=<초>` | 60초짜리 lock 기한과 보유 나이 기준을 줄인다(실시간) |
-| `AF_TEST_DISABLE=<장치>[,…]` | **주체마다 따로 끈다**: `sweep`(다음 af 호출의 조정과 인계), `guard`(감시자를 떼지 않는다), `timer`(OS 타이머를 걸지 않는다), `sup_watch`(감독자의 표지 감시). 장치: `spawn_gate`, `cgroup_kill`(끝내기를 프로세스 그룹 신호로), `intent`(표지 없이 lock → 동결 → 기록), `lock_evidence`, `frozen_wait`, `pre_record_kill`(§6.4의 3단계 끝내기와 §6.2의 1번을 건너뛴다. 구성원이 살아 있는 채로 기록·승격에 닿게 한다), `gate_recheck`, `commit_gate`, `relock_recheck`, `landlock`, `control_leaf`(§5.2의 자기 가입), `sweep_handover`(sweep이 감시자를 떼지 않는다), `sweep_requests`(sweep이 요청을 보지 않는다), `run_scope_pin`(run의 `scope.json` 대신 호출자의 틀을 쓴다). **7판에서 더한 것**: `intent_fsync`(접수 전의 디렉터리 `fsync`를 건너뛴다), `guard_validity`(감시자의 유효성 확인. 끄면 pid가 살아 있는 감시자를 유효하다고 본다), `inleaf_no_sweep`(끄면 범위 안의 af도 sweep과 감시자 떼기를 한다), `empty_under_lock`(§6.2의 2 (b). 끄면 lock 없이 본 `populated 0`으로 정리한다), `sup_identity`(감독자의 영수증 주인 확인), `gate_live_sup`(게이트 4단계의 "살아 있는 감독자" 확인), `start_scope`(시작 범위에 들어가지 않는다), `origin_single_run`(§3.4의 4 (b)) |
+| `AF_TEST_DISABLE=<장치>[,…]` | **주체마다 따로 끈다**: `sweep`(다음 af 호출의 조정과 인계), `guard`(감시자를 떼지 않는다), `timer`(OS 타이머를 걸지 않는다), `sup_watch`(감독자의 표지 감시). 장치: `spawn_gate`, `cgroup_kill`(끝내기를 프로세스 그룹 신호로), `intent`(표지 없이 lock → 동결 → 기록), `lock_evidence`, `frozen_wait`, `pre_record_kill`(§6.4의 3단계 끝내기와 §6.2의 1번을 건너뛴다. 구성원이 살아 있는 채로 기록·승격에 닿게 한다), `gate_recheck`, `commit_gate`, `relock_recheck`, `landlock`, `control_leaf`(§5.2의 자기 가입), `sweep_handover`(sweep이 감시자를 떼지 않는다), `sweep_requests`(sweep이 요청을 보지 않는다), `run_scope_pin`(run의 `scope.json` 대신 호출자의 틀을 쓴다). **7판에서 더한 것**: `intent_fsync`(접수 전의 디렉터리 `fsync`를 건너뛴다), `guard_validity`(감시자의 유효성 확인. 끄면 pid가 살아 있는 감시자를 유효하다고 본다), `inleaf_no_sweep`(끄면 범위 안의 af도 sweep과 감시자 떼기를 한다), `empty_under_lock`(§6.2의 2 (b). 끄면 lock 없이 본 `populated 0`으로 정리한다), `sup_identity`(감독자의 영수증 주인 확인), `gate_live_sup`(게이트 4단계의 "살아 있는 감독자" 확인), `start_scope`(시작 범위에 들어가지 않는다), `origin_single_run`(§3.4의 4 (b)), `start_scope_unique`(설계 변경 #62: 시작 범위 이름에 전체 request_id 대신 접두사를 써서 충돌을 재현한다) |
 
 **장애점 이름.** `seams.selftest`(시험 빌드의 `af doctor --seam-selftest`가 닿는다. 하네스 자신의 시험용), `abort.start`, `abort.guard`, `abort.intent_linked`(`link()` 직후, 임시 파일을 지우기 전), `abort.intent_written`, `freeze.confirmed`(`frozen 1`을 확인한 직후. 기록·승격의 앞에 찍힌다), `holder.pidfd_opened`(§6.5의 3단계 뒤), `abort.frozen`, `abort.killed`, `abort.locked`, `abort.recorded`, `reconcile.killed`, `reconcile.promoted`, `reconcile.claim`, `reconcile.residue`, `reconcile.rmdir`, `reconcile.read`(끝 상태가 아닌 run의 `desired`를 처음 읽은 직후), `scope.locked`, `scope.joined`(5단계 뒤), `scope.admitted`(6단계 뒤, 승인 바이트 전), `start.requested`, `start.worktree`, `start.genesis`, `continue.locked`(진행 동사가 run lock을 잡은 직후), `append.checked`(덧붙이기가 표지를 확인한 직후, rename 전), `verify.joined`(control 잎에 가입한 직후), `verify.unlocked`(run lock을 놓은 직후, 디렉터리를 만들기 전), `verify.provisioned`, `verify.leaf_admitted`, `start.before_create_lock`, `abort.tombstoned`(묘비를 적은 직후), `ledger.corrupt_on_read`(`fail`만: 원장을 읽을 때 손상된 것처럼 한다). **7판에서 더한 것**: `abort.intent_synced`(디렉터리 `fsync` 직후), `guard.started`(감시자가 `guard.lock`을 잡은 직후), `guard.promoting`(감시자가 승격하려고 run lock을 잡은 직후), `sup.child_exited`(감독자가 자식의 종료를 본 직후, 정리 전), `control.checked`(범위 밖의 af가 lock 아래 검사를 지난 직후, 가입 전), `start.scope_joined`, `start.final_checked`(7단계의 재검사 직후, genesis 전), `reconcile.emptied`(§6.2의 2 (b) 직후). 각 지점은 그 코드를 넣는 패키지가 함께 넣고, 그 패키지의 시험이 한 번 이상 닿는다.
 

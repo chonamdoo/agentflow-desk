@@ -50,6 +50,9 @@ TLC가 이 환경에 없어서 Python BFS로 쓴다. 모델 호출·네트워크
 무효이고 범위 밖의 다음 주체가 커널 증거로 끝낸 뒤 새로 뗀다(guard_progress). F2 의 후속 호출은 범위 밖의 것이다.
 워커 잎 안의 af 가 감시자를 떼는 변이(guard == 3, inleaf_no_guard)를 더했다. 모델 3 에 죽은 starter 의 후손과
 시작 범위(start_scope), 묘비를 본 starter 가 스스로 되돌리지 않는 것을 넣었다.
+
+설계 변경 #62(안내 §8). 모델 3 에 시작 범위의 격리(S6)와 변이 start_scope_unique 를 넣었다. 시작 범위의 이름이
+요청마다 다르지 않으면(요청 id 를 잘라 쓰면) 한 요청의 끝내기·가입 전 정리·busy 판정이 다른 요청의 구성원에 닿는다.
 """
 import sys
 from collections import deque
@@ -685,10 +688,13 @@ def converged2(s):
 # ---------------------------------------------------------------------------
 #   7판: g1, g2 = 죽은 starter 가 남긴 후손(git worktree add 와 그 훅)이 살아 있다. 시작 범위(start_scope)가 없으면
 #   되돌리기 뒤에 그 후손이 워크트리를 다시 만들 수 있다(S5).
+#   설계 변경 #62(안내 §8): 시작 범위의 이름은 요청 id 전체라서 요청마다 다르다(start_scope_unique). 이름을 잘라 R 과 R′ 이
+#   같은 cgroup 을 쓰면(변이) 한 요청의 끝내기·가입 전 정리·busy 판정이 다른 요청의 구성원에 닿는다(S6).
 F3 = ["r1", "r2", "sa", "sb", "sc", "cp", "ct", "cx", "cd", "retry", "j1", "j2", "g1", "g2"]
 INIT3 = (0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0)
 BASE3 = dict(idempotent=True, tomb_check=True, by_origin=True, requested_first=True, journal_link=True, sweep_sees_requests=True,
-             start_scope=True)
+             start_scope=True, start_scope_unique=True)
+MEM3 = (dict(sa=0, sb=0, g1=0), dict(sc=0, g2=0))  # 요청 R, R′ 의 시작 범위에서 cgroup.kill 이 끝내는 구성원
 
 
 def trans3(s, c):
@@ -701,6 +707,23 @@ def trans3(s, c):
         d = dict(zip(F3, s))
         d.update(kw)
         return tuple(d[n] for n in F3)
+
+    # 변이(start_scope_unique 끔): R 과 R′ 의 시작 범위가 같은 cgroup 이다. 구성원은 범위에 든 starter(단계 2)와 후손이다
+    shared = c["start_scope"] and not c["start_scope_unique"]
+    rq_of = (r1, r2)
+    joined = (sa == 2 or sb == 2, sc == 2)
+    inscope = (joined[0] or g1, joined[1] or g2)
+
+    def end_scope(tgt, **more):
+        """요청 tgt(1 = R, 2 = R′)의 시작 범위에 cgroup.kill 을 쓴 뒤의 상태. 문자열이면 안전 위반이다."""
+        me, oth = tgt - 1, 2 - tgt
+        kw = dict(MEM3[me])
+        if shared and inscope[oth]:
+            if rq_of[oth] != 4:
+                return "S6 시작 범위의 끝내기가 묘비 없는 다른 요청의 starter·후손을 끝냄"
+            kw.update(MEM3[oth])  # 그 요청에도 묘비가 있으면 어차피 끝낼 구성원이다
+        kw.update(more)
+        return U(**kw)
 
     if retry > 0 and sb == 0 and r1 != 0:
         E("host:응답을 못 받아 같은 요청 R 로 af start 재시도(동시에 돌 수 있다)", U(sb=1, retry=retry - 1))
@@ -730,9 +753,14 @@ def trans3(s, c):
             elif c["requested_first"]:
                 kw = {nm: 2, q: (1 if rq == 0 else rq), jn: (1 if rq in (0, 1) else 0)}
                 others = (sa if nm == "sb" else sb) if nm in ("sa", "sb") else 0
-                if c["start_scope"] and not others:
-                    kw[gn] = 0  # 7판: 가입하기 전에, 주인 없는 시작 범위의 구성원(죽은 starter 의 후손)을 끝낸다
-                E("starter(%s):start.requested 기록 → '시작됨'. 이어서 worktree·journal 준비" % nm, U(**kw))
+                tgt = 2 if nm == "sc" else 1
+                if shared and joined[2 - tgt]:
+                    E("starter(%s):start.requested 기록 → 시작 범위에 다른 요청의 starter 가 있음" % nm,
+                      "S6 다른 요청의 starter 때문에 시작이 busy 로 거부됨")
+                else:
+                    # 7판: 가입하기 전에, 주인 없는 시작 범위의 구성원(죽은 starter 의 후손)을 끝낸다
+                    E("starter(%s):start.requested 기록 → '시작됨'. 이어서 worktree·journal 준비" % nm,
+                      end_scope(tgt, **kw) if (c["start_scope"] and not others) else U(**kw))
             else:
                 E("starter(%s):(요청을 적지 않고) worktree·journal 준비" % nm, U(**{nm: 2, jn: 1}))
         elif ph == 2:
@@ -775,21 +803,16 @@ def trans3(s, c):
     if cp == 2:
         E("crash:중단 명령(묘비 뒤)", U(cp=0, cx=0))
         kw = dict(cp=0, cd=(1 if cx else cd), cx=0)
-        if ct == 2:
-            kw.update(sc=0, g2=0)
-            if c["journal_link"]:
-                kw["j2"] = 0
-        else:
-            kw.update(sa=0, sb=0, g1=0)
-            if c["journal_link"]:
-                kw["j1"] = 0
-        Pg("abort:그 요청의 시작 범위를 끝내고(starter 와 후손) 빈 것을 본 뒤 journal 을 되돌림", U(**kw))
+        if c["journal_link"]:
+            kw["j2" if ct == 2 else "j1"] = 0
+        Pg("abort:그 요청의 시작 범위를 끝내고(starter 와 후손) 빈 것을 본 뒤 journal 을 되돌림", end_scope(2 if ct == 2 else 1, **kw))
     if c["journal_link"] and c["sweep_sees_requests"]:
         if c["start_scope"]:
-            if r1 == 4 and (j1 or g1):
-                Pg("reconcile:묘비가 있는 요청 R 의 시작 범위를 끝내고 journal 을 되돌림", U(j1=0, g1=0, sa=0, sb=0))
-            if r2 == 4 and (j2 or g2):
-                Pg("reconcile:묘비가 있는 요청 R′ 의 시작 범위를 끝내고 journal 을 되돌림", U(j2=0, g2=0, sc=0))
+            # 조정이 보는 것: 묘비가 있는데 journal 이 남았거나 시작 범위가 비지 않았다. 범위가 겹치면(변이) 남의 구성원도 "비지 않았다"다
+            if r1 == 4 and (j1 or g1 or (shared and inscope[1])):
+                Pg("reconcile:묘비가 있는 요청 R 의 시작 범위를 끝내고 journal 을 되돌림", end_scope(1, j1=0))
+            if r2 == 4 and (j2 or g2 or (shared and inscope[0])):
+                Pg("reconcile:묘비가 있는 요청 R′ 의 시작 범위를 끝내고 journal 을 되돌림", end_scope(2, j2=0))
         else:
             if r1 == 4 and j1 and sa == 0 and sb == 0:
                 Pg("reconcile:묘비가 있는 요청 R 의 주인 없는 journal 을 되돌림", U(j1=0))
@@ -924,7 +947,7 @@ def main():
     print("모델 2 변이 검출: %d / 3" % n2)
     print()
     print("== 모델 3: 시작과 취소의 경합(요청 R, 동시 재시도, 다시 시작 R′, starter 사망) ==")
-    allok &= report("설계(모든 장치 켬)", explore(trans3, INIT3, BASE3, sinks3), F3, True, props=["S1", "S2", "S3", "S5", "J", "C"])
+    allok &= report("설계(모든 장치 켬)", explore(trans3, INIT3, BASE3, sinks3), F3, True, props=["S1", "S2", "S3", "S5", "S6", "J", "C"])
     n3 = 0
     m3 = [("idempotent", "시작 멱등(요청 id 를 최종 확인에서 다시 봄) 끔"),
           ("tomb_check", "시작의 묘비 검사 끔"),
@@ -932,7 +955,8 @@ def main():
           ("requested_first", "start.requested 를 먼저 적지 않음"),
           ("journal_link", "요청에서 journal 을 찾을 수 없음(run id 를 요청에 적지 않음)"),
           ("sweep_sees_requests", "sweep·reconcile 이 genesis 없는 요청을 보지 않음(run 만 봄)"),
-          ("start_scope", "시작 범위 없음(죽은 starter 의 후손이 되돌리기 뒤에 워크트리를 다시 만든다)")]
+          ("start_scope", "시작 범위 없음(죽은 starter 의 후손이 되돌리기 뒤에 워크트리를 다시 만든다)"),
+          ("start_scope_unique", "시작 범위의 이름이 요청마다 다르지 않음(요청 id 를 잘라 R 과 R′ 이 같은 cgroup 을 쓴다)")]
     for key, name in m3:
         ok = report(name, explore(trans3, INIT3, dict(BASE3, **{key: False}), sinks3), F3, False, detail=tr)
         n3 += 1 if ok else 0
