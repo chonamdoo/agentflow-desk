@@ -1319,7 +1319,14 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     // The collect half (§16.2 cost confirmation, G-P16 handoff checkpoints).
     crate::interp::collect(&mut wr, &run_root, ws_live.as_deref(), &mut observed)?;
     // Reviewer calls whose job died before their result (§14.1, §32.x PR 15).
-    crate::review::end_budget_orphans(&w.common, &wr.records, &run, "continue or abort")?;
+    crate::review::end_budget_orphans(
+        &dir,
+        &w.common,
+        wr.lock(),
+        &wr.records,
+        &run,
+        "continue or abort",
+    )?;
     let orphans = crate::review::orphaned_calls(&w.common, &wr.records, &run);
     if !orphans.is_empty() {
         observed.insert("orphaned_calls".into(), json!(orphans.len()));
@@ -2884,6 +2891,8 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
     if let crate::scope::RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
         let _ = sc.remove();
     }
+    // Capture pinned `state_root` strictly BEFORE moving `path` into `archive/replaced/` (#152 M4).
+    let pinned_state = crate::scope::read_pinned_state_root_strict(&w.common, run);
     let archive = w.common.join("agent-flow").join("archive").join("replaced");
     std::fs::create_dir_all(&archive)
         .map_err(|e| (format!("cannot create {}: {e}", archive.display()), 1))?;
@@ -2907,9 +2916,9 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
     if let Some(reviewers) = &reviewers {
         // No records name the repository or the workers (§14.1); the reviewers
         // are already ended.
-        finish_unreadable_run_cleanup(Some(&w.common), run, &mut body, reviewers);
+        finish_unreadable_run_cleanup_with_pin(&pinned_state, run, &mut body, reviewers);
     } else {
-        verify::remove_run_dirs(&w.common, &records, run);
+        verify::remove_run_dirs_with_pin(&pinned_state, &records, run);
     }
     if action == "replaced_archived" {
         body["archive"] = json!(target.to_string_lossy());
@@ -2927,7 +2936,7 @@ fn abort_path_replaced(w: &Where, run: &str, replaced: &af_install::active::Repl
     use af_install::active::Scope;
     let released = claim::release(&w.leader, run)
         .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
-    verify::remove_run_dirs_by_id_for(Some(&w.common), run);
+    verify::remove_run_dirs_by_id_for(None, run);
     let link_target = replaced
         .link
         .as_ref()
@@ -3437,8 +3446,14 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     };
     let mut budget_orphans_ok = true;
     if read.error.is_none()
-        && let Err(e) =
-            crate::review::end_budget_orphans(&w.common, &read.ledger.records, &run, "abort")
+        && let Err(e) = crate::review::end_budget_orphans(
+            &dir,
+            &w.common,
+            &lock,
+            &read.ledger.records,
+            &run,
+            "abort",
+        )
     {
         budget_orphans_ok = false;
         if matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped) {
@@ -3621,7 +3636,20 @@ fn finish_unreadable_run_cleanup(
     body: &mut Value,
     reviewers: &crate::review::ReviewersEnded,
 ) {
-    verify::remove_ended_run_dirs_by_id_for(common, run, &reviewers.unconfirmed);
+    let pin = match common {
+        Some(c) => crate::scope::read_pinned_state_root_strict(c, run),
+        None => crate::scope::PinnedStateRoot::Unscoped,
+    };
+    finish_unreadable_run_cleanup_with_pin(&pin, run, body, reviewers);
+}
+
+fn finish_unreadable_run_cleanup_with_pin(
+    pin: &crate::scope::PinnedStateRoot,
+    run: &str,
+    body: &mut Value,
+    reviewers: &crate::review::ReviewersEnded,
+) {
+    verify::remove_ended_run_dirs_by_id_with_pin(pin, run, &reviewers.unconfirmed);
     body["workers"] = json!("unknown");
     if let Some(state) = reviewers.state() {
         body["reviewers"] = json!(state);

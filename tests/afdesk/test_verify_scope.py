@@ -77,7 +77,7 @@ def _wait_stopped(pid: int, timeout: float = 10.0) -> None:
 
 
 def _kill_pid_verified(pid: int, expected_start: int | None = None) -> None:
-    if pid <= 1:
+    if pid <= 1 or expected_start is None:
         return
     if not _pid_alive(pid, expected_start):
         return
@@ -700,8 +700,10 @@ def test_cancel_kills_gate_orphans(tmp_path: Path) -> None:
         )
         assert info_b["cgroup"].endswith(f"/run-{started_b.run_id}/worker-1"), info_b
 
-        os.kill(cont_b_pid, signal.SIGKILL)
-        harness.wait_until(lambda: (not _pid_alive(cont_b_pid), "cont_b still alive"), timeout_s=5.0)
+        cont_b_st = tracked_b[-2][1]
+        assert cont_b_st is not None, "could not read cont_b start_time"
+        _kill_pid_verified(cont_b_pid, cont_b_st)
+        harness.wait_until(lambda: (not _pid_alive(cont_b_pid, cont_b_st), "cont_b still alive"), timeout_s=5.0)
         assert _pid_alive(orphan_b, orphan_b_st), "in-leaf setsid orphan died before af abort"
 
         ab_b = _run_af(["abort", "--run", started_b.run_id], ctx=ctx_b, binary=af_bin)
@@ -831,14 +833,33 @@ def test_sigterm_during_verify_ends_gate(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # 5. test_outside_gate_refused_after_abort
 # ---------------------------------------------------------------------------
+def _wait_fault_count(log_path: Path, point: str, count: int, timeout: float = 20.0) -> None:
+    def _seen() -> tuple[bool, str]:
+        if not log_path.exists():
+            return False, f"fault log {log_path} not created yet"
+        n = sum(
+            1
+            for line in log_path.read_text(encoding="utf-8").splitlines()
+            if line.split()[:1] == [point]
+        )
+        return n >= count, f"saw {n}/{count} occurrences of {point} in {log_path}"
+
+    harness.wait_until(_seen, timeout_s=timeout, interval_s=0.02)
+
+
 def _run_step6_recheck_case(
     tmp_path: Path, *, disable_spec: str, subdir: str
-) -> tuple[int, str, bool, bool]:
+) -> tuple[int, str, bool, int]:
     seam_bin = harness.seam_af_bin()
     gate_py = (
-        "import json, os\n"
-        "with open(os.path.join(os.environ['HOME'], 'gate-ran.json'), 'w', encoding='utf-8') as f:\n"
-        "    json.dump({'ran': True}, f)\n"
+        "import json, os, time\n"
+        "home = os.environ['HOME']\n"
+        "tmp = os.path.join(home, 'gate-ran.tmp')\n"
+        "dst = os.path.join(home, 'gate-ran.json')\n"
+        "with open(tmp, 'w', encoding='utf-8') as f:\n"
+        "    json.dump({'ran': True, 'pid': os.getpid()}, f)\n"
+        "os.replace(tmp, dst)\n"
+        "time.sleep(30)\n"
     )
     ctx, sroot, started = _setup_run_at_work(
         tmp_path,
@@ -852,8 +873,9 @@ def _run_step6_recheck_case(
     cont_proc: subprocess.Popen[str] | None = None
     abort_proc: subprocess.Popen[str] | None = None
     try:
-        # Hang strictly at Step 5 (`scope.joined`, AFTER Step 2 passed, BEFORE Step 6 re-check!)
-        # so toggling ONLY `gate_recheck` (`control_leaf` vs `control_leaf,gate_recheck`) isolates Step 6!
+        # Hang at Step 5 (`scope.joined`, AFTER Step 2 passed, BEFORE Step 6 re-check!).
+        # Invocation 1 is the python toolchain probe (`python -I -c pass`), so resume it once
+        # and trap Invocation 2 (`gate.py` itself!) strictly at `scope.joined`.
         cont_proc = harness.popen_af_env(
             ["continue", "--run", started.run_id],
             cwd=ctx.path,
@@ -866,7 +888,11 @@ def _run_step6_recheck_case(
                 "AF_TEST_FAULT_LOG": str(cont_log),
             },
         )
-        harness.wait_fault(cont_log, "scope.joined", timeout=20.0)
+        _wait_fault_count(cont_log, "scope.joined", 1, timeout=20.0)
+        _wait_stopped(cont_proc.pid)
+        os.kill(cont_proc.pid, signal.SIGCONT)
+
+        _wait_fault_count(cont_log, "scope.joined", 2, timeout=20.0)
         _wait_stopped(cont_proc.pid)
 
         abort_proc = harness.popen_af_env(
@@ -884,13 +910,31 @@ def _run_step6_recheck_case(
         _wait_stopped(abort_proc.pid)
 
         os.kill(cont_proc.pid, signal.SIGCONT)
-        _, cont_err = cont_proc.communicate(timeout=20)
-        gate_ran = _find_json_in_verify(ctx, started.run_id, "gate-ran.json") is not None
-        admitted_logged = "verify.leaf_admitted" in cont_log.read_text(encoding="utf-8")
-        os.kill(abort_proc.pid, signal.SIGCONT)
-        ab_out, ab_err = abort_proc.communicate(timeout=20)
-        assert abort_proc.returncode == 0, f"abort failed: {ab_out}\n{ab_err}"
-        return cont_proc.returncode, cont_err, gate_ran, admitted_logged
+        if "gate_recheck" in disable_spec:
+            harness.wait_until(
+                lambda: (
+                    _find_json_in_verify(ctx, started.run_id, "gate-ran.json") is not None,
+                    "waiting for gate.py to execute and write gate-ran.json with gate_recheck disabled",
+                ),
+                timeout_s=15.0,
+            )
+            gate_ran = True
+            os.kill(abort_proc.pid, signal.SIGCONT)
+            ab_out, ab_err = abort_proc.communicate(timeout=20)
+            assert abort_proc.returncode == 0, f"abort failed: {ab_out}\n{ab_err}"
+            _, cont_err = cont_proc.communicate(timeout=20)
+        else:
+            _, cont_err = cont_proc.communicate(timeout=20)
+            gate_ran = _find_json_in_verify(ctx, started.run_id, "gate-ran.json") is not None
+            os.kill(abort_proc.pid, signal.SIGCONT)
+            ab_out, ab_err = abort_proc.communicate(timeout=20)
+            assert abort_proc.returncode == 0, f"abort failed: {ab_out}\n{ab_err}"
+        admitted_count = sum(
+            1
+            for line in cont_log.read_text(encoding="utf-8").splitlines()
+            if line.split()[:1] == ["verify.leaf_admitted"]
+        )
+        return cont_proc.returncode, cont_err, gate_ran, admitted_count
     finally:
         _kill_proc(cont_proc)
         _kill_proc(abort_proc)
@@ -951,24 +995,31 @@ def test_outside_gate_refused_after_abort(tmp_path: Path) -> None:
         assert _find_json_in_verify(ctx_p, started_p.run_id, "gate-ran.json") is None
     finally:
         _kill_proc(pproc)
+        harness.run_af_env(
+            ["abort", "--run", started_p.run_id],
+            cwd=ctx_p.path,
+            binary=seam_bin,
+            home=ctx_p.home,
+            state_root=ctx_p.state_root,
+        )
         harness.cleanup_scope_root(sroot_p)
 
-    # Part B: Strict Step 6 isolation (scope.joined:hang), toggling ONLY `gate_recheck`
-    # (`control_leaf` vs `control_leaf,gate_recheck`).
+    # Part B: Strict Step 6 isolation on `gate.py` itself (`scope.joined:hang` #2), toggling ONLY `gate_recheck`
+    # (`control_leaf,sup_watch` vs `control_leaf,sup_watch,gate_recheck`).
     rc_on, err_on, ran_on, adm_on = _run_step6_recheck_case(
-        tmp_path, disable_spec="control_leaf", subdir="recheck_step6_on"
+        tmp_path, disable_spec="control_leaf,sup_watch", subdir="recheck_step6_on"
     )
-    assert not ran_on, "gate script must NOT execute when Step 6 gate_recheck is enabled"
-    assert not adm_on, "verify.leaf_admitted must NOT fire when Step 6 refuses"
+    assert not ran_on, "gate.py must NOT execute when Step 6 gate_recheck is enabled"
+    assert adm_on == 1, f"expected only probe admitted (1), not gate.py; got {adm_on}"
     assert rc_on == 2, f"expected exit 2 (run_not_live), got {rc_on}; stderr={err_on!r}"
     assert "became non-live before admitting" in err_on, err_on
 
-    _, err_off, _, adm_off = _run_step6_recheck_case(
-        tmp_path, disable_spec="control_leaf,gate_recheck", subdir="recheck_step6_off"
+    _, err_off, ran_off, adm_off = _run_step6_recheck_case(
+        tmp_path, disable_spec="control_leaf,sup_watch,gate_recheck", subdir="recheck_step6_off"
     )
-    assert adm_off, "expected verify.leaf_admitted to fire when Step 6 gate_recheck is disabled"
+    assert ran_off, "expected gate.py to actually execute and write gate-ran.json when Step 6 gate_recheck is disabled"
+    assert adm_off == 2, f"expected both probe and gate.py admitted (2); got {adm_off}"
     assert "became non-live before admitting" not in err_off, err_off
-
 
 # ---------------------------------------------------------------------------
 # 6. test_reviewer_cancel
@@ -1274,7 +1325,7 @@ def test_cancel_kills_outside_continue_without_wake(tmp_path: Path) -> None:
         scope_dir = sroot / f"run-{started.run_id}"
         ok1a, why1a = harness.p1a_members_dead([cont.pid], scope_dir)
         assert ok1a, why1a
-        ok1b, why1b = harness.p1b_scope_and_cwd_clear(scope_dir, started.ws_path)
+        ok1b, why1b = harness.p1b_scope_and_cwd_clear(sroot, started.run_id, started.ws_path)
         assert ok1b, why1b
         ok2, why2 = harness.p2_no_residue(
             ctx.common,
@@ -1347,7 +1398,7 @@ def test_no_residue_recreated_after_cancel(tmp_path: Path) -> None:
         )
         assert ab.returncode == 0, ab.stdout + ab.stderr
         scope_dir = sroot / f"run-{started.run_id}"
-        ok1b, why1b = harness.p1b_scope_and_cwd_clear(scope_dir, started.ws_path)
+        ok1b, why1b = harness.p1b_scope_and_cwd_clear(sroot, started.run_id, started.ws_path)
         assert ok1b, why1b
         ok2, why2 = harness.p2_no_residue(
             ctx.common, ctx.state_root, started.run_id, leader=ctx.path

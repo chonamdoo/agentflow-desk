@@ -513,86 +513,73 @@ extern "C" fn on_interrupt(_: libc::c_int) {
 /// supervisor then ends the command's group and its escaped descendants
 /// and reports `interrupted`), or back to the default disposition.
 struct InterruptSigState {
-    explicit_installed: bool,
-    explicit_saved: Vec<(libc::c_int, libc::sigaction)>,
+    explicit_refs: usize,
     temp_refs: usize,
+    /// Original dispositions saved before the first install for each signal;
+    /// restored strictly when `explicit_refs == 0 && temp_refs == 0` so nested
+    /// explicit and temporary guards never clobber an outer guard's handlers
+    /// (`#152` minor, `#153` m11).
     saved: Vec<(libc::c_int, libc::sigaction)>,
 }
 
 static INTERRUPT_SIG_LOCK: std::sync::Mutex<InterruptSigState> =
     std::sync::Mutex::new(InterruptSigState {
-        explicit_installed: false,
-        explicit_saved: Vec::new(),
+        explicit_refs: 0,
         temp_refs: 0,
         saved: Vec::new(),
     });
 
+fn install_interrupt_sigs_locked(state: &mut InterruptSigState, only_if_dfl: bool) {
+    let handler = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        if state.saved.iter().any(|(s, _)| *s == sig) {
+            continue;
+        }
+        // SAFETY: sigaction with a handler that only stores to an atomic.
+        unsafe {
+            let mut cur: libc::sigaction = std::mem::zeroed();
+            if libc::sigaction(sig, std::ptr::null(), &mut cur) != 0 {
+                continue;
+            }
+            if only_if_dfl && cur.sa_sigaction != libc::SIG_DFL {
+                continue;
+            }
+            let mut action: libc::sigaction = std::mem::zeroed();
+            let mut prev: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler;
+            libc::sigemptyset(&mut action.sa_mask);
+            if libc::sigaction(sig, &action, &mut prev) == 0 {
+                state.saved.push((sig, prev));
+            }
+        }
+    }
+}
+
+fn restore_interrupt_sigs_if_unused_locked(state: &mut InterruptSigState) {
+    if state.explicit_refs > 0 || state.temp_refs > 0 {
+        return;
+    }
+    for (sig, prev) in state.saved.drain(..) {
+        // SAFETY: `prev` was captured from sigaction before our first install.
+        unsafe {
+            libc::sigaction(sig, &prev, std::ptr::null_mut());
+        }
+    }
+}
+
 /// Route SIGINT·SIGTERM·SIGHUP to a flag the supervision loop watches, or
-/// restore the previous signal dispositions saved on install.
+/// decrement the reference count and restore saved dispositions once no
+/// explicit or temporary guard remains active.
 pub fn interrupt_handlers(install: bool) {
     let mut state = INTERRUPT_SIG_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if install {
-        let was_installed = state.explicit_installed;
-        state.explicit_installed = true;
-        if !was_installed {
-            state.explicit_saved.clear();
-        }
-        let handler = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
-        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-            // SAFETY: sigaction with a handler that only stores to an atomic.
-            unsafe {
-                let mut action: libc::sigaction = std::mem::zeroed();
-                let mut prev: libc::sigaction = std::mem::zeroed();
-                action.sa_sigaction = handler;
-                libc::sigemptyset(&mut action.sa_mask);
-                if libc::sigaction(sig, &action, &mut prev) == 0 && !was_installed {
-                    state.explicit_saved.push((sig, prev));
-                }
-            }
-        }
+        install_interrupt_sigs_locked(&mut state, false);
+        state.explicit_refs += 1;
     } else {
-        state.explicit_installed = false;
-        let to_restore = std::mem::take(&mut state.explicit_saved);
-        if state.temp_refs > 0 {
-            // Keep `on_interrupt` active while scoped Grade A supervisors run,
-            // and restore the previously saved dispositions once the last guard drops.
-            state.saved.clear();
-            if to_restore.is_empty() {
-                for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                    // SAFETY: zeroed sigaction with SIG_DFL is valid.
-                    unsafe {
-                        let mut dfl: libc::sigaction = std::mem::zeroed();
-                        dfl.sa_sigaction = libc::SIG_DFL;
-                        libc::sigemptyset(&mut dfl.sa_mask);
-                        state.saved.push((sig, dfl));
-                    }
-                }
-            } else {
-                state.saved = to_restore;
-            }
-        } else {
-            state.saved.clear();
-            if to_restore.is_empty() {
-                for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                    // SAFETY: restoring default disposition when none was saved.
-                    unsafe {
-                        let mut action: libc::sigaction = std::mem::zeroed();
-                        action.sa_sigaction = libc::SIG_DFL;
-                        libc::sigemptyset(&mut action.sa_mask);
-                        libc::sigaction(sig, &action, std::ptr::null_mut());
-                    }
-                }
-            } else {
-                for (sig, prev) in to_restore {
-                    // SAFETY: restoring previously captured sigaction.
-                    unsafe {
-                        libc::sigaction(sig, &prev, std::ptr::null_mut());
-                    }
-                }
-            }
-        }
+        state.explicit_refs = state.explicit_refs.saturating_sub(1);
+        restore_interrupt_sigs_if_unused_locked(&mut state);
     }
 }
 
@@ -1309,29 +1296,7 @@ impl TempInterruptGuard {
         let mut state = INTERRUPT_SIG_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !state.explicit_installed && state.temp_refs == 0 {
-            // Reset BEFORE installing handlers so an in-flight signal arriving
-            // right after sigaction() is never erased.
-            INTERRUPTED.store(false, Ordering::SeqCst);
-            let handler = on_interrupt as extern "C" fn(libc::c_int) as libc::sighandler_t;
-            for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-                // SAFETY: querying and installing an atomic-only signal handler.
-                unsafe {
-                    let mut old: libc::sigaction = std::mem::zeroed();
-                    if libc::sigaction(sig, std::ptr::null(), &mut old) == 0
-                        && old.sa_sigaction == libc::SIG_DFL
-                    {
-                        let mut action: libc::sigaction = std::mem::zeroed();
-                        action.sa_sigaction = handler;
-                        // Keep `sa_mask` empty while our handler runs.
-                        libc::sigemptyset(&mut action.sa_mask);
-                        if libc::sigaction(sig, &action, std::ptr::null_mut()) == 0 {
-                            state.saved.push((sig, old));
-                        }
-                    }
-                }
-            }
-        }
+        install_interrupt_sigs_locked(&mut state, true);
         state.temp_refs += 1;
         Self
     }
@@ -1344,14 +1309,7 @@ impl Drop for TempInterruptGuard {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.temp_refs = state.temp_refs.saturating_sub(1);
-        if state.temp_refs == 0 && !state.explicit_installed {
-            for (sig, old) in state.saved.drain(..) {
-                // SAFETY: restoring previously saved sigaction.
-                unsafe {
-                    libc::sigaction(sig, &old, std::ptr::null_mut());
-                }
-            }
-        }
+        restore_interrupt_sigs_if_unused_locked(&mut state);
     }
 }
 
@@ -2030,7 +1988,12 @@ impl<'a> PostCleanupRunner<'a> {
                 if let Some(pid) = raw_pid {
                     let should_wait = matches!(res, Ok(LeafCleanupStatus { emptied: true, .. }));
                     if should_wait {
-                        let reap_deadline = Instant::now() + Duration::from_secs(2);
+                        let reap_budget = if reason == PostCleanupReason::Interrupted {
+                            Duration::from_millis(300)
+                        } else {
+                            Duration::from_secs(2)
+                        };
+                        let reap_deadline = Instant::now() + reap_budget;
                         while child_status.is_none() && Instant::now() < reap_deadline {
                             reap_direct_child(pid, child_status);
                             if child_status.is_some() {
