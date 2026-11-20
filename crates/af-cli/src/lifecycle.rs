@@ -176,7 +176,7 @@ fn merge_more(driven: &mut crate::interp::Driven, more: crate::interp::Driven) {
     }
 }
 
-fn ctl(common: &Path) -> Option<Ctl> {
+pub(crate) fn ctl(common: &Path) -> Option<Ctl> {
     match af_install::self_installation() {
         Some(Installed::Present(record)) => Ctl::from_record(&record, common),
         _ => None,
@@ -803,6 +803,7 @@ struct StaleLock {
     dev: u64,
     ino: u64,
     mtime: i64,
+    mtime_nsec: i64,
     age: u64,
 }
 
@@ -827,20 +828,59 @@ fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (St
             2,
         ));
     }
-    let ws_dir_from_gitdir = std::fs::read_to_string(entry_path.join("gitdir"))
-        .ok()
-        .and_then(|s| Path::new(s.trim()).parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| w.location.top.clone());
-    if crate::reconcile::outside_git_using_worktree(&ws_dir_from_gitdir, &entry_path) {
-        return Err((
-            format!(
-                "{} is held by a git process outside scope (git_running_outside_scope) — not removed",
-                display.display()
-            ),
-            2,
-        ));
+    let ws_dir_from_gitdir = rustix::fs::openat(
+        &fd,
+        "gitdir",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()
+    .and_then(|gfd| {
+        let gst = rustix::fs::fstat(&gfd).ok()?;
+        if !rustix::fs::FileType::from_raw_mode(gst.st_mode).is_file() {
+            return None;
+        }
+        let mut buf = Vec::new();
+        use std::io::Read as _;
+        std::fs::File::from(gfd)
+            .take(4097)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() > 4096 {
+            return None;
+        }
+        let s = std::str::from_utf8(&buf).ok()?;
+        Path::new(s.trim()).parent().map(Path::to_path_buf)
+    })
+    .unwrap_or_else(|| w.location.top.clone());
+    match crate::reconcile::outside_git_using_worktree_checked(
+        &w.leader,
+        &ws_dir_from_gitdir,
+        &entry_path,
+    ) {
+        Ok(false) => {}
+        Ok(true) => {
+            return Err((
+                format!(
+                    "{} is held by a git process outside scope (git_running_outside_scope) — not removed",
+                    display.display()
+                ),
+                2,
+            ));
+        }
+        Err(why) => {
+            return Err((
+                format!(
+                    "{} cannot be verified safe ({why}) — not removed",
+                    display.display()
+                ),
+                2,
+            ));
+        }
     }
     let mtime = st.st_mtime;
+    #[allow(clippy::unnecessary_cast)]
+    let mtime_nsec = st.st_mtime_nsec as i64;
     let age = now_secs().saturating_sub(u64::try_from(mtime).unwrap_or(0));
     if age < min {
         return Err((
@@ -859,6 +899,7 @@ fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (St
         dev: dev_id(st.st_dev),
         ino: st.st_ino,
         mtime,
+        mtime_nsec,
         age,
     }))
 }
@@ -873,6 +914,7 @@ fn dev_id(dev: rustix::fs::Dev) -> u64 {
 impl StaleLock {
     /// Remove the lock if it is still the file judged stale (identity
     /// re-checked through the entry dir fd right before the unlink).
+    #[allow(clippy::unnecessary_cast)]
     fn remove(&self) -> Result<(), (String, u8)> {
         use rustix::fs::AtFlags;
         match rustix::fs::statat(&self.entry_dir, "index.lock", AtFlags::SYMLINK_NOFOLLOW) {
@@ -881,7 +923,8 @@ impl StaleLock {
             Ok(st)
                 if dev_id(st.st_dev) != self.dev
                     || st.st_ino != self.ino
-                    || st.st_mtime != self.mtime =>
+                    || st.st_mtime != self.mtime
+                    || (st.st_mtime_nsec as i64) != self.mtime_nsec =>
             {
                 return Err((
                     format!(
@@ -974,6 +1017,17 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     }
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(&w, &views, &run)?;
+    // Out-of-scope sweep of other runs with pending cleanup before early returns (CONTRACTS.md §5.3, §6.6).
+    if !principal::is_in_scope(Some(&w.common), Some(&run))
+        || crate::seams::disabled("inleaf_no_sweep")
+    {
+        crate::reconcile::sweep_repo_until(
+            &w.leader,
+            &w.common,
+            Some(&run),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+    }
     let dir = open_run(&w.common, &run)?;
     let root = w.common.join("agent-flow").join("runs").join(&run);
     let mut read = read_records(&dir)?;
@@ -1013,17 +1067,6 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         ));
     }
     let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
-    // Out-of-scope sweep of other runs with pending cleanup (CONTRACTS.md §5.3, §6.6).
-    if !principal::is_in_scope(Some(&w.common), Some(&run))
-        || crate::seams::disabled("inleaf_no_sweep")
-    {
-        crate::reconcile::sweep_repo_until(
-            &w.leader,
-            &w.common,
-            Some(&run),
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        );
-    }
     let ctl = ctl(&w.common);
     let ws = runsel::integration_ws(&read.ledger.records);
     // --clear-stale-lock is called from the run's int ws (or with
@@ -3307,11 +3350,19 @@ pub fn abort_cmd_with_opts(
 
     let mut pending: Vec<String> = Vec::new();
     // Step 1 (CONTRACTS.md §6.4): spawn detached run guard + arm OS timer before publishing intent.
-    let guard_dl = deadline
-        .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20))
-        .min(std::time::Instant::now() + std::time::Duration::from_secs(2));
-    let _ = crate::reconcile::ensure_run_guard(&w.leader, &w.common, &run, guard_dl, true);
-    let _ = crate::reconcile::arm_os_timer(&w.leader, &w.common, &run);
+    // Unscoped non-regular ledgers (directory/symlink/fifo) write `aborted.json` synchronously;
+    // skipping guard creation avoids leaving `guard.lock` without ever unlinking a lock inode.
+    let unscoped_non_regular =
+        dir.ledger_not_regular().ok().flatten().is_some() && !dir.has("scope.json");
+    let budget_dl =
+        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
+    if !unscoped_non_regular {
+        let guard_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(2));
+        let _ = crate::reconcile::ensure_run_guard(&w.leader, &w.common, &run, guard_dl, true);
+        let _ = crate::reconcile::arm_os_timer_with_deadline(
+            &w.leader, &w.common, &run, budget_dl, false, None,
+        );
+    }
     crate::seams::fault("abort.guard")?;
 
     let intent_published = !crate::seams::disabled("intent");
@@ -3608,16 +3659,23 @@ pub fn abort_cmd_with_opts(
     );
     pending.append(&mut leaf_items);
 
-    let released = match claim::release(&w.leader, &run) {
-        Ok(r) => r,
-        Err(e) => {
-            if intent_published {
-                pending.push("claim".to_owned());
-                false
-            } else {
-                return Err((format!("cannot release the claim: {e}"), 1));
+    let released = if empty_confirmed {
+        match claim::release(&w.leader, &run) {
+            Ok(r) => r,
+            Err(e) => {
+                if intent_published {
+                    pending.push("claim".to_owned());
+                    false
+                } else {
+                    return Err((format!("cannot release the claim: {e}"), 1));
+                }
             }
         }
+    } else {
+        if claim::exists(&w.leader, &run) {
+            pending.push("claim".to_owned());
+        }
+        false
     };
     let mut budget_orphans_ok = true;
     if read.error.is_none()
@@ -3634,7 +3692,6 @@ pub fn abort_cmd_with_opts(
         budget_orphans_ok = false;
         if matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped) {
             drop(lock);
-            crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, &run);
             return Err(e);
         }
         if intent_published {
@@ -3665,6 +3722,7 @@ pub fn abort_cmd_with_opts(
         let mut idx_done = Vec::new();
         let grade_a_empty = !matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped);
         let _ = crate::reconcile::cleanup_index_lock_3cond(
+            &w.leader,
             &w.common,
             &run,
             &read.ledger.records,
@@ -3726,14 +3784,6 @@ pub fn abort_cmd_with_opts(
     if action == "marker_written" {
         // The sealed archive of a damaged ledger (`null`: no state root).
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
-    }
-    if read
-        .ledger
-        .records
-        .iter()
-        .any(|r| matches!(r.payload, Payload::RunDone(_)))
-    {
-        let _ = std::fs::remove_file(run_path.join("abort.intent"));
     }
     crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, &run);
     Ok((line(&body), 0))

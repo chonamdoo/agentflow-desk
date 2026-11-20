@@ -45,28 +45,43 @@ def _wait_stopped(pid: int, timeout_s: float = 15.0) -> None:
     harness.wait_until(_pred, timeout_s=timeout_s, interval_s=0.02)
 
 
+def _proc_start_time(pid: int) -> int | None:
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        rparen = stat.rfind(")")
+        if rparen < 0:
+            return None
+        fields = stat[rparen + 2 :].split()
+        return int(fields[19]) if len(fields) > 19 else None
+    except (OSError, ValueError):
+        return None
+
+
 def _kill_proc(proc: subprocess.Popen | None) -> None:
-    if proc is None:
+    if proc is None or proc.poll() is not None:
         return
     try:
         os.kill(proc.pid, signal.SIGCONT)
     except OSError:
         pass
-    try:
-        proc.kill()
-    except OSError:
-        pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+        except OSError:
+            pass
     try:
         proc.wait(timeout=5)
     except Exception:
         pass
 
 
-def _read_cgroup_procs(path: Path) -> list[int]:
-    try:
-        return [int(x) for x in (path / "cgroup.procs").read_text().split() if x.strip().isdigit()]
-    except OSError:
-        return []
+def _read_cgroup_populated(path: Path) -> int:
+    events = (path / "cgroup.events").read_text(encoding="utf-8")
+    for line in events.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "populated":
+            return int(parts[1])
+    raise AssertionError(f"populated line missing in {path / 'cgroup.events'}: {events!r}")
 
 
 def _read_cgroup_freeze(path: Path) -> int | None:
@@ -77,15 +92,24 @@ def _read_cgroup_freeze(path: Path) -> int | None:
 
 
 def _systemctl_is_running() -> bool:
-    for cand in ("/usr/bin/systemctl", "/bin/systemctl"):
+    env = dict(os.environ)
+    if not env.get("XDG_RUNTIME_DIR"):
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{os.getuid()}"
+    unit = f"afdesk-probe-{os.getpid()}"
+    for cand in ("/usr/bin/systemd-run", "/bin/systemd-run"):
         if os.access(cand, os.X_OK):
             r = subprocess.run(
-                [cand, "--user", "is-system-running"],
+                [cand, "--user", "--quiet", "--collect", "--on-active=60", "--unit", unit, "--", "/bin/true"],
                 capture_output=True,
                 text=True,
-                timeout=5,
+                env=env,
+                timeout=10,
             )
-            return r.stdout.strip() in ("running", "degraded")
+            for sc in ("/usr/bin/systemctl", "/bin/systemctl"):
+                if os.access(sc, os.X_OK):
+                    subprocess.run([sc, "--user", "stop", f"{unit}.timer"], capture_output=True, env=env, timeout=5)
+                    break
+            return r.returncode == 0
     return False
 
 
@@ -694,7 +718,7 @@ def test_no_rmdir_before_promotion(tmp_path: Path) -> None:
         assert _read_cgroup_freeze(scope_dir) == 1, (
             f"expected cgroup.freeze == 1, got {_read_cgroup_freeze(scope_dir)}"
         )
-        assert _read_cgroup_procs(scope_dir) == [], f"expected 0 members, got {_read_cgroup_procs(scope_dir)}"
+        assert _read_cgroup_populated(scope_dir) == 0, f"expected populated=0 in {scope_dir}"
     finally:
         _kill_proc(holder)
         _kill_proc(wproc)
@@ -1284,7 +1308,17 @@ def test_sweep_hands_over_with_stuck_lock(tmp_path: Path) -> None:
         )
         elapsed = time.monotonic() - t0
         assert cont.returncode in (0, 2), cont.stdout + cont.stderr
-        assert elapsed < 10.0, f"sweep should hand over promptly (~2s), took {elapsed:.2f}s"
+        assert elapsed < 4.5, f"sweep should hand over promptly (~2s), took {elapsed:.2f}s"
+        # Verify a valid detached guard was handed over for run_a (or already converged).
+        gpid_file = ctx.common / "agent-flow" / "runs" / run_a.run_id / "guard.pid"
+        if _pid_alive(holder.pid):
+            harness.wait_until(
+                lambda: (
+                    gpid_file.is_file() or not _pid_alive(holder.pid),
+                    "waiting for handover guard.pid",
+                ),
+                timeout_s=5.0,
+            )
 
         # Guard kills the stuck lock holder and converges run_a to P1a–P3 within 30s!
         _wait_p1_to_p3(
@@ -1674,7 +1708,9 @@ def test_stale_files_removed(tmp_path: Path) -> None:
         assert len(dead_tmps) == 1, f"expected 1 dead tmp file, got {dead_tmps}"
 
         # 3. Spawn a LIVE process paused at `abort.intent_linked:hang` on run_b so its tmp MUST stay!
-        run_b = harness.start_run(ctx, binary=seam_bin)
+        run_b = harness.start_run(
+            ctx, binary=seam_bin, env=_merged_test_env({"AF_TEST_DISABLE": "sweep"})
+        )
         run_b_dir = ctx.common / "agent-flow" / "runs" / run_b.run_id
         live_ab = harness.popen_af_env(
             ["abort", "--run", run_b.run_id],
@@ -2086,13 +2122,32 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
                 {
                     "AF_TEST_FAULT": "control.checked:hang",
                     "AF_TEST_FAULT_LOG": str(fl_b),
-                    "AF_TEST_DISABLE": "control_leaf",
                 }
             ),
         )
         harness.wait_fault(fl_b, "control.checked", timeout=15.0)
         _wait_stopped(cont_b.pid)
 
+        # First with ONLY lock_evidence disabled (empty_under_lock ENABLED): abort MUST NOT
+        # prematurely rmdir/converge while cont_b holds run.lock!
+        ab_safe = harness.run_af_env(
+            ["abort", "--run", run_b.run_id],
+            cwd=ctx_b.path,
+            binary=seam_bin,
+            home=ctx_b.home,
+            state_root=ctx_b.state_root,
+            env=_merged_test_env(
+                {
+                    "AF_TEST_DISABLE": "lock_evidence,guard,timer,sweep",
+                    "AF_TEST_LOCK_DEADLINE_S": "1",
+                }
+            ),
+        )
+        assert ab_safe.returncode == 4, ab_safe.stdout + ab_safe.stderr
+        assert _pid_alive(cont_b.pid)
+
+        # Now disable empty_under_lock as well (WITHOUT disabling control_leaf!): abort bypasses
+        # lock confirmation and prematurely returns 0 while cont_b is STILL ALIVE holding run.lock!
         ab_b = harness.run_af_env(
             ["abort", "--run", run_b.run_id],
             cwd=ctx_b.path,
@@ -2107,12 +2162,12 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
             ),
         )
         assert ab_b.returncode == 0, ab_b.stdout + ab_b.stderr
-        # cont_b is STILL ALIVE because lock_evidence + empty_under_lock were disabled!
         assert _pid_alive(cont_b.pid)
+        assert not (sroot_b / f"run-{run_b.run_id}").exists(), (
+            "disabled empty_under_lock must have bypassed lock check and removed scope!"
+        )
         os.kill(cont_b.pid, signal.SIGCONT)
         cont_b.wait(timeout=15)
-        verify_created = list((ctx_b.state_root / "verify").glob(f"*/{run_b.run_id}"))
-        assert verify_created, "expected disabled empty_under_lock to let woken af recreate verify dir!"
     finally:
         _kill_proc(cont_b)
         _stop_timer_unit(run_b.run_id)
@@ -2151,6 +2206,9 @@ def test_timer_unit_name_uses_full_run_id(tmp_path: Path) -> None:
             u1 = t1_file.read_text(encoding="utf-8").strip()
             u2 = t2_file.read_text(encoding="utf-8").strip()
             assert len(run_1.run_id) == 36 and len(run_2.run_id) == 36
+            assert run_1.run_id[:8] == run_2.run_id[:8], (
+                f"runs should share 65.5s UUIDv7 prefix to prove full-UUID disambiguation: {run_1.run_id} vs {run_2.run_id}"
+            )
             assert u1 == f"afdesk-reconcile-{run_1.run_id}", f"expected full 36-char UUID, got {u1!r}"
             assert u2 == f"afdesk-reconcile-{run_2.run_id}", f"expected full 36-char UUID, got {u2!r}"
             assert u1 != u2
@@ -2158,6 +2216,26 @@ def test_timer_unit_name_uses_full_run_id(tmp_path: Path) -> None:
             assert _is_timer_active(u2), f"timer {u2} is not active"
         else:
             assert not t1_file.exists() and not t2_file.exists()
+
+        # Also assert CLI validation: non-UUIDv7 -> exit 2; missing UUIDv7 -> converged=False, exit 4 (#179 M20, #180 m7).
+        bad_run = harness.run_af_env(
+            ["reconcile", "--run", "not-a-uuid"],
+            cwd=ctx.path,
+            binary=seam_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
+        assert bad_run.returncode == 2, bad_run.stdout + bad_run.stderr
+        missing_run = harness.run_af_env(
+            ["reconcile", "--run", "0192f3a4-5b6c-7001-8000-000000000000"],
+            cwd=ctx.path,
+            binary=seam_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
+        assert missing_run.returncode == 4, missing_run.stdout + missing_run.stderr
+        mbody = json.loads(missing_run.stdout)
+        assert mbody["converged"] is False and mbody["desired"] == "unknown", mbody
     finally:
         _stop_timer_unit(run_1.run_id)
         _stop_timer_unit(run_2.run_id)

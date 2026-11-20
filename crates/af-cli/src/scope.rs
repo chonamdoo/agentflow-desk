@@ -1479,6 +1479,65 @@ pub fn remove_run_caches_only(
     }
 }
 
+/// Dirfd-only removal of `<state_root>/verify/<repo_id>/<run>` (CONTRACTS.md §6.2, #179 B2).
+/// Never uses path-based `remove_dir_all`; traverses every segment with `O_DIRECTORY|O_NOFOLLOW`.
+fn remove_verify_under_state_root_nofollow(
+    sr: &Path,
+    repo_ids: &[String],
+    run: &str,
+) -> io::Result<()> {
+    let sr_fd = match open(
+        sr,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let verify_fd = match openat(
+        &sr_fd,
+        "verify",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let mut first_err: Option<io::Error> = None;
+    let targets: Vec<String> = if !repo_ids.is_empty() {
+        repo_ids.to_vec()
+    } else {
+        let mut names = Vec::new();
+        if let Ok(mut d) = Dir::read_from(&verify_fd) {
+            for entry in d.by_ref() {
+                let Ok(e) = entry else { continue };
+                let Ok(name) = e.file_name().to_str() else {
+                    continue;
+                };
+                if name == "." || name == ".." || name.contains('/') {
+                    continue;
+                }
+                names.push(name.to_owned());
+            }
+        }
+        names
+    };
+    for repo_id in targets {
+        if repo_id.is_empty() || repo_id == "." || repo_id == ".." || repo_id.contains('/') {
+            continue;
+        }
+        if let Err(e) = remove_dir_tree_nofollow(sr, &["verify", repo_id.as_str()], run) {
+            first_err.get_or_insert(e);
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
 pub fn remove_run_verify_and_caches(
     common: &Path,
     run: &str,
@@ -1490,50 +1549,37 @@ pub fn remove_run_verify_and_caches(
     } else {
         verify::remove_run_dirs_by_id_for(Some(common), run);
     }
-    fn remove_if_present(path: &Path, first_err: &mut Option<io::Error>) {
-        match fs::remove_dir_all(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                if first_err.is_none() {
-                    *first_err = Some(e);
-                }
-            }
-        }
-    }
     let mut first_err: Option<io::Error> = None;
-    if let Some(sr) = pinned_state_root {
-        let verify_base = sr.join("verify");
-        match fs::read_dir(&verify_base) {
-            Ok(repos) => {
-                for repo in repos {
-                    match repo {
-                        Ok(entry) if entry.file_type().is_ok_and(|t| t.is_dir()) => {
-                            let target = entry.path().join(run);
-                            remove_if_present(&target, &mut first_err);
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            if first_err.is_none() {
-                                first_err = Some(e);
-                            }
-                        }
-                    }
-                }
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
+    let mut repo_ids: Vec<String> = Vec::new();
+    for rec in records {
+        if let af_core::record::Payload::RunCreated(c) = &rec.payload
+            && let Some(ref rid) = c.repo_id
+            && !rid.is_empty()
+            && !repo_ids.contains(rid)
+        {
+            repo_ids.push(rid.clone());
         }
-        remove_if_present(&sr.join("cache").join(run), &mut first_err);
     }
-    remove_if_present(
-        &common.join("agent-flow").join("cache").join(run),
-        &mut first_err,
-    );
+    if let Ok(bytes) =
+        crate::control::read_regular_file_limited(&common.join("agent-flow").join("repo-id"), 128)
+        && let Ok(s) = std::str::from_utf8(&bytes)
+    {
+        let rid = s.trim();
+        if !rid.is_empty() && !repo_ids.iter().any(|x| x == rid) {
+            repo_ids.push(rid.to_owned());
+        }
+    }
+    if let Some(sr) = pinned_state_root {
+        if let Err(e) = remove_verify_under_state_root_nofollow(sr, &repo_ids, run) {
+            first_err.get_or_insert(e);
+        }
+        if let Err(e) = remove_dir_tree_nofollow(sr, &["cache"], run) {
+            first_err.get_or_insert(e);
+        }
+    }
+    if let Err(e) = remove_dir_tree_nofollow(common, &["agent-flow", "cache"], run) {
+        first_err.get_or_insert(e);
+    }
     match first_err {
         Some(e) => Err(e),
         None => Ok(()),
@@ -1610,6 +1656,7 @@ pub(crate) fn has_residual_verify_or_cache(
 /// Converge an aborted (or intent-pending) run (CONTRACTS.md §6.2 steps 0–8).
 /// Returns exact [`ReconcileOutcome`] distinguishing `Converged`, `LockHolderPending`
 /// (eligible for 60s supervisor wait per §4.5), and `Pending { .. }`.
+#[allow(dead_code)]
 pub fn reconcile_aborted_run_outcome(
     leader: &Path,
     common: &Path,
@@ -1815,7 +1862,45 @@ fn drive_intent_takeover(leader: &Path, common: &Path, run: &str) -> LeafCleanup
         } else {
             lock_cap.min(Instant::now() + Duration::from_secs(10))
         };
-        match reconcile_aborted_run_outcome(leader, common, run, attempt_dl) {
+        let mut done_items = Vec::new();
+        let mut pending_items = Vec::new();
+        let _ = crate::reconcile::reconcile_one_run(
+            leader,
+            common,
+            run,
+            false,
+            attempt_dl,
+            false,
+            &mut done_items,
+            &mut pending_items,
+        );
+        let outcome: Result<ReconcileOutcome, String> = if pending_items.is_empty() {
+            Ok(ReconcileOutcome::Converged)
+        } else if pending_items.iter().any(|v| {
+            v.as_str() == Some("lock_holder")
+                || v.get("what").and_then(Value::as_str) == Some("lock_holder")
+        }) {
+            Ok(ReconcileOutcome::LockHolderPending)
+        } else {
+            let scope_lookup = lookup_run_scope(common, run);
+            let scope_emptied = matches!(
+                scope_lookup,
+                RunScopeLookup::NoActiveScope { .. } | RunScopeLookup::Unscoped
+            );
+            Ok(ReconcileOutcome::Pending {
+                items: pending_items
+                    .iter()
+                    .filter_map(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("what").and_then(Value::as_str))
+                            .map(str::to_owned)
+                    })
+                    .collect(),
+                scope_emptied,
+                scope_removed: scope_emptied,
+            })
+        };
+        match outcome {
             Ok(ReconcileOutcome::Converged) => {
                 return LeafCleanupStatus {
                     emptied: true,
@@ -1859,71 +1944,8 @@ fn drive_intent_takeover(leader: &Path, common: &Path, run: &str) -> LeafCleanup
 /// Out-of-scope sweep of other runs with pending `abort.intent` (CONTRACTS.md §6.6).
 /// Callers MUST verify `!principal::is_in_scope(...)` (unless `inleaf_no_sweep` is disabled).
 pub fn sweep_other_runs(leader: &Path, common: &Path, skip_run: Option<&str>, budget: Duration) {
-    if seams::disabled("sweep") {
-        return;
-    }
-    let deadline = Instant::now() + budget;
-    let runs_dir = common.join("agent-flow").join("runs");
-    let Ok(entries) = fs::read_dir(&runs_dir) else {
-        return;
-    };
-    let mut candidates: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().to_str()?.to_owned();
-            if !runsel::is_uuidv7(&name) {
-                return None;
-            }
-            if skip_run == Some(name.as_str()) {
-                return None;
-            }
-            let Ok(d) = RunDir::open(common, &name) else {
-                return None;
-            };
-            if d.has_checked("abort.intent").unwrap_or(true) || has_stale_intent_tmp(common, &name)
-            {
-                Some(name)
-            } else {
-                None
-            }
-        })
-        .collect();
-    candidates.sort();
-
-    for run_id in candidates {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let Ok(dir) = RunDir::open(common, &run_id) else {
-            continue;
-        };
-        let scope_check = lookup_run_scope(common, &run_id);
-        let sr = scope_check.pinned_state_root();
-        let needs_work = match dir.read_ledger() {
-            Ok(bytes) => {
-                let read = af_core::read(&bytes, &run_id);
-                intent_pending_checked(&dir, &read.ledger.records).unwrap_or(true)
-                    || claim::exists(leader, &run_id)
-                    || has_any_receipt(common, &run_id).unwrap_or(true)
-                    || has_stale_intent_tmp(common, &run_id)
-                    || has_residual_verify_or_cache(common, &run_id, sr)
-                    || crate::journal::exists(common, &run_id)
-                    || matches!(
-                        scope_check,
-                        RunScopeLookup::Active { .. } | RunScopeLookup::Error(_)
-                    )
-            }
-            Err(_) => true,
-        };
-        if needs_work {
-            if let RunScopeLookup::Error(why) = &scope_check {
-                let _ = writeln!(io::stderr().lock(), "af: sweep: run {run_id}: {why}");
-            }
-            if let Err(why) = reconcile_aborted_run_outcome(leader, common, &run_id, deadline) {
-                let _ = writeln!(io::stderr().lock(), "af: sweep: run {run_id}: {why}");
-            }
-        }
-    }
+    let dl = Instant::now() + budget.min(Duration::from_secs(2));
+    crate::reconcile::sweep_repo_until(leader, common, skip_run, dl);
 }
 
 // --- `af scope init` -----------------------------------------------------------------------

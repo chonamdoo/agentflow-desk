@@ -1492,6 +1492,7 @@ def test_control_af_rechecks_after_join_and_does_not_promote(tmp_path: Path) -> 
             env={
                 "AF_TEST_FAULT": "abort.intent_written:hang",
                 "AF_TEST_FAULT_LOG": str(abort_log),
+                "AF_TEST_DISABLE": "guard,timer",
             },
         )
         harness.wait_fault(abort_log, "abort.intent_written", timeout=15.0)

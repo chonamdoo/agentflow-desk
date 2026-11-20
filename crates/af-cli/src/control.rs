@@ -1019,18 +1019,144 @@ fn kill_lock_holder(
     Ok(false)
 }
 
-/// Kill the current verified FLOCK holder of `lock_file` per CONTRACTS.md §6.5
-/// (`fstat` -> `/proc/locks` -> `pidfd_open` -> re-check `/proc/locks` -> `SIGKILL` + 2s wait).
-pub(crate) fn kill_lock_holder_on_file(lock_file: &File, deadline: Instant) -> io::Result<bool> {
-    match kill_lock_holder(lock_file, None, None, false, None, false, deadline) {
+/// True if `pid` is currently a member of a frozen cgroup (`cgroup.freeze == 1` or
+/// `cgroup.events` has `frozen 1`) per CONTRACTS.md §6.5(d).
+#[cfg(target_os = "linux")]
+pub(crate) fn pid_in_frozen_scope(pid: u32) -> bool {
+    let Ok(cg) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return false;
+    };
+    for line in cg.lines() {
+        let Some(rel) = line.strip_prefix("0::") else {
+            continue;
+        };
+        let rel = rel.trim().trim_start_matches('/');
+        if rel.is_empty() {
+            continue;
+        }
+        let mut cur = PathBuf::from("/sys/fs/cgroup").join(rel);
+        loop {
+            if let Ok(fr) = fs::read_to_string(cur.join("cgroup.freeze"))
+                && fr.trim() == "1"
+            {
+                return true;
+            }
+            if let Ok(ev) = fs::read_to_string(cur.join("cgroup.events"))
+                && ev.lines().any(|l| l.trim() == "frozen 1")
+            {
+                return true;
+            }
+            if !cur.pop() || cur == Path::new("/sys/fs/cgroup") {
+                break;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn pid_in_frozen_scope(_pid: u32) -> bool {
+    false
+}
+
+/// Read the current FLOCK holder PID (and start_time) of `lock_file` via `/proc/locks`.
+pub(crate) fn current_flock_holder_identity(lock_file: &File) -> Option<(u32, Option<u64>)> {
+    let holders = lock_file_flock_holders_checked(lock_file).ok()?;
+    let pid = *holders.first()?;
+    let st = af_sandbox::supervise::start_time_of(pid);
+    Some((pid, st))
+}
+
+/// Kill the current verified FLOCK holder of `lock_file` per CONTRACTS.md §6.5(a)(b)
+/// (`fstat` -> `/proc/locks` -> `pidfd_open` -> re-check `/proc/locks` -> `SIGKILL` + 2s wait),
+/// optionally pinned to `expected_holder` (`(pid, start_time)` observed at wait start).
+pub(crate) fn kill_lock_holder_on_file_checked(
+    lock_file: &File,
+    expected_holder: Option<(u32, Option<u64>)>,
+    deadline: Instant,
+) -> io::Result<bool> {
+    match kill_lock_holder(
+        lock_file,
+        None,
+        expected_holder,
+        false,
+        None,
+        false,
+        deadline,
+    ) {
         Ok(v) => Ok(v),
         Err(LockError::Io(e)) => Err(e),
         Err(e) => Err(io::Error::other(format!("{e}"))),
     }
 }
 
+/// Kill a FLOCK holder ONLY when permitted by CONTRACTS.md §6.5(c) (verified `.owner` match
+/// with `boot_id` + `start_time` AND age >= 60s) OR §6.5(d) (holder is inside a frozen scope).
+/// Used by non-aborted `live` and `done` reconciliation so healthy `run.lock` holders are NEVER
+/// killed after a 5s wait (#179 B3, #180 M1).
+pub(crate) fn kill_lock_holder_if_expired_or_frozen(
+    lock_file: &File,
+    lock_path: &Path,
+    expected_holder: Option<(u32, Option<u64>)>,
+    deadline: Instant,
+) -> io::Result<bool> {
+    let Some((pid, live_st)) = current_flock_holder_identity(lock_file) else {
+        return Ok(false);
+    };
+    if let Some((exp_pid, exp_st)) = expected_holder {
+        if pid != exp_pid {
+            return Ok(false);
+        }
+        if let Some(st) = exp_st
+            && live_st != Some(st)
+        {
+            return Ok(false);
+        }
+    }
+    // §6.5(d): holder is a member of a frozen scope.
+    if pid_in_frozen_scope(pid) {
+        return kill_lock_holder_on_file_checked(lock_file, Some((pid, live_st)), deadline);
+    }
+    // §6.5(c): `.owner` matches (pid, boot_id, start_time) AND age >= 60s.
+    let owner = read_owner(lock_path);
+    match kill_lock_holder(
+        lock_file,
+        owner.as_ref(),
+        Some((pid, live_st)),
+        true,
+        Some(60_000_000_000),
+        false,
+        deadline,
+    ) {
+        Ok(v) => Ok(v),
+        Err(LockError::Io(e)) => Err(e),
+        Err(e) => Err(io::Error::other(format!("{e}"))),
+    }
+}
+
+/// Kill a verified FLOCK holder matching exact `(pid, start_time)` (e.g. invalid guard eviction).
+pub(crate) fn kill_lock_holder_expected(
+    lock_file: &File,
+    expected_pid: u32,
+    expected_start_time: Option<u64>,
+    deadline: Instant,
+) -> io::Result<bool> {
+    kill_lock_holder_on_file_checked(
+        lock_file,
+        Some((expected_pid, expected_start_time)),
+        deadline,
+    )
+}
+
+/// Kill the current verified FLOCK holder of `lock_file` per CONTRACTS.md §6.5.
+#[allow(dead_code)]
+pub(crate) fn kill_lock_holder_on_file(lock_file: &File, deadline: Instant) -> io::Result<bool> {
+    kill_lock_holder_on_file_checked(lock_file, None, deadline)
+}
+
 /// Check whether `pid` currently holds an `FLOCK` on `lock_file` via `/proc/locks` numeric `maj:min:ino`.
 /// Returns `None` if `/proc/locks` cannot be read (fail-safe: caller does not unlink).
+#[allow(dead_code)]
 pub(crate) fn lock_file_has_flock_holder_pid(lock_file: &File, pid: u32) -> Option<bool> {
     lock_file_flock_holders_checked(lock_file)
         .ok()
@@ -2584,7 +2710,7 @@ pub fn read_lock_status_ro(lock_path: &Path) -> Value {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct RunGuardPidMeta {
     pub(crate) pid: u32,
     #[serde(default)]
@@ -2599,58 +2725,179 @@ pub(crate) struct RunGuardPidMeta {
 /// True if a valid run-level recovery guard currently holds `<run_dir>/guard.lock`
 /// (CONTRACTS.md §6.6; strictly read-only, never calls `try_lock()`, FIFO/symlink-safe,
 /// requires non-zero `start_time`, valid `boot_id`, not stopped, outside-scope, and <150s).
-pub fn run_guard_is_valid(run_dir: &Path) -> bool {
-    let Ok(dir_fd) = rustix::fs::open(
+/// Atomically write `name` inside `dir_fd` via `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC` temp
+/// file + `fsync` + `renameat` (CONTRACTS.md §6.6, #179 B13). Never follows symlinks or FIFOs.
+pub(crate) fn write_file_in_dirfd_atomic(
+    dir_fd: &rustix::fd::OwnedFd,
+    name: &str,
+    bytes: &[u8],
+) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags, fsync, openat, renameat, unlinkat};
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NONCE: AtomicU64 = AtomicU64::new(0);
+    let pid = std::process::id();
+    let mut last_err = None;
+    for attempt in 0..16u32 {
+        let seq = NONCE.fetch_add(1, Ordering::Relaxed);
+        let tmp = format!(".{name}.{pid}.{seq}.{attempt}.tmp");
+        match openat(
+            dir_fd,
+            tmp.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(fd) => {
+                let mut f = File::from(fd);
+                if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+                    let _ = unlinkat(dir_fd, tmp.as_str(), rustix::fs::AtFlags::empty());
+                    return Err(e);
+                }
+                drop(f);
+                if let Err(e) = renameat(dir_fd, tmp.as_str(), dir_fd, name) {
+                    let _ = unlinkat(dir_fd, tmp.as_str(), rustix::fs::AtFlags::empty());
+                    return Err(e.into());
+                }
+                let _ = fsync(dir_fd);
+                return Ok(());
+            }
+            Err(rustix::io::Errno::EXIST) => {
+                last_err = Some(io::Error::from(io::ErrorKind::AlreadyExists));
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("temp file collision")))
+}
+
+/// Classified state of `<run_dir>/guard.lock` and its holder (CONTRACTS.md §6.6, #179 B12).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum GuardLockState {
+    Vacant,
+    Valid {
+        pid: u32,
+        start_time: u64,
+    },
+    /// Live, non-stopped, outside-scope process holds `guard.lock` and started <2s ago,
+    /// still completing its initial `guard.pid` write (must NOT be evicted!).
+    #[allow(dead_code)]
+    Starting {
+        pid: u32,
+        start_time: Option<u64>,
+    },
+    Invalid {
+        pid: u32,
+        start_time: Option<u64>,
+    },
+    /// Could not inspect `/proc/locks` or open dirfd safely (fail-safe: do not kill blindly).
+    Indeterminate,
+}
+
+/// Inspect `<run_dir>/guard.lock` + `guard.pid` via dirfd `O_NOFOLLOW`.
+pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let Ok(dir_fd) = open(
         run_dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     ) else {
-        return false;
+        return GuardLockState::Indeterminate;
     };
-    let Ok(fd) = openat(
+    let fd = match openat(
         &dir_fd,
         "guard.lock",
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    ) else {
-        return false;
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return GuardLockState::Vacant,
+        Err(_) => return GuardLockState::Indeterminate,
     };
     let file = File::from(fd);
     let Ok(holders) = lock_file_flock_holders_checked(&file) else {
-        return false;
+        return GuardLockState::Indeterminate;
     };
-    if holders.is_empty() {
-        return false;
-    }
+    let Some(&holder_pid) = holders.first() else {
+        return GuardLockState::Vacant;
+    };
+    let holder_st = af_sandbox::supervise::start_time_of(holder_pid);
     if crate::seams::disabled("guard_validity") {
-        return true;
+        return GuardLockState::Valid {
+            pid: holder_pid,
+            start_time: holder_st.unwrap_or(0),
+        };
     }
-    let pid_path = run_dir.join("guard.pid");
-    let Ok(bytes) = read_regular_file_limited(&pid_path, MAX_OWNER_BYTES) else {
-        return false;
-    };
-    let Ok(meta) = serde_json::from_slice::<RunGuardPidMeta>(&bytes) else {
-        return false;
-    };
-    if meta.start_time == 0
-        || meta.boot_id.is_empty()
-        || !holders.contains(&meta.pid)
-        || !pid_outside_scope(meta.pid)
+    let meta = openat(
+        &dir_fd,
+        "guard.pid",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()
+    .and_then(|pfd| {
+        let st = rustix::fs::fstat(&pfd).ok()?;
+        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+            return None;
+        }
+        let mut buf = Vec::new();
+        use std::io::Read as _;
+        File::from(pfd)
+            .take(MAX_OWNER_BYTES + 1)
+            .read_to_end(&mut buf)
+            .ok()?;
+        if buf.len() as u64 > MAX_OWNER_BYTES {
+            return None;
+        }
+        serde_json::from_slice::<RunGuardPidMeta>(&buf).ok()
+    });
+    if let Some(m) = meta
+        && m.start_time > 0
+        && !m.boot_id.is_empty()
+        && holders.contains(&m.pid)
+        && pid_outside_scope(m.pid)
+        && pid_is_alive_not_stopped(m.pid, Some(m.start_time), Some(&m.boot_id))
     {
-        return false;
-    }
-    if !pid_is_alive_not_stopped(meta.pid, Some(meta.start_time), Some(&meta.boot_id)) {
-        return false;
+        #[cfg(target_os = "linux")]
+        {
+            let now = boottime_ns();
+            let age = now.saturating_sub(m.since_boottime_ns);
+            if m.since_boottime_ns > 0 && age >= GUARD_MAX_AGE_NS {
+                return GuardLockState::Invalid {
+                    pid: m.pid,
+                    start_time: Some(m.start_time),
+                };
+            }
+        }
+        return GuardLockState::Valid {
+            pid: m.pid,
+            start_time: m.start_time,
+        };
     }
     #[cfg(target_os = "linux")]
+    if pid_outside_scope(holder_pid)
+        && pid_is_alive_not_stopped(holder_pid, holder_st, None)
+        && let Some(st_ticks) = holder_st
     {
-        let now = boottime_ns();
-        let age = now.saturating_sub(meta.since_boottime_ns);
-        if meta.since_boottime_ns > 0 && age >= GUARD_MAX_AGE_NS {
-            return false;
+        let now_ticks = boottime_ns() / 10_000_000;
+        if now_ticks.saturating_sub(st_ticks) < 200 {
+            return GuardLockState::Starting {
+                pid: holder_pid,
+                start_time: holder_st,
+            };
         }
     }
-    true
+    GuardLockState::Invalid {
+        pid: holder_pid,
+        start_time: holder_st,
+    }
+}
+
+pub fn run_guard_is_valid(run_dir: &Path) -> bool {
+    matches!(
+        inspect_guard_lock_state(run_dir),
+        GuardLockState::Valid { .. }
+    )
 }
 
 /// Fixed system paths for `systemctl` — NEVER resolves from `PATH` (#158 M6).
@@ -2770,20 +3017,56 @@ pub fn systemd_user_timer_available() -> bool {
     }
 }
 
-/// True if `<run_dir>/timer.unit` is a regular file and fixed system `systemctl --user is-active`
-/// reports exit code `0` within `max_wait` (CONTRACTS.md §6.6; FIFO/symlink-safe, #157 m4, #158 M6).
-pub fn timer_unit_is_active_bounded(run_dir: &Path, max_wait: Duration) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(crate) enum TimerUnitState {
+    Absent,
+    Active,
+    Inactive,
+    Indeterminate,
+}
+
+/// Inspect `<run_dir>/timer.unit` via fixed `systemctl --user is-active` within `max_wait`.
+/// Distinguishes `Active` (exit 0), `Inactive` (exit 3/4), and `Indeterminate` (spawn error /
+/// timeout / other exit) so stale-file cleanup NEVER removes `timer.unit` on timeout (#179 M11).
+pub(crate) fn timer_unit_state_bounded(run_dir: &Path, max_wait: Duration) -> TimerUnitState {
     #[cfg(target_os = "linux")]
     {
-        let Ok(bytes) = read_regular_file_limited(&run_dir.join("timer.unit"), 4096) else {
-            return false;
+        use rustix::fs::{Mode, OFlags, open, openat};
+        let Ok(dir_fd) = open(
+            run_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return TimerUnitState::Indeterminate;
         };
+        let fd = match openat(
+            &dir_fd,
+            "timer.unit",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return TimerUnitState::Absent,
+            Err(_) => return TimerUnitState::Indeterminate,
+        };
+        let Ok(st) = rustix::fs::fstat(&fd) else {
+            return TimerUnitState::Indeterminate;
+        };
+        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+            return TimerUnitState::Indeterminate;
+        }
+        let mut bytes = Vec::new();
+        use std::io::Read as _;
+        if File::from(fd).take(4097).read_to_end(&mut bytes).is_err() || bytes.len() > 4096 {
+            return TimerUnitState::Indeterminate;
+        }
         let Ok(text) = std::str::from_utf8(&bytes) else {
-            return false;
+            return TimerUnitState::Inactive;
         };
         let unit = text.trim();
         if unit.is_empty() || unit.starts_with('-') || unit.bytes().any(|b| b == 10 || b == 0) {
-            return false;
+            return TimerUnitState::Inactive;
         }
         let timer_name = if unit.ends_with(".timer") {
             unit.to_owned()
@@ -2791,13 +3074,23 @@ pub fn timer_unit_is_active_bounded(run_dir: &Path, max_wait: Duration) -> bool 
             format!("{unit}.timer")
         };
         let cap = max_wait.min(Duration::from_millis(500));
-        run_systemctl_bounded(&["--user", "is-active", "--quiet", &timer_name], cap) == Some(0)
+        match run_systemctl_bounded(&["--user", "is-active", "--quiet", &timer_name], cap) {
+            Some(0) => TimerUnitState::Active,
+            Some(3) | Some(4) => TimerUnitState::Inactive,
+            _ => TimerUnitState::Indeterminate,
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = (run_dir, max_wait);
-        false
+        TimerUnitState::Absent
     }
+}
+
+/// True if `<run_dir>/timer.unit` is a regular file and fixed system `systemctl --user is-active`
+/// reports exit code `0` within `max_wait` (CONTRACTS.md §6.6; FIFO/symlink-safe, #157 m4, #158 M6).
+pub fn timer_unit_is_active_bounded(run_dir: &Path, max_wait: Duration) -> bool {
+    timer_unit_state_bounded(run_dir, max_wait) == TimerUnitState::Active
 }
 
 /// `self: {exe, sha256, version}` of the actual executing handler binary (CONTRACTS.md §3.7, §3.10, §14).
@@ -2820,27 +3113,85 @@ pub fn self_info_json() -> Value {
 
 pub(crate) const REARM_CAP: u64 = 20;
 
-pub(crate) fn bump_rearm_counter(common: &Path, target_run: Option<&str>, reset: bool) -> u64 {
-    let dir = match target_run {
-        Some(rid) => common.join("agent-flow").join("runs").join(rid),
-        None => common.join("agent-flow"),
-    };
-    let path = dir.join("reconcile.rearm");
+/// Per-run serialized (flock) & dirfd-atomic re-arm counter (cap = 20, CONTRACTS.md §6.6).
+/// Fail-closed: if `reconcile.rearm` exists and is corrupt/unreadable or atomic write fails,
+/// returns `Err(...)` so callers do NOT re-arm indefinitely (#179 M15).
+pub(crate) fn bump_rearm_counter(common: &Path, target_run: &str, reset: bool) -> io::Result<u64> {
+    use rustix::fs::{AtFlags, Mode, OFlags, open, openat, unlinkat};
+    use std::io::Read as _;
+    let af_fd = open(
+        common.join("agent-flow"),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let runs_fd = openat(
+        &af_fd,
+        "runs",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let dir_fd = openat(
+        &runs_fd,
+        target_run,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let lock_fd = openat(
+        &dir_fd,
+        "reconcile.rearm.lock",
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_raw_mode(0o600),
+    )?;
+    let lock_file = File::from(lock_fd);
+    let dl = Instant::now() + Duration::from_secs(1);
+    loop {
+        match lock_file.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < dl => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "reconcile.rearm.lock busy",
+                ));
+            }
+        }
+    }
     if reset {
-        let _ = fs::remove_file(&path);
-        return 0;
+        match unlinkat(&dir_fd, "reconcile.rearm", AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        }
     }
-    let cur = read_regular_file_limited(&path, 64)
-        .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .unwrap_or(0);
+    let cur = match openat(
+        &dir_fd,
+        "reconcile.rearm",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let st = rustix::fs::fstat(&fd)?;
+            if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+                return Err(io::Error::other("reconcile.rearm is not a regular file"));
+            }
+            let mut buf = Vec::new();
+            File::from(fd).take(65).read_to_end(&mut buf)?;
+            if buf.len() > 64 {
+                return Err(io::Error::other("reconcile.rearm oversized"));
+            }
+            let text = std::str::from_utf8(&buf)
+                .map_err(|_| io::Error::other("reconcile.rearm invalid utf-8"))?;
+            text.trim()
+                .parse::<u64>()
+                .map_err(|_| io::Error::other("reconcile.rearm invalid integer"))?
+        }
+        Err(rustix::io::Errno::NOENT) => 0,
+        Err(e) => return Err(e.into()),
+    };
     let next = cur.saturating_add(1);
-    let tmp = dir.join(format!(".reconcile.rearm.{}.tmp", std::process::id()));
-    if fs::write(&tmp, format!("{next}\n")).is_ok() {
-        let _ = fs::rename(&tmp, &path);
-    }
-    next
+    write_file_in_dirfd_atomic(&dir_fd, "reconcile.rearm", format!("{next}\n").as_bytes())?;
+    Ok(next)
 }
 
 #[cfg(test)]

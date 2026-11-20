@@ -368,7 +368,12 @@ impl RunDir {
     /// The ledger bytes; a missing ledger file reads as no bytes (which
     /// `af-core` reports as corruption, never as an empty run).
     pub fn read_ledger(&self) -> io::Result<Vec<u8>> {
-        if crate::seams::fault_fail("ledger.corrupt_on_read") {
+        #[cfg(feature = "test-seams")]
+        if std::env::var("AF_TEST_FAULT")
+            .ok()
+            .is_some_and(|v| v.contains("ledger.corrupt_on_read"))
+            && crate::seams::fault_fail("ledger.corrupt_on_read")
+        {
             return Ok(b"{corrupt\n".to_vec());
         }
         let fd = match openat(
@@ -483,7 +488,7 @@ impl RunDir {
         }
     }
 
-    /// Acquire the run lock with CONTRACTS.md §6.5 holder kill: wait up to `wait`
+    /// Acquire the run lock with CONTRACTS.md §6.5(a)(b) holder kill: wait up to `wait`
     /// (bounded by `deadline`), if timed out kill the verified `/proc/locks` holder
     /// via pidfd (unless `AF_TEST_DISABLE=lock_evidence`), then wait up to `wait` again.
     pub fn lock_timeout_or_kill_holder(
@@ -491,6 +496,32 @@ impl RunDir {
         wait: std::time::Duration,
         deadline: std::time::Instant,
     ) -> io::Result<RunLock> {
+        self.lock_timeout_with_policy(wait, deadline, true)
+    }
+
+    /// Acquire the run lock with explicit CONTRACTS.md §6.5 holder-kill eligibility:
+    /// - `allow_wait_kill == true`: abort/promotion/empty-confirm (§6.5(a)(b)) may evict
+    ///   the verified FLOCK holder after waiting `wait` (5s).
+    /// - `allow_wait_kill == false`: non-aborted `live`/`done` (§6.1, §6.5(c)(d)) NEVER kills
+    ///   a healthy holder after 5s; it evicts ONLY if the holder is inside a frozen scope
+    ///   (§6.5(d)) OR its verified `.owner` record is >= 60s old (§6.5(c)).
+    pub fn lock_timeout_with_policy(
+        &self,
+        wait: std::time::Duration,
+        deadline: std::time::Instant,
+        allow_wait_kill: bool,
+    ) -> io::Result<RunLock> {
+        let initial_holder = openat(
+            &self.dir,
+            LOCK,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()
+        .and_then(|fd| {
+            let file = File::from(fd);
+            crate::control::current_flock_holder_identity(&file)
+        });
         let first_wait = deadline
             .saturating_duration_since(std::time::Instant::now())
             .min(wait);
@@ -505,6 +536,7 @@ impl RunDir {
                 format!("run {} lock held past deadline", self.run),
             ));
         }
+        let mut evicted = false;
         if let Ok(fd) = openat(
             &self.dir,
             LOCK,
@@ -516,7 +548,34 @@ impl RunDir {
                 .is_ok_and(|a| a.st_dev == st.st_dev && a.st_ino == st.st_ino)
         {
             let file = File::from(fd);
-            let _ = crate::control::kill_lock_holder_on_file(&file, deadline);
+            if allow_wait_kill {
+                evicted = crate::control::kill_lock_holder_on_file_checked(
+                    &file,
+                    initial_holder,
+                    deadline,
+                )
+                .unwrap_or(false);
+            } else {
+                let lock_path = self
+                    .common
+                    .join("agent-flow")
+                    .join("runs")
+                    .join(&self.run)
+                    .join(LOCK);
+                evicted = crate::control::kill_lock_holder_if_expired_or_frozen(
+                    &file,
+                    &lock_path,
+                    initial_holder,
+                    deadline,
+                )
+                .unwrap_or(false);
+            }
+        }
+        if !evicted {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("run {} lock held past deadline", self.run),
+            ));
         }
         let second_wait = deadline
             .saturating_duration_since(std::time::Instant::now())

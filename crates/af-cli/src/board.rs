@@ -412,6 +412,7 @@ fn run_has_stale_files(run_dir: &Path, timer_cap: Duration) -> bool {
     false
 }
 
+#[allow(dead_code)]
 pub fn resolve_wt_git_dir(wt_path: &Path) -> Option<PathBuf> {
     let dot_git = wt_path.join(".git");
     let meta = fs::symlink_metadata(&dot_git).ok()?;
@@ -433,14 +434,15 @@ pub fn resolve_wt_git_dir(wt_path: &Path) -> Option<PathBuf> {
     None
 }
 
-fn run_index_lock_exists(records: Option<&[Record]>) -> bool {
+fn run_index_lock_exists(common: &Path, records: Option<&[Record]>) -> bool {
     let Some(recs) = records else {
         return false;
     };
     let Some((_, wt_path, _, _)) = runsel::integration_ws(recs) else {
         return false;
     };
-    let Some(git_dir) = resolve_wt_git_dir(&wt_path) else {
+    let Some(git_dir) = crate::reconcile::resolve_registered_worktree_gitdir_path(common, &wt_path)
+    else {
         return false;
     };
     fs::symlink_metadata(git_dir.join("index.lock")).is_ok()
@@ -660,7 +662,7 @@ fn run_cleanup_ro(
             if run_receipts_exist(common, run_id) {
                 pending.push("receipt".to_owned());
             }
-            if run_index_lock_exists(records) {
+            if run_index_lock_exists(common, records) {
                 pending.push("index_lock".to_owned());
             }
             if run_has_stale_files(run_dir, timer_cap) {
@@ -687,7 +689,7 @@ fn run_cleanup_ro(
                 if run_receipts_exist(common, run_id) {
                     pending.push("receipt".to_owned());
                 }
-                if run_index_lock_exists(records) {
+                if run_index_lock_exists(common, records) {
                     pending.push("index_lock".to_owned());
                 }
             }
@@ -776,6 +778,7 @@ pub fn pending_run_cleanups_ro_filtered(
         .into_iter()
         .filter_map(|v| Some((v.run, v.records?)))
         .collect();
+    let per_run_timer_cap = timer_cap / (names.len().max(1) as u32);
     for run_id in names {
         let probe = probe_genesis_ro(common, &run_id);
         let run_dir = common.join("agent-flow").join("runs").join(&run_id);
@@ -801,7 +804,7 @@ pub fn pending_run_cleanups_ro_filtered(
             &scope_view,
             recs,
             lock_held,
-            timer_cap,
+            per_run_timer_cap,
         );
         if !pending.is_empty() {
             out.push(json!({
