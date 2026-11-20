@@ -226,6 +226,35 @@ mod imp {
 
     /// Returns `true` ONLY when `AF_TEST_FAULT` explicitly matched `FaultAction::Fail`
     /// for `point`. Configuration/parse/log errors exit 1 loudly rather than returning `true`.
+    /// Quiet variant of [`fault_fail`] for strictly read-only commands (`board`, `doctor`):
+    /// respects `AF_TEST_FAULT` without writing to `AF_TEST_FAULT_LOG` (#189 #19).
+    pub fn fault_fail_quiet(point: &str) -> bool {
+        let spec = match env_utf8("AF_TEST_FAULT") {
+            Ok(Some(s)) => s,
+            Ok(None) => return false,
+            Err(e) => {
+                eprintln!("af: {e}");
+                std::process::exit(1);
+            }
+        };
+        match parse_fault_action(&spec, point) {
+            Ok(Some(FaultAction::Fail)) => true,
+            Ok(Some(FaultAction::Kill)) => {
+                let _ = kill_process(getpid(), Signal::KILL);
+                std::process::exit(137);
+            }
+            Ok(Some(FaultAction::Hang)) => {
+                af_sandbox::supervise::stop_self_thread();
+                false
+            }
+            Ok(None) => false,
+            Err(e) => {
+                eprintln!("af: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     pub fn fault_fail(point: &str) -> bool {
         match evaluate_fault(point) {
             Ok(Some(FaultAction::Fail)) => true,
@@ -385,6 +414,26 @@ mod imp {
             Duration::from_secs(secs)
         }
     }
+
+    pub fn active_test_env_pairs() -> Vec<(&'static str, String)> {
+        [
+            "AF_TEST_FAULT",
+            "AF_TEST_FAULT_LOG",
+            "AF_TEST_DISABLE",
+            "AF_TEST_CLOCK",
+            "AF_TEST_IDENTITY",
+            "AF_TEST_ID_SEED",
+            "AF_TEST_LOCK_DEADLINE_S",
+        ]
+        .into_iter()
+        .filter_map(|k| {
+            std::env::var(k)
+                .ok()
+                .filter(|v| !v.is_empty() && !v.contains(['\n', '\r', '\0']))
+                .map(|v| (k, v))
+        })
+        .collect()
+    }
 }
 
 #[cfg(not(feature = "test-seams"))]
@@ -402,6 +451,10 @@ mod imp {
     }
 
     #[inline]
+    pub fn fault_fail_quiet(_point: &str) -> bool {
+        false
+    }
+
     pub fn fault_fail(_point: &str) -> bool {
         false
     }
@@ -430,6 +483,11 @@ mod imp {
     pub fn lock_deadline(default: Duration) -> Duration {
         default
     }
+
+    #[inline]
+    pub fn active_test_env_pairs() -> Vec<(&'static str, String)> {
+        Vec::new()
+    }
 }
 
 /// Fault-injection hook (`AF_TEST_FAULT` / `AF_TEST_FAULT_LOG`).
@@ -445,6 +503,11 @@ pub fn fault_quiet(point: &str) -> Result<(), (String, u8)> {
 
 /// Returns `true` ONLY when `AF_TEST_FAULT` explicitly matched `:fail` for `point`
 /// (configuration/parse/log errors exit 1 loudly instead of returning `true`).
+#[allow(dead_code)]
+pub fn fault_fail_quiet(point: &str) -> bool {
+    imp::fault_fail_quiet(point)
+}
+
 #[allow(dead_code)]
 pub fn fault_fail(point: &str) -> bool {
     imp::fault_fail(point)
@@ -496,6 +559,12 @@ pub fn lock_deadline_secs(default: u64) -> u64 {
 #[allow(dead_code)]
 pub fn lock_deadline(default: Duration) -> Duration {
     imp::lock_deadline(default)
+}
+
+/// Active test-seam environment variables to propagate to detached helper units.
+#[cfg(target_os = "linux")]
+pub(crate) fn active_test_env_pairs() -> Vec<(&'static str, String)> {
+    imp::active_test_env_pairs()
 }
 
 /// `af doctor --seam-selftest`: exercises `seams.selftest` and reports registered tables.

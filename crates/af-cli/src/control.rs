@@ -904,6 +904,7 @@ fn flock_holder_pid(major: u32, minor: u32, ino: u64) -> Option<u32> {
 ///   with age `< min_ns`, skips killing a brand-new holder (#114 #7).
 /// - Re-checks `Instant::now() < deadline` before sending `SIGKILL` (#114 #7).
 #[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
 fn kill_lock_holder(
     lock_file: &File,
     owner: Option<&LockOwner>,
@@ -911,6 +912,7 @@ fn kill_lock_holder(
     require_owner_match: bool,
     min_owner_age_ns: Option<u64>,
     require_stopped: bool,
+    invalid_guard_run_dir: Option<&Path>,
     deadline: Instant,
 ) -> Result<bool, LockError> {
     if crate::seams::disabled("lock_evidence") {
@@ -972,13 +974,25 @@ fn kill_lock_holder(
     if let Err((msg, _)) = crate::seams::fault("holder.pidfd_opened") {
         return Err(LockError::Io(io::Error::other(msg)));
     }
-    // Re-check deadline, `/proc/locks` holder PID, and start_time right before SIGKILL (#114 #7, #125 M3).
+    // Re-check deadline, `/proc/locks` holder PID, start_time, and guard invalidity right before SIGKILL (#114 #7, #125 M3, #189 B4).
     if Instant::now() >= deadline
         || flock_holder_pid(major, minor, ino) != Some(pid_raw)
         || (live_start_time.is_some()
             && af_sandbox::supervise::start_time_of(pid_raw) != live_start_time)
     {
         return Ok(false);
+    }
+    if let Some(gd) = invalid_guard_run_dir {
+        let still_invalid = matches!(
+            inspect_guard_lock_state(gd),
+            GuardLockState::Invalid {
+                pid: p,
+                start_time: Some(s),
+            } if p == pid_raw && live_start_time == Some(s)
+        );
+        if !still_invalid {
+            return Ok(false);
+        }
     }
     if rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err() {
         return Ok(false);
@@ -1010,6 +1024,7 @@ fn kill_lock_holder(
 }
 
 #[cfg(not(target_os = "linux"))]
+#[allow(clippy::too_many_arguments)]
 fn kill_lock_holder(
     _lock_file: &File,
     _owner: Option<&LockOwner>,
@@ -1017,45 +1032,31 @@ fn kill_lock_holder(
     _require_owner_match: bool,
     _min_owner_age_ns: Option<u64>,
     _require_stopped: bool,
+    _invalid_guard_run_dir: Option<&Path>,
     _deadline: Instant,
 ) -> Result<bool, LockError> {
     Ok(false)
 }
 
-/// True if `pid` is currently a member of a frozen cgroup (`cgroup.freeze == 1` or
-/// `cgroup.events` has `frozen 1`) per CONTRACTS.md §6.5(d).
+/// True if `pid` is currently inside the pinned `run-<run>` scope for `lock_path`'s run
+/// AND `cgroup.events` contains `frozen 1` at `run-<run>` or a descendant inside it (CONTRACTS.md §6.5(d)).
 #[cfg(target_os = "linux")]
-pub(crate) fn pid_in_frozen_scope(pid: u32) -> bool {
-    let Ok(cg) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+pub(crate) fn pid_in_frozen_scope(pid: u32, lock_path: &Path) -> bool {
+    let Some(run_dir) = lock_path.parent() else {
         return false;
     };
-    for line in cg.lines() {
-        let Some(rel) = line.strip_prefix("0::") else {
-            continue;
-        };
-        let rel = rel.trim().trim_start_matches('/');
-        if rel.is_empty() {
-            continue;
-        }
-        let mut cur = PathBuf::from("/sys/fs/cgroup").join(rel);
-        loop {
-            // CONTRACTS.md §6.5(d): verify ACTUAL kernel `frozen 1` in `cgroup.events` (not requested `cgroup.freeze`).
-            if let Ok(ev) = fs::read_to_string(cur.join("cgroup.events"))
-                && ev.lines().any(|l| l.trim() == "frozen 1")
-            {
-                return true;
-            }
-            if !cur.pop() || cur == Path::new("/sys/fs/cgroup") {
-                break;
-            }
-        }
-    }
-    false
+    let Some(run_id) = run_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Ok(Some(root)) = af_sandbox::cgroup::Root::from_run(run_dir) else {
+        return false;
+    };
+    af_sandbox::cgroup::pid_in_frozen_scope(&root, run_id, pid).unwrap_or(false)
 }
 
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)]
-pub(crate) fn pid_in_frozen_scope(_pid: u32) -> bool {
+pub(crate) fn pid_in_frozen_scope(_pid: u32, _lock_path: &Path) -> bool {
     false
 }
 
@@ -1082,6 +1083,7 @@ pub(crate) fn kill_lock_holder_on_file_checked(
         false,
         None,
         false,
+        None,
         deadline,
     ) {
         Ok(v) => Ok(v),
@@ -1124,10 +1126,10 @@ pub(crate) fn kill_lock_holder_if_expired_or_frozen(
     if pid != exp_pid || live_st != exp_st {
         return Ok(false);
     }
-    // §6.5(d): holder is confirmed inside a kernel-frozen scope (`cgroup.events` `frozen 1`).
-    // Re-verify `frozen 1` + `/proc/locks` `(maj:min:ino, pid)` + `start_time` right before SIGKILL!
+    // §6.5(d): holder is confirmed inside this run's pinned kernel-frozen scope (`cgroup.events` `frozen 1`).
+    // Passes through `holder.pidfd_opened` seam and re-verifies `frozen 1` + `/proc/locks` + `start_time` right before SIGKILL!
     #[cfg(target_os = "linux")]
-    if pid_in_frozen_scope(pid) {
+    if pid_in_frozen_scope(pid, lock_path) {
         let Ok(st) = rustix::fs::fstat(lock_file) else {
             return Ok(false);
         };
@@ -1141,10 +1143,13 @@ pub(crate) fn kill_lock_holder_if_expired_or_frozen(
         else {
             return Ok(false);
         };
+        if let Err((msg, _)) = crate::seams::fault("holder.pidfd_opened") {
+            return Err(io::Error::other(msg));
+        }
         if Instant::now() >= deadline
             || flock_holder_pid(major, minor, ino) != Some(pid)
             || af_sandbox::supervise::start_time_of(pid) != Some(live_st)
-            || !pid_in_frozen_scope(pid)
+            || !pid_in_frozen_scope(pid, lock_path)
         {
             return Ok(false);
         }
@@ -1185,6 +1190,7 @@ pub(crate) fn kill_lock_holder_if_expired_or_frozen(
         true,
         Some(owner_stale_ttl_ns()),
         false,
+        None,
         deadline,
     ) {
         Ok(v) => Ok(v),
@@ -1193,8 +1199,10 @@ pub(crate) fn kill_lock_holder_if_expired_or_frozen(
     }
 }
 
-/// Kill a verified FLOCK holder matching exact `(pid, start_time)` (e.g. invalid guard eviction).
-pub(crate) fn kill_lock_holder_expected(
+/// Kill an invalid guard holder matching exact `(pid, start_time)`, re-verifying invalid
+/// state right before `pidfd_send_signal(SIGKILL)` (#189 B4).
+pub(crate) fn kill_invalid_guard_holder(
+    run_dir: &Path,
     lock_file: &File,
     expected_pid: u32,
     expected_start_time: u64,
@@ -1203,11 +1211,20 @@ pub(crate) fn kill_lock_holder_expected(
     if expected_start_time == 0 {
         return Ok(false);
     }
-    kill_lock_holder_on_file_checked(
+    match kill_lock_holder(
         lock_file,
+        None,
         Some((expected_pid, Some(expected_start_time))),
+        false,
+        None,
+        false,
+        Some(run_dir),
         deadline,
-    )
+    ) {
+        Ok(v) => Ok(v),
+        Err(LockError::Io(e)) => Err(e),
+        Err(e) => Err(io::Error::other(format!("{e}"))),
+    }
 }
 
 /// Kill the current verified FLOCK holder of `lock_file` per CONTRACTS.md §6.5.
@@ -1226,6 +1243,28 @@ pub(crate) fn lock_file_has_flock_holder_pid(lock_file: &File, pid: u32) -> Opti
 }
 
 /// Check if a process is stopped (`T` or `t`) according to `/proc/<pid>/stat`.
+/// Preserve ownership when `pid` is live (including stopped `T`/`t`) and fail-closed
+/// `Err` on non-ENOENT `/proc/<pid>/stat` read errors (used for `reconcile_live`/`done`, #189 #8).
+#[cfg(target_os = "linux")]
+pub fn pid_alive_preserve_stopped(pid: u32) -> Result<bool, String> {
+    match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(stat) => {
+            let Some(close) = stat.rfind(')') else {
+                return Err(format!("malformed /proc/{pid}/stat"));
+            };
+            let state = stat[close + 1..].trim_start().as_bytes().first().copied();
+            Ok(!matches!(state, Some(b'Z' | b'X' | b'x')))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("read /proc/{pid}/stat: {e}")),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn pid_alive_preserve_stopped(_pid: u32) -> Result<bool, String> {
+    Ok(false)
+}
+
 #[cfg(target_os = "linux")]
 pub fn pid_is_stopped(pid: u32) -> bool {
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
@@ -1410,6 +1449,7 @@ impl TimedLock {
                                         true,
                                         Some(age_limit_ns),
                                         false,
+                                        None,
                                         deadline,
                                     )?
                                 {
@@ -1433,6 +1473,7 @@ impl TimedLock {
                                         false,
                                         Some(eff_wait_ns),
                                         false,
+                                        None,
                                         deadline,
                                     )?;
                                 let killed_aged = !killed_wait
@@ -1444,6 +1485,7 @@ impl TimedLock {
                                         true,
                                         Some(age_limit_ns),
                                         false,
+                                        None,
                                         deadline,
                                     )?;
                                 if killed_wait || killed_aged {
@@ -1465,6 +1507,7 @@ impl TimedLock {
                                         false,
                                         None,
                                         true,
+                                        None,
                                         deadline,
                                     )?;
                                 let killed_aged = !killed_stopped
@@ -1476,6 +1519,7 @@ impl TimedLock {
                                         true,
                                         Some(age_limit_ns),
                                         false,
+                                        None,
                                         deadline,
                                     )?;
                                 if killed_stopped || killed_aged {
@@ -1695,7 +1739,7 @@ pub fn open_root_for_scope_checked(
 
 /// Read current process's unified cgroup v2 path from `/proc/self/cgroup`.
 #[cfg(target_os = "linux")]
-fn self_cgroup_v2_path() -> io::Result<String> {
+pub(crate) fn self_cgroup_v2_path() -> io::Result<String> {
     let text = fs::read_to_string("/proc/self/cgroup")?;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("0::") {
@@ -1706,7 +1750,7 @@ fn self_cgroup_v2_path() -> io::Result<String> {
 }
 
 #[cfg(target_os = "linux")]
-fn cgroup_path_has_scope_segment(cg: &str) -> bool {
+pub(crate) fn cgroup_path_has_scope_segment(cg: &str) -> bool {
     let segs: Vec<&str> = cg.split('/').filter(|s| !s.is_empty()).collect();
     for seg in &segs {
         if let Some(id) = seg.strip_prefix("run-")
@@ -1743,7 +1787,7 @@ fn cgroup_path_has_scope_segment(cg: &str) -> bool {
 /// (zero hardcoded `/sys/fs/cgroup`, zero temp dirs, non-poisoning on missing historical root,
 /// explicit `Err` on invalid active root or mountinfo/cgroup error, #125 B2, #124 #2).
 #[cfg(target_os = "linux")]
-fn self_under_root_checked(root_path: &Path) -> Result<bool, String> {
+pub(crate) fn self_under_root_checked(root_path: &Path) -> Result<bool, String> {
     let Some(root) = af_sandbox::cgroup::Root::open_existing_path(root_path)
         .map_err(|e| format!("open cgroup root {}: {e}", root_path.display()))?
     else {
@@ -1768,6 +1812,9 @@ pub fn self_in_scope_checked(
     scope_root_hint: Option<&str>,
 ) -> Result<bool, String> {
     let cg = self_cgroup_v2_path().map_err(|e| format!("/proc/self/cgroup: {e}"))?;
+    if cgroup_path_has_scope_segment(&cg) {
+        return Ok(true);
+    }
     if let Some(rd) = target_run_dir {
         match af_sandbox::cgroup::read_scope_json(rd) {
             Ok(Some(cfg)) => {
@@ -1795,7 +1842,7 @@ pub fn self_in_scope_checked(
     {
         return Ok(true);
     }
-    Ok(cgroup_path_has_scope_segment(&cg))
+    Ok(false)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1959,17 +2006,18 @@ pub fn cleanup_tombstoned_request(
     let state =
         af_install::state_root::state_root(&af_install::state_root::Env::from_process()).ok();
 
+    let has_journal = !matches!(crate::journal::exists_checked(common, &req.run), Ok(false));
     // 1. Fail-closed start scope kill + populated == 0 proof BEFORE any worktree/journal rollback!
     if prove_start_scope_empty(state.as_deref(), req, deadline).is_err() {
         pending.push("start_scope".to_owned());
-        if crate::journal::exists(common, &req.run) && !ledger_exists(common, &req.run) {
+        if has_journal && !ledger_exists(common, &req.run) {
             pending.push("start_journal".to_owned());
         }
         return pending;
     }
 
     // 2. Acquire worktree-create.lock (respecting caller's deadline & kill policy) and roll back journal.
-    if crate::journal::exists(common, &req.run) && !ledger_exists(common, &req.run) {
+    if has_journal && !ledger_exists(common, &req.run) {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             pending.push("start_journal".to_owned());
@@ -1985,23 +2033,33 @@ pub fn cleanup_tombstoned_request(
                 if ledger_exists(common, &req.run) {
                     return pending;
                 }
-                if crate::journal::exists(common, &req.run) {
-                    let layout = af_install::kitjson::Layout::new(leader, common);
-                    let ctl = match af_install::kitjson::read(&layout) {
-                        af_install::kitjson::Installed::Present(rec) => {
-                            crate::gitctl::Ctl::from_record(&rec, common)
+                match crate::journal::exists_checked(common, &req.run) {
+                    Ok(false) => {}
+                    Err(_) => pending.push("start_journal".to_owned()),
+                    Ok(true) => {
+                        let layout = af_install::kitjson::Layout::new(leader, common);
+                        let ctl = match af_install::kitjson::read(&layout) {
+                            af_install::kitjson::Installed::Present(rec) => {
+                                crate::gitctl::Ctl::from_record(&rec, common)
+                            }
+                            _ => None,
+                        };
+                        let evict_run_lock = !matches!(lock_policy, HolderKillPolicy::Never);
+                        if let Some(ctl) = ctl {
+                            match crate::journal::rollback_request_with_policy(
+                                &ctl,
+                                leader,
+                                common,
+                                &req.run,
+                                deadline,
+                                evict_run_lock,
+                            ) {
+                                Ok(done) if done.committed || done.left.is_empty() => {}
+                                _ => pending.push("start_journal".to_owned()),
+                            }
+                        } else {
+                            pending.push("start_journal".to_owned());
                         }
-                        _ => None,
-                    };
-                    if let Some(ctl) = ctl {
-                        match crate::journal::rollback_request(
-                            &ctl, leader, common, &req.run, deadline,
-                        ) {
-                            Ok(done) if done.committed || done.left.is_empty() => {}
-                            _ => pending.push("start_journal".to_owned()),
-                        }
-                    } else {
-                        pending.push("start_journal".to_owned());
                     }
                 }
             }
@@ -2188,6 +2246,7 @@ pub fn ensure_request_guard(leader: &Path, common: &Path, deadline: Instant) -> 
                         false,
                         None,
                         false,
+                        None,
                         kill_dl,
                     );
                     drop(lock_file);
@@ -2342,10 +2401,37 @@ pub(crate) fn sweep_tombstoned_requests_until(
     sweep_deadline: Instant,
     exclude_request: Option<&str>,
 ) {
+    sweep_tombstoned_requests_filtered_until(leader, common, sweep_deadline, exclude_request, None);
+}
+
+/// Clean ONLY tombstoned requests matching `target_run` (`af reconcile --run <rid>`, #189 #18).
+pub(crate) fn sweep_tombstoned_requests_for_run_until(
+    leader: &Path,
+    common: &Path,
+    sweep_deadline: Instant,
+    target_run: &str,
+) {
+    sweep_tombstoned_requests_filtered_until(
+        leader,
+        common,
+        sweep_deadline,
+        None,
+        Some(target_run),
+    );
+}
+
+fn sweep_tombstoned_requests_filtered_until(
+    leader: &Path,
+    common: &Path,
+    sweep_deadline: Instant,
+    exclude_request: Option<&str>,
+    only_run: Option<&str>,
+) {
     if crate::seams::disabled("sweep") || crate::seams::disabled("sweep_requests") {
         return;
     }
-    if Instant::now() >= sweep_deadline {
+    let now = Instant::now();
+    if now >= sweep_deadline {
         return;
     }
     let state =
@@ -2361,7 +2447,14 @@ pub(crate) fn sweep_tombstoned_requests_until(
     if fs::symlink_metadata(runtime_dir_path(common).join(CONTROL_LEDGER)).is_err() {
         return;
     }
-    let snap_deadline = sweep_deadline.min(Instant::now() + Duration::from_millis(500));
+    // Reserve tail budget inside `sweep_deadline` for single-call `ensure_request_guard` handover (#189 #14).
+    let total_rem = sweep_deadline.saturating_duration_since(now);
+    let handover_reserve = total_rem.min(Duration::from_millis(200));
+    let work_deadline = sweep_deadline
+        .checked_sub(handover_reserve)
+        .unwrap_or(sweep_deadline);
+
+    let snap_deadline = work_deadline.min(Instant::now() + Duration::from_millis(400));
     let ctl_lock = match TimedLock::acquire_until(
         &control_lock_path(common),
         "sweep",
@@ -2371,7 +2464,13 @@ pub(crate) fn sweep_tombstoned_requests_until(
         Ok(l) => l,
         Err(LockError::Busy(_)) => {
             let has_tombstones = match read(common) {
-                Ok(Some(st)) => !st.cancelled_by_id.is_empty(),
+                Ok(Some(st)) => match only_run {
+                    Some(rid) => st
+                        .cancelled_by_id
+                        .keys()
+                        .any(|id| st.requests_by_id.get(id).is_some_and(|r| r.run == rid)),
+                    None => !st.cancelled_by_id.is_empty(),
+                },
                 Ok(None) => false,
                 Err(_) => true,
             };
@@ -2392,8 +2491,16 @@ pub(crate) fn sweep_tombstoned_requests_until(
     let mut tombstoned_targets: Vec<&StartRequested> = Vec::new();
     let mut need_guard = false;
     for req_id in &ctl_state.request_order {
-        if Instant::now() >= sweep_deadline {
-            need_guard = !ctl_state.cancelled_by_id.is_empty();
+        if Instant::now() >= work_deadline {
+            need_guard = match only_run {
+                Some(rid) => ctl_state.cancelled_by_id.keys().any(|id| {
+                    ctl_state
+                        .requests_by_id
+                        .get(id)
+                        .is_some_and(|r| r.run == rid)
+                }),
+                None => !ctl_state.cancelled_by_id.is_empty(),
+            };
             break;
         }
         if exclude_request == Some(req_id.as_str()) {
@@ -2402,6 +2509,11 @@ pub(crate) fn sweep_tombstoned_requests_until(
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
             continue;
         };
+        if let Some(rid) = only_run
+            && req.run != rid
+        {
+            continue;
+        }
         if ledger_exists(common, &req.run) {
             if let Some(ref sr) = req.scope_root
                 && let Ok(Some(root)) = open_root_for_scope_checked(state.as_deref(), Some(sr))
@@ -2415,7 +2527,7 @@ pub(crate) fn sweep_tombstoned_requests_until(
         if !ctl_state.cancelled_by_id.contains_key(req_id) {
             continue;
         }
-        let has_journal = crate::journal::exists(common, &req.run);
+        let has_journal = !matches!(crate::journal::exists_checked(common, &req.run), Ok(false));
         let has_scope_or_err = if let Some(ref sr) = req.scope_root {
             match open_root_for_scope_checked(state.as_deref(), Some(sr)) {
                 Ok(Some(r)) => match r.open_start_scope_with_prefix(req_id, legacy) {
@@ -2436,24 +2548,31 @@ pub(crate) fn sweep_tombstoned_requests_until(
     let total = tombstoned_targets.len();
     for (idx, req) in tombstoned_targets.into_iter().enumerate() {
         let now = Instant::now();
-        if now >= sweep_deadline {
+        if now >= work_deadline {
             need_guard = true;
             break;
         }
         let remaining_items = (total - idx).max(1) as u32;
-        let slice = sweep_deadline
+        let slice = work_deadline
             .saturating_duration_since(now)
             .checked_div(remaining_items)
-            .unwrap_or_default()
-            .max(Duration::from_millis(200));
-        let item_deadline = sweep_deadline.min(now + slice);
-        let pending =
-            cleanup_tombstoned_request(leader, common, req, item_deadline, HolderKillPolicy::Never);
+            .unwrap_or_default();
+        let item_deadline = work_deadline.min(now + slice);
+        let lock_policy = if only_run.is_some() {
+            if req.scope_root.is_some() {
+                HolderKillPolicy::AfterWaitOrAge(Duration::from_secs(5))
+            } else {
+                HolderKillPolicy::IfStoppedOrAge(Duration::from_secs(5))
+            }
+        } else {
+            HolderKillPolicy::Never
+        };
+        let pending = cleanup_tombstoned_request(leader, common, req, item_deadline, lock_policy);
         if !pending.is_empty() {
             need_guard = true;
         }
     }
-    if need_guard {
+    if need_guard && Instant::now() < sweep_deadline {
         let _ = ensure_request_guard(leader, common, sweep_deadline);
     }
 }
@@ -2646,18 +2765,87 @@ pub fn lock_file_flock_holders_checked(_file: &File) -> io::Result<Vec<u32>> {
     Ok(Vec::new())
 }
 
+#[cfg(target_os = "linux")]
+fn is_proc_gone(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(c)
+            if c == rustix::io::Errno::NOENT.raw_os_error()
+                || c == rustix::io::Errno::SRCH.raw_os_error()
+    )
+}
+
+/// Checked version of `pid_outside_scope`: returns `Err` on `/proc/<pid>/cgroup` read failure
+/// instead of silently treating transient I/O errors as inside-scope (#189 B4).
+#[cfg(target_os = "linux")]
+pub fn pid_outside_scope_checked(pid: u32) -> io::Result<bool> {
+    let cg = fs::read_to_string(format!("/proc/{pid}/cgroup"))?;
+    for line in cg.lines() {
+        if let Some(path) = line.strip_prefix("0::") {
+            return Ok(!cgroup_path_has_scope_segment(path.trim()));
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PidLiveness {
+    Alive { start_time: u64 },
+    Stopped { start_time: u64 },
+    Dead,
+    Gone,
+    Indeterminate,
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_pid_liveness(pid: u32) -> PidLiveness {
+    if pid == 0 {
+        return PidLiveness::Gone;
+    }
+    let stat = match fs::read_to_string(format!("/proc/{pid}/stat")) {
+        Ok(s) => s,
+        Err(e) if is_proc_gone(&e) => return PidLiveness::Gone,
+        Err(_) => return PidLiveness::Indeterminate,
+    };
+    let Some(close) = stat.rfind(')') else {
+        return PidLiveness::Indeterminate;
+    };
+    let after = stat[close + 1..].trim_start();
+    let state = after.as_bytes().first().copied();
+    if matches!(state, Some(b'Z' | b'X' | b'x')) {
+        return PidLiveness::Dead;
+    }
+    // Field 22 in `/proc/<pid>/stat` is `starttime`; after `)` (field 2), index 19 (0-based) is field 22.
+    let start_time = after
+        .split_whitespace()
+        .nth(19)
+        .and_then(|t| t.parse::<u64>().ok())
+        .filter(|&st| st > 0);
+    let Some(st) = start_time else {
+        return PidLiveness::Indeterminate;
+    };
+    if matches!(state, Some(b'T' | b't')) {
+        PidLiveness::Stopped { start_time: st }
+    } else if state.is_some() {
+        PidLiveness::Alive { start_time: st }
+    } else {
+        PidLiveness::Indeterminate
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn cmdline_is_internal_run_guard(pid: u32) -> io::Result<bool> {
+    let bytes = fs::read(format!("/proc/{pid}/cmdline"))?;
+    Ok(bytes
+        .split(|&b| b == 0)
+        .any(|arg| arg == b"--internal-run-guard"))
+}
+
 /// True when `pid`'s cgroup path is NOT inside a `run-*`, `role-*`, or `start-*` scope (#158 M7).
 #[cfg(target_os = "linux")]
 pub fn pid_outside_scope(pid: u32) -> bool {
-    let Ok(cg) = fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
-        return false;
-    };
-    for line in cg.lines() {
-        if let Some(path) = line.strip_prefix("0::") {
-            return !cgroup_path_has_scope_segment(path.trim());
-        }
-    }
-    true
+    pid_outside_scope_checked(pid).unwrap_or(false)
 }
 
 /// Non-Linux fallback for [`pid_outside_scope`].
@@ -2682,22 +2870,12 @@ pub fn pid_is_alive_not_stopped(pid: u32, start_time: Option<u64>, boot_id: Opti
             return false;
         }
     }
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    let Some(close) = stat.rfind(')') else {
-        return false;
-    };
-    let state = stat[close + 1..].trim_start().as_bytes().first().copied();
-    if matches!(state, None | Some(b'T' | b't' | b'Z' | b'X' | b'x')) {
-        return false;
+    match inspect_pid_liveness(pid) {
+        PidLiveness::Alive { start_time: actual } => {
+            start_time.is_none_or(|expected| expected > 0 && actual == expected)
+        }
+        _ => false,
     }
-    if let Some(expected_st) = start_time
-        && (expected_st == 0 || af_sandbox::supervise::start_time_of(pid) != Some(expected_st))
-    {
-        return false;
-    }
-    true
 }
 
 /// Non-Linux fallback for [`pid_is_alive_not_stopped`].
@@ -2886,78 +3064,142 @@ pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
     let Some(&holder_pid) = holders.first() else {
         return GuardLockState::Vacant;
     };
-    let holder_st = af_sandbox::supervise::start_time_of(holder_pid);
-    if crate::seams::disabled("guard_validity") {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let holder_st = af_sandbox::supervise::start_time_of(holder_pid);
         return GuardLockState::Valid {
             pid: holder_pid,
             start_time: holder_st.unwrap_or(0),
         };
     }
-    let meta = openat(
-        &dir_fd,
-        "guard.pid",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()
-    .and_then(|pfd| {
-        let st = rustix::fs::fstat(&pfd).ok()?;
-        if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
-            return None;
-        }
-        let mut buf = Vec::new();
-        use std::io::Read as _;
-        File::from(pfd)
-            .take(MAX_OWNER_BYTES + 1)
-            .read_to_end(&mut buf)
-            .ok()?;
-        if buf.len() as u64 > MAX_OWNER_BYTES {
-            return None;
-        }
-        serde_json::from_slice::<RunGuardPidMeta>(&buf).ok()
-    });
-    if let Some(m) = meta
-        && m.start_time > 0
-        && !m.boot_id.is_empty()
-        && holders.contains(&m.pid)
-        && pid_outside_scope(m.pid)
-        && pid_is_alive_not_stopped(m.pid, Some(m.start_time), Some(&m.boot_id))
+    #[cfg(target_os = "linux")]
     {
-        #[cfg(target_os = "linux")]
+        if crate::seams::disabled("guard_validity") {
+            let holder_st = af_sandbox::supervise::start_time_of(holder_pid);
+            return GuardLockState::Valid {
+                pid: holder_pid,
+                start_time: holder_st.unwrap_or(0),
+            };
+        }
+        let liveness = inspect_pid_liveness(holder_pid);
+        let (holder_stopped, holder_st) = match liveness {
+            PidLiveness::Alive { start_time } => (false, start_time),
+            PidLiveness::Stopped { start_time } => (true, start_time),
+            PidLiveness::Dead | PidLiveness::Gone => {
+                if lock_file_flock_holders_checked(&file).is_ok_and(|h| h.is_empty()) {
+                    return GuardLockState::Vacant;
+                }
+                return GuardLockState::Indeterminate;
+            }
+            PidLiveness::Indeterminate => return GuardLockState::Indeterminate,
+        };
+        let outside = match pid_outside_scope_checked(holder_pid) {
+            Ok(v) => v,
+            Err(e) if is_proc_gone(&e) => {
+                if lock_file_flock_holders_checked(&file).is_ok_and(|h| h.is_empty()) {
+                    return GuardLockState::Vacant;
+                }
+                return GuardLockState::Indeterminate;
+            }
+            Err(_) => return GuardLockState::Indeterminate,
+        };
+
+        let meta = openat(
+            &dir_fd,
+            "guard.pid",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .ok()
+        .and_then(|pfd| {
+            let st = rustix::fs::fstat(&pfd).ok()?;
+            if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+                return None;
+            }
+            let mut buf = Vec::new();
+            use std::io::Read as _;
+            File::from(pfd)
+                .take(MAX_OWNER_BYTES + 1)
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.len() as u64 > MAX_OWNER_BYTES {
+                return None;
+            }
+            serde_json::from_slice::<RunGuardPidMeta>(&buf).ok()
+        });
+
+        if holder_stopped || !outside {
+            return GuardLockState::Invalid {
+                pid: holder_pid,
+                start_time: Some(holder_st),
+            };
+        }
+
+        if let Some(m) = meta
+            && m.pid == holder_pid
+            && m.start_time > 0
+            && !m.boot_id.is_empty()
         {
+            let cur_boot = current_boot_id();
+            if cur_boot.is_empty() {
+                return GuardLockState::Indeterminate;
+            }
+            if m.boot_id != cur_boot || m.start_time != holder_st {
+                return GuardLockState::Invalid {
+                    pid: holder_pid,
+                    start_time: Some(holder_st),
+                };
+            }
             let now = boottime_ns();
             let age = now.saturating_sub(m.since_boottime_ns);
             if m.since_boottime_ns > 0 && age >= GUARD_MAX_AGE_NS {
                 return GuardLockState::Invalid {
-                    pid: m.pid,
-                    start_time: Some(m.start_time),
+                    pid: holder_pid,
+                    start_time: Some(holder_st),
                 };
             }
-        }
-        return GuardLockState::Valid {
-            pid: m.pid,
-            start_time: m.start_time,
-        };
-    }
-    #[cfg(target_os = "linux")]
-    if pid_outside_scope(holder_pid)
-        && pid_is_alive_not_stopped(holder_pid, holder_st, None)
-        && let Some(st_ticks) = holder_st
-    {
-        let now_ticks = boottime_ns() / 10_000_000;
-        if now_ticks.saturating_sub(st_ticks) < 200 {
-            return GuardLockState::Starting {
-                pid: holder_pid,
-                start_time: holder_st,
+            return GuardLockState::Valid {
+                pid: m.pid,
+                start_time: m.start_time,
             };
         }
-    }
-    match holder_st {
-        Some(st) if st > 0 => GuardLockState::Invalid {
+
+        // No valid matching `guard.pid`: avoid misclassifying brief non-guard `try_lock` holders
+        // (e.g. `cleanup_stale_files_in_run_dir` or concurrent cleanup) as invalid guards (#190 m12).
+        let is_guard_proc = match cmdline_is_internal_run_guard(holder_pid) {
+            Ok(v) => v,
+            Err(e) if is_proc_gone(&e) => {
+                if lock_file_flock_holders_checked(&file).is_ok_and(|h| h.is_empty()) {
+                    return GuardLockState::Vacant;
+                }
+                return GuardLockState::Indeterminate;
+            }
+            Err(_) => return GuardLockState::Indeterminate,
+        };
+        let now_ticks = boottime_ns() / 10_000_000;
+        let age_ticks = now_ticks.saturating_sub(holder_st);
+        if !is_guard_proc {
+            if age_ticks < 1000 {
+                return GuardLockState::Starting {
+                    pid: holder_pid,
+                    start_time: Some(holder_st),
+                };
+            }
+            return GuardLockState::Invalid {
+                pid: holder_pid,
+                start_time: Some(holder_st),
+            };
+        }
+        if age_ticks < 200 {
+            return GuardLockState::Starting {
+                pid: holder_pid,
+                start_time: Some(holder_st),
+            };
+        }
+        GuardLockState::Invalid {
             pid: holder_pid,
-            start_time: Some(st),
-        },
-        _ => GuardLockState::Indeterminate,
+            start_time: Some(holder_st),
+        }
     }
 }
 
@@ -3033,9 +3275,42 @@ pub(crate) fn run_systemctl_bounded(args: &[&str], timeout: Duration) -> Option<
     }
 }
 
+/// Inspect whether `target_run` has any cancelled (tombstoned) start request in `control.jsonl`,
+/// returning `Ok(None)` if not tombstoned, `Ok(Some(pending_items))` if tombstoned (empty if
+/// already cleaned up), or `Err` on unreadable/corrupt `control.jsonl` (#189 #18).
+pub fn run_tombstone_status(common: &Path, target_run: &str) -> Result<Option<Vec<Value>>, String> {
+    let ctl_state = match read(common) {
+        Ok(Some(st)) => st,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(format!("{e}")),
+    };
+    let has_tombstone = ctl_state.cancelled_by_id.keys().any(|id| {
+        ctl_state
+            .requests_by_id
+            .get(id)
+            .is_some_and(|req| req.run == target_run)
+    });
+    if !has_tombstone {
+        return Ok(None);
+    }
+    let all_pending = pending_request_cleanups(common).map_err(|e| format!("{e}"))?;
+    let mine = all_pending
+        .into_iter()
+        .filter(|item| item.get("run").and_then(Value::as_str) == Some(target_run))
+        .collect();
+    Ok(Some(mine))
+}
+
 /// True if `systemd --user` is reachable in either `running` or `degraded` state
-/// (fixed system `systemctl`, bounded 1s timeout; CONTRACTS.md §3.10, §6.6, #158 M6, #168 m11).
+/// (fixed system `systemctl`, bounded by `deadline.min(now + 1s)`; CONTRACTS.md §3.10, §6.6).
 pub fn systemd_user_timer_available() -> bool {
+    systemd_user_timer_available_until(Instant::now() + Duration::from_secs(1))
+}
+
+pub fn systemd_user_timer_available_until(deadline: Instant) -> bool {
+    if Instant::now() >= deadline {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         let Some(bin) = fixed_systemctl_path() else {
@@ -3052,7 +3327,7 @@ pub fn systemd_user_timer_available() -> bool {
         else {
             return false;
         };
-        let dl = Instant::now() + Duration::from_secs(1);
+        let dl = deadline.min(Instant::now() + Duration::from_secs(1));
         loop {
             match child.try_wait() {
                 Ok(Some(_)) => {
@@ -3081,6 +3356,7 @@ pub fn systemd_user_timer_available() -> bool {
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = deadline;
         false
     }
 }
@@ -3094,22 +3370,17 @@ pub(crate) enum TimerUnitState {
     Indeterminate,
 }
 
-/// Inspect `<run_dir>/timer.unit` via fixed `systemctl --user is-active` within `max_wait`.
-/// Distinguishes `Active` (exit 0), `Inactive` (exit 3/4), and `Indeterminate` (spawn error /
-/// timeout / other exit) so stale-file cleanup NEVER removes `timer.unit` on timeout (#179 M11).
-pub(crate) fn timer_unit_state_bounded(run_dir: &Path, max_wait: Duration) -> TimerUnitState {
+/// Inspect `timer.unit` inside an already-pinned `dir_fd` via fixed `systemctl --user is-active` (#189 #13).
+pub(crate) fn timer_unit_state_bounded_in_dirfd(
+    dir_fd: &OwnedFd,
+    expected_run: Option<&str>,
+    max_wait: Duration,
+) -> TimerUnitState {
     #[cfg(target_os = "linux")]
     {
-        use rustix::fs::{Mode, OFlags, open, openat};
-        let Ok(dir_fd) = open(
-            run_dir,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) else {
-            return TimerUnitState::Indeterminate;
-        };
+        use rustix::fs::{Mode, OFlags, openat};
         let fd = match openat(
-            &dir_fd,
+            dir_fd,
             "timer.unit",
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
@@ -3136,9 +3407,9 @@ pub(crate) fn timer_unit_state_bounded(run_dir: &Path, max_wait: Duration) -> Ti
         if unit.is_empty() || unit.starts_with('-') || unit.bytes().any(|b| b == 10 || b == 0) {
             return TimerUnitState::Inactive;
         }
-        if let Some(expected_run) = run_dir.file_name().and_then(|n| n.to_str()) {
+        if let Some(exp) = expected_run {
             let base = unit.strip_suffix(".timer").unwrap_or(unit);
-            if base != format!("afdesk-reconcile-{expected_run}") {
+            if base != format!("afdesk-reconcile-{exp}") {
                 return TimerUnitState::Inactive;
             }
         }
@@ -3148,11 +3419,36 @@ pub(crate) fn timer_unit_state_bounded(run_dir: &Path, max_wait: Duration) -> Ti
             format!("{unit}.timer")
         };
         let cap = max_wait.min(Duration::from_millis(500));
+        if cap.is_zero() {
+            return TimerUnitState::Indeterminate;
+        }
         match run_systemctl_bounded(&["--user", "is-active", "--quiet", &timer_name], cap) {
             Some(0) => TimerUnitState::Active,
             Some(3) | Some(4) => TimerUnitState::Inactive,
             _ => TimerUnitState::Indeterminate,
         }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dir_fd, expected_run, max_wait);
+        TimerUnitState::Absent
+    }
+}
+
+/// Inspect `<run_dir>/timer.unit` via fixed `systemctl --user is-active` within `max_wait`.
+pub(crate) fn timer_unit_state_bounded(run_dir: &Path, max_wait: Duration) -> TimerUnitState {
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{Mode, OFlags, open};
+        let Ok(dir_fd) = open(
+            run_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
+            return TimerUnitState::Indeterminate;
+        };
+        let expected = run_dir.file_name().and_then(|n| n.to_str());
+        timer_unit_state_bounded_in_dirfd(&dir_fd, expected, max_wait)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -3190,9 +3486,74 @@ pub(crate) const REARM_CAP: u64 = 20;
 /// Per-run serialized (flock) & dirfd-atomic re-arm counter (cap = 20, CONTRACTS.md §6.6).
 /// Fail-closed: if `reconcile.rearm` exists and is corrupt/unreadable or atomic write fails,
 /// returns `Err(...)` so callers do NOT re-arm indefinitely (#179 M15).
-pub(crate) fn bump_rearm_counter(common: &Path, target_run: &str, reset: bool) -> io::Result<u64> {
-    use rustix::fs::{AtFlags, Mode, OFlags, open, openat, unlinkat};
+pub(crate) fn read_rearm_counter_in_dirfd(dir_fd: &OwnedFd) -> io::Result<u64> {
+    use rustix::fs::{Mode, OFlags, openat};
     use std::io::Read as _;
+    match openat(
+        dir_fd,
+        "reconcile.rearm",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => {
+            let st = rustix::fs::fstat(&fd)?;
+            if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
+                return Err(io::Error::other("reconcile.rearm is not a regular file"));
+            }
+            let mut buf = Vec::new();
+            File::from(fd).take(65).read_to_end(&mut buf)?;
+            if buf.len() > 64 {
+                return Err(io::Error::other("reconcile.rearm oversized"));
+            }
+            let text = std::str::from_utf8(&buf)
+                .map_err(|_| io::Error::other("reconcile.rearm invalid utf-8"))?;
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(io::Error::other("reconcile.rearm empty"));
+            }
+            trimmed
+                .parse::<u64>()
+                .map_err(|_| io::Error::other("reconcile.rearm invalid integer"))
+        }
+        Err(rustix::io::Errno::NOENT) => Ok(0),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Increment (or reset) `reconcile.rearm` while caller ALREADY holds `reconcile.rearm.lock` on `dir_fd`.
+pub(crate) fn bump_rearm_counter_under_lock_in_dirfd(
+    dir_fd: &OwnedFd,
+    reset: bool,
+) -> io::Result<u64> {
+    use rustix::fs::{AtFlags, unlinkat};
+    if reset {
+        match unlinkat(dir_fd, "reconcile.rearm", AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => return Ok(0),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let next = read_rearm_counter_in_dirfd(dir_fd)?.saturating_add(1);
+    write_file_in_dirfd_atomic(dir_fd, "reconcile.rearm", format!("{next}\n").as_bytes())?;
+    Ok(next)
+}
+
+#[cfg(test)]
+pub(crate) fn bump_rearm_counter(common: &Path, target_run: &str, reset: bool) -> io::Result<u64> {
+    bump_rearm_counter_until(
+        common,
+        target_run,
+        reset,
+        Instant::now() + Duration::from_secs(1),
+    )
+}
+
+pub(crate) fn bump_rearm_counter_until(
+    common: &Path,
+    target_run: &str,
+    reset: bool,
+    deadline: Instant,
+) -> io::Result<u64> {
+    use rustix::fs::{AtFlags, Mode, OFlags, open, openat};
     let af_fd = open(
         common.join("agent-flow"),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -3212,15 +3573,17 @@ pub(crate) fn bump_rearm_counter(common: &Path, target_run: &str, reset: bool) -
     )?;
     if reset
         && matches!(
-            rustix::fs::statat(
-                &dir_fd,
-                "reconcile.rearm",
-                rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
-            ),
+            rustix::fs::statat(&dir_fd, "reconcile.rearm", AtFlags::SYMLINK_NOFOLLOW,),
             Err(rustix::io::Errno::NOENT)
         )
     {
         return Ok(0);
+    }
+    if Instant::now() >= deadline {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "reconcile.rearm.lock deadline expired",
+        ));
     }
     let lock_fd = openat(
         &dir_fd,
@@ -3229,7 +3592,7 @@ pub(crate) fn bump_rearm_counter(common: &Path, target_run: &str, reset: bool) -
         Mode::from_raw_mode(0o600),
     )?;
     let lock_file = File::from(lock_fd);
-    let dl = Instant::now() + Duration::from_secs(1);
+    let dl = deadline.min(Instant::now() + Duration::from_secs(1));
     loop {
         match lock_file.try_lock() {
             Ok(()) => break,
@@ -3244,40 +3607,9 @@ pub(crate) fn bump_rearm_counter(common: &Path, target_run: &str, reset: bool) -
             }
         }
     }
-    if reset {
-        match unlinkat(&dir_fd, "reconcile.rearm", AtFlags::empty()) {
-            Ok(()) | Err(rustix::io::Errno::NOENT) => return Ok(0),
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let cur = match openat(
-        &dir_fd,
-        "reconcile.rearm",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) {
-        Ok(fd) => {
-            let st = rustix::fs::fstat(&fd)?;
-            if !rustix::fs::FileType::from_raw_mode(st.st_mode).is_file() {
-                return Err(io::Error::other("reconcile.rearm is not a regular file"));
-            }
-            let mut buf = Vec::new();
-            File::from(fd).take(65).read_to_end(&mut buf)?;
-            if buf.len() > 64 {
-                return Err(io::Error::other("reconcile.rearm oversized"));
-            }
-            let text = std::str::from_utf8(&buf)
-                .map_err(|_| io::Error::other("reconcile.rearm invalid utf-8"))?;
-            text.trim()
-                .parse::<u64>()
-                .map_err(|_| io::Error::other("reconcile.rearm invalid integer"))?
-        }
-        Err(rustix::io::Errno::NOENT) => 0,
-        Err(e) => return Err(e.into()),
-    };
-    let next = cur.saturating_add(1);
-    write_file_in_dirfd_atomic(&dir_fd, "reconcile.rearm", format!("{next}\n").as_bytes())?;
-    Ok(next)
+    let res = bump_rearm_counter_under_lock_in_dirfd(&dir_fd, reset);
+    let _ = lock_file;
+    res
 }
 
 #[cfg(test)]

@@ -59,13 +59,28 @@ fn canonical(path: &Path) -> PathBuf {
 
 /// Every run known from claims or ledgers.
 pub fn all(leader: &Path, common: &Path) -> Vec<RunView> {
+    all_inner(leader, common, false)
+}
+
+/// Strictly read-only variant of [`all`] that never writes `AF_TEST_FAULT_LOG` (#189 #19).
+pub fn all_quiet(leader: &Path, common: &Path) -> Vec<RunView> {
+    all_inner(leader, common, true)
+}
+
+fn all_inner(leader: &Path, common: &Path, quiet: bool) -> Vec<RunView> {
     let runtime = common.join("agent-flow");
     let states = af_install::active::runs(leader, &runtime).unwrap_or_default();
     states
         .into_iter()
         .map(|state| {
             let read = RunDir::open(common, &state.run)
-                .and_then(|d| d.read_ledger())
+                .and_then(|d| {
+                    if quiet {
+                        d.read_ledger_quiet()
+                    } else {
+                        d.read_ledger()
+                    }
+                })
                 .ok()
                 .map(|bytes| af_core::read(&bytes, &state.run));
             // The checkout ↔ run projection reads the valid prefix even of a

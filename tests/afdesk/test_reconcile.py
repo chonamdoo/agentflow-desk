@@ -8,8 +8,10 @@ and zero skip/xfail.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -58,7 +60,9 @@ def _proc_start_time(pid: int) -> int | None:
 
 
 def _safe_kill_pid(pid: int, expected_start_time: int | None, sig: int = signal.SIGKILL) -> None:
-    if expected_start_time is not None and _proc_start_time(pid) != expected_start_time:
+    if not isinstance(expected_start_time, int) or expected_start_time <= 0:
+        return
+    if _proc_start_time(pid) != expected_start_time:
         return
     try:
         os.kill(pid, sig)
@@ -708,7 +712,8 @@ def test_no_rmdir_before_promotion(tmp_path: Path) -> None:
         assert ab.returncode != 0
 
         # Reconcile with lock_evidence disabled (cannot kill holder) -> exit 4, lock_holder pending,
-        # scope dir remains, cgroup.freeze == 1, members == 0!
+        # bounded by `--timeout 2`, scope dir remains, cgroup.freeze == 1, members == 0!
+        t0 = time.monotonic()
         rec = harness.run_af_env(
             ["reconcile", "--run", started.run_id, "--timeout", "2"],
             cwd=ctx.path,
@@ -717,7 +722,9 @@ def test_no_rmdir_before_promotion(tmp_path: Path) -> None:
             state_root=ctx.state_root,
             env=_merged_test_env({"AF_TEST_DISABLE": "lock_evidence,guard,timer,sweep"}),
         )
+        elapsed = time.monotonic() - t0
         assert rec.returncode == 4, rec.stdout + rec.stderr
+        assert elapsed < 4.5, f"--timeout 2 took too long: {elapsed:.2f}s"
         body = json.loads(rec.stdout)
         assert body["converged"] is False
         assert any(p.get("what") == "lock_holder" for p in body["pending"]), body
@@ -1510,11 +1517,9 @@ def test_recovery_is_reported(tmp_path: Path) -> None:
         # Kill guard and supervisor (while abort remains stopped holding run.lock).
         guard_pid_file = ctx.common / "agent-flow" / "runs" / started.run_id / "guard.pid"
         if guard_pid_file.is_file():
-            gpid = int(json.loads(guard_pid_file.read_text())["pid"])
-            try:
-                os.kill(gpid, signal.SIGKILL)
-            except OSError:
-                pass
+            gmeta = json.loads(guard_pid_file.read_text(encoding="utf-8"))
+            assert isinstance(gmeta.get("start_time"), int) and gmeta["start_time"] > 0, gmeta
+            _safe_kill_pid(int(gmeta["pid"]), gmeta["start_time"], signal.SIGKILL)
         os.kill(wproc.pid, signal.SIGKILL)
         wproc.wait(timeout=10)
         harness.wait_until(
@@ -1697,6 +1702,12 @@ def test_stale_files_removed(tmp_path: Path) -> None:
         os.kill(holder.pid, signal.SIGKILL)
         holder.wait(timeout=5)
         assert (run_dir / "ledger.lock.owner").is_file(), "SIGKILL should leave dead ledger.lock.owner"
+        # Also leave a non-`ledger.lock.owner` stale `.owner` (`test.lock.owner`) so cleanup cannot
+        # succeed merely via normal `RunLock` re-acquire/drop (#189 #20).
+        (run_dir / "test.lock.owner").write_text(
+            json.dumps({"pid": 999999, "start_time": 1, "boot_id": "dead-boot"}),
+            encoding="utf-8",
+        )
 
         # 2. Leave dead `abort.intent.<pid>.<start>.tmp` via abort.intent_linked:kill.
         ab_dead = harness.run_af_env(
@@ -1751,6 +1762,7 @@ def test_stale_files_removed(tmp_path: Path) -> None:
         body = json.loads(rec.stdout)
         assert "stale_files" in body["done"], body
         assert not (run_dir / "ledger.lock.owner").exists()
+        assert not (run_dir / "test.lock.owner").exists()
         assert not dead_tmps[0].exists()
 
         rec_b = harness.run_af_env(
@@ -1998,6 +2010,81 @@ def test_stopped_guard_is_replaced(tmp_path: Path) -> None:
             [stopped_guard_pid],
             timeout_s=30.0,
         )
+
+        # Part 2 (#189 #20): ensure ONE `af continue` spawns a NEW replacement guard (`guard.started`
+        # != stopped guard PID) when a stopped invalid guard sits on `guard.lock` while a paused
+        # `continue` holds `run.lock`.
+        run_c = harness.start_run(ctx, binary=seam_bin)
+        fl_hold = tmp_path / "stopped_guard" / "hold.log"
+        fl_g1 = tmp_path / "stopped_guard" / "g1.log"
+        fl_rep = tmp_path / "stopped_guard" / "rep.log"
+        holder = None
+        try:
+            holder = harness.popen_af_env(
+                ["continue", "--run", run_c.run_id],
+                cwd=ctx.path,
+                binary=seam_bin,
+                home=ctx.home,
+                state_root=ctx.state_root,
+                env=_merged_test_env(
+                    {
+                        "AF_TEST_FAULT": "continue.locked:hang",
+                        "AF_TEST_FAULT_LOG": str(fl_hold),
+                    }
+                ),
+            )
+            harness.wait_fault(fl_hold, "continue.locked", timeout=15.0)
+            _wait_stopped(holder.pid)
+
+            ab_c = harness.run_af_env(
+                ["abort", "--run", run_c.run_id],
+                cwd=ctx.path,
+                binary=seam_bin,
+                home=ctx.home,
+                state_root=ctx.state_root,
+                env=_merged_test_env(
+                    {
+                        "AF_TEST_FAULT": "abort.intent_written:kill,guard.started:hang",
+                        "AF_TEST_FAULT_LOG": str(fl_g1),
+                        "AF_TEST_DISABLE": "sup_watch,timer,sweep",
+                        "AF_TEST_LOCK_DEADLINE_S": "1",
+                    }
+                ),
+            )
+            assert ab_c.returncode != 0
+            g1_hit = harness.wait_fault(fl_g1, "guard.started", timeout=15.0)
+            _wait_stopped(g1_hit.pid)
+
+            cont_rep = harness.run_af_env(
+                ["continue", "--run", run_b.run_id],
+                cwd=ctx.path,
+                binary=seam_bin,
+                home=ctx.home,
+                state_root=ctx.state_root,
+                env=_merged_test_env(
+                    {
+                        "AF_TEST_FAULT_LOG": str(fl_rep),
+                        "AF_TEST_DISABLE": "sup_watch,timer",
+                    }
+                ),
+            )
+            assert cont_rep.returncode in (0, 2), cont_rep.stdout + cont_rep.stderr
+            rep_hit = harness.wait_fault(fl_rep, "guard.started", timeout=15.0)
+            assert rep_hit.pid != g1_hit.pid, (
+                f"expected replacement guard PID != {g1_hit.pid}, got {rep_hit.pid}"
+            )
+            _wait_p1_to_p3(
+                seam_bin,
+                ctx,
+                sroot,
+                run_c.run_id,
+                Path(run_c.ws_path),
+                [g1_hit.pid, holder.pid],
+                timeout_s=30.0,
+            )
+        finally:
+            _kill_proc(holder)
+            _stop_timer_unit(run_c.run_id)
     finally:
         harness.run_af_env(
             ["abort", "--run", run_b.run_id],
@@ -2081,10 +2168,12 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
         )
         return ctx, sroot, s2
 
-    # Part A (normal): paused outside `af continue` at `control.checked:hang` (holding run.lock, before join)
-    # is killed as lock holder by `af abort`, converging to P1a–P3 within 30s!
+    # Part A (normal): paused outside `af continue` at `control.checked:hang` (holding run.lock, before join);
+    # `abort` killed after `abort.intent_written` -> guard/reconcile evicts cont_a under `run.lock`, logs
+    # `reconcile.emptied`, and converges to P1a–P3 within 30s!
     ctx_a, sroot_a, run_a = _setup_verify_ready("empty_under_lock_a")
     fl_a = tmp_path / "empty_under_lock_a" / "fault.log"
+    fl_a2 = tmp_path / "empty_under_lock_a" / "reconcile_fault.log"
     cont_a: subprocess.Popen[str] | None = None
     try:
         cont_a = harness.popen_af_env(
@@ -2100,27 +2189,59 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
         harness.wait_fault(fl_a, "control.checked", timeout=15.0)
         _wait_stopped(cont_a.pid)
 
+        t0 = time.monotonic()
         ab_a = harness.run_af_env(
             ["abort", "--run", run_a.run_id],
             cwd=ctx_a.path,
             binary=seam_bin,
             home=ctx_a.home,
             state_root=ctx_a.state_root,
+            env=_merged_test_env(
+                {
+                    "AF_TEST_FAULT": "abort.intent_written:kill",
+                    "AF_TEST_FAULT_LOG": str(fl_a2),
+                    "AF_TEST_DISABLE": "sup_watch,timer,sweep",
+                }
+            ),
         )
-        assert ab_a.returncode == 0, ab_a.stdout + ab_a.stderr
+        assert ab_a.returncode != 0
+        _wait_p1_to_p3(
+            seam_bin,
+            ctx_a,
+            sroot_a,
+            run_a.run_id,
+            Path(run_a.ws_path),
+            [cont_a.pid],
+            timeout_s=30.0,
+        )
+        elapsed_a = time.monotonic() - t0
+        assert elapsed_a <= 30.0, f"Part A exceeded 30s: {elapsed_a:.2f}s"
+        harness.wait_fault(fl_a2, "reconcile.emptied", timeout=5.0)
         cont_a.wait(timeout=10)
-        _assert_p1_to_p3(seam_bin, ctx_a, sroot_a, run_a.run_id, Path(run_a.ws_path), [cont_a.pid])
     finally:
         _kill_proc(cont_a)
         _stop_timer_unit(run_a.run_id)
         harness.cleanup_scope_root(sroot_a)
 
-    # Part B (D2F check): with `AF_TEST_DISABLE=empty_under_lock,lock_evidence`, abort treats
-    # lockless emptiness as sufficient, leaves cont_b alive, and releasing cont_b recreates verify dir!
+    # Part B (D2F / Model 8 #63): isolate ONLY `empty_under_lock,lock_evidence` (plus `guard,timer,sweep`
+    # for determinism, NEVER bypassing §5.2(1) post-join recheck or Drop handover!).
     ctx_b, sroot_b, run_b = _setup_verify_ready("empty_under_lock_b")
     fl_b = tmp_path / "empty_under_lock_b" / "fault.log"
     cont_b: subprocess.Popen[str] | None = None
     try:
+        # Ensure `<scope_root>/run-<run_b>` actually exists on disk before `cont_b` pauses at
+        # `control.checked:hang`, so `rec_b` (empty_under_lock disabled) must actively delete it
+        # and woken `cont_b` then recreates it!
+        prime = harness.run_af_env(
+            ["continue", "--run", run_b.run_id],
+            cwd=ctx_b.path,
+            binary=seam_bin,
+            home=ctx_b.home,
+            state_root=ctx_b.state_root,
+            env=_merged_test_env({"AF_TEST_FAULT": "verify.unlocked:fail"}),
+        )
+        assert prime.returncode != 0
+        assert (sroot_b / f"run-{run_b.run_id}").is_dir()
         cont_b = harness.popen_af_env(
             ["continue", "--run", run_b.run_id],
             cwd=ctx_b.path,
@@ -2131,15 +2252,14 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
                 {
                     "AF_TEST_FAULT": "control.checked:hang",
                     "AF_TEST_FAULT_LOG": str(fl_b),
-                    "AF_TEST_DISABLE": "empty_under_lock,lock_evidence",
                 }
             ),
         )
         harness.wait_fault(fl_b, "control.checked", timeout=15.0)
         _wait_stopped(cont_b.pid)
 
-        # First with ONLY lock_evidence disabled (empty_under_lock ENABLED): abort MUST NOT
-        # prematurely rmdir/converge while cont_b holds run.lock!
+        # First with ONLY `lock_evidence` disabled (`empty_under_lock` ENABLED): abort MUST fail
+        # lock timeout with exit 4 and keep `<scope_root>/run-<run>` intact!
         ab_safe = harness.run_af_env(
             ["abort", "--run", run_b.run_id],
             cwd=ctx_b.path,
@@ -2155,11 +2275,13 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
         )
         assert ab_safe.returncode == 4, ab_safe.stdout + ab_safe.stderr
         assert _pid_alive(cont_b.pid)
+        assert (sroot_b / f"run-{run_b.run_id}").is_dir()
 
-        # Now disable ONLY empty_under_lock,lock_evidence (NEVER control_leaf!): abort bypasses
-        # lock confirmation, prematurely returns 0, and resuming cont_b recreates the verify dir!
-        ab_b = harness.run_af_env(
-            ["abort", "--run", run_b.run_id],
+        # Now run `af reconcile` with `empty_under_lock,lock_evidence` disabled: lockless Step 1
+        # emptiness bypasses lock confirmation -> scope deleted while cont_b still holds `run.lock`
+        # AND `run.aborted` is NOT in ledger (P1a/P2/P3 all fail before SIGCONT)!
+        rec_b = harness.run_af_env(
+            ["reconcile", "--run", run_b.run_id],
             cwd=ctx_b.path,
             binary=seam_bin,
             home=ctx_b.home,
@@ -2171,16 +2293,36 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
                 }
             ),
         )
-        assert ab_b.returncode == 0, ab_b.stdout + ab_b.stderr
+        assert rec_b.returncode == 0, rec_b.stdout + rec_b.stderr
         assert _pid_alive(cont_b.pid)
+        lock_file = ctx_b.common / "agent-flow" / "runs" / run_b.run_id / "ledger.lock"
+        with lock_file.open("rb") as lf:
+            locked_by_cont = False
+            try:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+            except BlockingIOError:
+                locked_by_cont = True
+            assert locked_by_cont, "cont_b must still hold run.lock!"
         assert not (sroot_b / f"run-{run_b.run_id}").exists(), (
             "disabled empty_under_lock must have bypassed lock check and removed scope!"
         )
+        assert not any(
+            r["type"] == "run.aborted" for r in harness.ledger_records(ctx_b.common, run_b.run_id)
+        ), "run.aborted must NOT have been promoted!"
+
+        # After SIGCONT: cont_b joins & recreates `<scope_root>/run-<run>` (P1b fail!), then §5.2(1)
+        # post-join recheck refuses admission (exit 2, `run_not_live`) -> verify dir is NOT created (#63)!
         os.kill(cont_b.pid, signal.SIGCONT)
-        cont_b.wait(timeout=15)
+        out_b, err_b = cont_b.communicate(timeout=15)
+        assert cont_b.returncode == 2, out_b + err_b
+        assert "run_not_live" in (out_b + err_b), out_b + err_b
+        assert (sroot_b / f"run-{run_b.run_id}").exists(), (
+            "expected woken cont_b to recreate run-<run> scope dir before §5.2(1) post-join recheck (P1b)"
+        )
         verify_created = list((ctx_b.state_root / "verify").glob(f"*/{run_b.run_id}"))
-        assert verify_created, (
-            "expected disabled empty_under_lock to let woken control af recreate verify dir!"
+        assert not verify_created, (
+            f"expected §5.2(1) post-join recheck to block verify creation, got {verify_created}"
         )
     finally:
         _kill_proc(cont_b)
@@ -2235,7 +2377,8 @@ def test_timer_unit_name_uses_full_run_id(tmp_path: Path) -> None:
         else:
             assert not t1_file.exists() and not t2_file.exists()
 
-        # Also assert CLI validation: non-UUIDv7 -> exit 2; missing UUIDv7 -> converged=False, exit 4 (#179 M20, #180 m7).
+        # Also assert CLI validation: non-UUIDv7 -> exit 2; missing UUIDv7 -> converged=False, exit 4 (#179 M20, #180 m7);
+        # bare `af reconcile` defaults to `--all`; public & `--internal-rearm-timer` reject in-scope callers (#189 #18, B6).
         bad_run = harness.run_af_env(
             ["reconcile", "--run", "not-a-uuid"],
             cwd=ctx.path,
@@ -2254,6 +2397,155 @@ def test_timer_unit_name_uses_full_run_id(tmp_path: Path) -> None:
         assert missing_run.returncode == 4, missing_run.stdout + missing_run.stderr
         mbody = json.loads(missing_run.stdout)
         assert mbody["converged"] is False and mbody["desired"] == "unknown", mbody
+
+        # Public `af reconcile --all` / `--run` and `--internal-rearm-timer` inside worker scope -> exit 2!
+        run_live = harness.start_run(ctx, binary=seam_bin)
+        try:
+            in_scope_pub = harness.run_af_env(
+                [
+                    "scope", "exec", "--run", run_live.run_id, "--role", "worker", "--task", "t1", "--attempt", "1",
+                    "--", str(seam_bin), "reconcile", "--all",
+                ],
+                cwd=ctx.path,
+                binary=seam_bin,
+                home=ctx.home,
+                state_root=ctx.state_root,
+            )
+            assert in_scope_pub.returncode == 2, in_scope_pub.stdout + in_scope_pub.stderr
+            assert "in_scope" in (in_scope_pub.stdout + in_scope_pub.stderr)
+
+            in_scope_rearm = harness.run_af_env(
+                [
+                    "scope", "exec", "--run", run_live.run_id, "--role", "worker", "--task", "t1", "--attempt", "1",
+                    "--", str(seam_bin), "reconcile", "--internal-rearm-timer", "--run", run_1.run_id,
+                ],
+                cwd=ctx.path,
+                binary=seam_bin,
+                home=ctx.home,
+                state_root=ctx.state_root,
+            )
+            assert in_scope_rearm.returncode == 2, in_scope_rearm.stdout + in_scope_rearm.stderr
+            assert "in_scope" in (in_scope_rearm.stdout + in_scope_rearm.stderr)
+        finally:
+            harness.run_af_env(
+                ["abort", "--run", run_live.run_id],
+                cwd=ctx.path,
+                binary=seam_bin,
+                home=ctx.home,
+                state_root=ctx.state_root,
+            )
+            _stop_timer_unit(run_live.run_id)
+
+        if s19:
+            # Verify real service timer re-registration (`--internal-rearm-timer --already-detached` +
+            # `KillMode=process`) and the 20-rearm cap (#189 #12, #20, #190 M1)!
+            run_1_dir = ctx.common / "agent-flow" / "runs" / run_1.run_id
+            _stop_timer_unit(run_1.run_id)
+            srun = shutil.which("systemd-run")
+            assert srun is not None
+            arm_env = os.environ.copy()
+            if not arm_env.get("XDG_RUNTIME_DIR"):
+                uid = os.geteuid()
+                if Path(f"/run/user/{uid}").exists():
+                    arm_env["XDG_RUNTIME_DIR"] = f"/run/user/{uid}"
+            subprocess.run(["systemctl", "--user", "reset-failed", f"{u1}", f"afdesk-reconcile-{run_1.run_id}.service"], capture_output=True, env=arm_env, timeout=5)
+            reg = subprocess.run(
+                [
+                    srun,
+                    "--user",
+                    "--quiet",
+                    "--collect",
+                    "--property=KillMode=process",
+                    "--on-active=1",
+                    "--timer-property=AccuracySec=1s",
+                    "--unit",
+                    f"afdesk-reconcile-{run_1.run_id}",
+                    f"--working-directory={ctx.path}",
+                    f"--setenv=AGENT_FLOW_STATE_ROOT={ctx.state_root}",
+                    f"--setenv=HOME={ctx.home}",
+                    "--setenv=AF_TEST_FAULT=reconcile.read:fail",
+                    "--setenv=AF_TEST_DISABLE=guard,sup_watch,sweep",
+                    "--",
+                    str(seam_bin),
+                    "reconcile",
+                    "--run",
+                    run_1.run_id,
+                    "--rearm",
+                ],
+                capture_output=True,
+                text=True,
+                env=arm_env,
+                timeout=10,
+            )
+            assert reg.returncode == 0, reg.stdout + reg.stderr
+            harness.wait_until(
+                lambda: (
+                    (run_1_dir / "reconcile.rearm").is_file() and _is_timer_active(u1),
+                    f"waiting for real service rearm to re-register {u1}",
+                ),
+                timeout_s=15.0,
+                interval_s=0.1,
+            )
+            # Drive rearm counter up to 20, stop timer, and prove 21st `--rearm` AND direct
+            # `--internal-rearm-timer` both refuse to re-arm past 20!
+            for _ in range(25):
+                cur_cnt = int((run_1_dir / "reconcile.rearm").read_text(encoding="utf-8").strip())
+                if cur_cnt >= 20:
+                    break
+                r_step = harness.run_af_env(
+                    ["reconcile", "--run", run_1.run_id, "--rearm"],
+                    cwd=ctx.path,
+                    binary=seam_bin,
+                    home=ctx.home,
+                    state_root=ctx.state_root,
+                    env=_merged_test_env(
+                        {
+                            "AF_TEST_FAULT": "reconcile.read:fail",
+                            "AF_TEST_DISABLE": "guard,sup_watch,sweep",
+                        }
+                    ),
+                )
+                assert r_step.returncode == 4, r_step.stdout + r_step.stderr
+            assert int((run_1_dir / "reconcile.rearm").read_text(encoding="utf-8").strip()) == 20
+            _stop_timer_unit(run_1.run_id)
+            assert not _is_timer_active(u1)
+
+            r_21 = harness.run_af_env(
+                ["reconcile", "--run", run_1.run_id, "--rearm"],
+                cwd=ctx.path,
+                binary=seam_bin,
+                home=ctx.home,
+                state_root=ctx.state_root,
+                env=_merged_test_env(
+                    {
+                        "AF_TEST_FAULT": "reconcile.read:fail",
+                        "AF_TEST_DISABLE": "guard,sup_watch,sweep",
+                    }
+                ),
+            )
+            assert r_21.returncode == 4
+            assert not _is_timer_active(u1), "21st --rearm MUST NOT re-activate timer past REARM_CAP=20"
+
+            helper_22 = harness.run_af_env(
+                ["reconcile", "--internal-rearm-timer", "--run", run_1.run_id],
+                cwd=ctx.path,
+                binary=seam_bin,
+                home=ctx.home,
+                state_root=ctx.state_root,
+            )
+            assert helper_22.returncode != 0, helper_22.stdout + helper_22.stderr
+            assert not _is_timer_active(u1), "--internal-rearm-timer MUST NOT bypass REARM_CAP=20"
+
+        # Bare `af reconcile` defaults to `--all` (#189 #18).
+        bare = harness.run_af_env(
+            ["reconcile"],
+            cwd=ctx.path,
+            binary=seam_bin,
+            home=ctx.home,
+            state_root=ctx.state_root,
+        )
+        assert bare.returncode == 0, bare.stdout + bare.stderr
+        assert json.loads(bare.stdout)["desired"] == "all", bare.stdout
     finally:
         _stop_timer_unit(run_1.run_id)
         _stop_timer_unit(run_2.run_id)

@@ -368,14 +368,31 @@ impl RunDir {
     /// The ledger bytes; a missing ledger file reads as no bytes (which
     /// `af-core` reports as corruption, never as an empty run).
     pub fn read_ledger(&self) -> io::Result<Vec<u8>> {
+        self.read_ledger_inner(false)
+    }
+
+    /// Read-only variant of [`Self::read_ledger`] that NEVER logs to `AF_TEST_FAULT_LOG` (#189 #19).
+    pub fn read_ledger_quiet(&self) -> io::Result<Vec<u8>> {
+        self.read_ledger_inner(true)
+    }
+
+    fn read_ledger_inner(&self, quiet: bool) -> io::Result<Vec<u8>> {
         #[cfg(feature = "test-seams")]
         if std::env::var("AF_TEST_FAULT")
             .ok()
             .is_some_and(|v| v.contains("ledger.corrupt_on_read"))
-            && crate::seams::fault_fail("ledger.corrupt_on_read")
         {
-            return Ok(b"{corrupt\n".to_vec());
+            let triggered = if quiet {
+                crate::seams::fault_fail_quiet("ledger.corrupt_on_read")
+            } else {
+                crate::seams::fault_fail("ledger.corrupt_on_read")
+            };
+            if triggered {
+                return Ok(b"{corrupt\n".to_vec());
+            }
         }
+        #[cfg(not(feature = "test-seams"))]
+        let _ = quiet;
         let fd = match openat(
             &self.dir,
             LEDGER,
@@ -553,8 +570,7 @@ impl RunDir {
                     &file,
                     initial_holder,
                     deadline,
-                )
-                .unwrap_or(false);
+                )?;
             } else if matches!(initial_holder, Some((_, Some(st))) if st > 0) {
                 let lock_path = self
                     .common
@@ -567,8 +583,7 @@ impl RunDir {
                     &lock_path,
                     initial_holder,
                     deadline,
-                )
-                .unwrap_or(false);
+                )?;
             }
         }
         if !evicted {

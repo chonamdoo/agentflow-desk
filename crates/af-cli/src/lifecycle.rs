@@ -795,11 +795,13 @@ fn latest_bundle_state(records: &[Record]) -> BundleState {
 }
 
 /// The stale `index.lock` `--clear-stale-lock` removes: the entry dir fd,
-/// the ledger path, and the identity it was judged by.
+/// the pinned registration identity, the ledger path, and the file identity it was judged by.
 struct StaleLock {
     entry_dir: std::os::fd::OwnedFd,
     ws_dir: PathBuf,
     entry_path: PathBuf,
+    entry_dev: u64,
+    entry_ino: u64,
     rel: String,
     display: PathBuf,
     dev: u64,
@@ -809,16 +811,339 @@ struct StaleLock {
     age: u64,
 }
 
-fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (String, u8)> {
+fn verify_registered_entry_dirfd(
+    entry_fd: &std::os::fd::OwnedFd,
+    entry_path: &Path,
+    expected_entry_dev: u64,
+    expected_entry_ino: u64,
+    ws_path: &Path,
+    display: &Path,
+) -> Result<(), (String, u8)> {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let fst = rustix::fs::fstat(entry_fd)
+        .map_err(|e| (format!("{}: fstat failed: {e}", entry_path.display()), 1))?;
+    if !rustix::fs::FileType::from_raw_mode(fst.st_mode).is_dir()
+        || dev_id(fst.st_dev) != expected_entry_dev
+        || fst.st_ino != expected_entry_ino
+    {
+        return Err((
+            format!(
+                "{} registration directory identity mismatch — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    let gfd = rustix::fs::openat(
+        entry_fd,
+        "gitdir",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        (
+            format!(
+                "{} registration gitdir unreadable ({e}) — not removed",
+                display.display()
+            ),
+            2,
+        )
+    })?;
+    let gst = rustix::fs::fstat(&gfd).map_err(|e| {
+        (
+            format!("{}: gitdir fstat failed: {e}", display.display()),
+            1,
+        )
+    })?;
+    if !rustix::fs::FileType::from_raw_mode(gst.st_mode).is_file() {
+        return Err((
+            format!(
+                "{} gitdir is not a regular file — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    let mut buf = Vec::new();
+    std::fs::File::from(gfd)
+        .take(4097)
+        .read_to_end(&mut buf)
+        .map_err(|e| {
+            (
+                format!(
+                    "{} gitdir read failed: {e} — not removed",
+                    display.display()
+                ),
+                1,
+            )
+        })?;
+    if buf.len() > 4096 {
+        return Err((
+            format!(
+                "{} gitdir exceeds maximum length — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    let s = std::str::from_utf8(&buf).map_err(|_| {
+        (
+            format!(
+                "{} gitdir is not valid UTF-8 — not removed",
+                display.display()
+            ),
+            2,
+        )
+    })?;
+    let line_str = s.lines().next().unwrap_or("").trim_end_matches('\r').trim();
+    let gd_raw = Path::new(line_str);
+    let gd_abs = if gd_raw.is_absolute() {
+        gd_raw.to_path_buf()
+    } else {
+        entry_path.join(gd_raw)
+    };
+    if gd_abs.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        return Err((
+            format!(
+                "{} gitdir does not point to <worktree>/.git — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    let Some(reg_ws) = gd_abs.parent() else {
+        return Err((
+            format!(
+                "{} gitdir has no worktree parent — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    };
+    let ws_fd = rustix::fs::open(
+        ws_path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        (
+            format!(
+                "{} workspace open failed: {e} — not removed",
+                display.display()
+            ),
+            2,
+        )
+    })?;
+    let ws_st = rustix::fs::fstat(&ws_fd).map_err(|e| {
+        (
+            format!(
+                "{} workspace fstat failed: {e} — not removed",
+                display.display()
+            ),
+            1,
+        )
+    })?;
+    let reg_ws_meta = std::fs::symlink_metadata(reg_ws).map_err(|e| {
+        (
+            format!(
+                "{} registered workspace unreadable ({e}) — not removed",
+                display.display()
+            ),
+            2,
+        )
+    })?;
+    if !reg_ws_meta.is_dir() {
+        return Err((
+            format!(
+                "{} registered workspace is not a directory — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    let reg_ws_st = rustix::fs::stat(reg_ws).map_err(|e| {
+        (
+            format!(
+                "{} registered workspace stat failed: {e} — not removed",
+                display.display()
+            ),
+            2,
+        )
+    })?;
+    if reg_ws_st.st_dev != ws_st.st_dev || reg_ws_st.st_ino != ws_st.st_ino {
+        return Err((
+            format!(
+                "{} gitdir target workspace mismatch — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    let dotgit_fd = rustix::fs::openat(
+        &ws_fd,
+        ".git",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        (
+            format!(
+                "{} workspace .git unreadable ({e}) — not removed",
+                display.display()
+            ),
+            2,
+        )
+    })?;
+    let dgst = rustix::fs::fstat(&dotgit_fd).map_err(|e| {
+        (
+            format!(
+                "{} workspace .git fstat failed: {e} — not removed",
+                display.display()
+            ),
+            1,
+        )
+    })?;
+    if !rustix::fs::FileType::from_raw_mode(dgst.st_mode).is_file() {
+        return Err((
+            format!(
+                "{} workspace .git is not a regular file — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    let mut dg_buf = Vec::new();
+    std::fs::File::from(dotgit_fd)
+        .take(4097)
+        .read_to_end(&mut dg_buf)
+        .map_err(|e| {
+            (
+                format!(
+                    "{} workspace .git read failed: {e} — not removed",
+                    display.display()
+                ),
+                1,
+            )
+        })?;
+    if dg_buf.len() > 4096 {
+        return Err((
+            format!(
+                "{} workspace .git exceeds maximum length — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    let dg_s = std::str::from_utf8(&dg_buf).map_err(|_| {
+        (
+            format!(
+                "{} workspace .git is not valid UTF-8 — not removed",
+                display.display()
+            ),
+            2,
+        )
+    })?;
+    let dg_line = dg_s.lines().next().unwrap_or("").trim_end_matches('\r');
+    let Some(back_raw) = dg_line.strip_prefix("gitdir:").map(str::trim) else {
+        return Err((
+            format!(
+                "{} workspace .git lacks gitdir pointer — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    };
+    let back_p = if Path::new(back_raw).is_absolute() {
+        PathBuf::from(back_raw)
+    } else {
+        ws_path.join(back_raw)
+    };
+    let back_meta = std::fs::symlink_metadata(&back_p).map_err(|e| {
+        (
+            format!(
+                "{} workspace .git back-target unreadable ({e}) — not removed",
+                display.display()
+            ),
+            2,
+        )
+    })?;
+    if !back_meta.is_dir() {
+        return Err((
+            format!(
+                "{} workspace .git back-target is not a directory — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    let back_st = rustix::fs::stat(&back_p).map_err(|e| {
+        (
+            format!(
+                "{} workspace .git back-target stat failed: {e} — not removed",
+                display.display()
+            ),
+            2,
+        )
+    })?;
+    if back_st.st_dev != fst.st_dev || back_st.st_ino != fst.st_ino {
+        return Err((
+            format!(
+                "{} two-way worktree registration identity mismatch — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    Ok(())
+}
+
+fn stale_lock(
+    w: &Where,
+    reg: &af_boundary::repo::Registration,
+    ws_path: &Path,
+    min: u64,
+) -> Result<Option<StaleLock>, (String, u8)> {
     use rustix::fs::{AtFlags, Mode, OFlags};
-    let entry_path = w.common.join("worktrees").join(entry);
+    let entry_path = w.common.join("worktrees").join(&reg.entry);
     let display = entry_path.join("index.lock");
+    let matched = af_boundary::repo::entry_matches(&entry_path, reg.dev, reg.ino, reg.btime_ns)
+        .map_err(|e| (format!("{}: {e}", entry_path.display()), 1))?;
+    if !matched {
+        return Err((
+            format!(
+                "{} does not match pinned worktree registration identity — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
     let fd = rustix::fs::open(
         &entry_path,
         OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::RDONLY,
         Mode::empty(),
     )
     .map_err(|e| (format!("{}: {e}", entry_path.display()), 1))?;
+    let fst = rustix::fs::fstat(&fd).map_err(|e| (format!("{}: {e}", entry_path.display()), 1))?;
+    let entry_meta = std::fs::symlink_metadata(&entry_path)
+        .map_err(|e| (format!("{}: {e}", entry_path.display()), 1))?;
+    use std::os::unix::fs::MetadataExt as _;
+    if !entry_meta.is_dir()
+        || dev_id(fst.st_dev) != entry_meta.dev()
+        || fst.st_ino != entry_meta.ino()
+    {
+        return Err((
+            format!(
+                "{} registration directory changed concurrently — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
+    let entry_dev = dev_id(fst.st_dev);
+    let entry_ino = fst.st_ino;
+    verify_registered_entry_dirfd(&fd, &entry_path, entry_dev, entry_ino, ws_path, &display)?;
+
     let st = match rustix::fs::statat(&fd, "index.lock", AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
         Err(rustix::io::Errno::NOENT) => return Ok(None),
@@ -830,32 +1155,7 @@ fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (St
             2,
         ));
     }
-    let ws_dir_from_gitdir = rustix::fs::openat(
-        &fd,
-        "gitdir",
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .ok()
-    .and_then(|gfd| {
-        let gst = rustix::fs::fstat(&gfd).ok()?;
-        if !rustix::fs::FileType::from_raw_mode(gst.st_mode).is_file() {
-            return None;
-        }
-        let mut buf = Vec::new();
-        use std::io::Read as _;
-        std::fs::File::from(gfd)
-            .take(4097)
-            .read_to_end(&mut buf)
-            .ok()?;
-        if buf.len() > 4096 {
-            return None;
-        }
-        let s = std::str::from_utf8(&buf).ok()?;
-        Path::new(s.trim()).parent().map(Path::to_path_buf)
-    })
-    .unwrap_or_else(|| w.location.top.clone());
-    match crate::reconcile::outside_git_using_worktree_checked(&ws_dir_from_gitdir, &entry_path) {
+    match crate::reconcile::outside_git_using_worktree_checked(ws_path, &entry_path) {
         Ok(false) => {}
         Ok(true) => {
             return Err((
@@ -892,9 +1192,11 @@ fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (St
     }
     Ok(Some(StaleLock {
         entry_dir: fd,
-        ws_dir: ws_dir_from_gitdir,
+        ws_dir: ws_path.to_path_buf(),
         entry_path,
-        rel: format!("worktrees/{entry}/index.lock"),
+        entry_dev,
+        entry_ino,
+        rel: format!("worktrees/{}/index.lock", reg.entry),
         display,
         dev: dev_id(st.st_dev),
         ino: st.st_ino,
@@ -912,11 +1214,19 @@ fn dev_id(dev: rustix::fs::Dev) -> u64 {
 }
 
 impl StaleLock {
-    /// Remove the lock if it is still the file judged stale (identity
-    /// re-checked through the entry dir fd right before the unlink).
+    /// Remove the lock if it is still the file judged stale (identity and
+    /// two-way registration re-checked through the entry dir fd right before unlink).
     #[allow(clippy::unnecessary_cast)]
     fn remove(&self) -> Result<(), (String, u8)> {
         use rustix::fs::AtFlags;
+        verify_registered_entry_dirfd(
+            &self.entry_dir,
+            &self.entry_path,
+            self.entry_dev,
+            self.entry_ino,
+            &self.ws_dir,
+            &self.display,
+        )?;
         match crate::reconcile::outside_git_using_worktree_checked(&self.ws_dir, &self.entry_path) {
             Ok(false) => {}
             Ok(true) => {
@@ -1026,6 +1336,15 @@ fn with_collected((text, code): (String, u8), collected: Vec<Value>) -> (String,
 
 fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     let w = here()?;
+    // Out-of-scope sweep of ALL runs with pending cleanup BEFORE `--command` / target lock (#189 #16).
+    if !principal::is_in_scope(Some(&w.common), None) || crate::seams::disabled("inleaf_no_sweep") {
+        crate::reconcile::sweep_repo_until(
+            &w.leader,
+            &w.common,
+            None,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+    }
     if opts.command.is_some() || opts.resolve_command.is_some() || opts.inspect_action.is_some() {
         return command::run(&w, opts);
     }
@@ -1038,17 +1357,6 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     }
     let run = resolve(&w, &views, &opts.select, true)?.expect("required");
     refuse_foreign(&w, &views, &run)?;
-    // Out-of-scope sweep of other runs with pending cleanup before early returns (CONTRACTS.md §5.3, §6.6).
-    if !principal::is_in_scope(Some(&w.common), Some(&run))
-        || crate::seams::disabled("inleaf_no_sweep")
-    {
-        crate::reconcile::sweep_repo_until(
-            &w.leader,
-            &w.common,
-            Some(&run),
-            std::time::Instant::now() + std::time::Duration::from_secs(2),
-        );
-    }
     let dir = open_run(&w.common, &run)?;
     let root = w.common.join("agent-flow").join("runs").join(&run);
     let mut read = read_records(&dir)?;
@@ -1276,7 +1584,9 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
     // --clear-stale-lock preconditions: a refusal writes nothing more.
     let mut clear: Option<StaleLock> = None;
     if opts.clear_stale_lock {
-        let Some((WsState::Present, Some(reg))) = ws_state.clone() else {
+        let (Some((_, ws_path, true, _)), Some((WsState::Present, Some(reg)))) =
+            (ws.as_ref(), ws_state.clone())
+        else {
             return Err((format!("run {run} has no live integration workspace"), 2));
         };
         let Some(min) = stale_lock_min_age(&wr.records) else {
@@ -1287,7 +1597,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
                 2,
             ));
         };
-        clear = stale_lock(&w, &reg.entry, min)?;
+        clear = stale_lock(&w, &reg, ws_path, min)?;
     }
 
     // The bundle copy (#224): a ledger fact on change (v2.10.10).
@@ -3068,8 +3378,8 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
             "af: run {run}: the ledger could not be read, so the end of its worker processes was not \
              confirmed; ending any process that remains is an environment action"
         );
-    } else {
-        verify::remove_run_dirs_with_pin(&pinned_state, &records, run);
+    } else if let Err(e) = verify::remove_run_dirs_with_pin(&pinned_state, &records, run) {
+        return Err((format!("cannot remove verify directories of {run}: {e}"), 1));
     }
     if !matches!(pinned_state, crate::scope::PinnedStateRoot::Invalid) {
         let _ = crate::scope::remove_run_caches_only(&w.common, run, pinned_state.as_path());
@@ -3436,27 +3746,6 @@ pub fn abort_cmd_with_opts(
                 return abort_replaced(&w, &run, &dir, &run_path);
             }
             if e.kind() == io::ErrorKind::TimedOut {
-                if crate::seams::disabled("empty_under_lock") {
-                    let sl = crate::scope::lookup_run_scope(&w.common, &run);
-                    let _ = crate::scope::remove_run_verify_and_caches(
-                        &w.common,
-                        &run,
-                        sl.pinned_state_root(),
-                        &[],
-                    );
-                    let _ = crate::scope::remove_all_receipts_checked(&w.common, &run);
-                    if let crate::scope::RunScopeLookup::Active { scope: sc, .. } = &sl {
-                        let _ = sc.remove();
-                    }
-                    let _ = claim::release(&w.leader, &run);
-                    let body = json!({
-                        "run": run,
-                        "action": "recorded",
-                        "appended": [],
-                        "claim_released": true,
-                    });
-                    return Ok((line(&body), 0));
-                }
                 pending.push("lock_holder".to_owned());
                 let body = json!({
                     "accepted": true,
@@ -3724,8 +4013,9 @@ pub fn abort_cmd_with_opts(
     }
     drop(lock);
 
-    // CONTRACTS.md §6.2 steps 3–7 run STRICTLY AFTER confirming `populated 0` under lock!
+    // CONTRACTS.md §6.2 steps 3–8 run STRICTLY AFTER confirming `populated 0` under lock!
     let mut pending_structured: Vec<Value> = Vec::new();
+    let mut journal_closed = false;
     if empty_confirmed && budget_orphans_ok {
         if crate::scope::remove_run_verify_and_caches(
             &w.common,
@@ -3739,6 +4029,41 @@ pub fn abort_cmd_with_opts(
         }
         if crate::scope::remove_all_receipts_checked(&w.common, &run).is_err() {
             pending.push("receipt".to_owned());
+        }
+        match crate::journal::exists_checked(&w.common, &run) {
+            Ok(false) => {}
+            Err(_) => {
+                pending.push("start_journal".to_owned());
+            }
+            Ok(true) => {
+                let layout = af_install::kitjson::Layout::new(&w.leader, &w.common);
+                let ctl = match af_install::kitjson::read(&layout) {
+                    af_install::kitjson::Installed::Present(rec) => {
+                        crate::gitctl::Ctl::from_record(&rec, &w.common)
+                    }
+                    _ => None,
+                };
+                let journal_dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                if let Some(ctl) = ctl
+                    && let Ok(_create_lock) = crate::control::TimedLock::acquire_until(
+                        &crate::journal::lock_path(&w.common),
+                        "abort-journal",
+                        journal_dl,
+                        crate::control::HolderKillPolicy::AfterOwnerAge,
+                    )
+                {
+                    match crate::journal::rollback_request_with_policy(
+                        &ctl, &w.leader, &w.common, &run, journal_dl, true,
+                    ) {
+                        Ok(undone) if undone.committed || undone.left.is_empty() => {
+                            journal_closed = true;
+                        }
+                        _ => pending.push("start_journal".to_owned()),
+                    }
+                } else {
+                    pending.push("start_journal".to_owned());
+                }
+            }
         }
         let mut idx_done = Vec::new();
         let grade_a_empty = !matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped);
@@ -3756,13 +4081,16 @@ pub fn abort_cmd_with_opts(
             pending.push("rmdir".to_owned());
         }
         let mut stale_done = Vec::new();
-        let _ = crate::reconcile::cleanup_stale_files_in_run_dir(
+        let stop_timer = pending.is_empty() && pending_structured.is_empty();
+        if let Err(e) = crate::reconcile::cleanup_stale_files_in_run_dir(
             &w.common,
             &run,
             std::time::Duration::from_millis(200),
-            false,
+            stop_timer,
             &mut stale_done,
-        );
+        ) {
+            pending_structured.push(json!({"what": "stale_files", "why": e}));
+        }
     }
 
     if !pending.is_empty() || !pending_structured.is_empty() {
@@ -3781,24 +4109,7 @@ pub fn abort_cmd_with_opts(
     }
     let mut body =
         json!({"run": run, "action": action, "appended": appended, "claim_released": released});
-    // A start that died after its commit point left its journal: closed here.
-    if crate::journal::exists(&w.common, &run) {
-        if let Err(e) = crate::journal::close_committed(&w.common, &run) {
-            if intent_published {
-                pending.push("start_journal".to_owned());
-                let pbody = json!({
-                    "accepted": true,
-                    "run": run,
-                    "action": action,
-                    "appended": appended,
-                    "claim_released": released,
-                    "pending": pending,
-                    "recovery": recovery_list(&w.common, &run),
-                });
-                return Ok((line(&pbody), 4));
-            }
-            return Err((format!("cannot close the start journal: {e}"), 1));
-        }
+    if journal_closed {
         body["start_journal"] = json!("closed");
     }
     if action == "marker_written" {
@@ -4065,24 +4376,58 @@ fn abort_unreadable_ledger(
             pending.push("rmdir".to_owned());
         }
         crate::scope::remove_stale_intent_tmps(&w.common, run);
+        match crate::journal::exists_checked(&w.common, run) {
+            Ok(false) => {}
+            Err(_) => pending.push("start_journal".to_owned()),
+            Ok(true) => {
+                let layout = af_install::kitjson::Layout::new(&w.leader, &w.common);
+                let ctl = match af_install::kitjson::read(&layout) {
+                    af_install::kitjson::Installed::Present(rec) => {
+                        crate::gitctl::Ctl::from_record(&rec, &w.common)
+                    }
+                    _ => None,
+                };
+                let journal_dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                if let Some(ctl) = ctl
+                    && let Ok(_create_lock) = crate::control::TimedLock::acquire_until(
+                        &crate::journal::lock_path(&w.common),
+                        "abort-journal",
+                        journal_dl,
+                        crate::control::HolderKillPolicy::AfterOwnerAge,
+                    )
+                {
+                    match crate::journal::rollback_request_with_policy(
+                        &ctl, &w.leader, &w.common, run, journal_dl, true,
+                    ) {
+                        Ok(undone) if undone.committed || undone.left.is_empty() => {
+                            body["start_journal"] = json!("closed");
+                        }
+                        _ => pending.push("start_journal".to_owned()),
+                    }
+                } else {
+                    pending.push("start_journal".to_owned());
+                }
+            }
+        }
+        let mut stale_done = Vec::new();
+        let stop_timer = pending.is_empty();
+        if crate::reconcile::cleanup_stale_files_in_run_dir(
+            &w.common,
+            run,
+            std::time::Duration::from_millis(200),
+            stop_timer,
+            &mut stale_done,
+        )
+        .is_err()
+        {
+            pending.push("stale_files".to_owned());
+        }
     }
     if !pending.is_empty() {
         body["accepted"] = json!(true);
         body["pending"] = json!(pending);
         body["recovery"] = json!(["next_af_call"]);
         return Ok((line(&body), 4));
-    }
-    if crate::journal::exists(&w.common, run) {
-        if let Err(e) = crate::journal::close_committed(&w.common, run) {
-            if intent_published {
-                body["accepted"] = json!(true);
-                body["pending"] = json!(["start_journal"]);
-                body["recovery"] = json!(["next_af_call"]);
-                return Ok((line(&body), 4));
-            }
-            return Err((format!("cannot close the start journal: {e}"), 1));
-        }
-        body["start_journal"] = json!("closed");
     }
     if action == "marker_written" {
         body["archive"] = Value::Null;

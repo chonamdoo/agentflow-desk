@@ -2250,6 +2250,70 @@ mod linux {
         Ok(self_scope_rel(root)?.and_then(|rel| parse_run_leaf(&rel)))
     }
 
+    /// True if `pid` is currently inside `<root>/run-<run>` (strictly scoped to THAT run,
+    /// NEVER walking above `run-<run>`) AND `cgroup.events` has `frozen 1` at `run-<run>`
+    /// or a descendant sub-cgroup along `pid`'s cgroup path (CONTRACTS.md §6.5(d)).
+    pub fn pid_in_frozen_scope(root: &Root, run: &str, pid: u32) -> io::Result<bool> {
+        validate_component(run, "run")?;
+        let fd_path = fd_kernel_path(&root.dir)?;
+        let mnt_id = fd_mount_id(&root.dir)?;
+        let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        let proc_cg = match fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        let Some(rel) = relative_under_root(&fd_path, Some(mnt_id), &mountinfo, &proc_cg) else {
+            return Ok(false);
+        };
+        let expected_scope = format!("run-{run}");
+        let sub_rel = if rel == expected_scope {
+            ""
+        } else if let Some(rest) = rel.strip_prefix(&format!("{expected_scope}/")) {
+            rest
+        } else {
+            return Ok(false);
+        };
+        let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let mut cur = match openat(&root.dir, expected_scope.as_str(), dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(errno) if is_removed_errno(errno) => return Ok(false),
+            Err(errno) => return Err(errno.into()),
+        };
+        if has_frozen_event(&cur)? {
+            return Ok(true);
+        }
+        for comp in sub_rel.split('/').filter(|s| !s.is_empty()) {
+            validate_component(comp, "cgroup_sub")?;
+            cur = match openat(&cur, comp, dir_flags, Mode::empty()) {
+                Ok(fd) => fd,
+                Err(errno) if is_removed_errno(errno) => return Ok(false),
+                Err(errno) => return Err(errno.into()),
+            };
+            if has_frozen_event(&cur)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn has_frozen_event(dir_fd: &OwnedFd) -> io::Result<bool> {
+        use std::io::Read as _;
+        let fd = match openat(
+            dir_fd,
+            "cgroup.events",
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(errno) if is_removed_errno(errno) => return Ok(false),
+            Err(errno) => return Err(errno.into()),
+        };
+        let mut s = String::new();
+        File::from(fd).take(4096).read_to_string(&mut s)?;
+        Ok(s.lines().any(|l| l.trim() == "frozen 1"))
+    }
+
     #[cfg(test)]
     mod tests {
         use super::*;
@@ -2906,12 +2970,18 @@ mod stub {
     pub fn self_scope_rel(_root: &Root) -> io::Result<Option<String>> {
         Ok(None)
     }
+
+    pub fn pid_in_frozen_scope(_root: &Root, _run: &str, _pid: u32) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{Leaf, Root, Scope, join_self_hint, self_leaf, self_scope_rel};
+pub use linux::{
+    Leaf, Root, Scope, join_self_hint, pid_in_frozen_scope, self_leaf, self_scope_rel,
+};
 #[cfg(not(target_os = "linux"))]
-pub use stub::{Leaf, Root, Scope, join_self_hint, self_leaf, self_scope_rel};
+pub use stub::{Leaf, Root, Scope, join_self_hint, pid_in_frozen_scope, self_leaf, self_scope_rel};
 
 #[cfg(test)]
 mod common_tests {

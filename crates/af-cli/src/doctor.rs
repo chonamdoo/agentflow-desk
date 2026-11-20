@@ -868,12 +868,13 @@ fn failed(what: &str, why: &str) -> Check {
 
 /// The active runs with a clean ledger, by id.
 fn active_runs(layout: &Layout) -> Vec<(String, Vec<Record>)> {
-    let mut runs: Vec<(String, Vec<Record>)> = crate::runsel::all(&layout.leader, &layout.common)
-        .into_iter()
-        .filter(|v| v.active)
-        .filter_map(|v| Some((v.run, v.records?)))
-        .filter(|(_, records)| !crate::runsel::ended(records))
-        .collect();
+    let mut runs: Vec<(String, Vec<Record>)> =
+        crate::runsel::all_quiet(&layout.leader, &layout.common)
+            .into_iter()
+            .filter(|v| v.active)
+            .filter_map(|v| Some((v.run, v.records?)))
+            .filter(|(_, records)| !crate::runsel::ended(records))
+            .collect();
     runs.sort_by(|a, b| a.0.cmp(&b.0));
     runs
 }
