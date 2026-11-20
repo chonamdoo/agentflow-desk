@@ -2327,6 +2327,7 @@ def test_empty_is_confirmed_under_lock(tmp_path: Path) -> None:
     finally:
         _kill_proc(cont_b)
         _stop_timer_unit(run_b.run_id)
+        harness.cleanup_repo_scopes(ctx_b, binary=seam_bin)
         harness.cleanup_scope_root(sroot_b)
 
 

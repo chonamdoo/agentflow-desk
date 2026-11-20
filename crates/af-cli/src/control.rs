@@ -671,6 +671,18 @@ pub enum HolderKillPolicy {
     IfStoppedOrAge(Duration),
 }
 
+#[inline]
+fn stat_dev_u64(st: &rustix::fs::Stat) -> u64 {
+    #[cfg(target_os = "macos")]
+    {
+        u64::from(st.st_dev.cast_unsigned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        st.st_dev
+    }
+}
+
 pub struct TimedLock {
     _file: File,
     dir_fd: OwnedFd,
@@ -691,7 +703,7 @@ impl TimedLock {
     pub fn verify_lock_inode(&self) -> io::Result<()> {
         let same = |name: &str| {
             statat(&self.dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|now| now.st_dev == self.held_dev && now.st_ino == self.held_ino)
+                .is_ok_and(|now| stat_dev_u64(&now) == self.held_dev && now.st_ino == self.held_ino)
         };
         if same(&self.lock_name) && same(&self.anchor_name) {
             Ok(())
@@ -1391,6 +1403,11 @@ pub fn pid_alive_preserve_stopped(_pid: u32) -> Result<bool, String> {
     Ok(false)
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn pid_is_stopped(_pid: u32) -> bool {
+    false
+}
+
 #[cfg(target_os = "linux")]
 pub fn pid_is_stopped(pid: u32) -> bool {
     let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
@@ -1574,7 +1591,7 @@ impl TimedLock {
                     lock_name: lock_name.to_owned(),
                     anchor_name,
                     owner_name,
-                    held_dev: held.st_dev,
+                    held_dev: stat_dev_u64(&held),
                     held_ino: held.st_ino,
                 });
             }
@@ -1698,7 +1715,7 @@ impl TimedLock {
                             lock_name: lock_name.to_owned(),
                             anchor_name,
                             owner_name,
-                            held_dev: held.st_dev,
+                            held_dev: stat_dev_u64(&held),
                             held_ino: held.st_ino,
                         });
                     }

@@ -3183,6 +3183,7 @@ fn aborted_record(
     run: &str,
     principal: Principal,
     cause: Option<&str>,
+    has_afdesk_ctx: bool,
     baseline_compat: bool,
 ) -> Map<String, Value> {
     let actor = json!({"kind": "controller", "user": {"uid": rustix::process::getuid().as_raw()}});
@@ -3190,7 +3191,7 @@ fn aborted_record(
         "authorized_by": principal.authorized_by(),
         "recorded_by": {"kind": "controller"},
     });
-    if !baseline_compat {
+    if !baseline_compat && (cause.is_some() || has_afdesk_ctx) {
         payload["via"] = json!("command");
         if cause == Some("hold") {
             payload["cause"] = json!("hold");
@@ -4303,9 +4304,17 @@ pub fn abort_cmd_with_opts(
                 pending.push("promote".to_owned());
             }
             let baseline_compat = crate::scope::kit_lacks_afdesk_cap(&w.common);
+            let has_afdesk_ctx = !matches!(dir.has_checked("scope.json"), Ok(false))
+                || read.ledger.records.iter().any(|r| {
+                    matches!(
+                        &r.payload,
+                        af_core::record::Payload::RunCreated(c)
+                            if c.origin.is_some() || c.request_id.is_some()
+                    )
+                });
             match dir.append_locked(
                 &lock,
-                aborted_record(&run, principal, cause, baseline_compat),
+                aborted_record(&run, principal, cause, has_afdesk_ctx, baseline_compat),
                 read.ledger.tail_hash(),
             ) {
                 Ok(seq) => {

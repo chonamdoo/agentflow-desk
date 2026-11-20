@@ -866,7 +866,7 @@ fn receipt_supervisor_state(receipt: &LeafReceipt, allow_stopped: bool) -> bool 
     #[cfg(not(target_os = "linux"))]
     {
         let _ = allow_stopped;
-        still_running(receipt.supervisor.pid, receipt.supervisor.start_time)
+        af_sandbox::still_running(receipt.supervisor.pid, receipt.supervisor.start_time)
     }
 }
 
@@ -1039,8 +1039,12 @@ pub struct AbortIntentPublish {
 fn finish_intent_publish_post_link(
     run_fd: &OwnedFd,
     commit_gate: Option<crate::store::CommitGateLock>,
+    tmp_name: Option<&str>,
 ) -> AbortIntentPublish {
     let mut post_err = seams::fault("abort.intent_linked").err().map(|(m, _)| m);
+    if let Some(tmp) = tmp_name {
+        let _ = unlinkat(run_fd, tmp, AtFlags::empty());
+    }
     let durable = if seams::disabled("intent_fsync") {
         true
     } else {
@@ -1090,7 +1094,7 @@ pub fn publish_abort_intent_with_opts_status(
             if let Some(g) = commit_gate.as_ref() {
                 g.verify_inode()?;
             }
-            return Ok(finish_intent_publish_post_link(&run_fd, commit_gate));
+            return Ok(finish_intent_publish_post_link(&run_fd, commit_gate, None));
         }
         Ok(None) => {}
         Err(ve) => {
@@ -1174,8 +1178,7 @@ pub fn publish_abort_intent_with_opts_status(
             return Err(io::Error::from(e));
         }
     }
-    let res = finish_intent_publish_post_link(&run_fd, commit_gate);
-    let _ = unlinkat(&run_fd, &tmp_name, AtFlags::empty());
+    let res = finish_intent_publish_post_link(&run_fd, commit_gate, Some(&tmp_name));
     Ok(res)
 }
 

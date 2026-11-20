@@ -693,6 +693,47 @@ def scope_root(
     return root
 
 
+def cleanup_repo_scopes(
+    repo: RepoContext,
+    *,
+    binary: Path | str | None = None,
+    state_root: Path | str | None = None,
+    home: Path | str | None = None,
+) -> None:
+    """Clean up remaining run/start child cgroups in `repo` via `af` commands (P6 pure)."""
+    sr = state_root or repo.state_root
+    hm = home or repo.home
+    bin_path = binary or repo.binary
+    st = run_af_env(
+        ["status", "--board"],
+        cwd=repo.path,
+        binary=bin_path,
+        state_root=sr,
+        home=hm,
+        timeout=30.0,
+    )
+    if st.returncode == 0 and st.stdout.strip():
+        doc = json.loads(st.stdout.splitlines()[-1])
+        for row in doc.get("runs", []):
+            if row.get("desired") == "live":
+                run_af_env(
+                    ["abort", "--run", row["run"]],
+                    cwd=repo.path,
+                    binary=bin_path,
+                    state_root=sr,
+                    home=hm,
+                    timeout=30.0,
+                )
+    run_af_env(
+        ["reconcile", "--end-workers"],
+        cwd=repo.path,
+        binary=bin_path,
+        state_root=sr,
+        home=hm,
+        timeout=30.0,
+    )
+
+
 @contextlib.contextmanager
 def scope_root_ctx(
     parent: Path | str | None = None,
@@ -701,11 +742,14 @@ def scope_root_ctx(
     state_root: Path | str | None = None,
     home: Path | str | None = None,
     env: Mapping[str, str | os.PathLike[str] | None] | None = None,
+    repo: RepoContext | None = None,
 ) -> Iterator[Path]:
     root = scope_root(parent, binary=binary, state_root=state_root, home=home, env=env)
     try:
         yield root
     finally:
+        if repo is not None:
+            cleanup_repo_scopes(repo, binary=binary, state_root=state_root, home=home)
         cleanup_scope_root(root)
 
 

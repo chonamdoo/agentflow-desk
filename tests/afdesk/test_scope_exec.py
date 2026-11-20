@@ -264,6 +264,7 @@ def test_gate_admits_attempt_1(tmp_path: Path) -> None:
                 os.close(w_fd)
             os.close(r_fd)
     finally:
+        harness.cleanup_repo_scopes(ctx, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
 
@@ -371,6 +372,7 @@ def test_gate_single_worker(tmp_path: Path) -> None:
             except subprocess.TimeoutExpired:
                 proc.kill()
                 proc.wait(timeout=5)
+        harness.cleanup_repo_scopes(ctx, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
 
@@ -743,6 +745,7 @@ def test_orphan_leaf_is_cleared(tmp_path: Path) -> None:
         if "child_pids" in locals():
             _kill_pids(child_pids)
         _cleanup_run_scope_pids(sroot, started.run_id)
+        harness.cleanup_repo_scopes(ctx, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
 
@@ -820,6 +823,7 @@ def test_child_env(tmp_path: Path) -> None:
         doc = json.loads(probe["doctor_out"])["doctor"]
         assert doc["self"]["sha256"] == _sha256_file(af_bin), doc["self"]
     finally:
+        harness.cleanup_repo_scopes(ctx, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
 
@@ -906,6 +910,7 @@ def test_worker_leaf_is_not_human(tmp_path: Path) -> None:
         recs_after = harness.ledger_records(ctx.common, run_id)
         assert [r for r in recs_after if r.get("type") == "approval.leader_drift_ack"], recs_after
     finally:
+        harness.cleanup_repo_scopes(ctx, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
 
@@ -1075,6 +1080,7 @@ def test_work_reads_latest_and_is_interactive(tmp_path: Path) -> None:
         if proc is not None and proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+        harness.cleanup_repo_scopes(ctx, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
 
@@ -1182,6 +1188,7 @@ def test_root_is_same_from_anywhere(tmp_path: Path) -> None:
         assert Path(root1).resolve() == sroot.resolve()
         assert root1 == root2 == root3, (root1, root2, root3)
     finally:
+        harness.cleanup_repo_scopes(ctx, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
 
@@ -1356,6 +1363,7 @@ def test_zombie_supervisor_is_dead(tmp_path: Path) -> None:
             keeper.wait(timeout=5)
         if "orphan_child" in locals():
             _kill_pids([orphan_child])
+        harness.cleanup_repo_scopes(ctx, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
 
@@ -1447,6 +1455,7 @@ def test_old_supervisor_does_not_kill_new_worker(tmp_path: Path) -> None:
         if "new_worker_pid" in locals():
             _kill_pids([new_worker_pid])
         _cleanup_run_scope_pids(sroot, started.run_id)
+        harness.cleanup_repo_scopes(ctx, binary=af_bin)
         harness.cleanup_scope_root(sroot)
 
 
@@ -1572,4 +1581,5 @@ def test_inscope_af_does_not_sweep(tmp_path: Path) -> None:
         if sup_b is not None and sup_b.poll() is None:
             sup_b.kill()
             sup_b.wait(timeout=5)
+        harness.cleanup_repo_scopes(ctx, binary=af_bin)
         harness.cleanup_scope_root(sroot)
