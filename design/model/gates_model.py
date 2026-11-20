@@ -404,14 +404,20 @@ def sinks7(s):
 #   7판에서 더한 것. jn: 범위 밖의 af 가 run lock 아래 검사를 지나 가입 직전에 멈춰 있다(그 lock 을 쥐고 있다).
 #     cv: 조정이 "범위가 비었다" 를 확인하고 정리를 마쳤다(그 뒤로는 아무도 다시 끝내지 않는다).
 #     empty_under_lock: 조정은 run lock 을 잡은 채(멈춘 보유자는 5초 뒤 끝낸다) 다시 끝내고 빈 것을 확인한다.
-F8 = ["run", "intent", "oc", "vd", "ab", "jn", "cv"]
+#   설계 변경 #63 에서 더한 것. sc: 범위 디렉터리 run-<run>(1 있음, 0 조정이 지움). 가입은 없으면 다시 만든다(계약 §4.3).
+#     post_join_recheck: 가입한 뒤 같은 lock 아래에서 표지를 다시 본다(계약 §5.2 의 1). 거부면 자기 잎만 지우고 2 로 끝난다.
+#     변이 empty_under_lock 은 lock 없이 기록하지 않는다(정지 기록은 run lock 아래에서만 쓴다, 계약 §6.5).
+#       꺼지면 lock 을 못 잡은 채, lock 없이 본 populated 0 으로 정리(§6.2 의 3–7)만 한다.
+#   안전 I3 표지가 있으면 가입한 af 는 일을 시작하지 않는다.
+#        O1 조정이 "비었다" 로 범위를 지운 뒤에는 가입이 일어나지 않는다(범위가 다시 생기지 않는다).
+F8 = ["run", "intent", "oc", "vd", "ab", "jn", "cv", "sc"]
 U8 = mk(F8)
-INIT8 = (L, 0, 0, 0, 0, 0, 0)
-BASE8 = dict(control_in_scope=True, reconcile=True, empty_under_lock=True)
+INIT8 = (L, 0, 0, 0, 0, 0, 0, 1)
+BASE8 = dict(control_in_scope=True, reconcile=True, empty_under_lock=True, post_join_recheck=True)
 
 
 def trans8(s, c):
-    run, intent, oc, vd, ab, jn, cv = s
+    run, intent, oc, vd, ab, jn, cv, sc = s
     o = []
     E = lambda lab, x: o.append((lab, "env", x))
     Pg = lambda lab, x: o.append((lab, "prog", x))
@@ -422,7 +428,19 @@ def trans8(s, c):
         if c["control_in_scope"]:
             E("outside:af continue 가 run lock 아래 검사를 지나고 가입 직전에 멈춤(lock 을 쥔 채)", U(jn=1))
     if jn == 1:
-        E("outside:깨어나 control 잎에 가입하고 lock 을 놓음. provision 시작", U(jn=0, oc=1))
+        stop = intent == 1 or run == A
+        if sc == 0:
+            E("outside:깨어나 조정이 지운 범위를 다시 만들고 control 잎에 가입",
+              "O1 조정이 '비었다'로 범위를 지운 뒤에 가입이 일어남(범위 run-<run> 이 다시 생김)")
+        elif not stop:
+            E("outside:깨어나 control 잎에 가입하고 같은 lock 아래에서 다시 봄(통과). lock 을 놓고 provision 시작",
+              U(jn=0, oc=1))
+        elif c["post_join_recheck"]:
+            E("outside:깨어나 control 잎에 가입하고 같은 lock 아래에서 다시 봄(표지) → 거부(종료 코드 2). 자기 잎을 지우고 lock 을 놓음",
+              U(jn=0))
+        else:
+            E("outside:깨어나 control 잎에 가입하고 재검사 없이 provision 시작",
+              "I3 표지가 있는데 가입한 af 가 재검사 없이 일을 시작함")
         if c["reconcile"] and c["empty_under_lock"] and intent == 1:
             Pg("reconcile:run lock 을 5초 기다린 뒤 멈춘 보유자를 커널 증거로 끝냄", U(jn=0))
     if oc == 1:
@@ -442,28 +460,29 @@ def trans8(s, c):
         elif c["empty_under_lock"]:
             Pg("abort:run lock 을 5초 기다린 뒤 멈춘 보유자를 커널 증거로 끝냄", U(jn=0))
         else:
-            Pg("abort:(변이) lock 을 잡지 않고 기록", U(run=A, ab=0))
+            Pg("abort:(변이) 보유자를 끝내지 못해 lock 을 못 잡음. 기록 없이 종료 코드 4", U(ab=0))
     if ab != 0:
         E("crash:abort", U(ab=0))
     if c["reconcile"]:
-        free = jn == 0 or not c["empty_under_lock"]   # 꺼져 있으면 lock 을 잡지 않고 populated 0 만 본다
         if intent == 1 and run == L and ab == 0 and jn == 0:
             Pg("reconcile:범위를 끝내고 표지를 승격", U(run=A, oc=(0 if c["control_in_scope"] else oc)))
-        if run == A and cv == 0 and oc == 1 and c["control_in_scope"] and free:
+        if intent == 1 and run == L and ab == 0 and jn == 1 and sc == 1 and not c["empty_under_lock"]:
+            Pg("reconcile:(변이) lock 을 못 잡았는데 lock 없이 본 populated 0 으로 정리하고 범위를 지움", U(vd=0, sc=0))
+        if run == A and cv == 0 and oc == 1 and c["control_in_scope"]:
             Pg("reconcile:(lock 아래에서) 범위를 다시 끝냄", U(oc=0))
-        if run == A and cv == 0 and vd == 1 and (oc == 0 or not c["control_in_scope"]) and free:
+        if run == A and cv == 0 and vd == 1 and (oc == 0 or not c["control_in_scope"]):
             Pg("reconcile:범위가 빈 것을 확인하고 verify 디렉터리를 지움", U(vd=0))
-        if run == A and cv == 0 and vd == 0 and (oc == 0 or not c["control_in_scope"]) and free:
-            Pg("reconcile:정리를 마침(수렴)", U(cv=1))
+        if run == A and cv == 0 and vd == 0 and (oc == 0 or not c["control_in_scope"]):
+            Pg("reconcile:빈 잎과 범위를 지우고 정리를 마침(수렴)", U(cv=1, sc=0))
     return o
 
 
 def sinks8(s):
-    run, intent, oc, vd, ab, jn, cv = s
+    run, intent, oc, vd, ab, jn, cv, sc = s
     bad = []
     if ab != 0:
         bad.append("C")
-    if run == A and (oc or vd or jn):
+    if run == A and (oc or vd or jn or sc):
         bad.append("O1")
     if intent == 1 and run != A:
         bad.append("L1")
@@ -629,10 +648,11 @@ def main():
            (dict(runtasks_outside=False), "7판: 워커 잎 안의 run-tasks 를 허용(task 워커가 task 잎 밖에 뜬다)"),
            (dict(pause_cancels_tasks=False), "7판: 일시정지·보류가 attempt.cancelled 없이 task 잎을 끝냄")])
     suite("모델 8: 범위 밖의 제어 프로세스", trans8, INIT8, BASE8, sinks8, F8,
-          ["O1", "C", "L1"],
+          ["O1", "I3", "C", "L1"],
           [(dict(control_in_scope=False), "제어 프로세스가 범위에 들어가지 않음(5판까지의 명세)"),
            (dict(reconcile=False), "조정 없음"),
-           (dict(empty_under_lock=False), "7판: 조정이 run lock 없이 '비었다'를 확인함(가입 직전의 제어 프로세스를 놓친다)")])
+           (dict(empty_under_lock=False), "7판: 조정이 run lock 없이 '비었다'를 확인함(가입 직전의 제어 프로세스를 놓친다)"),
+           (dict(post_join_recheck=False), "설계 변경 #63: 가입한 뒤 같은 lock 아래에서 표지를 다시 보지 않음")])
     suite("모델 9: 표지의 내구성(전원 장애)", trans9, INIT9, BASE9, sinks9, F9,
           ["D1", "C", "L1"],
           [(dict(fsync_before_ack=False), "디렉터리 fsync 전에 접수를 보고함(6.1판)"),
