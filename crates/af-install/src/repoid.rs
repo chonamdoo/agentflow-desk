@@ -429,7 +429,22 @@ pub fn resolve(common: &Path) -> io::Result<String> {
         .create(true)
         .truncate(false)
         .open(runtime.join("worktree-create.lock"))?;
-    lock.lock()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "worktree-create.lock timed out while resolving repo-id",
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
     let damaged = match read(common) {
         Ok(id) => return Ok(id),
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,

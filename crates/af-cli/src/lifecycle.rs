@@ -2016,7 +2016,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
 /// `--events`; `--summary` never with `--watch`.
 pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     let mut s = Select::default();
-    let (mut watch, mut events, mut summary) = (false, false, false);
+    let (mut watch, mut events, mut summary, mut board) = (false, false, false, false);
     let (mut after, mut max, mut timeout) = (None, None, None);
     let number = |v: Option<&&str>, lo: u64, hi: u64| -> Option<u64> {
         let v = v?;
@@ -2042,6 +2042,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
             }
             "--watch" if !watch => watch = true,
             "--summary" if !summary => summary = true,
+            "--board" if !board => board = true,
             "--events" if !events => events = true,
             "--after-seq" if after.is_none() => {
                 after = Some(number(args.get(i + 1), 0, u64::MAX)?);
@@ -2059,7 +2060,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
         }
         i += 1;
     }
-    if summary && watch {
+    if (summary && watch) || (board && (summary || watch || s.worktree.is_some())) {
         return None;
     }
     if !watch && (events || max.is_some() || timeout.is_some()) {
@@ -2071,6 +2072,7 @@ pub fn parse_status(args: &[&str]) -> Option<StatusOpts> {
     Some(StatusOpts {
         select: s,
         summary,
+        board,
         watch: watch.then(|| crate::watch::WatchOpts {
             events,
             after_seq: after.unwrap_or(0),
@@ -2087,6 +2089,8 @@ pub struct StatusOpts {
     pub watch: Option<crate::watch::WatchOpts>,
     /// `--summary`: the human done-evidence card of an ended run (§6).
     pub summary: bool,
+    /// `--board`: machine-readable `af-board/1` snapshot (CONTRACTS.md §3.7).
+    pub board: bool,
 }
 
 /// `af status --summary` (§6, freeze sheet P4): the done-evidence card of
@@ -2652,26 +2656,85 @@ pub fn status_cmd(opts: &StatusOpts) -> Outcome {
 
 // --- abort ---------------------------------------------------------------------------------
 
-pub fn parse_abort(args: &[&str]) -> Option<Select> {
-    match args {
-        [] => Some(Select::default()),
-        ["--run", id] if runsel::is_uuidv7(id) => Some(Select {
-            run: Some((*id).to_owned()),
-            worktree: None,
-        }),
-        _ => None,
-    }
+#[derive(Debug, Default)]
+pub struct AbortOpts {
+    pub select: Select,
+    pub request: Option<String>,
+    pub origin: Option<String>,
+    pub cause: Option<String>,
+    pub budget: Option<u64>,
+    pub request_guard: bool,
 }
 
-fn aborted_record(run: &str, principal: Principal) -> Map<String, Value> {
+pub fn parse_abort(args: &[&str]) -> Option<AbortOpts> {
+    if args == ["--request-guard"] {
+        return Some(AbortOpts {
+            request_guard: true,
+            ..AbortOpts::default()
+        });
+    }
+    let mut opts = AbortOpts::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i] {
+            "--run" if opts.select.run.is_none() => {
+                let id = *args.get(i + 1)?;
+                if !runsel::is_uuidv7(id) {
+                    return None;
+                }
+                opts.select.run = Some(id.to_owned());
+                i += 2;
+            }
+            "--request" if opts.request.is_none() => {
+                let id = *args.get(i + 1)?;
+                opts.request = Some(crate::control::canonicalize_uuid(id)?);
+                i += 2;
+            }
+            "--origin" if opts.origin.is_none() => {
+                let origin = *args.get(i + 1)?;
+                if !crate::control::valid_origin(origin) {
+                    return None;
+                }
+                opts.origin = Some(origin.to_owned());
+                i += 2;
+            }
+            "--cause" if opts.cause.is_none() => {
+                let cause = *args.get(i + 1)?;
+                if !matches!(cause, "user" | "hold") {
+                    return None;
+                }
+                opts.cause = Some(cause.to_owned());
+                i += 2;
+            }
+            "--budget" if opts.budget.is_none() => {
+                let raw = *args.get(i + 1)?;
+                let secs = raw.parse::<u64>().ok().filter(|&n| n >= 1)?;
+                opts.budget = Some(secs);
+                i += 2;
+            }
+            _ => return None,
+        }
+    }
+    let selectors = usize::from(opts.select.run.is_some())
+        + usize::from(opts.request.is_some())
+        + usize::from(opts.origin.is_some());
+    if selectors > 1 {
+        return None;
+    }
+    Some(opts)
+}
+
+fn aborted_record(run: &str, principal: Principal, cause: Option<&str>) -> Map<String, Value> {
     let actor = json!({"kind": "controller", "user": {"uid": rustix::process::getuid().as_raw()}});
-    let mut record = start::record(
-        "run.aborted",
-        json!({"authorized_by": principal.authorized_by(), "recorded_by": {"kind": "controller"}}),
-        actor,
-        None,
-        None,
-    );
+    let mut payload = json!({
+        "authorized_by": principal.authorized_by(),
+        "recorded_by": {"kind": "controller"},
+    });
+    if let Some(c) = cause {
+        payload["cause"] = json!(c);
+        payload["via"] = json!("command");
+    }
+    let mut record = start::record("run.aborted", payload, actor, None, None);
     record.insert("run".into(), json!(run));
     record
 }
@@ -3074,7 +3137,11 @@ fn archive_entry(
 /// are kept beside it and sealed into the archive, and the sidecar terminal
 /// marker `aborted.json` is written. All under the run lock. A ledger name that
 /// is not a regular file gets the marker only (`abort_unreadable_ledger`).
-pub fn abort_cmd(sel: &Select) -> Outcome {
+pub fn abort_cmd_with_opts(
+    sel: &Select,
+    cause: Option<&str>,
+    deadline: Option<std::time::Instant>,
+) -> Outcome {
     let w = here()?;
     let views = runsel::all(&w.leader, &w.common);
     let run = resolve(&w, &views, sel, true)?.expect("required");
@@ -3104,6 +3171,32 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         .join("runs")
         .join(&run)
         .join("ledger.jsonl");
+    // K7 pre-genesis S5 protection (#114 #1): if `run` belongs to a `start.requested` entry
+    // in `control.jsonl` and genesis does not exist yet, NEVER bypass §3.5 via bare
+    // `close_start_journal()` — delegate to `abort_request::run_with_deadline`!
+    if std::fs::symlink_metadata(&ledger).is_err() {
+        match crate::control::find_request_id_for_run(&w.common, &run) {
+            Ok(Some(req_id)) => {
+                let dl = deadline.unwrap_or_else(|| crate::control::deadline_from_secs(20));
+                return crate::abort_request::run_with_deadline(
+                    &AbortOpts {
+                        select: Select::default(),
+                        request: Some(req_id),
+                        origin: None,
+                        cause: cause.map(str::to_owned),
+                        budget: None,
+                        request_guard: false,
+                    },
+                    dl,
+                );
+            }
+            Ok(None) => {}
+            Err(e) if crate::journal::exists(&w.common, &run) => {
+                return Err((format!("control_ledger: {e}"), 1));
+            }
+            Err(_) => {}
+        }
+    }
     if crate::journal::exists(&w.common, &run) && std::fs::symlink_metadata(&ledger).is_err() {
         if w.location.linked {
             return foreign();
@@ -3165,7 +3258,10 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
             let durable = crate::scope::publish_abort_intent(
                 &w.common,
                 &run,
-                af_core::record::AbortCause::User,
+                match cause {
+                    Some("hold") => af_core::record::AbortCause::Hold,
+                    _ => af_core::record::AbortCause::User,
+                },
             )
             .map_err(map_intent_err)?;
             if !durable {
@@ -3189,9 +3285,15 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
     let mut pending: Vec<String> = Vec::new();
     let intent_published = !crate::seams::disabled("intent");
     if intent_published {
-        let durable =
-            crate::scope::publish_abort_intent(&w.common, &run, af_core::record::AbortCause::User)
-                .map_err(map_intent_err)?;
+        let durable = crate::scope::publish_abort_intent(
+            &w.common,
+            &run,
+            match cause {
+                Some("hold") => af_core::record::AbortCause::Hold,
+                _ => af_core::record::AbortCause::User,
+            },
+        )
+        .map_err(map_intent_err)?;
         if !durable {
             pending.push("intent_durability".to_owned());
         }
@@ -3215,8 +3317,17 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         crate::seams::fault("abort.killed")?;
     }
 
-    crate::managed::abort_stop(&run);
-    let lock = match dir.lock_timeout(std::time::Duration::from_secs(5)) {
+    match deadline {
+        Some(d) => crate::managed::abort_stop_until(&run, d),
+        None => crate::managed::abort_stop(&run),
+    }
+    let lock_wait = match deadline {
+        Some(d) => d
+            .saturating_duration_since(std::time::Instant::now())
+            .min(std::time::Duration::from_secs(5)),
+        None => std::time::Duration::from_secs(5),
+    };
+    let lock = match dir.lock_timeout(lock_wait) {
         Ok(lock) => lock,
         Err(e) => {
             if af_install::status::lock_replaced(&run_path) {
@@ -3393,7 +3504,7 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
         }
         match dir.append_locked(
             &lock,
-            aborted_record(&run, principal),
+            aborted_record(&run, principal, cause),
             read.ledger.tail_hash(),
         ) {
             Ok(seq) => {

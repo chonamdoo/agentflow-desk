@@ -2522,8 +2522,18 @@ pub(crate) fn stop_replaced(records: &[Record], task: &str, attempt: u64) -> boo
 
 /// Cancel running branch generations (one task, or all for abort): an
 /// `attempt.cancelled` and a stop request to the original supervisor only.
-fn cancel_branches(cx: &Context, requested: Option<&str>) -> Outcome {
-    let lock = cx.dir.lock().map_err(io_fail)?;
+fn cancel_branches(
+    cx: &Context,
+    requested: Option<&str>,
+    deadline: Option<std::time::Instant>,
+) -> Outcome {
+    let lock = match deadline {
+        Some(d) => cx
+            .dir
+            .lock_timeout(d.saturating_duration_since(std::time::Instant::now()))
+            .map_err(io_fail)?,
+        None => cx.dir.lock().map_err(io_fail)?,
+    };
     let records = cx.read()?;
     if runsel::ended(&records) {
         return Err(fail("managed run has ended; nothing signalled"));
@@ -2564,10 +2574,24 @@ fn cancel_branches(cx: &Context, requested: Option<&str>) -> Outcome {
 }
 
 fn cancel(cx: &Context, requested: Option<&str>) -> Outcome {
+    cancel_with_deadline(cx, requested, None)
+}
+
+fn cancel_with_deadline(
+    cx: &Context,
+    requested: Option<&str>,
+    deadline: Option<std::time::Instant>,
+) -> Outcome {
     if parallel(&cx.read()?) {
-        return cancel_branches(cx, requested);
+        return cancel_branches(cx, requested, deadline);
     }
-    let lock = cx.dir.lock().map_err(io_fail)?;
+    let lock = match deadline {
+        Some(d) => cx
+            .dir
+            .lock_timeout(d.saturating_duration_since(std::time::Instant::now()))
+            .map_err(io_fail)?,
+        None => cx.dir.lock().map_err(io_fail)?,
+    };
     let records = cx.read()?;
     let (task, a) = allocated(&records).ok_or_else(unknown)?;
     if requested.is_some_and(|wanted| wanted != task) {
@@ -2667,6 +2691,12 @@ pub(crate) fn abort_stop(run: &str) {
         let _ = cx.dir.confirm_durable(&lock);
     }
     let _ = signal_supervisor(&records, a);
+}
+
+pub(crate) fn abort_stop_until(run: &str, deadline: std::time::Instant) {
+    if let Ok(cx) = Context::open(run) {
+        let _ = cancel_with_deadline(&cx, None, Some(deadline));
+    }
 }
 
 pub(crate) fn has_collectible(records: &[Record]) -> bool {

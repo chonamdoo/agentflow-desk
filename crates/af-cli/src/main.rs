@@ -27,10 +27,13 @@
 //! installation runs only `status` and `abort` here.
 #![forbid(unsafe_code)]
 
+mod abort_request;
+mod board;
 mod claim;
 mod compose;
 mod conformance;
 mod contract;
+mod control;
 mod cost;
 mod decl;
 mod doctor;
@@ -53,6 +56,7 @@ mod picker;
 mod plan;
 mod principal;
 mod project;
+mod publish;
 mod recorder;
 mod render_cmd;
 mod review;
@@ -74,6 +78,7 @@ mod stopgate;
 mod store;
 mod summary;
 mod test_first;
+mod tools;
 mod verify;
 mod watch;
 
@@ -136,7 +141,7 @@ const USAGE: &str = "usage: af --version | af kit assets --list | af boundary --
 
 /// Every verb of design §6 (and the v1 compatibility verbs): a directory
 /// with one of these names never shadows the command (#200).
-const KNOWN: [&str; 40] = [
+const KNOWN: [&str; 43] = [
     "abort",
     "boundary",
     "cancel",
@@ -176,13 +181,16 @@ const KNOWN: [&str; 40] = [
     "work",
     "worktree",
     "help",
+    "publish",
+    "reconcile",
+    "tools",
     "--version",
 ];
 
 /// Commands the origin runs itself (packaging r1 §4.2). `host` is the
 /// read-only adapter view (design §8.2): a pure function of its input, like
 /// `boundary`.
-const SELF_HANDLED: [&str; 10] = [
+const SELF_HANDLED: [&str; 12] = [
     "--version",
     "install",
     "uninstall",
@@ -193,6 +201,8 @@ const SELF_HANDLED: [&str; 10] = [
     "scope",
     "work",
     "abort",
+    "reconcile",
+    "tools",
 ];
 
 /// Commands that still run here when the installation does not verify.
@@ -235,11 +245,14 @@ enum Command {
     Decl(decl::DeclCommand),
     Scope(scope::ScopeCommand),
     Work(scope::WorkOpts),
-    Abort(lifecycle::Select),
+    Abort(lifecycle::AbortOpts),
     VerifyDone(lifecycle::Select),
     Install(Vec<String>),
     Uninstall(Vec<String>),
     Status(lifecycle::StatusOpts),
+    Publish(publish::PublishOpts),
+    Tools(tools::ToolsCommand),
+    Reconcile(Vec<String>),
     Schema(&'static str),
     PlanSubmit(plan::PlanOpts),
     Render(render_cmd::RenderOpts),
@@ -361,6 +374,9 @@ fn parse(args: &[String]) -> Option<Command> {
         ["run", "install", ..] => Some(Command::Install(args[2..].to_vec())),
         ["uninstall", ..] => Some(Command::Uninstall(args[1..].to_vec())),
         ["status", rest @ ..] => lifecycle::parse_status(rest).map(Command::Status),
+        ["publish", rest @ ..] => publish::parse(rest).map(Command::Publish),
+        ["tools", rest @ ..] => tools::parse_tools(rest).map(Command::Tools),
+        ["reconcile", ..] => Some(Command::Reconcile(args[1..].to_vec())),
         ["spec", rest @ ..] => recorder::parse_spec(rest).map(Command::Recorder),
         ["policy", rest @ ..] => recorder::parse_policy(rest).map(Command::Recorder),
         ["decision", rest @ ..] => recorder::parse_decision(rest).map(Command::Recorder),
@@ -686,6 +702,23 @@ pub(crate) fn exit_code(decision: &Decision) -> u8 {
 }
 
 fn run(command: &Command) -> Outcome {
+    // Out-of-scope tombstoned-request sweep before all lock-taking commands (CONTRACTS.md §6.6).
+    // `Start` invokes sweep after Step 0 argument validation (#83 #10), and `Abort` accounts
+    // sweep inside its single `--budget` deadline (#83 #7).
+    if matches!(
+        command,
+        Command::Continue(_)
+            | Command::PlanSubmit(_)
+            | Command::Recorder(_)
+            | Command::Managed(_)
+            | Command::VerifyDone(_)
+            | Command::Gc(true)
+            | Command::Stack(_)
+            | Command::Skill(_)
+            | Command::Publish(_)
+    ) {
+        control::sweep_current_repo();
+    }
     match command {
         Command::Replay(run) => replay(run),
         Command::ReplayExport(file) => export::replay_export(file),
@@ -699,11 +732,32 @@ fn run(command: &Command) -> Outcome {
         Command::Decl(command) => decl::run(command),
         Command::Scope(command) => scope::run(command),
         Command::Work(opts) => scope::run_work(opts),
-        Command::Abort(sel) => lifecycle::abort_cmd(sel),
+        Command::Abort(opts) => {
+            if opts.request_guard {
+                control::run_request_guard_cmd()
+            } else if opts.request.is_some() || opts.origin.is_some() {
+                abort_request::run(opts)
+            } else {
+                let budget_deadline = control::deadline_from_secs(opts.budget.unwrap_or(20));
+                let sweep_cap = budget_deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_secs(2));
+                control::sweep_current_repo_capped(sweep_cap);
+                lifecycle::abort_cmd_with_opts(
+                    &opts.select,
+                    opts.cause.as_deref(),
+                    Some(budget_deadline),
+                )
+            }
+        }
         Command::VerifyDone(sel) => lifecycle::verify_done_cmd(sel),
         Command::LauncherAsBare(word) => launcher_as_bare(word),
         Command::Install(args) => install(args),
         Command::Uninstall(args) => uninstall(args),
+        Command::Status(sel) if sel.board => board::status_board_cmd(sel),
+        Command::Publish(opts) => publish::run(opts),
+        Command::Tools(cmd) => tools::run(cmd),
+        Command::Reconcile(args) => control::reconcile_cmd(args),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))
@@ -776,8 +830,11 @@ fn main() -> ExitCode {
         }
     }
     if relayable(&args) {
+        // CONTRACTS.md §14:707: every relayable verb requires `afdesk/1` on the target kit;
+        // only SELF_HANDLED verbs (`abort`, `reconcile`, `scope`, `work`, `tools`, etc.) bypass relay.
+        let required_cap = (!seams::disabled("relay_capability")).then_some("afdesk/1");
         let relay = match std::env::current_dir() {
-            Ok(cwd) => af_install::relay(&cwd),
+            Ok(cwd) => af_install::relay_with_cap(&cwd, required_cap),
             Err(e) => af_install::Relay::NotFound(format!("working directory: {e}")),
         };
         let (word, why) = match relay {
@@ -793,6 +850,23 @@ fn main() -> ExitCode {
                     path.display()
                 );
                 return ExitCode::from(1);
+            }
+            af_install::Relay::KitTooOld {
+                required,
+                installed,
+            } => {
+                if args[0] == "hook" {
+                    let _ = writeln!(
+                        io::stderr().lock(),
+                        "af hook: kit_too_old: installed kit lacks capability {required:?} (has {installed:?}); no judgement made"
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "af: kit_too_old: installed kit lacks required capability {required:?} (installed: {installed:?}) — run `af install` to upgrade"
+                );
+                return ExitCode::from(78);
             }
             af_install::Relay::NotFound(why) => ("found", why),
             af_install::Relay::Unverified(why) => ("verified", why),
@@ -844,7 +918,14 @@ fn main() -> ExitCode {
     let Some(command) = parse(&args) else {
         let mut stderr = io::stderr().lock();
         let shown = args.join(" ");
-        let _ = writeln!(stderr, "af: unknown or unsupported command: {shown:?}");
+        if args.first().is_some_and(|w| w == "abort") {
+            let _ = writeln!(
+                stderr,
+                "af: invalid_args: invalid abort arguments: {shown:?}"
+            );
+        } else {
+            let _ = writeln!(stderr, "af: unknown or unsupported command: {shown:?}");
+        }
         let _ = writeln!(stderr, "{USAGE}");
         return ExitCode::from(2);
     };

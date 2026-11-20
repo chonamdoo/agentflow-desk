@@ -120,7 +120,18 @@ fn kit_checks(layout: &Layout, record: &KitRecord, out: &mut Vec<Check>) {
             ));
         }
         let binary = std::fs::canonicalize(record.binary_path()).ok();
-        for link in record.links() {
+        let mut links = record.links();
+        if record.has_capability("afdesk/1") {
+            let leader_afx = layout.leader.join(".agent-flow/bin/afx");
+            if !links.contains(&leader_afx) {
+                links.push(leader_afx);
+            }
+            let kit_afx = layout.common.join("agent-flow/kit/bin/afx");
+            if !links.contains(&kit_afx) {
+                links.push(kit_afx);
+            }
+        }
+        for link in links {
             let subject = link
                 .strip_prefix(&layout.leader)
                 .map_or_else(|_| link.display().to_string(), |p| p.display().to_string());
@@ -333,7 +344,10 @@ fn pin_state(pin: &Value) -> Result<bool, String> {
     if !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return Err(format!("{path} is not an executable file"));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    // FIFO/symlink-safe bounded read (`O_NOFOLLOW|O_NONBLOCK` on resolved canonical file, #158 M6).
+    let canon = std::fs::canonicalize(path).map_err(|e| format!("{path}: {e}"))?;
+    let bytes = crate::control::read_regular_file_limited(&canon, 256 * 1024 * 1024)
+        .map_err(|e| format!("{path}: {e}"))?;
     Ok(af_install::fsutil::sha256_hex(&bytes) == pin["sha256"].as_str().unwrap_or(""))
 }
 
@@ -1013,8 +1027,22 @@ pub fn run(refresh: bool) -> Outcome {
             "agent-flow is not installed in this repository (`af install`)",
             "af install",
         ));
+        let pending_cleanup = match crate::control::pending_request_cleanups(&common) {
+            Ok(items) => items,
+            Err(e) => {
+                let msg = format!("repository control ledger is corrupt or unreadable: {e}");
+                checks.push(check(
+                    "control.ledger",
+                    Warning,
+                    "control.jsonl",
+                    msg.clone(),
+                    "inspect <common>/agent-flow/control.jsonl",
+                ));
+                vec![json!({"pending": ["control_ledger"], "error": msg})]
+            }
+        };
         let (mut body, code) = body(false, hosts, checks);
-        attach_scope_fields(&mut body, &leader, &common, &cwd);
+        attach_scope_fields(&mut body, &leader, &common, &cwd, pending_cleanup);
         return Ok((line(&body), code));
     };
     kit_checks(&layout, &record, &mut checks);
@@ -1045,22 +1073,90 @@ pub fn run(refresh: bool) -> Outcome {
     if let Err(why) = pricing_checks(&runs, profile.as_ref(), today(), &mut checks) {
         checks.push(failed("pricing", &why));
     }
+    let pending_cleanup = match crate::control::pending_request_cleanups(&common) {
+        Ok(items) => items,
+        Err(e) => {
+            let msg = format!("repository control ledger is corrupt or unreadable: {e}");
+            checks.push(check(
+                "control.ledger",
+                Warning,
+                "control.jsonl",
+                msg.clone(),
+                "inspect <common>/agent-flow/control.jsonl",
+            ));
+            vec![json!({"pending": ["control_ledger"], "error": msg})]
+        }
+    };
     let (mut body, code) = body(true, hosts, checks);
-    attach_scope_fields(&mut body, &leader, &common, &cwd);
+    attach_scope_fields(&mut body, &leader, &common, &cwd, pending_cleanup);
     Ok((line(&body), code))
 }
 
-fn attach_scope_fields(body: &mut Value, leader: &Path, common: &Path, cwd: &Path) {
+fn attach_scope_fields(
+    body: &mut Value,
+    leader: &Path,
+    common: &Path,
+    cwd: &Path,
+    mut req_pending: Vec<Value>,
+) {
     let scope = crate::scope::doctor_scope_json(leader, common, cwd);
     let self_info = crate::scope::doctor_self_json();
-    let pending = Value::Array(crate::scope::pending_cleanup_entries(leader, common));
+    // Union board & scope pending entries per run ID so neither hides the other (#158 M10).
+    let mut by_run: BTreeMap<
+        String,
+        (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<String>,
+        ),
+    > = BTreeMap::new();
+    let mut other_entries = Vec::new();
+    for entry in crate::board::pending_run_cleanups_ro(leader, common)
+        .into_iter()
+        .chain(crate::scope::pending_cleanup_entries(leader, common))
+    {
+        if let Some(rid) = entry["run"].as_str() {
+            let (p_set, r_set) = by_run.entry(rid.to_owned()).or_default();
+            if let Some(arr) = entry["pending"].as_array() {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    p_set.insert(item.to_owned());
+                }
+            }
+            if let Some(arr) = entry["recovery"].as_array() {
+                for item in arr.iter().filter_map(Value::as_str) {
+                    if item != "next_af_call" {
+                        r_set.insert(item.to_owned());
+                    }
+                }
+            }
+        } else {
+            other_entries.push(entry);
+        }
+    }
+    for (rid, (p_set, r_set)) in by_run {
+        req_pending.push(json!({
+            "run": rid,
+            "pending": p_set.into_iter().collect::<Vec<_>>(),
+            "recovery": r_set.into_iter().collect::<Vec<_>>(),
+        }));
+    }
+    req_pending.extend(other_entries);
+    let pending = Value::Array(req_pending);
+    let recovery = json!({"timer": crate::control::systemd_user_timer_available()});
+    let limits = json!([
+        "no_outside_call",
+        "run_without_scope_template",
+        "grade_c_d",
+        "managed_task",
+    ]);
     if let Some(doc) = body
         .as_object_mut()
         .and_then(|obj| obj.get_mut("doctor"))
         .and_then(Value::as_object_mut)
     {
         doc.insert("scope".to_owned(), scope);
+        doc.insert("recovery".to_owned(), recovery);
         doc.insert("self".to_owned(), self_info);
+        doc.insert("limits".to_owned(), limits);
         doc.insert("pending_cleanup".to_owned(), pending);
     }
 }

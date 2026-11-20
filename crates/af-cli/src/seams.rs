@@ -54,7 +54,7 @@ pub const FAULT_POINTS: &[&str] = &[
     "reconcile.emptied",
 ];
 
-/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 22 devices).
+/// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13 (4 subjects + 23 devices).
 #[allow(dead_code)] // Wired incrementally across K1-K7; verified by selftest and unit tests.
 pub const DISABLE_DEVICES: &[&str] = &[
     "sweep",
@@ -84,6 +84,7 @@ pub const DISABLE_DEVICES: &[&str] = &[
     "start_scope",
     "start_scope_unique",
     "origin_single_run",
+    "relay_capability",
 ];
 
 #[cfg(feature = "test-seams")]
@@ -187,6 +188,24 @@ mod imp {
             return Ok(None);
         };
         parse_fault_action(&spec, point)
+    }
+
+    /// Read-only fault check: honors `AF_TEST_FAULT` without writing `AF_TEST_FAULT_LOG` (#158 M6).
+    pub fn fault_quiet(point: &str) -> Result<(), (String, u8)> {
+        let Ok(spec) = std::env::var("AF_TEST_FAULT") else {
+            return Ok(());
+        };
+        if spec.trim().is_empty() {
+            return Ok(());
+        }
+        match parse_fault_action(&spec, point).map_err(|e| (e, 1))? {
+            Some(FaultAction::Fail) => Err((format!("injected fault {point}:fail"), 1)),
+            Some(FaultAction::Kill) => {
+                let _ = kill_process(getpid(), Signal::KILL);
+                std::process::exit(137);
+            }
+            _ => Ok(()),
+        }
     }
 
     pub fn fault(point: &str) -> Result<(), (String, u8)> {
@@ -378,6 +397,11 @@ mod imp {
     }
 
     #[inline]
+    pub fn fault_quiet(_point: &str) -> Result<(), (String, u8)> {
+        Ok(())
+    }
+
+    #[inline]
     pub fn fault_fail(_point: &str) -> bool {
         false
     }
@@ -412,6 +436,11 @@ mod imp {
 #[allow(dead_code)] // Called by K1-K7 packages as fault points land.
 pub fn fault(point: &str) -> Result<(), (String, u8)> {
     imp::fault(point)
+}
+
+/// Read-only fault-injection check (`AF_TEST_FAULT` only; never writes `AF_TEST_FAULT_LOG`, #158 M6).
+pub fn fault_quiet(point: &str) -> Result<(), (String, u8)> {
+    imp::fault_quiet(point)
 }
 
 /// Returns `true` ONLY when `AF_TEST_FAULT` explicitly matched `:fail` for `point`
@@ -498,7 +527,7 @@ mod tests {
         let points: BTreeSet<&str> = FAULT_POINTS.iter().copied().collect();
         let devices: BTreeSet<&str> = DISABLE_DEVICES.iter().copied().collect();
         assert_eq!(points.len(), 40);
-        assert_eq!(devices.len(), 27);
+        assert_eq!(devices.len(), 28);
         assert!(points.contains("seams.selftest"));
         assert!(points.contains("reconcile.emptied"));
         assert!(devices.contains("origin_single_run"));

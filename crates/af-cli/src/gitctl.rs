@@ -9,6 +9,7 @@
 //! never carry it. The caller's locale never reaches git, and git's never
 //! reaches anything else (the environment is per call).
 
+use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -18,6 +19,37 @@ use af_boundary::snapshot;
 use af_install::kitjson::KitRecord;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
+
+thread_local! {
+    static CALL_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// RAII guard capping all `Ctl` git invocations on the current thread to `deadline`
+/// (CONTRACTS.md §3.5, §12).
+pub struct DeadlineGuard {
+    prev: Option<Instant>,
+}
+
+impl DeadlineGuard {
+    pub fn enter(deadline: Instant) -> Self {
+        let prev = CALL_DEADLINE.with(|c| {
+            let old = c.get();
+            let capped = match old {
+                Some(p) => p.min(deadline),
+                None => deadline,
+            };
+            c.set(Some(capped));
+            old
+        });
+        Self { prev }
+    }
+}
+
+impl Drop for DeadlineGuard {
+    fn drop(&mut self) {
+        CALL_DEADLINE.with(|c| c.set(self.prev));
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -79,11 +111,12 @@ impl Ctl {
         })
     }
 
-    /// The same git for the boundary snapshot (observation env).
+    /// The same git for the boundary snapshot (observation env, with PDEATHSIG).
     pub fn snapshot_git(&self) -> snapshot::Git {
         snapshot::Git {
             path: self.path.clone(),
             gitconfig: self.gitconfig.clone(),
+            spawn_fn: Some(af_sandbox::spawn_with_pdeathsig),
         }
     }
 
@@ -136,26 +169,32 @@ impl Ctl {
             command.env("HOME", home);
         }
         let what = args.first().copied().unwrap_or("");
-        let mut child = command.spawn().map_err(|e| Failure {
+        let mut child = af_sandbox::spawn_with_pdeathsig(&mut command).map_err(|e| Failure {
             detail: format!("git {what}: cannot run {}: {e}", self.path.display()),
         })?;
         let mut stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
-        let out = std::thread::spawn(move || {
+        let (out_tx, out_rx) = std::sync::mpsc::channel();
+        let (err_tx, err_rx) = std::sync::mpsc::channel();
+        let _out_handle = std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = stdout.read_to_end(&mut buf);
-            buf
+            let _ = out_tx.send(buf);
         });
-        let err = std::thread::spawn(move || {
+        let _err_handle = std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = stderr.take(64 * 1024).read_to_end(&mut buf);
-            buf
+            let _ = err_tx.send(buf);
         });
         let start = Instant::now();
+        let call_deadline = match CALL_DEADLINE.with(Cell::get) {
+            Some(d) => (start + TIMEOUT).min(d),
+            None => start + TIMEOUT,
+        };
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break status,
-                Ok(None) if start.elapsed() < TIMEOUT => {
+                Ok(None) if Instant::now() < call_deadline => {
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 _ => {
@@ -167,8 +206,16 @@ impl Ctl {
                 }
             }
         };
-        let out = out.join().unwrap_or_default();
-        let err = err.join().unwrap_or_default();
+        let drain_grace = call_deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50));
+        let out = out_rx.recv_timeout(drain_grace).map_err(|_| Failure {
+            detail: format!("git {what}: timed out draining stdout"),
+        })?;
+        let err_grace = call_deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50));
+        let err = err_rx.recv_timeout(err_grace).unwrap_or_default();
         Ok((status.code().unwrap_or(-1), out, err))
     }
 

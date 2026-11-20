@@ -104,6 +104,11 @@ pub enum Relay {
     /// installed binary called directly (same fd checks, never the inode
     /// alone).
     Unverified(String),
+    /// Installed kit verified but lacks required capability (CONTRACTS.md §14 -> exit 78).
+    KitTooOld {
+        required: String,
+        installed: Vec<String>,
+    },
 }
 
 /// The installed binary runs from a place other than its recorded path
@@ -144,28 +149,70 @@ fn stale_warning(record: &KitRecord) -> Option<String> {
 }
 
 pub fn relay(cwd: &Path) -> Relay {
+    relay_with_cap(cwd, None)
+}
+
+/// Resolve relay target like [`relay`], additionally enforcing `required_cap`
+/// against `kit.json`'s `kit.capabilities` (CONTRACTS.md §14).
+pub fn relay_with_cap(cwd: &Path, required_cap: Option<&str>) -> Relay {
     match af_git::task::journal::managed_cwd(cwd) {
         Ok(Some(_)) => return Relay::Unverified("managed task data cannot supply a controller installation; use the registered controller workspace".into()),
         Err(_) => return Relay::Unverified("managed task registration cannot be verified; use the controller workspace for status or recovery".into()),
         Ok(None) => {}
     }
     if let Some(own) = self_installation() {
-        return match own {
+        match own {
             // One fd: the file verify_binary() opened and checked must be the
             // inode this process executes (no second open in between).
-            Installed::Present(record) if self_moved(&record) => Relay::Unverified(status::moved(
-                Path::new(record.value["root"]["leader"].as_str().unwrap_or("")),
-            )),
+            Installed::Present(record) if self_moved(&record) => {
+                return Relay::Unverified(status::moved(Path::new(
+                    record.value["root"]["leader"].as_str().unwrap_or(""),
+                )));
+            }
             Installed::Present(record) => match launcher::verify_binary(&record) {
-                Ok(file) if launcher::is_running(&file) => Relay::Here,
-                Ok(_) => {
-                    Relay::Unverified("this binary is not the recorded installed binary".into())
+                Ok(file) if launcher::is_running(&file) => {
+                    // CONTRACTS.md §14 (#158 B16): verify cwd belongs to THIS kit's repository;
+                    // if cwd is inside a different repository, fall through to inspect THAT
+                    // repository's kit.json and capabilities instead of bypassing relay!
+                    let own_common = record.value["root"]["common_dir"]
+                        .as_str()
+                        .map(PathBuf::from)
+                        .and_then(|cp| std::fs::canonicalize(cp).ok());
+                    let cwd_common = af_git::common_dir(cwd)
+                        .ok()
+                        .and_then(|cp| std::fs::canonicalize(cp).ok());
+                    let same_repo = match (&own_common, &cwd_common) {
+                        (Some(a), Some(b)) => a == b,
+                        (_, None) => true,
+                        _ => false,
+                    };
+                    if same_repo {
+                        if let Some(cap) = required_cap
+                            && !record.has_capability(cap)
+                        {
+                            return Relay::KitTooOld {
+                                required: cap.to_owned(),
+                                installed: record
+                                    .capabilities()
+                                    .into_iter()
+                                    .map(str::to_owned)
+                                    .collect(),
+                            };
+                        }
+                        return Relay::Here;
+                    }
+                    // Foreign cwd repository: fall through to target repo relay + capability check.
                 }
-                Err(why) => Relay::Unverified(why),
+                Ok(_) => {
+                    return Relay::Unverified(
+                        "this binary is not the recorded installed binary".into(),
+                    );
+                }
+                Err(why) => return Relay::Unverified(why),
             },
-            Installed::Damaged(why) => Relay::Unverified(why),
-            Installed::Missing => Relay::Unverified("kit.json is missing".into()),
-        };
+            Installed::Damaged(why) => return Relay::Unverified(why),
+            Installed::Missing => return Relay::Unverified("kit.json is missing".into()),
+        }
     }
     let common = match af_git::common_dir(cwd) {
         Ok(c) => c,
@@ -185,7 +232,24 @@ pub fn relay(cwd: &Path) -> Relay {
                 return Relay::Unverified(status::moved(&from));
             }
             match launcher::verify_binary(&record) {
-                Ok(file) => Relay::Exec(file, record.binary_path(), stale_warning(&record)),
+                Ok(file) => {
+                    if let Some(cap) = required_cap
+                        && !record.has_capability(cap)
+                    {
+                        return Relay::KitTooOld {
+                            required: cap.to_owned(),
+                            installed: record
+                                .capabilities()
+                                .into_iter()
+                                .map(str::to_owned)
+                                .collect(),
+                        };
+                    }
+                    if launcher::is_running(&file) {
+                        return Relay::Here;
+                    }
+                    Relay::Exec(file, record.binary_path(), stale_warning(&record))
+                }
                 Err(why) => Relay::Unverified(why),
             }
         }

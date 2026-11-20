@@ -2162,9 +2162,14 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
         if binary_current.as_deref() != Some(origin.bytes) || binary_bad_meta {
             writer.write(BINARY, origin.bytes, 0o755, Some(binary_planned.as_deref()))?;
         }
+        // Sibling `afx -> af` inside kit/bin (CONTRACTS.md §14, M0 K20).
+        let kit_afx = leader.join(".git/agent-flow/kit/bin/afx");
+        if std::fs::read_link(&kit_afx).ok().as_deref() != Some(Path::new("af")) {
+            writer.symlink(Path::new("af"), ".git/agent-flow/kit/bin/afx")?;
+        }
 
         root.ensure_dir(Path::new(".agent-flow/bin"), 0o755)?;
-        for name in ["af", "agent-flow"] {
+        for name in ["af", "afx", "agent-flow"] {
             let rel = format!(".agent-flow/bin/{name}");
             let link = leader.join(&rel);
             match std::fs::symlink_metadata(&link) {
@@ -2185,7 +2190,9 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 }
                 Err(_) => writer.symlink(&binary_path, &rel)?,
             }
-            links.push(link.to_string_lossy().into_owned());
+            if name != "afx" {
+                links.push(link.to_string_lossy().into_owned());
+            }
         }
 
         for asset in &assets {
@@ -2494,6 +2501,7 @@ pub fn install(opts: &Options, cwd: &Path, env: &state_root::Env, origin: &Origi
                 "version": origin.version,
                 "target": target_triple(),
                 "artifact_digest": origin_digest,
+                "capabilities": ["afdesk/1"],
                 "build": build_provenance(),
             },
             "kit_origin": {
