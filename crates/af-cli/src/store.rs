@@ -368,6 +368,9 @@ impl RunDir {
     /// The ledger bytes; a missing ledger file reads as no bytes (which
     /// `af-core` reports as corruption, never as an empty run).
     pub fn read_ledger(&self) -> io::Result<Vec<u8>> {
+        if crate::seams::fault_fail("ledger.corrupt_on_read") {
+            return Ok(b"{corrupt\n".to_vec());
+        }
         let fd = match openat(
             &self.dir,
             LEDGER,
@@ -478,6 +481,47 @@ impl RunDir {
                 owner_dir,
             })
         }
+    }
+
+    /// Acquire the run lock with CONTRACTS.md §6.5 holder kill: wait up to `wait`
+    /// (bounded by `deadline`), if timed out kill the verified `/proc/locks` holder
+    /// via pidfd (unless `AF_TEST_DISABLE=lock_evidence`), then wait up to `wait` again.
+    pub fn lock_timeout_or_kill_holder(
+        &self,
+        wait: std::time::Duration,
+        deadline: std::time::Instant,
+    ) -> io::Result<RunLock> {
+        let first_wait = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(wait);
+        match self.lock_timeout(first_wait) {
+            Ok(lock) => return Ok(lock),
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+            Err(e) => return Err(e),
+        }
+        if std::time::Instant::now() >= deadline || crate::seams::disabled("lock_evidence") {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("run {} lock held past deadline", self.run),
+            ));
+        }
+        if let Ok(fd) = openat(
+            &self.dir,
+            LOCK,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) && let Ok(st) = fstat(&fd)
+            && rustix::fs::FileType::from_raw_mode(st.st_mode).is_file()
+            && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|a| a.st_dev == st.st_dev && a.st_ino == st.st_ino)
+        {
+            let file = File::from(fd);
+            let _ = crate::control::kill_lock_holder_on_file(&file, deadline);
+        }
+        let second_wait = deadline
+            .saturating_duration_since(std::time::Instant::now())
+            .min(wait);
+        self.lock_timeout(second_wait)
     }
 
     /// [`RunDir::lock`] but giving up after `timeout` (design §32.9 L1): the

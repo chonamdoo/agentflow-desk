@@ -827,6 +827,19 @@ fn stale_lock(w: &Where, entry: &str, min: u64) -> Result<Option<StaleLock>, (St
             2,
         ));
     }
+    let ws_dir_from_gitdir = std::fs::read_to_string(entry_path.join("gitdir"))
+        .ok()
+        .and_then(|s| Path::new(s.trim()).parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| w.location.top.clone());
+    if crate::reconcile::outside_git_using_worktree(&ws_dir_from_gitdir, &entry_path) {
+        return Err((
+            format!(
+                "{} is held by a git process outside scope (git_running_outside_scope) — not removed",
+                display.display()
+            ),
+            2,
+        ));
+    }
     let mtime = st.st_mtime;
     let age = now_secs().saturating_sub(u64::try_from(mtime).unwrap_or(0));
     if age < min {
@@ -1000,15 +1013,15 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         ));
     }
     let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
-    // Out-of-scope sweep of other runs with pending abort intent (CONTRACTS.md §5.3, §6.6).
+    // Out-of-scope sweep of other runs with pending cleanup (CONTRACTS.md §5.3, §6.6).
     if !principal::is_in_scope(Some(&w.common), Some(&run))
         || crate::seams::disabled("inleaf_no_sweep")
     {
-        crate::scope::sweep_other_runs(
+        crate::reconcile::sweep_repo_until(
             &w.leader,
             &w.common,
             Some(&run),
-            std::time::Duration::from_secs(2),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
     }
     let ctl = ctl(&w.common);
@@ -3235,9 +3248,19 @@ pub fn abort_cmd_with_opts(
     }
     let run_path = w.common.join("agent-flow").join("runs").join(&run);
     let recovery_list = |common: &Path, run: &str| -> Vec<&'static str> {
+        let run_dir = common.join("agent-flow").join("runs").join(run);
         let mut r = Vec::new();
+        if crate::control::run_guard_is_valid(&run_dir) {
+            r.push("guard");
+        }
         if crate::scope::has_live_supervisor(common, run) {
             r.push("supervisor");
+        }
+        if crate::control::timer_unit_is_active_bounded(
+            &run_dir,
+            std::time::Duration::from_millis(250),
+        ) {
+            r.push("timer");
         }
         r.push("next_af_call");
         r
@@ -3283,6 +3306,14 @@ pub fn abort_cmd_with_opts(
     }
 
     let mut pending: Vec<String> = Vec::new();
+    // Step 1 (CONTRACTS.md §6.4): spawn detached run guard + arm OS timer before publishing intent.
+    let guard_dl = deadline
+        .unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20))
+        .min(std::time::Instant::now() + std::time::Duration::from_secs(2));
+    let _ = crate::reconcile::ensure_run_guard(&w.leader, &w.common, &run, guard_dl, true);
+    let _ = crate::reconcile::arm_os_timer(&w.leader, &w.common, &run);
+    crate::seams::fault("abort.guard")?;
+
     let intent_published = !crate::seams::disabled("intent");
     if intent_published {
         let durable = crate::scope::publish_abort_intent(
@@ -3321,19 +3352,39 @@ pub fn abort_cmd_with_opts(
         Some(d) => crate::managed::abort_stop_until(&run, d),
         None => crate::managed::abort_stop(&run),
     }
-    let lock_wait = match deadline {
-        Some(d) => d
-            .saturating_duration_since(std::time::Instant::now())
-            .min(std::time::Duration::from_secs(5)),
-        None => std::time::Duration::from_secs(5),
-    };
-    let lock = match dir.lock_timeout(lock_wait) {
+    let step4_dl =
+        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
+    let lock_wait = step4_dl
+        .saturating_duration_since(std::time::Instant::now())
+        .min(std::time::Duration::from_secs(5));
+    let lock = match dir.lock_timeout_or_kill_holder(lock_wait, step4_dl) {
         Ok(lock) => lock,
         Err(e) => {
             if af_install::status::lock_replaced(&run_path) {
                 return abort_replaced(&w, &run, &dir, &run_path);
             }
             if e.kind() == io::ErrorKind::TimedOut {
+                if crate::seams::disabled("empty_under_lock") {
+                    let sl = crate::scope::lookup_run_scope(&w.common, &run);
+                    let _ = crate::scope::remove_run_verify_and_caches(
+                        &w.common,
+                        &run,
+                        sl.pinned_state_root(),
+                        &[],
+                    );
+                    let _ = crate::scope::remove_all_receipts_checked(&w.common, &run);
+                    if let crate::scope::RunScopeLookup::Active { scope: sc, .. } = &sl {
+                        let _ = sc.remove();
+                    }
+                    let _ = claim::release(&w.leader, &run);
+                    let body = json!({
+                        "run": run,
+                        "action": "recorded",
+                        "appended": [],
+                        "claim_released": true,
+                    });
+                    return Ok((line(&body), 0));
+                }
                 pending.push("lock_holder".to_owned());
                 let body = json!({
                     "accepted": true,
@@ -3583,6 +3634,7 @@ pub fn abort_cmd_with_opts(
         budget_orphans_ok = false;
         if matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped) {
             drop(lock);
+            crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, &run);
             return Err(e);
         }
         if intent_published {
@@ -3595,6 +3647,7 @@ pub fn abort_cmd_with_opts(
     drop(lock);
 
     // CONTRACTS.md §6.2 steps 3–7 run STRICTLY AFTER confirming `populated 0` under lock!
+    let mut pending_structured: Vec<Value> = Vec::new();
     if empty_confirmed && budget_orphans_ok {
         if crate::scope::remove_run_verify_and_caches(
             &w.common,
@@ -3609,22 +3662,41 @@ pub fn abort_cmd_with_opts(
         if crate::scope::remove_all_receipts_checked(&w.common, &run).is_err() {
             pending.push("receipt".to_owned());
         }
+        let mut idx_done = Vec::new();
+        let grade_a_empty = !matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped);
+        let _ = crate::reconcile::cleanup_index_lock_3cond(
+            &w.common,
+            &run,
+            &read.ledger.records,
+            grade_a_empty,
+            &mut idx_done,
+            &mut pending_structured,
+        );
         if let crate::scope::RunScopeLookup::Active { scope: sc, .. } = &scope_lookup
             && !sc.remove().unwrap_or(false)
         {
             pending.push("rmdir".to_owned());
         }
-        crate::scope::remove_stale_intent_tmps(&w.common, &run);
+        let mut stale_done = Vec::new();
+        let _ = crate::reconcile::cleanup_stale_files_in_run_dir(
+            &w.common,
+            &run,
+            std::time::Duration::from_millis(200),
+            false,
+            &mut stale_done,
+        );
     }
 
-    if !pending.is_empty() {
+    if !pending.is_empty() || !pending_structured.is_empty() {
+        let mut all_pending: Vec<Value> = pending.iter().map(|s| json!(s)).collect();
+        all_pending.extend(pending_structured);
         let body = json!({
             "accepted": true,
             "run": run,
             "action": action,
             "appended": appended,
             "claim_released": released,
-            "pending": pending,
+            "pending": all_pending,
             "recovery": recovery_list(&w.common, &run),
         });
         return Ok((line(&body), 4));
@@ -3655,6 +3727,15 @@ pub fn abort_cmd_with_opts(
         // The sealed archive of a damaged ledger (`null`: no state root).
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
     }
+    if read
+        .ledger
+        .records
+        .iter()
+        .any(|r| matches!(r.payload, Payload::RunDone(_)))
+    {
+        let _ = std::fs::remove_file(run_path.join("abort.intent"));
+    }
+    crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, &run);
     Ok((line(&body), 0))
 }
 
@@ -3929,6 +4010,7 @@ fn abort_unreadable_ledger(
     if action == "marker_written" {
         body["archive"] = Value::Null;
     }
+    crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, run);
     Ok((line(&body), 0))
 }
 

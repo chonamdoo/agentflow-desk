@@ -1019,6 +1019,24 @@ fn kill_lock_holder(
     Ok(false)
 }
 
+/// Kill the current verified FLOCK holder of `lock_file` per CONTRACTS.md §6.5
+/// (`fstat` -> `/proc/locks` -> `pidfd_open` -> re-check `/proc/locks` -> `SIGKILL` + 2s wait).
+pub(crate) fn kill_lock_holder_on_file(lock_file: &File, deadline: Instant) -> io::Result<bool> {
+    match kill_lock_holder(lock_file, None, None, false, None, false, deadline) {
+        Ok(v) => Ok(v),
+        Err(LockError::Io(e)) => Err(e),
+        Err(e) => Err(io::Error::other(format!("{e}"))),
+    }
+}
+
+/// Check whether `pid` currently holds an `FLOCK` on `lock_file` via `/proc/locks` numeric `maj:min:ino`.
+/// Returns `None` if `/proc/locks` cannot be read (fail-safe: caller does not unlink).
+pub(crate) fn lock_file_has_flock_holder_pid(lock_file: &File, pid: u32) -> Option<bool> {
+    lock_file_flock_holders_checked(lock_file)
+        .ok()
+        .map(|holders| holders.contains(&pid))
+}
+
 /// Check if a process is stopped (`T` or `t`) according to `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]
 pub fn pid_is_stopped(pid: u32) -> bool {
@@ -2116,27 +2134,6 @@ pub fn run_request_guard_cmd() -> Result<(String, u8), (String, u8)> {
 
 // --- Out-of-scope tombstoned-request sweep (§6.6) -------------------------------------------
 
-/// Best-effort out-of-scope tombstoned-request sweep for the current git repo (2s cap).
-pub fn sweep_current_repo() {
-    sweep_current_repo_capped(Duration::from_secs(2));
-}
-
-/// Best-effort out-of-scope tombstoned-request sweep capped at `max_budget`.
-/// Starts the deadline timer immediately at entry before repo/scope checks (#114 #4).
-pub fn sweep_current_repo_capped(max_budget: Duration) {
-    let sweep_deadline = Instant::now() + max_budget.min(Duration::from_secs(2));
-    let Ok(cwd) = std::env::current_dir() else {
-        return;
-    };
-    let Ok(common) = af_git::common_dir(&cwd) else {
-        return;
-    };
-    let Some(leader) = af_install::target::leader_of(&common) else {
-        return;
-    };
-    sweep_tombstoned_requests_until(&leader, &common, sweep_deadline, None);
-}
-
 /// Out-of-scope tombstoned-request sweep called by lock-acquiring verbs (CONTRACTS.md §6.6).
 pub fn sweep_tombstoned_requests(
     leader: &Path,
@@ -2148,7 +2145,7 @@ pub fn sweep_tombstoned_requests(
     sweep_tombstoned_requests_until(leader, common, sweep_deadline, exclude_request);
 }
 
-fn sweep_tombstoned_requests_until(
+pub(crate) fn sweep_tombstoned_requests_until(
     leader: &Path,
     common: &Path,
     sweep_deadline: Instant,
@@ -2466,13 +2463,7 @@ pub fn pid_outside_scope(pid: u32) -> bool {
     };
     for line in cg.lines() {
         if let Some(path) = line.strip_prefix("0::") {
-            for seg in path.split('/').filter(|s| !s.is_empty()) {
-                if seg.starts_with("run-") || seg.starts_with("role-") || seg.starts_with("start-")
-                {
-                    return false;
-                }
-            }
-            return true;
+            return !cgroup_path_has_scope_segment(path.trim());
         }
     }
     true
@@ -2594,20 +2585,20 @@ pub fn read_lock_status_ro(lock_path: &Path) -> Value {
 }
 
 #[derive(Deserialize)]
-struct RunGuardPidMeta {
-    pid: u32,
+pub(crate) struct RunGuardPidMeta {
+    pub(crate) pid: u32,
     #[serde(default)]
-    start_time: u64,
+    pub(crate) start_time: u64,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     #[serde(default)]
-    since_boottime_ns: u64,
+    pub(crate) since_boottime_ns: u64,
     #[serde(default)]
-    boot_id: String,
+    pub(crate) boot_id: String,
 }
 
 /// True if a valid run-level recovery guard currently holds `<run_dir>/guard.lock`
 /// (CONTRACTS.md §6.6; strictly read-only, never calls `try_lock()`, FIFO/symlink-safe,
-/// requires non-zero `start_time`, valid `boot_id`, and outside-scope holder).
+/// requires non-zero `start_time`, valid `boot_id`, not stopped, outside-scope, and <150s).
 pub fn run_guard_is_valid(run_dir: &Path) -> bool {
     let Ok(dir_fd) = rustix::fs::open(
         run_dir,
@@ -2631,6 +2622,9 @@ pub fn run_guard_is_valid(run_dir: &Path) -> bool {
     if holders.is_empty() {
         return false;
     }
+    if crate::seams::disabled("guard_validity") {
+        return true;
+    }
     let pid_path = run_dir.join("guard.pid");
     let Ok(bytes) = read_regular_file_limited(&pid_path, MAX_OWNER_BYTES) else {
         return false;
@@ -2649,7 +2643,7 @@ pub fn run_guard_is_valid(run_dir: &Path) -> bool {
         return false;
     }
     #[cfg(target_os = "linux")]
-    if !crate::seams::disabled("guard_validity") {
+    {
         let now = boottime_ns();
         let age = now.saturating_sub(meta.since_boottime_ns);
         if meta.since_boottime_ns > 0 && age >= GUARD_MAX_AGE_NS {
@@ -2676,12 +2670,27 @@ fn fixed_systemctl_path() -> Option<&'static Path> {
 }
 
 #[cfg(target_os = "linux")]
-fn run_systemctl_bounded(args: &[&str], timeout: Duration) -> Option<i32> {
+pub(crate) fn apply_xdg_runtime_fallback(cmd: &mut std::process::Command) {
+    if std::env::var_os("XDG_RUNTIME_DIR").is_none_or(|v| v.is_empty()) {
+        let uid = rustix::process::geteuid().as_raw();
+        let fallback = format!("/run/user/{uid}");
+        if Path::new(&fallback).join("systemd").exists()
+            || Path::new(&fallback).join("bus").exists()
+        {
+            cmd.env("XDG_RUNTIME_DIR", fallback);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_systemctl_bounded(args: &[&str], timeout: Duration) -> Option<i32> {
     let bin = fixed_systemctl_path()?;
     if timeout.is_zero() {
         return None;
     }
-    let mut child = std::process::Command::new(bin)
+    let mut cmd = std::process::Command::new(bin);
+    apply_xdg_runtime_fallback(&mut cmd);
+    let mut child = cmd
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
@@ -2717,7 +2726,9 @@ pub fn systemd_user_timer_available() -> bool {
         let Some(bin) = fixed_systemctl_path() else {
             return false;
         };
-        let Ok(mut child) = std::process::Command::new(bin)
+        let mut cmd = std::process::Command::new(bin);
+        apply_xdg_runtime_fallback(&mut cmd);
+        let Ok(mut child) = cmd
             .args(["--user", "is-system-running"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -2774,10 +2785,13 @@ pub fn timer_unit_is_active_bounded(run_dir: &Path, max_wait: Duration) -> bool 
         if unit.is_empty() || unit.starts_with('-') || unit.bytes().any(|b| b == 10 || b == 0) {
             return false;
         }
-        run_systemctl_bounded(
-            &["--user", "is-active", "--quiet", unit],
-            max_wait.min(Duration::from_millis(500)),
-        ) == Some(0)
+        let timer_name = if unit.ends_with(".timer") {
+            unit.to_owned()
+        } else {
+            format!("{unit}.timer")
+        };
+        let cap = max_wait.min(Duration::from_millis(500));
+        run_systemctl_bounded(&["--user", "is-active", "--quiet", &timer_name], cap) == Some(0)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -2804,9 +2818,9 @@ pub fn self_info_json() -> Value {
     })
 }
 
-const REARM_CAP: u64 = 20;
+pub(crate) const REARM_CAP: u64 = 20;
 
-fn bump_rearm_counter(common: &Path, target_run: Option<&str>, reset: bool) -> u64 {
+pub(crate) fn bump_rearm_counter(common: &Path, target_run: Option<&str>, reset: bool) -> u64 {
     let dir = match target_run {
         Some(rid) => common.join("agent-flow").join("runs").join(rid),
         None => common.join("agent-flow"),
@@ -2827,540 +2841,6 @@ fn bump_rearm_counter(common: &Path, target_run: Option<&str>, reset: bool) -> u
         let _ = fs::rename(&tmp, &path);
     }
     next
-}
-
-fn push_pending_item(pending: &mut Vec<Value>, what: impl Into<String>, why: impl Into<String>) {
-    let what = what.into();
-    let why = why.into();
-    if !pending.iter().any(|v| {
-        v["what"].as_str() == Some(what.as_str()) && v["why"].as_str() == Some(why.as_str())
-    }) {
-        pending.push(json!({"what": what, "why": why}));
-    }
-}
-
-/// Remove stale `index.lock` on a run's integration worktree if present (#167 B2/M6, #168 m4).
-fn cleanup_run_index_lock(
-    common: &Path,
-    rid: &str,
-    done_out: &mut Vec<String>,
-) -> Result<(), String> {
-    let recs = read_run_ledger_checked(common, rid)
-        .ok()
-        .flatten()
-        .map(|b| af_core::ledger::read(&b, rid).ledger.records)
-        .unwrap_or_default();
-    let Some((_, ws_path, _, _)) = crate::runsel::integration_ws(&recs) else {
-        return Ok(());
-    };
-    let Some(gd) = crate::board::resolve_wt_git_dir(&ws_path) else {
-        return Ok(());
-    };
-    let idx = gd.join("index.lock");
-    if fs::symlink_metadata(&idx).is_ok() {
-        fs::remove_file(&idx).map_err(|e| format!("remove index.lock: {e}"))?;
-        done_out.push("index_lock".to_owned());
-    }
-    Ok(())
-}
-
-/// Remove dead stale sidecar files (`*.owner`, `guard.pid`, inactive `timer.unit`, stale
-/// `abort.intent.*.tmp`) under `<run_dir>` (#167 B2/M6, #168 m4).
-fn cleanup_run_stale_sidecars(
-    common: &Path,
-    rid: &str,
-    timer_cap: Duration,
-    done_out: &mut Vec<String>,
-) -> Result<(), String> {
-    let run_dir = common.join("agent-flow").join("runs").join(rid);
-    let mut removed_any = false;
-    crate::scope::remove_stale_intent_tmps(common, rid);
-
-    let lock_path = run_dir.join("ledger.lock");
-    let owner_path = run_dir.join("ledger.lock.owner");
-    if fs::symlink_metadata(&owner_path).is_ok() {
-        let held = read_lock_status_ro(&lock_path)["held"].as_bool() == Some(true);
-        let owner_alive = read_owner(&lock_path).is_some_and(|o| owner_is_alive(&o));
-        if !held && !owner_alive {
-            fs::remove_file(&owner_path).map_err(|e| format!("remove ledger.lock.owner: {e}"))?;
-            removed_any = true;
-        }
-    }
-
-    let guard_pid = run_dir.join("guard.pid");
-    if fs::symlink_metadata(&guard_pid).is_ok() && !run_guard_is_valid(&run_dir) {
-        fs::remove_file(&guard_pid).map_err(|e| format!("remove guard.pid: {e}"))?;
-        removed_any = true;
-    }
-
-    let timer_unit = run_dir.join("timer.unit");
-    if fs::symlink_metadata(&timer_unit).is_ok()
-        && !timer_unit_is_active_bounded(&run_dir, timer_cap)
-    {
-        fs::remove_file(&timer_unit).map_err(|e| format!("remove timer.unit: {e}"))?;
-        removed_any = true;
-    }
-
-    if removed_any {
-        done_out.push("stale_files".to_owned());
-    }
-    Ok(())
-}
-
-/// Remove a single leaf under `run.lock`: kill -> confirm `populated == false` ->
-/// `Leaf::remove() == Ok(true)` -> remove receipt. Never deletes a receipt while the leaf
-/// is still populated or present (#158 B2, #157 M1).
-fn kill_and_remove_leaf_locked(
-    common: &Path,
-    rid: &str,
-    leaf: &af_sandbox::cgroup::Leaf,
-    dl: Instant,
-) -> Result<(), String> {
-    let lname = leaf.name().to_owned();
-    let populated = leaf.populated().unwrap_or(true);
-    if populated {
-        let emptied = crate::scope::kill_leaf(leaf, common, rid, dl)
-            .map_err(|e| format!("kill_leaf({lname}): {e}"))?;
-        if !emptied {
-            return Err("leaf_still_populated".to_owned());
-        }
-    }
-    match leaf.remove() {
-        Ok(true) => {
-            crate::scope::remove_receipt_checked(common, rid, &lname)
-                .map_err(|e| format!("remove_receipt({lname}): {e}"))?;
-            Ok(())
-        }
-        Ok(false) => Err("leaf_rmdir_busy".to_owned()),
-        Err(e) => Err(format!("leaf_rmdir({lname}): {e}")),
-    }
-}
-
-/// Reconcile one run (`aborted` / `done` / `live`) according to CONTRACTS.md §6.1–§6.3.
-fn reconcile_one_run(
-    leader: &Path,
-    common: &Path,
-    rid: &str,
-    end_workers: bool,
-    dl: Instant,
-    done_out: &mut Vec<String>,
-    pending_out: &mut Vec<Value>,
-) -> &'static str {
-    let run_dir = common.join("agent-flow").join("runs").join(rid);
-    let desired = crate::board::run_desired_ro(common, rid);
-
-    match desired {
-        "aborted" => match crate::scope::reconcile_aborted_run_outcome(leader, common, rid, dl) {
-            Ok(crate::scope::ReconcileOutcome::Converged) => {
-                let timer_cap = dl
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(500));
-                if let Err(e) = cleanup_run_index_lock(common, rid, done_out) {
-                    push_pending_item(pending_out, "index_lock", e);
-                }
-                if let Err(e) = cleanup_run_stale_sidecars(common, rid, timer_cap, done_out) {
-                    push_pending_item(pending_out, "stale_files", e);
-                }
-            }
-            Ok(crate::scope::ReconcileOutcome::LockHolderPending) => {
-                push_pending_item(pending_out, "lock_holder", "run_lock_busy");
-            }
-            Ok(crate::scope::ReconcileOutcome::Pending { items, .. }) => {
-                for item in items {
-                    push_pending_item(pending_out, item, "aborted_reconcile_pending");
-                }
-            }
-            Err(e) => {
-                push_pending_item(pending_out, "reconcile_error", e.to_string());
-            }
-        },
-        "done" | "live" => {
-            let dir = match crate::store::RunDir::open(common, rid) {
-                Ok(d) => d,
-                Err(e) => {
-                    push_pending_item(pending_out, "ledger_unreadable", format!("{e}"));
-                    return desired;
-                }
-            };
-            let lock_wait = dl
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(5));
-            let Ok(_lock) = dir.lock_timeout(lock_wait) else {
-                push_pending_item(pending_out, "lock_holder", "run_lock_busy");
-                return desired;
-            };
-            let recheck_desired = crate::board::run_desired_ro(common, rid);
-            if recheck_desired != desired {
-                return recheck_desired;
-            }
-            // Compute `force_done_cleanup` strictly UNDER `run.lock` (#167 B2).
-            let has_intent_under_lock = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
-            let force_done_cleanup =
-                recheck_desired == "done" && (end_workers || has_intent_under_lock);
-
-            let mut scope_emptied = false;
-            let mut removed_dead_aux_in_live = false;
-            let mut any_live_aux_remaining = false;
-            match crate::scope::lookup_run_scope(common, rid) {
-                crate::scope::RunScopeLookup::Active { scope, .. } => {
-                    if scope.frozen().unwrap_or(false) {
-                        if scope.thaw().is_ok() {
-                            done_out.push("thaw".to_owned());
-                        } else {
-                            push_pending_item(pending_out, "thaw", "thaw_failed");
-                        }
-                    }
-                    let leaves = scope.leaves().unwrap_or_default();
-                    let mut all_leaves_gone = true;
-                    for leaf in leaves {
-                        let lname = leaf.name().to_owned();
-                        let owner_alive =
-                            crate::board::leaf_owner_alive_in_leaf_ro(common, rid, &leaf);
-                        let is_aux = crate::board::is_aux_leaf(&lname);
-                        let should_end = if recheck_desired == "done" {
-                            force_done_cleanup || is_aux || !owner_alive
-                        } else {
-                            !owner_alive
-                        };
-                        if should_end {
-                            match kill_and_remove_leaf_locked(common, rid, &leaf, dl) {
-                                Ok(()) => {
-                                    done_out.push(format!("leaf:{lname}"));
-                                    if recheck_desired == "live" && is_aux {
-                                        removed_dead_aux_in_live = true;
-                                    }
-                                }
-                                Err(why) => {
-                                    all_leaves_gone = false;
-                                    if is_aux {
-                                        any_live_aux_remaining = true;
-                                    }
-                                    push_pending_item(pending_out, format!("leaf:{lname}"), why);
-                                }
-                            }
-                        } else {
-                            all_leaves_gone = false;
-                            if is_aux {
-                                any_live_aux_remaining = true;
-                            }
-                        }
-                    }
-                    if force_done_cleanup && all_leaves_gone {
-                        if !scope.populated().unwrap_or(true) {
-                            match scope.remove() {
-                                Ok(true) => {
-                                    scope_emptied = true;
-                                    done_out.push("rmdir".to_owned());
-                                }
-                                Ok(false) => {
-                                    push_pending_item(pending_out, "rmdir", "scope_rmdir_busy");
-                                }
-                                Err(e) => {
-                                    push_pending_item(pending_out, "rmdir", format!("{e}"));
-                                }
-                            }
-                        } else {
-                            push_pending_item(pending_out, "rmdir", "scope_still_populated");
-                        }
-                    }
-                }
-                crate::scope::RunScopeLookup::NoActiveScope { .. }
-                | crate::scope::RunScopeLookup::Unscoped => {
-                    scope_emptied = true;
-                }
-                crate::scope::RunScopeLookup::Error(why) => {
-                    push_pending_item(pending_out, "scope_error", why);
-                }
-            }
-
-            if recheck_desired == "live" && removed_dead_aux_in_live && !any_live_aux_remaining {
-                let pinned_sr = af_sandbox::cgroup::read_scope_json(&run_dir)
-                    .ok()
-                    .flatten()
-                    .and_then(|sj| sj.state_root);
-                let recs = read_run_ledger_checked(common, rid)
-                    .ok()
-                    .flatten()
-                    .map(|b| af_core::ledger::read(&b, rid).ledger.records)
-                    .unwrap_or_default();
-                if crate::scope::remove_run_verify_and_caches(
-                    common,
-                    rid,
-                    pinned_sr.as_deref(),
-                    &recs,
-                )
-                .is_ok()
-                {
-                    done_out.push("verify_dir".to_owned());
-                }
-            }
-
-            if force_done_cleanup && scope_emptied {
-                let mut cleanup_ok = true;
-                if let Err(e) = crate::scope::remove_all_receipts_checked(common, rid) {
-                    cleanup_ok = false;
-                    push_pending_item(pending_out, "receipt", format!("{e}"));
-                }
-                let pinned_sr = af_sandbox::cgroup::read_scope_json(&run_dir)
-                    .ok()
-                    .flatten()
-                    .and_then(|sj| sj.state_root);
-                let recs = read_run_ledger_checked(common, rid)
-                    .ok()
-                    .flatten()
-                    .map(|b| af_core::ledger::read(&b, rid).ledger.records)
-                    .unwrap_or_default();
-                if let Err(e) = crate::scope::remove_run_verify_and_caches(
-                    common,
-                    rid,
-                    pinned_sr.as_deref(),
-                    &recs,
-                ) {
-                    cleanup_ok = false;
-                    push_pending_item(pending_out, "verify_dir", format!("{e}"));
-                } else {
-                    done_out.push("verify_dir".to_owned());
-                }
-                if let Err(e) = cleanup_run_index_lock(common, rid, done_out) {
-                    cleanup_ok = false;
-                    push_pending_item(pending_out, "index_lock", e);
-                }
-                if crate::journal::exists(common, rid) {
-                    if crate::journal::close_committed(common, rid).is_ok() {
-                        done_out.push("start_journal".to_owned());
-                    } else {
-                        cleanup_ok = false;
-                        push_pending_item(pending_out, "start_journal", "close_committed_failed");
-                    }
-                }
-                let timer_cap = dl
-                    .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(500));
-                if let Err(e) = cleanup_run_stale_sidecars(common, rid, timer_cap, done_out) {
-                    cleanup_ok = false;
-                    push_pending_item(pending_out, "stale_files", e);
-                }
-                if cleanup_ok && has_intent_under_lock {
-                    if let Err(e) = fs::remove_file(run_dir.join("abort.intent")) {
-                        if e.kind() != io::ErrorKind::NotFound {
-                            push_pending_item(pending_out, "abort_intent", format!("{e}"));
-                        }
-                    } else {
-                        done_out.push("abort_intent".to_owned());
-                    }
-                }
-            }
-        }
-        _ => {
-            push_pending_item(pending_out, "ledger_unreadable", "cannot_read_run_ledger");
-        }
-    }
-    desired
-}
-
-/// `af reconcile [--run <id> | --all] [--timeout <s>] [--end-workers] [--rearm]`
-/// (never relays; works even with no kit or baseline kit per CONTRACTS.md §3.6, §6.1–§6.3, §14).
-pub fn reconcile_cmd(args: &[String]) -> Result<(String, u8), (String, u8)> {
-    let mut target_run: Option<String> = None;
-    let mut all = false;
-    let mut timeout_s: u64 = 30;
-    let mut end_workers = false;
-    let mut rearm = false;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--all" => all = true,
-            "--end-workers" => end_workers = true,
-            "--rearm" => rearm = true,
-            "--run" => {
-                i += 1;
-                let Some(id) = args.get(i) else {
-                    return Err(("invalid_args: --run requires a run id".to_owned(), 2));
-                };
-                let Some(canon) = canonicalize_uuid(id) else {
-                    return Err((format!("invalid_args: invalid run id {id:?}"), 2));
-                };
-                target_run = Some(canon);
-            }
-            "--timeout" => {
-                i += 1;
-                let Some(val) = args.get(i) else {
-                    return Err(("invalid_args: --timeout requires seconds".to_owned(), 2));
-                };
-                timeout_s = val
-                    .parse::<u64>()
-                    .map_err(|_| (format!("invalid_args: invalid --timeout {val:?}"), 2))?;
-            }
-            other => {
-                return Err((format!("invalid_args: unknown reconcile flag {other:?}"), 2));
-            }
-        }
-        i += 1;
-    }
-    if target_run.is_some() && all {
-        return Err((
-            "invalid_args: --run and --all cannot be combined".to_owned(),
-            2,
-        ));
-    }
-
-    let w = crate::lifecycle::here()?;
-
-    if crate::principal::is_in_scope(Some(&w.common), target_run.as_deref()) {
-        return Err((
-            "in_scope: cannot run `af reconcile` from inside an execution scope".to_owned(),
-            2,
-        ));
-    }
-
-    let dl = deadline_from_secs(timeout_s);
-    let ctl = read(&w.common).map_err(|e| (format!("reconcile: control ledger error: {e}"), 1))?;
-
-    let runs_dir = w.common.join("agent-flow").join("runs");
-    if let Some(ref rid) = target_run {
-        let run_exists = fs::symlink_metadata(runs_dir.join(rid)).is_ok()
-            || ctl
-                .as_ref()
-                .is_some_and(|c| c.request_for_run(rid).is_some());
-        if !run_exists {
-            return Err((format!("no such run: {rid}"), 2));
-        }
-    }
-
-    let mut done_items: Vec<String> = Vec::new();
-    let mut pending_items: Vec<Value> = Vec::new();
-
-    if let Some(ref rid) = target_run {
-        if let Some(ref c) = ctl
-            && let Some(req) = c.request_for_run(rid)
-            && c.cancelled_by_id.contains_key(&req.request_id)
-            && !ledger_exists(&w.common, &req.run)
-        {
-            let rem = cleanup_tombstoned_request(
-                &w.leader,
-                &w.common,
-                req,
-                dl,
-                HolderKillPolicy::AfterOwnerAge,
-            );
-            if rem.is_empty() {
-                done_items.push("request_cleanup".to_owned());
-            } else {
-                for what in rem {
-                    push_pending_item(&mut pending_items, what, "request_cleanup_pending");
-                }
-            }
-        }
-    } else {
-        sweep_tombstoned_requests_until(&w.leader, &w.common, dl, None);
-    }
-
-    let mut run_ids = Vec::new();
-    if let Some(ref rid) = target_run {
-        if fs::symlink_metadata(runs_dir.join(rid)).is_ok() {
-            run_ids.push(rid.clone());
-        }
-    } else if let Ok(entries) = fs::read_dir(&runs_dir) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter_map(|e| e.file_name().into_string().ok())
-            .filter(|n| crate::runsel::is_uuidv7(n))
-            .collect();
-        names.sort();
-        run_ids = names;
-    }
-
-    let mut last_desired = "all";
-    for rid in &run_ids {
-        if Instant::now() >= dl {
-            push_pending_item(&mut pending_items, format!("run:{rid}"), "timeout");
-            break;
-        }
-        last_desired = reconcile_one_run(
-            &w.leader,
-            &w.common,
-            rid,
-            end_workers,
-            dl,
-            &mut done_items,
-            &mut pending_items,
-        );
-    }
-
-    let timer_cap = dl
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_millis(250));
-    let board_pending = crate::board::pending_run_cleanups_ro_filtered(
-        &w.leader,
-        &w.common,
-        target_run.as_deref(),
-        timer_cap,
-    );
-    for entry in board_pending {
-        let Some(rid) = entry["run"].as_str() else {
-            continue;
-        };
-        if let Some(arr) = entry["pending"].as_array() {
-            for p_what in arr.iter().filter_map(Value::as_str) {
-                push_pending_item(
-                    &mut pending_items,
-                    p_what,
-                    format!("remaining_on_run:{rid}"),
-                );
-            }
-        }
-    }
-    let req_pending = pending_request_cleanups(&w.common)
-        .map_err(|e| (format!("reconcile: control ledger error: {e}"), 1))?;
-    for entry in req_pending {
-        let req_id = entry["request_id"].as_str().unwrap_or("");
-        if let Some(ref rid) = target_run {
-            let matches_run = ctl
-                .as_ref()
-                .and_then(|c| c.request(req_id))
-                .is_some_and(|r| r.run == *rid);
-            if !matches_run {
-                continue;
-            }
-        }
-        if let Some(arr) = entry["pending"].as_array() {
-            for p_what in arr.iter().filter_map(Value::as_str) {
-                push_pending_item(
-                    &mut pending_items,
-                    p_what,
-                    format!("remaining_on_request:{req_id}"),
-                );
-            }
-        }
-    }
-
-    if rearm {
-        if pending_items.is_empty() {
-            bump_rearm_counter(&w.common, target_run.as_deref(), true);
-        } else {
-            let count = bump_rearm_counter(&w.common, target_run.as_deref(), false);
-            if count > REARM_CAP {
-                push_pending_item(
-                    &mut pending_items,
-                    "rearm_cap",
-                    format!("reconcile --rearm exceeded {REARM_CAP} attempts"),
-                );
-            }
-        }
-    }
-
-    let converged = pending_items.is_empty();
-    let mut body = json!({
-        "desired": if target_run.is_some() { last_desired } else { "all" },
-        "done": done_items,
-        "pending": pending_items,
-        "converged": converged,
-    });
-    if let Some(ref rid) = target_run {
-        body["run"] = json!(rid);
-    }
-    let code = if converged { 0 } else { 4 };
-    Ok((crate::line(&body), code))
 }
 
 #[cfg(test)]

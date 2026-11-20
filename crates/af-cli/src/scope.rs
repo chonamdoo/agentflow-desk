@@ -1574,7 +1574,7 @@ pub fn remove_stale_intent_tmps(common: &Path, run: &str) {
     }
 }
 
-fn has_residual_verify_or_cache(
+pub(crate) fn has_residual_verify_or_cache(
     common: &Path,
     run: &str,
     pinned_state_root: Option<&Path>,

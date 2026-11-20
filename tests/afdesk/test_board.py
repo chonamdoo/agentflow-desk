@@ -1433,7 +1433,12 @@ def test_board_recovery_and_doctor_pending(tmp_path: Path):
             )
             ab_k = harness.run_af_env(
                 ["abort", "--run", run.run_id],
-                env={"AF_TEST_FAULT": "abort.intent_written:kill"},
+                env={
+                    "AF_TEST_FAULT": "abort.intent_written:kill",
+                    "AF_TEST_DISABLE": ",".join(
+                        p for p in ("guard", "timer", os.environ.get("AF_TEST_DISABLE", "")) if p
+                    ),
+                },
                 cwd=repo.path,
                 binary=seam_af,
                 state_root=state,
