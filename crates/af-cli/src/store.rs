@@ -1138,16 +1138,19 @@ mod tests {
             "to a file"
         );
         std::fs::remove_file(&ledger).unwrap();
-        rustix::fs::mknodat(
-            rustix::fs::CWD,
-            &ledger,
-            rustix::fs::FileType::Fifo,
-            Mode::from_raw_mode(0o600),
-            0,
-        )
-        .unwrap();
-        assert_eq!(dir.ledger_not_regular().unwrap(), Some("fifo"));
-        std::fs::remove_file(&ledger).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            rustix::fs::mknodat(
+                rustix::fs::CWD,
+                &ledger,
+                rustix::fs::FileType::Fifo,
+                Mode::from_raw_mode(0o600),
+                0,
+            )
+            .unwrap();
+            assert_eq!(dir.ledger_not_regular().unwrap(), Some("fifo"));
+            std::fs::remove_file(&ledger).unwrap();
+        }
         let _socket = std::os::unix::net::UnixListener::bind(&ledger).unwrap();
         assert_eq!(dir.ledger_not_regular().unwrap(), Some("socket"));
         drop(_socket);

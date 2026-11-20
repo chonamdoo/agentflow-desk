@@ -3029,6 +3029,7 @@ pub(crate) enum GuardLockState {
         pid: u32,
         start_time: Option<u64>,
     },
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Invalid {
         pid: u32,
         start_time: Option<u64>,
@@ -3067,10 +3068,10 @@ pub(crate) fn inspect_guard_lock_state(run_dir: &Path) -> GuardLockState {
     #[cfg(not(target_os = "linux"))]
     {
         let holder_st = af_sandbox::supervise::start_time_of(holder_pid);
-        return GuardLockState::Valid {
+        GuardLockState::Valid {
             pid: holder_pid,
             start_time: holder_st.unwrap_or(0),
-        };
+        }
     }
     #[cfg(target_os = "linux")]
     {
@@ -3481,6 +3482,7 @@ pub fn self_info_json() -> Value {
     })
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) const REARM_CAP: u64 = 20;
 
 /// Per-run serialized (flock) & dirfd-atomic re-arm counter (cap = 20, CONTRACTS.md §6.6).
