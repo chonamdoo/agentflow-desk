@@ -1239,6 +1239,10 @@ def test_outside_continue_joins_control_leaf(tmp_path: Path) -> None:
         assert not _verify_job_dirs(ctx, started.run_id), (
             f"verify dir created BEFORE verify.joined: {_verify_job_dirs(ctx, started.run_id)}"
         )
+        run_verify_roots = list((ctx.state_root / "verify").glob(f"*/{started.run_id}"))
+        assert not run_verify_roots, (
+            f"run verify root (or .tmp-*) created BEFORE verify.joined: {run_verify_roots}"
+        )
         assert not _run_cache_dir(ctx, started.run_id).exists(), (
             "run cache dir created BEFORE verify.joined"
         )
@@ -1312,6 +1316,7 @@ def test_cancel_kills_outside_continue_without_wake(tmp_path: Path) -> None:
         harness.wait_fault(fault_log, "verify.provisioned", timeout=20.0)
         _wait_stopped(cont.pid)
 
+        t0 = time.monotonic()
         ab = harness.run_af_env(
             ["abort", "--run", started.run_id],
             cwd=ctx.path,
@@ -1343,6 +1348,8 @@ def test_cancel_kills_outside_continue_without_wake(tmp_path: Path) -> None:
             home=ctx.home,
         )
         assert ok3, why3
+        elapsed = time.monotonic() - t0
+        assert elapsed <= 30.0, f"cancel-without-wake end-to-end took {elapsed:.2f}s (> 30s)"
     finally:
         _kill_proc(cont)
         harness.run_af_env(

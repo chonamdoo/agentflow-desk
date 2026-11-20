@@ -1332,27 +1332,41 @@ pub fn check_intent_under_lock(
 
 // --- Scope / Leaf Kill Helpers (respecting AF_TEST_DISABLE=cgroup_kill) --------------------
 
-fn proc_pgid_verified(pid: u32, expected_start: u64) -> Option<i32> {
-    if !af_sandbox::still_running(pid, expected_start) {
+fn parse_proc_stat_pgid_verified(stat: &str, expected_start: u64) -> Option<i32> {
+    let after_comm = stat.rsplit_once(") ")?.1;
+    let mut fields = after_comm.split_whitespace();
+    let state = fields.next()?; // 0: state
+    if matches!(state, "Z" | "X" | "x") {
         return None;
     }
+    let _ppid = fields.next()?; // 1: ppid
+    let pgrp: i32 = fields.next()?.parse().ok()?; // 2: pgrp
+    // Field 19 after `) ` (starttime, 0-indexed from state): 19 - 3 = 16 more hops -> nth(16)
+    let start_time: u64 = fields.nth(16)?.parse().ok()?;
+    if start_time != expected_start || pgrp <= 0 {
+        return None;
+    }
+    Some(pgrp)
+}
+
+fn proc_pgid_verified(pid: u32, expected_start: u64) -> Option<i32> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    let after_comm = stat.rsplit_once(") ")?.1;
-    // Fields after `)`: state(0), ppid(1), pgrp(2), ...
-    let pgrp: i32 = after_comm.split_whitespace().nth(2)?.parse().ok()?;
-    (pgrp > 0).then_some(pgrp)
+    parse_proc_stat_pgid_verified(&stat, expected_start)
 }
 
 fn fallback_kill_direct_child(common: &Path, run: &str, leaf_name: &str) {
+    let Some(boot_id) = read_current_boot_id() else {
+        return;
+    };
     if let Ok(Some(receipt)) = read_receipt_checked(common, run, leaf_name)
-        && receipt.boot_id == current_boot_id()
+        && receipt.boot_id == boot_id
         && let Some(child) = receipt.child
         && let Some(raw_pgid) = proc_pgid_verified(child.pid, child.start_time)
         && let Some(pgid) = rustix::process::Pid::from_raw(raw_pgid)
         && pgid != rustix::process::getpgrp()
     {
-        // CONTRACTS.md §4.3 / §13: signal strictly `-pgid` of the verified direct child,
-        // NEVER falling back to single-PID kill.
+        // CONTRACTS.md §4.3 / §13: signal strictly `-pgid` of the verified direct child
+        // from a single `/proc/<pid>/stat` snapshot, NEVER falling back to single-PID kill.
         let _ = rustix::process::kill_process_group(pgid, rustix::process::Signal::KILL);
     }
 }
@@ -1383,18 +1397,21 @@ pub fn remove_run_caches_only(
     pinned_state_root: Option<&Path>,
 ) -> io::Result<()> {
     let mut first_err: Option<io::Error> = None;
-    for path in [
-        pinned_state_root.map(|sr| sr.join("cache").join(run)),
-        Some(common.join("agent-flow").join("cache").join(run)),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        match fs::remove_dir_all(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) if first_err.is_none() => first_err = Some(e),
-            Err(_) => {}
+    if let Err(e) = remove_dir_tree_nofollow(common, &["agent-flow", "cache"], run) {
+        first_err.get_or_insert(e);
+    }
+    let state_roots: Vec<PathBuf> = if let Some(sr) = pinned_state_root {
+        vec![sr.to_path_buf()]
+    } else {
+        let env = af_install::state_root::Env::from_process();
+        af_install::state_root::state_root(&env)
+            .ok()
+            .into_iter()
+            .collect()
+    };
+    for sr in state_roots {
+        if let Err(e) = remove_dir_tree_nofollow(&sr, &["cache"], run) {
+            first_err.get_or_insert(e);
         }
     }
     match first_err {
@@ -1506,18 +1523,14 @@ fn has_residual_verify_or_cache(
     if common.join("agent-flow").join("cache").join(run).exists() {
         return true;
     }
-    let state_roots: Vec<PathBuf> = {
-        let mut v = Vec::new();
-        if let Some(sr) = pinned_state_root {
-            v.push(sr.to_path_buf());
-        }
+    let state_roots: Vec<PathBuf> = if let Some(sr) = pinned_state_root {
+        vec![sr.to_path_buf()]
+    } else {
         let env = af_install::state_root::Env::from_process();
-        if let Ok(sr) = af_install::state_root::state_root(&env)
-            && !v.iter().any(|p| p == &sr)
-        {
-            v.push(sr);
-        }
-        v
+        af_install::state_root::state_root(&env)
+            .ok()
+            .into_iter()
+            .collect()
     };
     for sr in state_roots {
         if sr.join("cache").join(run).exists() {
@@ -1728,6 +1741,12 @@ pub fn reconcile_aborted_run_outcome(
 /// `LockHolderPending` (CONTRACTS.md §4.5, §12), and strictly bounds non-lock
 /// retries to 10s (passing `non_lock_cap` into each non-lock attempt, #129 M8).
 fn drive_intent_takeover(leader: &Path, common: &Path, run: &str) -> LeafCleanupStatus {
+    if af_sandbox::interrupted() {
+        return LeafCleanupStatus {
+            emptied: false,
+            removed: false,
+        };
+    }
     let lock_cap = Instant::now() + SUP_RECONCILE_CAP;
     let non_lock_cap = Instant::now() + Duration::from_secs(10);
     let mut saw_non_lock = false;
@@ -3234,11 +3253,16 @@ pub(crate) fn acquire_run_lock(
     dir: &RunDir,
     run: &str,
 ) -> Result<crate::store::RunLock, (String, u8)> {
+    if af_sandbox::interrupted() {
+        return Err(("interrupted; nothing was recorded".into(), 130));
+    }
     let default_timeout = Duration::from_secs(60);
     let timeout = seams::lock_deadline(default_timeout);
     if dir.has("scope.json") || timeout != default_timeout {
         dir.lock_timeout(timeout).map_err(|e| {
-            if e.kind() == io::ErrorKind::TimedOut {
+            if e.kind() == io::ErrorKind::Interrupted {
+                ("interrupted; nothing was recorded".into(), 130)
+            } else if e.kind() == io::ErrorKind::TimedOut {
                 (format!("busy: timed out waiting for run {run} lock"), 3)
             } else {
                 (format!("run lock: {e}"), 1)
@@ -3247,6 +3271,105 @@ pub(crate) fn acquire_run_lock(
     } else {
         dir.lock().map_err(|e| (format!("run lock: {e}"), 1))
     }
+}
+
+/// Remove a directory tree rooted at `parent_fd / child` strictly using `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+/// and `unlinkat`, NEVER traversing through any symlink at `child` or any descendant (`#165` B3, `#166` #3).
+fn remove_dirfd_entry_nofollow(
+    parent_fd: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+) -> io::Result<()> {
+    use rustix::fs::{AtFlags, Dir, unlinkat};
+
+    let st = match rustix::fs::statat(parent_fd, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if !FileType::from_raw_mode(st.st_mode).is_dir() {
+        return match unlinkat(parent_fd, name, AtFlags::empty()) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(e) => Err(e.into()),
+        };
+    }
+    let dir_fd = match openat(
+        parent_fd,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let dup_fd = rustix::io::fcntl_dupfd_cloexec(&dir_fd, 0).map_err(io::Error::from)?;
+    let mut entries = Vec::new();
+    let mut dir = Dir::read_from(&dup_fd).map_err(io::Error::from)?;
+    for entry in dir.by_ref() {
+        let entry = entry.map_err(io::Error::from)?;
+        let cname = entry.file_name();
+        if cname.to_bytes() == b"." || cname.to_bytes() == b".." {
+            continue;
+        }
+        entries.push(cname.to_owned());
+    }
+    drop(dir);
+    for child in entries {
+        remove_dirfd_entry_nofollow(&dir_fd, &child)?;
+    }
+    drop(dir_fd);
+    match unlinkat(parent_fd, name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Traverse `components` from `base` using `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` at every step,
+/// then remove `leaf_name` (refusing to traverse or delete if `leaf_name` itself is a symlink).
+pub(crate) fn remove_dir_tree_nofollow(
+    base: &Path,
+    components: &[&str],
+    leaf_name: &str,
+) -> io::Result<()> {
+    let dir_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut cur = match open(
+        base,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    for comp in components {
+        cur = match openat(&cur, *comp, dir_flags, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+                return Err(io::Error::other(format!(
+                    "refusing to traverse replaced/non-directory path component {comp}"
+                )));
+            }
+            Err(e) => return Err(e.into()),
+        };
+    }
+    let c_leaf = std::ffi::CString::new(leaf_name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "nul byte in path"))?;
+    let st = match rustix::fs::statat(
+        &cur,
+        c_leaf.as_c_str(),
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    ) {
+        Ok(st) => st,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    if FileType::from_raw_mode(st.st_mode).is_symlink() {
+        return Err(io::Error::other(format!(
+            "refusing to remove symlinked directory {leaf_name}"
+        )));
+    }
+    remove_dirfd_entry_nofollow(&cur, c_leaf.as_c_str())
 }
 
 /// Result of strictly reading `<common>/agent-flow/runs/<run>/scope.json` without
@@ -3260,6 +3383,15 @@ pub enum PinnedStateRoot {
     /// A path component was replaced (symlink/non-dir) or `scope.json` is corrupt/incomplete;
     /// callers MUST fail closed and NOT fall back to env `state_root()`.
     Invalid,
+}
+
+impl PinnedStateRoot {
+    pub fn as_path(&self) -> Option<&Path> {
+        match self {
+            Self::Pinned(p) => Some(p.as_path()),
+            Self::Unscoped | Self::Invalid => None,
+        }
+    }
 }
 
 /// Read `<common>/agent-flow/runs/<run>/scope.json` strictly read-only using component-wise
@@ -3467,6 +3599,79 @@ fn write_self_to_cgroup_procs(procs_path: &Path) -> io::Result<()> {
 
 /// Remove a leaf strictly confirming `Ok(true)` (removed) or `Err(NotFound)` (already gone).
 /// Never treats `Ok(false)` (`EBUSY` / `ENOTEMPTY` / inode mismatch) as success!
+/// Record a Stage-3b verify job reservation (`job_seq` + `sha` + `stacks`) inside this
+/// process's `control-<pid>.json` receipt under `run.lock` so concurrent scoped `af continue`
+/// callers see both the reserved `job_seq` and busy stacks BEFORE any verify directory is
+/// created after `verify.unlocked` (`#163` B1, `#165` B1).
+pub(crate) fn record_control_verify_reservation(
+    common: &Path,
+    run: &str,
+    _lock: &RunLock,
+    job_seq: u64,
+    sha: &str,
+    stacks: &[String],
+) -> io::Result<()> {
+    let leaf_name = format!("control-{}", std::process::id());
+    if let Ok(Some(mut receipt)) = read_receipt_checked(common, run, &leaf_name) {
+        receipt.attempt = job_seq;
+        receipt.task = format!("{sha}:{}", stacks.join(","));
+        write_receipt(common, run, &receipt)?;
+    }
+    Ok(())
+}
+
+/// Read live Stage-3b verify reservations from `control-*.json` receipts:
+/// returns `(max_reserved_job_seq, Vec<(sha, stacks, created_unix_secs)>)`.
+pub(crate) fn live_control_verify_reservations(
+    common: &Path,
+    run: &str,
+    exclude_pid: Option<u32>,
+) -> (u64, Vec<(String, Vec<String>, u64)>) {
+    let mut max_seq = 0u64;
+    let mut jobs = Vec::new();
+    let scope_dir = common
+        .join("agent-flow")
+        .join("runs")
+        .join(run)
+        .join("scope");
+    let Ok(entries) = fs::read_dir(&scope_dir) else {
+        return (0, jobs);
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(leaf) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if !leaf.starts_with("control-") {
+            continue;
+        }
+        let Ok(Some(receipt)) = read_receipt_checked(common, run, leaf) else {
+            continue;
+        };
+        if receipt.role != "control" || !receipt_supervisor_alive(&receipt) {
+            continue;
+        }
+        max_seq = max_seq.max(receipt.attempt);
+        if exclude_pid == Some(receipt.supervisor.pid) {
+            continue;
+        }
+        if let Some((sha, stack_csv)) = receipt.task.split_once(':')
+            && !sha.is_empty()
+            && !stack_csv.is_empty()
+        {
+            let stacks = stack_csv
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            if !stacks.is_empty() {
+                jobs.push((sha.to_owned(), stacks, receipt.created));
+            }
+        }
+    }
+    (max_seq, jobs)
+}
+
 fn remove_leaf_strict(leaf: &Leaf) -> bool {
     match leaf.remove() {
         Ok(true) => true,
@@ -3513,53 +3718,50 @@ impl ControlLeafGuard {
 
         let interrupted = af_sandbox::interrupted();
         let lock_budget = if interrupted {
-            Duration::from_millis(250)
+            Duration::from_millis(150)
         } else {
             Duration::from_millis(500)
         };
         let rmdir_budget = if interrupted {
-            Duration::from_millis(250)
+            Duration::from_millis(150)
         } else {
             Duration::from_millis(500)
         };
 
+        let mut locked_ok = lock_held;
         let cleanup_lock = if lock_held {
             None
         } else {
-            let Ok(dir) = RunDir::open(&self.common, &self.run) else {
-                // Fail closed: cannot acquire `run.lock`; preserve leaf & receipt (#152 M8, #153 m1).
-                return;
-            };
-            let Ok(lock) = dir.lock_timeout(lock_budget) else {
-                return;
-            };
-            Some(lock)
+            RunDir::open(&self.common, &self.run)
+                .ok()
+                .and_then(|d| d.lock_timeout(lock_budget).ok())
+                .inspect(|_| locked_ok = true)
         };
 
-        // Retry strictly until `Ok(true)` or `NotFound`; NEVER treat `Ok(false)` as removed.
-        let deadline = Instant::now() + rmdir_budget;
-        let mut removed = false;
-        loop {
-            if remove_leaf_strict(&leaf) {
-                removed = true;
-                break;
+        if locked_ok {
+            let deadline = Instant::now() + rmdir_budget;
+            let mut removed = false;
+            loop {
+                if remove_leaf_strict(&leaf) {
+                    removed = true;
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
             }
-            if Instant::now() >= deadline {
-                break;
+            if removed && self.receipt_written {
+                let _ = remove_receipt_checked(&self.common, &self.run, &self.leaf_name);
+                self.receipt_written = false;
             }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        if removed && self.receipt_written {
-            let _ = remove_receipt_checked(&self.common, &self.run, &self.leaf_name);
-            self.receipt_written = false;
         }
         drop(cleanup_lock);
 
         // STRICTLY AFTER migrating back outside `control-<pid>` and dropping `run.lock`:
-        // if `abort.intent` arrived during verify/review, hand off takeover as an outside caller
-        // (NEVER promoting while inside `control-<pid>`!, #152 M5).
+        // even if `cleanup_lock` contended, hand off takeover unless interrupted (#163 m1, #165 M5).
         if !lock_held
+            && !af_sandbox::interrupted()
             && self.takeover_on_drop.load(Ordering::Acquire)
             && !principal::is_in_scope(Some(&self.common), Some(&self.run))
         {
@@ -4063,6 +4265,9 @@ pub fn execute_in_run_leaf(
                 read.error.is_none() && desired_state_checked(dir, &read)? == DesiredState::Live
             };
             if !still_live {
+                if has_intent {
+                    intent_triggered.store(true, Ordering::Release);
+                }
                 *refused_slot
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((
@@ -4141,24 +4346,22 @@ pub fn execute_in_run_leaf(
                     match wdir.has_checked("abort.intent") {
                         Ok(true) => {
                             trig.store(true, Ordering::Release);
-                            // Bound watcher kill to 1s so SIGTERM join stays strictly within 2s (#152 M9, #153 m7).
                             let _ = kill_leaf(
                                 &wleaf,
                                 &wcommon,
                                 &wrun,
-                                Instant::now() + Duration::from_secs(1),
+                                Instant::now() + Duration::from_millis(600),
                             );
                             return;
                         }
                         Ok(false) => {}
                         Err(_) => {
-                            // Fail closed on stat error: terminate leaf and signal refusal (#152 M5, #153 m7).
                             werr.store(true, Ordering::Release);
                             let _ = kill_leaf(
                                 &wleaf,
                                 &wcommon,
                                 &wrun,
-                                Instant::now() + Duration::from_secs(1),
+                                Instant::now() + Duration::from_millis(600),
                             );
                             return;
                         }
@@ -4175,11 +4378,12 @@ pub fn execute_in_run_leaf(
     };
 
     let intent_triggered_post = Arc::clone(&intent_triggered);
+    let watch_err_post = Arc::clone(&watch_err_triggered);
     let mut post_cleanup =
         |cleanup_leaf: &Leaf, reason: PostCleanupReason| -> io::Result<LeafCleanupStatus> {
-            // Bound SIGTERM teardown strictly within 2s total (M0.md §4 K4 #2, #152 M9).
+            // Bound SIGTERM teardown strictly within 2s total across all phases (#165 M7, #163 m2).
             let interrupt_dl = (reason == PostCleanupReason::Interrupted)
-                .then(|| Instant::now() + Duration::from_millis(1000));
+                .then(|| Instant::now() + Duration::from_millis(800));
 
             let has_intent = match dir.has_checked("abort.intent") {
                 Ok(true) => {
@@ -4188,8 +4392,8 @@ pub fn execute_in_run_leaf(
                 }
                 Ok(false) => false,
                 Err(_) => {
-                    // Fail closed if `abort.intent` cannot be stat'd.
-                    intent_triggered_post.store(true, Ordering::Release);
+                    // Fail closed with error code 1 (not abort code 2!) if `abort.intent` stat fails (#165 M5).
+                    watch_err_post.store(true, Ordering::Release);
                     true
                 }
             };
@@ -4211,15 +4415,26 @@ pub fn execute_in_run_leaf(
             let lock_wait = match interrupt_dl {
                 Some(dl) => dl
                     .saturating_duration_since(Instant::now())
-                    .min(Duration::from_millis(250)),
+                    .min(Duration::from_millis(150)),
                 None => CLEANUP_LOCK_TIMEOUT,
             };
-            let Ok(_cleanup_lock) = dir.lock_timeout(lock_wait) else {
+            let cleanup_lock = dir.lock_timeout(lock_wait).ok();
+            if cleanup_lock.is_none() {
+                if let Some(dl) = interrupt_dl {
+                    // On SIGTERM lock contention, STILL kill the leaf immediately so the gate/reviewer
+                    // ends within 2s, while leaving leaf/receipt intact (leaf_cleaned stays false, #165 M7)!
+                    let emptied = kill_leaf(cleanup_leaf, common, run, dl)?;
+                    return Ok(LeafCleanupStatus {
+                        emptied,
+                        removed: false,
+                    });
+                }
                 return Ok(LeafCleanupStatus {
                     emptied: false,
                     removed: false,
                 });
-            };
+            }
+            let _cleanup_lock = cleanup_lock;
             if !seams::disabled("sup_identity") {
                 let owned_by_me = matches!(
                     read_receipt_checked(common, run, cleanup_leaf.name()),
@@ -4299,6 +4514,25 @@ pub fn execute_in_run_leaf(
 
     let cleaned = leaf_cleaned.load(Ordering::Acquire);
 
+    // Hand off `abort.intent` takeover cleanly EVEN when Step 6 returned via `refused_slot` (#165 M5).
+    if intent_triggered.load(Ordering::Acquire) && !af_sandbox::interrupted() {
+        if in_control_leaf {
+            if let Some(flag) = takeover_on_drop {
+                flag.store(true, Ordering::Release);
+            }
+        } else if !principal::is_in_scope(Some(common), Some(run)) {
+            let _ = drive_intent_takeover(leader, common, run);
+        }
+    }
+
+    if watch_err_triggered.load(Ordering::Acquire) {
+        return LeafExecResult::Refused {
+            msg: format!("abort.intent watcher failed during {role} on run {run}"),
+            code: 1,
+            leaf_cleaned: cleaned,
+        };
+    }
+
     if let Some((msg, code)) = refused_slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -4311,22 +4545,7 @@ pub fn execute_in_run_leaf(
         };
     }
 
-    if watch_err_triggered.load(Ordering::Acquire) {
-        return LeafExecResult::Refused {
-            msg: format!("abort.intent watcher failed during {role} on run {run}"),
-            code: 1,
-            leaf_cleaned: cleaned,
-        };
-    }
-
     if intent_triggered.load(Ordering::Acquire) {
-        if in_control_leaf {
-            if let Some(flag) = takeover_on_drop {
-                flag.store(true, Ordering::Release);
-            }
-        } else if !principal::is_in_scope(Some(common), Some(run)) {
-            let _ = drive_intent_takeover(leader, common, run);
-        }
         return LeafExecResult::Refused {
             msg: format!("run_not_live: run {run} received abort.intent during {role}"),
             code: 2,
@@ -4368,11 +4587,11 @@ fn should_skip_inscope_sweep(common: &Path, run: &str) -> bool {
     if seams::disabled("inleaf_no_sweep") {
         return false;
     }
-    matches!(
+    // Skip (fail closed -> `false`) from ANY in-scope leaf (including `ControlOrTaskLeaf`)
+    // or classification `Error`; callers MUST sweep abandoned leaves BEFORE joining `control-<pid>` (#165 M4).
+    !matches!(
         principal::classify_scope(Some(common), Some(run)),
-        principal::ScopeClass::WorkerLeaf
-            | principal::ScopeClass::RoleScope
-            | principal::ScopeClass::StartScope
+        principal::ScopeClass::Outside
     )
 }
 
@@ -4805,5 +5024,70 @@ mod tests {
         assert!(publish_abort_intent(&tmp, SAMPLE_RUN, AbortCause::User).unwrap());
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod k4_post_r3_tests {
+    use super::*;
+
+    #[test]
+    fn parse_proc_stat_pgid_single_snapshot_verifies_start_and_state() {
+        let alive = "1234 (my prog) S 100 555 555 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654 0";
+        assert_eq!(parse_proc_stat_pgid_verified(alive, 987654), Some(555));
+        assert_eq!(parse_proc_stat_pgid_verified(alive, 111111), None);
+        let zombie = "1234 (my prog) Z 100 555 555 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654 0";
+        assert_eq!(parse_proc_stat_pgid_verified(zombie, 987654), None);
+    }
+
+    #[test]
+    fn pinned_state_root_strict_rejects_symlinks_and_corrupt_json() {
+        let base = std::env::temp_dir().join(format!("af-k4-pin-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let common = base.join("common");
+        let run = "0192f3a4-5b6c-7001-8000-000000000099";
+        let run_dir = common.join("agent-flow").join("runs").join(run);
+        fs::create_dir_all(&run_dir).unwrap();
+        assert_eq!(
+            read_pinned_state_root_strict(&common, run),
+            PinnedStateRoot::Unscoped
+        );
+
+        fs::write(run_dir.join("scope.json"), b"{bad json").unwrap();
+        assert_eq!(
+            read_pinned_state_root_strict(&common, run),
+            PinnedStateRoot::Invalid
+        );
+
+        let target_state = base.join("pinned-state");
+        let sj = format!(
+            r#"{{"schema":{},"root":"/sys/fs/cgroup/af","grade":"A","state_root":"{}"}}"#,
+            SCOPE_SCHEMA,
+            target_state.display()
+        );
+        fs::write(run_dir.join("scope.json"), sj).unwrap();
+        assert_eq!(
+            read_pinned_state_root_strict(&common, run),
+            PinnedStateRoot::Pinned(target_state.clone())
+        );
+
+        let real_runs = base.join("real-runs");
+        fs::rename(common.join("agent-flow").join("runs"), &real_runs).unwrap();
+        std::os::unix::fs::symlink(&real_runs, common.join("agent-flow").join("runs")).unwrap();
+        assert_eq!(
+            read_pinned_state_root_strict(&common, run),
+            PinnedStateRoot::Invalid
+        );
+
+        let victim = base.join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep.txt"), b"safe").unwrap();
+        let parent = base.join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        std::os::unix::fs::symlink(&victim, parent.join("run-link")).unwrap();
+        assert!(remove_dir_tree_nofollow(&parent, &[], "run-link").is_err());
+        assert!(victim.join("keep.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

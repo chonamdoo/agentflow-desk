@@ -463,8 +463,35 @@ pub(crate) fn append_held(
     records: Vec<Map<String, Value>>,
     receipts: &[Option<Vec<u8>>],
 ) -> Result<Vec<u64>, Fail> {
+    append_held_inner(dir, lock, run, records, receipts, true)
+}
+
+/// Legacy unscoped cost-retention path on SIGINT (test_budget_recovery.py):
+/// still enforces `abort.intent`, but allows persisting already-observed
+/// reviewer costs on unscoped runs after `af_sandbox::interrupted()` is set.
+pub(crate) fn append_held_retaining_unscoped_cost(
+    dir: &RunDir,
+    lock: &RunLock,
+    run: &str,
+    records: Vec<Map<String, Value>>,
+    receipts: &[Option<Vec<u8>>],
+) -> Result<Vec<u64>, Fail> {
+    append_held_inner(dir, lock, run, records, receipts, false)
+}
+
+fn append_held_inner(
+    dir: &RunDir,
+    lock: &RunLock,
+    run: &str,
+    records: Vec<Map<String, Value>>,
+    receipts: &[Option<Vec<u8>>],
+    check_interrupted: bool,
+) -> Result<Vec<u64>, Fail> {
     let mut seqs = Vec::new();
     for (i, mut record) in records.into_iter().enumerate() {
+        if check_interrupted && af_sandbox::interrupted() {
+            return Err(("interrupted; nothing was recorded".into(), 130));
+        }
         crate::scope::check_intent_under_lock(dir, dir.common(), run, lock)?;
         record.insert("run".into(), json!(run));
         let bytes = dir
@@ -487,6 +514,9 @@ pub(crate) fn append_held(
                     json!({"sha256": af_core::ledger::sha256_hex(body), "bytes": body.len()}),
                 );
             }
+        }
+        if check_interrupted && af_sandbox::interrupted() {
+            return Err(("interrupted; nothing was recorded".into(), 130));
         }
         match dir.append_locked(lock, record, read.ledger.tail_hash()) {
             Ok(seq) => seqs.push(seq),
@@ -2957,6 +2987,24 @@ fn remove_tree(root: &Path) -> io::Result<()> {
 ///
 /// `other_than`: a job owned by that pid does not count (the status note
 /// names jobs of *other* processes; the starter passes `None`).
+fn next_scoped_job_seq(root: &Path, floor: u64) -> u64 {
+    let mut max_seq = floor;
+    if let Ok(entries) = fs::read_dir(root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Ok(n) = name.parse::<u64>() {
+                max_seq = max_seq.max(n);
+            } else if let Some(rest) = name.strip_prefix(".tmp-")
+                && let Some((seq_str, _)) = rest.split_once('-')
+                && let Ok(n) = seq_str.parse::<u64>()
+            {
+                max_seq = max_seq.max(n);
+            }
+        }
+    }
+    max_seq.saturating_add(1)
+}
+
 fn write_job_meta(base: &Path, sha: &str, stacks: &[String], ts: &str) -> io::Result<()> {
     let ctl = base.join("ctl");
     fs::create_dir_all(&ctl)?;
@@ -3007,6 +3055,15 @@ fn in_flight_for(
 ) -> std::collections::BTreeMap<String, String> {
     let mut busy = in_flight(root, records, sha, other_than);
     let ctrl_exclude = other_than.or_else(|| Some(std::process::id()));
+    let (_, ctrl_jobs) = crate::scope::live_control_verify_reservations(common, run, ctrl_exclude);
+    let now_ts = crate::now_rfc3339();
+    for (jsha, jstacks, _) in ctrl_jobs {
+        if jsha == sha {
+            for sid in jstacks {
+                busy.entry(sid).or_insert_with(|| now_ts.clone());
+            }
+        }
+    }
     if crate::scope::has_live_control_supervisor(common, run, ctrl_exclude) {
         let mut settled_stacks = std::collections::BTreeSet::new();
         for r in records.iter().rev() {
@@ -3247,9 +3304,7 @@ pub fn remove_run_dirs_with_pin(
 ) {
     let repo = repo_id(records);
     for state in state_roots_from_pin(pin) {
-        let root = state.join("verify").join(&repo).join(run);
-        sweep(&root, true);
-        let _ = fs::remove_dir(&root);
+        let _ = crate::scope::remove_dir_tree_nofollow(&state, &["verify", repo.as_str()], run);
     }
 }
 
@@ -3322,9 +3377,14 @@ pub(crate) fn run_roots_by_id_for(common: Option<&Path>, run: &str) -> Vec<PathB
 
 fn remove_by_id_for(common: Option<&Path>, run: &str, all: bool) {
     for root in run_roots_by_id_for(common, run) {
-        sweep(&root, all);
-        // Only an empty run directory goes (`remove_dir` refuses the rest).
-        let _ = fs::remove_dir(&root);
+        if all {
+            if let Some(parent) = root.parent() {
+                let _ = crate::scope::remove_dir_tree_nofollow(parent, &[], run);
+            }
+        } else {
+            sweep(&root, false);
+            let _ = fs::remove_dir(&root);
+        }
     }
 }
 
@@ -3558,15 +3618,16 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
                 130,
             ));
         }
+        // Sweep abandoned leaves/dirs BEFORE joining `control-<pid>` while still `Outside` (#165 M4).
+        if scope_ctx.is_none() && root.is_dir() {
+            cleanup_failed |= !sweep_scoped(cx.dir, cx.common, cx.run, &lock, &root, false);
+        }
         if scope_ctx.is_none() {
             scope_ctx = Some(crate::scope::enter_control_scope_locked(
                 cx.dir, cx.leader, cx.common, cx.run, &lock, true,
             )?);
         } else {
             crate::scope::check_intent_under_lock(cx.dir, cx.common, cx.run, &lock)?;
-        }
-        if root.is_dir() {
-            cleanup_failed |= !sweep_scoped(cx.dir, cx.common, cx.run, &lock, &root, false);
         }
         let n = members.len();
         let is_unscoped = matches!(
@@ -3599,18 +3660,31 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
             let seq = jobs[0];
             (jobs, seq)
         } else {
-            // Scoped verify skips pre-gate `evidence.verify/incomplete` ledger writes so an
-            // interrupted verify leaves zero ledger records (#152 M9, M0.md §4 K4 #4).
+            // Scoped verify skips pre-gate `evidence.verify/incomplete` ledger writes AND
+            // allocates a strictly collision-free `job_seq` above ledger, existing verify/`.tmp-*`
+            // dirs, and live `control-*` Stage-3b reservations (#163 B1, #165 B1).
             let last_seq = records.last().map_or(0, |r| r.seq);
-            (vec![last_seq; n], last_seq + 1)
+            let (ctrl_max_seq, _) =
+                crate::scope::live_control_verify_reservations(cx.common, cx.run, None);
+            let seq = next_scoped_job_seq(&root, last_seq.max(ctrl_max_seq));
+            if is_outside_scoped {
+                crate::scope::record_control_verify_reservation(
+                    cx.common, cx.run, &lock, seq, sha, &stack_ids,
+                )
+                .map_err(|e| (format!("control verify reservation: {e}"), 1))?;
+            }
+            (vec![last_seq; n], seq)
         };
         let base = root.join(job_seq.to_string());
         if !is_outside_scoped {
-            // Unscoped & InWorkerLeaf create `base` with `ctl/owner` (+ `ctl/job.json`) under lock
-            // closing the Stage-3b window for in-worker-leaf verify too (#152 M7).
+            // Unscoped & InWorkerLeaf create `base` under lock; scoped never deletes an existing dir (#163 B1).
             ensure_run_root(&root)?;
-            let _ = remove_tree(&base);
-            fs::create_dir_all(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
+            if is_unscoped {
+                let _ = remove_tree(&base);
+                fs::create_dir_all(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
+            } else {
+                fs::create_dir(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
+            }
             own(&base).map_err(|e| (format!("verify directory: {e}"), 1))?;
             if !is_unscoped {
                 write_job_meta(&base, sha, &stack_ids, &job_ts)
@@ -3623,13 +3697,11 @@ fn run_as(cx: &Context<'_>, sha: &str, stacks: &[String], probe: bool) -> Result
         crate::seams::fault("verify.unlocked")?;
 
         if is_outside_scoped {
-            // Outside scoped: publish `base` atomically (temp dir + owner/job.json + rename;
-            // fail closed on rename error instead of non-atomic fallback, #152 M7, #153 m4).
+            // Outside scoped: publish `base` atomically via `.tmp-<seq>-<pid>` + rename WITHOUT
+            // deleting any existing `base` (unique `job_seq` prevents collision; preserved dirs stay intact!).
             ensure_run_root(&root)?;
-            let _ = remove_tree(&base);
             let base_tmp = root.join(format!(".tmp-{job_seq}-{}", std::process::id()));
-            let _ = remove_tree(&base_tmp);
-            fs::create_dir_all(&base_tmp).map_err(|e| (format!("verify directory: {e}"), 1))?;
+            fs::create_dir(&base_tmp).map_err(|e| (format!("verify directory: {e}"), 1))?;
             own(&base_tmp).map_err(|e| (format!("verify directory: {e}"), 1))?;
             write_job_meta(&base_tmp, sha, &stack_ids, &job_ts)
                 .map_err(|e| (format!("verify directory: {e}"), 1))?;
@@ -4424,5 +4496,24 @@ mod tests {
             busy.get("default").map(String::as_str),
             Some("2026-11-14T00:00:01Z")
         );
+    }
+}
+
+#[cfg(test)]
+mod k4_verify_seq_tests {
+    use super::*;
+
+    #[test]
+    fn next_scoped_job_seq_avoids_existing_and_tmp_collisions() {
+        let base = std::env::temp_dir().join(format!("af-k4-vseq-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        assert_eq!(next_scoped_job_seq(&base, 10), 11);
+        fs::create_dir(base.join("11")).unwrap();
+        assert_eq!(next_scoped_job_seq(&base, 10), 12);
+        fs::create_dir(base.join(".tmp-15-9999")).unwrap();
+        assert_eq!(next_scoped_job_seq(&base, 10), 16);
+        assert_eq!(next_scoped_job_seq(&base, 20), 21);
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -1296,6 +1296,9 @@ impl TempInterruptGuard {
         let mut state = INTERRUPT_SIG_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.explicit_refs == 0 && state.temp_refs == 0 {
+            INTERRUPTED.store(false, Ordering::Release);
+        }
         install_interrupt_sigs_locked(&mut state, true);
         state.temp_refs += 1;
         Self
@@ -1989,7 +1992,7 @@ impl<'a> PostCleanupRunner<'a> {
                     let should_wait = matches!(res, Ok(LeafCleanupStatus { emptied: true, .. }));
                     if should_wait {
                         let reap_budget = if reason == PostCleanupReason::Interrupted {
-                            Duration::from_millis(300)
+                            Duration::from_millis(200)
                         } else {
                             Duration::from_secs(2)
                         };
@@ -2657,18 +2660,20 @@ where
             let (_, out_more) = out.drain_bounded(limits.output_limit, MAX_DRAIN_PER_TICK);
             let (_, err_more) = err.drain_bounded(limits.output_limit, MAX_DRAIN_PER_TICK);
             reap_direct_child(raw_pid, &mut child_status);
-            if child_status.is_some() {
-                break PostCleanupReason::ChildExited;
-            }
             let now = Instant::now();
             // Parent death -> immediate Grade A teardown (no 2s grace).
             if current_ppid() != initial_ppid {
                 was_interrupted = true;
                 break PostCleanupReason::ParentDied;
             }
+            // Check `interrupted()` BEFORE `child_status.is_some()` so an overlapping
+            // child exit + SIGTERM ALWAYS uses the bounded Interrupted teardown (#165 M7).
             if interrupted() {
                 was_interrupted = true;
                 if opts.stdio == StdioMode::Inherit {
+                    if child_status.is_some() {
+                        break PostCleanupReason::Interrupted;
+                    }
                     // CONTRACTS.md §4.5: single 2s grace deadline shared across
                     // Phase 2 and the supervision loop.
                     let dl = *inherit_grace_deadline.get_or_insert(now + INHERIT_INTERRUPT_GRACE);
@@ -2678,6 +2683,8 @@ where
                 } else {
                     break PostCleanupReason::Interrupted;
                 }
+            } else if child_status.is_some() {
+                break PostCleanupReason::ChildExited;
             } else if now >= overall_deadline {
                 timed_out = true;
                 break PostCleanupReason::TimedOut;

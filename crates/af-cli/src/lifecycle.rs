@@ -1326,6 +1326,7 @@ fn continue_run(opts: &ContinueOpts, collected: &mut Vec<Value>) -> Outcome {
         &wr.records,
         &run,
         "continue or abort",
+        false,
     )?;
     let orphans = crate::review::orphaned_calls(&w.common, &wr.records, &run);
     if !orphans.is_empty() {
@@ -2853,10 +2854,29 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
             }
         }
     }
-    // Without records no worker is named, but a reviewer is: it is ended BEFORE
-    // anything moves, so an end that cannot be confirmed leaves the run and its
-    // claim where the same `abort` finds them (INV-4, INV-9).
-    let reviewers = if unreadable.is_some() {
+    // Confirm any active execution scope is killed and empty BEFORE moving the run dir
+    // or touching reviewers (#129 M4 / #165 M8).
+    let scope_lookup = crate::scope::lookup_run_scope(&w.common, run);
+    let (empty_ok, _) = crate::scope::confirm_empty_under_lock(
+        &scope_lookup,
+        &w.common,
+        run,
+        std::time::Instant::now() + std::time::Duration::from_secs(5),
+    );
+    if !empty_ok {
+        return Err((
+            format!(
+                "run {run}: its run lock was replaced (runtime_replaced) and execution scope \
+                 could not be confirmed empty — nothing was moved; run `af abort --run {run}` again"
+            ),
+            2,
+        ));
+    }
+    // Without records no worker is named, but on legacy unscoped runs a reviewer is:
+    // end it BEFORE anything moves (Grade A scoped runs were already killed via cgroup above).
+    let reviewers = if unreadable.is_some()
+        && matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped)
+    {
         let reviewers = crate::review::end_reviewers_by_id(Some(&w.common), run);
         if !reviewers.unconfirmed.is_empty() {
             return Err((
@@ -2872,22 +2892,6 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
     } else {
         None
     };
-    // Confirm any active execution scope is killed and empty BEFORE moving the run dir (#129 M4).
-    let scope_lookup = crate::scope::lookup_run_scope(&w.common, run);
-    let (empty_ok, _) = crate::scope::confirm_empty_under_lock(
-        &scope_lookup,
-        &w.common,
-        run,
-        std::time::Instant::now() + std::time::Duration::from_secs(5),
-    );
-    if !empty_ok {
-        return Err((
-            format!(
-                "run {run}: its run lock was replaced (runtime_replaced) and execution scope                  could not be confirmed empty — nothing was moved; run `af abort --run {run}` again"
-            ),
-            2,
-        ));
-    }
     if let crate::scope::RunScopeLookup::Active { scope: sc, .. } = &scope_lookup {
         let _ = sc.remove();
     }
@@ -2917,8 +2921,18 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
         // No records name the repository or the workers (§14.1); the reviewers
         // are already ended.
         finish_unreadable_run_cleanup_with_pin(&pinned_state, run, &mut body, reviewers);
+    } else if unreadable.is_some() {
+        verify::remove_ended_run_dirs_by_id_with_pin(&pinned_state, run, &[]);
+        body["workers"] = json!("unknown");
+        eprintln!(
+            "af: run {run}: the ledger could not be read, so the end of its worker processes was not \
+             confirmed; ending any process that remains is an environment action"
+        );
     } else {
         verify::remove_run_dirs_with_pin(&pinned_state, &records, run);
+    }
+    if !matches!(pinned_state, crate::scope::PinnedStateRoot::Invalid) {
+        let _ = crate::scope::remove_run_caches_only(&w.common, run, pinned_state.as_path());
     }
     if action == "replaced_archived" {
         body["archive"] = json!(target.to_string_lossy());
@@ -2936,7 +2950,6 @@ fn abort_path_replaced(w: &Where, run: &str, replaced: &af_install::active::Repl
     use af_install::active::Scope;
     let released = claim::release(&w.leader, run)
         .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
-    verify::remove_run_dirs_by_id_for(None, run);
     let link_target = replaced
         .link
         .as_ref()
@@ -3453,6 +3466,7 @@ pub fn abort_cmd(sel: &Select) -> Outcome {
             &read.ledger.records,
             &run,
             "abort",
+            empty_confirmed,
         )
     {
         budget_orphans_ok = false;
@@ -3751,17 +3765,24 @@ fn abort_unreadable_ledger(
     let mut body =
         json!({"run": run, "action": action, "appended": [], "claim_released": released});
     if empty_confirmed {
-        unreadable_run_cleanup(Some(&w.common), run, &mut body);
         let cache_verify_res = match scope_lookup {
             crate::scope::RunScopeLookup::Unscoped => {
+                unreadable_run_cleanup(Some(&w.common), run, &mut body);
                 crate::scope::remove_run_caches_only(&w.common, run, None)
             }
-            _ => crate::scope::remove_run_verify_and_caches(
-                &w.common,
-                run,
-                scope_lookup.pinned_state_root(),
-                &[],
-            ),
+            _ => {
+                body["workers"] = json!("unknown");
+                eprintln!(
+                    "af: run {run}: the ledger could not be read, so the end of its worker processes was not \
+                     confirmed; ending any process that remains is an environment action"
+                );
+                crate::scope::remove_run_verify_and_caches(
+                    &w.common,
+                    run,
+                    scope_lookup.pinned_state_root(),
+                    &[],
+                )
+            }
         };
         if cache_verify_res.is_err() {
             pending.push("verify_dir".to_owned());
