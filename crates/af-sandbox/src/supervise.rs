@@ -667,35 +667,61 @@ pub fn spawn_detached(cmd: &mut Command) -> io::Result<()> {
     Ok(())
 }
 
+/// Terminate an entire process group (`kill(-pid, SIGKILL)`) when `pid > 1` (#168 M2).
+pub fn kill_pgrp(pid: u32) {
+    if pid <= 1 {
+        return;
+    }
+    if let Ok(raw) = libc::pid_t::try_from(pid) {
+        // SAFETY: signaling a dedicated child process group (`process_group(0)`) with SIGKILL.
+        unsafe {
+            let _ = libc::kill(-raw, libc::SIGKILL);
+        }
+    }
+}
+
 /// Build a `Command` that executes the exact already-opened, verified regular file `fd`
-/// via `/proc/self/fd/<fd>` on Linux (clearing `FD_CLOEXEC` only in the forked child before
-/// `exec`), closing the TOCTOU window between SHA-256 verification and `execve` (#158 B11).
+/// via `/proc/self/fd/<fd>` on Linux. For ELF binaries (`is_shebang == false`), `FD_CLOEXEC`
+/// stays set so the kernel opens the fd during `execve` and closes it automatically before
+/// entering user space (zero leaked fd). For `#!` scripts (`is_shebang == true`), `FD_CLOEXEC`
+/// is cleared only in the forked child so the kernel interpreter can open `/proc/self/fd/<fd>`
+/// (#158 B11, #168 m6).
 #[cfg(target_os = "linux")]
-pub fn command_from_verified_fd(fd: &std::os::fd::OwnedFd, argv0: &std::path::Path) -> Command {
+pub fn command_from_verified_fd(
+    fd: &std::os::fd::OwnedFd,
+    argv0: &std::path::Path,
+    is_shebang: bool,
+) -> Command {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     let raw_fd = fd.as_raw_fd();
     let mut cmd = Command::new(format!("/proc/self/fd/{raw_fd}"));
     cmd.arg0(argv0);
-    // SAFETY: `fcntl(raw_fd, F_SETFD, 0)` is async-signal-safe with zero heap allocation or locks.
-    unsafe {
-        cmd.pre_exec(move || {
-            let flags = libc::fcntl(raw_fd, libc::F_GETFD);
-            if flags < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            if libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
-                return Err(io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    if is_shebang {
+        // SAFETY: `fcntl(raw_fd, F_SETFD, ...)` is async-signal-safe with zero heap allocation or locks.
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(raw_fd, libc::F_GETFD);
+                if flags < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::fcntl(raw_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
     }
     cmd
 }
 
 /// Non-Linux fallback for [`command_from_verified_fd`].
 #[cfg(not(target_os = "linux"))]
-pub fn command_from_verified_fd(_fd: &std::os::fd::OwnedFd, argv0: &std::path::Path) -> Command {
+pub fn command_from_verified_fd(
+    _fd: &std::os::fd::OwnedFd,
+    argv0: &std::path::Path,
+    _is_shebang: bool,
+) -> Command {
     Command::new(argv0)
 }
 

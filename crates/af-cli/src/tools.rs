@@ -39,6 +39,74 @@ pub struct ResolveOpts {
 pub struct VerifiedExecutable {
     pub fd: OwnedFd,
     pub path: PathBuf,
+    pub provider: String,
+    pub expected_sha256: String,
+    pub is_shebang: bool,
+}
+
+impl VerifiedExecutable {
+    /// Re-verify `fstat` (regular + executable) and SHA-256 on the pinned open fd immediately
+    /// before spawn (after sweep, `run.lock`, and gate) so same-inode overwrites during lock
+    /// waits are rejected (#167 B1).
+    pub fn reverify(&self) -> Result<(), (String, u8)> {
+        let _ = rustix::fs::seek(&self.fd, rustix::fs::SeekFrom::Start(0));
+        let st = fstat(&self.fd).map_err(|e| {
+            (
+                format!(
+                    "tools_not_resolved: cannot stat resolved {} at {}: {e}",
+                    self.provider,
+                    self.path.display()
+                ),
+                78,
+            )
+        })?;
+        if (st.st_mode & 0o170000) != 0o100000 || (st.st_mode & 0o111) == 0 {
+            return Err((
+                format!(
+                    "tools_not_resolved: resolved {} at {} is not a regular executable file — run `af tools resolve`",
+                    self.provider,
+                    self.path.display()
+                ),
+                78,
+            ));
+        }
+        let read_fd = self.fd.try_clone().map_err(|e| {
+            (
+                format!(
+                    "tools_not_resolved: cannot clone fd for {}: {e}",
+                    self.provider
+                ),
+                78,
+            )
+        })?;
+        let mut f = File::from(read_fd);
+        let mut bin_bytes = Vec::new();
+        f.read_to_end(&mut bin_bytes).map_err(|e| {
+            (
+                format!(
+                    "tools_not_resolved: cannot read resolved {} at {}: {e}",
+                    self.provider,
+                    self.path.display()
+                ),
+                78,
+            )
+        })?;
+        let actual_sha = af_core::ledger::sha256_hex(&bin_bytes);
+        if !actual_sha.eq_ignore_ascii_case(&self.expected_sha256) {
+            return Err((
+                format!(
+                    "tools_not_resolved: sha256 mismatch for {} at {} (expected {}, got {}) — run `af tools resolve`",
+                    self.provider,
+                    self.path.display(),
+                    self.expected_sha256,
+                    actual_sha
+                ),
+                78,
+            ));
+        }
+        let _ = rustix::fs::seek(&self.fd, rustix::fs::SeekFrom::Start(0));
+        Ok(())
+    }
 }
 
 pub fn parse_tools(args: &[&str]) -> Option<ToolsCommand> {
@@ -101,6 +169,11 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 }
 
 fn find_in_login_shell(name: &str) -> Option<PathBuf> {
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
     if !name
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -109,16 +182,50 @@ fn find_in_login_shell(name: &str) -> Option<PathBuf> {
     }
     let shell = af_sandbox::current_user_login_shell()?;
     let script = format!("command -v {name}");
-    let out = Command::new(shell)
-        .args(["-lc", &script])
+    let mut cmd = Command::new(shell);
+    cmd.args(["-lc", &script])
         .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() {
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().ok()?;
+    let pid = child.id();
+    let mut out_pipe = child.stdout.take();
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = out_pipe {
+            let _ = p.take(64 * 1024).read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    let dl = Instant::now() + Duration::from_secs(5);
+    let ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => {
+                if Instant::now() >= dl {
+                    af_sandbox::supervise::kill_pgrp(pid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => {
+                af_sandbox::supervise::kill_pgrp(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !ok {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let stdout = rx.recv_timeout(Duration::from_millis(500)).ok()?;
+    let text = String::from_utf8_lossy(&stdout);
     let line = text.lines().rev().find(|l| !l.trim().is_empty())?.trim();
     let p = PathBuf::from(line);
     if p.is_absolute() && is_executable_file(&p) {
@@ -184,8 +291,8 @@ fn tool_entry(path: &Path, version: Option<&str>) -> Result<Value, String> {
     Ok(obj)
 }
 
-/// Validate `state_root` is an absolute path with no symlink/non-directory components where
-/// existing, then create any missing tail safely (`#158 M13` -> exit 78 on unsafe state root).
+/// Walk `state_root` from `/` strictly via per-component `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
+/// and `mkdirat`, closing ancestor-symlink replacement races (#158 M13, #167 M10, #168 m5).
 fn ensure_safe_state_dir(dir: &Path) -> Result<OwnedFd, (String, u8)> {
     if !dir.is_absolute() {
         return Err((
@@ -196,12 +303,16 @@ fn ensure_safe_state_dir(dir: &Path) -> Result<OwnedFd, (String, u8)> {
             78,
         ));
     }
-    // Check existing ancestors for symlinks or non-directories.
-    let mut cur = PathBuf::from("/");
+    let mut cur_fd = rustix::fs::open(
+        "/",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| (format!("tools resolve: cannot open /: {e}"), 78))?;
+    let mut cur_path = PathBuf::from("/");
     for comp in dir.components() {
         match comp {
-            std::path::Component::RootDir => continue,
-            std::path::Component::CurDir => continue,
+            std::path::Component::RootDir | std::path::Component::CurDir => continue,
             std::path::Component::ParentDir => {
                 return Err((
                     format!(
@@ -212,52 +323,71 @@ fn ensure_safe_state_dir(dir: &Path) -> Result<OwnedFd, (String, u8)> {
                 ));
             }
             std::path::Component::Normal(part) => {
-                cur.push(part);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() || !meta.is_dir() {
-                            return Err((
+                cur_path.push(part);
+                let next = match openat(
+                    &cur_fd,
+                    part,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ) {
+                    Ok(fd) => fd,
+                    Err(rustix::io::Errno::NOENT) => {
+                        match rustix::fs::mkdirat(&cur_fd, part, Mode::from_raw_mode(0o755)) {
+                            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                            Err(e) => {
+                                return Err((
+                                    format!(
+                                        "tools resolve: cannot create {}: {}",
+                                        cur_path.display(),
+                                        std::io::Error::from(e)
+                                    ),
+                                    1,
+                                ));
+                            }
+                        }
+                        openat(
+                            &cur_fd,
+                            part,
+                            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                        .map_err(|e| {
+                            (
                                 format!(
-                                    "tools resolve: unsafe state root component (symlink or not a directory): {}",
-                                    cur.display()
+                                    "tools resolve: unsafe state root component {}: {}",
+                                    cur_path.display(),
+                                    std::io::Error::from(e)
                                 ),
                                 78,
-                            ));
-                        }
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        fs::create_dir(&cur).map_err(|ce| {
-                            (
-                                format!("tools resolve: cannot create {}: {ce}", cur.display()),
-                                1,
                             )
-                        })?;
+                        })?
                     }
-                    Err(e) => {
+                    Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
                         return Err((
-                            format!("tools resolve: cannot inspect {}: {e}", cur.display()),
+                            format!(
+                                "tools resolve: unsafe state root component (symlink or not a directory): {}",
+                                cur_path.display()
+                            ),
                             78,
                         ));
                     }
-                }
+                    Err(e) => {
+                        return Err((
+                            format!(
+                                "tools resolve: cannot inspect {}: {}",
+                                cur_path.display(),
+                                std::io::Error::from(e)
+                            ),
+                            78,
+                        ));
+                    }
+                };
+                cur_fd = next;
             }
             std::path::Component::Prefix(_) => {}
         }
     }
-    rustix::fs::open(
-        dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
-    .map_err(|e| {
-        (
-            format!(
-                "tools resolve: cannot open state dir {}: {e}",
-                dir.display()
-            ),
-            78,
-        )
-    })
+    Ok(cur_fd)
 }
 
 /// Atomic, symlink/clobber-safe write using `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`.
@@ -521,9 +651,16 @@ pub fn resolve_work_provider_fd(
             78,
         ));
     }
+    let is_shebang = bin_bytes.starts_with(b"#!");
     // Rewind the shared file description back to offset 0 before returning `fd` for exec.
     let _ = rustix::fs::seek(&fd, rustix::fs::SeekFrom::Start(0));
-    Ok(VerifiedExecutable { fd, path })
+    Ok(VerifiedExecutable {
+        fd,
+        path,
+        provider: provider.to_owned(),
+        expected_sha256: entry.sha256.clone(),
+        is_shebang,
+    })
 }
 
 #[cfg(test)]

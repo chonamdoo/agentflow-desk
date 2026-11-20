@@ -1123,7 +1123,9 @@ fn attach_scope_fields(
             }
             if let Some(arr) = entry["recovery"].as_array() {
                 for item in arr.iter().filter_map(Value::as_str) {
-                    r_set.insert(item.to_owned());
+                    if item != "next_af_call" {
+                        r_set.insert(item.to_owned());
+                    }
                 }
             }
         } else {

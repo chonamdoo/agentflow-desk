@@ -1212,14 +1212,54 @@ pub fn confirm_frozen_for_abort(
     Ok(false)
 }
 
-/// Return true when the repository has an installed `kit.json` that lacks the
-/// `afdesk/1` capability (baseline kit `4543c89`), so promoted `run.aborted`
-/// records stay readable by baseline `#[serde(deny_unknown_fields)]` readers (#158 M17).
+/// Return true when the repository has an installed `<common>/agent-flow/kit/kit.json`
+/// (`Layout::kit_json`) lacking the `afdesk/1` capability (baseline kit `4543c89`), so
+/// promoted `run.aborted` records stay readable by baseline `#[serde(deny_unknown_fields)]`
+/// readers (#158 M17, #168 M1, #167 M4). Opened via `O_NOFOLLOW | O_NONBLOCK` dirfd chain
+/// with `fstat` regular check and 256 KiB cap so it never blocks on a FIFO under `run.lock`.
 fn kit_lacks_afdesk_cap(common: &Path) -> bool {
-    let path = common.join("agent-flow").join("kit.json");
-    let Ok(bytes) = fs::read(&path) else {
+    let Ok(common_fd) = open(
+        common,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
         return false;
     };
+    let Ok(af_fd) = openat(
+        &common_fd,
+        "agent-flow",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(kit_fd) = openat(
+        &af_fd,
+        "kit",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(file_fd) = openat(
+        &kit_fd,
+        "kit.json",
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(st) = fstat(&file_fd) else {
+        return false;
+    };
+    if !FileType::from_raw_mode(st.st_mode).is_file() || st.st_size < 0 || st.st_size > 256 * 1024 {
+        return false;
+    }
+    let mut bytes = Vec::new();
+    let f = fs::File::from(file_fd);
+    if f.take(256 * 1024 + 1).read_to_end(&mut bytes).is_err() || bytes.len() > 256 * 1024 {
+        return false;
+    }
     match af_install::kitjson::KitRecord::parse(&bytes) {
         Ok(rec) => !rec.has_capability("afdesk/1"),
         Err(_) => false,
@@ -2563,6 +2603,12 @@ fn execute_gated(
         ));
     }
 
+    // Re-verify pinned executable fd immediately before spawn (after sweep, `run.lock`, and gate)
+    // so same-inode overwrites during lock waits are rejected (#167 B1).
+    if let Some(ref verified) = req.verified_exec {
+        verified.reverify()?;
+    }
+
     let cmd = build_worker_command(
         req.argv,
         req.verified_exec.as_ref(),
@@ -2845,9 +2891,11 @@ fn execute_gated(
         Ok(())
     };
 
-    let verified_exec_fd = req.verified_exec.as_ref().map(|v| {
+    // Only clear FD_CLOEXEC across FdSweep for `#!` scripts; ELF binaries keep FD_CLOEXEC
+    // so zero extra open fd leaks past exec (#168 m6).
+    let verified_exec_fd = req.verified_exec.as_ref().and_then(|v| {
         use std::os::fd::AsRawFd;
-        v.fd.as_raw_fd()
+        v.is_shebang.then(|| v.fd.as_raw_fd())
     });
     let admission = LeafAdmission::new(&leaf, req.stdio, confine, JOIN_CONFIRM_TIMEOUT)
         .with_expected_ppid(req.expected_ppid)
@@ -2944,7 +2992,11 @@ fn build_worker_command(
     scope_json: &ScopeJson,
 ) -> Command {
     let mut cmd = if let Some(verified) = verified_exec {
-        af_sandbox::supervise::command_from_verified_fd(&verified.fd, &verified.path)
+        af_sandbox::supervise::command_from_verified_fd(
+            &verified.fd,
+            &verified.path,
+            verified.is_shebang,
+        )
     } else {
         Command::new(&argv[0])
     };

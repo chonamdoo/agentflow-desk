@@ -1,23 +1,10 @@
 //! `af publish --run <id> [--base <branch>] [--draft]` — K20 PR publisher
 //! (CONTRACTS.md §3.8, §2.2 `pr.opened`, Design Change #62).
-//!
-//! Requirements:
-//! - Run must be in final desired state `done` (`run.done` recorded; not aborted).
-//! - Concurrent publishes in the same repo are serialized via `<common>/agent-flow/publish.lock`.
-//! - Idempotent when `pr.opened` for `<run>` is already in `control.jsonl` (fsyncs ledger before return).
-//! - Preflights `gh` availability AND `gh auth status` BEFORE pushing any branch.
-//! - Pushes the run's verified `run.done` `.summary.sha` to `origin` under full
-//!   36-char UUID branch `refs/heads/af/<run>` (never truncated, with `GIT_TERMINAL_PROMPT=0`
-//!   and bounded timeout).
-//! - Opens a PR via `gh pr create` (with `--repo` parsed from the `--push` remote URL),
-//!   adopting an existing open PR strictly via verified JSON matching head, base, and SHA.
-//! - Redacts secret-shaped text on FULL stderr before truncating.
-//! - Records `pr.opened` (`{run, sha, url, number}` with `number > 0`) in `control.jsonl`
-//!   under `control.lock`.
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use af_core::record::Payload;
@@ -27,9 +14,10 @@ use crate::Outcome;
 use crate::control::{self, TimedLock};
 use crate::store::RunDir;
 
-const PUBLISH_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
-const GH_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
-const NETWORK_CMD_TIMEOUT: Duration = Duration::from_secs(60);
+const PUBLISH_LOCK_TIMEOUT: Duration = Duration::from_secs(90);
+const GH_PREFLIGHT_TIMEOUT: Duration = Duration::from_secs(15);
+const NETWORK_CMD_TIMEOUT: Duration = Duration::from_secs(20);
+const PIPE_DRAIN_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone)]
 pub struct PublishOpts {
@@ -77,6 +65,18 @@ fn publish_lock_path(common: &Path) -> PathBuf {
     common.join("agent-flow").join("publish.lock")
 }
 
+/// Resolve hermetic `git` from installed `kit.json` `toolchain.git` when present (#168 m7).
+fn resolve_git_bin(leader: &Path, common: &Path) -> PathBuf {
+    let layout = af_install::kitjson::Layout::new(leader, common);
+    if let af_install::kitjson::Installed::Present(rec) = af_install::kitjson::read(&layout)
+        && let Some(p) = rec.toolchain_path("git")
+        && p.is_file()
+    {
+        return p;
+    }
+    PathBuf::from("git")
+}
+
 struct CmdOutput {
     success: bool,
     timed_out: bool,
@@ -84,9 +84,16 @@ struct CmdOutput {
     stderr: Vec<u8>,
 }
 
-/// Run an external git/gh command non-interactively with pipe reader threads
-/// (preventing pipe buffer deadlocks) and a hard wall-clock timeout.
+/// Run an external git/gh command non-interactively in its own process group (`process_group(0)`).
+/// On timeout, terminates the entire process group via `killpg`, reaps the direct child, and
+/// waits at most `PIPE_DRAIN_GRACE` for pipe readers so grandchildren holding pipes can never
+/// hang `publish` or `publish.lock` (#168 M2, #167 M8).
 fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Result<CmdOutput, String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GH_PROMPT_DISABLED", "1")
         .stdin(Stdio::null())
@@ -94,22 +101,26 @@ fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Result<CmdOutput, Str
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let child_pid = child.id();
     let mut out_pipe = child.stdout.take();
     let mut err_pipe = child.stderr.take();
 
-    let out_handle = std::thread::spawn(move || {
+    let (out_tx, out_rx) = mpsc::channel();
+    let (err_tx, err_rx) = mpsc::channel();
+
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut p) = out_pipe {
-            let _ = p.read_to_end(&mut buf);
+            let _ = p.take(2 * 1024 * 1024).read_to_end(&mut buf);
         }
-        buf
+        let _ = out_tx.send(buf);
     });
-    let err_handle = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut p) = err_pipe {
-            let _ = p.read_to_end(&mut buf);
+            let _ = p.take(2 * 1024 * 1024).read_to_end(&mut buf);
         }
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let deadline = Instant::now() + timeout;
@@ -118,6 +129,7 @@ fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Result<CmdOutput, Str
             Ok(Some(status)) => break (status.success(), false),
             Ok(None) => {
                 if Instant::now() >= deadline {
+                    af_sandbox::supervise::kill_pgrp(child_pid);
                     let _ = child.kill();
                     let _ = child.wait();
                     break (false, true);
@@ -125,17 +137,16 @@ fn run_cmd_bounded(mut cmd: Command, timeout: Duration) -> Result<CmdOutput, Str
                 std::thread::sleep(Duration::from_millis(25));
             }
             Err(e) => {
+                af_sandbox::supervise::kill_pgrp(child_pid);
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = out_handle.join();
-                let _ = err_handle.join();
                 return Err(e.to_string());
             }
         }
     };
 
-    let stdout = out_handle.join().unwrap_or_default();
-    let stderr = err_handle.join().unwrap_or_default();
+    let stdout = out_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
+    let stderr = err_rx.recv_timeout(PIPE_DRAIN_GRACE).unwrap_or_default();
     Ok(CmdOutput {
         success,
         timed_out,
@@ -170,8 +181,8 @@ fn find_gh_executable() -> Option<PathBuf> {
     None
 }
 
-fn default_base_branch(leader: &Path) -> String {
-    let mut cmd = Command::new("git");
+fn default_base_branch(git_bin: &Path, leader: &Path) -> String {
+    let mut cmd = Command::new(git_bin);
     cmd.args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
         .current_dir(leader);
     if let Ok(out) = run_cmd_bounded(cmd, Duration::from_secs(10))
@@ -184,7 +195,7 @@ fn default_base_branch(leader: &Path) -> String {
             return stripped.to_owned();
         }
     }
-    let mut cmd = Command::new("git");
+    let mut cmd = Command::new(git_bin);
     cmd.args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(leader);
     if let Ok(out) = run_cmd_bounded(cmd, Duration::from_secs(10))
@@ -219,29 +230,64 @@ fn parse_github_repo_slug(url: &str) -> Option<String> {
     Some(format!("{owner}/{repo}"))
 }
 
-fn origin_push_repo_slug(leader: &Path) -> Option<String> {
-    // Prefer `--push` URL so `--repo` matches the actual push target (#158 M14).
-    for args in [
-        &["remote", "get-url", "--push", "origin"][..],
-        &["remote", "get-url", "origin"][..],
-    ] {
-        let mut cmd = Command::new("git");
-        cmd.args(args).current_dir(leader);
-        if let Ok(out) = run_cmd_bounded(cmd, Duration::from_secs(10))
-            && out.success
-        {
-            let url = String::from_utf8_lossy(&out.stdout);
-            if let Some(slug) = parse_github_repo_slug(&url) {
-                return Some(slug);
-            }
-        }
+fn looks_like_remote_url(url: &str) -> bool {
+    let t = url.trim();
+    t.starts_with("http://")
+        || t.starts_with("https://")
+        || t.starts_with("ssh://")
+        || t.starts_with("git@")
+        || t.contains("github.com")
+}
+
+/// Resolve the single push target slug for `origin`. Rejects ambiguous multiple push URLs
+/// and unparseable remote URLs rather than falling back to a mismatched fetch URL (#167 M7).
+fn resolve_origin_push_slug(git_bin: &Path, leader: &Path) -> Result<Option<String>, (String, u8)> {
+    let mut cmd = Command::new(git_bin);
+    cmd.args(["remote", "get-url", "--push", "--all", "origin"])
+        .current_dir(leader);
+    let out = run_cmd_bounded(cmd, Duration::from_secs(10))
+        .map_err(|e| (format!("publish: cannot inspect origin push URL: {e}"), 1))?;
+    if !out.success {
+        return Err((
+            format!(
+                "publish: origin remote is not configured: {}",
+                sanitize_stderr(&out.stderr)
+            ),
+            1,
+        ));
     }
-    None
+    let urls: Vec<&str> = std::str::from_utf8(&out.stdout)
+        .unwrap_or("")
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if urls.is_empty() {
+        return Err(("publish: origin remote has no push URL".to_owned(), 1));
+    }
+    let first = urls[0];
+    if urls.iter().any(|u| *u != first) {
+        return Err((
+            "publish: origin has multiple distinct push URLs (ambiguous PR target)".to_owned(),
+            1,
+        ));
+    }
+    if let Some(slug) = parse_github_repo_slug(first) {
+        Ok(Some(slug))
+    } else if looks_like_remote_url(first) {
+        Err((
+            format!("publish: cannot parse GitHub owner/repo from origin push URL: {first}"),
+            1,
+        ))
+    } else {
+        Ok(None)
+    }
 }
 
 /// Extract a valid `http(s)://.../pull/<positive-number>` URL and PR number from output.
-/// Rejects non-pull URLs and `/pull/0` (#157 m3, #158 M15).
-fn extract_pr_url_and_number(text: &str) -> Option<(String, u64)> {
+/// Rejects non-pull URLs and `/pull/0`. When `expected_slug` is `Some("owner/repo")`,
+/// also verifies the URL belongs to `github.com/<owner>/<repo>/pull/<num>` (#157 m3, #167 M7).
+fn extract_pr_url_and_number(text: &str, expected_slug: Option<&str>) -> Option<(String, u64)> {
     for line in text.lines() {
         for tok in line.split_whitespace() {
             let trimmed = tok.trim_end_matches([',', ';', ')', ']']);
@@ -249,11 +295,29 @@ fn extract_pr_url_and_number(text: &str) -> Option<(String, u64)> {
                 continue;
             }
             if let Some(num) = parse_pr_number_strict(trimmed) {
+                if let Some(slug) = expected_slug
+                    && !pr_url_matches_slug(trimmed, slug)
+                {
+                    continue;
+                }
                 return Some((trimmed.to_owned(), num));
             }
         }
     }
     None
+}
+
+fn pr_url_matches_slug(url: &str, expected_slug: &str) -> bool {
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"));
+    let Some(after_host) = rest else {
+        return false;
+    };
+    let Some((repo_part, _)) = after_host.split_once("/pull/") else {
+        return false;
+    };
+    repo_part.eq_ignore_ascii_case(expected_slug)
 }
 
 fn parse_pr_number_strict(url: &str) -> Option<u64> {
@@ -288,8 +352,9 @@ fn sanitize_stderr(raw: &[u8]) -> String {
 }
 
 /// Strictly adopt an existing open PR via JSON-only `gh pr list`, requiring exact
-/// `headRefName`, `baseRefName`, valid `/pull/<num>` URL (`num > 0`), and matching
-/// `headRefOid == sha` when present (#158 M15).
+/// `headRefName == branch`, `baseRefName == base`, non-empty `headRefOid == sha`,
+/// explicit positive `number` matching the `/pull/<num>` URL, and (when `repo_slug`
+/// is known) matching host/owner/repo and `headRepositoryOwner.login` (#167 M7, #168 m8).
 fn lookup_existing_pr(
     gh_bin: &Path,
     leader: &Path,
@@ -309,7 +374,7 @@ fn lookup_existing_pr(
         "--state",
         "open",
         "--json",
-        "url,number,headRefName,baseRefName,headRefOid",
+        "url,number,headRefName,baseRefName,headRefOid,headRepositoryOwner",
     ])
     .current_dir(leader);
     if let Some(slug) = repo_slug {
@@ -319,31 +384,44 @@ fn lookup_existing_pr(
     if !out.success {
         return None;
     }
+    let expected_owner = repo_slug.and_then(|s| s.split('/').next());
     let items = serde_json::from_slice::<Vec<Value>>(&out.stdout).ok()?;
     for item in items {
-        let head_ref = item.get("headRefName").and_then(Value::as_str);
-        if head_ref != Some(branch) {
+        if item.get("headRefName").and_then(Value::as_str) != Some(branch) {
             continue;
         }
-        let base_ref = item.get("baseRefName").and_then(Value::as_str);
-        if base_ref != Some(base) {
+        if item.get("baseRefName").and_then(Value::as_str) != Some(base) {
             continue;
         }
-        if let Some(oid) = item.get("headRefOid").and_then(Value::as_str)
-            && !oid.is_empty()
-            && oid != sha
+        let Some(oid) = item.get("headRefOid").and_then(Value::as_str) else {
+            continue;
+        };
+        if oid.is_empty() || oid != sha {
+            continue;
+        }
+        let Some(json_num) = item.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        if json_num == 0 {
+            continue;
+        }
+        if let Some(exp_owner) = expected_owner
+            && let Some(head_owner) = item.get("headRepositoryOwner").and_then(|o| {
+                o.get("login")
+                    .and_then(Value::as_str)
+                    .or_else(|| o.as_str())
+            })
+            && !head_owner.eq_ignore_ascii_case(exp_owner)
         {
             continue;
         }
         let Some(url_raw) = item.get("url").and_then(Value::as_str) else {
             continue;
         };
-        let Some((url, url_num)) = extract_pr_url_and_number(url_raw) else {
+        let Some((url, url_num)) = extract_pr_url_and_number(url_raw, repo_slug) else {
             continue;
         };
-        if let Some(json_num) = item.get("number").and_then(Value::as_u64)
-            && (json_num == 0 || json_num != url_num)
-        {
+        if json_num != url_num {
             continue;
         }
         return Some((url, url_num));
@@ -365,9 +443,14 @@ fn ensure_control_ledger_synced(common: &Path) -> Result<(), (String, u8)> {
 
 pub fn run(opts: &PublishOpts) -> Outcome {
     let w = crate::lifecycle::here()?;
+    if crate::principal::is_in_scope(Some(&w.common), Some(&opts.run)) {
+        return Err((
+            "publish: cannot run from inside an execution scope".to_owned(),
+            2,
+        ));
+    }
     let run_dir = RunDir::open(&w.common, &opts.run)
         .map_err(|e| crate::lifecycle::open_error(&w.common, &opts.run, &e))?;
-    // I/O errors reading ledger return exit 1 (CONTRACTS.md §3.1, #148 m5).
     let bytes = run_dir
         .read_ledger()
         .map_err(|e| (format!("publish: cannot read ledger: {e}"), 1))?;
@@ -377,8 +460,6 @@ pub fn run(opts: &PublishOpts) -> Outcome {
     }
     let records = &read.ledger.records;
 
-    // Require final desired state == `done` (CONTRACTS.md §2.4, §3.8):
-    // must have `run.done` AND must NOT have `run.aborted`, `aborted.json`, or `corrupt.aborted`.
     let run_path = w.common.join("agent-flow").join("runs").join(&opts.run);
     let has_aborted_marker = std::fs::symlink_metadata(run_path.join("aborted.json")).is_ok()
         || std::fs::symlink_metadata(run_path.join("corrupt.aborted")).is_ok();
@@ -403,19 +484,16 @@ pub fn run(opts: &PublishOpts) -> Outcome {
         .ok_or_else(|| ("publish: run.done summary has no sha".to_owned(), 2))?
         .to_owned();
 
-    // Serialize concurrent publishes in this repository (#158 M14).
     let _pub_lock = TimedLock::acquire(
         &publish_lock_path(&w.common),
         "publish",
         PUBLISH_LOCK_TIMEOUT,
-        control::HolderKillPolicy::AfterOwnerAge,
+        control::HolderKillPolicy::Never,
     )
     .map_err(|e| (format!("publish: publish lock failed: {e}"), 3))?;
 
-    // Full 36-char UUID branch name (Design Change #62 — never truncated).
     let branch = format!("af/{}", opts.run);
 
-    // Idempotent fast path: if pr.opened is already in control.jsonl, sync and return without calling gh.
     let existing_ctl = control::read(&w.common)
         .map_err(|e| (format!("publish: cannot read control ledger: {e}"), 1))?;
     if let Some(ref ctl) = existing_ctl
@@ -433,7 +511,9 @@ pub fn run(opts: &PublishOpts) -> Outcome {
         return Ok((crate::line(&body), 0));
     }
 
-    // Preflight `gh` availability AND `gh auth status` BEFORE pushing any branch (#148 m5, #158 M14).
+    let git_bin = resolve_git_bin(&w.leader, &w.common);
+    let repo_slug = resolve_origin_push_slug(&git_bin, &w.leader)?;
+
     let gh_bin = find_gh_executable()
         .ok_or_else(|| ("publish: `gh` executable not found in PATH".to_owned(), 1))?;
     let mut auth_cmd = Command::new(&gh_bin);
@@ -453,11 +533,8 @@ pub fn run(opts: &PublishOpts) -> Outcome {
         ));
     }
 
-    let repo_slug = origin_push_repo_slug(&w.leader);
-
-    // Push verified `.summary.sha` to `origin` under `refs/heads/af/<run>`.
     let refspec = format!("{sha}:refs/heads/{branch}");
-    let mut push_cmd = Command::new("git");
+    let mut push_cmd = Command::new(&git_bin);
     push_cmd
         .args(["push", "origin", &refspec])
         .current_dir(&w.leader);
@@ -479,7 +556,7 @@ pub fn run(opts: &PublishOpts) -> Outcome {
     let base = opts
         .base
         .clone()
-        .unwrap_or_else(|| default_base_branch(&w.leader));
+        .unwrap_or_else(|| default_base_branch(&git_bin, &w.leader));
     let title = existing_ctl
         .as_ref()
         .and_then(|c| c.request_for_run(&opts.run))
@@ -509,9 +586,9 @@ pub fn run(opts: &PublishOpts) -> Outcome {
     }
     let (url, number) = if gh_out.success {
         let stdout_text = String::from_utf8_lossy(&gh_out.stdout);
-        extract_pr_url_and_number(&stdout_text).ok_or_else(|| {
+        extract_pr_url_and_number(&stdout_text, repo_slug.as_deref()).ok_or_else(|| {
             (
-                "publish: gh pr create did not return a valid PR URL with positive number"
+                "publish: gh pr create did not return a valid PR URL matching target repository"
                     .to_owned(),
                 1,
             )
@@ -540,7 +617,6 @@ pub fn run(opts: &PublishOpts) -> Outcome {
         }
     };
 
-    // Record `pr.opened` in control.jsonl under `control.lock` (exact §2.2 schema: run, sha, url, number).
     let lock = TimedLock::acquire(
         &control::control_lock_path(&w.common),
         "publish",
@@ -618,18 +694,25 @@ mod tests {
             parse_pr_number_strict("https://github.com/org/repo/issues/7"),
             None
         );
-        assert_eq!(extract_pr_url_and_number("not a url"), None);
+        assert_eq!(extract_pr_url_and_number("not a url", None), None);
         assert_eq!(
-            extract_pr_url_and_number("https://github.com/org/repo/issues/12"),
+            extract_pr_url_and_number("https://github.com/org/repo/issues/12", None),
             None
         );
         assert_eq!(
-            extract_pr_url_and_number("https://github.com/org/repo/pull/0"),
+            extract_pr_url_and_number("https://github.com/org/repo/pull/0", None),
             None
         );
         assert_eq!(
-            extract_pr_url_and_number("Creating PR...\nhttps://github.com/org/repo/pull/99\n"),
+            extract_pr_url_and_number(
+                "Creating PR...\nhttps://github.com/org/repo/pull/99\n",
+                Some("org/repo")
+            ),
             Some(("https://github.com/org/repo/pull/99".to_owned(), 99))
+        );
+        assert_eq!(
+            extract_pr_url_and_number("https://github.com/other/repo/pull/99\n", Some("org/repo")),
+            None
         );
         assert_eq!(
             parse_github_repo_slug("git@github.com:org/repo.git"),

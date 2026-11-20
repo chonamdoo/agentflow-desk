@@ -245,6 +245,9 @@ pub fn relay_with_cap(cwd: &Path, required_cap: Option<&str>) -> Relay {
                                 .collect(),
                         };
                     }
+                    if launcher::is_running(&file) {
+                        return Relay::Here;
+                    }
                     Relay::Exec(file, record.binary_path(), stale_warning(&record))
                 }
                 Err(why) => Relay::Unverified(why),

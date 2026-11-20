@@ -917,18 +917,23 @@ def test_tools_resolve_and_work_default(tmp_path: Path):
             encoding="utf-8",
         )
         fake_claude.chmod(0o755)
-        fake_codex = tmp_path / "fake-codex"
-        fake_codex.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        # Pin a real ELF binary (`/bin/true` copy) for codex to verify ELF execution
+        # via `/proc/self/fd/<fd>` with FD_CLOEXEC kept intact alongside `#!` fake-claude!
+        true_bin = Path(shutil.which("true") or "/usr/bin/true")
+        fake_codex = tmp_path / "fake-codex-elf"
+        shutil.copy2(true_bin, fake_codex)
         fake_codex.chmod(0o755)
 
-        # Missing tool -> writes partial tools.lock.json and exits 2.
+        # Missing tool -> writes partial tools.lock.json and exits 2 (isolated HOME/SHELL so login shell PATH never leaks).
+        empty_home = tmp_path / "empty-home"
+        empty_home.mkdir()
         partial_res = harness.run_af_env(
             ["tools", "resolve", "--af", str(af), "--claude", str(fake_claude)],
-            env={"PATH": "/nonexistent-dir-k20"},
+            env={"PATH": "/nonexistent-dir-k20", "SHELL": "/bin/false"},
             cwd=repo.path,
             binary=af,
             state_root=state,
-            home=home,
+            home=empty_home,
         )
         assert partial_res.returncode == 2, partial_res.stdout + partial_res.stderr
         lock_file = state / "tools.lock.json"
@@ -1071,8 +1076,8 @@ def test_publish_requires_done(tmp_path: Path):
     fake_gh = gh_bin / "gh"
     fake_gh.write_text(
         f'#!/bin/sh\n'
-        f'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi\n'
         f'echo "$*" >> "{gh_log}"\n'
+        f'if [ "$1" = "auth" ] && [ "$2" = "status" ]; then exit 0; fi\n'
         f'echo "https://github.com/example/repo/pull/42"\n'
         f'exit 0\n',
         encoding="utf-8",
@@ -1090,8 +1095,8 @@ def test_publish_requires_done(tmp_path: Path):
     )
     assert pub1.returncode == 0, pub1.stdout + pub1.stderr
     gh_lines = gh_log.read_text(encoding="utf-8").splitlines()
-    assert len(gh_lines) == 1
-    assert f"af/{run.run_id}" in gh_lines[0] and "--draft" in gh_lines[0] and "--base main" in gh_lines[0]
+    assert len(gh_lines) == 2 and gh_lines[0] == "auth status", gh_lines
+    assert f"af/{run.run_id}" in gh_lines[1] and "--draft" in gh_lines[1] and "--base main" in gh_lines[1]
 
     # Verify pushed branch `af/<run>` (full 36-char UUID) on bare remote points to `.summary.sha`.
     pushed = subprocess.run(
@@ -1125,7 +1130,7 @@ def test_publish_requires_done(tmp_path: Path):
         home=home,
     )
     assert pub2.returncode == 0, pub2.stdout + pub2.stderr
-    assert len(gh_log.read_text(encoding="utf-8").splitlines()) == 1
+    assert len(gh_log.read_text(encoding="utf-8").splitlines()) == 2
 
     # Retry recovery when PR already exists on remote before control.jsonl recorded it (#148 M5).
     run2 = harness.start_run(
@@ -1495,27 +1500,50 @@ def test_abort_and_reconcile_work_without_kit(tmp_path: Path):
     # (a) Repo installed with baseline AF_OLD_BIN (no afdesk/1 capability).
     repo_old = harness.new_repo(tmp_path / "repo-old", binary=old_af, state_root=state, home=home)
     run_old = harness.start_run(repo_old, binary=old_af, state_root=state, home=home)
+    run_old_promo = harness.start_run(repo_old, binary=old_af, state_root=state, home=home)
     cont_old = harness.run_af_env(["continue", "--run", run_old.run_id], cwd=repo_old.path, binary=new_af, state_root=state, home=home)
     assert cont_old.returncode == 78 and _first_stderr_line(cont_old.stderr).startswith("af: kit_too_old:"), cont_old.stderr
+    # Normal abort on baseline kit.
     ab_old = harness.run_af_env(["abort", "--run", run_old.run_id], cwd=repo_old.path, binary=new_af, state_root=state, home=home)
     assert ab_old.returncode == 0, ab_old.stdout + ab_old.stderr
+    # Real abort.intent promotion on baseline kit (`promote_intent_locked` -> `<common>/agent-flow/kit/kit.json`).
+    ab_promo_k = harness.run_af_env(
+        ["abort", "--run", run_old_promo.run_id],
+        env={"AF_TEST_FAULT": "abort.intent_written:kill"},
+        cwd=repo_old.path,
+        binary=seam_af,
+        state_root=state,
+        home=home,
+    )
+    assert ab_promo_k.returncode != 0
     rec_old = harness.run_af_env(["reconcile", "--all"], cwd=repo_old.path, binary=new_af, state_root=state, home=home)
     assert rec_old.returncode == 0, rec_old.stdout + rec_old.stderr
     rec_old_obj = json.loads(rec_old.stdout)
     assert {"desired", "done", "pending", "converged"}.issubset(rec_old_obj.keys()), rec_old_obj
     assert rec_old_obj["converged"] is True and rec_old_obj["pending"] == [], rec_old_obj
-    # Baseline old_af must still read the aborted ledger cleanly (#158 M17).
-    old_st_after = harness.run_af_env(["status", "--run", run_old.run_id], cwd=repo_old.path, binary=old_af, state_root=state, home=home)
-    assert old_st_after.returncode == 0, old_st_after.stdout + old_st_after.stderr
+    # Baseline old_af MUST read BOTH normal-aborted AND promoted ledgers cleanly (#168 M1, #167 M4).
+    for rid in (run_old.run_id, run_old_promo.run_id):
+        old_st_after = harness.run_af_env(["status", "--run", rid], cwd=repo_old.path, binary=old_af, state_root=state, home=home)
+        assert old_st_after.returncode == 0, f"old_af failed reading {rid}: {old_st_after.stdout}{old_st_after.stderr}"
 
-    # (b) Repo with `.git/agent-flow/kit` completely removed + real scoped worker running!
+    # (b) Repo with `.git/agent-flow/kit` completely removed + real scoped workers running!
     state2 = tmp_path / "state2"
     with harness.scope_root_ctx(binary=seam_af, state_root=state2, home=home):
         repo_nk = harness.new_repo(tmp_path / "repo-nokit", binary=seam_af, state_root=state2, home=home)
-        run_nk = harness.start_run(repo_nk, binary=seam_af, state_root=state2, home=home)
-        wproc = _spawn_scoped_worker(
+        run_nk1 = harness.start_run(repo_nk, binary=seam_af, state_root=state2, home=home)
+        run_nk2 = harness.start_run(repo_nk, binary=seam_af, state_root=state2, home=home)
+        wproc1 = _spawn_scoped_worker(
             repo_nk,
-            run_nk.run_id,
+            run_nk1.run_id,
+            ["--silent", "--exit-after", "60"],
+            binary=seam_af,
+            state_root=state2,
+            home=home,
+            env={"AF_TEST_DISABLE": "sup_watch"},
+        )
+        wproc2 = _spawn_scoped_worker(
+            repo_nk,
+            run_nk2.run_id,
             ["--silent", "--exit-after", "60"],
             binary=seam_af,
             state_root=state2,
@@ -1526,20 +1554,35 @@ def test_abort_and_reconcile_work_without_kit(tmp_path: Path):
             _wait_board_condition(
                 repo_nk,
                 lambda d: d["runs"][0]["card_state"] == "WORKING",
-                run_id=run_nk.run_id,
+                run_id=run_nk1.run_id,
+                binary=seam_af,
+                state_root=state2,
+                home=home,
+            )
+            _wait_board_condition(
+                repo_nk,
+                lambda d: d["runs"][0]["card_state"] == "WORKING",
+                run_id=run_nk2.run_id,
                 binary=seam_af,
                 state_root=state2,
                 home=home,
             )
             # Delete kit completely!
             shutil.rmtree(repo_nk.common / "agent-flow" / "kit")
-            # Relayable `continue` MUST be refused (exit 2, no kit).
-            cont_nk = harness.run_af_env(["continue", "--run", run_nk.run_id], cwd=repo_nk.path, binary=new_af, state_root=state2, home=home)
+            # Relayable `continue` MUST be refused (no kit).
+            cont_nk = harness.run_af_env(["continue", "--run", run_nk1.run_id], cwd=repo_nk.path, binary=new_af, state_root=state2, home=home)
             assert cont_nk.returncode == 2, cont_nk.stdout + cont_nk.stderr
 
-            # `abort` and `reconcile --all` MUST STILL WORK and converge cleanup cleanly!
+            # Independent `af abort --run <run_nk1>` with kit deleted: exits 0 and kills live worker WITHOUT reconcile!
+            ab_nk1 = harness.run_af_env(["abort", "--run", run_nk1.run_id], cwd=repo_nk.path, binary=new_af, state_root=state2, home=home)
+            assert ab_nk1.returncode == 0, ab_nk1.stdout + ab_nk1.stderr
+            wproc1.wait(timeout=15)
+            b_nk1 = _board(repo_nk, run_id=run_nk1.run_id, binary=new_af, state_root=state2, home=home)
+            assert b_nk1["runs"][0]["card_state"] == "CANCELLED", b_nk1["runs"][0]
+
+            # Separate crashed abort + `af reconcile --all` converges cleanly without kit!
             ab_k = harness.run_af_env(
-                ["abort", "--run", run_nk.run_id],
+                ["abort", "--run", run_nk2.run_id],
                 env={"AF_TEST_FAULT": "abort.intent_written:kill"},
                 cwd=repo_nk.path,
                 binary=seam_af,
@@ -1552,8 +1595,6 @@ def test_abort_and_reconcile_work_without_kit(tmp_path: Path):
             rec_obj = json.loads(rec_nk.stdout)
             assert {"desired", "done", "pending", "converged"}.issubset(rec_obj.keys()), rec_obj
             assert rec_obj["converged"] is True and rec_obj["pending"] == [], rec_obj
-            # Normal-exit `af abort --run` also succeeds cleanly with kit absent.
-            ab_nk_ok = harness.run_af_env(["abort", "--run", run_nk.run_id], cwd=repo_nk.path, binary=new_af, state_root=state2, home=home)
-            assert ab_nk_ok.returncode == 0, ab_nk_ok.stdout + ab_nk_ok.stderr
         finally:
-            _cleanup_proc(wproc)
+            _cleanup_proc(wproc1)
+            _cleanup_proc(wproc2)

@@ -110,65 +110,117 @@ pub fn leaf_supervisor_alive_ro(common: &Path, run_id: &str, leaf_name: &str) ->
     }
 }
 
-/// True if the owner process of `leaf_name` is alive and not stopped:
-/// - For `control-<pid>`, checks receipt if present OR `<pid>` directly (#157 M4).
-/// - For `verify-*`/`provision-*`/`review-*`, checks receipt owner PID if present (else falls back
-///   to checking whether any live `control-*` owner exists in the scope).
-/// - For worker/task leaves, checks canonical supervisor receipt (`leaf_supervisor_alive_ro`).
-pub fn leaf_owner_alive_ro(common: &Path, run_id: &str, leaf_name: &str) -> bool {
+/// Unified leaf owner liveness used by BOTH `board.rs` and `control.rs::reconcile_one_run`
+/// (#167 M5, #168 m1):
+/// - For `control-<pid>`, requires `<pid>` to be alive (not stopped) AND an actual member of
+///   that `control-<pid>` leaf (or backed by a live supervisor receipt).
+/// - For `verify-*`/`provision-*`/`review-*` and worker leaves, checks that leaf's own
+///   supervisor receipt (`leaf_supervisor_alive_ro`); an unrelated live `control-*` never
+///   masks a dead `verify-*` leaf.
+pub fn leaf_owner_alive_in_leaf_ro(
+    common: &Path,
+    run_id: &str,
+    leaf: &af_sandbox::cgroup::Leaf,
+) -> bool {
+    let leaf_name = leaf.name();
     if leaf_supervisor_alive_ro(common, run_id, leaf_name) {
         return true;
     }
     if let Some(pid_str) = leaf_name.strip_prefix("control-")
         && let Ok(pid) = pid_str.parse::<u32>()
     {
-        return control::pid_is_alive_not_stopped(pid, None, None);
+        return control::pid_is_alive_not_stopped(pid, None, None)
+            && leaf.members().is_ok_and(|ms| ms.contains(&pid));
     }
     false
 }
 
-/// Strictly symlink-safe check that `<common>/agent-flow/runs/<run_id>` is a real directory
-/// (never follows symlinks, #158 M9).
-fn run_dir_is_real_dir(common: &Path, run_id: &str) -> Option<PathBuf> {
-    let runs_dir = common.join("agent-flow").join("runs");
-    let runs_fd = rustix::fs::open(
-        &runs_dir,
+/// Result of probing `<common>/agent-flow/runs/<run_id>/ledger.jsonl` via dirfd chain (#167 B3).
+/// Distinguishes genuine absence (`ENOENT`) from corrupt/empty/FIFO/symlink/unreadable ledgers
+/// so unreadable runs NEVER disappear from the board or enter `live` cleanup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenesisProbe {
+    Present,
+    Absent,
+    Unreadable,
+}
+
+/// Open `<common>/agent-flow/runs/<run_id>` strictly via `O_DIRECTORY | O_NOFOLLOW` dirfd chain (#167 M9).
+fn open_run_dir_fd_ro(
+    common: &Path,
+    run_id: &str,
+) -> Result<rustix::fd::OwnedFd, rustix::io::Errno> {
+    let common_fd = rustix::fs::open(
+        common,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    let af_fd = rustix::fs::openat(
+        &common_fd,
+        "agent-flow",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
-    )
-    .ok()?;
-    let run_fd = rustix::fs::openat(
+    )?;
+    let runs_fd = rustix::fs::openat(
+        &af_fd,
+        "runs",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?;
+    rustix::fs::openat(
         &runs_fd,
         run_id,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .ok()?;
-    drop(run_fd);
-    Some(runs_dir.join(run_id))
 }
 
-/// True ONLY when `<run_dir>/ledger.jsonl` is a non-empty regular file (`O_NOFOLLOW|O_NONBLOCK`, #158 M9).
-fn ledger_has_genesis_ro(run_dir: &Path) -> bool {
-    let Ok(dir_fd) = rustix::fs::open(
-        run_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return false;
+/// Strictly symlink-safe check that `<common>/agent-flow/runs/<run_id>` is a real directory
+/// (never follows symlinks, #158 M9, #167 M9).
+fn run_dir_is_real_dir(common: &Path, run_id: &str) -> Option<PathBuf> {
+    let _run_fd = open_run_dir_fd_ro(common, run_id).ok()?;
+    Some(common.join("agent-flow").join("runs").join(run_id))
+}
+
+/// Probe `<common>/agent-flow/runs/<run_id>/ledger.jsonl` via pinned dirfd chain (#167 B3).
+/// Verifies regular file, non-empty, and first line parses as `run.created`.
+pub fn probe_genesis_ro(common: &Path, run_id: &str) -> GenesisProbe {
+    use std::io::Read as _;
+    let run_fd = match open_run_dir_fd_ro(common, run_id) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return GenesisProbe::Absent,
+        Err(_) => return GenesisProbe::Unreadable,
     };
-    let Ok(fd) = rustix::fs::openat(
-        &dir_fd,
+    let fd = match rustix::fs::openat(
+        &run_fd,
         "ledger.jsonl",
         OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
-    ) else {
-        return false;
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return GenesisProbe::Absent,
+        Err(_) => return GenesisProbe::Unreadable,
     };
     let Ok(st) = fstat(&fd) else {
-        return false;
+        return GenesisProbe::Unreadable;
     };
-    (st.st_mode & 0o170000) == 0o100000 && st.st_size > 0
+    if (st.st_mode & 0o170000) != 0o100000 || st.st_size <= 0 {
+        return GenesisProbe::Unreadable;
+    }
+    let f = fs::File::from(fd);
+    let mut head = Vec::new();
+    if f.take(64 * 1024).read_to_end(&mut head).is_err() {
+        return GenesisProbe::Unreadable;
+    }
+    let first_line = head.split(|&byte| byte == b'\n').next().unwrap_or(&[]);
+    let Ok(val) = serde_json::from_slice::<Value>(first_line) else {
+        return GenesisProbe::Unreadable;
+    };
+    if val.get("type").and_then(Value::as_str) == Some("run.created") {
+        GenesisProbe::Present
+    } else {
+        GenesisProbe::Unreadable
+    }
 }
 
 struct LeafInfo {
@@ -214,6 +266,7 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
     let root = match Root::from_run(run_dir) {
         Ok(Some(r)) => r,
         Ok(None) => return view,
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => return view,
         Err(_) => {
             view.scope_error = true;
             return view;
@@ -245,7 +298,7 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
             view.has_members = true;
         }
         let supervisor_alive = leaf_supervisor_alive_ro(common, run_id, &name);
-        let owner_alive = leaf_owner_alive_ro(common, run_id, &name);
+        let owner_alive = leaf_owner_alive_in_leaf_ro(common, run_id, &leaf);
         view.leaves.push(LeafInfo {
             name,
             members,
@@ -286,14 +339,29 @@ fn run_verify_dir_or_cache_exists(common: &Path, run_id: &str, state_root: Optio
     false
 }
 
-fn run_receipts_exist(run_dir: &Path) -> bool {
-    let scope_dir = run_dir.join("scope");
-    let Ok(entries) = fs::read_dir(&scope_dir) else {
+fn run_receipts_exist(common: &Path, run_id: &str) -> bool {
+    let Ok(run_fd) = open_run_dir_fd_ro(common, run_id) else {
         return false;
     };
-    entries
-        .flatten()
-        .any(|e| e.file_name().to_string_lossy().ends_with(".json"))
+    let Ok(scope_fd) = rustix::fs::openat(
+        &run_fd,
+        "scope",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(dir) = rustix::fs::Dir::read_from(&scope_fd) else {
+        return false;
+    };
+    for entry in dir.flatten() {
+        if let Ok(name) = entry.file_name().to_str()
+            && name.ends_with(".json")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn intent_tmp_owner_is_dead(name: &str) -> bool {
@@ -344,7 +412,7 @@ fn run_has_stale_files(run_dir: &Path, timer_cap: Duration) -> bool {
     false
 }
 
-fn resolve_wt_git_dir(wt_path: &Path) -> Option<PathBuf> {
+pub fn resolve_wt_git_dir(wt_path: &Path) -> Option<PathBuf> {
     let dot_git = wt_path.join(".git");
     let meta = fs::symlink_metadata(&dot_git).ok()?;
     if meta.is_dir() {
@@ -380,16 +448,17 @@ fn run_index_lock_exists(records: Option<&[Record]>) -> bool {
 
 /// Authoritative CONTRACTS.md §2.4 `desired` state for `run_id` (shared by `board` & `reconcile`).
 pub fn run_desired_ro(common: &Path, run_id: &str) -> &'static str {
+    let probe = probe_genesis_ro(common, run_id);
     let Some(run_dir) = run_dir_is_real_dir(common, run_id) else {
         return "unknown";
     };
-    let has_genesis = ledger_has_genesis_ro(&run_dir);
-    let recs = if has_genesis {
+    let has_genesis = probe != GenesisProbe::Absent;
+    let recs = if probe == GenesisProbe::Present {
         control::read_run_ledger_checked(common, run_id)
             .ok()
             .flatten()
-            .and_then(|b| {
-                let r = af_core::ledger::read(&b, run_id);
+            .and_then(|bytes| {
+                let r = af_core::ledger::read(&bytes, run_id);
                 r.error.is_none().then_some(r.ledger.records)
             })
     } else {
@@ -540,6 +609,7 @@ fn analyze_run_records(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_cleanup_ro(
     leader: &Path,
     common: &Path,
@@ -548,10 +618,10 @@ fn run_cleanup_ro(
     scope_view: &RunScopeView,
     records: Option<&[Record]>,
     lock_held: bool,
+    timer_cap: Duration,
 ) -> (Vec<String>, Vec<&'static str>) {
     let run_dir = common.join("agent-flow").join("runs").join(run_id);
     let run_dir = run_dir.as_path();
-    let timer_cap = Duration::from_millis(250);
     let mut pending = Vec::new();
     if scope_view.scope_error {
         pending.push("scope_error".to_owned());
@@ -587,7 +657,7 @@ fn run_cleanup_ro(
             if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref()) {
                 pending.push("verify_dir".to_owned());
             }
-            if run_receipts_exist(run_dir) {
+            if run_receipts_exist(common, run_id) {
                 pending.push("receipt".to_owned());
             }
             if run_index_lock_exists(records) {
@@ -614,7 +684,7 @@ fn run_cleanup_ro(
                 {
                     pending.push("verify_dir".to_owned());
                 }
-                if run_receipts_exist(run_dir) {
+                if run_receipts_exist(common, run_id) {
                     pending.push("receipt".to_owned());
                 }
                 if run_index_lock_exists(records) {
@@ -626,23 +696,13 @@ fn run_cleanup_ro(
             }
         }
         "live" => {
-            // CONTRACTS.md §6.1 `live`: thaw unrecorded freeze; flag ONLY dead-supervisor worker
-            // leaves and dead-owner auxiliary/control leaves (never live verify/review/control!).
+            // CONTRACTS.md §6.1 `live`: thaw unrecorded freeze; flag dead-owner leaves using the
+            // exact same unified owner check as `control::reconcile_one_run` (#167 M5, #168 m1).
             if scope_view.frozen {
                 pending.push("thaw".to_owned());
             }
-            let any_live_control = scope_view
-                .leaves
-                .iter()
-                .any(|l| l.name.starts_with("control-") && l.owner_alive);
             for leaf in &scope_view.leaves {
-                if is_aux_leaf(&leaf.name) {
-                    let aux_alive = leaf.owner_alive
-                        || (!leaf.name.starts_with("control-") && any_live_control);
-                    if !aux_alive {
-                        pending.push(format!("leaf:{}", leaf.name));
-                    }
-                } else if !leaf.supervisor_alive {
+                if !leaf.owner_alive {
                     pending.push(format!("leaf:{}", leaf.name));
                 }
             }
@@ -686,30 +746,49 @@ fn template_scope_ro() -> Value {
 
 /// Read-only list of per-run pending cleanups for `af doctor` §3.10 and `af reconcile`.
 pub fn pending_run_cleanups_ro(leader: &Path, common: &Path) -> Vec<Value> {
+    pending_run_cleanups_ro_filtered(leader, common, None, Duration::from_millis(250))
+}
+
+/// Filtered/bounded read-only pending cleanups (zero-clock: takes a `Duration` cap only).
+pub fn pending_run_cleanups_ro_filtered(
+    leader: &Path,
+    common: &Path,
+    only_run: Option<&str>,
+    timer_cap: Duration,
+) -> Vec<Value> {
     let mut out = Vec::new();
-    let runs_dir = common.join("agent-flow").join("runs");
-    let Ok(entries) = fs::read_dir(&runs_dir) else {
-        return out;
+    let names: Vec<String> = if let Some(rid) = only_run {
+        vec![rid.to_owned()]
+    } else {
+        let runs_dir = common.join("agent-flow").join("runs");
+        let Ok(entries) = fs::read_dir(&runs_dir) else {
+            return out;
+        };
+        let mut n: Vec<String> = entries
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| runsel::is_uuidv7(name))
+            .collect();
+        n.sort();
+        n
     };
-    let mut names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|n| runsel::is_uuidv7(n))
-        .collect();
-    names.sort();
     let views: BTreeMap<String, Vec<Record>> = runsel::all(leader, common)
         .into_iter()
         .filter_map(|v| Some((v.run, v.records?)))
         .collect();
     for run_id in names {
-        let Some(run_dir) = run_dir_is_real_dir(common, &run_id) else {
-            continue;
-        };
-        let has_genesis = ledger_has_genesis_ro(&run_dir);
-        if !has_genesis && fs::symlink_metadata(run_dir.join("abort.intent")).is_err() {
+        let probe = probe_genesis_ro(common, &run_id);
+        let run_dir = common.join("agent-flow").join("runs").join(&run_id);
+        let has_intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
+        if probe == GenesisProbe::Absent && !has_intent {
             continue;
         }
-        let recs = views.get(&run_id).map(Vec::as_slice);
+        let has_genesis = probe != GenesisProbe::Absent;
+        let recs = if probe == GenesisProbe::Present {
+            views.get(&run_id).map(Vec::as_slice)
+        } else {
+            None
+        };
         let analysis = analyze_run_records(&run_dir, has_genesis, recs, None, None);
         let scope_view = inspect_run_scope_ro(common, &run_dir, &run_id);
         let lock = control::read_lock_status_ro(&run_dir.join("ledger.lock"));
@@ -722,6 +801,7 @@ pub fn pending_run_cleanups_ro(leader: &Path, common: &Path) -> Vec<Value> {
             &scope_view,
             recs,
             lock_held,
+            timer_cap,
         );
         if !pending.is_empty() {
             out.push(json!({
@@ -741,11 +821,14 @@ fn collect_all_run_ids(common: &Path) -> Vec<String> {
         for e in entries.flatten() {
             if let Ok(name) = e.file_name().into_string()
                 && runsel::is_uuidv7(&name)
-                && let Some(run_dir) = run_dir_is_real_dir(common, &name)
-                && (ledger_has_genesis_ro(&run_dir)
-                    || fs::symlink_metadata(run_dir.join("abort.intent")).is_ok())
             {
-                names.insert(name);
+                let probe = probe_genesis_ro(common, &name);
+                let run_dir = runs_dir.join(&name);
+                if probe != GenesisProbe::Absent
+                    || fs::symlink_metadata(run_dir.join("abort.intent")).is_ok()
+                {
+                    names.insert(name);
+                }
             }
         }
     }
@@ -833,8 +916,13 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         let Some(run_dir) = run_dir_is_real_dir(&common, run_id) else {
             continue;
         };
-        let has_genesis = ledger_has_genesis_ro(&run_dir);
-        let recs = views_by_run.get(run_id).map(Vec::as_slice);
+        let probe = probe_genesis_ro(&common, run_id);
+        let has_genesis = probe != GenesisProbe::Absent;
+        let recs = if probe == GenesisProbe::Present {
+            views_by_run.get(run_id).map(Vec::as_slice)
+        } else {
+            None
+        };
         let req_meta = ctl_state.request_for_run(run_id);
         let fallback_origin = req_meta
             .filter(|r| !r.origin.is_empty())
@@ -859,6 +947,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
             &scope_view,
             recs,
             lock_held,
+            Duration::from_millis(250),
         );
         let pr_opened = ctl_state.prs_by_run.contains_key(run_id);
         let pr_merged = ctl_state.merged_prs_by_run.contains_key(run_id);
@@ -918,7 +1007,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         let Some(req) = ctl_state.requests_by_id.get(req_id) else {
             continue;
         };
-        if run_dir_is_real_dir(&common, &req.run).is_some_and(|d| ledger_has_genesis_ro(&d)) {
+        if probe_genesis_ro(&common, &req.run) != GenesisProbe::Absent {
             continue;
         }
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
@@ -953,8 +1042,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         if req.origin.is_empty() {
             continue;
         }
-        let has_genesis =
-            run_dir_is_real_dir(&common, &req.run).is_some_and(|d| ledger_has_genesis_ro(&d));
+        let has_genesis = probe_genesis_ro(&common, &req.run) != GenesisProbe::Absent;
         let cancelled = ctl_state.cancelled_by_id.contains_key(req_id);
         let cs = if has_genesis {
             run_card_states.get(&req.run).copied().unwrap_or("IDLE")
