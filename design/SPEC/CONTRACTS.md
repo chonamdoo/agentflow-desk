@@ -41,6 +41,8 @@
 | 다른 uid의 프로세스가 lock이나 gate를 쥐고 있다 | 끝낼 수 없다 |
 | 파일시스템이나 커널의 결함, 네트워크 파일시스템, `fsync`를 거짓으로 보고하는 저장 장치 | 환경의 가정이 깨졌다 |
 | 일부러 범위를 벗어나려는 워커(§5.4의 한계) | 이미 떠 있는 다른 서비스에 부탁해 만든 프로세스는 담기지 않는다 |
+| 같은 OS 사용자의 범위 안 프로세스가 `af` 동사를 우회해 pin 입력·선언 파일에 직접 씀(`DC-1b`) | cgroup 범위는 프로세스 수명 관리이며 OS 사용자 파일 격리가 아니다(`DESIGN.md` §9.2 `G7`). `af` 쓰기 동사는 M0(`DC-1a`)에서 거부하지만, 같은 UID의 파일 직접 쓰기 차단(및 `role-pm`의 `control.jsonl`과 `*-staging.*` 경로 분리)은 **M7 러너 격리(`G7`)** 범위다. 그때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다 |
+| 범위 안의 프로세스가 범위 밖에서 나중에 실행될 코드를 심는 것(셸 설정, 저장소 스크립트 등) | 같은 OS 사용자로 실행되는 작업 트리·환경은 M0 범위 격리(`§5.4`)의 밖이며 M7 러너 격리(`G7`)가 다룬다 |
 | 등급 C·D에서의 "프로세스 0"(§21), 등급 D에서 `flock`을 잡고 보유자 기록을 쓰기 전에 멈춘 gate 보유자 | 커널 증거가 없다. 그때 취소는 **접수되지 않고**(3) 그 사실이 보인다 |
 | 범위 설정 없이 시작한 run과 요청(`scope.json` 없음) | 게이트를 지난 프로세스가 없으므로 run의 보증은 그대로다. 다만 시작 전 취소에서 죽은 starter의 후손은 담기지 않는다(§3.5) |
 
@@ -394,15 +396,21 @@ af doctor [--all] [--project <id|경로>]
 
 | 자기 cgroup | 뜻 | 할 수 없는 것 |
 |---|---|---|
-| `run-<run>/worker-*`, `run-<run>/task-*` | 워커 잎 안. **사람 주체가 아니다** | cgroup 파일에 쓰기, 잎 만들기, sweep, 감시자 떼기, 승격, 승인 |
-| `run-<run>/control-*`, `verify-*` 등 | 그 run을 위해 일하는 af | 승격(§5.2). sweep과 감시자 떼기 |
-| `role-<역할>-*` (M2) | 역할 범위 안 | §18.1의 동사 제한. sweep과 감시자 떼기 |
-| `start-*` | 시작 범위 안의 starter | sweep과 감시자 떼기 |
+| `run-<run>/worker-*`, `run-<run>/task-*` | 워커 잎 안. **사람 주체가 아니다** | cgroup 파일에 쓰기, 잎 만들기, sweep, 감시자 떼기, 승격, 승인, **pin 입력 쓰기 동사** |
+| `run-<run>/control-*`, `verify-*` 등 | 그 run을 위해 일하는 af | 승격(§5.2). sweep과 감시자 떼기, **pin 입력 쓰기 동사** |
+| `role-<역할>-*` (M2) | 역할 범위 안 | §18.1의 동사 제한(**pin 입력 쓰기 동사 포함**). sweep과 감시자 떼기 |
+| `start-*` | 시작 범위 안의 starter | sweep과 감시자 떼기, **pin 입력 쓰기 동사** |
 | 그 밖 | **범위 밖** | — |
 
 - **sweep(§6.6), 감시자 떼기, 승격은 범위 밖의 af만 한다.** 범위 안의 af는 lock을 잡는 동사라도 이것들을 건너뛰고 자기 일만 한다. cgroup 연산이 `EACCES`로 실패하는 일이 없게 하려는 것이고, 쓸모없는 감시자가 자리를 차지하지 않게 하려는 것이다.
 - 기준 코드에서 승인(`af continue --approve <token>`)은 사람 주체를 요구한다(`af:af-cli/src/lifecycle.rs:1258`, `:1322`). 그래서 **승인은 범위 밖에서 사람이 부른다.** 워커가 건네받은 토큰으로 대신 승인하는 길은 없다.
-- 워커 잎 안에서 되는 것: `continue`(진행), `status`, 사용자의 말을 적는 `decision answer`(기준 코드가 허용하는 범위에서), 자기 run의 `abort`와 `pause`(표지나 요청 파일만 공개한다).
+- 워커 잎 안에서 되는 것: `continue`(진행), `status`, 사용자의 말을 적는 `decision answer`(기준 코드가 허용하는 범위에서), 자기 run의 `abort`와 `pause`(표지나 요청 파일만 공개한다), 그리고 **`skill`·`stack`의 읽기 동사 9종**(`skill list|show|check|search|source list|completion`, `stack list|check|detect`).
+- **pin 입력 쓰기 동사 차단(설계 변경 #65, `DC-1a`).** `main()`에서 `managed_task_workspace` 거부 뒤, **`relay`와 `sweep_current_repo`보다 앞에서** 범위 안의 pin 쓰기 동사를 거부한다(`skill`·`stack`은 relay 대상이므로 옛 kit로 넘어가면 검사가 빠진다).
+  - **거부 대상 14종(`--dry-run` 포함):** `skill attach`, `skill detach`, `skill add`(`<path>`와 `<name>@<source>` 둘 다), `skill apply`, `skill remove`, `skill source add`, `skill source remove`, `skill sync`, `skill update`, 인자 없는 `af skill`(`Verb::Pick`, 워커는 `--stdio inherit`로 터미널을 상속), `stack confirm`, `stack set`, `stack remove`, `stack apply`.
+  - **판정과 코드:** `principal::is_in_scope()`(`Outside` 외 전부)로 판정한다. `RoleScope`는 종료 코드 2(`forbidden_role`), `WorkerLeaf`·`ControlOrTaskLeaf`·`StartScope`·`Error`는 종료 코드 2(`forbidden_in_leaf`, `Error`는 표준 오류에 범위 판정 실패 안내), 파일 쓰기 0이다.
+- **`apply` 층의 주체 조임(`DC-1a`).** `skill_apply::ready()`(`af:af-cli/src/skill_apply.rs:89`)와 `stack_apply::ready()`(`af:af-cli/src/stack_apply.rs:81`)의 주체 검사를 `principal == Principal::Ci`에서 `principal != Principal::Human`으로 조인다(run 종료 뒤에도 잎에 남은 워커와 역할 범위 차단).
+- **범위 판정 fail-closed 보강(`classify_scope()`).** `--run`이 없는 동사(`skill`·`stack` 등)에서 `/proc/self/cgroup`이 af 범위 모양(`run-*/…`, `role-*`, `start-*`)인데 이를 확인해 줄 `scope.json` 뿌리를 읽거나 맞출 수 없으면(예: `scope.json` 삭제 또는 `AGENT_FLOW_STATE_ROOT` 변경) `Outside`로 내리지 않고 `Error`로 돌려준다(쓰기 0, `forbidden_in_leaf`).
+- **M0/M7 경계(`DC-1b`).** `DC-1a`는 `af` 동사 경로를 닫으며(모델 11 `pin_verb_guard`, `apply_human_only`, `error_fail_closed`), 같은 OS 사용자의 파일 직접 쓰기 차단(`pin_write_guard`, `run_hole`)은 **M7 러너 격리(`G7`, `DC-1b`)** 범위다(§0, §5.4).
 
 **(2) 표면을 적지 않는다.** 기준 코드는 genesis에 호출의 출처를 남긴다: `leader.observed`의 `actor.host`(`principal_actor`)와 `host_compat.observed`(`af:af-cli/src/start.rs`의 genesis 조립부. 둘 다 `Principal::host()`에서 온다). 호스트 세션 표지가 있는 환경에서 부른 것과 터미널에서 부른 것의 바이트가 달라진다(기준 코드의 `AF_HOST_SESSION`은 `generic` 호스트의 표지이고 그 이름을 남긴다, `af:af-host/src/lib.rs`). 그래서:
 
@@ -422,6 +430,7 @@ af doctor [--all] [--project <id|경로>]
 | **cgroup 쓰기 차단** | `pre_exec`에서 Landlock 규칙을 건다: 쓰기 계열 권한(`WRITE_FILE`, `MAKE_*`, `REMOVE_*`, `TRUNCATE`)을 다루되, **`/proc/self/mountinfo`에 보이는 모든 cgroup2 마운트 지점**(파일시스템 종류가 `cgroup2`인 줄 전부. 하위 디렉터리를 다른 곳에 bind한 것도 그 줄로 나온다)을 **뺀** 곳에 허용한다. 뺄 지점마다 `/`에서 그 지점까지의 경로를 따라 내려가며 형제 디렉터리들에 허용 규칙을 준다. `af:af-sandbox/src/landlock.rs`의 도우미를 쓴다 |
 
 - **보증의 범위.** 범위가 담는 것은 워커의 후손이다. 이미 떠 있는 다른 서비스에 부탁해 만든 프로세스는 담기지 않는다(§0의 "그 밖").
+- **직접 파일 쓰기 격리와의 경계(설계 변경 #65).** M0의 Landlock은 cgroup2 마운트 쓰기 차단만 다룬다. 같은 OS 사용자의 범위 안 프로세스가 `af` 동사를 우회해 `<common>/agent-flow/{skills,stacks}-staging.*`·`<leader>/.agent-flow/`·`<state>/skills/`에 직접 쓰는 것(`DC-1b`)은 M0 범위 수명 장치의 밖이며 **M7 러너 격리(`G7`)**가 다룬다(§0).
 - Landlock을 쓸 수 없으면 등급 A가 아니다(§4.1).
 
 ### 5.5 시작 게이트
@@ -636,8 +645,10 @@ card_state(req, run):
 | `conflict_state` | 시작(같은 origin에 진행 중인 시작) | 2 | 알림 |
 | `no_scope` | `scope.json` 없음, 등급 미달 | 78 | `af scope init`, `af doctor` 안내 |
 | `kit_too_old` | relay 대상이 이 동사를 모른다(§14) | 78 | `af install` 안내 |
+| `forbidden_in_leaf` | 범위 안(`WorkerLeaf`·`ControlOrTaskLeaf`·`StartScope`·`Error`)의 pin 쓰기 동사(§5.3), (M2) 워커 잎 안의 `run-tasks`(§18.2) | 2 | 건너뜀 또는 도구 오류 |
+| `forbidden_role` | 역할 범위(`role-*`) 안의 pin 쓰기 동사(§5.3), (M2) 역할 잎 안의 제한 호출(§18.1) | 2 | 도구 오류로 돌려준다 |
 
-**어느 것도 실패가 아니다.** 호스트는 이 코드들로 세션을 실패로 만들거나 실패 항목을 만들지 않는다. **af 세션의 프로세스가 끝난 것(누가 끝냈든)도 실패가 아니다**(§7.5의 P3). M1 이후에 더하는 코드는 §16.8과 §25.5다.
+**어느 것도 실패가 아니다.** 호스트는 이 코드들로 세션을 실패로 만들거나 실패 항목을 만들지 않는다. **af 세션의 프로세스가 끝난 것(누가 끝냈든)도 실패가 아니다**(§7.5의 P3). M1 이후에 더하는 그 밖의 코드는 §16.8과 §25.5다(`forbidden_in_leaf`·`forbidden_role`의 기본 정의는 이 표에 있고 §16.8·§25.5가 이곳을 가리킨다).
 
 ---
 
@@ -678,7 +689,7 @@ card_state(req, run):
 | `AF_TEST_IDENTITY=path` | `ws.allocated.identity`의 inode와 생성 시각(identity를 만드는 곳. `main`의 `af:af-cli/src/start.rs:4682` 부근, 4543c89에서는 `:4241-4252`. `af:af-boundary/src/repo.rs:76`)을 그 경로의 sha256에서 만든 값으로 대신한다(쓸 때와 비교할 때 모두). 같은 절대 경로에 다시 만든 저장소의 원장이 바이트로 같아지게 한다 |
 | `AF_TEST_ID_SEED=<파일>` | 원장에 들어가는 모든 무작위 값을 `sha256(씨앗 ‖ 카운터)`에서 만든다: run id **전체**(UUIDv7의 시각 부분 포함, `start.rs:2125`), `nonce`, `call_id`, run 비밀 |
 | `AF_TEST_LOCK_DEADLINE_S=<초>` | 60초짜리 lock 기한과 보유 나이 기준을 줄인다(실시간) |
-| `AF_TEST_DISABLE=<장치>[,…]` | **주체마다 따로 끈다**: `sweep`(다음 af 호출의 조정과 인계), `guard`(감시자를 떼지 않는다), `timer`(OS 타이머를 걸지 않는다), `sup_watch`(감독자의 표지 감시). 장치: `spawn_gate`, `cgroup_kill`(끝내기를 프로세스 그룹 신호로), `intent`(표지 없이 lock → 동결 → 기록), `lock_evidence`, `frozen_wait`, `pre_record_kill`(§6.4의 3단계 끝내기와 §6.2의 1번을 건너뛴다. 구성원이 살아 있는 채로 기록·승격에 닿게 한다), `gate_recheck`, `commit_gate`, `relock_recheck`, `landlock`, `control_leaf`(§5.2의 자기 가입), `sweep_handover`(sweep이 감시자를 떼지 않는다), `sweep_requests`(sweep이 요청을 보지 않는다), `run_scope_pin`(run의 `scope.json` 대신 호출자의 틀을 쓴다). **7판에서 더한 것**: `intent_fsync`(접수 전의 디렉터리 `fsync`를 건너뛴다), `guard_validity`(감시자의 유효성 확인. 끄면 pid가 살아 있는 감시자를 유효하다고 본다), `inleaf_no_sweep`(끄면 범위 안의 af도 sweep과 감시자 떼기를 한다), `empty_under_lock`(§6.2의 2 (b)와 §6.4의 5단계 끝의 "lock 아래의 빈 확인"만 끈다. 끄면 run lock을 못 잡았어도 lock 없이 본 `populated 0`으로 정리(§6.2의 3–7)만 한다. §5.2의 1(가입 뒤의 재검사), control 잎의 정리, 정지 기록의 lock 규칙(§6.5)은 끄지 않는다), `sup_identity`(감독자의 영수증 주인 확인), `gate_live_sup`(게이트 4단계의 "살아 있는 감독자" 확인), `start_scope`(시작 범위에 들어가지 않는다), `origin_single_run`(§3.4의 4 (b)), `start_scope_unique`(설계 변경 #62: 시작 범위 이름에 전체 request_id 대신 접두사를 써서 충돌을 재현한다) |
+| `AF_TEST_DISABLE=<장치>[,…]` | **주체마다 따로 끈다**: `sweep`(다음 af 호출의 조정과 인계), `guard`(감시자를 떼지 않는다), `timer`(OS 타이머를 걸지 않는다), `sup_watch`(감독자의 표지 감시). 장치: `spawn_gate`, `cgroup_kill`(끝내기를 프로세스 그룹 신호로), `intent`(표지 없이 lock → 동결 → 기록), `lock_evidence`, `frozen_wait`, `pre_record_kill`(§6.4의 3단계 끝내기와 §6.2의 1번을 건너뛴다. 구성원이 살아 있는 채로 기록·승격에 닿게 한다), `gate_recheck`, `commit_gate`, `relock_recheck`, `landlock`, `control_leaf`(§5.2의 자기 가입), `sweep_handover`(sweep이 감시자를 떼지 않는다), `sweep_requests`(sweep이 요청을 보지 않는다), `run_scope_pin`(run의 `scope.json` 대신 호출자의 틀을 쓴다). **7판에서 더한 것**: `intent_fsync`(접수 전의 디렉터리 `fsync`를 건너뛴다), `guard_validity`(감시자의 유효성 확인. 끄면 pid가 살아 있는 감시자를 유효하다고 본다), `inleaf_no_sweep`(끄면 범위 안의 af도 sweep과 감시자 떼기를 한다), `empty_under_lock`(§6.2의 2 (b)와 §6.4의 5단계 끝의 "lock 아래의 빈 확인"만 끈다. 끄면 run lock을 못 잡았어도 lock 없이 본 `populated 0`으로 정리(§6.2의 3–7)만 한다. §5.2의 1(가입 뒤의 재검사), control 잎의 정리, 정지 기록의 lock 규칙(§6.5)은 끄지 않는다), `sup_identity`(감독자의 영수증 주인 확인), `gate_live_sup`(게이트 4단계의 "살아 있는 감독자" 확인), `start_scope`(시작 범위에 들어가지 않는다), `origin_single_run`(§3.4의 4 (b)), `start_scope_unique`(설계 변경 #62: 시작 범위 이름에 전체 request_id 대신 접두사를 써서 충돌을 재현한다), **설계 변경 #65(`DC-1a`)**: `pin_verb_guard`(§5.3의 `main()` 사전 `relay` 14종 쓰기 동사 게이트와 `classify_scope()`의 af cgroup 모양 fail-closed `Error` 판정. 끄면 `DC-1a` 동사 거부를 건너뛴다), `apply_human_only`(`skill_apply::ready()`·`stack_apply::ready()`의 `!= Principal::Human` 조임. 끄면 기존 `== Principal::Ci`로 돌아가며 `pin_verb_guard`와 겹친다. 모델 11의 `pin_write_guard`·`run_hole`은 M7 `DC-1b`/`G7` 전제 장치라 M0 시험 훅에는 두지 않는다) |
 
 **장애점 이름.** `seams.selftest`(시험 빌드의 `af doctor --seam-selftest`가 닿는다. 하네스 자신의 시험용), `abort.start`, `abort.guard`, `abort.intent_linked`(`link()` 직후, 임시 파일을 지우기 전), `abort.intent_written`, `freeze.confirmed`(`frozen 1`을 확인한 직후. 기록·승격의 앞에 찍힌다), `holder.pidfd_opened`(§6.5의 3단계 뒤), `abort.frozen`, `abort.killed`, `abort.locked`, `abort.recorded`, `reconcile.killed`, `reconcile.promoted`, `reconcile.claim`, `reconcile.residue`, `reconcile.rmdir`, `reconcile.read`(끝 상태가 아닌 run의 `desired`를 처음 읽은 직후), `scope.locked`, `scope.joined`(5단계 뒤), `scope.admitted`(6단계 뒤, 승인 바이트 전), `start.requested`, `start.worktree`, `start.genesis`, `continue.locked`(진행 동사가 run lock을 잡은 직후), `append.checked`(덧붙이기가 표지를 확인한 직후, rename 전), `verify.joined`(control 잎에 가입한 직후), `verify.unlocked`(run lock을 놓은 직후, 디렉터리를 만들기 전), `verify.provisioned`, `verify.leaf_admitted`, `start.before_create_lock`, `abort.tombstoned`(묘비를 적은 직후), `ledger.corrupt_on_read`(`fail`만: 원장을 읽을 때 손상된 것처럼 한다). **7판에서 더한 것**: `abort.intent_synced`(디렉터리 `fsync` 직후), `guard.started`(감시자가 `guard.lock`을 잡은 직후), `guard.promoting`(감시자가 승격하려고 run lock을 잡은 직후), `sup.child_exited`(감독자가 자식의 종료를 본 직후, 정리 전), `control.checked`(범위 밖의 af가 lock 아래 검사를 지난 직후, 가입 전), `start.scope_joined`, `start.final_checked`(7단계의 재검사 직후, genesis 전), `reconcile.emptied`(§6.2의 2 (b) 직후). 각 지점은 그 코드를 넣는 패키지가 함께 넣고, 그 패키지의 시험이 한 번 이상 닿는다.
 
@@ -854,7 +865,7 @@ af merge --run <run> --observed
 | 코드 | 어디서 | 종료 코드 | 호스트의 처리 |
 |---|---|---|---|
 | `hold_unfulfilled` | `hold --clear` | 2 | "취소가 끝나지 않은 run이 있다"(또는 "보류의 준비가 끝나지 않았다")를 보인다 |
-| `forbidden_role` | 역할 잎 안의 호출(§18.1) | 2 | 도구 오류로 돌려준다 |
+| `forbidden_role` | 역할 잎 안의 호출(§5.3의 pin 쓰기 동사(M0), §18.1의 동사 제한(M2) — 기본 정의는 **§11**) | 2 | 도구 오류로 돌려준다 |
 | `needs_human` | PM 잎에서 취소된 origin의 `start` | 2 | INBOX에 올린다 |
 | `at_capacity` | `start` | 2 | 건너뜀. 대기열 루프가 다시 본다 |
 | `attempt_cancelled` | task 게이트 | 2 | 건너뜀 |
@@ -875,10 +886,10 @@ af merge --run <run> --observed
 ### 18.1 역할 범위
 
 - cgroup `<뿌리>/role-<pm|orchestrator>-<project id|global>/`. 잎은 `session-<n>` 하나다. 영수증은 `<state>/scopes/role-…/session-<n>.json`. `<뿌리>`와 `<state>`는 그 프로젝트가 기억한 상태 뿌리의 것이다(§25.1). `global`은 호출자가 해석한 상태 뿌리의 것이다.
-- **역할 게이트.** 제어 원장 lock(5초) 아래에서(**프로젝트의 역할이면 그 저장소의 제어 원장 lock, `global`이면 전체 제어 원장 lock**): 그 프로젝트(와 전체)에 보류가 없다(아니면 `on_hold`). 구성원이 있는 잎이 없다(감독자가 죽은 잎은 끝내고 계속. 아니면 `already_running`). 그 뒤는 §5.1의 5–7단계와 같다(쓰기 차단 포함).
+- **역할 게이트.** 제어 원장 lock(5초) 아래에서(**프로젝트의 역할이면 그 저장소의 제어 원장 lock, `global`이면 전체 제어 원장 lock**): 그 프로젝트(와 전체)에 보류가 없다(아니면 `on_hold`). 구성원이 있는 잎이 없다(감독자가 죽은 잎은 끝내고 계속. 아니면 `already_running`). 그 뒤는 §5.1의 5–7단계와 같다(쓰기 차단 포함 — M0–M2의 Landlock은 cgroup2 쓰기 차단만 걸며, pin 입력의 직접 파일 쓰기 차단은 `role-pm`의 `control.jsonl`과 `*-staging.*`의 동일 디렉터리 충돌 해소(`staging/` 분리)를 포함해 **M7 `G7` / `DC-1b`**에서 다룬다).
 - **수명.** 역할 세션에는 원장이 없다. 중단은 "범위를 끝낸다" 하나다(`af scope end --role pm --project <id>`, 사람만). 일시정지와 재개는 없다. 다시 띄우는 것은 호스트다.
 - **조정과 보이기.** 감독자가 죽은 역할 범위와, 보류가 미치는 역할 범위는 조정이 끝낸다. **이것도 §6.6의 주체들이 한다**: 범위 밖의 sweep은 자기 저장소의 역할 범위를, `af reconcile --all`과 데스크톱의 주기 호출은 등록된 모든 프로젝트와 `global`의 역할 범위를 본다. 남은 것은 `af doctor --all`의 `pending_cleanup`에 `{"role":"pm","project":"…"}`로, `af-board/1`의 `roles[]`에 나온다.
-- **호출자 유도**(§5.3에 더한다). 자기 cgroup이 `role-pm-*` 아래면 부를 수 있는 동사는 `status`, `start`뿐이다. `role-orchestrator-*` 아래면 `status`뿐이다. 그 밖은 2(`forbidden_role`). `role-pm-*` 아래의 `af start --origin X`는 X의 가장 최근 요청이 취소된 것이면(묘비, 또는 그 run이 `aborted`) 2(`needs_human`). 환경 변수로는 이 제한이 풀리지 않는다. 역할 범위 안의 af는 sweep을 하지 않는다(§5.3).
+- **호출자 유도**(§5.3에 더한다). 자기 cgroup이 `role-pm-*` 아래면 부를 수 있는 동사는 `status`, `start`뿐이다. `role-orchestrator-*` 아래면 `status`뿐이다. 그 밖은 2(`forbidden_role`)다(pin 쓰기 동사 14종은 M0 `DC-1a`의 §5.3 게이트가 이미 `forbidden_role`로 거부한다). `role-pm-*` 아래의 `af start --origin X`는 X의 가장 최근 요청이 취소된 것이면(묘비, 또는 그 run이 `aborted`) 2(`needs_human`). 환경 변수로는 이 제한이 풀리지 않는다. 역할 범위 안의 af는 sweep을 하지 않는다(§5.3).
 - **이 제한의 범위.** af가 막는 것은 **역할 범위 안에서 직접 부른 af**다. PM이 도구(`start_session`)로 낸 시작은 서버(범위 밖)가 af를 부르므로 이 제한에 걸리지 않는다. 그 길의 "취소된 것을 되살리지 않는다"와 "사용자 턴에서만"은 호스트의 깨우기 출처 검사(§18.4)가 맡는다. 두 겹이 아니라 길마다 한 겹씩이다.
 
 ### 18.2 task 잎과 `af run-tasks`
@@ -1095,4 +1106,16 @@ gates:
 | `kit_upgrade_blocked` | §25.4, §23 | 78 | "끝나지 않은 run이 있다"와 그 목록 |
 | `project_busy` | `project remove` | 2 | 알림 |
 | `project_moved` | 등록 | 2 | `--rebind` 안내 |
-| `forbidden_in_leaf` | 워커 잎 안의 `run-tasks`(§18.2) | 2 | — |
+| `forbidden_in_leaf` | 워커 잎 안의 `run-tasks`(§18.2) — M0 pin 쓰기 동사 거부 및 기본 정의는 **§11** | 2 | — |
+
+---
+
+## 변경 기록
+
+### 2026-11-21, 설계 변경 #65 (Option C: `DC-1a` M0 동사 게이트 / `DC-1b` M7 러너 격리)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §5.3에 범위 안(`WorkerLeaf`, `ControlOrTaskLeaf`, `RoleScope`, `StartScope`, `Error`) 14종 pin 쓰기 동사(`--dry-run`, 인자 없는 `af skill` `Verb::Pick` 포함) 사전 `relay` 거부 규칙, 9종 읽기 동사 허용, `skill_apply`/`stack_apply` `ready()` `!= Principal::Human` 조임, `classify_scope()` cgroup 모양 fail-closed `Error` 보강을 추가했다(`DC-1a`) | 범위 안 호출자가 staging·apply·source 동사로 다음 run의 `T`를 바꾸거나 `scope.json` 누락 시 `Human`으로 떨어지는 틈을 막기 위함(모델 11 `pin_verb_guard`, `apply_human_only`, `error_fail_closed`) | K3(#5), K9(#11) |
+| 2 | §11에 `forbidden_in_leaf`·`forbidden_role`을 등재하고 §16.8·§25.5를 §11에 연결했다. §13에 `AF_TEST_DISABLE` 플래그 `pin_verb_guard`, `apply_human_only`를 추가했다 | `afdesk/1` M0 계약 범위(§1–§6, §8, §11–§14) 안에서 두 거부 코드와 단일 장치 격리 시험을 정의하기 위함 | K3(#5), K9(#11) |
+| 3 | §0 "그 밖"과 §5.4·§18.1에 같은 OS UID 프로세스의 직접 파일 쓰기 차단(`DC-1b`)과 `*-staging.*` 하위 디렉터리 분리를 **M7 러너 격리(`G7`)** 범위로 적고, 그때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로를 켜지 않는다고 명시했다 | `colima` `kernel.apparmor_restrict_unprivileged_userns=1` 환경의 userns 불가, Landlock 조상 동결(`$HOME`·`.git`·`<leader>`·`<state>`), `role-pm`의 `control.jsonl`과 `*-staging.*` 동일 디렉터리 충돌(이슈 #65, Option C) | K2(#4 문서), M2 K21(#37 참고), M7(`G7`) |

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""M1–M3의 착수 전 설계 게이트를 닫는 모델 (DESIGN.md §4.7, SPEC/M1.md–M3.md §0). 6판, 7판에서 넓힘.
+"""M1–M3의 착수 전 설계 게이트를 닫는 모델 (DESIGN.md §4.7, SPEC/M1.md–M3.md §0). 6판, 7판, #63·#65에서 넓힘.
 
 abort_model.py(M0의 기준)는 건드리지 않는다. 그 파일의 탐색기(explore, report)만 빌려 쓴다.
 실행: python3 -I gates_model.py   (표준 라이브러리만. 몇 초)
@@ -10,6 +10,7 @@ abort_model.py(M0의 기준)는 건드리지 않는다. 그 파일의 탐색기(
 모델 8  범위 밖에서 run 을 위해 일하는 제어 프로세스                             (M2 G2)
 모델 9  취소 의사 표지의 내구성(전원 장애)                                       (7판, M0)
 모델 10 이전 감독자와 같은 이름의 잎에 붙은 새 워커                              (7판, M0)
+모델 11 범위 안의 호출자와 다음 run 의 pin 입력(M0 DC-1a / M7 DC-1b)          (#65, M0/M7)
 
 7판에서 넓힌 것: 모델 6(drain 의 기록과 --clear, 일시정지된 run 과 취소 보류, 다른 저장소의 run),
 모델 7(run-tasks 를 부르는 위치, 일시정지와 task attempt), 모델 8(빈 범위의 확인과 가입 직전의 제어 프로세스).
@@ -601,6 +602,75 @@ def sinks10(s):
     return bad
 
 
+# ---------------------------------------------------------------------------
+# 모델 11: 범위 안의 호출자와 다음 run 의 pin 입력 (설계 변경 #65, Option C).
+#   who: 0 없음, 1 범위 밖의 사람, 2 워커 잎(worker-*·task-*), 3 control 잎·시작 범위,
+#        4 역할 범위, 5 범위 판정의 근거가 없음(af cgroup 모양인데 scope.json 부재/불일치).
+#   ch:  1 staging 동사(skill/stack 14종, Verb::Pick·--dry-run 포함), 2 적용 동사(apply 등),
+#        3 pin 입력 파일을 직접 씀, 4 자기 run 디렉터리에 씀.
+#   st:  0 한가, 1 불림(게이트 앞), 2 쓰려는 참.
+#   장치 분리: pin_verb_guard·apply_human_only·error_fail_closed 는 M0 DC-1a 에서 강제.
+#              pin_write_guard·run_hole 은 M7 러너 격리(G7, DC-1b) 전제 조건이며 M0 에서는 미강제.
+#   안전 N1: 범위 안의 호출자는 다음 run 의 pin 입력을 바꾸지 못한다.
+#   안전 N1a: 범위 안의 호출자는 적용 동사로 선언 파일을 바꾸지 못한다.
+#   안전 N2: 범위 안의 af 는 자기 run 디렉터리에 쓸 수 있다.  수렴 C: 반쯤 된 호출이 남지 않는다.
+# ---------------------------------------------------------------------------
+F11 = ["who", "ch", "st"]
+U11 = mk(F11)
+INIT11 = (0, 0, 0)
+BASE11 = dict(pin_verb_guard=True, pin_write_guard=True, apply_human_only=True,
+              error_fail_closed=True, run_hole=True)
+
+
+def trans11(s, c):
+    """범위 안/밖 호출자의 pin 동사·직접 파일 쓰기·run 디렉터리 쓰기 전이를 생성한다."""
+    who, ch, st = s
+    o = []
+    E = lambda lab, x: o.append((lab, "env", x))
+    Pg = lambda lab, x: o.append((lab, "prog", x))
+    U = lambda **kw: U11(s, **kw)
+    idle = U(who=0, ch=0, st=0)
+    if st == 0:
+        E("사람:범위 밖에서 staging 동사", U(who=1, ch=1, st=1))
+        E("사람:범위 밖에서 적용 동사", U(who=1, ch=2, st=1))
+        for w, name in ((2, "워커 잎"), (3, "control 잎·시작 범위"), (4, "역할 범위"), (5, "범위 판정 실패")):
+            E("%s:staging 동사" % name, U(who=w, ch=1, st=1))
+            E("%s:적용 동사" % name, U(who=w, ch=2, st=1))
+        # Direct-FS write channel (ch=3): models M7 DC-1b (G7) runner-isolation prerequisite.
+        E("워커 잎:pin 입력 파일을 직접 씀", U(who=2, ch=3, st=2))
+        E("워커 잎:af continue 가 자기 run 디렉터리에 씀", U(who=2, ch=4, st=2))
+    if st == 1:
+        seen_in = who in (2, 3, 4) or (who == 5 and c["error_fail_closed"])
+        as_human = who == 1 or (who == 5 and not c["error_fail_closed"])
+        if seen_in and c["pin_verb_guard"]:
+            Pg("동사 게이트:범위 안 → 거부(종료 코드 2, %s). 쓴 것 없음"
+               % ("forbidden_role" if who == 4 else "forbidden_in_leaf"), idle)
+        elif ch == 2 and not as_human and c["apply_human_only"]:
+            Pg("적용 층:사람 주체가 아님 → 거부(종료 코드 2). 쓴 것 없음", idle)
+        else:
+            Pg("동사 게이트:통과", U(st=2))
+    if st == 2:
+        if ch == 4:
+            if c["pin_write_guard"] and not c["run_hole"]:
+                E("쓰기 차단:자기 run 디렉터리까지 막음", "N2 범위 안의 af 가 자기 run 디렉터리에 쓰지 못함")
+            Pg("af:자기 run 디렉터리의 쓰기가 끝남", idle)
+        elif who == 1:
+            Pg("af:사람의 동사가 pin 입력을 바꾸고 끝남", idle)
+        elif who == 2 and c["pin_write_guard"]:
+            Pg("쓰기 차단:워커 잎의 쓰기가 거부됨. 바뀐 것 없이 끝남", idle)
+        else:
+            E("pin 입력이 바뀜", "N1a 범위 안의 호출자가 적용 동사로 선언 파일을 바꿈" if ch == 2
+              else "N1 범위 안의 호출자가 다음 run 의 pin 입력을 바꿈")
+            Pg("(변이) 쓰기가 끝남", idle)
+    return o
+
+
+def sinks11(s):
+    """한가하지 않은 끝 상태가 남으면 수렴 위반 C 를 보고한다."""
+    who, ch, st = s
+    return ["C"] if st != 0 else []
+
+
 def main():
     ok = True
     tr = "--trace" in sys.argv
@@ -662,6 +732,14 @@ def main():
           [(dict(gate_sees_live_sup=False, sup_identity=False), "게이트도 감독자도 영수증의 주인을 보지 않음(6.1판)")],
           overlaps=[(dict(gate_sees_live_sup=False), "겹침: 게이트가 살아 있는 감독자를 보지 않음(감독자의 주인 확인이 덮는다)"),
                     (dict(sup_identity=False), "겹침: 감독자가 영수증의 주인을 확인하지 않음(게이트가 덮는다)")])
+    suite("모델 11: 범위 안의 호출자와 다음 run 의 pin 입력", trans11, INIT11, BASE11, sinks11, F11,
+          ["N1", "N1a", "N2", "C"],
+          [(dict(pin_verb_guard=False), "DC-1a: 범위 안의 쓰기 동사를 거부하지 않음"),
+           (dict(pin_write_guard=False), "DC-1b(M7 G7 전제): 워커 잎에 pin 입력 직접 쓰기 차단 없음"),
+           (dict(error_fail_closed=False), "DC-1a: 범위 판정의 근거가 없으면 범위 밖으로 봄"),
+           (dict(pin_verb_guard=False, apply_human_only=False), "DC-1a: 동사 게이트도 적용 층의 사람 확인도 없음"),
+           (dict(run_hole=False), "DC-1b(M7 G7 전제): 쓰기 차단이 자기 run 디렉터리까지 막음")],
+          overlaps=[(dict(apply_human_only=False), "겹침: 적용 층이 사람 주체를 요구하지 않음(DC-1a 동사 게이트가 덮는다)")])
     print("결과: %s" % ("기대대로" if ok else "기대와 다른 항목 있음"))
     return 0 if ok else 1
 
