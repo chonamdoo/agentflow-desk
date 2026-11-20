@@ -123,13 +123,16 @@ pub fn leaf_owner_alive_in_leaf_ro(
     leaf: &af_sandbox::cgroup::Leaf,
 ) -> bool {
     let leaf_name = leaf.name();
-    if leaf_supervisor_alive_ro(common, run_id, leaf_name) {
-        return true;
+    // Ownership preserves stopped (`T`/`t`) and transient `/proc` errors matching `reconcile_live`/`done` (#189 #8)!
+    match scope::read_receipt_checked(common, run_id, leaf_name) {
+        Ok(Some(receipt)) => return scope::receipt_supervisor_alive(&receipt),
+        Ok(None) => {}
+        Err(_) => return true,
     }
     if let Some(pid_str) = leaf_name.strip_prefix("control-")
         && let Ok(pid) = pid_str.parse::<u32>()
     {
-        return control::pid_is_alive_not_stopped(pid, None, None)
+        return control::pid_alive_preserve_stopped(pid).unwrap_or(true)
             && leaf.members().is_ok_and(|ms| ms.contains(&pid));
     }
     false
@@ -236,6 +239,7 @@ struct RunScopeView {
     leaves: Vec<LeafInfo>,
     scope_exists: bool,
     scope_error: bool,
+    unscoped: bool,
     has_members: bool,
     state_root: Option<PathBuf>,
 }
@@ -246,9 +250,11 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
         leaves: Vec::new(),
         scope_exists: false,
         scope_error: false,
+        unscoped: false,
         has_members: false,
         state_root: None,
     };
+    let mut no_scope_json = false;
     match af_sandbox::cgroup::read_scope_json(run_dir) {
         Ok(Some(sj)) => {
             if let Some(sr) = sj.state_root
@@ -257,7 +263,9 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
                 view.state_root = Some(sr);
             }
         }
-        Ok(None) => {}
+        Ok(None) => {
+            no_scope_json = true;
+        }
         Err(_) => {
             view.scope_error = true;
             return view;
@@ -265,8 +273,14 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
     }
     let root = match Root::from_run(run_dir) {
         Ok(Some(r)) => r,
-        Ok(None) => return view,
-        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => return view,
+        Ok(None) => {
+            view.unscoped = no_scope_json;
+            return view;
+        }
+        Err(ref e) if e.kind() == std::io::ErrorKind::NotFound => {
+            view.unscoped = no_scope_json;
+            return view;
+        }
         Err(_) => {
             view.scope_error = true;
             return view;
@@ -314,6 +328,10 @@ fn inspect_run_scope_ro(common: &Path, run_dir: &Path, run_id: &str) -> RunScope
 }
 
 fn run_verify_dir_or_cache_exists(common: &Path, run_id: &str, state_root: Option<&Path>) -> bool {
+    scope::has_residual_verify_or_cache(common, run_id, state_root)
+}
+
+fn run_cache_only_exists(common: &Path, run_id: &str, state_root: Option<&Path>) -> bool {
     if fs::symlink_metadata(common.join("agent-flow").join("cache").join(run_id)).is_ok() {
         return true;
     }
@@ -322,19 +340,47 @@ fn run_verify_dir_or_cache_exists(common: &Path, run_id: &str, state_root: Optio
     } else {
         None
     };
-    let sr = state_root.or(fallback_sr.as_deref());
-    let Some(sr) = sr else {
-        return false;
-    };
-    // Check `<state_root>/cache/<run>` (#157 m6, #158 M8).
-    if fs::symlink_metadata(sr.join("cache").join(run_id)).is_ok() {
-        return true;
-    }
-    // Strictly read-only (`repoid::read`, NEVER `repoid::resolve` which may lock or write repo-id).
-    if let Ok(repo_id) = af_install::repoid::read(common)
-        && fs::symlink_metadata(sr.join("verify").join(repo_id).join(run_id)).is_ok()
+    if let Some(sr) = state_root.or(fallback_sr.as_deref())
+        && fs::symlink_metadata(sr.join("cache").join(run_id)).is_ok()
     {
         return true;
+    }
+    false
+}
+
+fn run_orphaned_dead_receipts_exist(
+    common: &Path,
+    run_id: &str,
+    active_leaves: &[LeafInfo],
+) -> bool {
+    let Ok(run_fd) = open_run_dir_fd_ro(common, run_id) else {
+        return false;
+    };
+    let Ok(scope_fd) = rustix::fs::openat(
+        &run_fd,
+        "scope",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let Ok(dir) = rustix::fs::Dir::read_from(&scope_fd) else {
+        return false;
+    };
+    for entry in dir.flatten() {
+        let Ok(name) = entry.file_name().to_str() else {
+            continue;
+        };
+        let Some(leaf_name) = name.strip_suffix(".json") else {
+            continue;
+        };
+        if active_leaves.iter().any(|l| l.name == leaf_name) {
+            continue;
+        }
+        match scope::read_receipt_checked(common, run_id, leaf_name) {
+            Ok(Some(receipt)) if !scope::receipt_supervisor_alive(&receipt) => return true,
+            _ => {}
+        }
     }
     false
 }
@@ -412,38 +458,17 @@ fn run_has_stale_files(run_dir: &Path, timer_cap: Duration) -> bool {
     false
 }
 
-pub fn resolve_wt_git_dir(wt_path: &Path) -> Option<PathBuf> {
-    let dot_git = wt_path.join(".git");
-    let meta = fs::symlink_metadata(&dot_git).ok()?;
-    if meta.is_dir() {
-        return Some(dot_git);
-    }
-    if meta.is_file() {
-        let bytes = control::read_regular_file_limited(&dot_git, 4096).ok()?;
-        let text = std::str::from_utf8(&bytes).ok()?;
-        let line = text.lines().next()?.trim();
-        let target = line.strip_prefix("gitdir:")?.trim();
-        let p = Path::new(target);
-        return Some(if p.is_absolute() {
-            p.to_path_buf()
-        } else {
-            wt_path.join(p)
-        });
-    }
-    None
-}
-
-fn run_index_lock_exists(records: Option<&[Record]>) -> bool {
+fn run_index_lock_exists(common: &Path, records: Option<&[Record]>) -> bool {
     let Some(recs) = records else {
         return false;
     };
     let Some((_, wt_path, _, _)) = runsel::integration_ws(recs) else {
         return false;
     };
-    let Some(git_dir) = resolve_wt_git_dir(&wt_path) else {
-        return false;
-    };
-    fs::symlink_metadata(git_dir.join("index.lock")).is_ok()
+    !matches!(
+        crate::reconcile::check_registered_index_lock_ro(common, &wt_path),
+        Ok(false)
+    )
 }
 
 /// Authoritative CONTRACTS.md §2.4 `desired` state for `run_id` (shared by `board` & `reconcile`).
@@ -624,7 +649,7 @@ fn run_cleanup_ro(
     let run_dir = run_dir.as_path();
     let mut pending = Vec::new();
     if scope_view.scope_error {
-        pending.push("scope_error".to_owned());
+        pending.push("rmdir".to_owned());
     }
     match analysis.desired {
         "aborted" => {
@@ -648,19 +673,24 @@ fn run_cleanup_ro(
             if scope_view.scope_exists && !any_populated_leaf {
                 pending.push("rmdir".to_owned());
             }
-            if crate::claim::exists(leader, run_id) {
+            if !matches!(crate::claim::exists_checked(leader, run_id), Ok(false)) {
                 pending.push("claim".to_owned());
             }
-            if crate::journal::exists(common, run_id) {
+            if !matches!(crate::journal::exists_checked(common, run_id), Ok(false)) {
                 pending.push("start_journal".to_owned());
             }
-            if run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref()) {
+            let check_verify = if scope_view.unscoped && records.is_none() {
+                run_cache_only_exists(common, run_id, scope_view.state_root.as_deref())
+            } else {
+                run_verify_dir_or_cache_exists(common, run_id, scope_view.state_root.as_deref())
+            };
+            if check_verify {
                 pending.push("verify_dir".to_owned());
             }
             if run_receipts_exist(common, run_id) {
                 pending.push("receipt".to_owned());
             }
-            if run_index_lock_exists(records) {
+            if run_index_lock_exists(common, records) {
                 pending.push("index_lock".to_owned());
             }
             if run_has_stale_files(run_dir, timer_cap) {
@@ -671,12 +701,15 @@ fn run_cleanup_ro(
             if scope_view.frozen {
                 pending.push("thaw".to_owned());
             }
+            let end_workers_intent =
+                fs::symlink_metadata(run_dir.join("end_workers.intent")).is_ok();
+            let force_all = analysis.has_intent || end_workers_intent;
             for leaf in &scope_view.leaves {
-                if is_aux_leaf(&leaf.name) || !leaf.owner_alive || analysis.has_intent {
+                if is_aux_leaf(&leaf.name) || !leaf.owner_alive || force_all {
                     pending.push(format!("leaf:{}", leaf.name));
                 }
             }
-            if analysis.has_intent {
+            if force_all {
                 if scope_view.scope_exists && scope_view.leaves.is_empty() {
                     pending.push("rmdir".to_owned());
                 }
@@ -687,17 +720,22 @@ fn run_cleanup_ro(
                 if run_receipts_exist(common, run_id) {
                     pending.push("receipt".to_owned());
                 }
-                if run_index_lock_exists(records) {
+                if !matches!(crate::journal::exists_checked(common, run_id), Ok(false)) {
+                    pending.push("start_journal".to_owned());
+                }
+                if run_index_lock_exists(common, records) {
                     pending.push("index_lock".to_owned());
                 }
+            } else if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves) {
+                pending.push("receipt".to_owned());
             }
             if run_has_stale_files(run_dir, timer_cap) {
                 pending.push("stale_files".to_owned());
             }
         }
         "live" => {
-            // CONTRACTS.md §6.1 `live`: thaw unrecorded freeze; flag dead-owner leaves using the
-            // exact same unified owner check as `control::reconcile_one_run` (#167 M5, #168 m1).
+            // CONTRACTS.md §6.1 `live`: thaw unrecorded freeze; flag dead-owner leaves and leftover
+            // dead-aux verify/receipt residue (#167 M5, #189 #8, #9).
             if scope_view.frozen {
                 pending.push("thaw".to_owned());
             }
@@ -705,6 +743,12 @@ fn run_cleanup_ro(
                 if !leaf.owner_alive {
                     pending.push(format!("leaf:{}", leaf.name));
                 }
+            }
+            if run_orphaned_dead_receipts_exist(common, run_id, &scope_view.leaves) {
+                pending.push("receipt".to_owned());
+            }
+            if fs::symlink_metadata(run_dir.join("verify.cleanup.pending")).is_ok() {
+                pending.push("verify_dir".to_owned());
             }
         }
         _ => {
@@ -746,17 +790,24 @@ fn template_scope_ro() -> Value {
 
 /// Read-only list of per-run pending cleanups for `af doctor` §3.10 and `af reconcile`.
 pub fn pending_run_cleanups_ro(leader: &Path, common: &Path) -> Vec<Value> {
-    pending_run_cleanups_ro_filtered(leader, common, None, Duration::from_millis(250))
+    pending_run_cleanups_ro_with_budget(leader, common, None, |_, _| {
+        Some(Duration::from_millis(250))
+    })
 }
 
-/// Filtered/bounded read-only pending cleanups (zero-clock: takes a `Duration` cap only).
-pub fn pending_run_cleanups_ro_filtered(
+/// Strictly budget-bounded read-only pending cleanups (`#189 #14`, uses `runsel::all_quiet` `#189 #19`).
+/// Kept clockless (CONTRACTS.md §8): callers supply `next_timer_cap(idx, total)` returning
+/// `None` once their external budget/deadline is exhausted.
+pub fn pending_run_cleanups_ro_with_budget(
     leader: &Path,
     common: &Path,
     only_run: Option<&str>,
-    timer_cap: Duration,
+    mut next_timer_cap: impl FnMut(u32, u32) -> Option<Duration>,
 ) -> Vec<Value> {
     let mut out = Vec::new();
+    if next_timer_cap(0, 1).is_none() {
+        return out;
+    }
     let names: Vec<String> = if let Some(rid) = only_run {
         vec![rid.to_owned()]
     } else {
@@ -772,15 +823,21 @@ pub fn pending_run_cleanups_ro_filtered(
         n.sort();
         n
     };
-    let views: BTreeMap<String, Vec<Record>> = runsel::all(leader, common)
+    let views: BTreeMap<String, Vec<Record>> = runsel::all_quiet(leader, common)
         .into_iter()
         .filter_map(|v| Some((v.run, v.records?)))
         .collect();
-    for run_id in names {
+    let total = u32::try_from(names.len().max(1)).unwrap_or(u32::MAX);
+    for (idx, run_id) in names.into_iter().enumerate() {
+        let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
+        let Some(timer_cap) = next_timer_cap(idx_u32, total) else {
+            break;
+        };
         let probe = probe_genesis_ro(common, &run_id);
         let run_dir = common.join("agent-flow").join("runs").join(&run_id);
         let has_intent = fs::symlink_metadata(run_dir.join("abort.intent")).is_ok();
-        if probe == GenesisProbe::Absent && !has_intent {
+        let has_aborted_marker = fs::symlink_metadata(run_dir.join("aborted.json")).is_ok();
+        if probe == GenesisProbe::Absent && !has_intent && !has_aborted_marker {
             continue;
         }
         let has_genesis = probe != GenesisProbe::Absent;
@@ -902,7 +959,7 @@ pub fn status_board_cmd(opts: &StatusOpts) -> Outcome {
         return Err((format!("no such run: {target}"), 2));
     }
 
-    let views_by_run: BTreeMap<String, Vec<Record>> = runsel::all(&leader, &common)
+    let views_by_run: BTreeMap<String, Vec<Record>> = runsel::all_quiet(&leader, &common)
         .into_iter()
         .filter_map(|v| Some((v.run, v.records?)))
         .collect();

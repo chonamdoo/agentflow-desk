@@ -37,7 +37,13 @@ pub fn run_with_deadline(
     let sweep_cap = budget_deadline
         .saturating_duration_since(Instant::now())
         .min(Duration::from_secs(2));
-    control::sweep_tombstoned_requests(&leader, &common, sweep_cap, opts.request.as_deref());
+    crate::reconcile::sweep_repo_until_with_request(
+        &leader,
+        &common,
+        None,
+        opts.request.as_deref(),
+        Instant::now() + sweep_cap,
+    );
 
     // Out-of-scope callers use overall `budget_deadline` with `AfterWaitOrAge(5s)` (#113 #2);
     // in-scope/unknown-scope callers cap `control.lock` wait at 5s with `Never` (§6.5, #124 #7).

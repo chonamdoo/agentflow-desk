@@ -504,10 +504,11 @@ def test_gate_rechecks_intent_before_admit(tmp_path: Path) -> None:
             home=ctx.home,
             state_root=ctx.state_root,
             binary=af_bin,
-            env={
+            env=_with_inherited_disable({
                 "AF_TEST_FAULT": "abort.intent_written:hang",
                 "AF_TEST_FAULT_LOG": str(abort_log),
-            },
+                "AF_TEST_DISABLE": "guard,timer",
+            }),
         )
         abort_hit = harness.wait_fault(abort_log, "abort.intent_written", timeout=10.0)
         _wait_stopped(abort_hit.pid)

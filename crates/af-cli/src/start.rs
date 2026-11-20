@@ -5522,11 +5522,12 @@ pub fn run(args: &[String]) -> Result<(String, u8), (String, u8)> {
                 extra: Map::new(),
             })?;
         // Out-of-scope sweep of prior tombstoned requests AFTER Step 0 validation (CONTRACTS.md §6.6).
-        crate::control::sweep_tombstoned_requests(
+        crate::reconcile::sweep_repo_until_with_request(
             &ctx.leader,
             &ctx.common,
-            std::time::Duration::from_secs(2),
+            None,
             opts.request_id.as_deref(),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
         );
         // Steps 1-5 & 5a: request registration, origin conflict check, start scope.
         let (pre_run, scope_root) = match prepare_request(&mut opts, &ctx, caller_in_scope)? {

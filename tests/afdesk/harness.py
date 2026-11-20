@@ -1297,12 +1297,12 @@ def check_p6_source(source: str, label: str) -> tuple[bool, str]:
 
 
 def p6_harness_no_direct_writes(afdesk_dir: Path | None = None) -> tuple[bool, str]:
-    """Static guard (M0.md §6.3 P6): all harness/driver/worker scripts never write ledger, markers, claims, or cgroup files."""
+    """Static guard (M0.md §6.3 P6): all afdesk harness/driver/worker/test scripts never write ledger, markers, claims, or cgroup files."""
     target_dir = afdesk_dir if afdesk_dir is not None else Path(__file__).resolve().parent
     py_files = sorted(
         p
         for p in target_dir.rglob("*.py")
-        if not p.name.startswith("test_") and "__pycache__" not in p.parts
+        if "__pycache__" not in p.parts
     )
     if not py_files:
         return False, f"no harness .py files found in {target_dir}"

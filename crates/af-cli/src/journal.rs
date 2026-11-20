@@ -776,7 +776,21 @@ pub fn rollback_request(
     run: &str,
     deadline: std::time::Instant,
 ) -> Result<Undone, String> {
-    let journal = if exists(common, run) {
+    rollback_request_with_policy(ctl, leader, common, run, deadline, false)
+}
+
+/// Variant of [`rollback_request`] supporting optional §6.5(a)(b) bounded `run.lock` eviction (#190 m9).
+pub fn rollback_request_with_policy(
+    ctl: &Ctl,
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    deadline: std::time::Instant,
+    evict_run_lock: bool,
+) -> Result<Undone, String> {
+    let has_journal = exists_checked(common, run)
+        .map_err(|e| format!("cannot stat start journal for {run}: {e}"))?;
+    let journal = if has_journal {
         let jpath = path(common, run);
         match af_install::fsutil::read_regular(&jpath)
             .ok()
@@ -806,10 +820,17 @@ pub fn rollback_request(
     };
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let run_lock = match crate::store::RunDir::open(common, run) {
-        Ok(dir) => Some(
-            dir.lock_timeout(remaining)
-                .map_err(|e| format!("run lock: {e}"))?,
-        ),
+        Ok(dir) => {
+            let lock = if evict_run_lock {
+                let wait = remaining.min(std::time::Duration::from_secs(5));
+                dir.lock_timeout_with_policy(wait, deadline, true)
+                    .map_err(|e| format!("run lock: {e}"))?
+            } else {
+                dir.lock_timeout(remaining)
+                    .map_err(|e| format!("run lock: {e}"))?
+            };
+            Some(lock)
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("cannot open run {run}: {e}")),
     };
@@ -859,9 +880,18 @@ fn derived(leader: &Path, common: &Path, run: &str) -> Option<Journal> {
     })
 }
 
+/// Whether `run` has a start journal (fail-closed `Err` on non-ENOENT stat errors).
+pub fn exists_checked(common: &Path, run: &str) -> io::Result<bool> {
+    match fs::symlink_metadata(path(common, run)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 /// Whether `run` has a start journal.
 pub fn exists(common: &Path, run: &str) -> bool {
-    fs::symlink_metadata(path(common, run)).is_ok()
+    exists_checked(common, run).unwrap_or(false)
 }
 
 /// Close the journal of a committed run (its ledger exists; the caller holds

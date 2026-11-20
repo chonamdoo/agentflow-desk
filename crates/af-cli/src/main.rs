@@ -57,6 +57,7 @@ mod plan;
 mod principal;
 mod project;
 mod publish;
+mod reconcile;
 mod recorder;
 mod render_cmd;
 mod review;
@@ -707,8 +708,7 @@ fn run(command: &Command) -> Outcome {
     // sweep inside its single `--budget` deadline (#83 #7).
     if matches!(
         command,
-        Command::Continue(_)
-            | Command::PlanSubmit(_)
+        Command::PlanSubmit(_)
             | Command::Recorder(_)
             | Command::Managed(_)
             | Command::VerifyDone(_)
@@ -717,7 +717,7 @@ fn run(command: &Command) -> Outcome {
             | Command::Skill(_)
             | Command::Publish(_)
     ) {
-        control::sweep_current_repo();
+        reconcile::sweep_current_repo();
     }
     match command {
         Command::Replay(run) => replay(run),
@@ -742,7 +742,10 @@ fn run(command: &Command) -> Outcome {
                 let sweep_cap = budget_deadline
                     .saturating_duration_since(std::time::Instant::now())
                     .min(std::time::Duration::from_secs(2));
-                control::sweep_current_repo_capped(sweep_cap);
+                reconcile::sweep_current_repo_capped_excluding(
+                    sweep_cap,
+                    opts.select.run.as_deref(),
+                );
                 lifecycle::abort_cmd_with_opts(
                     &opts.select,
                     opts.cause.as_deref(),
@@ -757,7 +760,7 @@ fn run(command: &Command) -> Outcome {
         Command::Status(sel) if sel.board => board::status_board_cmd(sel),
         Command::Publish(opts) => publish::run(opts),
         Command::Tools(cmd) => tools::run(cmd),
-        Command::Reconcile(args) => control::reconcile_cmd(args),
+        Command::Reconcile(args) => reconcile::run_cmd(args),
         Command::Status(sel) if sel.summary => lifecycle::summary_cmd(sel),
         Command::Status(sel) => {
             lifecycle::status_cmd(sel).map(|(t, c)| (with_receipt("status", t, c), c))

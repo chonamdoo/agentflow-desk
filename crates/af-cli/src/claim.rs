@@ -113,6 +113,14 @@ pub fn release(leader: &Path, run: &str) -> io::Result<bool> {
     Ok(released)
 }
 
+pub fn exists_checked(leader: &Path, run: &str) -> io::Result<bool> {
+    match fs::symlink_metadata(path(leader, run)) {
+        Ok(_) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn exists(leader: &Path, run: &str) -> bool {
-    fs::symlink_metadata(path(leader, run)).is_ok()
+    exists_checked(leader, run).unwrap_or(false)
 }

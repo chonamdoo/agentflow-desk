@@ -3301,22 +3301,39 @@ pub fn remove_run_dirs_with_pin(
     pin: &crate::scope::PinnedStateRoot,
     records: &[Record],
     run: &str,
-) {
+) -> io::Result<()> {
     let repo = repo_id(records);
+    let mut repos = vec![repo.clone()];
+    if repo != "unknown" {
+        repos.push("unknown".to_owned());
+    }
+    let mut first_err: Option<io::Error> = None;
     for state in state_roots_from_pin(pin) {
-        let _ = crate::scope::remove_dir_tree_nofollow(&state, &["verify", repo.as_str()], run);
+        for r in &repos {
+            if let Err(e) =
+                crate::scope::remove_dir_tree_nofollow(&state, &["verify", r.as_str()], run)
+            {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
 /// `abort`: remove every verify directory of the run (§14.1 v2.10.13),
 /// using `<run_dir>/scope.json`'s pinned `state_root` strictly (CONTRACTS.md §4.2).
+#[allow(dead_code)]
 pub fn remove_run_dirs(common: &Path, records: &[Record], run: &str) {
     let pin = crate::scope::read_pinned_state_root_strict(common, run);
-    remove_run_dirs_with_pin(&pin, records, run);
+    let _ = remove_run_dirs_with_pin(&pin, records, run);
 }
 
 /// `abort` without a readable ledger (a replaced run path, G44): the run's
 /// verify directories under every repository id (run ids are unique).
+#[allow(dead_code)]
 pub fn remove_run_dirs_by_id_for(common: Option<&Path>, run: &str) {
     remove_by_id_for(common, run, true);
 }
