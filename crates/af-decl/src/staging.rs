@@ -391,22 +391,33 @@ pub fn append_all(
     )
 }
 
-pub fn append_all_timeout(
+/// Path to the staging lock file `<common>/agent-flow/<kind>-staging.lock`.
+pub fn lock_path(common: &Path, kind: Kind) -> PathBuf {
+    common.join("agent-flow").join(kind.lock_name())
+}
+
+fn append_all_inner(
     common: &Path,
     kind: Kind,
     entries: Vec<Map<String, J>>,
     expected: &str,
     current_digest: impl FnOnce(&Staging) -> R<String>,
-    timeout: Duration,
+    take_lock_timeout: Option<Duration>,
 ) -> Result<Vec<u64>, AppendError> {
     let dir = open_dir(common)?;
-    let lock = openat(
-        &dir,
-        kind.lock_name().as_str(),
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )?;
-    flock_bounded(&lock, &kind.lock_name(), timeout)?;
+    let lock = match take_lock_timeout {
+        Some(timeout) => {
+            let lock = openat(
+                &dir,
+                kind.lock_name().as_str(),
+                OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::from_raw_mode(0o600),
+            )?;
+            flock_bounded(&lock, &kind.lock_name(), timeout)?;
+            Some(lock)
+        }
+        None => None,
+    };
     let label = path(common, kind).display().to_string();
     let file_name = kind.file_name();
     let staging = match read_regular(&dir, &file_name, &label).map_err(AppendError::Invalid)? {
@@ -438,6 +449,35 @@ pub fn append_all_timeout(
     Ok(seqs)
 }
 
+pub fn append_all_timeout(
+    common: &Path,
+    kind: Kind,
+    entries: Vec<Map<String, J>>,
+    expected: &str,
+    current_digest: impl FnOnce(&Staging) -> R<String>,
+    timeout: Duration,
+) -> Result<Vec<u64>, AppendError> {
+    append_all_inner(
+        common,
+        kind,
+        entries,
+        expected,
+        current_digest,
+        Some(timeout),
+    )
+}
+
+/// Append when the caller already holds `<kind>-staging.lock` (e.g. via `TimedLock` + `.owner`).
+pub fn append_all_prelocked(
+    common: &Path,
+    kind: Kind,
+    entries: Vec<Map<String, J>>,
+    expected: &str,
+    current_digest: impl FnOnce(&Staging) -> R<String>,
+) -> Result<Vec<u64>, AppendError> {
+    append_all_inner(common, kind, entries, expected, current_digest, None)
+}
+
 /// The staging lock of `kind`, held by a caller that publishes the staging
 /// file itself inside a larger transaction (`af skill apply`, design §32.x
 /// `feat/1b-skill-apply`): while it is held no append can land between the
@@ -445,7 +485,7 @@ pub fn append_all_timeout(
 /// the new declaration digest — its CAS refuses or previews again).
 pub struct Locked {
     dir: OwnedFd,
-    _lock: OwnedFd,
+    _lock: Option<OwnedFd>,
     kind: Kind,
     label: String,
 }
@@ -461,6 +501,17 @@ impl Locked {
             None => Ok((None, Staging::default())),
         }
     }
+}
+
+/// Open `Locked` view when `<kind>-staging.lock` is already held by the caller.
+pub fn lock_prelocked(common: &Path, kind: Kind) -> io::Result<Locked> {
+    let dir = open_dir(common)?;
+    Ok(Locked {
+        dir,
+        _lock: None,
+        kind,
+        label: path(common, kind).display().to_string(),
+    })
 }
 
 /// Take the staging lock of `kind` with default 60s bound.
@@ -480,7 +531,7 @@ pub fn lock_timeout(common: &Path, kind: Kind, timeout: Duration) -> io::Result<
     flock_bounded(&lock, &kind.lock_name(), timeout)?;
     Ok(Locked {
         dir,
-        _lock: lock,
+        _lock: Some(lock),
         kind,
         label: path(common, kind).display().to_string(),
     })

@@ -1371,14 +1371,29 @@ fn staging_verb(verb: &Verb) -> Outcome {
         Ok(declaration_digest(&now))
     };
     let timeout = crate::seams::lock_deadline(std::time::Duration::from_secs(60));
-    match staging::append_all_timeout(
-        &h.common,
-        Kind::Stacks,
-        entries,
-        &expected,
-        current,
-        timeout,
-    ) {
+    let _stag_timed = crate::control::TimedLock::acquire_until(
+        &staging::lock_path(&h.common, Kind::Stacks),
+        "stack-staging",
+        std::time::Instant::now() + timeout,
+        crate::control::HolderKillPolicy::AfterOwnerAge,
+    )
+    .map_err(|e| match e {
+        crate::control::LockError::Busy(m) => (
+            format!(
+                "busy: {}: {m}",
+                staging::path(&h.common, Kind::Stacks).display()
+            ),
+            3,
+        ),
+        crate::control::LockError::Io(ioe) => (
+            format!(
+                "{}: {ioe}",
+                staging::path(&h.common, Kind::Stacks).display()
+            ),
+            1,
+        ),
+    })?;
+    match staging::append_all_prelocked(&h.common, Kind::Stacks, entries, &expected, current) {
         Ok(seqs) => {
             out["staged"] = json!(seqs);
             Ok((line(&out), 0))

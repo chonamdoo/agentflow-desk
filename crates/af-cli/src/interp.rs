@@ -41,10 +41,21 @@ pub trait Ledger {
     fn push(&mut self, record: Map<String, Value>) -> Result<u64, Fail>;
     /// Write `runs/<run>/<subdir>/<name>` durably (under the run lock).
     fn write(&self, subdir: &str, name: &str, bytes: &[u8]) -> Result<(), Fail>;
-    /// Acquire `commit.gate` and verify no `abort.intent` is pending BEFORE
-    /// running external commit-coupled side effects (`leader_ff::attempt` before `run.done`).
-    fn begin_done_commit_gate(&mut self) -> Result<(), Fail> {
+    /// Check `abort.intent` under `commit.gate` BEFORE running external git `leader_ff`,
+    /// releasing `commit.gate` immediately so slow git work never triggers commit.gate
+    /// eviction (`#51` B1, `#53` M1).
+    fn check_done_intent_gate(&mut self) -> Result<(), Fail> {
         Ok(())
+    }
+    /// Acquire `commit.gate` right before `run.done` commit, returning `Ok(true)` if
+    /// clear to commit or `Ok(false)` if `abort.intent` appeared while `leader_ff` ran
+    /// (caller rolls back `leader_ff` BEFORE calling [`promote_done_intent`]).
+    fn begin_done_commit_gate(&mut self) -> Result<bool, Fail> {
+        Ok(true)
+    }
+    /// Promote any pending `abort.intent` (out of scope) and return the `run_not_live` error.
+    fn promote_done_intent(&mut self) -> Fail {
+        ("run_not_live: run has pending abort intent".to_owned(), 2)
     }
     /// Release `commit.gate` held by [`begin_done_commit_gate`].
     fn end_done_commit_gate(&mut self) {}
@@ -1996,8 +2007,24 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                 // `abort.intent` BEFORE leader Git fast-forward and across `run.done` commit.
                 // If `run.done` commit fails after fast-forward moved the leader ref, roll back
                 // the leader ref BEFORE releasing `commit.gate` (#129 B1).
-                l.begin_done_commit_gate()?;
+                l.check_done_intent_gate()?;
                 let (ff, undo) = crate::leader_ff::attempt_reversible(l.records(), root, run, &sha);
+                let gate_clear = match l.begin_done_commit_gate() {
+                    Ok(v) => v,
+                    Err(e) => {
+                        if let Some(u) = undo {
+                            u.rollback(run);
+                        }
+                        return Err(e);
+                    }
+                };
+                if !gate_clear {
+                    l.end_done_commit_gate();
+                    if let Some(u) = undo {
+                        u.rollback(run);
+                    }
+                    return Err(l.promote_done_intent());
+                }
                 let done_res = (|| -> Result<(), Fail> {
                     if let crate::leader_ff::Outcome::Skipped(reason) = ff
                         && !in_open_tail(l.records(), |p| matches!(p, Payload::LeaderFfSkipped(_)))
@@ -2013,12 +2040,14 @@ pub fn advance(l: &mut impl Ledger, dir: &RunDir, root: &Path, run: &str) -> Res
                     l.push(rec("run.done", json!({"sha": sha}), None, None))?;
                     Ok(())
                 })();
-                if done_res.is_err()
-                    && let Some(u) = undo
-                {
-                    u.rollback(run);
-                }
                 l.end_done_commit_gate();
+                if done_res.is_err() {
+                    if let Some(u) = undo {
+                        u.rollback(run);
+                    }
+                } else {
+                    crate::leader_ff::clear_pending_in_run_dir(root);
+                }
                 done_res?;
                 break;
             }

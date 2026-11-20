@@ -39,9 +39,9 @@ pub use profile::{
 pub use protect::{Conflict, launchable_checked};
 pub use supervise::{
     KILL_GRACE, LeafAdmission, LeafCleanupStatus, LeafPostCleanup, Limits, Outcome,
-    PostCleanupReason, StdioMode, current_user_login_shell, ignore_sigpipe_and_sighup,
-    interrupt_handlers, interrupted, run_admitted_in_leaf, spawn_detached, spawn_with_pdeathsig,
-    still_running,
+    PostCleanupReason, StdioMode, current_user_login_shell, flock_exclusive_slice,
+    ignore_sigpipe_and_sighup, interrupt_handlers, interrupted, run_admitted_in_leaf,
+    spawn_detached, spawn_with_pdeathsig, still_running,
 };
 
 /// All disable switches (`AF_TEST_DISABLE`) registered by CONTRACTS.md §13.

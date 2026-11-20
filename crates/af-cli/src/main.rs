@@ -733,15 +733,16 @@ fn run(command: &Command) -> Outcome {
         Command::Scope(command) => scope::run(command),
         Command::Work(opts) => scope::run_work(opts),
         Command::Abort(opts) => {
+            af_sandbox::ignore_sigpipe_and_sighup();
             if opts.request_guard {
                 control::run_request_guard_cmd()
             } else if opts.request.is_some() || opts.origin.is_some() {
                 abort_request::run(opts)
             } else {
                 let budget_deadline = control::deadline_from_secs(opts.budget.unwrap_or(20));
-                let sweep_cap = budget_deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .min(std::time::Duration::from_secs(2));
+                let sweep_cap =
+                    (budget_deadline.saturating_duration_since(std::time::Instant::now()) / 4)
+                        .min(std::time::Duration::from_secs(2));
                 reconcile::sweep_current_repo_capped_excluding(
                     sweep_cap,
                     opts.select.run.as_deref(),
@@ -940,7 +941,13 @@ fn main() -> ExitCode {
                 .and_then(|()| stdout.flush())
             {
                 Ok(()) => ExitCode::from(code),
-                Err(_) => ExitCode::from(1),
+                Err(_) => {
+                    if matches!(command, Command::Abort(_)) && (code == 0 || code == 4) {
+                        ExitCode::from(code)
+                    } else {
+                        ExitCode::from(1)
+                    }
+                }
             }
         }
         Err((message, code)) => {

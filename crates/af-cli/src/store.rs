@@ -110,12 +110,36 @@ impl CommitGateLock {
     }
 }
 
-fn try_lock_commit_gate_until(
+/// Acquire `<run_dir>/commit.gate` flock via `dir_fd` with `O_NOFOLLOW` and
+/// regular-file verification, waiting up to `timeout` (1s). Only abort's
+/// `publish_abort_intent` (`allow_evict = true`) runs CONTRACTS.md §6.5(e)
+/// holder eviction; appenders & `reconcile_live` (`allow_evict = false`) never
+/// kill `af abort` inside Step 2's unbounded directory `fsync` (`#51` B1, `#53` M1).
+/// Returns `Ok(None)` when `AF_TEST_DISABLE=commit_gate` is active (test builds only).
+pub fn lock_commit_gate_in(
     dir_fd: &OwnedFd,
-    deadline: Instant,
-    initial_holder: &mut Option<(u32, Option<u64>)>,
-    last_stat: &mut Option<(i128, i128)>,
+    timeout: Duration,
 ) -> io::Result<Option<CommitGateLock>> {
+    lock_commit_gate_in_with_budget(dir_fd, timeout, None, false)
+}
+
+pub fn lock_commit_gate_in_with_budget(
+    dir_fd: &OwnedFd,
+    timeout: Duration,
+    budget_deadline: Option<Instant>,
+    allow_evict: bool,
+) -> io::Result<Option<CommitGateLock>> {
+    if crate::seams::disabled("commit_gate") {
+        return Ok(None);
+    }
+    let overall_dl = if allow_evict {
+        budget_deadline
+            .unwrap_or_else(|| Instant::now() + timeout.saturating_mul(2) + Duration::from_secs(2))
+    } else {
+        let dl = Instant::now() + timeout;
+        budget_deadline.map_or(dl, |b| b.min(dl))
+    };
+    let mut observed_holder: Option<(crate::control::HolderEvidence, Instant)> = None;
     loop {
         let fd = match openat(
             dir_fd,
@@ -133,7 +157,6 @@ fn try_lock_commit_gate_until(
         if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
             return Err(io::Error::other("commit.gate is not a regular file"));
         }
-        *last_stat = Some((i128::from(held.st_dev), i128::from(held.st_ino)));
         let file = File::from(fd);
         match file.try_lock() {
             Ok(()) => {
@@ -158,94 +181,59 @@ fn try_lock_commit_gate_until(
                 }));
             }
             Err(std::fs::TryLockError::WouldBlock) => {
-                if initial_holder.is_none() {
-                    *initial_holder = crate::control::current_flock_holder_identity(&file);
+                let now = Instant::now();
+                if allow_evict {
+                    let cur = crate::control::current_holder_evidence_in(
+                        &file,
+                        Some(dir_fd),
+                        Some(COMMIT_GATE_OWNER),
+                    );
+                    match (observed_holder, cur) {
+                        (Some((obs, _)), Some(c)) if obs == c => {}
+                        (_, Some(c)) => observed_holder = Some((c, now)),
+                        (_, None) => observed_holder = None,
+                    }
+                    if let Some((ev, since)) = observed_holder
+                        && now.duration_since(since) >= timeout
+                    {
+                        if now >= overall_dl || crate::seams::disabled("lock_evidence") {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "commit.gate is held; try again",
+                            ));
+                        }
+                        let st_now = statat(dir_fd, COMMIT_GATE, AtFlags::SYMLINK_NOFOLLOW)?;
+                        if st_now.st_dev != held.st_dev || st_now.st_ino != held.st_ino {
+                            return Err(io::Error::other(
+                                "commit.gate was replaced while waiting for it",
+                            ));
+                        }
+                        let _ = crate::control::kill_lock_holder_on_file_checked_in(
+                            &file,
+                            Some(dir_fd),
+                            Some(COMMIT_GATE_OWNER),
+                            Some(ev),
+                            overall_dl,
+                        )?;
+                        observed_holder = None;
+                        continue;
+                    }
                 }
+                if now >= overall_dl {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "commit.gate is held; try again",
+                    ));
+                }
+                std::thread::sleep(
+                    overall_dl
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(10)),
+                );
             }
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-        std::thread::sleep(Duration::from_millis(10));
     }
-}
-
-/// Acquire `<run_dir>/commit.gate` flock via `dir_fd` with `O_NOFOLLOW` and
-/// regular-file verification, waiting up to `timeout` (1s), then evicting a
-/// verified holder per CONTRACTS.md §6.5(e) (`lock_evidence`), then waiting up
-/// to `timeout` again (all bounded by `budget_deadline`).
-/// Returns `Ok(None)` when `AF_TEST_DISABLE=commit_gate` is active (test builds only).
-pub fn lock_commit_gate_in(
-    dir_fd: &OwnedFd,
-    timeout: Duration,
-) -> io::Result<Option<CommitGateLock>> {
-    lock_commit_gate_in_with_budget(dir_fd, timeout, None)
-}
-
-pub fn lock_commit_gate_in_with_budget(
-    dir_fd: &OwnedFd,
-    timeout: Duration,
-    budget_deadline: Option<Instant>,
-) -> io::Result<Option<CommitGateLock>> {
-    if crate::seams::disabled("commit_gate") {
-        return Ok(None);
-    }
-    let overall_dl = budget_deadline
-        .unwrap_or_else(|| Instant::now() + timeout.saturating_mul(2) + Duration::from_secs(2));
-    let first_dl = overall_dl.min(Instant::now() + timeout);
-    let mut initial_holder = None;
-    let mut last_stat = None;
-    if let Some(lock) =
-        try_lock_commit_gate_until(dir_fd, first_dl, &mut initial_holder, &mut last_stat)?
-    {
-        return Ok(Some(lock));
-    }
-    if Instant::now() >= overall_dl || crate::seams::disabled("lock_evidence") {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "commit.gate is held; try again",
-        ));
-    }
-    let mut can_retry = false;
-    if let Ok(fd) = openat(
-        dir_fd,
-        COMMIT_GATE,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) && let Ok(st) = fstat(&fd)
-        && rustix::fs::FileType::from_raw_mode(st.st_mode).is_file()
-        && last_stat.is_none_or(|(d, i)| d == i128::from(st.st_dev) && i == i128::from(st.st_ino))
-    {
-        let file = File::from(fd);
-        let evicted =
-            crate::control::kill_lock_holder_on_file_checked(&file, initial_holder, overall_dl)?;
-        if evicted {
-            can_retry = true;
-        } else {
-            let now_holder = crate::control::current_flock_holder_identity(&file);
-            if now_holder.is_none() || now_holder != initial_holder {
-                can_retry = true;
-            }
-        }
-    }
-    if !can_retry {
-        return Err(io::Error::new(
-            io::ErrorKind::TimedOut,
-            "commit.gate is held; try again",
-        ));
-    }
-    let second_dl = overall_dl.min(Instant::now() + timeout);
-    let mut second_holder = None;
-    if let Some(lock) =
-        try_lock_commit_gate_until(dir_fd, second_dl, &mut second_holder, &mut last_stat)?
-    {
-        return Ok(Some(lock));
-    }
-    Err(io::Error::new(
-        io::ErrorKind::TimedOut,
-        "commit.gate is held; try again",
-    ))
 }
 
 pub enum AppendError {
@@ -278,9 +266,18 @@ impl RunDir {
         &self.common
     }
 
-    /// Acquire `<run_dir>/commit.gate` flock (CONTRACTS.md §2.3).
+    /// Acquire `<run_dir>/commit.gate` flock (CONTRACTS.md §2.3, non-evicting).
     pub fn lock_commit_gate(&self, timeout: Duration) -> io::Result<Option<CommitGateLock>> {
         lock_commit_gate_in(&self.dir, timeout)
+    }
+
+    /// Acquire `<run_dir>/commit.gate` flock bounded by caller `budget_deadline` (non-evicting).
+    pub fn lock_commit_gate_with_budget(
+        &self,
+        timeout: Duration,
+        budget_deadline: Option<Instant>,
+    ) -> io::Result<Option<CommitGateLock>> {
+        lock_commit_gate_in_with_budget(&self.dir, timeout, budget_deadline, false)
     }
 
     /// Open `<common>/agent-flow/runs/<run>/`. `NotFound` means no such run.
@@ -540,14 +537,9 @@ impl RunDir {
         }
     }
 
-    /// Take the run lock (blocking).
-    ///
-    /// The lock file's inode is pinned by its hard-link anchor
-    /// (`ledger.lock.anchor`). After `flock`, the held fd, `ledger.lock` and
-    /// the anchor must name one inode; two names on two inodes (a replaced
-    /// lock or anchor, a symlink) are never trusted (#140: fail-closed, no
-    /// write; G44). One missing name is an interrupted initialisation and is
-    /// repaired first (design §5 v2.10.2: resume-closed).
+    /// Unbounded blocking `flock` helper restricted strictly to unit tests (`CONTRACTS §6.5`
+    /// prohibits unbounded `file.lock()` in operational paths).
+    #[cfg(test)]
     pub fn lock(&self) -> io::Result<RunLock> {
         self.ensure_lock_names(false)?;
         let fd = match openat(
@@ -609,189 +601,260 @@ impl RunDir {
     /// - `allow_wait_kill == false`: non-aborted `live`/`done` (§6.1, §6.5(c)(d)) NEVER kills
     ///   a healthy holder after 5s; it evicts ONLY if the holder is inside a frozen scope
     ///   (§6.5(d)) OR its verified `.owner` record is >= 60s old (§6.5(c)).
+    fn open_verified_run_lock(&self) -> io::Result<(File, rustix::fs::Stat)> {
+        let fd = match openat(
+            &self.dir,
+            LOCK,
+            OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Err(replaced("disappeared")),
+            Err(rustix::io::Errno::LOOP) => return Err(replaced("is a symlink")),
+            Err(errno) => return Err(errno.into()),
+        };
+        let held = fstat(&fd)?;
+        if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
+            return Err(replaced("is not a regular file"));
+        }
+        if !statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
+            .is_ok_and(|now| now.st_dev == held.st_dev && now.st_ino == held.st_ino)
+        {
+            return Err(replaced("is not the inode its anchor pins"));
+        }
+        Ok((File::from(fd), held))
+    }
+
+    fn finish_run_lock(&self, file: File, held: &rustix::fs::Stat) -> io::Result<RunLock> {
+        let same = |name: &str| {
+            statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|now| now.st_dev == held.st_dev && now.st_ino == held.st_ino)
+        };
+        if !(same(LOCK) && same(LOCK_ANCHOR)) {
+            return Err(replaced("was replaced while waiting for it"));
+        }
+        let owner_dir = self.dir.try_clone().ok();
+        if let Some(ref d) = owner_dir {
+            let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
+            crate::control::write_owner_in_dir_best_effort(d, "ledger.lock.owner", &verb);
+        }
+        Ok(RunLock {
+            _file: file,
+            owner_dir,
+        })
+    }
+
     pub fn lock_timeout_with_policy(
         &self,
         wait: std::time::Duration,
         deadline: std::time::Instant,
         allow_wait_kill: bool,
     ) -> io::Result<RunLock> {
-        let initial_holder = openat(
-            &self.dir,
-            LOCK,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .ok()
-        .and_then(|fd| {
-            let file = File::from(fd);
-            crate::control::current_flock_holder_identity(&file)
-        });
-        let first_wait = deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .min(wait);
-        match self.lock_timeout(first_wait) {
-            Ok(lock) => return Ok(lock),
-            Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
-            Err(e) => return Err(e),
-        }
-        if std::time::Instant::now() >= deadline || crate::seams::disabled("lock_evidence") {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("run {} lock held past deadline", self.run),
-            ));
-        }
-        let mut evicted = false;
-        if let Ok(fd) = openat(
-            &self.dir,
-            LOCK,
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) && let Ok(st) = fstat(&fd)
-            && rustix::fs::FileType::from_raw_mode(st.st_mode).is_file()
-            && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|a| a.st_dev == st.st_dev && a.st_ino == st.st_ino)
-        {
-            let file = File::from(fd);
-            if allow_wait_kill {
-                evicted = crate::control::kill_lock_holder_on_file_checked(
-                    &file,
-                    initial_holder,
-                    deadline,
-                )?;
-            } else if matches!(initial_holder, Some((_, Some(st))) if st > 0) {
-                let lock_path = self
-                    .common
-                    .join("agent-flow")
-                    .join("runs")
-                    .join(&self.run)
-                    .join(LOCK);
-                evicted = crate::control::kill_lock_holder_if_expired_or_frozen(
-                    &file,
-                    &lock_path,
-                    initial_holder,
-                    deadline,
-                )?;
+        self.ensure_lock_names(false)?;
+        let overall_dl = if allow_wait_kill {
+            deadline
+        } else {
+            deadline.min(Instant::now() + wait)
+        };
+        let lock_path = self
+            .common
+            .join("agent-flow")
+            .join("runs")
+            .join(&self.run)
+            .join(LOCK);
+        let mut observed_holder: Option<(crate::control::HolderEvidence, Instant)> = None;
+        loop {
+            if af_sandbox::interrupted() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "interrupted while waiting for run lock",
+                ));
             }
-        }
-        if !evicted {
-            let retry_after_recheck = allow_wait_kill
-                && openat(
-                    &self.dir,
-                    LOCK,
-                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                    Mode::empty(),
-                )
-                .ok()
-                .is_some_and(|fd| {
-                    let f = File::from(fd);
-                    crate::control::current_flock_holder_identity(&f) != initial_holder
-                });
-            if !retry_after_recheck {
+            let (file, held) = self.open_verified_run_lock()?;
+            let now = Instant::now();
+            let next_dl = if allow_wait_kill {
+                observed_holder.map_or(overall_dl, |(_, since)| overall_dl.min(since + wait))
+            } else {
+                overall_dl
+            };
+            let slice = next_dl
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(200));
+            if af_sandbox::flock_exclusive_slice(&file, slice)? {
+                return self.finish_run_lock(file, &held);
+            }
+            if af_sandbox::interrupted() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "interrupted while waiting for run lock",
+                ));
+            }
+            let now = Instant::now();
+            let cur_holder = crate::control::current_holder_evidence_in(
+                &file,
+                Some(&self.dir),
+                Some("ledger.lock.owner"),
+            );
+            match (observed_holder, cur_holder) {
+                (Some((obs, _)), Some(cur)) if obs == cur => {}
+                (_, Some(cur)) => observed_holder = Some((cur, now)),
+                (_, None) => observed_holder = None,
+            }
+            if now >= overall_dl {
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("run {} lock held past deadline", self.run),
                 ));
             }
-        }
-        let second_wait = deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .min(wait);
-        self.lock_timeout(second_wait)
-    }
-
-    /// Acquire the run lock bounded by `wait`, checking §6.5(c) aged `.owner`
-    /// (`>= owner_stale_ttl_ns()`) and §6.5(d) frozen-scope holder once at
-    /// contention entry before sleeping up to `wait` (never killing a brand-new
-    /// holder inside `wait` when `wait == owner_stale_ttl_ns()`).
-    pub fn lock_timeout_with_stale_or_frozen(&self, wait: Duration) -> io::Result<RunLock> {
-        self.ensure_lock_names(false)?;
-        if let Ok(lock) = self.lock_timeout(Duration::ZERO) {
-            return Ok(lock);
-        }
-        if !crate::seams::disabled("lock_evidence")
-            && let Ok(fd) = openat(
-                &self.dir,
-                LOCK,
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            && let Ok(st) = fstat(&fd)
-            && rustix::fs::FileType::from_raw_mode(st.st_mode).is_file()
-            && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
-                .is_ok_and(|a| a.st_dev == st.st_dev && a.st_ino == st.st_ino)
-        {
-            let file = File::from(fd);
-            let initial_holder = crate::control::current_flock_holder_identity(&file);
-            if matches!(initial_holder, Some((_, Some(s))) if s > 0) {
-                let lock_path = self
-                    .common
-                    .join("agent-flow")
-                    .join("runs")
-                    .join(&self.run)
-                    .join(LOCK);
-                let kill_dl = Instant::now() + Duration::from_secs(3);
-                let _ = crate::control::kill_lock_holder_if_expired_or_frozen(
-                    &file,
-                    &lock_path,
-                    initial_holder,
-                    kill_dl,
-                )?;
+            if !crate::seams::disabled("lock_evidence")
+                && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|a| a.st_dev == held.st_dev && a.st_ino == held.st_ino)
+            {
+                let mut evicted = false;
+                if allow_wait_kill
+                    && let Some((ev, since)) = observed_holder
+                    && now.duration_since(since) >= wait
+                {
+                    evicted = crate::control::kill_lock_holder_on_file_checked_in(
+                        &file,
+                        Some(&self.dir),
+                        Some("ledger.lock.owner"),
+                        Some(ev),
+                        overall_dl,
+                    )?;
+                } else if !allow_wait_kill {
+                    evicted = crate::control::kill_lock_holder_if_expired_or_frozen_in(
+                        &file,
+                        Some(&self.dir),
+                        Some("ledger.lock.owner"),
+                        &lock_path,
+                        cur_holder,
+                        overall_dl,
+                    )?;
+                }
+                if evicted {
+                    if let Ok((f2, h2)) = self.open_verified_run_lock()
+                        && f2.try_lock().is_ok()
+                    {
+                        return self.finish_run_lock(f2, &h2);
+                    }
+                    observed_holder = None;
+                    continue;
+                }
             }
         }
-        self.lock_timeout(wait)
     }
 
-    /// [`RunDir::lock`] but giving up after `timeout` (design §32.9 L1): the
-    /// bind hook must not wait on the lock without bound. `TimedOut` names
-    /// the holder's pid when it can be read.
+    /// Acquire the run lock bounded by `wait`, re-evaluating §6.5(c) aged `.owner`
+    /// (`>= owner_stale_ttl_ns()`) and §6.5(d) frozen-scope holder continuously on every
+    /// kernel-blocking `flock` slice up to `wait` (CONTRACTS.md §6.5, `#51` M2, `#53` M2).
+    pub fn lock_timeout_with_stale_or_frozen(&self, wait: Duration) -> io::Result<RunLock> {
+        self.ensure_lock_names(false)?;
+        let deadline = Instant::now() + wait;
+        let lock_path = self
+            .common
+            .join("agent-flow")
+            .join("runs")
+            .join(&self.run)
+            .join(LOCK);
+        let mut boundary_evict_tried = false;
+        loop {
+            if af_sandbox::interrupted() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "interrupted while waiting for run lock",
+                ));
+            }
+            let (file, held) = self.open_verified_run_lock()?;
+            let now = Instant::now();
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(200));
+            if af_sandbox::flock_exclusive_slice(&file, slice)? {
+                return self.finish_run_lock(file, &held);
+            }
+            if af_sandbox::interrupted() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "interrupted while waiting for run lock",
+                ));
+            }
+            let now = Instant::now();
+            let can_evict_at_boundary = now >= deadline && !boundary_evict_tried;
+            if can_evict_at_boundary {
+                boundary_evict_tried = true;
+            }
+            if (now < deadline || can_evict_at_boundary)
+                && !crate::seams::disabled("lock_evidence")
+                && statat(&self.dir, LOCK_ANCHOR, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|a| a.st_dev == held.st_dev && a.st_ino == held.st_ino)
+            {
+                let cur = crate::control::current_holder_evidence_in(
+                    &file,
+                    Some(&self.dir),
+                    Some("ledger.lock.owner"),
+                );
+                let kill_dl = if now < deadline {
+                    deadline.min(now + Duration::from_secs(3))
+                } else {
+                    now + Duration::from_secs(1)
+                };
+                if crate::control::kill_lock_holder_if_expired_or_frozen_in(
+                    &file,
+                    Some(&self.dir),
+                    Some("ledger.lock.owner"),
+                    &lock_path,
+                    cur,
+                    kill_dl,
+                )? {
+                    if let Ok((f2, h2)) = self.open_verified_run_lock()
+                        && f2.try_lock().is_ok()
+                    {
+                        return self.finish_run_lock(f2, &h2);
+                    }
+                    if Instant::now() < deadline {
+                        continue;
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the run lock is held; try again",
+                ));
+            }
+        }
+    }
+
+    /// Acquire the run lock with explicit `timeout` using bounded kernel-blocking
+    /// `flock` slices (visible in `/proc/locks` wait chains without hanging indefinitely).
     pub fn lock_timeout(&self, timeout: std::time::Duration) -> io::Result<RunLock> {
         self.ensure_lock_names(false)?;
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let fd = match openat(
-                &self.dir,
-                LOCK,
-                OFlags::RDWR | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(fd) => fd,
-                Err(rustix::io::Errno::NOENT) => return Err(replaced("disappeared")),
-                Err(rustix::io::Errno::LOOP) => return Err(replaced("is a symlink")),
-                Err(errno) => return Err(errno.into()),
-            };
-            let held = fstat(&fd)?;
-            if !rustix::fs::FileType::from_raw_mode(held.st_mode).is_file() {
-                return Err(replaced("is not a regular file"));
-            }
-            let same = |name: &str| {
-                statat(&self.dir, name, AtFlags::SYMLINK_NOFOLLOW)
-                    .is_ok_and(|now| now.st_dev == held.st_dev && now.st_ino == held.st_ino)
-            };
-            if !same(LOCK_ANCHOR) {
-                return Err(replaced("is not the inode its anchor pins"));
-            }
-            let file = File::from(fd);
+            let (file, held) = self.open_verified_run_lock()?;
             match file.try_lock() {
-                Ok(()) => {
-                    if !(same(LOCK) && same(LOCK_ANCHOR)) {
-                        return Err(replaced("was replaced while waiting for it"));
-                    }
-                    let owner_dir = self.dir.try_clone().ok();
-                    if let Some(ref d) = owner_dir {
-                        let verb = std::env::args().nth(1).unwrap_or_else(|| "af".to_owned());
-                        crate::control::write_owner_in_dir_best_effort(
-                            d,
-                            "ledger.lock.owner",
-                            &verb,
-                        );
-                    }
-                    return Ok(RunLock {
-                        _file: file,
-                        owner_dir,
-                    });
-                }
+                Ok(()) => return self.finish_run_lock(file, &held),
                 Err(std::fs::TryLockError::WouldBlock) => {}
                 Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+            if af_sandbox::interrupted() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "interrupted while waiting for run lock",
+                ));
+            }
+            let slice = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(200));
+            if slice.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the run lock is held; try again",
+                ));
+            }
+            if af_sandbox::flock_exclusive_slice(&file, slice)? {
+                return self.finish_run_lock(file, &held);
             }
             if af_sandbox::interrupted() {
                 return Err(io::Error::new(
@@ -805,7 +868,6 @@ impl RunDir {
                     "the run lock is held; try again",
                 ));
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
 

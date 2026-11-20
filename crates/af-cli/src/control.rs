@@ -760,7 +760,7 @@ fn write_owner_atomic_in_dir(
     let pid = std::process::id();
     let (tmp_name, tmp_fd) = loop {
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = format!(".{owner_name}.tmp-{pid}-{n}");
+        let candidate = format!(".{owner_name}.tmp-{pid}-{}-{n}", owner.start_time);
         match openat(
             dir_fd,
             &candidate,
@@ -873,6 +873,37 @@ fn ensure_pinned_lock_names(
     )))
 }
 
+/// Holder identity combining `/proc/locks` PID, `/proc/<pid>/stat` start_time, and verified
+/// `.owner` acquisition timestamp (`since_boottime_ns`) so release+reacquire by the same PID
+/// is detected cleanly (CONTRACTS.md §6.5, `#51` M2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct HolderEvidence {
+    pub(crate) pid: u32,
+    pub(crate) start_time: Option<u64>,
+    pub(crate) owner_since_ns: Option<u64>,
+}
+
+fn verified_owner_since_ns(
+    owner: Option<&LockOwner>,
+    pid: u32,
+    start_time: Option<u64>,
+) -> Option<u64> {
+    let o = owner?;
+    let st = start_time?;
+    let boot = current_boot_id();
+    if st > 0
+        && !boot.is_empty()
+        && o.boot_id == boot
+        && o.pid == pid
+        && o.start_time == st
+        && o.since_boottime_ns > 0
+    {
+        Some(o.since_boottime_ns)
+    } else {
+        None
+    }
+}
+
 /// Find the PID holding an `FLOCK` on `(major, minor, ino)` from `/proc/locks`
 /// (reusing numeric `flock_holder_pids_checked` per CONTRACTS.md §6.5).
 #[cfg(target_os = "linux")]
@@ -884,144 +915,199 @@ fn flock_holder_pid(major: u32, minor: u32, ino: u64) -> Option<u32> {
         .find(|&pid| pid != self_pid)
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[derive(Clone, Copy)]
+enum OwnerRef<'a> {
+    DirFd(&'a OwnedFd, &'a str),
+    Path(&'a Path),
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl OwnerRef<'_> {
+    fn read(self) -> Option<LockOwner> {
+        match self {
+            OwnerRef::DirFd(dir_fd, owner_name) => read_owner_in_dir(dir_fd, owner_name),
+            OwnerRef::Path(lock_path) => read_owner(lock_path),
+        }
+    }
+}
+
 /// Terminate the lock holder identified via `/proc/locks` using `pidfd_open` +
-/// `/proc/locks` re-verification + `pidfd_send_signal(SIGKILL)` + bounded `pidfd` poll
-/// (CONTRACTS.md §6.5).
+/// `/proc/locks` + `.owner` re-verification + `pidfd_send_signal(SIGKILL)` + bounded
+/// `pidfd` poll (CONTRACTS.md §6.5).
 ///
-/// - If `expected_owner` is `Some(o)` AND `require_owner_match` is `true` (age-based kill),
-///   verifies `/proc/locks` holder PID + `start_time` + `boot_id` match `.owner` before killing.
-/// - If `min_owner_age_ns` is `Some(min_ns)` and a valid `.owner` matches the current holder
-///   with age `< min_ns`, skips killing a brand-new holder (#114 #7).
-/// - Re-checks `Instant::now() < deadline` before sending `SIGKILL` (#114 #7).
+/// - If `expected_holder` is `Some`, a holder change or `.owner` re-acquisition mismatch
+///   before `SIGKILL` returns `Ok(false)` so the caller restarts its wait for the new holder.
+/// - If `expected_holder` is `None` and the Step 4 `/proc/locks` re-check sees a different
+///   live holder, loops back to Step 1 (`fstat`) cleanly within `deadline`.
+/// - If `frozen_lock_path` is `Some`, requires `pid_in_frozen_scope` in both Step 2 & Step 4.
 #[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 fn kill_lock_holder(
     lock_file: &File,
-    owner: Option<&LockOwner>,
-    expected_holder: Option<(u32, Option<u64>)>,
+    owner_ref: Option<OwnerRef<'_>>,
+    expected_holder: Option<HolderEvidence>,
     require_owner_match: bool,
     min_owner_age_ns: Option<u64>,
     require_stopped: bool,
+    frozen_lock_path: Option<&Path>,
     invalid_guard_run_dir: Option<&Path>,
     deadline: Instant,
 ) -> Result<bool, LockError> {
     if crate::seams::disabled("lock_evidence") {
         return Ok(false);
     }
-    if Instant::now() >= deadline {
-        return Ok(false);
-    }
-    let Ok(st) = fstat(lock_file) else {
-        return Ok(false);
-    };
-    let major = rustix::fs::major(st.st_dev);
-    let minor = rustix::fs::minor(st.st_dev);
-    let ino = st.st_ino;
-    let Some(pid_raw) = flock_holder_pid(major, minor, ino) else {
-        return Ok(false);
-    };
-    let live_start_time = af_sandbox::supervise::start_time_of(pid_raw);
-    if let Some((exp_pid, exp_st)) = expected_holder {
-        if pid_raw != exp_pid || live_start_time.is_none() {
+    for _ in 0..8 {
+        if Instant::now() >= deadline {
             return Ok(false);
         }
-        if let Some(st_val) = exp_st
-            && live_start_time != Some(st_val)
-        {
-            return Ok(false);
-        }
-    }
-    let boot = current_boot_id();
-    let owner_matches = owner.is_some_and(|o| {
-        !boot.is_empty()
-            && o.boot_id == boot
-            && o.pid == pid_raw
-            && live_start_time == Some(o.start_time)
-    });
-    if require_owner_match && !owner_matches {
-        return Ok(false);
-    }
-    if let Some(min_ns) = min_owner_age_ns {
-        let Some(o) = owner else {
+        let Ok(st) = fstat(lock_file) else {
             return Ok(false);
         };
-        if !owner_matches
-            || o.since_boottime_ns == 0
-            || boottime_ns().saturating_sub(o.since_boottime_ns) < min_ns
+        let major = rustix::fs::major(st.st_dev);
+        let minor = rustix::fs::minor(st.st_dev);
+        let ino = st.st_ino;
+        let Some(pid_raw) = flock_holder_pid(major, minor, ino) else {
+            return Ok(false);
+        };
+        let live_start_time = af_sandbox::supervise::start_time_of(pid_raw);
+        let owner = owner_ref.and_then(OwnerRef::read);
+        let live_since_ns = verified_owner_since_ns(owner.as_ref(), pid_raw, live_start_time);
+        if let Some(exp) = expected_holder {
+            if pid_raw != exp.pid || live_start_time.is_none() {
+                return Ok(false);
+            }
+            if let Some(st_val) = exp.start_time
+                && live_start_time != Some(st_val)
+            {
+                return Ok(false);
+            }
+            if let Some(exp_since) = exp.owner_since_ns
+                && let Some(cur_since) = live_since_ns
+                && cur_since != exp_since
+            {
+                return Ok(false);
+            }
+        }
+        let boot = current_boot_id();
+        let owner_matches = owner.as_ref().is_some_and(|o| {
+            !boot.is_empty()
+                && o.boot_id == boot
+                && o.pid == pid_raw
+                && live_start_time == Some(o.start_time)
+        });
+        if require_owner_match && !owner_matches {
+            return Ok(false);
+        }
+        if let Some(min_ns) = min_owner_age_ns {
+            let Some(o) = owner.as_ref() else {
+                return Ok(false);
+            };
+            if !owner_matches
+                || o.since_boottime_ns == 0
+                || boottime_ns().saturating_sub(o.since_boottime_ns) < min_ns
+            {
+                return Ok(false);
+            }
+        }
+        if require_stopped && !pid_is_stopped(pid_raw) {
+            return Ok(false);
+        }
+        if let Some(lp) = frozen_lock_path
+            && !pid_in_frozen_scope(pid_raw, lp)
         {
             return Ok(false);
         }
-    }
-    if require_stopped && !pid_is_stopped(pid_raw) {
-        return Ok(false);
-    }
-    let Some(pid) = rustix::process::Pid::from_raw(pid_raw as i32) else {
-        return Ok(false);
-    };
-    let Ok(pidfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()) else {
-        return Ok(false);
-    };
-    if let Err((msg, _)) = crate::seams::fault("holder.pidfd_opened") {
-        return Err(LockError::Io(io::Error::other(msg)));
-    }
-    // Re-check deadline, `/proc/locks` holder PID, start_time, and guard invalidity right before SIGKILL (#114 #7, #125 M3, #189 B4).
-    if Instant::now() >= deadline
-        || flock_holder_pid(major, minor, ino) != Some(pid_raw)
-        || (live_start_time.is_some()
-            && af_sandbox::supervise::start_time_of(pid_raw) != live_start_time)
-    {
-        return Ok(false);
-    }
-    if let Some(gd) = invalid_guard_run_dir {
-        let still_invalid = matches!(
-            inspect_guard_lock_state(gd),
-            GuardLockState::Invalid {
-                pid: p,
-                start_time: Some(s),
-            } if p == pid_raw && live_start_time == Some(s)
-        );
-        if !still_invalid {
+        let Some(pid) = rustix::process::Pid::from_raw(pid_raw as i32) else {
+            return Ok(false);
+        };
+        let Ok(pidfd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+        else {
+            return Ok(false);
+        };
+        if let Err((msg, _)) = crate::seams::fault("holder.pidfd_opened") {
+            return Err(LockError::Io(io::Error::other(msg)));
+        }
+        // Step 4: re-verify deadline, `/proc/locks` holder PID, start_time, verified
+        // `.owner` acquisition stamp, frozen scope, and guard invalidity right before SIGKILL.
+        if Instant::now() >= deadline {
             return Ok(false);
         }
-    }
-    if rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err() {
-        return Ok(false);
-    }
-    let wait_rem = deadline
-        .saturating_duration_since(Instant::now())
-        .min(Duration::from_secs(2));
-    let wait_until = Instant::now() + wait_rem;
-    while Instant::now() < wait_until {
-        let slice = wait_until
+        let recheck_pid = flock_holder_pid(major, minor, ino);
+        let recheck_st = af_sandbox::supervise::start_time_of(pid_raw);
+        let recheck_since = owner_ref.and_then(|r| {
+            let o = r.read();
+            verified_owner_since_ns(o.as_ref(), pid_raw, recheck_st)
+        });
+        let changed = recheck_pid != Some(pid_raw)
+            || (live_start_time.is_some() && recheck_st != live_start_time)
+            || (live_since_ns.is_some()
+                && recheck_since.is_some()
+                && recheck_since != live_since_ns);
+        if changed {
+            if expected_holder.is_some() || recheck_pid.is_none() {
+                return Ok(false);
+            }
+            continue;
+        }
+        if let Some(lp) = frozen_lock_path
+            && !pid_in_frozen_scope(pid_raw, lp)
+        {
+            return Ok(false);
+        }
+        if let Some(gd) = invalid_guard_run_dir {
+            let still_invalid = matches!(
+                inspect_guard_lock_state(gd),
+                GuardLockState::Invalid {
+                    pid: p,
+                    start_time: Some(s),
+                } if p == pid_raw && live_start_time == Some(s)
+            );
+            if !still_invalid {
+                return Ok(false);
+            }
+        }
+        if rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err() {
+            return Ok(false);
+        }
+        let wait_rem = deadline
             .saturating_duration_since(Instant::now())
-            .min(Duration::from_millis(50));
-        let ts = rustix::event::Timespec {
-            tv_sec: i64::try_from(slice.as_secs()).unwrap_or(0),
-            tv_nsec: i64::from(slice.subsec_nanos()),
-        };
-        let mut fds = [rustix::event::PollFd::new(
-            &pidfd,
-            rustix::event::PollFlags::IN,
-        )];
-        match rustix::event::poll(&mut fds, Some(&ts)) {
-            Ok(n) if n > 0 => return Ok(true),
-            Ok(_) => {}
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(_) => break,
+            .min(Duration::from_secs(2));
+        let wait_until = Instant::now() + wait_rem;
+        while Instant::now() < wait_until {
+            let slice = wait_until
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(50));
+            let ts = rustix::event::Timespec {
+                tv_sec: i64::try_from(slice.as_secs()).unwrap_or(0),
+                tv_nsec: i64::from(slice.subsec_nanos()),
+            };
+            let mut fds = [rustix::event::PollFd::new(
+                &pidfd,
+                rustix::event::PollFlags::IN,
+            )];
+            match rustix::event::poll(&mut fds, Some(&ts)) {
+                Ok(n) if n > 0 => return Ok(true),
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(_) => break,
+            }
         }
+        return Ok(true);
     }
-    Ok(true)
+    Ok(false)
 }
 
 #[cfg(not(target_os = "linux"))]
 #[allow(clippy::too_many_arguments)]
 fn kill_lock_holder(
     _lock_file: &File,
-    _owner: Option<&LockOwner>,
-    _expected_holder: Option<(u32, Option<u64>)>,
+    _owner_ref: Option<OwnerRef<'_>>,
+    _expected_holder: Option<HolderEvidence>,
     _require_owner_match: bool,
     _min_owner_age_ns: Option<u64>,
     _require_stopped: bool,
+    _frozen_lock_path: Option<&Path>,
     _invalid_guard_run_dir: Option<&Path>,
     _deadline: Instant,
 ) -> Result<bool, LockError> {
@@ -1050,29 +1136,47 @@ pub(crate) fn pid_in_frozen_scope(_pid: u32, _lock_path: &Path) -> bool {
     false
 }
 
-/// Read the current FLOCK holder PID (and start_time) of `lock_file` via `/proc/locks`.
-pub(crate) fn current_flock_holder_identity(lock_file: &File) -> Option<(u32, Option<u64>)> {
+/// Read the current FLOCK holder evidence `(pid, start_time, verified owner_since_ns)`
+/// on `lock_file` using `/proc/locks` and optional `(dir_fd, owner_name)`.
+pub(crate) fn current_holder_evidence_in(
+    lock_file: &File,
+    dir_fd: Option<&OwnedFd>,
+    owner_name: Option<&str>,
+) -> Option<HolderEvidence> {
     let holders = lock_file_flock_holders_checked(lock_file).ok()?;
-    let pid = *holders.first()?;
-    let st = af_sandbox::supervise::start_time_of(pid);
-    Some((pid, st))
+    let self_pid = std::process::id();
+    let pid = holders.into_iter().find(|&p| p != self_pid)?;
+    let start_time = af_sandbox::supervise::start_time_of(pid);
+    let owner = dir_fd
+        .zip(owner_name)
+        .and_then(|(d, n)| read_owner_in_dir(d, n));
+    let owner_since_ns = verified_owner_since_ns(owner.as_ref(), pid, start_time);
+    Some(HolderEvidence {
+        pid,
+        start_time,
+        owner_since_ns,
+    })
 }
 
 /// Kill the current verified FLOCK holder of `lock_file` per CONTRACTS.md §6.5(a)(b)
 /// (`fstat` -> `/proc/locks` -> `pidfd_open` -> re-check `/proc/locks` -> `SIGKILL` + 2s wait),
-/// optionally pinned to `expected_holder` (`(pid, start_time)` observed at wait start).
-pub(crate) fn kill_lock_holder_on_file_checked(
+/// optionally pinned to `expected_holder`.
+pub(crate) fn kill_lock_holder_on_file_checked_in(
     lock_file: &File,
-    expected_holder: Option<(u32, Option<u64>)>,
+    dir_fd: Option<&OwnedFd>,
+    owner_name: Option<&str>,
+    expected_holder: Option<HolderEvidence>,
     deadline: Instant,
 ) -> io::Result<bool> {
+    let owner_ref = dir_fd.zip(owner_name).map(|(d, n)| OwnerRef::DirFd(d, n));
     match kill_lock_holder(
         lock_file,
-        None,
+        owner_ref,
         expected_holder,
         false,
         None,
         false,
+        None,
         None,
         deadline,
     ) {
@@ -1082,10 +1186,7 @@ pub(crate) fn kill_lock_holder_on_file_checked(
     }
 }
 
-/// Kill a FLOCK holder ONLY when permitted by CONTRACTS.md §6.5(c) (verified `.owner` match
-/// with `boot_id` + `start_time` AND age >= 60s) OR §6.5(d) (holder is inside a frozen scope).
-/// Used by non-aborted `live` and `done` reconciliation so healthy `run.lock` holders are NEVER
-/// killed after a 5s wait (#179 B3, #180 M1).
+/// Read `<lock>.owner` stale TTL (60s in production, scaled by `AF_TEST_LOCK_DEADLINE_S` in test builds).
 fn owner_stale_ttl_ns() -> u64 {
     #[cfg(feature = "test-seams")]
     if let Ok(s) = std::env::var("AF_TEST_LOCK_DEADLINE_S")
@@ -1097,89 +1198,56 @@ fn owner_stale_ttl_ns() -> u64 {
     60_000_000_000
 }
 
-pub(crate) fn kill_lock_holder_if_expired_or_frozen(
+/// Kill a FLOCK holder ONLY when permitted by CONTRACTS.md §6.5(d) (holder is inside a frozen
+/// scope) OR §6.5(c) (verified `.owner` match with `boot_id` + `start_time` AND age >= 60s).
+/// Both checks use the unified 5-step `kill_lock_holder` sequence (`#51` M2).
+pub(crate) fn kill_lock_holder_if_expired_or_frozen_in(
     lock_file: &File,
+    dir_fd: Option<&OwnedFd>,
+    owner_name: Option<&str>,
     lock_path: &Path,
-    expected_holder: Option<(u32, Option<u64>)>,
+    expected_holder: Option<HolderEvidence>,
     deadline: Instant,
 ) -> io::Result<bool> {
-    // Fail-closed: require verified initial holder `(pid, Some(start_time))` (#184 B1).
-    let Some((exp_pid, Some(exp_st))) = expected_holder else {
+    // Fail-closed: require verified initial holder `(pid, Some(start_time > 0))` (#184 B1).
+    let Some(exp) = expected_holder else {
         return Ok(false);
     };
-    if exp_st == 0 {
+    if exp.start_time.is_none_or(|s| s == 0) {
         return Ok(false);
     }
-    let Some((pid, Some(live_st))) = current_flock_holder_identity(lock_file) else {
-        return Ok(false);
-    };
-    if pid != exp_pid || live_st != exp_st {
-        return Ok(false);
-    }
-    // §6.5(d): holder is confirmed inside this run's pinned kernel-frozen scope (`cgroup.events` `frozen 1`).
-    // Passes through `holder.pidfd_opened` seam and re-verifies `frozen 1` + `/proc/locks` + `start_time` right before SIGKILL!
-    #[cfg(target_os = "linux")]
-    if pid_in_frozen_scope(pid, lock_path) {
-        let Ok(st) = rustix::fs::fstat(lock_file) else {
-            return Ok(false);
-        };
-        let major = rustix::fs::major(st.st_dev);
-        let minor = rustix::fs::minor(st.st_dev);
-        let ino = st.st_ino;
-        let Some(rpid) = rustix::process::Pid::from_raw(pid as i32) else {
-            return Ok(false);
-        };
-        let Ok(pidfd) = rustix::process::pidfd_open(rpid, rustix::process::PidfdFlags::empty())
-        else {
-            return Ok(false);
-        };
-        if let Err((msg, _)) = crate::seams::fault("holder.pidfd_opened") {
-            return Err(io::Error::other(msg));
+    let owner_ref = Some(match dir_fd.zip(owner_name) {
+        Some((d, n)) => OwnerRef::DirFd(d, n),
+        None => OwnerRef::Path(lock_path),
+    });
+    // §6.5(d): holder is confirmed inside this run's pinned kernel-frozen scope.
+    if pid_in_frozen_scope(exp.pid, lock_path) {
+        match kill_lock_holder(
+            lock_file,
+            owner_ref,
+            Some(exp),
+            false,
+            None,
+            false,
+            Some(lock_path),
+            None,
+            deadline,
+        ) {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(LockError::Io(e)) => return Err(e),
+            Err(e) => return Err(io::Error::other(format!("{e}"))),
         }
-        if Instant::now() >= deadline
-            || flock_holder_pid(major, minor, ino) != Some(pid)
-            || af_sandbox::supervise::start_time_of(pid) != Some(live_st)
-            || !pid_in_frozen_scope(pid, lock_path)
-        {
-            return Ok(false);
-        }
-        if rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).is_err() {
-            return Ok(false);
-        }
-        let wait_until = Instant::now()
-            + deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(2));
-        while Instant::now() < wait_until {
-            let slice = wait_until
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(50));
-            let ts = rustix::event::Timespec {
-                tv_sec: i64::try_from(slice.as_secs()).unwrap_or(0),
-                tv_nsec: i64::from(slice.subsec_nanos()),
-            };
-            let mut fds = [rustix::event::PollFd::new(
-                &pidfd,
-                rustix::event::PollFlags::IN,
-            )];
-            match rustix::event::poll(&mut fds, Some(&ts)) {
-                Ok(n) if n > 0 => return Ok(true),
-                Ok(_) => {}
-                Err(rustix::io::Errno::INTR) => continue,
-                Err(_) => break,
-            }
-        }
-        return Ok(true);
     }
     // §6.5(c): `.owner` matches `(pid, boot_id, start_time)` AND `since_boottime_ns > 0` AND age >= ttl.
-    let owner = read_owner(lock_path);
     match kill_lock_holder(
         lock_file,
-        owner.as_ref(),
-        Some((pid, Some(live_st))),
+        owner_ref,
+        Some(exp),
         true,
         Some(owner_stale_ttl_ns()),
         false,
+        None,
         None,
         deadline,
     ) {
@@ -1201,13 +1269,19 @@ pub(crate) fn kill_invalid_guard_holder(
     if expected_start_time == 0 {
         return Ok(false);
     }
+    let exp = HolderEvidence {
+        pid: expected_pid,
+        start_time: Some(expected_start_time),
+        owner_since_ns: None,
+    };
     match kill_lock_holder(
         lock_file,
         None,
-        Some((expected_pid, Some(expected_start_time))),
+        Some(exp),
         false,
         None,
         false,
+        None,
         Some(run_dir),
         deadline,
     ) {
@@ -1220,7 +1294,7 @@ pub(crate) fn kill_invalid_guard_holder(
 /// Kill the current verified FLOCK holder of `lock_file` per CONTRACTS.md §6.5.
 #[allow(dead_code)]
 pub(crate) fn kill_lock_holder_on_file(lock_file: &File, deadline: Instant) -> io::Result<bool> {
-    kill_lock_holder_on_file_checked(lock_file, None, deadline)
+    kill_lock_holder_on_file_checked_in(lock_file, None, None, None, deadline)
 }
 
 /// Check whether `pid` currently holds an `FLOCK` on `lock_file` via `/proc/locks` numeric `maj:min:ino`.
@@ -1363,182 +1437,162 @@ impl TimedLock {
         }
 
         let file = File::from(fd);
-        let age_limit_ns =
-            crate::seams::lock_deadline_secs(DEFAULT_LOCK_SECS).saturating_mul(1_000_000_000);
-        let mut killed_once = false;
-        let mut observed_holder: Option<(u32, Option<u64>, Instant)> = None;
-        #[cfg(target_os = "linux")]
-        let lock_id = fstat(&file).ok().map(|st| {
-            (
-                rustix::fs::major(st.st_dev),
-                rustix::fs::minor(st.st_dev),
-                st.st_ino,
-            )
-        });
+        let age_limit_ns = owner_stale_ttl_ns();
+        let mut observed_holder: Option<(HolderEvidence, Instant)> = None;
 
         loop {
-            match file.try_lock() {
-                Ok(()) => {
-                    if !(same_inode(lock_name) && same_inode(&anchor_name)) {
-                        return Err(LockError::Io(lock_replaced(
-                            lock_name,
-                            "was replaced while waiting for it",
-                        )));
+            let now = Instant::now();
+            let mut next_wake = deadline;
+            if let Some((_, since)) = observed_holder {
+                match policy {
+                    HolderKillPolicy::AfterWaitOrAge(wait)
+                    | HolderKillPolicy::IfStoppedOrAge(wait) => {
+                        next_wake = next_wake.min(since + crate::seams::lock_deadline(wait));
                     }
-                    let pid = std::process::id();
-                    let owner = LockOwner {
-                        pid,
-                        start_time: af_sandbox::supervise::start_time_of(pid).unwrap_or(0),
-                        verb: verb.to_owned(),
-                        since_boottime_ns: boottime_ns(),
-                        boot_id: current_boot_id(),
-                    };
-                    write_owner_atomic_in_dir(&dir_fd, &owner_name, &owner)
-                        .map_err(LockError::Io)?;
-                    return Ok(TimedLock {
-                        _file: file,
-                        dir_fd,
-                        owner_name,
-                    });
+                    HolderKillPolicy::Never | HolderKillPolicy::AfterOwnerAge => {}
                 }
-                Err(std::fs::TryLockError::WouldBlock) => {
-                    let now = Instant::now();
-                    if !killed_once && !matches!(policy, HolderKillPolicy::Never) {
-                        // Track the current `/proc/locks` holder identity continuously so lock handoff
-                        // to a brand-new holder resets the wait timer (#125 M3).
-                        #[cfg(target_os = "linux")]
-                        let cur_holder: Option<(u32, Option<u64>)> = lock_id
-                            .and_then(|(maj, min, ino)| flock_holder_pid(maj, min, ino))
-                            .map(|pid| (pid, af_sandbox::supervise::start_time_of(pid)));
-                        #[cfg(not(target_os = "linux"))]
-                        let cur_holder: Option<(u32, Option<u64>)> = None;
-                        match (observed_holder, cur_holder) {
-                            (Some((op, ost, _)), Some((cp, cst))) if op == cp && ost == cst => {}
-                            (_, Some((cp, cst))) => {
-                                observed_holder = Some((cp, cst, now));
-                            }
-                            (_, None) => {
-                                observed_holder = None;
-                            }
-                        }
-                        let owner = read_owner_in_dir(&dir_fd, &owner_name);
-                        let owner_aged = owner.as_ref().is_some_and(|o| {
-                            let boot = current_boot_id();
-                            let same_boot = !boot.is_empty() && o.boot_id == boot;
-                            let age = boottime_ns().saturating_sub(o.since_boottime_ns);
-                            same_boot && o.since_boottime_ns > 0 && age >= age_limit_ns
-                        });
-                        match policy {
-                            HolderKillPolicy::Never => {}
-                            HolderKillPolicy::AfterOwnerAge => {
-                                if owner_aged
-                                    && kill_lock_holder(
-                                        &file,
-                                        owner.as_ref(),
-                                        cur_holder,
-                                        true,
-                                        Some(age_limit_ns),
-                                        false,
-                                        None,
-                                        deadline,
-                                    )?
-                                {
-                                    killed_once = true;
-                                    continue;
-                                }
-                            }
-                            HolderKillPolicy::AfterWaitOrAge(wait) => {
-                                let eff_wait = crate::seams::lock_deadline(wait);
-                                let eff_wait_ns =
-                                    u64::try_from(eff_wait.as_nanos()).unwrap_or(u64::MAX);
-                                let continuous_wait_ok =
-                                    observed_holder.is_some_and(|(_, _, since)| {
-                                        now.duration_since(since) >= eff_wait
-                                    });
-                                let killed_wait = continuous_wait_ok
-                                    && kill_lock_holder(
-                                        &file,
-                                        owner.as_ref(),
-                                        cur_holder,
-                                        false,
-                                        Some(eff_wait_ns),
-                                        false,
-                                        None,
-                                        deadline,
-                                    )?;
-                                let killed_aged = !killed_wait
-                                    && owner_aged
-                                    && kill_lock_holder(
-                                        &file,
-                                        owner.as_ref(),
-                                        cur_holder,
-                                        true,
-                                        Some(age_limit_ns),
-                                        false,
-                                        None,
-                                        deadline,
-                                    )?;
-                                if killed_wait || killed_aged {
-                                    killed_once = true;
-                                    continue;
-                                }
-                            }
-                            HolderKillPolicy::IfStoppedOrAge(wait) => {
-                                let eff_wait = crate::seams::lock_deadline(wait);
-                                let continuous_wait_ok =
-                                    observed_holder.is_some_and(|(_, _, since)| {
-                                        now.duration_since(since) >= eff_wait
-                                    });
-                                let killed_stopped = continuous_wait_ok
-                                    && kill_lock_holder(
-                                        &file,
-                                        owner.as_ref(),
-                                        cur_holder,
-                                        false,
-                                        None,
-                                        true,
-                                        None,
-                                        deadline,
-                                    )?;
-                                let killed_aged = !killed_stopped
-                                    && owner_aged
-                                    && kill_lock_holder(
-                                        &file,
-                                        owner.as_ref(),
-                                        cur_holder,
-                                        true,
-                                        Some(age_limit_ns),
-                                        false,
-                                        None,
-                                        deadline,
-                                    )?;
-                                if killed_stopped || killed_aged {
-                                    killed_once = true;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                    if now >= deadline {
-                        let detail = read_owner_in_dir(&dir_fd, &owner_name).map_or_else(
-                            || format!("lock {} is busy", lock_path.display()),
-                            |o| {
-                                format!(
-                                    "lock {} is held by pid {} ({})",
-                                    lock_path.display(),
-                                    o.pid,
-                                    o.verb
-                                )
-                            },
-                        );
-                        return Err(LockError::Busy(detail));
-                    }
-                    let nap = deadline
-                        .saturating_duration_since(now)
-                        .min(Duration::from_millis(20));
-                    std::thread::sleep(nap);
+            }
+            let slice = next_wake
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(200));
+            let acquired =
+                af_sandbox::flock_exclusive_slice(&file, slice).map_err(LockError::Io)?;
+            if acquired {
+                if !(same_inode(lock_name) && same_inode(&anchor_name)) {
+                    return Err(LockError::Io(lock_replaced(
+                        lock_name,
+                        "was replaced while waiting for it",
+                    )));
                 }
-                Err(std::fs::TryLockError::Error(e)) => return Err(LockError::Io(e)),
+                let pid = std::process::id();
+                let owner = LockOwner {
+                    pid,
+                    start_time: af_sandbox::supervise::start_time_of(pid).unwrap_or(0),
+                    verb: verb.to_owned(),
+                    since_boottime_ns: boottime_ns(),
+                    boot_id: current_boot_id(),
+                };
+                write_owner_atomic_in_dir(&dir_fd, &owner_name, &owner).map_err(LockError::Io)?;
+                return Ok(TimedLock {
+                    _file: file,
+                    dir_fd,
+                    owner_name,
+                });
+            }
+
+            let now = Instant::now();
+            if !matches!(policy, HolderKillPolicy::Never) {
+                #[cfg(target_os = "linux")]
+                let cur_holder =
+                    current_holder_evidence_in(&file, Some(&dir_fd), Some(&owner_name));
+                #[cfg(not(target_os = "linux"))]
+                let cur_holder: Option<HolderEvidence> = None;
+                match (observed_holder, cur_holder) {
+                    (Some((obs, _)), Some(cur)) if obs == cur => {}
+                    (_, Some(cur)) => {
+                        observed_holder = Some((cur, now));
+                    }
+                    (_, None) => {
+                        observed_holder = None;
+                    }
+                }
+                let owner = read_owner_in_dir(&dir_fd, &owner_name);
+                let owner_aged = owner.as_ref().is_some_and(|o| {
+                    let boot = current_boot_id();
+                    let same_boot = !boot.is_empty() && o.boot_id == boot;
+                    let age = boottime_ns().saturating_sub(o.since_boottime_ns);
+                    same_boot && o.since_boottime_ns > 0 && age >= age_limit_ns
+                });
+                let owner_ref = Some(OwnerRef::DirFd(&dir_fd, &owner_name));
+                let killed = match policy {
+                    HolderKillPolicy::Never => false,
+                    HolderKillPolicy::AfterOwnerAge => {
+                        owner_aged
+                            && kill_lock_holder(
+                                &file,
+                                owner_ref,
+                                cur_holder,
+                                true,
+                                Some(age_limit_ns),
+                                false,
+                                None,
+                                None,
+                                deadline,
+                            )?
+                    }
+                    HolderKillPolicy::AfterWaitOrAge(wait) => {
+                        let eff_wait = crate::seams::lock_deadline(wait);
+                        let eff_wait_ns = u64::try_from(eff_wait.as_nanos()).unwrap_or(u64::MAX);
+                        let continuous_wait_ok = observed_holder
+                            .is_some_and(|(_, since)| now.duration_since(since) >= eff_wait);
+                        let killed_wait = continuous_wait_ok
+                            && kill_lock_holder(
+                                &file,
+                                owner_ref,
+                                cur_holder,
+                                false,
+                                Some(eff_wait_ns),
+                                false,
+                                None,
+                                None,
+                                deadline,
+                            )?;
+                        killed_wait
+                            || (owner_aged
+                                && kill_lock_holder(
+                                    &file,
+                                    owner_ref,
+                                    cur_holder,
+                                    true,
+                                    Some(age_limit_ns),
+                                    false,
+                                    None,
+                                    None,
+                                    deadline,
+                                )?)
+                    }
+                    HolderKillPolicy::IfStoppedOrAge(wait) => {
+                        let eff_wait = crate::seams::lock_deadline(wait);
+                        let continuous_wait_ok = observed_holder
+                            .is_some_and(|(_, since)| now.duration_since(since) >= eff_wait);
+                        let killed_stopped = continuous_wait_ok
+                            && kill_lock_holder(
+                                &file, owner_ref, cur_holder, false, None, true, None, None,
+                                deadline,
+                            )?;
+                        killed_stopped
+                            || (owner_aged
+                                && kill_lock_holder(
+                                    &file,
+                                    owner_ref,
+                                    cur_holder,
+                                    true,
+                                    Some(age_limit_ns),
+                                    false,
+                                    None,
+                                    None,
+                                    deadline,
+                                )?)
+                    }
+                };
+                if killed {
+                    observed_holder = None;
+                    continue;
+                }
+            }
+            if now >= deadline {
+                let detail = read_owner_in_dir(&dir_fd, &owner_name).map_or_else(
+                    || format!("lock {} is busy", lock_path.display()),
+                    |o| {
+                        format!(
+                            "lock {} is held by pid {} ({})",
+                            lock_path.display(),
+                            o.pid,
+                            o.verb
+                        )
+                    },
+                );
+                return Err(LockError::Busy(detail));
             }
         }
     }
@@ -2232,10 +2286,15 @@ pub fn ensure_request_guard(leader: &Path, common: &Path, deadline: Instant) -> 
                     let _ = kill_lock_holder(
                         &lock_file,
                         None,
-                        Some((pid, start_time)),
+                        Some(HolderEvidence {
+                            pid,
+                            start_time,
+                            owner_since_ns: None,
+                        }),
                         false,
                         None,
                         false,
+                        None,
                         None,
                         kill_dl,
                     );

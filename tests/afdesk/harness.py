@@ -658,14 +658,12 @@ def default_cgroup_parent() -> Path:
 
 
 def cleanup_scope_root(root: Path) -> None:
-    """Best-effort removal of empty test cgroup directories created by scope_root()."""
-    if not root.exists():
-        return
-    for dirpath, _dirnames, _filenames in os.walk(root, topdown=False):
-        try:
-            os.rmdir(dirpath)
-        except OSError:
-            pass
+    """Best-effort removal of the empty test-only cgroup root created by scope_root().
+    Never walks or deletes run/leaf subdirectories (P6: run/leaf cgroup teardown is strictly via af)."""
+    try:
+        root.rmdir()
+    except OSError:
+        pass
 
 
 def scope_root(
@@ -1081,13 +1079,18 @@ _P6_FORBIDDEN_TOKENS = (
     "cgroup.freeze",
     "cgroup.events",
     "cgroup.subtree_control",
+    "run-",
+    "worker-",
+    "verify-",
+    "control-",
+    "start-",
 )
 
 _P6_WRITE_METHODS = frozenset(
-    {"write_text", "write_bytes", "unlink", "rename", "replace", "symlink_to", "hardlink_to", "touch"}
+    {"write_text", "write_bytes", "unlink", "rmdir", "rename", "replace", "symlink_to", "hardlink_to", "touch"}
 )
 _P6_OS_WRITE_FUNCS = frozenset(
-    {"unlink", "remove", "rename", "replace", "link", "symlink", "rmtree", "copy", "copy2", "copyfile", "move"}
+    {"unlink", "remove", "rmdir", "removedirs", "rename", "replace", "link", "symlink", "rmtree", "copy", "copy2", "copyfile", "move"}
 )
 _P6_OS_WRITE_FLAGS = frozenset({"O_WRONLY", "O_RDWR", "O_CREAT", "O_TRUNC", "O_APPEND"})
 
@@ -1232,14 +1235,17 @@ def check_p6_source(source: str, label: str) -> tuple[bool, str]:
                             hit = _expr_contains_forbidden(sub.func.value, local_tainted)
                             if hit:
                                 return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() on {hit!r}"
-                        for arg in sub.args:
-                            hit = _expr_contains_forbidden(arg, local_tainted)
-                            if hit:
-                                return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() arg on {hit!r}"
-                        for kw in sub.keywords:
-                            hit = _expr_contains_forbidden(kw.value, local_tainted)
-                            if hit:
-                                return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() kw on {hit!r}"
+                        # Skip string/bytes payload arg for Path.write_text/write_bytes (path is receiver).
+                        check_args = method not in {"write_text", "write_bytes", "touch"}
+                        if check_args:
+                            for arg in sub.args:
+                                hit = _expr_contains_forbidden(arg, local_tainted)
+                                if hit:
+                                    return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() arg on {hit!r}"
+                            for kw in sub.keywords:
+                                hit = _expr_contains_forbidden(kw.value, local_tainted)
+                                if hit:
+                                    return False, f"P6 AST violation in {label}:{sub.lineno}: .{method}() kw on {hit!r}"
                     elif method == "open":
                         if isinstance(sub.func.value, ast.Name) and sub.func.value.id == "os":
                             flags_arg = (

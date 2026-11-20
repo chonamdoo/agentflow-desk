@@ -307,7 +307,6 @@ pub struct LeafReceipt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct AbortIntent {
     pub schema: u32,
     pub run: String,
@@ -1047,7 +1046,7 @@ pub fn publish_abort_intent_with_opts(
     // + dir `fsync` + `abort.intent_synced` so no non-abort ledger commit can race
     // between checking `abort.intent` and renaming `ledger.jsonl`.
     let commit_gate =
-        lock_commit_gate_in_with_budget(&run_fd, COMMIT_GATE_TIMEOUT, budget_deadline)?;
+        lock_commit_gate_in_with_budget(&run_fd, COMMIT_GATE_TIMEOUT, budget_deadline, true)?;
 
     // Pre-check an already-published `abort.intent` BEFORE attempting temp-file creation
     // so retrying `af abort` on an already-accepted abort (e.g. read-only/full fs) still
@@ -1332,6 +1331,12 @@ pub fn promote_intent_locked(
     if !pending {
         return Ok(true);
     }
+    if let Err(why) = crate::leader_ff::reconcile_pending_for_run(common, run, false) {
+        return Err((
+            format!("leader_ff rollback before promotion failed: {why}"),
+            1,
+        ));
+    }
     let frozen_ok = confirm_frozen_for_abort(scope_lookup, common, run, deadline)?;
     if !frozen_ok {
         return Ok(false);
@@ -1393,6 +1398,7 @@ pub fn check_intent_under_lock(
         let scope_lookup = lookup_run_scope(common, run);
         let dl = Instant::now() + FREEZE_TIMEOUT;
         if read.error.is_some() {
+            let _ = crate::leader_ff::reconcile_pending_for_run(common, run, false);
             if confirm_frozen_for_abort(&scope_lookup, common, run, dl)? {
                 let _ = crate::lifecycle::seal_and_write_corrupt_aborted_marker(
                     common, run, dir, lock, &bytes, &read,
@@ -3197,10 +3203,6 @@ pub fn pending_cleanup_entries(leader: &Path, common: &Path) -> Vec<Value> {
 
 // --- K4: Control Leaf, Per-Child Leaf Execution & Abandoned Leaf Sweep (CONTRACTS.md §5.2, §6.1) ---
 
-/// Acquire non-gate `run.lock` with CONTRACTS.md §12's 60s ceiling (`busy`, exit 3) on scoped
-/// runs or whenever `AF_TEST_LOCK_DEADLINE_S` overrides the deadline; uses blocking `flock` on
-/// unscoped legacy runs without a deadline override so `/proc/locks` waiter diagnostics stay
-/// observable.
 fn map_run_lock_err(run: &str, e: io::Error) -> (String, u8) {
     if e.kind() == io::ErrorKind::Interrupted {
         ("interrupted; nothing was recorded".into(), 130)
@@ -3223,21 +3225,14 @@ pub(crate) fn lock_run_bounded(
         .map_err(|e| map_run_lock_err(run, e))
 }
 
+/// Acquire non-gate `run.lock` with CONTRACTS.md §6.5 & §12's 60s ceiling (`busy`, exit 3)
+/// across ALL operational runs (scoped and unscoped alike), using kernel-blocking `flock` slices
+/// so `/proc/locks` waiter chains remain observable while remaining bounded (`#51` B3, `#53` B1).
 pub(crate) fn acquire_run_lock(
     dir: &RunDir,
     run: &str,
 ) -> Result<crate::store::RunLock, (String, u8)> {
-    if af_sandbox::interrupted() {
-        return Err(("interrupted; nothing was recorded".into(), 130));
-    }
-    let default_timeout = Duration::from_secs(60);
-    let timeout = seams::lock_deadline(default_timeout);
-    if dir.has("scope.json") || timeout != default_timeout {
-        dir.lock_timeout_with_stale_or_frozen(timeout)
-            .map_err(|e| map_run_lock_err(run, e))
-    } else {
-        dir.lock().map_err(|e| (format!("run lock: {e}"), 1))
-    }
+    lock_run_bounded(dir, run)
 }
 
 /// Remove a directory tree rooted at `parent_fd / child` strictly using `openat(O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`
@@ -5132,5 +5127,31 @@ mod k4_post_r3_tests {
         assert!(victim.join("keep.txt").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unscoped_lock_timeout_maps_to_busy_code_3() {
+        let run_id = "0194b8c0-1234-7000-8000-000000000001";
+        let tmp = std::env::temp_dir().join(format!("af-scope-unscoped-{}", std::process::id()));
+        let run_dir = tmp.join("agent-flow").join("runs").join(run_id);
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&run_dir).unwrap();
+        let dir = RunDir::open(&tmp, run_id).unwrap();
+        assert!(!dir.has("scope.json"));
+        let held = dir.lock().unwrap();
+        let tmp_c = tmp.clone();
+        let handle = std::thread::spawn(move || {
+            let dir2 = RunDir::open(&tmp_c, run_id).unwrap();
+            dir2.lock_timeout_with_stale_or_frozen(Duration::from_millis(80))
+                .map_err(|e| map_run_lock_err(run_id, e))
+        });
+        let err = handle
+            .join()
+            .unwrap()
+            .err()
+            .expect("contended unscoped lock must time out");
+        assert_eq!(err.1, 3, "timeout must map to exit code 3 (busy): {err:?}");
+        drop(held);
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

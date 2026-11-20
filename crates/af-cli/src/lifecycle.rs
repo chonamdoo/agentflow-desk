@@ -179,7 +179,16 @@ fn merge_more(driven: &mut crate::interp::Driven, more: crate::interp::Driven) {
 pub(crate) fn ctl(common: &Path) -> Option<Ctl> {
     match af_install::self_installation() {
         Some(Installed::Present(record)) => Ctl::from_record(&record, common),
-        _ => None,
+        Some(_) => None,
+        None => {
+            let leader =
+                af_install::target::leader_of(common).unwrap_or_else(|| common.to_path_buf());
+            let layout = af_install::kitjson::Layout::new(&leader, common);
+            match af_install::kitjson::read(&layout) {
+                Installed::Present(record) => Ctl::from_record(&record, common),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -471,7 +480,7 @@ impl crate::interp::Ledger for Writer<'_> {
             .map_err(|e| (format!("cannot write {subdir}/{name}: {e}"), 1))
     }
 
-    fn begin_done_commit_gate(&mut self) -> Result<(), (String, u8)> {
+    fn check_done_intent_gate(&mut self) -> Result<(), (String, u8)> {
         let gate = self
             .dir
             .lock_commit_gate(crate::store::COMMIT_GATE_TIMEOUT)
@@ -482,8 +491,6 @@ impl crate::interp::Ledger for Writer<'_> {
                     (format!("commit.gate: {e}"), 1)
                 }
             })?;
-        // Check `abort.intent` while holding `commit.gate`; if pending, drop gate BEFORE
-        // promotion (so promotion is never blocked) and refuse without touching leader Git!
         if self
             .dir
             .has_checked("abort.intent")
@@ -501,8 +508,46 @@ impl crate::interp::Ledger for Writer<'_> {
                 2,
             ));
         }
-        self.commit_gate = gate;
+        drop(gate);
         Ok(())
+    }
+
+    fn begin_done_commit_gate(&mut self) -> Result<bool, (String, u8)> {
+        let gate = self
+            .dir
+            .lock_commit_gate(crate::store::COMMIT_GATE_TIMEOUT)
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    (format!("busy: {e}"), 3)
+                } else {
+                    (format!("commit.gate: {e}"), 1)
+                }
+            })?;
+        if self
+            .dir
+            .has_checked("abort.intent")
+            .map_err(|e| (format!("cannot stat abort.intent: {e}"), 1))?
+        {
+            drop(gate);
+            return Ok(false);
+        }
+        self.commit_gate = gate;
+        Ok(true)
+    }
+
+    fn promote_done_intent(&mut self) -> (String, u8) {
+        if let Err(e) = crate::scope::check_intent_under_lock(
+            self.dir,
+            self.dir.common(),
+            &self.run,
+            self.lock(),
+        ) {
+            return e;
+        }
+        (
+            format!("run_not_live: run {} has pending abort intent", self.run),
+            2,
+        )
     }
 
     fn end_done_commit_gate(&mut self) {
@@ -523,7 +568,13 @@ impl Writer<'_> {
     fn acquire(&mut self) -> Result<(), (String, u8)> {
         self.lock = Some(crate::scope::acquire_run_lock(self.dir, &self.run)?);
         crate::scope::check_intent_under_lock(self.dir, self.dir.common(), &self.run, self.lock())?;
-        self.reload()
+        self.reload()?;
+        let has_done = self
+            .records
+            .iter()
+            .any(|r| matches!(r.payload, Payload::RunDone(_)));
+        crate::leader_ff::reconcile_pending_for_run(self.dir.common(), &self.run, has_done)
+            .map_err(|e| (format!("leader_ff recovery failed: {e}"), 1))
     }
 
     fn reload(&mut self) -> Result<(), (String, u8)> {
@@ -3115,6 +3166,7 @@ fn aborted_record(
     run: &str,
     principal: Principal,
     cause: Option<&str>,
+    has_afdesk_ctx: bool,
     baseline_compat: bool,
 ) -> Map<String, Value> {
     let actor = json!({"kind": "controller", "user": {"uid": rustix::process::getuid().as_raw()}});
@@ -3122,9 +3174,11 @@ fn aborted_record(
         "authorized_by": principal.authorized_by(),
         "recorded_by": {"kind": "controller"},
     });
-    if !baseline_compat && let Some(c) = cause {
-        payload["cause"] = json!(c);
+    if !baseline_compat && (cause.is_some() || has_afdesk_ctx) {
         payload["via"] = json!("command");
+        if cause == Some("hold") {
+            payload["cause"] = json!("hold");
+        }
     }
     let mut record = start::record("run.aborted", payload, actor, None, None);
     record.insert("run".into(), json!(run));
@@ -3243,15 +3297,28 @@ fn seal_archive(
 /// (§6·§14.1 v2.10.11): undo what is safe, report what is left. `None` when,
 /// re-checked under the lock, the start is no longer pre-genesis (it
 /// finished or committed meanwhile).
-fn close_start_journal(w: &Where, run: &str) -> Result<Option<Value>, (String, u8)> {
+fn close_start_journal(
+    w: &Where,
+    run: &str,
+    budget_dl: std::time::Instant,
+) -> Result<Option<Value>, (String, u8)> {
     let ctl = ctl(&w.common).ok_or_else(|| {
         (
             "git is not pinned in kit.json (toolchain.git) — rerun `af install`".to_owned(),
             2,
         )
     })?;
-    let lock_dl =
-        std::time::Instant::now() + crate::seams::lock_deadline(std::time::Duration::from_secs(60));
+    let rem = budget_dl.saturating_duration_since(std::time::Instant::now());
+    if rem.is_zero() {
+        return Err((
+            "busy: abort budget exceeded waiting for worktree-create.lock".to_owned(),
+            3,
+        ));
+    }
+    let lock_dl = std::time::Instant::now()
+        + rem.min(crate::seams::lock_deadline(std::time::Duration::from_secs(
+            60,
+        )));
     let lock = crate::control::TimedLock::acquire_until(
         &crate::journal::lock_path(&w.common),
         "close-start-journal",
@@ -3271,7 +3338,7 @@ fn close_start_journal(w: &Where, run: &str) -> Result<Option<Value>, (String, u
     if !crate::journal::exists(&w.common, run) || std::fs::symlink_metadata(&ledger).is_ok() {
         return Ok(None);
     }
-    let body = crate::journal::close(&ctl, &w.leader, &w.common, run).map_err(|e| (e, 1))?;
+    let body = crate::journal::close_until(&ctl, &w.leader, &w.common, run, budget_dl)?;
     drop(lock);
     Ok(Some(body))
 }
@@ -3285,7 +3352,13 @@ fn close_start_journal(w: &Where, run: &str) -> Result<Option<Value>, (String, u
 /// moved without that check (`workers: "unknown"`, §14.1) — but a reviewer a
 /// receipt names is ended first, and one whose end is not confirmed stops the
 /// abort (rc 2, nothing moved, the claim kept: the same `abort` retries).
-fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
+fn abort_replaced(
+    w: &Where,
+    run: &str,
+    dir: &RunDir,
+    path: &Path,
+    budget_dl: std::time::Instant,
+) -> Outcome {
     let unreadable = dir
         .ledger_not_regular()
         .map_err(|e| (format!("cannot read ledger: {e}"), 1))?;
@@ -3319,7 +3392,7 @@ fn abort_replaced(w: &Where, run: &str, dir: &RunDir, path: &Path) -> Outcome {
         &scope_lookup,
         &w.common,
         run,
-        std::time::Instant::now() + std::time::Duration::from_secs(5),
+        budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5)),
     );
     if !empty_ok {
         return Err((
@@ -3537,6 +3610,13 @@ pub fn abort_cmd_with_opts(
     cause: Option<&str>,
     deadline: Option<std::time::Instant>,
 ) -> Outcome {
+    // Step 0 (CONTRACTS.md §6.4): ignore SIGPIPE & SIGHUP and establish single absolute
+    // budget deadline BEFORE any run lookup, journal, or cleanup side effect (`#51` B2).
+    af_sandbox::ignore_sigpipe_and_sighup();
+    let budget_dl =
+        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
+    crate::seams::fault("abort.start")?;
+
     let w = here()?;
     let views = runsel::all(&w.leader, &w.common);
     let run = resolve(&w, &views, sel, true)?.expect("required");
@@ -3551,85 +3631,12 @@ pub fn abort_cmd_with_opts(
             2,
         ))
     };
-    // A replaced path component (G44): never followed, never locked.
-    if let Some(replaced) = af_install::active::replaced(&w.common.join("agent-flow"), &run) {
-        if w.location.linked {
-            return foreign();
-        }
-        return abort_path_replaced(&w, &run, &replaced);
-    }
-    // An interrupted start before its genesis (§6·§14.1 v2.10.11, also a run
-    // directory without a ledger — Codex 4): abort closes its journal.
-    let ledger = w
-        .common
-        .join("agent-flow")
-        .join("runs")
-        .join(&run)
-        .join("ledger.jsonl");
-    // K7 pre-genesis S5 protection (#114 #1): if `run` belongs to a `start.requested` entry
-    // in `control.jsonl` and genesis does not exist yet, NEVER bypass §3.5 via bare
-    // `close_start_journal()` — delegate to `abort_request::run_with_deadline`!
-    if std::fs::symlink_metadata(&ledger).is_err() {
-        match crate::control::find_request_id_for_run(&w.common, &run) {
-            Ok(Some(req_id)) => {
-                let dl = deadline.unwrap_or_else(|| crate::control::deadline_from_secs(20));
-                return crate::abort_request::run_with_deadline(
-                    &AbortOpts {
-                        select: Select::default(),
-                        request: Some(req_id),
-                        origin: None,
-                        cause: cause.map(str::to_owned),
-                        budget: None,
-                        request_guard: false,
-                    },
-                    dl,
-                );
-            }
-            Ok(None) => {}
-            Err(e) if crate::journal::exists(&w.common, &run) => {
-                return Err((format!("control_ledger: {e}"), 1));
-            }
-            Err(_) => {}
-        }
-    }
-    if crate::journal::exists(&w.common, &run) && std::fs::symlink_metadata(&ledger).is_err() {
-        if w.location.linked {
-            return foreign();
-        }
-        // Decided again under the creation lock (Codex 3): a start of this
-        // run still writing finishes first; if it committed, the run is
-        // aborted below like any other.
-        if let Some(body) = close_start_journal(&w, &run)? {
-            return Ok((line(&body), 0));
-        }
-    }
-    let dir = match RunDir::open(&w.common, &run) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if w.location.linked {
-                return foreign();
-            }
-            if !claim::exists(&w.leader, &run) {
-                return Err((format!("no such run: {run}"), 2));
-            }
-            let released = claim::release(&w.leader, &run)
-                .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
-            return Ok((
-                line(
-                    &json!({"run": run, "action": "claim_released", "appended": [], "claim_released": released}),
-                ),
-                0,
-            ));
-        }
-        Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
-    };
     if w.location.linked
         && runsel::by_checkout(&views, &w.location.top).is_none_or(|v| v.run != run)
     {
         return foreign();
     }
-    let run_path = w.common.join("agent-flow").join("runs").join(&run);
-    let recovery_list = |common: &Path, run: &str| -> Vec<&'static str> {
+    let recovery_list = |common: &Path, run: &str, dl: std::time::Instant| -> Vec<&'static str> {
         let run_dir = common.join("agent-flow").join("runs").join(run);
         let mut r = Vec::new();
         if crate::control::run_guard_is_valid(&run_dir) {
@@ -3638,10 +3645,10 @@ pub fn abort_cmd_with_opts(
         if crate::scope::has_live_supervisor(common, run) {
             r.push("supervisor");
         }
-        if crate::control::timer_unit_is_active_bounded(
-            &run_dir,
-            std::time::Duration::from_millis(250),
-        ) {
+        let timer_cap = dl
+            .saturating_duration_since(std::time::Instant::now())
+            .min(std::time::Duration::from_millis(250));
+        if crate::control::timer_unit_is_active_bounded(&run_dir, timer_cap) {
             r.push("timer");
         }
         r.push("next_af_call");
@@ -3654,13 +3661,6 @@ pub fn abort_cmd_with_opts(
             (format!("cannot publish abort.intent: {e}"), 1)
         }
     };
-
-    // Step 0 (CONTRACTS.md §6.4): ignore SIGPIPE & SIGHUP so broken pipe/hangup cannot wedge abort.
-    af_sandbox::ignore_sigpipe_and_sighup();
-    crate::seams::fault("abort.start")?;
-
-    let budget_dl =
-        deadline.unwrap_or_else(|| std::time::Instant::now() + std::time::Duration::from_secs(20));
     let caller_by = principal::derive_scoped(Some(&w.common), Some(&run))
         .kind()
         .to_owned();
@@ -3669,9 +3669,17 @@ pub fn abort_cmd_with_opts(
         _ => af_core::record::AbortCause::User,
     };
 
-    // CONTRACTS.md §3.5, §4.3, §5.3: in-scope abort executes ONLY Step 2 (publishes
-    // abort.intent without touching cgroup files) and returns exit code 4.
+    // CONTRACTS.md §3.5, §4.3, §5.3: check `is_in_scope` BEFORE any host recovery action
+    // (`abort_path_replaced`, `close_start_journal`, `claim::release`) so in-scope abort
+    // executes ONLY Step 2 (publishes `abort.intent`) and exits `4`.
     if principal::is_in_scope(Some(&w.common), Some(&run)) {
+        match RunDir::open(&w.common, &run) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err((format!("no such run: {run}"), 2));
+            }
+            Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
+        }
         let mut pending = vec!["promote"];
         if !crate::seams::disabled("intent") {
             let durable = crate::scope::publish_abort_intent_with_opts(
@@ -3700,13 +3708,86 @@ pub fn abort_cmd_with_opts(
         return Ok((line(&body), 4));
     }
 
+    // A replaced path component (G44): never followed, never locked.
+    if let Some(replaced) = af_install::active::replaced(&w.common.join("agent-flow"), &run) {
+        if w.location.linked {
+            return foreign();
+        }
+        return abort_path_replaced(&w, &run, &replaced);
+    }
+    // An interrupted start before its genesis (§6·§14.1 v2.10.11, also a run
+    // directory without a ledger — Codex 4): abort closes its journal.
+    let ledger = w
+        .common
+        .join("agent-flow")
+        .join("runs")
+        .join(&run)
+        .join("ledger.jsonl");
+    // K7 pre-genesis S5 protection (#114 #1): if `run` belongs to a `start.requested` entry
+    // in `control.jsonl` and genesis does not exist yet, NEVER bypass §3.5 via bare
+    // `close_start_journal()` — delegate to `abort_request::run_with_deadline`!
+    if std::fs::symlink_metadata(&ledger).is_err() {
+        match crate::control::find_request_id_for_run(&w.common, &run) {
+            Ok(Some(req_id)) => {
+                return crate::abort_request::run_with_deadline(
+                    &AbortOpts {
+                        select: Select::default(),
+                        request: Some(req_id),
+                        origin: None,
+                        cause: cause.map(str::to_owned),
+                        budget: None,
+                        request_guard: false,
+                    },
+                    budget_dl,
+                );
+            }
+            Ok(None) => {}
+            Err(e) if crate::journal::exists(&w.common, &run) => {
+                return Err((format!("control_ledger: {e}"), 1));
+            }
+            Err(_) => {}
+        }
+    }
+    if crate::journal::exists(&w.common, &run) && std::fs::symlink_metadata(&ledger).is_err() {
+        if w.location.linked {
+            return foreign();
+        }
+        // Decided again under the creation lock (Codex 3): a start of this
+        // run still writing finishes first; if it committed, the run is
+        // aborted below like any other.
+        if let Some(body) = close_start_journal(&w, &run, budget_dl)? {
+            return Ok((line(&body), 0));
+        }
+    }
+    let dir = match RunDir::open(&w.common, &run) {
+        Ok(dir) => dir,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if w.location.linked {
+                return foreign();
+            }
+            if !claim::exists(&w.leader, &run) {
+                return Err((format!("no such run: {run}"), 2));
+            }
+            let released = claim::release(&w.leader, &run)
+                .map_err(|e| (format!("cannot release the claim: {e}"), 1))?;
+            return Ok((
+                line(
+                    &json!({"run": run, "action": "claim_released", "appended": [], "claim_released": released}),
+                ),
+                0,
+            ));
+        }
+        Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
+    };
+    let run_path = w.common.join("agent-flow").join("runs").join(&run);
+
     let mut pending: Vec<String> = Vec::new();
     // Step 1 (CONTRACTS.md §6.4): spawn detached run guard + arm OS timer before publishing intent.
     // Unscoped non-regular ledgers (directory/symlink/fifo) write `aborted.json` synchronously;
     // skipping guard creation avoids leaving `guard.lock` without ever unlinking a lock inode.
     let unscoped_non_regular =
         dir.ledger_not_regular().ok().flatten().is_some() && !dir.has("scope.json");
-    if !unscoped_non_regular {
+    if !unscoped_non_regular && std::time::Instant::now() < budget_dl {
         let guard_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(2));
         let _ = crate::reconcile::ensure_run_guard(&w.leader, &w.common, &run, guard_dl, true);
         let _ = crate::reconcile::arm_os_timer_with_deadline(
@@ -3730,39 +3811,53 @@ pub fn abort_cmd_with_opts(
         }
     }
 
-    if intent_published && std::time::Instant::now() >= budget_dl {
+    if std::time::Instant::now() >= budget_dl {
+        if !intent_published {
+            return Err((format!("busy: abort budget exceeded for run {run}"), 3));
+        }
         pending.push("promote".to_owned());
         let body = json!({
             "accepted": true,
             "run": run,
             "pending": pending,
-            "recovery": recovery_list(&w.common, &run),
+            "recovery": recovery_list(&w.common, &run, budget_dl),
         });
         return Ok((line(&body), 4));
     }
 
-    // Step 3: best-effort lockless pre-record freeze+kill (skipped if `pre_record_kill` disabled).
-    // Authoritative scope resolution happens STRICTLY inside `run.lock` below so a scope
-    // created by a concurrent gate is never missed.
+    // Step 3: best-effort lockless pre-record freeze+kill.
+    // `freeze_nowait()` + `abort.frozen` stay active so fault tests simulating a frozen-no-intent
+    // abort continue to freeze at `abort.frozen`; when `intent` is disabled, thaw and skip
+    // `kill_scope` so worker members remain alive per M0.md L341.
     if !crate::seams::disabled("pre_record_kill")
         && let crate::scope::RunScopeLookup::Active { scope: pre_sc, .. } =
             crate::scope::lookup_run_scope(&w.common, &run)
     {
         let _ = pre_sc.freeze_nowait();
         crate::seams::fault("abort.frozen")?;
-        let kill_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
-        let _ = crate::scope::kill_scope(&pre_sc, &w.common, &run, kill_dl);
-        crate::seams::fault("abort.killed")?;
+        if !intent_published {
+            let _ = pre_sc.thaw();
+        } else if std::time::Instant::now() < budget_dl {
+            let kill_dl =
+                budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            let _ = crate::scope::kill_scope(&pre_sc, &w.common, &run, kill_dl);
+            crate::seams::fault("abort.killed")?;
+        }
     }
 
-    crate::managed::abort_stop_until(&run, budget_dl);
-    if intent_published && std::time::Instant::now() >= budget_dl {
-        pending.push("lock_holder".to_owned());
+    if intent_published && std::time::Instant::now() < budget_dl {
+        crate::managed::abort_stop_until(&run, budget_dl);
+    }
+    if std::time::Instant::now() >= budget_dl {
+        if !intent_published {
+            return Err((format!("busy: abort budget exceeded for run {run}"), 3));
+        }
+        pending.push("promote".to_owned());
         let body = json!({
             "accepted": true,
             "run": run,
             "pending": pending,
-            "recovery": recovery_list(&w.common, &run),
+            "recovery": recovery_list(&w.common, &run, budget_dl),
         });
         return Ok((line(&body), 4));
     }
@@ -3773,18 +3868,22 @@ pub fn abort_cmd_with_opts(
         Ok(lock) => lock,
         Err(e) => {
             if af_install::status::lock_replaced(&run_path) {
-                return abort_replaced(&w, &run, &dir, &run_path);
+                return abort_replaced(&w, &run, &dir, &run_path, budget_dl);
             }
             if !intent_published && e.kind() == io::ErrorKind::TimedOut {
                 return Err((format!("busy: timed out waiting for run {run} lock"), 3));
             }
-            if intent_published || e.kind() == io::ErrorKind::TimedOut {
-                pending.push("lock_holder".to_owned());
+            if intent_published {
+                if e.kind() == io::ErrorKind::TimedOut {
+                    pending.push("lock_holder".to_owned());
+                } else {
+                    pending.push("promote".to_owned());
+                }
                 let body = json!({
                     "accepted": true,
                     "run": run,
                     "pending": pending,
-                    "recovery": recovery_list(&w.common, &run),
+                    "recovery": recovery_list(&w.common, &run, budget_dl),
                 });
                 return Ok((line(&body), 4));
             }
@@ -3796,15 +3895,10 @@ pub fn abort_cmd_with_opts(
     };
     crate::seams::fault("abort.locked")?;
 
-    // Resolve and open scope STRICTLY under `run.lock` (read-only lookup, never reusing
-    // pre-lock snapshot and never conflating scope errors with absent scope!).
+    // Resolve and open scope STRICTLY under `run.lock`.
     let scope_lookup = crate::scope::lookup_run_scope(&w.common, &run);
-    let pinned_state_root = scope_lookup
-        .pinned_state_root()
-        .map(std::path::Path::to_path_buf);
 
-    // A ledger name that is not a regular file (a directory, a link ...):
-    // there is nothing to read, copy or seal (INV-6) — only the marker.
+    // Non-regular ledger -> marker branch.
     match dir.ledger_not_regular() {
         Ok(Some(unreadable)) => {
             return abort_unreadable_ledger(
@@ -3821,7 +3915,6 @@ pub fn abort_cmd_with_opts(
         }
         Ok(None) => {}
         Err(e) => {
-            // Confirm `populated 0` under `run.lock` even when ledger stat/read fails (#129 M4)!
             let (_, mut leaf_items) = crate::scope::confirm_empty_under_lock(
                 &scope_lookup,
                 &w.common,
@@ -3836,7 +3929,7 @@ pub fn abort_cmd_with_opts(
                     "accepted": true,
                     "run": run,
                     "pending": pending,
-                    "recovery": recovery_list(&w.common, &run),
+                    "recovery": recovery_list(&w.common, &run, budget_dl),
                 });
                 return Ok((line(&body), 4));
             }
@@ -3846,7 +3939,6 @@ pub fn abort_cmd_with_opts(
     let bytes = match dir.read_ledger() {
         Ok(b) => b,
         Err(e) => {
-            // Confirm `populated 0` under `run.lock` even on ledger read I/O error (#129 M4)!
             let (_, mut leaf_items) = crate::scope::confirm_empty_under_lock(
                 &scope_lookup,
                 &w.common,
@@ -3861,7 +3953,7 @@ pub fn abort_cmd_with_opts(
                     "accepted": true,
                     "run": run,
                     "pending": pending,
-                    "recovery": recovery_list(&w.common, &run),
+                    "recovery": recovery_list(&w.common, &run, budget_dl),
                 });
                 return Ok((line(&body), 4));
             }
@@ -3869,88 +3961,178 @@ pub fn abort_cmd_with_opts(
         }
     };
     let read = af_core::read(&bytes, &run);
+    let has_aborted_marker = dir.has_checked("aborted.json").unwrap_or(false);
     let principal = principal::of_run_scoped(Some(&w.common), Some(&run), &read.ledger.records);
     let mut appended = Vec::new();
     let mut archive = None;
     let freeze_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
-    let action = if read.error.is_some() {
-        if dir.has("aborted.json") {
-            "already_aborted"
-        } else {
-            // Confirm `frozen 1` under `run.lock` BEFORE writing `aborted.json` (consistent with reconcile).
-            let frozen_ok =
-                crate::scope::confirm_frozen_for_abort(&scope_lookup, &w.common, &run, freeze_dl)?;
-            if !frozen_ok {
-                let (_, mut leaf_items) = crate::scope::confirm_empty_under_lock(
-                    &scope_lookup,
-                    &w.common,
-                    &run,
-                    std::time::Instant::now() + std::time::Duration::from_secs(5),
+    // Helper to return 4 or try shared `reconcile_one_run` if budget remains after a Step 5 failure (`#51` M1).
+    let step5_fail_or_reconcile = |pending_list: &mut Vec<String>,
+                                   reason_item: &str,
+                                   err_msg: String,
+                                   err_code: u8|
+     -> Outcome {
+        if !intent_published {
+            return Err((err_msg, err_code));
+        }
+        if std::time::Instant::now() < budget_dl {
+            let mut rec_done = Vec::new();
+            let mut rec_pending = Vec::new();
+            let final_desired = crate::reconcile::reconcile_one_run(
+                &w.leader,
+                &w.common,
+                &run,
+                false,
+                budget_dl,
+                false,
+                &mut rec_done,
+                &mut rec_pending,
+            );
+            let mut all_pending: Vec<Value> = pending_list.iter().map(|s| json!(s)).collect();
+            all_pending.extend(rec_pending);
+            if all_pending.is_empty() && final_desired == "aborted" {
+                let left = crate::reconcile::cleanup_recovery_actors_on_converged_abort(
+                    &w.common, &run, budget_dl,
                 );
-                drop(lock);
-                pending.push("promote".to_owned());
-                pending.append(&mut leaf_items);
-                let body = json!({
-                    "accepted": true,
-                    "run": run,
-                    "pending": pending,
-                    "recovery": recovery_list(&w.common, &run),
-                });
-                return Ok((line(&body), 4));
+                if left.is_empty() {
+                    let body = json!({
+                        "run": run,
+                        "action": "already_ended",
+                        "appended": Vec::<u64>::new(),
+                        "claim_released": !claim::exists(&w.leader, &run),
+                    });
+                    return Ok((line(&body), 0));
+                }
+                for (what, why) in left {
+                    all_pending.push(json!({"what": what, "why": why}));
+                }
+            } else if !all_pending.iter().any(|p| {
+                p.as_str() == Some(reason_item)
+                    || p.get("what").and_then(Value::as_str) == Some(reason_item)
+            }) {
+                all_pending.push(json!(reason_item));
             }
-            match seal_and_write_corrupt_aborted_marker(&w.common, &run, &dir, &lock, &bytes, &read)
-            {
-                Ok(sealed) => {
-                    archive = sealed;
-                    "marker_written"
-                }
-                Err(msg) => {
-                    drop(lock);
-                    if intent_published {
-                        pending.push("promote".to_owned());
-                        let body = json!({
-                            "accepted": true,
-                            "run": run,
-                            "pending": pending,
-                            "recovery": recovery_list(&w.common, &run),
-                        });
-                        return Ok((line(&body), 4));
-                    }
-                    return Err((msg, 1));
-                }
+            let body = json!({
+                "accepted": true,
+                "run": run,
+                "pending": all_pending,
+                "recovery": recovery_list(&w.common, &run, budget_dl),
+            });
+            return Ok((line(&body), 4));
+        }
+        pending_list.push(reason_item.to_owned());
+        let body = json!({
+            "accepted": true,
+            "run": run,
+            "pending": pending_list,
+            "recovery": recovery_list(&w.common, &run, budget_dl),
+        });
+        Ok((line(&body), 4))
+    };
+
+    let action = if has_aborted_marker {
+        // CONTRACTS.md §2.4 rule 1: `aborted.json` outranks even a readable ledger (`#51` M3).
+        if let Err(why) = crate::leader_ff::reconcile_pending_for_run(&w.common, &run, false) {
+            drop(lock);
+            return step5_fail_or_reconcile(
+                &mut pending,
+                "promote",
+                format!("leader_ff rollback failed: {why}"),
+                1,
+            );
+        }
+        "already_aborted"
+    } else if read.error.is_some() {
+        let frozen_ok =
+            crate::scope::confirm_frozen_for_abort(&scope_lookup, &w.common, &run, freeze_dl)?;
+        if !frozen_ok {
+            let empty_dl =
+                budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
+            let (_, mut leaf_items) =
+                crate::scope::confirm_empty_under_lock(&scope_lookup, &w.common, &run, empty_dl);
+            drop(lock);
+            pending.push("promote".to_owned());
+            pending.append(&mut leaf_items);
+            let body = json!({
+                "accepted": true,
+                "run": run,
+                "pending": pending,
+                "recovery": recovery_list(&w.common, &run, budget_dl),
+            });
+            return Ok((line(&body), 4));
+        }
+        if let Err(why) = crate::leader_ff::reconcile_pending_for_run(&w.common, &run, false) {
+            drop(lock);
+            return step5_fail_or_reconcile(
+                &mut pending,
+                "promote",
+                format!("leader_ff rollback failed: {why}"),
+                1,
+            );
+        }
+        match seal_and_write_corrupt_aborted_marker(&w.common, &run, &dir, &lock, &bytes, &read) {
+            Ok(sealed) => {
+                archive = sealed;
+                "marker_written"
+            }
+            Err(msg) => {
+                drop(lock);
+                return step5_fail_or_reconcile(&mut pending, "promote", msg, 1);
             }
         }
     } else if runsel::ended(&read.ledger.records) {
-        if read
+        let is_done = read
             .ledger
             .records
             .iter()
-            .any(|r| matches!(r.payload, af_core::record::Payload::RunDone(_)))
-        {
+            .any(|r| matches!(r.payload, af_core::record::Payload::RunDone(_)));
+        let _ = crate::leader_ff::reconcile_pending_for_run(&w.common, &run, is_done);
+        if is_done {
             "already_done"
         } else {
             "already_ended"
         }
     } else {
-        // CONTRACTS.md §6.4 step 5 & §6.5: confirm `frozen 1` under run.lock BEFORE
-        // appending `run.aborted`. If unconfirmed after retry kill, drop lock and exit 4.
         let frozen_ok =
             crate::scope::confirm_frozen_for_abort(&scope_lookup, &w.common, &run, freeze_dl)?;
         if !frozen_ok {
             drop(lock);
+            if !intent_published {
+                return Err((
+                    "busy: scope did not confirm frozen within budget".to_owned(),
+                    3,
+                ));
+            }
             pending.push("promote".to_owned());
             let body = json!({
                 "accepted": true,
                 "run": run,
                 "pending": pending,
-                "recovery": recovery_list(&w.common, &run),
+                "recovery": recovery_list(&w.common, &run, budget_dl),
             });
             return Ok((line(&body), 4));
         }
+        if let Err(why) = crate::leader_ff::reconcile_pending_for_run(&w.common, &run, false) {
+            drop(lock);
+            return step5_fail_or_reconcile(
+                &mut pending,
+                "promote",
+                format!("leader_ff rollback failed: {why}"),
+                1,
+            );
+        }
         let baseline_compat = crate::scope::kit_lacks_afdesk_cap(&w.common);
+        let has_afdesk_ctx = dir.has("scope.json")
+            || read.ledger.records.iter().any(|r| {
+                matches!(
+                    &r.payload,
+                    af_core::record::Payload::RunCreated(c)
+                        if c.origin.is_some() || c.request_id.is_some()
+                )
+            });
         match dir.append_locked(
             &lock,
-            aborted_record(&run, principal, cause, baseline_compat),
+            aborted_record(&run, principal, cause, has_afdesk_ctx, baseline_compat),
             read.ledger.tail_hash(),
         ) {
             Ok(seq) => {
@@ -3960,41 +4142,26 @@ pub fn abort_cmd_with_opts(
             }
             Err(AppendError::Conflict) | Err(AppendError::AbortedIntent) => {
                 drop(lock);
-                if intent_published {
-                    pending.push("promote".to_owned());
-                    let body = json!({
-                        "accepted": true,
-                        "run": run,
-                        "pending": pending,
-                        "recovery": recovery_list(&w.common, &run),
-                    });
-                    return Ok((line(&body), 4));
-                }
-                return Err((
+                return step5_fail_or_reconcile(
+                    &mut pending,
+                    "promote",
                     "the ledger changed under the run lock; nothing appended".to_owned(),
                     1,
-                ));
+                );
             }
             Err(AppendError::Io(e)) => {
                 drop(lock);
-                if intent_published {
-                    pending.push("promote".to_owned());
-                    let body = json!({
-                        "accepted": true,
-                        "run": run,
-                        "pending": pending,
-                        "recovery": recovery_list(&w.common, &run),
-                    });
-                    return Ok((line(&body), 4));
-                }
-                return Err((format!("cannot append: {e}"), 1));
+                return step5_fail_or_reconcile(
+                    &mut pending,
+                    "promote",
+                    format!("cannot append: {e}"),
+                    1,
+                );
             }
         }
     };
 
-    // CONTRACTS.md §6.2 step 2(b) / M0 O1: confirm `populated 0` under `run.lock`
-    // across ALL branches (`recorded`, `already_ended`, `marker_written`, `already_aborted`)
-    // BEFORE deleting verify dirs, caches, receipts, or calling `rmdir`!
+    // Confirm `populated 0` under `run.lock` across ALL branches.
     let (empty_confirmed, mut leaf_items) = crate::scope::confirm_empty_under_lock(
         &scope_lookup,
         &w.common,
@@ -4034,11 +4201,8 @@ pub fn abort_cmd_with_opts(
         )
     {
         budget_orphans_ok = false;
-        if matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped) {
-            drop(lock);
-            return Err(e);
-        }
         if intent_published {
+            // Once abort.intent is published, NEVER discard acceptance with exit 2 (`#51` M4).
             pending.push("verify_dir".to_owned());
         } else {
             drop(lock);
@@ -4047,93 +4211,34 @@ pub fn abort_cmd_with_opts(
     }
     drop(lock);
 
-    // CONTRACTS.md §6.2 steps 3–8 run STRICTLY AFTER confirming `populated 0` under lock!
+    // Step 6: delegate Steps 3–8 cleanly to shared post-lock reconciliation bounded by `budget_dl` (`#51` M1).
+    let mut rec_done = Vec::new();
     let mut pending_structured: Vec<Value> = Vec::new();
-    let mut journal_closed = false;
-    if empty_confirmed && budget_orphans_ok {
-        if crate::scope::remove_run_verify_and_caches(
-            &w.common,
-            &run,
-            pinned_state_root.as_deref(),
-            &read.ledger.records,
-        )
-        .is_err()
+    crate::reconcile::finish_aborted_post_lock(
+        &w.leader,
+        &w.common,
+        &run,
+        &scope_lookup,
+        &read.ledger.records,
+        budget_dl,
+        empty_confirmed && budget_orphans_ok,
+        empty_confirmed,
+        true,
+        &mut rec_done,
+        &mut pending_structured,
+    );
+    let journal_closed = rec_done.iter().any(|s| s == "start_journal");
+
+    let mut all_pending: Vec<Value> = pending.iter().map(|s| json!(s)).collect();
+    all_pending.extend(pending_structured);
+    if all_pending.is_empty() {
+        for (what, why) in
+            crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, &run, budget_dl)
         {
-            pending.push("verify_dir".to_owned());
-        }
-        if crate::scope::remove_all_receipts_checked(&w.common, &run).is_err() {
-            pending.push("receipt".to_owned());
-        }
-        match crate::journal::exists_checked(&w.common, &run) {
-            Ok(false) => {}
-            Err(_) => {
-                pending.push("start_journal".to_owned());
-            }
-            Ok(true) => {
-                let layout = af_install::kitjson::Layout::new(&w.leader, &w.common);
-                let ctl = match af_install::kitjson::read(&layout) {
-                    af_install::kitjson::Installed::Present(rec) => {
-                        crate::gitctl::Ctl::from_record(&rec, &w.common)
-                    }
-                    _ => None,
-                };
-                let journal_dl =
-                    budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
-                if let Some(ctl) = ctl
-                    && let Ok(_create_lock) = crate::control::TimedLock::acquire_until(
-                        &crate::journal::lock_path(&w.common),
-                        "abort-journal",
-                        journal_dl,
-                        crate::control::HolderKillPolicy::AfterOwnerAge,
-                    )
-                {
-                    match crate::journal::rollback_request_with_policy(
-                        &ctl, &w.leader, &w.common, &run, journal_dl, true,
-                    ) {
-                        Ok(undone) if undone.committed || undone.left.is_empty() => {
-                            journal_closed = true;
-                        }
-                        _ => pending.push("start_journal".to_owned()),
-                    }
-                } else {
-                    pending.push("start_journal".to_owned());
-                }
-            }
-        }
-        let mut idx_done = Vec::new();
-        let grade_a_empty = !matches!(scope_lookup, crate::scope::RunScopeLookup::Unscoped);
-        let _ = crate::reconcile::cleanup_index_lock_3cond(
-            &w.common,
-            &run,
-            &read.ledger.records,
-            grade_a_empty,
-            &mut idx_done,
-            &mut pending_structured,
-        );
-        if let crate::scope::RunScopeLookup::Active { scope: sc, .. } = &scope_lookup
-            && !sc.remove().unwrap_or(false)
-        {
-            pending.push("rmdir".to_owned());
-        }
-        let mut stale_done = Vec::new();
-        let stop_timer = pending.is_empty() && pending_structured.is_empty();
-        let stale_cap = budget_dl
-            .saturating_duration_since(std::time::Instant::now())
-            .min(std::time::Duration::from_millis(200));
-        if let Err(e) = crate::reconcile::cleanup_stale_files_in_run_dir(
-            &w.common,
-            &run,
-            stale_cap,
-            stop_timer,
-            &mut stale_done,
-        ) {
-            pending_structured.push(json!({"what": "stale_files", "why": e}));
+            all_pending.push(json!({"what": what, "why": why}));
         }
     }
-
-    if !pending.is_empty() || !pending_structured.is_empty() {
-        let mut all_pending: Vec<Value> = pending.iter().map(|s| json!(s)).collect();
-        all_pending.extend(pending_structured);
+    if !all_pending.is_empty() {
         let body = json!({
             "accepted": true,
             "run": run,
@@ -4141,15 +4246,19 @@ pub fn abort_cmd_with_opts(
             "appended": appended,
             "claim_released": released,
             "pending": all_pending,
-            "recovery": recovery_list(&w.common, &run),
+            "recovery": recovery_list(&w.common, &run, budget_dl),
         });
         return Ok((line(&body), 4));
     }
-    let mut body = if action == "already_done" {
-        json!({"already": "done", "run": run, "appended": appended, "claim_released": released})
-    } else {
-        json!({"run": run, "action": action, "appended": appended, "claim_released": released})
-    };
+    if action == "already_done" {
+        return Ok((line(&json!({"already": "done"})), 0));
+    }
+    let mut body = json!({
+        "run": run,
+        "action": action,
+        "appended": appended,
+        "claim_released": released,
+    });
     if journal_closed {
         body["start_journal"] = json!("closed");
     }
@@ -4157,7 +4266,6 @@ pub fn abort_cmd_with_opts(
         // The sealed archive of a damaged ledger (`null`: no state root).
         body["archive"] = json!(archive.map(|p| p.to_string_lossy().into_owned()));
     }
-    crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, &run);
     Ok((line(&body), 0))
 }
 
@@ -4315,6 +4423,20 @@ fn abort_unreadable_ledger(
     budget_dl: std::time::Instant,
 ) -> Outcome {
     let freeze_dl = budget_dl.min(std::time::Instant::now() + std::time::Duration::from_secs(5));
+    if let Err(why) = crate::leader_ff::reconcile_pending_for_run(&w.common, run, false) {
+        drop(lock);
+        if intent_published {
+            pending.push("promote".to_owned());
+            let body = json!({
+                "accepted": true,
+                "run": run,
+                "pending": pending,
+                "recovery": ["next_af_call"],
+            });
+            return Ok((line(&body), 4));
+        }
+        return Err((format!("leader_ff rollback failed: {why}"), 1));
+    }
     let action = if dir.has("aborted.json") {
         "already_aborted"
     } else {
@@ -4454,16 +4576,26 @@ fn abort_unreadable_ledger(
         }
         let mut stale_done = Vec::new();
         let stop_timer = pending.is_empty();
+        let stale_cap = budget_dl
+            .saturating_duration_since(std::time::Instant::now())
+            .min(std::time::Duration::from_millis(200));
         if crate::reconcile::cleanup_stale_files_in_run_dir(
             &w.common,
             run,
-            std::time::Duration::from_millis(200),
+            stale_cap,
             stop_timer,
             &mut stale_done,
         )
         .is_err()
         {
             pending.push("stale_files".to_owned());
+        }
+    }
+    if pending.is_empty() {
+        for (what, _why) in
+            crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, run, budget_dl)
+        {
+            pending.push(what.to_owned());
         }
     }
     if !pending.is_empty() {
@@ -4475,7 +4607,6 @@ fn abort_unreadable_ledger(
     if action == "marker_written" {
         body["archive"] = Value::Null;
     }
-    crate::reconcile::cleanup_recovery_actors_on_converged_abort(&w.common, run);
     Ok((line(&body), 0))
 }
 

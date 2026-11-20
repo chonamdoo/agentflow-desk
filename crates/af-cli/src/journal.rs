@@ -730,7 +730,14 @@ pub fn interrupted(leader: &Path, common: &Path) -> Value {
 /// journal is replaced by the names the run id derives (central ws
 /// `int-<run>`, branch `refs/heads/int-<run>` at the base its reflog was
 /// created at).
-pub fn close(ctl: &Ctl, leader: &Path, common: &Path, run: &str) -> Result<Value, String> {
+/// Close a pre-genesis start journal bounded by `deadline`, mapping lock timeout to exit `3` (`busy`).
+pub fn close_until(
+    ctl: &Ctl,
+    leader: &Path,
+    common: &Path,
+    run: &str,
+    deadline: std::time::Instant,
+) -> Result<Value, (String, u8)> {
     let found = list(leader, common).into_iter().find(|(r, _)| r == run);
     let (journal, damaged) = match found {
         Some((_, Found::Valid(j))) => (Some(*j), None),
@@ -740,14 +747,27 @@ pub fn close(ctl: &Ctl, leader: &Path, common: &Path, run: &str) -> Result<Value
     // The run's lock (§6 3차 리뷰): a run directory without a ledger is
     // removed only under it.
     let run_lock = match crate::store::RunDir::open(common, run) {
-        Ok(dir) => Some(
-            dir.lock_timeout_with_stale_or_frozen(crate::seams::lock_deadline(
-                std::time::Duration::from_secs(60),
-            ))
-            .map_err(|e| format!("run lock: {e}"))?,
-        ),
+        Ok(dir) => {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                return Err((format!("busy: timed out waiting for run {run} lock"), 3));
+            }
+            let max_wait = rem.min(crate::seams::lock_deadline(std::time::Duration::from_secs(
+                60,
+            )));
+            Some(
+                dir.lock_timeout_with_stale_or_frozen(max_wait)
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::TimedOut {
+                            (format!("busy: {e}"), 3)
+                        } else {
+                            (format!("run lock: {e}"), 1)
+                        }
+                    })?,
+            )
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) => return Err(format!("cannot open run {run}: {e}")),
+        Err(e) => return Err((format!("cannot open run {run}: {e}"), 1)),
     };
     let done = match &journal {
         Some(j) => j.undo(ctl, leader, common, Mode::Abort),
