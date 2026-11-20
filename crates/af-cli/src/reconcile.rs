@@ -38,15 +38,17 @@ use serde_json::{Value, json};
 
 use crate::board;
 use crate::claim;
-#[cfg(target_os = "linux")]
-use crate::control::systemd_user_timer_available_until;
 use crate::control::{
-    self, GuardLockState, HolderKillPolicy, REARM_CAP, RunGuardPidMeta, TimedLock, TimerUnitState,
-    boottime_ns, bump_rearm_counter_under_lock_in_dirfd, bump_rearm_counter_until, current_boot_id,
-    inspect_guard_lock_state, lock_file_flock_holders_checked, pending_request_cleanups,
-    read_rearm_counter_in_dirfd, read_run_ledger_checked, run_guard_is_valid,
-    sweep_tombstoned_requests_for_run_until, sweep_tombstoned_requests_until,
+    self, GuardLockState, HolderKillPolicy, RunGuardPidMeta, TimedLock, TimerUnitState,
+    boottime_ns, bump_rearm_counter_until, current_boot_id, inspect_guard_lock_state,
+    lock_file_flock_holders_checked, pending_request_cleanups, read_run_ledger_checked,
+    run_guard_is_valid, sweep_tombstoned_requests_for_run_until, sweep_tombstoned_requests_until,
     timer_unit_state_bounded_in_dirfd, write_file_in_dirfd_atomic,
+};
+#[cfg(target_os = "linux")]
+use crate::control::{
+    REARM_CAP, bump_rearm_counter_under_lock_in_dirfd, read_rearm_counter_in_dirfd,
+    systemd_user_timer_available_until,
 };
 use crate::journal;
 use crate::lifecycle;

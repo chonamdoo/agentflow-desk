@@ -415,6 +415,7 @@ mod imp {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub fn active_test_env_pairs() -> Vec<(&'static str, String)> {
         [
             "AF_TEST_FAULT",
@@ -485,6 +486,7 @@ mod imp {
     }
 
     #[inline]
+    #[cfg(target_os = "linux")]
     pub fn active_test_env_pairs() -> Vec<(&'static str, String)> {
         Vec::new()
     }
